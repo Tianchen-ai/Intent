@@ -421,6 +421,13 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
           return signalPassFailure();
         }
       }
+      auto expRef = "exits/" + target->name + "::exp-accuracy";
+      if (target->semanticDefaults.count(expRef)) {
+        if (auto err = target->bindSemantic(fn, "kir.exp_accuracy", expRef)) {
+          fn.emitError() << llvm::toString(std::move(err));
+          return signalPassFailure();
+        }
+      }
       for (StringRef format : {"bf16", "f16", "fp8"}) {
         auto native =
             "exits/" + target->name + "::" + format.str() + "-dot-denormal";

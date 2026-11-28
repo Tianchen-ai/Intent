@@ -156,9 +156,8 @@ inline llvm::Error
 bindReducedWeightExp(mlir::Operation &space, const OrderedValuePanel &panel,
                      const compilerinfra::TargetProfile &profile) {
   using namespace mlir;
-  auto ref = "exits/" + profile.name + "::reduced-weight-exp";
   auto repeated = repeatedScore(space);
-  if (!repeated || !profile.semanticDefaults.count(ref))
+  if (!repeated || !profile.features.count("avx512f"))
     return llvm::Error::success();
   auto weight = panel.weight;
   auto loop = repeated->second;
@@ -189,8 +188,8 @@ bindReducedWeightExp(mlir::Operation &space, const OrderedValuePanel &panel,
                         branch.elseYield().getOperand(0));
   auto exp = value ? value.getDefiningOp<math::ExpOp>() : math::ExpOp{};
   if (!exp || (value != weight && !value.hasOneUse()) ||
-      exp->hasAttr("kir.exp_accuracy") || exp->hasAttr("denormal-fp-math") ||
-      exp.getFastmath() != arith::FastMathFlags::none)
+      exp->hasAttr("kir.exp_accuracy") ||
+      !arith::bitEnumContainsAll(exp.getFastmath(), arith::FastMathFlags::afn))
     return llvm::Error::success();
 
   auto isDifference = [&](Value v) {
@@ -207,11 +206,11 @@ bindReducedWeightExp(mlir::Operation &space, const OrderedValuePanel &panel,
   auto semantics = fn->getAttrOfType<DictionaryAttr>("ci.semantics");
   auto denorm = semantics ? semantics.getAs<DictionaryAttr>("denormal-fp-math")
                           : DictionaryAttr{};
-  if (fn->hasAttr("kir.author_fastmath") ||
-      fn->getAttr("kir.normalization") ==
-          StringAttr::get(fn.getContext(), "source") ||
-      (denorm && denorm.getAs<StringAttr>("source") == "author"))
+  if ((exp->hasAttr("denormal-fp-math") ||
+       (denorm && denorm.getAs<StringAttr>("source") != "reference")) &&
+      !compilerinfra::allowsSubnormalFlush(exp))
     return llvm::Error::success();
-  return profile.bindSemantic(exp, "cpu.weight_exp", ref);
+  exp->setAttr("cpu.weight_exp", StringAttr::get(fn.getContext(), "fexp_u20"));
+  return llvm::Error::success();
 }
 } // namespace intentdsl::cpu

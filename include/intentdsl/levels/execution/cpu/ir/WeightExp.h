@@ -4,27 +4,16 @@
 namespace intentdsl::cpu {
 inline void registerWeightExp(compilerinfra::Unit &u) {
   u.semantics.push_back(
-      {{"reduced-weight-exp",
-        "vector FP32 exponential feeding BF16 contraction weights",
-        "ATen CPU FlashAttentionKernel::_exp_reduce_sum_fusion_kernel",
-        "fexp_u20",
-        "PyTorch 449b1768 "
-        "aten/src/ATen/native/cpu/FlashAttentionKernel.cpp:96-108 and "
-        "ATen/cpu/vec/vec512/vec512_float.h Vectorized<float>::fexp_u20; "
-        "CppVecOverrides.exp uses Vectorized<float>::exp (Sleef_expf16_u10) "
-        "for ordinary exp.",
-        [](const compilerinfra::TargetProfile &p,
-           const llvm::json::Object &opts)
+      {{"exp-accuracy",
+        "ordinary FP32 natural exponential", "Inductor CppVecOverrides.exp",
+        "u10",
+        "PyTorch 449b1768 torch/_inductor/codegen/cpp.py CppVecOverrides.exp "
+        "and ATen/cpu/vec/vec512/vec512_float.h Vectorized<float>::exp "
+        "(Sleef_expf16_u10). For a BF16 weight with afn, "
+        "aten/src/ATen/native/cpu/FlashAttentionKernel.cpp:93-105 selects fexp_u20.",
+        [](const compilerinfra::TargetProfile &, const llvm::json::Object &)
             -> std::optional<compilerinfra::SemanticChoice> {
-          bool configured =
-              p.numerical.explicitDenormal || p.numerical.explicitFastMath ||
-              opts.get("denormal_fp_math") || opts.get("fpmath_mode") ||
-              opts.get("fast_math") || opts.getString("numerics") == "source";
-          return compilerinfra::SemanticChoice{
-              !configured && p.features.count("avx512f") ? "fexp_u20"
-                                                         : "source",
-              configured ? "configuration" : "reference", "cpu.weight_exp",
-              configured ? "Explicit floating-point policy" : ""};
+          return compilerinfra::SemanticChoice{"u10", "reference", "kir.exp_accuracy", ""};
         }},
        COMPILERINFRA_SOURCE});
 }
