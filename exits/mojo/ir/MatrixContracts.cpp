@@ -16,6 +16,34 @@ void registerMatrixContracts(Unit &u) {
 
   {
     ImplementationContract c;
+    c.name = "exp-u10";
+    c.operation = "mojo_row.exp_u10";
+    c.symbol = "intent_expf_u10";
+    c.source = ImplementationSource::Runtime;
+    c.resource = "runtime/mojo/kernels/exp_u10.mojo";
+    c.minimum = Reuse::Native;
+    c.layout = "scalar or SIMD lanes";
+    c.accumulator = "none";
+    c.numerical = "SLEEF xexpf, <=1 ULP in binary32, including subnormal results";
+    c.estimator = u.qualify("simd-row-primitive");
+    c.costParameters = {"vector_bits"};
+    c.available = [](const TargetProfile &) { return llvm::Error::success(); };
+    c.verify = [](Operation *op) {
+      return success(op->getNumOperands() == 1 && op->getNumResults() == 1 &&
+                     op->getOperand(0).getType() == op->getResult(0).getType() &&
+                     getElementTypeOrSelf(op->getResult(0).getType()).isF32());
+    };
+    TypedContract tc;
+    tc.shape.minOperands = tc.shape.maxOperands = 1;
+    tc.shape.minResults = tc.shape.maxResults = 1;
+    tc.operandTypes = tc.resultTypes = {ScalarTypeKind::F32};
+    tc.effects = EffectMask::None;
+    c.typed = std::move(tc);
+    populateTypedContractSummaries(c);
+    add(std::move(c));
+  }
+  {
+    ImplementationContract c;
     c.name = "simd-fma";
     c.operation = "mojo_row.simd_fma";
     c.symbol = "std.math.fma";

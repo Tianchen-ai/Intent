@@ -16,6 +16,7 @@
 #include "Dialect.h.inc"
 using namespace mlir;
 #include "Lanes.h"
+#include "NaturalExp.h"
 namespace CI_UNIT_NAMESPACE {
 LogicalResult lowerMojoMatrix(func::FuncOp);
 LogicalResult lowerMojoOrdered(func::FuncOp, const intentdsl::CallFacts &);
@@ -512,14 +513,19 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       if (failed(memberAccesses(fn, true)) ||
           failed(lowerMojoOrdered(fn, facts)))
         signalPassFailure();
+      else
+        bindNaturalExp(fn);
       return;
     }
     if (intentdsl::cpu::findMatrixTask(first.getParentOfType<func::FuncOp>())) {
       getContext().getOrLoadDialect<intentdsl::rowmojo::RowMojoDialect>();
       getContext().getOrLoadDialect<mlir::arith::ArithDialect>();
       getContext().getOrLoadDialect<mlir::math::MathDialect>();
-      if (failed(lowerMojoMatrix(first.getParentOfType<func::FuncOp>())))
+      auto fn = first.getParentOfType<func::FuncOp>();
+      if (failed(lowerMojoMatrix(fn)))
         signalPassFailure();
+      else
+        bindNaturalExp(fn);
       return;
     }
     for (auto fn : getOperation().getOps<func::FuncOp>())
@@ -613,6 +619,8 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
     }
     if (failed(lowerMojoRow(fn, effLanes, lanes)))
       signalPassFailure();
+    else
+      bindNaturalExp(fn);
   }
 };
 } // namespace

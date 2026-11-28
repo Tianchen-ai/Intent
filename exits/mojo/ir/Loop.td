@@ -351,6 +351,10 @@ def MojoPackApply : RowInst<"pack_apply"> {
   let arguments=(ins Variadic<AnyType>:$scalars, StrAttr:$in_dtype, StrAttr:$out_dtype, StrAttr:$kind);
   let results=(outs AnyType:$packed);
 }
+def MojoExpU10 : RowInst<"exp_u10", [Pure]> {
+  let arguments=(ins AnyType:$input);
+  let results=(outs AnyType:$result);
+}
 def MojoExtractLane : RowInst<"extract_lane"> {
   let arguments=(ins AnyType:$packed, I64Attr:$lane);
   let results=(outs AnyType:$scalar);

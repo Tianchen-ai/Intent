@@ -1,4 +1,5 @@
 #include "compilerinfra/Assembly.h"
+#include "NaturalExp.h"
 #include "intentdsl/levels/algorithm/kir/ir/ProjectedLayout.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -80,6 +81,14 @@ struct Publish : PassWrapper<Publish, OperationPass<ModuleOp>> {
 void publishABI(OpPassManager &pm) { pm.addPass(std::make_unique<Publish>()); }
 
 LogicalResult verifyLoops(ModuleOp m, const TargetProfile &p, bool callable) {
+  for (auto fn : m.getOps<func::FuncOp>()) {
+    if (fn.empty() || fn.front().empty())
+      continue;
+    auto &program = fn.front().front();
+    if (program.getNumRegions() == 2 && !program.getRegion(0).empty() &&
+        failed(verifyNaturalExp(program.getRegion(0))))
+      return failure();
+  }
   if (hasMojoMatrixProgram(m))
     return verifyMojoMatrix(m, p, callable);
   if (hasMojoOrderedProgram(m))

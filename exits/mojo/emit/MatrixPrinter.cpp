@@ -76,6 +76,8 @@ TerminalPrinter mojoMatrixPrinter() {
   rules["arith.minimumf"] =
       PrintRule::format("const float $r0 = min_ieee($0, $1);");
   rules["math.log"] = PrintRule::format("var $r0 = log($0)");
+  rules["mojo_row.exp_u10"] =
+      PrintRule::format("var $r0 = intent_expf_u10($0)");
   rules["math.sqrt"] = PrintRule::format("var $r0 = sqrt($0)");
   rules["math.rsqrt"] = PrintRule::format("var $r0 = rsqrt($0)");
 
@@ -485,8 +487,20 @@ TerminalPrinter mojoMatrixPrinter() {
              });
 
   // ---------------- Panel ("row.mojo") Local Ops ----------------
+  auto emitRoundBf16 = [](const LocalOpView &view, PrintContext &c) {
+    auto enabled = view.attrOfType<BoolAttr>("uses_round_bf16");
+    if (enabled && enabled.getValue()) {
+      c.line("@always_inline");
+      c.line("def round_bf16[W:Int](x:SIMD[DType.float32,W])->SIMD[DType.bfloat16,W]:");
+      c.line("    var bits=bitcast[DType.uint32,W](x)");
+      c.line("    var high=bits>>16");
+      c.line("    var rounded=(bits+0x7fff+(high&1))>>16");
+      c.line("    var result=(bits&0x7fffffff).gt(0x7f800000).select(high|0x40,rounded)");
+      c.line("    return bitcast[DType.bfloat16,W](result.cast[DType.uint16]())");
+    }
+  };
   rules["mojo_row.panel_fn"] = PrintRule::local(
-      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+      [emitRoundBf16](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
           c.line("from std.memory import bitcast");
           c.line("from std.math import fma");
@@ -496,15 +510,7 @@ TerminalPrinter mojoMatrixPrinter() {
             c.line("from std.ffi import external_call");
           if (view.attrOfType<BoolAttr>("uses_vnni").getValue())
             c.line("from std.sys import llvm_intrinsic");
-          if (view.attrOfType<BoolAttr>("uses_round_bf16").getValue()) {
-            c.line("@always_inline");
-            c.line("def round_bf16[W:Int](x:SIMD[DType.float32,W])->SIMD[DType.bfloat16,W]:");
-            c.line("    var bits=bitcast[DType.uint32,W](x)");
-            c.line("    var high=bits>>16");
-            c.line("    var rounded=(bits+0x7fff+(high&1))>>16");
-            c.line("    var result=(bits&0x7fffffff).gt(0x7f800000).select(high|0x40,rounded)");
-            c.line("    return bitcast[DType.bfloat16,W](result.cast[DType.uint16]())");
-          }
+          emitRoundBf16(view, c);
           auto bArgs = view.blockArguments();
           auto dtypes = view.attrOfType<ArrayAttr>("param_dtypes");
           bool usesBrg = view.attrOfType<BoolAttr>("uses_brgemm").getValue();
@@ -1525,7 +1531,7 @@ TerminalPrinter mojoMatrixPrinter() {
 
   // ---------------- Ordered ("row.mojo" & "entry.c") Local Ops ----------------
   rules["mojo_row.owner_fn"] = PrintRule::local(
-      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+      [emitRoundBf16](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
           bool brg = bool(view.attrOfType<UnitAttr>("brgemm"));
           if (brg)
@@ -1534,6 +1540,7 @@ TerminalPrinter mojoMatrixPrinter() {
                  "max, isnan, fma");
           c.line("from std.sys.intrinsics import masked_load");
           c.line("from std.memory import bitcast");
+          emitRoundBf16(view, c);
           if (view.attrOfType<BoolAttr>("uses_stack").getValue())
             c.line("from std.memory import unsafe_stack_allocation");
           auto bArgs = view.blockArguments();
@@ -1736,11 +1743,12 @@ TerminalPrinter mojoMatrixPrinter() {
 
   // ---------------- Row ("row.mojo" & "entry.c") Local Ops ----------------
   rules["mojo_row.row_fn"] = PrintRule::local(
-      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+      [emitRoundBf16](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
           c.line(
               "from std.math import floor, exp, sqrt, rsqrt, max, isnan, fma");
           c.line("from std.memory import bitcast");
+          emitRoundBf16(view, c);
           if (view.attrOfType<BoolAttr>("uses_atomic").getValue())
             c.line("from std.atomic import Atomic");
           if (view.attrOfType<BoolAttr>("uses_stack").getValue())
