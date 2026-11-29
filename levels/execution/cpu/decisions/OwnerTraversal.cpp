@@ -447,7 +447,14 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                   (slots >= panel->tokens || online || prefix)) {
                 NamedAttrList pv(row);
                 pv.set("value_width", b.getI64IntegerAttr(value->columns));
-                if (prefix && mult == 1) {
+                // Widening an entire dynamic prefix only saves a score
+                // exchange if the BRGEMM output feeds both folds directly.
+                // Otherwise retain the native row vector for large replay
+                // panels and let the streamed shapes tile the epilogue.
+                bool cheapReplay = score && (score->record == selectedPanel->dot ||
+                    double(batch) * panel->tokens * (sizeof(float) + sizeof(uint8_t))
+                        <= machine.ownerStackBytes);
+                if (prefix && mult == 1 && (batch == machine.packedOwners || cheapReplay)) {
                   auto dynamic = pv;
                   dynamic.set("prefix", b.getUnitAttr());
                   dynamic.set("window", b.getI64IntegerAttr(panel->tokens));

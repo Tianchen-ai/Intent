@@ -122,7 +122,7 @@ void ownerCost(Unit &u) {
               // reuse distance exceeds L2. Charge the reload per owner panel.
               if (operandBytes + workspace > rm->l2CacheBytes)
                 *e.timeNs += (double(n) / batch) * operandBytes / bwVal;
-              else
+              else if (!prefix || (dot && panel->record == dot->dot))
                 sharedReadBw = intentdsl::quantity(ctx, "read_1_mid_bw", "B/ns").value_or(bwVal);
             }
             if (shared) {
