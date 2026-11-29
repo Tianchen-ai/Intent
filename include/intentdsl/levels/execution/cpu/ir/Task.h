@@ -11,6 +11,9 @@ struct RowMachine {
   unsigned repeatedScoreOwners = 0;
   unsigned orderedMatrixOwners = 0;
   bool dynamicPrefixContraction = false;
+  // Static cyclic worksharing can repeatedly assign the longest rows of a
+  // triangular fold to the same worker on each independent plane.
+  bool staticCyclicFoldTasks = false;
   unsigned orderedValueMinColumns = 1, orderedValueColumnMultiple = 1;
   // Width of a downstream score contraction. Zero covers the complete key
   // panel.

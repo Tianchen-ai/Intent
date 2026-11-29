@@ -387,16 +387,19 @@ void ownerCost(Unit &u) {
                      (steps - edge) / std::max(1., width / 8.)) /
                     rateVal +
                 (tile ? calls * reductions * callCost / workers : 0);
-            if (tile && tasks > 0) {
+            if (tile && tasks > 0 && rm->staticCyclicFoldTasks) {
               // Contiguous owners share the same read-only row tables.
               // A new task can run on another worker and has to bring its
               // reduction operands into private cache again. A whole plane
               // also gives each task the same triangular iteration count.
-              auto axis = o->getAttrOfType<mlir::DenseI64ArrayAttr>("axes").asArrayRef().back();
-              auto plane = (*f->shapeOf(o->getOperands().back()))[axis].getAsInteger().value();
-              double bytes = double(plan->depth) * plan->steps * sizeof(uint16_t) *
-                             plan->products.size();
-              double workersPerPlane = std::min<double>(workers, std::ceil(double(plane) / w));
+              auto axis = o->getAttrOfType<mlir::DenseI64ArrayAttr>("axes")
+                              .asArrayRef().back();
+              auto plane = (*f->shapeOf(o->getOperands().back()))[axis]
+                               .getAsInteger().value();
+              double bytes = double(plan->depth) * plan->steps *
+                             sizeof(uint16_t) * plan->products.size();
+              double workersPerPlane =
+                  std::min<double>(workers, std::ceil(double(plane) / w));
               double handoff = double(n) / plane * (workersPerPlane - 1.);
               double refill = handoff * std::min(bytes, double(rm->l2CacheBytes));
               e.terms["fold_task_refill_bytes"] = {refill, "B"};

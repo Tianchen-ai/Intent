@@ -145,6 +145,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
     // separately checks score capacity, dot depth and shared-input bounds.
     caps->orderedMatrixOwners = p.features.count("amx_bf16") ? 256 : 0;
     caps->dynamicPrefixContraction = caps->orderedMatrixOwners != 0;
+    caps->staticCyclicFoldTasks = true;
   }
   caps->workers = *workers;
   if (isRvv) {

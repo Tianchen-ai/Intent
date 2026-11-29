@@ -40,7 +40,8 @@ LogicalResult verifyOwnerLayouts(func::FuncOp fn, Operation &space,
     return failure();
   int64_t limit = 256;
   if (facts && space.hasAttr("cpu.fold_panel")) {
-    auto axis = space.getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef().back();
+    auto axis =
+        space.getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef().back();
     if (auto *dims = facts->shapeOf(space.getOperands().back()))
       limit = std::max(limit, (*dims)[axis].getAsInteger().value_or(0));
   }
@@ -1030,7 +1031,9 @@ void ownerTasks(Unit &u) {
         if (!w || tile.size() != 2 || c.topology != "product-panels" ||
             c.id != "product-" + std::to_string(tile[0]) + "x" +
                         std::to_string(tile[1]) +
-                        (w.getInt() == 2 * tile[0] ? "" : "-g" + std::to_string(w.getInt())))
+                        (w.getInt() == 2 * tile[0]
+                             ? ""
+                             : "-g" + std::to_string(w.getInt())))
           return llvm::createStringError(
               "incorrect contraction fold candidate");
         return llvm::Error::success();
@@ -1091,28 +1094,30 @@ void ownerTasks(Unit &u) {
         auto extent = (*facts->shapeOf(o->getOperands().back()))[axis]
                           .getAsInteger()
                           .value_or(0);
+        auto &machine = *p.services.get<cpu::RowMachine>();
+        int64_t owners = kir::ownerCount(o, *facts);
+        bool wholePlane = machine.staticCyclicFoldTasks && !fold->rectangular &&
+                          extent > 0 && llvm::isPowerOf2_64(extent) &&
+                          owners / extent >= machine.workers;
         Builder b(o->getContext());
         for (int64_t rows : {16, 32, 64, 128})
           for (int64_t keys : {32, 64, 128, 256}) {
-            if (!cpu::fitsProductPanel(*fold, rows, keys, extent,
-                                       *p.services.get<cpu::RowMachine>()))
+            if (!cpu::fitsProductPanel(*fold, rows, keys, extent, machine))
               continue;
             auto addGrain = [&](int64_t grain) {
               auto d = b.getDictionaryAttr(
-                {b.getNamedAttr("grain", b.getI64IntegerAttr(grain)),
-                 b.getNamedAttr("fold_panel",
-                                b.getDenseI64ArrayAttr({rows, keys}))});
-            cs.push_back(
-                {"product-" + std::to_string(rows) + "x" + std::to_string(keys) +
-                     (grain == 2*rows ? "" : "-g" + std::to_string(grain)),
-                 "product-panels",
-                 d,
-                 {"exclusive-output", "reassociable-fold"},
-                 {engine}});
+                  {b.getNamedAttr("grain", b.getI64IntegerAttr(grain)),
+                   b.getNamedAttr("fold_panel",
+                                  b.getDenseI64ArrayAttr({rows, keys}))});
+              std::string id =
+                  "product-" + std::to_string(rows) + "x" + std::to_string(keys);
+              if (grain != 2 * rows)
+                id += "-g" + std::to_string(grain);
+              cs.push_back({id, "product-panels", d,
+                            {"exclusive-output", "reassociable-fold"}, {engine}});
             };
             addGrain(2 * rows);
-            if (extent > 2 * rows && llvm::isPowerOf2_64(extent) &&
-                kir::ownerCount(o, *facts) / extent >= p.services.get<cpu::RowMachine>()->workers)
+            if (wholePlane && extent > 2 * rows)
               addGrain(extent);
           }
       }
