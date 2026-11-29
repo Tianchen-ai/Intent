@@ -1,5 +1,28 @@
 # CPU attention · 完整调用与归约顺序
 
+## 第 23 轮反向 attention
+
+在 Xeon 8470Q 的 0–7 核上，使用同一份 FP16 输入、前向输出和 LSE，分别调用两个出口和 ATen 的融合反向。作者只在权重 `exp2` 上显式授予近似与冲零许可。下表为各实现相对 FP64 的 RMSE 除以同一 case-dtype oracle 相对 FP64 的 RMSE。三个输出在三种实现上均通过 Bench 的 `dynamo_same(k=3, max_k=10)` 判据。
+
+| 实现 | dQ | dK | dV |
+|---|---:|---:|---:|
+| Mojo | 1.463 | 1.459 | 1.368 |
+| Weft | 1.463 | 1.460 | 1.368 |
+| 融合 SDPA | 1.540 | 2.856 | 2.834 |
+
+三次交错测量，每轮各预热 3 次，取 11 个完整调用。下表展示改后相对 SDPA 倍率居中的同一轮。Mojo 改前后在噪声范围内持平，Weft 三轮均有收益。[逐轮四分位数](cpu-attention-exp-modes.csv)
+
+| 出口 | 改前（ms） | 改后（ms） | 同轮融合 SDPA（ms） |
+|---|---:|---:|---:|
+| Mojo | 174.30 | 172.82 | 131.38 |
+| Weft | 266.48 | 178.52 | 126.67 |
+
+三者均用保存的 LSE 在块内重建 P。对 B=2、H=16、Q=K=2048、D=128，ATen 按 32 个 batch、KV 头组合并行。每头以 256 行 Q 为外循环，内层以 512 个 K 为块扫因果前缀，共访问 20 个矩形。每块只计算一次 QK 和 dO·Vᵀ，随后更新三个 FP32 梯度。四个 K 块的 dK、dV 分别累计 8、6、4、2 次。[ATen 循环与输出累加](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/aten/src/ATen/native/cpu/FlashAttentionKernel.cpp#L880-L1086) · [分块选择](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/aten/src/ATen/native/cpu/FlashAttentionKernel.cpp#L1186-L1203)
+
+两出口共用乘积归约的分块决定。dK/dV 成员独占 K 行，在本地 FP32 累加器扫 Q 后缀。dQ 成员独占 Q 行，扫 K 前缀。矩形交集走 BRGEMM，三角边缘保留逐行归约，两成员都保留 P、dS 的 FP16 舍入点。Mojo 动态分派 128×128 矩形。Weft 的两成员分别使用 64×32、64×64 矩形。原来的静态轮转使同一线程反复接到长行，dK/dV 和 dQ 分别有 35% 和 48% 的采样点在 OpenMP 运行时。CPU 代价模型现在按独立平面数、线程数、任务与私有缓存重读代价决定能否把整头交给一个线程。当右操作数内轴步长为 1，且 K、N 均可按寄存器块整分时，Weft 用寄存器洗牌完成转置打包。
+
+在单独的五次插桩调用中，dK/dV 和 dQ 内仅用于重建 QK 与 dO·Vᵀ 的 BRGEMM 各消耗 Mojo 392、387 ms，Weft 459、338 ms。这些值是每次调用的工作线程 CPU 时间总和。Mojo 的两成员各发出 7,680 次此类调用。现有 CPU 决定每次接收一个成员。要让同一块分数供三个梯度使用，需要在 program 组合处把两个成员同时交给 CPU 规划器。
+
 ## 第 22 轮：前缀宽度、反向分块与首次调用
 
 Xeon 8470Q 绑核 0–7。每个程序使用相同输入，将改前、改后、参照的完整调用交错测三轮，每侧每轮预热 3 次、采样 11 次。下表取改后与同口径参照倍率居中的一轮，所有列来自这一轮。单位为 ms。
