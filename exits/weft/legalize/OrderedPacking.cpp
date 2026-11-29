@@ -41,18 +41,44 @@ bool constant(Value v, int64_t n) {
 
 struct Use {
   Operation *slice, *sub, *dot;
+  Value prefix;
 };
 struct Panel {
   int64_t slot, tile, width, rows, n, k, redAxis, freeAxis, ownerAxis;
-  bool transpose;
+  bool transpose, dynamic;
   SmallVector<Use> uses;
 };
+
+bool hasEvenExtent(Value extent, Operation *before) {
+  for (Operation *rem : extent.getUsers()) {
+    if (rem->getName().stripDialect() != "task_binary" ||
+        rem->getAttrOfType<StringAttr>("kind") != "mod" ||
+        rem->getOperand(0) != extent || !constant(rem->getOperand(1), 2))
+      continue;
+    for (Operation *cmp : rem->getResult(0).getUsers()) {
+      if (cmp->getName().stripDialect() != "task_compare" ||
+          cmp->getAttrOfType<StringAttr>("predicate") != "eq" ||
+          cmp->getOperand(0) != rem->getResult(0) ||
+          !constant(cmp->getOperand(1), 0))
+        continue;
+      for (Operation *use : cmp->getResult(0).getUsers())
+        if (use->getName().stripDialect() == "task_assume" &&
+            use->getBlock() == before->getBlock() &&
+            use->isBeforeInBlock(before))
+          return true;
+    }
+  }
+  return false;
+}
 
 // The replacement view occupies the same task argument. Check every use and
 // both offsets before changing its ABI. Other slices can still use the dense
 // layout.
 std::optional<Panel> match(BlockArgument arg, ArrayRef<int64_t> dims,
                            ArrayRef<int64_t> axes) {
+  if (dims.size() < 2 || axes.size() != dims.size() || dims.back() <= 0 ||
+      dims[dims.size() - 2] <= 0)
+    return {};
   Panel p{};
   p.slot = arg.getArgNumber();
   for (auto *slice : arg.getUsers()) {
@@ -68,20 +94,33 @@ std::optional<Panel> match(BlockArgument arg, ArrayRef<int64_t> dims,
         return {};
     for (auto *sub : slice->getResult(0).getUsers()) {
       if (sub->getName().stripDialect() != "task_subview" ||
-          sub->getNumOperands() != 3 || !sub->getResult(0).hasOneUse() ||
+          sub->getNumOperands() < 3 || !sub->getResult(0).hasOneUse() ||
           !constant(sub->getOperand(2), 0))
         return {};
       auto size = sub->getAttrOfType<DenseI64ArrayAttr>("static_extents");
-      if (!size || size.size() != 2 || size[0] <= 0 ||
-          dims[dims.size() - 2] % size[0] || size[1] != dims.back())
+      if (!size || size.size() != 2 || !size[0] || size[1] != dims.back())
         return {};
-      auto iv = dyn_cast<BlockArgument>(sub->getOperand(1));
-      auto *loop = iv ? iv.getOwner()->getParentOp() : nullptr;
-      if (!loop || iv.getArgNumber() != 0 ||
-          loop->getName().stripDialect() != "task_for" ||
-          !constant(loop->getOperand(0), 0) ||
-          !constant(loop->getOperand(2), size[0]))
-        return {};
+      bool dynamic = size[0] < 0;
+      Value prefix;
+      int64_t tile = dynamic ? dims[dims.size() - 2] : size[0];
+      if (dynamic) {
+        if (sub->getNumOperands() != 4 || !constant(sub->getOperand(1), 0))
+          return {};
+        prefix = sub->getOperand(3);
+        auto *shape = prefix.getDefiningOp();
+        if (!shape || shape->getName().stripDialect() != "task_local_shape" ||
+            shape->getAttrOfType<IntegerAttr>("id").getInt() != -size[0])
+          return {};
+      } else {
+        auto iv = dyn_cast<BlockArgument>(sub->getOperand(1));
+        auto *loop = iv ? iv.getOwner()->getParentOp() : nullptr;
+        if (sub->getNumOperands() != 3 || dims[dims.size() - 2] % tile ||
+            !loop || iv.getArgNumber() != 0 ||
+            loop->getName().stripDialect() != "task_for" ||
+            !constant(loop->getOperand(0), 0) ||
+            !constant(loop->getOperand(2), tile))
+          return {};
+      }
       auto *dot = *sub->getResult(0).getUsers().begin();
       if (dot->getName().stripDialect() != "task_contract" ||
           dot->getOperand(1) != sub->getResult(0) ||
@@ -94,9 +133,13 @@ std::optional<Panel> match(BlockArgument arg, ArrayRef<int64_t> dims,
       bool transpose = red == axes.back();
       if (!transpose && red != axes[axes.size() - 2])
         return {};
-      if (!p.uses.empty() && (p.tile != size[0] || p.transpose != transpose))
+      if (dynamic && !transpose && !hasEvenExtent(prefix, dot))
         return {};
-      p.tile = size[0];
+      if (!p.uses.empty() &&
+          (p.tile != tile || p.transpose != transpose || p.dynamic != dynamic))
+        return {};
+      p.tile = tile;
+      p.dynamic = dynamic;
       p.width = size[1];
       p.transpose = transpose;
       p.k = transpose ? p.width : p.tile;
@@ -116,9 +159,10 @@ std::optional<Panel> match(BlockArgument arg, ArrayRef<int64_t> dims,
       p.rows = rows;
       p.ownerAxis = owner;
       auto lhs = cast<StringAttr>(dot->getAttrOfType<ArrayAttr>("in_types")[0]);
-      if (lhs != panelType("value", {rows, p.k}, {owner, red}))
+      if (lhs != panelType("value", {rows, transpose ? p.width : size[0]},
+                           {owner, red}))
         return {};
-      p.uses.push_back({slice, sub, dot});
+      p.uses.push_back({slice, sub, dot, prefix});
     }
   }
   return p.uses.empty() ? std::nullopt : std::optional<Panel>(std::move(p));
@@ -201,6 +245,12 @@ void lowerInvocationPanels(
   for (auto &it : axes)
     for (auto ax : it.second)
       newAxis = std::max(newAxis, ax);
+  int64_t lastLocalShape = 0;
+  kernel.walk([&](Operation *op) {
+    if (op->getName().stripDialect() == "task_local_shape")
+      lastLocalShape = std::max(lastLocalShape,
+                                op->getAttrOfType<IntegerAttr>("id").getInt());
+  });
   SmallVector<Attribute> cleanup;
   for (auto slot : slots.asArrayRef()) {
     auto arg = fn.getArgument(slot);
@@ -214,9 +264,11 @@ void lowerInvocationPanels(
     SmallVector<int64_t> rhsDims{p->k / 2, p->n, 2},
         rhsAxes{group, p->freeAxis, pair};
     SmallVector<int64_t> shape(dims.drop_back(2)), ids(ax.drop_back(2));
-    shape.push_back(dims[dims.size() - 2] / p->tile);
+    if (!p->dynamic) {
+      shape.push_back(dims[dims.size() - 2] / p->tile);
+      ids.push_back(tileAxis);
+    }
     shape.append(rhsDims);
-    ids.push_back(tileAxis);
     ids.append(rhsAxes);
     std::string view = panelType("view", shape, ids),
                 rhs = panelType("value", rhsDims, rhsAxes);
@@ -227,31 +279,61 @@ void lowerInvocationPanels(
       return emit(b, loc, op, v, a, true)->getResult(0);
     };
     llvm::SmallPtrSet<Operation *, 4> oldSlices;
-    for (auto [slice, sub, dot] : p->uses) {
+    for (auto [slice, sub, dot, prefix] : p->uses) {
       b.setInsertionPoint(dot);
       auto lhsType =
           cast<StringAttr>(dot->getAttrOfType<ArrayAttr>("in_types")[0])
               .getValue();
       auto m = p->rows, owner = p->ownerAxis;
-      Value tile =
-          val("task_const", {},
-              {str("lit", std::to_string(p->tile)), str("val_type", "index")});
-      Value index = val("task_binary", {sub->getOperand(1), tile},
-                        {str("kind", "div"), str("lhs_type", "index"),
-                         str("rhs_type", "index"), str("val_type", "index")});
+      auto literal = [&](int64_t n) {
+        return val("task_const", {},
+                   {str("lit", std::to_string(n)), str("val_type", "index")});
+      };
+      auto divide = [&](Value value, int64_t divisor) {
+        return val("task_binary", {value, literal(divisor)},
+                   {str("kind", "div"), str("lhs_type", "index"),
+                    str("rhs_type", "index"), str("val_type", "index")});
+      };
       SmallVector<Value> coords(slice->getOperands());
-      coords.push_back(index);
+      if (!prefix)
+        coords.push_back(divide(sub->getOperand(1), p->tile));
       SmallVector<Attribute> selectors(coords.size() - 1,
                                        b.getStringAttr("index"));
       selectors.append(3, b.getStringAttr("all"));
+      auto fullSlice = panelType("slice", rhsDims, rhsAxes);
       Value packed =
           val("task_slice", coords,
-              {str("view_type", view),
-               str("slice_type", panelType("slice", rhsDims, rhsAxes)),
+              {str("view_type", view), str("slice_type", fullSlice),
                str("val_type", rhs),
                b.getNamedAttr("selectors", b.getArrayAttr(selectors)),
-               b.getNamedAttr("admit", b.getBoolAttr(true))});
-      auto lhs = panelType("value", {m, p->k / 2, 2}, {owner, group, pair});
+               b.getNamedAttr("admit", b.getBoolAttr(!prefix))});
+      auto reductionGroups = p->k / 2;
+      auto activeRhs = rhs;
+      if (prefix) {
+        // K varies along the free panel axis, V along the paired reduction
+        // axis. Keep the physical strides of the full invocation panel.
+        auto extents = rhsDims;
+        Value length = prefix;
+        if (p->transpose) {
+          extents[1] =
+              sub->getAttrOfType<DenseI64ArrayAttr>("static_extents")[0];
+        } else {
+          auto id = ++lastLocalShape;
+          length = val("task_local_shape", {divide(prefix, 2)},
+                       {b.getNamedAttr("id", b.getI64IntegerAttr(id))});
+          extents[0] = reductionGroups = -id;
+        }
+        Value zero = sub->getOperand(2);
+        activeRhs = panelType("value", extents, rhsAxes);
+        packed = val(
+            "task_subview", {packed, zero, zero, zero, length},
+            {str("slice_type", fullSlice), str("val_type", activeRhs),
+             b.getNamedAttr("static_extent", b.getI64IntegerAttr(extents[0])),
+             b.getNamedAttr("static_extents", b.getDenseI64ArrayAttr(extents)),
+             b.getNamedAttr("admit", b.getBoolAttr(true))});
+      }
+      auto lhs =
+          panelType("value", {m, reductionGroups, 2}, {owner, group, pair});
       auto reshaped = val("task_reshape", {dot->getOperand(0)},
                           {str("in_type", lhsType), str("val_type", lhs),
                            str("order", list({owner, p->redAxis}))});
@@ -259,7 +341,7 @@ void lowerInvocationPanels(
       dot->setAttr("kind", b.getStringAttr("contract"));
       dot->setAttr("over", b.getDenseI64ArrayAttr({group, pair}));
       dot->setAttr("in_types", b.getArrayAttr({b.getStringAttr(lhs),
-                                               b.getStringAttr(rhs)}));
+                                               b.getStringAttr(activeRhs)}));
       sub->erase();
       oldSlices.insert(slice);
     }
