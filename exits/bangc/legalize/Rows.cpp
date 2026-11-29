@@ -1285,7 +1285,7 @@ struct RowLowerer {
               Value slot, Value outerGroup, ValueRange carrySlots, bool packed,
               const llvm::DenseMap<Operation *, Value> &copyBuffers,
               const llvm::DenseMap<Operation *, Value> &writeBuffers,
-              int64_t groupedShift = 0) {
+              int64_t groupedShift = 0, bool syncIoBeforeDrain = false) {
     auto [row0, col] = phaseCoords(iterPos, outerGroup);
     Value remN = b.create<arith::SubIOp>(loc, symN, col);
     Value live = b.create<arith::MinSIOp>(
@@ -1925,9 +1925,18 @@ struct RowLowerer {
             if (!deferredAsyncWrites.empty()) {
               if (bodyHasCompute)
                 sync("compute");
+              if (syncIoBeforeDrain) {
+                ifThen(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, j,
+                                               cI64(0)),
+                       [&]() { sync("io"); });
+              }
               for (auto &dw : deferredAsyncWrites)
                 emitWriteBack(*dw.inst, dw.ptr, dw.src, true);
               deferredAsyncWrites.clear();
+            } else if (syncIoBeforeDrain) {
+              ifThen(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, j,
+                                             cI64(0)),
+                     [&]() { sync("io"); });
             }
             continue;
           }
@@ -2757,6 +2766,26 @@ struct RowLowerer {
                     b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, members, cI64(1)),
                     live, b.create<arith::MulIOp>(loc, members, symP));
                 divide(dst, a, divisor, active, lanes);
+              } else if (wide && prim == "div_rn" && r0 == 2 && r1 == 1) {
+                Value multi = b.create<arith::CmpIOp>(
+                    loc, arith::CmpIPredicate::sgt, members, cI64(1));
+                ifThenElse(
+                    multi,
+                    [&]() {
+                      Value scratch = nramAt(
+                          b.getF32Type(),
+                          phaseByteOffset(inst.getAttrOfType<DenseI64ArrayAttr>(
+                                              "bangc.scratch"),
+                                          groupedShift));
+                      Value bSlice = makeAddr(divisor, {j}, {cI64(1)}, 2);
+                      makeOp("vec_div_rn",
+                             {dst, a, bSlice, scratch, members, symP}, {},
+                             {b.getNamedAttr("mode", b.getStringAttr("vg"))},
+                             "ieee-div-rn-vg");
+                    },
+                    [&]() {
+                      divide(dst, a, loadAt(divisor, j), live, rowLanes);
+                    });
               } else {
                 forLoop(cI64(0), members, cI64(1), [&](Value h) {
                   Value row = b.create<arith::AddIOp>(loc, j, h);
@@ -2896,6 +2925,11 @@ struct RowLowerer {
         }
         flushStagedSums();
       });
+      if (syncIoBeforeDrain) {
+        ifThen(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle, count,
+                                       cI64(0)),
+               [&]() { sync("io"); });
+      }
       return bodyStatus;
     };
 
@@ -3072,6 +3106,20 @@ struct RowLowerer {
                     inst.getAttrOfType<DenseI64ArrayAttr>("bangc.write_offset")));
     }
 
+    bool hasOnlyCopyIn = true;
+    for (auto &copy : fetch.without_terminator()) {
+      auto cn = copy.getName().getStringRef();
+      if (cn != "dsa.window" && cn != "dsa.member_axis" &&
+          cn != "dsa.slab_axis" && cn != "dsa.lookup_axis" &&
+          cn != "dsa.copy_in")
+        hasOnlyCopyIn = false;
+    }
+    bool pipelinedAsyncWrite =
+        phaseHasAsyncWrite && bodyHasCompute && fInfos.empty() &&
+        !ticketCounts && !phaseOp.hasAttr("bangc.empty_count_slot") &&
+        hasOnlyCopyIn;
+    Value loopEnd, loopStep;
+
     llvm::DenseMap<Value, Value> sMap;
     auto emitSteps = [&](auto &self, Block &steps) -> LogicalResult {
       for (auto &op : steps) {
@@ -3139,6 +3187,8 @@ struct RowLowerer {
         } else if (n == "slot_zero") {
           sMap[op.getResult(0)] = cI64(0);
         } else if (n == "issue_if_in_bounds") {
+          if (pipelinedAsyncWrite && &steps != &sched)
+            continue;
           Value pos = sMap.lookup(op.getOperand(0)),
                 end = sMap.lookup(op.getOperand(1)),
                 sl = sMap.lookup(op.getOperand(2));
@@ -3154,6 +3204,17 @@ struct RowLowerer {
                 hi = sMap.lookup(op.getOperand(1)),
                 st = sMap.lookup(op.getOperand(2)),
                 initSlot = sMap.lookup(op.getOperand(3));
+          if (pipelinedAsyncWrite && &steps == &sched) {
+            sync("io");
+            Value firstNext = b.create<arith::AddIOp>(loc, lo, st);
+            Value hasSecond = b.create<arith::CmpIOp>(
+                loc, arith::CmpIPredicate::slt, firstNext, hi);
+            ifThen(hasSecond, [&]() {
+              emitIssue(fetch, firstNext, cI64(1), outerGroup, copyBuffers);
+            });
+            loopEnd = hi;
+            loopStep = st;
+          }
           auto &bb = op.getRegion(0).front();
           LogicalResult innerStatus = success();
           forLoopCarry(lo, hi, st, ValueRange{initSlot},
@@ -3165,7 +3226,8 @@ struct RowLowerer {
           if (failed(innerStatus))
             return failure();
         } else if (n == "wait_slot") {
-          sync(phaseHasAsyncWrite ? "io" : "all");
+          if (!pipelinedAsyncWrite || &steps == &sched)
+            sync(phaseHasAsyncWrite ? "io" : "all");
         } else if (n == "next") {
           sMap[op.getResult(0)] =
               b.create<arith::AddIOp>(loc, sMap.lookup(op.getOperand(0)),
@@ -3180,7 +3242,8 @@ struct RowLowerer {
           Value curSlot = sMap.lookup(op.getOperand(1));
           if (failed(emitCompute(fetch, body, &phaseOp, curPos, curSlot,
                                  outerGroup, carrySlots, isPacked, copyBuffers,
-                                 writeBuffers)))
+                                 writeBuffers, 0,
+                                 pipelinedAsyncWrite && &steps != &sched)))
             return failure();
           llvm::DenseMap<Operation *, Value> emptyWrites;
           for (auto &fi : fInfos) {
@@ -3196,6 +3259,15 @@ struct RowLowerer {
                     ValueRange{fi.carrySlot}, fPacked, fi.copyBuffers,
                     emptyWrites, fi.groupedShift)))
               return failure();
+          }
+          if (pipelinedAsyncWrite && &steps != &sched) {
+            Value twoStep = b.create<arith::AddIOp>(loc, loopStep, loopStep);
+            Value preloadPos = b.create<arith::AddIOp>(loc, curPos, twoStep);
+            Value inBounds = b.create<arith::CmpIOp>(
+                loc, arith::CmpIPredicate::slt, preloadPos, loopEnd);
+            ifThen(inBounds, [&]() {
+              emitIssue(fetch, preloadPos, curSlot, outerGroup, copyBuffers);
+            });
           }
         } else if (n == "advance") {
           b.create<scf::YieldOp>(loc,

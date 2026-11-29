@@ -788,8 +788,19 @@ TerminalPrinter rowPrinter() {
 
   rules["bangc_src.vec_guarded_div"] = PrintRule::format(
       "guarded_reciprocal_product($0, $1, $2, $3, (int)($4), (int)($5));");
-  rules["bangc_src.vec_div_rn"] = PrintRule::format(
-      "certified_div_rn($0, $1, $2, $3, (int)($4), (int)($5));");
+  enterLocal("bangc_src.vec_div_rn",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               StringRef fnName =
+                   view.attrOfType<StringAttr>("mode").getValue() == "vg"
+                       ? "group_div_rn"
+                       : "certified_div_rn";
+               c.line((fnName + "(" + view.operand(0) + ", " +
+                       view.operand(1) + ", " + view.operand(2) + ", " +
+                       view.operand(3) + ", (int)(" + view.operand(4) +
+                       "), (int)(" + view.operand(5) + "));")
+                          .str());
+               return llvm::Error::success();
+             });
   rules["bangc_src.div_rn"] =
       PrintRule::format("float $r0 = __cn_scalar_div_f32_rn($0, $1);");
 

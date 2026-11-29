@@ -865,6 +865,29 @@ void rowContracts(Unit &unit) {
                  return success();
                });
   }
+  add("ieee-div-rn-vg", "vec_div_rn", "group_div_rn", "certified_div.mlu",
+      "NRAM f32 quotient and dividend over [members, pitch], per-member f32 "
+      "divisors, and scratch tiles",
+      "64-byte aligned contiguous NRAM dividend/quotient/scratch and "
+      "naturally aligned per-member f32 divisors",
+      "f32", "read operands and write scratch and quotient",
+      "IEEE-754 binary32 roundTiesToEven (0 ULP); BANG C bang_math_decls.h "
+      "__cn_scalar_div_f32_rn. Certify the reciprocal/FMA candidate against "
+      "monotone bracketing bounds; repair uncertified lanes with SDK RN.",
+      makeTyped(6, 6, 0, {STK::F32, STK::I64}, {}, {STK::F32},
+                EffectMask::ReadWrite, 4, std::nullopt),
+      [floatNram](Operation *op) {
+        auto rhsTy = dyn_cast<MemRefType>(op->getOperand(2).getType());
+        return success(
+            op->getAttrOfType<StringAttr>("mode") == "vg" &&
+            floatNram(op->getOperand(0)) && floatNram(op->getOperand(1)) &&
+            floatNram(op->getOperand(3)) &&
+            intentdsl::bangc::storageAlignment(op->getOperand(0)) >= 64 &&
+            intentdsl::bangc::storageAlignment(op->getOperand(1)) >= 64 &&
+            intentdsl::bangc::storageAlignment(op->getOperand(3)) >= 64 &&
+            rhsTy && rhsTy.getElementType().isF32() &&
+            isSpace(op->getOperand(2), 2));
+      });
   addBuiltin("ieee-div-rn", "div_rn", "__cn_scalar_div_f32_rn",
              "exits/bangc::dma", "f32 dividend and divisor", "scalar", "f32",
              "pure quotient", "IEEE binary32 round to nearest, ties to even",
