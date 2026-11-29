@@ -1,6 +1,6 @@
 # CPU attention · 完整调用与归约顺序
 
-## x86 默认档 unscaled 的两种实现
+## x86 unscaled 的逐段调查（前一轮）
 
 用同一份 B=2、Q 头数 32、KV 头数 8、序列长 2048、头宽 128 的 BF16 输入检查生成程序。两者都使用 oneDNN BF16 BRGEMM。下列周期是改前一次完整调用累计的工作线程周期，不能作为墙钟时间相加。
 
@@ -13,7 +13,7 @@
 
 Mojo 的 QK、峰值、指数/行和/收窄、权重转置、PV 及其边界分别占 184、60、112、46、313 百万工作线程周期。Weft 的 QK 与 PV 分别占 140、101 百万周期，库外占 569 百万。任务内指令采样有 7842 个落点，2984 个落在指数，969 个落在掩码及峰值，377 个落在行和，476 个落在收窄，618 个落在重缩放。
 
-**指数口径。** 原始 Mojo 产物调用 `std.math.exp`。本轮共用的 CPU 决定只给同时供 FP32 行和、BF16 点积权重的自然指数登记 AVX‑512 参考默认。ATen 的 CPU SDPA 在这个向量分支调用 `fexp_u20`，普通向量 FP32 分支调用 `exp_u20`，标量尾部调用 `std::exp`。Inductor 的普通 `CppVecOverrides.exp` 调用向量 `.exp()`，在本机对应 SLEEF 的 `Sleef_expf16_u10`。作者的 `approximate=False`、显式 IEEE 和严格数值选项保留源指数。在线重缩放仍计算其独立的 FP32 指数。[ATen SDPA](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/aten/src/ATen/native/cpu/FlashAttentionKernel.cpp#L83-L115) · [AVX‑512 实现](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/aten/src/ATen/cpu/vec/vec512/vec512_float.h#L307-L368) · [Inductor](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/torch/_inductor/codegen/cpp.py#L1254-L1258)
+**指数口径纠正。** 上一轮曾对归一化权重默认选用 `fexp_u20`。当前两个 CPU 出口按 Inductor 普通 `CppVecOverrides.exp` 对齐 FP32 自然指数，向量目标精度为 1 ULP。只有作者在对应权重的 `I.exp(x, approximate=True)` 上授予 `afn`，或已解析的数值选项给该运算相同许可时，才可在 AVX‑512 上选 `fexp_u20`。ATen CPU SDPA 的前向向量循环在结果收窄为 BF16 或 FP16 时使用它，FP32 权重走 `exp_u20`，尾部走标量 exp。在线重缩放继续使用普通 FP32 指数。[Inductor](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/torch/_inductor/codegen/cpp.py#L1254-L1258) · [AVX‑512 exp](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/aten/src/ATen/cpu/vec/vec512/vec512_float.h#L307-L368) · [ATen SDPA](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/aten/src/ATen/native/cpu/FlashAttentionKernel.cpp#L93-L105)
 
 从两个出口的产物提取权重指数，4096 个含下溢边界的输入及 65,528 个随机有限输入均与本机 ATen 逐位相等。正、负无穷及精确溢出阈值另测。对 NaN，两出口保留 NaN；ATen 的 AVX‑512 向量函数直接调用时返回负零。 对区间 [−80, 0] 均匀采样 65,536 个 FP32 输入，与以 FP64 计算的 exp 比较，`fexp_u20` 的最大实测相对误差为 0.0111%，与舍入到 FP32 的参照最多相差 973 ULP。函数名没有给这个 BF16 权重分支提供 20 ULP 的保证。
 
