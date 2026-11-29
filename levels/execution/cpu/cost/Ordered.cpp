@@ -39,7 +39,7 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
 } // namespace
 void ownerCost(Unit &u) {
   u.costModels.push_back(
-      {{"ordered-tasks", u.qualify("ordered-owners"), "6",
+      {{"ordered-tasks", u.qualify("ordered-owners"), "7",
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -64,6 +64,7 @@ void ownerCost(Unit &u) {
                                                           2. * workers));
           double bwVal = intentdsl::quantity(ctx, "read_1", "B/ns")
                              .value_or(std::max(8., 8. * workers));
+          double sharedReadBw = bwVal;
           e.timeNs = launchVal +
                      waves * (1 + std::min(w, n)) * workers / rateVal +
                      tasks / rateVal;
@@ -83,7 +84,7 @@ void ownerCost(Unit &u) {
           // owners beyond AMX's 16 physical tile rows issue more multiplies.
           constexpr int64_t amxTileRows = 16;
           double matrixWidth =
-              rm->orderedDotTokens ? std::min(batch, amxTileRows) : batch;
+              std::min(batch, amxTileRows);
           if (panel && shared && rm->orderedDotTokens && cache &&
               cache.contains("window")) {
             auto owner = o->getRegion(0).front().getArgument(shared->axis);
@@ -104,6 +105,26 @@ void ownerCost(Unit &u) {
                               : std::nullopt;
             auto value = dot ? intentdsl::cpu::orderedValuePanel(*o, *f, *dot)
                              : std::nullopt;
+            // Reusing both K and V across query panels requires room for
+            // both tables and the score/weight streams between contractions.
+            if (value && cache && cache.contains("value_width") &&
+                (prefix || !rm->orderedDotTokens) && rm->l2CacheBytes) {
+              double perEntry = rm->orderedDotTokens
+                  ? sizeof(float) + sizeof(uint16_t) + 2 * sizeof(uint8_t)
+                  : 2 * (sizeof(float) + sizeof(uint16_t));
+              double operandBytes = panel->keys * double(sizeof(uint16_t)) *
+                                    (panel->depth + value->columns);
+              double workspace = batch * (panel->keys * perEntry +
+                                  panel->depth * sizeof(uint16_t) +
+                                  value->columns * sizeof(float));
+              e.terms["prefix_reuse_distance_bytes"] = {operandBytes + workspace, "B"};
+              // A plane revisited after a complete sweep is cold when its
+              // reuse distance exceeds L2. Charge the reload per owner panel.
+              if (operandBytes + workspace > rm->l2CacheBytes)
+                *e.timeNs += (double(n) / batch) * operandBytes / bwVal;
+              else
+                sharedReadBw = intentdsl::quantity(ctx, "read_1_mid_bw", "B/ns").value_or(bwVal);
+            }
             if (shared) {
               if (value) {
                 double valueFlop = 2. * n * keySpan * value->columns;
@@ -317,7 +338,7 @@ void ownerCost(Unit &u) {
             double activeWorkers =
                 std::max(1.0, std::min<double>(workers, tasks));
             double effBw =
-                bwVal * (activeWorkers / std::max<double>(1, workers));
+                sharedReadBw * (activeWorkers / std::max<double>(1, workers));
             e.terms["common_input_bytes_per_member"] = {bytes, "B"};
             *e.timeNs += bytes / effBw;
           }
@@ -339,15 +360,33 @@ void ownerCost(Unit &u) {
                 n * plan->depth *
                 (2 * (steps - edge) * (1 / rows + 1 / keys) + 2 * edge);
             double flop = 2 * n * plan->depth * reductions;
+            double width = std::min(rows, keys);
+            double callCost = launchVal;
+            double privateTraffic = 0.;
+            if (tile && rm->maxVectorElements) {
+              // The array lowering exchanges score payloads and validity
+              // between opaque BRGEMMs. Pointwise evaluation and narrowing
+              // revisit the working set once it no longer fits private L1.
+              double live = rows * keys *
+                  (plan->products.size() * (sizeof(float) + 1) +
+                   plan->loop.getNumResults() * (sizeof(uint16_t) + 1));
+              privateTraffic = 2 * calls * std::max(0., live - rm->l1CacheBytes);
+              // The right operand is transposed/packed per rectangle; the
+              // left operand is contiguous along the reduction axis.
+              privateTraffic += calls * keys * plan->depth * 2 * sizeof(uint16_t);
+              width = std::min(width, double(rm->ownerRegisters));
+              callCost = intentdsl::quantity(ctx, "sync", "ns").value_or(launchVal);
+              e.terms["fold_panel_transfer_bytes"] = {privateTraffic, "B"};
+            }
             e.terms["panel_input_bytes"] = {panelBytes, "B"};
             e.terms["fringe_steps_per_owner"] = {edge, "count"};
             e.timeNs =
-                launchVal + panelBytes / bwVal +
+                launchVal + (panelBytes + privateTraffic) / bwVal +
                 flop *
                     (edge +
-                     (steps - edge) / std::max(1., std::min(rows, keys) / 8.)) /
+                     (steps - edge) / std::max(1., width / 8.)) /
                     rateVal +
-                (tile ? calls * reductions * launchVal / workers : 0);
+                (tile ? calls * reductions * callCost / workers : 0);
           }
           return e;
         }},
