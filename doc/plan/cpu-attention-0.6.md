@@ -1,5 +1,26 @@
 # CPU attention · 完整调用与归约顺序
 
+## 第 22 轮：前缀宽度、反向分块与首次调用
+
+Xeon 8470Q 绑核 0–7。每个程序使用相同输入，将改前、改后、参照的完整调用交错测三轮，每侧每轮预热 3 次、采样 11 次。下表取改后与同口径参照倍率居中的一轮，所有列来自这一轮。单位为 ms。
+
+| 程序与出口 | 改前 | 改后 | 同口径 ATen | 融合 SDPA |
+|---|---:|---:|---:|---:|
+| unscaled · Mojo | 31.66 | 25.84 | 30.51 | 30.51 |
+| unscaled · Weft | 36.06 | 33.79 | 31.46 | 31.46 |
+| ALiBi · Mojo | 45.63 | 37.41 | 56.12 | 56.12 |
+| ALiBi · Weft | 40.05 | 38.43 | 57.73 | 57.73 |
+| 反向 · Mojo | 173.99 | 172.99 | 444.57 | 128.84 |
+| 反向 · Weft | 331.97 | 274.73 | 328.20 | 130.99 |
+
+**前向。** ATen 沿 batch、头和 256 行 Q 并行，内层按 512 个 K 扫因果范围。每个 K 块更新最大值和行和，按新旧最大值之差重缩放输出，然后原位累加 PV。unscaled 每次调用执行 1,280 次 QK 和 1,280 次 PV。两出口原来每批 16 行 Q，各执行 8,192 次 QK、PV，沿整个前缀完成权重归约，省去跨 K 块重缩放。Weft 的库外部分占累计工作线程周期的 71%。共享 CPU 模型计入 K/V 再次使用前需要访问的数据量以及暂存占用，现在选择 32 行 Q，库调用各减为 4,096 次。Mojo 的 QK 仍覆盖完整 K，Weft 的 QK 按前缀截短。普通 exp 和权重逐 op 授权沿用第 21 轮合同。按 Bench 的三轮离散度，unscaled 的 Mojo 快于同轮 SDPA，Weft 判平。ALiBi 在 Weft 保留 32×128 在线方案，两个出口均快于 SDPA。[ATen 的分块与在线累加](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/aten/src/ATen/native/cpu/FlashAttentionKernel.cpp#L519-L706)
+
+**反向。** 两出口计算相同的 dQ、dK、dV，按作者指定位置收窄 P、dS。融合 SDPA 的指数实现和 scale 乘入位置不同，上表反向两行按逐式 ATen 比较。改前两出口均用 128×128 矩形块，dK/dV、dQ 的 BRGEMM 次数分别同为 15,360、11,520。单独插桩五次完整调用，扣除 BRGEMM 执行后，两段的工作线程 CPU 时间折合每次分别为 Weft 835、907 ms，Mojo 174、152 ms。Weft 在调用间还搬运带有效位的面板，三角边缘逐行计算。模型按实际元素宽度、转置打包和 L1 容量给这些搬运计价，Weft 的 dK/dV、dQ 分别选 64×32、64×64，Mojo 保留 128×128。Weft 的两段仍有库外开销。[ATen 反向累加顺序](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/aten/src/ATen/native/cpu/FlashAttentionKernel.cpp#L880-L1039)
+
+**特殊值和冷启动。** 只有能证明掩码后的乘积为零时才可截短浮点归约。对已选择预打包的 BF16 值矩阵，在打包时归约指数位，发现 NaN 或 Inf 就保留完整归约上界。末项三个通道分别放 NaN、正 Inf、负 Inf 时，Mojo 的 NaN 行数从 16、15、15 修复为 2048、2047、2047。两个前向程序、两出口、默认和 SDPA 档均核对了完整输出的 NaN、正负 Inf 位置。
+
+首跑梯度错误来自测量环境中的旧 triton-weft launcher。冷加载任务库首次解析 TLS 时破坏了浮点 scale 参数。仅将 TLS 重置改为 out-of-line 调用，其他条件相同，Bench 新判据即从失败变为通过。用 triton-weft 的 `9e4f1f6a0` 所含修复重建并安装 weft-core 后，三个独立进程的首次反向调用全部通过。下游最小回归为 `test_brgemm_instance_keeps_float_argument_on_first_call`，逐个加载独立任务库并检查第一次调用的缩放结果。
+
 ## 第 21 轮：显式权重指数与动态前缀
 
 Xeon 上，Weft 的 unscaled 完整调用在 SDPA 口径下从 38.47 / ATen 31.45 ms 降到 33.12 / 25.56 ms，仍比同轮参照慢 30%。作者默认口径为 35.76 / ATen 逐式组合 579.83 ms。[两个出口、三项程序的两档结果](v0.6-semantics.md)
