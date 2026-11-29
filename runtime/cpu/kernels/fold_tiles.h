@@ -8,6 +8,22 @@
 #include <vector>
 #include <omp.h>
 using half = _Float16;
+#if defined(__AVX512F__) && defined(FOLD_SLEEF)
+using v16f = float __attribute__((vector_size(64)));
+extern "C" v16f Sleef_exp2f16_u10avx512f(v16f);
+#endif
+static void exp2_row(float* row,int n) {
+  int i=0;
+#if defined(__AVX512F__) && defined(FOLD_SLEEF)
+  for(;i+16<=n;i+=16) {
+    v16f x;
+    std::memcpy(&x,row+i,sizeof(x));
+    x=Sleef_exp2f16_u10avx512f(x);
+    std::memcpy(row+i,&x,sizeof(x));
+  }
+#endif
+  for(;i<n;++i) row[i]=std::exp2(row[i]);
+}
 extern "C" int MKL_Set_Num_Threads_Local(int);
 extern "C" void cblas_gemm_f16f16f32(int,int,int,int,int,int,float,
     const half*,int,const half*,int,float,float*,int);

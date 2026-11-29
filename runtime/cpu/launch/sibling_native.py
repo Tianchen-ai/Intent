@@ -58,6 +58,12 @@ def render(nodes, outputs, p, views):
         a,b=(nodes[k] for k in nodes[i][1:])
         calls.append(f"gemm(false,true,m,n,depth,{addr(a)},depth,{addr(b)},depth,S+{j}*m*n,n,false);")
     pointwise=[]
+    pre_exp=[]
+    scratch=[]
+    # Evaluate each exponential on a contiguous row. The final SIMD loop
+    # consumes that row for every output using this expression.
+    dependencies={}
+    statements={}
     for i,(op,*args) in enumerate(nodes):
         if op=="row": continue
         if op=="dot": value=f"S[{dots.index(i)}*m*n+i*n+j]"
@@ -68,7 +74,10 @@ def render(nodes, outputs, p, views):
             value=f"a{s}[size_t(h)*{size[axis]}+{('q+i','k+j')[axis]}]"
         elif op=="exp2":
             mode,arg=args
-            value=f"exp2f(v{arg})"
+            scratch.append(f"float e{i}[Plan::n];")
+            body=[statements[k] for k in sorted(dependencies[arg]|{arg})]
+            pre_exp.append(f"for(int j=0;j<n;++j) {{ {''.join(body)} e{i}[j]=v{arg}; }} exp2_row(e{i},n);")
+            value=f"e{i}[j]"
         elif op in ("truncf","extf"): value=f"{'half' if op=='truncf' else 'float'}(v{args[0]})"
         else:
             symbol={"addf":"+","mulf":"*","subf":"-"}[op]
@@ -76,6 +85,11 @@ def render(nodes, outputs, p, views):
         pointwise.append(f"const auto v{i}={value};")
         if op=="exp2" and mode.split(",")[0] in ("preserve-sign","positive-zero"):
             pointwise[-1]=f"float v{i}={value}; if(v{i}<0x1p-126f) v{i}=0.f;"
+        statements[i]=pointwise[-1]
+        deps=set(args) if op in ("mulf","addf","subf","truncf","extf") else set()
+        dependencies[i]=deps.union(*(dependencies[k] for k in deps))
+    needed=set(weights).union(*(dependencies[k] for k in weights))
+    pointwise=[statements[k] for k in sorted(needed)]
     for j,i in enumerate(weights):
         pointwise.append(f"W[{j}*m*n+i*n+j]=(!causal || q+i>=k+j)?v{i}:half(0);")
     updates=[]; stores=[]
@@ -104,6 +118,8 @@ struct Plan {{
   void tile(int h,int q,int k,int m,int n,float* S,half* W,float** dst) const {{
     {join(calls)}
     for(int i=0;i<m;++i) {{
+      {join(scratch)}
+      {join(pre_exp)}
       #pragma omp simd
       for(int j=0;j<n;++j) {{ {join(pointwise)} }}
     }}
@@ -133,6 +149,7 @@ class SiblingCall:
         if self.binding is not None: return
         path,cxx,lib=self.provider
         header=Path(__file__).resolve().parents[1]/"kernels/fold_tiles.h"
+        flags=["-DFOLD_SLEEF"] if hasattr(lib,"Sleef_exp2f16_u10avx512f") else []
         def build(out):
             src=out/"plan.cpp"
             src.write_text(self.source)
@@ -140,11 +157,11 @@ class SiblingCall:
             link=[path,"-Wl,-rpath,"+str(resolved.parent)] if resolved.is_absolute() else ["-l:"+path]
             subprocess.run([cxx,"-std=c++17","-shared","-fPIC","-O3","-march=native",
                             "-ffp-contract=off","-fno-math-errno","-fopenmp","-I",str(header.parent),
-                            str(src),*link,"-o",str(out/"host.so")],check=True)
+                            *flags,str(src),*link,"-o",str(out/"host.so")],check=True)
         # Native ISA enters the code key, including when the cache is shared
         # between unlike hosts.
         isa=subprocess.check_output([cxx,"-march=native","-Q","--help=target"],text=True)
-        identity=[self.source,header.read_text(),path,cxx,isa]
+        identity=[self.source,header.read_text(),path,cxx,isa,flags]
         out,_=build_directory("cpu-siblings",identity,build)
         self.library=ct.CDLL(str(out/"host.so"))
         self.binding=NativeBinding(self.library.invoke,self.frame,(),self.validate,ct.c_int)
