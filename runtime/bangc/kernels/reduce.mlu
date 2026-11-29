@@ -42,8 +42,8 @@ __mlu_func__ void group_sum_finish(float *out, float *slot_scratch,
 
 __mlu_func__ void group_sum(float *out, float *scratch, const float *input,
                             int members, int pitch, int live) {
-  if (((unsigned long)out % 64 == 0) && members >= 32 && (members % 32 == 0) && live == pitch &&
-      (pitch % 32 == 0)) {
+  if (((unsigned long)out % 64 == 0) && members >= 32 && (members % 32 == 0) &&
+      live == pitch && (pitch % 32 == 0)) {
     __bang_transpose(scratch, input, members, pitch);
     __bang_sumpool(out, scratch, members, pitch, 1, pitch, 1, 1, 1);
     return;
@@ -62,47 +62,103 @@ __mlu_func__ void group_sum(float *out, float *scratch, const float *input,
     out[j] = row_sum(scratch, input + j * pitch, live);
 }
 
-__mlu_func__ float row_max_num(float *scratch, const float *input, int count) {
-  if (count >= 32 && (count % 32 == 0)) {
-    __bang_maxpool(scratch, input, 32, 1, count / 32, 1, count / 32, 1, 1);
-    __bang_argmax(scratch, scratch, 32);
-    __sync_compute();
-    if (!isnan(((volatile const float *)input)[0])) {
-      union {
-        float f;
-        unsigned u;
-      } high;
-      high.f = ((volatile float *)scratch)[0];
-      unsigned mag = high.u & 0x7fffffff;
-      if (mag >= 0x00800000 && mag <= 0x7f800000)
-        return high.f;
-    }
-  } else if (count >= 4) {
-    __bang_argmax(scratch, input, count);
-    __sync_compute();
-    if (!isnan(((volatile const float *)input)[0])) {
-      union {
-        float f;
-        unsigned u;
-      } high;
-      high.f = ((volatile float *)scratch)[0];
-      unsigned mag = high.u & 0x7fffffff;
-      if (mag >= 0x00800000 && mag <= 0x7f800000)
-        return high.f;
-    }
-  } else {
-    __sync_compute();
+__mlu_func__ bool vec_all_non_nan_aligned(const float *input, int total,
+                                          float *w_acc) {
+  if (total == 64) {
+    __bang_eq(w_acc, (float *)input, (float *)input, 64);
+    return __bang_count(w_acc, 64) == 64U;
   }
-  float value = -INFINITY;
-  for (int k = 0; k < count; ++k)
-    value = fmaxf(value, input[k]);
-  return value;
+  __bang_sumpool(w_acc, (float *)input, 64, 1, total / 64, 1, total / 64, 1, 1);
+  __bang_eq(w_acc, w_acc, w_acc, 64);
+  return __bang_count(w_acc, 64) == 64U;
+}
+
+__mlu_func__ bool vec_has_pos_zero_aligned(const float *input, int count,
+                                           float *w_tmp) {
+  for (int off = 0; off < count; off += 1024) {
+    int ch = (count - off < 1024) ? (count - off) : 1024;
+    __bang_eq_scalar((int *)w_tmp, (const int *)(input + off), 0, ch);
+    __bang_int322float(w_tmp, (const int *)w_tmp, ch, 0);
+    if (__bang_count(w_tmp, ch) > 0)
+      return true;
+  }
+  return false;
+}
+
+// cncc 4.7.2, mtp_372: __bang_maxpool + __bang_argmax preserves normals,
+// subnormals, and +-Inf, deviating from IEEE maxNum only when a reduced channel
+// holds NaN or when [+0.0f, -0.0f] ties resolve to -0.0f. Check NaN-freedom and
+// disambiguate -0.0f in vector lanes; mask NaN lanes to -INFINITY otherwise.
+__mlu_func__ float row_max_num(float *scratch, const float *input, int count) {
+  (void)scratch;
+  if (count <= 0)
+    return -INFINITY;
+  __nram__ float w_acc[64] __attribute__((aligned(128)));
+  __nram__ float w_tmp[1024] __attribute__((aligned(128)));
+  if (count >= 64 && (count % 64 == 0) &&
+      (((unsigned long)input) & 63UL) == 0) {
+    if (vec_all_non_nan_aligned(input, count, w_acc)) {
+      __bang_maxpool(w_acc, (float *)input, 32, 1, count / 32, 1, count / 32, 1,
+                     1);
+      __bang_argmax(w_acc + 32, w_acc, 32);
+      __sync_compute();
+      union {
+        float f;
+        unsigned u;
+      } pk;
+      pk.f = ((volatile float *)w_acc)[32];
+      if (pk.u == 0x80000000U && vec_has_pos_zero_aligned(input, count, w_tmp))
+        return 0.0f;
+      return pk.f;
+    }
+  }
+
+  float *w_max = w_tmp;
+  int *w_msk = (int *)(w_tmp + 512);
+  __bang_write_value(w_acc, 64, -INFINITY);
+  bool saw_plus_zero = false;
+  for (int off = 0; off < count; off += 512) {
+    int valid = (count - off < 512) ? (count - off) : 512;
+    if (valid < 512 || (((unsigned long)(input + off)) & 63UL) != 0) {
+      __bang_write_value(w_max, 512, -INFINITY);
+      __sync_compute();
+      __memcpy(w_max, input + off, valid * sizeof(float), NRAM2NRAM);
+      __sync_io();
+    } else {
+      __bang_add_scalar(w_max, (float *)(input + off), 0.0f, 512);
+    }
+    __bang_eq_scalar(w_msk, (const int *)w_max, 0, 512);
+    __bang_int322float((float *)w_msk, w_msk, 512, 0);
+    if (__bang_count((float *)w_msk, valid) > 0)
+      saw_plus_zero = true;
+    __bang_band_scalar(w_msk, (const int *)w_max, 0x7fffffff, 512);
+    __bang_lt_scalar(w_msk, w_msk, 0x7f800001, 512);
+    __bang_mul_scalar(w_msk, w_msk, -1, 512);
+    __bang_band((char *)w_max, (const char *)w_max, (const char *)w_msk,
+                512 * 4);
+    __bang_bnot((char *)w_msk, (const char *)w_msk, 512 * 4);
+    __bang_band_scalar(w_msk, w_msk, (int)0xff800000U, 512);
+    __bang_bor((char *)w_max, (const char *)w_max, (const char *)w_msk,
+               512 * 4);
+    __bang_maxpool(w_acc + 32, w_max, 32, 1, 16, 1, 16, 1, 1);
+    __bang_maxequal(w_acc, w_acc, w_acc + 32, 32);
+  }
+  __bang_argmax(w_acc + 32, w_acc, 32);
+  __sync_compute();
+  union {
+    float f;
+    unsigned u;
+  } res;
+  res.f = ((volatile float *)w_acc)[32];
+  if (res.u == 0x80000000U && saw_plus_zero)
+    return 0.0f;
+  return res.f;
 }
 
 __mlu_func__ void group_max_num(float *out, float *scratch, const float *input,
                                 int members, int pitch, int live) {
-  if (((unsigned long)out % 64 == 0) && members >= 32 && (members % 32 == 0) && live == pitch &&
-      (pitch % 32 == 0)) {
+  if (((unsigned long)out % 64 == 0) && members >= 32 && (members % 32 == 0) &&
+      live == pitch && (pitch % 32 == 0)) {
     int n = members * pitch;
     __bang_transpose(scratch, input, members, pitch);
     __bang_maxpool(out, scratch, members, pitch, 1, pitch, 1, 1, 1);
@@ -110,41 +166,36 @@ __mlu_func__ void group_max_num(float *out, float *scratch, const float *input,
     __bang_ge_scalar((int *)scratch, (const int *)scratch, 0x7f800001, n);
     __bang_int322float(scratch, (const int *)scratch, n, 0);
     if (__bang_count(scratch, n) == 0) {
-      __bang_band_scalar((int *)scratch, (const int *)out, 0x7fffffff, members);
-      __bang_sub_scalar((int *)scratch, (const int *)scratch, 0x00800000,
-                        members);
-      __bang_ge_scalar((unsigned int *)scratch, (const unsigned int *)scratch,
-                       0x7f000001u, members);
+      __bang_eq_scalar((int *)scratch, (const int *)out, (int)0x80000000U,
+                       members);
       __bang_int322float(scratch, (const int *)scratch, members, 0);
       if (__bang_count(scratch, members) == 0)
         return;
     }
   }
-  if (members > 1 && live == pitch && (pitch % 32 == 0)) {
-    __bang_maxpool(scratch, input, 32, members, pitch / 32, 1, pitch / 32, 1,
-                   1);
-    for (int j = 0; j < members; ++j)
-      __bang_argmax(scratch + j * 32, scratch + j * 32, 32);
-    __sync_compute();
-    bool allNormal = true;
-    for (int j = 0; j < members; ++j) {
-      if (isnan(((volatile const float *)input)[j * pitch])) {
-        allNormal = false;
-        break;
+  if (members > 1 && live == pitch && pitch >= 64 && (pitch % 64 == 0) &&
+      (((unsigned long)input | (unsigned long)scratch) & 63UL) == 0) {
+    __nram__ float w_acc[64] __attribute__((aligned(128)));
+    __nram__ float w_tmp[1024] __attribute__((aligned(128)));
+    if (vec_all_non_nan_aligned(input, members * pitch, w_acc)) {
+      __bang_maxpool(scratch, (float *)input, 32, members, pitch / 32, 1,
+                     pitch / 32, 1, 1);
+      for (int j = 0; j < members; ++j)
+        __bang_argmax(scratch + j * 32, scratch + j * 32, 32);
+      __sync_compute();
+      for (int j = 0; j < members; ++j) {
+        union {
+          float f;
+          unsigned u;
+        } pk;
+        pk.f = ((volatile float *)(scratch + j * 32))[0];
+        if (pk.u == 0x80000000U &&
+            vec_has_pos_zero_aligned(input + j * pitch, pitch, w_tmp))
+          pk.f = 0.0f;
+        out[j] = pk.f;
       }
-      union {
-        float f;
-        unsigned u;
-      } high;
-      high.f = ((volatile float *)(scratch + j * 32))[0];
-      unsigned mag = high.u & 0x7fffffff;
-      if (mag >= 0x00800000 && mag <= 0x7f800000)
-        out[j] = high.f;
-      else
-        allNormal = false;
-    }
-    if (allNormal)
       return;
+    }
   }
   for (int j = 0; j < members; ++j)
     out[j] = row_max_num(scratch, input + j * pitch, live);

@@ -396,7 +396,7 @@ void rowContracts(Unit &unit) {
       "NRAM f32 pitched input, NRAM f32 scratch, per-member f32 output",
       "64-byte aligned NRAM input and scratch, naturally aligned per-member f32 output", "f32",
       "writes NRAM scratch and per-member f32 reduction results",
-      "sumpool+reduce_sum or maxpool+argmax with IEEE NaN/subnormal fallback",
+      "sumpool+reduce_sum or maxpool+argmax with vector NaN masking and signed-zero disambiguation",
       makeTyped(6, 6, 0, {STK::F32, STK::I64}, {}, {STK::F32},
                 EffectMask::ReadWrite, 4, std::nullopt),
       [](Operation *op) {
@@ -810,8 +810,8 @@ void rowContracts(Unit &unit) {
       "NRAM half destination, float source, lane count", "contiguous NRAM",
       "f32", "read source, write destination",
       "IEEE binary16 roundTiesToEven including subnormals and negative zero; "
-      "cncc 4.7.2 bang_device_functions_decls.h __bang_float2half_rn and "
-      "bang_math_decls.h __cn_vector_cast_f32_to_f16_rn",
+      "cncc 4.7.2 bang_device_functions_decls.h __bang_float2half_rn with "
+      "vector sign-bit preservation for FP32 -0.0f",
       makeTyped(3, 3, 0, {STK::F16, STK::F32, STK::I64}, {}, {},
                 EffectMask::ReadWrite, 2, 1),
       [=](Operation *op) {

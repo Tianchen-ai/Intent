@@ -1,24 +1,44 @@
-// cncc 4.7.2, mtp_372: __bang_float2half_rn rounds even, including
-// halfway and subnormal results, but converts FP32 -0 to FP16 +0.
-// bang_math_decls.h defines the signed-zero behavior of the SDK RN cast.
+// cncc 4.7.2, mtp_372: __bang_float2half_rn rounds ties-to-even across normal,
+// subnormal, underflow, overflow, and NaN inputs, losing the sign bit only on
+// FP32 -0.0f (0x80000000 -> 0x0000). Extract the input sign bit in vector
+// lanes and OR 0x8000 into the converted FP16 result without SDK fallback.
 __mlu_func__ void narrow_half_rn(half *dst, const float *src, int lanes) {
-  if (!lanes)
+  if (lanes <= 0)
     return;
-  unsigned long output = (unsigned long)dst, input = (unsigned long)src;
-  if (lanes % 128 == 0 && ((output | input) & 63UL) == 0 &&
-      (output + 2UL * lanes <= input || input + 4UL * lanes <= output)) {
-    // The signed integer representation of -0 is INT32_MIN. Comparing
-    // paired minima needs one predicate per two inputs, exactly the size
-    // of the output tile, and only one reduction across the vector.
-    int *mask = (int *)dst;
-    const int *bits = (const int *)src;
-    int halfCount = lanes / 2;
-    __bang_minequal(mask, bits, bits + halfCount, halfCount);
-    __bang_eq_scalar(mask, mask, (int)0x80000000u, halfCount);
-    if (!__bang_count(mask, halfCount)) {
-      __bang_float2half_rn(dst, src, lanes);
-      return;
+  __nram__ int w32[1024] __attribute__((aligned(128)));
+  __nram__ short w16[1024] __attribute__((aligned(128)));
+  unsigned long out_addr = (unsigned long)dst, in_addr = (unsigned long)src;
+  bool aligned_disjoint =
+      ((out_addr | in_addr) & 63UL) == 0 &&
+      (out_addr + 2UL * (unsigned long)lanes <= in_addr ||
+       in_addr + 4UL * (unsigned long)lanes <= out_addr);
+
+  int full = aligned_disjoint ? ((lanes / 128) * 128) : 0;
+  if (full > 0) {
+    __bang_float2half_rn(dst, (float *)src, full);
+    for (int off = 0; off < full; off += 1024) {
+      int ch = (full - off < 1024) ? (full - off) : 1024;
+      __bang_lt_scalar(w32, (const int *)(src + off), 0, ch);
+      __bang_int322int16(w16, w32, ch, 0, 0);
+      __bang_mul_scalar(w16, w16, (short)-32768, ch);
+      __bang_bor((char *)(dst + off), (const char *)(dst + off),
+                 (const char *)w16, ch * 2);
     }
   }
-  __cn_vector_cast_f32_to_f16_rn(lanes, dst, src);
+  for (int off = full; off < lanes; off += 1024) {
+    int rem = (lanes - off < 1024) ? (lanes - off) : 1024;
+    int ch = ((rem + 127) / 128) * 128;
+    __bang_write_value((float *)w32, ch, 0.0f);
+    __sync_compute();
+    __memcpy(w32, src + off, rem * sizeof(float), NRAM2NRAM);
+    __sync_io();
+    __bang_float2half_rn((half *)w16, (float *)w32, ch);
+    __bang_lt_scalar(w32, w32, 0, ch);
+    __bang_int322int16((short *)w32, w32, ch, 0, 0);
+    __bang_mul_scalar((short *)w32, (short *)w32, (short)-32768, ch);
+    __bang_bor((char *)w16, (const char *)w16, (const char *)w32, ch * 2);
+    __sync_compute();
+    __memcpy(dst + off, w16, rem * sizeof(half), NRAM2NRAM);
+    __sync_io();
+  }
 }
