@@ -169,7 +169,7 @@ std::optional<Panel> match(BlockArgument arg, ArrayRef<int64_t> dims,
 }
 
 void packHost(OpBuilder &b, Operation &team, const Panel &p, int64_t elements,
-              ArrayRef<Attribute> cleanup, StringRef name) {
+              ArrayRef<Attribute> cleanup, StringRef name, bool checkValues) {
   auto loc = team.getLoc();
   auto s = [&](StringRef k, const std::string &v) {
     return b.getNamedAttr(k, b.getStringAttr(v));
@@ -201,7 +201,6 @@ void packHost(OpBuilder &b, Operation &team, const Panel &p, int64_t elements,
              flag("x86_simd", false), s("schedule", "static"), s("if_cond", ""),
              s("num_threads", "")},
             false, true);
-  bool checkValues = p.dynamic && !p.transpose;
   if (checkValues)
     packLoop->setAttr("or_reduction", b.getStringAttr("nonfinite_values"));
   body(packLoop);
@@ -366,11 +365,13 @@ void lowerInvocationPanels(
     ranks[slot] = shape.size();
     auto name = b.getStringAttr("packed_" + std::to_string(slot));
     args[slot] = name;
-    checkedValues |= p->dynamic && !p->transpose;
+    auto guarded = call->getAttrOfType<IntegerAttr>("finite_slot");
+    bool checkValues = guarded && guarded.getInt() == slot;
+    checkedValues |= checkValues;
     packHost(b, team, *p,
              std::accumulate(dims.begin(), dims.end(), int64_t(1),
                              std::multiplies<>()),
-             cleanup, name.getValue());
+             cleanup, name.getValue(), checkValues);
     cleanup.push_back(name);
   }
   if (checkedValues) {

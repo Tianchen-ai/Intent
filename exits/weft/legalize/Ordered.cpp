@@ -377,6 +377,8 @@ struct TiledTwoPassPlan {
 };
 
 struct OrderedLowerer {
+  Value finiteView;
+  TaskTerm minimumPackedTokens;
   func::FuncOp fn;
   Operation &space;
   OpBuilder &b;
@@ -1922,7 +1924,11 @@ struct OrderedLowerer {
                 tile, "si64");
         clampedUb = bin("add", lb64, bin("mul", n, tile, "si64"), "si64");
       }
-      return castOp(clampedUb, "index");
+      auto clipped = castOp(clampedUb, "index");
+      if (minimumPackedTokens.v)
+        return sel(cmp("gt", minimumPackedTokens, clipped, "i1"),
+                   origUbTerm, clipped, "index");
+      return clipped;
     };
 
     auto extractScalarLanes = [&](TaskTerm vec, Value ssaVal) {
@@ -3764,6 +3770,14 @@ struct OrderedLowerer {
     StringRef kind = op.getName().stripDialect();
     if (kind == "end" || name == "cpu.local_buffer")
       return success();
+    if (name == "cpu.all_finite") {
+      if (finiteView != op.getOperand(0) || !minimumPackedTokens.v)
+        return op.emitError("missing packed finiteness bound");
+      auto finite = cmp("eq", minimumPackedTokens, idx(0), "i1");
+      for (int64_t l = laneStart; l < laneStart + activeLanes; ++l)
+        lanes[l][op.getResult(0)] = finite;
+      return success();
+    }
 
     if (name == "scf.yield") {
       SmallVector<Value> yVals;
@@ -4453,7 +4467,11 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   if (emptyExtent)
     shapeSyms.push_back(b.getStringAttr("EMPTY"));
   bool prefixContraction = space.hasAttr("cpu.prefix_contraction");
-  if (prefixContraction)
+  for (Operation &op : space.getRegion(0).front())
+    if (op.getName().getStringRef() == "cpu.all_finite")
+      lowerer.finiteView = op.getOperand(0);
+  bool guardValues = prefixContraction || bool(lowerer.finiteView);
+  if (guardValues)
     shapeSyms.push_back(b.getStringAttr("MIN_VALUE_TOKENS"));
 
   OperationState progSt(loc, "weft_host.owner_program");
@@ -4493,8 +4511,10 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   if (emptyExtent)
     tkBb.addArgument(b.getIndexType(), loc);
   Value minimumValueTokens;
-  if (prefixContraction)
+  if (guardValues)
     minimumValueTokens = tkBb.addArgument(b.getIndexType(), loc);
+  if (lowerer.finiteView)
+    lowerer.minimumPackedTokens = {minimumValueTokens, "index"};
   tkBb.addArgument(b.getIndexType(), loc); // root_domain
 
   b.setInsertionPointToEnd(&tkBb);
@@ -4796,9 +4816,14 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
           b.getNamedAttr("empty_extent", b.getBoolAttr(emptyExtent)),
           b.getNamedAttr("stride_exprs", b.getArrayAttr(strideExprs))});
   // Without a packed value panel, retain the complete token reduction.
-  if (prefixContraction)
+  if (guardValues) {
+    auto slot = lowerer.finiteView ? cast<BlockArgument>(lowerer.finiteView).getArgNumber()
+                                   : cast<BlockArgument>(tiledPlan.vMem).getArgNumber();
+    auto dims = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "cpu.shape");
+    ownerCall->setAttr("finite_slot", b.getI64IntegerAttr(slot));
     ownerCall->setAttr("extra_shape_args", b.getArrayAttr({
-        b.getStringAttr(std::to_string(tiledPlan.KExt))}));
+        b.getStringAttr(std::to_string(dims[dims.size() - 2]))}));
+  }
   makeOp(b, loc, "end");
 
   if (managed) {
