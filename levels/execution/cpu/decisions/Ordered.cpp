@@ -3,6 +3,7 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedGeometry.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
+#include "intentdsl/levels/execution/cpu/ir/PrefixContraction.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
@@ -141,7 +142,7 @@ LogicalResult verifyOwnerGrain(func::FuncOp fn, Operation &space,
   auto window = space.getAttrOfType<IntegerAttr>("cpu.batch_score_window");
   if (window &&
       (!batch || batch.getInt() < 2 || !repeat || window.getInt() <= 0 ||
-       (!space.hasAttr("cpu.online_normalization") &&
+       (!space.hasAttr("cpu.online_normalization") && !space.hasAttr("cpu.prefix_contraction") &&
         window.getInt() >
             scoreSlotLimit(*p.services.get<RowMachine>()) / batch.getInt())))
     return space.emitError("invalid private score window");
@@ -172,6 +173,11 @@ LogicalResult verifyOwnerGrain(func::FuncOp fn, Operation &space,
   auto valuePanel = valueWidth && dotPanel
                         ? orderedValuePanel(space, *facts, *dotPanel)
                         : std::nullopt;
+  if (space.hasAttr("cpu.prefix_contraction") &&
+      (online || !scoreTile || !valuePanel || !inner || !batch ||
+       !acceptsPrefixContraction(space, *facts, *p.services.get<RowMachine>(),
+                                 inner.getInt(), batch.getInt(), *valuePanel)))
+    return space.emitError("prefix contraction requires matching aligned causal folds");
   if (valueWidth && (!scoreTile || !valuePanel || !valuePanel->supported(p) ||
                      !window || window.getInt() < valuePanel->tokens ||
                      valuePanel->columns != valueWidth.getInt()))
@@ -670,7 +676,7 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
   auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
   if (window &&
       (!batch || batch.getInt() < 2 || window.getInt() <= 0 ||
-       (!space.hasAttr("cpu.online_normalization") &&
+       (!space.hasAttr("cpu.online_normalization") && !space.hasAttr("cpu.prefix_contraction") &&
         window.getInt() >
             scoreSlotLimit(*p.services.get<RowMachine>()) / batch.getInt())))
     return space.emitError("invalid materialized score window");
@@ -921,6 +927,7 @@ void ownerTasks(Unit &u) {
         bool brg = bool(d.get("engine"));
         auto tile = d.getAs<IntegerAttr>("score_tile");
         bool online = d.contains("online");
+        bool prefix = d.contains("prefix");
         auto panel = brg ? cpu::selectOrderedDot(*o, p, inner.getInt(), w)
                          : std::nullopt;
         auto valueWidth = d.getAs<IntegerAttr>("value_width");
@@ -929,6 +936,10 @@ void ownerTasks(Unit &u) {
                                     *o, *p.services.get<CallFacts>(), *panel)
                               : std::nullopt;
         if (!reuse || reuse->axis != inner.getInt() ||
+            (prefix && (online || !valuePanel || !tile ||
+                        tile.getInt() != p.services.get<cpu::RowMachine>()->orderedDotTokens ||
+                        !cpu::acceptsPrefixContraction(*o, *p.services.get<CallFacts>(),
+                             *p.services.get<cpu::RowMachine>(), inner.getInt(), w, *valuePanel))) ||
             (valueWidth &&
              (!valuePanel || !valuePanel->supported(p) || !retained ||
               valuePanel->columns != valueWidth.getInt() ||
@@ -944,7 +955,7 @@ void ownerTasks(Unit &u) {
               o->getParentOfType<func::FuncOp>()->getAttrOfType<StringAttr>(
                   "kir.normalization") != "online-eligible")) ||
             d.size() != (retained ? 4u : 3u) + 2 * brg + bool(valueWidth) +
-                            d.contains("online") ||
+                            d.contains("online") + prefix ||
             w < 2 || !llvm::isPowerOf2_64(w) ||
             w > (d.contains("value_width")
                      ? std::max(p.services.get<cpu::RowMachine>()
@@ -958,7 +969,7 @@ void ownerTasks(Unit &u) {
             reuse->extent % w ||
             (retained &&
              (retained.getInt() <= 0 ||
-              (!online &&
+              (!online && !prefix &&
                retained.getInt() >
                    cpu::scoreSlotLimit(*p.services.get<cpu::RowMachine>()) /
                        w) ||
@@ -1004,7 +1015,8 @@ void ownerTasks(Unit &u) {
                            ? "-" + std::to_string(tile.getInt())
                            : "") +
                       (d.contains("value_width") ? "-pv" : "") +
-                      (d.contains("online") ? "-online" : "") ||
+                      (d.contains("online") ? "-online" : "") +
+                      (d.contains("prefix") ? "-prefix" : "") ||
           c.topology !=
               (shared ? "shared-interval-owners" : "retained-scores") ||
           c.preconditions != std::vector<std::string>{"exclusive-output"})
@@ -1119,6 +1131,8 @@ void ownerTasks(Unit &u) {
         usePV = d.contains("value_width");
         if (d.contains("online"))
           o->setAttr("cpu.online_normalization", b.getUnitAttr());
+        if (d.contains("prefix"))
+          o->setAttr("cpu.prefix_contraction", b.getUnitAttr());
         if (useBrgemm)
           o->setAttr("cpu.score_tile", d.get("score_tile"));
         ownerBatch = d.getAs<IntegerAttr>("batch").getInt();

@@ -109,6 +109,10 @@ TerminalPrinter weftTerminalPrinter() {
       "%$r0=\"weft_kernel.reduce\"(%$0) <{{axis={axis}:i64,kind=\"{kind}\"}}>:({in_type})->{val_type}");
   rules["weft_host.task_scan_yield"] =
       PrintRule::format("\"weft_kernel.scan_yield\"(%$0):({val_type})->()");
+  rules["weft_host.task_local_shape"] = PrintRule::format(
+      "%$r0=\"weft_kernel.local_shape\"(%$0) <{{id={id}:i64}}>:(index)->index");
+  rules["weft_host.task_dynamic_iota"] = PrintRule::format(
+      "%$r0=\"weft_kernel.iota\"(%$0) <{{start=0:i64,end=-1:i64}}>:(index)->{val_type}");
   rules["weft_host.task_iota"] = PrintRule::format(
       "%$r0=\"weft_kernel.iota\"() <{{end={end}:i64,start={start}:i64}}>:()->{val_type}");
   rules["weft_host.task_local_alloc"] = PrintRule::format(
@@ -464,12 +468,20 @@ TerminalPrinter weftTerminalPrinter() {
                    opArgs.push_back(irId(view.operand(1 + idx)));
                    opTys.push_back("index");
                  }
+                 auto resultExtents = extStrs;
+                 unsigned operand = 1 + exts.size();
+                 for (auto [i, extent] : llvm::enumerate(exts.asArrayRef()))
+                   if (extent < 0) {
+                     extStrs[i] = "-1";
+                     opArgs.push_back(irId(view.operand(operand++)));
+                     opTys.push_back("index");
+                   }
                  std::string outSlTy = slTy;
                  auto bracket = outSlTy.rfind(">,[");
                  if (bracket != std::string::npos) {
                    auto close = outSlTy.find(']', bracket + 2);
                    outSlTy.replace(bracket + 2, close - (bracket + 2) + 1,
-                                   "[" + llvm::join(extStrs, ",") + "]");
+                                   "[" + llvm::join(resultExtents, ",") + "]");
                  }
                  c.line(subId + "=\"weft_kernel.subview\"(" +
                         llvm::join(opArgs, ",") + ") <{extents=array<i64:" +
@@ -1170,6 +1182,8 @@ TerminalPrinter weftTerminalPrinter() {
             std::string pragma =
                 "#pragma omp for schedule(" +
                 (sched.empty() ? std::string("static") : sched) + ")";
+            if (auto reduction = view.attrOfType<StringAttr>("or_reduction"))
+              pragma += " reduction(|:" + reduction.str() + ")";
             if (nowait)
               pragma += " nowait";
             c.line(pragma);
@@ -1475,6 +1489,9 @@ TerminalPrinter weftTerminalPrinter() {
                args.push_back("(size_t)(" + view.operand(1).str() + ")");
                if (view.attrOfType<BoolAttr>("empty_extent").getValue())
                  args.push_back("(size_t)0ULL");
+               if (auto shapes = view.attrOfType<ArrayAttr>("extra_shape_args"))
+                 for (Attribute a : shapes)
+                   args.push_back("(size_t)(" + cast<StringAttr>(a).str() + ")");
                for (Attribute a : view.attrOfType<ArrayAttr>("stride_exprs"))
                  args.push_back("(size_t)(" + cast<StringAttr>(a).str() + ")");
                c.line(view.attrOfType<StringAttr>("sym_name").str() +

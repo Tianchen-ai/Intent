@@ -1,6 +1,7 @@
 #include "intentdsl/levels/execution/cpu/cost/PanelLayout.h"
 #include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
+#include "intentdsl/levels/execution/cpu/ir/PrefixContraction.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -16,41 +17,8 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
                    int64_t tile) {
   using namespace mlir;
   auto loop = panel.record->getParentOfType<scf::ForOp>();
-  if (!loop || loop.getNumRegionIterArgs() != 1 || owners <= 0 ||
-      owners % batch || !llvm::isPowerOf2_64(tile) ||
-      !llvm::isPowerOf2_64(batch))
-    return panel.keys;
-  auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
-  auto maximum = yield.getOperand(0).getDefiningOp<arith::MaxNumFOp>();
-  if (!maximum)
-    return panel.keys;
-  Value carry = loop.getRegionIterArgs().front();
-  Value masked = maximum.getLhs() == carry   ? maximum.getRhs()
-                 : maximum.getRhs() == carry ? maximum.getLhs()
-                                             : Value{};
-  if (!masked)
-    return panel.keys;
-  Value pred, inactive;
-  if (auto branch = masked.getDefiningOp<scf::IfOp>();
-      branch && !branch.getElseRegion().empty()) {
-    pred = branch.getCondition();
-    inactive = branch.elseYield().getOperand(0);
-  } else if (auto sel = masked.getDefiningOp<arith::SelectOp>()) {
-    pred = sel.getCondition();
-    inactive = sel.getFalseValue();
-  }
-  auto cmp = pred ? pred.getDefiningOp<arith::CmpIOp>() : arith::CmpIOp{};
-  auto cst = inactive ? inactive.getDefiningOp<arith::ConstantOp>()
-                      : arith::ConstantOp{};
-  auto value = cst ? dyn_cast<FloatAttr>(cst.getValue()) : FloatAttr{};
-  if (!cmp || !value || !value.getValue().isNegInfinity())
-    return panel.keys;
-  Value iv = loop.getInductionVar();
-  bool prefix = (cmp.getLhs() == owner && cmp.getRhs() == iv &&
-                 cmp.getPredicate() == arith::CmpIPredicate::sge) ||
-                (cmp.getLhs() == iv && cmp.getRhs() == owner &&
-                 cmp.getPredicate() == arith::CmpIPredicate::sle);
-  if (!prefix)
+  if (owners <= 0 || owners % batch || !llvm::isPowerOf2_64(tile) ||
+      !llvm::isPowerOf2_64(batch) || !intentdsl::cpu::causalMaximum(loop, owner))
     return panel.keys;
   // Sum ceil(min(j * batch, K) / tile) over complete query batches j.
   // Group equal rounded extents instead of scanning a potentially long axis.
@@ -110,6 +78,7 @@ void ownerCost(Unit &u) {
               cache && cache.contains("score_tile")
                   ? cache.getAs<mlir::IntegerAttr>("score_tile").getInt()
                   : rm->orderedDotTokens;
+          bool prefix = cache && cache.contains("prefix");
           // The streamed backend uses a sequence of hardware tiles; extra
           // owners beyond AMX's 16 physical tile rows issue more multiplies.
           constexpr int64_t amxTileRows = 16;
@@ -118,7 +87,7 @@ void ownerCost(Unit &u) {
           if (panel && shared && rm->orderedDotTokens && cache &&
               cache.contains("window")) {
             auto owner = o->getRegion(0).front().getArgument(shared->axis);
-            keySpan = meanKeySpan(*panel, owner, shared->extent, batch, tile);
+            keySpan = meanKeySpan(*panel, owner, shared->extent, batch, prefix ? batch : tile);
             e.terms["mean_key_span"] = {keySpan, "count"};
           }
           if (panel) {
@@ -151,6 +120,11 @@ void ownerCost(Unit &u) {
               double tileTrips = keySpan == panel->keys
                                      ? std::ceil(keySpan / tokens)
                                      : keySpan / tokens;
+              // Both contractions consume one dynamic prefix per owner group.
+              if (prefix) {
+                tileTrips = 1;
+                e.terms["prefix_contraction_keys"] = {keySpan, "count"};
+              }
               double panels = std::ceil(double(n) / batch) * tileTrips;
               double pack = panels * batch * panel->depth * sizeof(uint16_t);
               // AMX reduces BF16 pairs across a complete owner tile. Every
@@ -164,7 +138,8 @@ void ownerCost(Unit &u) {
               // owner task instead keeps its transposed query panel across
               // keys.
               if (rm->orderedDotTokens) {
-                double packedElements = panels * tokens * panel->depth;
+                double panelTokens = prefix ? keySpan : tokens;
+                double packedElements = panels * panelTokens * panel->depth;
                 double scalarRate = rateVal / (rm->vectorBits / 32);
                 auto packingWork = [&](mlir::Operation *read, bool transpose,
                                        double repeated) {
@@ -190,8 +165,8 @@ void ownerCost(Unit &u) {
                 if (auto cols = cache.getAs<mlir::IntegerAttr>("value_width")) {
                   // Two separately lowered vendor calls exchange FP32 scores
                   // and BF16 weights through dense payload and validity arrays.
-                  double scoreEntries = panels * batch * tokens;
-                  double valueEntries = panels * tokens * cols.getInt();
+                  double scoreEntries = panels * batch * panelTokens;
+                  double valueEntries = panels * panelTokens * cols.getInt();
                   double packedBytes =
                       2. * scoreEntries *
                       (sizeof(float) + sizeof(uint16_t) + 2 * sizeof(uint8_t));
@@ -205,15 +180,22 @@ void ownerCost(Unit &u) {
                                     (sizeof(float) + sizeof(uint8_t));
                   // The score and value projections execute in different loops.
                   double scoreLive =
-                      double(batch) * tokens *
+                      double(batch) * panelTokens *
                           (sizeof(float) + sizeof(uint8_t)) +
-                      double(batch + tokens) * panel->depth * sizeof(uint16_t);
+                      (batch + panelTokens) * panel->depth * sizeof(uint16_t);
                   double valueLive =
                       outBytes +
-                      double(batch) * tokens *
+                      double(batch) * panelTokens *
                           (sizeof(uint16_t) + sizeof(uint8_t)) +
-                      double(tokens) * cols.getInt() * sizeof(uint16_t);
+                      panelTokens * cols.getInt() * sizeof(uint16_t);
                   bool online = cache.contains("online");
+                  if (prefix) {
+                    // The same invocation passes a contiguous dynamic score
+                    // matrix directly to max/exp/PV; no per-token-tile replay.
+                    packedBytes = scoreEntries * (sizeof(float) + sizeof(uint16_t));
+                    gather = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns").value_or(bwVal);
+                    scatter = intentdsl::quantity(ctx, "write_1_private_bw", "B/ns").value_or(bwVal);
+                  }
                   if (online) {
                     // The projected QK tile feeds the weight expression in
                     // the same iteration. Its pointwise rescaling of C walks

@@ -344,6 +344,8 @@ struct TiledTwoPassPlan {
   bool causalInclusive = true;
   bool hasScoreBuffer = false;
   bool online = false;
+  int64_t prefixShape = 0;
+  Value minimumValueTokens;
   int64_t scoreSlots = 0;
   bool windowGuarded = false;
 
@@ -624,9 +626,12 @@ struct OrderedLowerer {
   }
 
   TaskTerm subview2D(TaskTerm baseSl, Value off0, Value off1, int64_t ext0,
-                     int64_t ext1, bool admit, StringRef valTy) {
+                     int64_t ext1, bool admit, StringRef valTy, Value extent = {}) {
+    SmallVector<Value> operands{baseSl.v, off0, off1};
+    if (extent)
+      operands.push_back(extent);
     Value res =
-        makeOp(b, loc, "task_subview", {baseSl.v, off0, off1},
+        makeOp(b, loc, "task_subview", operands,
                {b.getIndexType()},
                {b.getNamedAttr("static_extent", b.getI64IntegerAttr(ext0)),
                 b.getNamedAttr("static_extents",
@@ -1545,6 +1550,7 @@ struct OrderedLowerer {
                                       TaskTerm iotaOwn64, TaskTerm iotaTok64,
                                       TaskTerm qSlotOff, TaskTerm tileSlotOff) {
     const int64_t B = batch, T = plan.tokenTile;
+    const std::string tokenDim = std::to_string(plan.prefixShape ? -plan.prefixShape : T);
     const std::string vecBTy = "!weft_kernel.value<f32,[" + std::to_string(B) +
                                "],[" + std::to_string(plan.axOwn) + "]>";
     const std::string maskBTy = "!weft_kernel.value<i1,[" + std::to_string(B) +
@@ -1553,21 +1559,21 @@ struct OrderedLowerer {
                                 std::to_string(B) + "],[" +
                                 std::to_string(plan.axOwn) + "]>";
     const std::string si64TTy = "!weft_kernel.value<si64,[" +
-                                std::to_string(T) + "],[" +
+                                tokenDim + "],[" +
                                 std::to_string(plan.axTok) + "]>";
-    const std::string vecTTy = "!weft_kernel.value<f32,[" + std::to_string(T) +
+    const std::string vecTTy = "!weft_kernel.value<f32,[" + tokenDim +
                                "],[" + std::to_string(plan.axTok) + "]>";
     const std::string scoreMatTy =
         "!weft_kernel.value<f32,[" + std::to_string(B) + "," +
-        std::to_string(T) + "],[" + std::to_string(plan.axOwn) + "," +
+        tokenDim + "],[" + std::to_string(plan.axOwn) + "," +
         std::to_string(plan.axTok) + "]>";
     const std::string maskMatTy =
         "!weft_kernel.value<i1,[" + std::to_string(B) + "," +
-        std::to_string(T) + "],[" + std::to_string(plan.axOwn) + "," +
+        tokenDim + "],[" + std::to_string(plan.axOwn) + "," +
         std::to_string(plan.axTok) + "]>";
     const std::string si64MatTy =
         "!weft_kernel.value<si64,[" + std::to_string(B) + "," +
-        std::to_string(T) + "],[" + std::to_string(plan.axOwn) + "," +
+        tokenDim + "],[" + std::to_string(plan.axOwn) + "," +
         std::to_string(plan.axTok) + "]>";
     const std::string qElem =
         scalarType(cast<MemRefType>(plan.qMem.getType()).getElementType());
@@ -1582,11 +1588,11 @@ struct OrderedLowerer {
     const std::string kElem =
         scalarType(cast<MemRefType>(plan.kMem.getType()).getElementType());
     const std::string kRawMatTy =
-        "!weft_kernel.value<" + kElem + ",[" + std::to_string(T) + "," +
+        "!weft_kernel.value<" + kElem + ",[" + tokenDim + "," +
         std::to_string(plan.D) + "],[" + std::to_string(plan.axTok) + "," +
         std::to_string(plan.axD) + "]>";
     const std::string kF32MatTy =
-        "!weft_kernel.value<f32,[" + std::to_string(T) + "," +
+        "!weft_kernel.value<f32,[" + tokenDim + "," +
         std::to_string(plan.D) + "],[" + std::to_string(plan.axTok) + "," +
         std::to_string(plan.axD) + "]>";
     const std::string kRaw1DTy =
@@ -1598,11 +1604,11 @@ struct OrderedLowerer {
     const std::string vElem =
         scalarType(cast<MemRefType>(plan.vMem.getType()).getElementType());
     const std::string vRawMatTy =
-        "!weft_kernel.value<" + vElem + ",[" + std::to_string(T) + "," +
+        "!weft_kernel.value<" + vElem + ",[" + tokenDim + "," +
         std::to_string(plan.DV) + "],[" + std::to_string(plan.axTok) + "," +
         std::to_string(plan.axDV) + "]>";
     const std::string vF32MatTy =
-        "!weft_kernel.value<f32,[" + std::to_string(T) + "," +
+        "!weft_kernel.value<f32,[" + tokenDim + "," +
         std::to_string(plan.DV) + "],[" + std::to_string(plan.axTok) + "," +
         std::to_string(plan.axDV) + "]>";
     const std::string vRaw1DTy =
@@ -2006,6 +2012,44 @@ struct OrderedLowerer {
           }
         }
 
+        if (plan.prefixShape) {
+          TaskTerm minimum{plan.minimumValueTokens, "index"};
+          auto count = sel(cmp("gt", minimum, ub, "i1"), minimum, ub, "index");
+          auto limit = makeOp(b, loc, "task_local_shape", {count.v}, {b.getIndexType()},
+                              {b.getNamedAttr("id", b.getI64IntegerAttr(plan.prefixShape))})->getResult(0);
+          TaskTerm length{limit, "index"};
+          auto multiple = cmp("eq", bin("mod", length, idx(2), "index"), c0, "i1");
+          makeOp(b, loc, "task_assume", {multiple.v});
+          auto tokenIndex = "!weft_kernel.value<index,[" + tokenDim + "],[" +
+                            std::to_string(plan.axTok) + "]>";
+          auto ramp = makeOp(b, loc, "task_dynamic_iota", {limit}, {b.getIndexType()},
+                             {b.getNamedAttr("val_type", b.getStringAttr(tokenIndex))})->getResult(0);
+          iotaTok64 = castOp({ramp, tokenIndex}, si64TTy);
+          auto keys = subview2D(kSl2D, lb.v, c0.v, -plan.prefixShape, plan.D, true, kRawMatTy, limit);
+          auto scores = applyScoreAffine2D(outerContractOp(qForContract, keys, plan.axD,
+                                           scoreMatTy, plan.scoreEngine), lb);
+          auto validScores = cmp(causalPred, boundVec64, iotaTok64, maskMatTy);
+          peakVec = reduceOp(sel(validScores, scores, ninfS, scoreMatTy), "max", 1, vecBTy);
+          auto delta = applyPostSubScale(bin("sub", scores, peakVec, scoreMatTy), scoreMatTy);
+          auto weights = sel(validScores, expWeight(delta, zeroS, scoreMatTy, maskMatTy),
+                             zeroS, scoreMatTy);
+          massVec = reduceOp(weights, "add", 1, vecBTy);
+          auto narrowedTy = scoreMatTy;
+          narrowedTy.replace(narrowedTy.find("<f32,") + 1, 3, scalarType(*plan.weightRoundType));
+          auto narrow = castOp(weights, narrowedTy);
+          SmallVector<Value> coordinates;
+          for (auto [pos, c] : llvm::enumerate(plan.vCoords))
+            if (int64_t(pos) != plan.vTokCoordPos)
+              coordinates.push_back(c);
+          auto vView = slice2D(plan.vMem, coordinates, plan.vTokMemAx, plan.vVecMemAx);
+          auto v = subview2D(vView, lb.v, c0.v, -plan.prefixShape, plan.DV, true, vRawMatTy, limit);
+          outMat = outerContractOp(narrow, v, plan.axTok, outMatTy, plan.valueEngine);
+          if (llvm::any_of(plan.loop1.getResult(0).getUsers(),
+                           [&](Operation *u) { return !plan.stage2Op->isAncestor(u); }))
+            extractScalarLanes(peakVec, plan.loop1.getResult(0));
+          continue;
+        }
+
         if (online && exactTiles) {
           SmallVector<Value> vCoords;
           for (auto [pos, c] : llvm::enumerate(plan.vCoords))
@@ -2263,7 +2307,7 @@ struct OrderedLowerer {
       }
 
       if (&op == plan.stage2Op) {
-        if (online && exactTiles) {
+        if (plan.prefixShape || (online && exactTiles)) {
           if (llvm::any_of(plan.stage2MassRes.getUsers(), [&](Operation *u) {
                 return !skipOps.contains(u) &&
                        (!plan.invIfOrSelOp ||
@@ -4408,6 +4452,9 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   shapeSyms.push_back(b.getStringAttr("HI"));
   if (emptyExtent)
     shapeSyms.push_back(b.getStringAttr("EMPTY"));
+  bool prefixContraction = space.hasAttr("cpu.prefix_contraction");
+  if (prefixContraction)
+    shapeSyms.push_back(b.getStringAttr("MIN_VALUE_TOKENS"));
 
   OperationState progSt(loc, "weft_host.owner_program");
   progSt.addAttribute("owners", b.getI64IntegerAttr(owners));
@@ -4445,6 +4492,9 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   Value symHI = tkBb.addArgument(b.getIndexType(), loc);
   if (emptyExtent)
     tkBb.addArgument(b.getIndexType(), loc);
+  Value minimumValueTokens;
+  if (prefixContraction)
+    minimumValueTokens = tkBb.addArgument(b.getIndexType(), loc);
   tkBb.addArgument(b.getIndexType(), loc); // root_domain
 
   b.setInsertionPointToEnd(&tkBb);
@@ -4461,6 +4511,17 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   TiledTwoPassPlan tiledPlan;
   bool useTiled2D =
       lowerer.matchTiledTwoPassContraction(srcBb, localBufOp, tiledPlan);
+  if (prefixContraction) {
+    auto lo = useTiled2D ? staticIndexVal(fn, tiledPlan.loop1.getLowerBound()) : std::nullopt;
+    if (!lo || *lo != 0 || !tiledPlan.hasCausal || !tiledPlan.causalInclusive ||
+        tiledPlan.causalBoundVal != srcBb.getArgument(tiledPlan.innerAx) ||
+        !tiledPlan.scoreEngine || !tiledPlan.valueEngine || !tiledPlan.weightRoundType ||
+        tiledPlan.valueWidth != tiledPlan.DV || batch % 2 || tiledPlan.KExt % batch ||
+        maxStaticIndexVal(fn, tiledPlan.loop1.getUpperBound()) != tiledPlan.KExt)
+      return space.emitError("prefix contraction requires an aligned causal panel with complete value width");
+    tiledPlan.prefixShape = shapeSyms.size() + 1;
+    tiledPlan.minimumValueTokens = minimumValueTokens;
+  }
   if (space.hasAttr("cpu.online_normalization")) {
     if (!useTiled2D || !tiledPlan.valueEngine ||
         tiledPlan.valueWidth != tiledPlan.DV)
@@ -4512,7 +4573,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     lowerer.zeroM = lowerer.newVec(lowerer.zeroS, scoreMatTy);
     if (!needTiledOut)
       lowerer.zeroO = lowerer.newVec(lowerer.zeroS, outMatTy);
-    if (tiledPlan.hasScoreBuffer && !tiledPlan.online) {
+    if (tiledPlan.hasScoreBuffer && !tiledPlan.online && !tiledPlan.prefixShape) {
       lowerer.trueM = lowerer.newVec(lowerer.true1, maskMatTy);
       lowerer.trueB = lowerer.newVec(lowerer.true1, maskBTy);
     }
@@ -4542,7 +4603,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
                 b.getNamedAttr("val_type", b.getStringAttr(idxTokTy))})
             ->getResult(0);
     iotaTok64 = lowerer.castOp({itIdx, idxTokTy}, si64TokTy);
-    if (tiledPlan.hasScoreBuffer && !tiledPlan.online) {
+    if (tiledPlan.hasScoreBuffer && !tiledPlan.online && !tiledPlan.prefixShape) {
       int64_t allocSlots = tiledPlan.scoreSlots;
       auto loC = staticIndexVal(fn, tiledPlan.loop1.getLowerBound());
       auto hiMax = maxStaticIndexVal(fn, tiledPlan.loop1.getUpperBound());
@@ -4729,11 +4790,15 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
                  "expr",
                  b.getStringAttr("count - lo_i < tile ? count : lo_i + tile"))})
           ->getResult(0);
-  makeOp(b, loc, "host_call_owner_task", {loVal, hiVal}, {},
+  auto *ownerCall = makeOp(b, loc, "host_call_owner_task", {loVal, hiVal}, {},
          {b.getNamedAttr("sym_name", b.getStringAttr("owner_task")),
           b.getNamedAttr("slot_args", b.getArrayAttr(slotArgs)),
           b.getNamedAttr("empty_extent", b.getBoolAttr(emptyExtent)),
           b.getNamedAttr("stride_exprs", b.getArrayAttr(strideExprs))});
+  // Without a packed value panel, retain the complete token reduction.
+  if (prefixContraction)
+    ownerCall->setAttr("extra_shape_args", b.getArrayAttr({
+        b.getStringAttr(std::to_string(tiledPlan.KExt))}));
   makeOp(b, loc, "end");
 
   if (managed) {

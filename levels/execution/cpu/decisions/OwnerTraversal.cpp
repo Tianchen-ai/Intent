@@ -1,5 +1,6 @@
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
+#include "intentdsl/levels/execution/cpu/ir/PrefixContraction.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -409,6 +410,9 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
             int64_t width =
                 p.services.get<intentdsl::cpu::RowMachine>()->orderedDotTokens;
             auto value = orderedValuePanel(*op, facts, *panel);
+            bool prefix = value && value->supported(p) &&
+                          intentdsl::cpu::acceptsPrefixContraction(
+                              *op, facts, machine, reuse->axis, batch, *value);
             bool online =
                 width && value && value->supported(p) &&
                 machine.maxVectorElements && machine.l1CacheBytes &&
@@ -440,9 +444,17 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                               {"exclusive-output"},
                               {"exits/" + p.name + "::onednn-brgemm-bf16"}});
               if (value && value->supported(p) &&
-                  (slots >= panel->tokens || online)) {
+                  (slots >= panel->tokens || online || prefix)) {
                 NamedAttrList pv(row);
                 pv.set("value_width", b.getI64IntegerAttr(value->columns));
+                if (prefix && mult == 1) {
+                  auto dynamic = pv;
+                  dynamic.set("prefix", b.getUnitAttr());
+                  dynamic.set("window", b.getI64IntegerAttr(panel->tokens));
+                  cs.push_back({candidate + "-pv-prefix", "shared-interval-owners",
+                                dynamic.getDictionary(b.getContext()), {"exclusive-output"},
+                                {"exits/" + p.name + "::onednn-brgemm-bf16"}});
+                }
                 if (mult <= 4 && slots >= panel->tokens)
                   cs.push_back({candidate + "-pv",
                                 "shared-interval-owners",

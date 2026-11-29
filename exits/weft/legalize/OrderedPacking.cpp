@@ -195,12 +195,16 @@ void packHost(OpBuilder &b, Operation &team, const Panel &p, int64_t elements,
     b.setInsertionPoint(end);
   };
   auto num = [](int64_t n) { return std::to_string(n); };
-  body(emit(b, loc, "host_omp_for", {},
+  auto *packLoop = emit(b, loc, "host_omp_for", {},
             {s("iv", "pn"), s("lb", "0"), s("ub", num(elements / (p.k * p.n))),
              s("step", "1"), flag("parallel", false), flag("simd", false),
              flag("x86_simd", false), s("schedule", "static"), s("if_cond", ""),
              s("num_threads", "")},
-            false, true));
+            false, true);
+  bool checkValues = p.dynamic && !p.transpose;
+  if (checkValues)
+    packLoop->setAttr("or_reduction", b.getStringAttr("nonfinite_values"));
+  body(packLoop);
   for (auto [iv, extent] : {std::pair{"g", p.k / 2}, std::pair{"n", p.n}})
     body(emit(b, loc, "host_for", {},
               {s("iv", iv), s("lb", "0"), s("ub", num(extent)), s("step", "1")},
@@ -210,13 +214,19 @@ void packHost(OpBuilder &b, Operation &team, const Panel &p, int64_t elements,
     auto k = "(2*g+" + num(lane) + ")";
     auto src = p.transpose ? "n*" + num(p.width) + "+" + k
                            : k + "*" + num(p.width) + "+n";
+    auto input = "((const uint16_t*)a" + num(p.slot) + ")[" + base + "+" + src + "]";
     emit(b, loc, "host_elem_op", {},
          {s("op", "assign"),
           s("dst_expr", name.str() + "[" + base + "+(g*" + num(p.n) + "+n)*2+" +
                             num(lane) + "]"),
-          s("src_expr", "((const uint16_t*)a" + num(p.slot) + ")[" + base +
-                            "+" + src + "]"),
+          s("src_expr", input),
           s("aux_expr", ""), bytes});
+    // A zero weight still propagates NaN and infinity through the value dot.
+    if (checkValues)
+      emit(b, loc, "host_elem_op", {},
+           {s("op", "assign"), s("dst_expr", "nonfinite_values"),
+            s("src_expr", "nonfinite_values | ((" + input + " & 0x7f80u) == 0x7f80u)"),
+            s("aux_expr", ""), bytes});
   }
 }
 } // namespace
@@ -252,6 +262,7 @@ void lowerInvocationPanels(
                                 op->getAttrOfType<IntegerAttr>("id").getInt());
   });
   SmallVector<Attribute> cleanup;
+  bool checkedValues = false;
   for (auto slot : slots.asArrayRef()) {
     auto arg = fn.getArgument(slot);
     ArrayRef<int64_t> ax = axes.find(arg)->second;
@@ -355,11 +366,23 @@ void lowerInvocationPanels(
     ranks[slot] = shape.size();
     auto name = b.getStringAttr("packed_" + std::to_string(slot));
     args[slot] = name;
+    checkedValues |= p->dynamic && !p->transpose;
     packHost(b, team, *p,
              std::accumulate(dims.begin(), dims.end(), int64_t(1),
                              std::multiplies<>()),
              cleanup, name.getValue());
     cleanup.push_back(name);
+  }
+  if (checkedValues) {
+    b.setInsertionPoint(&team);
+    emit(b, loc, "host_let_i64", {},
+         {b.getNamedAttr("name", b.getStringAttr("nonfinite_values")),
+          b.getNamedAttr("expr", b.getStringAttr("0")),
+          b.getNamedAttr("is_mut", b.getBoolAttr(true))});
+    auto extent = cast<StringAttr>(
+        call->getAttrOfType<ArrayAttr>("extra_shape_args")[0]).str();
+    call->setAttr("extra_shape_args", b.getArrayAttr({
+        b.getStringAttr("nonfinite_values ? " + extent + " : 0")}));
   }
   kernel.setAttr("view_types", b.getArrayAttr(viewTypes));
   program.setAttr("task_ranks", b.getDenseI64ArrayAttr(ranks));

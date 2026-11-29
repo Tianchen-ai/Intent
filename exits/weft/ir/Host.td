@@ -135,6 +135,14 @@ def TaskScanYieldOp : Op<WeftHost_Dialect, "task_scan_yield", [Pure, ReturnLike,
   let arguments = (ins Index:$value, StrAttr:$val_type);
 }
 
+def TaskLocalShapeOp : Op<WeftHost_Dialect, "task_local_shape"> {
+  let arguments = (ins Index:$extent, I64Attr:$id);
+  let results = (outs Index:$res);
+}
+def TaskDynamicIotaOp : Op<WeftHost_Dialect, "task_dynamic_iota"> {
+  let arguments = (ins Index:$bound, StrAttr:$val_type);
+  let results = (outs Index:$res);
+}
 def TaskIotaOp : Op<WeftHost_Dialect, "task_iota"> {
   let arguments = (ins I64Attr:$start, I64Attr:$end, StrAttr:$val_type);
   let results = (outs Index:$res);
@@ -272,7 +280,7 @@ def HostCollectTaskStatusOp : Op<WeftHost_Dialect, "host_collect_task_status">;
 def HostCallOwnerTaskOp : Op<WeftHost_Dialect, "host_call_owner_task"> {
   let arguments = (ins Index:$lo, Index:$hi, StrAttr:$sym_name,
                        ArrayAttr:$slot_args, BoolAttr:$empty_extent,
-                       ArrayAttr:$stride_exprs);
+                       ArrayAttr:$stride_exprs, OptionalAttr<ArrayAttr>:$extra_shape_args);
 }
 
 def HostAllocOp : Op<WeftHost_Dialect, "host_alloc"> {
@@ -297,7 +305,7 @@ def HostOmpForOp : Op<WeftHost_Dialect, "host_omp_for"> {
                        StrAttr:$ub, StrAttr:$step, BoolAttr:$parallel,
                        BoolAttr:$simd, BoolAttr:$x86_simd, StrAttr:$schedule,
                        StrAttr:$num_threads, StrAttr:$if_cond,
-                       OptionalAttr<BoolAttr>:$nowait);
+                       OptionalAttr<BoolAttr>:$nowait, OptionalAttr<StrAttr>:$or_reduction);
   let regions = (region AnyRegion:$body);
 }
 

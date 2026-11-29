@@ -15,6 +15,36 @@ static bool validOrderedBrgemm(mlir::Operation *op, int64_t axis,
   auto inputs = op->getAttrOfType<ArrayAttr>("in_types");
   if (!inputs || inputs.size() != 2 || op->getNumOperands() != 2)
     return false;
+  auto localShape = [&](int64_t extent) -> Value {
+    for (auto *prev = op->getPrevNode(); prev; prev = prev->getPrevNode())
+      if (prev->getName().stripDialect() == "task_local_shape" &&
+          prev->getAttrOfType<IntegerAttr>("id").getInt() == -extent)
+        return prev->getResult(0);
+    return {};
+  };
+  auto even = [&](int64_t dim) {
+    if (dim > 0) return dim % 2 == 0;
+    auto extent = localShape(dim);
+    if (!extent) return false;
+    for (auto *prev = op->getPrevNode(); prev; prev = prev->getPrevNode()) {
+      if (prev->getName().stripDialect() != "task_assume") continue;
+      auto *cmp = prev->getOperand(0).getDefiningOp();
+      if (!cmp || cmp->getName().stripDialect() != "task_compare" ||
+          cmp->getAttrOfType<StringAttr>("predicate") != "eq") continue;
+      auto *rem = cmp->getOperand(0).getDefiningOp();
+      auto constant = [](Value v, StringRef spelling) {
+        auto *c = v.getDefiningOp();
+        return c && c->getName().stripDialect() == "task_const" &&
+               c->getAttrOfType<StringAttr>("lit") == spelling;
+      };
+      if (rem && rem->getName().stripDialect() == "task_binary" &&
+          rem->getAttrOfType<StringAttr>("kind") == "mod" &&
+          rem->getOperand(0) == extent && constant(rem->getOperand(1), "2") &&
+          constant(cmp->getOperand(1), "0"))
+        return true;
+    }
+    return false;
+  };
   std::array<int64_t, 2> freeDims{}, freeAxes{};
   int64_t depth = 0;
   for (unsigned i = 0; i < 2; ++i) {
@@ -33,8 +63,9 @@ static bool validOrderedBrgemm(mlir::Operation *op, int64_t axis,
       return !lhs.getAsInteger(10, v[0]) && !rhs.getAsInteger(10, v[1]);
     };
     std::array<int64_t, 2> dims, ids;
-    if (!pair(extents, dims) || !pair(axes, ids) || dims[0] <= 0 ||
-        dims[1] <= 0 || ids[0] == ids[1] || (ids[0] != axis && ids[1] != axis))
+    if (!pair(extents, dims) || !pair(axes, ids) ||
+        llvm::any_of(dims, [&](int64_t n) { return n <= 0 && !localShape(n); }) ||
+        ids[0] == ids[1] || (ids[0] != axis && ids[1] != axis))
       return false;
     StringRef name = view->getName().getStringRef();
     if (name == "weft_host.task_subview") {
@@ -52,7 +83,7 @@ static bool validOrderedBrgemm(mlir::Operation *op, int64_t axis,
       return false;
     }
     unsigned red = ids[0] == axis ? 0 : 1;
-    if (dims[red] % 2 || (i && depth != dims[red]))
+    if (!even(dims[red]) || (i && depth != dims[red]))
       return false;
     depth = dims[red];
     freeDims[i] = dims[1 - red];
@@ -78,26 +109,36 @@ static bool validPackedOrderedBrgemm(mlir::Operation *op,
   for (unsigned i = 0; i < 2; ++i) {
     auto *def = op->getOperand(i).getDefiningOp();
     auto ty = dyn_cast<StringAttr>(inputs[i]);
-    if (!ty || !def ||
-        def->getName().stripDialect() != (i ? "task_slice" : "task_reshape") ||
-        def->getAttr("val_type") != ty)
+    if (!ty || !def || def->getAttr("val_type") != ty)
+      return false;
+    auto name = def->getName().stripDialect();
+    if (i ? (name != "task_slice" && name != "task_subview") : name != "task_reshape")
       return false;
     auto s = ty.getValue();
     if (!s.consume_front("!weft_kernel.value<bf16,[") || !s.consume_back("]>"))
       return false;
     auto [dims, ids] = s.split("],[");
-    auto parse = [](StringRef text, SmallVector<int64_t> &out) {
+    auto parse = [&](StringRef text, SmallVector<int64_t> &out, bool extent) {
       SmallVector<StringRef> fields;
       text.split(fields, ',');
       for (auto field : fields) {
         int64_t n;
-        if (field.getAsInteger(10, n) || n <= 0)
-          return false;
+        if (field.getAsInteger(10, n) || n == 0) return false;
+        if (n < 0) {
+          bool bound = false;
+          for (auto *prev = def->getPrevNode(); extent && prev; prev = prev->getPrevNode())
+            if (prev->getName().stripDialect() == "task_local_shape" &&
+                prev->getAttrOfType<IntegerAttr>("id").getInt() == -n) {
+              bound = true;
+              break;
+            }
+          if (!bound) return false;
+        }
         out.push_back(n);
       }
       return out.size() == 3;
     };
-    if (!parse(dims, shape[i]) || !parse(ids, axes[i]) ||
+    if (!parse(dims, shape[i], true) || !parse(ids, axes[i], false) ||
         axes[i][2] != over[1] || axes[i][1 - i] != over[0] || shape[i][2] != 2)
       return false;
   }

@@ -10,6 +10,7 @@ struct RowMachine {
   unsigned packedOwners = 0;
   unsigned repeatedScoreOwners = 0;
   unsigned orderedMatrixOwners = 0;
+  bool dynamicPrefixContraction = false;
   unsigned orderedValueMinColumns = 1, orderedValueColumnMultiple = 1;
   // Width of a downstream score contraction. Zero covers the complete key
   // panel.
