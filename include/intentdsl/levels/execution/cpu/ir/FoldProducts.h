@@ -27,4 +27,6 @@ std::optional<FoldProducts> foldProducts(mlir::Operation &space,
                                          const CallFacts &facts);
 bool fitsProductPanel(const FoldProducts &p, int64_t rows, int64_t keys,
                       int64_t extent, const RowMachine &m);
+void describeSiblingFold(mlir::Operation &space, mlir::func::FuncOp fn,
+                         const CallFacts &facts);
 } // namespace intentdsl::cpu

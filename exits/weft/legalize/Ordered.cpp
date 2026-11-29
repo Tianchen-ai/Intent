@@ -4372,6 +4372,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   if (!bAttr || bAttr.getInt() < 1)
     return space.emitError("missing cpu.owner_batch decision from cpu@tasked");
   auto foldTile = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_panel");
+  intentdsl::cpu::describeSiblingFold(space, fn, facts);
   int64_t batch = foldTile ? foldTile[0] : bAttr.getInt();
 
   OrderedLowerer lowerer{fn, space, b, loc, batch};
@@ -4876,6 +4877,8 @@ llvm::Error describeWeftOrderedPackage(func::FuncOp fn, Operation &prog,
       {"version", 3},
       {"abi", std::move(*parsedAbi)},
       {"native_symbol", "owner_task_instance"},
+      {"sibling_fold", fn->getAttrOfType<StringAttr>("cpu.sibling_fold") ?
+          fn->getAttrOfType<StringAttr>("cpu.sibling_fold").str() : ""},
       {"shape_parameters", std::move(shapeParams)},
       {"task_ranks", std::move(ranks)},
       {"domain", intentdsl::publishDomain(fn)},

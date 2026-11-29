@@ -2487,6 +2487,8 @@ llvm::Error describeMojoOrderedPackage(func::FuncOp fn, Operation &prog,
       {"rows",
        llvm::json::Array{llvm::json::Object{{"grain", grain}, {"columns", 1}}}},
       {"returns_status", true},
+      {"sibling_fold", fn->getAttrOfType<StringAttr>("cpu.sibling_fold") ?
+          fn->getAttrOfType<StringAttr>("cpu.sibling_fold").str() : ""},
       {"onednn", prog.hasAttr("brgemm")},
       {"source", ""},
       {"host", ""}});
@@ -2500,6 +2502,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   auto &task = fn.front().front();
   auto &space = task.getRegion(0).front().front();
   unrollShortWindow(space);
+  intentdsl::cpu::describeSiblingFold(space, fn, facts);
   Location loc = space.getLoc();
   OpBuilder b(&fn.front().front());
 
