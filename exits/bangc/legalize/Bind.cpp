@@ -22,13 +22,18 @@ bool usesApproximateMath(Operation *op) {
   auto layout = op->getParentOfType<func::FuncOp>()->getAttrOfType<DictionaryAttr>("dsa.layout");
   return layout && layout.contains("approximate_math");
 }
-StringRef primitive(Operation *op, int64_t depth) {
+StringRef primitive(Operation *op, int64_t depth,
+                    const NumericalOptions &numerical) {
   auto n = op->getName().getStringRef();
   if (usesApproximateMath(op)) {
     if (n == "block.sqrt") return "approximate_sqrt";
     return allowsInputSubnormalFlush(op) && allowsOutputSubnormalFlush(op)
                ? "approximate_div" : "guarded_reciprocal";
   }
+  if (n == "block.exp" &&
+      getElementTypeOrSelf(op->getResult(0).getType()).isF32() &&
+      hasFastMath(op, arith::FastMathFlags::afn, numerical))
+    return "approximate_exp";
   if(n=="block.segment_size") return "segment_size";
   if(n=="block.segment_fold"){
     if(intentdsl::kir::contiguousFeatureRead(op))return "feature_panel_sum";
@@ -358,7 +363,7 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
     f.walk([&](Operation *o) {
       if (o->getName().getDialectNamespace() == "func")
         return;
-      auto p = primitive(o, depth);
+      auto p = primitive(o, depth, target.numerical);
       if (p.empty()) {
         o->emitError("no typed row microkernel");
         signalPassFailure();
@@ -500,7 +505,7 @@ LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
       fn.walk([&](Operation *o) {
           if (o->getName().getDialectNamespace() == "func")
             return WalkResult::advance();
-          auto k = primitive(o, depth);
+          auto k = primitive(o, depth, p.numerical);
           if(o->getAttr("bangc.empty_count_slot")!=emptyCountSlot(o))
             return o->emitError("empty owner publication disagrees with phase effects"),WalkResult::interrupt();
           if(k=="feature_panel_sum" && o->getAttr("bangc.panel_members")!=Builder(m.getContext()).getI64IntegerAttr(capacity->featurePanelMembers))
@@ -531,6 +536,34 @@ void dmaCost(Unit &);
 void panelCost(Unit &);
 void registerCNNL(Unit &);
 void bind(Unit &u) {
+  u.semantics.push_back(
+      {{"exp-accuracy",
+        "ordinary FP32 natural and base-2 exponential",
+        "torch.softmax on MLU370",
+        "u10",
+        "torch.softmax -> torch_mlu::ops::cnnl_softmax_out_internal -> "
+        "cnnlSoftmaxForward_v2 (CNNL_SOFTMAX_ACCURATE, "
+        "CNNL_COMPUTATION_HIGH_PRECISION; MLU370 [256, 4096] FP32 vs FP64 "
+        "max_abs 1.62e-9). Ordinary vector exp/exp2 uses SLEEF xexpf "
+        "Cody-Waite polynomial (<=1 ULP including subnormal outputs). With "
+        "fastmath<afn> (LLVM LangRef: Fast-Math Flags, afn), BANG C selects "
+        "__bang_active_exphp (cncc bang_device_functions_math.h; MLU370 "
+        "[-15, 15] max relative error 8.88e-4).",
+        [](const compilerinfra::TargetProfile &p, const llvm::json::Object &)
+            -> std::optional<compilerinfra::SemanticChoice> {
+          if (p.name != "bangc")
+            return std::nullopt;
+          auto flags = p.numerical.defaultFastMath;
+          if (auto *policy = p.services.get<intentdsl::kir::FastMathPolicy>();
+              policy && policy->explicitFastMath)
+            flags = policy->defaultFlags;
+          bool afn = mlir::arith::bitEnumContainsAll(
+              flags, mlir::arith::FastMathFlags::afn);
+          return compilerinfra::SemanticChoice{
+              afn ? "exphp" : "u10", afn ? "configuration" : "reference",
+              "kir.exp_accuracy", afn ? "Explicit afn fast-math policy" : ""};
+        }},
+       COMPILERINFRA_SOURCE});
   intentdsl::kir::registerDotSemantics(
       u, "bangc", "bf16", "torch.bmm on MLU370", "native",
       "torch.bmm -> torch_mlu::ops::cnnl_baddbmm_out_internal -> "
@@ -628,9 +661,9 @@ void bind(Unit &u) {
              ParityStatus::Implemented,
              {"exits/bangc::ieee-div-rn", "exits/bangc::ieee-div-rn-vv",
               "exits/bangc::ieee-div-rn-vs", "exits/bangc::ieee-div-rn-sv",
-              "exits/bangc::ieee-sqrt-rn", "exits/bangc::validated-exp",
-              "exits/bangc::validated-exp2"},
-             "Certified RN division and square root, and validated exp/exp2"});
+              "exits/bangc::ieee-sqrt-rn", "exits/bangc::exp-u10",
+              "exits/bangc::exp2-u10"},
+             "Certified RN division and square root, and <=1 ULP vector exp/exp2"});
   addParity({"levels/storage/dsa::hardware-vector-gather-dma",
              "*",
              ParityStatus::Unsupported,

@@ -581,6 +581,20 @@ void RowExp2Op::getEffects(EffectList &effects) {
   addRead(effects, op, 2);
 }
 
+void RowExpAfnOp::getEffects(EffectList &effects) {
+  Operation *op = getOperation();
+  addWrite(effects, op, 0);
+  addReadWrite(effects, op, 1);
+  addRead(effects, op, 2);
+}
+
+void RowExp2AfnOp::getEffects(EffectList &effects) {
+  Operation *op = getOperation();
+  addWrite(effects, op, 0);
+  addReadWrite(effects, op, 1);
+  addRead(effects, op, 2);
+}
+
 void RowLogOp::getEffects(EffectList &effects) {
   Operation *op = getOperation();
   addWrite(effects, op, 0);
@@ -970,6 +984,8 @@ void BangcSrcDialect::initialize() {
   RowReduceOp::attachInterface<RowReduceContract>(*ctx);
   RowExpOp::attachInterface<F32AccContract<RowExpOp>>(*ctx);
   RowExp2Op::attachInterface<F32AccContract<RowExp2Op>>(*ctx);
+  RowExpAfnOp::attachInterface<F32AccContract<RowExpAfnOp>>(*ctx);
+  RowExp2AfnOp::attachInterface<F32AccContract<RowExp2AfnOp>>(*ctx);
   RowLogOp::attachInterface<F32AccContract<RowLogOp>>(*ctx);
   VecCmpMaskOp::attachInterface<I32AccContract<VecCmpMaskOp>>(*ctx);
   VecBitSelectOp::attachInterface<I32AccContract<VecBitSelectOp>>(*ctx);

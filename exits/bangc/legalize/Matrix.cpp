@@ -2412,8 +2412,20 @@ struct MatrixLowerer {
           Value dst = (op.getResult(0) == stopVal)
                           ? scales
                           : nramBuf(b.getF32Type(), bk);
-          makeOp("row_exp", {dst, expScratch, a.v, nk, cI64(bk)}, {}, {},
-                 "validated-exp");
+          if (compilerinfra::hasFastMath(&op, arith::FastMathFlags::afn,
+                                         profile.numerical)) {
+            makeOp("row_exp_afn", {dst, expScratch, a.v, nk, cI64(bk)}, {},
+                   {b.getNamedAttr(
+                       "fastmath",
+                       arith::FastMathFlagsAttr::get(
+                           b.getContext(),
+                           compilerinfra::effectiveFastMath(
+                               &op, profile.numerical.defaultFastMath)))},
+                   "approximate-exp");
+          } else {
+            makeOp("row_exp", {dst, expScratch, a.v, nk, cI64(bk)}, {}, {},
+                   "exp-u10");
+          }
           env[op.getResult(0)] = {dst, true};
         }
         if (op.getResult(0) == stopVal)

@@ -2614,10 +2614,24 @@ struct RowLowerer {
               Value activeElems = b.create<arith::SelectOp>(
                   loc, oneRow, live,
                   b.create<arith::MulIOp>(loc, members, symP));
-              makeOp("row_exp",
-                     {dst, scratch, getVal(inst.getOperand(0)), activeElems,
-                      lanes},
-                     {}, {}, "validated-exp");
+              if (prim == "approximate_exp") {
+                makeOp("row_exp_afn",
+                       {dst, scratch, getVal(inst.getOperand(0)), activeElems,
+                        lanes},
+                       {},
+                       {b.getNamedAttr(
+                           "fastmath",
+                           arith::FastMathFlagsAttr::get(
+                               b.getContext(),
+                               compilerinfra::effectiveFastMath(
+                                   &inst, profile.numerical.defaultFastMath)))},
+                       "approximate-exp");
+              } else {
+                makeOp("row_exp",
+                       {dst, scratch, getVal(inst.getOperand(0)), activeElems,
+                        lanes},
+                       {}, {}, "exp-u10");
+              }
               continue;
             }
             if (n == "sqrt" && dstElem.isF32() &&

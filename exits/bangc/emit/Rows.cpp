@@ -88,8 +88,10 @@ void loadRuntimeSources(TerminalPrinter &p) {
     return;
   static const std::pair<const char *, const char *> bindings[] = {
       {"exits/bangc::row-reduce", "runtime/bangc/kernels/reduce.mlu"},
-      {"exits/bangc::validated-exp", "runtime/bangc/kernels/exp.mlu"},
-      {"exits/bangc::validated-exp2", "runtime/bangc/kernels/exp.mlu"},
+      {"exits/bangc::exp-u10", "runtime/bangc/kernels/exp.mlu"},
+      {"exits/bangc::exp2-u10", "runtime/bangc/kernels/exp.mlu"},
+      {"exits/bangc::approximate-exp", "runtime/bangc/kernels/exp.mlu"},
+      {"exits/bangc::approximate-exp2", "runtime/bangc/kernels/exp.mlu"},
       {"exits/bangc::validated-log", "runtime/bangc/kernels/exp.mlu"},
       {"exits/bangc::ieee-vec-cmpf", "runtime/bangc/kernels/exp.mlu"},
       {"exits/bangc::ieee-vec-bitselect", "runtime/bangc/kernels/exp.mlu"},
@@ -199,6 +201,10 @@ TerminalPrinter rowPrinter() {
       PrintRule::format("row_exp($0, $1, $2, (int)($3), (int)($4));");
   rules["bangc_src.row_exp2"] =
       PrintRule::format("row_exp2($0, $1, $2, (int)($3), (int)($4));");
+  rules["bangc_src.row_exp_afn"] =
+      PrintRule::format("row_exp_afn($0, $1, $2, (int)($3), (int)($4));");
+  rules["bangc_src.row_exp2_afn"] =
+      PrintRule::format("row_exp2_afn($0, $1, $2, (int)($3), (int)($4));");
   rules["bangc_src.row_log"] =
       PrintRule::format("row_log($0, $1, $2, (int)($3), (int)($4));");
   rules["bangc_src.quant_init_lut"] = PrintRule::format(

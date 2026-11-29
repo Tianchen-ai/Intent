@@ -283,6 +283,18 @@ def RowExp2Op : BangcOp<"row_exp2",
                        I64:$active, I64:$lanes);
 }
 
+def RowExpAfnOp : BangcOp<"row_exp_afn",
+                          [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments = (ins AnyMemRef:$out, AnyMemRef:$scratch, AnyMemRef:$input,
+                       I64:$active, I64:$lanes);
+}
+
+def RowExp2AfnOp : BangcOp<"row_exp2_afn",
+                           [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments = (ins AnyMemRef:$out, AnyMemRef:$scratch, AnyMemRef:$input,
+                       I64:$active, I64:$lanes);
+}
+
 def RowLogOp : BangcOp<"row_log",
                        [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$out, AnyMemRef:$scratch, AnyMemRef:$input,

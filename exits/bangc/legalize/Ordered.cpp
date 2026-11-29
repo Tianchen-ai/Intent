@@ -810,6 +810,22 @@ struct OrderedLowerer {
                 };
                 if (en == "math.exp" || en == "math.exp2") {
                   bool isExp2 = en == "math.exp2";
+                  bool afn = compilerinfra::hasFastMath(
+                      &eop, arith::FastMathFlags::afn, profile.numerical);
+                  StringRef expOp =
+                      afn ? (isExp2 ? "row_exp2_afn" : "row_exp_afn")
+                          : (isExp2 ? "row_exp2" : "row_exp");
+                  StringRef expImpl =
+                      afn ? (isExp2 ? "approximate-exp2" : "approximate-exp")
+                          : (isExp2 ? "exp2-u10" : "exp-u10");
+                  SmallVector<NamedAttribute> expAttrs;
+                  if (afn)
+                    expAttrs.push_back(b.getNamedAttr(
+                        "fastmath",
+                        arith::FastMathFlagsAttr::get(
+                            b.getContext(),
+                            compilerinfra::effectiveFastMath(
+                                &eop, profile.numerical.defaultFastMath))));
                   Value srcSlot = slotEnv.lookup(eop.getOperand(0));
                   auto emitOne = [&](Value r, Value cnt) {
                     ifThen(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt,
@@ -817,10 +833,9 @@ struct OrderedLowerer {
                            [&]() {
                              Value dR = rowSlice(dstSlot, r);
                              Value sR = rowSlice(srcSlot, r);
-                             makeOp(isExp2 ? "row_exp2" : "row_exp",
+                             makeOp(expOp,
                                     {dR, reduceScratch, sR, cnt, cI64(S)}, {},
-                                    {},
-                                    isExp2 ? "validated-exp2" : "validated-exp");
+                                    expAttrs, expImpl);
                            });
                   };
                   if (singleRow) {
@@ -831,11 +846,10 @@ struct OrderedLowerer {
                     ifThenElse(
                         curFullWinStrip, {},
                         [&]() {
-                          makeOp(isExp2 ? "row_exp2" : "row_exp",
+                          makeOp(expOp,
                                  {dstSlot, panelWork, srcSlot, cI64(M * S),
                                   cI64(M * S)},
-                                 {}, {},
-                                 isExp2 ? "validated-exp2" : "validated-exp");
+                                 {}, expAttrs, expImpl);
                         },
                         [&]() {
                           memcpy1D(panelScratch2, srcSlot, cI64(M * S),
@@ -864,22 +878,20 @@ struct OrderedLowerer {
                             });
                           });
                           sync("all");
-                          makeOp(isExp2 ? "row_exp2" : "row_exp",
+                          makeOp(expOp,
                                  {dstSlot, panelWork, panelScratch2,
                                   cI64(M * S), cI64(M * S)},
-                                 {}, {},
-                                 isExp2 ? "validated-exp2" : "validated-exp");
+                                 {}, expAttrs, expImpl);
                         });
                     windowZeroedStrips.insert(eop.getResult(0));
                   } else {
                     ifThenElse(
                         curFullWinStrip, {},
                         [&]() {
-                          makeOp(isExp2 ? "row_exp2" : "row_exp",
+                          makeOp(expOp,
                                  {dstSlot, panelWork, srcSlot, cI64(M * S),
                                   cI64(M * S)},
-                                 {}, {},
-                                 isExp2 ? "validated-exp2" : "validated-exp");
+                                 {}, expAttrs, expImpl);
                         },
                         [&]() {
                           forLoop(cI64(0), cI64(M), cI64(1),
@@ -2574,6 +2586,7 @@ struct OrderedLowerer {
     int64_t vecChunk = 1024;
     Value rowCacheView, rowCacheRaw, rowCacheF32, rowCacheExpShift;
     bool rowCacheExpReady = false;
+    bool rowCacheExpAfn = false;
     int64_t rowCacheLen = 0;
     SmallVector<Value, 4> rowCacheOuter;
     llvm::DenseMap<Value, Value> env;
@@ -2988,7 +3001,9 @@ struct OrderedLowerer {
     if (st.rowCacheExpReady && st.rowCacheView && N == st.rowCacheLen) {
       Value sh;
       Operation *sOp = nullptr, *eOp = nullptr;
-      if (matchShiftedRowExp(loop, sh, sOp, eOp) && sh == st.rowCacheExpShift) {
+      if (matchShiftedRowExp(loop, sh, sOp, eOp) && sh == st.rowCacheExpShift &&
+          compilerinfra::hasFastMath(eOp, arith::FastMathFlags::afn,
+                                     profile.numerical) == st.rowCacheExpAfn) {
         reuseSubOp = sOp;
         reuseExpOp = eOp;
       }
@@ -2997,6 +3012,8 @@ struct OrderedLowerer {
       Value sh;
       Operation *sOp = nullptr, *eOp = nullptr;
       if (matchShiftedRowExp(loop, sh, sOp, eOp)) {
+        bool eAfn = compilerinfra::hasFastMath(eOp, arith::FastMathFlags::afn,
+                                               profile.numerical);
         bool allAfterMatch = true;
         int reuseCount = 0;
         for (Operation *cur = loop->getNextNode();
@@ -3013,7 +3030,9 @@ struct OrderedLowerer {
           Value sh2;
           Operation *s2 = nullptr, *e2 = nullptr;
           if (nextLp && canVectorizeStreamLoop(nextLp) &&
-              matchShiftedRowExp(nextLp, sh2, s2, e2) && sh2 == sh) {
+              matchShiftedRowExp(nextLp, sh2, s2, e2) && sh2 == sh &&
+              compilerinfra::hasFastMath(e2, arith::FastMathFlags::afn,
+                                         profile.numerical) == eAfn) {
             ++reuseCount;
           } else {
             allAfterMatch = false;
@@ -3108,13 +3127,25 @@ struct OrderedLowerer {
         }
         if (fnName == "math.exp" || fnName == "math.exp2") {
           bool isExp2 = fnName == "math.exp2";
+          bool afn = compilerinfra::hasFastMath(&bop, arith::FastMathFlags::afn,
+                                                profile.numerical);
           Value dst = (&bop == writeCacheExpOp)
                           ? makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1)
                           : workSlot(nextSlot++, b.getF32Type());
           Value src = vecEnv.lookup(bop.getOperand(0));
-          makeOp(isExp2 ? "row_exp2" : "row_exp",
-                 {dst, expRedScratch, src, curLanes, curLanes}, {}, {},
-                 isExp2 ? "validated-exp2" : "validated-exp");
+          SmallVector<NamedAttribute> expAttrs;
+          if (afn)
+            expAttrs.push_back(b.getNamedAttr(
+                "fastmath",
+                arith::FastMathFlagsAttr::get(
+                    b.getContext(),
+                    compilerinfra::effectiveFastMath(
+                        &bop, profile.numerical.defaultFastMath))));
+          makeOp(afn ? (isExp2 ? "row_exp2_afn" : "row_exp_afn")
+                     : (isExp2 ? "row_exp2" : "row_exp"),
+                 {dst, expRedScratch, src, curLanes, curLanes}, {}, expAttrs,
+                 afn ? (isExp2 ? "approximate-exp2" : "approximate-exp")
+                     : (isExp2 ? "exp2-u10" : "exp-u10"));
           vecEnv[bop.getResult(0)] = dst;
           return;
         }
@@ -3339,6 +3370,8 @@ struct OrderedLowerer {
       sync("compute");
       st.rowCacheExpReady = true;
       st.rowCacheExpShift = writeCacheShift;
+      st.rowCacheExpAfn = compilerinfra::hasFastMath(
+          writeCacheExpOp, arith::FastMathFlags::afn, profile.numerical);
     }
     return true;
   }
@@ -4678,10 +4711,24 @@ struct OrderedLowerer {
         return buffers.lookup(op->getOperand(i));
       };
       auto k = op->getName().getStringRef();
-      if (k == "math.exp")
-        makeOp("row_exp", {out, scratch, input(0), lanes, lanes}, {}, {},
-               "validated-exp");
-      else if (k == "arith.divf") {
+      if (k == "math.exp" || k == "math.exp2") {
+        bool isExp2 = k == "math.exp2";
+        bool afn = compilerinfra::hasFastMath(op, arith::FastMathFlags::afn,
+                                              profile.numerical);
+        SmallVector<NamedAttribute> expAttrs;
+        if (afn)
+          expAttrs.push_back(b.getNamedAttr(
+              "fastmath",
+              arith::FastMathFlagsAttr::get(
+                  b.getContext(),
+                  compilerinfra::effectiveFastMath(
+                      op, profile.numerical.defaultFastMath))));
+        makeOp(afn ? (isExp2 ? "row_exp2_afn" : "row_exp_afn")
+                   : (isExp2 ? "row_exp2" : "row_exp"),
+               {out, scratch, input(0), lanes, lanes}, {}, expAttrs,
+               afn ? (isExp2 ? "approximate-exp2" : "approximate-exp")
+                   : (isExp2 ? "exp2-u10" : "exp-u10"));
+      } else if (k == "arith.divf") {
         if (!compilerinfra::hasFastMath(op, arith::FastMathFlags::arcp,
                                         profile.numerical)) {
           makeOp("vec_div_rn", {out, input(0), input(1), scratch, lanes, lanes},

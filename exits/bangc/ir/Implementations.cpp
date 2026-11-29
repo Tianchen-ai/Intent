@@ -416,12 +416,13 @@ void rowContracts(Unit &unit) {
                        outTy.getElementType().isF32());
       });
 
-  add("validated-exp", "row_exp", "row_exp", "exp.mlu",
-      "NRAM f32 input, NRAM f32 maxpool scratch and NRAM f32 output over "
+  add("exp-u10", "row_exp", "row_exp", "exp.mlu",
+      "NRAM f32 output, NRAM f32 scratch and NRAM f32 input over "
       "[members, pitch]",
       "128-byte aligned NRAM vector lanes", "f32",
       "writes NRAM f32 scratch and output buffer",
-      "__bang_active_exphp in [-80, 80] with exact scalar expf repair outside",
+      "SLEEF xexpf Cody-Waite range reduction and degree-7 polynomial, <=1 ULP "
+      "in binary32 including subnormal outputs, +-Inf and NaN",
       makeTyped(5, 5, 0, {STK::F32, STK::I64}, {}, {STK::F32},
                 EffectMask::ReadWrite, 64, 1),
       [](Operation *op) {
@@ -436,13 +437,13 @@ void rowContracts(Unit &unit) {
                        inTy.getElementType().isF32());
       });
 
-  add("validated-exp2", "row_exp2", "row_exp2", "exp.mlu",
-      "NRAM f32 input, NRAM f32 maxpool scratch and NRAM f32 output over "
+  add("exp2-u10", "row_exp2", "row_exp2", "exp.mlu",
+      "NRAM f32 output, NRAM f32 scratch and NRAM f32 input over "
       "[members, pitch]",
       "128-byte aligned NRAM vector lanes", "f32",
       "writes NRAM f32 scratch and output buffer",
-      "ln(2) scaling + __bang_active_exphp in [-115, 115] with exact scalar "
-      "exp2f repair outside",
+      "exact integer split x - roundeven(x) and degree-7 base-2 polynomial, "
+      "<=1 ULP in binary32 including subnormal outputs, +-Inf and NaN",
       makeTyped(5, 5, 0, {STK::F32, STK::I64}, {}, {STK::F32},
                 EffectMask::ReadWrite, 64, 1),
       [](Operation *op) {
@@ -456,6 +457,50 @@ void rowContracts(Unit &unit) {
                        scTy.getElementType().isF32() &&
                        inTy.getElementType().isF32());
       });
+
+  {
+    auto approxExpTyped = makeTyped(5, 5, 0, {STK::F32, STK::I64}, {},
+                                    {STK::F32}, EffectMask::ReadWrite, 64, 1);
+    approxExpTyped.numerical.requiredFastMath = arith::FastMathFlags::afn;
+    auto approxExp2Typed = approxExpTyped;
+    add("approximate-exp", "row_exp_afn", "row_exp_afn", "exp.mlu",
+        "NRAM f32 output, NRAM f32 scratch and NRAM f32 input over "
+        "[members, pitch]",
+        "128-byte aligned NRAM vector lanes", "f32",
+        "writes NRAM f32 scratch and output buffer",
+        "MLU SFU __bang_active_exphp approximation under fastmath<afn> with "
+        "underflow zeroing and scalar expf tail repair",
+        std::move(approxExpTyped), [](Operation *op) {
+          auto outTy = dyn_cast<MemRefType>(op->getOperand(0).getType());
+          auto scTy = dyn_cast<MemRefType>(op->getOperand(1).getType());
+          auto inTy = dyn_cast<MemRefType>(op->getOperand(2).getType());
+          return success(isSpace(op->getOperand(0), 1) &&
+                         isSpace(op->getOperand(1), 1) &&
+                         isSpace(op->getOperand(2), 1) &&
+                         outTy.getElementType().isF32() &&
+                         scTy.getElementType().isF32() &&
+                         inTy.getElementType().isF32());
+        });
+
+    add("approximate-exp2", "row_exp2_afn", "row_exp2_afn", "exp.mlu",
+        "NRAM f32 output, NRAM f32 scratch and NRAM f32 input over "
+        "[members, pitch]",
+        "128-byte aligned NRAM vector lanes", "f32",
+        "writes NRAM f32 scratch and output buffer",
+        "ln(2) scaling + MLU SFU __bang_active_exphp approximation under "
+        "fastmath<afn> with underflow zeroing and scalar exp2f tail repair",
+        std::move(approxExp2Typed), [](Operation *op) {
+          auto outTy = dyn_cast<MemRefType>(op->getOperand(0).getType());
+          auto scTy = dyn_cast<MemRefType>(op->getOperand(1).getType());
+          auto inTy = dyn_cast<MemRefType>(op->getOperand(2).getType());
+          return success(isSpace(op->getOperand(0), 1) &&
+                         isSpace(op->getOperand(1), 1) &&
+                         isSpace(op->getOperand(2), 1) &&
+                         outTy.getElementType().isF32() &&
+                         scTy.getElementType().isF32() &&
+                         inTy.getElementType().isF32());
+        });
+  }
 
   add("validated-log", "row_log", "row_log", "exp.mlu",
       "NRAM f32 input, NRAM f32 scratch and NRAM f32 output",
