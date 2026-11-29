@@ -1171,6 +1171,14 @@ void ownerTasks(Unit &u) {
     if (auto d = dyn_cast<DictionaryAttr>(a)) {
       if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_panel")) {
         o->setAttr("cpu.fold_panel", tile);
+        SmallVector<double> rates;
+        for (auto name : {"vector", "read_16_mid_bw", "sync"}) {
+          auto *fact = p.services.facts.find(name);
+          if (!fact || !fact->value.getAsNumber()) break;
+          rates.push_back(*fact->value.getAsNumber());
+        }
+        if (rates.size() == 3)
+          fn->setAttr("cpu.fold_rates", b.getDenseF64ArrayAttr(rates));
       } else if (auto axis = d.getAs<IntegerAttr>("inner")) {
         o->setAttr("cpu.innermost_owner", axis);
         useBrgemm = d.contains("engine");

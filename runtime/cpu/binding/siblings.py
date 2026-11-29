@@ -125,7 +125,7 @@ def _join(calls, a, b):
     workers=calls[0].artifact.workers
     plan=select_schedule(math.prod(planes),*shape,depth,workers,
                          len(set.union(*member_dots)),len(shared),outputs,
-                         domains[0]!="rectangle",private_cache_bytes(calls[0].scope))
+                         domains[0]!="rectangle",private_cache_bytes(calls[0].scope),a["rates"])
     if plan is None: return None
     lib=provider()
     if lib is None: return None

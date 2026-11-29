@@ -57,6 +57,11 @@ class WeftHostVariants(HostVariants):
 
 
 class Artifact:
+    def composition_toolchain(self):
+        from triton.backends.weft.toolchain import Toolchain
+        tool = Toolchain.resolve({}, self.info)
+        return tool.cc, (*tool.cflags, *tool.ldflags), tool.runtime_files
+
     status_type = ct.c_int32
     def __init__(self, data, info, workers):
         if data["version"] != 3 or not data["rows"]:

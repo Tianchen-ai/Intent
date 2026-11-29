@@ -6,7 +6,6 @@
 #include <cstring>
 #include <memory>
 #include <vector>
-#include <omp.h>
 using half = _Float16;
 #if defined(__AVX512F__) && defined(FOLD_SLEEF)
 using v16f = float __attribute__((vector_size(64)));

@@ -10,7 +10,10 @@ using Array = llvm::json::Array;
 // Export only a completely represented member. Program composition unifies its
 // local slot numbers with actual bound views before interning expressions.
 void describeSiblingFold(Operation &space, func::FuncOp fn, const CallFacts &facts) {
-  if (!space.hasAttr("cpu.fold_panel"))
+  auto rates = fn->getAttrOfType<DenseF64ArrayAttr>("cpu.fold_rates");
+  auto mode = fn->getAttrOfType<StringAttr>("denormal-fp-math");
+  if (!rates || !space.hasAttr("cpu.fold_panel") ||
+      (mode && mode != "ieee" && mode != "ieee,ieee"))
     return;
   auto fold = foldProducts(space, fn, facts);
   if (!fold || fold->nativeBf16 || !fold->monotoneBound)
@@ -91,7 +94,8 @@ void describeSiblingFold(Operation &space, func::FuncOp fn, const CallFacts &fac
   std::string text;
   llvm::raw_string_ostream(text) << llvm::json::Value(llvm::json::Object{
       {"domain", p.rectangular ? "rectangle" : p.prefix ? "prefix" : "suffix"},
-      {"steps", p.steps}, {"depth", p.depth}, {"outputs", std::move(outputs)}});
+      {"steps", p.steps}, {"depth", p.depth}, {"outputs", std::move(outputs)},
+      {"rates", Array(rates.asArrayRef())}});
   fn->setAttr("cpu.sibling_fold", StringAttr::get(fn.getContext(), text));
 }
 } // namespace intentdsl::cpu

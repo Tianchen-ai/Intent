@@ -2,12 +2,16 @@
 import math
 
 
-def select_schedule(heads, q, k, d, workers, dots, shared, outputs, causal, l2):
+def select_schedule(heads, q, k, d, workers, dots, shared, outputs, causal, l2, rates):
     # MKL's LP64 interface takes int dimensions.
     if max(q,k,d) >= 2**31 or not l2: return None
     nq=sum(o[0]==0 for o in outputs)
     weights=len({o[3] for o in outputs})
-    area=q*k*(.5 if causal and q==k else 1.)
+    shorter=min(q,k)
+    area=shorter*(shorter+1)/2+(q-shorter)*k if causal else q*k
+    throughput,bandwidth,dispatch_ns=rates
+    pack_ratio=throughput/bandwidth
+    per_call=throughput*dispatch_ns/workers
     base=area*2*d*(dots+len(outputs)+shared)/min(heads*max(q,k),workers)
     candidates=[]
     for m in (32,64,128,256):
@@ -16,7 +20,7 @@ def select_schedule(heads, q, k, d, workers, dots, shared, outputs, causal, l2):
             work=m*n*(4*dots+2*weights) + 2*d*(m+n)
             if work>l2: continue
             # A tile intersecting the diagonal still executes dense GEMMs.
-            cells=area+(q*max(m,n)/2 if causal else 0)
+            cells=min(q*k,area+shorter*(max(m,n)-1)/2) if causal else area
             tiles=math.ceil(q/m)*math.ceil(k/n)*cells/(q*k)
             for order in ("q_outer","kv_private","kv_atomic"):
                 parts=(1 if order=="q_outer" else
@@ -26,8 +30,12 @@ def select_schedule(heads, q, k, d, workers, dots, shared, outputs, causal, l2):
                 # one store and one merge read. Atomic updates share cache lines.
                 extra=(8*(parts-1)*q*d*nq if order=="kv_private" else
                        64*tiles*m*d*nq if order=="kv_atomic" else 0)
-                cost=(2*d*cells*(dots+len(outputs))+tiles*(m+n)*d*2+
-                      extra*8)/team
+                updates=nq*m+(len(outputs)-nq)*n
+                read_rows=nq*n+(len(outputs)-nq)*m
+                # FP16 score operands, FP16 update sources, FP32 read/modify/write.
+                packed=tiles*d*(2*dots*(m+n)+2*read_rows+8*updates)
+                cost=(2*d*cells*(dots+len(outputs))+(packed+extra)*pack_ratio+
+                      tiles*(dots+len(outputs))*per_call)/team
                 candidates.append((cost,order,m,n,parts))
     if not candidates: return None
     # Prefer row ownership on equal cost when a worker owns a whole plane.
