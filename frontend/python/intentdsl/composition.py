@@ -147,6 +147,7 @@ class ProgramKernel:
         target = compiler.runtime(backend, "binding.target").Target
         self.submit = target.submit
         self.compose = getattr(target, "compose", None)
+        self.compose_siblings = getattr(target, "compose_siblings", None)
         self.kernels = {s[1]: Kernel(compiler, s[1], backend, math_options=math_options)
                         for s in definition.steps if s[0] == "call"}
 
@@ -196,6 +197,8 @@ class ProgramKernel:
                          if step[0] == "allocate" and step[1] not in self.definition.returns}
             sites = [step for step in self.definition.steps if step[0] == "call"]
             calls, labels = self.compose(calls, labels, sites, workspace)
+        if self.compose_siblings:
+            calls, labels = self.compose_siblings(calls, labels)
         return self.sequence.PreparedSequence(
             calls, labels, result, device, self.submit, Completion, member_receipts
         )

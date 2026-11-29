@@ -60,6 +60,8 @@ def discover(scope):
 
 
 class Target:
+    from runtime.cpu.binding.siblings import compose_siblings
+    compose_siblings = staticmethod(compose_siblings)
     submit = staticmethod(submit)
 
     def profile(self, device, buffers):
