@@ -571,12 +571,17 @@ void bind(Unit &u) {
       "accumulation. "
       "MLU370: 256 products 2^-127 * 2^119 and 2^-100 * 2^-33 both give zero "
       "(IEEE: 1 and 2^-125); v0.6-semantics.md, MLU BF16 dot.");
-  for (auto format : {"f16", "fp8"})
-    intentdsl::kir::registerDotSemantics(
-        u, "bangc", format, "Cambricon BANG C matrix operations",
-        "undocumented",
-        "MLU370 cncc 4.7 neuware headers: matrix-unit subnormal and "
-        "intermediate-rounding guarantees not found.");
+  intentdsl::kir::registerDotSemantics(
+      u, "bangc", "f16", "torch.bmm on MLU370", "ieee",
+      "torch.bmm -> torch_mlu::ops::cnnl_baddbmm_out_internal -> "
+      "cnnlStrideBatchMatMul_v3 / cnnlBatchMatMulBCast_v2, FP16 inputs and "
+      "FP32 accumulation. MLU370: 256 products 2^-24 * 2^15 = 0.5, 256 "
+      "products 2^-14 * 2^-14 = 2^-20, 16384 products 2^-14 * 2^-14 = 2^-14, "
+      "and __bang_conv 256 products 2^-24 * 2^-24 = 2^-40 (all match IEEE).");
+  intentdsl::kir::registerDotSemantics(
+      u, "bangc", "fp8", "Cambricon BANG C matrix operations", "undocumented",
+      "MLU370 cncc 4.7 neuware headers: matrix-unit subnormal and "
+      "intermediate-rounding guarantees not found.");
   registerCNNL(u);
   dmaCost(u);
   panelCost(u);
