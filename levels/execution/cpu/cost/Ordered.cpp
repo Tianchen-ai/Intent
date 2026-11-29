@@ -39,7 +39,7 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
 } // namespace
 void ownerCost(Unit &u) {
   u.costModels.push_back(
-      {{"ordered-tasks", u.qualify("ordered-owners"), "5",
+      {{"ordered-tasks", u.qualify("ordered-owners"), "6",
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -142,7 +142,7 @@ void ownerCost(Unit &u) {
                 double packedElements = panels * panelTokens * panel->depth;
                 double scalarRate = rateVal / (rm->vectorBits / 32);
                 auto packingWork = [&](mlir::Operation *read, bool transpose,
-                                       double repeated) {
+                                       double repeated, double &privateBytes) {
                   if (!value || !cache.contains("value_width"))
                     return repeated;
                   auto arg =
@@ -151,6 +151,9 @@ void ownerCost(Unit &u) {
                       *o, *f, *rm, arg, tokens, batch, transpose);
                   if (!once)
                     return repeated;
+                  // The BRGEMM reads a subview of the invocation's VNNI
+                  // buffer. The worker does not allocate its own copy.
+                  privateBytes = 0.;
                   e.terms[transpose ? "shared_key_pack_elements"
                                     : "shared_value_pack_elements"] = {
                       double(once), "count"};
@@ -158,8 +161,10 @@ void ownerCost(Unit &u) {
                       (2. * once + repeated) * sizeof(uint16_t) / bwVal + sync;
                   return double(once);
                 };
+                double keyPanelBytes = panelTokens * panel->depth * sizeof(uint16_t);
                 if (dot)
-                  packedElements = packingWork(dot->key, true, packedElements);
+                  packedElements = packingWork(dot->key, true, packedElements,
+                                               keyPanelBytes);
                 e.terms["strided_pack_elements"] = {packedElements, "count"};
                 *e.timeNs += 3 * packedElements / scalarRate;
                 if (auto cols = cache.getAs<mlir::IntegerAttr>("value_width")) {
@@ -167,6 +172,10 @@ void ownerCost(Unit &u) {
                   // and BF16 weights through dense payload and validity arrays.
                   double scoreEntries = panels * batch * panelTokens;
                   double valueEntries = panels * panelTokens * cols.getInt();
+                  double valuePanelBytes = panelTokens * cols.getInt() * sizeof(uint16_t);
+                  if (value)
+                    valueEntries = packingWork(value->read, false, valueEntries,
+                                               valuePanelBytes);
                   double packedBytes =
                       2. * scoreEntries *
                       (sizeof(float) + sizeof(uint16_t) + 2 * sizeof(uint8_t));
@@ -182,12 +191,18 @@ void ownerCost(Unit &u) {
                   double scoreLive =
                       double(batch) * panelTokens *
                           (sizeof(float) + sizeof(uint8_t)) +
-                      (batch + panelTokens) * panel->depth * sizeof(uint16_t);
+                      batch * panel->depth * sizeof(uint16_t) + keyPanelBytes;
+                  // A transformed score feeds both the maximum and the
+                  // weight expression. It needs a second FP32 panel while
+                  // the contraction result is still live at its producer.
+                  if (dot && panel->record != dot->dot)
+                    scoreLive += batch * panelTokens *
+                                 (sizeof(float) + sizeof(uint8_t));
                   double valueLive =
                       outBytes +
                       double(batch) * panelTokens *
                           (sizeof(uint16_t) + sizeof(uint8_t)) +
-                      panelTokens * cols.getInt() * sizeof(uint16_t);
+                      valuePanelBytes;
                   bool online = cache.contains("online");
                   if (prefix) {
                     // The same invocation passes a contiguous dynamic score
@@ -225,9 +240,6 @@ void ownerCost(Unit &u) {
                   double liveBytes = std::max(scoreLive, valueLive);
                   double spill = std::max(0., liveBytes - rm->ownerStackBytes);
                   e.terms["matrix_spill_bytes"] = {2 * panels * spill, "B"};
-                  if (value)
-                    valueEntries =
-                        packingWork(value->read, false, valueEntries);
                   e.terms["value_vnni_pack_elements"] = {valueEntries, "count"};
                   e.terms["matrix_exchange_bytes"] = {packedBytes, "B"};
                   e.terms["matrix_tile_live_bytes"] = {liveBytes, "B"};
