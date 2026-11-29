@@ -287,3 +287,38 @@ def attention_unscaled_max(
                     weighted = weighted + I.cast(v[batch, kv, token, :], I.f32) * factor
                 inverse = I.f32(0) if k.dim(2) == 0 else I.f32(1) / mass
                 y[batch, head, query, :] = I.cast(weighted * inverse, I.bf16)
+
+
+@I.kernel(numerics="relaxed_normalization")
+def attention_unscaled_max_approximate_exp(
+    q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
+    k: I.In[I.bf16, ("B", "HK", "K", "D")],
+    v: I.In[I.bf16, ("B", "HK", "K", "DV")],
+    y: I.Out[I.bf16, ("B", "HQ", "Q", "DV")],
+    scale: I.f32,
+):
+    for batch in I.parallel(q.dim(0)):
+        for head in I.parallel(q.dim(1)):
+            for query in I.parallel(q.dim(2)):
+                kv = head // 4
+                query_vector = I.cast(q[batch, head, query, :], I.f32)
+                peak = -I.inf
+                for token in I.fold(k.dim(2)):
+                    key = I.cast(k[batch, kv, token, :], I.f32)
+                    raw = I.sum(query_vector * key)
+                    peak = I.maximum_num(peak, raw if query >= token else -I.inf)
+                mass = I.f32(0)
+                weighted = I.zeros(v.dim(3), I.f32)
+                for token in I.fold(k.dim(2)):
+                    key = I.cast(k[batch, kv, token, :], I.f32)
+                    raw = I.sum(query_vector * key)
+                    weight = (
+                        I.exp((raw - peak) * scale, approximate=True)
+                        if query >= token
+                        else I.f32(0)
+                    )
+                    mass = mass + weight
+                    factor = I.cast(I.cast(weight, I.bf16), I.f32)
+                    weighted = weighted + I.cast(v[batch, kv, token, :], I.f32) * factor
+                inverse = I.f32(0) if k.dim(2) == 0 else I.f32(1) / mass
+                y[batch, head, query, :] = I.cast(weighted * inverse, I.bf16)
