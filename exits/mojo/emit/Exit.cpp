@@ -59,6 +59,9 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->l1CacheBytes = options.getInteger("l1_cache_bytes").value_or(0);
   caps->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);
   caps->packedOwners = std::clamp<int64_t>(*bits / 32, 4, 16);
+  // BRGEMM accepts multiple register rows in one task. The shared CPU
+  // decision checks owner divisibility and the resident score window.
+  caps->orderedMatrixOwners = p.features.count("amx_bf16") ? 256 : 0;
   // The wide replay loop groups 16-lane chunks in pairs and stages
   // values larger than a single 32-element register block.
   caps->orderedValueMinColumns = 64;

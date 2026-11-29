@@ -43,7 +43,8 @@ inline bool acceptsPrefixContraction(mlir::Operation &space, const CallFacts &fa
                                      const RowMachine &machine, unsigned axis, int64_t batch,
                                      const OrderedValuePanel &value) {
   using namespace mlir;
-  if (!machine.dynamicPrefixContraction || batch != machine.packedOwners ||
+  if (!machine.dynamicPrefixContraction || batch < machine.packedOwners ||
+      batch > machine.orderedMatrixOwners ||
       batch < 2 || batch % 2 || value.tokens <= batch || value.tokens % batch ||
       axis >= space.getRegion(0).front().getNumArguments())
     return false;
