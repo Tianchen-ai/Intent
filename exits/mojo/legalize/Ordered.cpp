@@ -170,7 +170,7 @@ struct OrderedLowerer {
   Value wideAccBuf;
   std::optional<intentdsl::cpu::OrderedDotPanel> dotPanel;
   Value brgHandle, brgScratch, packedQueries, dots;
-  Value vAddrBuf, packedValues, weights, tokenWeights;
+  Value vAddrBuf, packedValues, packedNonfinite, weights, tokenWeights;
   std::optional<intentdsl::cpu::OrderedValuePanel> valuePanel;
   bool emittedValuePanel = false;
   bool inTiledReplayPassA = false;
@@ -881,6 +881,15 @@ struct OrderedLowerer {
                               IRMapping &map) {
     auto n = op.getName().getStringRef();
     auto kind = op.getName().stripDialect();
+    if (n == "cpu.all_finite") {
+      if (!packedNonfinite || !valuePanel ||
+          op.getOperand(0) != valuePanel->read->getOperand(0))
+        return op.emitError("missing finiteness check for the selected packed view");
+      map.map(op.getResult(0), b.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::eq, packedNonfinite,
+          b.create<arith::ConstantIntOp>(loc, 0, 32)));
+      return success();
+    }
     if (n == "cpu.local_buffer") {
       map.map(op.getResult(0), localStackBuf);
       return success();
@@ -2563,6 +2572,9 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     lowerer.valuePanel = value;
   }
   bool pv = bool(lowerer.valuePanel);
+  bool checkFinite = llvm::any_of(space.getRegion(0).front(), [](Operation &op) {
+    return op.getName().getStringRef() == "cpu.all_finite";
+  });
   if (space.hasAttr("cpu.value_width") && !pv)
     return space.emitError("selected value panel requires wide owner replay");
   lowerer.wideViews.resize(batch);
@@ -2621,6 +2633,10 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     if (pv) {
       ownerFn->setAttr("packed_values", b.getUnitAttr());
       lowerer.packedValues = fnBb.addArgument(b.getIndexType(), loc);
+      if (checkFinite) {
+        ownerFn->setAttr("check_finite", b.getUnitAttr());
+        lowerer.packedNonfinite = fnBb.addArgument(b.getI32Type(), loc);
+      }
     }
   }
 
@@ -2776,7 +2792,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   if (brg)
     externDecl = "extern int owner_task(" + llvm::join(externCParams, ",") +
                  ",int64_t,int64_t,const void*,void*" +
-                 (pv ? ",const void*" : "") +
+                 (pv ? ",const void*" : "") + (checkFinite ? ",int32_t" : "") +
                  ");\nextern const void "
                  "*intent_brgemm_get(int64_t,int64_t,int64_t,int64_t,int64_t,"
                  "int64_t,int32_t,int32_t,int32_t);\n"
@@ -2786,7 +2802,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   if (pv) {
 
     externDecl +=
-        "\n#include <stdlib.h>\nextern void intent_pack_bf16_rows(const "
+        "\n#include <stdlib.h>\nextern int32_t intent_pack_bf16_rows(const "
         "uint16_t*,uint16_t*,int64_t,int64_t,int64_t);";
   }
   if (pv && space.hasAttr("cpu.worker_output_ftz"))
@@ -2819,7 +2835,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     auto &value = *lowerer.valuePanel;
     cFn->setAttr("packed_values", b.getUnitAttr());
     auto arg = cast<BlockArgument>(value.read->getOperand(0));
-    makeOp(b, loc, "pack_value_table", {}, {},
+    auto *pack = makeOp(b, loc, "pack_value_table", {}, {},
            {b.getNamedAttr("ci.implementation",
                            b.getStringAttr("exits/mojo::pack-bf16-rows")),
             b.getNamedAttr("slot", b.getI64IntegerAttr(arg.getArgNumber())),
@@ -2827,6 +2843,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
                            b.getI64IntegerAttr(value.elements / value.columns)),
             b.getNamedAttr("columns", b.getI64IntegerAttr(value.columns)),
             b.getNamedAttr("plane_rows", b.getI64IntegerAttr(value.tokens))});
+    if (checkFinite)
+      pack->setAttr("check_finite", b.getUnitAttr());
   }
   auto *ompFor = makeOp(
       b, loc, "c_omp_for", {}, {},
@@ -2850,6 +2868,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     invoke->setAttr("brgemm", b.getUnitAttr());
   if (pv)
     invoke->setAttr("packed_values", b.getUnitAttr());
+  if (checkFinite)
+    invoke->setAttr("check_finite", b.getUnitAttr());
   if (pv && space.hasAttr("cpu.worker_output_ftz"))
     invoke->setAttr("flush_output_denormals", b.getUnitAttr());
   makeOp(b, loc, "end");

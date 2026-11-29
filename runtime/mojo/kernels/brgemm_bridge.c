@@ -16,14 +16,17 @@
 // oneDNN's BF16 BRGeMM B operand stores pairs of reduction elements
 // together, with columns contiguous between pairs. Source and destination
 // are disjoint, and stride is measured in BF16 elements.
-void intent_pack_bf16_rows(const uint16_t *restrict src, uint16_t *restrict dst,
+int32_t intent_pack_bf16_rows(const uint16_t *restrict src, uint16_t *restrict dst,
                            int64_t rows, int64_t cols, int64_t stride) {
+  int nonfinite = 0;
   for (int64_t p = 0; p < rows / 2; ++p) {
     const uint16_t *first = src + 2 * p * stride;
     const uint16_t *second = first + stride;
     for (int64_t j = 0; j < cols; ++j) {
       dst[2 * j] = first[j];
       dst[2 * j + 1] = second[j];
+      nonfinite |= ((first[j] & 0x7f80u) == 0x7f80u) |
+                   ((second[j] & 0x7f80u) == 0x7f80u);
     }
     dst += 2 * cols;
   }
@@ -32,8 +35,10 @@ void intent_pack_bf16_rows(const uint16_t *restrict src, uint16_t *restrict dst,
     for (int64_t j = 0; j < cols; ++j) {
       dst[2 * j] = last[j];
       dst[2 * j + 1] = 0;
+      nonfinite |= (last[j] & 0x7f80u) == 0x7f80u;
     }
   }
+  return nonfinite;
 }
 
 // Transpose BF16 payloads without converting or rounding. Blocking by columns

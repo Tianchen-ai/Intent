@@ -331,6 +331,7 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
       }
       return {};
     };
+    Value guardedView;
     auto zeroOutOfPrefix = [&](auto &self, Value v, Value iv,
                                Value &boundOut) -> bool {
       if (auto sel = v.getDefiningOp<arith::SelectOp>()) {
@@ -352,9 +353,25 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
       if (isa<arith::TruncFOp, arith::ExtFOp>(def) ||
           def->getName().stripDialect() == "lane_splat")
         return self(self, def->getOperand(0), iv, boundOut);
-      if (auto mul = dyn_cast<arith::MulFOp>(def))
-        return self(self, mul.getLhs(), iv, boundOut) ||
-               self(self, mul.getRhs(), iv, boundOut);
+      if (auto mul = dyn_cast<arith::MulFOp>(def)) {
+        // A masked zero times Inf or NaN is observable. The selected PV
+        // contract has already proved the packed view immutable for this call.
+        if (!mul->hasOneUse() ||
+            !(*mul->getUsers().begin())->hasAttr("cpu.pv_engine"))
+          return false;
+        for (unsigned i = 0; i < 2; ++i) {
+          auto ext = mul->getOperand(i).getDefiningOp<arith::ExtFOp>();
+          auto *read = ext ? ext.getIn().getDefiningOp() : nullptr;
+          if (!read || read->getName().stripDialect() != "slice_read")
+            continue;
+          Value view = read->getOperand(0);
+          if ((!guardedView || guardedView == view) &&
+              self(self, mul->getOperand(1-i), iv, boundOut)) {
+            guardedView = view;
+            return true;
+          }
+        }
+      }
       return false;
     };
 
@@ -452,6 +469,14 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
       if (canTighten) {
         Value lo0 = topLoops.front().getLowerBound();
         Value hi0 = topLoops.front().getUpperBound();
+        if (guardedView) {
+          OperationState check(loc, "cpu.all_finite");
+          check.addOperands(guardedView);
+          check.addTypes(rw.getI1Type());
+          Value finite = maybeMarkCommon(rw.create(check));
+          exclusive = maybeMarkCommon(
+              rw.create<arith::SelectOp>(loc, finite, exclusive, hi0));
+        }
         Value gtLo = maybeMarkCommon(rw.create<arith::CmpIOp>(
             loc, arith::CmpIPredicate::sgt, exclusive, lo0));
         Value clamped = maybeMarkCommon(

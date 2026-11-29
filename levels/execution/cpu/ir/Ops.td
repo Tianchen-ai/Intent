@@ -7,6 +7,10 @@ def Cpu_Dialect : Dialect {
 }
 class Inst<string mnemonic, list<Trait> traits = []>
     : Op<Cpu_Dialect, mnemonic, traits>;
+def CPU_AllFiniteOp : Inst<"all_finite"> {
+  let arguments = (ins Arg<AnyMemRef, "packed input", [MemRead]>:$view);
+  let results = (outs I1:$finite);
+}
 def CPU_WelfordOp : Inst<"welford", [Pure]> { let arguments=(ins AnyRankedTensor:$samples); let results=(outs AnyTuple:$summary); }
 def CPU_FieldOp : Inst<"field", [Pure]> { let arguments=(ins AnyTuple:$summary,I64Attr:$position); let results=(outs AnyType:$element); }
 def Cpu_parallel : Inst<"parallel"> {

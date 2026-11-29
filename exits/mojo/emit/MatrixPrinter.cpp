@@ -1561,6 +1561,8 @@ TerminalPrinter mojoMatrixPrinter() {
           if (view.attrOfType<UnitAttr>("packed_values"))
             params.push_back(bArgs[base + 4] +
                              ": Pointer[BFloat16,MutUntrackedOrigin]");
+          if (view.attrOfType<UnitAttr>("check_finite"))
+            params.push_back(bArgs[base + 5] + ": Int32");
           c.line("@export(\"owner_task\")");
           c.line("def owner_task(" + llvm::join(params, ", ") +
                  (brg ? ") abi(\"C\") -> Int32:" : ") abi(\"C\"):"));
@@ -1617,15 +1619,24 @@ TerminalPrinter mojoMatrixPrinter() {
                return llvm::Error::success();
              });
 
-  rules["mojo_row.pack_value_table"] = PrintRule::format(
-      "uint16_t *vp=(uint16_t*)malloc(sizeof(uint16_t)*{rows}LL*{columns});\n"
-      "if (!vp) return 2;\n"
-      "#pragma omp parallel for num_threads(workers) schedule(static) "
-      "if(workers>1)\n"
-      "for(int64_t r=0;r<{rows};r+={plane_rows})\n"
-      "    intent_pack_bf16_rows((const "
-      "uint16_t*)a{slot}+r*{columns},vp+r*{columns},{plane_rows},{columns},{"
-      "columns});");
+  enterLocal("mojo_row.pack_value_table", [](const LocalOpView &view,
+                                              PrintContext &c) -> llvm::Error {
+    auto number = [&](StringRef key) {
+      return std::to_string(view.attrOfType<IntegerAttr>(key).getInt());
+    };
+    auto rows = number("rows"), cols = number("columns"), plane = number("plane_rows");
+    bool check = bool(view.attrOfType<UnitAttr>("check_finite"));
+    c.line("uint16_t *vp=(uint16_t*)malloc(sizeof(uint16_t)*" + rows + "LL*" + cols + ");");
+    c.line("if (!vp) return 2;");
+    if (check) c.line("int32_t nonfinite=0;");
+    c.line(std::string("#pragma omp parallel for num_threads(workers) schedule(static) if(workers>1)") +
+           (check ? " reduction(|:nonfinite)" : ""));
+    c.line("for(int64_t r=0;r<" + rows + ";r+=" + plane + ")");
+    c.line(std::string(check ? "    nonfinite |= " : "    ") +
+           "intent_pack_bf16_rows((const uint16_t*)a" + number("slot") + "+r*" + cols +
+           ",vp+r*" + cols + "," + plane + "," + cols + "," + cols + ");");
+    return llvm::Error::success();
+  });
   rules["mojo_row.transpose_weights"] =
       PrintRule::format("external_call[\"intent_transpose_bf16\", "
                         "NoneType]($0,$1,Int64($2),Int64({columns}),Int64({"
@@ -1729,7 +1740,8 @@ TerminalPrinter mojoMatrixPrinter() {
                    std::string(brg ? "status |= owner_task(" : "owner_task(") +
                    callArgs + (callArgs.empty() ? "" : ",") + loExpr + ", " +
                    hiExpr +
-                   (view.attrOfType<UnitAttr>("packed_values")
+                   (view.attrOfType<UnitAttr>("check_finite") ? ", bh, scratch, vp, nonfinite);"
+                    : view.attrOfType<UnitAttr>("packed_values")
                         ? ", bh, scratch, vp);"
                     : brg ? ", bh, scratch);"
                           : ");"));
