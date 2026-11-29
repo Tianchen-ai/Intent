@@ -38,7 +38,13 @@ LogicalResult verifyOwnerLayouts(func::FuncOp fn, Operation &space,
   auto grain = space.getAttrOfType<IntegerAttr>("cpu.grain");
   if (facts && failed(kir::verifyProjectedOwners(space, *facts)))
     return failure();
-  if (!facts || !grain || grain.getInt() < 1 || grain.getInt() > 256 ||
+  int64_t limit = 256;
+  if (facts && space.hasAttr("cpu.fold_panel")) {
+    auto axis = space.getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef().back();
+    if (auto *dims = facts->shapeOf(space.getOperands().back()))
+      limit = std::max(limit, (*dims)[axis].getAsInteger().value_or(0));
+  }
+  if (!facts || !grain || grain.getInt() < 1 || grain.getInt() > limit ||
       !llvm::isPowerOf2_64(grain.getInt()) ||
       space.getAttr("cpu.owners") !=
           Builder(fn.getContext())
@@ -922,6 +928,7 @@ void ownerTasks(Unit &u) {
   };
   f.verify = [](Operation *o, Attribute a,
                 const TargetProfile &p) -> llvm::Error {
+    int64_t limit = 256;
     if (auto d = dyn_cast<DictionaryAttr>(a)) {
       if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_panel")) {
         auto *facts = p.services.get<CallFacts>();
@@ -937,6 +944,7 @@ void ownerTasks(Unit &u) {
                                    *p.services.get<cpu::RowMachine>()) ||
             d.getAs<IntegerAttr>("grain").getInt() % tile[0])
           return llvm::createStringError("invalid contraction fold panel");
+        limit = std::max(limit, (*shape)[axis].getAsInteger().value_or(0));
         if (auto error = p.checkImplementation("exits/" + p.name +
                                                (plan->nativeBf16
                                                     ? "::onednn-brgemm-bf16"
@@ -1009,7 +1017,7 @@ void ownerTasks(Unit &u) {
       a = d.get("grain");
     }
     auto w = dyn_cast<IntegerAttr>(a);
-    if (!w || w.getInt() < 1 || w.getInt() > 256 ||
+    if (!w || w.getInt() < 1 || w.getInt() > limit ||
         !llvm::isPowerOf2_64(w.getInt()))
       return llvm::createStringError("invalid ordered task grain");
     return llvm::Error::success();
@@ -1019,9 +1027,10 @@ void ownerTasks(Unit &u) {
     if (auto d = dyn_cast<DictionaryAttr>(c.value)) {
       auto w = d.getAs<IntegerAttr>("grain");
       if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_panel")) {
-        if (tile.size() != 2 || c.topology != "product-panels" ||
+        if (!w || tile.size() != 2 || c.topology != "product-panels" ||
             c.id != "product-" + std::to_string(tile[0]) + "x" +
-                        std::to_string(tile[1]))
+                        std::to_string(tile[1]) +
+                        (w.getInt() == 2 * tile[0] ? "" : "-g" + std::to_string(w.getInt())))
           return llvm::createStringError(
               "incorrect contraction fold candidate");
         return llvm::Error::success();
@@ -1088,16 +1097,23 @@ void ownerTasks(Unit &u) {
             if (!cpu::fitsProductPanel(*fold, rows, keys, extent,
                                        *p.services.get<cpu::RowMachine>()))
               continue;
-            auto d = b.getDictionaryAttr(
-                {b.getNamedAttr("grain", b.getI64IntegerAttr(2 * rows)),
+            auto addGrain = [&](int64_t grain) {
+              auto d = b.getDictionaryAttr(
+                {b.getNamedAttr("grain", b.getI64IntegerAttr(grain)),
                  b.getNamedAttr("fold_panel",
                                 b.getDenseI64ArrayAttr({rows, keys}))});
             cs.push_back(
-                {"product-" + std::to_string(rows) + "x" + std::to_string(keys),
+                {"product-" + std::to_string(rows) + "x" + std::to_string(keys) +
+                     (grain == 2*rows ? "" : "-g" + std::to_string(grain)),
                  "product-panels",
                  d,
                  {"exclusive-output", "reassociable-fold"},
                  {engine}});
+            };
+            addGrain(2 * rows);
+            if (extent > 2 * rows && llvm::isPowerOf2_64(extent) &&
+                kir::ownerCount(o, *facts) / extent >= p.services.get<cpu::RowMachine>()->workers)
+              addGrain(extent);
           }
       }
     }
