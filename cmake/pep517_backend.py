@@ -313,6 +313,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         bundled = pkg_dst / "_bundled"
         (bundled / "lib").mkdir(parents=True)
         (bundled / "bin").mkdir(parents=True)
+        shutil.copy2(root / "product.json", bundled / "product.json")
         shutil.copy2(real_so, bundled / "lib" / f"lib{name}.so")
         (bundled / "lib" / f"lib{name}.so.python").write_text("python3\n", encoding="utf-8")
         shutil.copytree(libdir / f"{name}.assets", bundled / "lib" / f"{name}.assets")

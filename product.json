@@ -65,6 +65,7 @@
     {
       "name": "triton",
       "at": "block@normalized",
+      "device_kind": "cuda",
       "description": "Local GPU Triton compiler",
       "boundaries": [
         "legal",
@@ -74,6 +75,7 @@
     {
       "name": "weft",
       "at": "cpu@tasked",
+      "device_kind": "cpu",
       "description": "Synchronous native CPU program",
       "boundaries": [
         "legal",
@@ -84,6 +86,7 @@
     {
       "name": "mojo",
       "at": "cpu@buffers",
+      "device_kind": "cpu",
       "description": "Synchronous native CPU program",
       "boundaries": [
         "legal",
@@ -94,6 +97,7 @@
     {
       "name": "cutile",
       "at": "block@normalized",
+      "device_kind": "cuda",
       "description": "CUDA Tile Python array programs",
       "boundaries": [
         "legal",
@@ -103,6 +107,7 @@
     {
       "name": "bangc",
       "at": "dsa@supplied",
+      "device_kind": "mlu",
       "description": "Native BANG C program and CNRT queue entry",
       "boundaries": [
         "bound",

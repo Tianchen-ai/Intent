@@ -102,6 +102,24 @@ def layout(*, library=None, configuration=None):
         return compiler.describe()
 
 
+def exits(*, library=None, configuration=None):
+    """Return the product's declared exits keyed by exit name, including device_kind."""
+    try:
+        return dict(layout(library=library, configuration=configuration)["exits"])
+    except FileNotFoundError:
+        if library is not None or configuration is not None:
+            raise
+        import json
+        from pathlib import Path
+
+        pkg_dir = Path(__file__).resolve().parent
+        for cand in (pkg_dir / "_bundled" / "product.json", pkg_dir.parents[2] / "product.json"):
+            if cand.is_file():
+                decl = json.loads(cand.read_text(encoding="utf-8"))
+                return {e["name"]: dict(e) for e in decl.get("exits", ())}
+        raise
+
+
 def doctor(*, backend=None, library=None):
     """Probe the installed compiler, external toolchains, optional libraries, and devices."""
     from .diagnostics import run_doctor
