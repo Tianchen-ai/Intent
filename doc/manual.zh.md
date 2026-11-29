@@ -33,6 +33,14 @@ IntentDSL 只解析 Python AST 生成类型化 `kir` IR，不把内核体当作 
 
 要求保留次正规数时可写 `I.jit(kernel, backend="weft", denormal_fp_math="ieee")`。要求 FP32 乘积可传 `float32_matmul_precision="highest"`。要求普通乘加分别舍入、归一化按源码执行可传 `fpmath_mode="strict"`。显式 `I.ordered` 保留作者的迭代顺序。在 `kir@canonical` 查看 `ci.semantics` 可追踪每项选择及出处。[各出口合同及反例](https://github.com/Tianchen-ai/Intent/blob/main/doc/design/kir.md)
 
+### 结果和参照不同时怎么判断
+
+普通浮点运算不要求与某个参照逐位相同。遇到编译结果与参照不同时，按以下三步执行判定（完整判据见 [Intent-Bench 数值文档](https://github.com/Tianchen-ai/Intent-Bench/blob/main/docs/numerics.md)）：
+
+1. **先看 `inspect` 里生效的许可**：检查已解析 IR 的生效数值许可、偏离及出处（运行 `compilerinfra-dev --library "$(python -c 'import intentdsl; print(intentdsl.library_path())')" --workspace . --output-dir ../.work/inspect inspect-readiness --exit <backend>`，或读取 `call.receipt["numerical_permissions"]`）。
+2. **再跑 Bench 的数值判据**：执行 `intent-bench run <workload> --env <env.json> --output-root "$PWD/output" --impl intent-v2:<backend> --check-only`，查看 `results.json` 中的 `metadata.numerical_verdict`。
+3. **按判据定性**：在判据内的，就是合同允许的差异；不在判据内的（硬检查失败、离群点或超出容差与 `same()` k 倍界），才是 bug 候选。
+
 ```python
 import intentdsl as I
 

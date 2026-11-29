@@ -358,9 +358,17 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
           op->setAttr("triton_src.division", b.getStringAttr(reciprocal ? "reciprocal" : "rn"));
         }
         if (name == "triton_src.tile_dot") {
-          bool tf32 = getElementTypeOrSelf(op->getOperand(0).getType()).isF32() &&
-                      f->getAttrOfType<StringAttr>("kir.matmul_precision") == "high";
-          op->setAttr("input_precision", b.getStringAttr(tf32 ? "tf32" : "ieee"));
+          bool f32 = getElementTypeOrSelf(op->getOperand(0).getType()).isF32();
+          bool tf32 = f32 && f->getAttrOfType<StringAttr>("kir.matmul_precision") == "high";
+          if (f32 && profile.semanticDefaults.count("exits/triton::fp32-dot")) {
+            auto sem = f->getAttrOfType<DictionaryAttr>("ci.semantics");
+            auto mp = sem ? sem.getAs<DictionaryAttr>("kir.matmul_precision") : DictionaryAttr{};
+            if (mp && mp.getAs<StringAttr>("source") == "author")
+              op->setAttr("input_precision", b.getStringAttr(tf32 ? "tf32" : "ieee"));
+            llvm::cantFail(profile.bindSemantic(op, "input_precision", "exits/triton::fp32-dot"));
+          } else {
+            op->setAttr("input_precision", b.getStringAttr(tf32 ? "tf32" : "ieee"));
+          }
         }
       });
     }

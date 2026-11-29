@@ -42,6 +42,10 @@ def submit_device(enqueue, device):
 class PreparedLaunch:
     previous = None
 
+    @property
+    def receipt(self):
+        return getattr(getattr(self, "artifact", None), "receipt", None)
+
     def launch(self):
         wait, poll = self.submit(self.enqueue, self.device)
         result = self.completion_type(wait, poll, self)

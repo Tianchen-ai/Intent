@@ -188,6 +188,7 @@ class ProgramKernel:
         steps, result = self.bind(*args, **kwargs)
         device = self.views.inspect(result[0] if isinstance(result, tuple) else result).device
         calls = [member.prepare() if isinstance(member, BoundMember) else member for _, member in steps]
+        member_receipts = tuple(getattr(c, "receipt", None) for c in calls if hasattr(c, "receipt"))
         labels = [name for name, _ in steps]
         if self.compose and len(calls) == 2 and all(isinstance(member, BoundMember) for _, member in steps):
             # Only an internal allocation can disappear in a paired library call.
@@ -195,7 +196,9 @@ class ProgramKernel:
                          if step[0] == "allocate" and step[1] not in self.definition.returns}
             sites = [step for step in self.definition.steps if step[0] == "call"]
             calls, labels = self.compose(calls, labels, sites, workspace)
-        return self.sequence.PreparedSequence(calls, labels, result, device, self.submit, Completion)
+        return self.sequence.PreparedSequence(
+            calls, labels, result, device, self.submit, Completion, member_receipts
+        )
 
     def run(self, *args, **kwargs):
         prepared = self.prepare(*args, **kwargs)

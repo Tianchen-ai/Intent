@@ -33,6 +33,14 @@ Author defaults follow the corresponding PyTorch or Inductor operation. Ordinary
 
 Use `I.jit(kernel, backend="weft", denormal_fp_math="ieee")` to preserve subnormals. Use `float32_matmul_precision="highest"` to require FP32 products. For separate ordinary multiply/add rounding and source-order normalization, pass `fpmath_mode="strict"`. `I.ordered` keeps the declared iteration order. Inspect `ci.semantics` at `kir@canonical` for the effective choice and its source. [Per-target sources and counterexamples](https://github.com/Tianchen-ai/Intent/blob/main/doc/design/kir.md)
 
+### When an output differs from a reference
+
+Ordinary floating-point results do not need to match a reference bit-for-bit. Follow three steps whenever a compiled output differs from a reference ([Bench numerical criteria](https://github.com/Tianchen-ai/Intent-Bench/blob/main/docs/numerics.md)):
+
+1. **Inspect active permissions first**: check the resolved numerical permissions and deviations via `compilerinfra-dev --library "$(python -c 'import intentdsl; print(intentdsl.library_path())')" --workspace . --output-dir ../.work/inspect inspect-readiness --exit <backend>` or `call.receipt["numerical_permissions"]`.
+2. **Run the Bench numerical verdict**: execute `intent-bench run <workload> --env <env.json> --output-root "$PWD/output" --impl intent-v2:<backend> --check-only` and read `metadata.numerical_verdict` in `results.json`.
+3. **Classify by the verdict**: differences within the Bench criteria are permitted by the author contract; only results outside the criteria are bug candidates.
+
 ```python
 import intentdsl as I
 

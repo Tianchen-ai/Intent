@@ -105,4 +105,12 @@ On Xeon 8470Q, RTX 5090 D and MLU370, 336 of 355 complete calls have a same-devi
 
 Author defaults follow PyTorch and Inductor. A narrow matrix product uses the target's registered input, accumulator and subnormal behavior. For example, native x86 BF16 dot may flush tiny inputs and outputs even when ordinary FP32 operations preserve subnormals. Request preservation with `I.jit(kernel, backend="weft", denormal_fp_math="ieee")`. Use `fpmath_mode="strict"` for separate ordinary multiply/add rounding and source-order normalization. See the [target contracts and explicit overrides](doc/design/kir.md).
 
+### When an output differs from a reference
+
+Numerical correctness means satisfying the author contract rather than matching a reference bit-for-bit ([Bench numerical criteria](https://github.com/Tianchen-ai/Intent-Bench/blob/main/docs/numerics.md)):
+
+1. Check the effective numerical permissions and provenance in `inspect` (`compilerinfra-dev --library "$(python -c 'import intentdsl; print(intentdsl.library_path())')" --workspace . --output-dir ../.work/inspect inspect-readiness --exit triton`, or read `call.receipt["numerical_permissions"]`);
+2. Run the Bench numerical verdict (`intent-bench run <workload> --env <env.json> --output-root "$PWD/output" --impl intent-v2:<backend> --check-only`);
+3. Differences within the Bench criteria are permitted by the contract; only failures outside the criteria are bug candidates.
+
 The [first route](doc/first-route.md) explains the result and output files. The [component guide](doc/manual.en.md#4-component-guide-components) covers inspection and candidate compilation. Both manuals are also available through `intentdsl manual --lang zh` and `intentdsl manual --lang en`.

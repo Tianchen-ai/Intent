@@ -143,7 +143,10 @@ static llvm::Error checkContractPreconditions(Operation &region,
   bool allowSubnormalFtz = intentdsl::kir::permitsBf16Dot(&dot);
   if (impl.flushesSubnormals && !allowSubnormalFtz)
     return llvm::createStringError(
-        "numerical contract forbids implicit BF16 subnormal FTZ");
+        impl.id +
+        ": requires native BF16 dot contract (kir.bf16_dot=\"native\") or "
+        "subnormal flush permission (denormal_fp_math=\"preserve-sign\" or "
+        "allow_subnormal_ftz=True)");
   if (kind == "contract" && impl.requiresContiguousLhsK && packCode != 3 &&
       !g->routed) {
     auto slot = cast<BlockArgument>(dot.getOperand(0)).getArgNumber();

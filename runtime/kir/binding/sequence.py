@@ -1,9 +1,44 @@
 """Bound author sequence. Members retain their allocations for the entire launch."""
 
+import json
 from dataclasses import dataclass
 from math import prod
 from . import views
 from .completion import PreparedLaunch
+
+
+def _merge_numerical_permissions(receipts):
+    perms_list = [
+        r["numerical_permissions"]
+        for r in receipts
+        if isinstance(r, dict) and isinstance(r.get("numerical_permissions"), dict)
+    ]
+    if not perms_list:
+        return None
+    exit_name = perms_list[0].get("exit", "")
+    fastmath = next((p["fastmath"] for p in perms_list if p.get("fastmath", "none") != "none"), "none")
+    denormal_mode = next(
+        (p["denormal_mode"] for p in perms_list if p.get("denormal_mode", "ieee,ieee") not in ("ieee", "ieee,ieee")),
+        perms_list[0].get("denormal_mode", "ieee,ieee"),
+    )
+    merged = {
+        "exit": exit_name,
+        "fastmath": fastmath,
+        "denormal_mode": denormal_mode,
+        "bindings": [],
+        "deviations": [],
+        "operation_fastmath": [],
+        "ir_permissions": [],
+    }
+    for key in ("bindings", "deviations", "operation_fastmath", "ir_permissions"):
+        seen = set()
+        for p in perms_list:
+            for item in p.get(key) or ():
+                sig = json.dumps(item, sort_keys=True)
+                if sig not in seen:
+                    seen.add(sig)
+                    merged[key].append(item)
+    return merged
 
 
 @dataclass(frozen=True)
@@ -60,13 +95,30 @@ class Fill:
 
 
 class PreparedSequence(PreparedLaunch):
-    def __init__(self, steps, labels, outputs, device, submit, completion_type):
+    def __init__(self, steps, labels, outputs, device, submit, completion_type, member_receipts=()):
         self.steps = tuple(steps)
         self.labels = tuple(labels)
         self.outputs = outputs
         self.device = device
         self.submit = submit
         self.completion_type = completion_type
+        receipts = tuple(
+            r for r in (
+                member_receipts
+                or tuple(getattr(s, "receipt", None) for s in self.steps if not isinstance(s, Fill))
+            )
+            if isinstance(r, dict)
+        )
+        merged_perms = _merge_numerical_permissions(receipts)
+        self._receipt = (
+            {"steps": list(receipts), "numerical_permissions": merged_perms}
+            if merged_perms is not None
+            else ({"steps": list(receipts)} if receipts else None)
+        )
+
+    @property
+    def receipt(self):
+        return self._receipt
 
     def compile(self):
         for step in self.steps:

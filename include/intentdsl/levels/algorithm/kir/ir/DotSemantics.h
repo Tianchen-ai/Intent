@@ -37,11 +37,15 @@ inline void registerDotSemantics(compilerinfra::Unit &unit, const char *backend,
             return compilerinfra::SemanticChoice{
                 "source", "configuration", attribute,
                 "Explicit denormal environment"};
-          auto value = nativeFeature && !p.features.count(nativeFeature)
-                           ? "source"
-                           : reference;
-          return compilerinfra::SemanticChoice{value, "reference", attribute,
-                                               ""};
+          bool missingFeature =
+              nativeFeature && !p.features.count(nativeFeature);
+          auto value = missingFeature ? "source" : reference;
+          return compilerinfra::SemanticChoice{
+              value, "reference", attribute,
+              missingFeature && value != std::string(reference)
+                  ? "Target lacks " + std::string(nativeFeature) +
+                        "; widened to FP32"
+                  : ""};
         }},
        COMPILERINFRA_SOURCE});
 }

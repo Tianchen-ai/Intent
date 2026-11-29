@@ -48,5 +48,5 @@ Triton 出口的执行吞吐由四项显式 IR 决定支配：
 
 ## 5. 验证程序与迭代闭环
 
-- **模型准确度（`model-accuracy`）**：在留出集（非对齐 `transpose 353×701`、`rms_norm 257×2048`、`softmax 512×1536`、`swiglu 384×1536`）上通过 `compilerinfra.performance.accuracy` 持续核验 `selected_over_best`、成对排序准确率与 Top-k 召回率（`intentdsl_bench/output/experiments/v052-gpu-readiness/{5090d,h100}/`）。
+- **代价模型预测误差（`model-accuracy`）**：在留出集（非对齐 `transpose 353×701`、`rms_norm 257×2048`、`softmax 512×1536`、`swiglu 384×1536`）上通过 `compilerinfra.performance.accuracy` 持续核验 `selected_over_best`、成对排序一致率与 Top-k 召回率（`intentdsl_bench/output/experiments/v052-gpu-readiness/{5090d,h100}/`）。
 - **代表性验证程序**：第 1–6 组全部 30 个 `program/*`（`gemm`、`fp8_gemm`、`q4_projection`、`attention`、`paged_decode`、`gated_delta`、`histogram` 等）与第 7 组泛化算子（`sliding_window_attention`、`alibi_attention`、`cross_entropy`、`topk_rows`、`qk_norm_rope`、`attention_unscaled_max`、`retention_recurrence`、`triangular_solve`、`radix_pass` 等），通过 `derive → compare → measure → adopt → revert` 闭环验证。

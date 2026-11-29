@@ -30,7 +30,7 @@ MLU370 没有类似 oneDNN BRGeMM 微核的厂商微核接口，CNNL 是唯一�
 `product.json` 将寒武纪 CNNL（`libcnnl.so` `>=1.15,<3`）登记为 `exits/bangc` 拥有的可选依赖 `cnnl`（探测钩子 `exits/bangc::cnnl-library` 校验动态库版本与全部 26 个 C API 符号，集成至 `doctor`）。`exits/bangc` 注册 5 项 `Reuse::Library` / `ImplementationSource::External` 类型化合同，默认严格 `source` 数值语义保持不变，仅在作者数值许可与布局前提满足时与原生候选同场按代价竞选（`explain` 显式展示选中 `library-cnnl` 或被数值前提拒绝的原因）：
 - `exits/bangc::cnnl-matmul-f16`（`cnnlMatMul_v2`，FP32 累加，`ALLOW_TF32=0`，严格保留 FP16 次正规数；默认选中大形状稠密 GEMM/QKV，带融合尾声或量化解码的算子自动走 `Union4` 原生路径）；
 - `exits/bangc::cnnl-matmul-ftz`（BF16/FP32，要求函数级 `denormal-fp-math` 冲零许可；未授许可时自动走带 `bf16_panel_ok` 守卫的原生路径）；
-- `exits/bangc::cnnl-transpose`（`cnnlTranspose_v2`，8/16/32 位逐位精确二维转置）；
+- `exits/bangc::cnnl-transpose`（`cnnlTranspose_v2`，8/16/32 位无损二维元素转置）；
 - `exits/bangc::cnnl-softmax`（`cnnlSoftmaxForward_v2`，要求 `fastmath` `afn,arcp,reassoc`；默认无 `fastmath` 时仍走 0-ULP 原生路径）；
 - `exits/bangc::cnnl-layer-norm`（`cnnlLayerNormForward`，要求 `fastmath` `afn,reassoc`；默认无 `fastmath` 时仍走 0-ULP 原生路径）。
 

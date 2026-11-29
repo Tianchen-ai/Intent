@@ -216,9 +216,16 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   bool usesBrgemm = implId.contains("onednn-brgemm");
   bool allowSubnormalFtz = intentdsl::kir::permitsBf16Dot(&dot);
   bool emitFtz = implId == "exits/mojo::onednn-brgemm-bf16";
-  if (emitFtz && !allowSubnormalFtz)
-    return dot.emitError(
-        "onednn-brgemm-bf16 requires non-ieee denormal-fp-math");
+  if (emitFtz && !allowSubnormalFtz) {
+    auto contract = fn->getAttrOfType<StringAttr>("kir.bf16_dot");
+    return dot.emitError("exits/mojo::onednn-brgemm-bf16 requires the native "
+                         "BF16 dot contract (exits/mojo::bf16-dot-denormal -> "
+                         "kir.bf16_dot=\"native\", got \"")
+           << (contract ? contract.getValue() : StringRef("unset"))
+           << "\") or subnormal flush permission; authorize with default BF16 "
+              "dot semantics, denormal_fp_math=\"preserve-sign\", or "
+              "allow_subnormal_ftz=True";
+  }
 
   int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
   int64_t mr = tile[0], nr = tile[1], depth = tile[2], lanes = tile[3];

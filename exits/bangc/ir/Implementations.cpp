@@ -650,7 +650,7 @@ void rowContracts(Unit &unit) {
       "transpose_tile_b16/transpose_tile_b32", "transpose.mlu",
       "NRAM source tile [rows, cols] and NRAM destination tile [cols, rows]",
       "64-byte aligned 2D NRAM tile", "none", "writes transposed NRAM tile",
-      "bit-exact 2D NRAM element permutation via __bang_transpose",
+      "lossless 2D NRAM element permutation via __bang_transpose",
       makeTyped(4, 4, 0,
                 {STK::I8, STK::UI8, STK::I16, STK::F16, STK::BF16, STK::I32,
                  STK::F32, STK::I64},
