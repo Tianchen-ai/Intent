@@ -1,4 +1,4 @@
-"""Group 7 CPU-authored operators and alternate-expression LayerNorm variant."""
+"""Indexing, selection, and routing author programs."""
 
 import intentdsl as I
 
@@ -61,88 +61,99 @@ def index_add(base, indices, src):
 
 
 @I.kernel
-def triangular_solve_copy(
-    rhs: I.In[I.f32, ("B", "N", "K")],
-    x: I.Out[I.f32, ("B", "N", "K")],
-):
-    for b, r in I.parallel((rhs.dim(0), rhs.dim(1))):
-        k = I.domain(0, rhs.dim(2))
-        x[b, r, k] = rhs[b, r, k]
-
-
-@I.kernel
-def triangular_solve_inplace(
-    l: I.In[I.f32, ("B", "N", "N")],
-    x: I.InOut[I.f32, ("B", "N", "K")],
-):
-    for b in I.parallel(x.dim(0)):
-        for col in I.parallel(x.dim(2)):
-            # Row axis r has a true forward-substitution RAW recurrence;
-            # inner column dot product over 0..r-1 is reassociable (LAPACK/cuSOLVER trsm).
-            for r in I.ordered(x.dim(1)):
-                dot = I.f32(0)
-                for c in I.fold(r):
-                    dot = dot + l[b, r, c] * x[b, c, col]
-                x[b, r, col] = (x[b, r, col] - dot) / l[b, r, r]
-
-
-@I.program
-def triangular_solve(l, rhs):
-    x = I.output(I.f32, (rhs.dim(0), rhs.dim(1), rhs.dim(2)))
-    triangular_solve_copy(rhs, x)
-    triangular_solve_inplace(l, x)
-    return x
-
-
-@I.kernel
-def log_softmax_kl(
+def topk_rows(
     logits: I.In[I.f32, ("M", "V")],
-    target: I.In[I.f32, ("M", "V")],
-    log_probs: I.Out[I.f32, ("M", "V")],
-    kl: I.Out[I.f32, ("M",)],
+    values: I.Out[I.f32, ("M", 8)],
+    indices: I.Out[I.i32, ("M", 8)],
 ):
     for row in I.parallel(logits.dim(0)):
-        peak = -I.inf
-        for col in I.fold(logits.dim(1)):
-            peak = I.maximum_num(peak, logits[row, col])
-        denom = I.f32(0)
-        for col in I.fold(logits.dim(1)):
-            denom = denom + I.exp(logits[row, col] - peak)
-        lse = peak + I.log(denom)
-        log_probs[row, :] = logits[row, :] - lse
-        total_kl = I.f32(0)
-        for col in I.fold(logits.dim(1)):
-            lp = logits[row, col] - lse
-            p = target[row, col]
-            term = p * (I.log(p) - lp) if p > I.f32(0) else I.f32(0)
-            total_kl = total_kl + term
-        kl[row] = total_kl
-
-
-@I.kernel
-def retention_recurrence(
-    q: I.In[I.bf16, ("B", "T", "H", "K")],
-    k: I.In[I.bf16, ("B", "T", "H", "K")],
-    v: I.In[I.bf16, ("B", "T", "H", "V")],
-    gamma: I.In[I.f32, ("H",)],
-    out: I.Out[I.bf16, ("B", "T", "H", "V")],
-    final: I.Out[I.f32, ("B", "H", "K", "V")],
-    scale: I.f32,
-):
-    for batch in I.parallel(v.dim(0)):
-        for head in I.parallel(v.dim(2)):
-            for feature in I.parallel(v.dim(3)):
-                decay = gamma[head]
-                state = I.zeros(k.dim(3), I.f32)
-                for time in I.ordered(v.dim(1)):
-                    key = I.cast(k[batch, time, head, :], I.f32)
-                    query = I.cast(q[batch, time, head, :], I.f32) * scale
-                    val = I.cast(v[batch, time, head, feature], I.f32)
-                    state = state * decay + key * val
-                    out[batch, time, head, feature] = I.cast(
-                        I.sum(query * state), I.bf16
-                    )
-                final[batch, head, :, feature] = state
+        v0 = -I.inf
+        v1 = -I.inf
+        v2 = -I.inf
+        v3 = -I.inf
+        v4 = -I.inf
+        v5 = -I.inf
+        v6 = -I.inf
+        v7 = -I.inf
+        i0 = I.i32(-1)
+        i1 = I.i32(-1)
+        i2 = I.i32(-1)
+        i3 = I.i32(-1)
+        i4 = I.i32(-1)
+        i5 = I.i32(-1)
+        i6 = I.i32(-1)
+        i7 = I.i32(-1)
+        for col in I.ordered(logits.dim(1)):
+            x = logits[row, col]
+            idx = I.cast(col, I.i32)
+            c0 = x > v0
+            nv0 = x if c0 else v0
+            ni0 = idx if c0 else i0
+            x = v0 if c0 else x
+            idx = i0 if c0 else idx
+            v0 = nv0
+            i0 = ni0
+            c1 = x > v1
+            nv1 = x if c1 else v1
+            ni1 = idx if c1 else i1
+            x = v1 if c1 else x
+            idx = i1 if c1 else idx
+            v1 = nv1
+            i1 = ni1
+            c2 = x > v2
+            nv2 = x if c2 else v2
+            ni2 = idx if c2 else i2
+            x = v2 if c2 else x
+            idx = i2 if c2 else idx
+            v2 = nv2
+            i2 = ni2
+            c3 = x > v3
+            nv3 = x if c3 else v3
+            ni3 = idx if c3 else i3
+            x = v3 if c3 else x
+            idx = i3 if c3 else idx
+            v3 = nv3
+            i3 = ni3
+            c4 = x > v4
+            nv4 = x if c4 else v4
+            ni4 = idx if c4 else i4
+            x = v4 if c4 else x
+            idx = i4 if c4 else idx
+            v4 = nv4
+            i4 = ni4
+            c5 = x > v5
+            nv5 = x if c5 else v5
+            ni5 = idx if c5 else i5
+            x = v5 if c5 else x
+            idx = i5 if c5 else idx
+            v5 = nv5
+            i5 = ni5
+            c6 = x > v6
+            nv6 = x if c6 else v6
+            ni6 = idx if c6 else i6
+            x = v6 if c6 else x
+            idx = i6 if c6 else idx
+            v6 = nv6
+            i6 = ni6
+            c7 = x > v7
+            v7 = x if c7 else v7
+            i7 = idx if c7 else i7
+        values[row, 0] = v0
+        values[row, 1] = v1
+        values[row, 2] = v2
+        values[row, 3] = v3
+        values[row, 4] = v4
+        values[row, 5] = v5
+        values[row, 6] = v6
+        values[row, 7] = v7
+        indices[row, 0] = i0
+        indices[row, 1] = i1
+        indices[row, 2] = i2
+        indices[row, 3] = i3
+        indices[row, 4] = i4
+        indices[row, 5] = i5
+        indices[row, 6] = i6
+        indices[row, 7] = i7
 
 
 @I.kernel
@@ -195,18 +206,3 @@ def radix_pass(keys, values, divisor):
         keys, values, hist, cursors, offsets, out_keys, out_values, divisor
     )
     return out_keys, out_values, offsets
-
-
-@I.kernel
-def layer_norm_welford(
-    x: I.In[I.f32, ("R", "C")],
-    gain: I.In[I.f32, ("C",)],
-    offset: I.In[I.f32, ("C",)],
-    out: I.Out[I.f32, ("R", "C")],
-    epsilon: I.f32,
-):
-    for row in I.parallel(x.dim(0)):
-        v = x[row, :]
-        count, center, spread = I.welford(v)
-        variance = spread / I.cast(count, I.f32)
-        out[row, :] = (v - center) * I.rsqrt(variance + epsilon) * gain[:] + offset[:]
