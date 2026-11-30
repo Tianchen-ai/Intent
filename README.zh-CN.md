@@ -113,7 +113,8 @@ Pass 根据类型化语义、def-use、坐标关系、副作用与目标能力�
 ## 在线文档、Agent 协作与参与贡献
 
 - **在线双语站点（`https://tianchen-ai.github.io/Intent/`）**：[中文工具书](https://tianchen-ai.github.io/Intent/manual/) · [English Handbook](https://tianchen-ai.github.io/Intent/en/manual/) · [第一次测量](https://tianchen-ai.github.io/Intent/first-route/) · [同语义计分板](https://tianchen-ai.github.io/Intent/scoreboard/)
-- **离线 CLI 与 Agent 接入**：提供 `intentdsl manual --lang zh`、`intentdsl layout` 以及 MCP / CLI 组件工具 `compilerinfra-agent` / `compilerinfra-dev`（详见 [agent/skills/](agent/skills/intentdsl-development.md)）。
-- **参与贡献与反馈**：开发前请先查阅 [`doc/architecture.md`](doc/architecture.md) 与 [`doc/manual.zh.md`](doc/manual.zh.md)；问题与可复现缺陷请提交至 [GitHub Issues](https://github.com/Tianchen-ai/Intent/issues)。
+- **Agent 与开发者入口**：树外构建安装（`cmake -S . -B build/intent`）后，直接执行 `compilerinfra-dev --workspace . layout`、`components`、`doctor`、`bench-describe <workload>` 定位编译单元、可用设备与评测复现命令（亦可调用 `intentdsl layout`、`intentdsl doctor`、`intentdsl manual --lang zh`，详见 [`AGENTS.md`](AGENTS.md) 与 [`agent/skills/`](agent/skills/intentdsl-development.md)）。
+- **新增算子与目标机就地评测**：新增 `@I.kernel` / `@I.program` 算子放入 `examples/<领域>/`，最小 IR 测试放入 `test/<领域>/`；在 [Intent-Bench](https://github.com/Tianchen-ai/Intent-Bench) 中分别将 workload、参照库与带许可证上游基线放入 `src/intent_bench/workloads/<领域>.py`、`providers/<库>.py` 与 `references/<上游>/`，并在目标机就地执行 `INTENT_ROOT="$PWD" intent-bench run <workload> ...`。
+- **参与贡献与反馈**：开发前请先查阅 [`doc/architecture.md`](doc/architecture.md) 与 [`doc/manual.zh.md`](doc/manual.zh.md)，启用本地钩子 `git config core.hooksPath .githooks`；问题与可复现缺陷请提交至 [GitHub Issues](https://github.com/Tianchen-ai/Intent/issues)。
 
 IntentDSL 采用 [Apache-2.0](LICENSE) 许可协议。第三方组件保留各自的声明与许可。

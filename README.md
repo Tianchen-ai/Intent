@@ -91,9 +91,9 @@ The following original paper figures compare complete operators against target-w
 ### Current five-exit same-semantics scoreboard
 
 <!-- SCOREBOARD-SUMMARY:START -->
-在 RTX 5090 D、Xeon 8470Q 与 MLU370 上，[同语义计分板](doc/scoreboard.md)（[逐行 CSV](https://github.com/Tianchen-ai/Intent-Bench/blob/main/results/v0.6/v0.6-semantics.csv)）覆盖 **367 项完整调用**，其中 **348 项**具有同设备、同数值口径参照：**197 快、131 平、20 慢**（按三轮交错测量的四分位离散度判定；另有 **19 项**位于 MLU370，因 CNNL / `torch_mlu` 缺少 BF16、FP8、INT32 输出或设备端线性代数原语而无同语义设备对照）。主对照统一取同设备上最快的成熟实现（包括 Inductor、库 kernel 与 eager），且候选与编译输出均须通过数值判据；逐项对比与回退说明见[计分板详情](doc/scoreboard.md)。
+Across RTX 5090 D, Xeon 8470Q, and MLU370, the [same-semantics scoreboard](doc/scoreboard.en.md) ([per-row CSV](https://github.com/Tianchen-ai/Intent-Bench/blob/main/results/v0.6/v0.6-semantics.csv)) evaluates **367 complete calls**, of which **348** have a same-device reference under matching numerical semantics: **197 faster, 131 tied, and 20 slower** (classified from the interquartile spread across three interleaved rounds; the remaining **19** rows on MLU370 have no same-semantics device reference because CNNL/`torch_mlu` lacks BF16, FP8, INT32-output, or device linear-algebra primitives). Each row's primary baseline is the fastest mature implementation available on the same device—including Inductor (`torch.compile`), library kernels, and eager execution—with every candidate required to pass the numerical criteria; see the [scoreboard details](doc/scoreboard.en.md).
 
-| 出口 | 设备 | 快 | 平 | 慢 | 无有效对照 |
+| Exit | Device | Faster | Tied | Slower | Unpaired |
 |---|---|---:|---:|---:|---:|
 | Triton | RTX 5090 D | 25 | 41 | 6 | 0 |
 | cuTile | RTX 5090 D | 26 | 40 | 6 | 0 |
@@ -113,7 +113,8 @@ Independent baselines, numerical verdicts, and raw CSVs are maintained in [Inten
 ## Documentation, Agents & Contributing
 
 - **Online Documentation (`https://tianchen-ai.github.io/Intent/`):** [English Handbook](https://tianchen-ai.github.io/Intent/en/manual/) · [中文工具书](https://tianchen-ai.github.io/Intent/manual/) · [First Route](https://tianchen-ai.github.io/Intent/en/first-route/) · [Scoreboard](https://tianchen-ai.github.io/Intent/en/scoreboard/)
-- **Offline CLI & Agent Integration:** run `intentdsl manual --lang en`, `intentdsl layout`, and `compilerinfra-agent` / `compilerinfra-dev` ([agent skills](agent/skills/intentdsl-development.md)).
-- **Contributing & Issues:** start with [`doc/architecture.en.md`](doc/architecture.en.md) and [`doc/manual.en.md`](doc/manual.en.md); report reproducible issues in [GitHub Issues](https://github.com/Tianchen-ai/Intent/issues).
+- **Agent & Developer Entry (`5 min`):** build out-of-source (`cmake -S . -B build/intent`), then run `compilerinfra-dev --workspace . layout`, `components`, `doctor`, and `bench-describe <workload>` (or `intentdsl layout` / `intentdsl doctor` / `intentdsl manual --lang en`; see [`AGENTS.md`](AGENTS.md) and [`agent/skills/intentdsl-development.md`](agent/skills/intentdsl-development.md)).
+- **Extending Examples & Benchmarks:** place new `@I.kernel` / `@I.program` operators under `examples/<domain>/` and minimal IR reproducers under `test/<domain>/`. In [Intent-Bench](https://github.com/Tianchen-ai/Intent-Bench), register workloads in `src/intent_bench/workloads/<domain>.py`, library providers in `src/intent_bench/providers/<lib>.py`, and licensed upstream baselines in `src/intent_bench/references/<upstream>/`, then run `INTENT_ROOT="$PWD" intent-bench run <workload> ...` in-place on the target machine.
+- **Contributing & Issues:** start with [`doc/architecture.en.md`](doc/architecture.en.md) and [`doc/manual.en.md`](doc/manual.en.md); enable `.githooks/pre-push` (`git config core.hooksPath .githooks`) before pushing, and report reproducible issues in [GitHub Issues](https://github.com/Tianchen-ai/Intent/issues).
 
 IntentDSL is licensed under [Apache-2.0](LICENSE). Third-party components retain their own notices and licenses.
