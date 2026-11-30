@@ -160,16 +160,7 @@ def test_mojo_owner_axis_non_multiple_fast_span_and_weft_transpose_tail():
     assert ir_unaligned.count("weft_host.task_for") == 4
     assert ir_ext_100.count("weft_host.task_for") == 4
     import importlib.util
-    weft_ready = False
-    if (importlib.util.find_spec("weft_core") is not None and
-            importlib.util.find_spec("triton.cpu") is not None):
-        try:
-            from triton.cpu import target as weft_target
-            weft_target("native")
-            weft_ready = True
-        except Exception:
-            weft_ready = False
-    if weft_ready:
+    if importlib.util.find_spec("weft_core") is not None:
         t_in = torch.randn(2048, 2048, dtype=torch.float16)[:, :1003]
         t_out = I.jit(examples.transpose, backend="weft").run(t_in)
         assert torch.equal(t_out, t_in.T.contiguous())
