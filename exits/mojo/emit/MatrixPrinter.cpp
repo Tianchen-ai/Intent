@@ -1,5 +1,6 @@
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/execution/cpu/ir/OpenMP.h"
 #include "intentdsl/levels/execution/cpu/ir/QuantDecode.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -1683,21 +1684,27 @@ TerminalPrinter mojoMatrixPrinter() {
         int64_t grain = view.attrOfType<IntegerAttr>("grain").getInt();
         bool cyclic = view.attrOfType<BoolAttr>("cyclic").getValue();
         if (at == PrintPoint::Enter) {
+          std::string pragma = "#pragma omp parallel for" +
+                               intentdsl::cpu::printArrayReduction(view, c) +
+                               " ";
+          std::string threads =
+              view.attr("private_columns") ? std::to_string(count) : "workers";
           if (cyclic) {
             int64_t chunks = (count + grain - 1) / grain;
-            c.line(
-                std::string("#pragma omp parallel for ") +
-                (view.attrOfType<UnitAttr>("brgemm") ? "reduction(|:status) "
-                                                     : "") +
-                "num_threads(workers) schedule(dynamic, 1) if(workers>1 && " +
-                std::to_string(chunks) + ">1)");
+            c.line(pragma +
+                   (view.attrOfType<UnitAttr>("brgemm") ? "reduction(|:status) "
+                                                        : "") +
+                   "num_threads(" + threads +
+                   ") schedule(dynamic, 1) if(workers>1 && " +
+                   std::to_string(chunks) + ">1)");
             c.line("for (int64_t ch=0; ch<" + std::to_string(chunks) +
                    "LL; ++ch) {");
           } else {
-            c.line(std::string("#pragma omp parallel for ") +
+            c.line(pragma +
                    (view.attrOfType<UnitAttr>("brgemm") ? "reduction(|:status) "
                                                         : "") +
-                   "num_threads(workers) schedule(static) if(workers>1 && " +
+                   "num_threads(" + threads +
+                   ") schedule(static) if(workers>1 && " +
                    std::to_string(count) + ">" + std::to_string(grain) + ")");
             c.line("for (int64_t lo=0; lo<" + std::to_string(count) +
                    "LL; lo+=" + std::to_string(grain) + "LL) {");

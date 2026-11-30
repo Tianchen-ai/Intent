@@ -1,12 +1,13 @@
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
-#include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
+#include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
+#include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -2601,9 +2602,13 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   b.setInsertionPointToEnd(&kOuter);
   SmallVector<Attribute> mojoParamTypes;
   SmallVector<std::string> externCParams, callArgs;
+  auto privateColumns =
+      space.getAttrOfType<DenseI64ArrayAttr>("cpu.private_columns");
   for (auto arg : fn.getArguments()) {
     std::string aName = "a" + std::to_string(arg.getArgNumber());
-    callArgs.push_back(aName);
+    callArgs.push_back(privateColumns && privateColumns[0] == arg.getArgNumber()
+                           ? "partial"
+                           : aName);
     if (auto view = dyn_cast<MemRefType>(arg.getType())) {
       mojoParamTypes.push_back(
           b.getStringAttr("Pointer[" + scalarTypeStr(view.getElementType()) +
@@ -2859,6 +2864,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   makeOp(b, loc, "end");
 
   Block &ompBb = ompFor->getRegion(0).emplaceBlock();
+  if (privateColumns)
+    ompFor->setAttr("private_columns", privateColumns);
   if (brg)
     ompFor->setAttr("brgemm", b.getUnitAttr());
   b.setInsertionPointToEnd(&ompBb);
@@ -2902,6 +2909,8 @@ bool hasMojoOrderedProgram(ModuleOp m) {
 LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
                                 bool callable) {
   auto fn = *m.getOps<func::FuncOp>().begin();
+  if (failed(intentdsl::cpu::verifyColumnReduction(fn, "mojo_row.c_omp_for")))
+    return failure();
   auto &prog = fn.front().front();
   if (prog.getNumRegions() != 2 || prog.getRegion(0).empty() ||
       prog.getRegion(1).empty())

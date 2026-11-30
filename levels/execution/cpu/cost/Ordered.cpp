@@ -1,9 +1,10 @@
 #include "intentdsl/levels/execution/cpu/cost/PanelLayout.h"
+#include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
-#include "intentdsl/levels/execution/cpu/ir/PrefixContraction.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
+#include "intentdsl/levels/execution/cpu/ir/PrefixContraction.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -82,7 +83,7 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
 } // namespace
 void ownerCost(Unit &u) {
   u.costModels.push_back(
-      {{"ordered-tasks", u.qualify("ordered-owners"), "9",
+      {{"ordered-tasks", u.qualify("ordered-owners"), "10",
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -108,6 +109,35 @@ void ownerCost(Unit &u) {
           double bwVal = intentdsl::quantity(ctx, "read_1", "B/ns")
                              .value_or(std::max(8., 8. * workers));
           double sharedReadBw = bwVal;
+          if (auto fold = intentdsl::kir::columnFold(*o, *f);
+              fold && intentdsl::cpu::fitsColumnFold(*fold, 2, *rm)) {
+            auto partsAttr =
+                cache ? cache.getAs<mlir::IntegerAttr>("column_partitions")
+                      : mlir::IntegerAttr{};
+            int64_t parts = partsAttr ? partsAttr.getInt() : 1;
+            auto batch = cache ? cache.getAs<mlir::IntegerAttr>("batch")
+                               : mlir::IntegerAttr{};
+            int64_t width = partsAttr ? n : batch ? batch.getInt() : 1;
+            // With column ownership each row sweep uses one packet of a cache
+            // line. Row partitions read full lines and merge private FP32 rows.
+            double use =
+                std::min(1., width * fold->narrowestMatrixElement / 64.);
+            double active =
+                std::min<double>(workers, partsAttr ? parts : tasks);
+            double input = fold->readBytes(parts, llvm::divideCeil(n, width));
+            double privateBytes = fold->partialBytes(parts);
+            double merge =
+                partsAttr
+                    ? intentdsl::quantity(ctx, "sync", "ns").value_or(launchVal)
+                    : 0.;
+            e.timeNs = launchVal + input / (bwVal * use * active / workers) +
+                       merge + (2 * privateBytes + n * sizeof(float)) / bwVal;
+            fold->record(e, parts);
+            e.terms["native_tasks"] = {partsAttr ? double(parts) : tasks,
+                                       "count"};
+            e.terms["worker_waves"] = {partsAttr ? 1. : waves, "count"};
+            return e;
+          }
           e.timeNs = launchVal +
                      waves * (1 + std::min(w, n)) * workers / rateVal +
                      tasks / rateVal;

@@ -1,10 +1,11 @@
-#include "intentdsl/levels/execution/block/ir/ColumnFold.h"
+#include "intentdsl/levels/algorithm/kir/ir/ColumnFold.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
 
-namespace intentdsl::block {
+namespace intentdsl::kir {
 using namespace mlir;
 std::optional<ColumnFold> columnFold(Operation &sp, const CallFacts &facts) {
   auto &body = sp.getRegion(0).front();
@@ -113,13 +114,4 @@ std::optional<ColumnFold> columnFold(Operation &sp, const CallFacts &facts) {
   return plan.matrixBytes ? std::optional<ColumnFold>(plan) : std::nullopt;
 }
 
-bool fitsColumnFold(const ColumnFold &p, const OwnerMachine &m, int64_t w,
-                    int64_t h) {
-  if (w <= 0 || h <= 0 || !llvm::isPowerOf2_64(w) || !llvm::isPowerOf2_64(h) ||
-      w > 128 || h > 512 || p.columns % w || p.rows % h || p.rows / h < 2 ||
-      p.rows / h > 65535 || p.columns / w > INT32_MAX ||
-      !llvm::isPowerOf2_64(p.rows / h))
-    return false;
-  return w * std::max(h, p.rows / h) <= m.residentRegisters / 2;
-}
-} // namespace intentdsl::block
+} // namespace intentdsl::kir

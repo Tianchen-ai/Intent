@@ -54,21 +54,19 @@ void orderedCost(Unit &u) {
             auto bw = intentdsl::quantity(ctx, "read_1", "B/ns");
             if (bw) {
               auto h = choice.getAs<mlir::IntegerAttr>("height");
-              double parts = h ? fold->rows / h.getInt() : 1;
+              int64_t parts = h ? fold->rows / h.getInt() : 1;
               double groups = blocks * parts;
               double sm = std::max<int64_t>(1, f->participants);
               auto utilization = [&](double grid) {
                 return std::min(1., grid / (4 * sm));
               };
-              double bytes = double(n) * fold->rows * fold->matrixBytes +
-                             blocks * fold->rows * fold->rowBytes +
-                             n * parts * fold->columnBytes;
+              double bytes = fold->readBytes(parts, llvm::divideCeil(n, w));
               // Count contiguous 32-bit load words covered by a warp for
               // each matrix, before converting the narrow elements to FP32.
               double sector =
                   std::min(1., double(w * fold->narrowestMatrixElement) /
                                    (caps->warpSize * sizeof(float)));
-              double partialBytes = h ? parts * n * 4. : 0.;
+              double partialBytes = fold->partialBytes(parts);
               double active = utilization(groups);
               if (h) {
                 if (auto regs =
@@ -89,8 +87,7 @@ void orderedCost(Unit &u) {
                                            (*bw * utilization(blocks));
               else if (!span)
                 *e.timeNs += fold->rows * waves * sync.value_or(1.);
-              e.terms["partial_buffer_bytes"] = {partialBytes, "B"};
-              e.terms["reduction_partitions"] = {parts, "count"};
+              fold->record(e, parts);
               return e;
             }
           }
