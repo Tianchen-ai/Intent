@@ -188,7 +188,7 @@ class Kernel:
                             "schema": 1,
                             "exit": self.backend,
                             "build_id": self.build_id,
-                            "configuration": getattr(self.compiler, "configuration", None) or {},
+                            "configuration": self.compiler.describe()["configuration"],
                             "ir": self.root,
                             "numerical_permissions": self.math_options,
                             "toolchain": toolchain,
