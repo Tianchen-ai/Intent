@@ -18,9 +18,47 @@ class Program:
     returns: tuple
     multiple: bool
 
+    def jit(self, backend=None, **kwargs):
+        from . import _cached_jit
+
+        return _cached_jit(self, backend=backend, **kwargs)
+
+    def prepare(self, *args, backend=None, **kwargs):
+        from . import _default_backend_for_args
+
+        return self.jit(backend or _default_backend_for_args(args, kwargs)).prepare(
+            *args, **kwargs
+        )
+
+    def warmup(self, *args, backend=None, **kwargs):
+        from . import _default_backend_for_args
+
+        return self.jit(backend or _default_backend_for_args(args, kwargs)).warmup(
+            *args, **kwargs
+        )
+
+    def register_autograd(self, backward, *, backend=None, setup_context=None):
+        return self.jit(backend or "triton").register_autograd(
+            backward, setup_context=setup_context
+        )
+
+    def __call__(self, *args, backend=None, **kwargs):
+        from . import _default_backend_for_args
+
+        return self.jit(backend or _default_backend_for_args(args, kwargs))(
+            *args, **kwargs
+        )
+
 
 _arithmetic = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
                ast.FloorDiv: operator.floordiv}
+
+
+def _is_host_scalar(value):
+    tv = type(value)
+    if tv in (int, float):
+        return True
+    return tv.__module__.startswith("torch") and tv.__name__ in ("SymInt", "SymFloat")
 
 
 def _scalar(expr, known, owner):
@@ -29,7 +67,7 @@ def _scalar(expr, known, owner):
     if isinstance(expr, ast.Name) and expr.id in known:
         def scalar(values):
             value = values[expr.id]
-            if type(value) not in (int, float):
+            if not _is_host_scalar(value):
                 raise TypeError(f"{expr.id} is not a host scalar")
             return value
         return scalar
@@ -44,7 +82,7 @@ def _scalar(expr, known, owner):
             return lambda values: values[fn.value.id].shape[axis]
         if spelling(fn, owner) == "ceildiv" and len(expr.args) == 2:
             left, right = (_scalar(x, known, owner) for x in expr.args)
-            return lambda values: -(-left(values) // right(values))
+            return lambda values: (left(values) + right(values) - 1) // right(values)
     if isinstance(expr, ast.BinOp) and type(expr.op) in _arithmetic:
         left, right = (_scalar(x, known, owner) for x in (expr.left, expr.right))
         return lambda values: _arithmetic[type(expr.op)](left(values), right(values))
@@ -154,7 +192,36 @@ class ProgramKernel:
 
         self.sharing = compiler.runtime("kir", "binding.siblings").MemberSharing(
             definition.steps, definition.returns, self.kernels)
+        self.backend = backend
         self._fast_table = {}
+        self._param_names = tuple(definition.signature.parameters)
+        self._torch_op = None
+        self._alloc_returns = ()
+        self._first_tensor_pos = None
+        from .compiler import _torch_mod
+
+        if _torch_mod is not None and hasattr(_torch_mod, "library"):
+            from .torch_ops import _analyze_program, build_program_torch_op
+
+            param_specs, _, _, _ = _analyze_program(self)
+            self._first_tensor_pos = next(
+                (i for i, (_, ty) in enumerate(param_specs) if ty is _torch_mod.Tensor),
+                None,
+            )
+            self._torch_op, self._alloc_returns = build_program_torch_op(self)
+
+    @property
+    def torch_op(self):
+        return self._torch_op
+
+    op = torch_op
+
+    def register_autograd(self, backward, *, setup_context=None):
+        from .torch_ops import register_autograd_on_target
+
+        return register_autograd_on_target(
+            self, backward, setup_context=setup_context
+        )
 
     def bind(self, *args, **kwargs):
         """Resolve author slots once for inspection, member replay or a full launch."""
@@ -381,6 +448,34 @@ class ProgramKernel:
         return prepared
 
     def __call__(self, *args, **kwargs):
+        from .compiler import _TORCH_TENSOR
+
+        if (
+            not kwargs
+            and len(args) == len(self._param_names)
+            and self._torch_op is not None
+            and self._first_tensor_pos is not None
+            and isinstance(args[self._first_tensor_pos], _TORCH_TENSOR)
+        ):
+            alloc_res = self._torch_op(*args)
+            if self._alloc_returns == self.definition.returns:
+                return alloc_res
+            alloc_seq = (
+                ()
+                if not self._alloc_returns
+                else (
+                    (alloc_res,)
+                    if len(self._alloc_returns) == 1
+                    else tuple(alloc_res)
+                )
+            )
+            alloc_iter = iter(alloc_seq)
+            param_map = dict(zip(self._param_names, args))
+            full = tuple(
+                param_map[r] if r in param_map else next(alloc_iter)
+                for r in self.definition.returns
+            )
+            return full if self.definition.multiple else full[0]
         return self.run(*args, **kwargs)
 
 

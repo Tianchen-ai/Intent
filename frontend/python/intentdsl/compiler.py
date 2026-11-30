@@ -8,6 +8,13 @@ from pathlib import Path
 from threading import RLock
 from . import BUILD_ID
 from .signature import signature
+try:
+    import torch as _torch_mod
+
+    _TORCH_TENSOR = _torch_mod.Tensor
+except ImportError:
+    _torch_mod = None
+    _TORCH_TENSOR = ()
 from .completion import Completion
 
 
@@ -81,6 +88,19 @@ class Kernel:
         self._result_indices = tuple(
             i for i, a in enumerate(self.args) if a["direction"] in ("Out", "InOut")
         )
+        self._first_non_out_tensor_pos = next(
+            (
+                pos
+                for pos, idx in enumerate(self._non_out_indices)
+                if self.args[idx]["direction"] != "Scalar"
+            ),
+            None,
+        )
+        self._inout_positions_in_inputs = tuple(
+            pos
+            for pos, idx in enumerate(self._non_out_indices)
+            if self.args[idx]["direction"] == "InOut"
+        )
         self.binding = compiler.runtime("kir", "binding.views").Signature(self.args)
         self.domain = compiler.runtime("kir", "binding.domain")
         self.disk_cache = compiler.runtime("kir", "cache.disk")
@@ -95,6 +115,24 @@ class Kernel:
         self.mlir_compiles = 0
         self.disk_cache_hits = 0
         self.lock = RLock()
+        self._torch_op = None
+        if _torch_mod is not None and hasattr(_torch_mod, "library"):
+            from .torch_ops import build_kernel_torch_op
+
+            self._torch_op = build_kernel_torch_op(self)
+
+    @property
+    def torch_op(self):
+        return self._torch_op
+
+    op = torch_op
+
+    def register_autograd(self, backward, *, setup_context=None):
+        from .torch_ops import register_autograd_on_target
+
+        return register_autograd_on_target(
+            self, backward, setup_context=setup_context
+        )
 
     def compilation_target(self, *inputs, outputs=None):
         """Open the same configured compiler as prepare, for explicit development observation."""
@@ -350,6 +388,32 @@ class Kernel:
         return self._dispatch(inputs)
 
     def __call__(self, *args, outputs=None):
+        if (
+            outputs is None
+            and len(args) == len(self._non_out_indices)
+            and self._torch_op is not None
+            and self._first_non_out_tensor_pos is not None
+            and isinstance(args[self._first_non_out_tensor_pos], _TORCH_TENSOR)
+        ):
+            out_res = self._torch_op(*args)
+            if not self._out_indices:
+                if len(self._inout_positions_in_inputs) == 1:
+                    return args[self._inout_positions_in_inputs[0]]
+                return tuple(args[p] for p in self._inout_positions_in_inputs)
+            if not self._inout_positions_in_inputs:
+                return out_res
+            # Mixed InOut + Out: reconstruct full _result_indices order
+            out_iter = iter(out_res if len(self._out_indices) > 1 else (out_res,))
+            inout_map = {
+                self._non_out_indices[p]: args[p]
+                for p in self._inout_positions_in_inputs
+            }
+            full = [
+                inout_map[i] if i in inout_map else next(out_iter)
+                for i in self._result_indices
+            ]
+            return full[0] if len(full) == 1 else tuple(full)
+
         if outputs is not None:
             if len(args) != len(self._non_out_indices):
                 raise TypeError("input count differs from signature")
