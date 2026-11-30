@@ -40,6 +40,14 @@ def test_mlu_pytorch_eager_and_device_guard():
     ym = op(xm, bm)
     assert ym.device.type == "meta" and ym.shape == (32, 256)
 
+    # Re-importing the integration may create new ops in the same process.
+    import importlib
+    from intentdsl import torch_ops
+
+    importlib.reload(torch_ops)
+    second = I.jit(_relu_add, backend="bangc")
+    assert second(xm, bm).shape == ym.shape
+
     # Eager execution via torch.library.Library("intentdsl", "IMPL", "MLU")
     x = torch.randn(32, 256, dtype=torch.float32).to("mlu:0")
     b = torch.randn(32, 256, dtype=torch.float32).to("mlu:0")

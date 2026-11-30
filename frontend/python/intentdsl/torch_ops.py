@@ -7,14 +7,18 @@ from pathlib import Path
 import re
 
 _OP_COUNTER = itertools.count(1)
-_MLU_LIBRARIES = []
 
 
 def _next_op_name(base_name: str) -> str:
+    import torch
+
     clean = re.sub(r"[^A-Za-z0-9_]", "_", base_name or "op")
     if not clean or clean[0].isdigit():
         clean = "op_" + clean
-    return f"{clean}_{next(_OP_COUNTER)}"
+    while True:
+        name = f"{clean}_{next(_OP_COUNTER)}"
+        if not hasattr(torch.ops.intentdsl, name):
+            return name
 
 
 def _hint_int(v) -> int:
@@ -508,23 +512,12 @@ def build_kernel_torch_op(kernel):
 
     if not hasattr(torch.library, "custom_op"):
         schema_str = _schema_string(op_name, param_specs, mutates, len(outs))
-        lib_def = torch.library.Library("intentdsl", "DEF")
-        lib_def.define(schema_str)
+        from ._mlu_library import register
 
         def mlu_impl(*inputs):
             return _extract_out_only(kernel._dispatch(inputs))
 
-        try:
-            lib_mlu = torch.library.Library("intentdsl", "IMPL", "PrivateUse1")
-        except RuntimeError:
-            lib_mlu = torch.library.Library("intentdsl", "IMPL", "MLU")
-        lib_mlu.impl(op_name, mlu_impl)
-        lib_meta = torch.library.Library("intentdsl", "IMPL", "Meta")
-        lib_meta.impl(op_name, fake_fn)
-        lib_am = torch.library.Library("intentdsl", "IMPL", "AutogradMeta")
-        lib_am.impl(op_name, fake_fn)
-        _MLU_LIBRARIES.append((lib_def, lib_mlu, lib_meta, lib_am))
-        return getattr(torch.ops.intentdsl, op_name)
+        return register(op_name, schema_str, mlu_impl, fake_fn)
 
     if kernel.backend == "triton":
         from torch._library.triton import is_wrap_triton_enabled
@@ -592,23 +585,12 @@ def build_program_torch_op(program_kernel):
         schema_str = _schema_string(
             op_name, param_specs, mutates, len(alloc_returns)
         )
-        lib_def = torch.library.Library("intentdsl", "DEF")
-        lib_def.define(schema_str)
+        from ._mlu_library import register
 
         def mlu_prog_impl(*inputs):
             return _extract_alloc_returns(program_kernel.run(*inputs))
 
-        try:
-            lib_mlu = torch.library.Library("intentdsl", "IMPL", "PrivateUse1")
-        except RuntimeError:
-            lib_mlu = torch.library.Library("intentdsl", "IMPL", "MLU")
-        lib_mlu.impl(op_name, mlu_prog_impl)
-        lib_meta = torch.library.Library("intentdsl", "IMPL", "Meta")
-        lib_meta.impl(op_name, fake_fn)
-        lib_am = torch.library.Library("intentdsl", "IMPL", "AutogradMeta")
-        lib_am.impl(op_name, fake_fn)
-        _MLU_LIBRARIES.append((lib_def, lib_mlu, lib_meta, lib_am))
-        return getattr(torch.ops.intentdsl, op_name), alloc_returns
+        return register(op_name, schema_str, mlu_prog_impl, fake_fn), alloc_returns
 
     if backend == "triton":
         from torch._library.triton import is_wrap_triton_enabled
