@@ -30,8 +30,8 @@ def _weft_provenance():
 @lru_cache(maxsize=16)
 def discover(scope):
     import weft_core
-    from triton.cpu import target
-    from triton.backends.weft.target import native_capabilities
+    from weft_core.cpu import target
+    from weft_core.target import native_capabilities
 
     cpu = target("native")
     facts = native_capabilities()

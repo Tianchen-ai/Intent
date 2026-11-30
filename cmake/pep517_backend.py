@@ -47,66 +47,9 @@ def _dynamic_version(base_version: str, root: Path) -> str:
             r"(?m)^Version:\s*(\S+)\s*$",
             pkg_info.read_text(encoding="utf-8", errors="replace"),
         )
-        if m and m.group(1) != base_version:
+        if m:
             return m.group(1)
-    try:
-        top = Path(
-            os.fsdecode(
-                subprocess.check_output(
-                    ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
-                    stderr=subprocess.DEVNULL,
-                ).strip()
-            )
-        ).resolve()
-        if top == root.resolve():
-            count = subprocess.check_output(
-                ["git", "-C", str(root), "rev-list", "--count", "HEAD"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            ).strip()
-            sha = subprocess.check_output(
-                ["git", "-C", str(root), "rev-parse", "--short=8", "HEAD"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            ).strip()
-            diff = subprocess.check_output(
-                ["git", "-C", str(root), "diff", "--no-ext-diff", "--binary", "HEAD", "--"],
-                stderr=subprocess.DEVNULL,
-            )
-            untracked = subprocess.check_output(
-                ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"],
-                stderr=subprocess.DEVNULL,
-            )
-            dirty = ""
-            if diff or untracked:
-                digest = hashlib.sha256(diff)
-                for item in sorted(set(untracked.split(b"\0")) - {b""}):
-                    p = root / os.fsdecode(item)
-                    digest.update(item + b"\0")
-                    if p.is_symlink():
-                        digest.update(b"L" + os.fsencode(os.readlink(p)))
-                    elif p.is_file():
-                        digest.update(b"X" if p.stat().st_mode & 0o111 else b"F")
-                        digest.update(p.read_bytes())
-                dirty = f".d{digest.hexdigest()[:8]}"
-            if count.isdigit() and sha:
-                return f"{base_version}+{count}.g{sha}{dirty}"
-    except Exception:
-        pass
-    digest = hashlib.sha256()
-    for fname in ROOT_FILES:
-        fpath = root / fname
-        if fpath.is_file():
-            digest.update(fname.encode("utf-8") + b"\0" + fpath.read_bytes() + b"\0")
-    for dname in ALLOWED_DIRS:
-        dpath = root / dname
-        if not dpath.is_dir():
-            continue
-        for item in sorted(dpath.rglob("*")):
-            if item.is_file() and "__pycache__" not in item.parts and item.suffix not in {".pyc", ".pyo", ".so", ".o", ".a"}:
-                rel = item.relative_to(root).as_posix()
-                digest.update(rel.encode("utf-8") + b"\0" + item.read_bytes() + b"\0")
-    return f"{base_version}+sdist.{digest.hexdigest()[:8]}"
+    return base_version
 
 
 def _product_meta(root: Path) -> tuple[str, str, str]:

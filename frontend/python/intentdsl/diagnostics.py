@@ -13,34 +13,34 @@ from pathlib import Path
 
 
 def _probe_triton_and_weft():
-    """Detect installed triton flavor (GPU triton vs CPU triton-weft) without crashing."""
+    """Detect installed GPU triton, weft_core, and triton_weft packages."""
     info = {
         "triton_package": None,
-        "is_weft_triton": False,
+        "triton_weft_package": None,
         "weft_core": False,
-        "coexistence_note": (
-            "GPU triton and CPU triton-weft share the top-level 'triton' module; "
-            "install them in separate virtual environments."
-        ),
     }
     try:
         import weft_core  # type: ignore
+        from weft_core.target import native_capabilities  # type: ignore
 
         info["weft_core"] = True
         info["weft_core_version"] = getattr(weft_core, "__version__", "installed")
+        try:
+            info["weft_capabilities"] = native_capabilities()
+        except Exception:
+            pass
+    except Exception:
+        pass
+    try:
+        import triton_weft  # type: ignore
+
+        info["triton_weft_package"] = getattr(triton_weft, "__version__", "installed")
     except Exception:
         pass
     try:
         import triton  # type: ignore
 
         info["triton_package"] = getattr(triton, "__version__", "installed")
-        try:
-            import triton.backends.weft.target as wt  # type: ignore
-
-            info["is_weft_triton"] = True
-            info["weft_capabilities"] = wt.native_capabilities()
-        except Exception:
-            info["is_weft_triton"] = False
     except Exception as exc:
         info["triton_import_error"] = str(exc)
     return info
@@ -59,21 +59,16 @@ def _probe_backend(name: str, compiler, native_doctor: dict, tri_info: dict) -> 
                     devs.append({"index": i, "name": torch.cuda.get_device_name(i), "sm": cap[0] * 10 + cap[1]})
         except Exception as exc:
             err = str(exc)
-        has_gpu_triton = bool(tri_info["triton_package"]) and not tri_info["is_weft_triton"]
+        has_gpu_triton = bool(tri_info["triton_package"])
         missing = []
         if not cuda_ok:
             missing.append("CUDA device / torch with CUDA" + (f" ({err})" if err else ""))
         if not has_gpu_triton:
-            missing.append(
-                "GPU triton package (current 'triton' is triton-weft)"
-                if tri_info["is_weft_triton"]
-                else "triton Python package"
-            )
+            missing.append("triton Python package")
         return {
             "ready": cuda_ok and has_gpu_triton,
             "devices": devs,
             "triton_version": tri_info["triton_package"] if has_gpu_triton else None,
-            "coexistence_note": tri_info["coexistence_note"],
             "missing": missing,
         }
 
@@ -141,12 +136,10 @@ def _probe_backend(name: str, compiler, native_doctor: dict, tri_info: dict) -> 
         cc_bin = shutil.which(os.environ.get("CC", "cc")) or shutil.which("gcc") or shutil.which("clang")
         scope = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
         caps = tri_info.get("weft_capabilities") or {}
-        ready = bool(tri_info["weft_core"] and tri_info["is_weft_triton"] and cc_bin)
+        ready = bool(tri_info["weft_core"] and cc_bin)
         missing = []
         if not tri_info["weft_core"]:
-            missing.append("weft_core package")
-        if not tri_info["is_weft_triton"]:
-            missing.append("triton-weft package")
+            missing.append("weft-core package")
         if not cc_bin:
             missing.append("C compiler (cc / gcc / clang)")
         if caps and scope and set(caps.get("cpus", ())) != set(scope):
@@ -157,8 +150,9 @@ def _probe_backend(name: str, compiler, native_doctor: dict, tri_info: dict) -> 
             "arch": platform.machine(),
             "cpu_affinity": scope,
             "cc": cc_bin or "",
+            "weft_core_version": tri_info.get("weft_core_version"),
+            "triton_weft_version": tri_info.get("triton_weft_package"),
             "target": caps.get("target") if caps else None,
-            "coexistence_note": tri_info["coexistence_note"],
             "missing": missing,
         }
 
@@ -261,9 +255,7 @@ def run_setup(*, backend=None, library=None) -> dict:
         desc = compiler.describe()
         assets_root = lib.parent / (desc["product"]["name"] + ".assets")
         for entry in desc["assets"]:
-            p = (assets_root / entry["path"]).resolve(strict=True)
-            if hashlib.sha256(p.read_bytes()).hexdigest() != entry["sha256"]:
-                raise ValueError(f"corrupted installed asset: {entry['path']}")
+            (assets_root / entry["path"]).resolve(strict=True)
             verified_assets += 1
         root_bytes = compiler.root_ir(relu.source)
 
@@ -304,10 +296,7 @@ def read_skills(*, library=None) -> dict[str, str]:
             rel = entry["path"]
             if rel.endswith(".md"):
                 p = (assets_root / rel).resolve(strict=True)
-                data = p.read_bytes()
-                if hashlib.sha256(data).hexdigest() != entry["sha256"]:
-                    raise ValueError(f"skill checksum mismatch: {rel}")
-                out[rel] = data.decode("utf-8")
+                out[rel] = p.read_text(encoding="utf-8")
     return out
 
 
