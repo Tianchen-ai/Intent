@@ -55,12 +55,15 @@ jobs:
           "$base" -c 'import site; print("import site; " + "; ".join("site.addsitedir(%r)" % p for p in site.getsitepackages()))' > "$site_dir/device-sdk.pth"
           . venv/bin/activate
           python -m pip install ./compilerinfra/python pytest
+          if [[ "$TARGET" == x86 ]]; then
+            python -m pip install ./compilerinfra/bench
+          fi
           cmake -S compilerinfra -B sdk-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCOMPILERINFRA_LINK_MLIR_DYLIB=OFF -DBUILD_TESTING=OFF \
             -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$CI_ROOT/sdk"
           cmake --build sdk-build --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
           cmake --install sdk-build
-          export CMAKE_PREFIX_PATH="$CI_ROOT/sdk${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+          export CMAKE_PREFIX_PATH="$CI_ROOT/sdk${ONEDNN_ROOT:+:$ONEDNN_ROOT}${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
           python -m pip install ./Intent
           unset INTENTDSL_LIBRARY
           export INTENT_ROOT="$CI_ROOT/Intent"
