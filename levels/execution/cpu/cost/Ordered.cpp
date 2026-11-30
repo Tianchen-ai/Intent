@@ -432,7 +432,7 @@ void ownerCost(Unit &u) {
               }
             }
           }
-          if (auto plan = intentdsl::cpu::foldProducts(
+          if (auto plan = intentdsl::kir::foldProducts(
                   *o, o->getParentOfType<mlir::func::FuncOp>(), *f)) {
             auto tile = cache
                             ? cache.getAs<mlir::DenseI64ArrayAttr>("fold_panel")

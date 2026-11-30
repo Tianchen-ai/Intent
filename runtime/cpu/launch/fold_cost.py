@@ -62,8 +62,6 @@ def select_schedule(heads, q, k, d, workers, dots, shared, outputs, causal, l2, 
         return None
     # Prefer row ownership on equal cost when a worker owns a whole plane.
     cost, order, m, n, parts = min(candidates, key=lambda x: (x[0], x[1] != "q_outer"))
-    if cost >= base:
-        return None
     return dict(
         order=order,
         m=m,

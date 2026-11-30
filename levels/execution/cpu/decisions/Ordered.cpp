@@ -950,7 +950,7 @@ void ownerTasks(Unit &u) {
       } else if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_panel")) {
         auto *facts = p.services.get<CallFacts>();
         auto plan =
-            cpu::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts);
+            kir::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts);
         auto *shape = facts->shapeOf(o->getOperands().back());
         auto axis =
             o->getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef().back();
@@ -1122,7 +1122,7 @@ void ownerTasks(Unit &u) {
       }
     }
     if (auto fold =
-            cpu::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts)) {
+            kir::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts)) {
       auto engine =
           "exits/" + p.name +
           (fold->nativeBf16 ? "::onednn-brgemm-bf16" : "::onednn-brgemm-f16");
@@ -1205,6 +1205,19 @@ void ownerTasks(Unit &u) {
                         b.getDenseI64ArrayAttr(values));
         }
       }
+    // The paired realization can be cheaper even when neither independent
+    // member would select a product panel. Price it with the same machine facts.
+    if (fn->hasAttr("kir.sibling_fold")) {
+      SmallVector<double> rates;
+      for (auto name : {"vector", "read_16_mid_bw", "sync"}) {
+        auto *fact = p.services.facts.find(name);
+        if (!fact || !fact->value.getAsNumber())
+          break;
+        rates.push_back(*fact->value.getAsNumber());
+      }
+      if (rates.size() == 3 && llvm::all_of(rates, [](double r) { return r > 0; }))
+        fn->setAttr("cpu.fold_rates", b.getDenseF64ArrayAttr(rates));
+    }
     o->removeAttr("cpu.owner_choice");
     int64_t ownerBatch = 1;
     bool useBrgemm = false, usePV = false;
@@ -1215,14 +1228,6 @@ void ownerTasks(Unit &u) {
                    b.getI64IntegerAttr(kir::columnFold(*o, *f)->rows));
       } else if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_panel")) {
         o->setAttr("cpu.fold_panel", tile);
-        SmallVector<double> rates;
-        for (auto name : {"vector", "read_16_mid_bw", "sync"}) {
-          auto *fact = p.services.facts.find(name);
-          if (!fact || !fact->value.getAsNumber()) break;
-          rates.push_back(*fact->value.getAsNumber());
-        }
-        if (rates.size() == 3)
-          fn->setAttr("cpu.fold_rates", b.getDenseF64ArrayAttr(rates));
       } else if (auto axis = d.getAs<IntegerAttr>("inner")) {
         o->setAttr("cpu.innermost_owner", axis);
         useBrgemm = d.contains("engine");

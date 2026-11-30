@@ -4378,7 +4378,6 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   if (!bAttr || bAttr.getInt() < 1)
     return space.emitError("missing cpu.owner_batch decision from cpu@tasked");
   auto foldTile = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_panel");
-  intentdsl::cpu::describeSiblingFold(space, fn, facts);
   int64_t batch = foldTile ? foldTile[0] : bAttr.getInt();
 
   OrderedLowerer lowerer{fn, space, b, loc, batch};
@@ -4898,8 +4897,8 @@ llvm::Error describeWeftOrderedPackage(func::FuncOp fn, Operation &prog,
        llvm::json::Array{llvm::json::Object{{"grain", grain}, {"columns", 1}}}}};
   if (!compact.empty())
     obj["contiguous_slots"] = std::move(compact);
-  if (auto fold = fn->getAttrOfType<StringAttr>("cpu.sibling_fold"))
-    obj["sibling_fold"] = fold.str();
+  if (auto rates = fn->getAttrOfType<DenseF64ArrayAttr>("cpu.fold_rates"))
+    obj["fold_rates"] = llvm::json::Array(rates.asArrayRef());
   os << llvm::json::Value(std::move(obj));
   return llvm::Error::success();
 }

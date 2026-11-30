@@ -133,8 +133,9 @@ def discover(scope):
 
 
 class Target:
-    from runtime.cpu.binding.siblings import compose_siblings
-    compose_siblings = staticmethod(compose_siblings)
+    from runtime.cpu.binding.shared_tiles import finish_team, realize
+    realize_sharing = staticmethod(realize)
+    finish_team = staticmethod(finish_team)
     submit = staticmethod(submit)
 
     def profile(self, device, buffers):

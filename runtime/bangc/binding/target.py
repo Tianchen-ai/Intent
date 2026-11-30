@@ -8,7 +8,6 @@ from functools import lru_cache
 import os
 import torch
 from runtime.bangc.launch.call import Artifact
-from runtime.bangc.binding.siblings import compose_siblings
 
 
 @lru_cache(maxsize=None)
@@ -90,7 +89,8 @@ def external_dependencies():
 
 class Target:
     submit = staticmethod(submit)
-    compose_siblings = staticmethod(compose_siblings)
+    from runtime.bangc.binding.shared_tiles import realize
+    realize_sharing = staticmethod(realize)
 
     def profile(self, device, buffers):
         if device.type != "mlu":

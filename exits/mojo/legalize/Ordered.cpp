@@ -2491,8 +2491,8 @@ llvm::Error describeMojoOrderedPackage(func::FuncOp fn, Operation &prog,
       {"onednn", prog.hasAttr("brgemm")},
       {"source", ""},
       {"host", ""}};
-  if (auto fold = fn->getAttrOfType<StringAttr>("cpu.sibling_fold"))
-    obj["sibling_fold"] = fold.str();
+  if (auto rates = fn->getAttrOfType<DenseF64ArrayAttr>("cpu.fold_rates"))
+    obj["fold_rates"] = llvm::json::Array(rates.asArrayRef());
   out << llvm::json::Value(std::move(obj));
   return llvm::Error::success();
 }
@@ -2504,7 +2504,6 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   auto &task = fn.front().front();
   auto &space = task.getRegion(0).front().front();
   unrollShortWindow(space);
-  intentdsl::cpu::describeSiblingFold(space, fn, facts);
   Location loc = space.getLoc();
   OpBuilder b(&fn.front().front());
 
@@ -2517,7 +2516,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
 
   auto foldTile = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_panel");
   auto foldPlan =
-      foldTile ? intentdsl::cpu::foldProducts(space, fn, facts) : std::nullopt;
+      foldTile ? intentdsl::kir::foldProducts(space, fn, facts) : std::nullopt;
   if (foldTile && !foldPlan)
     return space.emitError("invalid fold panel");
   if (foldTile)

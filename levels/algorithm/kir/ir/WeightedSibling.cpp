@@ -1,24 +1,23 @@
-#include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
+#include "intentdsl/levels/algorithm/kir/ir/FoldProducts.h"
+#include "intentdsl/levels/algorithm/kir/ir/SiblingFold.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 
-namespace intentdsl::cpu {
+namespace intentdsl::kir {
 using namespace mlir;
 using Array = llvm::json::Array;
 
 // Export only a completely represented member. Program composition unifies its
 // local slot numbers with actual bound views before interning expressions.
-void describeSiblingFold(Operation &space, func::FuncOp fn,
+static std::optional<llvm::json::Object> describeWeightedFold(Operation &space, func::FuncOp fn,
                          const CallFacts &facts) {
-  auto rates = fn->getAttrOfType<DenseF64ArrayAttr>("cpu.fold_rates");
   auto mode = fn->getAttrOfType<StringAttr>("denormal-fp-math");
-  if (!rates || !space.hasAttr("cpu.fold_panel") ||
-      (mode && mode != "ieee" && mode != "ieee,ieee"))
-    return;
+  if (mode && mode != "ieee" && mode != "ieee,ieee")
+    return std::nullopt;
   auto fold = foldProducts(space, fn, facts);
   if (!fold || fold->nativeBf16 || !fold->monotoneBound)
-    return;
+    return std::nullopt;
   auto &p = *fold;
   // This matrix implementation widens FP16 exactly and narrows in RN mode.
   // Only exp2 has an implementation of a local flush-to-zero contract.
@@ -35,28 +34,28 @@ void describeSiblingFold(Operation &space, func::FuncOp fn,
             return WalkResult::advance();
           })
           .wasInterrupted())
-    return;
+    return std::nullopt;
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef();
   Array owners;
   for (auto [i, axis] : llvm::enumerate(axes)) {
     auto *dims = facts.shapeOf(space.getOperand(i));
     if (axis != int64_t(i) || !dims || i >= dims->size() ||
         !(*dims)[i].getAsInteger())
-      return;
+      return std::nullopt;
     owners.push_back(*(*dims)[i].getAsInteger());
   }
   if (p.prefix && !p.rectangular) {
     auto branch = p.loop.getUpperBound().getDefiningOp<scf::IfOp>();
     if (!branch)
-      return;
+      return std::nullopt;
     auto result = cast<OpResult>(p.loop.getUpperBound()).getResultNumber();
     auto limit =
         branch.elseYield().getOperand(result).getDefiningOp<memref::DimOp>();
     if (!limit || !limit.getConstantIndex())
-      return;
+      return std::nullopt;
     auto *dims = facts.shapeOf(limit.getSource());
     if (!dims || (*dims)[*limit.getConstantIndex()].getAsInteger() != p.steps)
-      return;
+      return std::nullopt;
   }
   auto outer = space.getRegion(0).front().getArguments().drop_back();
   auto expr = [&](auto &self, Value v) -> llvm::json::Value {
@@ -104,25 +103,25 @@ void describeSiblingFold(Operation &space, func::FuncOp fn,
       continue;
     auto narrow = op.getOperand(0).getDefiningOp<arith::TruncFOp>();
     if (!narrow || !getElementTypeOrSelf(narrow.getType()).isF16())
-      return;
+      return std::nullopt;
     Value result = narrow.getIn();
     llvm::json::Value scale = nullptr;
     if (auto mul = result.getDefiningOp<arith::MulFOp>()) {
       auto *splat = mul.getRhs().getDefiningOp();
       if (!splat || splat->getName().stripDialect() != "lane_splat")
-        return;
+        return std::nullopt;
       Value factor = splat->getOperand(0);
       if (!isa<BlockArgument>(factor) &&
           !factor.getDefiningOp<arith::ConstantOp>())
-        return;
+        return std::nullopt;
       scale = expr(expr, factor);
       if (scale.kind() != llvm::json::Value::Array)
-        return;
+        return std::nullopt;
       result = mul.getLhs();
     }
     auto carry = dyn_cast<OpResult>(result);
     if (!carry || carry.getOwner() != p.loop.getOperation())
-      return;
+      return std::nullopt;
     auto sum = p.loop.getBody()
                    ->getTerminator()
                    ->getOperand(carry.getResultNumber())
@@ -141,17 +140,32 @@ void describeSiblingFold(Operation &space, func::FuncOp fn,
         {"scale", std::move(scale)}});
   }
   if (outputs.empty())
-    return;
-  std::string text;
-  llvm::raw_string_ostream(text) << llvm::json::Value(
-      llvm::json::Object{{"domain", p.rectangular ? "rectangle"
+    return std::nullopt;
+  return llvm::json::Object{{"domain", p.rectangular ? "rectangle"
                                     : p.prefix    ? "prefix"
                                                   : "suffix"},
                          {"steps", p.steps},
                          {"owners", std::move(owners)},
                          {"depth", p.depth},
-                         {"outputs", std::move(outputs)},
-                         {"rates", Array(rates.asArrayRef())}});
-  fn->setAttr("cpu.sibling_fold", StringAttr::get(fn.getContext(), text));
+                         {"outputs", std::move(outputs)}};
 }
-} // namespace intentdsl::cpu
+
+void describeSiblingMember(func::FuncOp fn, const compilerinfra::TargetProfile &target) {
+  fn->removeAttr("kir.sibling_fold");
+  if (fn.front().front().getName().stripDialect() != "owner_space")
+    return;
+  auto *facts = target.services.get<CallFacts>();
+  if (!facts || facts->arguments.size() != fn.getNumArguments() ||
+      fn->hasAttr("kir.public_abi"))
+    return;
+  auto &space = fn.front().front();
+  auto graph = describeRowColumnFold(space, fn, target);
+  if (!graph)
+    graph = describeWeightedFold(space, fn, *facts);
+  if (graph) {
+    std::string text;
+    llvm::raw_string_ostream(text) << llvm::json::Value(std::move(*graph));
+    fn->setAttr("kir.sibling_fold", StringAttr::get(fn.getContext(), text));
+  }
+}
+} // namespace intentdsl::kir

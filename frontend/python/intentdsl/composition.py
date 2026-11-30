@@ -147,9 +147,13 @@ class ProgramKernel:
         target = compiler.runtime(backend, "binding.target").Target
         self.submit = target.submit
         self.compose = getattr(target, "compose", None)
-        self.compose_siblings = getattr(target, "compose_siblings", None)
+        self.realize = getattr(target, "realize_sharing", None)
+        self.finish = getattr(target, "finish_team", None)
         self.kernels = {s[1]: Kernel(compiler, s[1], backend, math_options=math_options)
                         for s in definition.steps if s[0] == "call"}
+
+        self.sharing = compiler.runtime("kir", "binding.siblings").MemberSharing(
+            definition.steps, definition.returns, self.kernels)
 
     def bind(self, *args, **kwargs):
         """Resolve author slots once for inspection, member replay or a full launch."""
@@ -175,11 +179,8 @@ class ProgramKernel:
                 steps.append((step[1], self.sequence.Fill(values[step[1]], step[2](values))))
             else:
                 kernel = self.kernels[step[1]]
-                inputs, outputs = [], []
-                for operand, spec in zip(step[2], kernel.args):
-                    value = values[operand] if isinstance(operand, str) else operand(values)
-                    (outputs if spec["direction"] == "Out" else inputs).append(value)
-                steps.append((step[1].name, BoundMember(kernel, tuple(inputs), tuple(outputs))))
+                inputs, outputs = self.sharing.bind_member(len(steps), values)
+                steps.append((step[1].name, BoundMember(kernel, inputs, outputs)))
         result = tuple(values[n] for n in self.definition.returns)
         return tuple(steps), result if self.definition.multiple else result[0]
 
@@ -191,20 +192,17 @@ class ProgramKernel:
         calls = [member.prepare() if isinstance(member, BoundMember) else member for _, member in steps]
         member_receipts = tuple(getattr(c, "receipt", None) for c in calls if hasattr(c, "receipt"))
         labels = [name for name, _ in steps]
-        workspace = {step[1] for step in self.definition.steps
-                     if step[0] == "allocate" and step[1] not in self.definition.returns}
+        decisions = []
         if self.compose and len(calls) == 2 and all(isinstance(member, BoundMember) for _, member in steps):
             # Only an internal allocation can disappear in a paired library call.
-            sites = [step for step in self.definition.steps if step[0] == "call"]
-            calls, labels = self.compose(calls, labels, sites, workspace)
-        if self.compose_siblings:
-            step_sites = [step if step[0] == "call" else None
-                          for step in self.definition.steps if step[0] in ("fill", "call")]
-            calls, labels = self.compose_siblings(
-                calls, labels, sites=step_sites, workspace=workspace
-            )
+            calls, labels = self.compose(calls, labels, self.sharing.sites, self.sharing.private)
+        if len(calls) == len(steps):
+            calls, labels, decisions = self.sharing.compose(
+                calls, labels, [m for _, m in steps], self.realize)
+            if self.finish:
+                calls = self.finish(calls)
         return self.sequence.PreparedSequence(
-            calls, labels, result, device, self.submit, Completion, member_receipts
+            calls, labels, result, device, self.submit, Completion, member_receipts, decisions
         )
 
     def run(self, *args, **kwargs):
