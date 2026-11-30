@@ -27,14 +27,13 @@ intentdsl doctor --backend bangc
 
 ## RISC-V (`riscv64` / SG2044) Hosts
 
-`weft-core` publishes native `auditwheel`-verified **`manylinux_2_38_riscv64`** wheels on PyPI (`glibc >= 2.38`, CPython 3.10 and 3.11). Upgrade `pip` to **24.2+** first so `pip` recognizes PEP 600 `manylinux_*_riscv64` platform tags:
+Both `intentdsl` and `weft-core` publish native `auditwheel`-verified **`manylinux_2_38_riscv64`** wheels on PyPI (`glibc >= 2.38`, CPython 3.10 and 3.11). Upgrade `pip` to **24.2+** first so `pip` recognizes PEP 600 `manylinux_*_riscv64` platform tags:
 
 ```sh
 python -m pip install -U "pip>=24.2"
-python -m pip install triton-weft
+python -m pip install "intentdsl[cpu]"
+intentdsl doctor --backend weft
 ```
-
-To build the full `IntentDSL` compiler from source on `riscv64` against host `LLVM/MLIR 20.1.8`, follow [First Route](first-route.md).
 
 ## Verify Installation
 

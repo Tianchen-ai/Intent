@@ -10,7 +10,7 @@ IntentDSL is a Python kernel language (`import intentdsl as I`) and MLIR compile
 
 ## Quick Install
 
-On **Linux x86_64** (`glibc >= 2.28`, **Python ≥ 3.10**), install the prebuilt `manylinux_2_28_x86_64` wheel directly from PyPI (no LLVM/MLIR SDK required; MLU370 uses the same wheel, and SG2044 `riscv64` uses native `manylinux_2_38_riscv64` `weft-core` wheels—see [Installation](install.md)):
+On **Linux x86_64** (`glibc >= 2.28`, **Python ≥ 3.10**), install the prebuilt `manylinux_2_28_x86_64` wheel directly from PyPI (no LLVM/MLIR SDK required; MLU370 uses the same wheel, and SG2044 `riscv64` installs native `manylinux_2_38_riscv64` `"intentdsl[cpu]"` wheels with `pip>=24.2`—see [Installation](install.md)):
 
 ```sh
 python -m pip install "intentdsl[cuda,cpu]"

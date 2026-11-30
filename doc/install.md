@@ -27,14 +27,13 @@ intentdsl doctor --backend bangc
 
 ## RISC-V（SG2044 / `riscv64`）目标机
 
-`weft-core` 在 PyPI 上提供原生编译并通过 `auditwheel` 校验的 **`manylinux_2_38_riscv64`** 预编译包（`glibc >= 2.38`，支持 CPython 3.10 与 3.11）。安装前请先将 `pip` 升级至 **24.2+** 以识别 PEP 600 `manylinux_*_riscv64` 平台标签：
+`intentdsl` 与 `weft-core` 均在 PyPI 上提供原生编译并通过 `auditwheel` 校验的 **`manylinux_2_38_riscv64`** 预编译包（`glibc >= 2.38`，支持 CPython 3.10 与 3.11）。安装前请先将 `pip` 升级至 **24.2+** 以识别 PEP 600 `manylinux_*_riscv64` 平台标签：
 
 ```sh
 python -m pip install -U "pip>=24.2"
-python -m pip install triton-weft
+python -m pip install "intentdsl[cpu]"
+intentdsl doctor --backend weft
 ```
-
-若需在 `riscv64` 上运行完整 `IntentDSL` 前端与编译器，请参考[从源码到第一次测量](first-route.md)基于本机 `LLVM/MLIR 20.1.8` 构建安装 `intentdsl`。
 
 ## 验证安装与运行示例
 

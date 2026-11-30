@@ -20,7 +20,7 @@ IntentDSL 是东山社区[天辰 AI 软件栈](https://gitee.com/dongshan-commun
 
 ## 快速开始与展示示例
 
-在 **Linux**（**Python ≥3.10**）上可直接从 PyPI 安装预编译 **`manylinux_2_28_x86_64`** wheel，单包内置五个出口的编译端与静态链接 MLIR 的 `libintentdsl.so`，运行环境无需安装 LLVM/MLIR SDK（`[cuda]` 拉取 `torch` 与 `triton`，`[cutile]` 拉取 `cuda-tile`，`[cpu]` 拉取 `weft-core` 与 `triton-weft`；MLU 共用同一 wheel 并配合宿主机 Neuware / `torch_mlu`，SG2044 `riscv64` 升级 `pip>=24.2` 后通过 `pip install triton-weft` 安装原生 `manylinux_2_38_riscv64` `weft-core`，Mojo 由 `intentdsl doctor` 探测）。详见[安装指南](https://tianchen-ai.github.io/Intent/install/)、[从源码到第一次测量](https://tianchen-ai.github.io/Intent/first-route/)（源码构建需 **LLVM/MLIR 20.1.8**、CMake ≥3.22、Ninja）与[在线工具书](https://tianchen-ai.github.io/Intent/manual/)。
+在 **Linux**（**Python ≥3.10**）上可直接从 PyPI 安装预编译 **`manylinux_2_28_x86_64`** wheel，单包内置五个出口的编译端与静态链接 MLIR 的 `libintentdsl.so`，运行环境无需安装 LLVM/MLIR SDK（`[cuda]` 拉取 `torch` 与 `triton`，`[cutile]` 拉取 `cuda-tile`，`[cpu]` 拉取 `weft-core` 与 `triton-weft`；MLU 共用同一 wheel 并配合宿主机 Neuware / `torch_mlu`，SG2044 `riscv64` 升级 `pip>=24.2` 后可直接通过 `pip install "intentdsl[cpu]"` 安装原生 `manylinux_2_38_riscv64` 包，Mojo 由 `intentdsl doctor` 探测）。详见[安装指南](https://tianchen-ai.github.io/Intent/install/)、[从源码到第一次测量](https://tianchen-ai.github.io/Intent/first-route/)（源码构建需 **LLVM/MLIR 20.1.8**、CMake ≥3.22、Ninja）与[在线工具书](https://tianchen-ai.github.io/Intent/manual/)。
 
 ```sh
 python -m pip install "intentdsl[cuda,cpu]"

@@ -10,7 +10,7 @@ IntentDSL 是基于 [CompilerInfra](https://github.com/Tianchen-ai/compilerinfra
 
 ## 快速安装
 
-在 **Linux x86_64**（`glibc >= 2.28`、**Python ≥ 3.10**）上可直接从 PyPI 安装预编译 `manylinux_2_28_x86_64` wheel（无需安装 LLVM/MLIR SDK；MLU370 共用同一 wheel，SG2044 `riscv64` 提供原生 `manylinux_2_38_riscv64` `weft-core` wheel，详见[安装指南](install.md)）：
+在 **Linux x86_64**（`glibc >= 2.28`、**Python ≥ 3.10**）上可直接从 PyPI 安装预编译 `manylinux_2_28_x86_64` wheel（无需安装 LLVM/MLIR SDK；MLU370 共用同一 wheel，SG2044 `riscv64` 升级 `pip>=24.2` 后可直接安装 `manylinux_2_38_riscv64` 的 `"intentdsl[cpu]"`，详见[安装指南](install.md)）：
 
 ```sh
 python -m pip install "intentdsl[cuda,cpu]"
