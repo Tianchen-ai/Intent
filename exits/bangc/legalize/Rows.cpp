@@ -2747,8 +2747,11 @@ struct RowLowerer {
                          "reciprocal-product");
                   return;
                 }
-                Value scratch = nramAt(b.getF32Type(), phaseByteOffset(
-                    inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch"), groupedShift));
+                Value scratch = output;
+                if (auto scAttr =
+                        inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch"))
+                  scratch = nramAt(b.getF32Type(),
+                                   phaseByteOffset(scAttr, groupedShift));
                 if (prim == "guarded_reciprocal") {
                   makeOp("vec_guarded_div", {output, x, y, scratch, active, length}, {},
                          {b.getNamedAttr("fastmath", arith::FastMathFlagsAttr::get(

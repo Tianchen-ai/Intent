@@ -1,51 +1,67 @@
-// arcp permits a reciprocal and a multiply. Without FTZ permission only use
-// vector results on lanes where both operations have normal inputs and outputs.
-__mlu_func__ float recip_lane(const float *p, int i) { return p[i]; }
+// arcp permits a reciprocal and a multiply. On mtp_372 CSIMD, FP32 vector
+// multiply preserves IEEE subnormals, signed zero, Inf, and NaN whenever the
+// reciprocal factor itself is normal and finite.
+__mlu_func__ float recip_lane(const float *p, int i) {
+  return ((const volatile float *)p)[i];
+}
 __mlu_func__ float recip_lane(float x, int) { return x; }
 
-__mlu_func__ void mark_exception(int *mask, int *bits, int *tmp, const float *x, int n) {
-  __bang_band_scalar(bits, (const int *)x, 0x7f800000, n);
-  __bang_eq_scalar(tmp, bits, 0, n);
-  __bang_bor((char *)mask, (const char *)mask, (const char *)tmp, n * 4);
-  __bang_eq_scalar(tmp, bits, 0x7f800000, n);
-  __bang_bor((char *)mask, (const char *)mask, (const char *)tmp, n * 4);
-}
-__mlu_func__ void mark_exception(int *mask, int *, int *, float x, int n) {
-  union { float f; unsigned u; } v;
-  v.f = x;
-  unsigned e = v.u & 0x7f800000u;
-  if (e == 0 || e == 0x7f800000u) __bang_write_value(mask, n, 1);
-}
-
-__mlu_func__ void reciprocal_tile(float *r, const float *b, int n) { __bang_recip(r, b, n); }
-__mlu_func__ void reciprocal_tile(float *r, float b, int n) {
-  __bang_write_value(r, n, __cn_scalar_div_f32_rn(1.0f, b));
-}
-__mlu_func__ void mul_reciprocal(float *dst, const float *a, const float *r, int n) {
-  __bang_mul(dst, a, r, n);
+__mlu_func__ void mul_reciprocal(float *dst, const float *a, const float *r,
+                                 int n) {
+  __bang_mul(dst, (float *)a, (float *)r, n);
 }
 __mlu_func__ void mul_reciprocal(float *dst, float a, const float *r, int n) {
-  __bang_mul_scalar(dst, r, a, n);
+  __bang_mul_scalar(dst, (float *)r, a, n);
 }
 
-template <class A, class B>
-__mlu_func__ void guarded_reciprocal_product(float *dst, A a, B b, float *sc, int live, int n) {
-  float *out = sc, *r = sc + n;
-  int *mask = (int *)(sc + 2*n), *bits = mask + n, *tmp = bits + n;
-  reciprocal_tile(r, b, n);
+template <class A>
+__mlu_func__ void guarded_reciprocal_vec_divisor(float *dst, A a,
+                                                 const float *b, float *sc,
+                                                 int live, int n) {
+  float *out = sc, *r = sc + n, *t = sc + 2 * n, *m1 = sc + 3 * n,
+        *m2 = sc + 4 * n;
+  __bang_recip(r, (float *)b, n);
   mul_reciprocal(out, a, r, n);
-  __bang_write_value(mask, n, 0);
-  mark_exception(mask, bits, tmp, a, n);
-  mark_exception(mask, bits, tmp, b, n);
-  mark_exception(mask, bits, tmp, r, n);
-  mark_exception(mask, bits, tmp, out, n);
-  __bang_ne_scalar(mask, mask, 0, n);
-  __bang_int322float(r, mask, n, 0);
-  if (__bang_count(r, live)) {
+  __bang_abs(t, (float *)b, n);
+  __bang_ge_scalar(m1, t, 1.1754943508222875e-38f, n);
+  __bang_le_scalar(m2, t, 8.5070591730234616e37f, n);
+  __bang_mul(m1, m1, m2, n);
+  if ((int)__bang_count(m1, live) < live) {
+    __bang_eq_scalar(m1, m1, 0.0f, n);
     __sync_compute();
     for (int i = 0; i < live; ++i)
-      if (((volatile int *)mask)[i])
-        out[i] = __cn_scalar_div_f32_rn(recip_lane(a, i), recip_lane(b, i));
+      if (((const volatile float *)m1)[i] != 0.0f)
+        out[i] = __cn_scalar_div_f32_rn(recip_lane(a, i),
+                                        ((const volatile float *)b)[i]);
   }
   __memcpy(dst, out, n * sizeof(float), NRAM2NRAM);
+}
+
+__mlu_func__ void guarded_reciprocal_product(float *dst, const float *a,
+                                             const float *b, float *sc,
+                                             int live, int n) {
+  guarded_reciprocal_vec_divisor(dst, a, b, sc, live, n);
+}
+
+__mlu_func__ void guarded_reciprocal_product(float *dst, float a,
+                                             const float *b, float *sc,
+                                             int live, int n) {
+  guarded_reciprocal_vec_divisor(dst, a, b, sc, live, n);
+}
+
+__mlu_func__ void guarded_reciprocal_product(float *dst, const float *a,
+                                             float b, float *, int live,
+                                             int n) {
+  union {
+    float f;
+    unsigned u;
+  } vb = {b};
+  unsigned ub = vb.u & 0x7fffffffU;
+  if (ub >= 0x00800000U && ub <= 0x7e7fffffU) {
+    __bang_mul_scalar(dst, (float *)a, __cn_scalar_div_f32_rn(1.0f, b), n);
+    return;
+  }
+  __sync_compute();
+  for (int i = 0; i < live; ++i)
+    dst[i] = __cn_scalar_div_f32_rn(((const volatile float *)a)[i], b);
 }

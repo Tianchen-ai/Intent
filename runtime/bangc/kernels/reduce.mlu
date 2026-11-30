@@ -46,6 +46,7 @@ __mlu_func__ void group_sum(float *out, float *scratch, const float *input,
       live == pitch && (pitch % 32 == 0)) {
     __bang_transpose(scratch, input, members, pitch);
     __bang_sumpool(out, scratch, members, pitch, 1, pitch, 1, 1, 1);
+    __sync_compute();
     return;
   }
   if (members > 1 && live == pitch && (pitch % 32 == 0)) {
