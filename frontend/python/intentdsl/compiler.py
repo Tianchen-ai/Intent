@@ -60,7 +60,10 @@ def _disjoint_storages(tensors, is_torch):
     if len(tensors) <= 1:
         return True
     if is_torch:
-        ptrs = {t.untyped_storage().data_ptr() for t in tensors}
+        ptrs = {
+            (t.untyped_storage() if hasattr(t, "untyped_storage") else t.storage()).data_ptr()
+            for t in tensors
+        }
         return len(ptrs) == len(tensors)
     import numpy as np
 

@@ -60,6 +60,10 @@ def accepts(value):
     )
 
 
+def _untyped_storage(t):
+    return t.untyped_storage() if hasattr(t, "untyped_storage") else t.storage().untyped()
+
+
 def describe(a):
     torch_to_str, _ = _dtype_tables()
     return (
@@ -67,7 +71,7 @@ def describe(a):
         tuple(a.shape),
         tuple(a.stride()),
         a.device,
-        a.untyped_storage(),
+        _untyped_storage(a),
         a.data_ptr(),
         True,
     )
@@ -99,14 +103,14 @@ def shadow_group(views, start, end):
         if base + size > cursor:
             count = base + size - cursor
             raw = torch.empty(0, dtype=torch.uint8, device=device).set_(
-                a.untyped_storage(), cursor - base, (count,), (1,))
+                _untyped_storage(a), cursor - base, (count,), (1,))
             slices.append((backing.narrow(0, pad + cursor - start, count), raw))
             cursor += count
         offset = pad + a.data_ptr() - start if a.numel() else pad
         if offset % a.element_size():
             raise ValueError("unaligned alias cannot participate in tuning")
         clones.append(torch.empty(0, dtype=a.dtype, device=device).set_(
-            backing.untyped_storage(), offset // a.element_size(), a.shape, a.stride()))
+            _untyped_storage(backing), offset // a.element_size(), a.shape, a.stride()))
 
     def restore():
         for destination, source in slices:
@@ -115,7 +119,7 @@ def shadow_group(views, start, end):
 
 
 def storage_bounds(v):
-    root = v.untyped_storage()
+    root = _untyped_storage(v)
     return root.data_ptr(), root.nbytes()
 
 
@@ -129,7 +133,7 @@ def host_shadow(v, backing, start):
     if offset % v.element_size():
         raise ValueError("misaligned typed alias in trial group")
     return torch.empty(0, dtype=v.dtype).set_(
-        byte_tensor.untyped_storage(), offset // v.element_size(), v.shape, v.stride()
+        _untyped_storage(byte_tensor), offset // v.element_size(), v.shape, v.stride()
     )
 
 def project(value,shape,strides,offset):

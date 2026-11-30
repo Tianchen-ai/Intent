@@ -506,7 +506,7 @@ def build_kernel_torch_op(kernel):
             return dispatch_res[out_positions[0]]
         return tuple(dispatch_res[p] for p in out_positions)
 
-    if kernel.backend == "bangc" or not hasattr(torch.library, "custom_op"):
+    if not hasattr(torch.library, "custom_op"):
         schema_str = _schema_string(op_name, param_specs, mutates, len(outs))
         lib_def = torch.library.Library("intentdsl", "DEF")
         lib_def.define(schema_str)
@@ -514,7 +514,10 @@ def build_kernel_torch_op(kernel):
         def mlu_impl(*inputs):
             return _extract_out_only(kernel._dispatch(inputs))
 
-        lib_mlu = torch.library.Library("intentdsl", "IMPL", "MLU")
+        try:
+            lib_mlu = torch.library.Library("intentdsl", "IMPL", "PrivateUse1")
+        except RuntimeError:
+            lib_mlu = torch.library.Library("intentdsl", "IMPL", "MLU")
         lib_mlu.impl(op_name, mlu_impl)
         lib_meta = torch.library.Library("intentdsl", "IMPL", "Meta")
         lib_meta.impl(op_name, fake_fn)
@@ -585,7 +588,7 @@ def build_program_torch_op(program_kernel):
             return ret_map[alloc_returns[0]]
         return tuple(ret_map[r] for r in alloc_returns)
 
-    if backend == "bangc" or not hasattr(torch.library, "custom_op"):
+    if not hasattr(torch.library, "custom_op"):
         schema_str = _schema_string(
             op_name, param_specs, mutates, len(alloc_returns)
         )
@@ -595,7 +598,10 @@ def build_program_torch_op(program_kernel):
         def mlu_prog_impl(*inputs):
             return _extract_alloc_returns(program_kernel.run(*inputs))
 
-        lib_mlu = torch.library.Library("intentdsl", "IMPL", "MLU")
+        try:
+            lib_mlu = torch.library.Library("intentdsl", "IMPL", "PrivateUse1")
+        except RuntimeError:
+            lib_mlu = torch.library.Library("intentdsl", "IMPL", "MLU")
         lib_mlu.impl(op_name, mlu_prog_impl)
         lib_meta = torch.library.Library("intentdsl", "IMPL", "Meta")
         lib_meta.impl(op_name, fake_fn)
