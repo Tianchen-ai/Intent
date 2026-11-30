@@ -1,23 +1,23 @@
-# V1 论文结果 · V1 paper evaluation
+# 论文历史评测结果
 
-These are the original V1 paper figures. Speedup is reference latency divided by generated latency for a complete operator, including required layout conversion. Compilation and tuning are excluded. The V2 measurements use their own inputs and comparators in the [V2 scorecard](https://github.com/Tianchen-ai/Intent/blob/main/doc/plan/v2-6.md).
+以下图表来自 IntentDSL 原论文评测。加速比定义为 **reference 耗时 / generated 耗时**（越高越好），比较完整算子调用的中位数耗时（包含必要的布局转换，不含编译、JIT 与首次调优）。当前 V2 五出口同语义评测使用独立的输入与同机最强成熟对照，详见[五出口同语义计分板](scoreboard.md)。
 
-### GPU · Triton reference
+### GPU · 对比 Triton 参考实现
 
-![Eight representative operators and the geometric mean across 44 common workloads on RTX 5090D and H100](images/paper-eval-gpu-triton-reference.png)
+![RTX 5090D 与 H100 上 8 个代表性算子及 44 个公共算子的几何平均加速比](images/paper-eval-gpu-triton-reference.png)
 
-Both generated GPU providers use the same input precision and shape. GPU measurements use CUDA Graphs or the workload’s CUDA-event protocol. [Original PDF](images/paper-eval-gpu-triton-reference.pdf)
+两个生成的 GPU 出口使用相同的输入精度与形状，采用 CUDA Graph 或对应 workload 的 CUDA Event 计时协议。[原图 PDF](images/paper-eval-gpu-triton-reference.pdf)
 
-### CPU · Native programs
+### CPU · 对比原生程序
 
-![Seven complete Mojo programs on eight physical x86 cores in one NUMA node](images/paper-eval-cpu-native.png)
+![单 NUMA 节点 8 个物理 x86 核上 7 个完整 Mojo 程序对比](images/paper-eval-cpu-native.png)
 
-Five references come from Modular/MAX and two from independent Mojo implementations. The seven bars are individual ratios. [Original PDF](images/paper-eval-cpu-native.pdf)
+其中 5 个参照来自 Modular/MAX，2 个来自独立 Mojo 实现，柱状图为逐算子比值。[原图 PDF](images/paper-eval-cpu-native.pdf)
 
-### MLU · Vendor libraries
+### MLU · 对比厂商算子库
 
-![Six BANG C programs on MLU370 compared with CNNL, CNNL Extra and TMO](images/paper-eval-mlu-libraries.png)
+![MLU370 上 6 个 BANG C 程序对比 CNNL、CNNL Extra 与 TMO](images/paper-eval-mlu-libraries.png)
 
-CNRT notifiers time the device work. Paged GQA includes the reference’s Torch-MLU gather. [Original PDF](images/paper-eval-mlu-libraries.pdf)
+使用 CNRT notifier 测量设备端耗时；Paged GQA 包含参照实现的 Torch-MLU gather 开销。[原图 PDF](images/paper-eval-mlu-libraries.pdf)
 
-The three plots and the execution-model illustration are reproduced from [V1 paper assets and provenance](https://github.com/Tianchen-ai/Intent/tree/v1/images).
+以上三张评测图及执行模型插图均取自[原论文公开资产归档](https://github.com/Tianchen-ai/Intent/tree/v1/images)。

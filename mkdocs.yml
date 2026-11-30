@@ -1,16 +1,116 @@
-site_name: IntentDSL 工具书 · Handbook
+site_name: IntentDSL 工具书
+site_description: 面向算法作者和编译器开发者的 IntentDSL 双语工具书
+site_url: https://tianchen-ai.github.io/Intent/
+repo_url: https://github.com/Tianchen-ai/Intent
+repo_name: Tianchen-ai/Intent
+edit_uri: edit/main/doc/
 docs_dir: doc
-site_dir: site
-exclude_docs: |
-  plan/
-  design/
+site_dir: !ENV [INTENT_DOCS_SITE_DIR, /tmp/intentdsl-docs-site]
+use_directory_urls: true
+
+theme:
+  name: material
+  language: zh
+  font: false
+  palette:
+    - scheme: default
+      primary: teal
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: 切换深色模式
+    - scheme: slate
+      primary: teal
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: 切换浅色模式
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - search.suggest
+    - search.highlight
+
 plugins:
   - search
+  - i18n:
+      docs_structure: suffix
+      fallback_to_default: true
+      languages:
+        - locale: zh
+          name: 中文
+          default: true
+          build: true
+        - locale: en
+          name: English
+          build: true
+          site_name: IntentDSL Handbook
+          site_description: Bilingual handbook for IntentDSL kernel authors and compiler developers
+          theme:
+            language: en
+            palette:
+              - scheme: default
+                primary: teal
+                accent: teal
+                toggle:
+                  icon: material/brightness-4
+                  name: Switch to dark mode
+              - scheme: slate
+                primary: teal
+                accent: teal
+                toggle:
+                  icon: material/brightness-7
+                  name: Switch to light mode
+          nav_translations:
+            首页: Home
+            开始使用: Getting started
+            从源码到第一次测量: First route
+            工具书: Handbook
+            编译器与架构: Compiler & Architecture
+            产品架构: Product architecture
+            KIR 与数值合同: KIR & numerical contracts
+            CPU Attention 设计: CPU attention design
+            性能与评测: Performance & Evaluation
+            五出口同语义计分板: Same-semantics scoreboard
+            论文历史结果: Paper evaluation
+            V1 归档: V1 Archive
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.inlinehilite
+
 nav:
-  - 中文: index.md
-  - English: index.en.md
-  - 第一次测量: first-route.md
-  - 用户手册: manual.zh.md
-  - User manual: manual.en.md
-  - Architecture: architecture.md
-  - V1 paper figures: paper-results.md
+  - 首页: index.md
+  - 开始使用:
+      - 从源码到第一次测量: first-route.md
+      - 工具书: manual.md
+  - 编译器与架构:
+      - 产品架构: architecture.md
+      - KIR 与数值合同: design/kir.md
+      - CPU Attention 设计: design/cpu-attention.md
+  - 性能与评测:
+      - 五出口同语义计分板: scoreboard.md
+      - 论文历史结果: paper-results.md
+  - V1 归档: v1/index.md
+
+validation:
+  nav:
+    omitted_files: info
+  links:
+    not_found: warn
+    anchors: warn

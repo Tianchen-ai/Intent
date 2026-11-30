@@ -27,11 +27,11 @@ IntentDSL parses Python ASTs into typed `kir` IR; kernel bodies are never execut
 - **Domains and Collectives**: `I.parallel(...)` declares parallel instances; `I.domain(0, extent)` declares reduction/streaming member axes; `I.static_range(K)` declares compile-time unrolled stripes; collectives include `I.reduce`, `I.sum`, `I.welford`, `I.cumsum`, `I.reduce_by_key`, `I.ordered_sum`, contractions, and ordered recurrences.
 - **Numerical contracts**: Each reduction declares its combiner and accumulator type. `I.max_num` and `I.maximum` differ on NaNs. Explicit `denormal_fp_math="preserve-sign"` can license flushing subnormals when the operand types and device capability also permit it.
 
-On CPU and MLU370 BANG C, ordinary FP32 `I.exp(x)` follows Inductor’s `CppVecOverrides.exp` and `torch.softmax` (`cnnlSoftmaxForward_v2`) with SLEEF u10 accuracy. `I.exp(x, approximate=True)` grants `afn` to that call and permits the ATen SDPA approximation for narrowed contraction weights on CPU or SFU `__bang_active_exphp` on BANG C. Inspect `kir.exp_accuracy` in `kir@canonical` for the ordinary exponential contract. [Sources and measurements](plan/cpu-attention-0.6.md)
+On CPU and MLU370 BANG C, ordinary FP32 `I.exp(x)` follows Inductor’s `CppVecOverrides.exp` and `torch.softmax` (`cnnlSoftmaxForward_v2`) with SLEEF u10 accuracy. `I.exp(x, approximate=True)` grants `afn` to that call and permits the ATen SDPA approximation for narrowed contraction weights on CPU or SFU `__bang_active_exphp` on BANG C. Inspect `kir.exp_accuracy` in `kir@canonical` for the ordinary exponential contract. [Sources and measurements](design/cpu-attention.md)
 
 Author defaults follow the corresponding PyTorch or Inductor operation. Ordinary FP32 arithmetic preserves subnormals. For narrow matrix products, the exit registers its operand types, accumulator type and native arithmetic separately. On x86, AMX/VDPBF16PS can treat subnormal BF16 inputs as zero and flush subnormal outputs. On MLU370, the reference is `torch.bmm` through CNNL: for BF16, both the subnormal-input and underflow-result probes produced zero; for FP16, the corresponding probes preserved IEEE subnormals and exact FP32 product accumulation. CUDA MMA behavior depends on the instruction. SG2044 uses widened FP32 arithmetic for BF16.
 
-Use `I.jit(kernel, backend="weft", denormal_fp_math="ieee")` to preserve subnormals. Use `float32_matmul_precision="highest"` to require FP32 products. For separate ordinary multiply/add rounding and source-order normalization, pass `fpmath_mode="strict"`. `I.ordered` keeps the declared iteration order. Inspect `ci.semantics` at `kir@canonical` for the effective choice and its source. [Per-target sources and counterexamples](https://github.com/Tianchen-ai/Intent/blob/main/doc/design/kir.md)
+Use `I.jit(kernel, backend="weft", denormal_fp_math="ieee")` to preserve subnormals. Use `float32_matmul_precision="highest"` to require FP32 products. For separate ordinary multiply/add rounding and source-order normalization, pass `fpmath_mode="strict"`. `I.ordered` keeps the declared iteration order. Inspect `ci.semantics` at `kir@canonical` for the effective choice and its source. [Per-target sources and counterexamples](design/kir.md)
 
 ### When an output differs from a reference
 
@@ -86,7 +86,7 @@ python examples/inspect_candidate.py
 
 From the checkout run `python examples/formulas.py` to compile the nine examples and compare each output to Torch. All functions are available from the installed `intentdsl.examples` module. Dimensions are symbolic; the row reductions below use the last axis.
 
-The nine examples check formula outputs. The milestone scoreboard covers 355 full calls, with 250 faster, 86 tied and 19 without a matched reference. [Measurements and hardware](https://github.com/Tianchen-ai/Intent/blob/main/doc/plan/v0.6-semantics.md)
+The nine examples check formula outputs. <!-- SCOREBOARD-INLINE:START -->The five-exit same-semantics scoreboard covers **367** full calls (**348** matched on the same device: **197 faster, 131 tied, 20 slower**, plus **19** without a same-semantics device reference, benchmarked against the fastest mature same-device implementation). [Measurements and hardware](scoreboard.md)<!-- SCOREBOARD-INLINE:END -->
 
 | Operator | Formula | Function and DSL primitives | Inputs → output |
 |---|---|---|---|

@@ -1,13 +1,45 @@
-# IntentDSL Handbook
+# IntentDSL
 
-[中文工具书](index.md)
+**Write an operator algorithm once. Compile it for different execution models.**
 
-IntentDSL 2.1.0 uses CompilerInfra 0.6.0. Across five exits, the 336 matched calls measured 250 faster and 86 tied. The scoreboard records each reference, device and dispersion. [Milestone measurements](plan/v0.6-semantics.md)
+IntentDSL is a Python kernel language (`import intentdsl as I`) and MLIR compiler built on [CompilerInfra](https://github.com/Tianchen-ai/compilerinfra) for GPUs, CPUs, and domain-specific accelerators. Authors describe tensor computations, logical domains, reductions, state, and multi-kernel `@I.program` workflows once; compiler passes form verified physical programs across `KIR`, `Block`, `CPU`, and `DSA`, emitting native code through five exits: **Triton**, **cuTile**, **Mojo**, **Weft**, and **BANG C**.
 
-- [Installation and diagnostics](manual.en.md#1-installation-and-diagnostics-install)
-- [Author language and numerical contracts](manual.en.md#2-author-language-and-numerical-contracts-language)
-- [Formula reference](manual.en.md#5-formulas-and-examples-formulas) with nine executable examples, input and output types, and the corresponding DSL primitives.
-- [Execution models](architecture.md) and [component development](manual.en.md#4-component-guide-components)
-- [Historical V1 evaluation](paper-results.md)
+![IntentDSL paper overview: algorithm reuse and compiler workflow](images/paper-fig1-overview.png)
 
-Search by function name or primitive on the site, or read the offline reference with `intentdsl manual formulas --lang en`.
+*Original paper overview ([PDF](images/paper-fig1-overview.pdf)). Target labels reflect the paper prototype; current V2 native exits are Triton, cuTile, Mojo, Weft, and BANG C.*
+
+## Start Here
+
+- **[First Route](first-route.md)**: Clone the three repositories side by side, run `setup`/`doctor`, execute your first GPU kernel, and verify complete calls with `Intent-Bench`.
+- **[Handbook (Manual)](manual.md)**: Backend setup, author language & numerical contracts, `I.jit` / `@I.program` runtime integration, component inspection, and the nine reference formulas (identical to the offline `intentdsl manual --lang en` CLI).
+- **[Product Architecture](architecture.md)**: Compilation tree (`KIR` → `Block` / `CPU` / `DSA`), verified IR boundaries, exit contracts, and runtime lifecycle (with [KIR Numerical Contracts](design/kir.md) and [CPU Attention](design/cpu-attention.md)).
+- **[Same-Semantics Scoreboard](scoreboard.md)**: Strongest same-device baseline rules, explicit dual-tier semantic comparisons, MLU370 unpaired audit, and raw CSV archives.
+- **[Paper Evaluation](paper-results.md)** & **[V1 Archive](v1/index.md)**: Historical paper evaluation plots and the preserved `/v1/` handbook.
+
+## Compilation Tree Across Execution Models
+
+![IntentDSL V2 compilation tree](images/v2-compilation-tree.png)
+
+*Compilation tree ([PDF](images/v2-compilation-tree.pdf)): `KIR` captures target-independent semantics before lowering to `Block` (`Triton`, `cuTile`, and `DSA` → `BANG C`) and `CPU tasks` (`Mojo` and `Weft`).*
+
+## Current Five-Exit Same-Semantics Scoreboard
+
+<!-- SCOREBOARD-SUMMARY:START -->
+Across RTX 5090 D, Xeon 8470Q, and MLU370, the [same-semantics scoreboard](scoreboard.md) ([per-row CSV](https://github.com/Tianchen-ai/Intent-Bench/blob/main/results/v0.6/v0.6-semantics.csv)) evaluates **367 complete calls**, of which **348** have a same-device reference under matching numerical semantics: **197 faster, 131 tied, and 20 slower** (classified from the interquartile spread across three interleaved rounds; the remaining **19** rows on MLU370 have no same-semantics device reference because CNNL/`torch_mlu` lacks BF16, FP8, INT32-output, or device linear-algebra primitives). Each row's primary baseline is the fastest mature implementation available on the same device—including Inductor (`torch.compile`), library kernels, and eager execution—with every candidate required to pass the numerical criteria; see the [scoreboard details](scoreboard.md).
+
+| Exit | Device | Faster | Tied | Slower | Unpaired |
+|---|---|---:|---:|---:|---:|
+| Triton | RTX 5090 D | 25 | 41 | 6 | 0 |
+| cuTile | RTX 5090 D | 26 | 40 | 6 | 0 |
+| BANG C | MLU370 | 40 | 13 | 7 | 19 |
+| Mojo | Xeon 8470Q | 55 | 17 | 0 | 0 |
+| Weft | Xeon 8470Q | 51 | 20 | 1 | 0 |
+<!-- SCOREBOARD-SUMMARY:END -->
+
+## Showcase Examples
+
+Run complete end-to-end scripts directly from the [Intent repository](https://github.com/Tianchen-ai/Intent):
+
+- [`examples/demo/rmsnorm_demo.py`](https://github.com/Tianchen-ai/Intent/blob/main/examples/demo/rmsnorm_demo.py): Compiles one RMSNorm kernel across available exits, verifies FP64 accuracy, and benchmarks against PyTorch eager, `F.rms_norm`, and `torch.compile`;
+- [`examples/first_kernel.py`](https://github.com/Tianchen-ai/Intent/blob/main/examples/first_kernel.py) & [`examples/formulas.py`](https://github.com/Tianchen-ai/Intent/blob/main/examples/formulas.py): Single-kernel Softmax starter and nine verified operator formulas;
+- [`examples/inspect_candidate.py`](https://github.com/Tianchen-ai/Intent/blob/main/examples/inspect_candidate.py): Candidate derivation, boundary IR compilation, and trace inspection via `compilerinfra-dev`.
