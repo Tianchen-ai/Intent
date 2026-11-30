@@ -203,3 +203,46 @@ def jit(
     if isinstance(definition, Program):
         return ProgramKernel(compiler, definition, backend, math_options=math_options)
     return Kernel(compiler, definition, backend, math_options=math_options)
+
+
+def _default_backend_for_args(args, kwargs):
+    import importlib.util
+
+    for v in (*args, *kwargs.values()):
+        if isinstance(v, (int, float, bool)) or v is None:
+            continue
+        dev = getattr(v, "device", None)
+        dev_type = getattr(dev, "type", str(dev) if dev is not None else "cpu")
+        if dev_type == "cuda":
+            return "triton"
+        if dev_type == "mlu":
+            return "bangc"
+        if dev_type == "cpu":
+            return "weft" if importlib.util.find_spec("weft_core") is not None else "mojo"
+    return "weft" if importlib.util.find_spec("weft_core") is not None else "mojo"
+
+
+def prepare(target, *args, backend=None, outputs=None, **kwargs):
+    """Prepare a compiled kernel or program call without mutating inputs."""
+    if hasattr(target, "prepare"):
+        if outputs is not None:
+            return target.prepare(*args, outputs=outputs, **kwargs)
+        return target.prepare(*args, **kwargs)
+    resolved_backend = backend or _default_backend_for_args(args, kwargs)
+    compiled = jit(target, backend=resolved_backend)
+    if outputs is not None:
+        return compiled.prepare(*args, outputs=outputs, **kwargs)
+    return compiled.prepare(*args, **kwargs)
+
+
+def warmup(target, *args, backend=None, outputs=None, **kwargs):
+    """Compile, autotune, and warm device caches for a kernel or program."""
+    if hasattr(target, "warmup"):
+        if outputs is not None:
+            return target.warmup(*args, outputs=outputs, **kwargs)
+        return target.warmup(*args, **kwargs)
+    resolved_backend = backend or _default_backend_for_args(args, kwargs)
+    compiled = jit(target, backend=resolved_backend)
+    if outputs is not None:
+        return compiled.warmup(*args, outputs=outputs, **kwargs)
+    return compiled.warmup(*args, **kwargs)

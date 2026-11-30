@@ -350,6 +350,36 @@ class ProgramKernel:
 
         return run_fast
 
+    def warmup(self, *args, **kwargs):
+        """Compile and warm all program steps without mutating caller inputs."""
+        bound = self.definition.signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        safe_args = []
+        for v in bound.args:
+            if hasattr(v, "clone"):
+                safe_args.append(v.clone())
+            elif hasattr(v, "copy") and not isinstance(v, (int, float)):
+                safe_args.append(v.copy())
+            else:
+                safe_args.append(v)
+        safe_kwargs = {
+            k: (
+                v.clone()
+                if hasattr(v, "clone")
+                else (v.copy() if hasattr(v, "copy") and not isinstance(v, (int, float)) else v)
+            )
+            for k, v in bound.kwargs.items()
+        }
+        self.run(*safe_args, **safe_kwargs)
+        prepared = self.prepare(*safe_args, **safe_kwargs)
+        prepared.execute()
+        dev_type = getattr(prepared.device, "type", None)
+        if dev_type in ("cuda", "mlu"):
+            import torch
+
+            getattr(torch, dev_type).current_stream(prepared.device).synchronize()
+        return prepared
+
     def __call__(self, *args, **kwargs):
         return self.run(*args, **kwargs)
 

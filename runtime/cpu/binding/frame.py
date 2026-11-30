@@ -108,36 +108,62 @@ class HostVariants(PreparedLaunch):
             self.winner,self.selected=0,self.entries[0]
             self.timings={0: []}
         if self.selected is None:
+            import hashlib
+            import json
+            from runtime.kir.cache.disk import get_autotune, put_autotune
+
             shape = self.bound.shape
-            key = (
-                self.scope,
-                shape,
-                tuple(x.value for x in self.bound.slots if isinstance(x, ct.c_int64)),
+            strides_key = tuple(
+                x.value for x in self.bound.slots if isinstance(x, ct.c_int64)
             )
+            key = (self.scope, shape, strides_key)
             with self.artifact.lock:
                 if key not in self.artifact.winners:
-                    from runtime.kir.binding.trials import TrialBindings
+                    raw = getattr(self.artifact, "emitted", None)
+                    if not isinstance(raw, bytes):
+                        raw = (
+                            raw.encode("utf-8")
+                            if isinstance(raw, str)
+                            else json.dumps(self.artifact.data, sort_keys=True).encode("utf-8")
+                        )
+                    payload = {
+                        "schema": 1,
+                        "exit": "cpu",
+                        "artifact_sha256": hashlib.sha256(raw).hexdigest(),
+                        "device_arch": {
+                            "scope": list(self.scope),
+                            "workers": self.artifact.workers,
+                        },
+                        "layout_guard": [list(shape), list(strides_key)],
+                    }
+                    disk_hit = get_autotune(payload)
+                    if disk_hit is not None and 0 <= int(disk_hit[0]) < len(self.entries):
+                        self.artifact.winners[key] = (int(disk_hit[0]), disk_hit[1])
+                    else:
+                        from runtime.kir.binding.trials import TrialBindings
 
-                    shadow = TrialBindings(self.bound.owners, self.artifact.data["abi"])
-                    trials = self.bind_rows(
-                        self.entries[0].function,
-                        frame(shadow.values, self.artifact.data["abi"], shape),
-                    )
-                    timings = []
-                    for call in trials:
-                        shadow.reset()
-                        call.launch()
-                        samples = []
-                        for _ in range(3):
+                        shadow = TrialBindings(self.bound.owners, self.artifact.data["abi"])
+                        trials = self.bind_rows(
+                            self.entries[0].function,
+                            frame(shadow.values, self.artifact.data["abi"], shape),
+                        )
+                        timings = []
+                        for call in trials:
                             shadow.reset()
-                            start = perf_counter_ns()
                             call.launch()
-                            samples.append(perf_counter_ns() - start)
-                        timings.append([ns / 1000 for ns in samples])
-                    winner = min(
-                        range(len(timings)), key=lambda i: sorted(timings[i])[1]
-                    )
-                    self.artifact.winners[key] = winner, dict(enumerate(timings))
+                            samples = []
+                            for _ in range(3):
+                                shadow.reset()
+                                start = perf_counter_ns()
+                                call.launch()
+                                samples.append(perf_counter_ns() - start)
+                            timings.append([ns / 1000 for ns in samples])
+                        winner = min(
+                            range(len(timings)), key=lambda i: sorted(timings[i])[1]
+                        )
+                        tmap = dict(enumerate(timings))
+                        self.artifact.winners[key] = (winner, tmap)
+                        put_autotune(payload, winner, tmap)
                 self.winner, self.timings = self.artifact.winners[key]
                 self.selected = self.entries[self.winner]
         self.selected.launch()

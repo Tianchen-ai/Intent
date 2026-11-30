@@ -1,12 +1,15 @@
-from threading import RLock
-from runtime.kir.binding.completion import PreparedLaunch
+import hashlib
 from importlib.metadata import version
+import json
+from threading import RLock
 import torch
 import cuda.tile as ct
 from cuda.tile.tune import exhaustive_search
+from runtime.block.binding.grid import accepts, grid
 from runtime.cutile.cache.source import load
 from runtime.cutile.launch.dispatcher import BoundKernel
-from runtime.block.binding.grid import accepts, grid
+from runtime.kir.binding.completion import PreparedLaunch
+from runtime.kir.cache.disk import get_autotune, put_autotune
 
 
 class Artifact:
@@ -16,6 +19,7 @@ class Artifact:
         if data["version"] not in (1, 2, 3):
             raise ValueError("unsupported cuTile ABI")
         self.data = data
+        self.source_hash = hashlib.sha256(data["source"].encode("utf-8")).hexdigest()
         self.function = load(data["source"], data["entry"])._pyfunc
         pre = data.get("pre_stage")
         self.pre_function = (
@@ -26,6 +30,30 @@ class Artifact:
         self.pre_variant = None
         self.compiled = {}
         self.winners = {}
+        self._sha256 = None
+        self._dev_arch = {}
+
+    def sha256(self):
+        if self._sha256 is None:
+            raw = getattr(self, "emitted", None)
+            if not isinstance(raw, bytes):
+                raw = (
+                    raw.encode("utf-8")
+                    if isinstance(raw, str)
+                    else json.dumps(self.data, sort_keys=True).encode("utf-8")
+                )
+            self._sha256 = hashlib.sha256(raw).hexdigest()
+        return self._sha256
+
+    def device_arch(self, device):
+        if device not in self._dev_arch:
+            p = torch.cuda.get_device_properties(device)
+            self._dev_arch[device] = {
+                "name": torch.cuda.get_device_name(device),
+                "sm": p.major * 10 + p.minor,
+                "sm_count": p.multi_processor_count,
+            }
+        return self._dev_arch[device]
 
     def accepts(self, shape):
         return accepts(self.data["guard"], shape)
@@ -53,6 +81,8 @@ class Call(PreparedLaunch):
             )
         self.candidates = {}
         self.compilation = []
+        self.compiles_before_launch = 0
+        self._compiled_mode = "uncompiled"
         self.selected = None
         self.failures = {}
         self.timings = {}
@@ -119,17 +149,18 @@ class Call(PreparedLaunch):
                 items.append((type(a), a if isinstance(a, (int, bool)) else None))
         return (self.device, self.shape, tuple(items))
 
-    def compile(self):
-        if self.candidates:
+    def compile(self, *, only_row_id=None):
+        if self.candidates and (self._compiled_mode is None or (only_row_id is not None and self._compiled_mode == only_row_id)):
             return
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("compile cuTile before graph capture")
         a = self.artifact
-        ckey = self._compile_key()
+        base_key = self._compile_key()
+        full_key = (base_key, None)
+        req_key = (base_key, only_row_id)
         with a.lock:
-            cached = a.compiled.get(ckey)
+            cached = a.compiled.get(full_key) or a.compiled.get(req_key)
             if cached is not None:
-                self.candidates, comp, self.failures, self.pre_dispatcher = cached
+                self.candidates, comp, self.failures, self.pre_dispatcher, mode = cached
+                self._compiled_mode = mode
                 self.compilation = [
                     dict(c, compiler_ms=0.0, dispatcher_hit=True) for c in comp
                 ]
@@ -137,10 +168,16 @@ class Call(PreparedLaunch):
                     d.compiles for _, d in self.candidates.values() if d is not None
                 ) + (self.pre_dispatcher.compiles if self.pre_dispatcher is not None else 0)
                 return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "Cannot compile an IntentDSL cuTile kernel during CUDA Graph capture; "
+                "call prepare() or warmup() before capture"
+            )
         with torch.cuda.device(self.device), a.lock:
-            cached = a.compiled.get(ckey)
+            cached = a.compiled.get(full_key) or a.compiled.get(req_key)
             if cached is not None:
-                self.candidates, comp, self.failures, self.pre_dispatcher = cached
+                self.candidates, comp, self.failures, self.pre_dispatcher, mode = cached
+                self._compiled_mode = mode
                 self.compilation = [
                     dict(c, compiler_ms=0.0, dispatcher_hit=True) for c in comp
                 ]
@@ -149,53 +186,82 @@ class Call(PreparedLaunch):
                 ) + (self.pre_dispatcher.compiles if self.pre_dispatcher is not None else 0)
                 return
             arch = torch.cuda.get_device_capability(self.device)
+            candidates = {}
+            compilation = []
+            failures = {}
+            pre_dispatcher = self.pre_dispatcher
             if self.pre_stage is not None:
                 if a.pre_variant is None:
                     a.pre_variant = BoundKernel(
-                        a.pre_function, hints=self.pre_stage["native"], arch=arch
+                        a.pre_function,
+                        hints=self.pre_stage["native"],
+                        arch=arch,
+                        source_hash=a.source_hash,
                     )
-                self.pre_dispatcher = a.pre_variant
-                pre_record = self.pre_dispatcher.prepare_native(
+                pre_dispatcher = a.pre_variant
+                pre_record = pre_dispatcher.prepare_native(
                     self.pre_args(self.values)
                 )
-                self.compilation.append(dict(row="pre_stage", **pre_record))
+                compilation.append(dict(row="pre_stage", **pre_record))
             if self.library_gemm:
                 for r in a.data["rows"]:
-                    self.candidates[r["id"]] = (r, None)
+                    candidates[r["id"]] = (r, None)
+                self.candidates = candidates
+                self.compilation = compilation
+                self.failures = failures
+                self.pre_dispatcher = pre_dispatcher
+                self._compiled_mode = None
                 self.compiles_before_launch = (
-                    self.pre_dispatcher.compiles if self.pre_dispatcher is not None else 0
+                    pre_dispatcher.compiles if pre_dispatcher is not None else 0
                 )
-                a.compiled[ckey] = (
-                    dict(self.candidates),
-                    list(self.compilation),
-                    dict(self.failures),
-                    self.pre_dispatcher,
+                a.compiled[full_key] = (
+                    dict(candidates),
+                    list(compilation),
+                    dict(failures),
+                    pre_dispatcher,
+                    None,
                 )
                 return
-            for r in a.data["rows"]:
-                id = r["id"]
-                if id not in a.variants:
-                    a.variants[id] = BoundKernel(
-                        a.function, hints=r["native"], arch=arch
+            target_rows = (
+                [r for r in a.data["rows"] if r["id"] == only_row_id]
+                if only_row_id is not None
+                else a.data["rows"]
+            )
+            for r in target_rows:
+                rid = r["id"]
+                if rid not in a.variants:
+                    a.variants[rid] = BoundKernel(
+                        a.function,
+                        hints=r["native"],
+                        arch=arch,
+                        source_hash=a.source_hash,
                     )
-                dispatcher = a.variants[id]
+                dispatcher = a.variants[rid]
                 try:
                     record = dispatcher.prepare_native(self.args(r, self.values))
                 except Exception as exc:
-                    self.failures[id] = str(exc)
+                    failures[rid] = str(exc)
                     continue
-                self.compilation.append(dict(row=id, **record))
-                self.candidates[id] = (r, dispatcher)
-            if not self.candidates:
-                raise RuntimeError(f"cuTile native compilation failed: {self.failures}")
+                compilation.append(dict(row=rid, **record))
+                candidates[rid] = (r, dispatcher)
+            if not candidates:
+                if only_row_id is not None:
+                    return self.compile(only_row_id=None)
+                raise RuntimeError(f"cuTile native compilation failed: {failures}")
+            self.candidates = candidates
+            self.compilation = compilation
+            self.failures = failures
+            self.pre_dispatcher = pre_dispatcher
+            self._compiled_mode = only_row_id
             self.compiles_before_launch = sum(
                 d.compiles for _, d in self.candidates.values() if d is not None
             ) + (self.pre_dispatcher.compiles if self.pre_dispatcher is not None else 0)
-            a.compiled[ckey] = (
-                dict(self.candidates),
-                list(self.compilation),
-                dict(self.failures),
-                self.pre_dispatcher,
+            a.compiled[req_key] = (
+                dict(candidates),
+                list(compilation),
+                dict(failures),
+                pre_dispatcher,
+                only_row_id,
             )
 
     def _launch_once(self, stream, row, kernel, values, workspace=None):
@@ -238,10 +304,25 @@ class Call(PreparedLaunch):
             if ws is not None:
                 ws.record_stream(stream)
 
+    def _autotune_payload(self):
+        return {
+            "schema": 1,
+            "exit": "cutile",
+            "artifact_sha256": self.artifact.sha256(),
+            "device_arch": self.artifact.device_arch(self.device),
+            "layout_guard": [
+                list(self.shape),
+                [
+                    [str(v.dtype), list(v.shape), list(v.stride()), (v.data_ptr() & 15) == 0]
+                    for v in self.values
+                    if isinstance(v, torch.Tensor)
+                ],
+            ],
+        }
+
     def enqueue(self):
         a = self.artifact
         with torch.cuda.device(self.device):
-            self.compile()
             if not all(self.grid(a.data["rows"][0])):
                 return
             stream = torch.cuda.current_stream(self.device)
@@ -251,56 +332,87 @@ class Call(PreparedLaunch):
                     for v in self.values
                     if isinstance(v, torch.Tensor)
                 )
-                key = (self.device, self.shape, layout, tuple(self.candidates))
-                with a.lock:
-                    winner = a.winners.get(key)
-                    if winner is None:
-                        if torch.cuda.is_current_stream_capturing():
-                            raise RuntimeError("warm up cuTile before capture")
-                        if len(self.candidates) == 1:
-                            winner = next(iter(self.candidates))
-                        else:
-                            from runtime.kir.binding.trials import (
-                                TrialBindings,
-                                cuda_trials,
-                            )
-                            from statistics import median
-
-                            trials = TrialBindings(self.values, a.data["abi"])
-                            if trials.restores or self.pre_stage is not None:
-                                for i, (row, kernel) in self.candidates.items():
-                                    self.timings[i] = cuda_trials(
-                                        trials,
-                                        stream,
-                                        lambda: self._launch_once(
-                                            stream, row, kernel, trials.values
-                                        ),
-                                    )
-                                winner = min(
-                                    self.candidates,
-                                    key=lambda i: median(self.timings[i]),
-                                )
-                            else:
-                                result = exhaustive_search(
-                                    tuple(self.candidates),
-                                    stream,
-                                    lambda i: self.grid(self.candidates[i][0]),
-                                    lambda i: self.candidates[i][1],
-                                    lambda i: self.args(
-                                        self.candidates[i][0], trials.values
-                                    ),
-                                    quiet=True,
-                                )
-                                self.failures.update(
-                                    (i, msg) for i, _, msg in result.failures
-                                )
-                                winner = result.best.config
-                                self.timings = {
-                                    m.config: [m.mean_us] for m in result.successes
-                                }
-                        a.winners[key] = winner, self.timings
-                    winner, self.timings = a.winners[key]
+                row_ids = tuple(r["id"] for r in a.data["rows"])
+                key = (self.device, self.shape, layout, row_ids)
+                if len(row_ids) == 1:
+                    self.compile(only_row_id=row_ids[0])
+                    winner = row_ids[0]
                     self.selected = self.candidates[winner]
+                else:
+                    with a.lock:
+                        mem_hit = a.winners.get(key)
+                    if mem_hit is not None:
+                        winner, self.timings = mem_hit
+                        self.compile(only_row_id=winner)
+                        self.selected = self.candidates[winner]
+                    else:
+                        payload = self._autotune_payload()
+                        disk_hit = get_autotune(payload)
+                        if disk_hit is not None:
+                            winner, self.timings = disk_hit
+                            self.compile(only_row_id=winner)
+                            if winner in self.candidates:
+                                with a.lock:
+                                    a.winners[key] = (winner, self.timings)
+                                self.selected = self.candidates[winner]
+                        if self.selected is None:
+                            if torch.cuda.is_current_stream_capturing():
+                                raise RuntimeError(
+                                    "Cannot autotune an IntentDSL cuTile kernel during CUDA Graph capture; "
+                                    "call warmup() before capture"
+                                )
+                            self.compile(only_row_id=None)
+                            with a.lock:
+                                winner_rec = a.winners.get(key)
+                                if winner_rec is None:
+                                    if len(self.candidates) == 1:
+                                        winner = next(iter(self.candidates))
+                                    else:
+                                        from runtime.kir.binding.trials import (
+                                            TrialBindings,
+                                            cuda_trials,
+                                        )
+                                        from statistics import median
+
+                                        trials = TrialBindings(self.values, a.data["abi"])
+                                        if trials.restores or self.pre_stage is not None:
+                                            for i, (row, kernel) in self.candidates.items():
+                                                self.timings[i] = cuda_trials(
+                                                    trials,
+                                                    stream,
+                                                    lambda: self._launch_once(
+                                                        stream, row, kernel, trials.values
+                                                    ),
+                                                )
+                                            winner = min(
+                                                self.candidates,
+                                                key=lambda i: median(self.timings[i]),
+                                            )
+                                        else:
+                                            result = exhaustive_search(
+                                                tuple(self.candidates),
+                                                stream,
+                                                lambda i: self.grid(self.candidates[i][0]),
+                                                lambda i: self.candidates[i][1],
+                                                lambda i: self.args(
+                                                    self.candidates[i][0], trials.values
+                                                ),
+                                                quiet=True,
+                                            )
+                                            self.failures.update(
+                                                (i, msg) for i, _, msg in result.failures
+                                            )
+                                            winner = result.best.config
+                                            self.timings = {
+                                                m.config: [m.mean_us]
+                                                for m in result.successes
+                                            }
+                                    a.winners[key] = (winner, self.timings)
+                                    put_autotune(payload, winner, self.timings)
+                                winner, self.timings = a.winners[key]
+                                self.selected = self.candidates[winner]
+            else:
+                self.compile(only_row_id=self.selected[0]["id"])
             r, k = self.selected
             self._launch_once(stream, r, k, self.values)
             for v in self.values:
@@ -311,10 +423,11 @@ class Call(PreparedLaunch):
 
     def bind_row(self, row_id):
         from copy import copy
-        self.compile()
+
+        self.compile(only_row_id=row_id)
         row = copy(self)
         row._forced = True
-        row.selected=self.candidates[row_id]
+        row.selected = self.candidates[row_id]
         return row
 
     def tuning_report(self):
@@ -331,6 +444,7 @@ class Call(PreparedLaunch):
         return self.outputs[0] if len(self.outputs) == 1 else tuple(self.outputs)
 
     def compilation_report(self):
+        self.compile(only_row_id=None)
         return dict(
             candidate_count=len(self.artifact.data["rows"]),
             rows=self.compilation,

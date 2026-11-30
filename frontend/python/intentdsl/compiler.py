@@ -83,6 +83,7 @@ class Kernel:
         )
         self.binding = compiler.runtime("kir", "binding.views").Signature(self.args)
         self.domain = compiler.runtime("kir", "binding.domain")
+        self.disk_cache = compiler.runtime("kir", "cache.disk")
         self.torch_views = compiler.runtime("kir", "binding.torch_views")
         self.numpy_views = compiler.runtime("kir", "binding.numpy_views")
         self.target = compiler.runtime(backend, "binding.target").Target()
@@ -91,6 +92,8 @@ class Kernel:
         self.build_id = BUILD_ID
         self.artifacts = {}
         self._fast_table = {}
+        self.mlir_compiles = 0
+        self.disk_cache_hits = 0
         self.lock = RLock()
 
     def compilation_target(self, *inputs, outputs=None):
@@ -121,27 +124,67 @@ class Kernel:
                 None,
             )
             if artifact is None:
+                if getattr(device, "type", None) == "cuda":
+                    import torch
+
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            "Cannot compile an IntentDSL kernel during CUDA Graph capture; "
+                            "call prepare() or warmup() before capture"
+                        )
                 if self.root is None:
                     self.root = self.compiler.root_ir(self.source)
-                with self._target_compiler(key, facts) as target:
-                    receipt = None
-                    if artifact_file is None:
-                        emitted, receipt = target.compile_runtime(self.root, exit=self.backend)
-                    else:
-                        from compilerinfra.measured import unpack
+                tc_fn = getattr(self.target, "toolchain_provenance", None)
+                toolchain = tc_fn() if callable(tc_fn) else {}
+                target_opts = self.target.options(key)
+                emitted = None
+                receipt = None
+                mgr = None
+                if artifact_file is None:
+                    dkey = self.disk_cache.cache_key(
+                        {
+                            "schema": 1,
+                            "exit": self.backend,
+                            "build_id": self.build_id,
+                            "configuration": getattr(self.compiler, "configuration", None) or {},
+                            "ir": self.root,
+                            "numerical_permissions": self.math_options,
+                            "toolchain": toolchain,
+                            "target_arch": target_opts,
+                            "layout_guard": {"abi": self.args, "arguments": facts},
+                        }
+                    )
+                    mgr = self.disk_cache.FileCacheManager(dkey, namespace="artifacts")
+                    emitted_path = mgr.get_file("emitted.json")
+                    if emitted_path is not None:
+                        emitted = Path(emitted_path).read_bytes()
+                        receipt = mgr.get_json("receipt.json")
+                        self.disk_cache_hits += 1
 
-                        receipt, emitted = unpack(Path(artifact_file).read_bytes())
-                        if receipt["exit"] != self.backend:
-                            raise ValueError("measured program exit differs from selected backend")
-                    data = json.loads(emitted)
+                if emitted is None:
+                    with self._target_compiler(key, facts) as target:
+                        if artifact_file is None:
+                            emitted, receipt = target.compile_runtime(self.root, exit=self.backend)
+                            self.mlir_compiles += 1
+                        else:
+                            from compilerinfra.measured import unpack
+
+                            receipt, emitted = unpack(Path(artifact_file).read_bytes())
+                            if receipt["exit"] != self.backend:
+                                raise ValueError("measured program exit differs from selected backend")
+                    if isinstance(receipt, dict):
+                        receipt = dict(receipt)
+                        receipt["build_id"] = self.build_id
+                        if toolchain:
+                            receipt["downstream_toolchains"] = toolchain
+                    if mgr is not None:
+                        mgr.put(emitted, "emitted.json")
+                        if isinstance(receipt, dict):
+                            mgr.put_json(receipt, "receipt.json")
+
+                data = json.loads(emitted)
                 if data["domain"].get("public_abi", data["abi"]) != self.args:
                     raise ValueError("compiled ABI differs from author signature")
-                if isinstance(receipt, dict):
-                    receipt = dict(receipt)
-                    receipt["build_id"] = self.build_id
-                    tc_fn = getattr(self.target, "toolchain_provenance", None)
-                    if callable(tc_fn):
-                        receipt["downstream_toolchains"] = tc_fn()
                 artifact = self.target.materialize(data)
                 artifact.emitted = emitted
                 artifact.receipt = receipt
@@ -270,6 +313,36 @@ class Kernel:
                     single_result=len(self._result_indices) == 1,
                 )
         return res
+
+    def warmup(self, *inputs, outputs=None):
+        """Compile, select winning row, and warm device module caches without mutating caller data."""
+        if len(inputs) != len(self._non_out_indices):
+            raise TypeError("input count differs from signature")
+        safe_inputs = list(inputs)
+        for pos, slot_idx in enumerate(self._non_out_indices):
+            if self.args[slot_idx]["direction"] == "InOut":
+                v = safe_inputs[pos]
+                safe_inputs[pos] = v.clone() if hasattr(v, "clone") else v.copy()
+        safe_outputs = None
+        if outputs is not None:
+            out_seq = outputs if isinstance(outputs, (tuple, list)) else (outputs,)
+            cloned_outs = tuple(
+                v.clone() if hasattr(v, "clone") else v.copy() for v in out_seq
+            )
+            safe_outputs = (
+                cloned_outs[0]
+                if not isinstance(outputs, (tuple, list)) and len(cloned_outs) == 1
+                else cloned_outs
+            )
+        self._dispatch(tuple(safe_inputs), explicit_outputs=safe_outputs)
+        call = self.prepare(*safe_inputs, outputs=safe_outputs)
+        call.execute()
+        dev_type = getattr(call.device, "type", None)
+        if dev_type in ("cuda", "mlu"):
+            import torch
+
+            getattr(torch, dev_type).current_stream(call.device).synchronize()
+        return call
 
     def run(self, *inputs):
         if len(inputs) != len(self._non_out_indices):
