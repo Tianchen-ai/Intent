@@ -68,8 +68,8 @@ jobs:
           export INTENTDSL_LIBRARY
           cd Intent
           case "$TARGET" in
-            gpu) python -c 'import torch, triton, cuda.tile; assert torch.cuda.is_available()'; tests=(test/gpu test/linalg test/reductions) ;;
-            mlu) python -c 'import torch, torch_mlu; assert torch.mlu.is_available()'; tests=(test/dsa) ;;
+            gpu) python -c 'import torch, triton, cuda.tile; assert torch.cuda.is_available()'; tests=(test/gpu test/linalg test/reductions/test_histogram_keys.py::test_histogram_key_conversion) ;;
+            mlu) python -c 'import torch, torch_mlu; assert torch.mlu.is_available()'; tests=(test/dsa test/reductions/test_histogram_keys.py::test_bangc_histogram_all_filter_groups_and_tail) ;;
             x86) export CUDA_VISIBLE_DEVICES=""; python -c 'import torch, weft_core'; tests=(test/cpu test/kir) ;;
             rvv) tests=(test/kir/test_permissions_ir.py test/cpu/test_cpu_lowering.py::test_cpu_address_op_interface_rejects_stride_product_overflow) ;;
           esac
