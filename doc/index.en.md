@@ -8,8 +8,19 @@ IntentDSL is a Python kernel language (`import intentdsl as I`) and MLIR compile
 
 *Original paper overview ([PDF](images/paper-fig1-overview.pdf)). Target labels reflect the paper prototype; current V2 native exits are Triton, cuTile, Mojo, Weft, and BANG C.*
 
+## Quick Install
+
+On **Linux x86_64** (`glibc >= 2.28`, **Python ≥ 3.10**), install the prebuilt `manylinux_2_28_x86_64` wheel directly from PyPI (no LLVM/MLIR SDK required; MLU370 uses the same wheel, and SG2044 `riscv64` uses native `manylinux_2_38_riscv64` `weft-core` wheels—see [Installation](install.md)):
+
+```sh
+python -m pip install "intentdsl[cuda,cpu]"
+intentdsl setup --backend triton
+intentdsl doctor
+```
+
 ## Start Here
 
+- **[Installation](install.md)**: Prebuilt PyPI installation across GPU (`triton`, `cutile`), x86 CPU (`weft`), MLU370 (`bangc`), and SG2044 (`riscv64`), plus smoke verification.
 - **[First Route](first-route.md)**: Clone the three repositories side by side, run `setup`/`doctor`, execute your first GPU kernel, and verify complete calls with `Intent-Bench`.
 - **[Handbook (Manual)](manual.md)**: Backend setup, author language & numerical contracts, `I.jit` / `@I.program` runtime integration, component inspection, and the nine reference formulas (identical to the offline `intentdsl manual --lang en` CLI).
 - **[Product Architecture](architecture.md)**: Compilation tree (`KIR` → `Block` / `CPU` / `DSA`), verified IR boundaries, exit contracts, and runtime lifecycle (with [KIR Numerical Contracts](design/kir.md) and [CPU Attention](design/cpu-attention.md)).

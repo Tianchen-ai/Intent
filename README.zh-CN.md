@@ -4,7 +4,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-[在线文档站](https://tianchen-ai.github.io/Intent/) · [第一次测量](https://tianchen-ai.github.io/Intent/first-route/) · [工具书](https://tianchen-ai.github.io/Intent/manual/) · [产品架构](https://tianchen-ai.github.io/Intent/architecture/) · [性能计分板](https://tianchen-ai.github.io/Intent/scoreboard/) · [V1 归档](https://tianchen-ai.github.io/Intent/v1/)
+[在线文档站](https://tianchen-ai.github.io/Intent/) · [安装指南](https://tianchen-ai.github.io/Intent/install/) · [第一次测量](https://tianchen-ai.github.io/Intent/first-route/) · [工具书](https://tianchen-ai.github.io/Intent/manual/) · [产品架构](https://tianchen-ai.github.io/Intent/architecture/) · [性能计分板](https://tianchen-ai.github.io/Intent/scoreboard/) · [V1 归档](https://tianchen-ai.github.io/Intent/v1/)
 
 IntentDSL 是基于 [CompilerInfra](https://github.com/Tianchen-ai/compilerinfra) 构建的面向 GPU、CPU 和加速器的 Python kernel 语言与 MLIR 编译器。作者通过 `@I.kernel` 和 `@I.program` 描述张量计算、逻辑域、访问、状态与显式多 kernel 编排；编译器通过 passes 构造物理程序，发射到 **Triton**、**cuTile**、**Mojo**、**Weft** 和 **BANG C** 五个原生出口。
 
@@ -20,7 +20,7 @@ IntentDSL 是东山社区[天辰 AI 软件栈](https://gitee.com/dongshan-commun
 
 ## 快速开始与展示示例
 
-在 **Linux**（**Python ≥3.10**）上可直接从 PyPI 安装预编译 **`manylinux_2_28_x86_64`** wheel，单包内置五个出口的编译端与静态链接 MLIR 的 `libintentdsl.so`，运行环境无需安装 LLVM/MLIR SDK（`[cuda]` 拉取 `torch` 与 `triton`，`[cutile]` 拉取 `cuda-tile`，`[cpu]` 拉取 `weft-core` 与 `triton-weft`；MLU 共用同一 wheel 并配合宿主机 Neuware / `torch_mlu`，Mojo 由 `intentdsl doctor` 探测）。源码构建步骤（需 **LLVM/MLIR 20.1.8**、CMake ≥3.22、Ninja）见[从源码到第一次测量](https://tianchen-ai.github.io/Intent/first-route/)与[在线工具书](https://tianchen-ai.github.io/Intent/manual/)。
+在 **Linux**（**Python ≥3.10**）上可直接从 PyPI 安装预编译 **`manylinux_2_28_x86_64`** wheel，单包内置五个出口的编译端与静态链接 MLIR 的 `libintentdsl.so`，运行环境无需安装 LLVM/MLIR SDK（`[cuda]` 拉取 `torch` 与 `triton`，`[cutile]` 拉取 `cuda-tile`，`[cpu]` 拉取 `weft-core` 与 `triton-weft`；MLU 共用同一 wheel 并配合宿主机 Neuware / `torch_mlu`，SG2044 `riscv64` 升级 `pip>=24.2` 后通过 `pip install triton-weft` 安装原生 `manylinux_2_38_riscv64` `weft-core`，Mojo 由 `intentdsl doctor` 探测）。详见[安装指南](https://tianchen-ai.github.io/Intent/install/)、[从源码到第一次测量](https://tianchen-ai.github.io/Intent/first-route/)（源码构建需 **LLVM/MLIR 20.1.8**、CMake ≥3.22、Ninja）与[在线工具书](https://tianchen-ai.github.io/Intent/manual/)。
 
 ```sh
 python -m pip install "intentdsl[cuda,cpu]"

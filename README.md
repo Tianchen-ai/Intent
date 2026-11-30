@@ -4,7 +4,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-[Documentation Site](https://tianchen-ai.github.io/Intent/en/) · [First Route](https://tianchen-ai.github.io/Intent/en/first-route/) · [Handbook](https://tianchen-ai.github.io/Intent/en/manual/) · [Architecture](https://tianchen-ai.github.io/Intent/en/architecture/) · [Scoreboard](https://tianchen-ai.github.io/Intent/en/scoreboard/) · [V1 Archive](https://tianchen-ai.github.io/Intent/en/v1/)
+[Documentation Site](https://tianchen-ai.github.io/Intent/en/) · [Installation](https://tianchen-ai.github.io/Intent/en/install/) · [First Route](https://tianchen-ai.github.io/Intent/en/first-route/) · [Handbook](https://tianchen-ai.github.io/Intent/en/manual/) · [Architecture](https://tianchen-ai.github.io/Intent/en/architecture/) · [Scoreboard](https://tianchen-ai.github.io/Intent/en/scoreboard/) · [V1 Archive](https://tianchen-ai.github.io/Intent/en/v1/)
 
 IntentDSL is a Python kernel language and an MLIR compiler built on [CompilerInfra](https://github.com/Tianchen-ai/compilerinfra) for GPU, CPU, and accelerator programs. Authors describe tensor computations, logical domains, accesses, state, and explicit multi-kernel composition with `@I.kernel` and `@I.program`. Compiler passes form the physical program and lower it through five native exits: **Triton**, **cuTile**, **Mojo**, **Weft**, and **BANG C**.
 
@@ -20,7 +20,7 @@ IntentDSL is a component of the Dongshan Community's [TianChen AI Software Stack
 
 ## Quick Start & Showcase Examples
 
-Install the prebuilt **`manylinux_2_28_x86_64`** wheel directly from PyPI on **Linux** (**Python ≥3.10**, no LLVM/MLIR SDK required; `[cuda]` pulls `torch` and `triton`, `[cutile]` pulls `cuda-tile`, `[cpu]` pulls `weft-core` and `triton-weft`; MLU uses the same wheel with host Neuware/`torch_mlu`, and Mojo is probed by `intentdsl doctor`). For source builds (**LLVM/MLIR 20.1.8**, CMake ≥3.22, Ninja), see [First Route](https://tianchen-ai.github.io/Intent/en/first-route/) and [Handbook](https://tianchen-ai.github.io/Intent/en/manual/).
+Install the prebuilt **`manylinux_2_28_x86_64`** wheel directly from PyPI on **Linux** (**Python ≥3.10**, no LLVM/MLIR SDK required; `[cuda]` pulls `torch` and `triton`, `[cutile]` pulls `cuda-tile`, `[cpu]` pulls `weft-core` and `triton-weft`; MLU uses the same wheel with host Neuware/`torch_mlu`, SG2044 `riscv64` installs `manylinux_2_38_riscv64` `weft-core` via `pip>=24.2` + `pip install triton-weft`, and Mojo is probed by `intentdsl doctor`). See [Installation](https://tianchen-ai.github.io/Intent/en/install/), [First Route](https://tianchen-ai.github.io/Intent/en/first-route/) (source builds with **LLVM/MLIR 20.1.8**, CMake ≥3.22, Ninja), and [Handbook](https://tianchen-ai.github.io/Intent/en/manual/).
 
 ```sh
 python -m pip install "intentdsl[cuda,cpu]"
