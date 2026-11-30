@@ -1,5 +1,6 @@
 #include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
 #include "OwnerTiles.h"
+#include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 namespace intentdsl::block {
 void expandOwnerProgram(func::FuncOp fn, StringRef unit, OwnerAccess access) {
   fn.getContext()
@@ -7,8 +8,12 @@ void expandOwnerProgram(func::FuncOp fn, StringRef unit, OwnerAccess access) {
   auto &root = fn.front().front();
   if (intentdsl::kir::orderedOwners(fn) &&
       !root.hasAttr("block.column_prefixes")) {
-    OwnerTiles tiles(fn, root, unit, access);
-    (void)tiles.build();
+    if (root.hasAttr("block.column_fold"))
+      expandColumnFold(fn, root, unit);
+    else {
+      OwnerTiles tiles(fn, root, unit, access);
+      (void)tiles.build();
+    }
     root.erase();
   }
 }

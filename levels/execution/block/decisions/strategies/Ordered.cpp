@@ -1,13 +1,24 @@
-#include "intentdsl/levels/execution/block/ir/PanelBounds.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
+#include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
+#include "intentdsl/levels/execution/block/ir/PanelBounds.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
 #include "mlir/IR/PatternMatch.h"
 using namespace mlir;
 using namespace compilerinfra;
 namespace intentdsl::block {
+static bool validColumnChoice(Operation *o, const TargetProfile &p,
+                              DictionaryAttr d) {
+  if (!d || d.getAs<StringAttr>("memory") != "split-column")
+    return false;
+  auto h = d.getAs<IntegerAttr>("height"), w = d.getAs<IntegerAttr>("width");
+  auto plan = columnFold(*o, *p.services.get<CallFacts>());
+  return h && w && plan &&
+         fitsColumnFold(*plan, *p.services.get<OwnerMachine>(), w.getInt(),
+                        h.getInt());
+}
 static bool isLargeScalarOwnerSpace(Operation *space, const TargetProfile &p,
                                     int64_t owners) {
   auto caps = p.services.get<OwnerMachine>();
@@ -173,18 +184,21 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
           "column tile requires a supported private square matrix");
   }
   if (phase == "formed")
-    return success(!tile && !choice && !space.hasAttr("block.fold_split"));
+    return success(!tile && !choice && !space.hasAttr("block.fold_split") &&
+                   !space.hasAttr("block.column_fold"));
   int64_t maxDirectWidth =
       isLargeScalarOwnerSpace(&space, p, owners) ? 512 : 128;
   if (phase == "decided")
     return success(
         !tile && choice && !space.hasAttr("block.fold_split") &&
+        !space.hasAttr("block.column_fold") &&
         legalWidth(choice.getAs<IntegerAttr>("width"), owners,
                    choice.getAs<StringAttr>("memory") == "direct"
                        ? maxDirectWidth
                        : 128) &&
         choice.getAs<StringAttr>("memory") &&
         (choice.getAs<StringAttr>("memory") == "direct" ||
+         validColumnChoice(&space, p, choice) ||
          (choice.getAs<StringAttr>("memory") == "scatter-fold" &&
           choice.getAs<IntegerAttr>("split") &&
           canSplitAssociativeScatter(
@@ -219,6 +233,15 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
       space.getAttr("block.owners") !=
           Builder(fn.getContext()).getI64IntegerAttr(owners))
     return space.emitError("unrealized or invalid owner tile");
+  if (auto geometry =
+          space.getAttrOfType<DenseI64ArrayAttr>("block.column_fold")) {
+    auto plan = columnFold(space, *facts);
+    if (!plan || geometry.size() != 4 || geometry[0] != plan->rows ||
+        geometry[1] != owners || geometry[3] != tile.getInt() ||
+        !fitsColumnFold(*plan, *p.services.get<OwnerMachine>(), geometry[3],
+                        geometry[2]))
+      return space.emitError("invalid split column fold");
+  }
   for (auto arg : fn.getArguments())
     if (isa<MemRefType>(arg.getType())) {
       auto *layout = facts->arguments[arg.getArgNumber()].getAsObject();
@@ -260,7 +283,7 @@ llvm::Error emitOwnerArtifact(func::FuncOp fn, StringRef src,
                                       {"rows", tile},
                                       {"width", 1},
                                       {"native", llvm::json::Object(cfg)}});
-  out << llvm::json::Value(llvm::json::Object{
+  llvm::json::Object pkg{
       {"source", src.str()},
       {"entry", "kernel"},
       {"version", version},
@@ -270,7 +293,14 @@ llvm::Error emitOwnerArtifact(func::FuncOp fn, StringRef src,
       {"grid",
        llvm::json::Array{int64_t(llvm::divideCeil(count, tile)), foldSplit, 1}},
       {"direct_views", true},
-      {"rows", std::move(rows)}});
+      {"rows", std::move(rows)}};
+  if (auto pre = fn->getAttrOfType<StringAttr>("block.pre_stage")) {
+    auto value = llvm::json::parse(pre.str());
+    if (!value)
+      return value.takeError();
+    pkg["pre_stage"] = std::move(*value);
+  }
+  out << llvm::json::Value(std::move(pkg));
   return llvm::Error::success();
 }
 llvm::Error emitOwnerArtifact(func::FuncOp fn, StringRef src,
@@ -298,6 +328,8 @@ void registerOrdered(Unit &u) {
                 const TargetProfile &p) -> llvm::Error {
     auto count = block::ownerCount(o, *p.services.get<CallFacts>());
     auto d = dyn_cast<DictionaryAttr>(a);
+    if (block::validColumnChoice(o, p, d))
+      return llvm::Error::success();
     if (d && d.getAs<StringAttr>("memory") == "matrix-fold") {
       auto w = d.getAs<IntegerAttr>("width"), s = d.getAs<IntegerAttr>("span"),
            ax = d.getAs<IntegerAttr>("axis");
@@ -345,12 +377,23 @@ void registerOrdered(Unit &u) {
       return llvm::createStringError("invalid owner geometry or storage");
     return llvm::Error::success();
   };
-  f.verifyCandidate = [](Operation *, const StructuralCandidate &c,
-                         const TargetProfile &) -> llvm::Error {
+  f.verifyCandidate = [](Operation *op, const StructuralCandidate &c,
+                         const TargetProfile &profile) -> llvm::Error {
     auto d = dyn_cast<DictionaryAttr>(c.value);
     auto w = d ? d.getAs<IntegerAttr>("width") : IntegerAttr();
     if (!d || !d.getAs<StringAttr>("memory"))
       return llvm::createStringError("missing owner memory mode");
+    if (d.getAs<StringAttr>("memory") == "split-column") {
+      auto h = d.getAs<IntegerAttr>("height");
+      if (block::validColumnChoice(op, profile, d) &&
+          c.topology == "split-column-fold" &&
+          c.id == "partial-" + std::to_string(h.getInt()) + "x" +
+                      std::to_string(w.getInt()) &&
+          c.preconditions ==
+              std::vector<std::string>{"disjoint-owners", "reassociable-fold"})
+        return llvm::Error::success();
+      return llvm::createStringError("invalid split column candidate");
+    }
     if (d.getAs<StringAttr>("memory") == "matrix-fold") {
       auto span = d.getAs<IntegerAttr>("span");
       if (w && span && c.topology == "fold-matrix-issue" &&
@@ -411,6 +454,22 @@ void registerOrdered(Unit &u) {
     std::vector<StructuralCandidate> cs;
     bool eligible = block::canForwardOwners(o, p);
     auto b = Builder(o->getContext());
+    if (auto plan = block::columnFold(*o, *p.services.get<CallFacts>())) {
+      auto &machine = *p.services.get<block::OwnerMachine>();
+      for (int64_t h : {32, 64, 128, 256, 512})
+        for (int64_t w : {16, 32, 64, 128})
+          if (block::fitsColumnFold(*plan, machine, w, h)) {
+            auto d = b.getDictionaryAttr(
+                {b.getNamedAttr("width", b.getI64IntegerAttr(w)),
+                 b.getNamedAttr("height", b.getI64IntegerAttr(h)),
+                 b.getNamedAttr("memory", b.getStringAttr("split-column"))});
+            cs.push_back(
+                {"partial-" + std::to_string(h) + "x" + std::to_string(w),
+                 "split-column-fold",
+                 d,
+                 {"disjoint-owners", "reassociable-fold"}});
+          }
+    }
     if (block::columnPrefixes(o, p)) {
       auto d = b.getDictionaryAttr(
           {b.getNamedAttr("width", b.getI64IntegerAttr(1)),
@@ -493,6 +552,14 @@ void registerOrdered(Unit &u) {
     o->removeAttr("block.owner_choice");
     o->setAttr("block.owner_tile", d.getAs<IntegerAttr>("width"));
     o->setAttr("block.owners", b.getI64IntegerAttr(block::ownerCount(o, *f)));
+    if (d.getAs<StringAttr>("memory") == "split-column") {
+      auto plan = block::columnFold(*o, *f);
+      o->setAttr(
+          "block.column_fold",
+          b.getDenseI64ArrayAttr({plan->rows, plan->columns,
+                                  d.getAs<IntegerAttr>("height").getInt(),
+                                  d.getAs<IntegerAttr>("width").getInt()}));
+    }
     if (d.getAs<StringAttr>("memory") == "scatter-fold")
       o->setAttr("block.fold_split", d.get("split"));
     if (d.getAs<StringAttr>("memory") == "matrix-fold")

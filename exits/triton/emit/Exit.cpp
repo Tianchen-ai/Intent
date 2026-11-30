@@ -567,17 +567,10 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
       return failure();
   bool isSplitModule = fns.size() == 2;
   auto fn = fns.back();
-  if (isSplitModule) {
-    auto dqFn = fns.front();
-    if (dqFn->getAttrOfType<StringAttr>("block.entry") != "dequant_rhs" ||
-        dqFn.front().front().getName().getStringRef() !=
-            "triton_src.tile_program" ||
-        dqFn.front().front().getAttrOfType<StringAttr>("calling_convention") !=
-            "split_dequant" ||
-        !fn->hasAttr("block.split_dequant"))
-      return dqFn.emitError("invalid split dequantization module structure"),
-             failure();
-  }
+  if (isSplitModule &&
+      failed(intentdsl::block::verifyCompanionStage(
+          fns.front(), fn, "block.entry", "triton_src.tile_program")))
+    return failure();
   if (phase != "callable") {
     if (!llvm::hasSingleElement(m.getBody()->getOperations()))
       return failure();
