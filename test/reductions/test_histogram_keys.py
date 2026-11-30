@@ -49,5 +49,8 @@ def test_bangc_histogram_all_filter_groups_and_tail(dtype):
     host = torch.tensor(values, dtype=getattr(torch, dtype)).repeat(n // len(values) + 1)[:n]
     keys = host.long()
     expected = torch.bincount(keys[(keys >= 0) & (keys < 256)], minlength=256)
-    actual = intentdsl.jit(program, backend="bangc").run(host.to("mlu"), *extra).cpu()
+    # torch_mlu 1.13 narrows LongTensor in its CPU-to-MLU copy. Transfer the
+    # input bytes so the native i64 kernel sees the out-of-range high words.
+    samples = host.view(torch.uint8).to("mlu").view(host.dtype)
+    actual = intentdsl.jit(program, backend="bangc").run(samples, *extra).cpu()
     torch.testing.assert_close(actual, expected.to(actual.dtype), rtol=0, atol=0)
