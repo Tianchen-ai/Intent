@@ -4,6 +4,7 @@ from statistics import median
 import torch
 from runtime.block.binding.grid import accepts, grid
 from runtime.bangc.cache.native import Native
+from runtime.kir.binding import byte_views
 
 
 class Artifact:
@@ -35,7 +36,7 @@ class Call(PreparedLaunch):
         self.arguments = self._args(self.values)
         self.grid_sizes = {r["id"]:grid(artifact.data["grid"],shape,r)[0] for r in artifact.data["rows"]}
         self._has_work = any(self.grid_sizes.values())
-        self._tensors = tuple(v for v in self.values if isinstance(v, torch.Tensor))
+        self._tensors = tuple(v for v in self.values if isinstance(v, torch.Tensor) or byte_views.accepts(v))
         self._dev_idx = torch.device(self.device).index if isinstance(self.device, (str, torch.device)) else None
         self._fast_fn = None
         self._fast_prefix = None
@@ -87,7 +88,7 @@ class Call(PreparedLaunch):
     def _args(self, values):
         args = []
         for v in values:
-            if isinstance(v, torch.Tensor):
+            if isinstance(v, torch.Tensor) or byte_views.accepts(v):
                 args.extend((v.data_ptr(), *v.shape, *v.stride()))
             else:
                 args.append(v)
