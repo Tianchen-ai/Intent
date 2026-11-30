@@ -15,6 +15,7 @@ def _member(call):
 
 def compose_siblings(calls, labels):
     result, names = [], []
+    host_compiler = None
     i = 0
     while i < len(calls):
         first = _member(calls[i])
@@ -26,8 +27,11 @@ def compose_siblings(calls, labels):
             i += 1
         else:
             result.append(fused)
+            host_compiler = fused.provider[1]
             names.append(" + ".join(labels[i:i+2]))
             i += 2
+    if host_compiler:
+        result = [c.with_host_team(host_compiler) if hasattr(c,"with_host_team") else c for c in result]
     return result, names
 
 

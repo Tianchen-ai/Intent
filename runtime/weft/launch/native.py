@@ -41,6 +41,16 @@ class WeftBinding(NativeBinding):
 
 
 class WeftHostVariants(HostVariants):
+    def with_host_team(self, compiler):
+        """Share the sequence's OpenMP team, retaining the native Weft task ABI."""
+        from copy import copy
+        artifact = Artifact(self.artifact.data, self.artifact.info, self.artifact.workers)
+        artifact.receipt = self.artifact.receipt
+        artifact.host_compiler = compiler
+        call = copy(self)
+        call.artifact = artifact
+        return call
+
     def bind_rows(self, fn, bound):
         last_error = self.artifact.last_error_fn()
         return [
@@ -57,11 +67,7 @@ class WeftHostVariants(HostVariants):
 
 
 class Artifact:
-    def composition_toolchain(self):
-        from triton.backends.weft.toolchain import Toolchain
-        tool = Toolchain.resolve({}, self.info)
-        return tool.cc, (*tool.cflags, *tool.ldflags), tool.runtime_files
-
+    host_compiler = None
     status_type = ct.c_int32
     def __init__(self, data, info, workers):
         if data["version"] != 3 or not data["rows"]:
@@ -111,6 +117,8 @@ class Artifact:
                     toolchain,
                     self.data,
                 ]
+                if self.host_compiler:
+                    identity.append(("host-team", self.host_compiler, os.stat(self.host_compiler).st_mtime_ns))
                 path, hit = build_directory("weft", identity, self.build)
                 self.compilations = [
                     dict(
@@ -192,12 +200,12 @@ class Artifact:
         from triton.backends.weft.toolchain import Toolchain
 
         tool = Toolchain.resolve({}, self.info)
-        cc = tool.cc
+        cc = self.host_compiler or tool.cc
+        flags = ("-x", "c", "-march=native") if self.host_compiler else (*tool.cflags, *tool.ldflags)
         subprocess.run(
             [
                 cc,
-                *tool.cflags,
-                *tool.ldflags,
+                *flags,
                 "-std=gnu11",
                 "-O3",
                 "-fopenmp",

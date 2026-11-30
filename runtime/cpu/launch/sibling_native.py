@@ -148,27 +148,20 @@ class SiblingCall:
     def compile(self):
         if self.binding is not None: return
         path,cxx,lib=self.provider
-        tool=getattr(self.calls[0].artifact,"composition_toolchain",None)
-        cc,build_flags,runtimes=tool() if tool else (cxx,(),{})
         header=Path(__file__).resolve().parents[1]/"kernels/fold_tiles.h"
         flags=["-DFOLD_SLEEF"] if hasattr(lib,"Sleef_exp2f16_u10avx512f") else []
         def build(out):
             src=out/"plan.cpp"
             src.write_text(self.source)
             resolved=Path(path)
-            for name,file in runtimes.items():
-                dest=out/name
-                dest.parent.mkdir(exist_ok=True,parents=True)
-                shutil.copy2(file,dest)
             link=[path,"-Wl,-rpath,"+str(resolved.parent)] if resolved.is_absolute() else ["-l:"+path]
-            subprocess.run([cc,*build_flags,"-std=c++17","-shared","-fPIC","-O3","-march=native",
+            subprocess.run([cxx,"-std=c++17","-shared","-fPIC","-O3","-march=native",
                             "-ffp-contract=off","-fno-math-errno","-fopenmp","-I",str(header.parent),
                             *flags,str(src),*link,"-lstdc++","-lm","-o",str(out/"host.so")],check=True)
         # Native ISA enters the code key, including when the cache is shared
         # between unlike hosts.
         isa=subprocess.check_output([cxx,"-march=native","-Q","--help=target"],text=True)
-        identity=[self.source,header.read_text(),path,cc,isa,flags,build_flags,
-                  {k:(v,os.stat(v).st_mtime_ns) for k,v in runtimes.items()}]
+        identity=[self.source,header.read_text(),path,cxx,isa,flags]
         out,_=build_directory("cpu-siblings",identity,build)
         self.library=ct.CDLL(str(out/"host.so"))
         self.binding=NativeBinding(self.library.invoke,self.frame,(),self.validate,ct.c_int)
