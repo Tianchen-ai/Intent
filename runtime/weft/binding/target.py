@@ -1,9 +1,58 @@
 from runtime.cpu.launch.completion import submit
 from runtime.cpu.binding.profile import calibration, private_cache_bytes
+from runtime.kir.binding.provenance import dist_info, file_info, git_info, py_tree_info
+import importlib
 import os
 from functools import lru_cache
 from pathlib import Path
 from runtime.weft.launch.native import Artifact
+
+
+@lru_cache(maxsize=4)
+def _weft_provenance(weft_source_dir):
+    import triton
+    from weft_core import compiler as wc
+
+    ident = wc.identity()
+    lib_path = Path(wc.library()._name).resolve()
+    weft_entry = {
+        **dist_info("weft-core"),
+        **file_info(lib_path),
+        "version": str(ident.get("version", "")),
+        "compiler_abi": ident.get("compiler_abi"),
+        "canonical_schema": ident.get("canonical_schema"),
+        "python_support": ident.get("python_support"),
+    }
+    backend_dir = Path(triton.__file__).resolve().parent / "backends" / "weft"
+    content_sha, backend_mtime = py_tree_info(str(backend_dir))
+    weft_rel = ""
+    try:
+        weft_rel = str(getattr(importlib.import_module("triton._weft_version"), "__version__", ""))
+    except Exception:
+        pass
+    triton_entry = {
+        **dist_info("triton"),
+        "version": str(triton.__version__),
+        "weft_release": weft_rel,
+        "path": str(backend_dir),
+        "content_sha256": content_sha,
+        "mtime_ns": int(backend_mtime),
+    }
+    if weft_source_dir:
+        src_core = git_info(weft_source_dir, subpath="third_party/weft")
+        if src_core:
+            weft_entry["source_path"] = src_core["path"]
+            weft_entry["source_commit"] = src_core["revision"]
+            if src_core.get("mtime_ns"):
+                weft_entry["source_mtime_ns"] = int(src_core["mtime_ns"])
+            if "revision" in weft_entry:
+                weft_entry["source_revision"] = src_core["revision"]
+        src_py = Path(weft_source_dir).resolve() / "python" / "triton" / "backends" / "weft"
+        if src_py.is_dir():
+            src_sha, _ = py_tree_info(str(src_py))
+            triton_entry["source_path"] = str(src_py)
+            triton_entry["source_sha256"] = src_sha
+    return {"weft_core": weft_entry, "triton-weft": triton_entry}
 
 
 @lru_cache(maxsize=16)
@@ -104,6 +153,10 @@ class Target:
             l1_cache_bytes=private_cache_bytes(scope, 1),
             l2_cache_bytes=private_cache_bytes(scope),
         )
+
+    @staticmethod
+    def toolchain_provenance():
+        return _weft_provenance(os.environ.get("WEFT_SOURCE_DIR", "").strip())
 
     def materialize(self, data):
         return Artifact(data, self.info, self.workers)

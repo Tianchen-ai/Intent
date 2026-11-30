@@ -1,10 +1,33 @@
 """Compilation artifacts and bound launches have independent lifetimes."""
 
 import ast
+from functools import lru_cache
+import hashlib
 import json
+from pathlib import Path
 from threading import RLock
 from .signature import signature
 from .completion import Completion
+
+
+@lru_cache(maxsize=16)
+def _cached_lib_sha256(real_path, size, mtime_ns):
+    digest = hashlib.sha256()
+    with open(real_path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _library_identity(path):
+    resolved = Path(path).resolve(strict=True)
+    st = resolved.stat()
+    return {
+        "path": str(resolved),
+        "size": int(st.st_size),
+        "mtime_ns": int(st.st_mtime_ns),
+        "sha256": _cached_lib_sha256(str(resolved), int(st.st_size), int(st.st_mtime_ns)),
+    }
 
 
 class Kernel:
@@ -51,8 +74,6 @@ class Kernel:
                     if artifact_file is None:
                         emitted, receipt = target.compile_runtime(self.root, exit=self.backend)
                     else:
-                        import hashlib
-                        from pathlib import Path
                         from compilerinfra.measured import unpack
                         receipt, emitted = unpack(Path(artifact_file).read_bytes())
                         description = target.describe()
@@ -64,6 +85,12 @@ class Kernel:
                     data = json.loads(emitted)
                 if data["domain"].get("public_abi", data["abi"]) != self.args:
                     raise ValueError("compiled ABI differs from author signature")
+                if isinstance(receipt, dict):
+                    receipt = dict(receipt)
+                    receipt["library"] = _library_identity(self.compiler.library.path)
+                    tc_fn = getattr(self.target, "toolchain_provenance", None)
+                    if callable(tc_fn):
+                        receipt["downstream_toolchains"] = tc_fn()
                 artifact = self.target.materialize(data)
                 artifact.emitted = emitted
                 artifact.receipt = receipt

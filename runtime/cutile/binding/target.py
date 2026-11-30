@@ -1,8 +1,36 @@
 from runtime.kir.binding.completion import submit_device as submit
+from runtime.kir.binding.provenance import command_info, dist_info
+from functools import lru_cache
 from math import prod
+import os
+from pathlib import Path
+import shutil
 import torch
 from runtime.cutile.launch.call import Artifact
 from runtime.cutile.launch.histogram import compose_histogram, cub_toolkit
+
+
+@lru_cache(maxsize=4)
+def _cutile_provenance(nvcc_hint):
+    import cuda.tile as ct_mod
+
+    pkg = Path(ct_mod.__file__).resolve()
+    tile_info = {
+        "path": str(pkg),
+        "mtime_ns": int(pkg.stat().st_mtime_ns),
+        **dist_info("cuda-tile"),
+    }
+    if "version" not in tile_info and getattr(ct_mod, "__version__", None):
+        tile_info["version"] = str(ct_mod.__version__)
+    nvcc_bin = nvcc_hint or shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
+    out = {
+        "cuda.tile": tile_info,
+        "nvcc": command_info(nvcc_bin),
+    }
+    cub = cub_toolkit()
+    if cub is not None:
+        out["cub"] = {"available": True, "version": "cuda_toolkit", "path": str(cub)}
+    return out
 
 
 class Target:
@@ -47,6 +75,10 @@ class Target:
             index_bits=bits,
             allow_tma=tensor_map,
         )
+
+    @staticmethod
+    def toolchain_provenance():
+        return _cutile_provenance(os.environ.get("CUDACXX", ""))
 
     def materialize(self, data):
         return Artifact(data)

@@ -1,9 +1,11 @@
 """Local CNRT device facts for the BANG C exit."""
 
 from runtime.kir.binding.completion import submit_device as submit
+from runtime.kir.binding.provenance import command_info
 from math import prod
 import ctypes as C
 from functools import lru_cache
+import os
 import torch
 from runtime.bangc.launch.call import Artifact
 
@@ -95,6 +97,16 @@ class Target:
 
     def options(self, device):
         return dict(facts(device.index),calibration="mlu370")
+
+    @staticmethod
+    @lru_cache(maxsize=4)
+    def toolchain_provenance():
+        deps = external_dependencies()
+        cncc_bin = os.environ.get("INTENT_BANGC_CNCC") or deps.get("cncc", {}).get("path") or "cncc"
+        out = {"cncc": command_info(cncc_bin)}
+        if "cnnl" in deps:
+            out["cnnl"] = dict(deps["cnnl"])
+        return out
 
     def materialize(self, data):
         return Artifact(data)

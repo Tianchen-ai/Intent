@@ -1,5 +1,6 @@
 from runtime.cpu.launch.completion import submit
 from runtime.cpu.binding.profile import calibration, private_cache_bytes
+from runtime.kir.binding.provenance import command_info
 import ctypes as ct
 import os
 from functools import lru_cache
@@ -158,6 +159,18 @@ class Target:
             l2_cache_bytes=private_cache_bytes(scope),
             **feats,
         )
+
+    @staticmethod
+    def toolchain_provenance():
+        mojo_bin = os.environ.get("INTENT_MOJO", "mojo")
+        out = {
+            "mojo": command_info(mojo_bin),
+            "gcc": command_info("gcc", ("-dumpfullversion",)),
+        }
+        onednn_lib, _, onednn_mtime = _discover_onednn()
+        if onednn_lib:
+            out["onednn"] = {"available": True, "path": onednn_lib, "mtime_ns": int(onednn_mtime)}
+        return out
 
     def materialize(self, data):
         return Artifact(data, self.info, self.workers)

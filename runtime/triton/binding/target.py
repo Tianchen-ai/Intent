@@ -1,6 +1,27 @@
 from runtime.kir.binding.completion import submit_device as submit
+from runtime.kir.binding.provenance import command_info, dist_info
+from functools import lru_cache
+import os
+from pathlib import Path
 import torch
+import triton
 from runtime.triton.launch.call import Artifact
+
+
+@lru_cache(maxsize=4)
+def _triton_provenance(ptxas_override):
+    pkg = Path(triton.__file__).resolve()
+    triton_info = {
+        "version": str(triton.__version__),
+        "path": str(pkg),
+        "mtime_ns": int(pkg.stat().st_mtime_ns),
+        **dist_info("triton"),
+    }
+    ptxas_bin = ptxas_override or str(pkg.parent / "backends" / "nvidia" / "bin" / "ptxas")
+    return {
+        "triton": triton_info,
+        "ptxas": command_info(ptxas_bin if os.path.isfile(ptxas_bin) else "ptxas"),
+    }
 
 
 
@@ -44,6 +65,11 @@ class Target:
             max_threads=p.max_threads_per_block,
             allow_tma=tensor_map,
         )
+
+    @staticmethod
+    def toolchain_provenance():
+        override = os.environ.get("TRITON_PTXAS_BLACKWELL_PATH") or os.environ.get("TRITON_PTXAS_PATH") or ""
+        return _triton_provenance(override)
 
     @staticmethod
     def materialize(data):
