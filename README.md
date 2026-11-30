@@ -170,15 +170,17 @@ The following original paper figures compare complete operators against target-w
 
 ### Current five-exit same-semantics scoreboard
 
-Across RTX 5090 D, Xeon 8470Q, and MLU370, the [same-semantics scoreboard](doc/plan/v0.6-semantics.md) ([per-row CSV](doc/plan/v0.6-semantics.csv)) evaluates **360 complete calls**, of which **341** have a same-device reference under matching numerical semantics: **252 faster, 86 tied, and 3 slower** (classified from the interquartile spread across three interleaved rounds; the remaining **19** rows on MLU370 have no same-semantics device reference because CNNL/torch_mlu lacks BF16, FP8, INT32-output, or device linear-algebra primitives).
+<!-- SCOREBOARD-SUMMARY:START -->
+Across RTX 5090 D, Xeon 8470Q, and MLU370, the [same-semantics scoreboard](doc/plan/v0.6-semantics.md) ([per-row CSV](doc/plan/v0.6-semantics.csv)) evaluates **360 complete calls**, of which **341** have a same-device reference under matching numerical semantics: **189 faster, 131 tied, and 21 slower** (classified from the interquartile spread across three interleaved rounds; the remaining **19** rows on MLU370 have no same-semantics device reference because CNNL/`torch_mlu` lacks BF16, FP8, INT32-output, or device linear-algebra primitives). Each row's primary baseline is the fastest mature implementation available on the same device—including Inductor (`torch.compile`), library kernels, and eager execution—with every candidate required to pass the numerical criteria; see [v0.6-semantics.md](doc/plan/v0.6-semantics.md) for details.
 
 | Exit | Device | Faster | Tied | Slower | Unpaired |
 |---|---|---:|---:|---:|---:|
-| Triton | RTX 5090 D | 48 | 23 | 1 | 0 |
-| cuTile | RTX 5090 D | 48 | 23 | 1 | 0 |
-| BANG C | MLU370 | 40 | 12 | 1 | 19 |
-| Mojo | Xeon 8470Q | 58 | 14 | 0 | 0 |
-| Weft | Xeon 8470Q | 58 | 14 | 0 | 0 |
+| Triton | RTX 5090 D | 25 | 41 | 6 | 0 |
+| cuTile | RTX 5090 D | 26 | 40 | 6 | 0 |
+| BANG C | MLU370 | 32 | 13 | 8 | 19 |
+| Mojo | Xeon 8470Q | 55 | 17 | 0 | 0 |
+| Weft | Xeon 8470Q | 51 | 20 | 1 | 0 |
+<!-- SCOREBOARD-SUMMARY:END -->
 
 Representative complete-call timings from the scoreboard:
 

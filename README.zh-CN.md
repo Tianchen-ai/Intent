@@ -170,15 +170,17 @@ Pass 根据类型化语义、def-use、坐标关系、副作用与目标能力�
 
 ### 当前五出口同语义计分板
 
-在 RTX 5090 D、Xeon 8470Q 与 MLU370 上，[同语义计分板](doc/plan/v0.6-semantics.md)（[逐行 CSV](doc/plan/v0.6-semantics.csv)）覆盖 **360 项完整调用**，其中 **341 项**具有同设备、同数值口径参照：**252 快、86 平、3 慢**（按三轮交错测量的四分位离散度判定；另有 **19 项**位于 MLU370，因 CNNL / `torch_mlu` 缺少 BF16、FP8、INT32 输出或设备端线性代数原语而无同语义设备对照）。
+<!-- SCOREBOARD-SUMMARY:START -->
+在 RTX 5090 D、Xeon 8470Q 与 MLU370 上，[同语义计分板](doc/plan/v0.6-semantics.md)（[逐行 CSV](doc/plan/v0.6-semantics.csv)）覆盖 **360 项完整调用**，其中 **341 项**具有同设备、同数值口径参照：**189 快、131 平、21 慢**（按三轮交错测量的四分位离散度判定；另有 **19 项**位于 MLU370，因 CNNL / `torch_mlu` 缺少 BF16、FP8、INT32 输出或设备端线性代数原语而无同语义设备对照）。主对照统一取同设备上最快的成熟实现（包括 Inductor、库 kernel 与 eager），且候选与编译输出均须通过数值判据；逐项对比与回退说明见 [v0.6-semantics.md](doc/plan/v0.6-semantics.md)。
 
 | 出口 | 设备 | 快 | 平 | 慢 | 无有效对照 |
 |---|---|---:|---:|---:|---:|
-| Triton | RTX 5090 D | 48 | 23 | 1 | 0 |
-| cuTile | RTX 5090 D | 48 | 23 | 1 | 0 |
-| BANG C | MLU370 | 40 | 12 | 1 | 19 |
-| Mojo | Xeon 8470Q | 58 | 14 | 0 | 0 |
-| Weft | Xeon 8470Q | 58 | 14 | 0 | 0 |
+| Triton | RTX 5090 D | 25 | 41 | 6 | 0 |
+| cuTile | RTX 5090 D | 26 | 40 | 6 | 0 |
+| BANG C | MLU370 | 32 | 13 | 8 | 19 |
+| Mojo | Xeon 8470Q | 55 | 17 | 0 | 0 |
+| Weft | Xeon 8470Q | 51 | 20 | 1 | 0 |
+<!-- SCOREBOARD-SUMMARY:END -->
 
 计分板中的代表性完整调用耗时：
 
