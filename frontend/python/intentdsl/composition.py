@@ -193,6 +193,7 @@ class ProgramKernel:
         self.sharing = compiler.runtime("kir", "binding.siblings").MemberSharing(
             definition.steps, definition.returns, self.kernels)
         self.backend = backend
+        self._has_autograd = False
         self._fast_table = {}
         self._param_names = tuple(definition.signature.parameters)
         self._torch_op = None
@@ -447,6 +448,24 @@ class ProgramKernel:
             getattr(torch, dev_type).current_stream(prepared.device).synchronize()
         return prepared
 
+    def _needs_torch_dispatcher(self, args):
+        from .compiler import _TORCH_TENSOR, _torch_mod
+
+        if self.backend == "bangc":
+            return True
+        if _torch_mod.compiler.is_compiling():
+            return True
+        first = args[self._first_tensor_pos]
+        if type(first) is not _TORCH_TENSOR or first.is_meta:
+            return True
+        if self._has_autograd and _torch_mod.is_grad_enabled():
+            for a in args:
+                if isinstance(a, _TORCH_TENSOR) and a.requires_grad:
+                    return True
+        if getattr(_torch_mod._C, "_is_any_torch_dispatch_mode", lambda: False)():
+            return True
+        return False
+
     def __call__(self, *args, **kwargs):
         from .compiler import _TORCH_TENSOR
 
@@ -456,6 +475,7 @@ class ProgramKernel:
             and self._torch_op is not None
             and self._first_tensor_pos is not None
             and isinstance(args[self._first_tensor_pos], _TORCH_TENSOR)
+            and self._needs_torch_dispatcher(args)
         ):
             alloc_res = self._torch_op(*args)
             if self._alloc_returns == self.definition.returns:

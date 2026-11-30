@@ -115,6 +115,7 @@ class Kernel:
         self.mlir_compiles = 0
         self.disk_cache_hits = 0
         self.lock = RLock()
+        self._has_autograd = False
         self._torch_op = None
         if _torch_mod is not None and hasattr(_torch_mod, "library"):
             from .torch_ops import build_kernel_torch_op
@@ -387,6 +388,22 @@ class Kernel:
             raise TypeError("input count differs from signature")
         return self._dispatch(inputs)
 
+    def _needs_torch_dispatcher(self, args):
+        if self.backend == "bangc":
+            return True
+        if _torch_mod.compiler.is_compiling():
+            return True
+        first = args[self._first_non_out_tensor_pos]
+        if type(first) is not _TORCH_TENSOR or first.is_meta:
+            return True
+        if self._has_autograd and _torch_mod.is_grad_enabled():
+            for a in args:
+                if isinstance(a, _TORCH_TENSOR) and a.requires_grad:
+                    return True
+        if getattr(_torch_mod._C, "_is_any_torch_dispatch_mode", lambda: False)():
+            return True
+        return False
+
     def __call__(self, *args, outputs=None):
         if (
             outputs is None
@@ -394,6 +411,7 @@ class Kernel:
             and self._torch_op is not None
             and self._first_non_out_tensor_pos is not None
             and isinstance(args[self._first_non_out_tensor_pos], _TORCH_TENSOR)
+            and self._needs_torch_dispatcher(args)
         ):
             out_res = self._torch_op(*args)
             if not self._out_indices:

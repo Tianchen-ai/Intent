@@ -708,7 +708,9 @@ def register_autograd_on_target(target, backward, *, setup_context=None):
             return result[0] if len(result) == 1 else result
 
         op_def.register_autograd(auto_backward, setup_context=auto_setup)
+        target._has_autograd = True
         return target
 
     op_def.register_autograd(backward, setup_context=setup_context)
+    target._has_autograd = True
     return target
