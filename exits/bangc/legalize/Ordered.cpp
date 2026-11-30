@@ -1,5 +1,6 @@
 #include "OwnerVectors.h"
 #include "Rows.h"
+#include "SiblingFold.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
@@ -5356,8 +5357,15 @@ struct OrderedLowerer {
                                                       {"tasks", workers}}}}});
     m->setAttr("bangc_src.package",
                b.getStringAttr(StringRef(metadata.data(), metadata.size())));
+    if (siblingSummary) {
+      std::string sibText;
+      llvm::raw_string_ostream(sibText)
+          << llvm::json::Value(std::move(*siblingSummary));
+      m->setAttr("bangc.sibling_fold", b.getStringAttr(sibText));
+    }
     return success();
   }
+  std::optional<llvm::json::Object> siblingSummary;
 };
 } // namespace
 
@@ -5379,11 +5387,13 @@ LogicalResult lowerOrderedToCallable(ModuleOp m, const TargetProfile &profile) {
           ctx, space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt()
                    ? "private-nram"
                    : "global"));
+  auto siblingSummary = describeSiblingFold(space, fn, profile);
   if (failed(ownerVectors(fn, true,
                           std::min(supply->budget, supply->capacity))))
     return failure();
   fn->setAttr("bangc.entry", Builder(ctx).getStringAttr("intent_enqueue"));
   OrderedLowerer lowerer(fn, profile);
+  lowerer.siblingSummary = std::move(siblingSummary);
   if (failed(lowerer.run(m)))
     return failure();
   stampScfCarryIds(m);

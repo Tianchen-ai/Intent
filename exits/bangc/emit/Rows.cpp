@@ -1390,6 +1390,12 @@ TerminalPrinter rowPrinter() {
     if (!contract || (contract != "on" && contract != "off"))
       return llvm::createStringError("missing or invalid CNCC contraction binding");
     (*data->getAsObject())["fp_contract"] = contract.str();
+    if (auto sib = attrs.getAs<StringAttr>("bangc.sibling_fold")) {
+      auto parsed = llvm::json::parse(sib.getValue());
+      if (!parsed)
+        return parsed.takeError();
+      (*data->getAsObject())["sibling_fold"] = std::move(*parsed);
+    }
     (*data->getAsObject())["source"] = file->second;
     os << *data;
     return llvm::Error::success();
