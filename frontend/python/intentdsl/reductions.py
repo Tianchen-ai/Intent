@@ -111,3 +111,60 @@ def qk_norm_rope(
         kn1 = k1 * k_inv * kw1
         k_out[b, g, s, j] = I.cast(kn0 * c - kn1 * sn, I.bf16)
         k_out[b, g, s, j + 64] = I.cast(kn1 * c + kn0 * sn, I.bf16)
+
+
+@I.kernel
+def rms_norm_input_grad(
+    x: I.In[I.bf16, ("M", "N")],
+    dy: I.In[I.bf16, ("M", "N")],
+    weight: I.In[I.bf16, ("N",)],
+    dx: I.Out[I.bf16, ("M", "N")],
+    rstd: I.Out[I.f32, ("M",)],
+    inv_n: I.f32,
+    eps: I.f32,
+):
+    for row in I.parallel(x.dim(0)):
+        sq = I.f32(0)
+        for col in I.fold(x.dim(1)):
+            v = I.cast(x[row, col], I.f32)
+            sq = sq + v * v
+        inv = I.f32(1) / I.sqrt(sq * inv_n + eps)
+        rstd[row] = inv
+        dot = I.f32(0)
+        for col in I.fold(x.dim(1)):
+            v = I.cast(x[row, col], I.f32)
+            wdy = I.cast(dy[row, col], I.f32) * I.cast(weight[col], I.f32)
+            dot = dot + wdy * v * inv
+        proj = dot * inv_n
+        zv = I.cast(x[row, :], I.f32) * inv
+        zw = I.cast(dy[row, :], I.f32) * I.cast(weight[:], I.f32)
+        dx[row, :] = I.cast((zw - zv * proj) * inv, I.bf16)
+
+
+@I.kernel
+def rms_norm_weight_grad(
+    x: I.In[I.bf16, ("M", "N")],
+    dy: I.In[I.bf16, ("M", "N")],
+    rstd: I.In[I.f32, ("M",)],
+    dw: I.Out[I.f32, ("N",)],
+):
+    for col in I.parallel(x.dim(1)):
+        acc = I.f32(0)
+        for row in I.fold(x.dim(0)):
+            acc = (
+                acc
+                + I.cast(dy[row, col], I.f32)
+                * I.cast(x[row, col], I.f32)
+                * rstd[row]
+            )
+        dw[col] = acc
+
+
+@I.program
+def rms_norm_backward(x, dy, weight, inv_n, eps):
+    dx = I.output(I.bf16, (x.dim(0), x.dim(1)))
+    rstd = I.workspace(I.f32, (x.dim(0),))
+    dw = I.output(I.f32, (x.dim(1),))
+    rms_norm_input_grad(x, dy, weight, dx, rstd, inv_n, eps)
+    rms_norm_weight_grad(x, dy, rstd, dw)
+    return dx, dw

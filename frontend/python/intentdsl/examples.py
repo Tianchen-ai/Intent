@@ -15,7 +15,13 @@ from .indexing import embedding_bag, index_add, topk_rows, radix_pass
 from .linalg import gemm_nt, triangular_solve, depthwise_conv2d
 from .quantization import q6k_gemv, mxfp4_gemm, awq_int4_gemm
 from .recurrences import causal_convolution, causal_linear_attention, cholesky, gated_delta, selective_state_scan
-from .reductions import cross_entropy, log_softmax_kl, layer_norm_welford, qk_norm_rope
+from .reductions import (
+    cross_entropy,
+    log_softmax_kl,
+    layer_norm_welford,
+    qk_norm_rope,
+    rms_norm_backward,
+)
 from .matrix import (gemm, batched_gemm, batched_gemm_subnormal_ftz, ragged_gemm, int8_gemm,
                      q4_projection, mamba_chunk_state, fp8_gemm, qkv_projection, expert_projection)
 
