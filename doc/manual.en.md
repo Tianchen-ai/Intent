@@ -86,7 +86,7 @@ python examples/inspect_candidate.py
 
 From the checkout run `python examples/formulas.py` to compile the nine examples and compare each output to Torch. All functions are available from the installed `intentdsl.examples` module. Dimensions are symbolic; the row reductions below use the last axis.
 
-The nine examples check formula outputs. The milestone scoreboard covers 355 full calls, with 248 faster, 86 tied, 2 slower and 19 without a matched reference. [Measurements and hardware](https://github.com/Tianchen-ai/Intent/blob/main/doc/plan/v0.6-semantics.md)
+The nine examples check formula outputs. The milestone scoreboard covers 355 full calls, with 250 faster, 86 tied and 19 without a matched reference. [Measurements and hardware](https://github.com/Tianchen-ai/Intent/blob/main/doc/plan/v0.6-semantics.md)
 
 | Operator | Formula | Function and DSL primitives | Inputs → output |
 |---|---|---|---|

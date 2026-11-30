@@ -1,5 +1,19 @@
 # CPU 任务程序与本机出口
 
+## 多成员程序的共享计算
+
+一个 `I.program` 的两个相邻成员可以在同一个 CPU 矩形块上消费同一份计算结果。Mojo 和 Weft 在通用 `ProgramKernel.prepare` 组合入口调用同一个规划器。当前实现覆盖 FP16 行点积生成权重、再以这些权重归约数据行的成员，也支持两个输出沿相反的轴归约。以反向 attention 为例，块内的两次点积生成 S 和 dP，逐点计算 P 和 dS，一次按作者位置收窄，三个输出分别消费这些权重。
+
+* **合法性。** `levels/execution/cpu/decisions/SiblingFold.cpp` 复用 `foldProducts` 的别名、顺序与数值证明，记录实际迭代域、读写投影、标量表达式以及输出的收窄和缩放。组合层将局部参数映射到绑定视图的地址、形状、步长和类型，再按操作与操作数合并等价表达式。要求输出完整覆盖、写区独占、成员间无读写依赖，且两份迭代域可对齐。显式 `I.ordered` 缺少重结合许可，继续独立执行。因果边界上，若更新数据含非有限值，边缘归约只访问有效项。
+* **选择和执行。** `runtime/cpu/launch/fold_cost.py` 比较独立重算、行块外循环、列块外循环加私有部分和、列块外循环加原子更新。模型使用平面数、线程数、实际数据宽度、L2 容量、设备的计算和搬运速率及调用开销，计入边缘多算、打包、累加器重读和跨分区合并。组合层形成共享的点积、各阶段逐点指令、收窄与输出更新，再生成宿主循环。可用的 MKL `cblas_gemm_f16f16f32` 完成各次矩阵乘，程序其余宿主调用复用同一 OpenMP 线程池。分数与权重只占一个块。计划及每块 GEMM 数可由准备好的程序的 `compilation_report()` 查看。
+* **适用范围。** 两个使用同一行点积、分别使用原权重和仿射权重的投影可从四次矩阵乘减为三次。将第一份输出改作第二个成员的输入后，组合层保留先写后读的顺序。现有 LayerNorm 反向在作者成员 `layer_gradient_rows` 内已用同一个 `normalized` 同时更新 dX 和权重部分和，后续 `merge_affine_gradients` 依赖这些部分和。
+
+XLA 的 `MultiOutputFusion::FuseSiblings` 从共同生产者枚举消费者，`CanFuseSiblings` 检查可达性、形状与参数视图，最后调用 `FuseInstructionIntoMultiOutput`。该版本的 GPU 实现在 `xla/backends/gpu/hlo/transforms/fusion/`。[XLA 源码](https://github.com/openxla/xla/blob/27b85cb4a1a3a8c1eec01e1daf88fc637dd4ffd2/xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.cc#L364-L495)
+
+Inductor 的 `Scheduler.score_fusion_memory` 估算共同访问节省的字节数，无相互依赖的节点再查询 `can_fuse_horizontal`。`FusedSchedulerNode.fuse` 组合成员及其依赖。[共享读评分](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/torch/_inductor/scheduler.py#L5266-L5322) · [横向融合选择](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/torch/_inductor/scheduler.py#L5066-L5125) · [组合节点](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/torch/_inductor/scheduler.py#L1821-L1865)
+
+ATen CPU 反向按头并行，Q 块外循环，一块更新三份梯度。FlashAttention-2 的 Algorithm 2 和 §3.2 使用 K/V 块外循环，跨工作块合并 dQ，可用原子加。CPU 的私有部分和候选为每个 K/V 分区保留一份 dQ，最后在 FP32 中合并。[ATen 反向循环](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/aten/src/ATen/native/cpu/FlashAttentionKernel.cpp#L880-L1086) · [FlashAttention-2](https://proceedings.iclr.cc/paper_files/paper/2024/file/98ed250b203d1ac6b24bbcf263e3d4a7-Paper-Conference.pdf)
+
 **V2-3 设计，四项实施选择已批准。** 本文给出 softmax 和 weighted RMSNorm 的实施合同，以及收缩、共享准备和有序状态接入同一模型的位置。基线是产品 `b01f659` 和 CompilerInfra `3ddeef2`。下文的 IR 名称表示拟议的有类型操作；候选行是首轮设计值，尚无 V2 CPU 编译或计时结果。
 
 ## 1. 一份值程序，两个交接点
