@@ -63,10 +63,10 @@ build-verbosity = 1
 [tool.cibuildwheel.linux]
 archs = ["x86_64"]
 manylinux-x86_64-image = "manylinux_2_28"
-before-all = "bash {project}/cmake/cibw_before_all.sh {project}"
+before-all = "bash {package}/cmake/cibw_before_all.sh {package}"
 repair-wheel-command = [
   "auditwheel show {wheel}",
-  "auditwheel repair --only-plat --plat {plat} --exclude libintentdsl.so -w {dest_dir} {wheel}",
+  "auditwheel repair --only-plat --plat manylinux_2_28_x86_64 --exclude libintentdsl.so -w {dest_dir} {wheel}",
 ]
 
 [tool.cibuildwheel.linux.environment]
