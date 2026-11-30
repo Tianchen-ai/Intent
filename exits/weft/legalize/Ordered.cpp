@@ -1151,11 +1151,15 @@ struct OrderedLowerer {
       if (!lp2 || !lp2->hasAttr("kir.reassociate") ||
           staticIndexVal(fn, lp2.getStep()) != 1 || lp2.getNumResults() != 2)
         return false;
+      auto lo1 = staticIndexVal(fn, loop1.getLowerBound());
+      auto lo2 = staticIndexVal(fn, lp2.getLowerBound());
       if (lp2.getLowerBound() != loop1.getLowerBound() &&
-          staticIndexVal(fn, lp2.getLowerBound()) !=
-              staticIndexVal(fn, loop1.getLowerBound()))
+          (!lo1 || !lo2 || *lo1 != *lo2))
         return false;
-      if (lp2.getUpperBound() != loop1.getUpperBound())
+      auto up1 = staticIndexVal(fn, loop1.getUpperBound());
+      auto up2 = staticIndexVal(fn, lp2.getUpperBound());
+      if (lp2.getUpperBound() != loop1.getUpperBound() &&
+          (!up1 || !up2 || *up1 != *up2))
         return false;
       if (!isZeroFloatConst(lp2.getInitArgs()[0]))
         return false;
