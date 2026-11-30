@@ -20,12 +20,10 @@ IntentDSL is a component of the Dongshan Community's [TianChen AI Software Stack
 
 ## Quick Start & Showcase Examples
 
-Prebuilt **`manylinux_2_28_x86_64` wheels are upcoming on PyPI**—bundling all five exits' compilation units (`libintentdsl.so` with static MLIR) so deployment environments need no LLVM/MLIR SDK (`[cuda]` pulls `torch` and `triton`, `[cutile]` pulls `cuda-tile`, `[cpu]` pulls `weft-core` and `triton-weft`; MLU uses the same wheel with host Neuware/`torch_mlu`, and Mojo is probed by `intentdsl doctor`). Until the PyPI release goes live, build from source on **Linux** (**Python ≥3.10**, CMake ≥3.22, Ninja, C++17, **LLVM/MLIR 20.1.8**; see [First Route](https://tianchen-ai.github.io/Intent/en/first-route/) and [Handbook](https://tianchen-ai.github.io/Intent/en/manual/)).
+Install the prebuilt **`manylinux_2_28_x86_64`** wheel directly from PyPI on **Linux** (**Python ≥3.10**, no LLVM/MLIR SDK required; `[cuda]` pulls `torch` and `triton`, `[cutile]` pulls `cuda-tile`, `[cpu]` pulls `weft-core` and `triton-weft`; MLU uses the same wheel with host Neuware/`torch_mlu`, and Mojo is probed by `intentdsl doctor`). For source builds (**LLVM/MLIR 20.1.8**, CMake ≥3.22, Ninja), see [First Route](https://tianchen-ai.github.io/Intent/en/first-route/) and [Handbook](https://tianchen-ai.github.io/Intent/en/manual/).
 
 ```sh
-# Upcoming on PyPI (switch to direct pip install once published):
-# python -m pip install "intentdsl[cuda,cpu]"
-python -m pip install torch triton
+python -m pip install "intentdsl[cuda,cpu]"
 intentdsl setup --backend triton
 intentdsl doctor --backend triton
 python examples/demo/rmsnorm_demo.py

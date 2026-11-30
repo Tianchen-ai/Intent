@@ -20,12 +20,10 @@ IntentDSL 是东山社区[天辰 AI 软件栈](https://gitee.com/dongshan-commun
 
 ## 快速开始与展示示例
 
-预编译 **`manylinux_2_28_x86_64` wheel 即将发布至 PyPI**：单包内置五个出口的编译端与静态链接 MLIR 的 `libintentdsl.so`，运行环境无需安装 LLVM/MLIR SDK（`[cuda]` 拉取 `torch` 与 `triton`，`[cutile]` 拉取 `cuda-tile`，`[cpu]` 拉取 `weft-core` 与 `triton-weft`；MLU 共用同一 wheel 并配合宿主机 Neuware / `torch_mlu`，Mojo 由 `intentdsl doctor` 探测）。正式上架前可在 **Linux** 上从源码构建（**Python ≥3.10**、CMake ≥3.22、Ninja、C++17、**LLVM/MLIR 20.1.8**；步骤见[从源码到第一次测量](https://tianchen-ai.github.io/Intent/first-route/)与[在线工具书](https://tianchen-ai.github.io/Intent/manual/)）。
+在 **Linux**（**Python ≥3.10**）上可直接从 PyPI 安装预编译 **`manylinux_2_28_x86_64`** wheel，单包内置五个出口的编译端与静态链接 MLIR 的 `libintentdsl.so`，运行环境无需安装 LLVM/MLIR SDK（`[cuda]` 拉取 `torch` 与 `triton`，`[cutile]` 拉取 `cuda-tile`，`[cpu]` 拉取 `weft-core` 与 `triton-weft`；MLU 共用同一 wheel 并配合宿主机 Neuware / `torch_mlu`，Mojo 由 `intentdsl doctor` 探测）。源码构建步骤（需 **LLVM/MLIR 20.1.8**、CMake ≥3.22、Ninja）见[从源码到第一次测量](https://tianchen-ai.github.io/Intent/first-route/)与[在线工具书](https://tianchen-ai.github.io/Intent/manual/)。
 
 ```sh
-# 即将发布至 PyPI（正式发布后可直接通过 pip 安装）：
-# python -m pip install "intentdsl[cuda,cpu]"
-python -m pip install torch triton
+python -m pip install "intentdsl[cuda,cpu]"
 intentdsl setup --backend triton
 intentdsl doctor --backend triton
 python examples/demo/rmsnorm_demo.py
