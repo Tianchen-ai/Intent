@@ -20,9 +20,11 @@ IntentDSL 是东山社区[天辰 AI 软件栈](https://gitee.com/dongshan-commun
 
 ## 快速开始与展示示例
 
-IntentDSL 2.1.0 在 **Linux** 上从源码构建，需要 **Python ≥3.10**、Git、CMake ≥3.22、Ninja、C++17 编译器以及 **LLVM/MLIR 20.1.8** 开发包。构建生成的 wheel 已内置 `libintentdsl.so` 与配套资产，部署运行环境无需安装 LLVM/MLIR SDK。完整构建步骤与后端依赖见[从源码到第一次测量](https://tianchen-ai.github.io/Intent/first-route/)与[在线工具书](https://tianchen-ai.github.io/Intent/manual/)。
+预编译 **`manylinux_2_28_x86_64` wheel 即将发布至 PyPI**：单包内置五个出口的编译端与静态链接 MLIR 的 `libintentdsl.so`，运行环境无需安装 LLVM/MLIR SDK（`[cuda]` 拉取 `torch` 与 `triton`，`[cutile]` 拉取 `cuda-tile`，`[cpu]` 拉取 `weft-core` 与 `triton-weft`；MLU 共用同一 wheel 并配合宿主机 Neuware / `torch_mlu`，Mojo 由 `intentdsl doctor` 探测）。正式上架前可在 **Linux** 上从源码构建（**Python ≥3.10**、CMake ≥3.22、Ninja、C++17、**LLVM/MLIR 20.1.8**；步骤见[从源码到第一次测量](https://tianchen-ai.github.io/Intent/first-route/)与[在线工具书](https://tianchen-ai.github.io/Intent/manual/)）。
 
 ```sh
+# 即将发布至 PyPI（正式发布后可直接通过 pip 安装）：
+# python -m pip install "intentdsl[cuda,cpu]"
 python -m pip install torch triton
 intentdsl setup --backend triton
 intentdsl doctor --backend triton
