@@ -9,7 +9,8 @@ inline mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
   using namespace mlir;
   auto &space = fn.front().front();
   auto trAttr = space.getAttrOfType<StringAttr>("dsa.transfers");
-  if (trAttr && trAttr.getValue() == "panel-fold") {
+  if (trAttr && (trAttr.getValue() == "panel-fold" ||
+                 trAttr.getValue() == "segmented-row-gather")) {
     auto zero = IntegerAttr::get(IntegerType::get(fn.getContext(), 64), 0);
     if (assign)
       space.setAttr("bangc.deferred_bytes", zero);

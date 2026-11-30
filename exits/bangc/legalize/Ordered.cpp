@@ -5222,6 +5222,335 @@ struct OrderedLowerer {
     return success();
   }
 
+  LogicalResult
+  lowerSegmentedRowGather(const intentdsl::dsa::SegmentedRowGather &p) {
+    auto &body = space.getRegion(0).front();
+    int64_t srcStride = dimAttr(p.source, "block.strides", 0);
+    int64_t dstStride = dimAttr(p.destination, "block.strides", 0);
+    int64_t outRowStride = p.outBatch > 1 ? p.width : p.pitch;
+
+    Value offBuf = nramBuf(b.getI32Type(), p.offChunk + 1);
+    Value idxBuf = nramBuf(b.getI32Type(), std::max<int64_t>(1, p.idxCap));
+    Value idxTile = nramBuf(b.getI32Type(), p.gatherBatch);
+    Value accBuf = nramBuf(b.getF32Type(), p.pitch);
+    Value stageStorage =
+        nramBuf(b.getF32Type(), 2 * p.gatherBatch * p.pitch);
+    Value outStage = nramBuf(b.getF32Type(), p.outBatch * outRowStride);
+
+    if (p.width < p.pitch) {
+      fillVec(stageStorage, cI64(2 * p.gatherBatch * p.pitch), cF32(0.0f));
+      sync("compute");
+    }
+
+    auto stageRow = [&](Value slot, Value k) {
+      Value rowIdx = b.create<arith::AddIOp>(
+          loc, b.create<arith::MulIOp>(loc, slot, cI64(p.gatherBatch)), k);
+      return makeAddr(stageStorage, {rowIdx}, {cI64(p.pitch)}, 1);
+    };
+    auto outRow = [&](Value outSlot) {
+      return makeAddr(outStage, {outSlot}, {cI64(outRowStride)}, 1);
+    };
+
+    scf::ForOp foldOp = p.fold;
+    std::function<void(Block &, llvm::DenseMap<Value, Value> &)>
+        evalScalarBlock = [&](Block &blk, llvm::DenseMap<Value, Value> &env) {
+          for (Operation &op : blk.without_terminator()) {
+            if (&op == p.loLoad || &op == p.hiLoad || &op == p.zeroSplat ||
+                &op == foldOp.getOperation() || &op == p.scaleSplat ||
+                &op == p.scaleMul || &op == p.writeOp)
+              continue;
+            if (auto iff = dyn_cast<scf::IfOp>(op)) {
+              SmallVector<Type> scTypes;
+              for (Value r : op.getResults())
+                scTypes.push_back(r.getType().isIndex() ? Type(b.getI64Type())
+                                                        : r.getType());
+              Value cond = env.lookup(iff.getCondition());
+              if (iff.getElseRegion().empty()) {
+                ifThen(cond, [&]() { evalScalarBlock(*iff.thenBlock(), env); });
+              } else {
+                auto termIf = ifThenElse(
+                    cond, scTypes,
+                    [&]() {
+                      evalScalarBlock(*iff.thenBlock(), env);
+                      SmallVector<Value> ys;
+                      for (auto [si, r] : llvm::enumerate(op.getResults())) {
+                        Value yv = env.lookup(
+                            iff.thenBlock()->getTerminator()->getOperand(si));
+                        if (r.getType().isIndex())
+                          yv = toI64(yv);
+                        ys.push_back(yv);
+                      }
+                      b.create<scf::YieldOp>(loc, ys);
+                    },
+                    [&]() {
+                      evalScalarBlock(*iff.elseBlock(), env);
+                      SmallVector<Value> ys;
+                      for (auto [si, r] : llvm::enumerate(op.getResults())) {
+                        Value yv = env.lookup(
+                            iff.elseBlock()->getTerminator()->getOperand(si));
+                        if (r.getType().isIndex())
+                          yv = toI64(yv);
+                        ys.push_back(yv);
+                      }
+                      b.create<scf::YieldOp>(loc, ys);
+                    },
+                    /*autoYield=*/false);
+                for (auto [si, rv] : llvm::enumerate(termIf.getResults()))
+                  env[op.getResult(si)] = rv;
+              }
+              continue;
+            }
+            env[op.getResult(0)] = lowerScalarExpr(op, env);
+          }
+        };
+
+    auto evalScale = [&](Value curBag, Value loI32, Value hiI32) -> Value {
+      if (!p.rowScale)
+        return Value{};
+      llvm::DenseMap<Value, Value> env;
+      for (Value arg : fn.getArguments())
+        env[arg] = arg;
+      env[body.getArgument(0)] = curBag;
+      env[p.loLoad->getResult(0)] = loI32;
+      env[p.hiLoad->getResult(0)] = hiI32;
+      evalScalarBlock(body, env);
+      return env.lookup(p.rowScale);
+    };
+
+    Value perTask = b.create<arith::DivSIOp>(
+        loc,
+        b.create<arith::AddIOp>(
+            loc, symGrid, b.create<arith::SubIOp>(loc, symTaskDim, cI64(1))),
+        symTaskDim);
+    Value b0 = b.create<arith::MulIOp>(loc, symTaskId, perTask);
+    Value b1 = b.create<arith::MinSIOp>(
+        loc, symGrid, b.create<arith::AddIOp>(loc, b0, perTask));
+
+    ifThen(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, b0, b1),
+           [&]() {
+             forLoop(b0, b1, cI64(p.offChunk), [&](Value chunkStart) {
+               Value nb = b.create<arith::MinSIOp>(
+                   loc, cI64(p.offChunk),
+                   b.create<arith::SubIOp>(loc, b1, chunkStart));
+               Value nbPlus1 = b.create<arith::AddIOp>(loc, nb, cI64(1));
+               memcpy1D(offBuf, makeAddr(p.offsets, {chunkStart}, {cI64(1)}, 0),
+                        nbPlus1, "GDRAM2NRAM");
+               sync("io");
+
+               auto scan = forLoopCarry(
+                   cI64(0), nb, cI64(1), {cI1(true), cI64(0)},
+                   [&](Value k, ValueRange args) {
+                     Value o0 = toI64(loadAt(offBuf, k));
+                     Value o1 = toI64(loadAt(
+                         offBuf, b.create<arith::AddIOp>(loc, k, cI64(1))));
+                     Value seg = b.create<arith::SubIOp>(loc, o1, o0);
+                     Value nonNeg = b.create<arith::CmpIOp>(
+                         loc, arith::CmpIPredicate::sge, seg, cI64(0));
+                     b.create<scf::YieldOp>(
+                         loc,
+                         ValueRange{b.create<arith::AndIOp>(loc, args[0],
+                                                            nonNeg),
+                                    b.create<arith::MaxSIOp>(loc, args[1],
+                                                             seg)});
+                   });
+               Value baseOff = toI64(loadAt(offBuf, cI64(0)));
+               Value endOff = toI64(loadAt(offBuf, nb));
+               Value span = b.create<arith::SubIOp>(loc, endOff, baseOff);
+               Value fastChunk = b.create<arith::AndIOp>(
+                   loc, scan.getResult(0),
+                   b.create<arith::AndIOp>(
+                       loc,
+                       b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge,
+                                               baseOff, cI64(0)),
+                       b.create<arith::AndIOp>(
+                           loc,
+                           b.create<arith::CmpIOp>(
+                               loc, arith::CmpIPredicate::sle, endOff,
+                               cI64(p.totalIndices)),
+                           b.create<arith::AndIOp>(
+                               loc,
+                               b.create<arith::CmpIOp>(
+                                   loc, arith::CmpIPredicate::sle, span,
+                                   cI64(p.idxCap)),
+                               b.create<arith::CmpIOp>(
+                                   loc, arith::CmpIPredicate::sle,
+                                   scan.getResult(1), cI64(p.gatherBatch))))));
+
+               auto prefetchBag = [&](Value bagRel, Value slot) {
+                 Value loRel = b.create<arith::SubIOp>(
+                     loc, toI64(loadAt(offBuf, bagRel)), baseOff);
+                 Value hiRel = b.create<arith::SubIOp>(
+                     loc,
+                     toI64(loadAt(
+                         offBuf,
+                         b.create<arith::AddIOp>(loc, bagRel, cI64(1)))),
+                     baseOff);
+                 Value cnt = b.create<arith::SubIOp>(loc, hiRel, loRel);
+                 forLoop(cI64(0), cnt, cI64(1), [&](Value k) {
+                   Value idx = toI64(loadAt(
+                       idxBuf, b.create<arith::AddIOp>(loc, loRel, k)));
+                   memcpy1D(stageRow(slot, k),
+                            makeAddr(p.source, {idx}, {cI64(srcStride)}, 0),
+                            cI64(p.width), "GDRAM2NRAM", /*isAsync=*/true);
+                 });
+               };
+
+               ifThenElse(
+                   fastChunk, {},
+                   [&]() {
+                     ifThen(b.create<arith::CmpIOp>(
+                                loc, arith::CmpIPredicate::sgt, span, cI64(0)),
+                            [&]() {
+                              memcpy1D(
+                                  idxBuf,
+                                  makeAddr(p.indices, {baseOff}, {cI64(1)}, 0),
+                                  span, "GDRAM2NRAM");
+                              sync("io");
+                            });
+                     prefetchBag(cI64(0), cI64(0));
+                     forLoop(cI64(0), nb, cI64(1), [&](Value i) {
+                       Value slot = b.create<arith::AndIOp>(loc, i, cI64(1));
+                       Value nextSlot =
+                           b.create<arith::SubIOp>(loc, cI64(1), slot);
+                       Value nextI = b.create<arith::AddIOp>(loc, i, cI64(1));
+                       sync("io");
+                       ifThen(b.create<arith::CmpIOp>(
+                                  loc, arith::CmpIPredicate::slt, nextI, nb),
+                              [&]() { prefetchBag(nextI, nextSlot); });
+
+                       Value loI32 = loadAt(offBuf, i);
+                       Value hiI32 = loadAt(offBuf, nextI);
+                       Value cnt = b.create<arith::SubIOp>(
+                           loc, toI64(hiI32), toI64(loI32));
+                       ifThenElse(
+                           b.create<arith::CmpIOp>(
+                               loc, arith::CmpIPredicate::eq, cnt, cI64(0)),
+                           {},
+                           [&]() { fillVec(accBuf, cI64(p.pitch), cF32(0.0f)); },
+                           [&]() {
+                             makeOp("vec_scalar",
+                                    {accBuf, stageRow(slot, cI64(0)),
+                                     cF32(0.0f), cI64(p.pitch)},
+                                    {},
+                                    {b.getNamedAttr("op",
+                                                    b.getStringAttr("add"))});
+                             forLoop(cI64(1), cnt, cI64(1), [&](Value k) {
+                               makeOp("vec_binary",
+                                      {accBuf, accBuf, stageRow(slot, k),
+                                       cI64(p.pitch)},
+                                      {},
+                                      {b.getNamedAttr("op",
+                                                      b.getStringAttr("add"))});
+                             });
+                           });
+
+                       Value curBag =
+                           b.create<arith::AddIOp>(loc, chunkStart, i);
+                       Value outSlot =
+                           p.outBatch > 1
+                               ? b.create<arith::RemSIOp>(loc, i,
+                                                          cI64(p.outBatch))
+                                     .getResult()
+                               : cI64(0);
+                       Value dstRow = outRow(outSlot);
+                       if (p.rowScale) {
+                         Value scaleVal = evalScale(curBag, loI32, hiI32);
+                         makeOp("vec_scalar",
+                                {dstRow, accBuf, scaleVal, cI64(outRowStride)},
+                                {},
+                                {b.getNamedAttr("op", b.getStringAttr("mul"))});
+                       } else {
+                         makeOp("vec_scalar",
+                                {dstRow, accBuf, cF32(0.0f),
+                                 cI64(outRowStride)},
+                                {},
+                                {b.getNamedAttr("op", b.getStringAttr("add"))});
+                       }
+                       sync("compute");
+
+                       Value isLastInBatch = b.create<arith::CmpIOp>(
+                           loc, arith::CmpIPredicate::eq, outSlot,
+                           cI64(p.outBatch - 1));
+                       Value isLastInChunk = b.create<arith::CmpIOp>(
+                           loc, arith::CmpIPredicate::eq, nextI, nb);
+                       ifThen(b.create<arith::OrIOp>(loc, isLastInBatch,
+                                                     isLastInChunk),
+                              [&]() {
+                                Value flushStart = b.create<arith::SubIOp>(
+                                    loc, curBag, outSlot);
+                                Value flushBags = b.create<arith::AddIOp>(
+                                    loc, outSlot, cI64(1));
+                                Value flushElems = b.create<arith::MulIOp>(
+                                    loc, flushBags, cI64(p.width));
+                                memcpy1D(makeAddr(p.destination, {flushStart},
+                                                  {cI64(dstStride)}, 0),
+                                         outStage, flushElems, "NRAM2GDRAM",
+                                         /*isAsync=*/true);
+                              });
+                     });
+                     sync("io");
+                   },
+                   [&]() {
+                     forLoop(cI64(0), nb, cI64(1), [&](Value i) {
+                       Value nextI = b.create<arith::AddIOp>(loc, i, cI64(1));
+                       Value loI32 = loadAt(offBuf, i);
+                       Value hiI32 = loadAt(offBuf, nextI);
+                       Value lo = toI64(loI32);
+                       Value hi = toI64(hiI32);
+                       fillVec(accBuf, cI64(p.pitch), cF32(0.0f));
+                       sync("compute");
+                       forLoop(lo, hi, cI64(p.gatherBatch), [&](Value pBase) {
+                         Value chunk = b.create<arith::MinSIOp>(
+                             loc, cI64(p.gatherBatch),
+                             b.create<arith::SubIOp>(loc, hi, pBase));
+                         memcpy1D(idxTile,
+                                  makeAddr(p.indices, {pBase}, {cI64(1)}, 0),
+                                  chunk, "GDRAM2NRAM");
+                         sync("io");
+                         forLoop(cI64(0), chunk, cI64(1), [&](Value k) {
+                           Value idx = toI64(loadAt(idxTile, k));
+                           memcpy1D(
+                               stageRow(cI64(0), k),
+                               makeAddr(p.source, {idx}, {cI64(srcStride)}, 0),
+                               cI64(p.width), "GDRAM2NRAM", /*isAsync=*/true);
+                         });
+                         sync("io");
+                         forLoop(cI64(0), chunk, cI64(1), [&](Value k) {
+                           makeOp("vec_binary",
+                                  {accBuf, accBuf, stageRow(cI64(0), k),
+                                   cI64(p.pitch)},
+                                  {},
+                                  {b.getNamedAttr("op",
+                                                  b.getStringAttr("add"))});
+                         });
+                         sync("compute");
+                       });
+                       Value curBag =
+                           b.create<arith::AddIOp>(loc, chunkStart, i);
+                       Value dstRow = outRow(cI64(0));
+                       if (p.rowScale) {
+                         Value scaleVal = evalScale(curBag, loI32, hiI32);
+                         makeOp("vec_scalar",
+                                {dstRow, accBuf, scaleVal, cI64(p.pitch)}, {},
+                                {b.getNamedAttr("op", b.getStringAttr("mul"))});
+                       } else {
+                         makeOp("vec_scalar",
+                                {dstRow, accBuf, cF32(0.0f), cI64(p.pitch)}, {},
+                                {b.getNamedAttr("op", b.getStringAttr("add"))});
+                       }
+                       sync("compute");
+                       memcpy1D(
+                           makeAddr(p.destination, {curBag}, {cI64(dstStride)},
+                                    0),
+                           outStage, cI64(p.width), "NRAM2GDRAM");
+                       sync("io");
+                     });
+                   });
+             });
+           });
+    return success();
+  }
+
   LogicalResult run(ModuleOp m) {
     int64_t tile = space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
     int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
@@ -5242,8 +5571,13 @@ struct OrderedLowerer {
                        : std::nullopt;
     if (transfers == "indexed-row-add" && !indexed)
       return failure();
+    auto segGather = transfers == "segmented-row-gather"
+                         ? intentdsl::dsa::segmentedRowGather(fn, profile)
+                         : std::nullopt;
+    if (transfers == "segmented-row-gather" && !segGather)
+      return failure();
     std::optional<PlaneStencilPlan> stencilPlan;
-    if (!indexed && transfers != "panel-fold" && pack <= 1)
+    if (!indexed && !segGather && transfers != "panel-fold" && pack <= 1)
       stencilPlan = matchPlaneStencil();
     auto privatePlan = transfers == "private-rows"
                            ? intentdsl::dsa::privateRows(fn, profile)
@@ -5260,6 +5594,10 @@ struct OrderedLowerer {
     if (indexed) {
       owners = indexed->rows;
       launchTile = indexed->batch;
+    }
+    if (segGather) {
+      owners = segGather->rows;
+      launchTile = 1;
     }
     b.setInsertionPointToStart(&fn.front());
     OperationState progState(loc, "bangc_src.ordered_program");
@@ -5288,7 +5626,8 @@ struct OrderedLowerer {
     symTaskDim = makeSym("taskDim");
     constAnchor = symTaskDim.getDefiningOp();
 
-    LogicalResult st = indexed ? lowerIndexedRowAdd(*indexed)
+    LogicalResult st = indexed     ? lowerIndexedRowAdd(*indexed)
+                       : segGather ? lowerSegmentedRowGather(*segGather)
                        : transfers == "panel-fold" ? lowerPanelFold()
                        : pack > 1                  ? lowerPackedStreams(pack)
                        : stencilPlan ? lowerPlaneStencil(*stencilPlan)

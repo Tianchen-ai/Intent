@@ -36,6 +36,19 @@ struct IndexedRowAdd {
 };
 std::optional<IndexedRowAdd>
 indexedRowAdd(mlir::func::FuncOp, const compilerinfra::TargetProfile &);
+
+struct SegmentedRowGather {
+  mlir::Value source, indices, offsets, destination;
+  mlir::scf::ForOp fold;
+  mlir::Operation *loLoad = nullptr, *hiLoad = nullptr;
+  mlir::Operation *writeOp = nullptr, *zeroSplat = nullptr;
+  mlir::Operation *scaleSplat = nullptr, *scaleMul = nullptr;
+  mlir::Value rowScale;
+  int64_t rows = 0, width = 0, pitch = 0, totalIndices = 0;
+  int64_t offChunk = 256, idxCap = 8192, gatherBatch = 64, outBatch = 64;
+};
+std::optional<SegmentedRowGather>
+segmentedRowGather(mlir::func::FuncOp, const compilerinfra::TargetProfile &);
 struct StreamTransfer {
   mlir::Operation *access;
   int64_t offset, axis, steps, width, pack;
