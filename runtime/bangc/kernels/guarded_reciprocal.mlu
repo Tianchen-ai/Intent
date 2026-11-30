@@ -58,7 +58,7 @@ __mlu_func__ void guarded_reciprocal_product(float *dst, const float *a,
   } vb = {b};
   unsigned ub = vb.u & 0x7fffffffU;
   if (ub >= 0x00800000U && ub <= 0x7e7fffffU) {
-    __bang_mul_scalar(dst, (float *)a, __cn_scalar_div_f32_rn(1.0f, b), n);
+    __bang_mul_scalar(dst, (float *)a, 1.0f / b, n);
     return;
   }
   __sync_compute();

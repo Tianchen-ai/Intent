@@ -205,9 +205,11 @@ void supplyCost(Unit &u) {
               double overlap =
                   depth == 2
                       ? std::max(0., steps - 1) *
-                            (hasIndexed && d.contains("async_writeback")
-                                 ? std::max(std::min(fetch, compute),
-                                            0.25 * std::min(fetch, write))
+                            (d.contains("async_writeback")
+                                 ? (hasIndexed
+                                        ? std::max(std::min(fetch, compute),
+                                                   0.25 * std::min(fetch, write))
+                                        : std::min(fetch + write, compute))
                                  : std::min(fetch, compute))
                       : 0.;
               double waitNs =
