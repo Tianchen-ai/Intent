@@ -662,9 +662,6 @@ class BangcSiblingCall(PreparedLaunch):
         )
         self._all_values = (*self.slots, *self.partials)
         self._tensors = tuple(v for v in self._all_values if isinstance(v, torch.Tensor))
-        self._dev_idx = (
-            torch.device(device).index if isinstance(device, (str, torch.device)) else None
-        )
         args = []
         for v in self._all_values:
             if isinstance(v, torch.Tensor):
@@ -683,16 +680,15 @@ class BangcSiblingCall(PreparedLaunch):
     def enqueue(self):
         if self._native is None:
             self.compile()
-        if self._dev_idx is not None and torch.mlu.current_device() != self._dev_idx:
-            torch.mlu.set_device(self._dev_idx)
-        stream = torch.mlu.current_stream(self.device)
-        status = self._native.launch(*self._prefix, stream.mlu_stream)
-        if status:
-            raise RuntimeError(
-                f"BANG C composed sibling enqueue on {self.device} failed with CNRT status {status}"
-            )
-        for t in self._tensors:
-            t.record_stream(stream)
+        with torch.mlu.device(self.device):
+            stream = torch.mlu.current_stream(self.device)
+            status = self._native.launch(*self._prefix, stream.mlu_stream)
+            if status:
+                raise RuntimeError(
+                    f"BANG C composed sibling enqueue on {self.device} failed with CNRT status {status}"
+                )
+            for t in self._tensors:
+                t.record_stream(stream)
 
     def compilation_report(self):
         return {
