@@ -15,10 +15,12 @@ def _weft_provenance(weft_source_dir):
 
     ident = wc.identity()
     lib_path = Path(wc.library()._name).resolve()
+    wdist = dist_info("weft-core")
     weft_entry = {
-        **dist_info("weft-core"),
+        **wdist,
         **file_info(lib_path),
-        "version": str(ident.get("version", "")),
+        "version": str(wdist.get("version") or ident.get("version", "")),
+        "abi_version": str(ident.get("version", "")),
         "compiler_abi": ident.get("compiler_abi"),
         "canonical_schema": ident.get("canonical_schema"),
         "python_support": ident.get("python_support"),
@@ -30,9 +32,10 @@ def _weft_provenance(weft_source_dir):
         weft_rel = str(getattr(importlib.import_module("triton._weft_version"), "__version__", ""))
     except Exception:
         pass
+    tdist = dist_info("triton")
     triton_entry = {
-        **dist_info("triton"),
-        "version": str(triton.__version__),
+        **tdist,
+        "version": str(tdist.get("version") or triton.__version__),
         "weft_release": weft_rel,
         "path": str(backend_dir),
         "content_sha256": content_sha,

@@ -6,6 +6,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -50,6 +51,9 @@ def dist_info(name):
     except PackageNotFoundError:
         return {}
     out = {"version": dist.version}
+    m_rev = re.search(r"(?:\+|\.)\d+\.g([0-9a-f]{7,40})(?:\.|$)", dist.version or "")
+    if m_rev and ".d" not in (dist.version or "").partition("+")[2]:
+        out["revision"] = m_rev.group(1)
     raw = dist.read_text("direct_url.json")
     if raw:
         try:

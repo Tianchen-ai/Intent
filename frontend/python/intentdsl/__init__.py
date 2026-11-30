@@ -8,7 +8,12 @@ from textwrap import dedent
 from .completion import Completion
 from .signature import valid_denormal_mode
 
-__version__ = "2.1.0"
+try:
+    from importlib.metadata import version as _pkg_version
+
+    __version__ = _pkg_version("intentdsl")
+except Exception:
+    __version__ = "2.1.0"
 
 
 class _Direction:
