@@ -14,7 +14,7 @@ def _member(call):
     return json.loads(summary) if summary else None
 
 
-def compose_siblings(calls, labels):
+def compose_siblings(calls, labels, **_):
     result, names = [], []
     host_compiler = None
     i = 0
