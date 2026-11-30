@@ -184,7 +184,9 @@ Representative complete-call timings from the scoreboard:
 
 - **FlashAttention backward:** on Xeon 8470Q (0–7 cores, fused SDPA contract), Mojo runs in **111.14 ms** vs same-round fused SDPA **134.00 ms**, and Weft runs in **107.70 ms** vs **133.73 ms**; on RTX 5090 D, Triton (**612.35 µs**) and cuTile (**660.99 µs**) both beat the Triton reference (**765.54 / 765.31 µs**); on MLU370, BANG C runs in **64.45 ms** vs ATen **72.78 ms**.
 - **CPU ALiBi attention** (Xeon 8470Q, 0–7 cores, SDPA contract): Mojo **31.88 ms** vs ATen **60.21 ms**; Weft **32.70 ms** vs ATen **60.58 ms**.
-- **`rms_norm_backward`** (4096×4096 BF16): on Xeon 8470Q, Mojo (**6.65 ms**) and Weft (**13.05 ms**) outperform ATen (**103.07 ms / 98.28 ms**); on RTX 5090 D, Triton (**272.38 µs**) and cuTile (**165.86 µs**) trail Inductor (**102.37 / 102.05 µs**), accounting for two of the three slower rows across all five exits (the third is MLU370 `embedding_bag` at **3,999 µs** vs Torch **2,906 µs**).
+- **`rms_norm_backward`** (4096×4096 BF16, the newest scoreboard workload): in the recorded scoreboard, Mojo (**6.65 ms**) and Weft (**13.05 ms**) are well ahead of ATen (**103.07 / 98.28 ms**) on Xeon 8470Q. Since then the shared cost model has gained two-stage column reductions and contiguous-column SIMD. Same-round re-measurements:
+  - RTX 5090 D: Triton **102.40 µs** and cuTile **103.97 µs** tie Inductor (**102.37 µs**), down from 272 / 166 µs;
+  - Xeon (cores 0–7): Weft **3.73 ms** and Mojo **4.37 ms**, both ahead of Inductor (**8.47 ms**).
 
 ## Use with an agent
 

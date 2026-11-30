@@ -184,7 +184,9 @@ Pass 根据类型化语义、def-use、坐标关系、副作用与目标能力�
 
 - **反向 attention（FlashAttention backward）**：Xeon 8470Q（0–7 核，融合 SDPA 正式主行）上，Mojo 为 **111.14 ms**（同轮融合 SDPA **134.00 ms**），Weft 为 **107.70 ms**（同轮融合 SDPA **133.73 ms**）；RTX 5090 D 上，Triton（**612.35 µs**）与 cuTile（**660.99 µs**）均快于 Triton 参照（**765.54 / 765.31 µs**）；MLU370 上，BANG C 为 **64.45 ms**（同轮 ATen **72.78 ms**）。
 - **CPU ALiBi attention**（Xeon 8470Q，0–7 核，SDPA 口径）：Mojo **31.88 ms** 对 ATen **60.21 ms**；Weft **32.70 ms** 对 ATen **60.58 ms**。
-- **`rms_norm_backward`**（4096×4096 BF16）：Xeon 8470Q 上，Mojo（**6.65 ms**）与 Weft（**13.05 ms**）显著快于 ATen（**103.07 ms / 98.28 ms**）；RTX 5090 D 上，Triton（**272.38 µs**）与 cuTile（**165.86 µs**）慢于 Inductor（**102.37 / 102.05 µs**），占全部五出口 3 个慢项中的 2 项（另 1 项为 MLU370 `embedding_bag`：**3,999 µs** 对 Torch **2,906 µs**）。
+- **`rms_norm_backward`**（4096×4096 BF16，最新加入计分板的 workload）：计分板记录中，Xeon 8470Q 上 Mojo（**6.65 ms**）与 Weft（**13.05 ms**）显著快于 ATen（**103.07 / 98.28 ms**）。之后，共用代价模型加入了两阶段列归约和连续列 SIMD，同轮复测结果：
+  - RTX 5090 D：Triton **102.40 µs**、cuTile **103.97 µs**，与 Inductor（**102.37 µs**）持平，原先是 272 / 166 µs；
+  - Xeon（0–7 核）：Weft **3.73 ms**、Mojo **4.37 ms**，均快于 Inductor（**8.47 ms**）。
 
 ## 配合 agent 使用
 
