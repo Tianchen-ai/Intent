@@ -1,7 +1,13 @@
 """Numerical examples from the handbook. Run on a CUDA GPU with Triton."""
+from pathlib import Path
+import sys
 import torch
 import intentdsl as I
-from intentdsl import examples as ops
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+import examples as ops
 
 
 def check(op, args, expected):
