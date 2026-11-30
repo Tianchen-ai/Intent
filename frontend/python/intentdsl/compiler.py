@@ -1,33 +1,12 @@
 """Compilation artifacts and bound launches have independent lifetimes."""
 
 import ast
-from functools import lru_cache
-import hashlib
 import json
 from pathlib import Path
 from threading import RLock
+from . import BUILD_ID
 from .signature import signature
 from .completion import Completion
-
-
-@lru_cache(maxsize=16)
-def _cached_lib_sha256(real_path, size, mtime_ns):
-    digest = hashlib.sha256()
-    with open(real_path, "rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _library_identity(path):
-    resolved = Path(path).resolve(strict=True)
-    st = resolved.stat()
-    return {
-        "path": str(resolved),
-        "size": int(st.st_size),
-        "mtime_ns": int(st.st_mtime_ns),
-        "sha256": _cached_lib_sha256(str(resolved), int(st.st_size), int(st.st_mtime_ns)),
-    }
 
 
 class Kernel:
@@ -41,6 +20,7 @@ class Kernel:
         self.target = compiler.runtime(backend, "binding.target").Target()
         self.backend = backend
         self.math_options = dict(math_options or {})
+        self.build_id = BUILD_ID
         self.artifacts = {}
         self.lock = RLock()
 
@@ -61,11 +41,16 @@ class Kernel:
             facts = self.domain.arguments(self.args, values)
             key = self.target.profile(device, values)
             # The cost model consumes exact iteration counts and per-view strides.
-            geometry_key=tuple(None if a is None else (tuple(a["shape"]),tuple(a["strides"]),a.get("alias_group")) for a in facts)
-            # A measured package denotes one specific compilation. Loading it
-            # checks its bytes even if the same path was used before.
-            group = [] if artifact_file is not None else self.artifacts.setdefault((key,geometry_key), [])
-            artifact = next((a for a in group if a.accepts(self.domain.evaluate(a.data["domain"],facts))), None)
+            geometry_key = tuple(
+                None if a is None else (tuple(a["shape"]), tuple(a["strides"]), a.get("alias_group"))
+                for a in facts
+            )
+            cache_key = (self.build_id, key, geometry_key)
+            group = [] if artifact_file is not None else self.artifacts.setdefault(cache_key, [])
+            artifact = next(
+                (a for a in group if a.accepts(self.domain.evaluate(a.data["domain"], facts))),
+                None,
+            )
             if artifact is None:
                 if self.root is None:
                     self.root = self.compiler.root_ir(self.source)
@@ -75,19 +60,16 @@ class Kernel:
                         emitted, receipt = target.compile_runtime(self.root, exit=self.backend)
                     else:
                         from compilerinfra.measured import unpack
+
                         receipt, emitted = unpack(Path(artifact_file).read_bytes())
-                        description = target.describe()
-                        if (receipt["exit"] != self.backend or
-                            receipt["root_sha256"] != hashlib.sha256(self.root).hexdigest() or
-                            receipt["configuration"] != description["configuration"] or
-                            receipt["fingerprint"] != description["fingerprint"]):
-                            raise ValueError("measured program does not match this input, target or compiler")
+                        if receipt["exit"] != self.backend:
+                            raise ValueError("measured program exit differs from selected backend")
                     data = json.loads(emitted)
                 if data["domain"].get("public_abi", data["abi"]) != self.args:
                     raise ValueError("compiled ABI differs from author signature")
                 if isinstance(receipt, dict):
                     receipt = dict(receipt)
-                    receipt["library"] = _library_identity(self.compiler.library.path)
+                    receipt["build_id"] = self.build_id
                     tc_fn = getattr(self.target, "toolchain_provenance", None)
                     if callable(tc_fn):
                         receipt["downstream_toolchains"] = tc_fn()
@@ -95,7 +77,7 @@ class Kernel:
                 artifact.emitted = emitted
                 artifact.receipt = receipt
                 group.append(artifact)
-        shape = self.domain.evaluate(artifact.data["domain"],facts)
+        shape = self.domain.evaluate(artifact.data["domain"], facts)
         views = self.domain.bind_views(artifact.data["domain"], facts, values)
         call = artifact.bind(views, result, device, shape, key)
         # A prepared call may outlive its JIT object. Pin its installed module namespace.

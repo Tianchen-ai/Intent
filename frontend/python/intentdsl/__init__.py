@@ -15,6 +15,11 @@ try:
 except Exception:
     __version__ = "2.1.0"
 
+try:
+    from ._build_id import BUILD_ID
+except ImportError:
+    BUILD_ID = __version__
+
 
 class _Direction:
     def __class_getitem__(cls, item):
