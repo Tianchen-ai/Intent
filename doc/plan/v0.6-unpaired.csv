@@ -62,6 +62,7 @@ mlu370,bangc,program/paged_decode,author,缺参照实现,旧 Bench 未登记或�
 mlu370,bangc,program/q4_projection,author,缺参照实现,旧 Bench 未登记或未调度同设备完整调用,补齐,aten:source,作者默认
 mlu370,bangc,program/ragged_gemm,author,缺参照实现,旧 Bench 未登记或未调度同设备完整调用,补齐,aten:source,作者默认
 mlu370,bangc,program/swiglu,author,参照跑不了,torch preparation_failed,参照跑不了,,MLU370 上该输入所需的 CNNL BF16 primitive 不受支持
+mlu370,bangc,rms_norm_backward,4096x4096-bf16,参照跑不了,torch execution_failed,参照跑不了,,MLU370 上该输入所需的 CNNL BF16 primitive 不受支持
 x86-mojo,mojo,corpus/cutile/grouped_flash_decode,B8-QH32-KVH8-S8192-D128-bf16,缺参照实现,旧 Bench 未登记或未调度同设备完整调用,补齐,aten:cpu,作者默认
 x86-mojo,mojo,corpus/mojo/dropout_residual_rms_norm,4096x4096-bf16-seed17-p0.1-8cores-host,缺参照实现,旧 Bench 未登记或未调度同设备完整调用,补齐,aten:cpu,作者默认
 x86-mojo,mojo,corpus/mojo/paged_mla_decode_partials,B8-HQ128-HK1-K8192-C512-R64-page16-split8-f16-8cores-host,缺参照实现,旧 Bench 未登记或未调度同设备完整调用,补齐,aten:cpu,作者默认
