@@ -2479,7 +2479,7 @@ llvm::Error describeMojoOrderedPackage(func::FuncOp fn, Operation &prog,
   if (!abi)
     return abi.takeError();
   int64_t grain = prog.getAttrOfType<IntegerAttr>("grain").getInt();
-  out << llvm::json::Value(llvm::json::Object{
+  llvm::json::Object obj{
       {"version", 2},
       {"fp_contract", fn->getAttrOfType<StringAttr>("mojo_row.fp_contract").str()},
       {"abi", std::move(*abi)},
@@ -2487,11 +2487,12 @@ llvm::Error describeMojoOrderedPackage(func::FuncOp fn, Operation &prog,
       {"rows",
        llvm::json::Array{llvm::json::Object{{"grain", grain}, {"columns", 1}}}},
       {"returns_status", true},
-      {"sibling_fold", fn->getAttrOfType<StringAttr>("cpu.sibling_fold") ?
-          fn->getAttrOfType<StringAttr>("cpu.sibling_fold").str() : ""},
       {"onednn", prog.hasAttr("brgemm")},
       {"source", ""},
-      {"host", ""}});
+      {"host", ""}};
+  if (auto fold = fn->getAttrOfType<StringAttr>("cpu.sibling_fold"))
+    obj["sibling_fold"] = fold.str();
+  out << llvm::json::Value(std::move(obj));
   return llvm::Error::success();
 }
 

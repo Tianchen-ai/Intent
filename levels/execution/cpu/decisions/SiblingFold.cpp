@@ -20,10 +20,31 @@ void describeSiblingFold(Operation &space, func::FuncOp fn,
   if (!fold || fold->nativeBf16 || !fold->monotoneBound)
     return;
   auto &p = *fold;
+  // This matrix implementation widens FP16 exactly and narrows in RN mode.
+  // Only exp2 has an implementation of a local flush-to-zero contract.
+  if (space
+          .walk([&](Operation *op) {
+            auto local = op->getAttrOfType<StringAttr>("denormal-fp-math");
+            if (local && !isa<math::Exp2Op>(op) && local != "ieee" &&
+                local != "ieee,ieee")
+              return WalkResult::interrupt();
+            auto trunc = dyn_cast<arith::TruncFOp>(op);
+            if (trunc && trunc.getRoundingmode() &&
+                trunc.getRoundingmode() != arith::RoundingMode::to_nearest_even)
+              return WalkResult::interrupt();
+            return WalkResult::advance();
+          })
+          .wasInterrupted())
+    return;
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef();
-  for (auto [i, axis] : llvm::enumerate(axes))
-    if (axis != int64_t(i))
+  Array owners;
+  for (auto [i, axis] : llvm::enumerate(axes)) {
+    auto *dims = facts.shapeOf(space.getOperand(i));
+    if (axis != int64_t(i) || !dims || i >= dims->size() ||
+        !(*dims)[i].getAsInteger())
       return;
+    owners.push_back(*(*dims)[i].getAsInteger());
+  }
   if (p.prefix && !p.rectangular) {
     auto branch = p.loop.getUpperBound().getDefiningOp<scf::IfOp>();
     if (!branch)
@@ -46,7 +67,7 @@ void describeSiblingFold(Operation &space, func::FuncOp fn,
     }
     auto *op = v.getDefiningOp();
     if (auto f = op->getAttrOfType<FloatAttr>("value");
-        f && isa<arith::ConstantOp>(op))
+        f && isa<arith::ConstantOp>(op) && v.getType().isF32())
       return Array{"bits", f.getValue().bitcastToAPInt().getZExtValue()};
     StringRef kind = op->getName().stripDialect();
     if (kind == "slice_read" || isa<memref::LoadOp>(op)) {
@@ -65,6 +86,8 @@ void describeSiblingFold(Operation &space, func::FuncOp fn,
     }
     if (!isa<arith::AddFOp, arith::MulFOp, arith::SubFOp, math::Exp2Op,
              arith::TruncFOp, arith::ExtFOp>(op))
+      return nullptr;
+    if (!isa<arith::TruncFOp>(op) && !v.getType().isF32())
       return nullptr;
     Array args{kind.str()};
     if (isa<math::Exp2Op>(op)) {
@@ -88,7 +111,11 @@ void describeSiblingFold(Operation &space, func::FuncOp fn,
       auto *splat = mul.getRhs().getDefiningOp();
       if (!splat || splat->getName().stripDialect() != "lane_splat")
         return;
-      scale = expr(expr, splat->getOperand(0));
+      Value factor = splat->getOperand(0);
+      if (!isa<BlockArgument>(factor) &&
+          !factor.getDefiningOp<arith::ConstantOp>())
+        return;
+      scale = expr(expr, factor);
       if (scale.kind() != llvm::json::Value::Array)
         return;
       result = mul.getLhs();
@@ -121,6 +148,7 @@ void describeSiblingFold(Operation &space, func::FuncOp fn,
                                     : p.prefix    ? "prefix"
                                                   : "suffix"},
                          {"steps", p.steps},
+                         {"owners", std::move(owners)},
                          {"depth", p.depth},
                          {"outputs", std::move(outputs)},
                          {"rates", Array(rates.asArrayRef())}});

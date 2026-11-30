@@ -40,6 +40,19 @@ def compose_siblings(calls, labels):
 
 
 def _join(calls, a, b):
+    if a["domain"] == b["domain"] == "rectangle":
+        options = [_bind_domains(calls, a, b, axes) for axes in ((0, 0), (0, 1))]
+        return min(
+            (g for g in options if g is not None),
+            key=lambda g: g.plan["shared_cost"],
+            default=None,
+        )
+    return _bind_domains(
+        calls, a, b, tuple(int(m["domain"] == "suffix") for m in (a, b))
+    )
+
+
+def _bind_domains(calls, a, b, axes):
     from runtime.cpu.launch.sibling_native import provider, SiblingCall
 
     if a["depth"] != b["depth"] or calls[0].scope != calls[1].scope:
@@ -59,11 +72,7 @@ def _join(calls, a, b):
     shape = [None, None]
     planes = None
     for member, (call, summary) in enumerate(zip(calls, (a, b))):
-        axis = (
-            member
-            if domains == ("rectangle", "rectangle")
-            else int(summary["domain"] == "suffix")
-        )
+        axis = axes[member]
         mapping = []
         seen = set()
         for value, arg in zip(
@@ -122,7 +131,7 @@ def _join(calls, a, b):
         for out in summary["outputs"]:
             dst = mapping[out["dst"]]
             dims = views[dst].shape
-            if len(dims) < 2 or dims[-1] != depth:
+            if len(dims) < 2 or dims != (*summary["owners"], depth):
                 return None
             if planes is None:
                 planes = dims[:-2]
@@ -181,6 +190,21 @@ def _join(calls, a, b):
     lib = provider()
     if lib is None:
         return None
+    weights = list(dict.fromkeys(o[3] for o in outputs))
+    dependencies = {}
+    exponent_rows = {}
+    for i, (op, *args) in expressions.items():
+        if op == "exp2":
+            arg = args[1]
+            exponent_rows[i] = sorted(dependencies[arg] | {arg})
+        deps = set(args) if op in ("mulf", "addf", "subf", "truncf", "extf") else set()
+        dependencies[i] = deps.union(*(dependencies[k] for k in deps))
+    plan.update(
+        score_dots=sorted(set.union(*member_dots)),
+        weights=weights,
+        exponent_rows=exponent_rows,
+        weight_code=sorted(set(weights).union(*(dependencies[k] for k in weights))),
+    )
     return SiblingCall(
         calls, slots, views, list(expressions.values()), outputs, plan, lib
     )

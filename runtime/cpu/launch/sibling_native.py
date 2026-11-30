@@ -51,8 +51,7 @@ def provider():
 def render(nodes, outputs, p, views):
     # All slot and instruction indices originate in the bound plan. These lists
     # have fixed topological order, including explicit f16 rounding points.
-    dots = [i for i, e in enumerate(nodes) if e[0] == "dot"]
-    weights = list(dict.fromkeys(o[3] for o in outputs))
+    dots, weights = p["score_dots"], p["weights"]
     size = (p["q"], p["k"])
     members = []
     for i, v in enumerate(views):
@@ -77,7 +76,6 @@ def render(nodes, outputs, p, views):
     scratch = []
     # Evaluate each exponential on a contiguous row. The final SIMD loop
     # consumes that row for every output using this expression.
-    dependencies = {}
     statements = {}
     for i, (op, *args) in enumerate(nodes):
         if op == "row":
@@ -94,7 +92,7 @@ def render(nodes, outputs, p, views):
         elif op == "exp2":
             mode, arg = args
             scratch.append(f"float e{i}[Plan::n];")
-            body = [statements[k] for k in sorted(dependencies[arg] | {arg})]
+            body = [statements[k] for k in p["exponent_rows"][i]]
             pre_exp.append(
                 f"for(int j=0;j<n;++j) {{ {''.join(body)} e{i}[j]=v{arg}; }} exp2_row(e{i},n);"
             )
@@ -108,10 +106,7 @@ def render(nodes, outputs, p, views):
         if op == "exp2" and mode.split(",")[0] in ("preserve-sign", "positive-zero"):
             pointwise[-1] = f"float v{i}={value}; if(v{i}<0x1p-126f) v{i}=0.f;"
         statements[i] = pointwise[-1]
-        deps = set(args) if op in ("mulf", "addf", "subf", "truncf", "extf") else set()
-        dependencies[i] = deps.union(*(dependencies[k] for k in deps))
-    needed = set(weights).union(*(dependencies[k] for k in weights))
-    pointwise = [statements[k] for k in sorted(needed)]
+    pointwise = [statements[k] for k in p["weight_code"]]
     for j, i in enumerate(weights):
         pointwise.append(f"W[{j}*m*n+i*n+j]=(!causal || q+i>=k+j)?v{i}:half(0);")
     updates = []

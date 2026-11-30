@@ -4877,8 +4877,6 @@ llvm::Error describeWeftOrderedPackage(func::FuncOp fn, Operation &prog,
       {"version", 3},
       {"abi", std::move(*parsedAbi)},
       {"native_symbol", "owner_task_instance"},
-      {"sibling_fold", fn->getAttrOfType<StringAttr>("cpu.sibling_fold") ?
-          fn->getAttrOfType<StringAttr>("cpu.sibling_fold").str() : ""},
       {"shape_parameters", std::move(shapeParams)},
       {"task_ranks", std::move(ranks)},
       {"domain", intentdsl::publishDomain(fn)},
@@ -4886,6 +4884,8 @@ llvm::Error describeWeftOrderedPackage(func::FuncOp fn, Operation &prog,
        llvm::json::Array{llvm::json::Object{{"grain", grain}, {"columns", 1}}}}};
   if (!compact.empty())
     obj["contiguous_slots"] = std::move(compact);
+  if (auto fold = fn->getAttrOfType<StringAttr>("cpu.sibling_fold"))
+    obj["sibling_fold"] = fold.str();
   os << llvm::json::Value(std::move(obj));
   return llvm::Error::success();
 }
