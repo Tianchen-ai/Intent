@@ -46,6 +46,7 @@ class WeftHostVariants(HostVariants):
         from copy import copy
         artifact = Artifact(self.artifact.data, self.artifact.info, self.artifact.workers)
         artifact.receipt = self.artifact.receipt
+        artifact.emitted = self.artifact.emitted
         artifact.host_compiler = compiler
         call = copy(self)
         call.artifact = artifact

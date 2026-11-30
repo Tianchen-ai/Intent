@@ -9,7 +9,8 @@ using Array = llvm::json::Array;
 
 // Export only a completely represented member. Program composition unifies its
 // local slot numbers with actual bound views before interning expressions.
-void describeSiblingFold(Operation &space, func::FuncOp fn, const CallFacts &facts) {
+void describeSiblingFold(Operation &space, func::FuncOp fn,
+                         const CallFacts &facts) {
   auto rates = fn->getAttrOfType<DenseF64ArrayAttr>("cpu.fold_rates");
   auto mode = fn->getAttrOfType<StringAttr>("denormal-fp-math");
   if (!rates || !space.hasAttr("cpu.fold_panel") ||
@@ -21,15 +22,20 @@ void describeSiblingFold(Operation &space, func::FuncOp fn, const CallFacts &fac
   auto &p = *fold;
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef();
   for (auto [i, axis] : llvm::enumerate(axes))
-    if (axis != int64_t(i)) return;
+    if (axis != int64_t(i))
+      return;
   if (p.prefix && !p.rectangular) {
     auto branch = p.loop.getUpperBound().getDefiningOp<scf::IfOp>();
-    if (!branch) return;
+    if (!branch)
+      return;
     auto result = cast<OpResult>(p.loop.getUpperBound()).getResultNumber();
-    auto limit = branch.elseYield().getOperand(result).getDefiningOp<memref::DimOp>();
-    if (!limit || !limit.getConstantIndex()) return;
+    auto limit =
+        branch.elseYield().getOperand(result).getDefiningOp<memref::DimOp>();
+    if (!limit || !limit.getConstantIndex())
+      return;
     auto *dims = facts.shapeOf(limit.getSource());
-    if (!dims || (*dims)[*limit.getConstantIndex()].getAsInteger() != p.steps) return;
+    if (!dims || (*dims)[*limit.getConstantIndex()].getAsInteger() != p.steps)
+      return;
   }
   auto outer = space.getRegion(0).front().getArguments().drop_back();
   auto expr = [&](auto &self, Value v) -> llvm::json::Value {
@@ -39,63 +45,85 @@ void describeSiblingFold(Operation &space, func::FuncOp fn, const CallFacts &fac
       return nullptr;
     }
     auto *op = v.getDefiningOp();
-    if (auto f = op->getAttrOfType<FloatAttr>("value"); f && isa<arith::ConstantOp>(op))
+    if (auto f = op->getAttrOfType<FloatAttr>("value");
+        f && isa<arith::ConstantOp>(op))
       return Array{"bits", f.getValue().bitcastToAPInt().getZExtValue()};
     StringRef kind = op->getName().stripDialect();
     if (kind == "slice_read" || isa<memref::LoadOp>(op)) {
       auto coords = op->getOperands().drop_front();
-      if (coords.empty() || !llvm::equal(coords.drop_back(), outer)) return nullptr;
+      if (coords.empty() || !llvm::equal(coords.drop_back(), outer))
+        return nullptr;
       auto slot = cast<BlockArgument>(op->getOperand(0)).getArgNumber();
       return Array{kind == "slice_read" ? "row" : "load", slot,
                    coords.back() == p.owner ? "owner" : "step"};
     }
     if (kind == "lane_sum") {
       auto operands = op->getOperand(0).getDefiningOp()->getOperands();
-      return Array{"dot", self(self, operands[0].getDefiningOp()->getOperand(0)),
+      return Array{"dot",
+                   self(self, operands[0].getDefiningOp()->getOperand(0)),
                    self(self, operands[1].getDefiningOp()->getOperand(0))};
     }
     if (!isa<arith::AddFOp, arith::MulFOp, arith::SubFOp, math::Exp2Op,
-             arith::TruncFOp, arith::ExtFOp>(op)) return nullptr;
+             arith::TruncFOp, arith::ExtFOp>(op))
+      return nullptr;
     Array args{kind.str()};
     if (isa<math::Exp2Op>(op)) {
       auto mode = op->getAttrOfType<StringAttr>("denormal-fp-math");
       args.push_back(mode ? mode.str() : "ieee");
     }
-    for (auto input : op->getOperands()) args.push_back(self(self,input));
+    for (auto input : op->getOperands())
+      args.push_back(self(self, input));
     return args;
   };
   Array outputs;
   for (auto &op : space.getRegion(0).front()) {
-    if (op.getName().stripDialect() != "slice_write") continue;
+    if (op.getName().stripDialect() != "slice_write")
+      continue;
     auto narrow = op.getOperand(0).getDefiningOp<arith::TruncFOp>();
-    if (!narrow || !getElementTypeOrSelf(narrow.getType()).isF16()) return;
+    if (!narrow || !getElementTypeOrSelf(narrow.getType()).isF16())
+      return;
     Value result = narrow.getIn();
     llvm::json::Value scale = nullptr;
     if (auto mul = result.getDefiningOp<arith::MulFOp>()) {
       auto *splat = mul.getRhs().getDefiningOp();
-      if (!splat || splat->getName().stripDialect() != "lane_splat") return;
+      if (!splat || splat->getName().stripDialect() != "lane_splat")
+        return;
       scale = expr(expr, splat->getOperand(0));
-      if (scale.kind() != llvm::json::Value::Array) return;
+      if (scale.kind() != llvm::json::Value::Array)
+        return;
       result = mul.getLhs();
     }
     auto carry = dyn_cast<OpResult>(result);
-    if (!carry || carry.getOwner() != p.loop.getOperation()) return;
-    auto sum = p.loop.getBody()->getTerminator()->getOperand(carry.getResultNumber())
+    if (!carry || carry.getOwner() != p.loop.getOperation())
+      return;
+    auto sum = p.loop.getBody()
+                   ->getTerminator()
+                   ->getOperand(carry.getResultNumber())
                    .getDefiningOp<arith::AddFOp>();
     auto product = sum.getRhs().getDefiningOp<arith::MulFOp>();
     Value data = product.getLhs().getDefiningOp()->getOperand(0);
-    Value weight = product.getRhs().getDefiningOp()->getOperand(0)
-                       .getDefiningOp<arith::ExtFOp>().getIn();
+    Value weight = product.getRhs()
+                       .getDefiningOp()
+                       ->getOperand(0)
+                       .getDefiningOp<arith::ExtFOp>()
+                       .getIn();
     outputs.push_back(llvm::json::Object{
         {"dst", cast<BlockArgument>(op.getOperand(1)).getArgNumber()},
-        {"row", expr(expr, data)}, {"weight", expr(expr, weight)}, {"scale", std::move(scale)}});
+        {"row", expr(expr, data)},
+        {"weight", expr(expr, weight)},
+        {"scale", std::move(scale)}});
   }
-  if (outputs.empty()) return;
+  if (outputs.empty())
+    return;
   std::string text;
-  llvm::raw_string_ostream(text) << llvm::json::Value(llvm::json::Object{
-      {"domain", p.rectangular ? "rectangle" : p.prefix ? "prefix" : "suffix"},
-      {"steps", p.steps}, {"depth", p.depth}, {"outputs", std::move(outputs)},
-      {"rates", Array(rates.asArrayRef())}});
+  llvm::raw_string_ostream(text) << llvm::json::Value(
+      llvm::json::Object{{"domain", p.rectangular ? "rectangle"
+                                    : p.prefix    ? "prefix"
+                                                  : "suffix"},
+                         {"steps", p.steps},
+                         {"depth", p.depth},
+                         {"outputs", std::move(outputs)},
+                         {"rates", Array(rates.asArrayRef())}});
   fn->setAttr("cpu.sibling_fold", StringAttr::get(fn.getContext(), text));
 }
 } // namespace intentdsl::cpu
