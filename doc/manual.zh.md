@@ -9,7 +9,7 @@ intentdsl setup --backend triton
 intentdsl doctor --backend triton
 ```
 
-setup 检查资产和前端；doctor 报告所选出口的依赖与设备状态。GPU Triton 和 CPU triton-weft 使用不同虚拟环境。
+setup 检查资产和前端；doctor 报告所选出口的依赖与设备状态。上游 GPU `triton` 与 CPU `triton-weft`（`weft-core`）采用独立命名空间，可在同一虚拟环境中共同安装（`python -m pip install "intentdsl[cuda,cpu]"`）。
 
 | 后端 (`backend`) | 执行设备 | 外部工具链与运行时依赖 |
 |---|---|---|

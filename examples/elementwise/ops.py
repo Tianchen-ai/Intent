@@ -10,6 +10,12 @@ def relu(x: I.In[I.f16, ("M", "N")], out: I.Out[I.f16, ("M", "N")]):
 
 
 @I.kernel
+def relu_f32(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
+    for row in I.parallel(x.dim(0)):
+        out[row, :] = I.maximum(x[row, :], I.cast(0.0, I.f32))
+
+
+@I.kernel
 def transpose(x: I.In[I.f16, ("M", "N")], out: I.Out[I.f16, ("N", "M")]):
     for row in I.parallel(x.dim(0)):
         out[:, row] = x[row, :]

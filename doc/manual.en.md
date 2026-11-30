@@ -9,7 +9,7 @@ intentdsl setup --backend triton
 intentdsl doctor --backend triton
 ```
 
-Setup verifies the assets and frontend. Doctor reports the selected backend’s dependencies and device. Install GPU Triton and CPU triton-weft in separate environments.
+Setup verifies the assets and frontend. Doctor reports the selected backend’s dependencies and device. Upstream GPU `triton` and CPU `triton-weft` (`weft-core`) use distinct Python namespaces and install together in a single virtual environment (`python -m pip install "intentdsl[cuda,cpu]"`).
 
 | Backend (`backend`) | Execution Device | External Toolchains & Runtime Libraries |
 |---|---|---|

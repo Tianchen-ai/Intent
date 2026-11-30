@@ -54,3 +54,22 @@ sdist.exclude = [
 provider = "version_provider"
 provider-path = "cmake"
 version = "2.1.0"
+
+[tool.cibuildwheel]
+build = "cp310-manylinux_x86_64"
+skip = ["*-musllinux_*"]
+build-verbosity = 1
+
+[tool.cibuildwheel.linux]
+archs = ["x86_64"]
+manylinux-x86_64-image = "manylinux_2_28"
+before-all = "bash {project}/cmake/cibw_before_all.sh {project}"
+repair-wheel-command = [
+  "auditwheel show {wheel}",
+  "auditwheel repair --only-plat --plat {plat} --exclude libintentdsl.so -w {dest_dir} {wheel}",
+]
+
+[tool.cibuildwheel.linux.environment]
+CI_RELEASE_BUILD = "1"
+INTENTDSL_RELEASE_BUILD = "1"
+CMAKE_ARGS = "-DCompilerInfra_DIR=/tmp/cibw-sdk/lib/cmake/CompilerInfra -DMLIR_DIR=/tmp/cibw-llvm/lib/cmake/mlir -DLLVM_DIR=/tmp/cibw-llvm/lib/cmake/llvm"

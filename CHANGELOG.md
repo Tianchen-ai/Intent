@@ -7,9 +7,9 @@
 - Relocate all domain operators and showcase scripts under `examples/<domain>/` and minimal IR reproducers under `test/<domain>/`, keeping the importable `intentdsl` core focused on language capture, compiler bindings, diagnostics (`setup`, `doctor`, `manual`), and runtime execution.
 - Unify bilingual MkDocs documentation and homepage scoreboard summaries from a single source with automated drift checks.
 
-### Direct `pip install` (`manylinux_2_28_x86_64`)
-- Switch packaging to `scikit-build-core` and ship a single self-contained `intentdsl-2.1.0-py3-none-manylinux_2_28_x86_64.whl` bundling all five exits' compilation units (`triton`, `cutile`, `mojo`, `weft`, `bangc`) with statically linked MLIR 20.1.8 and hidden internal symbols (exporting only the 12 `ci_*` C ABI entry points).
-- Provide backend extras—`[cuda]` (`torch`, `triton`), `[cutile]` (`cuda-tile`), and `[cpu]` (`weft-core`, `triton-weft`, coexisting with GPU `triton` in the same environment); MLU370 hosts install the exact same wheel alongside host NeuWare and `torch_mlu`, SG2044 `riscv64` hosts install `triton-weft` (`manylinux_2_38_riscv64` `weft-core`, with `pip >= 24.2`), and Mojo is probed via `intentdsl doctor`.
+### Direct `pip install` (`manylinux_2_28_x86_64` & `manylinux_2_38_riscv64`)
+- Switch packaging to `scikit-build-core` + `cibuildwheel` and ship self-contained `intentdsl-2.1.0-py3-none-manylinux_2_28_x86_64.whl` and `intentdsl-2.1.0-py3-none-manylinux_2_38_riscv64.whl` wheels bundling all five exits' compilation units (`triton`, `cutile`, `mojo`, `weft`, `bangc`) with statically linked MLIR 20.1.8 and hidden internal symbols (exporting only the 12 `ci_*` C ABI entry points).
+- Provide backend extras—`[cuda]` (`torch`, `triton`), `[cutile]` (`cuda-tile`), and `[cpu]` (`weft-core`, `triton-weft`, coexisting with GPU `triton` in the same virtual environment); MLU370 hosts install the `manylinux_2_28_x86_64` wheel alongside host NeuWare and `torch_mlu`, SG2044 `riscv64` hosts install `"intentdsl[cpu]"` natively (with `pip >= 24.2`), and Mojo is probed via `intentdsl doctor`.
 
 ### Native PyTorch Integration
 - Integrate compiled `@I.kernel` and `@I.program` callables natively with PyTorch:

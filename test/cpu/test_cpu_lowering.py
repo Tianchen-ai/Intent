@@ -879,3 +879,62 @@ def test_weft_native_and_explicit_ieee_bf16_dot(stage, monkeypatch):
         is_causal=True, scale=1.0,
     )
     assert int(reference[0, 0, row, 0].view(torch.int16)) == native
+
+
+def test_mojo_q4_projection_host_packs_exact_q8_records(tmp_path):
+    """Mojo host wrapper must pack Q8_K activation records identically to GGML (including ties and bsums)."""
+    import ctypes
+    import subprocess
+    import numpy as np
+    import intentdsl as I
+    import examples
+
+    library, Compiler = _require_compiler()
+    x = np.random.default_rng(713).normal(size=(20, 256)).astype(np.float32)
+    x[0] = -0.0
+    for i, first in enumerate((127.0, -127.0), 1):
+        x[i, :6] = [first, -first, 0.5, -0.5, 1.5, -1.5]
+
+    extreme = x[np.arange(len(x)), np.abs(x).argmax(axis=1)]
+    inv = np.divide(np.float32(-127), extreme, out=np.zeros_like(extreme), where=extreme != 0)
+    scale = np.divide(np.float32(1), inv, out=np.zeros_like(inv), where=inv != 0)
+    codes = np.clip(np.rint(x * inv[:, None]), -128, 127).astype(np.int8)
+    sums = codes.reshape(-1, 16, 16).sum(axis=2, dtype=np.int16)
+    reference = np.concatenate(
+        (scale.astype("<f4").view(np.uint8).reshape(-1, 4), codes.view(np.uint8), sums.astype("<i2").view(np.int8).view(np.uint8)),
+        axis=1,
+    )
+
+    records = np.zeros((1, len(x), 144), dtype=np.uint8)
+    opts = {
+        "vector_bits": 256,
+        "workers": 1,
+        "onednn_runtime": False,
+        "calibration": "x86-1c",
+        "arguments": [
+            {"shape": [1, len(x), 144], "strides": [len(x) * 144, 144, 1]},
+            {"shape": [len(x), 256], "strides": [256, 1]},
+            {"shape": [1], "strides": [1]},
+        ],
+    }
+    with Compiler(library) as base, base.derive({"exits": {"mojo": {"options": opts}}}) as cc:
+        emitted, _ = cc.compile_runtime(base.root_ir(examples.q4_projection.source), exit="mojo")
+
+    host = tmp_path / "entry.c"
+    host.write_text(
+        json.loads(emitted)["host"]
+        + f"\nint32_t intent_panel(void *w, void *packed, void *out, int64_t m, int64_t n)"
+        + f" {{ memcpy(out, packed, {reference.nbytes}); return 0; }}\n"
+    )
+    so_path = tmp_path / "entry.so"
+    subprocess.run(["cc", "-O3", "-fopenmp", "-shared", "-fPIC", str(host), "-o", str(so_path)], check=True)
+    entry = ctypes.CDLL(str(so_path)).intent_entry
+    ptr, idx = ctypes.c_void_p, ctypes.c_int64
+    entry.argtypes = [ptr, *([idx] * 5), ptr, idx, idx, ptr, *([idx] * 6)]
+    entry.restype = ctypes.c_int
+    actual = np.empty_like(reference)
+    assert entry(
+        records.ctypes.data, 1, len(x), len(x) * 144, 144, 1,
+        x.ctypes.data, 256, 1, actual.ctypes.data, 1, 1, 1, 1, 1, 1,
+    ) == 0
+    np.testing.assert_array_equal(actual, reference)

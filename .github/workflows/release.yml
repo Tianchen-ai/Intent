@@ -6,17 +6,21 @@ on:
         description: 'Publish built intentdsl distributions to PyPI'
         type: boolean
         default: false
+      include_riscv64:
+        description: 'Build native manylinux_2_38_riscv64 wheel on self-hosted rvv runner'
+        type: boolean
+        default: false
       compilerinfra_ref:
         description: 'Tianchen-ai/compilerinfra git ref to build static SDK from'
         type: string
         default: main
       auth_method:
-        description: 'PyPI authentication method (oidc Trusted Publisher or PYPI_API_TOKEN secret)'
+        description: 'PyPI authentication method (PYPI_API_TOKEN secret by default, or oidc Trusted Publisher)'
         type: choice
         options:
-          - oidc
           - token
-        default: oidc
+          - oidc
+        default: token
   push:
     tags:
       - 'v*'
@@ -25,7 +29,27 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  build-sdist:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip build twine
+      - name: Build intentdsl sdist
+        env:
+          CI_RELEASE_BUILD: '1'
+          INTENTDSL_RELEASE_BUILD: '1'
+        run: |
+          python -m build . --sdist --outdir dist
+          twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intentdsl-sdist
+          path: dist/*.tar.gz
+
+  build-wheels-x86_64:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -39,88 +63,75 @@ jobs:
           repository: Tianchen-ai/compilerinfra
           ref: ${{ inputs.compilerinfra_ref || 'main' }}
           path: compilerinfra
-      - name: Build sdist and manylinux_2_28_x86_64 wheel
-        run: |
-          mkdir -p dist
-          docker run --rm \
-            -v "$PWD/intent:/intent:ro" \
-            -v "$PWD/compilerinfra:/compilerinfra:ro" \
-            -v "$PWD/dist:/dist" \
-            quay.io/pypa/manylinux_2_28_x86_64:latest \
-            bash -lc '
-              set -euo pipefail
-              WORK=/tmp/intent-ml228
-              mkdir -p "$WORK"
-              PY=/opt/python/cp310-cp310/bin/python
-              "$PY" -m venv "$WORK/venv"
-              "$WORK/venv/bin/pip" install -q --upgrade pip ninja "scikit-build-core>=0.10" build wheel packaging
-              export PATH="$WORK/venv/bin:$PATH"
-
-              curl -fL --retry 3 -o "$WORK/llvm-20.1.8.tar.xz" \
-                https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/llvm-project-20.1.8.src.tar.xz
-              mkdir -p "$WORK/llvm-src"
-              tar -xJf "$WORK/llvm-20.1.8.tar.xz" -C "$WORK/llvm-src" --strip-components=1
-
-              cmake -S "$WORK/llvm-src/llvm" -B "$WORK/llvm-build" -G Ninja \
-                -DCMAKE_BUILD_TYPE=Release \
-                -DCMAKE_INSTALL_PREFIX="$WORK/llvm" \
-                -DCMAKE_INSTALL_LIBDIR=lib \
-                -DLLVM_TARGETS_TO_BUILD="" \
-                -DLLVM_ENABLE_PROJECTS="mlir" \
-                -DBUILD_SHARED_LIBS=OFF \
-                -DLLVM_LINK_LLVM_DYLIB=OFF \
-                -DMLIR_LINK_MLIR_DYLIB=OFF \
-                -DMLIR_BUILD_MLIR_C_DYLIB=OFF \
-                -DMLIR_ENABLE_EXECUTION_ENGINE=OFF \
-                -DLLVM_ENABLE_ZSTD=OFF \
-                -DLLVM_ENABLE_ZLIB=OFF \
-                -DLLVM_ENABLE_TERMINFO=OFF \
-                -DLLVM_ENABLE_LIBXML2=OFF \
-                -DLLVM_ENABLE_LIBEDIT=OFF \
-                -DLLVM_ENABLE_BACKTRACES=OFF \
-                -DLLVM_INCLUDE_TESTS=OFF \
-                -DLLVM_INCLUDE_BENCHMARKS=OFF \
-                -DLLVM_INCLUDE_EXAMPLES=OFF \
-                -DLLVM_INCLUDE_DOCS=OFF \
-                -DMLIR_INCLUDE_TESTS=OFF \
-                -DMLIR_INCLUDE_INTEGRATION_TESTS=OFF \
-                -DCMAKE_POSITION_INDEPENDENT_CODE=ON
-              cmake --build "$WORK/llvm-build" --parallel 4
-              cmake --install "$WORK/llvm-build"
-              rm -rf "$WORK/llvm-build" "$WORK/llvm-src" "$WORK/llvm-20.1.8.tar.xz"
-
-              cmake -S /compilerinfra -B "$WORK/sdk-build" -G Ninja \
-                -DCMAKE_BUILD_TYPE=Release \
-                -DCMAKE_INSTALL_PREFIX="$WORK/sdk" \
-                -DCMAKE_INSTALL_LIBDIR=lib \
-                -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-                -DCOMPILERINFRA_LINK_MLIR_DYLIB=OFF \
-                -DLLVM_DIR="$WORK/llvm/lib/cmake/llvm" \
-                -DMLIR_DIR="$WORK/llvm/lib/cmake/mlir" \
-                -DPython3_EXECUTABLE="$WORK/venv/bin/python"
-              cmake --build "$WORK/sdk-build" --parallel 4
-              cmake --install "$WORK/sdk-build"
-
-              export CI_RELEASE_BUILD=1 INTENTDSL_RELEASE_BUILD=1
-              "$WORK/venv/bin/python" -m build --sdist /intent -o /dist
-              mkdir -p "$WORK/raw"
-              CMAKE_ARGS="-DCompilerInfra_DIR=$WORK/sdk/lib/cmake/CompilerInfra -DMLIR_DIR=$WORK/llvm/lib/cmake/mlir -DLLVM_DIR=$WORK/llvm/lib/cmake/llvm" \
-                CMAKE_BUILD_PARALLEL_LEVEL=4 \
-                "$WORK/venv/bin/python" -m build --wheel --no-isolation /intent -o "$WORK/raw"
-
-              auditwheel show "$WORK/raw"/intentdsl-*.whl
-              auditwheel repair --only-plat --plat manylinux_2_28_x86_64 \
-                --exclude libintentdsl.so -w /dist "$WORK/raw"/intentdsl-*.whl
-              auditwheel show /dist/intentdsl-*manylinux_2_28_x86_64.whl
-              ls -lh /dist
-            '
+      - name: Build manylinux_2_28_x86_64 wheel with cibuildwheel
+        uses: pypa/cibuildwheel@v2.22.0
+        env:
+          CIBW_CONTAINER_ENGINE: "docker; create_args: -v ${{ github.workspace }}/compilerinfra:/compilerinfra:ro"
+        with:
+          package-dir: intent
+          output-dir: wheelhouse
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install --upgrade pip twine
+          twine check --strict wheelhouse/*.whl
       - uses: actions/upload-artifact@v4
         with:
-          name: intentdsl-dist
-          path: dist/*
+          name: intentdsl-x86_64-wheels
+          path: wheelhouse/*.whl
+
+  build-wheels-riscv64:
+    if: github.event_name == 'workflow_dispatch' && inputs.include_riscv64
+    runs-on: [self-hosted, linux, rvv]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout Intent
+        uses: actions/checkout@v4
+        with:
+          path: intent
+      - name: Checkout CompilerInfra
+        uses: actions/checkout@v4
+        with:
+          repository: Tianchen-ai/compilerinfra
+          ref: ${{ inputs.compilerinfra_ref || 'main' }}
+          path: compilerinfra
+      - name: Build native manylinux_2_38_riscv64 wheel in-place
+        env:
+          CI_RELEASE_BUILD: '1'
+          INTENTDSL_RELEASE_BUILD: '1'
+          LDFLAGS: '-Wl,--no-relax'
+        run: |
+          flock -w 900 /tmp/compilerinfra-rvv.lock bash -lc '
+            set -euo pipefail
+            export PATH="$HOME/.local/bin:/usr/bin:/bin:$PATH"
+            : "${LLVM20_PREFIX:?Set LLVM20_PREFIX to static PIC LLVM/MLIR 20.1.8 on the rvv runner}"
+            python3 -m venv .venv-build
+            .venv-build/bin/pip install --upgrade "pip>=24.2" "scikit-build-core>=0.10" build wheel auditwheel packaging
+            cmake -S compilerinfra -B sdk-build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="$PWD/sdk" \
+              -DCMAKE_INSTALL_LIBDIR=lib \
+              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+              -DCOMPILERINFRA_LINK_MLIR_DYLIB=OFF \
+              -DLLVM_DIR="$LLVM20_PREFIX/lib/cmake/llvm" \
+              -DMLIR_DIR="$LLVM20_PREFIX/lib/cmake/mlir" \
+              -DPython3_EXECUTABLE="$PWD/.venv-build/bin/python"
+            cmake --build sdk-build --parallel 16
+            cmake --install sdk-build
+            mkdir -p raw-rv64 wheelhouse-rv64
+            CMAKE_ARGS="-DCompilerInfra_DIR=$PWD/sdk/lib/cmake/CompilerInfra -DMLIR_DIR=$LLVM20_PREFIX/lib/cmake/mlir -DLLVM_DIR=$LLVM20_PREFIX/lib/cmake/llvm" \
+              .venv-build/bin/python -m build --wheel --no-isolation intent -o raw-rv64
+            .venv-build/bin/auditwheel repair --only-plat --plat manylinux_2_38_riscv64 \
+              --exclude libintentdsl.so -w wheelhouse-rv64 raw-rv64/intentdsl-*.whl
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intentdsl-riscv64-wheels
+          path: wheelhouse-rv64/*.whl
 
   publish:
-    needs: build
+    needs: [build-sdist, build-wheels-x86_64]
     if: (github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'push' && vars.PYPI_PUBLISH_ENABLED == 'true')
     runs-on: ubuntu-24.04
     environment:
@@ -131,16 +142,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: intentdsl-dist
+          pattern: 'intentdsl-*'
           path: dist
-      - name: Publish to PyPI via Trusted Publisher (OIDC)
-        if: ${{ (inputs.auth_method || 'oidc') == 'oidc' }}
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist/
-      - name: Publish to PyPI via API token fallback
-        if: ${{ inputs.auth_method == 'token' }}
+          merge-multiple: true
+      - name: Publish to PyPI via API token
+        if: ${{ (inputs.auth_method || 'token') == 'token' }}
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
           password: ${{ secrets.PYPI_API_TOKEN }}
+      - name: Publish to PyPI via Trusted Publisher (OIDC)
+        if: ${{ inputs.auth_method == 'oidc' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
