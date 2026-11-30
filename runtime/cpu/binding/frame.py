@@ -40,8 +40,10 @@ class NativeBinding:
         self.owners = frame.owners
         self.arguments = (*frame.slots, *(ct.c_int64(x) for x in extra))
         self.argument_types = tuple(type(x) for x in self.arguments)
-        self.function.argtypes = self.argument_types
-        self.function.restype = status_type
+        if getattr(self.function, "argtypes", None) != self.argument_types:
+            self.function.argtypes = self.argument_types
+        if getattr(self.function, "restype", object()) != status_type:
+            self.function.restype = status_type
         self.return_type = status_type
         self.geometry_offset = len(frame.slots)
         self.validate = validate
@@ -139,6 +141,13 @@ class HostVariants(PreparedLaunch):
                 self.winner, self.timings = self.artifact.winners[key]
                 self.selected = self.entries[self.winner]
         self.selected.launch()
+
+    def launch_bound(self, values):
+        bound = frame(values, self.artifact.data["abi"], self.bound.shape)
+        sel = self.selected
+        sel.validate()
+        args = (*bound.slots, *sel.arguments[sel.geometry_offset :])
+        sel.check_status(sel.function(*args), args)
 
     def bind_row(self, row_id):
         """Bind a declared native row to the same complete author invocation."""

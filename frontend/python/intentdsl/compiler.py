@@ -1,7 +1,9 @@
 """Compilation artifacts and bound launches have independent lifetimes."""
 
 import ast
+from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 from threading import RLock
 from . import BUILD_ID
@@ -9,19 +11,86 @@ from .signature import signature
 from .completion import Completion
 
 
+@dataclass(frozen=True)
+class _FastEntry:
+    call: object
+    facts: list
+    has_projected_views: bool
+    is_torch: bool
+    device: object
+    out_specs: tuple
+    result_indices: tuple
+    single_result: bool
+
+
+def _fast_arg_token(v):
+    tv = type(v)
+    if tv in (int, float):
+        return (tv, v)
+    mod = tv.__module__
+    if mod == "torch" and tv.__name__ == "Tensor":
+        return (
+            tv,
+            v.device,
+            v.dtype,
+            tuple(v.shape),
+            tuple(v.stride()),
+            (v.data_ptr() & 15) == 0,
+        )
+    if mod == "numpy" and tv.__name__ == "ndarray":
+        return (
+            tv,
+            v.dtype.str,
+            v.shape,
+            v.strides,
+            (v.ctypes.data & 15) == 0,
+            v.flags.writeable,
+        )
+    return None
+
+
+def _disjoint_storages(tensors, is_torch):
+    if len(tensors) <= 1:
+        return True
+    if is_torch:
+        ptrs = {t.untyped_storage().data_ptr() for t in tensors}
+        return len(ptrs) == len(tensors)
+    import numpy as np
+
+    for i in range(len(tensors)):
+        for j in range(i + 1, len(tensors)):
+            if np.shares_memory(tensors[i], tensors[j], max_work=100):
+                return False
+    return True
+
+
 class Kernel:
     def __init__(self, compiler, definition, backend, *, math_options=None):
         self.compiler = compiler
+        self.definition = definition
+        self.name = getattr(definition, "name", "kernel")
         self.source = definition.source
         self.root = None
         self.args = signature(ast.parse(self.source).body[0])
+        self._non_out_indices = tuple(
+            i for i, a in enumerate(self.args) if a["direction"] != "Out"
+        )
+        self._out_indices = tuple(
+            i for i, a in enumerate(self.args) if a["direction"] == "Out"
+        )
+        self._result_indices = tuple(
+            i for i, a in enumerate(self.args) if a["direction"] in ("Out", "InOut")
+        )
         self.binding = compiler.runtime("kir", "binding.views").Signature(self.args)
         self.domain = compiler.runtime("kir", "binding.domain")
+        self.torch_views = compiler.runtime("kir", "binding.torch_views")
+        self.numpy_views = compiler.runtime("kir", "binding.numpy_views")
         self.target = compiler.runtime(backend, "binding.target").Target()
         self.backend = backend
         self.math_options = dict(math_options or {})
         self.build_id = BUILD_ID
         self.artifacts = {}
+        self._fast_table = {}
         self.lock = RLock()
 
     def compilation_target(self, *inputs, outputs=None):
@@ -86,15 +155,140 @@ class Kernel:
         call.submit = self.target.submit
         return call
 
-    def run(self, *inputs):
-        call = self.prepare(*inputs)
-        call.execute()
-        return call.result()
+    def _cpu_env_token(self):
+        if self.backend in ("weft", "mojo"):
+            return (tuple(sorted(os.sched_getaffinity(0))), os.environ.get("INTENT_CPU_THREADS", ""))
+        return None
 
-    def __call__(self, *args):
-        if len(args) != len(self.args):
-            raise TypeError("expected all arguments in signature order")
-        ins, outs = [], []
-        for arg, v in zip(self.args, args):
-            (outs if arg["direction"] == "Out" else ins).append(v)
-        self.prepare(*ins, outputs=outs).execute()
+    def _dispatch(self, inputs, explicit_outputs=None):
+        in_tokens = []
+        tensors = []
+        is_torch = None
+        can_fast = True
+        for v in inputs:
+            tok = _fast_arg_token(v)
+            if tok is None:
+                can_fast = False
+                break
+            in_tokens.append(tok)
+            if tok[0] not in (int, float):
+                t_flag = tok[0].__module__ == "torch"
+                if is_torch is not None and is_torch != t_flag:
+                    can_fast = False
+                    break
+                is_torch = t_flag
+                tensors.append(v)
+
+        out_tokens = None
+        if can_fast and explicit_outputs is not None:
+            out_list = explicit_outputs if isinstance(explicit_outputs, (tuple, list)) else (explicit_outputs,)
+            tmp_out = []
+            for v in out_list:
+                tok = _fast_arg_token(v)
+                if tok is None or tok[0] in (int, float):
+                    can_fast = False
+                    break
+                t_flag = tok[0].__module__ == "torch"
+                if is_torch is not None and is_torch != t_flag:
+                    can_fast = False
+                    break
+                is_torch = t_flag
+                tmp_out.append(tok)
+                tensors.append(v)
+            out_tokens = tuple(tmp_out)
+        else:
+            out_list = None
+
+        if can_fast and is_torch is not None and _disjoint_storages(tensors, is_torch):
+            fast_key = (self._cpu_env_token(), tuple(in_tokens), out_tokens)
+            entry = self._fast_table.get(fast_key)
+            if entry is not None:
+                if out_list is None:
+                    if entry.is_torch:
+                        import torch
+
+                        alloc_outs = [
+                            torch.empty(sh, dtype=dt, device=entry.device)
+                            for sh, dt in entry.out_specs
+                        ]
+                    else:
+                        alloc_outs = [
+                            self.numpy_views.allocate(sh, dt, entry.device)
+                            for sh, dt in entry.out_specs
+                        ]
+                else:
+                    alloc_outs = out_list
+
+                values = [None] * len(self.args)
+                for idx, val in zip(self._non_out_indices, inputs):
+                    values[idx] = val
+                for idx, val in zip(self._out_indices, alloc_outs):
+                    values[idx] = val
+                values_t = tuple(values)
+                views = (
+                    self.domain.bind_views(entry.call.artifact.data["domain"], entry.facts, values_t)
+                    if entry.has_projected_views
+                    else values_t
+                )
+                entry.call.launch_bound(views)
+                if entry.single_result:
+                    return values_t[entry.result_indices[0]]
+                return tuple(values_t[i] for i in entry.result_indices)
+        else:
+            fast_key = None
+
+        call = self.prepare(*inputs, outputs=explicit_outputs)
+        call.execute()
+        res = call.result()
+
+        if fast_key is not None and hasattr(call, "launch_bound"):
+            capturing = False
+            if is_torch and getattr(call.device, "type", None) == "cuda":
+                import torch
+
+                capturing = torch.cuda.is_current_stream_capturing()
+            if not capturing:
+                values, _, device = self.binding.bind(inputs, explicit_outputs)
+                facts = self.domain.arguments(self.args, values)
+                out_specs = []
+                for idx in self._out_indices:
+                    sh = tuple(values[idx].shape)
+                    dt = (
+                        self.torch_views.torch_dtype(self.args[idx]["dtype"])
+                        if is_torch
+                        else self.args[idx]["dtype"]
+                    )
+                    out_specs.append((sh, dt))
+                self._fast_table[fast_key] = _FastEntry(
+                    call=call,
+                    facts=facts,
+                    has_projected_views="views" in call.artifact.data["domain"],
+                    is_torch=is_torch,
+                    device=device,
+                    out_specs=tuple(out_specs),
+                    result_indices=self._result_indices,
+                    single_result=len(self._result_indices) == 1,
+                )
+        return res
+
+    def run(self, *inputs):
+        if len(inputs) != len(self._non_out_indices):
+            raise TypeError("input count differs from signature")
+        return self._dispatch(inputs)
+
+    def __call__(self, *args, outputs=None):
+        if outputs is not None:
+            if len(args) != len(self._non_out_indices):
+                raise TypeError("input count differs from signature")
+            return self._dispatch(args, explicit_outputs=outputs)
+        if len(args) == len(self._non_out_indices):
+            return self._dispatch(args)
+        if self._out_indices and len(args) == len(self.args):
+            ins, outs = [], []
+            for arg, v in zip(self.args, args):
+                (outs if arg["direction"] == "Out" else ins).append(v)
+            return self._dispatch(tuple(ins), explicit_outputs=tuple(outs))
+        raise TypeError(
+            f"expected {len(self._non_out_indices)} input arguments "
+            f"(or all {len(self.args)} signature arguments), got {len(args)}"
+        )

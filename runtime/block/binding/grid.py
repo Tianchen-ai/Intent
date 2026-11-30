@@ -16,6 +16,6 @@ def grid(mapping, shape, row):
         if op == "mul":
             return a*b
         if op == "ceildiv":
-            return -(-a // b)
+            return (a + b - 1) // b
         raise ValueError(f"unknown instance mapping operation {op}")
     return tuple(evaluate(axis) for axis in mapping)

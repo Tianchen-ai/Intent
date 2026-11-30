@@ -66,23 +66,25 @@ class Call(PreparedLaunch):
             result[int(slot)] = result[int(slot)].view(tuple(shape))
         return tuple(result)
 
-    def pre_args(self, values):
+    def pre_args(self, values, workspace=None):
+        ws = self.workspace if workspace is None else workspace
         return (
             *(values[i] for i in self.pre_stage["arg_slots"]),
-            self.workspace,
+            ws,
             self.pre_stage["rows"],
             self.pre_stage["width"],
         )
 
-    def args(self, row, values):
+    def args(self, row, values, workspace=None):
+        ws = self.workspace if workspace is None else workspace
         if self.artifact.data.get("matrix_views") or self.artifact.data.get("direct_views"):
             values = self.native_values if values is self.values else self._views(values)
-            if self.workspace is not None:
-                return (*values, self.workspace, row["rows"], row["width"])
-            return (*values,row["rows"],row["width"])
-        slot=self.artifact.data.get("outer_shape_slot", -1)
-        outer=values[slot].shape[:-1] if slot>=0 else ()
-        columns=((-(-self.shape[1]//row["width"])),) if self.artifact.data.get("column_tiles_parameter") else ()
+            if ws is not None:
+                return (*values, ws, row["rows"], row["width"])
+            return (*values, row["rows"], row["width"])
+        slot = self.artifact.data.get("outer_shape_slot", -1)
+        outer = values[slot].shape[:-1] if slot >= 0 else ()
+        columns = ((-(-self.shape[1] // row["width"])),) if self.artifact.data.get("column_tiles_parameter") else ()
         return (*values, *outer, *columns, row["rows"], row["width"])
 
     def grid(self, row):
@@ -196,22 +198,45 @@ class Call(PreparedLaunch):
                 self.pre_dispatcher,
             )
 
-    def _launch_once(self, stream, row, kernel, values):
+    def _launch_once(self, stream, row, kernel, values, workspace=None):
+        ws = self.workspace if workspace is None else workspace
         if self.pre_stage is not None:
             ct.launch(
                 stream,
                 tuple(self.pre_stage["grid"]),
                 self.pre_dispatcher,
-                self.pre_args(values),
+                self.pre_args(values, workspace=ws),
             )
         if self.library_gemm:
             torch.matmul(
                 values[self.pre_stage["lhs_slot"]],
-                self.workspace,
+                ws,
                 out=values[self.pre_stage["out_slot"]],
             )
             return
-        ct.launch(stream, self.grid(row), kernel, self.args(row, values))
+        ct.launch(stream, self.grid(row), kernel, self.args(row, values, workspace=ws))
+
+    def launch_bound(self, values):
+        with torch.cuda.device(self.device):
+            r, k = self.selected
+            g = self.grid(r)
+            if not all(g):
+                return
+            stream = torch.cuda.current_stream(self.device)
+            ws = None
+            if self.pre_stage is not None:
+                ws_spec = self.pre_stage["workspace"]
+                ws = torch.empty(
+                    tuple(ws_spec["shape"]),
+                    dtype=_WS_DTYPES[ws_spec["dtype"]],
+                    device=self.device,
+                )
+            self._launch_once(stream, r, k, values, workspace=ws)
+            for v in values:
+                if isinstance(v, torch.Tensor):
+                    v.record_stream(stream)
+            if ws is not None:
+                ws.record_stream(stream)
 
     def enqueue(self):
         a = self.artifact
@@ -226,7 +251,7 @@ class Call(PreparedLaunch):
                     for v in self.values
                     if isinstance(v, torch.Tensor)
                 )
-                key = (self.shape, layout, tuple(self.candidates))
+                key = (self.device, self.shape, layout, tuple(self.candidates))
                 with a.lock:
                     winner = a.winners.get(key)
                     if winner is None:

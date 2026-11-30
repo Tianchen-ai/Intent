@@ -57,9 +57,12 @@ def extents(descriptor, facts):
             shape.append(constant)
         else:
             value = facts[slot]["shape"][axis]
-            if value % divide:
-                raise ValueError("logical extent is not divisible")
-            shape.append(value // divide)
+            if divide == 1:
+                shape.append(value)
+            else:
+                if value % divide:
+                    raise ValueError("logical extent is not divisible")
+                shape.append(value // divide)
     return tuple(shape)
 
 

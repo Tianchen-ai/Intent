@@ -38,8 +38,26 @@ def touches(a, first, b, second):
         return False
 
     def span(v):
-        width = {"f32": 4, "i32": 4, "i64":8, "bf16": 2, "f16": 2,
-                 "u8":1,"i8":1,"f8e4m3fn":1}[v.dtype]
+        width = {
+            "bool": 1,
+            "i1": 1,
+            "u8": 1,
+            "i8": 1,
+            "f8e4m3fn": 1,
+            "f8e5m2": 1,
+            "f8e4m3fnuz": 1,
+            "f8e5m2fnuz": 1,
+            "i16": 2,
+            "u16": 2,
+            "bf16": 2,
+            "f16": 2,
+            "f32": 4,
+            "i32": 4,
+            "u32": 4,
+            "f64": 8,
+            "i64": 8,
+            "u64": 8,
+        }[v.dtype]
         delta = [width * (n - 1) * s for n, s in zip(v.shape, v.strides)]
         return v.address + sum(min(d, 0) for d in delta), v.address + width + sum(
             max(d, 0) for d in delta

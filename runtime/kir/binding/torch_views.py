@@ -1,3 +1,58 @@
+_TORCH_DTYPES = None
+_STR_DTYPES = None
+
+
+def _dtype_tables():
+    global _TORCH_DTYPES, _STR_DTYPES
+    if _STR_DTYPES is not None:
+        return _TORCH_DTYPES, _STR_DTYPES
+    import torch
+
+    str_to_torch = {
+        "bool": torch.bool,
+        "i1": torch.bool,
+        "i8": torch.int8,
+        "u8": torch.uint8,
+        "i16": torch.int16,
+        "i32": torch.int32,
+        "i64": torch.int64,
+        "f16": torch.float16,
+        "bf16": torch.bfloat16,
+        "f32": torch.float32,
+        "f64": torch.float64,
+    }
+    for name, attr in (
+        ("u16", "uint16"),
+        ("u32", "uint32"),
+        ("u64", "uint64"),
+        ("f8e4m3fn", "float8_e4m3fn"),
+        ("f8e5m2", "float8_e5m2"),
+        ("f8e4m3fnuz", "float8_e4m3fnuz"),
+        ("f8e5m2fnuz", "float8_e5m2fnuz"),
+    ):
+        dt = getattr(torch, attr, None)
+        if dt is not None:
+            str_to_torch[name] = dt
+    torch_to_str = {
+        dt: name for name, dt in str_to_torch.items() if name != "i1"
+    }
+    _TORCH_DTYPES = torch_to_str
+    _STR_DTYPES = str_to_torch
+    return _TORCH_DTYPES, _STR_DTYPES
+
+
+def torch_dtype(dtype):
+    _, str_to_torch = _dtype_tables()
+    if dtype not in str_to_torch:
+        raise KeyError(f"unsupported Torch allocation dtype: {dtype}")
+    return str_to_torch[dtype]
+
+
+def describe_dtype(dtype):
+    torch_to_str, _ = _dtype_tables()
+    return torch_to_str.get(dtype)
+
+
 def accepts(value):
     return any(
         cls.__module__.split(".")[0] == "torch" and cls.__name__ == "Tensor"
@@ -6,19 +61,9 @@ def accepts(value):
 
 
 def describe(a):
-    import torch
-
+    torch_to_str, _ = _dtype_tables()
     return (
-        {
-            torch.float32: "f32",
-            torch.float16: "f16",
-            torch.bfloat16: "bf16",
-            torch.int32: "i32",
-            torch.int64: "i64",
-            torch.int8: "i8",
-            torch.uint8: "u8",
-            getattr(torch,"float8_e4m3fn",None): "f8e4m3fn",
-        }.get(a.dtype),
+        torch_to_str.get(a.dtype),
         tuple(a.shape),
         tuple(a.stride()),
         a.device,
@@ -31,17 +76,7 @@ def describe(a):
 def allocate(shape, dtype, device):
     import torch
 
-    return torch.empty(
-        shape,
-        dtype={
-            "f32": torch.float32,
-            "f16": torch.float16,
-            "bf16": torch.bfloat16,
-            "i32": torch.int32,
-            "i64": torch.int64,
-        }[dtype],
-        device=device,
-    )
+    return torch.empty(shape, dtype=torch_dtype(dtype), device=device)
 
 
 def fill(value, scalar):

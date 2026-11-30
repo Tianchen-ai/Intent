@@ -154,6 +154,7 @@ class ProgramKernel:
 
         self.sharing = compiler.runtime("kir", "binding.siblings").MemberSharing(
             definition.steps, definition.returns, self.kernels)
+        self._fast_table = {}
 
     def bind(self, *args, **kwargs):
         """Resolve author slots once for inspection, member replay or a full launch."""
@@ -206,9 +207,151 @@ class ProgramKernel:
         )
 
     def run(self, *args, **kwargs):
+        if not kwargs:
+            from .compiler import _disjoint_storages, _fast_arg_token
+
+            tokens = []
+            tensors = []
+            is_torch = None
+            can_fast = True
+            for v in args:
+                tok = _fast_arg_token(v)
+                if tok is None:
+                    can_fast = False
+                    break
+                tokens.append(tok)
+                if tok[0] not in (int, float):
+                    t_flag = tok[0].__module__ == "torch"
+                    if is_torch is not None and is_torch != t_flag:
+                        can_fast = False
+                        break
+                    is_torch = t_flag
+                    tensors.append(v)
+            if can_fast and is_torch is not None and _disjoint_storages(tensors, is_torch):
+                import os
+
+                cpu_tok = (
+                    (tuple(sorted(os.sched_getaffinity(0))), os.environ.get("INTENT_CPU_THREADS", ""))
+                    if any(k.backend in ("weft", "mojo") for k in self.kernels.values())
+                    else None
+                )
+                fkey = (cpu_tok, tuple(tokens))
+                fast = self._fast_table.get(fkey)
+                if fast is not None:
+                    return fast(args)
+            else:
+                fkey = None
+        else:
+            fkey = None
+
         prepared = self.prepare(*args, **kwargs)
         prepared.execute()
-        return prepared.result()
+        res = prepared.result()
+
+        if fkey is not None:
+            runner = self._build_fast_runner(args, prepared)
+            if runner is not None:
+                self._fast_table[fkey] = runner
+        return res
+
+    def _build_fast_runner(self, sample_args, prepared):
+        if prepared.sharing and any(
+            d.get("implementation") == "private-contractions" for d in prepared.sharing
+        ):
+            return None
+        steps_meta, _ = self.bind(*sample_args)
+        if len(steps_meta) != len(prepared.steps):
+            return None
+        for (_, member), call in zip(steps_meta, prepared.steps):
+            if isinstance(member, BoundMember) and (
+                not hasattr(call, "launch_bound")
+                or "views" in call.artifact.data["domain"]
+            ):
+                return None
+
+        param_names = tuple(self.definition.signature.parameters)
+        first_tensor_idx = next(
+            i for i, v in enumerate(sample_args) if type(v) not in (int, float)
+        )
+        is_torch = type(sample_args[first_tensor_idx]).__module__ == "torch"
+        if is_torch:
+            import torch
+
+            capturing = (
+                getattr(sample_args[first_tensor_idx].device, "type", None) == "cuda"
+                and torch.cuda.is_current_stream_capturing()
+            )
+            if capturing:
+                return None
+            torch_views = self.views.torch_views
+        else:
+            torch_views = None
+
+        exec_plan = []
+        call_iter = iter(prepared.steps)
+        site_idx = 0
+        for step in self.definition.steps:
+            if step[0] == "allocate":
+                _, name, dtype, extents = step
+                sample_bound = dict(zip(param_names, sample_args))
+                for prev in exec_plan:
+                    if prev[0] == "alloc":
+                        sample_bound[prev[1]] = prev[4]
+                sh = tuple(get(sample_bound) for get in extents)
+                dt = torch_views.torch_dtype(dtype) if is_torch else dtype
+                placeholder = (
+                    self.views.torch_views.allocate(sh, dtype, sample_args[first_tensor_idx].device)
+                    if is_torch
+                    else self.views.numpy_views.allocate(sh, dtype, "cpu")
+                )
+                exec_plan.append(("alloc", name, sh, dt, placeholder))
+            elif step[0] == "fill":
+                _ = next(call_iter)
+                exec_plan.append(("fill", step[1], step[2]))
+                site_idx += 1
+            else:
+                call_obj = next(call_iter)
+                operands = self.sharing.sites[site_idx][2]
+                exec_plan.append(("call", call_obj, operands))
+                site_idx += 1
+
+        returns = self.definition.returns
+        multiple = self.definition.multiple
+        np_views = self.views.numpy_views
+
+        def run_fast(call_args):
+            dev = call_args[first_tensor_idx].device if is_torch else "cpu"
+            env = dict(zip(param_names, call_args))
+            for item in exec_plan:
+                kind = item[0]
+                if kind == "alloc":
+                    _, name, sh, dt, _ = item
+                    if is_torch:
+                        import torch
+
+                        env[name] = torch.empty(sh, dtype=dt, device=dev)
+                    else:
+                        env[name] = np_views.allocate(sh, dt, "cpu")
+                elif kind == "fill":
+                    _, dst_name, val_fn = item
+                    dst = env[dst_name]
+                    val = val_fn(env)
+                    if is_torch:
+                        self.views.torch_views.fill(dst, val)
+                    else:
+                        np_views.fill(dst, val)
+                else:
+                    _, call_obj, operands = item
+                    vals = tuple(
+                        env[op] if isinstance(op, str) else op(env) for op in operands
+                    )
+                    call_obj.launch_bound(vals)
+            return tuple(env[r] for r in returns) if multiple else env[returns[0]]
+
+        return run_fast
+
+    def __call__(self, *args, **kwargs):
+        return self.run(*args, **kwargs)
 
 
 @dataclass(frozen=True)

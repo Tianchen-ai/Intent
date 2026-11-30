@@ -104,12 +104,12 @@ class Call(PreparedLaunch):
                 f"MLU row {row['id']} enqueue on {self.device} failed with CNRT status {status}"
             )
 
-    def enqueue(self):
-        if self._fast_fn is not None:
-            if not self._has_work:
-                return
-            if self._dev_idx is not None and torch.mlu.current_device() != self._dev_idx:
-                torch.mlu.set_device(self._dev_idx)
+    def _enqueue_fast(self):
+        prev = torch.mlu.current_device() if self._dev_idx is not None else None
+        switched = prev is not None and prev != self._dev_idx
+        if switched:
+            torch.mlu.set_device(self._dev_idx)
+        try:
             stream = torch.mlu.current_stream(self.device)
             status = self._fast_fn(*self._fast_prefix, stream.mlu_stream)
             if status:
@@ -118,27 +118,58 @@ class Call(PreparedLaunch):
                 )
             for v in self._tensors:
                 v.record_stream(stream)
+        finally:
+            if switched:
+                torch.mlu.set_device(prev)
+
+    def launch_bound(self, values):
+        if not self._has_work:
+            return
+        prev = torch.mlu.current_device() if self._dev_idx is not None else None
+        switched = prev is not None and prev != self._dev_idx
+        if switched:
+            torch.mlu.set_device(self._dev_idx)
+        try:
+            stream = torch.mlu.current_stream(self.device)
+            rid = self.selected["id"]
+            c_args = self._args(values)
+            status = self._fast_fn(
+                *c_args,
+                *self.shape,
+                self.grid_sizes[rid],
+                self.selected["tasks"],
+                stream.mlu_stream,
+            )
+            if status:
+                raise RuntimeError(
+                    f"MLU row {rid} enqueue on {self.device} failed with CNRT status {status}"
+                )
+            for v in values:
+                if isinstance(v, torch.Tensor):
+                    v.record_stream(stream)
+        finally:
+            if switched:
+                torch.mlu.set_device(prev)
+
+    def enqueue(self):
+        if self._fast_fn is not None:
+            if not self._has_work:
+                return
+            self._enqueue_fast()
             return
         self.compile()
         if not self._has_work:
             return
         if self._fast_fn is not None:
-            if self._dev_idx is not None and torch.mlu.current_device() != self._dev_idx:
-                torch.mlu.set_device(self._dev_idx)
-            stream = torch.mlu.current_stream(self.device)
-            status = self._fast_fn(*self._fast_prefix, stream.mlu_stream)
-            if status:
-                raise RuntimeError(
-                    f"MLU row {self.selected['id']} enqueue on {self.device} failed with CNRT status {status}"
-                )
-            for v in self._tensors:
-                v.record_stream(stream)
+            self._enqueue_fast()
             return
         a = self.artifact
         with torch.mlu.device(self.device):
             stream = torch.mlu.current_stream(self.device)
             if self.selected is None:
+                dev_idx = self._dev_idx if self._dev_idx is not None else torch.mlu.current_device()
                 key = (
+                    (getattr(self.device, "type", "mlu"), dev_idx),
                     self.shape,
                     tuple((v.dtype, tuple(v.stride())) for v in self._tensors),
                 )

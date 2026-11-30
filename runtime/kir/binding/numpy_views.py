@@ -45,12 +45,31 @@ def overlaps(a, b):
 def allocate(shape, dtype, device):
     import numpy as np
 
-    return np.empty(
-        shape,
-        dtype={"f32": "float32", "f16": "float16", "bf16": "bfloat16", "i32": "int32", "i64":"int64"}[
-            dtype
-        ],
-    )
+    if dtype in ("bf16", "f8e4m3fn", "f8e5m2"):
+        import ml_dtypes
+
+        np_dt = {
+            "bf16": ml_dtypes.bfloat16,
+            "f8e4m3fn": ml_dtypes.float8_e4m3fn,
+            "f8e5m2": ml_dtypes.float8_e5m2,
+        }[dtype]
+    else:
+        np_dt = {
+            "bool": "bool",
+            "i1": "bool",
+            "i8": "int8",
+            "u8": "uint8",
+            "i16": "int16",
+            "u16": "uint16",
+            "f16": "float16",
+            "i32": "int32",
+            "u32": "uint32",
+            "f32": "float32",
+            "i64": "int64",
+            "u64": "uint64",
+            "f64": "float64",
+        }[dtype]
+    return np.empty(shape, dtype=np_dt)
 
 
 def fill(value, scalar):

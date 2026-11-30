@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from threading import RLock
 from runtime.kir.binding.completion import PreparedLaunch
 from time import perf_counter
@@ -6,9 +7,18 @@ import triton
 from runtime.block.binding.grid import accepts, grid
 from runtime.triton.cache.source import load
 
-triton.set_allocator(
-    lambda size, align, stream: torch.empty(size, dtype=torch.int8, device="cuda")
-)
+
+@contextmanager
+def _scoped_triton_allocator(device):
+    from triton.runtime import _allocation
+
+    token = _allocation._allocator.set(
+        lambda size, align, stream: torch.empty(size, dtype=torch.int8, device=device)
+    )
+    try:
+        yield
+    finally:
+        _allocation._allocator.reset(token)
 
 
 class Artifact:
@@ -64,18 +74,22 @@ class Prepared(PreparedLaunch):
         self.ready = False
         self.row = self.rows[0] if len(self.rows) == 1 else None
 
-    def flatten(self, values):
+    def flatten(self, values, workspace=None):
+        ws = self.workspace if workspace is None else workspace
         if self.artifact.data.get("matrix_views") or self.artifact.data.get("direct_views"):
-            if self.workspace is not None:
-                return (*values, self.workspace)
+            if ws is not None:
+                return (*values, ws)
             return tuple(values)
         args = []
+        inner_is_list = isinstance(self.artifact.data["domain"]["inner"], list)
         for value in values:
             args.append(value)
             if isinstance(value, torch.Tensor):
-                if isinstance(self.artifact.data["domain"]["inner"],list):
-                    if value.ndim>1: args.extend(value.shape)
-                elif value.ndim>2: args.extend(value.shape[:-1])
+                if inner_is_list:
+                    if value.ndim > 1:
+                        args.extend(value.shape)
+                elif value.ndim > 2:
+                    args.extend(value.shape[:-1])
                 args.extend(value.stride())
         return (*args, self.m, self.n)
 
@@ -106,7 +120,7 @@ class Prepared(PreparedLaunch):
                 self.row = self.rows[0]
             self.ready = True
             return
-        with torch.cuda.device(self.device), self.artifact.lock:
+        with torch.cuda.device(self.device), _scoped_triton_allocator(self.device), self.artifact.lock:
             cached = self.artifact.compiled.get(ckey)
             if cached is not None:
                 self.rows, self.launchers, self.builds, self.pre_launcher = cached
@@ -182,11 +196,12 @@ class Prepared(PreparedLaunch):
         self.compile()
         return {"candidate_count": len(self.rows), "rows": list(self.builds)}
 
-    def _invoke(self, row, args):
+    def _invoke(self, row, args, workspace=None):
+        ws = self.workspace if workspace is None else workspace
         if self.pre_stage is not None:
             pre_args = (
                 *(args[i] for i in self.pre_stage["arg_slots"]),
-                self.workspace,
+                ws,
             )
             self.pre_launcher(
                 *pre_args, self.pre_stage["rows"], self.pre_stage["width"]
@@ -194,14 +209,35 @@ class Prepared(PreparedLaunch):
         if self.library_gemm:
             torch.matmul(
                 args[self.pre_stage["lhs_slot"]],
-                self.workspace,
+                ws,
                 out=args[self.pre_stage["out_slot"]],
             )
             return
         self.launchers[row["id"]](*args, row["rows"], row["width"])
 
+    def launch_bound(self, values):
+        with torch.cuda.device(self.device), _scoped_triton_allocator(self.device):
+            if not all(grid(self.artifact.data["grid"], (self.m, self.n), self.row)):
+                return
+            ws = None
+            if self.pre_stage is not None:
+                ws_spec = self.pre_stage["workspace"]
+                ws = torch.empty(
+                    tuple(ws_spec["shape"]),
+                    dtype=_WS_DTYPES[ws_spec["dtype"]],
+                    device=self.device,
+                )
+            flat = self.flatten(values, workspace=ws)
+            self._invoke(self.row, flat, workspace=ws)
+            stream = torch.cuda.current_stream(self.device)
+            for value in values:
+                if isinstance(value, torch.Tensor):
+                    value.record_stream(stream)
+            if ws is not None:
+                ws.record_stream(stream)
+
     def enqueue(self):
-        with torch.cuda.device(self.device):
+        with torch.cuda.device(self.device), _scoped_triton_allocator(self.device):
             self.compile()
             if not all(grid(self.artifact.data["grid"], (self.m, self.n), self.rows[0])):
                 return
