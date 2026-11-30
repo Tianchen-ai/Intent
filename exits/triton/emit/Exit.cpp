@@ -824,6 +824,28 @@ void bind(Unit &unit) {
                               "tl.dot(input_precision)", high ? "Explicit high precision mode" :
                               "PyTorch highest requires full f32 inputs"};
       }}, COMPILERINFRA_SOURCE});
+  unit.semantics.push_back(
+      {{"fp8-fast-accum",
+        "NVIDIA FP8 dot accumulation",
+        "torch._scaled_mm(use_fast_accum) / Inductor USE_FAST_ACCUM",
+        "false",
+        "aten::_scaled_mm(..., bool use_fast_accum=False); "
+        "torch._inductor.kernel.mm (use_fast_accum=False) and "
+        "torch/_inductor/codegen/triton_mm.py.jinja / "
+        "triton_epilogue_scaled_mm.py.jinja (USE_FAST_ACCUM=False promotes "
+        "each tile accumulation to FP32). Triton SM90 "
+        "triton/backends/nvidia/compiler.py defaults "
+        "max_num_imprecise_acc_default=2**30; emitting "
+        "tl.dot(..., max_num_imprecise_acc=0) matches the PyTorch/Inductor "
+        "default.",
+        [](const TargetProfile &p,
+           const llvm::json::Object &) -> std::optional<SemanticChoice> {
+          if (p.name != "triton")
+            return std::nullopt;
+          return SemanticChoice{"false", "reference",
+                                "tl.dot(max_num_imprecise_acc=0)", ""};
+        }},
+       COMPILERINFRA_SOURCE});
   matrixIssues(unit);
   addressOptimization(unit);
   tileContracts(unit);
