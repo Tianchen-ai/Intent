@@ -1,7 +1,6 @@
 [build-system]
-requires = []
-build-backend = "pep517_backend"
-backend-path = ["cmake"]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "intentdsl"
@@ -19,7 +18,7 @@ Documentation = "https://tianchen-ai.github.io/Intent/"
 Issues = "https://github.com/Tianchen-ai/Intent/issues"
 
 [project.optional-dependencies]
-cuda = ["triton>=3.0"]
+cuda = ["torch", "triton>=3.0"]
 cutile = ["cuda-tile"]
 cpu = ["weft-core>=0.2.0,<0.3", "triton-weft>=0.2.0,<0.3"]
 docs = ["mkdocs-material>=9.6,<10", "mkdocs-static-i18n>=1.3,<2", "tomli>=2,<3; python_version < '3.11'"]
@@ -27,3 +26,31 @@ docs = ["mkdocs-material>=9.6,<10", "mkdocs-static-i18n>=1.3,<2", "tomli>=2,<3; 
 [project.scripts]
 intentdsl = "intentdsl.cli:main"
 intentdsl-compile = "intentdsl.cli:compile_main"
+
+[tool.scikit-build]
+experimental = true
+cmake.version = ">=3.22"
+cmake.build-type = "Release"
+cmake.args = [
+  "-DINTENTDSL_PORTABLE_BINARY=ON",
+  "-DINTENTDSL_WHEEL_BUILD=ON",
+  "-DCMAKE_INSTALL_LIBDIR:STRING=lib",
+]
+wheel.packages = ["frontend/python/intentdsl"]
+wheel.install-dir = "intentdsl/_bundled"
+wheel.py-api = "py3"
+install.strip = true
+sdist.exclude = [
+  ".git*",
+  ".work",
+  "build*",
+  "dist",
+  "site",
+  "__pycache__",
+  "*.egg-info",
+]
+
+[tool.scikit-build.metadata.version]
+provider = "version_provider"
+provider-path = "cmake"
+version = "2.1.0"

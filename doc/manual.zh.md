@@ -66,7 +66,7 @@ def rms_norm(
   `kernel = I.jit(rms_norm, backend="bangc")`（或 `"triton"` / `"cutile"` / `"mojo"` / `"weft"`）。
   - `y = kernel.run(x, gain, 1.0 / N, 1e-6)`：一步完成分配、准备与执行。
   - `call = kernel.prepare(x, gain, 1.0 / N, 1e-6, outputs=y)`：分离准备与热执行（`call.execute()` 或返回异步句柄的 `call.launch()`）。更换输入/输出张量时再次调用 `kernel.prepare(x2, gain, 1.0 / N, 1e-6, outputs=y2)`，只要形状落在已编译产物的 `guard` 区间内即直接复用原生二进制，无需重编。
-- **多阶段 `@I.program`**：静态捕获 `I.workspace`、`I.output`、`I.fill` 与子内核调用序列，在设备流或原生 CPU 任务区间内按序提交（内置 30 个完整示例见 `intentdsl.examples`）。
+- **多阶段 `@I.program`**：静态捕获 `I.workspace`、`I.output`、`I.fill` 与子内核调用序列，在设备流或原生 CPU 任务区间内按序提交（完整示例见仓库 `examples/`）。
 
 ---
 
@@ -84,7 +84,7 @@ python examples/inspect_candidate.py
 
 ## 5. 公式、类型与示例（formulas）
 
-在源码仓运行 `python examples/formulas.py`，逐项编译并用 Torch 验证下表九个公式。DSL 函数均可从已安装的 `intentdsl.examples` 导入。M、N、K 等是符号维，沿最后一轴归约。
+在源码仓运行 `python examples/formulas.py`，逐项编译并用 Torch 验证下表九个公式。领域算子按目录组织在 `examples/<领域>/` 下。M、N、K 等是符号维，沿最后一轴归约。
 
 九个示例逐项检查公式输出。<!-- SCOREBOARD-INLINE:START -->当前五出口同语义计分板覆盖 **367** 个完整调用（**348** 项同机同语义配对：**197 快、131 平、20 慢**，另有 **19** 项无同语义设备参照，主对照取同设备最快成熟实现）。[逐项计时与设备](scoreboard.md)<!-- SCOREBOARD-INLINE:END -->
 

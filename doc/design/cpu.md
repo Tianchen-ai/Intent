@@ -153,7 +153,7 @@ Triton–Weft 的导出物同时描述了单实例和 grid 接口。本路线校
 ```python
 import numpy as np
 import intentdsl
-from intentdsl.examples import softmax
+from examples import softmax
 
 x = np.ones((7, 127), dtype=np.float16)
 kernel = intentdsl.jit(softmax, backend="weft")

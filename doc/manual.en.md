@@ -66,7 +66,7 @@ def rms_norm(
   `kernel = I.jit(rms_norm, backend="bangc")` (or `"triton"` / `"cutile"` / `"mojo"` / `"weft"`).
   - `y = kernel.run(x, gain, 1.0 / N, 1e-6)` allocates outputs, compiles on first call, and executes.
   - `call = kernel.prepare(x, gain, 1.0 / N, 1e-6, outputs=y)` separates preparation from warm replay (`call.execute()`, or `call.launch()` returning a `Completion` handle). Re-binding new buffers via `kernel.prepare(x2, gain, 1.0 / N, 1e-6, outputs=y2)` reuses the compiled native binary whenever shapes satisfy the artifact `guard`.
-- **Static `@I.program` Sequences**: Captures `I.workspace`, `I.output`, `I.fill`, and multi-kernel topology without host Python overhead during replay (see 30 complete workloads in `intentdsl.examples`).
+- **Static `@I.program` Sequences**: Captures `I.workspace`, `I.output`, `I.fill`, and multi-kernel topology without host Python overhead during replay (see complete workloads under `examples/`).
 
 ---
 
@@ -84,7 +84,7 @@ python examples/inspect_candidate.py
 
 ## 5. Formulas and examples (formulas)
 
-From the checkout run `python examples/formulas.py` to compile the nine examples and compare each output to Torch. All functions are available from the installed `intentdsl.examples` module. Dimensions are symbolic; the row reductions below use the last axis.
+From the checkout run `python examples/formulas.py` to compile the nine examples and compare each output to Torch. Domain operators live in `examples/<domain>/`. Dimensions are symbolic; the row reductions below use the last axis.
 
 The nine examples check formula outputs. <!-- SCOREBOARD-INLINE:START -->The five-exit same-semantics scoreboard covers **367** full calls (**348** matched on the same device: **197 faster, 131 tied, 20 slower**, plus **19** without a same-semantics device reference, benchmarked against the fastest mature same-device implementation). [Measurements and hardware](scoreboard.md)<!-- SCOREBOARD-INLINE:END -->
 

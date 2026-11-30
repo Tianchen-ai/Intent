@@ -245,8 +245,13 @@ def run_doctor(*, backend=None, library=None) -> dict:
 def run_setup(*, backend=None, library=None) -> dict:
     from compilerinfra import Compiler
 
+    import intentdsl as I
     from . import library_path
-    from .examples import relu
+
+    @I.kernel
+    def _smoke_relu(x: I.In[I.f16, ("M", "N")], out: I.Out[I.f16, ("M", "N")]):
+        for row in I.parallel(x.dim(0)):
+            out[row, :] = I.maximum(x[row, :], I.cast(0.0, I.f16))
 
     doc = run_doctor(backend=backend, library=library)
     lib = library_path(library)
@@ -257,7 +262,7 @@ def run_setup(*, backend=None, library=None) -> dict:
         for entry in desc["assets"]:
             (assets_root / entry["path"]).resolve(strict=True)
             verified_assets += 1
-        root_bytes = compiler.root_ir(relu.source)
+        root_bytes = compiler.root_ir(_smoke_relu.source)
 
     hints = []
     b_map = doc["backends"]
