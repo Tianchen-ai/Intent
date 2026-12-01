@@ -5,6 +5,10 @@ namespace compilerinfra {
 struct TargetProfile;
 }
 namespace intentdsl::block {
+mlir::LogicalResult verifyCompanionStage(mlir::func::FuncOp stage,
+                                         mlir::func::FuncOp main,
+                                         llvm::StringRef entryAttr,
+                                         llvm::StringRef tileOp);
 mlir::LogicalResult
 verifyTileProgram(mlir::func::FuncOp, const compilerinfra::TargetProfile &,
                   llvm::function_ref<bool(mlir::Operation &)> provesNarrow);

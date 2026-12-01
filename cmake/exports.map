@@ -1,0 +1,17 @@
+{
+  global:
+    ci_abi_version;
+    ci_open;
+    ci_derive;
+    ci_describe;
+    ci_doctor;
+    ci_compile;
+    ci_compile_plain;
+    ci_compile_runtime;
+    ci_compile_measured;
+    ci_compile_trace;
+    ci_close;
+    ci_free;
+  local:
+    *;
+};

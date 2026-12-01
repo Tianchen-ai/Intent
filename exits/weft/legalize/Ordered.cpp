@@ -1,14 +1,15 @@
 #include "Ordered.h"
-#include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "Arithmetic.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/OnlineNormalization.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
+#include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
+#include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -1150,11 +1151,15 @@ struct OrderedLowerer {
       if (!lp2 || !lp2->hasAttr("kir.reassociate") ||
           staticIndexVal(fn, lp2.getStep()) != 1 || lp2.getNumResults() != 2)
         return false;
+      auto lo1 = staticIndexVal(fn, loop1.getLowerBound());
+      auto lo2 = staticIndexVal(fn, lp2.getLowerBound());
       if (lp2.getLowerBound() != loop1.getLowerBound() &&
-          staticIndexVal(fn, lp2.getLowerBound()) !=
-              staticIndexVal(fn, loop1.getLowerBound()))
+          (!lo1 || !lo2 || *lo1 != *lo2))
         return false;
-      if (lp2.getUpperBound() != loop1.getUpperBound())
+      auto up1 = staticIndexVal(fn, loop1.getUpperBound());
+      auto up2 = staticIndexVal(fn, lp2.getUpperBound());
+      if (lp2.getUpperBound() != loop1.getUpperBound() &&
+          (!up1 || !up2 || *up1 != *up2))
         return false;
       if (!isZeroFloatConst(lp2.getInitArgs()[0]))
         return false;
@@ -4356,7 +4361,12 @@ LogicalResult bindWeftMemberStores(Operation &task, bool rvv, bool assign) {
 LogicalResult lowerWeftOrdered(func::FuncOp fn,
                                const intentdsl::CallFacts &facts, bool rvv) {
   auto &task = fn.front().front();
+  intentdsl::cpu::lowerColumnPartition(fn);
   auto &space = task.getRegion(0).front().front();
+  auto privateColumns =
+      space.getAttrOfType<DenseI64ArrayAttr>("cpu.private_columns");
+  if (privateColumns && failed(bindWeftMemberStores(task, rvv, true)))
+    return failure();
   Location loc = fn.getLoc();
   OpBuilder b(&task);
 
@@ -4372,7 +4382,6 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   if (!bAttr || bAttr.getInt() < 1)
     return space.emitError("missing cpu.owner_batch decision from cpu@tasked");
   auto foldTile = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_panel");
-  intentdsl::cpu::describeSiblingFold(space, fn, facts);
   int64_t batch = foldTile ? foldTile[0] : bAttr.getInt();
 
   OrderedLowerer lowerer{fn, space, b, loc, batch};
@@ -4406,7 +4415,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
 
   for (auto [i, v] : llvm::enumerate(fn.getArguments())) {
     std::string aName = "a" + std::to_string(i);
-    slotArgs.push_back(b.getStringAttr(aName));
+    bool partial = privateColumns && privateColumns[0] == int64_t(i);
+    slotArgs.push_back(b.getStringAttr(partial ? "partial" : aName));
     auto view = dyn_cast<MemRefType>(v.getType());
     int64_t rank = view ? view.getRank() : 0;
     taskRanks.push_back(rank);
@@ -4414,7 +4424,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
                             : OrderedLowerer::scalarType(v.getType());
     auto dir = abi[i].getAsObject()->getString("direction");
     argAliases.push_back(rank ? 0 : -1);
-    argAccess.push_back(b.getStringAttr(!rank            ? "none"
+    argAccess.push_back(b.getStringAttr(partial          ? "readwrite"
+                                        : !rank          ? "none"
                                         : dir == "Out"   ? "write"
                                         : dir == "InOut" ? "readwrite"
                                                          : "read"));
@@ -4786,12 +4797,18 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
        b.getNamedAttr("parallel", b.getBoolAttr(!managed)),
        b.getNamedAttr("simd", b.getBoolAttr(false)),
        b.getNamedAttr("x86_simd", b.getBoolAttr(false)),
-       b.getNamedAttr("schedule", b.getStringAttr(dynamic ? "dynamic, 1" : "static, 1")),
-       b.getNamedAttr("num_threads", b.getStringAttr(managed ? "" : "workers")),
+       b.getNamedAttr("schedule",
+                      b.getStringAttr(dynamic ? "dynamic, 1" : "static, 1")),
+       b.getNamedAttr("num_threads",
+                      b.getStringAttr(privateColumns ? std::to_string(owners)
+                                      : managed      ? ""
+                                                     : "workers")),
        b.getNamedAttr("if_cond", b.getStringAttr(managed ? "" : parallelIf))},
       1);
   if (managed)
     makeOp(b, loc, "host_collect_task_status");
+  if (privateColumns)
+    pOwners->setAttr("private_columns", privateColumns);
   makeOp(b, loc, "end");
 
   Block &pBb = pOwners->getRegion(0).emplaceBlock();
@@ -4884,8 +4901,8 @@ llvm::Error describeWeftOrderedPackage(func::FuncOp fn, Operation &prog,
        llvm::json::Array{llvm::json::Object{{"grain", grain}, {"columns", 1}}}}};
   if (!compact.empty())
     obj["contiguous_slots"] = std::move(compact);
-  if (auto fold = fn->getAttrOfType<StringAttr>("cpu.sibling_fold"))
-    obj["sibling_fold"] = fold.str();
+  if (auto rates = fn->getAttrOfType<DenseF64ArrayAttr>("cpu.fold_rates"))
+    obj["fold_rates"] = llvm::json::Array(rates.asArrayRef());
   os << llvm::json::Value(std::move(obj));
   return llvm::Error::success();
 }
@@ -4893,6 +4910,9 @@ llvm::Error describeWeftOrderedPackage(func::FuncOp fn, Operation &prog,
 LogicalResult verifyWeftOrdered(ModuleOp m, const TargetProfile &p,
                                 bool callable) {
   auto fn = *m.getOps<func::FuncOp>().begin();
+  if (failed(
+          intentdsl::cpu::verifyColumnReduction(fn, "weft_host.host_omp_for")))
+    return failure();
   auto &prog = fn.front().front();
   if (prog.getNumRegions() != 2 || prog.getRegion(0).empty() ||
       prog.getRegion(1).empty())

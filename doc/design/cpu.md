@@ -1,10 +1,18 @@
 # CPU 任务程序与本机出口
 
+对于允许重结合的标量 FP32 归约，CPU 的 `ordered-owners` 代价模型同时考虑跨行共享读取的收益和跨步读取的成本。如果归约轴连续，而把多个输出行装入同一个 SIMD 向量会让相邻 lane 跨行读取，模型用实参的物理步长和本机连续、跨步读带宽估价。独占一行的任务可以沿连续归约轴使用 SIMD。相反，若相邻输出列本来就连续，多个列累加器可以装入同一个向量。
+
+## 跨行列归约
+
+在单成员的跨行列归约中，`ordered-owners` 也可以让每个线程负责一段行。KIR 与 GPU 共用 `columnFold`：证明列独立、输入末轴连续、输出与读取不别名、FP32 零初值的加法允许重结合，再按实际形状计算读流量和部分和字节数。CPU 候选要求连续列向量可由出口表示且私有行可驻留 L1。模型比较列分工与行分片，计入有效读宽度、活跃线程、合并流量及同步。显式 `I.ordered` 保留原累加次序。
+
+行分片沿用成员内的乘法和转换顺序。Mojo 与 Weft 各自生成向量化的分片任务，宿主以 OpenMP 数组归约分配并合并各线程的私有 FP32 行。线程实际少于分片时，后续分片继续累加到该线程的私有行。[OpenMP 5.2 §5.5.5](https://openmp.org/spec-html/5.2/openmpsu49.html) · [§5.5.8](https://openmp.org/spec-html/5.2/openmpsu52.html)
+
 ## 多成员程序的共享计算
 
 一个 `I.program` 的两个相邻成员可以在同一个 CPU 矩形块上消费同一份计算结果。Mojo 和 Weft 在通用 `ProgramKernel.prepare` 组合入口调用同一个规划器。当前实现覆盖 FP16 行点积生成权重、再以这些权重归约数据行的成员，也支持两个输出沿相反的轴归约。以反向 attention 为例，块内的两次点积生成 S 和 dP，逐点计算 P 和 dS，一次按作者位置收窄，三个输出分别消费这些权重。
 
-* **合法性。** `levels/execution/cpu/decisions/SiblingFold.cpp` 复用 `foldProducts` 的别名、顺序与数值证明，记录实际迭代域、读写投影、标量表达式以及输出的收窄和缩放。组合层将局部参数映射到绑定视图的地址、形状、步长和类型，再按操作与操作数合并等价表达式。要求输出完整覆盖、写区独占、成员间无读写依赖，且两份迭代域可对齐。显式 `I.ordered` 缺少重结合许可，继续独立执行。因果边界上，若更新数据含非有限值，边缘归约只访问有效项。
+* **合法性。** KIR 在规范化后描述带权收缩及其取数轴、因果边界、逐操作数值许可和收窄点。组合入口对齐实际视图并合并等价子表达式。Mojo 与 Weft 在同一份已证明的图上估算共享收缩的成本。因果边界的尾块只访问有效项。[KIR 成员间共享](kir.md#成员间共享)
 * **选择和执行。** `runtime/cpu/launch/fold_cost.py` 比较独立重算、行块外循环、列块外循环加私有部分和、列块外循环加原子更新。模型使用平面数、线程数、实际数据宽度、L2 容量、设备的计算和搬运速率及调用开销，计入边缘多算、打包、累加器重读和跨分区合并。组合层形成共享的点积、各阶段逐点指令、收窄与输出更新，再生成宿主循环。可用的 MKL `cblas_gemm_f16f16f32` 完成各次矩阵乘，程序其余宿主调用复用同一 OpenMP 线程池。分数与权重只占一个块。计划及每块 GEMM 数可由准备好的程序的 `compilation_report()` 查看。
 * **适用范围。** 两个使用同一行点积、分别使用原权重和仿射权重的投影可从四次矩阵乘减为三次。将第一份输出改作第二个成员的输入后，组合层保留先写后读的顺序。现有 LayerNorm 反向在作者成员 `layer_gradient_rows` 内已用同一个 `normalized` 同时更新 dX 和权重部分和，后续 `merge_affine_gradients` 依赖这些部分和。
 
@@ -145,7 +153,7 @@ Triton–Weft 的导出物同时描述了单实例和 grid 接口。本路线校
 ```python
 import numpy as np
 import intentdsl
-from intentdsl.examples import softmax
+from examples import softmax
 
 x = np.ones((7, 127), dtype=np.float16)
 kernel = intentdsl.jit(softmax, backend="weft")

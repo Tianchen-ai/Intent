@@ -12,7 +12,7 @@ def accepts(value):
 
 def describe(value):
     return (value.dtype, value.shape, value.strides, value.device,
-            value.backing.untyped_storage(), value.data_ptr(), False)
+            torch_views._untyped_storage(value.backing), value.data_ptr(), False)
 
 
 allocate = torch_views.allocate

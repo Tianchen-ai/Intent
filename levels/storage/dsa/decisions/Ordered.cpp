@@ -253,6 +253,8 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
     }
     if (m == "indexed-row-add")
       return success(!b.getInt() && indexedRowAdd(fn, p).has_value());
+    if (m == "segmented-row-gather")
+      return success(!b.getInt() && segmentedRowGather(fn, p).has_value());
     if (m == "panel-fold") {
       auto pf = panelFoldSupply(fn, p);
       return success(pf && b.getInt() == pf->wramBytes &&
@@ -285,6 +287,11 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
   }
   if (transfers == "indexed-row-add")
     return success(bytes.getInt() == 0 && indexedRowAdd(fn, p).has_value() &&
+                   space.getAttrOfType<StringAttr>("dsa.schedule") ==
+                       "participant-stride");
+  if (transfers == "segmented-row-gather")
+    return success(bytes.getInt() == 0 &&
+                   segmentedRowGather(fn, p).has_value() &&
                    space.getAttrOfType<StringAttr>("dsa.schedule") ==
                        "participant-stride");
   if (transfers == "panel-fold") {
@@ -372,6 +379,11 @@ void ownerSupply(Unit &u) {
         return llvm::createStringError("invalid indexed row reduction");
       return llvm::Error::success();
     }
+    if (mode == "segmented-row-gather") {
+      if (b.getInt() || !dsa::segmentedRowGather(fn, p))
+        return llvm::createStringError("invalid segmented row gather");
+      return llvm::Error::success();
+    }
     if (mode == "panel-fold") {
       auto pf = dsa::panelFoldSupply(fn, p);
       if (!pf || b.getInt() != pf->wramBytes ||
@@ -427,6 +439,8 @@ void ownerSupply(Unit &u) {
       add("private-rows", rows->bytes);
     if (dsa::indexedRowAdd(fn, p))
       add("indexed-row-add", 0);
+    if (dsa::segmentedRowGather(fn, p))
+      add("segmented-row-gather", 0);
     if (auto bytes = dsa::privateBytes(fn, p);
         bytes && dsa::fits(fn, p, bytes))
       add("stage-slab", bytes);
@@ -449,6 +463,16 @@ void ownerSupply(Unit &u) {
     auto d = cast<DictionaryAttr>(a);
     auto mode = d.getAs<StringAttr>("mode");
     auto bytes = d.getAs<IntegerAttr>("bytes");
+
+    if (mode == "segmented-row-gather") {
+      if (!dsa::segmentedRowGather(fn, p))
+        return llvm::createStringError("invalid segmented row gather");
+      o->setAttr("dsa.owner_bytes", b.getI64IntegerAttr(0));
+      o->removeAttr("dsa.owner_choice");
+      o->setAttr("dsa.schedule", b.getStringAttr("participant-stride"));
+      o->setAttr("dsa.transfers", mode);
+      return llvm::Error::success();
+    }
 
     if (mode == "panel-fold") {
       auto pf = dsa::panelFoldSupply(fn, p);

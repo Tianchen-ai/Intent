@@ -1,6 +1,6 @@
 # DSA 的显式存储程序与 BANG C 出口
 
-**V2-5 已实现行归约路线。** 从执行机上的普通 JIT 进入 MLU370 的 CNCC/CNRT。已验证稳定 softmax 和 weighted RMSNorm。矩阵供数、共享空间和矩阵微核的扩展见 [V2-6](../plan/v2-6.md)。
+**V2-5 已实现行归约路线。** 从执行机上的普通 JIT 进入 MLU370 的 CNCC/CNRT。已验证稳定 softmax 和 weighted RMSNorm。矩阵供数、共享空间和矩阵微核的扩展见[同语义计分板](../scoreboard.md)。
 
 ```text
 block@realized → dsa@formed → dsa@supplied → bangc@bound → @legal → @callable → .mlu

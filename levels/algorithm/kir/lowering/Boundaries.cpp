@@ -1,4 +1,5 @@
 #include "SharedPartials.h"
+#include "intentdsl/levels/algorithm/kir/ir/SiblingFold.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -511,6 +512,8 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
         });
       }
     }
+    for (auto fn : getOperation().getOps<func::FuncOp>())
+      intentdsl::kir::describeSiblingMember(fn, *target);
     getOperation().walk([](Operation *op) {
       if (op->getName().getStringRef() == "kir.parallel")
         intentdsl::kir::sharePartialSums(op->getRegion(0).front());

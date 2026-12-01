@@ -156,6 +156,14 @@ struct TritonTilePidRangeModel
           else if (ax == 2)
             hi = std::max<int64_t>(0, dims[3] - 1);
         }
+      } else if (mode && mode.getValue() == "column_partials") {
+        auto tile = prog->getAttrOfType<DenseI64ArrayAttr>("block.column_fold");
+        if (tile && tile.size() == 4 && tile[2] > 0 && tile[3] > 0) {
+          if (ax == 0)
+            hi = tile[1] / tile[3] - 1;
+          else if (ax == 1)
+            hi = tile[0] / tile[2] - 1;
+        }
       } else if (mode && mode.getValue() == "split_dequant") {
         auto ext = prog->getAttrOfType<DenseI64ArrayAttr>("block.dequant_extents");
         auto dqTile = prog->getAttrOfType<DenseI64ArrayAttr>("block.dequant_tile");

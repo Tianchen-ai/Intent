@@ -3,6 +3,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/KeyReduction.h"
 #include "intentdsl/levels/algorithm/kir/ir/ProjectedLayout.h"
 #include "intentdsl/levels/algorithm/kir/ir/Segment.h"
+#include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/Pack.h"
@@ -510,6 +511,7 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       getContext().getOrLoadDialect<mlir::arith::ArithDialect>();
       getContext().getOrLoadDialect<mlir::math::MathDialect>();
       getContext().getOrLoadDialect<mlir::scf::SCFDialect>();
+      intentdsl::cpu::lowerColumnPartition(fn);
       if (failed(memberAccesses(fn, true)) ||
           failed(lowerMojoOrdered(fn, facts)))
         signalPassFailure();

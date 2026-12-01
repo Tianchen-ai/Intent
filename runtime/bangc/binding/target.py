@@ -89,6 +89,8 @@ def external_dependencies():
 
 class Target:
     submit = staticmethod(submit)
+    from runtime.bangc.binding.shared_tiles import realize
+    realize_sharing = staticmethod(realize)
 
     def profile(self, device, buffers):
         if device.type != "mlu":

@@ -9,7 +9,7 @@ intentdsl setup --backend triton
 intentdsl doctor --backend triton
 ```
 
-setup 检查资产和前端；doctor 报告所选出口的依赖与设备状态。GPU Triton 和 CPU triton-weft 使用不同虚拟环境。
+setup 检查资产和前端；doctor 报告所选出口的依赖与设备状态。上游 GPU `triton` 与 CPU `triton-weft`（`weft-core`）采用独立命名空间，可在同一虚拟环境中共同安装（`python -m pip install "intentdsl[cuda,cpu]"`）。
 
 | 后端 (`backend`) | 执行设备 | 外部工具链与运行时依赖 |
 |---|---|---|
@@ -27,11 +27,11 @@ IntentDSL 只解析 Python AST 生成类型化 `kir` IR，不把内核体当作 
 - **结构化域与集合原语**：`I.parallel(...)` 声明并行实例域；`I.domain(0, extent)` 声明归约/流式成员轴；`I.static_range(K)` 声明编译期展开条带；内置 `I.reduce`、`I.sum`、`I.welford`、`I.cumsum`、`I.reduce_by_key`、`I.ordered_sum` 及矩阵/递推原语。
 - **数值合同**：每个归约声明其组合操作与累加类型。`I.max_num` 与 `I.maximum` 的 NaN 行为不同。可用 `denormal_fp_math="preserve-sign"` 显式授权相应次正规数冲零，出口还需检查类型与目标能力。
 
-在 CPU 与 MLU370 BANG C 上，普通 FP32 `I.exp(x)` 分别对齐 Inductor 的 `CppVecOverrides.exp` 与 `torch.softmax`（`cnnlSoftmaxForward_v2`），向量实现均使用 SLEEF u10 精度。`I.exp(x, approximate=True)` 对该调用授予 `afn`，允许在 CPU 上为收窄的点积权重选择 ATen SDPA 的近似指数，或在 BANG C 上选择 SFU `__bang_active_exphp`。`kir@canonical` 中的 `kir.exp_accuracy` 给出普通指数合同。[源码及实测](plan/cpu-attention-0.6.md)
+在 CPU 与 MLU370 BANG C 上，普通 FP32 `I.exp(x)` 分别对齐 Inductor 的 `CppVecOverrides.exp` 与 `torch.softmax`（`cnnlSoftmaxForward_v2`），向量实现均使用 SLEEF u10 精度。`I.exp(x, approximate=True)` 对该调用授予 `afn`，允许在 CPU 上为收窄的点积权重选择 ATen SDPA 的近似指数，或在 BANG C 上选择 SFU `__bang_active_exphp`。`kir@canonical` 中的 `kir.exp_accuracy` 给出普通指数合同。[源码及实测](design/cpu-attention.md)
 
 作者留白时，对齐同层 PyTorch 或 Inductor 操作的默认行为。普通 FP32 运算默认保留次正规数。窄精度矩阵点积另行登记输入类型、累加类型和目标原生行为。x86 的 AMX/VDPBF16PS 可将 BF16 次正规输入视零，次正规结果冲零。MLU370 以 `torch.bmm` 调用 CNNL 为参照：BF16 的次正规输入和正规输入乘出次正规结果两组实测均为零，FP16 的对应探针均保留 IEEE 次正规输入与 FP32 乘积累加。CUDA 按具体 MMA 指令登记。SG2044 的 BF16 路径提升到 FP32。
 
-要求保留次正规数时可写 `I.jit(kernel, backend="weft", denormal_fp_math="ieee")`。要求 FP32 乘积可传 `float32_matmul_precision="highest"`。要求普通乘加分别舍入、归一化按源码执行可传 `fpmath_mode="strict"`。显式 `I.ordered` 保留作者的迭代顺序。在 `kir@canonical` 查看 `ci.semantics` 可追踪每项选择及出处。[各出口合同及反例](https://github.com/Tianchen-ai/Intent/blob/main/doc/design/kir.md)
+要求保留次正规数时可写 `I.jit(kernel, backend="weft", denormal_fp_math="ieee")`。要求 FP32 乘积可传 `float32_matmul_precision="highest"`。要求普通乘加分别舍入、归一化按源码执行可传 `fpmath_mode="strict"`。显式 `I.ordered` 保留作者的迭代顺序。在 `kir@canonical` 查看 `ci.semantics` 可追踪每项选择及出处。[各出口合同及反例](design/kir.md)
 
 ### 结果和参照不同时怎么判断
 
@@ -66,7 +66,7 @@ def rms_norm(
   `kernel = I.jit(rms_norm, backend="bangc")`（或 `"triton"` / `"cutile"` / `"mojo"` / `"weft"`）。
   - `y = kernel.run(x, gain, 1.0 / N, 1e-6)`：一步完成分配、准备与执行。
   - `call = kernel.prepare(x, gain, 1.0 / N, 1e-6, outputs=y)`：分离准备与热执行（`call.execute()` 或返回异步句柄的 `call.launch()`）。更换输入/输出张量时再次调用 `kernel.prepare(x2, gain, 1.0 / N, 1e-6, outputs=y2)`，只要形状落在已编译产物的 `guard` 区间内即直接复用原生二进制，无需重编。
-- **多阶段 `@I.program`**：静态捕获 `I.workspace`、`I.output`、`I.fill` 与子内核调用序列，在设备流或原生 CPU 任务区间内按序提交（内置 30 个完整示例见 `intentdsl.examples`）。
+- **多阶段 `@I.program`**：静态捕获 `I.workspace`、`I.output`、`I.fill` 与子内核调用序列，在设备流或原生 CPU 任务区间内按序提交（完整示例见仓库 `examples/`）。
 
 ---
 
@@ -84,9 +84,9 @@ python examples/inspect_candidate.py
 
 ## 5. 公式、类型与示例（formulas）
 
-在源码仓运行 `python examples/formulas.py`，逐项编译并用 Torch 验证下表九个公式。DSL 函数均可从已安装的 `intentdsl.examples` 导入。M、N、K 等是符号维，沿最后一轴归约。
+在源码仓运行 `python examples/formulas.py`，逐项编译并用 Torch 验证下表九个公式。领域算子按目录组织在 `examples/<领域>/` 下。M、N、K 等是符号维，沿最后一轴归约。
 
-九个示例逐项检查公式输出。里程碑性能表另测 355 个完整调用，250 快、86 平、0 慢、19 项无同口径参照。[逐项计时与设备](https://github.com/Tianchen-ai/Intent/blob/main/doc/plan/v0.6-semantics.md)
+九个示例逐项检查公式输出。<!-- SCOREBOARD-INLINE:START -->当前五出口同语义计分板覆盖 **367** 个完整调用（**348** 项同机同语义配对：**200 快、126 平、22 慢**，另有 **19** 项无同语义设备参照，主对照取同设备最快成熟实现）。[逐项计时与设备](scoreboard.md)<!-- SCOREBOARD-INLINE:END -->
 
 | 算子 | 公式 | 函数与 DSL 原语 | 输入 → 输出 |
 |---|---|---|---|

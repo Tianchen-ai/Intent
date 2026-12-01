@@ -95,7 +95,8 @@ class Fill:
 
 
 class PreparedSequence(PreparedLaunch):
-    def __init__(self, steps, labels, outputs, device, submit, completion_type, member_receipts=()):
+    def __init__(self, steps, labels, outputs, device, submit, completion_type, member_receipts=(), sharing=()):
+        self.sharing = tuple(sharing)
         self.steps = tuple(steps)
         self.labels = tuple(labels)
         self.outputs = outputs
@@ -139,7 +140,7 @@ class PreparedSequence(PreparedLaunch):
 
     def tuning_report(self):
         self.wait_previous()
-        return {"steps": [
+        return {"sharing": list(self.sharing), "steps": [
             {"op": "fill", "slot": name, "value": step.value, "dtype": step.desc.dtype,
              "shape": tuple(step.desc.shape), "strides": tuple(step.desc.strides)}
             if isinstance(step, Fill) else {"op": "call", "kernel": name, **step.tuning_report()}

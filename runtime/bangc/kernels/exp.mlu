@@ -109,17 +109,30 @@ __mlu_func__ void row_exp(float *out, float *scratch, const float *in, int live,
                           int lanes) {
   if (live <= 0)
     return;
-  __nram__ float w0[4096] __attribute__((aligned(128)));
-  if (lanes >= 64 && (lanes % 64 == 0) && out != in &&
+  __nram__ float w0[16384] __attribute__((aligned(128)));
+  if (lanes >= 64 && (lanes % 64 == 0) && out != scratch && in != scratch &&
       (((unsigned long)out | (unsigned long)scratch | (unsigned long)in) &
        63UL) == 0) {
-    __bang_abs(scratch, (float *)in, lanes);
-    __bang_lt_scalar(scratch, scratch, 87.335f, lanes);
-    if (__bang_count(scratch, live) == (unsigned)live) {
-      for (int base = 0; base < lanes; base += 4096) {
+    bool fast_ok = false;
+    if (live == lanes && lanes >= 256 && (lanes % 128 == 0)) {
+      __bang_abs(scratch, (float *)in, lanes);
+      __bang_sumpool(w0, scratch, 128, 1, lanes / 128, 1, lanes / 128, 1, 1);
+      __bang_maxpool(w0 + 128, scratch, 128, 1, lanes / 128, 1, lanes / 128, 1,
+                     1);
+      __bang_eq(w0, w0, w0, 128);
+      __bang_lt_scalar(w0 + 128, w0 + 128, 87.335f, 128);
+      __bang_mul(w0, w0, w0 + 128, 128);
+      fast_ok = (__bang_count(w0, 128) == 128U);
+    } else {
+      __bang_abs(scratch, (float *)in, lanes);
+      __bang_lt_scalar(scratch, scratch, 87.335f, lanes);
+      fast_ok = (__bang_count(scratch, live) == (unsigned)live);
+    }
+    if (fast_ok) {
+      for (int base = 0; base < lanes; base += 16384) {
         if (base >= live)
           break;
-        int n = (lanes - base < 4096) ? (lanes - base) : 4096;
+        int n = (lanes - base < 16384) ? (lanes - base) : 16384;
         const float *src = in + base;
         float *dst = out + base;
         float *sc = scratch + base;
@@ -134,9 +147,8 @@ __mlu_func__ void row_exp(float *out, float *scratch, const float *in, int live,
         __bang_fusion(FUSION_FMA, dst, dst, w0, 0.041666485369205475f, n, n);
         __bang_fusion(FUSION_FMA, dst, dst, w0, 0.1666666716337204f, n, n);
         __bang_fusion(FUSION_FMA, dst, dst, w0, 0.5f, n, n);
-        __bang_mul(dst, dst, w0, n);
-        __bang_fusion(FUSION_FMA, dst, dst, w0, w0, n, n);
-        __bang_add_scalar(dst, dst, 1.0f, n);
+        __bang_fusion(FUSION_FMA, dst, dst, w0, 1.0f, n, n);
+        __bang_fusion(FUSION_FMA, dst, dst, w0, 1.0f, n, n);
 
         __bang_mul_scalar((int *)sc, (const int *)sc, 8388608, n);
         __bang_mul(dst, dst, sc, n);

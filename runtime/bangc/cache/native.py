@@ -1,13 +1,17 @@
-"""Compile and retain immutable, per-row CNCC products."""
+"""Compile and persist immutable, per-row CNCC products on disk."""
 
 import ctypes as C
+import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+import tempfile
 from time import perf_counter
+from runtime.kir.binding.provenance import command_info
+from runtime.kir.cache.disk import cache_root
 
 
 def _cnnl_bridge_source():
@@ -26,10 +30,11 @@ def _compile_cnnl_bridge_object(base: Path, sdk: Path) -> Path:
     if obj.is_file():
         return obj
     cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++") or "c++"
-    with NamedTemporaryFile(
-        prefix="cnnl_bridge-", suffix=".o", dir=base, delete=False
-    ) as tmp:
-        tmp_path = Path(tmp.name)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f"cnnl_bridge.pid_{os.getpid()}_", suffix=".o", dir=base
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
     try:
         proc = subprocess.run(
             [
@@ -60,52 +65,84 @@ def _compile_cnnl_bridge_object(base: Path, sdk: Path) -> Path:
 
 class Native:
     def __init__(self, source, row, abi, *, cnnl=False, fp_contract="off"):
-        base = (
-            Path(
-                os.environ.get("INTENT_CACHE_DIR", Path.home() / ".cache" / "intentdsl")
-            )
-            / "bangc"
-        )
+        base = cache_root() / "bangc"
         base.mkdir(parents=True, exist_ok=True)
-        self.directory = TemporaryDirectory(prefix="row-", dir=base)
-        work = Path(self.directory.name)
-        src = work / "kernel.mlu"
-        src.write_text(source)
         sdk = Path(os.environ.get("NEUWARE_HOME", "/usr/local/neuware"))
-        lib = work / "kernel.so"
-        extra_objs = [str(_compile_cnnl_bridge_object(base, sdk))] if cnnl else []
-        extra_libs = ["-lcnnl", f"-Wl,-rpath,{sdk}/lib64"] if cnnl else []
-        cmd = [
-            str(sdk / "bin" / "cncc"),
-            f"--neuware-path={sdk}",
-            "--bang-mlu-arch=mtp_372",
-            "-std=c++14",
-            "-O2",
-            "-ffp-contract=" + fp_contract,
-            "-shared",
-            "-fPIC",
-            *(
-                f"-DINTENT_TILE_{k}={row[v]}"
-                for k, v in (
-                    ("R", "rows"),
-                    ("W", "width"),
-                    ("P", "pitch"),
-                    ("BYTES", "bytes"),
+        cncc_bin = str(sdk / "bin" / "cncc")
+        ingredients = {
+            "schema": 1,
+            "source": source,
+            "row": row,
+            "abi": abi,
+            "cnnl": bool(cnnl),
+            "fp_contract": fp_contract,
+            "cncc": command_info(cncc_bin),
+        }
+        if cnnl:
+            ingredients["bridge_sha256"] = hashlib.sha256(
+                _cnnl_bridge_source().read_bytes()
+            ).hexdigest()
+        key = hashlib.sha256(
+            json.dumps(ingredients, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        path = base / key
+        lib = path / "kernel.so"
+        with (base / (key + ".lock")).open("a") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            if lib.is_file():
+                self.seconds = 0.0
+                self.cache_hit = True
+            else:
+                stage = Path(
+                    tempfile.mkdtemp(dir=base, prefix=f"tmp.pid_{os.getpid()}_")
                 )
-            ),
-            str(src),
-            *extra_objs,
-            "-o",
-            str(lib),
-            f"-L{sdk}/lib64",
-            "-lcnrt",
-            *extra_libs,
-        ]
-        start = perf_counter()
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode:
-            raise RuntimeError(f"CNCC row {row['id']}: {proc.stderr or proc.stdout}")
-        self.seconds = perf_counter() - start
+                try:
+                    src = stage / "kernel.mlu"
+                    src.write_text(source, encoding="utf-8")
+                    staged_lib = stage / "kernel.so"
+                    extra_objs = (
+                        [str(_compile_cnnl_bridge_object(base, sdk))] if cnnl else []
+                    )
+                    extra_libs = ["-lcnnl", f"-Wl,-rpath,{sdk}/lib64"] if cnnl else []
+                    cmd = [
+                        cncc_bin,
+                        f"--neuware-path={sdk}",
+                        "--bang-mlu-arch=mtp_372",
+                        "-std=c++14",
+                        "-O2",
+                        "-ffp-contract=" + fp_contract,
+                        "-shared",
+                        "-fPIC",
+                        *(
+                            f"-DINTENT_TILE_{k}={row[v]}"
+                            for k, v in (
+                                ("R", "rows"),
+                                ("W", "width"),
+                                ("P", "pitch"),
+                                ("BYTES", "bytes"),
+                            )
+                        ),
+                        str(src),
+                        *extra_objs,
+                        "-o",
+                        str(staged_lib),
+                        f"-L{sdk}/lib64",
+                        "-lcnrt",
+                        *extra_libs,
+                    ]
+                    start = perf_counter()
+                    proc = subprocess.run(cmd, capture_output=True, text=True)
+                    if proc.returncode:
+                        raise RuntimeError(
+                            f"CNCC row {row['id']}: {proc.stderr or proc.stdout}"
+                        )
+                    self.seconds = perf_counter() - start
+                    self.cache_hit = False
+                    os.replace(stage, path)
+                finally:
+                    if stage.exists():
+                        shutil.rmtree(stage)
+
         self.module = C.CDLL(str(lib))
         self._cleanup = getattr(self.module, "intent_cnnl_cleanup", None)
         if self._cleanup is not None:
@@ -117,7 +154,11 @@ class Native:
             if arg["dims"]:
                 types += [C.c_void_p, *([C.c_int64] * (2 * len(arg["dims"])))]
             else:
-                types.append({"i32":C.c_int32,"f32":C.c_float,"u64":C.c_uint64}[arg["dtype"]])
+                types.append(
+                    {"i32": C.c_int32, "f32": C.c_float, "u64": C.c_uint64}[
+                        arg["dtype"]
+                    ]
+                )
         self.launch.argtypes = [
             *types,
             C.c_int64,

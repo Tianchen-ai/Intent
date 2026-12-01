@@ -2597,10 +2597,46 @@ struct RowLowerer {
             if (n == "cast" && rankOf(inst.getOperand(0).getType()) == 2 &&
                 ((dstElem.isF16() && in0Elem.isF32()) ||
                  (dstElem.isF32() && in0Elem.isF16()))) {
-              bool flushSignedZero =
-                  compilerinfra::allowsOutputSubnormalFlush(&inst) &&
-                  compilerinfra::hasFastMath(&inst, arith::FastMathFlags::nsz);
-              if (dstElem.isF16() && !flushSignedZero)
+              std::function<bool(Value, unsigned)> nonNegNoSignedZero =
+                  [&](Value v, unsigned depth) -> bool {
+                if (!v || depth > 8)
+                  return false;
+                Operation *def = v.getDefiningOp();
+                if (!def)
+                  return false;
+                StringRef opName = def->getName().getStringRef();
+                if (opName == "block.exp" || opName == "block.exp2" ||
+                    opName == "math.exp" || opName == "math.exp2")
+                  return true;
+                if (opName == "block.constant" || opName == "arith.constant") {
+                  if (auto fa = def->getAttrOfType<FloatAttr>("value")) {
+                    const llvm::APFloat &ap = fa.getValue();
+                    return !ap.isNegative() || ap.isNaN();
+                  }
+                  return false;
+                }
+                if (opName == "dsa.reduce") {
+                  auto alg = def->getAttrOfType<StringAttr>("algebra");
+                  return alg && alg.getValue() == "sum" &&
+                         def->getNumOperands() >= 1 &&
+                         nonNegNoSignedZero(def->getOperand(0), depth + 1);
+                }
+                if (opName == "block.add" || opName == "block.mul" ||
+                    opName == "block.div" || opName == "block.maximum")
+                  return def->getNumOperands() >= 2 &&
+                         nonNegNoSignedZero(def->getOperand(0), depth + 1) &&
+                         nonNegNoSignedZero(def->getOperand(1), depth + 1);
+                if (opName == "block.sqrt" || opName == "block.rsqrt")
+                  return def->getNumOperands() >= 1 &&
+                         nonNegNoSignedZero(def->getOperand(0), depth + 1);
+                return false;
+              };
+              bool omitSignFixup =
+                  compilerinfra::hasFastMath(&inst, arith::FastMathFlags::nsz,
+                                             profile.numerical) ||
+                  (dstElem.isF16() &&
+                   nonNegNoSignedZero(inst.getOperand(0), 0));
+              if (dstElem.isF16() && !omitSignFixup)
                 makeOp("vec_half_rn", {dst, getVal(inst.getOperand(0)), lanes},
                        {}, {}, "ieee-half-rn");
               else
@@ -2747,8 +2783,11 @@ struct RowLowerer {
                          "reciprocal-product");
                   return;
                 }
-                Value scratch = nramAt(b.getF32Type(), phaseByteOffset(
-                    inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch"), groupedShift));
+                Value scratch = output;
+                if (auto scAttr =
+                        inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch"))
+                  scratch = nramAt(b.getF32Type(),
+                                   phaseByteOffset(scAttr, groupedShift));
                 if (prim == "guarded_reciprocal") {
                   makeOp("vec_guarded_div", {output, x, y, scratch, active, length}, {},
                          {b.getNamedAttr("fastmath", arith::FastMathFlagsAttr::get(

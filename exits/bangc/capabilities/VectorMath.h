@@ -29,6 +29,10 @@ inline std::optional<int64_t> approximateScratch(mlir::Operation *op) {
   }
   if (!tiles)
     return {};
+  auto rhs = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
+  bool vecDivisor = rhs && rhs.getRank() == 2;
+  if (name == "block.div" && !vecDivisor)
+    return 0;
   if (name == "block.div" && (!compilerinfra::allowsInputSubnormalFlush(op) ||
                               !compilerinfra::allowsOutputSubnormalFlush(op)))
     return 5 * sizeof(float);

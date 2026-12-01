@@ -79,7 +79,7 @@ V1 两份 `lib/Target/{Triton,CuTile}/Transforms/Legalize.cpp` 都调用短窗�
 | `exits/triton` | 原生参数、映射和后端流水保持现状。如采用公共访问投影接口，预计仅改读取该投影的访问 lowering/发射点并复验同一地址表达式。 |
 | `runtime/block`、`runtime/triton`、公共 JIT | 首轮预计各 0 个文件；既有 mapping 足以求出三个 grid 分量。cuTile 的签名、hints 和缓存均在自己的 runtime 消费。 |
 
-当前 `Normalize.cpp` 实际显式化的是二维算术中的行广播。不能据此声称收缩、workspace、任意 gather 或有序 collective 已具备公共规范形。以后增加相关程序时，跨出口共享的仿射访问投影、有效域/归约维对应、循环 carry 归一化均应在 Block 内有真实生产者和 verifier，再交各出口；array view 到 SDK 操作和 TMA 许可属于 cuTile。[Block 规范化](../../levels/execution/block/transforms/Normalize.cpp) · [Triton 访问合法化](../../exits/triton/legalize/Legalize.cpp)
+当前 `Normalize.cpp` 实际显式化的是二维算术中的行广播。不能据此声称收缩、workspace、任意 gather 或有序 collective 已具备公共规范形。以后增加相关程序时，跨出口共享的仿射访问投影、有效域/归约维对应、循环 carry 归一化均应在 Block 内有真实生产者和 verifier，再交各出口；array view 到 SDK 操作和 TMA 许可属于 cuTile。[Block 规范化](https://github.com/Tianchen-ai/Intent/blob/main/levels/execution/block/transforms/Normalize.cpp) · [Triton 访问合法化](https://github.com/Tianchen-ai/Intent/blob/main/exits/triton/legalize/Legalize.cpp)
 
 例如当前 `block.reduce(value, active, algebra)` 已携带中和尾部所需的三个量。Triton 可显式生成 neutralize，cuTile 可用相同有效域生成 select 后接原生 collective。若某种变换会改变 active 的来源或重排共同的归约遍历，须在 Block 规范化并验证；单个出口只选择目标语言的等价拼写。
 

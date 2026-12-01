@@ -1,15 +1,59 @@
 #include "intentdsl/levels/execution/cpu/cost/PanelLayout.h"
+#include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
-#include "intentdsl/levels/execution/cpu/ir/PrefixContraction.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
+#include "intentdsl/levels/execution/cpu/ir/PrefixContraction.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 namespace {
+// Packing owners into SIMD lanes can turn a contiguous reduction stream into
+// a gather. Interpolate the measured stride-1 and stride-16 FP32 read costs
+// in physical bytes; following iterations can reuse the lines in private cache.
+double stridedFoldBytes(mlir::scf::ForOp loop, mlir::Value owner,
+                        const intentdsl::CallFacts &facts) {
+  using namespace mlir;
+  if (!loop->hasAttr("kir.reassociate") || loop.getNumResults() != 1 ||
+      !loop.getResult(0).getType().isF32() ||
+      intentdsl::cpu::detail::staticIndexValue(loop.getStep(), facts) != 1)
+    return 0.;
+  auto lo =
+      intentdsl::cpu::detail::staticIndexValue(loop.getLowerBound(), facts);
+  auto hi =
+      intentdsl::cpu::detail::staticIndexValue(loop.getUpperBound(), facts);
+  if (!lo || !hi || *hi <= *lo)
+    return 0.;
+  double bytes = 0.;
+  for (auto load : loop.getBody()->getOps<memref::LoadOp>()) {
+    auto indices = load.getIndices();
+    auto slot = dyn_cast<BlockArgument>(load.getMemref());
+    if (!slot ||
+        slot.getOwner() != &loop->getParentOfType<func::FuncOp>().front() ||
+        slot.getArgNumber() >= facts.arguments.size() || indices.empty() ||
+        indices.back() != loop.getInductionVar() ||
+        llvm::count(indices, owner) != 1)
+      continue;
+    auto *view = facts.arguments[slot.getArgNumber()].getAsObject();
+    auto *strides = view ? view->getArray("strides") : nullptr;
+    if (!strides || strides->size() != indices.size() ||
+        strides->back().getAsInteger() != 1)
+      continue;
+    auto axis = llvm::find(indices, owner) - indices.begin();
+    double stride =
+        std::abs(double((*strides)[axis].getAsInteger().value_or(0)));
+    double element =
+        cast<MemRefType>(slot.getType()).getElementTypeBitWidth() / 8.;
+    double fraction =
+        std::clamp((stride - 1.) * element / (15. * sizeof(float)), 0., 1.);
+    bytes += (double(*hi) - *lo) * element * fraction;
+  }
+  return bytes;
+}
+
 // A masked maximum over token <= owner visits the prefix of the last owner
 // in the batch. Each downstream matrix panel rounds that prefix to its tile.
 double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
@@ -39,7 +83,7 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
 } // namespace
 void ownerCost(Unit &u) {
   u.costModels.push_back(
-      {{"ordered-tasks", u.qualify("ordered-owners"), "8",
+      {{"ordered-tasks", u.qualify("ordered-owners"), "10",
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -65,6 +109,35 @@ void ownerCost(Unit &u) {
           double bwVal = intentdsl::quantity(ctx, "read_1", "B/ns")
                              .value_or(std::max(8., 8. * workers));
           double sharedReadBw = bwVal;
+          if (auto fold = intentdsl::kir::columnFold(*o, *f);
+              fold && intentdsl::cpu::fitsColumnFold(*fold, 2, *rm)) {
+            auto partsAttr =
+                cache ? cache.getAs<mlir::IntegerAttr>("column_partitions")
+                      : mlir::IntegerAttr{};
+            int64_t parts = partsAttr ? partsAttr.getInt() : 1;
+            auto batch = cache ? cache.getAs<mlir::IntegerAttr>("batch")
+                               : mlir::IntegerAttr{};
+            int64_t width = partsAttr ? n : batch ? batch.getInt() : 1;
+            // With column ownership each row sweep uses one packet of a cache
+            // line. Row partitions read full lines and merge private FP32 rows.
+            double use =
+                std::min(1., width * fold->narrowestMatrixElement / 64.);
+            double active =
+                std::min<double>(workers, partsAttr ? parts : tasks);
+            double input = fold->readBytes(parts, llvm::divideCeil(n, width));
+            double privateBytes = fold->partialBytes(parts);
+            double merge =
+                partsAttr
+                    ? intentdsl::quantity(ctx, "sync", "ns").value_or(launchVal)
+                    : 0.;
+            e.timeNs = launchVal + input / (bwVal * use * active / workers) +
+                       merge + (2 * privateBytes + n * sizeof(float)) / bwVal;
+            fold->record(e, parts);
+            e.terms["native_tasks"] = {partsAttr ? double(parts) : tasks,
+                                       "count"};
+            e.terms["worker_waves"] = {partsAttr ? 1. : waves, "count"};
+            return e;
+          }
           e.timeNs = launchVal +
                      waves * (1 + std::min(w, n)) * workers / rateVal +
                      tasks / rateVal;
@@ -290,6 +363,7 @@ void ownerCost(Unit &u) {
                 together ? cache.getAs<mlir::IntegerAttr>("batch").getInt()
                          : int64_t(1);
             double trip = keySpan;
+            double stridedBytes = 0.;
             int64_t regCarryFloats = 0;
             auto evalBound = [&](mlir::Value v) -> std::optional<int64_t> {
               if (auto cOp = v.getDefiningOp<mlir::arith::ConstantIndexOp>())
@@ -304,6 +378,10 @@ void ownerCost(Unit &u) {
               return std::nullopt;
             };
             for (auto loop : o->getRegion(0).front().getOps<mlir::scf::ForOp>()) {
+              if (together && !panel)
+                stridedBytes += stridedFoldBytes(
+                    loop, o->getRegion(0).front().getArgument(shared->axis),
+                    *f);
               if (!panel) {
                 auto lb = evalBound(loop.getLowerBound());
                 auto ub = evalBound(loop.getUpperBound());
@@ -341,8 +419,20 @@ void ownerCost(Unit &u) {
                 sharedReadBw * (activeWorkers / std::max<double>(1, workers));
             e.terms["common_input_bytes_per_member"] = {bytes, "B"};
             *e.timeNs += bytes / effBw;
+            if (stridedBytes > 0.) {
+              auto unit = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns");
+              auto strided =
+                  intentdsl::quantity(ctx, "read_16_private_bw", "B/ns");
+              if (unit && strided && *unit > 0 && *strided > 0) {
+                double traffic = n * stridedBytes * (1. - 1. / ownersPerLoad);
+                e.terms["strided_owner_fold_bytes"] = {traffic, "B"};
+                *e.timeNs += traffic *
+                             std::max(0., 1. / *strided - 1. / *unit) *
+                             workers / activeWorkers;
+              }
+            }
           }
-          if (auto plan = intentdsl::cpu::foldProducts(
+          if (auto plan = intentdsl::kir::foldProducts(
                   *o, o->getParentOfType<mlir::func::FuncOp>(), *f)) {
             auto tile = cache
                             ? cache.getAs<mlir::DenseI64ArrayAttr>("fold_panel")
