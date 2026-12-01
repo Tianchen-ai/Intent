@@ -408,6 +408,7 @@ struct OrderedLowerer {
   llvm::DenseSet<Value> knownTrueConds;
   bool allowBufferStoreTightening = true;
   bool anyTightenedCausalLoop = false;
+  DenseMap<Value,Value> atomicOrigins;
   bool isRvv = false;
 
   OrderedLowerer(func::FuncOp fn, Operation &space, OpBuilder &b, Location loc,
@@ -4184,16 +4185,21 @@ struct OrderedLowerer {
                       b.getNamedAttr("val_type", b.getStringAttr("f32"))})
                   ->getResult(0);
           res = {v, "f32"};
-        } else if (kind=="owner_atomic") {
-          auto k=op.getAttrOfType<StringAttr>("kind");
-          if(k!="load" && k!="add")return op.emitError("installed Weft atomic_rmw supports integer add and load only");
-          auto rank=cast<MemRefType>(op.getOperand(0).getType()).getRank();
-          auto sl=sliceView(l,op.getOperand(0),op.getOperands().slice(1,rank),-1,false);
-          auto delta=k=="load"?lit("0","si32"):val(rank+1);
-          auto *rmw=makeOp(b,loc,"task_atomic_rmw",{delta.v,sl.v},{b.getIndexType()},
-             {b.getNamedAttr("kind",b.getStringAttr("add")),b.getNamedAttr("ordering",op.getAttr("ordering")),
-              b.getNamedAttr("val_type",b.getStringAttr("si32")),b.getNamedAttr("slice_type",b.getStringAttr(sl.type))});
-          res={rmw->getResult(0),"si32"};
+        } else if(kind=="owner_atomic"){
+          Value base=op.getOperand(0);
+          auto rank=cast<MemRefType>(base.getType()).getRank();
+          TaskTerm offset=lit("0","si64");
+          for(int i=0;i<rank;++i){
+            auto stride=lit(std::to_string(dimOf(base,"cpu.strides",i)),"si64");
+            offset=bin("add",offset,bin("mul",castOp(val(i+1),"si64"),stride,"si64"),"si64");
+          }
+          auto k=op.getAttrOfType<StringAttr>("kind").getValue();
+          bool cas=k=="compare_exchange";
+          auto zero=lit("0","si32");
+          auto update=k=="load"?zero:val(rank+(cas?2:1)), compare=cas?val(rank+1):zero;
+          auto *atomic=makeOp(b,loc,"task_ptr_atomic",{atomicOrigins.at(base),offset.v,lit("true","i1").v,update.v,compare.v},
+                              {b.getIndexType()},{b.getNamedAttr("kind",b.getStringAttr(cas?"cas":k=="exchange"?"xchg":k)),b.getNamedAttr("ordering",op.getAttr("ordering"))});
+          res={atomic->getResult(0),"si32"};
         } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
           res = sliceView(l, load.getMemref(), load.getIndices(), -1, true,
                           scalarType(load.getType()));
@@ -4440,6 +4446,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   SmallVector<Attribute> viewTypes, argAccess, shapeSyms, slotArgs, strideExprs;
   SmallVector<int64_t> argAliases, stridedSlots, contiguousSlots, taskRanks;
   SmallVector<std::string> viewTypeStrs;
+  DenseSet<Value> atomicViews;
+  space.walk([&](Operation *op){if(op->getName().stripDialect()=="owner_atomic")atomicViews.insert(op->getOperand(0));});
   bool emptyExtent = false;
   std::map<std::pair<std::string, unsigned>, int64_t> dimNames;
 
@@ -4449,7 +4457,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     slotArgs.push_back(b.getStringAttr(partial ? "partial" : aName));
     auto view = dyn_cast<MemRefType>(v.getType());
     int64_t rank = view ? view.getRank() : 0;
-    taskRanks.push_back(rank);
+    bool pointer=atomicViews.contains(v);
+    taskRanks.push_back(pointer?0:rank);
     std::string elem = view ? OrderedLowerer::carrierType(view.getElementType())
                             : OrderedLowerer::scalarType(v.getType());
     auto dir = abi[i].getAsObject()->getString("direction");
@@ -4488,19 +4497,19 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
         emptyExtent |= extent == 0;
         shape.push_back(extent ? std::to_string(extent) : "-3");
         axes.push_back(std::to_string(it->second));
-        if (!dense)
+        if (!dense && !pointer)
           strideExprs.push_back(
               b.getStringAttr(aName + "s" + std::to_string(j)));
       }
       ty = "!weft_kernel.view<!weft_kernel.encoding<\"" + elem +
            "\",\"dense\",\"dense." + elem + "\",[]>,[" +
            llvm::join(shape, ",") + "],[" + llvm::join(axes, ",") + "]>";
-      if (dense)
+      if (dense || pointer)
         contiguousSlots.push_back(int64_t(i));
       else
         stridedSlots.push_back(int64_t(i));
     }
-    viewTypes.push_back(b.getStringAttr(ty));
+    viewTypes.push_back(b.getStringAttr(pointer?"!weft_kernel.pointer<si32>":ty));
     viewTypeStrs.push_back(ty);
   }
 
@@ -4560,6 +4569,15 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   tkBb.addArgument(b.getIndexType(), loc); // root_domain
 
   b.setInsertionPointToEnd(&tkBb);
+  for(auto [i,view]:llvm::enumerate(fn.getArguments()))if(atomicViews.contains(view)){
+    auto base=tkBb.getArgument(i);lowerer.atomicOrigins[view]=base;
+    SmallVector<Value> args{base};
+    for(auto attr:{"cpu.shape","cpu.strides"}){
+      for(int64_t n:fn.getArgAttrOfType<DenseI64ArrayAttr>(i,attr).asArrayRef())args.push_back(lowerer.idx(n).v);
+    }
+    auto *bound=makeOp(b,loc,"task_bind_atomic_view",args,{b.getIndexType()},{b.getNamedAttr("view_type",b.getStringAttr(viewTypeStrs[i]))});
+    for(auto &lane:lowerer.lanes)lane[view]={bound->getResult(0),viewTypeStrs[i]};
+  }
   TaskTerm stepTerm = lowerer.idx(batch);
 
   auto &srcBb = space.getRegion(0).front();
@@ -4932,6 +4950,9 @@ llvm::Error describeWeftOrderedPackage(func::FuncOp fn, Operation &prog,
   auto physical=*obj.getArray("abi");bool needsSlots=false;
   for(auto [i,slot]:llvm::enumerate(physical)){
     auto dtype=slot.getAsObject()->getString("dtype");Type element=getElementTypeOrSelf(fn.getArgument(i));
+    if(!prog.getAttrOfType<DenseI64ArrayAttr>("task_ranks")[i] && isa<MemRefType>(fn.getArgument(i).getType())){
+      (*slot.getAsObject())["kind"]="pointer";needsSlots=true;
+    }
     if(element.isSignlessInteger(8) && (dtype=="u8" || dtype=="f8e4m3fn" || dtype=="f8e5m2")) {
       (*slot.getAsObject())["dtype"]="i8"; needsSlots=true;
     }

@@ -164,11 +164,12 @@ class Artifact:
                     + ctypes[item["dtype"]]
                     + " *"
                 )
-                if rank
+                if rank or item.get("kind") == "pointer"
                 else ctypes[item["dtype"]]
             )
             if (
                 arg["name"] != "a" + str(i)
+                or ("kind" in item and arg.get("kind") != item["kind"])
                 or ("encoding" in item and arg["encoding"] != item["encoding"])
                 or arg["c_type"].strip().removesuffix("restrict").rstrip() != wanted
                 or len(arg.get("shape", [])) != rank

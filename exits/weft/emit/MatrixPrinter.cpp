@@ -123,6 +123,15 @@ TerminalPrinter weftTerminalPrinter() {
       "%$r0=\"weft_kernel.iota\"() <{{end={end}:i64,start={start}:i64}}>:()->{val_type}");
   rules["weft_host.task_local_alloc"] = PrintRule::format(
       "%$r0=\"weft_kernel.local_alloc\"() <{{alignment={alignment}:i64,elements={elements}:i64}}>:()->{ptr_type}");
+  rules["weft_host.task_ptr_atomic"]=PrintRule::format("%$r0=\"weft_kernel.pointer_atomic\"(%$0,%$1,%$2,%$3,%$4) <{{kind=\"{kind}\",ordering=\"{ordering}\",scope=\"sys\"}}>:(!weft_kernel.pointer<si32>,si64,i1,si32,si32)->si32");
+  enterLocal("weft_host.task_bind_atomic_view",[](const LocalOpView &v,PrintContext &c){
+    unsigned rank=(v.numOperands()-1)/2;
+    SmallVector<std::string> args,types{"!weft_kernel.pointer<si32>"};
+    for(unsigned i=0;i<v.numOperands();++i){args.push_back(irId(v.operand(i)));if(i)types.push_back("index");}
+    auto n=std::to_string(rank);
+    c.line(irId(v.result(0))+"=\"weft_kernel.bind_view\"("+llvm::join(args,",")+") <{operandSegmentSizes=array<i32:1,"+n+","+n+">}>:("+llvm::join(types,",")+")->"+v.attrOfType<StringAttr>("view_type").str());
+    return llvm::Error::success();
+  });
   rules["weft_host.task_atomic_rmw"] = PrintRule::format(
       "%$r0=\"weft_kernel.atomic_rmw\"(%$0,%$1) <{{kind=\"{kind}\",ordering=\"{ordering}\"}}>:({val_type},{slice_type})->{val_type}");
   enterLocal("weft_host.task_binary", [](const LocalOpView &view, PrintContext &c) {

@@ -380,10 +380,7 @@ def atomic_count(
 def test_atomic_sequence(backend):
     import torch
 
-    if backend == "weft":
-        with pytest.raises(Exception, match="Weft atomic_rmw"):
-            compile_package(atomic_steps, [(7,)] * 4, backend)
-        return
+
     device = device_for(backend)
     c = torch.arange(7, device=device, dtype=torch.int32)
     inp = c.clone()

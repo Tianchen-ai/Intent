@@ -165,6 +165,14 @@ def TaskPtrStoreOp : Op<WeftHost_Dialect, "task_ptr_store"> {
                        StrAttr:$ptr_type, StrAttr:$val_type);
 }
 
+def TaskBindAtomicView : Op<WeftHost_Dialect,"task_bind_atomic_view"> {
+  let arguments=(ins Index:$ptr,Variadic<Index>:$extentsAndStrides,StrAttr:$view_type);
+  let results=(outs Index:$view);
+}
+def TaskPtrAtomic : Op<WeftHost_Dialect,"task_ptr_atomic"> {
+  let arguments=(ins Index:$ptr,Index:$offset,Index:$mask,Index:$update,Index:$expected,StrAttr:$kind,StrAttr:$ordering);
+  let results=(outs Index:$old);
+}
 def TaskAtomicRmwOp : Op<WeftHost_Dialect, "task_atomic_rmw"> {
   let arguments = (ins Index:$value, Index:$slice, StrAttr:$kind,
                        StrAttr:$ordering, StrAttr:$val_type,
