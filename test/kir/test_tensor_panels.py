@@ -34,3 +34,19 @@ def test_formed_panels(exit_name, node, program):
         assert "kir.tensor_contract" not in prefix
         assert loop.count("scf.if") >= 2
         assert "kir.tensor_contract" in loop and "iter_args" in loop
+
+
+@pytest.mark.parametrize("element", ["f16","bf16"])
+@pytest.mark.parametrize("exit_name,node",[("weft","cpu"),("cutile","block")])
+def test_batched_attention_companion(element, exit_name, node):
+    import math
+    root = Path(__file__).with_name("ir").joinpath("batched_lse.mlir").read_bytes().replace(b"bf16",element.encode())
+    shapes = [(2,3,5,4),(2,3,7,4),(2,3,7,8),(2,3,5,8),(2,3,5)]
+    opts = target_options(exit_name)
+    opts["arguments"] = [dict(shape=s,strides=[math.prod(s[i+1:]) for i in range(len(s))]) for s in shapes]
+    with Compiler(resolve_compiler_library()) as base, base.derive({"exits":{exit_name:{"options":opts}}}) as cc:
+        ir=cc.compile(root,exit=exit_name,through=node+"@formed",text=True).decode()
+    prefix, loop=ir.split("scf.for",1)
+    assert "kir.tensor_contract" not in prefix
+    assert loop.count('"kir.tensor_contract"') == 2
+    assert loop.index("scf.yield") < loop.index('opcode = "log"') < loop.index('"kir.view_store"')

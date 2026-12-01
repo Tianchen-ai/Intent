@@ -38,27 +38,70 @@ Operation *reduceDef(Value v, StringRef opcode, int64_t axis, double id) {
 }
 Operation *column(Value v) {
   auto *op = def(v, "kir.slice");
-  return op && op->getAttrOfType<StringAttr>("layout") == "an" ? op : nullptr;
+  if (!op)
+    return nullptr;
+  auto layout = op->getAttrOfType<StringAttr>("layout").getValue();
+  return layout.ends_with("n") && llvm::all_of(layout.drop_back(),
+                                               [](char a) { return a == 'a'; })
+             ? op
+             : nullptr;
 }
-bool matrixProduct(Operation *op) {
-  if (!op || op->getName().getStringRef() != "kir.tensor_contract")
-    return false;
-  return llvm::all_of(op->getOperands(),
-                      [](Value v) { return tensorType(v).getRank() == 2; }) &&
-         op->getAttrOfType<DenseI64ArrayAttr>("axes_lhs").asArrayRef() ==
-             ArrayRef<int64_t>{1} &&
-         op->getAttrOfType<DenseI64ArrayAttr>("axes_rhs").asArrayRef() ==
-             ArrayRef<int64_t>{0} &&
-         op->getAttrOfType<DenseI64ArrayAttr>("batch_lhs").empty();
+// Output dimensions follow the KIR verifier: declared batch coordinates,
+// then free coordinates of the left and right operands.
+struct ProductAxes {
+  SmallVector<int64_t> lhsBatch, rhsBatch;
+  int64_t lhsFree, rhsFree, lhsK, rhsK;
+  int64_t left(int axis) const {
+    if (axis < int(lhsBatch.size()))
+      return lhsBatch[axis];
+    return axis == int(lhsBatch.size()) ? lhsFree : -1;
+  }
+  int64_t right(int axis) const {
+    if (axis < int(rhsBatch.size()))
+      return rhsBatch[axis];
+    return axis == int(rhsBatch.size() + 1) ? rhsFree : -1;
+  }
+};
+std::optional<ProductAxes> matrixProduct(Operation *op) {
+  if (!op || op->getName().getStringRef() != "kir.tensor_contract" ||
+      op->getNumOperands() != 2)
+    return {};
+  auto axes = [&](StringRef key) {
+    return op->getAttrOfType<DenseI64ArrayAttr>(key).asArrayRef();
+  };
+  auto l = axes("axes_lhs"), r = axes("axes_rhs"), bl = axes("batch_lhs"),
+       br = axes("batch_rhs");
+  int64_t rank = bl.size() + 2;
+  if (l.size() != 1 || r.size() != 1 ||
+      tensorType(op->getOperand(0)).getRank() != rank ||
+      tensorType(op->getOperand(1)).getRank() != rank || bl.size() != br.size())
+    return {};
+  auto free = [&](ArrayRef<int64_t> batch, int64_t k) {
+    int64_t i = 0;
+    while (i == k || llvm::is_contained(batch, i))
+      ++i;
+    return i;
+  };
+  return ProductAxes{llvm::to_vector(bl),
+                     llvm::to_vector(br),
+                     free(bl, l[0]),
+                     free(br, r[0]),
+                     l[0],
+                     r[0]};
 }
 
 struct Normalization {
   Operation *product, *peak, *sum, *weights;
   Value scores;
+  SmallVector<Operation *> companion;
 };
 std::optional<Normalization> normalization(Operation *product) {
-  if (!matrixProduct(product))
+  auto axes = matrixProduct(product);
+  if (!axes || axes->lhsK != int64_t(axes->lhsBatch.size() + 1))
     return {};
+  for (auto [i, axis] : llvm::enumerate(axes->lhsBatch))
+    if (int64_t(i) != axis)
+      return {};
   auto *div = mapDef(product->getOperand(0), "fdiv");
   if (!div || !div->hasOneUse())
     return {};
@@ -66,20 +109,74 @@ std::optional<Normalization> normalization(Operation *product) {
   auto *weights = mapDef(div->getOperand(0), "exp");
   if (!denom || !weights || !denom->hasOneUse())
     return {};
-  auto *sum = reduceDef(denom->getOperand(0), "add", 1, 0);
+  auto *sum = reduceDef(denom->getOperand(0), "add", axes->lhsK, 0);
   auto *delta = mapDef(weights->getOperand(0), "sub");
   if (!sum || !delta || sum->getOperand(0) != weights->getResult(0))
     return {};
   auto *origin = column(delta->getOperand(1));
   if (!origin)
     return {};
-  auto *peak = reduceDef(origin->getOperand(0), "maximum", 1, -INFINITY);
+  auto *peak =
+      reduceDef(origin->getOperand(0), "maximum", axes->lhsK, -INFINITY);
   if (!peak || peak->getOperand(0) != delta->getOperand(0))
     return {};
   // A second publication of any intermediate value makes it observable.
-  for (Operation *op : {peak, origin, delta, sum})
-    if (!op->hasOneUse())
+  if (!origin->hasOneUse() || !delta->hasOneUse())
+    return {};
+  SmallVector<Operation *> companion;
+  for (auto *log : sum->getUsers()) {
+    if (log == denom)
+      continue;
+    if (log->getBlock() != product->getBlock() || log->getNumResults() != 1 ||
+        !(mapDef(log->getResult(0), "log") ||
+          mapDef(log->getResult(0), "log2")))
       return {};
+    companion.push_back(log);
+    for (auto *add : log->getUsers()) {
+      if (add->getBlock() != product->getBlock() || add->getNumResults() != 1 ||
+          !mapDef(add->getResult(0), "add"))
+        return {};
+      Value term =
+          add->getOperand(add->getOperand(0) == log->getResult(0) ? 1 : 0);
+      if (term != peak->getResult(0)) {
+        auto *mul = mapDef(term, "mul");
+        if (!mul || !llvm::is_contained(mul->getOperands(), peak->getResult(0)))
+          return {};
+        companion.push_back(mul);
+      }
+      companion.push_back(add);
+      for (auto *store : add->getUsers()) {
+        if (store->getName().getStringRef() != "kir.view_store" ||
+            store->getBlock() != product->getBlock())
+          return {};
+        companion.push_back(store);
+      }
+    }
+  }
+  for (auto *use : peak->getUsers())
+    if (use != origin && !llvm::is_contained(companion, use))
+      return {};
+  // Reposition a pure LSE expression before the original PV publication.
+  // Do not move an externally observable write past another access to it.
+  for (auto *op : companion) {
+    if (!op->isBeforeInBlock(product))
+      continue;
+    if (op->getName().getStringRef() == "kir.view_store") {
+      auto arg = dyn_cast<BlockArgument>(op->getOperand(0));
+      if (!arg)
+        return {};
+      for (auto *next = op->getNextNode(); next && next != product;
+           next = next->getNextNode())
+        if (!isMemoryEffectFree(next) &&
+            (next->getNumRegions() ||
+             llvm::is_contained(next->getOperands(), Value(arg))))
+          return {};
+    } else
+      for (auto *user : op->getUsers())
+        if (!llvm::is_contained(companion, user) &&
+            user->isBeforeInBlock(product))
+          return {};
+  }
   for (auto *u : weights->getUsers())
     if (u != sum && u != div)
       return {};
@@ -88,10 +185,12 @@ std::optional<Normalization> normalization(Operation *product) {
     if (u != peak && u != delta)
       return {};
   if (!tensorType(scores).getElementType().isF32() ||
-      !tensorType(product->getOperand(1)).getElementType().isF32() ||
+      !(tensorType(product->getOperand(1)).getElementType().isF32() ||
+        tensorType(product->getOperand(1)).getElementType().isF16() ||
+        tensorType(product->getOperand(1)).getElementType().isBF16()) ||
       !tensorType(product->getResult(0)).getElementType().isF32())
     return {};
-  return Normalization{product, peak, sum, weights, scores};
+  return Normalization{product, peak, sum, weights, scores, companion};
 }
 
 struct Panels {
@@ -123,18 +222,23 @@ struct Panels {
                 {b.getNamedAttr("opcode", b.getStringAttr(code))});
   }
   Value col(Value x) {
+    auto shape = llvm::to_vector(tensorType(x).getShape());
+    std::string layout(shape.size(), 'a');
+    shape.push_back(1);
     return make("kir.slice", x,
-                RankedTensorType::get({tensorType(x).getDimSize(0), 1},
-                                      tensorType(x).getElementType()),
-                {b.getNamedAttr("layout", b.getStringAttr("an"))});
+                RankedTensorType::get(shape, tensorType(x).getElementType()),
+                {b.getNamedAttr("layout", b.getStringAttr(layout + "n"))});
   }
   Value extent(Value x, int64_t axis) {
     auto t = tensorType(x);
     if (!t.isDynamicDim(axis))
       return index(t.getDimSize(axis));
     auto *p = x.getDefiningOp();
-    if (matrixProduct(p))
-      return extent(p->getOperand(axis == 0 ? 0 : 1), axis);
+    if (auto axes = matrixProduct(p)) {
+      int l = axes->left(axis);
+      return l >= 0 ? extent(p->getOperand(0), l)
+                    : extent(p->getOperand(1), axes->right(axis));
+    }
     if (def(x, "kir.transpose"))
       return extent(p->getOperand(0),
                     p->getAttrOfType<DenseI64ArrayAttr>("axes")[axis]);
@@ -184,9 +288,12 @@ struct Panels {
     auto shape = llvm::to_vector(t.getShape());
     shape[axis] = ShapedType::kDynamic;
     auto result = RankedTensorType::get(shape, t.getElementType());
-    if (matrixProduct(p)) {
+    if (auto axes = matrixProduct(p)) {
       SmallVector<Value> args(p->getOperands());
-      args[axis] = tile(args[axis], axis, start, len);
+      if (auto a = axes->left(axis); a >= 0)
+        args[0] = tile(args[0], a, start, len);
+      if (auto a = axes->right(axis); a >= 0)
+        args[1] = tile(args[1], a, start, len);
       return clone(p, args, result);
     }
     if (def(x, "kir.axis_indices")) {
@@ -320,14 +427,18 @@ struct Panels {
     // on either input. The explicit accumulator is private to the owner.
     auto lhs = op->getOperand(0), rhs = op->getOperand(1);
     auto type = tensorType(op->getResult(0));
-    Value initial =
-        make("kir.full", {constant(0), extent(lhs, 0), extent(rhs, 1)}, type);
-    auto result = loop(width, extent(lhs, 1), {initial}, [&](ValueRange carry) {
-      Value left = tile(lhs, 1, offset, count),
-            right = tile(rhs, 0, offset, count);
-      Value partial = clone(op, {left, right}, type);
-      return SmallVector<Value>{map("add", {carry.front(), partial}, type)};
-    });
+    auto axes = *matrixProduct(op);
+    SmallVector<Value> fill{constant(0)};
+    for (int i = 0; i < type.getRank(); ++i)
+      fill.push_back(extent(op->getResult(0), i));
+    Value initial = make("kir.full", fill, type);
+    auto result =
+        loop(width, extent(lhs, axes.lhsK), {initial}, [&](ValueRange carry) {
+          Value left = tile(lhs, axes.lhsK, offset, count),
+                right = tile(rhs, axes.rhsK, offset, count);
+          Value partial = clone(op, {left, right}, type);
+          return SmallVector<Value>{map("add", {carry.front(), partial}, type)};
+        });
     op->getResult(0).replaceAllUsesWith(result);
     op->erase();
   }
@@ -335,15 +446,21 @@ struct Panels {
     auto row = tensorType(p.peak->getResult(0)),
          out = tensorType(p.product->getResult(0));
     auto rhs = p.product->getOperand(1);
-    Value m = extent(p.scores, 0), n = extent(rhs, 1), k = extent(rhs, 0);
+    auto axes = *matrixProduct(p.product);
+    Value k = extent(rhs, axes.rhsK);
     Value lo = constant(-INFINITY), zero = constant(0);
-    Value peak = make("kir.full", {lo, m}, row),
-          mass = make("kir.full", {zero, m}, row);
-    Value numerator = make("kir.full", {zero, m, n}, out);
+    SmallVector<Value> fill{lo};
+    for (int i = 0; i < row.getRank(); ++i)
+      fill.push_back(extent(p.scores, i));
+    Value peak = make("kir.full", fill, row);
+    fill[0] = zero;
+    Value mass = make("kir.full", fill, row);
+    fill.push_back(extent(rhs, axes.rhsFree));
+    Value numerator = make("kir.full", fill, out);
     auto top =
         loop(width, k, {peak, mass, numerator}, [&](ValueRange state) {
-          Value scores = tile(p.scores, 1, offset, count),
-                values = tile(rhs, 0, offset, count);
+          Value scores = tile(p.scores, axes.lhsK, offset, count),
+                values = tile(rhs, axes.rhsK, offset, count);
           Value blockPeak = clone(p.peak, {scores, p.peak->getOperand(1)}, row);
           Value newPeak = map("maximum", {state[0], blockPeak}, row);
           Value present = map("ne", {newPeak, lo}, row.clone(b.getI1Type()));
@@ -365,6 +482,29 @@ struct Panels {
     Value empty =
         b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, k, index(0));
     auto result = map("select", {empty, numerator, divided}, out);
+    if (!p.companion.empty()) {
+      // Preserve LSE's original log base and any author scale. When every
+      // logit is -inf and the domain is nonempty, exp(score-peak) is NaN.
+      auto emptyPeak =
+          map("eq", {top->getResult(0), lo}, row.clone(b.getI1Type()));
+      auto nanMass =
+          map("select", {emptyPeak, constant(NAN), top->getResult(1)}, row);
+      auto finalMass = map("select", {empty, mass, nanMass}, row);
+      auto &bb = *p.product->getBlock();
+      SmallVector<Operation *> move;
+      for (auto &op : bb) {
+        if (&op == p.product)
+          break;
+        if (llvm::is_contained(p.companion, &op))
+          move.push_back(&op);
+      }
+      for (auto *op : move)
+        op->moveBefore(p.product);
+      for (auto *op : p.companion) {
+        op->replaceUsesOfWith(p.peak->getResult(0), top->getResult(0));
+        op->replaceUsesOfWith(p.sum->getResult(0), finalMass);
+      }
+    }
     p.product->getResult(0).replaceAllUsesWith(result);
     p.product->erase();
   }
@@ -463,10 +603,9 @@ FailureOr<bool> formPanelProgram(func::FuncOp fn, StringRef dialect,
         op.getName().getStringRef() == "kir.region_scan")
       segments.push_back(&op);
   bool changed = false;
-  auto fp = fn->getAttrOfType<StringAttr>("kir.fp_contract");
   auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
   bool strict =
-      (fp && fp.getValue() == "off") || (mode && mode.getValue() == "source");
+      fn->hasAttr("kir.strict_numerics") || (mode && mode == "source");
   fn.getContext()
       ->loadDialect<tensor::TensorDialect, arith::ArithDialect,
                     scf::SCFDialect>();
