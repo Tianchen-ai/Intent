@@ -1257,6 +1257,10 @@ TerminalPrinter rowPrinter() {
                                                                      : ">=";
                std::string a = "(" + view.operand(0).str() + ")";
                std::string b = "(" + view.operand(1).str() + ")";
+               if (!isUns && view.operandType(0).isInteger(8)) {
+                 a = "((signed char)" + a + ")";
+                 b = "((signed char)" + b + ")";
+               }
                if (isUns) {
                  auto u = unsignedCtype(view.operandType(0));
                  a = "((" + u + ")" + a + ")";
@@ -1364,6 +1368,12 @@ TerminalPrinter rowPrinter() {
                  auto t = ctype(view.resultType(0));
                  std::string src = view.operand(0).str();
                  llvm::StringRef opRef(castOp);
+                 if ((opRef=="arith.extsi" || opRef=="arith.sitofp" || opRef=="arith.index_cast") &&
+                     view.operandType(0).isInteger(8))
+                   src = "(signed char)(" + src + ")";
+                 if ((opRef=="arith.extsi" || opRef=="arith.sitofp" || opRef=="arith.index_cast") &&
+                     view.operandType(0).isInteger(1))
+                   src = "-(int)(" + src + ")";
                  if (opRef == "arith.extui" || opRef == "arith.index_castui" ||
                      opRef == "arith.uitofp") {
                    auto u = unsignedCtype(view.operandType(0));

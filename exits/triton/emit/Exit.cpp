@@ -909,6 +909,7 @@ void bind(Unit &unit) {
               legalize(pm, profile);
             else {
               pm.addPass(std::make_unique<BindCallable>(profile));
+              intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::Triton);
             }
             return llvm::Error::success();
           },

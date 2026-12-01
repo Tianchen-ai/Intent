@@ -266,7 +266,8 @@ TerminalPrinter mojoMatrixPrinter() {
                  auto lhs = view.operand(0).str(), rhs = view.operand(1).str();
                  auto res = view.result(0).str();
                  if (c.file == "entry.c")
-                   c.line("const float " + res + " = " + lhs + " " +
+                   c.line((getElementTypeOrSelf(view.resultType(0)).isIntOrIndex() ?
+                           "const int"+std::to_string(view.resultType(0).isIndex()?64:getElementTypeOrSelf(view.resultType(0)).getIntOrFloatBitWidth())+"_t " : "const float ") + res + " = " + lhs + " " +
                           cSym.str() + " " + rhs + ";");
                  else
                    c.line("var " + res + " = (" + lhs + " " + mojoSym.str() +
@@ -294,7 +295,50 @@ TerminalPrinter mojoMatrixPrinter() {
     c.line("var " + v.result(0) + " = bitcast[" + mojoDTypeName(v.resultType(0)) + "](" + v.operand(0) + ")");
     return llvm::Error::success();
   });
-  binIdx("arith.shrui", ">>", ">>");
+  auto signedCast = [](StringRef val, Type t, bool uns) -> std::string {
+    auto e=getElementTypeOrSelf(t);
+    auto bits=e.isIndex()?64:e.getIntOrFloatBitWidth();
+    if(isa<ShapedType>(t)) {
+      auto dtype=(uns?"uint":"int")+std::to_string(bits);
+      return val.str()+".cast[DType."+dtype+"]()";
+    }
+    auto ty=(!uns && e.isIndex()) ? "Int" :
+            (uns?"UInt":"Int")+std::to_string(bits);
+    return ty+"("+val.str()+")";
+  };
+  for(auto [n,tok]:{std::pair{"arith.divui","//"},{"arith.remui","%"},{"arith.shrui",">>"}}) {
+    enterLocal(n,[signedCast,tok](const LocalOpView &v,PrintContext &c){
+      auto t=v.resultType(0);
+      auto a=v.operand(0).str(), d=v.operand(1).str();
+      if(c.file=="entry.c"){
+        int w=t.isIndex()?64:t.getIntOrFloatBitWidth();
+        std::string ty="uint"+std::to_string(w)+"_t";
+        c.line("const int"+std::to_string(w)+"_t "+v.result(0).str()+" = ("+ty+")"+a+
+               (StringRef(tok)=="//"?"/":tok)+"("+ty+")"+d+";");
+      } else
+        c.line("var "+v.result(0)+" = "+signedCast("("+signedCast(a,t,true)+tok+signedCast(d,t,true)+")",t,false));
+      return llvm::Error::success();
+    });
+  }
+  for(auto n:{"arith.extui","arith.extsi","arith.trunci"})
+    enterLocal(n,[signedCast,n](const LocalOpView &v,PrintContext &c){
+      bool uns=StringRef(n)=="arith.extui";
+      auto x=v.operand(0).str();
+      if(c.file=="entry.c"){
+        int w=getElementTypeOrSelf(v.operandType(0)).getIntOrFloatBitWidth();
+        int d=getElementTypeOrSelf(v.resultType(0)).getIntOrFloatBitWidth();
+        if(w==1) x="("+x+" & 1)";
+        else x="("+std::string(uns?"uint":"int")+std::to_string(w)+"_t)"+x;
+        c.line("const int"+std::to_string(d)+"_t "+v.result(0).str()+" = "+(w==1 && !uns?"-":"")+x+";");
+      } else {
+        auto s=v.operandType(0), t=v.resultType(0);
+        if(!getElementTypeOrSelf(s).isInteger(1)) x=signedCast(x,s,uns);
+        x=signedCast(x,t,false);
+        if(!uns && getElementTypeOrSelf(s).isInteger(1)) x="-"+x;
+        c.line("var "+v.result(0)+" = "+x);
+      }
+      return llvm::Error::success();
+    });
 
   enterLocal("arith.andi",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {

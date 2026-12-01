@@ -429,6 +429,25 @@ TerminalPrinter cutilePrinter() {
       return ("ct.astype(" + v.operand(0) + "," + dtype(v.resultType(0)) + ")")
           .str();
     });
+  // arith integers are signless. Interpret the source bit pattern at its
+  // declared width before zero extending or applying unsigned operators.
+  auto unsignedType = [](Type t) {
+    auto elem=getElementTypeOrSelf(t);
+    if(elem.isInteger(1)) return std::string("ct.bool_");
+    return std::string("ct.uint")+std::to_string(elem.isIndex()?64:elem.getIntOrFloatBitWidth());
+  };
+  localExpr("arith.index_castui",[unsignedType](const LocalOpView &v){
+    return "ct.astype(ct.astype("+v.operand(0).str()+","+unsignedType(v.operandType(0))+"),"+dtype(v.resultType(0))+")";
+  });
+  localExpr("arith.extui",[unsignedType](const LocalOpView &v){
+    return "ct.astype(ct.astype("+v.operand(0).str()+","+unsignedType(v.operandType(0))+"),"+dtype(v.resultType(0))+")";
+  });
+  for (auto [name,tok]:{std::pair{"arith.divui","//"},{"arith.remui","%"},{"arith.shrui",">>"}}) {
+    localExpr(name,[tok,unsignedType](const LocalOpView &v) {
+      auto u=unsignedType(v.operandType(0));
+      return "ct.astype((ct.astype("+v.operand(0).str()+","+u+")"+tok+"ct.astype("+v.operand(1).str()+","+u+")),"+dtype(v.resultType(0))+")";
+    });
+  }
   localExpr("arith.bitcast", [](const LocalOpView &v) {
     return ("ct.bitcast(" + v.operand(0) + "," + dtype(v.resultType(0)) + ")")
         .str();

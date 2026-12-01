@@ -202,6 +202,7 @@ void bind(Unit &u) {
             if (phase == "callable")
               publishABI(pm);
             if (phase == "realized") {
+              intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::Mojo);
               auto *caps = p.services.get<intentdsl::cpu::RowMachine>();
               if (caps)
                 realize(pm, caps->vectorBits,

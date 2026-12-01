@@ -686,6 +686,8 @@ void bind(Unit &u) {
           [stage](OpPassManager &pm, const TargetProfile &p) {
             if (stage == 1)
               intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::BangC);
+            if (stage == 2)
+              intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::BangC);
             pm.addPass(std::make_unique<Legalize>(
                 stage, p, *p.services.get<intentdsl::CallFacts>(),
                 *p.services.get<intentdsl::dsa::LocalSupply>()));

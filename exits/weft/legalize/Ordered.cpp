@@ -414,11 +414,8 @@ struct OrderedLowerer {
       return "bf16";
     if (t.isInteger(1))
       return "i1";
-    if (t.isUnsignedInteger(64))
-      return "ui64";
-    if (t.isInteger(64))
-      return "si64";
-    return "si32";
+    auto integer=cast<IntegerType>(t);
+    return std::string(integer.isUnsigned()?"ui":"si")+std::to_string(integer.getWidth());
   }
 
   static std::string carrierType(Type t) {
@@ -484,6 +481,7 @@ struct OrderedLowerer {
   }
 
   TaskTerm castOp(TaskTerm in, StringRef resTy) {
+    if (in.type==resTy) return in;
     Value v = makeOp(b, loc, "task_cast", {in.v}, {b.getIndexType()},
                      {b.getNamedAttr("op_kind", b.getStringAttr("cast")),
                       b.getNamedAttr("in_type", b.getStringAttr(in.type)),
@@ -4209,16 +4207,28 @@ struct OrderedLowerer {
                                   ? vectorType(op.getResult(0))
                                   : scalarType(op.getResult(0).getType());
           res = castOp(val(0), dstTy);
-        } else if (name == "arith.extui" || name == "arith.extsi" || name == "arith.uitofp") {
-          auto in = val(0);
-          if (name != "arith.extsi" && in.type == "si32")
-            in = castOp(in, "ui32");
-          res = castOp(in, scalarType(op.getResult(0).getType()));
-        } else if (name == "arith.shrui" && !isa<ShapedType>(op.getResult(0).getType())) {
-          auto a = val(0);
-          std::string unsignedTy = a.type == "si64" ? "ui64" : "ui32";
-          auto ua = castOp(a,unsignedTy), ub = castOp(val(1),unsignedTy);
-          res = castOp(bin("shr",ua,ub,unsignedTy),a.type);
+        } else if (name == "arith.extui" || name == "arith.extsi" || name=="arith.trunci" ||
+                   name == "arith.uitofp" || name=="arith.shrui" || name=="arith.divui" || name=="arith.remui") {
+          auto resultType=op.getResult(0).getType();
+          std::string dest=isa<RankedTensorType>(resultType)?vectorType(op.getResult(0)):scalarType(resultType);
+          auto unsignedTerm=[&](TaskTerm term,Type original) {
+            Type el=getElementTypeOrSelf(original);
+            if(el.isInteger(1)) return term;
+            auto u="ui"+std::to_string(el.isIndex()?64:el.getIntOrFloatBitWidth());
+            if(StringRef(term.type).starts_with("!weft_kernel.value<"))
+              u="!weft_kernel.value<"+u+","+StringRef(term.type).split(',').second.str();
+            return castOp(term,u);
+          };
+          auto a=val(0);
+          if(name!="arith.extsi" && name!="arith.trunci") a=unsignedTerm(a,op.getOperand(0).getType());
+          if(op.getNumOperands()==2) {
+            auto rhs=unsignedTerm(val(1),op.getOperand(1).getType());
+            a=bin(name=="arith.shrui"?"shr":name=="arith.divui"?"div":"mod",a,rhs,a.type);
+          }
+          if(name=="arith.extsi" && op.getOperand(0).getType().isInteger(1)) {
+            auto zero=lit("0",dest);
+            res=bin("sub",zero,castOp(a,dest),dest);
+          } else res=castOp(a,dest);
         } else if (name == "arith.bitcast") {
           auto dest = isa<RankedTensorType>(op.getResult(0).getType())
                           ? vectorType(op.getResult(0)) : scalarType(op.getResult(0).getType());
@@ -4338,7 +4348,12 @@ struct OrderedLowerer {
                          .Default("");
           if (tok.empty())
             return op.emitError("unhandled ordered Weft instruction ") << name;
-          res = lowerBinary(*this, op, tok, val(0), val(1), val(0).type);
+          if (op.getResult(0).getType().isIndex() &&
+              (name=="arith.divsi" || name=="arith.remsi" || name=="arith.shrsi")) {
+            auto lhs=castOp(val(0),"si64"), rhs=castOp(val(1),"si64");
+            res=castOp(bin(tok,lhs,rhs,"si64"),"index");
+          } else
+            res = lowerBinary(*this, op, tok, val(0), val(1), val(0).type);
         }
 
         if (emitOnce) {

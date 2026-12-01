@@ -317,6 +317,8 @@ void bind(Unit &u) {
             if (auto *rm = p.services.get<intentdsl::cpu::RowMachine>())
               tailVec = std::max<int64_t>(1, rm->vectorBits / 32);
             const auto *rf = p.services.get<RecordFields>();
+            if (phase == "realized")
+              intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::Weft);
             lower(pm, phase, *p.services.get<intentdsl::CallFacts>(), *rf,
                   tailVec);
             if (phase == "callable")

@@ -2360,6 +2360,7 @@ void bind(Unit &unit) {
                 return llvm::createStringError(
                     "cuTile needs bound device options");
               pm.addPass(std::make_unique<Signature>(indices->bits, p));
+              intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::CuTile);
             } else {
               auto indices = p.services.get<intentdsl::cutile::ArrayIndices>();
               if (!indices)

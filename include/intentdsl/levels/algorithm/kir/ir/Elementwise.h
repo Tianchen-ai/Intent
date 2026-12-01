@@ -16,6 +16,7 @@ mlir::LogicalResult verifyPanelProgram(mlir::func::FuncOp,
                                        llvm::StringRef dialect);
 enum class MathTarget { Triton, CuTile, Weft, Mojo, BangC };
 void legalizeElementwise(mlir::OpPassManager &, MathTarget);
+void legalizeArithmetic(mlir::OpPassManager &, MathTarget);
 void registerElementwisePrinter(compilerinfra::TerminalPrinter &, MathTarget);
 llvm::StringRef weftMathKind(llvm::StringRef standardOp);
 } // namespace intentdsl::kir

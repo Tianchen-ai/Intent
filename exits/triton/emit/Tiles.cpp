@@ -370,27 +370,25 @@ TerminalPrinter tilePrinter() {
       return ("tl.cast(" + v.operand(0) + "," + dtype(v.resultType(0)) + ")")
           .str();
     });
-  leaf("arith.shrui", [](const LocalOpView &v) {
-    auto el = getElementTypeOrSelf(v.resultType(0));
-    std::string uTy = el.isInteger(64) ? "tl.uint64" : "tl.uint32";
-    std::string sTy = el.isInteger(64) ? "tl.int64" : "tl.int32";
-    return ("(tl.cast(" + v.operand(0) + "," + uTy + ")>>" + v.operand(1) +
-            ").to(" + sTy + ")")
-        .str();
+  // arith integers are signless. Interpret the source bit pattern at its
+  // declared width before zero extending or applying unsigned operators.
+  auto unsignedType = [](Type t) {
+    auto elem=getElementTypeOrSelf(t);
+    if(elem.isInteger(1)) return std::string("tl.int1");
+    return std::string("tl.uint")+std::to_string(elem.isIndex()?64:elem.getIntOrFloatBitWidth());
+  };
+  leaf("arith.extui",[unsignedType](const LocalOpView &v){
+    return "tl.cast(tl.cast("+v.operand(0).str()+","+unsignedType(v.operandType(0))+"),"+dtype(v.resultType(0))+")";
   });
+  for (auto [name,tok]:{std::pair{"arith.divui","//"},{"arith.remui","%"},{"arith.shrui",">>"}}) {
+    leaf(name,[tok,unsignedType](const LocalOpView &v) {
+      auto u=unsignedType(v.operandType(0));
+      return "tl.cast((tl.cast("+v.operand(0).str()+","+u+")"+tok+"tl.cast("+v.operand(1).str()+","+u+")),"+dtype(v.resultType(0))+")";
+    });
+  }
+  p.operations["arith.divsi"] = PrintRule::format("$r0 = $0//$1");
   leaf("arith.bitcast", [](const LocalOpView &v) {
-    return ("tl.cast(" + v.operand(0) + "," + dtype(v.resultType(0)) +
-            ",bitcast=True)")
-        .str();
-  });
-  leaf("arith.extui", [](const LocalOpView &v) {
-    auto inElem = getElementTypeOrSelf(v.operandType(0));
-    std::string uTy = inElem.isInteger(8)    ? "tl.uint8"
-                      : inElem.isInteger(16) ? "tl.uint16"
-                      : inElem.isInteger(32) ? "tl.uint32"
-                                             : dtype(v.operandType(0));
-    return ("tl.cast(tl.cast(" + v.operand(0).str() + "," + uTy + ")," +
-            dtype(v.resultType(0)) + ")");
+    return ("tl.cast(" + v.operand(0) + "," + dtype(v.resultType(0)) + ",bitcast=True)").str();
   });
   p.package = [](DictionaryAttr, const auto &files,
                  llvm::raw_pwrite_stream &out) {

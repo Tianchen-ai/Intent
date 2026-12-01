@@ -277,7 +277,7 @@ struct OrderedLowerer {
         return cI64(ia.getInt());
       if (c.getType().isInteger(1))
         return cI1(!ia.getValue().isZero());
-      return cI32(static_cast<int32_t>(ia.getInt()));
+      return b.create<arith::ConstantOp>(loc, ia);
     }
     if (n == "arith.index_cast") {
       if (op.getResult(0).getType().isIndex())
