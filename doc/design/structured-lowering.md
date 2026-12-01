@@ -1,6 +1,6 @@
 # 统一 KIR 的执行层接入与旧入口迁移
 
-行号以开发基线 `89172e2d` 为准，可用 `git show 89172e2d:<path>` 复核。结构化方言依赖 astra-1 的 `0cff2306`。本文区分已能执行的逐元素路径、已能生成的分块 IR 和待实现的目标指令选择。
+行号以开发基线 `89172e2d` 为准，可用 `git show 89172e2d:<path>` 复核。结构化方言依赖 astra-1 的 `0cff2306`。五个出口共用逐元素降级和张量面板的坐标推导。
 
 ## 已接通的逐元素路径
 
@@ -10,19 +10,21 @@
 
 测试入口为 `test/kir/test_elementwise_lowering.py`。五个出口均从结构化 KIR 编到各自 callable 并生成真实包。每个出口覆盖 62 个用例，另外有一个 f64 组合的 legal 负例。Weft x86 的三角、反三角、双曲、误差函数、log1p、expm1、copysign、FMA、pow 和 rint 共 17 个内核另经下游编译并执行，每项抽查 2,048 组，包含 NaN、无穷、零和大幅值。未采集性能数据。 Triton 的 62 个产物离线编至 SM90，cuTile 的 62 个产物导出 TileIR 字节码，Mojo 的 62 个产物编成目标文件，Weft 的 62 个产物编成 x86 原生库；BANG C 验证到源码发射。
 
-## 已生成的分块 IR
+## 张量面板与执行
 
 `levels/algorithm/kir/lowering/TensorPanels.cpp` 沿真实 SSA 边投影分块轴。矩阵乘的自由轴映射回相应输入，transpose 通过置换映回源轴，map 按操作数的秩和运行时广播 extent 拉取切片。直接写出的单轴二维 contraction 也可沿共同归约轴切开，并让左、右输入上的逐元素解码进入面板内。源码中的读保持原有支配位置，切片消费已读的张量值。
 
-对于二维 f32 的归一化加权收缩，分析检验最大值和加法的 combine region、identity、归约轴、指数的输入及其 def-use。scale、bias 和 Q/K 的参数位置均不参与判定。外部还有消费者的归一化中间值保留其可观察含义。在 `scf.for` 内保存行 peak、mass 和加权累积值，每块计算新 peak，对两项旧累积同乘 `exp(old_peak-new_origin)`，然后加入本块质量和加权和。全负无穷块使用有限 origin 以避免破坏先前质量，零长度收缩直接返回加法单位元。显式严格模式保留原求值顺序。
+归一化加权收缩按最大值和加法的 combine region、identity、归约轴及指数输入的 def-use 识别。`batch_lhs`、`batch_rhs` 逐对投影，保留批次和头坐标。f16、bf16 的乘数扩展后按 `acc = f32` 累加。每个输出行在 `scf.for` 中保存 peak、mass 和加权累积值，各块用 `exp(old_peak-new_origin)` 重缩放旧累积。末态 peak、mass 同时供应输出与可选 LSE，原表达式决定 log、log2 及比例。全负无穷块使用有限 origin，非空且全负无穷的行保持原表达式的 NaN，空收缩返回加法单位元。`kir.strict_numerics` 和 `kir.normalization = "source"` 保留源图中先求峰值再求质量的顺序。
 
 对于比较两个坐标的 `q >= k`，从切片边界和广播 extent 推出每一侧的闭区间。若 `q_max < k_min`，分支只生成屏蔽值，省去该块 score 的计算。若 `q_min >= k_max`，只生成 score。两者都不成立时才生成逐元素 mask。是否可以连 V 的读取和零权重乘法一起删除，还取决于 V 中 NaN/Inf 的可观察性。
 
 `region_fold` 依次切同一源轴，多个源共享 offset 与尾块长度，captures 保持支配值。每块内联 summarize，再按 `combine(left,right)` 的参数次序更新累积。空域保留 identity。`region_scan` 先向 emit 提供 incoming，再通过 apply 计算 outgoing，用 `tensor.insert_slice` 发布本段。scan 输出的动态非分段轴目前需要额外的形状推导。三份实际的结构化 KIR 固件覆盖带 bias 和因果比较的加权收缩、record 状态 fold、发射前缀并返回终态的 scan。详见 `test/kir/test_tensor_panels.py`。
 
-Block 和 CPU 已能在 formed 产出这些张量面板；BANG C 也经过相同的 Block 入口。当前原型支持未批处理的二维乘法和末轴归一化，尚未把上述面板形成为 GPU CTA、CPU 可调用任务或 DSA transfer。panel 的结果还没有设备数值、极端值行为或性能实测。现阶段不能据此宣称 MLA、滑窗、任意精度或任意多轴收缩已可运行。
+在 `block@panels` 与 `cpu@panels` 可检查张量形状、面板边界和状态循环。`PanelOwners.cpp` 在 `@formed` 从各输出的共有维度建立独立 owner，把切片、广播、转置、单轴收缩和带状态循环投影为有类型的标量访问。record 按字段分解，scan 使用传入状态和段内前缀，同一 owner 可发布最终状态。只有当索引和输入值不变且循环确定执行时，才能将只读子归约移出循环。CPU 继续沿 task 路径生成 Weft 或 Mojo，Block 将独立 owner 分给 Triton、cuTile 的线程块或 DSA direct owner supply。当前面板沿值通道可重复计算分数；专门的 MMA、AMX 和片上复用策略仍待实现及测量。
 
-## 待接到目标设备的节点
+五出口的实际数值回归覆盖 batch/head、非整块 K 尾部、f16 或 bf16 输入、f32 输出、自然对数及以 2 为底的 LSE。Triton 和 cuTile 在 SM120 运行，Weft 和 Mojo 在 x86 运行，BANG C 在 MLU370-X8 运行。CPU/GPU 另执行 record fold、带终态的 prefix scan 和因果加权收缩。算术回归按 MLIR 谓词及整数商余语义逐项核对。大跨度测试分别在 CUDA 的稀疏映射页和 MLU 的两行矩阵上读取字节间隔 2 GiB 的元素。
+
+## 后续目标指令优化与旧入口迁移
 
 | 节点 | 现有耦合 | 要产生的 IR 与删除条件 |
 |---|---|---|
