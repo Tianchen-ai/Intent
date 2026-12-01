@@ -25,15 +25,15 @@ IntentDSL 是基于 [CompilerInfra](https://github.com/Tianchen-ai/compilerinfra
 ## 当前五出口同语义计分板
 
 <!-- SCOREBOARD-SUMMARY:START -->
-在 RTX 5090 D、Xeon 8470Q 与 MLU370 上，[同语义计分板](scoreboard.md)（[逐行 CSV](https://github.com/Tianchen-ai/Intent-Bench/blob/main/results/v0.6/v0.6-semantics.csv)）覆盖 **367 项完整调用**，其中 **348 项**具有同设备、同数值口径参照：**197 快、131 平、20 慢**（按三轮交错测量的四分位离散度判定；另有 **19 项**位于 MLU370，因 CNNL / `torch_mlu` 缺少 BF16、FP8、INT32 输出或设备端线性代数原语而无同语义设备对照）。主对照统一取同设备上最快的成熟实现（包括 Inductor、库 kernel 与 eager），且候选与编译输出均须通过数值判据；逐项对比与回退说明见[计分板详情](scoreboard.md)。
+在 RTX 5090 D、Xeon 8470Q 与 MLU370 上，[同语义计分板](scoreboard.md)（[逐行 CSV](https://github.com/Tianchen-ai/Intent-Bench/blob/main/results/v0.6/v0.6-semantics.csv)）覆盖 **367 项完整调用**，其中 **348 项**具有同设备、同数值口径参照：**200 快、126 平、22 慢**（按三轮交错测量的四分位离散度判定；另有 **19 项**位于 MLU370，因 CNNL / `torch_mlu` 缺少 BF16、FP8、INT32 输出或设备端线性代数原语而无同语义设备对照）。主对照统一取同设备上最快的成熟实现（包括 Inductor、库 kernel 与 eager），且候选与编译输出均须通过数值判据；逐项对比与回退说明见[计分板详情](scoreboard.md)。
 
 | 出口 | 设备 | 快 | 平 | 慢 | 无有效对照 |
 |---|---|---:|---:|---:|---:|
-| Triton | RTX 5090 D | 25 | 41 | 6 | 0 |
-| cuTile | RTX 5090 D | 26 | 40 | 6 | 0 |
-| BANG C | MLU370 | 40 | 13 | 7 | 19 |
-| Mojo | Xeon 8470Q | 55 | 17 | 0 | 0 |
-| Weft | Xeon 8470Q | 51 | 20 | 1 | 0 |
+| Triton | RTX 5090 D | 26 | 39 | 7 | 0 |
+| cuTile | RTX 5090 D | 29 | 37 | 6 | 0 |
+| BANG C | MLU370 | 39 | 15 | 6 | 19 |
+| Mojo | Xeon 8470Q | 55 | 16 | 1 | 0 |
+| Weft | Xeon 8470Q | 51 | 19 | 2 | 0 |
 <!-- SCOREBOARD-SUMMARY:END -->
 
 ## 展示示例与源码入口

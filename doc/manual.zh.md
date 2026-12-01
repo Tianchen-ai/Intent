@@ -86,7 +86,7 @@ python examples/inspect_candidate.py
 
 在源码仓运行 `python examples/formulas.py`，逐项编译并用 Torch 验证下表九个公式。领域算子按目录组织在 `examples/<领域>/` 下。M、N、K 等是符号维，沿最后一轴归约。
 
-九个示例逐项检查公式输出。<!-- SCOREBOARD-INLINE:START -->当前五出口同语义计分板覆盖 **367** 个完整调用（**348** 项同机同语义配对：**197 快、131 平、20 慢**，另有 **19** 项无同语义设备参照，主对照取同设备最快成熟实现）。[逐项计时与设备](scoreboard.md)<!-- SCOREBOARD-INLINE:END -->
+九个示例逐项检查公式输出。<!-- SCOREBOARD-INLINE:START -->当前五出口同语义计分板覆盖 **367** 个完整调用（**348** 项同机同语义配对：**200 快、126 平、22 慢**，另有 **19** 项无同语义设备参照，主对照取同设备最快成熟实现）。[逐项计时与设备](scoreboard.md)<!-- SCOREBOARD-INLINE:END -->
 
 | 算子 | 公式 | 函数与 DSL 原语 | 输入 → 输出 |
 |---|---|---|---|

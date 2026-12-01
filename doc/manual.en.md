@@ -86,7 +86,7 @@ python examples/inspect_candidate.py
 
 From the checkout run `python examples/formulas.py` to compile the nine examples and compare each output to Torch. Domain operators live in `examples/<domain>/`. Dimensions are symbolic; the row reductions below use the last axis.
 
-The nine examples check formula outputs. <!-- SCOREBOARD-INLINE:START -->The five-exit same-semantics scoreboard covers **367** full calls (**348** matched on the same device: **197 faster, 131 tied, 20 slower**, plus **19** without a same-semantics device reference, benchmarked against the fastest mature same-device implementation). [Measurements and hardware](scoreboard.md)<!-- SCOREBOARD-INLINE:END -->
+The nine examples check formula outputs. <!-- SCOREBOARD-INLINE:START -->The five-exit same-semantics scoreboard covers **367** full calls (**348** matched on the same device: **200 faster, 126 tied, 22 slower**, plus **19** without a same-semantics device reference, benchmarked against the fastest mature same-device implementation). [Measurements and hardware](scoreboard.md)<!-- SCOREBOARD-INLINE:END -->
 
 | Operator | Formula | Function and DSL primitives | Inputs → output |
 |---|---|---|---|

@@ -25,15 +25,15 @@ IntentDSL is a Python kernel language (`import intentdsl as I`) and MLIR compile
 ## Current Five-Exit Same-Semantics Scoreboard
 
 <!-- SCOREBOARD-SUMMARY:START -->
-Across RTX 5090 D, Xeon 8470Q, and MLU370, the [same-semantics scoreboard](scoreboard.md) ([per-row CSV](https://github.com/Tianchen-ai/Intent-Bench/blob/main/results/v0.6/v0.6-semantics.csv)) evaluates **367 complete calls**, of which **348** have a same-device reference under matching numerical semantics: **197 faster, 131 tied, and 20 slower** (classified from the interquartile spread across three interleaved rounds; the remaining **19** rows on MLU370 have no same-semantics device reference because CNNL/`torch_mlu` lacks BF16, FP8, INT32-output, or device linear-algebra primitives). Each row's primary baseline is the fastest mature implementation available on the same device—including Inductor (`torch.compile`), library kernels, and eager execution—with every candidate required to pass the numerical criteria; see the [scoreboard details](scoreboard.md).
+Across RTX 5090 D, Xeon 8470Q, and MLU370, the [same-semantics scoreboard](scoreboard.md) ([per-row CSV](https://github.com/Tianchen-ai/Intent-Bench/blob/main/results/v0.6/v0.6-semantics.csv)) evaluates **367 complete calls**, of which **348** have a same-device reference under matching numerical semantics: **200 faster, 126 tied, and 22 slower** (classified from the interquartile spread across three interleaved rounds; the remaining **19** rows on MLU370 have no same-semantics device reference because CNNL/`torch_mlu` lacks BF16, FP8, INT32-output, or device linear-algebra primitives). Each row's primary baseline is the fastest mature implementation available on the same device—including Inductor (`torch.compile`), library kernels, and eager execution—with every candidate required to pass the numerical criteria; see the [scoreboard details](scoreboard.md).
 
 | Exit | Device | Faster | Tied | Slower | Unpaired |
 |---|---|---:|---:|---:|---:|
-| Triton | RTX 5090 D | 25 | 41 | 6 | 0 |
-| cuTile | RTX 5090 D | 26 | 40 | 6 | 0 |
-| BANG C | MLU370 | 40 | 13 | 7 | 19 |
-| Mojo | Xeon 8470Q | 55 | 17 | 0 | 0 |
-| Weft | Xeon 8470Q | 51 | 20 | 1 | 0 |
+| Triton | RTX 5090 D | 26 | 39 | 7 | 0 |
+| cuTile | RTX 5090 D | 29 | 37 | 6 | 0 |
+| BANG C | MLU370 | 39 | 15 | 6 | 19 |
+| Mojo | Xeon 8470Q | 55 | 16 | 1 | 0 |
+| Weft | Xeon 8470Q | 51 | 19 | 2 | 0 |
 <!-- SCOREBOARD-SUMMARY:END -->
 
 ## Showcase Examples
