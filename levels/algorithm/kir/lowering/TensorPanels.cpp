@@ -667,18 +667,18 @@ struct BuildPanels : PassWrapper<BuildPanels, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BuildPanels)
   std::string dialect;
   int64_t width;
-  bool nativeE5M2;
-  BuildPanels(StringRef d,int64_t width,bool e5):dialect(d),width(width),nativeE5M2(e5){}
+  MatrixFeatures matrix;
+  BuildPanels(StringRef d,int64_t width,MatrixFeatures m):dialect(d),width(width),matrix(m){}
   void runOnOperation() final {
     getContext().getOrLoadDialect(dialect);
     for (auto fn:getOperation().getOps<func::FuncOp>()) {
-      if (fn->hasAttr("kir.structured") && !selectMatrix(fn,dialect,nativeE5M2) && failed(formPanelProgram(fn,dialect,width)))
+      if (fn->hasAttr("kir.structured") && !selectMatrix(fn,dialect,matrix) && failed(formPanelProgram(fn,dialect,width)))
         return signalPassFailure();
     }
   }
 };
 }
-void buildPanels(OpPassManager &pm,StringRef dialect,int64_t width,bool nativeE5M2) {
-  pm.addPass(std::make_unique<BuildPanels>(dialect,width,nativeE5M2));
+void buildPanels(OpPassManager &pm,StringRef dialect,int64_t width,MatrixFeatures matrix) {
+  pm.addPass(std::make_unique<BuildPanels>(dialect,width,matrix));
 }
 } // namespace intentdsl::kir

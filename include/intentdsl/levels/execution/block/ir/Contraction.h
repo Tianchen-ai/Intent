@@ -1,4 +1,5 @@
 #pragma once
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/ContractionShape.h"
 #include "intentdsl/levels/algorithm/kir/ir/Matrix.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
@@ -21,6 +22,7 @@ struct MatrixTarget {
   std::map<std::string, std::vector<std::string>> implementations;
   bool flatRecordBitPlanes = false;
   bool supportsSplitGroupedRhs = false;
+  kir::MatrixFeatures structured;
   bool flatSplitDequant = false;
   double splitDequantWriteScale = 1.0;
   int64_t l2CacheBytes = 0;

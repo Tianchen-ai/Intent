@@ -99,6 +99,8 @@ capabilities(const llvm::json::Object &options) {
   auto matrix=std::make_shared<intentdsl::block::MatrixTarget>();
   matrix->estimate="exits/cutile::matrix-issues";
   matrix->supportsSplitGroupedRhs = true;
+  matrix->structured.scaledE5M2=true;
+  matrix->structured.sparsePanels=true;
   matrix->flatSplitDequant = false;
   matrix->splitDequantWriteScale = (*architecture == 90 ? 1.5 : 3.5);
   matrix->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);

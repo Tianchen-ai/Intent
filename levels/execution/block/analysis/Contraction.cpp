@@ -67,7 +67,7 @@ static bool domainMatchesTileOperation(Operation *domain, StringRef requiredOp,
                                                     : WalkResult::advance();
           }
         }
-        if (kind == requiredOp)
+        if (kind == requiredOp || (kind=="sparse_matrix" && requiredOp=="contract"))
           return WalkResult::interrupt();
         return WalkResult::advance();
       })

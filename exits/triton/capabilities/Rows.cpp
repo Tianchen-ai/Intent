@@ -63,6 +63,8 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   matrix->estimate="exits/triton::matrix-issues";
   matrix->flatRecordBitPlanes = true;
   matrix->supportsSplitGroupedRhs = true;
+  matrix->structured.scaledE5M2=true;
+  matrix->structured.sparsePanels=true;
   matrix->flatSplitDequant = (*arch != 90);
   matrix->splitDequantWriteScale = 1.0;
   matrix->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);

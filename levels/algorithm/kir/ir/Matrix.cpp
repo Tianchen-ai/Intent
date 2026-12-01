@@ -57,7 +57,7 @@ LogicalResult verifyMatrixBody(func::FuncOp fn, Operation &domain,
         !(et.isInteger(8) && (dtype == "u8" || dtype == "i8")) &&
         !(isa<Float8E4M3FNType>(et) && dtype == "f8e4m3fn") &&
         !(isa<Float8E5M2Type>(et) && dtype == "f8e5m2" && (dialect=="block" || dialect=="ct_src" || dialect=="triton_src")) &&
-        !(et.isInteger(32) && dtype == "i32"))
+        !(et.isInteger(64) && dtype=="index") && !(et.isInteger(32) && dtype == "i32"))
       return fn.emitError("invalid contraction carrier");
     if (s->getString("direction") != (v == output ? "Out" : "In"))
       return fn.emitError("invalid matrix access direction");
@@ -201,6 +201,13 @@ LogicalResult verifyMatrixBody(func::FuncOp fn, Operation &domain,
       shape = {W[0], W[2], W[1], A[3], B[3]};
       type = Float32Type::get(fn.getContext());
       ++dots;
+    } else if(name=="sparse_matrix"){
+      auto B=shapes.lookup(op.getOperand(1)),pos=shapes.lookup(op.getOperand(2));
+      if(A.size()!=2 || B.size()!=2 || pos.size()!=2 || shapes.lookup(op.getOperand(3))!=pos || A.front()!=pos.front() ||
+         elem(a)!=elem(op.getOperand(1)) || !(elem(a).isF16() || elem(a).isBF16()) ||
+         dtype(op.getOperand(2))!="index" || dtype(op.getOperand(3))!="index")
+        return op.emitError("invalid 2:4 value or position matrix");
+      shape={A[0],B[1]};type=Float32Type::get(fn.getContext());++dots;
     } else if (name == "transpose_scale") {
       if (A.size() != 2 || dtype(a) != "u8")
         return op.emitError("expected a two-axis E8M0 scale view");

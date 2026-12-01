@@ -509,6 +509,29 @@ def test_buffer_snapshots(backend):
     torch.testing.assert_close(out, ref + x)
 
 
+@pytest.mark.parametrize("backend", EXITS)
+def test_sparse_unselected_nan(backend):
+    import torch
+
+    device = device_for(backend)
+    a = torch.ones((3, 16), device=device, dtype=torch.float16)
+    first = torch.zeros((3, 8), device=device, dtype=torch.int64)
+    second = first + 1
+    first[1, :] = 2
+    second[1, :] = 3
+    b = torch.ones((32, 5), device=device, dtype=torch.float16)
+    b[2, 0] = float("nan")
+    b[3, 1] = float("inf")
+    out = torch.empty((3, 5), device=device)
+    package = native(sparse, backend, [a, first, second, b, out])
+    if backend in ("triton", "cutile"):
+        assert ("tl.dot(" if backend == "triton" else "ct.mma(") in package["source"]
+    ref = torch.full_like(out, 16.0)
+    ref[1, 0] = float("nan")
+    ref[1, 1] = float("inf")
+    torch.testing.assert_close(out, ref, equal_nan=True)
+
+
 def philox_reference(seed, index):
     mask = 2**32 - 1
     a, b, c, d = (index // 4) & mask, index >> 34, 0, 0

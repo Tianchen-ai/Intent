@@ -30,7 +30,8 @@ void matrixTiles(Tiles &t, intentdsl::block::MatrixAccess &p,
     return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, x,
                                    t.like(y, x.getType()));
   };
-  bool segmented = !splitWorkspace && p.dot.getNumOperands() > 2;
+  bool sparse=p.dot.getName().stripDialect()=="sparse_matrix";
+  bool segmented = !splitWorkspace && !sparse && p.dot.getNumOperands() > 2;
   scf::IfOp active;
   if (segmented) {
     auto bounds = p.dot.getOperand(2);
@@ -95,21 +96,75 @@ void matrixTiles(Tiles &t, intentdsl::block::MatrixAccess &p,
     return b.create<arith::AndIOp>(loc, t.like(rows, maskType, 0),
                                    t.like(columns, maskType, 1));
   };
-  int ak = splitWorkspace ? 1 : p.axis("lhs_k"),
-      rk = splitWorkspace ? 0 : p.axis("rhs_k"),
-      ab = splitWorkspace ? -1 : p.axis("lhs_batch"),
-      rb = splitWorkspace ? -1 : p.axis("rhs_batch");
+  int ak = splitWorkspace || sparse ? 1 : p.axis("lhs_k"),
+      rk = splitWorkspace || sparse ? 0 : p.axis("rhs_k"),
+      ab = splitWorkspace || sparse ? -1 : p.axis("lhs_batch"),
+      rb = splitWorkspace || sparse ? -1 : p.axis("rhs_batch");
   auto km = less(member, t.integer(k));
-  auto left = native ? native(t, p, true, gp, panel) : Value();
+  Value left;
+  auto sparseFields=[&](Value at,Value valid) {
+    auto shape=cast<ShapedType>(at.getType());
+    auto splat=[&](int64_t x){return t.like(t.integer(x),at.getType());};
+    Value group=b.create<arith::DivUIOp>(loc,at,splat(4)),pos=b.create<arith::RemUIOp>(loc,at,splat(4));
+    Value even=b.create<arith::MulIOp>(loc,group,splat(2)),odd=b.create<arith::AddIOp>(loc,even,splat(1));
+    auto read=[&](Value base,Value k){return t.read(base,t.address(base,{row,k},{0,1}),mask(validRow,valid,bm,shape.getDimSize(0)));};
+    auto x=read(a,even),y=read(a,odd);
+    auto column=t.like(pos,cast<ShapedType>(x.getType()).clone(b.getI64Type()),1);
+    auto first=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::eq,column,read(p.dot.getOperand(2),group));
+    auto second=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::eq,column,read(p.dot.getOperand(3),group));
+    auto zero=b.create<arith::ConstantOp>(loc,b.getZeroAttr(x.getType()));
+    return b.create<arith::SelectOp>(loc,first,x,b.create<arith::SelectOp>(loc,second,y,zero)).getResult();
+  };
+  if(sparse)left=sparseFields(member,km);
+  else if(native)left=native(t,p,true,gp,panel);
   if (!left)
     left = t.read(a, panelAddress(a, src, p.freeAxis(a, ak, ab), ak, ab, 0),
                   splitWorkspace && m % bm == 0 && k % bk == 0 ? Value() : mask(validRow, km, bm, bk));
-  auto right = native ? native(t, p, false, gp, panel) : Value();
+  auto right = native && !sparse ? native(t, p, false, gp, panel) : Value();
   if (!right)
     right =
         t.read(rhs, panelAddress(rhs, col, p.freeAxis(rhs, rk, rb), rk, rb, 1),
                splitWorkspace && k % bk == 0 && n % bn == 0 ? Value() : mask(km, validCol, bk, bn));
-  auto acc = t.dot(left, right, false, loop.getRegionIterArgs()[0]);
+  Value previous=loop.getRegionIterArgs()[0],acc;
+  if(!sparse)acc=t.dot(left,right,false,previous);
+  else {
+    // An implicit sparse zero must not multiply an unselected infinity or NaN.
+    // Finite RHS panels can use a native dense matrix instruction.
+    auto rhsType=cast<RankedTensorType>(right.getType());
+    auto wide=b.create<arith::ExtFOp>(loc,rhsType.clone(b.getF32Type()),right);
+    auto bits=b.create<arith::BitcastOp>(loc,rhsType.clone(b.getI32Type()),wide);
+    Value exponent=t.like(b.create<arith::ConstantIntOp>(loc,0x7f800000,32),bits.getType());
+    auto special=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::eq,b.create<arith::AndIOp>(loc,bits,exponent),exponent);
+    Value any=t.reduce(t.reduce(special,"max",1),"max",0);
+    auto branch=b.create<scf::IfOp>(loc,TypeRange{mt},any,true);
+    {
+      OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPointToStart(branch.elseBlock());
+      b.create<scf::YieldOp>(loc,t.dot(left,right,false,previous));
+      b.setInsertionPointToStart(branch.thenBlock());
+      auto slow=b.create<scf::ForOp>(loc,t.integer(0),t.integer(bk),t.integer(1),ValueRange{previous});
+      b.setInsertionPointToStart(slow.getBody());
+      Value at=b.create<arith::AddIOp>(loc,slow.getInductionVar(),b.create<arith::MulIOp>(loc,panel,t.integer(step)));
+      Value group=b.create<arith::DivUIOp>(loc,at,t.integer(4)),pos=b.create<arith::RemUIOp>(loc,at,t.integer(4));
+      Value inBounds=less(at,t.integer(k));
+      Value rowOK=b.create<arith::AndIOp>(loc,validRow,t.like(inBounds,validRow.getType()));
+      Value colOK=b.create<arith::AndIOp>(loc,validCol,t.like(inBounds,validCol.getType()));
+      auto rv=t.read(rhs,t.address(rhs,{at,col},{-1,0}),colOK);
+      auto rv32=b.create<arith::ExtFOp>(loc,t.shaped({bn},b.getF32Type()),rv);
+      Value cur=slow.getRegionIterArgs()[0];
+      for(unsigned j:{0u,1u}){
+        auto meta=t.read(p.dot.getOperand(j+2),t.address(p.dot.getOperand(j+2),{row,group},{0,-1}),rowOK);
+        Value live=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::eq,meta,t.like(pos,meta.getType()));
+        Value stored=b.create<arith::AddIOp>(loc,b.create<arith::MulIOp>(loc,group,t.integer(2)),t.integer(j));
+        auto av=t.read(a,t.address(a,{row,stored},{0,-1}),rowOK);
+        auto av32=b.create<arith::ExtFOp>(loc,t.shaped({bm},b.getF32Type()),av);
+        Value prod=b.create<arith::MulFOp>(loc,t.like(av32,mt,0),t.like(rv32,mt,1));
+        cur=b.create<arith::SelectOp>(loc,t.like(live,mt.clone(b.getI1Type()),0),b.create<arith::AddFOp>(loc,cur,prod),cur);
+      }
+      b.create<scf::YieldOp>(loc,cur);b.setInsertionPointAfter(slow);b.create<scf::YieldOp>(loc,slow.getResult(0));
+    }
+    acc=branch.getResult(0);
+  }
   b.create<scf::YieldOp>(loc, acc);
   b.setInsertionPointAfter(loop);
   IRMapping map;
@@ -642,7 +697,7 @@ void expandMatrixProgram(func::FuncOp fn, StringRef unit,
     } else {
       Tiles tiles(fn, "matrix", unit);
       tiles.sourceDot = &p.dot;
-      if (p.dot.getName().stripDialect() == "contract")
+      if (p.dot.getName().stripDialect() == "contract" || p.dot.getName().stripDialect()=="sparse_matrix")
         matrixTiles(tiles, p, native, write);
       else
         encodedTiles(tiles, p, scaled, native, window, write,

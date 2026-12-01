@@ -8,6 +8,10 @@ multiclass MatrixExpressions<Dialect d> {
                        I64Attr:$lhs_k,I64Attr:$rhs_k,I64Attr:$lhs_batch,I64Attr:$rhs_batch);
     let results=(outs AnyRankedTensor:$sums);
   }
+  def SparseMatrix : Op<d,"sparse_matrix"> {
+    let arguments=(ins AnyMemRef:$lhs,AnyMemRef:$rhs,AnyMemRef:$first,AnyMemRef:$second);
+    let results=(outs AnyRankedTensor:$sums);
+  }
   def ScaleTranspose : Op<d,"transpose_scale"> {
     let arguments=(ins AnyMemRef:$input);let results=(outs AnyRankedTensor:$scale);
   }

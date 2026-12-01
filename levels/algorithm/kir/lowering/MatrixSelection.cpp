@@ -14,12 +14,13 @@ bool full(Operation &op) {
 } // namespace
 // Legalize the value operations supported by a matrix execution region. The
 // existing target selector chooses a tile and instruction from axes and types.
-bool selectMatrix(func::FuncOp fn, StringRef dialect, bool nativeE5M2) {
+bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features) {
   if (fn->hasAttr("kir.strict_numerics"))
     return false;
   static constexpr StringLiteral sides[] = {"lhs", "rhs"};
   Operation *dot = nullptr, *store = nullptr;
   DenseSet<Value> views, values;
+  DenseMap<Value, std::pair<Value, Value>> positions;
   for (auto &op : fn.front().without_terminator()) {
     auto n = op.getName().getStringRef();
     if (n == "kir.constant" && op.use_empty())
@@ -37,6 +38,36 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, bool nativeE5M2) {
                  use.getOperandNumber() == 3;
         })) {
       views.insert(op.getResult(0));
+      continue;
+    }
+    if (n == "kir.pack" && op.getNumOperands() == 2 &&
+        llvm::all_of(op.getOperands(),
+                     [&](Value x) { return views.contains(x); })) {
+      auto fields = op.getAttrOfType<ArrayAttr>("names");
+      if (!fields || fields.size() != 2)
+        return false;
+      auto first =
+               llvm::find(fields, StringAttr::get(fn.getContext(), "first")),
+           second =
+               llvm::find(fields, StringAttr::get(fn.getContext(), "second"));
+      if (first == fields.end() || second == fields.end())
+        return false;
+      positions[op.getResult(0)] = {op.getOperand(first - fields.begin()),
+                                    op.getOperand(second - fields.begin())};
+      continue;
+    }
+    if (n == "kir.sparse_contract") {
+      if (!features.sparsePanels || dot || !views.contains(op.getOperand(0)) ||
+          !views.contains(op.getOperand(2)) ||
+          !positions.count(op.getOperand(1)))
+        return false;
+      Type elem = getElementTypeOrSelf(op.getOperand(0));
+      if ((!elem.isBF16() && !elem.isF16()) ||
+          getElementTypeOrSelf(op.getOperand(2)) != elem ||
+          !getElementTypeOrSelf(op.getResult(0)).isF32())
+        return false;
+      dot = &op;
+      values.insert(op.getResult(0));
       continue;
     }
     if (n == "kir.tensor_contract" || n == "kir.tensor_scaled_contract") {
@@ -68,13 +99,16 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, bool nativeE5M2) {
       } else {
         auto fmt = op.getAttrOfType<TypeAttr>("lhs_format");
         if (op.getAttr("rhs_format") != fmt ||
-            (!isa<E2M1Type, E4M3Type>(fmt.getValue()) && !(nativeE5M2 && isa<E5M2Type>(fmt.getValue()))) ||
+            (!isa<E2M1Type, E4M3Type>(fmt.getValue()) &&
+             !(features.scaledE5M2 && isa<E5M2Type>(fmt.getValue()))) ||
             op.getAttrOfType<IntegerAttr>("group_size").getInt() != 32)
           return false;
-        for(unsigned i:{0u,2u}){
-          auto element=getElementTypeOrSelf(op.getOperand(i));
-          if((isa<E4M3Type>(fmt.getValue()) && !isa<Float8E4M3FNType>(element)) ||
-             (isa<E5M2Type>(fmt.getValue()) && !isa<Float8E5M2Type>(element)))return false;
+        for (unsigned i : {0u, 2u}) {
+          auto element = getElementTypeOrSelf(op.getOperand(i));
+          if ((isa<E4M3Type>(fmt.getValue()) &&
+               !isa<Float8E4M3FNType>(element)) ||
+              (isa<E5M2Type>(fmt.getValue()) && !isa<Float8E5M2Type>(element)))
+            return false;
         }
       }
       dot = &op;
@@ -118,6 +152,8 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, bool nativeE5M2) {
   b.setInsertionPointToStart(&bb);
   IRMapping map;
   auto carrier = [&](Type t) -> Type {
+    if (auto m = dyn_cast<MemRefType>(t); m && m.getElementType().isIndex())
+      return m.clone(m.getShape(), b.getI64Type());
     if (auto shaped = dyn_cast<ShapedType>(t);
         shaped && shaped.getElementType().isUnsignedInteger(8))
       return shaped.clone(shaped.getShape(), b.getI8Type());
@@ -131,7 +167,7 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, bool nativeE5M2) {
   fn.setType(b.getFunctionType(signature, {}));
   for (auto *op : old) {
     auto n = op->getName().getStringRef();
-    if (n == "kir.constant")
+    if (n == "kir.constant" || n == "kir.pack")
       continue;
     if (n == "kir.view_load") {
       map.map(op->getResult(0), op->getOperand(0));
@@ -139,7 +175,9 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, bool nativeE5M2) {
     }
     StringRef code;
     if (op == dot) {
-      if (n == "kir.tensor_scaled_contract")
+      if (n == "kir.sparse_contract")
+        code = "sparse_matrix";
+      else if (n == "kir.tensor_scaled_contract")
         code =
             isa<E2M1Type>(op->getAttrOfType<TypeAttr>("lhs_format").getValue())
                 ? "quant_contract"
@@ -155,8 +193,13 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, bool nativeE5M2) {
                  ? "convert_matrix"
                  : "add_columns";
     OperationState next(op->getLoc(), (dialect + "." + code).str());
-    for (auto v : op->getOperands())
-      next.addOperands(map.lookupOrDefault(v));
+    if (code == "sparse_matrix") {
+      auto [x, y] = positions.at(op->getOperand(1));
+      for (Value v : {op->getOperand(0), op->getOperand(2), x, y})
+        next.addOperands(map.lookup(v));
+    } else
+      for (auto v : op->getOperands())
+        next.addOperands(map.lookupOrDefault(v));
     for (auto t : op->getResultTypes())
       next.addTypes(carrier(t));
     if (op == dot) {

@@ -36,6 +36,14 @@ contractionShape(mlir::Operation &op, mlir::Value out, const CallFacts &f) {
     if (!isContraction(name))
       return llvm::createStringError("expected a typed contraction");
     auto a = op.getOperand(0);
+    if(name=="sparse_matrix"){
+      Value rhs=op.getOperand(1),first=op.getOperand(2),second=op.getOperand(3);
+      int64_t m=axis(a,0),k=axis(rhs,0),n=axis(rhs,1);
+      if(m<0 || n<0 || k<0 || k%4 || axis(a,1)!=k/2 || axis(first,0)!=m || axis(second,0)!=m ||
+         axis(first,1)!=k/4 || axis(second,1)!=k/4 || axis(out,0)!=m || axis(out,1)!=n)
+        return llvm::createStringError("incompatible bound 2:4 matrix dimensions");
+      return ContractionShape{m,n,k,1,slot(a),slot(rhs),slot(out)};
+    }
     if (name == "window_contract") {
       auto b = op.getOperand(1), w = op.getOperand(2);
       auto chunks = axis(w, 2), heads = axis(w, 1), k = axis(w, 3),

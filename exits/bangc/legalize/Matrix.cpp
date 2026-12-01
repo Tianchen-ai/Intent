@@ -2263,8 +2263,8 @@ struct MatrixLowerer {
 
   LogicalResult emitScaledMX8(Value acc, Value r, Value c, Value nr, Value nc) {
     auto mxAttr = p.dot.getAttrOfType<TypeAttr>("kir.storage");
-    if (!mxAttr)
-      return p.dot.emitError("missing KIR MX8 storage type");
+    if (!mxAttr || !isa<intentdsl::kir::MX8Type>(mxAttr.getValue()))
+      return p.dot.emitError("native BANG C MX8 panels require E4M3 storage");
     auto mx = cast<intentdsl::kir::MX8Type>(mxAttr.getValue()).getLayout();
     int64_t bn = p.tile[1];
     Value a = p.dot.getOperand(0), sa = p.dot.getOperand(1),
