@@ -188,21 +188,6 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
           signalPassFailure();
         return;
       }
-      if (fn.front().front().getName().getStringRef()=="cpu.owner_space") return;
-      getOperation().walk<WalkOrder::PostOrder>([](Operation *op) {
-        if (op->getName().getDialectNamespace() != "kir")
-          return;
-        OpBuilder b(op);
-        OperationState s(op->getLoc(),
-                         ("cpu." + op->getName().stripDialect()).str());
-        s.addOperands(op->getOperands());
-        s.addTypes(op->getResultTypes());
-        s.addAttributes(op->getAttrs());
-        for (auto &r : op->getRegions())
-          s.addRegion()->takeBody(r);
-        op->replaceAllUsesWith(b.create(s));
-        op->erase();
-      });
       return;
     }
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
@@ -350,7 +335,7 @@ void bind(Unit &u) {
               auto *facts = p.services.get<intentdsl::CallFacts>();
               intentdsl::kir::MatrixFeatures matrix;
               matrix.sparseRows = machine && machine->vectorBits && facts;
-              intentdsl::kir::buildPanels(pm,"cpu",machine?machine->vectorBits/32:0,matrix);
+              intentdsl::kir::buildPanels(pm,"cpu",machine?machine->vectorBits/32:0,matrix,p.services.get<intentdsl::CallFacts>());
               if (matrix.sparseRows)
                 lowerSparseRows(pm, facts);
             } else if (phase!="buffers") {

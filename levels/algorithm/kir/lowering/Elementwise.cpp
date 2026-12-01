@@ -51,6 +51,10 @@ struct ScalarBuilder {
     state.addOperands(args);
     state.addTypes(result);
     auto *inst = b.create(state);
+    if (auto mode = map->getAttr("denormal-fp-math");
+        mode && isa<FloatType>(in) &&
+        isa<FloatType>(getElementTypeOrSelf(result)))
+      inst->setAttr("denormal-fp-math", mode);
     if (flags && isa<arith::ArithFastMathInterface>(inst))
       inst->setAttr("fastmath", flags);
     return inst->getResult(0);

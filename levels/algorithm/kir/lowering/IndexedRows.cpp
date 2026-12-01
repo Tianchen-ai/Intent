@@ -1,3 +1,4 @@
+#include "BoundExtent.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
@@ -18,19 +19,12 @@ bool literal(Value v, int64_t n) {
   return i && (i.getType().isInteger(1) ? int64_t(i.getValue().getBoolValue())
                                         : i.getInt()) == n;
 }
-Value axisOf(Value dim, unsigned axis) {
-  auto *op = dim.getDefiningOp();
-  return named(op, "kir.dim") &&
-                 op->getAttrOfType<IntegerAttr>("axis").getInt() == axis
-             ? op->getOperand(0)
-             : Value{};
-}
-Value domainOf(Value range, unsigned axis) {
+Operation *unitDomain(Value range) {
   auto *op = range.getDefiningOp();
   return named(op, "kir.domain") && literal(op->getOperand(0), 0) &&
                  literal(op->getOperand(2), 1)
-             ? axisOf(op->getOperand(1), axis)
-             : Value{};
+             ? op
+             : nullptr;
 }
 struct Rows {
   OpBuilder b;
@@ -51,7 +45,7 @@ struct Rows {
     if (!named(&op, "kir.reduce_by_key") || !facts ||
         !getElementTypeOrSelf(op.getResult(0)).isInteger(32) ||
         op.getAttrOfType<IntegerAttr>("axis").getInt() != 0 ||
-        axisOf(op.getOperand(2), 1) != domain)
+        !matchesExtent(op.getOperand(2), domain, 1, facts))
       return {};
     auto uncast = [](Value v) {
       auto *op = v.getDefiningOp();
@@ -78,7 +72,7 @@ struct Rows {
     auto upper = [&](Value p) {
       auto *cmp = p.getDefiningOp();
       return mapCode(cmp, "lt") && cmp->getOperand(0) == key &&
-             axisOf(cmp->getOperand(1), 1) == domain;
+             matchesExtent(cmp->getOperand(1), domain, 1, facts);
     };
     if (!literal(op.getOperand(3), 1) &&
         !(mapCode(pred, "bit_and") &&
@@ -103,7 +97,7 @@ struct Rows {
     auto *slice = read->getOperand(1).getDefiningOp();
     if (!named(slice, "kir.slice_domain") ||
         slice->getAttrOfType<StringAttr>("bounds") != "lu" ||
-        axisOf(slice->getOperand(0), 0) != view)
+        !matchesExtent(slice->getOperand(0), view, 0, facts))
       return {};
     // Prove disjoint, contiguous source spans [row*S, (row+1)*S).
     auto product = [&](Value v, bool next) -> std::optional<int64_t> {
@@ -139,11 +133,17 @@ struct Rows {
       return {};
     return Count{read, &op, *span};
   }
+  Type memberType(Type type) {
+    if (auto t = dyn_cast<RankedTensorType>(type); t && t.getRank() == 1)
+      return RankedTensorType::get({ShapedType::kDynamic}, t.getElementType());
+    return type;
+  }
   Operation *inst(Operation *source, StringRef kind, ValueRange args,
                   TypeRange results, ArrayRef<NamedAttribute> attrs = {}) {
     OperationState s(source->getLoc(), (dialect + "." + kind).str());
     s.addOperands(args);
-    s.addTypes(results);
+    for (Type t : results)
+      s.addTypes(memberType(t));
     s.addAttributes(attrs);
     return b.create(s);
   }
@@ -160,7 +160,9 @@ struct Rows {
   }
   bool columns(Value v) {
     auto *op = v.getDefiningOp();
-    return named(op, "kir.indices") && domainOf(op->getOperand(0), 1) == domain;
+    auto *r =
+        named(op, "kir.indices") ? unitDomain(op->getOperand(0)) : nullptr;
+    return r && matchesExtent(r->getOperand(1), domain, 1, facts);
   }
   bool linearIndex(Value v) {
     auto *op = v.getDefiningOp();
@@ -172,7 +174,7 @@ struct Rows {
         continue;
       for (unsigned j : {0u, 1u})
         if (mul->getOperand(j) == iv &&
-            axisOf(mul->getOperand(1 - j), 1) == domain)
+            matchesExtent(mul->getOperand(1 - j), domain, 1, facts))
           return true;
     }
     return false;
@@ -217,7 +219,7 @@ struct Rows {
       auto key = expr(op->getOperand(1));
       if (key && isa<RankedTensorType>(key.getType()) &&
           getElementTypeOrSelf(key).isInteger(32) &&
-          key.getType() == v.getType())
+          key.getType() == memberType(v.getType()))
         return make("index_read", {op->getOperand(0), key},
                     {b.getNamedAttr("in_bounds", b.getUnitAttr())});
     }
@@ -248,7 +250,7 @@ struct Rows {
         if (!key || !delta || !isa<RankedTensorType>(key.getType()) ||
             !getElementTypeOrSelf(key).isInteger(32) ||
             !delta.getType().isInteger(32) ||
-            key.getType() != op.getResult(0).getType())
+            key.getType() != memberType(op.getResult(0).getType()))
           return false;
         mapped[op.getResult(0)] =
             inst(&op, "atomic_add", {op.getOperand(0), key, delta},
@@ -266,12 +268,15 @@ struct Rows {
         inst(&op, "unique_put", {op.getOperand(0), key, v}, {},
              {b.getNamedAttr("in_bounds", b.getUnitAttr())});
       } else if (named(&op, "kir.view_store") &&
-                 op.getAttrOfType<StringAttr>("layout") == "ia" &&
+                 (op.getAttrOfType<StringAttr>("layout") == "ia" ||
+                  op.getAttrOfType<StringAttr>("layout") == "ai") &&
                  owner(op.getOperand(2))) {
         auto v = expr(op.getOperand(1));
         if (!v)
           return false;
-        inst(&op, "write", {op.getOperand(0), row, v}, {});
+        auto *write = inst(&op, "write", {op.getOperand(0), row, v}, {});
+        if (op.getAttrOfType<StringAttr>("layout") == "ai")
+          write->setAttr("axes", b.getDenseI64ArrayAttr({1, 0}));
       } else if (named(&op, "kir.view_load") || named(&op, "kir.gather")) {
         // Preserve the original read order relative to atomic updates.
         if (!op.use_empty() && !expr(op.getResult(0)))
@@ -286,48 +291,55 @@ struct Rows {
 } // namespace
 bool selectIndexedRows(func::FuncOp fn, Operation *loop, StringRef dialect,
                        const CallFacts *facts) {
-  if (loop->getNumOperands() != 1 ||
-      !loop->walk([](Operation *op) {
-             return (named(op, "kir.atomic.rmw") ||
-                     named(op, "kir.reduce_by_key"))
-                        ? WalkResult::interrupt()
-                        : WalkResult::advance();
-           })
-           .wasInterrupted())
+  if (loop->getNumOperands() != 1)
+    return false;
+  bool supported =
+      loop->walk([](Operation *op) {
+            bool effect = named(op, "kir.atomic.rmw") ||
+                          named(op, "kir.reduce_by_key") ||
+                          (named(op, "kir.view_store") &&
+                           op->getAttrOfType<StringAttr>("layout") == "ai");
+            return effect ? WalkResult::interrupt() : WalkResult::advance();
+          })
+          .wasInterrupted();
+  if (!supported)
     return false;
   for (auto &op : fn.front().without_terminator())
     if (&op != loop && !isMemoryEffectFree(&op))
       return false;
-  auto domain = domainOf(loop->getOperand(0), 0);
-  if (!domain || !isa<BlockArgument>(domain) ||
-      cast<MemRefType>(domain.getType()).getRank() != 2)
+  auto *range = unitDomain(loop->getOperand(0));
+  if (!range)
     return false;
-  Rows rows{OpBuilder(loop),
-            dialect,
-            domain,
-            loop->getRegion(0).front().getArgument(0),
-            facts};
-  OperationState state(loop->getLoc(), (dialect + ".parallel").str());
-  state.addOperands(domain);
-  state.addRegion();
-  auto *region = rows.b.create(state);
-  auto &bb = region->getRegion(0).emplaceBlock();
-  rows.row = bb.addArgument(rows.b.getIndexType(), loop->getLoc());
-  rows.b.setInsertionPointToStart(&bb);
-  if (!rows.body(loop->getRegion(0).front())) {
-    region->erase();
-    return false;
+  for (Value domain : fn.getArguments()) {
+    auto type = dyn_cast<MemRefType>(domain.getType());
+    if (!type || type.getRank() != 2 ||
+        !matchesExtent(range->getOperand(1), domain, 0, facts))
+      continue;
+    Rows rows{OpBuilder(loop), dialect, domain,
+              loop->getRegion(0).front().getArgument(0), facts};
+    OperationState state(loop->getLoc(), (dialect + ".parallel").str());
+    state.addOperands(domain);
+    state.addRegion();
+    auto *region = rows.b.create(state);
+    auto &bb = region->getRegion(0).emplaceBlock();
+    rows.row = bb.addArgument(rows.b.getIndexType(), loop->getLoc());
+    rows.b.setInsertionPointToStart(&bb);
+    if (!rows.body(loop->getRegion(0).front())) {
+      region->erase();
+      continue;
+    }
+    SmallVector<Operation *> old;
+    for (auto &op : fn.front().without_terminator())
+      if (&op != region)
+        old.push_back(&op);
+    for (auto *op : llvm::reverse(old))
+      op->erase();
+    fn->removeAttr("kir.structured");
+    fn->setAttr(
+        "kir.domain_arg",
+        rows.b.getI64IntegerAttr(cast<BlockArgument>(domain).getArgNumber()));
+    return true;
   }
-  SmallVector<Operation *> old;
-  for (auto &op : fn.front().without_terminator())
-    if (&op != region)
-      old.push_back(&op);
-  for (auto *op : llvm::reverse(old))
-    op->erase();
-  fn->removeAttr("kir.structured");
-  fn->setAttr(
-      "kir.domain_arg",
-      rows.b.getI64IntegerAttr(cast<BlockArgument>(domain).getArgNumber()));
-  return true;
+  return false;
 }
 } // namespace intentdsl::kir

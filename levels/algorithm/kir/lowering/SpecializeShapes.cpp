@@ -1,0 +1,144 @@
+#include "BoundExtent.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+namespace intentdsl::kir {
+using namespace mlir;
+namespace {
+IntegerAttr literal(Value v) {
+  auto *op = v.getDefiningOp();
+  return op && op->getName().getStringRef() == "kir.constant"
+             ? op->getAttrOfType<IntegerAttr>("value")
+             : IntegerAttr{};
+}
+IntegerAttr foldMap(Operation &op) {
+  Type out = op.getResult(0).getType();
+  if (!out.isIntOrIndex())
+    return {};
+  auto name = op.getAttrOfType<StringAttr>("opcode").getValue();
+  SmallVector<APInt> args;
+  for (Value v : op.getOperands()) {
+    auto attr = literal(v);
+    if (!attr)
+      return {};
+    args.push_back(attr.getValue());
+  }
+  APInt x = args.front();
+  bool u =
+      op.getOperand(0).getType().isUnsignedInteger() || x.getBitWidth() == 1;
+  if (name == "cast") {
+    if (out.isInteger(1))
+      return IntegerAttr::get(out, !x.isZero());
+    unsigned bits = out.isIndex() ? IndexType::kInternalStorageBitWidth
+                                  : out.getIntOrFloatBitWidth();
+    return IntegerAttr::get(out, u ? x.zextOrTrunc(bits) : x.sextOrTrunc(bits));
+  }
+  if (name == "select")
+    return IntegerAttr::get(out, args[x.isZero() ? 2 : 1]);
+  if (args.size() != 2)
+    return {};
+  auto y = args[1];
+  bool lt = u ? x.ult(y) : x.slt(y);
+  if (name == "eq")
+    return IntegerAttr::get(out, x == y);
+  if (name == "ne")
+    return IntegerAttr::get(out, x != y);
+  if (name == "lt")
+    return IntegerAttr::get(out, lt);
+  if (name == "le")
+    return IntegerAttr::get(out, lt || x == y);
+  if (name == "gt")
+    return IntegerAttr::get(out, !lt && x != y);
+  if (name == "ge")
+    return IntegerAttr::get(out, !lt);
+  if (name == "add")
+    x += y;
+  else if (name == "sub")
+    x -= y;
+  else if (name == "mul")
+    x *= y;
+  else if (name == "bit_and" || name == "logical_and")
+    x &= y;
+  else if (name == "bit_or" || name == "logical_or")
+    x |= y;
+  else if (name == "bit_xor")
+    x ^= y;
+  else if (name == "minimum")
+    x = lt ? x : y;
+  else if (name == "maximum")
+    x = lt ? y : x;
+  else if (name == "floordiv" || name == "ceildiv" || name == "rem") {
+    if (y.isZero() || (!u && x.isMinSignedValue() && y.isAllOnes()))
+      return {};
+    auto rem = u ? x.urem(y) : x.srem(y);
+    bool negative = !u && x.isNegative() != y.isNegative();
+    x = name == "rem" ? rem : u ? x.udiv(y) : x.sdiv(y);
+    if (!rem.isZero() && name == "floordiv" && negative)
+      --x;
+    if (!rem.isZero() && name == "ceildiv" && !negative)
+      ++x;
+  } else
+    return {};
+  return IntegerAttr::get(out, x);
+}
+void specialize(Block &block, const CallFacts *facts) {
+  for (Operation &op : llvm::make_early_inc_range(block)) {
+    if (auto branch = dyn_cast<scf::IfOp>(op)) {
+      if (auto pred = literal(branch.getCondition())) {
+        auto &chosen = pred.getValue().isZero() ? branch.getElseRegion()
+                                                : branch.getThenRegion();
+        if (!chosen.empty()) {
+          auto &body = chosen.front();
+          specialize(body, facts);
+          auto *yield = body.getTerminator();
+          branch.replaceAllUsesWith(yield->getOperands());
+          yield->erase();
+          block.getOperations().splice(op.getIterator(), body.getOperations());
+        }
+        op.erase();
+        continue;
+      }
+    }
+    for (Region &region : op.getRegions())
+      for (Block &body : region)
+        specialize(body, facts);
+    auto name = op.getName().getStringRef();
+    IntegerAttr val;
+    if (name == "kir.dim") {
+      auto n =
+          boundExtent(op.getOperand(0),
+                      op.getAttrOfType<IntegerAttr>("axis").getInt(), facts);
+      if (n)
+        val = IntegerAttr::get(op.getResult(0).getType(), *n);
+    } else if (name == "kir.map")
+      val = foldMap(op);
+    else if (name == "kir.require") {
+      if (auto pred = literal(op.getOperand(0));
+          pred && !pred.getValue().isZero())
+        op.erase();
+    }
+    if (val) {
+      OpBuilder b(&op);
+      OperationState state(op.getLoc(), "kir.constant");
+      state.addAttribute("value", val);
+      state.addTypes(val.getType());
+      auto constant = b.create(state)->getResult(0);
+      // Range owners retain their source-axis identity until scheduling.
+      // All value uses, including predicates and slice bounds, specialize.
+      op.getResult(0).replaceUsesWithIf(constant, [&](OpOperand &use) {
+        return name != "kir.dim" ||
+               use.getOwner()->getName().getStringRef() != "kir.domain";
+      });
+    }
+  }
+  for (Operation *op = &block.back(), *prev; op; op = prev) {
+    prev = op->getPrevNode();
+    if (isOpTriviallyDead(op))
+      op->erase();
+  }
+}
+} // namespace
+void specializeShapes(func::FuncOp fn, const CallFacts *facts) {
+  specialize(fn.front(), facts);
+}
+} // namespace intentdsl::kir

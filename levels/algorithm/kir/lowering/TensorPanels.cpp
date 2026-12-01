@@ -1,10 +1,11 @@
+#include "BoundExtent.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/IRMapping.h"
-#include "mlir/Pass/Pass.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Pass/Pass.h"
 
 namespace intentdsl::kir {
 using namespace mlir;
@@ -662,23 +663,32 @@ FailureOr<bool> formPanelProgram(func::FuncOp fn, StringRef dialect,
   fn->removeAttr("kir.structured");
   return true;
 }
+bool selectRowReductions(func::FuncOp, StringRef);
 namespace {
 struct BuildPanels : PassWrapper<BuildPanels, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BuildPanels)
   std::string dialect;
   int64_t width;
   MatrixFeatures matrix;
-  BuildPanels(StringRef d,int64_t width,MatrixFeatures m):dialect(d),width(width),matrix(m){}
+  const CallFacts *facts;
+  BuildPanels(StringRef d, int64_t width, MatrixFeatures m, const CallFacts *f)
+      : dialect(d), width(width), matrix(m), facts(f) {}
   void runOnOperation() final {
     getContext().getOrLoadDialect(dialect);
     for (auto fn:getOperation().getOps<func::FuncOp>()) {
-      if (fn->hasAttr("kir.structured") && !selectMatrix(fn,dialect,matrix) && failed(formPanelProgram(fn,dialect,width)))
+      if (!fn->hasAttr("kir.structured"))
+        continue;
+      specializeShapes(fn, facts);
+      if (!selectMatrix(fn, dialect, matrix) &&
+          !selectRowReductions(fn, dialect) &&
+          failed(formPanelProgram(fn, dialect, width)))
         return signalPassFailure();
     }
   }
 };
 }
-void buildPanels(OpPassManager &pm,StringRef dialect,int64_t width,MatrixFeatures matrix) {
-  pm.addPass(std::make_unique<BuildPanels>(dialect,width,matrix));
+void buildPanels(OpPassManager &pm, StringRef dialect, int64_t width,
+                 MatrixFeatures matrix, const CallFacts *facts) {
+  pm.addPass(std::make_unique<BuildPanels>(dialect, width, matrix, facts));
 }
 } // namespace intentdsl::kir

@@ -24,7 +24,7 @@ struct MatrixFeatures {
 bool selectMatrix(mlir::func::FuncOp, llvm::StringRef dialect, MatrixFeatures);
 bool selectIndexedRows(mlir::func::FuncOp, mlir::Operation *, llvm::StringRef dialect,
                        const CallFacts *);
-void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width, MatrixFeatures = {});
+void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width, MatrixFeatures, const CallFacts *);
 enum class MathTarget { Triton, CuTile, Weft, Mojo, BangC };
 void legalizeElementwise(mlir::OpPassManager &, MathTarget);
 void legalizeArithmetic(mlir::OpPassManager &, MathTarget);

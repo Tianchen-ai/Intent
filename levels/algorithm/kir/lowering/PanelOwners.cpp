@@ -1,3 +1,5 @@
+#include "BoundExtent.h"
+#include "IntegerMap.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -35,6 +37,47 @@ Value field(Operation *pack, Attribute key) {
 // Flatten structural loop state into SSA iteration arguments. Keeping field
 // names on the temporary pack makes the order independent of record layout.
 void flattenState(Operation *program) {
+  program->walk([](Operation *op) {
+    if (op->getName().getStringRef() != "kir.reduce" ||
+        op->getAttrOfType<IntegerAttr>("axis").getInt() != 0)
+      return;
+    auto *input = op->getOperand(0).getDefiningOp();
+    auto *init = op->getOperand(1).getDefiningOp();
+    if (!input || !init || input->getName().getStringRef() != "kir.pack" ||
+        init->getName().getStringRef() != "kir.pack" ||
+        input->getNumOperands() == 0 ||
+        !llvm::all_of(input->getOperands(),
+                      [](Value v) { return rank(v) == 1; }) ||
+        !llvm::all_of(init->getOperands(), [](Value v) {
+          return v.getType().isIntOrIndexOrFloat();
+        }))
+      return;
+    OpBuilder b(op);
+    Location l = op->getLoc();
+    auto lower = b.create<arith::ConstantIndexOp>(l, 0),
+         step = b.create<arith::ConstantIndexOp>(l, 1);
+    auto upper = b.create<tensor::DimOp>(l, input->getOperand(0), lower);
+    auto loop = b.create<scf::ForOp>(
+        l, lower, upper, step, ValueRange{op->getOperand(1)},
+        [&](OpBuilder &at, Location l, Value i, ValueRange carry) {
+          OperationState st(l, "kir.pack");
+          st.addTypes(carry.front().getType());
+          st.addAttributes(input->getAttrs());
+          for (Value v : input->getOperands())
+            st.addOperands(
+                at.create<tensor::ExtractOp>(l, v, ValueRange{i}).getResult());
+          auto &bb = op->getRegion(0).front();
+          IRMapping map;
+          map.map(bb.getArgument(0), carry.front());
+          map.map(bb.getArgument(1), at.create(st)->getResult(0));
+          for (auto &nested : bb.without_terminator())
+            at.clone(nested, map);
+          at.create<scf::YieldOp>(l,
+                                  map.lookupOrDefault(bb.back().getOperand(0)));
+        });
+    op->replaceAllUsesWith(loop);
+    op->erase();
+  });
   SmallVector<scf::ForOp> loops;
   program->walk([&](scf::ForOp l) { loops.push_back(l); });
   for (auto loop : loops) {
@@ -371,6 +414,8 @@ struct Element {
                                 n == "kir.sparse_contract" ? 1 : 2);
     if (n == "kir.reduce_by_key")
       return get(op->getOperand(2), {});
+    if (n == "kir.reshape")
+      return get(op->getOperand(axis + 1), {});
     if (n == "kir.full" || n == "kir.broadcast")
       return get(op->getOperand(axis + 1), {});
     if (n == "kir.transpose")
@@ -816,6 +861,26 @@ struct Element {
       unsigned axis=op->getAttrOfType<IntegerAttr>("axis").getInt();
       return isa<RankedTensorType>(a(0).getType())?extent(a(0),axis):viewDim(a(0),axis);
     }
+    if (auto extract = dyn_cast<tensor::ExtractOp>(op)) {
+      Coords indices;
+      for (auto x : extract.getIndices())
+        indices.push_back(get(x, {}));
+      return get(extract.getTensor(), indices);
+    }
+    if (n == "kir.reshape") {
+      Value linear = index(0);
+      for (auto [d, i] : llvm::enumerate(c))
+        linear = b.createOrFold<arith::AddIOp>(
+            loc, b.createOrFold<arith::MulIOp>(loc, linear, extent(v, d)), i);
+      Coords src(rank(a(0)));
+      for (int d = src.size(); d-- > 0;) {
+        auto n = extent(a(0), d);
+        src[d] = d ? b.createOrFold<arith::RemUIOp>(loc, linear, n) : linear;
+        if (d)
+          linear = b.createOrFold<arith::DivUIOp>(loc, linear, n);
+      }
+      return get(a(0), src);
+    }
     if (n == "kir.buffer_load") {
       auto snapshot = snapshots.find(v);
       if (snapshot == snapshots.end())
@@ -1134,20 +1199,9 @@ struct Element {
       Coords args;
       for (Value x : op->getOperands())
         args.push_back(get(x, broadcast(x, c)));
-      if (n == "kir.map" && isa<IntegerType>(args.front().getType()) &&
-          args.size() == 2) {
-        auto code = op->getAttrOfType<StringAttr>("opcode").getValue();
-        bool u = getElementTypeOrSelf(op->getOperand(0)).isUnsignedInteger();
-        if (code == "rem")
-          return u ? b.createOrFold<arith::RemUIOp>(loc, args[0], args[1])
-                   : b.createOrFold<arith::RemSIOp>(loc, args[0], args[1]);
-        if (code == "floordiv")
-          return u ? b.createOrFold<arith::DivUIOp>(loc, args[0], args[1])
-                   : b.createOrFold<arith::FloorDivSIOp>(loc, args[0], args[1]);
-        if (code == "ceildiv")
-          return u ? b.createOrFold<arith::CeilDivUIOp>(loc, args[0], args[1])
-                   : b.createOrFold<arith::CeilDivSIOp>(loc, args[0], args[1]);
-      }
+      if (n == "kir.map")
+        if (auto v = integerMap(b, op, args))
+          return v;
       if (n == "kir.map" && (args.front().getType().isIndex() ||
                              args.front().getType().isInteger(1))) {
         auto k = op->getAttrOfType<StringAttr>("opcode").getValue();
@@ -1255,11 +1309,32 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         return a && a.getInt() == n;
       };
       auto *dim = r->getOperand(1).getDefiningOp();
-      if (!dim || dim->getName().getStringRef() != "kir.dim" ||
-          !literal(r->getOperand(0), 0) || !literal(r->getOperand(2), 1))
+      if (!dim || !literal(r->getOperand(0), 0) ||
+          !literal(r->getOperand(2), 1))
         return loop->emitError("owner range must span a bound view axis");
-      bases.push_back(dim->getOperand(0));
-      axes.push_back(dim->getAttrOfType<IntegerAttr>("axis").getInt());
+      if (dim->getName().getStringRef() == "kir.dim") {
+        bases.push_back(dim->getOperand(0));
+        axes.push_back(dim->getAttrOfType<IntegerAttr>("axis").getInt());
+      } else {
+        bool found = false;
+        for (Value arg : fn.getArguments()) {
+          auto t = dyn_cast<MemRefType>(arg.getType());
+          if (!t)
+            continue;
+          for (int64_t d = 0; d < t.getRank(); ++d)
+            if (matchesExtent(r->getOperand(1), arg, d,
+                              facts ? &*facts : nullptr)) {
+              bases.push_back(arg);
+              axes.push_back(d);
+              found = true;
+              break;
+            }
+          if (found)
+            break;
+        }
+        if (!found)
+          return loop->emitError("owner range must span a bound view axis");
+      }
     }
     if (bases.empty())
       return loop->emitError("empty forall domain");
@@ -1645,7 +1720,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           e.restoreSlots(loopOut.getResults().drop_front(op.getNumResults()));
           continue;
         }
-        if (n == "kir.view_load") {
+        if (n == "kir.view_load" || n == "kir.gather") {
           auto base = dyn_cast<BlockArgument>(op.getOperand(0));
           if (!base || base.getOwner() != &fn.front())
             return op.emitError("expected external input");
@@ -1667,6 +1742,32 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           if (failed(e.whileState(w, statements)) || e.invalid)
             return failure();
           continue;
+        }
+        if (auto loop = dyn_cast<scf::ForOp>(op);
+            loop && loop.getNumResults()) {
+          bool readsOnly =
+              !loop.walk([&](Operation *nested) {
+                     if (nested == loop.getOperation() ||
+                         isa<scf::IfOp, scf::ForOp>(nested) ||
+                         isMemoryEffectFree(nested))
+                       return WalkResult::advance();
+                     auto name = nested->getName().getStringRef();
+                     if (name == "kir.view_load" || name == "kir.gather") {
+                       Value base = nested->getOperand(0);
+                       if (isa<BlockArgument>(base) &&
+                           !llvm::any_of(base.getUsers(), [](Operation *op) {
+                             auto kind = op->getName().getStringRef();
+                             return kind == "kir.view_store" ||
+                                    kind.starts_with("kir.scatter_") ||
+                                    kind.starts_with("kir.atomic.");
+                           }))
+                         return WalkResult::advance();
+                     }
+                     return WalkResult::interrupt();
+                   })
+                   .wasInterrupted();
+          if (readsOnly)
+            continue;
         }
         if (!isMemoryEffectFree(&op))
           return op.emitError("unsupported ordered side effect");

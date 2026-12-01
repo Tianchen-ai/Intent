@@ -433,7 +433,7 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
     return failure();
   for (auto a : fn.getArguments()) {
     auto dir = entry(a)->getString("direction");
-    if ((dir == "Out" || dir == "InOut") && !written.contains(a.getArgNumber()))
+    if (dir == "Out" && !written.contains(a.getArgNumber()))
       return fn.emitError("unpublished ordered output");
   }
   return success();
