@@ -216,6 +216,7 @@ struct Element {
     Coords slots;
   };
   llvm::MapVector<Value, Local> locals;
+  DenseMap<Value, Local> snapshots;
   Coords slots() {
     Coords out;
     for (auto &it : locals)
@@ -642,10 +643,10 @@ struct Element {
     if (n == "kir.dim")
       return viewDim(a(0), op->getAttrOfType<IntegerAttr>("axis").getInt());
     if (n == "kir.buffer_load") {
-      auto it = locals.find(a(0));
-      if (it == locals.end())
-        return error(v, "local buffer is outside its lexical scope");
-      auto &buf = it->second;
+      auto snapshot = snapshots.find(v);
+      if (snapshot == snapshots.end())
+        return error(v, "missing lexical buffer snapshot");
+      auto &buf = snapshot->second;
       if (buf.slots.empty())
         return error(v, "read of an empty local buffer");
       Value off = linear(buf, address(op, c, 1)), val = buf.slots.front();
@@ -1296,10 +1297,14 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           continue;
         }
         if (n == "kir.buffer_load") {
-          if (rank(op.getResult(0)))
-            return op.emitError("tensor local snapshot requires a slice copy");
-          auto result = e.get(op.getResult(0), {});
-          e.env[op.getResult(0)] = {result, {}};
+          auto it = e.locals.find(op.getOperand(0));
+          if (it == e.locals.end())
+            return op.emitError("buffer is outside its lexical scope");
+          e.snapshots[op.getResult(0)] = it->second;
+          if (!rank(op.getResult(0))) {
+            auto result = e.get(op.getResult(0), {});
+            e.env[op.getResult(0)] = {result, {}};
+          }
           continue;
         }
         if (n == "kir.buffer_store") {
@@ -1324,8 +1329,76 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
               slot = e.choose(b.createOrFold<arith::CmpIOp>(
                                   l, arith::CmpIPredicate::eq, pos, e.index(i)),
                               val, slot);
-          } else
-            return op.emitError("unsupported partial local-buffer store");
+          } else {
+            // Project each physical slot through the destination slice. The
+            // guard dominates the RHS loads, including empty or clipped slices.
+            for (auto [flat, slot] : llvm::enumerate(local.slots)) {
+              SmallVector<int64_t> coords(local.shape.size());
+              int64_t linear = flat;
+              for (int d = int(coords.size()) - 1; d >= 0; --d) {
+                coords[d] = linear % local.shape[d];
+                linear /= local.shape[d];
+              }
+              Coords logical;
+              Value active = b.create<arith::ConstantIntOp>(l, 1, 1);
+              unsigned input = 0, p = 2;
+              auto require = [&](arith::CmpIPredicate pred, Value a, Value c) {
+                active = b.createOrFold<arith::AndIOp>(
+                    l, active, b.createOrFold<arith::CmpIOp>(l, pred, a, c));
+              };
+              for (char dim : layout) {
+                if (dim == 'n') {
+                  logical.push_back(e.index(0));
+                  continue;
+                }
+                auto coord = e.index(coords[input++]);
+                if (dim == 'a') {
+                  logical.push_back(coord);
+                  continue;
+                }
+                auto bound = op.getOperand(p++);
+                if (dim == 'i') {
+                  require(arith::CmpIPredicate::eq, coord, e.get(bound, {}));
+                  continue;
+                }
+                auto r = e.range(bound);
+                APInt step;
+                if (!matchPattern(r.step, m_ConstantInt(&step)) ||
+                    !step.isStrictlyPositive())
+                  return op.emitError("local slice requires a positive step");
+                require(arith::CmpIPredicate::sge, coord, r.start);
+                require(arith::CmpIPredicate::slt, coord, r.stop);
+                auto offset = b.createOrFold<arith::SubIOp>(l, coord, r.start);
+                require(arith::CmpIPredicate::eq,
+                        b.createOrFold<arith::RemSIOp>(l, offset, r.step),
+                        e.index(0));
+                logical.push_back(
+                    b.createOrFold<arith::DivSIOp>(l, offset, r.step));
+              }
+              auto value = [&]() {
+                auto source = op.getOperand(1);
+                return e.get(source, e.broadcast(source, logical));
+              };
+              APInt enabled;
+              if (matchPattern(active, m_ConstantInt(&enabled))) {
+                if (!enabled.isZero())
+                  slot = value();
+                continue;
+              }
+              auto *parent = b.getInsertionBlock();
+              slot = b.create<scf::IfOp>(
+                          l, active,
+                          [&](OpBuilder &at, Location loc) {
+                            OpBuilder::InsertionGuard guard(b);
+                            e.enter(at, parent);
+                            b.create<scf::YieldOp>(loc, value());
+                          },
+                          [&](OpBuilder &at, Location loc) {
+                            at.create<scf::YieldOp>(loc, slot);
+                          })
+                         .getResult(0);
+            }
+          }
           continue;
         }
         if (auto cond = dyn_cast<scf::IfOp>(op);
@@ -1365,29 +1438,43 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           continue;
         }
         if (n.starts_with("kir.atomic.")) {
-          auto base=op.getOperand(0);
+          auto base = op.getOperand(0);
           if (!getElementTypeOrSelf(base).isSignlessInteger(32))
             return op.emitError("owner atomic requires an i32 view");
           Coords operands{base};
-          for (auto key:e.keys(op.getOperand(1))) {
-            if(rank(key))return op.emitError("tensor atomic coordinates require a member domain");
-            operands.push_back(e.keyIndex(key,{}));
+          for (auto key : e.keys(op.getOperand(1))) {
+            if (rank(key))
+              return op.emitError(
+                  "tensor atomic coordinates require a member domain");
+            operands.push_back(e.keyIndex(key, {}));
           }
-          for (Value data:op.getOperands().drop_front(2))operands.push_back(e.get(data,{}));
-          auto kind=n.drop_front(StringRef("kir.atomic.").size());
-          if(kind=="rmw")kind=op.getAttrOfType<StringAttr>("mode").getValue();
-          OperationState state(l,dialect+".owner_atomic");
-          state.addOperands(operands);state.addTypes(b.getI32Type());
-          state.addAttribute("kind",b.getStringAttr(kind));state.addAttribute("ordering",op.getAttr("ordering"));
-          Value old=b.create(state)->getResult(0);
-          if(kind=="compare_exchange") {
-            for(auto *user:op.getUsers()){
-              if(user->getName().getStringRef()!="kir.project")return op.emitError("CAS record must be projected");
-              auto key=user->getAttrOfType<StringAttr>("key");
-              if(!key || (key!="success" && key!="old_value"))return op.emitError("invalid CAS projection");
-              e.env[user->getResult(0)]={key=="success"?Value(b.create<arith::CmpIOp>(l,arith::CmpIPredicate::eq,old,operands[operands.size()-2])):old,{}};
+          for (Value data : op.getOperands().drop_front(2))
+            operands.push_back(e.get(data, {}));
+          auto kind = n.drop_front(StringRef("kir.atomic.").size());
+          if (kind == "rmw")
+            kind = op.getAttrOfType<StringAttr>("mode").getValue();
+          OperationState state(l, dialect + ".owner_atomic");
+          state.addOperands(operands);
+          state.addTypes(b.getI32Type());
+          state.addAttribute("kind", b.getStringAttr(kind));
+          state.addAttribute("ordering", op.getAttr("ordering"));
+          Value old = b.create(state)->getResult(0);
+          if (kind == "compare_exchange") {
+            for (auto *user : op.getUsers()) {
+              if (user->getName().getStringRef() != "kir.project")
+                return op.emitError("CAS record must be projected");
+              auto key = user->getAttrOfType<StringAttr>("key");
+              if (!key || (key != "success" && key != "old_value"))
+                return op.emitError("invalid CAS projection");
+              e.env[user->getResult(0)] = {
+                  key == "success" ? Value(b.create<arith::CmpIOp>(
+                                         l, arith::CmpIPredicate::eq, old,
+                                         operands[operands.size() - 2]))
+                                   : old,
+                  {}};
             }
-          }else if(op.getNumResults())e.env[op.getResult(0)]={old,{}};
+          } else if (op.getNumResults())
+            e.env[op.getResult(0)] = {old, {}};
           continue;
         }
         if (n == "kir.view_store") {

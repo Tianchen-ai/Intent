@@ -380,7 +380,6 @@ def atomic_count(
 def test_atomic_sequence(backend):
     import torch
 
-
     device = device_for(backend)
     c = torch.arange(7, device=device, dtype=torch.int32)
     inp = c.clone()
@@ -396,7 +395,6 @@ def test_atomic_sequence(backend):
 @pytest.mark.parametrize("backend", EXITS)
 def test_atomic_count(backend):
     import torch
-
 
     device = device_for(backend)
     ids = (torch.arange(17, dtype=torch.int32, device=device) ** 2) % 5
@@ -486,6 +484,29 @@ def test_native_e5m2_mma(backend):
     torch.testing.assert_close(
         dst, (a.float().flatten(1) @ b.float().flatten(0, 1)) * 2, rtol=0.003, atol=0.003
     )
+
+
+@I.kernel
+def sliced_buffer(x: I.In[I.f32, ("M", 8)], out: I.Out[I.f32, ("M", 8)]):
+    for row in I.parallel(x.dim(0)):
+        a = I.buffer((8,), I.f32, init=0)
+        a[:] = x[row, :]
+        before = a[:]
+        a[1:7:2] = before[0:6:2]
+        out[row, :] = a[:] + before
+
+
+@pytest.mark.parametrize("backend", EXITS)
+def test_buffer_snapshots(backend):
+    import torch
+
+    device = device_for(backend)
+    x = torch.arange(24, dtype=torch.float32, device=device).reshape(3, 8)
+    out = torch.empty_like(x)
+    ref = x.clone()
+    ref[:, 1:7:2] = x[:, 0:6:2]
+    native(sliced_buffer, backend, [x, out])
+    torch.testing.assert_close(out, ref + x)
 
 
 def philox_reference(seed, index):
