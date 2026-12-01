@@ -4,128 +4,190 @@ import intentdsl as I
 
 
 @I.kernel
-def count_routes(ids:I.In[I.i32,(4096,2)], counts:I.InOut[I.i32,(64,)]):
-    for r in I.parallel(ids.dim(0)):
-        I.atomic_add(counts,ids[r,:],I.cast(1,I.i32),order="relaxed",in_bounds=True)
+def count_routes(ids: I.In[I.i32, ("T", "K")], counts: I.InOut[I.i32, ("E",)]):
+    keys = ids[:, :]
+    I.scatter_reduce(counts, keys, I.i32(1), valid=True, combine=I.add, init=I.i32(0))
 
 
 @I.kernel
-def mark_route_blocks(offsets:I.In[I.i32,(65,)], blocks:I.InOut[I.i32,(128,)]):
-    for expert in I.parallel(offsets.dim(0)):
-        I.fill_ranges(blocks,offsets,expert,unit=128,disjoint_in_bounds=True)
+def mark_route_blocks(
+    offsets: I.In[I.i32, ("E1",)],
+    blocks: I.InOut[I.i32, ("Blocks",)],
+    block: I.Constexpr[I.index] = 128,
+):
+    for e in I.parallel(offsets.dim(0) - 1):
+        lo = I.cast(offsets[e], I.index) // block
+        hi = I.cast(offsets[e + 1], I.index) // block
+        I.require(hi <= blocks.dim(0))
+        blocks[lo:hi] = I.cast(e, I.i32)
 
 
 @I.kernel
-def aligned_offsets(counts:I.In[I.i32,(64,)], offsets:I.Out[I.i32,(65,)], total:I.Out[I.i32,(1,)]):
-    for e in I.parallel(counts.dim(0)):
-        n = counts[e]+I.cast(127,I.i32)
-        padded = (n >> I.cast(7,I.i32)) << I.cast(7,I.i32)
-        prefix = I.cumsum(padded,axis=0)
-        I.write_offsets(offsets,total,prefix)
+def aligned_offsets(
+    counts: I.In[I.i32, ("E",)],
+    offsets: I.Out[I.i32, ("E1",)],
+    total: I.Out[I.i32, (1,)],
+    block: I.Constexpr[I.index] = 128,
+):
+    unit = I.cast(block, I.i32)
+    ends = I.cumsum(I.ceildiv(counts[:], unit) * unit, axis=0)
+    offsets[0] = I.i32(0)
+    offsets[1:] = ends
+    total[0] = ends[counts.dim(0) - 1] if counts.dim(0) > 0 else I.i32(0)
 
 
 @I.kernel
-def place_routes(ids:I.In[I.i32,(4096,2)], offsets:I.In[I.i32,(65,)], cursors:I.InOut[I.i32,(64,)], routes:I.InOut[I.i32,(16320,)]):
-    for r in I.parallel(ids.dim(0)):
-        key=ids[r,:]
-        ticket=I.atomic_add(cursors,key,I.cast(1,I.i32),order="relaxed",in_bounds=True)
-        dst=I.gather(offsets,key,in_bounds=True)+ticket
-        I.scatter_unique(routes,dst,I.linear_index(ids,r),in_bounds=True)
+def place_routes(
+    ids: I.In[I.i32, ("T", "K")],
+    offsets: I.In[I.i32, ("E1",)],
+    cursors: I.InOut[I.i32, ("E",)],
+    routes: I.InOut[I.i32, ("Capacity",)],
+):
+    for row in I.parallel(ids.dim(0)):
+        key = ids[row, :]
+        ticket = I.atomic.rmw(cursors, key, I.i32(1), op="add")
+        dst = I.gather(offsets, key, True, I.i32(0)) + ticket
+        ids_flat = row * ids.dim(1) + I.indices(I.domain(0, ids.dim(1)))
+        I.scatter_unique(routes, dst, I.cast(ids_flat, I.i32), valid=True)
 
 
 @I.program
-def moe_alignment_into(ids, expert_blocks:I.InOut[I.i32,(128,)]):
-    counts=I.workspace(I.i32,(64,))
-    cursors=I.workspace(I.i32,(64,))
-    offsets=I.workspace(I.i32,(65,))
-    routes=I.output(I.i32,(16320,))
-    total=I.output(I.i32,(1,))
-    I.fill(counts,0)
-    I.fill(cursors,0)
-    I.fill(routes,8192)
-    count_routes(ids,counts)
-    aligned_offsets(counts,offsets,total)
-    place_routes(ids,offsets,cursors,routes)
-    mark_route_blocks(offsets,expert_blocks)
-    return routes,expert_blocks,total
+def moe_alignment_into(
+    ids,
+    expert_blocks: I.InOut[I.i32, ("Blocks",)],
+    experts: I.Constexpr[I.index] = 64,
+    block: I.Constexpr[I.index] = 128,
+):
+    I.require((experts > 0) & (block > 0))
+    counts = I.workspace(I.i32, (experts,))
+    cursors = I.workspace(I.i32, (experts,))
+    offsets = I.workspace(I.i32, (experts + 1,))
+    routes = I.output(I.i32, (ids.dim(0) * ids.dim(1) + experts * (block - 1),))
+    total = I.output(I.i32, (1,))
+    I.fill(counts, 0)
+    I.fill(cursors, 0)
+    I.fill(routes, ids.dim(0) * ids.dim(1))
+    count_routes(ids, counts)
+    aligned_offsets(counts, offsets, total, block)
+    place_routes(ids, offsets, cursors, routes)
+    mark_route_blocks(offsets, expert_blocks, block)
+    return routes, expert_blocks, total
 
 
 @I.kernel
-def nonzero(values:I.In[I.f32,("M","N")], indices:I.Out[I.i32,("M","N")], counts:I.Out[I.i32,("M",)]):
+def nonzero(
+    values: I.In[I.f32, ("M", "N")], indices: I.Out[I.i32, ("M", "N")], counts: I.Out[I.i32, ("M",)]
+):
     for r in I.parallel(values.dim(0)):
-        keep = values[r,:] != I.cast(0.0,I.f32)
-        rank = I.cumsum(I.cast(keep,I.i32),axis=0)
-        I.scatter_unique(indices[r,:], rank, I.column_index(values,r), valid=keep,fill=-1,count=counts[r])
+        keep = values[r, :] != I.f32(0)
+        ones = I.cast(keep, I.i32)
+        ranks = I.cumsum(ones, axis=0, inclusive=False)
+        cols = I.indices(I.domain(0, values.dim(1)))
+        indices[r, :] = I.i32(-1)
+        I.scatter_unique(indices, (r, ranks), I.cast(cols, I.i32), valid=keep)
+        counts[r] = I.sum(ones, axis=0)
 
 
 @I.kernel
-def count_partitions(samples:I.In[I.f32,("N",)], counts:I.Out[I.i32,("P",256)]):
-    for partition in I.parallel(counts.dim(0)):
-        counts[partition,:] = I.reduce_by_key(I.cast(I.chunk(samples,partition,8192),I.i32),1,
-                                               size=counts.dim(1),invalid="skip",combine=I.add,init=0)
+def count_partitions(
+    samples: I.In[I.f32, ("N",)],
+    counts: I.Out[I.i32, ("P", "B")],
+    span: I.Constexpr[I.index] = 8192,
+):
+    for p in I.parallel(counts.dim(0)):
+        keys = I.cast(I.cast(samples[p * span : (p + 1) * span], I.i32), I.index)
+        counts[p, :] = I.reduce_by_key(
+            keys,
+            I.i32(1),
+            size=counts.dim(1),
+            valid=(keys >= 0) & (keys < counts.dim(1)),
+            combine=I.add,
+            init=I.i32(0),
+        )
 
 
 @I.kernel
-def merge_counts(partials:I.In[I.i32,("P",256)], bins:I.Out[I.i32,(256,)]):
-    for column in I.parallel(bins.dim(0)):
-        bins[column] = I.sum_columns(partials)
+def merge_counts(partials: I.In[I.i32, ("P", "B")], bins: I.Out[I.i32, ("B",)]):
+    bins[:] = I.sum(partials[:, :], axis=0)
 
 
 @I.program
-def histogram(samples):
-    parts=I.workspace(I.i32,(I.ceildiv(samples.dim(0),8192),256))
-    bins=I.output(I.i32,(256,))
-    count_partitions(samples,parts)
-    merge_counts(parts,bins)
+def histogram(samples, bin_count: I.Constexpr[I.index] = 256, span: I.Constexpr[I.index] = 8192):
+    parts = I.workspace(I.i32, (I.ceildiv(samples.dim(0), span), bin_count))
+    bins = I.output(I.i32, (bin_count,))
+    count_partitions(samples, parts, span)
+    merge_counts(parts, bins)
     return bins
 
 
 @I.kernel
-def count_index_parts(samples:I.In[I.i64,("N",)], counts:I.Out[I.i32,("P","B")]):
-    for part in I.parallel(counts.dim(0)):
-        counts[part,:] = I.reduce_by_key(I.chunk(samples,part,8192),1,
-                                         size=counts.dim(1),invalid="skip",combine=I.add,init=0)
+def count_index_parts(
+    samples: I.In[I.i64, ("N",)],
+    counts: I.Out[I.i32, ("P", "B")],
+    span: I.Constexpr[I.index] = 8192,
+):
+    for p in I.parallel(counts.dim(0)):
+        keys = I.cast(samples[p * span : (p + 1) * span], I.index)
+        counts[p, :] = I.reduce_by_key(
+            keys,
+            I.i32(1),
+            size=counts.dim(1),
+            valid=(keys >= 0) & (keys < counts.dim(1)),
+            combine=I.add,
+            init=I.i32(0),
+        )
 
 
 @I.kernel
-def merge_counts_f32(parts:I.In[I.i32,("P","B")], output:I.Out[I.f32,("B",)]):
-    for k in I.parallel(output.dim(0)):
-        output[k] = I.cast(I.sum_columns(parts),I.f32)
+def merge_counts_f32(parts: I.In[I.i32, ("P", "B")], output: I.Out[I.f32, ("B",)]):
+    output[:] = I.cast(I.sum(parts[:, :], axis=0), I.f32)
 
 
 @I.program
-def histogram_from_indices(samples, bin_count):
-    parts=I.workspace(I.i32,(I.ceildiv(samples.dim(0),8192),bin_count))
-    result=I.output(I.f32,(bin_count,))
-    count_index_parts(samples,parts)
-    merge_counts_f32(parts,result)
+def histogram_from_indices(samples, bin_count, span: I.Constexpr[I.index] = 8192):
+    parts = I.workspace(I.i32, (I.ceildiv(samples.dim(0), span), bin_count))
+    result = I.output(I.f32, (bin_count,))
+    count_index_parts(samples, parts, span)
+    merge_counts_f32(parts, result)
     return result
 
 
 @I.kernel
-def cumsum(values: I.In[I.f32, ("M","N")], prefix: I.Out[I.f32, ("M","N")]):
+def cumsum(values: I.In[I.f32, ("M", "N")], prefix: I.Out[I.f32, ("M", "N")]):
     for row in I.parallel(values.dim(0)):
-        prefix[row,:] = I.cumsum(values[row,:], axis=0)
+        prefix[row, :] = I.cumsum(values[row, :], axis=0)
 
 
 @I.kernel
-def embedding(table:I.In[I.bf16,("V","D")], ids:I.In[I.i64,("T",)], output:I.Out[I.bf16,("T","D")]):
-    for token in I.parallel(output.dim(0)):
-        output[token,:] = I.gather_row(table,ids,token,in_bounds=True)
+def embedding(
+    table: I.In[I.bf16, ("V", "D")], ids: I.In[I.i64, ("T",)], output: I.Out[I.bf16, ("T", "D")]
+):
+    for t in I.parallel(ids.dim(0)):
+        output[t, :] = table[I.cast(ids[t], I.index), :]
 
 
 @I.kernel
-def csr_spmv(offsets:I.In[I.i32,(32769,)], indices:I.In[I.i32,("Z",)], data:I.In[I.f32,("Z",)],
-             x:I.In[I.f32,(32768,)], y:I.Out[I.f32,(32768,)]):
-    for row in I.parallel(y.dim(0)):
-        y[row] = I.segment_sum(I.segment(offsets,row),lambda p:data[p]*x[indices[p]])
+def _csr_spmv(
+    offsets: I.In[I.i32, ("R1",)],
+    indices: I.In[I.i32, ("Z",)],
+    data: I.In[I.f32, ("Z",)],
+    x: I.In[I.f32, ("C",)],
+    y: I.Out[I.f32, ("R",)],
+):
+    for r in I.parallel(y.dim(0)):
+        lo = I.cast(offsets[r], I.index)
+        hi = I.cast(offsets[r + 1], I.index)
+        y[r] = I.sum(data[lo:hi] * I.gather(x, indices[lo:hi], True, I.f32(0)), axis=0)
 
 
 @I.kernel
-def jagged_mean(values:I.In[I.f32,("T","D")], offsets:I.In[I.i32,(513,)], output:I.Out[I.f32,(512,"D")]):
-    for row in I.parallel(output.dim(0)):
-        total = I.segment_sum(I.segment(offsets,row),lambda p:values[p,:])
-        output[row,:] = total / I.segment_length(offsets,row)
+def _jagged_mean(
+    values: I.In[I.f32, ("T", "D")], offsets: I.In[I.i32, ("B1",)], output: I.Out[I.f32, ("B", "D")]
+):
+    for b in I.parallel(output.dim(0)):
+        lo = I.cast(offsets[b], I.index)
+        hi = I.cast(offsets[b + 1], I.index)
+        output[b, :] = I.sum(values[lo:hi, :], axis=0) / I.cast(hi - lo, I.f32)
 
 
 @I.kernel
@@ -135,18 +197,13 @@ def embedding_bag_rows(
     offsets: I.In[I.i32, ("O",)],
     out: I.Out[I.f32, ("B", "D")],
 ):
-    for bag in I.parallel(out.dim(0)):
-        lo_i32 = offsets[bag]
-        hi_i32 = offsets[bag + 1]
-        lo = I.cast(lo_i32, I.index)
-        hi = I.cast(hi_i32, I.index)
-        acc = I.zeros(out.dim(1), I.f32)
-        for p in I.fold(lo, hi):
-            idx = I.cast(indices[p], I.index)
-            acc = acc + table[idx, :]
-        count = I.cast(hi_i32 - lo_i32, I.f32)
-        inv = I.f32(1) / count if hi > lo else I.f32(0)
-        out[bag, :] = acc * inv
+    for b in I.parallel(out.dim(0)):
+        lo = I.cast(offsets[b], I.index)
+        hi = I.cast(offsets[b + 1], I.index)
+        ids = indices[lo:hi]
+        features = I.indices(I.domain(0, table.dim(1)))
+        rows = I.gather(table, (ids[:, None], features[None, :]), True, I.f32(0))
+        out[b, :] = I.sum(rows, axis=0) / I.cast(I.maximum(hi - lo, 1), I.f32)
 
 
 @I.program
@@ -171,10 +228,11 @@ def index_add_accumulate(
     src: I.In[I.f32, ("N", "D")],
     out: I.InOut[I.f32, ("M", "D")],
 ):
-    for d in I.parallel(out.dim(1)):
-        for n in I.fold(src.dim(0)):
-            idx = I.cast(indices[n], I.index)
-            out[idx, d] = out[idx, d] + src[n, d]
+    rows = indices[:]
+    cols = I.indices(I.domain(0, out.dim(1)))
+    I.scatter_reduce(
+        out, (rows[:, None], cols[None, :]), src[:, :], valid=True, combine=I.add, init=I.f32(0)
+    )
 
 
 @I.program
@@ -186,148 +244,91 @@ def index_add(base, indices, src):
 
 
 @I.kernel
-def topk_rows(
+def _topk_rows(
     logits: I.In[I.f32, ("M", "V")],
-    values: I.Out[I.f32, ("M", 8)],
-    indices: I.Out[I.i32, ("M", 8)],
+    values: I.Out[I.f32, ("M", "K")],
+    indices: I.Out[I.i32, ("M", "K")],
 ):
     for row in I.parallel(logits.dim(0)):
-        v0 = -I.inf
-        v1 = -I.inf
-        v2 = -I.inf
-        v3 = -I.inf
-        v4 = -I.inf
-        v5 = -I.inf
-        v6 = -I.inf
-        v7 = -I.inf
-        i0 = I.i32(-1)
-        i1 = I.i32(-1)
-        i2 = I.i32(-1)
-        i3 = I.i32(-1)
-        i4 = I.i32(-1)
-        i5 = I.i32(-1)
-        i6 = I.i32(-1)
-        i7 = I.i32(-1)
+        k = values.dim(1)
+        best = I.buffer((k,), I.f32, init=-I.inf)
+        order = I.buffer((k,), I.i32, init=-1)
         for col in I.ordered(logits.dim(1)):
-            x = logits[row, col]
+            val = logits[row, col]
             idx = I.cast(col, I.i32)
-            c0 = x > v0
-            nv0 = x if c0 else v0
-            ni0 = idx if c0 else i0
-            x = v0 if c0 else x
-            idx = i0 if c0 else idx
-            v0 = nv0
-            i0 = ni0
-            c1 = x > v1
-            nv1 = x if c1 else v1
-            ni1 = idx if c1 else i1
-            x = v1 if c1 else x
-            idx = i1 if c1 else idx
-            v1 = nv1
-            i1 = ni1
-            c2 = x > v2
-            nv2 = x if c2 else v2
-            ni2 = idx if c2 else i2
-            x = v2 if c2 else x
-            idx = i2 if c2 else idx
-            v2 = nv2
-            i2 = ni2
-            c3 = x > v3
-            nv3 = x if c3 else v3
-            ni3 = idx if c3 else i3
-            x = v3 if c3 else x
-            idx = i3 if c3 else idx
-            v3 = nv3
-            i3 = ni3
-            c4 = x > v4
-            nv4 = x if c4 else v4
-            ni4 = idx if c4 else i4
-            x = v4 if c4 else x
-            idx = i4 if c4 else idx
-            v4 = nv4
-            i4 = ni4
-            c5 = x > v5
-            nv5 = x if c5 else v5
-            ni5 = idx if c5 else i5
-            x = v5 if c5 else x
-            idx = i5 if c5 else idx
-            v5 = nv5
-            i5 = ni5
-            c6 = x > v6
-            nv6 = x if c6 else v6
-            ni6 = idx if c6 else i6
-            x = v6 if c6 else x
-            idx = i6 if c6 else idx
-            v6 = nv6
-            i6 = ni6
-            c7 = x > v7
-            v7 = x if c7 else v7
-            i7 = idx if c7 else i7
-        values[row, 0] = v0
-        values[row, 1] = v1
-        values[row, 2] = v2
-        values[row, 3] = v3
-        values[row, 4] = v4
-        values[row, 5] = v5
-        values[row, 6] = v6
-        values[row, 7] = v7
-        indices[row, 0] = i0
-        indices[row, 1] = i1
-        indices[row, 2] = i2
-        indices[row, 3] = i3
-        indices[row, 4] = i4
-        indices[row, 5] = i5
-        indices[row, 6] = i6
-        indices[row, 7] = i7
+            for j in I.ordered(k):
+                if val > best[j]:
+                    old_val = best[j]
+                    old_idx = order[j]
+                    best[j] = val
+                    order[j] = idx
+                    val = old_val
+                    idx = old_idx
+        values[row, :] = best[:]
+        indices[row, :] = order[:]
 
 
 @I.kernel
 def radix_pass_rows(
     keys: I.In[I.i32, ("B", "N")],
     values: I.In[I.i32, ("B", "N")],
-    hist: I.InOut[I.i32, ("B", 256)],
-    cursors: I.InOut[I.i32, ("B", 256)],
-    offsets: I.Out[I.i32, ("B", 257)],
+    hist: I.InOut[I.i32, ("B", "Bins")],
+    cursors: I.InOut[I.i32, ("B", "Bins")],
+    offsets: I.Out[I.i32, ("B", "Bins1")],
     out_keys: I.Out[I.i32, ("B", "N")],
     out_values: I.Out[I.i32, ("B", "N")],
     divisor: I.i32,
 ):
+    bins = hist.dim(1)
     for row in I.parallel(keys.dim(0)):
-        for b in I.ordered(hist.dim(1)):
-            hist[row, b] = I.i32(0)
+        digits = (keys[row, :] // divisor) % I.cast(bins, I.i32)
+        counts = I.histogram(digits, I.i32(1), size=bins)
+        starts = I.cumsum(counts, axis=0, inclusive=False)
+        hist[row, :] = counts
+        cursors[row, :] = starts
+        offsets[row, :bins] = starts
+        offsets[row, bins] = I.cast(keys.dim(1), I.i32)
+        # Ordered tickets preserve the original order within each radix bin.
         for i in I.ordered(keys.dim(1)):
-            digit = (keys[row, i] // divisor) % I.i32(256)
-            b = I.cast(digit, I.index)
-            hist[row, b] = hist[row, b] + I.i32(1)
-        prefix = I.i32(0)
-        for b in I.ordered(hist.dim(1)):
-            cnt = hist[row, b]
-            offsets[row, b] = prefix
-            cursors[row, b] = prefix
-            prefix = prefix + cnt
-        offsets[row, 256] = prefix
-        for i in I.ordered(keys.dim(1)):
-            k = keys[row, i]
-            v = values[row, i]
-            digit = (k // divisor) % I.i32(256)
-            b = I.cast(digit, I.index)
-            dst = cursors[row, b]
-            cursors[row, b] = dst + I.i32(1)
-            pos = I.cast(dst, I.index)
-            out_keys[row, pos] = k
-            out_values[row, pos] = v
+            b = I.cast(digits[i], I.index)
+            ticket = cursors[row, b]
+            cursors[row, b] = ticket + 1
+            pos = I.cast(ticket, I.index)
+            out_keys[row, pos] = keys[row, i]
+            out_values[row, pos] = values[row, i]
 
 
 @I.program
-def radix_pass(keys, values, divisor):
-    hist = I.workspace(I.i32, (keys.dim(0), 256))
-    cursors = I.workspace(I.i32, (keys.dim(0), 256))
-    offsets = I.output(I.i32, (keys.dim(0), 257))
+def radix_pass(keys, values, divisor, bins: I.Constexpr[I.index] = 256):
+    hist = I.workspace(I.i32, (keys.dim(0), bins))
+    cursors = I.workspace(I.i32, (keys.dim(0), bins))
+    offsets = I.output(I.i32, (keys.dim(0), bins + 1))
     out_keys = I.output(I.i32, (keys.dim(0), keys.dim(1)))
     out_values = I.output(I.i32, (keys.dim(0), keys.dim(1)))
     I.fill(hist, 0)
     I.fill(cursors, 0)
-    radix_pass_rows(
-        keys, values, hist, cursors, offsets, out_keys, out_values, divisor
-    )
+    radix_pass_rows(keys, values, hist, cursors, offsets, out_keys, out_values, divisor)
     return out_keys, out_values, offsets
+
+
+@I.program
+def topk_rows(logits, k: I.Constexpr[I.index] = 8):
+    I.require((k >= 0) & (k <= logits.dim(1)))
+    values = I.output(I.f32, (logits.dim(0), k))
+    indices = I.output(I.i32, (logits.dim(0), k))
+    _topk_rows(logits, values, indices)
+    return values, indices
+
+
+@I.program
+def csr_spmv(offsets, indices, data, x):
+    y = I.output(I.f32, (offsets.dim(0) - 1,))
+    _csr_spmv(offsets, indices, data, x, y)
+    return y
+
+
+@I.program
+def jagged_mean(values, offsets):
+    output = I.output(I.f32, (offsets.dim(0) - 1, values.dim(1)))
+    _jagged_mean(values, offsets, output)
+    return output
