@@ -35,7 +35,10 @@ def _compile_cnnl_bridge_object(base: Path, sdk: Path) -> Path:
     obj = base / f"cnnl_bridge-{digest}.o"
     if not always_compile() and obj.is_file():
         return obj
-    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++") or "c++"
+    override = os.environ.get("CXX")
+    cxx = shutil.which(override) if override else shutil.which("c++") or shutil.which("g++")
+    if cxx is None:
+        raise RuntimeError("The BANG C CNNL bridge requires a C++ compiler; install g++ or set CXX to its executable.")
     fd, tmp_name = tempfile.mkstemp(
         prefix=f"cnnl_bridge.pid_{os.getpid()}_", suffix=".o", dir=base
     )
@@ -74,7 +77,7 @@ class Native:
         base = cache_root() / "bangc"
         base.mkdir(parents=True, exist_ok=True)
         sdk = Path(os.environ.get("NEUWARE_HOME", "/usr/local/neuware"))
-        cncc_bin = str(sdk / "bin" / "cncc")
+        cncc_bin = os.environ.get("INTENT_BANGC_CNCC") or str(sdk / "bin" / "cncc")
         ingredients = {
             "schema": 1,
             "source": source,
@@ -100,6 +103,9 @@ class Native:
                 self.cache_hit = True
                 touch_cache_entry(path)
             else:
+                cncc_bin = shutil.which(cncc_bin)
+                if cncc_bin is None:
+                    raise RuntimeError("BANG C compilation needs cncc; set NEUWARE_HOME to the SDK root or INTENT_BANGC_CNCC to the executable.")
                 stage = Path(
                     tempfile.mkdtemp(dir=base, prefix=f"tmp.pid_{os.getpid()}_")
                 )

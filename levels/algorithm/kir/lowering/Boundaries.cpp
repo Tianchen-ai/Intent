@@ -406,11 +406,16 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
     auto *ctx = &getContext();
     for(auto fn:getOperation().getOps<func::FuncOp>()) {
       if (fn->hasAttr("kir.structured")) {
-        // The structured path carries only effective standard switches. The
-        // legacy semantic-reference records below belong to split-entry KIR.
         auto configured =
             policy.explicitFastMath || target->numerical.explicitFastMath;
-        if (!fn->hasAttr("kir.fp_contract")) {
+        bool strict = fn->hasAttr("kir.strict_numerics") ||
+                      (configured &&
+                       policy.defaultFlags == arith::FastMathFlags::none);
+        if (strict)
+          fn->setAttr("kir.strict_numerics", UnitAttr::get(ctx));
+        if (strict) {
+          fn->setAttr("kir.fp_contract", StringAttr::get(ctx, "off"));
+        } else if (!fn->hasAttr("kir.fp_contract")) {
           bool fuse =
               !configured || bitEnumContainsAll(policy.defaultFlags,
                                                 arith::FastMathFlags::contract);
@@ -421,25 +426,42 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
             (policy.explicitDenormal || target->numerical.explicitDenormal))
           fn->setAttr("denormal-fp-math",
                       StringAttr::get(ctx, policy.denormalFpMath));
-        if (!fn->hasAttr("kir.normalization") && !policy.normalization.empty())
+        if (strict) {
+          fn->setAttr("kir.normalization", StringAttr::get(ctx, "source"));
+        } else if (!fn->hasAttr("kir.normalization")) {
           fn->setAttr("kir.normalization",
-                      StringAttr::get(ctx, policy.normalization));
+                      StringAttr::get(ctx, policy.normalization.empty()
+                                               ? "online-eligible"
+                                               : policy.normalization));
+        }
         if (!fn->hasAttr("kir.matmul_precision") &&
             !policy.matmulPrecision.empty())
           fn->setAttr("kir.matmul_precision",
                       StringAttr::get(ctx, policy.matmulPrecision));
+        bool preserve =
+            fn->hasAttr("denormal-fp-math") && !allowsSubnormalFlush(fn);
+        for (StringRef attr : {"kir.f16_dot", "kir.bf16_dot", "kir.fp8_dot"})
+          if (!fn->hasAttr(attr))
+            fn->setAttr(attr, StringAttr::get(ctx, strict     ? "fp32-product"
+                                                   : preserve ? "source"
+                                                              : "native"));
         bool author = fn->hasAttr("kir.author_fastmath");
         if (configured || author) {
+          ctx->getOrLoadDialect<arith::ArithDialect>();
           auto flags =
               author ? (fn->getAttrOfType<StringAttr>("kir.fp_contract") == "on"
                             ? arith::FastMathFlags::fast
                             : arith::FastMathFlags::none)
                      : policy.defaultFlags;
           fn.walk([&](Operation *op) {
+            auto code = op->getAttrOfType<StringAttr>("opcode");
             if (op->getName().getStringRef() == "kir.map" &&
-                !op->hasAttr("fastmath") &&
+                !op->hasAttr("fastmath") && code && code != "select" &&
+                code != "mask" && code != "cast" && code != "bitcast" &&
                 isa<FloatType>(
-                    getElementTypeOrSelf(op->getOperand(0).getType())))
+                    getElementTypeOrSelf(op->getOperand(0).getType())) &&
+                isa<FloatType>(
+                    getElementTypeOrSelf(op->getResult(0).getType())))
               op->setAttr("fastmath",
                           arith::FastMathFlagsAttr::get(ctx, flags));
           });
@@ -499,7 +521,6 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
           return signalPassFailure();
         }
       }
-
       auto owner=cast<BlockArgument>(fn.front().front().getOperand(0)).getArgNumber();
       fn->setAttr("kir.domain_arg", IntegerAttr::get(IntegerType::get(ctx,64),owner));
       if(intentdsl::kir::matrixDomain(fn)){

@@ -22,17 +22,12 @@ import intentdsl as I
 # 1. 作者编写的算法内核（类型、并行域与归约语义均在签名与主体中可见）
 # ---------------------------------------------------------------------------
 @I.kernel
-def rms_norm(
-    x: I.In[I.f32, ("M", "N")],
-    gain: I.In[I.f32, ("N",)],
-    out: I.Out[I.f32, ("M", "N")],
-    inv_n: I.f32,
-    eps: I.f32,
-):
+def rms_norm(x: I.In[I.f32, ("M","N")], gain: I.In[I.f32, ("N",)],
+             out: I.Out[I.f32, ("M","N")], inv_n: I.f32, eps: I.f32):
     for row in I.parallel(x.dim(0)):
-        v = x[row, :]
-        sq_sum = I.sum(v * v, axis=0, acc=I.f32)
-        out[row, :] = (v * I.rsqrt(sq_sum * inv_n + eps)) * gain[:]
+        values = x[row,:]
+        inv_rms = I.rsqrt(I.sum(values*values,axis=-1)*inv_n + eps)
+        out[row,:] = values*inv_rms*gain[:]
 
 
 # PyTorch 对照实现

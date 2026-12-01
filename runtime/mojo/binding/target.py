@@ -1,5 +1,5 @@
 from runtime.cpu.launch.completion import submit
-from runtime.cpu.binding.profile import calibration, private_cache_bytes
+from runtime.cpu.binding.profile import cpu_records, machine_profile
 from runtime.kir.binding.provenance import command_info
 import ctypes as ct
 import os
@@ -60,39 +60,32 @@ def _discover_onednn():
 def discover(scope):
     binary = shutil.which(os.environ.get("INTENT_MOJO", "mojo"))
     if binary is None:
-        raise FileNotFoundError("set INTENT_MOJO to the local Mojo compiler")
+        raise RuntimeError("Mojo backend requires the Mojo compiler; install Mojo and put mojo on PATH or set INTENT_MOJO to its executable.")
     report = subprocess.check_output(
         [binary, "build", "--print-effective-target"], text=True
     )
-    fields = dict(
-        line.strip().split(None, 1)
-        for line in report.splitlines()
-        if line.strip().startswith("--target-")
-    )
+    fields = {}
+    for line in report.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].startswith("--target-"):
+            fields[parts[0]] = parts[1]
+    if not {"--target-features", "--target-triple", "--target-cpu"} <= fields.keys():
+        raise RuntimeError("Mojo did not report its CPU target; check mojo build --print-effective-target or set INTENT_MOJO to a compatible compiler.")
     isa = set(fields["--target-features"].split(","))
     bits = 512 if "+avx512f" in isa else 256 if "+avx2" in isa else 0
     if not bits or not fields["--target-triple"].startswith("x86_64"):
         raise ValueError("unsupported Mojo CPU target")
-    cpu_flags = {}
-    for record in open("/proc/cpuinfo").read().split("\n\n"):
-        info = dict(
-            (k.strip(), v.strip())
-            for k, v in (
-                line.split(":", 1) for line in record.splitlines() if ":" in line
-            )
-        )
-        if "processor" in info:
-            cpu_flags[int(info["processor"])] = set(info.get("flags", "").split())
-    if not all(("avx512f" if bits == 512 else "avx2") in cpu_flags[c] for c in scope):
+    cpu_flags = {c:set(info.get("flags", "").split()) for c,info in cpu_records(scope).items()}
+    if not all(("avx512f" if bits == 512 else "avx2") in cpu_flags.get(c, ()) for c in scope):
         raise ValueError("effective Mojo ISA exceeds CPU set")
     cc = shutil.which("gcc")
     if not cc:
-        raise FileNotFoundError("Mojo row host requires a C compiler with GNU OpenMP")
+        raise RuntimeError("Mojo backend requires gcc with GNU OpenMP; install gcc and libgomp.")
     gomp = subprocess.check_output(
         [cc, "-print-file-name=libgomp.so"], text=True
     ).strip()
     if not os.path.isabs(gomp) or not os.path.isfile(gomp):
-        raise FileNotFoundError("GNU OpenMP runtime for Mojo host")
+        raise RuntimeError("Mojo backend requires libgomp.so; install the GNU OpenMP runtime for gcc.")
 
     def has_all(*flags):
         return all(all(f in cpu_flags[c] for f in flags) for c in scope)
@@ -133,9 +126,6 @@ def discover(scope):
 
 
 class Target:
-    from runtime.cpu.binding.shared_tiles import finish_team, realize
-    realize_sharing = staticmethod(realize)
-    finish_team = staticmethod(finish_team)
     submit = staticmethod(submit)
 
     def profile(self, device, buffers):
@@ -153,11 +143,7 @@ class Target:
         scope, self.workers = key
         self.info, bits, feats = discover(scope)
         return dict(
-            vector_bits=bits,
-            workers=self.workers,
-            calibration=calibration(scope, self.workers, bits),
-            l1_cache_bytes=private_cache_bytes(scope, 1),
-            l2_cache_bytes=private_cache_bytes(scope),
+            **machine_profile(scope, self.workers, bits, "x86_64"),
             **feats,
         )
 

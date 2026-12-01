@@ -1,6 +1,7 @@
 """Static host call capture. Only scalar arguments and tensor dimensions can drive sizes."""
 
 import ast
+import copy
 import inspect
 import operator
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from textwrap import dedent
 
 from . import Definition
 from .signature import signature, spelling
+from .unified.types import DTYPES
 
 
 @dataclass(frozen=True)
@@ -17,6 +19,26 @@ class Program:
     steps: tuple
     returns: tuple
     multiple: bool
+    saved: tuple = ()
+
+
+    def walk(self, values, allocate):
+        """Resolve host declarations and yield each fill/call with its actual views."""
+        for step in self.steps:
+            if step[0] == "require":
+                if not step[1](values):
+                    raise ValueError("program precondition failed")
+            elif step[0] == "allocate":
+                _, name, dtype, extents = step
+                shape = tuple(get(values) for get in extents)
+                if any(type(n) is not int or n < 0 for n in shape):
+                    raise ValueError(f"{name}: invalid workspace or output extent {shape}")
+                values[name] = allocate(shape, dtype)
+            elif step[0] == "fill":
+                yield "fill", step[1], (values[step[1]],step[2](values))
+            else:
+                actual = tuple(values[arg] if isinstance(arg,str) else arg(values) for arg in step[2])
+                yield "call",step[1],actual
 
     def jit(self, backend=None, **kwargs):
         from . import _cached_jit
@@ -51,18 +73,23 @@ class Program:
 
 
 _arithmetic = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
-               ast.FloorDiv: operator.floordiv}
+               ast.FloorDiv: operator.floordiv, ast.BitAnd: operator.and_, ast.BitOr: operator.or_}
 
 
 def _is_host_scalar(value):
     tv = type(value)
-    if tv in (int, float):
+    if tv in (int, float, bool):
         return True
     return tv.__module__.startswith("torch") and tv.__name__ in ("SymInt", "SymFloat")
 
 
 def _scalar(expr, known, owner):
-    if isinstance(expr, ast.Constant) and type(expr.value) in (int, float):
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1:
+        compare = {ast.Lt:operator.lt, ast.LtE:operator.le, ast.Gt:operator.gt,
+                   ast.GtE:operator.ge, ast.Eq:operator.eq, ast.NotEq:operator.ne}[type(expr.ops[0])]
+        left, right = (_scalar(n,known,owner) for n in (expr.left,expr.comparators[0]))
+        return lambda values: compare(left(values),right(values))
+    if isinstance(expr, ast.Constant) and type(expr.value) in (int, float, bool):
         return lambda values: expr.value
     if isinstance(expr, ast.Name) and expr.id in known:
         def scalar(values):
@@ -89,6 +116,44 @@ def _scalar(expr, known, owner):
     raise ValueError(f"unsupported host scalar expression: {ast.unparse(expr)}")
 
 
+@dataclass(frozen=True)
+class ViewSlice:
+    base: str
+    coordinates: tuple
+    def __call__(self, values):
+        return values[self.base][tuple(get(values) for get in self.coordinates)]
+
+
+def _view_slice(node,known,owner):
+    def coordinate(n):
+        if isinstance(n,ast.Slice):
+            parts = tuple(_scalar(x,known,owner) if x else lambda _:None
+                          for x in (n.lower,n.upper,n.step))
+            return lambda env:slice(*(f(env) for f in parts))
+        return _scalar(n,known,owner)
+    items = node.slice.elts if isinstance(node.slice,ast.Tuple) else (node.slice,)
+    return ViewSlice(node.value.id,tuple(coordinate(n) for n in items))
+
+
+def _unroll(stmts, owner, constants):
+    class Substitute(ast.NodeTransformer):
+        def visit_Name(self, node):
+            if isinstance(node.ctx,ast.Load) and node.id in constants:
+                return ast.copy_location(ast.Constant(constants[node.id]),node)
+            return node
+    for stmt in stmts:
+        stmt = Substitute().visit(copy.deepcopy(stmt))
+        if not isinstance(stmt, ast.For):
+            yield stmt
+            continue
+        loop = stmt.iter
+        if (not isinstance(stmt.target,ast.Name) or stmt.orelse or not isinstance(loop,ast.Call)
+                or ast.unparse(loop.func) not in ("range", owner+".static_range") or loop.keywords):
+            raise ValueError("expected a finite static range")
+        for i in range(*(ast.literal_eval(n) for n in loop.args)):
+            yield from _unroll(stmt.body,owner,{**constants,stmt.target.id:i})
+
+
 def capture_program(fn):
     tree, = ast.parse(dedent(inspect.getsource(fn))).body
     decorator, = tree.decorator_list
@@ -110,17 +175,28 @@ def capture_program(fn):
             raise ValueError("expected a declared program view")
         return expr.id
 
-    for stmt in tree.body[:-1]:
+    aliases = {}
+    constants = {k:v for k,v in symbols.items() if type(v) is int and k not in known}
+    def resolve(expr):
+        return aliases.get(expr.id,expr) if isinstance(expr,ast.Name) else expr
+
+    for stmt in _unroll(tree.body[:-1],owner,constants):
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
             dst = stmt.targets[0]
             call = stmt.value
+            if isinstance(call,ast.Subscript) and isinstance(dst,ast.Name) and dst.id not in known:
+                view(call.value)
+                aliases[dst.id] = call
+                known.add(dst.id)
+                continue
             if (not isinstance(dst, ast.Name) or dst.id in known
                     or not isinstance(call, ast.Call) or call.keywords or len(call.args) != 2):
                 raise ValueError("expected a fresh workspace or output declaration")
             kind = spelling(call.func, owner)
-            dtype = spelling(call.args[0], owner)
+            dtype_node = call.args[0]
+            dtype = symbols.get(dtype_node.id) if isinstance(dtype_node,ast.Name) else spelling(dtype_node, owner)
             shape = call.args[1]
-            if (kind not in ("workspace", "output") or dtype not in ("f16","bf16","f32","i32")
+            if (kind not in ("workspace", "output", "saved") or dtype not in DTYPES
                     or not isinstance(shape, ast.Tuple) or not shape.elts):
                 raise ValueError("invalid program allocation")
             extents = tuple(_scalar(x, known, owner) for x in shape.elts)
@@ -133,6 +209,10 @@ def capture_program(fn):
         call = stmt.value
         if call.keywords:
             raise ValueError("use declaration order for program calls")
+        if isinstance(call.func,ast.Attribute) and spelling(call.func,owner)=="require":
+            condition, = call.args
+            steps.append(("require",_scalar(condition,known,owner)))
+            continue
         if isinstance(call.func, ast.Attribute) and spelling(call.func, owner) == "fill":
             if len(call.args) != 2:
                 raise ValueError("fill requires a view and a scalar")
@@ -145,7 +225,7 @@ def capture_program(fn):
         callee = symbols.get(call.func.id) if isinstance(call.func, ast.Name) else None
         if not isinstance(callee, Definition):
             raise ValueError("program call requires a statically named author kernel")
-        formals = signature(ast.parse(callee.source).body[0])
+        formals = signature(ast.parse(callee.source).body[0], dict(callee.symbols))
         if len(formals) != len(call.args):
             raise ValueError(f"{callee.name}: kernel call arity mismatch")
         operands, writes = [], []
@@ -154,14 +234,17 @@ def capture_program(fn):
             if direction == "Scalar":
                 operands.append(_scalar(arg, known, owner))
                 continue
-            slot = view(arg)
-            if direction != "Out" and slot not in ready:
+            arg = resolve(arg)
+            sliced = isinstance(arg,ast.Subscript)
+            slot = view(arg.value if sliced else arg)
+            storage = ast.unparse(arg) if sliced else slot
+            if direction != "Out" and slot not in ready and storage not in ready:
                 raise ValueError(f"{callee.name}: read before initialization of {slot}")
             if direction != "In":
                 if directions.get(slot) == "In":
                     raise ValueError(f"{callee.name}: cannot write read-only input {slot}")
-                writes.append(slot)
-            operands.append(slot)
+                writes.append(storage)
+            operands.append(_view_slice(arg,known,owner) if sliced else slot)
         steps.append(("call", callee, tuple(operands)))
         ready.update(writes)
 
@@ -169,10 +252,20 @@ def capture_program(fn):
     if not isinstance(last, ast.Return):
         raise ValueError("a program must end by returning its output views")
     multiple = isinstance(last.value, ast.Tuple)
-    returns = tuple(view(e) for e in (last.value.elts if multiple else (last.value,)))
+    def returned(e):
+        if isinstance(e,ast.Call) and spelling(e.func,owner)=="saved" and not e.keywords:
+            arg, = e.args
+            name = view(arg)
+            if allocated.get(name) != "workspace":
+                raise ValueError("saved expects a workspace")
+            allocated[name] = "saved"
+            return name
+        return view(e)
+    returns = tuple(returned(e) for e in (last.value.elts if multiple else (last.value,)))
     if not returns or any(r not in ready or allocated.get(r) == "workspace" for r in returns):
         raise ValueError("return requires initialized outputs or caller views")
-    return Program(fn.__name__, sig, tuple(steps), returns, multiple)
+    return Program(fn.__name__, sig, tuple(steps), returns, multiple,
+                   tuple(r for r in returns if allocated.get(r)=="saved"))
 
 
 class ProgramKernel:
@@ -184,14 +277,9 @@ class ProgramKernel:
         self.sequence = compiler.runtime("kir", "binding.sequence")
         target = compiler.runtime(backend, "binding.target").Target
         self.submit = target.submit
-        self.compose = getattr(target, "compose", None)
-        self.realize = getattr(target, "realize_sharing", None)
-        self.finish = getattr(target, "finish_team", None)
         self.kernels = {s[1]: Kernel(compiler, s[1], backend, math_options=math_options)
                         for s in definition.steps if s[0] == "call"}
 
-        self.sharing = compiler.runtime("kir", "binding.siblings").MemberSharing(
-            definition.steps, definition.returns, self.kernels)
         self.backend = backend
         self._has_autograd = False
         self._fast_table = {}
@@ -229,7 +317,7 @@ class ProgramKernel:
         bound = self.definition.signature.bind(*args, **kwargs)
         bound.apply_defaults()
         values = dict(bound.arguments)
-        inputs = [v for v in values.values() if type(v) not in (int, float)]
+        inputs = [v for v in values.values() if not _is_host_scalar(v)]
         if not inputs:
             raise ValueError("program requires a view to identify the execution device")
         device = self.views.inspect(inputs[0]).device
@@ -237,19 +325,14 @@ class ProgramKernel:
             raise ValueError("program inputs span devices")
         allocator = self.views.adapter(inputs[0])
         steps = []
-        for step in self.definition.steps:
-            if step[0] == "allocate":
-                _, name, dtype, extents = step
-                shape = tuple(get(values) for get in extents)
-                if any(type(n) is not int or n < 0 for n in shape):
-                    raise ValueError(f"{name}: invalid workspace or output extent {shape}")
-                values[name] = allocator.allocate(shape, dtype, device)
-            elif step[0] == "fill":
-                steps.append((step[1], self.sequence.Fill(values[step[1]], step[2](values))))
+        for kind, name, actual in self.definition.walk(values,lambda shape,dtype: allocator.allocate(shape,dtype,device)):
+            if kind=="fill":
+                steps.append((name,self.sequence.Fill(*actual)))
             else:
-                kernel = self.kernels[step[1]]
-                inputs, outputs = self.sharing.bind_member(len(steps), values)
-                steps.append((step[1].name, BoundMember(kernel, inputs, outputs)))
+                kernel = self.kernels[name]
+                ins = tuple(actual[i] for i in kernel._non_out_indices)
+                outs = tuple(actual[i] for i in kernel._out_indices)
+                steps.append((name.name,BoundMember(kernel,ins,outs)))
         result = tuple(values[n] for n in self.definition.returns)
         return tuple(steps), result if self.definition.multiple else result[0]
 
@@ -259,22 +342,16 @@ class ProgramKernel:
         steps, result = self.bind(*args, **kwargs)
         device = self.views.inspect(result[0] if isinstance(result, tuple) else result).device
         calls = [member.prepare() if isinstance(member, BoundMember) else member for _, member in steps]
-        member_receipts = tuple(getattr(c, "receipt", None) for c in calls if hasattr(c, "receipt"))
         labels = [name for name, _ in steps]
-        decisions = []
-        if self.compose and len(calls) == 2 and all(isinstance(member, BoundMember) for _, member in steps):
-            # Only an internal allocation can disappear in a paired library call.
-            calls, labels = self.compose(calls, labels, self.sharing.sites, self.sharing.private)
-        if len(calls) == len(steps):
-            calls, labels, decisions = self.sharing.compose(
-                calls, labels, [m for _, m in steps], self.realize)
-            if self.finish:
-                calls = self.finish(calls)
         return self.sequence.PreparedSequence(
-            calls, labels, result, device, self.submit, Completion, member_receipts, decisions
+            calls, labels, result, device, self.submit, Completion
         )
 
     def run(self, *args, **kwargs):
+        if kwargs or len(args) != len(self._param_names):
+            bound = self.definition.signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            args, kwargs = bound.args, bound.kwargs
         if not kwargs:
             from .compiler import _disjoint_storages, _fast_arg_token
 
@@ -323,9 +400,7 @@ class ProgramKernel:
         return res
 
     def _build_fast_runner(self, sample_args, prepared):
-        if prepared.sharing and any(
-            d.get("implementation") == "private-contractions" for d in prepared.sharing
-        ):
+        if any(s[0] == "require" for s in self.definition.steps):
             return None
         steps_meta, _ = self.bind(*sample_args)
         if len(steps_meta) != len(prepared.steps):
@@ -357,7 +432,6 @@ class ProgramKernel:
 
         exec_plan = []
         call_iter = iter(prepared.steps)
-        site_idx = 0
         for step in self.definition.steps:
             if step[0] == "allocate":
                 _, name, dtype, extents = step
@@ -376,12 +450,10 @@ class ProgramKernel:
             elif step[0] == "fill":
                 _ = next(call_iter)
                 exec_plan.append(("fill", step[1], step[2]))
-                site_idx += 1
             else:
                 call_obj = next(call_iter)
-                operands = self.sharing.sites[site_idx][2]
+                operands = step[2]
                 exec_plan.append(("call", call_obj, operands))
-                site_idx += 1
 
         returns = self.definition.returns
         multiple = self.definition.multiple
@@ -468,6 +540,11 @@ class ProgramKernel:
 
     def __call__(self, *args, **kwargs):
         from .compiler import _TORCH_TENSOR
+
+        if kwargs or len(args) != len(self._param_names):
+            bound = self.definition.signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            args, kwargs = bound.args, bound.kwargs
 
         if (
             not kwargs

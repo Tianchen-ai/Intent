@@ -153,6 +153,11 @@ def _analyze_program(program_kernel):
     torch_views = program_kernel.views.torch_views
 
     param_types = {}
+    from . import In, InOut, Out
+    for name,param in defn.signature.parameters.items():
+        annotation = param.annotation
+        if isinstance(annotation,tuple) and annotation[0] in (In,InOut,Out):
+            param_types[name] = torch.Tensor
     mutates = []
     for step in defn.steps:
         if step[0] == "fill":
@@ -166,6 +171,7 @@ def _analyze_program(program_kernel):
             formals = program_kernel.kernels[callee].args
             for op, spec in zip(operands, formals):
                 if spec["direction"] != "Scalar":
+                    op = getattr(op,"base",op)
                     if isinstance(op, str) and op in param_set:
                         param_types[op] = torch.Tensor
                         if spec["direction"] in ("Out", "InOut") and op not in mutates:
@@ -206,7 +212,7 @@ def _analyze_program(program_kernel):
                         ):
                             inferred = (
                                 int
-                                if spec["dtype"] in ("i32", "i64", "u64")
+                                if spec["dtype"].startswith(("i","u")) or spec["dtype"]=="bool"
                                 else float
                             )
                             break
@@ -228,7 +234,9 @@ def _analyze_program(program_kernel):
                 elif v.device != device:
                     raise ValueError("program inputs span devices")
         for step in defn.steps:
-            if step[0] == "allocate":
+            if step[0] == "require":
+                _sym_check(step[1](env))
+            elif step[0] == "allocate":
                 _, name, dtype, extents = step
                 shape = tuple(get(env) for get in extents)
                 env[name] = torch.empty(
@@ -241,7 +249,7 @@ def _analyze_program(program_kernel):
                 for op, spec in zip(operands, ker.args):
                     if spec["direction"] == "Scalar":
                         continue
-                    val = env[op]
+                    val = env[op] if isinstance(op,str) else op(env)
                     if val.ndim != len(spec["dims"]):
                         raise ValueError(
                             f"{callee.name}.{spec['name']}: rank mismatch"
@@ -419,14 +427,13 @@ def _launch_triton_step_wrapped(kernel, values, device):
         else values
     )
 
-    ws_dtypes = {"f16": torch.float16, "bf16": torch.bfloat16, "f32": torch.float32}
     pre_stage = artifact.data.get("pre_stage")
     ws = None
     if pre_stage is not None:
         ws_spec = pre_stage["workspace"]
         ws = torch.empty(
             tuple(ws_spec["shape"]),
-            dtype=ws_dtypes[ws_spec["dtype"]],
+            dtype=kernel.torch_views.torch_dtype(ws_spec["dtype"]),
             device=device,
         )
         pre_args = (*(views[i] for i in pre_stage["arg_slots"]), ws)
@@ -475,6 +482,15 @@ def _launch_triton_step_wrapped(kernel, values, device):
     )
 
 
+def _triton_registration():
+    try:
+        from torch.library import triton_op, wrap_triton
+        from torch._library.triton import is_wrap_triton_enabled
+    except ImportError as exc:
+        raise RuntimeError("Registering Triton kernels requires torch.library.triton_op and wrap_triton; upgrade PyTorch with matching CUDA/Triton packages.") from exc
+    return triton_op, is_wrap_triton_enabled
+
+
 def build_kernel_torch_op(kernel):
     """Register a compiled Kernel with PyTorch according to its exit's native ecosystem."""
     import torch
@@ -485,7 +501,7 @@ def build_kernel_torch_op(kernel):
     mutates = []
     for a in non_outs:
         if a["direction"] == "Scalar":
-            ann = int if a["dtype"] in ("i32", "i64", "u64") else float
+            ann = bool if a["dtype"]=="bool" else int if a["dtype"].startswith(("i","u")) else float
         else:
             ann = torch.Tensor
             if a["direction"] == "InOut":
@@ -520,8 +536,7 @@ def build_kernel_torch_op(kernel):
         return register(op_name, schema_str, mlu_impl, fake_fn)
 
     if kernel.backend == "triton":
-        from torch._library.triton import is_wrap_triton_enabled
-        from torch.library import triton_op
+        triton_op, is_wrap_triton_enabled = _triton_registration()
 
         def triton_impl(*inputs):
             if not is_wrap_triton_enabled():
@@ -568,7 +583,7 @@ def build_program_torch_op(program_kernel):
     param_names = [name for name, _ in param_specs]
     param_set = set(param_names)
     ret_ann = _return_annotation_for_count(len(alloc_returns))
-    backend = next(iter(program_kernel.kernels.values())).backend if program_kernel.kernels else "triton"
+    backend = program_kernel.backend
     op_name = _next_op_name(f"{defn.name}_{backend}")
 
     def _extract_alloc_returns(full_res):
@@ -593,8 +608,7 @@ def build_program_torch_op(program_kernel):
         return register(op_name, schema_str, mlu_prog_impl, fake_fn), alloc_returns
 
     if backend == "triton":
-        from torch._library.triton import is_wrap_triton_enabled
-        from torch.library import triton_op
+        triton_op, is_wrap_triton_enabled = _triton_registration()
 
         torch_views = program_kernel.views.torch_views
 
@@ -606,7 +620,9 @@ def build_program_torch_op(program_kernel):
                 env[n].device for n, ty in param_specs if ty is torch.Tensor
             )
             for step in defn.steps:
-                if step[0] == "allocate":
+                if step[0] == "require":
+                    _sym_check(step[1](env))
+                elif step[0] == "allocate":
                     _, name, dtype, extents = step
                     shape = tuple(get(env) for get in extents)
                     env[name] = torch.empty(
@@ -657,7 +673,7 @@ def register_autograd_on_target(target, backward, *, setup_context=None):
     op_def = target.torch_op
     if not hasattr(op_def, "register_autograd"):
         raise RuntimeError(
-            "PyTorch custom_op register_autograd is not supported on this Torch version"
+            "Registering this gradient requires custom_op.register_autograd; upgrade PyTorch to a version supporting it."
         )
 
     # Shorthand: if backward is an IntentDSL Definition/Program/Kernel/ProgramKernel
@@ -677,7 +693,17 @@ def register_autograd_on_target(target, backward, *, setup_context=None):
 
         def auto_setup(ctx, inputs, output):
             is_tensor = [isinstance(v, torch.Tensor) for v in inputs]
-            ctx.save_for_backward(*(v for v, t in zip(inputs, is_tensor) if t))
+            saved_names = getattr(getattr(target,"definition",None),"saved",())
+            saved = []
+            ctx._intent_saved_positions = []
+            if saved_names:
+                outputs = output if isinstance(output,tuple) else (output,)
+                for name in saved_names:
+                    pos = target._alloc_returns.index(name)
+                    saved.append(outputs[pos])
+                    ctx._intent_saved_positions.append(pos)
+                ctx.mark_non_differentiable(*saved)
+            ctx.save_for_backward(*(v for v, t in zip(inputs, is_tensor) if t),*saved)
             ctx._intent_is_tensor = is_tensor
             ctx._intent_scalars = [v for v, t in zip(inputs, is_tensor) if not t]
 
@@ -687,7 +713,8 @@ def register_autograd_on_target(target, backward, *, setup_context=None):
             full_inputs = [
                 next(saved) if t else next(scalars) for t in ctx._intent_is_tensor
             ]
-            raw = bwd_op(*full_inputs, *grads)
+            output_grads = [grad for i,grad in enumerate(grads) if i not in ctx._intent_saved_positions]
+            raw = bwd_op(*full_inputs, *saved, *output_grads)
             grad_tensors = raw if isinstance(raw, tuple) else (raw,)
             gt_iter = iter(grad_tensors)
             result = tuple(

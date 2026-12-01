@@ -1,4 +1,5 @@
 /.work/
+/build/
 rc-targets.json
 __pycache__/
 /site/

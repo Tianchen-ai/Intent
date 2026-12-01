@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from inspect import getsource
 from textwrap import dedent
+from enum import Enum
 
 
 from .completion import Completion
@@ -38,6 +39,10 @@ class InOut(_Direction):
     pass
 
 
+class Constexpr(_Direction):
+    pass
+
+
 bf16 = "bf16"
 i8 = "i8"
 u8 = "u8"
@@ -47,6 +52,40 @@ i64 = "i64"
 u64 = "u64"
 f16 = "f16"
 f32 = "f32"
+
+from .unified.surface import NAMES as _AUTHOR_NAMES
+from .unified.frontend import Helper, captures
+
+
+def __getattr__(name):
+    if name in _AUTHOR_NAMES:
+        return _AUTHOR_NAMES[name]
+    raise AttributeError(name)
+
+
+def fn(function):
+    return Helper(function)
+
+
+def canonical_ir(definition, *args, dimensions=None, **constexpr):
+    """Return kernel IR bytes or the ordered tuple of kernel modules for a bound program.
+
+    A kernel accepts symbolic dimension bindings and constexpr keywords. A program
+    accepts its usual call arguments and specializes its members from view metadata.
+    Pass each module to Compiler.compile(through="kir@canonical").
+    """
+    import ast
+    from .unified.frontend import Lower
+    from .composition import Program
+    if isinstance(definition,Program):
+        if dimensions is not None:
+            raise TypeError("program dimensions come from the bound input views")
+        from .unified.program import member_ir
+        return member_ir(definition,args,constexpr)
+    if args:
+        raise TypeError("kernel specialization takes keyword dimensions and constexpr arguments")
+    node, = ast.parse(definition.source).body
+    return Lower(node, definition.symbols, constexpr, dict(definition.defaults), dimensions).compile()
 
 
 _DEFAULT_JITS = {}
@@ -69,6 +108,8 @@ def _cached_jit(definition, *, backend=None, **kwargs):
 class Definition:
     name: str
     source: bytes
+    symbols: tuple = ()
+    defaults: tuple = ()
 
     def jit(self, backend=None, **kwargs):
         return _cached_jit(self, backend=backend, **kwargs)
@@ -94,8 +135,8 @@ class Definition:
 _FPMATH_MODES = ("strict", "relaxed", "bf16", "fast")
 
 
-def kernel(fn=None, *, numerics="source", fast_math=False, denormal_fp_math="ieee"):
-    if numerics not in ("source", "relaxed_normalization"):
+def kernel(fn=None, *, numerics=None, fast_math=False, denormal_fp_math="ieee"):
+    if numerics not in (None, "source", "relaxed_normalization"):
         raise ValueError(f"unsupported kernel numerics: {numerics}")
     if type(fast_math) is not bool:
         raise ValueError("fast_math must be a boolean")
@@ -103,7 +144,11 @@ def kernel(fn=None, *, numerics="source", fast_math=False, denormal_fp_math="iee
         raise ValueError(f"unsupported denormal_fp_math: {denormal_fp_math}")
 
     def wrap(f):
-        return Definition(f.__name__, dedent(getsource(f)).encode())
+        import inspect
+        source = dedent(getsource(f)).encode()
+        defaults = tuple((k,p.default) for k,p in inspect.signature(f).parameters.items()
+                         if p.default is not inspect.Parameter.empty)
+        return Definition(f.__name__, source, captures(f,source), defaults)
 
     return wrap if fn is None else wrap(fn)
 

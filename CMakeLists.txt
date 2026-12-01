@@ -64,7 +64,7 @@ if(INTENTDSL_WHEEL_BUILD)
 else()
   install(DIRECTORY frontend/python/intentdsl
           DESTINATION "${CMAKE_INSTALL_LIBDIR}/python${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}/site-packages"
-          FILES_MATCHING PATTERN "*.py")
+          FILES_MATCHING PATTERN "*.py" PATTERN "*.def")
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/_build_id.py"
           DESTINATION "${CMAKE_INSTALL_LIBDIR}/python${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}/site-packages/intentdsl")
   install(FILES doc/manual.zh.md doc/manual.en.md doc/index.md doc/index.en.md

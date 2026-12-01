@@ -1,4 +1,5 @@
 import ast
+from .unified.types import DTYPES
 
 
 _DENORMAL_MODES = ("ieee", "preserve-sign", "positive-zero", "dynamic")
@@ -50,7 +51,7 @@ def _kernel_decorator(fn):
     raise ValueError("expected a qualified kernel decorator")
 
 
-def kernel_numeric_attributes(fn):
+def kernel_numeric_attributes(fn, *, structured=False):
     """Only write author overrides; target defaults are bound in canonical KIR."""
     for decorator in fn.decorator_list:
         if not isinstance(decorator, ast.Call) or getattr(decorator.func, "attr", None) != "kernel":
@@ -63,6 +64,8 @@ def kernel_numeric_attributes(fn):
         if "fast_math" in keys:
             attrs.append(f'kir.fp_contract="{"on" if fast else "off"}"')
             attrs.append("kir.author_fastmath")
+            if structured and not fast:
+                attrs.append("kir.strict_numerics")
         if "numerics" in keys:
             attrs.append(f'kir.normalization="{"online-eligible" if numerics == "relaxed_normalization" else "source"}"')
         return "".join(", " + attr for attr in attrs)
@@ -79,10 +82,6 @@ def expression_denormal(keywords, kernel_mode):
 
 def namespace(fn):
     return _kernel_decorator(fn)[0]
-
-
-def kernel_numerics(fn):
-    return _kernel_decorator(fn)[1][0]
 
 
 def kernel_math_policy(fn):
@@ -129,15 +128,19 @@ def spelling(node, owner):
     raise ValueError(f"expected an Intent DSL name, got {ast.unparse(node)}")
 
 
-def signature(fn):
+def signature(fn, symbols=None):
     owner = namespace(fn)
     args = []
     for param in fn.args.args:
         ann = param.annotation
-        if isinstance(ann, ast.Subscript):
+        constexpr = isinstance(ann, ast.Subscript) and spelling(ann.value, owner) == "Constexpr"
+        if constexpr:
+            dtype, dims, direction = ann.slice, [], "Scalar"
+        elif isinstance(ann, ast.Subscript):
             dtype, shape = ann.slice.elts
             direction = spelling(ann.value, owner)
-            dims = list(ast.literal_eval(shape))
+            dims = [symbols[x.id] if symbols and isinstance(x,ast.Name) and x.id in symbols
+                    else ast.literal_eval(x) for x in shape.elts]
             if (
                 direction not in ("In", "Out", "InOut")
                 or not dims
@@ -146,10 +149,21 @@ def signature(fn):
                 raise ValueError(f"unsupported view annotation: {ast.unparse(ann)}")
         else:
             dtype, dims, direction = ann, [], "Scalar"
-        dtype = spelling(dtype, owner)
-        if dtype not in ("f16", "bf16", "f32", "i32", "u64") and not (dtype in ("i64","i8","u8","f8e4m3fn") and dims):
+        dtype = (symbols or {}).get(dtype.id,dtype.id) if isinstance(dtype, ast.Name) else spelling(dtype, owner)
+        if constexpr and dtype in ("int","float"):
+            dtype = {"int":"index","float":"f32"}[dtype]
+        from enum import Enum
+        enum = dtype if isinstance(dtype,type) else None
+        if enum is not None:
+            dtype = enum.__name__
+        if constexpr and isinstance(enum,type) and issubclass(enum,Enum):
+            args.append(dict(name=param.arg,dtype=dtype,dims=[],direction="Scalar",constexpr=True))
+            continue
+        if dtype not in DTYPES:
             raise ValueError(f"unsupported element type: {dtype}")
         args.append(dict(name=param.arg, dtype=dtype, dims=dims, direction=direction))
+        if constexpr:
+            args[-1]["constexpr"] = True
     return args
 
 

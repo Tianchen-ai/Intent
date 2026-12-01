@@ -41,17 +41,6 @@ class WeftBinding(NativeBinding):
 
 
 class WeftHostVariants(HostVariants):
-    def with_host_team(self, compiler):
-        """Share the sequence's OpenMP team, retaining the native Weft task ABI."""
-        from copy import copy
-        artifact = Artifact(self.artifact.data, self.artifact.info, self.artifact.workers)
-        artifact.receipt = self.artifact.receipt
-        artifact.emitted = self.artifact.emitted
-        artifact.host_compiler = compiler
-        call = copy(self)
-        call.artifact = artifact
-        return call
-
     def bind_rows(self, fn, bound):
         last_error = self.artifact.last_error_fn()
         return [
@@ -68,7 +57,6 @@ class WeftHostVariants(HostVariants):
 
 
 class Artifact:
-    host_compiler = None
     status_type = ct.c_int32
     def __init__(self, data, info, workers):
         if data["version"] != 3 or not data["rows"]:
@@ -111,15 +99,13 @@ class Artifact:
 
                 toolchain = Toolchain.resolve({}, self.info).to_dict()
                 identity = [
-                    "typed-host-with-runtime-v2",
+                    "typed-host-with-runtime-v3",
                     asdict(self.info),
                     weft_core.__version__,
                     weft_compiler_identity(),
                     toolchain,
                     self.data,
                 ]
-                if self.host_compiler:
-                    identity.append(("host-team", self.host_compiler, os.stat(self.host_compiler).st_mtime_ns))
                 path, hit = build_directory("weft", identity, self.build)
                 self.compilations = [
                     dict(
@@ -127,6 +113,7 @@ class Artifact:
                         milliseconds=(perf_counter() - start) * 1000,
                         cache_hit=hit,
                         rows=self.data["rows"],
+                        build_dir=str(path),
                     )
                 ]
                 os.environ.setdefault("KMP_BLOCKTIME", "25")
@@ -139,7 +126,10 @@ class Artifact:
             return self.library.intent_entry
 
     def build(self, path):
-        from weft_core import compile_weftir
+        import weft_core
+        compile_weftir = getattr(weft_core, "compile_weftir", None)
+        if not callable(compile_weftir):
+            raise RuntimeError("Weft backend needs compile_weftir; upgrade the weft-core wheel to the version matching this IntentDSL installation.")
 
         source = path / "task.weftir"
         source.write_text(self.data["task"])
@@ -187,8 +177,14 @@ class Artifact:
                 raise ValueError(
                     f"task slot {i} disagrees with compiled declaration: {arg}"
                 )
-        if abi.get("used_extensions"):
+        used = set(abi.get("used_extensions") or ())
+        extension = getattr(self.info, "matrix_extension", "none")
+        allowed = {extension} if self.info.arch == "riscv64" and extension != "none" else set()
+        if used - allowed:
             raise ValueError("row task requires an unhandled worker permission")
+        intrinsic_c = getattr(native, "asm", {}).get("c")
+        if intrinsic_c:
+            (path / "intrinsic.c").write_text(intrinsic_c)
         native.export(path / "task")
         name = "task_" + native.hash + ".so"
         (path / "task/kernel.so").rename(path / "task" / name)
@@ -202,8 +198,8 @@ class Artifact:
         from weft_core.toolchain import Toolchain
 
         tool = Toolchain.resolve({}, self.info)
-        cc = self.host_compiler or tool.cc
-        flags = ("-x", "c", "-march=native") if self.host_compiler else (*tool.cflags, *tool.ldflags)
+        cc = tool.cc
+        flags = (*tool.cflags, *tool.ldflags)
         subprocess.run(
             [
                 cc,

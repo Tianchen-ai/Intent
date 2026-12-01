@@ -7,7 +7,6 @@ from pathlib import Path
 import shutil
 import torch
 from runtime.cutile.launch.call import Artifact
-from runtime.cutile.launch.histogram import compose_histogram, cub_toolkit
 
 
 @lru_cache(maxsize=4)
@@ -27,15 +26,11 @@ def _cutile_provenance(nvcc_hint):
         "cuda.tile": tile_info,
         "nvcc": command_info(nvcc_bin),
     }
-    cub = cub_toolkit()
-    if cub is not None:
-        out["cub"] = {"available": True, "version": "cuda_toolkit", "path": str(cub)}
     return out
 
 
 class Target:
     submit = staticmethod(submit)
-    compose = staticmethod(compose_histogram)
 
     def profile(self, device, buffers):
         if getattr(device, "type", None) != "cuda":
@@ -73,7 +68,6 @@ class Target:
             l2_cache_bytes=getattr(p, "L2_cache_size", 0),
             warp_size=p.warp_size,
             calibration={"NVIDIA H100 80GB HBM3":"sm90","NVIDIA GeForce RTX 5090 D":"sm120"}.get(torch.cuda.get_device_name(device),""), sm_count=torch.cuda.get_device_properties(device).multi_processor_count,
-            device_histogram=cub_toolkit() is not None,
             sm=10 * arch[0] + arch[1],
             index_bits=bits,
             allow_tma=tensor_map,

@@ -81,10 +81,11 @@ class Kernel:
         self.name = getattr(definition, "name", "kernel")
         self.source = definition.source
         self.root = None
-        self.args = signature(ast.parse(self.source).body[0])
+        self.args = signature(ast.parse(self.source).body[0], dict(getattr(definition,"symbols",())))
         self._non_out_indices = tuple(
             i for i, a in enumerate(self.args) if a["direction"] != "Out"
         )
+        self._input_defaults = dict(getattr(definition,"defaults",()))
         self._out_indices = tuple(
             i for i, a in enumerate(self.args) if a["direction"] == "Out"
         )
@@ -138,9 +139,19 @@ class Kernel:
             self, backward, setup_context=setup_context
         )
 
+    def _with_defaults(self, inputs):
+        if len(inputs) == len(self._non_out_indices):
+            return inputs
+        if len(inputs) > len(self._non_out_indices):
+            raise TypeError("input count differs from signature")
+        names = [self.args[i]["name"] for i in self._non_out_indices[len(inputs):]]
+        if any(n not in self._input_defaults for n in names):
+            raise TypeError("missing required kernel argument")
+        return (*inputs, *(self._input_defaults[n] for n in names))
+
     def compilation_target(self, *inputs, outputs=None):
         """Open the same configured compiler as prepare, for explicit development observation."""
-        values, _, device = self.binding.bind(inputs, outputs)
+        values, _, device = self.binding.bind(self._with_defaults(inputs), outputs)
         facts = self.domain.arguments(self.args, values)
         key = self.target.profile(device, values)
         return self._target_compiler(key, facts)
@@ -150,7 +161,7 @@ class Kernel:
         return self.compiler.derive({"exits": {self.backend: {"options": options}}})
 
     def prepare(self, *inputs, outputs=None, artifact_file=None):
-        values, result, device = self.binding.bind(inputs, outputs)
+        values, result, device = self.binding.bind(self._with_defaults(inputs), outputs)
         with self.lock:
             facts = self.domain.arguments(self.args, values)
             key = self.target.profile(device, values)
@@ -358,8 +369,7 @@ class Kernel:
 
     def warmup(self, *inputs, outputs=None):
         """Compile, select winning row, and warm device module caches without mutating caller data."""
-        if len(inputs) != len(self._non_out_indices):
-            raise TypeError("input count differs from signature")
+        inputs = self._with_defaults(inputs)
         safe_inputs = list(inputs)
         for pos, slot_idx in enumerate(self._non_out_indices):
             if self.args[slot_idx]["direction"] == "InOut":
@@ -387,8 +397,7 @@ class Kernel:
         return call
 
     def run(self, *inputs):
-        if len(inputs) != len(self._non_out_indices):
-            raise TypeError("input count differs from signature")
+        inputs = self._with_defaults(inputs)
         return self._dispatch(inputs)
 
     def _needs_torch_dispatcher(self, args):
@@ -408,6 +417,7 @@ class Kernel:
         return False
 
     def __call__(self, *args, outputs=None):
+        args = self._with_defaults(args)
         if (
             outputs is None
             and len(args) == len(self._non_out_indices)

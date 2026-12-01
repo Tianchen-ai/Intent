@@ -8,21 +8,17 @@ def accepts(value):
 def describe(a):
     import numpy as np
 
-    dtype = {
-        np.dtype("float16"): "f16",
-        np.dtype("float32"): "f32",
-        np.dtype("int32"): "i32",
-        np.dtype("int64"): "i64",
-        np.dtype("int8"): "i8",
-        np.dtype("uint8"): "u8",
-    }.get(a.dtype)
+    dtype = {"bool": "bool", "bfloat16":"bf16", "float8_e4m3fn":"f8e4m3fn",
+             "float8_e5m2":"f8e5m2"}.get(a.dtype.name)
+    if dtype is None and a.dtype.kind in ("i","u","f") and a.dtype.isnative:
+        dtype = a.dtype.kind + str(8*a.dtype.itemsize)
     if any(s % a.itemsize for s in a.strides):
         raise ValueError("nonintegral element stride")
     owner = a
     while getattr(owner, "base", None) is not None:
         owner = owner.base
     return (
-        {"bfloat16":"bf16","float8_e4m3fn":"f8e4m3fn"}.get(a.dtype.name,dtype),
+        dtype,
         a.shape,
         tuple(s // a.itemsize for s in a.strides),
         "cpu",
@@ -42,34 +38,41 @@ def overlaps(a, b):
     )
 
 
-def allocate(shape, dtype, device):
-    import numpy as np
-
+def numpy_dtype(dtype):
     if dtype in ("bf16", "f8e4m3fn", "f8e5m2"):
-        import ml_dtypes
+        try:
+            import ml_dtypes
+        except ModuleNotFoundError as exc:
+            if exc.name != "ml_dtypes":
+                raise
+            raise RuntimeError(f"Allocating NumPy {dtype} requires ml-dtypes; install it with python -m pip install ml-dtypes.") from exc
 
-        np_dt = {
+        return {
             "bf16": ml_dtypes.bfloat16,
             "f8e4m3fn": ml_dtypes.float8_e4m3fn,
             "f8e5m2": ml_dtypes.float8_e5m2,
         }[dtype]
-    else:
-        np_dt = {
-            "bool": "bool",
-            "i1": "bool",
-            "i8": "int8",
-            "u8": "uint8",
-            "i16": "int16",
-            "u16": "uint16",
-            "f16": "float16",
-            "i32": "int32",
-            "u32": "uint32",
-            "f32": "float32",
-            "i64": "int64",
-            "u64": "uint64",
-            "f64": "float64",
-        }[dtype]
-    return np.empty(shape, dtype=np_dt)
+    return {
+        "bool": "bool",
+        "i1": "bool",
+        "i8": "int8",
+        "u8": "uint8",
+        "i16": "int16",
+        "u16": "uint16",
+        "f16": "float16",
+        "i32": "int32",
+        "u32": "uint32",
+        "f32": "float32",
+        "i64": "int64",
+        "index": "int64",
+        "u64": "uint64",
+        "f64": "float64",
+    }[dtype]
+
+
+def allocate(shape, dtype, device):
+    import numpy as np
+    return np.empty(shape, dtype=numpy_dtype(dtype))
 
 
 def fill(value, scalar):
