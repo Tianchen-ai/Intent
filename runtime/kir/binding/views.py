@@ -113,7 +113,8 @@ class Signature:
 
         def check(arg, value):
             view = inspect(value)
-            if view.dtype != arg["dtype"] or len(view.shape) != len(arg["dims"]):
+            dtype = "i64" if arg["dtype"]=="index" else arg["dtype"]
+            if view.dtype != dtype or len(view.shape) != len(arg["dims"]):
                 raise ValueError(f"invalid view for {arg['name']}")
             for axis, n in zip(arg["dims"], view.shape):
                 if (isinstance(axis, int) and n != axis) or shapes.setdefault(
@@ -127,14 +128,15 @@ class Signature:
             if arg["direction"] == "Scalar":
                 if not isinstance(value, (int, float)):
                     raise TypeError("expected a host scalar")
-                if arg["dtype"] == "u64":
-                    if type(value) is not int or not 0 <= value < (1 << 64):
-                        raise ValueError("scalar outside u64")
-                elif arg["dtype"] == "i32":
-                    if not isinstance(value, int) or not -(1 << 31) <= value < (
-                        1 << 31
-                    ):
-                        raise ValueError("scalar outside i32")
+                dtype = arg["dtype"]
+                if dtype=="bool":
+                    if type(value) is not bool:
+                        raise ValueError("expected boolean scalar")
+                elif dtype.startswith(("i","u")):
+                    bits = 64 if dtype=="index" else int(dtype[1:])
+                    lo,hi = (0,1<<bits) if dtype.startswith("u") else (-(1<<(bits-1)),1<<(bits-1))
+                    if type(value) is not int or not lo<=value<hi:
+                        raise ValueError(f"scalar outside {dtype}")
                 else:
                     value = float(value)
             else:

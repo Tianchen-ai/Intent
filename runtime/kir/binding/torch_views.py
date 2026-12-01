@@ -37,6 +37,7 @@ def _dtype_tables():
         dt: name for name, dt in str_to_torch.items() if name != "i1"
     }
     _TORCH_DTYPES = torch_to_str
+    str_to_torch["index"] = torch.int64
     _STR_DTYPES = str_to_torch
     return _TORCH_DTYPES, _STR_DTYPES
 

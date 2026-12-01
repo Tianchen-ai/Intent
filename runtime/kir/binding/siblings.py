@@ -138,6 +138,9 @@ class MemberSharing:
     def __init__(self, steps, returns, kernels):
         self.private = {s[1] for s in steps if s[0] == "allocate" and s[1] not in returns}
         self.sites = [s for s in steps if s[0] in ("fill", "call")]
+        # A later sliced use still needs its producer's backing allocation.
+        self.private.difference_update(getattr(arg,"base",None) for s in self.sites
+                                       if s[0]=="call" for arg in s[2])
         self.arguments = {}
         self.edges = []
         writers = {}

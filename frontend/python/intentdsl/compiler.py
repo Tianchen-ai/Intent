@@ -81,7 +81,7 @@ class Kernel:
         self.name = getattr(definition, "name", "kernel")
         self.source = definition.source
         self.root = None
-        self.args = signature(ast.parse(self.source).body[0])
+        self.args = signature(ast.parse(self.source).body[0], dict(getattr(definition,"symbols",())))
         self._non_out_indices = tuple(
             i for i, a in enumerate(self.args) if a["direction"] != "Out"
         )
