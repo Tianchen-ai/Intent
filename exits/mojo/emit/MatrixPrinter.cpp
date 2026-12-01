@@ -359,27 +359,21 @@ TerminalPrinter mojoMatrixPrinter() {
                StringRef tok;
                switch (pred) {
                case arith::CmpFPredicate::OEQ:
-               case arith::CmpFPredicate::UEQ:
                  tok = "==";
                  break;
-               case arith::CmpFPredicate::ONE:
                case arith::CmpFPredicate::UNE:
                  tok = "!=";
                  break;
                case arith::CmpFPredicate::OLT:
-               case arith::CmpFPredicate::ULT:
                  tok = "<";
                  break;
                case arith::CmpFPredicate::OLE:
-               case arith::CmpFPredicate::ULE:
                  tok = "<=";
                  break;
                case arith::CmpFPredicate::OGT:
-               case arith::CmpFPredicate::UGT:
                  tok = ">";
                  break;
                case arith::CmpFPredicate::OGE:
-               case arith::CmpFPredicate::UGE:
                  tok = ">=";
                  break;
                default:

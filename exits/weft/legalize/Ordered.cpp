@@ -29,6 +29,18 @@ bool canNarrowWeftAddress(Operation &op);
 TerminalPrinter weftTerminalPrinter();
 
 namespace {
+StringRef floatPredicate(arith::CmpFPredicate p) {
+  using P=arith::CmpFPredicate;
+  switch(p) {
+  case P::OEQ:return "eq";
+  case P::UNE:return "ne";
+  case P::OLT:return "lt";
+  case P::OLE:return "le";
+  case P::OGT:return "gt";
+  case P::OGE:return "ge";
+  default:return {};
+  }
+}
 struct MemberStore {
   Value vector, scale;
 };
@@ -3318,7 +3330,7 @@ struct OrderedLowerer {
                 p == arith::CmpIPredicate::uge);
       }
       if (auto cf = dyn_cast<arith::CmpFOp>(bop))
-        return vecElemOk(cf.getLhs().getType());
+        return vecElemOk(cf.getLhs().getType()) && !floatPredicate(cf.getPredicate()).empty();
       if (auto selOp = dyn_cast<arith::SelectOp>(bop))
         return selOp.getCondition().getType().isInteger(1) &&
                vecElemOk(selOp.getTrueValue().getType());
@@ -3609,21 +3621,7 @@ struct OrderedLowerer {
         if (auto cf = dyn_cast<arith::CmpFOp>(bop)) {
           TaskTerm a = getTerm(cf.getLhs()), r = getTerm(cf.getRhs());
           bool vec = isVecTerm(a) || isVecTerm(r);
-          StringRef pred = "eq";
-          switch (cf.getPredicate()) {
-          case arith::CmpFPredicate::OEQ:
-          case arith::CmpFPredicate::UEQ: pred = "eq"; break;
-          case arith::CmpFPredicate::ONE:
-          case arith::CmpFPredicate::UNE: pred = "ne"; break;
-          case arith::CmpFPredicate::OLT:
-          case arith::CmpFPredicate::ULT: pred = "lt"; break;
-          case arith::CmpFPredicate::OLE:
-          case arith::CmpFPredicate::ULE: pred = "le"; break;
-          case arith::CmpFPredicate::OGT:
-          case arith::CmpFPredicate::UGT: pred = "gt"; break;
-          default: pred = "ge"; break;
-          }
-          return cmp(pred, a, r, vec ? StringRef(i1VecTy) : StringRef("i1"));
+          return cmp(floatPredicate(cf.getPredicate()), a, r, vec ? StringRef(i1VecTy) : StringRef("i1"));
         }
         TaskTerm a = getTerm(bop.getOperand(0)), r = getTerm(bop.getOperand(1));
         bool vec = isVecTerm(a) || isVecTerm(r);
@@ -4306,32 +4304,8 @@ struct OrderedLowerer {
             res = cmp(pred, a, r, "i1");
           }
         } else if (auto fcmp = dyn_cast<arith::CmpFOp>(op)) {
-          StringRef pred = "eq";
-          switch (fcmp.getPredicate()) {
-          case arith::CmpFPredicate::OEQ:
-          case arith::CmpFPredicate::UEQ:
-            pred = "eq";
-            break;
-          case arith::CmpFPredicate::ONE:
-          case arith::CmpFPredicate::UNE:
-            pred = "ne";
-            break;
-          case arith::CmpFPredicate::OLT:
-          case arith::CmpFPredicate::ULT:
-            pred = "lt";
-            break;
-          case arith::CmpFPredicate::OLE:
-          case arith::CmpFPredicate::ULE:
-            pred = "le";
-            break;
-          case arith::CmpFPredicate::OGT:
-          case arith::CmpFPredicate::UGT:
-            pred = "gt";
-            break;
-          default:
-            pred = "ge";
-            break;
-          }
+          StringRef pred=floatPredicate(fcmp.getPredicate());
+          if(pred.empty())return op.emitError("floating predicate requires arithmetic legalization");
           std::string cTy = isa<RankedTensorType>(op.getResult(0).getType())
                                 ? vectorType(op.getResult(0))
                                 : std::string("i1");
