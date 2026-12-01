@@ -351,6 +351,22 @@ def test_mixed_scale_values(backend, mixed):
 
 
 @pytest.mark.parametrize("backend", EXITS)
+def test_integer_scatter_add(backend):
+    import torch
+
+    device = device_for(backend)
+    keys = torch.tensor(
+        [[0, 4, -1, 2], [1, 0, 4, 1], [2, 2, 0, 3]], device=device, dtype=torch.int32
+    )
+    counts = torch.tensor([4, 10, -3, 6], device=device, dtype=torch.int32)
+    native(examples.count_routes, backend, [keys, counts])
+    torch.testing.assert_close(counts, counts.new_tensor([7, 12, 0, 7]))
+    node = "cpu" if backend in ("weft", "mojo") else "block"
+    ir = compile_package(examples.count_routes, [(3, 4), (4,)], backend, through=node + "@formed")
+    assert node + ".owner_atomic" in ir
+
+
+@pytest.mark.parametrize("backend", EXITS)
 def test_row_compaction(backend):
     import torch
 

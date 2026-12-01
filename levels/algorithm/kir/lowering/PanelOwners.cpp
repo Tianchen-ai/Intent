@@ -1703,6 +1703,110 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     eliminateCommonSubExpressions(rw, dom, fn);
     return success();
   }
+  // A full key tensor supplies the parallel iteration domain for an associative
+  // integer update. Read-only sources must remain independent of the writes.
+  FailureOr<bool> scatterAtomics(func::FuncOp fn, Operation &scatter,
+                                 ArrayRef<Operation *> originals) {
+    auto dst = cast<BlockArgument>(scatter.getOperand(0));
+    if (!facts || !getElementTypeOrSelf(dst).isSignlessInteger(32))
+      return false;
+    auto &combine = scatter.getRegion(0).front();
+    auto *binary = combine.back().getOperand(0).getDefiningOp();
+    if (!binary || binary->getName().getStringRef() != "kir.map" ||
+        combine.getOperations().size() != 2 || binary->getNumOperands() != 2 ||
+        !llvm::equal(binary->getOperands(), combine.getArguments()))
+      return false;
+    auto code = binary->getAttrOfType<StringAttr>("opcode").getValue();
+    auto kind = llvm::StringSwitch<StringRef>(code)
+                    .Case("add", "add")
+                    .Case("minimum", "min")
+                    .Case("maximum", "max")
+                    .Case("bit_and", "and")
+                    .Case("bit_or", "or")
+                    .Case("bit_xor", "xor")
+                    .Default("");
+    if (kind.empty())
+      return false;
+    auto alias = [&](Value view) -> std::optional<int64_t> {
+      auto arg = dyn_cast<BlockArgument>(view);
+      if (!arg || arg.getArgNumber() >= facts->arguments.size())
+        return {};
+      auto *obj = facts->arguments[arg.getArgNumber()].getAsObject();
+      return obj ? obj->getInteger("alias_group") : std::nullopt;
+    };
+    auto group = alias(dst);
+    if (!group || *group < 0)
+      return false;
+    for (auto *op : originals) {
+      if (op->getName().getStringRef() != "kir.view_load")
+        continue;
+      auto other = alias(op->getOperand(0));
+      if (!other || *other < 0 || *other == *group)
+        return false;
+    }
+    Element e(originals.front(), fn, &*facts);
+    auto &b = e.b;
+    auto loc = e.loc;
+    auto keys = e.keys(scatter.getOperand(1));
+    auto *source = keys.front().getDefiningOp();
+    if (!source || source->getName().getStringRef() != "kir.view_load" ||
+        !llvm::all_of(source->getAttrOfType<StringAttr>("layout").getValue(),
+                      [](char c) { return c == 'a'; }))
+      return false;
+    Value base = source->getOperand(0);
+    auto *shape = facts->shapeOf(base);
+    if (!shape || shape->empty())
+      return false;
+    if (keys.size() != 1)
+      return false;
+    physicalIndices(fn);
+    OperationState s(loc, dialect + ".owner_space");
+    Coords captures(shape->size(), base);
+    SmallVector<int64_t> axes;
+    for (size_t i = 0; i < shape->size(); ++i)
+      axes.push_back(i);
+    s.addOperands(captures);
+    s.addAttribute("axes", b.getDenseI64ArrayAttr(axes));
+    s.addRegion();
+    auto &body = b.create(s)->getRegion(0).emplaceBlock();
+    Coords coords;
+    for (size_t i = 0; i < shape->size(); ++i)
+      coords.push_back(body.addArgument(b.getIndexType(), loc));
+    b.setInsertionPointToStart(&body);
+    auto valid = scatter.getOperand(2);
+    auto mask = e.get(valid, e.broadcast(valid, coords));
+    b.create<scf::IfOp>(loc, mask, [&](OpBuilder &at, Location l) {
+      OpBuilder::InsertionGuard guard(b);
+      e.enter(at, &body);
+      auto key = e.keyIndex(keys.front(), coords);
+      Value inside = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::ult, key,
+                                             e.viewDim(dst, 0));
+      auto *outer = b.getInsertionBlock();
+      b.create<scf::IfOp>(l, inside, [&](OpBuilder &inner, Location l) {
+        OpBuilder::InsertionGuard guard(b);
+        e.enter(inner, outer);
+        auto src = scatter.getOperand(3);
+        OperationState rmw(l, dialect + ".owner_atomic");
+        rmw.addOperands({dst, key, e.get(src, e.broadcast(src, coords))});
+        rmw.addAttribute("ordering", b.getStringAttr("relaxed"));
+        rmw.addAttribute("kind", b.getStringAttr(kind));
+        rmw.addTypes(b.getI32Type());
+        b.create(rmw);
+        b.create<scf::YieldOp>(l);
+      });
+      b.create<scf::YieldOp>(l);
+    });
+    b.create(OperationState(loc, dialect + ".end"));
+    if (e.invalid)
+      return failure();
+    fn->setAttr("kir.domain_arg",
+                b.getI64IntegerAttr(cast<BlockArgument>(base).getArgNumber()));
+    fn->removeAttr("kir.structured");
+    for (auto *op : llvm::reverse(originals))
+      op->erase();
+    return true;
+  }
+
   // Each destination owner combines its matching updates in source order.
   // A destination without a contribution is never written.
   LogicalResult scatter(func::FuncOp fn, Operation *op) {
@@ -1724,6 +1828,11 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           i.getOperand(0) == dest)
         return i.emitError("scatter input aliases its publication");
       old.push_back(&i);
+    }
+    if (accumulate && inout) {
+      auto selected = scatterAtomics(fn,*op,old);
+      if (failed(selected)) return failure();
+      if (*selected) return success();
     }
     Element e(old.front(), fn, facts ? &*facts : nullptr);
     auto &b = e.b;
