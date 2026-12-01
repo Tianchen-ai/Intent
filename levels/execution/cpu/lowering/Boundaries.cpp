@@ -9,6 +9,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/Pack.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
 using namespace compilerinfra;
@@ -175,6 +176,139 @@ llvm::Error realizeLocalValues(Operation *op, Attribute value,
 namespace CI_UNIT_NAMESPACE {
 void rowTasks(Unit &);
 void lowerSparseRows(OpPassManager &, const intentdsl::CallFacts *);
+namespace {
+bool mapIs(Operation *op, StringRef name) {
+  return op && op->getName().getStringRef() == "kir.map" &&
+         op->getAttrOfType<StringAttr>("opcode") == name;
+}
+
+bool zeroLiteral(Value v) {
+  auto *op = v.getDefiningOp();
+  auto attr = op && op->getName().getStringRef() == "kir.constant"
+                  ? op->getAttrOfType<FloatAttr>("value")
+                  : FloatAttr{};
+  return attr && attr.getValue().isZero();
+}
+
+// Inspect tensor users while every observation of this weight is still
+// visible. Its FP32 consumers must be sums, and its BF16 consumers must be
+// contraction operands. Exporting the weight rules out the approximation.
+bool isReducedWeight(Value weight) {
+  if (weight.hasOneUse()) {
+    auto *mask = *weight.getUsers().begin();
+    if (mapIs(mask, "select") &&
+        ((mask->getOperand(1) == weight && zeroLiteral(mask->getOperand(2))) ||
+         (mask->getOperand(2) == weight && zeroLiteral(mask->getOperand(1)))))
+      weight = mask->getResult(0);
+  }
+  bool dot = false, sum = false;
+  for (OpOperand &use : weight.getUses()) {
+    auto *op = use.getOwner();
+    if (use.getOperandNumber() != 0)
+      return false;
+    if (op->getName().getStringRef() == "kir.reduce") {
+      auto &body = op->getRegion(0).front();
+      auto *combine = body.back().getOperand(0).getDefiningOp();
+      if (!zeroLiteral(op->getOperand(1)) || body.getOperations().size() != 2 ||
+          !mapIs(combine, "add") ||
+          !llvm::equal(combine->getOperands(), body.getArguments()))
+        return false;
+      sum = true;
+    } else if (mapIs(op, "cast") && !op->hasAttr("saturate") &&
+               getElementTypeOrSelf(op->getResult(0)).isBF16() &&
+               !op->use_empty() &&
+               llvm::all_of(op->getUsers(), [](Operation *u) {
+                 return u->getName().getStringRef() == "kir.tensor_contract";
+               })) {
+      dot = true;
+    } else {
+      return false;
+    }
+  }
+  return dot && sum;
+}
+
+struct SelectWeightExp : PassWrapper<SelectWeightExp, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SelectWeightExp)
+  NumericalOptions numerical;
+  explicit SelectWeightExp(const NumericalOptions &opts) : numerical(opts) {}
+  void runOnOperation() final {
+    getOperation().walk([&](Operation *op) {
+      if (!mapIs(op, "exp"))
+        return;
+      op->removeAttr("cpu.weight_exp");
+      if (!getElementTypeOrSelf(op->getResult(0)).isF32() ||
+          op->hasAttr("kir.exp_accuracy") ||
+          !hasFastMath(op, arith::FastMathFlags::afn) ||
+          !allowsOutputSubnormalFlush(op, numerical) ||
+          !isReducedWeight(op->getResult(0)))
+        return;
+      op->setAttr("cpu.weight_exp", StringAttr::get(&getContext(), "fexp_u20"));
+    });
+  }
+};
+
+// The tensor use proof is shared by each scalar evaluation (including a
+// rematerialized one). Expand at scalar width so the polynomial introduces no
+// new tensor traversals or broadcast shape computations.
+struct ExpandWeightExp : PassWrapper<ExpandWeightExp, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExpandWeightExp)
+  NumericalOptions numerical;
+  explicit ExpandWeightExp(const NumericalOptions &opts) : numerical(opts) {}
+  void runOnOperation() final {
+    getOperation().walk([&](Operation *op) {
+      auto impl = op->getAttrOfType<StringAttr>("cpu.weight_exp");
+      if (!mapIs(op, "exp") || !op->getResult(0).getType().isF32() || !impl ||
+          impl != "fexp_u20" || !hasFastMath(op, arith::FastMathFlags::afn) ||
+          !allowsOutputSubnormalFlush(op, numerical))
+        return;
+      OpBuilder b(op);
+      auto loc = op->getLoc();
+      auto map = [&](StringRef name, ValueRange args, Type result) {
+        OperationState s(loc, "kir.map");
+        s.addOperands(args);
+        s.addTypes(result);
+        s.addAttribute("opcode", b.getStringAttr(name));
+        return b.create(s)->getResult(0);
+      };
+      auto lit = [&](float n) -> Value {
+        return b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(n));
+      };
+      auto bin = [&](StringRef kind, Value x, Value y) {
+        return map(kind, {x, y}, b.getF32Type());
+      };
+      auto cmp = [&](StringRef kind, Value x, Value y) {
+        return map(kind, {x, y}, b.getI1Type());
+      };
+      auto sel = [&](Value p, Value x, Value y) {
+        return map("select", {p, x, y}, x.getType());
+      };
+      auto convert = [&](Value x, StringRef kind) {
+        if (kind == "bitcast")
+          return map("bitcast", x, b.getF32Type());
+        // fptosi is undefined outside the signed range. Discard exceptional
+        // polynomial inputs before conversion, even on an eager SIMD backend.
+        Value usable =
+            map("bit_and",
+                {cmp("ge", x, lit(-0x1p31f)), cmp("lt", x, lit(0x1p31f))},
+                b.getI1Type());
+        return map("cast", sel(usable, x, lit(0)), b.getI32Type());
+      };
+      Value result = intentdsl::cpu::reducedWeightExp(
+          op->getOperand(0), lit, bin,
+          [&](Value x, Value y, Value z) {
+            return map("fma", {x, y, z}, b.getF32Type());
+          },
+          cmp, sel, [&](Value v) { return map("floor", v, b.getF32Type()); },
+          convert, [&](Value v) { return map("isnan", v, b.getI1Type()); });
+      result.getDefiningOp()->setAttr("cpu.weight_exp",
+                                      op->getAttr("cpu.weight_exp"));
+      op->getResult(0).replaceAllUsesWith(result);
+      op->erase();
+    });
+  }
+};
+} // namespace
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)
   bool tasks;
@@ -336,10 +470,16 @@ void bind(Unit &u) {
               intentdsl::kir::MatrixFeatures matrix;
               matrix.sparseRows = machine && machine->vectorBits && facts;
               intentdsl::kir::buildPanels(pm,"cpu",machine?machine->vectorBits/32:0,matrix,p.services.get<intentdsl::CallFacts>());
+              if (p.features.count("avx512f"))
+                pm.addPass(std::make_unique<SelectWeightExp>(p.numerical));
               if (matrix.sparseRows)
                 lowerSparseRows(pm, facts);
             } else if (phase!="buffers") {
-              if (phase=="formed") intentdsl::kir::lowerPanelOwners(pm,"cpu",p.services.get<intentdsl::CallFacts>());
+              if (phase=="formed") {
+                intentdsl::kir::lowerPanelOwners(pm,"cpu",p.services.get<intentdsl::CallFacts>());
+                if (p.features.count("avx512f"))
+                  pm.addPass(std::make_unique<ExpandWeightExp>(p.numerical));
+              }
               pm.addPass(std::make_unique<Construct>(phase=="tasked"));
             }
             return llvm::Error::success();
