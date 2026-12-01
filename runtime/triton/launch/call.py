@@ -4,7 +4,12 @@ import json
 from threading import RLock
 from time import perf_counter
 import torch
-import triton
+try:
+    import triton
+except ModuleNotFoundError as exc:
+    if exc.name != "triton":
+        raise
+    raise RuntimeError("Triton backend requires triton; install the Triton package matching your CUDA PyTorch environment.") from exc
 from runtime.block.binding.grid import accepts, grid
 from runtime.kir.binding.completion import PreparedLaunch
 from runtime.kir.cache.disk import get_autotune, put_autotune

@@ -4,12 +4,18 @@ from functools import lru_cache
 import os
 from pathlib import Path
 import torch
-import triton
-from runtime.triton.launch.call import Artifact
 
 
 @lru_cache(maxsize=4)
 def _triton_provenance(ptxas_override):
+    try:
+        import triton
+    except ModuleNotFoundError as exc:
+        if exc.name != "triton":
+            raise
+        raise RuntimeError(
+            "Triton backend requires triton; install the Triton package matching your CUDA PyTorch environment."
+        ) from exc
     pkg = Path(triton.__file__).resolve()
     triton_info = {
         "version": str(triton.__version__),
@@ -17,12 +23,13 @@ def _triton_provenance(ptxas_override):
         "mtime_ns": int(pkg.stat().st_mtime_ns),
         **dist_info("triton"),
     }
-    ptxas_bin = ptxas_override or str(pkg.parent / "backends" / "nvidia" / "bin" / "ptxas")
+    ptxas_bin = ptxas_override or str(
+        pkg.parent / "backends" / "nvidia" / "bin" / "ptxas"
+    )
     return {
         "triton": triton_info,
         "ptxas": command_info(ptxas_bin if os.path.isfile(ptxas_bin) else "ptxas"),
     }
-
 
 
 class Target:
@@ -54,23 +61,39 @@ class Target:
         if device not in self.devices:
             self.devices[device] = torch.cuda.get_device_properties(device)
         p = self.devices[device]
+        sm = p.major * 10 + p.minor
+        # The installed cost references are Hopper and Blackwell. Keep the
+        # actual SM separate from the reference used for throughput estimates.
+        reference = "sm120" if sm >= 100 else "sm90"
         return dict(
             registers=p.regs_per_multiprocessor,
+            shared_per_sm=p.shared_memory_per_multiprocessor,
             shared_per_block=p.shared_memory_per_block,
-            dynamic_shared_per_block=getattr(p,"shared_memory_per_block_optin",p.shared_memory_per_block),
-            l2_cache_bytes=getattr(p, "L2_cache_size", 0),
-            calibration={"NVIDIA H100 80GB HBM3":"sm90","NVIDIA GeForce RTX 5090 D":"sm120"}.get(torch.cuda.get_device_name(device),""), sm_count=p.multi_processor_count,
-            sm=p.major * 10 + p.minor,
+            dynamic_shared_per_block=getattr(
+                p, "shared_memory_per_block_optin", p.shared_memory_per_block
+            ),
+            l2_cache_bytes=p.L2_cache_size,
+            calibration=reference,
+            sm_count=p.multi_processor_count,
+            sm=sm,
+            tensor_cores=sm >= 70,
+            fp8_tensor_cores=sm >= 89,
             warp_size=p.warp_size,
             max_threads=p.max_threads_per_block,
-            allow_tma=tensor_map,
+            allow_tma=tensor_map and sm >= 90,
         )
 
     @staticmethod
     def toolchain_provenance():
-        override = os.environ.get("TRITON_PTXAS_BLACKWELL_PATH") or os.environ.get("TRITON_PTXAS_PATH") or ""
+        override = (
+            os.environ.get("TRITON_PTXAS_BLACKWELL_PATH")
+            or os.environ.get("TRITON_PTXAS_PATH")
+            or ""
+        )
         return _triton_provenance(override)
 
     @staticmethod
     def materialize(data):
+        from runtime.triton.launch.call import Artifact
+
         return Artifact(data)

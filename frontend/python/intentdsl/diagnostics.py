@@ -95,8 +95,6 @@ def _probe_backend(name: str, compiler, native_doctor: dict, tri_info: dict) -> 
             missing.append("CUDA device / torch with CUDA")
         if not ct_ok:
             missing.append("cuda-tile (cuda.tile) Python package")
-        if not nvcc:
-            missing.append("nvcc on PATH")
         return {
             "ready": cuda_ok and ct_ok,
             "devices": devs,
@@ -274,7 +272,7 @@ def run_setup(*, backend=None, library=None) -> dict:
     if "mojo" in b_map and not b_map["mojo"]["ready"] and platform.machine() == "x86_64":
         hints.append("For Mojo (mojo): export INTENT_MOJO=/path/to/mojo (optional: ONEDNN_ROOT=/path/to/onednn)")
     if "cutile" in b_map and not b_map["cutile"]["ready"]:
-        hints.append("For cuTile (cutile): install cuda-tile and ensure CUDA Toolkit bin (nvcc) is on PATH")
+        hints.append("For cuTile (cutile): install cuda-tile 1.6.x and check that torch.cuda.is_available() is true.")
 
     return {
         "ok": True,

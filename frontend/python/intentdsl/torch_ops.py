@@ -427,14 +427,13 @@ def _launch_triton_step_wrapped(kernel, values, device):
         else values
     )
 
-    ws_dtypes = {"f16": torch.float16, "bf16": torch.bfloat16, "f32": torch.float32}
     pre_stage = artifact.data.get("pre_stage")
     ws = None
     if pre_stage is not None:
         ws_spec = pre_stage["workspace"]
         ws = torch.empty(
             tuple(ws_spec["shape"]),
-            dtype=ws_dtypes[ws_spec["dtype"]],
+            dtype=kernel.torch_views.torch_dtype(ws_spec["dtype"]),
             device=device,
         )
         pre_args = (*(views[i] for i in pre_stage["arg_slots"]), ws)
@@ -483,6 +482,15 @@ def _launch_triton_step_wrapped(kernel, values, device):
     )
 
 
+def _triton_registration():
+    try:
+        from torch.library import triton_op, wrap_triton
+        from torch._library.triton import is_wrap_triton_enabled
+    except ImportError as exc:
+        raise RuntimeError("Registering Triton kernels requires torch.library.triton_op and wrap_triton; upgrade PyTorch with matching CUDA/Triton packages.") from exc
+    return triton_op, is_wrap_triton_enabled
+
+
 def build_kernel_torch_op(kernel):
     """Register a compiled Kernel with PyTorch according to its exit's native ecosystem."""
     import torch
@@ -528,8 +536,7 @@ def build_kernel_torch_op(kernel):
         return register(op_name, schema_str, mlu_impl, fake_fn)
 
     if kernel.backend == "triton":
-        from torch._library.triton import is_wrap_triton_enabled
-        from torch.library import triton_op
+        triton_op, is_wrap_triton_enabled = _triton_registration()
 
         def triton_impl(*inputs):
             if not is_wrap_triton_enabled():
@@ -601,8 +608,7 @@ def build_program_torch_op(program_kernel):
         return register(op_name, schema_str, mlu_prog_impl, fake_fn), alloc_returns
 
     if backend == "triton":
-        from torch._library.triton import is_wrap_triton_enabled
-        from torch.library import triton_op
+        triton_op, is_wrap_triton_enabled = _triton_registration()
 
         torch_views = program_kernel.views.torch_views
 
@@ -667,7 +673,7 @@ def register_autograd_on_target(target, backward, *, setup_context=None):
     op_def = target.torch_op
     if not hasattr(op_def, "register_autograd"):
         raise RuntimeError(
-            "PyTorch custom_op register_autograd is not supported on this Torch version"
+            "Registering this gradient requires custom_op.register_autograd; upgrade PyTorch to a version supporting it."
         )
 
     # Shorthand: if backward is an IntentDSL Definition/Program/Kernel/ProgramKernel

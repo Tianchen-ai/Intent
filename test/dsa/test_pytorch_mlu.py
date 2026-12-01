@@ -66,7 +66,7 @@ def test_mlu_pytorch_eager_and_device_guard():
             torch.mlu.set_device(0)
 
 
-def test_composed_sibling_restores_current_mlu():
+def test_emitted_program_members_restore_current_mlu():
     if not _HAS_MLU or torch.mlu.device_count() < 2:
         pytest.skip("requires two MLU devices")
     import examples
@@ -76,7 +76,8 @@ def test_composed_sibling_restores_current_mlu():
     call = I.jit(examples.rms_norm_backward, backend="bangc").prepare(
         x, x.clone(), w, 1 / 256, 0.0
     )
-    assert len(call.steps) == 1 and call.steps[0].compilation_report()["composed_siblings"]
+    assert call.labels == ("rms_norm_input_grad", "rms_norm_weight_grad")
+    assert len(call.steps) == 2
     with torch.mlu.device(1):
         call.enqueue()
         assert torch.mlu.current_device() == 1

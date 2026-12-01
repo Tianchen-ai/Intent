@@ -277,14 +277,9 @@ class ProgramKernel:
         self.sequence = compiler.runtime("kir", "binding.sequence")
         target = compiler.runtime(backend, "binding.target").Target
         self.submit = target.submit
-        self.compose = getattr(target, "compose", None)
-        self.realize = getattr(target, "realize_sharing", None)
-        self.finish = getattr(target, "finish_team", None)
         self.kernels = {s[1]: Kernel(compiler, s[1], backend, math_options=math_options)
                         for s in definition.steps if s[0] == "call"}
 
-        self.sharing = compiler.runtime("kir", "binding.siblings").MemberSharing(
-            definition.steps, definition.returns, self.kernels)
         self.backend = backend
         self._has_autograd = False
         self._fast_table = {}
@@ -347,19 +342,9 @@ class ProgramKernel:
         steps, result = self.bind(*args, **kwargs)
         device = self.views.inspect(result[0] if isinstance(result, tuple) else result).device
         calls = [member.prepare() if isinstance(member, BoundMember) else member for _, member in steps]
-        member_receipts = tuple(getattr(c, "receipt", None) for c in calls if hasattr(c, "receipt"))
         labels = [name for name, _ in steps]
-        decisions = []
-        if self.compose and len(calls) == 2 and all(isinstance(member, BoundMember) for _, member in steps):
-            # Only an internal allocation can disappear in a paired library call.
-            calls, labels = self.compose(calls, labels, self.sharing.sites, self.sharing.private)
-        if len(calls) == len(steps):
-            calls, labels, decisions = self.sharing.compose(
-                calls, labels, [m for _, m in steps], self.realize)
-            if self.finish:
-                calls = self.finish(calls)
         return self.sequence.PreparedSequence(
-            calls, labels, result, device, self.submit, Completion, member_receipts, decisions
+            calls, labels, result, device, self.submit, Completion
         )
 
     def run(self, *args, **kwargs):
@@ -417,10 +402,6 @@ class ProgramKernel:
     def _build_fast_runner(self, sample_args, prepared):
         if any(s[0] == "require" for s in self.definition.steps):
             return None
-        if prepared.sharing and any(
-            d.get("implementation") == "private-contractions" for d in prepared.sharing
-        ):
-            return None
         steps_meta, _ = self.bind(*sample_args)
         if len(steps_meta) != len(prepared.steps):
             return None
@@ -451,7 +432,6 @@ class ProgramKernel:
 
         exec_plan = []
         call_iter = iter(prepared.steps)
-        site_idx = 0
         for step in self.definition.steps:
             if step[0] == "allocate":
                 _, name, dtype, extents = step
@@ -470,12 +450,10 @@ class ProgramKernel:
             elif step[0] == "fill":
                 _ = next(call_iter)
                 exec_plan.append(("fill", step[1], step[2]))
-                site_idx += 1
             else:
                 call_obj = next(call_iter)
-                operands = self.sharing.sites[site_idx][2]
+                operands = step[2]
                 exec_plan.append(("call", call_obj, operands))
-                site_idx += 1
 
         returns = self.definition.returns
         multiple = self.definition.multiple

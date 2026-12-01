@@ -84,32 +84,22 @@ class Fill:
             if n > 1 and stride != span:
                 raise ValueError("strided fill cannot be exported as a contiguous native fill")
             span *= n
-        dtype = self.desc.dtype
-        if dtype == "bf16":
-            import ml_dtypes
-            dtype = ml_dtypes.bfloat16
-        else:
-            dtype = {"f16": "float16", "f32":"float32", "i32":"int32"}[dtype]
+        dtype = views.numpy_views.numpy_dtype(self.desc.dtype)
         return (NativeFill(self.desc.address, prod(self.desc.shape),
                            np.asarray(self.value, dtype=dtype).tobytes(), self.destination),)
 
 
 class PreparedSequence(PreparedLaunch):
-    def __init__(self, steps, labels, outputs, device, submit, completion_type, member_receipts=(), sharing=()):
-        self.sharing = tuple(sharing)
+    def __init__(self, steps, labels, outputs, device, submit, completion_type):
+        self.sharing = ()
         self.steps = tuple(steps)
         self.labels = tuple(labels)
         self.outputs = outputs
         self.device = device
         self.submit = submit
         self.completion_type = completion_type
-        receipts = tuple(
-            r for r in (
-                member_receipts
-                or tuple(getattr(s, "receipt", None) for s in self.steps if not isinstance(s, Fill))
-            )
-            if isinstance(r, dict)
-        )
+        receipts = tuple(step.receipt for step in self.steps
+                         if isinstance(getattr(step, "receipt", None), dict))
         merged_perms = _merge_numerical_permissions(receipts)
         self._receipt = (
             {"steps": list(receipts), "numerical_permissions": merged_perms}

@@ -45,7 +45,7 @@ def _dtype_tables():
 def torch_dtype(dtype):
     _, str_to_torch = _dtype_tables()
     if dtype not in str_to_torch:
-        raise KeyError(f"unsupported Torch allocation dtype: {dtype}")
+        raise ValueError(f"This PyTorch build cannot allocate IntentDSL {dtype}; install a PyTorch build supporting this dtype.")
     return str_to_torch[dtype]
 
 

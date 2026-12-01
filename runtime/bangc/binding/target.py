@@ -12,7 +12,10 @@ from runtime.bangc.launch.call import Artifact
 
 @lru_cache(maxsize=None)
 def facts(index):
-    lib = C.CDLL("libcnrt.so")
+    try:
+        lib = C.CDLL("libcnrt.so")
+    except OSError as exc:
+        raise RuntimeError("BANG C backend requires libcnrt.so; install Cambricon Neuware and add its lib64 directory to LD_LIBRARY_PATH.") from exc
     get = lib.cnrtDeviceGetAttribute
     get.argtypes = [C.POINTER(C.c_int), C.c_int, C.c_int]
     values = {}
@@ -89,10 +92,15 @@ def external_dependencies():
 
 class Target:
     submit = staticmethod(submit)
-    from runtime.bangc.binding.shared_tiles import realize
-    realize_sharing = staticmethod(realize)
 
     def profile(self, device, buffers):
+        if not hasattr(torch, "mlu"):
+            try:
+                import torch_mlu
+            except ImportError as exc:
+                raise RuntimeError("BANG C backend requires torch_mlu; install the Cambricon torch_mlu package matching your PyTorch and Neuware versions.") from exc
+            if not hasattr(torch, "mlu"):
+                raise RuntimeError("torch_mlu did not register torch.mlu; check the PyTorch/Neuware package versions.")
         if device.type != "mlu":
             raise ValueError("BANG C requires inputs on a local MLU")
         return device

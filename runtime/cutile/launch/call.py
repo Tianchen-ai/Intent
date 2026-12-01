@@ -3,8 +3,13 @@ from importlib.metadata import version
 import json
 from threading import RLock
 import torch
-import cuda.tile as ct
-from cuda.tile.tune import exhaustive_search
+try:
+    import cuda.tile as ct
+    from cuda.tile.tune import exhaustive_search
+except ImportError as exc:
+    if exc.name not in ("cuda", "cuda.tile", "cuda.tile.tune"):
+        raise
+    raise RuntimeError("cuTile backend requires cuda-tile 1.6.x; install it with python -m pip install 'cuda-tile>=1.6,<1.7'.") from exc
 from runtime.block.binding.grid import accepts, grid
 from runtime.cutile.cache.source import load
 from runtime.cutile.launch.dispatcher import BoundKernel
@@ -15,7 +20,7 @@ from runtime.kir.cache.disk import get_autotune, put_autotune
 class Artifact:
     def __init__(self, data):
         if version("cuda-tile").split(".")[:2] != ["1", "6"]:
-            raise RuntimeError("Intent cuTile requires SDK 1.6.x")
+            raise RuntimeError("cuTile backend requires SDK 1.6.x; install a matching cuda-tile 1.6 release.")
         if data["version"] not in (1, 2, 3):
             raise ValueError("unsupported cuTile ABI")
         self.data = data

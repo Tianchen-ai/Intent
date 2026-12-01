@@ -41,17 +41,6 @@ class WeftBinding(NativeBinding):
 
 
 class WeftHostVariants(HostVariants):
-    def with_host_team(self, compiler):
-        """Share the sequence's OpenMP team, retaining the native Weft task ABI."""
-        from copy import copy
-        artifact = Artifact(self.artifact.data, self.artifact.info, self.artifact.workers)
-        artifact.receipt = self.artifact.receipt
-        artifact.emitted = self.artifact.emitted
-        artifact.host_compiler = compiler
-        call = copy(self)
-        call.artifact = artifact
-        return call
-
     def bind_rows(self, fn, bound):
         last_error = self.artifact.last_error_fn()
         return [
@@ -68,7 +57,6 @@ class WeftHostVariants(HostVariants):
 
 
 class Artifact:
-    host_compiler = None
     status_type = ct.c_int32
     def __init__(self, data, info, workers):
         if data["version"] != 3 or not data["rows"]:
@@ -118,8 +106,6 @@ class Artifact:
                     toolchain,
                     self.data,
                 ]
-                if self.host_compiler:
-                    identity.append(("host-team", self.host_compiler, os.stat(self.host_compiler).st_mtime_ns))
                 path, hit = build_directory("weft", identity, self.build)
                 self.compilations = [
                     dict(
@@ -140,7 +126,10 @@ class Artifact:
             return self.library.intent_entry
 
     def build(self, path):
-        from weft_core import compile_weftir
+        import weft_core
+        compile_weftir = getattr(weft_core, "compile_weftir", None)
+        if not callable(compile_weftir):
+            raise RuntimeError("Weft backend needs compile_weftir; upgrade the weft-core wheel to the version matching this IntentDSL installation.")
 
         source = path / "task.weftir"
         source.write_text(self.data["task"])
@@ -209,8 +198,8 @@ class Artifact:
         from weft_core.toolchain import Toolchain
 
         tool = Toolchain.resolve({}, self.info)
-        cc = self.host_compiler or tool.cc
-        flags = ("-x", "c", "-march=native") if self.host_compiler else (*tool.cflags, *tool.ldflags)
+        cc = tool.cc
+        flags = (*tool.cflags, *tool.ldflags)
         subprocess.run(
             [
                 cc,
