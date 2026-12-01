@@ -840,6 +840,8 @@ TerminalPrinter weftTerminalPrinter() {
           c.line("#include <string.h>");
           c.line("#if defined(__x86_64__)");
           c.line("#include <immintrin.h>");
+          c.line("#elif defined(__riscv_vector)");
+          c.line("#include <riscv_vector.h>");
           c.line("#endif");
           c.line("#if defined(_OPENMP)");
           c.line("#include <omp.h>");

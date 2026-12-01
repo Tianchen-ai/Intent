@@ -973,6 +973,8 @@ TerminalPrinter mojoMatrixPrinter() {
           c.line("#include <omp.h>");
           c.line("#if defined(__x86_64__)");
           c.line("#include <immintrin.h>");
+          c.line("#elif defined(__riscv_vector)");
+          c.line("#include <riscv_vector.h>");
           c.line("#endif");
           int64_t arity =
               view.attrOfType<IntegerAttr>("panel_arity").getInt();
