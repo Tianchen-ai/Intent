@@ -237,7 +237,10 @@ void bind(Unit &unit) {
               normalize(pm, profile);
             if (phase == "panels") {
               auto *caps = profile.services.get<intentdsl::RowCapacity>();
-              auto width = caps && !caps->rows.empty() ? caps->rows.front().width : 0;
+              int64_t width=0;
+              if (caps && !caps->independentWidths.empty()) width=caps->independentWidths.front();
+              else if (caps && !caps->streamingWidths.empty()) width=caps->streamingWidths.front();
+              else if(caps && !caps->rows.empty()) width=caps->rows.front().width;
               intentdsl::kir::buildPanels(pm,"block",width);
             }
             if (phase=="formed") {

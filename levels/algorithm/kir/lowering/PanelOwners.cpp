@@ -6,6 +6,8 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Transforms/CSE.h"
+#include "mlir/Transforms/LoopInvariantCodeMotionUtils.h"
+#include "mlir/Transforms/RegionUtils.h"
 
 #include "mlir/IR/Dominance.h"
 #include "mlir/Pass/Pass.h"
@@ -119,8 +121,22 @@ struct Element {
     Coords coords;
   };
   DenseMap<Value, Binding> env;
+  // SCF builds a region before its enclosing operation is inserted. Keep its
+  // logical parent for reuse of values already emitted at a dominating point.
+  DenseMap<Block *, Block *> parent;
+  void enter(OpBuilder &nested, Block *enclosing) {
+    parent[nested.getInsertionBlock()] = enclosing;
+    b.restoreInsertionPoint(nested.saveInsertionPoint());
+  }
 
-  std::map<std::tuple<Block *, void *, std::vector<void *>>, Value> cache;
+  using ElementKey = std::tuple<Block *, void *, std::vector<void *>>;
+  std::map<ElementKey, Value> cache;
+  static ElementKey key(Block *block, Value v, ArrayRef<Value> coords) {
+    std::vector<void *> ids;
+    for (Value x : coords)
+      ids.push_back(x.getAsOpaquePointer());
+    return {block, v.getAsOpaquePointer(), std::move(ids)};
+  }
   Element(Operation *root, func::FuncOp fn, const CallFacts *facts)
       : b(root), loc(root->getLoc()), fn(fn), facts(facts) {}
   Value index(int64_t n) { return b.create<arith::ConstantIndexOp>(loc, n); }
@@ -255,15 +271,15 @@ struct Element {
   Value get(Value v, ArrayRef<Value> coords) {
     if (rank(v) != int(coords.size()))
       return error(v, "panel rank and access coordinates disagree");
-    std::vector<void *> ids;
-    for (Value x : coords)
-      ids.push_back(x.getAsOpaquePointer());
-    auto key = std::make_tuple(b.getInsertionBlock(), v.getAsOpaquePointer(),
-                               std::move(ids));
-    if (auto it = cache.find(key); it != cache.end())
-      return it->second;
+    auto k = key(b.getInsertionBlock(), v, coords);
+    for (Block *scope = b.getInsertionBlock(); scope;
+         scope = parent.lookup(scope)) {
+      auto it = cache.find(key(scope, v, coords));
+      if (it != cache.end())
+        return it->second;
+    }
     Value result = emit(v, coords);
-    return cache[key] = result;
+    return cache[std::move(k)] = result;
   }
   Coords broadcast(Value v, ArrayRef<Value> coords) {
     Coords out;
@@ -272,6 +288,7 @@ struct Element {
     return out;
   }
   Value loopValue(scf::ForOp loop, unsigned result, ArrayRef<Value> coords) {
+    auto *enclosing = b.getInsertionBlock();
     // Backward slice the yielded state: an LSE publication does not require a
     // value-channel coordinate, even when its extent is zero.
     llvm::SmallDenseSet<unsigned> needed;
@@ -315,7 +332,7 @@ struct Element {
         loc, lb, ub, step, init,
         [&](OpBuilder &at, Location l, Value i, ValueRange state) {
           OpBuilder::InsertionGuard guard(b);
-          b.restoreInsertionPoint(at.saveInsertionPoint());
+          enter(at, enclosing);
           env[loop.getInductionVar()] = {i, {}};
           for (auto [slot, s] : llvm::zip(live, state))
             env[loop.getRegionIterArgs()[slot]] = {
@@ -332,11 +349,16 @@ struct Element {
             env.erase(loop.getRegionIterArgs()[slot]);
         });
     for (auto [i, slot] : llvm::enumerate(live))
+      cache[key(b.getInsertionBlock(), loop.getResult(slot),
+                coords.take_front(rank(loop.getResult(slot))))] =
+          dest.getResult(i);
+    for (auto [i, slot] : llvm::enumerate(live))
       if (slot == result)
         return dest.getResult(i);
     llvm_unreachable("requested result is live");
   }
   Value emit(Value v, ArrayRef<Value> c) {
+    auto *enclosing = b.getInsertionBlock();
     if (auto it = env.find(v); it != env.end()) {
       if (c.size() != it->second.coords.size() ||
           !std::equal(c.begin(), c.end(), it->second.coords.begin(),
@@ -413,7 +435,7 @@ struct Element {
       auto arm = [&](OpBuilder &at, Location l, Value source,
                      ArrayRef<Value> indices) {
         OpBuilder::InsertionGuard guard(b);
-        b.restoreInsertionPoint(at.saveInsertionPoint());
+        enter(at, enclosing);
         b.create<scf::YieldOp>(l, get(source, indices));
       };
       return b
@@ -434,7 +456,7 @@ struct Element {
       auto slot = cast<OpResult>(v).getResultNumber();
       auto arm = [&](bool yes, OpBuilder &at, Location l) {
         OpBuilder::InsertionGuard guard(b);
-        b.restoreInsertionPoint(at.saveInsertionPoint());
+        enter(at, enclosing);
         b.create<scf::YieldOp>(
             l, get((yes ? branch.thenYield() : branch.elseYield())
                        .getOperand(slot),
@@ -484,7 +506,7 @@ struct Element {
               loc, first, stop, index(1), ValueRange{init},
               [&](OpBuilder &at, Location l, Value i, ValueRange carry) {
                 OpBuilder::InsertionGuard guard(b);
-                b.restoreInsertionPoint(at.saveInsertionPoint());
+                enter(at, enclosing);
                 Value next;
                 if (product) {
                   auto [lhs, rhs] = projectProduct(op);
@@ -501,8 +523,19 @@ struct Element {
                   };
                   Value x = widen(get(a(0), project(lhs))),
                         y = widen(get(a(1), project(rhs)));
-                  next = b.create<arith::AddFOp>(
-                      l, carry.front(), b.create<arith::MulFOp>(l, x, y));
+                  auto flags =
+                      op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+                  if (!flags && !fn->hasAttr("kir.strict_numerics") &&
+                      fn->getAttrOfType<StringAttr>("kir.fp_contract") != "off")
+                    flags = arith::FastMathFlagsAttr::get(
+                        b.getContext(), arith::FastMathFlags::contract);
+                  auto mul = b.create<arith::MulFOp>(l, x, y);
+                  auto add = b.create<arith::AddFOp>(l, carry.front(), mul);
+                  if (flags) {
+                    mul.setFastmathAttr(flags);
+                    add.setFastmathAttr(flags);
+                  }
+                  next = add;
                 } else {
                   Coords indices(c);
                   if (scan) {
@@ -653,12 +686,13 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           cs.pop_back();
           return;
         }
+        auto *enclosing = b.getInsertionBlock();
         Value ub = e.viewDim(dest, cs.size());
         b.create<scf::ForOp>(
             l, e.index(0), ub, e.index(1), ValueRange{},
             [&](OpBuilder &nested, Location l, Value i, ValueRange) {
               OpBuilder::InsertionGuard guard(b);
-              b.restoreInsertionPoint(nested.saveInsertionPoint());
+              e.enter(nested, enclosing);
               cs.push_back(i);
               publish();
               cs.pop_back();
@@ -677,6 +711,61 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
 
     IRRewriter rw(fn.getContext());
     DominanceInfo dom(fn);
+    eliminateCommonSubExpressions(rw, dom, fn);
+    // A source-order peak or mass is invariant in the subsequent reduction.
+    // Hoist read-only subreductions only from nonempty, store-free loops, so
+    // a zero-trip loop and a guarded partial panel never speculate a load.
+    fn.walk([&](scf::ForOp loop) {
+      APInt lb, ub;
+      bool nonempty = matchPattern(loop.getLowerBound(), m_ConstantInt(&lb)) &&
+                      matchPattern(loop.getUpperBound(), m_ConstantInt(&ub)) &&
+                      lb.slt(ub);
+      if (!nonempty && matchPattern(loop.getLowerBound(), m_Zero())) {
+        // Tile count = min(width, end - outerIV). In the body, outerIV < end.
+        if (auto min = loop.getUpperBound().getDefiningOp<arith::MinSIOp>()) {
+          APInt width;
+          auto sub = min.getRhs().getDefiningOp<arith::SubIOp>();
+          auto iv =
+              sub ? dyn_cast<BlockArgument>(sub.getRhs()) : BlockArgument();
+          auto outer = iv ? dyn_cast<scf::ForOp>(iv.getOwner()->getParentOp())
+                          : scf::ForOp();
+          nonempty = outer && outer.getInductionVar() == iv &&
+                     outer.getUpperBound() == sub.getLhs() &&
+                     matchPattern(min.getLhs(), m_ConstantInt(&width)) &&
+                     width.isStrictlyPositive();
+        }
+      }
+      bool hasWrites =
+          loop.walk([](memref::StoreOp) { return WalkResult::interrupt(); })
+              .wasInterrupted();
+      moveLoopInvariantCode(
+          {&loop.getRegion()},
+          [&](Value x, Region *) { return loop.isDefinedOutsideOfLoop(x); },
+          [&](Operation *inst, Region *) {
+            if (inst->hasTrait<OpTrait::IsTerminator>())
+              return false;
+            llvm::SetVector<Value> captured;
+            getUsedValuesDefinedAbove(inst->getRegions(), captured);
+            if (!llvm::all_of(captured, [&](Value x) {
+                  return loop.isDefinedOutsideOfLoop(x);
+                }))
+              return false;
+            if (!inst->getNumRegions() && isPure(inst))
+              return true;
+            if (!nonempty || hasWrites)
+              return false;
+            return !inst->walk([](Operation *nested) {
+                          return isa<memref::LoadOp, scf::ForOp, scf::IfOp,
+                                     scf::YieldOp>(nested) ||
+                                         isMemoryEffectFree(nested)
+                                     ? WalkResult::advance()
+                                     : WalkResult::interrupt();
+                        })
+                        .wasInterrupted();
+          },
+          [&](Operation *inst, Region *) { inst->moveBefore(loop); });
+    });
+    dom.invalidate();
     eliminateCommonSubExpressions(rw, dom, fn);
     return success();
   }

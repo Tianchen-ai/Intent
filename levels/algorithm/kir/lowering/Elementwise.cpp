@@ -285,8 +285,9 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       auto name = op->getAttrOfType<StringAttr>("opcode").getValue();
       auto spec = llvm::find_if(
           entries, [&](const Entry &e) { return e.opcode == name; });
-      auto supportedType = [](Type t) {
-        return t.isF32() || t.isIndex() || t.isSignlessInteger(32) || t.isInteger(1);
+      auto supportedType = [&](Type t) {
+        return t.isF32() || t.isIndex() || t.isSignlessInteger(32) || t.isInteger(1) ||
+               (name=="cast" && (t.isBF16() || t.isF16()));
       };
       bool supported = llvm::all_of(op->getOperandTypes(), supportedType) &&
                        supportedType(op->getResult(0).getType());
