@@ -359,12 +359,12 @@ def atomic_steps(
     done: I.Out[I.i32, ("N",)],
 ):
     for i in I.parallel(expected.dim(0)):
-        loaded = I.atomic.load(cells, i)
-        pair = I.atomic.compare_exchange(cells, i, expected[i], I.i32(8))
+        loaded = I.atomic.load(cells, i, order="acquire")
+        pair = I.atomic.compare_exchange(cells, i, expected[i], I.i32(8), order="acq_rel")
         before[i] = pair.old_value
         if pair.success:
             token = I.atomic.rmw(cells, i, I.i32(2), op="add")
-            I.atomic.store(cells, i, token + I.i32(4))
+            I.atomic.store(cells, i, token + I.i32(4), order="release")
         done[i] = loaded
 
 
@@ -397,10 +397,7 @@ def test_atomic_sequence(backend):
 def test_atomic_count(backend):
     import torch
 
-    if backend == "bangc":
-        with pytest.raises(Exception, match="relaxed ordering"):
-            compile_package(atomic_count, [(5,), (17,), (17,)], backend)
-        return
+
     device = device_for(backend)
     ids = (torch.arange(17, dtype=torch.int32, device=device) ** 2) % 5
     counters = torch.zeros(5, dtype=torch.int32, device=device)

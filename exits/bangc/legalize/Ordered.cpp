@@ -3483,8 +3483,8 @@ struct OrderedLowerer {
         continue;
       auto arg = [&](unsigned i) { return st.env.lookup(op.getOperand(i)); };
       if(kind=="owner_atomic"){
-        if(op.getAttrOfType<StringAttr>("ordering")!="relaxed")
-          return op.emitError("MLU370 scalar atomic intrinsic requires relaxed ordering");
+        auto order=op.getAttrOfType<StringAttr>("ordering").getValue();
+        if(order=="seq_cst")return op.emitError("MLU370 has no cross-address sequential-consistency primitive");
         auto view=op.getOperand(0);auto rank=cast<MemRefType>(view.getType()).getRank();
         SmallVector<Value> coords,strides;
         for(int i=0;i<rank;++i){
@@ -3492,8 +3492,12 @@ struct OrderedLowerer {
         }
         SmallVector<Value> args{makeAddr(arg(0),coords,strides,0)};
         for(unsigned i=rank+1;i<op.getNumOperands();++i)args.push_back(arg(i));
+        // CNCC uses a core fence before publishing GDRAM data in its shared
+        // printf FIFO (bang_device_functions.h, __printf_core_fence).
+        if(order=="release" || order=="acq_rel")sync("all");
         auto *rmw=makeOp("scalar_atomic",args,{b.getI32Type()},
                        {b.getNamedAttr("kind",op.getAttr("kind"))});
+        if(order=="acquire" || order=="acq_rel")sync("all");
         st.env[op.getResult(0)]=rmw->getResult(0);
         continue;
       }
