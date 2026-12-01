@@ -1316,7 +1316,55 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         bases.push_back(dim->getOperand(0));
         axes.push_back(dim->getAttrOfType<IntegerAttr>("axis").getInt());
       } else {
-        bool found = false;
+        // Prefer the actual publication axis if several bound dimensions happen
+        // to have the same size. Its ABI symbol also anchors disjoint stores.
+        Value iv = loop->getRegion(0).front().getArgument(bases.size());
+        bool found =
+            loop->walk([&](Operation *store) {
+                  if (store->getName().getStringRef() != "kir.view_store")
+                    return WalkResult::advance();
+                  Value dest = store->getOperand(0);
+                  if (!isa<BlockArgument>(dest) ||
+                      dest.getParentBlock() != &fn.front())
+                    return WalkResult::advance();
+                  unsigned axis = 0, slot = 2;
+                  for (char kind :
+                       store->getAttrOfType<StringAttr>("layout").getValue()) {
+                    if (kind == 'n')
+                      continue;
+                    if (kind == 'i') {
+                      Value coord = store->getOperand(slot);
+                      // Python wraps a negative coordinate. An owner in [0,n)
+                      // takes the unwrapped arm of that select on every
+                      // iteration.
+                      if (auto *sel = coord.getDefiningOp();
+                          sel && sel->getName().getStringRef() == "kir.map" &&
+                          sel->getAttrOfType<StringAttr>("opcode") ==
+                              "select" &&
+                          sel->getOperand(2) == iv) {
+                        auto *cmp = sel->getOperand(0).getDefiningOp();
+                        if (cmp && cmp->getName().getStringRef() == "kir.map" &&
+                            cmp->getAttrOfType<StringAttr>("opcode") == "lt" &&
+                            cmp->getOperand(0) == iv &&
+                            literal(cmp->getOperand(1), 0))
+                          coord = iv;
+                      }
+                      if (coord == iv &&
+                          matchesExtent(r->getOperand(1), dest, axis,
+                                        facts ? &*facts : nullptr)) {
+                        bases.push_back(dest);
+                        axes.push_back(axis);
+                        return WalkResult::interrupt();
+                      }
+                    }
+                    slot += (kind == 'i' || kind == 'd');
+                    ++axis;
+                  }
+                  return WalkResult::advance();
+                })
+                .wasInterrupted();
+        if (found)
+          continue;
         for (Value arg : fn.getArguments()) {
           auto t = dyn_cast<MemRefType>(arg.getType());
           if (!t)

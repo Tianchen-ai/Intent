@@ -110,9 +110,19 @@ void specialize(Block &block, const CallFacts *facts) {
                       op.getAttrOfType<IntegerAttr>("axis").getInt(), facts);
       if (n)
         val = IntegerAttr::get(op.getResult(0).getType(), *n);
-    } else if (name == "kir.map")
+    } else if (name == "kir.map") {
+      if (op.getAttrOfType<StringAttr>("opcode") == "select") {
+        if (auto cond = literal(op.getOperand(0))) {
+          auto x = op.getOperand(cond.getValue().isZero() ? 2 : 1);
+          if (x.getType() == op.getResult(0).getType()) {
+            op.getResult(0).replaceAllUsesWith(x);
+            op.erase();
+            continue;
+          }
+        }
+      }
       val = foldMap(op);
-    else if (name == "kir.require") {
+    } else if (name == "kir.require") {
       if (auto pred = literal(op.getOperand(0));
           pred && !pred.getValue().isZero())
         op.erase();
@@ -123,12 +133,7 @@ void specialize(Block &block, const CallFacts *facts) {
       state.addAttribute("value", val);
       state.addTypes(val.getType());
       auto constant = b.create(state)->getResult(0);
-      // Range owners retain their source-axis identity until scheduling.
-      // All value uses, including predicates and slice bounds, specialize.
-      op.getResult(0).replaceUsesWithIf(constant, [&](OpOperand &use) {
-        return name != "kir.dim" ||
-               use.getOwner()->getName().getStringRef() != "kir.domain";
-      });
+      op.getResult(0).replaceAllUsesWith(constant);
     }
   }
   for (Operation *op = &block.back(), *prev; op; op = prev) {

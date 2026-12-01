@@ -15,11 +15,21 @@
 #include "Ops.h.inc"
 #define GET_OP_CLASSES
 #include "Ops.cpp.inc"
+namespace {
+template <typename... Ops> constexpr bool allCanonical() {
+  return (Ops::template hasTrait<mlir::OpTrait::IsCanonicalKIR>() && ...);
+}
+} // namespace
+
 void intentdsl::kir::KirDialect::initialize() {
   addTypes<
 #define GET_TYPEDEF_LIST
 #include "Storage.cpp.inc"
       >();
+  static_assert(allCanonical<
+#define GET_OP_LIST
+#include "Ops.cpp.inc"
+      >(), "KirDialect accepts canonical author operations only");
   addOperations<
 #define GET_OP_LIST
 #include "Ops.cpp.inc"
