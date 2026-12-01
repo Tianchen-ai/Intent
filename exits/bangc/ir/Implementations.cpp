@@ -1147,6 +1147,8 @@ void rowContracts(Unit &unit) {
   auto hasCnnl = [hasNram](const TargetProfile &p) -> llvm::Error {
     if (auto err = hasNram(p))
       return err;
+    if (p.reuse != Reuse::Library)
+      return llvm::createStringError("CNNL requires library reuse");
     if (!p.features.count("cnnl_runtime"))
       return llvm::createStringError(
           "BANG C host runtime disables external CNNL library dispatch");
