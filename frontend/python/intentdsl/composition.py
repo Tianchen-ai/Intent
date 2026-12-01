@@ -21,6 +21,25 @@ class Program:
     multiple: bool
     saved: tuple = ()
 
+
+    def walk(self, values, allocate):
+        """Resolve host declarations and yield each fill/call with its actual views."""
+        for step in self.steps:
+            if step[0] == "require":
+                if not step[1](values):
+                    raise ValueError("program precondition failed")
+            elif step[0] == "allocate":
+                _, name, dtype, extents = step
+                shape = tuple(get(values) for get in extents)
+                if any(type(n) is not int or n < 0 for n in shape):
+                    raise ValueError(f"{name}: invalid workspace or output extent {shape}")
+                values[name] = allocate(shape, dtype)
+            elif step[0] == "fill":
+                yield "fill", step[1], (values[step[1]],step[2](values))
+            else:
+                actual = tuple(values[arg] if isinstance(arg,str) else arg(values) for arg in step[2])
+                yield "call",step[1],actual
+
     def jit(self, backend=None, **kwargs):
         from . import _cached_jit
 
@@ -174,7 +193,8 @@ def capture_program(fn):
                     or not isinstance(call, ast.Call) or call.keywords or len(call.args) != 2):
                 raise ValueError("expected a fresh workspace or output declaration")
             kind = spelling(call.func, owner)
-            dtype = spelling(call.args[0], owner)
+            dtype_node = call.args[0]
+            dtype = symbols.get(dtype_node.id) if isinstance(dtype_node,ast.Name) else spelling(dtype_node, owner)
             shape = call.args[1]
             if (kind not in ("workspace", "output", "saved") or dtype not in DTYPES
                     or not isinstance(shape, ast.Tuple) or not shape.elts):
@@ -310,22 +330,14 @@ class ProgramKernel:
             raise ValueError("program inputs span devices")
         allocator = self.views.adapter(inputs[0])
         steps = []
-        for step in self.definition.steps:
-            if step[0] == "require":
-                if not step[1](values):
-                    raise ValueError("program precondition failed")
-            elif step[0] == "allocate":
-                _, name, dtype, extents = step
-                shape = tuple(get(values) for get in extents)
-                if any(type(n) is not int or n < 0 for n in shape):
-                    raise ValueError(f"{name}: invalid workspace or output extent {shape}")
-                values[name] = allocator.allocate(shape, dtype, device)
-            elif step[0] == "fill":
-                steps.append((step[1], self.sequence.Fill(values[step[1]], step[2](values))))
+        for kind, name, actual in self.definition.walk(values,lambda shape,dtype: allocator.allocate(shape,dtype,device)):
+            if kind=="fill":
+                steps.append((name,self.sequence.Fill(*actual)))
             else:
-                kernel = self.kernels[step[1]]
-                inputs, outputs = self.sharing.bind_member(len(steps), values)
-                steps.append((step[1].name, BoundMember(kernel, inputs, outputs)))
+                kernel = self.kernels[name]
+                ins = tuple(actual[i] for i in kernel._non_out_indices)
+                outs = tuple(actual[i] for i in kernel._out_indices)
+                steps.append((name.name,BoundMember(kernel,ins,outs)))
         result = tuple(values[n] for n in self.definition.returns)
         return tuple(steps), result if self.definition.multiple else result[0]
 
@@ -351,6 +363,10 @@ class ProgramKernel:
         )
 
     def run(self, *args, **kwargs):
+        if kwargs or len(args) != len(self._param_names):
+            bound = self.definition.signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            args, kwargs = bound.args, bound.kwargs
         if not kwargs:
             from .compiler import _disjoint_storages, _fast_arg_token
 
@@ -546,6 +562,11 @@ class ProgramKernel:
 
     def __call__(self, *args, **kwargs):
         from .compiler import _TORCH_TENSOR
+
+        if kwargs or len(args) != len(self._param_names):
+            bound = self.definition.signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            args, kwargs = bound.args, bound.kwargs
 
         if (
             not kwargs

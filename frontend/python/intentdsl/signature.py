@@ -149,11 +149,13 @@ def signature(fn, symbols=None):
                 raise ValueError(f"unsupported view annotation: {ast.unparse(ann)}")
         else:
             dtype, dims, direction = ann, [], "Scalar"
-        dtype = dtype.id if constexpr and isinstance(dtype, ast.Name) else spelling(dtype, owner)
+        dtype = (symbols or {}).get(dtype.id,dtype.id) if isinstance(dtype, ast.Name) else spelling(dtype, owner)
         if constexpr and dtype in ("int","float"):
             dtype = {"int":"index","float":"f32"}[dtype]
         from enum import Enum
-        enum = (symbols or {}).get(dtype)
+        enum = dtype if isinstance(dtype,type) else None
+        if enum is not None:
+            dtype = enum.__name__
         if constexpr and isinstance(enum,type) and issubclass(enum,Enum):
             args.append(dict(name=param.arg,dtype=dtype,dims=[],direction="Scalar",constexpr=True))
             continue

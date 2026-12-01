@@ -67,12 +67,25 @@ def fn(function):
     return Helper(function)
 
 
-def canonical_ir(definition, **constexpr):
-    """Lower an author kernel to structured KIR for Compiler.compile(through="kir@canonical")."""
+def canonical_ir(definition, *args, dimensions=None, **constexpr):
+    """Return kernel IR bytes or the ordered tuple of kernel modules for a bound program.
+
+    A kernel accepts symbolic dimension bindings and constexpr keywords. A program
+    accepts its usual call arguments and specializes its members from view metadata.
+    Pass each module to Compiler.compile(through="kir@canonical").
+    """
     import ast
     from .unified.frontend import Lower
+    from .composition import Program
+    if isinstance(definition,Program):
+        if dimensions is not None:
+            raise TypeError("program dimensions come from the bound input views")
+        from .unified.program import member_ir
+        return member_ir(definition,args,constexpr)
+    if args:
+        raise TypeError("kernel specialization takes keyword dimensions and constexpr arguments")
     node, = ast.parse(definition.source).body
-    return Lower(node, definition.symbols, constexpr, dict(definition.defaults)).compile()
+    return Lower(node, definition.symbols, constexpr, dict(definition.defaults), dimensions).compile()
 
 
 _DEFAULT_JITS = {}

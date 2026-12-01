@@ -47,6 +47,15 @@ def captures(fn, source):
         if isinstance(n, ast.Name)
     }
     values = {k: fn.__globals__[k] for k in annotations if k in fn.__globals__}
+    # Python evaluates annotations in the defining scope. A factory's dtype
+    # may occur only in an annotation and therefore have no closure cell.
+    for arg in nodes:
+        ann = arg.annotation
+        if isinstance(ann, ast.Subscript) and isinstance(ann.slice, ast.Tuple):
+            dtype_node = ann.slice.elts[0]
+            resolved = fn.__annotations__.get(arg.arg)
+            if isinstance(dtype_node, ast.Name) and isinstance(resolved, tuple):
+                values[dtype_node.id] = resolved[1][0]
     values.update(closure.globals)
     values.update(closure.nonlocals)
     return tuple(
@@ -75,7 +84,7 @@ class Helper:
 
 
 class Lower(Algebra, Builder):
-    def __init__(self, fn, symbols, constexpr, defaults):
+    def __init__(self, fn, symbols, constexpr, defaults, dimensions=None):
         super().__init__()
         self.fn = fn
         self.symbols = dict(symbols)
@@ -85,6 +94,14 @@ class Lower(Algebra, Builder):
         self.params = []
         self.formals = []
         all_params = signature(fn, self.symbols)
+        if dimensions:
+            symbolic = {d for p in all_params for d in p["dims"] if isinstance(d, str)}
+            if dimensions.keys() - symbolic or any(
+                type(n) is not int or n < 0 for n in dimensions.values()
+            ):
+                raise ValueError("invalid symbolic extent specialization")
+            for p in all_params:
+                p["dims"] = [dimensions.get(d, d) for d in p["dims"]]
         marked = {p["name"] for p in all_params if p.get("constexpr")}
         if constexpr.keys() - marked:
             raise ValueError("specialization requires a constexpr formal")
@@ -226,6 +243,9 @@ class Lower(Algebra, Builder):
         axis = operator.index(axis)
         if not -len(val.ty.shape) <= axis < len(val.ty.shape):
             raise ValueError("axis out of range")
+        extent = val.ty.shape[axis]
+        if isinstance(extent, int):
+            return self.literal(extent, "index")
         return self.emit(
             "kir.dim", [val], INDEX, {"axis": integer(axis % len(val.ty.shape))}
         )
@@ -235,17 +255,17 @@ class Lower(Algebra, Builder):
             raise ValueError("recursive @I.fn")
         bound = helper.signature.bind(*args, **kw)
         bound.apply_defaults()
-        parent = self.env, self.symbols, self.owner
+        parent = self.env, self.symbols, self.owner, self.constexpr
         self.helpers.append(helper)
         try:
             self.env = {
                 k: v if isinstance(v, Value) else self.literal(v)
                 for k, v in bound.arguments.items()
             }
-            self.symbols, self.owner = helper.captures, helper.owner
+            self.symbols, self.owner, self.constexpr = helper.captures, helper.owner, {}
             return self.statements(helper.node.body)
         finally:
-            self.env, self.symbols, self.owner = parent
+            self.env, self.symbols, self.owner, self.constexpr = parent
             self.helpers.pop()
 
     def map(self, op, args, dtype=None, **attrs):
@@ -298,7 +318,8 @@ class Lower(Algebra, Builder):
             step = self.expr(n.step, "index") if n.step else self.literal(1)
             return self.emit("kir.subregion", [base, lo, hi, step], DOMAIN)
         if base.ty.kind == "tuple":
-            return self.field(base, self.static(node.slice))
+            key = self.static(node.slice)
+            return self.field(base, len(base.ty.fields) + key if key < 0 else key)
         parts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
         layout, dims, coords = [], [], []
         axis = 0
@@ -325,6 +346,21 @@ class Lower(Algebra, Builder):
                     layout.append("d")
                     dims.append("?")
                 else:
+                    if index.ty != INDEX:
+                        raise ValueError("scalar view coordinates require index dtype")
+                    # Python scalar indexing counts negative positions from the end.
+                    try:
+                        constant = self.static(n)
+                    except (TypeError, ValueError, KeyError):
+                        constant = None
+                    if constant is None:
+                        adjusted = self.map("add", [self.dim(base, axis), index])
+                        index = self.map(
+                            "select",
+                            [self.map("lt", [index, self.literal(0)]), adjusted, index],
+                        )
+                    elif constant < 0:
+                        index = self.map("add", [self.dim(base, axis), index])
                     layout.append("i")
                 coords.append(index)
             axis += 1

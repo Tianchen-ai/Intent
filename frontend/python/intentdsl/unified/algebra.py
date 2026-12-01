@@ -19,6 +19,8 @@ ALIASES = {
 
 class Algebra:
     def dtype(self, n):
+        if isinstance(n, ast.Attribute) and n.attr == "dtype":
+            return self.expr(n.value).ty.elem
         return DTYPES[self.path(n)]
 
     def bounds(self, args):
@@ -31,7 +33,13 @@ class Algebra:
         raise ValueError("expected stop, start/stop or start/stop/step")
 
     def domain(self, args):
-        return self.emit("kir.domain", self.bounds(args), DOMAIN)
+        bounds = self.bounds(args)
+        result = self.emit("kir.domain", bounds, DOMAIN)
+        if all(v in self.known_indices for v in bounds):
+            self.known_indices[result] = len(
+                range(*(self.known_indices[v] for v in bounds))
+            )
+        return result
 
     def extent_list(self, n):
         if isinstance(n, (ast.Tuple, ast.List)):
@@ -54,7 +62,10 @@ class Algebra:
             for key, node in kw.items():
                 if key not in ("approximate", "flush_to_zero") or SCALARS[name][
                     1
-                ] not in ("Float", "Number"):
+                ] not in (
+                    "Float",
+                    "Number",
+                ):
                     raise ValueError(f"{name} does not accept {key}")
                 if not isinstance(node, ast.Constant) or type(node.value) is not bool:
                     raise ValueError(f"{key} requires a boolean literal")
@@ -86,8 +97,11 @@ class Algebra:
                 DOMAIN,
             )
         if name == "indices" and not kw:
+            (domain,) = [self.expr(n) for n in args]
             return self.emit(
-                "kir.indices", [self.expr(n) for n in args], Type("index", ("?",))
+                "kir.indices",
+                [domain],
+                Type("index", (self.known_indices.get(domain, "?"),)),
             )
         if name in ("require", "assume_in_bounds") and not kw:
             return self.emit("kir." + name, [self.expr(n) for n in args])
@@ -159,7 +173,7 @@ class Algebra:
             shape, dtype = dtype, shape
         dims = self.extent_list(shape)
         elem = self.dtype(dtype)
-        ty = Type(elem, ("?",) * len(dims), "buffer")
+        ty = Type(elem, tuple(self.known_indices.get(v, "?") for v in dims), "buffer")
         buf = self.emit("kir.buffer", dims, ty)
         if init is not None:
             val = self.expr(init, elem)
@@ -190,7 +204,11 @@ class Algebra:
         return self.emit(
             "kir." + name,
             [val, *dims],
-            Type(elem, ("?",) * len(dims), "value" if dims else "tensor"),
+            Type(
+                elem,
+                tuple(self.known_indices.get(v, "?") for v in dims),
+                "value" if dims else "tensor",
+            ),
         )
 
     def transpose(self, value, axes=None):
@@ -203,6 +221,7 @@ class Algebra:
         return self.permute(val, order)
 
     def permute(self, val, order):
+        order = tuple(axis + len(val.ty.shape) if axis < 0 else axis for axis in order)
         if sorted(order) != list(range(len(val.ty.shape))):
             raise ValueError("invalid transpose permutation")
         ty = Type(val.ty.elem, tuple(val.ty.shape[i] for i in order))
@@ -214,6 +233,10 @@ class Algebra:
         vals = [self.expr(n) for n in values]
         d = self.static(axis)
         dims = list(vals[0].ty.shape)
+        if d < 0:
+            d += len(dims)
+        if not 0 <= d < len(dims):
+            raise ValueError("join axis out of range")
         sizes = [v.ty.shape[d] for v in vals]
         dims[d] = "?" if "?" in sizes else sum(sizes)
         return self.emit(
@@ -306,6 +329,7 @@ class Algebra:
         init=None,
         transpose_lhs=None,
         transpose_rhs=None,
+        allow_subnormal_ftz=None,
     ):
         from .builder import axes as axis_attr
 
@@ -342,6 +366,13 @@ class Algebra:
             )
         }
         attrs["acc"] = acc
+        if allow_subnormal_ftz is not None:
+            value = self.static(allow_subnormal_ftz)
+            if type(value) is not bool:
+                raise ValueError("allow_subnormal_ftz requires bool")
+            attrs['"denormal-fp-math"'] = json.dumps(
+                "preserve-sign" if value else "ieee"
+            )
         operands = [l, r]
         if init:
             operands.append(self.expr(init, acc))

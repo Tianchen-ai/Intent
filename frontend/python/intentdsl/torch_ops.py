@@ -493,7 +493,7 @@ def build_kernel_torch_op(kernel):
     mutates = []
     for a in non_outs:
         if a["direction"] == "Scalar":
-            ann = int if a["dtype"] in ("i32", "i64", "u64") else float
+            ann = bool if a["dtype"]=="bool" else int if a["dtype"].startswith(("i","u")) else float
         else:
             ann = torch.Tensor
             if a["direction"] == "InOut":

@@ -18,6 +18,8 @@ class Builder:
         self.lines = []
         self.env = {}
         self.counter = 0
+        self.known_indices = {}
+        self.members = {}
 
     def fresh(self, ty):
         name = f"%v{self.counter}"
@@ -100,19 +102,27 @@ class Builder:
             raise ValueError("integer literal requires an integer")
         else:
             spelling = str(int(value))
-        return self.emit(
+        literal = self.emit(
             "kir.constant",
             result=t,
             attrs={"value": spelling if t == BOOL else f"{spelling} : {elem}"},
         )
 
+        if elem == "index":
+            self.known_indices[literal] = int(value)
+        return literal
+
     def pack(self, items, named=False):
         items = list(items)
         ty = aggregate(items, named)
         attrs = {"names": json.dumps([k for k, _ in items])} if named else {}
-        return self.emit("kir.pack", [v for _, v in items], ty, attrs)
+        result = self.emit("kir.pack", [v for _, v in items], ty, attrs)
+        self.members[result] = dict(items)
+        return result
 
     def field(self, val, key):
+        if val in self.members:
+            return self.members[val][key]
         ty = dict(val.ty.fields)[key]
         return self.emit(
             "kir.project",
