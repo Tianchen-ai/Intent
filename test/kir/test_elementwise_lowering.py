@@ -1,6 +1,6 @@
 """Exercise real owner formation, exit legalization, ABI binding and emission."""
 import json
-from pathlib import Path
+from itertools import chain
 
 import pytest
 
@@ -25,8 +25,18 @@ def pointwise_ir(opcode, arity, input_type, result_type):
     sig = ", ".join(f"%a{i}: memref<?x{t}>" for i, t in enumerate(types))
     body = [f'%v{i} = "kir.view_load"(%a{i}) {{layout = "a"}} : (memref<?x{input_type}>) -> tensor<?x{input_type}>'
             for i in range(arity)]
-    operands = ", ".join(f"%v{i}" for i in range(arity))
-    ins = ", ".join([f"tensor<?x{input_type}>"] * arity)
+    bool_op = opcode.startswith("logical_")
+    if bool_op:
+        for i in range(arity):
+            body.append(f'%zero{i} = "kir.constant"() {{value = 0 : i32}} : () -> i32')
+            body.append(f'%p{i} = "kir.map"(%v{i}, %zero{i}) {{opcode = "ne"}} : (tensor<?x{input_type}>, i32) -> tensor<?xi1>')
+    operands = ", ".join(f"%{'p' if bool_op else 'v'}{i}" for i in range(arity))
+    ins = ", ".join([f"tensor<?x{'i1' if bool_op else input_type}>"] * arity)
+    if opcode in ("select", "mask"):
+        body.append(f'%pred = "kir.map"(%v0, %v1) {{opcode = "lt"}} : (tensor<?xf32>, tensor<?xf32>) -> tensor<?xi1>')
+        arguments = ["%pred", "%v1", "%v2"] if opcode == "select" else ["%v0", "%pred", "%v2"]
+        operands = ", ".join(arguments)
+        ins = ", ".join("tensor<?xi1>" if arg == "%pred" else "tensor<?xf32>" for arg in arguments)
     body.append(f'%r = "kir.map"({operands}) {{opcode = "{opcode}"}} : ({ins}) -> tensor<?x{result_type}>')
     result = "%r"
     if result_type == "i1":
@@ -40,10 +50,17 @@ def pointwise_ir(opcode, arity, input_type, result_type):
 
 
 @pytest.mark.parametrize("exit_name", ["triton", "cutile", "weft", "mojo", "bangc"])
-@pytest.mark.parametrize("op,arity,src,dst", [
-    ("sigmoid", 1, "f32", "f32"), ("exp", 1, "f32", "f32"),
-    ("ne", 2, "f32", "i1"), ("bit_xor", 2, "i32", "i32"),
-])
+@pytest.mark.parametrize("op,arity,src,dst", list(chain.from_iterable(
+    [(op, arity, src, dst) for op in names.split()] for names, arity, src, dst in [
+        ("exp exp2 log log2 log1p expm1 sin cos asin acos atan sinh cosh tanh sigmoid erf erfc sqrt rsqrt abs negate floor ceil trunc rint", 1, "f32", "f32"),
+        ("atan2 pow copysign maximum minimum maximum_num minimum_num add sub mul fdiv", 2, "f32", "f32"),
+        ("fma select mask", 3, "f32", "f32"),
+        ("isnan isinf isfinite", 1, "f32", "i1"), ("eq ne lt le gt ge", 2, "f32", "i1"),
+        ("clz ctz popcnt invert", 1, "i32", "i32"), ("bit_and bit_or bit_xor shl shr", 2, "i32", "i32"),
+        ("logical_and logical_or", 2, "i32", "i1"), ("logical_not", 1, "i32", "i1"),
+        ("cast bitcast", 1, "f32", "i32"),
+    ]
+)))
 def test_map_to_callable(exit_name, op, arity, src, dst):
     from compilerinfra import Compiler
     from conftest import resolve_compiler_library
@@ -55,5 +72,20 @@ def test_map_to_callable(exit_name, op, arity, src, dst):
     ) as cc:
         legal = cc.compile(root, exit=exit_name, through=f"{exit_name}@legal", text=True)
         assert b'"kir.map"' not in legal
+        terminal = cc.compile(root, exit=exit_name, through=f"{exit_name}@callable", text=True)
+        assert b'"kir.map"' not in terminal
         package = json.loads(cc.compile(root, exit=exit_name))
         assert package["task"] if exit_name == "weft" else package["source"]
+
+
+@pytest.mark.parametrize("exit_name", ["triton", "cutile", "weft", "mojo", "bangc"])
+def test_unsupported_math_type_at_legal(exit_name):
+    from compilerinfra import Compiler
+    from conftest import resolve_compiler_library
+    options = target_options(exit_name)
+    options["arguments"] = [dict(shape=[8], strides=[1])] * 2
+    root = pointwise_ir("sin", 1, "f64", "f64")
+    with Compiler(resolve_compiler_library()) as base, base.derive(
+        {"exits": {exit_name: {"options": options}}}
+    ) as cc, pytest.raises(ValueError, match=exit_name+"@legal"):
+        cc.compile(root, exit=exit_name, through=exit_name+"@legal")

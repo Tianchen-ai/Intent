@@ -1,5 +1,6 @@
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "intentdsl/levels/algorithm/kir/ir/Permutation.h"
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
@@ -176,13 +177,15 @@ void rowTasks(Unit &);
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)
   bool tasks;
-  explicit Construct(bool tasks) : tasks(tasks) {}
+  int64_t vectorBits;
+  Construct(bool tasks, int64_t vectorBits) : tasks(tasks), vectorBits(vectorBits) {}
   void runOnOperation() final {
     getContext().getOrLoadDialect<intentdsl::cpu::CpuDialect>();
     if (!tasks) {
       auto fn = *getOperation().getOps<func::FuncOp>().begin();
       if (fn->hasAttr("kir.structured")) {
-        if (failed(intentdsl::kir::formElementwiseOwners(fn, "cpu")))
+        auto panels = intentdsl::kir::formPanelProgram(fn, "cpu", vectorBits / 32);
+        if (failed(panels) || (!*panels && failed(intentdsl::kir::formElementwiseOwners(fn, "cpu"))))
           signalPassFailure();
         return;
       }
@@ -204,6 +207,10 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
     }
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
     auto *loop = &fn.front().front();
+    if (loop->getName().getStringRef() == "cpu.panel_program") {
+      loop->emitError("panel tensor operations require CPU task instruction selection");
+      return signalPassFailure();
+    }
     OpBuilder b(loop);
     auto loc = loop->getLoc();
     bool owners = intentdsl::kir::orderedOwners(fn);
@@ -297,7 +304,7 @@ void bind(Unit &u) {
         {CapabilityDeclaration{name, cat, summary}, COMPILERINFRA_SOURCE});
   }
   u.dialects = [](DialectRegistry &r) {
-    r.insert<intentdsl::cpu::CpuDialect>();
+    r.insert<intentdsl::cpu::CpuDialect, mlir::tensor::TensorDialect>();
   };
   rowTasks(u);
   DecisionFamily f;
@@ -337,9 +344,11 @@ void bind(Unit &u) {
   for (StringRef phase : {"formed", "tasked", "buffers"})
     u.boundaries.push_back(
         {{phase.str(),
-          [phase](OpPassManager &pm, const TargetProfile &) {
-            if (phase != "buffers")
-              pm.addPass(std::make_unique<Construct>(phase == "tasked"));
+          [phase](OpPassManager &pm, const TargetProfile &p) {
+            if (phase != "buffers") {
+              auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
+              pm.addPass(std::make_unique<Construct>(phase == "tasked", machine ? machine->vectorBits : 0));
+            }
             return llvm::Error::success();
           },
           [phase](ModuleOp m, const TargetProfile &p) -> LogicalResult {
@@ -347,6 +356,8 @@ void bind(Unit &u) {
               return intentdsl::cpu::verifyTask(
                   m, p, phase == "tasked" ? "pending" : "private-values");
             auto fn = *m.getOps<func::FuncOp>().begin();
+            if (fn.front().front().getName().getStringRef() == "cpu.panel_program")
+              return intentdsl::kir::verifyPanelProgram(fn,"cpu");
             if (intentdsl::kir::orderedOwners(fn))
               return intentdsl::cpu::verifyOwnerGrain(fn, fn.front().front(),
                                                       p);

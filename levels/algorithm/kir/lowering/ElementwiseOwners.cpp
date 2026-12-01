@@ -68,13 +68,15 @@ LogicalResult formElementwiseOwners(func::FuncOp fn, StringRef dialect) {
         else if (!store && d.getAsInteger() == 1)
           indices.push_back(b.create<arith::ConstantIndexOp>(loc, 0));
         else
-          return op->emitError("broadcast extent is not proven by the signature");
+          return op->emitError(
+              "broadcast extent is not proven by the signature");
       }
       if (store)
-        b.create<memref::StoreOp>(loc, values.lookupOrDefault(op->getOperand(1)),
-                                  base, indices);
+        b.create<memref::StoreOp>(
+            loc, values.lookupOrDefault(op->getOperand(1)), base, indices);
       else
-        values.map(op->getResult(0), b.create<memref::LoadOp>(loc, base, indices));
+        values.map(op->getResult(0),
+                   b.create<memref::LoadOp>(loc, base, indices));
     } else if (n == "kir.constant") {
       auto a = dyn_cast<TypedAttr>(op->getAttr("value"));
       if (!a || isa<ShapedType>(a.getType()))
@@ -86,6 +88,13 @@ LogicalResult formElementwiseOwners(func::FuncOp fn, StringRef dialect) {
         scalar.addOperands(values.lookupOrDefault(v));
       scalar.addTypes(getElementTypeOrSelf(op->getResult(0).getType()));
       scalar.addAttributes(op->getAttrs());
+      StringRef opcode = op->getAttrOfType<StringAttr>("opcode").getValue();
+      auto fuse = fn->getAttrOfType<StringAttr>("kir.fp_contract");
+      if (!op->hasAttr("fastmath") && (!fuse || fuse.getValue() == "on") &&
+          (opcode == "add" || opcode == "mul" || opcode == "sub"))
+        scalar.addAttribute(
+            "fastmath", arith::FastMathFlagsAttr::get(
+                            fn.getContext(), arith::FastMathFlags::contract));
       values.map(op->getResult(0), b.create(scalar)->getResult(0));
     }
   }

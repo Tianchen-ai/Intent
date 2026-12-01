@@ -405,8 +405,50 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
   void runOnOperation() final {
     auto *ctx = &getContext();
     for(auto fn:getOperation().getOps<func::FuncOp>()) {
+      if (fn->hasAttr("kir.structured")) {
+        // The structured path carries only effective standard switches. The
+        // legacy semantic-reference records below belong to split-entry KIR.
+        auto configured =
+            policy.explicitFastMath || target->numerical.explicitFastMath;
+        if (!fn->hasAttr("kir.fp_contract")) {
+          bool fuse =
+              !configured || bitEnumContainsAll(policy.defaultFlags,
+                                                arith::FastMathFlags::contract);
+          fn->setAttr("kir.fp_contract",
+                      StringAttr::get(ctx, fuse ? "on" : "off"));
+        }
+        if (!fn->hasAttr("denormal-fp-math") &&
+            (policy.explicitDenormal || target->numerical.explicitDenormal))
+          fn->setAttr("denormal-fp-math",
+                      StringAttr::get(ctx, policy.denormalFpMath));
+        if (!fn->hasAttr("kir.normalization") && !policy.normalization.empty())
+          fn->setAttr("kir.normalization",
+                      StringAttr::get(ctx, policy.normalization));
+        if (!fn->hasAttr("kir.matmul_precision") &&
+            !policy.matmulPrecision.empty())
+          fn->setAttr("kir.matmul_precision",
+                      StringAttr::get(ctx, policy.matmulPrecision));
+        bool author = fn->hasAttr("kir.author_fastmath");
+        if (configured || author) {
+          auto flags =
+              author ? (fn->getAttrOfType<StringAttr>("kir.fp_contract") == "on"
+                            ? arith::FastMathFlags::fast
+                            : arith::FastMathFlags::none)
+                     : policy.defaultFlags;
+          fn.walk([&](Operation *op) {
+            if (op->getName().getStringRef() == "kir.map" &&
+                !op->hasAttr("fastmath") &&
+                isa<FloatType>(
+                    getElementTypeOrSelf(op->getOperand(0).getType())))
+              op->setAttr("fastmath",
+                          arith::FastMathFlagsAttr::get(ctx, flags));
+          });
+        }
+        continue;
+      }
       if (fn->hasAttr("kir.relaxed_normalization"))
-        fn->setAttr("kir.normalization", StringAttr::get(ctx, "online-eligible"));
+        fn->setAttr("kir.normalization",
+                    StringAttr::get(ctx, "online-eligible"));
       auto bind = [&](StringRef attr, StringRef name) {
         return target->bindSemantic(fn, attr, ("levels/algorithm/kir::" + name).str());
       };
@@ -457,7 +499,7 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
           return signalPassFailure();
         }
       }
-      if (fn->hasAttr("kir.structured")) continue;
+
       auto owner=cast<BlockArgument>(fn.front().front().getOperand(0)).getArgNumber();
       fn->setAttr("kir.domain_arg", IntegerAttr::get(IntegerType::get(ctx,64),owner));
       if(intentdsl::kir::matrixDomain(fn)){

@@ -1,5 +1,6 @@
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/Permutation.h"
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
@@ -24,11 +25,14 @@ void registerRealizer(Unit &);
 namespace {
 struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Form)
+  int64_t width;
+  explicit Form(int64_t width) : width(width) {}
   void runOnOperation() final {
     getContext().getOrLoadDialect<intentdsl::iblock::IblockDialect>();
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
     if (fn->hasAttr("kir.structured")) {
-      if (failed(intentdsl::kir::formElementwiseOwners(fn, "block")))
+      auto panels = intentdsl::kir::formPanelProgram(fn, "block", width);
+      if (failed(panels) || (!*panels && failed(intentdsl::kir::formElementwiseOwners(fn, "block"))))
         signalPassFailure();
       return;
     }
@@ -80,7 +84,7 @@ void bind(Unit &unit) {
         {CapabilityDeclaration{name, cat, summary}, COMPILERINFRA_SOURCE});
   }
   unit.dialects = [](DialectRegistry &r) {
-    r.insert<intentdsl::iblock::IblockDialect>();
+    r.insert<intentdsl::iblock::IblockDialect, mlir::tensor::TensorDialect>();
   };
   auto family = unit.qualify("structure");
   DecisionFamily f;
@@ -232,14 +236,22 @@ void bind(Unit &unit) {
           [phase](OpPassManager &pm, const TargetProfile &profile) {
             if (phase == "normalized")
               normalize(pm, profile);
-            if (phase == "formed")
-              pm.addPass(std::make_unique<Form>());
+            if (phase == "formed") {
+              auto *caps = profile.services.get<intentdsl::RowCapacity>();
+              auto width = caps && !caps->rows.empty() ? caps->rows.front().width : 0;
+              pm.addPass(std::make_unique<Form>(width));
+            }
             return llvm::Error::success();
           },
           [phase](ModuleOp m, const TargetProfile &profile) -> LogicalResult {
             if (auto funcs = m.getOps<func::FuncOp>();
                 llvm::hasSingleElement(funcs)) {
               auto fn = *funcs.begin();
+              if (!fn.empty() && !fn.front().empty() &&
+                  fn.front().front().getName().getStringRef() == "block.panel_program") {
+                if (phase == "formed") return intentdsl::kir::verifyPanelProgram(fn,"block");
+                return fn.emitError("panel tensor operations require block instruction selection");
+              }
               if (auto dm = fn->getAttr("denormal-fp-math")) {
                 auto s = dyn_cast<StringAttr>(dm);
                 if (!s || !intentdsl::kir::validDenormalMode(s.getValue()))

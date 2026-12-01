@@ -125,6 +125,13 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
   auto *args = doc->getAsArray();
   if (!args || args->size() != fn.getNumArguments())
     return fn.emitError("ordered argument count mismatch");
+  // The KIR map verifier already checked scalar signatures. Keep these source
+  // types until the chosen exit can diagnose its supported combinations.
+  bool hasMaps = op.walk([](Operation *inner) {
+                     return inner->getName().getStringRef() == "kir.map"
+                                ? WalkResult::interrupt()
+                                : WalkResult::advance();
+                   }).wasInterrupted();
   for (auto [i, v] : llvm::enumerate(fn.getArguments())) {
     auto *entry = (*args)[i].getAsObject();
     auto view = dyn_cast<MemRefType>(v.getType());
@@ -135,9 +142,24 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
     auto t = view ? view.getElementType() : v.getType();
     auto d = entry->getString("dtype");
     auto dir = entry->getString("direction");
+    std::string typeName;
+    llvm::raw_string_ostream os(typeName);
+    t.print(os);
+    StringRef canonicalName = typeName;
+    std::string unsignedName;
+    if (canonicalName.starts_with("ui")) {
+      unsignedName = ("u" + canonicalName.drop_front(2)).str();
+      canonicalName = unsignedName;
+    } else if (t.isInteger(1))
+      canonicalName = "bool";
+    else if (isa<Float8E4M3FNType>(t))
+      canonicalName = "f8e4m3fn";
+    else if (isa<Float8E5M2Type>(t))
+      canonicalName = "f8e5m2";
+    bool typedMap = hasMaps && d == canonicalName;
     if ((rank ? dir != "In" && dir != "Out" && dir != "InOut"
               : dir != "Scalar") ||
-        !((t.isF16() && d == "f16") || (t.isF32() && d == "f32") ||
+        !(typedMap || (t.isF16() && d == "f16") || (t.isF32() && d == "f32") ||
           (t.isBF16() && d == "bf16") || (t.isInteger(32) && d == "i32")))
       return fn.emitError("unsupported ordered argument type or direction");
   }

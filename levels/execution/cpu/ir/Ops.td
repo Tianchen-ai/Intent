@@ -13,6 +13,9 @@ def CPU_AllFiniteOp : Inst<"all_finite"> {
 }
 def CPU_WelfordOp : Inst<"welford", [Pure]> { let arguments=(ins AnyRankedTensor:$samples); let results=(outs AnyTuple:$summary); }
 def CPU_FieldOp : Inst<"field", [Pure]> { let arguments=(ins AnyTuple:$summary,I64Attr:$position); let results=(outs AnyType:$element); }
+def PanelProgram : Op<Cpu_Dialect, "panel_program", [SingleBlock, RecursiveMemoryEffects]> {
+  let regions = (region SizedRegion<1>:$body);
+}
 def Cpu_parallel : Inst<"parallel"> {
   let arguments = (ins AnyMemRef:$domain);
   let results = (outs);

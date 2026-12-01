@@ -8,6 +8,9 @@ def Iblock_Dialect : Dialect {
 }
 class Inst<string mnemonic, list<Trait> traits = []>
     : Op<Iblock_Dialect, mnemonic, traits>;
+def PanelProgram : Op<Iblock_Dialect, "panel_program", [SingleBlock, RecursiveMemoryEffects]> {
+  let regions = (region SizedRegion<1>:$body);
+}
 def Iblock_parallel : Inst<"parallel"> {
   let arguments = (ins AnyMemRef:$domain);
   let results = (outs);

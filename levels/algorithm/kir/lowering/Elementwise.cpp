@@ -1,6 +1,8 @@
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "PortableMath.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/StringSwitch.h"
 
@@ -13,19 +15,24 @@ struct Entry {
   StringLiteral native[5];
 };
 constexpr Entry entries[] = {
-#define ELEMENTWISE(name, op, tr, ct, weft, mojo, bang) \
+#define ELEMENTWISE(name, op, tr, ct, weft, mojo, bang)                        \
   {#name, op, {tr, ct, weft, mojo, bang}},
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.def"
 #undef ELEMENTWISE
 };
-constexpr StringLiteral targets[] = {"triton", "cutile", "weft", "mojo", "bangc"};
+constexpr StringLiteral targets[] = {"triton", "cutile", "weft", "mojo",
+                                     "bangc"};
 
 StringRef erfcName(MathTarget target) {
   switch (target) {
-  case MathTarget::Triton: return "triton_src.erfc";
-  case MathTarget::Mojo: return "mojo_row.erfc";
-  case MathTarget::BangC: return "bangc_src.erfc";
-  default: return {};
+  case MathTarget::Triton:
+    return "triton_src.erfc";
+  case MathTarget::Mojo:
+    return "mojo_row.erfc";
+  case MathTarget::BangC:
+    return "bangc_src.erfc";
+  default:
+    return {};
   }
 }
 
@@ -35,9 +42,10 @@ struct ScalarBuilder {
   Type in, out;
   arith::FastMathFlagsAttr flags;
 
-  ScalarBuilder(Operation *map) : map(map), b(map),
-      in(map->getOperand(0).getType()), out(map->getResult(0).getType()),
-      flags(map->getAttrOfType<arith::FastMathFlagsAttr>("fastmath")) {}
+  ScalarBuilder(Operation *map)
+      : map(map), b(map), in(map->getOperand(0).getType()),
+        out(map->getResult(0).getType()),
+        flags(map->getAttrOfType<arith::FastMathFlagsAttr>("fastmath")) {}
   Value op(StringRef name, ValueRange args, Type result) {
     OperationState state(map->getLoc(), name);
     state.addOperands(args);
@@ -60,19 +68,23 @@ struct ScalarBuilder {
     return b.create<arith::SelectOp>(map->getLoc(), cond, x, y);
   }
   Value castValue(Value v) {
-    if (in == out) return v;
+    if (in == out)
+      return v;
     if (out.isInteger(1)) {
-      if (isa<FloatType>(in)) return cmp(arith::CmpFPredicate::UNE, v, fp(0));
-      return b.create<arith::CmpIOp>(map->getLoc(), arith::CmpIPredicate::ne,
-                                     v, integer(0));
+      if (isa<FloatType>(in))
+        return cmp(arith::CmpFPredicate::UNE, v, fp(0));
+      return b.create<arith::CmpIOp>(map->getLoc(), arith::CmpIPredicate::ne, v,
+                                     integer(0));
     }
     if (in.isIndex() || out.isIndex())
       return in.isIntOrIndex() && out.isIntOrIndex()
-          ? op("arith.index_cast", v, out) : Value{};
+                 ? op("arith.index_cast", v, out)
+                 : Value{};
     bool i = isa<IntegerType>(in), j = isa<IntegerType>(out);
     if (i != j)
       return op(i ? (in.isInteger(1) ? "arith.uitofp" : "arith.sitofp")
-                  : "arith.fptosi", v, out);
+                  : "arith.fptosi",
+                v, out);
     bool widen = in.getIntOrFloatBitWidth() < out.getIntOrFloatBitWidth();
     if (!i && in.getIntOrFloatBitWidth() == out.getIntOrFloatBitWidth()) {
       auto wide = op("arith.extf", v, b.getF32Type());
@@ -80,19 +92,22 @@ struct ScalarBuilder {
     }
     return op(i ? (widen ? (in.isInteger(1) ? "arith.extui" : "arith.extsi")
                          : "arith.trunci")
-                : (widen ? "arith.extf" : "arith.truncf"), v, out);
+                : (widen ? "arith.extf" : "arith.truncf"),
+              v, out);
   }
-  // SWAR-free bit counts, valid at zero as required by math.ctlz/cttz.
+  // Parallel bit counts, including the all-zero input of math.ctlz/cttz.
   Value bits(StringRef kind, Value x) {
     unsigned width = in.getIntOrFloatBitWidth();
     Value one = integer(1);
     if (kind != "popcnt") {
       if (kind == "ctz") {
         Value prev = op("arith.subi", {x, one}, in);
-        x = op("arith.andi", {op("arith.xori", {x, integer(-1)}, in), prev}, in);
+        x = op("arith.andi", {op("arith.xori", {x, integer(-1)}, in), prev},
+               in);
       } else {
         for (unsigned shift = 1; shift < width; shift *= 2)
-          x = op("arith.ori", {x, op("arith.shrui", {x, integer(shift)}, in)}, in);
+          x = op("arith.ori", {x, op("arith.shrui", {x, integer(shift)}, in)},
+                 in);
         x = op("arith.xori", {x, integer(-1)}, in);
       }
     }
@@ -101,7 +116,8 @@ struct ScalarBuilder {
       uint64_t mask = UINT64_MAX / ((uint64_t(1) << shift) + 1);
       Value m = integer(static_cast<int64_t>(mask));
       Value lo = op("arith.andi", {x, m}, in);
-      Value hi = op("arith.andi", {op("arith.shrui", {x, integer(shift)}, in), m}, in);
+      Value hi =
+          op("arith.andi", {op("arith.shrui", {x, integer(shift)}, in), m}, in);
       x = op("arith.addi", {lo, hi}, in);
     }
     return x;
@@ -110,48 +126,84 @@ struct ScalarBuilder {
     StringRef n = entry.opcode, native = entry.native[unsigned(target)];
     auto args = map->getOperands();
     Value x = args.front();
-    if (n == "cast") return castValue(x);
-    if (n == "mask") return select(args[1], x, args[2]);
+    if (n == "cast")
+      return castValue(x);
+    if (in.isInteger(1) &&
+        (n == "clz" || n == "ctz" || n == "popcnt" || n == "shl" || n == "shr"))
+      return {};
+    if (n == "mask")
+      return select(args[1], x, args[2]);
+    if (n == "exp" && flags &&
+        bitEnumContainsAll(flags.getValue(), arith::FastMathFlags::afn) &&
+        (target == MathTarget::CuTile || target == MathTarget::Triton))
+      return op("math.exp2", op("arith.mulf", {x, fp(1.4426950408889634)}, in),
+                out);
     if (n == "invert" || n == "logical_not")
       return op("arith.xori", {x, integer(-1)}, out);
     if (n == "sigmoid") {
       // exp(-abs(x)) stays finite for every finite x, including the tails.
-      Value e = op("math.exp", op("arith.negf", op("math.absf", x, in), in), in);
+      Value e =
+          op("math.exp", op("arith.negf", op("math.absf", x, in), in), in);
       Value one = fp(1);
-      return op("arith.divf", {select(cmp(arith::CmpFPredicate::OGE, x, fp(0)), one, e),
-                               op("arith.addf", {one, e}, in)}, in);
+      return op("arith.divf",
+                {select(cmp(arith::CmpFPredicate::OGE, x, fp(0)), one, e),
+                 op("arith.addf", {one, e}, in)},
+                in);
     }
-    if (n == "isnan") return cmp(arith::CmpFPredicate::UNE, x, x);
+    if (n == "isnan")
+      return cmp(arith::CmpFPredicate::UNE, x, x);
     if (n == "isinf" || n == "isfinite")
-      return cmp(n == "isinf" ? arith::CmpFPredicate::OEQ : arith::CmpFPredicate::OLT,
-                 op("math.absf", x, in), fp(std::numeric_limits<double>::infinity()));
-    constexpr StringLiteral comparisons[] = {"eq","ne","lt","le","gt","ge"};
+      return cmp(
+          n == "isinf" ? arith::CmpFPredicate::OEQ : arith::CmpFPredicate::OLT,
+          op("math.absf", x, in), fp(std::numeric_limits<double>::infinity()));
+    constexpr StringLiteral comparisons[] = {"eq", "ne", "lt",
+                                             "le", "gt", "ge"};
     auto it = llvm::find(comparisons, n);
     if (it != std::end(comparisons)) {
       unsigned i = it - comparisons;
       using F = arith::CmpFPredicate;
-      constexpr F f[] = {F::OEQ,F::UNE,F::OLT,F::OLE,F::OGT,F::OGE};
+      constexpr F f[] = {F::OEQ, F::UNE, F::OLT, F::OLE, F::OGT, F::OGE};
       using I = arith::CmpIPredicate;
-      constexpr I s[] = {I::eq,I::ne,I::slt,I::sle,I::sgt,I::sge};
-      constexpr I u[] = {I::eq,I::ne,I::ult,I::ule,I::ugt,I::uge};
-      if (isa<FloatType>(in)) return cmp(f[i], x, args[1]);
-      return b.create<arith::CmpIOp>(map->getLoc(), in.isInteger(1) ? u[i] : s[i], x, args[1]);
+      constexpr I s[] = {I::eq, I::ne, I::slt, I::sle, I::sgt, I::sge};
+      constexpr I u[] = {I::eq, I::ne, I::ult, I::ule, I::ugt, I::uge};
+      if (isa<FloatType>(in))
+        return cmp(f[i], x, args[1]);
+      return b.create<arith::CmpIOp>(map->getLoc(),
+                                     in.isInteger(1) ? u[i] : s[i], x, args[1]);
     }
     if (in.isIntOrIndex()) {
-      if (n == "negate") return op("arith.subi", {integer(0), x}, in);
-      if (n == "bitcast" && in == out) return x;
+      if (n == "negate")
+        return op("arith.subi", {integer(0), x}, in);
+      if (n == "bitcast" && in == out)
+        return x;
       auto integerOp = llvm::StringSwitch<StringRef>(n)
-        .Case("add","arith.addi").Case("sub","arith.subi").Case("mul","arith.muli")
-        .Case("maximum","arith.maxsi").Case("minimum","arith.minsi")
-        .Case("abs","math.absi").Default("");
-      if (!integerOp.empty()) return op(integerOp, args, out);
-      if (n == "pow") return {};
+                           .Case("add", "arith.addi")
+                           .Case("sub", "arith.subi")
+                           .Case("mul", "arith.muli")
+                           .Default("");
+      if (n == "abs") {
+        Value zero = integer(0);
+        Value negative = b.create<arith::CmpIOp>(
+            map->getLoc(), arith::CmpIPredicate::slt, x, zero);
+        return select(negative, op("arith.subi", {zero, x}, in), x);
+      }
+      if (n == "minimum" || n == "maximum") {
+        Value y = args[1];
+        auto pred = n == "minimum" ? arith::CmpIPredicate::slt
+                                   : arith::CmpIPredicate::sgt;
+        return select(b.create<arith::CmpIOp>(map->getLoc(), pred, x, y), x, y);
+      }
+      if (!integerOp.empty())
+        return op(integerOp, args, out);
+      if (n == "pow")
+        return {};
     }
     if ((n == "clz" || n == "ctz" || n == "popcnt") && native.empty())
-      return in.isIndex() ? Value{} : bits(n,x);
-    if (n == "erfc")
-      return native.empty() ? Value{} : op(erfcName(target), args, out);
-    if (!native.empty()) return op(entry.standard, args, out);
+      return in.isIndex() ? Value{} : bits(n, x);
+    if (n == "erfc" && !native.empty())
+      return op(erfcName(target), args, out);
+    if (!native.empty())
+      return op(entry.standard, args, out);
     if ((n == "maximum" || n == "minimum" || n == "minimum_num") &&
         (target == MathTarget::Mojo || target == MathTarget::BangC)) {
       Value y = args[1];
@@ -159,27 +211,53 @@ struct ScalarBuilder {
       // extremum select the NaN operand explicitly.
       StringRef stdOp = n == "maximum" ? "arith.maxnumf" : "arith.minnumf";
       Value numeric = op(stdOp, args, out);
-      if (n == "minimum_num") return numeric;
-      return select(cmp(arith::CmpFPredicate::UNE,x,x), x,
-                    select(cmp(arith::CmpFPredicate::UNE,y,y), y, numeric));
+      if (n == "minimum_num")
+        return numeric;
+      return select(cmp(arith::CmpFPredicate::UNE, x, x), x,
+                    select(cmp(arith::CmpFPredicate::UNE, y, y), y, numeric));
     }
     if (n == "log2" && target == MathTarget::Weft)
-      return op("arith.mulf", {op("math.log", x, in), fp(1.4426950408889634)}, in);
-    if (n == "rsqrt") return op("arith.divf", {fp(1), op("math.sqrt", x, in)}, in);
+      return op("arith.mulf", {op("math.log", x, in), fp(1.4426950408889634)},
+                in);
+    if (n == "rsqrt")
+      return op("arith.divf", {fp(1), op("math.sqrt", x, in)}, in);
     if (n == "trunc") {
       Value floor = op("math.floor", x, in);
-      Value ceil = op("arith.negf", op("math.floor", op("arith.negf", x, in), in), in);
+      Value ceil =
+          op("arith.negf", op("math.floor", op("arith.negf", x, in), in), in);
       return select(cmp(arith::CmpFPredicate::OLT, x, fp(0)), ceil, floor);
     }
     if (n == "ceil")
-      return op("arith.negf", op("math.floor", op("arith.negf", x, in), in), in);
-    if (target == MathTarget::CuTile && (n == "atan" || n == "asin" || n == "acos")) {
-      if (n == "atan") return op("math.atan2", {x, fp(1)}, in);
-      Value s = op("math.sqrt", op("arith.mulf", {op("arith.subf",{fp(1),x},in),
-                                                  op("arith.addf",{fp(1),x},in)},in),in);
-      return n == "asin" ? op("math.atan2", {x,s}, in) : op("math.atan2",{s,x},in);
+      return op("arith.negf", op("math.floor", op("arith.negf", x, in), in),
+                in);
+    if (target == MathTarget::CuTile &&
+        (n == "atan" || n == "asin" || n == "acos")) {
+      if (n == "atan")
+        return op("math.atan2", {x, fp(1)}, in);
+      Value s = op("math.sqrt",
+                   op("arith.mulf",
+                      {op("arith.subf", {fp(1), x}, in),
+                       op("arith.addf", {fp(1), x}, in)},
+                      in),
+                   in);
+      return n == "asin" ? op("math.atan2", {x, s}, in)
+                         : op("math.atan2", {s, x}, in);
     }
-    return entry.standard.starts_with("arith.") ? op(entry.standard,args,out) : Value{};
+    if (n == "fma" &&
+        (target == MathTarget::CuTile || target == MathTarget::Weft)) {
+      // cuTile fuse_mul_addsub and Weft ConvertWeftToX86::binary fuse this
+      // single-use pair. Explicit fma requests one rounding in strict mode too.
+      auto contract = arith::FastMathFlagsAttr::get(
+          b.getContext(), arith::FastMathFlags::contract);
+      Value product = op("arith.mulf", {x, args[1]}, in);
+      Value sum = op("arith.addf", {product, args[2]}, in);
+      product.getDefiningOp()->setAttr("fastmath", contract);
+      sum.getDefiningOp()->setAttr("fastmath", contract);
+      return sum;
+    }
+    if (entry.standard.starts_with("arith."))
+      return op(entry.standard, args, out);
+    return expandBinary32(map, n);
   }
 };
 
@@ -192,10 +270,24 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
     if (auto name = erfcName(target); !name.empty())
       getContext().getOrLoadDialect(name.split('.').first);
     auto walk = getOperation().walk([&](Operation *op) {
-      if (op->getName().getStringRef() != "kir.map") return WalkResult::advance();
+      if (op->getName().getStringRef() != "kir.map")
+        return WalkResult::advance();
+      auto fn = op->getParentOfType<func::FuncOp>();
+      for (Type t : fn.getArgumentTypes()) {
+        auto elem = getElementTypeOrSelf(t);
+        if (!elem.isF32() && !elem.isSignlessInteger(32)) {
+          op->emitError() << targets[unsigned(target)]
+                          << "@legal: unsupported pointwise ABI element "
+                          << elem;
+          return WalkResult::interrupt();
+        }
+      }
       auto name = op->getAttrOfType<StringAttr>("opcode").getValue();
-      auto spec = llvm::find_if(entries, [&](const Entry &e) { return e.opcode == name; });
-      auto supportedType = [](Type t){return t.isF32() || t.isSignlessInteger(32) || t.isInteger(1);};
+      auto spec = llvm::find_if(
+          entries, [&](const Entry &e) { return e.opcode == name; });
+      auto supportedType = [](Type t) {
+        return t.isF32() || t.isSignlessInteger(32) || t.isInteger(1);
+      };
       bool supported = llvm::all_of(op->getOperandTypes(), supportedType) &&
                        supportedType(op->getResult(0).getType());
       auto sat = op->getAttrOfType<BoolAttr>("saturate");
@@ -204,14 +296,16 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
         v = ScalarBuilder(op).lower(*spec, target);
       if (!v) {
         op->emitError() << targets[unsigned(target)] << "@legal cannot lower "
-                        << name << " with " << op->getOperandTypes() << " -> " << op->getResultTypes();
+                        << name << " with " << op->getOperandTypes() << " -> "
+                        << op->getResultTypes();
         return WalkResult::interrupt();
       }
       op->replaceAllUsesWith(ValueRange{v});
       op->erase();
       return WalkResult::advance();
     });
-    if (walk.wasInterrupted()) signalPassFailure();
+    if (walk.wasInterrupted())
+      signalPassFailure();
   }
 };
 } // namespace
@@ -221,39 +315,42 @@ void legalizeElementwise(OpPassManager &pm, MathTarget target) {
 }
 StringRef weftMathKind(StringRef standardOp) {
   for (const Entry &e : entries)
-    if (e.standard == standardOp) return e.native[unsigned(MathTarget::Weft)];
+    if (e.standard == standardOp)
+      return e.native[unsigned(MathTarget::Weft)];
   return {};
 }
 void registerElementwisePrinter(TerminalPrinter &p, MathTarget target) {
-  StringRef assign = target == MathTarget::Mojo ? "var $r0 = " :
-                     target == MathTarget::BangC ? "float $r0 = " : "$r0 = ";
+  StringRef assign = target == MathTarget::Mojo    ? "var $r0 = "
+                     : target == MathTarget::BangC ? "float $r0 = "
+                                                   : "$r0 = ";
   auto expr = [&](StringRef op, StringRef rhs) {
-    p.operations[op.str()] = PrintRule::format((assign + rhs +
-                (target == MathTarget::BangC ? ";" : "")).str());
+    p.operations[op.str()] = PrintRule::format(
+        (assign + rhs + (target == MathTarget::BangC ? ";" : "")).str());
   };
   expr("arith.negf", "-$0");
   if (target == MathTarget::Triton)
-    expr("arith.maximumf", "tl.maximum($operands,propagate_nan=tl.PropagateNan.ALL)");
+    expr("arith.maximumf",
+         "tl.maximum($operands,propagate_nan=tl.PropagateNan.ALL)");
   if (target == MathTarget::CuTile)
     expr("arith.maximumf", "ct.maximum($operands,propagate_nan=True)");
   if (target == MathTarget::Mojo) {
-    expr("arith.maxnumf", "external_call[\"fmaxf\", Float32]($operands)");
+    // The installed SIMD rule also handles packed maximums.
     expr("arith.minnumf", "external_call[\"fminf\", Float32]($operands)");
   }
   for (const Entry &e : entries) {
     auto spelling = e.native[unsigned(target)];
-    if (spelling.empty()) continue;
-    StringRef op = e.opcode == "erfc" ? erfcName(target) : StringRef(e.standard);
-    if (op.empty() || p.operations.count(op.str())) continue;
+    if (spelling.empty())
+      continue;
+    StringRef op =
+        e.opcode == "erfc" ? erfcName(target) : StringRef(e.standard);
+    if (op.empty() || p.operations.count(op.str()))
+      continue;
     std::string call = spelling.str() + "($operands)";
     if (target == MathTarget::Mojo) {
       // Scalar f32 libm ABI also covers functions outside std.math.
-      auto cname = e.native[unsigned(MathTarget::BangC)];
-      if (!cname.empty())
-        call = "external_call[\"" + cname.str() + "\", Float32]($operands)";
+      call = "external_call[\"" + spelling.str() + "\", Float32]($operands)";
       call = "var $r0 = " + call;
-    }
-    else if (target == MathTarget::BangC)
+    } else if (target == MathTarget::BangC)
       call = "float $r0 = " + call + ";";
     else
       call = "$r0 = " + call;

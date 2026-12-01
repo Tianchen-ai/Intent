@@ -403,6 +403,7 @@ struct OrderedLowerer {
       : fn(fn), space(space), b(b), loc(loc), batch(batch) {}
 
   static std::string scalarType(Type t) {
+    if (t.isF64()) return "f64";
     if (t.isIndex())
       return "index";
     if (t.isF32())
@@ -4208,6 +4209,16 @@ struct OrderedLowerer {
                                   ? vectorType(op.getResult(0))
                                   : scalarType(op.getResult(0).getType());
           res = castOp(val(0), dstTy);
+        } else if (name == "arith.extui" || name == "arith.extsi" || name == "arith.uitofp") {
+          auto in = val(0);
+          if (name != "arith.extsi" && in.type == "si32")
+            in = castOp(in, "ui32");
+          res = castOp(in, scalarType(op.getResult(0).getType()));
+        } else if (name == "arith.shrui" && !isa<ShapedType>(op.getResult(0).getType())) {
+          auto a = val(0);
+          std::string unsignedTy = a.type == "si64" ? "ui64" : "ui32";
+          auto ua = castOp(a,unsignedTy), ub = castOp(val(1),unsignedTy);
+          res = castOp(bin("shr",ua,ub,unsignedTy),a.type);
         } else if (name == "arith.bitcast") {
           auto dest = isa<RankedTensorType>(op.getResult(0).getType())
                           ? vectorType(op.getResult(0)) : scalarType(op.getResult(0).getType());
