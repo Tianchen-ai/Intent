@@ -180,6 +180,9 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
   auto partition = [&](BlockArgument view, ValueRange coordinates) {
     SmallVector<unsigned> projection;
     for (auto [i, iv] : llvm::enumerate(body.getArguments())) {
+      // A statically singleton owner cannot overlap another owner, including
+      // when it publishes a scan result and a differently shaped final state.
+      if (bounds[i].getAsInteger()==1) continue;
       auto pos = llvm::find(coordinates, iv);
       if (pos == coordinates.end())
         return false;

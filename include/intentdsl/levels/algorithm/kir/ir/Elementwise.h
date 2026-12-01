@@ -1,5 +1,6 @@
 #pragma once
 #include "compilerinfra/Terminal.h"
+#include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/PassManager.h"
 
@@ -14,6 +15,8 @@ mlir::FailureOr<bool> formPanelProgram(mlir::func::FuncOp,
                                        int64_t segmentWidth);
 mlir::LogicalResult verifyPanelProgram(mlir::func::FuncOp,
                                        llvm::StringRef dialect);
+void lowerPanelOwners(mlir::OpPassManager &, llvm::StringRef, const CallFacts *);
+void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width);
 enum class MathTarget { Triton, CuTile, Weft, Mojo, BangC };
 void legalizeElementwise(mlir::OpPassManager &, MathTarget);
 void legalizeArithmetic(mlir::OpPassManager &, MathTarget);

@@ -3,6 +3,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Pass/Pass.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 namespace intentdsl::kir {
@@ -589,7 +590,7 @@ LogicalResult verifyPanelProgram(func::FuncOp fn, StringRef dialect) {
           slice->getBlock() == loop.getBody();
     });
   }
-  if (!hasPanel)
+  if (!hasPanel && !fn->hasAttr("kir.strict_numerics") && fn->getAttrOfType<StringAttr>("kir.normalization")!="source")
     return program.emitError(
         "expected a state-carrying panel loop with tensor slices");
   return success();
@@ -639,7 +640,7 @@ FailureOr<bool> formPanelProgram(func::FuncOp fn, StringRef dialect,
       return failure();
     changed = true;
   }
-  if (!changed)
+  if (!changed && !(strict && llvm::any_of(fn.front(),[](Operation &op){return matrixProduct(&op).has_value();})))
     return false;
   auto &bb = fn.front();
   SmallVector<Operation *> ordered;
@@ -660,5 +661,23 @@ FailureOr<bool> formPanelProgram(func::FuncOp fn, StringRef dialect,
   b.create(OperationState(fn.getLoc(), (dialect + ".end").str()));
   fn->removeAttr("kir.structured");
   return true;
+}
+namespace {
+struct BuildPanels : PassWrapper<BuildPanels, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BuildPanels)
+  std::string dialect;
+  int64_t width;
+  BuildPanels(StringRef d,int64_t width):dialect(d),width(width){}
+  void runOnOperation() final {
+    getContext().getOrLoadDialect(dialect);
+    for (auto fn:getOperation().getOps<func::FuncOp>()) {
+      if (fn->hasAttr("kir.structured") && failed(formPanelProgram(fn,dialect,width)))
+        return signalPassFailure();
+    }
+  }
+};
+}
+void buildPanels(OpPassManager &pm,StringRef dialect,int64_t width) {
+  pm.addPass(std::make_unique<BuildPanels>(dialect,width));
 }
 } // namespace intentdsl::kir

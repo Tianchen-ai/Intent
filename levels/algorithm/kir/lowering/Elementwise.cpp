@@ -275,7 +275,7 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       auto fn = op->getParentOfType<func::FuncOp>();
       for (Type t : fn.getArgumentTypes()) {
         auto elem = getElementTypeOrSelf(t);
-        if (!elem.isF32() && !elem.isSignlessInteger(32)) {
+        if (!elem.isF32() && !elem.isF16() && !elem.isBF16() && !elem.isSignlessInteger(32)) {
           op->emitError() << targets[unsigned(target)]
                           << "@legal: unsupported pointwise ABI element "
                           << elem;
@@ -286,7 +286,7 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       auto spec = llvm::find_if(
           entries, [&](const Entry &e) { return e.opcode == name; });
       auto supportedType = [](Type t) {
-        return t.isF32() || t.isSignlessInteger(32) || t.isInteger(1);
+        return t.isF32() || t.isIndex() || t.isSignlessInteger(32) || t.isInteger(1);
       };
       bool supported = llvm::all_of(op->getOperandTypes(), supportedType) &&
                        supportedType(op->getResult(0).getType());

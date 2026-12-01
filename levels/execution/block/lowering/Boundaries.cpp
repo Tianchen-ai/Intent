@@ -25,17 +25,16 @@ void registerRealizer(Unit &);
 namespace {
 struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Form)
-  int64_t width;
-  explicit Form(int64_t width) : width(width) {}
+
   void runOnOperation() final {
     getContext().getOrLoadDialect<intentdsl::iblock::IblockDialect>();
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
     if (fn->hasAttr("kir.structured")) {
-      auto panels = intentdsl::kir::formPanelProgram(fn, "block", width);
-      if (failed(panels) || (!*panels && failed(intentdsl::kir::formElementwiseOwners(fn, "block"))))
+      if (failed(intentdsl::kir::formElementwiseOwners(fn, "block")))
         signalPassFailure();
       return;
     }
+    if (fn.front().front().getName().getStringRef()=="block.owner_space") return;
     getOperation().walk<WalkOrder::PostOrder>([](Operation *op) {
       if (op->getName().getDialectNamespace() != "kir")
         return;
@@ -230,16 +229,20 @@ void bind(Unit &unit) {
                            COMPILERINFRA_SOURCE});
   registerStrategies(unit);
   registerRealizer(unit);
-  for (StringRef phase : {"formed", "decided", "realized", "normalized"}) {
+  for (StringRef phase : {"panels", "formed", "decided", "realized", "normalized"}) {
     unit.boundaries.push_back(
         {{phase.str(),
           [phase](OpPassManager &pm, const TargetProfile &profile) {
             if (phase == "normalized")
               normalize(pm, profile);
-            if (phase == "formed") {
+            if (phase == "panels") {
               auto *caps = profile.services.get<intentdsl::RowCapacity>();
               auto width = caps && !caps->rows.empty() ? caps->rows.front().width : 0;
-              pm.addPass(std::make_unique<Form>(width));
+              intentdsl::kir::buildPanels(pm,"block",width);
+            }
+            if (phase=="formed") {
+              intentdsl::kir::lowerPanelOwners(pm,"block",profile.services.get<intentdsl::CallFacts>());
+              pm.addPass(std::make_unique<Form>());
             }
             return llvm::Error::success();
           },
@@ -249,9 +252,10 @@ void bind(Unit &unit) {
               auto fn = *funcs.begin();
               if (!fn.empty() && !fn.front().empty() &&
                   fn.front().front().getName().getStringRef() == "block.panel_program") {
-                if (phase == "formed") return intentdsl::kir::verifyPanelProgram(fn,"block");
+                if (phase == "panels") return intentdsl::kir::verifyPanelProgram(fn,"block");
                 return fn.emitError("panel tensor operations require block instruction selection");
               }
+              if (phase=="panels") return success();
               if (auto dm = fn->getAttr("denormal-fp-math")) {
                 auto s = dyn_cast<StringAttr>(dm);
                 if (!s || !intentdsl::kir::validDenormalMode(s.getValue()))

@@ -33,6 +33,7 @@
       "parent": "kir@canonical",
       "contract": "Parameterized block program",
       "boundaries": [
+        "panels",
         "formed",
         "decided",
         "realized",
@@ -45,6 +46,7 @@
       "parent": "kir@canonical",
       "contract": "Isolated row tasks over structured SSA values",
       "boundaries": [
+        "panels",
         "formed",
         "tasked",
         "buffers"

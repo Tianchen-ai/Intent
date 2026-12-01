@@ -4237,6 +4237,10 @@ struct OrderedLowerer {
                      {b.getNamedAttr("op_kind", b.getStringAttr("bitcast")),
                       b.getNamedAttr("in_type", b.getStringAttr(in.type)),
                       b.getNamedAttr("val_type", b.getStringAttr(dest))})->getResult(0), dest};
+        } else if (name=="arith.minsi" || name=="arith.maxsi") {
+          auto x=val(0), y=val(1);
+          auto sx=x.type=="index"?castOp(x,"si64"):x, sy=y.type=="index"?castOp(y,"si64"):y;
+          res=sel(cmp(name=="arith.minsi"?"lt":"gt",sx,sy,"i1"),x,y,x.type);
         } else if (name == "arith.maxnumf" || name == "arith.maximumf" ||
                    name == "arith.minnumf" || name == "arith.minimumf") {
           res = bin(intentdsl::kir::weftMathKind(name), val(0), val(1), val(0).type);

@@ -177,18 +177,17 @@ void rowTasks(Unit &);
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)
   bool tasks;
-  int64_t vectorBits;
-  Construct(bool tasks, int64_t vectorBits) : tasks(tasks), vectorBits(vectorBits) {}
+  explicit Construct(bool tasks) : tasks(tasks) {}
   void runOnOperation() final {
     getContext().getOrLoadDialect<intentdsl::cpu::CpuDialect>();
     if (!tasks) {
       auto fn = *getOperation().getOps<func::FuncOp>().begin();
       if (fn->hasAttr("kir.structured")) {
-        auto panels = intentdsl::kir::formPanelProgram(fn, "cpu", vectorBits / 32);
-        if (failed(panels) || (!*panels && failed(intentdsl::kir::formElementwiseOwners(fn, "cpu"))))
+        if (failed(intentdsl::kir::formElementwiseOwners(fn, "cpu")))
           signalPassFailure();
         return;
       }
+      if (fn.front().front().getName().getStringRef()=="cpu.owner_space") return;
       getOperation().walk<WalkOrder::PostOrder>([](Operation *op) {
         if (op->getName().getDialectNamespace() != "kir")
           return;
@@ -341,17 +340,26 @@ void bind(Unit &u) {
           return intentdsl::cpu::realizeLocalValues(op, v, p, rw);
         }},
        COMPILERINFRA_SOURCE});
-  for (StringRef phase : {"formed", "tasked", "buffers"})
+  for (StringRef phase : {"panels", "formed", "tasked", "buffers"})
     u.boundaries.push_back(
         {{phase.str(),
           [phase](OpPassManager &pm, const TargetProfile &p) {
-            if (phase != "buffers") {
-              auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
-              pm.addPass(std::make_unique<Construct>(phase == "tasked", machine ? machine->vectorBits : 0));
+            if (phase=="panels") {
+              auto *machine=p.services.get<intentdsl::cpu::RowMachine>();
+              intentdsl::kir::buildPanels(pm,"cpu",machine?machine->vectorBits/32:0);
+            } else if (phase!="buffers") {
+              if (phase=="formed") intentdsl::kir::lowerPanelOwners(pm,"cpu",p.services.get<intentdsl::CallFacts>());
+              pm.addPass(std::make_unique<Construct>(phase=="tasked"));
             }
             return llvm::Error::success();
           },
           [phase](ModuleOp m, const TargetProfile &p) -> LogicalResult {
+            if (phase=="panels") {
+              auto fn=*m.getOps<func::FuncOp>().begin();
+              if (fn.front().front().getName().getStringRef()=="cpu.panel_program")
+                return intentdsl::kir::verifyPanelProgram(fn,"cpu");
+              return success();
+            }
             if (phase != "formed")
               return intentdsl::cpu::verifyTask(
                   m, p, phase == "tasked" ? "pending" : "private-values");

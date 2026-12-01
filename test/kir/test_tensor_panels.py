@@ -24,7 +24,7 @@ def test_formed_panels(exit_name, node, program):
     with Compiler(resolve_compiler_library()) as base, base.derive(
         {"exits":{exit_name:{"options":options}}}
     ) as cc:
-        ir = cc.compile(root, exit=exit_name, through=node+"@formed", text=True).decode()
+        ir = cc.compile(root, exit=exit_name, through=node+"@panels", text=True).decode()
     assert node+".panel_program" in ir and "scf.for" in ir and "tensor.extract_slice" in ir
     assert "kir.region_fold" not in ir and "kir.region_scan" not in ir
     if program=="region_scan":
@@ -45,7 +45,7 @@ def test_batched_attention_companion(element, exit_name, node):
     opts = target_options(exit_name)
     opts["arguments"] = [dict(shape=s,strides=[math.prod(s[i+1:]) for i in range(len(s))]) for s in shapes]
     with Compiler(resolve_compiler_library()) as base, base.derive({"exits":{exit_name:{"options":opts}}}) as cc:
-        ir=cc.compile(root,exit=exit_name,through=node+"@formed",text=True).decode()
+        ir=cc.compile(root,exit=exit_name,through=node+"@panels",text=True).decode()
     prefix, loop=ir.split("scf.for",1)
     assert "kir.tensor_contract" not in prefix
     assert loop.count('"kir.tensor_contract"') == 2
