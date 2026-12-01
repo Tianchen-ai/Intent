@@ -156,9 +156,8 @@ def test_no_source_generating_sibling_or_histogram_dispatch():
 
 @I.kernel
 def square(x: I.In[I.f32, ("M", "N")], y: I.Out[I.f32, ("M", "N")]):
-    for r in I.parallel(x.dim(0)):
-        row = x[r, :]
-        y[r, :] = row * row
+    row = x[:, :]
+    y[:, :] = row * row
 
 
 @I.program

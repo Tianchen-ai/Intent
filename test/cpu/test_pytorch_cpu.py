@@ -8,8 +8,7 @@ import intentdsl as I
 
 @I.kernel
 def _sq_fwd(x: I.In[I.f32, ("M", "N")], y: I.Out[I.f32, ("M", "N")]):
-    for r in I.parallel(x.dim(0)):
-        y[r, :] = x[r, :] * x[r, :]
+    y[:, :] = x[:, :] * x[:, :]
 
 
 @I.kernel
@@ -18,8 +17,7 @@ def _sq_bwd(
     dy: I.In[I.f32, ("M", "N")],
     dx: I.Out[I.f32, ("M", "N")],
 ):
-    for r in I.parallel(x.dim(0)):
-        dx[r, :] = (x[r, :] + x[r, :]) * dy[r, :]
+    dx[:, :] = (x[:, :] + x[:, :]) * dy[:, :]
 
 
 @pytest.mark.parametrize("backend", ("weft", "mojo"))

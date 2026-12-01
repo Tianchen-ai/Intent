@@ -22,9 +22,8 @@ def _relu_add(
     bias: I.In[I.f32, ("M", "N")],
     y: I.Out[I.f32, ("M", "N")],
 ):
-    for r in I.parallel(x.dim(0)):
-        v = x[r, :] + bias[r, :]
-        y[r, :] = I.maximum(v, I.cast(0, I.f32))
+    v = x[:, :] + bias[:, :]
+    y[:, :] = I.maximum(v, I.cast(0, I.f32))
 
 
 def test_mlu_pytorch_eager_and_device_guard():

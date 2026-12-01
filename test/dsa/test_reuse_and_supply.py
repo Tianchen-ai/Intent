@@ -1,5 +1,7 @@
 """Minimal reproducers for DSA ReuseFragments conservative replay & invalidation."""
 
+from imported_kir import imported_ir
+
 import os
 import pytest
 
@@ -125,7 +127,9 @@ def test_mlu370_supply_cost_prefers_single_step_batch_over_multi_step_double_buf
             ],
         )
         with Compiler(library) as base, base.derive({"exits": {"bangc": {"options": opts}}}) as comp:
-            _, report = comp.compile_measured(base.root_ir(E.layer_norm.source), exit="bangc")
+            checkpoint, _ = comp.compile(imported_ir("layer_norm"), exit="bangc",
+                                         through="kir@imported", explain=True)
+            _, report = comp.compile(checkpoint, after="kir@imported", exit="bangc", explain=True)
         chosen = [
             ev["details"]
             for ev in report["events"]
@@ -159,8 +163,7 @@ def test_quotient_narrowing_keeps_negative_zero_and_subnormals(reciprocal):
 
     source = b"""@I.kernel
 def divide(x: I.In[I.f32, ("M","N")], y: I.In[I.f32, ("M","N")], out: I.Out[I.f16, ("M","N")]):
-    for i in I.parallel(x.dim(0)):
-        out[i,:] = I.cast(x[i,:] / y[i,:], I.f16)
+    out[:,:] = I.cast(x[:,:] / y[:,:], I.f16)
 """
     if reciprocal:
         source = source.replace(b"x[i,:] / y[i,:]", b"I.fdiv(x[i,:], y[i,:], approximate=True)")
