@@ -13,6 +13,10 @@ def TwoOfFour : StorageFormat<"TwoOfFour", "sparse_2_4">;
 
 class CanonicalOp<string mnemonic, list<Trait> traits = []>
     : Inst<mnemonic, !listconcat([NativeOpTrait<"IsCanonicalKIR">], traits)>;
+def Constant : CanonicalOp<"constant", [Pure]> {
+  let arguments = (ins AnyAttr:$value);
+  let results = (outs AnyType:$result);
+}
 def Map : CanonicalOp<"map", [Pure]> {
   let arguments = (ins Variadic<AnyType>:$inputs, StrAttr:$opcode);
   let results = (outs AnyType:$value);

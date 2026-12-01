@@ -1,5 +1,3 @@
-#include "SharedPartials.h"
-#include "intentdsl/levels/algorithm/kir/ir/SiblingFold.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -351,8 +349,7 @@ LogicalResult verifyLogicalRows(ModuleOp module,StringRef dialect,bool canonical
   if (!llvm::hasSingleElement(funcs))
     return module.emitError("expected one author kernel");
   auto fn = *funcs.begin();
-  if (fn->hasAttr("kir.structured"))
-    return verifyStructuredKernel(fn);
+
   if (auto permission = fn->getAttr("kir.relaxed_normalization");
       permission && !isa<UnitAttr>(permission))
     return fn.emitError("kir.relaxed_normalization must be a unit attribute");
@@ -405,198 +402,71 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
   void runOnOperation() final {
     auto *ctx = &getContext();
     for(auto fn:getOperation().getOps<func::FuncOp>()) {
-      if (fn->hasAttr("kir.structured")) {
-        auto configured =
-            policy.explicitFastMath || target->numerical.explicitFastMath;
-        bool strict = fn->hasAttr("kir.strict_numerics") ||
-                      (configured &&
-                       policy.defaultFlags == arith::FastMathFlags::none);
-        if (strict)
-          fn->setAttr("kir.strict_numerics", UnitAttr::get(ctx));
-        if (strict) {
-          fn->setAttr("kir.fp_contract", StringAttr::get(ctx, "off"));
-        } else if (!fn->hasAttr("kir.fp_contract")) {
-          bool fuse =
-              !configured || bitEnumContainsAll(policy.defaultFlags,
-                                                arith::FastMathFlags::contract);
-          fn->setAttr("kir.fp_contract",
-                      StringAttr::get(ctx, fuse ? "on" : "off"));
-        }
-        if (!fn->hasAttr("denormal-fp-math") &&
-            (policy.explicitDenormal || target->numerical.explicitDenormal))
-          fn->setAttr("denormal-fp-math",
-                      StringAttr::get(ctx, policy.denormalFpMath));
-        if (strict) {
-          fn->setAttr("kir.normalization", StringAttr::get(ctx, "source"));
-        } else if (!fn->hasAttr("kir.normalization")) {
-          fn->setAttr("kir.normalization",
-                      StringAttr::get(ctx, policy.normalization.empty()
-                                               ? "online-eligible"
-                                               : policy.normalization));
-        }
-        if (!fn->hasAttr("kir.matmul_precision"))
-          fn->setAttr("kir.matmul_precision",
-                      StringAttr::get(ctx, policy.matmulPrecision.empty() ? "highest" : policy.matmulPrecision));
-        bool preserve =
-            fn->hasAttr("denormal-fp-math") && !allowsSubnormalFlush(fn);
-        for (StringRef attr : {"kir.f16_dot", "kir.bf16_dot", "kir.fp8_dot"})
-          if (!fn->hasAttr(attr))
-            fn->setAttr(attr, StringAttr::get(ctx, strict     ? "fp32-product"
-                                                   : preserve ? "source"
-                                                              : "native"));
-        bool author = fn->hasAttr("kir.author_fastmath");
-        if (configured || author) {
-          ctx->getOrLoadDialect<arith::ArithDialect>();
-          auto flags =
-              author ? (fn->getAttrOfType<StringAttr>("kir.fp_contract") == "on"
-                            ? arith::FastMathFlags::fast
-                            : arith::FastMathFlags::none)
-                     : policy.defaultFlags;
-          fn.walk([&](Operation *op) {
-            auto code = op->getAttrOfType<StringAttr>("opcode");
-            if (op->getName().getStringRef() == "kir.map" &&
-                !op->hasAttr("fastmath") && code && code != "select" &&
-                code != "mask" && code != "cast" && code != "bitcast" &&
-                isa<FloatType>(
-                    getElementTypeOrSelf(op->getOperand(0).getType())) &&
-                isa<FloatType>(
-                    getElementTypeOrSelf(op->getResult(0).getType())))
-              op->setAttr("fastmath",
-                          arith::FastMathFlagsAttr::get(ctx, flags));
-          });
-        }
-        continue;
+      auto configured =
+          policy.explicitFastMath || target->numerical.explicitFastMath;
+      bool strict = fn->hasAttr("kir.strict_numerics") ||
+                    (configured &&
+                     policy.defaultFlags == arith::FastMathFlags::none);
+      if (strict)
+        fn->setAttr("kir.strict_numerics", UnitAttr::get(ctx));
+      if (strict) {
+        fn->setAttr("kir.fp_contract", StringAttr::get(ctx, "off"));
+      } else if (!fn->hasAttr("kir.fp_contract")) {
+        bool fuse =
+            !configured || bitEnumContainsAll(policy.defaultFlags,
+                                              arith::FastMathFlags::contract);
+        fn->setAttr("kir.fp_contract",
+                    StringAttr::get(ctx, fuse ? "on" : "off"));
       }
-      if (fn->hasAttr("kir.relaxed_normalization"))
+      if (!fn->hasAttr("denormal-fp-math") &&
+          (policy.explicitDenormal || target->numerical.explicitDenormal))
+        fn->setAttr("denormal-fp-math",
+                    StringAttr::get(ctx, policy.denormalFpMath));
+      if (strict) {
+        fn->setAttr("kir.normalization", StringAttr::get(ctx, "source"));
+      } else if (!fn->hasAttr("kir.normalization")) {
         fn->setAttr("kir.normalization",
-                    StringAttr::get(ctx, "online-eligible"));
-      auto bind = [&](StringRef attr, StringRef name) {
-        return target->bindSemantic(fn, attr, ("levels/algorithm/kir::" + name).str());
-      };
-      for (auto [attr, ref] : {std::pair{"denormal-fp-math", "denormal"},
-                               {"kir.normalization", "normalization"},
-                               {"kir.matmul_precision", "matmul-precision"},
-                               {"kir.division", "division"}}) {
-        if (auto err = bind(attr, ref)) {
-          fn.emitError() << llvm::toString(std::move(err));
-          return signalPassFailure();
-        }
+                    StringAttr::get(ctx, policy.normalization.empty()
+                                             ? "online-eligible"
+                                             : policy.normalization));
       }
-      if (target->semanticDefaults.count("levels/algorithm/kir::" + target->name + "-fp-contract")) {
-        if (auto err = bind("kir.fp_contract", target->name + "-fp-contract")) {
-          fn.emitError() << llvm::toString(std::move(err));
-          return signalPassFailure();
-        }
-      }
-      auto expRef = "exits/" + target->name + "::exp-accuracy";
-      if (target->semanticDefaults.count(expRef)) {
-        if (auto err = target->bindSemantic(fn, "kir.exp_accuracy", expRef)) {
-          fn.emitError() << llvm::toString(std::move(err));
-          return signalPassFailure();
-        }
-      }
-      for (StringRef format : {"bf16", "f16", "fp8"}) {
-        auto native =
-            "exits/" + target->name + "::" + format.str() + "-dot-denormal";
-        if (!target->semanticDefaults.count(native))
-          continue;
-        auto attr = "kir." + format.str() + "_dot";
-        auto bindings = fn->getAttrOfType<DictionaryAttr>("ci.semantics");
-        auto authorValue = [&](StringRef attr) {
-          auto entry = bindings.getAs<DictionaryAttr>(attr);
-          return entry && entry.getAs<StringAttr>("source") == "author";
-        };
-        if ((authorValue("kir.matmul_precision") &&
-             fn->getAttrOfType<StringAttr>("kir.matmul_precision") ==
-                 "highest") ||
-            (authorValue("kir.fp_contract") &&
-             fn->getAttrOfType<StringAttr>("kir.fp_contract") == "off"))
-          fn->setAttr(attr, StringAttr::get(ctx, "fp32-product"));
-        else if (authorValue("denormal-fp-math") &&
-                 !compilerinfra::allowsSubnormalFlush(fn))
-          fn->setAttr(attr, StringAttr::get(ctx, "source"));
-        if (auto err = target->bindSemantic(fn, attr, native)) {
-          fn.emitError() << llvm::toString(std::move(err));
-          return signalPassFailure();
-        }
-      }
-      auto owner=cast<BlockArgument>(fn.front().front().getOperand(0)).getArgNumber();
-      fn->setAttr("kir.domain_arg", IntegerAttr::get(IntegerType::get(ctx,64),owner));
-      if(intentdsl::kir::matrixDomain(fn)){
-        auto &body=fn.front().front().getRegion(0).front();
-        for(auto &op:llvm::make_early_inc_range(llvm::reverse(body))){
-          // KIR's contraction expressions read immutable inputs. Only the
-          // publication writes, and its complete operand chain is live.
-          if (auto type = intentdsl::kir::storageFormat(op))
-            op.setAttr("kir.storage", TypeAttr::get(type));
-          if(op.getNumResults()==1 && op.getResult(0).use_empty()){op.erase();continue;}
-        }
-      }
-      auto contraction = fn->getAttrOfType<StringAttr>("kir.fp_contract");
-      fn.walk([&](Operation *op) {
-        auto code = op->getName().stripDialect();
-        if (!contraction || !intentdsl::kir::isFloatingMathOp(op) ||
-            !llvm::is_contained(ArrayRef<StringRef>{"add", "addf", "sub", "subf", "mul", "mulf"}, code))
-          return;
-        // A serialized explicit fastmath=none is an operation override.
-        auto flags = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
-        if (flags && flags.getValue() == arith::FastMathFlags::none)
-          return;
-        if (contraction == "on")
-          intentdsl::kir::addFastMathFlags(op, arith::FastMathFlags::contract);
-        if (contraction == "expression") {
-          if (auto nested = op->getAttrOfType<DenseI64ArrayAttr>("kir.contract_operands"))
-            for (int64_t i : nested.asArrayRef()) {
-              if (i < 0 || i >= op->getNumOperands())
-                continue;
-              auto *mul = op->getOperand(i).getDefiningOp();
-              if (!mul || (mul->getName().stripDialect() != "mul" && !isa<arith::MulFOp>(mul)))
-                continue;
-              intentdsl::kir::addFastMathFlags(mul, arith::FastMathFlags::contract);
-              intentdsl::kir::addFastMathFlags(op, arith::FastMathFlags::contract);
-            }
-        }
-      });
-      if (!fn->hasAttr("kir.author_fastmath") && policy.defaultFlags != arith::FastMathFlags::none) {
+      if (!fn->hasAttr("kir.matmul_precision"))
+        fn->setAttr("kir.matmul_precision",
+                    StringAttr::get(ctx, policy.matmulPrecision.empty() ? "highest" : policy.matmulPrecision));
+      bool preserve =
+          fn->hasAttr("denormal-fp-math") && !allowsSubnormalFlush(fn);
+      for (StringRef attr : {"kir.f16_dot", "kir.bf16_dot", "kir.fp8_dot"})
+        if (!fn->hasAttr(attr))
+          fn->setAttr(attr, StringAttr::get(ctx, strict     ? "fp32-product"
+                                                 : preserve ? "source"
+                                                            : "native"));
+      bool author = fn->hasAttr("kir.author_fastmath");
+      if (configured || author) {
+        ctx->getOrLoadDialect<arith::ArithDialect>();
+        auto flags =
+            author ? (fn->getAttrOfType<StringAttr>("kir.fp_contract") == "on"
+                          ? arith::FastMathFlags::fast
+                          : arith::FastMathFlags::none)
+                   : policy.defaultFlags;
         fn.walk([&](Operation *op) {
-          if (!intentdsl::kir::isFloatingMathOp(op))
-            return;
-          if (auto flags = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
-              flags && flags.getValue() == arith::FastMathFlags::none)
-            return;
-          auto addFlags = policy.defaultFlags;
-          if (op->getName().getStringRef() == "kir.ordered_sum" &&
-              !intentdsl::kir::hasFastMath(op, arith::FastMathFlags::reassoc))
-            addFlags = bitEnumClear(addFlags, arith::FastMathFlags::reassoc);
-          if (auto loop = dyn_cast_or_null<scf::ForOp>(op->getParentOp());
-              loop && !loop->hasAttr("kir.reassociate")) {
-            auto *term = loop.getBody()->getTerminator();
-            if (llvm::is_contained(term->getOperands(), op->getResult(0)))
-              addFlags = bitEnumClear(addFlags, arith::FastMathFlags::reassoc);
-          }
-          intentdsl::kir::addFastMathFlags(op, addFlags);
+          auto code = op->getAttrOfType<StringAttr>("opcode");
+          if (op->getName().getStringRef() == "kir.map" &&
+              !op->hasAttr("fastmath") && code && code != "select" &&
+              code != "mask" && code != "cast" && code != "bitcast" &&
+              isa<FloatType>(
+                  getElementTypeOrSelf(op->getOperand(0).getType())) &&
+              isa<FloatType>(
+                  getElementTypeOrSelf(op->getResult(0).getType())))
+            op->setAttr("fastmath",
+                        arith::FastMathFlagsAttr::get(ctx, flags));
         });
       }
     }
-    for (auto fn : getOperation().getOps<func::FuncOp>())
-      if (!fn->hasAttr("kir.structured"))
-        intentdsl::kir::describeSiblingMember(fn, *target);
-    getOperation().walk([](Operation *op) {
-      if (op->getName().getStringRef() == "kir.parallel")
-        intentdsl::kir::sharePartialSums(op->getRegion(0).front());
-      if (op->getName().getStringRef() == "kir.cast" &&
-          op->getOperand(0).getType() == op->getResult(0).getType()) {
-        op->getResult(0).replaceAllUsesWith(op->getOperand(0));
-        op->erase();
-      }
-    });
   }
 };
 } // namespace
 namespace CI_UNIT_NAMESPACE {
-void registerNumericalReferences(Unit &);
 void bind(Unit &unit) {
-  registerNumericalReferences(unit);
   unit.dialects = [](DialectRegistry &r) {
     r.insert<intentdsl::kir::KirDialect, func::FuncDialect, arith::ArithDialect,
              scf::SCFDialect, memref::MemRefDialect, math::MathDialect>();
@@ -623,8 +493,14 @@ void bind(Unit &unit) {
             }
             return llvm::Error::success();
           },
-          [canonical](ModuleOp m, const TargetProfile &) {
-            return intentdsl::verifyLogicalRows(m,"kir",canonical);
+          [](ModuleOp m, const TargetProfile &) -> LogicalResult {
+            auto kernels = m.getOps<func::FuncOp>();
+            if (!llvm::hasSingleElement(kernels))
+              return m.emitError("expected one author kernel");
+            auto fn = *kernels.begin();
+            if (!fn->hasAttr("kir.structured"))
+              return fn.emitError("expected canonical structured KIR");
+            return intentdsl::verifyStructuredKernel(fn);
           }},
          COMPILERINFRA_SOURCE});
 }
