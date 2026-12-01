@@ -1,4 +1,5 @@
 #include "compilerinfra/Terminal.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/Literal.h"
@@ -625,6 +626,7 @@ TerminalPrinter cutilePrinter() {
     os << *data;
     return llvm::Error::success();
   };
+  intentdsl::kir::registerElementwisePrinter(p, intentdsl::kir::MathTarget::CuTile);
   return p;
 }
 } // namespace CI_UNIT_NAMESPACE

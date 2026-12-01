@@ -1,4 +1,5 @@
 #include "../capabilities/Target.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/exits/triton/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -902,6 +903,8 @@ void bind(Unit &unit) {
         {{phase.str(),
           [phase](OpPassManager &pm,
                   const TargetProfile &profile) -> llvm::Error {
+            if (phase == "legal")
+              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Triton);
             if (phase == "legal")
               legalize(pm, profile);
             else {

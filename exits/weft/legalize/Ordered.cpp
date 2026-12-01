@@ -1,5 +1,6 @@
 #include "Ordered.h"
 #include "Arithmetic.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/OnlineNormalization.h"
@@ -4207,10 +4208,17 @@ struct OrderedLowerer {
                                   ? vectorType(op.getResult(0))
                                   : scalarType(op.getResult(0).getType());
           res = castOp(val(0), dstTy);
-        } else if (name == "arith.maxnumf" || name == "arith.maximumf") {
-          res = bin("max", val(0), val(1), val(0).type);
-        } else if (name == "arith.minnumf" || name == "arith.minimumf") {
-          res = bin("min", val(0), val(1), val(0).type);
+        } else if (name == "arith.bitcast") {
+          auto dest = isa<RankedTensorType>(op.getResult(0).getType())
+                          ? vectorType(op.getResult(0)) : scalarType(op.getResult(0).getType());
+          auto in = val(0);
+          res = {makeOp(b, loc, "task_cast", in.v, b.getIndexType(),
+                     {b.getNamedAttr("op_kind", b.getStringAttr("bitcast")),
+                      b.getNamedAttr("in_type", b.getStringAttr(in.type)),
+                      b.getNamedAttr("val_type", b.getStringAttr(dest))})->getResult(0), dest};
+        } else if (name == "arith.maxnumf" || name == "arith.maximumf" ||
+                   name == "arith.minnumf" || name == "arith.minimumf") {
+          res = bin(intentdsl::kir::weftMathKind(name), val(0), val(1), val(0).type);
         } else if (name == "arith.select") {
           if (knownTrueConds.contains(op.getOperand(0))) {
             res = val(1);
@@ -4231,16 +4239,9 @@ struct OrderedLowerer {
                       b.getNamedAttr("val_type", b.getStringAttr(in.type))})
                   ->getResult(0);
           res = {v, in.type};
-        } else if (name == "math.exp" || name == "math.sqrt" ||
-                   name == "math.rsqrt" || name == "math.exp2" ||
-                   name == "math.log") {
-          TaskTerm in = val(0);
-          Value v =
-              makeOp(b, loc, "task_unary", {in.v}, {b.getIndexType()},
-                     {b.getNamedAttr("kind", b.getStringAttr(kind)),
-                      b.getNamedAttr("val_type", b.getStringAttr(in.type))})
-                  ->getResult(0);
-          res = {v, in.type};
+        } else if (auto k = intentdsl::kir::weftMathKind(name);
+                   !k.empty() && op.getNumOperands() == 1) {
+          res = unaryOp(k, val(0));
         } else if (auto cmpOp = dyn_cast<arith::CmpIOp>(op)) {
           if (knownTrueConds.contains(op.getResult(0))) {
             res = lit("true", "i1");
@@ -4318,6 +4319,8 @@ struct OrderedLowerer {
                          .Cases("arith.divf", "arith.floordivsi",
                                 "arith.divsi", "div")
                          .Case("arith.remsi", "mod")
+                         .Case("arith.shli", "shl")
+                         .Cases("arith.shrsi", "arith.shrui", "shr")
                          .Case("arith.andi", "and")
                          .Case("arith.ori", "or")
                          .Case("arith.xori", "xor")

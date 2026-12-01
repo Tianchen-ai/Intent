@@ -1,4 +1,5 @@
 #include "../capabilities/VectorMath.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "Matrix.h"
 #include "OwnerVectors.h"
 #include "Rows.h"
@@ -683,6 +684,8 @@ void bind(Unit &u) {
     u.boundaries.push_back(
         {{name.str(),
           [stage](OpPassManager &pm, const TargetProfile &p) {
+            if (stage == 1)
+              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::BangC);
             pm.addPass(std::make_unique<Legalize>(
                 stage, p, *p.services.get<intentdsl::CallFacts>(),
                 *p.services.get<intentdsl::dsa::LocalSupply>()));

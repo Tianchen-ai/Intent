@@ -1,4 +1,5 @@
 #include "../legalize/Matrix.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/DotSemantics.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
@@ -310,6 +311,8 @@ void bind(Unit &u) {
     u.boundaries.push_back(
         {{phase.str(),
           [phase](OpPassManager &pm, const TargetProfile &p) {
+            if (phase == "legal")
+              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Weft);
             int64_t tailVec = 1;
             if (auto *rm = p.services.get<intentdsl::cpu::RowMachine>())
               tailVec = std::max<int64_t>(1, rm->vectorBits / 32);

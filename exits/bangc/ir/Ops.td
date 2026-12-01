@@ -7,6 +7,10 @@ def BangcSrc_Dialect : Dialect {
   let cppNamespace = "::intentdsl::bangc_src";
 }
 
+def ErfcOp : Op<BangcSrc_Dialect, "erfc", [Pure]> {
+  let arguments = (ins TypeOrContainer<F32, "f32 scalar or tile">:$input);
+  let results = (outs TypeOrContainer<F32, "f32 scalar or tile">:$result);
+}
 class BangcOp<string mnemonic, list<Trait> traits = []>
     : Op<BangcSrc_Dialect, mnemonic, traits>;
 

@@ -1,4 +1,5 @@
 #include "../capabilities/Index.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 
 #include "compilerinfra/Assembly.h"
 #include "compilerinfra/Proofs.h"
@@ -2363,6 +2364,7 @@ void bind(Unit &unit) {
               auto indices = p.services.get<intentdsl::cutile::ArrayIndices>();
               if (!indices)
                 return llvm::createStringError("missing array profile");
+              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::CuTile);
               pm.addPass(std::make_unique<Lower>(*indices,*p.services.get<intentdsl::CallFacts>()));
             }
             return llvm::Error::success();

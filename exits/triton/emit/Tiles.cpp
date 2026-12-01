@@ -1,4 +1,5 @@
 #include "../ir/TileShape.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Literal.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
@@ -442,6 +443,7 @@ TerminalPrinter tritonPrinter() {
     os << *data;
     return llvm::Error::success();
   };
+  intentdsl::kir::registerElementwisePrinter(printer, intentdsl::kir::MathTarget::Triton);
   return printer;
 }
 } // namespace CI_UNIT_NAMESPACE

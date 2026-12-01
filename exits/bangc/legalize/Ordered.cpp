@@ -436,11 +436,8 @@ struct OrderedLowerer {
       return b.create<arith::MulFOp>(loc, a(0), a(1));
     if (n == "arith.divf")
       return b.create<arith::DivFOp>(loc, a(0), a(1));
-    if (n == "arith.negf") {
-      Value z = b.create<arith::ConstantOp>(
-          loc, b.getZeroAttr(op.getResult(0).getType()));
-      return b.create<arith::SubFOp>(loc, z, a(0));
-    }
+    if (n == "arith.negf")
+      return b.create<arith::NegFOp>(loc, a(0));
     if (auto cmp = dyn_cast<arith::CmpIOp>(op))
       return b.create<arith::CmpIOp>(loc, cmp.getPredicate(), a(0), a(1));
     if (auto cmpf = dyn_cast<arith::CmpFOp>(op)) {
@@ -459,6 +456,17 @@ struct OrderedLowerer {
     }
     if (auto sel = dyn_cast<arith::SelectOp>(op))
       return b.create<arith::SelectOp>(loc, a(0), a(1), a(2));
+    if ((op.getName().getDialectNamespace() == "math" ||
+         n == "bangc_src.erfc" || n == "arith.maximumf" || n == "arith.minimumf" ||
+         n == "arith.bitcast") && !isa<ShapedType>(op.getResult(0).getType())) {
+      IRMapping mapping;
+      for (Value operand : op.getOperands()) {
+        auto value = env.lookup(operand);
+        if (!value || value.getType() != operand.getType()) return {};
+        mapping.map(operand, value);
+      }
+      return b.clone(op, mapping)->getResult(0);
+    }
     return Value{};
   }
 

@@ -1,4 +1,5 @@
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/Permutation.h"
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
@@ -25,6 +26,12 @@ struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Form)
   void runOnOperation() final {
     getContext().getOrLoadDialect<intentdsl::iblock::IblockDialect>();
+    auto fn = *getOperation().getOps<func::FuncOp>().begin();
+    if (fn->hasAttr("kir.structured")) {
+      if (failed(intentdsl::kir::formElementwiseOwners(fn, "block")))
+        signalPassFailure();
+      return;
+    }
     getOperation().walk<WalkOrder::PostOrder>([](Operation *op) {
       if (op->getName().getDialectNamespace() != "kir")
         return;
@@ -309,3 +316,4 @@ void bind(Unit &unit) {
   }
 }
 } // namespace CI_UNIT_NAMESPACE
+

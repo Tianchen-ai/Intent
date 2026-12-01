@@ -1,4 +1,5 @@
 #include "../legalize/Rows.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "compilerinfra/Product.h"
 #include "intentdsl/levels/algorithm/kir/ir/Literal.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -1395,6 +1396,7 @@ TerminalPrinter rowPrinter() {
     return llvm::Error::success();
   };
 
+  intentdsl::kir::registerElementwisePrinter(p, intentdsl::kir::MathTarget::BangC);
   return p;
 }
 } // namespace CI_UNIT_NAMESPACE

@@ -1,4 +1,5 @@
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "intentdsl/levels/execution/cpu/ir/OpenMP.h"
 #include "intentdsl/levels/execution/cpu/ir/QuantDecode.h"
@@ -289,6 +290,10 @@ TerminalPrinter mojoMatrixPrinter() {
   binIdx("arith.ori", "|", "|");
   binIdx("arith.shli", "<<", "<<");
   binIdx("arith.shrsi", ">>", ">>");
+  enterLocal("arith.bitcast", [](const LocalOpView &v, PrintContext &c) {
+    c.line("var " + v.result(0) + " = bitcast[" + mojoDTypeName(v.resultType(0)) + "](" + v.operand(0) + ")");
+    return llvm::Error::success();
+  });
   binIdx("arith.shrui", ">>", ">>");
 
   enterLocal("arith.andi",
@@ -1535,8 +1540,7 @@ TerminalPrinter mojoMatrixPrinter() {
       [emitRoundBf16](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
           bool brg = bool(view.attrOfType<UnitAttr>("brgemm"));
-          if (brg)
-            c.line("from std.ffi import external_call");
+          c.line("from std.ffi import external_call");
           c.line("from std.math import floor, exp, sqrt, rsqrt, exp2, log, "
                  "max, isnan, fma");
           c.line("from std.sys.intrinsics import masked_load");
@@ -2128,6 +2132,7 @@ TerminalPrinter mojoMatrixPrinter() {
     return llvm::Error::success();
   };
 
+  intentdsl::kir::registerElementwisePrinter(p, intentdsl::kir::MathTarget::Mojo);
   return p;
 }
 } // namespace CI_UNIT_NAMESPACE

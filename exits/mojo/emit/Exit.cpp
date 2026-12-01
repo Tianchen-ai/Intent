@@ -1,4 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/DotSemantics.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
@@ -196,6 +197,8 @@ void bind(Unit &u) {
     u.boundaries.push_back(
         {{phase.str(),
           [phase](OpPassManager &pm, const TargetProfile &p) {
+            if (phase == "legal")
+              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Mojo);
             if (phase == "callable")
               publishABI(pm);
             if (phase == "realized") {

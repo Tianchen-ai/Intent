@@ -1123,7 +1123,7 @@ struct OrderedLowerer {
       return success();
     }
     StringRef ns = op.getName().getDialectNamespace();
-    if (ns == "arith" || ns == "math") {
+    if (ns == "arith" || ns == "math" || n == "mojo_row.erfc") {
       Operation *cloned = b.clone(op, map);
       cloned->removeAttr("cpu.owner_common");
       cloned->removeAttr("mojo_row.pack_scalars");

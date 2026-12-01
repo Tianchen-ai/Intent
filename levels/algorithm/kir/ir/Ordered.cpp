@@ -266,7 +266,8 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         child->emitError("InOut read crosses output owner");
         return WalkResult::interrupt();
       }
-    } else if (ns != "arith" && ns != "math" &&
+    } else if (ns != "arith" && ns != "math" && child->getName().getStringRef() != "kir.map" &&
+               !(kind == "erfc" && (ns == "triton_src" || ns == "mojo_row" || ns == "bangc_src")) &&
                child->getName().getStringRef() != "memref.dim" &&
                child->getName().getStringRef() != "scf.for" &&
                child->getName().getStringRef() != "scf.yield" &&

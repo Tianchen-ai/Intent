@@ -5,6 +5,10 @@ def Itsrc_Dialect : Dialect {
   let name = "triton_src";
   let cppNamespace = "::intentdsl::itsrc";
 }
+def ErfcOp : Op<Itsrc_Dialect, "erfc", [Pure, SameOperandsAndResultType]> {
+  let arguments = (ins TypeOrContainer<F32, "f32 scalar or tile">:$input);
+  let results = (outs TypeOrContainer<F32, "f32 scalar or tile">:$result);
+}
 class Inst<string mnemonic, list<Trait> traits = []>
     : Op<Itsrc_Dialect, mnemonic, traits>;
 def Itsrc_pid : Inst<"pid"> {

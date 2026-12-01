@@ -1,4 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/Permutation.h"
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
@@ -179,6 +180,12 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   void runOnOperation() final {
     getContext().getOrLoadDialect<intentdsl::cpu::CpuDialect>();
     if (!tasks) {
+      auto fn = *getOperation().getOps<func::FuncOp>().begin();
+      if (fn->hasAttr("kir.structured")) {
+        if (failed(intentdsl::kir::formElementwiseOwners(fn, "cpu")))
+          signalPassFailure();
+        return;
+      }
       getOperation().walk<WalkOrder::PostOrder>([](Operation *op) {
         if (op->getName().getDialectNamespace() != "kir")
           return;
@@ -372,3 +379,4 @@ void bind(Unit &u) {
          COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE
+

@@ -199,7 +199,7 @@ LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
   bool walkFailed = m.walk([&](Operation *op) {
                        auto ns = op->getName().getDialectNamespace();
                        if (ns != "builtin" && ns != "func" &&
-                           ns != "bangc_src" && ns != "scf" && ns != "arith") {
+                           ns != "bangc_src" && ns != "scf" && ns != "arith" && ns != "math") {
                          op->emitError("unlowered non-terminal operation in "
                                        "bangc@callable");
                          return WalkResult::interrupt();
@@ -326,7 +326,7 @@ LogicalResult verifyCallableMatrix(ModuleOp m, const TargetProfile &profile) {
   bool walkFailed = m.walk([&](Operation *op) {
                        auto ns = op->getName().getDialectNamespace();
                        if (ns != "builtin" && ns != "func" &&
-                           ns != "bangc_src" && ns != "scf" && ns != "arith") {
+                           ns != "bangc_src" && ns != "scf" && ns != "arith" && ns != "math") {
                          op->emitError("unlowered non-terminal operation in "
                                        "bangc@callable");
                          return WalkResult::interrupt();
@@ -498,7 +498,7 @@ LogicalResult verifyCallableOrdered(ModuleOp m, const TargetProfile &profile) {
   bool walkFailed = m.walk([&](Operation *op) {
                        auto ns = op->getName().getDialectNamespace();
                        if (ns != "builtin" && ns != "func" &&
-                           ns != "bangc_src" && ns != "scf" && ns != "arith") {
+                           ns != "bangc_src" && ns != "scf" && ns != "arith" && ns != "math") {
                          op->emitError("unlowered non-terminal operation in "
                                        "bangc@callable");
                          return WalkResult::interrupt();
