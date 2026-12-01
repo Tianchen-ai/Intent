@@ -203,12 +203,8 @@ bindReducedWeightExp(mlir::Operation &space, const OrderedValuePanel &panel,
                                           isDifference(scale.getRhs()))))
     return llvm::Error::success();
   auto fn = space.getParentOfType<func::FuncOp>();
-  auto semantics = fn->getAttrOfType<DictionaryAttr>("ci.semantics");
-  auto denorm = semantics ? semantics.getAs<DictionaryAttr>("denormal-fp-math")
-                          : DictionaryAttr{};
-  if ((exp->hasAttr("denormal-fp-math") ||
-       (denorm && denorm.getAs<StringAttr>("source") != "reference")) &&
-      !compilerinfra::allowsSubnormalFlush(exp))
+  // fexp_u20 returns zero for subnormal results, independently of afn.
+  if (!compilerinfra::allowsOutputSubnormalFlush(exp, profile.numerical))
     return llvm::Error::success();
   exp->setAttr("cpu.weight_exp", StringAttr::get(fn.getContext(), "fexp_u20"));
   return llvm::Error::success();
