@@ -1,12 +1,13 @@
 """Compilation artifacts and bound launches have independent lifetimes."""
 
 import ast
+from enum import Enum
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 from threading import RLock
-from . import BUILD_ID
+from . import BUILD_ID, canonical_ir
 from .signature import signature
 try:
     import torch as _torch_mod
@@ -82,6 +83,11 @@ class Kernel:
         self.source = definition.source
         self.root = None
         self.args = signature(ast.parse(self.source).body[0], dict(getattr(definition,"symbols",())))
+        self.runtime_args = [arg for arg in self.args if not arg.get("constexpr")]
+        symbols = dict(getattr(definition, "symbols", ()))
+        self.enum_types = {arg["name"]: symbols[arg["dtype"]] for arg in self.args
+                           if arg.get("constexpr") and isinstance(symbols.get(arg["dtype"]), type)
+                           and issubclass(symbols[arg["dtype"]], Enum)}
         self._non_out_indices = tuple(
             i for i, a in enumerate(self.args) if a["direction"] != "Out"
         )
@@ -139,20 +145,23 @@ class Kernel:
             self, backward, setup_context=setup_context
         )
 
-    def _with_defaults(self, inputs):
-        if len(inputs) == len(self._non_out_indices):
+    def _with_defaults(self, inputs, keywords=None):
+        if len(inputs) == len(self._non_out_indices) and not keywords:
             return inputs
         if len(inputs) > len(self._non_out_indices):
             raise TypeError("input count differs from signature")
         names = [self.args[i]["name"] for i in self._non_out_indices[len(inputs):]]
-        if any(n not in self._input_defaults for n in names):
+        if keywords and keywords.keys() - set(names):
+            raise TypeError("unexpected or duplicate kernel keyword")
+        defaults = {**self._input_defaults, **(keywords or {})}
+        if any(n not in defaults for n in names):
             raise TypeError("missing required kernel argument")
-        return (*inputs, *(self._input_defaults[n] for n in names))
+        return (*inputs, *(defaults[n] for n in names))
 
-    def compilation_target(self, *inputs, outputs=None):
+    def compilation_target(self, *inputs, outputs=None, **keywords):
         """Open the same configured compiler as prepare, for explicit development observation."""
-        values, _, device = self.binding.bind(self._with_defaults(inputs), outputs)
-        facts = self.domain.arguments(self.args, values)
+        values, _, device = self.binding.bind(self._with_defaults(inputs, keywords), outputs)
+        facts = self.domain.arguments(self.runtime_args, self.runtime_values(values))
         key = self.target.profile(device, values)
         return self._target_compiler(key, facts)
 
@@ -160,17 +169,32 @@ class Kernel:
         options = dict(self.target.options(key), **self.math_options, arguments=facts)
         return self.compiler.derive({"exits": {self.backend: {"options": options}}})
 
-    def prepare(self, *inputs, outputs=None, artifact_file=None):
-        values, result, device = self.binding.bind(self._with_defaults(inputs), outputs)
+    def runtime_values(self, values):
+        return tuple(v for arg, v in zip(self.args, values, strict=True) if not arg.get("constexpr"))
+
+    def specialization(self, values, facts):
+        constants = {arg["name"]: v for arg, v in zip(self.args, values, strict=True)
+                     if arg.get("constexpr")}
+        dimensions = {d: n for arg, fact in zip(self.runtime_args, facts, strict=True)
+                      if fact is not None for d, n in zip(arg["dims"], fact["shape"], strict=True)
+                      if isinstance(d, str)}
+        abi = [dict(arg, dims=[dimensions.get(d, d) for d in arg["dims"]])
+               for arg in self.runtime_args]
+        return dimensions, constants, abi
+
+    def prepare(self, *inputs, outputs=None, artifact_file=None, **keywords):
+        values, result, device = self.binding.bind(self._with_defaults(inputs, keywords), outputs)
         with self.lock:
-            facts = self.domain.arguments(self.args, values)
-            key = self.target.profile(device, values)
+            runtime_values = self.runtime_values(values)
+            facts = self.domain.arguments(self.runtime_args, runtime_values)
+            dimensions, constants, abi = self.specialization(values, facts)
+            key = self.target.profile(device, runtime_values)
             # The cost model consumes exact iteration counts and per-view strides.
             geometry_key = tuple(
                 None if a is None else (tuple(a["shape"]), tuple(a["strides"]), a.get("alias_group"))
                 for a in facts
             )
-            cache_key = (self.build_id, key, geometry_key)
+            cache_key = (self.build_id, key, geometry_key, tuple(constants.items()))
             group = [] if artifact_file is not None else self.artifacts.setdefault(cache_key, [])
             artifact = next(
                 (a for a in group if a.accepts(self.domain.evaluate(a.data["domain"], facts))),
@@ -185,8 +209,7 @@ class Kernel:
                             "Cannot compile an IntentDSL kernel during CUDA Graph capture; "
                             "call prepare() or warmup() before capture"
                         )
-                if self.root is None:
-                    self.root = self.compiler.root_ir(self.source)
+                self.root = canonical_ir(self.definition, dimensions=dimensions, **constants)
                 tc_fn = getattr(self.target, "toolchain_provenance", None)
                 toolchain = tc_fn() if callable(tc_fn) else {}
                 target_opts = self.target.options(key)
@@ -236,14 +259,18 @@ class Kernel:
                             mgr.put_json(receipt, "receipt.json")
 
                 data = json.loads(emitted)
-                if data["domain"].get("public_abi", data["abi"]) != self.args:
+                emitted_abi = data["domain"].get("public_abi", data["abi"])
+                if artifact_file is not None:
+                    emitted_abi = [dict(arg, dims=[dimensions.get(d, d) for d in arg["dims"]])
+                                   for arg in emitted_abi]
+                if emitted_abi != abi:
                     raise ValueError("compiled ABI differs from author signature")
                 artifact = self.target.materialize(data)
                 artifact.emitted = emitted
                 artifact.receipt = receipt
                 group.append(artifact)
         shape = self.domain.evaluate(artifact.data["domain"], facts)
-        views = self.domain.bind_views(artifact.data["domain"], facts, values)
+        views = self.domain.bind_views(artifact.data["domain"], facts, runtime_values)
         call = artifact.bind(views, result, device, shape, key)
         # A prepared call may outlive its JIT object. Pin its installed module namespace.
         call.compiler_owner = self.compiler
@@ -320,7 +347,7 @@ class Kernel:
                     values[idx] = val
                 for idx, val in zip(self._out_indices, alloc_outs):
                     values[idx] = val
-                values_t = tuple(values)
+                values_t = self.runtime_values(values)
                 views = (
                     self.domain.bind_views(entry.call.artifact.data["domain"], entry.facts, values_t)
                     if entry.has_projected_views
@@ -328,8 +355,8 @@ class Kernel:
                 )
                 entry.call.launch_bound(views)
                 if entry.single_result:
-                    return values_t[entry.result_indices[0]]
-                return tuple(values_t[i] for i in entry.result_indices)
+                    return values[entry.result_indices[0]]
+                return tuple(values[i] for i in entry.result_indices)
         else:
             fast_key = None
 
@@ -345,7 +372,7 @@ class Kernel:
                 capturing = torch.cuda.is_current_stream_capturing()
             if not capturing:
                 values, _, device = self.binding.bind(inputs, explicit_outputs)
-                facts = self.domain.arguments(self.args, values)
+                facts = self.domain.arguments(self.runtime_args, self.runtime_values(values))
                 out_specs = []
                 for idx in self._out_indices:
                     sh = tuple(values[idx].shape)
@@ -367,9 +394,9 @@ class Kernel:
                 )
         return res
 
-    def warmup(self, *inputs, outputs=None):
+    def warmup(self, *inputs, outputs=None, **keywords):
         """Compile, select winning row, and warm device module caches without mutating caller data."""
-        inputs = self._with_defaults(inputs)
+        inputs = self._with_defaults(inputs, keywords)
         safe_inputs = list(inputs)
         for pos, slot_idx in enumerate(self._non_out_indices):
             if self.args[slot_idx]["direction"] == "InOut":
@@ -396,8 +423,8 @@ class Kernel:
             getattr(torch, dev_type).current_stream(call.device).synchronize()
         return call
 
-    def run(self, *inputs):
-        inputs = self._with_defaults(inputs)
+    def run(self, *inputs, **keywords):
+        inputs = self._with_defaults(inputs, keywords)
         return self._dispatch(inputs)
 
     def _needs_torch_dispatcher(self, args):
@@ -416,8 +443,12 @@ class Kernel:
             return True
         return False
 
-    def __call__(self, *args, outputs=None):
-        args = self._with_defaults(args)
+    def __call__(self, *args, outputs=None, **keywords):
+        if self._out_indices and outputs is None and not keywords and len(args) == len(self.args):
+            ins = tuple(args[i] for i in self._non_out_indices)
+            outs = tuple(args[i] for i in self._out_indices)
+            return self._dispatch(ins, explicit_outputs=outs)
+        args = self._with_defaults(args, keywords)
         if (
             outputs is None
             and len(args) == len(self._non_out_indices)
@@ -426,7 +457,8 @@ class Kernel:
             and isinstance(args[self._first_non_out_tensor_pos], _TORCH_TENSOR)
             and self._needs_torch_dispatcher(args)
         ):
-            out_res = self._torch_op(*args)
+            dispatch_args = tuple(v.name if isinstance(v, Enum) else v for v in args) if self.enum_types else args
+            out_res = self._torch_op(*dispatch_args)
             if not self._out_indices:
                 if len(self._inout_positions_in_inputs) == 1:
                     return args[self._inout_positions_in_inputs[0]]
@@ -445,18 +477,4 @@ class Kernel:
             ]
             return full[0] if len(full) == 1 else tuple(full)
 
-        if outputs is not None:
-            if len(args) != len(self._non_out_indices):
-                raise TypeError("input count differs from signature")
-            return self._dispatch(args, explicit_outputs=outputs)
-        if len(args) == len(self._non_out_indices):
-            return self._dispatch(args)
-        if self._out_indices and len(args) == len(self.args):
-            ins, outs = [], []
-            for arg, v in zip(self.args, args):
-                (outs if arg["direction"] == "Out" else ins).append(v)
-            return self._dispatch(tuple(ins), explicit_outputs=tuple(outs))
-        raise TypeError(
-            f"expected {len(self._non_out_indices)} input arguments "
-            f"(or all {len(self.args)} signature arguments), got {len(args)}"
-        )
+        return self._dispatch(args, explicit_outputs=outputs)

@@ -7,6 +7,7 @@ import operator
 from dataclasses import dataclass
 from textwrap import dedent
 
+from enum import Enum
 from . import Definition
 from .signature import signature, spelling
 from .unified.types import DTYPES
@@ -78,7 +79,7 @@ _arithmetic = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.
 
 def _is_host_scalar(value):
     tv = type(value)
-    if tv in (int, float, bool):
+    if tv in (int, float, bool) or isinstance(value, Enum):
         return True
     return tv.__module__.startswith("torch") and tv.__name__ in ("SymInt", "SymFloat")
 
@@ -226,7 +227,9 @@ def capture_program(fn):
         if not isinstance(callee, Definition):
             raise ValueError("program call requires a statically named author kernel")
         formals = signature(ast.parse(callee.source).body[0], dict(callee.symbols))
-        if len(formals) != len(call.args):
+        missing = formals[len(call.args):]
+        defaults = dict(callee.defaults)
+        if len(call.args) > len(formals) or any(spec["name"] not in defaults for spec in missing):
             raise ValueError(f"{callee.name}: kernel call arity mismatch")
         operands, writes = [], []
         for spec, arg in zip(formals, call.args):
@@ -245,6 +248,9 @@ def capture_program(fn):
                     raise ValueError(f"{callee.name}: cannot write read-only input {slot}")
                 writes.append(storage)
             operands.append(_view_slice(arg,known,owner) if sliced else slot)
+        for spec in missing:
+            value = defaults[spec["name"]]
+            operands.append(lambda env, value=value: value)
         steps.append(("call", callee, tuple(operands)))
         ready.update(writes)
 
@@ -452,7 +458,7 @@ class ProgramKernel:
                 exec_plan.append(("fill", step[1], step[2]))
             else:
                 call_obj = next(call_iter)
-                operands = step[2]
+                operands = self.kernels[step[1]].runtime_values(step[2])
                 exec_plan.append(("call", call_obj, operands))
 
         returns = self.definition.returns

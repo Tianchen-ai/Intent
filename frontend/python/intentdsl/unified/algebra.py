@@ -96,6 +96,14 @@ class Algebra:
                 ],
                 DOMAIN,
             )
+        if name == "indices" and set(kw) == {"axis"}:
+            (source,) = [self.expr(n) for n in args]
+            axis = self.static(kw["axis"])
+            rank = len(source.ty.shape)
+            if not -rank <= axis < rank:
+                raise ValueError("axis out of range for indices")
+            return self.emit("kir.axis_indices", [source], Type("index", source.ty.shape),
+                             {"axis": integer(axis % rank)})
         if name == "indices" and not kw:
             (domain,) = [self.expr(n) for n in args]
             return self.emit(

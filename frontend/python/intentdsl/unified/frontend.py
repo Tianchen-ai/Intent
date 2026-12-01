@@ -138,6 +138,13 @@ class Lower(Algebra, Builder):
         raise ValueError(f"expected a qualified name at line {n.lineno}")
 
     def static(self, n):
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "dim" and isinstance(n.func.value, ast.Name)
+                and len(n.args) == 1 and not n.keywords):
+            extent = self.env[n.func.value.id].ty.shape[self.static(n.args[0])]
+            if not isinstance(extent, int):
+                raise ValueError("extent is dynamic")
+            return extent
         if isinstance(n, ast.Name) and n.id in self.symbols:
             v = self.symbols[n.id]
         elif isinstance(n, ast.Name) and n.id in self.constexpr:

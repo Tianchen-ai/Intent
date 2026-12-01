@@ -85,7 +85,8 @@ def canonical_ir(definition, *args, dimensions=None, **constexpr):
     if args:
         raise TypeError("kernel specialization takes keyword dimensions and constexpr arguments")
     node, = ast.parse(definition.source).body
-    return Lower(node, definition.symbols, constexpr, dict(definition.defaults), dimensions).compile()
+    return Lower(node, getattr(definition, "symbols", ()), constexpr,
+                 dict(getattr(definition, "defaults", ())), dimensions).compile()
 
 
 _DEFAULT_JITS = {}
@@ -127,9 +128,9 @@ class Definition:
             backward, setup_context=setup_context
         )
 
-    def __call__(self, *args, outputs=None, backend=None):
-        ker = self.jit(backend or _default_backend_for_args(args, {}))
-        return ker(*args, outputs=outputs)
+    def __call__(self, *args, outputs=None, backend=None, **kwargs):
+        ker = self.jit(backend or _default_backend_for_args(args, kwargs))
+        return ker(*args, outputs=outputs, **kwargs)
 
 
 _FPMATH_MODES = ("strict", "relaxed", "bf16", "fast")
