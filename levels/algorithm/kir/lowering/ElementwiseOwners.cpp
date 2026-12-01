@@ -91,6 +91,7 @@ LogicalResult formElementwiseOwners(func::FuncOp fn, StringRef dialect) {
       StringRef opcode = op->getAttrOfType<StringAttr>("opcode").getValue();
       auto fuse = fn->getAttrOfType<StringAttr>("kir.fp_contract");
       if (!op->hasAttr("fastmath") && (!fuse || fuse.getValue() == "on") &&
+          isa<FloatType>(getElementTypeOrSelf(op->getResult(0).getType())) &&
           (opcode == "add" || opcode == "mul" || opcode == "sub"))
         scalar.addAttribute(
             "fastmath", arith::FastMathFlagsAttr::get(

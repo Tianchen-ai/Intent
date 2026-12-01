@@ -90,16 +90,5 @@
         }
       }
     }
-  },
-  "exits": {
-    "triton": {
-      "reuse": "library"
-    },
-    "cutile": {
-      "reuse": "library"
-    },
-    "bangc": {
-      "reuse": "library"
-    }
   }
 }
