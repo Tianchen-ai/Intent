@@ -78,5 +78,5 @@ def aggregate(items, named):
     return Type(
         "",
         kind="record" if named else "tuple",
-        fields=tuple(sorted(fields)) if named else fields,
+        fields=fields,
     )

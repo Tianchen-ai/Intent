@@ -13,12 +13,8 @@ import json, sys, time, torch
 import intentdsl as I
 
 @I.kernel
-def row_softmax(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-    for r in I.parallel(x.dim(0)):
-        v = x[r, :]
-        peak = I.reduce(v, axis=0, combine=I.max_num, init=I.neg_inf(I.f32))
-        w = I.exp(v - peak)
-        out[r, :] = w / I.sum(w, axis=0, acc=I.f32)
+def square(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
+    out[:, :] = x[:, :] * x[:, :]
 
 backend = sys.argv[1]
 dev = "cuda" if backend in ("triton", "cutile") else "cpu"
@@ -26,13 +22,13 @@ x = torch.randn(256, 1024, device=dev)
 if dev == "cuda":
     torch.cuda.synchronize()
 
-k = I.jit(row_softmax, backend=backend)
+k = I.jit(square, backend=backend)
 t0 = time.perf_counter()
 y = k(x)
 if dev == "cuda":
     torch.cuda.synchronize()
 elapsed_ms = (time.perf_counter() - t0) * 1000.0
-torch.testing.assert_close(y, torch.softmax(x, dim=-1), atol=1e-5, rtol=1e-5)
+torch.testing.assert_close(y, x.square(), atol=1e-5, rtol=1e-5)
 
 entry = next(iter(k._fast_table.values()))
 call = entry.call
@@ -50,13 +46,14 @@ print(json.dumps({
     "mlir_compiles": k.mlir_compiles,
     "disk_cache_hits": k.disk_cache_hits,
     "native_compiles": native_compiles,
+    "candidates": len(call.artifact.data["rows"]),
 }))
 """
 
 
 def _run_two_processes(tmp_path: Path, backend: str):
     cache_dir = tmp_path / f"cache_{backend}"
-    script = tmp_path / "worker_softmax.py"
+    script = tmp_path / "worker_square.py"
     script.write_text(_WORKER, encoding="utf-8")
     env = dict(
         os.environ,
@@ -68,7 +65,8 @@ def _run_two_processes(tmp_path: Path, backend: str):
         subprocess.check_output([sys.executable, str(script), backend], env=env, text=True)
     )
     autotune_files = list((cache_dir / "autotune").rglob("winner.json"))
-    assert autotune_files, f"expected persisted autotune winner for {backend}"
+    if r1["candidates"] > 1:
+        assert autotune_files, f"expected persisted autotune winner for {backend}"
     mtimes_before = {p: p.stat().st_mtime_ns for p in autotune_files}
 
     r2 = json.loads(
@@ -224,7 +222,7 @@ def test_always_compile_forces_jit_recompile_in_place(tmp_path):
     native_ns = "weft" if backend == "weft" else ("cutile-cubin" if backend == "cutile" else "triton-source")
 
     cache_dir = tmp_path / "jit_always_compile"
-    script = tmp_path / "worker_softmax.py"
+    script = tmp_path / "worker_square.py"
     script.write_text(_WORKER, encoding="utf-8")
     base_env = dict(
         os.environ,

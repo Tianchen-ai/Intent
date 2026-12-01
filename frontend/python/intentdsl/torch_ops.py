@@ -9,14 +9,16 @@ import re
 _OP_COUNTER = itertools.count(1)
 
 
-def _next_op_name(base_name: str) -> str:
+def _next_op_name(base_name: str, compiler) -> str:
     import torch
 
     clean = re.sub(r"[^A-Za-z0-9_]", "_", base_name or "op")
     if not clean or clean[0].isdigit():
         clean = "op_" + clean
     while True:
-        name = f"{clean}_{next(_OP_COUNTER)}"
+        # AOTAutograd keys a custom operation by its qualified name before
+        # tracing the generated code. Bind the name to its owning JIT product.
+        name = f"{clean}_{compiler.library.modules.namespace}_{next(_OP_COUNTER)}"
         if not hasattr(torch.ops.intentdsl, name):
             return name
 
@@ -83,6 +85,10 @@ def _schema_string(op_name: str, param_specs, mutates_args, num_outputs: int) ->
             ty = "int"
         elif ann is float:
             ty = "float"
+        elif ann is str:
+            ty = "str"
+        elif ann is bool:
+            ty = "bool"
         else:
             ty = "Scalar"
         parts.append(f"{ty} {name}")
@@ -211,8 +217,8 @@ def _analyze_program(program_kernel):
                             op, name
                         ):
                             inferred = (
-                                int
-                                if spec["dtype"].startswith(("i","u")) or spec["dtype"]=="bool"
+                                bool if spec["dtype"] == "bool" else int
+                                if spec["dtype"].startswith(("i","u"))
                                 else float
                             )
                             break
@@ -289,12 +295,12 @@ def _resolve_triton_trace_artifact(kernel, values, device):
 
         hint_facts = []
         idx_group = 0
-        for spec, val in zip(kernel.args, values):
+        for spec, val in zip(kernel.runtime_args, kernel.runtime_values(values)):
             if spec["direction"] == "Scalar":
                 hint_facts.append(None)
             else:
-                h_shape = [_hint_int(d) for d in val.shape]
-                h_strides = [_hint_int(s) for s in val.stride()]
+                h_shape = [int(d) for d in val.shape]
+                h_strides = [int(s) for s in val.stride()]
                 hint_facts.append(
                     {
                         "shape": h_shape,
@@ -303,18 +309,11 @@ def _resolve_triton_trace_artifact(kernel, values, device):
                     }
                 )
                 idx_group += 1
-
-        # Reuse existing group if hint dimensions satisfy guard
-        stride_sig = tuple(
-            None
-            if f is None
-            else (
-                len(f["shape"]),
-                tuple(1 if s == 1 else (0 if s == 0 else 2) for s in f["strides"]),
-            )
-            for f in hint_facts
-        )
-        group = cache.setdefault((device, stride_sig), [])
+        dimensions, constants, abi = kernel.specialization(values, hint_facts)
+        geometry = tuple((tuple(f["shape"]), tuple(f["strides"])) if f else None for f in hint_facts)
+        group = cache.setdefault((device, geometry, tuple(constants.items())), [])
+        if kernel.disk_cache.always_compile():
+            group.clear()
         artifact = None
         for cand in group:
             h_eval = kernel.domain.evaluate(cand.data["domain"], hint_facts)
@@ -323,8 +322,8 @@ def _resolve_triton_trace_artifact(kernel, values, device):
                 break
 
         if artifact is None:
-            if kernel.root is None:
-                kernel.root = kernel.compiler.root_ir(kernel.source)
+            from . import canonical_ir
+            kernel.root = canonical_ir(kernel.definition, dimensions=dimensions, **constants)
             key = (device, False)  # allow_tma=False for wrap_triton compatibility
             target_opts = kernel.target.options(key)
             tc_fn = getattr(kernel.target, "toolchain_provenance", None)
@@ -339,7 +338,7 @@ def _resolve_triton_trace_artifact(kernel, values, device):
                     "numerical_permissions": kernel.math_options,
                     "toolchain": toolchain,
                     "target_arch": target_opts,
-                    "layout_guard": {"abi": kernel.args, "arguments": hint_facts},
+                    "layout_guard": {"abi": abi, "arguments": hint_facts},
                 }
             )
             mgr = kernel.disk_cache.FileCacheManager(dkey, namespace="artifacts")
@@ -350,9 +349,7 @@ def _resolve_triton_trace_artifact(kernel, values, device):
                 kernel.disk_cache_hits += 1
             else:
                 with kernel._target_compiler(key, hint_facts) as target:
-                    emitted, receipt = target.compile_runtime(
-                        kernel.root, exit="triton"
-                    )
+                    emitted, receipt = kernel.compile_root(target)
                     kernel.mlir_compiles += 1
                 if isinstance(receipt, dict):
                     receipt = dict(receipt)
@@ -383,7 +380,7 @@ def _resolve_triton_trace_artifact(kernel, values, device):
                     h_n,
                     [
                         [str(v.dtype), [_hint_int(s) for s in v.stride()], True]
-                        for spec, v in zip(kernel.args, values)
+                        for spec, v in zip(kernel.runtime_args, kernel.runtime_values(values))
                         if spec["direction"] != "Scalar"
                     ],
                 ],
@@ -404,6 +401,7 @@ def _launch_triton_step_wrapped(kernel, values, device):
     from torch.library import wrap_triton
 
     artifact, row = _resolve_triton_trace_artifact(kernel, values, device)
+    values = kernel.runtime_values(values)
     sym_facts = [
         None
         if spec["direction"] == "Scalar"
@@ -412,7 +410,7 @@ def _launch_triton_step_wrapped(kernel, values, device):
             "strides": list(v.stride()),
             "alias_group": i,
         }
-        for i, (spec, v) in enumerate(zip(kernel.args, values))
+        for i, (spec, v) in enumerate(zip(kernel.runtime_args, values))
     ]
     m, n = kernel.domain.evaluate(artifact.data["domain"], sym_facts)
     guard = artifact.data["guard"]
@@ -501,7 +499,8 @@ def build_kernel_torch_op(kernel):
     mutates = []
     for a in non_outs:
         if a["direction"] == "Scalar":
-            ann = bool if a["dtype"]=="bool" else int if a["dtype"].startswith(("i","u")) else float
+            ann = str if a["name"] in kernel.enum_types else (
+                bool if a["dtype"]=="bool" else int if a["dtype"].startswith(("i","u")) else float)
         else:
             ann = torch.Tensor
             if a["direction"] == "InOut":
@@ -509,7 +508,13 @@ def build_kernel_torch_op(kernel):
         param_specs.append((a["name"], ann))
     ret_ann = _return_annotation_for_count(len(outs))
     fake_fn = _build_kernel_fake(kernel)
-    op_name = _next_op_name(f"{kernel.name}_{kernel.backend}")
+    op_name = _next_op_name(f"{kernel.name}_{kernel.backend}", kernel.compiler)
+
+    def decode(inputs):
+        if not kernel.enum_types:
+            return inputs
+        return tuple(kernel.enum_types[a["name"]][v] if a["name"] in kernel.enum_types else v
+                     for a, v in zip(non_outs, inputs, strict=True))
 
     def _extract_out_only(dispatch_res):
         if not outs:
@@ -531,7 +536,7 @@ def build_kernel_torch_op(kernel):
         from ._mlu_library import register
 
         def mlu_impl(*inputs):
-            return _extract_out_only(kernel._dispatch(inputs))
+            return _extract_out_only(kernel._dispatch(decode(inputs)))
 
         return register(op_name, schema_str, mlu_impl, fake_fn)
 
@@ -539,6 +544,7 @@ def build_kernel_torch_op(kernel):
         triton_op, is_wrap_triton_enabled = _triton_registration()
 
         def triton_impl(*inputs):
+            inputs = decode(inputs)
             if not is_wrap_triton_enabled():
                 return _extract_out_only(kernel._dispatch(inputs))
             alloc = fake_fn(*inputs)
@@ -564,7 +570,7 @@ def build_kernel_torch_op(kernel):
     from torch.library import custom_op
 
     def custom_impl(*inputs):
-        return _extract_out_only(kernel._dispatch(inputs))
+        return _extract_out_only(kernel._dispatch(decode(inputs)))
 
     _attach_signature(custom_impl, param_specs, ret_ann)
     op_def = custom_op(
@@ -584,7 +590,7 @@ def build_program_torch_op(program_kernel):
     param_set = set(param_names)
     ret_ann = _return_annotation_for_count(len(alloc_returns))
     backend = program_kernel.backend
-    op_name = _next_op_name(f"{defn.name}_{backend}")
+    op_name = _next_op_name(f"{defn.name}_{backend}", program_kernel.compiler)
 
     def _extract_alloc_returns(full_res):
         if not alloc_returns:

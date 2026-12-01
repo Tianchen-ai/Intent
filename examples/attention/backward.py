@@ -21,6 +21,32 @@ def _derivatives(q, k, v, dy, lse, delta, scale):
     return I.cast(p, q.dtype), I.cast(p * (dp - delta[:, None]), q.dtype)
 
 
+@I.fn
+def _sum_features(products):
+    return I.sum(products, axis=3)
+
+
+@I.fn
+def _batched_derivatives(q, k, v, dy, lse, delta, scale):
+    scores = I.matmul(q, k, transpose_rhs=True, acc=I.f32) * (scale * I.LOG2E)
+    keep = I.indices(scores, axis=2) >= I.indices(scores, axis=3)
+    p = I.select(keep, I.exp2(scores - lse[:, :, :, None] * I.LOG2E, approximate=True, flush_to_zero=True), 0.0)
+    dp = I.matmul(dy, v, transpose_rhs=True, acc=I.f32)
+    return I.cast(p, q.dtype), I.cast(p * (dp - delta[:, :, :, None]), q.dtype)
+
+
+@I.fn
+def _gradient_panel(left, right):
+    return I.matmul(left, right, transpose_lhs=True, acc=I.f32)
+
+
+@I.fn
+def _gradient_product(left, right):
+    zero = I.zeros((left.dim(0), left.dim(1), left.dim(3), right.dim(3)), dtype=I.f32)
+    return I.region_fold((left, right), axis=2, summarize=_gradient_panel,
+                         combine=I.add, identity=zero)
+
+
 def _backward_kernels(dtype):
     """Build the same causal GQA derivative for either forward storage dtype."""
 
@@ -30,7 +56,10 @@ def _backward_kernels(dtype):
         dy: I.In[dtype, ("B", "H", "T", "D")],
         delta: I.Out[I.f32, ("B", "H", "T")],
     ):
-        delta[:, :, :] = I.sum(I.cast(y[:, :, :, :], I.f32) * I.cast(dy[:, :, :, :], I.f32), axis=3)
+        values = I.cast(y[:, :, :, :], I.f32) * I.cast(dy[:, :, :, :], I.f32)
+        zero = I.zeros((y.dim(0), y.dim(1), y.dim(2)), dtype=I.f32)
+        delta[:, :, :] = I.region_fold(values, axis=3, summarize=_sum_features,
+                                      combine=I.add, identity=zero)
 
     @I.kernel
     def key_value_grad(
@@ -44,25 +73,31 @@ def _backward_kernels(dtype):
         dv: I.Out[dtype, ("B", "HK", "K", "V")],
         scale: I.f32,
     ):
-        group = q.dim(1) // k.dim(1)
-        for b in I.parallel(k.dim(0)):
-            for kv in I.parallel(k.dim(1)):
-                grad_k = I.zeros((k.dim(2), k.dim(3)), dtype=I.f32)
-                grad_v = I.zeros((v.dim(2), v.dim(3)), dtype=I.f32)
-                for h in I.ordered(kv * group, (kv + 1) * group):
-                    p, ds = _derivatives(
-                        q[b, h, :, :],
-                        k[b, kv, :, :],
-                        v[b, kv, :, :],
-                        dy[b, h, :, :],
-                        lse[b, h, :],
-                        delta[b, h, :],
-                        scale,
-                    )
-                    grad_k = grad_k + I.matmul(ds, q[b, h, :, :], transpose_lhs=True, acc=I.f32)
-                    grad_v = grad_v + I.matmul(p, dy[b, h, :, :], transpose_lhs=True, acc=I.f32)
-                dk[b, kv, :, :] = I.cast(grad_k * scale, dk.dtype)
-                dv[b, kv, :, :] = I.cast(grad_v, dv.dtype)
+        if q.dim(1) == k.dim(1):
+            p, ds = _batched_derivatives(q[:, :, :, :], k[:, :, :, :], v[:, :, :, :],
+                                         dy[:, :, :, :], lse[:, :, :], delta[:, :, :], scale)
+            dk[:, :, :, :] = I.cast(_gradient_product(ds, q[:, :, :, :]) * scale, dk.dtype)
+            dv[:, :, :, :] = I.cast(_gradient_product(p, dy[:, :, :, :]), dv.dtype)
+        else:
+            group = q.dim(1) // k.dim(1)
+            for b in I.parallel(k.dim(0)):
+                for kv in I.parallel(k.dim(1)):
+                    grad_k = I.zeros((k.dim(2), k.dim(3)), dtype=I.f32)
+                    grad_v = I.zeros((v.dim(2), v.dim(3)), dtype=I.f32)
+                    for h in I.ordered(kv * group, (kv + 1) * group):
+                        p, ds = _derivatives(
+                            q[b, h, :, :],
+                            k[b, kv, :, :],
+                            v[b, kv, :, :],
+                            dy[b, h, :, :],
+                            lse[b, h, :],
+                            delta[b, h, :],
+                            scale,
+                        )
+                        grad_k = grad_k + I.matmul(ds, q[b, h, :, :], transpose_lhs=True, acc=I.f32)
+                        grad_v = grad_v + I.matmul(p, dy[b, h, :, :], transpose_lhs=True, acc=I.f32)
+                    dk[b, kv, :, :] = I.cast(grad_k * scale, dk.dtype)
+                    dv[b, kv, :, :] = I.cast(grad_v, dv.dtype)
 
     @I.kernel
     def query_grad(
@@ -75,19 +110,26 @@ def _backward_kernels(dtype):
         dq: I.Out[dtype, ("B", "HQ", "Q", "D")],
         scale: I.f32,
     ):
-        for b in I.parallel(q.dim(0)):
-            for h in I.parallel(q.dim(1)):
-                kv = h // (q.dim(1) // k.dim(1))
-                p, ds = _derivatives(
-                    q[b, h, :, :],
-                    k[b, kv, :, :],
-                    v[b, kv, :, :],
-                    dy[b, h, :, :],
-                    lse[b, h, :],
-                    delta[b, h, :],
-                    scale,
-                )
-                dq[b, h, :, :] = I.cast(I.matmul(ds, k[b, kv, :, :], acc=I.f32) * scale, dq.dtype)
+        if q.dim(1) == k.dim(1):
+            p, ds = _batched_derivatives(q[:, :, :, :], k[:, :, :, :], v[:, :, :, :],
+                                         dy[:, :, :, :], lse[:, :, :], delta[:, :, :], scale)
+            dst = _gradient_product(I.transpose(ds, (0, 1, 3, 2)), k[:, :, :, :])
+            dq[:, :, :, :] = I.cast(dst * scale, dq.dtype)
+        else:
+            for b in I.parallel(q.dim(0)):
+                for h in I.parallel(q.dim(1)):
+                    kv = h // (q.dim(1) // k.dim(1))
+                    p, ds = _derivatives(
+                        q[b, h, :, :],
+                        k[b, kv, :, :],
+                        v[b, kv, :, :],
+                        dy[b, h, :, :],
+                        lse[b, h, :],
+                        delta[b, h, :],
+                        scale,
+                    )
+                    dq[b, h, :, :] = I.cast(I.matmul(ds, k[b, kv, :, :], acc=I.f32) * scale, dq.dtype)
+
 
     @I.program
     def flash_attention_backward(q, k, v, y, dy, lse, scale):

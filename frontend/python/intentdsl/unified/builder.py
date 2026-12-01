@@ -26,8 +26,22 @@ class Builder:
         self.counter += 1
         return Value(name, ty)
 
+    def loc(self):
+        locations = [*self.callers, self.location]
+        nested = locations[0].mlir()
+        for location in locations[1:]:
+            nested = f"callsite({location.mlir()} at {nested})"
+        return f" loc({nested})"
+
+    def block_args(self, values):
+        return ", ".join(f"{v.name}: {v.ty}{self.loc()}" for v in values)
+
     def emit(self, name, inputs=(), result=None, attrs=None, regions=()):
         inputs = tuple(inputs)
+        if (name in {"kir.view_store", "kir.scatter_unique", "kir.scatter_reduce",
+                     "kir.atomic.store", "kir.atomic.rmw", "kir.atomic.compare_exchange"}
+                and inputs[0] in self.readonly):
+            raise ValueError(f"cannot write read-only I.In view {self.readonly[inputs[0]]}")
         lhs = self.fresh(result) if result is not None else None
         operands = ", ".join(v.name for v in inputs)
         types = ", ".join(str(v.ty) for v in inputs)
@@ -37,26 +51,27 @@ class Builder:
         self.lines.append(
             f'{prefix}"{name}"({operands}){blocks}'
             + (" {" + properties + "}" if properties else "")
-            + f" : ({types}) -> {result or '()'}"
+            + f" : ({types}) -> {result or '()'}" + self.loc()
         )
         return lhs
 
     @contextmanager
     def scope(self, env=None):
-        parent = self.env, self.lines
+        parent = self.env, self.lines, self.constexpr
+        self.constexpr = self.constexpr.copy()
         self.env = dict(self.env if env is None else env)
         self.lines = []
         try:
             yield self.lines
         finally:
-            self.env, self.lines = parent
+            self.env, self.lines, self.constexpr = parent
 
     def region(self, types, body, terminator="kir.yield"):
         params = [self.fresh(t) for t in types]
         with self.scope() as lines:
             outputs = body(*params)
             self.emit(terminator, outputs)
-            label = ", ".join(f"{v.name}: {v.ty}" for v in params)
+            label = self.block_args(params)
             block = (
                 "{\n"
                 + (f"^bb0({label}):\n" if label else "")
@@ -121,6 +136,8 @@ class Builder:
         return result
 
     def field(self, val, key):
+        if key not in dict(val.ty.fields):
+            raise ValueError(f"{val.ty} has no field or index {key!r}")
         if val in self.members:
             return self.members[val][key]
         ty = dict(val.ty.fields)[key]

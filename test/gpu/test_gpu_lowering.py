@@ -1,5 +1,7 @@
 """Minimal regression tests for audit-mig GPU correctness and legalization rules."""
 
+from imported_kir import ImportedKernel
+
 import json
 import os
 
@@ -21,24 +23,6 @@ def test_owner_rectangle_mismatched_domain_and_view_tail(exit_name):
         pytest.skip("requires CUDA device")
     if exit_name == "cutile":
         pytest.importorskip("cuda.tile")
-    import intentdsl as I
-
-    @I.kernel
-    def paired_straddling_domain(
-        q: I.In[I.bf16, ("B", "M_PAD", "D")],
-        k: I.In[I.bf16, ("B", "N", "D")],
-        y: I.Out[I.f32, ("B", "M", "D")],
-    ):
-        for b in I.parallel(y.dim(0)):
-            for m in I.parallel(y.dim(1)):
-                q_row = q[b, m, :]
-                acc = I.zeros(y.dim(2), I.f32)
-                for t in I.fold(k.dim(1)):
-                    kv = k[b, t, :]
-                    score = I.sum(I.cast(q_row, I.f32) * I.cast(kv, I.f32))
-                    p = I.cast(score, I.bf16)
-                    acc = acc + I.cast(kv, I.f32) * I.cast(p, I.f32)
-                y[b, m, :] = acc
 
     device = torch.device("cuda", torch.cuda.current_device())
     gen = torch.Generator(device=device).manual_seed(7)
@@ -50,13 +34,13 @@ def test_owner_rectangle_mismatched_domain_and_view_tail(exit_name):
     k = (torch.randn((2, 64, 64), generator=gen, device=device) * 0.25).to(torch.bfloat16)
     y = torch.empty((2, 50, 64), device=device, dtype=torch.float32)
 
-    fn = I.jit(paired_straddling_domain, backend=exit_name, library=library)
-    root = fn.compiler.root_ir(paired_straddling_domain.source)
+    fn = ImportedKernel("paired_straddling_domain", backend=exit_name, library=library)
+    root = fn.root
     with fn.compilation_target(q, k, outputs=(y,)) as target:
-        legal_ir = target.compile(root, exit=exit_name, through=f"{exit_name}@legal", text=True).decode()
+        legal_ir = target.compile(root, after="kir@imported", exit=exit_name, through=f"{exit_name}@legal", text=True).decode()
     assert "owner_rectangle" not in legal_ir
 
-    fn(q, k, y)
+    fn.run(q, k, outputs=(y,))
     torch.cuda.synchronize(device)
     qf = q[:, :50, :].float()
     kf = k.float()
@@ -70,7 +54,7 @@ def test_owner_rectangle_mismatched_domain_and_view_tail(exit_name):
     k_one = torch.zeros((16, 64, 64), device=device, dtype=torch.bfloat16)
     y_long = torch.empty((16, 192, 64), device=device, dtype=torch.float32)
     with fn.compilation_target(q_short, k_one, outputs=(y_long,)) as target:
-        legal_ir_oob = target.compile(root, exit=exit_name, through=f"{exit_name}@legal", text=True).decode()
+        legal_ir_oob = target.compile(root, after="kir@imported", exit=exit_name, through=f"{exit_name}@legal", text=True).decode()
     assert "block.pair_axis" in legal_ir_oob
     for line in legal_ir_oob.splitlines():
         if "slice_read" in line and "%arg0" in line:
@@ -82,9 +66,9 @@ def test_owner_rectangle_mismatched_domain_and_view_tail(exit_name):
     q_100 = (torch.randn((16, 100, 64), generator=gen, device=device) * 0.25).to(torch.bfloat16)
     y_100 = torch.empty((16, 100, 64), device=device, dtype=torch.float32)
     with fn.compilation_target(q_100, k_one, outputs=(y_100,)) as target:
-        legal_ir_100 = target.compile(root, exit=exit_name, through=f"{exit_name}@legal", text=True).decode()
+        legal_ir_100 = target.compile(root, after="kir@imported", exit=exit_name, through=f"{exit_name}@legal", text=True).decode()
     assert "owner_rectangle" not in legal_ir_100
-    fn(q_100, k_one, y_100)
+    fn.run(q_100, k_one, outputs=(y_100,))
     torch.cuda.synchronize(device)
     assert torch.all(y_100 == 0)
 
@@ -96,16 +80,16 @@ def test_owner_rectangle_mismatched_domain_and_view_tail(exit_name):
     k_4097 = (torch.randn((16, 4097, 64), generator=gen, device=device) * 0.05).to(torch.bfloat16)
     k_4096 = k_4097[:, :4096, :].contiguous()
     with fn.compilation_target(q_aligned, k_4097, outputs=(y_aligned,)) as target:
-        realized_4097 = target.compile(root, exit=exit_name, through="block@realized", text=True).decode()
-        legal_4097 = target.compile(root, exit=exit_name, through=f"{exit_name}@legal", text=True).decode()
+        realized_4097 = target.compile(root, after="kir@imported", exit=exit_name, through="block@realized", text=True).decode()
+        legal_4097 = target.compile(root, after="kir@imported", exit=exit_name, through=f"{exit_name}@legal", text=True).decode()
     assert "block.pair_axis" in realized_4097
     assert "block.full_panels" not in realized_4097
     assert "owner_rectangle" in legal_4097
     with fn.compilation_target(q_aligned, k_4096, outputs=(y_aligned,)) as target:
-        realized_4096 = target.compile(root, exit=exit_name, through="block@realized", text=True).decode()
+        realized_4096 = target.compile(root, after="kir@imported", exit=exit_name, through="block@realized", text=True).decode()
     assert "block.pair_axis" in realized_4096
     assert "block.full_panels" in realized_4096
-    fn(q_aligned, k_4097, y_aligned)
+    fn.run(q_aligned, k_4097, outputs=(y_aligned,))
     torch.cuda.synchronize(device)
     expected_4097 = torch.einsum(
         "bmn,bnd->bmd",
@@ -122,28 +106,7 @@ def test_cutile_nsz_preserves_subnormals_under_ieee_denormal_mode():
     pytest.importorskip("cuda.tile")
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA device")
-    import intentdsl as I
 
-    @I.kernel
-    def row_subnormal_div(
-        x: I.In[I.f32, ("M", "N")],
-        y: I.In[I.f32, ("M", "N")],
-        out: I.Out[I.f32, ("M", "N")],
-    ):
-        for m in I.parallel(x.dim(0)):
-            out[m, :] = x[m, :] / y[m, :]
-
-    @I.kernel
-    def ordered_subnormal_div(
-        x: I.In[I.f32, ("M", "N")],
-        y: I.In[I.f32, ("M", "N")],
-        out: I.Out[I.f32, ("M", "N")],
-    ):
-        for m in I.parallel(x.dim(0)):
-            acc = I.zeros(x.dim(1), I.f32)
-            for _ in I.ordered(1):
-                acc = acc + x[m, :] / y[m, :]
-            out[m, :] = acc
 
     device = torch.device("cuda", torch.cuda.current_device())
     x = torch.full((4, 32), 1.4e-40, device=device, dtype=torch.float32)
@@ -151,27 +114,27 @@ def test_cutile_nsz_preserves_subnormals_under_ieee_denormal_mode():
     expected = x / y
     assert (expected != 0).all()
 
-    for kernel_def in (row_subnormal_div, ordered_subnormal_div):
-        fn_ieee = I.jit(
+    for kernel_def in ("row_subnormal_div", "ordered_subnormal_div"):
+        fn_ieee = ImportedKernel(
             kernel_def,
             backend="cutile",
             library=library,
             fast_math=True,
             denormal_fp_math="ieee",
         )
-        root = fn_ieee.compiler.root_ir(kernel_def.source)
+        root = fn_ieee.root
         out_ieee = torch.empty_like(x)
         with fn_ieee.compilation_target(x, y, outputs=(out_ieee,)) as target:
-            emitted, _ = target.compile_runtime(root, exit="cutile")
+            emitted = target.compile(root, after="kir@imported", exit="cutile")
         src_ieee = json.loads(emitted)["source"]
         assert "flush_to_zero=True" not in src_ieee
 
-        fn_ieee(x, y, out_ieee)
+        fn_ieee.run(x, y, outputs=(out_ieee,))
         torch.cuda.synchronize(device)
         assert (out_ieee != 0).all()
         assert torch.equal(out_ieee.view(torch.int32), expected.view(torch.int32))
 
-        fn_ftz = I.jit(
+        fn_ftz = ImportedKernel(
             kernel_def,
             backend="cutile",
             library=library,
@@ -180,11 +143,11 @@ def test_cutile_nsz_preserves_subnormals_under_ieee_denormal_mode():
         )
         out_ftz = torch.empty_like(x)
         with fn_ftz.compilation_target(x, y, outputs=(out_ftz,)) as target:
-            emitted_ftz, _ = target.compile_runtime(root, exit="cutile")
+            emitted_ftz = target.compile(root, after="kir@imported", exit="cutile")
         src_ftz = json.loads(emitted_ftz)["source"]
         assert "flush_to_zero=True" in src_ftz
 
-        fn_ftz(x, y, out_ftz)
+        fn_ftz.run(x, y, outputs=(out_ftz,))
         torch.cuda.synchronize(device)
         assert (out_ftz == 0).all()
 
@@ -196,33 +159,9 @@ def test_author_flush_to_zero_is_local_to_the_operation():
     pytest.importorskip("cuda.tile")
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA device")
-    import intentdsl as I
 
-    @I.kernel
-    def fdiv_ftz(x: I.In[I.f32, ("M", "N")], y: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-        for m in I.parallel(x.dim(0)):
-            out[m, :] = I.fdiv(x[m, :], y[m, :], approximate=True, flush_to_zero=True)
 
-    @I.kernel
-    def fdiv_ieee(x: I.In[I.f32, ("M", "N")], y: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-        for m in I.parallel(x.dim(0)):
-            out[m, :] = I.fdiv(x[m, :], y[m, :], approximate=True)
 
-    @I.kernel
-    def ordered_exp2_ftz(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-        for m in I.parallel(x.dim(0)):
-            acc = I.zeros(x.dim(1), I.f32)
-            for _ in I.ordered(1):
-                acc = acc + x[m, :] * I.exp2(I.sum(x[m, :]), approximate=True, flush_to_zero=True)
-            out[m, :] = acc
-
-    @I.kernel
-    def ordered_exp2_ieee(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-        for m in I.parallel(x.dim(0)):
-            acc = I.zeros(x.dim(1), I.f32)
-            for _ in I.ordered(1):
-                acc = acc + x[m, :] * I.exp2(I.sum(x[m, :]), approximate=True)
-            out[m, :] = acc
 
     device = torch.device("cuda", torch.cuda.current_device())
     x = torch.full((4, 32), 1.4e-40, device=device, dtype=torch.float32)
@@ -230,24 +169,24 @@ def test_author_flush_to_zero_is_local_to_the_operation():
     out = torch.empty_like(x)
 
     for k_ftz, k_ieee, ins in (
-        (fdiv_ftz, fdiv_ieee, (x, y)),
-        (ordered_exp2_ftz, ordered_exp2_ieee, (x,)),
+        ("fdiv_ftz", "fdiv_ieee", (x, y)),
+        ("ordered_exp2_ftz", "ordered_exp2_ieee", (x,)),
     ):
-        fn_ftz = I.jit(k_ftz, backend="cutile", library=library)
-        root_ftz = fn_ftz.compiler.root_ir(k_ftz.source)
+        fn_ftz = ImportedKernel(k_ftz, backend="cutile", library=library)
+        root_ftz = fn_ftz.root
         lines = root_ftz.decode().splitlines()
         assert not any('"preserve-sign"' in line for line in lines if 'func.func @' in line)
         assert any('"preserve-sign"' in line for line in lines
                    if any(op in line for op in ('"kir.div"', 'math.exp2', '"kir.exp2"')))
         with fn_ftz.compilation_target(*ins, outputs=(out,)) as target:
-            emitted_ftz, _ = target.compile_runtime(root_ftz, exit="cutile")
+            emitted_ftz = target.compile(root_ftz, after="kir@imported", exit="cutile")
         assert "flush_to_zero=True" in json.loads(emitted_ftz)["source"]
 
-        fn_ieee = I.jit(k_ieee, backend="cutile", library=library)
-        root_ieee = fn_ieee.compiler.root_ir(k_ieee.source)
+        fn_ieee = ImportedKernel(k_ieee, backend="cutile", library=library)
+        root_ieee = fn_ieee.root
         assert '"preserve-sign"' not in root_ieee.decode()
         with fn_ieee.compilation_target(*ins, outputs=(out,)) as target:
-            emitted_ieee, _ = target.compile_runtime(root_ieee, exit="cutile")
+            emitted_ieee = target.compile(root_ieee, after="kir@imported", exit="cutile")
         assert "flush_to_zero=True" not in json.loads(emitted_ieee)["source"]
 
 
@@ -257,31 +196,7 @@ def test_cutile_scf_for_loop_kind_decided_in_legalize():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA device")
-    import intentdsl as I
 
-    @I.kernel
-    def static_loop_kernel(
-        x: I.In[I.f32, ("M", "N")],
-        out: I.Out[I.f32, ("M", "N")],
-    ):
-        for m in I.parallel(x.dim(0)):
-            acc = I.zeros(x.dim(1), I.f32)
-            for _ in I.ordered(3):
-                acc = acc + x[m, :]
-            out[m, :] = acc
-
-    @I.kernel
-    def dynamic_loop_kernel(
-        x: I.In[I.f32, ("M", "K")],
-        lengths: I.In[I.i32, ("M",)],
-        out: I.Out[I.f32, ("M",)],
-    ):
-        for m in I.parallel(x.dim(0)):
-            n = I.cast(lengths[m], I.index)
-            acc = I.f32(0)
-            for k in I.ordered(n):
-                acc = acc + x[m, k]
-            out[m] = acc
 
     device = torch.device("cuda", torch.cuda.current_device())
     x = torch.ones((8, 32), device=device, dtype=torch.float32)
@@ -289,10 +204,10 @@ def test_cutile_scf_for_loop_kind_decided_in_legalize():
     lengths = torch.full((8,), 16, device=device, dtype=torch.int32)
     out1d = torch.empty((8,), device=device, dtype=torch.float32)
 
-    fn_static = I.jit(static_loop_kernel, backend="cutile", library=library)
+    fn_static = ImportedKernel("static_loop_kernel", backend="cutile", library=library)
     with fn_static.compilation_target(x, outputs=(out2d,)) as target:
         ir_static = target.compile(
-            fn_static.compiler.root_ir(static_loop_kernel.source),
+            fn_static.root, after="kir@imported",
             exit="cutile",
             through="cutile@callable",
             text=True,
@@ -300,10 +215,10 @@ def test_cutile_scf_for_loop_kind_decided_in_legalize():
     assert 'ct_src.loop_kind = "range_const"' in ir_static
     assert "ct_src.range_bounds = [0, 3, 1]" in ir_static
 
-    fn_dyn = I.jit(dynamic_loop_kernel, backend="cutile", library=library)
+    fn_dyn = ImportedKernel("dynamic_loop_kernel", backend="cutile", library=library)
     with fn_dyn.compilation_target(x, lengths, outputs=(out1d,)) as target:
         ir_dyn = target.compile(
-            fn_dyn.compiler.root_ir(dynamic_loop_kernel.source),
+            fn_dyn.root, after="kir@imported",
             exit="cutile",
             through="cutile@callable",
             text=True,
@@ -325,10 +240,6 @@ def test_non_divisible_radix_and_exact_half_bias_awq(exit_name):
     if exit_name == "cutile":
         pytest.importorskip("cuda.tile")
     import numpy as np
-    import intentdsl as I
-    from examples.indexing import radix_pass_rows
-    from examples.linalg import depthwise_conv2d
-    from examples.quantization import awq_int4_gemm
 
     device = torch.device("cuda", torch.cuda.current_device())
     gen = torch.Generator(device=device).manual_seed(17)
@@ -338,7 +249,7 @@ def test_non_divisible_radix_and_exact_half_bias_awq(exit_name):
     vals = torch.arange(100, device=device, dtype=torch.int32).unsqueeze(0).expand(10, 100).contiguous()
     hist = torch.zeros((10, 256), device=device, dtype=torch.int32)
     cur = torch.zeros((10, 256), device=device, dtype=torch.int32)
-    fn_rad = I.jit(radix_pass_rows, backend=exit_name, library=library)
+    fn_rad = ImportedKernel("radix_pass_rows", backend=exit_name, library=library)
     call_rad = fn_rad.prepare(keys, vals, hist, cur, 256)
     src_rad = json.loads(call_rad.artifact.emitted.decode())["source"]
     assert "mask=" in src_rad
@@ -364,7 +275,7 @@ def test_non_divisible_radix_and_exact_half_bias_awq(exit_name):
     x_dw = torch.randn((1, 3, 7, 7), generator=gen, device=device, dtype=torch.float32)
     w_dw = torch.randn((3, 3, 3), generator=gen, device=device, dtype=torch.float32)
     b_dw = torch.randn((3,), generator=gen, device=device, dtype=torch.float32)
-    fn_dw = I.jit(depthwise_conv2d, backend=exit_name, library=library)
+    fn_dw = ImportedKernel("depthwise_conv2d", backend=exit_name, library=library)
     call_dw = fn_dw.prepare(x_dw, w_dw, b_dw)
     assert "mask=" in json.loads(call_dw.artifact.emitted.decode())["source"]
     call_dw.launch()
@@ -384,7 +295,7 @@ def test_non_divisible_radix_and_exact_half_bias_awq(exit_name):
         qw |= (w_codes[:, j::8] & 0xF) << sh
         qz |= (z_codes[:, j::8] & 0xF) << sh
     sc = (torch.rand((G, N), generator=gen, device=device) * 0.5 + 0.1).to(torch.float16)
-    fn_awq = I.jit(awq_int4_gemm, backend=exit_name, library=library)
+    fn_awq = ImportedKernel("awq_int4_gemm", backend=exit_name, library=library)
     call_awq = fn_awq.prepare(x_awq, qw, sc, qz)
     src_awq = json.loads(call_awq.artifact.emitted.decode())["source"]
     assert "25600" in src_awq
@@ -404,10 +315,6 @@ def test_full_panels_min_clamp_trans_mma_grouped_panel_and_remat(exit_name):
         pytest.skip("requires CUDA device")
     if exit_name == "cutile":
         pytest.importorskip("cuda.tile")
-    import intentdsl as I
-    from examples.attention.decode import grouped_partials
-    import examples
-    group7_cpu = examples
 
     device = torch.device("cuda", torch.cuda.current_device())
     major, minor = torch.cuda.get_device_capability(device)
@@ -424,10 +331,10 @@ def test_full_panels_min_clamp_trans_mma_grouped_panel_and_remat(exit_name):
         v = torch.randn((B, KV, T, D), generator=gen, device=device, dtype=torch.bfloat16)
         logs = torch.empty((B, H, S), device=device, dtype=torch.float32)
         partial = torch.empty((B, H, S, D), device=device, dtype=torch.bfloat16)
-        fn_gp = I.jit(grouped_partials, backend=exit_name, library=library)
+        fn_gp = ImportedKernel("grouped_partials", backend=exit_name, library=library)
         with fn_gp.compilation_target(q, k, v, scale, outputs=(logs, partial)) as target:
             ir_gp = target.compile(
-                fn_gp.compiler.root_ir(grouped_partials.source),
+                fn_gp.root, after="kir@imported",
                 exit=exit_name,
                 through="block@realized",
                 text=True,
@@ -462,7 +369,7 @@ def test_full_panels_min_clamp_trans_mma_grouped_panel_and_remat(exit_name):
         vc = torch.randn((2, 64, 64), generator=gen, device=device, dtype=torch.float32)
         oc = torch.empty_like(vc)
         fc = torch.empty((2, 32, 64), device=device, dtype=torch.float32)
-        fn_cla = I.jit(examples.causal_linear_attention, backend="cutile", library=library)
+        fn_cla = ImportedKernel("causal_linear_attention", backend="cutile", library=library)
         call_cla = fn_cla.prepare(qc, kc, vc, outputs=(oc, fc))
         src_cla = json.loads(call_cla.artifact.emitted.decode())["source"]
         assert "ct.extract(" in src_cla
@@ -478,7 +385,7 @@ def test_full_panels_min_clamp_trans_mma_grouped_panel_and_remat(exit_name):
         gam = torch.full((8,), 0.95, device=device, dtype=torch.float32)
         outr = torch.empty_like(vr)
         finr = torch.empty((2, 8, 64, 64), device=device, dtype=torch.float32)
-        fn_ret = I.jit(group7_cpu.retention_recurrence, backend="cutile", library=library)
+        fn_ret = ImportedKernel("retention_recurrence", backend="cutile", library=library)
         call_ret = fn_ret.prepare(qr, kr, vr, gam, 0.125, outputs=(outr, finr))
         src_ret = json.loads(call_ret.artifact.emitted.decode())["source"]
         assert "ct.extract(" in src_ret and "ct.broadcast_to(ct.reshape(ct.extract(" in src_ret
@@ -497,8 +404,8 @@ def test_full_panels_min_clamp_trans_mma_grouped_panel_and_remat(exit_name):
     meang = torch.randn((B_g, G_g), generator=gen, device=device, dtype=torch.float16)
     invg = torch.randn((B_g, G_g), generator=gen, device=device, dtype=torch.float16)
     dxg = torch.empty_like(xg)
-    k_dx = examples.group_norm_backward.steps[3][1]
-    fn_dx = I.jit(k_dx, backend=exit_name, library=library)
+
+    fn_dx = ImportedKernel("group_input_gradient", backend=exit_name, library=library)
     call_dx = fn_dx.prepare(xg, dyg, gaing, meang, invg, 1.0 / (8 * S_g), outputs=(dxg,))
     call_dx.launch()
     torch.cuda.synchronize(device)
@@ -523,9 +430,6 @@ def test_radix_pow2_l1scatter_qknr_index_add_and_awq_loops(exit_name):
     if exit_name == "cutile":
         pytest.importorskip("cuda.tile")
     import numpy as np
-    import intentdsl as I
-    import examples
-    group7 = group7_cpu = group7_dsa = examples
 
     device = torch.device("cuda", torch.cuda.current_device())
     major, minor = torch.cuda.get_device_capability(device)
@@ -537,7 +441,7 @@ def test_radix_pow2_l1scatter_qknr_index_add_and_awq_loops(exit_name):
     keys_dup[:, :20] = 768
     keys_dup[:, 20:35] = 769
     vals = torch.arange(100, device=device, dtype=torch.int32).unsqueeze(0).expand(10, 100).contiguous()
-    fn_rad = I.jit(group7_cpu.radix_pass_rows, backend=exit_name, library=library)
+    fn_rad = ImportedKernel("radix_pass_rows", backend=exit_name, library=library)
     for divisor in (1, 256, 3):
         hist = torch.zeros((10, 256), device=device, dtype=torch.int32)
         cur = torch.zeros((10, 256), device=device, dtype=torch.int32)
@@ -575,7 +479,7 @@ def test_radix_pow2_l1scatter_qknr_index_add_and_awq_loops(exit_name):
     sin = torch.zeros((S, 64), device=device, dtype=torch.bfloat16)
     qo = torch.empty_like(q)
     ko = torch.empty_like(k)
-    fn_qknr = I.jit(group7.qk_norm_rope, backend=exit_name, library=library)
+    fn_qknr = ImportedKernel("qk_norm_rope", backend=exit_name, library=library)
     call_qknr = fn_qknr.prepare(q, k, wq, wk, cos, sin, 1.0 / 128.0, 1e-6, outputs=(qo, ko))
     art_qknr = json.loads(call_qknr.artifact.emitted.decode())
     src_qknr = art_qknr["source"]
@@ -595,7 +499,7 @@ def test_radix_pow2_l1scatter_qknr_index_add_and_awq_loops(exit_name):
     idx = torch.randint(0, 64, (256,), generator=gen, device=device, dtype=torch.int32)
     src_ia = torch.randn((256, 128), generator=gen, device=device, dtype=torch.float32)
     dst_ia = torch.zeros((64, 128), device=device, dtype=torch.float32)
-    fn_ia = I.jit(group7_cpu.index_add_accumulate, backend=exit_name, library=library)
+    fn_ia = ImportedKernel("index_add_accumulate", backend=exit_name, library=library)
     call_ia = fn_ia.prepare(idx, src_ia, dst_ia)
     art_ia = json.loads(call_ia.artifact.emitted.decode())
     if exit_name == "cutile":
@@ -618,7 +522,7 @@ def test_radix_pow2_l1scatter_qknr_index_add_and_awq_loops(exit_name):
         qw |= (w_codes[:, j::8] & 0xF) << sh
         qz |= (z_codes[:, j::8] & 0xF) << sh
     sc = (torch.rand((G, N), generator=gen, device=device) * 0.5 + 0.1).to(torch.float16)
-    fn_awq = I.jit(group7_dsa.awq_int4_gemm, backend=exit_name, library=library)
+    fn_awq = ImportedKernel("awq_int4_gemm", backend=exit_name, library=library)
     call_awq = fn_awq.prepare(x_awq, qw, sc, qz)
     src_awq = json.loads(call_awq.artifact.emitted.decode())["source"]
     if exit_name == "triton":
@@ -642,9 +546,6 @@ def test_split_quant_contraction_cost_model_and_triton_tuner(exit_name):
     if exit_name == "cutile":
         pytest.importorskip("cuda.tile")
     from statistics import median
-    import intentdsl as I
-    import examples
-    group7_dsa = examples
 
     device = torch.device("cuda", torch.cuda.current_device())
     major, minor = torch.cuda.get_device_capability(device)
@@ -670,7 +571,7 @@ def test_split_quant_contraction_cost_model_and_triton_tuner(exit_name):
     # 1. Production shape 256x4096x4096-g128: verify split-vs-fused cost selection under vendor & library + CUDAGraph safety
     x, qw, sc, qz, ref = make_awq(256, 4096, 4096)
     for reuse in ("vendor", "library"):
-        fn = I.jit(group7_dsa.awq_int4_gemm, backend=exit_name, library=library, configuration={"reuse": reuse})
+        fn = ImportedKernel("awq_int4_gemm", backend=exit_name, library=library, configuration={"reuse": reuse})
         call = fn.prepare(x, qw, sc, qz)
         art = json.loads(call.artifact.emitted.decode())
         if exit_name == "triton" or sm == 90:
@@ -696,7 +597,7 @@ def test_split_quant_contraction_cost_model_and_triton_tuner(exit_name):
     qw_ov = torch.zeros((8192, 1024), device=device, dtype=torch.int32)
     sc_ov = torch.ones((64, 8192), device=device, dtype=torch.float16)
     qz_ov = torch.zeros((64, 1024), device=device, dtype=torch.int32)
-    fn_lib = I.jit(group7_dsa.awq_int4_gemm, backend=exit_name, library=library, configuration={"reuse": "library"})
+    fn_lib = ImportedKernel("awq_int4_gemm", backend=exit_name, library=library, configuration={"reuse": "library"})
     art_ov = json.loads(fn_lib.prepare(x_ov, qw_ov, sc_ov, qz_ov).artifact.emitted.decode())
     assert art_ov.get("pre_stage") is None
 
@@ -715,7 +616,7 @@ def test_split_quant_contraction_cost_model_and_triton_tuner(exit_name):
         ig = torch.randn((32, 32), generator=gen, device=device, dtype=torch.float16)
         dwg = torch.empty((256,), device=device, dtype=torch.float16)
         dbg = torch.empty((256,), device=device, dtype=torch.float16)
-        fn_aff = I.jit(examples.group_affine_gradient, backend="triton", library=library)
+        fn_aff = ImportedKernel("group_affine_gradient", backend="triton", library=library)
         call_aff = fn_aff.prepare(xg, dyg, mg, ig, outputs=(dwg, dbg))
         call_aff.launch()
         torch.cuda.synchronize(device)

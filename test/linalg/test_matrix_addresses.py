@@ -1,5 +1,7 @@
 """Compile valid strided views whose last offsets exceed signed i32."""
 
+from imported_kir import ImportedKernel, imported_ir
+
 import json
 import os
 from contextlib import ExitStack
@@ -29,7 +31,7 @@ def test_wide_record_and_scale_offsets(exit_name):
                        dynamic_shared_per_block=232448)
     options["arguments"] = [dict(shape=s, strides=t) for s, t in views]
     with Compiler(library) as base, base.derive({"exits": {exit_name: {"options": options}}}) as compiler:
-        data, _ = compiler.compile_runtime(base.root_ir(kernel.source), exit=exit_name)
+        data = compiler.compile(imported_ir(kernel.name), after="kir@imported", exit=exit_name)
     source = json.loads(data)["source"]
     if exit_name == "bangc":
         assert f"(long long)({stride}LL)" in source
@@ -87,6 +89,6 @@ def test_large_scale_stride_on_cuda():
         scale = torch.as_tensor(ScalePages(), device=device)
         cleanup.callback(torch.cuda.current_stream(device).synchronize)
         assert scale.data_ptr() == base and scale.stride() == (stride,)
-        result = intentdsl.jit(examples.fp8_gemm, backend="triton").run(
+        result = ImportedKernel("fp8_gemm", backend="triton").run(
             a, scale[None, :], b, scale[:, None])
         assert result.item() == 32 * (1 + 4 + 16)

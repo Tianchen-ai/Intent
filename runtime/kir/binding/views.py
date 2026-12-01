@@ -1,6 +1,7 @@
 """Bind logical views while leaving allocation and ownership with the container."""
 
 from dataclasses import dataclass
+from enum import Enum
 from math import gcd, prod
 from . import numpy_views, torch_views
 
@@ -125,7 +126,10 @@ class Signature:
 
         views = []
         for arg, value in zip(arguments, inputs):
-            if arg["direction"] == "Scalar":
+            if arg.get("constexpr") and isinstance(value, Enum):
+                if type(value).__name__ != arg["dtype"]:
+                    raise TypeError(f"expected {arg['dtype']} for {arg['name']}")
+            elif arg["direction"] == "Scalar":
                 if not isinstance(value, (int, float)):
                     raise TypeError("expected a host scalar")
                 dtype = arg["dtype"]

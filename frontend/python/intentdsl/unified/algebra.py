@@ -7,6 +7,7 @@ from .builder import axes, integer
 from .types import BOOL, DOMAIN, DTYPES, INDEX, SCALARS, Type, aggregate, broadcast
 
 ALIASES = {
+    "where": "select",
     "max_num": "maximum_num",
     "min_num": "minimum_num",
     "min_index": "minimum",
@@ -21,6 +22,8 @@ class Algebra:
     def dtype(self, n):
         if isinstance(n, ast.Attribute) and n.attr == "dtype":
             return self.expr(n.value).ty.elem
+        if isinstance(n, ast.Name) and n.id in self.constexpr:
+            return self.constexpr[n.id]
         return DTYPES[self.path(n)]
 
     def bounds(self, args):
@@ -96,6 +99,14 @@ class Algebra:
                 ],
                 DOMAIN,
             )
+        if name == "indices" and set(kw) == {"axis"}:
+            (source,) = [self.expr(n) for n in args]
+            axis = self.static(kw["axis"])
+            rank = len(source.ty.shape)
+            if not -rank <= axis < rank:
+                raise ValueError("axis out of range for indices")
+            return self.emit("kir.axis_indices", [source], Type("index", source.ty.shape),
+                             {"axis": integer(axis % rank)})
         if name == "indices" and not kw:
             (domain,) = [self.expr(n) for n in args]
             return self.emit(

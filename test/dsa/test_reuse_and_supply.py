@@ -1,5 +1,7 @@
 """Minimal reproducers for DSA ReuseFragments conservative replay & invalidation."""
 
+from imported_kir import imported_ir
+
 import os
 import pytest
 
@@ -102,7 +104,6 @@ def test_mlu370_supply_cost_prefers_single_step_batch_over_multi_step_double_buf
     from conftest import resolve_compiler_library
     library = resolve_compiler_library()
     from compilerinfra import Compiler
-    import examples as E
 
     def _selected_supply(rows: int) -> tuple[str, list[str], dict]:
         opts = dict(
@@ -125,7 +126,9 @@ def test_mlu370_supply_cost_prefers_single_step_batch_over_multi_step_double_buf
             ],
         )
         with Compiler(library) as base, base.derive({"exits": {"bangc": {"options": opts}}}) as comp:
-            _, report = comp.compile_measured(base.root_ir(E.layer_norm.source), exit="bangc")
+            checkpoint, _ = comp.compile(imported_ir("layer_norm"), exit="bangc",
+                                         through="kir@imported", explain=True)
+            _, report = comp.compile(checkpoint, after="kir@imported", exit="bangc", explain=True)
         chosen = [
             ev["details"]
             for ev in report["events"]
@@ -159,11 +162,10 @@ def test_quotient_narrowing_keeps_negative_zero_and_subnormals(reciprocal):
 
     source = b"""@I.kernel
 def divide(x: I.In[I.f32, ("M","N")], y: I.In[I.f32, ("M","N")], out: I.Out[I.f16, ("M","N")]):
-    for i in I.parallel(x.dim(0)):
-        out[i,:] = I.cast(x[i,:] / y[i,:], I.f16)
+    out[:,:] = I.cast(x[:,:] / y[:,:], I.f16)
 """
     if reciprocal:
-        source = source.replace(b"x[i,:] / y[i,:]", b"I.fdiv(x[i,:], y[i,:], approximate=True)")
+        source = source.replace(b"x[:,:] / y[:,:]", b"I.fdiv(x[:,:], y[:,:], approximate=True)")
     x = torch.tensor([-0.0, -(2.0**-26), -(2.0**-24), 2.0**-24] * 17).reshape(1, -1)
     divisor = torch.full_like(x, 1.25)
     kernel = intentdsl.jit(SimpleNamespace(source=source), backend="bangc",

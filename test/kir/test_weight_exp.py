@@ -1,7 +1,8 @@
 """The reduced-weight exponential flushes its subnormal outputs."""
 
+from imported_kir import imported_ir
+
 import pytest
-import examples
 from compilerinfra import Compiler
 from conftest import resolve_compiler_library
 
@@ -31,8 +32,8 @@ def test_weight_exp_requires_ftz(denormal, reduced):
         Compiler(resolve_compiler_library()) as base,
         base.derive({"exits": {"weft": {"options": options}}}) as cc,
     ):
-        source = base.root_ir(examples.attention_unscaled_max_approximate_exp.source)
-        ir = cc.compile(source, exit="weft", through="cpu@tasked", text=True)
+        source = imported_ir("attention_unscaled_max_approximate_exp")
+        ir = cc.compile(source, after="kir@imported", exit="weft", through="cpu@tasked", text=True)
         assert (b"fexp_u20" in ir.split(b'"cpu.owner_space"', 1)[-1]) == reduced
 
 

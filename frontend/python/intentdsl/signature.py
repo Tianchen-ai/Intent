@@ -1,4 +1,6 @@
 import ast
+from contextlib import nullcontext
+from .source import diagnose
 from .unified.types import DTYPES
 
 
@@ -128,42 +130,50 @@ def spelling(node, owner):
     raise ValueError(f"expected an Intent DSL name, got {ast.unparse(node)}")
 
 
-def signature(fn, symbols=None):
+def signature(fn, symbols=None, origin=None):
     owner = namespace(fn)
     args = []
     for param in fn.args.args:
-        ann = param.annotation
-        constexpr = isinstance(ann, ast.Subscript) and spelling(ann.value, owner) == "Constexpr"
-        if constexpr:
-            dtype, dims, direction = ann.slice, [], "Scalar"
-        elif isinstance(ann, ast.Subscript):
-            dtype, shape = ann.slice.elts
-            direction = spelling(ann.value, owner)
-            dims = [symbols[x.id] if symbols and isinstance(x,ast.Name) and x.id in symbols
-                    else ast.literal_eval(x) for x in shape.elts]
-            if (
-                direction not in ("In", "Out", "InOut")
-                or not dims
-                or not all(isinstance(x,str) or type(x) is int and x>=0 for x in dims)
-            ):
-                raise ValueError(f"unsupported view annotation: {ast.unparse(ann)}")
-        else:
-            dtype, dims, direction = ann, [], "Scalar"
-        dtype = (symbols or {}).get(dtype.id,dtype.id) if isinstance(dtype, ast.Name) else spelling(dtype, owner)
-        if constexpr and dtype in ("int","float"):
-            dtype = {"int":"index","float":"f32"}[dtype]
-        from enum import Enum
-        enum = dtype if isinstance(dtype,type) else None
-        if enum is not None:
-            dtype = enum.__name__
-        if constexpr and isinstance(enum,type) and issubclass(enum,Enum):
-            args.append(dict(name=param.arg,dtype=dtype,dims=[],direction="Scalar",constexpr=True))
-            continue
-        if dtype not in DTYPES:
-            raise ValueError(f"unsupported element type: {dtype}")
-        args.append(dict(name=param.arg, dtype=dtype, dims=dims, direction=direction))
-        if constexpr:
-            args[-1]["constexpr"] = True
+        where = diagnose(origin.at(param.annotation or param, fn.name)) if origin else nullcontext()
+        with where:
+            ann = param.annotation
+            if ann is None:
+                raise ValueError(f"annotate kernel parameter {param.arg} with a view or scalar type")
+            constexpr = isinstance(ann, ast.Subscript) and spelling(ann.value, owner) == "Constexpr"
+            if constexpr:
+                dtype, dims, direction = ann.slice, [], "Scalar"
+            elif isinstance(ann, ast.Subscript):
+                if not isinstance(ann.slice, ast.Tuple) or len(ann.slice.elts) != 2:
+                    raise ValueError("view annotations require an element dtype and a shape tuple")
+                dtype, shape = ann.slice.elts
+                if not isinstance(shape, ast.Tuple):
+                    raise ValueError("use a tuple for the annotated view shape")
+                direction = spelling(ann.value, owner)
+                dims = [symbols[x.id] if symbols and isinstance(x,ast.Name) and x.id in symbols
+                        else ast.literal_eval(x) for x in shape.elts]
+                if (
+                    direction not in ("In", "Out", "InOut")
+                    or not dims
+                    or not all(isinstance(x,str) or type(x) is int and x>=0 for x in dims)
+                ):
+                    raise ValueError(f"unsupported view annotation: {ast.unparse(ann)}")
+            else:
+                dtype, dims, direction = ann, [], "Scalar"
+            dtype = (symbols or {}).get(dtype.id,dtype.id) if isinstance(dtype, ast.Name) else spelling(dtype, owner)
+            if constexpr and dtype in ("int","float"):
+                dtype = {"int":"index","float":"f32"}[dtype]
+            from enum import Enum
+            enum = dtype if isinstance(dtype,type) else None
+            if enum is not None:
+                dtype = enum.__name__
+            if constexpr and isinstance(enum,type) and issubclass(enum,Enum):
+                args.append(dict(name=param.arg,dtype=dtype,dims=[],direction="Scalar",constexpr=True))
+                continue
+            if dtype not in DTYPES:
+                raise ValueError(f"unsupported element type: {dtype}")
+            args.append(dict(name=param.arg, dtype=dtype, dims=dims, direction=direction))
+            if constexpr:
+                args[-1]["constexpr"] = True
     return args
 
 

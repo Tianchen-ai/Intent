@@ -5,14 +5,12 @@ import intentdsl as I
 
 @I.kernel
 def relu(x: I.In[I.f16, ("M", "N")], out: I.Out[I.f16, ("M", "N")]):
-    for row in I.parallel(x.dim(0)):
-        out[row, :] = I.maximum(x[row, :], I.cast(0.0, I.f16))
+    out[:, :] = I.maximum(x[:, :], I.cast(0.0, I.f16))
 
 
 @I.kernel
 def relu_f32(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-    for row in I.parallel(x.dim(0)):
-        out[row, :] = I.maximum(x[row, :], I.cast(0.0, I.f32))
+    out[:, :] = I.maximum(x[:, :], I.cast(0.0, I.f32))
 
 
 @I.kernel

@@ -1,7 +1,6 @@
 """Minimal KIR reproducers for numerical permissions and static BUILD_ID."""
 
 import json
-from types import SimpleNamespace
 
 
 def test_build_id_is_static_and_permissions_emit_without_sha_interlock():
@@ -14,8 +13,7 @@ def test_build_id_is_static_and_permissions_emit_without_sha_interlock():
 
     src = b"""@I.kernel
 def scale_row(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-    for i in I.parallel(x.dim(0)):
-        out[i, :] = I.exp(x[i, :], approximate=True)
+    out[:, :] = I.exp(x[:, :], approximate=True)
 """
     opts = {
         "calibration": "mlu370",

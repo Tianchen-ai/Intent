@@ -6,9 +6,10 @@ import json
 import math
 import operator
 from enum import Enum
-from textwrap import dedent
 
 from ..signature import kernel_numeric_attributes, namespace, signature
+from ..source import Source, diagnose
+from contextlib import contextmanager
 from .algebra import Algebra
 from .builder import Builder, integer
 from .types import BOOL, DOMAIN, DTYPES, INDEX, SCALARS, Type, Value, broadcast
@@ -74,26 +75,41 @@ def immutable_tuple(value):
     )
 
 
+BUILTIN_HINTS = {
+    "min": "use I.minimum(a, b) or I.min(values, axis=...)",
+    "max": "use I.maximum(a, b) or I.max(values, axis=...)",
+    "abs": "use I.abs(value)",
+    "float": "use I.cast(value, I.f32) or I.cast(value, I.f64)",
+    "int": "use I.cast(value, I.i32) or I.cast(value, I.index)",
+    "range": "use I.parallel(n) for independent iterations or I.ordered(n) for sequential state",
+}
+
+
 class Helper:
     def __init__(self, fn):
-        source = dedent(inspect.getsource(fn))
-        self.node = ast.parse(source).body[0]
+        self.origin, source = Source.capture(fn)
+        self.node = self.origin.parse(source).body[0]
         self.signature = inspect.signature(fn)
         self.captures = dict(captures(fn, source))
         self.owner = self.node.decorator_list[0].value.id
 
 
 class Lower(Algebra, Builder):
-    def __init__(self, fn, symbols, constexpr, defaults, dimensions=None):
+    def __init__(self, fn, symbols, constexpr, defaults, dimensions, origin):
         super().__init__()
         self.fn = fn
+        self.origin = origin
+        self.location = origin.at(fn, fn.name)
+        self.callers = []
+        self.readonly = {}
         self.symbols = dict(symbols)
         self.owner = namespace(fn)
         self.constexpr = {}
         self.helpers = []
         self.params = []
         self.formals = []
-        all_params = signature(fn, self.symbols)
+        with diagnose(self.location):
+            all_params = signature(fn, self.symbols, origin)
         if dimensions:
             symbolic = {d for p in all_params for d in p["dims"] if isinstance(d, str)}
             if dimensions.keys() - symbolic or any(
@@ -129,6 +145,19 @@ class Lower(Algebra, Builder):
             val = self.fresh(Type(DTYPES[spec["dtype"]], dims, kind))
             self.formals.append(val)
             self.env[spec["name"]] = val
+            if spec["direction"] == "In":
+                self.readonly[val] = spec["name"]
+
+    @contextmanager
+    def at(self, node):
+        previous = self.location
+        name = self.helpers[-1].node.name if self.helpers else self.fn.name
+        self.location = self.origin.at(node, name)
+        try:
+            with diagnose(self.location, self.callers):
+                yield
+        finally:
+            self.location = previous
 
     def path(self, n):
         if isinstance(n, ast.Name):
@@ -138,6 +167,27 @@ class Lower(Algebra, Builder):
         raise ValueError(f"expected a qualified name at line {n.lineno}")
 
     def static(self, n):
+        if isinstance(n, ast.Name) and self.env.get(n.id) in self.known_indices:
+            return self.known_indices[self.env[n.id]]
+        if (isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute)
+                and n.value.attr == "shape" and isinstance(n.value.value, ast.Name)):
+            extent = self.env[n.value.value.id].ty.shape[self.static(n.slice)]
+            if isinstance(extent, int):
+                return extent
+            raise ValueError("extent is dynamic")
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+            if n.value.id in self.env and n.attr in ("ndim", "dtype"):
+                ty = self.env[n.value.id].ty
+                return len(ty.shape) if n.attr == "ndim" else ty.elem
+            if n.value.id == self.owner and n.attr in DTYPES:
+                return DTYPES[n.attr]
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "dim" and isinstance(n.func.value, ast.Name)
+                and len(n.args) == 1 and not n.keywords):
+            extent = self.env[n.func.value.id].ty.shape[self.static(n.args[0])]
+            if not isinstance(extent, int):
+                raise ValueError("extent is dynamic")
+            return extent
         if isinstance(n, ast.Name) and n.id in self.symbols:
             v = self.symbols[n.id]
         elif isinstance(n, ast.Name) and n.id in self.constexpr:
@@ -151,14 +201,22 @@ class Lower(Algebra, Builder):
             raise ValueError("expected immutable constant")
         elif isinstance(n, (ast.Tuple, ast.List)):
             return tuple(self.static(x) for x in n.elts)
+        elif isinstance(n, ast.Name):
+            raise ValueError(f"unbound or nonconstant name {n.id}")
         else:
             v = ast.literal_eval(n)
         return v
 
     def expr(self, n, expected=None):
+        if n is None:
+            raise ValueError("missing required operand")
+        with self.at(n):
+            return self.expression(n, expected)
+
+    def expression(self, n, expected):
         if isinstance(n, ast.Name) and n.id in self.env:
             return self.env[n.id]
-        if isinstance(n, ast.Tuple):
+        if isinstance(n, (ast.Tuple, ast.List)):
             return self.pack(enumerate(self.expr(x) for x in n.elts))
         if isinstance(n, (ast.Constant, ast.Name)):
 
@@ -178,12 +236,16 @@ class Lower(Algebra, Builder):
                 return self.pack(
                     enumerate(self.dim(base, i) for i in range(len(base.ty.shape)))
                 )
+            if n.attr == "ndim":
+                return self.literal(len(base.ty.shape), expected or "index")
+            if n.attr == "dtype":
+                raise ValueError("use v.dtype as a cast type or in a dtype comparison")
             return self.field(base, n.attr)
         if isinstance(n, ast.Subscript):
             return self.access(n)
         if isinstance(n, (ast.BinOp, ast.Compare)):
             if isinstance(n, ast.Compare) and len(n.ops) != 1:
-                raise ValueError("chained comparisons require explicit conjunction")
+                return self.chain(n.left, n.ops, n.comparators)
             op = n.op if isinstance(n, ast.BinOp) else n.ops[0]
             right = n.right if isinstance(n, ast.BinOp) else n.comparators[0]
             if isinstance(n, ast.Compare):
@@ -192,6 +254,8 @@ class Lower(Algebra, Builder):
                 except (KeyError, ValueError, TypeError):
                     pass
                 else:
+                    if isinstance(lhs, str) and isinstance(rhs, str) and type(op) in (ast.Eq, ast.NotEq):
+                        return self.literal((lhs == rhs) == isinstance(op, ast.Eq))
                     if isinstance(lhs, Enum) or isinstance(rhs, Enum):
                         if type(lhs) != type(rhs) or type(op) not in (
                             ast.Eq,
@@ -215,6 +279,15 @@ class Lower(Algebra, Builder):
                 result = self.emit("scf.if", [result], BOOL, regions=regions)
             return result
         if isinstance(n, ast.UnaryOp):
+            if isinstance(n.op, ast.UAdd):
+                val = self.expr(n.operand, expected)
+                if val.ty.kind in ("view", "buffer"):
+                    rank = len(val.ty.shape)
+                    val = self.emit(f"kir.{val.ty.kind}_load", [val], Type(val.ty.elem, val.ty.shape),
+                                    {"layout": json.dumps("a" * rank)})
+                if val.ty.kind not in ("value", "tensor") or val.ty.elem == "i1":
+                    raise ValueError("unary + requires a numeric scalar or tensor")
+                return val
             return self.map(
                 {ast.USub: "negate", ast.Invert: "invert", ast.Not: "logical_not"}[
                     type(n.op)
@@ -224,6 +297,14 @@ class Lower(Algebra, Builder):
         if isinstance(n, ast.IfExp):
             return self.branch_value(n.test, n.body, n.orelse, expected)
         if isinstance(n, ast.Call):
+            if isinstance(n.func, ast.Name) and n.func.id == "len" and len(n.args) == 1 and not n.keywords:
+                item = n.args[0]
+                if isinstance(item, ast.Attribute) and item.attr == "shape":
+                    return self.literal(len(self.expr(item.value).ty.shape), expected or "index")
+                value = self.expr(item)
+                if value.ty.kind not in ("tuple", "record"):
+                    raise ValueError("use len(v.shape) for rank or v.dim(0) for the leading extent")
+                return self.literal(len(value.ty.fields), expected or "index")
             if isinstance(n.func, ast.Attribute) and n.func.attr == "dim":
                 return self.dim(self.expr(n.func.value), self.static(n.args[0]))
             path = self.path(n.func)
@@ -236,6 +317,8 @@ class Lower(Algebra, Builder):
                     [self.expr(x) for x in n.args],
                     {k: self.expr(v) for k, v in kw.items()},
                 )
+            if isinstance(n.func, ast.Name) and path in BUILTIN_HINTS:
+                raise ValueError(BUILTIN_HINTS[path])
             return self.call(path, n.args, kw, expected)
         raise ValueError(f"unsupported expression: {ast.unparse(n)}")
 
@@ -255,17 +338,21 @@ class Lower(Algebra, Builder):
             raise ValueError("recursive @I.fn")
         bound = helper.signature.bind(*args, **kw)
         bound.apply_defaults()
-        parent = self.env, self.symbols, self.owner, self.constexpr
+        parent = self.env, self.symbols, self.owner, self.constexpr, self.origin
         self.helpers.append(helper)
+        self.callers.append(self.location)
+        self.origin = helper.origin
         try:
-            self.env = {
-                k: v if isinstance(v, Value) else self.literal(v)
-                for k, v in bound.arguments.items()
-            }
-            self.symbols, self.owner, self.constexpr = helper.captures, helper.owner, {}
-            return self.statements(helper.node.body)
+            with self.at(helper.node):
+                self.env = {
+                    k: v if isinstance(v, Value) else self.literal(v)
+                    for k, v in bound.arguments.items()
+                }
+                self.symbols, self.owner, self.constexpr = helper.captures, helper.owner, {}
+                return self.statements(helper.node.body)
         finally:
-            self.env, self.symbols, self.owner, self.constexpr = parent
+            self.env, self.symbols, self.owner, self.constexpr, self.origin = parent
+            self.callers.pop()
             self.helpers.pop()
 
     def map(self, op, args, dtype=None, **attrs):
@@ -282,17 +369,20 @@ class Lower(Algebra, Builder):
         return self.emit("kir.map", args, ty, {"opcode": json.dumps(op), **attrs})
 
     def elementwise(self, op, nodes, expected=None, **attrs):
+        return self.map(op, self.operands(op, nodes, expected), **attrs)
+
+    def operands(self, op, nodes, expected=None):
         # Defer untyped literals until a typed operand determines their element type.
-        values = [
-            (
-                None
-                if isinstance(n, ast.Constant)
-                or isinstance(n, ast.UnaryOp)
-                and isinstance(n.operand, ast.Constant)
-                else self.expr(n)
-            )
-            for n in nodes
-        ]
+        values = []
+        for n in nodes:
+            if isinstance(n, Value):
+                values.append(n)
+            elif isinstance(n, ast.Constant) or (
+                isinstance(n, ast.UnaryOp) and isinstance(n.operand, ast.Constant)
+            ):
+                values.append(None)
+            else:
+                values.append(self.expr(n))
         data = [
             v
             for i, v in enumerate(values)
@@ -303,9 +393,24 @@ class Lower(Algebra, Builder):
             if values[i] is None:
                 is_pred = op == "select" and i == 0 or op == "mask" and i == 1
                 values[i] = self.expr(n, "i1" if is_pred else elem)
-        return self.map(op, values, **attrs)
+        return values
 
-    def access(self, node, store=None):
+    def chain(self, left, ops, rights):
+        op = BINARY[type(ops[0])]
+        lhs, rhs = self.operands(op, [left, rights[0]])
+        if lhs.ty.shape or rhs.ty.shape or "tensor" in (lhs.ty.kind, rhs.ty.kind):
+            raise ValueError("use (0 <= t) & (t < n) for elementwise tensor comparisons")
+        first = self.map(op, [lhs, rhs])
+        if len(ops) == 1:
+            return first
+        yes, _ = self.region([], lambda: [self.chain(rhs, ops[1:], rights[1:])], "scf.yield")
+        no, _ = self.region([], lambda: [self.literal(False)], "scf.yield")
+        return self.emit("scf.if", [first], BOOL, regions=[yes, no])
+
+    def access(self, node, store=None, update=None):
+        if (isinstance(node.value, ast.Attribute) and node.value.attr == "shape"
+                and store is None and update is None and not isinstance(node.slice, ast.Slice)):
+            return self.dim(self.expr(node.value.value), self.static(node.slice))
         base = self.expr(node.value)
         if base.ty == DOMAIN and isinstance(node.slice, ast.Slice) and store is None:
             n = node.slice
@@ -369,6 +474,11 @@ class Lower(Algebra, Builder):
             dims.append(extent)
         attrs = {"layout": json.dumps("".join(layout))}
         kind = base.ty.kind
+        if update is not None:
+            if kind not in ("buffer", "view"):
+                raise ValueError("augmented subscript assignment needs a buffer or writable view")
+            old = self.emit("kir." + kind + "_load", [base, *coords], Type(base.ty.elem, tuple(dims)), attrs)
+            store = update(old)
         if store is not None:
             if kind not in ("buffer", "view"):
                 raise ValueError("cannot store to an immutable SSA value")
@@ -393,70 +503,90 @@ class Lower(Algebra, Builder):
         )
 
     def assign(self, target, value):
+        if value is None:
+            raise ValueError("this operation has no result to assign")
         if isinstance(target, ast.Name):
+            self.constexpr.pop(target.id, None)
             self.env[target.id] = value
-        elif isinstance(target, ast.Tuple):
+        elif isinstance(target, (ast.Tuple, ast.List)):
             if len(target.elts) != len(value.ty.fields):
                 raise ValueError("unpack arity mismatch")
             for t, (key, _) in zip(target.elts, value.ty.fields):
                 self.assign(t, self.field(value, key))
         elif isinstance(target, ast.Subscript):
-            self.access(target, value)
+            with self.at(target):
+                self.access(target, value)
         else:
             raise ValueError("unsupported assignment")
 
     def statements(self, stmts):
         for idx, s in enumerate(stmts):
-            if isinstance(s, ast.Assign):
-                expected = None
-                if (
-                    len(s.targets) == 1
-                    and isinstance(s.targets[0], ast.Subscript)
-                    and isinstance(s.targets[0].value, ast.Name)
-                ):
-                    expected = self.env[s.targets[0].value.id].ty.elem
-                val = self.expr(s.value, expected)
-                for t in s.targets:
-                    self.assign(t, val)
-            elif isinstance(s, ast.AugAssign):
-                lhs = self.expr(s.target)
-                self.assign(
-                    s.target,
-                    self.map(
-                        BINARY[type(s.op)], [lhs, self.expr(s.value, lhs.ty.elem)]
-                    ),
-                )
-            elif isinstance(s, ast.Return):
-                if idx != len(stmts) - 1 or not self.helpers:
-                    raise ValueError("value return must terminate a helper")
-                return self.expr(s.value)
-            elif isinstance(s, ast.Expr):
-                if not (
-                    isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)
-                ):
-                    self.expr(s.value)
-            elif isinstance(s, (ast.For, ast.If, ast.While)):
-                if any(isinstance(x, ast.Return) for x in ast.walk(s)):
-                    if not self.helpers or not isinstance(s, ast.If):
-                        raise ValueError("return from a loop is unsupported")
-                    tail = stmts[idx + 1 :]
-                    arms = []
-                    for branch in (s.body, s.orelse):
-                        branch = (
-                            branch
-                            if branch and isinstance(branch[-1], ast.Return)
-                            else [*branch, *tail]
+            with self.at(s):
+                if isinstance(s, ast.Assign):
+                    if (len(s.targets) == 1 and isinstance(s.targets[0], (ast.Tuple, ast.List))
+                            and isinstance(s.value, ast.Attribute) and s.value.attr == "shape"):
+                        view = self.expr(s.value.value)
+                        targets = s.targets[0].elts
+                        if len(targets) != len(view.ty.shape):
+                            raise ValueError("shape unpack arity differs from rank")
+                        for axis, target in enumerate(targets):
+                            self.assign(target, self.dim(view, axis))
+                        continue
+                    if (isinstance(s.value, ast.Attribute) and s.value.attr == "dtype"
+                            and all(isinstance(t, ast.Name) for t in s.targets)):
+                        elem = self.dtype(s.value)
+                        for t in s.targets:
+                            self.env.pop(t.id, None)
+                            self.constexpr[t.id] = elem
+                        continue
+                    expected = None
+                    if (
+                        len(s.targets) == 1
+                        and isinstance(s.targets[0], ast.Subscript)
+                        and isinstance(s.targets[0].value, ast.Name)
+                    ):
+                        expected = self.env[s.targets[0].value.id].ty.elem
+                    val = self.expr(s.value, expected)
+                    for t in s.targets:
+                        self.assign(t, val)
+                elif isinstance(s, ast.AugAssign):
+                    def update(lhs):
+                        return self.map(BINARY[type(s.op)], [lhs, self.expr(s.value, lhs.ty.elem)])
+                    if isinstance(s.target, ast.Subscript):
+                        self.access(s.target, update=update)
+                    else:
+                        self.assign(s.target, update(self.expr(s.target)))
+                elif isinstance(s, ast.Return):
+                    if idx != len(stmts) - 1 or not self.helpers:
+                        raise ValueError("value return must terminate a helper")
+                    return self.expr(s.value)
+                elif isinstance(s, ast.Expr):
+                    if not (
+                        isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)
+                    ):
+                        self.expr(s.value)
+                elif isinstance(s, (ast.For, ast.If, ast.While)):
+                    if any(isinstance(x, ast.Return) for x in ast.walk(s)):
+                        if not self.helpers or not isinstance(s, ast.If):
+                            raise ValueError("return from a loop is unsupported")
+                        tail = stmts[idx + 1 :]
+                        arms = []
+                        for branch in (s.body, s.orelse):
+                            branch = (
+                                branch
+                                if branch and isinstance(branch[-1], ast.Return)
+                                else [*branch, *tail]
+                            )
+                            ir, types = self.region(
+                                [], lambda: [self.statements(branch)], "scf.yield"
+                            )
+                            arms.append(ir)
+                        return self.emit(
+                            "scf.if", [self.expr(s.test, "i1")], types[0], regions=arms
                         )
-                        ir, types = self.region(
-                            [], lambda: [self.statements(branch)], "scf.yield"
-                        )
-                        arms.append(ir)
-                    return self.emit(
-                        "scf.if", [self.expr(s.test, "i1")], types[0], regions=arms
-                    )
-                self.control(s)
-            elif not isinstance(s, ast.Pass):
-                raise ValueError(f"unsupported statement: {ast.unparse(s)}")
+                    self.control(s)
+                elif not isinstance(s, ast.Pass):
+                    raise ValueError(f"unsupported statement: {ast.unparse(s)}")
         return None
 
     def branch_value(self, cond, then, other, expected):
@@ -532,7 +662,7 @@ class Lower(Algebra, Builder):
                 self.env.update(zip(carries, params))
                 pred = self.expr(s.test, "i1")
                 self.emit("scf.condition", [pred, *params])
-                signature = ", ".join(f"{v.name}: {v.ty}" for v in params)
+                signature = self.block_args(params)
                 before = (
                     "{\n"
                     + (f"^bb0({signature}):\n" if signature else "")
@@ -543,6 +673,9 @@ class Lower(Algebra, Builder):
             self.multi("scf.while", initial, carries, types, [before, after])
             return
         it = s.iter
+        if (isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "range"
+                and (it.keywords or not isinstance(s.target, ast.Name))):
+            raise ValueError(BUILTIN_HINTS["range"])
         if (
             not isinstance(it, ast.Call)
             or it.keywords
@@ -550,6 +683,8 @@ class Lower(Algebra, Builder):
         ):
             raise ValueError("expected a structured loop")
         name = self.path(it.func)
+        if name == "range" and not 1 <= len(it.args) <= 3:
+            raise ValueError(BUILTIN_HINTS["range"])
         args = [self.expr(n, "index") for n in it.args]
         if name == "parallel":
             if carries:
@@ -603,13 +738,15 @@ class Lower(Algebra, Builder):
             (lhs + " = " if lhs else "")
             + f'"{name}"({vs}) ('
             + ", ".join(regions)
-            + f") : ({ts}) -> ({outs})"
+            + f") : ({ts}) -> ({outs})" + self.loc()
         )
         self.env.update(zip(names, outputs))
 
     def compile(self):
+        sig = ", ".join(f"{v.name}: {v.ty} loc({self.origin.at(arg, self.fn.name).mlir()})"
+                        for arg, v in zip((a for a in self.fn.args.args if a.arg not in self.constexpr),
+                                          self.formals, strict=True))
         self.statements(self.fn.body)
-        sig = ", ".join(f"{v.name}: {v.ty}" for v in self.formals)
         abi = json.dumps(json.dumps(self.params, separators=(",", ":")))
         attrs = f"kir.structured, kir.abi = {abi}" + kernel_numeric_attributes(
             self.fn, structured=True
@@ -617,13 +754,14 @@ class Lower(Algebra, Builder):
         return (
             f"module {{ func.func @{self.fn.name}({sig}) attributes {{{attrs}}} {{\n"
             + "\n".join(self.lines)
-            + "\nreturn\n} }"
+            + "\nreturn" + self.loc() + "\n}" + self.loc() + " }" + self.loc()
         ).encode()
 
 
 def root_ir(source: bytes, *, kernel=None, **constexpr) -> bytes:
     """CompilerInfra frontend entry for a self-contained Python source module."""
     symbols, kernels = {}, {}
+    origin = Source.string(source.decode())
 
     def constant(n):
         if isinstance(n, ast.Name) and n.id in symbols:
@@ -660,43 +798,47 @@ def root_ir(source: bytes, *, kernel=None, **constexpr) -> bytes:
             )
         return inspect.Signature(result)
 
-    for node in ast.parse(source).body:
-        if isinstance(node, ast.Import) and all(
-            a.name == "intentdsl" for a in node.names
-        ):
-            continue
-        if (
-            isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            continue
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-        ):
-            symbols[node.targets[0].id] = constant(node.value)
-            continue
-        if not isinstance(node, ast.FunctionDef) or len(node.decorator_list) != 1:
-            raise ValueError(f"unexpected author declaration on line {node.lineno}")
-        deco = node.decorator_list[0]
-        deco = deco.func if isinstance(deco, ast.Call) else deco
-        if isinstance(deco, ast.Attribute) and deco.attr == "fn":
-            helper = Helper.__new__(Helper)
-            helper.node, helper.owner = node, deco.value.id
-            helper.signature, helper.captures = parameters(node), dict(symbols)
-            symbols[node.name] = helper
-        elif isinstance(deco, ast.Attribute) and deco.attr == "kernel":
-            kernels[node.name] = node
-        else:
-            raise ValueError(f"unknown decorator on {node.name}")
+    for node in origin.parse(source).body:
+        with diagnose(origin.at(node, getattr(node, "name", "<module>"))):
+            if isinstance(node, ast.Import) and all(
+                a.name == "intentdsl" for a in node.names
+            ):
+                continue
+            if (
+                isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                continue
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                symbols[node.targets[0].id] = constant(node.value)
+                continue
+            if not isinstance(node, ast.FunctionDef) or len(node.decorator_list) != 1:
+                raise ValueError(f"unexpected author declaration on line {node.lineno}")
+            deco = node.decorator_list[0]
+            deco = deco.func if isinstance(deco, ast.Call) else deco
+            if isinstance(deco, ast.Attribute) and deco.attr == "fn":
+                helper = Helper.__new__(Helper)
+                helper.origin = origin
+                helper.node, helper.owner = node, deco.value.id
+                helper.signature, helper.captures = parameters(node), dict(symbols)
+                symbols[node.name] = helper
+            elif isinstance(deco, ast.Attribute) and deco.attr == "kernel":
+                kernels[node.name] = node
+            else:
+                raise ValueError(f"unknown decorator on {node.name}")
     if kernel is None and len(kernels) != 1:
         raise ValueError("select one kernel from the source module")
+    if kernel is not None and kernel not in kernels:
+        raise ValueError(f"unknown kernel {kernel!r}")
     fn = kernels[kernel] if kernel else next(iter(kernels.values()))
     defaults = {
         k: p.default
         for k, p in parameters(fn).parameters.items()
         if p.default is not inspect.Parameter.empty
     }
-    return Lower(fn, symbols, constexpr, defaults).compile()
+    return Lower(fn, symbols, constexpr, defaults, None, origin).compile()
