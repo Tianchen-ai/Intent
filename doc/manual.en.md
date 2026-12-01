@@ -67,6 +67,7 @@ def rms_norm(
   - `y = kernel.run(x, gain, 1.0 / N, 1e-6)` allocates outputs, compiles on first call, and executes.
   - `call = kernel.prepare(x, gain, 1.0 / N, 1e-6, outputs=y)` separates preparation from warm replay (`call.execute()`, or `call.launch()` returning a `Completion` handle). Re-binding new buffers via `kernel.prepare(x2, gain, 1.0 / N, 1e-6, outputs=y2)` reuses the compiled native binary whenever shapes satisfy the artifact `guard`.
 - **Static `@I.program` Sequences**: Captures `I.workspace`, `I.output`, `I.fill`, and multi-kernel topology without host Python overhead during replay (see complete workloads under `examples/`).
+- **Compilation Cache and Forced Recompile**: Compiled artifacts and autotune winners live under `${XDG_CACHE_HOME:-~/.cache}/intentdsl` (or `INTENT_CACHE_DIR`) with a default 4 GiB LRU cap (`INTENT_CACHE_MAX_SIZE`); set `INTENT_ALWAYS_COMPILE=1` to bypass cache reads and recompile in-place into the existing cache directory.
 
 ---
 

@@ -67,6 +67,7 @@ def rms_norm(
   - `y = kernel.run(x, gain, 1.0 / N, 1e-6)`：一步完成分配、准备与执行。
   - `call = kernel.prepare(x, gain, 1.0 / N, 1e-6, outputs=y)`：分离准备与热执行（`call.execute()` 或返回异步句柄的 `call.launch()`）。更换输入/输出张量时再次调用 `kernel.prepare(x2, gain, 1.0 / N, 1e-6, outputs=y2)`，只要形状落在已编译产物的 `guard` 区间内即直接复用原生二进制，无需重编。
 - **多阶段 `@I.program`**：静态捕获 `I.workspace`、`I.output`、`I.fill` 与子内核调用序列，在设备流或原生 CPU 任务区间内按序提交（完整示例见仓库 `examples/`）。
+- **编译缓存与强制重编**：编译产物与调优结果默认缓存在 `${XDG_CACHE_HOME:-~/.cache}/intentdsl`（或 `INTENT_CACHE_DIR`），默认按 4 GiB 上限执行 LRU 淘汰（可通过 `INTENT_CACHE_MAX_SIZE` 调整）；设 `INTENT_ALWAYS_COMPILE=1` 可跳过缓存读取并在原缓存目录就地重编覆写对应键。
 
 ---
 
