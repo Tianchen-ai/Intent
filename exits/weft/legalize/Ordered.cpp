@@ -4221,7 +4221,19 @@ struct OrderedLowerer {
           if(name!="arith.extsi" && name!="arith.trunci") a=unsignedTerm(a,op.getOperand(0).getType());
           if(op.getNumOperands()==2) {
             auto rhs=unsignedTerm(val(1),op.getOperand(1).getType());
-            a=bin(name=="arith.shrui"?"shr":name=="arith.divui"?"div":"mod",a,rhs,a.type);
+            StringRef kind = name=="arith.shrui"?"shr":name=="arith.divui"?"div":"mod";
+            // A constant logical shift is exact unsigned division. Weft's
+            // integer range analysis can over-shift a narrower inferred bound.
+            if (name=="arith.shrui" && isa<IntegerType>(resultType)) {
+              if (auto amount=op.getOperand(1).getDefiningOp<arith::ConstantIntOp>()) {
+                unsigned width=resultType.getIntOrFloatBitWidth();
+                if (width<=64 && uint64_t(amount.value())<width) {
+                  rhs=lit(std::to_string(uint64_t(1)<<amount.value()),a.type);
+                  kind="div";
+                }
+              }
+            }
+            a=bin(kind,a,rhs,a.type);
           }
           if(name=="arith.extsi" && op.getOperand(0).getType().isInteger(1)) {
             auto zero=lit("0",dest);
@@ -4906,6 +4918,14 @@ llvm::Error describeWeftOrderedPackage(func::FuncOp fn, Operation &prog,
       {"domain", intentdsl::publishDomain(fn)},
       {"rows",
        llvm::json::Array{llvm::json::Object{{"grain", grain}, {"columns", 1}}}}};
+  auto physical=*obj.getArray("abi");bool needsSlots=false;
+  for(auto [i,slot]:llvm::enumerate(physical)){
+    auto dtype=slot.getAsObject()->getString("dtype");Type element=getElementTypeOrSelf(fn.getArgument(i));
+    if(dtype=="index" || (dtype=="u64" && element.isSignlessInteger(64)) || (dtype=="u32" && element.isSignlessInteger(32))){
+      (*slot.getAsObject())["dtype"]=element.isInteger(32)?"i32":"i64"; needsSlots=true;
+    }
+  }
+  if(needsSlots)obj["task_slots"]=std::move(physical);
   if (!compact.empty())
     obj["contiguous_slots"] = std::move(compact);
   if (auto rates = fn->getAttrOfType<DenseF64ArrayAttr>("cpu.fold_rates"))

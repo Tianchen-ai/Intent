@@ -2615,7 +2615,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
       externCParams.push_back("void*");
     } else {
       mojoParamTypes.push_back(b.getStringAttr(scalarTypeStr(arg.getType())));
-      externCParams.push_back(arg.getType().isF32() ? "float" : "int32_t");
+      auto type = arg.getType();
+      externCParams.push_back(type.isF32() ? "float" : type.isInteger(64) ? "int64_t" : "int32_t");
     }
   }
 

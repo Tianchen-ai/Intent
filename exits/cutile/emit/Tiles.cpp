@@ -529,6 +529,8 @@ TerminalPrinter cutilePrinter() {
             std::string param = name;
             if (isa<MemRefType>(ty) && idxBits == 64)
               param += ": ct.IndexedWithInt64[ct.Array]";
+            else if (ty.isInteger(64))
+              param += ": ct.ScalarInt64[int]";
             args.push_back(std::move(param));
           }
           auto extra = v.attrOfType<ArrayAttr>("ct_src.extra_params");

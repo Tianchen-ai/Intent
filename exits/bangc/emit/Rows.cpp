@@ -1094,10 +1094,12 @@ TerminalPrinter rowPrinter() {
                  auto resTy = view.resultType(0);
                  auto t = ctype(resTy);
                  auto a = view.operand(0).str(), b = view.operand(1).str();
-                 std::string expr = resTy.isInteger(32)
-                                        ? "(int)((unsigned)(" + a + ") " + tok +
-                                              " (unsigned)(" + b + "))"
-                                        : "(" + a + ") " + tok + " (" + b + ")";
+                 std::string expr = "(" + a + ") " + tok + " (" + b + ")";
+                 if (resTy.isInteger(32) || resTy.isInteger(64)) {
+                   std::string u = resTy.isInteger(32) ? "unsigned" : "uint64_t";
+                   expr = "(" + t + ")((" + u + ")(" + a + ") " + tok +
+                          " (" + u + ")(" + b + "))";
+                 }
                  c.line(t + " " + view.result(0).str() + " = " + expr + ";");
                  return llvm::Error::success();
                });

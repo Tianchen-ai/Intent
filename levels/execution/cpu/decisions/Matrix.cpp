@@ -373,7 +373,9 @@ std::string matrixHostParams(func::FuncOp fn) {
   for (auto [i, v] : llvm::enumerate(fn.getArguments())) {
     auto a = "a" + std::to_string(i);
     if (!isa<MemRefType>(v.getType())) {
-      params.push_back((v.getType().isF32() ? "float " : "int32_t ") + a);
+      auto type = v.getType();
+      auto ctype = type.isF32() ? "float " : type.isInteger(64) ? "int64_t " : "int32_t ";
+      params.push_back(ctype + a);
       continue;
     }
     int rank = cast<MemRefType>(v.getType()).getRank();

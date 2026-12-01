@@ -27,6 +27,11 @@ void emitTupleUnpack(PrintContext &c, const LocalOpView &view, StringRef tup,
              ") <{kind=\"add\"}>:(index,index)->index");
       continue;
     }
+    if(t=="i1"){
+      c.line(zId+"=\"weft_kernel.constant\"() <{value=false}>:()->i1");
+      c.line(rId+"=\"weft_kernel.binary\"("+tup.str()+"#"+std::to_string(i)+","+zId+") <{kind=\"or\"}>:(i1,i1)->i1");
+      continue;
+    }
     std::string scTy = t.find("f32") != std::string::npos    ? "f32"
                        : t.find("f16") != std::string::npos  ? "f16"
                        : t.find("bf16") != std::string::npos ? "bf16"
