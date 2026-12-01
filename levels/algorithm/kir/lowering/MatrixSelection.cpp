@@ -77,6 +77,8 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features) {
                                [&](Value x) { return views.contains(x); }))
         return false;
       if (n == "kir.tensor_contract") {
+        if (op.getNumOperands() != 2)
+          return false;
         for (auto [i, side] : llvm::enumerate(sides)) {
           auto type = cast<RankedTensorType>(op.getOperand(i).getType());
           auto batch =

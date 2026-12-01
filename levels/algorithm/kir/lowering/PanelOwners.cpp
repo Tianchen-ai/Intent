@@ -508,6 +508,94 @@ struct Element {
         return dest.getResult(i);
     llvm_unreachable("requested result is live");
   }
+  Value contract(Operation &dot, ArrayRef<Value> output) {
+    auto type = getElementTypeOrSelf(dot.getResult(0));
+    auto integer = dyn_cast<IntegerType>(type);
+    if (integer)
+      type = b.getIntegerType(integer.getWidth());
+    for (Value operand : dot.getOperands().take_front(2)) {
+      auto elem = getElementTypeOrSelf(operand);
+      if (!(integer ? isa<IntegerType>(elem)
+                    : isa<FloatType>(type) && isa<FloatType>(elem)) ||
+          elem.getIntOrFloatBitWidth() > type.getIntOrFloatBitWidth())
+        return error(dot.getResult(0),
+                     "unsupported contraction accumulation type");
+    }
+    Value initial =
+        dot.getNumOperands() == 3
+            ? get(dot.getOperand(2), output)
+            : Value(b.create<arith::ConstantOp>(loc, b.getZeroAttr(type)));
+    auto [left, right] = projectProduct(&dot);
+    auto reduction = axes(&dot, "axes_lhs");
+    Coords bounds, members;
+    auto checkPair = [&](int64_t l, int64_t r) {
+      auto lhs = extent(dot.getOperand(0), l),
+           rhs = extent(dot.getOperand(1), r);
+      APInt a, b;
+      if (matchPattern(lhs, m_ConstantInt(&a)) &&
+          matchPattern(rhs, m_ConstantInt(&b)) && a != b)
+        error(dot.getResult(0), "incompatible bound contraction dimensions");
+      return lhs;
+    };
+    for (auto [l, r] : llvm::zip(reduction, axes(&dot, "axes_rhs")))
+      bounds.push_back(checkPair(l, r));
+    for (auto [l, r] :
+         llvm::zip(axes(&dot, "batch_lhs"), axes(&dot, "batch_rhs")))
+      checkPair(l, r);
+    auto load = [&](Value input, ArrayRef<int> projection) -> Value {
+      Coords indices;
+      for (int dim : projection)
+        indices.push_back(dim < 0 ? members[-1 - dim] : output[dim]);
+      Value val = get(input, indices);
+      if (val.getType() == type)
+        return val;
+      if (!integer)
+        return b.create<arith::ExtFOp>(loc, type, val);
+      if (getElementTypeOrSelf(input).isUnsignedInteger())
+        return b.create<arith::ExtUIOp>(loc, type, val);
+      return b.create<arith::ExtSIOp>(loc, type, val);
+    };
+    std::function<Value(unsigned, Value)> fold = [&](unsigned axis,
+                                                     Value acc) -> Value {
+      if (axis == bounds.size()) {
+        Value a = load(dot.getOperand(0), left),
+              r = load(dot.getOperand(1), right);
+        if (integer)
+          return b.create<arith::AddIOp>(loc, acc,
+                                         b.create<arith::MulIOp>(loc, a, r));
+        auto mul = b.create<arith::MulFOp>(loc, a, r);
+        auto add = b.create<arith::AddFOp>(loc, acc, mul);
+        auto flags = dot.getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+        if (!flags && !fn->hasAttr("kir.strict_numerics") &&
+            fn->getAttrOfType<StringAttr>("kir.fp_contract") != "off")
+          flags = arith::FastMathFlagsAttr::get(b.getContext(),
+                                                arith::FastMathFlags::contract);
+        if (flags) {
+          mul.setFastmathAttr(flags);
+          add.setFastmathAttr(flags);
+        }
+        if (auto mode = dot.getAttr("denormal-fp-math")) {
+          mul->setAttr("denormal-fp-math", mode);
+          add->setAttr("denormal-fp-math", mode);
+        }
+        return add;
+      }
+      auto outer = b.getInsertionBlock();
+      auto loop = b.create<scf::ForOp>(
+          loc, index(0), bounds[axis], index(1), ValueRange{acc},
+          [&](OpBuilder &at, Location l, Value member, ValueRange carry) {
+            OpBuilder::InsertionGuard guard(b);
+            enter(at, outer);
+            members.push_back(member);
+            auto next = fold(axis + 1, carry.front());
+            members.pop_back();
+            b.create<scf::YieldOp>(l, next);
+          });
+      return loop.getResult(0);
+    };
+    return fold(0, initial);
+  }
+
   Value scaledProduct(Operation &dot, ArrayRef<Value> c) {
     auto i32 = [&](uint32_t x) -> Value {
       return b.create<arith::ConstantIntOp>(loc, x, 32);
@@ -995,26 +1083,12 @@ struct Element {
               [&](OpBuilder &at, Location l) { arm(false, at, l); })
           .getResult(0);
     }
-    if (n == "kir.reduce" || n == "kir.scan" || n == "kir.tensor_contract") {
-      bool product = n == "kir.tensor_contract", scan = n == "kir.scan";
-      auto reduction =
-          product ? axes(op, "axes_lhs")
-                  : SmallVector<int64_t>{
-                        op->getAttrOfType<IntegerAttr>("axis").getInt()};
-      if (reduction.size() != 1)
-        return error(v, "expected single-axis panel contraction");
-      if (product && (!isa<FloatType>(t) ||
-                      !llvm::all_of(op->getOperandTypes(), [&](Type ty) {
-                        Type elem = getElementTypeOrSelf(ty);
-                        return elem == t || (isa<FloatType>(elem) &&
-                                             elem.getIntOrFloatBitWidth() <
-                                                 t.getIntOrFloatBitWidth());
-                      })))
-        return error(v, "unsupported panel product accumulation type");
-      int k = reduction.front();
-      Value init =
-          product ? Value(b.create<arith::ConstantOp>(loc, b.getZeroAttr(t)))
-                  : get(a(1), {});
+    if (n == "kir.tensor_contract")
+      return contract(*op,c);
+    if (n == "kir.reduce" || n == "kir.scan") {
+      bool scan = n == "kir.scan";
+      int k = op->getAttrOfType<IntegerAttr>("axis").getInt();
+      Value init = get(a(1), {});
       Value stop = extent(a(0), k);
       bool reverse = false;
       Value first = index(0);
@@ -1034,55 +1108,24 @@ struct Element {
               [&](OpBuilder &at, Location l, Value i, ValueRange carry) {
                 OpBuilder::InsertionGuard guard(b);
                 enter(at, enclosing);
-                Value next;
-                if (product) {
-                  auto [lhs, rhs] = projectProduct(op);
-                  auto project = [&](ArrayRef<int> p) {
-                    Coords args;
-                    for (int d : p)
-                      args.push_back(d < 0 ? i : c[d]);
-                    return args;
-                  };
-                  auto widen = [&](Value x) -> Value {
-                    return x.getType() == t
-                               ? x
-                               : Value(b.create<arith::ExtFOp>(l, t, x));
-                  };
-                  Value x = widen(get(a(0), project(lhs))),
-                        y = widen(get(a(1), project(rhs)));
-                  auto flags =
-                      op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
-                  if (!flags && !fn->hasAttr("kir.strict_numerics") &&
-                      fn->getAttrOfType<StringAttr>("kir.fp_contract") != "off")
-                    flags = arith::FastMathFlagsAttr::get(
-                        b.getContext(), arith::FastMathFlags::contract);
-                  auto mul = b.create<arith::MulFOp>(l, x, y);
-                  auto add = b.create<arith::AddFOp>(l, carry.front(), mul);
-                  if (flags) {
-                    mul.setFastmathAttr(flags);
-                    add.setFastmathAttr(flags);
-                  }
-                  next = add;
-                } else {
-                  Coords indices(c);
-                  if (scan) {
-                    indices[k] =
-                        reverse
-                            ? b.createOrFold<arith::SubIOp>(
-                                  l,
-                                  b.createOrFold<arith::SubIOp>(l, stop,
-                                                                index(1)),
-                                  b.createOrFold<arith::SubIOp>(l, i, first))
-                            : i;
-                  } else
-                    indices.insert(indices.begin() + k, i);
-                  auto &region = op->getRegion(0).front();
-                  env[region.getArgument(0)] = {carry.front(), {}};
-                  env[region.getArgument(1)] = {get(a(0), indices), {}};
-                  next = get(region.back().getOperand(0), {});
-                  env.erase(region.getArgument(0));
-                  env.erase(region.getArgument(1));
-                }
+                Coords indices(c);
+                if (scan) {
+                  indices[k] =
+                      reverse
+                          ? b.createOrFold<arith::SubIOp>(
+                                l,
+                                b.createOrFold<arith::SubIOp>(l, stop,
+                                                              index(1)),
+                                b.createOrFold<arith::SubIOp>(l, i, first))
+                          : i;
+                } else
+                  indices.insert(indices.begin() + k, i);
+                auto &region = op->getRegion(0).front();
+                env[region.getArgument(0)] = {carry.front(), {}};
+                env[region.getArgument(1)] = {get(a(0), indices), {}};
+                Value next = get(region.back().getOperand(0), {});
+                env.erase(region.getArgument(0));
+                env.erase(region.getArgument(1));
                 b.create<scf::YieldOp>(l, next);
               })
           .getResult(0);
@@ -1921,7 +1964,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         Operation *parallel = nullptr, *indirect = nullptr;
         bool algebra = false;
         for (auto &op : fn.front().without_terminator()) {
-          if (isa<scf::WhileOp>(op))
+          if (isa<scf::WhileOp, scf::ForOp, scf::IfOp>(op))
             algebra = true;
           if (op.getName().getStringRef() == "kir.forall")
             parallel = &op;
@@ -1931,7 +1974,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           if (llvm::is_contained(
                   ArrayRef<StringRef>{"kir.reduce", "kir.scan",
                                       "kir.reduce_by_key", "kir.gather",
-                                      "kir.sparse_contract",
+                                      "kir.tensor_contract", "kir.require",
+                                      "kir.assume_in_bounds", "kir.sparse_contract",
                                       "kir.tensor_scaled_contract",
                                       "kir.philox_uniform", "kir.random_bits"},
                   op.getName().getStringRef()))

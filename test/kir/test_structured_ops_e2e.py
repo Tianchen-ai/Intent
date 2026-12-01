@@ -533,6 +533,39 @@ def test_mixed_fp8_mma(backend):
 
 
 @I.kernel
+def initialized_contract(
+    a: I.In[I.i32, ("M", "G", "K")],
+    b: I.In[I.i32, ("K", "G", "N")],
+    initial: I.In[I.i32, ("M", "N")],
+    out: I.Out[I.i32, ("M", "N")],
+):
+    I.require(a.dim(1) == b.dim(1))
+    out[:, :] = I.contract(
+        a[:, :, :], b[:, :, :], axes=((1, 2), (1, 0)), acc=I.i32, init=initial[:, :]
+    )
+
+
+@pytest.mark.parametrize("backend", EXITS)
+def test_initialized_contract(backend):
+    import torch
+
+    device = device_for(backend)
+    a = (torch.arange(24, device=device, dtype=torch.int32) - 7).reshape(2, 3, 4)
+    b = (torch.arange(60, device=device, dtype=torch.int32) - 18).reshape(4, 3, 5)
+    initial = (torch.arange(10, device=device, dtype=torch.int32) + 61).reshape(2, 5)
+    out = torch.empty_like(initial)
+    expected = (a[:, :, :, None] * b.transpose(0, 1)[None, :, :, :]).sum((1, 2)).int() + initial
+    native(initialized_contract, backend, [a, b, initial, out])
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.parametrize("backend", EXITS)
+def test_invalid_contract_extent(backend):
+    with pytest.raises(ValueError, match="incompatible bound contraction dimensions"):
+        compile_package(initialized_contract, [(2, 3, 4), (5, 3, 5), (2, 5), (2, 5)], backend)
+
+
+@I.kernel
 def sliced_buffer(x: I.In[I.f32, ("M", 8)], out: I.Out[I.f32, ("M", 8)]):
     for row in I.parallel(x.dim(0)):
         a = I.buffer((8,), I.f32, init=0)
