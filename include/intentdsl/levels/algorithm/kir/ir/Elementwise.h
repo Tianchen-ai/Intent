@@ -20,6 +20,7 @@ void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width);
 enum class MathTarget { Triton, CuTile, Weft, Mojo, BangC };
 void legalizeElementwise(mlir::OpPassManager &, MathTarget);
 void legalizeArithmetic(mlir::OpPassManager &, MathTarget);
+void legalizeArithmetic(mlir::ModuleOp, MathTarget);
 void registerElementwisePrinter(compilerinfra::TerminalPrinter &, MathTarget);
 llvm::StringRef weftMathKind(llvm::StringRef standardOp);
 } // namespace intentdsl::kir

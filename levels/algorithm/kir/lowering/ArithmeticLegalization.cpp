@@ -1,6 +1,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/IR/Matchers.h"
 
 namespace intentdsl::kir {
 using namespace mlir;
@@ -26,8 +27,9 @@ struct ExactArithmetic : PassWrapper<ExactArithmetic, OperationPass<ModuleOp>> {
     }
   }
 
-  void runOnOperation() final {
-    getOperation().walk([&](Operation *op) {
+  void runOnOperation() final { rewrite(getOperation(),target); }
+  static void rewrite(ModuleOp module, MathTarget target) {
+    module.walk([&](Operation *op) {
       OpBuilder b(op);
       Location l = op->getLoc();
       Value result;
@@ -101,8 +103,16 @@ struct ExactArithmetic : PassWrapper<ExactArithmetic, OperationPass<ModuleOp>> {
                  ((target == MathTarget::CuTile ||
                    target == MathTarget::Mojo) &&
                   isa<arith::DivSIOp, arith::RemSIOp>(op))) {
-        Value x = op->getOperand(0), y = op->getOperand(1),
-              zero = b.create<arith::SubIOp>(l, x, x);
+        Value x = op->getOperand(0), y = op->getOperand(1);
+        // Rectangular owner coordinates start at zero. Leave a proven
+        // nonnegative floor quotient intact for affine projection analysis.
+        auto owner=dyn_cast<BlockArgument>(x);
+        APInt divisor;
+        if (target==MathTarget::Weft && isa<arith::FloorDivSIOp>(op) && owner &&
+            owner.getOwner()->getParentOp()->getName().stripDialect()=="owner_space" &&
+            matchPattern(y,m_ConstantInt(&divisor)) && divisor.isStrictlyPositive())
+          return;
+        Value zero = b.create<arith::SubIOp>(l, x, x);
         auto neg = [&](Value v) -> Value {
           return b.create<arith::SubIOp>(l, zero, v);
         };
@@ -158,7 +168,7 @@ struct ExactArithmetic : PassWrapper<ExactArithmetic, OperationPass<ModuleOp>> {
     // cuTile's // encodes negative_inf, which TileIR rejects on unsigned
     // operands. Divide the unsigned half dividend using a positive signed
     // divisor; restoring the low bit needs at most one quotient correction.
-    getOperation().walk([&](arith::DivUIOp div) {
+    module.walk([&](arith::DivUIOp div) {
       OpBuilder b(div);
       Location l = div.getLoc();
       Value x = div.getLhs(), y = div.getRhs();
@@ -201,6 +211,7 @@ struct ExactArithmetic : PassWrapper<ExactArithmetic, OperationPass<ModuleOp>> {
   }
 };
 } // namespace
+void legalizeArithmetic(ModuleOp module, MathTarget target) { ExactArithmetic::rewrite(module,target); }
 void legalizeArithmetic(OpPassManager &pm, MathTarget target) {
   pm.addPass(std::make_unique<ExactArithmetic>(target));
 }

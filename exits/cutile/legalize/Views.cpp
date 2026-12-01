@@ -1270,6 +1270,7 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
           i2f.erase();
       }
     }
+    intentdsl::kir::legalizeArithmetic(getOperation(),intentdsl::kir::MathTarget::CuTile);
     const auto *facts = profile.services.get<intentdsl::CallFacts>();
     auto finalizeFunc = [&](func::FuncOp f) {
       auto bits=intentdsl::cutile::indexBits(f,profile);
@@ -2361,7 +2362,7 @@ void bind(Unit &unit) {
                 return llvm::createStringError(
                     "cuTile needs bound device options");
               pm.addPass(std::make_unique<Signature>(p));
-              intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::CuTile);
+
             } else {
               auto indices = p.services.get<intentdsl::cutile::ArrayIndices>();
               if (!indices)
