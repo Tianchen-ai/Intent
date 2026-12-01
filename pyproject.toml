@@ -64,6 +64,13 @@ build-verbosity = 1
 archs = ["x86_64"]
 manylinux-x86_64-image = "manylinux_2_28"
 before-all = "bash {package}/cmake/cibw_before_all.sh {package}"
+environment-pass = [
+  "CIBW_COMPILERINFRA_SRC",
+  "CIBW_LLVM20_PREFIX",
+  "CIBW_LLVM20_SRC",
+  "CMAKE_BUILD_PARALLEL_LEVEL",
+  "INTENTDSL_BUILD_ID",
+]
 repair-wheel-command = [
   "auditwheel show {wheel}",
   "auditwheel repair --only-plat --plat manylinux_2_28_x86_64 --exclude libintentdsl.so -w {dest_dir} {wheel}",

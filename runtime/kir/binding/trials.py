@@ -66,6 +66,44 @@ class TrialBindings:
             restore()
 
 
+_FLUSH_BUFFERS = {}
+
+
+def flush_l2(stream):
+    """Evict device L2 before each timed autotune sample (outside the event interval).
+
+    Adapted from RSH-a's L2-flush trial design (Tianchen-ai/Intent#6) and aligned with
+    `triton.testing.do_bench` / `compilerinfra_bench`: allocates at least `max(256 MiB, 2 * L2)`
+    per device and zeroes it on `stream` immediately ahead of the start event.
+    """
+    import torch
+
+    device = torch.device(stream.device)
+    dev_type = getattr(device, "type", "cuda")
+    if dev_type == "mlu":
+        if device.index is None and hasattr(torch.mlu, "current_device"):
+            device = torch.device("mlu", torch.mlu.current_device())
+        props = torch.mlu.get_device_properties(device)
+        stream_ctx = torch.mlu.stream
+    else:
+        if device.index is None and hasattr(torch.cuda, "current_device"):
+            device = torch.device("cuda", torch.cuda.current_device())
+        props = torch.cuda.get_device_properties(device)
+        stream_ctx = torch.cuda.stream
+    l2_bytes = int(
+        getattr(props, "L2_cache_size", 0)
+        or getattr(props, "l2_cache_size", 0)
+        or 0
+    )
+    words = (max(256 << 20, 2 * l2_bytes) + 3) // 4
+    buffer = _FLUSH_BUFFERS.get(device)
+    if buffer is None or buffer.numel() < words:
+        buffer = torch.empty(words, dtype=torch.int32, device=device)
+        _FLUSH_BUFFERS[device] = buffer
+    with stream_ctx(stream):
+        buffer.zero_()
+
+
 def cuda_trials(trials, stream, submit):
     """Time each stateful invocation after restoring its complete allocation groups."""
     import torch
@@ -73,6 +111,7 @@ def cuda_trials(trials, stream, submit):
     times = []
     for _ in range(7):
         trials.reset()
+        flush_l2(stream)
         before = torch.cuda.Event(enable_timing=True)
         after = torch.cuda.Event(enable_timing=True)
         before.record(stream)
@@ -93,6 +132,7 @@ def cuda_event_trials(stream, submit, warmup=3, samples=9):
     starts = [torch.cuda.Event(enable_timing=True) for _ in range(samples)]
     ends = [torch.cuda.Event(enable_timing=True) for _ in range(samples)]
     for start, end in zip(starts, ends):
+        flush_l2(stream)
         start.record(stream)
         submit()
         end.record(stream)

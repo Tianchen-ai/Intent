@@ -11,7 +11,13 @@ import subprocess
 import tempfile
 from time import perf_counter
 from runtime.kir.binding.provenance import command_info
-from runtime.kir.cache.disk import cache_root
+from runtime.kir.cache.disk import (
+    always_compile,
+    cache_root,
+    enforce_cache_limit,
+    publish_cache_dir,
+    touch_cache_entry,
+)
 
 
 def _cnnl_bridge_source():
@@ -27,7 +33,7 @@ def _compile_cnnl_bridge_object(base: Path, sdk: Path) -> Path:
         src.read_bytes() + b"\0" + str(sdk).encode("utf-8")
     ).hexdigest()[:16]
     obj = base / f"cnnl_bridge-{digest}.o"
-    if obj.is_file():
+    if not always_compile() and obj.is_file():
         return obj
     cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++") or "c++"
     fd, tmp_name = tempfile.mkstemp(
@@ -89,9 +95,10 @@ class Native:
         lib = path / "kernel.so"
         with (base / (key + ".lock")).open("a") as lock_file:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
-            if lib.is_file():
+            if not always_compile() and lib.is_file():
                 self.seconds = 0.0
                 self.cache_hit = True
+                touch_cache_entry(path)
             else:
                 stage = Path(
                     tempfile.mkdtemp(dir=base, prefix=f"tmp.pid_{os.getpid()}_")
@@ -138,10 +145,13 @@ class Native:
                         )
                     self.seconds = perf_counter() - start
                     self.cache_hit = False
-                    os.replace(stage, path)
+                    publish_cache_dir(stage, path)
                 finally:
                     if stage.exists():
                         shutil.rmtree(stage)
+
+        if not self.cache_hit:
+            enforce_cache_limit(exclude=(path,))
 
         self.module = C.CDLL(str(lib))
         self._cleanup = getattr(self.module, "intent_cnnl_cleanup", None)

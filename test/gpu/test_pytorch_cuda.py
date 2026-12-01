@@ -98,6 +98,34 @@ def test_cuda_pytorch_integration(backend):
     torch.testing.assert_close(y_static, 2.0 * x_next)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_autotune_trials_flush_l2_outside_events(monkeypatch):
+    from runtime.kir.binding import trials as trials_mod
+
+    order = []
+    real_flush = trials_mod.flush_l2
+    side_stream = torch.cuda.Stream()
+
+    def tracked_flush(s):
+        assert s == side_stream
+        order.append("flush")
+        real_flush(s)
+
+    monkeypatch.setattr(trials_mod, "flush_l2", tracked_flush)
+    x = torch.ones(1024, device="cuda")
+
+    res_stateless = trials_mod.cuda_event_trials(
+        side_stream, lambda: order.append("submit") or x.add_(1.0), warmup=1, samples=2
+    )
+    assert len(res_stateless) == 2 and all(t >= 0.0 for t in res_stateless)
+    assert order == ["submit", "flush", "submit", "flush", "submit"]
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    buf = trials_mod._FLUSH_BUFFERS[dev]
+    props = torch.cuda.get_device_properties(dev)
+    assert buf.numel() * 4 >= max(256 << 20, 2 * getattr(props, "L2_cache_size", 0))
+
+
 if __name__ == "__main__":
     for b in ("triton", "cutile"):
         test_cuda_pytorch_integration(b)

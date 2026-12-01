@@ -63,10 +63,18 @@ jobs:
           repository: Tianchen-ai/compilerinfra
           ref: ${{ inputs.compilerinfra_ref || 'main' }}
           path: compilerinfra
+      - name: Cache static PIC LLVM/MLIR 20.1.8 for manylinux_2_28
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cibw-llvm20
+          key: manylinux_2_28_x86_64-llvm-20.1.8-static-pic-v1
+      - name: Prepare LLVM cache mount directory
+        run: mkdir -p "${{ runner.temp }}/cibw-llvm20"
       - name: Build manylinux_2_28_x86_64 wheel with cibuildwheel
         uses: pypa/cibuildwheel@v2.22.0
         env:
-          CIBW_CONTAINER_ENGINE: "docker; create_args: -v ${{ github.workspace }}/compilerinfra:/compilerinfra:ro"
+          CIBW_CONTAINER_ENGINE: "docker; create_args: -v ${{ github.workspace }}/compilerinfra:/compilerinfra:ro -v ${{ runner.temp }}/cibw-llvm20:/llvm-cache"
+          CIBW_LLVM20_PREFIX: /llvm-cache
         with:
           package-dir: intent
           output-dir: wheelhouse
@@ -131,8 +139,13 @@ jobs:
           path: wheelhouse-rv64/*.whl
 
   publish:
-    needs: [build-sdist, build-wheels-x86_64]
-    if: (github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'push' && vars.PYPI_PUBLISH_ENABLED == 'true')
+    needs: [build-sdist, build-wheels-x86_64, build-wheels-riscv64]
+    if: |
+      !cancelled() &&
+      needs.build-sdist.result == 'success' &&
+      needs.build-wheels-x86_64.result == 'success' &&
+      (needs.build-wheels-riscv64.result == 'success' || needs.build-wheels-riscv64.result == 'skipped') &&
+      ((github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'push' && vars.PYPI_PUBLISH_ENABLED == 'true'))
     runs-on: ubuntu-24.04
     environment:
       name: pypi
@@ -151,8 +164,10 @@ jobs:
         with:
           packages-dir: dist/
           password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
       - name: Publish to PyPI via Trusted Publisher (OIDC)
         if: ${{ inputs.auth_method == 'oidc' }}
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+          skip-existing: true

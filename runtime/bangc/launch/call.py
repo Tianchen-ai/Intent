@@ -259,7 +259,10 @@ class Call(PreparedLaunch):
                         with a.lock:
                             if key not in a.winners:
                                 durations = {row["id"]: [] for row in rows}
-                                from runtime.kir.binding.trials import TrialBindings
+                                from runtime.kir.binding.trials import (
+                                    TrialBindings,
+                                    flush_l2,
+                                )
 
                                 trials = TrialBindings(self.values, a.data["abi"])
                                 args = self._args(trials.values)
@@ -273,6 +276,7 @@ class Call(PreparedLaunch):
                                             torch.mlu.Event(enable_timing=True),
                                         )
                                         trials.reset()
+                                        flush_l2(stream)
                                         before.record(stream)
                                         self._enqueue(row, args, stream)
                                         after.record(stream)
