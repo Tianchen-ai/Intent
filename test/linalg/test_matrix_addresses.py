@@ -1,7 +1,6 @@
 """Compile valid strided views whose last offsets exceed signed i32."""
 
-from imported_kir import ImportedKernel, imported_ir
-
+import intentdsl as I
 import json
 import os
 from contextlib import ExitStack
@@ -10,32 +9,30 @@ import pytest
 
 
 @pytest.mark.parametrize("exit_name", ["bangc", "triton"])
-def test_wide_record_and_scale_offsets(exit_name):
+def test_wide_scale_offsets(exit_name):
     from conftest import resolve_compiler_library
     library = resolve_compiler_library()
     from compilerinfra import Compiler
     import examples
 
     stride = 1 << 30
+    kernel = examples.fp8_gemm
+    views = [([1, 3, 32], [96, 32, 1]), ([1, 3], [1, stride]),
+             ([3, 32, 1], [32, 1, 1]), ([3, 1], [stride, 1]), ([1, 1], [1, 1])]
     if exit_name == "bangc":
-        kernel = examples.q4_projection
-        views = [([1, 1, 144], [1, 1, stride]), ([1, 256], [256, 1]), ([1], [1])]
         options = dict(calibration="mlu370", clusters=4, cores=4, isa=372,
                        nram_bytes=786432, wram_bytes=1048576)
     else:
-        kernel = examples.fp8_gemm
-        views = [([1, 3, 32], [96, 32, 1]), ([1, 3], [1, stride]),
-                 ([3, 32, 1], [32, 1, 1]), ([3, 1], [stride, 1]), ([1, 1], [1, 1])]
         options = dict(sm=90, calibration="sm90", sm_count=132, warp_size=32,
                        max_threads=1024, registers=65536, shared_per_block=49152,
                        dynamic_shared_per_block=232448)
     options["arguments"] = [dict(shape=s, strides=t) for s, t in views]
     with Compiler(library) as base, base.derive({"exits": {exit_name: {"options": options}}}) as compiler:
-        data = compiler.compile(imported_ir(kernel.name), after="kir@imported", exit=exit_name)
+        data, _ = compiler.compile_runtime(I.canonical_ir(kernel), exit=exit_name)
     source = json.loads(data)["source"]
     if exit_name == "bangc":
         assert f"(long long)({stride}LL)" in source
-        assert "long long v0_s2" in source
+        assert "long long v1_s1" in source and "long long v3_s0" in source
     else:
         assert source.count(f"*{stride}") >= 2
         assert "tl.int64" in source
@@ -89,6 +86,6 @@ def test_large_scale_stride_on_cuda():
         scale = torch.as_tensor(ScalePages(), device=device)
         cleanup.callback(torch.cuda.current_stream(device).synchronize)
         assert scale.data_ptr() == base and scale.stride() == (stride,)
-        result = ImportedKernel("fp8_gemm", backend="triton").run(
+        result = I.jit(examples.fp8_gemm, backend="triton").run(
             a, scale[None, :], b, scale[:, None])
         assert result.item() == 32 * (1 + 4 + 16)

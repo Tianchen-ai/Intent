@@ -11,38 +11,100 @@ from conftest import resolve_compiler_library
 from test_elementwise_lowering import target_options
 
 
-def arith_ir(op):
-    predicate = op.startswith(("cmpi.", "cmpf."))
-    src = "f32" if op.startswith("cmpf.") else "i32"
-    args = [
-        dict(name=name, dtype=t, dims=["N"], direction=direction)
-        for name, t, direction in (("a", src, "In"), ("b", src, "In"), ("out", "i32", "Out"))
-    ]
-    abi = json.dumps(json.dumps(args)).replace(r"\"", r"\22")
-    if op.startswith("u8."):
-        expr = "%xb = arith.trunci %x : i32 to i8\n%yb = arith.trunci %y : i32 to i8\n"
-        if op == "u8.uge":
-            expr += "%p = arith.cmpi uge, %xb, %yb : i8\n%r = arith.extui %p : i1 to i32"
-        else:
-            expr += "%z = arith.shrui %xb, %yb : i8\n%r = arith.extui %z : i8 to i32"
-    elif predicate:
-        name, pred = op.split(".")
-        expr = f"%p = arith.{name} {pred}, %x, %y : {src}\n%r = arith.extui %p : i1 to i32"
-    elif op == "extui":
-        expr = "%byte = arith.trunci %x : i32 to i8\n%r = arith.extui %byte : i8 to i32"
+import intentdsl as I
+
+
+@I.kernel
+def float_compare(a: I.In[I.f32, ("N",)], b: I.In[I.f32, ("N",)], out: I.Out[I.i32, ("N",)],
+                  code: I.Constexpr[I.index], unordered: I.Constexpr[I.bool]):
+    x = a[:]
+    y = b[:]
+    nan = I.isnan(x) | I.isnan(y)
+    if code == 0:
+        p = x == y
+    elif code == 1:
+        p = x != y
+    elif code == 2:
+        p = x < y
+    elif code == 3:
+        p = x <= y
+    elif code == 4:
+        p = x > y
+    elif code == 5:
+        p = x >= y
+    elif code == 6:
+        p = ~nan
+    elif code == 7:
+        p = nan
+    elif code == 8:
+        p = nan | ~nan
     else:
-        expr = f"%r = arith.{op} %x, %y : i32"
-    return f"""module {{ func.func @exact(%a: memref<?x{src}>, %b: memref<?x{src}>, %out: memref<?xi32>) attributes {{kir.abi = {abi}, kir.domain_arg = 2 : i64}} {{
-      "kir.owner_space"(%out) ({{
-      ^bb0(%i: index):
-        %x = memref.load %a[%i] : memref<?x{src}>
-        %y = memref.load %b[%i] : memref<?x{src}>
-        {expr}
-        memref.store %r, %out[%i] : memref<?xi32>
-        "kir.end"() : () -> ()
-      }}) {{axes = array<i64: 0>}} : (memref<?xi32>) -> ()
-      return
-    }} }}""".encode()
+        p = nan & ~nan
+    if code < 6:
+        if unordered:
+            p = nan | p
+        else:
+            p = ~nan & p
+    out[:] = I.cast(p, I.i32)
+
+
+@I.kernel
+def integer_op(a: I.In[I.i32, ("N",)], b: I.In[I.i32, ("N",)], out: I.Out[I.i32, ("N",)],
+               code: I.Constexpr[I.index]):
+    x = a[:]
+    y = b[:]
+    u = I.bitcast(x, I.u32)
+    v = I.bitcast(y, I.u32)
+    if code == 0:
+        z = (x - x % y) // y
+    elif code == 1:
+        z = x % y
+    elif code == 2:
+        z = x // y
+    elif code == 3:
+        z = I.ceildiv(x, y)
+    elif code == 4:
+        z = I.bitcast(u // v, I.i32)
+    elif code == 5:
+        z = I.bitcast(u % v, I.i32)
+    elif code == 6:
+        z = I.bitcast(u >> v, I.i32)
+    elif code == 7:
+        z = I.cast(I.cast(x, I.u8), I.i32)
+    elif code == 8:
+        z = I.cast(I.cast(x,I.u8) >= I.cast(y,I.u8), I.i32)
+    elif code == 9:
+        z = I.cast(I.cast(x,I.u8) >> I.cast(y,I.u8), I.i32)
+    elif code == 10:
+        z = I.cast(u < v, I.i32)
+    elif code == 11:
+        z = I.cast(u <= v, I.i32)
+    elif code == 12:
+        z = I.cast(u > v, I.i32)
+    else:
+        z = I.cast(u >= v, I.i32)
+    out[:] = z
+
+
+@pytest.mark.parametrize("stage", ["kir@imported", "kir@canonical"])
+def test_kir_requires_structured_signature(stage):
+    source = I.canonical_ir(integer_op, code=1)
+    assert b"kir.structured" in source
+    with Compiler(resolve_compiler_library()) as cc:
+        assert b"kir.structured" in cc.compile(source, exit="weft", through=stage, text=True)
+        with pytest.raises(ValueError, match="expected canonical structured KIR"):
+            cc.compile(source.replace(b"kir.structured, ", b"", 1), exit="weft", through=stage)
+
+
+def arith_ir(op):
+    if op.startswith("cmpf."):
+        pred = op[5:]
+        if pred in ("ord","uno","true","false"):
+            code = 6 + ("ord","uno","true","false").index(pred)
+        else:
+            code = ("eq","ne","lt","le","gt","ge").index(pred[1:])
+        return I.canonical_ir(float_compare,code=code,unordered=pred.startswith("u"))
+    return I.canonical_ir(integer_op,code=OPERATIONS.index(op))
 
 
 OPERATIONS = (

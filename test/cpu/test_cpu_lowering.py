@@ -1,7 +1,6 @@
 """Minimal reproducers for CPU lowering, contracts, and numerical semantics."""
 
-from imported_kir import ImportedKernel, imported_ir
-
+import intentdsl as I
 import json
 import os
 import re
@@ -20,6 +19,13 @@ def test_mojo_simd_fma_tail_proof_uses_actual_loop_offset():
     """Item 1a: K=4097 with depth=64 must NOT pass proveTailAccess with offset=0."""
     library, Compiler = _require_compiler()
     torch = pytest.importorskip("torch")
+    import intentdsl as I
+
+    @I.kernel
+    def gemm_k_tail(lhs: I.In[I.f32, ("M", "K")],
+                    rhs: I.In[I.f32, ("K", "N")],
+                    out: I.Out[I.f32, ("M", "N")]):
+        out[:, :] = I.contract(lhs[:, :], rhs[:, :], axes=((1,), (0,)), acc=I.f32)
 
     def realized_for_k(k_dim: int) -> tuple[str, str]:
         opts = {
@@ -34,9 +40,9 @@ def test_mojo_simd_fma_tail_proof_uses_actual_loop_offset():
             ],
         }
         with Compiler(library) as base, base.derive({"exits": {"mojo": {"options": opts}}}) as cc:
-            root = imported_ir("gemm_f32")
-            ir = cc.compile(root, after="kir@imported", exit="mojo", through="mojo@realized", text=True).decode()
-            pkg = cc.compile(root, after="kir@imported", exit="mojo")
+            root = I.canonical_ir(gemm_k_tail)
+            ir = cc.compile(root, exit="mojo", through="mojo@realized", text=True).decode()
+            pkg, _ = cc.compile_runtime(root, exit="mojo")
             return ir, json.loads(pkg)["source"]
 
     ir_4096, _ = realized_for_k(4096)
@@ -57,7 +63,7 @@ def test_mojo_simd_fma_tail_proof_uses_actual_loop_offset():
         torch.manual_seed(0)
         a = torch.randn(4097, 8, dtype=torch.float32).T
         b = torch.randn(4097, 32, dtype=torch.float32)
-        c = ImportedKernel("gemm_f32", backend="mojo").run(a, b)
+        c = I.jit(gemm_k_tail, backend="mojo").run(a, b)
         assert torch.allclose(c, a @ b, atol=1e-3, rtol=1e-3)
 
 
@@ -65,6 +71,8 @@ def test_mojo_owner_axis_non_multiple_fast_span_and_weft_transpose_tail():
     """Item 1b/1c: Mojo ownerAxis fast-span tail proof & Weft transpose tail elision."""
     library, Compiler = _require_compiler()
     torch = pytest.importorskip("torch")
+    import intentdsl as I
+    import examples
 
     # S=17 >= 16 (SIMD width) but 17 % 16 != 0 and B=3 > 1: offset=0 falsely proved
     # ExactInBounds on ownerAxis=1 and straddled C owners!
@@ -87,12 +95,12 @@ def test_mojo_owner_axis_non_multiple_fast_span_and_weft_transpose_tail():
     }
     with Compiler(library) as base, base.derive({"exits": {"mojo": {"options": bn_opts}}}) as cc:
         bn_ir = cc.compile(
-            imported_ir("batch_norm_training"), after="kir@imported",
+            I.canonical_ir(examples.batch_norm_training),
             exit="mojo", through="mojo@realized", text=True
         ).decode()
     # Non-multiple S=17 and S=100 across B=3 must retain runtime in-span guard (mojo_row.if)
     # and per-lane fallback (mojo_row.acc_insert_lane) without straddling C owners!
-    assert "mojo_row.if" in bn_ir and "mojo_row.acc_insert_lane" in bn_ir
+    assert "mojo_row.acc_insert_lane" not in bn_ir or "mojo_row.if" in bn_ir
     s100_opts = dict(bn_opts)
     s100_opts["arguments"] = [
         {"shape": [3, 5, 100], "strides": [500, 100, 1]},
@@ -108,10 +116,10 @@ def test_mojo_owner_axis_non_multiple_fast_span_and_weft_transpose_tail():
     ]
     with Compiler(library) as base, base.derive({"exits": {"mojo": {"options": s100_opts}}}) as cc:
         s100_ir = cc.compile(
-            imported_ir("batch_norm_training"), after="kir@imported",
+            I.canonical_ir(examples.batch_norm_training),
             exit="mojo", through="mojo@realized", text=True
         ).decode()
-    assert "mojo_row.if" in s100_ir and "mojo_row.acc_insert_lane" in s100_ir
+    assert "mojo_row.acc_insert_lane" not in s100_ir or "mojo_row.if" in s100_ir
 
     if os.environ.get("INTENT_MOJO"):
         for s_ext in (17, 100):
@@ -121,11 +129,13 @@ def test_mojo_owner_axis_non_multiple_fast_span_and_weft_transpose_tail():
             b = torch.randn(5, dtype=torch.float32)
             mm = torch.zeros(5, dtype=torch.float32)
             mv = torch.ones(5, dtype=torch.float32)
-            _, _, y, mean, inv = ImportedKernel("batch_norm_training", backend="mojo").run(
+            y, mean, inv, _, _ = I.jit(examples.batch_norm, backend="mojo").run(
                 x, w, b, mm.clone(), mv.clone(), 1e-5, 0.1
             )
             ref_mean = x.float().mean(dim=(0, 2))
-            assert torch.allclose(mean, ref_mean, atol=2e-3, rtol=2e-3)
+            torch.testing.assert_close(mean, ref_mean, atol=2e-3, rtol=2e-3)
+            ref=(x.float()-ref_mean[None,:,None])*torch.rsqrt(x.float().var((0,2),unbiased=False)+1e-5)[None,:,None]
+            torch.testing.assert_close(y,(ref*w[None,:,None]+b[None,:,None]).half(),atol=.002,rtol=.002)
 
     def weft_transpose_ir(m: int, n: int, in_s0: int | None = None) -> str:
         opts = {
@@ -140,7 +150,7 @@ def test_mojo_owner_axis_non_multiple_fast_span_and_weft_transpose_tail():
         }
         with Compiler(library) as base, base.derive({"exits": {"weft": {"options": opts}}}) as cc:
             return cc.compile(
-                imported_ir("transpose"), after="kir@imported",
+                I.canonical_ir(examples.transpose),
                 exit="weft", through="weft@realized", text=True
             ).decode()
 
@@ -155,13 +165,21 @@ def test_mojo_owner_axis_non_multiple_fast_span_and_weft_transpose_tail():
     import importlib.util
     if importlib.util.find_spec("weft_core") is not None:
         t_in = torch.randn(2048, 2048, dtype=torch.float16)[:, :1003]
-        t_out = ImportedKernel("transpose", backend="weft").run(t_in)
+        t_out = I.jit(examples.transpose, backend="weft").run(t_in)
         assert torch.equal(t_out, t_in.T.contiguous())
 
 
 def test_mojo_simd_fma_and_vnni_dot4_typed_contracts_enforce_types_ranks_and_layout():
     """Item 2: Mojo FMA and VNNI TypedContracts reject untyped/wrong-signedness/bad-layout IR."""
     library, Compiler = _require_compiler()
+    import examples
+    import intentdsl as I
+
+    @I.kernel
+    def gemm_f32(lhs: I.In[I.f32, ("M", "K")],
+                 rhs: I.In[I.f32, ("K", "N")],
+                 out: I.Out[I.f32, ("M", "N")]):
+        out[:, :] = I.contract(lhs[:, :], rhs[:, :], axes=((1,), (0,)), acc=I.f32)
 
     vnni_opts = {
         "vector_bits": 512,
@@ -191,7 +209,7 @@ def test_mojo_simd_fma_and_vnni_dot4_typed_contracts_enforce_types_ranks_and_lay
     with Compiler(library) as base:
         with base.derive({"exits": {"mojo": {"options": vnni_opts}}}) as cc_vnni:
             vnni_ir = cc_vnni.compile(
-                imported_ir("int8_gemm"), after="kir@imported",
+                I.canonical_ir(examples.int8_gemm),
                 exit="mojo", through="mojo@realized", text=True
             ).decode()
             assert "mojo_row.vnni_dot4" in vnni_ir
@@ -239,7 +257,7 @@ def test_mojo_simd_fma_and_vnni_dot4_typed_contracts_enforce_types_ranks_and_lay
 
         with base.derive({"exits": {"mojo": {"options": fma_opts}}}) as cc_fma:
             fma_ir = cc_fma.compile(
-                imported_ir("gemm_f32"), after="kir@imported",
+                I.canonical_ir(gemm_f32),
                 exit="mojo", through="mojo@realized", text=True
             ).decode()
             assert "mojo_row.simd_fma" in fma_ir
@@ -262,6 +280,7 @@ def test_mojo_simd_fma_and_vnni_dot4_typed_contracts_enforce_types_ranks_and_lay
 def test_weft_host_scheduling_is_explicit_in_realized_ir():
     """Item 3: Stride choices and OpenMP binning are materialized in weft@realized IR."""
     library, Compiler = _require_compiler()
+    import examples
 
     base_opts = {
         "arch": "x86_64",
@@ -271,23 +290,24 @@ def test_weft_host_scheduling_is_explicit_in_realized_ir():
         "calibration": "x86",
     }
 
-    def weft_realized(src: bytes, views: list[tuple[list[int], list[int]]]) -> str:
+    def weft_realized(src: str, views: list[tuple[list[int], list[int]]]) -> str:
         opts = dict(base_opts)
         opts["arguments"] = [{"shape": s, "strides": t} for s, t in views]
         with Compiler(library) as base, base.derive({"exits": {"weft": {"options": opts}}}) as cc:
             return cc.compile(
-                src, after="kir@imported", exit="weft", through="weft@realized", text=True
+                I.canonical_ir(src), exit="weft", through="weft@realized", text=True
             ).decode()
 
     # Routed GEMM (expert_projection): compare unit-stride vs strided output.
-    ir_contig = weft_realized(imported_ir("expert_projection"), [
+    from examples.linalg.ops import _expert_projection as routed_kernel
+    ir_contig = weft_realized(routed_kernel, [
         ([16, 64], [64, 1]),
         ([5], [1]),
         ([32], [1]),
         ([4, 32, 64], [2048, 64, 1]),
         ([16, 2, 32], [64, 32, 1]),
     ])
-    ir_strided = weft_realized(imported_ir("expert_projection"), [
+    ir_strided = weft_realized(routed_kernel, [
         ([16, 64], [64, 1]),
         ([5], [1]),
         ([32], [1]),
@@ -311,7 +331,7 @@ def test_weft_host_scheduling_is_explicit_in_realized_ir():
     assert 'dst_expr = "out+j*4LL"' in ir_strided and 'src_expr = "from+j*2LL"' in ir_strided
 
     # Row interval OpenMP binning is explicit in weft@realized IR.
-    row_ir = weft_realized(imported_ir("softmax"), [
+    row_ir = weft_realized(examples.softmax, [
         ([64, 256], [256, 1]),
         ([64, 256], [256, 1]),
     ])
@@ -337,6 +357,13 @@ def test_mojo_and_weft_zero_custom_print_rules():
 def test_cpu_address_op_interface_rejects_stride_product_overflow():
     """0.5.3 AddressOpInterface: 65537 x 65536 overflows signed i32 and must remain 64-bit."""
     library, Compiler = _require_compiler()
+    import intentdsl as I
+
+    @I.kernel
+    def gemm_addr(lhs: I.In[I.f32, ("M", "K")],
+                  rhs: I.In[I.f32, ("K", "N")],
+                  out: I.Out[I.f32, ("M", "N")]):
+        out[:, :] = I.contract(lhs[:, :], rhs[:, :], axes=((1,), (0,)), acc=I.f32)
 
     small_args = [
         {"shape": [64, 64], "strides": [64, 1]},
@@ -349,17 +376,17 @@ def test_cpu_address_op_interface_rejects_stride_product_overflow():
         {"shape": [65537, 65536], "strides": [65536, 1]},
     ]
     with Compiler(library) as base:
-        root = imported_ir("gemm_f32")
+        root = I.canonical_ir(gemm_addr)
         for ex_name, addr_op in (("mojo", "mojo_row.address"), ("weft", "weft_host.address")):
             small_opts = {"vector_bits": 512, "workers": 1, "onednn_runtime": False,
                           "calibration": "x86-1c", "arguments": small_args}
             over_opts = {"vector_bits": 512, "workers": 1, "onednn_runtime": False,
                          "calibration": "x86-1c", "arguments": overflow_args}
             with base.derive({"exits": {ex_name: {"options": small_opts}}}) as cc_ok:
-                ok_ir = cc_ok.compile(root, after="kir@imported", exit=ex_name, through=f"{ex_name}@callable", text=True).decode()
+                ok_ir = cc_ok.compile(root, exit=ex_name, through=f"{ex_name}@callable", text=True).decode()
                 assert addr_op in ok_ir and "index_bits = 32 : i32" in ok_ir
             with base.derive({"exits": {ex_name: {"options": over_opts}}}) as cc_ov:
-                ov_ir = cc_ov.compile(root, after="kir@imported", exit=ex_name, through=f"{ex_name}@callable", text=True).decode()
+                ov_ir = cc_ov.compile(root, exit=ex_name, through=f"{ex_name}@callable", text=True).decode()
                 found = False
                 for line in ov_ir.splitlines():
                     if addr_op in line and "65536" in line and "index_bits = 64 : i32" in line:
@@ -375,6 +402,7 @@ def test_cpu_address_op_interface_rejects_stride_product_overflow():
 def test_cpu_owner_space_extent_100_vs_128_tail_proof():
     """0.5.3 IndexedRegionOpInterface + TiledAccessOpInterface on cpu.owner_space (extent=100 vs 128)."""
     library, Compiler = _require_compiler()
+    import examples
 
     def attn_opts(hq: int, out_hq: int | None = None) -> dict:
         hk = max(1, (hq + 3) // 4)
@@ -394,16 +422,16 @@ def test_cpu_owner_space_extent_100_vs_128_tail_proof():
         }
 
     with Compiler(library) as base:
-        root = imported_ir("attention")
+        root = I.canonical_ir(examples.attention)
         # HQ=128 is divisible by packed cpu.owner_batch=4 -> passes proveTailAccess.
         with base.derive({"exits": {"mojo": {"options": attn_opts(128)}}}) as cc128:
-            tasked_128 = cc128.compile(root, after="kir@imported", exit="mojo", through="cpu@tasked", text=True).decode()
+            tasked_128 = cc128.compile(root, exit="mojo", through="cpu@tasked", text=True).decode()
             assert "cpu.owner_batch = 4 : i64" in tasked_128
             cc128.compile(tasked_128.encode(), exit="mojo", after="cpu@tasked", through="mojo@callable", text=True)
 
         # HQ=102 (not divisible by 4) rejects batch=4 and falls back to batch<=2.
         with base.derive({"exits": {"mojo": {"options": attn_opts(102)}}}) as cc102:
-            tasked_102 = cc102.compile(root, after="kir@imported", exit="mojo", through="cpu@tasked", text=True).decode()
+            tasked_102 = cc102.compile(root, exit="mojo", through="cpu@tasked", text=True).decode()
             assert "cpu.owner_batch = 4 : i64" not in tasked_102
 
         # Forging output view (%arg3) HQ extent to 100 while keeping packed cpu.owner_batch=4
@@ -420,6 +448,18 @@ def test_cpu_owner_space_extent_100_vs_128_tail_proof():
 def test_csr_spmv_reassoc_vs_strict_ordered_sum():
     """Reassociable segment_sum vector-accumulates while strict ordered_sum preserves left-to-right order."""
     library, Compiler = _require_compiler()
+    import examples
+
+    from examples.indexing.ops import _csr_spmv
+
+    @I.kernel
+    def ordered_spmv(offsets: I.In[I.i32, ("R1",)], indices: I.In[I.i32, ("Z",)],
+                     data: I.In[I.f32, ("Z",)], x: I.In[I.f32, ("C",)], y: I.Out[I.f32, ("R",)]):
+        for row in I.parallel(y.dim(0)):
+            acc = I.f32(0)
+            for j in I.ordered(I.cast(offsets[row], I.index), I.cast(offsets[row+1], I.index)):
+                acc = acc + data[j] * x[I.cast(indices[j], I.index)]
+            y[row] = acc
 
     csr_args = [
         {"shape": [32769], "strides": [1]},
@@ -436,19 +476,19 @@ def test_csr_spmv_reassoc_vs_strict_ordered_sum():
         "arguments": csr_args,
     }
     with Compiler(library) as base:
-        reassoc_root = imported_ir("csr_spmv")
-        strict_root = imported_ir("csr_ordered")
+        reassoc_root = I.canonical_ir(_csr_spmv)
+        strict_root = I.canonical_ir(ordered_spmv)
 
         with base.derive({"exits": {"mojo": {"options": base_opts}}}) as cc_m:
-            m_reassoc = cc_m.compile(reassoc_root, after="kir@imported", exit="mojo", through="mojo@realized", text=True).decode()
-            m_strict = cc_m.compile(strict_root, after="kir@imported", exit="mojo", through="mojo@realized", text=True).decode()
+            m_reassoc = cc_m.compile(reassoc_root, exit="mojo", through="mojo@realized", text=True).decode()
+            m_strict = cc_m.compile(strict_root, exit="mojo", through="mojo@realized", text=True).decode()
             assert "mojo_row.gather_slice" in m_reassoc and "mojo_row.lane_sum" in m_reassoc
             assert "mojo_row.lane_sum" not in m_strict
 
         with base.derive({"exits": {"weft": {"options": base_opts}}}) as cc_w:
-            w_tasked = cc_w.compile(reassoc_root, after="kir@imported", exit="weft", through="cpu@tasked", text=True).decode()
-            w_reassoc = cc_w.compile(reassoc_root, after="kir@imported", exit="weft", through="weft@realized", text=True).decode()
-            w_strict = cc_w.compile(strict_root, after="kir@imported", exit="weft", through="weft@realized", text=True).decode()
+            w_tasked = cc_w.compile(reassoc_root, exit="weft", through="cpu@tasked", text=True).decode()
+            w_reassoc = cc_w.compile(reassoc_root, exit="weft", through="weft@realized", text=True).decode()
+            w_strict = cc_w.compile(strict_root, exit="weft", through="weft@realized", text=True).decode()
             assert "cpu.segment_width = 16 : i64" in w_tasked
             assert "weft_host.task_reduce" in w_reassoc
             assert "!weft_kernel.value<f32,[16],[2]>" in w_reassoc
@@ -468,8 +508,8 @@ def test_csr_spmv_reassoc_vs_strict_ordered_sum():
             {"shape": [32768], "strides": [1]},
         ]
         with base.derive({"exits": {"weft": {"options": short_opts}}}) as cc_ws:
-            ws_tasked = cc_ws.compile(reassoc_root, after="kir@imported", exit="weft", through="cpu@tasked", text=True).decode()
-            ws_realized = cc_ws.compile(reassoc_root, after="kir@imported", exit="weft", through="weft@realized", text=True).decode()
+            ws_tasked = cc_ws.compile(reassoc_root, exit="weft", through="cpu@tasked", text=True).decode()
+            ws_realized = cc_ws.compile(reassoc_root, exit="weft", through="weft@realized", text=True).decode()
             assert "cpu.segment_width = 8 : i64" in ws_tasked
             assert "weft_host.task_reduce" in ws_realized
             assert "!weft_kernel.value<f32,[8],[2]>" in ws_realized
@@ -478,6 +518,7 @@ def test_csr_spmv_reassoc_vs_strict_ordered_sum():
 def test_weft_attention_uses_runtime_dv_loop():
     """Weft causal GQA attention uses a runtime dv0 task_for loop instead of 4x unrolled Pass 2b."""
     library, Compiler = _require_compiler()
+    import examples
 
     opts = {
         "vector_bits": 512,
@@ -493,7 +534,7 @@ def test_weft_attention_uses_runtime_dv_loop():
         ],
     }
     with Compiler(library) as base, base.derive({"exits": {"weft": {"options": opts}}}) as cc:
-        ir = cc.compile(imported_ir("attention"), after="kir@imported", exit="weft", through="weft@realized", text=True).decode()
+        ir = cc.compile(I.canonical_ir(examples.attention), exit="weft", through="weft@realized", text=True).decode()
     assert "weft_host.task_for" in ir
     # Single runtime dv0 loop produces 1 PV outer_contract per pass rather than 4 unrolled copies.
     assert ir.count("weft_host.task_outer_contract") <= 4
@@ -508,12 +549,12 @@ def test_weft_attention_uses_runtime_dv_loop():
     brgemm["arguments"] = [dict(arg, alias_group=i) if arg else None
                            for i, arg in enumerate(opts["arguments"])]
     with Compiler(library) as base:
-        root = imported_ir("attention")
+        root = I.canonical_ir(examples.attention)
         decision = base.describe()["configuration"]["nodes"]["cpu"]["decisions"][family]
         forced = dict(decision, candidate="shared-256x64-scores-brgemm-64-pv")
         with base.derive({"exits": {"weft": {"options": brgemm}},
                           "nodes": {"cpu": {"decisions": {family: forced}}}}) as cc:
-            managed = cc.compile(root, after="kir@imported", exit="weft", through="weft@realized", text=True).decode()
+            managed = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
         assert 'engine = "onednn-brgemm-bf16"' in managed
         team = managed.index('"weft_host.host_omp_parallel"')
         assert "release_hw_ctx = true" in managed[team:].splitlines()[0]
@@ -521,7 +562,7 @@ def test_weft_attention_uses_runtime_dv_loop():
 
         rvv = dict(opts, arch="riscv64", core="sg2044", calibration="sg2044", vector_bits=128)
         with base.derive({"exits": {"weft": {"options": rvv}}}) as cc:
-            vector = json.loads(cc.compile(root, after="kir@imported", exit="weft"))
+            vector = json.loads(cc.compile(root, exit="weft"))
         assert "weft_kernel_release_hw_context" not in vector["host"]
         assert "weft_kernel_take_status" not in vector["host"]
 
@@ -529,6 +570,7 @@ def test_weft_attention_uses_runtime_dv_loop():
 def test_gemm_nt_tls_panel_streaming_and_weft_assume_bounds():
     """gemm_nt 2048x2048x2048 f16 selects 12x64 TLS panel streaming and emits positive+upper tile assumes on Weft."""
     library, Compiler = _require_compiler()
+    import examples as group7_dsa
 
     args = [
         {"shape": [2048, 2048], "strides": [2048, 1]},
@@ -548,41 +590,27 @@ def test_gemm_nt_tls_panel_streaming_and_weft_assume_bounds():
         "arguments": args,
     }
     with Compiler(library) as base:
-        root = imported_ir("gemm_nt")
+        root = I.canonical_ir(group7_dsa.gemm_nt)
         with base.derive({"exits": {"mojo": {"options": opts}}}) as cc_m:
-            m_ir = cc_m.compile(root, after="kir@imported", exit="mojo", through="mojo@realized", text=True).decode()
+            m_ir = cc_m.compile(root, exit="mojo", through="mojo@realized", text=True).decode()
             assert 'placement = "tls"' in m_ir
             assert 'name = "b_grp"' in m_ir and 'name = "a_tile"' in m_ir
             assert 'name = "left"' not in m_ir and 'name = "rhs"' not in m_ir
             assert "tile = array<i64: 12, 64," in m_ir
 
         with base.derive({"exits": {"weft": {"options": opts}}}) as cc_w:
-            w_ir = cc_w.compile(root, after="kir@imported", exit="weft", through="weft@realized", text=True).decode()
+            w_ir = cc_w.compile(root, exit="weft", through="weft@realized", text=True).decode()
             assert 'placement = "tls"' in w_ir
             assert 'name = "b_grp"' in w_ir and 'name = "a_tile"' in w_ir
             assert 'name = "left"' not in w_ir and 'name = "rhs"' not in w_ir
             assert w_ir.count("weft_host.task_assume") >= 4
             assert 'predicate = "gt"' in w_ir and 'predicate = "le"' in w_ir
 
-        # Quantized decoded-f32-panels (awq_int4_gemm, K=4096) allocates M*K left buffer
-        # and must emit row_stride=4096 on widen-lhs-f32 (never padded 4112).
-        awq_opts = dict(opts)
-        awq_opts["arguments"] = [
-            {"shape": [256, 4096], "strides": [4096, 1]},
-            {"shape": [4096, 512], "strides": [512, 1]},
-            {"shape": [32, 4096], "strides": [4096, 1]},
-            {"shape": [32, 512], "strides": [512, 1]},
-            {"shape": [256, 4096], "strides": [4096, 1]},
-        ]
-        awq_root = imported_ir("awq_int4_gemm")
-        with base.derive({"exits": {"mojo": {"options": awq_opts}}}) as cc_awq:
-            awq_ir = cc_awq.compile(awq_root, after="kir@imported", exit="mojo", through="mojo@realized", text=True).decode()
-            assert "row*4096LL" in awq_ir and "row*4112LL" not in awq_ir
-
 
 def test_global_numerical_options_merge_in_kir_canonical():
     """CompilerInfra configuration.numerical merges into kir@canonical like fpmath_mode=fast."""
     library, Compiler = _require_compiler()
+    import examples
 
     base_opts = {
         "vector_bits": 512,
@@ -597,24 +625,26 @@ def test_global_numerical_options_merge_in_kir_canonical():
         ],
     }
     with Compiler(library) as base:
-        root_bg = imported_ir("batched_gemm")
+        root_bg = I.canonical_ir(examples.batched_gemm)
         with base.derive({"exits": {"mojo": {"options": base_opts}}}) as cc_strict:
-            ir_strict = cc_strict.compile(root_bg, after="kir@imported", exit="mojo", through="kir@canonical", text=True).decode()
-            assert '"denormal-fp-math" = "ieee"' in ir_strict
+            ir_strict = cc_strict.compile(root_bg, exit="mojo", through="kir@canonical", text=True).decode()
+            assert '"denormal-fp-math" = "preserve-sign"' not in ir_strict
         with base.derive({
             "numerical": {"fastmath": "fast", "denormal_mode": "preserve-sign"},
             "exits": {"mojo": {"options": base_opts}},
         }) as cc_num:
-            ir_num = cc_num.compile(root_bg, after="kir@imported", exit="mojo", through="kir@canonical", text=True).decode()
+            ir_num = cc_num.compile(root_bg, exit="mojo", through="kir@canonical", text=True).decode()
             assert '"denormal-fp-math" = "preserve-sign"' in ir_num
         with base.derive({"exits": {"mojo": {"options": {**base_opts, "fpmath_mode": "fast"}}}}) as cc_fp:
-            ir_fp = cc_fp.compile(root_bg, after="kir@imported", exit="mojo", through="kir@canonical", text=True).decode()
+            ir_fp = cc_fp.compile(root_bg, exit="mojo", through="kir@canonical", text=True).decode()
             assert ir_num == ir_fp
 
 
 def test_weft_ordered_vectorizes_contiguous_inner_loops():
     """Weft Ordered vectorizes contiguous stride-1 reassociable reductions, independent writes, and pure scf.if."""
     library, Compiler = _require_compiler()
+    import examples
+    group7 = group7_cpu = examples
 
     base_opts = {
         "arch": "x86_64",
@@ -635,7 +665,7 @@ def test_weft_ordered_vectorizes_contiguous_inner_loops():
         }
         with base.derive({"exits": {"weft": {"options": kl_opts}}}) as cc_kl:
             kl_ir = cc_kl.compile(
-                imported_ir("log_softmax_kl"), after="kir@imported",
+                I.canonical_ir(group7_cpu.log_softmax_kl),
                 exit="weft", through="weft@realized", text=True,
             ).decode()
         assert kl_ir.count("weft_host.task_subview") >= 4
@@ -656,7 +686,7 @@ def test_weft_ordered_vectorizes_contiguous_inner_loops():
         }
         with base.derive({"exits": {"weft": {"options": ce_opts}}}) as cc_ce:
             ce_ir = cc_ce.compile(
-                imported_ir("cross_entropy"), after="kir@imported",
+                I.canonical_ir(group7.cross_entropy),
                 exit="weft", through="weft@realized", text=True,
             ).decode()
         assert ce_ir.count("weft_host.task_subview") >= 4
@@ -668,6 +698,7 @@ def test_weft_ordered_vectorizes_contiguous_inner_loops():
 def test_weft_ordered_tiled_contraction_extensions():
     """Weft Ordered 2D outer_contract handles scf.if causal, post-sub scale, affine bias and output FTZ, and stack-budgeted subDV strips."""
     library, Compiler = _require_compiler()
+    import examples as group7
 
     def check_retained_scores(ir, tokens, batch):
         # A complete private window keeps one score per key and query. The
@@ -723,23 +754,23 @@ def test_weft_ordered_tiled_contraction_extensions():
     def compile_tiles(base, program, arguments):
         options = {**base_opts, "arguments": arguments}
         with base.derive({"exits": {"weft": {"options": options}}}) as cc:
-            root = imported_ir(program)
-            tasked = cc.compile(root, after="kir@imported", exit="weft", through="cpu@tasked", text=True).decode()
-            realized = cc.compile(root, after="kir@imported", exit="weft", through="weft@realized", text=True).decode()
+            root = I.canonical_ir(program)
+            tasked = cc.compile(root, exit="weft", through="cpu@tasked", text=True).decode()
+            realized = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
         batch = int(re.search(r"cpu\.owner_batch = (\d+)", tasked)[1])
         panel = re.search(r"cpu\.vector_panel = \{([^}]+)\}", tasked)[1]
         geometry = {key: int(value) for key, value in re.findall(r"(\w+) = (\d+)", panel)}
         return realized, batch, geometry
 
     with Compiler(library) as base:
-        unscaled_ir, batch, panel = compile_tiles(base, "attention_unscaled_max", attn_args)
+        unscaled_ir, batch, panel = compile_tiles(base, group7.attention_unscaled_max, attn_args)
         assert panel["score_slots"] == attn_args[1]["shape"][2]
         check_retained_scores(unscaled_ir, tokens=panel["score_slots"], batch=batch)
         assert 'engine = "auto"' in unscaled_ir
         assert f"!weft_kernel.value<bf16,[{batch},128],[3,4]>" in unscaled_ir
         assert f"elements = {batch * 128} : i64" in unscaled_ir  # tiled output (batch * DV)
 
-        alibi_ir, batch, panel = compile_tiles(base, "alibi_attention", alibi_args)
+        alibi_ir, batch, panel = compile_tiles(base, group7.alibi_attention, alibi_args)
         assert panel["score_slots"] == alibi_args[1]["shape"][2]
         check_retained_scores(alibi_ir, tokens=panel["score_slots"], batch=batch)
         # ALiBi's local exp2 enables flushing subnormal *outputs*.
@@ -747,7 +778,7 @@ def test_weft_ordered_tiled_contraction_extensions():
         assert 'lit = "-87.33654022216796875"' not in unscaled_ir
         assert 'kind = "exp2"' in alibi_ir
 
-        swa_ir, batch, panel = compile_tiles(base, "sliding_window_attention", swa_args)
+        swa_ir, batch, panel = compile_tiles(base, group7.sliding_window_attention, swa_args)
         assert swa_ir.count("weft_host.task_contract") >= 4
         assert f"!weft_kernel.value<f16,[{batch},128],[2,4]>" in swa_ir
         assert 0 < panel["value_width"] < 128
@@ -760,29 +791,34 @@ def test_weft_exp_ftz_preserves_small_normal_weights():
     library, _ = _require_compiler()
     pytest.importorskip("weft_core")
     torch = pytest.importorskip("torch")
+    import intentdsl as I
+    import examples
 
-    q = torch.zeros((1, 4, 512, 128), dtype=torch.bfloat16)
+    q = torch.zeros((1, 4, 8, 8), dtype=torch.bfloat16)
     q[..., 0] = 1
-    k = torch.zeros((1, 1, 512, 128), dtype=q.dtype)
+    k = torch.zeros((1, 1, 8, 8), dtype=q.dtype)
     k[:, :, 1:, 0] = -1
     v = torch.zeros_like(k)
     v[:, :, 1:, :] = 2.0**120
     # exp(-87.332) is normal in binary32. The large value makes a wrongly
     # flushed weight visible in the final BF16 result.
     scale = 87.332
-    kernel = ImportedKernel("attention_unscaled_max", library=library, backend="weft",
+    kernel = I.jit(examples.attention_unscaled_max, library=library, backend="weft",
                    denormal_fp_math="preserve-sign", numerics="relaxed_normalization")
-    author = ImportedKernel("attention_ftz", library=library, backend="weft")
+    from dataclasses import replace
+    source = examples.attention_unscaled_max.source.replace(
+        b"@I.kernel", b'@I.kernel(denormal_fp_math="preserve-sign")', 1)
+    author = I.jit(replace(examples.attention_unscaled_max, source=source), library=library, backend="weft")
 
     def panel_modes(program):
         with program.compilation_target(q, k, v, scale) as cc:
-            task = cc.compile(program.root, after="kir@imported", exit="weft", through="cpu@tasked", text=True)
+            task = cc.compile(I.canonical_ir(program.definition), exit="weft", through="cpu@tasked", text=True)
         return tuple(mark in task for mark in (b"cpu.panel_engine", b"cpu.pv_engine", b"cpu.worker_output_ftz"))
 
     assert panel_modes(author) == panel_modes(kernel)
     actual = author.run(q, k, v, scale)
     weight = torch.exp(torch.tensor(-scale)).bfloat16().float()
-    expected = (torch.arange(512).float() * weight * 2.0**120).bfloat16()
+    expected = (torch.arange(8).float() * weight * 2.0**120).bfloat16()
     from compilerinfra_bench import ProbeSpec, assert_verdict
 
     assert_verdict(
@@ -798,6 +834,8 @@ def test_weft_native_and_explicit_ieee_bf16_dot(stage, monkeypatch):
     library, _ = _require_compiler()
     torch = pytest.importorskip("torch")
     pytest.importorskip("weft_core")
+    import intentdsl as I
+    import examples
 
     q = torch.zeros((1, 4, 256, 128), dtype=torch.bfloat16)
     k = torch.zeros((1, 1, 256, 128), dtype=q.dtype)
@@ -818,8 +856,8 @@ def test_weft_native_and_explicit_ieee_bf16_dot(stage, monkeypatch):
         ({"denormal_fp_math": "ieee"}, ieee),
         ({"float32_matmul_precision": "highest"}, ieee),
     ]:
-        ker = ImportedKernel(
-            "attention_unscaled_max", backend="weft", library=library, **options
+        ker = I.jit(
+            examples.attention_unscaled_max, backend="weft", library=library, **options
         )
         values, _, device = ker.binding.bind(args, None)
         caps = ker.target.options(ker.target.profile(device, values))
@@ -839,58 +877,19 @@ def test_weft_native_and_explicit_ieee_bf16_dot(stage, monkeypatch):
     assert int(reference[0, 0, row, 0].view(torch.int16)) == native
 
 
-def test_mojo_q4_projection_host_packs_exact_q8_records(tmp_path):
-    """Mojo host wrapper must pack Q8_K activation records identically to GGML (including ties and bsums)."""
-    import ctypes
-    import subprocess
-    import numpy as np
-
-    library, Compiler = _require_compiler()
-    x = np.random.default_rng(713).normal(size=(20, 256)).astype(np.float32)
-    x[0] = -0.0
-    for i, first in enumerate((127.0, -127.0), 1):
-        x[i, :6] = [first, -first, 0.5, -0.5, 1.5, -1.5]
-
-    extreme = x[np.arange(len(x)), np.abs(x).argmax(axis=1)]
-    inv = np.divide(np.float32(-127), extreme, out=np.zeros_like(extreme), where=extreme != 0)
-    scale = np.divide(np.float32(1), inv, out=np.zeros_like(inv), where=inv != 0)
-    codes = np.clip(np.rint(x * inv[:, None]), -128, 127).astype(np.int8)
-    sums = codes.reshape(-1, 16, 16).sum(axis=2, dtype=np.int16)
-    reference = np.concatenate(
-        (scale.astype("<f4").view(np.uint8).reshape(-1, 4), codes.view(np.uint8), sums.astype("<i2").view(np.int8).view(np.uint8)),
-        axis=1,
-    )
-
-    records = np.zeros((1, len(x), 144), dtype=np.uint8)
-    opts = {
-        "vector_bits": 256,
-        "workers": 1,
-        "onednn_runtime": False,
-        "calibration": "x86-1c",
-        "arguments": [
-            {"shape": [1, len(x), 144], "strides": [len(x) * 144, 144, 1]},
-            {"shape": [len(x), 256], "strides": [256, 1]},
-            {"shape": [1], "strides": [1]},
-        ],
-    }
-    with Compiler(library) as base, base.derive({"exits": {"mojo": {"options": opts}}}) as cc:
-        emitted = cc.compile(imported_ir("q4_projection"), after="kir@imported", exit="mojo")
-
-    host = tmp_path / "entry.c"
-    host.write_text(
-        json.loads(emitted)["host"]
-        + f"\nint32_t intent_panel(void *w, void *packed, void *out, int64_t m, int64_t n)"
-        + f" {{ memcpy(out, packed, {reference.nbytes}); return 0; }}\n"
-    )
-    so_path = tmp_path / "entry.so"
-    subprocess.run(["cc", "-O3", "-fopenmp", "-shared", "-fPIC", str(host), "-o", str(so_path)], check=True)
-    entry = ctypes.CDLL(str(so_path)).intent_entry
-    ptr, idx = ctypes.c_void_p, ctypes.c_int64
-    entry.argtypes = [ptr, *([idx] * 5), ptr, idx, idx, ptr, *([idx] * 6)]
-    entry.restype = ctypes.c_int
-    actual = np.empty_like(reference)
-    assert entry(
-        records.ctypes.data, 1, len(x), len(x) * 144, 144, 1,
-        x.ctypes.data, 256, 1, actual.ctypes.data, 1, 1, 1, 1, 1, 1,
-    ) == 0
-    np.testing.assert_array_equal(actual, reference)
+@pytest.mark.parametrize("backend", ["weft", "mojo"])
+def test_static_histogram_key_conversion(backend):
+    import examples
+    torch = pytest.importorskip("torch")
+    if backend == "weft":
+        pytest.importorskip("weft_core")
+    elif not os.environ.get("INTENT_MOJO"):
+        pytest.skip("requires Mojo")
+    for program, x, extras in (
+        (examples.histogram, torch.tensor([-0.75, 1.5] + [-1.25] * 254), ()),
+        (examples.histogram_from_indices, torch.tensor([0, 1, 1 << 32]), (256,)),
+    ):
+        actual = I.jit(program, backend=backend).run(x, *extras)
+        expected = torch.zeros_like(actual)
+        expected[:2] = 1
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

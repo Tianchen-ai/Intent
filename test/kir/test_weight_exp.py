@@ -1,10 +1,15 @@
 """The reduced-weight exponential flushes its subnormal outputs."""
 
-from imported_kir import imported_ir
-
+import intentdsl as I
 import pytest
+import examples
 from compilerinfra import Compiler
 from conftest import resolve_compiler_library
+
+
+@I.kernel
+def pointwise_exp(x: I.In[I.f32, ("N",)], out: I.Out[I.f32, ("N",)]):
+    out[:] = I.exp(x[:])
 
 
 @pytest.mark.parametrize(
@@ -32,8 +37,8 @@ def test_weight_exp_requires_ftz(denormal, reduced):
         Compiler(resolve_compiler_library()) as base,
         base.derive({"exits": {"weft": {"options": options}}}) as cc,
     ):
-        source = imported_ir("attention_unscaled_max_approximate_exp")
-        ir = cc.compile(source, after="kir@imported", exit="weft", through="cpu@tasked", text=True)
+        source = I.canonical_ir(examples.attention_unscaled_max_approximate_exp)
+        ir = cc.compile(source, exit="weft", through="cpu@tasked", text=True)
         assert (b"fexp_u20" in ir.split(b'"cpu.owner_space"', 1)[-1]) == reduced
 
 
@@ -41,7 +46,7 @@ def test_native_ieee_exp_subnormal():
     import ctypes
     import json
     import numpy as np
-    from test_elementwise_lowering import pointwise_ir, target_options
+    from test_elementwise_lowering import target_options
 
     weft = pytest.importorskip("weft_core")
     x = np.array([-87.0, -88.0, -90.0, -100.0, -103.0, -104.0], dtype="f")
@@ -51,7 +56,7 @@ def test_native_ieee_exp_subnormal():
         Compiler(resolve_compiler_library()) as base,
         base.derive({"exits": {"weft": {"options": opts}}}) as cc,
     ):
-        task = json.loads(cc.compile(pointwise_ir("exp", 1, "f32", "f32"), exit="weft"))["task"]
+        task = json.loads(cc.compile(I.canonical_ir(pointwise_exp), exit="weft"))["task"]
     native = weft.compile_weftir(task)
     fn = ctypes.CDLL(str(native.library)).owner_task_instance
     fn.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_size_t] * 2
