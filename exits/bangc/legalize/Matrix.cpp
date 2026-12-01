@@ -2261,6 +2261,110 @@ struct MatrixLowerer {
     return success();
   }
 
+  void emitSparseMatrix(Value acc, Value r, Value c, Value nr, Value nc) {
+    auto bm = p.tile[0], bn = p.tile[1], bk = p.tile[2], k = p.shape[2];
+    auto left = p.dot.getOperand(0), right = p.dot.getOperand(1);
+    Type elem = carrierElemType(left);
+    Value lhs = nramBuf(elem, bm * bk), rhs = nramBuf(elem, bn * bk),
+          filter = wramBuf(elem, bn * bk);
+    Value special = localVar(b.getI32Type(), 1);
+    auto zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(elem));
+    auto add = [&](Value x, Value y) -> Value {
+      return b.create<arith::AddIOp>(loc, x, y);
+    };
+    auto mul = [&](Value x, int64_t n) -> Value {
+      return b.create<arith::MulIOp>(loc, x, cI64(n));
+    };
+    auto load = [&](Value view, Value i, Value j) {
+      return loadAt(globalPtr(view, {i, j}), cI64(0));
+    };
+    auto widen = [&](Value x) -> Value {
+      if (elem.isBF16())
+        return makeOp("bf16_scalar", x, {b.getF32Type()},
+                      {b.getNamedAttr("mode", b.getStringAttr("widen"))},
+                      "bf16-scalar-convert")
+            ->getResult(0);
+      return b.create<arith::ExtFOp>(loc, b.getF32Type(), x);
+    };
+    auto flag = [&](Value x) {
+      auto bits = b.create<arith::BitcastOp>(loc, b.getI32Type(), widen(x));
+      Value exp = b.create<arith::AndIOp>(loc, bits, cI32(0x7f800000));
+      Value bad = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, exp,
+                                          cI32(0x7f800000));
+      storeAt(special, cI64(0),
+              b.create<arith::OrIOp>(
+                  loc, loadAt(special, cI64(0)),
+                  b.create<arith::ExtUIOp>(loc, b.getI32Type(), bad)));
+    };
+    fillVec(acc, cI64(bm * bn), cF32(0));
+    forLoop(cI64(0), cI64(k), cI64(bk), [&](Value kk) {
+      Value nk = b.create<arith::MinSIOp>(
+          loc, cI64(bk), b.create<arith::SubIOp>(loc, cI64(k), kk));
+      Value groups = b.create<arith::DivSIOp>(loc, nk, cI64(4)),
+            baseGroup = b.create<arith::DivSIOp>(loc, kk, cI64(4));
+      storeAt(special, cI64(0), cI32(0));
+      fillVec(lhs, cI64(bm * bk), zero);
+      fillVec(rhs, cI64(bn * bk), zero);
+      sync("compute");
+      auto members = [&](auto visit) {
+        forLoop(cI64(0), nr, cI64(1), [&](Value i) {
+          auto row = add(r, i);
+          forLoop(cI64(0), groups, cI64(1), [&](Value j) {
+            auto g = add(baseGroup, j);
+            for (unsigned lane : {0u, 1u}) {
+              auto pos = load(p.dot.getOperand(2 + lane), row, g);
+              auto x = load(left, row, add(mul(g, 2), cI64(lane)));
+              visit(i, add(mul(j, 4), pos), x);
+            }
+          });
+        });
+      };
+      members([&](Value i, Value pos, Value x) {
+        storeAt(lhs, add(mul(i, bk), pos), x);
+        flag(x);
+      });
+      forLoop(cI64(0), nc, cI64(1), [&](Value j) {
+        forLoop(cI64(0), nk, cI64(1), [&](Value t) {
+          auto x = load(right, add(kk, t), add(c, j));
+          storeAt(rhs, add(mul(j, bk), t), x);
+          flag(x);
+        });
+      });
+      auto finite = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                            loadAt(special, cI64(0)), cI32(0));
+      ifThenElse(
+          finite, {},
+          [&] {
+            memcpy1D(filter, rhs, cI64(bk * bn), "NRAM2WRAM");
+            makeOp(
+                "wram_conv",
+                {acc, lhs, filter,
+                 b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, kk,
+                                         cI64(0))},
+                {},
+                {b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
+                 b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
+                 b.getNamedAttr("bk", b.getI64IntegerAttr(bk)),
+                 b.getNamedAttr(
+                     "mode", b.getStringAttr(elem.isBF16() ? "bf16" : "f16"))},
+                elem.isBF16() ? "wram-conv-bf16" : "wram-conv-f16");
+            sync("compute");
+          },
+          [&] {
+            members([&](Value i, Value pos, Value x) {
+              auto a = widen(x);
+              forLoop(cI64(0), nc, cI64(1), [&](Value j) {
+                auto addr = add(mul(i, bn), j);
+                Value prod = b.create<arith::MulFOp>(
+                    loc, a, widen(loadAt(rhs, add(mul(j, bk), pos))));
+                storeAt(acc, addr,
+                        b.create<arith::AddFOp>(loc, loadAt(acc, addr), prod));
+              });
+            });
+          });
+    });
+  }
+
   LogicalResult emitScaledMX8(Value acc, Value r, Value c, Value nr, Value nc) {
     auto mxAttr = p.dot.getAttrOfType<TypeAttr>("kir.storage");
     if (!mxAttr || !isa<intentdsl::kir::MX8Type>(mxAttr.getValue()))
@@ -5066,7 +5170,9 @@ struct MatrixLowerer {
         }
 
         Value strictFlag = cI1(false);
-        if (mode == "q4k-q8k") {
+        if (mode == "sparse-wram") {
+          emitSparseMatrix(acc, r, c, nr, nc);
+        } else if (mode == "q4k-q8k") {
           if (failed(emitQ4KRecords(acc, r, nr)))
             status = failure();
         } else if (mode == "scaled-f32") {

@@ -526,6 +526,8 @@ def test_sparse_unselected_nan(backend):
     package = native(sparse, backend, [a, first, second, b, out])
     if backend in ("triton", "cutile"):
         assert ("tl.dot(" if backend == "triton" else "ct.mma(") in package["source"]
+    elif backend == "bangc":
+        assert "__bang_conv(" in package["source"]
     ref = torch.full_like(out, 16.0)
     ref[1, 0] = float("nan")
     ref[1, 1] = float("inf")

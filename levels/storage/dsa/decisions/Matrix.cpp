@@ -202,6 +202,9 @@ int64_t bytes(const block::MatrixAccess &a, const TargetProfile &profile) {
 SmallVector<std::pair<Value, std::string>> feeds(block::MatrixAccess &a) {
   auto &dot = a.dot;
   auto n = dot.getName().stripDialect();
+  if(n=="sparse_matrix")
+    return {{dot.getOperand(0),"compressed-left"},{dot.getOperand(1),"dense-right"},
+            {dot.getOperand(2),"first-position"},{dot.getOperand(3),"second-position"}};
   if (n == "window_contract")
     return {{dot.getOperand(0), "window-left"},
             {dot.getOperand(1), "window-right"},

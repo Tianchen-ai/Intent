@@ -100,6 +100,8 @@ capabilities(const llvm::json::Object &opts) {
   profile.features.insert("row_atomic_add");
   auto caps = std::make_shared<intentdsl::RowCapacity>();
   auto matrices=std::make_shared<intentdsl::block::MatrixTarget>();
+  matrices->structured.sparsePanels=true;
+  matrices->sparseFilterChannels=64;
   matrices->tiles = {{8, 64, 64, "{}"},
                      {16, 64, 128, "{}"},
                      {32, 64, 128, "{}"},

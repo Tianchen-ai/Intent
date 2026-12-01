@@ -23,6 +23,7 @@ struct MatrixTarget {
   bool flatRecordBitPlanes = false;
   bool supportsSplitGroupedRhs = false;
   kir::MatrixFeatures structured;
+  int64_t sparseFilterChannels = 0;
   bool flatSplitDequant = false;
   double splitDequantWriteScale = 1.0;
   int64_t l2CacheBytes = 0;

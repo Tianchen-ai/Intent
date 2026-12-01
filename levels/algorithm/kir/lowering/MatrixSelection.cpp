@@ -1,4 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/IRMapping.h"
@@ -62,7 +63,7 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features) {
           !positions.count(op.getOperand(1)))
         return false;
       Type elem = getElementTypeOrSelf(op.getOperand(0));
-      if ((!elem.isBF16() && !elem.isF16()) ||
+      if (requiresSourceDot(&op, elem) || (!elem.isBF16() && !elem.isF16()) ||
           getElementTypeOrSelf(op.getOperand(2)) != elem ||
           !getElementTypeOrSelf(op.getResult(0)).isF32())
         return false;

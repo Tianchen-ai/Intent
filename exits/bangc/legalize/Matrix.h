@@ -52,6 +52,7 @@ inline mlir::LogicalResult bindMatrix(mlir::func::FuncOp fn, unsigned phase,
     auto type = cast<MemRefType>(a.getType()).getElementType();
     auto name = p.dot.getName().stripDialect();
     StringRef primitive = name == "q4k_dot"               ? "q4k-q8k"
+                          : name == "sparse_matrix"       ? "sparse-wram"
                           : name == "scaled_contract"     ? "scaled-f32"
                           : name == "quant_contract"      ? "quant-format"
                           : type.isF16() || type.isBF16() ? "wram-conv"

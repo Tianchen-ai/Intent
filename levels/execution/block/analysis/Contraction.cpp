@@ -208,6 +208,12 @@ const MatrixTile *findMatrixTile(Operation *domain, ArrayRef<int64_t> dims,
   }
   if (dims.size() != 3)
     return nullptr;
+  if (target->sparseFilterChannels && dims[1] != target->sparseFilterChannels &&
+      domain->walk([](Operation *op) {
+        return op->getName().stripDialect() == "sparse_matrix"
+                   ? WalkResult::interrupt() : WalkResult::advance();
+      }).wasInterrupted())
+    return nullptr;
   int64_t operandBytes = contractionOperandBytes(domain);
   auto facts = profile.services.get<CallFacts>();
   if (split) {
