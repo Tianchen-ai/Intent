@@ -691,6 +691,7 @@ void bind(Unit &u) {
             pm.addPass(std::make_unique<Legalize>(
                 stage, p, *p.services.get<intentdsl::CallFacts>(),
                 *p.services.get<intentdsl::dsa::LocalSupply>()));
+            if (stage == 2) legalizeDma(pm);
             return llvm::Error::success();
           },
           [stage](ModuleOp m, const TargetProfile &p) {

@@ -8,6 +8,50 @@ struct ArrayIndices {
   bool scaledMma;
   bool preferRectRowReads = false;
 };
+// This also validates profiles supplied directly through Compiler. A runtime
+// request for i32 is only a candidate until the bound byte pitches and the
+// last accessible byte of every array are proved representable.
+inline unsigned indexBits(mlir::func::FuncOp fn, const compilerinfra::TargetProfile &target) {
+  auto *indices = target.services.get<ArrayIndices>();
+  auto *facts = target.services.get<intentdsl::CallFacts>();
+  if (!indices || indices->bits != 32 || !facts)
+    return 64;
+  for (auto arg : fn.getArguments()) {
+    auto view = mlir::dyn_cast<mlir::MemRefType>(arg.getType());
+    if (!view) continue;
+    auto slot = arg.getArgNumber();
+    auto dims = fn.getArgAttrOfType<mlir::DenseI64ArrayAttr>(slot, "block.shape");
+    auto strides = fn.getArgAttrOfType<mlir::DenseI64ArrayAttr>(slot, "block.strides");
+    if (!dims) dims = fn.getArgAttrOfType<mlir::DenseI64ArrayAttr>(slot,"ct_src.shape");
+    if (!strides) strides = fn.getArgAttrOfType<mlir::DenseI64ArrayAttr>(slot,"ct_src.strides");
+    int64_t src = slot;
+    if (auto a=fn.getArgAttrOfType<mlir::IntegerAttr>(slot,"kir.source")) src=a.getInt();
+    const auto *obj = src>=0 && size_t(src)<facts->arguments.size() ? facts->arguments[src].getAsObject() : nullptr;
+    auto read=[&](mlir::DenseI64ArrayAttr attr,llvm::StringRef key,unsigned i)->std::optional<int64_t> {
+      if (attr && attr.size()==view.getRank()) return attr[i];
+      auto *values=obj ? obj->getArray(key) : nullptr;
+      if (!values || int64_t(values->size())!=view.getRank()) return {};
+      return (*values)[i].getAsInteger();
+    };
+    int64_t bytes=(view.getElementTypeBitWidth()+7)/8;
+    int64_t last=bytes-1;
+    int64_t outer=1;
+    for (int i=0;i<view.getRank();++i) {
+      auto n=read(dims,"shape",i), s=read(strides,"strides",i);
+      if (!n || !s || *n<0 || *s<0 || *s>INT32_MAX/bytes) return 64;
+      int64_t pitch=*s*bytes;
+      if (pitch && *n>0 && (*n-1)>(INT32_MAX-last)/pitch) return 64;
+      last+=std::max<int64_t>(0,*n-1)*pitch;
+      if (i+1==view.getRank()) {
+        if (*n>INT32_MAX-4095) return 64;
+      } else {
+        if (*n && outer>(INT32_MAX-1)/ *n) return 64;
+        outer*=*n;
+      }
+    }
+  }
+  return 32;
+}
 inline bool quadAlignedUniform(mlir::Operation *op, mlir::func::FuncOp fn,
                                const intentdsl::CallFacts *facts) {
   if (!op || op->getName().getStringRef() != "ct_src.uniform" || !facts)

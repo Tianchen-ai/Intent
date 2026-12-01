@@ -912,14 +912,14 @@ static void preserveProductRounding(func::FuncOp f) {
 
 struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Signature)
-  unsigned bits;
   TargetProfile profile;
-  Signature(unsigned bits, const TargetProfile &p) : bits(bits), profile(p) {}
+  explicit Signature(const TargetProfile &p) : profile(p) {}
   void runOnOperation() final {
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
     Builder b(&getContext());
     getContext().loadDialect<arith::ArithDialect,scf::SCFDialect>();
     auto *cap = profile.services.get<intentdsl::cutile::ArrayIndices>();
+    const auto bits=intentdsl::cutile::indexBits(fn,profile);
     if (intentdsl::kir::orderedOwners(fn)) {
       auto *om = profile.services.get<intentdsl::block::OwnerMachine>();
       intentdsl::block::expandOwnerProgram(fn, "exits/cutile",
@@ -1272,6 +1272,7 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
     }
     const auto *facts = profile.services.get<intentdsl::CallFacts>();
     auto finalizeFunc = [&](func::FuncOp f) {
+      auto bits=intentdsl::cutile::indexBits(f,profile);
       if (cap && cap->permitTma)
         f->setAttr("ct_src.tma", b.getUnitAttr());
       f.walk([&](Operation *op) {
@@ -1727,7 +1728,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
       if (failed(verifyArrayGeometry(f, profile)) ||
           failed(intentdsl::block::verifyTileProgram(
               f, profile, [&](Operation &op) {
-                return arrayCap->bits == 32 && canNarrowCutileAddress(op);
+                return intentdsl::cutile::indexBits(f,profile) == 32 && canNarrowCutileAddress(op);
               })))
         return failure();
     }
@@ -1737,7 +1738,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
     if(!callable || failed(verifyArrayGeometry(matrix,profile)))return failure();
     return intentdsl::block::verifyTileProgram(
         matrix, profile, [&](Operation &op) {
-          return arrayCap->bits == 32 && canNarrowCutileAddress(op);
+          return intentdsl::cutile::indexBits(matrix,profile) == 32 && canNarrowCutileAddress(op);
         });
   }
   if (intentdsl::kir::orderedOwners(matrix)) {
@@ -1794,7 +1795,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
                 ? "mx"
                 : "bf16")))
       return failure();
-    if(callable && matrix->getAttr("ct_src.index_bits")!=Builder(matrix.getContext()).getI32IntegerAttr(profile.services.get<intentdsl::cutile::ArrayIndices>()->bits))
+    if(callable && matrix->getAttr("ct_src.index_bits")!=Builder(matrix.getContext()).getI32IntegerAttr(intentdsl::cutile::indexBits(matrix,profile)))
       return matrix.emitError("matrix index width disagrees with the target");
     return success(!matrix.walk([&](Operation *op){
       if (op->getName().getStringRef() == "ct_src.scaled_contract")
@@ -1854,7 +1855,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
   if (callable &&
       (fn->getAttrOfType<StringAttr>("ct_src.entry") != "kernel" ||
        fn->getAttr("ct_src.index_bits") !=
-           Builder(module.getContext()).getI32IntegerAttr(indices->bits)))
+           Builder(module.getContext()).getI32IntegerAttr(intentdsl::cutile::indexBits(fn,profile))))
     return fn.emitError("missing cuTile callable ABI");
   for (auto row : fn->getAttrOfType<ArrayAttr>("block.configs")) {
     auto v = llvm::json::parse(
@@ -2085,7 +2086,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
          n == "stripe_tile_load" || n == "stripe_tile_store" || n == "pid")) {
       Builder ib(fn.getContext());
       StringAttr expectedIdxTy =
-          ib.getStringAttr(indices->bits == 64 ? "ct.int64" : "ct.int32");
+          ib.getStringAttr(intentdsl::cutile::indexBits(fn,profile) == 64 ? "ct.int64" : "ct.int32");
       ok = op->getAttr("index_type") == expectedIdxTy;
       if (ok && n == "pid") {
         BoolAttr expectedCols = ib.getBoolAttr(
@@ -2359,7 +2360,7 @@ void bind(Unit &unit) {
               if (!indices)
                 return llvm::createStringError(
                     "cuTile needs bound device options");
-              pm.addPass(std::make_unique<Signature>(indices->bits, p));
+              pm.addPass(std::make_unique<Signature>(p));
               intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::CuTile);
             } else {
               auto indices = p.services.get<intentdsl::cutile::ArrayIndices>();

@@ -11,7 +11,7 @@ LogicalResult verifyArrayGeometry(func::FuncOp fn,
                                   const compilerinfra::TargetProfile &target) {
   auto cap = target.services.get<intentdsl::cutile::ArrayIndices>();
   if (!cap || fn->getAttr("ct_src.index_bits") !=
-                  Builder(fn.getContext()).getI32IntegerAttr(cap->bits))
+                  Builder(fn.getContext()).getI32IntegerAttr(intentdsl::cutile::indexBits(fn,target)))
     return fn.emitError("array index ABI differs from target");
   llvm::json::Object views;
   if (auto attr = fn->getAttrOfType<StringAttr>("ct_src.native_views")) {

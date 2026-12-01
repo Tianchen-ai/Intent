@@ -52,11 +52,14 @@ class Target:
                 tensor_map = False
             seen_ptrs.add(ptr)
             shape, strides = view.shape, view.stride()
+            if not shape:
+                continue
             tensor_map &= view.data_ptr() % 16 == 0 and strides[-1] == 1 and all(
                 stride * view.element_size() % 16 == 0 for stride in strides[:-1])
             narrow &= (prod(shape[:-1])+1<=limit and shape[-1]+4095<=limit
-                       and all(0<=s<=limit for s in strides)
-                       and sum(max(0,n-1)*s for n,s in zip(shape,strides))<=limit)
+                       and all(0 <= s * view.element_size() <= limit for s in strides)
+                       and (1 + sum(max(0, n-1)*s for n, s in zip(shape, strides)))
+                       * view.element_size() - 1 <= limit)
         return device, 32 if narrow else 64, tensor_map
 
     def options(self, key):
