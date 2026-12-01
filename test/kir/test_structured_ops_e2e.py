@@ -534,6 +534,27 @@ def test_sparse_unselected_nan(backend):
     torch.testing.assert_close(out, ref, equal_nan=True)
 
 
+@pytest.mark.parametrize("backend", ["mojo", "weft"])
+def test_sparse_cpu_row_tail(backend):
+    import torch
+
+    device = device_for(backend)
+    rng = torch.Generator().manual_seed(304)
+    a = torch.randn(3, 16, generator=rng).to(device, torch.float16)
+    b = torch.randn(32, 37, generator=rng).to(device, torch.float16)
+    first = torch.randint(0, 4, (3, 8), generator=rng, device=device)
+    second = (first + 1) % 4
+    idx = torch.stack([first, second], -1) + 4 * torch.arange(8, device=device)[:, None]
+    expected = (a.float()[:, :, None] * b[idx.reshape(3, 16)].float()).sum(1)
+    out = torch.empty_like(expected)
+    p = native(sparse, backend, [a, first, second, b, out])
+    torch.testing.assert_close(out, expected)
+    if backend == "weft":
+        assert "!weft_kernel.value<f16,[37]" in p["task"]
+    else:
+        assert "SIMD[DType.float32,64]" in p["source"].replace(" ", "")
+
+
 @I.kernel
 def gcd_rows(a: I.In[I.i32, ("N",)], b: I.In[I.i32, ("N",)], out: I.Out[I.i32, ("N",)]):
     for i in I.parallel(a.dim(0)):

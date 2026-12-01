@@ -16,7 +16,11 @@ mlir::FailureOr<bool> formPanelProgram(mlir::func::FuncOp,
 mlir::LogicalResult verifyPanelProgram(mlir::func::FuncOp,
                                        llvm::StringRef dialect);
 void lowerPanelOwners(mlir::OpPassManager &, llvm::StringRef, const CallFacts *);
-struct MatrixFeatures {bool scaledE5M2=false;bool sparsePanels=false;};
+struct MatrixFeatures {
+  bool scaledE5M2 = false;
+  bool sparsePanels = false;
+  bool sparseRows = false;
+};
 bool selectMatrix(mlir::func::FuncOp, llvm::StringRef dialect, MatrixFeatures);
 bool selectIndexedRows(mlir::func::FuncOp, mlir::Operation *, llvm::StringRef dialect);
 void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width, MatrixFeatures = {});

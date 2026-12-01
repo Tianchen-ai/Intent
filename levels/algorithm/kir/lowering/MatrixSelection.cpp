@@ -58,7 +58,8 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features) {
       continue;
     }
     if (n == "kir.sparse_contract") {
-      if (!features.sparsePanels || dot || !views.contains(op.getOperand(0)) ||
+      if (!(features.sparsePanels || features.sparseRows) || dot ||
+          !views.contains(op.getOperand(0)) ||
           !views.contains(op.getOperand(2)) ||
           !positions.count(op.getOperand(1)))
         return false;
@@ -139,6 +140,9 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features) {
   if (!dot || !store || !llvm::all_of(fn.getArgumentTypes(), [](Type t) {
         return isa<MemRefType>(t);
       }))
+    return false;
+  if (features.sparseRows && dot->getName().stripDialect() == "sparse_contract" &&
+      store->getOperand(1) != dot->getResult(0))
     return false;
   fn.getContext()->loadDialect<arith::ArithDialect>();
   SmallVector<Operation *> old;

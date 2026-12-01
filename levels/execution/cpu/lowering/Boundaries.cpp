@@ -174,6 +174,7 @@ llvm::Error realizeLocalValues(Operation *op, Attribute value,
 } // namespace intentdsl::cpu
 namespace CI_UNIT_NAMESPACE {
 void rowTasks(Unit &);
+void lowerSparseRows(OpPassManager &, const intentdsl::CallFacts *);
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)
   bool tasks;
@@ -346,7 +347,12 @@ void bind(Unit &u) {
           [phase](OpPassManager &pm, const TargetProfile &p) {
             if (phase=="panels") {
               auto *machine=p.services.get<intentdsl::cpu::RowMachine>();
-              intentdsl::kir::buildPanels(pm,"cpu",machine?machine->vectorBits/32:0);
+              auto *facts = p.services.get<intentdsl::CallFacts>();
+              intentdsl::kir::MatrixFeatures matrix;
+              matrix.sparseRows = machine && machine->vectorBits && facts;
+              intentdsl::kir::buildPanels(pm,"cpu",machine?machine->vectorBits/32:0,matrix);
+              if (matrix.sparseRows)
+                lowerSparseRows(pm, facts);
             } else if (phase!="buffers") {
               if (phase=="formed") intentdsl::kir::lowerPanelOwners(pm,"cpu",p.services.get<intentdsl::CallFacts>());
               pm.addPass(std::make_unique<Construct>(phase=="tasked"));
