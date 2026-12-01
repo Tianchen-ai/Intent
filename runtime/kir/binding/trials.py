@@ -66,6 +66,26 @@ class TrialBindings:
             restore()
 
 
+_FLUSH_BUFFERS = {}
+
+
+def flush_l2(stream):
+    """Evict L2 before a timed sample so a trial reads its inputs from device memory, as the measured call does.
+
+    The buffer lives on the timed stream's device, and a device's own current stream is the one
+    the callers time on, so the fill is ordered ahead of the sample it precedes.
+    """
+    import torch
+
+    device = stream.device
+    buffer = _FLUSH_BUFFERS.get(device)
+    if buffer is None:
+        l2 = torch.cuda.get_device_properties(device).L2_cache_size
+        buffer = torch.empty(max(256 << 20, 2 * l2), dtype=torch.int8, device=device)
+        _FLUSH_BUFFERS[device] = buffer
+    buffer.zero_()
+
+
 def cuda_trials(trials, stream, submit):
     """Time each stateful invocation after restoring its complete allocation groups."""
     import torch
@@ -73,6 +93,7 @@ def cuda_trials(trials, stream, submit):
     times = []
     for _ in range(7):
         trials.reset()
+        flush_l2(stream)
         before = torch.cuda.Event(enable_timing=True)
         after = torch.cuda.Event(enable_timing=True)
         before.record(stream)
@@ -93,6 +114,7 @@ def cuda_event_trials(stream, submit, warmup=3, samples=9):
     starts = [torch.cuda.Event(enable_timing=True) for _ in range(samples)]
     ends = [torch.cuda.Event(enable_timing=True) for _ in range(samples)]
     for start, end in zip(starts, ends):
+        flush_l2(stream)
         start.record(stream)
         submit()
         end.record(stream)
