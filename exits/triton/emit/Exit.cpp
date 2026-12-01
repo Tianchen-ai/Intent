@@ -360,7 +360,8 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
         }
         if (name == "triton_src.tile_dot") {
           bool f32 = getElementTypeOrSelf(op->getOperand(0).getType()).isF32();
-          bool tf32 = f32 && f->getAttrOfType<StringAttr>("kir.matmul_precision") == "high";
+          auto precision=f->getAttrOfType<StringAttr>("kir.matmul_precision");
+          bool tf32 = f32 && precision && precision.getValue()=="high";
           if (f32 && profile.semanticDefaults.count("exits/triton::fp32-dot")) {
             auto sem = f->getAttrOfType<DictionaryAttr>("ci.semantics");
             auto mp = sem ? sem.getAs<DictionaryAttr>("kir.matmul_precision") : DictionaryAttr{};

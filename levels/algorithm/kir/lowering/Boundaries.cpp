@@ -434,10 +434,9 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
                                                ? "online-eligible"
                                                : policy.normalization));
         }
-        if (!fn->hasAttr("kir.matmul_precision") &&
-            !policy.matmulPrecision.empty())
+        if (!fn->hasAttr("kir.matmul_precision"))
           fn->setAttr("kir.matmul_precision",
-                      StringAttr::get(ctx, policy.matmulPrecision));
+                      StringAttr::get(ctx, policy.matmulPrecision.empty() ? "highest" : policy.matmulPrecision));
         bool preserve =
             fn->hasAttr("denormal-fp-math") && !allowsSubnormalFlush(fn);
         for (StringRef attr : {"kir.f16_dot", "kir.bf16_dot", "kir.fp8_dot"})

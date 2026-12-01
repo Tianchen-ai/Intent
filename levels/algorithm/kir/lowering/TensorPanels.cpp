@@ -671,7 +671,7 @@ struct BuildPanels : PassWrapper<BuildPanels, OperationPass<ModuleOp>> {
   void runOnOperation() final {
     getContext().getOrLoadDialect(dialect);
     for (auto fn:getOperation().getOps<func::FuncOp>()) {
-      if (fn->hasAttr("kir.structured") && failed(formPanelProgram(fn,dialect,width)))
+      if (fn->hasAttr("kir.structured") && !selectMatrix(fn,dialect) && failed(formPanelProgram(fn,dialect,width)))
         return signalPassFailure();
     }
   }

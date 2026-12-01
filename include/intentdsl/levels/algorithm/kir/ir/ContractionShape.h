@@ -119,6 +119,11 @@ contractionShape(mlir::Operation &op, mlir::Value out, const CallFacts &f) {
         scaled ? -1 : op.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
     int64_t k = axis(a, ak), m = 0, n = 0;
     if (scaled) {
+      RightScale rs(op);
+      if(axis(a,2)!=MX8Block::group || axis(b,1)!=MX8Block::group || axis(b,0)!=k ||
+         axis(op.getOperand(1),0)!=axis(a,0) || axis(op.getOperand(1),1)!=k ||
+         axis(rs.view,rs.column)!=axis(b,2) || axis(rs.view,rs.group)!=k)
+        return llvm::createStringError("MX8 payload and bound scales have incompatible dimensions");
       if (__builtin_mul_overflow(k, int64_t(MX8Block::group), &k))
         return llvm::createStringError("MX contraction extent exceeds i64");
       m = axis(a, 0);

@@ -207,7 +207,7 @@ LogicalResult verifyMatrixBody(func::FuncOp fn, Operation &domain,
       type = elem(a);
     } else if (name == "scaled_contract") {
       auto B = shapes.lookup(op.getOperand(2));
-      if (A.size() != 3 || B.size() != 3 || A[2].getAsInteger() != MX8Block::group ||
+      if (A.size() != 3 || B.size() != 3 || A[2].getAsInteger().value_or(MX8Block::group) != MX8Block::group ||
           B[1] != A[2] || A[1] != B[0] || dtype(a) != "f8e4m3fn" ||
           dtype(op.getOperand(2)) != "f8e4m3fn" ||
           dtype(op.getOperand(1)) != "u8" ||
@@ -270,8 +270,8 @@ LogicalResult verifyMatrixBody(func::FuncOp fn, Operation &domain,
         auto B = shapes.lookup(b);
         if (!isa<BlockArgument>(sa) || !isa<BlockArgument>(b) ||
             A.size() != 3 || B.size() != 3 ||
-            A[2].getAsInteger() != spec->recordBytes ||
-            B[1].getAsInteger() != spec->recordBytes || A[1] != B[0] ||
+            A[2].getAsInteger().value_or(spec->recordBytes) != spec->recordBytes ||
+            B[1].getAsInteger().value_or(spec->recordBytes) != spec->recordBytes || A[1] != B[0] ||
             dtype(a) != "u8" || dtype(b) != "u8" || dtype(sa) != "u8" ||
             shapes.lookup(sa) != Shape{A[0], A[1]} ||
             shapes.lookup(sb) != Shape{B[2], A[1]} ||
