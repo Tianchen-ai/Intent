@@ -91,6 +91,19 @@ def test_exact_callable(exit_name, op):
 
 
 @pytest.mark.parametrize("op", OPERATIONS)
+def test_bangc_exact_native(op):
+    import os
+    from pathlib import Path
+    if not (Path(os.environ.get("NEUWARE_HOME","/usr/local/neuware"))/"bin/cncc").exists():
+        pytest.skip("requires CNCC and MLU")
+    from bangc_device import run
+    a,b,expected=cases(op)
+    out=np.full_like(expected,-99)
+    run(compiled("bangc",op,len(a)),[a,b,out])
+    np.testing.assert_array_equal(out,expected)
+
+
+@pytest.mark.parametrize("op", OPERATIONS)
 def test_weft_exact_native(op):
     weft = pytest.importorskip("weft_core")
     a, b, expected = cases(op)
