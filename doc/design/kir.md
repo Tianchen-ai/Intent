@@ -1,10 +1,10 @@
 # 作者语言与 KIR
 
-**V2-1b 设计合同。** 下列代码是作者表面的规范样例，可供评审和后续实现对照。V2-2 优先实现稳定 softmax 和 weighted RMSNorm 所需的子集。文中的 `import intentdsl as I` 是建议的公共导入名。`I.jit(definition, backend=...)` 创建本机可复用调用对象。
+统一前端通过 `I.canonical_ir(kernel, **constexpr)` 生成结构化 MLIR。把返回的字节交给 `Compiler.compile(..., exit="triton", through="kir@canonical", text=True)` 即可查看经过原生 verifier 的 KIR。下文五个作者程序由 `test/kir/test_canonical.py` 从本文直接读取。
 
 ## 窄精度点积的目标语义
 
-0.6 用 `bf16-dot-denormal`、`f16-dot-denormal` 和 `fp8-dot-denormal` 分别登记出口的参考默认、适用范围和出处。解析后的 `ci.semantics` 记录来源；inspect 可查当前设备的绑定，readiness 可查各出口的登记。函数默认的 `denormal-fp-math=ieee` 仍用于普通 FP32 运算。显式 IEEE 环境、逐 contraction 的 `allow_subnormal_ftz=False`、显式 FP32 乘积要求分别进入点积的合法性检查。
+窄精度输入和累加器分别定型。例如 BF16 × BF16 → FP32 允许目标使用具备相应能力的矩阵指令。显式严格模式要求保留源精度的乘积和舍入边界。下表说明已有目标实现的指令行为。
 
 | 目标 | 点积合同及其适用范围 |
 |---|---|
@@ -26,7 +26,7 @@
 | `contract`（显式 A/B 轴对、批维、acc dtype；提供 matmul 简写） | contract 保留自由轴、对约轴、batch 对齐、累加类型、可选初值 | 用户表达收缩和 epilogue 的先后；向量核、矩阵核、packing 及物理布局不进入 KIR。无对约成员返回初值。沿用 |
 | `region_fold`、`region_scan` | 源轴、summary/identity、summarize/combine 纯 region；scan 另含 initial、apply 和 emit | 作者选择可分段算法：summarize(A++B)=combine(summarize(A),summarize(B))，identity 双侧中立；scan 的相邻段等价于传递 incoming state 的连续 emit。允许保序分段，不能排列段或观察物理段号。沿用 |
 | 标量、tensor、tuple/record，局部状态、计数器随机数 | 逐字段类型，reshape/broadcast 等成员变换；词法生命周期 buffer；由 seed 和逻辑坐标产生 RNG | tuple 可作 helper 结果、Welford 或 recurrence 的 carry，字段可不同形状。buffer 需在 active 读前已初始化；跨 kernel 状态属 program。随机序列不依赖物理线程。沿用 |
-| 量化、格式转换、scaled/sparse contraction | 闭合格式、carrier、每组 scale/元数据关系、解码/舍入点、acc 类型；原始整数位运算也可表达格式 | 保留 Q4_K/Q8_K record 组关系与独立舍入点，E4M3FN 与 E8M0 scale 不折为普通整型，INT8 累加到 i32。解码分块与供数复用留给子节点。沿用 |
+| 量化与格式转换 | 位移、掩码、reshape、cast、reduce 和张量收缩 | 软件分组格式由作者 helper 定义解包次序与舍入；硬件块缩放和结构化稀疏收缩保留类型化的格式与轴关系 |
 | `workspace/output`、显式 fill、有序 kernel calls、主机输出 tuple | 根 view ABI 与主机 program 的 typed 调用签名相接，完整调用序列保留符号、形状表达式、初始化与依赖 | workspace 每次绑定有所有者，完成前不可释放；异步出口在同一 stream/queue 上维持作者顺序。Bench 消费真实 prepared sequence。新表面替代逐程序访问私有子对象 |
 
 类型包括 bool、带符号的 64 位逻辑 index、有/无符号 8/16/32/64 位整数、f16/bf16/f32/f64、具有确定编码的 FP8。张量有逻辑 rank 与 extent identity；物理 lane 宽度与字节填充不是元素类型。标量 literal 由期望类型定型。沿用 V1：普通 binary 两个已定型操作数的 dtype 不同时须显式 cast，比较返回 bool；结构化运算使用指定的 acc dtype 或操作规定的固定提升。支持 view offset 与非连续读，负 stride 仅在完整地址范围可绑定时使用。无法支持的 specialization 应由相应出口诊断。
@@ -162,19 +162,17 @@ GroupNorm 反向的第一个调用按 batch 和 group 归约空间成员，第�
 | slice、index_map、read/write、gather/scatter、atomic | 访问构造 → 有效域、alias/effect 分析 | 成员投影与谓词分别表达；只对 active 成员要求地址合法，写入的唯一性／冲突语义明确 |
 | 标量算术、cast/bitcast、广播、reshape、compare、select | 统一类型推导 → canonicalizer | 转换、求值精度、值与 mask 的形状关系显式；select 的值选择不能代替 masked load 的访问抑制 |
 | reduce、scan、reduce_by_key、contract、region_fold/scan | 结构化 builder → execution lowering | 包含轴、identity、combine、dtype 和空域定义；ordered 与可重结合 op 的许可不同 |
-| quantize、quantized_dot、scaled/sparse contract、RNG | 格式或算法 intrinsic → typed pattern | 格式和元数据关系可验证；RNG 由显式 seed/counter 定址；保留独立舍入和状态顺序 |
+| scaled/sparse contract、RNG | 类型化的张量收缩和计数器随机数 | 校验分组轴、载体和元数据；随机数由 seed/counter 定址 |
 
 **imported → canonical。** 入口校验签名和基本类型、有限的纯 helper 调用关系、SSA/region 合法性、源位置。规范化将整轴切片/索引简写变为同一成员 relation，将 Python 循环变量变为 region arguments，补齐隐式合法广播与 promotion，规范化可证明等价的控制和无副作用表达式。canonical verifier 要求无待解释的 Python 语法或设备属性，所有动态等式均有来源或显式 guard。它给出可证明的 alias/effect 信息，未知须保守建模。两种作者写法若仍有不同的舍入边界、alias 或 effects，保留差异。
 
-**数值合同。** KIR 分别表达归约的求值顺序、融合许可、指令精度和次正规数处理。作者层采用 PyTorch 与 Inductor 的默认值，目标指令和库调用对照该出口实际使用的编译器与 SDK。配置链接时登记参考值、有效值及选择理由。`kir@canonical` 的 `ci.semantics` 记录函数的绑定，操作自身可以覆盖函数默认值。
+### 浮点默认语义
 
-- `I.fold`、`I.sum` 和 `I.reduce(..., max_num)` 允许并行合并。GPU 可在同一执行单元负责完整归约、分数和掩码可安全重用且多面板代价合适时，联合计算行最大值与指数和。保留 `numerics="relaxed_normalization"` 的作者写法。显式 `numerics="source"` 可要求按原归约链计算。`I.ordered` 的循环携带依赖保持原顺序。
-- `contract` 控制舍入边界。`I.jit(..., fpmath_mode="strict")` 或作者的 `@I.kernel(fast_math=False)` 使普通乘加分别舍入。GPU 留白时允许收缩，CPU 在同一源表达式的乘加对上允许收缩。矩阵收缩另有输入与累加类型合同。FP32 dot 默认对照 PyTorch 的 highest。Triton 的 `float32_matmul_precision="high"` 可让 FP32 输入使用 TF32。
-- `arcp` 许可倒数改写，`afn` 许可近似数学函数。`I.fdiv(..., approximate=True)` 在该运算上给出倒数许可。GPU 和 BANG C 还检查目标指令的类型与数值前提。严格除法走 RN；BANG C 的严格 FP32 除法、开方有 0-ULP 合同。
-- `denormal-fp-math` 采用 LLVM 的输出、输入顺序。单值同时用于两端。`dynamic` 保留运行时模式，`preserve-sign` 与 `positive-zero` 区分零符号。`nsz` 单独描述忽略零符号。函数可声明通用默认值，`flush_to_zero` 和 `allow_subnormal_ftz` 作用于对应运算。
-- `compilerinfra-dev inspect` 的 `exits.<出口>.semantic_references` 给出参考出处、有效值、覆盖来源和下游选项。`inspect-readiness` 同时列出参考缺失、未映射项、偏离及仍手写的路径。目标实现的合同校验读取实际指令及其数值属性。
-- BANG C 查除法操作的 `arcp` 和输入、输出次正规数许可来决定是否可选倒数乘法。只有 `arcp` 时，向量倒数乘法检查输入、倒数和结果的指数，特殊值与次正规数交给 SDK RN。输入和输出都允许冲零时可直接采用向量近似。严格标量商使用 SDK RN。严格向量商用倒数和 Newton 修正产生候选，由精确余数认证双侧舍入边界，未通过的 lane 调 SDK 标量 RN，随后收窄到 FP16 时，保留次正规数或零符号的路径调用 SDK RN 转换。默认许可见 KIR 的 `division` 登记，实际调用可在 `bangc@callable` 检查。[数值参考](https://github.com/Tianchen-ai/Intent/blob/main/levels/algorithm/kir/lowering/Numerics.cpp) · [目标合同](https://github.com/Tianchen-ai/Intent/blob/main/exits/bangc/ir/Implementations.cpp)
-- **作者意图对齐原则**：作者程序只应在算法确实依赖固定顺序时使用 `I.ordered` / `I.ordered_sum`（如 `csr_spmv`、`cholesky`、`triangular_solve`、状态递推 `gated_delta`/`causal_linear_attention`/`selective_state_scan`/`retention_recurrence`、稳定基数重排 `radix_pass` 及保序 top-k 选择 `topk_rows`）；无顺序依赖的分段、窗口或散射求和（如 `jagged_mean` 的 `I.segment_sum`、`causal_convolution` 与 split-K `merge_splits`/`merge_grouped` 的 `I.fold`，以及第 7 组 `sliding_window_attention`、`alibi_attention`、`cross_entropy`、`attention_unscaled_max`、`embedding_bag` 与含重复索引散射累加 `index_add` 的 `I.fold` 归约——对应 `torch.index_add_` 默认非确定性 `atomicAdd` 口径）一律使用可重结合原语，CPU 维持无锁多核尾轴 SIMD 累加，MLU 与 GPU 自动获得并行散射累加或分段合并收益。核查全部 30 个 V1 同名作者程序与第 7 组程序后：V1 作者显式声明 `approximate=True` 的操作（`swiglu`、前反向 `attention`、`paged_decode`/`paged_partials`/`merge_log2_splits`、`grouped_flash_decode`、`paged_mla_decode_partials`）均直接用 `I.fdiv(..., approximate=True)` 与 `I.exp2(..., approximate=True)` 表达为 op 级 `afn,arcp` / `afn` 标志（次正规数冲零仅由函数级 `"denormal-fp-math"` 控制，不与 `nsz` 混用）；V1 未声明近似的算子（如 `softmax`、`adamw`、`layer_norm`、`rms_norm`）保持默认严格语义（`none`，对应 IEEE RN `div_rn`/`sqrt_rn`）。
+普通 `@I.kernel` 允许结合归约并行合并、浮点乘加融合和使用目标支持的窄精度点积。累加 dtype、掩码、活跃成员、可见写入和有序循环的依赖仍由作者程序确定。显式 `@I.kernel(fast_math=False)` 或严格编译模式会标记严格求值边界，保留普通乘法与加法之间的舍入以及原来的归一化链。
+
+注意力有两种写法。作者可写纯 SSA 链，先算 `scores = matmul(q, k, transpose_rhs=True) * scale`，再沿键轴求最大值、指数和、概率，最后执行 `matmul(probs, v)`。默认语义允许后端在满足掩码、空域、特殊值和数据依赖条件时分块并在线重缩放。作者也可写 `region_fold`，显式给出分段摘要、双侧单位元和合并公式。需要逐段输出及终态时用 `region_scan`。这两种程序均可在 canonical 边界检查；实际采用何种分块由下游实现决定。
+
+浮点运算可单独指定布尔字面量。除法的 `approximate=True` 发出 LLVM/MLIR 的 `arcp` 许可，指数、对数和开方等函数发出 `afn`。`flush_to_zero=True` 允许该运算将次正规数按原符号冲零，`False` 明确要求 IEEE 处理。两个选项独立，均作用于具体的 `kir.map`。
 
 ## 访问、成员与 effects 的验证合同
 
@@ -232,20 +230,9 @@ order 是操作属性，拒绝表外组合；一个逻辑原子地址上存在�
 
 ## 量化记录与块缩放
 
-以下是闭合格式的语义。verifier 校验 carrier dtype、rank、轴关系和记录长度；字节内容约束属于格式数据前提。解码、无损整数统计及浮点舍入点均须在降低后保留。
+软件量化格式由作者的 `@I.fn` 定义。例如每字节两个四位权重可用 `packed & 15` 和 `packed >> 4` 取出；分别转换到 i8、减去零点，按组内顺序拼接、reshape，再执行整数点积并施加分组 scale。组宽、零点和舍入顺序由该程序决定。
 
-| 格式／逻辑长度 | 字段位置（相对记录首字节，半开区间，多字节小端） |
-|---|---|
-| Q4_K／256 | 144 字节。`[0,2)`、`[2,4)` 是 f16 的 d、dmin；`[4,16)` 打包 8 对六位无符号 scale 和 minimum；`[16,144)` 打包 256 个无符号四位权重 |
-| Q8_K／256 | 292 字节。`[0,4)` 是 f32 的 ds；`[4,260)` 是 256 个补码 i8；`[260,292)` 是 16 个补码 i16，每个等于前述量值连续 16 项的精确和 |
-
-**Q4_K 位序。** 对 t=0…3，取三个无符号字节 L=record[4+t]、H=record[8+t]、P=record[12+t]。第 t 组的 sc、m 分别取 L、H 的低六位；第 t+4 组的 sc 以 L 的高两位为高位、P 的低四位为低位，m 以 H 的高两位为高位、P 的高四位为低位。权重 i 使用字节 `16+32*(i//64)+(i%32)`，i%64<32 取低半字节，其余取高半字节。
-
-**Q8_K 编码。** 输入 f32[G,256]，输出 u8[G,292]。每条记录选绝对值最大的带符号量 e，绝对值并列时取成员顺序中的首项（GGML）。全零时 ds=+0，所有量值和分组和为 0。其余记录以 RN-even 的独立 f32 舍入 R32 计算 `v=R32(−127/e)`、`ds=R32(1/v)`；第 i 个字节是 `R32(x[i]*v)` 取最近偶整数后饱和到 [−128,127] 的补码。随后对落盘的 i8 值精确求各组 i16 和。编码要求输入、v、ds 和乘法结果均为有限值。
-
-**Q4_K × Q8_K。** 两个 u8 carrier 的形状分别为 [G,144] 与 [G,292]，G 必须相同。第 j 个 32 元素组先求四位权重与有符号量值的精确整数点积。令 S 为这八个点积乘各自 sc 后的和，T 为每组两项 i16 分组和之和乘各自 m 后的和；二者用 i32 精确表示。分别做 `p=R32(f32(d)*R32(S))` 和 `n=R32(f32(dmin)*R32(T))`，该记录贡献 `R32(ds*R32(p−n))`。记录间 f32 求和可保序重括号化；记录内不得跨上述舍入点融合或隐式 FTZ。G=0 的点积为 rank-0 f32 +0。格式不补不完整的 256 元素记录。
-
-**FP8 块缩放。** 对 group_size=32 的 E4M3FN 形式，左、右 carrier 的逻辑形状分别为 [M,G,32]、[G,32,N]。同一个 k 的组为 g=k//32，组内 t=k%32；左值 A[m,g,t] 先乘左 scale[m,g]，右值 B[g,t,n] 先乘右 scale[n,g]，再按这两个对约轴配对乘加至 f32。两侧 scale 是 u8 的 E8M0 编码，0…254 解码为 2^(code−127)，255 为 NaN。作者若提供 [G,N] 排列的右 scale，须显式转为 [N,G]。verifier 检查 scale 分别绑定左自由轴 M、右自由轴 N 及同一组轴 G；尺寸碰巧相等不能授权交换轴。
+`scaled_contract` 接受形状为 [M,G,Cₗ] 和 [G,Cᵣ,N] 的载体。左右格式分别可选 E2M1、E4M3 或 E5M2；E2M1 每字节打包两个元素，两个 8 位格式各占一字节。左右 E8M0 scale 分别绑定 [M,G] 和 [N,G]。验证器检查分组宽度、载体类型、分组轴和累加类型。`sparse_contract` 的 2:4 格式使用两个组内逻辑位置描述压缩左操作数，输出保留左右自由轴。
 
 ## program 的静态调用合同
 
