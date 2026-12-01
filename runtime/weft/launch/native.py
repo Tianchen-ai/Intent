@@ -111,7 +111,7 @@ class Artifact:
 
                 toolchain = Toolchain.resolve({}, self.info).to_dict()
                 identity = [
-                    "typed-host-with-runtime-v2",
+                    "typed-host-with-runtime-v3",
                     asdict(self.info),
                     weft_core.__version__,
                     weft_compiler_identity(),
@@ -127,6 +127,7 @@ class Artifact:
                         milliseconds=(perf_counter() - start) * 1000,
                         cache_hit=hit,
                         rows=self.data["rows"],
+                        build_dir=str(path),
                     )
                 ]
                 os.environ.setdefault("KMP_BLOCKTIME", "25")
@@ -187,8 +188,14 @@ class Artifact:
                 raise ValueError(
                     f"task slot {i} disagrees with compiled declaration: {arg}"
                 )
-        if abi.get("used_extensions"):
+        used = set(abi.get("used_extensions") or ())
+        extension = getattr(self.info, "matrix_extension", "none")
+        allowed = {extension} if self.info.arch == "riscv64" and extension != "none" else set()
+        if used - allowed:
             raise ValueError("row task requires an unhandled worker permission")
+        intrinsic_c = getattr(native, "asm", {}).get("c")
+        if intrinsic_c:
+            (path / "intrinsic.c").write_text(intrinsic_c)
         native.export(path / "task")
         name = "task_" + native.hash + ".so"
         (path / "task/kernel.so").rename(path / "task" / name)

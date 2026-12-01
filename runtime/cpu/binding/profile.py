@@ -42,7 +42,7 @@ def calibration(scope,workers,bits):
             return "x86"
         if workers==1 and len(set(scope))==1:
             return "x86-1c"
-    if workers==1 and len(devices)==1:
+    if 1 <= workers <= len(set(scope)) and len(devices)==1:
         return {
             "0x5b7/0x80000000090c0d00":"sg2044",
             "0x710/0x8000000058000002":"rvv-v100",

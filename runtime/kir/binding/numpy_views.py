@@ -42,7 +42,12 @@ def allocate(shape, dtype, device):
     import numpy as np
 
     if dtype in ("bf16", "f8e4m3fn", "f8e5m2"):
-        import ml_dtypes
+        try:
+            import ml_dtypes
+        except ModuleNotFoundError as exc:
+            if exc.name != "ml_dtypes":
+                raise
+            raise RuntimeError(f"Allocating NumPy {dtype} requires ml-dtypes; install it with python -m pip install ml-dtypes.") from exc
 
         np_dt = {
             "bf16": ml_dtypes.bfloat16,
