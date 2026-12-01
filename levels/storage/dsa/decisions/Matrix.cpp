@@ -38,7 +38,7 @@ std::optional<PanelPlan> PanelPlan::read(Attribute value, block::MatrixAccess &a
 std::optional<LibraryMatrixPlan> matchLibraryMatrix(block::MatrixAccess &a,
                                                     const TargetProfile &p) {
   auto ms = p.services.get<MatrixStorage>();
-  if (!ms || ms->libraryEstimator.empty())
+  if (p.reuse != Reuse::Library || !ms || ms->libraryEstimator.empty())
     return std::nullopt;
   if (a.dot.getName().stripDialect() != "contract" ||
       a.dot.getNumOperands() != 2 || a.routed() ||

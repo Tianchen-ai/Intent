@@ -43,6 +43,23 @@ def compile_package(kernel, shapes, backend, *, dimensions=None, through=None, *
         return json.loads(cc.compile(root, exit=backend))
 
 
+@pytest.mark.parametrize("reuse, cnnl", [("native", False), ("vendor", False), ("library", True)])
+def test_bangc_enumerates_cnnl_only_for_library(reuse, cnnl):
+    opts = target_options("bangc")
+    opts["arguments"] = [dict(shape=[256, 256], strides=[256, 1], alias_group=i) for i in range(3)]
+    with (
+        Compiler(resolve_compiler_library()) as base,
+        base.derive({"exits": {"bangc": {"reuse": reuse, "options": opts}}}) as cc,
+    ):
+        _, receipt = cc.compile_measured(I.canonical_ir(examples.gemm), exit="bangc")
+    candidates = [
+        event["details"].get("candidate")
+        for event in receipt["events"]
+        if event["action"] == "candidate"
+    ]
+    assert ("library-cnnl" in candidates) == cnnl
+
+
 @pytest.mark.parametrize("backend", EXITS)
 @pytest.mark.parametrize("name", SHAPES)
 def test_matrix_pipeline(backend, name):

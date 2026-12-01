@@ -772,7 +772,7 @@ std::optional<DictionaryAttr> planLibrary(func::FuncOp fn,
                                           const compilerinfra::TargetProfile &p) {
   auto *caps = p.services.get<LocalSupply>();
   auto *facts = p.services.get<CallFacts>();
-  if (!caps || !facts || caps->libraryEstimator.empty() ||
+  if (p.reuse != compilerinfra::Reuse::Library || !caps || !facts || caps->libraryEstimator.empty() ||
       fn->hasAttr("kir.owner_axis"))
     return std::nullopt;
   auto configs = fn->getAttrOfType<ArrayAttr>("block.configs");
