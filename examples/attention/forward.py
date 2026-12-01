@@ -31,6 +31,27 @@ def _causal_head(q, k, v, scale):
     return _base2_attention(scores, rows[:, None] >= cols[None, :], v)
 
 
+@I.fn
+def _key_peak(scores):
+    return I.reduce(scores, axis=3, combine=I.max_num, init=I.neg_inf(I.f32))
+
+
+@I.fn
+def _batched_causal(q, k, v, y, scale):
+    scores = I.matmul(q, k, transpose_rhs=True, acc=I.f32) * (scale * I.LOG2E)
+    keep = I.indices(scores, axis=2) >= I.indices(scores, axis=3)
+    masked = I.select(keep, scores, I.neg_inf(I.f32))
+    initial = I.full((q.dim(0), q.dim(1), q.dim(2)), I.neg_inf(I.f32), dtype=I.f32)
+    peak = I.region_fold(masked, axis=3, summarize=_key_peak, combine=I.max_num, identity=initial)
+    weights = I.select(keep, I.exp2(scores - peak[:, :, :, None], approximate=True,
+                                    flush_to_zero=True), 0.0)
+    mass = I.sum(weights, axis=3)
+    numerator = I.matmul(I.cast(weights, v.dtype), v, acc=I.f32)
+    inv = I.select(mass == 0, I.f32(0), I.fdiv(I.f32(1), mass, approximate=True, flush_to_zero=True))
+    y[:, :, :, :] = I.cast(numerator * inv[:, :, :, None], y.dtype)
+    return (peak + I.log2(mass)) / I.LOG2E
+
+
 @I.kernel
 def attention(
     q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
@@ -39,12 +60,15 @@ def attention(
     y: I.Out[I.bf16, ("B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
-    I.require((k.dim(1) > 0) and (q.dim(1) % k.dim(1) == 0))
-    for b in I.parallel(q.dim(0)):
-        for h in I.parallel(q.dim(1)):
-            kv = h // (q.dim(1) // k.dim(1))
-            result, log2_mass = _causal_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale)
-            y[b, h, :, :] = I.cast(result, y.dtype)
+    if q.dim(1) == k.dim(1):
+        _batched_causal(q[:, :, :, :], k[:, :, :, :], v[:, :, :, :], y, scale)
+    else:
+        I.require((k.dim(1) > 0) and (q.dim(1) % k.dim(1) == 0))
+        for b in I.parallel(q.dim(0)):
+            for h in I.parallel(q.dim(1)):
+                kv = h // (q.dim(1) // k.dim(1))
+                result, log2_mass = _causal_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale)
+                y[b, h, :, :] = I.cast(result, y.dtype)
 
 
 @I.kernel
@@ -56,12 +80,16 @@ def _training_head(
     lse: I.Out[I.f32, ("B", "HQ", "Q")],
     scale: I.f32,
 ):
-    for b in I.parallel(q.dim(0)):
-        for h in I.parallel(q.dim(1)):
-            kv = h // (q.dim(1) // k.dim(1))
-            result, log2_mass = _causal_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale)
-            y[b, h, :, :] = I.cast(result, y.dtype)
-            lse[b, h, :] = log2_mass / I.LOG2E
+    if q.dim(1) == k.dim(1):
+        lse_value = _batched_causal(q[:, :, :, :], k[:, :, :, :], v[:, :, :, :], y, scale)
+        lse[:, :, :] = lse_value
+    else:
+        for b in I.parallel(q.dim(0)):
+            for h in I.parallel(q.dim(1)):
+                kv = h // (q.dim(1) // k.dim(1))
+                result, log2_mass = _causal_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale)
+                y[b, h, :, :] = I.cast(result, y.dtype)
+                lse[b, h, :] = log2_mass / I.LOG2E
 
 
 @I.program

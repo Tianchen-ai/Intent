@@ -48,3 +48,18 @@ def flash_attention(
         operands=(q[:, :], scale),
     )
     y[:, :] = state.numerator / state.mass[:, None]
+
+
+@I.kernel
+def attention_ssa(
+    q: I.In[I.f32, ("Q", "D")],
+    k: I.In[I.f32, ("K", "D")],
+    v: I.In[I.f32, ("K", "V")],
+    y: I.Out[I.f32, ("Q", "V")],
+    scale: I.f32,
+):
+    scores = I.matmul(q[:, :], k[:, :], transpose_rhs=True, acc=I.f32) * scale
+    peak = I.max(scores, axis=1)
+    weights = I.exp(scores - peak[:, None])
+    probs = weights / I.sum(weights, axis=1)[:, None]
+    y[:, :] = I.matmul(probs, v[:, :], acc=I.f32)

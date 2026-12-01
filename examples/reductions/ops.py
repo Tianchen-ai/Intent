@@ -3,40 +3,58 @@
 import intentdsl as I
 
 
+@I.fn
+def _panel_sum(panel):
+    return I.sum(panel, axis=1, acc=I.f32)
+
+
+@I.fn
+def _panel_peak(panel):
+    return I.reduce(panel, axis=1, combine=I.max_num, init=I.neg_inf(I.f32))
+
+
+@I.fn
+def _row_sum(v):
+    return I.region_fold(v, axis=1, summarize=_panel_sum, combine=I.add,
+                         identity=I.zeros((v.dim(0),), dtype=I.f32))
+
+
+@I.fn
+def _row_peak(v):
+    return I.region_fold(v, axis=1, summarize=_panel_peak, combine=I.max_num,
+                         identity=I.full((v.dim(0),), I.neg_inf(I.f32), dtype=I.f32))
+
+
 @I.kernel
 def softmax(x: I.In[I.f16, ("M", "N")], out: I.Out[I.f16, ("M", "N")]):
-    for r in I.parallel(x.dim(0)):
-        v = I.cast(x[r, :], I.f32)
-        m = I.reduce(v, axis=0, combine=I.max_num, init=I.neg_inf(I.f32))
-        w = I.exp(v - m)
-        out[r, :] = I.cast(w / I.sum(w, axis=0, acc=I.f32), I.f16)
+    v = I.cast(x[:, :], I.f32)
+    m = _row_peak(v)
+    w = I.exp(v - m[:, None])
+    out[:, :] = I.cast(w / I.sum(w, axis=1, acc=I.f32)[:, None], I.f16)
 
 
 @I.kernel
 def softmax_f32(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-    for r in I.parallel(x.dim(0)):
-        v = x[r, :]
-        m = I.reduce(v, axis=0, combine=I.max_num, init=I.neg_inf(I.f32))
-        w = I.exp(v - m)
-        out[r, :] = w / I.sum(w, axis=0, acc=I.f32)
+    v = x[:, :]
+    m = _row_peak(v)
+    w = I.exp(v - m[:, None])
+    out[:, :] = w / I.sum(w, axis=1, acc=I.f32)[:, None]
 
 
 @I.kernel
 def softmax_approximate_div(x: I.In[I.f16, ("M", "N")], out: I.Out[I.f16, ("M", "N")]):
-    for r in I.parallel(x.dim(0)):
-        v = I.cast(x[r, :], I.f32)
-        m = I.reduce(v, axis=0, combine=I.max_num, init=I.neg_inf(I.f32))
-        w = I.exp(v - m)
-        out[r, :] = I.cast(I.fdiv(w, I.sum(w, axis=0, acc=I.f32), approximate=True), I.f16)
+    v = I.cast(x[:, :], I.f32)
+    m = _row_peak(v)
+    w = I.exp(v - m[:, None])
+    out[:, :] = I.cast(I.fdiv(w, I.sum(w, axis=1, acc=I.f32)[:, None], approximate=True), I.f16)
 
 
 @I.kernel
 def softmax_f32_approximate_div(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-    for r in I.parallel(x.dim(0)):
-        v = x[r, :]
-        m = I.reduce(v, axis=0, combine=I.max_num, init=I.neg_inf(I.f32))
-        w = I.exp(v - m)
-        out[r, :] = I.fdiv(w, I.sum(w, axis=0, acc=I.f32), approximate=True)
+    v = x[:, :]
+    m = _row_peak(v)
+    w = I.exp(v - m[:, None])
+    out[:, :] = I.fdiv(w, I.sum(w, axis=1, acc=I.f32)[:, None], approximate=True)
 
 
 @I.kernel
@@ -47,10 +65,9 @@ def rms_norm(
     inv_c: I.f32,
     eps: I.f32,
 ):
-    for r in I.parallel(x.dim(0)):
-        u = x[r, :]
-        s = I.sum(u * u, axis=0, acc=I.f32)
-        out[r, :] = (u * I.rsqrt(s * inv_c + eps)) * gain[:]
+    u = x[:, :]
+    s = _row_sum(u * u)
+    out[:, :] = (u * I.rsqrt(s * inv_c + eps)[:, None]) * gain[:]
 
 
 @I.kernel
@@ -62,12 +79,11 @@ def layer_norm(
     inv_width: I.f32,
     epsilon: I.f32,
 ):
-    for row in I.parallel(x.dim(0)):
-        v = x[row, :]
-        mean = I.sum(v, axis=0, acc=I.f32) * inv_width
-        second = I.sum(v * v, axis=0, acc=I.f32) * inv_width
-        variance = second - mean * mean
-        out[row, :] = (v - mean) * I.rsqrt(variance + epsilon) * gain[:] + offset[:]
+    v = x[:, :]
+    mean = _row_sum(v) * inv_width
+    second = I.sum(v * v, axis=1, acc=I.f32) * inv_width
+    variance = second - mean * mean
+    out[:, :] = (v - mean[:, None]) * I.rsqrt(variance + epsilon)[:, None] * gain[:] + offset[:]
 
 
 @I.kernel
