@@ -83,10 +83,26 @@ def _run_two_processes(tmp_path: Path, backend: str):
     return r1, r2
 
 
-def test_disk_cache_no_recompile_or_reautotune(tmp_path):
-    backends = ["weft"]
+def _available_backends():
+    import importlib.util
+
+    backends = []
+    if importlib.util.find_spec("weft_core") is not None:
+        backends.append("weft")
     if torch.cuda.is_available():
-        backends.extend(["triton", "cutile"])
+        if importlib.util.find_spec("triton") is not None:
+            backends.append("triton")
+        if importlib.util.find_spec("cuda.tile") is not None:
+            backends.append("cutile")
+    return backends
+
+
+def test_disk_cache_no_recompile_or_reautotune(tmp_path):
+    import pytest
+
+    backends = _available_backends()
+    if not backends:
+        pytest.skip("no supported IntentDSL backend installed in current environment")
     for b in backends:
         r1, r2 = _run_two_processes(tmp_path, b)
         assert r2["elapsed_ms"] < r1["elapsed_ms"]
@@ -199,28 +215,44 @@ def test_always_compile_skips_read_and_overwrites_in_place(tmp_path, monkeypatch
 
 
 def test_always_compile_forces_jit_recompile_in_place(tmp_path):
+    import pytest
+
+    backends = _available_backends()
+    if not backends:
+        pytest.skip("no supported IntentDSL backend installed in current environment")
+    backend = "weft" if "weft" in backends else ("cutile" if "cutile" in backends else backends[0])
+    native_ns = "weft" if backend == "weft" else ("cutile-cubin" if backend == "cutile" else "triton-source")
+
     cache_dir = tmp_path / "jit_always_compile"
     script = tmp_path / "worker_softmax.py"
     script.write_text(_WORKER, encoding="utf-8")
-    base_env = dict(os.environ, INTENT_CACHE_DIR=str(cache_dir))
+    base_env = dict(
+        os.environ,
+        INTENT_CACHE_DIR=str(cache_dir),
+        TRITON_CACHE_DIR=str(cache_dir / "triton_cache"),
+    )
 
     r1 = json.loads(
-        subprocess.check_output([sys.executable, str(script), "weft"], env=base_env, text=True)
+        subprocess.check_output([sys.executable, str(script), backend], env=base_env, text=True)
     )
-    assert r1["mlir_compiles"] == 1 and r1["disk_cache_hits"] == 0 and r1["native_compiles"] >= 1
+    assert r1["mlir_compiles"] == 1 and r1["disk_cache_hits"] == 0
+    if backend in ("weft", "cutile"):
+        assert r1["native_compiles"] >= 1
     artifact_dirs_before = sorted(p.name for p in (cache_dir / "artifacts").iterdir() if p.is_dir())
-    weft_dirs_before = sorted(p.name for p in (cache_dir / "weft").iterdir() if p.is_dir())
+    native_dirs_before = sorted(p.name for p in (cache_dir / native_ns).iterdir() if p.is_dir())
 
     force_env = dict(base_env, INTENT_ALWAYS_COMPILE="1")
     r2 = json.loads(
-        subprocess.check_output([sys.executable, str(script), "weft"], env=force_env, text=True)
+        subprocess.check_output([sys.executable, str(script), backend], env=force_env, text=True)
     )
-    assert r2["mlir_compiles"] == 1 and r2["disk_cache_hits"] == 0 and r2["native_compiles"] >= 1
+    assert r2["mlir_compiles"] == 1 and r2["disk_cache_hits"] == 0
+    if backend in ("weft", "cutile"):
+        assert r2["native_compiles"] >= 1
     assert sorted(p.name for p in (cache_dir / "artifacts").iterdir() if p.is_dir()) == artifact_dirs_before
-    assert sorted(p.name for p in (cache_dir / "weft").iterdir() if p.is_dir()) == weft_dirs_before
+    assert sorted(p.name for p in (cache_dir / native_ns).iterdir() if p.is_dir()) == native_dirs_before
 
     r3 = json.loads(
-        subprocess.check_output([sys.executable, str(script), "weft"], env=base_env, text=True)
+        subprocess.check_output([sys.executable, str(script), backend], env=base_env, text=True)
     )
     assert r3["mlir_compiles"] == 0 and r3["disk_cache_hits"] == 1 and r3["native_compiles"] == 0
 
