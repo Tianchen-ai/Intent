@@ -297,11 +297,12 @@ TerminalPrinter cutilePrinter() {
     return "(" + llvm::join(coords, ",") + ",)";
   });
   localExpr("ct_src.tile_read", [](const LocalOpView &v) {
-    return ("ct.gather(" + v.operand(0) + "," + v.operand(1) +
+    std::string value = ("ct.gather(" + v.operand(0) + "," + v.operand(1) +
             (v.numOperands() == 3 ? ",mask=" + v.operand(2) + ",padding_value=0"
                                   : "") +
-            ")")
-        .str();
+            ")").str();
+    return getElementTypeOrSelf(v.resultType(0)).isSignlessInteger(8)
+               ? "ct.bitcast(" + value + ",ct.int8)" : value;
   });
   localExpr("ct_src.tile_write", [](const LocalOpView &v) {
     return ("ct.scatter(" + v.operand(0) + "," + v.operand(1) + "," +

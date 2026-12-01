@@ -186,7 +186,7 @@ TerminalPrinter tilePrinter() {
     std::string evictArg =
         evict ? (",eviction_policy='" + evict.getValue().str() + "'") : "";
     return ("tl.load(" + v.operand(0) +
-            (fp8 ? ".to(tl.pointer_type(tl.uint8))" : "") + "+" + v.operand(1) +
+            (fp8 ? ".to(tl.pointer_type(tl.uint8))" : e.isSignlessInteger(8) ? ".to(tl.pointer_type(tl.int8))" : "") + "+" + v.operand(1) +
             (v.numOperands() == 3 ? ",mask=" + v.operand(2) + ",other=0" : "") +
             evictArg + ")" + (fp8 ? ".to(tl.float8e4nv,bitcast=True)" : ""))
         .str();

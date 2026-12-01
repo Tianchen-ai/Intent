@@ -66,6 +66,7 @@ void unrollShortWindow(Operation &space) {
 }
 
 std::string scalarTypeStr(Type t) {
+  if(t.isInteger(8))return t.isUnsignedInteger()?"UInt8":"Int8";
   if (t.isIndex())
     return "Int";
   if (t.isF16())
@@ -86,6 +87,7 @@ std::string scalarTypeStr(Type t) {
 std::string dtypeBare(Type t) {
   if (auto sh = dyn_cast<ShapedType>(t))
     t = sh.getElementType();
+  if(t.isInteger(8)) return t.isUnsignedInteger()?"uint8":"int8";
   if (t.isBF16())
     return "bfloat16";
   if (t.isF16())

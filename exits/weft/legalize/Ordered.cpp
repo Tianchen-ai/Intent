@@ -431,6 +431,7 @@ struct OrderedLowerer {
   }
 
   static std::string carrierType(Type t) {
+    if (t.isSignlessInteger(8)) return "i8";
     if (t.isInteger(32))
       return "i32";
     if (t.isInteger(64) && !t.isUnsignedInteger(64))
@@ -4921,6 +4922,9 @@ llvm::Error describeWeftOrderedPackage(func::FuncOp fn, Operation &prog,
   auto physical=*obj.getArray("abi");bool needsSlots=false;
   for(auto [i,slot]:llvm::enumerate(physical)){
     auto dtype=slot.getAsObject()->getString("dtype");Type element=getElementTypeOrSelf(fn.getArgument(i));
+    if(element.isSignlessInteger(8) && (dtype=="u8" || dtype=="f8e4m3fn" || dtype=="f8e5m2")) {
+      (*slot.getAsObject())["dtype"]="i8"; needsSlots=true;
+    }
     if(dtype=="index" || (dtype=="u64" && element.isSignlessInteger(64)) || (dtype=="u32" && element.isSignlessInteger(32))){
       (*slot.getAsObject())["dtype"]=element.isInteger(32)?"i32":"i64"; needsSlots=true;
     }

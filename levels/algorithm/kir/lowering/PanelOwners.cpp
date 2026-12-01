@@ -1,4 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -11,6 +12,7 @@
 
 #include "mlir/IR/Dominance.h"
 #include "mlir/Pass/Pass.h"
+#include <cmath>
 #include <map>
 
 namespace intentdsl::kir {
@@ -362,8 +364,10 @@ struct Element {
       return keyExtent(op->getOperand(1), axis, rank(v));
     if (n == "kir.random_bits" || n == "kir.philox_uniform")
       return extent(op->getOperand(1), axis);
-    if (n == "kir.sparse_contract")
-      return axis == 0 ? extent(a, 0) : extent(op->getOperand(2), 1);
+    if (n == "kir.sparse_contract" || n == "kir.tensor_scaled_contract")
+      return axis == 0 ? extent(a, 0)
+                       : extent(op->getOperand(2),
+                                n == "kir.sparse_contract" ? 1 : 2);
     if (n == "kir.reduce_by_key")
       return get(op->getOperand(2), {});
     if (n == "kir.full" || n == "kir.broadcast")
@@ -503,6 +507,114 @@ struct Element {
         return dest.getResult(i);
     llvm_unreachable("requested result is live");
   }
+  Value scaledProduct(Operation &dot, ArrayRef<Value> c) {
+    auto i32 = [&](uint32_t x) -> Value {
+      return b.create<arith::ConstantIntOp>(loc, x, 32);
+    };
+    auto number = [&](float x) -> Value {
+      return b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(x));
+    };
+    auto bits = [&](Value x) -> Value {
+      return b.create<arith::BitcastOp>(loc, b.getF32Type(), x);
+    };
+    auto eq = [&](Value x, int n) {
+      return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, x, i32(n));
+    };
+    auto byte = [&](Value x) -> Value {
+      if (!x.getType().isInteger(8))
+        x = b.create<arith::BitcastOp>(loc, b.getI8Type(), x);
+      return b.create<arith::ExtUIOp>(loc, b.getI32Type(), x);
+    };
+    auto shift = [&](Value x, unsigned n) -> Value {
+      return b.create<arith::ShLIOp>(loc, x, i32(n));
+    };
+    auto scale = [&](Value x) {
+      Value e = byte(x);
+      return bits(choose(eq(e, 255), i32(0x7fc00000),
+                         choose(eq(e, 0), i32(0x00400000), shift(e, 23))));
+    };
+    auto decode = [&](Value x, Type format, Value k) {
+      unsigned mb = isa<E2M1Type>(format) ? 1 : isa<E4M3Type>(format) ? 3 : 2;
+      unsigned eb = mb == 1 ? 2 : mb == 3 ? 4 : 5;
+      unsigned bias = (1u << (eb - 1)) - 1;
+      Value raw = byte(x);
+      if (mb == 1) {
+        Value pair = b.create<arith::IndexCastOp>(loc, b.getI32Type(), k);
+        Value count = shift(b.create<arith::AndIOp>(loc, pair, i32(1)), 2);
+        raw = b.create<arith::AndIOp>(
+            loc, b.create<arith::ShRUIOp>(loc, raw, count), i32(15));
+      }
+      Value magnitude =
+          b.create<arith::AndIOp>(loc, raw, i32((1u << (mb + eb)) - 1));
+      Value exp = b.create<arith::ShRUIOp>(loc, magnitude, i32(mb));
+      Value mant = b.create<arith::AndIOp>(loc, magnitude, i32((1u << mb) - 1));
+      Value sign =
+          shift(b.create<arith::AndIOp>(loc, raw, i32(1u << (mb + eb))),
+                31 - mb - eb);
+      Value normal = b.create<arith::OrIOp>(
+          loc, shift(b.create<arith::AddIOp>(loc, exp, i32(127 - bias)), 23),
+          shift(mant, 23 - mb));
+      if (mb == 2)
+        normal = choose(
+            eq(exp, 31),
+            b.create<arith::OrIOp>(loc, i32(0x7f800000), shift(mant, 23 - mb)),
+            normal);
+      if (mb == 3)
+        normal = choose(eq(magnitude, 127), i32(0x7fc00000), normal);
+      Value sub = b.create<arith::MulFOp>(
+          loc, b.create<arith::SIToFPOp>(loc, b.getF32Type(), mant),
+          number(std::ldexp(1.f, 1 - int(bias) - int(mb))));
+      return bits(b.create<arith::OrIOp>(
+          loc, sign,
+          choose(eq(exp, 0),
+                 b.create<arith::BitcastOp>(loc, b.getI32Type(), sub),
+                 normal)));
+    };
+    auto group = dot.getAttrOfType<IntegerAttr>("group_size").getInt();
+    Type format[] = {dot.getAttrOfType<TypeAttr>("lhs_format").getValue(),
+                     dot.getAttrOfType<TypeAttr>("rhs_format").getValue()};
+    auto *parent = b.getInsertionBlock();
+    return b
+        .create<scf::ForOp>(
+            loc, index(0), extent(dot.getOperand(0), 1), index(1),
+            ValueRange{number(0)},
+            [&](OpBuilder &at, Location l, Value g, ValueRange total) {
+              OpBuilder::InsertionGuard guard(b);
+              enter(at, parent);
+              auto *body = b.getInsertionBlock();
+              Value sa = scale(get(dot.getOperand(1), {c[0], g})),
+                    sb = scale(get(dot.getOperand(3), {c[1], g}));
+              Value acc =
+                  b.create<scf::ForOp>(
+                       l, index(0), index(group), index(1), total,
+                       [&](OpBuilder &inner, Location l, Value k,
+                           ValueRange state) {
+                         OpBuilder::InsertionGuard guard(b);
+                         enter(inner, body);
+                         auto offset = [&](Type fmt) -> Value {
+                           return isa<E2M1Type>(fmt)
+                                      ? Value(b.create<arith::DivUIOp>(
+                                            l, k, index(2)))
+                                      : k;
+                         };
+                         Value lhs = decode(get(dot.getOperand(0),
+                                                {c[0], g, offset(format[0])}),
+                                            format[0], k);
+                         Value rhs = decode(get(dot.getOperand(2),
+                                                {g, offset(format[1]), c[1]}),
+                                            format[1], k);
+                         auto product = b.create<arith::MulFOp>(
+                             l, b.create<arith::MulFOp>(l, lhs, sa),
+                             b.create<arith::MulFOp>(l, rhs, sb));
+                         b.create<scf::YieldOp>(
+                             l, Value(b.create<arith::AddFOp>(l, state[0],
+                                                              product)));
+                       })
+                      .getResult(0);
+              b.create<scf::YieldOp>(l, acc);
+            })
+        .getResult(0);
+  }
   Value emit(Value v, ArrayRef<Value> c) {
     auto *enclosing = b.getInsertionBlock();
     if (auto it = env.find(v); it != env.end()) {
@@ -619,6 +731,8 @@ struct Element {
           loc, b.create<arith::SIToFPOp>(loc, b.getF32Type(), mant),
           b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0x1p-24f)));
     }
+    if (n == "kir.tensor_scaled_contract")
+      return scaledProduct(*op, c);
     if (n == "kir.sparse_contract") {
       auto *pack = a(1).getDefiningOp();
       if (!pack || pack->getName().getStringRef() != "kir.pack" ||
@@ -1033,6 +1147,17 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       auto mem = dyn_cast<MemRefType>(a.getType());
       if (mem && mem.getElementType().isIndex())
         a.setType(mem.clone(mem.getShape(), b.getI64Type()));
+      else if (mem &&
+               isa<Float8E4M3FNType, Float8E5M2Type>(mem.getElementType()) &&
+               llvm::all_of(a.getUsers(), [](Operation *op) {
+                 return op->getName().getStringRef() == "kir.dim" ||
+                        (op->getName().getStringRef() == "kir.view_load" &&
+                         llvm::all_of(op->getUsers(), [](Operation *v) {
+                           return v->getName().getStringRef() ==
+                                  "kir.tensor_scaled_contract";
+                         }));
+               }))
+        a.setType(mem.clone(mem.getShape(), b.getI8Type()));
       else if (mem && mem.getElementType().isUnsignedInteger())
         a.setType(mem.clone(mem.getShape(),
                             b.getIntegerType(mem.getElementTypeBitWidth())));
@@ -1652,6 +1777,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
                   ArrayRef<StringRef>{"kir.reduce", "kir.scan",
                                       "kir.reduce_by_key", "kir.gather",
                                       "kir.sparse_contract",
+                                      "kir.tensor_scaled_contract",
                                       "kir.philox_uniform", "kir.random_bits"},
                   op.getName().getStringRef()))
             algebra = true;

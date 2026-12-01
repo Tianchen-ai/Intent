@@ -57,7 +57,7 @@ def test_matrix_pipeline(backend, name):
 
 from examples.recurrences.chunk_state import chunk_state
 from examples.indexing.insertion_top_k import insertion_top_k
-from test_canonical import sparse, search
+from test_canonical import sparse, search, formats
 
 
 @I.kernel
@@ -72,7 +72,29 @@ def philox_words(
     uniform[:] = I.uniform(seed, i)
 
 
+@I.kernel
+def scaled_e5(
+    a: I.In[I.f8e5m2, ("M", "G", 8)],
+    sa: I.In[I.u8, ("M", "G")],
+    b: I.In[I.f8e5m2, ("G", 8, "N")],
+    sb: I.In[I.u8, ("N", "G")],
+    out: I.Out[I.f32, ("M", "N")],
+):
+    out[:, :] = I.scaled_contract(
+        a[:, :, :],
+        sa[:, :],
+        b[:, :, :],
+        sb[:, :],
+        lhs_format=I.e5m2,
+        rhs_format=I.e5m2,
+        lhs_group_size=8,
+        rhs_group_size=8,
+    )
+
+
 OWNER_CASES = [
+    (scaled_e5, [(3, 2, 8), (3, 2), (2, 8, 5), (5, 2), (3, 5)], {}),
+    (formats, [(3, 2, 16), (3, 2), (2, 32, 5), (5, 2), (3, 5)], {}),
     (sparse, [(4, 16), (4, 8), (4, 8), (32, 3), (4, 3)], {}),
     (philox_words, [(11,), None, (11,), (11,)], {}),
     (search, [(7,), (1,)], {}),
@@ -133,18 +155,7 @@ def native(kernel, backend, values, **constants):
 def test_device_values(name, backend):
     import torch
 
-    device = "cuda" if backend in ("triton", "cutile") else "cpu"
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
-    if backend == "cutile":
-        pytest.importorskip("cuda.tile")
-    if backend == "weft":
-        pytest.importorskip("weft_core")
-    if backend == "mojo":
-        import os, shutil
-
-        if not shutil.which(os.environ.get("INTENT_MOJO", "mojo")):
-            pytest.skip("requires Mojo")
+    device = device_for(backend)
     gen = torch.Generator().manual_seed(105)
 
     def rand(shape, dtype=torch.float32):
@@ -207,18 +218,7 @@ def test_device_values(name, backend):
 def test_topk_values(backend):
     import torch
 
-    device = "cuda" if backend in ("triton", "cutile") else "cpu"
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
-    if backend == "weft":
-        pytest.importorskip("weft_core")
-    if backend == "cutile":
-        pytest.importorskip("cuda.tile")
-    if backend == "mojo":
-        import os, shutil
-
-        if not shutil.which(os.environ.get("INTENT_MOJO", "mojo")):
-            pytest.skip("requires Mojo")
+    device = device_for(backend)
     a = torch.tensor(
         [[5, -3, 5, 4, -2, 0, 4], [-2, -1, -3, -1, -4, -5, -3], [0, 7, 1, 8, 3, 6, 8]],
         device=device,
@@ -237,18 +237,7 @@ def test_topk_values(backend):
 def test_indirect_values(backend, op):
     import torch
 
-    device = "cuda" if backend in ("triton", "cutile") else "cpu"
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
-    if backend == "weft":
-        pytest.importorskip("weft_core")
-    if backend == "cutile":
-        pytest.importorskip("cuda.tile")
-    if backend == "mojo":
-        import os, shutil
-
-        if not shutil.which(os.environ.get("INTENT_MOJO", "mojo")):
-            pytest.skip("requires Mojo")
+    device = device_for(backend)
     rng = torch.Generator().manual_seed(43)
     if op == "sparse":
         a = torch.randn((4, 16), generator=rng).half().to(device)
@@ -303,6 +292,36 @@ def test_short_circuit_search(backend):
         result = torch.full((1,), -1, device=device, dtype=torch.int64)
         native(search, backend, [a, result])
         assert result.item() == position
+
+
+@pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
+@pytest.mark.parametrize("mixed", [True, False])
+def test_mixed_scale_values(backend, mixed):
+    import torch
+
+    device = device_for(backend)
+    rng = torch.Generator().manual_seed(49)
+    k = formats if mixed else scaled_e5
+    width = 32 if mixed else 8
+    dtype = torch.float8_e4m3fn if mixed else torch.float8_e5m2
+    a = torch.randn((3, 2, width), generator=rng).to(dtype).to(device)
+    b = torch.randn((2, width, 5), generator=rng).to(dtype).to(device)
+    if mixed:
+        a = torch.randint(256, (3, 2, width // 2), generator=rng, dtype=torch.uint8).to(device)
+        fp4 = torch.tensor(
+            [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], device=device
+        )
+        av = fp4[torch.stack([a % 16, a // 16], -1).flatten(-2).long()]
+    else:
+        av = a.float()
+    sa = torch.randint(124, 131, (3, 2), generator=rng, dtype=torch.uint8).to(device)
+    sb = torch.randint(124, 131, (5, 2), generator=rng, dtype=torch.uint8).to(device)
+    dst = torch.zeros((3, 5), device=device)
+    ref = (av * torch.exp2(sa.float() - 127)[:, :, None]).flatten(1) @ (
+        b.float() * torch.exp2(sb.float() - 127).T[:, None, :]
+    ).flatten(0, 1)
+    native(k, backend, [a, sa, b, sb, dst])
+    torch.testing.assert_close(dst, ref)
 
 
 def philox_reference(seed, index):
