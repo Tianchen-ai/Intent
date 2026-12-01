@@ -20,6 +20,7 @@
 using namespace compilerinfra;
 using namespace mlir;
 namespace intentdsl {
+LogicalResult verifyStructuredKernel(func::FuncOp);
 LogicalResult verifyRowComputation(func::FuncOp fn, Block &row, ValueRange captures, unsigned domainIndex, StringRef dialect, bool canonical) {
   auto abi = fn->getAttrOfType<StringAttr>("kir.abi");
   if (!abi)
@@ -350,6 +351,8 @@ LogicalResult verifyLogicalRows(ModuleOp module,StringRef dialect,bool canonical
   if (!llvm::hasSingleElement(funcs))
     return module.emitError("expected one author kernel");
   auto fn = *funcs.begin();
+  if (fn->hasAttr("kir.structured"))
+    return verifyStructuredKernel(fn);
   if (auto permission = fn->getAttr("kir.relaxed_normalization");
       permission && !isa<UnitAttr>(permission))
     return fn.emitError("kir.relaxed_normalization must be a unit attribute");
@@ -454,6 +457,7 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
           return signalPassFailure();
         }
       }
+      if (fn->hasAttr("kir.structured")) continue;
       auto owner=cast<BlockArgument>(fn.front().front().getOperand(0)).getArgNumber();
       fn->setAttr("kir.domain_arg", IntegerAttr::get(IntegerType::get(ctx,64),owner));
       if(intentdsl::kir::matrixDomain(fn)){
@@ -513,7 +517,8 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
       }
     }
     for (auto fn : getOperation().getOps<func::FuncOp>())
-      intentdsl::kir::describeSiblingMember(fn, *target);
+      if (!fn->hasAttr("kir.structured"))
+        intentdsl::kir::describeSiblingMember(fn, *target);
     getOperation().walk([](Operation *op) {
       if (op->getName().getStringRef() == "kir.parallel")
         intentdsl::kir::sharePartialSums(op->getRegion(0).front());

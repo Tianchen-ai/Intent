@@ -160,3 +160,4 @@ include "intentdsl/levels/algorithm/kir/ir/Matrix.td"
 defm Matrix : MatrixExpressions<Kir_Dialect>;
 include "intentdsl/levels/algorithm/kir/ir/Ordered.td"
 defm Ordered : OrderedOwners<Kir_Dialect>;
+include "intentdsl/levels/algorithm/kir/ir/Canonical.td"

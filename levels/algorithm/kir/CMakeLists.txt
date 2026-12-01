@@ -1,4 +1,6 @@
-compilerinfra_unit(SOURCES ir/Dialect.cpp ir/Matrix.cpp ir/Ordered.cpp ir/ColumnFold.cpp ir/SiblingFold.cpp ir/FoldProducts.cpp ir/WeightedSibling.cpp lowering/Boundaries.cpp lowering/Numerics.cpp
+configure_file("${PROJECT_SOURCE_DIR}/frontend/python/intentdsl/unified/ScalarOps.def"
+               "${CMAKE_CURRENT_BINARY_DIR}/ScalarOps.def" COPYONLY)
+compilerinfra_unit(SOURCES ir/Dialect.cpp ir/Canonical.cpp ir/Matrix.cpp ir/Ordered.cpp ir/ColumnFold.cpp ir/SiblingFold.cpp ir/FoldProducts.cpp ir/WeightedSibling.cpp lowering/Boundaries.cpp lowering/Numerics.cpp
   LINK_LIBRARIES MLIRFuncDialect MLIRArithDialect MLIRMemRefDialect MLIRSCFDialect MLIRMathDialect
   TABLEGEN
     "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=kir"
