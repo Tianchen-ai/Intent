@@ -93,6 +93,7 @@ def scaled_e5(
 
 
 OWNER_CASES = [
+    (examples.place_routes, [(7, 4), (4,), (3,), (28,)], {}),
     (scaled_e5, [(3, 2, 8), (3, 2), (2, 8, 5), (5, 2), (3, 5)], {}),
     (formats, [(3, 2, 16), (3, 2), (2, 32, 5), (5, 2), (3, 5)], {}),
     (sparse, [(4, 16), (4, 8), (4, 8), (32, 3), (4, 3)], {}),
@@ -146,9 +147,11 @@ def native(kernel, backend, values, **constants):
         c.execute()
         if device.type == "cuda":
             torch.cuda.synchronize(device)
+        elif device.type == "mlu":
+            torch.mlu.synchronize(device)
 
 
-@pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
+@pytest.mark.parametrize("backend", EXITS)
 @pytest.mark.parametrize(
     "name", ["gemm", "fp8_gemm", "mxfp4_gemm", "count_partitions", "chunk_state"]
 )
@@ -214,7 +217,7 @@ def test_device_values(name, backend):
     torch.testing.assert_close(out, expected, rtol=0.002, atol=0.002)
 
 
-@pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
+@pytest.mark.parametrize("backend", EXITS)
 def test_topk_values(backend):
     import torch
 
@@ -232,7 +235,7 @@ def test_topk_values(backend):
     torch.testing.assert_close(vals, torch.gather(a, 1, ref))
 
 
-@pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
+@pytest.mark.parametrize("backend", EXITS)
 @pytest.mark.parametrize("op", ["sparse", "scatter_add", "embedding"])
 def test_indirect_values(backend, op):
     import torch
@@ -271,6 +274,11 @@ def device_for(backend):
     import shutil
     import torch
 
+    if backend == "bangc":
+        pytest.importorskip("torch_mlu")
+        if not torch.mlu.is_available():
+            pytest.skip("requires MLU")
+        return "mlu"
     if backend in ("triton", "cutile") and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     if backend == "cutile":
@@ -282,7 +290,7 @@ def device_for(backend):
     return "cuda" if backend in ("triton", "cutile") else "cpu"
 
 
-@pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
+@pytest.mark.parametrize("backend", EXITS)
 def test_short_circuit_search(backend):
     import torch
 
@@ -294,7 +302,7 @@ def test_short_circuit_search(backend):
         assert result.item() == position
 
 
-@pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
+@pytest.mark.parametrize("backend", EXITS)
 @pytest.mark.parametrize("mixed", [True, False])
 def test_mixed_scale_values(backend, mixed):
     import torch
@@ -324,6 +332,24 @@ def test_mixed_scale_values(backend, mixed):
     torch.testing.assert_close(dst, ref)
 
 
+@pytest.mark.parametrize("backend", EXITS)
+def test_route_tickets(backend):
+    import torch
+
+    device = device_for(backend)
+    keys = (torch.arange(28, device=device, dtype=torch.int32).reshape(7, 4) ** 2) % 3
+    count = torch.bincount(keys.flatten().long(), minlength=3).int()
+    offsets = torch.cat([count.new_zeros(1), count.cumsum(0).int()])
+    cursors = torch.zeros(3, device=device, dtype=torch.int32)
+    routes = torch.full((28,), -1, device=device, dtype=torch.int32)
+    native(examples.place_routes, backend, [keys, offsets, cursors, routes])
+    torch.testing.assert_close(cursors, count)
+    for i in range(3):
+        slots = routes[offsets[i].item() : offsets[i + 1].item()].sort().values
+        wanted = (keys.flatten() == i).nonzero().flatten().int()
+        torch.testing.assert_close(slots, wanted)
+
+
 def philox_reference(seed, index):
     mask = 2**32 - 1
     a, b, c, d = (index // 4) & mask, index >> 34, 0, 0
@@ -336,7 +362,7 @@ def philox_reference(seed, index):
     return (a, b, c, d)[index % 4]
 
 
-@pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
+@pytest.mark.parametrize("backend", EXITS)
 def test_philox_words(backend):
     import torch
 

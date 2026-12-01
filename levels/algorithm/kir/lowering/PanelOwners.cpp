@@ -702,18 +702,33 @@ struct Element {
       Value x = low(ctr), y = low(shift64(ctr, 32)), z = word(0), w = word(0),
             k0 = low(seed), k1 = low(shift64(seed, 32));
       for (unsigned round = 0; round < 10; ++round) {
-        auto product = [&](Value x, uint32_t m) -> Value {
-          return b.create<arith::MulIOp>(
-              loc, b.create<arith::ExtUIOp>(loc, b.getI64Type(), x),
-              b.create<arith::ConstantIntOp>(loc, m, 64));
+        auto product = [&](Value n, uint32_t m) -> std::pair<Value, Value> {
+          // Keep the high half exact on scalar ALUs with narrow multipliers.
+          auto hi = [&](Value v) -> Value {
+            return b.create<arith::ShRUIOp>(loc, v, word(16));
+          };
+          auto lo = [&](Value v) -> Value {
+            return b.create<arith::AndIOp>(loc, v, word(65535));
+          };
+          auto mul = [&](Value a, uint32_t c) -> Value {
+            return b.create<arith::MulIOp>(loc, a, word(c));
+          };
+          auto add = [&](Value a, Value c) -> Value {
+            return b.create<arith::AddIOp>(loc, a, c);
+          };
+          Value a = hi(n), d = lo(n);
+          Value cross = add(mul(a, m & 65535), hi(mul(d, m & 65535)));
+          Value high = add(add(mul(a, m >> 16), hi(cross)),
+                           hi(add(lo(cross), mul(d, m >> 16))));
+          return {high, mul(n, m)};
         };
-        Value left = product(x, 0xd2511f53), right = product(z, 0xcd9e8d57);
-        x = b.create<arith::XOrIOp>(loc, low(shift64(right, 32)),
+        auto left = product(x, 0xd2511f53), right = product(z, 0xcd9e8d57);
+        x = b.create<arith::XOrIOp>(loc, right.first,
                                     b.create<arith::XOrIOp>(loc, y, k0));
-        z = b.create<arith::XOrIOp>(loc, low(shift64(left, 32)),
+        z = b.create<arith::XOrIOp>(loc, left.first,
                                     b.create<arith::XOrIOp>(loc, w, k1));
-        y = low(right);
-        w = low(left);
+        y = right.second;
+        w = left.second;
         k0 = b.create<arith::AddIOp>(loc, k0, word(0x9e3779b9));
         k1 = b.create<arith::AddIOp>(loc, k1, word(0xbb67ae85));
       }
@@ -1313,7 +1328,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
             return op.emitError("unsupported partial local-buffer store");
           continue;
         }
-        if (auto cond = dyn_cast<scf::IfOp>(op); cond && !e.locals.empty()) {
+        if (auto cond = dyn_cast<scf::IfOp>(op);
+            cond && (!e.locals.empty() || !isMemoryEffectFree(&op))) {
           auto test = e.get(cond.getCondition(), {});
           auto saved = e.slots();
           auto *outer = b.getInsertionBlock();
@@ -1422,9 +1438,15 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           // A deferred load can only be scalarized across stores when its
           // captured view is immutable over this execution.
           if (llvm::any_of(base.getUsers(), [](Operation *use) {
-                return use->getName().getStringRef() == "kir.view_store";
-              }))
-            return op.emitError("mutable view snapshot requires local storage");
+                auto n = use->getName().getStringRef();
+                return n == "kir.view_store" || n.starts_with("kir.atomic.") ||
+                       n.starts_with("kir.scatter_");
+              })) {
+            if (rank(op.getResult(0)))
+              return op.emitError(
+                  "mutable tensor snapshot requires local storage");
+            e.env[op.getResult(0)] = {e.get(op.getResult(0), {}), {}};
+          }
           continue;
         }
         if (!isMemoryEffectFree(&op))
@@ -1783,7 +1805,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
             algebra = true;
         }
         if (parallel) {
-          if (failed(forall(fn, parallel)))
+          if (!selectIndexedRows(fn, parallel, dialect) &&
+              failed(forall(fn, parallel)))
             return signalPassFailure();
           continue;
         }

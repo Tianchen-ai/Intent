@@ -46,12 +46,19 @@ std::string unsignedCtype(Type t) {
   return "unsigned long long";
 }
 
-std::string formatArgs(const LocalOpView &view, bool decl) {
+std::string formatArgs(const LocalOpView &view, bool decl, bool device = false) {
   std::vector<std::string> parts;
   for (unsigned i = 0; i < view.numOperands(); ++i) {
     auto n = view.operand(i).str();
     Type ty = view.operandType(i);
     auto m = dyn_cast<MemRefType>(ty);
+    if (device && ty.isInteger(64)) {
+      // MLU370 kernel launch scalar slots preserve only the low 48 bits
+      // of a by-value 64-bit parameter. Pass integer payloads as two words.
+      parts.push_back(decl ? "unsigned " + n + "_lo" : "(unsigned)" + n);
+      parts.push_back(decl ? "unsigned " + n + "_hi" : "(unsigned)((unsigned long long)" + n + " >> 32)");
+      continue;
+    }
     if (decl)
       parts.push_back(ctype(ty) + (m ? " *" : " ") + n);
     else
@@ -286,8 +293,12 @@ TerminalPrinter rowPrinter() {
       PrintRule::local([](const LocalOpView &view, PrintPoint pt,
                           PrintContext &c) -> llvm::Error {
         if (pt == PrintPoint::Enter) {
-          c.line("__mlu_global__ void tile(" + formatArgs(view, true) + ") {");
+          c.line("__mlu_global__ void tile(" + formatArgs(view, true, true) + ") {");
           ++c.indent;
+          for (unsigned i=0;i<view.numOperands();++i) if(view.operandType(i).isInteger(64)){
+            auto n=view.operand(i).str();
+            c.line(ctype(view.operandType(i)) + " " + n + " = ((unsigned long long)" + n + "_hi << 32) | " + n + "_lo;");
+          }
         } else if (pt == PrintPoint::Leave) {
           --c.indent;
           c.line("}");
@@ -306,12 +317,12 @@ TerminalPrinter rowPrinter() {
                  c.line("cnrtDim3_t dim = {(unsigned)cores, 1, 1};");
                  c.line(
                      "tile<<<dim, cnrtFuncTypeUnion4, (cnrtQueue_t)queue>>>(" +
-                     formatArgs(view, false) + ");");
+                     formatArgs(view, false, true) + ");");
                } else {
                  c.line("cnrtDim3_t dim = {(unsigned)(grid < cores ? grid : "
                         "cores), 1, 1};");
                  c.line("tile<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(" +
-                        formatArgs(view, false) + ");");
+                        formatArgs(view, false, true) + ");");
                }
                c.line("return (int)cnrtGetLastError();");
                --c.indent;

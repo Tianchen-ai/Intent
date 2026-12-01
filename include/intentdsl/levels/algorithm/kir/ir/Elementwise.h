@@ -17,6 +17,7 @@ mlir::LogicalResult verifyPanelProgram(mlir::func::FuncOp,
                                        llvm::StringRef dialect);
 void lowerPanelOwners(mlir::OpPassManager &, llvm::StringRef, const CallFacts *);
 bool selectMatrix(mlir::func::FuncOp, llvm::StringRef dialect);
+bool selectIndexedRows(mlir::func::FuncOp, mlir::Operation *, llvm::StringRef dialect);
 void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width);
 enum class MathTarget { Triton, CuTile, Weft, Mojo, BangC };
 void legalizeElementwise(mlir::OpPassManager &, MathTarget);
