@@ -1,5 +1,6 @@
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/execution/cpu/ir/OpenMP.h"
 #include "intentdsl/levels/execution/cpu/ir/QuantDecode.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "llvm/ADT/StringExtras.h"
@@ -1170,7 +1171,8 @@ TerminalPrinter weftTerminalPrinter() {
               c.line("#pragma omp simd");
             }
           } else if (par) {
-            std::string pragma = "#pragma omp parallel for";
+            std::string pragma = "#pragma omp parallel for" +
+                                 intentdsl::cpu::printArrayReduction(view, c);
             if (!nt.empty())
               pragma += " num_threads(" + nt + ")";
             if (!sched.empty())

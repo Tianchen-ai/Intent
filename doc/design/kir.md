@@ -11,7 +11,7 @@
 | x86 Weft、Mojo | BF16 输入、FP32 累加且 BRGEMM 可用时，作者留白允许原生 BF16 点积。AMX TDPBF16PS 和 VDPBF16PS 将次正规输入视零、将次正规结果冲零，独立于 MXCSR。oneDNN strict 约束计算中的隐式降精度。显式 IEEE 或 FP32 乘积用保留源语义的实现。参考程序为 ATen 的 CPU FlashAttention。[oneDNN 数据类型](https://uxlfoundation.github.io/oneDNN/v3.13/dev_guide_data_types.html) · [Floating-point Math Mode](https://uxlfoundation.github.io/oneDNN/v3.13/dev_guide_attributes_fpmath_mode.html) · [Intel SDM](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html) · [ATen FlashAttentionKernel.cpp](https://github.com/pytorch/pytorch/blob/449b1768410104d3ed79d3bcfe4ba1d65c7f22c0/aten/src/ATen/native/cpu/FlashAttentionKernel.cpp) |
 | NVIDIA Triton、cuTile | PTX 对相应浮点 MMA 的累加顺序和次正规输入处理未作保证。默认允许目标 MMA，显式要求保留时发出 FP32 乘法和归约。缩放 FP8 在该档先用 FP32 解码和缩放。SIMT 分块代价计入乘积、输入面板及累加器的活跃字数和溢出流量。[PTX MMA Precision and rounding](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma) · [CUDA Tile mma](https://docs.nvidia.com/cuda/cutile-python/generated/cuda.tile.mma.html) |
 | RVV Weft | RISC-V 向量浮点规范采用 IEEE 次正规数，BF16 扩展定义宽化浮点累加。SG2044 的 BF16 路径提升到 FP32，用其支持的向量算术执行。[RISC-V BF16](https://docs.riscv.org/reference/isa/unpriv/bfloat16.html) · [RISC-V V](https://docs.riscv.org/reference/isa/unpriv/v-st-ext.html) |
-| MLU370 BANG C | 作者留白时，BF16 与 FP16 点积均以 `torch.bmm` 的 `torch_mlu::ops::cnnl_baddbmm_out_internal` → `cnnlStrideBatchMatMul_v3` 为参考。BF16 的 256 项点积中，次正规输入和正规输入乘出次正规结果两组探针在原生矩阵核与 Torch 上均为零；显式 IEEE 或 FP32 乘积分别保留 1 与 2⁻¹²⁵。FP16 的 256 项 `2⁻²⁴ × 2¹⁵`、`2⁻¹⁴ × 2⁻¹⁴`、16384 项 `2⁻¹⁴ × 2⁻¹⁴` 及原生 `__bang_conv` 的 256 项 `2⁻²⁴ × 2⁻²⁴` 在 Torch 与原生矩阵核上均与 IEEE 一致（`ieee`）。其他类型按其已登记合同选择。[设备反例与实测](../plan/v0.6-semantics.md) |
+| MLU370 BANG C | 作者留白时，BF16 与 FP16 点积均以 `torch.bmm` 的 `torch_mlu::ops::cnnl_baddbmm_out_internal` → `cnnlStrideBatchMatMul_v3` 为参考。BF16 的 256 项点积中，次正规输入和正规输入乘出次正规结果两组探针在原生矩阵核与 Torch 上均为零；显式 IEEE 或 FP32 乘积分别保留 1 与 2⁻¹²⁵。FP16 的 256 项 `2⁻²⁴ × 2¹⁵`、`2⁻¹⁴ × 2⁻¹⁴`、16384 项 `2⁻¹⁴ × 2⁻¹⁴` 及原生 `__bang_conv` 的 256 项 `2⁻²⁴ × 2⁻²⁴` 在 Torch 与原生矩阵核上均与 IEEE 一致（`ieee`）。其他类型按其已登记合同选择。[设备反例与实测](../scoreboard.md) |
 
 ## 从作者选择到语义
 
@@ -175,7 +175,7 @@ GroupNorm 反向的第一个调用按 batch 和 group 归约空间成员，第�
 - `arcp` 许可倒数改写，`afn` 许可近似数学函数。`I.fdiv(..., approximate=True)` 在该运算上给出倒数许可。GPU 和 BANG C 还检查目标指令的类型与数值前提。严格除法走 RN；BANG C 的严格 FP32 除法、开方有 0-ULP 合同。
 - `denormal-fp-math` 采用 LLVM 的输出、输入顺序。单值同时用于两端。`dynamic` 保留运行时模式，`preserve-sign` 与 `positive-zero` 区分零符号。`nsz` 单独描述忽略零符号。函数可声明通用默认值，`flush_to_zero` 和 `allow_subnormal_ftz` 作用于对应运算。
 - `compilerinfra-dev inspect` 的 `exits.<出口>.semantic_references` 给出参考出处、有效值、覆盖来源和下游选项。`inspect-readiness` 同时列出参考缺失、未映射项、偏离及仍手写的路径。目标实现的合同校验读取实际指令及其数值属性。
-- BANG C 查除法操作的 `arcp` 和输入、输出次正规数许可来决定是否可选倒数乘法。只有 `arcp` 时，向量倒数乘法检查输入、倒数和结果的指数，特殊值与次正规数交给 SDK RN。输入和输出都允许冲零时可直接采用向量近似。严格标量商使用 SDK RN。严格向量商用倒数和 Newton 修正产生候选，由精确余数认证双侧舍入边界，未通过的 lane 调 SDK 标量 RN，随后收窄到 FP16 时，保留次正规数或零符号的路径调用 SDK RN 转换。默认许可见 KIR 的 `division` 登记，实际调用可在 `bangc@callable` 检查。[数值参考](../../levels/algorithm/kir/lowering/Numerics.cpp) · [目标合同](../../exits/bangc/ir/Implementations.cpp)
+- BANG C 查除法操作的 `arcp` 和输入、输出次正规数许可来决定是否可选倒数乘法。只有 `arcp` 时，向量倒数乘法检查输入、倒数和结果的指数，特殊值与次正规数交给 SDK RN。输入和输出都允许冲零时可直接采用向量近似。严格标量商使用 SDK RN。严格向量商用倒数和 Newton 修正产生候选，由精确余数认证双侧舍入边界，未通过的 lane 调 SDK 标量 RN，随后收窄到 FP16 时，保留次正规数或零符号的路径调用 SDK RN 转换。默认许可见 KIR 的 `division` 登记，实际调用可在 `bangc@callable` 检查。[数值参考](https://github.com/Tianchen-ai/Intent/blob/main/levels/algorithm/kir/lowering/Numerics.cpp) · [目标合同](https://github.com/Tianchen-ai/Intent/blob/main/exits/bangc/ir/Implementations.cpp)
 - **作者意图对齐原则**：作者程序只应在算法确实依赖固定顺序时使用 `I.ordered` / `I.ordered_sum`（如 `csr_spmv`、`cholesky`、`triangular_solve`、状态递推 `gated_delta`/`causal_linear_attention`/`selective_state_scan`/`retention_recurrence`、稳定基数重排 `radix_pass` 及保序 top-k 选择 `topk_rows`）；无顺序依赖的分段、窗口或散射求和（如 `jagged_mean` 的 `I.segment_sum`、`causal_convolution` 与 split-K `merge_splits`/`merge_grouped` 的 `I.fold`，以及第 7 组 `sliding_window_attention`、`alibi_attention`、`cross_entropy`、`attention_unscaled_max`、`embedding_bag` 与含重复索引散射累加 `index_add` 的 `I.fold` 归约——对应 `torch.index_add_` 默认非确定性 `atomicAdd` 口径）一律使用可重结合原语，CPU 维持无锁多核尾轴 SIMD 累加，MLU 与 GPU 自动获得并行散射累加或分段合并收益。核查全部 30 个 V1 同名作者程序与第 7 组程序后：V1 作者显式声明 `approximate=True` 的操作（`swiglu`、前反向 `attention`、`paged_decode`/`paged_partials`/`merge_log2_splits`、`grouped_flash_decode`、`paged_mla_decode_partials`）均直接用 `I.fdiv(..., approximate=True)` 与 `I.exp2(..., approximate=True)` 表达为 op 级 `afn,arcp` / `afn` 标志（次正规数冲零仅由函数级 `"denormal-fp-math"` 控制，不与 `nsz` 混用）；V1 未声明近似的算子（如 `softmax`、`adamw`、`layer_norm`、`rms_norm`）保持默认严格语义（`none`，对应 IEEE RN `div_rn`/`sqrt_rn`）。
 
 ## 访问、成员与 effects 的验证合同
@@ -261,6 +261,14 @@ order 是操作属性，拒绝表外组合；一个逻辑原子地址上存在�
 捕获结果按顺序保存 `workspace/output` 声明、显式 `I.fill(view, value)`、kernel 调用及返回的输出结构。kernel 符号、调用结构和输出个数在捕获完成时确定；地址、维度以及由维度求出的工作区尺寸可延迟到 prepare 求值。例如 MoE 可在四次调用前记录三次有序 fill，多输出可返回原有视图的 tuple。fill 要求目标可写、值符合目标元素类型，覆盖指定视图的逻辑域，是作者调用序列中的可见写入。
 
 验证每个使用者的输入由调用实参、初始化或此前写入供给，依赖顺序覆盖读写冲突。新 workspace 未承诺初值；prepare 只绑定和分配，compile 只构建，fill 随 launch 执行。workspace 从分配到最后一次相关读写完成前保持有效；异步出口按队列依赖延迟释放，多输出的所有权随返回对象保留。根据设备计数选择下一次 host 调用或在捕获时读取 tensor 内容均超出此合同；数据相关的算法循环、分支和提前终止在 kernel IR 中表达。
+
+### 成员间共享
+
+每个出口从 KIR 的规范化成员取得同一份表达式描述。当前支持矩形行与列归约，以及矩形或因果域上的带权收缩。描述包含读写投影、归约初值与累加许可、舍入和函数精度。只有成员的可观察写入都被表示时，组合入口才尝试改变其执行结构。显式 `I.ordered` 保留原次序。
+
+`runtime/kir/binding/siblings.py` 按程序调用和 fill 的先后绑定工作区。两个相邻成员的输入按物理地址、类型、形状和步长合一，写区必须互斥。合法的生产者写入可直接转发给读取同一投影的消费者。若其他调用还要读取该工作区，下降时必须保留写回。`fold_domains.py` 将两份描述放到共同迭代轴上，按操作、数值语义和操作数顺序复用等价节点。
+
+出口针对已证明的图提出实现及独立执行和共享的成本。CPU 的收缩候选计入缓存、矩阵调用与部分和归并，BANG C 的行列候选计入 NRAM 占用、双缓冲和跨核流量。KIR 比较同一候选的两项成本，只构造胜出的实现。GPU 两次调用可直接通过已分配的工作区传值。`tuning_report()["sharing"]` 给出成员、实现及工作区去向。
 
 ## 对 V1 30 个登记程序的语言覆盖设计
 

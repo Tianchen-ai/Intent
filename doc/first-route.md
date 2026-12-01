@@ -29,4 +29,4 @@ python -m pip install torch triton
 4. 按 README 进入 `Intent-Bench`，先运行带 `--check-only` 的命令，再运行计时命令。`intent-v2:triton` 是本产品，`triton` 是独立参考实现；数值裁判另行执行。用 `--output-root` 指定的目录查看 `latest` 下本次运行的 `results.json`，检查各行的 `status`、`correctness`、`median_ms` 与 `samples_ms`。
 5. 留在 `Intent-Bench`，运行 README 的 Python API 示例。它提交相同设备、用例和参照，输出本次结果目录。
 
-[中文工具书](index.md) · [English handbook](index.en.md)
+[返回首页](index.md) · [查看工具书](manual.md) · [同语义计分板](scoreboard.md)

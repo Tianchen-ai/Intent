@@ -104,16 +104,16 @@ class Artifact:
         with self.lock:
             if self.library is None:
                 start = perf_counter()
-                import triton
+                import weft_core
                 from dataclasses import asdict
                 from weft_core.compiler import identity as weft_compiler_identity
-                from triton.backends.weft.toolchain import Toolchain
+                from weft_core.toolchain import Toolchain
 
                 toolchain = Toolchain.resolve({}, self.info).to_dict()
                 identity = [
                     "typed-host-with-runtime-v2",
                     asdict(self.info),
-                    triton.__version__,
+                    weft_core.__version__,
                     weft_compiler_identity(),
                     toolchain,
                     self.data,
@@ -129,6 +129,7 @@ class Artifact:
                         rows=self.data["rows"],
                     )
                 ]
+                os.environ.setdefault("KMP_BLOCKTIME", "25")
                 self.library = ct.CDLL(str(path / "host.so"))
                 if hasattr(self.library, "intent_last_error"):
                     err_fn = self.library.intent_last_error
@@ -138,11 +139,11 @@ class Artifact:
             return self.library.intent_entry
 
     def build(self, path):
-        import triton
+        from weft_core import compile_weftir
 
         source = path / "task.weftir"
         source.write_text(self.data["task"])
-        native = triton.compile(str(source), target=self.info)
+        native = compile_weftir(source, target=self.info)
         abi = native.metadata.single_instance_abi
         if (
             abi["symbol"] != self.data.get("native_symbol","row_task_instance")
@@ -198,7 +199,7 @@ class Artifact:
         )
         (path / "host.c").write_text(self.data["host"])
         # Use the local C toolchain to type-check the bridge against the actual exported prototype.
-        from triton.backends.weft.toolchain import Toolchain
+        from weft_core.toolchain import Toolchain
 
         tool = Toolchain.resolve({}, self.info)
         cc = self.host_compiler or tool.cc

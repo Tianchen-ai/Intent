@@ -1,0 +1,84 @@
+name: hardware tests
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Hardware label
+        type: choice
+        default: all
+        options: [all, gpu, x86, mlu, rvv]
+permissions:
+  contents: read
+
+jobs:
+  hardware:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        label: ${{ fromJSON(inputs.target && inputs.target != 'all' && format('["{0}"]', inputs.target) || '["gpu","x86","mlu","rvv"]') }}
+    runs-on: [self-hosted, linux, '${{ matrix.label }}']
+    timeout-minutes: 180
+    env:
+      TARGET: ${{ matrix.label }}
+    steps:
+      # Shell checkout also works on native riscv64, without a bundled Node runtime.
+      - name: Check out sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          root=$(mktemp -d "$RUNNER_TEMP/hardware.XXXXXXXX")
+          echo "CI_ROOT=$root" >> "$GITHUB_ENV"
+          cd "$root"
+          git init -q Intent
+          git -C Intent fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C Intent checkout -q --detach FETCH_HEAD
+          git clone -q --depth=1 --branch main https://github.com/Tianchen-ai/compilerinfra.git
+      - name: Install the native compiler and test the target
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CI_ROOT"
+          case "$TARGET" in
+            gpu) base=${CI_GPU_PYTHON:-python3} ;;
+            x86) base=${CI_X86_PYTHON:-python3} ;;
+            mlu) base=${CI_MLU_PYTHON:-python3} ;;
+            rvv) base=${CI_RVV_PYTHON:-python3} ;;
+          esac
+          "$base" -m venv --system-site-packages venv
+          site_dir=$(venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          "$base" -c 'import site; print("import site; " + "; ".join("site.addsitedir(%r)" % p for p in site.getsitepackages()))' > "$site_dir/device-sdk.pth"
+          . venv/bin/activate
+          python -m pip install ./compilerinfra/python pytest
+          if [[ "$TARGET" == x86 ]]; then
+            python -m pip install ./compilerinfra/bench
+          fi
+          cmake -S compilerinfra -B sdk-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCOMPILERINFRA_LINK_MLIR_DYLIB=OFF -DBUILD_TESTING=OFF \
+            -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$CI_ROOT/sdk"
+          cmake --build sdk-build --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
+          cmake --install sdk-build
+          export CMAKE_PREFIX_PATH="$CI_ROOT/sdk${ONEDNN_ROOT:+:$ONEDNN_ROOT}${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+          python -m pip install ./Intent
+          unset INTENTDSL_LIBRARY
+          export INTENT_ROOT="$CI_ROOT/Intent"
+          INTENTDSL_LIBRARY=$(python -c 'import intentdsl; print(intentdsl.library_path().resolve(strict=True))')
+          export INTENTDSL_LIBRARY
+          cd Intent
+          case "$TARGET" in
+            gpu) python -c 'import torch, triton, cuda.tile; assert torch.cuda.is_available()'; tests=(test/gpu test/linalg test/reductions/test_histogram_keys.py::test_histogram_key_conversion) ;;
+            mlu) python -c 'import torch, torch_mlu; assert torch.mlu.is_available()'; tests=(test/dsa test/reductions/test_histogram_keys.py::test_bangc_histogram_all_filter_groups_and_tail) ;;
+            x86) export CUDA_VISIBLE_DEVICES=""; python -c 'import torch, weft_core'; tests=(test/cpu test/kir) ;;
+            rvv) tests=(test/kir/test_permissions_ir.py test/cpu/test_cpu_lowering.py::test_cpu_address_op_interface_rejects_stride_product_overflow) ;;
+          esac
+          python -m pytest "${tests[@]}"
+      - name: Release build space
+        if: always() && env.CI_ROOT != ''
+        shell: bash
+        run: |
+          case "$CI_ROOT" in "$RUNNER_TEMP"/hardware.*) rm -rf -- "$CI_ROOT" ;; *) exit 1 ;; esac

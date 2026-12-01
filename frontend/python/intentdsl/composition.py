@@ -18,9 +18,47 @@ class Program:
     returns: tuple
     multiple: bool
 
+    def jit(self, backend=None, **kwargs):
+        from . import _cached_jit
+
+        return _cached_jit(self, backend=backend, **kwargs)
+
+    def prepare(self, *args, backend=None, **kwargs):
+        from . import _default_backend_for_args
+
+        return self.jit(backend or _default_backend_for_args(args, kwargs)).prepare(
+            *args, **kwargs
+        )
+
+    def warmup(self, *args, backend=None, **kwargs):
+        from . import _default_backend_for_args
+
+        return self.jit(backend or _default_backend_for_args(args, kwargs)).warmup(
+            *args, **kwargs
+        )
+
+    def register_autograd(self, backward, *, backend=None, setup_context=None):
+        return self.jit(backend or "triton").register_autograd(
+            backward, setup_context=setup_context
+        )
+
+    def __call__(self, *args, backend=None, **kwargs):
+        from . import _default_backend_for_args
+
+        return self.jit(backend or _default_backend_for_args(args, kwargs))(
+            *args, **kwargs
+        )
+
 
 _arithmetic = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
                ast.FloorDiv: operator.floordiv}
+
+
+def _is_host_scalar(value):
+    tv = type(value)
+    if tv in (int, float):
+        return True
+    return tv.__module__.startswith("torch") and tv.__name__ in ("SymInt", "SymFloat")
 
 
 def _scalar(expr, known, owner):
@@ -29,7 +67,7 @@ def _scalar(expr, known, owner):
     if isinstance(expr, ast.Name) and expr.id in known:
         def scalar(values):
             value = values[expr.id]
-            if type(value) not in (int, float):
+            if not _is_host_scalar(value):
                 raise TypeError(f"{expr.id} is not a host scalar")
             return value
         return scalar
@@ -44,7 +82,7 @@ def _scalar(expr, known, owner):
             return lambda values: values[fn.value.id].shape[axis]
         if spelling(fn, owner) == "ceildiv" and len(expr.args) == 2:
             left, right = (_scalar(x, known, owner) for x in expr.args)
-            return lambda values: -(-left(values) // right(values))
+            return lambda values: (left(values) + right(values) - 1) // right(values)
     if isinstance(expr, ast.BinOp) and type(expr.op) in _arithmetic:
         left, right = (_scalar(x, known, owner) for x in (expr.left, expr.right))
         return lambda values: _arithmetic[type(expr.op)](left(values), right(values))
@@ -147,9 +185,44 @@ class ProgramKernel:
         target = compiler.runtime(backend, "binding.target").Target
         self.submit = target.submit
         self.compose = getattr(target, "compose", None)
-        self.compose_siblings = getattr(target, "compose_siblings", None)
+        self.realize = getattr(target, "realize_sharing", None)
+        self.finish = getattr(target, "finish_team", None)
         self.kernels = {s[1]: Kernel(compiler, s[1], backend, math_options=math_options)
                         for s in definition.steps if s[0] == "call"}
+
+        self.sharing = compiler.runtime("kir", "binding.siblings").MemberSharing(
+            definition.steps, definition.returns, self.kernels)
+        self.backend = backend
+        self._has_autograd = False
+        self._fast_table = {}
+        self._param_names = tuple(definition.signature.parameters)
+        self._torch_op = None
+        self._alloc_returns = ()
+        self._first_tensor_pos = None
+        from .compiler import _torch_mod
+
+        if _torch_mod is not None and hasattr(_torch_mod, "library"):
+            from .torch_ops import _analyze_program, build_program_torch_op
+
+            param_specs, _, _, _ = _analyze_program(self)
+            self._first_tensor_pos = next(
+                (i for i, (_, ty) in enumerate(param_specs) if ty is _torch_mod.Tensor),
+                None,
+            )
+            self._torch_op, self._alloc_returns = build_program_torch_op(self)
+
+    @property
+    def torch_op(self):
+        return self._torch_op
+
+    op = torch_op
+
+    def register_autograd(self, backward, *, setup_context=None):
+        from .torch_ops import register_autograd_on_target
+
+        return register_autograd_on_target(
+            self, backward, setup_context=setup_context
+        )
 
     def bind(self, *args, **kwargs):
         """Resolve author slots once for inspection, member replay or a full launch."""
@@ -175,11 +248,8 @@ class ProgramKernel:
                 steps.append((step[1], self.sequence.Fill(values[step[1]], step[2](values))))
             else:
                 kernel = self.kernels[step[1]]
-                inputs, outputs = [], []
-                for operand, spec in zip(step[2], kernel.args):
-                    value = values[operand] if isinstance(operand, str) else operand(values)
-                    (outputs if spec["direction"] == "Out" else inputs).append(value)
-                steps.append((step[1].name, BoundMember(kernel, tuple(inputs), tuple(outputs))))
+                inputs, outputs = self.sharing.bind_member(len(steps), values)
+                steps.append((step[1].name, BoundMember(kernel, inputs, outputs)))
         result = tuple(values[n] for n in self.definition.returns)
         return tuple(steps), result if self.definition.multiple else result[0]
 
@@ -191,22 +261,242 @@ class ProgramKernel:
         calls = [member.prepare() if isinstance(member, BoundMember) else member for _, member in steps]
         member_receipts = tuple(getattr(c, "receipt", None) for c in calls if hasattr(c, "receipt"))
         labels = [name for name, _ in steps]
+        decisions = []
         if self.compose and len(calls) == 2 and all(isinstance(member, BoundMember) for _, member in steps):
             # Only an internal allocation can disappear in a paired library call.
-            workspace = {step[1] for step in self.definition.steps
-                         if step[0] == "allocate" and step[1] not in self.definition.returns}
-            sites = [step for step in self.definition.steps if step[0] == "call"]
-            calls, labels = self.compose(calls, labels, sites, workspace)
-        if self.compose_siblings:
-            calls, labels = self.compose_siblings(calls, labels)
+            calls, labels = self.compose(calls, labels, self.sharing.sites, self.sharing.private)
+        if len(calls) == len(steps):
+            calls, labels, decisions = self.sharing.compose(
+                calls, labels, [m for _, m in steps], self.realize)
+            if self.finish:
+                calls = self.finish(calls)
         return self.sequence.PreparedSequence(
-            calls, labels, result, device, self.submit, Completion, member_receipts
+            calls, labels, result, device, self.submit, Completion, member_receipts, decisions
         )
 
     def run(self, *args, **kwargs):
+        if not kwargs:
+            from .compiler import _disjoint_storages, _fast_arg_token
+
+            tokens = []
+            tensors = []
+            is_torch = None
+            can_fast = True
+            for v in args:
+                tok = _fast_arg_token(v)
+                if tok is None:
+                    can_fast = False
+                    break
+                tokens.append(tok)
+                if tok[0] not in (int, float):
+                    t_flag = tok[0].__module__ == "torch"
+                    if is_torch is not None and is_torch != t_flag:
+                        can_fast = False
+                        break
+                    is_torch = t_flag
+                    tensors.append(v)
+            if can_fast and is_torch is not None and _disjoint_storages(tensors, is_torch):
+                import os
+
+                cpu_tok = (
+                    (tuple(sorted(os.sched_getaffinity(0))), os.environ.get("INTENT_CPU_THREADS", ""))
+                    if any(k.backend in ("weft", "mojo") for k in self.kernels.values())
+                    else None
+                )
+                fkey = (cpu_tok, tuple(tokens))
+                fast = self._fast_table.get(fkey)
+                if fast is not None:
+                    return fast(args)
+            else:
+                fkey = None
+        else:
+            fkey = None
+
         prepared = self.prepare(*args, **kwargs)
         prepared.execute()
-        return prepared.result()
+        res = prepared.result()
+
+        if fkey is not None:
+            runner = self._build_fast_runner(args, prepared)
+            if runner is not None:
+                self._fast_table[fkey] = runner
+        return res
+
+    def _build_fast_runner(self, sample_args, prepared):
+        if prepared.sharing and any(
+            d.get("implementation") == "private-contractions" for d in prepared.sharing
+        ):
+            return None
+        steps_meta, _ = self.bind(*sample_args)
+        if len(steps_meta) != len(prepared.steps):
+            return None
+        for (_, member), call in zip(steps_meta, prepared.steps):
+            if isinstance(member, BoundMember) and (
+                not hasattr(call, "launch_bound")
+                or "views" in call.artifact.data["domain"]
+            ):
+                return None
+
+        param_names = tuple(self.definition.signature.parameters)
+        first_tensor_idx = next(
+            i for i, v in enumerate(sample_args) if type(v) not in (int, float)
+        )
+        is_torch = type(sample_args[first_tensor_idx]).__module__ == "torch"
+        if is_torch:
+            import torch
+
+            capturing = (
+                getattr(sample_args[first_tensor_idx].device, "type", None) == "cuda"
+                and torch.cuda.is_current_stream_capturing()
+            )
+            if capturing:
+                return None
+            torch_views = self.views.torch_views
+        else:
+            torch_views = None
+
+        exec_plan = []
+        call_iter = iter(prepared.steps)
+        site_idx = 0
+        for step in self.definition.steps:
+            if step[0] == "allocate":
+                _, name, dtype, extents = step
+                sample_bound = dict(zip(param_names, sample_args))
+                for prev in exec_plan:
+                    if prev[0] == "alloc":
+                        sample_bound[prev[1]] = prev[4]
+                sh = tuple(get(sample_bound) for get in extents)
+                dt = torch_views.torch_dtype(dtype) if is_torch else dtype
+                placeholder = (
+                    self.views.torch_views.allocate(sh, dtype, sample_args[first_tensor_idx].device)
+                    if is_torch
+                    else self.views.numpy_views.allocate(sh, dtype, "cpu")
+                )
+                exec_plan.append(("alloc", name, sh, dt, placeholder))
+            elif step[0] == "fill":
+                _ = next(call_iter)
+                exec_plan.append(("fill", step[1], step[2]))
+                site_idx += 1
+            else:
+                call_obj = next(call_iter)
+                operands = self.sharing.sites[site_idx][2]
+                exec_plan.append(("call", call_obj, operands))
+                site_idx += 1
+
+        returns = self.definition.returns
+        multiple = self.definition.multiple
+        np_views = self.views.numpy_views
+
+        def run_fast(call_args):
+            dev = call_args[first_tensor_idx].device if is_torch else "cpu"
+            env = dict(zip(param_names, call_args))
+            for item in exec_plan:
+                kind = item[0]
+                if kind == "alloc":
+                    _, name, sh, dt, _ = item
+                    if is_torch:
+                        import torch
+
+                        env[name] = torch.empty(sh, dtype=dt, device=dev)
+                    else:
+                        env[name] = np_views.allocate(sh, dt, "cpu")
+                elif kind == "fill":
+                    _, dst_name, val_fn = item
+                    dst = env[dst_name]
+                    val = val_fn(env)
+                    if is_torch:
+                        self.views.torch_views.fill(dst, val)
+                    else:
+                        np_views.fill(dst, val)
+                else:
+                    _, call_obj, operands = item
+                    vals = tuple(
+                        env[op] if isinstance(op, str) else op(env) for op in operands
+                    )
+                    call_obj.launch_bound(vals)
+            return tuple(env[r] for r in returns) if multiple else env[returns[0]]
+
+        return run_fast
+
+    def warmup(self, *args, **kwargs):
+        """Compile and warm all program steps without mutating caller inputs."""
+        bound = self.definition.signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        safe_args = []
+        for v in bound.args:
+            if hasattr(v, "clone"):
+                safe_args.append(v.clone())
+            elif hasattr(v, "copy") and not isinstance(v, (int, float)):
+                safe_args.append(v.copy())
+            else:
+                safe_args.append(v)
+        safe_kwargs = {
+            k: (
+                v.clone()
+                if hasattr(v, "clone")
+                else (v.copy() if hasattr(v, "copy") and not isinstance(v, (int, float)) else v)
+            )
+            for k, v in bound.kwargs.items()
+        }
+        self.run(*safe_args, **safe_kwargs)
+        prepared = self.prepare(*safe_args, **safe_kwargs)
+        prepared.execute()
+        dev_type = getattr(prepared.device, "type", None)
+        if dev_type in ("cuda", "mlu"):
+            import torch
+
+            getattr(torch, dev_type).current_stream(prepared.device).synchronize()
+        return prepared
+
+    def _needs_torch_dispatcher(self, args):
+        from .compiler import _TORCH_TENSOR, _torch_mod
+
+        if self.backend == "bangc":
+            return True
+        if _torch_mod.compiler.is_compiling():
+            return True
+        first = args[self._first_tensor_pos]
+        if type(first) is not _TORCH_TENSOR or first.is_meta:
+            return True
+        if self._has_autograd and _torch_mod.is_grad_enabled():
+            for a in args:
+                if isinstance(a, _TORCH_TENSOR) and a.requires_grad:
+                    return True
+        if getattr(_torch_mod._C, "_is_any_torch_dispatch_mode", lambda: False)():
+            return True
+        return False
+
+    def __call__(self, *args, **kwargs):
+        from .compiler import _TORCH_TENSOR
+
+        if (
+            not kwargs
+            and len(args) == len(self._param_names)
+            and self._torch_op is not None
+            and self._first_tensor_pos is not None
+            and isinstance(args[self._first_tensor_pos], _TORCH_TENSOR)
+            and self._needs_torch_dispatcher(args)
+        ):
+            alloc_res = self._torch_op(*args)
+            if self._alloc_returns == self.definition.returns:
+                return alloc_res
+            alloc_seq = (
+                ()
+                if not self._alloc_returns
+                else (
+                    (alloc_res,)
+                    if len(self._alloc_returns) == 1
+                    else tuple(alloc_res)
+                )
+            )
+            alloc_iter = iter(alloc_seq)
+            param_map = dict(zip(self._param_names, args))
+            full = tuple(
+                param_map[r] if r in param_map else next(alloc_iter)
+                for r in self.definition.returns
+            )
+            return full if self.definition.multiple else full[0]
+        return self.run(*args, **kwargs)
 
 
 @dataclass(frozen=True)

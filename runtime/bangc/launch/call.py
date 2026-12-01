@@ -1,10 +1,13 @@
-from threading import RLock
-from runtime.kir.binding.completion import PreparedLaunch
+import hashlib
+import json
 from statistics import median
+from threading import RLock
 import torch
-from runtime.block.binding.grid import accepts, grid
 from runtime.bangc.cache.native import Native
 from runtime.kir.binding import byte_views
+from runtime.block.binding.grid import accepts, grid
+from runtime.kir.binding.completion import PreparedLaunch
+from runtime.kir.cache.disk import get_autotune, put_autotune
 
 
 class Artifact:
@@ -14,7 +17,20 @@ class Artifact:
         self.data = data
         self.variants = {}
         self.winners = {}
+        self._sha256 = None
         self.lock = RLock()
+
+    def sha256(self):
+        if self._sha256 is None:
+            raw = getattr(self, "emitted", None)
+            if not isinstance(raw, bytes):
+                raw = (
+                    raw.encode("utf-8")
+                    if isinstance(raw, str)
+                    else json.dumps(self.data, sort_keys=True).encode("utf-8")
+                )
+            self._sha256 = hashlib.sha256(raw).hexdigest()
+        return self._sha256
 
     def accepts(self, shape):
         return accepts(self.data["guard"], shape)
@@ -34,13 +50,24 @@ class Call(PreparedLaunch):
             shape,
         )
         self.arguments = self._args(self.values)
-        self.grid_sizes = {r["id"]:grid(artifact.data["grid"],shape,r)[0] for r in artifact.data["rows"]}
+        self.grid_sizes = {
+            r["id"]: grid(artifact.data["grid"], shape, r)[0]
+            for r in artifact.data["rows"]
+        }
         self._has_work = any(self.grid_sizes.values())
-        self._tensors = tuple(v for v in self.values if isinstance(v, torch.Tensor) or byte_views.accepts(v))
-        self._dev_idx = torch.device(self.device).index if isinstance(self.device, (str, torch.device)) else None
+        self._tensors = tuple(
+            v for v in self.values
+            if isinstance(v, torch.Tensor) or byte_views.accepts(v)
+        )
+        self._dev_idx = (
+            torch.device(self.device).index
+            if isinstance(self.device, (str, torch.device))
+            else None
+        )
         self._fast_fn = None
         self._fast_prefix = None
         self.records = []
+        self._compiled_all = False
         self.timings = {}
         self.selected = None
 
@@ -48,21 +75,31 @@ class Call(PreparedLaunch):
         self.selected = row
         rid = row["id"]
         self._fast_fn = self.artifact.variants[rid].launch
-        self._fast_prefix = (*self.arguments, *self.shape, self.grid_sizes[rid], row["tasks"])
+        self._fast_prefix = (
+            *self.arguments,
+            *self.shape,
+            self.grid_sizes[rid],
+            row["tasks"],
+        )
 
-    def compile(self):
-        if self.records:
-            return
+    def compile(self, *, only_row_id=None):
         a = self.artifact
+        if self._compiled_all or (only_row_id is not None and only_row_id in a.variants):
+            if len(a.data["rows"]) == 1 and self.selected is None:
+                self.timings = {a.data["rows"][0]["id"]: []}
+                self._bind_fast(a.data["rows"][0])
+            return
         with a.lock:
-            if self.records:
-                return
-            rows = a.data["rows"]
+            rows = (
+                [r for r in a.data["rows"] if r["id"] == only_row_id]
+                if only_row_id is not None
+                else a.data["rows"]
+            )
             report = []
             for row in rows:
                 i = row["id"]
-                hit = i in a.variants
-                if not hit:
+                mem_hit = i in a.variants
+                if not mem_hit:
                     a.variants[i] = Native(
                         a.data["source"],
                         row,
@@ -70,19 +107,25 @@ class Call(PreparedLaunch):
                         cnnl=bool(a.data.get("cnnl")),
                         fp_contract=a.data.get("fp_contract", "off"),
                     )
+                disk_or_mem_hit = mem_hit or getattr(a.variants[i], "cache_hit", False)
                 report.append(
                     dict(
                         row=i,
-                        seconds=0 if hit else a.variants[i].seconds,
-                        cache_hit=hit,
+                        seconds=0 if mem_hit else a.variants[i].seconds,
+                        cache_hit=disk_or_mem_hit,
                     )
                 )
-            self.records = report
-            if len(rows) == 1 and self.selected is None:
-                self.timings = {rows[0]["id"]: []}
-                self._bind_fast(rows[0])
+            if only_row_id is None:
+                self.records = report
+                self._compiled_all = True
+            elif not self.records:
+                self.records = report
+            if len(a.data["rows"]) == 1 and self.selected is None:
+                self.timings = {a.data["rows"][0]["id"]: []}
+                self._bind_fast(a.data["rows"][0])
 
     def compilation_report(self):
+        self.compile(only_row_id=None)
         return dict(candidate_count=len(self.artifact.data["rows"]), rows=self.records)
 
     def _args(self, values):
@@ -105,86 +148,162 @@ class Call(PreparedLaunch):
                 f"MLU row {row['id']} enqueue on {self.device} failed with CNRT status {status}"
             )
 
+    def _enqueue_fast(self):
+        prev = torch.mlu.current_device() if self._dev_idx is not None else None
+        switched = prev is not None and prev != self._dev_idx
+        if switched:
+            torch.mlu.set_device(self._dev_idx)
+        try:
+            stream = torch.mlu.current_stream(self.device)
+            status = self._fast_fn(*self._fast_prefix, stream.mlu_stream)
+            if status:
+                raise RuntimeError(
+                    f"MLU row {self.selected['id']} enqueue on {self.device} failed with CNRT status {status}"
+                )
+            for v in self._tensors:
+                v.record_stream(stream)
+        finally:
+            if switched:
+                torch.mlu.set_device(prev)
+
+    def launch_bound(self, values):
+        if not self._has_work:
+            return
+        prev = torch.mlu.current_device() if self._dev_idx is not None else None
+        switched = prev is not None and prev != self._dev_idx
+        if switched:
+            torch.mlu.set_device(self._dev_idx)
+        try:
+            stream = torch.mlu.current_stream(self.device)
+            rid = self.selected["id"]
+            c_args = self._args(values)
+            status = self._fast_fn(
+                *c_args,
+                *self.shape,
+                self.grid_sizes[rid],
+                self.selected["tasks"],
+                stream.mlu_stream,
+            )
+            if status:
+                raise RuntimeError(
+                    f"MLU row {rid} enqueue on {self.device} failed with CNRT status {status}"
+                )
+            for v in values:
+                if isinstance(v, torch.Tensor) or byte_views.accepts(v):
+                    v.record_stream(stream)
+        finally:
+            if switched:
+                torch.mlu.set_device(prev)
+
+    def _autotune_payload(self, dev_idx):
+        from runtime.bangc.binding.target import facts
+
+        return {
+            "schema": 1,
+            "exit": "bangc",
+            "artifact_sha256": self.artifact.sha256(),
+            "device_arch": facts(dev_idx),
+            "layout_guard": [
+                list(self.shape),
+                [[str(v.dtype), list(v.stride())] for v in self._tensors],
+            ],
+        }
+
     def enqueue(self):
         if self._fast_fn is not None:
             if not self._has_work:
                 return
-            if self._dev_idx is not None and torch.mlu.current_device() != self._dev_idx:
-                torch.mlu.set_device(self._dev_idx)
-            stream = torch.mlu.current_stream(self.device)
-            status = self._fast_fn(*self._fast_prefix, stream.mlu_stream)
-            if status:
-                raise RuntimeError(
-                    f"MLU row {self.selected['id']} enqueue on {self.device} failed with CNRT status {status}"
-                )
-            for v in self._tensors:
-                v.record_stream(stream)
-            return
-        self.compile()
-        if not self._has_work:
-            return
-        if self._fast_fn is not None:
-            if self._dev_idx is not None and torch.mlu.current_device() != self._dev_idx:
-                torch.mlu.set_device(self._dev_idx)
-            stream = torch.mlu.current_stream(self.device)
-            status = self._fast_fn(*self._fast_prefix, stream.mlu_stream)
-            if status:
-                raise RuntimeError(
-                    f"MLU row {self.selected['id']} enqueue on {self.device} failed with CNRT status {status}"
-                )
-            for v in self._tensors:
-                v.record_stream(stream)
+            self._enqueue_fast()
             return
         a = self.artifact
+        rows = a.data["rows"]
+        if len(rows) == 1:
+            self.compile(only_row_id=rows[0]["id"])
+            if not self._has_work:
+                return
+            self._enqueue_fast()
+            return
+        if not self._has_work:
+            return
         with torch.mlu.device(self.device):
             stream = torch.mlu.current_stream(self.device)
             if self.selected is None:
+                dev_idx = (
+                    self._dev_idx
+                    if self._dev_idx is not None
+                    else torch.mlu.current_device()
+                )
                 key = (
+                    (getattr(self.device, "type", "mlu"), dev_idx),
                     self.shape,
                     tuple((v.dtype, tuple(v.stride())) for v in self._tensors),
                 )
                 with a.lock:
-                    if key not in a.winners:
-                        rows = a.data["rows"]
-                        durations = {row["id"]: [] for row in rows}
-                        if len(rows) > 1:
-                            from runtime.kir.binding.trials import TrialBindings
-
-                            trials = TrialBindings(self.values, a.data["abi"])
-                            args = self._args(trials.values)
-                            for row in rows:
-                                trials.reset()
-                                self._enqueue(row, args, stream)
-                            for _ in range(3):
-                                for row in rows:
-                                    before, after = torch.mlu.Event(
-                                        enable_timing=True
-                                    ), torch.mlu.Event(enable_timing=True)
-                                    trials.reset()
-                                    before.record(stream)
-                                    self._enqueue(row, args, stream)
-                                    after.record(stream)
-                                    after.synchronize()
-                                    durations[row["id"]].append(
-                                        before.hardware_time(after)
-                                    )
-                            winner = min(rows, key=lambda r: median(durations[r["id"]]))
-                        else:
-                            winner = rows[0]
-                        a.winners[key] = winner, durations
-                    winner, self.timings = a.winners[key]
+                    mem_hit = a.winners.get(key)
+                if mem_hit is not None:
+                    winner, self.timings = mem_hit
+                    self.compile(only_row_id=winner["id"])
                     self._bind_fast(winner)
+                else:
+                    payload = self._autotune_payload(dev_idx)
+                    disk_hit = get_autotune(payload)
+                    if disk_hit is not None:
+                        winner_id, times = disk_hit
+                        winner = next(
+                            (r for r in rows if r["id"] == winner_id), None
+                        )
+                        if winner is not None:
+                            self.compile(only_row_id=winner_id)
+                            with a.lock:
+                                a.winners[key] = (winner, times)
+                            self.timings = times
+                            self._bind_fast(winner)
+                    if self.selected is None:
+                        self.compile(only_row_id=None)
+                        with a.lock:
+                            if key not in a.winners:
+                                durations = {row["id"]: [] for row in rows}
+                                from runtime.kir.binding.trials import TrialBindings
+
+                                trials = TrialBindings(self.values, a.data["abi"])
+                                args = self._args(trials.values)
+                                for row in rows:
+                                    trials.reset()
+                                    self._enqueue(row, args, stream)
+                                for _ in range(3):
+                                    for row in rows:
+                                        before, after = (
+                                            torch.mlu.Event(enable_timing=True),
+                                            torch.mlu.Event(enable_timing=True),
+                                        )
+                                        trials.reset()
+                                        before.record(stream)
+                                        self._enqueue(row, args, stream)
+                                        after.record(stream)
+                                        after.synchronize()
+                                        durations[row["id"]].append(
+                                            before.hardware_time(after)
+                                        )
+                                winner = min(
+                                    rows, key=lambda r: median(durations[r["id"]])
+                                )
+                                a.winners[key] = (winner, durations)
+                                put_autotune(payload, winner["id"], durations)
+                            winner, self.timings = a.winners[key]
+                            self._bind_fast(winner)
             self._enqueue(self.selected, self.arguments, stream)
             for v in self._tensors:
                 v.record_stream(stream)
 
     def bind_row(self, row_id):
         from copy import copy
-        self.compile()
-        row=copy(self)
+
+        self.compile(only_row_id=row_id)
+        row = copy(self)
         row._forced = True
-        sel=next((r for r in row.artifact.data["rows"] if r["id"]==row_id),None)
-        if sel is None:raise ValueError("unknown BANG C row")
+        sel = next((r for r in row.artifact.data["rows"] if r["id"] == row_id), None)
+        if sel is None:
+            raise ValueError("unknown BANG C row")
         row._bind_fast(sel)
         return row
 

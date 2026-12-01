@@ -1,11 +1,12 @@
 #include "compilerinfra/Proofs.h"
+#include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedGeometry.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
-#include "intentdsl/levels/execution/cpu/ir/PrefixContraction.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
+#include "intentdsl/levels/execution/cpu/ir/PrefixContraction.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/execution/cpu/ir/ScoreCache.h"
 #include "mlir/IR/IRMapping.h"
@@ -36,6 +37,14 @@ LogicalResult verifyOwnerLayouts(func::FuncOp fn, Operation &space,
                                  const TargetProfile &p) {
   auto facts = p.services.get<CallFacts>();
   auto grain = space.getAttrOfType<IntegerAttr>("cpu.grain");
+  if (auto parts = space.getAttrOfType<IntegerAttr>("cpu.column_partitions")) {
+    auto plan = facts ? kir::columnFold(space, *facts) : std::nullopt;
+    if (!plan || !grain || grain.getInt() != 1 ||
+        space.getAttr("cpu.column_rows") !=
+            Builder(fn.getContext()).getI64IntegerAttr(plan->rows) ||
+        !fitsColumnFold(*plan, parts.getInt(), *p.services.get<RowMachine>()))
+      return space.emitError("invalid partitioned column reduction");
+  }
   if (facts && failed(kir::verifyProjectedOwners(space, *facts)))
     return failure();
   int64_t limit = 256;
@@ -931,10 +940,17 @@ void ownerTasks(Unit &u) {
                 const TargetProfile &p) -> llvm::Error {
     int64_t limit = 256;
     if (auto d = dyn_cast<DictionaryAttr>(a)) {
-      if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_panel")) {
+      if (auto parts = d.getAs<IntegerAttr>("column_partitions")) {
+        auto fold = kir::columnFold(*o, *p.services.get<CallFacts>());
+        if (!fold || d.size() != 2 ||
+            d.get("grain") != Builder(o->getContext()).getI64IntegerAttr(1) ||
+            !cpu::fitsColumnFold(*fold, parts.getInt(),
+                                 *p.services.get<cpu::RowMachine>()))
+          return llvm::createStringError("invalid column reduction partition");
+      } else if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_panel")) {
         auto *facts = p.services.get<CallFacts>();
         auto plan =
-            cpu::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts);
+            kir::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts);
         auto *shape = facts->shapeOf(o->getOperands().back());
         auto axis =
             o->getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef().back();
@@ -1027,6 +1043,14 @@ void ownerTasks(Unit &u) {
                          const TargetProfile &p) -> llvm::Error {
     if (auto d = dyn_cast<DictionaryAttr>(c.value)) {
       auto w = d.getAs<IntegerAttr>("grain");
+      if (auto parts = d.getAs<IntegerAttr>("column_partitions")) {
+        if (!w || w.getInt() != 1 || c.topology != "split-column-fold" ||
+            c.id != "column-parts-" + std::to_string(parts.getInt()) ||
+            c.preconditions != std::vector<std::string>{"exclusive-output",
+                                                        "reassociable-fold"})
+          return llvm::createStringError("invalid split column candidate");
+        return llvm::Error::success();
+      }
       if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_panel")) {
         if (!w || tile.size() != 2 || c.topology != "product-panels" ||
             c.id != "product-" + std::to_string(tile[0]) + "x" +
@@ -1081,8 +1105,24 @@ void ownerTasks(Unit &u) {
                     Builder(o->getContext()).getI64IntegerAttr(w),
                     {"exclusive-output"}});
     auto *facts = p.services.get<CallFacts>();
+    if (auto fold = kir::columnFold(*o, *facts)) {
+      const auto &machine = *p.services.get<cpu::RowMachine>();
+      Builder b(o->getContext());
+      for (int64_t parts = 2; cpu::fitsColumnFold(*fold, parts, machine);
+           parts = std::min(parts * 2, machine.workers)) {
+        auto d = b.getDictionaryAttr(
+            {b.getNamedAttr("grain", b.getI64IntegerAttr(1)),
+             b.getNamedAttr("column_partitions", b.getI64IntegerAttr(parts))});
+        cs.push_back({"column-parts-" + std::to_string(parts),
+                      "split-column-fold",
+                      d,
+                      {"exclusive-output", "reassociable-fold"}});
+        if (parts == machine.workers)
+          break;
+      }
+    }
     if (auto fold =
-            cpu::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts)) {
+            kir::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts)) {
       auto engine =
           "exits/" + p.name +
           (fold->nativeBf16 ? "::onednn-brgemm-bf16" : "::onednn-brgemm-f16");
@@ -1165,20 +1205,29 @@ void ownerTasks(Unit &u) {
                         b.getDenseI64ArrayAttr(values));
         }
       }
+    // The paired realization can be cheaper even when neither independent
+    // member would select a product panel. Price it with the same machine facts.
+    if (fn->hasAttr("kir.sibling_fold")) {
+      SmallVector<double> rates;
+      for (auto name : {"vector", "read_16_mid_bw", "sync"}) {
+        auto *fact = p.services.facts.find(name);
+        if (!fact || !fact->value.getAsNumber())
+          break;
+        rates.push_back(*fact->value.getAsNumber());
+      }
+      if (rates.size() == 3 && llvm::all_of(rates, [](double r) { return r > 0; }))
+        fn->setAttr("cpu.fold_rates", b.getDenseF64ArrayAttr(rates));
+    }
     o->removeAttr("cpu.owner_choice");
     int64_t ownerBatch = 1;
     bool useBrgemm = false, usePV = false;
     if (auto d = dyn_cast<DictionaryAttr>(a)) {
-      if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_panel")) {
+      if (auto parts = d.getAs<IntegerAttr>("column_partitions")) {
+        o->setAttr("cpu.column_partitions", parts);
+        o->setAttr("cpu.column_rows",
+                   b.getI64IntegerAttr(kir::columnFold(*o, *f)->rows));
+      } else if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_panel")) {
         o->setAttr("cpu.fold_panel", tile);
-        SmallVector<double> rates;
-        for (auto name : {"vector", "read_16_mid_bw", "sync"}) {
-          auto *fact = p.services.facts.find(name);
-          if (!fact || !fact->value.getAsNumber()) break;
-          rates.push_back(*fact->value.getAsNumber());
-        }
-        if (rates.size() == 3)
-          fn->setAttr("cpu.fold_rates", b.getDenseF64ArrayAttr(rates));
       } else if (auto axis = d.getAs<IntegerAttr>("inner")) {
         o->setAttr("cpu.innermost_owner", axis);
         useBrgemm = d.contains("engine");

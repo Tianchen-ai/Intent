@@ -98,6 +98,27 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
               e.timeNs = issues * *lat + bytes / *bw;
             return e;
           }
+          if (auto plan = intentdsl::dsa::segmentedRowGather(fn, ctx.target)) {
+            bool batched = c.id == "segmented-row-gather";
+            double owners = std::max<int64_t>(1, plan->rows);
+            double avgBag = plan->totalIndices > 0
+                                ? double(plan->totalIndices) / owners
+                                : 1.0;
+            double chunks = std::ceil(owners / double(plan->offChunk));
+            double issues =
+                batched ? 1.0 + (2.0 * chunks +
+                                 std::ceil(owners / double(plan->outBatch))) /
+                                    owners
+                        : 3.0 + 2.0 * avgBag;
+            double bytes =
+                8.0 + avgBag * (4.0 + plan->width * 4.0) + plan->width * 4.0;
+            e.bottleneck = batched ? "pipelined indirect row gather"
+                                   : "synchronous per-index row gather";
+            e.terms["transfer_issues_per_owner"] = {issues, "count"};
+            if (bw && lat)
+              e.timeNs = issues * *lat + bytes / *bw;
+            return e;
+          }
           auto pf = intentdsl::dsa::panelFoldSupply(fn, ctx.target);
           if (pf && (c.id == "panel-fold" || c.id == "direct")) {
             double m = pf->rows;

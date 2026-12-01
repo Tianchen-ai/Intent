@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/block/ir/BucketRanges.h"
+#include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
@@ -9,7 +10,7 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 void orderedCost(Unit &u) {
   u.costModels.push_back(
-      {{"owner-issue", u.qualify("ordered-owners"), "1",
+      {{"owner-issue", u.qualify("ordered-owners"), "2",
         [](mlir::Operation *op, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -48,6 +49,48 @@ void orderedCost(Unit &u) {
           auto launch = intentdsl::quantity(ctx, "launch", "ns"),
                sync = intentdsl::quantity(ctx, "sync", "ns");
           auto span = choice.getAs<mlir::IntegerAttr>("span");
+          if (auto fold = intentdsl::block::columnFold(*op, *f);
+              fold && launch) {
+            auto bw = intentdsl::quantity(ctx, "read_1", "B/ns");
+            if (bw) {
+              auto h = choice.getAs<mlir::IntegerAttr>("height");
+              int64_t parts = h ? fold->rows / h.getInt() : 1;
+              double groups = blocks * parts;
+              double sm = std::max<int64_t>(1, f->participants);
+              auto utilization = [&](double grid) {
+                return std::min(1., grid / (4 * sm));
+              };
+              double bytes = fold->readBytes(parts, llvm::divideCeil(n, w));
+              // Count contiguous 32-bit load words covered by a warp for
+              // each matrix, before converting the narrow elements to FP32.
+              double sector =
+                  std::min(1., double(w * fold->narrowestMatrixElement) /
+                                   (caps->warpSize * sizeof(float)));
+              double partialBytes = fold->partialBytes(parts);
+              double active = utilization(groups);
+              if (h) {
+                if (auto regs =
+                        intentdsl::quantity(ctx, "register_file", "reg32")) {
+                  // A resident tile holds its expanded inputs and partial sum.
+                  double tileRegisters =
+                      double(h.getInt()) * w * (1 + fold->matrixReads);
+                  active = std::min(
+                      active,
+                      std::clamp(std::floor(*regs / tileRegisters), 1., 4.) /
+                          4.);
+                }
+              }
+              e.timeNs =
+                  *launch + (bytes / sector + partialBytes) / (*bw * active);
+              if (h)
+                *e.timeNs += *launch + (partialBytes + n * 4) /
+                                           (*bw * utilization(blocks));
+              else if (!span)
+                *e.timeNs += fold->rows * waves * sync.value_or(1.);
+              fold->record(e, parts);
+              return e;
+            }
+          }
           bool isMatrixFoldEarly =
               choice.getAs<mlir::StringAttr>("memory") == "matrix-fold";
           double issueGroups = std::ceil(

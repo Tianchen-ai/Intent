@@ -3,7 +3,7 @@
 namespace {
 struct ProductPanel {
   OrderedLowerer &l;
-  intentdsl::cpu::FoldProducts &p;
+  intentdsl::kir::FoldProducts &p;
   int64_t tokens;
   TaskTerm t;
   int64_t axes[3] = {};
@@ -113,7 +113,7 @@ struct ProductPanel {
 
 LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body, int64_t tokens,
                                 const intentdsl::CallFacts &facts) {
-  auto plan = intentdsl::cpu::foldProducts(l.space, l.fn, facts);
+  auto plan = intentdsl::kir::foldProducts(l.space, l.fn, facts);
   if (!plan)
     return l.space.emitError("cannot realize the selected fold panel");
   auto &p = *plan;

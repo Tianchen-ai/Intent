@@ -8,7 +8,17 @@ from textwrap import dedent
 from .completion import Completion
 from .signature import valid_denormal_mode
 
-__version__ = "2.1.0"
+try:
+    from importlib.metadata import version as _pkg_version
+
+    __version__ = _pkg_version("intentdsl")
+except Exception:
+    __version__ = "2.1.0"
+
+try:
+    from ._build_id import BUILD_ID
+except ImportError:
+    BUILD_ID = __version__
 
 
 class _Direction:
@@ -50,10 +60,46 @@ def from_buffer(data, *, shape, dtype, device):
     return copy(data, shape=shape, dtype=dtype, device=device)
 
 
+_DEFAULT_JITS = {}
+
+
+def _cached_jit(definition, *, backend=None, **kwargs):
+    resolved = backend or "triton"
+    if not kwargs:
+        key = (definition, resolved)
+        cached = _DEFAULT_JITS.get(key)
+        if cached is not None:
+            return cached
+        created = jit(definition, backend=resolved)
+        _DEFAULT_JITS[key] = created
+        return created
+    return jit(definition, backend=resolved, **kwargs)
+
+
 @dataclass(frozen=True)
 class Definition:
     name: str
     source: bytes
+
+    def jit(self, backend=None, **kwargs):
+        return _cached_jit(self, backend=backend, **kwargs)
+
+    def prepare(self, *args, backend=None, outputs=None, **kwargs):
+        ker = self.jit(backend or _default_backend_for_args(args, kwargs))
+        return ker.prepare(*args, outputs=outputs, **kwargs)
+
+    def warmup(self, *args, backend=None, outputs=None):
+        ker = self.jit(backend or _default_backend_for_args(args, {}))
+        return ker.warmup(*args, outputs=outputs)
+
+    def register_autograd(self, backward, *, backend=None, setup_context=None):
+        return self.jit(backend or "triton").register_autograd(
+            backward, setup_context=setup_context
+        )
+
+    def __call__(self, *args, outputs=None, backend=None):
+        ker = self.jit(backend or _default_backend_for_args(args, {}))
+        return ker(*args, outputs=outputs)
 
 
 _FPMATH_MODES = ("strict", "relaxed", "bf16", "fast")
@@ -204,3 +250,54 @@ def jit(
     if isinstance(definition, Program):
         return ProgramKernel(compiler, definition, backend, math_options=math_options)
     return Kernel(compiler, definition, backend, math_options=math_options)
+
+
+def _default_backend_for_args(args, kwargs):
+    import importlib.util
+
+    for v in (*args, *kwargs.values()):
+        if isinstance(v, (int, float, bool)) or v is None:
+            continue
+        dev = getattr(v, "device", None)
+        dev_type = getattr(dev, "type", str(dev) if dev is not None else "cpu")
+        if dev_type == "cuda":
+            return "triton"
+        if dev_type == "mlu":
+            return "bangc"
+        if dev_type == "cpu":
+            return "weft" if importlib.util.find_spec("weft_core") is not None else "mojo"
+    return "weft" if importlib.util.find_spec("weft_core") is not None else "mojo"
+
+
+def prepare(target, *args, backend=None, outputs=None, **kwargs):
+    """Prepare a compiled kernel or program call without mutating inputs."""
+    if hasattr(target, "torch_op"):
+        if outputs is not None:
+            return target.prepare(*args, outputs=outputs, **kwargs)
+        return target.prepare(*args, **kwargs)
+    resolved_backend = backend or _default_backend_for_args(args, kwargs)
+    compiled = _cached_jit(target, backend=resolved_backend)
+    if outputs is not None:
+        return compiled.prepare(*args, outputs=outputs, **kwargs)
+    return compiled.prepare(*args, **kwargs)
+
+
+def warmup(target, *args, backend=None, outputs=None, **kwargs):
+    """Compile, autotune, and warm device caches for a kernel or program."""
+    if hasattr(target, "torch_op"):
+        if outputs is not None:
+            return target.warmup(*args, outputs=outputs, **kwargs)
+        return target.warmup(*args, **kwargs)
+    resolved_backend = backend or _default_backend_for_args(args, kwargs)
+    compiled = _cached_jit(target, backend=resolved_backend)
+    if outputs is not None:
+        return compiled.warmup(*args, outputs=outputs, **kwargs)
+    return compiled.warmup(*args, **kwargs)
+
+
+def register_autograd(target, backward, *, backend=None, setup_context=None):
+    """Pair a forward IntentDSL kernel/program with an author-written backward."""
+    if hasattr(target, "torch_op"):
+        return target.register_autograd(backward, setup_context=setup_context)
+    compiled = _cached_jit(target, backend=backend or "triton")
+    return compiled.register_autograd(backward, setup_context=setup_context)

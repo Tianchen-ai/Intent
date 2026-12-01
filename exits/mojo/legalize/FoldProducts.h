@@ -1,7 +1,7 @@
 namespace {
 LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
                                 SmallVectorImpl<IRMapping> &lanes,
-                                intentdsl::cpu::FoldProducts &p, int64_t T,
+                                intentdsl::kir::FoldProducts &p, int64_t T,
                                 Operation *fn) {
   auto &b = l.b;
   auto loc = l.loc;

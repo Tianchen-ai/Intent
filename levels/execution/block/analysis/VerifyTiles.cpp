@@ -12,6 +12,27 @@ static llvm::ArrayRef<int64_t> shape(Type t) {
     return s.getShape();
   return {};
 }
+LogicalResult verifyCompanionStage(func::FuncOp stage, func::FuncOp main,
+                                   StringRef entryAttr, StringRef tileOp) {
+  auto startsWithTile = [&](func::FuncOp fn) {
+    return !fn.empty() && !fn.front().empty() &&
+           fn.front().front().getName().getStringRef() == tileOp;
+  };
+  if (!startsWithTile(stage) || !startsWithTile(main))
+    return stage.emitError("expected companion and main tile programs");
+  auto &pre = stage.front().front();
+  auto &consumer = main.front().front();
+  auto name = stage->getAttrOfType<StringAttr>(entryAttr);
+  auto mode = pre.getAttrOfType<StringAttr>("calling_convention");
+  if (name == "dequant_rhs" && mode == "split_dequant" &&
+      main->hasAttr("block.split_dequant"))
+    return success();
+  auto layout = pre.getAttrOfType<DenseI64ArrayAttr>("block.column_fold");
+  if (name == "column_partials" && mode == "column_partials" && layout &&
+      layout == consumer.getAttr("block.column_fold"))
+    return success();
+  return stage.emitError("companion stage disagrees with main tile program");
+}
 LogicalResult
 verifyTileProgram(func::FuncOp fn, const TargetProfile &profile,
                   llvm::function_ref<bool(Operation &)> canNarrowAddress) {
@@ -40,6 +61,12 @@ verifyTileProgram(func::FuncOp fn, const TargetProfile &profile,
         owners.getInt() != intentdsl::kir::ownerCount(&sp, *facts) ||
         (fs && (fs.getInt() < 2 || !llvm::isPowerOf2_64(fs.getInt()))))
       return sp.emitError("invalid owner grid");
+  } else if (mode == "column_partials") {
+    auto layout = sp.getAttrOfType<DenseI64ArrayAttr>("block.column_fold");
+    if (!layout || layout.size() != 4 || layout[0] <= 0 || layout[1] <= 0 ||
+        layout[2] <= 0 || layout[3] <= 0 || layout[0] % layout[2] ||
+        layout[1] % layout[3])
+      return sp.emitError("invalid partial reduction tile");
   } else if (mode == "split_dequant") {
     auto caps = profile.services.get<intentdsl::block::MatrixTarget>();
     auto ext = sp.getAttrOfType<DenseI64ArrayAttr>("block.dequant_extents");

@@ -1,18 +1,75 @@
 [build-system]
-requires = []
-build-backend = "pep517_backend"
-backend-path = ["cmake"]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "intentdsl"
-version = "2.1.0"
+dynamic = ["version"]
 description = "Multi-target native JIT compiler for typed Python tensor kernels and programs"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-dependencies = ["compilerinfra==0.6.0"]
+dependencies = ["compilerinfra==0.6.0", "numpy>=1.24"]
+
+[project.urls]
+Repository = "https://github.com/Tianchen-ai/Intent"
+Documentation = "https://tianchen-ai.github.io/Intent/"
+Issues = "https://github.com/Tianchen-ai/Intent/issues"
+
+[project.optional-dependencies]
+cuda = ["torch", "triton>=3.0"]
+cutile = ["cuda-tile"]
+cpu = ["weft-core>=0.2.0,<0.3", "triton-weft>=0.2.0,<0.3"]
+docs = ["mkdocs-material>=9.6,<10", "mkdocs-static-i18n>=1.3,<2", "tomli>=2,<3; python_version < '3.11'"]
 
 [project.scripts]
 intentdsl = "intentdsl.cli:main"
 intentdsl-compile = "intentdsl.cli:compile_main"
+
+[tool.scikit-build]
+experimental = true
+cmake.version = ">=3.22"
+cmake.build-type = "Release"
+cmake.args = [
+  "-DINTENTDSL_PORTABLE_BINARY=ON",
+  "-DINTENTDSL_WHEEL_BUILD=ON",
+  "-DCMAKE_INSTALL_LIBDIR:STRING=lib",
+]
+wheel.packages = ["frontend/python/intentdsl"]
+wheel.install-dir = "intentdsl/_bundled"
+wheel.py-api = "py3"
+install.strip = true
+sdist.exclude = [
+  ".git*",
+  ".work",
+  "build*",
+  "dist",
+  "site",
+  "__pycache__",
+  "*.egg-info",
+]
+
+[tool.scikit-build.metadata.version]
+provider = "version_provider"
+provider-path = "cmake"
+version = "2.1.0"
+
+[tool.cibuildwheel]
+build = "cp310-manylinux_x86_64"
+skip = ["*-musllinux_*"]
+build-verbosity = 1
+
+[tool.cibuildwheel.linux]
+archs = ["x86_64"]
+manylinux-x86_64-image = "manylinux_2_28"
+before-all = "bash {package}/cmake/cibw_before_all.sh {package}"
+repair-wheel-command = [
+  "auditwheel show {wheel}",
+  "auditwheel repair --only-plat --plat manylinux_2_28_x86_64 --exclude libintentdsl.so -w {dest_dir} {wheel}",
+]
+
+[tool.cibuildwheel.linux.environment]
+CI_RELEASE_BUILD = "1"
+INTENTDSL_RELEASE_BUILD = "1"
+CMAKE_ARGS = "-DCompilerInfra_DIR=/tmp/cibw-sdk/lib/cmake/CompilerInfra -DMLIR_DIR=/tmp/cibw-llvm/lib/cmake/mlir -DLLVM_DIR=/tmp/cibw-llvm/lib/cmake/llvm"

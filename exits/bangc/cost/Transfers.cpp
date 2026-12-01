@@ -113,7 +113,14 @@ void dmaCost(Unit &u) {
           double lanes = n * batch;
           op->walk([&](Operation *i) {
             auto code=i->getName().stripDialect();
-            bool guarded = code == "div" && approximateScratch(i) &&
+            bool scalarDivisor = false;
+            if (code == "div" && i->getNumOperands() >= 2) {
+              auto divisorType = dyn_cast<RankedTensorType>(
+                  i->getOperand(i->getNumOperands() - 1).getType());
+              scalarDivisor = !divisorType || divisorType.getRank() == 1;
+            }
+            bool guarded = code == "div" && !scalarDivisor &&
+                approximateScratch(i) &&
                 choice.contains("approximate_math") &&
                 !(allowsInputSubnormalFlush(i) && allowsOutputSubnormalFlush(i));
             if (!guarded && approximateScratch(i) &&
@@ -121,10 +128,6 @@ void dmaCost(Unit &u) {
               // Strict sqrt certifies candidates; reciprocal and fast sqrt use
               // only the vector traversals permitted by the effective IR flags.
               bool fast = choice.contains("approximate_math");
-              auto divisorType = dyn_cast<RankedTensorType>(
-                  i->getOperand(i->getNumOperands() - 1).getType());
-              bool scalarDivisor =
-                  code == "div" && (!divisorType || divisorType.getRank() == 1);
               double passes = fast ? (code == "sqrt" || scalarDivisor ? 1 : 2) : 6;
               mathPasses += passes;
               if (auto rate = intentdsl::quantity(ctx, "compute", "lane/ns")) {

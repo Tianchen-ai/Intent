@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/intentdsl"
+git_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
+repo_root="$(git rev-parse --show-toplevel)"
+push_lines="$(cat)"
+
+if [ -z "$push_lines" ]; then
+  exit 0
+fi
+
+gitleaks_bin=""
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks_bin="$(command -v gitleaks)"
+elif [ -x "$cfg_dir/bin/gitleaks" ]; then
+  gitleaks_bin="$cfg_dir/bin/gitleaks"
+elif [ -x "$HOME/.config/intentdsl/bin/gitleaks" ]; then
+  gitleaks_bin="$HOME/.config/intentdsl/bin/gitleaks"
+fi
+
+if [ -z "$gitleaks_bin" ]; then
+  echo "[pre-push] error: gitleaks not found in PATH or $cfg_dir/bin/gitleaks" >&2
+  exit 1
+fi
+
+gitleaks_args=(git --no-banner --redact=100 --max-archive-depth=2 --max-decode-depth=2)
+if [ -f "$cfg_dir/gitleaks.toml" ]; then
+  gitleaks_args+=("--config=$cfg_dir/gitleaks.toml")
+fi
+
+zero_sha="0000000000000000000000000000000000000000"
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+  [ -z "${local_sha:-}" ] && continue
+  [ "$local_sha" = "$zero_sha" ] && continue
+  if [ "$remote_sha" = "$zero_sha" ]; then
+    if git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+      log_range="refs/remotes/origin/main..$local_sha"
+    else
+      log_range="$local_sha"
+    fi
+  else
+    log_range="$remote_sha..$local_sha"
+  fi
+  if [ -n "$(git rev-list $log_range)" ]; then
+    "$gitleaks_bin" "${gitleaks_args[@]}" "--log-opts=$log_range" "$repo_root"
+  fi
+done <<< "$push_lines"
+echo "[pre-push] gitleaks OK." >&2
+
+has_wordlist=0
+for wl in redactions-v1.txt bench-redactions-v1.txt weft-redactions-v1.txt; do
+  if [ -f "$cfg_dir/$wl" ]; then
+    has_wordlist=1
+    break
+  fi
+done
+
+if [ -x "$cfg_dir/privacy_scan.py" ] && [ "$has_wordlist" -eq 1 ]; then
+  printf '%s\n' "$push_lines" | "$cfg_dir/privacy_scan.py" pre-push "$git_dir" "$@"
+else
+  echo "[pre-push] private wordlist not found in $cfg_dir; skipping privacy_scan.py." >&2
+fi

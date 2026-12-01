@@ -195,6 +195,8 @@ inline llvm::json::Object publishDomain(mlir::func::FuncOp fn) {
         fn->getAttrOfType<mlir::StringAttr>("kir.public_abi").getValue());
     domain["public_abi"] = std::move(*signature);
   }
+  if (auto summary = fn->getAttrOfType<mlir::StringAttr>("kir.sibling_fold"))
+    domain["sibling_fold"] = summary.str();
   return domain;
 }
 } // namespace intentdsl

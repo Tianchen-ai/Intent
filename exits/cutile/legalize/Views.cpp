@@ -1646,16 +1646,10 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
       return failure();
   bool isSplitModule = fns.size() == 2;
   auto matrix = fns.back();
-  if (isSplitModule) {
-    auto dqFn = fns.front();
-    if (dqFn->getAttrOfType<StringAttr>("ct_src.entry") != "dequant_rhs" ||
-        dqFn.front().front().getName().getStringRef() !=
-            "ct_src.tile_program" ||
-        dqFn.front().front().getAttrOfType<StringAttr>("calling_convention") !=
-            "split_dequant" ||
-        !matrix->hasAttr("block.split_dequant"))
-      return dqFn.emitError("invalid cuTile split dequantization module");
-  }
+  if (isSplitModule &&
+      failed(intentdsl::block::verifyCompanionStage(
+          fns.front(), matrix, "ct_src.entry", "ct_src.tile_program")))
+    return failure();
   if (!callable) {
     if (!llvm::hasSingleElement(module.getBody()->getOperations()))
       return failure();

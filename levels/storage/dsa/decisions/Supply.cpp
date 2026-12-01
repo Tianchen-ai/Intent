@@ -29,7 +29,7 @@ struct Footprint {
             cast<MemRefType>(op.getOperand(0).getType()).getElementTypeBitWidth(),
             8u);
       }
-      if (code == "reduce" || code == "exp") {
+      if (code == "reduce") {
         f.collectiveBytes = std::max<int64_t>(f.collectiveBytes, reductionScratch);
       } else if (code == "summary_reduce") {
         f.collectiveBytes =
@@ -40,7 +40,7 @@ struct Footprint {
             8u);
         f.collectiveBytes = std::max<int64_t>(f.collectiveBytes, elemBytes);
       } else if (op.getNumResults() == 1) {
-        if(code=="scan_sum")f.collectiveBytes=std::max<int64_t>(f.collectiveBytes,reductionScratch);
+        if(code=="exp" || code=="scan_sum")f.collectiveBytes=std::max<int64_t>(f.collectiveBytes,reductionScratch);
         if(code=="atomic_add_at")f.collectiveBytes=std::max<int64_t>(f.collectiveBytes,8);
         if(code=="key_counts" || code=="sum_columns")
           f.collectiveBytes=std::max<int64_t>(f.collectiveBytes,cast<MemRefType>(op.getOperand(0).getType()).getElementTypeBitWidth()/8);
