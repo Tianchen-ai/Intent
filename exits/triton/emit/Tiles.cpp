@@ -24,6 +24,7 @@ std::string dtype(Type t) {
     return "tl.bfloat16";
   if (t.isF16())
     return "tl.float16";
+  if (isa<Float8E5M2Type>(t)) return "tl.float8e5";
   if (isa<Float8E4M3FNType>(t))
     return "tl.float8e4nv";
   if (t.isF32())
@@ -98,7 +99,7 @@ TerminalPrinter tilePrinter() {
   leaf("triton_src.scaled_mma", [](const LocalOpView &v) {
     auto fmtAttr = v.attrOfType<StringAttr>("format");
     bool fp4 = fmtAttr && fmtAttr.getValue() == "e2m1";
-    std::string fmt = fp4 ? "'e2m1'" : "'e4m3'";
+    std::string fmt = fp4 ? "'e2m1'" : isa<Float8E5M2Type>(getElementTypeOrSelf(v.operandType(0))) ? "'e5m2'" : "'e4m3'";
     std::string lhs =
         fp4 ? (v.operand(0).str() + ".to(tl.uint8)") : v.operand(0).str();
     std::string rhs =
@@ -181,14 +182,14 @@ TerminalPrinter tilePrinter() {
   });
   leaf("triton_src.tile_read", [](const LocalOpView &v) {
     auto e = getElementTypeOrSelf(v.resultType(0));
-    bool fp8 = isa<Float8E4M3FNType>(e);
+    bool fp8 = isa<Float8E4M3FNType,Float8E5M2Type>(e);
     auto evict = v.attrOfType<StringAttr>("eviction_policy");
     std::string evictArg =
         evict ? (",eviction_policy='" + evict.getValue().str() + "'") : "";
     return ("tl.load(" + v.operand(0) +
             (fp8 ? ".to(tl.pointer_type(tl.uint8))" : e.isSignlessInteger(8) ? ".to(tl.pointer_type(tl.int8))" : "") + "+" + v.operand(1) +
             (v.numOperands() == 3 ? ",mask=" + v.operand(2) + ",other=0" : "") +
-            evictArg + ")" + (fp8 ? ".to(tl.float8e4nv,bitcast=True)" : ""))
+            evictArg + ")" + (fp8 ? ".to("+dtype(e)+",bitcast=True)" : ""))
         .str();
   });
   leaf("triton_src.e8m0", [](const LocalOpView &v) {

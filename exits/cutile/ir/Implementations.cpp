@@ -75,7 +75,7 @@ LogicalResult matrix(Operation *o) {
     return failure();
   if (!scaled)
     return success((e.isInteger(8) || e.isF16() || e.isBF16() || e.isF32() ||
-                    isa<Float8E4M3FNType>(e)) &&
+                    isa<Float8E4M3FNType,Float8E5M2Type>(e)) &&
                    (o->getNumOperands() == 2 ||
                     o->getOperand(2).getType() == resTy));
   auto lsTy = dyn_cast<RankedTensorType>(o->getOperand(1).getType());
@@ -87,7 +87,7 @@ LogicalResult matrix(Operation *o) {
   auto g = intentdsl::kir::MX8Block::group;
   int64_t kElems = isFp4 ? x[1] * 2 : x[1];
   return success(
-      (isFp4 ? e.isInteger(8) : isa<Float8E4M3FNType>(e)) &&
+      (isFp4 ? e.isInteger(8) : isa<Float8E4M3FNType,Float8E5M2Type>(e)) &&
       (!fmtAttr || isFp4 || fmtAttr.getValue() == "e4m3") &&
       kElems > 0 && kElems % g == 0 &&
       o->getOperand(4).getType() == resTy &&
@@ -145,7 +145,7 @@ void registerContracts(Unit &unit) {
       tc.shape.operandRanks = {2, 2};
       tc.shape.resultRanks = {2};
       tc.operandTypes = {ScalarTypeKind::I8,  ScalarTypeKind::I32,
-                         ScalarTypeKind::F8E4M3FN, ScalarTypeKind::F16,
+                         ScalarTypeKind::F8E4M3FN, ScalarTypeKind::F8E5M2, ScalarTypeKind::F16,
                          ScalarTypeKind::BF16, ScalarTypeKind::F32};
       tc.resultTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
       tc.accumulatorTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
@@ -154,7 +154,7 @@ void registerContracts(Unit &unit) {
       tc.shape.maxOperands = 5;
       tc.shape.operandRanks = {2, 2, 2, 2, 2};
       tc.shape.resultRanks = {2};
-      tc.operandTypes = {ScalarTypeKind::F8E4M3FN, ScalarTypeKind::I8,
+      tc.operandTypes = {ScalarTypeKind::F8E4M3FN, ScalarTypeKind::F8E5M2, ScalarTypeKind::I8,
                          ScalarTypeKind::F32};
       tc.resultTypes = {ScalarTypeKind::F32};
       tc.accumulatorTypes = {ScalarTypeKind::F32};

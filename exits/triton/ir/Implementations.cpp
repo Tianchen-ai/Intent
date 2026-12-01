@@ -60,7 +60,7 @@ LogicalResult dotSignature(Operation *op) {
   auto acc = getElementTypeOrSelf(op->getResult(0).getType());
   bool type = element.isInteger(8)
                   ? acc.isInteger(32)
-                  : ((isa<Float8E4M3FNType>(element) || element.isBF16() ||
+                  : ((isa<Float8E4M3FNType,Float8E5M2Type>(element) || element.isBF16() ||
                       element.isF16() || element.isF32()) &&
                      acc.isF32());
   return success(
@@ -267,7 +267,7 @@ void tileContracts(Unit &unit) {
       tc.shape.operandRanks = {2, 2};
       tc.shape.resultRanks = {2};
       tc.operandTypes = {ScalarTypeKind::I8,  ScalarTypeKind::I32,
-                         ScalarTypeKind::F8E4M3FN, ScalarTypeKind::F16,
+                         ScalarTypeKind::F8E4M3FN, ScalarTypeKind::F8E5M2, ScalarTypeKind::F16,
                          ScalarTypeKind::BF16, ScalarTypeKind::F32};
       tc.resultTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
       tc.accumulatorTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
@@ -310,7 +310,7 @@ void tileContracts(Unit &unit) {
     tc.shape.maxResults = 1;
     tc.shape.operandRanks = {2, 2, 2, 2, 2};
     tc.shape.resultRanks = {2};
-    tc.operandTypes = {ScalarTypeKind::F8E4M3FN, ScalarTypeKind::I8,
+    tc.operandTypes = {ScalarTypeKind::F8E4M3FN, ScalarTypeKind::F8E5M2, ScalarTypeKind::I8,
                        ScalarTypeKind::F32};
     tc.resultTypes = {ScalarTypeKind::F32};
     tc.accumulatorTypes = {ScalarTypeKind::F32};
@@ -338,8 +338,8 @@ void tileContracts(Unit &unit) {
       int64_t kElems = isFp4 ? aTy.getDimSize(1) * 2 : aTy.getDimSize(1);
       bool elemOk = isFp4 ? (aTy.getElementType().isInteger(8) &&
                              bTy.getElementType().isInteger(8))
-                          : (isa<Float8E4M3FNType>(aTy.getElementType()) &&
-                             isa<Float8E4M3FNType>(bTy.getElementType()));
+                          : (isa<Float8E4M3FNType,Float8E5M2Type>(aTy.getElementType()) &&
+                             isa<Float8E4M3FNType,Float8E5M2Type>(bTy.getElementType()));
       return success(
           aTy.getRank() == 2 && bTy.getRank() == 2 && resTy.getRank() == 2 &&
           elemOk && (!fmtAttr || isFp4 || fmtAttr.getValue() == "e4m3") &&

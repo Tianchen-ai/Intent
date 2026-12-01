@@ -848,9 +848,7 @@ Value tritonScaledPanels(Tiles &t, MatrixAccess &p) {
     b.setInsertionPointAfter(branch);
     return branch.getResult(0);
   }
-  auto format = cast<intentdsl::kir::MX8Type>(
-                    p.dot.getAttrOfType<TypeAttr>("kir.storage").getValue())
-                    .getLayout();
+  auto format = intentdsl::kir::MX8Block{};
   int64_t m = p.tile[0], n = p.tile[1], k = p.tile[2], g = k / format.group;
   int64_t totalM = p.shape[0], totalN = p.shape[1], totalK = p.shape[2],
           totalGroups = totalK / format.group;

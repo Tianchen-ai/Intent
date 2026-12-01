@@ -25,6 +25,7 @@ std::string dtype(Type type) {
     return "ct.float16";
   if (type.isBF16())
     return "ct.bfloat16";
+  if (isa<Float8E5M2Type>(type)) return "ct.float8_e5m2";
   if (isa<Float8E4M3FNType>(type))
     return "ct.float8_e4m3fn";
   if (type.isIndex() || type.isInteger(64))

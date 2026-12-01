@@ -20,6 +20,7 @@ def Q8K : StorageFormat<"Q8K", "q8_k"> {
 def MX8 : StorageFormat<"MX8", "mx_e4m3_e8m0"> {
   let extraClassDeclaration = [{ ::intentdsl::kir::MX8Block getLayout() const { return {}; } }];
 }
+def MX8E5M2 : StorageFormat<"MX8E5M2", "mx_e5m2_e8m0">;
 def QuantFormat : TypeDef<Kir_Dialect, "QuantFormat"> {
   let mnemonic = "quant";
   let parameters = (ins "::mlir::StringAttr":$format);

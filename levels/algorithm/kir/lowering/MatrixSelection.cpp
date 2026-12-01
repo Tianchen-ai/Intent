@@ -14,7 +14,7 @@ bool full(Operation &op) {
 } // namespace
 // Legalize the value operations supported by a matrix execution region. The
 // existing target selector chooses a tile and instruction from axes and types.
-bool selectMatrix(func::FuncOp fn, StringRef dialect) {
+bool selectMatrix(func::FuncOp fn, StringRef dialect, bool nativeE5M2) {
   if (fn->hasAttr("kir.strict_numerics"))
     return false;
   static constexpr StringLiteral sides[] = {"lhs", "rhs"};
@@ -68,12 +68,14 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect) {
       } else {
         auto fmt = op.getAttrOfType<TypeAttr>("lhs_format");
         if (op.getAttr("rhs_format") != fmt ||
-            (!isa<E2M1Type, E4M3Type>(fmt.getValue())) ||
+            (!isa<E2M1Type, E4M3Type>(fmt.getValue()) && !(nativeE5M2 && isa<E5M2Type>(fmt.getValue()))) ||
             op.getAttrOfType<IntegerAttr>("group_size").getInt() != 32)
           return false;
-        if (isa<E4M3Type>(fmt.getValue()) &&
-            !isa<Float8E4M3FNType>(getElementTypeOrSelf(op.getOperand(0))))
-          return false;
+        for(unsigned i:{0u,2u}){
+          auto element=getElementTypeOrSelf(op.getOperand(i));
+          if((isa<E4M3Type>(fmt.getValue()) && !isa<Float8E4M3FNType>(element)) ||
+             (isa<E5M2Type>(fmt.getValue()) && !isa<Float8E5M2Type>(element)))return false;
+        }
       }
       dot = &op;
       values.insert(op.getResult(0));

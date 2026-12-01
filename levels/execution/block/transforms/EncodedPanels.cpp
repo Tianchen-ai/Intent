@@ -234,9 +234,7 @@ struct Panel {
         });
   }
   Value scaled() {
-    auto mx = cast<intentdsl::kir::MX8Type>(
-                  p.dot.getAttrOfType<TypeAttr>("kir.storage").getValue())
-                  .getLayout();
+    auto mx = intentdsl::kir::MX8Block{};
     auto a = p.dot.getOperand(0), sa = p.dot.getOperand(1),
          rhs = p.dot.getOperand(2);
     intentdsl::kir::RightScale right(p.dot);

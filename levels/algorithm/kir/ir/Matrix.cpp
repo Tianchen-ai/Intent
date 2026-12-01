@@ -56,6 +56,7 @@ LogicalResult verifyMatrixBody(func::FuncOp fn, Operation &domain,
         !(et.isF32() && dtype == "f32") &&
         !(et.isInteger(8) && (dtype == "u8" || dtype == "i8")) &&
         !(isa<Float8E4M3FNType>(et) && dtype == "f8e4m3fn") &&
+        !(isa<Float8E5M2Type>(et) && dtype == "f8e5m2" && (dialect=="block" || dialect=="ct_src" || dialect=="triton_src")) &&
         !(et.isInteger(32) && dtype == "i32"))
       return fn.emitError("invalid contraction carrier");
     if (s->getString("direction") != (v == output ? "Out" : "In"))
@@ -208,8 +209,8 @@ LogicalResult verifyMatrixBody(func::FuncOp fn, Operation &domain,
     } else if (name == "scaled_contract") {
       auto B = shapes.lookup(op.getOperand(2));
       if (A.size() != 3 || B.size() != 3 || A[2].getAsInteger().value_or(MX8Block::group) != MX8Block::group ||
-          B[1] != A[2] || A[1] != B[0] || dtype(a) != "f8e4m3fn" ||
-          dtype(op.getOperand(2)) != "f8e4m3fn" ||
+          B[1] != A[2] || A[1] != B[0] || (dtype(a) != "f8e4m3fn" && dtype(a)!="f8e5m2") ||
+          dtype(op.getOperand(2)) != dtype(a) ||
           dtype(op.getOperand(1)) != "u8" ||
           shapes.lookup(op.getOperand(1)) != Shape{A[0], A[1]} ||
           shapes.lookup(op.getOperand(3)) != Shape{B[2], A[1]} ||

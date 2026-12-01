@@ -2,6 +2,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/StorageLayout.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Types.h"
 
@@ -13,7 +14,11 @@ inline mlir::Type storageFormat(mlir::Operation &op) {
   auto code=op.getName().stripDialect();
   if(code=="q4k_dot")return Q4KType::get(op.getContext());
   if(code=="quantize_q8k")return Q8KType::get(op.getContext());
-  if(code=="scaled_contract")return MX8Type::get(op.getContext());
+  if(code=="scaled_contract"){
+    if(mlir::isa<mlir::Float8E5M2Type>(mlir::cast<mlir::ShapedType>(op.getOperand(0).getType()).getElementType()))
+      return MX8E5M2Type::get(op.getContext());
+    return MX8Type::get(op.getContext());
+  }
   if(code=="quant_contract") {
     if (auto fmt = op.getAttrOfType<mlir::StringAttr>("format"))
       if (lookupQuantFormat(fmt.getValue()))

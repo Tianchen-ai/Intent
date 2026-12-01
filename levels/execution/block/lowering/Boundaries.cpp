@@ -241,7 +241,8 @@ void bind(Unit &unit) {
               if (caps && !caps->independentWidths.empty()) width=caps->independentWidths.front();
               else if (caps && !caps->streamingWidths.empty()) width=caps->streamingWidths.front();
               else if(caps && !caps->rows.empty()) width=caps->rows.front().width;
-              intentdsl::kir::buildPanels(pm,"block",width);
+              bool nativeE5M2 = profile.implementations.count("exits/"+profile.name+"::scaled-mma");
+              intentdsl::kir::buildPanels(pm,"block",width,nativeE5M2);
             }
             if (phase=="formed") {
               intentdsl::kir::lowerPanelOwners(pm,"block",profile.services.get<intentdsl::CallFacts>());

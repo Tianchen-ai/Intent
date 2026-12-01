@@ -149,6 +149,7 @@ def native(kernel, backend, values, **constants):
             torch.cuda.synchronize(device)
         elif device.type == "mlu":
             torch.mlu.synchronize(device)
+        return data
 
 
 @pytest.mark.parametrize("backend", EXITS)
@@ -453,6 +454,44 @@ def test_histogram_stages(backend):
     native(examples.count_partitions, backend, [x, parts], span=8)
     native(examples.merge_counts, backend, [parts, out])
     torch.testing.assert_close(out, torch.bincount(x.long(), minlength=5).int())
+
+
+@I.kernel
+def mx_e5_mma(
+    a: I.In[I.f8e5m2, ("M", "G", 32)],
+    sa: I.In[I.u8, ("M", "G")],
+    b: I.In[I.f8e5m2, ("G", 32, "N")],
+    sb: I.In[I.u8, ("N", "G")],
+    out: I.Out[I.f32, ("M", "N")],
+):
+    out[:, :] = I.scaled_contract(
+        a[:, :, :],
+        sa[:, :],
+        b[:, :, :],
+        sb[:, :],
+        lhs_format=I.e5m2,
+        rhs_format=I.e5m2,
+        lhs_group_size=32,
+        rhs_group_size=32,
+    )
+
+
+@pytest.mark.parametrize("backend", ["triton", "cutile"])
+def test_native_e5m2_mma(backend):
+    import torch
+
+    device = device_for(backend)
+    gen = torch.Generator().manual_seed(19)
+    a = torch.randn((32, 4, 32), generator=gen).to(torch.float8_e5m2).to(device)
+    b = torch.randn((4, 32, 64), generator=gen).to(torch.float8_e5m2).to(device)
+    sa = torch.full((32, 4), 126, dtype=torch.uint8, device=device)
+    sb = torch.full((64, 4), 129, dtype=torch.uint8, device=device)
+    dst = torch.empty((32, 64), device=device)
+    p = native(mx_e5_mma, backend, [a, sa, b, sb, dst])
+    assert ("tl.dot_scaled" if backend == "triton" else "ct.mma_scaled") in p["source"]
+    torch.testing.assert_close(
+        dst, (a.float().flatten(1) @ b.float().flatten(0, 1)) * 2, rtol=0.003, atol=0.003
+    )
 
 
 def philox_reference(seed, index):

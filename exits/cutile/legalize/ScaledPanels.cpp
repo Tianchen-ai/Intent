@@ -192,9 +192,7 @@ Value scaledPanels(Tiles &t, MatrixAccess &p) {
     b.setInsertionPointAfter(branch);
     return branch.getResult(0);
   }
-  auto format = cast<intentdsl::kir::MX8Type>(
-                    p.dot.getAttrOfType<TypeAttr>("kir.storage").getValue())
-                    .getLayout();
+  auto format = intentdsl::kir::MX8Block{};
   auto m = p.tile[0], n = p.tile[1], k = p.tile[2], g = k / format.group;
   auto *dispatch = p.dot.getPrevNode();
   auto range = dispatch->getAttrOfType<DenseI64ArrayAttr>("interval");
