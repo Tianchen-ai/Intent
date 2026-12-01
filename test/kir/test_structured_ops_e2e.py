@@ -434,18 +434,40 @@ def test_gemm_epilogue(backend):
 
 
 @pytest.mark.parametrize("backend", EXITS)
+def test_private_counts_require_full_partitions(backend):
+    node = "cpu" if backend in ("weft", "mojo") else "block"
+
+    def form(partitions):
+        return compile_package(
+            examples.count_partitions,
+            [(17,), (partitions, 5)],
+            backend,
+            span=8,
+            through=node + "@formed",
+        )
+
+    assert node + ".count_keys" in form(3)
+    assert node + ".owner_space" in form(2)
+
+
+@pytest.mark.parametrize("backend", EXITS)
 def test_histogram_stages(backend):
     import torch
 
     device = device_for(backend)
     x = torch.tensor(
-        [3, 1, 2, 1, 4, 0, 2, 3, 1, 2, 0, 4, 1, 3, 0, 2, 0], dtype=torch.float32, device=device
+        [-0.75, 1.5, 2, 1, 4, 0, 2, 3, 1, 2, 0, 4, 1, 3, -1.25, 2, 7],
+        dtype=torch.float32,
+        device=device,
     )
     parts = torch.empty((3, 5), dtype=torch.int32, device=device)
     out = parts.new_empty(5)
     native(examples.count_partitions, backend, [x, parts], span=8)
     native(examples.merge_counts, backend, [parts, out])
-    torch.testing.assert_close(out, torch.bincount(x.long(), minlength=5).int())
+    keys = x.long()
+    torch.testing.assert_close(
+        out, torch.bincount(keys[(keys >= 0) & (keys < 5)], minlength=5).int()
+    )
 
 
 @I.kernel

@@ -1982,7 +1982,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
             algebra = true;
         }
         if (parallel) {
-          if (!selectIndexedRows(fn, parallel, dialect) &&
+          if (!selectIndexedRows(fn, parallel, dialect, facts ? &*facts : nullptr) &&
               failed(forall(fn, parallel)))
             return signalPassFailure();
           continue;

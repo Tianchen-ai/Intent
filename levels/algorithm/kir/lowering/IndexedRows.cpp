@@ -35,8 +35,110 @@ Value domainOf(Value range, unsigned axis) {
 struct Rows {
   OpBuilder b;
   StringRef dialect;
-  Value domain, iv, row;
+  Value domain, iv;
+  const CallFacts *facts;
+  Value row;
   DenseMap<Value, Value> mapped;
+  struct Count {
+    Operation *load, *reduce;
+    int64_t span;
+  };
+
+  // The private-bin intrinsic counts unit contributions with modular i32 add.
+  // A narrower key cast or an additional predicate must stay in the generic
+  // fold.
+  std::optional<Count> privateBins(Operation &op) {
+    if (!named(&op, "kir.reduce_by_key") || !facts ||
+        !getElementTypeOrSelf(op.getResult(0)).isInteger(32) ||
+        op.getAttrOfType<IntegerAttr>("axis").getInt() != 0 ||
+        axisOf(op.getOperand(2), 1) != domain)
+      return {};
+    auto uncast = [](Value v) {
+      auto *op = v.getDefiningOp();
+      return mapCode(op, "cast") && v.getType() == op->getOperand(0).getType()
+                 ? op->getOperand(0)
+                 : v;
+    };
+    if (!literal(uncast(op.getOperand(1)), 1) ||
+        !literal(uncast(op.getOperand(4)), 0))
+      return {};
+    auto &bb = op.getRegion(0).front();
+    auto combine = bb.back().getOperand(0).getDefiningOp();
+    if (bb.getOperations().size() != 2 || !mapCode(combine, "add") ||
+        !(combine->getOperand(0) == bb.getArgument(0) &&
+          combine->getOperand(1) == bb.getArgument(1)))
+      return {};
+    Value key = op.getOperand(0), data = key;
+    auto *pred = op.getOperand(3).getDefiningOp();
+    auto lower = [&](Value p) {
+      auto *cmp = p.getDefiningOp();
+      return mapCode(cmp, "ge") && cmp->getOperand(0) == key &&
+             literal(cmp->getOperand(1), 0);
+    };
+    auto upper = [&](Value p) {
+      auto *cmp = p.getDefiningOp();
+      return mapCode(cmp, "lt") && cmp->getOperand(0) == key &&
+             axisOf(cmp->getOperand(1), 1) == domain;
+    };
+    if (!literal(op.getOperand(3), 1) &&
+        !(mapCode(pred, "bit_and") &&
+          ((lower(pred->getOperand(0)) && upper(pred->getOperand(1))) ||
+           (lower(pred->getOperand(1)) && upper(pred->getOperand(0))))))
+      return {};
+    if (auto *toIndex = data.getDefiningOp();
+        mapCode(toIndex, "cast") && getElementTypeOrSelf(data).isIndex())
+      data = toIndex->getOperand(0);
+    if (auto *toInt = data.getDefiningOp();
+        mapCode(toInt, "cast") && getElementTypeOrSelf(data).isInteger(32) &&
+        getElementTypeOrSelf(toInt->getOperand(0)).isF32())
+      data = toInt->getOperand(0);
+    else if (!getElementTypeOrSelf(data).isInteger(32) &&
+             !getElementTypeOrSelf(data).isInteger(64))
+      return {};
+    auto *read = data.getDefiningOp();
+    if (!named(read, "kir.view_load") ||
+        read->getAttrOfType<StringAttr>("layout") != "d")
+      return {};
+    auto view = read->getOperand(0);
+    auto *slice = read->getOperand(1).getDefiningOp();
+    if (!named(slice, "kir.slice_domain") ||
+        slice->getAttrOfType<StringAttr>("bounds") != "lu" ||
+        axisOf(slice->getOperand(0), 0) != view)
+      return {};
+    // Prove disjoint, contiguous source spans [row*S, (row+1)*S).
+    auto product = [&](Value v, bool next) -> std::optional<int64_t> {
+      auto *mul = v.getDefiningOp();
+      if (!mapCode(mul, "mul"))
+        return {};
+      for (unsigned i : {0u, 1u}) {
+        Value x = mul->getOperand(i);
+        auto *constant = mul->getOperand(1 - i).getDefiningOp();
+        auto attr = named(constant, "kir.constant")
+                        ? constant->getAttrOfType<IntegerAttr>("value")
+                        : IntegerAttr();
+        if (!attr || attr.getInt() <= 0)
+          continue;
+        auto *plus = x.getDefiningOp();
+        if (next ? mapCode(plus, "add") && ((plus->getOperand(0) == iv &&
+                                             literal(plus->getOperand(1), 1)) ||
+                                            (plus->getOperand(1) == iv &&
+                                             literal(plus->getOperand(0), 1)))
+                 : x == iv)
+          return attr.getInt();
+      }
+      return {};
+    };
+    auto span = product(slice->getOperand(1), false);
+    if (!span || span != product(slice->getOperand(2), true))
+      return {};
+    auto *src = facts->shapeOf(view), *dst = facts->shapeOf(domain);
+    if (!src || src->size() != 1 || !dst || dst->size() != 2)
+      return {};
+    auto n = src->front().getAsInteger(), p = dst->front().getAsInteger();
+    if (!n || *n < 0 || !p || *p != (*n ? 1 + (*n - 1) / *span : 0))
+      return {};
+    return Count{read, &op, *span};
+  }
   Operation *inst(Operation *source, StringRef kind, ValueRange args,
                   TypeRange results, ArrayRef<NamedAttribute> attrs = {}) {
     OperationState s(source->getLoc(), (dialect + "." + kind).str());
@@ -122,8 +224,23 @@ struct Rows {
     return {};
   }
   bool body(Block &source) {
+    DenseMap<Operation *, Count> counts;
+    for (auto &op : source.without_terminator())
+      if (auto count = privateBins(op))
+        counts.try_emplace(count->load, *count);
     for (auto &op : source.without_terminator()) {
-      if (named(&op, "kir.atomic.rmw")) {
+      if (auto it = counts.find(&op); it != counts.end()) {
+        auto &count = it->second;
+        auto result = count.reduce->getResult(0);
+        mapped[result] =
+            inst(count.reduce, "count_keys", {op.getOperand(0), row},
+                 result.getType(),
+                 {b.getNamedAttr("span", b.getI64IntegerAttr(count.span))})
+                ->getResult(0);
+      } else if (named(&op, "kir.reduce_by_key")) {
+        if (!mapped.count(op.getResult(0)))
+          return false;
+      } else if (named(&op, "kir.atomic.rmw")) {
         if (op.getAttrOfType<StringAttr>("ordering") != "relaxed" ||
             op.getAttrOfType<StringAttr>("mode") != "add")
           return false;
@@ -167,13 +284,16 @@ struct Rows {
   }
 };
 } // namespace
-bool selectIndexedRows(func::FuncOp fn, Operation *loop, StringRef dialect) {
-  if (loop->getNumOperands() != 1 || !loop->walk([](Operation *op) {
-                                            return named(op, "kir.atomic.rmw")
-                                                       ? WalkResult::interrupt()
-                                                       : WalkResult::advance();
-                                          })
-                                          .wasInterrupted())
+bool selectIndexedRows(func::FuncOp fn, Operation *loop, StringRef dialect,
+                       const CallFacts *facts) {
+  if (loop->getNumOperands() != 1 ||
+      !loop->walk([](Operation *op) {
+             return (named(op, "kir.atomic.rmw") ||
+                     named(op, "kir.reduce_by_key"))
+                        ? WalkResult::interrupt()
+                        : WalkResult::advance();
+           })
+           .wasInterrupted())
     return false;
   for (auto &op : fn.front().without_terminator())
     if (&op != loop && !isMemoryEffectFree(&op))
@@ -182,8 +302,11 @@ bool selectIndexedRows(func::FuncOp fn, Operation *loop, StringRef dialect) {
   if (!domain || !isa<BlockArgument>(domain) ||
       cast<MemRefType>(domain.getType()).getRank() != 2)
     return false;
-  Rows rows{OpBuilder(loop), dialect, domain,
-            loop->getRegion(0).front().getArgument(0)};
+  Rows rows{OpBuilder(loop),
+            dialect,
+            domain,
+            loop->getRegion(0).front().getArgument(0),
+            facts};
   OperationState state(loop->getLoc(), (dialect + ".parallel").str());
   state.addOperands(domain);
   state.addRegion();

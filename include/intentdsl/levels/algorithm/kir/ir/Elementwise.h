@@ -22,7 +22,8 @@ struct MatrixFeatures {
   bool sparseRows = false;
 };
 bool selectMatrix(mlir::func::FuncOp, llvm::StringRef dialect, MatrixFeatures);
-bool selectIndexedRows(mlir::func::FuncOp, mlir::Operation *, llvm::StringRef dialect);
+bool selectIndexedRows(mlir::func::FuncOp, mlir::Operation *, llvm::StringRef dialect,
+                       const CallFacts *);
 void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width, MatrixFeatures = {});
 enum class MathTarget { Triton, CuTile, Weft, Mojo, BangC };
 void legalizeElementwise(mlir::OpPassManager &, MathTarget);
