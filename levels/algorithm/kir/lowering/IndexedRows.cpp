@@ -42,7 +42,7 @@ struct Rows {
   // A narrower key cast or an additional predicate must stay in the generic
   // fold.
   std::optional<Count> privateBins(Operation &op) {
-    if (!named(&op, "kir.reduce_by_key") || !facts ||
+    if (!named(&op, "kir.reduce_by_key") ||
         !getElementTypeOrSelf(op.getResult(0)).isInteger(32) ||
         op.getAttrOfType<IntegerAttr>("axis").getInt() != 0 ||
         !matchesExtent(op.getOperand(2), domain, 1, facts))
@@ -125,10 +125,10 @@ struct Rows {
     auto span = product(slice->getOperand(1), false);
     if (!span || span != product(slice->getOperand(2), true))
       return {};
-    auto *src = facts->shapeOf(view), *dst = facts->shapeOf(domain);
-    if (!src || src->size() != 1 || !dst || dst->size() != 2)
+    if (cast<MemRefType>(view.getType()).getRank() != 1 ||
+        cast<MemRefType>(domain.getType()).getRank() != 2)
       return {};
-    auto n = src->front().getAsInteger(), p = dst->front().getAsInteger();
+    auto n = boundExtent(view, 0, facts), p = boundExtent(domain, 0, facts);
     if (!n || *n < 0 || !p || *p != (*n ? 1 + (*n - 1) / *span : 0))
       return {};
     return Count{read, &op, *span};

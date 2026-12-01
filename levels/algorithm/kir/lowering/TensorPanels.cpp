@@ -591,7 +591,8 @@ LogicalResult verifyPanelProgram(func::FuncOp fn, StringRef dialect) {
           slice->getBlock() == loop.getBody();
     });
   }
-  if (!hasPanel && !fn->hasAttr("kir.strict_numerics") && fn->getAttrOfType<StringAttr>("kir.normalization")!="source")
+  auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
+  if (!hasPanel && !fn->hasAttr("kir.strict_numerics") && !(mode && mode == "source"))
     return program.emitError(
         "expected a state-carrying panel loop with tensor slices");
   return success();

@@ -50,8 +50,8 @@ bool segmentedSum(Operation *op) {
 }
 } // namespace
 bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
-  if (fn->hasAttr("kir.strict_numerics") ||
-      fn->getAttrOfType<StringAttr>("kir.normalization") == "source")
+  auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
+  if (fn->hasAttr("kir.strict_numerics") || (mode && mode == "source"))
     return false;
   Operation *store = nullptr;
   for (auto &op : fn.front().without_terminator()) {

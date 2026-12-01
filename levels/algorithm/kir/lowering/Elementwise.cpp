@@ -130,6 +130,15 @@ struct ScalarBuilder {
     StringRef n = entry.opcode, native = entry.native[unsigned(target)];
     auto args = map->getOperands();
     Value x = args.front();
+    // Weft's SIMD predicates are masks. Select numeric lane values before
+    // the signless carrier can be interpreted as an integer.
+    if (n == "cast" && target == MathTarget::Weft && in.isInteger(1) &&
+        isa<FloatType>(out)) {
+      auto lit = [&](double x) -> Value {
+        return b.create<arith::ConstantOp>(map->getLoc(), b.getFloatAttr(out, x));
+      };
+      return select(x, lit(1), lit(0));
+    }
     if (n == "cast")
       return castValue(x);
     if (in.isInteger(1) &&

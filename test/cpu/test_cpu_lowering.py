@@ -695,6 +695,32 @@ def test_weft_ordered_vectorizes_contiguous_inner_loops():
         assert "weft_host.task_if" not in ce_ir
 
 
+def test_weft_vectorized_class_reductions_execute():
+    import examples
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    library, _ = _require_compiler()
+    gen = torch.Generator().manual_seed(123)
+    scores = torch.randn((3, 37), generator=gen)
+    target = torch.rand(scores.shape, generator=gen)
+    target[:, ::3] = 0
+    log_probs, kl = I.jit(examples.log_softmax_kl, library=library, backend="weft").run(scores, target)
+    reference = scores.double().log_softmax(-1)
+    torch.testing.assert_close(log_probs, reference.float())
+    expected = torch.where(target > 0, target * (target.double().log() - reference), 0).sum(-1)
+    torch.testing.assert_close(kl, expected.float())
+
+    classes = torch.tensor([0, 16, 36], dtype=torch.int32)
+    scale = torch.tensor([0.5, -1., 2.])
+    logits = scores.bfloat16()
+    loss, grad = I.jit(examples.cross_entropy, library=library, backend="weft").run(logits, classes, scale)
+    p = logits.double().softmax(-1)
+    rows = torch.arange(len(classes))
+    torch.testing.assert_close(loss, -p[rows, classes.long()].log().float())
+    p[rows, classes.long()] -= 1
+    torch.testing.assert_close(grad, (p * scale[:, None]).bfloat16())
+
+
 def test_weft_ordered_tiled_contraction_extensions():
     """Weft Ordered 2D outer_contract handles scf.if causal, post-sub scale, affine bias and output FTZ, and stack-budgeted subDV strips."""
     library, Compiler = _require_compiler()

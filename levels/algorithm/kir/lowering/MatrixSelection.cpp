@@ -225,7 +225,8 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features) {
       if (auto dm = op->getAttr("denormal-fp-math"))
         next.addAttribute("denormal-fp-math", dm);
       auto flags = arith::FastMathFlags::reassoc;
-      if (fn->getAttrOfType<StringAttr>("kir.fp_contract") != "off")
+      auto contract = fn->getAttrOfType<StringAttr>("kir.fp_contract");
+      if (!contract || contract != "off")
         flags = flags | arith::FastMathFlags::contract;
       auto attr = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
       next.addAttribute(

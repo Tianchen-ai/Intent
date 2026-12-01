@@ -160,6 +160,7 @@ struct Element {
   Location loc;
   func::FuncOp fn;
   const CallFacts *facts;
+  StringRef dialect;
   bool invalid = false;
   struct Binding {
     Value scalar;
@@ -182,8 +183,9 @@ struct Element {
       ids.push_back(x.getAsOpaquePointer());
     return {block, v.getAsOpaquePointer(), std::move(ids)};
   }
-  Element(Operation *root, func::FuncOp fn, const CallFacts *facts)
-      : b(root), loc(root->getLoc()), fn(fn), facts(facts) {}
+  Element(Operation *root, func::FuncOp fn, const CallFacts *facts,
+          StringRef dialect)
+      : b(root), loc(root->getLoc()), fn(fn), facts(facts), dialect(dialect) {}
   Value index(int64_t n) { return b.create<arith::ConstantIndexOp>(loc, n); }
   Value error(Value v, StringRef msg) {
     if (!invalid)
@@ -611,8 +613,9 @@ struct Element {
         auto mul = b.create<arith::MulFOp>(loc, a, r);
         auto add = b.create<arith::AddFOp>(loc, acc, mul);
         auto flags = dot.getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+        auto contract = fn->getAttrOfType<StringAttr>("kir.fp_contract");
         if (!flags && !fn->hasAttr("kir.strict_numerics") &&
-            fn->getAttrOfType<StringAttr>("kir.fp_contract") != "off")
+            (!contract || contract != "off"))
           flags = arith::FastMathFlagsAttr::get(b.getContext(),
                                                 arith::FastMathFlags::contract);
         if (flags) {
@@ -1167,33 +1170,73 @@ struct Element {
         else
           stop = bound;
       }
-      return b
-          .create<scf::ForOp>(
-              loc, first, stop, index(1), ValueRange{init},
-              [&](OpBuilder &at, Location l, Value i, ValueRange carry) {
-                OpBuilder::InsertionGuard guard(b);
-                enter(at, enclosing);
-                Coords indices(c);
-                if (scan) {
-                  indices[k] =
-                      reverse
-                          ? b.createOrFold<arith::SubIOp>(
-                                l,
-                                b.createOrFold<arith::SubIOp>(l, stop,
-                                                              index(1)),
-                                b.createOrFold<arith::SubIOp>(l, i, first))
-                          : i;
-                } else
-                  indices.insert(indices.begin() + k, i);
-                auto &region = op->getRegion(0).front();
-                env[region.getArgument(0)] = {carry.front(), {}};
-                env[region.getArgument(1)] = {get(a(0), indices), {}};
-                Value next = get(region.back().getOperand(0), {});
-                env.erase(region.getArgument(0));
-                env.erase(region.getArgument(1));
-                b.create<scf::YieldOp>(l, next);
-              })
-          .getResult(0);
+      auto loop = b.create<scf::ForOp>(
+          loc, first, stop, index(1), ValueRange{init},
+          [&](OpBuilder &at, Location l, Value i, ValueRange carry) {
+            OpBuilder::InsertionGuard guard(b);
+            enter(at, enclosing);
+            Coords indices(c);
+            if (scan) {
+              indices[k] =
+                  reverse
+                      ? b.createOrFold<arith::SubIOp>(
+                            l, b.createOrFold<arith::SubIOp>(l, stop, index(1)),
+                            b.createOrFold<arith::SubIOp>(l, i, first))
+                      : i;
+            } else
+              indices.insert(indices.begin() + k, i);
+            auto &region = op->getRegion(0).front();
+            env[region.getArgument(0)] = {carry.front(), {}};
+            env[region.getArgument(1)] = {get(a(0), indices), {}};
+            Value next = get(region.back().getOperand(0), {});
+            env.erase(region.getArgument(0));
+            env.erase(region.getArgument(1));
+            b.create<scf::YieldOp>(l, next);
+          });
+      // Only a reduction promises an associative combine. A scan or an
+      // author's ordered iteration retains its specified evaluation order.
+      auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
+      if (!scan && dialect == "cpu" && !fn->hasAttr("kir.strict_numerics") &&
+          !(mode && mode == "source") && loop.getResult(0).getType().isF32()) {
+        auto *yield = loop.getBody()->getTerminator();
+        auto *combine = yield->getOperand(0).getDefiningOp();
+        auto iter = loop.getRegionIterArgs()[0];
+        if (combine && combine->getName().getStringRef() == "kir.map" &&
+            combine->getOperand(0) == iter && iter.hasOneUse() &&
+            combine->hasOneUse() &&
+            llvm::all_of(loop.getBody()->without_terminator(),
+                         [](Operation &o) {
+                           return !o.getNumRegions() &&
+                                  (isMemoryEffectFree(&o) ||
+                                   isa<memref::LoadOp, memref::DimOp>(o));
+                         })) {
+          auto code = combine->getAttrOfType<StringAttr>("opcode").getValue();
+          auto flags =
+              combine->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+          if ((code == "add" || code == "maximum_num") &&
+              (!flags ||
+               arith::bitEnumContainsAll(flags.getValue(),
+                                         arith::FastMathFlags::reassoc))) {
+            OpBuilder at(combine);
+            OperationState s(combine->getLoc(),
+                             code == "add" ? "arith.addf" : "arith.maxnumf");
+            s.addOperands(combine->getOperands());
+            s.addTypes(combine->getResultTypes());
+            s.addAttribute(
+                "fastmath",
+                flags ? flags
+                      : arith::FastMathFlagsAttr::get(
+                            at.getContext(), arith::FastMathFlags::reassoc));
+            if (auto denorm = combine->getAttr("denormal-fp-math"))
+              s.addAttribute("denormal-fp-math", denorm);
+            auto *replacement = at.create(s);
+            combine->replaceAllUsesWith(replacement);
+            combine->erase();
+            loop->setAttr("kir.reassociate", at.getUnitAttr());
+          }
+        }
+      }
+      return loop.getResult(0);
     }
     if (n == "kir.map" || op->getName().getDialectNamespace() == "arith") {
       Coords args;
@@ -1389,7 +1432,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     SmallVector<Operation *> old;
     for (auto &op : fn.front().without_terminator())
       old.push_back(&op);
-    Element e(old.front(), fn, facts ? &*facts : nullptr);
+    Element e(old.front(), fn, facts ? &*facts : nullptr, dialect);
     auto &b = e.b;
     auto l = e.loc;
     physicalIndices(fn);
@@ -1456,6 +1499,13 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       SmallVector<Value> allocated;
       for (auto &op : block.without_terminator()) {
         auto n = op.getName().getStringRef();
+        // Evaluate a scalar reduction where the author bound it, before
+        // broadcasting it across later stores or reducing another tensor.
+        if (n == "kir.reduce" && !op.use_empty() &&
+            op.getResult(0).getType().isIntOrIndexOrFloat()) {
+          e.get(op.getResult(0), {});
+          continue;
+        }
         if (n == "kir.buffer") {
           auto buf = op.getResult(0);
           auto &local = e.locals[buf];
@@ -1893,7 +1943,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       if (!other || *other < 0 || *other == *group)
         return false;
     }
-    Element e(originals.front(), fn, &*facts);
+    Element e(originals.front(), fn, &*facts, dialect);
     auto &b = e.b;
     auto loc = e.loc;
     auto keys = e.keys(scatter.getOperand(1));
@@ -1983,7 +2033,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       if (failed(selected)) return failure();
       if (*selected) return success();
     }
-    Element e(old.front(), fn, facts ? &*facts : nullptr);
+    Element e(old.front(), fn, facts ? &*facts : nullptr, dialect);
     auto &b = e.b;
     Location l = e.loc;
     auto mem = cast<MemRefType>(dest.getType());
@@ -2122,7 +2172,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         return domain->emitError("no shared independent publication axis");
       domain = *it;
     }
-    Element e(program, fn, facts ? &*facts : nullptr);
+    Element e(program, fn, facts ? &*facts : nullptr, dialect);
     auto &b = e.b;
     auto l = e.loc;
     OperationState owner(l, dialect + ".owner_space");
