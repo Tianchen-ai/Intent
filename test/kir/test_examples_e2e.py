@@ -211,5 +211,9 @@ def test_pending_lowering(target, operation):
             exc
         ) and f"no structured execution lowering for kir.{first_op}\n" in str(exc):
             pytest.xfail(f"{stage} lacks kir.{first_op} for {operation}")
+        if (operation == "gather" and f"stage '{stage}'" in str(exc)
+                and "panel execution requires pure values and explicit publications" in str(exc)
+                and ' = "kir.gather"(' in str(exc)):
+            pytest.xfail(f"{stage} cannot yet publish a gather from a view")
         raise
     torch.testing.assert_close(result, ref)

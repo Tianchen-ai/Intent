@@ -119,9 +119,9 @@ class Definition:
         ker = self.jit(backend or _default_backend_for_args(args, kwargs))
         return ker.prepare(*args, outputs=outputs, **kwargs)
 
-    def warmup(self, *args, backend=None, outputs=None):
-        ker = self.jit(backend or _default_backend_for_args(args, {}))
-        return ker.warmup(*args, outputs=outputs)
+    def warmup(self, *args, backend=None, outputs=None, **kwargs):
+        ker = self.jit(backend or _default_backend_for_args(args, kwargs))
+        return ker.warmup(*args, outputs=outputs, **kwargs)
 
     def register_autograd(self, backward, *, backend=None, setup_context=None):
         return self.jit(backend or "triton").register_autograd(

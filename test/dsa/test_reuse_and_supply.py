@@ -104,7 +104,6 @@ def test_mlu370_supply_cost_prefers_single_step_batch_over_multi_step_double_buf
     from conftest import resolve_compiler_library
     library = resolve_compiler_library()
     from compilerinfra import Compiler
-    import examples as E
 
     def _selected_supply(rows: int) -> tuple[str, list[str], dict]:
         opts = dict(
@@ -166,7 +165,7 @@ def divide(x: I.In[I.f32, ("M","N")], y: I.In[I.f32, ("M","N")], out: I.Out[I.f1
     out[:,:] = I.cast(x[:,:] / y[:,:], I.f16)
 """
     if reciprocal:
-        source = source.replace(b"x[i,:] / y[i,:]", b"I.fdiv(x[i,:], y[i,:], approximate=True)")
+        source = source.replace(b"x[:,:] / y[:,:]", b"I.fdiv(x[:,:], y[:,:], approximate=True)")
     x = torch.tensor([-0.0, -(2.0**-26), -(2.0**-24), 2.0**-24] * 17).reshape(1, -1)
     divisor = torch.full_like(x, 1.25)
     kernel = intentdsl.jit(SimpleNamespace(source=source), backend="bangc",
