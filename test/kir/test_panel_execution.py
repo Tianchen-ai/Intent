@@ -71,6 +71,24 @@ def test_panel_callable(backend, mode):
     assert p["task"] if backend == "weft" else p["source"]
 
 
+@pytest.mark.parametrize("mode", ["online", "strict", "source"])
+def test_normalization_schedule(mode):
+    opts = target_options("weft")
+    opts["arguments"] = [
+        dict(shape=s, strides=[math.prod(s[i + 1 :]) for i in range(len(s))]) for s in SHAPES
+    ]
+    with (
+        Compiler(resolve_compiler_library()) as base,
+        base.derive({"exits": {"weft": {"options": opts}}}) as cc,
+    ):
+        ir = cc.compile(attention_ir("bf16", mode), exit="weft", through="cpu@panels", text=True)
+    if mode == "online":
+        assert b"scf.for" in ir and b"iter_args" in ir and b"tensor.extract_slice" in ir
+    else:
+        assert b"scf.for" not in ir
+        assert ir.count(b'"kir.reduce"') == 2 and ir.count(b'"kir.tensor_contract"') == 2
+
+
 def execute(backend, p, args, owners, tmp_path):
     if backend == "bangc":
         if not (Path(os.environ.get("NEUWARE_HOME", "/usr/local/neuware")) / "bin/cncc").exists():
@@ -78,7 +96,15 @@ def execute(backend, p, args, owners, tmp_path):
         import torch
         from bangc_device import run
 
-        run(p, [(x.view(torch.int16) if x.dtype == torch.bfloat16 else x).numpy() for x in args])
+        arrays = [
+            (
+                x
+                if isinstance(x, float)
+                else (x.view(torch.int16) if x.dtype == torch.bfloat16 else x).numpy()
+            )
+            for x in args
+        ]
+        run(p, arrays)
     elif backend in ("triton", "cutile"):
         import torch
 
@@ -143,7 +169,7 @@ def test_panel_values(backend, element, mode, tmp_path):
     torch.testing.assert_close(out.double(), scores.softmax(-1) @ v.double(), atol=1e-5, rtol=2e-5)
 
 
-@pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
+@pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile", "bangc"])
 @pytest.mark.parametrize("program", ["region_scan", "region_fold", "weighted_contract"])
 def test_region_values(backend, program, tmp_path):
     torch = pytest.importorskip("torch")

@@ -51,7 +51,12 @@ def run(package, arrays, first_pitch=None):
         queue = C.c_void_p()
         checked(cnrt.cnrtQueueCreate(C.byref(queue)))
         try:
-            for a in arrays:
+            for a, descriptor in zip(arrays, package["abi"]):
+                if descriptor["direction"] == "Scalar":
+                    assert descriptor["dtype"] == "f32"
+                    args.append(C.c_float(a))
+                    pointers.append(None)
+                    continue
                 assert a.flags.c_contiguous
                 p = C.c_void_p()
                 pitch = first_pitch if not pointers else None
@@ -94,5 +99,6 @@ def run(package, arrays, first_pitch=None):
                     checked(cnrt.cnrtMemcpy(C.c_void_p(a.ctypes.data), p, C.c_size_t(a.nbytes), 2))
         finally:
             for p in pointers:
-                cnrt.cnrtFree(p)
+                if p is not None:
+                    cnrt.cnrtFree(p)
             cnrt.cnrtQueueDestroy(queue)

@@ -22,7 +22,7 @@
 
 在 `block@panels` 与 `cpu@panels` 可检查张量形状、面板边界和状态循环。`PanelOwners.cpp` 在 `@formed` 从各输出的共有维度建立独立 owner，把切片、广播、转置、单轴收缩和带状态循环投影为有类型的标量访问。record 按字段分解，scan 使用传入状态和段内前缀，同一 owner 可发布最终状态。只有当索引和输入值不变且循环确定执行时，才能将只读子归约移出循环。CPU 继续沿 task 路径生成 Weft 或 Mojo，Block 将独立 owner 分给 Triton、cuTile 的线程块或 DSA direct owner supply。当前面板沿值通道可重复计算分数；专门的 MMA、AMX 和片上复用策略仍待实现及测量。
 
-五出口的实际数值回归覆盖 batch/head、非整块 K 尾部、f16 或 bf16 输入、f32 输出、自然对数及以 2 为底的 LSE。Triton 和 cuTile 在 SM120 运行，Weft 和 Mojo 在 x86 运行，BANG C 在 MLU370-X8 运行。CPU/GPU 另执行 record fold、带终态的 prefix scan 和因果加权收缩。算术回归按 MLIR 谓词及整数商余语义逐项核对。大跨度测试分别在 CUDA 的稀疏映射页和 MLU 的两行矩阵上读取字节间隔 2 GiB 的元素。
+五出口的实际数值回归覆盖 batch/head、非整块 K 尾部、f16 或 bf16 输入、f32 输出、自然对数及以 2 为底的 LSE。Triton 和 cuTile 在 SM120 运行，Weft 和 Mojo 在 x86 运行，BANG C 在 MLU370-X8 运行。五个出口还执行 record fold、带终态的 prefix scan 和因果加权收缩。30 组算术回归按 MLIR 谓词及整数商余语义逐项核对，包括 i8 的高位比较与逻辑右移。大跨度测试分别在 CUDA 的稀疏映射页和 MLU 的两行矩阵上读取字节间隔 2 GiB 的元素。
 
 ## 后续目标指令优化与旧入口迁移
 
