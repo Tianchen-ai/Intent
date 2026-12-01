@@ -21,3 +21,24 @@ def test_weight_exp_requires_ftz(denormal, reduced):
         source = base.root_ir(examples.attention_unscaled_max_approximate_exp.source)
         ir = cc.compile(source, exit="weft", through="cpu@tasked", text=True)
         assert (b'fexp_u20' in ir.split(b'"cpu.owner_space"',1)[-1]) == reduced
+
+
+def test_native_ieee_exp_subnormal():
+    import ctypes
+    import json
+    import numpy as np
+    from test_elementwise_lowering import pointwise_ir, target_options
+    weft=pytest.importorskip("weft_core")
+    x=np.array([-87.,-88.,-90.,-100.,-103.,-104.], dtype="f")
+    opts=target_options("weft")
+    opts["arguments"]=[dict(shape=[len(x)],strides=[1])]*2
+    with Compiler(resolve_compiler_library()) as base, base.derive({"exits":{"weft":{"options":opts}}}) as cc:
+        task=json.loads(cc.compile(pointwise_ir("exp",1,"f32","f32"),exit="weft"))["task"]
+    native=weft.compile_weftir(task)
+    fn=ctypes.CDLL(str(native.library)).owner_task_instance
+    fn.argtypes=[ctypes.c_void_p]*2+[ctypes.c_size_t]*2
+    y=np.empty_like(x)
+    fn(x.ctypes.data,y.ctypes.data,0,len(x))
+    ref=np.exp(x.astype("d")).astype("f")
+    np.testing.assert_array_equal(y==0,ref==0)
+    np.testing.assert_array_max_ulp(y,ref,1)
