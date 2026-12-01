@@ -129,7 +129,7 @@ class Artifact:
                         rows=self.data["rows"],
                     )
                 ]
-                os.environ.setdefault("KMP_BLOCKTIME", "1")
+                os.environ.setdefault("KMP_BLOCKTIME", "25")
                 self.library = ct.CDLL(str(path / "host.so"))
                 if hasattr(self.library, "intent_last_error"):
                     err_fn = self.library.intent_last_error
