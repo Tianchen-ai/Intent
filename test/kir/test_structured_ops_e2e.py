@@ -532,6 +532,48 @@ def test_sparse_unselected_nan(backend):
     torch.testing.assert_close(out, ref, equal_nan=True)
 
 
+@I.kernel
+def gcd_rows(a: I.In[I.i32, ("N",)], b: I.In[I.i32, ("N",)], out: I.Out[I.i32, ("N",)]):
+    for i in I.parallel(a.dim(0)):
+        x = a[i]
+        y = b[i]
+        while y != 0:
+            x, y = y, x % y
+        out[i] = x
+
+
+@pytest.mark.parametrize("backend", EXITS)
+def test_divergent_while(backend):
+    import torch
+
+    device = device_for(backend)
+    x = torch.tensor([34, 144, 0, 0, 93, 12, 8], device=device, dtype=torch.int32)
+    y = torch.tensor([21, 0, 0, 11, 15, 72, 6], device=device, dtype=torch.int32)
+    dst = torch.full_like(x, -1)
+    native(gcd_rows, backend, [x, y, dst])
+    torch.testing.assert_close(dst, torch.gcd(x, y))
+
+
+@I.kernel
+def while_private(x: I.In[I.i32, ("N",)], out: I.Out[I.i32, ("N",)]):
+    for row in I.parallel(x.dim(0)):
+        a = I.buffer((1,), I.i32, init=0)
+        while a[0] < x[row]:
+            a[0] = a[0] + I.i32(2)
+        out[row] = a[0]
+
+
+@pytest.mark.parametrize("backend", EXITS)
+def test_while_private_state(backend):
+    import torch
+
+    device = device_for(backend)
+    x = torch.tensor([3, -2, 0, 7, 6], device=device, dtype=torch.int32)
+    out = torch.full_like(x, -1)
+    native(while_private, backend, [x, out])
+    torch.testing.assert_close(out, torch.tensor([4, 0, 0, 8, 6], device=device, dtype=torch.int32))
+
+
 def philox_reference(seed, index):
     mask = 2**32 - 1
     a, b, c, d = (index // 4) & mask, index >> 34, 0, 0

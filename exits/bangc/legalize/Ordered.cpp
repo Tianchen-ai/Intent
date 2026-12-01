@@ -3482,6 +3482,23 @@ struct OrderedLowerer {
       if (kind == "end" || n == "scf.yield")
         continue;
       auto arg = [&](unsigned i) { return st.env.lookup(op.getOperand(i)); };
+      if(auto w=dyn_cast<scf::WhileOp>(op)){
+        SmallVector<Value> init;for(unsigned i=0;i<op.getNumOperands();++i)init.push_back(arg(i));
+        SmallVector<Type> types(ValueRange(init).getTypes());SmallVector<Location> locs(types.size(),loc);
+        auto loop=b.create<scf::WhileOp>(loc,types,init);
+        {OpBuilder::InsertionGuard g(b);
+          auto *test=b.createBlock(&loop.getBefore(),{},types,locs);
+          b.create<scf::ConditionOp>(loc,test->getArgument(0),test->getArguments());
+          auto *body=b.createBlock(&loop.getAfter(),{},types,locs);auto &source=w.getAfter().front();
+          GeneralState next=st;
+          for(auto [x,y]:llvm::zip_equal(source.getArguments(),body->getArguments()))next.env[x]=y;
+          if(failed(emitGeneralBlock(source,next)))return failure();
+          SmallVector<Value> ys;for(Value v:source.back().getOperands())ys.push_back(next.env.at(v));
+          b.create<scf::YieldOp>(loc,ys);
+        }
+        for(auto [x,y]:llvm::zip_equal(w.getResults(),loop.getResults()))st.env[x]=y;
+        continue;
+      }
       if(kind=="owner_atomic"){
         auto order=op.getAttrOfType<StringAttr>("ordering").getValue();
         if(order=="seq_cst")return op.emitError("MLU370 has no cross-address sequential-consistency primitive");

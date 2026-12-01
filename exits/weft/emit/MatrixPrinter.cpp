@@ -649,6 +649,22 @@ TerminalPrinter weftTerminalPrinter() {
                return llvm::Error::success();
              });
 
+  rules["weft_host.task_while"]=PrintRule::local([](const LocalOpView &v,PrintPoint point,PrintContext &c)->llvm::Error{
+    auto types=v.attrOfType<ArrayAttr>("iter_types");auto tuple=irId(v.result(0))+"_t";
+    if(point==PrintPoint::BeginBlock){
+      SmallVector<std::string> init,params,tys,args;
+      for(auto [i,blockArg]:llvm::enumerate(v.blockArguments())){
+        auto arg=irId(blockArg),ty=cast<StringAttr>(types[i]).str();
+        args.push_back(arg+"_test");init.push_back(args.back()+"="+irId(v.operand(i)));tys.push_back(ty);params.push_back(arg+":"+ty);
+      }
+      auto sig=llvm::join(tys,",");
+      c.line(tuple+":"+std::to_string(v.numResults())+"=scf.while ("+llvm::join(init,",")+") : ("+sig+")->("+sig+") {");
+      c.line("scf.condition("+args.front()+") "+llvm::join(args,",")+" : "+sig);
+      c.line("} do {");c.line("^bb0("+llvm::join(params,",")+"):");
+      ++c.indent;
+    }else if(point==PrintPoint::EndBlock){--c.indent;c.line("}");emitTupleUnpack(c,v,tuple,types);}
+    return llvm::Error::success();
+  });
   rules["weft_host.task_for"] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         auto iterTys = view.attrOfType<ArrayAttr>("iter_types");

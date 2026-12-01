@@ -3799,6 +3799,20 @@ struct OrderedLowerer {
       return success();
     }
 
+      if(auto loop=dyn_cast<scf::WhileOp>(op)){
+        for(int64_t l=laneStart;l<laneStart+activeLanes;++l){
+          SmallVector<Value> init;SmallVector<Attribute> types;SmallVector<Type> tokens;
+          for(auto v:loop.getInits()){auto t=lanes[l].at(v);init.push_back(t.v);types.push_back(b.getStringAttr(t.type));tokens.push_back(b.getIndexType());}
+          auto *w=makeOp(b,loc,"task_while",init,tokens,{b.getNamedAttr("iter_types",b.getArrayAttr(types))},1);
+          auto &body=w->getRegion(0).emplaceBlock();auto &src=loop.getAfter().front();
+          {OpBuilder::InsertionGuard g(b);b.setInsertionPointToStart(&body);
+            for(auto [i,arg]:llvm::enumerate(src.getArguments()))lanes[l][arg]={body.addArgument(b.getIndexType(),loc),cast<StringAttr>(types[i]).str()};
+            if(failed(lowerBlock(src,1,l)))return failure();
+          }
+          for(auto [i,x]:llvm::enumerate(loop.getResults()))lanes[l][x]={w->getResult(i),cast<StringAttr>(types[i]).str()};
+        }
+        return success();
+      }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
         if (!fringe && activeLanes == 1 &&
             tryLowerVectorizedInnerLoop(loop, laneStart))

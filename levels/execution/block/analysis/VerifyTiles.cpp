@@ -3,6 +3,7 @@
 #include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 
 namespace intentdsl::block {
 using namespace mlir;
@@ -116,6 +117,12 @@ verifyTileProgram(func::FuncOp fn, const TargetProfile &profile,
     return sp.emitError("unknown tile calling convention");
   auto check = fn.walk([&](Operation *op) {
     auto name = op->getName().stripDialect();
+    if(auto loop=dyn_cast<scf::WhileOp>(op)){
+      auto &test=loop.getBefore().front();
+      if(test.getNumArguments()==0 || !test.getArgument(0).getType().isInteger(1) || test.getOperations().size()!=1 ||
+         loop.getConditionOp().getCondition()!=test.getArgument(0) || !llvm::equal(loop.getConditionOp().getArgs(),test.getArguments()))
+        return loop.emitError("expected a loop-carried scalar condition"),WalkResult::interrupt();
+    }
     if (name == "drop_unit_owner") {
       auto input = op->getOperand(0).getType(),
            out = op->getResult(0).getType();

@@ -616,6 +616,90 @@ struct Element {
             })
         .getResult(0);
   }
+  FailureOr<Coords>
+  whileState(scf::WhileOp loop,
+             llvm::function_ref<LogicalResult(Block &)> statements) {
+    if (!statements) {
+      for (auto &region : loop->getRegions())
+        if (region
+                .walk([](Operation *p) {
+                  return isMemoryEffectFree(p) || isa<scf::IfOp>(p) ||
+                                 p->getName().getStringRef() == "kir.view_load"
+                             ? WalkResult::advance()
+                             : WalkResult::interrupt();
+                })
+                .wasInterrupted())
+          return loop.emitError(
+                     "top-level while needs an owner for memory effects"),
+                 failure();
+    }
+    auto &before = loop.getBefore().front(), &after = loop.getAfter().front();
+    Coords in;
+    for (auto x : loop.getInits()) {
+      if (rank(x))
+        return loop.emitError(
+                   "while tensor carry needs a bound scalar projection"),
+               failure();
+      in.push_back(get(x, {}));
+    }
+    auto compute = [&](Block &block, ValueRange binding) -> FailureOr<Coords> {
+      cache.clear();
+      block.walk([&](Operation *op) {
+        for (auto v : op->getResults()) {
+          env.erase(v);
+          snapshots.erase(v);
+        }
+      });
+      for (auto [arg, value] : llvm::zip_equal(block.getArguments(), binding))
+        env[arg] = {value, {}};
+      if (statements && failed(statements(block)))
+        return failure();
+      Coords out;
+      for (auto value : block.back().getOperands())
+        out.push_back(get(value, {}));
+      for (auto arg : block.getArguments())
+        env.erase(arg);
+      return out;
+    };
+    auto initial = compute(before, in);
+    if (failed(initial))
+      return failure();
+    auto visible = initial->size();
+    llvm::append_range(*initial, slots());
+    auto *enclosing = b.getInsertionBlock();
+    auto result =
+        b.create<scf::WhileOp>(loc, ValueRange(*initial).getTypes(), *initial);
+    {
+      OpBuilder::InsertionGuard g(b);
+      SmallVector<Location> locations(initial->size(), loc);
+      auto *test = b.createBlock(&result.getBefore(), {},
+                                 result.getResultTypes(), locations);
+      b.create<scf::ConditionOp>(loc, test->getArgument(0),
+                                 test->getArguments());
+      auto *body = b.createBlock(&result.getAfter(), {},
+                                 result.getResultTypes(), locations);
+      parent[body] = enclosing;
+      restoreSlots(body->getArguments().drop_front(visible));
+      auto next = compute(after, body->getArguments().slice(1, visible - 1));
+      if (failed(next))
+        return failure();
+      auto update = compute(before, *next);
+      if (failed(update))
+        return failure();
+      llvm::append_range(*update, slots());
+      b.create<scf::YieldOp>(loc, *update);
+    }
+    cache.clear();
+    restoreSlots(result.getResults().drop_front(visible));
+    Coords out;
+    for (auto [i, x] : llvm::enumerate(loop.getResults())) {
+      out.push_back(result.getResult(i + 1));
+      cache[key(enclosing, x, {})] = out.back();
+      if (statements)
+        env[x] = {out.back(), {}};
+    }
+    return out;
+  }
   Value emit(Value v, ArrayRef<Value> c) {
     auto *enclosing = b.getInsertionBlock();
     if (auto it = env.find(v); it != env.end()) {
@@ -882,98 +966,10 @@ struct Element {
     if (auto d = dyn_cast<tensor::DimOp>(op))
       return extent(d.getSource(), *d.getConstantIndex());
     if (auto loop = dyn_cast<scf::WhileOp>(op)) {
-      // A monotone unit induction guarded by iv < bound gives an exact
-      // maximum trip count. Keep the live predicate for short-circuit exits.
-      auto cond = loop.getConditionOp();
-      Value predicate = cond.getCondition(), guard = predicate;
-      while (auto branch = guard.getDefiningOp<scf::IfOp>()) {
-        if (branch.getNumResults() != 1 || branch.getElseRegion().empty())
-          break;
-        auto *no = branch.elseYield().getOperand(0).getDefiningOp();
-        auto literal =
-            no ? no->getAttrOfType<IntegerAttr>("value") : IntegerAttr();
-        if (!literal || !literal.getValue().isZero())
-          break;
-        guard = branch.getCondition();
-      }
-      auto *cmp = guard.getDefiningOp();
-      auto &before = loop.getBefore().front(), &after = loop.getAfter().front();
-      if (!cmp || cmp->getNumOperands() != 2 ||
-          cmp->getAttr("opcode") != b.getStringAttr("lt") ||
-          !llvm::equal(cond.getArgs(), before.getArguments()))
-        return error(v, "cannot prove while induction bound");
-      auto iv = dyn_cast<BlockArgument>(cmp->getOperand(0));
-      auto bound = cmp->getOperand(1);
-      if (!iv || iv.getOwner() != &before || !iv.getType().isIndex() ||
-          (loop->isProperAncestor(bound.getParentBlock()->getParentOp()) &&
-           (!bound.getDefiningOp() ||
-            bound.getDefiningOp()->getName().getStringRef() != "kir.dim")))
-        return error(v, "while requires an invariant upper bound");
-      unsigned axis = iv.getArgNumber();
-      auto *inc = after.back().getOperand(axis).getDefiningOp();
-      if (!inc || inc->getNumOperands() != 2 ||
-          inc->getAttr("opcode") != b.getStringAttr("add") ||
-          inc->getOperand(0) != after.getArgument(axis))
-        return error(v, "while induction must advance monotonically");
-      APInt step;
-      if (!matchPattern(get(inc->getOperand(1), {}), m_ConstantInt(&step)) ||
-          !step.isOne())
-        return error(v, "expected unit induction");
-      for (auto &region : loop->getRegions())
-        if (region
-                .walk([](Operation *p) {
-                  return isMemoryEffectFree(p) || isa<scf::IfOp>(p) ||
-                                 p->getName().getStringRef() == "kir.view_load"
-                             ? WalkResult::advance()
-                             : WalkResult::interrupt();
-                })
-                .wasInterrupted())
-          return error(v, "unsupported effect in while condition or body");
-      Coords init;
-      for (Value x : loop.getInits()) {
-        if (rank(x))
-          return error(v, "unsupported shaped bounded while state");
-        init.push_back(get(x, {}));
-      }
-      init.push_back(b.create<arith::ConstantIntOp>(loc, 1, 1));
-      auto out = b.create<scf::ForOp>(
-          loc, init[axis], get(bound, {}), index(1), init,
-          [&](OpBuilder &at, Location l, Value, ValueRange st) {
-            OpBuilder::InsertionGuard g(b);
-            enter(at, enclosing);
-            auto *body = b.getInsertionBlock();
-            auto live = b.create<scf::IfOp>(
-                l, st.back(),
-                [&](OpBuilder &cb, Location cl) {
-                  OpBuilder::InsertionGuard g(b);
-                  enter(cb, body);
-                  for (auto [arg, x] : llvm::zip(before.getArguments(), st))
-                    env[arg] = {x, {}};
-                  b.create<scf::YieldOp>(cl, get(predicate, {}));
-                },
-                [&](OpBuilder &cb, Location cl) {
-                  cb.create<scf::YieldOp>(cl, st.back());
-                });
-            auto next = b.create<scf::IfOp>(
-                l, live.getResult(0),
-                [&](OpBuilder &cb, Location cl) {
-                  OpBuilder::InsertionGuard g(b);
-                  enter(cb, body);
-                  for (auto [arg, x] : llvm::zip(after.getArguments(), st))
-                    env[arg] = {x, {}};
-                  Coords ys;
-                  for (auto x : after.back().getOperands())
-                    ys.push_back(get(x, {}));
-                  b.create<scf::YieldOp>(cl, ys);
-                },
-                [&](OpBuilder &cb, Location cl) {
-                  cb.create<scf::YieldOp>(cl, st.drop_back());
-                });
-            Coords ys(next.getResults().begin(), next.getResults().end());
-            ys.push_back(live.getResult(0));
-            b.create<scf::YieldOp>(l, ys);
-          });
-      return out.getResult(cast<OpResult>(v).getResultNumber());
+      auto out = whileState(loop, {});
+      if (failed(out))
+        return error(v, "invalid while state projection");
+      return (*out)[cast<OpResult>(v).getResultNumber()];
     }
     if (auto l = dyn_cast<scf::ForOp>(op))
       return loopValue(l, cast<OpResult>(v).getResultNumber(), c);
@@ -1090,6 +1086,20 @@ struct Element {
       Coords args;
       for (Value x : op->getOperands())
         args.push_back(get(x, broadcast(x, c)));
+      if (n == "kir.map" && isa<IntegerType>(args.front().getType()) &&
+          args.size() == 2) {
+        auto code = op->getAttrOfType<StringAttr>("opcode").getValue();
+        bool u = getElementTypeOrSelf(op->getOperand(0)).isUnsignedInteger();
+        if (code == "rem")
+          return u ? b.createOrFold<arith::RemUIOp>(loc, args[0], args[1])
+                   : b.createOrFold<arith::RemSIOp>(loc, args[0], args[1]);
+        if (code == "floordiv")
+          return u ? b.createOrFold<arith::DivUIOp>(loc, args[0], args[1])
+                   : b.createOrFold<arith::FloorDivSIOp>(loc, args[0], args[1]);
+        if (code == "ceildiv")
+          return u ? b.createOrFold<arith::CeilDivUIOp>(loc, args[0], args[1])
+                   : b.createOrFold<arith::CeilDivSIOp>(loc, args[0], args[1]);
+      }
       if (n == "kir.map" && (args.front().getType().isIndex() ||
                              args.front().getType().isInteger(1))) {
         auto k = op->getAttrOfType<StringAttr>("opcode").getValue();
@@ -1560,6 +1570,11 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
                   "mutable tensor snapshot requires local storage");
             e.env[op.getResult(0)] = {e.get(op.getResult(0), {}), {}};
           }
+          continue;
+        }
+        if (auto w = dyn_cast<scf::WhileOp>(op)) {
+          if (failed(e.whileState(w, statements)) || e.invalid)
+            return failure();
           continue;
         }
         if (!isMemoryEffectFree(&op))

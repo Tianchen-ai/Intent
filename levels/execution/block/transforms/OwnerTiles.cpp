@@ -2599,6 +2599,34 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
                        broadcast(scalar(0), mat));
       }
       v = reduce(value, "sum", 1);
+    } else if(auto loop=dyn_cast<scf::WhileOp>(op)){
+      SmallVector<Value> init;
+      for(auto [i,x]:llvm::enumerate(loop.getInits())){
+        auto v=broadcast(at(x,env),lifted(loop.getResult(i)));
+        if(i==0)v=b.create<arith::AndIOp>(loc,mask,v);
+        init.push_back(v);
+      }
+      init.insert(init.begin(),reduce(init.front(),"max",0));
+      SmallVector<Type> types(ValueRange(init).getTypes());
+      auto next=b.create<scf::WhileOp>(loc,types,init);
+      {
+        OpBuilder::InsertionGuard g(b);
+        SmallVector<Location> locs(types.size(),loc);
+        auto *test=b.createBlock(&next.getBefore(),{},types,locs);
+        b.create<scf::ConditionOp>(loc,test->getArgument(0),test->getArguments());
+        auto *block=b.createBlock(&next.getAfter(),{},types,locs);
+        auto &src=loop.getAfter().front();Values inner=env;
+        for(auto [arg,val]:llvm::zip_equal(src.getArguments(),block->getArguments().drop_front()))inner[arg]=val;
+        Value live=block->getArgument(1);auto out=lowerBody(src,inner,live);
+        for(auto [i,v]:llvm::enumerate(out)){
+          auto wide=broadcast(v,types[i+1]);
+          out[i]=i==0?Value(b.create<arith::AndIOp>(loc,live,wide)):select(live,wide,block->getArgument(i+1));
+        }
+        out.insert(out.begin(),reduce(out.front(),"max",0));
+        b.create<scf::YieldOp>(loc,out);
+      }
+      for(auto [x,y]:llvm::zip_equal(op.getResults(),next.getResults().drop_front()))env[x]=y;
+      continue;
     } else if (code=="owner_atomic") {
       auto base=arg(0);int rank=cast<MemRefType>(base.getType()).getRank();
       auto ix=shaped({rows},b.getI64Type()), i32=shaped({rows},b.getI32Type());

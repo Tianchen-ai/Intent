@@ -630,6 +630,11 @@ TerminalPrinter mojoMatrixPrinter() {
         return llvm::Error::success();
       });
 
+  rules["mojo_row.while_state"]=PrintRule::local([](const LocalOpView &v,PrintPoint at,PrintContext &c)->llvm::Error{
+    if(at==PrintPoint::BeginBlock){c.line("while "+v.operand(0).str()+":");++c.indent;}
+    else if(at==PrintPoint::EndBlock)--c.indent;
+    return llvm::Error::success();
+  });
   rules["mojo_row.while_lt"] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {

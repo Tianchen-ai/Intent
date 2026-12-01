@@ -54,6 +54,9 @@ def MojoForRange : RowInst<"for_range",[SingleBlock]> {
   let arguments=(ins AnyType:$lb, AnyType:$ub, AnyType:$step);
   let regions=(region AnyRegion:$body);
 }
+def MojoWhile : RowInst<"while_state",[SingleBlock]> {
+  let arguments=(ins I1:$condition_slot);let regions=(region AnyRegion:$body);
+}
 def MojoWhileLt : RowInst<"while_lt",[SingleBlock]> {
   let arguments=(ins AnyType:$init, AnyType:$bound, AnyType:$step, BoolAttr:$check_step);
   let regions=(region AnyRegion:$body);

@@ -66,7 +66,7 @@ ArrayAttr computeTritonRangeBounds(scf::ForOp loop) {
 }
 
 bool isTritonCarryOwner(Operation *op) {
-  return isa<scf::ForOp, scf::IfOp>(op) ||
+  return isa<scf::ForOp, scf::IfOp, scf::WhileOp>(op) ||
          op->getName().getStringRef() == "triton_src.tiles";
 }
 

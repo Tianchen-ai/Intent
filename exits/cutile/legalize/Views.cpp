@@ -382,7 +382,7 @@ ArrayAttr computeCutileExtraParams(func::FuncOp fn) {
   return b.getArrayAttr(extra);
 }
 bool isCutileCarryOwner(Operation *op) {
-  return isa<scf::ForOp, scf::IfOp>(op) ||
+  return isa<scf::ForOp, scf::IfOp, scf::WhileOp>(op) ||
          op->getName().getStringRef() == "ct_src.tiles";
 }
 bool isCutileCarryYield(Operation *op) {

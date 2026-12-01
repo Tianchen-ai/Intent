@@ -1503,6 +1503,26 @@ struct OrderedLowerer {
         break;
       if (start && op.isBeforeInBlock(start))
         continue;
+      if(auto w=dyn_cast<scf::WhileOp>(op)){
+        for(auto init:w.getInits())materializeScalarLanes(init,lanes);
+        for(auto &lane:lanes){
+          SmallVector<Value> slots;
+          for(auto x:w.getInits())slots.push_back(declSlot(x.getType(),lane.lookup(x),x));
+          auto *loop=makeOp(b,loc,"while_state",slots.front(),{}, {},1);
+          {OpBuilder::InsertionGuard g(b);
+            auto &inner=loop->getRegion(0).emplaceBlock();b.setInsertionPointToStart(&inner);
+            SmallVector<IRMapping,1> one{lane};
+            auto &source=w.getAfter().front();
+            for(auto [arg,slot]:llvm::zip_equal(source.getArguments(),slots))one[0].map(arg,readSlot(slot));
+            if(failed(lowerBlock(source,one)))return failure();
+            SmallVector<Value> next;for(auto v:source.back().getOperands())next.push_back(one[0].lookup(v));
+            for(auto [slot,val]:llvm::zip_equal(slots,next))writeSlot(slot,val);
+            makeOp(b,loc,"end");
+          }
+          for(auto [result,slot]:llvm::zip_equal(w.getResults(),slots))lane.map(result,readSlot(slot));
+        }
+        continue;
+      }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
         if (dotPanel && dotPanel->dot->getParentOp() == &op)
           emitDotPanel(loop, lanes);

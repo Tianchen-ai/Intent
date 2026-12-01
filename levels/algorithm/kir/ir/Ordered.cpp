@@ -270,6 +270,13 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         return WalkResult::interrupt();
       return WalkResult::advance();
     }
+    if(auto w=dyn_cast<scf::WhileOp>(child)){
+      auto &test=w.getBefore().front();
+      if(!test.getNumArguments() || !test.getArgument(0).getType().isInteger(1) || test.getOperations().size()!=1 ||
+         w.getConditionOp().getCondition()!=test.getArgument(0) || !llvm::equal(w.getConditionOp().getArgs(),test.getArguments())){
+         w.emitError("expected a loop-carried owner condition");return WalkResult::interrupt();
+      }
+    }
     if (kind == "owner_atomic" && ns==dialect) {
       Value base=child->getOperand(0);
       auto capture=dyn_cast<BlockArgument>(base);
@@ -317,6 +324,7 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
                !(kind == "erfc" && (ns == "triton_src" || ns == "mojo_row" || ns == "bangc_src")) &&
                child->getName().getStringRef() != "memref.dim" &&
                child->getName().getStringRef() != "scf.for" &&
+               !isa<scf::WhileOp,scf::ConditionOp>(child) &&
                child->getName().getStringRef() != "scf.yield" &&
                child->getName().getStringRef() != "scf.if" &&
                child != &body.back()) {

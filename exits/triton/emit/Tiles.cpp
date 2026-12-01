@@ -352,6 +352,21 @@ TerminalPrinter tilePrinter() {
                 : "tl.sqrt_rn(" + v.operand(0) + ")")
         .str();
   });
+  p.operations["scf.while"]=PrintRule::local([](const LocalOpView &v,PrintPoint at,PrintContext &c)->llvm::Error{
+    auto id=v.attrOfType<IntegerAttr>("triton_src.carry_id");if(!id)return llvm::createStringError("missing while carry id");
+    std::string prefix="_carry_"+std::to_string(id.getInt())+"_";
+    if(at==PrintPoint::Enter){
+      for(unsigned i=0;i<v.numOperands();++i)c.line(prefix+std::to_string(i)+" = "+v.operand(i).str());
+      c.line("while "+prefix+"0:");
+      ++c.indent;
+    }else if(at==PrintPoint::BeginBlock){
+      for(auto [i,arg]:llvm::enumerate(v.blockArguments()))c.line(arg+" = "+prefix+std::to_string(i));
+    }else if(at==PrintPoint::Leave){
+      --c.indent;for(unsigned i=0;i<v.numResults();++i)c.line(v.result(i).str()+" = "+prefix+std::to_string(i));
+    }
+    return llvm::Error::success();
+  });
+  p.operations["scf.condition"]=PrintRule::local([](const LocalOpView &,PrintPoint,PrintContext &)->llvm::Error{return llvm::Error::success();});
   p.operations["scf.if"] = PrintRule::local(
       [](const LocalOpView &v, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::Enter)

@@ -199,6 +199,10 @@ def TaskContractOp : Op<WeftHost_Dialect, "task_contract", [Pure]> {
   let results = (outs Index:$res);
 }
 
+def TaskWhileOp : Op<WeftHost_Dialect, "task_while"> {
+  let arguments=(ins Variadic<Index>:$inits,ArrayAttr:$iter_types);let results=(outs Variadic<Index>:$results);
+  let regions=(region AnyRegion:$body);
+}
 def TaskForOp : Op<WeftHost_Dialect, "task_for"> {
   let arguments = (ins Index:$lb, Index:$ub, Index:$step,
                        Variadic<Index>:$inits, ArrayAttr:$iter_types);
