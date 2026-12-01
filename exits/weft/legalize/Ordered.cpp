@@ -4184,6 +4184,16 @@ struct OrderedLowerer {
                       b.getNamedAttr("val_type", b.getStringAttr("f32"))})
                   ->getResult(0);
           res = {v, "f32"};
+        } else if (kind=="owner_atomic") {
+          auto k=op.getAttrOfType<StringAttr>("kind");
+          if(k!="load" && k!="add")return op.emitError("installed Weft atomic_rmw supports integer add and load only");
+          auto rank=cast<MemRefType>(op.getOperand(0).getType()).getRank();
+          auto sl=sliceView(l,op.getOperand(0),op.getOperands().slice(1,rank),-1,false);
+          auto delta=k=="load"?lit("0","si32"):val(rank+1);
+          auto *rmw=makeOp(b,loc,"task_atomic_rmw",{delta.v,sl.v},{b.getIndexType()},
+             {b.getNamedAttr("kind",b.getStringAttr("add")),b.getNamedAttr("ordering",op.getAttr("ordering")),
+              b.getNamedAttr("val_type",b.getStringAttr("si32")),b.getNamedAttr("slice_type",b.getStringAttr(sl.type))});
+          res={rmw->getResult(0),"si32"};
         } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
           res = sliceView(l, load.getMemref(), load.getIndices(), -1, true,
                           scalarType(load.getType()));

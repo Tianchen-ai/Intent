@@ -350,6 +350,111 @@ def test_route_tickets(backend):
         torch.testing.assert_close(slots, wanted)
 
 
+@I.kernel
+def atomic_steps(
+    cells: I.InOut[I.i32, ("N",)],
+    expected: I.In[I.i32, ("N",)],
+    before: I.Out[I.i32, ("N",)],
+    done: I.Out[I.i32, ("N",)],
+):
+    for i in I.parallel(expected.dim(0)):
+        loaded = I.atomic.load(cells, i)
+        pair = I.atomic.compare_exchange(cells, i, expected[i], I.i32(8))
+        before[i] = pair.old_value
+        if pair.success:
+            token = I.atomic.rmw(cells, i, I.i32(2), op="add")
+            I.atomic.store(cells, i, token + I.i32(4))
+        done[i] = loaded
+
+
+@I.kernel
+def atomic_count(
+    counters: I.InOut[I.i32, ("B",)], ids: I.In[I.i32, ("N",)], old: I.Out[I.i32, ("N",)]
+):
+    for i in I.parallel(ids.dim(0)):
+        old[i] = I.atomic.rmw(counters, ids[i], I.i32(1), op="add", order="acq_rel")
+
+
+@pytest.mark.parametrize("backend", EXITS)
+def test_atomic_sequence(backend):
+    import torch
+
+    if backend == "weft":
+        with pytest.raises(Exception, match="Weft atomic_rmw"):
+            compile_package(atomic_steps, [(7,)] * 4, backend)
+        return
+    device = device_for(backend)
+    c = torch.arange(7, device=device, dtype=torch.int32)
+    inp = c.clone()
+    expected = torch.where(c % 2 == 0, c, -1)
+    old = torch.full_like(c, -1)
+    done = torch.full_like(c, -2)
+    native(atomic_steps, backend, [c, expected, old, done])
+    torch.testing.assert_close(old, inp)
+    torch.testing.assert_close(done, inp)
+    torch.testing.assert_close(c, torch.where(inp % 2 == 0, 12, inp))
+
+
+@pytest.mark.parametrize("backend", EXITS)
+def test_atomic_count(backend):
+    import torch
+
+    if backend == "bangc":
+        with pytest.raises(Exception, match="relaxed ordering"):
+            compile_package(atomic_count, [(5,), (17,), (17,)], backend)
+        return
+    device = device_for(backend)
+    ids = (torch.arange(17, dtype=torch.int32, device=device) ** 2) % 5
+    counters = torch.zeros(5, dtype=torch.int32, device=device)
+    old = torch.full_like(ids, -1)
+    native(atomic_count, backend, [counters, ids, old])
+    for i in range(5):
+        tickets = old[ids == i].sort().values
+        torch.testing.assert_close(
+            tickets, torch.arange(tickets.numel(), device=device, dtype=torch.int32)
+        )
+        assert counters[i].item() == tickets.numel()
+
+
+@I.kernel
+def gemm_bias(
+    x: I.In[I.f16, ("M", "K")],
+    y: I.In[I.f16, ("K", "N")],
+    bias: I.In[I.f32, ("N",)],
+    out: I.Out[I.f32, ("M", "N")],
+):
+    out[:, :] = I.contract(x[:, :], y[:, :], axes=((1,), (0,)), acc=I.f32) + bias[:]
+
+
+@pytest.mark.parametrize("backend", EXITS)
+def test_gemm_epilogue(backend):
+    import torch
+
+    device = device_for(backend)
+    gen = torch.Generator().manual_seed(39)
+    x = torch.randn((16, 32), generator=gen).half().to(device)
+    y = torch.randn((32, 16), generator=gen).half().to(device)
+    bias = torch.randn((16,), generator=gen).to(device)
+    out = torch.empty((16, 16), device=device)
+    native(gemm_bias, backend, [x, y, bias, out])
+    torch.testing.assert_close(out, x.float() @ y.float() + bias, rtol=0.002, atol=0.002)
+
+
+@pytest.mark.parametrize("backend", EXITS)
+def test_histogram_stages(backend):
+    import torch
+
+    device = device_for(backend)
+    x = torch.tensor(
+        [3, 1, 2, 1, 4, 0, 2, 3, 1, 2, 0, 4, 1, 3, 0, 2, 0], dtype=torch.float32, device=device
+    )
+    parts = torch.empty((3, 5), dtype=torch.int32, device=device)
+    out = parts.new_empty(5)
+    native(examples.count_partitions, backend, [x, parts], span=8)
+    native(examples.merge_counts, backend, [parts, out])
+    torch.testing.assert_close(out, torch.bincount(x.long(), minlength=5).int())
+
+
 def philox_reference(seed, index):
     mask = 2**32 - 1
     a, b, c, d = (index // 4) & mask, index >> 34, 0, 0

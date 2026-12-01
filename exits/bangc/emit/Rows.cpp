@@ -193,6 +193,19 @@ TerminalPrinter rowPrinter() {
       PrintRule::format("select_ordered($0,$1,$2,$3,(int)$4,(int)$5,(int)$6);");
   rules["bangc_src.key_histogram"] =
       PrintRule::format("tile_key_histogram($0,$1,$2,$3,$4,(int)$5,(int)$6);");
+  rules["bangc_src.scalar_atomic"] = PrintRule::local([](const LocalOpView &v,PrintPoint at,PrintContext &c)->llvm::Error {
+    if(at!=PrintPoint::Enter)return llvm::Error::success();
+    auto kind=v.attrOfType<StringAttr>("kind").getValue();
+    StringRef fn=kind=="compare_exchange"?"cas":(kind=="store"||kind=="exchange")?"exch":kind=="load"?"add":kind;
+    auto out=v.result(0).str();
+    c.line("__nram__ int "+out+"_old;");
+    std::string args="&"+out+"_old,"+v.operand(0).str();
+    if(kind=="load")args+=",0";
+    for(unsigned i=1;i<v.numOperands();++i)args+=","+v.operand(i).str();
+    c.line("__bang_atomic_"+fn.str()+"("+args+");");
+    c.line("int "+out+" = "+out+"_old;");
+    return llvm::Error::success();
+  });
   rules["bangc_src.atomic_add"] =
       PrintRule::format("__bang_atomic_add($0, $1, $2, (int)($3));");
   rules["bangc_src.vec_binary"] =

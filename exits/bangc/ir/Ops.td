@@ -226,6 +226,10 @@ def FillOp : BangcOp<"fill",
 def KeyHistogramOp : BangcOp<"key_histogram", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$samples, AnyMemRef:$narrow, AnyMemRef:$filters, AnyMemRef:$axis, I64:$count, I64:$bins);
 }
+def ScalarAtomicOp : BangcOp<"scalar_atomic"> {
+  let arguments=(ins Arg<AnyMemRef,"",[MemRead,MemWrite]>:$address,Variadic<I32>:$data,StrAttr:$kind);
+  let results=(outs I32:$old);
+}
 def AtomicAddOp : BangcOp<"atomic_add",
                           [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$old_nram, AnyMemRef:$global_addr,

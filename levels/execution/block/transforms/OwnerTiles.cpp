@@ -2599,6 +2599,33 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
                        broadcast(scalar(0), mat));
       }
       v = reduce(value, "sum", 1);
+    } else if (code=="owner_atomic") {
+      auto base=arg(0);int rank=cast<MemRefType>(base.getType()).getRank();
+      auto ix=shaped({rows},b.getI64Type()), i32=shaped({rows},b.getI32Type());
+      SmallVector<Value> coords;
+      for(int i=0;i<rank;++i)coords.push_back(broadcast(widen(arg(1+i)),ix));
+      SmallVector<int64_t> axes(rank,0);
+      SmallVector<Value> args{base,address(base,coords,axes),mask};
+      for(unsigned i=1+rank;i<op.getNumOperands();++i)args.push_back(broadcast(arg(i),i32));
+      if(unit=="exits/triton" && op.getAttrOfType<StringAttr>("kind")=="compare_exchange"){
+        // tl.atomic_cas has no mask. Issue one native scalar CAS per live
+        // logical lane, including partial tiles and divergent conditionals.
+        Value laneIds=lanes(rows),zero=b.create<arith::ConstantIntOp>(loc,0,32);
+        auto serial=b.create<scf::ForOp>(loc,integer(0),integer(rows),integer(1),ValueRange{broadcast(zero,i32)});
+        OpBuilder::InsertionGuard g(b);b.setInsertionPointToStart(serial.getBody());
+        Value lane=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::eq,laneIds,broadcast(serial.getInductionVar(),ix));
+        Value live=reduce(b.create<arith::AndIOp>(loc,lane,mask),"max",0);
+        auto branch=b.create<scf::IfOp>(loc,TypeRange{b.getI32Type()},live,true);
+        b.setInsertionPointToStart(branch.thenBlock());
+        auto extract=[&](Value x,Value z){return reduce(select(lane,x,broadcast(z,x.getType())),"sum",0);};
+        Value old=this->op("tile_scalar_cas",{base,extract(args[1],integer(0)),extract(args[3],zero),extract(args[4],zero)},b.getI32Type(),
+                          {b.getNamedAttr("ordering",op.getAttr("ordering"))})->getResult(0);
+        b.create<scf::YieldOp>(loc,old);
+        b.setInsertionPointToStart(branch.elseBlock());b.create<scf::YieldOp>(loc,zero);
+        b.setInsertionPointAfter(branch);
+        b.create<scf::YieldOp>(loc,select(lane,broadcast(branch.getResult(0),i32),serial.getRegionIterArgs()[0]));
+        v=serial.getResult(0);
+      }else v=this->op("tile_atomic_value",args,i32,{b.getNamedAttr("kind",op.getAttr("kind")),b.getNamedAttr("ordering",op.getAttr("ordering"))})->getResult(0);
     } else if (isa<memref::LoadOp, memref::StoreOp>(op)) {
       bool w = isa<memref::StoreOp>(op);
       auto base = arg(w ? 1 : 0);

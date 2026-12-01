@@ -7,6 +7,10 @@ multiclass OrderedOwners<Dialect d> {
     let arguments=(ins Variadic<AnyMemRef>:$views,DenseI64ArrayAttr:$axes);
     let regions=(region AnyRegion:$body);
   }
+  def OwnerAtomic : Op<d,"owner_atomic"> {
+    let arguments=(ins Arg<AnyMemRef, "", [MemRead,MemWrite]>:$base, Variadic<AnyType>:$coordinatesAndData, StrAttr:$kind, StrAttr:$ordering);
+    let results=(outs I32:$old);
+  }
   def SliceRead : Op<d,"slice_read"> {
     let arguments=(ins Arg<AnyMemRef, "", [MemRead]>:$view,Variadic<Index>:$indices,I64Attr:$axis);
     let results=(outs AnyRankedTensor:$values);

@@ -3482,6 +3482,21 @@ struct OrderedLowerer {
       if (kind == "end" || n == "scf.yield")
         continue;
       auto arg = [&](unsigned i) { return st.env.lookup(op.getOperand(i)); };
+      if(kind=="owner_atomic"){
+        if(op.getAttrOfType<StringAttr>("ordering")!="relaxed")
+          return op.emitError("MLU370 scalar atomic intrinsic requires relaxed ordering");
+        auto view=op.getOperand(0);auto rank=cast<MemRefType>(view.getType()).getRank();
+        SmallVector<Value> coords,strides;
+        for(int i=0;i<rank;++i){
+          coords.push_back(arg(i+1));strides.push_back(cI64(dimAttr(view,"block.strides",i)));
+        }
+        SmallVector<Value> args{makeAddr(arg(0),coords,strides,0)};
+        for(unsigned i=rank+1;i<op.getNumOperands();++i)args.push_back(arg(i));
+        auto *rmw=makeOp("scalar_atomic",args,{b.getI32Type()},
+                       {b.getNamedAttr("kind",op.getAttr("kind"))});
+        st.env[op.getResult(0)]=rmw->getResult(0);
+        continue;
+      }
       auto implAttr = op.getAttrOfType<StringAttr>("bangc.vector_impl");
       StringRef impl = implAttr ? implAttr.getValue() : StringRef();
 

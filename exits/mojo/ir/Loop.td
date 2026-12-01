@@ -406,6 +406,10 @@ def MojoDynAddress : RowInst<"dyn_address"> {
   let arguments=(ins AnyType:$base, Variadic<AnyType>:$coords_and_strides, I64Attr:$terms, I32Attr:$index_bits);
   let results=(outs Index:$offset);
 }
+def MojoScalarAtomic : RowInst<"scalar_atomic"> {
+  let arguments=(ins AnyType:$ptr,Index:$offset,Variadic<I32>:$data,StrAttr:$kind,StrAttr:$ordering);
+  let results=(outs I32:$old_value);
+}
 def MojoAtomicFetchAddI32 : RowInst<"atomic_fetch_add_i32"> {
   let arguments=(ins AnyType:$ptr, Index:$offset, I32:$delta);
   let results=(outs I32:$old_value);

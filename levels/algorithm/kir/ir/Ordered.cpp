@@ -270,6 +270,25 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         return WalkResult::interrupt();
       return WalkResult::advance();
     }
+    if (kind == "owner_atomic" && ns==dialect) {
+      Value base=child->getOperand(0);
+      auto capture=dyn_cast<BlockArgument>(base);
+      auto mem=dyn_cast<MemRefType>(base.getType());
+      auto code=child->getAttrOfType<StringAttr>("kind").getValue();
+      auto ord=child->getAttrOfType<StringAttr>("ordering").getValue();
+      if(!mem || !capture || capture.getOwner()!=&fn.front() || entry(capture)->getString("direction")!="InOut" ||
+         !mem.getElementType().isSignlessInteger(32) ||
+         !llvm::is_contained(ArrayRef<StringRef>{"load","store","add","exchange","min","max","and","or","xor","compare_exchange"},code) ||
+         !llvm::is_contained(ArrayRef<StringRef>{"relaxed","release","acquire","acq_rel","seq_cst"},ord) ||
+         (code=="load" && (ord=="release" || ord=="acq_rel")) || (code=="store" && (ord=="acquire" || ord=="acq_rel")) ||
+         child->getNumOperands()!=1+mem.getRank()+(code=="load"?0:code=="compare_exchange"?2:1) ||
+         !llvm::all_of(child->getOperands().slice(1,mem.getRank()),[](Value v){return v.getType().isIndex();}) ||
+         !llvm::all_of(child->getOperands().drop_front(1+mem.getRank()),[](Value v){return v.getType().isSignlessInteger(32);})){
+        child->emitError("invalid scalar atomic address, payload or ordering");return WalkResult::interrupt();
+      }
+      written.insert(capture.getArgNumber());
+      return WalkResult::advance();
+    }
     if (auto store = dyn_cast<memref::StoreOp>(child)) {
       auto v = dyn_cast<BlockArgument>(store.getMemref());
       if (!v || v.getOwner() != &fn.front() ||

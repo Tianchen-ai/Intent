@@ -166,6 +166,14 @@ TerminalPrinter mojoMatrixPrinter() {
   rules["mojo_row.simd_bitcast"] = PrintRule::format("var $r0 = bitcast[DType.{dtype}]($0)");
   rules["mojo_row.simd_cmpi"] = PrintRule::format("var $r0 = $0.{pred}($1)");
   rules["mojo_row.extract_lane"] = PrintRule::format("var $r0 = $0[{lane}]");
+  rules["mojo_row.scalar_atomic"] = PrintRule::local([](const LocalOpView &v,PrintPoint point,PrintContext &c)->llvm::Error{
+    if(point!=PrintPoint::Enter)return llvm::Error::success();
+    auto kind=v.attrOfType<StringAttr>("kind").getValue(),ord=v.attrOfType<StringAttr>("ordering").getValue();
+    std::string args=(v.operand(0)+".unsafe_offset("+v.operand(1)+")").str();
+    for(unsigned i=2;i<v.numOperands();++i)args+=","+v.operand(i).str();
+    c.line("var "+v.result(0).str()+" = external_call[\"intent_atomic_"+kind.str()+"_"+ord.str()+"\", Int32]("+args+")");
+    return llvm::Error::success();
+  });
   rules["mojo_row.atomic_fetch_add_i32"] = PrintRule::format(
       "var $r0 = Atomic[Scalar[DType.int32]].fetch_add($0.unsafe_offset($1), $2)");
   rules["mojo_row.memcpy_elems"] = PrintRule::format(
@@ -1580,6 +1588,7 @@ TerminalPrinter mojoMatrixPrinter() {
       [emitRoundBf16](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
           bool brg = bool(view.attrOfType<UnitAttr>("brgemm"));
+
           c.line("from std.ffi import external_call");
           c.line("from std.math import floor, exp, sqrt, rsqrt, exp2, log, "
                  "max, isnan, fma");

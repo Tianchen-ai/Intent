@@ -205,6 +205,17 @@ TerminalPrinter tilePrinter() {
             (v.numOperands() == 4 ? ",mask=" + v.operand(3) : "") + ")")
         .str();
   });
+  leaf("triton_src.tile_scalar_cas",[](const LocalOpView &v){
+    return ("tl.atomic_cas("+v.operand(0)+"+"+v.operand(1)+","+v.operand(2)+","+v.operand(3)+",sem='"+v.attrOfType<StringAttr>("ordering").getValue()+"',scope='gpu')").str();
+  });
+  leaf("triton_src.tile_atomic_value",[](const LocalOpView &v){
+    auto kind=v.attrOfType<StringAttr>("kind").getValue();
+    auto order=v.attrOfType<StringAttr>("ordering").getValue().str();
+    std::string ptr=(v.operand(0)+"+"+v.operand(1)).str(),mask=v.operand(2).str();
+
+    StringRef fn=kind=="load"?"add":(kind=="store"||kind=="exchange")?"xchg":kind;
+    return "tl.atomic_"+fn.str()+"("+ptr+","+(kind=="load"?"0":v.operand(3).str())+",mask="+mask+",sem='"+order+"',scope='gpu')";
+  });
   leaf("triton_src.tile_atomic_add", [](const LocalOpView &v) {
     return ("tl.atomic_add(" + v.operand(0) + "+" + v.operand(1) + "," +
             v.operand(2) +

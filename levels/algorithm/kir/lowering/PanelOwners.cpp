@@ -1364,6 +1364,32 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           e.restoreSlots(branch.getResults().drop_front(op.getNumResults()));
           continue;
         }
+        if (n.starts_with("kir.atomic.")) {
+          auto base=op.getOperand(0);
+          if (!getElementTypeOrSelf(base).isSignlessInteger(32))
+            return op.emitError("owner atomic requires an i32 view");
+          Coords operands{base};
+          for (auto key:e.keys(op.getOperand(1))) {
+            if(rank(key))return op.emitError("tensor atomic coordinates require a member domain");
+            operands.push_back(e.keyIndex(key,{}));
+          }
+          for (Value data:op.getOperands().drop_front(2))operands.push_back(e.get(data,{}));
+          auto kind=n.drop_front(StringRef("kir.atomic.").size());
+          if(kind=="rmw")kind=op.getAttrOfType<StringAttr>("mode").getValue();
+          OperationState state(l,dialect+".owner_atomic");
+          state.addOperands(operands);state.addTypes(b.getI32Type());
+          state.addAttribute("kind",b.getStringAttr(kind));state.addAttribute("ordering",op.getAttr("ordering"));
+          Value old=b.create(state)->getResult(0);
+          if(kind=="compare_exchange") {
+            for(auto *user:op.getUsers()){
+              if(user->getName().getStringRef()!="kir.project")return op.emitError("CAS record must be projected");
+              auto key=user->getAttrOfType<StringAttr>("key");
+              if(!key || (key!="success" && key!="old_value"))return op.emitError("invalid CAS projection");
+              e.env[user->getResult(0)]={key=="success"?Value(b.create<arith::CmpIOp>(l,arith::CmpIPredicate::eq,old,operands[operands.size()-2])):old,{}};
+            }
+          }else if(op.getNumResults())e.env[op.getResult(0)]={old,{}};
+          continue;
+        }
         if (n == "kir.view_store") {
           publish(op);
           continue;

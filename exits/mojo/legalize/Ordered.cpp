@@ -921,6 +921,18 @@ struct OrderedLowerer {
       map.map(op.getResult(0), res);
       return success();
     }
+    if (kind=="owner_atomic") {
+
+      auto base=op.getOperand(0);auto rank=cast<MemRefType>(base.getType()).getRank();
+      SmallVector<Value> coords;
+      for(auto x:op.getOperands().slice(1,rank))coords.push_back(map.lookup(x));
+      auto ptr=map.lookup(base),off=makeAddr(b,loc,ptr,coords,argArray(base,"cpu.strides").asArrayRef());
+      SmallVector<Value> args{ptr,off};
+      for(auto x:op.getOperands().drop_front(1+rank))args.push_back(map.lookup(x));
+      map.map(op.getResult(0),makeOp(b,loc,"scalar_atomic",args,{b.getI32Type()},
+          {b.getNamedAttr("kind",op.getAttr("kind")),b.getNamedAttr("ordering",op.getAttr("ordering"))})->getResult(0));
+      return success();
+    }
     if (auto load = dyn_cast<memref::LoadOp>(op)) {
       Value ptr = map.lookup(load.getMemref());
       auto strides = argArray(load.getMemref(), "cpu.strides");
@@ -2815,6 +2827,27 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     externDecl +=
         "\n#include <stdlib.h>\nextern int32_t intent_pack_bf16_rows(const "
         "uint16_t*,uint16_t*,int64_t,int64_t,int64_t);";
+  }
+  std::set<std::pair<std::string,std::string>> atomics;
+  space.walk([&](Operation *op){
+    if(op->getName().stripDialect()=="owner_atomic")atomics.emplace(op->getAttrOfType<StringAttr>("kind").str(),op->getAttrOfType<StringAttr>("ordering").str());
+  });
+  for(const auto &[kind,ordering]:atomics){
+    auto order="__ATOMIC_"+StringRef(ordering).upper();
+    auto failure=(ordering=="acq_rel")?std::string("__ATOMIC_ACQUIRE"):(ordering=="release")?std::string("__ATOMIC_RELAXED"):order;
+    externDecl+="\nint32_t intent_atomic_"+kind+"_"+ordering+"(int32_t *p";
+    if(kind!="load")externDecl+=",int32_t x";
+    if(kind=="compare_exchange")externDecl+=",int32_t y";
+    externDecl+="){";
+    if(kind=="load")externDecl+="return __atomic_load_n(p,"+order+");";
+    else if(kind=="store")externDecl+="__atomic_store_n(p,x,"+order+"); return 0;";
+    else if(kind=="compare_exchange")externDecl+="__atomic_compare_exchange_n(p,&x,y,0,"+order+","+failure+"); return x;";
+    else if(kind=="exchange")externDecl+="return __atomic_exchange_n(p,x,"+order+");";
+    else if(kind=="min" || kind=="max"){
+      auto cmp=kind=="min"?"<":">";
+      externDecl+="int32_t old=__atomic_load_n(p,__ATOMIC_RELAXED); while(!__atomic_compare_exchange_n(p,&old,x"+std::string(cmp)+"old?x:old,0,"+order+","+failure+")){} return old;";
+    }else externDecl+="return __atomic_fetch_"+kind+"(p,x,"+order+");";
+    externDecl+="}";
   }
   if (pv && space.hasAttr("cpu.worker_output_ftz"))
     externDecl += "\n#include <xmmintrin.h>";

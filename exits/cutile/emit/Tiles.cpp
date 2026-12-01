@@ -310,6 +310,18 @@ TerminalPrinter cutilePrinter() {
             ")")
         .str();
   });
+  localExpr("ct_src.tile_atomic_value",[](const LocalOpView &v) {
+    auto code=v.attrOfType<StringAttr>("kind").getValue();
+    StringRef fn=code=="load"?"add":code=="exchange"||code=="store"?"xchg":code=="compare_exchange"?"cas":code;
+    auto rank=cast<MemRefType>(v.operandType(0)).getRank();
+    SmallVector<std::string> indices;
+    for(int i=0;i<rank;++i)indices.push_back(("ct.where("+v.operand(2)+","+v.operand(1)+"["+std::to_string(i)+"],-1)").str());
+    std::string args=(v.operand(0)+",("+llvm::join(indices,",")+",)").str();
+    if(code=="load")args+=",0";
+    for(unsigned i=3;i<v.numOperands();++i)args+=","+v.operand(i).str();
+    auto order=v.attrOfType<StringAttr>("ordering").getValue().upper();
+    return "ct.atomic_"+fn.str()+"("+args+",memory_order=ct.MemoryOrder."+order+",memory_scope=ct.MemoryScope.DEVICE)";
+  });
   localExpr("ct_src.tile_atomic_add", [](const LocalOpView &v) {
     if (v.numOperands() == 4) {
       int rank = cast<MemRefType>(v.operandType(0)).getRank();

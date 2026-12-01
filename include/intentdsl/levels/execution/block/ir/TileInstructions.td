@@ -12,6 +12,14 @@ def TileRead : TileInstruction<"tile_read", [MemoryEffects<[MemRead]>]> {
 def TileWrite : TileInstruction<"tile_write", [MemoryEffects<[MemWrite]>]> {
   let arguments=(ins AnyMemRef:$view, AnyType:$offset, AnyType:$fragment, Optional<AnyType>:$mask);
 }
+def TileScalarCAS : TileInstruction<"tile_scalar_cas"> {
+  let arguments=(ins Arg<AnyMemRef,"",[MemRead,MemWrite]>:$view,I64:$offset,I32:$expected,I32:$desired,StrAttr:$ordering);
+  let results=(outs I32:$old);
+}
+def TileAtomicValue : TileInstruction<"tile_atomic_value"> {
+  let arguments=(ins Arg<AnyMemRef,"",[MemRead,MemWrite]>:$view,AnyRankedTensor:$offset,AnyRankedTensor:$mask,Variadic<AnyRankedTensor>:$data,StrAttr:$kind,StrAttr:$ordering);
+  let results=(outs AnyRankedTensor:$old);
+}
 def TileAtomicAdd : TileInstruction<"tile_atomic_add"> {
   let arguments=(ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$view, AnyType:$offset, AnyType:$fragment, Optional<AnyType>:$mask, StrAttr:$order);
 }
