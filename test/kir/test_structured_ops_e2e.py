@@ -574,6 +574,47 @@ def test_while_private_state(backend):
     torch.testing.assert_close(out, torch.tensor([4, 0, 0, 8, 6], device=device, dtype=torch.int32))
 
 
+@pytest.mark.parametrize("backend", EXITS)
+def test_attention_example(backend):
+    import torch
+
+    device = device_for(backend)
+    gen = torch.Generator().manual_seed(72)
+    q, k, v = [
+        torch.randn(shape, generator=gen).to(device=device, dtype=torch.bfloat16)
+        for shape in [(1, 2, 3, 4), (1, 1, 4, 4), (1, 1, 4, 5)]
+    ]
+    scale = 0.75
+    scores = (q.float() @ k.float().transpose(-1, -2)) * scale
+    mask = torch.arange(3, device=device)[:, None] >= torch.arange(4, device=device)[None, :]
+    scores = scores.masked_fill(~mask, -float("inf"))
+    weights = torch.exp(scores - scores.amax(-1, keepdim=True))
+    ref = ((weights.bfloat16().float() @ v.float()) / weights.sum(-1, keepdim=True)).bfloat16()
+    out = torch.zeros_like(ref)
+    native(examples.attention, backend, [q, k, v, out, scale])
+    torch.testing.assert_close(out, ref, atol=0.016, rtol=0.016)
+
+
+@I.kernel
+def masked_read(data: I.In[I.f32, ("M",)], keys: I.In[I.i32, ("N",)], out: I.Out[I.f32, ("N",)]):
+    k = keys[:]
+    out[:] = I.gather(data, k, (k >= 0) & (k < I.cast(data.dim(0), I.i32)), I.f32(-7))
+
+
+@pytest.mark.parametrize("backend", EXITS)
+def test_masked_gather(backend):
+    import torch
+
+    device = device_for(backend)
+    values = torch.tensor([3.0, -9.0, 6.0], device=device)
+    keys = torch.tensor([-100, 2, 1, 0, 4, 2, 2**30], dtype=torch.int32, device=device)
+    out = torch.zeros(7, device=device)
+    native(masked_read, backend, [values, keys, out])
+    torch.testing.assert_close(
+        out, torch.tensor([-7, 6, -9, 3, -7, 6, -7], dtype=torch.float32, device=device)
+    )
+
+
 def philox_reference(seed, index):
     mask = 2**32 - 1
     a, b, c, d = (index // 4) & mask, index >> 34, 0, 0

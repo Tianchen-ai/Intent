@@ -724,8 +724,10 @@ struct Element {
                                 i.getValue());
       return b.create<arith::ConstantOp>(loc, attr);
     }
-    if (n == "kir.dim")
-      return viewDim(a(0), op->getAttrOfType<IntegerAttr>("axis").getInt());
+    if (n == "kir.dim") {
+      unsigned axis=op->getAttrOfType<IntegerAttr>("axis").getInt();
+      return isa<RankedTensorType>(a(0).getType())?extent(a(0),axis):viewDim(a(0),axis);
+    }
     if (n == "kir.buffer_load") {
       auto snapshot = snapshots.find(v);
       if (snapshot == snapshots.end())
@@ -976,6 +978,9 @@ struct Element {
     if (auto branch = dyn_cast<scf::IfOp>(op)) {
       Value test = get(branch.getCondition(), {});
       auto slot = cast<OpResult>(v).getResultNumber();
+      APInt condition;
+      if(matchPattern(test,m_ConstantInt(&condition)))
+        return get((condition.isZero()?branch.elseYield():branch.thenYield()).getOperand(slot),c);
       auto arm = [&](bool yes, OpBuilder &at, Location l) {
         OpBuilder::InsertionGuard guard(b);
         enter(at, enclosing);
@@ -1738,12 +1743,12 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       auto n = op.getName().getStringRef();
       if (n == "kir.view_store")
         stores.push_back(&op);
-      else if (n == "kir.view_load") {
+      else if (n == "kir.view_load" || n=="kir.gather") {
         auto base = dyn_cast<BlockArgument>(op.getOperand(0));
         if (!base || args[base.getArgNumber()].getAsObject()->getString(
                          "direction") != "In")
           return op.emitError("panel input must be read-only");
-      } else if (n != "kir.require" && !isa<scf::WhileOp>(op) &&
+      } else if (n != "kir.require" && n!="kir.assume_in_bounds" && !isa<scf::WhileOp>(op) &&
                  !isMemoryEffectFree(&op))
         return op.emitError(
             "panel execution requires pure values and explicit publications");
