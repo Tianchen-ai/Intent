@@ -1,6 +1,5 @@
 """Compilation artifacts and bound launches have independent lifetimes."""
 
-import ast
 from enum import Enum
 from dataclasses import dataclass
 import json
@@ -8,6 +7,7 @@ import os
 from pathlib import Path
 from threading import RLock
 from . import BUILD_ID, canonical_ir
+from .source import Source, diagnose, native_error
 from .signature import signature
 try:
     import torch as _torch_mod
@@ -82,7 +82,11 @@ class Kernel:
         self.name = getattr(definition, "name", "kernel")
         self.source = definition.source
         self.root = None
-        self.args = signature(ast.parse(self.source).body[0], dict(getattr(definition,"symbols",())))
+        origin = getattr(definition, "origin", None) or Source.string(self.source.decode())
+        node = origin.parse(self.source).body[0]
+        self.declaration = origin.at(node, node.name)
+        with diagnose(self.declaration):
+            self.args = signature(node, dict(getattr(definition,"symbols",())), origin)
         self.runtime_args = [arg for arg in self.args if not arg.get("constexpr")]
         symbols = dict(getattr(definition, "symbols", ()))
         self.enum_types = {arg["name"]: symbols[arg["dtype"]] for arg in self.args
@@ -195,7 +199,9 @@ class Kernel:
                 for a in facts
             )
             cache_key = (self.build_id, key, geometry_key, tuple(constants.items()))
-            group = [] if artifact_file is not None else self.artifacts.setdefault(cache_key, [])
+            group = self.artifacts.setdefault(cache_key, []) if artifact_file is None else []
+            if self.disk_cache.always_compile():
+                group.clear()
             artifact = next(
                 (a for a in group if a.accepts(self.domain.evaluate(a.data["domain"], facts))),
                 None,
@@ -240,7 +246,7 @@ class Kernel:
                 if emitted is None:
                     with self._target_compiler(key, facts) as target:
                         if artifact_file is None:
-                            emitted, receipt = target.compile_runtime(self.root, exit=self.backend)
+                            emitted, receipt = self.compile_root(target)
                             self.mlir_compiles += 1
                         else:
                             from compilerinfra.measured import unpack
@@ -277,6 +283,13 @@ class Kernel:
         call.completion_type = Completion
         call.submit = self.target.submit
         return call
+
+    def compile_root(self, target):
+        try:
+            return target.compile_runtime(self.root, exit=self.backend)
+        except ValueError as exc:
+            diagnostic = native_error(exc, self.definition, self.declaration)
+            raise diagnostic from exc
 
     def _cpu_env_token(self):
         if self.backend in ("weft", "mojo"):
@@ -324,7 +337,7 @@ class Kernel:
 
         if can_fast and is_torch is not None and _disjoint_storages(tensors, is_torch):
             fast_key = (self._cpu_env_token(), tuple(in_tokens), out_tokens)
-            entry = self._fast_table.get(fast_key)
+            entry = None if self.disk_cache.always_compile() else self._fast_table.get(fast_key)
             if entry is not None:
                 if out_list is None:
                     if entry.is_torch:

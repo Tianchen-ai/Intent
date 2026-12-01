@@ -9,14 +9,16 @@ import re
 _OP_COUNTER = itertools.count(1)
 
 
-def _next_op_name(base_name: str) -> str:
+def _next_op_name(base_name: str, compiler) -> str:
     import torch
 
     clean = re.sub(r"[^A-Za-z0-9_]", "_", base_name or "op")
     if not clean or clean[0].isdigit():
         clean = "op_" + clean
     while True:
-        name = f"{clean}_{next(_OP_COUNTER)}"
+        # AOTAutograd keys a custom operation by its qualified name before
+        # tracing the generated code. Bind the name to its owning JIT product.
+        name = f"{clean}_{compiler.library.modules.namespace}_{next(_OP_COUNTER)}"
         if not hasattr(torch.ops.intentdsl, name):
             return name
 
@@ -310,6 +312,8 @@ def _resolve_triton_trace_artifact(kernel, values, device):
         dimensions, constants, abi = kernel.specialization(values, hint_facts)
         geometry = tuple((tuple(f["shape"]), tuple(f["strides"])) if f else None for f in hint_facts)
         group = cache.setdefault((device, geometry, tuple(constants.items())), [])
+        if kernel.disk_cache.always_compile():
+            group.clear()
         artifact = None
         for cand in group:
             h_eval = kernel.domain.evaluate(cand.data["domain"], hint_facts)
@@ -345,9 +349,7 @@ def _resolve_triton_trace_artifact(kernel, values, device):
                 kernel.disk_cache_hits += 1
             else:
                 with kernel._target_compiler(key, hint_facts) as target:
-                    emitted, receipt = target.compile_runtime(
-                        kernel.root, exit="triton"
-                    )
+                    emitted, receipt = kernel.compile_root(target)
                     kernel.mlir_compiles += 1
                 if isinstance(receipt, dict):
                     receipt = dict(receipt)
@@ -506,7 +508,7 @@ def build_kernel_torch_op(kernel):
         param_specs.append((a["name"], ann))
     ret_ann = _return_annotation_for_count(len(outs))
     fake_fn = _build_kernel_fake(kernel)
-    op_name = _next_op_name(f"{kernel.name}_{kernel.backend}")
+    op_name = _next_op_name(f"{kernel.name}_{kernel.backend}", kernel.compiler)
 
     def decode(inputs):
         if not kernel.enum_types:
@@ -588,7 +590,7 @@ def build_program_torch_op(program_kernel):
     param_set = set(param_names)
     ret_ann = _return_annotation_for_count(len(alloc_returns))
     backend = program_kernel.backend
-    op_name = _next_op_name(f"{defn.name}_{backend}")
+    op_name = _next_op_name(f"{defn.name}_{backend}", program_kernel.compiler)
 
     def _extract_alloc_returns(full_res):
         if not alloc_returns:

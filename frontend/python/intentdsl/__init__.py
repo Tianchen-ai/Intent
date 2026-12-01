@@ -1,13 +1,12 @@
 """Public author API. Kernel bodies are captured, never executed as Python."""
 
 from dataclasses import dataclass
-from inspect import getsource
-from textwrap import dedent
 from enum import Enum
 
 
 from .completion import Completion
 from .signature import valid_denormal_mode
+from .source import Source, diagnose
 
 try:
     from importlib.metadata import version as _pkg_version
@@ -74,7 +73,6 @@ def canonical_ir(definition, *args, dimensions=None, **constexpr):
     accepts its usual call arguments and specializes its members from view metadata.
     Pass each module to Compiler.compile(through="kir@canonical").
     """
-    import ast
     from .unified.frontend import Lower
     from .composition import Program
     if isinstance(definition,Program):
@@ -84,9 +82,11 @@ def canonical_ir(definition, *args, dimensions=None, **constexpr):
         return member_ir(definition,args,constexpr)
     if args:
         raise TypeError("kernel specialization takes keyword dimensions and constexpr arguments")
-    node, = ast.parse(definition.source).body
-    return Lower(node, getattr(definition, "symbols", ()), constexpr,
-                 dict(getattr(definition, "defaults", ())), dimensions).compile()
+    origin = getattr(definition, "origin", None) or Source.string(definition.source.decode())
+    node, = origin.parse(definition.source).body
+    with diagnose(origin.at(node, node.name)):
+        return Lower(node, getattr(definition, "symbols", ()), constexpr,
+                     dict(getattr(definition, "defaults", ())), dimensions, origin).compile()
 
 
 _DEFAULT_JITS = {}
@@ -111,6 +111,7 @@ class Definition:
     source: bytes
     symbols: tuple = ()
     defaults: tuple = ()
+    origin: Source = None
 
     def jit(self, backend=None, **kwargs):
         return _cached_jit(self, backend=backend, **kwargs)
@@ -146,10 +147,11 @@ def kernel(fn=None, *, numerics=None, fast_math=False, denormal_fp_math="ieee"):
 
     def wrap(f):
         import inspect
-        source = dedent(getsource(f)).encode()
+        origin, text = Source.capture(f)
+        source = text.encode()
         defaults = tuple((k,p.default) for k,p in inspect.signature(f).parameters.items()
                          if p.default is not inspect.Parameter.empty)
-        return Definition(f.__name__, source, captures(f,source), defaults)
+        return Definition(f.__name__, source, captures(f,source), defaults, origin)
 
     return wrap if fn is None else wrap(fn)
 

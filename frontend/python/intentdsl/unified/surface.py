@@ -39,6 +39,7 @@ for name in (
     "min_index",
     "max_index",
     "record",
+    "where",
     "buffer",
     "full",
     "zeros",

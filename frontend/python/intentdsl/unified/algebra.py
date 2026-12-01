@@ -7,6 +7,7 @@ from .builder import axes, integer
 from .types import BOOL, DOMAIN, DTYPES, INDEX, SCALARS, Type, aggregate, broadcast
 
 ALIASES = {
+    "where": "select",
     "max_num": "maximum_num",
     "min_num": "minimum_num",
     "min_index": "minimum",
@@ -21,6 +22,8 @@ class Algebra:
     def dtype(self, n):
         if isinstance(n, ast.Attribute) and n.attr == "dtype":
             return self.expr(n.value).ty.elem
+        if isinstance(n, ast.Name) and n.id in self.constexpr:
+            return self.constexpr[n.id]
         return DTYPES[self.path(n)]
 
     def bounds(self, args):

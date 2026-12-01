@@ -5,12 +5,12 @@ import copy
 import inspect
 import operator
 from dataclasses import dataclass
-from textwrap import dedent
 
 from enum import Enum
 from . import Definition
 from .signature import signature, spelling
 from .unified.types import DTYPES
+from .source import AuthorError, AuthorTypeError, Source, diagnose
 
 
 @dataclass(frozen=True)
@@ -21,25 +21,30 @@ class Program:
     returns: tuple
     multiple: bool
     saved: tuple = ()
+    locations: tuple = ()
 
+    def located_steps(self):
+        locations = self.locations or (None,) * len(self.steps)
+        return zip(self.steps, locations, strict=True)
 
     def walk(self, values, allocate):
         """Resolve host declarations and yield each fill/call with its actual views."""
-        for step in self.steps:
-            if step[0] == "require":
-                if not step[1](values):
-                    raise ValueError("program precondition failed")
-            elif step[0] == "allocate":
-                _, name, dtype, extents = step
-                shape = tuple(get(values) for get in extents)
-                if any(type(n) is not int or n < 0 for n in shape):
-                    raise ValueError(f"{name}: invalid workspace or output extent {shape}")
-                values[name] = allocate(shape, dtype)
-            elif step[0] == "fill":
-                yield "fill", step[1], (values[step[1]],step[2](values))
-            else:
-                actual = tuple(values[arg] if isinstance(arg,str) else arg(values) for arg in step[2])
-                yield "call",step[1],actual
+        for step, location in self.located_steps():
+            with diagnose(location):
+                if step[0] == "require":
+                    if not step[1](values):
+                        raise ValueError("program precondition failed")
+                elif step[0] == "allocate":
+                    _, name, dtype, extents = step
+                    shape = tuple(get(values) for get in extents)
+                    if any(type(n) is not int or n < 0 for n in shape):
+                        raise ValueError(f"{name}: invalid workspace or output extent {shape}")
+                    values[name] = allocate(shape, dtype)
+                elif step[0] == "fill":
+                    yield "fill", step[1], (values[step[1]],step[2](values))
+                else:
+                    actual = tuple(values[arg] if isinstance(arg,str) else arg(values) for arg in step[2])
+                    yield "call",step[1],actual
 
     def jit(self, backend=None, **kwargs):
         from . import _cached_jit
@@ -136,27 +141,29 @@ def _view_slice(node,known,owner):
     return ViewSlice(node.value.id,tuple(coordinate(n) for n in items))
 
 
-def _unroll(stmts, owner, constants):
+def _unroll(stmts, owner, constants, origin, name):
     class Substitute(ast.NodeTransformer):
         def visit_Name(self, node):
             if isinstance(node.ctx,ast.Load) and node.id in constants:
                 return ast.copy_location(ast.Constant(constants[node.id]),node)
             return node
     for stmt in stmts:
-        stmt = Substitute().visit(copy.deepcopy(stmt))
-        if not isinstance(stmt, ast.For):
-            yield stmt
-            continue
-        loop = stmt.iter
-        if (not isinstance(stmt.target,ast.Name) or stmt.orelse or not isinstance(loop,ast.Call)
-                or ast.unparse(loop.func) not in ("range", owner+".static_range") or loop.keywords):
-            raise ValueError("expected a finite static range")
-        for i in range(*(ast.literal_eval(n) for n in loop.args)):
-            yield from _unroll(stmt.body,owner,{**constants,stmt.target.id:i})
+        with diagnose(origin.at(stmt, name)):
+            stmt = Substitute().visit(copy.deepcopy(stmt))
+            if not isinstance(stmt, ast.For):
+                yield stmt
+                continue
+            loop = stmt.iter
+            if (not isinstance(stmt.target,ast.Name) or stmt.orelse or not isinstance(loop,ast.Call)
+                    or ast.unparse(loop.func) not in ("range", owner+".static_range") or loop.keywords):
+                raise ValueError("expected a finite static range")
+            for i in range(*(ast.literal_eval(n) for n in loop.args)):
+                yield from _unroll(stmt.body,owner,{**constants,stmt.target.id:i},origin,name)
 
 
 def capture_program(fn):
-    tree, = ast.parse(dedent(inspect.getsource(fn))).body
+    origin, source = Source.capture(fn)
+    tree, = origin.parse(source).body
     decorator, = tree.decorator_list
     owner = decorator.value.id
     sig = inspect.signature(fn)
@@ -170,6 +177,7 @@ def capture_program(fn):
     allocated = {}
     ready = {name for name in known if directions.get(name) != "Out"}
     steps = []
+    locations = []
 
     def view(expr):
         if not isinstance(expr, ast.Name) or expr.id not in known:
@@ -181,105 +189,114 @@ def capture_program(fn):
     def resolve(expr):
         return aliases.get(expr.id,expr) if isinstance(expr,ast.Name) else expr
 
-    for stmt in _unroll(tree.body[:-1],owner,constants):
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            dst = stmt.targets[0]
-            call = stmt.value
-            if isinstance(call,ast.Subscript) and isinstance(dst,ast.Name) and dst.id not in known:
-                view(call.value)
-                aliases[dst.id] = call
+    for stmt in _unroll(tree.body[:-1],owner,constants,origin,fn.__name__):
+        location = origin.at(stmt, fn.__name__)
+        with diagnose(location):
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                dst = stmt.targets[0]
+                call = stmt.value
+                if isinstance(call,ast.Subscript) and isinstance(dst,ast.Name) and dst.id not in known:
+                    view(call.value)
+                    aliases[dst.id] = call
+                    known.add(dst.id)
+                    continue
+                if (not isinstance(dst, ast.Name) or dst.id in known
+                        or not isinstance(call, ast.Call) or call.keywords or len(call.args) != 2):
+                    raise ValueError("expected a fresh workspace or output declaration")
+                kind = spelling(call.func, owner)
+                dtype_node = call.args[0]
+                dtype = symbols.get(dtype_node.id) if isinstance(dtype_node,ast.Name) else spelling(dtype_node, owner)
+                shape = call.args[1]
+                if (kind not in ("workspace", "output", "saved") or dtype not in DTYPES
+                        or not isinstance(shape, ast.Tuple) or not shape.elts):
+                    raise ValueError("invalid program allocation")
+                extents = tuple(_scalar(x, known, owner) for x in shape.elts)
                 known.add(dst.id)
+                allocated[dst.id] = kind
+                locations.append(location)
+                steps.append(("allocate", dst.id, dtype, extents))
                 continue
-            if (not isinstance(dst, ast.Name) or dst.id in known
-                    or not isinstance(call, ast.Call) or call.keywords or len(call.args) != 2):
-                raise ValueError("expected a fresh workspace or output declaration")
-            kind = spelling(call.func, owner)
-            dtype_node = call.args[0]
-            dtype = symbols.get(dtype_node.id) if isinstance(dtype_node,ast.Name) else spelling(dtype_node, owner)
-            shape = call.args[1]
-            if (kind not in ("workspace", "output", "saved") or dtype not in DTYPES
-                    or not isinstance(shape, ast.Tuple) or not shape.elts):
-                raise ValueError("invalid program allocation")
-            extents = tuple(_scalar(x, known, owner) for x in shape.elts)
-            known.add(dst.id)
-            allocated[dst.id] = kind
-            steps.append(("allocate", dst.id, dtype, extents))
-            continue
-        if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
-            raise ValueError("program control and kernel call order must be static")
-        call = stmt.value
-        if call.keywords:
-            raise ValueError("use declaration order for program calls")
-        if isinstance(call.func,ast.Attribute) and spelling(call.func,owner)=="require":
-            condition, = call.args
-            steps.append(("require",_scalar(condition,known,owner)))
-            continue
-        if isinstance(call.func, ast.Attribute) and spelling(call.func, owner) == "fill":
-            if len(call.args) != 2:
-                raise ValueError("fill requires a view and a scalar")
-            dst = view(call.args[0])
-            if directions.get(dst) == "In":
-                raise ValueError(f"fill cannot write read-only input {dst}")
-            ready.add(dst)
-            steps.append(("fill", dst, _scalar(call.args[1], known, owner)))
-            continue
-        callee = symbols.get(call.func.id) if isinstance(call.func, ast.Name) else None
-        if not isinstance(callee, Definition):
-            raise ValueError("program call requires a statically named author kernel")
-        formals = signature(ast.parse(callee.source).body[0], dict(callee.symbols))
-        missing = formals[len(call.args):]
-        defaults = dict(callee.defaults)
-        if len(call.args) > len(formals) or any(spec["name"] not in defaults for spec in missing):
-            raise ValueError(f"{callee.name}: kernel call arity mismatch")
-        operands, writes = [], []
-        for spec, arg in zip(formals, call.args):
-            direction = spec["direction"]
-            if direction == "Scalar":
-                operands.append(_scalar(arg, known, owner))
+            if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                raise ValueError("program control and kernel call order must be static")
+            call = stmt.value
+            if call.keywords:
+                raise ValueError("use declaration order for program calls")
+            if isinstance(call.func,ast.Attribute) and spelling(call.func,owner)=="require":
+                condition, = call.args
+                locations.append(location)
+                steps.append(("require",_scalar(condition,known,owner)))
                 continue
-            arg = resolve(arg)
-            sliced = isinstance(arg,ast.Subscript)
-            slot = view(arg.value if sliced else arg)
-            storage = ast.unparse(arg) if sliced else slot
-            if direction != "Out" and slot not in ready and storage not in ready:
-                raise ValueError(f"{callee.name}: read before initialization of {slot}")
-            if direction != "In":
-                if directions.get(slot) == "In":
-                    raise ValueError(f"{callee.name}: cannot write read-only input {slot}")
-                writes.append(storage)
-            operands.append(_view_slice(arg,known,owner) if sliced else slot)
-        for spec in missing:
-            value = defaults[spec["name"]]
-            operands.append(lambda env, value=value: value)
-        steps.append(("call", callee, tuple(operands)))
-        ready.update(writes)
+            if isinstance(call.func, ast.Attribute) and spelling(call.func, owner) == "fill":
+                if len(call.args) != 2:
+                    raise ValueError("fill requires a view and a scalar")
+                dst = view(call.args[0])
+                if directions.get(dst) == "In":
+                    raise ValueError(f"fill cannot write read-only input {dst}")
+                ready.add(dst)
+                locations.append(location)
+                steps.append(("fill", dst, _scalar(call.args[1], known, owner)))
+                continue
+            callee = symbols.get(call.func.id) if isinstance(call.func, ast.Name) else None
+            if not isinstance(callee, Definition):
+                raise ValueError("program call requires a statically named author kernel")
+            formals = signature(ast.parse(callee.source).body[0], dict(callee.symbols), callee.origin)
+            missing = formals[len(call.args):]
+            defaults = dict(callee.defaults)
+            if len(call.args) > len(formals) or any(spec["name"] not in defaults for spec in missing):
+                raise ValueError(f"{callee.name}: kernel call arity mismatch")
+            operands, writes = [], []
+            for spec, arg in zip(formals, call.args):
+                direction = spec["direction"]
+                if direction == "Scalar":
+                    operands.append(_scalar(arg, known, owner))
+                    continue
+                arg = resolve(arg)
+                sliced = isinstance(arg,ast.Subscript)
+                slot = view(arg.value if sliced else arg)
+                storage = ast.unparse(arg) if sliced else slot
+                if direction != "Out" and slot not in ready and storage not in ready:
+                    raise ValueError(f"{callee.name}: read before initialization of {slot}")
+                if direction != "In":
+                    if directions.get(slot) == "In":
+                        raise ValueError(f"{callee.name}: cannot write read-only input {slot}")
+                    writes.append(storage)
+                operands.append(_view_slice(arg,known,owner) if sliced else slot)
+            for spec in missing:
+                value = defaults[spec["name"]]
+                operands.append(lambda env, value=value: value)
+            locations.append(location)
+            steps.append(("call", callee, tuple(operands)))
+            ready.update(writes)
 
     last = tree.body[-1]
-    if not isinstance(last, ast.Return):
-        raise ValueError("a program must end by returning its output views")
-    multiple = isinstance(last.value, ast.Tuple)
-    def returned(e):
-        if isinstance(e,ast.Call) and spelling(e.func,owner)=="saved" and not e.keywords:
-            arg, = e.args
-            name = view(arg)
-            if allocated.get(name) != "workspace":
-                raise ValueError("saved expects a workspace")
-            allocated[name] = "saved"
-            return name
-        return view(e)
-    returns = tuple(returned(e) for e in (last.value.elts if multiple else (last.value,)))
-    if not returns or any(r not in ready or allocated.get(r) == "workspace" for r in returns):
-        raise ValueError("return requires initialized outputs or caller views")
-    return Program(fn.__name__, sig, tuple(steps), returns, multiple,
-                   tuple(r for r in returns if allocated.get(r)=="saved"))
+    with diagnose(origin.at(last, fn.__name__)):
+        if not isinstance(last, ast.Return):
+            raise ValueError("a program must end by returning its output views")
+        multiple = isinstance(last.value, ast.Tuple)
+        def returned(e):
+            if isinstance(e,ast.Call) and spelling(e.func,owner)=="saved" and not e.keywords:
+                arg, = e.args
+                name = view(arg)
+                if allocated.get(name) != "workspace":
+                    raise ValueError("saved expects a workspace")
+                allocated[name] = "saved"
+                return name
+            return view(e)
+        returns = tuple(returned(e) for e in (last.value.elts if multiple else (last.value,)))
+        if not returns or any(r not in ready or allocated.get(r) == "workspace" for r in returns):
+            raise ValueError("return requires initialized outputs or caller views")
+        return Program(fn.__name__, sig, tuple(steps), returns, multiple,
+                       tuple(r for r in returns if allocated.get(r)=="saved"), tuple(locations))
 
 
 class ProgramKernel:
     def __init__(self, compiler, definition, backend, *, math_options=None):
         from .compiler import Kernel
 
+        self.compiler = compiler
         self.definition = definition
         self.views = compiler.runtime("kir", "binding.views")
+        self.disk_cache = compiler.runtime("kir", "cache.disk")
         self.sequence = compiler.runtime("kir", "binding.sequence")
         target = compiler.runtime(backend, "binding.target").Target
         self.submit = target.submit
@@ -331,6 +348,7 @@ class ProgramKernel:
             raise ValueError("program inputs span devices")
         allocator = self.views.adapter(inputs[0])
         steps = []
+        sites = (loc for step, loc in self.definition.located_steps() if step[0] == "call")
         for kind, name, actual in self.definition.walk(values,lambda shape,dtype: allocator.allocate(shape,dtype,device)):
             if kind=="fill":
                 steps.append((name,self.sequence.Fill(*actual)))
@@ -338,7 +356,7 @@ class ProgramKernel:
                 kernel = self.kernels[name]
                 ins = tuple(actual[i] for i in kernel._non_out_indices)
                 outs = tuple(actual[i] for i in kernel._out_indices)
-                steps.append((name.name,BoundMember(kernel,ins,outs)))
+                steps.append((name.name,BoundMember(kernel,ins,outs,next(sites))))
         result = tuple(values[n] for n in self.definition.returns)
         return tuple(steps), result if self.definition.multiple else result[0]
 
@@ -387,7 +405,7 @@ class ProgramKernel:
                     else None
                 )
                 fkey = (cpu_tok, tuple(tokens))
-                fast = self._fast_table.get(fkey)
+                fast = None if self.disk_cache.always_compile() else self._fast_table.get(fkey)
                 if fast is not None:
                     return fast(args)
             else:
@@ -587,6 +605,13 @@ class BoundMember:
     kernel: object
     inputs: tuple
     outputs: tuple
+    location: object = None
 
     def prepare(self, *, artifact_file=None):
-        return self.kernel.prepare(*self.inputs, outputs=self.outputs, artifact_file=artifact_file)
+        try:
+            return self.kernel.prepare(*self.inputs, outputs=self.outputs, artifact_file=artifact_file)
+        except (ValueError, TypeError) as exc:
+            if self.location is None:
+                raise
+            error_type = AuthorTypeError if isinstance(exc, TypeError) else AuthorError
+            raise error_type(f"{exc}\n{self.location.excerpt()}") from exc
