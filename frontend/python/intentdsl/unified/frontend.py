@@ -105,6 +105,7 @@ class Lower(Algebra, Builder):
         self.symbols = dict(symbols)
         self.owner = namespace(fn)
         self.constexpr = {}
+        self.view_axes = {}
         self.helpers = []
         self.params = []
         self.formals = []
@@ -328,7 +329,10 @@ class Lower(Algebra, Builder):
             raise ValueError("axis out of range")
         extent = val.ty.shape[axis]
         if isinstance(extent, int):
-            return self.literal(extent, "index")
+            dim = self.literal(extent, "index")
+            if val.ty.kind == "view":
+                self.view_axes[dim] = (val, axis % len(val.ty.shape))
+            return dim
         return self.emit(
             "kir.dim", [val], INDEX, {"axis": integer(axis % len(val.ty.shape))}
         )

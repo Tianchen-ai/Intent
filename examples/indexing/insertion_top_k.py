@@ -17,7 +17,8 @@ def insertion_top_k(scores: I.In[I.f32, ("B","N")],
             for pos in range(k):
                 previous = best[pos]
                 previous_index = order[pos]
-                if (candidate > previous) | ((previous_index < 0) & (index >= 0)):
+                if (index >= 0) & ((previous_index < 0) | (candidate > previous)
+                                   | ((candidate == previous) & (index < previous_index))):
                     best[pos] = candidate
                     order[pos] = index
                     candidate = previous

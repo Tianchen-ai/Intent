@@ -257,9 +257,9 @@ def _topk_rows(
             val = logits[row, col]
             idx = I.cast(col, I.i32)
             for j in I.ordered(k):
-                if val > best[j]:
-                    old_val = best[j]
-                    old_idx = order[j]
+                old_val = best[j]
+                old_idx = order[j]
+                if (idx >= 0) & ((old_idx < 0) | (val > old_val) | ((val == old_val) & (idx < old_idx))):
                     best[j] = val
                     order[j] = idx
                     val = old_val

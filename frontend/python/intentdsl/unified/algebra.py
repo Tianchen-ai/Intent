@@ -37,7 +37,15 @@ class Algebra:
 
     def domain(self, args):
         bounds = self.bounds(args)
-        result = self.emit("kir.domain", bounds, DOMAIN)
+        # A specialized extent still describes its original view axis when used
+        # as a domain bound. Preserve that relationship for ownership lowering.
+        coordinates = []
+        for bound in bounds:
+            if bound in self.view_axes:
+                view, axis = self.view_axes[bound]
+                bound = self.emit("kir.dim", [view], INDEX, {"axis": integer(axis)})
+            coordinates.append(bound)
+        result = self.emit("kir.domain", coordinates, DOMAIN)
         if all(v in self.known_indices for v in bounds):
             self.known_indices[result] = len(
                 range(*(self.known_indices[v] for v in bounds))
