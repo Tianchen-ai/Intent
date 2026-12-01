@@ -105,7 +105,7 @@ def Kir_field : Inst<"field", [Pure]> {
   let hasVerifier = 1;
 }
 
-def Kir_constant : Inst<"constant"> {let arguments=(ins AnyAttr:$value);let results=(outs AnyType:$result);}
+def Kir_constant : Inst<"constant", [Pure]> {let arguments=(ins AnyAttr:$value);let results=(outs AnyType:$result);}
 def Kir_maximum : Inst<"maximum"> {let arguments=(ins AnyType:$lhs,AnyType:$rhs);let results=(outs AnyType:$result);}
 
 foreach mnemonic=["xor","and","shl","shr","gt"] in {

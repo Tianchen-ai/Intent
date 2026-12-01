@@ -405,6 +405,20 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
   void runOnOperation() final {
     auto *ctx = &getContext();
     for(auto fn:getOperation().getOps<func::FuncOp>()) {
+      if (fn->hasAttr("kir.structured")) {
+        bool strict = fn->hasAttr("kir.strict_numerics") ||
+            ((policy.explicitFastMath || target->numerical.explicitFastMath) &&
+             policy.defaultFlags == arith::FastMathFlags::none);
+        if (strict)
+          fn->setAttr("kir.strict_numerics", UnitAttr::get(ctx));
+        fn->setAttr("kir.fp_contract", StringAttr::get(ctx, strict ? "off" : "on"));
+        if (strict || !fn->hasAttr("kir.normalization"))
+          fn->setAttr("kir.normalization", StringAttr::get(ctx, strict ? "source" : "online-eligible"));
+        bool preserve = fn->hasAttr("denormal-fp-math") && !allowsSubnormalFlush(fn);
+        for (StringRef attr : {"kir.f16_dot", "kir.bf16_dot", "kir.fp8_dot"})
+          fn->setAttr(attr, StringAttr::get(ctx, strict ? "fp32-product" : preserve ? "source" : "native"));
+        continue;
+      }
       if (fn->hasAttr("kir.relaxed_normalization"))
         fn->setAttr("kir.normalization", StringAttr::get(ctx, "online-eligible"));
       auto bind = [&](StringRef attr, StringRef name) {
@@ -457,7 +471,6 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
           return signalPassFailure();
         }
       }
-      if (fn->hasAttr("kir.structured")) continue;
       auto owner=cast<BlockArgument>(fn.front().front().getOperand(0)).getArgNumber();
       fn->setAttr("kir.domain_arg", IntegerAttr::get(IntegerType::get(ctx,64),owner));
       if(intentdsl::kir::matrixDomain(fn)){

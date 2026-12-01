@@ -42,6 +42,8 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   TargetProfile profile;
   auto arch = options.getInteger("sm");
   if (!arch) {
+    if (auto err = intentdsl::bindMathOptions(profile, options))
+      return std::move(err);
     profile.services.calibrationProfile =
         options.getString("calibration").value_or(probeCudaCalibration()).str();
     return profile; // Static layout has no bound call arguments.

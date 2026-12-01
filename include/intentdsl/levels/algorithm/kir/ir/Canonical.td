@@ -7,6 +7,7 @@ def Record : TypeDef<Kir_Dialect, "Record"> {
 }
 def E2M1 : StorageFormat<"E2M1", "e2m1">;
 def E4M3 : StorageFormat<"E4M3", "e4m3">;
+def E5M2 : StorageFormat<"E5M2", "e5m2">;
 def E8M0 : StorageFormat<"E8M0", "e8m0">;
 def TwoOfFour : StorageFormat<"TwoOfFour", "sparse_2_4">;
 
@@ -38,6 +39,14 @@ def AxisIndices : CanonicalOp<"axis_indices", [Pure]> {
 def Indices : CanonicalOp<"indices", [Pure]> {
   let arguments = (ins Domain:$domain);
   let results = (outs 1DTensorOf<[Index]>:$coordinates);
+}
+def DomainSize : CanonicalOp<"domain_size", [Pure]> {
+  let arguments = (ins Domain:$domain);
+  let results = (outs Index:$size);
+}
+def Coordinate : CanonicalOp<"coordinate", [Pure]> {
+  let arguments = (ins Domain:$domain, Index:$ordinal);
+  let results = (outs Index:$coordinate);
 }
 def Extent : CanonicalOp<"dim", [Pure]> {
   let arguments = (ins AnyShaped:$input, I64Attr:$axis);
@@ -81,7 +90,8 @@ def Buffer : CanonicalOp<"buffer", [MemoryEffects<[MemAlloc]>]> {
   let hasVerifier = 1;
 }
 foreach name = ["reshape", "broadcast", "full", "transpose", "join", "tensor_contract",
-                "tensor_scaled_contract", "sparse_contract", "random_bits", "philox_uniform"] in {
+                "tensor_scaled_contract", "sparse_contract",
+                "random_bits", "philox_uniform"] in {
   def Tensor_#name : CanonicalOp<name, [Pure]> {
     let arguments = (ins Variadic<AnyType>:$inputs);
     let results = (outs AnyType:$value);
@@ -89,14 +99,14 @@ foreach name = ["reshape", "broadcast", "full", "transpose", "join", "tensor_con
   }
 }
 foreach name = ["reduce", "scan", "reduce_by_key", "scatter_reduce"] in {
-  def Combine_#name : CanonicalOp<name, !if(!eq(name, "scatter_reduce"), [MemoryEffects<[MemRead, MemWrite]>], [Pure])> {
+  def Combine_#name : CanonicalOp<name, !if(!eq(name, "scatter_reduce"), [IsolatedFromAbove, MemoryEffects<[MemRead, MemWrite]>], [IsolatedFromAbove, Pure])> {
     let arguments = (ins Variadic<AnyType>:$inputs, I64Attr:$axis);
     let results = (outs Variadic<AnyType>:$values);
     let regions = (region SizedRegion<1>:$combine);
     let hasVerifier = 1;
   }
 }
-class Segmented<string name> : CanonicalOp<name, [Pure]> {
+class Segmented<string name> : CanonicalOp<name, [IsolatedFromAbove, Pure]> {
   let arguments = (ins Variadic<AnyType>:$inputs, I64Attr:$axis, I64Attr:$sources);
   let results = (outs AnyType:$value);
   let hasVerifier = 1;

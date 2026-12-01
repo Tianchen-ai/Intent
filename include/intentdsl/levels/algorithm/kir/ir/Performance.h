@@ -88,6 +88,15 @@ struct CallFacts {
     return {outer, shape.back()};
   }
 };
+inline llvm::Error bindMathOptions(compilerinfra::TargetProfile &p,
+                                   const llvm::json::Object &options) {
+  auto policy = kir::parseFastMathPolicy(options);
+  if (!policy)
+    return policy.takeError();
+  return p.services.provide<kir::FastMathPolicy>(
+      std::make_shared<kir::FastMathPolicy>(std::move(*policy)));
+}
+
 inline llvm::Error bindPerformance(compilerinfra::TargetProfile &p,
                                    const llvm::json::Object &options,
                                    std::string name, std::string calibration,
@@ -95,11 +104,7 @@ inline llvm::Error bindPerformance(compilerinfra::TargetProfile &p,
   const auto *arguments = options.getArray("arguments");
   if (!arguments)
     return llvm::createStringError("missing bound argument facts");
-  auto fmPolicy = kir::parseFastMathPolicy(options);
-  if (!fmPolicy)
-    return fmPolicy.takeError();
-  if (auto err = p.services.provide<kir::FastMathPolicy>(
-          std::make_shared<kir::FastMathPolicy>(std::move(*fmPolicy))))
+  if (auto err = bindMathOptions(p, options))
     return err;
   p.services.calibrationProfile = calibration;
   if (auto err = p.services.facts.query(

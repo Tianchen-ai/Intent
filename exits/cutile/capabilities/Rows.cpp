@@ -39,6 +39,8 @@ llvm::Expected<compilerinfra::TargetProfile>
 capabilities(const llvm::json::Object &options) {
   compilerinfra::TargetProfile profile;
   if (options.empty() || !options.getInteger("sm")) {
+    if (auto err = intentdsl::bindMathOptions(profile, options))
+      return std::move(err);
     profile.services.calibrationProfile =
         options.getString("calibration").value_or(probeCudaCalibration()).str();
     return profile;
