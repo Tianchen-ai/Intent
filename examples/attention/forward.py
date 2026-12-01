@@ -3,7 +3,35 @@
 import intentdsl as I
 
 
-@I.kernel(numerics="relaxed_normalization")
+@I.fn
+def _scores(q, k, scale):
+    return I.matmul(q, k, transpose_rhs=True, acc=I.f32) * scale
+
+
+@I.fn
+def _base2_attention(scores, valid, values):
+    masked = I.select(valid, scores, -I.inf)
+    peak = I.reduce(masked, axis=1, combine=I.max_num, init=-I.inf)
+    weights = I.select(
+        valid, I.exp2(scores - peak[:, None], approximate=True, flush_to_zero=True), 0.0
+    )
+    mass = I.sum(weights, axis=1)
+    numerator = I.matmul(I.cast(weights, values.dtype), values, acc=I.f32)
+    inv = I.select(
+        mass == 0, I.f32(0), I.fdiv(I.f32(1), mass, approximate=True, flush_to_zero=True)
+    )
+    return numerator * inv[:, None], peak + I.log2(mass)
+
+
+@I.fn
+def _causal_head(q, k, v, scale):
+    rows = I.indices(I.domain(0, q.dim(0)))
+    cols = I.indices(I.domain(0, k.dim(0)))
+    scores = _scores(q, k, scale * I.LOG2E)
+    return _base2_attention(scores, rows[:, None] >= cols[None, :], v)
+
+
+@I.kernel
 def attention(
     q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
     k: I.In[I.bf16, ("B", "HK", "K", "D")],
@@ -11,28 +39,37 @@ def attention(
     y: I.Out[I.bf16, ("B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
-    for batch in I.parallel(q.dim(0)):
-        for head in I.parallel(q.dim(1)):
-            for query in I.parallel(q.dim(2)):
-                kv = head // 4
-                query_vector = I.cast(q[batch, head, query, :], I.f32)
-                log2_scale = scale * I.f32(1.4426950408889634)
-                peak = -I.inf
-                for token in I.fold(k.dim(2)):
-                    key = I.cast(k[batch, kv, token, :], I.f32)
-                    score = I.sum(query_vector * key) * log2_scale
-                    peak = I.maximum_num(peak, score if query >= token else -I.inf)
-                mass = I.f32(0)
-                weighted = I.zeros(v.dim(3), I.f32)
-                for token in I.fold(k.dim(2)):
-                    key = I.cast(k[batch, kv, token, :], I.f32)
-                    score = I.sum(query_vector * key) * log2_scale
-                    weight = I.exp2(score - peak, approximate=True, flush_to_zero=True) if query >= token else I.f32(0)
-                    mass = mass + weight
-                    factor = I.cast(I.cast(weight, I.bf16), I.f32)
-                    weighted = weighted + I.cast(v[batch, kv, token, :], I.f32) * factor
-                inverse = I.f32(0) if k.dim(2) == 0 else I.fdiv(I.f32(1), mass, approximate=True, flush_to_zero=True)
-                y[batch, head, query, :] = I.cast(weighted * inverse, I.bf16)
+    I.require((k.dim(1) > 0) and (q.dim(1) % k.dim(1) == 0))
+    for b in I.parallel(q.dim(0)):
+        for h in I.parallel(q.dim(1)):
+            kv = h // (q.dim(1) // k.dim(1))
+            result, log2_mass = _causal_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale)
+            y[b, h, :, :] = I.cast(result, y.dtype)
+
+
+@I.kernel
+def _training_head(
+    q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
+    k: I.In[I.bf16, ("B", "HK", "K", "D")],
+    v: I.In[I.bf16, ("B", "HK", "K", "V")],
+    y: I.Out[I.bf16, ("B", "HQ", "Q", "V")],
+    lse: I.Out[I.f32, ("B", "HQ", "Q")],
+    scale: I.f32,
+):
+    for b in I.parallel(q.dim(0)):
+        for h in I.parallel(q.dim(1)):
+            kv = h // (q.dim(1) // k.dim(1))
+            result, log2_mass = _causal_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale)
+            y[b, h, :, :] = I.cast(result, y.dtype)
+            lse[b, h, :] = log2_mass / I.LOG2E
+
+
+@I.program
+def attention_training(q, k, v, scale):
+    y = I.output(I.bf16, (q.dim(0), q.dim(1), q.dim(2), v.dim(3)))
+    lse = I.workspace(I.f32, (q.dim(0), q.dim(1), q.dim(2)))
+    _training_head(q, k, v, y, lse, scale)
+    return y, I.saved(lse)
 
 
 @I.kernel
@@ -41,18 +78,14 @@ def merge_splits(
     lse: I.In[I.f32, ("B", "H", "S")],
     y: I.Out[I.f16, ("B", "H", "D")],
 ):
-    for batch in I.parallel(lse.dim(0)):
-        for head in I.parallel(lse.dim(1)):
-            peak = -I.inf
-            for split in I.fold(lse.dim(2)):
-                peak = I.maximum_num(peak, lse[batch, head, split])
-            weighted = I.zeros(partial.dim(3), I.f32)
-            mass = I.f32(0)
-            for split in I.fold(lse.dim(2)):
-                weight = I.exp(lse[batch, head, split] - peak)
-                weighted = weighted + partial[batch, head, split, :] * weight
-                mass = mass + weight
-            y[batch, head, :] = I.cast(weighted * I.fdiv(I.f32(1), mass, approximate=True, flush_to_zero=True), I.f16)
+    for b in I.parallel(lse.dim(0)):
+        for h in I.parallel(lse.dim(1)):
+            logs = lse[b, h, :]
+            peak = I.reduce(logs, axis=0, combine=I.max_num, init=-I.inf)
+            weights = I.exp(logs - peak)
+            terms = partial[b, h, :, :] * weights[:, None]
+            inv = I.fdiv(I.f32(1), I.sum(weights, axis=0), approximate=True, flush_to_zero=True)
+            y[b, h, :] = I.cast(I.sum(terms, axis=0) * inv, y.dtype)
 
 
 @I.kernel
@@ -63,19 +96,28 @@ def merge_log2_splits(
 ):
     for b in I.parallel(lse.dim(0)):
         for h in I.parallel(lse.dim(1)):
-            peak = -I.inf
-            for s in I.fold(lse.dim(2)):
-                peak = I.maximum_num(peak, lse[b, h, s])
-            mass = I.f32(0)
-            vector = I.zeros(partial.dim(3), I.f32)
-            for s in I.fold(lse.dim(2)):
-                weight = I.exp2(lse[b, h, s] - peak, approximate=True, flush_to_zero=True)
-                mass = mass + weight
-                vector = vector + partial[b, h, s, :] * weight
-            y[b, h, :] = I.cast(vector * I.fdiv(I.f32(1), mass, approximate=True, flush_to_zero=True), I.f16)
+            logs = lse[b, h, :]
+            peak = I.reduce(logs, axis=0, combine=I.max_num, init=-I.inf)
+            weights = I.exp2(logs - peak, approximate=True, flush_to_zero=True)
+            terms = partial[b, h, :, :] * weights[:, None]
+            inv = I.fdiv(I.f32(1), I.sum(weights, axis=0), approximate=True, flush_to_zero=True)
+            y[b, h, :] = I.cast(I.sum(terms, axis=0) * inv, y.dtype)
 
 
-@I.kernel(numerics="relaxed_normalization")
+@I.fn
+def _page_panel(cache, table, origin, positions, kv):
+    width = cache.dim(1)
+    pages = I.gather(table, origin + positions // width, True, I.i32(0))
+    feature = I.indices(I.domain(0, cache.dim(3)))
+    return I.gather(
+        cache,
+        (pages[:, None], (positions % width)[:, None], kv, feature[None, :]),
+        True,
+        I.cast(0, cache.dtype),
+    )
+
+
+@I.kernel
 def paged_partials(
     q: I.In[I.f16, ("B", "H", "D")],
     keys: I.In[I.f16, ("P", "PS", "KV", "D")],
@@ -84,57 +126,41 @@ def paged_partials(
     table: I.In[I.i32, ("Entries",)],
     lengths: I.In[I.i32, ("B",)],
     cuts: I.In[I.i32, ("Cuts",)],
-    lse: I.Out[I.f32, ("B", "H", 8)],
-    partial: I.Out[I.f32, ("B", "H", 8, "V")],
+    lse: I.Out[I.f32, ("B", "H", "Splits")],
+    partial: I.Out[I.f32, ("B", "H", "Splits", "V")],
     scale: I.f32,
 ):
-    for batch in I.parallel(q.dim(0)):
-        for head in I.parallel(q.dim(1)):
-            for split in I.parallel(lse.dim(2)):
-                job = batch * lse.dim(2) + split
-                kv = head // 4
-                page_size = keys.dim(1)
-                origin = I.cast(pages[batch], I.index)
-                start = (I.cast(cuts[job], I.index) - origin) * page_size
-                limit = (I.cast(cuts[job + 1], I.index) - origin) * page_size
-                length = I.cast(lengths[batch], I.index)
-                stop = limit if limit < length else length
-                query = I.cast(q[batch, head, :], I.f32)
-                log2_scale = scale * I.f32(1.4426950408889634)
-                peak = -I.inf
-                for pos in I.fold(start, stop):
-                    page = I.cast(table[origin + pos // page_size], I.index)
-                    key = I.cast(keys[page, pos % page_size, kv, :], I.f32)
-                    peak = I.maximum_num(peak, I.sum(query * key) * log2_scale)
-                weighted = I.zeros(values.dim(3), I.f32)
-                mass = I.f32(0)
-                for pos in I.fold(start, stop):
-                    page = I.cast(table[origin + pos // page_size], I.index)
-                    key = I.cast(keys[page, pos % page_size, kv, :], I.f32)
-                    weight = I.exp2(I.sum(query * key) * log2_scale - peak, approximate=True, flush_to_zero=True)
-                    mass = mass + weight
-                    value = I.cast(values[page, pos % page_size, kv, :], I.f32)
-                    weighted = weighted + I.cast(I.cast(weight, I.f16), I.f32) * value
-                inv = (
-                    I.fdiv(I.f32(1), mass, approximate=True, flush_to_zero=True)
-                    if start < stop
-                    else I.f32(0)
+    for b in I.parallel(q.dim(0)):
+        origin = I.cast(pages[b], I.index)
+        for h in I.parallel(q.dim(1)):
+            kv = h // (q.dim(1) // keys.dim(2))
+            for s in I.parallel(lse.dim(2)):
+                job = b * lse.dim(2) + s
+                lo = (I.cast(cuts[job], I.index) - origin) * keys.dim(1)
+                hi = I.minimum(
+                    (I.cast(cuts[job + 1], I.index) - origin) * keys.dim(1),
+                    I.cast(lengths[b], I.index),
                 )
-                partial[batch, head, split, :] = weighted * inv
-                lse[batch, head, split] = peak + I.log(mass) * I.f32(1.4426950408889634) if start < stop else -I.inf
+                pos = I.indices(I.domain(lo, hi))
+                kp = _page_panel(keys, table, origin, pos, kv)
+                vp = _page_panel(values, table, origin, pos, kv)
+                scores = _scores(q[b, h, None, :], kp, scale * I.LOG2E)
+                result, logs = _base2_attention(scores, True, vp)
+                partial[b, h, s, :] = result[0, :]
+                lse[b, h, s] = logs[0]
 
 
 @I.program
 def paged_decode(q, keys, values, pages, table, lengths, cuts, scale):
-    logs = I.workspace(I.f32, (q.dim(0), q.dim(1), 8))
-    partial = I.workspace(I.f32, (q.dim(0), q.dim(1), 8, values.dim(3)))
+    logs = I.workspace(I.f32, (q.dim(0), q.dim(1), (cuts.dim(0) - 1) // q.dim(0)))
+    partial = I.workspace(I.f32, (q.dim(0), q.dim(1), (cuts.dim(0) - 1) // q.dim(0), values.dim(3)))
     y = I.output(I.f16, (q.dim(0), q.dim(1), values.dim(3)))
     paged_partials(q, keys, values, pages, table, lengths, cuts, logs, partial, scale)
     merge_log2_splits(partial, logs, y)
     return y
 
 
-@I.kernel(numerics="relaxed_normalization")
+@I.kernel
 def sliding_window_attention(
     q: I.In[I.f16, ("B", "HQ", "Q", "D")],
     k: I.In[I.f16, ("B", "HK", "K", "D")],
@@ -143,40 +169,18 @@ def sliding_window_attention(
     scale: I.f32,
     window: I.i32,
 ):
-    for batch in I.parallel(q.dim(0)):
-        for head in I.parallel(q.dim(1)):
-            for query in I.parallel(q.dim(2)):
-                kv = head // 4
-                w = I.cast(window, I.index)
-                lo = query + 1 - w if query + 1 >= w else 0
-                hi = query + 1 if query + 1 < k.dim(2) else k.dim(2)
-                query_vector = I.cast(q[batch, head, query, :], I.f32)
-                log2_scale = scale * I.f32(1.4426950408889634)
-                peak = -I.inf
-                for token in I.fold(lo, hi):
-                    key = I.cast(k[batch, kv, token, :], I.f32)
-                    score = I.sum(query_vector * key) * log2_scale
-                    peak = I.maximum_num(peak, score)
-                mass = I.f32(0)
-                weighted = I.zeros(v.dim(3), I.f32)
-                for token in I.fold(lo, hi):
-                    key = I.cast(k[batch, kv, token, :], I.f32)
-                    score = I.sum(query_vector * key) * log2_scale
-                    weight = I.exp2(
-                        score - peak, approximate=True, flush_to_zero=True
-                    )
-                    mass = mass + weight
-                    factor = I.cast(I.cast(weight, I.f16), I.f32)
-                    weighted = weighted + I.cast(v[batch, kv, token, :], I.f32) * factor
-                inverse = (
-                    I.fdiv(I.f32(1), mass, approximate=True, flush_to_zero=True)
-                    if lo < hi
-                    else I.f32(0)
-                )
-                y[batch, head, query, :] = I.cast(weighted * inverse, I.f16)
+    rows = I.indices(I.domain(0, q.dim(2)))[:, None]
+    cols = I.indices(I.domain(0, k.dim(2)))[None, :]
+    valid = (cols <= rows) & (cols > rows - I.cast(window, I.index))
+    for b in I.parallel(q.dim(0)):
+        for h in I.parallel(q.dim(1)):
+            kv = h // (q.dim(1) // k.dim(1))
+            scores = _scores(q[b, h, :, :], k[b, kv, :, :], scale * I.LOG2E)
+            result, logs = _base2_attention(scores, valid, v[b, kv, :, :])
+            y[b, h, :, :] = I.cast(result, y.dtype)
 
 
-@I.kernel(numerics="relaxed_normalization")
+@I.kernel
 def alibi_attention(
     q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
     k: I.In[I.bf16, ("B", "HK", "K", "D")],
@@ -185,43 +189,36 @@ def alibi_attention(
     y: I.Out[I.bf16, ("B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
-    for batch in I.parallel(q.dim(0)):
-        for head in I.parallel(q.dim(1)):
-            for query in I.parallel(q.dim(2)):
-                kv = head // 4
-                slope = slopes[head]
-                q_pos = I.cast(query, I.f32)
-                query_vector = I.cast(q[batch, head, query, :], I.f32)
-                log2_e = I.f32(1.4426950408889634)
-                peak = -I.inf
-                for token in I.fold(k.dim(2)):
-                    key = I.cast(k[batch, kv, token, :], I.f32)
-                    bias = slope * (I.cast(token, I.f32) - q_pos)
-                    score = (I.sum(query_vector * key) * scale + bias) * log2_e
-                    peak = I.maximum_num(peak, score if query >= token else -I.inf)
-                mass = I.f32(0)
-                weighted = I.zeros(v.dim(3), I.f32)
-                for token in I.fold(k.dim(2)):
-                    key = I.cast(k[batch, kv, token, :], I.f32)
-                    bias = slope * (I.cast(token, I.f32) - q_pos)
-                    score = (I.sum(query_vector * key) * scale + bias) * log2_e
-                    weight = (
-                        I.exp2(score - peak, approximate=True, flush_to_zero=True)
-                        if query >= token
-                        else I.f32(0)
-                    )
-                    mass = mass + weight
-                    factor = I.cast(I.cast(weight, I.bf16), I.f32)
-                    weighted = weighted + I.cast(v[batch, kv, token, :], I.f32) * factor
-                inverse = (
-                    I.f32(0)
-                    if k.dim(2) == 0
-                    else I.fdiv(I.f32(1), mass, approximate=True, flush_to_zero=True)
-                )
-                y[batch, head, query, :] = I.cast(weighted * inverse, I.bf16)
+    rows = I.indices(I.domain(0, q.dim(2)))[:, None]
+    cols = I.indices(I.domain(0, k.dim(2)))[None, :]
+    for b in I.parallel(q.dim(0)):
+        for h in I.parallel(q.dim(1)):
+            kv = h // (q.dim(1) // k.dim(1))
+            scores = _scores(q[b, h, :, :], k[b, kv, :, :], scale) + slopes[h] * I.cast(
+                cols - rows, I.f32
+            )
+            result, logs = _base2_attention(scores * I.LOG2E, cols <= rows, v[b, kv, :, :])
+            y[b, h, :, :] = I.cast(result, y.dtype)
 
 
-@I.kernel(numerics="relaxed_normalization")
+@I.fn
+def _unscaled_head(q, k, v, scale, approximate):
+    rows = I.indices(I.domain(0, q.dim(0)))[:, None]
+    cols = I.indices(I.domain(0, k.dim(0)))[None, :]
+    raw = I.matmul(q, k, transpose_rhs=True, acc=I.f32)
+    peak = I.reduce(I.select(cols <= rows, raw, -I.inf), axis=1, combine=I.max_num, init=-I.inf)
+    centered = (raw - peak[:, None]) * scale
+    if approximate:
+        weights = I.exp(centered, approximate=True)
+    else:
+        weights = I.exp(centered)
+    p = I.select(cols <= rows, weights, 0.0)
+    mass = I.sum(p, axis=1)
+    inv = I.select(mass == 0, I.f32(0), 1.0 / mass)
+    return I.matmul(I.cast(p, v.dtype), v, acc=I.f32) * inv[:, None]
+
+
+@I.kernel
 def attention_unscaled_max(
     q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
     k: I.In[I.bf16, ("B", "HK", "K", "D")],
@@ -229,32 +226,14 @@ def attention_unscaled_max(
     y: I.Out[I.bf16, ("B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
-    for batch in I.parallel(q.dim(0)):
-        for head in I.parallel(q.dim(1)):
-            for query in I.parallel(q.dim(2)):
-                kv = head // 4
-                query_vector = I.cast(q[batch, head, query, :], I.f32)
-                peak = -I.inf
-                for token in I.fold(k.dim(2)):
-                    key = I.cast(k[batch, kv, token, :], I.f32)
-                    raw = I.sum(query_vector * key)
-                    peak = I.maximum_num(peak, raw if query >= token else -I.inf)
-                mass = I.f32(0)
-                weighted = I.zeros(v.dim(3), I.f32)
-                for token in I.fold(k.dim(2)):
-                    key = I.cast(k[batch, kv, token, :], I.f32)
-                    raw = I.sum(query_vector * key)
-                    weight = (
-                        I.exp((raw - peak) * scale) if query >= token else I.f32(0)
-                    )
-                    mass = mass + weight
-                    factor = I.cast(I.cast(weight, I.bf16), I.f32)
-                    weighted = weighted + I.cast(v[batch, kv, token, :], I.f32) * factor
-                inverse = I.f32(0) if k.dim(2) == 0 else I.f32(1) / mass
-                y[batch, head, query, :] = I.cast(weighted * inverse, I.bf16)
+    for b in I.parallel(q.dim(0)):
+        for h in I.parallel(q.dim(1)):
+            kv = h // (q.dim(1) // k.dim(1))
+            result = _unscaled_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale, False)
+            y[b, h, :, :] = I.cast(result, y.dtype)
 
 
-@I.kernel(numerics="relaxed_normalization")
+@I.kernel
 def attention_unscaled_max_approximate_exp(
     q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
     k: I.In[I.bf16, ("B", "HK", "K", "D")],
@@ -262,31 +241,11 @@ def attention_unscaled_max_approximate_exp(
     y: I.Out[I.bf16, ("B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
-    for batch in I.parallel(q.dim(0)):
-        for head in I.parallel(q.dim(1)):
-            for query in I.parallel(q.dim(2)):
-                kv = head // 4
-                query_vector = I.cast(q[batch, head, query, :], I.f32)
-                peak = -I.inf
-                for token in I.fold(k.dim(2)):
-                    key = I.cast(k[batch, kv, token, :], I.f32)
-                    raw = I.sum(query_vector * key)
-                    peak = I.maximum_num(peak, raw if query >= token else -I.inf)
-                mass = I.f32(0)
-                weighted = I.zeros(v.dim(3), I.f32)
-                for token in I.fold(k.dim(2)):
-                    key = I.cast(k[batch, kv, token, :], I.f32)
-                    raw = I.sum(query_vector * key)
-                    weight = (
-                        I.exp((raw - peak) * scale, approximate=True)
-                        if query >= token
-                        else I.f32(0)
-                    )
-                    mass = mass + weight
-                    factor = I.cast(I.cast(weight, I.bf16), I.f32)
-                    weighted = weighted + I.cast(v[batch, kv, token, :], I.f32) * factor
-                inverse = I.f32(0) if k.dim(2) == 0 else I.f32(1) / mass
-                y[batch, head, query, :] = I.cast(weighted * inverse, I.bf16)
+    for b in I.parallel(q.dim(0)):
+        for h in I.parallel(q.dim(1)):
+            kv = h // (q.dim(1) // k.dim(1))
+            result = _unscaled_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale, True)
+            y[b, h, :, :] = I.cast(result, y.dtype)
 
 
 @I.kernel
@@ -303,13 +262,11 @@ def retention_recurrence(
         for head in I.parallel(v.dim(2)):
             for feature in I.parallel(v.dim(3)):
                 decay = gamma[head]
-                state = I.zeros(k.dim(3), I.f32)
+                state = I.zeros((k.dim(3),), dtype=I.f32)
                 for time in I.ordered(v.dim(1)):
                     key = I.cast(k[batch, time, head, :], I.f32)
                     query = I.cast(q[batch, time, head, :], I.f32) * scale
                     val = I.cast(v[batch, time, head, feature], I.f32)
                     state = state * decay + key * val
-                    out[batch, time, head, feature] = I.cast(
-                        I.sum(query * state), I.bf16
-                    )
+                    out[batch, time, head, feature] = I.cast(I.sum(query * state, axis=0), I.bf16)
                 final[batch, head, :, feature] = state
