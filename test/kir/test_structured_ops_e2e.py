@@ -535,6 +535,21 @@ def test_sparse_unselected_nan(backend):
 
 
 @pytest.mark.parametrize("backend", ["mojo", "weft"])
+def test_cpu_batched_bf16(backend):
+    import torch
+
+    device = device_for(backend)
+    rng = torch.Generator().manual_seed(104)
+    a, b = [
+        torch.randint(-3, 4, (2, 64, 64), generator=rng, device=device).to(torch.bfloat16)
+        for _ in range(2)
+    ]
+    out = torch.empty_like(a)
+    native(examples.batched_gemm, backend, [a, b, out])
+    torch.testing.assert_close(out, (a.double() @ b.double()).bfloat16(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["mojo", "weft"])
 def test_sparse_cpu_row_tail(backend):
     import torch
 
