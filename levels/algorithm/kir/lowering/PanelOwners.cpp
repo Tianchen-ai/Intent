@@ -1535,6 +1535,49 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
             e.env[op.getResult(0)] = {old, {}};
           continue;
         }
+        if (n == "kir.scatter_unique") {
+          Value dest = op.getOperand(0), tuple = op.getOperand(1);
+          auto keys = e.keys(tuple);
+          unsigned dims = 0;
+          for (Value k : keys)
+            dims = std::max(dims, unsigned(rank(k)));
+          Coords at;
+          std::function<void(unsigned)> scatter = [&](unsigned d) {
+            auto *outer = b.getInsertionBlock();
+            if (d < dims) {
+              auto size = e.keyExtent(tuple, d, dims);
+              b.create<scf::ForOp>(
+                  l, e.index(0), size, e.index(1), ValueRange{},
+                  [&](OpBuilder &inner, Location loc, Value i, ValueRange) {
+                    OpBuilder::InsertionGuard guard(b);
+                    e.enter(inner, outer);
+                    at.push_back(i);
+                    scatter(d + 1);
+                    at.pop_back();
+                    b.create<scf::YieldOp>(loc);
+                  });
+              return;
+            }
+            auto valid = op.getOperand(2);
+            b.create<scf::IfOp>(
+                l, e.get(valid, e.broadcast(valid, at)),
+                [&](OpBuilder &inner, Location loc) {
+                  OpBuilder::InsertionGuard guard(b);
+                  e.enter(inner, outer);
+                  Coords indices;
+                  for (Value k : keys)
+                    indices.push_back(e.keyIndex(k, at));
+                  auto src = op.getOperand(3);
+                  auto x = e.get(src, e.broadcast(src, at));
+                  if (x.getType().isIndex())
+                    x = b.create<arith::IndexCastOp>(loc, b.getI64Type(), x);
+                  b.create<memref::StoreOp>(loc, x, dest, indices);
+                  b.create<scf::YieldOp>(loc);
+                });
+          };
+          scatter(0);
+          continue;
+        }
         if (n == "kir.view_store") {
           publish(op);
           continue;

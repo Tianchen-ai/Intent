@@ -351,6 +351,26 @@ def test_mixed_scale_values(backend, mixed):
 
 
 @pytest.mark.parametrize("backend", EXITS)
+def test_row_compaction(backend):
+    import torch
+
+    device = device_for(backend)
+    x = torch.tensor(
+        [[1, 0, 0, -2, 1], [0, 0, 0, 0, 0], [2, 1, 0, 0, 3]], dtype=torch.float32, device=device
+    )
+    idx = torch.empty_like(x, dtype=torch.int32)
+    cnt = torch.empty((3,), device=device, dtype=torch.int32)
+    native(examples.nonzero, backend, [x, idx, cnt])
+    wanted = torch.tensor(
+        [[0, 3, 4, -1, -1], [-1, -1, -1, -1, -1], [0, 1, 4, -1, -1]],
+        device=device,
+        dtype=torch.int32,
+    )
+    torch.testing.assert_close(idx, wanted)
+    torch.testing.assert_close(cnt, (x != 0).sum(1).int())
+
+
+@pytest.mark.parametrize("backend", EXITS)
 def test_route_tickets(backend):
     import torch
 
