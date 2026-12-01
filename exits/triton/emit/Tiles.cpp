@@ -99,14 +99,17 @@ TerminalPrinter tilePrinter() {
   leaf("triton_src.scaled_mma", [](const LocalOpView &v) {
     auto fmtAttr = v.attrOfType<StringAttr>("format");
     bool fp4 = fmtAttr && fmtAttr.getValue() == "e2m1";
-    std::string fmt = fp4 ? "'e2m1'" : isa<Float8E5M2Type>(getElementTypeOrSelf(v.operandType(0))) ? "'e5m2'" : "'e4m3'";
+    auto fmt = [&](unsigned slot) {
+      if (fp4) return "'e2m1'";
+      return isa<Float8E5M2Type>(getElementTypeOrSelf(v.operandType(slot))) ? "'e5m2'" : "'e4m3'";
+    };
     std::string lhs =
         fp4 ? (v.operand(0).str() + ".to(tl.uint8)") : v.operand(0).str();
     std::string rhs =
         fp4 ? (v.operand(2).str() + ".to(tl.uint8)") : v.operand(2).str();
     return ("tl.dot_scaled(" + lhs + "," + v.operand(1).str() +
-            ".to(tl.uint8)," + fmt + "," + rhs + "," + v.operand(3).str() +
-            ".to(tl.uint8)," + fmt + "," + v.operand(4).str() + ")");
+            ".to(tl.uint8)," + fmt(0) + "," + rhs + "," + v.operand(3).str() +
+            ".to(tl.uint8)," + fmt(2) + "," + v.operand(4).str() + ")");
   });
   leaf("triton_src.reshape", [](const LocalOpView &v) {
     return ("tl.reshape(" + v.operand(0) + "," + tuple(v.resultType(0)) + ")")

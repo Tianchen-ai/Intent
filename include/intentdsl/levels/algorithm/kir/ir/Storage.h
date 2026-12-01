@@ -15,9 +15,16 @@ inline mlir::Type storageFormat(mlir::Operation &op) {
   if(code=="q4k_dot")return Q4KType::get(op.getContext());
   if(code=="quantize_q8k")return Q8KType::get(op.getContext());
   if(code=="scaled_contract"){
-    if(mlir::isa<mlir::Float8E5M2Type>(mlir::cast<mlir::ShapedType>(op.getOperand(0).getType()).getElementType()))
-      return MX8E5M2Type::get(op.getContext());
-    return MX8Type::get(op.getContext());
+    auto format = [&](unsigned slot) -> mlir::Type {
+      auto elem = mlir::cast<mlir::ShapedType>(op.getOperand(slot).getType()).getElementType();
+      if (mlir::isa<mlir::Float8E5M2Type>(elem))
+        return MX8E5M2Type::get(op.getContext());
+      return MX8Type::get(op.getContext());
+    };
+    auto left = format(0), right = format(2);
+    if (left != right)
+      return mlir::TupleType::get(op.getContext(), {left, right});
+    return left;
   }
   if(code=="quant_contract") {
     if (auto fmt = op.getAttrOfType<mlir::StringAttr>("format"))

@@ -217,7 +217,7 @@ LogicalResult verifyMatrixBody(func::FuncOp fn, Operation &domain,
       auto B = shapes.lookup(op.getOperand(2));
       if (A.size() != 3 || B.size() != 3 || A[2].getAsInteger().value_or(MX8Block::group) != MX8Block::group ||
           B[1] != A[2] || A[1] != B[0] || (dtype(a) != "f8e4m3fn" && dtype(a)!="f8e5m2") ||
-          dtype(op.getOperand(2)) != dtype(a) ||
+          (dtype(op.getOperand(2)) != "f8e4m3fn" && dtype(op.getOperand(2)) != "f8e5m2") ||
           dtype(op.getOperand(1)) != "u8" ||
           shapes.lookup(op.getOperand(1)) != Shape{A[0], A[1]} ||
           shapes.lookup(op.getOperand(3)) != Shape{B[2], A[1]} ||

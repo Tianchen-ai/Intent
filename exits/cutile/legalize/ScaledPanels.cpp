@@ -196,7 +196,11 @@ Value scaledPanels(Tiles &t, MatrixAccess &p) {
   auto m = p.tile[0], n = p.tile[1], k = p.tile[2], g = k / format.group;
   auto *dispatch = p.dot.getPrevNode();
   auto range = dispatch->getAttrOfType<DenseI64ArrayAttr>("interval");
-  bool native = dispatch->getAttrOfType<StringAttr>("on_match") == "mx";
+  // cuda.tile.mma_scaled requires matching input dtypes. Mixed FP8
+  // panels widen exactly to BF16 for the in-range scale interval.
+  bool native = dispatch->getAttrOfType<StringAttr>("on_match") == "mx" &&
+                getElementTypeOrSelf(p.dot.getOperand(0)) ==
+                    getElementTypeOrSelf(p.dot.getOperand(2));
   auto flat = p.dot.getAttrOfType<DenseI64ArrayAttr>("ct_src.flat_groups");
   auto a = p.dot.getOperand(0), sa = p.dot.getOperand(1),
        rhs = p.dot.getOperand(2);

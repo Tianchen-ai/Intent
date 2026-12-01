@@ -99,17 +99,17 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features) {
                             : !acc.isF32())
           return false;
       } else {
-        auto fmt = op.getAttrOfType<TypeAttr>("lhs_format");
-        if (op.getAttr("rhs_format") != fmt ||
-            (!isa<E2M1Type, E4M3Type>(fmt.getValue()) &&
-             !(features.scaledE5M2 && isa<E5M2Type>(fmt.getValue()))) ||
-            op.getAttrOfType<IntegerAttr>("group_size").getInt() != 32)
+        auto lhs = op.getAttrOfType<TypeAttr>("lhs_format").getValue();
+        auto rhs = op.getAttrOfType<TypeAttr>("rhs_format").getValue();
+        if (op.getAttrOfType<IntegerAttr>("group_size").getInt() != 32 ||
+            (isa<E2M1Type>(lhs) != isa<E2M1Type>(rhs)))
           return false;
-        for (unsigned i : {0u, 2u}) {
-          auto element = getElementTypeOrSelf(op.getOperand(i));
-          if ((isa<E4M3Type>(fmt.getValue()) &&
-               !isa<Float8E4M3FNType>(element)) ||
-              (isa<E5M2Type>(fmt.getValue()) && !isa<Float8E5M2Type>(element)))
+        for (auto [format, slot] : {std::pair{lhs, 0u}, std::pair{rhs, 2u}}) {
+          auto elem = getElementTypeOrSelf(op.getOperand(slot));
+          if (!(isa<E2M1Type>(format) ||
+                (isa<E4M3Type>(format) && isa<Float8E4M3FNType>(elem)) ||
+                (features.scaledE5M2 && isa<E5M2Type>(format) &&
+                 isa<Float8E5M2Type>(elem))))
             return false;
         }
       }

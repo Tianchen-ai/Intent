@@ -487,6 +487,52 @@ def test_native_e5m2_mma(backend):
 
 
 @I.kernel
+def mixed_fp8_mma(
+    a: I.In[I.f8e5m2, ("M", "G", 32)],
+    sa: I.In[I.u8, ("M", "G")],
+    b: I.In[I.f8e4m3fn, ("G", 32, "N")],
+    sb: I.In[I.u8, ("N", "G")],
+    out: I.Out[I.f32, ("M", "N")],
+):
+    out[:, :] = I.scaled_contract(
+        a[:, :, :],
+        sa[:, :],
+        b[:, :, :],
+        sb[:, :],
+        lhs_format=I.e5m2,
+        rhs_format=I.e4m3,
+        lhs_group_size=32,
+        rhs_group_size=32,
+    )
+
+
+@pytest.mark.parametrize("backend", ["triton", "cutile"])
+def test_mixed_fp8_mma(backend):
+    import torch
+
+    device = device_for(backend)
+    gen = torch.Generator().manual_seed(91)
+    a = torch.randn((32, 4, 32), generator=gen).to(torch.float8_e5m2).to(device)
+    b = torch.randn((4, 32, 64), generator=gen).to(torch.float8_e4m3fn).to(device)
+    sa = torch.full((32, 4), 128, dtype=torch.uint8, device=device)
+    sb = torch.full((64, 4), 126, dtype=torch.uint8, device=device)
+    dst = torch.empty((32, 64), device=device)
+    p = native(mixed_fp8_mma, backend, [a, sa, b, sb, dst])
+    if backend == "triton":
+        assert any(
+            "'e5m2'" in line and "'e4m3'" in line
+            for line in p["source"].splitlines()
+            if "tl.dot_scaled" in line
+        )
+    else:
+        assert "ct.mma(" in p["source"]
+        assert "ct.mma_scaled(" not in p["source"]
+    torch.testing.assert_close(
+        dst, a.float().flatten(1) @ b.float().flatten(0, 1), rtol=0.003, atol=0.003
+    )
+
+
+@I.kernel
 def sliced_buffer(x: I.In[I.f32, ("M", 8)], out: I.Out[I.f32, ("M", 8)]):
     for row in I.parallel(x.dim(0)):
         a = I.buffer((8,), I.f32, init=0)
