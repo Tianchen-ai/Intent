@@ -55,6 +55,7 @@ if(INTENTDSL_WHEEL_BUILD)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/_build_id.py"
           DESTINATION "${_intentdsl_pkg_dest}")
   install(FILES doc/manual.zh.md doc/manual.en.md doc/index.md doc/index.en.md
+                doc/install.md doc/install.en.md
                 doc/first-route.md doc/architecture.md doc/paper-results.md doc/softmax.py
           DESTINATION "${_intentdsl_pkg_dest}/_manual")
   install(DIRECTORY doc/images examples
@@ -68,6 +69,7 @@ else()
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/_build_id.py"
           DESTINATION "${CMAKE_INSTALL_LIBDIR}/python${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}/site-packages/intentdsl")
   install(FILES doc/manual.zh.md doc/manual.en.md doc/index.md doc/index.en.md
+                doc/install.md doc/install.en.md
                 doc/first-route.md doc/architecture.md doc/paper-results.md doc/softmax.py
           DESTINATION "${CMAKE_INSTALL_LIBDIR}/python${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}/site-packages/intentdsl/_manual")
   install(DIRECTORY doc/images examples

@@ -45,12 +45,12 @@ wheel.py-api = "py3"
 install.strip = true
 sdist.exclude = [
   ".git*",
-  ".work",
-  "build*",
-  "dist",
-  "site",
-  "__pycache__",
-  "*.egg-info",
+  "/.work/",
+  "/build*/",
+  "/dist/",
+  "/site/",
+  "__pycache__/",
+  "*.egg-info/",
 ]
 
 [tool.scikit-build.metadata.version]
