@@ -1,11 +1,13 @@
 """Evaluate the logical dimensions published by a compiled entry."""
 
 from math import prod
+from operator import index
 
 from .views import inspect, touches
 
 
-def arguments(signature, values):
+def arguments(signature, values, *, scalar_slots=()):
+    """Bind view geometry and the integer scalar slots used for specialization."""
     inspected = [
         None if slot["direction"] == "Scalar" else inspect(value)
         for slot, value in zip(signature, values, strict=True)
@@ -34,7 +36,15 @@ def arguments(signature, values):
     result = []
     for i, v in enumerate(inspected):
         if v is None:
-            result.append(None)
+            scalar = None
+            if i in scalar_slots:
+                value = values[i]
+                if getattr(value, "ndim", 0) == 0:
+                    try:
+                        scalar = {"scalar": index(value)}
+                    except TypeError:
+                        pass
+            result.append(scalar)
         else:
             root = find(i)
             grp = canon.setdefault(root, len(canon))
@@ -90,7 +100,7 @@ def bind_views(descriptor, facts, values):
         src = values[i]
         fact = facts[i]
         if "coordinates" not in view:
-            if fact is not None:
+            if fact is not None and "shape" in fact:
                 raise ValueError("expected a scalar capture in the projected ABI")
             result.append(src)
             continue

@@ -679,7 +679,8 @@ struct BuildPanels : PassWrapper<BuildPanels, OperationPass<ModuleOp>> {
     for (auto fn:getOperation().getOps<func::FuncOp>()) {
       if (!fn->hasAttr("kir.structured"))
         continue;
-      specializeShapes(fn, facts);
+      if (failed(specializeShapes(fn, facts)))
+        return signalPassFailure();
       if (!selectMatrix(fn, dialect, matrix) &&
           !selectRowReductions(fn, dialect) &&
           failed(formPanelProgram(fn, dialect, width)))

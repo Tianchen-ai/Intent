@@ -11,14 +11,14 @@ IntegerAttr literal(Value v) {
              ? op->getAttrOfType<IntegerAttr>("value")
              : IntegerAttr{};
 }
-IntegerAttr foldMap(Operation &op) {
+IntegerAttr foldMap(Operation &op, llvm::function_ref<IntegerAttr(Value)> lookup) {
   Type out = op.getResult(0).getType();
   if (!out.isIntOrIndex())
     return {};
   auto name = op.getAttrOfType<StringAttr>("opcode").getValue();
   SmallVector<APInt> args;
   for (Value v : op.getOperands()) {
-    auto attr = literal(v);
+    auto attr = lookup(v);
     if (!attr)
       return {};
     args.push_back(attr.getValue());
@@ -81,7 +81,29 @@ IntegerAttr foldMap(Operation &op) {
     return {};
   return IntegerAttr::get(out, x);
 }
-void specialize(Block &block, const CallFacts *facts) {
+// Consult bound scalars only while evaluating the backward slice of a call
+// precondition. Other consumers keep their original runtime ABI operands.
+IntegerAttr boundCondition(Value value, const CallFacts *facts,
+                           DenseMap<Value, IntegerAttr> &cache) {
+  if (auto it = cache.find(value); it != cache.end())
+    return it->second;
+  IntegerAttr attr = literal(value);
+  if (!attr && value.getType().isIntOrIndex()) {
+    if (auto arg = dyn_cast<BlockArgument>(value);
+        arg && facts && isa<func::FuncOp>(arg.getOwner()->getParentOp()) &&
+        arg.getArgNumber() < facts->arguments.size()) {
+      if (auto *record = facts->arguments[arg.getArgNumber()].getAsObject())
+        if (auto n = record->getInteger("scalar"))
+          attr = IntegerAttr::get(value.getType(), *n);
+    } else if (auto *op = value.getDefiningOp();
+               op && op->getName().getStringRef() == "kir.map") {
+      attr = foldMap(*op, [&](Value v) { return boundCondition(v, facts, cache); });
+    }
+  }
+  cache.try_emplace(value, attr);
+  return attr;
+}
+LogicalResult specialize(Block &block, const CallFacts *facts, bool unconditional) {
   for (Operation &op : llvm::make_early_inc_range(block)) {
     if (auto branch = dyn_cast<scf::IfOp>(op)) {
       if (auto pred = literal(branch.getCondition())) {
@@ -89,7 +111,8 @@ void specialize(Block &block, const CallFacts *facts) {
                                                 : branch.getThenRegion();
         if (!chosen.empty()) {
           auto &body = chosen.front();
-          specialize(body, facts);
+          if (failed(specialize(body, facts, unconditional)))
+            return failure();
           auto *yield = body.getTerminator();
           branch.replaceAllUsesWith(yield->getOperands());
           yield->erase();
@@ -101,7 +124,8 @@ void specialize(Block &block, const CallFacts *facts) {
     }
     for (Region &region : op.getRegions())
       for (Block &body : region)
-        specialize(body, facts);
+        if (failed(specialize(body, facts, false)))
+          return failure();
     auto name = op.getName().getStringRef();
     IntegerAttr val;
     if (name == "kir.dim") {
@@ -135,11 +159,15 @@ void specialize(Block &block, const CallFacts *facts) {
           }
         }
       }
-      val = foldMap(op);
+      val = foldMap(op, literal);
     } else if (name == "kir.require") {
-      if (auto pred = literal(op.getOperand(0));
-          pred && !pred.getValue().isZero())
-        op.erase();
+      DenseMap<Value, IntegerAttr> cache;
+      if (auto pred = boundCondition(op.getOperand(0), facts, cache)) {
+        if (!pred.getValue().isZero())
+          op.erase();
+        else if (unconditional)
+          return op.emitError("call precondition failed");
+      }
     }
     if (val) {
       OpBuilder b(&op);
@@ -155,9 +183,10 @@ void specialize(Block &block, const CallFacts *facts) {
     if (isOpTriviallyDead(op))
       op->erase();
   }
+  return success();
 }
 } // namespace
-void specializeShapes(func::FuncOp fn, const CallFacts *facts) {
-  specialize(fn.front(), facts);
+LogicalResult specializeShapes(func::FuncOp fn, const CallFacts *facts) {
+  return specialize(fn.front(), facts, true);
 }
 } // namespace intentdsl::kir

@@ -17,8 +17,7 @@ def mark_route_blocks(
 ):
     for e in I.parallel(offsets.dim(0) - 1):
         lo = I.cast(offsets[e], I.index) // block
-        hi = I.cast(offsets[e + 1], I.index) // block
-        I.require(hi <= blocks.dim(0))
+        hi = I.minimum(I.cast(offsets[e + 1], I.index) // block, blocks.dim(0))
         blocks[lo:hi] = I.cast(e, I.i32)
 
 

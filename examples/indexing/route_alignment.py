@@ -13,6 +13,7 @@ def align_routes(
     n = ids.dim(0)
     experts = offsets.dim(0) - 1
     I.require((experts >= 0) & (block_size > 0))
+    I.require(routes.dim(0) >= n + experts * (block_size - 1))
     keys = ids[:]
     counts = I.histogram(
         keys, I.index(1), size=experts, valid=(keys >= 0) & (keys < experts)
@@ -24,7 +25,6 @@ def align_routes(
     offsets[1:] = ends
     for e in I.parallel(experts):
         cursor = begin[e]
-        I.require(ends[e] <= routes.dim(0))
         for i in range(n):
             if ids[i] == e:
                 routes[cursor] = i
