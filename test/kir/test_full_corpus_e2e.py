@@ -904,12 +904,7 @@ def execute(label, backend):
 
 # Only these observed combinations of author operation, native stage and
 # diagnostic are pending. A different compiler error or a numerical mismatch fails.
-UITOFP = {
-    "dropout_norm_forward",
-    "dropout_norm_backward",
-    "dropout_residual_rms_norm",
-    "cross_entropy",
-}
+UITOFP = set()
 
 
 class PendingLowering(Exception):
