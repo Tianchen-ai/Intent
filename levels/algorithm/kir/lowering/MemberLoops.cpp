@@ -13,7 +13,7 @@ namespace {
 // C(x-y) equals C(x)-C(y) for round-to-nearest binary32 when both
 // nonnegative indices and the signed difference fit its exact integer range.
 // Expose the affine coordinates to panel access analysis only in that range.
-void exposeExactDifferences(Operation &space, const CallFacts *facts) {
+void exposeExactDifferences(Operation &space, const CallFacts *facts, bool narrow) {
   auto exact = [&](Value v) {
     auto arg = dyn_cast<BlockArgument>(v);
     if (!arg || !v.getType().isIndex())
@@ -44,7 +44,7 @@ void exposeExactDifferences(Operation &space, const CallFacts *facts) {
     auto cvt = [&](Value v) {
       return b.create<arith::SIToFPOp>(
           op->getLoc(), b.getF32Type(),
-          b.create<arith::IndexCastOp>(op->getLoc(), b.getI64Type(), v));
+          b.create<arith::IndexCastOp>(op->getLoc(), narrow ? b.getI32Type() : b.getI64Type(), v));
     };
     auto value = b.create<arith::SubFOp>(op->getLoc(), cvt(sub.getLhs()),
                                          cvt(sub.getRhs()));
@@ -396,9 +396,8 @@ void widenMemberLoops(func::FuncOp fn, StringRef dialect,
     auto &body = space.getRegion(0).front();
     for (auto loop : llvm::make_early_inc_range(body.getOps<scf::ForOp>()))
       widenPublication(loop, dialect, facts, limit, *abi->getAsArray());
-    if (dialect == "cpu")
-      exposeExactDifferences(space, facts);
-    else if (dialect == "block")
+    exposeExactDifferences(space, facts, dialect == "block");
+    if (dialect == "block")
       space.walk([](Operation *op) {
         if (op->getName().getStringRef() != "kir.map" ||
             op->getAttrOfType<StringAttr>("opcode") != "cast" ||
