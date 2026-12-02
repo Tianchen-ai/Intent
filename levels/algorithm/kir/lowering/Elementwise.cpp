@@ -351,6 +351,39 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
 };
 } // namespace
 
+void exposePanelArithmetic(func::FuncOp fn) {
+  fn.getContext()->loadDialect<math::MathDialect>();
+  fn.walk([](Operation *op) {
+    if (op->getName().getStringRef() != "kir.map" || op->hasAttr("saturate") ||
+        op->hasAttr("cpu.weight_exp") || op->hasAttr("kir.exp_accuracy"))
+      return;
+    StringRef name = op->getAttrOfType<StringAttr>("opcode").getValue();
+    ScalarBuilder builder(op);
+    Value value;
+    if (name == "cast" && isa<FloatType>(builder.in) &&
+        isa<FloatType>(builder.out)) {
+      value = builder.castValue(op->getOperand(0));
+    } else if (builder.out.isF32() && builder.in.isF32() &&
+               llvm::is_contained(ArrayRef<StringRef>{"add", "sub", "mul",
+                                                      "fdiv", "negate", "exp",
+                                                      "exp2", "maximum_num"},
+                                  name)) {
+      auto entry = llvm::find_if(
+          entries, [&](const Entry &e) { return e.opcode == name; });
+      value = builder.op(entry->standard, op->getOperands(), builder.out);
+    } else
+      return;
+    if (auto *created = value.getDefiningOp();
+        created && created->getBlock() == op->getBlock()) {
+      SmallVector<Value> folded;
+      if (succeeded(builder.b.tryFold(created, folded)) && folded.size() == 1)
+        value = folded.front();
+    }
+    op->getResult(0).replaceAllUsesWith(value);
+    op->erase();
+  });
+}
+
 void legalizeElementwise(OpPassManager &pm, MathTarget target) {
   pm.addPass(std::make_unique<Legalize>(target));
 }

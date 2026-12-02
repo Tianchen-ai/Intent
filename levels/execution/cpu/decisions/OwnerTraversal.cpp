@@ -407,7 +407,7 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
             auto base = id + "-scores-brgemm";
             int64_t width =
                 p.services.get<intentdsl::cpu::RowMachine>()->orderedDotTokens;
-            auto value = orderedValuePanel(*op, facts, *panel);
+            auto value = orderedValuePanel(*op, facts, *selectedPanel);
             bool prefix = value && value->supported(p) &&
                           intentdsl::cpu::acceptsPrefixContraction(
                               *op, facts, machine, reuse->axis, batch, *value);
@@ -420,19 +420,19 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
             int64_t limit = width ? 4 : 1;
             if (online) {
               // Both input panels and the live C tile share private L2.
-              int64_t bytes =
-                  sizeof(uint16_t) * (panel->depth + value->columns) * width;
+              int64_t bytes = sizeof(uint16_t) *
+                              (selectedPanel->depth + value->columns) * width;
               int64_t room = machine.l2CacheBytes -
                              int64_t(sizeof(float)) * batch * value->columns;
-              limit = std::max(limit,
-                               std::min(panel->tokens / width, room / bytes));
+              limit = std::max(
+                  limit, std::min(selectedPanel->tokens / width, room / bytes));
             }
             for (int64_t mult = 1; mult <= limit; mult *= 2) {
               int64_t tile = width * mult;
-              if (tile > panel->tokens)
+              if (tile > selectedPanel->tokens)
                 break;
               row.set("score_tile",
-                      b.getI64IntegerAttr(tile ? tile : panel->tokens));
+                      b.getI64IntegerAttr(tile ? tile : selectedPanel->tokens));
               auto candidate =
                   base + (mult == 1 ? "" : "-" + std::to_string(tile));
               if (!matrixOnly && mult <= 4)
@@ -442,34 +442,37 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                               {"exclusive-output"},
                               {"exits/" + p.name + "::onednn-brgemm-bf16"}});
               if (value && value->supported(p) &&
-                  (slots >= panel->tokens || online || prefix)) {
+                  (slots >= selectedPanel->tokens || online || prefix)) {
                 NamedAttrList pv(row);
                 pv.set("value_width", b.getI64IntegerAttr(value->columns));
                 // Widening an entire dynamic prefix only saves a score
                 // exchange if the BRGEMM output feeds both folds directly.
                 // Otherwise retain the native row vector for large replay
                 // panels and let the streamed shapes tile the epilogue.
-                bool cheapReplay = score && (score->record == selectedPanel->dot ||
-                    double(batch) * panel->tokens * (sizeof(float) + sizeof(uint8_t))
-                        <= machine.ownerStackBytes);
+                bool cheapReplay =
+                    score && (score->record == selectedPanel->dot ||
+                              double(batch) * selectedPanel->tokens *
+                                      (sizeof(float) + sizeof(uint8_t)) <=
+                                  machine.ownerStackBytes);
                 if (prefix && mult == 1 && (batch == machine.packedOwners || cheapReplay)) {
                   auto dynamic = pv;
                   dynamic.set("prefix", b.getUnitAttr());
-                  dynamic.set("window", b.getI64IntegerAttr(panel->tokens));
+                  dynamic.set("window",
+                              b.getI64IntegerAttr(selectedPanel->tokens));
                   cs.push_back({candidate + "-pv-prefix", "shared-interval-owners",
                                 dynamic.getDictionary(b.getContext()), {"exclusive-output"},
                                 {"exits/" + p.name + "::onednn-brgemm-bf16"}});
                 }
-                if (mult <= 4 && slots >= panel->tokens)
+                if (mult <= 4 && slots >= selectedPanel->tokens)
                   cs.push_back({candidate + "-pv",
                                 "shared-interval-owners",
                                 pv.getDictionary(b.getContext()),
                                 {"exclusive-output"},
                                 {"exits/" + p.name + "::onednn-brgemm-bf16"}});
-                if (online && panel->tokens % tile == 0) {
+                if (online && selectedPanel->tokens % tile == 0) {
                   // The online fold spans all keys but stores only the current
                   // tile.
-                  pv.set("window", b.getI64IntegerAttr(panel->tokens));
+                  pv.set("window", b.getI64IntegerAttr(selectedPanel->tokens));
                   pv.set("online", b.getUnitAttr());
                   cs.push_back({candidate + "-pv-online",
                                 "shared-interval-owners",

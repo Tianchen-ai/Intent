@@ -8,6 +8,7 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/Pack.h"
+#include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/IR/IRMapping.h"
@@ -313,6 +314,92 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)
   bool tasks;
   explicit Construct(bool tasks) : tasks(tasks) {}
+  // A nonempty set of weights centered at its own maximum contains exp(0)
+  // or a NaN if that subtraction is exceptional. Its IEEE sum cannot be
+  // zero. Limit the proof to identical inclusive prefixes containing lane 0.
+  static void simplifyNonemptyMass(Operation &space) {
+    auto rep = intentdsl::cpu::repeatedScore(space);
+    if (!rep || rep->second.getNumResults() < 1 ||
+        !matchPattern(rep->first.getLowerBound(), m_Zero()) ||
+        !matchPattern(rep->second.getInitArgs()[0], m_PosZeroFloat()))
+      return;
+    APInt end;
+    if (!matchPattern(rep->first.getUpperBound(), m_ConstantInt(&end)) ||
+        !end.isStrictlyPositive())
+      return;
+    auto peak = rep->first.getBody()
+                    ->getTerminator()
+                    ->getOperand(0)
+                    .getDefiningOp<arith::MaxNumFOp>();
+    auto add = rep->second.getBody()
+                   ->getTerminator()
+                   ->getOperand(0)
+                   .getDefiningOp<arith::AddFOp>();
+    APFloat init(0.f);
+    if (!peak || !add ||
+        !matchPattern(rep->first.getInitArgs()[0], m_ConstantFloat(&init)) ||
+        !init.isNegInfinity() ||
+        peak.getLhs() != rep->first.getRegionIterArgs()[0] ||
+        add.getLhs() != rep->second.getRegionIterArgs()[0])
+      return;
+    auto a = peak.getRhs().getDefiningOp<arith::SelectOp>();
+    auto b = add.getRhs().getDefiningOp<arith::SelectOp>();
+    if (!a || !b || a.getTrueValue() != rep->record->getResult(0) ||
+        !matchPattern(a.getFalseValue(), m_ConstantFloat(&init)) ||
+        !init.isNegInfinity() ||
+        !matchPattern(b.getFalseValue(), m_PosZeroFloat()))
+      return;
+    auto bound = [&](Value cond, scf::ForOp loop) -> Value {
+      auto cmp = cond.getDefiningOp<arith::CmpIOp>();
+      if (!cmp)
+        return {};
+      if (cmp.getPredicate() == arith::CmpIPredicate::sle &&
+          cmp.getLhs() == loop.getInductionVar())
+        return cmp.getRhs();
+      if (cmp.getPredicate() == arith::CmpIPredicate::sge &&
+          cmp.getRhs() == loop.getInductionVar())
+        return cmp.getLhs();
+      return {};
+    };
+    Value limit = bound(a.getCondition(), rep->first);
+    if (!limit || limit != bound(b.getCondition(), rep->second))
+      return;
+    auto owner = dyn_cast<BlockArgument>(limit);
+    APInt c;
+    if (!(owner && owner.getOwner() == &space.getRegion(0).front()) &&
+        !(matchPattern(limit, m_ConstantInt(&c)) && !c.isNegative()))
+      return;
+    auto *exp = b.getTrueValue().getDefiningOp();
+    if (!exp || (exp->getName().getStringRef() != "math.exp" &&
+                 exp->getName().getStringRef() != "math.exp2"))
+      return;
+    auto centered = [&](Value v) {
+      auto sub = v.getDefiningOp<arith::SubFOp>();
+      return sub && sub.getLhs() == rep->replay->getResult(0) &&
+             sub.getRhs() == rep->first.getResult(0);
+    };
+    Value x = exp->getOperand(0);
+    auto scale = x.getDefiningOp<arith::MulFOp>();
+    if (!centered(x) &&
+        !(scale && (centered(scale.getLhs()) || centered(scale.getRhs()))))
+      return;
+    for (auto *use :
+         llvm::make_early_inc_range(rep->second.getResult(0).getUsers())) {
+      if (!mapIs(use, "eq") ||
+          !matchPattern(use->getOperand(1), m_AnyZeroFloat()) ||
+          use->getOperand(0) != rep->second.getResult(0))
+        continue;
+      for (auto *user :
+           llvm::make_early_inc_range(use->getResult(0).getUsers()))
+        if (auto sel = dyn_cast<arith::SelectOp>(user);
+            sel && sel.getCondition() == use->getResult(0)) {
+          sel.getResult().replaceAllUsesWith(sel.getFalseValue());
+          sel.erase();
+        }
+      if (use->use_empty())
+        use->erase();
+    }
+  }
   void runOnOperation() final {
     getContext().getOrLoadDialect<intentdsl::cpu::CpuDialect>();
     if (!tasks) {
@@ -322,6 +409,8 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
           signalPassFailure();
         return;
       }
+      if (intentdsl::kir::orderedOwners(fn))
+        simplifyNonemptyMass(fn.front().front());
       return;
     }
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
@@ -476,9 +565,12 @@ void bind(Unit &u) {
                 lowerSparseRows(pm, facts);
             } else if (phase!="buffers") {
               if (phase=="formed") {
+                auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
                 intentdsl::kir::lowerPanelOwners(
                     pm, "cpu", p.services.get<intentdsl::CallFacts>(),
-                    p.name == "weft");
+                    p.name == "weft",
+                    machine ? machine->vectorBits / 32 * machine->ownerRegisters
+                            : 0);
                 if (p.features.count("avx512f"))
                   pm.addPass(std::make_unique<ExpandWeightExp>(p.numerical));
               }

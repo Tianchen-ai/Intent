@@ -229,7 +229,11 @@ void bind(Unit &unit) {
               intentdsl::kir::buildPanels(pm,"block",width,matrix?matrix->structured:intentdsl::kir::MatrixFeatures{},profile.services.get<intentdsl::CallFacts>());
             }
             if (phase=="formed") {
-              intentdsl::kir::lowerPanelOwners(pm,"block",profile.services.get<intentdsl::CallFacts>());
+              auto *machine =
+                  profile.services.get<intentdsl::block::OwnerMachine>();
+              intentdsl::kir::lowerPanelOwners(
+                  pm, "block", profile.services.get<intentdsl::CallFacts>(),
+                  false, machine ? machine->residentElements : 0);
               pm.addPass(std::make_unique<Form>());
             }
             return llvm::Error::success();
