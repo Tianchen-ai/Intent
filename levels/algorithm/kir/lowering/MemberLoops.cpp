@@ -253,9 +253,13 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
         return false;
       if (llvm::all_of(read.getIndices(), uniform))
         return true;
+      auto &inShape = *desc(view)->getArray("dims");
+      // Block vectors take their lanes from the explicit induction variable.
+      // CPU vectors also name each repeated ABI dimension by its occurrence.
       if (read.getIndices().back() != iv ||
           !llvm::all_of(read.getIndices().drop_back(), uniform) ||
-          !sameLastMember(*desc(view)->getArray("dims"), outShape))
+          (dialect == "block" ? inShape.back() != outShape.back()
+                              : !sameLastMember(inShape, outShape)))
         return false;
       varying.insert(read.getResult());
       return true;

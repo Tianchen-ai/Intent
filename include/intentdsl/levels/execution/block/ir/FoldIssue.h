@@ -22,6 +22,7 @@ bool overlappingWindowBound(mlir::Value, mlir::BlockArgument, mlir::scf::ForOp,
 bool sharedBounds(mlir::scf::ForOp, unsigned, int64_t);
 int64_t alignedPageExtent(mlir::Operation &, mlir::scf::ForOp,
                           const CallFacts &, int64_t);
+int64_t pageStreamExtent(mlir::Operation &, mlir::scf::ForOp, const CallFacts &);
 mlir::Value causalPrefixOwner(mlir::scf::ForOp);
 mlir::Value causalMaskOwner(mlir::scf::ForOp, bool *inclusive = nullptr);
 void partitionOwnerFolds(mlir::Operation *, unsigned, int64_t rows, int64_t span);

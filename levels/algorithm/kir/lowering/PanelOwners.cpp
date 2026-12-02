@@ -1644,7 +1644,8 @@ struct Element {
       if ((!type.isF32() && !type.isF16() && !type.isBF16()) ||
           arg->getString("direction") != "In" || !extent || *extent <= 0 ||
           *extent > residentMembers ||
-          (memberShape && !sameLastMember(*memberShape, *dims)))
+          (memberShape && (dialect == "block" ? memberShape->back() != dims->back()
+                                               : !sameLastMember(*memberShape, *dims))))
         return {};
       memberShape = dims;
       reads.push_back(read);
@@ -2878,8 +2879,34 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
             auto inner = dyn_cast<scf::ForOp>(inst);
             bool sameTripRange = inner && inner.getLowerBound() == loop.getLowerBound() &&
                                  inner.getUpperBound() == loop.getUpperBound() && inner.getStep() == loop.getStep();
-            if ((!nonempty && !sameTripRange) || unknownWrite)
+            if (unknownWrite)
               return false;
+            if (!nonempty && !sameTripRange) {
+              // A complete row of a bound input is readable on a zero-trip
+              // path if its owner coordinates are within that input's shape.
+              // Keep indirect reads and local allocations under their guards.
+              if (dialect != "block" ||
+                  inst->getName().stripDialect() != "slice_read")
+                return false;
+              Value view = inst->getOperand(0);
+              auto arg = dyn_cast<BlockArgument>(view);
+              auto axis = inst->getAttrOfType<IntegerAttr>("axis");
+              auto mem = dyn_cast<MemRefType>(view.getType());
+              if (!arg || arg.getOwner() != &fn.front() || !axis || !mem ||
+                  axis.getInt() != mem.getRank() - 1 ||
+                  inst->getNumOperands() != mem.getRank())
+                return false;
+              auto *bound = facts ? &*facts : nullptr;
+              if (boundExtent(view, axis.getInt(), bound).value_or(0) <= 0)
+                return false;
+              for (auto [dim, coord] :
+                   llvm::enumerate(inst->getOperands().drop_front())) {
+                auto end = boundExtent(view, dim, bound);
+                auto last = Element::ownerMaximum(coord, bound);
+                if (!end || !last || *last >= *end)
+                  return false;
+              }
+            }
             return !inst->walk([&](Operation *nested) {
                           if (auto view = readView(nested)) {
                             if (!written.empty() &&

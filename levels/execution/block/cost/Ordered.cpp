@@ -134,7 +134,7 @@ void orderedCost(Unit &u) {
                 continue;
               if (slice) {
                 if (int64_t page =
-                        intentdsl::block::alignedPageExtent(inst, loop, *f, 1)) {
+                        intentdsl::block::pageStreamExtent(inst, loop, *f)) {
                   int64_t depth =
                       (*sh)[inst.getAttrOfType<mlir::IntegerAttr>("axis")
                                 .getInt()]

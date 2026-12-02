@@ -42,8 +42,8 @@ bool sharedCoordinate(Value v, BlockArgument owner, scf::ForOp loop,
     return sharedCoordinate(u, owner, loop, width);
   });
 }
-int64_t alignedPageExtent(Operation &read, scf::ForOp loop,
-                          const CallFacts &facts, int64_t span) {
+static int64_t pageExtent(Operation &read, scf::ForOp loop,
+                          const CallFacts &facts, int64_t span, bool translated) {
   if (read.getName().stripDialect() != "slice_read" ||
       read.getNumOperands() < 3)
     return 0;
@@ -55,8 +55,19 @@ int64_t alignedPageExtent(Operation &read, scf::ForOp loop,
     return 0;
   auto rem = coords[1].getDefiningOp<arith::RemSIOp>();
   auto page = coords[0].getDefiningOp<arith::IndexCastOp>();
-  if (!rem || rem.getLhs() != loop.getInductionVar() || !page)
+  if (!rem || !page)
     return 0;
+  if (rem.getLhs() != loop.getInductionVar()) {
+    // A slice origin translates the stream without changing its byte cost.
+    // Rectangular loads use the unshifted panel start as their page offset.
+    auto add = rem.getLhs().getDefiningOp<arith::AddIOp>();
+    if (!translated || !add ||
+        !((add.getLhs() == loop.getInductionVar() &&
+           loop.isDefinedOutsideOfLoop(add.getRhs())) ||
+          (add.getRhs() == loop.getInductionVar() &&
+           loop.isDefinedOutsideOfLoop(add.getLhs()))))
+      return 0;
+  }
   auto table = page.getIn().getDefiningOp<memref::LoadOp>();
   if (!table || table.getIndices().size() != 1)
     return 0;
@@ -86,6 +97,13 @@ int64_t alignedPageExtent(Operation &read, scf::ForOp loop,
   auto sh = facts.shapeOf(dim.getSource());
   return sh && (*sh)[*dim.getConstantIndex()].getAsInteger() == width ? width
                                                                       : 0;
+}
+int64_t alignedPageExtent(Operation &read, scf::ForOp loop,
+                          const CallFacts &facts, int64_t span) {
+  return pageExtent(read, loop, facts, span, false);
+}
+int64_t pageStreamExtent(Operation &read, scf::ForOp loop, const CallFacts &facts) {
+  return pageExtent(read, loop, facts, 1, true);
 }
 std::optional<TileDot> tileDot(Operation *s, scf::ForOp loop) {
   if (s->getName().stripDialect() != "lane_sum")
