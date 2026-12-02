@@ -34,6 +34,104 @@ Value field(Operation *pack, Attribute key) {
       return pack->getOperand(i);
   return {};
 }
+
+// For an indirect row publication, different logical owners may choose the
+// same row. A full trailing dimension still gives a disjoint physical owner:
+// each column traverses the original domain and evaluates its original guards.
+Operation *partitionIndirectStore(Operation *loop) {
+  if (loop->getNumOperands() != 1)
+    return loop;
+  Operation *store = nullptr;
+  if (loop->walk([&](Operation *op) {
+            auto name = op->getName().getStringRef();
+            if (name == "kir.view_store" && !store) {
+              store = op;
+              return WalkResult::advance();
+            }
+            if (name == "kir.forall" || name == "kir.view_load" ||
+                name == "kir.gather" || isa<scf::ForOp, scf::IfOp>(op) ||
+                isMemoryEffectFree(op))
+              return WalkResult::advance();
+            return WalkResult::interrupt();
+          })
+          .wasInterrupted() ||
+      !store)
+    return loop;
+  Value dest = store->getOperand(0), values = store->getOperand(1);
+  auto layout = store->getAttrOfType<StringAttr>("layout").getValue();
+  if (layout.size() < 2 || layout.back() != 'a' ||
+      !llvm::all_of(layout.drop_back(), [](char k) { return k == 'i'; }) ||
+      rank(values) != 1 || !isa<BlockArgument>(dest) ||
+      !isa<func::FuncOp>(dest.getParentBlock()->getParentOp()) ||
+      llvm::any_of(dest.getUsers(), [&](Operation *u) {
+        return u != store && u->getName().getStringRef() != "kir.dim";
+      }))
+    return loop;
+
+  auto iv = loop->getRegion(0).front().getArgument(0);
+  llvm::SmallVector<Value> work;
+  for (Value c : store->getOperands().drop_front(2)) {
+    auto *wrap = c.getDefiningOp();
+    if (c == iv || (wrap && wrap->getName().getStringRef() == "kir.map" &&
+                    wrap->getAttrOfType<StringAttr>("opcode") == "select" &&
+                    wrap->getOperand(2) == iv))
+      return loop;
+    work.push_back(c);
+  }
+  DenseSet<Value> seen;
+  bool indirect = false;
+  while (!work.empty() && !indirect) {
+    Value v = work.pop_back_val();
+    auto *def = v.getDefiningOp();
+    if (!def || !seen.insert(v).second)
+      continue;
+    auto n = def->getName().getStringRef();
+    indirect = n == "kir.view_load" || n == "kir.gather";
+    if (n == "kir.map")
+      llvm::append_range(work, def->getOperands());
+  }
+  if (!indirect)
+    return loop;
+
+  OpBuilder b(loop);
+  auto loc = loop->getLoc();
+  auto integer = [&](int64_t n) {
+    OperationState s(loc, "kir.constant");
+    s.addTypes(b.getIndexType());
+    s.addAttribute("value", b.getIndexAttr(n));
+    return b.create(s)->getResult(0);
+  };
+  OperationState dim(loc, "kir.dim");
+  dim.addTypes(b.getIndexType());
+  dim.addOperands(dest);
+  dim.addAttribute("axis", b.getI64IntegerAttr(layout.size() - 1));
+  Value extent = b.create(dim)->getResult(0);
+  OperationState range(loc, "kir.domain");
+  range.addOperands({integer(0), extent, integer(1)});
+  range.addTypes(loop->getOperand(0).getType());
+  OperationState owner(loc, "kir.forall");
+  owner.addOperands(b.create(range)->getResult(0));
+  owner.addRegion();
+  auto *columns = b.create(owner);
+  auto &body = columns->getRegion(0).emplaceBlock();
+  auto col = body.addArgument(b.getIndexType(), loc);
+  loop->moveBefore(&body, body.end());
+  b.setInsertionPointToEnd(&body);
+  b.create(OperationState(loc, "kir.yield"));
+  b.setInsertionPoint(store);
+  OperationState broadcast(loc, "kir.broadcast");
+  broadcast.addOperands({values, extent});
+  broadcast.addTypes(RankedTensorType::get({ShapedType::kDynamic},
+                                           getElementTypeOrSelf(values)));
+  OperationState slice(loc, "kir.slice");
+  slice.addOperands({b.create(broadcast)->getResult(0), col});
+  slice.addTypes(getElementTypeOrSelf(values));
+  slice.addAttribute("layout", b.getStringAttr("i"));
+  store->setOperand(1, b.create(slice)->getResult(0));
+  store->insertOperands(store->getNumOperands(), col);
+  store->setAttr("layout", b.getStringAttr(std::string(layout.size(), 'i')));
+  return columns;
+}
 // Flatten structural loop state into SSA iteration arguments. Keeping field
 // names on the temporary pack makes the order independent of record layout.
 void flattenState(Operation *program) {
@@ -2334,7 +2432,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         }
         if (parallel) {
           if (!selectIndexedRows(fn, parallel, dialect, facts ? &*facts : nullptr) &&
-              failed(forall(fn, parallel)))
+              failed(forall(fn, partitionIndirectStore(parallel))))
             return signalPassFailure();
           continue;
         }

@@ -325,10 +325,20 @@ def test_weft_host_scheduling_is_explicit_in_realized_ir():
         assert banned not in ir_contig
         assert banned not in ir_strided
 
-    # Contiguous routed scatter chooses host_span_op memcpy in IR; strided chooses host_for + host_elem_op.
-    assert "weft_host.host_span_op" in ir_contig
-    assert 'dst_expr = "out"' in ir_contig and 'src_expr = "from"' in ir_contig
-    assert 'dst_expr = "out+j*4LL"' in ir_strided and 'src_expr = "from+j*2LL"' in ir_strided
+    # A guarded route may be negative or point past the output. Column owners
+    # keep the conditional write and pass runtime strides only for the strided
+    # destination. A packed matrix schedule materializes the copy in its host.
+    if '"weft_host.owner_program"' in ir_contig:
+        assert 'strided_slots = array<i64>,' in ir_contig
+        assert 'stride_exprs = []' in ir_contig
+        assert 'strided_slots = array<i64: 4>' in ir_strided
+        assert 'stride_exprs = ["a4s0", "a4s1", "a4s2"]' in ir_strided
+        for ir in (ir_contig, ir_strided):
+            assert '"weft_host.task_if"' in ir
+    else:
+        assert "weft_host.host_span_op" in ir_contig
+        assert 'dst_expr = "out"' in ir_contig and 'src_expr = "from"' in ir_contig
+        assert 'dst_expr = "out+j*4LL"' in ir_strided and 'src_expr = "from+j*2LL"' in ir_strided
 
     # Row interval OpenMP binning is explicit in weft@realized IR.
     row_ir = weft_realized(examples.softmax, [
@@ -339,6 +349,27 @@ def test_weft_host_scheduling_is_explicit_in_realized_ir():
     assert "weft_host.host_omp_for" in row_ir
     assert 'num_threads = "bins"' in row_ir
     assert "weft_host.host_while" in row_ir
+
+
+@pytest.mark.parametrize("stride", [1, 2])
+def test_guarded_routed_contraction_preserves_unassigned_output(stride):
+    from examples.linalg.ops import _expert_projection
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    gen = torch.Generator().manual_seed(33)
+    x = torch.randn(3, 8, generator=gen).bfloat16()
+    weights = torch.randn(2, 9, 8, generator=gen).bfloat16()
+    offsets = torch.tensor([0, 3, 6], dtype=torch.int32)
+    routes = torch.tensor([4, -1, 2, 7, 1, 3], dtype=torch.int32)
+    storage = torch.full((3, 2, 9 * stride), -17, dtype=torch.bfloat16)
+    out = storage[..., ::stride]
+    expected = storage.clone()
+    for r, route in enumerate(routes.tolist()):
+        if 0 <= route < 6:
+            t, choice = divmod(route, 2)
+            expected[t, choice, ::stride] = (weights[r // 3].float() @ x[t].float()).bfloat16()
+    I.jit(_expert_projection, backend="weft")(x, offsets, routes, weights, out)
+    torch.testing.assert_close(storage, expected)
 
 
 def test_mojo_and_weft_zero_custom_print_rules():

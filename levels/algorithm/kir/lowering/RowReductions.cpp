@@ -7,46 +7,56 @@ namespace {
 bool is(Operation *op, StringRef n) {
   return op && op->getName().getStringRef() == n;
 }
-bool sumCombine(Region &region) {
+StringRef combine(Region &region) {
   auto &b = region.front();
   auto *op = b.back().getOperand(0).getDefiningOp();
-  return b.getOperations().size() == 2 && is(op, "kir.map") &&
-         !op->hasAttr("fastmath") && !op->hasAttr("denormal-fp-math") &&
-         op->getAttrOfType<StringAttr>("opcode") == "add" &&
-         llvm::equal(op->getOperands(), b.getArguments());
+  if (b.getOperations().size() != 2 || !is(op, "kir.map") ||
+      op->hasAttr("fastmath") || op->hasAttr("denormal-fp-math") ||
+      !llvm::equal(op->getOperands(), b.getArguments()))
+    return {};
+  return op->getAttrOfType<StringAttr>("opcode").getValue();
 }
-bool zero(Value v) {
+bool identity(Value v, StringRef code) {
   auto *p = v.getDefiningOp();
   if (is(p, "kir.full"))
     p = p->getOperand(0).getDefiningOp();
   auto attr = is(p, "kir.constant") ? p->getAttrOfType<FloatAttr>("value")
                                     : FloatAttr{};
-  return attr && attr.getValue().isZero() && !attr.getValue().isNegative();
+  if (!attr || !attr.getType().isF32())
+    return false;
+  auto f = attr.getValue();
+  return (code == "add" && f.isZero() && !f.isNegative()) ||
+         (code == "maximum_num" && f.isInfinity() && f.isNegative());
 }
-bool sum(Operation *op) {
+StringRef reduction(Operation *op) {
   if (!is(op, "kir.reduce") ||
       op->getAttrOfType<IntegerAttr>("axis").getInt() != 1)
-    return false;
-  return zero(op->getOperand(1)) && sumCombine(op->getRegion(0));
+    return {};
+  auto code = combine(op->getRegion(0));
+  return identity(op->getOperand(1), code) ? code : StringRef{};
 }
-// Reduce each independent row. A segmented sum is interchangeable with a row
-// sum only when its summary and merge both implement that same monoid.
-bool segmentedSum(Operation *op) {
+// A segmented fold is interchangeable with a row reduction only when the
+// summary and the merge implement the same monoid over the unmodified input.
+StringRef rowReduction(Operation *op) {
+  if (auto code = reduction(op); !code.empty())
+    return code;
   if (!is(op, "kir.region_fold") || op->getNumOperands() != 2 ||
-      op->getAttrOfType<IntegerAttr>("axis").getInt() != 1 ||
-      !zero(op->getOperand(1)) || !sumCombine(op->getRegion(1)))
-    return false;
+      op->getAttrOfType<IntegerAttr>("axis").getInt() != 1)
+    return {};
+  auto code = combine(op->getRegion(1));
+  if (!identity(op->getOperand(1), code))
+    return {};
   auto &bb = op->getRegion(0).front();
   auto *summary = bb.back().getOperand(0).getDefiningOp();
-  if (!sum(summary))
-    return false;
+  if (reduction(summary) != code)
+    return {};
   auto v = summary->getOperand(0);
   if (auto *cast = v.getDefiningOp();
       is(cast, "kir.map") &&
       cast->getAttrOfType<StringAttr>("opcode") == "cast" &&
       v.getType() == cast->getOperand(0).getType())
     v = cast->getOperand(0);
-  return v == bb.getArgument(0);
+  return v == bb.getArgument(0) ? code : StringRef{};
 }
 } // namespace
 bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
@@ -63,7 +73,7 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
       return false;
   }
   if (!store || !llvm::any_of(fn.front(), [](Operation &op) {
-        return sum(&op) || segmentedSum(&op);
+        return !rowReduction(&op).empty();
       }))
     return false;
   Value dest = store->getOperand(0);
@@ -80,7 +90,8 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
     return false;
   auto shape = desc(dest)->getArray("dims");
   for (Value arg : fn.getArguments()) {
-    if (!getElementTypeOrSelf(arg).isF32())
+    auto type = getElementTypeOrSelf(arg);
+    if (!type.isF32() && !type.isF16() && !type.isBF16())
       return false;
     if (arg != dest && isa<MemRefType>(arg.getType()) &&
         desc(arg)->getString("direction") != "In")
@@ -95,7 +106,10 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
   auto &body = loop->getRegion(0).emplaceBlock();
   Value row = body.addArgument(b.getIndexType(), fn.getLoc());
   b.setInsertionPointToStart(&body);
-  Type vector = RankedTensorType::get({ShapedType::kDynamic}, b.getF32Type());
+  auto rowType = [](Value v) {
+    return RankedTensorType::get({ShapedType::kDynamic},
+                                 getElementTypeOrSelf(v));
+  };
   auto emit = [&](Operation *op, StringRef kind, ValueRange args,
                   TypeRange types) {
     OperationState state(op->getLoc(), (dialect + "." + kind).str());
@@ -126,16 +140,19 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
       auto dims = desc(a)->getArray("dims");
       auto layout = op->getAttrOfType<StringAttr>("layout");
       if (layout == "aa" && *dims == *shape)
-        return cache[key] = emit(op, "read", {a, row}, vector)->getResult(0);
+        return cache[key] =
+                   emit(op, "read", {a, row}, rowType(a))->getResult(0);
       if (!rowScalar && layout == "a" && dims->back() == shape->back())
-        return cache[key] = emit(op, "read", a, vector)->getResult(0);
+        return cache[key] = emit(op, "read", a, rowType(a))->getResult(0);
       return {};
     }
-    if (rowScalar && (sum(op) || segmentedSum(op))) {
+    if (auto code = rowReduction(op); rowScalar && !code.empty()) {
       Value x = project(op->getOperand(0), false);
-      if (!x || x.getType() != vector)
+      if (!x || !isa<RankedTensorType>(x.getType()) ||
+          !getElementTypeOrSelf(x).isF32())
         return {};
-      auto *fold = emit(op, "sum", x, b.getF32Type());
+      auto *fold =
+          emit(op, code == "add" ? "sum" : "max_num", x, b.getF32Type());
       fold->setAttr("fastmath",
                     arith::FastMathFlagsAttr::get(
                         fn.getContext(), arith::FastMathFlags::reassoc));
@@ -146,11 +163,13 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
     if (!is(op, "kir.map"))
       return {};
     auto kind = op->getAttrOfType<StringAttr>("opcode").getValue();
+    if (op->hasAttr("saturate"))
+      return {};
     if (kind == "cast" && v.getType() == op->getOperand(0).getType())
       return project(op->getOperand(0), rowScalar);
-    if (!llvm::is_contained(
-            ArrayRef<StringRef>{"add", "sub", "mul", "rsqrt", "exp", "fdiv"},
-            kind))
+    if (!llvm::is_contained(ArrayRef<StringRef>{"add", "sub", "mul", "rsqrt",
+                                                "exp", "fdiv", "cast"},
+                            kind))
       return {};
     SmallVector<Value> args;
     for (auto a : op->getOperands()) {
@@ -159,10 +178,14 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
         return {};
       args.push_back(x);
     }
+    auto elem = getElementTypeOrSelf(v);
+    if (!elem.isF32() && !(kind == "cast" && (elem.isF16() || elem.isBF16())))
+      return {};
     Type result =
-        llvm::any_of(args, [&](Value x) { return x.getType() == vector; })
-            ? vector
-            : b.getF32Type();
+        llvm::any_of(
+            args, [&](Value x) { return isa<RankedTensorType>(x.getType()); })
+            ? Type(rowType(v))
+            : elem;
     auto *inst = emit(op, kind == "fdiv" ? "div" : kind, args, result);
     for (auto attr : {"fastmath", "denormal-fp-math"})
       if (op->hasAttr(attr))
@@ -170,7 +193,7 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
     return cache[key] = inst->getResult(0);
   };
   auto result = project(store->getOperand(1), false);
-  if (!result || result.getType() != vector) {
+  if (!result || result.getType() != rowType(dest)) {
     loop->erase();
     return false;
   }
