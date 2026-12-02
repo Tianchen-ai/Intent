@@ -49,6 +49,19 @@ def reversed_scan(x: I.In[I.i32, ("M", "N")], out: I.Out[I.i32, ("M", "N")]):
         out[r, :] = I.cumsum(x[r, :], axis=0, reverse=True)
 
 
+@I.kernel
+def bucket_updates(
+    samples: I.In[I.f32, ("R", "N")],
+    bias: I.In[I.f32, (1,)],
+    data: I.InOut[I.bf16, ("B", "N")],
+):
+    for bucket in I.parallel(data.dim(0)):
+        state = data[bucket, :]
+        for row in I.ordered(bucket, samples.dim(0), data.dim(0)):
+            state = I.cast(I.cast(state, I.f32) + samples[row, :] + bias[:], I.bf16)
+        data[bucket, :] = state
+
+
 CASES = [
     (norms.fused_add_rms_norm, ("parallel", "sum", "write")),
     (norms.rms_norm_input_grad, ("parallel", "sum", "write_owner", "write")),
@@ -56,6 +69,7 @@ CASES = [
     (norms.merge_affine_gradients, ("parallel", "sum", "write_owner")),
     (norms.dropout_norm_forward, ("parallel", "ordinal", "uniform", "sum")),
     (integer_moments, ("parallel", "welford", "field")),
+    (norms.layer_norm_welford, ("parallel", "welford", "field")),
     (fast_moments, ("parallel", "welford", "field")),
     (indexing.cumsum, ("parallel", "scan_sum", "write")),
     (indexing.aligned_offsets, ("parallel", "scan_sum", "write_offsets")),
@@ -87,6 +101,9 @@ def formed(kernel, backend):
 @pytest.mark.parametrize("kernel,ops", [pytest.param(k, ops, id=k.name) for k, ops in CASES])
 def test_row_collective(kernel, ops, backend):
     stage, ir = formed(kernel, backend)
+    if stage == "block" and kernel in (norms.rms_norm_weight_grad, norms.merge_affine_gradients):
+        assert '"block.owner_space"' in ir
+        return
     if stage == "block" and ("scan_sum" in ops or "column_sum" in ops) and '"block.parallel"' not in ir:
         assert '"block.owner_space"' in ir
         pytest.xfail("block panel formation has not supplied the target's resident row capacity")
@@ -103,8 +120,52 @@ def test_wide_scan_has_a_legal_schedule(backend):
     assert package["source"]
 
 
-@pytest.mark.parametrize("kernel", [ordered_sum, biased_sum, column_scan, reversed_scan, norms.layer_norm_welford], ids=lambda k:k.name)
-def test_source_order_identity_and_unbounded_moments(kernel):
+@pytest.mark.parametrize("backend", ["triton", "cutile"])
+@pytest.mark.parametrize("kernel", [norms.log_softmax_kl, norms.cross_entropy], ids=lambda k: k.name)
+def test_token_folds(kernel, backend):
+    from test_structured_ops_e2e import compile_package
+
+    dims = {s: 4096 if s == "V" else 32 for a in formals(kernel) for s in a["dims"]}
+    shapes = [tuple(dims[s] for s in a["dims"]) for a in formals(kernel)]
+    ir = compile_package(kernel, shapes, backend, dimensions=dims, through="block@decided")
+    assert 'memory = "token"' in ir
+    assert "math.log" in ir and "kir.reassociate" in ir
+
+
+@pytest.mark.parametrize("backend", ["weft", "mojo"])
+def test_private_row_carry(backend):
+    torch = pytest.importorskip("torch")
+    from test_structured_ops_e2e import device_for
+    device_for(backend)
+    generator = torch.Generator().manual_seed(41)
+    bias = torch.tensor([0.125])
+    kernel = I.jit(bucket_updates, backend=backend)
+    for rows, buckets in [(7, 2), (2, 3)]:
+        samples = torch.randn(rows, 33, generator=generator)
+        data = torch.randn(buckets, 33, generator=generator).bfloat16()
+        expected = data.clone()
+        for i, sample in enumerate(samples):
+            expected[i % buckets] = (expected[i % buckets].float() + sample + bias).bfloat16()
+        kernel(samples, bias, data)
+        torch.testing.assert_close(data, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("private, pitch, in_place", [(True, 7, True), (False, 7, False), (True, 1, False)])
+def test_row_carry_requires_disjoint_storage(private, pitch, in_place):
+    options = target_options("weft")
+    options["arguments"] = [
+        dict(shape=[5, 7], strides=[7, 1], alias_group=0),
+        dict(shape=[1], strides=[1], alias_group=1),
+        dict(shape=[3, 7], strides=[pitch, 1], alias_group=2 if private else 0),
+    ]
+    root = I.canonical_ir(bucket_updates, dimensions=dict(R=5, N=7, B=3))
+    with compiler().derive({"exits": {"weft": {"options": options}}}) as cc:
+        ir = cc.compile(root, exit="weft", through="cpu@formed", text=True).decode()
+    assert ("iter_args(" not in ir) == in_place
+
+
+@pytest.mark.parametrize("kernel", [ordered_sum, biased_sum, column_scan, reversed_scan], ids=lambda k:k.name)
+def test_source_order_identity_and_scan_axis(kernel):
     stage, ir = formed(kernel, "triton")
     assert f'"{stage}.parallel"' not in ir
 

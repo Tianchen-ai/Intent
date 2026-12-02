@@ -5,10 +5,13 @@ def welford_vec_step[W: Int](
     m2: SIMD[DType.float32, W],
     step_n: Int32,
 ) -> Tuple[SIMD[DType.float32, W], SIMD[DType.float32, W]]:
+    if step_n == 1:
+        return (x, SIMD[DType.float32, W](0))
     var inv_n = SIMD[DType.float32, W](Float32(1.0) / Float32(step_n))
     var delta = x - mean
-    var next_mean = mean + delta * inv_n
-    var next_m2 = m2 + delta * (x - next_mean)
+    var shift = delta * inv_n
+    var next_mean = mean + shift
+    var next_m2 = m2 + delta * Float32(step_n - 1) * shift
     return (next_mean, next_m2)
 
 
@@ -26,7 +29,6 @@ def welford_vec_reduce[W: Int](
     comptime for s in range(6):
         comptime stride = 1 << s
         comptime if stride < W:
-            var half_w = Float32(0.5) * Float32(cur_n)
             var next_mean = SIMD[DType.float32, W](0)
             var next_m2 = SIMD[DType.float32, W](0)
             comptime for i in range(W // (2 * stride)):
@@ -35,8 +37,9 @@ def welford_vec_reduce[W: Int](
                 var m2a = cur_m2[i]
                 var m2b = cur_m2[i + (W // (2 * stride))]
                 var delta = mb - ma
-                next_mean[i] = ma + Float32(0.5) * delta
-                next_m2[i] = m2a + m2b + delta * delta * half_w
+                var shift = delta * Float32(0.5)
+                next_mean[i] = ma + shift
+                next_m2[i] = m2a + m2b + delta * Float32(cur_n) * shift
             cur_mean = next_mean
             cur_m2 = next_m2
             cur_n = cur_n * 2
@@ -49,7 +52,7 @@ def welford_scalar_step(
 ) -> Tuple[Int32, Float32, Float32]:
     var total = n + 1
     var delta = x - mean
-    var corr = delta / Float32(total)
+    var corr = delta * (Float32(1) / Float32(total))
     if n == 0:
         return (total, x, Float32(0.0))
     return (total, mean + corr, m2 + delta * Float32(n) * corr)

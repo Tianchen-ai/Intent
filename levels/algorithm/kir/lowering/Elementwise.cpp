@@ -360,13 +360,20 @@ void exposePanelArithmetic(func::FuncOp fn) {
     StringRef name = op->getAttrOfType<StringAttr>("opcode").getValue();
     ScalarBuilder builder(op);
     Value value;
-    if (name == "cast" && isa<FloatType>(builder.in) &&
-        isa<FloatType>(builder.out)) {
+    if (name == "cast" && builder.in.isInteger(1) && isa<FloatType>(builder.out)) {
+      auto lit = [&](double x) -> Value {
+        return builder.b.create<arith::ConstantOp>(op->getLoc(), builder.b.getFloatAttr(builder.out, x));
+      };
+      value = builder.select(op->getOperand(0), lit(1), lit(0));
+    } else if (name == "cast" && ((isa<FloatType>(builder.in) && isa<FloatType>(builder.out)) ||
+                                  (builder.in.isSignlessInteger() && builder.out.isIndex()))) {
       value = builder.castValue(op->getOperand(0));
+    } else if (name == "gt" && builder.in.isF32()) {
+      value = builder.cmp(arith::CmpFPredicate::OGT, op->getOperand(0), op->getOperand(1));
     } else if (builder.out.isF32() && builder.in.isF32() &&
                llvm::is_contained(ArrayRef<StringRef>{"add", "sub", "mul",
                                                       "fdiv", "negate", "exp",
-                                                      "exp2", "maximum_num"},
+                                                      "exp2", "log", "maximum_num"},
                                   name)) {
       auto entry = llvm::find_if(
           entries, [&](const Entry &e) { return e.opcode == name; });

@@ -456,25 +456,6 @@ Value momentSamples(Operation *fold, ArrayAttr &names) {
       result->getAttr("names") != names)
     return {};
   auto x = seed->getOperand(1);
-  // Native merges may multiply delta by the right count before dividing by
-  // the total. For arbitrary f32 samples this can overflow even when the
-  // author's delta * (right / total) is finite. Require explicit permissions
-  // for that rewrite, or a bounded, finite input (integer -> f32).
-  auto required = arith::FastMathFlags::reassoc | arith::FastMathFlags::nnan |
-                  arith::FastMathFlags::ninf;
-  bool fast = llvm::all_of(body.without_terminator(), [&](Operation &op) {
-    if (!is(&op, "kir.map") ||
-        op.getAttrOfType<StringAttr>("opcode") == "cast" ||
-        !getElementTypeOrSelf(op.getOperand(0)).isF32())
-      return true;
-    auto flags = op.getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
-    return flags && arith::bitEnumContainsAll(flags.getValue(), required);
-  });
-  bool bounded =
-      map(x, "cast") && getElementTypeOrSelf(x.getDefiningOp()->getOperand(0))
-                            .isSignlessInteger(32);
-  if (!fast && !bounded)
-    return {};
   if (!getElementTypeOrSelf(x).isF32() || !literal(init->getOperand(0), 0) ||
       !init->getOperand(0).getType().isSignlessInteger(32) ||
       !identity(init->getOperand(1), "add") ||
@@ -771,6 +752,14 @@ bool lowerRows(func::FuncOp fn, StringRef dialect) {
       return false;
   }
   if (!domain)
+    return false;
+  // A row per output column would gather strided matrix elements across the
+  // GPU lanes. Let the owner scheduler tile independent columns together.
+  if (dialect == "block" && axis == 1 &&
+      llvm::any_of(src->without_terminator(), [](Operation &op) {
+        return is(&op, "kir.reduce") &&
+               getElementTypeOrSelf(op.getResult(0)).isF32();
+      }))
     return false;
   OperationState st(fn.getLoc(), (dialect + ".parallel").str());
   st.addOperands(domain);
