@@ -62,6 +62,58 @@ bool readOnly(Operation *op) {
             }).wasInterrupted();
 }
 
+// Read-only expressions may be shared across disjoint Out publications. In
+// particular, a normalization consumed by two stores has a common peak and
+// mass even if another publication appears between the SSA uses. Restrict the
+// proof to immutable ABI inputs and spaces whose only effects are reads and
+// independent output stores.
+void shareInputExpressions(Operation &space, const llvm::json::Array &abi) {
+  auto fn = space.getParentOfType<func::FuncOp>();
+  auto direction = [&](Value v, StringRef expected) {
+    auto arg = dyn_cast<BlockArgument>(v);
+    return arg && arg.getOwner() == &fn.front() &&
+           abi[arg.getArgNumber()].getAsObject()->getString("direction") == expected;
+  };
+  auto safe = [&](Operation *op) {
+    if (auto load = dyn_cast<memref::LoadOp>(op))
+      return direction(load.getMemref(), "In");
+    if (auto store = dyn_cast<memref::StoreOp>(op))
+      return direction(store.getMemref(), "Out");
+    if (op->getName().stripDialect() == "slice_read")
+      return direction(op->getOperand(0), "In");
+    if (op->getName().stripDialect() == "slice_write")
+      return direction(op->getOperand(1), "Out");
+    return isa<scf::IfOp, scf::ForOp>(op) || isMemoryEffectFree(op) ||
+           op == &space || op->getName().stripDialect() == "end";
+  };
+  if (space.walk([&](Operation *op) {
+        return safe(op) ? WalkResult::advance() : WalkResult::interrupt();
+      }).wasInterrupted())
+    return;
+  space.walk([&](Block *body) {
+    DenseMap<llvm::hash_code, SmallVector<Operation *, 1>> known;
+    for (Operation &op : llvm::make_early_inc_range(body->without_terminator())) {
+      if (!op.getNumResults() || !readOnly(&op))
+        continue;
+      // Region-internal SSA numbers differ between duplicate folds. External
+      // bounds and identities form an inexpensive key before the full check.
+      auto key = llvm::hash_combine(op.getName(), llvm::hash_combine_range(
+          op.operand_begin(), op.operand_end()));
+      auto &candidates = known[key];
+      auto hit = llvm::find_if(candidates, [&](Operation *v) {
+        return OperationEquivalence::isEquivalentTo(
+            v, &op, OperationEquivalence::IgnoreLocations);
+      });
+      if (hit == candidates.end()) {
+        candidates.push_back(&op);
+      } else {
+        op.replaceAllUsesWith((*hit)->getResults());
+        op.erase();
+      }
+    }
+  });
+}
+
 // Combine independent folds over the same member interval. Both regions
 // execute the same reads in the same per-result order; values derived from
 // the first fold may move past the second only if it does not consume them.
@@ -340,6 +392,8 @@ void widenMemberLoops(func::FuncOp fn, StringRef dialect,
       widenPublication(loop, dialect, facts, limit, *abi->getAsArray());
     if (dialect == "cpu")
       exposeExactDifferences(space, facts);
+    if (dialect == "block")
+      shareInputExpressions(space, *abi->getAsArray());
     fuseReadFolds(body);
   }
 }

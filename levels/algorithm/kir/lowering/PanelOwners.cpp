@@ -496,6 +496,186 @@ struct Element {
   }
   DenseSet<Value> nonnegative;
   DenseSet<Operation *> memberCarries;
+  DenseMap<Operation *, Value> carriedPublications;
+
+  // Keep a bounded one-axis recurrence in registers, including when each
+  // iteration publishes a scalar derived from the updated state. Scalarize
+  // only the surrounding coordinates. The time dependence remains scf.for.
+  bool vectorCarry(scf::ForOp loop) {
+    if (!loop || dialect != "block" || !residentMembers ||
+        fn->hasAttr("kir.strict_numerics") || loop.getNumResults() != 1 ||
+        !loop.getResult(0).hasOneUse())
+      return false;
+    auto *store = *loop.getResult(0).getUsers().begin();
+    auto *full = loop.getInitArgs().front().getDefiningOp();
+    if (!full || full->getName().getStringRef() != "kir.full" ||
+        full->getNumOperands() != 2 || store->getName().getStringRef() != "kir.view_store" ||
+        store->getBlock() != loop->getBlock() || store->getOperand(1) != loop.getResult(0))
+      return false;
+    auto finalLayout = store->getAttrOfType<StringAttr>("layout").getValue();
+    if (finalLayout.count('a') != 1 || finalLayout.find_first_not_of("ia") != StringRef::npos)
+      return false;
+    auto axis = finalLayout.find('a');
+    Value dst = store->getOperand(0);
+    auto n = boundExtent(dst, axis, facts);
+    if (!n || *n < 2 || *n > residentMembers ||
+        !cast<MemRefType>(dst.getType()).getElementType().isF32() ||
+        !matchesExtent(full->getOperand(1), dst, axis, facts) ||
+        !full->getOperand(0).getType().isF32())
+      return false;
+
+    auto &src = *loop.getBody();
+    DenseSet<Value> vectors{loop.getRegionIterArgs().front()};
+    bool publishes = false;
+    for (Operation &op : src.without_terminator()) {
+      StringRef name = op.getName().getStringRef();
+      if (name == "kir.view_store") {
+        if (op.getAttrOfType<StringAttr>("layout").getValue().find_first_not_of("i") != StringRef::npos ||
+            rank(op.getOperand(1)) != 0 ||
+            op.getOperand(1).getType() != cast<MemRefType>(op.getOperand(0).getType()).getElementType())
+          return false;
+        publishes = true;
+        continue;
+      }
+      if (op.getNumResults() != 1)
+        return false;
+      Value v = op.getResult(0);
+      if (name == "kir.reduce") {
+        auto &merge = op.getRegion(0).front();
+        auto *add = merge.back().getOperand(0).getDefiningOp();
+        auto *init = op.getOperand(1).getDefiningOp();
+        auto zero = init ? init->getAttrOfType<FloatAttr>("value") : FloatAttr{};
+        if (!vectors.contains(op.getOperand(0)) || !v.getType().isF32() ||
+            !zero || !zero.getValue().isPosZero() || merge.getOperations().size() != 2 ||
+            !add || add->getAttrOfType<StringAttr>("opcode") != "add" ||
+            !llvm::equal(add->getOperands(), merge.getArguments()) ||
+            add->hasAttr("denormal-fp-math") ||
+            (add->hasAttr("fastmath") && !hasFastMath(add, arith::FastMathFlags::reassoc)))
+          return false;
+      } else if (rank(v) == 0) {
+        if (!v.getType().isIntOrIndexOrFloat() || op.getNumRegions() ||
+            !llvm::is_contained(ArrayRef<StringRef>{"kir.constant", "kir.dim", "kir.map", "kir.view_load"}, name) ||
+            llvm::any_of(op.getOperands(), [&](Value x) { return vectors.contains(x); }))
+          return false;
+      } else if (name == "kir.view_load") {
+        auto layout = op.getAttrOfType<StringAttr>("layout").getValue();
+        if (layout.count('a') != 1 || layout.find_first_not_of("ia") != StringRef::npos ||
+            boundExtent(op.getOperand(0), layout.find('a'), facts) != n)
+          return false;
+        vectors.insert(v);
+      } else if (name == "kir.map") {
+        auto code = op.getAttrOfType<StringAttr>("opcode").getValue();
+        auto elt = getElementTypeOrSelf(v);
+        if (!(elt.isF32() || elt.isF16() || elt.isBF16()) || op.hasAttr("saturate") ||
+            (code != "cast" && (!elt.isF32() || llvm::any_of(op.getOperands(),
+               [&](Value x) { return getElementTypeOrSelf(x) != elt; }))) ||
+            !llvm::is_contained(ArrayRef<StringRef>{"cast","add","sub","mul"}, code) ||
+            llvm::any_of(op.getOperands(), [&](Value x) {
+              return !(getElementTypeOrSelf(x).isF32() || getElementTypeOrSelf(x).isF16() ||
+                       getElementTypeOrSelf(x).isBF16()) ||
+                     (rank(x) && !vectors.contains(x));
+            }))
+          return false;
+        vectors.insert(v);
+      } else {
+        return false;
+      }
+    }
+    if (!publishes || !vectors.contains(src.back().getOperand(0)))
+      return false;
+    auto vectorType = [](Type t) {
+      return RankedTensorType::get({ShapedType::kDynamic}, t);
+    };
+    auto make = [&](StringRef name, ValueRange args, Type type, unsigned d) {
+      OperationState s(loop.getLoc(), ("block." + name).str());
+      s.addOperands(args);
+      s.addTypes(type);
+      s.addAttribute("axis", b.getI64IntegerAttr(d));
+      return b.create(s)->getResult(0);
+    };
+    auto splat = [&](Value x) {
+      return make("lane_splat", {x, dst}, vectorType(x.getType()), axis);
+    };
+    Value init = splat(get(full->getOperand(0), {}));
+    auto *outer = b.getInsertionBlock();
+    auto carried = b.create<scf::ForOp>(
+        loop.getLoc(), get(loop.getLowerBound(), {}), get(loop.getUpperBound(), {}),
+        get(loop.getStep(), {}), init,
+        [&](OpBuilder &at, Location l, Value i, ValueRange state) {
+          OpBuilder::InsertionGuard guard(b);
+          enter(at, outer);
+          env[loop.getInductionVar()] = {i, {}};
+          APInt lower;
+          if (matchPattern(get(loop.getLowerBound(), {}), m_ConstantInt(&lower)) &&
+              !lower.isNegative())
+            nonnegative.insert(i);
+          DenseMap<Value, Value> values;
+          values[loop.getRegionIterArgs().front()] = state.front();
+          for (Operation &op : src.without_terminator()) {
+            StringRef name = op.getName().getStringRef();
+            if (name == "kir.view_store") {
+              Coords ij;
+              for (auto x : op.getOperands().drop_front(2))
+                ij.push_back(get(x, {}));
+              b.create<memref::StoreOp>(op.getLoc(), get(op.getOperand(1), {}),
+                                        op.getOperand(0), ij);
+              continue;
+            }
+            Value v = op.getResult(0);
+            if (name == "kir.reduce") {
+              OperationState s(op.getLoc(), "block.lane_sum");
+              s.addOperands(values.lookup(op.getOperand(0)));
+              s.addTypes(v.getType());
+              auto *sum = b.create(s);
+              auto *combine = op.getRegion(0).front().back().getOperand(0).getDefiningOp();
+              setFastMathFlags(sum, getFastMathFlags(combine) | arith::FastMathFlags::reassoc);
+              env[v] = {sum->getResult(0), {}};
+            } else if (!rank(v)) {
+              // Read in source order even if there is a subsequent store.
+              env[v] = {get(v, {}), {}};
+            } else if (name == "kir.view_load") {
+              Coords args{op.getOperand(0)};
+              for (auto x : op.getOperands().drop_front())
+                args.push_back(get(x, {}));
+              values[v] = make("slice_read", args, vectorType(getElementTypeOrSelf(v)),
+                               op.getAttrOfType<StringAttr>("layout").getValue().find('a'));
+            } else {
+              Coords args;
+              for (auto x : op.getOperands())
+                args.push_back(rank(x) ? values.lookup(x) : splat(get(x, {})));
+              auto code = op.getAttrOfType<StringAttr>("opcode").getValue();
+              auto out = vectorType(getElementTypeOrSelf(v));
+              if (code == "cast") {
+                Value x = args.front();
+                if (x.getType() != out) {
+                  if (!getElementTypeOrSelf(x).isF32())
+                    x = b.create<arith::ExtFOp>(op.getLoc(), vectorType(b.getF32Type()), x);
+                  if (x.getType() != out)
+                    x = b.create<arith::TruncFOp>(op.getLoc(), out, x);
+                }
+                values[v] = x;
+              } else {
+                auto name = code == "add" ? "arith.addf" :
+                            code == "sub" ? "arith.subf" : "arith.mulf";
+                OperationState s(op.getLoc(), name);
+                s.addOperands(args);
+                s.addTypes(out);
+                for (StringRef key : {"fastmath", "denormal-fp-math"})
+                  if (auto attr = op.getAttr(key))
+                    s.addAttribute(key, attr);
+                values[v] = b.create(s)->getResult(0);
+              }
+            }
+          }
+          b.create<scf::YieldOp>(l, values.lookup(src.back().getOperand(0)));
+          env.erase(loop.getInductionVar());
+          for (auto &op : src.without_terminator())
+            for (auto result : op.getResults())
+              env.erase(result);
+        });
+    carriedPublications[store] = carried.getResult(0);
+    return true;
+  }
   // SSA slots for owner-private buffers; loop and conditional yields carry
   // their contents alongside the source program's explicit state.
   struct Local {
@@ -2524,6 +2704,15 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     auto publish = [&](Operation &op) {
       Value dest = op.getOperand(0), value = op.getOperand(1);
       auto layout = op.getAttrOfType<StringAttr>("layout").getValue();
+      if (auto vector = e.carriedPublications.lookup(&op)) {
+        OperationState s(op.getLoc(), "block.slice_write");
+        s.addOperands({vector, dest});
+        for (auto x : op.getOperands().drop_front(2))
+          s.addOperands(e.get(x, {}));
+        s.addAttribute("axis", b.getI64IntegerAttr(layout.find('a')));
+        b.create(s);
+        return;
+      }
       Coords cs, logical;
       std::function<void(unsigned, unsigned)> nest = [&](unsigned d,
                                                          unsigned p) {
@@ -2913,6 +3102,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           continue;
         if (n == "kir.forall" || isa<scf::ForOp>(op)) {
           auto scfLoop = dyn_cast<scf::ForOp>(op);
+          if (e.vectorCarry(scfLoop))
+            continue;
           if (dialect == "block" && residentMembers && independentMemberCarry(scfLoop, fn)) {
             e.memberCarries.insert(&op);
             continue;

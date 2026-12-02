@@ -2027,6 +2027,59 @@ SmallVector<Value> OwnerTiles::serialLoop(scf::ForOp loop, const Values &parent,
   SmallVector<Value> init;
   for (Value v : loop.getInitArgs())
     init.push_back(broadcast(at(v, parent), lifted(v)));
+  struct InputPanel {
+    Operation *read;
+    SmallVector<Value> coords;
+    int64_t tokenAxis, memberAxis, members;
+  };
+  SmallVector<InputPanel> panels;
+  constexpr int64_t group = 4;
+  auto signature = fn->getAttrOfType<StringAttr>("kir.abi");
+  APInt end;
+  if (signature && access.groupedPanel && exactOwners && mask == active && !ragged &&
+      loop.getNumResults() == 1 && isa<RankedTensorType>(loop.getResult(0).getType()) &&
+      matchPattern(lo, m_Zero()) && matchPattern(step, m_One()) &&
+      matchPattern(hi, m_ConstantInt(&end)) && end.isStrictlyPositive() &&
+      end.getSExtValue() % group == 0) {
+    auto abi = llvm::json::parse(signature);
+    auto input = [&](Value v) {
+      auto a = dyn_cast<BlockArgument>(v);
+      return a && a.getOwner() == &fn.front() &&
+             (*abi->getAsArray())[a.getArgNumber()].getAsObject()->getString("direction") == "In";
+    };
+    if (!abi)
+      llvm::consumeError(abi.takeError());
+    else if (llvm::all_of(*abi->getAsArray(), [](const auto &arg) {
+               return arg.getAsObject()->getString("direction") != "InOut";
+             })) {
+      for (auto &inst : loop.getBody()->without_terminator()) {
+        bool slice = inst.getName().stripDialect() == "slice_read";
+        if ((!slice && !isa<memref::LoadOp>(inst)) || !input(inst.getOperand(0)))
+          continue;
+        const int64_t member = slice ? inst.getAttrOfType<IntegerAttr>("axis").getInt() : -1;
+        auto sh = shape(inst.getOperand(0));
+        int64_t tok = -1;
+        unsigned pos = 1;
+        SmallVector<Value> coords(sh.size());
+        bool direct = true;
+        for (auto [d, len] : llvm::enumerate(sh.asArrayRef())) {
+          if (int64_t(d) == member)
+            continue;
+          Value c = inst.getOperand(pos++);
+          if (c == loop.getInductionVar() && tok < 0 && len >= end.getSExtValue() && len % group == 0)
+            tok = d;
+          else if (loop.isDefinedOutsideOfLoop(c))
+            coords[d] = c;
+          else
+            direct = false;
+        }
+        if (direct && tok >= 0)
+          panels.push_back({&inst, std::move(coords), tok, member, slice ? sh[member] : 0});
+      }
+    }
+  }
+  if (!panels.empty())
+    step = integer(group);
   auto l = b.create<scf::ForOp>(loc, start, limit, step, init);
   l->setAttr(symbol("runtime_range"), b.getUnitAttr());
   b.setInsertionPointToStart(l.getBody());
@@ -2041,6 +2094,41 @@ SmallVector<Value> OwnerTiles::serialLoop(scf::ForOp loop, const Values &parent,
   env[loop.getInductionVar()] = iv;
   for (auto [a, v] : llvm::zip(loop.getRegionIterArgs(), l.getRegionIterArgs()))
     env[a] = v;
+  if (!panels.empty()) {
+    SmallVector<Values, group> reads(group);
+    for (auto &panel : panels) {
+      SmallVector<Value> coords;
+      for (auto c : panel.coords)
+        coords.push_back(c ? widen(at(c, env)) : Value{});
+      SmallVector<Value> slices;
+      if (access.groupedPanel(*this, panel.read->getOperand(0), coords, panel.tokenAxis, iv,
+                              group, panel.memberAxis, panel.members, rows, slices))
+        for (auto [i, s] : llvm::enumerate(slices))
+          reads[i][panel.read->getResult(0)] = s;
+    }
+    // The native view implementation may decline all proposed panels, for
+    // example for an indirect owner projection. Keep the original serial
+    // loop in that case.
+    int64_t steps = reads.front().empty() ? 1 : group;
+    if (steps == 1) {
+      OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPoint(l);
+      l.setStep(integer(1));
+    }
+    SmallVector<Value> state(l.getRegionIterArgs());
+    for (int64_t i = 0; i < steps; ++i) {
+      Values bindings(parent);
+      bindings.insert(reads[i].begin(), reads[i].end());
+      bindings[loop.getInductionVar()] =
+          i ? Value(b.create<arith::AddIOp>(loc, iv, integer(i))) : iv;
+      for (auto [arg, v] : llvm::zip(loop.getRegionIterArgs(), state))
+        bindings[arg] = v;
+      state = lowerBody(*loop.getBody(), std::move(bindings), live);
+    }
+    b.create<scf::YieldOp>(loc, state);
+    b.setInsertionPointAfter(l);
+    return SmallVector<Value>(l.getResults());
+  }
   if (access.groupedPanel && !ragged && rows > 0 &&
       llvm::isPowerOf2_64(rows)) {
     auto constVal = [](Value v) -> std::optional<int64_t> {
