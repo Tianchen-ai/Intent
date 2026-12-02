@@ -236,7 +236,8 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
   auto &outShape = *desc(out)->getArray("dims");
   auto fold = loops[0];
   if (fold.getNumResults() != 1 || !fold.getResult(0).getType().isF32() ||
-      !(fold->hasAttr("kir.contract_fold") || fold->hasAttr("kir.ordered_members")))
+      !(fold->hasAttr("kir.contract_fold") || fold->hasAttr("kir.ordered_members") ||
+        (dialect == "block" && fold->hasAttr("kir.reassociate"))))
     return false;
   DenseSet<Value> varying{iv, fold.getRegionIterArgs()[0], fold.getResult(0)};
   auto uniform = [&](Value x) { return !varying.contains(x); };

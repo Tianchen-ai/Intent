@@ -2294,8 +2294,12 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     });
   }
   void optimizeOwner(func::FuncOp fn) {
-    if (fn.walk([](Operation *op) {
-            return op->getName().stripDialect() == "lane_sum"
+    if (fn.walk([&](Operation *op) {
+            auto outer = dyn_cast_or_null<scf::ForOp>(op->getParentOp());
+            return (op->getName().stripDialect() == "lane_sum" ||
+                    (dialect == "block" && op->hasAttr("kir.reduce_fold") && outer &&
+                     !outer.getNumResults() &&
+                     llvm::hasSingleElement(outer.getBody()->getOps<memref::StoreOp>())))
                        ? WalkResult::interrupt()
                        : WalkResult::advance();
           }).wasInterrupted())
