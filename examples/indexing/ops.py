@@ -17,8 +17,7 @@ def mark_route_blocks(
 ):
     for e in I.parallel(offsets.dim(0) - 1):
         lo = I.cast(offsets[e], I.index) // block
-        hi = I.cast(offsets[e + 1], I.index) // block
-        I.require(hi <= blocks.dim(0))
+        hi = I.minimum(I.cast(offsets[e + 1], I.index) // block, blocks.dim(0))
         blocks[lo:hi] = I.cast(e, I.i32)
 
 
@@ -177,7 +176,10 @@ def _csr_spmv(
     for r in I.parallel(y.dim(0)):
         lo = I.cast(offsets[r], I.index)
         hi = I.cast(offsets[r + 1], I.index)
-        y[r] = I.sum(data[lo:hi] * I.gather(x, indices[lo:hi], True, I.f32(0)), axis=0)
+        members = I.indices(I.domain(lo, hi))
+        columns = I.gather(indices, members, True, I.i32(0))
+        values = I.gather(data, members, True, I.f32(0))
+        y[r] = I.sum(values * I.gather(x, columns, True, I.f32(0)), axis=0)
 
 
 @I.kernel

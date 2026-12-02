@@ -35,5 +35,5 @@ inline bool matchesExtent(mlir::Value upper, mlir::Value view, unsigned axis,
   auto v = op->getAttrOfType<mlir::IntegerAttr>("value");
   return v && boundExtent(view, axis, facts) == v.getInt();
 }
-void specializeShapes(mlir::func::FuncOp fn, const CallFacts *facts);
+mlir::LogicalResult specializeShapes(mlir::func::FuncOp fn, const CallFacts *facts);
 } // namespace intentdsl::kir

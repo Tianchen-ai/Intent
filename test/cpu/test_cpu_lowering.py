@@ -50,11 +50,17 @@ def test_mojo_simd_fma_tail_proof_uses_actual_loop_offset():
 
     # K=4096 is an exact multiple of depth=64 -> arith.minsi elided.
     assert "mojo_row.simd_fma" in ir_4096
-    assert "arith.minsi" not in ir_4096
+    def kernel_body(ir):
+        # The host wrapper independently caps its OpenMP worker count.
+        panel, host = ir.split('"mojo_row.host_fn"', 1)
+        assert "mojo_row.host_omp_parallel" in host
+        return panel
+
+    assert "arith.minsi" not in kernel_body(ir_4096)
 
     # K=4097 has last block starting at p=4096 -> p+64=4160 > 4097; MUST clamp to 4097!
     assert "mojo_row.simd_fma" in ir_4097
-    assert "arith.minsi" in ir_4097
+    assert re.search(r"arith\.minsi %\w+, %c4097\b", kernel_body(ir_4097))
     assert "min(" in src_4097 and "4097" in src_4097
 
     # End-to-end numerical check at K=4097 on Mojo SIMD FMA path:
@@ -158,7 +164,8 @@ def test_mojo_owner_axis_non_multiple_fast_span_and_weft_transpose_tail():
     ir_unaligned = weft_transpose_ir(2048, 1003, in_s0=2048)
     ir_ext_100 = weft_transpose_ir(2048, 100, in_s0=2048)
     # Exact tiles elide both vector-tail and scalar-tail inner task_for loops; N=1003 and N=100 retain them.
-    assert 'iv = "g"' in ir_exact_tile and 'iv = "g"' in ir_unaligned
+    for ir in (ir_exact_tile, ir_unaligned):
+        assert re.search(r'"weft_host\.task_for"\(%\w+, %arg\d+, %\w+\) \(\{\s*\^bb0\(%\w+: index', ir)
     assert ir_exact_tile.count("weft_host.task_for") == 2
     assert ir_unaligned.count("weft_host.task_for") == 4
     assert ir_ext_100.count("weft_host.task_for") == 4
@@ -330,9 +337,16 @@ def test_weft_host_scheduling_is_explicit_in_realized_ir():
     # destination. A packed matrix schedule materializes the copy in its host.
     if '"weft_host.owner_program"' in ir_contig:
         assert 'strided_slots = array<i64>,' in ir_contig
-        assert 'stride_exprs = []' in ir_contig
         assert 'strided_slots = array<i64: 4>' in ir_strided
-        assert 'stride_exprs = ["a4s0", "a4s1", "a4s2"]' in ir_strided
+        # Five views, LO and HI. The strided variant also passes one
+        # index operand for each physical axis of the destination view.
+        def call_args(ir):
+            call = re.search(r'"weft_host\.host_call_owner_task"\(([^)]*)\)', ir)
+            return call[1].split(", ")
+
+        assert len(call_args(ir_contig)) == 7
+        assert len(call_args(ir_strided)) == 10
+        assert len(set(call_args(ir_strided)[-3:])) == 3
         for ir in (ir_contig, ir_strided):
             assert '"weft_host.task_if"' in ir
     else:
@@ -347,7 +361,10 @@ def test_weft_host_scheduling_is_explicit_in_realized_ir():
     ])
     assert "host_parallel_row_intervals" not in row_ir
     assert "weft_host.host_omp_for" in row_ir
-    assert 'num_threads = "bins"' in row_ir
+    assert re.search(
+        r'"weft_host\.host_omp_for"\(%\w+, (%\w+), %\w+, \1, %\w+\)'
+        r' <\{[^}]*has_num_threads = true', row_ir
+    )
     assert "weft_host.host_while" in row_ir
 
 
@@ -523,7 +540,7 @@ def test_csr_spmv_reassoc_vs_strict_ordered_sum():
             w_strict = cc_w.compile(strict_root, exit="weft", through="weft@realized", text=True).decode()
             assert "cpu.segment_width = 16 : i64" in w_tasked
             assert "weft_host.task_reduce" in w_reassoc
-            assert "!weft_kernel.value<f32,[16],[2]>" in w_reassoc
+            assert "!weft_host.type<value,f32,[16],[2]>" in w_reassoc
             assert "weft_host.task_reduce" not in w_strict
             # Checkpoint round-trip rejects invalid segment_width on cpu@tasked.
             forged = w_tasked.replace("cpu.segment_width = 16 : i64", "cpu.segment_width = 32 : i64")
@@ -544,7 +561,27 @@ def test_csr_spmv_reassoc_vs_strict_ordered_sum():
             ws_realized = cc_ws.compile(reassoc_root, exit="weft", through="weft@realized", text=True).decode()
             assert "cpu.segment_width = 8 : i64" in ws_tasked
             assert "weft_host.task_reduce" in ws_realized
-            assert "!weft_kernel.value<f32,[8],[2]>" in ws_realized
+            assert "!weft_host.type<value,f32,[8],[2]>" in ws_realized
+
+
+def test_bound_integer_precondition():
+    from examples.indexing.route_alignment import align_routes
+
+    library, Compiler = _require_compiler()
+    root = I.canonical_ir(align_routes)
+    with Compiler(library) as base:
+        for capacity, block, valid in [(16, 3, True), (15, 3, False), (16, 0, False)]:
+            facts = [
+                {"shape": [n], "strides": [1]} for n in (8, 5, capacity)
+            ] + [{"scalar": block}]
+            options = dict(vector_bits=256, vector_registers=32, workers=1,
+                           calibration="x86-1c", arguments=facts)
+            with base.derive({"exits": {"weft": {"options": options}}}) as target:
+                if valid:
+                    target.compile(root, exit="weft", through="cpu@formed")
+                else:
+                    with pytest.raises(ValueError, match="call precondition failed"):
+                        target.compile(root, exit="weft", through="cpu@formed")
 
 
 def test_weft_attention_uses_runtime_dv_loop():
@@ -838,22 +875,23 @@ def test_weft_ordered_tiled_contraction_extensions():
         assert panel["score_slots"] == attn_args[1]["shape"][2]
         check_retained_scores(unscaled_ir, tokens=panel["score_slots"], batch=batch)
         assert 'engine = "auto"' in unscaled_ir
-        assert f"!weft_kernel.value<bf16,[{batch},128],[3,4]>" in unscaled_ir
+        assert f"!weft_host.type<value,bf16,[{batch},128],[3,4]>" in unscaled_ir
         assert f"elements = {batch * 128} : i64" in unscaled_ir  # tiled output (batch * DV)
 
         alibi_ir, batch, panel = compile_tiles(base, examples.alibi_attention, alibi_args)
         assert panel["score_slots"] == alibi_args[1]["shape"][2]
         check_retained_scores(alibi_ir, tokens=panel["score_slots"], batch=batch)
         # ALiBi's local exp2 enables flushing subnormal *outputs*.
-        assert 'lit = "-126.0"' in alibi_ir
-        assert 'lit = "-87.33654022216796875"' not in unscaled_ir
+        assert 'value = -1.260000e+02 : f32' in alibi_ir
+        assert not any(float(n) == pytest.approx(-87.33654)
+                       for n in re.findall(r"value = ([-+0-9.eE]+) : f32", unscaled_ir))
         assert 'kind = "exp2"' in alibi_ir
 
         swa_ir, batch, panel = compile_tiles(base, examples.sliding_window_attention, swa_args)
         assert swa_ir.count("weft_host.task_contract") >= 4
-        assert f"!weft_kernel.value<f16,[{batch},128],[2,4]>" in swa_ir
+        assert f"!weft_host.type<value,f16,[{batch},128],[2,4]>" in swa_ir
         assert 0 < panel["value_width"] < 128
-        assert f"!weft_kernel.value<f32,[{batch},{panel['value_width']}],[2,7]>" in swa_ir
+        assert f"!weft_host.type<value,f32,[{batch},{panel['value_width']}],[2,7]>" in swa_ir
         assert panel["token_tile"] <= panel["score_slots"] < swa_args[1]["shape"][2]
         assert f"elements = {batch * panel['score_slots']} : i64" in swa_ir
 

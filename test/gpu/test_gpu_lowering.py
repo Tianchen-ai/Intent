@@ -14,7 +14,8 @@ def _require_library():
 
 
 @pytest.mark.parametrize("exit_name", ["triton", "cutile"])
-def test_owner_rectangle_mismatched_domain_and_view_tail(exit_name):
+@pytest.mark.parametrize("ordered", [True, False], ids=["ordered", "associative"])
+def test_owner_rectangle_mismatched_domain_and_view_tail(exit_name, ordered):
     """Owner rectangle proof must check actual owner-domain start offsets, not view extent - tile."""
     library = _require_library()
     torch = pytest.importorskip("torch")
@@ -25,7 +26,24 @@ def test_owner_rectangle_mismatched_domain_and_view_tail(exit_name):
     import intentdsl as I
 
     @I.kernel
-    def paired_straddling_domain(
+    def paired_contractions(
+        q: I.In[I.bf16, ("B", "M_PAD", "D")],
+        k: I.In[I.bf16, ("B", "N", "D")],
+        y: I.Out[I.f32, ("B", "M", "D")],
+    ):
+        for b in I.parallel(y.dim(0)):
+            for m in I.parallel(y.dim(1)):
+                q_row = q[b, m, :]
+                # Both sums in the original I.fold program are associative.
+                # Preserve its intermediate bf16 rounding between QK and PV.
+                keys = k[b, :, :]
+                scores = I.contract(q_row, keys, axes=((0,), (1,)), acc=I.f32)
+                y[b, m, :] = I.contract(
+                    I.cast(scores, I.bf16), keys, axes=((0,), (0,)), acc=I.f32
+                )
+
+    @I.kernel
+    def paired_ordered(
         q: I.In[I.bf16, ("B", "M_PAD", "D")],
         k: I.In[I.bf16, ("B", "N", "D")],
         y: I.Out[I.f32, ("B", "M", "D")],
@@ -36,11 +54,12 @@ def test_owner_rectangle_mismatched_domain_and_view_tail(exit_name):
                 acc = I.zeros((y.dim(2),), dtype=I.f32)
                 for t in I.ordered(k.dim(1)):
                     kv = k[b, t, :]
-                    score = I.sum(I.cast(q_row, I.f32) * I.cast(kv, I.f32),axis=0)
+                    score = I.sum(I.cast(q_row, I.f32) * I.cast(kv, I.f32), axis=0)
                     p = I.cast(score, I.bf16)
                     acc = acc + I.cast(kv, I.f32) * I.cast(p, I.f32)
                 y[b, m, :] = acc
 
+    paired_straddling_domain = paired_ordered if ordered else paired_contractions
     device = torch.device("cuda", torch.cuda.current_device())
     gen = torch.Generator(device=device).manual_seed(7)
 
@@ -114,6 +133,29 @@ def test_owner_rectangle_mismatched_domain_and_view_tail(exit_name):
         k_4097.float(),
     )
     torch.testing.assert_close(y_aligned, expected_4097, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("exit_name", ["triton", "cutile"])
+def test_ordered_member_carry_keeps_token_order(exit_name):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA device")
+    if exit_name == "cutile":
+        pytest.importorskip("cuda.tile")
+
+    @I.kernel
+    def ordered_sum(x: I.In[I.f32, ("R", "N", "D")], y: I.Out[I.f32, ("R", "D")]):
+        for r in I.parallel(y.dim(0)):
+            acc = I.zeros((y.dim(1),), dtype=I.f32)
+            for t in I.ordered(x.dim(1)):
+                acc = acc + x[r, t, :]
+            y[r, :] = acc
+
+    terms = torch.tensor([2**24, 1, -(2**24)], device="cuda", dtype=torch.float32)
+    x = terms[None, :, None].expand(16, 3, 16).contiguous()
+    y = torch.full_like(x[:, 0, :], float("nan"))
+    I.jit(ordered_sum, backend=exit_name, library=_require_library())(x, y)
+    assert torch.equal(y, torch.zeros_like(y))
 
 
 def test_cutile_nsz_preserves_subnormals_under_ieee_denormal_mode():
