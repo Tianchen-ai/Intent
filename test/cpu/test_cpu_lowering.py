@@ -436,7 +436,8 @@ def test_cpu_owner_space_extent_100_vs_128_tail_proof():
     import examples
 
     def attn_opts(hq: int, out_hq: int | None = None) -> dict:
-        hk = max(1, (hq + 3) // 4)
+        # Both shapes must satisfy the author's HQ % HK == 0 precondition.
+        hk = hq // (4 if hq % 4 == 0 else 2)
         ohq = hq if out_hq is None else out_hq
         return {
             "vector_bits": 512,
@@ -601,7 +602,7 @@ def test_weft_attention_uses_runtime_dv_loop():
 def test_gemm_nt_tls_panel_streaming_and_weft_assume_bounds():
     """gemm_nt 2048x2048x2048 f16 selects 12x64 TLS panel streaming and emits positive+upper tile assumes on Weft."""
     library, Compiler = _require_compiler()
-    import examples as group7_dsa
+    import examples
 
     args = [
         {"shape": [2048, 2048], "strides": [2048, 1]},
@@ -621,7 +622,7 @@ def test_gemm_nt_tls_panel_streaming_and_weft_assume_bounds():
         "arguments": args,
     }
     with Compiler(library) as base:
-        root = I.canonical_ir(group7_dsa.gemm_nt)
+        root = I.canonical_ir(examples.gemm_nt)
         with base.derive({"exits": {"mojo": {"options": opts}}}) as cc_m:
             m_ir = cc_m.compile(root, exit="mojo", through="mojo@realized", text=True).decode()
             assert 'placement = "tls"' in m_ir
@@ -675,7 +676,6 @@ def test_weft_ordered_vectorizes_contiguous_inner_loops():
     """Weft Ordered vectorizes contiguous stride-1 reassociable reductions, independent writes, and pure scf.if."""
     library, Compiler = _require_compiler()
     import examples
-    group7 = group7_cpu = examples
 
     base_opts = {
         "arch": "x86_64",
@@ -696,7 +696,7 @@ def test_weft_ordered_vectorizes_contiguous_inner_loops():
         }
         with base.derive({"exits": {"weft": {"options": kl_opts}}}) as cc_kl:
             kl_ir = cc_kl.compile(
-                I.canonical_ir(group7_cpu.log_softmax_kl),
+                I.canonical_ir(examples.log_softmax_kl),
                 exit="weft", through="weft@realized", text=True,
             ).decode()
         assert kl_ir.count("weft_host.task_subview") >= 4
@@ -717,7 +717,7 @@ def test_weft_ordered_vectorizes_contiguous_inner_loops():
         }
         with base.derive({"exits": {"weft": {"options": ce_opts}}}) as cc_ce:
             ce_ir = cc_ce.compile(
-                I.canonical_ir(group7.cross_entropy),
+                I.canonical_ir(examples.cross_entropy),
                 exit="weft", through="weft@realized", text=True,
             ).decode()
         assert ce_ir.count("weft_host.task_subview") >= 4
@@ -755,7 +755,7 @@ def test_weft_vectorized_class_reductions_execute():
 def test_weft_ordered_tiled_contraction_extensions():
     """Weft Ordered 2D outer_contract handles scf.if causal, post-sub scale, affine bias and output FTZ, and stack-budgeted subDV strips."""
     library, Compiler = _require_compiler()
-    import examples as group7
+    import examples
 
     def check_retained_scores(ir, tokens, batch):
         # A complete private window keeps one score per key and query. The
@@ -820,14 +820,14 @@ def test_weft_ordered_tiled_contraction_extensions():
         return realized, batch, geometry
 
     with Compiler(library) as base:
-        unscaled_ir, batch, panel = compile_tiles(base, group7.attention_unscaled_max, attn_args)
+        unscaled_ir, batch, panel = compile_tiles(base, examples.attention_unscaled_max, attn_args)
         assert panel["score_slots"] == attn_args[1]["shape"][2]
         check_retained_scores(unscaled_ir, tokens=panel["score_slots"], batch=batch)
         assert 'engine = "auto"' in unscaled_ir
         assert f"!weft_kernel.value<bf16,[{batch},128],[3,4]>" in unscaled_ir
         assert f"elements = {batch * 128} : i64" in unscaled_ir  # tiled output (batch * DV)
 
-        alibi_ir, batch, panel = compile_tiles(base, group7.alibi_attention, alibi_args)
+        alibi_ir, batch, panel = compile_tiles(base, examples.alibi_attention, alibi_args)
         assert panel["score_slots"] == alibi_args[1]["shape"][2]
         check_retained_scores(alibi_ir, tokens=panel["score_slots"], batch=batch)
         # ALiBi's local exp2 enables flushing subnormal *outputs*.
@@ -835,7 +835,7 @@ def test_weft_ordered_tiled_contraction_extensions():
         assert 'lit = "-87.33654022216796875"' not in unscaled_ir
         assert 'kind = "exp2"' in alibi_ir
 
-        swa_ir, batch, panel = compile_tiles(base, group7.sliding_window_attention, swa_args)
+        swa_ir, batch, panel = compile_tiles(base, examples.sliding_window_attention, swa_args)
         assert swa_ir.count("weft_host.task_contract") >= 4
         assert f"!weft_kernel.value<f16,[{batch},128],[2,4]>" in swa_ir
         assert 0 < panel["value_width"] < 128

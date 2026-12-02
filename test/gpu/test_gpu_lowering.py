@@ -387,7 +387,6 @@ def test_full_panels_min_clamp_trans_mma_grouped_panel_and_remat(exit_name):
     import intentdsl as I
     from examples.attention.decode import grouped_partials
     import examples
-    group7_cpu = examples
 
     device = torch.device("cuda", torch.cuda.current_device())
     major, minor = torch.cuda.get_device_capability(device)
@@ -458,7 +457,7 @@ def test_full_panels_min_clamp_trans_mma_grouped_panel_and_remat(exit_name):
         gam = torch.full((8,), 0.95, device=device, dtype=torch.float32)
         outr = torch.empty_like(vr)
         finr = torch.empty((2, 8, 64, 64), device=device, dtype=torch.float32)
-        fn_ret = I.jit(group7_cpu.retention_recurrence, backend="cutile", library=library)
+        fn_ret = I.jit(examples.retention_recurrence, backend="cutile", library=library)
         call_ret = fn_ret.prepare(qr, kr, vr, gam, 0.125, outputs=(outr, finr))
         src_ret = json.loads(call_ret.artifact.emitted.decode())["source"]
         assert "ct.extract(" in src_ret and "ct.broadcast_to(ct.reshape(ct.extract(" in src_ret
@@ -477,7 +476,7 @@ def test_full_panels_min_clamp_trans_mma_grouped_panel_and_remat(exit_name):
     meang = torch.randn((B_g, G_g), generator=gen, device=device, dtype=torch.float16)
     invg = torch.randn((B_g, G_g), generator=gen, device=device, dtype=torch.float16)
     dxg = torch.empty_like(xg)
-    k_dx = examples.group_norm_backward.steps[3][1]
+    k_dx = examples.group_input_gradient
     fn_dx = I.jit(k_dx, backend=exit_name, library=library)
     call_dx = fn_dx.prepare(xg, dyg, gaing, meang, invg, 1.0 / (8 * S_g), outputs=(dxg,))
     call_dx.launch()
@@ -505,7 +504,6 @@ def test_radix_pow2_l1scatter_qknr_and_index_add(exit_name):
     import numpy as np
     import intentdsl as I
     import examples
-    group7 = group7_cpu = group7_dsa = examples
 
     device = torch.device("cuda", torch.cuda.current_device())
     major, minor = torch.cuda.get_device_capability(device)
@@ -517,7 +515,7 @@ def test_radix_pow2_l1scatter_qknr_and_index_add(exit_name):
     keys_dup[:, :20] = 768
     keys_dup[:, 20:35] = 769
     vals = torch.arange(100, device=device, dtype=torch.int32).unsqueeze(0).expand(10, 100).contiguous()
-    fn_rad = I.jit(group7_cpu.radix_pass_rows, backend=exit_name, library=library)
+    fn_rad = I.jit(examples.radix_pass_rows, backend=exit_name, library=library)
     for divisor in (1, 256, 3):
         hist = torch.zeros((10, 256), device=device, dtype=torch.int32)
         cur = torch.zeros((10, 256), device=device, dtype=torch.int32)
@@ -555,7 +553,7 @@ def test_radix_pow2_l1scatter_qknr_and_index_add(exit_name):
     sin = torch.zeros((S, 64), device=device, dtype=torch.bfloat16)
     qo = torch.empty_like(q)
     ko = torch.empty_like(k)
-    fn_qknr = I.jit(group7.qk_norm_rope, backend=exit_name, library=library)
+    fn_qknr = I.jit(examples.qk_norm_rope, backend=exit_name, library=library)
     call_qknr = fn_qknr.prepare(q, k, wq, wk, cos, sin, 1.0 / 128.0, 1e-6, outputs=(qo, ko))
     art_qknr = json.loads(call_qknr.artifact.emitted.decode())
     src_qknr = art_qknr["source"]
@@ -575,7 +573,7 @@ def test_radix_pow2_l1scatter_qknr_and_index_add(exit_name):
     idx = torch.randint(0, 64, (256,), generator=gen, device=device, dtype=torch.int32)
     src_ia = torch.randn((256, 128), generator=gen, device=device, dtype=torch.float32)
     dst_ia = torch.zeros((64, 128), device=device, dtype=torch.float32)
-    fn_ia = I.jit(group7_cpu.index_add_accumulate, backend=exit_name, library=library)
+    fn_ia = I.jit(examples.index_add_accumulate, backend=exit_name, library=library)
     call_ia = fn_ia.prepare(idx, src_ia, dst_ia)
     art_ia = json.loads(call_ia.artifact.emitted.decode())
     if exit_name == "cutile":
