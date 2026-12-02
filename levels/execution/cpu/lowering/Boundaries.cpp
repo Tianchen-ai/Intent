@@ -476,7 +476,9 @@ void bind(Unit &u) {
                 lowerSparseRows(pm, facts);
             } else if (phase!="buffers") {
               if (phase=="formed") {
-                intentdsl::kir::lowerPanelOwners(pm,"cpu",p.services.get<intentdsl::CallFacts>());
+                intentdsl::kir::lowerPanelOwners(
+                    pm, "cpu", p.services.get<intentdsl::CallFacts>(),
+                    p.name == "weft");
                 if (p.features.count("avx512f"))
                   pm.addPass(std::make_unique<ExpandWeightExp>(p.numerical));
               }

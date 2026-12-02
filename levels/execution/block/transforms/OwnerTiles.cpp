@@ -435,7 +435,14 @@ void OwnerTiles::vectorizedLoop(scf::ForOp loop, const Values &parent,
             axes.push_back(0);
           }
         }
-        if (usesIv) {
+        if (usesIv && coords.size() == 1) {
+          // The member vector is shared by all active owners. Project their
+          // masks onto the address before broadcasting the loaded values.
+          Value rv =
+              read(view, address(view, coords, {0}), reduce(valid2D, "max", 0));
+          vecEnv[ld.getResult()] =
+              broadcast(rv, shaped({rows, W}, elem(rv.getType())), 1);
+        } else if (usesIv) {
           vecEnv[ld.getResult()] =
               read(view, address(view, coords, axes), valid2D);
         } else {
