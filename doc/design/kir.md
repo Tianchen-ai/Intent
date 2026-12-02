@@ -119,10 +119,20 @@ def count_parts(x: I.In[I.f32, ("N",)], tmp: I.Out[I.i32, ("P", "B")],
         tmp[p, :] = I.reduce_by_key(keys, I.i32(1), size=tmp.dim(1),
                                     valid=keep, combine=I.add, init=I.i32(0))
 
+```
+
+```python
+import intentdsl as I
+
 @I.kernel
 def merge_parts(tmp: I.In[I.i32, ("P", "B")], out: I.Out[I.i32, ("B",)]):
     out[:] = I.sum(tmp[:, :], axis=0, acc=I.i32)
 
+```
+
+以下宿主程序使用上面两个已验证的 kernel。规格测试用实际输入形状绑定这两个调用。
+
+```intent-program
 @I.program
 def histogram(x, bins: I.Constexpr[I.index] = 256,
               span: I.Constexpr[I.index] = 8192):
@@ -207,7 +217,7 @@ order 是操作属性，拒绝表外组合；一个逻辑原子地址上存在�
 
 ## Region 的 source 与 captures
 
-在独立 owner 内，`I.ordered` 保留迭代及累加顺序。`I.fold` 是作者对该循环的结合次序许可，入口生成带 `kir.reassociate` 的 `scf.for`。当循环携带显式 SSA 累加器时，每个迭代参数只能进入自己的 sum 或 maximum_num，combine 的结果直接 yield，verifier 要求循环体只读、累加初值与返回类型匹配；当循环对 `InOut` 视图做原地散射累加（如 `out[idx, d] = out[idx, d] + contrib`）时，verifier 要求每次写入仅与同坐标单次读取经可结合操作（整型 `addi` 或携带 `reassoc` 的浮点 `addf`/`maxnumf`）配对，且循环体内不得对该目标视图做其他读写。它允许执行节点同时求一批贡献、沿归约轴并行切分并通过原子累加或私有合并写回，也允许将点积和按概率加权的收缩映射到矩阵指令。概率窄化的舍入点和因果遮蔽仍在原表达式处生效。
+`I.ordered` 将循环携带的 SSA 状态按源顺序传给下一次迭代。允许独立合并的贡献可以写成 `I.reduce`，按地址分组的更新使用 `I.scatter_reduce`。收缩可以写成 `I.matmul` 或 `I.contract`，概率窄化和因果遮蔽在作者指定的位置生效。
 
 这项许可本身不包含在线归一化。当前 attention 显式先求最大值，再计算概率、分母与分子。可驻留的实现可复用同一份分数。在两个阶段间改变归一化基准、移动概率窄化或将 exp 换成 exp2，均不由上述许可推出。
 
@@ -236,12 +246,12 @@ order 是操作属性，拒绝表外组合；一个逻辑原子地址上存在�
 
 ## program 的静态调用合同
 
-行摘要 `I.welford(samples)` 消费一维 f32 有效成员。返回的 SSA 元组依次为
+`examples/reductions/ops.py` 中的 `_moments(samples)` 用 `I.reduce` 与纯 `@I.fn` 合并 Welford 记录。它返回的 SSA 元组依次为
 `(count: i32, mean: f32, m2: f32)`，要求有效成员数可用 i32 表示。
 空域返回三个零。合并相邻的非空摘要时，令 `delta = mean_b - mean_a`，
 `n = count_a + count_b`，`d = delta * float(count_b) / float(n)`；
 输出为 `(n, mean_a + d, m2_a + m2_b + delta * float(count_a) * d)`。
-空摘要合并时保留另一项。支持按顺序解包或以 `.count/.mean/.m2` 取字段。
+空摘要合并时保留另一项。合并函数用 `.count/.mean/.m2` 读取记录字段，调用方按顺序解包 `_moments` 的返回值。
 
 捕获结果按顺序保存 `workspace/output` 声明、显式 `I.fill(view, value)`、kernel 调用及返回的输出结构。kernel 符号、调用结构和输出个数在捕获完成时确定；地址、维度以及由维度求出的工作区尺寸可延迟到 prepare 求值。例如 MoE 可在四次调用前记录三次有序 fill，多输出可返回原有视图的 tuple。fill 要求目标可写、值符合目标元素类型，覆盖指定视图的逻辑域，是作者调用序列中的可见写入。
 
@@ -275,7 +285,7 @@ mark 只写 expert_blocks 的前 total/128 项。调用方可以重用同一个�
 
 `kir.owner_space` 的操作数与 `axes` 逐项确定成员域。区域的块参数是成员坐标。输出地址必须保留每个独立坐标，同一 InOut 的读写使用相同投影。前端将固定顺序的循环携带值写成 `scf.for` 的迭代参数和 yield。依赖谓词保护的读取放在 `scf.if` 的相应分支内。一次整轴读取产生 rank-one SSA 值，广播、求和和循环状态都保留成员轴的尺寸来源。标量比较（`index`/`i32`/`i64` 上的有符号比较 `arith.cmpi` 与 `f32` 上的有序浮点比较 `arith.cmpf`）和标量显式类型转换（`index` 与整数间的 `arith.index_cast`、整数与 `f32` 间的 `arith.sitofp`/`arith.fptosi`）直接捕获为标准 MLIR `arith` 标量操作，供位置相对距离计算和有序归约/选择网络使用。
 
-`I.window_contract` 在每个 batch、chunk 和 head 上计算独立的矩阵。输入布局为 `[B,L,H,P]` 与 `[B,L,G,N]`，系数视图为 `[B,H,C,S]`。调用时检查 `L=C*S` 和 `H=G*head_group`。右操作数的纯标量区域接收当前 basis、对应系数、当前 prefix 和 chunk 末项，区域必须返回 BF16。两个 BF16 面板在 S 轴做 FP32 累加，发布 `[B,C,H,P,N]`。没有跨 chunk 的状态依赖。
+`mamba_chunk_state` 用 `I.parallel` 为每个 batch、chunk 和 head 划分独立矩阵，在每个迭代中调用 `I.matmul`。输入布局为 `[B,L,H,P]` 与 `[B,L,G,N]`，系数视图为 `[B,H,C,S]`。调用时检查 `L=C*S` 和 `H=G*head_group`。右操作数由 basis、对应系数、当前 prefix 和 chunk 末项逐元素计算，然后显式转换到 BF16。两个 BF16 面板在 S 轴做 FP32 累加，发布 `[B,C,H,P,N]`。没有跨 chunk 的状态依赖。
 | embedding、csr_spmv、jagged_mean、nonzero、moe_alignment、histogram | 间接地址、分段/空段、索引生成、计数/前缀/散射、确定冲突语义及 workspace |
 | gemm、batched_gemm、ragged_gemm、int8_gemm、q4_projection、fp8_gemm | 批维、变化的分组 extent、不同累加 dtype、压缩 record 与分组 scales |
 | attention、paged_decode、cholesky | 因果及分页掩码、softmax 状态与部分结果合并、三角域内有序原地状态 |

@@ -3,17 +3,53 @@
 from dataclasses import dataclass
 from enum import Enum
 
-
 from .completion import Completion
 from .signature import valid_denormal_mode
 from .source import Source, diagnose
 
-try:
-    from importlib.metadata import version as _pkg_version
 
-    __version__ = _pkg_version("intentdsl")
-except Exception:
-    __version__ = "2.1.0"
+def _package_version():
+    from importlib.metadata import PackageNotFoundError, distribution
+    from pathlib import Path
+
+    package = Path(__file__).resolve().parent
+    try:
+        dist = distribution("intentdsl")
+    except PackageNotFoundError:
+        pass
+    else:
+        if Path(dist.locate_file("intentdsl")).resolve() == package:
+            return dist.version
+    project = package.parent.parent.parent / "pyproject.toml"
+    if project.is_file() and package.parent.name == "python":
+        try:
+            import tomllib
+        except ImportError:  # Python 3.10 source checkouts
+            try:
+                import tomli as tomllib
+            except ImportError:
+                # The checkout also works on Python 3.10 without build extras.
+                # The version provider takes a single quoted PEP 440 literal.
+                import re
+
+                section = False
+                for line in project.read_text(encoding="utf-8").splitlines():
+                    line = line.partition("#")[0].strip()
+                    if line.startswith("["):
+                        section = line == "[tool.scikit-build.metadata.version]"
+                    elif section:
+                        found = re.fullmatch(r"""version\s*=\s*(["'])([^"']+)\1""", line)
+                        if found:
+                            return found[2]
+                return "2.1.0"
+        with project.open("rb") as stream:
+            config = tomllib.load(stream)
+        metadata = config.get("tool", {}).get("scikit-build", {}).get("metadata", {})
+        return metadata.get("version", {}).get("version", "2.1.0")
+    return "2.1.0"
+
+
+__version__ = _package_version()
 
 try:
     from ._build_id import BUILD_ID
