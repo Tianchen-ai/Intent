@@ -15,6 +15,23 @@ import intentdsl as I
 
 
 @I.kernel
+def round_even_bits(x: I.In[I.f32, ("N",)], out: I.Out[I.i32, ("N",)]):
+    out[:] = I.bitcast(I.rint(x[:]), I.i32)
+
+
+def test_weft_binary32_round_even_bits():
+    import torch
+    from test_structured_ops_e2e import native
+
+    x = torch.tensor([-float("inf"), -2.5, -1.5, -0.5, -0.0, 0.0, 0.5,
+                      1.5, 2.5, 8388607.5, 8388608, float("inf"), float("nan")])
+    out = torch.empty_like(x, dtype=torch.int32)
+    package = native(round_even_bits, "weft", [x, out])
+    assert "f64" not in package["task"]
+    assert torch.equal(out, x.round().view(torch.int32))
+
+
+@I.kernel
 def float_compare(a: I.In[I.f32, ("N",)], b: I.In[I.f32, ("N",)], out: I.Out[I.i32, ("N",)],
                   code: I.Constexpr[I.index], unordered: I.Constexpr[I.bool]):
     x = a[:]
