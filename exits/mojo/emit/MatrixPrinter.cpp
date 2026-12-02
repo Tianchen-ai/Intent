@@ -1167,6 +1167,16 @@ TerminalPrinter mojoMatrixPrinter() {
                return llvm::Error::success();
              });
 
+  enterLocal("mojo_row.check_status",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               auto st = view.operand(0).str();
+               c.line("if " + st + " != Int32(0):");
+               c.indent++;
+               c.line("return " + st);
+               c.indent--;
+               return llvm::Error::success();
+             });
+
   // ---------------- Host ("entry.c") Local Ops ----------------
   rules["mojo_row.host_fn"] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {

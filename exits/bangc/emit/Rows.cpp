@@ -1381,6 +1381,18 @@ TerminalPrinter rowPrinter() {
   };
 
   intentdsl::kir::registerElementwisePrinter(p, intentdsl::kir::MathTarget::BangC);
+  p.operations["math.roundeven"] = PrintRule::format(
+      "float $r0; {{ union {{ float f; unsigned u; }} _rx; _rx.f = ($0); "
+      "unsigned _ru = _rx.u, _rs = _ru & 0x80000000U, _ra = _ru & 0x7fffffffU; "
+      "if (_ra >= 0x4b000000U) {{ _rx.u = (_ra > 0x7f800000U) ? (_ru | "
+      "0x00400000U) : _ru; }} "
+      "else if (_ra <= 0x3f000000U) {{ _rx.u = _rs; }} "
+      "else if (_ra < 0x3f800000U) {{ _rx.u = _rs | 0x3f800000U; }} "
+      "else {{ int _rf = 150 - (int)(_ra >> 23); unsigned _rh = 1U << (_rf - "
+      "1), _rm = (1U << _rf) - 1U, _rem = _ra & _rm; "
+      "_rx.u = _rs | ((_ra & ~_rm) + (((_rem > _rh) || (_rem == _rh && ((_ra "
+      ">> _rf) & 1U) != 0U)) ? (1U << _rf) : 0U)); }} "
+      "$r0 = _rx.f; }}");
 
   p.forbidCodeStringAttrs = true;
   p.allowEnumStringAttr("bangc_src.wram_conv", "mode", {"f16", "bf16", "i8"});

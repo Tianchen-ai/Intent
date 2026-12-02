@@ -156,9 +156,28 @@ struct WeftTaskForLoopModel
   }
 };
 
-struct WeftTaskForRangeModel
+template <typename ConcreteOp>
+struct WeftSteppedBoundsModel
+    : public compilerinfra::IndexedRegionOpInterface::ExternalModel<
+          WeftSteppedBoundsModel<ConcreteOp>, ConcreteOp> {
+  LogicalResult getRegionArgBounds(Operation *op, BlockArgument arg,
+                                   compilerinfra::RegionIndexBounds &out) const {
+    if (op->getNumRegions() == 0 || !op->getRegion(0).hasOneBlock() ||
+        arg.getOwner() != &op->getRegion(0).front() ||
+        arg.getArgNumber() != 0 || op->getNumOperands() < 3)
+      return failure();
+    out = compilerinfra::RegionIndexBounds{};
+    out.dynamicLower = op->getOperand(0);
+    out.dynamicUpperExclusive = op->getOperand(1);
+    out.dynamicStep = op->getOperand(2);
+    return success();
+  }
+};
+
+template <typename ConcreteOp>
+struct WeftSteppedRangeModel
     : public InferIntRangeInterface::ExternalModel<
-          WeftTaskForRangeModel, intentdsl::wefthost::TaskForOp> {
+          WeftSteppedRangeModel<ConcreteOp>, ConcreteOp> {
   void inferResultRanges(Operation *op, ArrayRef<ConstantIntRanges> argRanges,
                          SetIntRangeFn setResultRanges) const {
     intrange::detail::defaultInferResultRangesFromOptional(
@@ -265,7 +284,8 @@ void intentdsl::wefthost::WeftHostDialect::initialize() {
   TaskScanOp::attachInterface<WeftRegionBranchModel<TaskScanOp>>(*ctx);
   TaskForOp::attachInterface<WeftRegionBranchModel<TaskForOp>>(*ctx);
   TaskForOp::attachInterface<WeftTaskForLoopModel>(*ctx);
-  TaskForOp::attachInterface<WeftTaskForRangeModel>(*ctx);
+  TaskForOp::attachInterface<WeftSteppedBoundsModel<TaskForOp>>(*ctx);
+  TaskForOp::attachInterface<WeftSteppedRangeModel<TaskForOp>>(*ctx);
   TaskIfOp::attachInterface<WeftRegionBranchModel<TaskIfOp>>(*ctx);
   TaskSubviewOp::attachInterface<WeftTaskSubviewTiledAccessModel>(*ctx);
   AddressOp::attachInterface<WeftAddressLinearModel>(*ctx);
@@ -276,7 +296,11 @@ void intentdsl::wefthost::WeftHostDialect::initialize() {
   HostOmpParallelOp::attachInterface<WeftRegionBranchModel<HostOmpParallelOp>>(
       *ctx);
   HostOmpForOp::attachInterface<WeftRegionBranchModel<HostOmpForOp>>(*ctx);
+  HostOmpForOp::attachInterface<WeftSteppedBoundsModel<HostOmpForOp>>(*ctx);
+  HostOmpForOp::attachInterface<WeftSteppedRangeModel<HostOmpForOp>>(*ctx);
   HostForOp::attachInterface<WeftRegionBranchModel<HostForOp>>(*ctx);
+  HostForOp::attachInterface<WeftSteppedBoundsModel<HostForOp>>(*ctx);
+  HostForOp::attachInterface<WeftSteppedRangeModel<HostForOp>>(*ctx);
   HostWhileOp::attachInterface<WeftRegionBranchModel<HostWhileOp>>(*ctx);
   HostDefI64Op::attachInterface<HostDefI64RangeModel>(*ctx);
 }

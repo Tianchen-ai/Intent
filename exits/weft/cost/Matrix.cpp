@@ -68,30 +68,77 @@ void nativePanelCost(compilerinfra::Unit &u) {
                                : rawElemBytes;
           bool inF32 = (inBytes == 4.0 && !lhsElem.isInteger(32));
 
+          double effRows =
+              std::min<double>(std::max<int64_t>(1, g->m), t[0]);
           double maxLiveRows =
               std::max(1.0, std::floor(16.0 / std::max(1.0, columns)));
           double simultaneousRows =
-              inF32 ? std::min<double>(t[0], maxLiveRows)
+              inF32 ? std::min<double>(effRows, maxLiveRows)
                     : (machine->boundWidening
-                           ? (rawElemBytes == 1.0 ? std::min<double>(t[0], 2.0)
-                                                  : 1.0)
-                           : std::min<double>(t[0], maxLiveRows));
+                           ? (rawElemBytes == 1.0
+                                  ? std::min<double>(effRows, 2.0)
+                                  : 1.0)
+                           : std::min<double>(effRows, maxLiveRows));
           double reloads =
-              (std::ceil(double(t[0]) / simultaneousRows) - 1.0) * t[1] * g->k *
+              (std::ceil(effRows / simultaneousRows) - 1.0) * t[1] * g->k *
               inBytes;
 
           double arrayCopyBytes =
               machine->boundWidening
-                  ? (dynamicColTail ? 2.0 * double(t[0]) * t[1] * 4.0 * g->k
-                                    : 0.0)
-                  : ((double(t[0]) + double(t[1])) * g->k * (inBytes + 1.0) +
-                     double(t[0]) * t[1] * 5.0);
+                  ? (dynamicColTail ? 2.0 * effRows * t[1] * 4.0 * g->k : 0.0)
+                  : ((effRows + double(t[1])) * g->k * (inBytes + 1.0) +
+                     effRows * t[1] * 5.0);
 
           double inLoopWiden =
-              !inF32 ? double(g->k) * (columns + t[0]) *
+              !inF32 ? double(g->k) * (columns + effRows) *
                            (machine->boundWidening ? 1.5 : 1.0)
                      : 0.0;
-          double l1Loads = double(g->k) * (t[0] + columns);
+          double l1Loads = double(g->k) * (effRows + columns);
+
+          double packGatherPerWaveNs = 0.0;
+          if (packCode != 0 && dot.getName().stripDialect() == "contract") {
+            auto *facts = ctx.target.services.get<intentdsl::CallFacts>();
+            auto rhsArg = mlir::dyn_cast<mlir::BlockArgument>(dot.getOperand(1));
+            if (facts && rhsArg &&
+                rhsArg.getArgNumber() < facts->arguments.size()) {
+              int rhsK = dot.getAttrOfType<mlir::IntegerAttr>("rhs_k").getInt();
+              int rhsBatch =
+                  dot.getAttrOfType<mlir::IntegerAttr>("rhs_batch").getInt();
+              int lhsBatch =
+                  dot.getAttrOfType<mlir::IntegerAttr>("lhs_batch").getInt();
+              int column = 0;
+              while (column == rhsK || column == rhsBatch)
+                ++column;
+              auto *argObj = facts->arguments[rhsArg.getArgNumber()].getAsObject();
+              auto *strides = argObj ? argObj->getArray("strides") : nullptr;
+              if (strides && size_t(column) < strides->size() &&
+                  (*strides)[column].getAsInteger()) {
+                double colStride =
+                    std::abs(double(*(*strides)[column].getAsInteger()));
+                double extraOnce = std::max(
+                    0.0, std::min(64.0, colStride * rawElemBytes) - rawElemBytes);
+                double rhsBanks = rhsBatch < 0 ? 1.0 : double(g->batches);
+                double lhsBanks = lhsBatch < 0 ? 1.0 : double(g->batches);
+                double jobs = std::ceil(double(g->m) / t[0]) *
+                              std::ceil(double(g->n) / t[1]) * g->batches;
+                double waves =
+                    std::max(1.0, std::ceil(jobs / std::max<int64_t>(1, workers)));
+                auto read1Bw = intentdsl::quantity(ctx, "read_1", "B/ns");
+                auto write1Bw = intentdsl::quantity(ctx, "write_1", "B/ns");
+                if ((packCode == 1 || packCode == 2) && read1Bw && *read1Bw > 0.0) {
+                  double gatherBytes = rhsBanks * double(g->n) * g->k * extraOnce;
+                  packGatherPerWaveNs += (gatherBytes / *read1Bw) / waves;
+                } else if (packCode == 3 && lhsElem.isF32() && write1Bw &&
+                           *write1Bw > 0.0) {
+                  double redundantAllocBytes =
+                      (lhsBanks * double(g->m) + rhsBanks * double(g->n)) *
+                      g->k * 4.0;
+                  packGatherPerWaveNs +=
+                      (redundantAllocBytes / *write1Bw) / waves;
+                }
+              }
+            }
+          }
 
           e.terms["vector_register_budget"] = {double(vecRegs), "count"};
           e.terms["native_simultaneous_rows"] = {simultaneousRows, "count"};
@@ -103,15 +150,17 @@ void nativePanelCost(compilerinfra::Unit &u) {
                rate = intentdsl::quantity(ctx, "vector", "FLOP/ns");
           if (bw && writeBw && rate) {
             double widths = workers * t[3];
-            e.timeNs = reloads / *bw +
+            e.timeNs = packGatherPerWaveNs + reloads / *bw +
                        ((spill + arrayCopyBytes) / 2.0) * workers *
                            (1.0 / *bw + 1.0 / *writeBw) +
                        ((l1Loads * 0.6 + inLoopWiden) * widths) / *rate;
           } else if (bw) {
-            e.timeNs = (reloads + spill + arrayCopyBytes) / *bw;
+            e.timeNs =
+                packGatherPerWaveNs + (reloads + spill + arrayCopyBytes) / *bw;
           } else {
             double effRate = std::max(1.0, double(machine->vectorBits) / 16.0);
-            e.timeNs = (reloads + spill + arrayCopyBytes) / 16.0 +
+            e.timeNs = packGatherPerWaveNs +
+                       (reloads + spill + arrayCopyBytes) / 16.0 +
                        ((l1Loads * 0.6 + inLoopWiden) * t[3]) / effRate;
           }
           return e;
