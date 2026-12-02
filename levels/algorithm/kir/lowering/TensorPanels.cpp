@@ -725,16 +725,17 @@ FailureOr<bool> formPanelProgram(func::FuncOp fn, StringRef dialect,
   fn->removeAttr("kir.structured");
   return true;
 }
-bool selectRowReductions(func::FuncOp, StringRef);
+bool selectRowReductions(func::FuncOp, StringRef, int64_t = 0);
 namespace {
 struct BuildPanels : PassWrapper<BuildPanels, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BuildPanels)
   std::string dialect;
   int64_t width;
+  int64_t residentWidth;
   MatrixFeatures matrix;
   const CallFacts *facts;
-  BuildPanels(StringRef d, int64_t width, MatrixFeatures m, const CallFacts *f)
-      : dialect(d), width(width), matrix(m), facts(f) {}
+  BuildPanels(StringRef d, int64_t width, MatrixFeatures m, const CallFacts *f, int64_t residentWidth)
+      : dialect(d), width(width), residentWidth(residentWidth), matrix(m), facts(f) {}
   void runOnOperation() final {
     getContext().getOrLoadDialect(dialect);
     for (auto fn:getOperation().getOps<func::FuncOp>()) {
@@ -743,7 +744,7 @@ struct BuildPanels : PassWrapper<BuildPanels, OperationPass<ModuleOp>> {
       if (failed(specializeShapes(fn, facts)))
         return signalPassFailure();
       if (!selectMatrix(fn, dialect, matrix, facts) &&
-          !selectRowReductions(fn, dialect) &&
+          !selectRowReductions(fn, dialect, residentWidth) &&
           failed(formPanelProgram(fn, dialect, width)))
         return signalPassFailure();
     }
@@ -751,7 +752,7 @@ struct BuildPanels : PassWrapper<BuildPanels, OperationPass<ModuleOp>> {
 };
 }
 void buildPanels(OpPassManager &pm, StringRef dialect, int64_t width,
-                 MatrixFeatures matrix, const CallFacts *facts) {
-  pm.addPass(std::make_unique<BuildPanels>(dialect, width, matrix, facts));
+                 MatrixFeatures matrix, const CallFacts *facts, int64_t residentWidth) {
+  pm.addPass(std::make_unique<BuildPanels>(dialect, width, matrix, facts, residentWidth));
 }
 } // namespace intentdsl::kir

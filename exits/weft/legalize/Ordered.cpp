@@ -2768,7 +2768,12 @@ struct OrderedLowerer {
             ArrayAttr subIterTys = b.getArrayAttr({b.getStringAttr(subOutTy)});
             TaskTerm c0Idx = idx(0), cDvIdx = idx(plan.DV),
                      cSubDvIdx = idx(subDV);
-            bool directCommitHere = staticallyFitsWindow;
+            bool yReady =
+                llvm::all_of(plan.yWriteOp->getOperands().drop_front(2),
+                             [&](Value c) { return lanes[0].count(c); }) &&
+                (!plan.yMulOp || plan.hasDirectRecip || plan.invMassZeroGuard ||
+                 !plan.invCondVal || lanes[0].count(plan.invCondVal));
+            bool directCommitHere = staticallyFitsWindow && yReady;
             TaskTerm invVec =
                 (directCommitHere && plan.yMulOp) ? computeInvVec(msFinal)
                                                   : TaskTerm{};

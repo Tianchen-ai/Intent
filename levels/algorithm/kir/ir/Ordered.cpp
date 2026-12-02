@@ -207,8 +207,43 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
       if (bounds[i].getAsInteger()==1)
         continue;
       auto pos = llvm::find(coordinates, iv);
-      if (pos == coordinates.end())
-        return false;
+      if (pos == coordinates.end()) {
+        // A row r = owner + K*t retains the owner's residue modulo K.
+        // With power-of-two K this also holds in machine index arithmetic.
+        auto k = bounds[i].getAsInteger();
+        if (dialect != "cpu" || body.getNumArguments() != 1 || !k || *k <= 1 ||
+            !llvm::isPowerOf2_64(*k))
+          return false;
+        auto multiple = [&](Value v) {
+          auto literal = [&](Value a) {
+            auto c = a.getDefiningOp<arith::ConstantIndexOp>();
+            return c && c.value() % *k == 0;
+          };
+          auto m = v.getDefiningOp<arith::MulIOp>();
+          return literal(v) ||
+                 (m && (literal(m.getLhs()) || literal(m.getRhs())));
+        };
+        auto residue = [&](auto &self, Value v, unsigned depth) -> bool {
+          if (v == iv)
+            return true;
+          if (!v || !depth)
+            return false;
+          if (auto a = v.getDefiningOp<arith::AddIOp>())
+            return (multiple(a.getLhs()) &&
+                    self(self, a.getRhs(), depth - 1)) ||
+                   (multiple(a.getRhs()) && self(self, a.getLhs(), depth - 1));
+          if (auto s = v.getDefiningOp<arith::SelectOp>())
+            return self(self, s.getTrueValue(), depth - 1) &&
+                   self(self, s.getFalseValue(), depth - 1);
+          return false;
+        };
+        auto idx = llvm::find_if(
+            coordinates, [&](Value v) { return residue(residue, v, 4); });
+        if (idx == coordinates.end())
+          return false;
+        projection.push_back(idx - coordinates.begin());
+        continue;
+      }
       auto axis = pos - coordinates.begin();
       if ((*entry(view)->getArray("dims"))[axis] != bounds[i])
         return false;

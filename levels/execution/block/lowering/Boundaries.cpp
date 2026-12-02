@@ -228,14 +228,23 @@ void bind(Unit &unit) {
               auto matrix=profile.services.get<intentdsl::block::MatrixTarget>();
               auto features = matrix ? matrix->structured : intentdsl::kir::MatrixFeatures{};
               features.segmentedSlices = matrix && (profile.name == "triton" || profile.name == "cutile");
-              intentdsl::kir::buildPanels(pm,"block",width,features,profile.services.get<intentdsl::CallFacts>());
+              int64_t residentWidth = 0;
+              if (caps) for (const auto &r : caps->rows)
+                if (r.rows == 1) residentWidth = std::max<int64_t>(residentWidth, r.width);
+              intentdsl::kir::buildPanels(pm,"block",width,features,profile.services.get<intentdsl::CallFacts>(),residentWidth);
             }
             if (phase=="formed") {
               auto *machine =
                   profile.services.get<intentdsl::block::OwnerMachine>();
+              int64_t resident = machine ? machine->residentElements : 0;
+              if (!resident)
+                if (auto *caps = profile.services.get<intentdsl::RowCapacity>())
+                  for (const auto &r : caps->rows)
+                    if (r.rows == 1)
+                      resident = std::max<int64_t>(resident, r.width);
               intentdsl::kir::lowerPanelOwners(
                   pm, "block", profile.services.get<intentdsl::CallFacts>(),
-                  false, machine ? machine->residentElements : 0);
+                  false, resident);
               pm.addPass(std::make_unique<Form>());
             }
             return llvm::Error::success();

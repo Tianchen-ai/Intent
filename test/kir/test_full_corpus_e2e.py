@@ -844,6 +844,10 @@ def execute(label, backend, compiler):
     device = "cuda" if backend in ("triton", "cutile") else "cpu"
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
+    if backend == "mojo" and not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    if backend in ("weft", "triton", "cutile"):
+        pytest.importorskip({"weft": "weft_core", "triton": "triton", "cutile": "cuda.tile"}[backend])
     args = tuple(
         x.to(device).clone() if isinstance(x, torch.Tensor) else x for x in spec.args
     )

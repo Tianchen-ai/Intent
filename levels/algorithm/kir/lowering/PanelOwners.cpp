@@ -23,6 +23,109 @@ void widenMemberLoops(func::FuncOp, StringRef, const CallFacts *, int64_t);
 namespace {
 using Coords = SmallVector<Value>;
 
+// Each owner visits rows congruent to its id modulo the owner count.
+// Include reads from writable bindings in the proof of independence.
+bool disjointCyclicRows(Operation *loop, func::FuncOp fn,
+                        const CallFacts *facts) {
+  auto named = [](Operation *op, StringRef n) {
+    return op && op->getName().getStringRef() == n;
+  };
+  auto literal = [&](Value v) -> std::optional<int64_t> {
+    auto *c = v.getDefiningOp();
+    if (named(c, "kir.constant"))
+      return c->getAttrOfType<IntegerAttr>("value").getInt();
+    return {};
+  };
+  if (!facts || loop->getNumOperands() != 1)
+    return false;
+  auto *outer = loop->getOperand(0).getDefiningOp();
+  if (!named(outer, "kir.domain") || literal(outer->getOperand(0)) != 0 ||
+      literal(outer->getOperand(2)) != 1)
+    return false;
+  auto count = literal(outer->getOperand(1));
+  if (!count || *count <= 1 || !llvm::isPowerOf2_64(*count))
+    return false;
+  Value owner = loop->getRegion(0).front().getArgument(0);
+  auto row = [&](Value v, int64_t extent) {
+    auto *s = v.getDefiningOp();
+    if (named(s, "kir.map") &&
+        s->getAttrOfType<StringAttr>("opcode") == "select") {
+      auto *cmp = s->getOperand(0).getDefiningOp();
+      v = s->getOperand(2);
+      if (!named(cmp, "kir.map") ||
+          cmp->getAttrOfType<StringAttr>("opcode") != "lt" ||
+          cmp->getOperand(0) != v || literal(cmp->getOperand(1)) != 0)
+        return false;
+    }
+    if (v == owner)
+      return *count <= extent;
+    auto *coord = v.getDefiningOp();
+    if (!named(coord, "kir.coordinate"))
+      return false;
+    auto *range = coord->getOperand(0).getDefiningOp();
+    auto i = dyn_cast<BlockArgument>(coord->getOperand(1));
+    auto steps =
+        i ? dyn_cast<scf::ForOp>(i.getOwner()->getParentOp()) : scf::ForOp{};
+    if (!steps || i != steps.getInductionVar() ||
+        literal(steps.getLowerBound()) != 0 || literal(steps.getStep()) != 1 ||
+        !named(range, "kir.domain") || range->getOperand(0) != owner ||
+        literal(range->getOperand(2)) != count ||
+        literal(range->getOperand(1)) != extent || extent % *count)
+      return false;
+    auto *size = steps.getUpperBound().getDefiningOp();
+    return named(size, "kir.domain_size") &&
+           size->getOperand(0) == coord->getOperand(0);
+  };
+  DenseSet<Value> writes;
+  SmallVector<Operation *> accesses;
+  if (loop->walk([&](Operation *op) {
+            if (named(op, "kir.view_load") || named(op, "kir.view_store")) {
+              accesses.push_back(op);
+              if (named(op, "kir.view_store"))
+                writes.insert(op->getOperand(0));
+            } else if (op != loop && !isa<scf::ForOp, scf::IfOp>(op) &&
+                       !isMemoryEffectFree(op))
+              return WalkResult::interrupt();
+            return WalkResult::advance();
+          })
+          .wasInterrupted())
+    return false;
+  for (auto *access : accesses) {
+    Value view = access->getOperand(0);
+    if (!writes.contains(view))
+      continue;
+    auto arg = dyn_cast<BlockArgument>(view);
+    if (!arg || arg.getOwner() != &fn.front() ||
+        arg.getArgNumber() >= facts->arguments.size())
+      return false;
+    auto *desc = facts->arguments[arg.getArgNumber()].getAsObject();
+    auto group = desc ? desc->getInteger("alias_group") : std::nullopt;
+    if (!group || *group < 0)
+      return false;
+    for (auto other : fn.getArguments()) {
+      if (other == view || !isa<MemRefType>(other.getType()))
+        continue;
+      if (other.getArgNumber() >= facts->arguments.size())
+        return false;
+      auto *d = facts->arguments[other.getArgNumber()].getAsObject();
+      auto g = d ? d->getInteger("alias_group") : std::nullopt;
+      if (!g || *g < 0 || g == group)
+        return false;
+    }
+    auto sh = desc->getArray("shape"), st = desc->getArray("strides");
+    auto layout = access->getAttrOfType<StringAttr>("layout");
+    if (!sh || !st || sh->size() != 2 || st->size() != 2 || !layout ||
+        !llvm::is_contained(ArrayRef<StringRef>{"id", "ia", "ii"},
+                            layout.getValue()) ||
+        (*st)[1].getAsInteger() != 1 || !(*sh)[1].getAsInteger() ||
+        (*st)[0].getAsInteger().value_or(-1) < *(*sh)[1].getAsInteger() ||
+        !row(access->getOperand(named(access, "kir.view_store") ? 2 : 1),
+             (*sh)[0].getAsInteger().value_or(-1)))
+      return false;
+  }
+  return !writes.empty();
+}
+
 // Interchange a pointwise carried vector with a full trailing-axis store.
 // The sole carried use is pointwise and no intervening effect may observe
 // either evaluation. The Out binding is disjoint from every input read.
@@ -1326,6 +1429,15 @@ struct Element {
         region.front().getAttrOfType<StringAttr>("opcode") != "add" ||
         !llvm::equal(region.front().getOperands(), region.getArguments()) ||
         region.back().getOperand(0) != region.front().getResult(0))
+      return false;
+    auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+    if (!abi) {
+      llvm::consumeError(abi.takeError());
+      return false;
+    }
+    auto destArg = dyn_cast<BlockArgument>(dest);
+    if (!destArg || destArg.getOwner() != &fn.front() ||
+        (*abi->getAsArray())[destArg.getArgNumber()].getAsObject()->getString("direction") != "InOut")
       return false;
     auto alias = [&](Value view) -> std::optional<int64_t> {
       auto arg = dyn_cast<BlockArgument>(view);
@@ -2974,7 +3086,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
                     })
                     .wasInterrupted())
       loop = nullptr;
-    if (loop && !projected(loop))
+    if (loop && !projected(loop) &&
+        !(dialect == "cpu" && disjointCyclicRows(loop, fn, facts ? &*facts : nullptr)))
       loop = nullptr;
     SmallVector<Operation *> parallelNest;
     if (loop) {

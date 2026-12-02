@@ -104,9 +104,6 @@ def test_row_collective(kernel, ops, backend):
     if stage == "block" and kernel in (norms.rms_norm_weight_grad, norms.merge_affine_gradients):
         assert '"block.owner_space"' in ir
         return
-    if stage == "block" and ("scan_sum" in ops or "column_sum" in ops) and '"block.parallel"' not in ir:
-        assert '"block.owner_space"' in ir
-        pytest.xfail("block panel formation has not supplied the target's resident row capacity")
     for op in ops:
         assert f'"{stage}.{op}"' in ir
 
@@ -226,3 +223,24 @@ def test_row_results(backend):
     x = torch.tensor([[0., 2e38] * 4], device=device)
     y = I.jit(norms.layer_norm_welford, backend=backend)(x, torch.ones_like(x[0]), torch.zeros_like(x[0]), 1e-5)
     torch.testing.assert_close(y, torch.zeros_like(x), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rows, alias, parallel", [(8, False, True), (7, False, False), (8, True, False)])
+def test_cyclic_bucket_ownership(rows, alias, parallel):
+    dims = dict(R=rows, N=17, Buckets=2)
+    kernel = norms.layer_gradient_rows
+    options = target_options("mojo")
+    args = []
+    for i, arg in enumerate(formals(kernel)):
+        shape = [dims[s] for s in arg["dims"]]
+        group = 0 if alias and arg["name"] == "dx" else i
+        args.append(dict(shape=shape, strides=[math.prod(shape[j + 1:]) for j in range(len(shape))],
+                         alias_group=group) if shape else None)
+    options["arguments"] = args
+    with compiler().derive({"exits": {"mojo": {"options": options}}}) as cc:
+        ir = cc.compile(I.canonical_ir(kernel, dimensions=dims), exit="mojo",
+                        through="cpu@formed", text=True).decode()
+    # A single writer guards a serial bucket loop. Independent buckets are
+    # assigned directly to the CPU owner space.
+    assert '"cpu.owner_space"' in ir
+    assert ("scf.if" not in ir) == parallel
