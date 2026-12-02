@@ -288,11 +288,185 @@ struct Rows {
     return true;
   }
 };
+// Map an absolute, unit-stride index domain and the expression gathered over
+// it into the CPU segment region. The body is a scalar DAG over (member,
+// feature); an ordered loop with carried state is never a reduction candidate.
+bool segmentRow(func::FuncOp fn, Operation *loop, const CallFacts *facts) {
+  auto *owners = unitDomain(loop->getOperand(0));
+  if (!owners || fn->hasAttr("kir.strict_numerics"))
+    return false;
+  auto &source = loop->getRegion(0).front();
+  Operation *store = nullptr;
+  for (Operation &op : source.without_terminator()) {
+    if (named(&op, "kir.view_store") && !store)
+      store = &op;
+    else if (!isMemoryEffectFree(&op) && !named(&op, "kir.view_load") &&
+             !named(&op, "kir.gather"))
+      return false;
+  }
+  if (!store || store->getAttrOfType<StringAttr>("layout") != "i")
+    return false;
+  auto dest = dyn_cast<BlockArgument>(store->getOperand(0));
+  if (!dest || dest.getOwner() != &fn.front() ||
+      !matchesExtent(owners->getOperand(1), dest, 0, facts))
+    return false;
+  Rows rows{OpBuilder(loop), "cpu", dest, source.getArgument(0), facts};
+  if (!rows.owner(store->getOperand(2)))
+    return false;
+  auto *sum = store->getOperand(1).getDefiningOp();
+  if (!named(sum, "kir.reduce") || sum->getAttrOfType<IntegerAttr>("axis").getInt() != 0 ||
+      !sum->getResult(0).getType().isF32())
+    return false;
+  auto *init = sum->getOperand(1).getDefiningOp();
+  auto zero = named(init, "kir.constant") ? init->getAttrOfType<FloatAttr>("value") : FloatAttr{};
+  auto &merge = sum->getRegion(0).front();
+  auto *combine = merge.back().getOperand(0).getDefiningOp();
+  if (!zero || !zero.getValue().isPosZero() || merge.getOperations().size() != 2 ||
+      !mapCode(combine, "add") || !llvm::equal(combine->getOperands(), merge.getArguments()) ||
+      combine->hasAttr("denormal-fp-math") ||
+      (combine->hasAttr("fastmath") && !hasFastMath(combine, arith::FastMathFlags::reassoc)))
+    return false;
+
+  auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+  if (!abi) {
+    llvm::consumeError(abi.takeError());
+    return false;
+  }
+  auto input = [&](Value view) {
+    auto arg = dyn_cast<BlockArgument>(view);
+    return arg && arg.getOwner() == &fn.front() &&
+           (*abi->getAsArray())[arg.getArgNumber()].getAsObject()->getString("direction") == "In";
+  };
+  if ((*abi->getAsArray())[dest.getArgNumber()].getAsObject()->getString("direction") != "Out")
+    return false;
+  Value indices;
+  SmallVector<Operation *> dag;
+  DenseSet<Operation *> visited;
+  std::function<bool(Value)> visit = [&](Value value) {
+    auto *op = value.getDefiningOp();
+    if (!op)
+      return false;
+    if (named(op, "kir.indices")) {
+      if (!indices)
+        indices = value;
+      return value == indices;
+    }
+    if (!visited.insert(op).second)
+      return true;
+    if (named(op, "kir.gather")) {
+      auto view = op->getOperand(0);
+      if (!input(view) || cast<MemRefType>(view.getType()).getRank() != 1 ||
+          !literal(op->getOperand(2), 1) || !visit(op->getOperand(1)))
+        return false;
+    } else if (!(mapCode(op, "add") || mapCode(op, "mul")) ||
+               !getElementTypeOrSelf(value).isF32() ||
+               op->hasAttr("denormal-fp-math") ||
+               !llvm::all_of(op->getOperands(), visit))
+      return false;
+    dag.push_back(op);
+    return true;
+  };
+  if (!visit(sum->getOperand(0)) || !indices)
+    return false;
+  auto *span = indices.getDefiningOp()->getOperand(0).getDefiningOp();
+  if (!named(span, "kir.domain") || !literal(span->getOperand(2), 1))
+    return false;
+  auto endpoint = [&](Value v, bool next) -> Value {
+    auto *cast = v.getDefiningOp();
+    if (!mapCode(cast, "cast") || !cast->getOperand(0).getType().isSignlessInteger(32))
+      return {};
+    auto *read = cast->getOperand(0).getDefiningOp();
+    if (!named(read, "kir.view_load") || read->getAttrOfType<StringAttr>("layout") != "i" ||
+        !input(read->getOperand(0)))
+      return {};
+    Value x = read->getOperand(1);
+    if (auto *select = x.getDefiningOp(); mapCode(select, "select")) {
+      auto *cmp = select->getOperand(0).getDefiningOp();
+      if (!mapCode(cmp, "lt") || cmp->getOperand(0) != select->getOperand(2) ||
+          !literal(cmp->getOperand(1), 0))
+        return {};
+      x = select->getOperand(2);
+    }
+    if (next) {
+      auto *plus = x.getDefiningOp();
+      if (!mapCode(plus, "add") || !literal(plus->getOperand(1), 1))
+        return {};
+      x = plus->getOperand(0);
+    }
+    return x == rows.iv ? read->getOperand(0) : Value{};
+  };
+  Value offsets = endpoint(span->getOperand(0), false);
+  if (!offsets || offsets != endpoint(span->getOperand(1), true))
+    return false;
+  auto nr = boundExtent(dest, 0, facts), no = boundExtent(offsets, 0, facts);
+  if (!nr || !no || *no <= *nr)
+    return false;
+
+  auto &b = rows.b;
+  auto region = [&](Operation *op, StringRef name, ValueRange operands, TypeRange types) {
+    OperationState st(op->getLoc(), ("cpu." + name).str());
+    st.addOperands(operands);
+    st.addTypes(types);
+    st.addRegion();
+    auto *result = b.create(st);
+    b.setInsertionPointToStart(&result->getRegion(0).emplaceBlock());
+    return result;
+  };
+  auto *parallel = region(loop, "parallel", dest, {});
+  rows.row = b.getInsertionBlock()->addArgument(b.getIndexType(), loop->getLoc());
+  auto t = RankedTensorType::get({ShapedType::kDynamic}, b.getF32Type());
+  auto *fold = region(sum, "ordered_sum", {offsets, rows.row}, t);
+  setFastMathFlags(fold, arith::FastMathFlags::reassoc);
+  auto *body = b.getInsertionBlock();
+  rows.mapped[indices] = body->addArgument(b.getIndexType(), sum->getLoc());
+  body->addArgument(b.getIndexType(), sum->getLoc());
+  for (auto *op : dag) {
+    Value v = op->getResult(0);
+    Operation *scalar;
+    if (named(op, "kir.gather")) {
+      scalar = rows.inst(op, "member_load", {op->getOperand(0), rows.mapped.lookup(op->getOperand(1))},
+                         getElementTypeOrSelf(v));
+    } else {
+      scalar = rows.inst(op, op->getAttrOfType<StringAttr>("opcode").getValue(),
+                         {rows.mapped.lookup(op->getOperand(0)), rows.mapped.lookup(op->getOperand(1))},
+                         b.getF32Type());
+      if (auto flags = op->getAttr("fastmath"))
+        scalar->setAttr("fastmath", flags);
+    }
+    rows.mapped[v] = scalar->getResult(0);
+  }
+  rows.inst(sum, "term", rows.mapped.lookup(sum->getOperand(0)), {});
+  b.setInsertionPointAfter(fold);
+  rows.inst(store, "write", {dest, rows.row, fold->getResult(0)}, {});
+  rows.inst(loop, "end", {}, {});
+  // Publish the concrete bounds used to prove both offset reads. Dynamic
+  // compile callers can round-trip the specialized execution checkpoint.
+  for (auto [view, extent] : {std::pair<Value, int64_t>{dest, *nr}, {offsets, *no}}) {
+    auto &desc = *(*abi->getAsArray())[cast<BlockArgument>(view).getArgNumber()].getAsObject();
+    (*desc.getArray("dims"))[0] = extent;
+  }
+  std::string encoded;
+  llvm::raw_string_ostream(encoded) << *abi;
+  fn->setAttr("kir.abi", b.getStringAttr(encoded));
+  fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(dest.getArgNumber()));
+  fn->removeAttr("kir.structured");
+  SmallVector<Operation *> old;
+  for (auto &op : fn.front().without_terminator())
+    if (&op != parallel)
+      old.push_back(&op);
+  for (auto *op : llvm::reverse(old))
+    op->erase();
+  return true;
+}
 } // namespace
 bool selectIndexedRows(func::FuncOp fn, Operation *loop, StringRef dialect,
                        const CallFacts *facts) {
   if (loop->getNumOperands() != 1)
     return false;
+  if (dialect == "cpu" && llvm::all_of(fn.front().without_terminator(),
+      [&](Operation &op) { return &op == loop || isMemoryEffectFree(&op); }) &&
+      segmentRow(fn, loop, facts))
+    return true;
   bool supported =
       loop->walk([](Operation *op) {
             bool effect = named(op, "kir.atomic.rmw") ||

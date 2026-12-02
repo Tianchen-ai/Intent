@@ -523,7 +523,7 @@ def test_csr_spmv_reassoc_vs_strict_ordered_sum():
             w_strict = cc_w.compile(strict_root, exit="weft", through="weft@realized", text=True).decode()
             assert "cpu.segment_width = 16 : i64" in w_tasked
             assert "weft_host.task_reduce" in w_reassoc
-            assert "!weft_kernel.value<f32,[16],[2]>" in w_reassoc
+            assert "!weft_host.type<value,f32,[16],[2]>" in w_reassoc
             assert "weft_host.task_reduce" not in w_strict
             # Checkpoint round-trip rejects invalid segment_width on cpu@tasked.
             forged = w_tasked.replace("cpu.segment_width = 16 : i64", "cpu.segment_width = 32 : i64")
@@ -544,7 +544,27 @@ def test_csr_spmv_reassoc_vs_strict_ordered_sum():
             ws_realized = cc_ws.compile(reassoc_root, exit="weft", through="weft@realized", text=True).decode()
             assert "cpu.segment_width = 8 : i64" in ws_tasked
             assert "weft_host.task_reduce" in ws_realized
-            assert "!weft_kernel.value<f32,[8],[2]>" in ws_realized
+            assert "!weft_host.type<value,f32,[8],[2]>" in ws_realized
+
+
+def test_bound_integer_precondition():
+    from examples.indexing.route_alignment import align_routes
+
+    library, Compiler = _require_compiler()
+    root = I.canonical_ir(align_routes)
+    with Compiler(library) as base:
+        for capacity, block, valid in [(16, 3, True), (15, 3, False), (16, 0, False)]:
+            facts = [
+                {"shape": [n], "strides": [1]} for n in (8, 5, capacity)
+            ] + [{"scalar": block}]
+            options = dict(vector_bits=256, vector_registers=32, workers=1,
+                           calibration="x86-1c", arguments=facts)
+            with base.derive({"exits": {"weft": {"options": options}}}) as target:
+                if valid:
+                    target.compile(root, exit="weft", through="cpu@formed")
+                else:
+                    with pytest.raises(ValueError, match="call precondition failed"):
+                        target.compile(root, exit="weft", through="cpu@formed")
 
 
 def test_weft_attention_uses_runtime_dv_loop():
