@@ -51,8 +51,31 @@ inline mlir::LogicalResult verifyDomain(mlir::func::FuncOp fn) {
       !isa<MemRefType>(fn.getArgument(slot).getType()))
     return fn.emitError("logical domain requires a bound view");
   if (!fn->hasAttr("kir.iteration")) {
-    if (fn->hasAttr("kir.public_abi"))
-      return fn.emitError("indexed signature without an iteration domain");
+    if (auto declared = fn->getAttrOfType<StringAttr>("kir.public_abi")) {
+      auto physical = fn->getAttrOfType<StringAttr>("kir.abi");
+      auto a = llvm::json::parse(declared.getValue());
+      auto b = llvm::json::parse(physical ? physical.getValue() : "");
+      if (!a || !b) {
+        if (!a) llvm::consumeError(a.takeError());
+        if (!b) llvm::consumeError(b.takeError());
+        return fn.emitError("invalid scalar carrier signature");
+      }
+      auto *author = a->getAsArray(), *slots = b->getAsArray();
+      if (!author || !slots || author->size() != slots->size() || slots->size() != fn.getNumArguments())
+        return fn.emitError("scalar carrier signature changes argument count");
+      for (auto [i, slot] : llvm::enumerate(*slots)) {
+        const auto &original = (*author)[i];
+        if (slot == original) continue;
+        const auto *arg = original.getAsObject();
+        auto *carrier = slot.getAsObject();
+        if (!arg || !carrier || arg->getString("direction") != "Scalar" ||
+            arg->getString("dtype") != "index" || carrier->getString("dtype") != "u64" ||
+            !fn.getArgument(i).getType().isInteger(64))
+          return fn.emitError("incompatible scalar carrier type");
+        (*carrier)["dtype"] = "index";
+        if (slot != original) return fn.emitError("scalar carrier changes the public argument");
+      }
+    }
     if (fn->hasAttr("kir.owner_axis")) {
       auto axis=fn->getAttrOfType<IntegerAttr>("kir.owner_axis");
       auto view=cast<MemRefType>(fn.getArgument(slot).getType());
@@ -191,8 +214,9 @@ inline llvm::json::Object publishDomain(mlir::func::FuncOp fn) {
     }
     domain["extents"] = std::move(extents);
     domain["views"] = std::move(views);
-    auto signature = llvm::json::parse(
-        fn->getAttrOfType<mlir::StringAttr>("kir.public_abi").getValue());
+  }
+  if (auto publicAbi = fn->getAttrOfType<mlir::StringAttr>("kir.public_abi")) {
+    auto signature = llvm::json::parse(publicAbi.getValue());
     domain["public_abi"] = std::move(*signature);
   }
   if (auto summary = fn->getAttrOfType<mlir::StringAttr>("kir.sibling_fold"))

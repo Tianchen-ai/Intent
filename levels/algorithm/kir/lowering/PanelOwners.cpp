@@ -3319,6 +3319,9 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         Operation *parallel = nullptr, *indirect = nullptr;
         bool algebra = false, sequence = false;
         for (auto &op : fn.front().without_terminator()) {
+          if (op.getName().getStringRef().starts_with("kir.atomic.") ||
+              op.getName().getStringRef() == "kir.buffer")
+            sequence = true;
           if (isa<scf::WhileOp, scf::ForOp, scf::IfOp>(op))
             algebra = true;
           if (op.getName().getStringRef() == "kir.forall") {
@@ -3375,6 +3378,41 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       if (root->getName().stripDialect() == "panel_program" &&
           failed(lower(fn, root)))
         return signalPassFailure();
+    }
+    for (auto fn : getOperation().getOps<func::FuncOp>()) {
+      auto &root = fn.front().front();
+      if (root.getName().stripDialect() != "owner_space" ||
+          !llvm::any_of(fn.getArgumentTypes(),
+                        [](Type t) { return t.isIndex(); }))
+        continue;
+      OpBuilder b = OpBuilder::atBlockBegin(&root.getRegion(0).front());
+      auto signature = fn->getAttrOfType<StringAttr>("kir.abi");
+      auto physical = llvm::json::parse(signature);
+      if (!physical) {
+        fn.emitError() << llvm::toString(physical.takeError());
+        return signalPassFailure();
+      }
+      for (auto arg : fn.getArguments()) {
+        if (!arg.getType().isIndex())
+          continue;
+        arg.setType(b.getI64Type());
+        auto asIndex =
+            b.create<arith::IndexCastOp>(arg.getLoc(), b.getIndexType(), arg);
+        arg.replaceAllUsesExcept(asIndex, asIndex);
+        // CPU host frames have a full-width integer slot. Preserve the
+        // author's signed index bits across that slot, including negatives.
+        if (dialect == "cpu")
+          (*(*physical->getAsArray())[arg.getArgNumber()]
+                .getAsObject())["dtype"] = "u64";
+      }
+      if (dialect == "cpu") {
+        fn->setAttr("kir.public_abi", signature);
+        std::string encoded;
+        llvm::raw_string_ostream(encoded) << *physical;
+        fn->setAttr("kir.abi", b.getStringAttr(encoded));
+      }
+      fn.setType(b.getFunctionType(fn.front().getArgumentTypes(),
+                                   fn.getResultTypes()));
     }
   }
 };
