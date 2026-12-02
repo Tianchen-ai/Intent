@@ -106,7 +106,15 @@ IntegerAttr boundCondition(Value value, const CallFacts *facts,
 LogicalResult specialize(Block &block, const CallFacts *facts, bool unconditional) {
   for (Operation &op : llvm::make_early_inc_range(block)) {
     if (auto branch = dyn_cast<scf::IfOp>(op)) {
-      if (auto pred = literal(branch.getCondition())) {
+      auto pred = literal(branch.getCondition());
+      if (!pred && facts && branch.walk([](Operation *inner) {
+            return inner->getName().getStringRef() == "kir.require"
+                       ? WalkResult::interrupt() : WalkResult::advance();
+          }).wasInterrupted()) {
+        DenseMap<Value, IntegerAttr> cache;
+        pred = boundCondition(branch.getCondition(), facts, cache);
+      }
+      if (pred) {
         auto &chosen = pred.getValue().isZero() ? branch.getElseRegion()
                                                 : branch.getThenRegion();
         if (!chosen.empty()) {

@@ -313,11 +313,12 @@ struct ExpandWeightExp : PassWrapper<ExpandWeightExp, OperationPass<ModuleOp>> {
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)
   bool tasks;
-  explicit Construct(bool tasks) : tasks(tasks) {}
+  const intentdsl::CallFacts *facts;
+  Construct(bool tasks, const intentdsl::CallFacts *facts) : tasks(tasks), facts(facts) {}
   // A nonempty set of weights centered at its own maximum contains exp(0)
   // or a NaN if that subtraction is exceptional. Its IEEE sum cannot be
   // zero. Limit the proof to identical inclusive prefixes containing lane 0.
-  static void simplifyNonemptyMass(Operation &space) {
+  void simplifyNonemptyMass(Operation &space) {
     auto rep = intentdsl::cpu::repeatedScore(space);
     if (!rep || rep->second.getNumResults() < 1 ||
         !matchPattern(rep->first.getLowerBound(), m_Zero()) ||
@@ -361,14 +362,56 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
         return cmp.getLhs();
       return {};
     };
-    Value limit = bound(a.getCondition(), rep->first);
-    if (!limit || limit != bound(b.getCondition(), rep->second))
+    struct Interval {
+      Value inclusive, exclusive;
+    };
+    auto interval = [&](Value pred, scf::ForOp loop) -> Interval {
+      if (Value hi = bound(pred, loop))
+        return {hi, {}};
+      auto both = pred.getDefiningOp<arith::AndIOp>();
+      if (!both)
+        return {};
+      for (unsigned i : {0u, 1u}) {
+        Value hi = bound(both->getOperand(i), loop);
+        auto lo = both->getOperand(1 - i).getDefiningOp<arith::CmpIOp>();
+        if (hi && lo && lo.getLhs() == loop.getInductionVar() &&
+            lo.getPredicate() == arith::CmpIPredicate::sgt)
+          return {hi, lo.getRhs()};
+      }
+      return {};
+    };
+    auto first = interval(a.getCondition(), rep->first);
+    auto second = interval(b.getCondition(), rep->second);
+    Value limit = first.inclusive;
+    if (!limit || limit != second.inclusive || first.exclusive != second.exclusive)
       return;
     auto owner = dyn_cast<BlockArgument>(limit);
     APInt c;
     if (!(owner && owner.getOwner() == &space.getRegion(0).front()) &&
         !(matchPattern(limit, m_ConstantInt(&c)) && !c.isNegative()))
       return;
+    Value window;
+    if (first.exclusive) {
+      // If the row itself is in [0,K), the intersection
+      // (row-window,row] contains a key exactly when window is positive.
+      auto sub = first.exclusive.getDefiningOp<arith::SubIOp>();
+      if (!sub || sub.getLhs() != limit || !owner || !facts)
+        return;
+      auto *cast = sub.getRhs().getDefiningOp();
+      if (!cast || !(mapIs(cast, "cast") || isa<arith::IndexCastOp>(cast)) ||
+          !cast->getOperand(0).getType().isSignlessInteger(32))
+        return;
+      auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+      unsigned i = owner.getArgNumber();
+      auto *shape = facts->shapeOf(space.getOperand(i));
+      if (!axes || !shape || axes[i] < 0 || size_t(axes[i]) >= shape->size())
+        return;
+      auto rows = (*shape)[axes[i]].getAsInteger();
+      if (!rows || *rows < 0 || *rows > end.getSExtValue() ||
+          *rows > INT64_MAX - int64_t(INT32_MAX))
+        return;
+      window = cast->getOperand(0);
+    }
     auto *exp = b.getTrueValue().getDefiningOp();
     if (!exp || (exp->getName().getStringRef() != "math.exp" &&
                  exp->getName().getStringRef() != "math.exp2"))
@@ -389,6 +432,15 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
           !matchPattern(use->getOperand(1), m_AnyZeroFloat()) ||
           use->getOperand(0) != rep->second.getResult(0))
         continue;
+      if (window) {
+        OpBuilder builder(use);
+        Value zero = builder.create<arith::ConstantIntOp>(use->getLoc(), 0, 32);
+        auto empty = builder.create<arith::CmpIOp>(
+            use->getLoc(), arith::CmpIPredicate::sle, window, zero);
+        use->getResult(0).replaceAllUsesWith(empty);
+        use->erase();
+        continue;
+      }
       for (auto *user :
            llvm::make_early_inc_range(use->getResult(0).getUsers()))
         if (auto sel = dyn_cast<arith::SelectOp>(user);
@@ -574,7 +626,8 @@ void bind(Unit &u) {
                 if (p.features.count("avx512f"))
                   pm.addPass(std::make_unique<ExpandWeightExp>(p.numerical));
               }
-              pm.addPass(std::make_unique<Construct>(phase=="tasked"));
+              pm.addPass(std::make_unique<Construct>(phase=="tasked",
+                                                     p.services.get<intentdsl::CallFacts>()));
             }
             return llvm::Error::success();
           },
