@@ -347,7 +347,7 @@ def MojoSplatScalar : RowInst<"splat_scalar"> {
 }
 def MojoLaneSum : RowInst<"lane_sum"> {
   let arguments=(ins AnyType:$input);
-  let results=(outs F32:$result);
+  let results=(outs AnyTypeOf<[F32, I32]>:$result);
 }
 def MojoLaneMax : RowInst<"lane_max"> {
   let arguments=(ins AnyType:$input, I64Attr:$width);

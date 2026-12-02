@@ -1,11 +1,55 @@
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 
 namespace intentdsl::kir {
 using namespace mlir;
 namespace {
+static bool provenNonnegativeScalar(Value v, unsigned depth = 6) {
+  if (!depth || isa<ShapedType>(v.getType()))
+    return false;
+  APInt cst;
+  if (matchPattern(v, m_ConstantInt(&cst)))
+    return !cst.isNegative();
+  if (auto ba = dyn_cast<BlockArgument>(v)) {
+    Operation *parent = ba.getOwner() ? ba.getOwner()->getParentOp() : nullptr;
+    if (!parent)
+      return false;
+    if (parent->getName().stripDialect() == "owner_space")
+      return true;
+    if (auto forOp = dyn_cast<scf::ForOp>(parent);
+        forOp && ba == forOp.getInductionVar()) {
+      APInt step;
+      return provenNonnegativeScalar(forOp.getLowerBound(), depth - 1) &&
+             matchPattern(forOp.getStep(), m_ConstantInt(&step)) &&
+             step.isStrictlyPositive();
+    }
+    return false;
+  }
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return false;
+  if (isa<arith::FloorDivSIOp, arith::DivSIOp, arith::DivUIOp, arith::RemSIOp,
+          arith::RemUIOp>(def)) {
+    APInt rhs;
+    return provenNonnegativeScalar(def->getOperand(0), depth - 1) &&
+           matchPattern(def->getOperand(1), m_ConstantInt(&rhs)) &&
+           rhs.isStrictlyPositive();
+  }
+  if (auto ext = dyn_cast<arith::ExtUIOp>(def)) {
+    Type inTy = ext.getIn().getType(), outTy = ext.getType();
+    return inTy.isIntOrIndex() && outTy.isIntOrIndex() && !inTy.isIndex() &&
+           !outTy.isIndex() &&
+           outTy.getIntOrFloatBitWidth() > inTy.getIntOrFloatBitWidth();
+  }
+  if (auto andOp = dyn_cast<arith::AndIOp>(def))
+    return provenNonnegativeScalar(andOp.getLhs(), depth - 1) ||
+           provenNonnegativeScalar(andOp.getRhs(), depth - 1);
+  return false;
+}
+
 struct ExactArithmetic : PassWrapper<ExactArithmetic, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExactArithmetic)
   MathTarget target;
@@ -115,6 +159,22 @@ struct ExactArithmetic : PassWrapper<ExactArithmetic, OperationPass<ModuleOp>> {
             matchPattern(y, m_ConstantInt(&divisor)) &&
             divisor.isStrictlyPositive())
           return;
+        if (!isa<arith::CeilDivSIOp>(op) &&
+            (target == MathTarget::Weft || target == MathTarget::Mojo) &&
+            provenNonnegativeScalar(x) &&
+            matchPattern(y, m_ConstantInt(&divisor)) &&
+            divisor.isStrictlyPositive()) {
+          if (target == MathTarget::Weft) {
+            result = b.create<arith::DivSIOp>(l, x, y);
+          } else if (isa<arith::RemSIOp>(op)) {
+            result = b.create<arith::RemUIOp>(l, x, y);
+          } else {
+            result = b.create<arith::DivUIOp>(l, x, y);
+          }
+          op->replaceAllUsesWith(ValueRange{result});
+          op->erase();
+          return;
+        }
         Value zero = b.create<arith::SubIOp>(l, x, x);
         auto neg = [&](Value v) -> Value {
           return b.create<arith::SubIOp>(l, zero, v);

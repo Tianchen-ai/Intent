@@ -12,9 +12,11 @@
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringSwitch.h"
 
 using namespace mlir;
 using namespace compilerinfra;
@@ -33,6 +35,36 @@ struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
       if (failed(intentdsl::kir::formElementwiseOwners(fn, "block")))
         signalPassFailure();
       return;
+    }
+    if (intentdsl::kir::orderedOwners(fn)) {
+      fn.walk([](Operation *op) {
+        if (op->getName().getStringRef() != "kir.map" ||
+            op->getNumOperands() != 2 || op->getNumResults() != 1 ||
+            !op->getOperand(0).getType().isF32() ||
+            !op->getOperand(1).getType().isF32() ||
+            !op->getResult(0).getType().isInteger(1))
+          return;
+        auto code = op->getAttrOfType<StringAttr>("opcode");
+        if (!code)
+          return;
+        auto pred =
+            llvm::StringSwitch<std::optional<arith::CmpFPredicate>>(
+                code.getValue())
+                .Case("eq", arith::CmpFPredicate::OEQ)
+                .Case("ne", arith::CmpFPredicate::ONE)
+                .Case("lt", arith::CmpFPredicate::OLT)
+                .Case("le", arith::CmpFPredicate::OLE)
+                .Case("gt", arith::CmpFPredicate::OGT)
+                .Case("ge", arith::CmpFPredicate::OGE)
+                .Default(std::nullopt);
+        if (!pred)
+          return;
+        OpBuilder b(op);
+        auto cmp = b.create<arith::CmpFOp>(op->getLoc(), *pred,
+                                           op->getOperand(0), op->getOperand(1));
+        op->getResult(0).replaceAllUsesWith(cmp.getResult());
+        op->erase();
+      });
     }
   }
 };

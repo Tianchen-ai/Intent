@@ -1020,3 +1020,68 @@ def test_static_histogram_key_conversion(backend):
         expected = torch.zeros_like(actual)
         expected[:2] = 1
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_packed_reduction_simd_fastpath_and_bangc_panel_fold():
+    """Verify q4_projection SIMD inner reduction + owner-invariant precompute on Weft/Mojo, adamw Mojo flat SIMD, and BANGC attention panel-fold."""
+    library, Compiler = _require_compiler()
+    import examples
+
+    q4_args = [
+        {"shape": [64, 4, 144], "strides": [576, 144, 1], "alias_group": 0},
+        {"shape": [4, 256], "strides": [256, 1], "alias_group": 1},
+        {"shape": [64], "strides": [1], "alias_group": 2},
+    ]
+    cpu_opts = {
+        "arch": "x86_64",
+        "vector_bits": 512,
+        "vector_registers": 32,
+        "workers": 8,
+        "calibration": "x86",
+        "arguments": q4_args,
+    }
+    with Compiler(library) as base:
+        root_q4 = I.canonical_ir(examples.q4_projection, dimensions={"N": 64, "G": 4})
+        with base.derive({"exits": {"weft": {"options": cpu_opts}}}) as cc_w:
+            w_ir = cc_w.compile(root_q4, exit="weft", through="weft@realized", text=True).decode()
+            assert "weft_host.task_local_alloc" in w_ir
+            assert "weft_host.task_reduce" in w_ir
+            assert "!weft_host.type<value,si32,[16]," in w_ir or "!weft_host.type<value,i32,[16]," in w_ir or "[16]," in w_ir
+        with base.derive({"exits": {"mojo": {"options": cpu_opts}}}) as cc_m:
+            m_ir = cc_m.compile(root_q4, exit="mojo", through="mojo@realized", text=True).decode()
+            assert "uses_stack = true" in m_ir
+            assert "mojo_row.stack_alloc" in m_ir
+            assert "mojo_row.lane_sum" in m_ir
+            pkg, _ = cc_m.compile_runtime(root_q4, exit="mojo")
+            assert "unsafe_stack_allocation" in json.loads(pkg)["source"]
+
+        adamw_opts = {
+            **cpu_opts,
+            "arguments": [{"shape": [1024], "strides": [1], "alias_group": i} for i in range(4)] + [None] * 6,
+        }
+        with base.derive({"exits": {"mojo": {"options": adamw_opts}}}) as cc_a:
+            a_ir = cc_a.compile(I.canonical_ir(examples.adamw, dimensions={"N": 1024}), exit="mojo", through="mojo@realized", text=True).decode()
+            assert "mojo_row.load_slice" in a_ir and "mojo_row.store_slice" in a_ir
+
+        bangc_opts = {
+            "calibration": "mlu370",
+            "clusters": 4,
+            "cores": 4,
+            "isa": 372,
+            "nram_bytes": 786432,
+            "wram_bytes": 1048576,
+            "arguments": [
+                {"shape": [2, 8, 256, 64], "strides": [131072, 16384, 64, 1], "alias_group": 0},
+                {"shape": [2, 2, 256, 64], "strides": [32768, 16384, 64, 1], "alias_group": 1},
+                {"shape": [2, 2, 256, 64], "strides": [32768, 16384, 64, 1], "alias_group": 2},
+                {"shape": [2, 8, 256, 64], "strides": [131072, 16384, 64, 1], "alias_group": 3},
+                None,
+            ],
+        }
+        with base.derive({"exits": {"bangc": {"options": bangc_opts}}}) as cc_b:
+            sup = cc_b.compile(
+                I.canonical_ir(examples.attention, dimensions={"B": 2, "HQ": 8, "HK": 2, "Q": 256, "K": 256, "D": 64, "DV": 64}),
+                exit="bangc", through="dsa@supplied", text=True,
+            ).decode()
+            assert 'dsa.transfers = "panel-fold"' in sup
+

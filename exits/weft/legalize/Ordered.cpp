@@ -417,6 +417,25 @@ struct OrderedLowerer {
   DenseMap<Value,Value> atomicOrigins;
   bool isRvv = false;
 
+  struct OwnerInvPlan {
+    scf::ForOp gLoop;
+    int64_t G = 0;
+    SmallVector<Operation *, 16> topInvOps;
+    llvm::DenseSet<Operation *> gInvOps;
+    SmallVector<Value, 4> gBoundaryVals;
+    llvm::DenseMap<Value, Value> gBufs;
+    struct JPlan {
+      int64_t J = 0;
+      llvm::DenseSet<Operation *> jInvOps;
+      SmallVector<Value, 2> jBoundaryVals;
+      llvm::DenseMap<Value, Value> jBufs;
+    };
+    llvm::DenseMap<Operation *, JPlan> jPlans;
+  };
+  OwnerInvPlan ownerInvPlan;
+  bool inOwnerInvPrecompute = false;
+  bool useOwnerInvCache = false;
+
   OrderedLowerer(func::FuncOp fn, Operation &space, OpBuilder &b, Location loc,
                  int64_t batch)
       : fn(fn), space(space), b(b), loc(loc), batch(batch) {}
@@ -3523,30 +3542,421 @@ struct OrderedLowerer {
              narrowed(*o->getUsers().begin());
     };
 
+    const bool inPlanGBb = (inOwnerInvPrecompute || useOwnerInvCache) &&
+                           ownerInvPlan.gLoop &&
+                           &body == ownerInvPlan.gLoop.getBody();
     for (Operation &op : body) {
       if (narrowed(&op) || multiplied(&op))
         continue;
+      if (inPlanGBb) {
+        if (inOwnerInvPrecompute) {
+          if (isa<scf::YieldOp>(op))
+            continue;
+          if (!ownerInvPlan.gInvOps.contains(&op) &&
+              !ownerInvPlan.jPlans.count(&op))
+            continue;
+        } else if (useOwnerInvCache && ownerInvPlan.gInvOps.contains(&op) &&
+                   !isa<arith::ConstantOp, arith::ConstantIndexOp>(op)) {
+          continue;
+        }
+      }
       if (failed(lowerOp(op, activeLanes, laneStart)))
         return failure();
     }
     return success();
   }
 
-  bool tryLowerVectorizedInnerLoop(scf::ForOp loop, int64_t laneStart) {
-    if (isRvv)
+  TaskTerm sliceViewWithVals(int64_t l, Value view, ArrayRef<Value> coordVals,
+                             int member, bool admit, StringRef admitTy = "") {
+    auto elem = carrierType(cast<MemRefType>(view.getType()).getElementType());
+    TaskTerm viewTerm = lanes[l].at(view);
+    SmallVector<Value> ops{viewTerm.v};
+    SmallVector<Attribute> sels;
+    for (Value cv : coordVals) {
+      ops.push_back(cv);
+      sels.push_back(b.getStringAttr("index"));
+    }
+    std::string extStr, axStr;
+    if (member >= 0) {
+      sels.insert(sels.begin() + member, b.getStringAttr("all"));
+      extStr = std::to_string(dimOf(view, "cpu.shape", member));
+      axStr = std::to_string(axesMap.at(view)[member]);
+    }
+    std::string slTy = "!weft_kernel.slice<!weft_kernel.encoding<\"" + elem +
+                       "\",\"dense\",\"dense." + elem + "\",[]>,[" + extStr +
+                       "],[" + axStr + "]>";
+    std::string outTy = admit ? admitTy.str() : slTy;
+    Value res =
+        makeOp(b, loc, "task_slice", ops, {b.getIndexType()},
+               {b.getNamedAttr("view_type", b.getStringAttr(viewTerm.type)),
+                b.getNamedAttr("selectors", b.getArrayAttr(sels)),
+                b.getNamedAttr("slice_type", b.getStringAttr(slTy)),
+                b.getNamedAttr("val_type", b.getStringAttr(outTy)),
+                b.getNamedAttr("admit", b.getBoolAttr(admit))})
+            ->getResult(0);
+    return {res, outTy};
+  }
+
+  bool regionIsLaneUniform(Operation &root, int64_t laneStart,
+                           int64_t activeLanes) {
+    if (activeLanes <= 1 || root.hasAttr("cpu.window_guard") ||
+        root.hasAttr("cpu.window_branch"))
       return false;
+    if (auto lp = dyn_cast<scf::ForOp>(root))
+      if (analyzeCausalLoop(fn, lp))
+        return false;
+    llvm::DenseSet<Value> localDefs;
+    root.walk([&](Operation *inner) {
+      for (Region &reg : inner->getRegions())
+        for (Block &blk : reg)
+          for (Value ba : blk.getArguments())
+            localDefs.insert(ba);
+      if (inner != &root)
+        for (Value r : inner->getResults())
+          localDefs.insert(r);
+    });
+    bool uniform = true;
+    root.walk([&](Operation *inner) {
+      StringRef inName = inner->getName().getStringRef();
+      StringRef inKind = inner->getName().stripDialect();
+      if (isa<memref::StoreOp, scf::WhileOp>(inner) ||
+          inKind == "slice_write" || inKind == "owner_atomic" ||
+          inName == "cpu.buffer_store" || inName == "cpu.buffer_load" ||
+          inName == "cpu.all_finite") {
+        uniform = false;
+        return WalkResult::interrupt();
+      }
+      if (inner != &root)
+        if (auto lp = dyn_cast<scf::ForOp>(inner))
+          if (analyzeCausalLoop(fn, lp)) {
+            uniform = false;
+            return WalkResult::interrupt();
+          }
+      for (Value opr : inner->getOperands()) {
+        if (localDefs.contains(opr))
+          continue;
+        if (!lanes[laneStart].count(opr)) {
+          uniform = false;
+          return WalkResult::interrupt();
+        }
+        Value v0 = lanes[laneStart].at(opr).v;
+        for (int64_t l = laneStart + 1; l < laneStart + activeLanes; ++l) {
+          if (!lanes[l].count(opr) || lanes[l].at(opr).v != v0) {
+            uniform = false;
+            return WalkResult::interrupt();
+          }
+        }
+      }
+      return WalkResult::advance();
+    });
+    return uniform;
+  }
+
+  bool analyzeOwnerInvPlan(Block &srcBb, const intentdsl::CallFacts &facts) {
+    ownerInvPlan.gLoop = scf::ForOp();
+    ownerInvPlan.G = 0;
+    ownerInvPlan.topInvOps.clear();
+    ownerInvPlan.gInvOps.clear();
+    ownerInvPlan.gBoundaryVals.clear();
+    ownerInvPlan.gBufs.clear();
+    ownerInvPlan.jPlans.clear();
+    auto ownersAttr = space.getAttrOfType<IntegerAttr>("cpu.owners");
+    if (!ownersAttr || ownersAttr.getInt() < 16)
+      return false;
+
+    auto aliasGroupOf = [&](Value v) -> std::optional<int64_t> {
+      auto ba = dyn_cast<BlockArgument>(v);
+      if (!ba || ba.getOwner() != &fn.front() ||
+          ba.getArgNumber() >= facts.arguments.size())
+        return std::nullopt;
+      if (auto *obj = facts.arguments[ba.getArgNumber()].getAsObject())
+        return obj->getInteger("alias_group");
+      return std::nullopt;
+    };
+    llvm::DenseSet<Value> writtenViews;
+    llvm::DenseSet<int64_t> writtenGroups;
+    srcBb.walk([&](Operation *op) {
+      Value wv;
+      if (auto st = dyn_cast<memref::StoreOp>(op))
+        wv = st.getMemref();
+      else if (op->getName().stripDialect() == "slice_write")
+        wv = op->getOperand(1);
+      else if (op->getName().stripDialect() == "owner_atomic")
+        wv = op->getOperand(0);
+      if (wv) {
+        writtenViews.insert(wv);
+        if (auto ag = aliasGroupOf(wv))
+          writtenGroups.insert(*ag);
+      }
+    });
+    for (Value arg : fn.getArguments())
+      if (auto ag = aliasGroupOf(arg); ag && writtenGroups.contains(*ag))
+        writtenViews.insert(arg);
+
+    scf::ForOp gLoop;
+    for (Operation &op : srcBb.without_terminator()) {
+      if (auto lp = dyn_cast<scf::ForOp>(op)) {
+        auto lbC = staticIndexVal(fn, lp.getLowerBound());
+        auto ubC = staticIndexVal(fn, lp.getUpperBound());
+        auto stC = staticIndexVal(fn, lp.getStep());
+        if (lbC && *lbC == 0 && stC && *stC == 1 && ubC && *ubC >= 1 &&
+            *ubC <= 64) {
+          if (gLoop)
+            return false;
+          gLoop = lp;
+        }
+      }
+    }
+    if (!gLoop)
+      return false;
+
+    llvm::DenseSet<Value> ownerDep;
+    for (Value ba : srcBb.getArguments())
+      ownerDep.insert(ba);
+    for (Operation &op : srcBb.without_terminator()) {
+      if (&op == gLoop.getOperation())
+        break;
+      bool bad = op.getNumRegions() != 0 ||
+                 llvm::any_of(op.getOperands(),
+                              [&](Value v) { return ownerDep.contains(v); });
+      if (!bad) {
+        if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+          auto ba = dyn_cast<BlockArgument>(ld.getMemref());
+          if (!ba || ba.getOwner() != &fn.front() ||
+              writtenViews.contains(ld.getMemref()))
+            bad = true;
+        } else if (!isMemoryEffectFree(&op)) {
+          bad = true;
+        }
+      }
+      if (bad) {
+        for (Value r : op.getResults())
+          ownerDep.insert(r);
+      } else {
+        ownerInvPlan.topInvOps.push_back(&op);
+      }
+    }
+
+    for (Value rArg : gLoop.getRegionIterArgs())
+      ownerDep.insert(rArg);
+
+    int64_t totalElems = 0;
+    for (Operation &op : gLoop.getBody()->without_terminator()) {
+      llvm::DenseSet<Value> localDefs;
+      bool gInv = true;
+      op.walk([&](Operation *inner) {
+        for (Region &reg : inner->getRegions())
+          for (Block &blk : reg)
+            for (Value ba : blk.getArguments())
+              localDefs.insert(ba);
+        if (inner != &op)
+          for (Value r : inner->getResults())
+            localDefs.insert(r);
+        return WalkResult::advance();
+      });
+      op.walk([&](Operation *inner) {
+        StringRef inN = inner->getName().getStringRef();
+        StringRef inK = inner->getName().stripDialect();
+        if (isa<memref::StoreOp, scf::WhileOp>(inner) || inK == "slice_write" ||
+            inK == "slice_read" || inK == "owner_atomic" ||
+            inN == "cpu.buffer_store" || inN == "cpu.buffer_load" ||
+            inN == "cpu.all_finite") {
+          gInv = false;
+          return WalkResult::interrupt();
+        }
+        if (auto ld = dyn_cast<memref::LoadOp>(inner)) {
+          auto ba = dyn_cast<BlockArgument>(ld.getMemref());
+          if (!ba || ba.getOwner() != &fn.front() ||
+              writtenViews.contains(ld.getMemref())) {
+            gInv = false;
+            return WalkResult::interrupt();
+          }
+        } else if (inner->getNumRegions() == 0 && !isMemoryEffectFree(inner) &&
+                   !isa<scf::YieldOp>(inner)) {
+          gInv = false;
+          return WalkResult::interrupt();
+        }
+        for (Value opr : inner->getOperands()) {
+          if (!localDefs.contains(opr) && ownerDep.contains(opr)) {
+            gInv = false;
+            return WalkResult::interrupt();
+          }
+        }
+        return WalkResult::advance();
+      });
+      if (gInv) {
+        ownerInvPlan.gInvOps.insert(&op);
+        continue;
+      }
+
+      if (auto jLoop = dyn_cast<scf::ForOp>(op)) {
+        auto jLb = staticIndexVal(fn, jLoop.getLowerBound());
+        auto jUb = staticIndexVal(fn, jLoop.getUpperBound());
+        auto jSt = staticIndexVal(fn, jLoop.getStep());
+        if (jLb && *jLb == 0 && jSt && *jSt == 1 && jUb && *jUb >= 16 &&
+            *jUb <= 4096 && (*jUb % 16 == 0) &&
+            jLoop.getNumRegionIterArgs() == 1 &&
+            tryLowerVectorizedInnerLoop(jLoop, 0, 1, /*checkOnly=*/true)) {
+          Operation *redOp =
+              jLoop.getBody()->getTerminator()->getOperand(0).getDefiningOp();
+          llvm::DenseSet<Value> localOwnDep(ownerDep);
+          localOwnDep.insert(jLoop.getRegionIterArgs()[0]);
+          llvm::DenseSet<Operation *> rawJInv;
+          llvm::DenseSet<Value> ivDep{jLoop.getInductionVar()};
+          llvm::DenseSet<Value> loadDep;
+          for (Operation &jop : jLoop.getBody()->without_terminator()) {
+            if (&jop == redOp)
+              continue;
+            bool anyOwn = llvm::any_of(jop.getOperands(), [&](Value v) {
+              return localOwnDep.contains(v);
+            });
+            bool badJ = anyOwn || jop.getNumRegions() != 0 ||
+                        jop.getNumResults() != 1;
+            if (!badJ) {
+              if (auto ld = dyn_cast<memref::LoadOp>(jop)) {
+                auto ba = dyn_cast<BlockArgument>(ld.getMemref());
+                if (!ba || ba.getOwner() != &fn.front() ||
+                    writtenViews.contains(ld.getMemref()))
+                  badJ = true;
+              } else if (!isMemoryEffectFree(&jop)) {
+                badJ = true;
+              }
+            }
+            Value res = jop.getNumResults() == 1 ? jop.getResult(0) : Value{};
+            if (badJ) {
+              for (Value r : jop.getResults())
+                localOwnDep.insert(r);
+              continue;
+            }
+            rawJInv.insert(&jop);
+            if (llvm::any_of(jop.getOperands(),
+                             [&](Value v) { return ivDep.contains(v); }))
+              ivDep.insert(res);
+            if (isa<memref::LoadOp>(jop) ||
+                llvm::any_of(jop.getOperands(),
+                             [&](Value v) { return loadDep.contains(v); }))
+              loadDep.insert(res);
+          }
+
+          SmallVector<Value, 2> candBounds;
+          llvm::DenseSet<Value> candSet;
+          for (Operation &jop : jLoop.getBody()->without_terminator()) {
+            if (!rawJInv.contains(&jop))
+              continue;
+            Value r = jop.getResult(0);
+            if (!(r.getType().isF32() || r.getType().isSignlessInteger(32)) ||
+                !ivDep.contains(r) || !loadDep.contains(r))
+              continue;
+            bool usedOutside = llvm::any_of(r.getUsers(), [&](Operation *u) {
+              return !rawJInv.contains(u);
+            });
+            if (usedOutside) {
+              candBounds.push_back(r);
+              candSet.insert(r);
+            }
+          }
+          if (!candBounds.empty()) {
+            llvm::DenseSet<Operation *> cone;
+            SmallVector<Value, 16> wl(candBounds.begin(), candBounds.end());
+            while (!wl.empty()) {
+              Value cur = wl.pop_back_val();
+              Operation *def = cur.getDefiningOp();
+              if (!def || !rawJInv.contains(def) || !cone.insert(def).second)
+                continue;
+              for (Value opr : def->getOperands())
+                wl.push_back(opr);
+            }
+            bool coneClosed = true;
+            for (Operation *cop : cone) {
+              Value cr = cop->getResult(0);
+              if (candSet.contains(cr))
+                continue;
+              for (Operation *u : cr.getUsers()) {
+                if (!cone.contains(u)) {
+                  coneClosed = false;
+                  break;
+                }
+              }
+              if (!coneClosed)
+                break;
+            }
+            if (coneClosed) {
+              OwnerInvPlan::JPlan jp;
+              jp.J = *jUb;
+              jp.jInvOps = std::move(cone);
+              jp.jBoundaryVals = std::move(candBounds);
+              totalElems += (*staticIndexVal(fn, gLoop.getUpperBound())) *
+                            jp.J * int64_t(jp.jBoundaryVals.size());
+              ownerInvPlan.jPlans[jLoop.getOperation()] = std::move(jp);
+            }
+          }
+        }
+      }
+      for (Value r : op.getResults())
+        ownerDep.insert(r);
+    }
+
+    if (ownerInvPlan.jPlans.empty())
+      return false;
+
+    int64_t G = *staticIndexVal(fn, gLoop.getUpperBound());
+    for (Operation &op : gLoop.getBody()->without_terminator()) {
+      if (!ownerInvPlan.gInvOps.contains(&op) ||
+          isa<arith::ConstantOp, arith::ConstantIndexOp>(op))
+        continue;
+      for (Value r : op.getResults()) {
+        bool usedByOwnerDep = false;
+        for (Operation *u : r.getUsers()) {
+          Operation *topU = u;
+          while (topU && topU->getBlock() != gLoop.getBody())
+            topU = topU->getParentOp();
+          if (topU && ownerInvPlan.gInvOps.contains(topU))
+            continue;
+          if (topU && ownerInvPlan.jPlans.count(topU) &&
+              ownerInvPlan.jPlans[topU].jInvOps.contains(u))
+            continue;
+          usedByOwnerDep = true;
+          break;
+        }
+        if (usedByOwnerDep) {
+          if (!(r.getType().isF32() || r.getType().isSignlessInteger(32)))
+            return false;
+          ownerInvPlan.gBoundaryVals.push_back(r);
+          totalElems += G;
+        }
+      }
+    }
+
+    if (totalElems <= 0 || totalElems > 16384)
+      return false;
+    ownerInvPlan.gLoop = gLoop;
+    ownerInvPlan.G = G;
+    return true;
+  }
+
+  bool tryLowerVectorizedInnerLoop(scf::ForOp loop, int64_t laneStart,
+                                   int64_t activeLanes = 1,
+                                   bool checkOnly = false) {
     if (staticIndexVal(fn, loop.getStep()) != 1 ||
         loop.getNumRegionIterArgs() > 1 || analyzeCausalLoop(fn, loop))
       return false;
+    for (int64_t l = laneStart + 1; l < laneStart + activeLanes; ++l) {
+      if (lanes[l].at(loop.getLowerBound()).v !=
+              lanes[laneStart].at(loop.getLowerBound()).v ||
+          lanes[l].at(loop.getUpperBound()).v !=
+              lanes[laneStart].at(loop.getUpperBound()).v)
+        return false;
+    }
 
     const bool isRed = loop.getNumRegionIterArgs() == 1;
+    if (!isRed && activeLanes != 1)
+      return false;
     bool isAdd = false;
+    bool isIntRed = false;
+    std::string redElemStr = "f32";
     Operation *redOp = nullptr;
     Value iterArg, stepTerm;
     if (isRed) {
-      if (!loop->hasAttr("kir.reassociate") ||
-          !loop.getResult(0).getType().isF32())
-        return false;
       iterArg = loop.getRegionIterArgs()[0];
       if (!iterArg.hasOneUse())
         return false;
@@ -3554,17 +3964,35 @@ struct OrderedLowerer {
       redOp = yVal.getDefiningOp();
       if (!redOp || redOp->getBlock() != loop.getBody())
         return false;
-      if (auto add = dyn_cast<arith::AddFOp>(redOp)) {
+      if (loop.getResult(0).getType().isF32() &&
+          loop->hasAttr("kir.reassociate")) {
+        if (auto add = dyn_cast<arith::AddFOp>(redOp)) {
+          if (isRvv &&
+              !compilerinfra::hasFastMath(redOp, arith::FastMathFlags::reassoc))
+            return false;
+          isAdd = true;
+          stepTerm = add.getLhs() == iterArg
+                         ? add.getRhs()
+                         : (add.getRhs() == iterArg ? add.getLhs() : Value{});
+        } else if (isa<arith::MaxNumFOp, arith::MaximumFOp>(redOp)) {
+          isAdd = false;
+          stepTerm = redOp->getOperand(0) == iterArg
+                         ? redOp->getOperand(1)
+                         : (redOp->getOperand(1) == iterArg ? redOp->getOperand(0)
+                                                            : Value{});
+        } else {
+          return false;
+        }
+      } else if (loop.getResult(0).getType().isSignlessInteger(32)) {
+        auto add = dyn_cast<arith::AddIOp>(redOp);
+        if (!add || add.getOverflowFlags() != arith::IntegerOverflowFlags::none)
+          return false;
         isAdd = true;
+        isIntRed = true;
+        redElemStr = "si32";
         stepTerm = add.getLhs() == iterArg
                        ? add.getRhs()
                        : (add.getRhs() == iterArg ? add.getLhs() : Value{});
-      } else if (isa<arith::MaxNumFOp, arith::MaximumFOp>(redOp)) {
-        isAdd = false;
-        stepTerm = redOp->getOperand(0) == iterArg
-                       ? redOp->getOperand(1)
-                       : (redOp->getOperand(1) == iterArg ? redOp->getOperand(0)
-                                                          : Value{});
       } else {
         return false;
       }
@@ -3574,18 +4002,21 @@ struct OrderedLowerer {
 
     auto vecElemOk = [](Type t) {
       return t.isF32() || t.isBF16() || t.isF16() || t.isIndex() ||
-             t.isInteger(1) || t.isInteger(32) || t.isInteger(64) ||
-             t.isUnsignedInteger(64);
+             t.isInteger(1) || t.isInteger(8) || t.isInteger(16) ||
+             t.isInteger(32) || t.isInteger(64) || t.isUnsignedInteger(64);
     };
     constexpr int64_t W = 16;
     Value ivOrig = loop.getInductionVar();
 
     llvm::DenseSet<Value> writtenViews;
+    int64_t storeAxisId = -1;
     for (Operation &bop : loop.getBody()->without_terminator()) {
       if (auto st = dyn_cast<memref::StoreOp>(bop)) {
         if (isRed || !isa<BlockArgument>(st.getMemref()))
           return false;
         writtenViews.insert(st.getMemref());
+        int64_t rank = cast<MemRefType>(st.getMemref().getType()).getRank();
+        storeAxisId = axesMap.at(st.getMemref())[rank - 1];
       }
     }
     if (!isRed && writtenViews.empty())
@@ -3599,13 +4030,17 @@ struct OrderedLowerer {
       if (isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
               arith::MaxNumFOp, arith::MaximumFOp, arith::MinNumFOp,
               arith::MinimumFOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
-              arith::AndIOp, arith::OrIOp, arith::XOrIOp>(bop))
+              arith::FloorDivSIOp, arith::DivSIOp, arith::DivUIOp,
+              arith::RemSIOp, arith::RemUIOp, arith::ShLIOp, arith::ShRSIOp,
+              arith::ShRUIOp, arith::MinSIOp, arith::MaxSIOp, arith::AndIOp,
+              arith::OrIOp, arith::XOrIOp>(bop))
         return vecElemOk(bop.getOperand(0).getType()) &&
                vecElemOk(bop.getOperand(1).getType());
       if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp,
-              math::RsqrtOp, arith::ExtFOp, arith::TruncFOp,
-              arith::IndexCastOp, arith::SIToFPOp, arith::UIToFPOp,
-              arith::FPToSIOp>(bop))
+              math::RsqrtOp, math::AbsFOp, math::FloorOp, arith::NegFOp,
+              arith::ExtFOp, arith::TruncFOp, arith::ExtUIOp, arith::ExtSIOp,
+              arith::TruncIOp, arith::BitcastOp, arith::IndexCastOp,
+              arith::SIToFPOp, arith::UIToFPOp, arith::FPToSIOp>(bop))
         return vecElemOk(bop.getOperand(0).getType());
       if (auto ci = dyn_cast<arith::CmpIOp>(bop)) {
         auto p = ci.getPredicate();
@@ -3629,11 +4064,130 @@ struct OrderedLowerer {
       return false;
     };
 
-    llvm::DenseSet<Value> dependsOnIv{ivOrig};
-    int64_t vecAxisId = -1;
+    auto lbStatic = staticIndexVal(fn, loop.getLowerBound());
+    auto ubStaticMax = maxStaticIndexVal(fn, loop.getUpperBound());
+    bool exact = isStaticMultipleOf(fn, loop.getLowerBound(), W) &&
+                 isStaticMultipleOf(fn, loop.getUpperBound(), W);
+    bool alignedNonnegLb = lbStatic && *lbStatic >= 0 && (*lbStatic % W == 0);
+
+    auto knownMultW = [&](auto &self, Value v, unsigned depth) -> bool {
+      if (!depth)
+        return false;
+      if (isStaticMultipleOf(fn, v, W))
+        return true;
+      if (auto add = v.getDefiningOp<arith::AddIOp>())
+        return self(self, add.getLhs(), depth - 1) &&
+               self(self, add.getRhs(), depth - 1);
+      if (auto sub = v.getDefiningOp<arith::SubIOp>())
+        return self(self, sub.getLhs(), depth - 1) &&
+               self(self, sub.getRhs(), depth - 1);
+      if (auto mul = v.getDefiningOp<arith::MulIOp>())
+        return self(self, mul.getLhs(), depth - 1) ||
+               self(self, mul.getRhs(), depth - 1);
+      return false;
+    };
+    auto knownNonneg = [&](auto &self, Value v, unsigned depth) -> bool {
+      if (!depth)
+        return false;
+      if (auto c = staticIndexVal(fn, v))
+        return *c >= 0;
+      if (auto ba = dyn_cast<BlockArgument>(v)) {
+        if (auto pFor = dyn_cast<scf::ForOp>(ba.getOwner()->getParentOp());
+            pFor && ba == pFor.getInductionVar())
+          return self(self, pFor.getLowerBound(), depth - 1) &&
+                 staticIndexVal(fn, pFor.getStep()).value_or(-1) > 0;
+      }
+      if (auto add = v.getDefiningOp<arith::AddIOp>())
+        return self(self, add.getLhs(), depth - 1) &&
+               self(self, add.getRhs(), depth - 1);
+      if (auto mul = v.getDefiningOp<arith::MulIOp>())
+        return self(self, mul.getLhs(), depth - 1) &&
+               self(self, mul.getRhs(), depth - 1);
+      if (auto *def = v.getDefiningOp();
+          def && isa<arith::FloorDivSIOp, arith::DivSIOp, arith::DivUIOp>(def))
+        return self(self, def->getOperand(0), depth - 1) &&
+               staticIndexVal(fn, def->getOperand(1)).value_or(-1) > 0;
+      if (auto *def = v.getDefiningOp();
+          def && isa<arith::RemSIOp, arith::RemUIOp>(def))
+        return self(self, def->getOperand(0), depth - 1) &&
+               staticIndexVal(fn, def->getOperand(1)).value_or(-1) > 0;
+      return false;
+    };
+    auto maxIdxBound = [&](auto &self, Value v,
+                           unsigned depth) -> std::optional<int64_t> {
+      if (!depth)
+        return std::nullopt;
+      if (v == ivOrig) {
+        if (ubStaticMax && *ubStaticMax > 0)
+          return *ubStaticMax - 1;
+        return std::nullopt;
+      }
+      if (auto c = staticIndexVal(fn, v))
+        return *c;
+      if (auto ba = dyn_cast<BlockArgument>(v)) {
+        if (auto pFor = dyn_cast<scf::ForOp>(ba.getOwner()->getParentOp());
+            pFor && ba == pFor.getInductionVar() &&
+            staticIndexVal(fn, pFor.getStep()) == 1) {
+          if (auto pUb = maxStaticIndexVal(fn, pFor.getUpperBound());
+              pUb && *pUb > 0)
+            return *pUb - 1;
+        }
+      }
+      if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+        auto a = self(self, add.getLhs(), depth - 1);
+        auto r = self(self, add.getRhs(), depth - 1);
+        int64_t s = 0;
+        if (a && r && !__builtin_add_overflow(*a, *r, &s))
+          return s;
+      }
+      if (auto mul = v.getDefiningOp<arith::MulIOp>()) {
+        if (knownNonneg(knownNonneg, mul.getLhs(), 6) &&
+            knownNonneg(knownNonneg, mul.getRhs(), 6)) {
+          auto a = self(self, mul.getLhs(), depth - 1);
+          auto r = self(self, mul.getRhs(), depth - 1);
+          int64_t p = 0;
+          if (a && r && *a >= 0 && *r >= 0 &&
+              !__builtin_mul_overflow(*a, *r, &p))
+            return p;
+        }
+      }
+      if (auto *def = v.getDefiningOp();
+          def &&
+          isa<arith::FloorDivSIOp, arith::DivSIOp, arith::DivUIOp>(def)) {
+        auto a = self(self, def->getOperand(0), depth - 1);
+        auto c = staticIndexVal(fn, def->getOperand(1));
+        if (a && c && *a >= 0 && *c > 0 &&
+            knownNonneg(knownNonneg, def->getOperand(0), 6))
+          return *a / *c;
+      }
+      if (auto *def = v.getDefiningOp();
+          def && isa<arith::RemSIOp, arith::RemUIOp>(def)) {
+        auto a = self(self, def->getOperand(0), depth - 1);
+        auto c = staticIndexVal(fn, def->getOperand(1));
+        if (c && *c > 0 && knownNonneg(knownNonneg, def->getOperand(0), 6))
+          return a && *a >= 0 ? std::min(*a, *c - 1) : (*c - 1);
+      }
+      return std::nullopt;
+    };
+
+    struct ValClass {
+      enum Kind { Uniform, Contiguous, Vec } kind = Uniform;
+      bool multW = false;
+      bool nonneg = false;
+    };
+    llvm::DenseMap<Value, ValClass> vClass;
+    vClass[ivOrig] = {ValClass::Contiguous, alignedNonnegLb, alignedNonnegLb};
+    auto getClass = [&](Value v) -> ValClass {
+      if (auto it = vClass.find(v); it != vClass.end())
+        return it->second;
+      return {ValClass::Uniform, knownMultW(knownMultW, v, 6),
+              knownNonneg(knownNonneg, v, 6)};
+    };
+
+    int64_t vecAxisId = storeAxisId;
     bool hasContigMem = false;
     bool needsIvIota = false;
-    SmallVector<Operation *, 4> contigMemOps;
+    llvm::DenseMap<Operation *, int64_t> contigMemAxes;
 
     for (Operation &bop : loop.getBody()->without_terminator()) {
       if (&bop == redOp)
@@ -3643,29 +4197,41 @@ struct OrderedLowerer {
       if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
         if (writtenViews.contains(ld.getMemref()))
           return false;
-        bool anyIv = llvm::any_of(
-            ld.getIndices(), [&](Value v) { return dependsOnIv.contains(v); });
-        if (!anyIv)
-          continue;
         Value mem = ld.getMemref();
         if (!isa<BlockArgument>(mem))
           return false;
+        bool allUniform = llvm::all_of(ld.getIndices(), [&](Value idx) {
+          return getClass(idx).kind == ValClass::Uniform;
+        });
+        if (allUniform) {
+          vClass[ld.getResult()] = {ValClass::Uniform, false, false};
+          continue;
+        }
         int64_t rank = cast<MemRefType>(mem.getType()).getRank();
-        if (ld.getIndices().empty() || ld.getIndices().back() != ivOrig ||
-            dimOf(mem, "cpu.strides", rank - 1) != 1 ||
-            dimOf(mem, "cpu.shape", rank - 1) < W ||
+        int64_t extent = dimOf(mem, "cpu.shape", rank - 1);
+        if (ld.getIndices().empty() ||
+            dimOf(mem, "cpu.strides", rank - 1) != 1 || extent < W ||
             !vecElemOk(ld.getResult().getType()) ||
-            llvm::any_of(ld.getIndices().drop_back(),
-                         [&](Value v) { return dependsOnIv.contains(v); }))
+            llvm::any_of(ld.getIndices().drop_back(), [&](Value idx) {
+              return getClass(idx).kind != ValClass::Uniform;
+            }))
+          return false;
+        ValClass backCl = getClass(ld.getIndices().back());
+        if (backCl.kind != ValClass::Contiguous)
+          return false;
+        bool directBounded = ld.getIndices().back() == ivOrig &&
+                             (exact || !ubStaticMax || *ubStaticMax <= extent);
+        bool exprBounded = exact && backCl.nonneg &&
+                           maxIdxBound(maxIdxBound, ld.getIndices().back(), 8)
+                                   .value_or(extent) < extent;
+        if (!directBounded && !exprBounded)
           return false;
         int64_t ax = axesMap.at(mem)[rank - 1];
         if (vecAxisId < 0)
           vecAxisId = ax;
-        else if (vecAxisId != ax)
-          return false;
         hasContigMem = true;
-        contigMemOps.push_back(&bop);
-        dependsOnIv.insert(ld.getResult());
+        contigMemAxes[&bop] = ax;
+        vClass[ld.getResult()] = {ValClass::Vec, false, false};
         continue;
       }
       if (auto st = dyn_cast<memref::StoreOp>(bop)) {
@@ -3675,8 +4241,9 @@ struct OrderedLowerer {
             dimOf(mem, "cpu.strides", rank - 1) != 1 ||
             dimOf(mem, "cpu.shape", rank - 1) < W ||
             !vecElemOk(st.getValue().getType()) ||
-            llvm::any_of(st.getIndices().drop_back(),
-                         [&](Value v) { return dependsOnIv.contains(v); }))
+            llvm::any_of(st.getIndices().drop_back(), [&](Value idx) {
+              return getClass(idx).kind != ValClass::Uniform;
+            }))
           return false;
         int64_t ax = axesMap.at(mem)[rank - 1];
         if (vecAxisId < 0)
@@ -3684,11 +4251,12 @@ struct OrderedLowerer {
         else if (vecAxisId != ax)
           return false;
         hasContigMem = true;
-        contigMemOps.push_back(&bop);
+        contigMemAxes[&bop] = ax;
         continue;
       }
       if (auto ifOp = dyn_cast<scf::IfOp>(bop)) {
-        if (ifOp.getNumResults() != 1 || ifOp.getElseRegion().empty() ||
+        if (activeLanes != 1 || ifOp.getNumResults() != 1 ||
+            ifOp.getElseRegion().empty() ||
             isa<ShapedType>(ifOp.getResult(0).getType()) ||
             !vecElemOk(ifOp.getResult(0).getType()))
           return false;
@@ -3701,48 +4269,143 @@ struct OrderedLowerer {
               continue;
             if (!pureVecOpOk(sub))
               return false;
-            if (llvm::is_contained(sub.getOperands(), ivOrig))
-              needsIvIota = true;
+            for (Value o : sub.getOperands())
+              if (getClass(o).kind == ValClass::Contiguous)
+                needsIvIota = true;
           }
           return true;
         };
         if (!checkBranch(ifOp.thenBlock()) || !checkBranch(ifOp.elseBlock()))
           return false;
-        if (ifOp.getCondition() == ivOrig)
+        if (getClass(ifOp.getCondition()).kind == ValClass::Contiguous)
           needsIvIota = true;
-        dependsOnIv.insert(ifOp.getResult(0));
+        vClass[ifOp.getResult(0)] = {ValClass::Vec, false, false};
         continue;
       }
       if (bop.getNumRegions() != 0)
         return false;
-      if (isa<memref::DimOp, arith::ConstantOp, arith::ConstantIndexOp>(bop))
+      if (isa<memref::DimOp, arith::ConstantOp, arith::ConstantIndexOp>(bop)) {
+        Value r = bop.getResult(0);
+        vClass[r] = {ValClass::Uniform, knownMultW(knownMultW, r, 2),
+                     knownNonneg(knownNonneg, r, 2)};
         continue;
-      bool anyIv = llvm::any_of(
-          bop.getOperands(), [&](Value v) { return dependsOnIv.contains(v); });
-      if (!anyIv)
+      }
+      if (bop.getNumResults() != 1 ||
+          isa<ShapedType>(bop.getResult(0).getType()))
+        return false;
+      Value res = bop.getResult(0);
+      if (isa<arith::FloorDivSIOp, arith::DivSIOp, arith::DivUIOp>(bop) &&
+          res.getType().isIndex()) {
+        ValClass lc = getClass(bop.getOperand(0));
+        ValClass rc = getClass(bop.getOperand(1));
+        auto rhsC = staticIndexVal(fn, bop.getOperand(1));
+        if (lc.kind == ValClass::Uniform && rc.kind == ValClass::Uniform) {
+          vClass[res] = {ValClass::Uniform, false,
+                         lc.nonneg && rhsC.value_or(-1) > 0};
+          continue;
+        }
+        if (rhsC && *rhsC >= W && (*rhsC % W == 0) &&
+            lc.kind == ValClass::Contiguous && lc.multW &&
+            (isa<arith::FloorDivSIOp>(bop) || lc.nonneg)) {
+          vClass[res] = {ValClass::Uniform, false, lc.nonneg};
+          continue;
+        }
+      }
+      if (isa<arith::RemSIOp, arith::RemUIOp>(bop) && res.getType().isIndex()) {
+        ValClass lc = getClass(bop.getOperand(0));
+        ValClass rc = getClass(bop.getOperand(1));
+        auto rhsC = staticIndexVal(fn, bop.getOperand(1));
+        if (lc.kind == ValClass::Uniform && rc.kind == ValClass::Uniform) {
+          vClass[res] = {ValClass::Uniform, false,
+                         lc.nonneg && rhsC.value_or(-1) > 0};
+          continue;
+        }
+        if (rhsC && *rhsC >= W && (*rhsC % W == 0) &&
+            lc.kind == ValClass::Contiguous && lc.multW && lc.nonneg) {
+          vClass[res] = {ValClass::Contiguous, true, true};
+          continue;
+        }
+      }
+      if (auto add = dyn_cast<arith::AddIOp>(bop);
+          add && res.getType().isIndex()) {
+        ValClass lc = getClass(add.getLhs()), rc = getClass(add.getRhs());
+        if (lc.kind == ValClass::Uniform && rc.kind == ValClass::Uniform) {
+          vClass[res] = {ValClass::Uniform, lc.multW && rc.multW,
+                         lc.nonneg && rc.nonneg};
+          continue;
+        }
+        if ((lc.kind == ValClass::Contiguous && rc.kind == ValClass::Uniform) ||
+            (lc.kind == ValClass::Uniform && rc.kind == ValClass::Contiguous)) {
+          vClass[res] = {ValClass::Contiguous, lc.multW && rc.multW,
+                         lc.nonneg && rc.nonneg};
+          continue;
+        }
+      }
+      if (auto sub = dyn_cast<arith::SubIOp>(bop);
+          sub && res.getType().isIndex()) {
+        ValClass lc = getClass(sub.getLhs()), rc = getClass(sub.getRhs());
+        if (lc.kind == ValClass::Uniform && rc.kind == ValClass::Uniform) {
+          vClass[res] = {ValClass::Uniform, lc.multW && rc.multW, false};
+          continue;
+        }
+        if (lc.kind == ValClass::Contiguous && rc.kind == ValClass::Uniform) {
+          vClass[res] = {ValClass::Contiguous, lc.multW && rc.multW, false};
+          continue;
+        }
+      }
+      bool allUniform = llvm::all_of(bop.getOperands(), [&](Value opr) {
+        return getClass(opr).kind == ValClass::Uniform;
+      });
+      if (allUniform) {
+        if (!pureVecOpOk(bop))
+          return false;
+        bool mw = false, nn = false;
+        if (auto mul = dyn_cast<arith::MulIOp>(bop);
+            mul && res.getType().isIndex()) {
+          ValClass lc = getClass(mul.getLhs()), rc = getClass(mul.getRhs());
+          mw = lc.multW || rc.multW;
+          nn = lc.nonneg && rc.nonneg;
+        }
+        vClass[res] = {ValClass::Uniform, mw, nn};
         continue;
+      }
       if (!pureVecOpOk(bop))
         return false;
-      if (llvm::is_contained(bop.getOperands(), ivOrig))
-        needsIvIota = true;
-      dependsOnIv.insert(bop.getResult(0));
+      for (Value opr : bop.getOperands())
+        if (getClass(opr).kind == ValClass::Contiguous)
+          needsIvIota = true;
+      vClass[res] = {ValClass::Vec, false, false};
     }
+    if (isRed && getClass(stepTerm).kind == ValClass::Contiguous)
+      needsIvIota = true;
     if (!hasContigMem || vecAxisId < 0)
       return false;
+    if (checkOnly)
+      return exact;
 
-    auto vecTyStr = [&](StringRef elemSp) {
+    auto *jp = (inOwnerInvPrecompute || useOwnerInvCache) &&
+                       ownerInvPlan.jPlans.count(loop.getOperation())
+                   ? &ownerInvPlan.jPlans[loop.getOperation()]
+                   : nullptr;
+    const bool preBuild = inOwnerInvPrecompute && jp != nullptr;
+    const bool preUse = useOwnerInvCache && jp != nullptr;
+    if (preBuild || preUse)
+      needsIvIota = true;
+
+    auto vecTyForAx = [&](StringRef elemSp, int64_t axId) {
       return "!weft_kernel.value<" + elemSp.str() + ",[" + std::to_string(W) +
-             "],[" + std::to_string(vecAxisId) + "]>";
+             "],[" + std::to_string(axId) + "]>";
     };
-    const std::string f32VecTy = vecTyStr("f32");
+    auto vecTyStr = [&](StringRef elemSp) {
+      return vecTyForAx(elemSp, vecAxisId);
+    };
+    const std::string redVecTy = vecTyStr(redElemStr);
     const std::string i1VecTy = vecTyStr("i1");
     const std::string si64VecTy = vecTyStr("si64");
 
     TaskTerm lbTerm = lanes[laneStart].at(loop.getLowerBound());
     TaskTerm ubTerm = lanes[laneStart].at(loop.getUpperBound());
     TaskTerm c0 = idx(0), c1 = idx(1), cW = idx(W);
-    bool exact = isStaticMultipleOf(fn, loop.getLowerBound(), W) &&
-                 isStaticMultipleOf(fn, loop.getUpperBound(), W);
     TaskTerm vecEnd = ubTerm;
     if (!exact) {
       TaskTerm span = bin("sub", ubTerm, lbTerm, "index");
@@ -3753,24 +4416,56 @@ struct OrderedLowerer {
       vecEnd = bin("add", lbTerm, vecSpan, "index");
     }
 
-    // Hoist loop-invariant 1D row slices (admit=false) for contiguous accesses.
-    llvm::DenseMap<Operation *, std::pair<TaskTerm, std::string>> hoistedSlices;
-    for (Operation *mOp : contigMemOps) {
-      Value mem = isa<memref::LoadOp>(mOp) ? cast<memref::LoadOp>(mOp).getMemref()
-                                           : cast<memref::StoreOp>(mOp).getMemref();
+    // Hoist loop-invariant 1D row slices (admit=false) per active lane for
+    // contiguous accesses whose prefix coordinates are defined outside loop.
+    struct HoistedSliceSet {
+      SmallVector<TaskTerm, 16> rowSlices;
+      std::string subSlTy;
+      bool sharedAcrossLanes = false;
+    };
+    llvm::DenseMap<Operation *, HoistedSliceSet> hoistedSlices;
+    for (auto &[mOp, ax] : contigMemAxes) {
+      (void)ax;
+      if (preBuild && !jp->jInvOps.contains(mOp))
+        continue;
+      if (preUse && jp->jInvOps.contains(mOp))
+        continue;
+      Value mem = isa<memref::LoadOp>(mOp)
+                      ? cast<memref::LoadOp>(mOp).getMemref()
+                      : cast<memref::StoreOp>(mOp).getMemref();
       ValueRange idxs = isa<memref::LoadOp>(mOp)
                             ? cast<memref::LoadOp>(mOp).getIndices()
                             : cast<memref::StoreOp>(mOp).getIndices();
+      bool prefixOutside = llvm::all_of(idxs.drop_back(), [&](Value cVal) {
+        return loop.isDefinedOutsideOfLoop(cVal);
+      });
+      if (!prefixOutside)
+        continue;
       int64_t rank = cast<MemRefType>(mem.getType()).getRank();
-      TaskTerm rowSl =
-          sliceView(laneStart, mem, idxs.drop_back(), rank - 1, false);
-      std::string subSlTy = rowSl.type;
-      if (auto brk = subSlTy.rfind(">,["); brk != std::string::npos) {
-        auto cls = subSlTy.find(']', brk + 2);
-        subSlTy.replace(brk + 2, cls - (brk + 2) + 1,
-                        "[" + std::to_string(W) + "]");
+      bool shared = activeLanes > 1 && llvm::all_of(idxs.drop_back(), [&](Value cVal) {
+        Value v0 = lanes[laneStart].at(cVal).v;
+        for (int64_t l = laneStart + 1; l < laneStart + activeLanes; ++l)
+          if (lanes[l].at(cVal).v != v0)
+            return false;
+        return true;
+      });
+      HoistedSliceSet hs;
+      hs.sharedAcrossLanes = shared;
+      int64_t sliceCount = shared ? 1 : activeLanes;
+      for (int64_t s = 0; s < sliceCount; ++s) {
+        TaskTerm rowSl =
+            sliceView(laneStart + s, mem, idxs.drop_back(), rank - 1, false);
+        if (s == 0) {
+          hs.subSlTy = rowSl.type;
+          if (auto brk = hs.subSlTy.rfind(">,["); brk != std::string::npos) {
+            auto cls = hs.subSlTy.find(']', brk + 2);
+            hs.subSlTy.replace(brk + 2, cls - (brk + 2) + 1,
+                               "[" + std::to_string(W) + "]");
+          }
+        }
+        hs.rowSlices.push_back(rowSl);
       }
-      hoistedSlices[mOp] = {rowSl, subSlTy};
+      hoistedSlices[mOp] = std::move(hs);
     }
 
     TaskTerm iotaW64;
@@ -3787,13 +4482,16 @@ struct OrderedLowerer {
     SmallVector<Value> vForOps{lbTerm.v, vecEnd.v, cW.v};
     SmallVector<Attribute> vIterTys;
     SmallVector<Type> vResTys;
-    if (isRed) {
-      TaskTerm identS =
-          isAdd ? lit("0.0", "f32") : lit("0xFF800000", "f32");
-      TaskTerm identV = newVec(identS, f32VecTy);
-      vForOps.push_back(identV.v);
-      vIterTys.push_back(b.getStringAttr(f32VecTy));
-      vResTys.push_back(b.getIndexType());
+    if (isRed && !preBuild) {
+      TaskTerm identS = isIntRed ? lit("0", "si32")
+                        : isAdd  ? lit("0.0", "f32")
+                                 : lit("0xFF800000", "f32");
+      TaskTerm identV = newVec(identS, redVecTy);
+      for (int64_t s = 0; s < activeLanes; ++s) {
+        vForOps.push_back(identV.v);
+        vIterTys.push_back(b.getStringAttr(redVecTy));
+        vResTys.push_back(b.getIndexType());
+      }
     }
 
     Operation *vFor =
@@ -3802,23 +4500,31 @@ struct OrderedLowerer {
     {
       Block &vBb = vFor->getRegion(0).emplaceBlock();
       TaskTerm ivVec{vBb.addArgument(b.getIndexType(), loc), "index"};
-      TaskTerm vAccIter;
-      if (isRed)
-        vAccIter = {vBb.addArgument(b.getIndexType(), loc), f32VecTy};
+      SmallVector<TaskTerm, 16> vAccIters;
+      if (isRed && !preBuild) {
+        for (int64_t s = 0; s < activeLanes; ++s)
+          vAccIters.push_back({vBb.addArgument(b.getIndexType(), loc), redVecTy});
+      }
       OpBuilder::InsertionGuard g(b);
       b.setInsertionPointToEnd(&vBb);
 
-      llvm::DenseMap<Value, TaskTerm> vMap;
-      if (needsIvIota)
-        vMap[ivOrig] = bin("add", iotaW64, castOp(ivVec, "si64"), si64VecTy);
+      SmallVector<llvm::DenseMap<Value, TaskTerm>, 16> vMaps(activeLanes);
+      for (int64_t s = 0; s < activeLanes; ++s)
+        vMaps[s][ivOrig] = ivVec;
 
       auto isVecTerm = [](const TaskTerm &t) {
         return StringRef(t.type).starts_with("!weft_kernel.value<");
       };
-      auto getTerm = [&](Value orig) -> TaskTerm {
-        if (auto it = vMap.find(orig); it != vMap.end())
+      auto getRawTerm = [&](int64_t s, Value orig) -> TaskTerm {
+        if (auto it = vMaps[s].find(orig); it != vMaps[s].end())
           return it->second;
-        return lanes[laneStart].at(orig);
+        return lanes[laneStart + s].at(orig);
+      };
+      auto getForVecContext = [&](int64_t s, Value orig) -> TaskTerm {
+        TaskTerm t = getRawTerm(s, orig);
+        if (!isVecTerm(t) && getClass(orig).kind == ValClass::Contiguous)
+          return bin("add", iotaW64, castOp(t, "si64"), si64VecTy);
+        return t;
       };
       auto asVec = [&](TaskTerm t, StringRef targetVecTy) -> TaskTerm {
         if (isVecTerm(t))
@@ -3832,8 +4538,19 @@ struct OrderedLowerer {
         }
         return ty;
       };
+      auto opSharedAcrossOwners = [&](Operation &bop) -> bool {
+        if (activeLanes <= 1)
+          return false;
+        for (Value opr : bop.getOperands()) {
+          Value v0 = getRawTerm(0, opr).v;
+          for (int64_t s = 1; s < activeLanes; ++s)
+            if (getRawTerm(s, opr).v != v0)
+              return false;
+        }
+        return true;
+      };
 
-      auto lowerVecPureOp = [&](Operation &bop,
+      auto lowerVecPureOp = [&](int64_t s, Operation &bop, bool forceScalar,
                                 std::optional<TaskTerm> guardMask) -> TaskTerm {
         StringRef opN = bop.getName().getStringRef();
         StringRef opK = bop.getName().stripDialect();
@@ -3849,56 +4566,114 @@ struct OrderedLowerer {
                        scalarType(c.getType()));
           return lit(stripTypeSuffix(c.getValue()), scalarType(c.getType()));
         }
-        std::string resElem = scalarType(bop.getResult(0).getType());
-        if (resElem == "index")
-          resElem = "si64";
+        auto fetchOpr = [&](Value opr) {
+          return forceScalar ? getRawTerm(s, opr) : getForVecContext(s, opr);
+        };
+        Type resType = bop.getResult(0).getType();
+        std::string resSc = scalarType(resType);
+        std::string resElem = resSc == "index" ? std::string("si64") : resSc;
         std::string resVTy = vecTyStr(resElem);
-        if (isa<arith::ExtFOp, arith::TruncFOp, arith::IndexCastOp,
-                arith::SIToFPOp, arith::UIToFPOp, arith::FPToSIOp>(bop)) {
-          TaskTerm in = getTerm(bop.getOperand(0));
-          if (isa<arith::UIToFPOp>(bop)) {
-            Type inEl = bop.getOperand(0).getType();
-            if (!inEl.isInteger(1)) {
-              std::string uSc =
-                  "ui" + std::to_string(inEl.isIndex()
-                                            ? 64
-                                            : inEl.getIntOrFloatBitWidth());
-              in = castOp(in, isVecTerm(in) ? vecTyStr(uSc) : uSc);
+
+        if (opN == "arith.bitcast") {
+          TaskTerm in = fetchOpr(bop.getOperand(0));
+          std::string dst = isVecTerm(in) ? resVTy : resSc;
+          Value v = makeOp(b, loc, "task_cast", {in.v}, {b.getIndexType()},
+                           {b.getNamedAttr("op_kind", b.getStringAttr("bitcast")),
+                            b.getNamedAttr("in_type", b.getStringAttr(in.type)),
+                            b.getNamedAttr("val_type", b.getStringAttr(dst))})
+                        ->getResult(0);
+          return {v, dst};
+        }
+        if (isa<arith::ExtUIOp, arith::ExtSIOp, arith::TruncIOp,
+                arith::UIToFPOp, arith::ShRUIOp, arith::DivUIOp,
+                arith::RemUIOp>(bop)) {
+          TaskTerm a = fetchOpr(bop.getOperand(0));
+          auto toUnsigned = [&](TaskTerm term, Type origTy) -> TaskTerm {
+            if (origTy.isInteger(1))
+              return term;
+            std::string uSc =
+                "ui" + std::to_string(origTy.isIndex()
+                                          ? 64
+                                          : origTy.getIntOrFloatBitWidth());
+            return castOp(term, isVecTerm(term) ? vecTyStr(uSc) : uSc);
+          };
+          if (!isa<arith::ExtSIOp, arith::TruncIOp>(bop))
+            a = toUnsigned(a, bop.getOperand(0).getType());
+          if (bop.getNumOperands() == 2) {
+            TaskTerm r = fetchOpr(bop.getOperand(1));
+            bool vec = isVecTerm(a) || isVecTerm(r);
+            r = toUnsigned(r, bop.getOperand(1).getType());
+            std::string uVTy =
+                vec ? vecTyStr("ui" + std::to_string(resType.isIndex()
+                                                         ? 64
+                                                         : resType.getIntOrFloatBitWidth()))
+                    : a.type;
+            if (vec) {
+              a = asVec(a, uVTy);
+              r = asVec(r, uVTy);
             }
+            StringRef kind = isa<arith::ShRUIOp>(bop)  ? "shr"
+                             : isa<arith::DivUIOp>(bop) ? "div"
+                                                        : "mod";
+            a = bin(kind, a, r, uVTy);
           }
+          std::string dst = isVecTerm(a) ? resVTy : resSc;
+          if (isa<arith::ExtSIOp>(bop) && bop.getOperand(0).getType().isInteger(1)) {
+            TaskTerm z = isVecTerm(a) ? newVec(lit("0", resElem), resVTy)
+                                      : lit("0", resSc);
+            return bin("sub", z, castOp(a, dst), dst);
+          }
+          return castOp(a, dst);
+        }
+        if (isa<arith::ExtFOp, arith::TruncFOp, arith::IndexCastOp,
+                arith::SIToFPOp, arith::FPToSIOp>(bop)) {
+          TaskTerm in = fetchOpr(bop.getOperand(0));
           if (!isVecTerm(in))
-            return castOp(in, scalarType(bop.getResult(0).getType()));
-          if (in.type == resVTy)
-            return in;
+            return castOp(in, resSc);
           return castOp(in, resVTy);
         }
         if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp,
-                math::RsqrtOp>(bop)) {
-          TaskTerm in = getTerm(bop.getOperand(0));
+                math::RsqrtOp, math::AbsFOp, math::FloorOp,
+                arith::NegFOp>(bop)) {
+          TaskTerm in = fetchOpr(bop.getOperand(0));
           if (guardMask && isVecTerm(in) &&
               isa<math::LogOp, math::SqrtOp, math::RsqrtOp>(bop)) {
             TaskTerm oneV = newVec(lit("1.0", "f32"), in.type);
             in = sel(*guardMask, in, oneV, in.type);
           }
-          return unaryOp(opK, in);
+          if (isa<math::Exp2Op>(bop) && isRvv) {
+            TaskTerm cLn2 = lit("0.693147182", "f32");
+            TaskTerm scaled =
+                bin("mul", in, isVecTerm(in) ? newVec(cLn2, in.type) : cLn2,
+                    in.type);
+            return unaryOp("exp", scaled);
+          }
+          StringRef uKind = intentdsl::kir::weftMathKind(opN);
+          if (uKind.empty())
+            uKind = opN == "arith.negf" ? StringRef("neg") : opK;
+          return unaryOp(uKind, in);
         }
         if (auto selOp = dyn_cast<arith::SelectOp>(bop)) {
-          TaskTerm cT = getTerm(selOp.getCondition());
-          TaskTerm tT = getTerm(selOp.getTrueValue());
-          TaskTerm fT = getTerm(selOp.getFalseValue());
+          TaskTerm cT = fetchOpr(selOp.getCondition());
+          TaskTerm tT = fetchOpr(selOp.getTrueValue());
+          TaskTerm fT = fetchOpr(selOp.getFalseValue());
           if (isVecTerm(cT) || isVecTerm(tT) || isVecTerm(fT))
             return sel(asVec(cT, i1VecTy), asVec(tT, resVTy), asVec(fT, resVTy),
                        resVTy);
-          return sel(cT, tT, fT, scalarType(bop.getResult(0).getType()));
+          return sel(cT, tT, fT, resSc);
         }
         if (auto ci = dyn_cast<arith::CmpIOp>(bop)) {
-          TaskTerm a = getTerm(ci.getLhs()), r = getTerm(ci.getRhs());
+          TaskTerm a = fetchOpr(ci.getLhs()), r = fetchOpr(ci.getRhs());
           bool vec = isVecTerm(a) || isVecTerm(r);
           if (vec) {
             if (a.type == "index")
               a = castOp(a, "si64");
             if (r.type == "index")
               r = castOp(r, "si64");
+            std::string opVTy =
+                vecTyStr(elemOfVecTy(isVecTerm(a) ? a.type : r.type));
+            a = asVec(a, opVTy);
+            r = asVec(r, opVTy);
           } else if (a.type == "index" &&
                      ci.getPredicate() != arith::CmpIPredicate::eq &&
                      ci.getPredicate() != arith::CmpIPredicate::ne) {
@@ -3921,62 +4696,207 @@ struct OrderedLowerer {
           return cmp(pred, a, r, vec ? StringRef(i1VecTy) : StringRef("i1"));
         }
         if (auto cf = dyn_cast<arith::CmpFOp>(bop)) {
-          TaskTerm a = getTerm(cf.getLhs()), r = getTerm(cf.getRhs());
+          TaskTerm a = fetchOpr(cf.getLhs()), r = fetchOpr(cf.getRhs());
           bool vec = isVecTerm(a) || isVecTerm(r);
-          return cmp(floatPredicate(cf.getPredicate()), a, r, vec ? StringRef(i1VecTy) : StringRef("i1"));
+          if (vec) {
+            std::string opVTy =
+                vecTyStr(elemOfVecTy(isVecTerm(a) ? a.type : r.type));
+            a = asVec(a, opVTy);
+            r = asVec(r, opVTy);
+          }
+          return cmp(floatPredicate(cf.getPredicate()), a, r,
+                     vec ? StringRef(i1VecTy) : StringRef("i1"));
         }
-        TaskTerm a = getTerm(bop.getOperand(0)), r = getTerm(bop.getOperand(1));
+        if (isa<arith::MinSIOp, arith::MaxSIOp>(bop)) {
+          TaskTerm x = fetchOpr(bop.getOperand(0)),
+                   y = fetchOpr(bop.getOperand(1));
+          bool vec = isVecTerm(x) || isVecTerm(y);
+          if (vec) {
+            if (x.type == "index")
+              x = castOp(x, "si64");
+            if (y.type == "index")
+              y = castOp(y, "si64");
+            TaskTerm vx = asVec(x, resVTy), vy = asVec(y, resVTy);
+            return sel(cmp(isa<arith::MinSIOp>(bop) ? "lt" : "gt", vx, vy,
+                           i1VecTy),
+                       vx, vy, resVTy);
+          }
+          TaskTerm sx = x.type == "index" ? castOp(x, "si64") : x;
+          TaskTerm sy = y.type == "index" ? castOp(y, "si64") : y;
+          return sel(cmp(isa<arith::MinSIOp>(bop) ? "lt" : "gt", sx, sy, "i1"),
+                     x, y, x.type);
+        }
+        TaskTerm a = fetchOpr(bop.getOperand(0)), r = fetchOpr(bop.getOperand(1));
         bool vec = isVecTerm(a) || isVecTerm(r);
         if (vec) {
           if (a.type == "index")
             a = castOp(a, "si64");
           if (r.type == "index")
             r = castOp(r, "si64");
+        } else if (resType.isIndex() &&
+                   (opN == "arith.divsi" || opN == "arith.remsi" ||
+                    opN == "arith.shrsi")) {
+          StringRef sTok = opN == "arith.divsi"   ? "div"
+                           : opN == "arith.remsi" ? "mod"
+                                                  : "shr";
+          return castOp(
+              bin(sTok, castOp(a, "si64"), castOp(r, "si64"), "si64"),
+              "index");
         }
         StringRef tok = llvm::StringSwitch<StringRef>(opN)
                             .Cases("arith.addf", "arith.addi", "add")
                             .Cases("arith.subf", "arith.subi", "sub")
                             .Cases("arith.mulf", "arith.muli", "mul")
-                            .Case("arith.divf", "div")
+                            .Cases("arith.divf", "arith.floordivsi",
+                                   "arith.divsi", "div")
+                            .Case("arith.remsi", "mod")
+                            .Case("arith.shli", "shl")
+                            .Case("arith.shrsi", "shr")
                             .Cases("arith.maxnumf", "arith.maximumf", "max")
                             .Cases("arith.minnumf", "arith.minimumf", "min")
                             .Case("arith.andi", "and")
                             .Case("arith.ori", "or")
                             .Case("arith.xori", "xor")
                             .Default("add");
-        std::string outTy =
-            vec ? vecTyStr(elemOfVecTy(isVecTerm(a) ? a.type : r.type))
-                : a.type;
-        return lowerBinary(*this, bop, tok, a, r, outTy);
+        if (vec) {
+          std::string outTy =
+              vecTyStr(elemOfVecTy(isVecTerm(a) ? a.type : r.type));
+          return lowerBinary(*this, bop, tok, asVec(a, outTy), asVec(r, outTy),
+                             outTy);
+        }
+        return lowerBinary(*this, bop, tok, a, r, a.type);
+      };
+
+      TaskTerm preMaskVec;
+      if (preBuild || preUse)
+        preMaskVec = newVec(cmp("eq", c1, c1, "i1"), i1VecTy);
+      auto emitPreJOff = [&](int64_t J) {
+        TaskTerm gIv = getRawTerm(0, ownerInvPlan.gLoop.getInductionVar());
+        TaskTerm baseIdx =
+            bin("add", bin("mul", gIv, idx(J), "index"), ivVec, "index");
+        return bin("add", iotaW64, castOp(baseIdx, "si64"), si64VecTy);
+      };
+      auto maybeStorePreJ = [&](Value origRes) {
+        if (!preBuild)
+          return;
+        if (Value dstPtr = jp->jBufs.lookup(origRes)) {
+          std::string elemSp = scalarType(origRes.getType());
+          std::string dstVTy = vecTyStr(elemSp);
+          std::string ptrTy = "!weft_kernel.pointer<" + elemSp + ">";
+          TaskTerm valVec = asVec(getForVecContext(0, origRes), dstVTy);
+          TaskTerm pOff = emitPreJOff(jp->J);
+          makeOp(b, loc, "task_ptr_store",
+                 {dstPtr, pOff.v, preMaskVec.v, valVec.v}, {},
+                 {b.getNamedAttr("ptr_type", b.getStringAttr(ptrTy)),
+                  b.getNamedAttr("val_type", b.getStringAttr(dstVTy))});
+        }
       };
 
       for (Operation &bop : loop.getBody()->without_terminator()) {
         if (&bop == redOp)
           continue;
-        if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
-          if (auto it = hoistedSlices.find(&bop); it != hoistedSlices.end()) {
-            std::string vTy = vecTyStr(scalarType(ld.getType()));
-            Value val =
-                makeOp(b, loc, "task_subview", {it->second.first.v, ivVec.v},
+        if (preBuild && !jp->jInvOps.contains(&bop))
+          continue;
+        if (preUse && jp->jInvOps.contains(&bop)) {
+          Value rOrig = bop.getResult(0);
+          if (Value srcPtr = jp->jBufs.lookup(rOrig)) {
+            std::string elemSp = scalarType(rOrig.getType());
+            std::string dstVTy = vecTyStr(elemSp);
+            std::string ptrTy = "!weft_kernel.pointer<" + elemSp + ">";
+            TaskTerm zeroVec = newVec(
+                lit(rOrig.getType().isF32() ? "0.0" : "0", elemSp), dstVTy);
+            TaskTerm pOff = emitPreJOff(jp->J);
+            Value ld =
+                makeOp(b, loc, "task_ptr_load",
+                       {srcPtr, pOff.v, preMaskVec.v, zeroVec.v},
                        {b.getIndexType()},
-                       {b.getNamedAttr("static_extent", b.getI64IntegerAttr(W)),
-                        b.getNamedAttr("slice_type",
-                                       b.getStringAttr(it->second.first.type)),
-                        b.getNamedAttr("val_type", b.getStringAttr(vTy)),
-                        b.getNamedAttr("admit", b.getBoolAttr(true))})
+                       {b.getNamedAttr("ptr_type", b.getStringAttr(ptrTy)),
+                        b.getNamedAttr("val_type", b.getStringAttr(dstVTy))})
                     ->getResult(0);
-            vMap[ld.getResult()] = {val, vTy};
-          } else {
-            vMap[ld.getResult()] = sliceView(laneStart, ld.getMemref(),
-                                             ld.getIndices(), -1, true,
-                                             scalarType(ld.getType()));
+            TaskTerm outT{ld, dstVTy};
+            for (int64_t dstS = 0; dstS < activeLanes; ++dstS)
+              vMaps[dstS][rOrig] = outT;
           }
           continue;
         }
+        if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
+          bool shared = opSharedAcrossOwners(bop);
+          int64_t count = shared ? 1 : activeLanes;
+          if (auto axIt = contigMemAxes.find(&bop);
+              axIt != contigMemAxes.end()) {
+            int64_t srcAx = axIt->second;
+            std::string elemSp = scalarType(ld.getType());
+            std::string srcVTy = vecTyForAx(elemSp, srcAx);
+            std::string dstVTy = vecTyStr(elemSp);
+            Value mem = ld.getMemref();
+            int64_t rank = cast<MemRefType>(mem.getType()).getRank();
+            auto hsIt = hoistedSlices.find(&bop);
+            for (int64_t s = 0; s < count; ++s) {
+              TaskTerm rowSl;
+              if (hsIt != hoistedSlices.end()) {
+                rowSl = hsIt->second.rowSlices[hsIt->second.sharedAcrossLanes ? 0 : s];
+              } else {
+                SmallVector<Value, 4> pfxVals;
+                for (Value idx : ld.getIndices().drop_back())
+                  pfxVals.push_back(getRawTerm(s, idx).v);
+                rowSl = sliceViewWithVals(laneStart + s, mem, pfxVals,
+                                          rank - 1, false);
+              }
+              Value offV = getRawTerm(s, ld.getIndices().back()).v;
+              Value val =
+                  makeOp(b, loc, "task_subview", {rowSl.v, offV},
+                         {b.getIndexType()},
+                         {b.getNamedAttr("static_extent",
+                                         b.getI64IntegerAttr(W)),
+                          b.getNamedAttr("slice_type",
+                                         b.getStringAttr(rowSl.type)),
+                          b.getNamedAttr("val_type", b.getStringAttr(srcVTy)),
+                          b.getNamedAttr("admit", b.getBoolAttr(true))})
+                      ->getResult(0);
+              TaskTerm outT{val, srcVTy};
+              if (srcAx != vecAxisId) {
+                Value rsh =
+                    makeOp(b, loc, "task_reshape", {val}, {b.getIndexType()},
+                           {b.getNamedAttr("order",
+                                           b.getDenseI64ArrayAttr({srcAx})),
+                            b.getNamedAttr("in_type", b.getStringAttr(srcVTy)),
+                            b.getNamedAttr("val_type",
+                                           b.getStringAttr(dstVTy))})
+                        ->getResult(0);
+                outT = {rsh, dstVTy};
+              }
+              if (shared) {
+                for (int64_t dstS = 0; dstS < activeLanes; ++dstS)
+                  vMaps[dstS][ld.getResult()] = outT;
+              } else {
+                vMaps[s][ld.getResult()] = outT;
+              }
+            }
+          } else {
+            for (int64_t s = 0; s < count; ++s) {
+              SmallVector<Value, 4> cVals;
+              for (Value idx : ld.getIndices())
+                cVals.push_back(getRawTerm(s, idx).v);
+              TaskTerm outT =
+                  sliceViewWithVals(laneStart + s, ld.getMemref(), cVals, -1,
+                                    true, scalarType(ld.getType()));
+              if (shared) {
+                for (int64_t dstS = 0; dstS < activeLanes; ++dstS)
+                  vMaps[dstS][ld.getResult()] = outT;
+              } else {
+                vMaps[s][ld.getResult()] = outT;
+              }
+            }
+          }
+          maybeStorePreJ(ld.getResult());
+          continue;
+        }
         if (auto st = dyn_cast<memref::StoreOp>(bop)) {
-          auto &[rowSl, subSlTy] = hoistedSlices.at(&bop);
+          auto &hs = hoistedSlices.at(&bop);
+          TaskTerm rowSl = hs.rowSlices[0];
+          const std::string &subSlTy = hs.subSlTy;
           std::string vTy = vecTyStr(scalarType(st.getValue().getType()));
-          TaskTerm valVec = asVec(getTerm(st.getValue()), vTy);
+          TaskTerm valVec = asVec(getForVecContext(0, st.getValue()), vTy);
           Value subSl =
               makeOp(b, loc, "task_subview", {rowSl.v, ivVec.v},
                      {b.getIndexType()},
@@ -3991,30 +4911,53 @@ struct OrderedLowerer {
           continue;
         }
         if (auto ifOp = dyn_cast<scf::IfOp>(bop)) {
-          TaskTerm condV = asVec(getTerm(ifOp.getCondition()), i1VecTy);
+          TaskTerm condV = asVec(getForVecContext(0, ifOp.getCondition()), i1VecTy);
           TaskTerm notCondV = sel(condV, newVec(lit("false", "i1"), i1VecTy),
                                   newVec(lit("true", "i1"), i1VecTy), i1VecTy);
           for (Operation &sub : ifOp.thenBlock()->without_terminator())
-            vMap[sub.getResult(0)] = lowerVecPureOp(sub, condV);
+            vMaps[0][sub.getResult(0)] =
+                lowerVecPureOp(0, sub, false, condV);
           for (Operation &sub : ifOp.elseBlock()->without_terminator())
-            vMap[sub.getResult(0)] = lowerVecPureOp(sub, notCondV);
+            vMaps[0][sub.getResult(0)] =
+                lowerVecPureOp(0, sub, false, notCondV);
           std::string resElem = scalarType(ifOp.getResult(0).getType());
           if (resElem == "index")
             resElem = "si64";
           std::string resVTy = vecTyStr(resElem);
-          TaskTerm tRes = asVec(getTerm(ifOp.thenYield().getOperand(0)), resVTy);
-          TaskTerm eRes = asVec(getTerm(ifOp.elseYield().getOperand(0)), resVTy);
-          vMap[ifOp.getResult(0)] = sel(condV, tRes, eRes, resVTy);
+          TaskTerm tRes =
+              asVec(getForVecContext(0, ifOp.thenYield().getOperand(0)), resVTy);
+          TaskTerm eRes =
+              asVec(getForVecContext(0, ifOp.elseYield().getOperand(0)), resVTy);
+          vMaps[0][ifOp.getResult(0)] = sel(condV, tRes, eRes, resVTy);
           continue;
         }
-        vMap[bop.getResult(0)] = lowerVecPureOp(bop, std::nullopt);
+        Value resOrig = bop.getResult(0);
+        ValClass rc = getClass(resOrig);
+        bool evalAsScalarBase = rc.kind != ValClass::Vec;
+        bool shared = opSharedAcrossOwners(bop);
+        int64_t count = shared ? 1 : activeLanes;
+        for (int64_t s = 0; s < count; ++s) {
+          TaskTerm outT =
+              lowerVecPureOp(s, bop, evalAsScalarBase, std::nullopt);
+          if (shared) {
+            for (int64_t dstS = 0; dstS < activeLanes; ++dstS)
+              vMaps[dstS][resOrig] = outT;
+          } else {
+            vMaps[s][resOrig] = outT;
+          }
+        }
+        maybeStorePreJ(resOrig);
       }
 
-      if (isRed) {
-        TaskTerm stepV = asVec(getTerm(stepTerm), f32VecTy);
-        TaskTerm nextV =
-            bin(isAdd ? "add" : "max", vAccIter, stepV, f32VecTy);
-        makeOp(b, loc, "task_yield", {nextV.v}, {},
+      if (isRed && !preBuild) {
+        SmallVector<Value, 16> nextVals;
+        for (int64_t s = 0; s < activeLanes; ++s) {
+          TaskTerm stepV = asVec(getForVecContext(s, stepTerm), redVecTy);
+          TaskTerm nextV =
+              bin(isAdd ? "add" : "max", vAccIters[s], stepV, redVecTy);
+          nextVals.push_back(nextV.v);
+        }
+        makeOp(b, loc, "task_yield", nextVals, {},
                {b.getNamedAttr("val_types", b.getArrayAttr(vIterTys))});
       } else {
         makeOp(b, loc, "task_yield", {}, {},
@@ -4022,15 +4965,22 @@ struct OrderedLowerer {
       }
     }
 
-    TaskTerm curScalar;
+    if (preBuild)
+      return true;
+
+    SmallVector<TaskTerm, 16> curScalars(activeLanes);
     if (isRed) {
-      TaskTerm initS = lanes[laneStart].at(loop.getInitArgs()[0]);
-      TaskTerm vFinal{vFor->getResult(0), f32VecTy};
-      TaskTerm redS = reduceOp(vFinal, isAdd ? "add" : "max", 0, "f32");
-      TaskTerm ran = cmp("gt", castOp(vecEnd, "si64"), castOp(lbTerm, "si64"),
-                         "i1");
-      TaskTerm combined = bin(isAdd ? "add" : "max", initS, redS, "f32");
-      curScalar = sel(ran, combined, initS, "f32");
+      TaskTerm ran =
+          cmp("gt", castOp(vecEnd, "si64"), castOp(lbTerm, "si64"), "i1");
+      for (int64_t s = 0; s < activeLanes; ++s) {
+        TaskTerm initS = lanes[laneStart + s].at(loop.getInitArgs()[0]);
+        TaskTerm vFinal{vFor->getResult(s), redVecTy};
+        TaskTerm redS =
+            reduceOp(vFinal, isAdd ? "add" : "max", 0, redElemStr);
+        TaskTerm combined =
+            bin(isAdd ? "add" : "max", initS, redS, redElemStr);
+        curScalars[s] = sel(ran, combined, initS, redElemStr);
+      }
     }
 
     if (!exact) {
@@ -4038,34 +4988,42 @@ struct OrderedLowerer {
       SmallVector<Attribute> tIterTys;
       SmallVector<Type> tResTys;
       if (isRed) {
-        tForOps.push_back(curScalar.v);
-        tIterTys.push_back(b.getStringAttr("f32"));
-        tResTys.push_back(b.getIndexType());
+        for (int64_t s = 0; s < activeLanes; ++s) {
+          tForOps.push_back(curScalars[s].v);
+          tIterTys.push_back(b.getStringAttr(redElemStr));
+          tResTys.push_back(b.getIndexType());
+        }
       }
       Operation *tFor =
           makeOp(b, loc, "task_for", tForOps, tResTys,
                  {b.getNamedAttr("iter_types", b.getArrayAttr(tIterTys))}, 1);
       Block &tBb = tFor->getRegion(0).emplaceBlock();
       Value tIv = tBb.addArgument(b.getIndexType(), loc);
-      lanes[laneStart][ivOrig] = {tIv, "index"};
-      if (isRed)
-        lanes[laneStart][iterArg] = {tBb.addArgument(b.getIndexType(), loc),
-                                     "f32"};
+      for (int64_t s = 0; s < activeLanes; ++s) {
+        lanes[laneStart + s][ivOrig] = {tIv, "index"};
+        if (isRed)
+          lanes[laneStart + s][iterArg] = {
+              tBb.addArgument(b.getIndexType(), loc), redElemStr};
+      }
       OpBuilder::InsertionGuard tg(b);
       b.setInsertionPointToEnd(&tBb);
-      if (failed(lowerBlock(*loop.getBody(), 1, laneStart)))
+      if (failed(lowerBlock(*loop.getBody(), activeLanes, laneStart)))
         return false;
       if (tBb.empty() ||
           tBb.back().getName().getStringRef() != "weft_host.task_yield") {
         makeOp(b, loc, "task_yield", {}, {},
                {b.getNamedAttr("val_types", b.getArrayAttr({}))});
       }
-      if (isRed)
-        curScalar = {tFor->getResult(0), "f32"};
+      if (isRed) {
+        for (int64_t s = 0; s < activeLanes; ++s)
+          curScalars[s] = {tFor->getResult(s), redElemStr};
+      }
     }
 
-    if (isRed)
-      lanes[laneStart][loop.getResult(0)] = curScalar;
+    if (isRed) {
+      for (int64_t s = 0; s < activeLanes; ++s)
+        lanes[laneStart + s][loop.getResult(0)] = curScalars[s];
+    }
     return true;
   }
 
@@ -4114,8 +5072,16 @@ struct OrderedLowerer {
         return success();
       }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
-        if (!fringe && activeLanes == 1 &&
-            tryLowerVectorizedInnerLoop(loop, laneStart))
+        if (!fringe && regionIsLaneUniform(op, laneStart, activeLanes)) {
+          if (failed(lowerOp(op, 1, laneStart)))
+            return failure();
+          for (int64_t l = laneStart + 1; l < laneStart + activeLanes; ++l)
+            for (Value r : loop.getResults())
+              lanes[l][r] = lanes[laneStart].at(r);
+          return success();
+        }
+        if (!fringe &&
+            tryLowerVectorizedInnerLoop(loop, laneStart, activeLanes))
           return success();
         TaskTerm lbTerm = lanes[laneStart].at(loop.getLowerBound());
         TaskTerm ubTerm = lanes[laneStart].at(loop.getUpperBound());
@@ -4181,6 +5147,26 @@ struct OrderedLowerer {
         }
         OpBuilder::InsertionGuard g(b);
         b.setInsertionPointToEnd(&fBb);
+        if (useOwnerInvCache && loop == ownerInvPlan.gLoop) {
+          TaskTerm oneI = idx(1);
+          TaskTerm tMask = cmp("eq", oneI, oneI, "i1");
+          TaskTerm off64 = castOp({iv, "index"}, "si64");
+          for (Value gv : ownerInvPlan.gBoundaryVals) {
+            Value gPtr = ownerInvPlan.gBufs.lookup(gv);
+            std::string elemSp = scalarType(gv.getType());
+            std::string ptrTy = "!weft_kernel.pointer<" + elemSp + ">";
+            TaskTerm zVal =
+                lit(gv.getType().isF32() ? "0.0" : "0", elemSp);
+            Value ld =
+                makeOp(b, loc, "task_ptr_load",
+                       {gPtr, off64.v, tMask.v, zVal.v}, {b.getIndexType()},
+                       {b.getNamedAttr("ptr_type", b.getStringAttr(ptrTy)),
+                        b.getNamedAttr("val_type", b.getStringAttr(elemSp))})
+                    ->getResult(0);
+            for (int64_t l = laneStart; l < laneStart + activeLanes; ++l)
+              lanes[l][gv] = {ld, elemSp};
+          }
+        }
         LogicalResult bodyRes = lowerBlock(*loop.getBody(), activeLanes, laneStart);
         if (simplifiedCmp)
           knownTrueConds.erase(simplifiedCmp);
@@ -4203,6 +5189,14 @@ struct OrderedLowerer {
       }
 
       if (auto branch = dyn_cast<scf::IfOp>(op)) {
+        if (regionIsLaneUniform(op, laneStart, activeLanes)) {
+          if (failed(lowerOp(op, 1, laneStart)))
+            return failure();
+          for (int64_t l = laneStart + 1; l < laneStart + activeLanes; ++l)
+            for (Value r : branch.getResults())
+              lanes[l][r] = lanes[laneStart].at(r);
+          return success();
+        }
         if (knownTrueConds.contains(branch.getCondition())) {
           auto yieldOp = branch.thenYield();
           yieldOp->remove();
@@ -4465,9 +5459,11 @@ struct OrderedLowerer {
       bool isCommonQuotient = isa<arith::FloorDivSIOp>(op) &&
                               op.hasAttr("cpu.owner_common") &&
                               activeLanes == batch;
-      bool scalarArithmetic = op.getName().getDialectNamespace() == "arith" &&
-                              op.getNumResults() == 1 &&
-                              !isa<ShapedType>(op.getResult(0).getType());
+      bool scalarArithmetic =
+          (op.getName().getDialectNamespace() == "arith" ||
+           op.getName().getDialectNamespace() == "math") &&
+          isMemoryEffectFree(&op) && op.getNumResults() == 1 &&
+          !isa<ShapedType>(op.getResult(0).getType());
       bool emitOnce = activeLanes > 1 &&
                       (isCommonQuotient || ((op.hasAttr("cpu.owner_common") || scalarArithmetic) &&
                                             operandsUniform(op, laneStart, activeLanes)));
@@ -5782,6 +6778,76 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
         usedFlat1DSimd = true;
       }
     }
+  }
+
+  if (!foldTile && !useTiled2D && !localBufOp && !usedFlat1DSimd &&
+      !privateColumns && lowerer.analyzeOwnerInvPlan(srcBb, facts)) {
+    auto &plan = lowerer.ownerInvPlan;
+    for (Value gv : plan.gBoundaryVals) {
+      std::string elemSp = OrderedLowerer::scalarType(gv.getType());
+      std::string ptrTy = "!weft_kernel.pointer<" + elemSp + ">";
+      plan.gBufs[gv] =
+          makeOp(b, loc, "task_local_alloc", {}, {b.getIndexType()},
+                 {b.getNamedAttr("elements", b.getI64IntegerAttr(plan.G)),
+                  b.getNamedAttr("alignment", b.getI64IntegerAttr(64)),
+                  b.getNamedAttr("ptr_type", b.getStringAttr(ptrTy))})
+              ->getResult(0);
+    }
+    for (auto &kv : plan.jPlans) {
+      auto &jp = kv.second;
+      for (Value jv : jp.jBoundaryVals) {
+        std::string elemSp = OrderedLowerer::scalarType(jv.getType());
+        std::string ptrTy = "!weft_kernel.pointer<" + elemSp + ">";
+        jp.jBufs[jv] =
+            makeOp(b, loc, "task_local_alloc", {}, {b.getIndexType()},
+                   {b.getNamedAttr("elements",
+                                   b.getI64IntegerAttr(plan.G * jp.J)),
+                    b.getNamedAttr("alignment", b.getI64IntegerAttr(64)),
+                    b.getNamedAttr("ptr_type", b.getStringAttr(ptrTy))})
+                ->getResult(0);
+      }
+    }
+    auto savedLane0 = lowerer.lanes[0];
+    for (Operation *topOp : plan.topInvOps) {
+      if (failed(lowerer.lowerOp(*topOp, 1, 0)))
+        return failure();
+    }
+    TaskTerm c0 = lowerer.idx(0), c1 = lowerer.idx(1);
+    TaskTerm hasOwners =
+        lowerer.cmp("lt", lowerer.castOp({scalarLo, "index"}, "si64"),
+                    lowerer.castOp({symHI, "index"}, "si64"), "i1");
+    TaskTerm preGUb =
+        lowerer.sel(hasOwners, lowerer.idx(plan.G), c0, "index");
+    Operation *preGFor =
+        makeOp(b, loc, "task_for", {c0.v, preGUb.v, c1.v}, {},
+               {b.getNamedAttr("iter_types", b.getArrayAttr({}))}, 1);
+    {
+      Block &preGBb = preGFor->getRegion(0).emplaceBlock();
+      Value preGIv = preGBb.addArgument(b.getIndexType(), loc);
+      OpBuilder::InsertionGuard pg(b);
+      b.setInsertionPointToEnd(&preGBb);
+      lowerer.lanes[0][plan.gLoop.getInductionVar()] = {preGIv, "index"};
+      lowerer.inOwnerInvPrecompute = true;
+      if (failed(lowerer.lowerBlock(*plan.gLoop.getBody(), 1, 0)))
+        return failure();
+      lowerer.inOwnerInvPrecompute = false;
+      TaskTerm tMask = lowerer.cmp("eq", c1, c1, "i1");
+      TaskTerm off64 = lowerer.castOp({preGIv, "index"}, "si64");
+      for (Value gv : plan.gBoundaryVals) {
+        Value gPtr = plan.gBufs.lookup(gv);
+        std::string elemSp = OrderedLowerer::scalarType(gv.getType());
+        std::string ptrTy = "!weft_kernel.pointer<" + elemSp + ">";
+        TaskTerm gVal = lowerer.lanes[0].at(gv);
+        makeOp(b, loc, "task_ptr_store",
+               {gPtr, off64.v, tMask.v, gVal.v}, {},
+               {b.getNamedAttr("ptr_type", b.getStringAttr(ptrTy)),
+                b.getNamedAttr("val_type", b.getStringAttr(elemSp))});
+      }
+      makeOp(b, loc, "task_yield", {}, {},
+             {b.getNamedAttr("val_types", b.getArrayAttr({}))});
+    }
+    lowerer.lanes[0] = std::move(savedLane0);
+    lowerer.useOwnerInvCache = true;
   }
 
   Operation *ownerFor =

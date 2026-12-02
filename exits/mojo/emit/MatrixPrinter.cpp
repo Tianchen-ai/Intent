@@ -189,6 +189,8 @@ TerminalPrinter mojoMatrixPrinter() {
         "arith.extf", "arith.truncf", "math.fma", "math.exp", "math.exp2",
         "math.log", "math.sqrt", "math.rsqrt", "mojo_row.exp_u10"})
     p.allowEnumStringAttr(arithOp, "denormal-fp-math", denormalModes);
+  p.allowEnumStringAttr("math.absf", "denormal-fp-math", denormalModes);
+  p.allowEnumStringAttr("math.roundeven", "denormal-fp-math", denormalModes);
 
   p.allowEnumStringAttr("mojo_row.vnni_dot4", "rhs_packing",
                         {"signed-dot4-panels"});
@@ -862,6 +864,49 @@ TerminalPrinter mojoMatrixPrinter() {
                  c.line("var " + res + " = " + lhs + " if isnan(" + rhs +
                         ") else (" + rhs + " if isnan(" + lhs +
                         ") else max(" + lhs + ", " + rhs + "))");
+               return llvm::Error::success();
+             });
+
+  enterLocal("arith.minnumf",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               auto lhs = view.operand(0).str(), rhs = view.operand(1).str(),
+                    res = view.result(0).str();
+               if (isa<ShapedType>(view.resultType(0))) {
+                 c.line("var " + res + " = (bitcast[DType.int32](" + rhs +
+                        ") & 0x7fffffff).gt(0x7f800000).select(" + lhs +
+                        ", (bitcast[DType.int32](" + lhs +
+                        ") & 0x7fffffff).gt(0x7f800000).select(" + rhs +
+                        ", min(" + lhs + ", " + rhs + ")))");
+               } else {
+                 c.line("var " + res +
+                        " = external_call[\"fminf\", Float32](" + lhs + ", " +
+                        rhs + ")");
+               }
+               return llvm::Error::success();
+             });
+
+  enterLocal("math.absf",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               auto arg = view.operand(0).str(), res = view.result(0).str();
+               if (isa<ShapedType>(view.resultType(0)))
+                 c.line("var " + res + " = abs(" + arg + ")");
+               else
+                 c.line("var " + res +
+                        " = external_call[\"fabsf\", Float32](" + arg + ")");
+               return llvm::Error::success();
+             });
+
+  enterLocal("math.roundeven",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               auto arg = view.operand(0).str(), res = view.result(0).str();
+               Type rt = view.resultType(0);
+               if (isa<ShapedType>(rt))
+                 c.line("var " + res +
+                        " = llvm_intrinsic[\"llvm.roundeven\", " +
+                        mojoTypeSpec(rt) + "](" + arg + ")");
+               else
+                 c.line("var " + res +
+                        " = external_call[\"rintf\", Float32](" + arg + ")");
                return llvm::Error::success();
              });
 
@@ -1913,7 +1958,8 @@ TerminalPrinter mojoMatrixPrinter() {
           bool brg = bool(view.attrOfType<UnitAttr>("brgemm"));
           c.line("from std.ffi import external_call");
           c.line("from std.math import floor, exp, sqrt, rsqrt, exp2, log, "
-                 "max, isnan, fma");
+                 "max, min, abs, isnan, fma");
+          c.line("from std.sys import llvm_intrinsic");
           c.line("from std.sys.intrinsics import masked_load");
           c.line("from std.memory import bitcast");
           emitRoundBf16(view, c);
@@ -2231,8 +2277,9 @@ TerminalPrinter mojoMatrixPrinter() {
       [emitRoundBf16](const LocalOpView &view, PrintPoint at,
                       PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
-          c.line(
-              "from std.math import floor, exp, sqrt, rsqrt, max, isnan, fma");
+          c.line("from std.math import floor, exp, sqrt, rsqrt, max, min, abs, "
+                 "isnan, fma");
+          c.line("from std.sys import llvm_intrinsic");
           c.line("from std.memory import bitcast");
           emitRoundBf16(view, c);
           if (view.attrOfType<BoolAttr>("uses_atomic").getValue())

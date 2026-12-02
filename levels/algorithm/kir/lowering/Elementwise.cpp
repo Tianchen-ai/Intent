@@ -414,7 +414,7 @@ void registerElementwisePrinter(TerminalPrinter &p, MathTarget target) {
          "tl.maximum($operands,propagate_nan=tl.PropagateNan.ALL)");
   if (target == MathTarget::CuTile)
     expr("arith.maximumf", "ct.maximum($operands,propagate_nan=True)");
-  if (target == MathTarget::Mojo) {
+  if (target == MathTarget::Mojo && !p.operations.count("arith.minnumf")) {
     // The installed SIMD rule also handles packed maximums.
     expr("arith.minnumf", "external_call[\"fminf\", Float32]($operands)");
   }
