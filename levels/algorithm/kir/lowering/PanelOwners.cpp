@@ -22,6 +22,49 @@ using namespace mlir;
 void widenMemberLoops(func::FuncOp, StringRef, const CallFacts *, int64_t);
 namespace {
 using Coords = SmallVector<Value>;
+
+// Interchange a pointwise carried vector with a full trailing-axis store.
+// The sole carried use is pointwise and no intervening effect may observe
+// either evaluation. The Out binding is disjoint from every input read.
+bool independentMemberCarry(scf::ForOp loop, func::FuncOp fn) {
+  if (!loop || loop.getNumResults() != 1 || !loop.getResult(0).hasOneUse())
+    return false;
+  auto tensor = dyn_cast<RankedTensorType>(loop.getResult(0).getType());
+  auto *store = *loop.getResult(0).getUsers().begin();
+  if (!tensor || tensor.getRank() != 1 || !tensor.getElementType().isF32() ||
+      store->getName().getStringRef() != "kir.view_store" ||
+      store->getBlock() != loop->getBlock() || !loop->isBeforeInBlock(store) ||
+      store->getOperand(1) != loop.getResult(0) ||
+      !store->getAttrOfType<StringAttr>("layout").getValue().ends_with("a"))
+    return false;
+  Value state = loop.getRegionIterArgs().front();
+  auto *update = loop.getBody()->getTerminator()->getOperand(0).getDefiningOp();
+  if (!state.hasOneUse() || !update || update->getNumOperands() != 2 ||
+      update->getName().getStringRef() != "kir.map" ||
+      update->getAttrOfType<StringAttr>("opcode") != "add" ||
+      update->getOperand(0) != state)
+    return false;
+  auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+  if (!abi) {
+    llvm::consumeError(abi.takeError());
+    return false;
+  }
+  auto direction = [&](Value v, StringRef expected) {
+    auto arg = dyn_cast<BlockArgument>(v);
+    return arg && arg.getOwner() == &fn.front() &&
+           (*abi->getAsArray())[arg.getArgNumber()].getAsObject()->getString("direction") == expected;
+  };
+  if (!direction(store->getOperand(0), "Out") ||
+      !llvm::all_of(llvm::make_range(std::next(loop->getIterator()), store->getIterator()),
+                    [](Operation &v) { return isMemoryEffectFree(&v); }))
+    return false;
+  return !loop.walk([&](Operation *v) {
+    if (v == loop || isMemoryEffectFree(v))
+      return WalkResult::advance();
+    return v->getName().getStringRef() == "kir.view_load" && direction(v->getOperand(0), "In")
+               ? WalkResult::advance() : WalkResult::interrupt();
+  }).wasInterrupted();
+}
 // Fuse adjacent independent domains with identical bounds. Shared read-only
 // inputs are fine; forwarding a store across owners would require a barrier.
 void fuseIndependentDomains(func::FuncOp fn) {
@@ -421,6 +464,8 @@ struct Element {
     return b.createOrFold<arith::SelectOp>(loc, condition, yes, no);
   }
   Value unit(Value size) {
+    if (auto lower = minimumTileLength(size, facts); lower && *lower > 1)
+      return b.create<arith::ConstantIntOp>(loc, 0, 1);
     return b.createOrFold<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, size,
                                          index(1));
   }
@@ -450,6 +495,7 @@ struct Element {
     return {left, mapping(1)};
   }
   DenseSet<Value> nonnegative;
+  DenseSet<Operation *> memberCarries;
   // SSA slots for owner-private buffers; loop and conditional yields carry
   // their contents alongside the source program's explicit state.
   struct Local {
@@ -554,7 +600,8 @@ struct Element {
   };
   // Upper bound for a nonnegative index built from rectangular owner axes.
   // Checked arithmetic keeps this proof valid even for full-width indices.
-  std::optional<int64_t> ownerMaximum(Value v, unsigned depth = 0) {
+  static std::optional<int64_t> ownerMaximum(Value v, const CallFacts *facts,
+                                             unsigned depth = 0) {
     APInt c;
     if (matchPattern(v, m_ConstantInt(&c)) && !c.isNegative())
       return c.getSExtValue();
@@ -573,13 +620,42 @@ struct Element {
     auto *op = v.getDefiningOp();
     if (depth >= 8 || !op || !isa<arith::AddIOp, arith::MulIOp>(op))
       return {};
-    auto a = ownerMaximum(op->getOperand(0), depth + 1);
-    auto d = ownerMaximum(op->getOperand(1), depth + 1);
+    auto a = ownerMaximum(op->getOperand(0), facts, depth + 1);
+    auto d = ownerMaximum(op->getOperand(1), facts, depth + 1);
     int64_t result;
     if (!a || !d || (isa<arith::AddIOp>(op) ? llvm::AddOverflow(*a, *d, result)
                                             : llvm::MulOverflow(*a, *d, result)))
       return {};
     return result;
+  }
+  // A clipped unit-stride tile has length min(width, extent - start).
+  static std::optional<int64_t> minimumTileLength(Value size, const CallFacts *facts) {
+    auto min = size.getDefiningOp<arith::MinSIOp>();
+    if (!min)
+      return {};
+    for (unsigned i : {0u, 1u}) {
+      auto rest = min->getOperand(i).getDefiningOp<arith::SubIOp>();
+      APInt width, extent;
+      if (!rest || !matchPattern(rest.getLhs(), m_ConstantInt(&extent)) ||
+          extent.isNegative() ||
+          !matchPattern(min->getOperand(1 - i), m_ConstantInt(&width)) ||
+          width.isNegative())
+        continue;
+      auto start = ownerMaximum(rest.getRhs(), facts);
+      if (start && *start <= extent.getSExtValue())
+        return std::min(width.getSExtValue(), extent.getSExtValue() - *start);
+    }
+    return {};
+  }
+  static bool sameOwnerIndex(Value a, Value d, unsigned depth = 0) {
+    if (equivalent(a, d))
+      return true;
+    auto *x = a.getDefiningOp(), *y = d.getDefiningOp();
+    if (depth == 8 || !x || !y || x->getName() != y->getName() ||
+        !isa<arith::AddIOp, arith::MulIOp>(x))
+      return false;
+    return sameOwnerIndex(x->getOperand(0), y->getOperand(0), depth + 1) &&
+           sameOwnerIndex(x->getOperand(1), y->getOperand(1), depth + 1);
   }
   Range range(Value domain) {
     auto *op = domain.getDefiningOp();
@@ -597,7 +673,7 @@ struct Element {
     Value size = arg(0), lo = index(0), hi = size, step = index(1);
     unsigned p = 1;
     auto clip = [&](Value x) {
-      if (auto upper = ownerMaximum(x)) {
+      if (auto upper = ownerMaximum(x, facts)) {
         APInt n;
         if (matchPattern(size, m_ConstantInt(&n)) && *upper <= n.getSExtValue())
           return x;
@@ -627,11 +703,29 @@ struct Element {
       error(domain, "expected a statically positive range step");
       return index(0);
     }
-    if (auto end = hi.getDefiningOp<arith::AddIOp>(); end && matchPattern(step, m_One())) {
+    Value limit, candidate = hi;
+    if (auto clipped = hi.getDefiningOp<arith::MinSIOp>()) {
       for (unsigned i : {0u, 1u})
-        if (end->getOperand(i) == lo && ownerMaximum(end->getOperand(1 - i)) &&
-            ownerMaximum(hi))
-          return end->getOperand(1 - i);
+        if (clipped->getOperand(i).getDefiningOp<arith::AddIOp>()) {
+          candidate = clipped->getOperand(i);
+          limit = clipped->getOperand(1 - i);
+          break;
+        }
+    }
+    if (auto end = candidate.getDefiningOp<arith::AddIOp>(); end && matchPattern(step, m_One())) {
+      for (unsigned i : {0u, 1u})
+        if (sameOwnerIndex(end->getOperand(i), lo) && ownerMaximum(end->getOperand(1 - i), facts) &&
+            ownerMaximum(candidate, facts)) {
+          Value width = end->getOperand(1 - i);
+          if (!limit)
+            return width;
+          auto maxStart = ownerMaximum(lo, facts);
+          APInt n;
+          if (maxStart && matchPattern(limit, m_ConstantInt(&n)) && *maxStart <= n.getSExtValue()) {
+            auto rest = b.createOrFold<arith::SubIOp>(loc, limit, lo);
+            return b.createOrFold<arith::MinSIOp>(loc, width, rest);
+          }
+        }
     }
     auto delta = b.createOrFold<arith::SubIOp>(loc, hi, lo);
     return b.createOrFold<arith::CeilDivSIOp>(
@@ -859,6 +953,10 @@ struct Element {
           OpBuilder::InsertionGuard guard(b);
           enter(at, enclosing);
           env[loop.getInductionVar()] = {i, {}};
+          APInt lower, stride;
+          if (matchPattern(lb, m_ConstantInt(&lower)) && !lower.isNegative() &&
+              matchPattern(step, m_ConstantInt(&stride)) && stride.isStrictlyPositive())
+            nonnegative.insert(i);
           for (auto [slot, s] : llvm::zip(live, state))
             env[loop.getRegionIterArgs()[slot]] = {
                 s, llvm::to_vector(
@@ -873,6 +971,8 @@ struct Element {
           for (auto slot : live)
             env.erase(loop.getRegionIterArgs()[slot]);
         });
+    if (memberCarries.contains(loop))
+      dest->setAttr("kir.ordered_members", b.getUnitAttr());
     for (auto [i, slot] : llvm::enumerate(live))
       cache[key(b.getInsertionBlock(), loop.getResult(slot),
                 coords.take_front(rank(loop.getResult(slot))))] =
@@ -2067,6 +2167,11 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
                       matchPattern(loop.getUpperBound(), m_ConstantInt(&ub)) &&
                       lb.slt(ub);
       if (!nonempty && matchPattern(loop.getLowerBound(), m_Zero())) {
+        auto lower = Element::minimumTileLength(loop.getUpperBound(), facts ? &*facts : nullptr);
+        if (lower && *lower > 0)
+          nonempty = true;
+      }
+      if (!nonempty && matchPattern(loop.getLowerBound(), m_Zero())) {
         // Tile count = min(width, end - outerIV). In the body, outerIV < end.
         if (auto min = loop.getUpperBound().getDefiningOp<arith::MinSIOp>()) {
           APInt width;
@@ -2133,7 +2238,10 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     dom.invalidate();
     eliminateCommonSubExpressions(rw, dom, fn);
     widenMemberLoops(fn, dialect, facts ? &*facts : nullptr, residentMembers);
-    fn.walk([](scf::ForOp loop) { loop->removeAttr("kir.contract_fold"); });
+    fn.walk([](scf::ForOp loop) {
+      loop->removeAttr("kir.contract_fold");
+      loop->removeAttr("kir.ordered_members");
+    });
     dom.invalidate();
     eliminateCommonSubExpressions(rw, dom, fn);
   }
@@ -2805,6 +2913,10 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           continue;
         if (n == "kir.forall" || isa<scf::ForOp>(op)) {
           auto scfLoop = dyn_cast<scf::ForOp>(op);
+          if (dialect == "block" && residentMembers && independentMemberCarry(scfLoop, fn)) {
+            e.memberCarries.insert(&op);
+            continue;
+          }
           if (!scfLoop && op.getNumOperands() != 1)
             return op.emitError("expected a single nested domain");
           Element::Range r =

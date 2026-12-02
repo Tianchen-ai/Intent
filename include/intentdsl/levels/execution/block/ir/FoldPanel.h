@@ -294,8 +294,13 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
   }
   return true;
 }
+inline bool panelFold(mlir::scf::ForOp loop, bool paired) {
+  return loop->hasAttr("kir.reassociate") ||
+         (paired && loop->hasAttr("block.ordered_members"));
+}
 inline bool panelFolds(mlir::Operation *o,
-                       const compilerinfra::TargetProfile &p, int64_t panel) {
+                       const compilerinfra::TargetProfile &p, int64_t panel,
+                       bool paired = false) {
   auto machine = p.services.get<OwnerMachine>();
   if (!machine || machine->parallelMembers < 16 || panel < 16 ||
       panel > 4096 || !llvm::isPowerOf2_64(panel))
@@ -311,7 +316,7 @@ inline bool panelFolds(mlir::Operation *o,
   bool matched = false;
   auto &body = o->getRegion(0).front();
   for (auto loop : body.getOps<mlir::scf::ForOp>()) {
-    if (!loop->hasAttr("kir.reassociate"))
+    if (!panelFold(loop, paired))
       continue;
     if (!mlir::matchPattern(loop.getStep(), mlir::m_One()) ||
         loop.getNumRegionIterArgs() == 0)
@@ -321,6 +326,11 @@ inline bool panelFolds(mlir::Operation *o,
       auto *op = v.getDefiningOp();
       if (!op || !mlir::isa<mlir::arith::MaxNumFOp, mlir::arith::AddFOp>(op) ||
           op->getOperand(0) != loop.getRegionIterArgs()[idx])
+        return false;
+      if (loop->hasAttr("block.ordered_members") &&
+          (!mlir::isa<mlir::RankedTensorType>(v.getType()) ||
+           !mlir::isa<mlir::arith::AddFOp>(op) ||
+           !loop.getRegionIterArgs()[idx].hasOneUse() || !op->hasOneUse()))
         return false;
     }
     if (!panelFoldBlock(*loop.getBody(), true))

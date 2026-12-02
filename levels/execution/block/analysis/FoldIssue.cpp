@@ -394,6 +394,9 @@ bool fullFoldPanels(scf::ForOp loop, const CallFacts &facts, int64_t span) {
         ArrayRef<OpFoldResult>{b.getIndexAttr(span)},
         ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
     auto proof = compilerinfra::proveTailAccess(sub.getOperation());
+    // A min-clamp may need another probe for each arm. Its builder must
+    // outlive the temporary loop body it just inspected.
+    b.setInsertionPointAfter(probe);
     probe.erase();
     if (proof.proven && proof.kind == compilerinfra::TailKind::ExactInBounds)
       return true;
@@ -584,7 +587,7 @@ std::optional<unsigned> issueAxis(Operation *op,
                                   int64_t rows, int64_t span) {
   if ((rows != 4 && rows != 8 && rows != 16 && rows != 32 && rows != 64 &&
        rows != 128) ||
-      !panelFolds(op, p, span))
+      !panelFolds(op, p, span, true))
     return {};
   auto &bb = op->getRegion(0).front();
   auto facts = p.services.get<CallFacts>();
@@ -598,7 +601,7 @@ std::optional<unsigned> issueAxis(Operation *op,
     int64_t maxDepth = 0, operandBits = 32, shapedCarries = 0;
     bool sawOperand = false;
     for (auto loop : bb.getOps<scf::ForOp>())
-      if (loop->hasAttr("kir.reassociate")) {
+      if (panelFold(loop, true)) {
         // Disjoint split intervals have no key panel to share, whereas a
         // 1-Lipschitz owner-shifted lower bound (causal suffix or sliding
         // window) shares overlapping token panels across adjacent owners.
@@ -654,7 +657,7 @@ std::optional<unsigned> issueAxis(Operation *op,
     if (rows < 16 && !llvm::all_of(
                          bb.getOps<scf::ForOp>(),
                          [&](scf::ForOp l) {
-                           return !l->hasAttr("kir.reassociate") ||
+                           return !panelFold(l, true) ||
                                   sharedBounds(l, j, rows);
                          }))
       good = false;

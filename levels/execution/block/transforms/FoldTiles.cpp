@@ -27,8 +27,9 @@ SmallVector<Value> OwnerTiles::panelLoop(scf::ForOp loop, const Values &parent,
         upper = at(loop.getUpperBound(), parent);
   bool full = loop->hasAttr("block.full_panels");
   bool transMma = false;
-  if (access.minMmaRows > 0 && paired && online && !online->condVal && full &&
+  if (access.minMmaRows > 0 && paired && (!online || !online->condVal) && full &&
       rows < access.minMmaRows && span >= access.minMmaRows &&
+      !loop->hasAttr("block.ordered_members") &&
       !loop->hasAttr("block.repair_masked_nan")) {
     bool okDims = true;
     unsigned dotCount = 0;
@@ -47,11 +48,9 @@ SmallVector<Value> OwnerTiles::panelLoop(scf::ForOp loop, const Values &parent,
         }
       }
     }
-    unsigned matCarries = 0;
     for (Value r : loop.getBody()->getTerminator()->getOperands()) {
       auto *comb = r.getDefiningOp();
       if (comb && comb->hasAttr("block.masked_dot_update")) {
-        ++matCarries;
         auto rt = dyn_cast<RankedTensorType>(lifted(r));
         if (!rt || rt.getRank() != 2 || rt.getDimSize(1) < access.minMmaRows) {
           okDims = false;
@@ -59,7 +58,7 @@ SmallVector<Value> OwnerTiles::panelLoop(scf::ForOp loop, const Values &parent,
         }
       }
     }
-    transMma = okDims && dotCount > 0 && matCarries > 0;
+    transMma = okDims && dotCount > 0;
   }
   int tokAxis = transMma ? 0 : 1;
   auto tileType = [&](Type e) {
@@ -635,7 +634,64 @@ SmallVector<Value> OwnerTiles::panelLoop(scf::ForOp loop, const Values &parent,
                          ? w
                          : select(live, w, broadcast(zero, w.getType()));
       auto w16 = castElement(guarded, elem(v.getType()));
-      if (!loop->hasAttr("block.repair_masked_nan")) {
+      if (loop->hasAttr("block.ordered_members")) {
+        // QK has already issued across independent owners and tokens. Consume
+        // its rounded scores in source order for an explicitly ordered PV
+        // carry. Select the previous carry for tail tokens, even for NaN/Inf.
+        auto replay = b.create<scf::ForOp>(loc, integer(0), integer(span),
+                                           integer(1), ValueRange{acc});
+        replay->setAttr(symbol("runtime_range"), b.getUnitAttr());
+        b.setInsertionPointToStart(replay.getBody());
+        Value j = castElement(replay.getInductionVar(), b.getI32Type());
+        auto extract = [&](Value tile, unsigned axis) -> Value {
+          auto ty = cast<RankedTensorType>(tile.getType());
+          int64_t length = ty.getDimSize(1 - axis);
+          if (access.nativeTileGather) {
+            SmallVector<int64_t> dims(ty.getShape());
+            dims[axis] = 1;
+            auto ids = broadcast(j, shaped(dims, b.getI32Type()));
+            return reshapeTile(tileGather(tile, ids, axis), {length});
+          }
+          // Selecting a single lane in the integer representation also
+          // preserves NaN payloads and negative zeros on targets without
+          // a register gather.
+          Value lane = lanes(span);
+          Value isJ = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                              lane, like(widen(j), lane.getType()));
+          auto bits = IntegerType::get(b.getContext(), ty.getElementTypeBitWidth());
+          auto bitTy = ty.clone(bits);
+          Value raw = b.create<arith::BitcastOp>(loc, bitTy, tile);
+          Value singled = select(broadcast(isJ, ty.clone(b.getI1Type()), axis),
+                                 raw, broadcast(castElement(integer(0), bits), bitTy));
+          // Every index but one contributes zero.
+          Value wide = singled;
+          if (bits.getWidth() < 32)
+            wide = b.create<arith::ExtUIOp>(loc, ty.clone(b.getI32Type()), singled);
+          Value one = reduce(wide, "sum", axis);
+          if (bits.getWidth() < 32)
+            one = b.create<arith::TruncIOp>(loc, shaped({length}, bits), one);
+          return b.create<arith::BitcastOp>(loc, shaped({length}, ty.getElementType()), one);
+        };
+        Value wj = castElement(extract(w16, 1), b.getF32Type());
+        Value vj = castElement(extract(v, 0), b.getF32Type());
+        Value cur = replay.getRegionIterArgs().front();
+        Value product = b.create<arith::MulFOp>(
+            loc, broadcast(wj, cur.getType(), 0), broadcast(vj, cur.getType(), 1),
+            kir::getFastMathFlags(rhs.getDefiningOp()));
+        Value updated = b.create<arith::AddFOp>(loc, cur, product, combFlags);
+        if (!full) {
+          Value lane = lanes(span);
+          Value isJ = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                              lane, like(widen(j), lane.getType()));
+          auto liveJ = reduce(b.create<arith::AndIOp>(
+              loc, live, broadcast(isJ, live.getType(), 1)), "max", 1);
+          updated = select(broadcast(liveJ, cast<RankedTensorType>(cur.getType()).clone(b.getI1Type()), 0),
+                           updated, cur);
+        }
+        b.create<scf::YieldOp>(loc, ValueRange{updated});
+        b.setInsertionPointAfter(replay);
+        next.push_back(replay.getResult(0));
+      } else if (!loop->hasAttr("block.repair_masked_nan")) {
         if (isMatCarry) {
           auto vTy = cast<RankedTensorType>(v.getType());
           Value vt =
@@ -826,8 +882,20 @@ SmallVector<Value> OwnerTiles::panelLoop(scf::ForOp loop, const Values &parent,
   }
   b.create<scf::YieldOp>(loc, next);
   b.setInsertionPointAfter(l);
-  if (!online)
-    return SmallVector<Value>(l.getResults());
+  auto restoreOrientation = [&](Value res, unsigned i) -> Value {
+    if (!carryTransposed[i])
+      return res;
+    auto rt = cast<RankedTensorType>(res.getType());
+    return op("transpose", res,
+              shaped({rt.getDimSize(1), rt.getDimSize(0)}, rt.getElementType()))
+        ->getResult(0);
+  };
+  if (!online) {
+    SmallVector<Value> out;
+    for (auto [i, v] : llvm::enumerate(l.getResults()))
+      out.push_back(restoreOrientation(v, i));
+    return out;
+  }
   Value finalM = l.getResult(0);
   auto rowI64Ty = shaped({rows}, b.getI64Type());
   auto rowI1Ty = shaped({rows}, b.getI1Type());
@@ -862,13 +930,7 @@ SmallVector<Value> OwnerTiles::panelLoop(scf::ForOp loop, const Values &parent,
   SmallVector<Value> outs{finalM};
   for (auto [idx, resVal] : llvm::enumerate(l.getResults().drop_front(onlineHead))) {
     Value res = resVal;
-    if (carryTransposed[idx]) {
-      auto rt = cast<RankedTensorType>(res.getType());
-      res = op("transpose", res,
-               shaped({rt.getDimSize(1), rt.getDimSize(0)},
-                      rt.getElementType()))
-                ->getResult(0);
-    }
+    res = restoreOrientation(res, idx);
     auto resTy = cast<RankedTensorType>(res.getType());
     Value nanMask = resTy.getRank() == 2
                         ? broadcast(allValidNegInf, resTy.clone(b.getI1Type()), 0)

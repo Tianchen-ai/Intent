@@ -184,7 +184,7 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
   auto &outShape = *desc(out)->getArray("dims");
   auto fold = loops[0];
   if (fold.getNumResults() != 1 || !fold.getResult(0).getType().isF32() ||
-      !fold->hasAttr("kir.contract_fold"))
+      !(fold->hasAttr("kir.contract_fold") || fold->hasAttr("kir.ordered_members")))
     return false;
   DenseSet<Value> varying{iv, fold.getRegionIterArgs()[0], fold.getResult(0)};
   auto uniform = [&](Value x) { return !varying.contains(x); };
@@ -297,8 +297,10 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
                 l, map.lookup(fold.getBody()->getTerminator()->getOperand(0)));
           });
       vectorLoop->setAttrs(fold->getAttrDictionary());
-      vectorLoop->removeAttr("kir.contract_fold");
-      vectorLoop->setAttr("kir.reassociate", b.getUnitAttr());
+      if (vectorLoop->removeAttr("kir.contract_fold"))
+        vectorLoop->setAttr("kir.reassociate", b.getUnitAttr());
+      if (vectorLoop->removeAttr("kir.ordered_members"))
+        vectorLoop->setAttr("block.ordered_members", b.getUnitAttr());
       map.map(fold.getResult(0), vectorLoop.getResult(0));
     } else if (&op == store.getOperation()) {
       SmallVector<Value> args{map.lookup(store.getValue()), out};

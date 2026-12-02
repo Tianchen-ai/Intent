@@ -111,7 +111,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
                  pairAxis))
     return space.emitError("invalid projection for cooperative fold");
   if (span &&
-      (!panelFolds(&space, p, span.getInt()) || phase == "formed" ||
+      (!panelFolds(&space, p, span.getInt(), bool(pairAxis)) || phase == "formed" ||
        phase == "decided" ||
        (!pairAxis && space.getAttr("block.owner_tile") !=
                          Builder(fn.getContext()).getI64IntegerAttr(1))))
@@ -120,7 +120,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
           .walk([&](Operation *v) {
             bool required = span &&
                             v->getBlock() == &space.getRegion(0).front() &&
-                            isa<scf::ForOp>(v) && v->hasAttr("kir.reassociate");
+                            isa<scf::ForOp>(v) && panelFold(cast<scf::ForOp>(v), bool(pairAxis));
             if (pairAxis && required) {
               auto loop = cast<scf::ForOp>(v);
               auto w =
@@ -625,13 +625,14 @@ void registerOrdered(Unit &u) {
       if(o->hasAttr("block.pair_axis"))
         block::partitionOwnerFolds(o,d.getAs<IntegerAttr>("axis").getInt(),d.getAs<IntegerAttr>("width").getInt(),d.getAs<IntegerAttr>("span").getInt());
       for (auto loop : o->getRegion(0).front().getOps<scf::ForOp>())
-        if (loop->hasAttr("kir.reassociate")) {
+        if (block::panelFold(loop, o->hasAttr("block.pair_axis"))) {
           loop->setAttr("block.contribution_width", d.get("span"));
           // A second traversal rereads the score inputs. One panel already
           // fits locally; streaming several panels can amortize rescaling.
           auto lo = block::panelRange(loop.getLowerBound(), *o, *f);
           auto hi = block::panelRange(loop.getUpperBound(), *o, *f);
-          if (fn->getAttrOfType<StringAttr>("kir.normalization") == "online-eligible" &&
+          if (loop->hasAttr("kir.reassociate") &&
+              fn->getAttrOfType<StringAttr>("kir.normalization") == "online-eligible" &&
               !o->hasAttr("block.fold_split") && lo && hi &&
               (__int128(hi->hi) - lo->lo) > d.getAs<IntegerAttr>("span").getInt())
             loop->setAttr("block.online_normalization", b.getUnitAttr());
