@@ -803,6 +803,8 @@ struct BoundedHistogramLoopInfo {
   mlir::Operation *addOp = nullptr;
   mlir::Value binIdx;
   mlir::Value deltaVal;
+  mlir::Value guard;
+  llvm::SmallVector<mlir::Operation *> operations;
 };
 
 inline bool matchBoundedHistogramLoop(mlir::scf::ForOp loop,
@@ -818,7 +820,19 @@ inline bool matchBoundedHistogramLoop(mlir::scf::ForOp loop,
   mlir::Value iv = loop.getInductionVar();
   llvm::SmallVector<mlir::memref::StoreOp, 2> stores;
   llvm::SmallVector<mlir::memref::LoadOp, 4> loads;
-  for (mlir::Operation &inst : loop.getBody()->without_terminator()) {
+  llvm::SmallVector<mlir::Operation *> operations;
+  mlir::scf::IfOp guard;
+  for (auto &inst : loop.getBody()->without_terminator()) {
+    if (auto branch = mlir::dyn_cast<mlir::scf::IfOp>(inst)) {
+      if (guard || branch.getNumResults() || !branch.getElseRegion().empty() ||
+          branch.thenBlock()->without_terminator().empty())
+        return false;
+      guard = branch;
+      for (auto &nested : branch.thenBlock()->without_terminator())
+        operations.push_back(&nested);
+    } else operations.push_back(&inst);
+  }
+  for (mlir::Operation &inst : llvm::make_pointee_range(operations)) {
     if (inst.getNumRegions() != 0)
       return false;
     if (auto st = mlir::dyn_cast<mlir::memref::StoreOp>(inst)) {
@@ -829,7 +843,7 @@ inline bool matchBoundedHistogramLoop(mlir::scf::ForOp loop,
       loads.push_back(ld);
       continue;
     }
-    if (!supportedPurePanelArith(inst))
+    if (!supportedPurePanelArith(inst) && !mlir::isa<mlir::arith::CmpIOp>(inst))
       return false;
   }
   if (stores.size() != 1)
@@ -874,6 +888,18 @@ inline bool matchBoundedHistogramLoop(mlir::scf::ForOp loop,
   if (!histLd || orderedValueDependsOn(deltaVal, histLd, loop.getBody()) ||
       orderedValueDependsOn(binIdx, histLd, loop.getBody()))
     return false;
+  if (guard && (llvm::any_of(guard.thenBlock()->without_terminator(), [&](mlir::Operation &op) {
+                  return &op != histLd.getOperation() && &op != histSt.getOperation() &&
+                         &op != addOp && !mlir::isa<mlir::arith::ConstantOp>(op);
+                }) ||
+                !histLd.getResult().hasOneUse() || !addOp->hasOneUse() ||
+                histLd->getBlock() != guard.thenBlock() ||
+                histSt->getBlock() != guard.thenBlock() ||
+                addOp->getBlock() != guard.thenBlock() ||
+                llvm::any_of(loads, [&](mlir::memref::LoadOp ld) {
+                  return ld != histLd && ld->getBlock() != loop.getBody();
+                })))
+    return false;
 
   for (auto ld : loads) {
     if (ld == histLd)
@@ -896,6 +922,8 @@ inline bool matchBoundedHistogramLoop(mlir::scf::ForOp loop,
     out->addOp = addOp;
     out->binIdx = binIdx;
     out->deltaVal = deltaVal;
+    out->guard = guard ? guard.getCondition() : mlir::Value{};
+    out->operations = std::move(operations);
   }
   return true;
 }
@@ -908,6 +936,7 @@ struct BoundedScatterLoopInfo {
   mlir::Operation *posCast = nullptr;
   mlir::Value binIdx;
   llvm::SmallVector<mlir::memref::StoreOp, 4> scatterStores;
+  llvm::SmallPtrSet<mlir::Operation *, 8> wraps;
 };
 
 inline bool matchBoundedScatterLoop(mlir::scf::ForOp loop, mlir::func::FuncOp fn,
@@ -995,11 +1024,29 @@ inline bool matchBoundedScatterLoop(mlir::scf::ForOp loop, mlir::func::FuncOp fn
     return false;
 
   llvm::SmallVector<mlir::memref::StoreOp, 4> scatters;
+  llvm::SmallPtrSet<mlir::Operation *, 8> wraps;
   for (auto st : stores) {
     if (st == cursorSt)
       continue;
-    if (st.getIndices().empty() ||
-        st.getIndices().back() != posCast->getResult(0) ||
+    if (st.getIndices().empty()) return false;
+    auto pos = posCast->getResult(0);
+    auto target = st.getIndices().back();
+    if (target != pos) {
+      auto wrap = target.getDefiningOp<mlir::arith::SelectOp>();
+      if (!wrap || wrap.getFalseValue() != pos) return false;
+      auto cmp = wrap.getCondition().getDefiningOp<mlir::arith::CmpIOp>();
+      auto sum = wrap.getTrueValue().getDefiningOp<mlir::arith::AddIOp>();
+      auto n = orderedArgDim(fn, facts, st.getMemRef(), st.getIndices().size() - 1);
+      if (!cmp || !sum || !n || cmp.getPredicate() != mlir::arith::CmpIPredicate::slt ||
+          cmp.getLhs() != pos || !mlir::matchPattern(cmp.getRhs(), mlir::m_Zero()))
+        return false;
+      auto offset = sum.getLhs() == pos ? sum.getRhs() : sum.getRhs() == pos ? sum.getLhs() : mlir::Value{};
+      llvm::APInt size;
+      if (!offset || !mlir::matchPattern(offset, mlir::m_ConstantInt(&size)) || size.getSExtValue() != *n)
+        return false;
+      wraps.insert(cmp); wraps.insert(sum); wraps.insert(wrap);
+    }
+    if (
         !llvm::all_of(st.getIndices().drop_back(), [&](mlir::Value v) {
           return loop.isDefinedOutsideOfLoop(v);
         }) ||
@@ -1012,6 +1059,12 @@ inline bool matchBoundedScatterLoop(mlir::scf::ForOp loop, mlir::func::FuncOp fn
     scatters.push_back(st);
   }
   if (scatters.empty())
+    return false;
+  auto addressUse = [&](mlir::Operation *u) {
+    return wraps.contains(u) || llvm::is_contained(scatters, mlir::dyn_cast<mlir::memref::StoreOp>(u));
+  };
+  if (!llvm::all_of(posCast->getUsers(), addressUse) ||
+      llvm::any_of(wraps, [&](auto *op) { return !llvm::all_of(op->getUsers(), addressUse); }))
     return false;
 
   for (auto ld : loads) {
@@ -1040,6 +1093,7 @@ inline bool matchBoundedScatterLoop(mlir::scf::ForOp loop, mlir::func::FuncOp fn
     out->posCast = posCast;
     out->binIdx = binIdx;
     out->scatterStores = std::move(scatters);
+    out->wraps = std::move(wraps);
   }
   return true;
 }
