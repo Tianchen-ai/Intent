@@ -842,6 +842,8 @@ def execute(label, backend, compiler):
     obj = OBJECTS[label]
     spec = make_case(label)
     device = "cuda" if backend in ("triton", "cutile") else "cpu"
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
     args = tuple(
         x.to(device).clone() if isinstance(x, torch.Tensor) else x for x in spec.args
     )
