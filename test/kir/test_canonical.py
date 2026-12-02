@@ -1,11 +1,12 @@
 """Execute the normative Markdown and pass each member through the native KIR boundary."""
 
+import importlib.metadata
 import importlib.util
-import re
 from pathlib import Path
 
 import pytest
 import intentdsl as I
+from compilerinfra.spec import SpecVerificationError, extract_spec_blocks, verify_markdown_spec
 from compilerinfra import Compiler
 from conftest import resolve_compiler_library
 
@@ -34,25 +35,39 @@ def verify(cc, kernel, **constexpr):
     ).decode()
 
 
+def test_checkout_version_with_foreign_distribution(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    package = tmp_path / "frontend" / "python" / "intentdsl"
+    package.mkdir(parents=True)
+    monkeypatch.setattr(I, "__file__", str(package / "__init__.py"))
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.scikit-build.metadata.version]\nversion = "3.2.1"\n'
+    )
+    dist = SimpleNamespace(version="0.1.dev186", locate_file=lambda name: tmp_path / name)
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda name: dist)
+    assert I._package_version() == "3.2.1"
+    dist.locate_file = lambda name: package
+    assert I._package_version() == dist.version
+
+
 def test_kir_design(tmp_path, compiler):
-    section = (
-        (ROOT / "doc/design/kir.md")
-        .read_text()
-        .split("## 五个作者程序")[1]
-        .split("\n## ")[0]
-    )
-    examples = re.findall(
-        r"^\x60\x60\x60python\n(.*?)^\x60\x60\x60", section, re.M | re.S
-    )
-    assert len(examples) == 5
-    seen = {}
-    for i, src in enumerate(examples):
-        path = tmp_path / f"example_{i}.py"
-        path.write_text(src)
-        module = load_source(path)
-        for name, kernel in vars(module).items():
-            if isinstance(kernel, I.Definition):
-                seen[name] = verify(compiler, kernel)
+    path = ROOT / "doc/design/kir.md"
+    options = dict(exit_name="triton", through="kir@canonical", section="五个作者程序")
+    report = verify_markdown_spec(path, compiler, **options)
+    blocks = extract_spec_blocks(path, section=options["section"])
+    assert report["verified_count"] == len(blocks) == 6
+    host, = extract_spec_blocks(path, fence="intent-program", section=options["section"])
+    author = tmp_path / "spec_examples.py"
+    author.write_text("\n".join(b.code for b in [*blocks, host]))
+    module = load_source(author)
+    seen = {name: verify(compiler, kernel) for name, kernel in vars(module).items()
+            if isinstance(kernel, I.Definition)}
+    import torch
+    members = I.canonical_ir(module.histogram, torch.empty(13), bins=5, span=4)
+    assert len(members) == 2
+    for member in members:
+        compiler.compile(member, exit="triton", through="kir@canonical")
     assert set(seen) == {
         "softmax",
         "rms",
@@ -71,6 +86,25 @@ def test_kir_design(tmp_path, compiler):
         "count_parts",
         "merge_parts",
     ]
+
+    assert '"exp"' in seen["softmax"] and '"kir.reduce"' in seen["softmax"]
+    assert '"rsqrt"' in seen["rms"] and '"kir.reduce"' in seen["rms"]
+    assert '"kir.reduce"' in seen["merge_parts"]
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+def test_manual_examples(compiler, lang):
+    report = verify_markdown_spec(ROOT / f"doc/manual.{lang}.md", compiler,
+                                  exit_name="triton", through="kir@canonical")
+    assert report["verified_count"] > 0
+
+
+def test_markdown_error_location(compiler, tmp_path):
+    path = tmp_path / "invalid.md"
+    path.write_text("# Example\n\n```python\n@I.kernel\ndef bad(x: I.In[I.i32, ('N',)], y: I.Out[I.i32, ('N',)]):\n    y[:] = I.sqrt(x[:])\n```\n")
+    with pytest.raises(SpecVerificationError) as exc:
+        verify_markdown_spec(path, compiler, exit_name="triton", through="kir@canonical")
+    assert exc.value.path == path and exc.value.line == 6
 
 
 @pytest.mark.parametrize(

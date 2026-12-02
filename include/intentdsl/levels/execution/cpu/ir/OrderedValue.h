@@ -28,8 +28,12 @@ struct OrderedValuePanel {
     auto &machine = *profile.services.get<RowMachine>();
     // orderedValuePanel already verified the effective FTZ mode of the
     // multiply and its accumulator, including author and per-op overrides.
+    // Streamed PV writes whole vector strips. A short or partial strip
+    // cannot use this matrix implementation, even if QK is admissible.
     return columns >= machine.orderedValueMinColumns &&
-           columns % machine.orderedValueColumnMultiple == 0;
+           columns % machine.orderedValueColumnMultiple == 0 &&
+           (!machine.orderedDotTokens ||
+            (columns >= machine.orderedDotTokens && columns % machine.orderedDotTokens == 0));
   }
 };
 

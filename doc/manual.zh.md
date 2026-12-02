@@ -14,24 +14,24 @@ setup 检查资产和前端；doctor 报告所选出口的依赖与设备状态�
 | 后端 (`backend`) | 执行设备 | 外部工具链与运行时依赖 |
 |---|---|---|
 | `triton` | NVIDIA GPU | PyTorch (CUDA)、GPU `triton`、CUDA 驱动 |
-| `cutile` | NVIDIA GPU (`SM90`/`SM120`) | PyTorch (CUDA)、`cuda-tile` (`cuda.tile`)、`nvcc` 与 CUDA 驱动 |
+| `cutile` | NVIDIA GPU (`SM90`/`SM120`) | PyTorch (CUDA)、`cuda-tile` (`cuda.tile`) 与 CUDA 驱动 |
 | `mojo` | x86_64 CPU (`AVX2`/`AVX-512`/`AMX`) | `mojo` 编译器（或设 `INTENT_MOJO`）、`gcc` + `libgomp.so`；可选 `oneDNN >=3.13,<4`（设 `ONEDNN_ROOT` 或 `INTENT_ONEDNN_LIB`） |
 | `weft` | x86_64 / riscv64 CPU | `triton-weft` + `weft_core`、C/C++ 工具链、同构 CPU 亲和集（`taskset`） |
 | `bangc` | Cambricon MLU (`MLU370`) | `cncc`（`mtp_372`）、`libcnrt.so`、`torch_mlu`、寒武纪驱动（`/dev/cambricon_dev*`）；library 档使用 `libcnnl.so` |
 
-## 2. 作者语言与数值合同 (`language`)
+## 2. 作者语言与数值合同 (`language`, `kir`)
 
 IntentDSL 只解析 Python AST 生成类型化 `kir` IR，不把内核体当作 Python 解释执行。
 
 - **方向与标量/视图注解**：`I.In[dtype, shape]`、`I.Out[dtype, shape]`、`I.InOut[dtype, shape]`；支持符号维度（如 `("M", "N")`）与标量参数（`I.f32`、`I.i32`、`I.u64`）。
-- **结构化域与集合原语**：`I.parallel(...)` 声明并行实例域；`I.domain(0, extent)` 声明归约/流式成员轴；`I.static_range(K)` 声明编译期展开条带；内置 `I.reduce`、`I.sum`、`I.welford`、`I.cumsum`、`I.reduce_by_key`、`I.ordered_sum` 及矩阵/递推原语。
+- 用 `I.parallel(...)` 表达独立迭代，用 `I.ordered(...)` 在迭代间传递状态。`I.reduce` 接受纯函数作为合并操作，可以归并 Welford 记录。`I.scan` 返回前缀结果，`I.reduce_by_key` 按键分组累加。
 - **数值合同**：每个归约声明其组合操作与累加类型。`I.max_num` 与 `I.maximum` 的 NaN 行为不同。可用 `denormal_fp_math="preserve-sign"` 显式授权相应次正规数冲零，出口还需检查类型与目标能力。
 
 在 CPU 与 MLU370 BANG C 上，普通 FP32 `I.exp(x)` 分别对齐 Inductor 的 `CppVecOverrides.exp` 与 `torch.softmax`（`cnnlSoftmaxForward_v2`），向量实现均使用 SLEEF u10 精度。`I.exp(x, approximate=True)` 对该调用授予 `afn`，允许在 CPU 上为收窄的点积权重选择 ATen SDPA 的近似指数，或在 BANG C 上选择 SFU `__bang_active_exphp`。`kir@canonical` 中的 `kir.exp_accuracy` 给出普通指数合同。[源码及实测](design/cpu-attention.md)
 
 作者留白时，对齐同层 PyTorch 或 Inductor 操作的默认行为。普通 FP32 运算默认保留次正规数。窄精度矩阵点积另行登记输入类型、累加类型和目标原生行为。x86 的 AMX/VDPBF16PS 可将 BF16 次正规输入视零，次正规结果冲零。MLU370 以 `torch.bmm` 调用 CNNL 为参照：BF16 的次正规输入和正规输入乘出次正规结果两组实测均为零，FP16 的对应探针均保留 IEEE 次正规输入与 FP32 乘积累加。CUDA 按具体 MMA 指令登记。SG2044 的 BF16 路径提升到 FP32。
 
-要求保留次正规数时可写 `I.jit(kernel, backend="weft", denormal_fp_math="ieee")`。要求 FP32 乘积可传 `float32_matmul_precision="highest"`。要求普通乘加分别舍入、归一化按源码执行可传 `fpmath_mode="strict"`。显式 `I.ordered` 保留作者的迭代顺序。在 `kir@canonical` 查看 `ci.semantics` 可追踪每项选择及出处。[各出口合同及反例](design/kir.md)
+要求保留次正规数时可写 `I.jit(kernel, backend="weft", denormal_fp_math="ieee")`。要求 FP32 乘积可传 `float32_matmul_precision="highest"`。要求普通乘加分别舍入、归一化按源码执行可传 `fpmath_mode="strict"`。显式 `I.ordered` 保留作者的迭代顺序。可在 KIR 操作属性和调用回执中查看实际采用的数值语义。[各出口合同及反例](design/kir.md)
 
 ### 结果和参照不同时怎么判断
 
@@ -97,8 +97,8 @@ python examples/inspect_candidate.py
 | LayerNorm | (x−μ) · rsqrt(E[x²]−μ²+ε) · g + b | `layer_norm` · `I.sum, I.rsqrt` | `f32[R,C], g[C], b[C], 1/C, ε → f32[R,C]` |
 | Transpose | Y[j,i] = X[i,j] | `transpose` · `I.parallel` | `f16[M,N] → f16[N,M]` |
 | Prefix sum | Y[i,j] = Σₖ≤ⱼ X[i,k] | `cumsum` · `I.cumsum` | `f32[M,N] → f32[M,N]` |
-| Embedding | Y[t,:] = W[ids[t],:] | `embedding` · `I.gather_row` | `bf16[V,D], i64[T] → bf16[T,D]` |
+| Embedding | Y[t,:] = W[ids[t],:] | `embedding` · `I.gather` | `bf16[V,D], i64[T] → bf16[T,D]` |
 | GEMM | C[i,j] = Σₖ A[i,k]B[k,j] | `gemm` · `I.contract` | `f16[M,K], f16[K,N] → f16[M,N]` |
-| Q6_K GEMV | y[i] = Σⱼ dequant(W[i,j]) · quant(x)[j] | `q6k_gemv` · `I.quantize_q8k, I.quant_contract` | `u8[N,G,210], f32[G,256] → f32[N]` |
+| Q6_K GEMV | y[i] = Σⱼ dequant(W[i,j]) · quant(x)[j] | `q6k_gemv` · `@I.fn, I.gather, I.bitcast, I.sum` | `u8[N,G,210], f32[G,256] → f32[N]` |
 
 量化记录每 256 个值占 210 字节。前 192 字节为低、高位平面，后 16 字节为有符号子块尺度，末两字节为 FP16 尺度。激活按 256 元素分组量化为 Q8_K；乘积按子块尺度累加到 FP32。

@@ -34,22 +34,6 @@ struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
         signalPassFailure();
       return;
     }
-    if (fn.front().front().getName().getStringRef()=="block.owner_space") return;
-    getOperation().walk<WalkOrder::PostOrder>([](Operation *op) {
-      if (op->getName().getDialectNamespace() != "kir")
-        return;
-      OpBuilder b(op);
-      OperationState state(op->getLoc(),
-                           ("block." + op->getName().stripDialect()).str());
-      state.addOperands(op->getOperands());
-      state.addTypes(op->getResultTypes());
-      state.addAttributes(op->getAttrs());
-      for (auto &region : op->getRegions())
-        state.addRegion()->takeBody(region);
-      auto *next = b.create(state);
-      op->replaceAllUsesWith(next);
-      op->erase();
-    });
   }
 };
 } // namespace
@@ -242,10 +226,14 @@ void bind(Unit &unit) {
               else if (caps && !caps->streamingWidths.empty()) width=caps->streamingWidths.front();
               else if(caps && !caps->rows.empty()) width=caps->rows.front().width;
               auto matrix=profile.services.get<intentdsl::block::MatrixTarget>();
-              intentdsl::kir::buildPanels(pm,"block",width,matrix?matrix->structured:intentdsl::kir::MatrixFeatures{});
+              intentdsl::kir::buildPanels(pm,"block",width,matrix?matrix->structured:intentdsl::kir::MatrixFeatures{},profile.services.get<intentdsl::CallFacts>());
             }
             if (phase=="formed") {
-              intentdsl::kir::lowerPanelOwners(pm,"block",profile.services.get<intentdsl::CallFacts>());
+              auto *machine =
+                  profile.services.get<intentdsl::block::OwnerMachine>();
+              intentdsl::kir::lowerPanelOwners(
+                  pm, "block", profile.services.get<intentdsl::CallFacts>(),
+                  false, machine ? machine->residentElements : 0);
               pm.addPass(std::make_unique<Form>());
             }
             return llvm::Error::success();

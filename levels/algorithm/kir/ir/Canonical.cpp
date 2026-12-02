@@ -723,7 +723,7 @@ LogicalResult verifyStructuredKernel(func::FuncOp fn) {
           if (op == fn || name == "func.return" ||
               op->getName().getDialectNamespace() == "scf")
             return WalkResult::advance();
-          if (auto literal = dyn_cast<kir::constant>(op)) {
+          if (auto literal = dyn_cast<kir::Constant>(op)) {
             auto attr = dyn_cast<TypedAttr>(literal.getValue());
             if (attr && attr.getType() == literal.getResult().getType())
               return WalkResult::advance();

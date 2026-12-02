@@ -1,3 +1,5 @@
+#include "BoundExtent.h"
+#include "IntegerMap.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -17,11 +19,90 @@
 
 namespace intentdsl::kir {
 using namespace mlir;
+void widenMemberLoops(func::FuncOp, StringRef, const CallFacts *, int64_t);
 namespace {
 using Coords = SmallVector<Value>;
+// Fuse adjacent independent domains with identical bounds. Shared read-only
+// inputs are fine; forwarding a store across owners would require a barrier.
+void fuseIndependentDomains(func::FuncOp fn) {
+  auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+  if (!abi) {
+    llvm::consumeError(abi.takeError());
+    return;
+  }
+  // Distinct Out views are disjoint by the binding ABI. InOut views may alias.
+  if (llvm::any_of(*abi->getAsArray(), [](const llvm::json::Value &desc) {
+        return desc.getAsObject()->getString("direction") == "InOut";
+      }))
+    return;
+  Operation *previous = nullptr;
+  for (auto &op : llvm::make_early_inc_range(fn.front().without_terminator())) {
+    if (op.getName().getStringRef() != "kir.forall") {
+      if (!isMemoryEffectFree(&op))
+        previous = nullptr;
+      continue;
+    }
+    Operation *prior = previous;
+    previous = &op;
+    if (!prior)
+      continue;
+    auto *a = prior->getOperand(0).getDefiningOp();
+    auto *b = op.getOperand(0).getDefiningOp();
+    auto equal = [](Value a, Value b) {
+      if (a == b)
+        return true;
+      auto *x = a.getDefiningOp(), *y = b.getDefiningOp();
+      return x && y && x->getName() == y->getName() &&
+             (x->getName().getStringRef() == "kir.constant" ||
+              x->getName().getStringRef() == "kir.dim") &&
+             x->getAttrDictionary() == y->getAttrDictionary() &&
+             x->getOperands() == y->getOperands();
+    };
+    if (!a || !b || a->getName().getStringRef() != "kir.domain" ||
+        b->getName() != a->getName() ||
+        !llvm::equal(a->getOperands(), b->getOperands(), equal))
+      continue;
+    DenseSet<Value> reads, writes;
+    auto compatible = [&](Operation *root, bool first) {
+      return !root->walk([&](Operation *inst) {
+                    auto name = inst->getName().getStringRef();
+                    bool store = name == "kir.view_store";
+                    if (store || name == "kir.view_load" ||
+                        name == "kir.gather") {
+                      Value base = inst->getOperand(0);
+                      if (first)
+                        (store ? writes : reads).insert(base);
+                      else if (writes.contains(base) ||
+                               (store && reads.contains(base)))
+                        return WalkResult::interrupt();
+                    } else if (name != "kir.forall" &&
+                               !isa<scf::IfOp, scf::ForOp>(inst) &&
+                               !isMemoryEffectFree(inst)) {
+                      return WalkResult::interrupt();
+                    }
+                    return WalkResult::advance();
+                  })
+                  .wasInterrupted();
+    };
+    if (!compatible(prior, true) || !compatible(&op, false))
+      continue;
+    Block &src = prior->getRegion(0).front(), &dst = op.getRegion(0).front();
+    src.getArgument(0).replaceAllUsesWith(dst.getArgument(0));
+    dst.getOperations().splice(dst.begin(), src.getOperations(), src.begin(),
+                               src.back().getIterator());
+    prior->erase();
+  }
+}
 int rank(Value v) {
   auto t = dyn_cast<RankedTensorType>(v.getType());
   return t ? t.getRank() : 0;
+}
+Value readView(Operation *op) {
+  if (auto load = dyn_cast<memref::LoadOp>(op))
+    return load.getMemref();
+  if (op->getName().stripDialect() == "slice_read")
+    return op->getOperand(0);
+  return {};
 }
 Value field(Operation *pack, Attribute key) {
   if (auto i = dyn_cast<IntegerAttr>(key))
@@ -32,9 +113,162 @@ Value field(Operation *pack, Attribute key) {
       return pack->getOperand(i);
   return {};
 }
+
+// For an indirect row publication, different logical owners may choose the
+// same row. A full trailing dimension still gives a disjoint physical owner:
+// each column traverses the original domain and evaluates its original guards.
+Operation *partitionIndirectStore(Operation *loop) {
+  if (loop->getNumOperands() != 1)
+    return loop;
+  Operation *store = nullptr;
+  if (loop->walk([&](Operation *op) {
+            auto name = op->getName().getStringRef();
+            if (name == "kir.view_store" && !store) {
+              store = op;
+              return WalkResult::advance();
+            }
+            if (name == "kir.forall" || name == "kir.view_load" ||
+                name == "kir.gather" || isa<scf::ForOp, scf::IfOp>(op) ||
+                isMemoryEffectFree(op))
+              return WalkResult::advance();
+            return WalkResult::interrupt();
+          })
+          .wasInterrupted() ||
+      !store)
+    return loop;
+  Value dest = store->getOperand(0), values = store->getOperand(1);
+  auto layout = store->getAttrOfType<StringAttr>("layout").getValue();
+  if (layout.size() < 2 || layout.back() != 'a' ||
+      !llvm::all_of(layout.drop_back(), [](char k) { return k == 'i'; }) ||
+      rank(values) != 1 || !isa<BlockArgument>(dest) ||
+      !isa<func::FuncOp>(dest.getParentBlock()->getParentOp()) ||
+      llvm::any_of(dest.getUsers(), [&](Operation *u) {
+        return u != store && u->getName().getStringRef() != "kir.dim";
+      }))
+    return loop;
+
+  auto iv = loop->getRegion(0).front().getArgument(0);
+  llvm::SmallVector<Value> work;
+  for (Value c : store->getOperands().drop_front(2)) {
+    auto *wrap = c.getDefiningOp();
+    if (c == iv || (wrap && wrap->getName().getStringRef() == "kir.map" &&
+                    wrap->getAttrOfType<StringAttr>("opcode") == "select" &&
+                    wrap->getOperand(2) == iv))
+      return loop;
+    work.push_back(c);
+  }
+  DenseSet<Value> seen;
+  bool indirect = false;
+  while (!work.empty() && !indirect) {
+    Value v = work.pop_back_val();
+    auto *def = v.getDefiningOp();
+    if (!def || !seen.insert(v).second)
+      continue;
+    auto n = def->getName().getStringRef();
+    indirect = n == "kir.view_load" || n == "kir.gather";
+    if (n == "kir.map")
+      llvm::append_range(work, def->getOperands());
+  }
+  if (!indirect)
+    return loop;
+
+  OpBuilder b(loop);
+  auto loc = loop->getLoc();
+  auto integer = [&](int64_t n) {
+    OperationState s(loc, "kir.constant");
+    s.addTypes(b.getIndexType());
+    s.addAttribute("value", b.getIndexAttr(n));
+    return b.create(s)->getResult(0);
+  };
+  OperationState dim(loc, "kir.dim");
+  dim.addTypes(b.getIndexType());
+  dim.addOperands(dest);
+  dim.addAttribute("axis", b.getI64IntegerAttr(layout.size() - 1));
+  Value extent = b.create(dim)->getResult(0);
+  OperationState range(loc, "kir.domain");
+  range.addOperands({integer(0), extent, integer(1)});
+  range.addTypes(loop->getOperand(0).getType());
+  OperationState owner(loc, "kir.forall");
+  owner.addOperands(b.create(range)->getResult(0));
+  owner.addRegion();
+  auto *columns = b.create(owner);
+  auto &body = columns->getRegion(0).emplaceBlock();
+  auto col = body.addArgument(b.getIndexType(), loc);
+  loop->moveBefore(&body, body.end());
+  b.setInsertionPointToEnd(&body);
+  b.create(OperationState(loc, "kir.yield"));
+  b.setInsertionPoint(store);
+  OperationState broadcast(loc, "kir.broadcast");
+  broadcast.addOperands({values, extent});
+  broadcast.addTypes(RankedTensorType::get({ShapedType::kDynamic},
+                                           getElementTypeOrSelf(values)));
+  OperationState slice(loc, "kir.slice");
+  slice.addOperands({b.create(broadcast)->getResult(0), col});
+  slice.addTypes(getElementTypeOrSelf(values));
+  slice.addAttribute("layout", b.getStringAttr("i"));
+  store->setOperand(1, b.create(slice)->getResult(0));
+  store->insertOperands(store->getNumOperands(), col);
+  store->setAttr("layout", b.getStringAttr(std::string(layout.size(), 'i')));
+  return columns;
+}
 // Flatten structural loop state into SSA iteration arguments. Keeping field
 // names on the temporary pack makes the order independent of record layout.
 void flattenState(Operation *program) {
+  program->walk([](Operation *op) {
+    if (op->getName().getStringRef() != "kir.reduce" ||
+        op->getAttrOfType<IntegerAttr>("axis").getInt() != 0)
+      return;
+    auto *input = op->getOperand(0).getDefiningOp();
+    auto *init = op->getOperand(1).getDefiningOp();
+    if (!input || !init || input->getName().getStringRef() != "kir.pack" ||
+        init->getName().getStringRef() != "kir.pack" ||
+        input->getNumOperands() == 0 ||
+        !llvm::all_of(input->getOperands(),
+                      [](Value v) { return rank(v) == 1; }) ||
+        !llvm::all_of(init->getOperands(), [](Value v) {
+          return v.getType().isIntOrIndexOrFloat();
+        }))
+      return;
+    OpBuilder b(op);
+    Location l = op->getLoc();
+    auto lower = b.create<arith::ConstantIndexOp>(l, 0),
+         step = b.create<arith::ConstantIndexOp>(l, 1);
+    auto upper = b.create<tensor::DimOp>(l, input->getOperand(0), lower);
+    auto combine =
+        [&](OpBuilder &at, Value i, Value carry) {
+          OperationState st(l, "kir.pack");
+          st.addTypes(carry.getType());
+          st.addAttributes(input->getAttrs());
+          for (Value v : input->getOperands())
+            st.addOperands(
+                at.create<tensor::ExtractOp>(l, v, ValueRange{i}).getResult());
+          auto &bb = op->getRegion(0).front();
+          IRMapping map;
+          map.map(bb.getArgument(0), carry);
+          map.map(bb.getArgument(1), at.create(st)->getResult(0));
+          for (auto &nested : bb.without_terminator())
+            at.clone(nested, map);
+          return map.lookupOrDefault(bb.back().getOperand(0));
+        };
+    // Seed a nonempty aggregate reduction at its first actual coordinate.
+    // This exposes identity comparisons to folding (including argmin/max
+    // sentinels) without assuming the author's initial tuple is an identity.
+    Value start = lower, seed = op->getOperand(1);
+    if (cast<RankedTensorType>(input->getOperand(0).getType()).getDimSize(0) >
+            0 &&
+        llvm::any_of(init->getOperands(),
+                     [](Value v) { return v.getType().isIndex(); })) {
+      seed = combine(b, lower, seed);
+      start = step;
+    }
+    auto loop = b.create<scf::ForOp>(
+        l, start, upper, step, ValueRange{seed},
+        [&](OpBuilder &at, Location l, Value i, ValueRange carry) {
+          at.create<scf::YieldOp>(l, combine(at, i, carry.front()));
+        });
+    op->replaceAllUsesWith(loop);
+    op->erase();
+  });
   SmallVector<scf::ForOp> loops;
   program->walk([&](scf::ForOp l) { loops.push_back(l); });
   for (auto loop : loops) {
@@ -117,12 +351,17 @@ struct Element {
   Location loc;
   func::FuncOp fn;
   const CallFacts *facts;
+  StringRef dialect;
+  int64_t residentMembers;
   bool invalid = false;
   struct Binding {
     Value scalar;
     Coords coords;
   };
   DenseMap<Value, Binding> env;
+  // Projected tuple/record members at the current scalar iteration. Keys use
+  // the source field identity, independent of dictionary ordering.
+  DenseMap<std::pair<Value, Attribute>, Value> projected;
   // SCF builds a region before its enclosing operation is inserted. Keep its
   // logical parent for reuse of values already emitted at a dominating point.
   DenseMap<Block *, Block *> parent;
@@ -139,8 +378,10 @@ struct Element {
       ids.push_back(x.getAsOpaquePointer());
     return {block, v.getAsOpaquePointer(), std::move(ids)};
   }
-  Element(Operation *root, func::FuncOp fn, const CallFacts *facts)
-      : b(root), loc(root->getLoc()), fn(fn), facts(facts) {}
+  Element(Operation *root, func::FuncOp fn, const CallFacts *facts,
+          StringRef dialect, int64_t residentMembers = 0)
+      : b(root), loc(root->getLoc()), fn(fn), facts(facts), dialect(dialect),
+        residentMembers(residentMembers) {}
   Value index(int64_t n) { return b.create<arith::ConstantIndexOp>(loc, n); }
   Value error(Value v, StringRef msg) {
     if (!invalid)
@@ -217,6 +458,77 @@ struct Element {
   };
   llvm::MapVector<Value, Local> locals;
   DenseMap<Value, Local> snapshots;
+  DenseMap<Value, Local> tensors;
+  Coords elementCoords(const Local &t, int64_t flat) {
+    Coords at;
+    for (auto size : llvm::reverse(t.shape)) {
+      at.push_back(index(flat % size));
+      flat /= size;
+    }
+    std::reverse(at.begin(), at.end());
+    return at;
+  }
+  FailureOr<Local> capture(Value v) {
+    Local result;
+    Coords sizes;
+    int64_t count = 1;
+    for (int axis = 0; axis < rank(v); ++axis) {
+      Value size = extent(v, axis);
+      sizes.push_back(size);
+      APInt fixed;
+      int64_t bound = -1;
+      if (matchPattern(size, m_ConstantInt(&fixed))) {
+        bound = fixed.getSExtValue();
+      } else if (auto *read = v.getDefiningOp();
+                 read && read->getName().getStringRef() == "kir.view_load") {
+        int source = 0, logical = 0;
+        for (char c : read->getAttrOfType<StringAttr>("layout").getValue()) {
+          if (c != 'i' && logical++ == axis) {
+            if (c == 'a' || c == 'd')
+              bound =
+                  boundExtent(read->getOperand(0), source, facts).value_or(-1);
+            break;
+          }
+          source += c != 'n';
+        }
+      }
+      if (bound < 0 || __builtin_mul_overflow(count, bound, &count) ||
+          count > 4096)
+        return failure();
+      result.shape.push_back(bound);
+    }
+    for (int64_t i = 0; i < count; ++i) {
+      Coords at = elementCoords(result, i);
+      Value valid;
+      for (auto [j, size] : llvm::enumerate(sizes)) {
+        APInt known;
+        if (matchPattern(size, m_ConstantInt(&known)))
+          continue;
+        Value in = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
+                                           at[j], size);
+        valid = valid ? Value(b.create<arith::AndIOp>(loc, valid, in)) : in;
+      }
+      if (!valid) {
+        result.slots.push_back(get(v, at));
+        continue;
+      }
+      auto *outer = b.getInsertionBlock();
+      auto branch = b.create<scf::IfOp>(
+          loc, valid,
+          [&](OpBuilder &inner, Location l) {
+            OpBuilder::InsertionGuard guard(b);
+            enter(inner, outer);
+            b.create<scf::YieldOp>(l, get(v, at));
+          },
+          [&](OpBuilder &inner, Location l) {
+            auto zero = inner.create<arith::ConstantOp>(
+                l, inner.getZeroAttr(getElementTypeOrSelf(v)));
+            inner.create<scf::YieldOp>(l, zero.getResult());
+          });
+      result.slots.push_back(branch.getResult(0));
+    }
+    return result;
+  }
   Coords slots() {
     Coords out;
     for (auto &it : locals)
@@ -286,8 +598,12 @@ struct Element {
   }
   Value coordinate(Value domain, Value pos) {
     auto [lo, hi, step] = range(domain);
-    return b.createOrFold<arith::AddIOp>(
-        loc, lo, b.createOrFold<arith::MulIOp>(loc, pos, step));
+    Value delta = matchPattern(step, m_One())
+                      ? pos
+                      : b.createOrFold<arith::MulIOp>(loc, pos, step);
+    return matchPattern(lo, m_Zero())
+               ? delta
+               : b.createOrFold<arith::AddIOp>(loc, delta, lo);
   }
   Value sliceExtent(Operation *op, int axis) {
     int out = 0, src = 0, operand = 1;
@@ -344,6 +660,11 @@ struct Element {
     return b.create<arith::IndexCastOp>(loc, b.getIndexType(), v);
   }
   Value extent(Value v, int axis) {
+    if (auto it = tensors.find(v);
+        it != tensors.end() && !v.getDefiningOp<scf::ForOp>() &&
+        (!v.getDefiningOp() ||
+         v.getDefiningOp()->getName().getStringRef() != "kir.view_load"))
+      return index(it->second.shape[axis]);
     auto type = cast<RankedTensorType>(v.getType());
     if (!type.isDynamicDim(axis))
       return index(type.getDimSize(axis));
@@ -356,6 +677,16 @@ struct Element {
     }
     Operation *op = v.getDefiningOp();
     StringRef n = op->getName().getStringRef();
+    if (n == "kir.project") {
+      auto *producer = op->getOperand(0).getDefiningOp();
+      if (producer && producer->getName().getStringRef() == "kir.reduce") {
+        auto *pack = producer->getOperand(0).getDefiningOp();
+        if (pack && pack->getName().getStringRef() == "kir.pack") {
+          auto d = producer->getAttrOfType<IntegerAttr>("axis").getInt();
+          return extent(field(pack, op->getAttr("key")), axis + (axis >= d));
+        }
+      }
+    }
     Value a = op->getNumOperands() ? op->getOperand(0) : Value();
     if (n == "kir.view_load" || n == "kir.buffer_load" || n == "kir.slice")
       return sliceExtent(op, axis);
@@ -371,6 +702,8 @@ struct Element {
                                 n == "kir.sparse_contract" ? 1 : 2);
     if (n == "kir.reduce_by_key")
       return get(op->getOperand(2), {});
+    if (n == "kir.reshape")
+      return get(op->getOperand(axis + 1), {});
     if (n == "kir.full" || n == "kir.broadcast")
       return get(op->getOperand(axis + 1), {});
     if (n == "kir.transpose")
@@ -508,6 +841,122 @@ struct Element {
         return dest.getResult(i);
     llvm_unreachable("requested result is live");
   }
+  // Keep an entire member axis in SSA when a sum consumes the product of
+  // immutable full-axis reads. Only the sum may reassociate. An enclosing
+  // ordered recurrence keeps its induction order and carry.
+  Value memberDot(Operation &sum) {
+    auto *mul = sum.getOperand(0).getDefiningOp();
+    auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
+    auto isMap = [](Operation *op, StringRef code) {
+      return op && op->getName().getStringRef() == "kir.map" &&
+             op->getAttrOfType<StringAttr>("opcode") == code;
+    };
+    if (!residentMembers || fn->hasAttr("kir.strict_numerics") ||
+        mode == "source" || rank(sum.getOperand(0)) != 1 ||
+        !sum.getResult(0).getType().isF32() || !isMap(mul, "mul") ||
+        !getElementTypeOrSelf(mul->getResult(0)).isF32() ||
+        !llvm::all_of(
+            mul->getOperands(),
+            [](Value v) { return getElementTypeOrSelf(v).isF32(); }) ||
+        mul->hasAttr("denormal-fp-math"))
+      return {};
+    auto &merge = sum.getRegion(0).front();
+    auto *add = merge.back().getOperand(0).getDefiningOp();
+    auto *init = sum.getOperand(1).getDefiningOp();
+    if (!init || init->getName().getStringRef() != "kir.constant")
+      return {};
+    auto ident = init->getAttrOfType<FloatAttr>("value");
+    if (!ident || !ident.getValue().isPosZero() || !isMap(add, "add") ||
+        merge.getOperations().size() != 2 || add->hasAttr("fastmath") ||
+        add->hasAttr("denormal-fp-math") ||
+        !llvm::equal(add->getOperands(), merge.getArguments()))
+      return {};
+    return readDot(*mul, mul->getOperands(), {{}, {}}, true);
+  }
+
+  // Each prefix supplies the free coordinates of one operand; the complete
+  // trailing axis is the contraction domain. Bounds of preceding slices are
+  // evaluated with the same normalization as scalar owner loads.
+  Value readDot(Operation &op, ValueRange inputs, ArrayRef<Coords> prefixes,
+                bool explicitCasts) {
+    if (!residentMembers || op.getNumOperands() != 2 ||
+        op.hasAttr("denormal-fp-math") || fn->hasAttr("kir.strict_numerics") ||
+        fn->getAttrOfType<StringAttr>("kir.normalization") == "source")
+      return {};
+    auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+    if (!abi) {
+      llvm::consumeError(abi.takeError());
+      return {};
+    }
+    if (llvm::any_of(*abi->getAsArray(), [](const llvm::json::Value &arg) {
+          return arg.getAsObject()->getString("direction") == "InOut";
+        }))
+      return {};
+    SmallVector<Operation *, 2> reads;
+    const llvm::json::Array *memberShape = nullptr;
+    for (auto [x, prefix] : llvm::zip(inputs, prefixes)) {
+      auto *read = x.getDefiningOp();
+      if (explicitCasts && read &&
+          read->getName().getStringRef() == "kir.map" &&
+          read->getAttrOfType<StringAttr>("opcode") == "cast" &&
+          getElementTypeOrSelf(x).isF32() && !read->hasAttr("saturate") &&
+          !read->hasAttr("denormal-fp-math"))
+        read = read->getOperand(0).getDefiningOp();
+      if (!read || read->getName().getStringRef() != "kir.view_load" ||
+          tensors.count(read->getResult(0)))
+        return {};
+      auto base = dyn_cast<BlockArgument>(read->getOperand(0));
+      auto layout = read->getAttrOfType<StringAttr>("layout").getValue();
+      if (!base || base.getOwner() != &fn.front() || !layout.ends_with("a") ||
+          layout.find_first_not_of("iad") != StringRef::npos ||
+          layout.count('a') + layout.count('d') != prefix.size() + 1)
+        return {};
+      auto type = getElementTypeOrSelf(base);
+      auto *arg = (*abi->getAsArray())[base.getArgNumber()].getAsObject();
+      auto *dims = arg->getArray("dims");
+      auto extent = boundExtent(base, layout.size() - 1, facts);
+      if ((!type.isF32() && !type.isF16() && !type.isBF16()) ||
+          arg->getString("direction") != "In" || !extent || *extent <= 0 ||
+          *extent > residentMembers ||
+          (memberShape && !sameLastMember(*memberShape, *dims)))
+        return {};
+      memberShape = dims;
+      reads.push_back(read);
+    }
+    auto f32 = RankedTensorType::get({ShapedType::kDynamic}, b.getF32Type());
+    Coords values;
+    for (auto [read, prefix] : llvm::zip(reads, prefixes)) {
+      auto layout = read->getAttrOfType<StringAttr>("layout").getValue();
+      Value base = read->getOperand(0);
+      OperationState state(read->getLoc(), (dialect + ".slice_read").str());
+      state.addOperands(base);
+      unsigned operand = 1, free = 0;
+      for (char axis : layout.drop_back()) {
+        if (axis == 'i')
+          state.addOperands(get(read->getOperand(operand++), {}));
+        else if (axis == 'd')
+          state.addOperands(
+              coordinate(read->getOperand(operand++), prefix[free++]));
+        else
+          state.addOperands(prefix[free++]);
+      }
+      state.addAttribute("axis", b.getI64IntegerAttr(layout.size() - 1));
+      state.addTypes(f32.clone(getElementTypeOrSelf(base)));
+      Value v = b.create(state)->getResult(0);
+      values.push_back(
+          v.getType() == f32 ? v : Value(b.create<arith::ExtFOp>(loc, f32, v)));
+    }
+    auto product = b.create<arith::MulFOp>(loc, values[0], values[1]);
+    if (auto flags = op.getAttrOfType<arith::FastMathFlagsAttr>("fastmath"))
+      product.setFastmathAttr(flags);
+    OperationState state(op.getLoc(), (dialect + ".lane_sum").str());
+    state.addOperands(product.getResult());
+    state.addTypes(b.getF32Type());
+    state.addAttribute("fastmath",
+                       arith::FastMathFlagsAttr::get(
+                           b.getContext(), arith::FastMathFlags::reassoc));
+    return b.create(state)->getResult(0);
+  }
   Value contract(Operation &dot, ArrayRef<Value> output) {
     auto type = getElementTypeOrSelf(dot.getResult(0));
     auto integer = dyn_cast<IntegerType>(type);
@@ -542,6 +991,36 @@ struct Element {
     for (auto [l, r] :
          llvm::zip(axes(&dot, "batch_lhs"), axes(&dot, "batch_rhs")))
       checkPair(l, r);
+    auto flags = dot.getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+    if (residentMembers && type.isF32() && dot.getNumOperands() == 2 &&
+        reduction.size() == 1 &&
+        (!flags || arith::bitEnumContainsAll(flags.getValue(),
+                                             arith::FastMathFlags::reassoc))) {
+      SmallVector<Coords, 2> prefixes;
+      Coords inputs;
+      for (unsigned side : {0u, 1u}) {
+        Value input = dot.getOperand(side);
+        auto mapping = side ? right : left;
+        if (auto *tr = input.getDefiningOp();
+            tr && tr->getName().getStringRef() == "kir.transpose") {
+          auto original = mapping;
+          for (auto [i, axis] : llvm::enumerate(axes(tr, "axes")))
+            original[axis] = mapping[i];
+          mapping = std::move(original);
+          input = tr->getOperand(0);
+        }
+        if (mapping.back() != -1)
+          break;
+        Coords prefix;
+        for (int axis : ArrayRef<int>(mapping).drop_back())
+          prefix.push_back(output[axis]);
+        prefixes.push_back(std::move(prefix));
+        inputs.push_back(input);
+      }
+      if (inputs.size() == 2)
+        if (auto v = readDot(dot, inputs, prefixes, false))
+          return v;
+    }
     auto load = [&](Value input, ArrayRef<int> projection) -> Value {
       Coords indices;
       for (int dim : projection)
@@ -566,10 +1045,19 @@ struct Element {
         auto mul = b.create<arith::MulFOp>(loc, a, r);
         auto add = b.create<arith::AddFOp>(loc, acc, mul);
         auto flags = dot.getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+        auto contract = fn->getAttrOfType<StringAttr>("kir.fp_contract");
         if (!flags && !fn->hasAttr("kir.strict_numerics") &&
-            fn->getAttrOfType<StringAttr>("kir.fp_contract") != "off")
+            (!contract || contract != "off"))
           flags = arith::FastMathFlagsAttr::get(b.getContext(),
                                                 arith::FastMathFlags::contract);
+        if (dialect == "cpu" && residentMembers &&
+            !fn->hasAttr("kir.strict_numerics") &&
+            fn->getAttrOfType<StringAttr>("kir.normalization") != "source" &&
+            !dot.hasAttr("fastmath")) {
+          auto reassoc = arith::FastMathFlags::reassoc;
+          flags = arith::FastMathFlagsAttr::get(
+              b.getContext(), flags ? flags.getValue() | reassoc : reassoc);
+        }
         if (flags) {
           mul.setFastmathAttr(flags);
           add.setFastmathAttr(flags);
@@ -591,6 +1079,12 @@ struct Element {
             members.pop_back();
             b.create<scf::YieldOp>(l, next);
           });
+      if (dialect == "cpu" && residentMembers && reduction.size() == 1 &&
+          !integer && !fn->hasAttr("kir.strict_numerics") &&
+          fn->getAttrOfType<StringAttr>("kir.normalization") != "source" &&
+          (!flags || arith::bitEnumContainsAll(flags.getValue(),
+                                               arith::FastMathFlags::reassoc)))
+        loop->setAttr("kir.contract_fold", b.getUnitAttr());
       return loop.getResult(0);
     };
     return fold(0, initial);
@@ -790,6 +1284,18 @@ struct Element {
   }
   Value emit(Value v, ArrayRef<Value> c) {
     auto *enclosing = b.getInsertionBlock();
+    if (auto it = tensors.find(v); it != tensors.end()) {
+      auto &s = it->second;
+      if (s.slots.empty())
+        return b.create<arith::ConstantOp>(
+            loc, b.getZeroAttr(getElementTypeOrSelf(v)));
+      Value off = linear(s, c), value = s.slots.front();
+      for (unsigned i = 1; i < s.slots.size(); ++i)
+        value = choose(b.createOrFold<arith::CmpIOp>(
+                           loc, arith::CmpIPredicate::eq, off, index(i)),
+                       s.slots[i], value);
+      return value;
+    }
     if (auto it = env.find(v); it != env.end()) {
       if (c.size() != it->second.coords.size() ||
           !std::equal(c.begin(), c.end(), it->second.coords.begin(),
@@ -803,6 +1309,69 @@ struct Element {
     auto *op = v.getDefiningOp();
     auto n = op->getName().getStringRef();
     auto a = [&](unsigned i) { return op->getOperand(i); };
+    if (n == "kir.project") {
+      Attribute name = op->getAttr("key");
+      if (auto found = projected.lookup({a(0), name}))
+        return found;
+      auto *source = a(0).getDefiningOp();
+      if (source && source->getName().getStringRef() == "kir.pack")
+        return get(field(source, name), c);
+      if (source && source->getName().getStringRef() == "kir.reduce") {
+        auto *inputs = source->getOperand(0).getDefiningOp();
+        auto *seed = source->getOperand(1).getDefiningOp();
+        auto &region = source->getRegion(0).front();
+        auto *result = region.back().getOperand(0).getDefiningOp();
+        auto pack = [](Operation *p) {
+          return p && p->getName().getStringRef() == "kir.pack";
+        };
+        if (!pack(inputs) || !pack(seed) || !pack(result))
+          return error(v, "expected aggregate reduction fields");
+        SmallVector<Attribute> keys;
+        Coords init;
+        auto names = inputs->getAttrOfType<ArrayAttr>("names");
+        unsigned slot = 0;
+        for (unsigned i = 0; i < inputs->getNumOperands(); ++i) {
+          Attribute key = names ? names[i] : Attribute(b.getI64IntegerAttr(i));
+          keys.push_back(key);
+          if (key == name)
+            slot = i;
+          Value x = field(seed, key);
+          init.push_back(get(x, broadcast(x, c)));
+        }
+        unsigned axis = source->getAttrOfType<IntegerAttr>("axis").getInt();
+        auto loop = b.create<scf::ForOp>(
+            loc, index(0), extent(inputs->getOperand(0), axis), index(1), init,
+            [&](OpBuilder &at, Location l, Value iv, ValueRange carry) {
+              OpBuilder::InsertionGuard guard(b);
+              enter(at, enclosing);
+              Coords pos(c);
+              pos.insert(pos.begin() + axis, iv);
+              for (auto [i, key] : llvm::enumerate(keys)) {
+                projected[{region.getArgument(0), key}] = carry[i];
+                projected[{region.getArgument(1), key}] =
+                    get(field(inputs, key), pos);
+              }
+              Coords next;
+              for (auto key : keys) {
+                Value x = field(result, key);
+                next.push_back(get(x, broadcast(x, c)));
+              }
+              for (auto key : keys)
+                for (Value x : region.getArguments())
+                  projected.erase({x, key});
+              b.create<scf::YieldOp>(l, next);
+            });
+        for (auto *use : source->getUsers()) {
+          if (use->getName().getStringRef() != "kir.project")
+            continue;
+          auto it = llvm::find(keys, use->getAttr("key"));
+          if (it != keys.end())
+            cache[key(enclosing, use->getResult(0), c)] =
+                loop.getResult(it - keys.begin());
+        }
+        return loop.getResult(slot);
+      }
+    }
     auto t = getElementTypeOrSelf(v.getType());
     if (n == "kir.constant" || n == "arith.constant") {
       auto attr = cast<TypedAttr>(op->getAttr("value"));
@@ -815,6 +1384,26 @@ struct Element {
     if (n == "kir.dim") {
       unsigned axis=op->getAttrOfType<IntegerAttr>("axis").getInt();
       return isa<RankedTensorType>(a(0).getType())?extent(a(0),axis):viewDim(a(0),axis);
+    }
+    if (auto extract = dyn_cast<tensor::ExtractOp>(op)) {
+      Coords indices;
+      for (auto x : extract.getIndices())
+        indices.push_back(get(x, {}));
+      return get(extract.getTensor(), indices);
+    }
+    if (n == "kir.reshape") {
+      Value linear = index(0);
+      for (auto [d, i] : llvm::enumerate(c))
+        linear = b.createOrFold<arith::AddIOp>(
+            loc, b.createOrFold<arith::MulIOp>(loc, linear, extent(v, d)), i);
+      Coords src(rank(a(0)));
+      for (int d = src.size(); d-- > 0;) {
+        auto n = extent(a(0), d);
+        src[d] = d ? b.createOrFold<arith::RemUIOp>(loc, linear, n) : linear;
+        if (d)
+          linear = b.createOrFold<arith::DivUIOp>(loc, linear, n);
+      }
+      return get(a(0), src);
     }
     if (n == "kir.buffer_load") {
       auto snapshot = snapshots.find(v);
@@ -840,20 +1429,27 @@ struct Element {
       return get(a(0), address(op, c, 1));
     if (n == "kir.indices")
       return coordinate(a(0), c[0]);
+    if (n == "kir.domain_size")
+      return length(a(0));
+    if (n == "kir.coordinate")
+      return coordinate(a(0), get(a(1), {}));
     if (n == "kir.gather") {
       Value cond = get(a(2), broadcast(a(2), c));
+      auto element = [&](bool load) -> Value {
+        if (!load)
+          return get(a(3), broadcast(a(3), c));
+        Coords addr;
+        for (Value key : keys(a(1)))
+          addr.push_back(keyIndex(key, c));
+        return b.create<memref::LoadOp>(loc, a(0), addr);
+      };
+      APInt known;
+      if (matchPattern(cond, m_ConstantInt(&known)))
+        return element(!known.isZero());
       auto arm = [&](OpBuilder &at, Location l, bool load) {
         OpBuilder::InsertionGuard g(b);
         enter(at, enclosing);
-        Value val;
-        if (load) {
-          Coords addr;
-          for (Value key : keys(a(1)))
-            addr.push_back(keyIndex(key, c));
-          val = b.create<memref::LoadOp>(l, a(0), addr);
-        } else
-          val = get(a(3), broadcast(a(3), c));
-        b.create<scf::YieldOp>(l, val);
+        b.create<scf::YieldOp>(l, element(load));
       };
       return b
           .create<scf::IfOp>(
@@ -1087,6 +1683,9 @@ struct Element {
       return contract(*op,c);
     if (n == "kir.reduce" || n == "kir.scan") {
       bool scan = n == "kir.scan";
+      if (!scan)
+        if (auto result = memberDot(*op))
+          return result;
       int k = op->getAttrOfType<IntegerAttr>("axis").getInt();
       Value init = get(a(1), {});
       Value stop = extent(a(0), k);
@@ -1102,51 +1701,85 @@ struct Element {
         else
           stop = bound;
       }
-      return b
-          .create<scf::ForOp>(
-              loc, first, stop, index(1), ValueRange{init},
-              [&](OpBuilder &at, Location l, Value i, ValueRange carry) {
-                OpBuilder::InsertionGuard guard(b);
-                enter(at, enclosing);
-                Coords indices(c);
-                if (scan) {
-                  indices[k] =
-                      reverse
-                          ? b.createOrFold<arith::SubIOp>(
-                                l,
-                                b.createOrFold<arith::SubIOp>(l, stop,
-                                                              index(1)),
-                                b.createOrFold<arith::SubIOp>(l, i, first))
-                          : i;
-                } else
-                  indices.insert(indices.begin() + k, i);
-                auto &region = op->getRegion(0).front();
-                env[region.getArgument(0)] = {carry.front(), {}};
-                env[region.getArgument(1)] = {get(a(0), indices), {}};
-                Value next = get(region.back().getOperand(0), {});
-                env.erase(region.getArgument(0));
-                env.erase(region.getArgument(1));
-                b.create<scf::YieldOp>(l, next);
-              })
-          .getResult(0);
+      auto loop = b.create<scf::ForOp>(
+          loc, first, stop, index(1), ValueRange{init},
+          [&](OpBuilder &at, Location l, Value i, ValueRange carry) {
+            OpBuilder::InsertionGuard guard(b);
+            enter(at, enclosing);
+            Coords indices(c);
+            if (scan) {
+              indices[k] =
+                  reverse
+                      ? b.createOrFold<arith::SubIOp>(
+                            l, b.createOrFold<arith::SubIOp>(l, stop, index(1)),
+                            b.createOrFold<arith::SubIOp>(l, i, first))
+                      : i;
+            } else
+              indices.insert(indices.begin() + k, i);
+            auto &region = op->getRegion(0).front();
+            env[region.getArgument(0)] = {carry.front(), {}};
+            env[region.getArgument(1)] = {get(a(0), indices), {}};
+            Value next = get(region.back().getOperand(0), {});
+            env.erase(region.getArgument(0));
+            env.erase(region.getArgument(1));
+            b.create<scf::YieldOp>(l, next);
+          });
+      // Only a reduction promises an associative combine. A scan or an
+      // author's ordered iteration retains its specified evaluation order.
+      auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
+      if (!scan && dialect == "cpu" && !fn->hasAttr("kir.strict_numerics") &&
+          !(mode && mode == "source") && loop.getResult(0).getType().isF32()) {
+        auto *yield = loop.getBody()->getTerminator();
+        auto *combine = yield->getOperand(0).getDefiningOp();
+        auto iter = loop.getRegionIterArgs()[0];
+        if (combine && combine->getName().getStringRef() == "kir.map" &&
+            combine->getOperand(0) == iter && iter.hasOneUse() &&
+            combine->hasOneUse()) {
+          auto code = combine->getAttrOfType<StringAttr>("opcode").getValue();
+          auto flags =
+              combine->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+          if ((code == "add" || code == "maximum_num") &&
+              (!flags ||
+               arith::bitEnumContainsAll(flags.getValue(),
+                                         arith::FastMathFlags::reassoc))) {
+            OpBuilder at(combine);
+            OperationState s(combine->getLoc(),
+                             code == "add" ? "arith.addf" : "arith.maxnumf");
+            s.addOperands(combine->getOperands());
+            s.addTypes(combine->getResultTypes());
+            s.addAttribute(
+                "fastmath",
+                flags ? flags
+                      : arith::FastMathFlagsAttr::get(
+                            at.getContext(), arith::FastMathFlags::reassoc));
+            if (auto denorm = combine->getAttr("denormal-fp-math"))
+              s.addAttribute("denormal-fp-math", denorm);
+            auto *replacement = at.create(s);
+            combine->replaceAllUsesWith(replacement);
+            combine->erase();
+            loop->setAttr("kir.reduce_fold", at.getUnitAttr());
+          }
+        }
+      }
+      return loop.getResult(0);
     }
     if (n == "kir.map" || op->getName().getDialectNamespace() == "arith") {
       Coords args;
       for (Value x : op->getOperands())
         args.push_back(get(x, broadcast(x, c)));
-      if (n == "kir.map" && isa<IntegerType>(args.front().getType()) &&
-          args.size() == 2) {
-        auto code = op->getAttrOfType<StringAttr>("opcode").getValue();
-        bool u = getElementTypeOrSelf(op->getOperand(0)).isUnsignedInteger();
-        if (code == "rem")
-          return u ? b.createOrFold<arith::RemUIOp>(loc, args[0], args[1])
-                   : b.createOrFold<arith::RemSIOp>(loc, args[0], args[1]);
-        if (code == "floordiv")
-          return u ? b.createOrFold<arith::DivUIOp>(loc, args[0], args[1])
-                   : b.createOrFold<arith::FloorDivSIOp>(loc, args[0], args[1]);
-        if (code == "ceildiv")
-          return u ? b.createOrFold<arith::CeilDivUIOp>(loc, args[0], args[1])
-                   : b.createOrFold<arith::CeilDivSIOp>(loc, args[0], args[1]);
+      if (n == "kir.map")
+        if (auto v = integerMap(b, op, args))
+          return v;
+      if (n == "kir.map" && isa<FloatType>(args.front().getType())) {
+        auto code = op->getAttrOfType<StringAttr>("opcode");
+        APFloat literal(0.f);
+        if (matchPattern(args.front(), m_ConstantFloat(&literal))) {
+          if (code == "isnan")
+            return b.create<arith::ConstantIntOp>(loc, literal.isNaN(), 1);
+          if (literal.isInfinity() && ((code == "gt" && literal.isNegative()) ||
+                                       (code == "lt" && !literal.isNegative())))
+            return b.create<arith::ConstantIntOp>(loc, 0, 1);
+        }
       }
       if (n == "kir.map" && (args.front().getType().isIndex() ||
                              args.front().getType().isInteger(1))) {
@@ -1160,14 +1793,25 @@ struct Element {
           return b.createOrFold<arith::SubIOp>(loc, x, y);
         if (k == "mul")
           return b.createOrFold<arith::MulIOp>(loc, x, y);
-        if (k == "floordiv")
-          return b.createOrFold<arith::FloorDivSIOp>(loc, x, y);
+        if (k == "floordiv") {
+          auto value = b.createOrFold<arith::FloorDivSIOp>(loc, x, y);
+          APInt divisor;
+          if (nonnegative.contains(x) &&
+              matchPattern(y, m_ConstantInt(&divisor)) &&
+              divisor.isStrictlyPositive())
+            nonnegative.insert(value);
+          return value;
+        }
+        if (k == "ceildiv")
+          return b.createOrFold<arith::CeilDivSIOp>(loc, x, y);
         if (k == "rem")
           return b.createOrFold<arith::RemSIOp>(loc, x, y);
         if (k == "select")
           return choose(x, y, args[2]);
         if (k == "bit_and" || k == "logical_and")
           return b.createOrFold<arith::AndIOp>(loc, x, y);
+        if (k == "bit_or" || k == "logical_or")
+          return b.createOrFold<arith::OrIOp>(loc, x, y);
         auto pred = llvm::StringSwitch<std::optional<arith::CmpIPredicate>>(k)
                         .Case("lt", arith::CmpIPredicate::slt)
                         .Case("le", arith::CmpIPredicate::sle)
@@ -1210,7 +1854,12 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PanelOwners)
   std::string dialect;
   std::optional<CallFacts> facts;
-  PanelOwners(StringRef d, const CallFacts *f) : dialect(d) {
+  bool integerNarrowCarry;
+  int64_t residentMembers;
+  PanelOwners(StringRef d, const CallFacts *f, bool integerNarrowCarry,
+              int64_t residentMembers)
+      : dialect(d), integerNarrowCarry(integerNarrowCarry),
+        residentMembers(residentMembers) {
     if (f)
       facts = *f;
   }
@@ -1241,11 +1890,287 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     }
     fn.setType(b.getFunctionType(types, {}));
   }
+  // Fuse adjacent elementwise publications with the same iteration space.
+  // Require that their reads are immutable across both loops, and that writes
+  // to a common view cannot alias across different iterations.
+  void fusePublications(func::FuncOp fn) {
+    auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+    if (!abi) {
+      llvm::consumeError(abi.takeError());
+      return;
+    }
+    auto out = [&](Value v) {
+      auto a = dyn_cast<BlockArgument>(v);
+      return a && a.getOwner() == &fn.front() &&
+             (*abi->getAsArray())[a.getArgNumber()].getAsObject()->getString(
+                 "direction") == "Out";
+    };
+    auto publication = [&](scf::ForOp loop) -> memref::StoreOp {
+      if (!loop || loop.getNumResults())
+        return {};
+      memref::StoreOp store;
+      for (auto &op : loop.getBody()->without_terminator()) {
+        if (auto st = dyn_cast<memref::StoreOp>(op);
+            st && !store && out(st.getMemref()))
+          store = st;
+        else if (auto ld = dyn_cast<memref::LoadOp>(op);
+                 ld && !out(ld.getMemref()))
+          continue;
+        else if (op.getNumRegions() || !isMemoryEffectFree(&op))
+          return {};
+      }
+      return store;
+    };
+    auto shift = [](Value v, Value iv) -> std::optional<int64_t> {
+      if (v == iv)
+        return 0;
+      auto add = v.getDefiningOp<arith::AddIOp>();
+      if (!add)
+        return {};
+      APInt offset;
+      for (unsigned i : {0u, 1u})
+        if (add->getOperand(i) == iv &&
+            matchPattern(add->getOperand(1 - i), m_ConstantInt(&offset)))
+          return offset.getSExtValue();
+      return {};
+    };
+    fn.walk([&](scf::ForOp next) {
+      auto prev = dyn_cast_or_null<scf::ForOp>(next->getPrevNode());
+      if (!prev || prev.getLowerBound() != next.getLowerBound() ||
+          prev.getUpperBound() != next.getUpperBound() ||
+          prev.getStep() != next.getStep())
+        return;
+      auto a = publication(prev), b = publication(next);
+      if (!a || !b)
+        return;
+      if (a.getMemref() == b.getMemref()) {
+        APInt hi;
+        if (!matchPattern(next.getLowerBound(), m_Zero()) ||
+            !matchPattern(next.getUpperBound(), m_ConstantInt(&hi)) ||
+            hi.isNegative())
+          return;
+        bool disjoint = false;
+        for (auto [x, y] : llvm::zip(a.getIndices(), b.getIndices())) {
+          auto sx = shift(x, prev.getInductionVar()),
+               sy = shift(y, next.getInductionVar());
+          if (!sx || !sy || *sx < 0 || *sy < 0 ||
+              std::max(*sx, *sy) > INT64_MAX - hi.getSExtValue())
+            continue;
+          disjoint |= *sx == *sy || std::max(*sx, *sy) - std::min(*sx, *sy) >=
+                                        hi.getSExtValue();
+        }
+        if (!disjoint)
+          return;
+      }
+      prev.getInductionVar().replaceAllUsesWith(next.getInductionVar());
+      auto &ops = next.getBody()->getOperations();
+      ops.splice(ops.begin(), prev.getBody()->getOperations(),
+                 prev.getBody()->begin(),
+                 prev.getBody()->getTerminator()->getIterator());
+      a->moveBefore(b);
+      prev.erase();
+    });
+  }
+  void optimizeOwner(func::FuncOp fn) {
+    if (dialect == "cpu" && fn.walk([](Operation *op) {
+                                return op->getName().stripDialect() ==
+                                               "lane_sum"
+                                           ? WalkResult::interrupt()
+                                           : WalkResult::advance();
+                              }).wasInterrupted())
+      exposePanelArithmetic(fn);
+    auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+    if (!abi)
+      llvm::consumeError(abi.takeError());
+    auto disjointWrites = [&](const DenseSet<Value> &written, Value read) {
+      auto isOutput = [&](Value v) {
+        auto arg = dyn_cast<BlockArgument>(v);
+        return abi && arg && arg.getOwner() == &fn.front() &&
+               (*abi->getAsArray())[arg.getArgNumber()]
+                       .getAsObject()
+                       ->getString("direction") == "Out";
+      };
+      if (llvm::all_of(written,
+                       [&](Value v) { return v != read && isOutput(v); }))
+        return true;
+      auto group = [&](Value view) -> std::optional<int64_t> {
+        auto arg = dyn_cast<BlockArgument>(view);
+        if (!arg || !facts || arg.getArgNumber() >= facts->arguments.size())
+          return {};
+        auto *desc = facts->arguments[arg.getArgNumber()].getAsObject();
+        return desc ? desc->getInteger("alias_group") : std::nullopt;
+      };
+      auto r = group(read);
+      return r && *r >= 0 && llvm::all_of(written, [&](Value v) {
+               auto w = group(v);
+               return w && *w >= 0 && w != r;
+             });
+    };
+    IRRewriter rw(fn.getContext());
+    if (residentMembers)
+      fn.walk([&](scf::ForOp loop) {
+        if (!loop.getNumResults() &&
+            matchPattern(loop.getLowerBound(), m_Zero()) &&
+            matchPattern(loop.getUpperBound(), m_One()) &&
+            matchPattern(loop.getStep(), m_One()))
+          (void)loop.promoteIfSingleIteration(rw);
+      });
+    DominanceInfo dom(fn);
+    eliminateCommonSubExpressions(rw, dom, fn);
+    // A source-order peak or mass is invariant in the subsequent reduction.
+    // Hoist read-only subreductions only from nonempty, store-free loops, so
+    // a zero-trip loop and a guarded partial panel never speculate a load.
+    fn.walk([&](scf::ForOp loop) {
+      APInt lb, ub;
+      bool nonempty = matchPattern(loop.getLowerBound(), m_ConstantInt(&lb)) &&
+                      matchPattern(loop.getUpperBound(), m_ConstantInt(&ub)) &&
+                      lb.slt(ub);
+      if (!nonempty && matchPattern(loop.getLowerBound(), m_Zero())) {
+        // Tile count = min(width, end - outerIV). In the body, outerIV < end.
+        if (auto min = loop.getUpperBound().getDefiningOp<arith::MinSIOp>()) {
+          APInt width;
+          auto sub = min.getRhs().getDefiningOp<arith::SubIOp>();
+          auto iv =
+              sub ? dyn_cast<BlockArgument>(sub.getRhs()) : BlockArgument();
+          auto outer = iv ? dyn_cast<scf::ForOp>(iv.getOwner()->getParentOp())
+                          : scf::ForOp();
+          nonempty = outer && outer.getInductionVar() == iv &&
+                     outer.getUpperBound() == sub.getLhs() &&
+                     matchPattern(min.getLhs(), m_ConstantInt(&width)) &&
+                     width.isStrictlyPositive();
+        }
+      }
+      DenseSet<Value> written;
+      bool unknownWrite = loop.walk([&](Operation *op) {
+                                if (auto st = dyn_cast<memref::StoreOp>(op))
+                                  written.insert(st.getMemref());
+                                else if (!readView(op) &&
+                                         !isa<scf::ForOp, scf::IfOp,
+                                              scf::WhileOp>(op) &&
+                                         !isMemoryEffectFree(op))
+                                  return WalkResult::interrupt();
+                                return WalkResult::advance();
+                              })
+                              .wasInterrupted();
+      moveLoopInvariantCode(
+          {&loop.getRegion()},
+          [&](Value x, Region *) { return loop.isDefinedOutsideOfLoop(x); },
+          [&](Operation *inst, Region *) {
+            if (inst->hasTrait<OpTrait::IsTerminator>())
+              return false;
+            llvm::SetVector<Value> captured;
+            getUsedValuesDefinedAbove(inst->getRegions(), captured);
+            if (!llvm::all_of(captured, [&](Value x) {
+                  return loop.isDefinedOutsideOfLoop(x);
+                }))
+              return false;
+            if (!inst->getNumRegions() && isPure(inst))
+              return true;
+            if (!nonempty || unknownWrite)
+              return false;
+            return !inst->walk([&](Operation *nested) {
+                          if (auto view = readView(nested)) {
+                            if (!written.empty() &&
+                                (written.contains(view) ||
+                                 !disjointWrites(written, view)))
+                              return WalkResult::interrupt();
+                            return WalkResult::advance();
+                          }
+                          return isa<memref::LoadOp, scf::ForOp, scf::IfOp,
+                                     scf::YieldOp>(nested) ||
+                                         isMemoryEffectFree(nested)
+                                     ? WalkResult::advance()
+                                     : WalkResult::interrupt();
+                        })
+                        .wasInterrupted();
+          },
+          [&](Operation *inst, Region *) { inst->moveBefore(loop); });
+    });
+    dom.invalidate();
+    eliminateCommonSubExpressions(rw, dom, fn);
+    fusePublications(fn);
+    dom.invalidate();
+    eliminateCommonSubExpressions(rw, dom, fn);
+    widenMemberLoops(fn, dialect, facts ? &*facts : nullptr, residentMembers);
+    fn.walk([](scf::ForOp loop) { loop->removeAttr("kir.contract_fold"); });
+    dom.invalidate();
+    eliminateCommonSubExpressions(rw, dom, fn);
+  }
   LogicalResult forall(func::FuncOp fn, Operation *loop) {
     flattenState(fn);
+    // If a publication does not retain the parallel induction coordinate,
+    // execute the domain in source order until an injective map is proven.
+    auto projected = [](Operation *region) {
+      auto iv = region->getRegion(0).front().getArgument(0);
+      return !region
+                  ->walk([&](Operation *op) {
+                    if (op->getName().getStringRef() != "kir.view_store")
+                      return WalkResult::advance();
+                    for (Value v : op->getOperands().drop_front(2)) {
+                      if (v == iv)
+                        return WalkResult::advance();
+                      auto *sel = v.getDefiningOp();
+                      if (sel && sel->getName().getStringRef() == "kir.map" &&
+                          sel->getAttrOfType<StringAttr>("opcode") ==
+                              "select" &&
+                          sel->getOperand(2) == iv)
+                        return WalkResult::advance();
+                    }
+                    return WalkResult::interrupt();
+                  })
+                  .wasInterrupted();
+    };
+    if (loop && loop->walk([](Operation *op) {
+                      return op->getName().getStringRef() ==
+                                     "kir.scatter_reduce"
+                                 ? WalkResult::interrupt()
+                                 : WalkResult::advance();
+                    })
+                    .wasInterrupted())
+      loop = nullptr;
+    if (loop && !projected(loop))
+      loop = nullptr;
+    SmallVector<Operation *> parallelNest;
+    if (loop) {
+      parallelNest.push_back(loop);
+      // A perfect nest of full independent axes can map to one Cartesian
+      // owner space. Preserve the lexical prologue when emitting its body.
+      while (true) {
+        Operation *child = nullptr;
+        bool pure = true;
+        for (Operation &op :
+             parallelNest.back()->getRegion(0).front().without_terminator()) {
+          if (op.getName().getStringRef() == "kir.forall" && !child)
+            child = &op;
+          else if (!isMemoryEffectFree(&op))
+            pure = false;
+        }
+        if (!pure || !child || !projected(child))
+          break;
+        auto *range = child->getOperand(0).getDefiningOp();
+        if (!range || range->getName().getStringRef() != "kir.domain")
+          break;
+        auto isConst = [](Value v) {
+          auto *c = v.getDefiningOp();
+          return c && c->getName().getStringRef() == "kir.constant";
+        };
+        if (!llvm::all_of(range->getOperands(), isConst))
+          break;
+        auto number = [&](unsigned i) {
+          return range->getOperand(i)
+              .getDefiningOp()
+              ->getAttrOfType<IntegerAttr>("value")
+              .getInt();
+        };
+        if (number(0) != 0 || number(2) != 1)
+          break;
+        parallelNest.push_back(child);
+      }
+    }
     Coords bases;
     SmallVector<int64_t> axes;
-    for (Value domain : loop->getOperands()) {
+    for (auto *axisLoop : parallelNest) {
+      Value domain = axisLoop->getOperand(0);
       auto *r = domain.getDefiningOp();
       if (!r || r->getName().getStringRef() != "kir.domain")
         return loop->emitError("requires an iteration domain");
@@ -1255,18 +2180,165 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         return a && a.getInt() == n;
       };
       auto *dim = r->getOperand(1).getDefiningOp();
-      if (!dim || dim->getName().getStringRef() != "kir.dim" ||
-          !literal(r->getOperand(0), 0) || !literal(r->getOperand(2), 1))
-        return loop->emitError("owner range must span a bound view axis");
-      bases.push_back(dim->getOperand(0));
-      axes.push_back(dim->getAttrOfType<IntegerAttr>("axis").getInt());
+      if (!dim || !literal(r->getOperand(0), 0) ||
+          !literal(r->getOperand(2), 1)) {
+        loop = nullptr;
+        break;
+      }
+      if (dim->getName().getStringRef() == "kir.dim") {
+        bases.push_back(dim->getOperand(0));
+        axes.push_back(dim->getAttrOfType<IntegerAttr>("axis").getInt());
+      } else {
+        if (auto source = r->getAttrOfType<DenseI64ArrayAttr>("kir.bound_axis");
+            source && source.size() == 2 && source[0] >= 0 &&
+            source[0] < fn.getNumArguments() && source[1] >= 0 &&
+            matchesExtent(r->getOperand(1), fn.getArgument(source[0]),
+                          source[1], facts ? &*facts : nullptr)) {
+          bases.push_back(fn.getArgument(source[0]));
+          axes.push_back(source[1]);
+          continue;
+        }
+        // Prefer the actual publication axis if several bound dimensions happen
+        // to have the same size. Its ABI symbol also anchors disjoint stores.
+        Value iv = axisLoop->getRegion(0).front().getArgument(0);
+        bool found =
+            loop->walk([&](Operation *store) {
+                  if (store->getName().getStringRef() != "kir.view_store")
+                    return WalkResult::advance();
+                  Value dest = store->getOperand(0);
+                  if (!isa<BlockArgument>(dest) ||
+                      dest.getParentBlock() != &fn.front())
+                    return WalkResult::advance();
+                  unsigned axis = 0, slot = 2;
+                  for (char kind :
+                       store->getAttrOfType<StringAttr>("layout").getValue()) {
+                    if (kind == 'n')
+                      continue;
+                    if (kind == 'i') {
+                      Value coord = store->getOperand(slot);
+                      // Python wraps a negative coordinate. An owner in [0,n)
+                      // takes the unwrapped arm of that select on every
+                      // iteration.
+                      if (auto *sel = coord.getDefiningOp();
+                          sel && sel->getName().getStringRef() == "kir.map" &&
+                          sel->getAttrOfType<StringAttr>("opcode") ==
+                              "select" &&
+                          sel->getOperand(2) == iv) {
+                        auto *cmp = sel->getOperand(0).getDefiningOp();
+                        if (cmp && cmp->getName().getStringRef() == "kir.map" &&
+                            cmp->getAttrOfType<StringAttr>("opcode") == "lt" &&
+                            cmp->getOperand(0) == iv &&
+                            literal(cmp->getOperand(1), 0))
+                          coord = iv;
+                      }
+                      if (coord == iv &&
+                          matchesExtent(r->getOperand(1), dest, axis,
+                                        facts ? &*facts : nullptr)) {
+                        bases.push_back(dest);
+                        axes.push_back(axis);
+                        return WalkResult::interrupt();
+                      }
+                    }
+                    slot += (kind == 'i' || kind == 'd');
+                    ++axis;
+                  }
+                  return WalkResult::advance();
+                })
+                .wasInterrupted();
+        if (found)
+          continue;
+        for (Value arg : fn.getArguments()) {
+          auto t = dyn_cast<MemRefType>(arg.getType());
+          if (!t)
+            continue;
+          for (int64_t d = 0; d < t.getRank(); ++d)
+            if (matchesExtent(r->getOperand(1), arg, d,
+                              facts ? &*facts : nullptr)) {
+              bases.push_back(arg);
+              axes.push_back(d);
+              found = true;
+              break;
+            }
+          if (found)
+            break;
+        }
+        if (!found) {
+          loop = nullptr;
+          break;
+        }
+      }
+    }
+    if (!loop) {
+      // A sequential region still needs a nonempty launch anchor. Pick the
+      // smallest proven nonempty axis, then execute the body only on owner 0.
+      int64_t best = INT64_MAX;
+      bases.clear();
+      axes.clear();
+      for (Value arg : fn.getArguments())
+        if (auto m = dyn_cast<MemRefType>(arg.getType()))
+          for (int d = 0; d < m.getRank(); ++d) {
+            auto n = boundExtent(arg, d, facts ? &*facts : nullptr);
+            if (n && *n > 0 && *n < best) {
+              best = *n;
+              bases.assign(1, arg);
+              axes.assign(1, d);
+            }
+          }
     }
     if (bases.empty())
-      return loop->emitError("empty forall domain");
+      return fn.emitError(
+          "missing nonempty execution axis for sequential owners");
+    // A rectangular, pure tensor publication can distribute its leading
+    // free axes independently. Retain the final axis for a member vector.
+    // Other effects could be duplicated or skipped on an empty output.
+    Operation *tileStore = nullptr;
+    SmallVector<unsigned> freeAxes;
+    if (loop) {
+      Operation *inner = parallelNest.back();
+      bool hasContraction = false;
+      bool clean =
+          !loop->walk([&](Operation *op) {
+                 auto name = op->getName().getStringRef();
+                 if (name == "kir.view_store") {
+                   if (tileStore || op->getParentOp() != inner)
+                     return WalkResult::interrupt();
+                   tileStore = op;
+                 } else if (name == "kir.tensor_contract") {
+                   hasContraction = true;
+                 } else if (!llvm::is_contained(parallelNest, op) &&
+                            name != "kir.view_load" && name != "kir.gather" &&
+                            !isMemoryEffectFree(op)) {
+                   return WalkResult::interrupt();
+                 }
+                 return WalkResult::advance();
+               })
+               .wasInterrupted();
+      if (clean && hasContraction && tileStore) {
+        auto layout = tileStore->getAttrOfType<StringAttr>("layout").getValue();
+        Value out = tileStore->getOperand(0);
+        if (layout.ends_with("aa") &&
+            layout.find_first_not_of("ia") == StringRef::npos &&
+            llvm::all_of(out.getUsers(), [&](Operation *op) {
+              return op == tileStore ||
+                     op->getName().getStringRef() == "kir.dim";
+            })) {
+          for (unsigned axis = 0; axis + 1 < layout.size(); ++axis) {
+            if (layout[axis] != 'a' ||
+                boundExtent(out, axis, facts ? &*facts : nullptr).value_or(0) <=
+                    1)
+              continue;
+            freeAxes.push_back(axis);
+            bases.push_back(out);
+            axes.push_back(axis);
+          }
+        }
+      }
+    }
     SmallVector<Operation *> old;
     for (auto &op : fn.front().without_terminator())
       old.push_back(&op);
-    Element e(old.front(), fn, facts ? &*facts : nullptr);
+    Element e(old.front(), fn, facts ? &*facts : nullptr, dialect,
+              residentMembers);
     auto &b = e.b;
     auto l = e.loc;
     physicalIndices(fn);
@@ -1274,13 +2346,30 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     owner.addOperands(bases);
     owner.addAttribute("axes", b.getDenseI64ArrayAttr(axes));
     owner.addRegion();
-    auto &bb = b.create(owner)->getRegion(0).emplaceBlock();
+    auto *space = b.create(owner);
+    auto &bb = space->getRegion(0).emplaceBlock();
     b.setInsertionPointToStart(&bb);
-    auto &body = loop->getRegion(0).front();
-    for (auto iv : body.getArguments()) {
-      auto mapped = bb.addArgument(b.getIndexType(), l);
-      e.env[iv] = {mapped, {}};
-      e.nonnegative.insert(mapped);
+    auto &body = loop ? loop->getRegion(0).front() : fn.front();
+    if (loop)
+      for (auto *axisLoop : parallelNest) {
+        auto iv = axisLoop->getRegion(0).front().getArgument(0);
+        auto mapped = bb.addArgument(b.getIndexType(), l);
+        e.env[iv] = {mapped, {}};
+        e.nonnegative.insert(mapped);
+      }
+    DenseMap<unsigned, Value> freeCoordinates;
+    for (auto axis : freeAxes) {
+      Value v = bb.addArgument(b.getIndexType(), l);
+      freeCoordinates[axis] = v;
+      e.nonnegative.insert(v);
+    }
+    scf::IfOp leader;
+    if (!loop) {
+      auto iv = bb.addArgument(b.getIndexType(), l);
+      Value first =
+          b.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq, iv, e.index(0));
+      leader = b.create<scf::IfOp>(l, first, false);
+      b.setInsertionPoint(leader.thenYield());
     }
     std::function<LogicalResult(Block &)> statements;
     auto publish = [&](Operation &op) {
@@ -1295,6 +2384,15 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
               !cast<MemRefType>(dest.getType()).getElementType().isIndex())
             val = b.create<arith::IndexCastOp>(l, b.getI64Type(), val);
           b.create<memref::StoreOp>(l, val, dest, cs);
+          return;
+        }
+        if (&op == tileStore && freeCoordinates.count(d)) {
+          Value i = freeCoordinates.lookup(d);
+          cs.push_back(i);
+          logical.push_back(i);
+          nest(d + 1, p);
+          logical.pop_back();
+          cs.pop_back();
           return;
         }
         if (layout[d] == 'i') {
@@ -1332,7 +2430,21 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     statements = [&](Block &block) -> LogicalResult {
       SmallVector<Value> allocated;
       for (auto &op : block.without_terminator()) {
+        if (&op == space)
+          continue;
+        if (loop && llvm::is_contained(parallelNest, &op)) {
+          if (failed(statements(op.getRegion(0).front())))
+            return failure();
+          continue;
+        }
         auto n = op.getName().getStringRef();
+        // Evaluate a scalar reduction where the author bound it, before
+        // broadcasting it across later stores or reducing another tensor.
+        if (n == "kir.reduce" && !op.use_empty() &&
+            op.getResult(0).getType().isIntOrIndexOrFloat()) {
+          e.get(op.getResult(0), {});
+          continue;
+        }
         if (n == "kir.buffer") {
           auto buf = op.getResult(0);
           auto &local = e.locals[buf];
@@ -1499,24 +2611,28 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           auto base = op.getOperand(0);
           if (!getElementTypeOrSelf(base).isSignlessInteger(32))
             return op.emitError("owner atomic requires an i32 view");
-          Coords operands{base};
-          for (auto key : e.keys(op.getOperand(1))) {
-            if (rank(key))
-              return op.emitError(
-                  "tensor atomic coordinates require a member domain");
-            operands.push_back(e.keyIndex(key, {}));
+          auto tuple = op.getOperand(1);
+          auto keys = e.keys(tuple);
+          unsigned dims = 0;
+          for (auto k : keys)
+            dims = std::max(dims, unsigned(rank(k)));
+          Element::Local layout;
+          int64_t count = 1;
+          for (unsigned d = 0; d < dims; ++d) {
+            APInt size;
+            if (!matchPattern(e.keyExtent(tuple, d, dims),
+                              m_ConstantInt(&size)) ||
+                size.isNegative() ||
+                __builtin_mul_overflow(count, size.getSExtValue(), &count) ||
+                count > 4096)
+              return op.emitError("owner-local atomic results require bound "
+                                  "coordinate extents");
+            layout.shape.push_back(size.getSExtValue());
           }
-          for (Value data : op.getOperands().drop_front(2))
-            operands.push_back(e.get(data, {}));
           auto kind = n.drop_front(StringRef("kir.atomic.").size());
           if (kind == "rmw")
             kind = op.getAttrOfType<StringAttr>("mode").getValue();
-          OperationState state(l, dialect + ".owner_atomic");
-          state.addOperands(operands);
-          state.addTypes(b.getI32Type());
-          state.addAttribute("kind", b.getStringAttr(kind));
-          state.addAttribute("ordering", op.getAttr("ordering"));
-          Value old = b.create(state)->getResult(0);
+          SmallVector<std::pair<Value, bool>> results;
           if (kind == "compare_exchange") {
             for (auto *user : op.getUsers()) {
               if (user->getName().getStringRef() != "kir.project")
@@ -1524,15 +2640,70 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
               auto key = user->getAttrOfType<StringAttr>("key");
               if (!key || (key != "success" && key != "old_value"))
                 return op.emitError("invalid CAS projection");
-              e.env[user->getResult(0)] = {
-                  key == "success" ? Value(b.create<arith::CmpIOp>(
-                                         l, arith::CmpIPredicate::eq, old,
-                                         operands[operands.size() - 2]))
-                                   : old,
-                  {}};
+              results.emplace_back(user->getResult(0), key == "success");
             }
           } else if (op.getNumResults())
-            e.env[op.getResult(0)] = {old, {}};
+            results.emplace_back(op.getResult(0), false);
+          for (auto [result, flag] : results)
+            if (rank(result))
+              e.tensors[result] = layout;
+          for (int64_t i = 0; i < count; ++i) {
+            auto at = e.elementCoords(layout, i);
+            Coords operands{base};
+            for (Value k : keys)
+              operands.push_back(e.keyIndex(k, at));
+            for (Value data : op.getOperands().drop_front(2))
+              operands.push_back(e.get(data, e.broadcast(data, at)));
+            OperationState state(l, dialect + ".owner_atomic");
+            state.addOperands(operands);
+            state.addTypes(b.getI32Type());
+            state.addAttribute("kind", b.getStringAttr(kind));
+            state.addAttribute("ordering", op.getAttr("ordering"));
+            Value old = b.create(state)->getResult(0);
+            for (auto [result, flag] : results) {
+              Value value = flag ? Value(b.create<arith::CmpIOp>(
+                                       l, arith::CmpIPredicate::eq, old,
+                                       operands[operands.size() - 2]))
+                                 : old;
+              if (rank(result))
+                e.tensors[result].slots.push_back(value);
+              else
+                e.env[result] = {value, {}};
+            }
+          }
+          continue;
+        }
+        if (n == "kir.scatter_reduce") {
+          Value dest = op.getOperand(0);
+          auto abi =
+              llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+          if (!abi)
+            return op.emitError() << llvm::toString(abi.takeError());
+          bool inout =
+              (*abi->getAsArray())[cast<BlockArgument>(dest).getArgNumber()]
+                  .getAsObject()
+                  ->getString("direction") == "InOut";
+          Coords owners;
+          auto rank = cast<MemRefType>(dest.getType()).getRank();
+          std::function<void()> each = [&]() {
+            if (owners.size() == rank) {
+              scatterMember(e, &op, dest, owners, inout, true);
+              return;
+            }
+            auto *outer = b.getInsertionBlock();
+            b.create<scf::ForOp>(
+                l, e.index(0), e.viewDim(dest, owners.size()), e.index(1),
+                ValueRange{},
+                [&](OpBuilder &at, Location loc, Value iv, ValueRange) {
+                  OpBuilder::InsertionGuard guard(b);
+                  e.enter(at, outer);
+                  owners.push_back(iv);
+                  each();
+                  owners.pop_back();
+                  b.create<scf::YieldOp>(loc);
+                });
+          };
+          each();
           continue;
         }
         if (n == "kir.scatter_unique") {
@@ -1591,8 +2762,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         }
         if (n == "kir.assume_in_bounds")
           continue;
-        if (n == "kir.forall" || (isa<scf::ForOp>(op) &&
-                                  (!op.getNumResults() || !e.locals.empty()))) {
+        if (n == "kir.forall" || isa<scf::ForOp>(op)) {
           auto scfLoop = dyn_cast<scf::ForOp>(op);
           if (!scfLoop && op.getNumOperands() != 1)
             return op.emitError("expected a single nested domain");
@@ -1604,24 +2774,59 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           auto *outer = b.getInsertionBlock();
           LogicalResult ok = success();
           Coords init;
+          SmallVector<Element::Local> layouts;
+          // Carry narrow floating storage as raw bits. This preserves signed
+          // zeros and NaN payloads across scalar loop-result transport.
+          auto packBits = [&](Value x) -> Value {
+            if (!integerNarrowCarry ||
+                (!x.getType().isBF16() && !x.getType().isF16()))
+              return x;
+            return b.create<arith::ExtUIOp>(
+                l, b.getI32Type(),
+                b.create<arith::BitcastOp>(l, b.getI16Type(), x));
+          };
           if (scfLoop)
             for (auto x : scfLoop.getInitArgs()) {
-              if (rank(x))
+              auto t = e.capture(x);
+              if (failed(t))
                 return op.emitError(
-                    "tensor carry requires elemental projection");
-              init.push_back(e.get(x, {}));
+                    "carried tensor requires a bound owner-local shape");
+              for (Value slot : t->slots)
+                init.push_back(packBits(slot));
+              layouts.push_back(std::move(*t));
             }
+          unsigned carried = init.size();
+          auto bind = [&](ValueRange values, ValueRange state) {
+            for (auto [x, t] : llvm::zip(values, layouts)) {
+              unsigned size = t.slots.size();
+              Coords slots;
+              auto type = getElementTypeOrSelf(x);
+              for (Value s : state.take_front(size))
+                slots.push_back(
+                    integerNarrowCarry && (type.isF16() || type.isBF16())
+                        ? Value(b.create<arith::BitcastOp>(
+                              l, type,
+                              b.create<arith::TruncIOp>(l, b.getI16Type(), s)))
+                        : s);
+              if (rank(x)) {
+                auto &snapshot = e.tensors[x];
+                snapshot.shape = t.shape;
+                snapshot.slots = std::move(slots);
+              } else {
+                e.env[x] = {slots.front(), {}};
+              }
+              state = state.drop_front(size);
+            }
+          };
           llvm::append_range(init, e.slots());
           auto loopOut = b.create<scf::ForOp>(
               l, r.start, r.stop, r.step, init,
               [&](OpBuilder &at, Location loc, Value i, ValueRange states) {
-                if (scfLoop)
-                  for (auto [arg, v] :
-                       llvm::zip(scfLoop.getRegionIterArgs(), states))
-                    e.env[arg] = {v, {}};
-                e.restoreSlots(states.drop_front(op.getNumResults()));
                 OpBuilder::InsertionGuard g(b);
                 e.enter(at, outer);
+                if (scfLoop)
+                  bind(scfLoop.getRegionIterArgs(), states);
+                e.restoreSlots(states.drop_front(carried));
                 auto &inner = op.getRegion(0).front();
                 auto iv = inner.getArgument(0);
                 e.env[iv] = {i, {}};
@@ -1632,20 +2837,22 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
                 ok = statements(inner);
                 Coords yield;
                 if (succeeded(ok))
-                  for (auto x : inner.back().getOperands())
-                    yield.push_back(e.get(x, {}));
+                  for (auto [x, t] :
+                       llvm::zip(inner.back().getOperands(), layouts))
+                    for (unsigned j = 0; j < t.slots.size(); ++j)
+                      yield.push_back(
+                          packBits(e.get(x, e.elementCoords(t, j))));
                 llvm::append_range(yield, e.slots());
                 e.env.erase(iv);
                 b.create<scf::YieldOp>(loc, yield);
               });
           if (failed(ok))
             return failure();
-          for (auto [x, y] : llvm::zip(op.getResults(), loopOut.getResults()))
-            e.env[x] = {y, {}};
-          e.restoreSlots(loopOut.getResults().drop_front(op.getNumResults()));
+          bind(op.getResults(), loopOut.getResults());
+          e.restoreSlots(loopOut.getResults().drop_front(carried));
           continue;
         }
-        if (n == "kir.view_load") {
+        if (n == "kir.view_load" || n == "kir.gather") {
           auto base = dyn_cast<BlockArgument>(op.getOperand(0));
           if (!base || base.getOwner() != &fn.front())
             return op.emitError("expected external input");
@@ -1656,10 +2863,16 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
                 return n == "kir.view_store" || n.starts_with("kir.atomic.") ||
                        n.starts_with("kir.scatter_");
               })) {
-            if (rank(op.getResult(0)))
-              return op.emitError(
-                  "mutable tensor snapshot requires local storage");
-            e.env[op.getResult(0)] = {e.get(op.getResult(0), {}), {}};
+            auto v = op.getResult(0);
+            if (rank(v)) {
+              auto copy = e.capture(v);
+              if (failed(copy))
+                return op.emitError(
+                    "snapshot requires a bound owner-local shape");
+              e.tensors[v] = std::move(*copy);
+            } else {
+              e.env[v] = {e.get(v, {}), {}};
+            }
           }
           continue;
         }
@@ -1675,20 +2888,25 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         e.locals.pop_back();
       return success();
     };
-    for (auto *op : old) {
-      auto n = op->getName().getStringRef();
-      if (op == loop) {
-        if (failed(statements(body)))
-          return failure();
-      } else if (n == "kir.require") {
-        APInt c;
-        if (!matchPattern(e.get(op->getOperand(0), {}), m_ConstantInt(&c)) ||
-            c.isZero())
-          return op->emitError("unproven bound call requirement");
-      } else if (!isMemoryEffectFree(op) && n != "kir.view_load" &&
-                 n != "kir.assume_in_bounds")
-        return op->emitError("multiple effectful owner domains");
-    }
+    if (leader) {
+      if (failed(statements(body)))
+        return failure();
+      b.setInsertionPointAfter(leader);
+    } else
+      for (auto *op : old) {
+        auto n = op->getName().getStringRef();
+        if (op == loop) {
+          if (failed(statements(body)))
+            return failure();
+        } else if (n == "kir.require") {
+          APInt c;
+          if (!matchPattern(e.get(op->getOperand(0), {}), m_ConstantInt(&c)) ||
+              c.isZero())
+            return op->emitError("unproven bound call requirement");
+        } else if (!isMemoryEffectFree(op) && n != "kir.view_load" &&
+                   n != "kir.assume_in_bounds")
+          return op->emitError("multiple effectful owner domains");
+      }
     if (e.invalid)
       return failure();
     b.create(OperationState(l, dialect + ".end"));
@@ -1698,9 +2916,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     for (auto *op : llvm::reverse(old))
       op->erase();
     fn->removeAttr("kir.structured");
-    IRRewriter rw(fn.getContext());
-    DominanceInfo dom(fn);
-    eliminateCommonSubExpressions(rw, dom, fn);
+    optimizeOwner(fn);
     return success();
   }
   // A full key tensor supplies the parallel iteration domain for an associative
@@ -1744,7 +2960,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       if (!other || *other < 0 || *other == *group)
         return false;
     }
-    Element e(originals.front(), fn, &*facts);
+    Element e(originals.front(), fn, &*facts, dialect);
     auto &b = e.b;
     auto loc = e.loc;
     auto keys = e.keys(scatter.getOperand(1));
@@ -1809,48 +3025,11 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
 
   // Each destination owner combines its matching updates in source order.
   // A destination without a contribution is never written.
-  LogicalResult scatter(func::FuncOp fn, Operation *op) {
-    auto dest = cast<BlockArgument>(op->getOperand(0));
-    auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
-    if (!abi)
-      return op->emitError() << llvm::toString(abi.takeError());
-    bool accumulate = op->getName().getStringRef() == "kir.scatter_reduce";
-    bool inout =
-        (*abi->getAsArray())[dest.getArgNumber()].getAsObject()->getString(
-            "direction") == "InOut";
-    SmallVector<Operation *> old;
-    for (auto &i : fn.front().without_terminator()) {
-      auto n = i.getName().getStringRef();
-      if (&i != op && !isMemoryEffectFree(&i) && n != "kir.view_load" &&
-          n != "kir.assume_in_bounds")
-        return i.emitError("scatter ownership requires an isolated update");
-      if ((n == "kir.view_load" || n == "kir.gather") &&
-          i.getOperand(0) == dest)
-        return i.emitError("scatter input aliases its publication");
-      old.push_back(&i);
-    }
-    if (accumulate && inout) {
-      auto selected = scatterAtomics(fn,*op,old);
-      if (failed(selected)) return failure();
-      if (*selected) return success();
-    }
-    Element e(old.front(), fn, facts ? &*facts : nullptr);
+  void scatterMember(Element &e, Operation *op, Value dest,
+                     ArrayRef<Value> owners, bool inout, bool accumulate) {
     auto &b = e.b;
-    Location l = e.loc;
+    auto l = e.loc;
     auto mem = cast<MemRefType>(dest.getType());
-    Coords views(mem.getRank(), dest);
-    SmallVector<int64_t> axes;
-    for (int i = 0; i < mem.getRank(); ++i)
-      axes.push_back(i);
-    OperationState s(l, dialect + ".owner_space");
-    s.addOperands(views);
-    s.addAttribute("axes", b.getDenseI64ArrayAttr(axes));
-    s.addRegion();
-    auto &body = b.create(s)->getRegion(0).emplaceBlock();
-    Coords owners;
-    for (auto axis : axes)
-      owners.push_back(body.addArgument(b.getIndexType(), l));
-    b.setInsertionPointToStart(&body);
     Value init = accumulate
                      ? (inout ? Value(b.create<memref::LoadOp>(l, dest, owners))
                               : e.get(op->getOperand(4), {}))
@@ -1862,10 +3041,44 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     int dims = 0;
     for (Value k : keys)
       dims = std::max(dims, rank(k));
+    // A complete iota key is injective along its source axis. For an
+    // owner-computes scatter, only that owner's coordinate can contribute.
+    SmallVector<Value> fixed(dims);
+    for (auto [destAxis, part] : llvm::enumerate(keys)) {
+      int sourceAxis = dims - rank(part);
+      auto *indices = part.getDefiningOp();
+      if (indices && indices->getName().getStringRef() == "kir.slice") {
+        auto layout = indices->getAttrOfType<StringAttr>("layout").getValue();
+        if (layout.count('a') != 1 ||
+            layout.find_first_not_of("an") != StringRef::npos)
+          continue;
+        sourceAxis += layout.find('a');
+        indices = indices->getOperand(0).getDefiningOp();
+      }
+      if (!indices || indices->getName().getStringRef() != "kir.indices")
+        continue;
+      auto *domain = indices->getOperand(0).getDefiningOp();
+      if (!domain || domain->getName().getStringRef() != "kir.domain")
+        continue;
+      auto r = e.range(domain->getResult(0));
+      auto size = boundExtent(dest, destAxis, e.facts);
+      if (!size || *size <= 1 || !e.equivalent(r.start, e.index(0)) ||
+          !e.equivalent(r.step, e.index(1)) ||
+          !e.equivalent(r.stop, e.index(*size)) ||
+          !e.equivalent(e.keyExtent(key, sourceAxis, dims), e.index(*size)))
+        continue;
+      fixed[sourceAxis] = owners[destAxis];
+    }
     std::function<Coords(int, ValueRange)> fold = [&](int d,
                                                       ValueRange st) -> Coords {
       auto *parent = b.getInsertionBlock();
       if (d < dims) {
+        if (fixed[d]) {
+          cs.push_back(fixed[d]);
+          auto next = fold(d + 1, st);
+          cs.pop_back();
+          return next;
+        }
         auto loop = b.create<scf::ForOp>(
             l, e.index(0), e.keyExtent(key, d, dims), e.index(1), st,
             [&](OpBuilder &at, Location loc, Value i, ValueRange state) {
@@ -1911,6 +3124,52 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       at.create<memref::StoreOp>(loc, result[0], dest, owners);
       at.create<scf::YieldOp>(loc);
     });
+  }
+  LogicalResult scatter(func::FuncOp fn, Operation *op) {
+    auto dest = cast<BlockArgument>(op->getOperand(0));
+    auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+    if (!abi)
+      return op->emitError() << llvm::toString(abi.takeError());
+    bool accumulate = op->getName().getStringRef() == "kir.scatter_reduce";
+    bool inout =
+        (*abi->getAsArray())[dest.getArgNumber()].getAsObject()->getString(
+            "direction") == "InOut";
+    SmallVector<Operation *> old;
+    for (auto &i : fn.front().without_terminator()) {
+      auto n = i.getName().getStringRef();
+      if (&i != op && !isMemoryEffectFree(&i) && n != "kir.view_load" &&
+          n != "kir.assume_in_bounds")
+        return i.emitError("scatter ownership requires an isolated update");
+      if ((n == "kir.view_load" || n == "kir.gather") &&
+          i.getOperand(0) == dest)
+        return i.emitError("scatter input aliases its publication");
+      old.push_back(&i);
+    }
+    if (accumulate && inout) {
+      auto selected = scatterAtomics(fn, *op, old);
+      if (failed(selected))
+        return failure();
+      if (*selected)
+        return success();
+    }
+    Element e(old.front(), fn, facts ? &*facts : nullptr, dialect);
+    auto &b = e.b;
+    Location l = e.loc;
+    auto mem = cast<MemRefType>(dest.getType());
+    Coords views(mem.getRank(), dest);
+    SmallVector<int64_t> axes;
+    for (int i = 0; i < mem.getRank(); ++i)
+      axes.push_back(i);
+    OperationState s(l, dialect + ".owner_space");
+    s.addOperands(views);
+    s.addAttribute("axes", b.getDenseI64ArrayAttr(axes));
+    s.addRegion();
+    auto &body = b.create(s)->getRegion(0).emplaceBlock();
+    Coords owners;
+    for (auto axis : axes)
+      owners.push_back(body.addArgument(b.getIndexType(), l));
+    b.setInsertionPointToStart(&body);
+    scatterMember(e, op, dest, owners, inout, accumulate);
     b.create(OperationState(l, dialect + ".end"));
     if (e.invalid)
       return failure();
@@ -1973,7 +3232,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         return domain->emitError("no shared independent publication axis");
       domain = *it;
     }
-    Element e(program, fn, facts ? &*facts : nullptr);
+    Element e(program, fn, facts ? &*facts : nullptr, dialect);
     auto &b = e.b;
     auto l = e.loc;
     OperationState owner(l, dialect + ".owner_space");
@@ -2046,64 +3305,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
                     cast<BlockArgument>(domain->getOperand(0)).getArgNumber()));
     program->erase();
 
-    IRRewriter rw(fn.getContext());
-    DominanceInfo dom(fn);
-    eliminateCommonSubExpressions(rw, dom, fn);
-    // A source-order peak or mass is invariant in the subsequent reduction.
-    // Hoist read-only subreductions only from nonempty, store-free loops, so
-    // a zero-trip loop and a guarded partial panel never speculate a load.
-    fn.walk([&](scf::ForOp loop) {
-      APInt lb, ub;
-      bool nonempty = matchPattern(loop.getLowerBound(), m_ConstantInt(&lb)) &&
-                      matchPattern(loop.getUpperBound(), m_ConstantInt(&ub)) &&
-                      lb.slt(ub);
-      if (!nonempty && matchPattern(loop.getLowerBound(), m_Zero())) {
-        // Tile count = min(width, end - outerIV). In the body, outerIV < end.
-        if (auto min = loop.getUpperBound().getDefiningOp<arith::MinSIOp>()) {
-          APInt width;
-          auto sub = min.getRhs().getDefiningOp<arith::SubIOp>();
-          auto iv =
-              sub ? dyn_cast<BlockArgument>(sub.getRhs()) : BlockArgument();
-          auto outer = iv ? dyn_cast<scf::ForOp>(iv.getOwner()->getParentOp())
-                          : scf::ForOp();
-          nonempty = outer && outer.getInductionVar() == iv &&
-                     outer.getUpperBound() == sub.getLhs() &&
-                     matchPattern(min.getLhs(), m_ConstantInt(&width)) &&
-                     width.isStrictlyPositive();
-        }
-      }
-      bool hasWrites =
-          loop.walk([](memref::StoreOp) { return WalkResult::interrupt(); })
-              .wasInterrupted();
-      moveLoopInvariantCode(
-          {&loop.getRegion()},
-          [&](Value x, Region *) { return loop.isDefinedOutsideOfLoop(x); },
-          [&](Operation *inst, Region *) {
-            if (inst->hasTrait<OpTrait::IsTerminator>())
-              return false;
-            llvm::SetVector<Value> captured;
-            getUsedValuesDefinedAbove(inst->getRegions(), captured);
-            if (!llvm::all_of(captured, [&](Value x) {
-                  return loop.isDefinedOutsideOfLoop(x);
-                }))
-              return false;
-            if (!inst->getNumRegions() && isPure(inst))
-              return true;
-            if (!nonempty || hasWrites)
-              return false;
-            return !inst->walk([](Operation *nested) {
-                          return isa<memref::LoadOp, scf::ForOp, scf::IfOp,
-                                     scf::YieldOp>(nested) ||
-                                         isMemoryEffectFree(nested)
-                                     ? WalkResult::advance()
-                                     : WalkResult::interrupt();
-                        })
-                        .wasInterrupted();
-          },
-          [&](Operation *inst, Region *) { inst->moveBefore(loop); });
-    });
-    dom.invalidate();
-    eliminateCommonSubExpressions(rw, dom, fn);
+    optimizeOwner(fn);
     return success();
   }
   void runOnOperation() final {
@@ -2113,13 +3315,22 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
                      arith::ArithDialect>();
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       if (fn->hasAttr("kir.structured")) {
+        fuseIndependentDomains(fn);
         Operation *parallel = nullptr, *indirect = nullptr;
-        bool algebra = false;
+        bool algebra = false, sequence = false;
         for (auto &op : fn.front().without_terminator()) {
+          if (op.getName().getStringRef().starts_with("kir.atomic.") ||
+              op.getName().getStringRef() == "kir.buffer")
+            sequence = true;
           if (isa<scf::WhileOp, scf::ForOp, scf::IfOp>(op))
             algebra = true;
-          if (op.getName().getStringRef() == "kir.forall")
+          if (op.getName().getStringRef() == "kir.forall") {
+            sequence |= parallel != nullptr;
             parallel = &op;
+          }
+          if (op.getName().getStringRef() == "kir.view_store" &&
+              op.getAttrOfType<StringAttr>("layout").getValue().contains('d'))
+            sequence = true;
           if (op.getName().getStringRef() == "kir.scatter_reduce" ||
               op.getName().getStringRef() == "kir.scatter_unique")
             indirect = &op;
@@ -2133,9 +3344,14 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
                   op.getName().getStringRef()))
             algebra = true;
         }
+        if (sequence) {
+          if (failed(forall(fn, nullptr)))
+            return signalPassFailure();
+          continue;
+        }
         if (parallel) {
           if (!selectIndexedRows(fn, parallel, dialect, facts ? &*facts : nullptr) &&
-              failed(forall(fn, parallel)))
+              failed(forall(fn, partitionIndirectStore(parallel))))
             return signalPassFailure();
           continue;
         }
@@ -2163,11 +3379,48 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           failed(lower(fn, root)))
         return signalPassFailure();
     }
+    for (auto fn : getOperation().getOps<func::FuncOp>()) {
+      auto &root = fn.front().front();
+      if (root.getName().stripDialect() != "owner_space" ||
+          !llvm::any_of(fn.getArgumentTypes(),
+                        [](Type t) { return t.isIndex(); }))
+        continue;
+      OpBuilder b = OpBuilder::atBlockBegin(&root.getRegion(0).front());
+      auto signature = fn->getAttrOfType<StringAttr>("kir.abi");
+      auto physical = llvm::json::parse(signature);
+      if (!physical) {
+        fn.emitError() << llvm::toString(physical.takeError());
+        return signalPassFailure();
+      }
+      for (auto arg : fn.getArguments()) {
+        if (!arg.getType().isIndex())
+          continue;
+        arg.setType(b.getI64Type());
+        auto asIndex =
+            b.create<arith::IndexCastOp>(arg.getLoc(), b.getIndexType(), arg);
+        arg.replaceAllUsesExcept(asIndex, asIndex);
+        // CPU host frames have a full-width integer slot. Preserve the
+        // author's signed index bits across that slot, including negatives.
+        if (dialect == "cpu")
+          (*(*physical->getAsArray())[arg.getArgNumber()]
+                .getAsObject())["dtype"] = "u64";
+      }
+      if (dialect == "cpu") {
+        fn->setAttr("kir.public_abi", signature);
+        std::string encoded;
+        llvm::raw_string_ostream(encoded) << *physical;
+        fn->setAttr("kir.abi", b.getStringAttr(encoded));
+      }
+      fn.setType(b.getFunctionType(fn.front().getArgumentTypes(),
+                                   fn.getResultTypes()));
+    }
   }
 };
 } // namespace
 void lowerPanelOwners(OpPassManager &pm, StringRef dialect,
-                      const CallFacts *facts) {
-  pm.addPass(std::make_unique<PanelOwners>(dialect, facts));
+                      const CallFacts *facts, bool integerNarrowCarry,
+                      int64_t residentMembers) {
+  pm.addPass(std::make_unique<PanelOwners>(dialect, facts, integerNarrowCarry,
+                                           residentMembers));
 }
 } // namespace intentdsl::kir

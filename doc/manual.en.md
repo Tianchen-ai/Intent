@@ -19,19 +19,19 @@ Setup verifies the assets and frontend. Doctor reports the selected backend’s 
 | `weft` | x86_64 / riscv64 CPU | `triton-weft` + `weft_core`, C/C++ toolchain, homogeneous CPU affinity set (`taskset`) |
 | `bangc` | Cambricon MLU (`MLU370`) | `cncc` (`mtp_372`), `libcnrt.so`, `torch_mlu`, Cambricon driver (`/dev/cambricon_dev*`); `libcnnl.so` used for library implementations |
 
-## 2. Author Language and Numerical Contracts (`language`)
+## 2. Author Language and Numerical Contracts (`language`, `kir`)
 
 IntentDSL parses Python ASTs into typed `kir` IR; kernel bodies are never executed by the Python interpreter.
 
 - **Directions and Symbolic Views**: `I.In[dtype, shape]`, `I.Out[dtype, shape]`, `I.InOut[dtype, shape]` with symbolic dimensions (`("M", "N")`) and typed scalars (`I.f32`, `I.i32`, `I.u64`).
-- **Domains and Collectives**: `I.parallel(...)` declares parallel instances; `I.domain(0, extent)` declares reduction/streaming member axes; `I.static_range(K)` declares compile-time unrolled stripes; collectives include `I.reduce`, `I.sum`, `I.welford`, `I.cumsum`, `I.reduce_by_key`, `I.ordered_sum`, contractions, and ordered recurrences.
+- Use `I.parallel(...)` for independent iterations and `I.ordered(...)` for loop-carried state. `I.reduce` accepts a pure combiner, including one that merges Welford records. `I.scan` returns prefixes and `I.reduce_by_key` groups contributions by key.
 - **Numerical contracts**: Each reduction declares its combiner and accumulator type. `I.max_num` and `I.maximum` differ on NaNs. Explicit `denormal_fp_math="preserve-sign"` can license flushing subnormals when the operand types and device capability also permit it.
 
 On CPU and MLU370 BANG C, ordinary FP32 `I.exp(x)` follows Inductor’s `CppVecOverrides.exp` and `torch.softmax` (`cnnlSoftmaxForward_v2`) with SLEEF u10 accuracy. `I.exp(x, approximate=True)` grants `afn` to that call and permits the ATen SDPA approximation for narrowed contraction weights on CPU or SFU `__bang_active_exphp` on BANG C. Inspect `kir.exp_accuracy` in `kir@canonical` for the ordinary exponential contract. [Sources and measurements](design/cpu-attention.md)
 
 Author defaults follow the corresponding PyTorch or Inductor operation. Ordinary FP32 arithmetic preserves subnormals. For narrow matrix products, the exit registers its operand types, accumulator type and native arithmetic separately. On x86, AMX/VDPBF16PS can treat subnormal BF16 inputs as zero and flush subnormal outputs. On MLU370, the reference is `torch.bmm` through CNNL: for BF16, both the subnormal-input and underflow-result probes produced zero; for FP16, the corresponding probes preserved IEEE subnormals and exact FP32 product accumulation. CUDA MMA behavior depends on the instruction. SG2044 uses widened FP32 arithmetic for BF16.
 
-Use `I.jit(kernel, backend="weft", denormal_fp_math="ieee")` to preserve subnormals. Use `float32_matmul_precision="highest"` to require FP32 products. For separate ordinary multiply/add rounding and source-order normalization, pass `fpmath_mode="strict"`. `I.ordered` keeps the declared iteration order. Inspect `ci.semantics` at `kir@canonical` for the effective choice and its source. [Per-target sources and counterexamples](design/kir.md)
+Use `I.jit(kernel, backend="weft", denormal_fp_math="ieee")` to preserve subnormals. Use `float32_matmul_precision="highest"` to require FP32 products. For separate ordinary multiply/add rounding and source-order normalization, pass `fpmath_mode="strict"`. `I.ordered` keeps the declared iteration order. Inspect the operation attributes and the launch receipt for effective numerical permissions. [Per-target sources and counterexamples](design/kir.md)
 
 ### When an output differs from a reference
 
@@ -97,8 +97,8 @@ The nine examples check formula outputs. <!-- SCOREBOARD-INLINE:START -->The fiv
 | LayerNorm | (x−μ) · rsqrt(E[x²]−μ²+ε) · g + b | `layer_norm` · `I.sum, I.rsqrt` | `f32[R,C], g[C], b[C], 1/C, ε → f32[R,C]` |
 | Transpose | Y[j,i] = X[i,j] | `transpose` · `I.parallel` | `f16[M,N] → f16[N,M]` |
 | Prefix sum | Y[i,j] = Σₖ≤ⱼ X[i,k] | `cumsum` · `I.cumsum` | `f32[M,N] → f32[M,N]` |
-| Embedding | Y[t,:] = W[ids[t],:] | `embedding` · `I.gather_row` | `bf16[V,D], i64[T] → bf16[T,D]` |
+| Embedding | Y[t,:] = W[ids[t],:] | `embedding` · `I.gather` | `bf16[V,D], i64[T] → bf16[T,D]` |
 | GEMM | C[i,j] = Σₖ A[i,k]B[k,j] | `gemm` · `I.contract` | `f16[M,K], f16[K,N] → f16[M,N]` |
-| Q6_K GEMV | y[i] = Σⱼ dequant(W[i,j]) · quant(x)[j] | `q6k_gemv` · `I.quantize_q8k, I.quant_contract` | `u8[N,G,210], f32[G,256] → f32[N]` |
+| Q6_K GEMV | y[i] = Σⱼ dequant(W[i,j]) · quant(x)[j] | `q6k_gemv` · `@I.fn, I.gather, I.bitcast, I.sum` | `u8[N,G,210], f32[G,256] → f32[N]` |
 
 Each 210-byte Q6_K record holds 256 weights: 192 bytes of bit planes, 16 signed subgroup scales and an FP16 scale. Activations are quantized in groups of 256 to Q8_K. The contraction accumulates the scaled products into FP32.

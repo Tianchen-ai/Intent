@@ -47,12 +47,31 @@ struct Expansion {
   Value withSign(Value magnitude, Value x) {
     return pick(sign(x), neg(magnitude), magnitude);
   }
-  Value roundEven(Value x) {
-    // For |x| < 2^23 floor(a)/2 has an exact fractional part of 0 or 1/2.
-    Value a = abs(x), f = floor(a), frac = sub(a, f);
-    Value odd = sub(f, mul(c(2), floor(mul(c(0.5), f))));
-    Value inc = pick(eq(frac, c(0.5)), odd, pick(lt(c(0.5), frac), c(1), c(0)));
-    return pick(lt(a, c(8388608)), withSign(add(f, inc), x), x);
+  Value roundEven32(Value x) {
+    // All binary32 values at or above 2^23 in magnitude are integral.
+    // Guard the conversion itself so infinity and NaN cannot reach fptosi.
+    auto fp = [&](float v) -> Value {
+      return b.create<arith::ConstantOp>(l, b.getF32FloatAttr(v));
+    };
+    auto word = [&](int32_t v) -> Value {
+      return b.create<arith::ConstantIntOp>(l, v, 32);
+    };
+    auto i32 = b.getI32Type();
+    Value magnitude = abs(x), small = lt(magnitude, fp(0x1p23f));
+    Value safe = pick(small, magnitude, fp(0));
+    Value whole = b.create<arith::FPToSIOp>(l, i32, safe);
+    Value fraction =
+        sub(safe, b.create<arith::SIToFPOp>(l, x.getType(), whole));
+    Value half = fp(0.5f);
+    Value odd = b.create<arith::AndIOp>(l, whole, word(1));
+    Value inc = pick(eq(fraction, half), odd,
+                     pick(lt(half, fraction), word(1), word(0)));
+    Value rounded = b.create<arith::SIToFPOp>(
+        l, x.getType(), b.create<arith::AddIOp>(l, whole, inc));
+    Value bits = b.create<arith::BitcastOp>(l, i32, x);
+    Value negative =
+        b.create<arith::CmpIOp>(l, arith::CmpIPredicate::slt, bits, word(0));
+    return pick(small, pick(negative, neg(rounded), rounded), x);
   }
   Value atanUnit(Value u) {
     // tan(pi/8) bisects [0,pi/4]. The alternating series then has
@@ -171,7 +190,10 @@ struct Expansion {
 } // namespace
 Value expandBinary32(Operation *map, StringRef n) {
   Expansion g(map);
-  Value x0 = map->getOperand(0), x = g.wide(x0), y;
+  Value x0 = map->getOperand(0);
+  if (n == "rint")
+    return g.roundEven32(x0);
+  Value x = g.wide(x0), y;
   if (map->getNumOperands() > 1)
     y = g.wide(map->getOperand(1));
   Value r;
@@ -186,8 +208,6 @@ Value expandBinary32(Operation *map, StringRef n) {
     r = n == "asin" ? g.atan2(x, t) : g.atan2(t, x);
   } else if (n == "erf" || n == "erfc")
     r = g.erfPair(x, n == "erfc");
-  else if (n == "rint")
-    r = g.roundEven(x);
   else if (n == "copysign")
     r = g.withSign(g.abs(x), y);
   else if (n == "pow")

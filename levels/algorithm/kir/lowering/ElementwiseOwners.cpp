@@ -1,8 +1,11 @@
+#include "IntegerMap.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "mlir/Transforms/CSE.h"
 #include "llvm/Support/JSON.h"
 #include <numeric>
 
@@ -86,7 +89,14 @@ LogicalResult formElementwiseOwners(func::FuncOp fn, StringRef dialect) {
       OperationState scalar(loc, "kir.map");
       for (auto v : op->getOperands())
         scalar.addOperands(values.lookupOrDefault(v));
-      scalar.addTypes(getElementTypeOrSelf(op->getResult(0).getType()));
+      if (auto v = integerMap(b, op, scalar.operands)) {
+        values.map(op->getResult(0), v);
+        continue;
+      }
+      auto out = getElementTypeOrSelf(op->getResult(0).getType());
+      scalar.addTypes(out.isUnsignedInteger()
+                          ? b.getIntegerType(out.getIntOrFloatBitWidth())
+                          : out);
       scalar.addAttributes(op->getAttrs());
       StringRef opcode = op->getAttrOfType<StringAttr>("opcode").getValue();
       auto fuse = fn->getAttrOfType<StringAttr>("kir.fp_contract");
@@ -104,6 +114,9 @@ LogicalResult formElementwiseOwners(func::FuncOp fn, StringRef dialect) {
     op->erase();
   fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(output.getArgNumber()));
   fn->removeAttr("kir.structured");
+  IRRewriter rw(fn.getContext());
+  DominanceInfo dom(fn);
+  eliminateCommonSubExpressions(rw, dom, fn);
   return success();
 }
 } // namespace intentdsl::kir

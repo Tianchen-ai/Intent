@@ -114,6 +114,16 @@ LogicalResult verifyOwnerGrain(func::FuncOp fn, Operation &space,
       Value innerArg = space.getRegion(0).front().getArgument(axis.getInt());
       compilerinfra::IntegerRangeContext tailRanges(fn.getOperation());
       auto badTail = space.walk([&](Operation *op) {
+        // Scalarized row publications use memref.store instead of slice_write.
+        // Their directly projected owner coordinate has the same packed span.
+        if (auto store = dyn_cast<memref::StoreOp>(op)) {
+          auto *shape = facts->shapeOf(store.getMemRef());
+          for (auto [i, coord] : llvm::enumerate(store.getIndices()))
+            if (coord == innerArg &&
+                (!shape || i >= shape->size() ||
+                 (*shape)[i].getAsInteger().value_or(-1) < reuse->extent))
+              return WalkResult::interrupt();
+        }
         if (!isa<compilerinfra::TiledAccessOpInterface>(op) ||
             !llvm::is_contained(op->getOperands(), innerArg))
           return WalkResult::advance();

@@ -15,7 +15,8 @@ mlir::FailureOr<bool> formPanelProgram(mlir::func::FuncOp,
                                        int64_t segmentWidth);
 mlir::LogicalResult verifyPanelProgram(mlir::func::FuncOp,
                                        llvm::StringRef dialect);
-void lowerPanelOwners(mlir::OpPassManager &, llvm::StringRef, const CallFacts *);
+void lowerPanelOwners(mlir::OpPassManager &, llvm::StringRef, const CallFacts *,
+                      bool integerNarrowCarry = false, int64_t residentMembers = 0);
 struct MatrixFeatures {
   bool scaledE5M2 = false;
   bool sparsePanels = false;
@@ -24,9 +25,10 @@ struct MatrixFeatures {
 bool selectMatrix(mlir::func::FuncOp, llvm::StringRef dialect, MatrixFeatures);
 bool selectIndexedRows(mlir::func::FuncOp, mlir::Operation *, llvm::StringRef dialect,
                        const CallFacts *);
-void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width, MatrixFeatures = {});
+void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width, MatrixFeatures, const CallFacts *);
 enum class MathTarget { Triton, CuTile, Weft, Mojo, BangC };
 void legalizeElementwise(mlir::OpPassManager &, MathTarget);
+void exposePanelArithmetic(mlir::func::FuncOp);
 void legalizeArithmetic(mlir::OpPassManager &, MathTarget);
 void legalizeArithmetic(mlir::ModuleOp, MathTarget);
 void registerElementwisePrinter(compilerinfra::TerminalPrinter &, MathTarget);

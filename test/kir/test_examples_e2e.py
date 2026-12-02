@@ -165,7 +165,7 @@ def test_program_default_and_enum(target):
         "sparse_contract",
     ],
 )
-def test_pending_lowering(target, operation):
+def test_structured_lowering(target, operation):
     from test_canonical import sparse
 
     backend, device = target
@@ -199,21 +199,5 @@ def test_pending_lowering(target, operation):
         first = torch.zeros(2, 8, device=device, dtype=torch.int64)
         kernel, args = sparse, (a, first, first + 2, b)
         ref = b.float()[::2].sum(0).expand(2, 3)
-    try:
-        result = I.jit(kernel, backend=backend)(*args)
-    except ValueError as exc:
-        stage = "cpu@formed" if device == "cpu" else "block@formed"
-        first_op = {
-            "tensor_scaled_contract": "transpose",
-            "sparse_contract": "pack",
-        }.get(operation, operation)
-        if f"stage '{stage}'" in str(
-            exc
-        ) and f"no structured execution lowering for kir.{first_op}\n" in str(exc):
-            pytest.xfail(f"{stage} lacks kir.{first_op} for {operation}")
-        if (operation == "gather" and f"stage '{stage}'" in str(exc)
-                and "panel execution requires pure values and explicit publications" in str(exc)
-                and ' = "kir.gather"(' in str(exc)):
-            pytest.xfail(f"{stage} cannot yet publish a gather from a view")
-        raise
+    result = I.jit(kernel, backend=backend)(*args)
     torch.testing.assert_close(result, ref)

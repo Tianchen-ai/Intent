@@ -8,7 +8,9 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/Pack.h"
+#include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
 using namespace compilerinfra;
@@ -175,10 +177,229 @@ llvm::Error realizeLocalValues(Operation *op, Attribute value,
 namespace CI_UNIT_NAMESPACE {
 void rowTasks(Unit &);
 void lowerSparseRows(OpPassManager &, const intentdsl::CallFacts *);
+namespace {
+bool mapIs(Operation *op, StringRef name) {
+  return op && op->getName().getStringRef() == "kir.map" &&
+         op->getAttrOfType<StringAttr>("opcode") == name;
+}
+
+bool zeroLiteral(Value v) {
+  auto *op = v.getDefiningOp();
+  auto attr = op && op->getName().getStringRef() == "kir.constant"
+                  ? op->getAttrOfType<FloatAttr>("value")
+                  : FloatAttr{};
+  return attr && attr.getValue().isZero();
+}
+
+// Inspect tensor users while every observation of this weight is still
+// visible. Its FP32 consumers must be sums, and its BF16 consumers must be
+// contraction operands. Exporting the weight rules out the approximation.
+bool isReducedWeight(Value weight) {
+  if (weight.hasOneUse()) {
+    auto *mask = *weight.getUsers().begin();
+    if (mapIs(mask, "select") &&
+        ((mask->getOperand(1) == weight && zeroLiteral(mask->getOperand(2))) ||
+         (mask->getOperand(2) == weight && zeroLiteral(mask->getOperand(1)))))
+      weight = mask->getResult(0);
+  }
+  bool dot = false, sum = false;
+  for (OpOperand &use : weight.getUses()) {
+    auto *op = use.getOwner();
+    if (use.getOperandNumber() != 0)
+      return false;
+    if (op->getName().getStringRef() == "kir.reduce") {
+      auto &body = op->getRegion(0).front();
+      auto *combine = body.back().getOperand(0).getDefiningOp();
+      if (!zeroLiteral(op->getOperand(1)) || body.getOperations().size() != 2 ||
+          !mapIs(combine, "add") ||
+          !llvm::equal(combine->getOperands(), body.getArguments()))
+        return false;
+      sum = true;
+    } else if (mapIs(op, "cast") && !op->hasAttr("saturate") &&
+               getElementTypeOrSelf(op->getResult(0)).isBF16() &&
+               !op->use_empty() &&
+               llvm::all_of(op->getUsers(), [](Operation *u) {
+                 return u->getName().getStringRef() == "kir.tensor_contract";
+               })) {
+      dot = true;
+    } else {
+      return false;
+    }
+  }
+  return dot && sum;
+}
+
+struct SelectWeightExp : PassWrapper<SelectWeightExp, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SelectWeightExp)
+  NumericalOptions numerical;
+  explicit SelectWeightExp(const NumericalOptions &opts) : numerical(opts) {}
+  void runOnOperation() final {
+    getOperation().walk([&](Operation *op) {
+      if (!mapIs(op, "exp"))
+        return;
+      op->removeAttr("cpu.weight_exp");
+      if (!getElementTypeOrSelf(op->getResult(0)).isF32() ||
+          op->hasAttr("kir.exp_accuracy") ||
+          !hasFastMath(op, arith::FastMathFlags::afn) ||
+          !allowsOutputSubnormalFlush(op, numerical) ||
+          !isReducedWeight(op->getResult(0)))
+        return;
+      op->setAttr("cpu.weight_exp", StringAttr::get(&getContext(), "fexp_u20"));
+    });
+  }
+};
+
+// The tensor use proof is shared by each scalar evaluation (including a
+// rematerialized one). Expand at scalar width so the polynomial introduces no
+// new tensor traversals or broadcast shape computations.
+struct ExpandWeightExp : PassWrapper<ExpandWeightExp, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExpandWeightExp)
+  NumericalOptions numerical;
+  explicit ExpandWeightExp(const NumericalOptions &opts) : numerical(opts) {}
+  void runOnOperation() final {
+    getOperation().walk([&](Operation *op) {
+      auto impl = op->getAttrOfType<StringAttr>("cpu.weight_exp");
+      if (!mapIs(op, "exp") || !op->getResult(0).getType().isF32() || !impl ||
+          impl != "fexp_u20" || !hasFastMath(op, arith::FastMathFlags::afn) ||
+          !allowsOutputSubnormalFlush(op, numerical))
+        return;
+      OpBuilder b(op);
+      auto loc = op->getLoc();
+      auto map = [&](StringRef name, ValueRange args, Type result) {
+        OperationState s(loc, "kir.map");
+        s.addOperands(args);
+        s.addTypes(result);
+        s.addAttribute("opcode", b.getStringAttr(name));
+        return b.create(s)->getResult(0);
+      };
+      auto lit = [&](float n) -> Value {
+        return b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(n));
+      };
+      auto bin = [&](StringRef kind, Value x, Value y) {
+        return map(kind, {x, y}, b.getF32Type());
+      };
+      auto cmp = [&](StringRef kind, Value x, Value y) {
+        return map(kind, {x, y}, b.getI1Type());
+      };
+      auto sel = [&](Value p, Value x, Value y) {
+        return map("select", {p, x, y}, x.getType());
+      };
+      auto convert = [&](Value x, StringRef kind) {
+        if (kind == "bitcast")
+          return map("bitcast", x, b.getF32Type());
+        // fptosi is undefined outside the signed range. Discard exceptional
+        // polynomial inputs before conversion, even on an eager SIMD backend.
+        Value usable =
+            map("bit_and",
+                {cmp("ge", x, lit(-0x1p31f)), cmp("lt", x, lit(0x1p31f))},
+                b.getI1Type());
+        return map("cast", sel(usable, x, lit(0)), b.getI32Type());
+      };
+      Value result = intentdsl::cpu::reducedWeightExp(
+          op->getOperand(0), lit, bin,
+          [&](Value x, Value y, Value z) {
+            return map("fma", {x, y, z}, b.getF32Type());
+          },
+          cmp, sel, [&](Value v) { return map("floor", v, b.getF32Type()); },
+          convert, [&](Value v) { return map("isnan", v, b.getI1Type()); });
+      result.getDefiningOp()->setAttr("cpu.weight_exp",
+                                      op->getAttr("cpu.weight_exp"));
+      op->getResult(0).replaceAllUsesWith(result);
+      op->erase();
+    });
+  }
+};
+} // namespace
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)
   bool tasks;
   explicit Construct(bool tasks) : tasks(tasks) {}
+  // A nonempty set of weights centered at its own maximum contains exp(0)
+  // or a NaN if that subtraction is exceptional. Its IEEE sum cannot be
+  // zero. Limit the proof to identical inclusive prefixes containing lane 0.
+  static void simplifyNonemptyMass(Operation &space) {
+    auto rep = intentdsl::cpu::repeatedScore(space);
+    if (!rep || rep->second.getNumResults() < 1 ||
+        !matchPattern(rep->first.getLowerBound(), m_Zero()) ||
+        !matchPattern(rep->second.getInitArgs()[0], m_PosZeroFloat()))
+      return;
+    APInt end;
+    if (!matchPattern(rep->first.getUpperBound(), m_ConstantInt(&end)) ||
+        !end.isStrictlyPositive())
+      return;
+    auto peak = rep->first.getBody()
+                    ->getTerminator()
+                    ->getOperand(0)
+                    .getDefiningOp<arith::MaxNumFOp>();
+    auto add = rep->second.getBody()
+                   ->getTerminator()
+                   ->getOperand(0)
+                   .getDefiningOp<arith::AddFOp>();
+    APFloat init(0.f);
+    if (!peak || !add ||
+        !matchPattern(rep->first.getInitArgs()[0], m_ConstantFloat(&init)) ||
+        !init.isNegInfinity() ||
+        peak.getLhs() != rep->first.getRegionIterArgs()[0] ||
+        add.getLhs() != rep->second.getRegionIterArgs()[0])
+      return;
+    auto a = peak.getRhs().getDefiningOp<arith::SelectOp>();
+    auto b = add.getRhs().getDefiningOp<arith::SelectOp>();
+    if (!a || !b || a.getTrueValue() != rep->record->getResult(0) ||
+        !matchPattern(a.getFalseValue(), m_ConstantFloat(&init)) ||
+        !init.isNegInfinity() ||
+        !matchPattern(b.getFalseValue(), m_PosZeroFloat()))
+      return;
+    auto bound = [&](Value cond, scf::ForOp loop) -> Value {
+      auto cmp = cond.getDefiningOp<arith::CmpIOp>();
+      if (!cmp)
+        return {};
+      if (cmp.getPredicate() == arith::CmpIPredicate::sle &&
+          cmp.getLhs() == loop.getInductionVar())
+        return cmp.getRhs();
+      if (cmp.getPredicate() == arith::CmpIPredicate::sge &&
+          cmp.getRhs() == loop.getInductionVar())
+        return cmp.getLhs();
+      return {};
+    };
+    Value limit = bound(a.getCondition(), rep->first);
+    if (!limit || limit != bound(b.getCondition(), rep->second))
+      return;
+    auto owner = dyn_cast<BlockArgument>(limit);
+    APInt c;
+    if (!(owner && owner.getOwner() == &space.getRegion(0).front()) &&
+        !(matchPattern(limit, m_ConstantInt(&c)) && !c.isNegative()))
+      return;
+    auto *exp = b.getTrueValue().getDefiningOp();
+    if (!exp || (exp->getName().getStringRef() != "math.exp" &&
+                 exp->getName().getStringRef() != "math.exp2"))
+      return;
+    auto centered = [&](Value v) {
+      auto sub = v.getDefiningOp<arith::SubFOp>();
+      return sub && sub.getLhs() == rep->replay->getResult(0) &&
+             sub.getRhs() == rep->first.getResult(0);
+    };
+    Value x = exp->getOperand(0);
+    auto scale = x.getDefiningOp<arith::MulFOp>();
+    if (!centered(x) &&
+        !(scale && (centered(scale.getLhs()) || centered(scale.getRhs()))))
+      return;
+    for (auto *use :
+         llvm::make_early_inc_range(rep->second.getResult(0).getUsers())) {
+      if (!mapIs(use, "eq") ||
+          !matchPattern(use->getOperand(1), m_AnyZeroFloat()) ||
+          use->getOperand(0) != rep->second.getResult(0))
+        continue;
+      for (auto *user :
+           llvm::make_early_inc_range(use->getResult(0).getUsers()))
+        if (auto sel = dyn_cast<arith::SelectOp>(user);
+            sel && sel.getCondition() == use->getResult(0)) {
+          sel.getResult().replaceAllUsesWith(sel.getFalseValue());
+          sel.erase();
+        }
+      if (use->use_empty())
+        use->erase();
+    }
+  }
   void runOnOperation() final {
     getContext().getOrLoadDialect<intentdsl::cpu::CpuDialect>();
     if (!tasks) {
@@ -188,21 +409,8 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
           signalPassFailure();
         return;
       }
-      if (fn.front().front().getName().getStringRef()=="cpu.owner_space") return;
-      getOperation().walk<WalkOrder::PostOrder>([](Operation *op) {
-        if (op->getName().getDialectNamespace() != "kir")
-          return;
-        OpBuilder b(op);
-        OperationState s(op->getLoc(),
-                         ("cpu." + op->getName().stripDialect()).str());
-        s.addOperands(op->getOperands());
-        s.addTypes(op->getResultTypes());
-        s.addAttributes(op->getAttrs());
-        for (auto &r : op->getRegions())
-          s.addRegion()->takeBody(r);
-        op->replaceAllUsesWith(b.create(s));
-        op->erase();
-      });
+      if (intentdsl::kir::orderedOwners(fn))
+        simplifyNonemptyMass(fn.front().front());
       return;
     }
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
@@ -350,11 +558,22 @@ void bind(Unit &u) {
               auto *facts = p.services.get<intentdsl::CallFacts>();
               intentdsl::kir::MatrixFeatures matrix;
               matrix.sparseRows = machine && machine->vectorBits && facts;
-              intentdsl::kir::buildPanels(pm,"cpu",machine?machine->vectorBits/32:0,matrix);
+              intentdsl::kir::buildPanels(pm,"cpu",machine?machine->vectorBits/32:0,matrix,p.services.get<intentdsl::CallFacts>());
+              if (p.features.count("avx512f"))
+                pm.addPass(std::make_unique<SelectWeightExp>(p.numerical));
               if (matrix.sparseRows)
                 lowerSparseRows(pm, facts);
             } else if (phase!="buffers") {
-              if (phase=="formed") intentdsl::kir::lowerPanelOwners(pm,"cpu",p.services.get<intentdsl::CallFacts>());
+              if (phase=="formed") {
+                auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
+                intentdsl::kir::lowerPanelOwners(
+                    pm, "cpu", p.services.get<intentdsl::CallFacts>(),
+                    p.name == "weft",
+                    machine ? machine->vectorBits / 32 * machine->ownerRegisters
+                            : 0);
+                if (p.features.count("avx512f"))
+                  pm.addPass(std::make_unique<ExpandWeightExp>(p.numerical));
+              }
               pm.addPass(std::make_unique<Construct>(phase=="tasked"));
             }
             return llvm::Error::success();

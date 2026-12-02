@@ -51,6 +51,10 @@ struct ScalarBuilder {
     state.addOperands(args);
     state.addTypes(result);
     auto *inst = b.create(state);
+    if (auto mode = map->getAttr("denormal-fp-math");
+        mode && isa<FloatType>(in) &&
+        isa<FloatType>(getElementTypeOrSelf(result)))
+      inst->setAttr("denormal-fp-math", mode);
     if (flags && isa<arith::ArithFastMathInterface>(inst))
       inst->setAttr("fastmath", flags);
     return inst->getResult(0);
@@ -75,6 +79,16 @@ struct ScalarBuilder {
         return cmp(arith::CmpFPredicate::UNE, v, fp(0));
       return b.create<arith::CmpIOp>(map->getLoc(), arith::CmpIPredicate::ne, v,
                                      integer(0));
+    }
+    if (in.isIndex() && isa<FloatType>(out)) {
+      Value integer = op("arith.index_cast", v, b.getI64Type());
+      Value real = op("arith.sitofp", integer, b.getF32Type());
+      return out.isF32() ? real : op("arith.truncf", real, out);
+    }
+    if (isa<FloatType>(in) && out.isIndex()) {
+      if (!in.isF32())
+        v = op("arith.extf", v, b.getF32Type());
+      return op("arith.index_cast", op("arith.fptosi", v, b.getI64Type()), out);
     }
     if (in.isIndex() || out.isIndex())
       return in.isIntOrIndex() && out.isIntOrIndex()
@@ -126,6 +140,15 @@ struct ScalarBuilder {
     StringRef n = entry.opcode, native = entry.native[unsigned(target)];
     auto args = map->getOperands();
     Value x = args.front();
+    // Weft's SIMD predicates are masks. Select numeric lane values before
+    // the signless carrier can be interpreted as an integer.
+    if (n == "cast" && target == MathTarget::Weft && in.isInteger(1) &&
+        isa<FloatType>(out)) {
+      auto lit = [&](double x) -> Value {
+        return b.create<arith::ConstantOp>(map->getLoc(), b.getFloatAttr(out, x));
+      };
+      return select(x, lit(1), lit(0));
+    }
     if (n == "cast")
       return castValue(x);
     if (in.isInteger(1) &&
@@ -172,6 +195,13 @@ struct ScalarBuilder {
                                      in.isInteger(1) ? u[i] : s[i], x, args[1]);
     }
     if (in.isIntOrIndex()) {
+      if (target == MathTarget::Mojo && (in.isInteger(8) || in.isInteger(16)) &&
+          n == "shl") {
+        auto lhs = op("arith.extui", x, b.getI32Type());
+        auto rhs = op("arith.extui", args[1], b.getI32Type());
+        return op("arith.trunci", op("arith.shli", {lhs, rhs}, b.getI32Type()),
+                  out);
+      }
       if (n == "negate")
         return op("arith.subi", {integer(0), x}, in);
       if (n == "bitcast" && in == out)
@@ -272,29 +302,39 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
     auto walk = getOperation().walk([&](Operation *op) {
       if (op->getName().getStringRef() != "kir.map")
         return WalkResult::advance();
-      auto fn = op->getParentOfType<func::FuncOp>();
-      for (Type t : fn.getArgumentTypes()) {
-        auto elem = getElementTypeOrSelf(t);
-        if (!elem.isF32() && !elem.isF16() && !elem.isBF16() && !elem.isInteger(64) && !elem.isSignlessInteger(32)) {
-          op->emitError() << targets[unsigned(target)]
-                          << "@legal: unsupported pointwise ABI element "
-                          << elem;
-          return WalkResult::interrupt();
-        }
-      }
       auto name = op->getAttrOfType<StringAttr>("opcode").getValue();
       auto spec = llvm::find_if(
           entries, [&](const Entry &e) { return e.opcode == name; });
       auto supportedType = [&](Type t) {
-        return t.isF32() || t.isIndex() || t.isSignlessInteger(32) || t.isInteger(1) ||
-               (name=="cast" && (t.isBF16() || t.isF16() || t.isSignlessInteger(64)));
+        return t.isF32() || t.isF16() || t.isBF16() || t.isIndex() ||
+               t.isSignlessInteger(32) || t.isSignlessInteger(16) ||
+               t.isSignlessInteger(8) || t.isInteger(1) ||
+               ((name == "cast" || name == "bitcast") && t.isSignlessInteger(64));
       };
       bool supported = llvm::all_of(op->getOperandTypes(), supportedType) &&
                        supportedType(op->getResult(0).getType());
       auto sat = op->getAttrOfType<BoolAttr>("saturate");
       Value v;
-      if (supported && spec != std::end(entries) && !(sat && sat.getValue()))
-        v = ScalarBuilder(op).lower(*spec, target);
+      if (supported && spec != std::end(entries) && !(sat && sat.getValue())) {
+        OpBuilder b(op);
+        Type result = op->getResult(0).getType();
+        auto narrow = [](Type t) { return t.isF16() || t.isBF16(); };
+        if (name != "cast" && name != "bitcast" && name != "select" &&
+            name != "mask" && narrow(op->getOperand(0).getType())) {
+          OperationState wide(op->getLoc(), "kir.map");
+          wide.addAttributes(op->getAttrs());
+          for (Value x : op->getOperands())
+            wide.addOperands(narrow(x.getType()) ? Value(b.create<arith::ExtFOp>(op->getLoc(), b.getF32Type(), x)) : x);
+          wide.addTypes(narrow(result) ? b.getF32Type() : result);
+          Operation *promoted = b.create(wide);
+          v = ScalarBuilder(promoted).lower(*spec, target);
+          promoted->erase();
+          if (v && narrow(result))
+            v = b.create<arith::TruncFOp>(op->getLoc(), result, v);
+        } else {
+          v = ScalarBuilder(op).lower(*spec, target);
+        }
+      }
       if (!v) {
         op->emitError() << targets[unsigned(target)] << "@legal cannot lower "
                         << name << " with " << op->getOperandTypes() << " -> "
@@ -310,6 +350,39 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   }
 };
 } // namespace
+
+void exposePanelArithmetic(func::FuncOp fn) {
+  fn.getContext()->loadDialect<math::MathDialect>();
+  fn.walk([](Operation *op) {
+    if (op->getName().getStringRef() != "kir.map" || op->hasAttr("saturate") ||
+        op->hasAttr("cpu.weight_exp") || op->hasAttr("kir.exp_accuracy"))
+      return;
+    StringRef name = op->getAttrOfType<StringAttr>("opcode").getValue();
+    ScalarBuilder builder(op);
+    Value value;
+    if (name == "cast" && isa<FloatType>(builder.in) &&
+        isa<FloatType>(builder.out)) {
+      value = builder.castValue(op->getOperand(0));
+    } else if (builder.out.isF32() && builder.in.isF32() &&
+               llvm::is_contained(ArrayRef<StringRef>{"add", "sub", "mul",
+                                                      "fdiv", "negate", "exp",
+                                                      "exp2", "maximum_num"},
+                                  name)) {
+      auto entry = llvm::find_if(
+          entries, [&](const Entry &e) { return e.opcode == name; });
+      value = builder.op(entry->standard, op->getOperands(), builder.out);
+    } else
+      return;
+    if (auto *created = value.getDefiningOp();
+        created && created->getBlock() == op->getBlock()) {
+      SmallVector<Value> folded;
+      if (succeeded(builder.b.tryFold(created, folded)) && folded.size() == 1)
+        value = folded.front();
+    }
+    op->getResult(0).replaceAllUsesWith(value);
+    op->erase();
+  });
+}
 
 void legalizeElementwise(OpPassManager &pm, MathTarget target) {
   pm.addPass(std::make_unique<Legalize>(target));
