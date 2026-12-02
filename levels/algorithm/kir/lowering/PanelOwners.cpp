@@ -263,6 +263,37 @@ Value readView(Operation *op) {
     return op->getOperand(0);
   return {};
 }
+
+// A chain ending in a scalar store is evaluated completely before that
+// store. Its input slice can be read on demand if no other mutation crosses
+// the chain. A tensor store can interleave individual reads and writes.
+bool consumedBeforeScalarStore(Operation &load) {
+  DenseSet<Operation *> seen;
+  SmallVector<Operation *> queue{&load};
+  Operation *store = nullptr;
+  while (!queue.empty()) {
+    auto *op = queue.pop_back_val();
+    for (auto *use : op->getUsers()) {
+      if (use->getBlock() != load.getBlock()) return false;
+      if (!seen.insert(use).second) continue;
+      if (use->getName().getStringRef() == "kir.view_store") {
+        if ((store && store != use) || isa<ShapedType>(use->getOperand(1).getType()))
+          return false;
+        store = use;
+      } else if (isMemoryEffectFree(use) && !use->hasTrait<OpTrait::IsTerminator>())
+        queue.push_back(use);
+      else
+        return false;
+    }
+  }
+  if (!store) return false;
+  for (auto it = std::next(load.getIterator()); &*it != store; ++it) {
+    auto name = it->getName().getStringRef();
+    if (name != "kir.view_load" && name != "kir.gather" && !isMemoryEffectFree(&*it))
+      return false;
+  }
+  return true;
+}
 Value field(Operation *pack, Attribute key) {
   if (auto i = dyn_cast<IntegerAttr>(key))
     return pack->getOperand(i.getInt());
@@ -903,6 +934,13 @@ struct Element {
       return c.getSExtValue();
     if (auto arg = dyn_cast<BlockArgument>(v)) {
       auto *space = arg.getOwner()->getParentOp();
+      if (auto loop = dyn_cast_or_null<scf::ForOp>(space);
+          loop && v == loop.getInductionVar() && depth < 8) {
+        auto lo = ownerMaximum(loop.getLowerBound(), facts, depth + 1);
+        auto hi = ownerMaximum(loop.getUpperBound(), facts, depth + 1);
+        if (lo && hi && *hi > 0 && getConstantIntValue(loop.getStep()) == 1)
+          return *hi - 1;
+      }
       if (space && space->getName().stripDialect() == "owner_space") {
         unsigned i = arg.getArgNumber();
         auto axes = space->getAttrOfType<DenseI64ArrayAttr>("axes");
@@ -1023,6 +1061,8 @@ struct Element {
           }
         }
     }
+    if (s.isOne() && matchPattern(lo, m_Zero()) && ownerMaximum(hi, facts))
+      return hi;
     auto delta = b.createOrFold<arith::SubIOp>(loc, hi, lo);
     return b.createOrFold<arith::CeilDivSIOp>(
         loc, b.createOrFold<arith::MaxSIOp>(loc, delta, index(0)), step);
@@ -1198,8 +1238,16 @@ struct Element {
   }
   Coords broadcast(Value v, ArrayRef<Value> coords) {
     Coords out;
-    for (auto [i, c] : llvm::enumerate(coords.take_back(rank(v))))
-      out.push_back(choose(unit(extent(v, i)), index(0), c));
+    for (auto [i, c] : llvm::enumerate(coords.take_back(rank(v)))) {
+      Value size = extent(v, i);
+      auto arg = dyn_cast<BlockArgument>(c);
+      auto loop = arg ? dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp()) : scf::ForOp{};
+      if (loop && loop.getInductionVar() == c && matchPattern(loop.getLowerBound(), m_Zero()) &&
+          matchPattern(loop.getStep(), m_One()) && equivalent(size, loop.getUpperBound()))
+        out.push_back(c);
+      else
+        out.push_back(choose(unit(size), index(0), c));
+    }
     return out;
   }
   Value loopValue(scf::ForOp loop, unsigned result, ArrayRef<Value> coords) {
@@ -2458,6 +2506,46 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       });
     DominanceInfo dom(fn);
     eliminateCommonSubExpressions(rw, dom, fn);
+    // SCF builds its body before attaching the loop to the parent. Resolve
+    // slice clipping and singleton broadcasts once every induction has bounds.
+    SmallVector<Operation *> indices;
+    fn.walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (isa<arith::CmpIOp, arith::SelectOp, arith::MaxSIOp, arith::MinSIOp>(op))
+        indices.push_back(op);
+    });
+    for (auto *op : indices) {
+      Value replacement;
+      if (auto s = dyn_cast<arith::SelectOp>(op)) {
+        auto c = getConstantIntValue(s.getCondition());
+        if (c) replacement = *c != 0 ? s.getTrueValue() : s.getFalseValue();
+        else if (s.getTrueValue() == s.getFalseValue()) replacement = s.getTrueValue();
+        else if (matchPattern(s.getTrueValue(), m_Zero()) && s.getType().isIndex()) {
+          auto iv = dyn_cast<BlockArgument>(s.getFalseValue());
+          auto loop = iv ? dyn_cast<scf::ForOp>(iv.getOwner()->getParentOp()) : scf::ForOp{};
+          auto eq = s.getCondition().getDefiningOp<arith::CmpIOp>();
+          if (loop && iv == loop.getInductionVar() && eq && eq.getPredicate() == arith::CmpIPredicate::eq &&
+              matchPattern(loop.getLowerBound(), m_Zero()) && matchPattern(loop.getStep(), m_One()) &&
+              ((eq.getLhs() == loop.getUpperBound() && matchPattern(eq.getRhs(), m_One())) ||
+               (eq.getRhs() == loop.getUpperBound() && matchPattern(eq.getLhs(), m_One()))))
+            replacement = iv;
+        }
+      } else if (auto c = dyn_cast<arith::CmpIOp>(op)) {
+        if (c.getLhs().getType().isIndex() && c.getPredicate() == arith::CmpIPredicate::slt &&
+            matchPattern(c.getRhs(), m_Zero()) && Element::ownerMaximum(c.getLhs(), facts ? &*facts : nullptr)) {
+          rw.setInsertionPoint(op);
+          replacement = rw.create<arith::ConstantIntOp>(op->getLoc(), 0, 1);
+        }
+      } else if (op->getResult(0).getType().isIndex()) {
+        for (unsigned i : {0u, 1u}) {
+          auto bound = getConstantIntValue(op->getOperand(1 - i));
+          auto upper = Element::ownerMaximum(op->getOperand(i), facts ? &*facts : nullptr);
+          if (bound && upper && (isa<arith::MinSIOp>(op) ? *upper <= *bound : *bound <= 0))
+            replacement = op->getOperand(i);
+        }
+      }
+      if (replacement) rw.replaceOp(op, replacement);
+    }
+    eliminateCommonSubExpressions(rw, dom, fn);
     // A source-order peak or mass is invariant in the subsequent reduction.
     // Hoist read-only subreductions only from nonempty, store-free loops, so
     // a zero-trip loop and a guarded partial panel never speculate a load.
@@ -3322,7 +3410,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
             return op.emitError("expected external input");
           // A deferred load can only be scalarized across stores when its
           // captured view is immutable over this execution.
-          if (llvm::any_of(base.getUsers(), [](Operation *use) {
+          if (!consumedBeforeScalarStore(op) && llvm::any_of(base.getUsers(), [](Operation *use) {
                 auto n = use->getName().getStringRef();
                 return n == "kir.view_store" || n.starts_with("kir.atomic.") ||
                        n.starts_with("kir.scatter_");
