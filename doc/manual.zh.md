@@ -25,6 +25,7 @@ IntentDSL 只解析 Python AST 生成类型化 `kir` IR，不把内核体当作 
 
 - **方向与标量/视图注解**：`I.In[dtype, shape]`、`I.Out[dtype, shape]`、`I.InOut[dtype, shape]`；支持符号维度（如 `("M", "N")`）与标量参数（`I.f32`、`I.i32`、`I.u64`）。
 - **结构化域与集合原语**：`I.parallel(...)` 声明并行实例域；`I.domain(0, extent)` 声明归约/流式成员轴；`I.static_range(K)` 声明编译期展开条带；内置 `I.reduce`、`I.sum`、`I.welford`、`I.cumsum`、`I.reduce_by_key`、`I.ordered_sum` 及矩阵/递推原语。
+- `I.sin(x)`、`I.cos(x)` 接受弧度，`I.log2(x)` 计算以 2 为底的对数。三者逐元素作用于 FP32 标量或整行切片，保持输入的形状和类型，可在 Triton、cuTile 与 Mojo 出口使用。FP16 和 BF16 输入可先通过 `I.cast(x, I.f32)` 转换。
 - **数值合同**：每个归约声明其组合操作与累加类型。`I.max_num` 与 `I.maximum` 的 NaN 行为不同。可用 `denormal_fp_math="preserve-sign"` 显式授权相应次正规数冲零，出口还需检查类型与目标能力。
 
 在 CPU 与 MLU370 BANG C 上，普通 FP32 `I.exp(x)` 分别对齐 Inductor 的 `CppVecOverrides.exp` 与 `torch.softmax`（`cnnlSoftmaxForward_v2`），向量实现均使用 SLEEF u10 精度。`I.exp(x, approximate=True)` 对该调用授予 `afn`，允许在 CPU 上为收窄的点积权重选择 ATen SDPA 的近似指数，或在 BANG C 上选择 SFU `__bang_active_exphp`。`kir@canonical` 中的 `kir.exp_accuracy` 给出普通指数合同。[源码及实测](design/cpu-attention.md)

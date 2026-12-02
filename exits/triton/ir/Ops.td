@@ -129,6 +129,12 @@ def Itsrc_rsqrt : Inst<"rsqrt"> {
   let arguments = (ins AnyType:$input);
   let results = (outs AnyType:$result);
 }
+foreach mnemonic = ["sin", "cos", "log2"] in {
+  def Itsrc_#mnemonic : Inst<mnemonic, [Pure, SameOperandsAndResultType]> {
+    let arguments = (ins AnyTypeOf<[F32, F32Tensor]>:$input);
+    let results = (outs AnyTypeOf<[F32, F32Tensor]>:$result);
+  }
+}
 
 def Itsrc_constant : Inst<"constant"> {let arguments=(ins AnyAttr:$value);let results=(outs AnyType:$result);}
 def Itsrc_maximum : Inst<"maximum"> {let arguments=(ins AnyType:$lhs,AnyType:$rhs);let results=(outs AnyType:$result);}

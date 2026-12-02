@@ -82,6 +82,11 @@ TerminalPrinter tilePrinter() {
   p.operations["arith.xori"] = PrintRule::format("$r0 = $0^$1");
   p.operations["math.log"] = PrintRule::format("$r0 = tl.log($0)");
   p.operations["math.exp2"] = PrintRule::format("$r0 = tl.exp2($0)");
+  for (std::string name : {"sin", "cos", "log2"}) {
+    auto rule = PrintRule::format("$r0 = libdevice." + name + "($0)");
+    p.operations["math." + name] = rule;
+    p.operations["triton_src." + name] = rule;
+  }
   p.operations["arith.select"] = PrintRule::format("$r0 = tl.where($operands)");
   p.operations["triton_src.transpose"] = PrintRule::format("$r0 = tl.trans($0)");
   p.operations["triton_src.scan_sum"] =

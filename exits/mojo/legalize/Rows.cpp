@@ -11,6 +11,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSwitch.h"
 #include <cmath>
 #include <functional>
 #include <map>
@@ -188,6 +189,17 @@ Value makeDynAddr(OpBuilder &b, Location loc, Value ptr, ValueRange coords,
                                 b.getI64IntegerAttr(int64_t(coords.size()))),
                  b.getNamedAttr("index_bits", b.getI32IntegerAttr(64))})
       ->getResult(0);
+}
+
+StringRef rowMathOperation(StringRef kind) {
+  return llvm::StringSwitch<StringRef>(kind)
+      .Case("sqrt", "math.sqrt")
+      .Case("exp", "math.exp")
+      .Case("rsqrt", "math.rsqrt")
+      .Case("sin", "math.sin")
+      .Case("cos", "math.cos")
+      .Case("log2", "math.log2")
+      .Default("");
 }
 
 struct ArgSlotInfo {
@@ -2609,13 +2621,12 @@ struct RowLowerer {
           map.map(op.getResult(0), res);
           continue;
         }
-        if (opKind == "sqrt" || opKind == "exp" || opKind == "rsqrt") {
+        if (auto mathOp = rowMathOperation(opKind); !mathOp.empty()) {
           Value inVal = splatIfScalar(map.lookup(op.getOperand(0)), targetTy, w);
-          Value res = opKind == "sqrt"
-                          ? b.create<math::SqrtOp>(loc, inVal).getResult()
-                          : (opKind == "exp"
-                                 ? b.create<math::ExpOp>(loc, inVal).getResult()
-                                 : b.create<math::RsqrtOp>(loc, inVal).getResult());
+          OperationState state(loc, mathOp);
+          state.addOperands(inVal);
+          state.addTypes(inVal.getType());
+          Value res = b.create(state)->getResult(0);
           map.map(op.getResult(0), res);
           continue;
         }
@@ -3029,8 +3040,9 @@ struct RowLowerer {
           hoistedRowMap.map(sop.getResult(0), val);
         } else if (sc == "apply") {
           auto opKind = sop.getAttrOfType<StringAttr>("kind").getValue();
+          auto mathOp = rowMathOperation(opKind);
           if (opKind != "constant" && opKind != "field" && opKind != "cast" &&
-              opKind != "sqrt" && opKind != "exp" && opKind != "rsqrt" &&
+              mathOp.empty() &&
               opKind != "add" && opKind != "sub" && opKind != "mul" &&
               opKind != "div")
             continue;
@@ -3069,14 +3081,13 @@ struct RowLowerer {
                           {b.getNamedAttr("dtype",
                                           b.getStringAttr(dtypeBare(elemResTy)))})
                        ->getResult(0);
-          } else if (opKind == "sqrt" || opKind == "exp" || opKind == "rsqrt") {
+          } else if (!mathOp.empty()) {
             Value inVal =
                 splatIfScalar(hoistedRowMap.lookup(sop.getOperand(0)), targetTy, w);
-            hRes = opKind == "sqrt"
-                       ? b.create<math::SqrtOp>(loc, inVal).getResult()
-                       : (opKind == "exp"
-                              ? b.create<math::ExpOp>(loc, inVal).getResult()
-                              : b.create<math::RsqrtOp>(loc, inVal).getResult());
+            OperationState state(loc, mathOp);
+            state.addOperands(inVal);
+            state.addTypes(inVal.getType());
+            hRes = b.create(state)->getResult(0);
           } else {
             Value lhs =
                 splatIfScalar(hoistedRowMap.lookup(sop.getOperand(0)), targetTy, w);

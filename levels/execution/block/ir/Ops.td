@@ -138,6 +138,12 @@ def Iblock_rsqrt : Inst<"rsqrt", [Pure]> {
   let arguments = (ins AnyType:$input);
   let results = (outs AnyType:$result);
 }
+foreach mnemonic = ["sin", "cos", "log2"] in {
+  def Iblock_#mnemonic : Inst<mnemonic, [Pure, SameOperandsAndResultType]> {
+    let arguments = (ins AnyTypeOf<[F32, F32Tensor]>:$input);
+    let results = (outs AnyTypeOf<[F32, F32Tensor]>:$result);
+  }
+}
 def Iblock_sum : Inst<"sum", [Pure]> {
   let arguments = (ins AnyTensor:$input);
   let results = (outs AnyType:$result);
