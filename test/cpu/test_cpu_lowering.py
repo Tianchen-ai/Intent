@@ -674,12 +674,13 @@ def test_gemm_nt_tls_panel_streaming_and_weft_assume_bounds():
     }
     with Compiler(library) as base:
         root = I.canonical_ir(examples.gemm_nt)
-        with base.derive({"exits": {"mojo": {"options": opts}}}) as cc_m:
-            m_ir = cc_m.compile(root, exit="mojo", through="mojo@realized", text=True).decode()
-            assert 'placement = "tls"' in m_ir and 'placement = "heap"' not in m_ir
-            assert '"mojo_row.host_alloc"(%c262144)' in m_ir and '"mojo_row.host_alloc"(%c24768)' in m_ir
-            assert "ws_slot = 0 : i64" in m_ir and "ws_slot = 1 : i64" in m_ir
-            assert "tile = array<i64: 12, 64," in m_ir
+        if base.doctor().get("mojo", {}).get("onednn", {}).get("available"):
+            with base.derive({"exits": {"mojo": {"options": opts}}}) as cc_m:
+                m_ir = cc_m.compile(root, exit="mojo", through="mojo@realized", text=True).decode()
+                assert 'placement = "tls"' in m_ir and 'placement = "heap"' not in m_ir
+                assert '"mojo_row.host_alloc"(%c262144)' in m_ir and '"mojo_row.host_alloc"(%c24768)' in m_ir
+                assert "ws_slot = 0 : i64" in m_ir and "ws_slot = 1 : i64" in m_ir
+                assert "tile = array<i64: 12, 64," in m_ir
 
         with base.derive({"exits": {"weft": {"options": opts}}}) as cc_w:
             w_ir = cc_w.compile(root, exit="weft", through="weft@realized", text=True).decode()
@@ -1020,3 +1021,189 @@ def test_static_histogram_key_conversion(backend):
         expected = torch.zeros_like(actual)
         expected[:2] = 1
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("expected_cal", "scope", "bits", "model", "mvendorid", "marchid", "cpuinfo_isa", "matrix_ext", "expect_zvfbfmin", "expect_mid_grain"),
+    [
+        (
+            "sg2044",
+            (0, 1, 2, 3),
+            128,
+            "",
+            "0x5b7",
+            "0x80000000090c0d00",
+            "rv64imafdcv_zfh_zvfh",
+            "none",
+            False,
+            4,
+        ),
+        (
+            "rvv-v100",
+            (0, 1, 2, 3),
+            256,
+            "",
+            "0x710",
+            "0x8000000058000002",
+            "rv64imafdcvh_zfbfmin_zfh_zba_zbb_zvfbfmin_zvfbfwma_zvfh",
+            "none",
+            True,
+            2,
+        ),
+        (
+            "k1",
+            (0, 1, 2, 3),
+            256,
+            "Spacemit(R) X60",
+            "0x710",
+            "0x8000000058000001",
+            "rv64imafdcv_zfh_zba_zvfh_ime",
+            "spacemit-ime1",
+            False,
+            4,
+        ),
+        (
+            "k3-x100",
+            (0, 1, 2, 3),
+            256,
+            "Spacemit(R) X100",
+            "0x710",
+            "0x8000000058000002",
+            "rv64imafdcvh_zfh_zba_zvfh",
+            "none",
+            False,
+            4,
+        ),
+        (
+            "k3-a100",
+            (8, 9, 10, 11),
+            1024,
+            "Spacemit(R) A100",
+            "0x710",
+            "0x8000000041000002",
+            "rv64imafdcvh_zfh_zba_zvfh",
+            "spacemit-ime2",
+            False,
+            2,
+        ),
+    ],
+)
+def test_riscv_weft_target_profiles(
+    monkeypatch,
+    expected_cal,
+    scope,
+    bits,
+    model,
+    mvendorid,
+    marchid,
+    cpuinfo_isa,
+    matrix_ext,
+    expect_zvfbfmin,
+    expect_mid_grain,
+):
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    import examples
+    from runtime.cpu.binding import profile
+    from runtime.weft.binding import target as weft_target
+    library, Compiler = _require_compiler()
+
+    @dataclass(frozen=True)
+    class FakeCPUTarget:
+        backend: str = "weft"
+        arch: str = "riscv64"
+        march: str = "rv64imafdcv_zfh_zvfh_zba"
+        abi: str = "lp64d"
+        vlen_bits: int = 256
+        matrix_extension: str = "none"
+
+    records = {}
+    for cpu in scope:
+        entry = {
+            "processor": str(cpu),
+            "mvendorid": mvendorid,
+            "marchid": marchid,
+            "isa": cpuinfo_isa,
+        }
+        if model:
+            entry["model name"] = model
+        records[cpu] = entry
+
+    fake_facts = {
+        "cpus": list(scope),
+        "target": {"arch": "riscv64", "march": "rv64imafdcv_zfh_zvfh_zba", "abi": "lp64d", "vlen_bits": bits},
+        # Simulate Linux 6.6 riscv_hwprobe omitting zvfbfmin even when /proc/cpuinfo reports it.
+        "execution_isa_extensions": ["v", "zfh", "zvfh", "zba"],
+        "isa_extensions": ["v", "zfh", "zvfh", "zba"],
+        "capabilities": {"vector_registers": 32, "legal_lmul_eighths": [1, 2, 4, 8, 16, 32, 64], "private_stack_bytes": 65536},
+        "weft_version": "0.2.0",
+    }
+
+    def fake_sdk():
+        return (
+            SimpleNamespace(__version__="0.2.0"),
+            SimpleNamespace(identity=lambda: {"version": "0.2.0"}),
+            lambda _name: FakeCPUTarget(vlen_bits=bits, matrix_extension=matrix_ext),
+            lambda: fake_facts,
+        )
+
+    cached_fns = (profile.cpu_records, profile.private_cache_bytes, profile.machine_profile, weft_target.discover)
+    for fn in cached_fns:
+        fn.cache_clear()
+    monkeypatch.setattr(profile, "cpu_records", lambda s: {c: records[c] for c in s if c in records})
+    monkeypatch.setattr(profile, "private_cache_bytes", lambda _s, level=2: {1: 32 << 10, 2: 512 << 10, 3: 8 << 20}[level])
+    monkeypatch.setattr(weft_target, "cpu_records", lambda s: {c: records[c] for c in s if c in records})
+    monkeypatch.setattr(weft_target, "_weft_sdk", fake_sdk)
+    try:
+        prof = profile.machine_profile(scope, len(scope), bits, arch="riscv64")
+        assert prof["calibration"] == expected_cal
+        assert prof["vlen_bits"] == bits
+
+        tgt = weft_target.Target()
+        opts = tgt.options((scope, len(scope)))
+        assert opts["calibration"] == expected_cal
+        assert opts["core"] == f"{mvendorid}/{marchid}"
+        assert opts["zvfbfmin"] is expect_zvfbfmin
+        if expect_zvfbfmin:
+            assert all(ext in tgt.info.march.split("_") for ext in ("zfbfmin", "zvfbfmin", "zvfbfwma"))
+        else:
+            assert "zvfbfmin" not in tgt.info.march.split("_")
+
+        root = I.canonical_ir(examples.softmax_f32)
+        compile_opts = dict(
+            opts,
+            arguments=[
+                {"shape": [16, 64], "strides": [64, 1]},
+                {"shape": [16, 64], "strides": [64, 1]},
+            ],
+        )
+        with Compiler(library) as base, base.derive(
+            {"exits": {"weft": {"options": compile_opts}}}
+        ) as cc:
+            raw_pkg, _ = cc.compile_runtime(root, exit="weft")
+        pkg = json.loads(raw_pkg)
+        grains = [r["grain"] for r in pkg["rows"]]
+        assert grains[1] == expect_mid_grain
+
+        @I.kernel
+        def _unused_second_input(
+            a: I.In[I.i32, ("N",)],
+            b: I.In[I.i32, ("N",)],
+            out: I.Out[I.i32, ("N",)],
+        ):
+            out[:] = I.cast(I.cast(a[:], I.u8), I.i32)
+
+        unused_opts = dict(
+            opts,
+            arguments=[{"shape": [11], "strides": [1]}] * 3,
+        )
+        with Compiler(library) as base, base.derive(
+            {"exits": {"weft": {"options": unused_opts}}}
+        ) as cc:
+            unused_pkg, _ = cc.compile_runtime(
+                I.canonical_ir(_unused_second_input), exit="weft"
+            )
+        assert 'arg_access=["read","none","write"]' in json.loads(unused_pkg)["task"]
+    finally:
+        for fn in cached_fns:
+            fn.cache_clear()

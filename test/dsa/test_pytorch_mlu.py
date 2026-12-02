@@ -1,12 +1,9 @@
 """Minimal MLU370 PyTorch Library eager + Meta integration test."""
 
-import torch
-import intentdsl as I
+import pytest
 
-try:
-    import pytest
-except ImportError:
-    pytest = None
+torch = pytest.importorskip("torch")
+import intentdsl as I
 
 try:
     import torch_mlu  # noqa: F401

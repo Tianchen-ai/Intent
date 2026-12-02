@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 import intentdsl as I
 from compilerinfra import Compiler
 from conftest import resolve_compiler_library
@@ -59,6 +59,7 @@ def test_nested_python_and_native_diagnostics():
     ):
         compiler.compile(ir, exit="weft", through="kir@canonical")
     assert str(__file__) in str(verifier.value)
+    pytest.importorskip("weft_core")
     with pytest.raises(ValueError, match="invalid element type") as error:
         I.jit(integer_sqrt, backend="weft").prepare(torch.ones(7, dtype=torch.int32))
     check_line(str(error.value), "bad_root", "I.sqrt(x)")
@@ -78,6 +79,7 @@ def sine_program(x):
 
 
 def test_exit_and_program_locations():
+    pytest.importorskip("weft_core")
     with pytest.raises(ValueError, match="weft@legal") as error:
         I.jit(sine_program, backend="weft").prepare(torch.ones(7, dtype=torch.float64))
     check_line(str(error.value), "unsupported_sine", "I.sin(x[:])")
@@ -98,6 +100,7 @@ def test_readonly_and_raw_source():
 
 
 def test_cross_file_inline_diagnostic(tmp_path):
+    pytest.importorskip("weft_core")
     path = tmp_path / "math_π.py"
     path.write_text(
         "import intentdsl as I\n@I.fn\ndef checked(x):\n    return I.sqrt(x)\n"

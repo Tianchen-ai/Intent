@@ -3,7 +3,6 @@
 import examples
 import intentdsl as I
 import pytest
-import torch
 from compilerinfra import Compiler
 from conftest import resolve_compiler_library
 from examples.attention.region_attention import flash_attention
@@ -124,6 +123,7 @@ def test_strict_terminal_compile_families(backend, case_id, kernel, shapes, cons
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_uitofp_casts_execute(backend):
+    torch = pytest.importorskip("torch")
     device = device_for(backend)
     x = torch.tensor([-3.5, -0.0, 0.0, 0.25, 4.0, -1.0, 9.5], dtype=torch.float32, device=device)
     y = torch.empty_like(x)
@@ -142,6 +142,7 @@ def test_uitofp_casts_execute(backend):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_representative_families_execute(backend):
+    torch = pytest.importorskip("torch")
     device = device_for(backend)
     gen = torch.Generator().manual_seed(2026)
 

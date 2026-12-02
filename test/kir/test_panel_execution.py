@@ -141,7 +141,7 @@ def owner_function(backend, package):
 
 
 def launch_gpu(backend, package, args):
-    import torch
+    torch = pytest.importorskip("torch")
 
     base = compiler()
     kernel = base.runtime(backend, "cache.source").load(package["source"], "kernel")
@@ -171,7 +171,7 @@ def execute(backend, p, args, owners):
     if backend == "bangc":
         if not (Path(os.environ.get("NEUWARE_HOME", "/usr/local/neuware")) / "bin/cncc").exists():
             pytest.skip("requires CNCC and MLU")
-        import torch
+        torch = pytest.importorskip("torch")
         from bangc_device import run
 
         arrays = [

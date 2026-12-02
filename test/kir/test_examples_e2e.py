@@ -5,7 +5,7 @@ import os
 import shutil
 
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 import intentdsl as I
 import examples
 from examples.attention.region_attention import attention_ssa, flash_attention

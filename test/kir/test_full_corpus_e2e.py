@@ -12,7 +12,7 @@ import tempfile
 
 
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 import torch.nn.functional as F
 import intentdsl as I
 from compilerinfra import Compiler
@@ -844,6 +844,10 @@ def execute(label, backend, compiler):
     device = "cuda" if backend in ("triton", "cutile") else "cpu"
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
+    if backend == "weft":
+        pytest.importorskip("weft_core")
+    elif backend == "mojo" and not shutil.which(os.environ.get("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
     args = tuple(
         x.to(device).clone() if isinstance(x, torch.Tensor) else x for x in spec.args
     )

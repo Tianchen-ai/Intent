@@ -63,8 +63,8 @@ def test_kir_design(tmp_path, compiler):
     module = load_source(author)
     seen = {name: verify(compiler, kernel) for name, kernel in vars(module).items()
             if isinstance(kernel, I.Definition)}
-    import torch
-    members = I.canonical_ir(module.histogram, torch.empty(13), bins=5, span=4)
+    import numpy as np
+    members = I.canonical_ir(module.histogram, np.empty(13, dtype=np.float32), bins=5, span=4)
     assert len(members) == 2
     for member in members:
         compiler.compile(member, exit="triton", through="kir@canonical")

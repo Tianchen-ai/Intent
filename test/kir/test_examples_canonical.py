@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 import intentdsl as I
 import examples
 from compilerinfra import Compiler
@@ -189,6 +189,7 @@ def test_every_example(cc, example, n):
 
 @pytest.mark.parametrize("n", [2, 3])
 def test_attention_registered_gradient(cc, n):
+    torch = pytest.importorskip("torch")
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     forward = examples.training_attention("weft")
@@ -208,6 +209,7 @@ def test_attention_registered_gradient(cc, n):
 
 
 def test_default_bench_output_shapes(cc):
+    torch = pytest.importorskip("torch")
     def allocations(program, *args):
         from intentdsl.unified.program import Workspace
 

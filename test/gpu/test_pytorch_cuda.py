@@ -2,7 +2,7 @@
 
 from pathlib import Path
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 import intentdsl as I
 
 

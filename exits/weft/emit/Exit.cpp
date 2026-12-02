@@ -7,7 +7,11 @@
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include <algorithm>
 #include <fstream>
+#include <set>
 #include <string>
+#if defined(__riscv) && defined(__linux__)
+#include <sched.h>
+#endif
 
 using namespace compilerinfra;
 using namespace mlir;
@@ -29,33 +33,70 @@ std::string probeHostWeftCalibration() {
 #if defined(__x86_64__) || defined(_M_X64)
   return "x86";
 #elif defined(__riscv)
+#if defined(__linux__)
+  cpu_set_t mask;
+  CPU_ZERO(&mask);
+  const bool hasMask = sched_getaffinity(0, sizeof(mask), &mask) == 0;
+#endif
   std::ifstream in("/proc/cpuinfo");
-  std::string line, model, mv, ma;
+  std::string line, curModel, curMv, curMa;
+  int curProc = -1;
+  std::set<std::string> keys;
+  auto flush = [&]() {
+    if (curProc < 0)
+      return;
+#if defined(__linux__)
+    if (hasMask && (curProc >= CPU_SETSIZE || !CPU_ISSET(curProc, &mask))) {
+      curProc = -1;
+      curModel.clear();
+      curMv.clear();
+      curMa.clear();
+      return;
+    }
+#endif
+    std::string key = !curModel.empty() ? curModel : (curMv + "/" + curMa);
+    if (!key.empty() && key != "/")
+      keys.insert(std::move(key));
+    curProc = -1;
+    curModel.clear();
+    curMv.clear();
+    curMa.clear();
+  };
   while (std::getline(in, line)) {
+    if (llvm::StringRef(line).trim().empty()) {
+      flush();
+      continue;
+    }
     auto pos = line.find(':');
     if (pos == std::string::npos)
       continue;
     auto k = llvm::StringRef(line.data(), pos).trim();
     auto v = llvm::StringRef(line.data() + pos + 1).trim();
-    if (k == "model name" && model.empty())
-      model = v.str();
-    else if (k == "mvendorid")
-      mv = v.str();
-    else if (k == "marchid") {
-      ma = v.str();
-      break;
+    if (k == "processor") {
+      int p = -1;
+      if (!v.getAsInteger(10, p))
+        curProc = p;
+    } else if (k == "model name") {
+      curModel = v.str();
+    } else if (k == "mvendorid") {
+      curMv = v.str();
+    } else if (k == "marchid") {
+      curMa = v.str();
     }
   }
-  if (model == "Spacemit(R) X60")
+  flush();
+  if (keys.size() != 1)
+    return "";
+  const std::string &model = *keys.begin();
+  if (model == "Spacemit(R) X60" || model == "0x710/0x8000000058000001")
     return "k1";
   if (model == "Spacemit(R) X100")
     return "k3-x100";
   if (model == "Spacemit(R) A100")
     return "k3-a100";
-  std::string id = mv + "/" + ma;
-  if (id == "0x5b7/0x80000000090c0d00")
+  if (model == "0x5b7/0x80000000090c0d00")
     return "sg2044";
-  if (id == "0x710/0x8000000058000002")
+  if (model == "0x710/0x8000000058000002")
     return "rvv-v100";
   return "";
 #else

@@ -15,7 +15,8 @@ def round_even_bits(x: I.In[I.f32, ("N",)], out: I.Out[I.i32, ("N",)]):
 
 
 def test_weft_binary32_round_even_bits():
-    import torch
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
     from test_structured_ops_e2e import native
 
     x = torch.tensor([-float("inf"), -2.5, -1.5, -0.5, -0.0, 0.0, 0.5,

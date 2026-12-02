@@ -83,13 +83,20 @@ def machine_profile(scope, workers, bits, arch=None, isa=frozenset()):
         reference = "x86-1c" if workers == 1 else "x86"
     elif arch == "riscv64":
         family = "rvv"
-        # Shipped RVV measurements span VLEN 128, 256 and 1024. The V100
-        # and X100 have equal VLEN but different implementations.
+        # Shipped RVV measurements span VLEN 128, 256 and 1024. K1 (X60),
+        # K3 X100 and RVV V100 share VLEN 256 with distinct microarchitectures.
+        models = {r.get("model name") for r in records.values() if r.get("model name")}
         ids = {(r.get("mvendorid"), r.get("marchid")) for r in records.values()}
         if bits <= 128:
             reference = "sg2044"
-        elif bits >= 1024:
+        elif bits >= 1024 or models == {"Spacemit(R) A100"}:
             reference = "k3-a100"
+        elif models in ({"Spacemit(R) X60"}, {"SpacemiT X60"}) or ids == {
+            ("0x710", "0x8000000058000001")
+        }:
+            reference = "k1"
+        elif models == {"Spacemit(R) X100"}:
+            reference = "k3-x100"
         elif ids == {("0x710", "0x8000000058000002")}:
             reference = "rvv-v100"
         else:
