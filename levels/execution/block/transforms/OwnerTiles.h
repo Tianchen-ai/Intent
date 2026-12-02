@@ -46,6 +46,8 @@ struct OwnerTiles : Tiles {
     bool causalInclusive = false;
   };
   bool canVectorizeIndependentLoop(scf::ForOp loop);
+  Value integerPanelSum(scf::ForOp loop, const Values &parent, Value mask);
+  SmallVector<Value> extremumPanel(scf::ForOp loop, const Values &parent, Value mask);
   void vectorizedLoop(scf::ForOp loop, const Values &env, Value mask);
   void triangularLoop(scf::ForOp loop, const TriangularRecurrenceInfo &tri,
                       const Values &env, Value mask);
