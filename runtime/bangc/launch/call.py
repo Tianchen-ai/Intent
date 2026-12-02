@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from statistics import median
 from threading import RLock
 import torch
@@ -80,6 +81,8 @@ class Call(PreparedLaunch):
 
     def compile(self, *, only_row_id=None):
         a = self.artifact
+        if only_row_id is None and os.environ.get("INTENT_AUTOTUNE") == "0":
+            only_row_id = a.data["rows"][0]["id"]
         if self._compiled_all or (only_row_id is not None and only_row_id in a.variants):
             if len(a.data["rows"]) == 1 and self.selected is None:
                 self.timings = {a.data["rows"][0]["id"]: []}
@@ -213,8 +216,10 @@ class Call(PreparedLaunch):
             return
         a = self.artifact
         rows = a.data["rows"]
-        if len(rows) == 1:
+        if len(rows) == 1 or os.environ.get("INTENT_AUTOTUNE") == "0":
             self.compile(only_row_id=rows[0]["id"])
+            if self.selected is None:
+                self._bind_fast(rows[0])
             if not self._has_work:
                 return
             self._enqueue_fast()

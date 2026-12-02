@@ -2,6 +2,9 @@
 
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
+import json
+import os
 
 from .completion import Completion
 from .signature import valid_denormal_mode
@@ -133,7 +136,8 @@ def _cached_jit(definition, *, backend=None, **kwargs):
     if not kwargs:
         key = (definition, resolved)
         cached = _DEFAULT_JITS.get(key)
-        if cached is not None:
+        base, _ = _compiler_installation(library_path())
+        if cached is not None and cached.compiler.library is base.library:
             return cached
         created = jit(definition, backend=resolved)
         _DEFAULT_JITS[key] = created
@@ -278,6 +282,35 @@ def skills(*, library=None):
     return read_skills(library=library)
 
 
+def _library_identity(path):
+    stat = path.stat()
+    return (str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def _compiler_installation(path, configuration=None):
+    # Product-owned target modules cache discovery of the selected native SDK.
+    # A caller may switch SDKs between JITs in the same process.
+    sdk_paths = tuple(os.environ.get(name) for name in (
+        "PATH", "LD_LIBRARY_PATH", "INTENT_MOJO", "ONEDNN_ROOT", "DNNL_ROOT",
+        "CMAKE_PREFIX_PATH", "INTENT_ONEDNN_LIB", "WEFT_CORE_LIBRARY",
+        "WEFT_ONEDNN_ROOT", "NEUWARE_HOME", "INTENT_BANGC_CNCC",
+        "CUDA_HOME", "CUDACXX", "TRITON_PTXAS_PATH", "TRITON_PTXAS_BLACKWELL_PATH",
+    ))
+    return _load_compiler(_library_identity(path), json.dumps(configuration, sort_keys=True), sdk_paths)
+
+
+@lru_cache(maxsize=8)
+def _load_compiler(identity, configuration_json, sdk_paths):
+    """Load product assets and toolchain modules once per installed build."""
+    from compilerinfra import Compiler
+
+    base = Compiler(identity[0], json.loads(configuration_json))
+    desc = base.describe()
+    base.installation_identity = identity
+    base.configuration = desc["configuration"]
+    return base, frozenset(desc["exits"])
+
+
 def jit(
     definition,
     *,
@@ -290,8 +323,12 @@ def jit(
     denormal_fp_math=None,
     numerics=None,
 ):
-    from compilerinfra import Compiler
+    """Bind a kernel or program to an installed compiler and backend.
 
+    Hardware timing selects among multiple emitted rows by default. Set
+    INTENT_AUTOTUNE=0 to execute the first legal row without timing trials.
+    INTENT_ALWAYS_COMPILE=1 bypasses persistent artifact reuse.
+    """
     from .compiler import Kernel
 
     if fpmath_mode is not None and fpmath_mode not in _FPMATH_MODES:
@@ -315,10 +352,12 @@ def jit(
         math_options["numerics"] = numerics
     if denormal_fp_math is not None:
         math_options["denormal_fp_math"] = denormal_fp_math
-    path = library_path(library)
-    compiler = Compiler(path, configuration)
-    if backend not in compiler.describe()["exits"]:
+    base, exits = _compiler_installation(library_path(library), configuration)
+    if backend not in exits:
         raise ValueError(f"unknown exit: {backend}")
+    compiler = base.derive({})
+    compiler.configuration = base.configuration
+    compiler.installation_identity = base.installation_identity
     from .composition import Program, ProgramKernel
     if isinstance(definition, Program):
         return ProgramKernel(compiler, definition, backend, math_options=math_options)

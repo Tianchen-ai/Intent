@@ -1,12 +1,14 @@
 """Compilation artifacts and bound launches have independent lifetimes."""
 
+from functools import lru_cache
 from enum import Enum
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 from threading import RLock
-from . import BUILD_ID, canonical_ir
+from weakref import WeakValueDictionary
+from . import BUILD_ID, Definition, canonical_ir
 from .source import Source, diagnose, native_error
 from .signature import signature
 try:
@@ -17,6 +19,11 @@ except ImportError:
     _torch_mod = None
     _TORCH_TENSOR = ()
 from .completion import Completion
+
+
+@lru_cache(maxsize=256)
+def _specialized_root(definition, dimensions, constants):
+    return canonical_ir(definition, dimensions=dict(dimensions), **dict(constants))
 
 
 @dataclass(frozen=True)
@@ -73,6 +80,12 @@ def _disjoint_storages(tensors, is_torch):
             if np.shares_memory(tensors[i], tensors[j], max_work=100):
                 return False
     return True
+
+
+# Separate JIT objects can bind the same immutable emitted package. Keep its
+# target module alive only while a JIT or prepared call still owns it.
+_materialized = WeakValueDictionary()
+_materialize_lock = RLock()
 
 
 class Kernel:
@@ -215,55 +228,19 @@ class Kernel:
                             "Cannot compile an IntentDSL kernel during CUDA Graph capture; "
                             "call prepare() or warmup() before capture"
                         )
-                self.root = canonical_ir(self.definition, dimensions=dimensions, **constants)
-                tc_fn = getattr(self.target, "toolchain_provenance", None)
-                toolchain = tc_fn() if callable(tc_fn) else {}
-                target_opts = self.target.options(key)
-                emitted = None
-                receipt = None
-                mgr = None
+                self.root = self.specialized_root(dimensions, constants)
                 if artifact_file is None:
-                    dkey = self.disk_cache.cache_key(
-                        {
-                            "schema": 1,
-                            "exit": self.backend,
-                            "build_id": self.build_id,
-                            "configuration": self.compiler.describe()["configuration"],
-                            "ir": self.root,
-                            "numerical_permissions": self.math_options,
-                            "toolchain": toolchain,
-                            "target_arch": target_opts,
-                            "layout_guard": {"abi": self.args, "arguments": facts},
-                        }
-                    )
-                    mgr = self.disk_cache.FileCacheManager(dkey, namespace="artifacts")
-                    emitted_path = mgr.get_file("emitted.json")
-                    if emitted_path is not None:
-                        emitted = Path(emitted_path).read_bytes()
-                        receipt = mgr.get_json("receipt.json")
-                        self.disk_cache_hits += 1
+                    emitted, receipt = self.emit_artifact(key, facts)
+                else:
+                    from compilerinfra.measured import unpack
 
-                if emitted is None:
-                    with self._target_compiler(key, facts) as target:
-                        if artifact_file is None:
-                            emitted, receipt = self.compile_root(target)
-                            self.mlir_compiles += 1
-                        else:
-                            from compilerinfra.measured import unpack
-
-                            receipt, emitted = unpack(Path(artifact_file).read_bytes())
-                            if receipt["exit"] != self.backend:
-                                raise ValueError("measured program exit differs from selected backend")
-                    if isinstance(receipt, dict):
-                        receipt = dict(receipt)
-                        receipt["build_id"] = self.build_id
-                        if toolchain:
-                            receipt["downstream_toolchains"] = toolchain
-                    if mgr is not None:
-                        mgr.put(emitted, "emitted.json")
-                        if isinstance(receipt, dict):
-                            mgr.put_json(receipt, "receipt.json")
-
+                    self.target.options(key)
+                    receipt, emitted = unpack(Path(artifact_file).read_bytes())
+                    if receipt["exit"] != self.backend:
+                        raise ValueError("measured program exit differs from selected backend")
+                    receipt["build_id"] = self.build_id
+                    if hasattr(self.target, "toolchain_provenance"):
+                        receipt["downstream_toolchains"] = self.target.toolchain_provenance()
                 data = json.loads(emitted)
                 emitted_abi = data["domain"].get("public_abi", data["abi"])
                 if artifact_file is not None:
@@ -271,9 +248,16 @@ class Kernel:
                                    for arg in emitted_abi]
                 if emitted_abi != abi:
                     raise ValueError("compiled ABI differs from author signature")
-                artifact = self.target.materialize(data)
-                artifact.emitted = emitted
-                artifact.receipt = receipt
+                share = artifact_file is None and not self.disk_cache.always_compile()
+                module_key = (self.compiler.library, self.backend, key, receipt["compilation_id"]) if share else None
+                with _materialize_lock:
+                    artifact = _materialized.get(module_key) if share else None
+                    if artifact is None:
+                        artifact = self.target.materialize(data)
+                        artifact.emitted = emitted
+                        artifact.receipt = receipt
+                        if share:
+                            _materialized[module_key] = artifact
                 group.append(artifact)
         shape = self.domain.evaluate(artifact.data["domain"], facts)
         views = self.domain.bind_views(artifact.data["domain"], facts, runtime_values)
@@ -284,9 +268,24 @@ class Kernel:
         call.submit = self.target.submit
         return call
 
-    def compile_root(self, target):
+    def specialized_root(self, dimensions, constants):
+        if not isinstance(self.definition, Definition):
+            return canonical_ir(self.definition, dimensions=dimensions, **constants)
+        return _specialized_root(self.definition, tuple(dimensions.items()), tuple(constants.items()))
+
+    def emit_artifact(self, key, facts):
+        from .cache import compile_cached
+
+        options = dict(self.target.options(key), **self.math_options, arguments=facts)
+        provenance = getattr(self.target, "toolchain_provenance", None)
+        toolchain = provenance() if provenance else {}
         try:
-            return target.compile_runtime(self.root, exit=self.backend)
+            emitted, receipt, hit = compile_cached(
+                self.compiler, self.root, self.backend, {"options": options}, toolchain
+            )
+            self.disk_cache_hits += int(hit)
+            self.mlir_compiles += int(not hit)
+            return emitted, receipt
         except ValueError as exc:
             diagnostic = native_error(exc, self.definition, self.declaration)
             raise diagnostic from exc
@@ -336,7 +335,7 @@ class Kernel:
             out_list = None
 
         if can_fast and is_torch is not None and _disjoint_storages(tensors, is_torch):
-            fast_key = (self._cpu_env_token(), tuple(in_tokens), out_tokens)
+            fast_key = (self._cpu_env_token(), os.environ.get("INTENT_AUTOTUNE"), tuple(in_tokens), out_tokens)
             entry = None if self.disk_cache.always_compile() else self._fast_table.get(fast_key)
             if entry is not None:
                 if out_list is None:

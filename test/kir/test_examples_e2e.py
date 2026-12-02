@@ -11,6 +11,63 @@ import examples
 from examples.attention.region_attention import attention_ssa, flash_attention
 
 
+@pytest.mark.parametrize("backend", ["mojo", "weft"])
+def test_native_host_library_cache(backend):
+    if backend == "mojo" and not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    if backend == "weft":
+        pytest.importorskip("weft_core")
+    x = torch.tensor([[-2.0, 1.5, -3.25]])
+    k = I.jit(examples.relu_f32, backend=backend)
+    call = k.prepare(x)
+    call.execute()
+    torch.testing.assert_close(call.result(), x.relu())
+
+    # A new low-level Artifact has neither the JIT's prepared call nor its CDLL.
+    other = k.target.materialize(call.artifact.data)
+    other.function()
+    assert other.compilations[0]["cache_hit"]
+
+
+def test_static_row_executes_without_timing(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    pytest.importorskip("triton")
+    monkeypatch.setenv("INTENT_AUTOTUNE", "0")
+    x = torch.randn(64, 1024, device="cuda")
+    weights = torch.ones(1024, device=x.device)
+    bias = torch.zeros_like(weights)
+    out = torch.empty_like(x)
+    op = I.jit(examples.layer_norm, backend="triton")
+    call = op.prepare(x, weights, bias, 1 / 1024, 1e-5, outputs=out)
+    call.execute()
+    torch.testing.assert_close(out, torch.nn.functional.layer_norm(x, (1024,), eps=1e-5))
+    report = call.tuning_report()
+    assert report["winner_row_id"] == call.artifact.data["rows"][0]["id"]
+    assert not any(row["samples"] for row in report["trials_us"])
+
+
+def test_compiler_rebuild_invalidates_artifact(tmp_path, monkeypatch):
+    library = I.library_path()
+    copied = tmp_path / "libintentdsl.so"
+    shutil.copyfile(library, copied)
+    (tmp_path / "intentdsl.assets").symlink_to(library.parent / "intentdsl.assets")
+    monkeypatch.setenv("INTENT_CACHE_DIR", str(tmp_path / "cache"))
+    x = torch.ones(2, 3)
+
+    def prepare():
+        jit = I.jit(examples.relu_f32, backend="weft", library=copied)
+        jit.prepare(x)
+        return jit.mlir_compiles, jit.disk_cache_hits
+
+    pytest.importorskip("weft_core")
+    assert prepare() == (1, 0)
+    assert prepare() == (0, 1)
+    stat = copied.stat()
+    os.utime(copied, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    assert prepare() == (1, 0)
+
+
 @pytest.fixture(params=["weft", "mojo", "triton", "cutile"])
 def target(request):
     backend = request.param

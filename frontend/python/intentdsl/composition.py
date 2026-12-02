@@ -404,7 +404,7 @@ class ProgramKernel:
                     if any(k.backend in ("weft", "mojo") for k in self.kernels.values())
                     else None
                 )
-                fkey = (cpu_tok, tuple(tokens))
+                fkey = (cpu_tok, os.environ.get("INTENT_AUTOTUNE"), tuple(tokens))
                 fast = None if self.disk_cache.always_compile() else self._fast_table.get(fkey)
                 if fast is not None:
                     return fast(args)

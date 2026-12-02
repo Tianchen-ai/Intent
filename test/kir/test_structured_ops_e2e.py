@@ -21,6 +21,12 @@ SHAPES = {
 }
 
 
+def _base_compiler():
+    from intentdsl import _compiler_installation
+
+    return _compiler_installation(I.library_path(resolve_compiler_library()))[0]
+
+
 def compile_package(kernel, shapes, backend, *, dimensions=None, through=None, **constants):
     root = I.canonical_ir(kernel, dimensions=dimensions, **constants)
     opts = target_options(backend)
@@ -34,10 +40,7 @@ def compile_package(kernel, shapes, backend, *, dimensions=None, through=None, *
         )
         for j, s in enumerate(shapes)
     ]
-    with (
-        Compiler(resolve_compiler_library()) as base,
-        base.derive({"exits": {backend: {"reuse": "vendor", "options": opts}}}) as cc,
-    ):
+    with _base_compiler().derive({"exits": {backend: {"reuse": "vendor", "options": opts}}}) as cc:
         if through:
             return cc.compile(root, exit=backend, through=through, text=True).decode()
         return json.loads(cc.compile(root, exit=backend))
@@ -138,35 +141,36 @@ def test_structured_owners(backend, kernel, shapes, constants):
 
 def native(kernel, backend, values, **constants):
     import torch
+    from test_examples_canonical import formals
 
     root = I.canonical_ir(kernel, **constants)
-    with Compiler(resolve_compiler_library()) as base:
-        target = base.runtime(backend, "binding.target").Target()
-        device = values[0].device
-        key = target.profile(device, values)
-        opts = target.options(key)
-        facts = [
-            (
-                dict(shape=list(v.shape), strides=list(v.stride()), alias_group=i)
-                if isinstance(v, torch.Tensor)
-                else None
-            )
-            for i, v in enumerate(values)
-        ]
-        opts["arguments"] = facts
-        with base.derive({"exits": {backend: {"reuse": "vendor", "options": opts}}}) as cc:
-            data = json.loads(cc.compile(root, exit=backend))
-        dom = base.runtime("kir", "binding.domain")
-        a = target.materialize(data)
-        outputs = [v for v, abi in zip(values, data["abi"]) if abi["direction"] in ("Out", "InOut")]
-        c = a.bind(values, outputs, device, dom.evaluate(data["domain"], facts), key)
-        c.compile()
-        c.execute()
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        elif device.type == "mlu":
-            torch.mlu.synchronize(device)
-        return data
+    # Keep the dynamic-signature lowering exercised here, including aliases and
+    # explicit outputs; the public JIT also uses this emitted-package cache.
+    from intentdsl.cache import compile_cached
+
+    base = _base_compiler()
+    target = base.runtime(backend, "binding.target").Target()
+    device = values[0].device
+    key = target.profile(device, values)
+    opts = target.options(key)
+    dom = base.runtime("kir", "binding.domain")
+    abi = [arg for arg in formals(kernel) if not arg.get("constexpr")]
+    facts = dom.arguments(abi, values)
+    opts["arguments"] = facts
+    emitted, receipt, _ = compile_cached(
+        base, root, backend, {"reuse": "vendor", "options": opts}, target.toolchain_provenance()
+    )
+    data = json.loads(emitted)
+    artifact = target.materialize(data)
+    artifact.emitted, artifact.receipt = emitted, receipt
+    outputs = [v for v, arg in zip(values, abi, strict=True) if arg["direction"] in ("Out", "InOut")]
+    call = artifact.bind(values, outputs, device, dom.evaluate(data["domain"], facts), key)
+    call.execute()
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mlu":
+        torch.mlu.synchronize(device)
+    return data
 
 
 @pytest.mark.parametrize("backend", EXITS)

@@ -1,3 +1,6 @@
+[tool.pytest.ini_options]
+markers = ["autotune: exercise measured hardware candidate selection"]
+
 [build-system]
 requires = ["scikit-build-core>=0.10"]
 build-backend = "scikit_build_core.build"

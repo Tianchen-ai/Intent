@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
+from functools import lru_cache
 import tempfile
 
 
@@ -738,6 +738,7 @@ def quant_case(name, dtype):
         return case((a, sa, b, sb, 32), torch.einsum("mgk,gkn->mn", da, db))
 
 
+@lru_cache(maxsize=None)
 def make_case(label):
     obj = OBJECTS[label]
     kernel = (
@@ -764,6 +765,13 @@ def make_case(label):
     raise AssertionError(f"missing corpus oracle for {label}")
 
 
+@pytest.fixture(scope="module")
+def corpus_compiler():
+    with Compiler(resolve_compiler_library()) as compiler:
+        compiler.configuration = compiler.describe()["configuration"]
+        yield compiler
+
+
 def test_inventory():
     assert sum(isinstance(x, I.Definition) for x in OBJECTS.values()) == 95
     assert sum(isinstance(x, Program) for x in OBJECTS.values()) == 22
@@ -771,7 +779,7 @@ def test_inventory():
         assert make_case(label).expected
 
 
-def compile_bangc(kernel, values):
+def compile_bangc(compiler, kernel, values):
     signature = formals(kernel)
     dims, constants, facts = {}, {}, []
     for arg, value in zip(signature, values, strict=True):
@@ -786,28 +794,19 @@ def compile_bangc(kernel, values):
             facts.append(None)
     options = dict(target_options("bangc"), arguments=facts)
     root = I.canonical_ir(kernel, dimensions=dims, **constants)
-    # Keep native compiler crashes attributable to an individual corpus case.
-    worker = """
-import json, sys
-from compilerinfra import Compiler
-lib, options, source = json.load(sys.stdin)
-with Compiler(lib) as cc, cc.derive({"exits": {"bangc": {"options": options}}}) as target:
-    package, _ = target.compile_runtime(source.encode(), exit="bangc")
-    sys.stdout.buffer.write(package)
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", worker],
-        input=json.dumps([str(resolve_compiler_library()), options, root.decode()]),
-        capture_output=True, text=True,
-    )
-    assert result.returncode == 0, f"BANG C compiler exited {result.returncode}: {result.stderr}"
-    artifact = json.loads(result.stdout)
+    from intentdsl.cache import compile_cached
+
+    package, _, _ = compile_cached(compiler, root, "bangc", {"options": options}, {})
+    artifact = json.loads(package)
     assert artifact["rows"] and "__mlu_global__" in artifact["source"]
     sdk = Path(os.environ.get("NEUWARE_HOME", "/usr/local/neuware"))
     cncc = (
         os.environ.get("INTENT_BANGC_CNCC") or shutil.which("cncc") or sdk / "bin/cncc"
     )
-    if shutil.which(str(cncc)):
+    binary = shutil.which(str(cncc))
+    if binary:
+        disk = compiler.runtime("kir", "cache.disk")
+        stat = Path(binary).stat()
         # Object generation needs the SDK but does not need an MLU or torch_mlu.
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp, "kernel.mlu")
@@ -822,25 +821,20 @@ with Compiler(lib) as cc, cc.derive({"exits": {"bangc": {"options": options}}}) 
                         ("BYTES", "bytes"),
                     )
                 ]
-                subprocess.run(
-                    [
-                        cncc,
-                        f"--neuware-path={sdk}",
-                        "--bang-mlu-arch=mtp_372",
-                        "-std=c++14",
-                        "-O2",
-                        "-ffp-contract=" + artifact.get("fp_contract", "off"),
-                        *flags,
-                        "-c",
-                        src,
-                        "-o",
-                        Path(tmp, "kernel.o"),
-                    ],
-                    check=True,
-                )
+                command = [
+                    binary, f"--neuware-path={sdk}", "--bang-mlu-arch=mtp_372",
+                    "-std=c++14", "-O2", "-ffp-contract=" + artifact.get("fp_contract", "off"),
+                    *flags, "-c",
+                ]
+                key = disk.cache_key([artifact["source"], command, stat.st_mtime_ns, stat.st_size])
+                cache = disk.FileCacheManager(key, namespace="bangc-objects")
+                if cache.get_file("kernel.o") is None:
+                    obj = Path(tmp, "kernel.o")
+                    subprocess.run([*command, src, "-o", obj], check=True)
+                    cache.put(obj.read_bytes(), "kernel.o")
 
 
-def execute(label, backend):
+def execute(label, backend, compiler):
     obj = OBJECTS[label]
     spec = make_case(label)
     device = "cuda" if backend in ("triton", "cutile") else "cpu"
@@ -856,7 +850,7 @@ def execute(label, backend):
                 lambda shape, dtype: torch.empty(shape, dtype=torch_dtype(dtype)),
             ):
                 if kind == "call":
-                    compile_bangc(kernel, actual)
+                    compile_bangc(compiler, kernel, actual)
             return
         actual = I.jit(obj, backend=backend)(*args)
         actual = actual if isinstance(actual, tuple) else (actual,)
@@ -882,7 +876,7 @@ def execute(label, backend):
                 actual.append(value)
         assert list(inputs) == [] and list(refs) == []
         if backend == "bangc":
-            compile_bangc(obj, values)
+            compile_bangc(compiler, obj, values)
             return
         launch = I.jit(obj, backend=backend).prepare(*args, outputs=tuple(supplied))
         launch.execute()
@@ -902,15 +896,6 @@ def execute(label, backend):
         torch.testing.assert_close(got, expected, rtol=tol[0], atol=tol[1])
 
 
-# Only these observed combinations of author operation, native stage and
-# diagnostic are pending. A different compiler error or a numerical mismatch fails.
-UITOFP = set()
-
-
-class PendingLowering(Exception):
-    pass
-
-
 @pytest.mark.parametrize("label", ["attention", "attention_training._training_head"])
 @pytest.mark.parametrize("kv_heads", [1, 2], ids=["grouped", "equal-heads"])
 @pytest.mark.parametrize("backend", EXITS)
@@ -924,39 +909,7 @@ def test_dynamic_attention_condition(label, kv_heads, backend):
     compile_package(OBJECTS[label], [*shapes, None], backend, through=stage)
 
 
-def expected_diagnostic(name, backend):
-    if name in UITOFP and backend in ("triton", "cutile", "mojo"):
-        stage = backend + ("@realized" if backend == "mojo" else "@callable")
-        return stage, "no terminal print rule for arith.uitofp"
-
-
-def corpus_cases():
-    for label, obj in OBJECTS.items():
-        for backend in EXITS:
-            error = expected_diagnostic(obj.name, backend)
-            marks = []
-            if error:
-                marks.append(
-                    pytest.mark.xfail(
-                        strict=True,
-                        raises=PendingLowering,
-                        reason=f"C++ lowering: {error[0]}: {error[1]}",
-                    )
-                )
-            yield pytest.param(
-                label, backend, error, id=f"{label}-{backend}", marks=marks
-            )
-
-
-@pytest.mark.parametrize(("label", "backend", "error"), list(corpus_cases()))
-def test_full_corpus(label, backend, error):
-    try:
-        execute(label, backend)
-    except ValueError as exc:
-        if (
-            error
-            and f"'{error[0]}'" in str(exc).splitlines()[0]
-            and error[1] in str(exc)
-        ):
-            raise PendingLowering(str(exc)) from exc
-        raise
+@pytest.mark.parametrize("backend", EXITS)
+@pytest.mark.parametrize("label", OBJECTS)
+def test_full_corpus(label, backend, corpus_compiler):
+    execute(label, backend, corpus_compiler)

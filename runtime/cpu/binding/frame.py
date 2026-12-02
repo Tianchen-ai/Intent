@@ -1,6 +1,7 @@
 """Stable typed host slots. Keep every referenced allocation alive with the frame."""
 
 import ctypes as ct
+import os
 from dataclasses import dataclass
 from runtime.kir.binding.views import inspect
 from runtime.kir.binding.completion import PreparedLaunch
@@ -104,7 +105,7 @@ class HostVariants(PreparedLaunch):
         from time import perf_counter_ns
 
         self.compile()
-        if self.selected is None and len(self.entries)==1:
+        if self.selected is None and (len(self.entries) == 1 or os.environ.get("INTENT_AUTOTUNE") == "0"):
             self.winner,self.selected=0,self.entries[0]
             self.timings={0: []}
         if self.selected is None:

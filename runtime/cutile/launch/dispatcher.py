@@ -3,10 +3,12 @@
 import hashlib
 from importlib.metadata import version as _pkg_version
 import inspect
+import os
 from threading import RLock
 from time import perf_counter
 import cuda.tile as ct
 from cuda.tile._cext import default_tile_context
+from cuda.tile._compile import EXPERIMENTAL_CUDA_TILE_DEBUG_BUILD, _find_compiler_bin
 from cuda.tile.compilation import (
     ArrayConstraint,
     CallingConvention,
@@ -67,10 +69,14 @@ class BoundKernel(ct.kernel):
             hit = key in self.native
             start = perf_counter()
             if not hit:
+                compiler_path = _find_compiler_bin().path
+                compiler_stat = os.stat(compiler_path)
                 ckey = cache_key(
                     {
                         "schema": 1,
                         "sdk": self.sdk_version,
+                        "compiler": (compiler_path, compiler_stat.st_size, compiler_stat.st_mtime_ns),
+                        "device_debug": EXPERIMENTAL_CUDA_TILE_DEBUG_BUILD,
                         "source_hash": self.source_hash,
                         "entry": self.entry_name,
                         "arch": list(self.arch),

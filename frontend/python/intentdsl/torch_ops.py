@@ -3,7 +3,7 @@
 import inspect
 import itertools
 import json
-from pathlib import Path
+import os
 import re
 
 _OP_COUNTER = itertools.count(1)
@@ -322,43 +322,9 @@ def _resolve_triton_trace_artifact(kernel, values, device):
                 break
 
         if artifact is None:
-            from . import canonical_ir
-            kernel.root = canonical_ir(kernel.definition, dimensions=dimensions, **constants)
+            kernel.root = kernel.specialized_root(dimensions, constants)
             key = (device, False)  # allow_tma=False for wrap_triton compatibility
-            target_opts = kernel.target.options(key)
-            tc_fn = getattr(kernel.target, "toolchain_provenance", None)
-            toolchain = tc_fn() if callable(tc_fn) else {}
-            dkey = kernel.disk_cache.cache_key(
-                {
-                    "schema": 1,
-                    "exit": "triton",
-                    "build_id": kernel.build_id,
-                    "configuration": getattr(kernel.compiler, "configuration", None) or {},
-                    "ir": kernel.root,
-                    "numerical_permissions": kernel.math_options,
-                    "toolchain": toolchain,
-                    "target_arch": target_opts,
-                    "layout_guard": {"abi": abi, "arguments": hint_facts},
-                }
-            )
-            mgr = kernel.disk_cache.FileCacheManager(dkey, namespace="artifacts")
-            emitted_path = mgr.get_file("emitted.json")
-            if emitted_path is not None:
-                emitted = Path(emitted_path).read_bytes()
-                receipt = mgr.get_json("receipt.json")
-                kernel.disk_cache_hits += 1
-            else:
-                with kernel._target_compiler(key, hint_facts) as target:
-                    emitted, receipt = kernel.compile_root(target)
-                    kernel.mlir_compiles += 1
-                if isinstance(receipt, dict):
-                    receipt = dict(receipt)
-                    receipt["build_id"] = kernel.build_id
-                    if toolchain:
-                        receipt["downstream_toolchains"] = toolchain
-                mgr.put(emitted, "emitted.json")
-                if isinstance(receipt, dict):
-                    mgr.put_json(receipt, "receipt.json")
+            emitted, receipt = kernel.emit_artifact(key, hint_facts)
             data = json.loads(emitted)
             artifact = kernel.target.materialize(data)
             artifact.emitted = emitted
@@ -366,7 +332,7 @@ def _resolve_triton_trace_artifact(kernel, values, device):
             group.append(artifact)
 
         rows = artifact.data["rows"]
-        if len(rows) == 1:
+        if len(rows) == 1 or os.environ.get("INTENT_AUTOTUNE") == "0":
             row = rows[0]
         else:
             h_m, h_n = kernel.domain.evaluate(artifact.data["domain"], hint_facts)

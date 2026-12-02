@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import hashlib
+import os
 import json
 from threading import RLock
 from time import perf_counter
@@ -142,12 +143,13 @@ class Prepared(PreparedLaunch):
         )
 
     def compile(self, *, only_row_id=None):
-        if self.ready and (only_row_id is None or self._compiled_mode is None or self._compiled_mode == only_row_id):
-            if only_row_id is not None or self._compiled_mode is None:
-                return
+        first = only_row_id is None and os.environ.get("INTENT_AUTOTUNE") == "0"
+        mode = "first" if first else only_row_id
+        if self.ready and (self._compiled_mode in (None, mode) or only_row_id in self.launchers):
+            return
         base_key = self._compile_key()
         full_key = (base_key, None)
-        req_key = (base_key, only_row_id)
+        req_key = (base_key, mode)
         with self.artifact.lock:
             cached = self.artifact.compiled.get(full_key) or self.artifact.compiled.get(req_key)
         if cached is not None:
@@ -233,6 +235,8 @@ class Prepared(PreparedLaunch):
                     }
                 )
                 valid_rows.append(r)
+                if first:
+                    break
             if not valid_rows:
                 if only_row_id is not None:
                     # Fallback to full candidate set if persisted row exceeded resources
@@ -243,7 +247,7 @@ class Prepared(PreparedLaunch):
                 dict(launchers),
                 list(builds),
                 pre_launcher,
-                only_row_id,
+                mode,
             )
             self.artifact.compiled[req_key] = entry
             self.rows, self.launchers, self.builds, self.pre_launcher, self._compiled_mode = entry
@@ -314,6 +318,10 @@ class Prepared(PreparedLaunch):
 
     def enqueue(self):
         with torch.cuda.device(self.device), _scoped_triton_allocator(self.device):
+            if self.row is None and os.environ.get("INTENT_AUTOTUNE") == "0":
+                self.compile()
+                # A native resource limit can filter the first emitted row.
+                self.row = next(r for r in self.rows if self.library_gemm or r["id"] in self.launchers)
             if self.row is not None:
                 self.compile(only_row_id=self.row["id"])
             else:

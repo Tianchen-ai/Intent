@@ -1,4 +1,5 @@
 import hashlib
+import os
 from importlib.metadata import version
 import json
 from threading import RLock
@@ -155,12 +156,14 @@ class Call(PreparedLaunch):
         return (self.device, self.shape, tuple(items))
 
     def compile(self, *, only_row_id=None):
-        if self.candidates and (self._compiled_mode is None or (only_row_id is not None and self._compiled_mode == only_row_id)):
+        first = only_row_id is None and os.environ.get("INTENT_AUTOTUNE") == "0"
+        mode = "first" if first else only_row_id
+        if self.candidates and (self._compiled_mode in (None, mode) or only_row_id in self.candidates):
             return
         a = self.artifact
         base_key = self._compile_key()
         full_key = (base_key, None)
-        req_key = (base_key, only_row_id)
+        req_key = (base_key, mode)
         with a.lock:
             cached = a.compiled.get(full_key) or a.compiled.get(req_key)
             if cached is not None:
@@ -249,6 +252,8 @@ class Call(PreparedLaunch):
                     continue
                 compilation.append(dict(row=rid, **record))
                 candidates[rid] = (r, dispatcher)
+                if first:
+                    break
             if not candidates:
                 if only_row_id is not None:
                     return self.compile(only_row_id=None)
@@ -257,7 +262,7 @@ class Call(PreparedLaunch):
             self.compilation = compilation
             self.failures = failures
             self.pre_dispatcher = pre_dispatcher
-            self._compiled_mode = only_row_id
+            self._compiled_mode = mode
             self.compiles_before_launch = sum(
                 d.compiles for _, d in self.candidates.values() if d is not None
             ) + (self.pre_dispatcher.compiles if self.pre_dispatcher is not None else 0)
@@ -266,7 +271,7 @@ class Call(PreparedLaunch):
                 list(compilation),
                 dict(failures),
                 pre_dispatcher,
-                only_row_id,
+                mode,
             )
 
     def _launch_once(self, stream, row, kernel, values, workspace=None):
@@ -339,9 +344,9 @@ class Call(PreparedLaunch):
                 )
                 row_ids = tuple(r["id"] for r in a.data["rows"])
                 key = (self.device, self.shape, layout, row_ids)
-                if len(row_ids) == 1:
-                    self.compile(only_row_id=row_ids[0])
-                    winner = row_ids[0]
+                if len(row_ids) == 1 or os.environ.get("INTENT_AUTOTUNE") == "0":
+                    self.compile()
+                    winner = next(i for i in row_ids if i in self.candidates)
                     self.selected = self.candidates[winner]
                 else:
                     with a.lock:
