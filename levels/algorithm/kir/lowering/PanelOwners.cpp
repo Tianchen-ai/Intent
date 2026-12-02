@@ -4165,6 +4165,31 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         ++d;
       shared = d;
     }
+    if (residentMembers && shared >= 3 && shared == dims(domain).size() &&
+        llvm::all_of(stores, [&](Operation *s) {
+          auto layout = s->getAttrOfType<StringAttr>("layout").getValue();
+          auto bound = boundExtent(s->getOperand(0), shared - 1, facts ? &*facts : nullptr);
+          if (!bound || *bound <= 1 || *bound > residentMembers ||
+              dims(s).size() != shared || layout.find_first_not_of("a") != StringRef::npos)
+            return false;
+          // A full row of a contraction consuming another contraction shares
+          // the inner product across its free output columns.
+          DenseSet<Value> beforeProduct, insideProduct;
+          std::function<bool(Value, bool)> chain = [&](Value v, bool product) {
+            if (!(product ? insideProduct : beforeProduct).insert(v).second) return false;
+            auto *def = v.getDefiningOp();
+            if (!def) return false;
+            auto name = def->getName().getStringRef();
+            if (name == "kir.tensor_contract" && product) return true;
+            if (name != "kir.tensor_contract" && name != "kir.map" && name != "kir.transpose" &&
+                name != "kir.slice") return false;
+            return llvm::any_of(def->getOperands(), [&](Value x) {
+              return chain(x, product || name == "kir.tensor_contract");
+            });
+          };
+          return chain(s->getOperand(1), false);
+        }))
+      --shared;
     if (!shared) {
       auto it = llvm::find_if(stores, [&](Operation *store) {
         return dims(store).size() == 1 && dims(store)[0].getAsInteger() == 1;
@@ -4173,7 +4198,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         return domain->emitError("no shared independent publication axis");
       domain = *it;
     }
-    Element e(program, fn, facts ? &*facts : nullptr, dialect);
+    Element e(program, fn, facts ? &*facts : nullptr, dialect, residentMembers);
     auto &b = e.b;
     auto l = e.loc;
     OperationState owner(l, dialect + ".owner_space");

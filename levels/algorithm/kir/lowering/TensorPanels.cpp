@@ -600,6 +600,67 @@ LogicalResult verifyPanelProgram(func::FuncOp fn, StringRef dialect) {
 
 FailureOr<bool> formPanelProgram(func::FuncOp fn, StringRef dialect,
                                  int64_t width) {
+  if (!fn->hasAttr("kir.strict_numerics") &&
+      fn->getAttrOfType<StringAttr>("kir.normalization") != "source") {
+    // Summing partial matrix products over their common K axis is a single
+    // contraction. Leave arbitrary summaries, nonzero initial states and
+    // explicit arithmetic modes to the ordinary region-fold lowering.
+    fn.walk([&](Operation *fold) {
+      if (fold->getName().getStringRef() != "kir.region_fold" || fold->getNumOperands() != 3 ||
+          fold->getAttrOfType<IntegerAttr>("sources").getInt() != 2 ||
+          fold->hasAttr("fastmath") || fold->hasAttr("denormal-fp-math")) return;
+      auto &summary = fold->getRegion(0).front(), &combine = fold->getRegion(1).front();
+      auto *plus = mapDef(combine.back().getOperand(0), "add");
+      auto *init = def(fold->getOperand(2), "kir.full");
+      if (!plus || plus->hasAttr("fastmath") || plus->hasAttr("denormal-fp-math") ||
+          combine.getOperations().size() != 2 || !llvm::equal(plus->getOperands(), combine.getArguments()) ||
+          !init) return;
+      auto *zero = def(init->getOperand(0), "kir.constant");
+      auto literal = zero ? zero->getAttrOfType<FloatAttr>("value") : FloatAttr{};
+      if (!literal || !literal.getValue().isPosZero()) return;
+      auto *dot = summary.back().getOperand(0).getDefiningOp();
+      auto axes = matrixProduct(dot);
+      if (!axes || dot->hasAttr("fastmath") || dot->hasAttr("denormal-fp-math") ||
+          !llvm::all_of(summary.without_terminator(), [&](Operation &op) {
+            return &op == dot || (op.getName().getStringRef() == "kir.transpose" && isMemoryEffectFree(&op));
+          })) return;
+      auto axis = fold->getAttrOfType<IntegerAttr>("axis").getInt();
+      DenseSet<Value> sources;
+      SmallVector<Value, 2> inputs;
+      for (auto [i, value] : llvm::enumerate(dot->getOperands())) {
+        Value original = value;
+        auto k = i == 0 ? axes->lhsK : axes->rhsK;
+        if (auto *tr = def(value, "kir.transpose")) {
+          k = tr->getAttrOfType<DenseI64ArrayAttr>("axes")[k];
+          original = tr->getOperand(0);
+        }
+        auto arg = dyn_cast<BlockArgument>(original);
+        if (!arg || arg.getOwner() != &summary || arg.getArgNumber() >= 2 || k != axis ||
+            !sources.insert(arg).second) return;
+        inputs.push_back(fold->getOperand(arg.getArgNumber()));
+      }
+      OpBuilder b(fold);
+      for (auto [i, value] : llvm::enumerate(dot->getOperands())) {
+        if (auto *tr = def(value, "kir.transpose")) {
+          SmallVector<int64_t> dims;
+          auto t = tensorType(inputs[i]);
+          for (auto d : tr->getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef())
+            dims.push_back(t.getDimSize(d));
+          OperationState perm(tr->getLoc(), "kir.transpose");
+          perm.addAttributes(tr->getAttrs());
+          perm.addOperands(inputs[i]);
+          perm.addTypes(RankedTensorType::get(dims,t.getElementType()));
+          inputs[i] = b.create(perm)->getResult(0);
+        }
+      }
+      OperationState product(dot->getLoc(), "kir.tensor_contract");
+      product.addOperands(inputs);
+      product.addAttributes(dot->getAttrs());
+      product.addTypes(fold->getResultTypes());
+      fold->replaceAllUsesWith(b.create(product));
+      fold->erase();
+    });
+  }
   SmallVector<Operation *> segments;
   for (auto &op : fn.front().without_terminator())
     if (op.getName().getStringRef() == "kir.region_fold" ||

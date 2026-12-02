@@ -67,7 +67,7 @@ bool readOnly(Operation *op) {
 // mass even if another publication appears between the SSA uses. Restrict the
 // proof to immutable ABI inputs and spaces whose only effects are reads and
 // independent output stores.
-void shareInputExpressions(Operation &space, const llvm::json::Array &abi) {
+bool shareInputExpressions(Operation &space, const llvm::json::Array &abi) {
   auto fn = space.getParentOfType<func::FuncOp>();
   auto direction = [&](Value v, StringRef expected) {
     auto arg = dyn_cast<BlockArgument>(v);
@@ -89,7 +89,7 @@ void shareInputExpressions(Operation &space, const llvm::json::Array &abi) {
   if (space.walk([&](Operation *op) {
         return safe(op) ? WalkResult::advance() : WalkResult::interrupt();
       }).wasInterrupted())
-    return;
+    return false;
   space.walk([&](Block *body) {
     DenseMap<llvm::hash_code, SmallVector<Operation *, 1>> known;
     for (Operation &op : llvm::make_early_inc_range(body->without_terminator())) {
@@ -112,15 +112,19 @@ void shareInputExpressions(Operation &space, const llvm::json::Array &abi) {
       }
     }
   });
+  return true;
 }
 
 // Combine independent folds over the same member interval. Both regions
 // execute the same reads in the same per-result order; values derived from
 // the first fold may move past the second only if it does not consume them.
-void fuseReadFolds(Block &body) {
+void fuseReadFolds(Block &body, bool disjointOutputs) {
+  auto publication = [&](Operation *op) {
+    return disjointOutputs && (isa<memref::StoreOp>(op) || op->getName().stripDialect() == "slice_write");
+  };
   scf::ForOp first;
   for (Operation &op : llvm::make_early_inc_range(body.without_terminator())) {
-    if (!readOnly(&op)) {
+    if (!readOnly(&op) && !publication(&op)) {
       first = nullptr;
       continue;
     }
@@ -142,7 +146,8 @@ void fuseReadFolds(Block &body) {
       continue;
     }
     if (first.getNumResults() != 1 || next.getNumResults() != 1 ||
-        !first.getResult(0).getType().isF32() ||
+        (!first.getResult(0).getType().isF32() &&
+         !(disjointOutputs && isa<RankedTensorType>(first.getResult(0).getType()))) ||
         !isa<RankedTensorType>(next.getResult(0).getType())) {
       first = next;
       continue;
@@ -152,11 +157,11 @@ void fuseReadFolds(Block &body) {
     SmallVector<Operation *> after;
     bool barrier = false;
     for (auto *p = first->getNextNode(); p != next; p = p->getNextNode()) {
-      if (p->getNumRegions() || !isPure(p)) {
+      if (p->getNumRegions() || (!isPure(p) && !publication(p))) {
         barrier = true;
         break;
       }
-      if (llvm::any_of(p->getOperands(),
+      if (publication(p) || llvm::any_of(p->getOperands(),
                        [&](Value v) { return later.contains(v); })) {
         after.push_back(p);
         later.insert(p->getResults().begin(), p->getResults().end());
@@ -408,9 +413,8 @@ void widenMemberLoops(func::FuncOp fn, StringRef dialect,
         op->getResult(0).replaceAllUsesWith(result);
         op->erase();
       });
-    if (dialect == "block")
-      shareInputExpressions(space, *abi->getAsArray());
-    fuseReadFolds(body);
+    bool disjointOutputs = dialect == "block" && shareInputExpressions(space, *abi->getAsArray());
+    fuseReadFolds(body, disjointOutputs);
   }
 }
 } // namespace intentdsl::kir
