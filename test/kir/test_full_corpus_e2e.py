@@ -943,7 +943,7 @@ def corpus_cases():
             if error:
                 marks.append(
                     pytest.mark.xfail(
-                        strict=False,
+                        strict=True,
                         raises=PendingLowering,
                         reason=f"C++ lowering: {error[0]}: {error[1]}",
                     )
