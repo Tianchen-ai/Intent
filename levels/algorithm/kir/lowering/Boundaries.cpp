@@ -233,7 +233,8 @@ LogicalResult verifyRowComputation(func::FuncOp fn, Block &row, ValueRange captu
         name != "maximum" && name != "read" && name != "write" &&
         name != "end" && name != "sum" && name != "max_num" && name != "add" &&
         name != "sub" && name != "mul" && name != "div" && name != "cast" &&
-        name != "exp" && name != "rsqrt")
+        name != "exp" && name != "rsqrt" && name != "sin" && name != "cos" &&
+        name != "log2")
       return op.emitError("operation outside logical row representation");
     if (name == "read" || name == "write" || name=="read_owner" || name=="write_owner") {
       auto view = cast<MemRefType>(op.getOperand(0).getType());

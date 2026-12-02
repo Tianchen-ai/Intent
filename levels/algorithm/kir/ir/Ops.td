@@ -83,6 +83,12 @@ def Kir_rsqrt : Inst<"rsqrt"> {
   let arguments = (ins AnyType:$input);
   let results = (outs AnyType:$result);
 }
+foreach mnemonic = ["sin", "cos", "log2"] in {
+  def Kir_#mnemonic : Inst<mnemonic, [Pure, SameOperandsAndResultType]> {
+    let arguments = (ins AnyTypeOf<[F32, F32Tensor]>:$input);
+    let results = (outs AnyTypeOf<[F32, F32Tensor]>:$result);
+  }
+}
 def Kir_sum : Inst<"sum"> {
   let arguments = (ins AnyTensor:$input);
   let results = (outs AnyType:$result);

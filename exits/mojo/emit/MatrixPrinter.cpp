@@ -460,6 +460,17 @@ TerminalPrinter mojoMatrixPrinter() {
                return llvm::Error::success();
              });
 
+  for (std::string name : {"sin", "cos", "log2"})
+    enterLocal("math." + name,
+               [name](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+                 auto prefix = c.file == "entry.c" ? "const float " : "var ";
+                 auto suffix = c.file == "entry.c" ? "f" : "";
+                 auto end = c.file == "entry.c" ? ");" : ")";
+                 c.line(prefix + view.result(0).str() + " = " + name + suffix +
+                        "(" + view.operand(0).str() + end);
+                 return llvm::Error::success();
+               });
+
   rules["mojo_row.var_decl"] = PrintRule::format("var $r0: {mojo_type}");
   rules["mojo_row.var_assign"] = PrintRule::format("$0 = $1");
   rules["mojo_row.pass"] = PrintRule::format("pass");
@@ -1538,7 +1549,7 @@ TerminalPrinter mojoMatrixPrinter() {
           if (brg)
             c.line("from std.ffi import external_call");
           c.line("from std.math import floor, exp, sqrt, rsqrt, exp2, log, "
-                 "max, isnan, fma");
+                 "sin, cos, log2, max, isnan, fma");
           c.line("from std.sys.intrinsics import masked_load");
           c.line("from std.memory import bitcast");
           emitRoundBf16(view, c);
@@ -1764,8 +1775,8 @@ TerminalPrinter mojoMatrixPrinter() {
   rules["mojo_row.row_fn"] = PrintRule::local(
       [emitRoundBf16](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
-          c.line(
-              "from std.math import floor, exp, sqrt, rsqrt, max, isnan, fma");
+          c.line("from std.math import floor, exp, sqrt, rsqrt, sin, cos, "
+                 "log2, max, isnan, fma");
           c.line("from std.memory import bitcast");
           emitRoundBf16(view, c);
           if (view.attrOfType<BoolAttr>("uses_atomic").getValue())
