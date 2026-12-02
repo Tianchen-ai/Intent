@@ -80,6 +80,16 @@ struct ScalarBuilder {
       return b.create<arith::CmpIOp>(map->getLoc(), arith::CmpIPredicate::ne, v,
                                      integer(0));
     }
+    if (in.isIndex() && isa<FloatType>(out)) {
+      Value integer = op("arith.index_cast", v, b.getI64Type());
+      Value real = op("arith.sitofp", integer, b.getF32Type());
+      return out.isF32() ? real : op("arith.truncf", real, out);
+    }
+    if (isa<FloatType>(in) && out.isIndex()) {
+      if (!in.isF32())
+        v = op("arith.extf", v, b.getF32Type());
+      return op("arith.index_cast", op("arith.fptosi", v, b.getI64Type()), out);
+    }
     if (in.isIndex() || out.isIndex())
       return in.isIntOrIndex() && out.isIntOrIndex()
                  ? op("arith.index_cast", v, out)
@@ -285,29 +295,39 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
     auto walk = getOperation().walk([&](Operation *op) {
       if (op->getName().getStringRef() != "kir.map")
         return WalkResult::advance();
-      auto fn = op->getParentOfType<func::FuncOp>();
-      for (Type t : fn.getArgumentTypes()) {
-        auto elem = getElementTypeOrSelf(t);
-        if (!elem.isF32() && !elem.isF16() && !elem.isBF16() && !elem.isInteger(64) && !elem.isSignlessInteger(32)) {
-          op->emitError() << targets[unsigned(target)]
-                          << "@legal: unsupported pointwise ABI element "
-                          << elem;
-          return WalkResult::interrupt();
-        }
-      }
       auto name = op->getAttrOfType<StringAttr>("opcode").getValue();
       auto spec = llvm::find_if(
           entries, [&](const Entry &e) { return e.opcode == name; });
       auto supportedType = [&](Type t) {
-        return t.isF32() || t.isIndex() || t.isSignlessInteger(32) || t.isInteger(1) ||
-               (name=="cast" && (t.isBF16() || t.isF16() || t.isSignlessInteger(64)));
+        return t.isF32() || t.isF16() || t.isBF16() || t.isIndex() ||
+               t.isSignlessInteger(32) || t.isSignlessInteger(16) ||
+               t.isSignlessInteger(8) || t.isInteger(1) ||
+               ((name == "cast" || name == "bitcast") && t.isSignlessInteger(64));
       };
       bool supported = llvm::all_of(op->getOperandTypes(), supportedType) &&
                        supportedType(op->getResult(0).getType());
       auto sat = op->getAttrOfType<BoolAttr>("saturate");
       Value v;
-      if (supported && spec != std::end(entries) && !(sat && sat.getValue()))
-        v = ScalarBuilder(op).lower(*spec, target);
+      if (supported && spec != std::end(entries) && !(sat && sat.getValue())) {
+        OpBuilder b(op);
+        Type result = op->getResult(0).getType();
+        auto narrow = [](Type t) { return t.isF16() || t.isBF16(); };
+        if (name != "cast" && name != "bitcast" && name != "select" &&
+            name != "mask" && narrow(op->getOperand(0).getType())) {
+          OperationState wide(op->getLoc(), "kir.map");
+          wide.addAttributes(op->getAttrs());
+          for (Value x : op->getOperands())
+            wide.addOperands(narrow(x.getType()) ? Value(b.create<arith::ExtFOp>(op->getLoc(), b.getF32Type(), x)) : x);
+          wide.addTypes(narrow(result) ? b.getF32Type() : result);
+          Operation *promoted = b.create(wide);
+          v = ScalarBuilder(promoted).lower(*spec, target);
+          promoted->erase();
+          if (v && narrow(result))
+            v = b.create<arith::TruncFOp>(op->getLoc(), result, v);
+        } else {
+          v = ScalarBuilder(op).lower(*spec, target);
+        }
+      }
       if (!v) {
         op->emitError() << targets[unsigned(target)] << "@legal cannot lower "
                         << name << " with " << op->getOperandTypes() << " -> "
