@@ -1606,9 +1606,10 @@ struct Element {
         auto ks = keys(read->getOperand(1));
         auto mem = cast<MemRefType>(base.getType());
         auto *valid = read->getOperand(2).getDefiningOp();
+        auto mask = valid && valid->getName().getStringRef() == "kir.constant"
+                        ? valid->getAttrOfType<IntegerAttr>("value") : IntegerAttr{};
         if (ks.empty() || ks.size() != size_t(mem.getRank()) || prefix.size() != 1 ||
-            !valid || valid->getName().getStringRef() != "kir.constant" ||
-            !cast<IntegerAttr>(valid->getAttr("value")).getValue().isOne()) return {};
+            !mask || !mask.getType().isInteger(1) || !mask.getValue().isOne()) return {};
         auto slice = [](Value v, StringRef layout) -> Operation * {
           auto *s = v.getDefiningOp();
           return s && s->getName().getStringRef() == "kir.slice" &&
