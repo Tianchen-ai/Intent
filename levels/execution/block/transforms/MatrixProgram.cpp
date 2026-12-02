@@ -51,6 +51,14 @@ void matrixTiles(Tiles &t, intentdsl::block::MatrixAccess &p,
     };
     groupStart = at(gp);
     end = at(next);
+    if (p.routed()) {
+      // Scalar indexing wraps negative positions once. A range that crosses
+      // zero can visit the same route twice; both publish the same matrix row.
+      groupStart = b.create<arith::MaxSIOp>(loc, groupStart, t.integer(-m));
+      end = b.create<arith::MinSIOp>(loc, end, t.integer(m));
+      end = b.create<arith::MinSIOp>(
+          loc, end, b.create<arith::AddIOp>(loc, groupStart, t.integer(m)));
+    }
     active = b.create<scf::IfOp>(
         loc, less(b.create<arith::AddIOp>(loc, first, groupStart), end), false);
     b.setInsertionPointToStart(active.thenBlock());
@@ -62,9 +70,15 @@ void matrixTiles(Tiles &t, intentdsl::block::MatrixAccess &p,
   bool isRouted = !splitWorkspace && p.routed();
   if (isRouted) {
     auto route = p.dot.getOperand(3), y = p.domain.getOperand(0);
-    auto ids = t.read(route, t.address(route, row, {0}), validRow);
+    auto coord = b.create<arith::SelectOp>(
+        loc, less(row, t.integer(0)), b.create<arith::AddIOp>(loc, row, t.like(t.integer(m), row.getType())), row);
+    auto ids = t.read(route, t.address(route, coord.getResult(), {0}), validRow);
     dst = b.create<arith::ExtSIOp>(loc, row.getType(), ids);
     multiplicity = t.like(t.integer(t.shape(y)[1]), row.getType());
+    Value slots = b.createOrFold<arith::MulIOp>(loc, t.integer(t.shape(y)[0]), t.integer(t.shape(y)[1]));
+    auto live = b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::ult, dst, t.like(slots, row.getType()));
+    validRow = b.create<arith::AndIOp>(loc, validRow, live);
     src = b.create<arith::DivUIOp>(loc, dst, multiplicity);
   }
   Value a = p.dot.getOperand(0),

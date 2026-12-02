@@ -36,28 +36,16 @@ Value nonnegativeIndex(Value v) {
   return v;
 }
 
-// Recover a shared row interval [offsets[i], offsets[i+1]) from two
-// independent slices. Each slice must be normalized against its own view.
-Value segmentBounds(Value in, Value input, Value out, Value output, Value iv,
-                    Value banks, const CallFacts *facts) {
-  auto *a = in.getDefiningOp(), *b = out.getDefiningOp();
-  auto slice = [&](Operation *op, Value view) {
-    return named(op, "kir.slice_domain") && op->getNumOperands() == 3 &&
-           op->getAttrOfType<StringAttr>("bounds") == "lu" &&
-           matchesExtent(op->getOperand(0), view, 0, facts);
-  };
-  if (!slice(a, input) || !slice(b, output) ||
-      a->getOperands().drop_front() != b->getOperands().drop_front())
-    return {};
-  auto at = [](Value bound) -> Operation * {
+Operation *indexLoad(Value bound) {
     auto *cv = bound.getDefiningOp();
     if (!mapOp(cv, "cast") || cv->hasAttr("saturate") || !bound.getType().isIndex())
       return nullptr;
     auto *ld = cv->getOperand(0).getDefiningOp();
     return named(ld, "kir.view_load") && ld->getAttrOfType<StringAttr>("layout") == "i" &&
                    ld->getResult(0).getType().isSignlessInteger(32) ? ld : nullptr;
-  };
-  auto *lo = at(a->getOperand(1)), *hi = at(a->getOperand(2));
+}
+Value adjacentBounds(Value lower, Value upper, Value iv, Value banks, const CallFacts *facts) {
+  auto *lo = indexLoad(lower), *hi = indexLoad(upper);
   if (!lo || !hi || lo->getOperand(0) != hi->getOperand(0) ||
       nonnegativeIndex(lo->getOperand(1)) != iv)
     return {};
@@ -69,6 +57,73 @@ Value segmentBounds(Value in, Value input, Value out, Value output, Value iv,
   if (!groups || !length || *length < 1 || *length - 1 != *groups)
     return {};
   return bounds;
+}
+
+Value segmentBounds(Value in, Value input, Value out, Value output, Value iv,
+                    Value banks, const CallFacts *facts) {
+  auto *a = in.getDefiningOp(), *b = out.getDefiningOp();
+  auto slice = [&](Operation *op, Value view) {
+    return named(op, "kir.slice_domain") && op->getNumOperands() == 3 &&
+           op->getAttrOfType<StringAttr>("bounds") == "lu" &&
+           matchesExtent(op->getOperand(0), view, 0, facts);
+  };
+  if (!slice(a, input) || !slice(b, output) ||
+      a->getOperands().drop_front() != b->getOperands().drop_front())
+    return {};
+  return adjacentBounds(a->getOperand(1), a->getOperand(2), iv, banks, facts);
+}
+
+Operation *singleEffect(Block &block) {
+  Operation *effect = nullptr;
+  for (auto &op : block.without_terminator()) {
+    if (isMemoryEffectFree(&op) || named(&op, "kir.view_load"))
+      continue;
+    if (effect)
+      return nullptr;
+    effect = &op;
+  }
+  return effect;
+}
+
+// A bounded route selects both a token and its slot by Euclidean division.
+// The guard is checked explicitly because invalid IDs must leave Out intact.
+Value routeView(Operation *branch, Operation *loop, Operation *store,
+                Operation *lhs, BlockArgument dst, const CallFacts *facts) {
+  Value token = nonnegativeIndex(lhs->getOperand(1));
+  auto *quot = token.getDefiningOp();
+  auto *rem = nonnegativeIndex(store->getOperand(3)).getDefiningOp();
+  if (nonnegativeIndex(store->getOperand(2)) != token || !mapOp(quot, "floordiv") ||
+      !mapOp(rem, "rem") || quot->getOperands() != rem->getOperands())
+    return {};
+  Value id = quot->getOperand(0);
+  if (!matchesExtent(quot->getOperand(1), dst, 1, facts))
+    return {};
+  auto *load = indexLoad(id);
+  if (!load)
+    return {};
+  Value route = load->getOperand(0);
+  Value coord = load->getOperand(1), iv = loop->getRegion(0).front().getArgument(0);
+  if (nonnegativeIndex(coord) != iv || coord == iv)
+    return {};
+  auto *wrap = coord.getDefiningOp()->getOperand(1).getDefiningOp();
+  if (!mapOp(wrap, "add") || wrap->getOperand(1) != iv ||
+      !matchesExtent(wrap->getOperand(0), route, 0, facts))
+    return {};
+  auto *mask = branch->getOperand(0).getDefiningOp();
+  if (!mapOp(mask, "bit_and"))
+    return {};
+  auto *lo = mask->getOperand(0).getDefiningOp(), *hi = mask->getOperand(1).getDefiningOp();
+  if (mapOp(hi, "ge"))
+    std::swap(lo, hi);
+  if (!mapOp(lo, "ge") || lo->getOperand(0) != id || !constant(lo->getOperand(1), 0) ||
+      !mapOp(hi, "lt") || hi->getOperand(0) != id)
+    return {};
+  auto m = boundExtent(lhs->getOperand(0), 0, facts), slots = boundExtent(dst, 1, facts);
+  int64_t total;
+  if (!m || !slots || *slots <= 0 || __builtin_mul_overflow(*m, *slots, &total) ||
+      !constant(hi->getOperand(1), total))
+    return {};
+  return route;
 }
 
 // Lift a pointwise batch iteration into the contraction's batch axis. Either
@@ -91,16 +146,24 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
     return false;
   auto &body = loop->getRegion(0).front();
   auto iv = body.getArgument(0);
-  Operation *store = nullptr;
-  for (auto &op : body.without_terminator()) {
-    if (named(&op, "kir.view_store") && !store)
-      store = &op;
-    else if (!isMemoryEffectFree(&op) && !named(&op, "kir.view_load"))
+  Operation *store = singleEffect(body);
+  Operation *inner = nullptr, *guard = nullptr, *routeRange = nullptr;
+  if (segmentedSlices && named(store, "kir.forall") && store->getNumOperands() == 1) {
+    inner = store;
+    routeRange = inner->getOperand(0).getDefiningOp();
+    guard = singleEffect(inner->getRegion(0).front());
+    if (!named(routeRange, "kir.domain") || !constant(routeRange->getOperand(2), 1) ||
+        !named(guard, "scf.if") || guard->getNumResults() ||
+        (!guard->getRegion(1).empty() && !guard->getRegion(1).front().without_terminator().empty()))
       return false;
+    store = singleEffect(guard->getRegion(0).front());
   }
-  if (!store)
+  if (!named(store, "kir.view_store"))
     return false;
-  bool segmented = segmentedSlices && store->getAttrOfType<StringAttr>("layout") == "da";
+  auto layout = store->getAttrOfType<StringAttr>("layout");
+  if (inner && layout != "iia")
+    return false;
+  bool segmented = inner || (segmentedSlices && layout == "da");
   if (!segmented && (store->getAttrOfType<StringAttr>("layout") != "iaa" ||
                      nonnegativeIndex(store->getOperand(2)) != iv))
     return false;
@@ -131,30 +194,39 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
     auto base = dyn_cast<BlockArgument>(load->getOperand(0));
     auto layout = load->getAttrOfType<StringAttr>("layout").getValue();
     if (!base || base.getOwner() != &fn.front() ||
-        (segmented ? layout != (i == 0 ? "da" : "iaa") : layout != "aa" && layout != "iaa"))
+        (segmented ? layout != (i == 0 ? (inner ? "ia" : "da") : "iaa") : layout != "aa" && layout != "iaa"))
       return false;
     bool batched = layout == "iaa";
     if (batched && (nonnegativeIndex(load->getOperand(1)) != iv ||
                     !matchesExtent(range->getOperand(1), base, 0, facts)))
       return false;
     auto k = dot->getAttrOfType<DenseI64ArrayAttr>(("axes_" + side).str());
-    if (k.size() != 1 || (segmented && i == 0 && k[0] != 1) ||
+    if (k.size() != 1 || (segmented && i == 0 && k[0] != (inner ? 0 : 1)) ||
         !dot->getAttrOfType<DenseI64ArrayAttr>(("batch_" + side).str()).empty())
       return false;
     operands.push_back(base);
-    depthAxes.push_back(k[0] + batched);
+    depthAxes.push_back(k[0] + (batched || (inner && i == 0)));
     batchAxes.push_back(batched ? 0 : -1);
-    attrs.push_back(b.getNamedAttr((side + "_k").str(), b.getI64IntegerAttr(k[0] + batched)));
+    attrs.push_back(b.getNamedAttr((side + "_k").str(), b.getI64IntegerAttr(depthAxes.back())));
     attrs.push_back(b.getNamedAttr((side + "_batch").str(), b.getI64IntegerAttr(batched ? 0 : -1)));
   }
   if (llvm::none_of(operands, [](Value v) { return cast<MemRefType>(v.getType()).getRank() == 3; }))
     return false;
   if (segmented) {
-    Value bounds = segmentBounds(dot->getOperand(0).getDefiningOp()->getOperand(1),
-                                 operands[0], store->getOperand(2), dst, iv, operands[1], facts);
+    auto *lhs = dot->getOperand(0).getDefiningOp();
+    Value bounds = inner ? adjacentBounds(routeRange->getOperand(0), routeRange->getOperand(1),
+                                          iv, operands[1], facts)
+                         : segmentBounds(lhs->getOperand(1), operands[0], store->getOperand(2),
+                                         dst, iv, operands[1], facts);
     if (!bounds || !isa<BlockArgument>(bounds))
       return false;
     operands.push_back(bounds);
+    if (inner) {
+      Value routes = routeView(guard, inner, store, lhs, dst, facts);
+      if (!routes || !isa<BlockArgument>(routes))
+        return false;
+      operands.push_back(routes);
+    }
   }
   auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
   if (!abi) { llvm::consumeError(abi.takeError()); return false; }
@@ -183,9 +255,11 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
     const auto &ds = dims(operands[i]);
     for (unsigned d = 0; d < ds.size(); ++d)
       if (d != depthAxes[i] && !(segmented && int(d) == batchAxes[i]) &&
-          ds[d] != dims(dst)[segmented ? i : int(d) == batchAxes[i] ? 0 : i + 1])
+          ds[d] != dims(dst)[segmented ? i + (inner && i == 1) : int(d) == batchAxes[i] ? 0 : i + 1])
         return false;
   }
+  if (inner && dims(dst)[1].getAsInteger().value_or(0) <= 0)
+    return false;
   SmallVector<Operation *> old;
   for (auto &op : fn.front().without_terminator())
     old.push_back(&op);
