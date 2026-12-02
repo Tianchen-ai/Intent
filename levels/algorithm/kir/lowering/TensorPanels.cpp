@@ -681,7 +681,7 @@ struct BuildPanels : PassWrapper<BuildPanels, OperationPass<ModuleOp>> {
         continue;
       if (failed(specializeShapes(fn, facts)))
         return signalPassFailure();
-      if (!selectMatrix(fn, dialect, matrix) &&
+      if (!selectMatrix(fn, dialect, matrix, facts) &&
           !selectRowReductions(fn, dialect) &&
           failed(formPanelProgram(fn, dialect, width)))
         return signalPassFailure();

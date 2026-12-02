@@ -1,8 +1,10 @@
+#include "BoundExtent.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 
 namespace intentdsl::kir {
 using namespace mlir;
@@ -12,12 +14,175 @@ bool full(Operation &op) {
   return layout &&
          llvm::all_of(layout.getValue(), [](char axis) { return axis == 'a'; });
 }
+bool named(Operation *op, StringRef name) {
+  return op && op->getName().getStringRef() == name;
+}
+bool mapOp(Operation *op, StringRef name) {
+  return named(op, "kir.map") && op->getAttrOfType<StringAttr>("opcode") == name;
+}
+bool constant(Value v, int64_t n) {
+  auto *op = v.getDefiningOp();
+  auto value = named(op, "kir.constant") ? op->getAttrOfType<IntegerAttr>("value") : IntegerAttr{};
+  return value && value.getInt() == n;
+}
+Value nonnegativeIndex(Value v) {
+  auto *s = v.getDefiningOp();
+  if (mapOp(s, "select")) {
+    auto x = s->getOperand(2);
+    auto *cmp = s->getOperand(0).getDefiningOp();
+    if (mapOp(cmp, "lt") && cmp->getOperand(0) == x && constant(cmp->getOperand(1), 0))
+      return x;
+  }
+  return v;
+}
+
+// Lift a pointwise batch iteration into the contraction's batch axis. Either
+// operand may be invariant across the batch; both free axes remain matrix
+// axes. Only complete, equally sized batches have this representation.
+bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
+  Operation *loop = nullptr;
+  for (auto &op : fn.front().without_terminator()) {
+    if (!loop && named(&op, "kir.forall"))
+      loop = &op;
+    else if (!isMemoryEffectFree(&op) && !named(&op, "kir.view_load"))
+      return false;
+  }
+  if (!loop || loop->getNumOperands() != 1)
+    return false;
+  auto *range = loop->getOperand(0).getDefiningOp();
+  if (!named(range, "kir.domain") || !constant(range->getOperand(0), 0) ||
+      !constant(range->getOperand(2), 1))
+    return false;
+  auto &body = loop->getRegion(0).front();
+  auto iv = body.getArgument(0);
+  Operation *store = nullptr;
+  for (auto &op : body.without_terminator()) {
+    if (named(&op, "kir.view_store") && !store)
+      store = &op;
+    else if (!isMemoryEffectFree(&op) && !named(&op, "kir.view_load"))
+      return false;
+  }
+  if (!store || store->getAttrOfType<StringAttr>("layout") != "iaa" ||
+      nonnegativeIndex(store->getOperand(2)) != iv)
+    return false;
+  auto dst = dyn_cast<BlockArgument>(store->getOperand(0));
+  if (!dst || dst.getOwner() != &fn.front() ||
+      !matchesExtent(range->getOperand(1), dst, 0, facts))
+    return false;
+  auto *dot = store->getOperand(1).getDefiningOp();
+  auto *convert = mapOp(dot, "cast") ? dot : nullptr;
+  if (convert) {
+    if (convert->hasAttr("saturate"))
+      return false;
+    dot = convert->getOperand(0).getDefiningOp();
+  }
+  if (!named(dot, "kir.tensor_contract") || dot->getNumOperands() != 2 ||
+      !getElementTypeOrSelf(dot->getResult(0)).isF32())
+    return false;
+  SmallVector<Value> operands;
+  SmallVector<unsigned, 2> depthAxes;
+  SmallVector<int, 2> batchAxes;
+  SmallVector<NamedAttribute> attrs;
+  Builder b(fn.getContext());
+  static constexpr StringLiteral sides[] = {"lhs", "rhs"};
+  for (auto [i, side] : llvm::enumerate(sides)) {
+    auto *load = dot->getOperand(i).getDefiningOp();
+    if (!named(load, "kir.view_load"))
+      return false;
+    auto base = dyn_cast<BlockArgument>(load->getOperand(0));
+    auto layout = load->getAttrOfType<StringAttr>("layout").getValue();
+    if (!base || base.getOwner() != &fn.front() || (layout != "aa" && layout != "iaa"))
+      return false;
+    bool batched = layout == "iaa";
+    if (batched && (nonnegativeIndex(load->getOperand(1)) != iv ||
+                    !matchesExtent(range->getOperand(1), base, 0, facts)))
+      return false;
+    auto k = dot->getAttrOfType<DenseI64ArrayAttr>(("axes_" + side).str());
+    if (k.size() != 1 || !dot->getAttrOfType<DenseI64ArrayAttr>(("batch_" + side).str()).empty())
+      return false;
+    operands.push_back(base);
+    depthAxes.push_back(k[0] + batched);
+    batchAxes.push_back(batched ? 0 : -1);
+    attrs.push_back(b.getNamedAttr((side + "_k").str(), b.getI64IntegerAttr(k[0] + batched)));
+    attrs.push_back(b.getNamedAttr((side + "_batch").str(), b.getI64IntegerAttr(batched ? 0 : -1)));
+  }
+  if (llvm::none_of(operands, [](Value v) { return cast<MemRefType>(v.getType()).getRank() == 3; }))
+    return false;
+  auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+  if (!abi) { llvm::consumeError(abi.takeError()); return false; }
+  for (auto arg : fn.getArguments()) {
+    if ((arg != dst && !llvm::is_contained(operands, Value(arg))) ||
+        (*abi->getAsArray())[arg.getArgNumber()].getAsObject()->getString("direction") !=
+            (arg == dst ? "Out" : "In"))
+      return false;
+  }
+  auto elem = cast<MemRefType>(operands[0].getType()).getElementType();
+  if (!(elem.isF16() || elem.isBF16() || elem.isF32()) ||
+      cast<MemRefType>(operands[1].getType()).getElementType() != elem)
+    return false;
+  auto mem = cast<MemRefType>(dst.getType());
+  if (!(mem.getElementType().isF32() || mem.getElementType().isF16() ||
+        mem.getElementType().isBF16()))
+    return false;
+  auto dims = [&](Value v) -> const llvm::json::Array & {
+    auto i = cast<BlockArgument>(v).getArgNumber();
+    return *(*abi->getAsArray())[i].getAsObject()->getArray("dims");
+  };
+  if (dims(operands[0])[depthAxes[0]] != dims(operands[1])[depthAxes[1]])
+    return false;
+  for (unsigned i : {0u, 1u}) {
+    const auto &ds = dims(operands[i]);
+    for (unsigned d = 0; d < ds.size(); ++d)
+      if (d != depthAxes[i] && ds[d] != dims(dst)[int(d) == batchAxes[i] ? 0 : i + 1])
+        return false;
+  }
+  SmallVector<Operation *> old;
+  for (auto &op : fn.front().without_terminator())
+    old.push_back(&op);
+  OpBuilder at(old.front());
+  OperationState root(loop->getLoc(), (dialect + ".matrix_domain").str());
+  root.addOperands(dst);
+  root.addRegion();
+  at.setInsertionPointToStart(&at.create(root)->getRegion(0).emplaceBlock());
+  OperationState contract(dot->getLoc(), (dialect + ".contract").str());
+  contract.addAttributes(attrs);
+  contract.addOperands(operands);
+  auto tensor = RankedTensorType::get(mem.getShape(), at.getF32Type());
+  contract.addTypes(tensor);
+  for (StringRef a : {"fastmath", "denormal-fp-math"})
+    if (auto value = dot->getAttr(a))
+      contract.addAttribute(a, value);
+  if (!dot->hasAttr("fastmath")) {
+    auto flags = arith::FastMathFlags::reassoc;
+    if (fn->getAttrOfType<StringAttr>("kir.fp_contract") != "off")
+      flags = flags | arith::FastMathFlags::contract;
+    contract.addAttribute("fastmath", arith::FastMathFlagsAttr::get(fn.getContext(), flags));
+  }
+  Value result = at.create(contract)->getResult(0);
+  if (convert) {
+    OperationState cv(convert->getLoc(), (dialect + ".convert_matrix").str());
+    cv.addOperands(result);
+    cv.addTypes(tensor.clone(mem.getElementType()));
+    result = at.create(cv)->getResult(0);
+  }
+  OperationState write(store->getLoc(), (dialect + ".publish_matrix").str());
+  write.addOperands({dst, result});
+  at.create(write);
+  at.create(OperationState(fn.getLoc(), (dialect + ".end").str()));
+  for (auto *op : llvm::reverse(old))
+    op->erase();
+  fn->setAttr("kir.domain_arg", at.getI64IntegerAttr(dst.getArgNumber()));
+  fn->removeAttr("kir.structured");
+  return true;
+}
 } // namespace
 // Legalize the value operations supported by a matrix execution region. The
 // existing target selector chooses a tile and instruction from axes and types.
-bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features) {
+bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, const CallFacts *facts) {
   if (fn->hasAttr("kir.strict_numerics"))
     return false;
+  if (selectBatchedLoop(fn, dialect, facts))
+    return true;
   static constexpr StringLiteral sides[] = {"lhs", "rhs"};
   Operation *dot = nullptr, *store = nullptr;
   DenseSet<Value> views, values;

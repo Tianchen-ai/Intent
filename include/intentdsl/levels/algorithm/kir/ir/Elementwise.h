@@ -22,7 +22,7 @@ struct MatrixFeatures {
   bool sparsePanels = false;
   bool sparseRows = false;
 };
-bool selectMatrix(mlir::func::FuncOp, llvm::StringRef dialect, MatrixFeatures);
+bool selectMatrix(mlir::func::FuncOp, llvm::StringRef dialect, MatrixFeatures, const CallFacts *);
 bool selectIndexedRows(mlir::func::FuncOp, mlir::Operation *, llvm::StringRef dialect,
                        const CallFacts *);
 void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width, MatrixFeatures, const CallFacts *);
