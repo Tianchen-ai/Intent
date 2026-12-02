@@ -378,7 +378,9 @@ def indexing_case(name, dtype):
             (ids, torch.full_like(blocks, -1), 4, 3), routes, blocks, offsets[-1:]
         )
     if name == "align_routes":
-        return case((flat.long(), 3), offsets.long(), routes[: offsets[-1]].long())
+        expected_routes = torch.full((routes.numel(),), -17, dtype=torch.long)
+        expected_routes[: offsets[-1]] = routes[: offsets[-1]].long()
+        return case((flat.long(), 3), offsets.long(), expected_routes)
     if name == "nonzero":
         x = ints([[0, -2, 0, 3, 4], [1, 0, 0, 0, 0], [0, 0, 0, 0, 0]]).float()
         indices = torch.full_like(x, -1, dtype=INT)
@@ -790,6 +792,8 @@ def compile_bangc(compiler, kernel, values):
             dims.update(
                 (d, n) for d, n in zip(arg["dims"], value.shape) if isinstance(d, str)
             )
+        elif isinstance(value, int) and not isinstance(value, bool):
+            facts.append({"scalar": value})
         else:
             facts.append(None)
     options = dict(target_options("bangc"), arguments=facts)

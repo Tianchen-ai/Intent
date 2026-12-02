@@ -1,5 +1,6 @@
 """Compilation artifacts and bound launches have independent lifetimes."""
 
+import ast
 from functools import lru_cache
 from enum import Enum
 from dataclasses import dataclass
@@ -102,6 +103,23 @@ class Kernel:
             self.args = signature(node, dict(getattr(definition,"symbols",())), origin)
         self.runtime_args = [arg for arg in self.args if not arg.get("constexpr")]
         symbols = dict(getattr(definition, "symbols", ()))
+        ast_roots = [node, *(
+            (getattr(s, "origin", None) or Source.string(s.source.decode())).parse(s.source)
+            for s in symbols.values() if isinstance(s, Definition)
+        )]
+        has_require = any(
+            isinstance(sub, ast.Call)
+            and (getattr(sub.func, "attr", None) == "require" or getattr(sub.func, "id", None) == "require")
+            for tree in ast_roots for sub in ast.walk(tree)
+        )
+        self._scalar_slots = (
+            frozenset(
+                i for i, arg in enumerate(self.runtime_args)
+                if arg["direction"] == "Scalar"
+                and arg["dtype"] in ("index", "i32", "i64", "u32", "u64", "i16", "u16", "i8", "u8", "bool")
+            )
+            if has_require else frozenset()
+        )
         self.enum_types = {arg["name"]: symbols[arg["dtype"]] for arg in self.args
                            if arg.get("constexpr") and isinstance(symbols.get(arg["dtype"]), type)
                            and issubclass(symbols[arg["dtype"]], Enum)}
@@ -178,7 +196,9 @@ class Kernel:
     def compilation_target(self, *inputs, outputs=None, **keywords):
         """Open the same configured compiler as prepare, for explicit development observation."""
         values, _, device = self.binding.bind(self._with_defaults(inputs, keywords), outputs)
-        facts = self.domain.arguments(self.runtime_args, self.runtime_values(values))
+        facts = self.domain.arguments(
+            self.runtime_args, self.runtime_values(values), scalar_slots=self._scalar_slots
+        )
         key = self.target.profile(device, values)
         return self._target_compiler(key, facts)
 
@@ -193,7 +213,8 @@ class Kernel:
         constants = {arg["name"]: v for arg, v in zip(self.args, values, strict=True)
                      if arg.get("constexpr")}
         dimensions = {d: n for arg, fact in zip(self.runtime_args, facts, strict=True)
-                      if fact is not None for d, n in zip(arg["dims"], fact["shape"], strict=True)
+                      if fact is not None and "shape" in fact
+                      for d, n in zip(arg["dims"], fact["shape"], strict=True)
                       if isinstance(d, str)}
         abi = [dict(arg, dims=[dimensions.get(d, d) for d in arg["dims"]])
                for arg in self.runtime_args]
@@ -203,12 +224,17 @@ class Kernel:
         values, result, device = self.binding.bind(self._with_defaults(inputs, keywords), outputs)
         with self.lock:
             runtime_values = self.runtime_values(values)
-            facts = self.domain.arguments(self.runtime_args, runtime_values)
+            facts = self.domain.arguments(
+                self.runtime_args, runtime_values, scalar_slots=self._scalar_slots
+            )
             dimensions, constants, abi = self.specialization(values, facts)
             key = self.target.profile(device, runtime_values)
             # The cost model consumes exact iteration counts and per-view strides.
             geometry_key = tuple(
-                None if a is None else (tuple(a["shape"]), tuple(a["strides"]), a.get("alias_group"))
+                None if a is None else (
+                    ("scalar", a["scalar"]) if "scalar" in a
+                    else (tuple(a["shape"]), tuple(a["strides"]), a.get("alias_group"))
+                )
                 for a in facts
             )
             cache_key = (self.build_id, key, geometry_key, tuple(constants.items()))
