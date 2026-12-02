@@ -7,6 +7,11 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
 namespace intentdsl::block {
+// Each issued tile contains owners times reduction members. The same bound
+// is used by the selector and the tiled gather/map/reduce builder.
+inline int64_t integerPanelWidth(int64_t extent, int64_t owners) {
+  return std::min<int64_t>(extent, std::max<int64_t>(1, 2048 / owners));
+}
 inline bool rectangularTokenLoad(mlir::Operation &op, mlir::scf::ForOp loop) {
   if (op.getName().stripDialect() != "slice_read")
     return false;
@@ -108,6 +113,7 @@ inline int64_t maxFoldExtent(mlir::Operation *o, const CallFacts &facts) {
 }
 struct OrderedSelectionInfo {
   unsigned k = 0;
+  bool stable = false;
   mlir::Value candidateVal;
   mlir::Value candidateIdx;
   llvm::SmallPtrSet<mlir::Operation *, 32> chainOps;
@@ -127,16 +133,34 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
     return false;
   auto initArgs = loop.getInitArgs();
   for (unsigned s = 0; s < k; ++s) {
-    auto fc = initArgs[s].getDefiningOp<mlir::arith::ConstantOp>();
+    auto negativeConstant = [](mlir::Value v) {
+      auto *op = v.getDefiningOp();
+      return op && op->getName().getStringRef() == "kir.map" &&
+             op->getAttrOfType<mlir::StringAttr>("opcode") == "negate";
+    };
+    auto fv = initArgs[s], iv = initArgs[k + s];
+    bool negFloat = negativeConstant(fv), negInt = negativeConstant(iv);
+    if (negFloat) fv = fv.getDefiningOp()->getOperand(0);
+    if (negInt) iv = iv.getDefiningOp()->getOperand(0);
+    if (auto neg = fv.getDefiningOp<mlir::arith::NegFOp>()) {
+      negFloat = !negFloat;
+      fv = neg.getOperand();
+    }
+    if (auto sub = iv.getDefiningOp<mlir::arith::SubIOp>();
+        sub && mlir::matchPattern(sub.getLhs(), mlir::m_Zero())) {
+      negInt = !negInt;
+      iv = sub.getRhs();
+    }
+    auto fc = fv.getDefiningOp<mlir::arith::ConstantOp>();
     auto fa = fc ? mlir::dyn_cast<mlir::FloatAttr>(fc.getValue())
                  : mlir::FloatAttr();
     if (!fa || !fa.getType().isF32() || !fa.getValue().isInfinity() ||
-        !fa.getValue().isNegative())
+        fa.getValue().isNegative() == negFloat)
       return false;
-    auto ic = initArgs[k + s].getDefiningOp<mlir::arith::ConstantOp>();
+    auto ic = iv.getDefiningOp<mlir::arith::ConstantOp>();
     auto ia = ic ? mlir::dyn_cast<mlir::IntegerAttr>(ic.getValue())
                  : mlir::IntegerAttr();
-    if (!ia || !ia.getType().isInteger(32) || ia.getInt() != -1)
+    if (!ia || !ia.getType().isInteger(32) || ia.getInt() != (negInt ? 1 : -1))
       return false;
   }
   mlir::Block *body = loop.getBody();
@@ -181,35 +205,66 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
   auto *yield = body->getTerminator();
   auto iterArgs = loop.getRegionIterArgs();
   mlir::Value cond0 = condOf(yield->getOperand(0));
-  auto cmp0 = cond0 ? cond0.getDefiningOp<mlir::arith::CmpFOp>()
-                    : mlir::arith::CmpFOp();
-  if (!cmp0 || cmp0->getBlock() != body ||
-      cmp0.getPredicate() != mlir::arith::CmpFPredicate::OGT ||
-      cmp0.getRhs() != iterArgs[0])
-    return false;
-  mlir::Value candVal0 = cmp0.getLhs();
   mlir::Value tv0, fv0, ti0, fi0;
   mlir::Operation *opNv0 = nullptr, *opNi0 = nullptr;
   if (!matchSel(yield->getOperand(0), cond0, tv0, fv0, opNv0) ||
-      tv0 != candVal0 || fv0 != iterArgs[0] ||
+      !tv0.getType().isF32() || fv0 != iterArgs[0] ||
       !matchSel(yield->getOperand(k), cond0, ti0, fi0, opNi0) ||
       fi0 != iterArgs[k])
     return false;
-  auto idxCast = ti0.getDefiningOp<mlir::arith::IndexCastOp>();
+  auto *idxCast = ti0.getDefiningOp();
+  auto kir = [](mlir::Operation *op, llvm::StringRef name) {
+    return op && op->getName().getStringRef() == "kir.map" && op->getAttrOfType<mlir::StringAttr>("opcode") == name;
+  };
   if (!idxCast || idxCast->getBlock() != body ||
-      idxCast.getIn() != loop.getInductionVar() ||
-      !idxCast.getType().isInteger(32))
+      !(mlir::isa<mlir::arith::IndexCastOp>(idxCast) || kir(idxCast, "cast")) ||
+      idxCast->getOperand(0) != loop.getInductionVar() || !ti0.getType().isInteger(32))
     return false;
   llvm::SmallPtrSet<mlir::Operation *, 32> chainOps;
   chainOps.insert(idxCast);
-  mlir::Value curVal = candVal0, curIdx = ti0;
+  mlir::Value candVal0 = tv0, curVal = tv0, curIdx = ti0;
+  bool stable = bool(cond0.getDefiningOp<mlir::arith::AndIOp>());
+  if (stable) {
+    auto read = candVal0.getDefiningOp<mlir::memref::LoadOp>();
+    llvm::APInt n;
+    if (!read || !mlir::matchPattern(loop.getUpperBound(), mlir::m_ConstantInt(&n)) ||
+        n.getSExtValue() < 1 || n.getSExtValue() > 8192) return false;
+  }
+  auto typedCmp = [&](mlir::Value v, llvm::StringRef opcode, mlir::Value a, mlir::Value b,
+                      mlir::arith::CmpIPredicate ip, mlir::arith::CmpFPredicate fp) {
+    auto *op = v.getDefiningOp();
+    if (!op || op->getBlock() != body || op->getNumOperands() != 2 ||
+        op->getOperand(0) != a || (b ? op->getOperand(1) != b : !mlir::matchPattern(op->getOperand(1), mlir::m_Zero())))
+      return false;
+    auto i = mlir::dyn_cast<mlir::arith::CmpIOp>(op);
+    auto f = mlir::dyn_cast<mlir::arith::CmpFOp>(op);
+    if (!kir(op, opcode) && !(i && i.getPredicate() == ip) && !(f && f.getPredicate() == fp))
+      return false;
+    chainOps.insert(op);
+    return true;
+  };
+  using IP = mlir::arith::CmpIPredicate;
+  using FP = mlir::arith::CmpFPredicate;
   for (unsigned t = 0; t < k; ++t) {
     mlir::Value ct = condOf(yield->getOperand(t));
-    auto cmpt = ct ? ct.getDefiningOp<mlir::arith::CmpFOp>()
-                   : mlir::arith::CmpFOp();
-    if (!cmpt || cmpt->getBlock() != body ||
-        cmpt.getPredicate() != mlir::arith::CmpFPredicate::OGT ||
-        cmpt.getLhs() != curVal || cmpt.getRhs() != iterArgs[t])
+    if (!ct) return false;
+    mlir::Value greater = ct;
+    if (stable) {
+      // candidate is live AND (slot is empty OR larger value OR earlier tie).
+      auto live = ct.getDefiningOp<mlir::arith::AndIOp>();
+      auto win = live ? live.getRhs().getDefiningOp<mlir::arith::OrIOp>() : mlir::arith::OrIOp{};
+      auto prior = win ? win.getLhs().getDefiningOp<mlir::arith::OrIOp>() : mlir::arith::OrIOp{};
+      auto tie = win ? win.getRhs().getDefiningOp<mlir::arith::AndIOp>() : mlir::arith::AndIOp{};
+      if (!prior || !tie || !typedCmp(live.getLhs(), "ge", curIdx, {}, IP::sge, FP::OGE) ||
+          !typedCmp(prior.getLhs(), "lt", iterArgs[k+t], {}, IP::slt, FP::OLT) ||
+          !typedCmp(tie.getLhs(), "eq", curVal, iterArgs[t], IP::eq, FP::OEQ) ||
+          !typedCmp(tie.getRhs(), "lt", curIdx, iterArgs[k+t], IP::slt, FP::OLT))
+        return false;
+      for (auto *op : {live.getOperation(), win.getOperation(), prior.getOperation(), tie.getOperation()})
+        chainOps.insert(op);
+      greater = prior.getRhs();
+    }
+    if (!typedCmp(greater, "gt", curVal, iterArgs[t], IP::sgt, FP::OGT))
       return false;
     mlir::Value tv, fv, ti, fi;
     mlir::Operation *opNv = nullptr, *opNi = nullptr;
@@ -218,16 +273,14 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
         !matchSel(yield->getOperand(k + t), ct, ti, fi, opNi) || ti != curIdx ||
         fi != iterArgs[k + t])
       return false;
-    chainOps.insert(cmpt);
     chainOps.insert(opNv);
     chainOps.insert(opNi);
     if (t + 1 < k) {
       mlir::Value nextCond = condOf(yield->getOperand(t + 1));
-      auto nextCmp = nextCond ? nextCond.getDefiningOp<mlir::arith::CmpFOp>()
-                              : mlir::arith::CmpFOp();
-      if (!nextCmp || nextCmp->getBlock() != body)
+      mlir::Value nextVal, ignored;
+      mlir::Operation *nextSelect = nullptr;
+      if (!matchSel(yield->getOperand(t+1), nextCond, nextVal, ignored, nextSelect))
         return false;
-      mlir::Value nextVal = nextCmp.getLhs();
       mlir::Value ntv, nfv, yti, yfi, nti, nfi;
       mlir::Operation *opDispV = nullptr, *opNextNi = nullptr,
                       *opDispI = nullptr;
@@ -288,6 +341,7 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
     return false;
   if (out) {
     out->k = k;
+    out->stable = stable;
     out->candidateVal = candVal0;
     out->candidateIdx = ti0;
     out->chainOps = std::move(chainOps);
@@ -803,6 +857,8 @@ struct BoundedHistogramLoopInfo {
   mlir::Operation *addOp = nullptr;
   mlir::Value binIdx;
   mlir::Value deltaVal;
+  mlir::Value guard;
+  llvm::SmallVector<mlir::Operation *> operations;
 };
 
 inline bool matchBoundedHistogramLoop(mlir::scf::ForOp loop,
@@ -818,7 +874,19 @@ inline bool matchBoundedHistogramLoop(mlir::scf::ForOp loop,
   mlir::Value iv = loop.getInductionVar();
   llvm::SmallVector<mlir::memref::StoreOp, 2> stores;
   llvm::SmallVector<mlir::memref::LoadOp, 4> loads;
-  for (mlir::Operation &inst : loop.getBody()->without_terminator()) {
+  llvm::SmallVector<mlir::Operation *> operations;
+  mlir::scf::IfOp guard;
+  for (auto &inst : loop.getBody()->without_terminator()) {
+    if (auto branch = mlir::dyn_cast<mlir::scf::IfOp>(inst)) {
+      if (guard || branch.getNumResults() || !branch.getElseRegion().empty() ||
+          branch.thenBlock()->without_terminator().empty())
+        return false;
+      guard = branch;
+      for (auto &nested : branch.thenBlock()->without_terminator())
+        operations.push_back(&nested);
+    } else operations.push_back(&inst);
+  }
+  for (mlir::Operation &inst : llvm::make_pointee_range(operations)) {
     if (inst.getNumRegions() != 0)
       return false;
     if (auto st = mlir::dyn_cast<mlir::memref::StoreOp>(inst)) {
@@ -829,7 +897,7 @@ inline bool matchBoundedHistogramLoop(mlir::scf::ForOp loop,
       loads.push_back(ld);
       continue;
     }
-    if (!supportedPurePanelArith(inst))
+    if (!supportedPurePanelArith(inst) && !mlir::isa<mlir::arith::CmpIOp>(inst))
       return false;
   }
   if (stores.size() != 1)
@@ -874,6 +942,18 @@ inline bool matchBoundedHistogramLoop(mlir::scf::ForOp loop,
   if (!histLd || orderedValueDependsOn(deltaVal, histLd, loop.getBody()) ||
       orderedValueDependsOn(binIdx, histLd, loop.getBody()))
     return false;
+  if (guard && (llvm::any_of(guard.thenBlock()->without_terminator(), [&](mlir::Operation &op) {
+                  return &op != histLd.getOperation() && &op != histSt.getOperation() &&
+                         &op != addOp && !mlir::isa<mlir::arith::ConstantOp>(op);
+                }) ||
+                !histLd.getResult().hasOneUse() || !addOp->hasOneUse() ||
+                histLd->getBlock() != guard.thenBlock() ||
+                histSt->getBlock() != guard.thenBlock() ||
+                addOp->getBlock() != guard.thenBlock() ||
+                llvm::any_of(loads, [&](mlir::memref::LoadOp ld) {
+                  return ld != histLd && ld->getBlock() != loop.getBody();
+                })))
+    return false;
 
   for (auto ld : loads) {
     if (ld == histLd)
@@ -896,6 +976,8 @@ inline bool matchBoundedHistogramLoop(mlir::scf::ForOp loop,
     out->addOp = addOp;
     out->binIdx = binIdx;
     out->deltaVal = deltaVal;
+    out->guard = guard ? guard.getCondition() : mlir::Value{};
+    out->operations = std::move(operations);
   }
   return true;
 }
@@ -908,6 +990,7 @@ struct BoundedScatterLoopInfo {
   mlir::Operation *posCast = nullptr;
   mlir::Value binIdx;
   llvm::SmallVector<mlir::memref::StoreOp, 4> scatterStores;
+  llvm::SmallPtrSet<mlir::Operation *, 8> wraps;
 };
 
 inline bool matchBoundedScatterLoop(mlir::scf::ForOp loop, mlir::func::FuncOp fn,
@@ -995,11 +1078,29 @@ inline bool matchBoundedScatterLoop(mlir::scf::ForOp loop, mlir::func::FuncOp fn
     return false;
 
   llvm::SmallVector<mlir::memref::StoreOp, 4> scatters;
+  llvm::SmallPtrSet<mlir::Operation *, 8> wraps;
   for (auto st : stores) {
     if (st == cursorSt)
       continue;
-    if (st.getIndices().empty() ||
-        st.getIndices().back() != posCast->getResult(0) ||
+    if (st.getIndices().empty()) return false;
+    auto pos = posCast->getResult(0);
+    auto target = st.getIndices().back();
+    if (target != pos) {
+      auto wrap = target.getDefiningOp<mlir::arith::SelectOp>();
+      if (!wrap || wrap.getFalseValue() != pos) return false;
+      auto cmp = wrap.getCondition().getDefiningOp<mlir::arith::CmpIOp>();
+      auto sum = wrap.getTrueValue().getDefiningOp<mlir::arith::AddIOp>();
+      auto n = orderedArgDim(fn, facts, st.getMemRef(), st.getIndices().size() - 1);
+      if (!cmp || !sum || !n || cmp.getPredicate() != mlir::arith::CmpIPredicate::slt ||
+          cmp.getLhs() != pos || !mlir::matchPattern(cmp.getRhs(), mlir::m_Zero()))
+        return false;
+      auto offset = sum.getLhs() == pos ? sum.getRhs() : sum.getRhs() == pos ? sum.getLhs() : mlir::Value{};
+      llvm::APInt size;
+      if (!offset || !mlir::matchPattern(offset, mlir::m_ConstantInt(&size)) || size.getSExtValue() != *n)
+        return false;
+      wraps.insert(cmp); wraps.insert(sum); wraps.insert(wrap);
+    }
+    if (
         !llvm::all_of(st.getIndices().drop_back(), [&](mlir::Value v) {
           return loop.isDefinedOutsideOfLoop(v);
         }) ||
@@ -1012,6 +1113,12 @@ inline bool matchBoundedScatterLoop(mlir::scf::ForOp loop, mlir::func::FuncOp fn
     scatters.push_back(st);
   }
   if (scatters.empty())
+    return false;
+  auto addressUse = [&](mlir::Operation *u) {
+    return wraps.contains(u) || llvm::is_contained(scatters, mlir::dyn_cast<mlir::memref::StoreOp>(u));
+  };
+  if (!llvm::all_of(posCast->getUsers(), addressUse) ||
+      llvm::any_of(wraps, [&](auto *op) { return !llvm::all_of(op->getUsers(), addressUse); }))
     return false;
 
   for (auto ld : loads) {
@@ -1040,6 +1147,7 @@ inline bool matchBoundedScatterLoop(mlir::scf::ForOp loop, mlir::func::FuncOp fn
     out->posCast = posCast;
     out->binIdx = binIdx;
     out->scatterStores = std::move(scatters);
+    out->wraps = std::move(wraps);
   }
   return true;
 }
@@ -1050,18 +1158,20 @@ struct AssociativeScatterUpdate {
   mlir::Operation *combiner = nullptr;
   mlir::memref::StoreOp store;
   mlir::Value contribution;
+  mlir::Value guard;
 };
 
 struct AssociativeScatterLoopInfo {
   int64_t extent = 0;
   llvm::SmallVector<AssociativeScatterUpdate, 2> updates;
+  llvm::SmallVector<mlir::Operation *> operations;
 };
 
 inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
                                         mlir::func::FuncOp fn,
                                         const CallFacts *facts,
                                         AssociativeScatterLoopInfo *out = nullptr) {
-  if (!loop || !fn || !loop->hasAttr("kir.reassociate") ||
+  if (!loop || !fn || !(loop->hasAttr("kir.reassociate") || loop->hasAttr("block.scatter_fold")) ||
       loop.getNumRegionIterArgs() != 0 ||
       !mlir::matchPattern(loop.getLowerBound(), mlir::m_Zero()) ||
       !mlir::matchPattern(loop.getStep(), mlir::m_One()) ||
@@ -1078,7 +1188,25 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
 
   llvm::SmallVector<mlir::memref::StoreOp, 2> stores;
   llvm::SmallVector<mlir::memref::LoadOp, 4> loads;
+  llvm::SmallVector<mlir::Operation *> operations;
   for (mlir::Operation &inst : loop.getBody()->without_terminator()) {
+    auto guard = mlir::dyn_cast<mlir::scf::IfOp>(inst);
+    if (!guard) {
+      operations.push_back(&inst);
+      continue;
+    }
+    // Only the target read-modify-write may be guarded. Other reads must
+    // remain on their original active domain when columns are coalesced.
+    if (guard.getNumResults() || !guard.getElseRegion().empty() ||
+        guard.thenBlock()->getOperations().size() != 4 ||
+        !mlir::isa<mlir::memref::LoadOp>(guard.thenBlock()->front()) ||
+        !mlir::isa<mlir::memref::StoreOp>(guard.thenYield()->getPrevNode()))
+      return false;
+    for (auto &inner : guard.thenBlock()->without_terminator())
+      operations.push_back(&inner);
+  }
+  for (auto *instPtr : operations) {
+    auto &inst = *instPtr;
     if (inst.getNumRegions() != 0)
       return false;
     if (auto st = mlir::dyn_cast<mlir::memref::StoreOp>(inst)) {
@@ -1106,7 +1234,7 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
     if (!elemTy.isF32() && !elemTy.isInteger(32))
       return false;
     mlir::Operation *comb = st.getValue().getDefiningOp();
-    if (!comb || comb->getBlock() != loop.getBody())
+    if (!comb || comb->getBlock() != st->getBlock())
       return false;
     if (elemTy.isInteger(32)) {
       if (!mlir::isa<mlir::arith::AddIOp>(comb))
@@ -1118,14 +1246,15 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
         return false;
     }
     auto ld = comb->getOperand(0).getDefiningOp<mlir::memref::LoadOp>();
-    if (!ld || ld->getBlock() != loop.getBody() || !ld.getResult().hasOneUse() ||
+    if (!ld || ld->getBlock() != st->getBlock() || !ld.getResult().hasOneUse() ||
         ld.getMemRef() != target || ld.getIndices() != st.getIndices())
       return false;
     mlir::Value contrib = comb->getOperand(1);
     if (orderedValueDependsOn(contrib, ld, loop.getBody()))
       return false;
     pairedLoads.insert(ld.getOperation());
-    updates.push_back({target, ld, comb, st, contrib});
+    auto branch = mlir::dyn_cast<mlir::scf::IfOp>(st->getParentOp());
+    updates.push_back({target, ld, comb, st, contrib, branch ? branch.getCondition() : mlir::Value{}});
   }
 
   for (auto ld : loads) {
@@ -1139,6 +1268,7 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
   if (out) {
     out->extent = *extOpt;
     out->updates = std::move(updates);
+    out->operations = std::move(operations);
   }
   return true;
 }

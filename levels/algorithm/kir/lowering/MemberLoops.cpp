@@ -13,7 +13,7 @@ namespace {
 // C(x-y) equals C(x)-C(y) for round-to-nearest binary32 when both
 // nonnegative indices and the signed difference fit its exact integer range.
 // Expose the affine coordinates to panel access analysis only in that range.
-void exposeExactDifferences(Operation &space, const CallFacts *facts) {
+void exposeExactDifferences(Operation &space, const CallFacts *facts, bool narrow) {
   auto exact = [&](Value v) {
     auto arg = dyn_cast<BlockArgument>(v);
     if (!arg || !v.getType().isIndex())
@@ -44,7 +44,7 @@ void exposeExactDifferences(Operation &space, const CallFacts *facts) {
     auto cvt = [&](Value v) {
       return b.create<arith::SIToFPOp>(
           op->getLoc(), b.getF32Type(),
-          b.create<arith::IndexCastOp>(op->getLoc(), b.getI64Type(), v));
+          b.create<arith::IndexCastOp>(op->getLoc(), narrow ? b.getI32Type() : b.getI64Type(), v));
     };
     auto value = b.create<arith::SubFOp>(op->getLoc(), cvt(sub.getLhs()),
                                          cvt(sub.getRhs()));
@@ -67,7 +67,7 @@ bool readOnly(Operation *op) {
 // mass even if another publication appears between the SSA uses. Restrict the
 // proof to immutable ABI inputs and spaces whose only effects are reads and
 // independent output stores.
-void shareInputExpressions(Operation &space, const llvm::json::Array &abi) {
+bool shareInputExpressions(Operation &space, const llvm::json::Array &abi) {
   auto fn = space.getParentOfType<func::FuncOp>();
   auto direction = [&](Value v, StringRef expected) {
     auto arg = dyn_cast<BlockArgument>(v);
@@ -89,7 +89,7 @@ void shareInputExpressions(Operation &space, const llvm::json::Array &abi) {
   if (space.walk([&](Operation *op) {
         return safe(op) ? WalkResult::advance() : WalkResult::interrupt();
       }).wasInterrupted())
-    return;
+    return false;
   space.walk([&](Block *body) {
     DenseMap<llvm::hash_code, SmallVector<Operation *, 1>> known;
     for (Operation &op : llvm::make_early_inc_range(body->without_terminator())) {
@@ -112,15 +112,19 @@ void shareInputExpressions(Operation &space, const llvm::json::Array &abi) {
       }
     }
   });
+  return true;
 }
 
 // Combine independent folds over the same member interval. Both regions
 // execute the same reads in the same per-result order; values derived from
 // the first fold may move past the second only if it does not consume them.
-void fuseReadFolds(Block &body) {
+void fuseReadFolds(Block &body, bool disjointOutputs) {
+  auto publication = [&](Operation *op) {
+    return disjointOutputs && (isa<memref::StoreOp>(op) || op->getName().stripDialect() == "slice_write");
+  };
   scf::ForOp first;
   for (Operation &op : llvm::make_early_inc_range(body.without_terminator())) {
-    if (!readOnly(&op)) {
+    if (!readOnly(&op) && !publication(&op)) {
       first = nullptr;
       continue;
     }
@@ -142,7 +146,8 @@ void fuseReadFolds(Block &body) {
       continue;
     }
     if (first.getNumResults() != 1 || next.getNumResults() != 1 ||
-        !first.getResult(0).getType().isF32() ||
+        (!first.getResult(0).getType().isF32() &&
+         !(disjointOutputs && isa<RankedTensorType>(first.getResult(0).getType()))) ||
         !isa<RankedTensorType>(next.getResult(0).getType())) {
       first = next;
       continue;
@@ -152,11 +157,11 @@ void fuseReadFolds(Block &body) {
     SmallVector<Operation *> after;
     bool barrier = false;
     for (auto *p = first->getNextNode(); p != next; p = p->getNextNode()) {
-      if (p->getNumRegions() || !isPure(p)) {
+      if (p->getNumRegions() || (!isPure(p) && !publication(p))) {
         barrier = true;
         break;
       }
-      if (llvm::any_of(p->getOperands(),
+      if (publication(p) || llvm::any_of(p->getOperands(),
                        [&](Value v) { return later.contains(v); })) {
         after.push_back(p);
         later.insert(p->getResults().begin(), p->getResults().end());
@@ -237,7 +242,7 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
   auto fold = loops[0];
   if (fold.getNumResults() != 1 || !fold.getResult(0).getType().isF32() ||
       !(fold->hasAttr("kir.contract_fold") || fold->hasAttr("kir.ordered_members") ||
-        (dialect == "block" && fold->hasAttr("kir.reassociate"))))
+        fold->hasAttr("kir.reassociate")))
     return false;
   DenseSet<Value> varying{iv, fold.getRegionIterArgs()[0], fold.getResult(0)};
   auto uniform = [&](Value x) { return !varying.contains(x); };
@@ -248,9 +253,13 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
         return false;
       if (llvm::all_of(read.getIndices(), uniform))
         return true;
+      auto &inShape = *desc(view)->getArray("dims");
+      // Block vectors take their lanes from the explicit induction variable.
+      // CPU vectors also name each repeated ABI dimension by its occurrence.
       if (read.getIndices().back() != iv ||
           !llvm::all_of(read.getIndices().drop_back(), uniform) ||
-          !sameLastMember(*desc(view)->getArray("dims"), outShape))
+          (dialect == "block" ? inShape.back() != outShape.back()
+                              : !sameLastMember(inShape, outShape)))
         return false;
       varying.insert(read.getResult());
       return true;
@@ -391,11 +400,24 @@ void widenMemberLoops(func::FuncOp fn, StringRef dialect,
     auto &body = space.getRegion(0).front();
     for (auto loop : llvm::make_early_inc_range(body.getOps<scf::ForOp>()))
       widenPublication(loop, dialect, facts, limit, *abi->getAsArray());
-    if (dialect == "cpu")
-      exposeExactDifferences(space, facts);
+    exposeExactDifferences(space, facts, dialect == "block");
     if (dialect == "block")
-      shareInputExpressions(space, *abi->getAsArray());
-    fuseReadFolds(body);
+      space.walk([](Operation *op) {
+        if (op->getName().getStringRef() != "kir.map" ||
+            op->getAttrOfType<StringAttr>("opcode") != "cast" ||
+            op->hasAttr("saturate") || !op->getOperand(0).getType().isIndex() ||
+            !op->getResult(0).getType().isF32())
+          return;
+        // Panel legality and tiling consume typed arithmetic. Keep the signed
+        // difference in index precision through to the one floating conversion.
+        OpBuilder b(op);
+        auto wide = b.create<arith::IndexCastOp>(op->getLoc(), b.getI64Type(), op->getOperand(0));
+        auto result = b.create<arith::SIToFPOp>(op->getLoc(), b.getF32Type(), wide);
+        op->getResult(0).replaceAllUsesWith(result);
+        op->erase();
+      });
+    bool disjointOutputs = dialect == "block" && shareInputExpressions(space, *abi->getAsArray());
+    fuseReadFolds(body, disjointOutputs);
   }
 }
 } // namespace intentdsl::kir

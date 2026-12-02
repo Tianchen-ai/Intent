@@ -15,6 +15,11 @@ struct OwnerTiles : Tiles {
   OwnerAccess access;
   using Values = llvm::DenseMap<Value, Value>;
   Values outer;
+  struct RowValue { Operation *producer; SmallVector<Value> prefix; Value tile; };
+  DenseMap<Value, RowValue> rowValues;
+  void rememberRow(scf::ForOp loop, memref::StoreOp store, Value tile, Value mask);
+  Value previousRow(scf::ForOp loop, memref::LoadOp load, Type type, Value mask);
+  bool uniformRowPublication(scf::ForOp loop, const Values &parent, Value mask);
   OwnerTiles(func::FuncOp fn, Operation &scope, StringRef unit,
              OwnerAccess access);
   Type lifted(Value source);
@@ -46,6 +51,8 @@ struct OwnerTiles : Tiles {
     bool causalInclusive = false;
   };
   bool canVectorizeIndependentLoop(scf::ForOp loop);
+  Value integerPanelSum(scf::ForOp loop, const Values &parent, Value mask);
+  SmallVector<Value> extremumPanel(scf::ForOp loop, const Values &parent, Value mask);
   void vectorizedLoop(scf::ForOp loop, const Values &env, Value mask);
   void triangularLoop(scf::ForOp loop, const TriangularRecurrenceInfo &tri,
                       const Values &env, Value mask);

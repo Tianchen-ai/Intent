@@ -24,16 +24,39 @@ bool canGroupReads(Operation *o, const compilerinfra::TargetProfile &p,
     return false;
   auto loop = *loops.begin();
   auto d = loop.getUpperBound().getDefiningOp<memref::DimOp>();
-  if (!d || !d.getConstantIndex() ||
-      !matchPattern(loop.getLowerBound(), m_Zero()) ||
+  if (!matchPattern(loop.getLowerBound(), m_Zero()) ||
       !matchPattern(loop.getStep(), m_One()) ||
       loop.getNumRegionIterArgs() == 0 ||
       llvm::any_of(*loop.getBody(),
                    [](Operation &o) { return o.getNumRegions() != 0; }))
     return false;
-  auto n = (*p.services.get<CallFacts>()->shapeOf(
-      d.getSource()))[*d.getConstantIndex()]
-               .getAsInteger();
+  bool hasRead = false;
+  for (auto &op : loop.getBody()->without_terminator()) {
+    Value base;
+    if (auto load = dyn_cast<memref::LoadOp>(op))
+      base = load.getMemRef();
+    else if (op.getName().stripDialect() == "slice_read")
+      base = op.getOperand(0);
+    if (base) {
+      auto arg = dyn_cast<BlockArgument>(base);
+      if (!arg || arg.getOwner() != &fn.front() ||
+          (*abi.getAsArray())[arg.getArgNumber()].getAsObject()->getString("direction") != "In")
+        return false;
+      hasRead = true;
+    }
+  }
+  if (!hasRead)
+    return false;
+  std::optional<int64_t> n;
+  APInt constant;
+  if (matchPattern(loop.getUpperBound(), m_ConstantInt(&constant)))
+    n = constant.getSExtValue();
+  else if (d && d.getConstantIndex()) {
+    auto *facts = p.services.get<CallFacts>();
+    auto *shape = facts ? facts->shapeOf(d.getSource()) : nullptr;
+    if (shape && *d.getConstantIndex() < shape->size())
+      n = (*shape)[*d.getConstantIndex()].getAsInteger();
+  }
   return n && *n >= width && *n % width == 0;
 }
 void groupReads(func::FuncOp fn, unsigned width) {
