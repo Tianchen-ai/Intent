@@ -4489,6 +4489,15 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
            {b.getNamedAttr("code", b.getI32IntegerAttr(code))});
   };
   auto emitRowDef = [&](Value inVal, bool isMut = false) -> Value {
+    if (!isMut) {
+      Operation *def = inVal.getDefiningOp();
+      auto mutAttr =
+          def && def->getName().getStringRef() == "weft_host.host_def_i64"
+              ? def->getAttrOfType<BoolAttr>("is_mut")
+              : BoolAttr{};
+      if (!mutAttr || !mutAttr.getValue())
+        return inVal;
+    }
     return makeOp(b, loc, "host_def_i64", {inVal}, {b.getIndexType()},
                   {b.getNamedAttr("is_mut", b.getBoolAttr(isMut))})
         ->getResult(0);

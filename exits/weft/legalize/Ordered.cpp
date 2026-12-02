@@ -352,6 +352,12 @@ struct TiledTwoPassPlan {
   bool hasCausal = false;
   Value causalBoundVal;
   bool causalInclusive = true;
+  bool hasLowerBound = false;
+  Value lowerBaseVal;
+  Value lowerOffsetVal;
+  bool lowerOffsetIsSub = true;
+  bool lowerInclusive = false;
+  Operation *lowerBoundDefOp = nullptr;
   bool hasScoreBuffer = false;
   bool online = false;
   int64_t prefixShape = 0;
@@ -375,8 +381,11 @@ struct TiledTwoPassPlan {
   int64_t vTokCoordPos = -1, vTokMemAx = -1, vVecMemAx = -1, DV = 0, axDV = -1;
 
   Operation *invIfOrSelOp = nullptr;
+  Operation *invMassCmpOp = nullptr;
+  Operation *invRecipOp = nullptr;
   Value invCondVal;
   bool invZeroWhenTrue = true;
+  bool invMassZeroGuard = false;
   bool hasDirectRecip = false;
   Operation *ySplatOp = nullptr;
   Operation *yMulOp = nullptr;
@@ -787,8 +796,8 @@ struct OrderedLowerer {
     plan.stage2MassRes = stage2->getResult(0);
     plan.stage2AccRes = stage2->getResult(1);
 
-    auto extractCausalCond = [&](Value cond, Value iv, Value &bndOut,
-                                 bool &inclOut, bool &trueInPrefix) -> bool {
+    auto extractUpperCond = [&](Value cond, Value iv, Value &bndOut,
+                                bool &inclOut) -> bool {
       auto cmpOp = cond.getDefiningOp<arith::CmpIOp>();
       if (!cmpOp)
         return false;
@@ -801,26 +810,120 @@ struct OrderedLowerer {
         if (pred == arith::CmpIPredicate::sle) {
           bndOut = rhs;
           inclOut = true;
-          trueInPrefix = true;
           return true;
         }
         if (pred == arith::CmpIPredicate::slt) {
           bndOut = rhs;
           inclOut = false;
-          trueInPrefix = true;
           return true;
         }
       } else if (rhs == iv && validBound(lhs)) {
         if (pred == arith::CmpIPredicate::sge) {
           bndOut = lhs;
           inclOut = true;
-          trueInPrefix = true;
           return true;
         }
         if (pred == arith::CmpIPredicate::sgt) {
           bndOut = lhs;
           inclOut = false;
-          trueInPrefix = true;
+          return true;
+        }
+      }
+      return false;
+    };
+    auto extractLowerCond = [&](Value cond, Value iv, Value &baseOut,
+                                Value &offOut, bool &offIsSubOut,
+                                bool &inclOut, Operation *&defOpOut) -> bool {
+      auto cmpOp = cond.getDefiningOp<arith::CmpIOp>();
+      if (!cmpOp)
+        return false;
+      auto pred = cmpOp.getPredicate();
+      Value lhs = cmpOp.getLhs(), rhs = cmpOp.getRhs();
+      Value loVal;
+      if (lhs == iv && (pred == arith::CmpIPredicate::sgt ||
+                        pred == arith::CmpIPredicate::sge)) {
+        loVal = rhs;
+        inclOut = (pred == arith::CmpIPredicate::sge);
+      } else if (rhs == iv && (pred == arith::CmpIPredicate::slt ||
+                               pred == arith::CmpIPredicate::sle)) {
+        loVal = lhs;
+        inclOut = (pred == arith::CmpIPredicate::sle);
+      } else {
+        return false;
+      }
+      baseOut = Value{};
+      offOut = Value{};
+      offIsSubOut = true;
+      defOpOut = nullptr;
+      if (loVal == innerArg || isTopCommon(isTopCommon, loVal)) {
+        baseOut = loVal;
+        return true;
+      }
+      if (auto subOp = loVal.getDefiningOp<arith::SubIOp>()) {
+        if (subOp.getLhs() == innerArg &&
+            isTopCommon(isTopCommon, subOp.getRhs())) {
+          baseOut = innerArg;
+          offOut = subOp.getRhs();
+          offIsSubOut = true;
+          defOpOut = subOp.getOperation();
+          return true;
+        }
+      } else if (auto addOp = loVal.getDefiningOp<arith::AddIOp>()) {
+        if (addOp.getLhs() == innerArg &&
+            isTopCommon(isTopCommon, addOp.getRhs())) {
+          baseOut = innerArg;
+          offOut = addOp.getRhs();
+          offIsSubOut = false;
+          defOpOut = addOp.getOperation();
+          return true;
+        }
+        if (addOp.getRhs() == innerArg &&
+            isTopCommon(isTopCommon, addOp.getLhs())) {
+          baseOut = innerArg;
+          offOut = addOp.getLhs();
+          offIsSubOut = false;
+          defOpOut = addOp.getOperation();
+          return true;
+        }
+      }
+      return false;
+    };
+    auto extractWindowCond =
+        [&](Value cond, Value iv, bool &hasUpOut, Value &bndOut, bool &inclOut,
+            bool &hasLoOut, Value &loBaseOut, Value &loOffOut,
+            bool &loIsSubOut, bool &loInclOut, Operation *&loDefOut,
+            bool &trueInWindow) -> bool {
+      hasUpOut = false;
+      hasLoOut = false;
+      bndOut = Value{};
+      loBaseOut = Value{};
+      loOffOut = Value{};
+      loIsSubOut = true;
+      loInclOut = false;
+      loDefOut = nullptr;
+      trueInWindow = true;
+      if (extractUpperCond(cond, iv, bndOut, inclOut)) {
+        hasUpOut = true;
+        return true;
+      }
+      if (extractLowerCond(cond, iv, loBaseOut, loOffOut, loIsSubOut,
+                           loInclOut, loDefOut)) {
+        hasLoOut = true;
+        return true;
+      }
+      if (auto andOp = cond.getDefiningOp<arith::AndIOp>()) {
+        if (extractUpperCond(andOp.getLhs(), iv, bndOut, inclOut) &&
+            extractLowerCond(andOp.getRhs(), iv, loBaseOut, loOffOut,
+                             loIsSubOut, loInclOut, loDefOut)) {
+          hasUpOut = true;
+          hasLoOut = true;
+          return true;
+        }
+        if (extractUpperCond(andOp.getRhs(), iv, bndOut, inclOut) &&
+            extractLowerCond(andOp.getLhs(), iv, loBaseOut, loOffOut,
+                             loIsSubOut, loInclOut, loDefOut)) {
+          hasUpOut = true;
+          hasLoOut = true;
           return true;
         }
       }
@@ -845,17 +948,27 @@ struct OrderedLowerer {
     Value rawScore = stepScore;
     Operation *pass1CausalIf = nullptr;
     if (auto selOp = stepScore.getDefiningOp<arith::SelectOp>()) {
-      Value bnd;
-      bool incl = true, inTrue = true;
-      if (!extractCausalCond(selOp.getCondition(), iv1, bnd, incl, inTrue))
+      Value bnd, loBase, loOff;
+      Operation *loDef = nullptr;
+      bool hasUp = false, incl = true, hasLo = false, loSub = true,
+           loIncl = false, inTrue = true;
+      if (!extractWindowCond(selOp.getCondition(), iv1, hasUp, bnd, incl,
+                             hasLo, loBase, loOff, loSub, loIncl, loDef,
+                             inTrue))
         return false;
       Value outVal = inTrue ? selOp.getFalseValue() : selOp.getTrueValue();
       if (!isNegInfConst(outVal))
         return false;
       rawScore = inTrue ? selOp.getTrueValue() : selOp.getFalseValue();
-      plan.hasCausal = true;
+      plan.hasCausal = hasUp;
       plan.causalBoundVal = bnd;
       plan.causalInclusive = incl;
+      plan.hasLowerBound = hasLo;
+      plan.lowerBaseVal = loBase;
+      plan.lowerOffsetVal = loOff;
+      plan.lowerOffsetIsSub = loSub;
+      plan.lowerInclusive = loIncl;
+      plan.lowerBoundDefOp = loDef;
     } else if (auto ifOp = stepScore.getDefiningOp<scf::IfOp>()) {
       if (ifOp->getBlock() != loop1.getBody() || ifOp.getNumResults() != 1 ||
           ifOp.getElseRegion().empty())
@@ -867,9 +980,13 @@ struct OrderedLowerer {
       };
       if (!pureBlock(ifOp.thenBlock()) || !pureBlock(ifOp.elseBlock()))
         return false;
-      Value bnd;
-      bool incl = true, inTrue = true;
-      if (!extractCausalCond(ifOp.getCondition(), iv1, bnd, incl, inTrue))
+      Value bnd, loBase, loOff;
+      Operation *loDef = nullptr;
+      bool hasUp = false, incl = true, hasLo = false, loSub = true,
+           loIncl = false, inTrue = true;
+      if (!extractWindowCond(ifOp.getCondition(), iv1, hasUp, bnd, incl,
+                             hasLo, loBase, loOff, loSub, loIncl, loDef,
+                             inTrue))
         return false;
       Value tVal = ifOp.thenYield().getOperand(0);
       Value eVal = ifOp.elseYield().getOperand(0);
@@ -878,9 +995,15 @@ struct OrderedLowerer {
         return false;
       rawScore = inTrue ? tVal : eVal;
       pass1CausalIf = ifOp.getOperation();
-      plan.hasCausal = true;
+      plan.hasCausal = hasUp;
       plan.causalBoundVal = bnd;
       plan.causalInclusive = incl;
+      plan.hasLowerBound = hasLo;
+      plan.lowerBaseVal = loBase;
+      plan.lowerOffsetVal = loOff;
+      plan.lowerOffsetIsSub = loSub;
+      plan.lowerInclusive = loIncl;
+      plan.lowerBoundDefOp = loDef;
     }
 
     auto isFloatOfIndex = [](Value v, Value targetIdx) {
@@ -1196,13 +1319,29 @@ struct OrderedLowerer {
 
       Value expVal = weightVal;
       Operation *pass2CausalIf = nullptr;
-      if (plan.hasCausal) {
+      auto sameWindowCond = [&](Value cond, Value iv, bool &inTrueOut) {
+        Value bnd2, loBase2, loOff2;
+        Operation *loDef2 = nullptr;
+        bool hasUp2 = false, incl2 = true, hasLo2 = false, loSub2 = true,
+             loIncl2 = false;
+        if (!extractWindowCond(cond, iv, hasUp2, bnd2, incl2, hasLo2, loBase2,
+                               loOff2, loSub2, loIncl2, loDef2, inTrueOut))
+          return false;
+        if (hasUp2 != plan.hasCausal || hasLo2 != plan.hasLowerBound)
+          return false;
+        if (hasUp2 &&
+            (bnd2 != plan.causalBoundVal || incl2 != plan.causalInclusive))
+          return false;
+        if (hasLo2 &&
+            (loBase2 != plan.lowerBaseVal || loOff2 != plan.lowerOffsetVal ||
+             loSub2 != plan.lowerOffsetIsSub || loIncl2 != plan.lowerInclusive))
+          return false;
+        return true;
+      };
+      if (plan.hasCausal || plan.hasLowerBound) {
         if (auto sel2 = weightVal.getDefiningOp<arith::SelectOp>()) {
-          Value bnd2;
-          bool incl2 = true, inTrue2 = true;
-          if (!extractCausalCond(sel2.getCondition(), iv2, bnd2, incl2,
-                                 inTrue2) ||
-              bnd2 != plan.causalBoundVal || incl2 != plan.causalInclusive)
+          bool inTrue2 = true;
+          if (!sameWindowCond(sel2.getCondition(), iv2, inTrue2))
             return false;
           Value zVal = inTrue2 ? sel2.getFalseValue() : sel2.getTrueValue();
           if (!isZeroFloatConst(zVal))
@@ -1219,11 +1358,8 @@ struct OrderedLowerer {
           };
           if (!pureBlock(if2.thenBlock()) || !pureBlock(if2.elseBlock()))
             return false;
-          Value bnd2;
-          bool incl2 = true, inTrue2 = true;
-          if (!extractCausalCond(if2.getCondition(), iv2, bnd2, incl2,
-                                 inTrue2) ||
-              bnd2 != plan.causalBoundVal || incl2 != plan.causalInclusive)
+          bool inTrue2 = true;
+          if (!sameWindowCond(if2.getCondition(), iv2, inTrue2))
             return false;
           Value tVal = if2.thenYield().getOperand(0);
           Value eVal = if2.elseYield().getOperand(0);
@@ -1465,12 +1601,46 @@ struct OrderedLowerer {
         return d && isOneFloatConst(d.getLhs()) &&
                d.getRhs() == plan.stage2MassRes;
       };
+      auto matchMassZeroCond = [&](Value cond, bool &trueWhenZero,
+                                   Operation *&cmpOpOut) -> bool {
+        auto cmpM = cond.getDefiningOp<arith::CmpFOp>();
+        if (!cmpM || cmpM->getBlock() != &srcBb)
+          return false;
+        Value l = cmpM.getLhs(), r = cmpM.getRhs();
+        bool massLhs = (l == plan.stage2MassRes && isZeroFloatConst(r));
+        bool massRhs = (r == plan.stage2MassRes && isZeroFloatConst(l));
+        if (!massLhs && !massRhs)
+          return false;
+        auto pred = cmpM.getPredicate();
+        if (pred == arith::CmpFPredicate::OEQ ||
+            pred == arith::CmpFPredicate::UEQ) {
+          trueWhenZero = true;
+          cmpOpOut = cmpM.getOperation();
+          return true;
+        }
+        if (pred == arith::CmpFPredicate::ONE ||
+            pred == arith::CmpFPredicate::UNE ||
+            (massLhs && (pred == arith::CmpFPredicate::OGT ||
+                         pred == arith::CmpFPredicate::UGT)) ||
+            (massRhs && (pred == arith::CmpFPredicate::OLT ||
+                         pred == arith::CmpFPredicate::ULT))) {
+          trueWhenZero = false;
+          cmpOpOut = cmpM.getOperation();
+          return true;
+        }
+        return false;
+      };
       if (matchRecip(invScalar)) {
         plan.hasDirectRecip = true;
       } else if (auto ifInv = invScalar.getDefiningOp<scf::IfOp>()) {
         if (ifInv->getBlock() != &srcBb || ifInv.getNumResults() != 1 ||
-            ifInv.getElseRegion().empty() ||
-            !isTopCommon(isTopCommon, ifInv.getCondition()))
+            ifInv.getElseRegion().empty())
+          return false;
+        bool massCondZero = false;
+        Operation *massCmp = nullptr;
+        bool isMassGuard =
+            matchMassZeroCond(ifInv.getCondition(), massCondZero, massCmp);
+        if (!isMassGuard && !isTopCommon(isTopCommon, ifInv.getCondition()))
           return false;
         auto pureBlock = [](Block *bb) {
           return llvm::all_of(bb->without_terminator(), [](Operation &o) {
@@ -1482,30 +1652,53 @@ struct OrderedLowerer {
         if (!pureBlock(ifInv.thenBlock()) || !pureBlock(ifInv.elseBlock()))
           return false;
         if (isZeroFloatConst(tVal) && matchRecip(eVal)) {
+          if (isMassGuard && !massCondZero)
+            return false;
           plan.invIfOrSelOp = ifInv.getOperation();
           plan.invCondVal = ifInv.getCondition();
           plan.invZeroWhenTrue = true;
+          plan.invMassZeroGuard = isMassGuard;
+          plan.invMassCmpOp = massCmp;
         } else if (matchRecip(tVal) && isZeroFloatConst(eVal)) {
+          if (isMassGuard && massCondZero)
+            return false;
           plan.invIfOrSelOp = ifInv.getOperation();
           plan.invCondVal = ifInv.getCondition();
           plan.invZeroWhenTrue = false;
+          plan.invMassZeroGuard = isMassGuard;
+          plan.invMassCmpOp = massCmp;
         } else {
           return false;
         }
       } else if (auto selInv = invScalar.getDefiningOp<arith::SelectOp>()) {
-        if (selInv->getBlock() != &srcBb ||
-            !isTopCommon(isTopCommon, selInv.getCondition()))
+        if (selInv->getBlock() != &srcBb)
+          return false;
+        bool massCondZero = false;
+        Operation *massCmp = nullptr;
+        bool isMassGuard =
+            matchMassZeroCond(selInv.getCondition(), massCondZero, massCmp);
+        if (!isMassGuard && !isTopCommon(isTopCommon, selInv.getCondition()))
           return false;
         if (isZeroFloatConst(selInv.getTrueValue()) &&
             matchRecip(selInv.getFalseValue())) {
+          if (isMassGuard && !massCondZero)
+            return false;
           plan.invIfOrSelOp = selInv.getOperation();
           plan.invCondVal = selInv.getCondition();
           plan.invZeroWhenTrue = true;
+          plan.invMassZeroGuard = isMassGuard;
+          plan.invMassCmpOp = massCmp;
+          plan.invRecipOp = selInv.getFalseValue().getDefiningOp();
         } else if (matchRecip(selInv.getTrueValue()) &&
                    isZeroFloatConst(selInv.getFalseValue())) {
+          if (isMassGuard && massCondZero)
+            return false;
           plan.invIfOrSelOp = selInv.getOperation();
           plan.invCondVal = selInv.getCondition();
           plan.invZeroWhenTrue = false;
+          plan.invMassZeroGuard = isMassGuard;
+          plan.invMassCmpOp = massCmp;
+          plan.invRecipOp = selInv.getTrueValue().getDefiningOp();
         } else {
           return false;
         }
@@ -1645,7 +1838,7 @@ struct OrderedLowerer {
         std::to_string(plan.DV) + "],[" + std::to_string(plan.axOwn) + "," +
         std::to_string(plan.axDV) + "]>";
 
-    if (plan.hasCausal)
+    if (plan.hasCausal || plan.hasLowerBound)
       anyTightenedCausalLoop = true;
 
     BlockArgument innerArg = srcBb.getArgument(plan.innerAx);
@@ -1653,6 +1846,11 @@ struct OrderedLowerer {
     skipOps.insert(plan.qReadOp);
     if (plan.qExtOp)
       skipOps.insert(plan.qExtOp);
+    if (plan.lowerBoundDefOp && plan.lowerBoundDefOp->getBlock() == &srcBb &&
+        llvm::all_of(plan.lowerBoundDefOp->getUsers(), [&](Operation *u) {
+          return plan.loop1->isAncestor(u) || plan.stage2Op->isAncestor(u);
+        }))
+      skipOps.insert(plan.lowerBoundDefOp);
     if (plan.zeroAccInitVal)
       if (Operation *zDef = plan.zeroAccInitVal.getDefiningOp())
         if (zDef->hasOneUse() ||
@@ -1662,6 +1860,10 @@ struct OrderedLowerer {
           skipOps.insert(zDef);
     if (plan.invIfOrSelOp && plan.invIfOrSelOp->hasOneUse())
       skipOps.insert(plan.invIfOrSelOp);
+    if (plan.invRecipOp && plan.invRecipOp->hasOneUse())
+      skipOps.insert(plan.invRecipOp);
+    if (plan.invMassCmpOp && plan.invMassCmpOp->hasOneUse())
+      skipOps.insert(plan.invMassCmpOp);
     if (plan.hasDirectRecip)
       if (Operation *dOp = plan.ySplatOp->getOperand(0).getDefiningOp();
           dOp && dOp->hasOneUse())
@@ -1832,33 +2034,66 @@ struct OrderedLowerer {
       TaskTerm weight = unaryOp(plan.useExp2 && !isRvv ? "exp2" : "exp", diff);
       return flush.v ? sel(flush, zero, weight, ty) : weight;
     };
+    auto emitWindowMask2D = [&](TaskTerm tVec64, TaskTerm boundVec64,
+                                StringRef causalPred, TaskTerm lowerVec64,
+                                StringRef lowerPred) -> TaskTerm {
+      TaskTerm m;
+      if (plan.hasCausal)
+        m = cmp(causalPred, boundVec64, tVec64, maskMatTy);
+      if (plan.hasLowerBound) {
+        TaskTerm mLo = cmp(lowerPred, lowerVec64, tVec64, maskMatTy);
+        m = m.v ? bin("and", m, mLo, maskMatTy) : mLo;
+      }
+      return m;
+    };
+    auto emitWindowMask1D = [&](TaskTerm t64, TaskTerm boundVec64,
+                                StringRef causalPred, TaskTerm lowerVec64,
+                                StringRef lowerPred) -> TaskTerm {
+      TaskTerm m;
+      if (plan.hasCausal)
+        m = cmp(causalPred, boundVec64, t64, maskBTy);
+      if (plan.hasLowerBound) {
+        TaskTerm mLo = cmp(lowerPred, lowerVec64, t64, maskBTy);
+        m = m.v ? bin("and", m, mLo, maskBTy) : mLo;
+      }
+      return m;
+    };
     auto emitExpWeight2D = [&](TaskTerm diff, TaskTerm tIv, TaskTerm boundVec64,
-                               StringRef causalPred) -> TaskTerm {
+                               StringRef causalPred, TaskTerm lowerVec64,
+                               StringRef lowerPred) -> TaskTerm {
       if (plan.useExp2 && isRvv)
         diff = bin("mul", diff, ln2S, scoreMatTy);
       TaskTerm ex = expWeight(diff, zeroM, scoreMatTy, maskMatTy);
-      if (plan.hasCausal) {
+      if (plan.hasCausal || plan.hasLowerBound) {
         TaskTerm t64 = castOp(tIv, "si64");
         TaskTerm tVec64 = bin("add", iotaTok64, t64, si64TTy);
-        return sel(cmp(causalPred, boundVec64, tVec64, maskMatTy), ex, zeroM, scoreMatTy);
+        TaskTerm m = emitWindowMask2D(tVec64, boundVec64, causalPred,
+                                      lowerVec64, lowerPred);
+        return sel(m, ex, zeroM, scoreMatTy);
       }
       return ex;
     };
     auto emitExpWeight1D = [&](TaskTerm diff1D, TaskTerm tIv,
-                               TaskTerm boundVec64,
-                               StringRef causalPred) -> TaskTerm {
+                               TaskTerm boundVec64, StringRef causalPred,
+                               TaskTerm lowerVec64,
+                               StringRef lowerPred) -> TaskTerm {
       if (plan.useExp2 && isRvv)
         diff1D = bin("mul", diff1D, ln2S, vecBTy);
       TaskTerm ex1D = expWeight(diff1D, zeroV, vecBTy, maskBTy);
-      if (plan.hasCausal) {
+      if (plan.hasCausal || plan.hasLowerBound) {
         TaskTerm t64 = castOp(tIv, "si64");
-        return sel(cmp(causalPred, boundVec64, t64, maskBTy), ex1D, zeroV, vecBTy);
+        TaskTerm m1D = emitWindowMask1D(t64, boundVec64, causalPred, lowerVec64,
+                                        lowerPred);
+        return sel(m1D, ex1D, zeroV, vecBTy);
       }
       return ex1D;
     };
     auto computeInvVec = [&](TaskTerm mv) -> TaskTerm {
       if (plan.hasDirectRecip)
         return bin("div", oneS, mv, vecBTy);
+      if (plan.invMassZeroGuard)
+        return sel(cmp("eq", mv, zeroV, maskBTy), zeroV,
+                   bin("div", oneS, mv, vecBTy), vecBTy);
       std::optional<bool> staticCond;
       if (auto cmpC = plan.invCondVal.getDefiningOp<arith::CmpIOp>()) {
         auto lC = staticIndexVal(fn, cmpC.getLhs());
@@ -1900,6 +2135,7 @@ struct OrderedLowerer {
     };
     auto loC = staticIndexVal(fn, plan.loop1.getLowerBound());
     auto hiMax = maxStaticIndexVal(fn, plan.loop1.getUpperBound());
+    bool zeroStaticLb = !plan.hasLowerBound && loC && *loC == 0;
     bool staticallyFitsWindow =
         plan.hasScoreBuffer &&
         (!plan.windowGuarded ||
@@ -1909,9 +2145,63 @@ struct OrderedLowerer {
         isStaticMultipleOf(fn, plan.loop1.getUpperBound(), T);
     bool online = plan.online;
     bool exactTiles =
-        online || (exactOrigTiles &&
+        online || (!plan.hasLowerBound && exactOrigTiles &&
                    (!plan.hasCausal || (plan.causalBoundVal == innerArg &&
                                         plan.causalInclusive && B % T == 0)));
+
+    auto tightenWindowLb = [&](TaskTerm origLbTerm,
+                               TaskTerm origUbTerm) -> TaskTerm {
+      if (!plan.hasLowerBound)
+        return origLbTerm;
+      TaskTerm origLb64 = castOp(origLbTerm, "si64");
+      TaskTerm origUb64 = castOp(origUbTerm, "si64");
+      TaskTerm lo64 = castOp(lanes[0].at(plan.lowerBaseVal), "si64");
+      if (plan.lowerOffsetVal) {
+        TaskTerm off64 = castOp(lanes[0].at(plan.lowerOffsetVal), "si64");
+        lo64 = bin(plan.lowerOffsetIsSub ? "sub" : "add", lo64, off64, "si64");
+      }
+      if (!plan.lowerInclusive)
+        lo64 = bin("add", lo64, lit("1", "si64"), "si64");
+      TaskTerm clampedLo =
+          sel(cmp("gt", lo64, origLb64, "i1"), lo64, origLb64, "si64");
+      clampedLo =
+          sel(cmp("lt", clampedLo, origUb64, "i1"), clampedLo, origUb64, "si64");
+      if (online) {
+        auto tile = lit(std::to_string(T), "si64");
+        auto dLo = bin("mul",
+                       bin("div", bin("sub", clampedLo, origLb64, "si64"), tile,
+                           "si64"),
+                       tile, "si64");
+        clampedLo = bin("add", origLb64, dLo, "si64");
+      }
+      return castOp(clampedLo, "index");
+    };
+    auto buildWindowBoundVecs = [&](TaskTerm &boundVec64,
+                                    TaskTerm &lowerVec64) {
+      if (plan.hasCausal) {
+        if (plan.causalBoundVal == innerArg) {
+          TaskTerm qb64 = castOp(lanes[0].at(innerArg), "si64");
+          boundVec64 = bin("add", iotaOwn64, qb64, si64BTy);
+        } else {
+          TaskTerm bs64 = castOp(lanes[0].at(plan.causalBoundVal), "si64");
+          boundVec64 = newVec(bs64, si64BTy);
+        }
+      }
+      if (plan.hasLowerBound) {
+        if (plan.lowerBaseVal == innerArg) {
+          TaskTerm qb64 = castOp(lanes[0].at(innerArg), "si64");
+          lowerVec64 = bin("add", iotaOwn64, qb64, si64BTy);
+        } else {
+          TaskTerm ls64 = castOp(lanes[0].at(plan.lowerBaseVal), "si64");
+          lowerVec64 = newVec(ls64, si64BTy);
+        }
+        if (plan.lowerOffsetVal) {
+          TaskTerm off64 = castOp(lanes[0].at(plan.lowerOffsetVal), "si64");
+          lowerVec64 = bin(plan.lowerOffsetIsSub ? "sub" : "add", lowerVec64,
+                           off64, si64BTy);
+        }
+      }
+    };
 
     auto tightenCausalUb = [&](TaskTerm lbTerm, TaskTerm origUbTerm) -> TaskTerm {
       if (!plan.hasCausal)
@@ -2011,9 +2301,10 @@ struct OrderedLowerer {
         TaskTerm kSl2D =
             slice2D(plan.kMem, kOtherCoords, plan.kTokMemAx, plan.kVecMemAx);
 
-        TaskTerm lb = lanes[0].at(plan.loop1.getLowerBound());
-        TaskTerm ub =
-            tightenCausalUb(lb, lanes[0].at(plan.loop1.getUpperBound()));
+        TaskTerm origLb = lanes[0].at(plan.loop1.getLowerBound());
+        TaskTerm origUb = lanes[0].at(plan.loop1.getUpperBound());
+        TaskTerm lb = tightenWindowLb(origLb, origUb);
+        TaskTerm ub = tightenCausalUb(lb, origUb);
         TaskTerm tMain = ub;
         if (!exactTiles) {
           TaskTerm span = bin("sub", ub, lb, "index");
@@ -2021,17 +2312,10 @@ struct OrderedLowerer {
           tMain = bin("add", lb, bin("mul", nTiles, cT, "index"), "index");
         }
 
-        TaskTerm boundVec64;
+        TaskTerm boundVec64, lowerVec64;
         StringRef causalPred = plan.causalInclusive ? "ge" : "gt";
-        if (plan.hasCausal) {
-          if (plan.causalBoundVal == innerArg) {
-            TaskTerm qb64 = castOp(lanes[0].at(innerArg), "si64");
-            boundVec64 = bin("add", iotaOwn64, qb64, si64BTy);
-          } else {
-            TaskTerm bs64 = castOp(lanes[0].at(plan.causalBoundVal), "si64");
-            boundVec64 = newVec(bs64, si64BTy);
-          }
-        }
+        StringRef lowerPred = plan.lowerInclusive ? "le" : "lt";
+        buildWindowBoundVecs(boundVec64, lowerVec64);
 
         if (plan.prefixShape) {
           TaskTerm minimum{plan.minimumValueTokens, "index"};
@@ -2100,7 +2384,7 @@ struct OrderedLowerer {
                                 plan.scoreEngine),
                 t);
             TaskTerm valid;
-            if (!exactOrigTiles || plan.hasCausal) {
+            if (!exactOrigTiles || plan.hasCausal || plan.hasLowerBound) {
               auto cols = bin("add", iotaTok64, castOp(t, "si64"), si64TTy);
               if (!exactOrigTiles) {
                 auto limit =
@@ -2109,9 +2393,11 @@ struct OrderedLowerer {
                             "!weft_kernel.value<i1,[" + std::to_string(T) +
                                 "],[" + std::to_string(plan.axTok) + "]>");
               }
-              if (plan.hasCausal) {
-                auto causal = cmp(causalPred, boundVec64, cols, maskMatTy);
-                valid = valid.v ? bin("and", causal, valid, maskMatTy) : causal;
+              if (plan.hasCausal || plan.hasLowerBound) {
+                auto winMask = emitWindowMask2D(cols, boundVec64, causalPred,
+                                                lowerVec64, lowerPred);
+                valid =
+                    valid.v ? bin("and", winMask, valid, maskMatTy) : winMask;
               }
             }
             auto selected =
@@ -2192,7 +2478,8 @@ struct OrderedLowerer {
           TaskTerm sc = scoreProduct(qForContract, kForC);
           sc = applyScoreAffine2D(sc, tIv);
           if (plan.hasScoreBuffer) {
-            TaskTerm offIdx = loC && *loC == 0 ? tIv : bin("sub", tIv, lb, "index");
+            TaskTerm offIdx =
+                zeroStaticLb ? tIv : bin("sub", tIv, lb, "index");
             TaskTerm off64 = castOp(offIdx, "si64");
             TaskTerm baseOff = bin("mul", off64, cB64, "si64");
             TaskTerm pOff = bin("add", tileSlotOff, baseOff, si64MatTy);
@@ -2222,10 +2509,11 @@ struct OrderedLowerer {
             }
           }
           TaskTerm msc = sc;
-          if (plan.hasCausal) {
+          if (plan.hasCausal || plan.hasLowerBound) {
             TaskTerm t64 = castOp(tIv, "si64");
             TaskTerm tVec64 = bin("add", iotaTok64, t64, si64TTy);
-            TaskTerm m = cmp(causalPred, boundVec64, tVec64, maskMatTy);
+            TaskTerm m = emitWindowMask2D(tVec64, boundVec64, causalPred,
+                                          lowerVec64, lowerPred);
             msc = sel(m, sc, ninfM, scoreMatTy);
           }
           TaskTerm rmax = reduceOp(msc, "max", 1, vecBTy);
@@ -2269,7 +2557,7 @@ struct OrderedLowerer {
               sc1D = applyScoreAffine1D(sc1D, tIv);
               if (plan.hasScoreBuffer) {
                 TaskTerm offIdx =
-                    loC && *loC == 0 ? tIv : bin("sub", tIv, lb, "index");
+                    zeroStaticLb ? tIv : bin("sub", tIv, lb, "index");
                 TaskTerm off64 = castOp(offIdx, "si64");
                 TaskTerm baseOff = bin("mul", off64, cB64, "si64");
                 TaskTerm pOff1D = bin("add", qSlotOff, baseOff, si64BTy);
@@ -2299,9 +2587,10 @@ struct OrderedLowerer {
                 }
               }
               TaskTerm msc1D = sc1D;
-              if (plan.hasCausal) {
+              if (plan.hasCausal || plan.hasLowerBound) {
                 TaskTerm t64 = castOp(tIv, "si64");
-                TaskTerm m1D = cmp(causalPred, boundVec64, t64, maskBTy);
+                TaskTerm m1D = emitWindowMask1D(t64, boundVec64, causalPred,
+                                                lowerVec64, lowerPred);
                 msc1D = sel(m1D, sc1D, ninfV, vecBTy);
               }
               TaskTerm npk = bin("max", pkIter, msc1D, vecBTy);
@@ -2338,9 +2627,10 @@ struct OrderedLowerer {
           continue;
         }
         TaskTerm c0 = idx(0), c1 = idx(1), cT = idx(T);
-        TaskTerm lb = lanes[0].at(plan.loop1.getLowerBound());
-        TaskTerm ub =
-            tightenCausalUb(lb, lanes[0].at(plan.loop1.getUpperBound()));
+        TaskTerm origLb = lanes[0].at(plan.loop1.getLowerBound());
+        TaskTerm origUb = lanes[0].at(plan.loop1.getUpperBound());
+        TaskTerm lb = tightenWindowLb(origLb, origUb);
+        TaskTerm ub = tightenCausalUb(lb, origUb);
         TaskTerm span = (!exactTiles || (plan.hasScoreBuffer && !staticallyFitsWindow))
                             ? bin("sub", ub, lb, "index")
                             : TaskTerm{};
@@ -2360,17 +2650,10 @@ struct OrderedLowerer {
         TaskTerm vSl2D =
             slice2D(plan.vMem, vOtherCoords, plan.vTokMemAx, plan.vVecMemAx);
 
-        TaskTerm boundVec64;
+        TaskTerm boundVec64, lowerVec64;
         StringRef causalPred = plan.causalInclusive ? "ge" : "gt";
-        if (plan.hasCausal) {
-          if (plan.causalBoundVal == innerArg) {
-            TaskTerm qb64 = castOp(lanes[0].at(innerArg), "si64");
-            boundVec64 = bin("add", iotaOwn64, qb64, si64BTy);
-          } else {
-            TaskTerm bs64 = castOp(lanes[0].at(plan.causalBoundVal), "si64");
-            boundVec64 = newVec(bs64, si64BTy);
-          }
-        }
+        StringRef lowerPred = plan.lowerInclusive ? "le" : "lt";
+        buildWindowBoundVecs(boundVec64, lowerVec64);
 
         std::string narrowScoreMatTy, narrowVecBTy;
         if (plan.weightRoundType) {
@@ -2399,7 +2682,7 @@ struct OrderedLowerer {
               OpBuilder::InsertionGuard g(b);
               b.setInsertionPointToEnd(&fBb);
               TaskTerm offIdx =
-                  loC && *loC == 0 ? tIv : bin("sub", tIv, lb, "index");
+                  zeroStaticLb ? tIv : bin("sub", tIv, lb, "index");
               TaskTerm off64 = castOp(offIdx, "si64");
               TaskTerm baseOff = bin("mul", off64, cB64, "si64");
               TaskTerm pOff = bin("add", tileSlotOff, baseOff, si64MatTy);
@@ -2417,7 +2700,8 @@ struct OrderedLowerer {
               TaskTerm diff =
                   applyPostSubScale(bin("sub", sc, peakVec, scoreMatTy),
                                     scoreMatTy);
-              TaskTerm wt = emitExpWeight2D(diff, tIv, boundVec64, causalPred);
+              TaskTerm wt = emitExpWeight2D(diff, tIv, boundVec64, causalPred,
+                                            lowerVec64, lowerPred);
               TaskTerm rsum = reduceOp(wt, "add", 1, vecBTy);
               TaskTerm nms = bin("add", msIter, rsum, vecBTy);
               TaskTerm wF = plan.weightRoundType
@@ -2445,7 +2729,7 @@ struct OrderedLowerer {
                 OpBuilder::InsertionGuard g(b);
                 b.setInsertionPointToEnd(&fBb);
                 TaskTerm offIdx =
-                    loC && *loC == 0 ? tIv : bin("sub", tIv, lb, "index");
+                    zeroStaticLb ? tIv : bin("sub", tIv, lb, "index");
                 TaskTerm off64 = castOp(offIdx, "si64");
                 TaskTerm baseOff = bin("mul", off64, cB64, "si64");
                 TaskTerm pOff1D = bin("add", qSlotOff, baseOff, si64BTy);
@@ -2462,8 +2746,8 @@ struct OrderedLowerer {
                 TaskTerm diff1D =
                     applyPostSubScale(bin("sub", sc1D, peakVec, vecBTy),
                                       vecBTy);
-                TaskTerm wt1D =
-                    emitExpWeight1D(diff1D, tIv, boundVec64, causalPred);
+                TaskTerm wt1D = emitExpWeight1D(
+                    diff1D, tIv, boundVec64, causalPred, lowerVec64, lowerPred);
                 TaskTerm nms = bin("add", msIter, wt1D, vecBTy);
                 TaskTerm wF1D = plan.weightRoundType
                                     ? castOp(castOp(wt1D, narrowVecBTy), vecBTy)
@@ -2526,7 +2810,7 @@ struct OrderedLowerer {
                 OpBuilder::InsertionGuard g(b);
                 b.setInsertionPointToEnd(&fBb);
                 TaskTerm offIdx =
-                    loC && *loC == 0 ? tIv : bin("sub", tIv, lb, "index");
+                    zeroStaticLb ? tIv : bin("sub", tIv, lb, "index");
                 TaskTerm off64 = castOp(offIdx, "si64");
                 TaskTerm baseOff = bin("mul", off64, cB64, "si64");
                 TaskTerm wOff = bin("add", tileSlotOff, baseOff, si64MatTy);
@@ -2566,7 +2850,7 @@ struct OrderedLowerer {
                   OpBuilder::InsertionGuard g(b);
                   b.setInsertionPointToEnd(&fBb);
                   TaskTerm offIdx =
-                      loC && *loC == 0 ? tIv : bin("sub", tIv, lb, "index");
+                      zeroStaticLb ? tIv : bin("sub", tIv, lb, "index");
                   TaskTerm off64 = castOp(offIdx, "si64");
                   TaskTerm baseOff = bin("mul", off64, cB64, "si64");
                   TaskTerm pOff1D = bin("add", qSlotOff, baseOff, si64BTy);
@@ -2643,7 +2927,7 @@ struct OrderedLowerer {
                                         : castOp(scaledSub, ySubMatTy);
                 TaskTerm ySubTile = subview2D(ySl2D, lanes[0].at(innerArg).v,
                                               dv0Idx.v, B, subDV, false,
-                                              ySl2D.type);
+                                              commitSubSlTy);
                 makeOp(b, loc, "task_commit", {finalSub.v, ySubTile.v}, {},
                        {b.getNamedAttr("val_type",
                                        b.getStringAttr(finalSub.type)),
@@ -2713,7 +2997,8 @@ struct OrderedLowerer {
               TaskTerm diff =
                   applyPostSubScale(bin("sub", sc, peakVec, scoreMatTy),
                                     scoreMatTy);
-              TaskTerm wt = emitExpWeight2D(diff, tIv, boundVec64, causalPred);
+              TaskTerm wt = emitExpWeight2D(diff, tIv, boundVec64, causalPred,
+                                            lowerVec64, lowerPred);
               TaskTerm rsum = reduceOp(wt, "add", 1, vecBTy);
               TaskTerm nms = bin("add", msIter, rsum, vecBTy);
               bool passNarrowW =
@@ -2803,8 +3088,9 @@ struct OrderedLowerer {
                   TaskTerm diff1D =
                       applyPostSubScale(bin("sub", sc1D, peakVec, vecBTy),
                                         vecBTy);
-                  TaskTerm wt1D =
-                      emitExpWeight1D(diff1D, tIv, boundVec64, causalPred);
+                  TaskTerm wt1D = emitExpWeight1D(
+                      diff1D, tIv, boundVec64, causalPred, lowerVec64,
+                      lowerPred);
                   TaskTerm nms = bin("add", msIter, wt1D, vecBTy);
                   TaskTerm wF1D = plan.weightRoundType
                                       ? castOp(castOp(wt1D, narrowVecBTy), vecBTy)
@@ -2929,7 +3215,7 @@ struct OrderedLowerer {
             TaskTerm sc;
             if (fromBuffer) {
               TaskTerm offIdx =
-                  loC && *loC == 0 ? tIv : bin("sub", tIv, lb, "index");
+                  zeroStaticLb ? tIv : bin("sub", tIv, lb, "index");
               TaskTerm off64 = castOp(offIdx, "si64");
               TaskTerm baseOff = bin("mul", off64, cB64, "si64");
               TaskTerm pOff = bin("add", tileSlotOff, baseOff, si64MatTy);
@@ -2955,7 +3241,8 @@ struct OrderedLowerer {
             TaskTerm diff =
                 applyPostSubScale(bin("sub", sc, peakVec, scoreMatTy),
                                   scoreMatTy);
-            TaskTerm wt = emitExpWeight2D(diff, tIv, boundVec64, causalPred);
+            TaskTerm wt = emitExpWeight2D(diff, tIv, boundVec64, causalPred,
+                                          lowerVec64, lowerPred);
             TaskTerm rsum = reduceOp(wt, "add", 1, vecBTy);
             TaskTerm nms = bin("add", msIter, rsum, vecBTy);
             bool passNarrowW =
@@ -3004,7 +3291,7 @@ struct OrderedLowerer {
             TaskTerm sc1D;
             if (fromBuffer) {
               TaskTerm offIdx =
-                  loC && *loC == 0 ? tIv : bin("sub", tIv, lb, "index");
+                  zeroStaticLb ? tIv : bin("sub", tIv, lb, "index");
               TaskTerm off64 = castOp(offIdx, "si64");
               TaskTerm baseOff = bin("mul", off64, cB64, "si64");
               TaskTerm pOff1D = bin("add", qSlotOff, baseOff, si64BTy);
@@ -3031,8 +3318,8 @@ struct OrderedLowerer {
             }
             TaskTerm diff1D =
                 applyPostSubScale(bin("sub", sc1D, peakVec, vecBTy), vecBTy);
-            TaskTerm wt1D =
-                emitExpWeight1D(diff1D, tIv, boundVec64, causalPred);
+            TaskTerm wt1D = emitExpWeight1D(
+                diff1D, tIv, boundVec64, causalPred, lowerVec64, lowerPred);
             TaskTerm nms = bin("add", msIter, wt1D, vecBTy);
             TaskTerm wF1D = plan.weightRoundType
                                 ? castOp(castOp(wt1D, narrowVecBTy), vecBTy)
@@ -3170,7 +3457,7 @@ struct OrderedLowerer {
                                     : castOp(scaledSub, ySubMatTy);
             TaskTerm ySubTile = subview2D(ySl2D, lanes[0].at(innerArg).v,
                                           dv0Idx.v, B, subDV, false,
-                                          ySl2D.type);
+                                          commitSubSlTy);
             makeOp(b, loc, "task_commit", {finalSub.v, ySubTile.v}, {},
                    {b.getNamedAttr("val_type", b.getStringAttr(finalSub.type)),
                     b.getNamedAttr("slice_type",
@@ -3193,8 +3480,6 @@ struct OrderedLowerer {
         TaskTerm ySl2D =
             slice2D(plan.yMem, yOtherCoords, plan.yOwnMemAx, plan.yVecMemAx);
         TaskTerm c0 = idx(0);
-        TaskTerm ySub = subview2D(ySl2D, lanes[0].at(innerArg).v, c0.v, B,
-                                  plan.DV, false, ySl2D.type);
         std::string commitSlTy = ySl2D.type;
         auto brk = commitSlTy.rfind(">,[");
         if (brk != std::string::npos) {
@@ -3203,6 +3488,8 @@ struct OrderedLowerer {
                              "[" + std::to_string(B) + "," +
                                  std::to_string(plan.DV) + "]");
         }
+        TaskTerm ySub = subview2D(ySl2D, lanes[0].at(innerArg).v, c0.v, B,
+                                  plan.DV, false, commitSlTy);
         makeOp(b, loc, "task_commit", {finalOut.v, ySub.v}, {},
                {b.getNamedAttr("val_type", b.getStringAttr(finalOut.type)),
                 b.getNamedAttr("slice_type", b.getStringAttr(commitSlTy))});
@@ -4474,6 +4761,202 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   bool emptyExtent = false;
   std::map<std::pair<std::string, unsigned>, int64_t> dimNames;
 
+  using ArgDim = std::pair<unsigned, unsigned>;
+  std::map<ArgDim, ArgDim> intDimParent;
+  std::map<ArgDim, int64_t> intDimExtent;
+  for (auto [i, v] : llvm::enumerate(fn.getArguments())) {
+    auto view = dyn_cast<MemRefType>(v.getType());
+    if (!view || atomicViews.contains(v))
+      continue;
+    auto *labels = abi[i].getAsObject()->getArray("dims");
+    for (int64_t j = 0; j < view.getRank(); ++j) {
+      if ((*labels)[j].getAsInteger()) {
+        ArgDim key{unsigned(i), unsigned(j)};
+        intDimParent[key] = key;
+        intDimExtent[key] = lowerer.dimOf(v, "cpu.shape", j);
+      }
+    }
+  }
+  auto findIntDim = [&](auto &self, ArgDim x) -> ArgDim {
+    auto it = intDimParent.find(x);
+    if (it == intDimParent.end() || it->second == x)
+      return x;
+    return it->second = self(self, it->second);
+  };
+  auto unionIntDim = [&](ArgDim a, ArgDim b) {
+    if (!intDimParent.count(a) || !intDimParent.count(b) ||
+        intDimExtent[a] != intDimExtent[b])
+      return;
+    ArgDim ra = findIntDim(findIntDim, a), rb = findIntDim(findIntDim, b);
+    if (ra != rb) {
+      if (rb < ra)
+        std::swap(ra, rb);
+      intDimParent[rb] = ra;
+    }
+  };
+  if (!intDimParent.empty()) {
+    DenseMap<Value, Value> canonIv;
+    space.walk([&](Block *blk) {
+      SmallVector<scf::ForOp, 4> loops;
+      for (Operation &op : *blk) {
+        if (auto f = dyn_cast<scf::ForOp>(op)) {
+          for (scf::ForOp prev : loops) {
+            if (prev.getLowerBound() == f.getLowerBound() &&
+                prev.getUpperBound() == f.getUpperBound() &&
+                prev.getStep() == f.getStep()) {
+              canonIv[f.getInductionVar()] = prev.getInductionVar();
+              break;
+            }
+          }
+          loops.push_back(f);
+        }
+      }
+    });
+    auto canonCoord = [&](Value c) -> Value {
+      auto it = canonIv.find(c);
+      return it != canonIv.end() ? it->second : c;
+    };
+    DenseMap<Value, ArgDim> coordSource;
+    auto coordRef = [&](Value rawCoord, ArgDim ad) {
+      if (!rawCoord || !intDimParent.count(ad))
+        return;
+      if (isa_and_nonnull<arith::ConstantOp, arith::ConstantIndexOp>(
+              rawCoord.getDefiningOp()))
+        return;
+      Value c = canonCoord(rawCoord);
+      auto [it, inserted] = coordSource.try_emplace(c, ad);
+      if (!inserted)
+        unionIntDim(it->second, ad);
+    };
+    if (auto spAxes = space.getAttrOfType<DenseI64ArrayAttr>("axes")) {
+      Block &sb = space.getRegion(0).front();
+      for (size_t k = 0; k < spAxes.size() && k < sb.getNumArguments(); ++k) {
+        if (auto ba = dyn_cast<BlockArgument>(space.getOperand(k));
+            ba && ba.getOwner() == &fn.front())
+          coordRef(sb.getArgument(k),
+                   {ba.getArgNumber(), unsigned(spAxes[k])});
+      }
+    }
+    DenseMap<Value, ArgDim> sliceSource;
+    auto sliceRef = [&](Value val, ArgDim ad) {
+      if (!val || !intDimParent.count(ad))
+        return;
+      auto [it, inserted] = sliceSource.try_emplace(val, ad);
+      if (!inserted)
+        unionIntDim(it->second, ad);
+    };
+    auto sliceLink = [&](Value a, Value b) {
+      if (!a || !b)
+        return;
+      auto ia = sliceSource.find(a);
+      auto ib = sliceSource.find(b);
+      if (ia != sliceSource.end() && ib != sliceSource.end())
+        unionIntDim(ia->second, ib->second);
+      else if (ia != sliceSource.end())
+        sliceSource[b] = ia->second;
+      else if (ib != sliceSource.end())
+        sliceSource[a] = ib->second;
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+      space.walk<WalkOrder::PreOrder>([&](Operation *op) {
+        StringRef kind = op->getName().stripDialect();
+        if (kind == "slice_read" && op->getNumOperands() >= 1) {
+          if (auto ba = dyn_cast<BlockArgument>(op->getOperand(0));
+              ba && ba.getOwner() == &fn.front()) {
+            unsigned argIdx = ba.getArgNumber();
+            int64_t r = cast<MemRefType>(ba.getType()).getRank();
+            int64_t ax = op->getAttrOfType<IntegerAttr>("axis").getInt();
+            if (pass == 0) {
+              unsigned cIdx = 1;
+              for (int64_t d = 0; d < r; ++d) {
+                if (d == ax)
+                  continue;
+                if (cIdx < op->getNumOperands())
+                  coordRef(op->getOperand(cIdx++), {argIdx, unsigned(d)});
+              }
+            }
+            sliceRef(op->getResult(0), {argIdx, unsigned(ax)});
+          }
+          return;
+        }
+        if (kind == "slice_write" && op->getNumOperands() >= 2) {
+          if (auto ba = dyn_cast<BlockArgument>(op->getOperand(1));
+              ba && ba.getOwner() == &fn.front()) {
+            unsigned argIdx = ba.getArgNumber();
+            int64_t r = cast<MemRefType>(ba.getType()).getRank();
+            int64_t ax = op->getAttrOfType<IntegerAttr>("axis").getInt();
+            if (pass == 0) {
+              unsigned cIdx = 2;
+              for (int64_t d = 0; d < r; ++d) {
+                if (d == ax)
+                  continue;
+                if (cIdx < op->getNumOperands())
+                  coordRef(op->getOperand(cIdx++), {argIdx, unsigned(d)});
+              }
+            }
+            sliceRef(op->getOperand(0), {argIdx, unsigned(ax)});
+          }
+          return;
+        }
+        if (kind == "lane_splat" && op->getNumOperands() >= 2) {
+          if (auto ba = dyn_cast<BlockArgument>(op->getOperand(1));
+              ba && ba.getOwner() == &fn.front()) {
+            unsigned ax =
+                unsigned(op->getAttrOfType<IntegerAttr>("axis").getInt());
+            sliceRef(op->getResult(0), {ba.getArgNumber(), ax});
+          }
+          return;
+        }
+        if (pass == 0) {
+          if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+            if (auto ba = dyn_cast<BlockArgument>(ld.getMemref());
+                ba && ba.getOwner() == &fn.front())
+              for (auto [d, idx] : llvm::enumerate(ld.getIndices()))
+                coordRef(idx, {ba.getArgNumber(), unsigned(d)});
+            return;
+          }
+          if (auto st = dyn_cast<memref::StoreOp>(op)) {
+            if (auto ba = dyn_cast<BlockArgument>(st.getMemref());
+                ba && ba.getOwner() == &fn.front())
+              for (auto [d, idx] : llvm::enumerate(st.getIndices()))
+                coordRef(idx, {ba.getArgNumber(), unsigned(d)});
+            return;
+          }
+        }
+        if (auto f = dyn_cast<scf::ForOp>(op)) {
+          auto *term = f.getBody()->getTerminator();
+          for (unsigned k = 0; k < f.getNumRegionIterArgs(); ++k) {
+            if (isa<ShapedType>(f.getResult(k).getType())) {
+              sliceLink(f.getInitArgs()[k], f.getRegionIterArgs()[k]);
+              sliceLink(f.getRegionIterArgs()[k], term->getOperand(k));
+              sliceLink(f.getRegionIterArgs()[k], f.getResult(k));
+            }
+          }
+          return;
+        }
+        if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
+          auto *tTerm = ifOp.thenBlock()->getTerminator();
+          auto *eTerm = ifOp.elseBlock() ? ifOp.elseBlock()->getTerminator()
+                                         : nullptr;
+          for (unsigned k = 0; k < ifOp.getNumResults(); ++k) {
+            if (isa<ShapedType>(ifOp.getResult(k).getType())) {
+              sliceLink(tTerm->getOperand(k), ifOp.getResult(k));
+              if (eTerm)
+                sliceLink(eTerm->getOperand(k), ifOp.getResult(k));
+            }
+          }
+          return;
+        }
+        if (op->getNumResults() == 1 &&
+            isa<ShapedType>(op->getResult(0).getType())) {
+          for (Value opr : op->getOperands())
+            if (isa<ShapedType>(opr.getType()))
+              sliceLink(opr, op->getResult(0));
+        }
+      });
+    }
+  }
+
   for (auto [i, v] : llvm::enumerate(fn.getArguments())) {
     bool partial = privateColumns && privateColumns[0] == int64_t(i);
     auto view = dyn_cast<MemRefType>(v.getType());
@@ -4509,15 +4992,26 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
       std::map<std::string, unsigned> occurrences;
       auto *labels = abi[i].getAsObject()->getArray("dims");
       for (int64_t j = 0; j < rank; ++j) {
-        std::string label;
-        llvm::raw_string_ostream(label) << (*labels)[j];
-        auto [it, added] = dimNames.try_emplace({label, occurrences[label]++},
-                                                int64_t(dimNames.size()) + 1);
-        lowerer.axesMap[v].push_back(it->second);
+        int64_t axisId = 0;
+        if ((*labels)[j].getAsInteger()) {
+          ArgDim root = findIntDim(findIntDim, {unsigned(i), unsigned(j)});
+          std::string key = "__int_dim_" + std::to_string(root.first) + "_" +
+                            std::to_string(root.second);
+          auto [it, added] =
+              dimNames.try_emplace({key, 0}, int64_t(dimNames.size()) + 1);
+          axisId = it->second;
+        } else {
+          std::string label;
+          llvm::raw_string_ostream(label) << (*labels)[j];
+          auto [it, added] = dimNames.try_emplace(
+              {label, occurrences[label]++}, int64_t(dimNames.size()) + 1);
+          axisId = it->second;
+        }
+        lowerer.axesMap[v].push_back(axisId);
         int64_t extent = lowerer.dimOf(v, "cpu.shape", j);
         emptyExtent |= extent == 0;
         shape.push_back(extent ? std::to_string(extent) : "-3");
-        axes.push_back(std::to_string(it->second));
+        axes.push_back(std::to_string(axisId));
         if (!dense && !pointer)
           stridedArgIndices.emplace_back(unsigned(i), unsigned(j));
       }
@@ -4615,7 +5109,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
       lowerer.matchTiledTwoPassContraction(srcBb, localBufOp, tiledPlan);
   if (prefixContraction) {
     auto lo = useTiled2D ? staticIndexVal(fn, tiledPlan.loop1.getLowerBound()) : std::nullopt;
-    if (!lo || *lo != 0 || !tiledPlan.hasCausal || !tiledPlan.causalInclusive ||
+    if (!lo || *lo != 0 || !tiledPlan.hasCausal || tiledPlan.hasLowerBound ||
+        !tiledPlan.causalInclusive ||
         tiledPlan.causalBoundVal != srcBb.getArgument(tiledPlan.innerAx) ||
         !tiledPlan.scoreEngine || !tiledPlan.valueEngine || !tiledPlan.weightRoundType ||
         tiledPlan.valueWidth != tiledPlan.DV || batch % 2 || tiledPlan.KExt % batch ||
@@ -4639,7 +5134,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   }
   TaskTerm iotaOwn64, iotaTok64, qSlotOff, tileSlotOff;
   if (useTiled2D) {
-    if (tiledPlan.hasCausal)
+    if (tiledPlan.hasCausal || tiledPlan.hasLowerBound)
       lowerer.anyTightenedCausalLoop = true;
     TaskTerm oneIdx = lowerer.idx(1);
     lowerer.true1 = lowerer.cmp("eq", oneIdx, oneIdx, "i1");
@@ -4669,7 +5164,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
         std::to_string(tiledPlan.axDV) + "]>";
     const bool needTiledOut = tiledPlan.valueWidth < tiledPlan.DV;
     lowerer.ninfV = lowerer.newVec(lowerer.ninfS, vecBTy);
-    if (tiledPlan.hasCausal || tiledPlan.online)
+    if (tiledPlan.hasCausal || tiledPlan.hasLowerBound || tiledPlan.online)
       lowerer.ninfM = lowerer.newVec(lowerer.ninfS, scoreMatTy);
     lowerer.zeroV = lowerer.newVec(lowerer.zeroS, vecBTy);
     lowerer.zeroM = lowerer.newVec(lowerer.zeroS, scoreMatTy);

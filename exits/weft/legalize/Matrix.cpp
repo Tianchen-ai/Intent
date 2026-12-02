@@ -964,6 +964,15 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   };
   auto emitDef = [&](Value inVal, int64_t maxBound,
                      bool isMut = false) -> Value {
+    if (!isMut) {
+      Operation *def = inVal.getDefiningOp();
+      auto mutAttr =
+          def && def->getName().getStringRef() == "weft_host.host_def_i64"
+              ? def->getAttrOfType<BoolAttr>("is_mut")
+              : BoolAttr{};
+      if (!mutAttr || !mutAttr.getValue())
+        return inVal;
+    }
     SmallVector<NamedAttribute, 2> attrs{
         b.getNamedAttr("is_mut", b.getBoolAttr(isMut))};
     if (maxBound >= 0)

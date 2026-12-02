@@ -20,7 +20,8 @@ using namespace mlir;
 #include "NaturalExp.h"
 namespace CI_UNIT_NAMESPACE {
 LogicalResult lowerMojoMatrix(func::FuncOp);
-LogicalResult lowerMojoOrdered(func::FuncOp, const intentdsl::CallFacts &);
+LogicalResult lowerMojoOrdered(func::FuncOp, const intentdsl::CallFacts &,
+                               int64_t);
 LogicalResult lowerMojoRow(func::FuncOp, int64_t, int64_t);
 void dialect(DialectRegistry &r) {
   r.insert<intentdsl::rowmojo::RowMojoDialect, mlir::arith::ArithDialect,
@@ -114,8 +115,24 @@ class Columns {
         result.getDefiningOp()->setAttr("carry", b.getI64IntegerAttr(index));
       }
     }
-    if (auto flags = op->getAttr("fastmath"))
+    if (auto flags = op->getAttr("fastmath")) {
       result.getDefiningOp()->setAttr("fastmath", flags);
+    } else if (auto fn = task->getParentOfType<func::FuncOp>()) {
+      auto fuse = fn->getAttrOfType<StringAttr>("kir.fp_contract");
+      bool licensedAddMul =
+          n == "add" ||
+          (n == "mul" && llvm::any_of(op->getUsers(), [](Operation *u) {
+             return u->getName().stripDialect() == "add" &&
+                    !u->hasAttr("fastmath");
+           }));
+      if (licensedAddMul && !fn->hasAttr("kir.strict_numerics") &&
+          (!fuse || fuse.getValue() == "on") &&
+          isa<FloatType>(getElementTypeOrSelf(t))) {
+        result.getDefiningOp()->setAttr(
+            "fastmath", arith::FastMathFlagsAttr::get(
+                            b.getContext(), arith::FastMathFlags::contract));
+      }
+    }
     if (auto c = op->getAttr("value"))
       result.getDefiningOp()->setAttr("value", c);
     if (auto pos = op->getAttr("position"))
@@ -513,7 +530,7 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       getContext().getOrLoadDialect<mlir::scf::SCFDialect>();
       intentdsl::cpu::lowerColumnPartition(fn);
       if (failed(memberAccesses(fn, true)) ||
-          failed(lowerMojoOrdered(fn, facts)))
+          failed(lowerMojoOrdered(fn, facts, lanes)))
         signalPassFailure();
       else
         bindNaturalExp(fn);
