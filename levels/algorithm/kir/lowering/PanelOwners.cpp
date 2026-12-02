@@ -401,6 +401,69 @@ Operation *partitionIndirectStore(Operation *loop) {
   store->setAttr("layout", b.getStringAttr(std::string(layout.size(), 'i')));
   return columns;
 }
+// A short traversal over a fixed set of private slots can address each
+// register statically. Unroll only when every memory effect is such an access
+// and the induction selects the slot. Carries and conditional writes retain
+// their source order.
+void promoteSlotLoops(func::FuncOp fn) {
+  SmallVector<scf::ForOp> loops;
+  fn.walk([&](scf::ForOp loop) { loops.push_back(loop); });
+  auto constant = [](Value v) -> std::optional<int64_t> {
+    auto *op = v.getDefiningOp();
+    auto a = op && op->getName().getStringRef() == "kir.constant"
+                 ? op->getAttrOfType<IntegerAttr>("value") : IntegerAttr{};
+    return a ? std::optional<int64_t>(a.getInt()) : std::nullopt;
+  };
+  for (auto loop : loops) {
+    auto n = constant(loop.getUpperBound());
+    if (!n || *n < 2 || *n > 16 || constant(loop.getLowerBound()) != 0 ||
+        constant(loop.getStep()) != 1) continue;
+    bool written = false;
+    Value iv = loop.getInductionVar();
+    auto *body = loop.getBody();
+    unsigned ops = 0;
+    if (loop.walk([&](Operation *op) {
+          if (++ops > 64) return WalkResult::interrupt();
+          if (op == loop || isa<scf::IfOp>(op)) return WalkResult::advance();
+          StringRef name = op->getName().getStringRef();
+          bool store = name == "kir.buffer_store";
+          if (store || name == "kir.buffer_load") {
+            auto *buf = op->getOperand(0).getDefiningOp();
+            if (!buf || buf->getName().getStringRef() != "kir.buffer" || buf->getNumOperands() != 1 ||
+                constant(buf->getOperand(0)) != n || op->getAttrOfType<StringAttr>("layout") != "i")
+              return WalkResult::interrupt();
+            Value index = op->getOperands().back();
+            if (index != iv) {
+              auto *s = index.getDefiningOp();
+              if (!s || s->getName().getStringRef() != "kir.map" ||
+                  s->getAttrOfType<StringAttr>("opcode") != "select" || s->getOperand(2) != iv)
+                return WalkResult::interrupt();
+            }
+            written |= store;
+            return WalkResult::advance();
+          }
+          return !op->getNumRegions() && isMemoryEffectFree(op) ? WalkResult::advance()
+                                                                 : WalkResult::interrupt();
+        }).wasInterrupted() || !written)
+      continue;
+    OpBuilder b(loop);
+    SmallVector<Value> state(loop.getInitArgs());
+    for (int64_t pos = 0; pos < *n; ++pos) {
+      OperationState index(loop.getLoc(), "kir.constant");
+      index.addTypes(iv.getType());
+      index.addAttribute("value", b.getIndexAttr(pos));
+      IRMapping map;
+      map.map(iv, b.create(index)->getResult(0));
+      map.map(loop.getRegionIterArgs(), state);
+      for (Operation &op : body->without_terminator()) b.clone(op, map);
+      state.clear();
+      for (Value v : body->getTerminator()->getOperands()) state.push_back(map.lookupOrDefault(v));
+    }
+    loop.replaceAllUsesWith(state);
+    loop.erase();
+  }
+}
+
 // Flatten structural loop state into SSA iteration arguments. Keeping field
 // names on the temporary pack makes the order independent of record layout.
 void flattenState(Operation *program) {
@@ -1756,6 +1819,10 @@ struct Element {
           (!flags || arith::bitEnumContainsAll(flags.getValue(),
                                                arith::FastMathFlags::reassoc)))
         loop->setAttr("kir.contract_fold", b.getUnitAttr());
+      if (dialect == "block" && !integer && reduction.size() == 1 && type.isF32() &&
+          !fn->hasAttr("kir.strict_numerics") && fn->getAttrOfType<StringAttr>("kir.normalization") != "source" &&
+          !dot.hasAttr("fastmath") && !dot.hasAttr("denormal-fp-math"))
+        loop->setAttr("block.native_product", b.getUnitAttr());
       return loop.getResult(0);
     };
     return fold(0, initial);
@@ -2644,6 +2711,19 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     });
   }
   void optimizeOwner(func::FuncOp fn) {
+    auto foldEmptyBranches = [&] {
+      fn.walk([&](scf::IfOp op) {
+        if (!op.getNumResults() || !op.thenBlock() || !op.elseBlock() ||
+            !op.thenBlock()->without_terminator().empty() || !op.elseBlock()->without_terminator().empty())
+          return;
+        OpBuilder b(op);
+        for (auto [res, yes, no] : llvm::zip(op.getResults(), op.thenYield().getOperands(), op.elseYield().getOperands())) {
+          Value v = yes == no ? yes : b.createOrFold<arith::SelectOp>(op.getLoc(), op.getCondition(), yes, no);
+          res.replaceAllUsesWith(v);
+        }
+        op.erase();
+      });
+    };
     if (fn.walk([&](Operation *op) {
             auto outer = dyn_cast_or_null<scf::ForOp>(op->getParentOp());
             return (op->getName().stripDialect() == "lane_sum" ||
@@ -2823,6 +2903,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     dom.invalidate();
     eliminateCommonSubExpressions(rw, dom, fn);
     widenMemberLoops(fn, dialect, facts ? &*facts : nullptr, residentMembers);
+    if (dialect == "block" && residentMembers)
+      foldEmptyBranches();
     fn.walk([](scf::ForOp loop) {
       loop->removeAttr("kir.contract_fold");
       loop->removeAttr("kir.ordered_members");
@@ -2831,6 +2913,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     eliminateCommonSubExpressions(rw, dom, fn);
   }
   LogicalResult forall(func::FuncOp fn, Operation *loop) {
+    if (dialect == "block" && residentMembers)
+      promoteSlotLoops(fn);
     flattenState(fn);
     // If a publication does not retain the parallel induction coordinate,
     // execute the domain in source order until an injective map is proven.

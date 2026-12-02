@@ -2,6 +2,7 @@
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
+#include "intentdsl/levels/execution/block/ir/MappedProduct.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -468,6 +469,34 @@ void orderedCost(Unit &u) {
           }
           if (!span && choice.getAs<mlir::StringAttr>("memory") == "direct") {
             auto fnOp = op->getParentOfType<mlir::func::FuncOp>();
+            // Count serial member panels per owner tile. Narrower owner
+            // tiles can cover the entire reduction and occupy more SMs.
+            double memberSteps = 1.;
+            op->walk([&](mlir::scf::ForOp loop) {
+              if (loop.getNumResults() != 1 || !loop.getResult(0).getType().isSignlessInteger(32) ||
+                  !loop.getRegionIterArgs()[0].hasOneUse() ||
+                  !mlir::matchPattern(loop.getLowerBound(), mlir::m_Zero()) ||
+                  !mlir::matchPattern(loop.getStep(), mlir::m_One()))
+                return;
+              auto *add = loop.getBody()->getTerminator()->getOperand(0).getDefiningOp();
+              if (!add || !(mlir::isa<mlir::arith::AddIOp>(add) ||
+                  (add->getName().getStringRef() == "kir.map" &&
+                   add->getAttrOfType<mlir::StringAttr>("opcode") == "add")) ||
+                  !llvm::is_contained(add->getOperands(), loop.getRegionIterArgs()[0]) ||
+                  loop.getBody()->getOps<mlir::memref::LoadOp>().empty())
+                return;
+              auto extent = intentdsl::block::orderedStaticLoopExtent(loop, fnOp, f);
+              if (extent && *extent >= 16 && *extent <= 4096 && llvm::isPowerOf2_64(*extent)) {
+                auto width = intentdsl::block::integerPanelWidth(*extent, w);
+                memberSteps += double(*extent) / width;
+              }
+            });
+            if (memberSteps > 1.) {
+              auto processors = std::max<int64_t>(1, f->participants);
+              auto active = std::min<double>(blocks, processors);
+              dependency *= memberSteps * processors / std::max(1., active);
+              e.terms["serial_member_panels"] = {memberSteps - 1., "count"};
+            }
             dependency *= 1. + std::max(0., double(w) * std::max(lanes, triLanes) /
                                                 4096. -
                                                 1.);
@@ -606,6 +635,18 @@ void orderedCost(Unit &u) {
             if (hasPanelBucket)
               dependency *= std::max<double>(1.0, panelBucketSteps);
             waveSetup = waves;
+          }
+          if (ctx.target.name == "triton" || ctx.target.name == "cutile") {
+            if (auto product = intentdsl::block::mappedProduct(op, f)) {
+              auto [rows, cols] = product->tile(w);
+              bool native = choice.getAs<mlir::StringAttr>("memory") == "direct" && rows;
+              auto stages = native ? product->k / 32 : product->k;
+              dependency = stages;
+              issueGroups = native ? 1. : std::max<double>(1, w / 32);
+              if (native)
+                panelBytes = double(blocks) * product->k * (rows + cols) * 2.;
+              e.terms["contraction_steps"] = {double(stages), "count"};
+            }
           }
           if (launch && sync)
             e.timeNs = *launch + *sync * (waves * issueGroups * dependency +

@@ -2,6 +2,7 @@
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/execution/block/ir/BucketRanges.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
+#include "intentdsl/levels/execution/block/ir/MappedProduct.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 using namespace mlir;
 namespace intentdsl::block {
@@ -1546,6 +1547,57 @@ void OwnerTiles::boundedScatterLoop(scf::ForOp loop,
 SmallVector<Value> OwnerTiles::selectionLoop(scf::ForOp loop,
                                              const OrderedSelectionInfo &sel,
                                              const Values &parent, Value mask) {
+  if (sel.stable) {
+    // A NaN arriving while a slot is unoccupied fills that slot. Ordered
+    // comparisons can never evict it. The remaining slots contain non-NaN
+    // values in stable descending order, including negative infinity.
+    int64_t size = *getConstantIntValue(loop.getUpperBound());
+    int64_t width = llvm::PowerOf2Ceil(size);
+    Value pos = lanes(width), n = integer(size), activeOwner = reduce(mask, "max", 0);
+    auto readAt = [&](Value idx, Value live) {
+      auto ld = sel.candidateVal.getDefiningOp<memref::LoadOp>();
+      SmallVector<Value> coords;
+      SmallVector<int64_t> axes;
+      for (Value coord : ld.getIndices().drop_back()) {
+        Value x = widen(at(coord, parent));
+        if (isa<ShapedType>(x.getType())) x = reduce(x, "max", 0);
+        coords.push_back(x); axes.push_back(-1);
+      }
+      coords.push_back(idx);
+      axes.push_back(isa<ShapedType>(idx.getType()) ? 0 : -1);
+      return read(ld.getMemRef(), address(ld.getMemRef(), coords, axes), live);
+    };
+    Value live = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, pos, like(n, pos.getType()));
+    live = b.create<arith::AndIOp>(loc, live, like(activeOwner, live.getType()));
+    Value data = readAt(pos, live);
+    Value nan = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::UNO, data, data);
+    Value valid = b.create<arith::AndIOp>(loc, live, b.create<arith::XOrIOp>(loc, nan,
+        like(b.create<arith::ConstantIntOp>(loc, 1, 1), nan.getType())));
+    SmallVector<Value> values, indices;
+    Value negInf = scalar(-std::numeric_limits<float>::infinity());
+    for (unsigned s = 0; s < sel.k; ++s) {
+      if (s >= size) {
+        values.push_back(broadcast(negInf, shaped({1}, b.getF32Type())));
+        indices.push_back(broadcast(b.create<arith::ConstantIntOp>(loc, -1, 32), shaped({1}, b.getI32Type())));
+        continue;
+      }
+      Value input = readAt(integer(s), activeOwner);
+      Value pinned = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::UNO, input, input);
+      Value largest = reduce(select(valid, data, like(negInf, data.getType())), "max", 0);
+      Value equal = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OEQ, data, like(largest, data.getType()));
+      Value choose = b.create<arith::AndIOp>(loc, equal, valid);
+      Value first = reduce(select(choose, pos, like(n, pos.getType())), "min", 0);
+      Value winner = select(pinned, integer(s), first);
+      Value keep = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, winner, n);
+      Value val = readAt(winner, b.create<arith::AndIOp>(loc, activeOwner, keep));
+      values.push_back(like(val, shaped({1}, b.getF32Type())));
+      indices.push_back(like(castElement(winner, b.getI32Type()), shaped({1}, b.getI32Type())));
+      Value other = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, pos, like(winner, pos.getType()));
+      valid = b.create<arith::AndIOp>(loc, valid, other);
+    }
+    llvm::append_range(values, indices);
+    return values;
+  }
   Value rawHi = widen(at(loop.getUpperBound(), parent));
   Value hiScalar = isa<RankedTensorType>(rawHi.getType())
                        ? reduce(rawHi, "max", 0)
@@ -2184,7 +2236,7 @@ Value OwnerTiles::integerPanelSum(scf::ForOp loop, const Values &parent, Value m
   }
   if (!load)
     return {};
-  int64_t width = std::min<int64_t>(*n, std::max<int64_t>(1, 2048 / rows));
+  int64_t width = integerPanelWidth(*n, rows);
   if (width < 4 || *n % width)
     return {};
   const int64_t lanes = rows * width;
@@ -3133,6 +3185,71 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
 
 LogicalResult OwnerTiles::build() {
   Value blockId = pid(0);
+  if ((unit == "exits/triton" || unit == "exits/cutile") && logical >= 256) {
+    if (auto product = mappedProduct(&space, nullptr); product && product->tile(logical).first) {
+      auto [bm, bn] = product->tile(logical);
+      constexpr int64_t bk = 32;
+      auto cols = integer(product->n / bn);
+      Value row = stepped(b.create<arith::MulIOp>(loc, b.create<arith::DivUIOp>(loc, blockId, cols), integer(bm)), bm);
+      Value col = stepped(b.create<arith::MulIOp>(loc, b.create<arith::RemUIOp>(loc, blockId, cols), integer(bn)), bn);
+      Type tileType = shaped({bm, bn}, b.getF32Type());
+      auto accum = b.create<scf::ForOp>(loc, integer(0), integer(product->k), integer(bk),
+                                        ValueRange{broadcast(scalar(0), tileType)});
+      accum->setAttr(symbol("runtime_range"), b.getUnitAttr());
+      b.setInsertionPointToStart(accum.getBody());
+      Value depth = stepped(accum.getInductionVar(), bk);
+      auto panel = [&](Value root, unsigned side) {
+        int64_t h = side ? bk : bm, w = side ? bn : bk;
+        auto &body = space.getRegion(0).front();
+        Values values;
+        auto flatten = [&](Value v, int axis) {
+          return reshapeTile(broadcast(v, shaped({h, w}, elem(v.getType())), axis), {h*w});
+        };
+        values[body.getArgument(side)] = flatten(side ? col : row, side);
+        values[product->loop.getInductionVar()] = flatten(depth, 1-side);
+        // Each side owns a different pair of coordinates. Flatten for
+        // indexed reads, restoring the two matrix axes at the dot.
+        std::function<Value(Value)> emit = [&](Value v) -> Value {
+          if (auto it = values.find(v); it != values.end()) return it->second;
+          if (isa<BlockArgument>(v)) return v;
+          Operation *op = v.getDefiningOp();
+          Value result;
+          if (auto c = dyn_cast<arith::ConstantOp>(op)) result = constant(c);
+          else if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+            SmallVector<Value> coords;
+            SmallVector<int64_t> axes;
+            for (Value i : ld.getIndices()) {
+              Value at = emit(i);
+              coords.push_back(at);
+              axes.push_back(isa<ShapedType>(at.getType()) ? 0 : -1);
+            }
+            result = read(ld.getMemRef(), address(ld.getMemRef(), coords, axes));
+          } else {
+            SmallVector<Value> args;
+            bool varies = false;
+            for (Value x : op->getOperands()) {
+              Value a = emit(x);
+              args.push_back(a);
+              varies |= isa<ShapedType>(a.getType());
+            }
+            Type t = v.getType().isIndex() ? b.getI64Type() : v.getType();
+            result = apply(*op, args, varies ? shaped({h*w}, t) : t);
+          }
+          return values[v] = result;
+        };
+        auto v = emit(root);
+        return reshapeTile(v, {h,w});
+      };
+      Value a = panel(product->left, 0), rhs = panel(product->right, 1);
+      b.create<scf::YieldOp>(loc, dot(a, rhs, false, accum.getRegionIterArgs()[0]));
+      b.setInsertionPointAfter(accum);
+      auto dst = product->store.getMemRef();
+      Value out = castElement(accum.getResult(0), cast<MemRefType>(dst.getType()).getElementType());
+      write(dst, address(dst, {row, col}, {0, 1}), out);
+      op("end");
+      return success();
+    }
+  }
   int64_t count = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
   if (auto pair = space.getAttrOfType<IntegerAttr>("block.pair_axis")) {

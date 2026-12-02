@@ -4,6 +4,14 @@ import intentdsl as I
 from examples.linalg.ops import _expert_projection, ragged_gemm
 
 
+@I.kernel
+def _scaled_integer_weights(x: I.In[I.f16, ("M", "K")], w: I.In[I.i32, ("K", "N")],
+                            s: I.In[I.f32, ("N",)], y: I.Out[I.f16, ("M", "N")]):
+    q = I.cast((w[:, :] >> 4) & 15, I.f32)
+    panel = I.cast((q - 7.0) * s[None, :], I.f16)
+    y[:, :] = I.cast(I.matmul(x[:, :], panel, acc=I.f32), I.f16)
+
+
 @pytest.mark.parametrize("backend", ["triton", "cutile"])
 def test_segmented_matrix_clips_each_slice(backend):
     from conftest import resolve_compiler_library
@@ -63,3 +71,27 @@ def test_segmented_matrix_masks_routes(backend):
     assert b'"block.contract"(%arg0, %arg3, %arg1, %arg2)' in formed
     fn(x, ends, ids, w, y)
     torch.testing.assert_close(y, ref, rtol=1e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("backend", ["triton", "cutile"])
+def test_mapped_rhs_uses_matrix_unit(backend):
+    from conftest import resolve_compiler_library
+
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if backend == "cutile":
+        pytest.importorskip("cuda.tile")
+    gen = torch.Generator(device="cuda").manual_seed(37)
+    x = torch.randn((32, 256), device="cuda", dtype=torch.float16, generator=gen)
+    w = torch.randint(-1024, 1024, (128, 256), device="cuda", dtype=torch.int32, generator=gen).T
+    s = torch.randn(128, device="cuda", generator=gen)
+    y = torch.empty((32, 128), device="cuda", dtype=x.dtype)
+    f = I.jit(_scaled_integer_weights, backend=backend, library=resolve_compiler_library())
+    call = f.prepare(x, w, s, outputs=(y,))
+    import json
+    source = json.loads(call.artifact.emitted)["source"]
+    assert ("tl.dot(" if backend == "triton" else "ct.mma(") in source
+    call.launch()
+    rhs = ((((w >> 4) & 15).float() - 7) * s).half()
+    torch.testing.assert_close(y, (x.float() @ rhs.float()).half(), rtol=3e-3, atol=2e-2)

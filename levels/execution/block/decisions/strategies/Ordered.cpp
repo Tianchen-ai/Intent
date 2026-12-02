@@ -4,6 +4,7 @@
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
 #include "llvm/ADT/SmallSet.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
+#include "intentdsl/levels/execution/block/ir/MappedProduct.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/levels/execution/block/ir/PanelBounds.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
@@ -57,6 +58,13 @@ static bool isLargeScalarOwnerSpace(Operation *space, const TargetProfile &p,
                 return WalkResult::advance();
               })
               .wasInterrupted();
+}
+static int64_t directWidth(Operation *space, const TargetProfile &p, int64_t count) {
+  if (p.name == "triton" || p.name == "cutile")
+    if (auto product = mappedProduct(space, p.services.get<CallFacts>()))
+      for (int64_t width : {8192, 4096, 2048, 1024, 512, 256})
+        if (product->tile(width).first) return width;
+  return isLargeScalarOwnerSpace(space, p, count) ? 512 : 128;
 }
 static bool legalWidth(IntegerAttr width, int64_t owners, int64_t maxW = 128) {
   return width && width.getInt() > 0 && width.getInt() <= maxW &&
@@ -201,7 +209,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
     return success(!tile && !choice && !space.hasAttr("block.fold_split") &&
                    !space.hasAttr("block.column_fold"));
   int64_t maxDirectWidth =
-      isLargeScalarOwnerSpace(&space, p, owners) ? 512 : 128;
+      directWidth(&space, p, owners);
   if (phase == "decided")
     return success(
         !tile && choice && !space.hasAttr("block.fold_split") &&
@@ -386,7 +394,7 @@ void registerOrdered(Unit &u) {
             d.getAs<IntegerAttr>("split").getInt()))
       return llvm::Error::success();
     int64_t maxDirectW =
-        block::isLargeScalarOwnerSpace(o, p, count) ? 512 : 128;
+        block::directWidth(o, p, count);
     if (count < 0 || !d || !d.getAs<StringAttr>("memory") ||
         !block::legalWidth(d.getAs<IntegerAttr>("width"), count,
                            d.getAs<StringAttr>("memory") == "direct"
@@ -509,8 +517,8 @@ void registerOrdered(Unit &u) {
       cs.push_back({"columns-1", "column-prefix", d, {"disjoint-owners"}});
     }
     int64_t maxDirectW =
-        block::isLargeScalarOwnerSpace(o, p, count) ? 512 : 128;
-    for (int w : {1, 4, 8, 16, 32, 64, 128, 256, 512}) {
+        block::directWidth(o, p, count);
+    for (int w : {1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192}) {
       auto a = b.getI64IntegerAttr(w);
       if (!block::legalWidth(a, count, maxDirectW))
         continue;
