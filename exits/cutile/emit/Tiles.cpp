@@ -313,12 +313,18 @@ TerminalPrinter cutilePrinter() {
     return "(" + llvm::join(coords, ",") + ",)";
   });
   localExpr("ct_src.tile_read", [](const LocalOpView &v) {
-    std::string value = ("ct.gather(" + v.operand(0) + "," + v.operand(1) +
-            (v.numOperands() == 3 ? ",mask=" + v.operand(2) + ",padding_value=0"
-                                  : "") +
-            ")").str();
+    auto latency = v.attrOfType<IntegerAttr>("ct_src.latency");
+    std::string hint =
+        latency ? ",latency=" + std::to_string(latency.getInt()) : "";
+    std::string value =
+        ("ct.gather(" + v.operand(0) + "," + v.operand(1) +
+         (v.numOperands() == 3 ? ",mask=" + v.operand(2) + ",padding_value=0"
+                               : "") +
+         hint + ")")
+            .str();
     return getElementTypeOrSelf(v.resultType(0)).isSignlessInteger(8)
-               ? "ct.bitcast(" + value + ",ct.int8)" : value;
+               ? "ct.bitcast(" + value + ",ct.int8)"
+               : value;
   });
   localExpr("ct_src.tile_write", [](const LocalOpView &v) {
     return ("ct.scatter(" + v.operand(0) + "," + v.operand(1) + "," +

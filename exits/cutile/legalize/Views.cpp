@@ -910,6 +910,72 @@ static void preserveProductRounding(func::FuncOp f) {
   }
 }
 
+// Recover the scalar base of a contiguous vector of column coordinates.
+static Value rowSegmentStart(Value coord, int64_t width) {
+  auto add = coord.getDefiningOp<arith::AddIOp>();
+  if (!add)
+    return {};
+  for (unsigned i : {0u, 1u}) {
+    auto *bc = add->getOperand(i).getDefiningOp();
+    auto *axis = add->getOperand(1 - i).getDefiningOp();
+    if (bc && axis && bc->getName().getStringRef() == "ct_src.tile_broadcast" &&
+        bc->getAttrOfType<IntegerAttr>("axis").getInt() == -1 &&
+        !isa<ShapedType>(bc->getOperand(0).getType()) &&
+        axis->getName().getStringRef() == "ct_src.tile_axis" &&
+        cast<RankedTensorType>(axis->getResult(0).getType()).getDimSize(0) ==
+            width)
+      return bc->getOperand(0);
+  }
+  return {};
+}
+
+// Compute an allowed reciprocal before the loop at the unbroadcast width.
+static void hoistTileReciprocals(func::FuncOp fn) {
+  if (fn->hasAttr("kir.strict_numerics"))
+    return;
+  fn.walk([&](arith::DivFOp div) {
+    if (!compilerinfra::hasFastMath(div, arith::FastMathFlags::arcp) ||
+        compilerinfra::effectiveDenormalMode(div) !=
+            llvm::DenormalMode::getIEEE())
+      return;
+    auto *broadcast = div.getRhs().getDefiningOp();
+    auto loop = div->getParentOfType<scf::ForOp>();
+    if (!loop || !broadcast ||
+        broadcast->getName().getStringRef() != "ct_src.tile_broadcast")
+      return;
+    Value divisor = broadcast->getOperand(0);
+    auto output = dyn_cast<RankedTensorType>(div.getType());
+    auto input = dyn_cast<RankedTensorType>(divisor.getType());
+    if (!output || !output.hasStaticShape() ||
+        !output.getElementType().isF32() ||
+        !getElementTypeOrSelf(divisor).isF32() ||
+        (input && (!input.hasStaticShape() ||
+                   input.getNumElements() >= output.getNumElements())) ||
+        !loop.isDefinedOutsideOfLoop(divisor))
+      return;
+    OpBuilder b(loop);
+    auto loc = div.getLoc();
+    auto one =
+        b.create<arith::ConstantOp>(loc, b.getOneAttr(divisor.getType()));
+    auto inverse =
+        b.create<arith::DivFOp>(loc, one, divisor, div.getFastmathAttr());
+    b.setInsertionPoint(div);
+    Operation *scale = b.clone(*broadcast);
+    scale->setOperand(0, inverse);
+    auto product = b.create<arith::MulFOp>(
+        loc, div.getLhs(), scale->getResult(0), div.getFastmathAttr());
+    // Both replacement ops inherit the original division's denormal mode,
+    // including an explicit IEEE override inside an FTZ scope.
+    for (Operation *op : {inverse.getOperation(), product.getOperation()})
+      if (compilerinfra::effectiveDenormalMode(op) != llvm::DenormalMode::getIEEE())
+        compilerinfra::setDenormalMode(op, llvm::DenormalMode::getIEEE());
+    div.replaceAllUsesWith(product.getResult());
+    div.erase();
+    if (broadcast->use_empty())
+      broadcast->erase();
+  });
+}
+
 struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Signature)
   TargetProfile profile;
@@ -962,24 +1028,7 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
         // K-loop stall warpgroup scheduling when lowered as per-lane gathers.
         // Rewrite unmasked aligned 2D 1-row tile_reads to non-TMA rect_reads.
         auto extractAlignedBlock = [](Value coord, int64_t width) -> Value {
-          auto add = coord.getDefiningOp<arith::AddIOp>();
-          if (!add)
-            return {};
-          Value baseScalar;
-          for (int side : {0, 1}) {
-            Operation *bc = add->getOperand(side).getDefiningOp();
-            Operation *ax = add->getOperand(1 - side).getDefiningOp();
-            if (bc && ax &&
-                bc->getName().getStringRef() == "ct_src.tile_broadcast" &&
-                bc->getAttrOfType<IntegerAttr>("axis").getInt() == -1 &&
-                !isa<ShapedType>(bc->getOperand(0).getType()) &&
-                ax->getName().getStringRef() == "ct_src.tile_axis" &&
-                cast<RankedTensorType>(ax->getResult(0).getType())
-                        .getDimSize(0) == width) {
-              baseScalar = bc->getOperand(0);
-              break;
-            }
-          }
+          Value baseScalar = rowSegmentStart(coord, width);
           if (!baseScalar)
             return {};
           if (auto mul = baseScalar.getDefiningOp<arith::MulIOp>()) {
@@ -1270,16 +1319,53 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
           i2f.erase();
       }
     }
+    // Fold static integer tile bounds before floor division is expanded into
+    // its signed quotient/remainder sequence.
+    fn.walk([](Operation *op) {
+      if (op->getName().getDialectNamespace() != "arith" ||
+          !op->getNumOperands() || op->getNumResults() != 1 ||
+          !op->getResult(0).getType().isIntOrIndex() ||
+          !llvm::all_of(op->getOperands(), [](Value v) {
+            return v.getType().isIntOrIndex() && v.getDefiningOp<arith::ConstantOp>();
+          }))
+        return;
+      OpBuilder b(op);
+      SmallVector<Value> folded;
+      if (succeeded(b.tryFold(op, folded)) && folded.size() == 1 &&
+          folded.front() != op->getResult(0)) {
+        op->getResult(0).replaceAllUsesWith(folded.front());
+        op->erase();
+      }
+    });
     intentdsl::kir::legalizeArithmetic(getOperation(),intentdsl::kir::MathTarget::CuTile);
     const auto *facts = profile.services.get<intentdsl::CallFacts>();
     auto finalizeFunc = [&](func::FuncOp f) {
+      hoistTileReciprocals(f);
       auto bits=intentdsl::cutile::indexBits(f,profile);
       if (cap && cap->permitTma)
         f->setAttr("ct_src.tma", b.getUnitAttr());
       f.walk([&](Operation *op) {
         auto code = op->getName().getStringRef();
+        if (code == "ct_src.tile_read") {
+          auto loop = dyn_cast<scf::ForOp>(op->getParentOp());
+          auto *addr = op->getOperand(1).getDefiningOp();
+          if (loop && addr &&
+              addr->getName().getStringRef() == "ct_src.tile_address") {
+            auto span = loop->getParentOp()->getAttrOfType<IntegerAttr>(
+                "block.token_span");
+            auto strides = addr->getAttrOfType<DenseI64ArrayAttr>("strides");
+            // A regular streaming gather can overlap with the arithmetic on
+            // other panels. Indirect accesses retain the SDK's default hint.
+            if (span && strides && !strides.empty() &&
+                strides.asArrayRef().back() == 1 &&
+                rowSegmentStart(addr->getOperands().back(), span.getInt()) ==
+                    loop.getInductionVar())
+              op->setAttr("ct_src.latency", b.getI32IntegerAttr(4));
+          }
+        }
         if (code == "ct_src.div" || isa<arith::DivFOp>(op)) {
-          bool approx = getElementTypeOrSelf(op->getResult(0).getType()).isF32() &&
+          bool approx = !f->hasAttr("kir.strict_numerics") &&
+                        getElementTypeOrSelf(op->getResult(0).getType()).isF32() &&
                         compilerinfra::hasFastMath(op, arith::FastMathFlags::arcp);
           op->setAttr("ct_src.division", b.getStringAttr(approx ? "approx" : "rn"));
         }
@@ -2059,6 +2145,13 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
         }
       }
       if (name == "tile_read") {
+        if (auto attr = op->getAttr("ct_src.latency")) {
+          auto latency = dyn_cast<IntegerAttr>(attr);
+          if (!latency || !latency.getType().isInteger(32) ||
+              latency.getInt() < 1 || latency.getInt() > 10)
+            return op->emitError("gather latency must be an integer in [1,10]"),
+                   WalkResult::interrupt();
+        }
         if (auto ev = op->getAttr("eviction_policy")) {
           auto s = dyn_cast<StringAttr>(ev);
           if (!s ||

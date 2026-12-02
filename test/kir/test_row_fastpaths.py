@@ -132,6 +132,39 @@ def test_token_folds(kernel, backend):
     assert "math.log" in ir and "kir.reassociate" in ir
 
 
+@pytest.mark.parametrize("permission", ["ieee", "arcp", "strict", "arcp_ftz"])
+def test_cutile_uniform_tile_division(permission):
+    # Exercise the same authored reduction with local division permissions.
+    dims = dict(M=3, V=32768)
+    root = I.canonical_ir(norms.cross_entropy, dimensions=dims)
+    if permission != "ieee":
+        root = root.replace(b'opcode = "fdiv"', b'opcode = "fdiv", fastmath = #arith.fastmath<arcp>')
+    if permission == "arcp_ftz":
+        root = root.replace(b'opcode = "fdiv"', b'opcode = "fdiv", "denormal-fp-math" = "preserve-sign"')
+    if permission == "strict":
+        root = root.replace(b"kir.structured,", b"kir.strict_numerics, kir.structured,")
+    options = target_options("cutile")
+    shapes = [tuple(dims[s] for s in a["dims"]) for a in formals(norms.cross_entropy)]
+    options["arguments"] = [
+        dict(shape=list(s), strides=[math.prod(s[i + 1:]) for i in range(len(s))], alias_group=j)
+        for j, s in enumerate(shapes)
+    ]
+    with compiler().derive({"exits": {"cutile": {"options": options}}}) as cc:
+        ir = cc.compile(root, exit="cutile", through="cutile@callable", text=True).decode()
+    divisions = [line for line in ir.splitlines() if "arith.divf " in line]
+    assert len(divisions) == 1
+    if permission == "arcp":
+        assert 'ct_src.division = "approx"' in divisions[0] and "tensor<1xf32>" in divisions[0]
+    elif permission == "arcp_ftz":
+        assert 'ct_src.division = "approx"' in divisions[0] and "ct_src.ftz" in divisions[0]
+        assert "tensor<1x" in divisions[0] and "tensor<1xf32>" not in divisions[0]
+    else:
+        assert 'ct_src.division = "rn"' in divisions[0]
+        if permission == "ieee":
+            assert any("ct_src.tile_read" in line and "ct_src.latency" in line
+                       for line in ir.splitlines())
+
+
 @pytest.mark.parametrize("backend", ["weft", "mojo"])
 def test_private_row_carry(backend):
     torch = pytest.importorskip("torch")
