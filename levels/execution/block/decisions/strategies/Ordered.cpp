@@ -1,6 +1,8 @@
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
+#include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
+#include "llvm/ADT/SmallSet.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/levels/execution/block/ir/PanelBounds.h"
@@ -69,6 +71,18 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
       return fn.emitError("invalid denormal-fp-math mode");
   }
   bool columns = fn.front().front().hasAttr("block.column_prefixes");
+  if (auto options =
+          fn->getAttrOfType<ArrayAttr>("block.owner_native_options")) {
+    auto *caps = p.services.get<intentdsl::RowCapacity>();
+    if (!caps || (phase == "formed" || phase == "decided") ||
+        llvm::any_of(options, [&](Attribute a) {
+          auto str = dyn_cast<StringAttr>(a);
+          return !str || !llvm::any_of(caps->rows, [&](const auto &r) {
+            return r.rows == 1 && str.getValue() == r.payload;
+          });
+        }))
+      return fn.emitError("owner launch options must come from the target");
+  }
   if (columns) {
     if (phase == "formed" || phase == "decided")
       return fn.emitError("unexpected realized columns");
@@ -306,6 +320,24 @@ llvm::Error emitOwnerArtifact(func::FuncOp fn, StringRef src,
 llvm::Error emitOwnerArtifact(func::FuncOp fn, StringRef src,
                               llvm::json::Object native, unsigned version,
                               llvm::raw_pwrite_stream &out) {
+  if (native.empty())
+    if (auto choices =
+            fn->getAttrOfType<ArrayAttr>("block.owner_native_options")) {
+      SmallVector<llvm::json::Object> options;
+      for (auto choice : choices) {
+        auto text = dyn_cast<StringAttr>(choice);
+        if (!text)
+          return llvm::createStringError("invalid owner launch options");
+        auto cfg = llvm::json::parse(text.getValue());
+        if (!cfg)
+          return cfg.takeError();
+        if (!cfg->getAsObject())
+          return llvm::createStringError("invalid owner launch options");
+        options.emplace_back(*cfg->getAsObject());
+      }
+      if (!options.empty())
+        return emitOwnerArtifact(fn, src, options, version, out);
+    }
   return emitOwnerArtifact(fn, src, ArrayRef<llvm::json::Object>{native},
                            version, out);
 }
@@ -552,6 +584,29 @@ void registerOrdered(Unit &u) {
     o->removeAttr("block.owner_choice");
     o->setAttr("block.owner_tile", d.getAs<IntegerAttr>("width"));
     o->setAttr("block.owners", b.getI64IntegerAttr(block::ownerCount(o, *f)));
+    // A scalar owner that sweeps members can use the launch alternatives
+    // registered by the target for that single-row width. Target-specific
+    // panel/atomic choices still take priority in artifact emission.
+    if (const auto *rows = p.services.get<intentdsl::RowCapacity>()) {
+      llvm::SmallSet<int64_t, 8> widths;
+      o->walk([&](scf::ForOp loop) {
+        if (!matchPattern(loop.getLowerBound(), m_Zero()) ||
+            !matchPattern(loop.getStep(), m_One()))
+          return;
+        APInt n;
+        if (matchPattern(loop.getUpperBound(), m_ConstantInt(&n)) &&
+            n.isStrictlyPositive())
+          widths.insert(n.getSExtValue());
+      });
+      llvm::SmallSet<StringRef, 8> seen;
+      SmallVector<Attribute> configs;
+      for (const auto &row : rows->rows)
+        if (row.rows == 1 && widths.contains(row.width) &&
+            seen.insert(row.payload).second)
+          configs.push_back(b.getStringAttr(row.payload));
+      if (!configs.empty())
+        fn->setAttr("block.owner_native_options", b.getArrayAttr(configs));
+    }
     if (d.getAs<StringAttr>("memory") == "split-column") {
       auto plan = block::columnFold(*o, *f);
       o->setAttr(

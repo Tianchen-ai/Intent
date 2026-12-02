@@ -226,23 +226,37 @@ void flattenState(Operation *program) {
     auto lower = b.create<arith::ConstantIndexOp>(l, 0),
          step = b.create<arith::ConstantIndexOp>(l, 1);
     auto upper = b.create<tensor::DimOp>(l, input->getOperand(0), lower);
-    auto loop = b.create<scf::ForOp>(
-        l, lower, upper, step, ValueRange{op->getOperand(1)},
-        [&](OpBuilder &at, Location l, Value i, ValueRange carry) {
+    auto combine =
+        [&](OpBuilder &at, Value i, Value carry) {
           OperationState st(l, "kir.pack");
-          st.addTypes(carry.front().getType());
+          st.addTypes(carry.getType());
           st.addAttributes(input->getAttrs());
           for (Value v : input->getOperands())
             st.addOperands(
                 at.create<tensor::ExtractOp>(l, v, ValueRange{i}).getResult());
           auto &bb = op->getRegion(0).front();
           IRMapping map;
-          map.map(bb.getArgument(0), carry.front());
+          map.map(bb.getArgument(0), carry);
           map.map(bb.getArgument(1), at.create(st)->getResult(0));
           for (auto &nested : bb.without_terminator())
             at.clone(nested, map);
-          at.create<scf::YieldOp>(l,
-                                  map.lookupOrDefault(bb.back().getOperand(0)));
+          return map.lookupOrDefault(bb.back().getOperand(0));
+        };
+    // Seed a nonempty aggregate reduction at its first actual coordinate.
+    // This exposes identity comparisons to folding (including argmin/max
+    // sentinels) without assuming the author's initial tuple is an identity.
+    Value start = lower, seed = op->getOperand(1);
+    if (cast<RankedTensorType>(input->getOperand(0).getType()).getDimSize(0) >
+            0 &&
+        llvm::any_of(init->getOperands(),
+                     [](Value v) { return v.getType().isIndex(); })) {
+      seed = combine(b, lower, seed);
+      start = step;
+    }
+    auto loop = b.create<scf::ForOp>(
+        l, start, upper, step, ValueRange{seed},
+        [&](OpBuilder &at, Location l, Value i, ValueRange carry) {
+          at.create<scf::YieldOp>(l, combine(at, i, carry.front()));
         });
     op->replaceAllUsesWith(loop);
     op->erase();
@@ -1504,6 +1518,17 @@ struct Element {
       if (n == "kir.map")
         if (auto v = integerMap(b, op, args))
           return v;
+      if (n == "kir.map" && isa<FloatType>(args.front().getType())) {
+        auto code = op->getAttrOfType<StringAttr>("opcode");
+        APFloat literal(0.f);
+        if (matchPattern(args.front(), m_ConstantFloat(&literal))) {
+          if (code == "isnan")
+            return b.create<arith::ConstantIntOp>(loc, literal.isNaN(), 1);
+          if (literal.isInfinity() && ((code == "gt" && literal.isNegative()) ||
+                                       (code == "lt" && !literal.isNegative())))
+            return b.create<arith::ConstantIntOp>(loc, 0, 1);
+        }
+      }
       if (n == "kir.map" && (args.front().getType().isIndex() ||
                              args.front().getType().isInteger(1))) {
         auto k = op->getAttrOfType<StringAttr>("opcode").getValue();
@@ -1526,6 +1551,8 @@ struct Element {
           return choose(x, y, args[2]);
         if (k == "bit_and" || k == "logical_and")
           return b.createOrFold<arith::AndIOp>(loc, x, y);
+        if (k == "bit_or" || k == "logical_or")
+          return b.createOrFold<arith::OrIOp>(loc, x, y);
         auto pred = llvm::StringSwitch<std::optional<arith::CmpIPredicate>>(k)
                         .Case("lt", arith::CmpIPredicate::slt)
                         .Case("le", arith::CmpIPredicate::sle)
@@ -1598,6 +1625,87 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       types.push_back(a.getType());
     }
     fn.setType(b.getFunctionType(types, {}));
+  }
+  // Fuse adjacent elementwise publications with the same iteration space.
+  // Require that their reads are immutable across both loops, and that writes
+  // to a common view cannot alias across different iterations.
+  void fusePublications(func::FuncOp fn) {
+    auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+    if (!abi) {
+      llvm::consumeError(abi.takeError());
+      return;
+    }
+    auto out = [&](Value v) {
+      auto a = dyn_cast<BlockArgument>(v);
+      return a && a.getOwner() == &fn.front() &&
+             (*abi->getAsArray())[a.getArgNumber()].getAsObject()->getString(
+                 "direction") == "Out";
+    };
+    auto publication = [&](scf::ForOp loop) -> memref::StoreOp {
+      if (!loop || loop.getNumResults())
+        return {};
+      memref::StoreOp store;
+      for (auto &op : loop.getBody()->without_terminator()) {
+        if (auto st = dyn_cast<memref::StoreOp>(op);
+            st && !store && out(st.getMemref()))
+          store = st;
+        else if (auto ld = dyn_cast<memref::LoadOp>(op);
+                 ld && !out(ld.getMemref()))
+          continue;
+        else if (op.getNumRegions() || !isMemoryEffectFree(&op))
+          return {};
+      }
+      return store;
+    };
+    auto shift = [](Value v, Value iv) -> std::optional<int64_t> {
+      if (v == iv)
+        return 0;
+      auto add = v.getDefiningOp<arith::AddIOp>();
+      if (!add)
+        return {};
+      APInt offset;
+      for (unsigned i : {0u, 1u})
+        if (add->getOperand(i) == iv &&
+            matchPattern(add->getOperand(1 - i), m_ConstantInt(&offset)))
+          return offset.getSExtValue();
+      return {};
+    };
+    fn.walk([&](scf::ForOp next) {
+      auto prev = dyn_cast_or_null<scf::ForOp>(next->getPrevNode());
+      if (!prev || prev.getLowerBound() != next.getLowerBound() ||
+          prev.getUpperBound() != next.getUpperBound() ||
+          prev.getStep() != next.getStep())
+        return;
+      auto a = publication(prev), b = publication(next);
+      if (!a || !b)
+        return;
+      if (a.getMemref() == b.getMemref()) {
+        APInt hi;
+        if (!matchPattern(next.getLowerBound(), m_Zero()) ||
+            !matchPattern(next.getUpperBound(), m_ConstantInt(&hi)) ||
+            hi.isNegative())
+          return;
+        bool disjoint = false;
+        for (auto [x, y] : llvm::zip(a.getIndices(), b.getIndices())) {
+          auto sx = shift(x, prev.getInductionVar()),
+               sy = shift(y, next.getInductionVar());
+          if (!sx || !sy || *sx < 0 || *sy < 0 ||
+              std::max(*sx, *sy) > INT64_MAX - hi.getSExtValue())
+            continue;
+          disjoint |= *sx == *sy || std::max(*sx, *sy) - std::min(*sx, *sy) >=
+                                        hi.getSExtValue();
+        }
+        if (!disjoint)
+          return;
+      }
+      prev.getInductionVar().replaceAllUsesWith(next.getInductionVar());
+      auto &ops = next.getBody()->getOperations();
+      ops.splice(ops.begin(), prev.getBody()->getOperations(),
+                 prev.getBody()->begin(),
+                 prev.getBody()->getTerminator()->getIterator());
+      a->moveBefore(b);
+      prev.erase();
+    });
   }
   void optimizeOwner(func::FuncOp fn) {
     auto disjointWrites = [&](const DenseSet<Value> &written, Value read) {
@@ -1684,6 +1792,9 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           },
           [&](Operation *inst, Region *) { inst->moveBefore(loop); });
     });
+    dom.invalidate();
+    eliminateCommonSubExpressions(rw, dom, fn);
+    fusePublications(fn);
     dom.invalidate();
     eliminateCommonSubExpressions(rw, dom, fn);
   }
