@@ -217,6 +217,60 @@ def test_weft_narrow_address_scope_and_overflow_guard():
         assert any("index_bits = 64 : i32" in ln for ln in huge_lines)
 
 
+def test_weft_flat_1d_elementwise_simd_fastpath(tmp_path, monkeypatch):
+    """Weft vectorizes flat 1D multi-output owner_space kernels with 4x unrolling and tail safety."""
+    pytest.importorskip("weft_core")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    library = resolve_compiler_library()
+    x86_opts = {
+        "arch": "x86_64",
+        "vector_bits": 512,
+        "vector_registers": 32,
+        "workers": 8,
+        "calibration": "x86",
+    }
+    root = I.canonical_ir(examples.adamw)
+    with Compiler(library) as base:
+        args_1m = [{"shape": [1048576], "strides": [1]}] * 4 + [None] * 7
+        with base.derive({"exits": {"weft": {"options": {**x86_opts, "arguments": args_1m}}}}) as cc:
+            pkg = json.loads(cc.compile(root, exit="weft").decode())
+        assert "!weft_kernel.value<f32,[16]," in pkg["task"]
+        assert "arith.constant 64:index" in pkg["task"]
+        assert "65536LL" in pkg["host"]
+        assert "schedule(static)" in pkg["host"]
+
+        # Distinct arguments sharing an alias_group must fall back to scalar order.
+        aliased_args = [
+            {"shape": [1024], "strides": [1], "alias_group": 7},
+            {"shape": [1024], "strides": [1], "alias_group": 7},
+            {"shape": [1024], "strides": [1]},
+            {"shape": [1024], "strides": [1]},
+        ] + [None] * 7
+        with base.derive({"exits": {"weft": {"options": {**x86_opts, "arguments": aliased_args}}}}) as cc:
+            aliased_pkg = json.loads(cc.compile(root, exit="weft").decode())
+        assert "!weft_kernel.value<f32,[16]," not in aliased_pkg["task"]
+
+    # End-to-end execution with odd length N=147 (exercises 4x64, 1x16, and scalar tail).
+    torch.manual_seed(7)
+    n = 147
+    g = torch.randn((n,), dtype=torch.float32)
+    p = torch.randn((n,), dtype=torch.float32)
+    m = torch.randn((n,), dtype=torch.float32)
+    v = torch.rand((n,), dtype=torch.float32) + 0.1
+    lr, beta1, beta2, c1, c2, eps, wd = 1e-3, 0.9, 0.999, 0.1, 0.001, 1e-8, 0.01
+
+    p_ref, m_ref, v_ref = p.clone(), m.clone(), v.clone()
+    m_new = beta1 * m_ref + (1.0 - beta1) * g
+    v_new = beta2 * v_ref + (1.0 - beta2) * g * g
+    p_new = p_ref - lr * ((m_new / c1) / (torch.sqrt(v_new / c2) + eps) + wd * p_ref)
+
+    adamw_fn = I.jit(examples.adamw, library=library, backend="weft")
+    adamw_fn(g, p, m, v, lr, beta1, beta2, c1, c2, eps, wd)
+    torch.testing.assert_close(m, m_new, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(v, v_new, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(p, p_new, rtol=1e-6, atol=1e-6)
+
+
 def test_mojo_vector_fastpaths_fma_and_check_status():
     """Mojo emits contiguous SIMD fastpaths, licensed row-reduction FMA, and BRGeMM check_status."""
     library = resolve_compiler_library()

@@ -146,11 +146,19 @@ void registerMatrixContracts(Unit &u) {
     c.estimator = u.qualify("brgemm-tile");
     c.costParameters = {"vector_bits", "workers"};
     c.dependencies = {"onednn"};
-    c.available =
-        [avail = std::move(avail)](const TargetProfile &p) -> llvm::Error {
+    c.available = [avail = std::move(avail),
+                   requiresFtz](const TargetProfile &p) -> llvm::Error {
       if (!p.features.count("onednn_runtime"))
         return llvm::createStringError(
             "Mojo host runtime lacks oneDNN ukernel library and headers");
+      if (requiresFtz) {
+        auto it = p.semanticDefaults.find("exits/mojo::bf16-dot-denormal");
+        if (it != p.semanticDefaults.end() &&
+            it->second.value == "fp32-product")
+          return llvm::createStringError(
+              "oneDNN bf16 BRGeMM requires native BF16 dot permission "
+              "(disabled under fp32-product)");
+      }
       return avail(p);
     };
     c.verify = [requiresFtz](Operation *op) -> LogicalResult {

@@ -339,7 +339,8 @@ void registerWeftMatrixContracts(Unit &u) {
     std::string expectedRhs = rhsElem.str();
     std::string expectedAcc = accElem.str();
     std::string qualifiedId = ("exits/weft::" + name).str();
-    c.available = [reqFeat, contractName](const TargetProfile &p) -> llvm::Error {
+    c.available = [reqFeat, contractName,
+                   requiresFtz](const TargetProfile &p) -> llvm::Error {
       if (!p.features.count("triton_weft_v0_2"))
         return llvm::createStringError(
             contractName + " requires triton-weft weft_core >= 0.2.0");
@@ -347,6 +348,14 @@ void registerWeftMatrixContracts(Unit &u) {
         return llvm::createStringError(
             contractName +
             " is unavailable on probed triton-weft oneDNN SEQ runtime");
+      if (requiresFtz) {
+        auto it = p.semanticDefaults.find("exits/weft::bf16-dot-denormal");
+        if (it != p.semanticDefaults.end() &&
+            it->second.value == "fp32-product")
+          return llvm::createStringError(
+              contractName +
+              " requires native BF16 dot permission (disabled under fp32-product)");
+      }
       return llvm::Error::success();
     };
     c.verify = [checkMatrixProgram, contractName, qualifiedId, expectedLhs,

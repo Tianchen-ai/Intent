@@ -676,16 +676,16 @@ def test_gemm_nt_tls_panel_streaming_and_weft_assume_bounds():
         root = I.canonical_ir(examples.gemm_nt)
         with base.derive({"exits": {"mojo": {"options": opts}}}) as cc_m:
             m_ir = cc_m.compile(root, exit="mojo", through="mojo@realized", text=True).decode()
-            assert 'placement = "tls"' in m_ir
-            assert 'name = "b_grp"' in m_ir and 'name = "a_tile"' in m_ir
-            assert 'name = "left"' not in m_ir and 'name = "rhs"' not in m_ir
+            assert 'placement = "tls"' in m_ir and 'placement = "heap"' not in m_ir
+            assert '"mojo_row.host_alloc"(%c262144)' in m_ir and '"mojo_row.host_alloc"(%c24768)' in m_ir
+            assert "ws_slot = 0 : i64" in m_ir and "ws_slot = 1 : i64" in m_ir
             assert "tile = array<i64: 12, 64," in m_ir
 
         with base.derive({"exits": {"weft": {"options": opts}}}) as cc_w:
             w_ir = cc_w.compile(root, exit="weft", through="weft@realized", text=True).decode()
-            assert 'placement = "tls"' in w_ir
-            assert 'name = "b_grp"' in w_ir and 'name = "a_tile"' in w_ir
-            assert 'name = "left"' not in w_ir and 'name = "rhs"' not in w_ir
+            assert 'placement = "tls"' in w_ir and 'placement = "heap"' not in w_ir
+            assert '"weft_host.host_alloc"(%c262144)' in w_ir and '"weft_host.host_alloc"(%c24768)' in w_ir
+            assert "ws_slot = 0 : i64" in w_ir and "ws_slot = 1 : i64" in w_ir
             assert w_ir.count("weft_host.task_assume") >= 4
             assert 'predicate = "gt"' in w_ir and 'predicate = "le"' in w_ir
 
@@ -889,9 +889,9 @@ def test_weft_ordered_tiled_contraction_extensions():
 
         swa_ir, batch, panel = compile_tiles(base, examples.sliding_window_attention, swa_args)
         assert swa_ir.count("weft_host.task_contract") >= 4
-        assert f"!weft_host.type<value,f16,[{batch},128],[2,4]>" in swa_ir
+        assert f"!weft_host.type<value,f16,[{batch},128],[3,4]>" in swa_ir
         assert 0 < panel["value_width"] < 128
-        assert f"!weft_host.type<value,f32,[{batch},{panel['value_width']}],[2,7]>" in swa_ir
+        assert f"!weft_host.type<value,f32,[{batch},{panel['value_width']}],[3,7]>" in swa_ir
         assert panel["token_tile"] <= panel["score_slots"] < swa_args[1]["shape"][2]
         assert f"elements = {batch * panel['score_slots']} : i64" in swa_ir
 
@@ -969,7 +969,25 @@ def test_weft_native_and_explicit_ieee_bf16_dot(stage, monkeypatch):
             examples.attention_unscaled_max, backend="weft", library=library, **options
         )
         values, _, device = ker.binding.bind(args, None)
-        caps = ker.target.options(ker.target.profile(device, values))
+        prof = ker.target.profile(device, values)
+        caps = ker.target.options(prof)
+        facts = ker.domain.arguments(ker.runtime_args, ker.runtime_values(values))
+        sim_opts = dict(
+            caps, **ker.math_options, arguments=facts,
+            amx_bf16=True, weft_version="0.2.0", weft_brgemm_available=True,
+            weft_brgemm_bf16=True, weft_brgemm_runtime="SEQ",
+        )
+        with ker.compiler.derive({"exits": {"weft": {"options": sim_opts}}}) as cc:
+            realized = cc.compile(
+                I.canonical_ir(examples.attention_unscaled_max),
+                exit="weft", through="weft@realized", text=True,
+            ).decode()
+        if bits == native:
+            assert 'engine = "onednn-brgemm-bf16"' in realized
+            assert "allow_subnormal_ftz = true" in realized
+        else:
+            assert 'engine = "onednn-brgemm-bf16"' not in realized
+            assert "allow_subnormal_ftz = true" not in realized
         if not (caps.get("amx_bf16") and caps.get("weft_brgemm_bf16")):
             pytest.skip("requires AMX BF16 and oneDNN BRGEMM")
         from compilerinfra_bench import ProbeSpec, assert_verdict

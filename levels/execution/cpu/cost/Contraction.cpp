@@ -46,8 +46,9 @@ void matrixCost(Unit &u) {
                             intentdsl::kir::QuantRoleLayout::RecordGemv)
               elemReadBytes = 4.;
           }
-          double reads = waves * (t[0] + t[1]) * g->k * elemReadBytes;
-          double ops = waves * t[0] * std::ceil(double(t[1]) / t[3]) * g->k;
+          double effM = std::min<double>(std::max<int64_t>(1, g->m), t[0]);
+          double reads = waves * (effM + t[1]) * g->k * elemReadBytes;
+          double ops = waves * effM * std::ceil(double(t[1]) / t[3]) * g->k;
           if (packCode == 2) {
             ops /= 4.;
           } else if (t.size() == 6) {
@@ -102,18 +103,18 @@ void matrixCost(Unit &u) {
                          8;
             lhsBanks = lhsBatch < 0 ? 1. : double(g->batches);
             rhsBanks = batch < 0 ? 1. : double(g->batches);
+            double colStride =
+                std::abs(double((*strides)[column].getAsInteger().value()));
+            double extraOnce =
+                std::max(0., std::min(64., colStride * bytes) - bytes);
             if (packCode == 3) {
               double lhsPack =
                   g->routed ? double(g->m) * g->k * std::max(0., 4. - bytes)
                             : lhsBanks * g->m * g->k * (bytes + 4.);
-              double colStride =
-                  std::abs(double((*strides)[column].getAsInteger().value()));
-              double extraOnce =
-                  std::max(0., std::min(64., colStride * bytes) - bytes);
               packBytes =
                   lhsPack + rhsBanks * g->n * g->k * (bytes + 4. + extraOnce);
             } else if (packCode) {
-              packBytes = 2. * g->n * g->k * rhsBanks * bytes;
+              packBytes = rhsBanks * g->n * g->k * (2. * bytes + extraOnce);
             } else if (step * bytes >= 4096) {
               translationBytes = jobs * g->k * 64.;
             }
@@ -127,7 +128,7 @@ void matrixCost(Unit &u) {
                                (g->grouped ? 1. : double(g->batches));
             }
           }
-          double lhsReads = waves * double(t[0]) * g->k * elemReadBytes;
+          double lhsReads = waves * effM * g->k * elemReadBytes;
           double rhsReads = waves * double(t[1]) * g->k * elemReadBytes;
           constexpr double kPrivateL2Bytes = 2. * 1024. * 1024.;
           constexpr double kSharedL3Bytes = 96. * 1024. * 1024.;
@@ -135,7 +136,7 @@ void matrixCost(Unit &u) {
               !packCode && scatteredBytes == 0. && translationBytes == 0.;
           if (t.size() == 6) {
             double rhsPanelBytes = double(t[1]) * g->k * elemReadBytes;
-            double lhsTileBytes = double(t[0]) * g->k * elemReadBytes;
+            double lhsTileBytes = effM * g->k * elemReadBytes;
             double colGroup = 1.;
             bool hasPanelPack =
                 (packCode != 0 && dot.getName().stripDialect() == "contract") ||
