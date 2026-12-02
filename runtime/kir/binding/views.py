@@ -2,9 +2,9 @@
 
 from dataclasses import dataclass
 from math import gcd, prod
-from . import numpy_views, torch_views
+from . import byte_views, numpy_views, torch_views
 
-ADAPTERS = (numpy_views, torch_views)
+ADAPTERS = (byte_views, numpy_views, torch_views)
 
 
 def adapter(value):

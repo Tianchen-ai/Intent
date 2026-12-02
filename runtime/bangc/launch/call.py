@@ -4,6 +4,7 @@ from statistics import median
 from threading import RLock
 import torch
 from runtime.bangc.cache.native import Native
+from runtime.kir.binding import byte_views
 from runtime.block.binding.grid import accepts, grid
 from runtime.kir.binding.completion import PreparedLaunch
 from runtime.kir.cache.disk import get_autotune, put_autotune
@@ -54,7 +55,10 @@ class Call(PreparedLaunch):
             for r in artifact.data["rows"]
         }
         self._has_work = any(self.grid_sizes.values())
-        self._tensors = tuple(v for v in self.values if isinstance(v, torch.Tensor))
+        self._tensors = tuple(
+            v for v in self.values
+            if isinstance(v, torch.Tensor) or byte_views.accepts(v)
+        )
         self._dev_idx = (
             torch.device(self.device).index
             if isinstance(self.device, (str, torch.device))
@@ -127,7 +131,7 @@ class Call(PreparedLaunch):
     def _args(self, values):
         args = []
         for v in values:
-            if isinstance(v, torch.Tensor):
+            if isinstance(v, torch.Tensor) or byte_views.accepts(v):
                 args.extend((v.data_ptr(), *v.shape, *v.stride()))
             else:
                 args.append(v)
@@ -185,7 +189,7 @@ class Call(PreparedLaunch):
                     f"MLU row {rid} enqueue on {self.device} failed with CNRT status {status}"
                 )
             for v in values:
-                if isinstance(v, torch.Tensor):
+                if isinstance(v, torch.Tensor) or byte_views.accepts(v):
                     v.record_stream(stream)
         finally:
             if switched:

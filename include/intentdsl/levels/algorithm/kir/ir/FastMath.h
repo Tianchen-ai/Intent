@@ -116,13 +116,14 @@ inline bool isFloatingMathOp(mlir::Operation *op) {
   if (ns == "math")
     return llvm::is_contained(
         llvm::ArrayRef<llvm::StringRef>{"exp", "exp2", "log", "sqrt", "rsqrt",
-                                        "absf"},
+                                        "absf", "sin", "cos", "log2"},
         code);
   if (ns == "kir")
     return llvm::is_contained(
         llvm::ArrayRef<llvm::StringRef>{
             "add", "sub", "mul", "div", "exp", "exp2", "rsqrt", "sqrt",
-            "maximum", "sum", "max_num", "lane_sum", "ordered_sum", "contract",
+            "sin", "cos", "log2", "maximum", "sum", "max_num", "lane_sum",
+            "ordered_sum", "contract",
             "scaled_contract", "window_contract", "q4k_dot", "quant_contract"},
         code);
   return false;

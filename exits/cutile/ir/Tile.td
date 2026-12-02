@@ -42,6 +42,10 @@ def StripeTileStore : Inst<"stripe_tile_store",(ins AnyMemRef:$array,Index:$roun
 def StripeOwnerLoad : Inst<"stripe_owner_load",(ins AnyMemRef:$array,Index:$round,AnyTensor:$rows,I64Attr:$stride),(outs AnyTensor:$values)>;
 def Yield : Inst<"yield",(ins Variadic<AnyType>:$carry),(outs),[Terminator]>;
 foreach i=["broadcast_rows","exp","rsqrt","sqrt","cast"] in {def Tile_#i : Inst<i,(ins AnyType:$x),(outs AnyType:$result)>;}
+foreach mnemonic = ["sin", "cos", "log2"] in {
+  def Tile_#mnemonic : Inst<mnemonic, (ins AnyTypeOf<[F32, F32Tensor]>:$input),
+      (outs AnyTypeOf<[F32, F32Tensor]>:$result), [Pure, SameOperandsAndResultType]>;
+}
 foreach i=["add","sub","mul","div"] in {def Tile_#i : Inst<i,(ins AnyType:$x,AnyType:$y),(outs AnyType:$result)>;}
 
 def Constant : Inst<"constant",(ins AnyAttr:$value),(outs AnyType:$result)>;

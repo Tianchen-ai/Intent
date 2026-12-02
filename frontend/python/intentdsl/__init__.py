@@ -49,6 +49,17 @@ f16 = "f16"
 f32 = "f32"
 
 
+def from_buffer(data, *, shape, dtype, device):
+    """Copy host bytes to a read-only BANG C input with an explicit logical dtype.
+
+    This preserves i64 and FP8 storage even when the local framework cannot
+    represent those device dtypes. Outputs use normal framework allocations.
+    """
+    from .buffers import from_buffer as copy
+
+    return copy(data, shape=shape, dtype=dtype, device=device)
+
+
 _DEFAULT_JITS = {}
 
 

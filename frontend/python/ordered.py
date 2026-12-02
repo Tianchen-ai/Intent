@@ -337,6 +337,16 @@ class Ordered:
                     strip_reassoc=(a in self.ordered_carries),
                 )
                 return self.emit(f"arith.maxnumf {a.name}, {b.name}{fm} : f32", "f32")
+            if name in {"sin", "cos", "log2"} and len(node.args) == 1 and not node.keywords:
+                a = self.expr(node.args[0])
+                if a.type not in ("f32", "tensor<?xf32>"):
+                    raise ValueError(f"{name} requires f32 scalar or row operands")
+                result = self.emit(
+                    f"math.{name} {a.name}{self.fm_inline()} : {a.type}", a.type
+                )
+                if a in self.lanes:
+                    self.lanes[result] = self.lanes[a]
+                return result
             if name in {"sqrt", "exp", "exp2", "log"} and len(node.args) == 1:
                 kw = {k.arg: k.value for k in node.keywords}
                 if len(kw) != len(node.keywords) or kw.keys() - {"approximate", "flush_to_zero"}:

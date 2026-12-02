@@ -272,6 +272,10 @@ class Capture:
                     [v],
                     f"tensor<?x{dst}>" if v[1].startswith("tensor") else dst,
                 )
+            if fn in ("sin", "cos", "log2"):
+                if v[1] not in ("f32", "tensor<?xf32>"):
+                    raise ValueError(f"{fn} requires f32 scalar or row operands")
+                return self.emit(fn, [v], v[1], self.fm_attr())
             if fn in ("exp", "rsqrt", "sqrt"):
                 kw = {k.arg: k.value for k in n.keywords}
                 if len(kw) != len(n.keywords) or kw.keys() - {"approximate", "flush_to_zero"}:

@@ -119,6 +119,11 @@ TerminalPrinter cutilePrinter() {
   p.operations["math.log"] = PrintRule::format("$r0 = ct.log($operands)");
   p.operations["math.sqrt"] = PrintRule::format("$r0 = ct.sqrt($operands)");
   p.operations["math.absf"] = PrintRule::format("$r0 = ct.abs($operands)");
+  for (std::string name : {"sin", "cos", "log2"}) {
+    auto rule = PrintRule::format("$r0 = ct." + name + "($0)");
+    p.operations["math." + name] = rule;
+    p.operations["ct_src." + name] = rule;
+  }
 
   // Local rules (LocalOpView only)
   localExpr("ct_src.scaled_mma", [](const LocalOpView &v) {

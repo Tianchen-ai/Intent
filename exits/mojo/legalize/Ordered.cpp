@@ -669,7 +669,8 @@ struct OrderedLowerer {
       batchVecs[e2.getResult()] = select(float32NaNMask(x), x, weight);
       return true;
     }
-    if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp,
+    if (isa<math::SinOp, math::CosOp, math::Log2Op, math::ExpOp, math::Exp2Op,
+            math::LogOp, math::SqrtOp,
             math::RsqrtOp, arith::ExtFOp, arith::TruncFOp>(op)) {
       if (!canBatchVecType(op.getOperand(0).getType()))
         return false;
@@ -1241,7 +1242,8 @@ struct OrderedLowerer {
               arith::AndIOp, arith::OrIOp, arith::XOrIOp>(bop)) {
         opOk = vecElemOk(bop.getOperand(0).getType()) &&
                vecElemOk(bop.getOperand(1).getType());
-      } else if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp,
+      } else if (isa<math::SinOp, math::CosOp, math::Log2Op, math::ExpOp,
+                     math::Exp2Op, math::LogOp, math::SqrtOp,
                      math::RsqrtOp, arith::ExtFOp, arith::TruncFOp,
                      arith::IndexCastOp, arith::SIToFPOp,
                      arith::FPToSIOp>(bop)) {
