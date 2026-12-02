@@ -118,8 +118,6 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
     if (!extent || *extent < 2)
       return {};
     if (!simpleWrites) {
-      if (quotient)
-        return {};
       bool badBounds =
           body.walk([&](scf::ForOp loop) {
                 return (sameInterval(loop.getLowerBound(), h, Value{}) &&
@@ -195,7 +193,7 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
                  8.;
       }
     }
-    if (bytes <= 0 && !quotient) {
+    if (bytes <= 0) {
       bool hasDivergentMemIf = false;
       double contiguousWindowBytes = 0.;
       auto unitStep = [&](auto &self, Value index) -> bool {
@@ -245,7 +243,7 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
             }
             if (!writeSites.contains(ld.getMemref()) &&
                 llvm::all_of(ld.getIndices(), [&](Value v) {
-                  return sameInterval(v, h, Value{});
+                  return sameInterval(v, h, quotient);
                 })) {
               bytes += elemB * weight;
             } else if (!ld.getIndices().empty() &&

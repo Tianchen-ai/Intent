@@ -195,6 +195,13 @@ struct ScalarBuilder {
                                      in.isInteger(1) ? u[i] : s[i], x, args[1]);
     }
     if (in.isIntOrIndex()) {
+      if (target == MathTarget::Mojo && (in.isInteger(8) || in.isInteger(16)) &&
+          n == "shl") {
+        auto lhs = op("arith.extui", x, b.getI32Type());
+        auto rhs = op("arith.extui", args[1], b.getI32Type());
+        return op("arith.trunci", op("arith.shli", {lhs, rhs}, b.getI32Type()),
+                  out);
+      }
       if (n == "negate")
         return op("arith.subi", {integer(0), x}, in);
       if (n == "bitcast" && in == out)

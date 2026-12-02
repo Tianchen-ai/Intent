@@ -180,12 +180,32 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
   }
   llvm::DenseSet<unsigned> written;
   llvm::DenseMap<Value, SmallVector<unsigned>> partitions;
+  // If a single coordinate executes the entire effectful region, arbitrary
+  // computed writes inside it are ordered. Derive this from the guard and
+  // inspect every sibling rather than trusting a launch annotation.
+  bool singleWriter = false;
+  if (body.getNumArguments() == 1) {
+    for (auto branch : body.getOps<scf::IfOp>()) {
+      auto cmp = branch.getCondition().getDefiningOp<arith::CmpIOp>();
+      if (branch.getElseRegion().empty() && cmp &&
+          cmp.getPredicate() == arith::CmpIPredicate::eq &&
+          cmp.getLhs() == body.getArgument(0) &&
+          matchPattern(cmp.getRhs(), m_Zero()) &&
+          llvm::all_of(body.without_terminator(), [&](Operation &inst) {
+            return &inst == branch.getOperation() || isMemoryEffectFree(&inst);
+          }))
+        singleWriter = true;
+    }
+  }
   auto partition = [&](BlockArgument view, ValueRange coordinates) {
+    if (singleWriter)
+      return true;
     SmallVector<unsigned> projection;
     for (auto [i, iv] : llvm::enumerate(body.getArguments())) {
       // A statically singleton owner cannot overlap another owner, including
       // when it publishes a scan result and a differently shaped final state.
-      if (bounds[i].getAsInteger()==1) continue;
+      if (bounds[i].getAsInteger()==1)
+        continue;
       auto pos = llvm::find(coordinates, iv);
       if (pos == coordinates.end())
         return false;

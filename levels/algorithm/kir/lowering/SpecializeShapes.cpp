@@ -108,8 +108,22 @@ void specialize(Block &block, const CallFacts *facts) {
       auto n =
           boundExtent(op.getOperand(0),
                       op.getAttrOfType<IntegerAttr>("axis").getInt(), facts);
-      if (n)
+      if (n) {
         val = IntegerAttr::get(op.getResult(0).getType(), *n);
+        // Retain the view which defines the dispatch extent even when two
+        // arguments happen to have the same bound at this call.
+        if (auto arg = dyn_cast<BlockArgument>(op.getOperand(0));
+            arg && isa<func::FuncOp>(arg.getOwner()->getParentOp()))
+          for (auto &use : op.getResult(0).getUses())
+            if (use.getOperandNumber() == 1 &&
+                use.getOwner()->getName().getStringRef() == "kir.domain")
+              use.getOwner()->setAttr(
+                  "kir.bound_axis",
+                  Builder(op.getContext())
+                      .getDenseI64ArrayAttr(
+                          {int64_t(arg.getArgNumber()),
+                           op.getAttrOfType<IntegerAttr>("axis").getInt()}));
+      }
     } else if (name == "kir.map") {
       if (op.getAttrOfType<StringAttr>("opcode") == "select") {
         if (auto cond = literal(op.getOperand(0))) {
