@@ -393,6 +393,21 @@ void widenMemberLoops(func::FuncOp fn, StringRef dialect,
       widenPublication(loop, dialect, facts, limit, *abi->getAsArray());
     if (dialect == "cpu")
       exposeExactDifferences(space, facts);
+    else if (dialect == "block")
+      space.walk([](Operation *op) {
+        if (op->getName().getStringRef() != "kir.map" ||
+            op->getAttrOfType<StringAttr>("opcode") != "cast" ||
+            op->hasAttr("saturate") || !op->getOperand(0).getType().isIndex() ||
+            !op->getResult(0).getType().isF32())
+          return;
+        // Panel legality and tiling consume typed arithmetic. Keep the signed
+        // difference in index precision through to the one floating conversion.
+        OpBuilder b(op);
+        auto wide = b.create<arith::IndexCastOp>(op->getLoc(), b.getI64Type(), op->getOperand(0));
+        auto result = b.create<arith::SIToFPOp>(op->getLoc(), b.getF32Type(), wide);
+        op->getResult(0).replaceAllUsesWith(result);
+        op->erase();
+      });
     if (dialect == "block")
       shareInputExpressions(space, *abi->getAsArray());
     fuseReadFolds(body);
