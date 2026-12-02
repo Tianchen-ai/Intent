@@ -592,6 +592,20 @@ def test_weft_attention_uses_runtime_dv_loop():
         assert "release_hw_ctx = true" in managed[team:].splitlines()[0]
         assert managed.index('"weft_host.host_collect_task_status"') > team
 
+        short_value = list(brgemm["arguments"])
+        for index, heads in [(2, 2), (3, 8)]:
+            short_value[index] = dict(short_value[index], shape=[2, heads, 256, 15],
+                                      strides=[heads * 256 * 15, 256 * 15, 15, 1])
+        for unavailable in (dict(brgemm, weft_brgemm_bf16=False),
+                            dict(brgemm, arguments=short_value)):
+            with base.derive({"exits": {"weft": {"options": unavailable}},
+                              "nodes": {"cpu": {"decisions": {family: forced}}}}) as cc:
+                with pytest.raises(ValueError, match="unavailable candidate"):
+                    cc.compile(root, exit="weft", through="cpu@tasked", text=True)
+            with base.derive({"exits": {"weft": {"options": unavailable}}}) as cc:
+                automatic = cc.compile(root, exit="weft", through="cpu@tasked", text=True)
+                assert b"cpu.pv_engine" not in automatic
+
         rvv = dict(opts, arch="riscv64", core="sg2044", calibration="sg2044", vector_bits=128)
         with base.derive({"exits": {"weft": {"options": rvv}}}) as cc:
             vector = json.loads(cc.compile(root, exit="weft"))
