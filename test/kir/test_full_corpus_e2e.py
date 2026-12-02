@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -785,12 +786,22 @@ def compile_bangc(kernel, values):
             facts.append(None)
     options = dict(target_options("bangc"), arguments=facts)
     root = I.canonical_ir(kernel, dimensions=dims, **constants)
-    with (
-        Compiler(resolve_compiler_library()) as cc,
-        cc.derive({"exits": {"bangc": {"options": options}}}) as target,
-    ):
-        data, _ = target.compile_runtime(root, exit="bangc")
-    artifact = json.loads(data)
+    # Keep native compiler crashes attributable to an individual corpus case.
+    worker = """
+import json, sys
+from compilerinfra import Compiler
+lib, options, source = json.load(sys.stdin)
+with Compiler(lib) as cc, cc.derive({"exits": {"bangc": {"options": options}}}) as target:
+    package, _ = target.compile_runtime(source.encode(), exit="bangc")
+    sys.stdout.buffer.write(package)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", worker],
+        input=json.dumps([str(resolve_compiler_library()), options, root.decode()]),
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, f"BANG C compiler exited {result.returncode}: {result.stderr}"
+    artifact = json.loads(result.stdout)
     assert artifact["rows"] and "__mlu_global__" in artifact["source"]
     sdk = Path(os.environ.get("NEUWARE_HOME", "/usr/local/neuware"))
     cncc = (
@@ -893,63 +904,6 @@ def execute(label, backend):
 
 # Only these observed combinations of author operation, native stage and
 # diagnostic are pending. A different compiler error or a numerical mismatch fails.
-FORMED = {
-    "unsupported ordered side effect": {
-        "key_value_grad",
-        "flash_attention_backward",
-        "latent_partials",
-        "paged_mla_decode_partials",
-        "paged_partials",
-        "paged_decode",
-        "retention_recurrence",
-        "embedding_bag_rows",
-        "embedding_bag",
-        "csr_spmv",
-        "_csr_spmv",
-        "depthwise_conv2d",
-        "gated_delta",
-        "causal_linear_attention",
-        "selective_state_scan",
-        "cholesky",
-        "causal_convolution",
-    },
-    "mutable tensor snapshot requires local storage": {
-        "rope",
-        "triangular_solve_inplace",
-        "triangular_solve",
-        "layer_gradient_rows",
-        "layer_norm_backward",
-    },
-    "owner range must span a bound view axis": {"mark_route_blocks", "align_routes"},
-    "unsupported output slice": {"aligned_offsets", "moe_alignment_into"},
-    "tensor atomic coordinates require a member domain": {"place_routes"},
-    "inconsistent output ownership": {
-        "ragged_gemm",
-        "expert_projection",
-        "_expert_projection",
-    },
-    "unsupported elemental panel operation": {
-        "q4_projection",
-        "q6k_gemv",
-        "batch_norm_training",
-        "batch_norm",
-        "layer_norm_welford",
-    },
-    "multiple effectful owner domains": {"qk_norm_rope"},
-}
-LEGAL = {
-    "cannot lower cast with 'index' -> 'f32'": {
-        "alibi_attention",
-        "jagged_mean",
-        "_jagged_mean",
-    },
-    "cannot lower maximum with 'f16', 'f16' -> 'f16'": {"relu"},
-    "cannot lower mul with 'bf16', 'bf16' -> 'bf16'": {"swiglu"},
-    "cannot lower mul with 'f16', 'f16' -> 'f16'": {
-        "dropout",
-        "rotary_embedding_equivalent_index",
-    },
-}
 UITOFP = {
     "dropout_norm_forward",
     "dropout_norm_backward",
@@ -965,11 +919,6 @@ class PendingLowering(Exception):
 @pytest.mark.parametrize("label", ["attention", "attention_training._training_head"])
 @pytest.mark.parametrize("kv_heads", [1, 2], ids=["grouped", "equal-heads"])
 @pytest.mark.parametrize("backend", EXITS)
-@pytest.mark.xfail(
-    strict=False,
-    raises=PendingLowering,
-    reason="C++ lowering: top-level scf.if on dynamic head counts",
-)
 def test_dynamic_attention_condition(label, kv_heads, backend):
     # Public JIT specializes both head counts. Also exercise the boundary where
     # the shapes are known to the target but the KIR function type is dynamic.
@@ -977,25 +926,10 @@ def test_dynamic_attention_condition(label, kv_heads, backend):
     if label != "attention":
         shapes.append((2, 2, 3))
     stage = "cpu@formed" if backend in ("weft", "mojo") else "block@formed"
-    try:
-        compile_package(OBJECTS[label], [*shapes, None], backend, through=stage)
-    except ValueError as exc:
-        if (
-            f"'{stage}'" in str(exc).splitlines()[0]
-            and '"scf.if"' in str(exc)
-            and "panel execution requires pure values and explicit publications"
-            in str(exc)
-        ):
-            raise PendingLowering(str(exc)) from exc
-        raise
+    compile_package(OBJECTS[label], [*shapes, None], backend, through=stage)
 
 
 def expected_diagnostic(name, backend):
-    formed = "cpu@formed" if backend in ("mojo", "weft") else "block@formed"
-    for stage, diagnostics in ((formed, FORMED), (backend + "@legal", LEGAL)):
-        for message, names in diagnostics.items():
-            if name in names:
-                return stage, message
     if name in UITOFP and backend in ("triton", "cutile", "mojo"):
         stage = backend + ("@realized" if backend == "mojo" else "@callable")
         return stage, "no terminal print rule for arith.uitofp"

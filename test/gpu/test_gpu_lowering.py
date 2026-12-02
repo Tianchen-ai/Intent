@@ -343,10 +343,10 @@ def test_non_divisible_radix_and_depthwise(exit_name):
     call_rad = fn_rad.prepare(keys, vals, hist, cur, 256, outputs=(hist.new_empty((10,257)), torch.empty_like(keys), torch.empty_like(vals)))
     src_rad = json.loads(call_rad.artifact.emitted.decode())["source"]
     assert "mask=" in src_rad
-    if exit_name == "triton":
-        assert "tl.histogram(" in src_rad and "tl.gather(" in src_rad
-    else:
-        assert "ct.atomic_xchg(" in src_rad and "ct.atomic_add(" in src_rad
+    root = I.canonical_ir(radix_pass_rows)
+    assert b'"kir.reduce_by_key"' in root and b'"kir.scan"' in root
+    assert ("tl.store(" if exit_name == "triton" else "ct.scatter(") in src_rad
+    assert ".atomic_" not in src_rad
     call_rad.launch()
     torch.cuda.synchronize(device)
     _, _, offsets, out_keys, out_vals = call_rad.result()
@@ -522,13 +522,10 @@ def test_radix_pow2_l1scatter_qknr_and_index_add(exit_name):
         call_rad = fn_rad.prepare(keys_dup, vals, hist, cur, divisor, outputs=(hist.new_empty((10,257)), torch.empty_like(keys_dup), torch.empty_like(vals)))
         art_rad = json.loads(call_rad.artifact.emitted.decode())
         src_rad = art_rad["source"]
-        assert ">>" in src_rad and "//" in src_rad
-        if exit_name == "cutile":
-            # Zero-atomic L1 scatter: only histogram relaxed add + final acq_rel flush remain (no cursor atomics)
-            assert src_rad.count("ct.atomic_add(") == 2
-        else:
-            warps = {r["native"]["num_warps"] for r in art_rad["rows"]}
-            assert {2, 4, 8}.issubset(warps)
+        # The divisor is a runtime input; one compiled row handles all three
+        # values, including a non-power of two. Tickets are local to the row.
+        assert "//" in src_rad and "%" in src_rad
+        assert ".atomic_" not in src_rad
         call_rad.launch()
         torch.cuda.synchronize(device)
         _, _, offsets, out_keys, out_vals = call_rad.result()
