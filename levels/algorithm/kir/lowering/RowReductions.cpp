@@ -806,7 +806,8 @@ bool lowerRows(func::FuncOp fn, StringRef dialect) {
                                         domain.getArgNumber(), dialect, true));
 }
 } // namespace
-bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
+bool selectRowReductions(func::FuncOp fn, StringRef dialect,
+                         int64_t maxResidentWidth) {
   if (fn->hasAttr("kir.strict_numerics") ||
       fn->getAttrOfType<StringAttr>("kir.normalization") == "source")
     return false;
@@ -822,8 +823,25 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
   OwningOpRef<func::FuncOp> trial(fn.clone());
   if (!lowerRows(*trial, dialect))
     return false;
+  // A block scan cannot be spread over independent tiles. Leave a source
+  // program for the generic panel lowerer if whole-row residency is unproven.
+  if (dialect == "block") {
+    auto &loop = trial->front().front();
+    bool resident = llvm::any_of(loop.getRegion(0).front(), [](Operation &op) {
+      return is(&op, "block.scan_sum") || is(&op, "block.column_sum");
+    });
+    if (resident) {
+      auto mem = cast<MemRefType>(loop.getOperand(0).getType());
+      auto width = mem.getDimSize(mem.getRank() - 1);
+      if (width <= 0 || width > maxResidentWidth)
+        return false;
+    }
+  }
   fn->setAttrs((*trial)->getAttrs());
   fn.getBody().takeBody(trial->getBody());
   return true;
+}
+bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
+  return selectRowReductions(fn, dialect, 0);
 }
 } // namespace intentdsl::kir

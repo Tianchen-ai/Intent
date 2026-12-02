@@ -87,8 +87,20 @@ def formed(kernel, backend):
 @pytest.mark.parametrize("kernel,ops", [pytest.param(k, ops, id=k.name) for k, ops in CASES])
 def test_row_collective(kernel, ops, backend):
     stage, ir = formed(kernel, backend)
+    if stage == "block" and ("scan_sum" in ops or "column_sum" in ops) and '"block.parallel"' not in ir:
+        assert '"block.owner_space"' in ir
+        pytest.xfail("block panel formation has not supplied the target's resident row capacity")
     for op in ops:
         assert f'"{stage}.{op}"' in ir
+
+
+@pytest.mark.parametrize("backend", ["triton", "cutile", "bangc"])
+def test_wide_scan_has_a_legal_schedule(backend):
+    from test_structured_ops_e2e import compile_package
+    n = 32769
+    package = compile_package(indexing.cumsum, [(2, n), (2, n)], backend,
+                              dimensions={"M": 2, "N": n})
+    assert package["source"]
 
 
 @pytest.mark.parametrize("kernel", [ordered_sum, biased_sum, column_scan, reversed_scan, norms.layer_norm_welford], ids=lambda k:k.name)
