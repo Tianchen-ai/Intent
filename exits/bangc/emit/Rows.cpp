@@ -104,11 +104,8 @@ void loadRuntimeSources(TerminalPrinter &p) {
       {"exits/bangc::ieee-vec-cmpf", "runtime/bangc/kernels/exp.mlu"},
       {"exits/bangc::ieee-vec-bitselect", "runtime/bangc/kernels/exp.mlu"},
       {"exits/bangc::quant-lut-init", "runtime/bangc/kernels/quant.mlu"},
-      {"exits/bangc::quant-record-lut-init", "runtime/bangc/kernels/quant.mlu"},
       {"exits/bangc::quant-e8m0-guard", "runtime/bangc/kernels/quant.mlu"},
       {"exits/bangc::quant-block-scaled", "runtime/bangc/kernels/quant.mlu"},
-      {"exits/bangc::quant-grouped-rhs", "runtime/bangc/kernels/quant.mlu"},
-      {"exits/bangc::quant-record-gemv", "runtime/bangc/kernels/quant.mlu"},
       {"exits/bangc::nram-transpose", "runtime/bangc/kernels/transpose.mlu"},
       {"exits/bangc::bf16-tile-convert", "runtime/bangc/kernels/bf16.mlu"},
       {"exits/bangc::bf16-tile-product", "runtime/bangc/kernels/bf16.mlu"},
@@ -169,7 +166,7 @@ TerminalPrinter rowPrinter() {
   rules["bangc_src.stride"] = PrintRule::format("long long $r0 = $0_s{axis};");
   rules["bangc_src.symbol"] = PrintRule::format("long long $r0 = {name};");
   rules["bangc_src.moment_array"] =
-      PrintRule::format("Moment $r0[{extent}] = {{}};");
+      PrintRule::format("Moment $r0[{extent_symbol}] = {{}};");
   rules["bangc_src.moment_get"] = PrintRule::format("Moment $r0 = $0[$1];");
   rules["bangc_src.moment_set"] = PrintRule::format("$0[$1] = $2;");
   rules["bangc_src.summary_zero"] =
@@ -230,8 +227,6 @@ TerminalPrinter rowPrinter() {
       PrintRule::format("row_log($0, $1, $2, (int)($3), (int)($4));");
   rules["bangc_src.quant_init_lut"] = PrintRule::format(
       "quant_init_byte_lut_f16($0, $1, $2, $3, $4, $5);");
-  rules["bangc_src.quant_init_record_lut"] = PrintRule::format(
-      "quant_init_record_2plane_lut($0, $1, $2, $3, $4, $5, $6);");
   rules["bangc_src.quant_e8m0_ok"] = PrintRule::format(
       "unsigned char $r0 = quant_e8m0_panel_ok((const unsigned char *)$0, "
       "(int)($1), (const unsigned char *)$2, (int)($3), (short *)$4, $5, $6);");
@@ -291,7 +286,7 @@ TerminalPrinter rowPrinter() {
 
   enterLocal("bangc_src.runtime_source",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto key = view.attrOfType<StringAttr>("implementation");
+               auto key = view.attrOfType<FlatSymbolRefAttr>("implementation");
                if (!key)
                  return llvm::createStringError(
                      "runtime_source missing implementation attribute");
@@ -524,8 +519,16 @@ TerminalPrinter rowPrinter() {
   enterLocal("bangc_src.local_var",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto t = ctype(view.resultType(0));
-               auto ext = view.attrOfType<StringAttr>("extent").str();
-               c.line(t + " " + view.result(0).str() + "[" + ext + "] __attribute__((aligned(128)));" );
+               std::string ext;
+               if (auto elems = view.attrOfType<IntegerAttr>("elements"))
+                 ext = std::to_string(elems.getInt());
+               else if (auto sym = view.attrOfType<StringAttr>("extent_symbol"))
+                 ext = sym.str();
+               else
+                 return llvm::createStringError(
+                     "local_var missing elements or extent_symbol");
+               c.line(t + " " + view.result(0).str() + "[" + ext +
+                      "] __attribute__((aligned(128)));");
                return llvm::Error::success();
              });
 
@@ -605,15 +608,6 @@ TerminalPrinter rowPrinter() {
                return llvm::Error::success();
              });
 
-  enterLocal("bangc_src.record_dot",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               std::string args = llvm::join(view.operands(), ",");
-               for (int32_t v :
-                    view.attrOfType<DenseI32ArrayAttr>("layout").asArrayRef())
-                 args += "," + std::to_string(v);
-               c.line("packed_nibble_dot(" + args + ");");
-               return llvm::Error::success();
-             });
   enterLocal("bangc_src.vec_scalar",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto k = view.attrOfType<StringAttr>("op").getValue();
@@ -855,52 +849,6 @@ TerminalPrinter rowPrinter() {
                       view.operand(2).str() + ", " + view.operand(3).str() +
                       ", " + view.operand(4).str() + ", (int)(" +
                       view.operand(5).str() + "));");
-               return llvm::Error::success();
-             });
-
-  enterLocal("bangc_src.quant_decode_grouped_rhs",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto sh = view.attrOfType<DenseI32ArrayAttr>("lane_shifts");
-               if (!sh || sh.size() != 8)
-                 return llvm::createStringError(
-                     "quant_decode_grouped_rhs requires 8 lane_shifts");
-               std::string shArgs;
-               for (int i = 0; i < 8; ++i)
-                 shArgs += ", " + std::to_string(sh[i]);
-               c.line("quant_decode_grouped_rhs_f16(" + view.operand(0).str() +
-                      ", (const unsigned char *)" + view.operand(1).str() +
-                      ", " + view.operand(2).str() + ", (const int *)" +
-                      view.operand(3).str() + ", " + view.operand(4).str() +
-                      ", (unsigned int *)" + view.operand(5).str() + ", " +
-                      view.operand(6).str() + ", " + view.operand(7).str() +
-                      ", (int)(" + view.operand(8).str() + "), (int)(" +
-                      view.operand(9).str() + "), (int)(" +
-                      view.operand(10).str() + "), (int)(" +
-                      view.operand(11).str() + "), (int)(" +
-                      view.operand(12).str() + "), (int)(" +
-                      view.operand(13).str() + "), " + view.operand(14).str() +
-                      shArgs + ");");
-               return llvm::Error::success();
-             });
-
-  enterLocal("bangc_src.quant_record_gemv",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto pp = view.attrOfType<DenseI32ArrayAttr>("plane_params");
-               if (!pp || pp.size() != 10)
-                 return llvm::createStringError(
-                     "quant_record_gemv requires 10 plane_params");
-               std::string pArgs;
-               for (int i = 0; i < 10; ++i)
-                 pArgs += ", " + std::to_string(pp[i]);
-               c.line("quant_record_gemv_2plane_q8k(" + view.operand(0).str() +
-                      ", (const unsigned char *)" + view.operand(1).str() +
-                      ", (unsigned char *)" + view.operand(2).str() + ", " +
-                      view.operand(3).str() + ", " + view.operand(4).str() +
-                      ", (unsigned short *)" + view.operand(5).str() + ", " +
-                      view.operand(6).str() + ", " + view.operand(7).str() +
-                      ", " + view.operand(8).str() + ", " +
-                      view.operand(9).str() + ", (int)(" +
-                      view.operand(10).str() + ")" + pArgs + ");");
                return llvm::Error::success();
              });
 
@@ -1433,6 +1381,88 @@ TerminalPrinter rowPrinter() {
   };
 
   intentdsl::kir::registerElementwisePrinter(p, intentdsl::kir::MathTarget::BangC);
+
+  p.forbidCodeStringAttrs = true;
+  p.allowEnumStringAttr("bangc_src.wram_conv", "mode", {"f16", "bf16", "i8"});
+  p.allowEnumStringAttr("bangc_src.host_enqueue", "func_type",
+                        {"union4", "block"});
+  p.allowEnumStringAttr(
+      "bangc_src.symbol", "name",
+      {"B", "BK", "BM", "BN", "BYTES", "EB", "M", "N", "P", "R", "W",
+       "clusterDim", "clusterId", "coreId", "grid", "taskDim", "taskId"});
+  for (StringRef op : {"bangc_src.local_var", "bangc_src.moment_array"})
+    p.allowEnumStringAttr(op, "extent_symbol", {"R", "EB"});
+  for (StringRef op : {"bangc_src.memcpy_1d", "bangc_src.memcpy_2d"})
+    p.allowEnumStringAttr(
+        op, "direction",
+        {"GDRAM2NRAM", "GDRAM2SRAM", "NRAM2GDRAM", "NRAM2NRAM", "NRAM2SRAM",
+         "NRAM2WRAM", "SRAM2NRAM", "SRAM2WRAM"});
+  p.allowEnumStringAttr(
+      "bangc_src.sync", "domain",
+      {"io", "compute", "cluster", "sram_to_nram", "sram_to_wram",
+       "dram_to_nram", "move", "all"});
+  p.allowEnumStringAttr(
+      "bangc_src.scalar_atomic", "kind",
+      {"add", "store", "load", "compare_exchange", "exchange", "and", "or",
+       "xor", "min", "max"});
+  p.allowEnumStringAttr(
+      "bangc_src.vec_binary", "op",
+      {"add", "sub", "mul", "and", "or", "xor", "band", "bor", "bxor", "eq",
+       "ne", "lt", "le", "gt", "ge", "max", "min"});
+  p.allowEnumStringAttr(
+      "bangc_src.vec_scalar", "op",
+      {"add", "sub", "mul", "and", "or", "xor", "band", "bor", "bxor", "ashr",
+       "shl", "eq", "ne", "lt", "le", "gt", "ge", "max", "min"});
+  p.allowEnumStringAttr(
+      "bangc_src.vec_cast", "kind",
+      {"i32_to_u8", "i32_to_f32", "f32_to_f16_ieee", "f32_to_f16",
+       "f16_to_f32"});
+  p.allowEnumStringAttr(
+      "bangc_src.scalar_math", "op",
+      {"volatile_mul", "sqrt", "rsqrt", "exp", "exp2", "log", "fabs", "floor",
+       "min_ieee", "max_num", "maximum_nan", "cast"});
+  p.allowEnumStringAttr("bangc_src.row_reduce", "algebra", {"sum", "max_num"});
+  p.allowEnumStringAttr("bangc_src.row_reduce", "mode",
+                        {"full", "stage", "finish"});
+  p.allowEnumStringAttr("bangc_src.vec_bitselect", "mode", {"vv", "vs", "sv"});
+  p.allowEnumStringAttr("bangc_src.bf16_tile", "mode", {"widen", "narrow"});
+  p.allowEnumStringAttr("bangc_src.vec_div_rn", "mode",
+                        {"vv", "vs", "sv", "vg"});
+  p.allowEnumStringAttr("bangc_src.bf16_scalar", "mode",
+                        {"widen", "narrow", "product"});
+  p.allowEnumStringAttr("bangc_src.cnnl_row_op", "kind",
+                        {"gather_rows", "transpose", "softmax", "layer_norm"});
+  const std::initializer_list<StringRef> denormalModes = {
+      "ieee",
+      "preserve-sign",
+      "positive-zero",
+      "dynamic",
+      "ieee,ieee",
+      "ieee,preserve-sign",
+      "ieee,positive-zero",
+      "ieee,dynamic",
+      "preserve-sign,ieee",
+      "preserve-sign,preserve-sign",
+      "preserve-sign,positive-zero",
+      "preserve-sign,dynamic",
+      "positive-zero,ieee",
+      "positive-zero,preserve-sign",
+      "positive-zero,positive-zero",
+      "positive-zero,dynamic",
+      "dynamic,ieee",
+      "dynamic,preserve-sign",
+      "dynamic,positive-zero",
+      "dynamic,dynamic"};
+  for (StringRef op :
+       {"bangc_src.row_program", "bangc_src.matrix_program",
+        "bangc_src.ordered_program", "bangc_src.cnnl_matmul",
+        "bangc_src.cnnl_row_op", "bangc_src.vec_sqrt",
+        "bangc_src.vec_div_approx", "bangc_src.vec_div_rn",
+        "bangc_src.vec_guarded_div", "bangc_src.row_exp", "bangc_src.row_exp2",
+        "bangc_src.row_exp_afn", "bangc_src.row_exp2_afn", "bangc_src.row_log",
+        "bangc_src.wram_conv", "arith.addf", "arith.subf", "arith.mulf",
+        "arith.divf"})
+    p.allowEnumStringAttr(op, "denormal-fp-math", denormalModes);
   return p;
 }
 } // namespace CI_UNIT_NAMESPACE

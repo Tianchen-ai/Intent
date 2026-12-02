@@ -26,8 +26,53 @@ llvm::Error describeArtifact(ModuleOp m, llvm::raw_pwrite_stream &out) {
           return llvm::createStringError("invalid native array views");
         views = std::move(*value->getAsObject());
       }
-      return intentdsl::block::emitMatrixPackage(fn, "", out, 3,
-                                                 std::move(views));
+      auto &entry = fn.front().front();
+      auto dims = entry.getAttrOfType<DenseI64ArrayAttr>("block.extents");
+      auto tile = entry.getAttrOfType<DenseI64ArrayAttr>("block.output_tile");
+      auto nativeDict =
+          entry.getAttrOfType<DictionaryAttr>("ct_src.native_row");
+      auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+      if (!abi)
+        return abi.takeError();
+      if (!dims || !tile || !nativeDict)
+        return llvm::createStringError("incomplete cuTile matrix tile metadata");
+      llvm::json::Object nativeObj;
+      for (const NamedAttribute &na : nativeDict) {
+        auto ia = dyn_cast<IntegerAttr>(na.getValue());
+        if (!ia)
+          return llvm::createStringError("non-integer cuTile native_row field");
+        nativeObj[na.getName().strref()] = ia.getInt();
+      }
+      auto ceil = [](int64_t a, int64_t b) { return a / b + (a % b != 0); };
+      llvm::json::Array rows{llvm::json::Object{
+          {"id", 0},
+          {"rows", tile[0]},
+          {"width", tile[1]},
+          {"native", std::move(nativeObj)}}};
+      llvm::json::Object pkg{
+          {"version", 3},
+          {"domain", intentdsl::publishDomain(fn)},
+          {"abi", std::move(*abi)},
+          {"rows", std::move(rows)},
+          {"guard",
+           llvm::json::Object{{"min_width", 0}, {"max_width", nullptr}}},
+          {"grid",
+           llvm::json::Array{ceil(dims[0], tile[0]), ceil(dims[1], tile[1]),
+                             dims[3]}},
+          {"entry", "kernel"},
+          {"matrix_views", true},
+          {"native_views", std::move(views)},
+          {"source", ""}};
+      if (auto preAttr = fn->getAttrOfType<StringAttr>("block.pre_stage")) {
+        auto pre = llvm::json::parse(preAttr.getValue());
+        if (!pre)
+          return pre.takeError();
+        pkg["pre_stage"] = std::move(*pre);
+      }
+      if (fn->hasAttr("block.library_gemm"))
+        pkg["library_gemm"] = true;
+      out << llvm::json::Value(std::move(pkg));
+      return llvm::Error::success();
     }
     if (fn.front().front().hasAttr("block.pair_axis"))
       return intentdsl::block::emitOwnerArtifact(

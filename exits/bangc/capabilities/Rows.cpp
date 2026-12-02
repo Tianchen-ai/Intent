@@ -30,18 +30,6 @@ static llvm::StringRef panelPlacement(intentdsl::block::MatrixAccess &a,
                 participants == ms.clusters * ms.coresPerCluster;
   if (a.tile[0] == 512 && a.tile[1] == 512)
     return union4 && ms.sramBytes >= 2097152 ? "shared-tile" : "";
-  const auto *spec = intentdsl::kir::quantFormatSpec(a.dot);
-  if (union4 && spec &&
-      spec->roleLayout == intentdsl::kir::QuantRoleLayout::GroupedWeightRhs &&
-      spec->packBits == 4 && spec->packFactor == 8 && a.tile[1] == 64 &&
-      mlir::getElementTypeOrSelf(a.dot.getOperand(0)).isF16() &&
-      mlir::getElementTypeOrSelf(a.dot.getOperand(2)).isF16() &&
-      a.shape[0] >= a.tile[0] && a.shape[2] > 0 &&
-      a.shape[2] % a.tile[2] == 0 && a.stride(a.dot.getOperand(0), 1) == 1 &&
-      llvm::divideCeil(uint64_t(a.shape[1]), uint64_t(a.tile[1])) %
-              ms.coresPerCluster == 0 &&
-      ms.sramBytes >= 2 * a.tile[0] * a.tile[2] * int64_t(sizeof(uint16_t)))
-    return "shared-lhs";
   return "private";
 }
 static int64_t matrixPrivateBytes(int64_t rows, int64_t columns, int64_t depth,
@@ -58,27 +46,13 @@ static int64_t matrixPrivateBytes(int64_t rows, int64_t columns, int64_t depth,
                         : 81920;
     return coreAcc + coreLhs + extra;
   }
-  if (rows == 256 && columns == 64 && computation == "quant_contract") {
-    // 256x64x128 grouped-RHS contraction: [256, 64] f32 acc + [256, depth] f16
-    // lhs + [64, depth] decoded rhs + LUT/unpack work buffers.
-    return 256 * 64 * 4 + 256 * depth * 2 + 64 * depth * 2 + 114688;
-  }
-  // Upper bound shared by the supported convolution, record and scaled-dot
-  // microkernels, including conversion and record scratch.
+  // Upper bound shared by the supported convolution and block-scaled-dot
+  // microkernels, including conversion and LUT scratch.
   int64_t bound =
       256 + 4 * (rows * depth + 2 * depth * columns + 2 * rows * columns) +
       2 * 292 +
       (computation == "window_contract" ? 4 * depth * (columns + 3) : 0) +
       (computation == "quant_contract" ? 98304 : 0);
-  if (computation == "q4k_dot") {
-    using namespace intentdsl::kir;
-    // The 64-channel pool accepts padded rows. Include the input records,
-    // decode workspace, widened and quantized activations, and subgroup sums.
-    int64_t packed = 4 * rows * columns + 64 * Q4KRecord::bytes +
-                     4 * (512 + 3 * 2048 + 256 + 3 * 64) +
-                     2 * Q8KRecord::elements * 4 + 128;
-    bound = std::max(bound, packed);
-  }
   return bound;
 }
 llvm::Expected<compilerinfra::TargetProfile>
@@ -106,8 +80,6 @@ capabilities(const llvm::json::Object &opts) {
                      {16, 64, 128, "{}"},
                      {32, 64, 128, "{}"},
                      {64, 64, 128, "{}"},
-                     {128, 64, 128, "{}", "quant_contract"},
-                     {256, 64, 128, "{}", "quant_contract", 2},
                      {16, 64, 256, "{}", "contract"},
                      {32, 64, 256, "{}", "contract"},
                      {64, 64, 256, "{}", "contract"},

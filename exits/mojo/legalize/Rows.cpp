@@ -32,36 +32,7 @@ void lowerMojoScfIfs(Operation *rootOp) {
     Location loc = ifOp.getLoc();
     SmallVector<Value, 4> slots;
     for (Value r : ifOp.getResults()) {
-      std::string tyStr;
-      if (auto sh = dyn_cast<ShapedType>(r.getType())) {
-        std::string dt = "DType.float32";
-        Type et = sh.getElementType();
-        if (et.isBF16())
-          dt = "DType.bfloat16";
-        else if (et.isF16())
-          dt = "DType.float16";
-        else if (et.isInteger(1))
-          dt = "DType.bool";
-        else if (et.isUnsignedInteger(64))
-          dt = "DType.uint64";
-        else if (et.isInteger(64))
-          dt = "DType.int64";
-        else if (et.isInteger(32))
-          dt = "DType.int32";
-        tyStr = "SIMD[" + dt + "," + std::to_string(sh.getDimSize(0)) + "]";
-      } else {
-        Type t = r.getType();
-        tyStr = t.isIndex()               ? "Int"
-                : t.isF16()               ? "Float16"
-                : t.isBF16()              ? "BFloat16"
-                : t.isF32()               ? "Float32"
-                : t.isInteger(1)          ? "Bool"
-                : t.isUnsignedInteger(64) ? "UInt64"
-                : t.isInteger(64)         ? "Int64"
-                                          : "Int32";
-      }
       OperationState declSt(loc, "mojo_row.var_decl");
-      declSt.addAttribute("mojo_type", b.getStringAttr(tyStr));
       declSt.addTypes(r.getType());
       Value slot = b.create(declSt)->getResult(0);
       r.replaceAllUsesWith(slot);
@@ -72,7 +43,8 @@ void lowerMojoScfIfs(Operation *rootOp) {
     OperationState newSt(loc, "mojo_row.if");
     newSt.addOperands(ifOp.getCondition());
     for (NamedAttribute attr : ifOp->getDiscardableAttrDictionary())
-      newSt.addAttribute(attr.getName(), attr.getValue());
+      if (!isa<StringAttr>(attr.getValue()))
+        newSt.addAttribute(attr.getName(), attr.getValue());
     newSt.addAttribute("has_else", b.getBoolAttr(hasElse));
     newSt.addRegion();
     newSt.addRegion();
@@ -104,38 +76,6 @@ void lowerMojoScfIfs(Operation *rootOp) {
 }
 
 namespace {
-std::string dtypeBare(Type t) {
-  if (auto sh = dyn_cast<ShapedType>(t))
-    t = sh.getElementType();
-  if (t.isInteger(1))
-    return "bool";
-  if (t.isUnsignedInteger(64))
-    return "uint64";
-  if (t.isInteger(32))
-    return "int32";
-  if (t.isSignlessInteger(64) || t.isInteger(64))
-    return "int64";
-  return t.isBF16() ? "bfloat16" : t.isF16() ? "float16" : "float32";
-}
-
-std::string scalarMojoSpec(Type t) {
-  if (t.isIndex())
-    return "Int";
-  if (t.isUnsignedInteger(64))
-    return "UInt64";
-  if (t.isInteger(64))
-    return "Int64";
-  if (t.isInteger(32))
-    return "Int32";
-  if (t.isInteger(1))
-    return "Bool";
-  if (t.isF16())
-    return "Float16";
-  if (t.isBF16())
-    return "BFloat16";
-  return "Float32";
-}
-
 Operation *makeOp(OpBuilder &b, Location loc, StringRef name,
                   ValueRange operands = {}, TypeRange types = {},
                   ArrayRef<NamedAttribute> attrs = {},
@@ -248,10 +188,7 @@ struct RowLowerer {
     SmallVector<Value> inits;
     if (initVal)
       inits.push_back(initVal);
-    return makeOp(b, loc, "scalar_decl", inits, {ty},
-                  {b.getNamedAttr("scalar_type",
-                                  b.getStringAttr(scalarMojoSpec(ty)))})
-        ->getResult(0);
+    return makeOp(b, loc, "scalar_decl", inits, {ty})->getResult(0);
   }
 
   Value readScalarSlot(Value slot) {
@@ -267,8 +204,7 @@ struct RowLowerer {
     if (initVal)
       inits.push_back(initVal);
     return makeOp(b, loc, "acc_decl", inits, {vecTy},
-                  {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(vecTy))),
-                   b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                  {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
         ->getResult(0);
   }
 
@@ -422,7 +358,7 @@ struct RowLowerer {
       Value dstOff = emitViewAddr(1, {bc, br});
       makeOp(b, loc, "transpose_8x8",
              {info0.ptrVal, srcOff, s0_0, info1.ptrVal, dstOff, s1_0}, {},
-             {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(info0.elemTy))),
+             {b.getNamedAttr("dtype", TypeAttr::get(info0.elemTy)),
               b.getNamedAttr("ci.implementation",
                              b.getStringAttr("exits/mojo::simd-transpose-8x8"))});
       makeOp(b, loc, "end");
@@ -470,7 +406,7 @@ struct RowLowerer {
         unsigned kSlot = slotIndex(step.getOperand(0));
         privBuf =
             makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-                   {b.getNamedAttr("dtype", b.getStringAttr("int32")),
+                   {b.getNamedAttr("dtype", TypeAttr::get(b.getI32Type())),
                     b.getNamedAttr("count", b.getI64IntegerAttr(bins))})
                 ->getResult(0);
         {
@@ -600,8 +536,7 @@ struct RowLowerer {
           Value ordIdx = b.create<arith::AddIOp>(
               loc, b.create<arith::MulIOp>(loc, r, colsIdx), j);
           Value ordI32 =
-              makeOp(b, loc, "scalar_cast", {ordIdx}, {b.getI32Type()},
-                     {b.getNamedAttr("dtype", b.getStringAttr("int32"))})
+              makeOp(b, loc, "scalar_cast", {ordIdx}, {b.getI32Type()})
                   ->getResult(0);
           makeOp(b, loc, "store_scalar",
                  {slots[outSlot].ptrVal, dstAddr, ordI32});
@@ -650,12 +585,8 @@ struct RowLowerer {
     Value countSlot = declScalarSlot(b.getIndexType(), c0);
     Value thresh =
         makeOp(b, loc, "scalar_const", {}, {slots[srcSlot].elemTy},
-               {b.getNamedAttr("dtype",
-                               b.getStringAttr(dtypeBare(slots[srcSlot].elemTy))),
-                b.getNamedAttr(
-                    "literal",
-                    b.getStringAttr(intentdsl::kir::literal(
-                        packOp.getAttrOfType<TypedAttr>("threshold"))))})
+               {b.getNamedAttr("value",
+                               packOp.getAttrOfType<TypedAttr>("threshold"))})
             ->getResult(0);
     int32_t fillInt = packOp.getAttrOfType<IntegerAttr>("fill").getInt();
     Value fillVal = constI32(b, loc, fillInt);
@@ -682,9 +613,8 @@ struct RowLowerer {
       b.setInsertionPointToStart(&ifKeep.getThenRegion().front());
       Value curCnt = readScalarSlot(countSlot);
       Value outAddr = emitViewAddr(dstSlot, {r, curCnt});
-      Value jI32 = makeOp(b, loc, "scalar_cast", {j}, {b.getI32Type()},
-                          {b.getNamedAttr("dtype", b.getStringAttr("int32"))})
-                       ->getResult(0);
+      Value jI32 =
+          makeOp(b, loc, "scalar_cast", {j}, {b.getI32Type()})->getResult(0);
       makeOp(b, loc, "store_scalar", {slots[dstSlot].ptrVal, outAddr, jI32});
       writeScalarSlot(countSlot, b.create<arith::AddIOp>(loc, curCnt, c1));
       b.setInsertionPointToEnd(&jBb);
@@ -704,8 +634,7 @@ struct RowLowerer {
     }
     Value cntAddr = emitViewAddr(cntSlot, {r});
     Value cntI32 =
-        makeOp(b, loc, "scalar_cast", {totalCnt}, {b.getI32Type()},
-               {b.getNamedAttr("dtype", b.getStringAttr("int32"))})
+        makeOp(b, loc, "scalar_cast", {totalCnt}, {b.getI32Type()})
             ->getResult(0);
     makeOp(b, loc, "store_scalar", {slots[cntSlot].ptrVal, cntAddr, cntI32});
   }
@@ -719,8 +648,7 @@ struct RowLowerer {
         Type elemTy = cast<ShapedType>(v.getResult(0).getType()).getElementType();
         Value zero =
             makeOp(b, loc, "scalar_const", {}, {elemTy},
-                   {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(elemTy))),
-                    b.getNamedAttr("literal", b.getStringAttr("0"))})
+                   {b.getNamedAttr("value", b.getZeroAttr(elemTy))})
                 ->getResult(0);
         carries[v.getResult(0)] = declScalarSlot(elemTy, zero);
       }
@@ -788,8 +716,7 @@ struct RowLowerer {
             b.setInsertionPointToEnd(&blkBb);
             Value dAddr = emitViewAddr(dstIdx, {blk});
             Value jI32 =
-                makeOp(b, loc, "scalar_cast", {j}, {b.getI32Type()},
-                       {b.getNamedAttr("dtype", b.getStringAttr("int32"))})
+                makeOp(b, loc, "scalar_cast", {j}, {b.getI32Type()})
                     ->getResult(0);
             makeOp(b, loc, "store_scalar", {slots[dstIdx].ptrVal, dAddr, jI32});
             makeOp(b, loc, "end");
@@ -800,11 +727,8 @@ struct RowLowerer {
             resTy = sh.getElementType();
           Value cst =
               makeOp(b, loc, "scalar_const", {}, {resTy},
-                     {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(resTy))),
-                      b.getNamedAttr(
-                          "literal",
-                          b.getStringAttr(intentdsl::kir::literal(
-                              v.getAttrOfType<TypedAttr>("value"))))})
+                     {b.getNamedAttr("value",
+                                     v.getAttrOfType<TypedAttr>("value"))})
                   ->getResult(0);
           vals.map(v.getResult(0), cst);
         } else if (n == "ne") {
@@ -824,22 +748,19 @@ struct RowLowerer {
             dstTy = sh.getElementType();
           Value res =
               makeOp(b, loc, "scalar_cast", {vals.lookup(v.getOperand(0))},
-                     {dstTy},
-                     {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(dstTy)))})
+                     {dstTy})
                   ->getResult(0);
           vals.map(v.getResult(0), res);
         } else if (n == "member_index") {
           Value res =
-              makeOp(b, loc, "scalar_cast", {j}, {b.getI32Type()},
-                     {b.getNamedAttr("dtype", b.getStringAttr("int32"))})
+              makeOp(b, loc, "scalar_cast", {j}, {b.getI32Type()})
                   ->getResult(0);
           vals.map(v.getResult(0), res);
         } else if (n == "ordinal") {
           Value ordIdx = b.create<arith::AddIOp>(
               loc, b.create<arith::MulIOp>(loc, r, colsIdx), j);
           Value res =
-              makeOp(b, loc, "scalar_cast", {ordIdx}, {b.getI32Type()},
-                     {b.getNamedAttr("dtype", b.getStringAttr("int32"))})
+              makeOp(b, loc, "scalar_cast", {ordIdx}, {b.getI32Type()})
                   ->getResult(0);
           vals.map(v.getResult(0), res);
         } else if (n == "shr" || n == "shl" || n == "add") {
@@ -1020,9 +941,7 @@ struct RowLowerer {
         auto vecTy = VectorType::get({w}, v.getType());
         Value res =
             makeOp(b, loc, "splat_scalar", {v}, {vecTy},
-                   {b.getNamedAttr("dtype",
-                                   b.getStringAttr(dtypeBare(v.getType()))),
-                    b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                   {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
                 ->getResult(0);
         sweepSplatCache[key] = res;
         return res;
@@ -1030,8 +949,7 @@ struct RowLowerer {
     }
     auto vecTy = VectorType::get({w}, v.getType());
     return makeOp(b, loc, "splat_scalar", {v}, {vecTy},
-                  {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(v.getType()))),
-                   b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                  {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
         ->getResult(0);
   }
 
@@ -1051,7 +969,6 @@ struct RowLowerer {
     OpBuilder sb(b.getContext());
     Location sloc = b.getUnknownLoc();
     OperationState scopeSt(sloc, "mojo_row.row_fn");
-    scopeSt.addAttribute("param_specs", sb.getArrayAttr({}));
     scopeSt.addAttribute("uses_atomic", sb.getBoolAttr(false));
     scopeSt.addAttribute("uses_stack", sb.getBoolAttr(false));
     scopeSt.addAttribute("uses_memcpy", sb.getBoolAttr(false));
@@ -1133,9 +1050,7 @@ struct RowLowerer {
                             {slots[idx].ptrVal, baseAddr}, {elemTy})
                          ->getResult(0);
           return makeOp(b, loc, "splat_scalar", {sc}, {vecTy},
-                        {b.getNamedAttr("dtype",
-                                        b.getStringAttr(dtypeBare(elemTy))),
-                         b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                        {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
               ->getResult(0);
         }
       }
@@ -1178,9 +1093,7 @@ struct RowLowerer {
                             {slots[idx].ptrVal, baseAddr}, {elemTy})
                          ->getResult(0);
           Value v = makeOp(b, loc, "splat_scalar", {sc}, {vecTy},
-                           {b.getNamedAttr("dtype",
-                                           b.getStringAttr(dtypeBare(elemTy))),
-                            b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                           {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
                         ->getResult(0);
           writeVecSlot(resSlot, v);
         }
@@ -1227,9 +1140,7 @@ struct RowLowerer {
                           {elemTy})
                        ->getResult(0);
         return makeOp(b, loc, "splat_scalar", {sc}, {vecTy},
-                      {b.getNamedAttr("dtype",
-                                      b.getStringAttr(dtypeBare(elemTy))),
-                       b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                      {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
             ->getResult(0);
       }
     }
@@ -1263,9 +1174,7 @@ struct RowLowerer {
                           {slots[idx].ptrVal, baseAddr}, {elemTy})
                        ->getResult(0);
         Value v = makeOp(b, loc, "splat_scalar", {sc}, {vecTy},
-                         {b.getNamedAttr("dtype",
-                                         b.getStringAttr(dtypeBare(elemTy))),
-                          b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                         {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
                       ->getResult(0);
         writeVecSlot(resSlot, v);
       }
@@ -1661,8 +1570,7 @@ struct RowLowerer {
               Type dt = v.getResult(0).getType();
               Value casted =
                   makeOp(b, loc, "scalar_cast", {tMap.lookup(v.getOperand(0))},
-                         {dt},
-                         {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(dt)))})
+                         {dt})
                       ->getResult(0);
               tMap.map(v.getResult(0), casted);
             } else if (tn == "mul" || tn == "add") {
@@ -1693,8 +1601,7 @@ struct RowLowerer {
             Value start = loadOff(segOwner);
             Value end = loadOff(b.create<arith::AddIOp>(loc, segOwner, c1));
             Value diff = b.create<arith::SubIOp>(loc, end, start);
-            return makeOp(b, loc, "scalar_cast", {diff}, {b.getF32Type()},
-                          {b.getNamedAttr("dtype", b.getStringAttr("float32"))})
+            return makeOp(b, loc, "scalar_cast", {diff}, {b.getF32Type()})
                 ->getResult(0);
           }
           auto &terms = op.getRegion(0).front();
@@ -1805,9 +1712,7 @@ struct RowLowerer {
                   Value sc = opnd == terms.getArgument(1) ? laneCol
                                                           : map.lookup(opnd);
                   return makeOp(b, loc, "splat_scalar", {sc}, {vecF32},
-                                {b.getNamedAttr("dtype",
-                                                b.getStringAttr("float32")),
-                                 b.getNamedAttr("width",
+                                {b.getNamedAttr("width",
                                                 b.getI64IntegerAttr(kW))})
                       ->getResult(0);
                 };
@@ -2170,9 +2075,7 @@ struct RowLowerer {
                       Value sc = opnd == terms.getArgument(1) ? laneCol
                                                               : map.lookup(opnd);
                       return makeOp(b, loc, "splat_scalar", {sc}, {vecF32},
-                                    {b.getNamedAttr("dtype",
-                                                    b.getStringAttr("float32")),
-                                     b.getNamedAttr("width",
+                                    {b.getNamedAttr("width",
                                                     b.getI64IntegerAttr(kW))})
                           ->getResult(0);
                     };
@@ -2354,9 +2257,7 @@ struct RowLowerer {
             forceUnitStride = prevFast;
             Value packed =
                 makeOp(b, loc, "pack_apply", laneVals, {resTy},
-                       {b.getNamedAttr("in_dtype", b.getStringAttr("float32")),
-                        b.getNamedAttr("out_dtype", b.getStringAttr("float32")),
-                        b.getNamedAttr("kind", b.getStringAttr("id"))})
+                       {b.getNamedAttr("kind", b.getStringAttr("id"))})
                     ->getResult(0);
             writeVecSlot(vecSlot, packed);
             return success();
@@ -2521,17 +2422,14 @@ struct RowLowerer {
               })) {
             Value baseU64 =
                 makeOp(b, loc, "scalar_cast", {baseIdx},
-                       {b.getIntegerType(64, false)},
-                       {b.getNamedAttr("dtype", b.getStringAttr("uint64"))})
+                       {b.getIntegerType(64, false)})
                     ->getResult(0);
             ordinalScalarBases[op.getResult(0)] = baseU64;
             continue;
           }
           Value res =
               makeOp(b, loc, "simd_iota_add", {baseIdx}, {targetTy},
-                     {b.getNamedAttr("dtype",
-                                     b.getStringAttr(dtypeBare(elemResTy))),
-                      b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                     {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
                   ->getResult(0);
           map.map(op.getResult(0), res);
           continue;
@@ -2551,9 +2449,7 @@ struct RowLowerer {
           if (!scanCarries.count(cId)) {
             Value z =
                 makeOp(b, loc, "scalar_const", {}, {elemResTy},
-                       {b.getNamedAttr("dtype",
-                                       b.getStringAttr(dtypeBare(elemResTy))),
-                        b.getNamedAttr("literal", b.getStringAttr("0"))})
+                       {b.getNamedAttr("value", b.getZeroAttr(elemResTy))})
                     ->getResult(0);
             scanCarries[cId] = declScalarSlot(elemResTy, z);
           }
@@ -2562,8 +2458,7 @@ struct RowLowerer {
               b, loc, "simd_scan_sum",
               {map.lookup(op.getOperand(0)), readScalarSlot(cSlot)},
               {targetTy, elemResTy},
-              {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(elemResTy))),
-               b.getNamedAttr("width", b.getI64IntegerAttr(w)),
+              {b.getNamedAttr("width", b.getI64IntegerAttr(w)),
                b.getNamedAttr("ci.implementation",
                               b.getStringAttr("exits/mojo::simd-scan-sum"))});
           writeScalarSlot(cSlot, scOp->getResult(1));
@@ -2589,11 +2484,8 @@ struct RowLowerer {
         if (opKind == "constant") {
           Value res =
               makeOp(b, loc, "scalar_const", {}, {elemResTy},
-                     {b.getNamedAttr("dtype",
-                                     b.getStringAttr(dtypeBare(elemResTy))),
-                      b.getNamedAttr("literal",
-                                     b.getStringAttr(intentdsl::kir::literal(
-                                         op.getAttrOfType<TypedAttr>("value"))))})
+                     {b.getNamedAttr("value",
+                                     op.getAttrOfType<TypedAttr>("value"))})
                   ->getResult(0);
           map.map(op.getResult(0), res);
           continue;
@@ -2602,10 +2494,7 @@ struct RowLowerer {
           Value inVal = map.lookup(op.getOperand(0));
           Type outTy = isa<ShapedType>(inVal.getType()) ? targetTy : elemResTy;
           Value res =
-              makeOp(b, loc, "scalar_cast", {inVal}, {outTy},
-                     {b.getNamedAttr("dtype",
-                                     b.getStringAttr(dtypeBare(elemResTy)))})
-                  ->getResult(0);
+              makeOp(b, loc, "scalar_cast", {inVal}, {outTy})->getResult(0);
           map.map(op.getResult(0), res);
           continue;
         }
@@ -2748,9 +2637,7 @@ struct RowLowerer {
                          ->getResult(0);
         Value kVal = slots[srcIdx].elemTy.isF32()
                          ? makeOp(b, loc, "scalar_cast", {kRaw},
-                                  {b.getI32Type()},
-                                  {b.getNamedAttr("dtype",
-                                                  b.getStringAttr("int32"))})
+                                  {b.getI32Type()})
                                ->getResult(0)
                          : kRaw;
         Value kIdx = asInt(b, loc, kVal);
@@ -2930,8 +2817,7 @@ struct RowLowerer {
           Value neginf = constF32(b, loc, -INFINITY);
           initVal =
               makeOp(b, loc, "splat_scalar", {neginf}, {vecF32Ty},
-                     {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                      b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                     {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
                   ->getResult(0);
         }
         for (unsigned k = 0; k < numReds; ++k)
@@ -2990,16 +2876,14 @@ struct RowLowerer {
           Value diff = b.create<arith::SubIOp>(
               loc, loadOffH(b.create<arith::AddIOp>(loc, r, c1)), loadOffH(r));
           Value scLen =
-              makeOp(b, loc, "scalar_cast", {diff}, {b.getF32Type()},
-                     {b.getNamedAttr("dtype", b.getStringAttr("float32"))})
+              makeOp(b, loc, "scalar_cast", {diff}, {b.getF32Type()})
                   ->getResult(0);
           Value val =
               w == 1
                   ? scLen
                   : makeOp(b, loc, "splat_scalar", {scLen},
                            {VectorType::get({w}, b.getF32Type())},
-                           {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                            b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                           {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
                         ->getResult(0);
           hoistedRowMap.map(sop.getResult(0), val);
         } else if (sc == "read" && !ownerAxis) {
@@ -3021,10 +2905,7 @@ struct RowLowerer {
                   ? scVal
                   : makeOp(b, loc, "splat_scalar", {scVal},
                            {VectorType::get({w}, slots[sIdx].elemTy)},
-                           {b.getNamedAttr("dtype",
-                                           b.getStringAttr(
-                                               dtypeBare(slots[sIdx].elemTy))),
-                            b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                           {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
                         ->getResult(0);
           hoistedRowMap.map(sop.getResult(0), val);
         } else if (sc == "apply") {
@@ -3048,12 +2929,9 @@ struct RowLowerer {
           Value hRes;
           if (opKind == "constant") {
             hRes = makeOp(b, loc, "scalar_const", {}, {elemResTy},
-                          {b.getNamedAttr("dtype",
-                                          b.getStringAttr(dtypeBare(elemResTy))),
-                           b.getNamedAttr("literal",
-                                          b.getStringAttr(intentdsl::kir::literal(
-                                              sop.getAttrOfType<TypedAttr>(
-                                                  "value"))))})
+                          {b.getNamedAttr("value",
+                                          sop.getAttrOfType<TypedAttr>(
+                                              "value"))})
                        ->getResult(0);
           } else if (opKind == "field") {
             int64_t pos = sop.getAttrOfType<IntegerAttr>("position").getInt();
@@ -3065,9 +2943,7 @@ struct RowLowerer {
           } else if (opKind == "cast") {
             Value inVal = hoistedRowMap.lookup(sop.getOperand(0));
             Type outTy = isa<ShapedType>(inVal.getType()) ? targetTy : elemResTy;
-            hRes = makeOp(b, loc, "scalar_cast", {inVal}, {outTy},
-                          {b.getNamedAttr("dtype",
-                                          b.getStringAttr(dtypeBare(elemResTy)))})
+            hRes = makeOp(b, loc, "scalar_cast", {inVal}, {outTy})
                        ->getResult(0);
           } else if (opKind == "sqrt" || opKind == "exp" || opKind == "rsqrt") {
             Value inVal =
@@ -3175,8 +3051,7 @@ struct RowLowerer {
         Value neginf = constF32(b, loc, -INFINITY);
         initVal =
             makeOp(b, loc, "splat_scalar", {neginf}, {vecF32Ty},
-                   {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                    b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                   {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
                 ->getResult(0);
       }
       auto estimateUnroll4VecRegisters =
@@ -3773,54 +3648,52 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
   b.setInsertionPointToEnd(&kOuter);
   if (isTileTranspose)
     makeOp(b, loc, "runtime_source", {}, {},
-           {b.getNamedAttr("implementation",
-                           b.getStringAttr("exits/mojo::simd-transpose-8x8"))});
+           {b.getNamedAttr(
+               "implementation",
+               FlatSymbolRefAttr::get(fn.getContext(),
+                                      "exits/mojo::simd-transpose-8x8"))});
   if (usesPhilox)
     makeOp(b, loc, "runtime_source", {}, {},
-           {b.getNamedAttr("implementation",
-                           b.getStringAttr("exits/mojo::philox-uniform"))});
+           {b.getNamedAttr(
+               "implementation",
+               FlatSymbolRefAttr::get(fn.getContext(),
+                                      "exits/mojo::philox-uniform"))});
   if (usesMoments)
     makeOp(b, loc, "runtime_source", {}, {},
-           {b.getNamedAttr("implementation",
-                           b.getStringAttr("exits/mojo::welford-step"))});
+           {b.getNamedAttr(
+               "implementation",
+               FlatSymbolRefAttr::get(fn.getContext(),
+                                      "exits/mojo::welford-step"))});
   if (usesScan)
     makeOp(b, loc, "runtime_source", {}, {},
-           {b.getNamedAttr("implementation",
-                           b.getStringAttr("exits/mojo::simd-scan-sum"))});
+           {b.getNamedAttr(
+               "implementation",
+               FlatSymbolRefAttr::get(fn.getContext(),
+                                      "exits/mojo::simd-scan-sum"))});
 
-  SmallVector<Attribute> paramSpecs;
   SmallVector<Type> blockArgTypes;
+  SmallVector<Attribute> hostArgTypes;
   for (auto [i, arg] : llvm::enumerate(fn.getArguments())) {
     Type t = arg.getType();
+    hostArgTypes.push_back(TypeAttr::get(t));
     if (auto m = dyn_cast<MemRefType>(t)) {
-      paramSpecs.push_back(
-          b.getStringAttr("Pointer[Scalar[DType." + dtypeBare(m.getElementType()) +
-                          "], MutUntrackedOrigin]"));
       blockArgTypes.push_back(t);
       if (m.getRank() > 2) {
-        for (int64_t j = 0; j < m.getRank() - 1; ++j) {
-          paramSpecs.push_back(b.getStringAttr("Int64"));
+        for (int64_t j = 0; j < m.getRank() - 1; ++j)
           blockArgTypes.push_back(b.getI64Type());
-        }
       }
-      for (int64_t j = 0; j < m.getRank(); ++j) {
-        paramSpecs.push_back(b.getStringAttr("Int64"));
+      for (int64_t j = 0; j < m.getRank(); ++j)
         blockArgTypes.push_back(b.getI64Type());
-      }
     } else {
-      paramSpecs.push_back(b.getStringAttr(scalarMojoSpec(t)));
       blockArgTypes.push_back(t);
     }
   }
-  for (int k = 0; k < (hasKeyBounds ? 6 : 4); ++k) {
-    paramSpecs.push_back(b.getStringAttr("Int64"));
+  for (int k = 0; k < (hasKeyBounds ? 6 : 4); ++k)
     blockArgTypes.push_back(b.getI64Type());
-  }
 
   auto *rowFn =
       makeOp(b, loc, "row_fn", {}, {},
-             {b.getNamedAttr("param_specs", b.getArrayAttr(paramSpecs)),
-              b.getNamedAttr("uses_atomic", b.getBoolAttr(usesAtomic)),
+             {b.getNamedAttr("uses_atomic", b.getBoolAttr(usesAtomic)),
               b.getNamedAttr("uses_stack", b.getBoolAttr(usesStack)),
               b.getNamedAttr("uses_memcpy", b.getBoolAttr(usesMemcpy)),
               b.getNamedAttr("has_key_bounds", b.getBoolAttr(hasKeyBounds))},
@@ -3895,7 +3768,7 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
       lowerer.rowCacheElemTypes.push_back(et);
       lowerer.rowCacheBufs.push_back(
           makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-                 {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(et))),
+                 {b.getNamedAttr("dtype", TypeAttr::get(et)),
                   b.getNamedAttr("count", b.getI64IntegerAttr(rowCacheCap))})
               ->getResult(0));
     }
@@ -3984,8 +3857,7 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
                         : origTy;
       Value z =
           makeOp(b, loc, "scalar_const", {}, {elemTy},
-                 {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(elemTy))),
-                  b.getNamedAttr("literal", b.getStringAttr("0"))})
+                 {b.getNamedAttr("value", b.getZeroAttr(elemTy))})
               ->getResult(0);
       scanCarries[cId] = lowerer.declScalarSlot(elemTy, z);
     });
@@ -4056,61 +3928,23 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
   StringRef walk = walkAttr ? walkAttr.getValue() : "source";
   int64_t domSlot = task.getAttrOfType<IntegerAttr>("domain_arg").getInt();
 
-  SmallVector<std::string> hostSlots, callNames;
-  for (auto [i, type] : llvm::enumerate(fn.getArgumentTypes())) {
-    std::string n = "a" + std::to_string(i);
-    auto view = dyn_cast<MemRefType>(type);
-    if (lowerer.projectedRank && view &&
-        view.getRank() == int64_t(lowerer.projectedRank)) {
-      std::string off = "0";
-      for (unsigned ax = 0; ax + 1 < lowerer.projectedRank; ++ax)
-        off += "+c" + std::to_string(ax) + "*" + n + "s" + std::to_string(ax);
-      callNames.push_back("(char*)" + n + "+(" + off + ")*" +
-                          std::to_string(view.getElementTypeBitWidth() / 8));
-    } else if (memberTasks && view &&
-               (hasSeg ? int64_t(i) == domSlot : view.getRank() == 1)) {
-      callNames.push_back("(char*)" + n + "+start*" + n + "s0*" +
-                          std::to_string(view.getElementTypeBitWidth() / 8));
-    } else if (flatColParallel && view) {
-      callNames.push_back("(char*)" + n + "+cstart*" + n + "s0*" +
-                          std::to_string(view.getElementTypeBitWidth() / 8));
-    } else {
-      callNames.push_back(n);
-    }
-    hostSlots.push_back(std::string(view                         ? "void *"
-                                    : type.isUnsignedInteger(64) ? "uint64_t "
-                                    : type.isInteger(32)         ? "int32_t "
-                                                                 : "float ") +
-                        n);
-    if (!view)
-      continue;
-    if (view.getRank() > 2) {
-      for (int64_t j = 0; j < view.getRank() - 1; ++j) {
-        std::string d = n + "d" + std::to_string(j);
-        hostSlots.push_back("int64_t " + d);
-        callNames.push_back(d);
-      }
-    }
-    for (int64_t j = 0; j < view.getRank(); ++j) {
-      std::string s = n + "s" + std::to_string(j);
-      hostSlots.push_back("int64_t " + s);
-      callNames.push_back(s);
-    }
-  }
-  std::string baseParams = llvm::join(hostSlots, ",");
-  std::string externDecl =
-      "extern void intent_row_interval(" + baseParams +
-      (baseParams.empty() ? "" : ",") + "int64_t,int64_t,int64_t,int64_t" +
-      (hasKeyBounds ? ",int64_t,int64_t" : "") + ");";
-  std::string fullHostParams =
-      baseParams + (baseParams.empty() ? "" : ",") +
-      "int64_t rows,int64_t cols,int64_t grain,int64_t columns,int64_t workers";
-  std::string joinedCallArgs = llvm::join(callNames, ",");
+  auto hostArgTypesAttr = b.getArrayAttr(hostArgTypes);
+  auto emitRowCall = [&](StringRef mode, int64_t elemBytes) {
+    makeOp(b, loc, "c_row_call", {}, {},
+           {b.getNamedAttr("arg_types", hostArgTypesAttr),
+            b.getNamedAttr("mode", b.getStringAttr(mode)),
+            b.getNamedAttr("proj_rank",
+                           b.getI64IntegerAttr(lowerer.projectedRank)),
+            b.getNamedAttr("member_tasks", b.getBoolAttr(memberTasks)),
+            b.getNamedAttr("has_seg", b.getBoolAttr(hasSeg)),
+            b.getNamedAttr("dom_slot", b.getI64IntegerAttr(domSlot)),
+            b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(elemBytes))});
+  };
 
   auto *cHost = makeOp(
       b, loc, "c_row_host_fn", {}, {},
-      {b.getNamedAttr("params", b.getStringAttr(fullHostParams)),
-       b.getNamedAttr("extern_decl", b.getStringAttr(externDecl))},
+      {b.getNamedAttr("arg_types", hostArgTypesAttr),
+       b.getNamedAttr("has_key_bounds", b.getBoolAttr(hasKeyBounds))},
       1);
   makeOp(b, loc, "end");
 
@@ -4124,10 +3958,7 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
     makeOp(b, loc, "end");
     Block &kOmpBb = kOmp->getRegion(0).emplaceBlock();
     b.setInsertionPointToEnd(&kOmpBb);
-    makeOp(b, loc, "c_row_call", {}, {},
-           {b.getNamedAttr("mode", b.getStringAttr("key")),
-            b.getNamedAttr("call_args", b.getStringAttr(joinedCallArgs)),
-            b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(0))});
+    emitRowCall("key", 0);
     makeOp(b, loc, "end");
   } else if (walk == "tile") {
     int64_t tileSz = task.getAttrOfType<IntegerAttr>("cpu.tile").getInt();
@@ -4143,10 +3974,7 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
     makeOp(b, loc, "end");
     Block &tOmpBb = tOmp->getRegion(0).emplaceBlock();
     b.setInsertionPointToEnd(&tOmpBb);
-    makeOp(b, loc, "c_row_call", {}, {},
-           {b.getNamedAttr("mode", b.getStringAttr("tile")),
-            b.getNamedAttr("call_args", b.getStringAttr("")),
-            b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(elemBytes))});
+    emitRowCall("tile", elemBytes);
     makeOp(b, loc, "end");
   } else if (flatColParallel) {
     int64_t colGrain = std::max<int64_t>(256, 16 * fullWidth);
@@ -4156,10 +3984,7 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
     makeOp(b, loc, "end");
     Block &fOmpBb = fOmp->getRegion(0).emplaceBlock();
     b.setInsertionPointToEnd(&fOmpBb);
-    makeOp(b, loc, "c_row_call", {}, {},
-           {b.getNamedAttr("mode", b.getStringAttr("flat_cols")),
-            b.getNamedAttr("call_args", b.getStringAttr(joinedCallArgs)),
-            b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(0))});
+    emitRowCall("flat_cols", 0);
     makeOp(b, loc, "end");
   } else {
     bool singleDisp = task.hasAttr("cpu.single_dispatcher");
@@ -4182,17 +4007,10 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
         makeOp(b, loc, "end");
         Block &wBb = wLoop->getRegion(0).emplaceBlock();
         b.setInsertionPointToEnd(&wBb);
-        makeOp(b, loc, "c_row_call", {}, {},
-               {b.getNamedAttr("mode", b.getStringAttr("projected")),
-                b.getNamedAttr("call_args", b.getStringAttr(joinedCallArgs)),
-                b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(0))});
+        emitRowCall("projected", 0);
         makeOp(b, loc, "end");
       } else {
-        makeOp(b, loc, "c_row_call", {}, {},
-               {b.getNamedAttr("mode", b.getStringAttr(memberTasks ? "members"
-                                                                   : "standard")),
-                b.getNamedAttr("call_args", b.getStringAttr(joinedCallArgs)),
-                b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(0))});
+        emitRowCall(memberTasks ? "members" : "standard", 0);
         makeOp(b, loc, "end");
       }
     };
@@ -4254,7 +4072,7 @@ LogicalResult verifyMojoRow(ModuleOp m, const TargetProfile &p, bool callable) {
   std::set<std::string> emittedResources;
   for (Operation &op : prog.getRegion(0).front()) {
     if (op.getName().getStringRef() == "mojo_row.runtime_source") {
-      auto impl = op.getAttrOfType<StringAttr>("implementation");
+      auto impl = op.getAttrOfType<FlatSymbolRefAttr>("implementation");
       if (!impl || !p.implementations.count(impl.getValue().str()))
         return op.emitError("unknown runtime_source implementation");
       emittedResources.insert(

@@ -23,36 +23,218 @@ std::string mojoScalarType(Type t) {
     return "BFloat16";
   if (t.isF32())
     return "Float32";
+  if (t.isF64())
+    return "Float64";
   if (t.isInteger(1))
     return "Bool";
+  if (t.isInteger(8))
+    return t.isUnsignedInteger() ? "UInt8" : "Int8";
+  if (t.isInteger(16))
+    return t.isUnsignedInteger() ? "UInt16" : "Int16";
+  if (t.isInteger(32))
+    return t.isUnsignedInteger() ? "UInt32" : "Int32";
   if (t.isUnsignedInteger(64))
     return "UInt64";
   if (t.isInteger(64))
     return "Int64";
   return "Int32";
 }
-std::string mojoDTypeName(Type t) {
+
+std::string mojoDTypeBare(Type t) {
   if (auto sh = dyn_cast<ShapedType>(t))
     t = sh.getElementType();
   if (t.isBF16())
-    return "DType.bfloat16";
+    return "bfloat16";
   if (t.isF16())
-    return "DType.float16";
+    return "float16";
+  if (t.isF64())
+    return "float64";
+  if (isa<Float8E4M3FNType>(t))
+    return "float8_e4m3fn";
+  if (isa<Float8E5M2Type>(t))
+    return "float8_e5m2";
   if (t.isInteger(1))
-    return "DType.bool";
-  if (t.isUnsignedInteger(64))
-    return "DType.uint64";
-  if (t.isInteger(64))
-    return "DType.int64";
+    return "bool";
+  if (t.isInteger(8))
+    return t.isUnsignedInteger() ? "uint8" : "int8";
+  if (t.isInteger(16))
+    return t.isUnsignedInteger() ? "uint16" : "int16";
   if (t.isInteger(32))
-    return "DType.int32";
-  return "DType.float32";
+    return t.isUnsignedInteger() ? "uint32" : "int32";
+  if (t.isUnsignedInteger(64))
+    return "uint64";
+  if (t.isInteger(64) || t.isIndex())
+    return "int64";
+  return "float32";
+}
+
+std::string mojoDTypeName(Type t) { return "DType." + mojoDTypeBare(t); }
+
+std::string mojoTypeSpec(Type t) {
+  if (auto sh = dyn_cast<ShapedType>(t))
+    return "SIMD[" + mojoDTypeName(sh.getElementType()) + "," +
+           std::to_string(sh.getNumElements()) + "]";
+  return mojoScalarType(t);
+}
+
+std::string cHostScalarType(Type t) {
+  if (t.isF32())
+    return "float";
+  if (t.isF64())
+    return "double";
+  if (t.isBF16() || t.isF16() || t.isUnsignedInteger(16))
+    return "uint16_t";
+  if (t.isInteger(16))
+    return "int16_t";
+  if (t.isUnsignedInteger(8))
+    return "uint8_t";
+  if (t.isInteger(8))
+    return "int8_t";
+  if (t.isUnsignedInteger(32))
+    return "uint32_t";
+  if (t.isInteger(1) || t.isInteger(32))
+    return "int32_t";
+  if (t.isUnsignedInteger(64))
+    return "uint64_t";
+  return "int64_t";
+}
+
+std::string formatMojoScalarLiteral(Type t, Attribute rawAttr) {
+  if (auto fAttr = dyn_cast<FloatAttr>(rawAttr)) {
+    auto apf = fAttr.getValue();
+    if (apf.isInfinity()) {
+      std::string expr = apf.isNegative()
+                             ? "bitcast[DType.float32](UInt32(0xff800000))"
+                             : "bitcast[DType.float32](UInt32(0x7f800000))";
+      return t.isF32() ? expr : (mojoScalarType(t) + "(" + expr + ")");
+    }
+    if (apf.isNaN()) {
+      std::string expr = "bitcast[DType.float32](UInt32(0x7fc00000))";
+      return t.isF32() ? expr : (mojoScalarType(t) + "(" + expr + ")");
+    }
+    llvm::SmallString<32> num;
+    apf.toString(num);
+    return "Scalar[" + mojoDTypeName(t) + "](" + num.str().str() + ")";
+  }
+  auto iAttr = cast<IntegerAttr>(rawAttr);
+  if (t.isInteger(1))
+    return iAttr.getInt() ? "True" : "False";
+  if (t.isUnsignedInteger(64))
+    return "Scalar[DType.uint64](" + std::to_string(iAttr.getUInt()) + ")";
+  return "Scalar[" + mojoDTypeName(t) + "](" + std::to_string(iAttr.getInt()) +
+         ")";
+}
+
+std::string buildMatrixHostParamsFromTypes(ArrayAttr argTypes) {
+  SmallVector<std::string> params;
+  for (size_t i = 0; i < argTypes.size(); ++i) {
+    std::string a = "a" + std::to_string(i);
+    Type type = cast<TypeAttr>(argTypes[i]).getValue();
+    if (!isa<MemRefType>(type)) {
+      std::string ctype = type.isF32()         ? "float "
+                          : type.isInteger(64) ? "int64_t "
+                                               : "int32_t ";
+      params.push_back(ctype + a);
+      continue;
+    }
+    int rank = cast<MemRefType>(type).getRank();
+    params.push_back("void *" + a);
+    if (rank > 2)
+      for (int j = 0; j < rank - 1; ++j)
+        params.push_back("int64_t " + a + "d" + std::to_string(j));
+    for (int j = 0; j < rank; ++j)
+      params.push_back("int64_t " + a + "s" + std::to_string(j));
+  }
+  if (!params.empty())
+    return llvm::join(params, ",") +
+           ",int64_t rows,int64_t columns,int64_t grain,int64_t panel,int64_t workers";
+  return "int64_t rows,int64_t columns,int64_t grain,int64_t panel,int64_t workers";
+}
+
+std::string buildRowBaseParamsFromTypes(ArrayAttr argTypes) {
+  SmallVector<std::string> hostSlots;
+  for (size_t i = 0; i < argTypes.size(); ++i) {
+    std::string n = "a" + std::to_string(i);
+    Type type = cast<TypeAttr>(argTypes[i]).getValue();
+    auto view = dyn_cast<MemRefType>(type);
+    hostSlots.push_back(std::string(view                         ? "void *"
+                                    : type.isUnsignedInteger(64) ? "uint64_t "
+                                    : type.isInteger(32)         ? "int32_t "
+                                                                 : "float ") +
+                        n);
+    if (!view)
+      continue;
+    if (view.getRank() > 2)
+      for (int64_t j = 0; j < view.getRank() - 1; ++j)
+        hostSlots.push_back("int64_t " + n + "d" + std::to_string(j));
+    for (int64_t j = 0; j < view.getRank(); ++j)
+      hostSlots.push_back("int64_t " + n + "s" + std::to_string(j));
+  }
+  return llvm::join(hostSlots, ",");
 }
 } // namespace
 
 TerminalPrinter mojoMatrixPrinter() {
   TerminalPrinter p;
+  p.forbidCodeStringAttrs = true;
   auto &rules = p.operations;
+
+  const std::initializer_list<StringRef> denormalModes = {
+      "ieee", "preserve-sign", "positive-zero"};
+  p.allowEnumStringAttr("mojo_row.matrix_program", "denormal-fp-math",
+                        denormalModes);
+  for (StringRef arithOp :
+       {"arith.addf", "arith.subf", "arith.mulf", "arith.divf", "arith.negf",
+        "arith.maximumf", "arith.minimumf", "arith.maxnumf", "arith.minnumf",
+        "arith.extf", "arith.truncf", "math.fma", "math.exp", "math.exp2",
+        "math.log", "math.sqrt", "math.rsqrt", "mojo_row.exp_u10"})
+    p.allowEnumStringAttr(arithOp, "denormal-fp-math", denormalModes);
+
+  p.allowEnumStringAttr("mojo_row.vnni_dot4", "rhs_packing",
+                        {"signed-dot4-panels"});
+  p.allowEnumStringAttr("mojo_row.stack_alloc", "role",
+                        {"score_cache", "score_window", "window_addrs"});
+  p.allowEnumStringAttr("mojo_row.simd_cmpi", "pred",
+                        {"eq", "ne", "lt", "le", "gt", "ge"});
+  p.allowEnumStringAttr("mojo_row.pack_apply", "kind",
+                        {"id", "exp", "exp2", "cast"});
+
+  const std::initializer_list<StringRef> atomicKinds = {
+      "load", "store", "add", "sub", "exchange", "min",
+      "max",  "and",   "or",  "xor", "compare_exchange"};
+  const std::initializer_list<StringRef> atomicOrderings = {
+      "relaxed", "release", "acquire", "acq_rel", "seq_cst"};
+  p.allowEnumStringAttr("mojo_row.scalar_atomic", "kind", atomicKinds);
+  p.allowEnumStringAttr("mojo_row.scalar_atomic", "ordering", atomicOrderings);
+  p.allowEnumStringAttr("mojo_row.c_host_fn", "atomic_kinds", atomicKinds);
+  p.allowEnumStringAttr("mojo_row.c_host_fn", "atomic_orderings",
+                        atomicOrderings);
+
+  const std::initializer_list<StringRef> ompSchedules = {"static", "dynamic"};
+  p.allowEnumStringAttr("mojo_row.c_row_omp_parallel", "schedule",
+                        ompSchedules);
+  p.allowEnumStringAttr("mojo_row.host_omp_for", "schedule", ompSchedules);
+  p.allowEnumStringAttr("mojo_row.c_row_call", "mode",
+                        {"key", "tile", "projected", "members", "flat_cols",
+                         "standard"});
+
+  p.allowEnumStringAttr("mojo_row.host_fn", "quant_formats", {"mxfp4"});
+  p.allowEnumStringAttr("mojo_row.host_alloc", "placement",
+                        {"heap", "stack", "tls"});
+  p.allowEnumStringAttr(
+      "mojo_row.host_span_op", "op",
+      {"memcpy", "zero", "widen_bf16", "widen_f16", "widen_transpose_bf16",
+       "widen_transpose_f16", "pack_transpose_u16", "decode_quant_block_lhs",
+       "decode_quant_block_rhs"});
+  p.allowEnumStringAttr("mojo_row.host_span_op", "format", {"mxfp4"});
+  p.allowEnumStringAttr(
+      "mojo_row.host_elem_op", "op",
+      {"expand_bf", "expand_f16", "assign", "memcpy", "decode_mx8",
+       "dot4_quad"});
+  p.allowEnumStringAttr("mojo_row.host_brgemm_lookup", "plan_kind",
+                        {"main", "kc0", "kc1"});
+  p.allowEnumStringAttr("mojo_row.host_brgemm_ctx_switch", "plan_kind",
+                        {"main", "kc_step"});
 
   auto enterLocal =
       [&](StringRef name,
@@ -72,9 +254,47 @@ TerminalPrinter mojoMatrixPrinter() {
   rules["func.return"] = PrintRule::format("");
   rules["mojo_row.end"] = PrintRule::format("");
 
-  rules["arith.select"] = PrintRule::format("var $r0 = ($1 if $0 else $2)");
-  rules["arith.minsi"] = PrintRule::format("var $r0 = min($0, $1)");
-  rules["arith.maxsi"] = PrintRule::format("var $r0 = ($0 if $0 > $1 else $1)");
+  enterLocal("arith.select",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               if (c.file == "entry.c") {
+                 c.line("const " + cHostScalarType(view.resultType(0)) + " " +
+                        view.result(0).str() + " = (" + view.operand(0).str() +
+                        " ? " + view.operand(1).str() + " : " +
+                        view.operand(2).str() + ");");
+               } else {
+                 c.line("var " + view.result(0).str() + " = (" +
+                        view.operand(1).str() + " if " + view.operand(0).str() +
+                        " else " + view.operand(2).str() + ")");
+               }
+               return llvm::Error::success();
+             });
+  enterLocal("arith.minsi",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               if (c.file == "entry.c")
+                 c.line("const int64_t " + view.result(0).str() + " = (" +
+                        view.operand(0).str() + " < " + view.operand(1).str() +
+                        " ? " + view.operand(0).str() + " : " +
+                        view.operand(1).str() + ");");
+               else
+                 c.line("var " + view.result(0).str() + " = min(" +
+                        view.operand(0).str() + ", " + view.operand(1).str() +
+                        ")");
+               return llvm::Error::success();
+             });
+  enterLocal("arith.maxsi",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               if (c.file == "entry.c")
+                 c.line("const int64_t " + view.result(0).str() + " = (" +
+                        view.operand(0).str() + " > " + view.operand(1).str() +
+                        " ? " + view.operand(0).str() + " : " +
+                        view.operand(1).str() + ");");
+               else
+                 c.line("var " + view.result(0).str() + " = (" +
+                        view.operand(0).str() + " if " + view.operand(0).str() +
+                        " > " + view.operand(1).str() + " else " +
+                        view.operand(1).str() + ")");
+               return llvm::Error::success();
+             });
   rules["arith.minimumf"] =
       PrintRule::format("const float $r0 = min_ieee($0, $1);");
   rules["math.log"] = PrintRule::format("var $r0 = log($0)");
@@ -84,16 +304,40 @@ TerminalPrinter mojoMatrixPrinter() {
   rules["math.rsqrt"] = PrintRule::format("var $r0 = rsqrt($0)");
 
   rules["mojo_row.as_int"] = PrintRule::format("var $r0 = Int($0)");
-  rules["mojo_row.stack_alloc"] = PrintRule::format(
-      "var $r0 = unsafe_stack_allocation[{count}, Scalar[DType.{dtype}], alignment=64]()");
+  enterLocal("mojo_row.stack_alloc",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               int64_t cnt = view.attrOfType<IntegerAttr>("count").getInt();
+               Type dt = view.attrOfType<TypeAttr>("dtype").getValue();
+               c.line("var " + view.result(0).str() +
+                      " = unsafe_stack_allocation[" + std::to_string(cnt) +
+                      ", Scalar[" + mojoDTypeName(dt) + "], alignment=64]()");
+               return llvm::Error::success();
+             });
   rules["mojo_row.acc_read"] = PrintRule::format("var $r0 = $0");
   rules["mojo_row.acc_write"] = PrintRule::format("$0 = $1");
   rules["mojo_row.load_i32_xor"] = PrintRule::format(
       "var $r0 = bitcast[DType.uint8,64](SIMD[DType.int32,16]($0.unsafe_offset($1).bitcast[Int32]().unsafe_load() ^ Int32(-2139062144)))");
-  rules["mojo_row.load_bitcast_vec"] = PrintRule::format(
-      "var $r0 = $0.unsafe_offset($1).bitcast[{scalar_type}]().unsafe_load[width={width}]()");
-  rules["mojo_row.splat_lane"] =
-      PrintRule::format("var $r0 = SIMD[DType.{dtype},{width}]($0[{lane}])");
+  enterLocal("mojo_row.load_bitcast_vec",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               Type st = view.attrOfType<TypeAttr>("scalar_type").getValue();
+               int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
+               c.line("var " + view.result(0).str() + " = " +
+                      view.operand(0).str() + ".unsafe_offset(" +
+                      view.operand(1).str() + ").bitcast[" +
+                      mojoScalarType(st) + "]().unsafe_load[width=" +
+                      std::to_string(w) + "]()");
+               return llvm::Error::success();
+             });
+  enterLocal("mojo_row.splat_lane",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
+               int64_t ln = view.attrOfType<IntegerAttr>("lane").getInt();
+               c.line("var " + view.result(0).str() + " = SIMD[" +
+                      mojoDTypeName(view.resultType(0)) + "," +
+                      std::to_string(w) + "](" + view.operand(0).str() + "[" +
+                      std::to_string(ln) + "])");
+               return llvm::Error::success();
+             });
   rules["mojo_row.vnni_dot4"] = PrintRule::format(
       "var $r0 = llvm_intrinsic[\"llvm.x86.avx512.vpdpbusd.512\",SIMD[DType.int32,16]]($0, $1, $2)");
   rules["mojo_row.ptr_offset"] =
@@ -104,29 +348,13 @@ TerminalPrinter mojoMatrixPrinter() {
   rules["mojo_row.epilogue_add"] = PrintRule::format("var $r0 = $0 + $1");
   rules["mojo_row.epilogue_round_bf16"] =
       PrintRule::format("var $r0 = round_bf16[{width}]($0)");
-  rules["mojo_row.epilogue_cast"] =
-      PrintRule::format("var $r0 = $0.cast[DType.{dtype}]()");
-
-  rules["mojo_row.host_if"] =
-      PrintRule::regionFormat("if ({cond}) {{", "", "}}", "");
-  rules["mojo_row.host_for"] = PrintRule::regionFormat(
-      "for (int64_t {iv}={lb}; {iv}<{ub}; {iv}+={step}) {{", "", "}}", "");
-  rules["mojo_row.host_guard_continue"] =
-      PrintRule::format("if ({cond}) continue;");
-  rules["mojo_row.host_let_i64"] =
-      PrintRule::format("const int64_t {name} = {expr};");
-  rules["mojo_row.host_ptr_offset"] = PrintRule::format(
-      "{c_type} *{name} = ({c_type}*)({base_expr}) + ({offset_expr});");
-  rules["mojo_row.host_thread_scratch_free"] = PrintRule::format(
-      "if (brg_scratch != (void*)brg_scratch_stk) free(brg_scratch);");
-  rules["mojo_row.host_brgemm_ctx_decl"] =
-      PrintRule::format("const void *brg_active = NULL;");
-  rules["mojo_row.host_brgemm_acc_call"] = PrintRule::format(
-      "if (intent_brgemm_tile(bh, {a_expr}, {b_expr}, {c_expr}, brg_scratch) != 0) {{ rc |= 4; thr_ok = 0; continue; }}");
-  rules["mojo_row.host_brgemm_ctx_release"] =
-      PrintRule::format("if (brg_active) intent_brgemm_thread_leave();");
-  rules["mojo_row.host_brgemm_mark_rows"] = PrintRule::format(
-      "{{ const int64_t _len = {len_expr}; if (_len >= mr) r_seen[mr] = 1; if (_len > 0 && _len % mr) r_seen[_len % mr] = 1; }}");
+  enterLocal("mojo_row.epilogue_cast",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line("var " + view.result(0).str() + " = " +
+                      view.operand(0).str() + ".cast[" +
+                      mojoDTypeName(view.resultType(0)) + "]()" );
+               return llvm::Error::success();
+             });
 
   rules["mojo_row.load_scalar"] =
       PrintRule::format("var $r0 = $0[unsafe_offset=$1]");
@@ -134,11 +362,21 @@ TerminalPrinter mojoMatrixPrinter() {
       PrintRule::format("$0[unsafe_offset=$1] = $2");
   rules["mojo_row.load_slice"] = PrintRule::format(
       "var $r0 = $0.unsafe_offset($1).unsafe_load[width={width}]()");
-  rules["mojo_row.masked_slice"] =
-      PrintRule::format("var $r0 = "
-                        "$2.select(masked_load[{width}](Pointer[Scalar[DType.{"
-                        "dtype}],MutUntrackedOrigin](unsafe_from_address=Int($"
-                        "0)+$1*{bytes}), $2, Scalar[DType.{dtype}](0)), $3)");
+  enterLocal("mojo_row.masked_slice",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
+               int64_t bytes = view.attrOfType<IntegerAttr>("bytes").getInt();
+               std::string dt = mojoDTypeName(view.resultType(0));
+               c.line("var " + view.result(0).str() + " = " +
+                      view.operand(2).str() + ".select(masked_load[" +
+                      std::to_string(w) + "](Pointer[Scalar[" + dt +
+                      "],MutUntrackedOrigin](unsafe_from_address=Int(" +
+                      view.operand(0).str() + ")+" + view.operand(1).str() +
+                      "*" + std::to_string(bytes) + "), " +
+                      view.operand(2).str() + ", Scalar[" + dt + "](0)), " +
+                      view.operand(3).str() + ")");
+               return llvm::Error::success();
+             });
   rules["mojo_row.gather_slice"] =
       PrintRule::format("var $r0 = $0.unsafe_gather($1)");
   rules["mojo_row.store_slice"] =
@@ -147,12 +385,11 @@ TerminalPrinter mojoMatrixPrinter() {
   rules["mojo_row.extract_lane_dyn"] = PrintRule::format("var $r0 = $0[$1]");
   enterLocal("mojo_row.splat_scalar",
              [](const LocalOpView &v, PrintContext &c) -> llvm::Error {
-               auto dtype = v.attrOfType<StringAttr>("dtype").getValue();
+               Type elem = getElementTypeOrSelf(v.resultType(0));
                auto width = v.attrOfType<IntegerAttr>("width").getInt();
-               // Mojo's scalar Bool uses the explicit broadcast constructor.
-               c.line("var " + v.result(0).str() + " = SIMD[DType." +
-                      dtype.str() + "," + std::to_string(width) + "](" +
-                      (dtype == "bool" ? "fill=" : "") + v.operand(0).str() +
+               c.line("var " + v.result(0).str() + " = SIMD[" +
+                      mojoDTypeName(elem) + "," + std::to_string(width) + "](" +
+                      (elem.isInteger(1) ? "fill=" : "") + v.operand(0).str() +
                       ")");
                return llvm::Error::success();
              });
@@ -163,17 +400,31 @@ TerminalPrinter mojoMatrixPrinter() {
   rules["mojo_row.lane_any"] = PrintRule::format("var $r0 = $0.reduce_or()");
   rules["mojo_row.reduce_sum_16x16"] =
       PrintRule::format("var $r0 = reduce_sum_16x16($operands)");
-  rules["mojo_row.simd_bitcast"] = PrintRule::format("var $r0 = bitcast[DType.{dtype}]($0)");
+  enterLocal("mojo_row.simd_bitcast",
+             [](const LocalOpView &v, PrintContext &c) -> llvm::Error {
+               c.line("var " + v.result(0).str() + " = bitcast[" +
+                      mojoDTypeName(v.resultType(0)) + "](" +
+                      v.operand(0).str() + ")");
+               return llvm::Error::success();
+             });
   rules["mojo_row.simd_cmpi"] = PrintRule::format("var $r0 = $0.{pred}($1)");
   rules["mojo_row.extract_lane"] = PrintRule::format("var $r0 = $0[{lane}]");
-  rules["mojo_row.scalar_atomic"] = PrintRule::local([](const LocalOpView &v,PrintPoint point,PrintContext &c)->llvm::Error{
-    if(point!=PrintPoint::Enter)return llvm::Error::success();
-    auto kind=v.attrOfType<StringAttr>("kind").getValue(),ord=v.attrOfType<StringAttr>("ordering").getValue();
-    std::string args=(v.operand(0)+".unsafe_offset("+v.operand(1)+")").str();
-    for(unsigned i=2;i<v.numOperands();++i)args+=","+v.operand(i).str();
-    c.line("var "+v.result(0).str()+" = external_call[\"intent_atomic_"+kind.str()+"_"+ord.str()+"\", Int32]("+args+")");
-    return llvm::Error::success();
-  });
+  rules["mojo_row.scalar_atomic"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint point,
+         PrintContext &c) -> llvm::Error {
+        if (point != PrintPoint::Enter)
+          return llvm::Error::success();
+        auto kind = v.attrOfType<StringAttr>("kind").getValue(),
+             ord = v.attrOfType<StringAttr>("ordering").getValue();
+        std::string args =
+            (v.operand(0) + ".unsafe_offset(" + v.operand(1) + ")").str();
+        for (unsigned i = 2; i < v.numOperands(); ++i)
+          args += "," + v.operand(i).str();
+        c.line("var " + v.result(0).str() +
+               " = external_call[\"intent_atomic_" + kind.str() + "_" +
+               ord.str() + "\", Int32](" + args + ")");
+        return llvm::Error::success();
+      });
   rules["mojo_row.atomic_fetch_add_i32"] = PrintRule::format(
       "var $r0 = Atomic[Scalar[DType.int32]].fetch_add($0.unsafe_offset($1), $2)");
   rules["mojo_row.memcpy_elems"] = PrintRule::format(
@@ -181,8 +432,13 @@ TerminalPrinter mojoMatrixPrinter() {
   rules["mojo_row.simd_select"] =
       PrintRule::format("var $r0 = $0.select($1, $2)");
   rules["mojo_row.simd_cmp_gt"] = PrintRule::format("var $r0 = $0.gt($1)");
-  rules["mojo_row.scalar_const"] =
-      PrintRule::format("var $r0 = Scalar[DType.{dtype}]({literal})");
+  enterLocal("mojo_row.scalar_const",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line("var " + view.result(0).str() + " = " +
+                      formatMojoScalarLiteral(view.resultType(0),
+                                              view.attr("value")));
+               return llvm::Error::success();
+             });
   rules["mojo_row.tuple_read"] = PrintRule::format("var $r0 = $0");
   rules["mojo_row.tuple_write"] = PrintRule::format("$0 = $1");
   rules["mojo_row.tuple_field"] = PrintRule::format("var $r0 = $0[{position}]");
@@ -190,8 +446,16 @@ TerminalPrinter mojoMatrixPrinter() {
       "var $r0 = welford_vec_reduce[{width}]($0, $1, $2)");
   rules["mojo_row.welford_scalar_step"] = PrintRule::format(
       "var $r0 = welford_scalar_step($0[0], $0[1], $0[2], $1)");
-  rules["mojo_row.transpose_8x8"] = PrintRule::format(
-      "transpose_tile_8x8[DType.{dtype}]($0, $1, $2, $3, $4, $5)");
+  enterLocal("mojo_row.transpose_8x8",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               Type dt = view.attrOfType<TypeAttr>("dtype").getValue();
+               c.line("transpose_tile_8x8[" + mojoDTypeName(dt) + "](" +
+                      view.operand(0).str() + ", " + view.operand(1).str() +
+                      ", " + view.operand(2).str() + ", " +
+                      view.operand(3).str() + ", " + view.operand(4).str() +
+                      ", " + view.operand(5).str() + ")");
+               return llvm::Error::success();
+             });
 
   // ---------------- Strictly Local Rules (LocalOpView) ----------------
   auto twoFileProgram = PrintRule::local(
@@ -209,7 +473,7 @@ TerminalPrinter mojoMatrixPrinter() {
   enterLocal("mojo_row.runtime_source",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto key =
-                   view.attrOfType<StringAttr>("implementation").getValue();
+                   view.attrOfType<FlatSymbolRefAttr>("implementation").getValue();
                auto src = c.source(key);
                if (!src)
                  return src.takeError();
@@ -220,16 +484,27 @@ TerminalPrinter mojoMatrixPrinter() {
   enterLocal("arith.constant",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                std::string res = view.result(0).str();
+               Type t = view.resultType(0);
                if (c.file == "entry.c") {
-                 llvm::SmallString<24> num;
-                 view.attrOfType<FloatAttr>("value").getValue().toString(num);
-                 std::string s = num.str().str();
-                 if (s.find_first_of(".Ee") == std::string::npos)
-                   s += ".0";
-                 c.line("const float " + res + " = " + s + "f;");
+                 if (auto fAttr = view.attrOfType<FloatAttr>("value")) {
+                   llvm::SmallString<24> num;
+                   fAttr.getValue().toString(num);
+                   std::string s = num.str().str();
+                   if (s.find_first_of(".Ee") == std::string::npos)
+                     s += ".0";
+                   c.line("const float " + res + " = " + s + "f;");
+                   return llvm::Error::success();
+                 }
+                 auto iAttr = view.attrOfType<IntegerAttr>("value");
+                 if (t.isInteger(1)) {
+                   c.line("const int " + res + " = " +
+                          (iAttr.getInt() ? "1;" : "0;"));
+                   return llvm::Error::success();
+                 }
+                 c.line("const " + cHostScalarType(t) + " " + res + " = " +
+                        std::to_string(iAttr.getInt()) + "LL;");
                  return llvm::Error::success();
                }
-               Type t = view.resultType(0);
                if (auto fAttr = view.attrOfType<FloatAttr>("value")) {
                  auto apf = fAttr.getValue();
                  std::string expr;
@@ -274,9 +549,18 @@ TerminalPrinter mojoMatrixPrinter() {
                  auto lhs = view.operand(0).str(), rhs = view.operand(1).str();
                  auto res = view.result(0).str();
                  if (c.file == "entry.c")
-                   c.line((getElementTypeOrSelf(view.resultType(0)).isIntOrIndex() ?
-                           "const int"+std::to_string(view.resultType(0).isIndex()?64:getElementTypeOrSelf(view.resultType(0)).getIntOrFloatBitWidth())+"_t " : "const float ") + res + " = " + lhs + " " +
-                          cSym.str() + " " + rhs + ";");
+                   c.line((getElementTypeOrSelf(view.resultType(0)).isIntOrIndex()
+                               ? "const int" +
+                                     std::to_string(
+                                         view.resultType(0).isIndex()
+                                             ? 64
+                                             : getElementTypeOrSelf(
+                                                   view.resultType(0))
+                                                   .getIntOrFloatBitWidth()) +
+                                     "_t "
+                               : "const float ") +
+                          res + " = (" + lhs + " " + cSym.str() + " " + rhs +
+                          ");");
                  else
                    c.line("var " + res + " = (" + lhs + " " + mojoSym.str() +
                           " " + rhs + ")");
@@ -295,61 +579,183 @@ TerminalPrinter mojoMatrixPrinter() {
   binIdx("arith.subf", "-", "-");
   binIdx("arith.mulf", "*", "*");
   binIdx("arith.divf", "/", "/");
-  binIdx("arith.xori", "^", "^");
-  binIdx("arith.ori", "|", "|");
   binIdx("arith.shli", "<<", "<<");
   binIdx("arith.shrsi", ">>", ">>");
+  enterLocal("arith.xori",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               if (c.file == "entry.c") {
+                 std::string cTy =
+                     view.resultType(0).isInteger(1)
+                         ? "int"
+                         : cHostScalarType(view.resultType(0));
+                 c.line("const " + cTy + " " + view.result(0).str() + " = (" +
+                        view.operand(0).str() + " ^ " + view.operand(1).str() +
+                        ");");
+               } else {
+                 c.line("var " + view.result(0).str() + " = (" +
+                        view.operand(0).str() + " ^ " + view.operand(1).str() +
+                        ")");
+               }
+               return llvm::Error::success();
+             });
+  enterLocal("arith.ori",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               if (c.file == "entry.c") {
+                 bool i1 = view.resultType(0).isInteger(1);
+                 c.line("const " +
+                        (i1 ? std::string("int")
+                            : cHostScalarType(view.resultType(0))) +
+                        " " + view.result(0).str() + " = (" +
+                        view.operand(0).str() + (i1 ? " || " : " | ") +
+                        view.operand(1).str() + ");");
+               } else {
+                 std::string opSym =
+                     view.resultType(0).isInteger(1) ? "or" : "|";
+                 c.line("var " + view.result(0).str() + " = (" +
+                        view.operand(0).str() + " " + opSym + " " +
+                        view.operand(1).str() + ")");
+               }
+               return llvm::Error::success();
+             });
   enterLocal("arith.bitcast", [](const LocalOpView &v, PrintContext &c) {
-    c.line("var " + v.result(0) + " = bitcast[" + mojoDTypeName(v.resultType(0)) + "](" + v.operand(0) + ")");
+    c.line("var " + v.result(0) + " = bitcast[" +
+           mojoDTypeName(v.resultType(0)) + "](" + v.operand(0) + ")");
     return llvm::Error::success();
   });
   auto signedCast = [](StringRef val, Type t, bool uns) -> std::string {
-    auto e=getElementTypeOrSelf(t);
-    auto bits=e.isIndex()?64:e.getIntOrFloatBitWidth();
-    if(isa<ShapedType>(t)) {
-      auto dtype=(uns?"uint":"int")+std::to_string(bits);
-      return val.str()+".cast[DType."+dtype+"]()";
+    auto e = getElementTypeOrSelf(t);
+    auto bits = e.isIndex() ? 64 : e.getIntOrFloatBitWidth();
+    if (isa<ShapedType>(t)) {
+      auto dtype = (uns ? "uint" : "int") + std::to_string(bits);
+      return val.str() + ".cast[DType." + dtype + "]()";
     }
-    auto ty=(!uns && e.isIndex()) ? "Int" :
-            (uns?"UInt":"Int")+std::to_string(bits);
-    return ty+"("+val.str()+")";
+    auto ty = (!uns && e.isIndex()) ? "Int"
+                                    : (uns ? "UInt" : "Int") + std::to_string(bits);
+    return ty + "(" + val.str() + ")";
   };
-  for(auto [n,tok]:{std::pair{"arith.divui","//"},{"arith.remui","%"},{"arith.shrui",">>"}}) {
-    enterLocal(n,[signedCast,tok](const LocalOpView &v,PrintContext &c){
-      auto t=v.resultType(0);
-      auto a=v.operand(0).str(), d=v.operand(1).str();
-      if(c.file=="entry.c"){
-        int w=t.isIndex()?64:t.getIntOrFloatBitWidth();
-        std::string ty="uint"+std::to_string(w)+"_t";
-        c.line("const int"+std::to_string(w)+"_t "+v.result(0).str()+" = ("+ty+")"+a+
-               (StringRef(tok)=="//"?"/":tok)+"("+ty+")"+d+";");
+  for (auto [n, tok] :
+       {std::pair{"arith.divui", "//"}, {"arith.remui", "%"}, {"arith.shrui", ">>"}}) {
+    enterLocal(n, [signedCast, tok](const LocalOpView &v, PrintContext &c) {
+      auto t = v.resultType(0);
+      auto a = v.operand(0).str(), d = v.operand(1).str();
+      if (c.file == "entry.c") {
+        int w = t.isIndex() ? 64 : t.getIntOrFloatBitWidth();
+        std::string ty = "uint" + std::to_string(w) + "_t";
+        c.line("const int" + std::to_string(w) + "_t " + v.result(0).str() +
+               " = (" + ty + ")" + a + (StringRef(tok) == "//" ? "/" : tok) +
+               "(" + ty + ")" + d + ";");
       } else
-        c.line("var "+v.result(0)+" = "+signedCast("("+signedCast(a,t,true)+tok+signedCast(d,t,true)+")",t,false));
+        c.line("var " + v.result(0) + " = " +
+               signedCast("(" + signedCast(a, t, true) + tok +
+                              signedCast(d, t, true) + ")",
+                          t, false));
       return llvm::Error::success();
     });
   }
-  for(auto n:{"arith.extui","arith.extsi","arith.trunci"})
-    enterLocal(n,[signedCast,n](const LocalOpView &v,PrintContext &c){
-      bool uns=StringRef(n)=="arith.extui";
-      auto x=v.operand(0).str();
-      if(c.file=="entry.c"){
-        int w=getElementTypeOrSelf(v.operandType(0)).getIntOrFloatBitWidth();
-        int d=getElementTypeOrSelf(v.resultType(0)).getIntOrFloatBitWidth();
-        if(w==1) x="("+x+" & 1)";
-        else x="("+std::string(uns?"uint":"int")+std::to_string(w)+"_t)"+x;
-        c.line("const int"+std::to_string(d)+"_t "+v.result(0).str()+" = "+(w==1 && !uns?"-":"")+x+";");
+  for (auto n : {"arith.extui", "arith.extsi", "arith.trunci"})
+    enterLocal(n, [signedCast, n](const LocalOpView &v, PrintContext &c) {
+      bool uns = StringRef(n) == "arith.extui";
+      auto x = v.operand(0).str();
+      if (c.file == "entry.c") {
+        int w = getElementTypeOrSelf(v.operandType(0)).getIntOrFloatBitWidth();
+        int d = getElementTypeOrSelf(v.resultType(0)).getIntOrFloatBitWidth();
+        if (w == 1)
+          x = "(" + x + " & 1)";
+        else
+          x = "(" + std::string(uns ? "uint" : "int") + std::to_string(w) +
+              "_t)" + x;
+        c.line("const int" + std::to_string(d) + "_t " + v.result(0).str() +
+               " = " + (w == 1 && !uns ? "-" : "") + x + ";");
       } else {
-        auto s=v.operandType(0), t=v.resultType(0);
-        if(!getElementTypeOrSelf(s).isInteger(1)) x=signedCast(x,s,uns);
-        x=signedCast(x,t,false);
-        if(!uns && getElementTypeOrSelf(s).isInteger(1)) x="-"+x;
-        c.line("var "+v.result(0)+" = "+x);
+        auto s = v.operandType(0), t = v.resultType(0);
+        if (!getElementTypeOrSelf(s).isInteger(1))
+          x = signedCast(x, s, uns);
+        x = signedCast(x, t, false);
+        if (!uns && getElementTypeOrSelf(s).isInteger(1))
+          x = "-" + x;
+        c.line("var " + v.result(0) + " = " + x);
       }
       return llvm::Error::success();
     });
 
+  for (auto [n, uns] : {std::pair{"arith.uitofp", true}, {"arith.sitofp", false}}) {
+    enterLocal(n, [signedCast, uns](const LocalOpView &v, PrintContext &c) {
+      auto in = v.operand(0).str(), res = v.result(0).str();
+      Type inTy = v.operandType(0), outTy = v.resultType(0);
+      Type inElem = getElementTypeOrSelf(inTy);
+      if (c.file == "entry.c") {
+        int w = inElem.isIndex() ? 64 : inElem.getIntOrFloatBitWidth();
+        std::string cOut = cHostScalarType(getElementTypeOrSelf(outTy));
+        std::string castIn =
+            w == 1
+                ? (uns ? "(" + in + " & 1)" : "-(" + in + " & 1)")
+                : ("(" + std::string(uns ? "uint" : "int") + std::to_string(w) +
+                   "_t)" + in);
+        c.line("const " + cOut + " " + res + " = (" + cOut + ")" + castIn +
+               ";");
+        return llvm::Error::success();
+      }
+      if (auto sh = dyn_cast<ShapedType>(outTy)) {
+        std::string dt = mojoDTypeName(sh.getElementType());
+        std::string wStr = std::to_string(sh.getNumElements());
+        if (inElem.isInteger(1)) {
+          std::string oneVal = uns ? "1" : "-1";
+          c.line("var " + res + " = " + in + ".select(SIMD[" + dt + "," +
+                 wStr + "](" + oneVal + "), SIMD[" + dt + "," + wStr +
+                 "](0))");
+        } else {
+          std::string uVal = signedCast(in, inTy, uns);
+          c.line("var " + res + " = " + uVal + ".cast[" + dt + "]()");
+        }
+        return llvm::Error::success();
+      }
+      if (inElem.isInteger(1)) {
+        std::string sTy = mojoScalarType(outTy);
+        c.line("var " + res + " = " + sTy + (uns ? "(1)" : "(-1)") + " if " +
+               in + " else " + sTy + "(0)");
+      } else {
+        std::string uVal = signedCast(in, inTy, uns);
+        c.line("var " + res + " = " + uVal + ".cast[" + mojoDTypeName(outTy) +
+               "]()");
+      }
+      return llvm::Error::success();
+    });
+  }
+
+  for (auto [n, uns] : {std::pair{"arith.fptoui", true}, {"arith.fptosi", false}}) {
+    enterLocal(n, [signedCast, uns](const LocalOpView &v, PrintContext &c) {
+      auto in = v.operand(0).str(), res = v.result(0).str();
+      Type outTy = v.resultType(0);
+      Type outElem = getElementTypeOrSelf(outTy);
+      if (c.file == "entry.c") {
+        int w = outElem.isIndex() ? 64 : outElem.getIntOrFloatBitWidth();
+        std::string uTy =
+            std::string(uns ? "uint" : "int") + std::to_string(w) + "_t";
+        c.line("const int" + std::to_string(w) + "_t " + res + " = (int" +
+               std::to_string(w) + "_t)(" + uTy + ")" + in + ";");
+        return llvm::Error::success();
+      }
+      int bits = outElem.isIndex() ? 64 : outElem.getIntOrFloatBitWidth();
+      std::string targetDt =
+          "DType." + std::string(uns ? "uint" : "int") + std::to_string(bits);
+      std::string casted = in + ".cast[" + targetDt + "]()";
+      c.line("var " + res + " = " + signedCast(casted, outTy, false));
+      return llvm::Error::success();
+    });
+  }
+
   enterLocal("arith.andi",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               if (c.file == "entry.c") {
+                 bool i1 = view.resultType(0).isInteger(1);
+                 c.line("const " +
+                        (i1 ? std::string("int")
+                            : cHostScalarType(view.resultType(0))) +
+                        " " + view.result(0).str() + " = (" +
+                        view.operand(0).str() + (i1 ? " && " : " & ") +
+                        view.operand(1).str() + ");");
+                 return llvm::Error::success();
+               }
                std::string opSym =
                    view.resultType(0).isInteger(1) ? "and" : "&";
                c.line("var " + view.result(0).str() + " = (" +
@@ -425,9 +831,14 @@ TerminalPrinter mojoMatrixPrinter() {
                  tok = ">=";
                  break;
                }
-               c.line("var " + view.result(0).str() + " = (" +
-                      view.operand(0).str() + " " + tok.str() + " " +
-                      view.operand(1).str() + ")");
+               if (c.file == "entry.c")
+                 c.line("const int " + view.result(0).str() + " = (" +
+                        view.operand(0).str() + " " + tok.str() + " " +
+                        view.operand(1).str() + ");");
+               else
+                 c.line("var " + view.result(0).str() + " = (" +
+                        view.operand(0).str() + " " + tok.str() + " " +
+                        view.operand(1).str() + ")");
                return llvm::Error::success();
              });
 
@@ -511,7 +922,12 @@ TerminalPrinter mojoMatrixPrinter() {
                return llvm::Error::success();
              });
 
-  rules["mojo_row.var_decl"] = PrintRule::format("var $r0: {mojo_type}");
+  enterLocal("mojo_row.var_decl",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line("var " + view.result(0).str() + ": " +
+                      mojoTypeSpec(view.resultType(0)));
+               return llvm::Error::success();
+             });
   rules["mojo_row.var_assign"] = PrintRule::format("$0 = $1");
   rules["mojo_row.pass"] = PrintRule::format("pass");
   rules["mojo_row.if"] = PrintRule::local(
@@ -529,15 +945,6 @@ TerminalPrinter mojoMatrixPrinter() {
         return llvm::Error::success();
       });
 
-  enterLocal("mojo_row.host_panel_yield",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               bool wide = view.attrOfType<BoolAttr>("widen_bf16").getValue();
-               std::string dst = view.attrOfType<StringAttr>("dst_expr").str();
-               std::string v = view.operand(0).str();
-               c.line(dst + " = " + (wide ? "expand_bf(" + v + ")" : v) + ";");
-               return llvm::Error::success();
-             });
-
   // ---------------- Panel ("row.mojo") Local Ops ----------------
   auto emitRoundBf16 = [](const LocalOpView &view, PrintContext &c) {
     auto enabled = view.attrOfType<BoolAttr>("uses_round_bf16");
@@ -552,7 +959,8 @@ TerminalPrinter mojoMatrixPrinter() {
     }
   };
   rules["mojo_row.panel_fn"] = PrintRule::local(
-      [emitRoundBf16](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+      [emitRoundBf16](const LocalOpView &view, PrintPoint at,
+                      PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
           c.line("from std.memory import bitcast");
           c.line("from std.math import fma");
@@ -568,9 +976,9 @@ TerminalPrinter mojoMatrixPrinter() {
           bool usesBrg = view.attrOfType<BoolAttr>("uses_brgemm").getValue();
           SmallVector<std::string> params;
           for (size_t i = 0; i < dtypes.size(); ++i) {
-            auto dt = cast<StringAttr>(dtypes[i]).getValue().str();
-            params.push_back(bArgs[i] + ": Pointer[Scalar[DType." + dt +
-                             "],MutUntrackedOrigin]");
+            Type dt = cast<TypeAttr>(dtypes[i]).getValue();
+            params.push_back(bArgs[i] + ": Pointer[Scalar[" +
+                             mojoDTypeName(dt) + "],MutUntrackedOrigin]");
           }
           size_t base = dtypes.size();
           params.push_back(bArgs[base] + ": Int64");
@@ -630,11 +1038,15 @@ TerminalPrinter mojoMatrixPrinter() {
         return llvm::Error::success();
       });
 
-  rules["mojo_row.while_state"]=PrintRule::local([](const LocalOpView &v,PrintPoint at,PrintContext &c)->llvm::Error{
-    if(at==PrintPoint::BeginBlock){c.line("while "+v.operand(0).str()+":");++c.indent;}
-    else if(at==PrintPoint::EndBlock)--c.indent;
-    return llvm::Error::success();
-  });
+  rules["mojo_row.while_state"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint at, PrintContext &c) -> llvm::Error {
+        if (at == PrintPoint::BeginBlock) {
+          c.line("while " + v.operand(0).str() + ":");
+          ++c.indent;
+        } else if (at == PrintPoint::EndBlock)
+          --c.indent;
+        return llvm::Error::success();
+      });
   rules["mojo_row.while_lt"] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
@@ -673,14 +1085,14 @@ TerminalPrinter mojoMatrixPrinter() {
 
   enterLocal("mojo_row.acc_decl",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto dt = view.attrOfType<StringAttr>("dtype").getValue();
                auto w = view.attrOfType<IntegerAttr>("width").getInt();
                if (view.numOperands() > 0)
                  c.line("var " + view.result(0).str() + " = " +
                         view.operand(0).str());
                else
-                 c.line("var " + view.result(0).str() + " = SIMD[DType." +
-                        dt.str() + "," + std::to_string(w) + "](0)");
+                 c.line("var " + view.result(0).str() + " = SIMD[" +
+                        mojoDTypeName(view.resultType(0)) + "," +
+                        std::to_string(w) + "](0)");
                return llvm::Error::success();
              });
 
@@ -688,7 +1100,6 @@ TerminalPrinter mojoMatrixPrinter() {
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto ptr = view.operand(0).str(), addr = view.operand(1).str();
                auto res = view.result(0).str();
-               auto dt = view.attrOfType<StringAttr>("dtype").getValue().str();
                int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
                int64_t st =
                    view.attrOfType<IntegerAttr>("lane_stride").getInt();
@@ -696,7 +1107,8 @@ TerminalPrinter mojoMatrixPrinter() {
                  c.line("var " + res + " = " + ptr + ".unsafe_offset(" + addr +
                         ").unsafe_load[width=" + std::to_string(w) + "]()");
                } else {
-                 c.line("var " + res + " = SIMD[DType." + dt + "," +
+                 c.line("var " + res + " = SIMD[" +
+                        mojoDTypeName(view.resultType(0)) + "," +
                         std::to_string(w) + "](0)");
                  c.line("comptime for lane in range(" + std::to_string(w) +
                         "):");
@@ -711,15 +1123,14 @@ TerminalPrinter mojoMatrixPrinter() {
   enterLocal("mojo_row.splat_cast",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto in = view.operand(0).str(), res = view.result(0).str();
-               auto dt = view.attrOfType<StringAttr>("dtype").getValue().str();
+               std::string dt = mojoDTypeName(view.resultType(0));
                auto w = view.attrOfType<IntegerAttr>("width").getInt();
                if (view.attrOfType<BoolAttr>("from_scalar").getValue())
-                 c.line("var " + res + " = SIMD[DType." + dt + "," +
-                        std::to_string(w) + "](" + in + "[0].cast[DType." + dt +
+                 c.line("var " + res + " = SIMD[" + dt + "," +
+                        std::to_string(w) + "](" + in + "[0].cast[" + dt +
                         "]())");
                else
-                 c.line("var " + res + " = " + in + ".cast[DType." + dt +
-                        "]()");
+                 c.line("var " + res + " = " + in + ".cast[" + dt + "]()");
                return llvm::Error::success();
              });
 
@@ -753,224 +1164,6 @@ TerminalPrinter mojoMatrixPrinter() {
                else
                  c.line("var " + res + " = fma(" + lhs + ", " + rhs + ", " +
                         acc + ")");
-               return llvm::Error::success();
-             });
-
-  enterLocal("mojo_row.q4k_superblock",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               using Q4 = intentdsl::kir::Q4KRecord;
-               using Q8 = intentdsl::kir::Q8KRecord;
-               auto wp = view.operand(0).str(), qp = view.operand(1).str(),
-                    wb = view.operand(2).str(), g = view.operand(3).str(),
-                    res = view.result(0).str();
-               int64_t bs =
-                   view.attrOfType<IntegerAttr>("byte_stride").getInt();
-               bool useVnni =
-                   view.attrOfType<BoolAttr>("use_vnni").getValue();
-               if (auto fmtAttr = view.attrOfType<StringAttr>("format")) {
-                 const auto *spec =
-                     intentdsl::kir::lookupQuantFormat(fmtAttr.getValue());
-                 if (!spec)
-                   return llvm::createStringError(
-                       "unknown quantized record format");
-                 intentdsl::cpu::emitMojoQuantRecordSuperblock(
-                     *spec, wp, qp, wb, g, res, bs, useVnni, c);
-                 return llvm::Error::success();
-               }
-               auto wByte = [&](const std::string &off) {
-                 return "UInt16(" + wp + "[unsafe_offset=" + wb + "+(" + off +
-                        ")*" + std::to_string(bs) + "])";
-               };
-               c.line("var " + res + "_ds = " + qp +
-                      ".bitcast[Float32]()[unsafe_offset=" + g + "*" +
-                      std::to_string(Q8::bytes / 4) + "]");
-               c.line("var " + res + "_d = Float32(bitcast[DType.float16](" +
-                      wByte(std::to_string(Q4::d)) + " | (" +
-                      wByte(std::to_string(Q4::d + 1)) + " << 8)))");
-               c.line("var " + res + "_dm = Float32(bitcast[DType.float16](" +
-                      wByte(std::to_string(Q4::dmin)) + " | (" +
-                      wByte(std::to_string(Q4::dmin + 1)) + " << 8)))");
-               c.line("var " + res + "_T = Int32(0)");
-               if (useVnni) {
-                 c.line("var " + res + "_accS = SIMD[DType.int32,16](0)");
-                 c.line("comptime for p in range(4):");
-                 c.indent++;
-                 c.line("comptime j0 = 2 * p");
-                 c.line("comptime j1 = 2 * p + 1");
-                 c.line("var l0 = Int32(" +
-                        wByte(std::to_string(Q4::factors) + "+j0%4") + ")");
-                 c.line("var h0 = Int32(" +
-                        wByte(std::to_string(Q4::factors + 4) + "+j0%4") + ")");
-                 c.line("var u0 = Int32(" +
-                        wByte(std::to_string(Q4::factors + 8) + "+j0%4") + ")");
-                 c.line("var sc0 = (l0&63) if j0<4 else (u0&15)|((l0>>6)<<4)");
-                 c.line("var mn0 = (h0&63) if j0<4 else (u0>>4)|((h0>>6)<<4)");
-                 c.line("var l1 = Int32(" +
-                        wByte(std::to_string(Q4::factors) + "+j1%4") + ")");
-                 c.line("var h1 = Int32(" +
-                        wByte(std::to_string(Q4::factors + 4) + "+j1%4") + ")");
-                 c.line("var u1 = Int32(" +
-                        wByte(std::to_string(Q4::factors + 8) + "+j1%4") + ")");
-                 c.line("var sc1 = (l1&63) if j1<4 else (u1&15)|((l1>>6)<<4)");
-                 c.line("var mn1 = (h1&63) if j1<4 else (u1>>4)|((h1>>6)<<4)");
-                 if (bs == 1) {
-                   c.line("var raw = " + wp + ".unsafe_offset(" + wb + "+" +
-                          std::to_string(Q4::packed) +
-                          "+p*32).unsafe_load[width=32]()");
-                 } else {
-                   c.line("var raw = SIMD[DType.uint8,32](0)");
-                   c.line("comptime for k in range(32):");
-                   c.indent++;
-                   c.line("raw[k] = " + wp + "[unsafe_offset=" + wb + "+(" +
-                          std::to_string(Q4::packed) + "+p*32+k)*" +
-                          std::to_string(bs) + "]");
-                   c.indent--;
-                 }
-                 c.line("var nib64 = (raw & 15).join(raw >> 4)");
-                 c.line("var q64 = " + qp + ".unsafe_offset(" + g + "*" +
-                        std::to_string(Q8::bytes) + "+" +
-                        std::to_string(Q8::values) +
-                        "+p*64).unsafe_load[width=64]()");
-                 c.line("var dot16 = llvm_intrinsic[\"llvm.x86.avx512.vpdpbusd.512\",SIMD[DType.int32,16]](SIMD[DType.int32,16](0), nib64, q64)");
-                 c.line(res + "_accS += dot16 * SIMD[DType.int32,8](sc0).join(SIMD[DType.int32,8](sc1))");
-                 c.line("var sums = " + qp +
-                        ".bitcast[Int16]().unsafe_offset(" + g + "*" +
-                        std::to_string(Q8::bytes / 2) + "+" +
-                        std::to_string(Q8::sums / 2) + "+4*p)");
-                 c.line(res + "_T += mn0*(Int32(sums[unsafe_offset=0])+Int32(sums[unsafe_offset=1])) + mn1*(Int32(sums[unsafe_offset=2])+Int32(sums[unsafe_offset=3]))");
-                 c.indent--;
-                 c.line("var " + res + "_S = " + res + "_accS.reduce_add()");
-               } else {
-                 c.line("var " + res + "_accS = SIMD[DType.int32,32](0)");
-                 c.line("comptime for j in range(8):");
-                 c.indent++;
-                 c.line("var l = Int32(" +
-                        wByte(std::to_string(Q4::factors) + "+j%4") + ")");
-                 c.line("var h = Int32(" +
-                        wByte(std::to_string(Q4::factors + 4) + "+j%4") + ")");
-                 c.line("var u = Int32(" +
-                        wByte(std::to_string(Q4::factors + 8) + "+j%4") + ")");
-                 c.line("var sc = (l&63) if j<4 else (u&15)|((l>>6)<<4)");
-                 c.line("var mn = (h&63) if j<4 else (u>>4)|((h>>6)<<4)");
-                 c.line("var q = " + qp + ".unsafe_offset(" + g + "*" +
-                        std::to_string(Q8::bytes) + "+" +
-                        std::to_string(Q8::values) + "+j*" +
-                        std::to_string(Q4::group) +
-                        ").unsafe_load[width=32]().cast[DType.int32]()");
-                 if (bs == 1) {
-                   c.line("var raw = " + wp + ".unsafe_offset(" + wb + "+" +
-                          std::to_string(Q4::packed) +
-                          "+(j//2)*32).unsafe_load[width=32]()");
-                 } else {
-                   c.line("var raw = SIMD[DType.uint8,32](0)");
-                   c.line("comptime for k in range(32):");
-                   c.indent++;
-                   c.line("raw[k] = " + wp + "[unsafe_offset=" + wb + "+(" +
-                          std::to_string(Q4::packed) + "+(j//2)*32+k)*" +
-                          std::to_string(bs) + "]");
-                   c.indent--;
-                 }
-                 c.line("var nib = ((raw>>SIMD[DType.uint8,32](UInt8(4*(j%2))))&15).cast[DType.int32]()");
-                 c.line("var sums = " + qp +
-                        ".bitcast[Int16]().unsafe_offset(" + g + "*" +
-                        std::to_string(Q8::bytes / 2) + "+" +
-                        std::to_string(Q8::sums / 2) + "+2*j)");
-                 c.line(res + "_accS += SIMD[DType.int32,32](sc) * (q * nib)");
-                 c.line(res + "_T += mn*(Int32(sums[unsafe_offset=0])+Int32(sums[unsafe_offset=1]))");
-                 c.indent--;
-                 c.line("var " + res + "_S = " + res + "_accS.reduce_add()");
-               }
-               c.line("var " + res + " = SIMD[DType.float32,1](" + res +
-                      "_ds*(" + res + "_d*Float32(" + res + "_S)-" + res +
-                      "_dm*Float32(" + res + "_T)))");
-               return llvm::Error::success();
-             });
-
-  enterLocal("mojo_row.check_status",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto st = view.operand(0).str();
-               c.line("if " + st + " != Int32(0):");
-               c.indent++;
-               c.line("return " + st);
-               c.indent--;
-               return llvm::Error::success();
-             });
-
-  enterLocal("mojo_row.q4k_unpack_row",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               using Q4 = intentdsl::kir::Q4KRecord;
-               auto wp = view.operand(0).str(), wb = view.operand(1).str(),
-                    ubuf = view.operand(2).str(), ri = view.operand(3).str(),
-                    sub = view.operand(4).str();
-               int64_t bs =
-                   view.attrOfType<IntegerAttr>("byte_stride").getInt();
-               if (bs == 1) {
-                 c.line("var raw_u = " + wp + ".unsafe_offset(" + wb + "+" +
-                        std::to_string(Q4::packed) + "+(" + sub +
-                        "//2)*32).unsafe_load[width=32]()");
-               } else {
-                 c.line("var raw_u = SIMD[DType.uint8,32](0)");
-                 c.line("comptime for k in range(32):");
-                 c.indent++;
-                 c.line("raw_u[k] = " + wp + "[unsafe_offset=" + wb + "+(" +
-                        std::to_string(Q4::packed) + "+(" + sub + "//2)*32+k)*" +
-                        std::to_string(bs) + "]");
-                 c.indent--;
-               }
-               c.line("var nib_u = (raw_u >> SIMD[DType.uint8,32](UInt8(4*(" +
-                      sub + "%2)))) & 15");
-               c.line(ubuf + ".unsafe_offset(" + ri +
-                      "*32).unsafe_store(nib_u)");
-               return llvm::Error::success();
-             });
-
-  enterLocal("mojo_row.q4k_accum_row",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               using Q4 = intentdsl::kir::Q4KRecord;
-               using Q8 = intentdsl::kir::Q8KRecord;
-               auto wp = view.operand(0).str(), wb = view.operand(1).str(),
-                    qp = view.operand(2).str(), sbuf = view.operand(3).str(),
-                    abuf = view.operand(4).str(), ri = view.operand(5).str(),
-                    g = view.operand(6).str(), sub = view.operand(7).str();
-               int64_t bs =
-                   view.attrOfType<IntegerAttr>("byte_stride").getInt();
-               auto wByte = [&](const std::string &off) {
-                 return "UInt16(" + wp + "[unsafe_offset=" + wb + "+(" + off +
-                        ")*" + std::to_string(bs) + "])";
-               };
-               c.line("var ds_a = " + qp +
-                      ".bitcast[Float32]()[unsafe_offset=" + g + "*" +
-                      std::to_string(Q8::bytes / 4) + "]");
-               c.line("var d_a = Float32(bitcast[DType.float16](" +
-                      wByte(std::to_string(Q4::d)) + " | (" +
-                      wByte(std::to_string(Q4::d + 1)) + " << 8)))");
-               c.line("var dm_a = Float32(bitcast[DType.float16](" +
-                      wByte(std::to_string(Q4::dmin)) + " | (" +
-                      wByte(std::to_string(Q4::dmin + 1)) + " << 8)))");
-               c.line("var l_a = Int32(" +
-                      wByte(std::to_string(Q4::factors) + "+" + sub + "%4") +
-                      ")");
-               c.line("var h_a = Int32(" +
-                      wByte(std::to_string(Q4::factors + 4) + "+" + sub +
-                            "%4") +
-                      ")");
-               c.line("var u_a = Int32(" +
-                      wByte(std::to_string(Q4::factors + 8) + "+" + sub +
-                            "%4") +
-                      ")");
-               c.line("var sc_a = (l_a&63) if " + sub +
-                      "<4 else (u_a&15)|((l_a>>6)<<4)");
-               c.line("var mn_a = (h_a&63) if " + sub +
-                      "<4 else (u_a>>4)|((h_a>>6)<<4)");
-               c.line("var sums_a = " + qp +
-                      ".bitcast[Int16]().unsafe_offset(" + g + "*" +
-                      std::to_string(Q8::bytes / 2) + "+" +
-                      std::to_string(Q8::sums / 2) + "+2*" + sub + ")");
-               c.line("var dot_a = sc_a * " + sbuf + "[unsafe_offset=" + ri +
-                      "]");
-               c.line("var min_a = mn_a * (Int32(sums_a[unsafe_offset=0]) + Int32(sums_a[unsafe_offset=1]))");
-               c.line(abuf + "[unsafe_offset=" + ri +
-                      "] += ds_a * (d_a * Float32(dot_a) - dm_a * Float32(min_a))");
                return llvm::Error::success();
              });
 
@@ -1030,9 +1223,6 @@ TerminalPrinter mojoMatrixPrinter() {
           c.line("  free(p);");
           c.line("}");
 
-          if (view.attrOfType<BoolAttr>("uses_q8k").getValue()) {
-            intentdsl::cpu::emitPackQ8KHelperC(c);
-          }
           if (view.attrOfType<BoolAttr>("uses_bf16_math").getValue() ||
               view.attrOfType<BoolAttr>("uses_f16_math").getValue()) {
             c.line("#if defined(__AVX2__)");
@@ -1155,20 +1345,46 @@ TerminalPrinter mojoMatrixPrinter() {
               u16Tr && u16Tr.getValue()) {
             intentdsl::cpu::emitPackTransposeU16HelperC(c);
           }
-          SmallVector<const intentdsl::kir::QuantFormatSpec *, 4> qSpecs;
           if (auto qfs = view.attrOfType<ArrayAttr>("quant_formats")) {
+            SmallVector<const intentdsl::kir::QuantFormatSpec *, 4> qSpecs;
             for (Attribute a : qfs)
               if (const auto *sp = intentdsl::kir::lookupQuantFormat(
                       cast<StringAttr>(a).getValue()))
                 qSpecs.push_back(sp);
             intentdsl::cpu::emitQuantHostHelpersC(qSpecs, c);
           }
-
+        } else if (at == PrintPoint::BeginBlock) {
+          auto bArgs = view.blockArguments();
+          auto bTypes = view.blockArgumentTypes();
+          SmallVector<std::string> params;
+          for (size_t i = 0; i + 1 < bArgs.size(); ++i) {
+            Type type = bTypes[i];
+            if (!isa<MemRefType>(type)) {
+              std::string ctype = type.isF32()         ? "float "
+                                  : type.isInteger(64) ? "int64_t "
+                                                       : "int32_t ";
+              params.push_back(ctype + bArgs[i]);
+              continue;
+            }
+            int rank = cast<MemRefType>(type).getRank();
+            params.push_back("void *" + bArgs[i]);
+            if (rank > 2)
+              for (int j = 0; j < rank - 1; ++j)
+                params.push_back("int64_t " + bArgs[i] + "_d" +
+                                 std::to_string(j));
+            for (int j = 0; j < rank; ++j)
+              params.push_back("int64_t " + bArgs[i] + "_s" +
+                               std::to_string(j));
+          }
+          params.push_back("int64_t _rows");
+          params.push_back("int64_t _columns");
+          params.push_back("int64_t _grain");
+          params.push_back("int64_t _panel");
+          params.push_back("int64_t " + bArgs.back());
+          c.line("int intent_entry(" + llvm::join(params, ",") + ") {");
+          c.indent++;
           auto ext = view.attrOfType<DenseI64ArrayAttr>("extents");
           auto tl = view.attrOfType<DenseI64ArrayAttr>("tile");
-          c.line("int intent_entry(" +
-                 view.attrOfType<StringAttr>("params").str() + ") {");
-          c.indent++;
           c.line("const int64_t M=" + std::to_string(ext[0]) +
                  ", N=" + std::to_string(ext[1]) + ", K=" +
                  std::to_string(ext[2]) + ", G=" + std::to_string(ext[3]) + ";");
@@ -1176,12 +1392,13 @@ TerminalPrinter mojoMatrixPrinter() {
                  ", nr=" + std::to_string(tl[1]) + ";");
           c.line("const int64_t mb=(M+mr-1)/mr, nc=(N+nr-1)/nr, jobs=G*mb*nc;");
           c.line("int rc=0;");
-          for (const auto *sp : qSpecs)
-            c.line("ensure_quant_tables_" +
-                   intentdsl::cpu::sanitizeQuantIdent(sp->name) + "();");
-          c.indent--;
-        } else if (at == PrintPoint::BeginBlock) {
-          c.indent++;
+          if (auto qfs = view.attrOfType<ArrayAttr>("quant_formats")) {
+            for (Attribute a : qfs)
+              if (const auto *sp = intentdsl::kir::lookupQuantFormat(
+                      cast<StringAttr>(a).getValue()))
+                c.line("ensure_quant_tables_" +
+                       intentdsl::cpu::sanitizeQuantIdent(sp->name) + "();");
+          }
         } else if (at == PrintPoint::EndBlock) {
           c.line("return rc;");
           c.indent--;
@@ -1192,14 +1409,13 @@ TerminalPrinter mojoMatrixPrinter() {
 
   enterLocal("mojo_row.host_alloc",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto name = view.attrOfType<StringAttr>("buf_name").str();
+               std::string name = view.result(0).str();
+               std::string count = view.operand(0).str();
                auto place = view.attrOfType<StringAttr>("placement").getValue();
-               auto cType = view.attrOfType<StringAttr>("c_type").str();
-               auto count = view.attrOfType<StringAttr>("count_expr").str();
-               int wsSlot = (name == "left" || name == "a_tile") ? 0
-                            : (name == "rhs" || name == "b_grp") ? 1
-                            : name == "members"                  ? 2
-                                                                 : 3;
+               std::string cType = cHostScalarType(
+                   view.attrOfType<TypeAttr>("elem_type").getValue());
+               int64_t wsSlot =
+                   view.attrOfType<IntegerAttr>("ws_slot").getInt();
                if (place == "stack") {
                  c.line("_Alignas(64) " + cType + " " + name + "[" + count +
                         "];");
@@ -1210,14 +1426,12 @@ TerminalPrinter mojoMatrixPrinter() {
                  c.line("if (!" + name + ") { rc |= 2; thr_ok = 0; }");
                } else {
                  std::string frees;
-                 for (Attribute a : view.attrOfType<ArrayAttr>("cleanup")) {
-                   std::string prev = cast<StringAttr>(a).str();
-                   int pSlot = prev == "left"      ? 0
-                               : prev == "rhs"     ? 1
-                               : prev == "members" ? 2
-                                                   : 3;
-                   frees += "intent_ws_release(" + std::to_string(pSlot) +
-                            ", " + prev + ");";
+                 if (auto cSlots =
+                         view.attrOfType<DenseI64ArrayAttr>("cleanup_slots")) {
+                   for (size_t i = 0; i < cSlots.size(); ++i)
+                     frees += "intent_ws_release(" +
+                              std::to_string(cSlots[i]) + ", " +
+                              view.operand(1 + i).str() + ");";
                  }
                  c.line(cType + " *" + name + " = (" + cType +
                         "*)intent_ws_acquire(" + std::to_string(wsSlot) +
@@ -1227,17 +1441,19 @@ TerminalPrinter mojoMatrixPrinter() {
                return llvm::Error::success();
              });
 
+  rules["mojo_row.host_if"] =
+      PrintRule::regionFormat("if ($0) {{", "", "}}", "");
+
   rules["mojo_row.host_omp_parallel"] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::Enter) {
-          std::string nt = view.attrOfType<StringAttr>("num_threads").str();
-          std::string ic = view.attrOfType<StringAttr>("if_cond").str();
           std::string red =
               view.attrOfType<BoolAttr>("reduce_rc").getValue()
                   ? " reduction(|:rc)"
                   : "";
-          c.line("#pragma omp parallel num_threads(" + nt + ") if(" + ic + ")" +
-                 red);
+          c.line("#pragma omp parallel num_threads((int)(" +
+                 view.operand(0).str() + ")) if(" + view.operand(1).str() +
+                 ")" + red);
           c.line("{");
         } else if (at == PrintPoint::BeginBlock) {
           c.indent++;
@@ -1248,37 +1464,34 @@ TerminalPrinter mojoMatrixPrinter() {
         return llvm::Error::success();
       });
 
+  enterLocal("mojo_row.host_omp_thread_info",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line("const int64_t " + view.result(0).str() +
+                      " = (int64_t)omp_get_thread_num();");
+               c.line("const int64_t " + view.result(1).str() +
+                      " = (int64_t)omp_get_num_threads();");
+               return llvm::Error::success();
+             });
+
   rules["mojo_row.host_omp_for"] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
-        if (at == PrintPoint::Enter) {
-          bool par = view.attrOfType<BoolAttr>("parallel").getValue();
+        if (at == PrintPoint::BeginBlock) {
           bool nw = view.attrOfType<BoolAttr>("nowait").getValue();
           bool simd = view.attrOfType<BoolAttr>("simd").getValue();
-          std::string ic = view.attrOfType<StringAttr>("if_cond").str();
-          std::string iv = view.attrOfType<StringAttr>("iv").str();
-          std::string lb = view.attrOfType<StringAttr>("lb").str();
-          std::string ub = view.attrOfType<StringAttr>("ub").str();
-          std::string st = view.attrOfType<StringAttr>("step").str();
-          if (simd)
+          const std::string &iv = view.blockArguments()[0];
+          if (simd) {
             c.line("#pragma omp simd");
-          else if (par) {
-            auto scAttr = view.attrOfType<StringAttr>("schedule");
-            std::string sc =
-                (scAttr && !scAttr.getValue().empty()) ? scAttr.getValue().str()
-                                                       : "static";
-            c.line("#pragma omp parallel for num_threads(workers) schedule(" +
-                   sc + ")" + (ic.empty() ? "" : " if(" + ic + ")"));
           } else {
-            auto scAttr = view.attrOfType<StringAttr>("schedule");
             std::string sc =
-                (scAttr && !scAttr.getValue().empty()) ? scAttr.getValue().str()
-                                                       : "static";
+                view.attrOfType<StringAttr>("schedule").getValue().str();
+            if (auto cs = view.attrOfType<IntegerAttr>("chunk_size"))
+              sc += ", " + std::to_string(cs.getInt());
             c.line("#pragma omp for schedule(" + sc + ")" +
                    (nw ? " nowait" : ""));
           }
-          c.line("for (int64_t " + iv + "=" + lb + "; " + iv + "<" + ub + "; " +
-                 iv + "+=" + st + ") {");
-        } else if (at == PrintPoint::BeginBlock) {
+          c.line("for (int64_t " + iv + "=" + view.operand(0).str() + "; " +
+                 iv + "<" + view.operand(1).str() + "; " + iv + "+=" +
+                 view.operand(2).str() + ") {");
           c.indent++;
         } else if (at == PrintPoint::EndBlock) {
           c.indent--;
@@ -1287,99 +1500,187 @@ TerminalPrinter mojoMatrixPrinter() {
         return llvm::Error::success();
       });
 
+  rules["mojo_row.host_for"] = PrintRule::local(
+      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+        if (at == PrintPoint::BeginBlock) {
+          const std::string &iv = view.blockArguments()[0];
+          c.line("for (int64_t " + iv + "=" + view.operand(0).str() + "; " +
+                 iv + "<" + view.operand(1).str() + "; " + iv + "+=" +
+                 view.operand(2).str() + ") {");
+          c.indent++;
+        } else if (at == PrintPoint::EndBlock) {
+          c.indent--;
+          c.line("}");
+        }
+        return llvm::Error::success();
+      });
+
+  rules["mojo_row.host_thr_ok"] =
+      PrintRule::format("const int $r0 = thr_ok;");
+  rules["mojo_row.host_ptr_valid"] =
+      PrintRule::format("const int $r0 = ($0 != NULL);");
+  rules["mojo_row.host_guard_continue"] =
+      PrintRule::format("if ($0) continue;");
+
   enterLocal("mojo_row.host_load_scalar",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               int64_t s = view.attrOfType<IntegerAttr>("slot").getInt();
-               std::string cTy = view.attrOfType<StringAttr>("c_type").str();
-               std::string idx =
-                   view.attrOfType<StringAttr>("index_expr").str();
-               std::string base = s >= 0 ? ("a" + std::to_string(s))
-                                         : ("wk_" + std::to_string(-1 - s));
-               c.line("const " + cTy + " " + view.result(0).str() +
-                      " = ((const " + cTy + "*)" + base + ")[" + idx + "];");
+               std::string eTy = cHostScalarType(
+                   view.attrOfType<TypeAttr>("elem_type").getValue());
+               std::string rTy = cHostScalarType(view.resultType(0));
+               c.line("const " + rTy + " " + view.result(0).str() +
+                      " = (" + rTy + ")((const " + eTy + "*)(" +
+                      view.operand(0).str() + "))[" + view.operand(1).str() +
+                      "];");
+               return llvm::Error::success();
+             });
+
+  enterLocal("mojo_row.host_ptr_offset",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string eTy = cHostScalarType(
+                   view.attrOfType<TypeAttr>("elem_type").getValue());
+               std::string qual =
+                   view.attrOfType<BoolAttr>("is_const").getValue() ? "const "
+                                                                    : "";
+               c.line(qual + eTy + " *" + view.result(0).str() + " = (" + qual +
+                      eTy + "*)(" + view.operand(0).str() + ") + (" +
+                      view.operand(1).str() + ");");
+               return llvm::Error::success();
+             });
+
+  enterLocal("mojo_row.host_panel_yield",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               bool wide = view.attrOfType<BoolAttr>("widen_bf16").getValue();
+               std::string dTy = cHostScalarType(
+                   view.attrOfType<TypeAttr>("dst_type").getValue());
+               std::string v = view.operand(2).str();
+               c.line("((" + dTy + "*)(" + view.operand(0).str() + "))[" +
+                      view.operand(1).str() + "] = " +
+                      (wide ? "expand_bf(" + v + ")" : v) + ";");
                return llvm::Error::success();
              });
 
   enterLocal("mojo_row.host_span_op",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto kind = view.attrOfType<StringAttr>("op").getValue();
-               std::string dst = view.attrOfType<StringAttr>("dst_expr").str();
-               std::string src = view.attrOfType<StringAttr>("src_expr").str();
-               std::string cnt =
-                   view.attrOfType<StringAttr>("count_expr").str();
                int64_t eb = view.attrOfType<IntegerAttr>("elem_bytes").getInt();
                if (kind == "widen_bf16")
-                 c.line("widen_bf16_span(" + dst + ", " + src + ", " + cnt +
-                        ");");
+                 c.line("widen_bf16_span((float*)(" + view.operand(0).str() +
+                        "), (const uint16_t*)(" + view.operand(1).str() +
+                        "), " + view.operand(2).str() + ");");
                else if (kind == "widen_f16")
-                 c.line("widen_f16_span(" + dst + ", " + src + ", " + cnt +
-                        ");");
+                 c.line("widen_f16_span((float*)(" + view.operand(0).str() +
+                        "), (const uint16_t*)(" + view.operand(1).str() +
+                        "), " + view.operand(2).str() + ");");
                else if (kind == "widen_transpose_bf16")
-                 c.line("widen_transpose_bf16_panel(" + dst + ", " + src +
-                        ", K, valid, nr, " + cnt + ");");
+                 c.line("widen_transpose_bf16_panel((float*)(" +
+                        view.operand(0).str() + "), (const uint16_t*)(" +
+                        view.operand(1).str() + "), " + view.operand(2).str() +
+                        ", " + view.operand(3).str() + ", " +
+                        view.operand(4).str() + ", " + view.operand(5).str() +
+                        ");");
                else if (kind == "widen_transpose_f16")
-                 c.line("widen_transpose_f16_panel(" + dst + ", " + src +
-                        ", K, valid, nr, " + cnt + ");");
+                 c.line("widen_transpose_f16_panel((float*)(" +
+                        view.operand(0).str() + "), (const uint16_t*)(" +
+                        view.operand(1).str() + "), " + view.operand(2).str() +
+                        ", " + view.operand(3).str() + ", " +
+                        view.operand(4).str() + ", " + view.operand(5).str() +
+                        ");");
                else if (kind == "pack_transpose_u16")
-                 c.line("pack_transpose_u16_panel(" + dst + ", " + src +
-                        ", K, valid, nr, " + cnt + ");");
+                 c.line("pack_transpose_u16_panel((uint16_t*)(" +
+                        view.operand(0).str() + "), (const uint16_t*)(" +
+                        view.operand(1).str() + "), " + view.operand(2).str() +
+                        ", " + view.operand(3).str() + ", " +
+                        view.operand(4).str() + ", " + view.operand(5).str() +
+                        ");");
                else if (kind == "decode_quant_block_lhs") {
                  auto id = intentdsl::cpu::sanitizeQuantIdent(
                      view.attrOfType<StringAttr>("format").getValue());
-                 c.line("intent_decode_block_lhs_row_" + id + "(" + dst +
-                        ", " + src + ", " + cnt + ");");
+                 auto p = view.attrOfType<DenseI64ArrayAttr>("params");
+                 c.line("intent_decode_block_lhs_row_" + id + "((float*)(" +
+                        view.operand(0).str() + "), (const uint8_t*)(" +
+                        view.operand(1).str() + "), " + std::to_string(p[0]) +
+                        "LL, " + std::to_string(p[1]) + "LL, " +
+                        view.operand(2).str() + ", " + std::to_string(p[2]) +
+                        "LL, " + std::to_string(p[3]) + ", " +
+                        view.operand(3).str() + ");");
                } else if (kind == "decode_quant_block_rhs") {
                  auto id = intentdsl::cpu::sanitizeQuantIdent(
                      view.attrOfType<StringAttr>("format").getValue());
-                 c.line("intent_decode_block_rhs_panel_" + id + "(" + dst +
-                        ", " + src + ", " + cnt + ");");
-               } else if (kind == "decode_quant_grouped_rhs") {
-                 auto id = intentdsl::cpu::sanitizeQuantIdent(
-                     view.attrOfType<StringAttr>("format").getValue());
-                 c.line("intent_decode_grouped_rhs_panel_" + id + "(" + dst +
-                        ", " + src + ", " + cnt + ");");
+                 auto p = view.attrOfType<DenseI64ArrayAttr>("params");
+                 c.line("intent_decode_block_rhs_panel_" + id + "((float*)(" +
+                        view.operand(0).str() + "), (const uint8_t*)(" +
+                        view.operand(1).str() + "), " + std::to_string(p[0]) +
+                        "LL, " + std::to_string(p[1]) + "LL, " +
+                        std::to_string(p[2]) + "LL, " + view.operand(2).str() +
+                        ", " + std::to_string(p[3]) + "LL, " +
+                        std::to_string(p[4]) + "LL, " + std::to_string(p[5]) +
+                        ", " + std::to_string(p[6]) + "LL, " +
+                        view.operand(3).str() + ", " + view.operand(4).str() +
+                        ", " + view.operand(5).str() + ", " +
+                        view.operand(6).str() + ");");
                } else if (kind == "memcpy")
-                 c.line("memcpy(" + dst + ", " + src + ", (size_t)(" + cnt +
-                        ") * " + std::to_string(eb) + "ULL);");
+                 c.line("memcpy(" + view.operand(0).str() + ", " +
+                        view.operand(1).str() + ", (size_t)(" +
+                        view.operand(2).str() + ") * " + std::to_string(eb) +
+                        "ULL);");
                else if (kind == "zero")
-                 c.line("memset(" + dst + ", 0, (size_t)(" + cnt + ") * " +
-                        std::to_string(eb) + "ULL);");
+                 c.line("memset(" + view.operand(0).str() + ", 0, (size_t)(" +
+                        view.operand(1).str() + ") * " + std::to_string(eb) +
+                        "ULL);");
                return llvm::Error::success();
              });
 
   enterLocal("mojo_row.host_elem_op",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto kind = view.attrOfType<StringAttr>("op").getValue();
-               std::string dst = view.attrOfType<StringAttr>("dst_expr").str();
-               std::string src = view.attrOfType<StringAttr>("src_expr").str();
-               std::string aux = view.attrOfType<StringAttr>("aux_expr").str();
                int64_t eb = view.attrOfType<IntegerAttr>("elem_bytes").getInt();
-               if (kind == "expand_bf")
-                 c.line(dst + " = expand_bf(" + src + ");");
-               else if (kind == "expand_f16")
-                 c.line(dst + " = expand_f16(" + src + ");");
-               else if (kind == "assign")
-                 c.line(dst + " = " + src + ";");
-               else if (kind == "memcpy")
-                 c.line("memcpy(" + dst + ", " + src + ", " +
-                        std::to_string(eb) + ");");
-               else if (kind == "decode_mx8")
-                 c.line(dst + " = decode_mx8(" + src + ", " + aux + ");");
-               else if (kind == "pack_q8k")
-                 c.line("pack_q8_record(" + dst + ", " + src + ", " + aux +
+               if (kind == "expand_bf" || kind == "expand_f16" ||
+                   kind == "assign") {
+                 std::string dTy = cHostScalarType(
+                     view.attrOfType<TypeAttr>("dst_type").getValue());
+                 std::string sTy = cHostScalarType(
+                     view.attrOfType<TypeAttr>("src_type").getValue());
+                 std::string srcRead = "((const " + sTy + "*)(" +
+                                       view.operand(2).str() + "))[" +
+                                       view.operand(3).str() + "]";
+                 std::string rhs = kind == "expand_bf"
+                                       ? ("expand_bf(" + srcRead + ")")
+                                       : (kind == "expand_f16"
+                                              ? ("expand_f16(" + srcRead + ")")
+                                              : srcRead);
+                 c.line("((" + dTy + "*)(" + view.operand(0).str() + "))[" +
+                        view.operand(1).str() + "] = " + rhs + ";");
+               } else if (kind == "memcpy") {
+                 c.line("memcpy(" + view.operand(0).str() + ", " +
+                        view.operand(1).str() + ", " + std::to_string(eb) +
                         ");");
-               else if (kind == "dot4_quad") {
-                 auto comma = StringRef(aux).split(',');
-                 std::string sbn = comma.first.str(), sbk = comma.second.str();
-                 c.line("int8_t v0 = " + src + "[j*" + sbn + "], v1 = " + src +
-                        "[j*" + sbn + " + " + sbk + "], v2 = " + src + "[j*" +
-                        sbn + " + 2*" + sbk + "], v3 = " + src + "[j*" + sbn +
-                        " + 3*" + sbk + "];");
-                 c.line(dst + "[4*j] = (uint8_t)v0; " + dst +
-                        "[4*j+1] = (uint8_t)v1; " + dst +
-                        "[4*j+2] = (uint8_t)v2; " + dst +
-                        "[4*j+3] = (uint8_t)v3;");
-                 c.line("corr[j] -= (uint32_t)(((int)v0 + (int)v1 + (int)v2 + (int)v3) * 128);");
+               } else if (kind == "decode_mx8") {
+                 c.line("((float*)(" + view.operand(0).str() + "))[" +
+                        view.operand(1).str() + "] = decode_mx8((unsigned)(" +
+                        view.operand(2).str() + "), (unsigned)(" +
+                        view.operand(3).str() + "));");
+               } else if (kind == "dot4_quad") {
+                 auto st = view.attrOfType<DenseI64ArrayAttr>("strides");
+                 std::string sbn = std::to_string(st[0]) + "LL";
+                 std::string sbk = std::to_string(st[1]) + "LL";
+                 std::string d = view.operand(0).str();
+                 std::string b = view.operand(1).str();
+                 std::string cr = view.operand(2).str();
+                 std::string j = view.operand(3).str();
+                 c.line("{ const int8_t *_b = (const int8_t*)(" + b +
+                        "); uint8_t *_d = (uint8_t*)(" + d +
+                        "); uint32_t *_c = (uint32_t*)(" + cr + ");");
+                 c.line("  int8_t v0 = _b[(" + j + ")*" + sbn +
+                        "], v1 = _b[(" + j + ")*" + sbn + " + " + sbk +
+                        "], v2 = _b[(" + j + ")*" + sbn + " + 2*" + sbk +
+                        "], v3 = _b[(" + j + ")*" + sbn + " + 3*" + sbk +
+                        "];");
+                 c.line("  _d[4*(" + j + ")] = (uint8_t)v0; _d[4*(" + j +
+                        ")+1] = (uint8_t)v1; _d[4*(" + j +
+                        ")+2] = (uint8_t)v2; _d[4*(" + j +
+                        ")+3] = (uint8_t)v3;");
+                 c.line("  _c[" + j +
+                        "] -= (uint32_t)(((int)v0 + (int)v1 + (int)v2 + (int)v3) * 128); }");
                }
                return llvm::Error::success();
              });
@@ -1397,38 +1698,40 @@ TerminalPrinter mojoMatrixPrinter() {
                return llvm::Error::success();
              });
 
+  rules["mojo_row.host_brgemm_mark_rows"] = PrintRule::format(
+      "{{ const int64_t _len = $0; if (_len >= mr) r_seen[mr] = 1; if (_len > 0 && _len % mr) r_seen[_len % mr] = 1; }}");
+
   enterLocal("mojo_row.host_brgemm_lookup",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                int64_t aDt = view.attrOfType<IntegerAttr>("a_dt").getInt();
                int64_t bDt = view.attrOfType<IntegerAttr>("b_dt").getInt();
                int64_t cDt = view.attrOfType<IntegerAttr>("c_dt").getInt();
-               std::string lda = view.attrOfType<StringAttr>("lda_expr").str();
-               std::string ldb = view.attrOfType<StringAttr>("ldb_expr").str();
-               std::string nE = view.attrOfType<StringAttr>("n_expr").str();
-               std::string kE = view.attrOfType<StringAttr>("k_expr").str();
-               auto pvAttr = view.attrOfType<StringAttr>("plan_var");
-               std::string pVar =
-                   (pvAttr && !pvAttr.getValue().empty()) ? pvAttr.str()
-                                                          : "brg_plan";
-               auto addCAttr = view.attrOfType<IntegerAttr>("add_c");
-               int64_t addC = addCAttr ? addCAttr.getInt() : 0;
+               int64_t lda = view.attrOfType<IntegerAttr>("lda").getInt();
+               int64_t ldb = view.attrOfType<IntegerAttr>("ldb").getInt();
+               int64_t addC = view.attrOfType<IntegerAttr>("add_c").getInt();
+               auto pk = view.attrOfType<StringAttr>("plan_kind").getValue();
+               std::string pVar = pk == "kc0"   ? "brg_kc0"
+                                  : pk == "kc1" ? "brg_kc1"
+                                                : "brg_plan";
                std::string frees;
-               for (Attribute a : view.attrOfType<ArrayAttr>("cleanup")) {
-                 std::string prev = cast<StringAttr>(a).str();
-                 int pSlot = prev == "left"      ? 0
-                             : prev == "rhs"     ? 1
-                             : prev == "members" ? 2
-                                                 : 3;
-                 frees += "intent_ws_release(" + std::to_string(pSlot) + ", " +
-                          prev + ");";
-               }
-               c.line("{ const void *h = intent_brgemm_get_ex(rt, " + nE + ", " +
-                      kE + ", " + lda + ", " + ldb + ", " + nE + ", " +
+               auto cSlots =
+                   view.attrOfType<DenseI64ArrayAttr>("cleanup_slots");
+               for (size_t i = 0; i < cSlots.size(); ++i)
+                 frees += "intent_ws_release(" + std::to_string(cSlots[i]) +
+                          ", " + view.operand(4 + i).str() + ");";
+               std::string rt = view.operand(0).str();
+               std::string ci = view.operand(1).str();
+               std::string nE = view.operand(2).str();
+               std::string kE = view.operand(3).str();
+               c.line("if (r_seen[" + rt + "]) {");
+               c.line("  const void *h = intent_brgemm_get_ex(" + rt + ", " +
+                      nE + ", " + kE + ", " + std::to_string(lda) + "LL, " +
+                      std::to_string(ldb) + "LL, " + nE + ", " +
                       std::to_string(aDt) + ", " + std::to_string(bDt) + ", " +
                       std::to_string(cDt) + ", " + std::to_string(addC) + ");");
                c.line("  int64_t sb = intent_brgemm_scratch_bytes(h);");
                c.line("  if (!h || sb < 0) { " + frees + "return 3; }");
-               c.line("  " + pVar + "[ci*(mr+1) + rt] = h;");
+               c.line("  " + pVar + "[(" + ci + ")*(mr+1) + (" + rt + ")] = h;");
                c.line("  if (sb > brg_scratch_bytes) brg_scratch_bytes = sb; }");
                return llvm::Error::success();
              });
@@ -1438,162 +1741,166 @@ TerminalPrinter mojoMatrixPrinter() {
                int64_t sb =
                    view.attrOfType<IntegerAttr>("stack_bytes").getInt();
                int64_t al = view.attrOfType<IntegerAttr>("alignment").getInt();
-               std::string sv = view.attrOfType<StringAttr>("size_var").str();
                std::string sbS = std::to_string(sb);
+               std::string res = view.result(0).str();
                c.line("_Alignas(" + std::to_string(al) +
                       ") unsigned char brg_scratch_stk[" + sbS + "];");
-               c.line("void *brg_scratch = " + sv + " <= " + sbS +
+               c.line("void *" + res + " = brg_scratch_bytes <= " + sbS +
                       " ? (void*)brg_scratch_stk : aligned_alloc(" +
-                      std::to_string(al) + ", (size_t)" + sv + ");");
-               c.line("int thr_ok = brg_scratch != NULL;");
+                      std::to_string(al) + ", (size_t)brg_scratch_bytes);");
+               c.line("int thr_ok = " + res + " != NULL;");
                c.line("if (!thr_ok) rc |= 2;");
                return llvm::Error::success();
              });
 
+  rules["mojo_row.host_thread_scratch_free"] = PrintRule::format(
+      "if ($0 != (void*)brg_scratch_stk) free($0);");
+  rules["mojo_row.host_brgemm_ctx_decl"] =
+      PrintRule::format("const void *brg_active = NULL;");
+  rules["mojo_row.host_brgemm_ctx_release"] =
+      PrintRule::format("if (brg_active) intent_brgemm_thread_leave();");
+
   enterLocal("mojo_row.host_brgemm_ctx_switch",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto pvAttr = view.attrOfType<StringAttr>("plan_var");
+               auto pk = view.attrOfType<StringAttr>("plan_kind").getValue();
                std::string pVar =
-                   (pvAttr && !pvAttr.getValue().empty()) ? pvAttr.str()
-                                                          : "brg_plan";
+                   pk == "kc_step"
+                       ? ("(" + view.operand(2).str() +
+                          " == 0 ? brg_kc0 : brg_kc1)")
+                       : "brg_plan";
                auto onceAttr = view.attrOfType<BoolAttr>("enter_once");
                bool enterOnce = onceAttr && onceAttr.getValue();
-               c.line("const void *bh = " + pVar + "[(C == nr ? 0 : 1)*(mr+1) + R];");
+               std::string bh = view.result(0).str();
+               c.line("const void *" + bh + " = " + pVar + "[((" +
+                      view.operand(1).str() + ") == nr ? 0 : 1)*(mr+1) + (" +
+                      view.operand(0).str() + ")];");
                if (enterOnce) {
-                 c.line("if (!brg_active) { if (intent_brgemm_thread_enter(bh) != 0) { rc |= 3; thr_ok = 0; continue; } brg_active = bh; }");
+                 c.line("if (!brg_active) { if (intent_brgemm_thread_enter(" +
+                        bh + ") != 0) { rc |= 3; thr_ok = 0; continue; } brg_active = " +
+                        bh + "; }");
                } else {
-                 c.line("if (bh != brg_active) { if (intent_brgemm_thread_enter(bh) != 0) { rc |= 3; thr_ok = 0; continue; } brg_active = bh; }");
+                 c.line("if (" + bh +
+                        " != brg_active) { if (intent_brgemm_thread_enter(" +
+                        bh + ") != 0) { rc |= 3; thr_ok = 0; continue; } brg_active = " +
+                        bh + "; }");
                }
                return llvm::Error::success();
              });
+
+  rules["mojo_row.host_brgemm_acc_call"] = PrintRule::format(
+      "if (intent_brgemm_tile($0, $1, $2, $3, $4) != 0) {{ rc |= 4; thr_ok = 0; continue; }}");
 
   enterLocal("mojo_row.host_tile_coords",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                bool win = view.attrOfType<BoolAttr>("windowed").getValue();
                bool grp = view.attrOfType<BoolAttr>("grouped").getValue();
                int64_t cg = view.attrOfType<IntegerAttr>("col_group").getInt();
+               std::string job = view.operand(0).str();
+               std::string gR = view.result(0).str(), cR = view.result(1).str(),
+                           rR = view.result(2).str(), eR = view.result(3).str(),
+                           bR = view.result(4).str(), chR = view.result(5).str(),
+                           hR = view.result(6).str();
+               c.line("const int64_t " + gR + " = (" + job + ") / (nc * mb);");
+               c.line("int64_t " + cR + ", " + rR + ", " + eR + " = M;");
                if (!win && !grp && cg > 1) {
                  std::string cgS = std::to_string(cg);
-                 c.line("const int64_t g = job / (nc * mb), rem = job % (nc * mb);");
-                 c.line("const int64_t full_cg = (nc / " + cgS + ") * " + cgS + ";");
-                 c.line("int64_t c, r, end = M;");
-                 c.line("if (rem < full_cg * mb) {");
-                 c.line("  const int64_t cg_idx = rem / (" + cgS + " * mb), cg_rem = rem % (" + cgS + " * mb);");
-                 c.line("  c = (cg_idx * " + cgS + " + cg_rem % " + cgS + ") * nr; r = (cg_rem / " + cgS + ") * mr;");
-                 c.line("} else {");
-                 c.line("  const int64_t trem = rem - full_cg * mb;");
-                 c.line("  c = (full_cg + trem / mb) * nr; r = (trem % mb) * mr;");
-                 c.line("}");
+                 c.line("{ const int64_t _rem = (" + job +
+                        ") % (nc * mb), _fcg = (nc / " + cgS + ") * " + cgS +
+                        ";");
+                 c.line("  if (_rem < _fcg * mb) { const int64_t _ci = _rem / (" +
+                        cgS + " * mb), _cr = _rem % (" + cgS + " * mb); " + cR +
+                        " = (_ci * " + cgS + " + _cr % " + cgS + ") * nr; " +
+                        rR + " = (_cr / " + cgS + ") * mr; }");
+                 c.line("  else { const int64_t _tr = _rem - _fcg * mb; " + cR +
+                        " = (_fcg + _tr / mb) * nr; " + rR +
+                        " = (_tr % mb) * mr; } }");
                } else {
-                 c.line("const int64_t g = job / (nc * mb), rem = job % (nc * mb);");
-                 c.line("const int64_t c = (rem / mb) * nr;");
-                 c.line("int64_t r = (rem % mb) * mr, end = M;");
+                 c.line("{ const int64_t _rem = (" + job + ") % (nc * mb); " +
+                        cR + " = (_rem / mb) * nr; " + rR +
+                        " = (_rem % mb) * mr; }");
                }
                if (win) {
                  int64_t H =
                      view.attrOfType<IntegerAttr>("head_extent").getInt();
                  int64_t chunks =
                      view.attrOfType<IntegerAttr>("chunk_extent").getInt();
-                 c.line("const int64_t head=g%" + std::to_string(H) +
-                        ", chunk=g/" + std::to_string(H) + "%" +
-                        std::to_string(chunks) + ", batch=g/" +
-                        std::to_string(H) + "/" + std::to_string(chunks) + ";");
+                 c.line("const int64_t " + hR + "=" + gR + "%" +
+                        std::to_string(H) + ", " + chR + "=" + gR + "/" +
+                        std::to_string(H) + "%" + std::to_string(chunks) +
+                        ", " + bR + "=" + gR + "/" + std::to_string(H) + "/" +
+                        std::to_string(chunks) + ";");
+               } else {
+                 c.line("const int64_t " + bR + "=0, " + chR + "=0, " + hR +
+                        "=0;");
                }
                return llvm::Error::success();
              });
 
   enterLocal("mojo_row.host_grouped_bounds",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               int64_t oSlot =
-                   view.attrOfType<IntegerAttr>("offsets_slot").getInt();
                int64_t oSt =
                    view.attrOfType<IntegerAttr>("offsets_stride").getInt();
-               c.line("r += ((const int32_t*)a" + std::to_string(oSlot) +
-                      ")[g*" + std::to_string(oSt) + "LL];");
-               c.line("end = ((const int32_t*)a" + std::to_string(oSlot) +
-                      ")[(g+1)*" + std::to_string(oSt) + "LL];");
+               std::string ptr = view.operand(2).str();
+               std::string g = view.operand(1).str();
+               c.line("const int64_t " + view.result(0).str() + " = (" +
+                      view.operand(0).str() + ") + ((const int32_t*)(" + ptr +
+                      "))[(" + g + ")*" + std::to_string(oSt) + "LL];");
+               c.line("const int64_t " + view.result(1).str() +
+                      " = ((const int32_t*)(" + ptr + "))[((" + g + ")+1)*" +
+                      std::to_string(oSt) + "LL];");
                return llvm::Error::success();
              });
 
   enterLocal("mojo_row.host_route_coords",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string r = view.operand(0).str(),
+                           end = view.operand(1).str(),
+                           col = view.operand(2).str();
+               std::string dstR = view.result(0).str(),
+                           srcR = view.result(1).str(),
+                           RR = view.result(2).str(),
+                           CR = view.result(3).str();
                if (view.attrOfType<BoolAttr>("routed").getValue()) {
-                 int64_t rSlot =
-                     view.attrOfType<IntegerAttr>("routes_slot").getInt();
                  int64_t rSt =
                      view.attrOfType<IntegerAttr>("routes_stride").getInt();
                  int64_t mult =
                      view.attrOfType<IntegerAttr>("multiplicity").getInt();
-                 c.line("const int64_t dest = ((const int32_t*)a" +
-                        std::to_string(rSlot) + ")[r*" + std::to_string(rSt) +
-                        "LL], src = dest / " + std::to_string(mult) + "LL;");
+                 c.line("const int64_t " + dstR + " = ((const int32_t*)(" +
+                        view.operand(3).str() + "))[(" + r + ")*" +
+                        std::to_string(rSt) + "LL], " + srcR + " = " + dstR +
+                        " / " + std::to_string(mult) + "LL;");
                } else {
-                 c.line("const int64_t dest = r, src = r;");
+                 c.line("const int64_t " + dstR + " = " + r + ", " + srcR +
+                        " = " + r + ";");
                }
-               c.line("const int64_t R = end-r < mr ? end-r : mr, C = N-c < nr ? N-c : nr;");
-               return llvm::Error::success();
-             });
-
-  enterLocal("mojo_row.host_view_ptr",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               int64_t idx = view.attrOfType<IntegerAttr>("index").getInt();
-               auto sk = view.attrOfType<StringAttr>("source_kind").getValue();
-               auto expr = view.attrOfType<StringAttr>("expr").str();
-               if (sk == "routed_out") {
-                 c.line("_Alignas(64) unsigned char routed_out[" + expr +
-                        "]; void *p" + std::to_string(idx) + " = routed_out;");
-               } else {
-                 c.line("void *p" + std::to_string(idx) + " = (void*)(" + expr +
-                        ");");
-               }
+               c.line("const int64_t " + RR + " = (" + end + ")-(" + r +
+                      ") < mr ? (" + end + ")-(" + r + ") : mr, " + CR +
+                      " = N-(" + col + ") < nr ? N-(" + col + ") : nr;");
                return llvm::Error::success();
              });
 
   enterLocal("mojo_row.host_call_panel",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               int64_t arity = view.attrOfType<IntegerAttr>("arity").getInt();
                bool usesBrg =
                    view.attrOfType<BoolAttr>("uses_brgemm").getValue();
-               SmallVector<std::string> args;
-               for (int64_t i = 0; i < arity; ++i)
-                 args.push_back("p" + std::to_string(i));
-               args.push_back("R");
-               args.push_back("C");
-               if (usesBrg) {
-                 args.push_back("bh");
-                 args.push_back("brg_scratch");
-                 if (auto cbe = view.attrOfType<StringAttr>("c_buf_expr");
-                     cbe && !cbe.getValue().empty())
-                   args.push_back(cbe.str());
-                 c.line("const int32_t panel_rc = intent_panel(" +
-                        llvm::join(args, ", ") + ");");
-                 c.line("if (panel_rc != 0) { rc |= (int)panel_rc; thr_ok = 0; continue; }");
-               } else {
-                 c.line("const int32_t panel_rc = intent_panel(" +
-                        llvm::join(args, ", ") + ");");
-                 c.line("if (panel_rc != 0) { rc |= (int)panel_rc; continue; }");
-               }
+               c.line("{ const int32_t _panel_rc = intent_panel(" +
+                      llvm::join(view.operands(), ", ") + ");");
+               if (usesBrg)
+                 c.line("  if (_panel_rc != 0) { rc |= (int)_panel_rc; thr_ok = 0; continue; } }");
+               else
+                 c.line("  if (_panel_rc != 0) { rc |= (int)_panel_rc; continue; } }");
                return llvm::Error::success();
              });
 
-  enterLocal("mojo_row.host_free",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               std::string name = view.attrOfType<StringAttr>("buf_name").str();
-               int wsSlot = (name == "left" || name == "a_tile") ? 0
-                            : (name == "rhs" || name == "b_grp") ? 1
-                            : name == "members"                  ? 2
-                                                                 : 3;
-               c.line("intent_ws_release(" + std::to_string(wsSlot) + ", " +
-                      name + ");");
-               return llvm::Error::success();
-             });
+  rules["mojo_row.host_free"] =
+      PrintRule::format("intent_ws_release({ws_slot}, $0);");
 
   // ---------------- Ordered ("row.mojo" & "entry.c") Local Ops ----------------
   rules["mojo_row.owner_fn"] = PrintRule::local(
-      [emitRoundBf16](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+      [emitRoundBf16](const LocalOpView &view, PrintPoint at,
+                      PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
           bool brg = bool(view.attrOfType<UnitAttr>("brgemm"));
-
           c.line("from std.ffi import external_call");
           c.line("from std.math import floor, exp, sqrt, rsqrt, exp2, log, "
                  "max, isnan, fma");
@@ -1603,12 +1910,19 @@ TerminalPrinter mojoMatrixPrinter() {
           if (view.attrOfType<BoolAttr>("uses_stack").getValue())
             c.line("from std.memory import unsafe_stack_allocation");
           auto bArgs = view.blockArguments();
-          auto ptypes = view.attrOfType<ArrayAttr>("param_types");
+          auto bTypes = view.blockArgumentTypes();
+          size_t userArity =
+              size_t(view.attrOfType<IntegerAttr>("user_arity").getInt());
           SmallVector<std::string> params;
-          for (size_t i = 0; i < ptypes.size(); ++i)
-            params.push_back(bArgs[i] + ": " +
-                             cast<StringAttr>(ptypes[i]).getValue().str());
-          size_t base = ptypes.size();
+          for (size_t i = 0; i < userArity; ++i) {
+            if (auto mem = dyn_cast<MemRefType>(bTypes[i]))
+              params.push_back(bArgs[i] + ": Pointer[" +
+                               mojoScalarType(mem.getElementType()) +
+                               ",MutUntrackedOrigin]");
+            else
+              params.push_back(bArgs[i] + ": " + mojoScalarType(bTypes[i]));
+          }
+          size_t base = userArity;
           params.push_back(bArgs[base] + ": Int64");
           params.push_back(bArgs[base + 1] + ": Int64");
           if (brg) {
@@ -1648,54 +1962,56 @@ TerminalPrinter mojoMatrixPrinter() {
 
   enterLocal("mojo_row.scalar_decl",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto st =
-                   view.attrOfType<StringAttr>("scalar_type").getValue().str();
                if (view.numOperands() > 0)
                  c.line("var " + view.result(0).str() + " = " +
                         view.operand(0).str());
                else
-                 c.line("var " + view.result(0).str() + ": " + st);
+                 c.line("var " + view.result(0).str() + ": " +
+                        mojoScalarType(view.resultType(0)));
                return llvm::Error::success();
              });
 
   enterLocal("mojo_row.pack_apply",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto args = view.operands();
-               auto inDt =
-                   view.attrOfType<StringAttr>("in_dtype").getValue().str();
-               auto outDt =
-                   view.attrOfType<StringAttr>("out_dtype").getValue().str();
+               std::string inDt = mojoDTypeName(view.operandType(0));
+               std::string outDt = mojoDTypeName(view.resultType(0));
                auto kind = view.attrOfType<StringAttr>("kind").getValue();
-               std::string simd = "SIMD[DType." + inDt + "," +
+               std::string simd = "SIMD[" + inDt + "," +
                                   std::to_string(args.size()) + "](" +
                                   llvm::join(args, ", ") + ")";
                std::string expr = kind == "id"     ? simd
                                   : kind == "exp"  ? ("exp(" + simd + ")")
                                   : kind == "exp2" ? ("exp2(" + simd + ")")
-                                                   : (simd + ".cast[DType." +
-                                                      outDt + "]()");
+                                                   : (simd + ".cast[" + outDt +
+                                                      "]()");
                c.line("var " + view.result(0).str() + " = " + expr);
                return llvm::Error::success();
              });
 
-  enterLocal("mojo_row.pack_value_table", [](const LocalOpView &view,
-                                              PrintContext &c) -> llvm::Error {
-    auto number = [&](StringRef key) {
-      return std::to_string(view.attrOfType<IntegerAttr>(key).getInt());
-    };
-    auto rows = number("rows"), cols = number("columns"), plane = number("plane_rows");
-    bool check = bool(view.attrOfType<UnitAttr>("check_finite"));
-    c.line("uint16_t *vp=(uint16_t*)malloc(sizeof(uint16_t)*" + rows + "LL*" + cols + ");");
-    c.line("if (!vp) return 2;");
-    if (check) c.line("int32_t nonfinite=0;");
-    c.line(std::string("#pragma omp parallel for num_threads(workers) schedule(static) if(workers>1)") +
-           (check ? " reduction(|:nonfinite)" : ""));
-    c.line("for(int64_t r=0;r<" + rows + ";r+=" + plane + ")");
-    c.line(std::string(check ? "    nonfinite |= " : "    ") +
-           "intent_pack_bf16_rows((const uint16_t*)a" + number("slot") + "+r*" + cols +
-           ",vp+r*" + cols + "," + plane + "," + cols + "," + cols + ");");
-    return llvm::Error::success();
-  });
+  enterLocal("mojo_row.pack_value_table",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               auto number = [&](StringRef key) {
+                 return std::to_string(
+                     view.attrOfType<IntegerAttr>(key).getInt());
+               };
+               auto rows = number("rows"), cols = number("columns"),
+                    plane = number("plane_rows");
+               bool check = bool(view.attrOfType<UnitAttr>("check_finite"));
+               c.line("uint16_t *vp=(uint16_t*)malloc(sizeof(uint16_t)*" + rows +
+                      "LL*" + cols + ");");
+               c.line("if (!vp) return 2;");
+               if (check)
+                 c.line("int32_t nonfinite=0;");
+               c.line(std::string("#pragma omp parallel for num_threads(workers) schedule(static) if(workers>1)") +
+                      (check ? " reduction(|:nonfinite)" : ""));
+               c.line("for(int64_t r=0;r<" + rows + ";r+=" + plane + ")");
+               c.line(std::string(check ? "    nonfinite |= " : "    ") +
+                      "intent_pack_bf16_rows((const uint16_t*)a" +
+                      number("slot") + "+r*" + cols + ",vp+r*" + cols + "," +
+                      plane + "," + cols + "," + cols + ");");
+               return llvm::Error::success();
+             });
   rules["mojo_row.transpose_weights"] =
       PrintRule::format("external_call[\"intent_transpose_bf16\", "
                         "NoneType]($0,$1,Int64($2),Int64({columns}),Int64({"
@@ -1715,14 +2031,87 @@ TerminalPrinter mojoMatrixPrinter() {
       "if (!bh) return 1;\n"
       "int64_t scratch_bytes=intent_brgemm_scratch_bytes(bh);\n"
       "if (scratch_bytes <= 0) return 2;\nint status=0;");
+
   rules["mojo_row.c_host_fn"] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::Enter) {
           c.line("#include <stdint.h>");
           c.line("#include <stddef.h>");
-          c.line(view.attrOfType<StringAttr>("extern_decl").str());
+          bool brg = bool(view.attrOfType<UnitAttr>("brgemm"));
+          bool pv = bool(view.attrOfType<UnitAttr>("packed_values"));
+          bool checkFinite = bool(view.attrOfType<UnitAttr>("check_finite"));
+          bool ftz = bool(view.attrOfType<UnitAttr>("worker_output_ftz"));
+          if (pv)
+            c.line("#include <stdlib.h>");
+          if (ftz)
+            c.line("#include <xmmintrin.h>");
+          auto argTypes = view.attrOfType<ArrayAttr>("arg_types");
+          SmallVector<std::string> externCParams;
+          for (Attribute a : argTypes) {
+            Type type = cast<TypeAttr>(a).getValue();
+            if (isa<MemRefType>(type))
+              externCParams.push_back("void*");
+            else
+              externCParams.push_back(type.isF32()         ? "float"
+                                      : type.isInteger(64) ? "int64_t"
+                                                           : "int32_t");
+          }
+          std::string joinedExtern = llvm::join(externCParams, ",");
+          if (brg) {
+            c.line("extern int owner_task(" + joinedExtern +
+                   (joinedExtern.empty() ? "" : ",") +
+                   "int64_t,int64_t,const void*,void*" +
+                   (pv ? ",const void*" : "") +
+                   (checkFinite ? ",int32_t" : "") + ");");
+            c.line("extern const void *intent_brgemm_get(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int32_t,int32_t,int32_t);");
+            c.line("extern int64_t intent_brgemm_scratch_bytes(const void*);");
+            c.line("extern int32_t intent_brgemm_thread_enter(const void*);");
+            c.line("extern void intent_brgemm_thread_leave(void);");
+          } else {
+            c.line("extern void owner_task(" + joinedExtern +
+                   (joinedExtern.empty() ? "" : ",") + "int64_t,int64_t);");
+          }
+          if (pv)
+            c.line("extern int32_t intent_pack_bf16_rows(const uint16_t*,uint16_t*,int64_t,int64_t,int64_t);");
+          if (auto aKinds = view.attrOfType<ArrayAttr>("atomic_kinds")) {
+            auto aOrds = view.attrOfType<ArrayAttr>("atomic_orderings");
+            for (size_t i = 0; i < aKinds.size(); ++i) {
+              std::string kind = cast<StringAttr>(aKinds[i]).getValue().str();
+              std::string ordering = cast<StringAttr>(aOrds[i]).getValue().str();
+              std::string order = "__ATOMIC_" + StringRef(ordering).upper();
+              std::string failure =
+                  ordering == "acq_rel"
+                      ? "__ATOMIC_ACQUIRE"
+                      : (ordering == "release" ? "__ATOMIC_RELAXED" : order);
+              std::string sig =
+                  "int32_t intent_atomic_" + kind + "_" + ordering + "(int32_t *p";
+              if (kind != "load")
+                sig += ",int32_t x";
+              if (kind == "compare_exchange")
+                sig += ",int32_t y";
+              sig += "){";
+              if (kind == "load")
+                sig += "return __atomic_load_n(p," + order + ");}";
+              else if (kind == "store")
+                sig += "__atomic_store_n(p,x," + order + "); return 0;}";
+              else if (kind == "compare_exchange")
+                sig += "__atomic_compare_exchange_n(p,&x,y,0," + order + "," +
+                       failure + "); return x;}";
+              else if (kind == "exchange")
+                sig += "return __atomic_exchange_n(p,x," + order + ");}";
+              else if (kind == "min" || kind == "max") {
+                std::string cmp = kind == "min" ? "<" : ">";
+                sig += "int32_t old=__atomic_load_n(p,__ATOMIC_RELAXED); while(!__atomic_compare_exchange_n(p,&old,x" +
+                       cmp + "old?x:old,0," + order + "," + failure +
+                       ")){} return old;}";
+              } else {
+                sig += "return __atomic_fetch_" + kind + "(p,x," + order + ");}";
+              }
+              c.line(sig);
+            }
+          }
           c.line("int intent_entry(" +
-                 view.attrOfType<StringAttr>("params").str() + ") {");
+                 buildMatrixHostParamsFromTypes(argTypes) + ") {");
         } else if (at == PrintPoint::BeginBlock) {
           c.indent++;
         } else if (at == PrintPoint::EndBlock) {
@@ -1778,10 +2167,18 @@ TerminalPrinter mojoMatrixPrinter() {
 
   enterLocal("mojo_row.c_owner_call",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               int64_t arity = view.attrOfType<IntegerAttr>("arity").getInt();
+               int64_t privSlot = -1;
+               if (auto ps = view.attrOfType<IntegerAttr>("private_slot"))
+                 privSlot = ps.getInt();
+               SmallVector<std::string> args;
+               for (int64_t i = 0; i < arity; ++i)
+                 args.push_back(i == privSlot ? "partial"
+                                              : ("a" + std::to_string(i)));
+               std::string callArgs = llvm::join(args, ",");
                int64_t count = view.attrOfType<IntegerAttr>("count").getInt();
                int64_t grain = view.attrOfType<IntegerAttr>("grain").getInt();
                bool cyclic = view.attrOfType<BoolAttr>("cyclic").getValue();
-               auto callArgs = view.attrOfType<StringAttr>("call_args").str();
                std::string loExpr =
                    cyclic ? ("ch*" + std::to_string(grain) + "LL") : "lo";
                std::string hiExpr =
@@ -1805,7 +2202,8 @@ TerminalPrinter mojoMatrixPrinter() {
                    std::string(brg ? "status |= owner_task(" : "owner_task(") +
                    callArgs + (callArgs.empty() ? "" : ",") + loExpr + ", " +
                    hiExpr +
-                   (view.attrOfType<UnitAttr>("check_finite") ? ", bh, scratch, vp, nonfinite);"
+                   (view.attrOfType<UnitAttr>("check_finite")
+                        ? ", bh, scratch, vp, nonfinite);"
                     : view.attrOfType<UnitAttr>("packed_values")
                         ? ", bh, scratch, vp);"
                     : brg ? ", bh, scratch);"
@@ -1820,7 +2218,8 @@ TerminalPrinter mojoMatrixPrinter() {
 
   // ---------------- Row ("row.mojo" & "entry.c") Local Ops ----------------
   rules["mojo_row.row_fn"] = PrintRule::local(
-      [emitRoundBf16](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+      [emitRoundBf16](const LocalOpView &view, PrintPoint at,
+                      PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
           c.line(
               "from std.math import floor, exp, sqrt, rsqrt, max, isnan, fma");
@@ -1833,11 +2232,16 @@ TerminalPrinter mojoMatrixPrinter() {
           if (view.attrOfType<BoolAttr>("uses_memcpy").getValue())
             c.line("from std.memory import unsafe_memcpy");
           auto bArgs = view.blockArguments();
-          auto specs = view.attrOfType<ArrayAttr>("param_specs");
+          auto bTypes = view.blockArgumentTypes();
           SmallVector<std::string> params;
-          for (size_t i = 0; i < specs.size(); ++i)
-            params.push_back(bArgs[i] + ": " +
-                             cast<StringAttr>(specs[i]).getValue().str());
+          for (size_t i = 0; i < bArgs.size(); ++i) {
+            if (auto m = dyn_cast<MemRefType>(bTypes[i]))
+              params.push_back(bArgs[i] + ": Pointer[Scalar[" +
+                               mojoDTypeName(m.getElementType()) +
+                               "], MutUntrackedOrigin]");
+            else
+              params.push_back(bArgs[i] + ": " + mojoScalarType(bTypes[i]));
+          }
           c.line("@export(\"intent_row_interval\")");
           c.line("def intent_row_interval(" + llvm::join(params, ", ") +
                  ") abi(\"C\"):");
@@ -1863,18 +2267,16 @@ TerminalPrinter mojoMatrixPrinter() {
 
   enterLocal("mojo_row.simd_iota_add",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto dt = view.attrOfType<StringAttr>("dtype").getValue().str();
+               std::string dt = mojoDTypeName(view.resultType(0));
                int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
                auto base = view.operand(0).str(), res = view.result(0).str();
                if (w == 1) {
-                 c.line("var " + res + " = Scalar[DType." + dt + "](" + base +
-                        ")");
+                 c.line("var " + res + " = Scalar[" + dt + "](" + base + ")");
                } else {
                  SmallVector<std::string> seq;
                  for (int64_t i = 0; i < w; ++i)
                    seq.push_back(std::to_string(i));
-                 std::string sTy =
-                     "SIMD[DType." + dt + "," + std::to_string(w) + "]";
+                 std::string sTy = "SIMD[" + dt + "," + std::to_string(w) + "]";
                  c.line("var " + res + " = " + sTy + "(" + base + ") + " + sTy +
                         "(" + llvm::join(seq, ",") + ")");
                }
@@ -1883,23 +2285,30 @@ TerminalPrinter mojoMatrixPrinter() {
 
   enterLocal("mojo_row.scalar_cast",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto dt = view.attrOfType<StringAttr>("dtype").getValue().str();
                auto in = view.operand(0).str(), res = view.result(0).str();
                Type inTy = view.operandType(0), outTy = view.resultType(0);
-               if (isa<ShapedType>(outTy))
-                 c.line("var " + res + " = " + in + ".cast[DType." + dt +
-                        "]()");
-               else if (outTy.isInteger(1))
+               std::string dt = mojoDTypeName(outTy);
+               if (auto sh = dyn_cast<ShapedType>(outTy)) {
+                 if (getElementTypeOrSelf(inTy).isInteger(1) &&
+                     !sh.getElementType().isInteger(1)) {
+                   std::string wStr = std::to_string(sh.getNumElements());
+                   c.line("var " + res + " = " + in + ".select(SIMD[" + dt +
+                          "," + wStr + "](1), SIMD[" + dt + "," + wStr +
+                          "](0))");
+                 } else {
+                   c.line("var " + res + " = " + in + ".cast[" + dt + "]()");
+                 }
+               } else if (outTy.isInteger(1)) {
                  c.line("var " + res + " = Bool(" + in + " != 0)");
-               else if (inTy.isInteger(1))
-                 c.line("var " + res + " = Scalar[DType." + dt + "](1) if " +
-                        in + " else Scalar[DType." + dt + "](0)");
-               else if (inTy.isIndex())
-                 c.line("var " + res + " = Int64(" + in + ").cast[DType." + dt +
+               } else if (inTy.isInteger(1)) {
+                 c.line("var " + res + " = Scalar[" + dt + "](1) if " + in +
+                        " else Scalar[" + dt + "](0)");
+               } else if (inTy.isIndex()) {
+                 c.line("var " + res + " = Int64(" + in + ").cast[" + dt +
                         "]()");
-               else
-                 c.line("var " + res + " = " + in + ".cast[DType." + dt +
-                        "]()");
+               } else {
+                 c.line("var " + res + " = " + in + ".cast[" + dt + "]()");
+               }
                return llvm::Error::success();
              });
 
@@ -1951,17 +2360,15 @@ TerminalPrinter mojoMatrixPrinter() {
 
   enterLocal("mojo_row.simd_scan_sum",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto dt = view.attrOfType<StringAttr>("dtype").getValue().str();
+               std::string dt = mojoDTypeName(view.resultType(0));
                int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
                auto r0 = view.result(0).str(), r1 = view.result(1).str();
                std::string inExpr =
-                   w == 1
-                       ? ("SIMD[DType." + dt + ",1](" + view.operand(0).str() +
-                          ")")
-                       : view.operand(0).str();
-               c.line("var " + r0 + "_p = simd_scan_sum[DType." + dt + "," +
-                      std::to_string(w) + "](" + inExpr + ", Scalar[DType." +
-                      dt + "](" + view.operand(1).str() + "))");
+                   w == 1 ? ("SIMD[" + dt + ",1](" + view.operand(0).str() + ")")
+                          : view.operand(0).str();
+               c.line("var " + r0 + "_p = simd_scan_sum[" + dt + "," +
+                      std::to_string(w) + "](" + inExpr + ", Scalar[" + dt +
+                      "](" + view.operand(1).str() + "))");
                c.line("var " + r0 + " = " +
                       (w == 1 ? (r0 + "_p[0][0]") : (r0 + "_p[0]")));
                c.line("var " + r1 + " = " + r0 + "_p[1]");
@@ -1973,9 +2380,17 @@ TerminalPrinter mojoMatrixPrinter() {
         if (at == PrintPoint::Enter) {
           c.line("#include <stdint.h>");
           c.line("#include <omp.h>");
-          c.line(view.attrOfType<StringAttr>("extern_decl").str());
-          c.line("int intent_entry(" +
-                 view.attrOfType<StringAttr>("params").str() + ") {");
+          auto argTypes = view.attrOfType<ArrayAttr>("arg_types");
+          bool hasKeyBounds =
+              view.attrOfType<BoolAttr>("has_key_bounds").getValue();
+          std::string baseParams = buildRowBaseParamsFromTypes(argTypes);
+          c.line("extern void intent_row_interval(" + baseParams +
+                 (baseParams.empty() ? "" : ",") +
+                 "int64_t,int64_t,int64_t,int64_t" +
+                 (hasKeyBounds ? ",int64_t,int64_t" : "") + ");");
+          c.line("int intent_entry(" + baseParams +
+                 (baseParams.empty() ? "" : ",") +
+                 "int64_t rows,int64_t cols,int64_t grain,int64_t columns,int64_t workers) {");
           c.indent++;
           c.line("if (rows == 0) return 0;");
           c.indent--;
@@ -2142,18 +2557,63 @@ TerminalPrinter mojoMatrixPrinter() {
   enterLocal("mojo_row.c_row_call",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto mode = view.attrOfType<StringAttr>("mode").getValue();
-               auto args = view.attrOfType<StringAttr>("call_args").str();
                int64_t bytes =
                    view.attrOfType<IntegerAttr>("elem_bytes").getInt();
-               std::string pre = args.empty() ? "" : (args + ", ");
-               if (mode == "key") {
-                 c.line("intent_row_interval(" + pre +
-                        "0, rows, cols, columns, 16*(lines*b/n), 16*(lines*(b+1)/n));");
-               } else if (mode == "tile") {
+               if (mode == "tile") {
                  std::string bs = std::to_string(bytes) + "LL";
                  c.line("intent_row_interval((char*)a0+(r*a0s0+c*a0s1)*" + bs +
                         ", a0s0, a0s1, (char*)a1+(c*a1s0+r*a1s1)*" + bs +
                         ", a1s0, a1s1, 0, nr, nc, columns);");
+                 return llvm::Error::success();
+               }
+               auto argTypes = view.attrOfType<ArrayAttr>("arg_types");
+               int64_t projRank =
+                   view.attrOfType<IntegerAttr>("proj_rank").getInt();
+               bool memberTasks =
+                   view.attrOfType<BoolAttr>("member_tasks").getValue();
+               bool hasSeg = view.attrOfType<BoolAttr>("has_seg").getValue();
+               int64_t domSlot =
+                   view.attrOfType<IntegerAttr>("dom_slot").getInt();
+               bool flatCols = (mode == "flat_cols");
+               SmallVector<std::string> callNames;
+               for (size_t i = 0; i < argTypes.size(); ++i) {
+                 std::string n = "a" + std::to_string(i);
+                 Type type = cast<TypeAttr>(argTypes[i]).getValue();
+                 auto viewTy = dyn_cast<MemRefType>(type);
+                 if (projRank > 0 && viewTy && viewTy.getRank() == projRank) {
+                   std::string off = "0";
+                   for (int64_t ax = 0; ax + 1 < projRank; ++ax)
+                     off += "+c" + std::to_string(ax) + "*" + n + "s" +
+                            std::to_string(ax);
+                   callNames.push_back(
+                       "(char*)" + n + "+(" + off + ")*" +
+                       std::to_string(viewTy.getElementTypeBitWidth() / 8));
+                 } else if (memberTasks && viewTy &&
+                            (hasSeg ? int64_t(i) == domSlot
+                                    : viewTy.getRank() == 1)) {
+                   callNames.push_back(
+                       "(char*)" + n + "+start*" + n + "s0*" +
+                       std::to_string(viewTy.getElementTypeBitWidth() / 8));
+                 } else if (flatCols && viewTy) {
+                   callNames.push_back(
+                       "(char*)" + n + "+cstart*" + n + "s0*" +
+                       std::to_string(viewTy.getElementTypeBitWidth() / 8));
+                 } else {
+                   callNames.push_back(n);
+                 }
+                 if (!viewTy)
+                   continue;
+                 if (viewTy.getRank() > 2)
+                   for (int64_t j = 0; j < viewTy.getRank() - 1; ++j)
+                     callNames.push_back(n + "d" + std::to_string(j));
+                 for (int64_t j = 0; j < viewTy.getRank(); ++j)
+                   callNames.push_back(n + "s" + std::to_string(j));
+               }
+               std::string args = llvm::join(callNames, ",");
+               std::string pre = args.empty() ? "" : (args + ", ");
+               if (mode == "key") {
+                 c.line("intent_row_interval(" + pre +
+                        "0, rows, cols, columns, 16*(lines*b/n), 16*(lines*(b+1)/n));");
                } else if (mode == "projected") {
                  c.line("intent_row_interval(" + pre +
                         "start, end, cols, columns);");

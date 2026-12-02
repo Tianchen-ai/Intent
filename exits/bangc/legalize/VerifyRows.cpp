@@ -248,7 +248,7 @@ LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
                        }
                        if (fullName == "bangc_src.runtime_source") {
                          auto key =
-                             op->getAttrOfType<StringAttr>("implementation");
+                             op->getAttrOfType<FlatSymbolRefAttr>("implementation");
                          if (!key)
                            return WalkResult::interrupt();
                          auto it = profile.implementations.find(
@@ -381,7 +381,7 @@ LogicalResult verifyCallableMatrix(ModuleOp m, const TargetProfile &profile) {
                        }
                        if (fullName == "bangc_src.runtime_source") {
                          auto key =
-                             op->getAttrOfType<StringAttr>("implementation");
+                             op->getAttrOfType<FlatSymbolRefAttr>("implementation");
                          if (!key)
                            return WalkResult::interrupt();
                          auto it = profile.implementations.find(
@@ -553,7 +553,7 @@ LogicalResult verifyCallableOrdered(ModuleOp m, const TargetProfile &profile) {
                        }
                        if (fullName == "bangc_src.runtime_source") {
                          auto key =
-                             op->getAttrOfType<StringAttr>("implementation");
+                             op->getAttrOfType<FlatSymbolRefAttr>("implementation");
                          if (!key)
                            return WalkResult::interrupt();
                          auto it = profile.implementations.find(

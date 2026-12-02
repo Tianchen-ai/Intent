@@ -1,23 +1,28 @@
+#include "../ir/WeftTypes.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
-#include "intentdsl/levels/execution/cpu/ir/OpenMP.h"
 #include "intentdsl/levels/execution/cpu/ir/QuantDecode.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/JSON.h"
-#include <cctype>
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
+using intentdsl::wefthost::cHostScalarType;
+using intentdsl::wefthost::formatWeftConstLiteral;
+using intentdsl::wefthost::formatWeftScalar;
+using intentdsl::wefthost::formatWeftType;
+using intentdsl::wefthost::WeftType;
 
 namespace {
 std::string irId(StringRef name) { return ("%" + name).str(); }
 
-void emitTupleUnpack(PrintContext &c, const LocalOpView &view, StringRef tup,
-                     ArrayAttr tys) {
+void emitTupleUnpack(PrintContext &c, const LocalOpView &view, StringRef tup) {
   for (unsigned i = 0; i < view.numResults(); ++i) {
-    std::string t = cast<StringAttr>(tys[i]).str();
+    Type resTy = view.resultType(i);
+    std::string t = formatWeftType(resTy);
     std::string rId = irId(view.result(i));
     std::string zId = rId + "_z";
     if (t == "index") {
@@ -27,19 +32,17 @@ void emitTupleUnpack(PrintContext &c, const LocalOpView &view, StringRef tup,
              ") <{kind=\"add\"}>:(index,index)->index");
       continue;
     }
-    if(t=="i1"){
-      c.line(zId+"=\"weft_kernel.constant\"() <{value=false}>:()->i1");
-      c.line(rId+"=\"weft_kernel.binary\"("+tup.str()+"#"+std::to_string(i)+","+zId+") <{kind=\"or\"}>:(i1,i1)->i1");
+    if (t == "i1") {
+      c.line(zId + "=\"weft_kernel.constant\"() <{value=false}>:()->i1");
+      c.line(rId + "=\"weft_kernel.binary\"(" + tup.str() + "#" +
+             std::to_string(i) + "," + zId +
+             ") <{kind=\"or\"}>:(i1,i1)->i1");
       continue;
     }
-    std::string scTy = t.find("f32") != std::string::npos    ? "f32"
-                       : t.find("f16") != std::string::npos  ? "f16"
-                       : t.find("bf16") != std::string::npos ? "bf16"
-                       : t.find("si64") != std::string::npos ? "si64"
-                       : t.find("ui64") != std::string::npos ? "ui64"
-                                                             : "si32";
-    std::string zLit =
-        (scTy == "f32" || scTy == "f16" || scTy == "bf16") ? "0.0" : "0";
+    Type scElem =
+        isa<WeftType>(resTy) ? cast<WeftType>(resTy).getElementType() : resTy;
+    std::string scTy = formatWeftScalar(scElem);
+    std::string zLit = isa<FloatType>(scElem) ? "0.0" : "0";
     c.line(zId + "=\"weft_kernel.constant\"() <{value=" + zLit + ":" + scTy +
            "}>:()->" + scTy);
     c.line(rId + "=\"weft_kernel.binary\"(" + tup.str() + "#" +
@@ -48,45 +51,135 @@ void emitTupleUnpack(PrintContext &c, const LocalOpView &view, StringRef tup,
   }
 }
 
-std::string formatEncodingDecl(const LocalOpView &view) {
-  std::string name = view.attrOfType<StringAttr>("sym_name").str();
-  int64_t align = view.attrOfType<IntegerAttr>("alignment").getInt();
-  int64_t elems = view.attrOfType<IntegerAttr>("elements").getInt();
-  int64_t storageBits = view.attrOfType<IntegerAttr>("storage_bits").getInt();
-  auto fNames = view.attrOfType<ArrayAttr>("field_names");
-  auto fTypes = view.attrOfType<ArrayAttr>("field_types");
-  auto fExts = view.attrOfType<DenseI64ArrayAttr>("field_extents");
-  auto fLayouts = view.attrOfType<ArrayAttr>("field_layouts");
-  auto fOffsets = view.attrOfType<DenseI64ArrayAttr>("field_bit_offsets");
-  auto fBits = view.attrOfType<DenseI64ArrayAttr>("field_storage_bits");
-
-  SmallVector<std::string> names, types, shapes, layouts, offsets, bits;
-  for (size_t i = 0; i < fNames.size(); ++i) {
-    names.push_back("\"" + cast<StringAttr>(fNames[i]).str() + "\"");
-    types.push_back(cast<StringAttr>(fTypes[i]).str());
-    int64_t ext = fExts[i];
-    shapes.push_back(ext == 1 ? "array<i64>"
-                              : "array<i64:" + std::to_string(ext) + ">");
-    layouts.push_back(cast<StringAttr>(fLayouts[i]).str());
-    offsets.push_back(std::to_string(fOffsets[i]));
-    bits.push_back(std::to_string(fBits[i]));
+std::string formatHostEntryParams(const LocalOpView &view, bool voidPointers,
+                                  SmallVectorImpl<std::string> &unusedTrailing) {
+  auto bArgs = view.blockArguments();
+  auto argTypes = view.attrOfType<ArrayAttr>("arg_types");
+  SmallVector<std::string> params;
+  size_t cursor = 0;
+  for (size_t i = 0; i < argTypes.size(); ++i) {
+    Type t = cast<TypeAttr>(argTypes[i]).getValue();
+    if (auto mt = dyn_cast<MemRefType>(t)) {
+      int rank = mt.getRank();
+      if (voidPointers)
+        params.push_back("void *" + bArgs[cursor++]);
+      else
+        params.push_back(cHostScalarType(mt.getElementType()) + " *" +
+                         bArgs[cursor++]);
+      if (rank > 2) {
+        for (int j = 0; j < rank - 1; ++j)
+          params.push_back("int64_t " + bArgs[cursor++]);
+      }
+      for (int j = 0; j < rank; ++j)
+        params.push_back("int64_t " + bArgs[cursor++]);
+    } else if (voidPointers) {
+      std::string cTy = t.isF32()          ? "float "
+                        : t.isInteger(64)  ? "int64_t "
+                                           : "int32_t ";
+      params.push_back(cTy + bArgs[cursor++]);
+    } else {
+      params.push_back(cHostScalarType(t) + " " + bArgs[cursor++]);
+    }
   }
-  return "\"weft_kernel.encoding_decl\"() <{sym_name=\"" + name +
-         "\",kind=\"base\",layout_identity=\"" + name +
-         "\",bit_order=\"lsb_first\",byte_order=\"little\",alignment=" +
-         std::to_string(align) + ":i64,elements=" + std::to_string(elems) +
-         ":i64,storage_bits=" + std::to_string(storageBits) +
-         ":i64,field_names=[" + llvm::join(names, ",") + "],field_types=[" +
-         llvm::join(types, ",") + "],field_shapes=[" + llvm::join(shapes, ",") +
-         "],field_layouts=[" + llvm::join(layouts, ",") +
-         "],field_bit_offsets=array<i64:" + llvm::join(offsets, ",") +
-         ">,field_storage_bits=array<i64:" + llvm::join(bits, ",") +
-         ">,padding=array<i64>}>:()->()";
+  for (int j = 0; j < 4; ++j) {
+    std::string nm = bArgs[cursor++];
+    params.push_back("int64_t " + nm);
+    unusedTrailing.push_back(nm);
+  }
+  params.push_back("int64_t " + bArgs[cursor++]);
+  return llvm::join(params, ", ");
 }
 } // namespace
 
 TerminalPrinter weftTerminalPrinter() {
   TerminalPrinter p;
+  p.forbidCodeStringAttrs = true;
+
+  const std::initializer_list<llvm::StringRef> denormModes = {
+      "ieee",
+      "preserve-sign",
+      "positive-zero",
+      "dynamic",
+      "ieee,ieee",
+      "ieee,preserve-sign",
+      "ieee,positive-zero",
+      "ieee,dynamic",
+      "preserve-sign,ieee",
+      "preserve-sign,preserve-sign",
+      "preserve-sign,positive-zero",
+      "preserve-sign,dynamic",
+      "positive-zero,ieee",
+      "positive-zero,preserve-sign",
+      "positive-zero,positive-zero",
+      "positive-zero,dynamic",
+      "dynamic,ieee",
+      "dynamic,preserve-sign",
+      "dynamic,positive-zero",
+      "dynamic,dynamic"};
+  for (llvm::StringRef fpOp :
+       {"weft_host.matrix_program", "arith.addf", "arith.subf", "arith.mulf",
+        "arith.divf", "arith.extf", "arith.truncf", "arith.minimumf",
+        "arith.maximumf", "arith.minnumf", "arith.maxnumf", "math.exp",
+        "math.exp2", "math.log"}) {
+    p.allowEnumStringAttr(fpOp, "denormal-fp-math", denormModes);
+  }
+
+  p.allowEnumStringAttr("weft_host.task_kernel", "arg_access",
+                        {"none", "read", "write", "readwrite"});
+  p.allowEnumStringAttr("weft_host.task_slice", "selectors", {"all", "index"});
+  p.allowEnumStringAttr(
+      "weft_host.task_unary", "kind",
+      {"exp", "exp2", "log", "sqrt", "rsqrt", "abs", "neg", "floor"});
+  p.allowEnumStringAttr("weft_host.task_binary", "kind",
+                        {"add", "sub", "mul", "div", "mod", "rem", "max", "min",
+                         "maximum", "minimum", "and", "or", "xor", "shl",
+                         "shr"});
+  p.allowEnumStringAttr(
+      "weft_host.task_compare", "predicate",
+      {"eq", "ne", "lt", "le", "gt", "ge", "ult", "ule", "ugt", "uge", "uno"});
+  p.allowEnumStringAttr("weft_host.task_cast", "op_kind",
+                        {"cast", "bitcast", "widen"});
+  p.allowEnumStringAttr(
+      "weft_host.task_reduce", "kind",
+      {"add", "max", "min", "maximum", "minimum", "and", "or", "xor"});
+  p.allowEnumStringAttr(
+      "weft_host.task_ptr_atomic", "kind",
+      {"load", "store", "add", "max", "min", "and", "or", "xor", "xchg",
+       "cas"});
+  p.allowEnumStringAttr(
+      "weft_host.task_ptr_atomic", "ordering",
+      {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  p.allowEnumStringAttr("weft_host.task_atomic_rmw", "kind",
+                        {"add", "max", "min", "and", "or", "xor", "xchg"});
+  p.allowEnumStringAttr(
+      "weft_host.task_atomic_rmw", "ordering",
+      {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  p.allowEnumStringAttr("weft_host.task_contract", "kind",
+                        {"outer_contract", "contract", "fma"});
+  p.allowEnumStringAttr("weft_host.task_contract", "engine",
+                        {"auto", "vector", "onednn-brgemm-f32",
+                         "onednn-brgemm-f16", "onednn-brgemm-bf16",
+                         "onednn-brgemm-s8"});
+  p.allowEnumStringAttr("weft_host.task_extract", "selector",
+                        {"index", "gather"});
+  p.allowEnumStringAttr("weft_host.task_lookup", "bounds",
+                        {"in_bounds", "exact", "clamp", "masked", "unchecked"});
+
+  p.allowEnumStringAttr("weft_host.host_fn", "quant_formats", {"mxfp4"});
+  p.allowEnumStringAttr("weft_host.host_alloc", "placement",
+                        {"heap", "tls", "stack", "invocation"});
+  p.allowEnumStringAttr("weft_host.host_omp_for", "schedule",
+                        {"static", "dynamic"});
+  p.allowEnumStringAttr("weft_host.host_span_op", "op",
+                        {"widen_bf16", "widen_f16", "widen_transpose_bf16",
+                         "widen_transpose_f16", "pack_transpose_u16",
+                         "decode_quant_block_lhs", "decode_quant_block_rhs",
+                         "memcpy", "zero"});
+  p.allowEnumStringAttr("weft_host.host_span_op", "format", {"mxfp4"});
+  p.allowEnumStringAttr("weft_host.host_elem_op", "op",
+                        {"expand_bf", "expand_f16", "assign", "memcpy",
+                         "mx8_scale", "mx8_mul", "or_nonfinite_bf16"});
+
   auto &rules = p.operations;
 
   auto enterLocal =
@@ -101,238 +194,12 @@ TerminalPrinter weftTerminalPrinter() {
             });
       };
 
-  // Declarative format and regionFormat rules.
+  // Declarative container & structural rules.
   rules["builtin.module"] = PrintRule::format("");
   rules["func.func"] = PrintRule::format("");
   rules["func.return"] = PrintRule::format("");
   rules["weft_host.end"] = PrintRule::format("");
 
-  rules["weft_host.task_new"] = PrintRule::format(
-      "%$r0=\"weft_kernel.new\"(%$0) <{{initialized=true}}>:({in_type})->{val_type}");
-  rules["weft_host.task_unary"] = PrintRule::format(
-      "%$r0=\"weft_kernel.unary\"(%$0) <{{kind=\"{kind}\"}}>:({val_type})->{val_type}");
-  rules["weft_host.task_reduce"] = PrintRule::format(
-      "%$r0=\"weft_kernel.reduce\"(%$0) <{{axis={axis}:i64,kind=\"{kind}\"}}>:({in_type})->{val_type}");
-  rules["weft_host.task_scan_yield"] =
-      PrintRule::format("\"weft_kernel.scan_yield\"(%$0):({val_type})->()");
-  rules["weft_host.task_local_shape"] = PrintRule::format(
-      "%$r0=\"weft_kernel.local_shape\"(%$0) <{{id={id}:i64}}>:(index)->index");
-  rules["weft_host.task_dynamic_iota"] = PrintRule::format(
-      "%$r0=\"weft_kernel.iota\"(%$0) <{{start=0:i64,end=-1:i64}}>:(index)->{val_type}");
-  rules["weft_host.task_iota"] = PrintRule::format(
-      "%$r0=\"weft_kernel.iota\"() <{{end={end}:i64,start={start}:i64}}>:()->{val_type}");
-  rules["weft_host.task_local_alloc"] = PrintRule::format(
-      "%$r0=\"weft_kernel.local_alloc\"() <{{alignment={alignment}:i64,elements={elements}:i64}}>:()->{ptr_type}");
-  rules["weft_host.task_ptr_atomic"]=PrintRule::format("%$r0=\"weft_kernel.pointer_atomic\"(%$0,%$1,%$2,%$3,%$4) <{{kind=\"{kind}\",ordering=\"{ordering}\",scope=\"sys\"}}>:(!weft_kernel.pointer<si32>,si64,i1,si32,si32)->si32");
-  enterLocal("weft_host.task_bind_atomic_view",[](const LocalOpView &v,PrintContext &c){
-    unsigned rank=(v.numOperands()-1)/2;
-    SmallVector<std::string> args,types{"!weft_kernel.pointer<si32>"};
-    for(unsigned i=0;i<v.numOperands();++i){args.push_back(irId(v.operand(i)));if(i)types.push_back("index");}
-    auto n=std::to_string(rank);
-    c.line(irId(v.result(0))+"=\"weft_kernel.bind_view\"("+llvm::join(args,",")+") <{operandSegmentSizes=array<i32:1,"+n+","+n+">}>:("+llvm::join(types,",")+")->"+v.attrOfType<StringAttr>("view_type").str());
-    return llvm::Error::success();
-  });
-  rules["weft_host.task_atomic_rmw"] = PrintRule::format(
-      "%$r0=\"weft_kernel.atomic_rmw\"(%$0,%$1) <{{kind=\"{kind}\",ordering=\"{ordering}\"}}>:({val_type},{slice_type})->{val_type}");
-  enterLocal("weft_host.task_binary", [](const LocalOpView &view, PrintContext &c) {
-    std::string flags;
-    if (auto attr = view.attrOfType<Attribute>("fastmath")) {
-      llvm::raw_string_ostream os(flags);
-      os << " {fastmath = " << attr << "}";
-    }
-    c.line(irId(view.result(0)) + "=\"weft_kernel.binary\"(" + irId(view.operand(0)) +
-           "," + irId(view.operand(1)) + ") <{kind=\"" + view.attrOfType<StringAttr>("kind").str() +
-           "\"}>" + flags + ":(" + view.attrOfType<StringAttr>("lhs_type").str() + "," +
-           view.attrOfType<StringAttr>("rhs_type").str() + ")->" + view.attrOfType<StringAttr>("val_type").str());
-    return llvm::Error::success();
-  });
-  rules["weft_host.task_compare"] = PrintRule::format(
-      "%$r0=\"weft_kernel.compare\"(%$0,%$1) <{{predicate=\"{predicate}\"}}>:({lhs_type},{rhs_type})->{val_type}");
-  rules["weft_host.task_assume"] =
-      PrintRule::format("\"weft_kernel.assume\"(%$0):(i1)->()");
-  rules["weft_host.task_reshape"] = PrintRule::format(
-      "%$r0=\"weft_kernel.reshape\"(%$0) "
-      "<{{order=array<i64:{order}>}}>:({in_type})->{val_type}");
-  rules["weft_host.task_cast"] = PrintRule::format(
-      "%$r0=\"weft_kernel.{op_kind}\"(%$0):({in_type})->{val_type}");
-  rules["weft_host.task_field"] = PrintRule::format(
-      "%$r0=\"weft_kernel.field\"(%$0) <{{name=\"{field_name}\"}}>:({in_type})->{val_type}");
-  rules["weft_host.task_fold2"] =
-      PrintRule::format("%$r0=\"weft_kernel.fold2\"(%$0):({in_type})->{val_type}");
-  enterLocal("weft_host.task_extract",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               std::string sels =
-                   "\"" + view.attrOfType<StringAttr>("selector").str() + "\"";
-               if (view.attr("keep_columns"))
-                 sels += ",\"all\"";
-               c.line(irId(view.result(0)) + "=\"weft_kernel.extract\"(" +
-                      irId(view.operand(0)) + "," + irId(view.operand(1)) +
-                      ") <{selectors=[" + sels + "]}>:(" +
-                      view.attrOfType<StringAttr>("in_type").str() + "," +
-                      view.attrOfType<StringAttr>("point_type").str() + ")->" +
-                      view.attrOfType<StringAttr>("val_type").str());
-               return llvm::Error::success();
-             });
-  rules["weft_host.task_lookup"] = PrintRule::format(
-      "%$r0=\"weft_kernel.lookup\"(%$0,%$1) <{{bounds=\"{bounds}\"}}>:({table_type},{idx_type})->{val_type}");
-  enterLocal("weft_host.task_handoff",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               SmallVector<std::string, 4> ops, tys;
-               for (unsigned i = 0; i < view.numOperands(); ++i) {
-                 ops.push_back(irId(view.operand(i)));
-                 tys.push_back("si32");
-               }
-               c.line("\"weft_kernel.handoff\"(" + llvm::join(ops, ",") +
-                      "):(" + llvm::join(tys, ",") + ")->()");
-               return llvm::Error::success();
-             });
-  rules["weft_host.task_commit"] = PrintRule::format(
-      "\"weft_kernel.commit\"(%$0,%$1):({val_type},{slice_type})->()");
-
-  rules["arith.addi"] = PrintRule::format("const int64_t $r0 = $0 + $1;");
-  rules["arith.subi"] = PrintRule::format("const int64_t $r0 = $0 - $1;");
-  rules["arith.muli"] = PrintRule::format("const int64_t $r0 = $0 * $1;");
-  rules["arith.divsi"] = PrintRule::format("const int64_t $r0 = $0 / $1;");
-  rules["arith.remsi"] = PrintRule::format("const int64_t $r0 = $0 % $1;");
-  rules["arith.addf"] = PrintRule::format("const float $r0 = $0 + $1;");
-  rules["arith.subf"] = PrintRule::format("const float $r0 = $0 - $1;");
-  rules["arith.mulf"] = PrintRule::format("const float $r0 = $0 * $1;");
-  rules["arith.extf"] = PrintRule::format("const float $r0 = expand_bf($0);");
-  rules["arith.truncf"] =
-      PrintRule::format("const uint16_t $r0 = narrow_bf($0);");
-  rules["arith.minimumf"] =
-      PrintRule::format("const float $r0 = min_ieee($0, $1);");
-  rules["math.exp"] = PrintRule::format("const float $r0 = expf($0);");
-
-  auto substVals = [](StringRef raw, const LocalOpView &view) -> std::string {
-    if (view.numOperands() == 0 || raw.find('$') == StringRef::npos)
-      return raw.str();
-    std::string out;
-    out.reserve(raw.size() + 16);
-    for (size_t i = 0; i < raw.size();) {
-      if (raw[i] == '$' && i + 1 < raw.size() &&
-          std::isdigit(static_cast<unsigned char>(raw[i + 1]))) {
-        size_t j = i + 1;
-        while (j < raw.size() &&
-               std::isdigit(static_cast<unsigned char>(raw[j])))
-          ++j;
-        unsigned idx = std::stoul(raw.substr(i + 1, j - (i + 1)).str());
-        out += view.operand(idx);
-        i = j;
-      } else {
-        out.push_back(raw[i++]);
-      }
-    }
-    return out;
-  };
-
-  rules["weft_host.host_guard_return"] =
-      PrintRule::format("if ({cond}) return {code};");
-
-  enterLocal("weft_host.host_guard_continue",
-             [substVals](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               c.line("if (" +
-                      substVals(view.attrOfType<StringAttr>("cond").getValue(),
-                                view) +
-                      ") continue;");
-               return llvm::Error::success();
-             });
-
-  rules["weft_host.host_if"] = PrintRule::local(
-      [substVals](const LocalOpView &view, PrintPoint at,
-                  PrintContext &c) -> llvm::Error {
-        if (at == PrintPoint::Enter)
-          c.line("if (" +
-                 substVals(view.attrOfType<StringAttr>("cond").getValue(),
-                           view) +
-                 ") {");
-        else if (at == PrintPoint::BeginBlock)
-          c.indent++;
-        else if (at == PrintPoint::EndBlock) {
-          c.indent--;
-          c.line("}");
-        }
-        return llvm::Error::success();
-      });
-
-  rules["weft_host.host_for"] = PrintRule::local(
-      [substVals](const LocalOpView &view, PrintPoint at,
-                  PrintContext &c) -> llvm::Error {
-        if (at == PrintPoint::Enter) {
-          std::string iv = view.attrOfType<StringAttr>("iv").str();
-          std::string lb =
-              substVals(view.attrOfType<StringAttr>("lb").getValue(), view);
-          std::string ub =
-              substVals(view.attrOfType<StringAttr>("ub").getValue(), view);
-          std::string st =
-              substVals(view.attrOfType<StringAttr>("step").getValue(), view);
-          c.line("for (int64_t " + iv + "=" + lb + "; " + iv + "<" + ub + "; " +
-                 iv + "+=" + st + ") {");
-        } else if (at == PrintPoint::BeginBlock) {
-          c.indent++;
-        } else if (at == PrintPoint::EndBlock) {
-          c.indent--;
-          c.line("}");
-        }
-        return llvm::Error::success();
-      });
-
-  rules["weft_host.host_while"] = PrintRule::local(
-      [substVals](const LocalOpView &view, PrintPoint at,
-                  PrintContext &c) -> llvm::Error {
-        if (at == PrintPoint::Enter)
-          c.line("while (" +
-                 substVals(view.attrOfType<StringAttr>("cond").getValue(),
-                           view) +
-                 ") {");
-        else if (at == PrintPoint::BeginBlock)
-          c.indent++;
-        else if (at == PrintPoint::EndBlock) {
-          c.indent--;
-          c.line("}");
-        }
-        return llvm::Error::success();
-      });
-
-  enterLocal("weft_host.host_let_i64",
-             [substVals](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto mut = view.attrOfType<BoolAttr>("is_mut");
-               std::string prefix =
-                   (mut && mut.getValue()) ? "int64_t " : "const int64_t ";
-               c.line(prefix + view.attrOfType<StringAttr>("name").str() +
-                      " = " +
-                      substVals(view.attrOfType<StringAttr>("expr").getValue(),
-                                view) +
-                      ";");
-               return llvm::Error::success();
-             });
-
-  enterLocal("weft_host.host_def_i64",
-             [substVals](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto mut = view.attrOfType<BoolAttr>("is_mut");
-               std::string prefix =
-                   (mut && mut.getValue()) ? "int64_t " : "const int64_t ";
-               c.line(prefix + view.result(0).str() + " = " +
-                      substVals(view.attrOfType<StringAttr>("expr").getValue(),
-                                view) +
-                      ";");
-               return llvm::Error::success();
-             });
-
-  enterLocal("weft_host.host_ptr_offset",
-             [substVals](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               std::string cTy = view.attrOfType<StringAttr>("c_type").str();
-               std::string name = view.attrOfType<StringAttr>("name").str();
-               std::string base = substVals(
-                   view.attrOfType<StringAttr>("base_expr").getValue(), view);
-               std::string off = substVals(
-                   view.attrOfType<StringAttr>("offset_expr").getValue(), view);
-               c.line(cTy + " *" + name + " = (" + cTy + "*)(" + base +
-                      ") + (" + off + ");");
-               return llvm::Error::success();
-             });
-
-  // Strictly local rules (only LocalOpView, zero Operation& access).
   auto programRule = PrintRule::local(
       [](const LocalOpView &, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginRegion) {
@@ -350,12 +217,7 @@ TerminalPrinter weftTerminalPrinter() {
   rules["weft_host.row_program"] = programRule;
   rules["weft_host.owner_program"] = programRule;
 
-  enterLocal("weft_host.encoding_decl",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               c.line(formatEncodingDecl(view));
-               return llvm::Error::success();
-             });
-
+  // ---------------- Region 0 ("task.weftir") Local Ops ----------------
   rules["weft_host.task_kernel"] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {
@@ -366,11 +228,11 @@ TerminalPrinter weftTerminalPrinter() {
           auto aliasModes = view.attrOfType<DenseI64ArrayAttr>("arg_aliases");
           auto shapeSymsAttr = view.attrOfType<ArrayAttr>("shape_symbols");
           auto strided = view.attrOfType<DenseI64ArrayAttr>("strided_slots");
-          SmallVector<std::string> names, effects, aliases, params, stridedNames,
-              symLiterals, symNames;
+          SmallVector<std::string> names, effects, aliases, params,
+              stridedNames, symLiterals, symNames;
           if (shapeSymsAttr) {
             for (Attribute a : shapeSymsAttr) {
-              std::string s = cast<StringAttr>(a).str();
+              std::string s = cast<FlatSymbolRefAttr>(a).getValue().str();
               symNames.push_back(s);
               symLiterals.push_back("\"" + s + "\"");
             }
@@ -390,15 +252,20 @@ TerminalPrinter weftTerminalPrinter() {
                                     : "\"read\"");
             }
             aliases.push_back(aliasModes ? std::to_string(aliasModes[i]) : "0");
-            params.push_back(irId(bArgs[i]) + ":" +
-                             cast<StringAttr>(vTypes[i]).str());
+            Type vt = cast<TypeAttr>(vTypes[i]).getValue();
+            params.push_back(irId(bArgs[i]) + ":" + formatWeftType(vt));
           }
           for (int64_t idx : strided.asArrayRef())
             stridedNames.push_back("\"a" + std::to_string(idx) + "\"");
 
-          c.line("\"weft_kernel.kernel\"() <{sym_name=\"" +
-                 view.attrOfType<StringAttr>("sym_name").str() + "\",source=\"" +
-                 view.attrOfType<StringAttr>("source").str() + "\",arg_names=[" +
+          StringRef symName =
+              view.attrOfType<FlatSymbolRefAttr>("sym").getValue();
+          StringRef srcDesc =
+              symName == "matrix_panel" ? "CPU output panel"
+              : symName == "row_task"   ? "CPU row interval"
+                                        : "independent ordered owners";
+          c.line("\"weft_kernel.kernel\"() <{sym_name=\"" + symName.str() +
+                 "\",source=\"" + srcDesc.str() + "\",arg_names=[" +
                  llvm::join(names, ",") + "],arg_access=[" +
                  llvm::join(effects, ",") + "],arg_alias_sets=array<i64:" +
                  llvm::join(aliases, ",") + ">,shape_symbols=[" +
@@ -426,8 +293,8 @@ TerminalPrinter weftTerminalPrinter() {
 
   enterLocal("weft_host.task_const",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto lit = view.attrOfType<StringAttr>("lit").str();
-               auto ty = view.attrOfType<StringAttr>("val_type").str();
+               std::string lit = formatWeftConstLiteral(view.attr("value"));
+               std::string ty = formatWeftType(view.resultType(0));
                std::string r0 = irId(view.result(0));
                if (ty == "index")
                  c.line(r0 + "=arith.constant " + lit + ":index");
@@ -435,16 +302,255 @@ TerminalPrinter weftTerminalPrinter() {
                  c.line(r0 + "=\"weft_kernel.constant\"() <{value=" + lit +
                         "}>:()->i1");
                else
-                 c.line(r0 + "=\"weft_kernel.constant\"() <{value=" + lit + ":" +
-                        ty + "}>:()->" + ty);
+                 c.line(r0 + "=\"weft_kernel.constant\"() <{value=" + lit +
+                        ":" + ty + "}>:()->" + ty);
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_new",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line(irId(view.result(0)) + "=\"weft_kernel.new\"(" +
+                      irId(view.operand(0)) + ") <{initialized=true}>:(" +
+                      formatWeftType(view.operandType(0)) + ")->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_unary",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string vTy = formatWeftType(view.resultType(0));
+               c.line(irId(view.result(0)) + "=\"weft_kernel.unary\"(" +
+                      irId(view.operand(0)) + ") <{kind=\"" +
+                      view.attrOfType<StringAttr>("kind").str() + "\"}>:(" +
+                      vTy + ")->" + vTy);
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_binary",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string flags;
+               if (auto attr = view.attrOfType<Attribute>("fastmath")) {
+                 llvm::raw_string_ostream os(flags);
+                 os << " {fastmath = " << attr << "}";
+               }
+               c.line(irId(view.result(0)) + "=\"weft_kernel.binary\"(" +
+                      irId(view.operand(0)) + "," + irId(view.operand(1)) +
+                      ") <{kind=\"" +
+                      view.attrOfType<StringAttr>("kind").str() + "\"}>" +
+                      flags + ":(" + formatWeftType(view.operandType(0)) + "," +
+                      formatWeftType(view.operandType(1)) + ")->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_compare",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line(irId(view.result(0)) + "=\"weft_kernel.compare\"(" +
+                      irId(view.operand(0)) + "," + irId(view.operand(1)) +
+                      ") <{predicate=\"" +
+                      view.attrOfType<StringAttr>("predicate").str() +
+                      "\"}>:(" + formatWeftType(view.operandType(0)) + "," +
+                      formatWeftType(view.operandType(1)) + ")->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  rules["weft_host.task_assume"] =
+      PrintRule::format("\"weft_kernel.assume\"(%$0):(i1)->()");
+
+  enterLocal("weft_host.task_select",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line(irId(view.result(0)) + "=\"weft_kernel.select\"(" +
+                      irId(view.operand(0)) + "," + irId(view.operand(1)) +
+                      "," + irId(view.operand(2)) + "):(" +
+                      formatWeftType(view.operandType(0)) + "," +
+                      formatWeftType(view.operandType(1)) + "," +
+                      formatWeftType(view.operandType(2)) + ")->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_cast",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line(irId(view.result(0)) + "=\"weft_kernel." +
+                      view.attrOfType<StringAttr>("op_kind").str() + "\"(" +
+                      irId(view.operand(0)) + "):(" +
+                      formatWeftType(view.operandType(0)) + ")->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_reduce",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               int64_t axis = view.attrOfType<IntegerAttr>("axis").getInt();
+               c.line(irId(view.result(0)) + "=\"weft_kernel.reduce\"(" +
+                      irId(view.operand(0)) + ") <{axis=" +
+                      std::to_string(axis) + ":i64,kind=\"" +
+                      view.attrOfType<StringAttr>("kind").str() + "\"}>:(" +
+                      formatWeftType(view.operandType(0)) + ")->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  rules["weft_host.task_scan"] = PrintRule::local(
+      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+        std::string vTy = formatWeftType(view.resultType(0));
+        if (at == PrintPoint::BeginBlock) {
+          auto bArgs = view.blockArguments();
+          std::string eTy = formatWeftType(view.blockArgumentTypes()[0]);
+          int64_t axis = view.attrOfType<IntegerAttr>("axis").getInt();
+          bool rev = view.attrOfType<BoolAttr>("reverse").getValue();
+          c.line(irId(view.result(0)) + "=\"weft_kernel.scan\"(" +
+                 irId(view.operand(0)) + ") <{axis=" + std::to_string(axis) +
+                 ":i64,reverse=" + (rev ? "true" : "false") + "}> ({");
+          c.line("^bb0(" + irId(bArgs[0]) + ":" + eTy + "," + irId(bArgs[1]) +
+                 ":" + eTy + "):");
+          c.indent++;
+        } else if (at == PrintPoint::EndBlock) {
+          c.indent--;
+          c.line("}):(" + vTy + ")->" + vTy);
+        }
+        return llvm::Error::success();
+      });
+
+  enterLocal("weft_host.task_scan_yield",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line("\"weft_kernel.scan_yield\"(" + irId(view.operand(0)) +
+                      "):(" + formatWeftType(view.operandType(0)) + ")->()");
+               return llvm::Error::success();
+             });
+
+  rules["weft_host.task_local_shape"] = PrintRule::format(
+      "%$r0=\"weft_kernel.local_shape\"(%$0) <{{id={id}:i64}}>:(index)->index");
+
+  enterLocal("weft_host.task_dynamic_iota",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line(irId(view.result(0)) + "=\"weft_kernel.iota\"(" +
+                      irId(view.operand(0)) +
+                      ") <{start=0:i64,end=-1:i64}>:(index)->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_iota",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               int64_t start = view.attrOfType<IntegerAttr>("start").getInt();
+               int64_t end = view.attrOfType<IntegerAttr>("end").getInt();
+               c.line(irId(view.result(0)) + "=\"weft_kernel.iota\"() <{end=" +
+                      std::to_string(end) + ":i64,start=" +
+                      std::to_string(start) + ":i64}>:()->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_local_alloc",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               int64_t elems =
+                   view.attrOfType<IntegerAttr>("elements").getInt();
+               int64_t align =
+                   view.attrOfType<IntegerAttr>("alignment").getInt();
+               c.line(irId(view.result(0)) +
+                      "=\"weft_kernel.local_alloc\"() <{alignment=" +
+                      std::to_string(align) + ":i64,elements=" +
+                      std::to_string(elems) + ":i64}>:()->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  rules["weft_host.task_ptr_atomic"] = PrintRule::format(
+      "%$r0=\"weft_kernel.pointer_atomic\"(%$0,%$1,%$2,%$3,%$4) "
+      "<{{kind=\"{kind}\",ordering=\"{ordering}\",scope=\"sys\"}}>:"
+      "(!weft_kernel.pointer<si32>,si64,i1,si32,si32)->si32");
+
+  enterLocal("weft_host.task_bind_atomic_view",
+             [](const LocalOpView &v, PrintContext &c) -> llvm::Error {
+               unsigned rank = (v.numOperands() - 1) / 2;
+               SmallVector<std::string> args,
+                   types{"!weft_kernel.pointer<si32>"};
+               for (unsigned i = 0; i < v.numOperands(); ++i) {
+                 args.push_back(irId(v.operand(i)));
+                 if (i)
+                   types.push_back("index");
+               }
+               std::string n = std::to_string(rank);
+               c.line(irId(v.result(0)) + "=\"weft_kernel.bind_view\"(" +
+                      llvm::join(args, ",") +
+                      ") <{operandSegmentSizes=array<i32:1," + n + "," + n +
+                      ">}>:(" + llvm::join(types, ",") + ")->" +
+                      formatWeftType(v.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_atomic_rmw",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string vTy = formatWeftType(view.resultType(0));
+               c.line(irId(view.result(0)) + "=\"weft_kernel.atomic_rmw\"(" +
+                      irId(view.operand(0)) + "," + irId(view.operand(1)) +
+                      ") <{kind=\"" +
+                      view.attrOfType<StringAttr>("kind").str() +
+                      "\",ordering=\"" +
+                      view.attrOfType<StringAttr>("ordering").str() +
+                      "\"}>:(" + vTy + "," +
+                      formatWeftType(view.operandType(1)) + ")->" + vTy);
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_reshape",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               auto ord = view.attrOfType<DenseI64ArrayAttr>("order");
+               SmallVector<std::string, 4> ordStrs;
+               for (int64_t x : ord.asArrayRef())
+                 ordStrs.push_back(std::to_string(x));
+               c.line(irId(view.result(0)) + "=\"weft_kernel.reshape\"(" +
+                      irId(view.operand(0)) + ") <{order=array<i64:" +
+                      llvm::join(ordStrs, ",") + ">}>:(" +
+                      formatWeftType(view.operandType(0)) + ")->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_extract",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string sels =
+                   "\"" + view.attrOfType<StringAttr>("selector").str() + "\"";
+               if (view.attr("keep_columns"))
+                 sels += ",\"all\"";
+               c.line(irId(view.result(0)) + "=\"weft_kernel.extract\"(" +
+                      irId(view.operand(0)) + "," + irId(view.operand(1)) +
+                      ") <{selectors=[" + sels + "]}>:(" +
+                      formatWeftType(view.operandType(0)) + "," +
+                      formatWeftType(view.operandType(1)) + ")->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_lookup",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line(irId(view.result(0)) + "=\"weft_kernel.lookup\"(" +
+                      irId(view.operand(0)) + "," + irId(view.operand(1)) +
+                      ") <{bounds=\"" +
+                      view.attrOfType<StringAttr>("bounds").str() + "\"}>:(" +
+                      formatWeftType(view.operandType(0)) + "," +
+                      formatWeftType(view.operandType(1)) + ")->" +
+                      formatWeftType(view.resultType(0)));
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.task_commit",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line("\"weft_kernel.commit\"(" + irId(view.operand(0)) + "," +
+                      irId(view.operand(1)) + "):(" +
+                      formatWeftType(view.operandType(0)) + "," +
+                      formatWeftType(view.operandType(1)) + ")->()");
                return llvm::Error::success();
              });
 
   enterLocal("weft_host.task_slice",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto vTy = view.attrOfType<StringAttr>("view_type").str();
-               auto slTy = view.attrOfType<StringAttr>("slice_type").str();
-               auto vlTy = view.attrOfType<StringAttr>("val_type").str();
+               std::string vTy = formatWeftType(view.operandType(0));
+               std::string slTy = formatWeftType(
+                   view.attrOfType<TypeAttr>("slice_type").getValue());
+               std::string vlTy = formatWeftType(view.resultType(0));
                bool admit = view.attrOfType<BoolAttr>("admit").getValue();
                SmallVector<std::string> sels, argNames, argTys{vTy};
                for (Attribute a : view.attrOfType<ArrayAttr>("selectors"))
@@ -461,15 +567,15 @@ TerminalPrinter weftTerminalPrinter() {
                       llvm::join(sels, ",") + "]}>:(" +
                       llvm::join(argTys, ",") + ")->" + slTy);
                if (admit)
-                 c.line(resId + "=\"weft_kernel.admit\"(" + slId + "):(" + slTy +
-                        ")->" + vlTy);
+                 c.line(resId + "=\"weft_kernel.admit\"(" + slId + "):(" +
+                        slTy + ")->" + vlTy);
                return llvm::Error::success();
              });
 
   enterLocal("weft_host.task_subview",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto slTy = view.attrOfType<StringAttr>("slice_type").str();
-               auto vlTy = view.attrOfType<StringAttr>("val_type").str();
+               std::string slTy = formatWeftType(view.operandType(0));
+               std::string vlTy = formatWeftType(view.resultType(0));
                bool admit = view.attrOfType<BoolAttr>("admit").getValue();
                std::string resId = irId(view.result(0));
                std::string subId = admit ? (resId + "_s") : resId;
@@ -536,27 +642,6 @@ TerminalPrinter weftTerminalPrinter() {
                return llvm::Error::success();
              });
 
-  rules["weft_host.task_scan"] = PrintRule::local(
-      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
-        auto eTy = view.attrOfType<StringAttr>("elem_type").str();
-        auto vTy = view.attrOfType<StringAttr>("val_type").str();
-        if (at == PrintPoint::BeginBlock) {
-          auto bArgs = view.blockArguments();
-          int64_t axis = view.attrOfType<IntegerAttr>("axis").getInt();
-          bool rev = view.attrOfType<BoolAttr>("reverse").getValue();
-          c.line(irId(view.result(0)) + "=\"weft_kernel.scan\"(" +
-                 irId(view.operand(0)) + ") <{axis=" + std::to_string(axis) +
-                 ":i64,reverse=" + (rev ? "true" : "false") + "}> ({");
-          c.line("^bb0(" + irId(bArgs[0]) + ":" + eTy + "," + irId(bArgs[1]) +
-                 ":" + eTy + "):");
-          c.indent++;
-        } else if (at == PrintPoint::EndBlock) {
-          c.indent--;
-          c.line("}):(" + vTy + ")->" + vTy);
-        }
-        return llvm::Error::success();
-      });
-
   auto ptrIdxMaskTypes =
       [](StringRef vTy) -> std::pair<std::string, std::string> {
     if (vTy.starts_with("!weft_kernel.value<")) {
@@ -573,8 +658,8 @@ TerminalPrinter weftTerminalPrinter() {
   enterLocal("weft_host.task_ptr_load",
              [ptrIdxMaskTypes](const LocalOpView &view,
                                PrintContext &c) -> llvm::Error {
-               auto pTy = view.attrOfType<StringAttr>("ptr_type").str();
-               auto vTy = view.attrOfType<StringAttr>("val_type").str();
+               std::string pTy = formatWeftType(view.operandType(0));
+               std::string vTy = formatWeftType(view.resultType(0));
                auto [offTy, mskTy] = ptrIdxMaskTypes(vTy);
                c.line(irId(view.result(0)) + "=\"weft_kernel.pointer_load\"(" +
                       irId(view.operand(0)) + "," + irId(view.operand(1)) +
@@ -587,8 +672,8 @@ TerminalPrinter weftTerminalPrinter() {
   enterLocal("weft_host.task_ptr_store",
              [ptrIdxMaskTypes](const LocalOpView &view,
                                PrintContext &c) -> llvm::Error {
-               auto pTy = view.attrOfType<StringAttr>("ptr_type").str();
-               auto vTy = view.attrOfType<StringAttr>("val_type").str();
+               std::string pTy = formatWeftType(view.operandType(0));
+               std::string vTy = formatWeftType(view.operandType(3));
                auto [offTy, mskTy] = ptrIdxMaskTypes(vTy);
                c.line("\"weft_kernel.pointer_store\"(" + irId(view.operand(0)) +
                       "," + irId(view.operand(1)) + "," +
@@ -598,31 +683,15 @@ TerminalPrinter weftTerminalPrinter() {
                return llvm::Error::success();
              });
 
-  enterLocal("weft_host.task_select",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto vTy = view.attrOfType<StringAttr>("val_type").str();
-               auto tAttr = view.attrOfType<StringAttr>("true_type");
-               auto fAttr = view.attrOfType<StringAttr>("false_type");
-               std::string tTy = tAttr ? tAttr.str() : vTy;
-               std::string fTy = fAttr ? fAttr.str() : vTy;
-               c.line(irId(view.result(0)) + "=\"weft_kernel.select\"(" +
-                      irId(view.operand(0)) + "," + irId(view.operand(1)) +
-                      "," + irId(view.operand(2)) + "):(" +
-                      view.attrOfType<StringAttr>("cond_type").str() + "," +
-                      tTy + "," + fTy + ")->" + vTy);
-               return llvm::Error::success();
-             });
-
   enterLocal("weft_host.task_contract",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto kind = view.attrOfType<StringAttr>("kind").getValue();
-               auto vTy = view.attrOfType<StringAttr>("val_type").str();
-               auto inTys = view.attrOfType<ArrayAttr>("in_types");
+               std::string vTy = formatWeftType(view.resultType(0));
                std::string resId = irId(view.result(0));
                if (kind == "fma") {
                  std::string prodId = resId + "_m";
-                 std::string tB = cast<StringAttr>(inTys[1]).str();
-                 std::string tA = cast<StringAttr>(inTys[2]).str();
+                 std::string tB = formatWeftType(view.operandType(1));
+                 std::string tA = formatWeftType(view.operandType(2));
                  c.line(prodId + "=\"weft_kernel.binary\"(" +
                         irId(view.operand(1)) + "," + irId(view.operand(2)) +
                         ") <{kind=\"mul\"}>:(" + tB + "," + tA + ")->" + vTy);
@@ -635,39 +704,53 @@ TerminalPrinter weftTerminalPrinter() {
                for (int64_t x :
                     view.attrOfType<DenseI64ArrayAttr>("over").asArrayRef())
                  ov.push_back(std::to_string(x));
+               std::string accStr = formatWeftType(
+                   view.attrOfType<TypeAttr>("acc_type").getValue());
                std::string attrs =
                    "over=array<i64:" + llvm::join(ov, ",") + ">,acc_type=" +
-                   view.attrOfType<StringAttr>("acc_type").str() + ",engine=\"" +
+                   accStr + ",engine=\"" +
                    view.attrOfType<StringAttr>("engine").str() + "\"";
                if (view.attrOfType<BoolAttr>("allow_subnormal_ftz").getValue())
                  attrs += ",allow_subnormal_ftz=true";
                c.line(resId + "=\"weft_kernel." + kind.str() + "\"(" +
                       irId(view.operand(0)) + "," + irId(view.operand(1)) +
                       ") <{" + attrs + "}>:(" +
-                      cast<StringAttr>(inTys[0]).str() + "," +
-                      cast<StringAttr>(inTys[1]).str() + ")->" + vTy);
+                      formatWeftType(view.operandType(0)) + "," +
+                      formatWeftType(view.operandType(1)) + ")->" + vTy);
                return llvm::Error::success();
              });
 
-  rules["weft_host.task_while"]=PrintRule::local([](const LocalOpView &v,PrintPoint point,PrintContext &c)->llvm::Error{
-    auto types=v.attrOfType<ArrayAttr>("iter_types");auto tuple=irId(v.result(0))+"_t";
-    if(point==PrintPoint::BeginBlock){
-      SmallVector<std::string> init,params,tys,args;
-      for(auto [i,blockArg]:llvm::enumerate(v.blockArguments())){
-        auto arg=irId(blockArg),ty=cast<StringAttr>(types[i]).str();
-        args.push_back(arg+"_test");init.push_back(args.back()+"="+irId(v.operand(i)));tys.push_back(ty);params.push_back(arg+":"+ty);
-      }
-      auto sig=llvm::join(tys,",");
-      c.line(tuple+":"+std::to_string(v.numResults())+"=scf.while ("+llvm::join(init,",")+") : ("+sig+")->("+sig+") {");
-      c.line("scf.condition("+args.front()+") "+llvm::join(args,",")+" : "+sig);
-      c.line("} do {");c.line("^bb0("+llvm::join(params,",")+"):");
-      ++c.indent;
-    }else if(point==PrintPoint::EndBlock){--c.indent;c.line("}");emitTupleUnpack(c,v,tuple,types);}
-    return llvm::Error::success();
-  });
+  rules["weft_host.task_while"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint point, PrintContext &c) -> llvm::Error {
+        std::string tuple = irId(v.result(0)) + "_t";
+        if (point == PrintPoint::BeginBlock) {
+          SmallVector<std::string> init, params, tys, args;
+          for (auto [i, blockArg] : llvm::enumerate(v.blockArguments())) {
+            std::string arg = irId(blockArg);
+            std::string ty = formatWeftType(v.resultType(i));
+            args.push_back(arg + "_test");
+            init.push_back(args.back() + "=" + irId(v.operand(i)));
+            tys.push_back(ty);
+            params.push_back(arg + ":" + ty);
+          }
+          std::string sig = llvm::join(tys, ",");
+          c.line(tuple + ":" + std::to_string(v.numResults()) + "=scf.while (" +
+                 llvm::join(init, ",") + ") : (" + sig + ")->(" + sig + ") {");
+          c.line("scf.condition(" + args.front() + ") " +
+                 llvm::join(args, ",") + " : " + sig);
+          c.line("} do {");
+          c.line("^bb0(" + llvm::join(params, ",") + "):");
+          ++c.indent;
+        } else if (point == PrintPoint::EndBlock) {
+          --c.indent;
+          c.line("}");
+          emitTupleUnpack(c, v, tuple);
+        }
+        return llvm::Error::success();
+      });
+
   rules["weft_host.task_for"] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
-        auto iterTys = view.attrOfType<ArrayAttr>("iter_types");
         if (at == PrintPoint::BeginBlock) {
           auto bArgs = view.blockArguments();
           std::string iv = irId(bArgs[0]);
@@ -679,10 +762,10 @@ TerminalPrinter weftTerminalPrinter() {
                    " {");
           } else {
             SmallVector<std::string> carries, tys;
-            for (size_t i = 0; i < iterTys.size(); ++i) {
+            for (unsigned i = 0; i < view.numResults(); ++i) {
               carries.push_back(irId(bArgs[1 + i]) + "=" +
                                 irId(view.operand(3 + i)));
-              tys.push_back(cast<StringAttr>(iterTys[i]).str());
+              tys.push_back(formatWeftType(view.resultType(i)));
             }
             if (view.numResults() == 1) {
               c.line(irId(view.result(0)) + "=scf.for " + iv + "=" + lb +
@@ -703,7 +786,7 @@ TerminalPrinter weftTerminalPrinter() {
           c.line("}");
           if (view.numResults() > 1) {
             std::string tup = irId(view.result(0)) + "_t";
-            emitTupleUnpack(c, view, tup, iterTys);
+            emitTupleUnpack(c, view, tup);
           }
         }
         return llvm::Error::success();
@@ -711,10 +794,9 @@ TerminalPrinter weftTerminalPrinter() {
 
   rules["weft_host.task_if"] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
-        auto resTys = view.attrOfType<ArrayAttr>("res_types");
         SmallVector<std::string> tys;
-        for (Attribute a : resTys)
-          tys.push_back(cast<StringAttr>(a).str());
+        for (unsigned i = 0; i < view.numResults(); ++i)
+          tys.push_back(formatWeftType(view.resultType(i)));
         bool hasElse = view.numRegions() > 1 && view.numBlocks(1) > 0;
         if (at == PrintPoint::Enter) {
           if (view.numResults() == 0) {
@@ -745,7 +827,7 @@ TerminalPrinter weftTerminalPrinter() {
             c.line("}");
             if (view.numResults() > 1) {
               std::string tup = irId(view.result(0)) + "_t";
-              emitTupleUnpack(c, view, tup, resTys);
+              emitTupleUnpack(c, view, tup);
             }
           }
         }
@@ -757,76 +839,149 @@ TerminalPrinter weftTerminalPrinter() {
                if (view.numOperands() == 0)
                  return llvm::Error::success();
                SmallVector<std::string> vals, tys;
-               for (unsigned i = 0; i < view.numOperands(); ++i)
+               for (unsigned i = 0; i < view.numOperands(); ++i) {
                  vals.push_back(irId(view.operand(i)));
-               for (Attribute a : view.attrOfType<ArrayAttr>("val_types"))
-                 tys.push_back(cast<StringAttr>(a).str());
+                 tys.push_back(formatWeftType(view.operandType(i)));
+               }
                c.line("scf.yield " + llvm::join(vals, ",") + ":" +
                       llvm::join(tys, ","));
                return llvm::Error::success();
              });
 
-  rules["weft_host.task_subquant_level"] = PrintRule::local(
-      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
-        auto domNumAttr = view.attrOfType<IntegerAttr>("domain_num");
-        int64_t domNum = domNumAttr ? domNumAttr.getInt() : 1;
-        std::string spec = "\"subquant." + std::to_string(domNum) + "\"," +
-                           std::to_string(domNum) + ",0,3,\"blocks\",\"exact\"";
-        std::string domTy = "!weft_kernel.domain<" + spec + ">";
-        std::string ptTy = "!weft_kernel.point<<" + spec + ">>";
-        std::string base = irId(view.result(0));
-        unsigned nCarry = view.numResults();
-        if (at == PrintPoint::BeginBlock) {
-          auto bArgs = view.blockArguments();
-          c.line(base + "_e=arith.constant 256:index");
-          c.line(base + "_s=arith.constant 32:index");
-          c.line(base + "_c=arith.ceildivui " + base + "_e," + base + "_s:index");
-          c.line(base + "_d=\"weft_kernel.domain\"(" + irId(view.operand(0)) +
-                 "," + base + "_e," + base + "_s," + base +
-                 "_c):(!weft_kernel.domain<\"root\",0,-1,0,\"root\",\"exact\">,"
-                 "index,index,index)->" +
-                 domTy);
-          SmallVector<std::string, 4> inOps, blkHdr{irId(bArgs[0]) + ":" + ptTy};
-          for (unsigned i = 0; i < nCarry; ++i) {
-            inOps.push_back(irId(view.operand(1 + i)));
-            blkHdr.push_back(irId(bArgs[1 + i]) + ":si32");
-          }
-          std::string resPack =
-              nCarry > 1 ? (base + "_p:" + std::to_string(nCarry))
-                         : (base + "_p");
-          c.line(resPack + "=\"weft_kernel.level\"(" + base + "_d," +
-                 llvm::join(inOps, ",") + ") ({^bb0(%b0:" + ptTy +
-                 "):\n\"weft_kernel.births_yield\"():()->()\n},"
-                 "{^bb0(%b1:" +
-                 ptTy + "):\n\"weft_kernel.births_yield\"():()->()\n},"
-                 "{^bb0(" +
-                 llvm::join(blkHdr, ",") + "):");
-          c.indent++;
-        } else if (at == PrintPoint::EndBlock) {
-          c.indent--;
-          SmallVector<std::string, 5> inTys{domTy}, outTys;
-          for (unsigned i = 0; i < nCarry; ++i) {
-            inTys.push_back("si32");
-            outTys.push_back("si32");
-          }
-          std::string outSig =
-              nCarry > 1 ? ("(" + llvm::join(outTys, ",") + ")") : "si32";
-          c.line("}):(" + llvm::join(inTys, ",") + ")->" + outSig);
-          c.line(base + "_z=\"weft_kernel.constant\"() <{value=0:si32}>:()->si32");
-          for (unsigned i = 0; i < nCarry; ++i) {
-            std::string src =
-                nCarry > 1 ? (base + "_p#" + std::to_string(i)) : (base + "_p");
-            c.line(irId(view.result(i)) + "=\"weft_kernel.binary\"(" + src +
-                   "," + base + "_z) <{kind=\"add\"}>:(si32,si32)->si32");
-          }
-        }
-        return llvm::Error::success();
-      });
-
   // ---------------- Region 1 ("host.c") Local Ops ----------------
+  rules["arith.addi"] = PrintRule::format("const int64_t $r0 = $0 + $1;");
+  rules["arith.subi"] = PrintRule::format("const int64_t $r0 = $0 - $1;");
+  rules["arith.muli"] = PrintRule::format("const int64_t $r0 = $0 * $1;");
+  rules["arith.divsi"] = PrintRule::format("const int64_t $r0 = $0 / $1;");
+  rules["arith.remsi"] = PrintRule::format("const int64_t $r0 = $0 % $1;");
+  rules["arith.minsi"] =
+      PrintRule::format("const int64_t $r0 = ($0 < $1) ? $0 : $1;");
+  rules["arith.maxsi"] =
+      PrintRule::format("const int64_t $r0 = ($0 > $1) ? $0 : $1;");
+  enterLocal("arith.andi",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string cTy =
+                   view.resultType(0).isInteger(1) ? "int" : "int64_t";
+               c.line("const " + cTy + " " + view.result(0).str() + " = (" +
+                      view.operand(0).str() + ") & (" + view.operand(1).str() +
+                      ");");
+               return llvm::Error::success();
+             });
+  enterLocal("arith.ori",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string cTy =
+                   view.resultType(0).isInteger(1) ? "int" : "int64_t";
+               c.line("const " + cTy + " " + view.result(0).str() + " = (" +
+                      view.operand(0).str() + ") | (" + view.operand(1).str() +
+                      ");");
+               return llvm::Error::success();
+             });
+  enterLocal("arith.xori",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string cTy =
+                   view.resultType(0).isInteger(1) ? "int" : "int64_t";
+               c.line("const " + cTy + " " + view.result(0).str() + " = (" +
+                      view.operand(0).str() + ") ^ (" + view.operand(1).str() +
+                      ");");
+               return llvm::Error::success();
+             });
+  enterLocal("arith.cmpi",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               auto pred = static_cast<arith::CmpIPredicate>(
+                   view.attrOfType<IntegerAttr>("predicate").getInt());
+               StringRef opStr = "==";
+               bool isUns = false;
+               switch (pred) {
+               case arith::CmpIPredicate::eq:
+                 opStr = "==";
+                 break;
+               case arith::CmpIPredicate::ne:
+                 opStr = "!=";
+                 break;
+               case arith::CmpIPredicate::slt:
+                 opStr = "<";
+                 break;
+               case arith::CmpIPredicate::sle:
+                 opStr = "<=";
+                 break;
+               case arith::CmpIPredicate::sgt:
+                 opStr = ">";
+                 break;
+               case arith::CmpIPredicate::sge:
+                 opStr = ">=";
+                 break;
+               case arith::CmpIPredicate::ult:
+                 opStr = "<";
+                 isUns = true;
+                 break;
+               case arith::CmpIPredicate::ule:
+                 opStr = "<=";
+                 isUns = true;
+                 break;
+               case arith::CmpIPredicate::ugt:
+                 opStr = ">";
+                 isUns = true;
+                 break;
+               case arith::CmpIPredicate::uge:
+                 opStr = ">=";
+                 isUns = true;
+                 break;
+               }
+               std::string castPfx = isUns ? "(uint64_t)" : "(int64_t)";
+               c.line("const int " + view.result(0).str() + " = (" + castPfx +
+                      "(" + view.operand(0).str() + ") " + opStr.str() + " " +
+                      castPfx + "(" + view.operand(1).str() + "));");
+               return llvm::Error::success();
+             });
+  enterLocal("arith.select",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string cTy = cHostScalarType(view.resultType(0));
+               c.line("const " + cTy + " " + view.result(0).str() + " = (" +
+                      view.operand(0).str() + ") ? (" + view.operand(1).str() +
+                      ") : (" + view.operand(2).str() + ");");
+               return llvm::Error::success();
+             });
+  rules["arith.addf"] = PrintRule::format("const float $r0 = $0 + $1;");
+  rules["arith.subf"] = PrintRule::format("const float $r0 = $0 - $1;");
+  rules["arith.mulf"] = PrintRule::format("const float $r0 = $0 * $1;");
+  rules["arith.divf"] = PrintRule::format("const float $r0 = $0 / $1;");
+  rules["arith.extf"] = PrintRule::format("const float $r0 = expand_bf($0);");
+  rules["arith.truncf"] =
+      PrintRule::format("const uint16_t $r0 = narrow_bf($0);");
+  rules["arith.minimumf"] =
+      PrintRule::format("const float $r0 = min_ieee($0, $1);");
+  rules["arith.maximumf"] = PrintRule::format(
+      "const float $r0 = isnan($0) ? $0 : (isnan($1) ? $1 : fmaxf($0, $1));");
+  rules["arith.minnumf"] = PrintRule::format("const float $r0 = fminf($0, $1);");
+  rules["arith.maxnumf"] = PrintRule::format("const float $r0 = fmaxf($0, $1);");
+  enterLocal("arith.uitofp",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               Type inTy = view.operandType(0);
+               std::string dstTy = cHostScalarType(view.resultType(0));
+               std::string srcCast =
+                   inTy.isInteger(1) ? "(unsigned int)" : "(uint64_t)";
+               c.line("const " + dstTy + " " + view.result(0).str() + " = (" +
+                      dstTy + ")(" + srcCast + "(" + view.operand(0).str() +
+                      "));");
+               return llvm::Error::success();
+             });
+  enterLocal("arith.sitofp",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string dstTy = cHostScalarType(view.resultType(0));
+               c.line("const " + dstTy + " " + view.result(0).str() + " = (" +
+                      dstTy + ")((int64_t)(" + view.operand(0).str() + "));");
+               return llvm::Error::success();
+             });
+  rules["math.exp"] = PrintRule::format("const float $r0 = expf($0);");
+  rules["math.exp2"] = PrintRule::format("const float $r0 = exp2f($0);");
+  rules["math.log"] = PrintRule::format("const float $r0 = logf($0);");
+
   enterLocal("arith.constant",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               if (auto fa = view.attrOfType<FloatAttr>("value")) {
+               if (auto ba = view.attrOfType<BoolAttr>("value")) {
+                 c.line("const int " + view.result(0).str() + " = " +
+                        (ba.getValue() ? "1" : "0") + ";");
+               } else if (auto fa = view.attrOfType<FloatAttr>("value")) {
                  llvm::SmallString<24> num;
                  fa.getValue().toString(num);
                  std::string s = num.str().str();
@@ -834,9 +989,14 @@ TerminalPrinter weftTerminalPrinter() {
                    s += ".0";
                  c.line("const float " + view.result(0).str() + " = " + s + "f;");
                } else {
-                 int64_t val = view.attrOfType<IntegerAttr>("value").getInt();
-                 c.line("const int64_t " + view.result(0).str() + " = " +
-                        std::to_string(val) + "LL;");
+                 auto ia = view.attrOfType<IntegerAttr>("value");
+                 if (ia.getType().isInteger(1)) {
+                   c.line("const int " + view.result(0).str() + " = " +
+                          (ia.getValue().getBoolValue() ? "1" : "0") + ";");
+                 } else {
+                   c.line("const int64_t " + view.result(0).str() + " = " +
+                          std::to_string(ia.getInt()) + "LL;");
+                 }
                }
                return llvm::Error::success();
              });
@@ -857,6 +1017,95 @@ TerminalPrinter weftTerminalPrinter() {
                }
                c.line("const " + cTy + " " + view.result(0).str() + " = " +
                       llvm::join(terms, " + ") + ";");
+               return llvm::Error::success();
+             });
+
+  rules["weft_host.host_omp_tid"] =
+      PrintRule::format("const int64_t $r0 = intent_omp_tid();");
+  rules["weft_host.host_omp_nth"] =
+      PrintRule::format("const int64_t $r0 = intent_omp_nth();");
+  rules["weft_host.host_status_nonzero"] = PrintRule::format(
+      "const int $r0 = (__atomic_load_n(&intent_status, __ATOMIC_RELAXED) != 0);");
+  rules["weft_host.host_guard_return"] =
+      PrintRule::format("if ($0) return {code};");
+  rules["weft_host.host_guard_continue"] =
+      PrintRule::format("if ($0) continue;");
+  rules["weft_host.host_assign"] = PrintRule::format("$0 = $1;");
+  enterLocal("weft_host.host_init_partial",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               int64_t elems =
+                   view.attrOfType<IntegerAttr>("elements").getInt();
+               std::string r = view.result(0).str();
+               c.line("float *" + r + " = (float *)(" + view.operand(0).str() +
+                      ");");
+               c.line("__builtin_memset(" + r + ", 0, " +
+                      std::to_string(elems) + "ULL * sizeof(float));");
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.host_def_i64",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               auto mut = view.attrOfType<BoolAttr>("is_mut");
+               std::string prefix =
+                   (mut && mut.getValue()) ? "int64_t " : "const int64_t ";
+               c.line(prefix + view.result(0).str() + " = " +
+                      view.operand(0).str() + ";");
+               return llvm::Error::success();
+             });
+
+  rules["weft_host.host_if"] = PrintRule::local(
+      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+        if (at == PrintPoint::Enter)
+          c.line("if (" + view.operand(0).str() + ") {");
+        else if (at == PrintPoint::BeginBlock)
+          c.indent++;
+        else if (at == PrintPoint::EndBlock) {
+          c.indent--;
+          c.line("}");
+        }
+        return llvm::Error::success();
+      });
+
+  rules["weft_host.host_for"] = PrintRule::local(
+      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+        if (at == PrintPoint::BeginBlock) {
+          std::string iv = view.blockArguments()[0];
+          std::string lb = view.operand(0).str();
+          std::string ub = view.operand(1).str();
+          std::string st = view.operand(2).str();
+          c.line("for (int64_t " + iv + "=" + lb + "; " + iv + "<" + ub + "; " +
+                 iv + "+=" + st + ") {");
+          c.indent++;
+        } else if (at == PrintPoint::EndBlock) {
+          c.indent--;
+          c.line("}");
+        }
+        return llvm::Error::success();
+      });
+
+  rules["weft_host.host_while"] = PrintRule::local(
+      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+        if (at == PrintPoint::Enter)
+          c.line("while (" + view.operand(0).str() + " < " +
+                 view.operand(1).str() + ") {");
+        else if (at == PrintPoint::BeginBlock)
+          c.indent++;
+        else if (at == PrintPoint::EndBlock) {
+          c.indent--;
+          c.line("}");
+        }
+        return llvm::Error::success();
+      });
+
+  enterLocal("weft_host.host_ptr_offset",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               Type elemTy = view.attrOfType<TypeAttr>("elem_type").getValue();
+               bool isConst = view.attrOfType<BoolAttr>("is_const").getValue();
+               std::string cTy =
+                   (isConst ? "const " : "") + cHostScalarType(elemTy);
+               c.line(cTy + " *" + view.result(0).str() + " = (" + cTy + "*)(" +
+                      view.operand(0).str() + ") + (" + view.operand(1).str() +
+                      ");");
                return llvm::Error::success();
              });
 
@@ -913,9 +1162,6 @@ TerminalPrinter weftTerminalPrinter() {
           c.line("  free(p);");
           c.line("}");
 
-          if (view.attrOfType<BoolAttr>("uses_q8k").getValue()) {
-            intentdsl::cpu::emitPackQ8KHelperC(c);
-          }
           if (view.attrOfType<BoolAttr>("uses_bf16_math").getValue() ||
               view.attrOfType<BoolAttr>("uses_f16_math").getValue()) {
             c.line("#if defined(__x86_64__)");
@@ -1069,32 +1315,28 @@ TerminalPrinter weftTerminalPrinter() {
                 qSpecs.push_back(sp);
             intentdsl::cpu::emitQuantHostHelpersC(qSpecs, c);
           }
-
-          auto ext = view.attrOfType<DenseI64ArrayAttr>("extents");
-          auto tl = view.attrOfType<DenseI64ArrayAttr>("tile");
           c.line("static _Thread_local char g_intent_last_error[512];");
           c.line("const char *intent_last_error(void) { return g_intent_last_error; }");
-          c.line("int32_t intent_entry(" +
-                 view.attrOfType<StringAttr>("params").str() + ") {");
+        } else if (at == PrintPoint::BeginBlock) {
+          SmallVector<std::string, 4> unused;
+          std::string paramStr =
+              formatHostEntryParams(view, /*voidPointers=*/true, unused);
+          c.line("int32_t intent_entry(" + paramStr + ") {");
           c.indent++;
-          c.line("const int64_t M=" + std::to_string(ext[0]) +
-                 ", N=" + std::to_string(ext[1]) + ", K=" +
-                 std::to_string(ext[2]) + ", G=" + std::to_string(ext[3]) + ";");
-          c.line("const int64_t mr=" + std::to_string(tl[0]) +
-                 ", nr=" + std::to_string(tl[1]) + ";");
-          c.line("const int64_t mb=mr>0?(M+mr-1)/mr:0, nc=nr>0?(N+nr-1)/nr:0, jobs=G*mb*nc;");
           c.line("int32_t intent_status = 0;");
           c.line("char intent_err_buf[512]; intent_err_buf[0] = 0;");
           c.line("g_intent_last_error[0] = 0;");
-          c.line("(void)rows; (void)columns; (void)grain; (void)panel;");
+          for (const std::string &u : unused)
+            c.line("(void)" + u + ";");
           if (view.attrOfType<BoolAttr>("uses_mx8_math").getValue())
             c.line("ensure_mx8_tables();");
-          for (const auto *sp : qSpecs)
-            c.line("ensure_quant_tables_" +
-                   intentdsl::cpu::sanitizeQuantIdent(sp->name) + "();");
-          c.indent--;
-        } else if (at == PrintPoint::BeginBlock) {
-          c.indent++;
+          if (auto qfs = view.attrOfType<ArrayAttr>("quant_formats")) {
+            for (Attribute a : qfs)
+              if (const auto *sp = intentdsl::kir::lookupQuantFormat(
+                      cast<StringAttr>(a).getValue()))
+                c.line("ensure_quant_tables_" +
+                       intentdsl::cpu::sanitizeQuantIdent(sp->name) + "();");
+          }
         } else if (at == PrintPoint::EndBlock) {
           c.line("if (intent_status != 0) { memcpy(g_intent_last_error, intent_err_buf, sizeof(g_intent_last_error)); g_intent_last_error[sizeof(g_intent_last_error) - 1] = 0; }");
           c.line("return intent_status;");
@@ -1106,24 +1348,26 @@ TerminalPrinter weftTerminalPrinter() {
 
   enterLocal("weft_host.host_alloc",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto name = view.attrOfType<StringAttr>("buf_name").str();
+               std::string name = view.result(0).str();
                auto place = view.attrOfType<StringAttr>("placement").getValue();
-               auto cType = view.attrOfType<StringAttr>("c_type").str();
-               auto count = view.attrOfType<StringAttr>("count_expr").str();
-               int wsSlot = (name == "left" || name == "a_tile") ? 0
-                            : (name == "rhs" || name == "b_grp") ? 1
-                            : name == "members"                  ? 2
-                                                                 : 3;
+               std::string cType = cHostScalarType(
+                   view.attrOfType<TypeAttr>("elem_type").getValue());
+               int64_t wsSlot =
+                   view.attrOfType<IntegerAttr>("ws_slot").getInt();
+               std::string count = view.operand(0).str();
                if (place == "invocation") {
                  c.line(cType + " *" + name + " = (" + cType +
                         "*)malloc((size_t)(" + count + ") * sizeof(" + cType +
                         "));");
                  std::string cleanup;
-                 for (auto prior : view.attrOfType<ArrayAttr>("cleanup"))
-                   cleanup += "free(" + cast<StringAttr>(prior).str() + "); ";
+                 for (unsigned i = 1; i < view.numOperands(); ++i)
+                   cleanup += "free(" + view.operand(i).str() + "); ";
                  c.line("if (!" + name + ") { " + cleanup + "return 2; }");
                } else if (place == "stack") {
-                 c.line("_Alignas(64) " + cType + " " + name + "[" + count +
+                 std::string cntExpr = count;
+                 if (auto sc = view.attrOfType<IntegerAttr>("static_count"))
+                   cntExpr = std::to_string(sc.getInt());
+                 c.line("_Alignas(64) " + cType + " " + name + "[" + cntExpr +
                         "];");
                } else if (place == "tls") {
                  c.line(cType + " *" + name + " = (" + cType +
@@ -1132,14 +1376,12 @@ TerminalPrinter weftTerminalPrinter() {
                  c.line("if (!" + name + ") { int32_t _ws_e = 0; __atomic_compare_exchange_n(&intent_status, &_ws_e, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }");
                } else {
                  std::string frees;
-                 for (Attribute a : view.attrOfType<ArrayAttr>("cleanup")) {
-                   std::string prev = cast<StringAttr>(a).str();
-                   int pSlot = prev == "left"      ? 0
-                               : prev == "rhs"     ? 1
-                               : prev == "members" ? 2
-                                                   : 3;
+                 auto cleanSlots =
+                     view.attrOfType<DenseI64ArrayAttr>("cleanup_slots");
+                 for (unsigned i = 1; i < view.numOperands(); ++i) {
+                   int64_t pSlot = cleanSlots ? cleanSlots[i - 1] : 3;
                    frees += "intent_ws_release(" + std::to_string(pSlot) +
-                            ", " + prev + ");";
+                            ", " + view.operand(i).str() + ");";
                  }
                  c.line(cType + " *" + name + " = (" + cType +
                         "*)intent_ws_acquire(" + std::to_string(wsSlot) +
@@ -1150,17 +1392,17 @@ TerminalPrinter weftTerminalPrinter() {
              });
 
   rules["weft_host.host_omp_parallel"] = PrintRule::local(
-      [substVals](const LocalOpView &view, PrintPoint at,
-                  PrintContext &c) -> llvm::Error {
+      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::Enter) {
-          std::string nt = view.attrOfType<StringAttr>("num_threads").str();
-          std::string ic = substVals(
-              view.attrOfType<StringAttr>("if_cond").getValue(), view);
+          bool hasNt =
+              view.attrOfType<BoolAttr>("has_num_threads").getValue();
+          bool hasIc = view.attrOfType<BoolAttr>("has_if_cond").getValue();
+          unsigned cur = 0;
           std::string pragma = "#pragma omp parallel";
-          if (!nt.empty())
-            pragma += " num_threads(" + nt + ")";
-          if (!ic.empty())
-            pragma += " if(" + ic + ")";
+          if (hasNt)
+            pragma += " num_threads(" + view.operand(cur++).str() + ")";
+          if (hasIc)
+            pragma += " if(" + view.operand(cur++).str() + ")";
           c.line(pragma);
           c.line("{");
         } else if (at == PrintPoint::BeginBlock) {
@@ -1175,25 +1417,31 @@ TerminalPrinter weftTerminalPrinter() {
       });
 
   rules["weft_host.host_omp_for"] = PrintRule::local(
-      [substVals](const LocalOpView &view, PrintPoint at,
-                  PrintContext &c) -> llvm::Error {
-        if (at == PrintPoint::Enter) {
+      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
+        if (at == PrintPoint::BeginBlock) {
           bool par = view.attrOfType<BoolAttr>("parallel").getValue();
           bool simd = view.attrOfType<BoolAttr>("simd").getValue();
           bool x86Simd = view.attrOfType<BoolAttr>("x86_simd").getValue();
+          bool hasNt =
+              view.attrOfType<BoolAttr>("has_num_threads").getValue();
+          bool hasIc = view.attrOfType<BoolAttr>("has_if_cond").getValue();
+          bool hasOrRed =
+              view.attrOfType<BoolAttr>("has_or_reduction").getValue();
           auto nwAttr = view.attrOfType<BoolAttr>("nowait");
           bool nowait = nwAttr && nwAttr.getValue();
           std::string sched = view.attrOfType<StringAttr>("schedule").str();
-          std::string nt = view.attrOfType<StringAttr>("num_threads").str();
-          std::string ic = substVals(
-              view.attrOfType<StringAttr>("if_cond").getValue(), view);
-          std::string iv = view.attrOfType<StringAttr>("iv").str();
-          std::string lb =
-              substVals(view.attrOfType<StringAttr>("lb").getValue(), view);
-          std::string ub =
-              substVals(view.attrOfType<StringAttr>("ub").getValue(), view);
-          std::string st =
-              substVals(view.attrOfType<StringAttr>("step").getValue(), view);
+          if (auto cs = view.attrOfType<IntegerAttr>("chunk_size"))
+            sched += ", " + std::to_string(cs.getInt());
+
+          std::string iv = view.blockArguments()[0];
+          std::string lb = view.operand(0).str();
+          std::string ub = view.operand(1).str();
+          std::string st = view.operand(2).str();
+          unsigned cur = 3;
+          std::string nt = hasNt ? view.operand(cur++).str() : "";
+          std::string ic = hasIc ? view.operand(cur++).str() : "";
+          std::string orVar = hasOrRed ? view.operand(cur++).str() : "";
+
           if (simd) {
             if (x86Simd) {
               c.line("#if defined(__x86_64__)");
@@ -1203,8 +1451,13 @@ TerminalPrinter weftTerminalPrinter() {
               c.line("#pragma omp simd");
             }
           } else if (par) {
-            std::string pragma = "#pragma omp parallel for" +
-                                 intentdsl::cpu::printArrayReduction(view, c);
+            std::string pragma = "#pragma omp parallel for";
+            if (auto layout =
+                    view.attrOfType<DenseI64ArrayAttr>("private_columns")) {
+              std::string pName = view.operand(cur++).str();
+              pragma += " reduction(+:" + pName + "[:" +
+                        std::to_string(layout[1]) + "])";
+            }
             if (!nt.empty())
               pragma += " num_threads(" + nt + ")";
             if (!sched.empty())
@@ -1216,15 +1469,14 @@ TerminalPrinter weftTerminalPrinter() {
             std::string pragma =
                 "#pragma omp for schedule(" +
                 (sched.empty() ? std::string("static") : sched) + ")";
-            if (auto reduction = view.attrOfType<StringAttr>("or_reduction"))
-              pragma += " reduction(|:" + reduction.str() + ")";
+            if (!orVar.empty())
+              pragma += " reduction(|:" + orVar + ")";
             if (nowait)
               pragma += " nowait";
             c.line(pragma);
           }
           c.line("for (int64_t " + iv + "=" + lb + "; " + iv + "<" + ub + "; " +
                  iv + "+=" + st + ") {");
-        } else if (at == PrintPoint::BeginBlock) {
           c.indent++;
         } else if (at == PrintPoint::EndBlock) {
           c.indent--;
@@ -1235,141 +1487,201 @@ TerminalPrinter weftTerminalPrinter() {
 
   enterLocal("weft_host.host_load_scalar",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               int64_t s = view.attrOfType<IntegerAttr>("slot").getInt();
-               std::string cTy = view.attrOfType<StringAttr>("c_type").str();
-               std::string idx =
-                   view.attrOfType<StringAttr>("index_expr").str();
-               std::string base = s >= 0 ? ("a" + std::to_string(s))
-                                         : ("wk_" + std::to_string(-1 - s));
-               c.line("const " + cTy + " " + view.result(0).str() +
-                      " = ((const " + cTy + "*)" + base + ")[" + idx + "];");
+               std::string elemTy = cHostScalarType(
+                   view.attrOfType<TypeAttr>("elem_type").getValue());
+               std::string resTy = cHostScalarType(view.resultType(0));
+               c.line("const " + resTy + " " + view.result(0).str() + " = (" +
+                      resTy + ")(((const " + elemTy + "*)(" +
+                      view.operand(0).str() + "))[" + view.operand(1).str() +
+                      "]);");
+               return llvm::Error::success();
+             });
+
+  enterLocal("weft_host.host_mx8_scale",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               c.line("const float " + view.result(0).str() +
+                      " = g_mx8_scale[((const uint8_t*)(" +
+                      view.operand(0).str() + "))[" + view.operand(1).str() +
+                      "]];");
                return llvm::Error::success();
              });
 
   enterLocal("weft_host.host_span_op",
-             [substVals](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto kind = view.attrOfType<StringAttr>("op").getValue();
-               std::string dst = substVals(
-                   view.attrOfType<StringAttr>("dst_expr").getValue(), view);
-               std::string src = substVals(
-                   view.attrOfType<StringAttr>("src_expr").getValue(), view);
-               std::string cnt = substVals(
-                   view.attrOfType<StringAttr>("count_expr").getValue(), view);
                int64_t eb = view.attrOfType<IntegerAttr>("elem_bytes").getInt();
                if (kind == "widen_bf16")
-                 c.line("widen_bf16_span(" + dst + ", " + src + ", " + cnt +
-                        ");");
+                 c.line("widen_bf16_span((float*)(" + view.operand(0).str() +
+                        "), (const uint16_t*)(" + view.operand(1).str() +
+                        "), " + view.operand(2).str() + ");");
                else if (kind == "widen_f16")
-                 c.line("widen_f16_span(" + dst + ", " + src + ", " + cnt +
-                        ");");
+                 c.line("widen_f16_span((float*)(" + view.operand(0).str() +
+                        "), (const uint16_t*)(" + view.operand(1).str() +
+                        "), " + view.operand(2).str() + ");");
                else if (kind == "widen_transpose_bf16")
-                 c.line("widen_transpose_bf16_panel(" + dst + ", " + src +
-                        ", K, valid, nr, " + cnt + ");");
+                 c.line("widen_transpose_bf16_panel((float*)(" +
+                        view.operand(0).str() + "), (const uint16_t*)(" +
+                        view.operand(1).str() + "), " + view.operand(2).str() +
+                        ", " + view.operand(3).str() + ", " +
+                        view.operand(4).str() + ", " + view.operand(5).str() +
+                        ");");
                else if (kind == "widen_transpose_f16")
-                 c.line("widen_transpose_f16_panel(" + dst + ", " + src +
-                        ", K, valid, nr, " + cnt + ");");
+                 c.line("widen_transpose_f16_panel((float*)(" +
+                        view.operand(0).str() + "), (const uint16_t*)(" +
+                        view.operand(1).str() + "), " + view.operand(2).str() +
+                        ", " + view.operand(3).str() + ", " +
+                        view.operand(4).str() + ", " + view.operand(5).str() +
+                        ");");
                else if (kind == "pack_transpose_u16")
-                 c.line("pack_transpose_u16_panel(" + dst + ", " + src +
-                        ", K, valid, nr, " + cnt + ");");
+                 c.line("pack_transpose_u16_panel((uint16_t*)(" +
+                        view.operand(0).str() + "), (const uint16_t*)(" +
+                        view.operand(1).str() + "), " + view.operand(2).str() +
+                        ", " + view.operand(3).str() + ", " +
+                        view.operand(4).str() + ", " + view.operand(5).str() +
+                        ");");
                else if (kind == "decode_quant_block_lhs") {
                  auto id = intentdsl::cpu::sanitizeQuantIdent(
                      view.attrOfType<StringAttr>("format").getValue());
-                 c.line("intent_decode_block_lhs_row_" + id + "(" + dst +
-                        ", " + src + ", " + cnt + ");");
+                 auto prm = view.attrOfType<DenseI64ArrayAttr>("params");
+                 c.line("intent_decode_block_lhs_row_" + id + "((float*)(" +
+                        view.operand(0).str() + "), (const uint8_t*)(" +
+                        view.operand(1).str() + "), " + std::to_string(prm[0]) +
+                        "LL, " + std::to_string(prm[1]) + "LL, (const void*)(" +
+                        view.operand(2).str() + "), " + std::to_string(prm[2]) +
+                        "LL, " + std::to_string(prm[3]) + ", " +
+                        view.operand(3).str() + ");");
                } else if (kind == "decode_quant_block_rhs") {
                  auto id = intentdsl::cpu::sanitizeQuantIdent(
                      view.attrOfType<StringAttr>("format").getValue());
-                 c.line("intent_decode_block_rhs_panel_" + id + "(" + dst +
-                        ", " + src + ", " + cnt + ");");
-               } else if (kind == "decode_quant_grouped_rhs") {
-                 auto id = intentdsl::cpu::sanitizeQuantIdent(
-                     view.attrOfType<StringAttr>("format").getValue());
-                 c.line("intent_decode_grouped_rhs_panel_" + id + "(" + dst +
-                        ", " + src + ", " + cnt + ");");
+                 auto prm = view.attrOfType<DenseI64ArrayAttr>("params");
+                 c.line("intent_decode_block_rhs_panel_" + id + "((float*)(" +
+                        view.operand(0).str() + "), (const uint8_t*)(" +
+                        view.operand(1).str() + "), " + std::to_string(prm[0]) +
+                        "LL, " + std::to_string(prm[1]) + "LL, " +
+                        std::to_string(prm[2]) + "LL, (const void*)(" +
+                        view.operand(2).str() + "), " + std::to_string(prm[3]) +
+                        "LL, " + std::to_string(prm[4]) + "LL, " +
+                        std::to_string(prm[5]) + ", " + std::to_string(prm[6]) +
+                        "LL, " + view.operand(3).str() + ", " +
+                        view.operand(4).str() + ", " + view.operand(5).str() +
+                        ", " + view.operand(6).str() + ");");
                } else if (kind == "memcpy")
-                 c.line("memcpy(" + dst + ", " + src + ", (size_t)(" + cnt +
-                        ") * " + std::to_string(eb) + "ULL);");
+                 c.line("memcpy(" + view.operand(0).str() + ", " +
+                        view.operand(1).str() + ", (size_t)(" +
+                        view.operand(2).str() + ") * " + std::to_string(eb) +
+                        "ULL);");
                else if (kind == "zero")
-                 c.line("memset(" + dst + ", 0, (size_t)(" + cnt + ") * " +
-                        std::to_string(eb) + "ULL);");
+                 c.line("memset(" + view.operand(0).str() + ", 0, (size_t)(" +
+                        view.operand(1).str() + ") * " + std::to_string(eb) +
+                        "ULL);");
                return llvm::Error::success();
              });
 
   enterLocal("weft_host.host_elem_op",
-             [substVals](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto kind = view.attrOfType<StringAttr>("op").getValue();
-               std::string dst = substVals(
-                   view.attrOfType<StringAttr>("dst_expr").getValue(), view);
-               std::string src = substVals(
-                   view.attrOfType<StringAttr>("src_expr").getValue(), view);
-               std::string aux = substVals(
-                   view.attrOfType<StringAttr>("aux_expr").getValue(), view);
                int64_t eb = view.attrOfType<IntegerAttr>("elem_bytes").getInt();
-               if (kind == "expand_bf")
-                 c.line(dst + " = expand_bf(" + src + ");");
-               else if (kind == "expand_f16")
-                 c.line(dst + " = expand_f16(" + src + ");");
-               else if (kind == "assign")
-                 c.line(dst + " = " + src + ";");
-               else if (kind == "memcpy")
-                 c.line("memcpy(" + dst + ", " + src + ", " +
-                        std::to_string(eb) + ");");
-               else if (kind == "pack_q8k")
-                 c.line("pack_q8_record(" + dst + ", " + src + ", " + aux +
+               if (kind == "memcpy") {
+                 c.line("memcpy(" + view.operand(0).str() + ", " +
+                        view.operand(1).str() + ", " + std::to_string(eb) +
                         ");");
-               else if (kind == "let_mx8_scale")
-                 c.line("const float " + dst + " = g_mx8_scale[" + src + "];");
-               else if (kind == "mx8_scale")
-                 c.line(dst + " = g_mx8_scale[" + src + "];");
-               else if (kind == "mx8_mul")
-                 c.line(dst + " = g_mx8_val[" + src + "] * " + aux + ";");
+                 return llvm::Error::success();
+               }
+               if (kind == "mx8_scale") {
+                 c.line("((float*)(" + view.operand(0).str() + "))[" +
+                        view.operand(1).str() +
+                        "] = g_mx8_scale[((const uint8_t*)(" +
+                        view.operand(2).str() + "))[" + view.operand(3).str() +
+                        "]];");
+                 return llvm::Error::success();
+               }
+               if (kind == "mx8_mul") {
+                 c.line("((float*)(" + view.operand(0).str() + "))[" +
+                        view.operand(1).str() +
+                        "] = g_mx8_val[((const uint8_t*)(" +
+                        view.operand(2).str() + "))[" + view.operand(3).str() +
+                        "]] * " + view.operand(4).str() + ";");
+                 return llvm::Error::success();
+               }
+               if (kind == "or_nonfinite_bf16") {
+                 std::string flg = view.operand(0).str();
+                 c.line(flg + " = " + flg + " | ((((const uint16_t*)(" +
+                        view.operand(1).str() + "))[" + view.operand(2).str() +
+                        "] & 0x7f80u) == 0x7f80u);");
+                 return llvm::Error::success();
+               }
+               std::string dstTy = cHostScalarType(
+                   view.attrOfType<TypeAttr>("dst_type").getValue());
+               std::string lhs = "((" + dstTy + "*)(" + view.operand(0).str() +
+                                 "))[" + view.operand(1).str() + "]";
+               if (view.numOperands() == 3) {
+                 c.line(lhs + " = " + view.operand(2).str() + ";");
+                 return llvm::Error::success();
+               }
+               std::string srcTy = cHostScalarType(
+                   view.attrOfType<TypeAttr>("src_type").getValue());
+               std::string rhs = "((const " + srcTy + "*)(" +
+                                 view.operand(2).str() + "))[" +
+                                 view.operand(3).str() + "]";
+               if (kind == "expand_bf")
+                 c.line(lhs + " = expand_bf(" + rhs + ");");
+               else if (kind == "expand_f16")
+                 c.line(lhs + " = expand_f16(" + rhs + ");");
+               else
+                 c.line(lhs + " = " + rhs + ";");
                return llvm::Error::success();
              });
 
   enterLocal("weft_host.host_panel_yield",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                bool wide = view.attrOfType<BoolAttr>("widen_bf16").getValue();
-               std::string dst = view.attrOfType<StringAttr>("dst_expr").str();
+               std::string dstTy = cHostScalarType(
+                   view.attrOfType<TypeAttr>("dst_type").getValue());
                std::string v = view.operand(0).str();
-               c.line(dst + " = " + (wide ? "expand_bf(" + v + ")" : v) + ";");
+               c.line("((" + dstTy + "*)(" + view.operand(1).str() + "))[" +
+                      view.operand(2).str() + "] = " +
+                      (wide ? "expand_bf(" + v + ")" : v) + ";");
                return llvm::Error::success();
              });
 
   enterLocal("weft_host.host_view_ptr",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               int64_t idx = view.attrOfType<IntegerAttr>("index").getInt();
-               auto ptrTy = view.attrOfType<StringAttr>("c_ptr_type").str();
-               auto base = view.attrOfType<StringAttr>("base_expr").str();
+               Type elemTy = view.attrOfType<TypeAttr>("elem_type").getValue();
+               bool isConst = view.attrOfType<BoolAttr>("is_const").getValue();
+               std::string ptrTy =
+                   (isConst ? "const " : "") + cHostScalarType(elemTy) + " *";
                int64_t byteOff =
                    view.attrOfType<IntegerAttr>("byte_offset").getInt();
+               std::string outN = view.result(0).str();
                if (view.attr("routed_temp")) {
-                 c.line("_Alignas(64) uint8_t routed_out[" +
-                        std::to_string(byteOff) + "]; " + ptrTy + "p" +
-                        std::to_string(idx) + " = (" + ptrTy + ")routed_out;");
+                 std::string tmpArr = "_rt_" + outN;
+                 c.line("_Alignas(64) uint8_t " + tmpArr + "[" +
+                        std::to_string(byteOff) + "]; " + ptrTy + outN +
+                        " = (" + ptrTy + ")" + tmpArr + ";");
                  return llvm::Error::success();
                }
+               std::string base = view.operand(0).str();
                std::string rawBase =
                    byteOff == 0
                        ? ("(" + ptrTy + ")(" + base + ")")
                        : ("(" + ptrTy + ")((const char*)(" + base + ") + " +
                           std::to_string(byteOff) + "LL)");
-               if (view.numOperands() > 0)
-                 c.line(ptrTy + "p" + std::to_string(idx) + " = " + rawBase +
-                        " + (ptrdiff_t)" + view.operand(0).str() + ";");
+               if (view.numOperands() > 1)
+                 c.line(ptrTy + outN + " = " + rawBase + " + (ptrdiff_t)" +
+                        view.operand(1).str() + ";");
                else
-                 c.line(ptrTy + "p" + std::to_string(idx) + " = " + rawBase +
-                        ";");
+                 c.line(ptrTy + outN + " = " + rawBase + ";");
                return llvm::Error::success();
              });
 
   enterLocal("weft_host.host_call_task",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               int64_t arity = view.attrOfType<IntegerAttr>("arity").getInt();
+               unsigned arity = view.numOperands() - 2;
                SmallVector<std::string> args;
-               for (int64_t i = 0; i < arity; ++i)
-                 args.push_back("p" + std::to_string(i));
-               args.push_back("(size_t)" + view.operand(0).str());
-               args.push_back("(size_t)" + view.operand(1).str());
+               for (unsigned i = 0; i < arity; ++i)
+                 args.push_back(view.operand(i).str());
+               args.push_back("(size_t)" + view.operand(arity).str());
+               args.push_back("(size_t)" + view.operand(arity + 1).str());
                for (int64_t st :
                     view.attrOfType<DenseI64ArrayAttr>("strides").asArrayRef())
                  args.push_back("(size_t)" + std::to_string(st) + "ULL");
@@ -1384,15 +1696,13 @@ TerminalPrinter weftTerminalPrinter() {
 
   enterLocal("weft_host.host_free",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               std::string name = view.attrOfType<StringAttr>("buf_name").str();
+               std::string name = view.operand(0).str();
                if (view.attr("invocation")) {
                  c.line("free(" + name + ");");
                  return llvm::Error::success();
                }
-               int wsSlot = (name == "left" || name == "a_tile") ? 0
-                            : (name == "rhs" || name == "b_grp") ? 1
-                            : name == "members"                  ? 2
-                                                                 : 3;
+               int64_t wsSlot =
+                   view.attrOfType<IntegerAttr>("ws_slot").getInt();
                c.line("intent_ws_release(" + std::to_string(wsSlot) + ", " +
                       name + ");");
                return llvm::Error::success();
@@ -1404,9 +1714,11 @@ TerminalPrinter weftTerminalPrinter() {
           c.line("#include <stddef.h>");
           c.line("#include <stdint.h>");
           c.line("#include \"task_bridge.h\"");
-          c.line("int32_t intent_entry(" +
-                 view.attrOfType<StringAttr>("params").str() + ") {");
         } else if (at == PrintPoint::BeginBlock) {
+          SmallVector<std::string, 4> unused;
+          std::string paramStr =
+              formatHostEntryParams(view, /*voidPointers=*/false, unused);
+          c.line("int32_t intent_entry(" + paramStr + ") {");
           c.indent++;
         } else if (at == PrintPoint::EndBlock) {
           c.line("return 0;");
@@ -1416,50 +1728,18 @@ TerminalPrinter weftTerminalPrinter() {
         return llvm::Error::success();
       });
 
-  enterLocal("weft_host.host_row_offset",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto mode = view.attrOfType<StringAttr>("mode").getValue();
-               auto dims = view.attrOfType<ArrayAttr>("dim_vars");
-               auto strides = view.attrOfType<ArrayAttr>("stride_vars");
-               std::string outN = view.result(0).str();
-               if (mode == "linear") {
-                 c.line("const int64_t " + outN + " = (" +
-                        view.operand(0).str() + ") * " +
-                        cast<StringAttr>(strides[0]).str() + ";");
-               } else if (mode == "tile2d") {
-                 c.line("const int64_t " + outN + " = (" +
-                        view.operand(0).str() + ") * " +
-                        cast<StringAttr>(strides[0]).str() + " + (" +
-                        view.operand(1).str() + ") * " +
-                        cast<StringAttr>(strides[1]).str() + ";");
-               } else {
-                 std::string row = view.operand(0).str();
-                 SmallVector<std::string> terms{"0LL"};
-                 for (int j = int(dims.size()) - 1; j >= 0; --j) {
-                   std::string dm = cast<StringAttr>(dims[j]).str();
-                   std::string st = cast<StringAttr>(strides[j]).str();
-                   terms.push_back("((" + row + ") % " + dm + ") * " + st);
-                   row = "(" + row + " / " + dm + ")";
-                 }
-                 c.line("const int64_t " + outN + " = " +
-                        llvm::join(terms, " + ") + ";");
-               }
-               return llvm::Error::success();
-             });
-
   enterLocal("weft_host.host_call_row_task",
-             [substVals](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               unsigned numSlots =
+                   view.attrOfType<IntegerAttr>("num_slots").getInt();
                SmallVector<std::string> args;
-               for (Attribute a : view.attrOfType<ArrayAttr>("slot_args"))
-                 args.push_back(cast<StringAttr>(a).str());
-               for (Attribute a : view.attrOfType<ArrayAttr>("shape_exprs"))
-                 args.push_back(
-                     "(size_t)(" +
-                     substVals(cast<StringAttr>(a).getValue(), view) + ")");
-               for (Attribute a : view.attrOfType<ArrayAttr>("stride_exprs"))
-                 args.push_back("(size_t)(" + cast<StringAttr>(a).str() + ")");
-               c.line(view.attrOfType<StringAttr>("sym_name").str() +
-                      "_instance(" + llvm::join(args, ", ") + ");");
+               for (unsigned i = 0; i < numSlots; ++i)
+                 args.push_back(view.operand(i).str());
+               for (unsigned i = numSlots; i < view.numOperands(); ++i)
+                 args.push_back("(size_t)(" + view.operand(i).str() + ")");
+               std::string sym =
+                   view.attrOfType<FlatSymbolRefAttr>("callee").getValue().str();
+               c.line(sym + "_instance(" + llvm::join(args, ", ") + ");");
                return llvm::Error::success();
              });
 
@@ -1472,6 +1752,7 @@ TerminalPrinter weftTerminalPrinter() {
                c.line("  memcpy(intent_error, message, sizeof(intent_error));");
                return llvm::Error::success();
              });
+
   rules["weft_host.host_owner_fn"] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         bool checked = bool(view.attr("checked_tasks"));
@@ -1486,28 +1767,25 @@ TerminalPrinter weftTerminalPrinter() {
             c.line("static _Thread_local char g_intent_last_error[512];");
             c.line("const char *intent_last_error(void) { return g_intent_last_error; }");
           }
-          c.line("int32_t intent_entry(" +
-                 view.attrOfType<StringAttr>("params").str() + ") {");
+        } else if (at == PrintPoint::BeginBlock) {
+          SmallVector<std::string, 4> unused;
+          std::string paramStr =
+              formatHostEntryParams(view, /*voidPointers=*/true, unused);
+          c.line("int32_t intent_entry(" + paramStr + ") {");
           c.indent++;
           if (checked) {
             c.line("int32_t intent_status = 0;");
             c.line("char intent_error[512] = {0};");
           }
-          c.line("const int64_t count = " +
-                 std::to_string(view.attrOfType<IntegerAttr>("owners").getInt()) +
-                 "LL, tile = " +
-                 std::to_string(view.attrOfType<IntegerAttr>("grain").getInt()) +
-                 "LL;");
-          c.line("(void)rows; (void)columns; (void)grain; (void)panel;");
-          c.indent--;
-        } else if (at == PrintPoint::BeginBlock) {
-          c.indent++;
+          for (const std::string &u : unused)
+            c.line("(void)" + u + ";");
         } else if (at == PrintPoint::EndBlock) {
           if (checked) {
             c.line("memcpy(g_intent_last_error, intent_error, sizeof(intent_error));");
             c.line("return intent_status;");
-          } else
+          } else {
             c.line("return 0;");
+          }
           c.indent--;
           c.line("}");
         }
@@ -1516,20 +1794,23 @@ TerminalPrinter weftTerminalPrinter() {
 
   enterLocal("weft_host.host_call_owner_task",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               unsigned numSlots =
+                   view.attrOfType<IntegerAttr>("num_slots").getInt();
+               bool emptyExt =
+                   view.attrOfType<BoolAttr>("empty_extent").getValue();
                SmallVector<std::string> args;
-               for (Attribute a : view.attrOfType<ArrayAttr>("slot_args"))
-                 args.push_back(cast<StringAttr>(a).str());
-               args.push_back("(size_t)(" + view.operand(0).str() + ")");
-               args.push_back("(size_t)(" + view.operand(1).str() + ")");
-               if (view.attrOfType<BoolAttr>("empty_extent").getValue())
+               for (unsigned i = 0; i < numSlots; ++i)
+                 args.push_back(view.operand(i).str());
+               args.push_back("(size_t)(" + view.operand(numSlots).str() + ")");
+               args.push_back("(size_t)(" + view.operand(numSlots + 1).str() +
+                              ")");
+               if (emptyExt)
                  args.push_back("(size_t)0ULL");
-               if (auto shapes = view.attrOfType<ArrayAttr>("extra_shape_args"))
-                 for (Attribute a : shapes)
-                   args.push_back("(size_t)(" + cast<StringAttr>(a).str() + ")");
-               for (Attribute a : view.attrOfType<ArrayAttr>("stride_exprs"))
-                 args.push_back("(size_t)(" + cast<StringAttr>(a).str() + ")");
-               c.line(view.attrOfType<StringAttr>("sym_name").str() +
-                      "_instance(" + llvm::join(args, ", ") + ");");
+               for (unsigned i = numSlots + 2; i < view.numOperands(); ++i)
+                 args.push_back("(size_t)(" + view.operand(i).str() + ")");
+               std::string sym =
+                   view.attrOfType<FlatSymbolRefAttr>("callee").getValue().str();
+               c.line(sym + "_instance(" + llvm::join(args, ", ") + ");");
                return llvm::Error::success();
              });
 

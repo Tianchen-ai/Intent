@@ -474,7 +474,7 @@ struct RowLowerer {
   }
   Value localVar(Type elemTy, StringRef extent) {
     return makeOp("local_var", {}, {ptrType(b.getContext(), elemTy, 2)},
-                  {b.getNamedAttr("extent", b.getStringAttr(extent))})
+                  {b.getNamedAttr("extent_symbol", b.getStringAttr(extent))})
         ->getResult(0);
   }
   Value loadAt(Value ptr, Value idx, Type resTy = {}) {
@@ -3447,7 +3447,7 @@ struct RowLowerer {
       } else if (code == "summary_identity") {
         mapped[op.getResult(0)] =
             makeOp("moment_array", {}, {momentArrayTuple(b.getContext())},
-                   {b.getNamedAttr("extent", b.getStringAttr("R"))})
+                   {b.getNamedAttr("extent_symbol", b.getStringAttr("R"))})
                 ->getResult(0);
       } else if (code == "identity") {
         continue;
@@ -3650,7 +3650,8 @@ struct RowLowerer {
     b.setInsertionPointToStart(sourcesBlk);
     for (auto &impl : neededImpls)
       makeOp("runtime_source", {}, {},
-             {b.getNamedAttr("implementation", b.getStringAttr(impl))});
+             {b.getNamedAttr("implementation",
+                             FlatSymbolRefAttr::get(b.getContext(), impl))});
 
     return success();
   }

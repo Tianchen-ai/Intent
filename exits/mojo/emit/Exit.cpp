@@ -79,7 +79,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
                      {8, 3 * v, 128, v},
                      {12, 2 * v, 128, v}};
   matrix->estimate = "exits/mojo::register-block";
-  matrix->records = {{8, 1, 256, v}, {16, 1, 256, v}, {64, 1, 256, v}};
   populateMojoMatrixContracts(*matrix, v);
   if (auto e = p.services.provide<intentdsl::cpu::MatrixMachine>(matrix))
     return e;
@@ -132,7 +131,6 @@ void bind(Unit &u) {
              ParityStatus::Implemented,
              {"exits/mojo::onednn-brgemm-f32", "exits/mojo::onednn-brgemm-f16",
               "exits/mojo::onednn-brgemm-bf16", "exits/mojo::onednn-brgemm-s8",
-              "exits/mojo::onednn-brgemm-u8s8",
               "levels/execution/cpu::contract-blocks"},
              "oneDNN 3.13+ BRGeMM / AMX / VNNI ukernel contraction"});
   addParity({"levels/execution/cpu::vnni-int8-contraction",
@@ -143,11 +141,9 @@ void bind(Unit &u) {
              "AVX-512 VNNI vpdpbusd signed-dot4 and AMX-INT8 BRGeMM contraction"});
   addParity({"levels/execution/cpu::q4k-packed-contraction",
              "x86",
-             ParityStatus::Implemented,
-             {"exits/mojo::q4k-vnni", "exits/mojo::q4k-simd",
-              "exits/mojo::onednn-brgemm-u8s8",
-              "levels/execution/cpu::contract-blocks"},
-             "GGUF Q4_K x Q8_K super-block VNNI, SIMD, and u8s8 BRGeMM contraction"});
+             ParityStatus::Unsupported,
+             {},
+             "Software quantization is expressed via orthogonal Python author primitives"});
   addParity({"levels/execution/cpu::ordered-owner-pairing",
              "x86",
              ParityStatus::Implemented,

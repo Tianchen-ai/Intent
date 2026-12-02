@@ -169,7 +169,7 @@ TerminalPrinter cutilePrinter() {
   p.operations["ct_src.runtime_source"] = PrintRule::local(
       [](const LocalOpView &v, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::Enter) {
-          auto impl = v.attrOfType<StringAttr>("implementation");
+          auto impl = v.attrOfType<FlatSymbolRefAttr>("implementation");
           if (!impl)
             return llvm::createStringError(
                 "missing runtime_source implementation");
@@ -471,6 +471,11 @@ TerminalPrinter cutilePrinter() {
   localExpr("arith.extui",[unsignedType](const LocalOpView &v){
     return "ct.astype(ct.astype("+v.operand(0).str()+","+unsignedType(v.operandType(0))+"),"+dtype(v.resultType(0))+")";
   });
+  localExpr("arith.uitofp",[unsignedType](const LocalOpView &v){
+    auto elem = getElementTypeOrSelf(v.operandType(0));
+    std::string u = elem.isInteger(1) ? "ct.uint8" : unsignedType(v.operandType(0));
+    return "ct.astype(ct.astype("+v.operand(0).str()+","+u+"),"+dtype(v.resultType(0))+")";
+  });
   for (auto [name,tok]:{std::pair{"arith.divui","//"},{"arith.remui","%"},{"arith.shrui",">>"}}) {
     localExpr(name,[tok,unsignedType](const LocalOpView &v) {
       auto u=unsignedType(v.operandType(0));
@@ -677,6 +682,75 @@ TerminalPrinter cutilePrinter() {
     return llvm::Error::success();
   };
   intentdsl::kir::registerElementwisePrinter(p, intentdsl::kir::MathTarget::CuTile);
+
+  p.forbidCodeStringAttrs = true;
+  p.allowEnumStringAttr("ct_src.tile_program", "calling_convention",
+                        {"matrix", "owners", "column_partials"});
+  p.allowEnumStringAttr("ct_src.rows", "step", {"rows"});
+  p.allowEnumStringAttr("ct_src.splat", "dimensions", {"ROWS", "WIDTH"});
+  p.allowEnumStringAttr(
+      "ct_src.map", "kind",
+      {"i32", "i64", "f32", "select", "ceildiv", "min", "add_rn", "mul_rn",
+       "and", "lt", "ge", "eq", "add", "sub", "mul", "floordiv"});
+  p.allowEnumStringAttr("ct_src.axis_reduce", "algebra", {"sum", "max"});
+  for (StringRef op : {"ct_src.reduce", "ct_src.identity", "ct_src.combine"})
+    p.allowEnumStringAttr(op, "algebra", {"sum", "max_num"});
+  for (StringRef op : {"ct_src.summary_identity", "ct_src.summary_merge"})
+    p.allowEnumStringAttr(op, "algebra", {"welford"});
+  p.allowEnumStringAttr("ct_src.tile_reduce", "algebra", {"sum", "max", "min"});
+  p.allowEnumStringAttr("ct_src.private_bin_store", "bin_mode",
+                        {"global-atomic"});
+  for (StringRef op : {"ct_src.atomic_bins", "ct_src.tile_atomic_fetch_add",
+                       "ct_src.tile_atomic_xchg"}) {
+    p.allowEnumStringAttr(op, "scope", {"workgroup", "device"});
+    p.allowEnumStringAttr(
+        op, "order", {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  }
+  p.allowEnumStringAttr("ct_src.atomic_add_at", "ordering",
+                        {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  p.allowEnumStringAttr("ct_src.tile_atomic_add", "order",
+                        {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  p.allowEnumStringAttr("ct_src.tile_scalar_cas", "ordering",
+                        {"relaxed", "acquire", "release", "acq_rel"});
+  p.allowEnumStringAttr(
+      "ct_src.tile_atomic_value", "kind",
+      {"add", "store", "load", "compare_exchange", "exchange", "and", "or",
+       "xor", "min", "max"});
+  p.allowEnumStringAttr("ct_src.tile_atomic_value", "ordering",
+                        {"relaxed", "acquire", "release", "acq_rel"});
+  p.allowEnumStringAttr("ct_src.tile_read", "eviction_policy",
+                        {"evict_first", "evict_last"});
+  p.allowEnumStringAttr("ct_src.scaled_mma", "format",
+                        {"e2m1", "e4m3", "e5m2"});
+  for (StringRef op : {"ct_src.div", "arith.divf"})
+    p.allowEnumStringAttr(op, "ct_src.division", {"rn", "approx"});
+  p.allowEnumStringAttr("scf.for", "ct_src.loop_kind",
+                        {"range_i32", "range_const", "while"});
+  const std::initializer_list<StringRef> denormalModes = {
+      "ieee",
+      "preserve-sign",
+      "positive-zero",
+      "dynamic",
+      "ieee,ieee",
+      "ieee,preserve-sign",
+      "ieee,positive-zero",
+      "ieee,dynamic",
+      "preserve-sign,ieee",
+      "preserve-sign,preserve-sign",
+      "preserve-sign,positive-zero",
+      "preserve-sign,dynamic",
+      "positive-zero,ieee",
+      "positive-zero,preserve-sign",
+      "positive-zero,positive-zero",
+      "positive-zero,dynamic",
+      "dynamic,ieee",
+      "dynamic,preserve-sign",
+      "dynamic,positive-zero",
+      "dynamic,dynamic"};
+  for (StringRef op :
+       {"arith.addf", "arith.subf", "arith.mulf", "arith.divf", "math.exp",
+        "math.exp2", "ct_src.add", "ct_src.sub", "ct_src.mul", "ct_src.div"})
+    p.allowEnumStringAttr(op, "denormal-fp-math", denormalModes);
   return p;
 }
 } // namespace CI_UNIT_NAMESPACE

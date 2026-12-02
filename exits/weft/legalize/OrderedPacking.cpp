@@ -1,42 +1,41 @@
 #include "Ordered.h"
+#include "../ir/WeftTypes.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/StringExtras.h"
 #include <numeric>
 
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
+using intentdsl::wefthost::makeTypedWeftTaskOp;
+using intentdsl::wefthost::WeftType;
+using intentdsl::wefthost::WeftTypeKind;
+
 namespace {
-std::string list(ArrayRef<int64_t> xs) {
-  SmallVector<std::string> s;
-  for (auto x : xs)
-    s.push_back(std::to_string(x));
-  return llvm::join(s, ",");
+WeftType panelWeftType(MLIRContext *ctx, WeftTypeKind kind,
+                       ArrayRef<int64_t> shape, ArrayRef<int64_t> axes) {
+  return WeftType::get(ctx, kind, BFloat16Type::get(ctx), shape, axes);
 }
-std::string panelType(StringRef kind, ArrayRef<int64_t> shape,
-                      ArrayRef<int64_t> axes) {
-  return ("!weft_kernel." + kind + "<" +
-          (kind == "value" ? "bf16"
-                           : "!weft_kernel.encoding<\"bf16\",\"dense\",\"dense."
-                             "bf16\",[]>") +
-          ",[" + list(shape) + "],[" + list(axes) + "]>")
-      .str();
-}
-Operation *emit(OpBuilder &b, Location loc, StringRef name, ValueRange args,
-                ArrayRef<NamedAttribute> attrs, bool result = false,
-                bool region = false) {
+
+Operation *makeHostOp(OpBuilder &b, Location loc, StringRef name,
+                      ValueRange args = {}, TypeRange types = {},
+                      ArrayRef<NamedAttribute> attrs = {},
+                      bool region = false) {
   OperationState st(loc, ("weft_host." + name).str());
-  st.addAttributes(attrs);
   st.addOperands(args);
-  if (result)
-    st.addTypes(b.getIndexType());
+  st.addTypes(types);
+  st.addAttributes(attrs);
   if (region)
     st.addRegion();
   return b.create(st);
 }
+
 bool constant(Value v, int64_t n) {
   auto *op = v.getDefiningOp();
-  return op && op->getName().stripDialect() == "task_const" &&
-         op->getAttrOfType<StringAttr>("lit") == std::to_string(n);
+  if (!op || op->getName().stripDialect() != "task_const")
+    return false;
+  auto ia = op->getAttrOfType<IntegerAttr>("value");
+  return ia && ia.getValue().getSExtValue() == n;
 }
 
 struct Use {
@@ -76,6 +75,7 @@ bool hasEvenExtent(Value extent, Operation *before) {
 // layout.
 std::optional<Panel> match(BlockArgument arg, ArrayRef<int64_t> dims,
                            ArrayRef<int64_t> axes) {
+  MLIRContext *ctx = arg.getContext();
   if (dims.size() < 2 || axes.size() != dims.size() || dims.back() <= 0 ||
       dims[dims.size() - 2] <= 0)
     return {};
@@ -149,18 +149,21 @@ std::optional<Panel> match(BlockArgument arg, ArrayRef<int64_t> dims,
       p.redAxis = red;
       p.freeAxis = axes[axes.size() - (transpose ? 2 : 1)];
       // Splitting the last (reduction) axis preserves the LHS physical order.
-      auto out = dot->getAttrOfType<StringAttr>("val_type").getValue();
-      auto parts = out.split(",[").second.split("],[");
-      int64_t rows, owner;
-      if (parts.first.split(',').first.getAsInteger(10, rows) ||
-          parts.second.split(',').first.getAsInteger(10, owner) || rows <= 0 ||
+      auto outWt = dyn_cast<WeftType>(dot->getResult(0).getType());
+      if (!outWt || outWt.getKind() != WeftTypeKind::Value ||
+          outWt.getDims().size() != 2 || outWt.getAxes().size() != 2)
+        return {};
+      int64_t rows = outWt.getDims()[0];
+      int64_t owner = outWt.getAxes()[0];
+      if (rows <= 0 ||
           (!p.uses.empty() && (p.rows != rows || p.ownerAxis != owner)))
         return {};
       p.rows = rows;
       p.ownerAxis = owner;
-      auto lhs = cast<StringAttr>(dot->getAttrOfType<ArrayAttr>("in_types")[0]);
-      if (lhs != panelType("value", {rows, transpose ? p.width : size[0]},
-                           {owner, red}))
+      WeftType expectedLhs = panelWeftType(
+          ctx, WeftTypeKind::Value, {rows, transpose ? p.width : size[0]},
+          {owner, red});
+      if (dot->getOperand(0).getType() != expectedLhs)
         return {};
       p.uses.push_back({slice, sub, dot, prefix});
     }
@@ -168,65 +171,109 @@ std::optional<Panel> match(BlockArgument arg, ArrayRef<int64_t> dims,
   return p.uses.empty() ? std::nullopt : std::optional<Panel>(std::move(p));
 }
 
-void packHost(OpBuilder &b, Operation &team, const Panel &p, int64_t elements,
-              ArrayRef<Attribute> cleanup, StringRef name, bool checkValues) {
-  auto loc = team.getLoc();
-  auto s = [&](StringRef k, const std::string &v) {
-    return b.getNamedAttr(k, b.getStringAttr(v));
-  };
-  auto flag = [&](StringRef k, bool v) {
-    return b.getNamedAttr(k, b.getBoolAttr(v));
-  };
-  auto bytes = b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(2));
-  b.setInsertionPoint(&team);
-  emit(b, loc, "host_alloc", {},
-       {s("buf_name", name.str()), s("placement", "invocation"),
-        s("c_type", "uint16_t"), s("count_expr", std::to_string(elements)),
-        bytes, b.getNamedAttr("cleanup", b.getArrayAttr(cleanup))});
-  b.setInsertionPointAfter(&team);
-  emit(b, loc, "host_free", {},
-       {s("buf_name", name.str()),
-        b.getNamedAttr("invocation", b.getUnitAttr())});
-  b.setInsertionPointToStart(&team.getRegion(0).front());
-  auto body = [&](Operation *op) {
-    auto &block = op->getRegion(0).emplaceBlock();
-    b.setInsertionPointToStart(&block);
-    auto *end = emit(b, loc, "end", {}, {});
-    b.setInsertionPoint(end);
-  };
-  auto num = [](int64_t n) { return std::to_string(n); };
-  auto *packLoop = emit(b, loc, "host_omp_for", {},
-            {s("iv", "pn"), s("lb", "0"), s("ub", num(elements / (p.k * p.n))),
-             s("step", "1"), flag("parallel", false), flag("simd", false),
-             flag("x86_simd", false), s("schedule", "static"), s("if_cond", ""),
-             s("num_threads", "")},
-            false, true);
-  if (checkValues)
-    packLoop->setAttr("or_reduction", b.getStringAttr("nonfinite_values"));
-  body(packLoop);
-  for (auto [iv, extent] : {std::pair{"g", p.k / 2}, std::pair{"n", p.n}})
-    body(emit(b, loc, "host_for", {},
-              {s("iv", iv), s("lb", "0"), s("ub", num(extent)), s("step", "1")},
-              false, true));
-  std::string base = "pn*" + num(p.k * p.n);
-  for (int lane : {0, 1}) {
-    auto k = "(2*g+" + num(lane) + ")";
-    auto src = p.transpose ? "n*" + num(p.width) + "+" + k
-                           : k + "*" + num(p.width) + "+n";
-    auto input = "((const uint16_t*)a" + num(p.slot) + ")[" + base + "+" + src + "]";
-    emit(b, loc, "host_elem_op", {},
-         {s("op", "assign"),
-          s("dst_expr", name.str() + "[" + base + "+(g*" + num(p.n) + "+n)*2+" +
-                            num(lane) + "]"),
-          s("src_expr", input),
-          s("aux_expr", ""), bytes});
-    // A zero weight still propagates NaN and infinity through the value dot.
-    if (checkValues)
-      emit(b, loc, "host_elem_op", {},
-           {s("op", "assign"), s("dst_expr", "nonfinite_values"),
-            s("src_expr", "nonfinite_values | ((" + input + " & 0x7f80u) == 0x7f80u)"),
-            s("aux_expr", ""), bytes});
+Value findHostSlotBlockArg(Operation &hostOwnerFn, unsigned targetSlot) {
+  Block &bb = hostOwnerFn.getRegion(0).front();
+  auto argTypes = hostOwnerFn.getAttrOfType<ArrayAttr>("arg_types");
+  unsigned cursor = 0;
+  for (unsigned i = 0; i < targetSlot; ++i) {
+    Type t = cast<TypeAttr>(argTypes[i]).getValue();
+    cursor += 1;
+    if (auto mt = dyn_cast<MemRefType>(t)) {
+      int rank = mt.getRank();
+      if (rank > 2)
+        cursor += rank - 1;
+      cursor += rank;
+    }
   }
+  return bb.getArgument(cursor);
+}
+
+Value packHost(OpBuilder &b, Operation &team, Value hostSlotArg, const Panel &p,
+               int64_t elements, ArrayRef<Value> cleanup, Value nonfiniteVar) {
+  auto loc = team.getLoc();
+  MLIRContext *ctx = b.getContext();
+  Type u16Ty = IntegerType::get(ctx, 16, IntegerType::Unsigned);
+  auto cIdx = [&](int64_t n) -> Value {
+    return b.create<arith::ConstantIndexOp>(loc, n);
+  };
+
+  b.setInsertionPoint(&team);
+  SmallVector<Value> allocOps{cIdx(elements)};
+  allocOps.append(cleanup.begin(), cleanup.end());
+  Value packedBuf =
+      makeHostOp(b, loc, "host_alloc", allocOps, {b.getIndexType()},
+                 {b.getNamedAttr("elem_type", TypeAttr::get(u16Ty)),
+                  b.getNamedAttr("ws_slot", b.getI64IntegerAttr(-1)),
+                  b.getNamedAttr("placement", b.getStringAttr("invocation")),
+                  b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(2))})
+          ->getResult(0);
+
+  b.setInsertionPointAfter(&team);
+  makeHostOp(b, loc, "host_free", {packedBuf}, {},
+             {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(-1)),
+              b.getNamedAttr("invocation", b.getUnitAttr())});
+
+  b.setInsertionPointToStart(&team.getRegion(0).front());
+  auto enterBodyWithIv = [&](Operation *op) -> Value {
+    auto &block = op->getRegion(0).emplaceBlock();
+    Value iv = block.addArgument(b.getIndexType(), loc);
+    b.setInsertionPointToStart(&block);
+    auto *end = makeHostOp(b, loc, "end");
+    b.setInsertionPoint(end);
+    return iv;
+  };
+
+  SmallVector<Value, 4> ompOps{cIdx(0), cIdx(elements / (p.k * p.n)), cIdx(1)};
+  bool hasOrRed = bool(nonfiniteVar);
+  if (hasOrRed)
+    ompOps.push_back(nonfiniteVar);
+  auto *packLoop = makeHostOp(
+      b, loc, "host_omp_for", ompOps, {},
+      {b.getNamedAttr("parallel", b.getBoolAttr(false)),
+       b.getNamedAttr("simd", b.getBoolAttr(false)),
+       b.getNamedAttr("x86_simd", b.getBoolAttr(false)),
+       b.getNamedAttr("schedule", b.getStringAttr("static")),
+       b.getNamedAttr("has_num_threads", b.getBoolAttr(false)),
+       b.getNamedAttr("has_if_cond", b.getBoolAttr(false)),
+       b.getNamedAttr("has_or_reduction", b.getBoolAttr(hasOrRed))},
+      /*region=*/true);
+  Value pnIv = enterBodyWithIv(packLoop);
+  Value gIv = enterBodyWithIv(
+      makeHostOp(b, loc, "host_for", {cIdx(0), cIdx(p.k / 2), cIdx(1)}, {}, {},
+                 /*region=*/true));
+  Value nIv = enterBodyWithIv(
+      makeHostOp(b, loc, "host_for", {cIdx(0), cIdx(p.n), cIdx(1)}, {}, {},
+                 /*region=*/true));
+
+  auto add = [&](Value x, Value y) -> Value {
+    return b.create<arith::AddIOp>(loc, x, y);
+  };
+  auto mul = [&](Value x, Value y) -> Value {
+    return b.create<arith::MulIOp>(loc, x, y);
+  };
+  Value base = mul(pnIv, cIdx(p.k * p.n));
+  for (int lane : {0, 1}) {
+    Value kVal = add(mul(gIv, cIdx(2)), cIdx(lane));
+    Value srcSub = p.transpose ? add(mul(nIv, cIdx(p.width)), kVal)
+                               : add(mul(kVal, cIdx(p.width)), nIv);
+    Value srcIdx = add(base, srcSub);
+    Value dstIdx =
+        add(base, add(mul(add(mul(gIv, cIdx(p.n)), nIv), cIdx(2)), cIdx(lane)));
+    makeHostOp(b, loc, "host_elem_op",
+               {packedBuf, dstIdx, hostSlotArg, srcIdx}, {},
+               {b.getNamedAttr("op", b.getStringAttr("assign")),
+                b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(2)),
+                b.getNamedAttr("dst_type", TypeAttr::get(u16Ty)),
+                b.getNamedAttr("src_type", TypeAttr::get(u16Ty))});
+    // A zero weight still propagates NaN and infinity through the value dot.
+    if (hasOrRed) {
+      makeHostOp(b, loc, "host_elem_op", {nonfiniteVar, hostSlotArg, srcIdx},
+                 {},
+                 {b.getNamedAttr("op", b.getStringAttr("or_nonfinite_bf16")),
+                  b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(2))});
+    }
+  }
+  return packedBuf;
 }
 } // namespace
 
@@ -234,6 +281,7 @@ void lowerInvocationPanels(
     func::FuncOp fn, Operation &program, Operation &kernel, Operation &team,
     DenseI64ArrayAttr slots,
     const llvm::DenseMap<Value, SmallVector<int64_t>> &axes) {
+  MLIRContext *ctx = kernel.getContext();
   OpBuilder b(&kernel);
   auto loc = kernel.getLoc();
   auto &bb = kernel.getRegion(0).front();
@@ -248,8 +296,7 @@ void lowerInvocationPanels(
   });
   if (!call)
     return;
-  auto args =
-      llvm::to_vector(call->getAttrOfType<ArrayAttr>("slot_args").getValue());
+  Operation *hostOwnerFn = team.getParentOp();
   int64_t newAxis = 0;
   for (auto &it : axes)
     for (auto ax : it.second)
@@ -260,8 +307,10 @@ void lowerInvocationPanels(
       lastLocalShape = std::max(lastLocalShape,
                                 op->getAttrOfType<IntegerAttr>("id").getInt());
   });
-  SmallVector<Attribute> cleanup;
-  bool checkedValues = false;
+
+  auto guarded = call->getAttrOfType<IntegerAttr>("finite_slot");
+  SmallVector<std::pair<int64_t, Panel>, 2> matchedPanels;
+  bool anyCheckedValues = false;
   for (auto slot : slots.asArrayRef()) {
     auto arg = fn.getArgument(slot);
     ArrayRef<int64_t> ax = axes.find(arg)->second;
@@ -270,88 +319,123 @@ void lowerInvocationPanels(
     auto p = match(bb.getArgument(slot), dims, ax);
     if (!p)
       continue;
+    if (guarded && guarded.getInt() == slot)
+      anyCheckedValues = true;
+    matchedPanels.emplace_back(slot, std::move(*p));
+  }
+  if (matchedPanels.empty())
+    return;
+
+  Value nonfiniteVar;
+  if (anyCheckedValues) {
+    b.setInsertionPoint(&team);
+    Value z0 = b.create<arith::ConstantIndexOp>(loc, 0);
+    nonfiniteVar =
+        makeHostOp(b, loc, "host_def_i64", {z0}, {b.getIndexType()},
+                   {b.getNamedAttr("is_mut", b.getBoolAttr(true))})
+            ->getResult(0);
+  }
+
+  SmallVector<Value> cleanup;
+  for (auto &[slot, p] : matchedPanels) {
+    auto arg = fn.getArgument(slot);
+    ArrayRef<int64_t> ax = axes.find(arg)->second;
+    auto dims =
+        fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "cpu.shape").asArrayRef();
     auto tileAxis = ++newAxis, group = ++newAxis, pair = ++newAxis;
-    SmallVector<int64_t> rhsDims{p->k / 2, p->n, 2},
-        rhsAxes{group, p->freeAxis, pair};
+    SmallVector<int64_t> rhsDims{p.k / 2, p.n, 2},
+        rhsAxes{group, p.freeAxis, pair};
     SmallVector<int64_t> shape(dims.drop_back(2)), ids(ax.drop_back(2));
-    if (!p->dynamic) {
-      shape.push_back(dims[dims.size() - 2] / p->tile);
+    if (!p.dynamic) {
+      shape.push_back(dims[dims.size() - 2] / p.tile);
       ids.push_back(tileAxis);
     }
     shape.append(rhsDims);
     ids.append(rhsAxes);
-    std::string view = panelType("view", shape, ids),
-                rhs = panelType("value", rhsDims, rhsAxes);
-    auto str = [&](StringRef k, StringRef v) {
-      return b.getNamedAttr(k, b.getStringAttr(v));
-    };
-    auto val = [&](StringRef op, ValueRange v, ArrayRef<NamedAttribute> a) {
-      return emit(b, loc, op, v, a, true)->getResult(0);
-    };
+    WeftType viewTy = panelWeftType(ctx, WeftTypeKind::View, shape, ids);
+    WeftType rhsTy = panelWeftType(ctx, WeftTypeKind::Value, rhsDims, rhsAxes);
+    WeftType fullSliceTy =
+        panelWeftType(ctx, WeftTypeKind::Slice, rhsDims, rhsAxes);
+
+    bb.getArgument(slot).setType(viewTy);
+    viewTypes[slot] = TypeAttr::get(viewTy);
+    ranks[slot] = shape.size();
+
     llvm::SmallPtrSet<Operation *, 4> oldSlices;
-    for (auto [slice, sub, dot, prefix] : p->uses) {
+    for (auto [slice, sub, dot, prefix] : p.uses) {
       b.setInsertionPoint(dot);
-      auto lhsType =
-          cast<StringAttr>(dot->getAttrOfType<ArrayAttr>("in_types")[0])
-              .getValue();
-      auto m = p->rows, owner = p->ownerAxis;
+      auto m = p.rows, owner = p.ownerAxis;
       auto literal = [&](int64_t n) {
-        return val("task_const", {},
-                   {str("lit", std::to_string(n)), str("val_type", "index")});
+        Type idxTy = b.getIndexType();
+        return makeTypedWeftTaskOp(
+                   b, loc, "task_const", {}, {idxTy},
+                   {b.getNamedAttr("value", IntegerAttr::get(idxTy, n))})
+            ->getResult(0);
       };
       auto divide = [&](Value value, int64_t divisor) {
-        return val("task_binary", {value, literal(divisor)},
-                   {str("kind", "div"), str("lhs_type", "index"),
-                    str("rhs_type", "index"), str("val_type", "index")});
+        return makeTypedWeftTaskOp(
+                   b, loc, "task_binary", {value, literal(divisor)},
+                   {b.getIndexType()},
+                   {b.getNamedAttr("kind", b.getStringAttr("div"))})
+            ->getResult(0);
       };
       SmallVector<Value> coords(slice->getOperands());
       if (!prefix)
-        coords.push_back(divide(sub->getOperand(1), p->tile));
+        coords.push_back(divide(sub->getOperand(1), p.tile));
       SmallVector<Attribute> selectors(coords.size() - 1,
                                        b.getStringAttr("index"));
       selectors.append(3, b.getStringAttr("all"));
-      auto fullSlice = panelType("slice", rhsDims, rhsAxes);
+      Type sliceOutTy = prefix ? Type(fullSliceTy) : Type(rhsTy);
       Value packed =
-          val("task_slice", coords,
-              {str("view_type", view), str("slice_type", fullSlice),
-               str("val_type", rhs),
-               b.getNamedAttr("selectors", b.getArrayAttr(selectors)),
-               b.getNamedAttr("admit", b.getBoolAttr(!prefix))});
-      auto reductionGroups = p->k / 2;
-      auto activeRhs = rhs;
+          makeTypedWeftTaskOp(
+              b, loc, "task_slice", coords, {sliceOutTy},
+              {b.getNamedAttr("selectors", b.getArrayAttr(selectors)),
+               b.getNamedAttr("slice_type", TypeAttr::get(fullSliceTy)),
+               b.getNamedAttr("admit", b.getBoolAttr(!prefix))})
+              ->getResult(0);
+      auto reductionGroups = p.k / 2;
       if (prefix) {
         // K varies along the free panel axis, V along the paired reduction
         // axis. Keep the physical strides of the full invocation panel.
         auto extents = rhsDims;
         Value length = prefix;
-        if (p->transpose) {
+        if (p.transpose) {
           extents[1] =
               sub->getAttrOfType<DenseI64ArrayAttr>("static_extents")[0];
         } else {
           auto id = ++lastLocalShape;
-          length = val("task_local_shape", {divide(prefix, 2)},
-                       {b.getNamedAttr("id", b.getI64IntegerAttr(id))});
+          length = makeTypedWeftTaskOp(
+                       b, loc, "task_local_shape", {divide(prefix, 2)},
+                       {b.getIndexType()},
+                       {b.getNamedAttr("id", b.getI64IntegerAttr(id))})
+                       ->getResult(0);
           extents[0] = reductionGroups = -id;
         }
         Value zero = sub->getOperand(2);
-        activeRhs = panelType("value", extents, rhsAxes);
-        packed = val(
-            "task_subview", {packed, zero, zero, zero, length},
-            {str("slice_type", fullSlice), str("val_type", activeRhs),
-             b.getNamedAttr("static_extent", b.getI64IntegerAttr(extents[0])),
-             b.getNamedAttr("static_extents", b.getDenseI64ArrayAttr(extents)),
-             b.getNamedAttr("admit", b.getBoolAttr(true))});
+        WeftType activeRhsTy =
+            panelWeftType(ctx, WeftTypeKind::Value, extents, rhsAxes);
+        packed = makeTypedWeftTaskOp(
+                     b, loc, "task_subview", {packed, zero, zero, zero, length},
+                     {activeRhsTy},
+                     {b.getNamedAttr("static_extent",
+                                     b.getI64IntegerAttr(extents[0])),
+                      b.getNamedAttr("static_extents",
+                                     b.getDenseI64ArrayAttr(extents)),
+                      b.getNamedAttr("admit", b.getBoolAttr(true))})
+                     ->getResult(0);
       }
-      auto lhs =
-          panelType("value", {m, reductionGroups, 2}, {owner, group, pair});
-      auto reshaped = val("task_reshape", {dot->getOperand(0)},
-                          {str("in_type", lhsType), str("val_type", lhs),
-                           str("order", list({owner, p->redAxis}))});
+      WeftType lhsTy = panelWeftType(
+          ctx, WeftTypeKind::Value, {m, reductionGroups, 2},
+          {owner, group, pair});
+      Value reshaped =
+          makeTypedWeftTaskOp(
+              b, loc, "task_reshape", {dot->getOperand(0)}, {lhsTy},
+              {b.getNamedAttr("order",
+                              b.getDenseI64ArrayAttr({owner, p.redAxis}))})
+              ->getResult(0);
       dot->setOperands({reshaped, packed});
       dot->setAttr("kind", b.getStringAttr("contract"));
       dot->setAttr("over", b.getDenseI64ArrayAttr({group, pair}));
-      dot->setAttr("in_types", b.getArrayAttr({b.getStringAttr(lhs),
-                                               b.getStringAttr(activeRhs)}));
       sub->erase();
       oldSlices.insert(slice);
     }
@@ -361,32 +445,29 @@ void lowerInvocationPanels(
     for (auto *op : llvm::make_early_inc_range(bb.getArgument(slot).getUsers()))
       if (op->use_empty() && op->getName().stripDialect() == "task_slice")
         op->erase();
-    viewTypes[slot] = b.getStringAttr(view);
-    ranks[slot] = shape.size();
-    auto name = b.getStringAttr("packed_" + std::to_string(slot));
-    args[slot] = name;
-    auto guarded = call->getAttrOfType<IntegerAttr>("finite_slot");
+
     bool checkValues = guarded && guarded.getInt() == slot;
-    checkedValues |= checkValues;
-    packHost(b, team, *p,
-             std::accumulate(dims.begin(), dims.end(), int64_t(1),
-                             std::multiplies<>()),
-             cleanup, name.getValue(), checkValues);
-    cleanup.push_back(name);
+    Value hostSlotArg = findHostSlotBlockArg(*hostOwnerFn, unsigned(slot));
+    Value packedBuf = packHost(
+        b, team, hostSlotArg, p,
+        std::accumulate(dims.begin(), dims.end(), int64_t(1),
+                        std::multiplies<>()),
+        cleanup, checkValues ? nonfiniteVar : Value{});
+    call->setOperand(slot, packedBuf);
+    cleanup.push_back(packedBuf);
   }
-  if (checkedValues) {
-    b.setInsertionPoint(&team);
-    emit(b, loc, "host_let_i64", {},
-         {b.getNamedAttr("name", b.getStringAttr("nonfinite_values")),
-          b.getNamedAttr("expr", b.getStringAttr("0")),
-          b.getNamedAttr("is_mut", b.getBoolAttr(true))});
-    auto extent = cast<StringAttr>(
-        call->getAttrOfType<ArrayAttr>("extra_shape_args")[0]).str();
-    call->setAttr("extra_shape_args", b.getArrayAttr({
-        b.getStringAttr("nonfinite_values ? " + extent + " : 0")}));
+  if (nonfiniteVar) {
+    unsigned extIdx =
+        unsigned(call->getAttrOfType<IntegerAttr>("num_slots").getInt()) + 2;
+    b.setInsertionPoint(call);
+    Value z0 = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value hasNonfinite =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, nonfiniteVar, z0);
+    Value guardedExt = b.create<arith::SelectOp>(
+        loc, hasNonfinite, call->getOperand(extIdx), z0);
+    call->setOperand(extIdx, guardedExt);
   }
   kernel.setAttr("view_types", b.getArrayAttr(viewTypes));
   program.setAttr("task_ranks", b.getDenseI64ArrayAttr(ranks));
-  call->setAttr("slot_args", b.getArrayAttr(args));
 }
 } // namespace CI_UNIT_NAMESPACE

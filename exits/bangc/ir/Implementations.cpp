@@ -570,20 +570,6 @@ void rowContracts(Unit &unit) {
                        lut.getElementType().isInteger(32));
       });
 
-  add("quant-record-lut-init", "quant_init_record_lut",
-      "quant_init_record_2plane_lut", "quant.mlu",
-      "1536-entry NRAM i16 bit-plane LUT and plane shift/width parameters",
-      "aligned NRAM i16 LUT table", "i16", "writes NRAM i16 bit-plane LUT",
-      "exact multi-plane integer unpack LUT initialization from format "
-      "descriptor",
-      makeTyped(7, 7, 0, {STK::I16, STK::I32}, {}, {STK::I16},
-                EffectMask::Write, 64, 1),
-      [](Operation *op) {
-        auto lut = dyn_cast<MemRefType>(op->getOperand(0).getType());
-        return success(isSpace(op->getOperand(0), 1) && lut &&
-                       lut.getElementType().isInteger(16));
-      });
-
   add("quant-e8m0-guard", "quant_e8m0_ok", "quant_e8m0_panel_ok", "quant.mlu",
       "two NRAM u8 E8M0 scale panels and NRAM scratch",
       "contiguous NRAM u8 scale panels", "i16",
@@ -616,48 +602,6 @@ void rowContracts(Unit &unit) {
                        isSpace(op->getOperand(2), 1) &&
                        isSpace(op->getOperand(3), 1) && dst &&
                        dst.getElementType().isF16());
-      });
-
-  add("quant-grouped-rhs", "quant_decode_grouped_rhs",
-      "quant_decode_grouped_rhs_f16", "quant.mlu",
-      "NRAM f16 filter-major rhs output, NRAM packed weights, NRAM f16 scales, "
-      "NRAM packed zeros, LUT and NRAM scratch",
-      "NRAM filter-major [BN=64, BK] f16 panel", "f32",
-      "writes NRAM scratch and decoded filter-major f16 rhs panel",
-      "__bang_lut 4-bit unpack + lane permutation + grouped zero-point & scale",
-      makeTyped(15, 15, 0,
-                {STK::F16, STK::I8, STK::UI8, STK::I32, STK::I64,
-                 STK::AnyInteger},
-                {}, {STK::F32}, EffectMask::ReadWrite, 64, 1),
-      [](Operation *op) {
-        auto dst = dyn_cast<MemRefType>(op->getOperand(0).getType());
-        return success(isSpace(op->getOperand(0), 1) &&
-                       isSpace(op->getOperand(1), 1) &&
-                       isSpace(op->getOperand(2), 1) &&
-                       isSpace(op->getOperand(3), 1) &&
-                       isSpace(op->getOperand(4), 1) && dst &&
-                       dst.getElementType().isF16());
-      });
-
-  add("quant-record-gemv", "quant_record_gemv", "quant_record_gemv_2plane_q8k",
-      "quant.mlu",
-      "NRAM f32[64] accumulator, NRAM 64-row record panel, NRAM quantized "
-      "activation, bit-plane LUT and NRAM scratch",
-      "64-row pitched 256B NRAM record panel", "f32",
-      "updates NRAM f32[64] row accumulator in place",
-      "exact 2-plane __bang_lut unpack + __bang_sumpool sub-block integer dot "
-      "+ super-block FP32 accumulation",
-      makeTyped(11, 11, 0,
-                {STK::F32, STK::I8, STK::UI8, STK::I16, STK::I32, STK::I64}, {},
-                {STK::F32}, EffectMask::ReadWrite, 64, 1),
-      [](Operation *op) {
-        auto acc = dyn_cast<MemRefType>(op->getOperand(0).getType());
-        return success(isSpace(op->getOperand(0), 1) &&
-                       isSpace(op->getOperand(1), 1) &&
-                       isSpace(op->getOperand(2), 1) &&
-                       isSpace(op->getOperand(3), 1) &&
-                       isSpace(op->getOperand(4), 1) && acc &&
-                       acc.getElementType().isF32());
       });
 
   addBuiltin("reduce32-sum", "reduce32_sum", "__bang_reduce_sum",
@@ -950,32 +894,6 @@ void rowContracts(Unit &unit) {
                        cast<MemRefType>(op->getOperand(1).getType())
                                .getElementType()
                                .getIntOrFloatBitWidth() == 16);
-      });
-  add("packed-nibble-dot", "record_dot", "packed_nibble_dot", "record.mlu",
-      "accumulator, record panel, quantized activation, group sums, workspace, "
-      "scale and rows",
-      "64 records, groups of 32", "i32",
-      "adds the scaled weighted integer product minus its minimum correction "
-      "to each output",
-      "exact integer subgroup products, followed by source binary32 scaling",
-      makeTyped(7, 7, 0, {STK::I32, STK::I8, STK::F32, STK::I64}, {},
-                {STK::I32}, EffectMask::ReadWrite, 1, std::nullopt),
-      [](Operation *op) {
-        auto layout = op->getAttrOfType<DenseI32ArrayAttr>("layout");
-        using Q = intentdsl::kir::Q4KRecord;
-        const int32_t fields[] = {Q::bytes,     Q::packed,    Q::factors,
-                                  Q::d,         Q::dmin,      Q::halfGroups,
-                                  Q::scaleBits, Q::nibbleBits};
-        if (!layout || layout.asArrayRef() != ArrayRef<int32_t>(fields))
-          return failure();
-        for (unsigned i = 0; i < 5; ++i) {
-          auto ty =
-              cast<MemRefType>(op->getOperand(i).getType()).getElementType();
-          if (!isSpace(op->getOperand(i), 1) ||
-              !(i == 0 ? ty.isF32() : ty.isInteger(i == 1 ? 8 : 32)))
-            return failure();
-        }
-        return success();
       });
   add("segmented-indexed-product", "segment_product", "segment_product",
       "segment.mlu",

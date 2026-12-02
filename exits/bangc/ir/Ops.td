@@ -100,7 +100,7 @@ def FromLeHalfOp : BangcOp<"from_le_half", [Pure]> {
 }
 
 def RuntimeSourceOp : BangcOp<"runtime_source"> {
-  let arguments = (ins StrAttr:$implementation);
+  let arguments = (ins FlatSymbolRefAttr:$implementation);
 }
 
 def DeviceKernelOp : BangcOp<"device_kernel", [SingleBlock, NoTerminator]> {
@@ -148,13 +148,14 @@ def SymbolOp : BangcOp<"symbol",
 
 def LocalVarOp : BangcOp<"local_var",
                          [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins StrAttr:$extent);
+  let arguments = (ins OptionalAttr<I64Attr>:$elements,
+                       OptionalAttr<StrAttr>:$extent_symbol);
   let results = (outs AnyMemRef:$slot);
 }
 
 def MomentArrayOp : BangcOp<"moment_array",
                             [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins StrAttr:$extent);
+  let arguments = (ins StrAttr:$extent_symbol);
   let results = (outs AnyTuple:$array);
 }
 
@@ -329,12 +330,6 @@ def QuantInitLutOp : BangcOp<"quant_init_lut",
                        I32:$zero_bias, I32:$s0, I32:$s1);
 }
 
-def QuantInitRecordLutOp : BangcOp<"quant_init_record_lut",
-                                   [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins AnyMemRef:$lut, I32:$sunit0, I32:$bits0,
-                       I32:$zero_bias, I32:$sunit1, I32:$bits1, I32:$doff1);
-}
-
 def QuantE8m0GuardOp : BangcOp<"quant_e8m0_ok",
                                [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$sa, I64:$na, AnyMemRef:$sb, I64:$nb,
@@ -351,26 +346,6 @@ def QuantDecodeBlockScaledOp
                        I64:$active_rows, I64:$padded_rows,
                        I64:$groups_per_panel, I64:$block_elems,
                        I32:$scale_bias, I32:$col_major);
-}
-
-def QuantDecodeGroupedRhsOp
-    : BangcOp<"quant_decode_grouped_rhs",
-              [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins AnyMemRef:$trans_f16, AnyMemRef:$qw_bytes,
-                       AnyMemRef:$sc_f16, AnyMemRef:$qz_words, AnyMemRef:$lut,
-                       AnyMemRef:$idx_scratch, AnyMemRef:$work_a,
-                       AnyMemRef:$work_b, I64:$nk, I64:$nc, I64:$bk, I64:$bn,
-                       I64:$block_elems, I64:$kk_mod_block, I32:$has_zero,
-                       DenseI32ArrayAttr:$lane_shifts);
-}
-
-def QuantRecordGemvOp
-    : BangcOp<"quant_record_gemv",
-              [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins AnyMemRef:$acc, AnyMemRef:$rec_panel, AnyMemRef:$rec_t,
-                       AnyMemRef:$q_act_f32, AnyMemRef:$lut, AnyMemRef:$idx16,
-                       AnyMemRef:$w16, AnyMemRef:$h16, AnyMemRef:$wf32,
-                       F32:$ds, I64:$nr, DenseI32ArrayAttr:$plane_params);
 }
 
 def Reduce32SumOp : BangcOp<"reduce32_sum",
@@ -437,9 +412,6 @@ def Bf16ScalarOp : BangcOp<"bf16_scalar", [Pure]> {
   let results = (outs AnyType:$result);
 }
 
-def RecordDotOp : BangcOp<"record_dot",[DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments=(ins AnyMemRef:$acc,AnyMemRef:$records,AnyMemRef:$act,AnyMemRef:$sums,AnyMemRef:$scratch,F32:$scale,I64:$rows,DenseI32ArrayAttr:$layout);
-}
 def SegmentProductOp : BangcOp<"segment_product",[DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments=(ins AnyMemRef:$dst,AnyMemRef:$offsets,AnyMemRef:$weights,AnyMemRef:$indices,AnyMemRef:$table,
                      AnyMemRef:$row_offsets,AnyMemRef:$scratch,I64:$n,I64:$span,I64:$tableLength);

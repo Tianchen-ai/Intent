@@ -1,4 +1,5 @@
 #include "Rows.h"
+#include "../ir/WeftTypes.h"
 #include "compilerinfra/Proofs.h"
 #include "Arithmetic.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -7,6 +8,7 @@
 #include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
 #include "intentdsl/levels/execution/cpu/ir/Pack.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/DenseSet.h"
@@ -30,13 +32,8 @@ Operation *makeOp(OpBuilder &b, Location loc, StringRef name,
                   ValueRange operands = {}, TypeRange types = {},
                   ArrayRef<NamedAttribute> attrs = {},
                   unsigned numRegions = 0) {
-  OperationState s(loc, ("weft_host." + name).str());
-  s.addOperands(operands);
-  s.addTypes(types);
-  s.addAttributes(attrs);
-  for (unsigned i = 0; i < numRegions; ++i)
-    s.addRegion();
-  return b.create(s);
+  return intentdsl::wefthost::makeTypedWeftTaskOp(b, loc, name, operands, types,
+                                                  attrs, numRegions);
 }
 
 std::string printMlirType(Type t) {
@@ -2156,17 +2153,20 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
   int64_t rankDomain = slotFacts[domainArg].rank;
   bool ownedKeys = task.hasAttr("cpu.key_extent");
 
-  SmallVector<Attribute> shapeSyms{b.getStringAttr("T"), b.getStringAttr("N"),
-                                   b.getStringAttr("C")};
+  MLIRContext *ctx = fn.getContext();
+  SmallVector<Attribute> shapeSyms{FlatSymbolRefAttr::get(ctx, "T"),
+                                   FlatSymbolRefAttr::get(ctx, "N"),
+                                   FlatSymbolRefAttr::get(ctx, "C")};
   if (absolute)
-    shapeSyms.push_back(b.getStringAttr("O"));
+    shapeSyms.push_back(FlatSymbolRefAttr::get(ctx, "O"));
   if (ownedKeys) {
-    shapeSyms.push_back(b.getStringAttr("KL"));
-    shapeSyms.push_back(b.getStringAttr("KH"));
+    shapeSyms.push_back(FlatSymbolRefAttr::get(ctx, "KL"));
+    shapeSyms.push_back(FlatSymbolRefAttr::get(ctx, "KH"));
   }
   if (ownerAxis) {
     for (int64_t j = 0; j < rankDomain; ++j)
-      shapeSyms.push_back(b.getStringAttr("D" + std::to_string(j)));
+      shapeSyms.push_back(
+          FlatSymbolRefAttr::get(ctx, "D" + std::to_string(j)));
   }
 
   // Detect private_bins output buffer so arg_access uses "readwrite".
@@ -2273,7 +2273,8 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
   rb.ownerAxis = ownerAxis;
   rb.ownedKeys = ownedKeys;
   for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
-    Value bArg = tkBb.addArgument(b.getIndexType(), loc);
+    Value bArg = tkBb.addArgument(
+        intentdsl::wefthost::parseWeftType(ctx, viewTypeStrs[i]), loc);
     rb.terms[bb.getArgument(i + 1)] = {bArg, viewTypeStrs[i]};
   }
   rb.extent = {tkBb.addArgument(b.getIndexType(), loc), "index"};
@@ -4390,6 +4391,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
   }
   b.setInsertionPointToEnd(&tkBb);
   makeOp(b, loc, "end");
+  intentdsl::wefthost::fixWeftTaskBlockArgTypes(prog->getRegion(0));
 
   // ---------------- Region 1: host.c ----------------
   bool members = task.hasAttr("cpu.member_tasks");
@@ -4400,381 +4402,327 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
   if (ownerAxis)
     projected = false;
 
-  SmallVector<std::string> params;
-  SmallVector<Attribute> strideExprs;
+  SmallVector<Attribute> hostArgTypes;
   for (auto [i, entry] : llvm::enumerate(abi)) {
     const auto *a = entry.getAsObject();
-    std::string n = "a" + std::to_string(i);
     int64_t rank = slotFacts[i].rank;
     StringRef dt = *a->getString("dtype");
-    std::string cType = dt == "f16"    ? "_Float16"
-                        : dt == "bf16" ? "uint16_t"
-                        : dt == "i32"  ? "int32_t"
-                        : dt == "i64"  ? "int64_t"
-                        : dt == "u64"  ? "uint64_t"
-                                       : "float";
-    params.push_back(cType + (rank ? " *" : " ") + n);
-    if (rank > 2) {
-      for (int64_t j = 0; j < rank - 1; ++j)
-        params.push_back("int64_t " + n + "d" + std::to_string(j));
-    }
-    for (int64_t axis = 0; axis < rank; ++axis) {
-      std::string stride = n + "s" + std::to_string(axis);
-      params.push_back("int64_t " + stride);
-      if (!slotFacts[i].contiguous && (ownerAxis || rank <= 2 || axis >= rank - 2)) {
-        strideExprs.push_back(b.getStringAttr(
-            slotFacts[i].swapAxes ? (n + "s" + std::to_string(1 - axis))
-                                  : stride));
-      }
+    Type elemTy = intentdsl::wefthost::parseWeftScalar(ctx, dt);
+    if (rank > 0) {
+      SmallVector<int64_t, 4> dynShape(rank, ShapedType::kDynamic);
+      hostArgTypes.push_back(TypeAttr::get(MemRefType::get(dynShape, elemTy)));
+    } else {
+      hostArgTypes.push_back(TypeAttr::get(elemTy));
     }
   }
-  params.push_back(
-      "int64_t rows, int64_t cols, int64_t grain, int64_t panel, int64_t "
-      "workers");
 
   Block &hOuter = prog->getRegion(1).emplaceBlock();
   b.setInsertionPointToEnd(&hOuter);
-  Operation *hFn = makeOp(
-      b, loc, "host_row_fn", {}, {},
-      {b.getNamedAttr("params", b.getStringAttr(llvm::join(params, ", ")))},
-      1);
+  Operation *hFn =
+      makeOp(b, loc, "host_row_fn", {}, {},
+             {b.getNamedAttr("arg_types", b.getArrayAttr(hostArgTypes))}, 1);
   makeOp(b, loc, "end");
 
   Block &hFnBb = hFn->getRegion(0).emplaceBlock();
+  SmallVector<Value> slotBaseVals;
+  SmallVector<SmallVector<Value, 4>> slotDimVals(fn.getNumArguments());
+  SmallVector<SmallVector<Value, 4>> slotStrideVals(fn.getNumArguments());
+  for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
+    Type argTy = cast<TypeAttr>(hostArgTypes[i]).getValue();
+    slotBaseVals.push_back(hFnBb.addArgument(argTy, loc));
+    int64_t rank = slotFacts[i].rank;
+    if (rank > 2) {
+      for (int64_t j = 0; j < rank - 1; ++j)
+        slotDimVals[i].push_back(hFnBb.addArgument(b.getIndexType(), loc));
+    }
+    for (int64_t axis = 0; axis < rank; ++axis)
+      slotStrideVals[i].push_back(hFnBb.addArgument(b.getIndexType(), loc));
+  }
+  Value rowsV = hFnBb.addArgument(b.getIndexType(), loc);
+  Value colsV = hFnBb.addArgument(b.getIndexType(), loc);
+  Value grainV = hFnBb.addArgument(b.getIndexType(), loc);
+  Value panelV = hFnBb.addArgument(b.getIndexType(), loc);
+  Value workersV = hFnBb.addArgument(b.getIndexType(), loc);
+
   b.setInsertionPointToEnd(&hFnBb);
-  auto emitRowGuard = [&](StringRef cond, int32_t code) {
-    makeOp(b, loc, "host_guard_return", {}, {},
-           {b.getNamedAttr("cond", b.getStringAttr(cond)),
-            b.getNamedAttr("code", b.getI32IntegerAttr(code))});
+  makeOp(b, loc, "end");
+  auto enterBlock = [&](Block *blk) {
+    b.setInsertionPoint(blk->getTerminator());
   };
-  auto emitRowLet = [&](StringRef name, StringRef expr, bool isMut = false) {
-    makeOp(b, loc, "host_let_i64", {}, {},
-           {b.getNamedAttr("name", b.getStringAttr(name)),
-            b.getNamedAttr("expr", b.getStringAttr(expr)),
-            b.getNamedAttr("is_mut", b.getBoolAttr(isMut))});
+  enterBlock(&hFnBb);
+
+  auto hConst = [&](int64_t v) -> Value {
+    return b.create<arith::ConstantIndexOp>(loc, v);
   };
-  auto emitRowAssign = [&](StringRef dst, StringRef src, ValueRange vals = {}) {
-    makeOp(b, loc, "host_elem_op", vals, {},
-           {b.getNamedAttr("op", b.getStringAttr("assign")),
-            b.getNamedAttr("dst_expr", b.getStringAttr(dst)),
-            b.getNamedAttr("src_expr", b.getStringAttr(src)),
-            b.getNamedAttr("aux_expr", b.getStringAttr("")),
-            b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(8))});
+  auto hBool = [&](bool v) -> Value {
+    return b.create<arith::ConstantIntOp>(loc, v ? 1 : 0, 1);
   };
-  auto emitRowDef = [&](StringRef expr) -> Value {
-    return makeOp(b, loc, "host_def_i64", {}, {b.getIndexType()},
-                  {b.getNamedAttr("expr", b.getStringAttr(expr))})
+  auto hAdd = [&](Value x, Value y) -> Value {
+    return b.create<arith::AddIOp>(loc, x, y);
+  };
+  auto hSub = [&](Value x, Value y) -> Value {
+    return b.create<arith::SubIOp>(loc, x, y);
+  };
+  auto hMul = [&](Value x, Value y) -> Value {
+    return b.create<arith::MulIOp>(loc, x, y);
+  };
+  auto hDiv = [&](Value x, Value y) -> Value {
+    return b.create<arith::DivSIOp>(loc, x, y);
+  };
+  auto hRem = [&](Value x, Value y) -> Value {
+    return b.create<arith::RemSIOp>(loc, x, y);
+  };
+  auto hMin = [&](Value x, Value y) -> Value {
+    return b.create<arith::MinSIOp>(loc, x, y);
+  };
+  auto hCmp = [&](arith::CmpIPredicate p, Value x, Value y) -> Value {
+    return b.create<arith::CmpIOp>(loc, p, x, y);
+  };
+  auto hSel = [&](Value c, Value t, Value f) -> Value {
+    return b.create<arith::SelectOp>(loc, c, t, f);
+  };
+  auto hOr = [&](Value x, Value y) -> Value {
+    return b.create<arith::OrIOp>(loc, x, y);
+  };
+  auto emitRowGuard = [&](Value cond, int32_t code) {
+    makeOp(b, loc, "host_guard_return", {cond}, {},
+           {b.getNamedAttr("code", b.getI32IntegerAttr(code))});
+  };
+  auto emitRowDef = [&](Value inVal, bool isMut = false) -> Value {
+    return makeOp(b, loc, "host_def_i64", {inVal}, {b.getIndexType()},
+                  {b.getNamedAttr("is_mut", b.getBoolAttr(isMut))})
         ->getResult(0);
   };
-  emitRowGuard("rows < 0 || cols < 0 || grain <= 0 || panel < 0 || workers <= 0",
-               1);
-  emitRowGuard("!rows", 0);
+  auto emitRowAssign = [&](Value dst, Value val) {
+    makeOp(b, loc, "host_assign", {dst, val});
+  };
+  auto emitRowOmpFor = [&](Value lb, Value ub, Value step, Value numThr,
+                           Value ifCond) -> Block * {
+    Operation *op = makeOp(
+        b, loc, "host_omp_for", {lb, ub, step, numThr, ifCond}, {},
+        {b.getNamedAttr("parallel", b.getBoolAttr(true)),
+         b.getNamedAttr("simd", b.getBoolAttr(false)),
+         b.getNamedAttr("x86_simd", b.getBoolAttr(false)),
+         b.getNamedAttr("schedule", b.getStringAttr("static")),
+         b.getNamedAttr("has_num_threads", b.getBoolAttr(true)),
+         b.getNamedAttr("has_if_cond", b.getBoolAttr(true)),
+         b.getNamedAttr("has_or_reduction", b.getBoolAttr(false))},
+        1);
+    Block &pBb = op->getRegion(0).emplaceBlock();
+    pBb.addArgument(b.getIndexType(), loc);
+    OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToEnd(&pBb);
+    makeOp(b, loc, "end");
+    return &pBb;
+  };
+  auto emitViewPtr = [&](unsigned i, ArrayRef<Value> inputs) -> Value {
+    const auto *a = abi[i].getAsObject();
+    Type elemTy =
+        intentdsl::wefthost::parseWeftScalar(ctx, *a->getString("dtype"));
+    bool isConst = a->getString("direction") == "In";
+    return makeOp(b, loc, "host_view_ptr", inputs, {b.getIndexType()},
+                  {b.getNamedAttr("elem_type", TypeAttr::get(elemTy)),
+                   b.getNamedAttr("is_const", b.getBoolAttr(isConst)),
+                   b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))})
+        ->getResult(0);
+  };
+
+  Value z0 = hConst(0), c1 = hConst(1);
+  Value badArgs = hOr(
+      hOr(hOr(hCmp(arith::CmpIPredicate::slt, rowsV, z0),
+              hCmp(arith::CmpIPredicate::slt, colsV, z0)),
+          hOr(hCmp(arith::CmpIPredicate::sle, grainV, z0),
+              hCmp(arith::CmpIPredicate::slt, panelV, z0))),
+      hCmp(arith::CmpIPredicate::sle, workersV, z0));
+  emitRowGuard(badArgs, 1);
+  emitRowGuard(hCmp(arith::CmpIPredicate::eq, rowsV, z0), 0);
+
   if (walk == "destination") {
-    emitRowLet("t_rows", "rows");
-    emitRowAssign("rows", "cols");
-    emitRowAssign("cols", "t_rows");
-    emitRowLet("t_a0s", "a0s0");
-    emitRowAssign("a0s0", "a0s1");
-    emitRowAssign("a0s1", "t_a0s");
-    emitRowLet("t_a1s", "a1s0");
-    emitRowAssign("a1s0", "a1s1");
-    emitRowAssign("a1s1", "t_a1s");
+    std::swap(rowsV, colsV);
+    std::swap(slotStrideVals[0][0], slotStrideVals[0][1]);
+    std::swap(slotStrideVals[1][0], slotStrideVals[1][1]);
   }
   if (members)
-    emitRowAssign("rows", "cols");
+    rowsV = colsV;
   if (singleDispatcher)
-    emitRowAssign("workers", "1");
+    workersV = c1;
 
-  auto cPtrTypeFor = [&](unsigned i) -> std::string {
-    const auto *a = abi[i].getAsObject();
-    StringRef dt = *a->getString("dtype");
-    std::string base = dt == "f16"    ? "_Float16"
-                       : dt == "bf16" ? "uint16_t"
-                       : dt == "i32"  ? "int32_t"
-                       : dt == "i64"  ? "int64_t"
-                       : dt == "u64"  ? "uint64_t"
-                                      : "float";
-    bool isConst = a->getString("direction") == "In";
-    return (isConst ? "const " : "") + base + " *";
-  };
+  SmallVector<Value> stridePassVals;
+  for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
+    int64_t rank = slotFacts[i].rank;
+    for (int64_t axis = 0; axis < rank; ++axis) {
+      if (!slotFacts[i].contiguous &&
+          (ownerAxis || rank <= 2 || axis >= rank - 2)) {
+        stridePassVals.push_back(slotFacts[i].swapAxes
+                                     ? slotStrideVals[i][1 - axis]
+                                     : slotStrideVals[i][axis]);
+      }
+    }
+  }
+
+  FlatSymbolRefAttr rowCallee = FlatSymbolRefAttr::get(ctx, "row_task");
 
   if (walk == "tile") {
     int64_t tileW = task.getAttrOfType<IntegerAttr>("cpu.tile").getInt();
-    std::string st = std::to_string(tileW);
-    emitRowLet("nt", "(cols - 1) / " + st + " + 1");
-    emitRowLet("mt", "(rows - 1) / " + st + " + 1");
-    Operation *pTiles =
-        makeOp(b, loc, "host_omp_for", {}, {},
-               {b.getNamedAttr("iv", b.getStringAttr("g")),
-                b.getNamedAttr("lb", b.getStringAttr("0")),
-                b.getNamedAttr("ub", b.getStringAttr("mt * nt")),
-                b.getNamedAttr("step", b.getStringAttr("1")),
-                b.getNamedAttr("parallel", b.getBoolAttr(true)),
-                b.getNamedAttr("simd", b.getBoolAttr(false)),
-                b.getNamedAttr("x86_simd", b.getBoolAttr(false)),
-                b.getNamedAttr("schedule", b.getStringAttr("static")),
-                b.getNamedAttr("num_threads", b.getStringAttr("workers")),
-                b.getNamedAttr("if_cond", b.getStringAttr("workers > 1"))},
-               1);
-    makeOp(b, loc, "end");
-    Block &pBb = pTiles->getRegion(0).emplaceBlock();
-    b.setInsertionPointToEnd(&pBb);
-    Value rV = emitRowDef("(g / nt) * " + st);
-    Value cV = emitRowDef("(g % nt) * " + st);
-    Value nrV = makeOp(b, loc, "host_def_i64", {rV}, {b.getIndexType()},
-                       {b.getNamedAttr("expr",
-                                       b.getStringAttr("rows - $0 < " + st +
-                                                       " ? rows - $0 : " + st))})
-                    ->getResult(0);
-    Value ncV = makeOp(b, loc, "host_def_i64", {cV}, {b.getIndexType()},
-                       {b.getNamedAttr("expr",
-                                       b.getStringAttr("cols - $0 < " + st +
-                                                       " ? cols - $0 : " + st))})
-                    ->getResult(0);
+    Value twV = hConst(tileW);
+    Value ntV = hAdd(hDiv(hSub(colsV, c1), twV), c1);
+    Value mtV = hAdd(hDiv(hSub(rowsV, c1), twV), c1);
+    Block *pBb = emitRowOmpFor(z0, hMul(mtV, ntV), c1, workersV,
+                               hCmp(arith::CmpIPredicate::sgt, workersV, c1));
+    enterBlock(pBb);
+    Value gIv = pBb->getArgument(0);
+    Value rV = emitRowDef(hMul(hDiv(gIv, ntV), twV));
+    Value cV = emitRowDef(hMul(hRem(gIv, ntV), twV));
+    Value nrV = emitRowDef(hMin(hSub(rowsV, rV), twV));
+    Value ncV = emitRowDef(hMin(hSub(colsV, cV), twV));
 
-    Value off0 =
-        makeOp(b, loc, "host_row_offset", {rV, cV}, {b.getIndexType()},
-               {b.getNamedAttr("mode", b.getStringAttr("tile2d")),
-                b.getNamedAttr("dim_vars", b.getArrayAttr({})),
-                b.getNamedAttr("stride_vars",
-                               b.getArrayAttr({b.getStringAttr("a0s0"),
-                                               b.getStringAttr("a0s1")}))})
-            ->getResult(0);
-    makeOp(b, loc, "host_view_ptr", {off0}, {},
-           {b.getNamedAttr("index", b.getI64IntegerAttr(0)),
-            b.getNamedAttr("c_ptr_type", b.getStringAttr(cPtrTypeFor(0))),
-            b.getNamedAttr("base_expr", b.getStringAttr("a0")),
-            b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))});
-    Value off1 =
-        makeOp(b, loc, "host_row_offset", {cV, rV}, {b.getIndexType()},
-               {b.getNamedAttr("mode", b.getStringAttr("tile2d")),
-                b.getNamedAttr("dim_vars", b.getArrayAttr({})),
-                b.getNamedAttr("stride_vars",
-                               b.getArrayAttr({b.getStringAttr("a1s0"),
-                                               b.getStringAttr("a1s1")}))})
-            ->getResult(0);
-    makeOp(b, loc, "host_view_ptr", {off1}, {},
-           {b.getNamedAttr("index", b.getI64IntegerAttr(1)),
-            b.getNamedAttr("c_ptr_type", b.getStringAttr(cPtrTypeFor(1))),
-            b.getNamedAttr("base_expr", b.getStringAttr("a1")),
-            b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))});
-    makeOp(b, loc, "host_call_row_task", {nrV, ncV}, {},
-           {b.getNamedAttr("sym_name", b.getStringAttr("row_task")),
-            b.getNamedAttr("slot_args",
-                           b.getArrayAttr({b.getStringAttr("p0"),
-                                           b.getStringAttr("p1")})),
-            b.getNamedAttr(
-                "shape_exprs",
-                b.getArrayAttr({b.getStringAttr("$0"), b.getStringAttr("$1"),
-                                b.getStringAttr("panel ? panel : $1")})),
-            b.getNamedAttr(
-                "stride_exprs",
-                b.getArrayAttr(
-                    {b.getStringAttr("a0s0"), b.getStringAttr("a0s1"),
-                     b.getStringAttr("a1s1"), b.getStringAttr("a1s0")}))});
-    makeOp(b, loc, "end");
+    Value off0 = hAdd(hMul(rV, slotStrideVals[0][0]),
+                      hMul(cV, slotStrideVals[0][1]));
+    Value p0 = emitViewPtr(0, {slotBaseVals[0], off0});
+    Value off1 = hAdd(hMul(cV, slotStrideVals[1][0]),
+                      hMul(rV, slotStrideVals[1][1]));
+    Value p1 = emitViewPtr(1, {slotBaseVals[1], off1});
+    Value effPanel =
+        hSel(hCmp(arith::CmpIPredicate::ne, panelV, z0), panelV, ncV);
+    makeOp(b, loc, "host_call_row_task",
+           {p0, p1, nrV, ncV, effPanel, slotStrideVals[0][0],
+            slotStrideVals[0][1], slotStrideVals[1][1], slotStrideVals[1][0]},
+           {},
+           {b.getNamedAttr("callee", rowCallee),
+            b.getNamedAttr("num_slots", b.getI64IntegerAttr(2))});
   } else {
     auto emitDispatchBody = [&](Value startV, Value countV, Value loV,
                                 Value hiV) {
-      SmallVector<Attribute> slotArgs;
+      SmallVector<Value> callOps;
       for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
-        std::string n = "a" + std::to_string(i);
         int64_t rank = slotFacts[i].rank;
         if (rank == 0) {
-          slotArgs.push_back(b.getStringAttr(n));
+          callOps.push_back(slotBaseVals[i]);
           continue;
         }
-        slotArgs.push_back(b.getStringAttr("p" + std::to_string(i)));
-        SmallVector<Value, 1> ptrOff;
+        SmallVector<Value, 2> ptrInputs{slotBaseVals[i]};
         if (slotFacts[i].tableRows || !slotFacts[i].indirectExtents.empty()) {
           // Base pointer unshifted
-        } else if ((members && slotFacts[i].rank == 1) ||
-                   slotFacts[i].taskIndices) {
-          Value off =
-              makeOp(b, loc, "host_row_offset", {startV}, {b.getIndexType()},
-                     {b.getNamedAttr("mode", b.getStringAttr("linear")),
-                      b.getNamedAttr("dim_vars", b.getArrayAttr({})),
-                      b.getNamedAttr("stride_vars",
-                                     b.getArrayAttr({b.getStringAttr(n + "s0")}))})
-                  ->getResult(0);
-          ptrOff.push_back(off);
+        } else if ((members && rank == 1) || slotFacts[i].taskIndices) {
+          ptrInputs.push_back(hMul(startV, slotStrideVals[i][0]));
         } else if (ownerAxis) {
-          std::string stVar =
-              n + "s" + std::to_string(rank == 1 ? 0 : *ownerAxis);
-          Value off =
-              makeOp(b, loc, "host_row_offset", {startV}, {b.getIndexType()},
-                     {b.getNamedAttr("mode", b.getStringAttr("linear")),
-                      b.getNamedAttr("dim_vars", b.getArrayAttr({})),
-                      b.getNamedAttr("stride_vars",
-                                     b.getArrayAttr({b.getStringAttr(stVar)}))})
-                  ->getResult(0);
-          ptrOff.push_back(off);
+          ptrInputs.push_back(
+              hMul(startV, slotStrideVals[i][rank == 1 ? 0 : *ownerAxis]));
         } else if (rank > 2) {
-          SmallVector<Attribute, 4> dVars, sVars;
-          for (int64_t j = 0; j < rank - 1; ++j) {
-            dVars.push_back(b.getStringAttr(n + "d" + std::to_string(j)));
-            sVars.push_back(b.getStringAttr(n + "s" + std::to_string(j)));
+          Value curRow = startV;
+          Value offAcc = z0;
+          for (int64_t j = rank - 2; j >= 0; --j) {
+            Value dj = slotDimVals[i][j];
+            Value sj = slotStrideVals[i][j];
+            offAcc = hAdd(offAcc, hMul(hRem(curRow, dj), sj));
+            curRow = hDiv(curRow, dj);
           }
-          Value off = makeOp(b, loc, "host_row_offset", {startV},
-                             {b.getIndexType()},
-                             {b.getNamedAttr("mode",
-                                             b.getStringAttr("projected")),
-                              b.getNamedAttr("dim_vars", b.getArrayAttr(dVars)),
-                              b.getNamedAttr("stride_vars",
-                                             b.getArrayAttr(sVars))})
-                          ->getResult(0);
-          ptrOff.push_back(off);
+          ptrInputs.push_back(offAcc);
         } else if (rank == 2) {
-          std::string stVar = n + (slotFacts[i].swapAxes ? "s1" : "s0");
-          Value off =
-              makeOp(b, loc, "host_row_offset", {startV}, {b.getIndexType()},
-                     {b.getNamedAttr("mode", b.getStringAttr("linear")),
-                      b.getNamedAttr("dim_vars", b.getArrayAttr({})),
-                      b.getNamedAttr("stride_vars",
-                                     b.getArrayAttr({b.getStringAttr(stVar)}))})
-                  ->getResult(0);
-          ptrOff.push_back(off);
+          ptrInputs.push_back(
+              hMul(startV, slotStrideVals[i][slotFacts[i].swapAxes ? 1 : 0]));
         }
-        makeOp(b, loc, "host_view_ptr", ptrOff, {},
-               {b.getNamedAttr("index", b.getI64IntegerAttr(i)),
-                b.getNamedAttr("c_ptr_type", b.getStringAttr(cPtrTypeFor(i))),
-                b.getNamedAttr("base_expr", b.getStringAttr(n)),
-                b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))});
+        callOps.push_back(emitViewPtr(i, ptrInputs));
       }
 
-      SmallVector<Value, 4> callShapeVals{startV, countV};
-      if (ownedKeys) {
-        callShapeVals.push_back(loV);
-        callShapeVals.push_back(hiV);
-      }
-      SmallVector<Attribute> shapeExprs;
-      shapeExprs.push_back(b.getStringAttr(members ? "1" : "$1"));
-      shapeExprs.push_back(b.getStringAttr(members ? "$1" : "cols"));
-      shapeExprs.push_back(b.getStringAttr("panel ? panel : cols"));
+      callOps.push_back(members ? c1 : countV);
+      callOps.push_back(members ? countV : colsV);
+      callOps.push_back(
+          hSel(hCmp(arith::CmpIPredicate::ne, panelV, z0), panelV, colsV));
       if (absolute)
-        shapeExprs.push_back(b.getStringAttr("$0"));
+        callOps.push_back(startV);
       if (ownedKeys) {
-        shapeExprs.push_back(b.getStringAttr("$2"));
-        shapeExprs.push_back(b.getStringAttr("$3"));
+        callOps.push_back(loV);
+        callOps.push_back(hiV);
       }
       if (ownerAxis) {
-        std::string base = "a" + std::to_string(domainArg);
-        std::string last = "cols";
+        Value lastV = colsV;
         for (int64_t j = 0; j < rankDomain - 1; ++j) {
           if (j != *ownerAxis) {
-            std::string dm = base + "d" + std::to_string(j);
-            last = "(" + dm + " ? " + last + " / " + dm + " : 0)";
+            Value dm = slotDimVals[domainArg][j];
+            lastV = hSel(hCmp(arith::CmpIPredicate::ne, dm, z0),
+                         hDiv(lastV, dm), z0);
           }
         }
         for (int64_t j = 0; j < rankDomain; ++j) {
-          shapeExprs.push_back(b.getStringAttr(
-              j == *ownerAxis    ? "$1"
-              : rankDomain == 2  ? "cols"
-              : j + 1 == rankDomain ? last
-                                 : (base + "d" + std::to_string(j))));
+          callOps.push_back(j == *ownerAxis       ? countV
+                            : rankDomain == 2     ? colsV
+                            : j + 1 == rankDomain ? lastV
+                                                  : slotDimVals[domainArg][j]);
         }
       }
-      makeOp(b, loc, "host_call_row_task", callShapeVals, {},
-             {b.getNamedAttr("sym_name", b.getStringAttr("row_task")),
-              b.getNamedAttr("slot_args", b.getArrayAttr(slotArgs)),
-              b.getNamedAttr("shape_exprs", b.getArrayAttr(shapeExprs)),
-              b.getNamedAttr("stride_exprs", b.getArrayAttr(strideExprs))});
-      makeOp(b, loc, "end");
+      callOps.append(stridePassVals.begin(), stridePassVals.end());
+      makeOp(b, loc, "host_call_row_task", callOps, {},
+             {b.getNamedAttr("callee", rowCallee),
+              b.getNamedAttr("num_slots",
+                             b.getI64IntegerAttr(fn.getNumArguments()))});
     };
 
     if (auto keysAttr = task.getAttrOfType<IntegerAttr>("cpu.key_extent")) {
       int64_t keys = keysAttr.getInt();
-      emitRowLet("keys", std::to_string(keys));
-      emitRowLet("lines", "(keys + 15) / 16");
-      emitRowLet("n_thr", "workers < lines ? workers : lines");
-      Operation *pKeys =
-          makeOp(b, loc, "host_omp_for", {}, {},
-                 {b.getNamedAttr("iv", b.getStringAttr("b")),
-                  b.getNamedAttr("lb", b.getStringAttr("0")),
-                  b.getNamedAttr("ub", b.getStringAttr("n_thr")),
-                  b.getNamedAttr("step", b.getStringAttr("1")),
-                  b.getNamedAttr("parallel", b.getBoolAttr(true)),
-                  b.getNamedAttr("simd", b.getBoolAttr(false)),
-                  b.getNamedAttr("x86_simd", b.getBoolAttr(false)),
-                  b.getNamedAttr("schedule", b.getStringAttr("static")),
-                  b.getNamedAttr("num_threads", b.getStringAttr("n_thr")),
-                  b.getNamedAttr("if_cond", b.getStringAttr("n_thr > 1"))},
-                 1);
-      makeOp(b, loc, "end");
-      Block &pBb = pKeys->getRegion(0).emplaceBlock();
-      b.setInsertionPointToEnd(&pBb);
-      Value startV = emitRowDef("0");
-      Value countV = emitRowDef("rows");
-      Value loV = emitRowDef("16 * (lines * b / n_thr)");
-      Value hiV = emitRowDef("16 * (lines * (b + 1) / n_thr)");
+      Value linesV = hConst((keys + 15) / 16);
+      Value nThrV = hMin(workersV, linesV);
+      Block *pBb = emitRowOmpFor(z0, nThrV, c1, nThrV,
+                                 hCmp(arith::CmpIPredicate::sgt, nThrV, c1));
+      enterBlock(pBb);
+      Value bIv = pBb->getArgument(0);
+      Value startV = emitRowDef(z0);
+      Value countV = emitRowDef(rowsV);
+      Value loV = emitRowDef(
+          hMul(hConst(16), hDiv(hMul(linesV, bIv), nThrV)));
+      Value hiV = emitRowDef(
+          hMul(hConst(16), hDiv(hMul(linesV, hAdd(bIv, c1)), nThrV)));
       emitDispatchBody(startV, countV, loV, hiV);
     } else {
-      std::string chunkExpr =
-          projected ? ("a" + std::to_string(domainArg) + "d" +
-                       std::to_string(slotFacts[domainArg].rank - 2))
-                    : "rows";
-      emitRowLet("groups", "1 + (rows - 1) / grain");
-      emitRowLet("bins", "groups < workers ? groups : workers");
-      auto emitChunkWalk = [&](StringRef startExpr, StringRef endExpr) {
-        emitRowLet("cur", startExpr, /*isMut=*/true);
+      Value chunkVal =
+          projected ? slotDimVals[domainArg][slotFacts[domainArg].rank - 2]
+                    : rowsV;
+      Value groupsV = hAdd(c1, hDiv(hSub(rowsV, c1), grainV));
+      Value binsV = hMin(groupsV, workersV);
+      auto emitChunkWalk = [&](Value startInit, Value endBound) {
+        Value curVar = emitRowDef(startInit, /*isMut=*/true);
         Operation *wOp =
-            makeOp(b, loc, "host_while", {}, {},
-                   {b.getNamedAttr("cond",
-                                   b.getStringAttr(("cur < " + endExpr).str()))},
-                   1);
+            makeOp(b, loc, "host_while", {curVar, endBound}, {}, {}, 1);
         Block &wBb = wOp->getRegion(0).emplaceBlock();
         OpBuilder::InsertionGuard wg(b);
         b.setInsertionPointToEnd(&wBb);
-        Value startV = emitRowDef("cur");
-        Value countV;
-        if (projected) {
-          emitRowLet("rem", chunkExpr + " - cur % " + chunkExpr);
-          countV =
-              emitRowDef((endExpr + " - cur < rem ? " + endExpr + " - cur : rem")
-                             .str());
-        } else {
-          countV = emitRowDef((endExpr + " - cur").str());
-        }
-        emitRowAssign("cur", "cur + $0", {countV});
+        makeOp(b, loc, "end");
+        enterBlock(&wBb);
+        Value startV = emitRowDef(curVar);
+        Value countV =
+            projected ? emitRowDef(hMin(hSub(endBound, curVar),
+                                        hSub(chunkVal, hRem(curVar, chunkVal))))
+                      : emitRowDef(hSub(endBound, curVar));
+        emitRowAssign(curVar, hAdd(curVar, countV));
         emitDispatchBody(startV, countV, {}, {});
       };
-      Operation *sIf =
-          makeOp(b, loc, "host_if", {}, {},
-                 {b.getNamedAttr("cond", b.getStringAttr("bins <= 1"))}, 1);
+      Operation *sIf = makeOp(
+          b, loc, "host_if", {hCmp(arith::CmpIPredicate::sle, binsV, c1)}, {},
+          {}, 1);
       {
         Block &sBb = sIf->getRegion(0).emplaceBlock();
         OpBuilder::InsertionGuard sg(b);
         b.setInsertionPointToEnd(&sBb);
-        emitChunkWalk("0", "rows");
-        makeOp(b, loc, "host_guard_return", {}, {},
-               {b.getNamedAttr("cond", b.getStringAttr("1")),
-                b.getNamedAttr("code", b.getI32IntegerAttr(0))});
         makeOp(b, loc, "end");
+        enterBlock(&sBb);
+        emitChunkWalk(z0, rowsV);
+        emitRowGuard(hBool(true), 0);
       }
-      Operation *pRows =
-          makeOp(b, loc, "host_omp_for", {}, {},
-                 {b.getNamedAttr("iv", b.getStringAttr("b")),
-                  b.getNamedAttr("lb", b.getStringAttr("0")),
-                  b.getNamedAttr("ub", b.getStringAttr("bins")),
-                  b.getNamedAttr("step", b.getStringAttr("1")),
-                  b.getNamedAttr("parallel", b.getBoolAttr(true)),
-                  b.getNamedAttr("simd", b.getBoolAttr(false)),
-                  b.getNamedAttr("x86_simd", b.getBoolAttr(false)),
-                  b.getNamedAttr("schedule", b.getStringAttr("static")),
-                  b.getNamedAttr("num_threads", b.getStringAttr("bins")),
-                  b.getNamedAttr("if_cond", b.getStringAttr("bins > 1"))},
-                 1);
-      makeOp(b, loc, "end");
-      Block &pBb = pRows->getRegion(0).emplaceBlock();
-      b.setInsertionPointToEnd(&pBb);
-      emitRowLet("group",
-                 "(groups / bins * b + (groups % bins * b) / bins) * grain");
-      emitRowLet(
-          "end",
-          "b + 1 == bins ? rows : (groups / bins * (b + 1) + (groups % bins * "
-          "(b + 1)) / bins) * grain");
-      emitChunkWalk("group", "end");
-      makeOp(b, loc, "end");
+      Block *pBb = emitRowOmpFor(z0, binsV, c1, binsV,
+                                 hCmp(arith::CmpIPredicate::sgt, binsV, c1));
+      enterBlock(pBb);
+      Value bIv = pBb->getArgument(0);
+      Value qBase = hDiv(groupsV, binsV);
+      Value rBase = hRem(groupsV, binsV);
+      Value groupV = hMul(
+          hAdd(hMul(qBase, bIv), hDiv(hMul(rBase, bIv), binsV)), grainV);
+      Value bNext = hAdd(bIv, c1);
+      Value nextGroupV =
+          hMul(hAdd(hMul(qBase, bNext), hDiv(hMul(rBase, bNext), binsV)),
+               grainV);
+      Value endV =
+          hSel(hCmp(arith::CmpIPredicate::eq, bNext, binsV), rowsV, nextGroupV);
+      emitChunkWalk(groupV, endV);
     }
   }
 
@@ -4812,7 +4760,7 @@ llvm::Error describeWeftRowPackage(func::FuncOp fn, Operation &prog,
   }
   llvm::json::Array shapeParams;
   for (Attribute a : prog.getAttrOfType<ArrayAttr>("shape_parameters"))
-    shapeParams.push_back(cast<StringAttr>(a).str());
+    shapeParams.push_back(cast<FlatSymbolRefAttr>(a).getValue().str());
   llvm::json::Array compact;
   for (int64_t c :
        prog.getAttrOfType<DenseI64ArrayAttr>("contiguous_slots").asArrayRef())

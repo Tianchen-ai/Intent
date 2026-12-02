@@ -15,17 +15,6 @@ void nativePanelCost(compilerinfra::Unit &u) {
           compilerinfra::CostEstimate e;
           e.scope = "one native task";
           e.bottleneck = "SIMD/RVV register file and local array supply";
-          if (dot.getName().stripDialect() == "q4k_dot")
-            return e;
-          if (dot.getName().stripDialect() == "quant_contract") {
-            auto fmt = dot.getAttrOfType<mlir::StringAttr>("format");
-            const auto *spec =
-                fmt ? intentdsl::kir::lookupQuantFormat(fmt.getValue())
-                    : nullptr;
-            if (spec && spec->roleLayout ==
-                            intentdsl::kir::QuantRoleLayout::RecordGemv)
-              return e;
-          }
           auto g = intentdsl::kir::contractionShape(
               dot, op->getOperand(0),
               *ctx.target.services.get<intentdsl::CallFacts>());
@@ -64,9 +53,6 @@ void nativePanelCost(compilerinfra::Unit &u) {
                                 : columns + 2.0));
           double spill = std::max(0.0, live - vecRegs) * t[3] * 4.0 * 2.0 * g->k;
 
-          // When N > tile_n and N % tile_n != 0, Weft task.weftir emits a
-          // dynamic [-2] column slice whose K-loop accumulator materializes
-          // in local stack storage rather than staying in vector registers.
           bool dynamicColTail = (g->n > t[1]) && (g->n % t[1] != 0);
 
           int64_t packCode = t.size() > 4 ? t[4] : 0;
@@ -82,7 +68,8 @@ void nativePanelCost(compilerinfra::Unit &u) {
                                : rawElemBytes;
           bool inF32 = (inBytes == 4.0 && !lhsElem.isInteger(32));
 
-          double maxLiveRows = std::max(1.0, std::floor(16.0 / std::max(1.0, columns)));
+          double maxLiveRows =
+              std::max(1.0, std::floor(16.0 / std::max(1.0, columns)));
           double simultaneousRows =
               inF32 ? std::min<double>(t[0], maxLiveRows)
                     : (machine->boundWidening
@@ -93,10 +80,6 @@ void nativePanelCost(compilerinfra::Unit &u) {
               (std::ceil(double(t[0]) / simultaneousRows) - 1.0) * t[1] * g->k *
               inBytes;
 
-          // On x86, Weft native outer_contract materializes local ArrayStorage +
-          // validity masks for admitted operands and output; on RVV, static tiles
-          // stream directly into vector registers while dynamic [-2] column tails
-          // spill the f32 accumulator array per K step.
           double arrayCopyBytes =
               machine->boundWidening
                   ? (dynamicColTail ? 2.0 * double(t[0]) * t[1] * 4.0 * g->k
@@ -136,67 +119,6 @@ void nativePanelCost(compilerinfra::Unit &u) {
        COMPILERINFRA_SOURCE});
 
   u.costModels.push_back(
-      {{"q4k-panels", "levels/execution/cpu::matrix-partition", "2",
-        [](mlir::Operation *op, const compilerinfra::StructuralCandidate &c,
-           compilerinfra::CostContext &ctx)
-            -> llvm::Expected<compilerinfra::CostEstimate> {
-          const auto t = mlir::cast<mlir::DenseI64ArrayAttr>(c.value);
-          auto &dot = intentdsl::cpu::calculation(*op);
-          auto g = intentdsl::kir::contractionShape(
-              dot, op->getOperand(0),
-              *ctx.target.services.get<intentdsl::CallFacts>());
-          if (!g)
-            return g.takeError();
-          compilerinfra::CostEstimate e;
-          e.scope = "one native record task";
-          e.bottleneck = "packed weight decoding and subgroup dot products";
-          const auto *machine =
-              ctx.target.services.get<intentdsl::cpu::RowMachine>();
-          const auto *fields = ctx.target.services.get<RecordFields>();
-          int64_t rows = std::min(t[0], g->m);
-          double dotWork = 2. * rows * g->k;
-          e.terms["subgroup_ops"] = {dotWork, "FLOP"};
-          double work = dotWork;
-          auto format = dot.getAttrOfType<mlir::StringAttr>("format");
-          const auto *spec =
-              format ? intentdsl::kir::lookupQuantFormat(format.getValue())
-                     : nullptr;
-          if (spec &&
-              spec->roleLayout == intentdsl::kir::QuantRoleLayout::RecordGemv &&
-              !fields->grouped) {
-            int64_t lanes = t[3], bits = lanes * 32;
-            int64_t parallel = fields->decodedRows(*spec, bits, t[0]);
-            double blocks = double(g->k) / spec->blockElements;
-            double groups = double(spec->blockElements) /
-                            RecordFields::subgroupWidth(*spec);
-            // Each input row supplies one activation record to all weight
-            // rows in its register block. Byte-plane reconstruction performs
-            // a shift and mask per plane, then merges adjacent planes.
-            double weightVectors =
-                rows * blocks * llvm::divideCeil(spec->blockElements * 8, bits);
-            double decode = weightVectors * (3 * spec->numBitPlanes - 1);
-            double scales = rows * blocks * std::ceil(groups / lanes) *
-                            (1 + (spec->zeroBias != 0));
-            double activationLoads =
-                llvm::divideCeil(rows, parallel) * blocks *
-                llvm::divideCeil(spec->blockElements * 8, bits);
-            e.terms["record_rows_per_group"] = {double(parallel), "count"};
-            e.terms["record_decode_vectors"] = {decode, "count"};
-            e.terms["record_scale_vectors"] = {scales, "count"};
-            e.terms["activation_vector_loads"] = {activationLoads, "count"};
-            work += (decode + scales + activationLoads) * lanes;
-          }
-          auto rate = intentdsl::quantity(ctx, "vector", "FLOP/ns");
-          double effRate =
-              rate ? *rate / machine->workers : machine->vectorBits / 8.;
-          // The common partition estimator scales the per-task issue time
-          // by the number of waves and separately accounts for record traffic.
-          e.timeNs = 25. + work / effRate;
-          return e;
-        }},
-       COMPILERINFRA_SOURCE});
-
-  u.costModels.push_back(
       {{"brgemm-panels", "levels/execution/cpu::matrix-partition", "1",
         [](mlir::Operation *op, const compilerinfra::StructuralCandidate &c,
            compilerinfra::CostContext &ctx)
@@ -221,38 +143,6 @@ void nativePanelCost(compilerinfra::Unit &u) {
                         std::ceil(double(g->n) / t[1]) * g->batches;
           double waves = std::max(1.0, std::ceil(jobs / workers));
           constexpr double kTlsLookupNs = 8.0;
-
-          if (impl.dtype == "q4k") {
-            bool amx = ctx.target.features.count("amx_int8") > 0 && t[0] >= 16;
-            auto launch = intentdsl::quantity(ctx, "launch", "ns"),
-                 sync = intentdsl::quantity(ctx, "sync", "ns");
-            double amxEnterLeaveNs =
-                (launch ? *launch * 4.0 : 11000.0) +
-                (sync ? *sync * 2.0 : 1400.0);
-            double planNs = sync ? *sync * 1.5 : 1000.0;
-            double amxCtx = amx ? amxEnterLeaveNs : planNs;
-            e.bottleneck = "per-subgroup ukernel call, 16-col padding, and nibble unpack";
-            double subgroups = double(g->k) / 32.0;
-            double unpackBytes = double(t[0]) * g->k * 2.0;
-            e.terms["subgroup_ukernel_calls"] = {subgroups, "count"};
-            e.terms["nibble_stack_bytes"] = {unpackBytes, "B"};
-            if (read && write && rate) {
-              double callCost = launch ? std::min(*launch * 0.05, 25.0) : 20.0;
-              double ops = double(t[0]) * subgroups * 16.0;
-              e.timeNs = amxCtx / waves + subgroups * callCost +
-                         (unpackBytes / 2.0) * workers *
-                             (1.0 / *read + 1.0 / *write) +
-                         (ops * workers) / *rate;
-            } else {
-              auto *machine =
-                  ctx.target.services.get<intentdsl::cpu::RowMachine>();
-              double effRate = double(machine->vectorBits) / 8.0;
-              double ops = double(t[0]) * subgroups * 16.0;
-              e.timeNs = amxCtx / waves + subgroups * 20.0 +
-                         unpackBytes / 32.0 + ops / effRate;
-            }
-            return e;
-          }
 
           if (impl.dtype == "bf16" || impl.dtype == "s8") {
             e.bottleneck = "AMX zero-copy pack32 BRGeMM";

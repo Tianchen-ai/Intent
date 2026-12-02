@@ -410,6 +410,11 @@ TerminalPrinter tilePrinter() {
   leaf("arith.extui",[unsignedType](const LocalOpView &v){
     return "tl.cast(tl.cast("+v.operand(0).str()+","+unsignedType(v.operandType(0))+"),"+dtype(v.resultType(0))+")";
   });
+  leaf("arith.uitofp",[unsignedType](const LocalOpView &v){
+    auto elem = getElementTypeOrSelf(v.operandType(0));
+    std::string u = elem.isInteger(1) ? "tl.uint8" : unsignedType(v.operandType(0));
+    return "tl.cast(tl.cast("+v.operand(0).str()+","+u+"),"+dtype(v.resultType(0))+")";
+  });
   for (auto [name,tok]:{std::pair{"arith.divui","//"},{"arith.remui","%"},{"arith.shrui",">>"}}) {
     leaf(name,[tok,unsignedType](const LocalOpView &v) {
       auto u=unsignedType(v.operandType(0));
@@ -445,7 +450,7 @@ TerminalPrinter tritonPrinter() {
   printer.operations["triton_src.runtime_source"] = PrintRule::local(
       [](const LocalOpView &v, PrintPoint at, PrintContext &p) -> llvm::Error {
         if (at == PrintPoint::Enter) {
-          auto impl = v.attrOfType<StringAttr>("implementation");
+          auto impl = v.attrOfType<FlatSymbolRefAttr>("implementation");
           if (!impl)
             return llvm::createStringError(
                 "missing runtime_source implementation");
@@ -472,6 +477,79 @@ TerminalPrinter tritonPrinter() {
     return llvm::Error::success();
   };
   intentdsl::kir::registerElementwisePrinter(printer, intentdsl::kir::MathTarget::Triton);
+
+  printer.forbidCodeStringAttrs = true;
+  printer.allowEnumStringAttr("triton_src.tile_program", "calling_convention",
+                              {"matrix", "owners", "column_partials"});
+  printer.allowEnumStringAttr("triton_src.rows", "step", {"rows"});
+  printer.allowEnumStringAttr("triton_src.dimension", "name", {"M", "N"});
+  printer.allowEnumStringAttr("triton_src.splat", "dimensions",
+                              {"ROWS", "WIDTH"});
+  printer.allowEnumStringAttr(
+      "triton_src.map", "kind",
+      {"i32", "i64", "f32", "select", "ceildiv", "min", "add_rn", "mul_rn",
+       "and", "lt", "ge", "eq", "add", "sub", "mul", "floordiv"});
+  printer.allowEnumStringAttr("triton_src.axis_reduce", "algebra",
+                              {"sum", "max"});
+  for (StringRef op : {"triton_src.reduce", "triton_src.neutralize",
+                       "triton_src.identity", "triton_src.combine"})
+    printer.allowEnumStringAttr(op, "algebra", {"sum", "max_num"});
+  for (StringRef op : {"triton_src.summary_identity", "triton_src.summary_merge"})
+    printer.allowEnumStringAttr(op, "algebra", {"welford"});
+  printer.allowEnumStringAttr("triton_src.tile_reduce", "algebra",
+                              {"sum", "max", "min"});
+  for (StringRef op : {"triton_src.fetch_add", "triton_src.tile_atomic_fetch_add",
+                       "triton_src.tile_atomic_xchg"}) {
+    printer.allowEnumStringAttr(op, "scope", {"workgroup", "device"});
+    printer.allowEnumStringAttr(
+        op, "order", {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  }
+  printer.allowEnumStringAttr(
+      "triton_src.tile_atomic_add", "order",
+      {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  printer.allowEnumStringAttr("triton_src.tile_scalar_cas", "ordering",
+                              {"relaxed", "acquire", "release", "acq_rel"});
+  printer.allowEnumStringAttr(
+      "triton_src.tile_atomic_value", "kind",
+      {"add", "store", "load", "compare_exchange", "exchange", "and", "or",
+       "xor", "min", "max"});
+  printer.allowEnumStringAttr("triton_src.tile_atomic_value", "ordering",
+                              {"relaxed", "acquire", "release", "acq_rel"});
+  printer.allowEnumStringAttr("triton_src.tile_read", "eviction_policy",
+                              {"evict_first", "evict_last"});
+  printer.allowEnumStringAttr("triton_src.tile_dot", "input_precision",
+                              {"ieee", "tf32"});
+  printer.allowEnumStringAttr("triton_src.scaled_mma", "format",
+                              {"e2m1", "e4m3", "e5m2"});
+  for (StringRef op : {"triton_src.div", "arith.divf"})
+    printer.allowEnumStringAttr(op, "triton_src.division",
+                                {"rn", "reciprocal"});
+  const std::initializer_list<StringRef> denormalModes = {
+      "ieee",
+      "preserve-sign",
+      "positive-zero",
+      "dynamic",
+      "ieee,ieee",
+      "ieee,preserve-sign",
+      "ieee,positive-zero",
+      "ieee,dynamic",
+      "preserve-sign,ieee",
+      "preserve-sign,preserve-sign",
+      "preserve-sign,positive-zero",
+      "preserve-sign,dynamic",
+      "positive-zero,ieee",
+      "positive-zero,preserve-sign",
+      "positive-zero,positive-zero",
+      "positive-zero,dynamic",
+      "dynamic,ieee",
+      "dynamic,preserve-sign",
+      "dynamic,positive-zero",
+      "dynamic,dynamic"};
+  for (StringRef op :
+       {"arith.addf", "arith.subf", "arith.mulf", "arith.divf", "math.exp",
+        "math.exp2", "triton_src.add", "triton_src.sub", "triton_src.mul",
+        "triton_src.div"})
+    printer.allowEnumStringAttr(op, "denormal-fp-math", denormalModes);
   return printer;
 }
 } // namespace CI_UNIT_NAMESPACE

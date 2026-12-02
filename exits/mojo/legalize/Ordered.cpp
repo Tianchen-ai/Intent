@@ -65,44 +65,6 @@ void unrollShortWindow(Operation &space) {
   }
 }
 
-std::string scalarTypeStr(Type t) {
-  if(t.isInteger(8))return t.isUnsignedInteger()?"UInt8":"Int8";
-  if (t.isIndex())
-    return "Int";
-  if (t.isF16())
-    return "Float16";
-  if (t.isBF16())
-    return "BFloat16";
-  if (t.isF32())
-    return "Float32";
-  if (t.isInteger(1))
-    return "Bool";
-  if (t.isUnsignedInteger(64))
-    return "UInt64";
-  if (t.isInteger(64))
-    return "Int64";
-  return "Int32";
-}
-
-std::string dtypeBare(Type t) {
-  if (auto sh = dyn_cast<ShapedType>(t))
-    t = sh.getElementType();
-  if(t.isInteger(8)) return t.isUnsignedInteger()?"uint8":"int8";
-  if (t.isBF16())
-    return "bfloat16";
-  if (t.isF16())
-    return "float16";
-  if (t.isInteger(1))
-    return "bool";
-  if (t.isUnsignedInteger(64))
-    return "uint64";
-  if (t.isInteger(64))
-    return "int64";
-  if (t.isInteger(32))
-    return "int32";
-  return "float32";
-}
-
 Operation *makeOp(OpBuilder &b, Location loc, StringRef name,
                   ValueRange operands = {}, TypeRange types = {},
                   ArrayRef<NamedAttribute> attrs = {},
@@ -297,23 +259,19 @@ struct OrderedLowerer {
   }
 
   Value declSlot(Type ty, Value initVal, Value origRef) {
-    if (auto rt = dyn_cast<RankedTensorType>(ty)) {
+    if (isa<RankedTensorType>(ty)) {
       int64_t w = simdWidthOf(origRef);
       SmallVector<Value> inits;
       if (initVal)
         inits.push_back(initVal);
       return makeOp(b, loc, "acc_decl", inits, {ty},
-                    {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(rt))),
-                     b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                    {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
           ->getResult(0);
     }
     SmallVector<Value> inits;
     if (initVal)
       inits.push_back(initVal);
-    return makeOp(b, loc, "scalar_decl", inits, {ty},
-                  {b.getNamedAttr("scalar_type",
-                                  b.getStringAttr(scalarTypeStr(ty)))})
-        ->getResult(0);
+    return makeOp(b, loc, "scalar_decl", inits, {ty})->getResult(0);
   }
 
   Value readSlot(Value slot) {
@@ -343,16 +301,14 @@ struct OrderedLowerer {
     auto word = b.create<arith::ConstantIntOp>(loc, value, 32);
     return makeOp(b, loc, "splat_scalar", {word},
                   {batchVecType(b.getI32Type())},
-                  {b.getNamedAttr("dtype", b.getStringAttr("int32")),
-                   b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
+                  {b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
         ->getResult(0);
   }
 
   // Mojo SIMD.ne on floats uses an ordered comparison.
   Value float32NaNMask(Value x) {
     auto bits =
-        makeOp(b, loc, "simd_bitcast", {x}, {batchVecType(b.getI32Type())},
-               {b.getNamedAttr("dtype", b.getStringAttr("int32"))})
+        makeOp(b, loc, "simd_bitcast", {x}, {batchVecType(b.getI32Type())})
             ->getResult(0);
     Value magnitude =
         b.create<arith::AndIOp>(loc, bits, splatInt32(0x7fffffff));
@@ -367,8 +323,7 @@ struct OrderedLowerer {
     if (initVal)
       inits.push_back(initVal);
     return makeOp(b, loc, "acc_decl", inits, {vecTy},
-                  {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(vecTy))),
-                   b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
+                  {b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
         ->getResult(0);
   }
 
@@ -386,8 +341,7 @@ struct OrderedLowerer {
       if (origTy.isIndex())
         s0 = b.create<arith::IndexCastOp>(loc, b.getI64Type(), s0);
       return makeOp(b, loc, "splat_scalar", {s0}, {vecTy},
-                    {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(elemTy))),
-                     b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
+                    {b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
           ->getResult(0);
     }
     SmallVector<Value, 16> scalars;
@@ -398,10 +352,7 @@ struct OrderedLowerer {
       scalars.push_back(sl);
     }
     return makeOp(b, loc, "pack_apply", scalars, {vecTy},
-                  {b.getNamedAttr("in_dtype", b.getStringAttr(dtypeBare(elemTy))),
-                   b.getNamedAttr("out_dtype",
-                                  b.getStringAttr(dtypeBare(elemTy))),
-                   b.getNamedAttr("kind", b.getStringAttr("id"))})
+                  {b.getNamedAttr("kind", b.getStringAttr("id"))})
         ->getResult(0);
   }
 
@@ -593,8 +544,7 @@ struct OrderedLowerer {
       auto ft = batchVecType(b.getF32Type()), it = batchVecType(b.getI32Type());
       auto literal = [&](float v) {
         return makeOp(b, loc, "splat_scalar", {constF32(b, loc, v)}, {ft},
-                      {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                       b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
+                      {b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
             ->getResult(0);
       };
       auto binary = [&](StringRef kind, Value x, Value y) -> Value {
@@ -617,10 +567,7 @@ struct OrderedLowerer {
       auto convert = [&](Value x, StringRef to) {
         bool bits = to == "bitcast";
         return makeOp(b, loc, bits ? "simd_bitcast" : "scalar_cast", {x},
-                      {to == "int32" ? it : ft},
-                      {b.getNamedAttr(
-                          "dtype",
-                          b.getStringAttr(bits ? StringRef("float32") : to))})
+                      {to == "int32" ? it : ft})
             ->getResult(0);
       };
 
@@ -639,8 +586,7 @@ struct OrderedLowerer {
       // by an exact power of two to preserve f32 subnormals and overflow.
       auto splat = [&](float x) {
         return makeOp(b, loc, "splat_scalar", {constF32(b, loc, x)}, {vTy},
-                      {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                       b.getNamedAttr("width", b.getI64IntegerAttr(batch))})->getResult(0);
+                      {b.getNamedAttr("width", b.getI64IntegerAttr(batch))})->getResult(0);
       };
       Value x = getBatchVec(e2.getOperand(), lanes);
       auto cmp = [&](StringRef pred, Value rhs) {
@@ -663,8 +609,7 @@ struct OrderedLowerer {
       // Between -150 and -149 the exact result rounds to the least
       // subnormal. Avoid a second rounding at the zero/minsub midpoint.
       auto minsub =
-          makeOp(b, loc, "simd_bitcast", {splatInt32(1)}, {vTy},
-                 {b.getNamedAttr("dtype", b.getStringAttr("float32"))})
+          makeOp(b, loc, "simd_bitcast", {splatInt32(1)}, {vTy})
               ->getResult(0);
       weight = select(cmp("lt", splat(-149)), minsub, weight);
       weight = select(tiny, zero, select(overflow, splat(std::numeric_limits<float>::infinity()), weight));
@@ -672,7 +617,8 @@ struct OrderedLowerer {
       return true;
     }
     if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp,
-            math::RsqrtOp, arith::ExtFOp, arith::TruncFOp>(op)) {
+            math::RsqrtOp, arith::ExtFOp, arith::TruncFOp,
+            arith::UIToFPOp>(op)) {
       if (!canBatchVecType(op.getOperand(0).getType()))
         return false;
       OperationState st(loc, n);
@@ -689,9 +635,7 @@ struct OrderedLowerer {
       batchVecs[op.getResult(0)] =
           (inVec.getType() == outVecTy)
               ? inVec
-              : makeOp(b, loc, "scalar_cast", {inVec}, {outVecTy},
-                       {b.getNamedAttr("dtype",
-                                       b.getStringAttr(dtypeBare(outVecTy)))})
+              : makeOp(b, loc, "scalar_cast", {inVec}, {outVecTy})
                     ->getResult(0);
       return true;
     }
@@ -786,8 +730,7 @@ struct OrderedLowerer {
     Value zeroF = constF32(b, loc, 0.0f);
     Value zeroVec =
         makeOp(b, loc, "splat_scalar", {zeroF}, {f32x16},
-               {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                b.getNamedAttr("width", b.getI64IntegerAttr(16))})
+               {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
             ->getResult(0);
     auto *zLoop = makeOp(
         b, loc, "for_range",
@@ -837,8 +780,7 @@ struct OrderedLowerer {
     Type elemTy = cast<ShapedType>(vecTy).getElementType();
     Value slot =
         makeOp(b, loc, "acc_decl", {}, {vecTy},
-               {b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(elemTy))),
-                b.getNamedAttr("width", b.getI64IntegerAttr(width))})
+               {b.getNamedAttr("width", b.getI64IntegerAttr(width))})
             ->getResult(0);
     auto *lLoop = makeOp(
         b, loc, "for_range",
@@ -973,9 +915,7 @@ struct OrderedLowerer {
       int64_t w = simdWidthOf(outOrig);
       Value res =
           makeOp(b, loc, "splat_scalar", {in}, {outOrig.getType()},
-                 {b.getNamedAttr("dtype",
-                                 b.getStringAttr(dtypeBare(outOrig.getType()))),
-                  b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                 {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
               ->getResult(0);
       map.map(outOrig, res);
       return success();
@@ -1035,8 +975,7 @@ struct OrderedLowerer {
         if (scaleScalar) {
           scaleVec =
               makeOp(b, loc, "splat_scalar", {scaleScalar}, {f32x16},
-                     {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                      b.getNamedAttr("width", b.getI64IntegerAttr(16))})
+                     {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
                   ->getResult(0);
         }
         auto emitWriteChunk = [&](Value cIdx) {
@@ -1129,10 +1068,7 @@ struct OrderedLowerer {
     if (isa<arith::SIToFPOp, arith::FPToSIOp>(op)) {
       Value inVal = map.lookup(op.getOperand(0));
       Type outTy = op.getResult(0).getType();
-      Value res = makeOp(b, loc, "scalar_cast", {inVal}, {outTy},
-                         {b.getNamedAttr("dtype",
-                                         b.getStringAttr(dtypeBare(outTy)))})
-                      ->getResult(0);
+      Value res = makeOp(b, loc, "scalar_cast", {inVal}, {outTy})->getResult(0);
       map.map(op.getResult(0), res);
       return success();
     }
@@ -1140,6 +1076,7 @@ struct OrderedLowerer {
     if (ns == "arith" || ns == "math" || n == "mojo_row.erfc") {
       Operation *cloned = b.clone(op, map);
       cloned->removeAttr("cpu.owner_common");
+      cloned->removeAttr("cpu.weight_exp");
       cloned->removeAttr("mojo_row.pack_scalars");
       return success();
     }
@@ -1257,7 +1194,7 @@ struct OrderedLowerer {
                vecElemOk(bop.getOperand(1).getType());
       } else if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp,
                      math::RsqrtOp, arith::ExtFOp, arith::TruncFOp,
-                     arith::IndexCastOp, arith::SIToFPOp,
+                     arith::IndexCastOp, arith::SIToFPOp, arith::UIToFPOp,
                      arith::FPToSIOp>(bop)) {
         opOk = vecElemOk(bop.getOperand(0).getType());
       } else if (auto ci = dyn_cast<arith::CmpIOp>(bop)) {
@@ -1318,13 +1255,11 @@ struct OrderedLowerer {
                       ->getResult(0);
       Value identVec =
           makeOp(b, loc, "splat_scalar", {identScalar}, {f32xW},
-                 {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                  b.getNamedAttr("width", b.getI64IntegerAttr(W))})
+                 {b.getNamedAttr("width", b.getI64IntegerAttr(W))})
               ->getResult(0);
       vAccSlot =
           makeOp(b, loc, "acc_decl", {identVec}, {f32xW},
-                 {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                  b.getNamedAttr("width", b.getI64IntegerAttr(W))})
+                 {b.getNamedAttr("width", b.getI64IntegerAttr(W))})
               ->getResult(0);
     }
 
@@ -1352,8 +1287,7 @@ struct OrderedLowerer {
       batchVecs[ivOrig] =
           makeOp(b, loc, "simd_iota_add", {ivI64},
                  {RankedTensorType::get({W}, b.getI64Type())},
-                 {b.getNamedAttr("dtype", b.getStringAttr("int64")),
-                  b.getNamedAttr("width", b.getI64IntegerAttr(W))})
+                 {b.getNamedAttr("width", b.getI64IntegerAttr(W))})
               ->getResult(0);
       for (Operation &bop : loop.getBody()->without_terminator()) {
         if (&bop == redOp)
@@ -1735,9 +1669,7 @@ struct OrderedLowerer {
                 for (int c = 0; c < 4; ++c)
                   accs[s][c] =
                       makeOp(b, loc, "acc_decl", {}, {f32x16},
-                             {b.getNamedAttr("dtype",
-                                             b.getStringAttr("float32")),
-                              b.getNamedAttr("width",
+                             {b.getNamedAttr("width",
                                              b.getI64IntegerAttr(16))})
                           ->getResult(0);
               {
@@ -1771,9 +1703,7 @@ struct OrderedLowerer {
                           ->getResult(0);
                   Value wVec =
                       makeOp(b, loc, "splat_scalar", {wScalar}, {f32x16},
-                             {b.getNamedAttr("dtype",
-                                             b.getStringAttr("float32")),
-                              b.getNamedAttr("width",
+                             {b.getNamedAttr("width",
                                              b.getI64IntegerAttr(16))})
                           ->getResult(0);
                   for (int c = 0; c < 4; ++c)
@@ -1824,8 +1754,7 @@ struct OrderedLowerer {
                 for (size_t c = 0; c < columns.size(); ++c)
                   row.push_back(
                       makeOp(b, loc, "acc_decl", {}, {f32x16},
-                             {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                              b.getNamedAttr("width", b.getI64IntegerAttr(16))})
+                             {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
                           ->getResult(0));
               {
                 auto *tInner = makeOp(
@@ -1856,9 +1785,7 @@ struct OrderedLowerer {
                           ->getResult(0);
                   Value wVec =
                       makeOp(b, loc, "splat_scalar", {wScalar}, {f32x16},
-                             {b.getNamedAttr("dtype",
-                                             b.getStringAttr("float32")),
-                              b.getNamedAttr("width",
+                             {b.getNamedAttr("width",
                                              b.getI64IntegerAttr(16))})
                           ->getResult(0);
                   for (auto [slot, value] : llvm::zip_equal(acc[s], values))
@@ -2027,8 +1954,7 @@ struct OrderedLowerer {
                       {b.getNamedAttr("width", b.getI64IntegerAttr(batch)),
                        b.getNamedAttr(
                            "bytes",
-                           b.getI64IntegerAttr(e.getIntOrFloatBitWidth() / 8)),
-                       b.getNamedAttr("dtype", b.getStringAttr(dtypeBare(e)))})
+                           b.getI64IntegerAttr(e.getIntOrFloatBitWidth() / 8))})
                       ->getResult(0);
               continue;
             }
@@ -2216,8 +2142,7 @@ struct OrderedLowerer {
             for (size_t l = sub; l < subEnd; ++l) {
               accSlots.push_back(
                   makeOp(b, loc, "acc_decl", {}, {f32x16},
-                         {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                          b.getNamedAttr("width", b.getI64IntegerAttr(16))})
+                         {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
                       ->getResult(0));
             }
             auto *cLoop = makeOp(
@@ -2278,9 +2203,7 @@ struct OrderedLowerer {
           batchVecs[op.getResult(0)] =
               makeOp(b, loc, "pack_apply", scalarDots,
                      {RankedTensorType::get({batch}, b.getF32Type())},
-                     {b.getNamedAttr("in_dtype", b.getStringAttr("float32")),
-                      b.getNamedAttr("out_dtype", b.getStringAttr("float32")),
-                      b.getNamedAttr("kind", b.getStringAttr("id"))})
+                     {b.getNamedAttr("kind", b.getStringAttr("id"))})
                   ->getResult(0);
         }
         continue;
@@ -2362,15 +2285,13 @@ struct OrderedLowerer {
               alphaVecs.push_back(
                   makeOp(b, loc, "splat_scalar",
                          {getWideSplatScalar(l, alphaOrig)}, {f32x16},
-                         {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                          b.getNamedAttr("width", b.getI64IntegerAttr(16))})
+                         {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
                       ->getResult(0));
             }
             betaVecs.push_back(
                 makeOp(b, loc, "splat_scalar", {getWideSplatScalar(l, betaOrig)},
                        {f32x16},
-                       {b.getNamedAttr("dtype", b.getStringAttr("float32")),
-                        b.getNamedAttr("width", b.getI64IntegerAttr(16))})
+                       {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
                     ->getResult(0));
           }
           auto *cLoop = makeOp(
@@ -2418,15 +2339,11 @@ struct OrderedLowerer {
         SmallVector<Value, 16> scalars;
         for (auto &m : lanes)
           scalars.push_back(m.lookup(op.getOperand(0)));
-        Type inTy = op.getOperand(0).getType();
         Type outTy = op.getResult(0).getType();
         auto packTy = RankedTensorType::get({batch}, outTy);
         Value packed =
             makeOp(b, loc, "pack_apply", scalars, {packTy},
-                   {b.getNamedAttr("in_dtype", b.getStringAttr(dtypeBare(inTy))),
-                    b.getNamedAttr("out_dtype",
-                                   b.getStringAttr(dtypeBare(outTy))),
-                    b.getNamedAttr("kind",
+                   {b.getNamedAttr("kind",
                                    b.getStringAttr(op.getName().stripDialect()))})
                 ->getResult(0);
         for (size_t l = 0; l < lanes.size(); ++l) {
@@ -2633,30 +2550,16 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   // Region 0: row.mojo
   Block &kOuter = prog->getRegion(0).emplaceBlock();
   b.setInsertionPointToEnd(&kOuter);
-  SmallVector<Attribute> mojoParamTypes;
-  SmallVector<std::string> externCParams, callArgs;
+  SmallVector<Attribute> hostArgTypes;
   auto privateColumns =
       space.getAttrOfType<DenseI64ArrayAttr>("cpu.private_columns");
-  for (auto arg : fn.getArguments()) {
-    std::string aName = "a" + std::to_string(arg.getArgNumber());
-    callArgs.push_back(privateColumns && privateColumns[0] == arg.getArgNumber()
-                           ? "partial"
-                           : aName);
-    if (auto view = dyn_cast<MemRefType>(arg.getType())) {
-      mojoParamTypes.push_back(
-          b.getStringAttr("Pointer[" + scalarTypeStr(view.getElementType()) +
-                          ",MutUntrackedOrigin]"));
-      externCParams.push_back("void*");
-    } else {
-      mojoParamTypes.push_back(b.getStringAttr(scalarTypeStr(arg.getType())));
-      auto type = arg.getType();
-      externCParams.push_back(type.isF32() ? "float" : type.isInteger(64) ? "int64_t" : "int32_t");
-    }
-  }
+  for (auto arg : fn.getArguments())
+    hostArgTypes.push_back(TypeAttr::get(arg.getType()));
 
   auto *ownerFn =
       makeOp(b, loc, "owner_fn", {}, {},
-             {b.getNamedAttr("param_types", b.getArrayAttr(mojoParamTypes)),
+             {b.getNamedAttr("user_arity",
+                             b.getI64IntegerAttr(fn.getNumArguments())),
               b.getNamedAttr("uses_stack", b.getBoolAttr(usesStack)),
               b.getNamedAttr("owners", b.getI64IntegerAttr(owners))},
              1);
@@ -2686,17 +2589,17 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   b.setInsertionPointToEnd(&fnBb);
 
   if (brg && !foldTile) {
-    auto buffer = [&](StringRef dtype, int64_t count) {
+    auto buffer = [&](Type dtype, int64_t count) {
       return makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-                    {b.getNamedAttr("dtype", b.getStringAttr(dtype)),
+                    {b.getNamedAttr("dtype", TypeAttr::get(dtype)),
                      b.getNamedAttr("count", b.getI64IntegerAttr(count))})
           ->getResult(0);
     };
-    lowerer.packedQueries = buffer("bfloat16", batch * panel->depth);
-    lowerer.dots = buffer("float32", batch * panel->tokens);
+    lowerer.packedQueries = buffer(b.getBF16Type(), batch * panel->depth);
+    lowerer.dots = buffer(b.getF32Type(), batch * panel->tokens);
     if (pv) {
-      lowerer.weights = buffer("bfloat16", batch * panel->tokens);
-      lowerer.tokenWeights = buffer("bfloat16", batch * panel->tokens);
+      lowerer.weights = buffer(b.getBF16Type(), batch * panel->tokens);
+      lowerer.tokenWeights = buffer(b.getBF16Type(), batch * panel->tokens);
     }
   }
 
@@ -2707,7 +2610,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     // memory disambiguation aliasing across localStackBuf, vAddrBuf, and wideAccBuf.
     int64_t paddedScoreCount = batch * slots + ((batch * slots * 4) % 4096 == 0 ? 32 : 0);
     SmallVector<NamedAttribute, 3> scoreAllocAttrs{
-        b.getNamedAttr("dtype", b.getStringAttr("float32")),
+        b.getNamedAttr("dtype", TypeAttr::get(b.getF32Type())),
         b.getNamedAttr("count", b.getI64IntegerAttr(paddedScoreCount))};
     if (auto roleAttr = foundLocalBuf->getAttrOfType<StringAttr>("role"))
       scoreAllocAttrs.push_back(b.getNamedAttr("role", roleAttr));
@@ -2718,7 +2621,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
         lowerer.accExtent % 32 == 0) {
       int64_t paddedAddrCount = slots + ((slots * 8) % 4096 == 0 ? 24 : 0);
       SmallVector<NamedAttribute, 3> addrAllocAttrs{
-          b.getNamedAttr("dtype", b.getStringAttr("int64")),
+          b.getNamedAttr("dtype", TypeAttr::get(b.getI64Type())),
           b.getNamedAttr("count", b.getI64IntegerAttr(paddedAddrCount))};
       if (windowAttr)
         addrAllocAttrs.push_back(
@@ -2731,7 +2634,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   if (lowerer.invStride > 0) {
     lowerer.invPrepackBuf =
         makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-               {b.getNamedAttr("dtype", b.getStringAttr("float32")),
+               {b.getNamedAttr("dtype", TypeAttr::get(b.getF32Type())),
                 b.getNamedAttr(
                     "count",
                     b.getI64IntegerAttr(batch * lowerer.invStride))})
@@ -2740,7 +2643,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   if (lowerer.accStride > 0) {
     lowerer.wideAccBuf =
         makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-               {b.getNamedAttr("dtype", b.getStringAttr("float32")),
+               {b.getNamedAttr("dtype", TypeAttr::get(b.getF32Type())),
                 b.getNamedAttr("count",
                                b.getI64IntegerAttr(batch * lowerer.accStride))})
             ->getResult(0);
@@ -2798,8 +2701,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
       auto i64VecTy = RankedTensorType::get({batch}, b.getI64Type());
       lowerer.batchVecs[srcBody.getArgument(ax)] =
           makeOp(b, loc, "simd_iota_add", {baseI64}, {i64VecTy},
-                 {b.getNamedAttr("dtype", b.getStringAttr("int64")),
-                  b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
+                 {b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
               ->getResult(0);
     }
     pitch *= ext;
@@ -2822,61 +2724,39 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     OpBuilder::InsertionGuard rg(b);
     b.setInsertionPointToStart(&kOuter);
     makeOp(b, loc, "runtime_source", {}, {},
-           {b.getNamedAttr("implementation",
-                           b.getStringAttr("exits/mojo::simd-reduce-16x16"))});
+           {b.getNamedAttr(
+               "implementation",
+               FlatSymbolRefAttr::get(fn.getContext(),
+                                      "exits/mojo::simd-reduce-16x16"))});
   }
 
   // Region 1: entry.c (structured C host function + OpenMP loop + kernel call)
   Block &hBb = prog->getRegion(1).emplaceBlock();
   b.setInsertionPointToEnd(&hBb);
-  std::string externDecl =
-      "extern void owner_task(" + llvm::join(externCParams, ",") +
-      (externCParams.empty() ? "" : ",") + "int64_t,int64_t);";
-  if (brg)
-    externDecl = "extern int owner_task(" + llvm::join(externCParams, ",") +
-                 ",int64_t,int64_t,const void*,void*" +
-                 (pv ? ",const void*" : "") + (checkFinite ? ",int32_t" : "") +
-                 ");\nextern const void "
-                 "*intent_brgemm_get(int64_t,int64_t,int64_t,int64_t,int64_t,"
-                 "int64_t,int32_t,int32_t,int32_t);\n"
-                 "extern int64_t intent_brgemm_scratch_bytes(const void*);\n"
-                 "extern int32_t intent_brgemm_thread_enter(const "
-                 "void*);\nextern void intent_brgemm_thread_leave(void);";
-  if (pv) {
-
-    externDecl +=
-        "\n#include <stdlib.h>\nextern int32_t intent_pack_bf16_rows(const "
-        "uint16_t*,uint16_t*,int64_t,int64_t,int64_t);";
-  }
-  std::set<std::pair<std::string,std::string>> atomics;
-  space.walk([&](Operation *op){
-    if(op->getName().stripDialect()=="owner_atomic")atomics.emplace(op->getAttrOfType<StringAttr>("kind").str(),op->getAttrOfType<StringAttr>("ordering").str());
+  std::set<std::pair<std::string, std::string>> atomics;
+  space.walk([&](Operation *op) {
+    if (op->getName().stripDialect() == "owner_atomic")
+      atomics.emplace(op->getAttrOfType<StringAttr>("kind").str(),
+                      op->getAttrOfType<StringAttr>("ordering").str());
   });
-  for(const auto &[kind,ordering]:atomics){
-    auto order="__ATOMIC_"+StringRef(ordering).upper();
-    auto failure=(ordering=="acq_rel")?std::string("__ATOMIC_ACQUIRE"):(ordering=="release")?std::string("__ATOMIC_RELAXED"):order;
-    externDecl+="\nint32_t intent_atomic_"+kind+"_"+ordering+"(int32_t *p";
-    if(kind!="load")externDecl+=",int32_t x";
-    if(kind=="compare_exchange")externDecl+=",int32_t y";
-    externDecl+="){";
-    if(kind=="load")externDecl+="return __atomic_load_n(p,"+order+");";
-    else if(kind=="store")externDecl+="__atomic_store_n(p,x,"+order+"); return 0;";
-    else if(kind=="compare_exchange")externDecl+="__atomic_compare_exchange_n(p,&x,y,0,"+order+","+failure+"); return x;";
-    else if(kind=="exchange")externDecl+="return __atomic_exchange_n(p,x,"+order+");";
-    else if(kind=="min" || kind=="max"){
-      auto cmp=kind=="min"?"<":">";
-      externDecl+="int32_t old=__atomic_load_n(p,__ATOMIC_RELAXED); while(!__atomic_compare_exchange_n(p,&old,x"+std::string(cmp)+"old?x:old,0,"+order+","+failure+")){} return old;";
-    }else externDecl+="return __atomic_fetch_"+kind+"(p,x,"+order+");";
-    externDecl+="}";
+  SmallVector<Attribute> atomicKinds, atomicOrderings;
+  for (const auto &[kind, ordering] : atomics) {
+    atomicKinds.push_back(b.getStringAttr(kind));
+    atomicOrderings.push_back(b.getStringAttr(ordering));
   }
+  SmallVector<NamedAttribute, 6> cFnAttrs{
+      b.getNamedAttr("arg_types", b.getArrayAttr(hostArgTypes))};
+  if (!atomicKinds.empty()) {
+    cFnAttrs.push_back(
+        b.getNamedAttr("atomic_kinds", b.getArrayAttr(atomicKinds)));
+    cFnAttrs.push_back(
+        b.getNamedAttr("atomic_orderings", b.getArrayAttr(atomicOrderings)));
+  }
+  if (checkFinite)
+    cFnAttrs.push_back(b.getNamedAttr("check_finite", b.getUnitAttr()));
   if (pv && space.hasAttr("cpu.worker_output_ftz"))
-    externDecl += "\n#include <xmmintrin.h>";
-  auto *cFn = makeOp(
-      b, loc, "c_host_fn", {}, {},
-      {b.getNamedAttr("params",
-                      b.getStringAttr(intentdsl::cpu::matrixHostParams(fn))),
-       b.getNamedAttr("extern_decl", b.getStringAttr(externDecl))},
-      1);
+    cFnAttrs.push_back(b.getNamedAttr("worker_output_ftz", b.getUnitAttr()));
+  auto *cFn = makeOp(b, loc, "c_host_fn", {}, {}, cFnAttrs, 1);
   makeOp(b, loc, "end");
 
   Block &cFnBb = cFn->getRegion(0).emplaceBlock();
@@ -2924,12 +2804,15 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   if (brg)
     ompFor->setAttr("brgemm", b.getUnitAttr());
   b.setInsertionPointToEnd(&ompBb);
-  auto *invoke = makeOp(
-      b, loc, "c_owner_call", {}, {},
-      {b.getNamedAttr("call_args", b.getStringAttr(llvm::join(callArgs, ","))),
-       b.getNamedAttr("cyclic", b.getBoolAttr(useCyclic)),
-       b.getNamedAttr("count", b.getI64IntegerAttr(owners)),
-       b.getNamedAttr("grain", b.getI64IntegerAttr(grain))});
+  SmallVector<NamedAttribute, 6> callAttrs{
+      b.getNamedAttr("arity", b.getI64IntegerAttr(fn.getNumArguments())),
+      b.getNamedAttr("cyclic", b.getBoolAttr(useCyclic)),
+      b.getNamedAttr("count", b.getI64IntegerAttr(owners)),
+      b.getNamedAttr("grain", b.getI64IntegerAttr(grain))};
+  if (privateColumns)
+    callAttrs.push_back(
+        b.getNamedAttr("private_slot", b.getI64IntegerAttr(privateColumns[0])));
+  auto *invoke = makeOp(b, loc, "c_owner_call", {}, {}, callAttrs);
   if (brg)
     invoke->setAttr("brgemm", b.getUnitAttr());
   if (pv)
@@ -3019,16 +2902,16 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
     int64_t slots = winAttr.getInt(), batch = batchAttr.getInt();
     Value scoreBuf = winBufs[0];
     Operation *scoreAlloc = scoreBuf.getDefiningOp();
-    auto scoreDt = scoreAlloc->getAttrOfType<StringAttr>("dtype");
+    auto scoreDt = scoreAlloc->getAttrOfType<TypeAttr>("dtype");
     auto scoreCnt = scoreAlloc->getAttrOfType<IntegerAttr>("count");
-    if (!scoreDt || scoreDt.getValue() != "float32" || !scoreCnt ||
+    if (!scoreDt || !scoreDt.getValue().isF32() || !scoreCnt ||
         scoreCnt.getInt() < batch * slots)
       return scoreAlloc->emitError("invalid Mojo score_window stack buffer");
     if (!addrBufs.empty()) {
       Operation *addrAlloc = addrBufs[0].getDefiningOp();
-      auto addrDt = addrAlloc->getAttrOfType<StringAttr>("dtype");
+      auto addrDt = addrAlloc->getAttrOfType<TypeAttr>("dtype");
       auto addrCnt = addrAlloc->getAttrOfType<IntegerAttr>("count");
-      if (!addrDt || addrDt.getValue() != "int64" || !addrCnt ||
+      if (!addrDt || !addrDt.getValue().isSignlessInteger(64) || !addrCnt ||
           addrCnt.getInt() < slots)
         return addrAlloc->emitError("invalid Mojo window_addrs stack buffer");
     }
@@ -3215,7 +3098,7 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
   std::set<std::string> emittedResources;
   for (Operation &op : prog.getRegion(0).front()) {
     if (op.getName().getStringRef() == "mojo_row.runtime_source") {
-      auto impl = op.getAttrOfType<StringAttr>("implementation");
+      auto impl = op.getAttrOfType<FlatSymbolRefAttr>("implementation");
       if (!impl || !p.implementations.count(impl.getValue().str()))
         return op.emitError("unknown runtime_source implementation");
       emittedResources.insert(

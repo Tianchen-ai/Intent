@@ -111,7 +111,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
       p.features.insert("triton_weft_v0_2");
       if (options.getBoolean("weft_brgemm_available").value_or(false) &&
           options.getString("weft_brgemm_runtime").value_or("") == "SEQ") {
-        for (StringRef dt : {"f32", "f16", "bf16", "s8", "u8s8"}) {
+        for (StringRef dt : {"f32", "f16", "bf16", "s8"}) {
           std::string key = ("weft_brgemm_" + dt).str();
           if (options.getBoolean(key).value_or(false))
             p.features.insert(key);
@@ -176,7 +176,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   matrix->choices = {
       {2, v, 32, v}, {4, 2 * v, 64, v}, {8, 4 * v, 128, v}, {8, 3 * v, 64, v}};
   matrix->estimate = "exits/weft::native-panels";
-  matrix->records = {{8, 1, 256, v}, {16, 1, 256, v}, {64, 1, 256, v}};
   populateWeftMatrixContracts(*matrix, v, isRvv);
   if (auto e = p.services.provide<intentdsl::cpu::MatrixMachine>(matrix))
     return e;
@@ -236,7 +235,6 @@ void bind(Unit &u) {
              ParityStatus::Implemented,
              {"exits/weft::onednn-brgemm-f32", "exits/weft::onednn-brgemm-f16",
               "exits/weft::onednn-brgemm-bf16", "exits/weft::onednn-brgemm-s8",
-              "exits/weft::onednn-brgemm-u8s8",
               "levels/execution/cpu::contract-blocks"},
              "triton-weft >= 0.2.0 oneDNN SEQ BRGeMM ukernels on x86_64"});
   addParity({"levels/execution/cpu::vendor-brgemm-contraction",
@@ -257,10 +255,9 @@ void bind(Unit &u) {
              "x86 AVX-512 VNNI dot4 instructions are x86_64-specific; RISC-V lowers INT8 contractions via widened RVV si32 MAC in weft-simd-fma"});
   addParity({"levels/execution/cpu::q4k-packed-contraction",
              "*",
-             ParityStatus::Implemented,
-             {"exits/weft::weft-q4k-dot",
-              "levels/execution/cpu::contract-blocks"},
-             "Declarative GGUF Q4_K x Q8_K record encoding_decl and subquant level contraction"});
+             ParityStatus::Unsupported,
+             {},
+             "Software quantization is expressed via orthogonal Python author primitives"});
   addParity({"levels/execution/cpu::ordered-owner-pairing",
              "*",
              ParityStatus::Implemented,

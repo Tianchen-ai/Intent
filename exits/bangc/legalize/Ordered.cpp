@@ -5697,7 +5697,8 @@ struct OrderedLowerer {
     b.setInsertionPointToStart(sourcesBlk);
     for (auto &impl : neededImpls)
       makeOp("runtime_source", {}, {},
-             {b.getNamedAttr("implementation", b.getStringAttr(impl))});
+             {b.getNamedAttr("implementation",
+                             FlatSymbolRefAttr::get(b.getContext(), impl))});
 
     auto abiJson =
         llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi").getValue());

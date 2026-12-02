@@ -61,12 +61,8 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->globalAtomicBins=true;
   auto matrix=std::make_shared<intentdsl::block::MatrixTarget>();
   matrix->estimate="exits/triton::matrix-issues";
-  matrix->flatRecordBitPlanes = true;
-  matrix->supportsSplitGroupedRhs = true;
   matrix->structured.scaledE5M2=true;
   matrix->structured.sparsePanels=true;
-  matrix->flatSplitDequant = (*arch != 90);
-  matrix->splitDequantWriteScale = 1.0;
   matrix->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);
   matrix->smMmaOpsPerNs = (*arch == 90 ? 4500.0 : 1800.0);
   matrix->libraryGemmImpl = "exits/triton::cublas-gemm";
@@ -76,13 +72,9 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
       {"window_contract", {"exits/triton::native-dot"}},
       {"scaled_contract",
        {"exits/triton::scaled-mma", "exits/triton::native-dot",
-        "exits/triton::row-collective"}},
-      {"q4k_dot", {"exits/triton::row-collective"}}};
+        "exits/triton::row-collective"}}};
   if (*arch == 90)
     matrix->tiles = {
-        {2, 32, 256, R"({"num_warps":1,"num_stages":2})", "q4k_dot"},
-        {4, 32, 256, R"({"num_warps":2,"num_stages":2})", "q4k_dot"},
-        {8, 32, 256, R"({"num_warps":2,"num_stages":2})", "q4k_dot"},
         {16, 32, 32, R"({"num_warps":4,"num_stages":2})"},
         {32, 64, 32, R"({"num_warps":4,"num_stages":3})"},
         {32, 64, 64, R"({"num_warps":4,"num_stages":3})", "contract"},
@@ -90,12 +82,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
         {64, 64, 64, R"({"num_warps":4,"num_stages":5})", "contract", 2},
         {64, 128, 64, R"({"num_warps":4,"num_stages":5})", "contract", 2},
         {64, 128, 64, R"({"num_warps":8,"num_stages":3})"},
-        {32, 128, 128, R"({"num_warps":4,"num_stages":3})", "quant_contract", 2},
-        {64, 64, 64, R"({"num_warps":4,"num_stages":3})", "quant_contract", 2},
-        {64, 64, 128, R"({"num_warps":4,"num_stages":3})", "quant_contract", 2},
-        {64, 128, 128, R"({"num_warps":8,"num_stages":3})", "quant_contract", 2},
-        {128, 64, 128, R"({"num_warps":4,"num_stages":3})", "quant_contract", 2},
-        {128, 128, 64, R"({"num_warps":8,"num_stages":3})", "quant_contract", 2},
         {64, 64, 128, R"({"num_warps":4,"num_stages":3})", "scaled_contract"},
         {64, 128, 128, R"({"num_warps":8,"num_stages":3})", "scaled_contract"},
         {128, 128, 128, R"({"num_warps":8,"num_stages":3})", "scaled_contract"},
@@ -103,9 +89,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
         {128, 256, 64, R"({"num_warps":8,"num_stages":4})", "contract", 2}};
   else
     matrix->tiles = {
-        {2, 32, 256, R"({"num_warps":1,"num_stages":2})", "q4k_dot"},
-        {4, 32, 256, R"({"num_warps":2,"num_stages":2})", "q4k_dot"},
-        {8, 32, 256, R"({"num_warps":2,"num_stages":2})", "q4k_dot"},
         {16, 32, 32, R"({"num_warps":4,"num_stages":2})"},
         {32, 64, 32, R"({"num_warps":4,"num_stages":2})"},
         {32, 64, 64, R"({"num_warps":4,"num_stages":3})", "contract"},
@@ -114,12 +97,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
         {64, 64, 64, R"({"num_warps":4,"num_stages":3})"},
         {64, 128, 64, R"({"num_warps":8,"num_stages":4})", "contract", 2},
         {64, 128, 64, R"({"num_warps":8,"num_stages":2})"},
-        {32, 128, 128, R"({"num_warps":4,"num_stages":3})", "quant_contract", 2},
-        {64, 64, 64, R"({"num_warps":4,"num_stages":3})", "quant_contract", 2},
-        {64, 64, 128, R"({"num_warps":4,"num_stages":3})", "quant_contract", 2},
-        {64, 128, 128, R"({"num_warps":8,"num_stages":3})", "quant_contract", 2},
-        {128, 64, 128, R"({"num_warps":4,"num_stages":3})", "quant_contract", 2},
-        {128, 128, 64, R"({"num_warps":8,"num_stages":3})", "quant_contract", 2},
         {128, 128, 64, R"({"num_warps":8,"num_stages":3})", "contract", 2},
         {64, 64, 128, R"({"num_warps":4,"num_stages":3})", "scaled_contract"},
         {64, 128, 128, R"({"num_warps":8,"num_stages":2})", "scaled_contract"},

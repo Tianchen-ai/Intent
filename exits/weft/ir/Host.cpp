@@ -1,3 +1,4 @@
+#include "WeftTypes.h"
 #include "../legalize/Matrix.h"
 #include "../legalize/Ordered.h"
 #include "../legalize/Rows.h"
@@ -12,6 +13,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/InferIntRangeInterface.h"
@@ -20,6 +22,8 @@
 #include "mlir/Pass/Pass.h"
 #include <algorithm>
 #include <climits>
+
+MLIR_DEFINE_EXPLICIT_TYPE_ID(::intentdsl::wefthost::WeftType)
 
 #include "Dialect.h.inc"
 #include "Dialect.cpp.inc"
@@ -35,12 +39,13 @@ struct WeftTaskContractModel
     : public compilerinfra::ContractOpInterface::ExternalModel<
           WeftTaskContractModel, intentdsl::wefthost::TaskContractOp> {
   Type getAccumulatorType(Operation *op) const {
-    auto acc = op->getAttrOfType<StringAttr>("acc_type");
+    auto acc = op->getAttrOfType<TypeAttr>("acc_type");
     if (!acc)
       return {};
-    if (acc.getValue() == "f32")
-      return Float32Type::get(op->getContext());
-    if (acc.getValue() == "si32" || acc.getValue() == "i32")
+    Type t = acc.getValue();
+    if (t.isF32())
+      return t;
+    if (auto it = dyn_cast<IntegerType>(t); it && it.getWidth() == 32)
       return IntegerType::get(op->getContext(), 32);
     return {};
   }
@@ -49,9 +54,8 @@ struct WeftTaskContractModel
         op->getNumResults() != 1)
       return failure();
     auto kind = op->getAttrOfType<StringAttr>("kind");
-    auto inTys = op->getAttrOfType<ArrayAttr>("in_types");
-    auto valTy = op->getAttrOfType<StringAttr>("val_type");
-    if (!kind || !inTys || inTys.size() != op->getNumOperands() || !valTy)
+    auto acc = op->getAttrOfType<TypeAttr>("acc_type");
+    if (!kind || !acc)
       return failure();
     if (op->getNumOperands() == 3)
       return success(kind.getValue() == "fma");
@@ -246,6 +250,7 @@ struct WeftAddressLinearModel
 } // namespace
 
 void intentdsl::wefthost::WeftHostDialect::initialize() {
+  addTypes<intentdsl::wefthost::WeftType>();
   addOperations<
 #define GET_OP_LIST
 #include "Ops.cpp.inc"
@@ -262,18 +267,57 @@ void intentdsl::wefthost::WeftHostDialect::initialize() {
   TaskForOp::attachInterface<WeftTaskForLoopModel>(*ctx);
   TaskForOp::attachInterface<WeftTaskForRangeModel>(*ctx);
   TaskIfOp::attachInterface<WeftRegionBranchModel<TaskIfOp>>(*ctx);
-  TaskSubquantLevelOp::attachInterface<
-      WeftRegionBranchModel<TaskSubquantLevelOp>>(*ctx);
   TaskSubviewOp::attachInterface<WeftTaskSubviewTiledAccessModel>(*ctx);
   AddressOp::attachInterface<WeftAddressLinearModel>(*ctx);
   HostFnOp::attachInterface<WeftRegionBranchModel<HostFnOp>>(*ctx);
   HostRowFnOp::attachInterface<WeftRegionBranchModel<HostRowFnOp>>(*ctx);
   HostOwnerFnOp::attachInterface<WeftRegionBranchModel<HostOwnerFnOp>>(*ctx);
   HostIfOp::attachInterface<WeftRegionBranchModel<HostIfOp>>(*ctx);
+  HostOmpParallelOp::attachInterface<WeftRegionBranchModel<HostOmpParallelOp>>(
+      *ctx);
   HostOmpForOp::attachInterface<WeftRegionBranchModel<HostOmpForOp>>(*ctx);
   HostForOp::attachInterface<WeftRegionBranchModel<HostForOp>>(*ctx);
   HostWhileOp::attachInterface<WeftRegionBranchModel<HostWhileOp>>(*ctx);
   HostDefI64Op::attachInterface<HostDefI64RangeModel>(*ctx);
+}
+
+mlir::Type intentdsl::wefthost::WeftHostDialect::parseType(
+    mlir::DialectAsmParser &parser) const {
+  parser.emitError(parser.getNameLoc(), "weft_host type parsing unsupported");
+  return {};
+}
+
+void intentdsl::wefthost::WeftHostDialect::printType(
+    mlir::Type type, mlir::DialectAsmPrinter &printer) const {
+  if (auto wt = llvm::dyn_cast<intentdsl::wefthost::WeftType>(type)) {
+    printer << "type<";
+    switch (wt.getKind()) {
+    case WeftTypeKind::Value:
+      printer << "value," << wt.getElementType() << ",["
+              << joinI64List(wt.getDims()) << "],[" << joinI64List(wt.getAxes())
+              << "]";
+      break;
+    case WeftTypeKind::View:
+      printer << "view," << wt.getElementType() << ",["
+              << joinI64List(wt.getDims()) << "],[" << joinI64List(wt.getAxes())
+              << "]";
+      break;
+    case WeftTypeKind::Slice:
+      printer << "slice," << wt.getElementType() << ",["
+              << joinI64List(wt.getDims()) << "],[" << joinI64List(wt.getAxes())
+              << "]";
+      break;
+    case WeftTypeKind::Pointer:
+      printer << "pointer," << wt.getElementType();
+      break;
+    case WeftTypeKind::Domain:
+      printer << "domain";
+      break;
+    }
+    printer << ">";
+    return;
+  }
+  llvm_unreachable("unknown weft_host type");
 }
 
 namespace CI_UNIT_NAMESPACE {

@@ -11,17 +11,6 @@ void registerBlockCost(compilerinfra::Unit &u) {
           compilerinfra::CostEstimate e;
           e.scope = "one output task";
           e.bottleneck = "SIMD register file";
-          if (dot.getName().stripDialect() == "q4k_dot")
-            return e;
-          if (dot.getName().stripDialect() == "quant_contract") {
-            auto fmt = dot.getAttrOfType<mlir::StringAttr>("format");
-            const auto *spec =
-                fmt ? intentdsl::kir::lookupQuantFormat(fmt.getValue())
-                    : nullptr;
-            if (spec && spec->roleLayout ==
-                            intentdsl::kir::QuantRoleLayout::RecordGemv)
-              return e;
-          }
           auto g = intentdsl::kir::contractionShape(
               dot, op->getOperand(0),
               *ctx.target.services.get<intentdsl::CallFacts>());
@@ -83,38 +72,6 @@ void registerBlockCost(compilerinfra::Unit &u) {
        COMPILERINFRA_SOURCE});
 
   u.costModels.push_back(
-      {{"q4k-simd-row", "levels/execution/cpu::matrix-partition", "1",
-        [](mlir::Operation *op, const compilerinfra::StructuralCandidate &c,
-           compilerinfra::CostContext &ctx)
-            -> llvm::Expected<compilerinfra::CostEstimate> {
-          const auto t = mlir::cast<mlir::DenseI64ArrayAttr>(c.value);
-          auto &dot = intentdsl::cpu::calculation(*op);
-          auto g = intentdsl::kir::contractionShape(
-              dot, op->getOperand(0),
-              *ctx.target.services.get<intentdsl::CallFacts>());
-          if (!g)
-            return g.takeError();
-          auto *caps = ctx.target.services.get<intentdsl::cpu::MatrixMachine>();
-          bool isVnni =
-              caps && t.size() > 5 &&
-              caps->contracts[t[5]].id == "exits/mojo::q4k-vnni";
-          compilerinfra::CostEstimate e;
-          e.scope = "one output task";
-          e.bottleneck = "SIMD nibble unpack and dot";
-          double subgroups = double(g->k) / 32.;
-          double nibbleOps = t[0] * subgroups * (isVnni ? 16. : 64.);
-          e.terms["nibble_unpack_ops"] = {nibbleOps, "FLOP"};
-          auto rate = intentdsl::quantity(ctx, "vector", "FLOP/ns");
-          if (rate) {
-            auto workers =
-                ctx.target.services.get<intentdsl::cpu::RowMachine>()->workers;
-            e.timeNs = (nibbleOps * workers) / *rate;
-          }
-          return e;
-        }},
-       COMPILERINFRA_SOURCE});
-
-  u.costModels.push_back(
       {{"brgemm-tile", "levels/execution/cpu::matrix-partition", "1",
         [](mlir::Operation *op, const compilerinfra::StructuralCandidate &c,
            compilerinfra::CostContext &ctx)
@@ -145,23 +102,6 @@ void registerBlockCost(compilerinfra::Unit &u) {
           double amxEnterLeaveNs =
               (launch ? *launch * 4.0 : 11000.) +
               (sync ? *sync * 2.0 : 1400.);
-
-          if (impl.dtype == "q4k") {
-            bool amx = ctx.target.features.count("amx_int8") > 0;
-            e.bottleneck = "per-subgroup ukernel call and stack nibble unpack";
-            double subgroups = double(g->k) / 32.;
-            double unpackBytes = double(t[0]) * g->k * 2.;
-            double amxCtx = amx ? amxEnterLeaveNs : planNs;
-            e.terms["subgroup_ukernel_calls"] = {subgroups, "count"};
-            e.terms["nibble_stack_bytes"] = {unpackBytes, "B"};
-            if (read && write) {
-              double callCost = launch ? std::min(*launch * 0.05, 25.) : 20.;
-              e.timeNs = amxCtx / waves + subgroups * callCost +
-                         (unpackBytes / 2.) * workers *
-                             (1. / *read + 1. / *write);
-            }
-            return e;
-          }
 
           if (impl.dtype == "s8" || impl.dtype == "bf16") {
             bool amx = impl.dtype == "s8"

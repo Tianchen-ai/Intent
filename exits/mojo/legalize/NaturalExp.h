@@ -32,7 +32,8 @@ inline void bindNaturalExp(mlir::func::FuncOp fn) {
   auto impl = b.getStringAttr(expU10);
   b.setInsertionPointToStart(&region.front());
   OperationState decl(fn.getLoc(), "mojo_row.runtime_source");
-  decl.addAttribute("implementation", impl);
+  decl.addAttribute("implementation",
+                    FlatSymbolRefAttr::get(fn.getContext(), expU10));
   b.create(decl);
   for (auto *op : exps) {
     auto ty = op->getResult(0).getType();
@@ -87,8 +88,9 @@ inline void bindNaturalExp(mlir::func::FuncOp fn) {
 inline mlir::LogicalResult verifyNaturalExp(mlir::Region &kernel) {
   using namespace mlir;
   bool declared = llvm::any_of(kernel.front(), [](Operation &op) {
-    return op.getName().getStringRef() == "mojo_row.runtime_source" &&
-           op.getAttrOfType<StringAttr>("implementation").getValue() == expU10;
+    auto sym = op.getAttrOfType<FlatSymbolRefAttr>("implementation");
+    return op.getName().getStringRef() == "mojo_row.runtime_source" && sym &&
+           sym.getValue() == expU10;
   });
   return success(!kernel.walk([&](Operation *op) {
     if (isNaturalExp(op)) {

@@ -103,18 +103,6 @@ struct CutileTilePidRangeModel
           else if (ax == 2)
             hi = std::max<int64_t>(0, dims[3] - 1);
         }
-      } else if (mode && mode.getValue() == "split_dequant") {
-        auto ext = prog->getAttrOfType<DenseI64ArrayAttr>("block.dequant_extents");
-        auto dqTile = prog->getAttrOfType<DenseI64ArrayAttr>("block.dequant_tile");
-        if (ext && ext.size() == 2 && dqTile && dqTile.size() == 2) {
-          if (dqTile[1] == 1 && ax == 0 && dqTile[0] > 0)
-            hi = std::max<int64_t>(
-                0, llvm::divideCeil(ext[0] * ext[1], dqTile[0]) - 1);
-          else if (ax == 0 && dqTile[0] > 0)
-            hi = std::max<int64_t>(0, llvm::divideCeil(ext[0], dqTile[0]) - 1);
-          else if (ax == 1 && dqTile[1] > 0)
-            hi = std::max<int64_t>(0, llvm::divideCeil(ext[1], dqTile[1]) - 1);
-        }
       } else if (mode && mode.getValue() == "owners" && ax == 0) {
         auto owners = prog->getAttrOfType<IntegerAttr>("block.owners");
         auto tile = prog->getAttrOfType<IntegerAttr>("block.owner_tile");

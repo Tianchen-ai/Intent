@@ -1,4 +1,5 @@
 #include "Ordered.h"
+#include "../ir/WeftTypes.h"
 #include "Arithmetic.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -71,13 +72,8 @@ Operation *makeOp(OpBuilder &b, Location loc, StringRef name,
                   ValueRange operands = {}, TypeRange types = {},
                   ArrayRef<NamedAttribute> attrs = {},
                   unsigned numRegions = 0) {
-  OperationState s(loc, ("weft_host." + name).str());
-  s.addOperands(operands);
-  s.addTypes(types);
-  s.addAttributes(attrs);
-  for (unsigned i = 0; i < numRegions; ++i)
-    s.addRegion();
-  return b.create(s);
+  return intentdsl::wefthost::makeTypedWeftTaskOp(b, loc, name, operands, types,
+                                                  attrs, numRegions);
 }
 
 std::string stripTypeSuffix(Attribute valAttr) {
@@ -3315,7 +3311,8 @@ struct OrderedLowerer {
                vecElemOk(bop.getOperand(1).getType());
       if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp,
               math::RsqrtOp, arith::ExtFOp, arith::TruncFOp,
-              arith::IndexCastOp, arith::SIToFPOp, arith::FPToSIOp>(bop))
+              arith::IndexCastOp, arith::SIToFPOp, arith::UIToFPOp,
+              arith::FPToSIOp>(bop))
         return vecElemOk(bop.getOperand(0).getType());
       if (auto ci = dyn_cast<arith::CmpIOp>(bop)) {
         auto p = ci.getPredicate();
@@ -3564,8 +3561,18 @@ struct OrderedLowerer {
           resElem = "si64";
         std::string resVTy = vecTyStr(resElem);
         if (isa<arith::ExtFOp, arith::TruncFOp, arith::IndexCastOp,
-                arith::SIToFPOp, arith::FPToSIOp>(bop)) {
+                arith::SIToFPOp, arith::UIToFPOp, arith::FPToSIOp>(bop)) {
           TaskTerm in = getTerm(bop.getOperand(0));
+          if (isa<arith::UIToFPOp>(bop)) {
+            Type inEl = bop.getOperand(0).getType();
+            if (!inEl.isInteger(1)) {
+              std::string uSc =
+                  "ui" + std::to_string(inEl.isIndex()
+                                            ? 64
+                                            : inEl.getIntOrFloatBitWidth());
+              in = castOp(in, isVecTerm(in) ? vecTyStr(uSc) : uSc);
+            }
+          }
           if (!isVecTerm(in))
             return castOp(in, scalarType(bop.getResult(0).getType()));
           if (in.type == resVTy)
@@ -4457,7 +4464,9 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     }
   }
 
-  SmallVector<Attribute> viewTypes, argAccess, shapeSyms, slotArgs, strideExprs;
+  MLIRContext *ctx = fn.getContext();
+  SmallVector<Attribute> viewTypes, argAccess, shapeSyms;
+  SmallVector<std::pair<unsigned, unsigned>> stridedArgIndices;
   SmallVector<int64_t> argAliases, stridedSlots, contiguousSlots, taskRanks;
   SmallVector<std::string> viewTypeStrs;
   DenseSet<Value> atomicViews;
@@ -4466,9 +4475,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   std::map<std::pair<std::string, unsigned>, int64_t> dimNames;
 
   for (auto [i, v] : llvm::enumerate(fn.getArguments())) {
-    std::string aName = "a" + std::to_string(i);
     bool partial = privateColumns && privateColumns[0] == int64_t(i);
-    slotArgs.push_back(b.getStringAttr(partial ? "partial" : aName));
     auto view = dyn_cast<MemRefType>(v.getType());
     int64_t rank = view ? view.getRank() : 0;
     bool pointer=atomicViews.contains(v);
@@ -4512,8 +4519,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
         shape.push_back(extent ? std::to_string(extent) : "-3");
         axes.push_back(std::to_string(it->second));
         if (!dense && !pointer)
-          strideExprs.push_back(
-              b.getStringAttr(aName + "s" + std::to_string(j)));
+          stridedArgIndices.emplace_back(unsigned(i), unsigned(j));
       }
       ty = "!weft_kernel.view<!weft_kernel.encoding<\"" + elem +
            "\",\"dense\",\"dense." + elem + "\",[]>,[" +
@@ -4523,21 +4529,22 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
       else
         stridedSlots.push_back(int64_t(i));
     }
-    viewTypes.push_back(b.getStringAttr(pointer?"!weft_kernel.pointer<si32>":ty));
+    viewTypes.push_back(TypeAttr::get(intentdsl::wefthost::parseWeftType(
+        ctx, pointer ? "!weft_kernel.pointer<si32>" : ty)));
     viewTypeStrs.push_back(ty);
   }
 
-  shapeSyms.push_back(b.getStringAttr("LO"));
-  shapeSyms.push_back(b.getStringAttr("HI"));
+  shapeSyms.push_back(FlatSymbolRefAttr::get(ctx, "LO"));
+  shapeSyms.push_back(FlatSymbolRefAttr::get(ctx, "HI"));
   if (emptyExtent)
-    shapeSyms.push_back(b.getStringAttr("EMPTY"));
+    shapeSyms.push_back(FlatSymbolRefAttr::get(ctx, "EMPTY"));
   bool prefixContraction = space.hasAttr("cpu.prefix_contraction");
   for (Operation &op : space.getRegion(0).front())
     if (op.getName().getStringRef() == "cpu.all_finite")
       lowerer.finiteView = op.getOperand(0);
   bool guardValues = prefixContraction || bool(lowerer.finiteView);
   if (guardValues)
-    shapeSyms.push_back(b.getStringAttr("MIN_VALUE_TOKENS"));
+    shapeSyms.push_back(FlatSymbolRefAttr::get(ctx, "MIN_VALUE_TOKENS"));
 
   OperationState progSt(loc, "weft_host.owner_program");
   progSt.addAttribute("owners", b.getI64IntegerAttr(owners));
@@ -4567,7 +4574,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
 
   Block &tkBb = tk->getRegion(0).emplaceBlock();
   for (auto [i, v] : llvm::enumerate(fn.getArguments())) {
-    Value bArg = tkBb.addArgument(b.getIndexType(), loc);
+    Value bArg =
+        tkBb.addArgument(cast<TypeAttr>(viewTypes[i]).getValue(), loc);
     for (int64_t l = 0; l < batch; ++l)
       lowerer.lanes[l][v] = {bArg, viewTypeStrs[i]};
   }
@@ -4800,6 +4808,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
          {b.getNamedAttr("val_types", b.getArrayAttr({}))});
   b.setInsertionPointToEnd(&tkBb);
   makeOp(b, loc, "end");
+  intentdsl::wefthost::fixWeftTaskBlockArgTypes(prog->getRegion(0));
 
   int64_t targetCausalGrain =
       std::max<int64_t>((owners >= 2048 ? 64 : 16), batch);
@@ -4810,101 +4819,152 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
           : grain;
   prog->setAttr("grain", b.getI64IntegerAttr(hostGrain));
   // Region 1: host.c
+  SmallVector<Attribute> hostArgTypes;
+  for (auto arg : fn.getArguments())
+    hostArgTypes.push_back(TypeAttr::get(arg.getType()));
+
   Block &hOuter = prog->getRegion(1).emplaceBlock();
   b.setInsertionPointToEnd(&hOuter);
   Operation *hFn = makeOp(
       b, loc, "host_owner_fn", {}, {},
-      {b.getNamedAttr("params",
-                      b.getStringAttr(intentdsl::cpu::matrixHostParams(fn))),
+      {b.getNamedAttr("arg_types", b.getArrayAttr(hostArgTypes)),
        b.getNamedAttr("owners", b.getI64IntegerAttr(owners)),
        b.getNamedAttr("grain", b.getI64IntegerAttr(hostGrain))},
       1);
   makeOp(b, loc, "end");
 
   Block &hFnBb = hFn->getRegion(0).emplaceBlock();
+  SmallVector<Value> hostSlotArgs;
+  SmallVector<SmallVector<Value, 4>> slotStrideArgs(fn.getNumArguments());
+  for (auto [i, arg] : llvm::enumerate(fn.getArguments())) {
+    hostSlotArgs.push_back(hFnBb.addArgument(arg.getType(), loc));
+    if (auto mt = dyn_cast<MemRefType>(arg.getType())) {
+      int rank = mt.getRank();
+      if (rank > 2)
+        for (int j = 0; j < rank - 1; ++j)
+          hFnBb.addArgument(b.getIndexType(), loc);
+      for (int j = 0; j < rank; ++j)
+        slotStrideArgs[i].push_back(hFnBb.addArgument(b.getIndexType(), loc));
+    }
+  }
+  for (int j = 0; j < 4; ++j)
+    hFnBb.addArgument(b.getIndexType(), loc); // rows, columns, grain, panel
+  Value workersVal = hFnBb.addArgument(b.getIndexType(), loc);
+
   b.setInsertionPointToEnd(&hFnBb);
+  makeOp(b, loc, "end");
+  b.setInsertionPoint(hFnBb.getTerminator());
+
+  auto hConst = [&](int64_t v) -> Value {
+    return b.create<arith::ConstantIndexOp>(loc, v);
+  };
+  Value z0 = hConst(0), c1 = hConst(1);
+  Value countVal = hConst(owners), tileVal = hConst(hostGrain);
   bool dynamic = lowerer.anyTightenedCausalLoop;
-  if (dynamic)
-    makeOp(b, loc, "host_let_i64", {}, {},
-           {b.getNamedAttr("name", b.getStringAttr("chunks")),
-            b.getNamedAttr("expr",
-                           b.getStringAttr("(count + tile - 1) / tile"))});
-  StringRef parallelIf =
-      dynamic ? "workers > 1 && chunks > 1" : "workers > 1 && count > tile";
+  Value chunksVal =
+      dynamic ? hConst((owners + hostGrain - 1) / hostGrain) : Value{};
+  Value parallelIf = b.create<arith::AndIOp>(
+      loc, b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, workersVal, c1),
+      dynamic ? b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt,
+                                        chunksVal, c1)
+              : b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt,
+                                        countVal, tileVal));
+
+  Value partialVal;
+  if (privateColumns) {
+    partialVal = makeOp(b, loc, "host_init_partial",
+                        {hostSlotArgs[privateColumns[0]]}, {b.getIndexType()},
+                        {b.getNamedAttr("elements",
+                                        b.getI64IntegerAttr(privateColumns[1]))})
+                     ->getResult(0);
+  }
+
   // The single-instance ABI bypasses Weft's grid launcher. End the same
   // thread-local oneDNN context before returning an OpenMP worker to its pool.
   bool managed = tkBb.walk([](Operation *op) {
     auto engine = op->getAttrOfType<StringAttr>("engine");
     return op->getName().getStringRef() == "weft_host.task_contract" &&
                    engine && engine.getValue() != "vector"
-               ? WalkResult::interrupt() : WalkResult::advance();
+               ? WalkResult::interrupt()
+               : WalkResult::advance();
   }).wasInterrupted();
   if (managed) {
     hFn->setAttr("checked_tasks", b.getUnitAttr());
     auto *team = makeOp(
-        b, loc, "host_omp_parallel", {}, {},
-        {b.getNamedAttr("release_hw_ctx", b.getBoolAttr(true)),
-         b.getNamedAttr("num_threads", b.getStringAttr("workers")),
-         b.getNamedAttr("if_cond", b.getStringAttr(parallelIf))},
+        b, loc, "host_omp_parallel", {workersVal, parallelIf}, {},
+        {b.getNamedAttr("has_num_threads", b.getBoolAttr(true)),
+         b.getNamedAttr("has_if_cond", b.getBoolAttr(true)),
+         b.getNamedAttr("release_hw_ctx", b.getBoolAttr(true))},
         1);
+    Block &teamBb = team->getRegion(0).emplaceBlock();
+    b.setInsertionPointToEnd(&teamBb);
     makeOp(b, loc, "end");
-    b.setInsertionPointToStart(&team->getRegion(0).emplaceBlock());
+    b.setInsertionPoint(teamBb.getTerminator());
   }
-  Operation *pOwners = makeOp(
-      b, loc, "host_omp_for", {}, {},
-      {b.getNamedAttr("iv", b.getStringAttr(dynamic ? "ch_i" : "lo_i")),
-       b.getNamedAttr("lb", b.getStringAttr("0")),
-       b.getNamedAttr("ub", b.getStringAttr(dynamic ? "chunks" : "count")),
-       b.getNamedAttr("step", b.getStringAttr(dynamic ? "1" : "tile")),
-       b.getNamedAttr("parallel", b.getBoolAttr(!managed)),
-       b.getNamedAttr("simd", b.getBoolAttr(false)),
-       b.getNamedAttr("x86_simd", b.getBoolAttr(false)),
-       b.getNamedAttr("schedule",
-                      b.getStringAttr(dynamic ? "dynamic, 1" : "static, 1")),
-       b.getNamedAttr("num_threads",
-                      b.getStringAttr(privateColumns ? std::to_string(owners)
-                                      : managed      ? ""
-                                                     : "workers")),
-       b.getNamedAttr("if_cond", b.getStringAttr(managed ? "" : parallelIf))},
-      1);
+  SmallVector<Value, 6> ompOps{z0, dynamic ? chunksVal : countVal,
+                               dynamic ? c1 : tileVal};
+  if (!managed) {
+    ompOps.push_back(privateColumns ? countVal : workersVal);
+    ompOps.push_back(parallelIf);
+  }
+  if (privateColumns)
+    ompOps.push_back(partialVal);
+  SmallVector<NamedAttribute, 10> ompAttrs{
+      b.getNamedAttr("parallel", b.getBoolAttr(!managed)),
+      b.getNamedAttr("simd", b.getBoolAttr(false)),
+      b.getNamedAttr("x86_simd", b.getBoolAttr(false)),
+      b.getNamedAttr("schedule",
+                     b.getStringAttr(dynamic ? "dynamic" : "static")),
+      b.getNamedAttr("chunk_size", b.getI64IntegerAttr(1)),
+      b.getNamedAttr("has_num_threads", b.getBoolAttr(!managed)),
+      b.getNamedAttr("has_if_cond", b.getBoolAttr(!managed)),
+      b.getNamedAttr("has_or_reduction", b.getBoolAttr(false))};
+  if (privateColumns)
+    ompAttrs.push_back(b.getNamedAttr("private_columns", privateColumns));
+  Operation *pOwners = makeOp(b, loc, "host_omp_for", ompOps, {}, ompAttrs, 1);
   if (managed)
     makeOp(b, loc, "host_collect_task_status");
-  if (privateColumns)
-    pOwners->setAttr("private_columns", privateColumns);
-  makeOp(b, loc, "end");
 
   Block &pBb = pOwners->getRegion(0).emplaceBlock();
+  Value loopIv = pBb.addArgument(b.getIndexType(), loc);
   b.setInsertionPointToEnd(&pBb);
-  if (lowerer.anyTightenedCausalLoop) {
-    makeOp(b, loc, "host_let_i64", {}, {},
-           {b.getNamedAttr("name", b.getStringAttr("lo_i")),
-            b.getNamedAttr("expr", b.getStringAttr("ch_i * tile"))});
+  makeOp(b, loc, "end");
+  b.setInsertionPoint(pBb.getTerminator());
+
+  Value loBase = dynamic ? b.create<arith::MulIOp>(loc, loopIv, tileVal) : loopIv;
+  Value loVal = makeOp(b, loc, "host_def_i64", {loBase}, {b.getIndexType()},
+                       {b.getNamedAttr("is_mut", b.getBoolAttr(false))})
+                    ->getResult(0);
+  Value hiBase = b.create<arith::MinSIOp>(
+      loc, countVal, b.create<arith::AddIOp>(loc, loBase, tileVal));
+  Value hiVal = makeOp(b, loc, "host_def_i64", {hiBase}, {b.getIndexType()},
+                       {b.getNamedAttr("is_mut", b.getBoolAttr(false))})
+                    ->getResult(0);
+
+  SmallVector<Value> callOps;
+  for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
+    bool partial = privateColumns && privateColumns[0] == int64_t(i);
+    callOps.push_back(partial ? partialVal : hostSlotArgs[i]);
   }
-  Value loVal =
-      makeOp(b, loc, "host_def_i64", {}, {b.getIndexType()},
-             {b.getNamedAttr("expr", b.getStringAttr("lo_i"))})
-          ->getResult(0);
-  Value hiVal =
-      makeOp(b, loc, "host_def_i64", {}, {b.getIndexType()},
-             {b.getNamedAttr(
-                 "expr",
-                 b.getStringAttr("count - lo_i < tile ? count : lo_i + tile"))})
-          ->getResult(0);
-  auto *ownerCall = makeOp(b, loc, "host_call_owner_task", {loVal, hiVal}, {},
-         {b.getNamedAttr("sym_name", b.getStringAttr("owner_task")),
-          b.getNamedAttr("slot_args", b.getArrayAttr(slotArgs)),
-          b.getNamedAttr("empty_extent", b.getBoolAttr(emptyExtent)),
-          b.getNamedAttr("stride_exprs", b.getArrayAttr(strideExprs))});
+  callOps.push_back(loVal);
+  callOps.push_back(hiVal);
+  SmallVector<NamedAttribute, 4> callAttrs{
+      b.getNamedAttr("callee", FlatSymbolRefAttr::get(ctx, "owner_task")),
+      b.getNamedAttr("num_slots", b.getI64IntegerAttr(fn.getNumArguments())),
+      b.getNamedAttr("empty_extent", b.getBoolAttr(emptyExtent))};
   // Without a packed value panel, retain the complete token reduction.
   if (guardValues) {
-    auto slot = lowerer.finiteView ? cast<BlockArgument>(lowerer.finiteView).getArgNumber()
-                                   : cast<BlockArgument>(tiledPlan.vMem).getArgNumber();
+    auto slot = lowerer.finiteView
+                    ? cast<BlockArgument>(lowerer.finiteView).getArgNumber()
+                    : cast<BlockArgument>(tiledPlan.vMem).getArgNumber();
     auto dims = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "cpu.shape");
-    ownerCall->setAttr("finite_slot", b.getI64IntegerAttr(slot));
-    ownerCall->setAttr("extra_shape_args", b.getArrayAttr({
-        b.getStringAttr(std::to_string(dims[dims.size() - 2]))}));
+    callAttrs.push_back(
+        b.getNamedAttr("finite_slot", b.getI64IntegerAttr(slot)));
+    callOps.push_back(hConst(dims[dims.size() - 2]));
   }
-  makeOp(b, loc, "end");
+  for (auto [sIdx, dIdx] : stridedArgIndices)
+    callOps.push_back(slotStrideArgs[sIdx][dIdx]);
+  makeOp(b, loc, "host_call_owner_task", callOps, {}, callAttrs);
 
   if (managed) {
     auto geometry = space.getAttrOfType<DictionaryAttr>("cpu.vector_panel");
@@ -4941,7 +5001,7 @@ llvm::Error describeWeftOrderedPackage(func::FuncOp fn, Operation &prog,
     return parsedAbi.takeError();
   llvm::json::Array shapeParams;
   for (Attribute a : prog.getAttrOfType<ArrayAttr>("shape_parameters"))
-    shapeParams.push_back(cast<StringAttr>(a).str());
+    shapeParams.push_back(cast<FlatSymbolRefAttr>(a).getValue().str());
   llvm::json::Array ranks;
   for (int64_t r :
        prog.getAttrOfType<DenseI64ArrayAttr>("task_ranks").asArrayRef())

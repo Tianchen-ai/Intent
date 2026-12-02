@@ -271,6 +271,6 @@ def Itsrc_TileHistogram : Op<Itsrc_Dialect, "tile_histogram", [Pure]> {
   let results = (outs I32Tensor:$counts);
 }
 def Itsrc_RuntimeSource : Op<Itsrc_Dialect,"runtime_source"> {
-  let arguments=(ins StrAttr:$implementation);
+  let arguments=(ins FlatSymbolRefAttr:$implementation);
 }
 def MatrixEnd : Op<Itsrc_Dialect,"end",[Terminator]>;

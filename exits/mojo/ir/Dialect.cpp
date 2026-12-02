@@ -214,38 +214,6 @@ struct MojoVnniDot4Contract
   }
 };
 
-struct MojoQ4KContract
-    : public compilerinfra::ContractOpInterface::ExternalModel<
-          MojoQ4KContract, MojoQ4KSuperblock> {
-  Type getAccumulatorType(Operation *op) const {
-    return IntegerType::get(op->getContext(), 32);
-  }
-  LogicalResult verifyShapeAndTypes(Operation *op) const {
-    if (op->getNumOperands() != 4 || op->getNumResults() != 1)
-      return failure();
-    for (Value operand : op->getOperands())
-      if (!operand.getType().isIndex())
-        return failure();
-    auto outTy = dyn_cast<VectorType>(op->getResult(0).getType());
-    return success(outTy && outTy.getRank() == 1 && outTy.getDimSize(0) == 1 &&
-                   outTy.getElementType().isF32());
-  }
-  LogicalResult verifyLayoutAndAddressSpace(Operation *op) const {
-    auto bs = op->getAttrOfType<IntegerAttr>("byte_stride");
-    if (!bs || bs.getInt() < 1)
-      return failure();
-    if (op->getAttr("kir.storage") ==
-        TypeAttr::get(intentdsl::kir::Q4KType::get(op->getContext())))
-      return success();
-    auto fmt = op->getAttrOfType<StringAttr>("format");
-    const auto *spec =
-        fmt ? intentdsl::kir::lookupQuantFormat(fmt.getValue()) : nullptr;
-    return success(spec &&
-                   spec->roleLayout ==
-                       intentdsl::kir::QuantRoleLayout::RecordGemv);
-  }
-};
-
 template <typename ConcreteOp>
 struct MojoF32AccContract
     : public compilerinfra::ContractOpInterface::ExternalModel<
@@ -276,8 +244,7 @@ struct MojoBrgemmContract
           MojoBrgemmContract, MojoBrgemmCall> {
   Type getAccumulatorType(Operation *op) const {
     if (auto impl = op->getAttrOfType<StringAttr>("ci.implementation")) {
-      StringRef s = impl.getValue();
-      if (s.ends_with("-s8") || s.ends_with("-u8s8"))
+      if (impl.getValue().ends_with("-s8"))
         return IntegerType::get(op->getContext(), 32);
     }
     return Float32Type::get(op->getContext());
@@ -288,11 +255,6 @@ struct MojoScanContract
     : public compilerinfra::ContractOpInterface::ExternalModel<
           MojoScanContract, MojoSimdScanSum> {
   Type getAccumulatorType(Operation *op) const {
-    auto dt = op->getAttrOfType<StringAttr>("dtype");
-    if (dt && dt.getValue() == "int32")
-      return IntegerType::get(op->getContext(), 32);
-    if (dt && dt.getValue() == "int64")
-      return IntegerType::get(op->getContext(), 64);
     Type elem = getElementTypeOrSelf(op->getResult(0).getType());
     if (elem.isInteger(32) || elem.isInteger(64) || elem.isF32())
       return elem;
@@ -760,10 +722,6 @@ struct MojoDynAddressLinearModel
 };
 } // namespace
 
-void MojoQ4KSuperblock::getEffects(EffectList &effects) {
-  effects.emplace_back(MemoryEffects::Read::get());
-}
-
 void MojoPackValueTable::getEffects(EffectList &effects) {
   effects.emplace_back(MemoryEffects::Allocate::get());
   effects.emplace_back(MemoryEffects::Read::get());
@@ -802,7 +760,6 @@ void intentdsl::rowmojo::RowMojoDialect::initialize() {
   MLIRContext *ctx = getContext();
   MojoSimdFma::attachInterface<MojoSimdFmaContract>(*ctx);
   MojoVnniDot4::attachInterface<MojoVnniDot4Contract>(*ctx);
-  MojoQ4KSuperblock::attachInterface<MojoQ4KContract>(*ctx);
   MojoBrgemmCall::attachInterface<MojoBrgemmContract>(*ctx);
   MojoValuePrefix::attachInterface<MojoPrefixContract>(*ctx);
   MojoUniform::attachInterface<MojoI32AccContract<MojoUniform>>(*ctx);

@@ -24,20 +24,18 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
     makeOp(b, loc, "end");
     return result;
   };
-  auto buf = [&](StringRef dtype, int64_t n) {
+  auto buf = [&](Type elemTy, int64_t n) {
     OpBuilder::InsertionGuard guard(b);
     b.setInsertionPointToStart(&fn->getRegion(0).front());
     return makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-                  {b.getNamedAttr("dtype", b.getStringAttr(dtype)),
+                  {b.getNamedAttr("dtype", TypeAttr::get(elemTy)),
                    b.getNamedAttr("count", b.getI64IntegerAttr(n))})
         ->getResult(0);
   };
   auto splat = [&](Value x, int64_t w) {
     return makeOp(b, loc, "splat_scalar", {x},
                   {RankedTensorType::get({w}, x.getType())},
-                  {b.getNamedAttr("dtype",
-                                  b.getStringAttr(dtypeBare(x.getType()))),
-                   b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+                  {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
         ->getResult(0);
   };
   auto store = [&](Value ptr, Value off, Value v) {
@@ -85,13 +83,14 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
   SmallVector<Value> accum, weights;
   llvm::MapVector<Value, Value> scores;
   for (auto *op : p.products)
-    scores[op->getResult(0)] = buf("float32", B * T);
+    scores[op->getResult(0)] = buf(b.getF32Type(), B * T);
   auto zeroVec = splat(
       b.create<arith::ConstantFloatOp>(loc, APFloat(0.f), b.getF32Type()), 16);
   for (Value v : p.loop.getInitArgs()) {
-    auto out = buf("float32", B * D);
+    auto out = buf(b.getF32Type(), B * D);
     accum.push_back(out);
-    weights.push_back(buf(p.nativeBf16 ? "bfloat16" : "float16", B * T));
+    weights.push_back(
+        buf(p.nativeBf16 ? Type(b.getBF16Type()) : Type(b.getF16Type()), B * T));
     (void)range(zero, constIdx(b, loc, B * D), 16, [&](Value j) {
       store(out, j, zeroVec);
       return success();

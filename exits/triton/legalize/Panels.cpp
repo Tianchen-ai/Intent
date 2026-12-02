@@ -352,30 +352,20 @@ bool tritonPagePermitsTma(Operation *op, func::FuncOp fn, bool permitTma) {
 static bool matrixTmaAmortized(const MatrixAccess &p) {
   if (p.shape[2] <= 0 || p.tile[2] <= 0)
     return false;
-  // Contiguous panels from the decoder are already in L2. A tall skinny
-  // output tile reuses each RHS segment across more rows than columns.
-  if (p.domain.hasAttr("block.split_dequant") && p.tile[0] >= 2 * p.tile[1])
-    return false;
   int64_t kPanels = llvm::divideCeil(p.shape[2], p.tile[2]);
   return kPanels >= 8 || (p.tile[0] * p.tile[1] >= 4096 && kPanels >= 4);
 }
 
 Value tritonMatrixRead(Tiles &t, MatrixAccess &p, bool left, Value group,
                        Value panel) {
-  bool isSplit = p.domain.hasAttr("block.split_dequant");
-  bool isQuant = !isSplit && p.dot.getName().stripDialect() == "quant_contract";
-  const auto *qSpec = isQuant ? intentdsl::kir::quantFormatSpec(p.dot) : nullptr;
   if (!t.fn->hasAttr("triton_src.tma") || !matrixTmaAmortized(p) ||
-      (!isSplit && !isQuant && left && p.dot.getNumOperands() > 2) ||
-      (isQuant && (!qSpec ||
-                   qSpec->roleLayout !=
-                       intentdsl::kir::QuantRoleLayout::GroupedWeightRhs)))
+      p.dot.getName().stripDialect() == "quant_contract" ||
+      (left && p.dot.getNumOperands() > 2))
     return {};
-  Value view = isSplit ? (left ? p.dot.getOperand(0) : t.fn.getArguments().back())
-                       : p.dot.getOperand(left ? 0 : 1);
+  Value view = p.dot.getOperand(left ? 0 : 1);
   int rank = p.rank(view);
-  int batch = (isSplit || isQuant) ? -1 : p.axis(left ? "lhs_batch" : "rhs_batch");
-  int inner = (isSplit || isQuant) ? (left ? 1 : 0) : p.axis(left ? "lhs_k" : "rhs_k");
+  int batch = p.axis(left ? "lhs_batch" : "rhs_batch");
+  int inner = p.axis(left ? "lhs_k" : "rhs_k");
   if ((rank != 2 && rank != 3) || (batch != -1 && batch != 0))
     return {};
   SmallVector<int64_t> viewShape, viewStrides;
@@ -384,13 +374,8 @@ Value tritonMatrixRead(Tiles &t, MatrixAccess &p, bool left, Value group,
     return {};
   auto &b = t.b;
   auto loc = t.loc;
-  int freeAx = (isSplit || isQuant) ? (left ? 0 : 1) : p.freeAxis(view, inner, batch);
+  int freeAx = p.freeAxis(view, inner, batch);
   int64_t freeTile = p.tile[left ? 0 : 1], kTile = p.tile[2];
-  if (isQuant && !left) {
-    if (qSpec->packFactor <= 0 || freeTile % qSpec->packFactor != 0)
-      return {};
-    freeTile /= qSpec->packFactor;
-  }
   Value freeOff =
       b.create<arith::MulIOp>(loc, t.pid(left ? 0 : 1), t.integer(freeTile));
   Value kOff = b.create<arith::MulIOp>(loc, panel, t.integer(kTile));

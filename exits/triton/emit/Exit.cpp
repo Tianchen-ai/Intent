@@ -351,6 +351,26 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
       promoteSteppedTmaLoops(f);
       bindContraction(f, profile);
       stampTritonCarryAndLoops(f);
+      if (!f.empty() && !f.front().empty() &&
+          f.front().front().getName().getStringRef() ==
+              "triton_src.tile_program") {
+        auto &sp = f.front().front();
+        if (auto raw = sp.getAttrOfType<StringAttr>("block.native_row")) {
+          if (auto parsed = llvm::json::parse(raw.getValue())) {
+            if (auto *obj = parsed->getAsObject()) {
+              SmallVector<NamedAttribute> fields;
+              for (const auto &kv : *obj)
+                if (auto iv = kv.second.getAsInteger())
+                  fields.push_back(
+                      b.getNamedAttr(kv.first.str(), b.getI64IntegerAttr(*iv)));
+              sp.setAttr("triton_src.native_row", b.getDictionaryAttr(fields));
+              sp.removeAttr("block.native_row");
+            }
+          } else {
+            llvm::consumeError(parsed.takeError());
+          }
+        }
+      }
       f.walk([&](Operation *op) {
         auto name = op->getName().getStringRef();
         if (name == "triton_src.div" || isa<arith::DivFOp>(op)) {
@@ -366,8 +386,12 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
             auto sem = f->getAttrOfType<DictionaryAttr>("ci.semantics");
             auto mp = sem ? sem.getAs<DictionaryAttr>("kir.matmul_precision") : DictionaryAttr{};
             if (mp && mp.getAs<StringAttr>("source") == "author")
-              op->setAttr("input_precision", b.getStringAttr(tf32 ? "tf32" : "ieee"));
-            llvm::cantFail(profile.bindSemantic(op, "input_precision", "exits/triton::fp32-dot"));
+              f->setAttr("triton_src.input_precision",
+                         b.getStringAttr(tf32 ? "tf32" : "ieee"));
+            llvm::cantFail(profile.bindSemantic(
+                f, "triton_src.input_precision", "exits/triton::fp32-dot"));
+            op->setAttr("input_precision",
+                        f->getAttrOfType<StringAttr>("triton_src.input_precision"));
           } else {
             op->setAttr("input_precision", b.getStringAttr(tf32 ? "tf32" : "ieee"));
           }
@@ -390,7 +414,8 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
     OpBuilder mb(firstFn);
     for (auto &impl : runtimeImpls) {
       OperationState st(firstFn.getLoc(), "triton_src.runtime_source");
-      st.addAttribute("implementation", mb.getStringAttr(impl));
+      st.addAttribute("implementation",
+                      FlatSymbolRefAttr::get(mb.getContext(), impl));
       mb.create(st);
     }
     llvm::SmallVector<char> metadata;
@@ -464,8 +489,54 @@ llvm::Error describeKernel(func::FuncOp fn, const TargetProfile &profile,
                            llvm::raw_pwrite_stream &out) {
   auto &entry = fn.front().front();
   if (entry.getName().getStringRef() == "triton_src.tile_program") {
-    if (entry.getAttrOfType<StringAttr>("calling_convention") == "matrix")
-      return intentdsl::block::emitMatrixPackage(fn, "", out, 2);
+    if (entry.getAttrOfType<StringAttr>("calling_convention") == "matrix") {
+      auto dims = entry.getAttrOfType<DenseI64ArrayAttr>("block.extents");
+      auto tile = entry.getAttrOfType<DenseI64ArrayAttr>("block.output_tile");
+      auto nativeDict =
+          entry.getAttrOfType<DictionaryAttr>("triton_src.native_row");
+      auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+      if (!abi)
+        return abi.takeError();
+      if (!dims || !tile || !nativeDict)
+        return llvm::createStringError("incomplete Triton matrix tile metadata");
+      llvm::json::Object nativeObj;
+      for (const NamedAttribute &na : nativeDict) {
+        auto ia = dyn_cast<IntegerAttr>(na.getValue());
+        if (!ia)
+          return llvm::createStringError("non-integer Triton native_row field");
+        nativeObj[na.getName().strref()] = ia.getInt();
+      }
+      auto ceil = [](int64_t a, int64_t b) { return a / b + (a % b != 0); };
+      llvm::json::Array rows{llvm::json::Object{
+          {"id", 0},
+          {"rows", tile[0]},
+          {"width", tile[1]},
+          {"native", std::move(nativeObj)}}};
+      llvm::json::Object pkg{
+          {"version", 2},
+          {"domain", intentdsl::publishDomain(fn)},
+          {"abi", std::move(*abi)},
+          {"rows", std::move(rows)},
+          {"guard",
+           llvm::json::Object{{"min_width", 0}, {"max_width", nullptr}}},
+          {"grid",
+           llvm::json::Array{ceil(dims[0], tile[0]), ceil(dims[1], tile[1]),
+                             dims[3]}},
+          {"entry", "kernel"},
+          {"matrix_views", true},
+          {"native_views", llvm::json::Object{}},
+          {"source", ""}};
+      if (auto preAttr = fn->getAttrOfType<StringAttr>("block.pre_stage")) {
+        auto pre = llvm::json::parse(preAttr.getValue());
+        if (!pre)
+          return pre.takeError();
+        pkg["pre_stage"] = std::move(*pre);
+      }
+      if (fn->hasAttr("block.library_gemm"))
+        pkg["library_gemm"] = true;
+      out << llvm::json::Value(std::move(pkg));
+      return llvm::Error::success();
+    }
     if (entry.hasAttr("block.pair_axis")) {
       const auto *om = profile.services.get<intentdsl::block::OwnerMachine>();
       int64_t wideOwnerRows =
@@ -591,7 +662,7 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
       }
       if (seenFunc || top.getName().getStringRef() != "triton_src.runtime_source")
         return top.emitError("unexpected module-level operation"), failure();
-      auto impl = top.getAttrOfType<StringAttr>("implementation");
+      auto impl = top.getAttrOfType<FlatSymbolRefAttr>("implementation");
       if (!impl)
         return top.emitError("missing runtime_source implementation"),
                failure();
@@ -859,9 +930,9 @@ void bind(Unit &unit) {
              "Guarded MX8/E8M0 block-scaled FP8 Tensor Core contraction via tl.dot_scaled across SM90 and SM120"});
   addParity({"levels/execution/block::q4k-packed-contraction",
              "*",
-             ParityStatus::Implemented,
-             {"levels/execution/block::contraction", "exits/triton::row-collective"},
-             "Packed Q4_K x Q8_K super-block integer subgroup dot and FP32 scale accumulation"});
+             ParityStatus::Unsupported,
+             {},
+             "Software quantization is expressed via orthogonal Python author primitives"});
   addParity({"levels/execution/block::ordered-owner-pairing",
              "*",
              ParityStatus::Implemented,

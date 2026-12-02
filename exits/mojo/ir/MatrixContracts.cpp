@@ -128,105 +128,6 @@ void registerMatrixContracts(Unit &u) {
     add(std::move(c));
   }
 
-  {
-    ImplementationContract c;
-    c.name = "q4k-simd";
-    c.operation = "mojo_row.q4k_superblock";
-    c.symbol = "mojo_row.q4k_superblock";
-    c.source = ImplementationSource::Builtin;
-    c.minimum = Reuse::Native;
-    c.operands = "Q4_K[144B] x Q8_K[292B] -> f32";
-    c.layout = "Q4_K row records x shared Q8_K super-blocks";
-    c.accumulator = "s32 subgroup dot products scaled into f32 per super-block";
-    c.effects = "reads Q4_K and Q8_K buffers";
-    c.numerical = "exact s32 8x32 subgroup sums with IEEE f16->f32 scales at super-block R32 boundary";
-    c.estimator = u.qualify("q4k-simd-row");
-    c.costParameters = {"vector_bits", "workers"};
-    c.available = [](const TargetProfile &p) -> llvm::Error {
-      auto *rm = p.services.get<intentdsl::cpu::RowMachine>();
-      if (!rm || rm->vectorBits < 128)
-        return llvm::createStringError("Q4_K SIMD requires >=128-bit CPU SIMD");
-      return llvm::Error::success();
-    };
-    c.verify = [](Operation *op) -> LogicalResult {
-      auto vnni = op->getAttrOfType<BoolAttr>("use_vnni");
-      if (vnni && vnni.getValue())
-        return failure();
-      if (op->getAttr("kir.storage") ==
-          TypeAttr::get(intentdsl::kir::Q4KType::get(op->getContext())))
-        return success();
-      auto fmt = op->getAttrOfType<StringAttr>("format");
-      const auto *spec =
-          fmt ? intentdsl::kir::lookupQuantFormat(fmt.getValue()) : nullptr;
-      return success(spec &&
-                     spec->roleLayout ==
-                         intentdsl::kir::QuantRoleLayout::RecordGemv);
-    };
-    TypedContract tc;
-    tc.shape.minOperands = 4;
-    tc.shape.maxOperands = 4;
-    tc.shape.minResults = 1;
-    tc.shape.maxResults = 1;
-    tc.shape.resultRanks = {1};
-    tc.operandTypes = {ScalarTypeKind::Index};
-    tc.resultTypes = {ScalarTypeKind::F32};
-    tc.accumulatorTypes = {ScalarTypeKind::I32};
-    tc.effects = EffectMask::Read;
-    c.typed = std::move(tc);
-    populateTypedContractSummaries(c);
-    add(std::move(c));
-  }
-
-  {
-    ImplementationContract c;
-    c.name = "q4k-vnni";
-    c.operation = "mojo_row.q4k_superblock";
-    c.symbol = "llvm.x86.avx512.vpdpbusd.512";
-    c.source = ImplementationSource::Builtin;
-    c.minimum = Reuse::Native;
-    c.operands = "Q4_K[144B] x Q8_K[292B] -> f32";
-    c.layout = "Q4_K row records x shared Q8_K super-blocks";
-    c.accumulator = "s32x16 AVX-512 VNNI vpdpbusd subgroup dot products scaled into f32 per super-block";
-    c.effects = "reads Q4_K and Q8_K buffers";
-    c.numerical = "exact u8*s8->s32 8x32 subgroup sums with IEEE f16->f32 scales at super-block R32 boundary";
-    c.estimator = u.qualify("q4k-simd-row");
-    c.costParameters = {"vector_bits", "workers"};
-    c.available = [](const TargetProfile &p) -> llvm::Error {
-      auto *rm = p.services.get<intentdsl::cpu::RowMachine>();
-      if (!rm || rm->vectorBits < 512 || !p.features.count("avx512_vnni"))
-        return llvm::createStringError(
-            "Q4_K VNNI requires 512-bit AVX-512 VNNI on all active CPUs");
-      return llvm::Error::success();
-    };
-    c.verify = [](Operation *op) -> LogicalResult {
-      auto vnni = op->getAttrOfType<BoolAttr>("use_vnni");
-      if (!vnni || !vnni.getValue())
-        return failure();
-      if (op->getAttr("kir.storage") ==
-          TypeAttr::get(intentdsl::kir::Q4KType::get(op->getContext())))
-        return success();
-      auto fmt = op->getAttrOfType<StringAttr>("format");
-      const auto *spec =
-          fmt ? intentdsl::kir::lookupQuantFormat(fmt.getValue()) : nullptr;
-      return success(spec &&
-                     spec->roleLayout ==
-                         intentdsl::kir::QuantRoleLayout::RecordGemv);
-    };
-    TypedContract tc;
-    tc.shape.minOperands = 4;
-    tc.shape.maxOperands = 4;
-    tc.shape.minResults = 1;
-    tc.shape.maxResults = 1;
-    tc.shape.resultRanks = {1};
-    tc.operandTypes = {ScalarTypeKind::Index};
-    tc.resultTypes = {ScalarTypeKind::F32};
-    tc.accumulatorTypes = {ScalarTypeKind::I32};
-    tc.effects = EffectMask::Read;
-    c.typed = std::move(tc);
-    populateTypedContractSummaries(c);
-    add(std::move(c));
-  }
-
   auto makeBrgemm = [&](StringRef name, StringRef operands, StringRef layout,
                         StringRef acc, StringRef numerical, bool requiresFtz,
                         ScalarTypeKind accKind,
@@ -487,19 +388,6 @@ void registerMatrixContracts(Unit &u) {
         if (!p.features.count("amx_int8") && !p.features.count("avx512_vnni"))
           return llvm::createStringError(
               "oneDNN s8 BRGeMM requires AMX-INT8 or AVX512-VNNI");
-        return llvm::Error::success();
-      });
-
-  makeBrgemm(
-      "onednn-brgemm-u8s8", "u8 x s8 -> s32 (K=32 Q4_K subgroup)",
-      "LHS unpacked u8[R, 32] nibbles, RHS Q8_K s8[32] subgroup",
-      "s32 subgroup accumulator",
-      "exact u8*s8->s32 32-element subgroup dot preserving Q4_K super-block R32 contract",
-      false, ScalarTypeKind::I32,
-      [](const TargetProfile &p) -> llvm::Error {
-        if (!p.features.count("amx_int8") && !p.features.count("avx512_vnni"))
-          return llvm::createStringError(
-              "oneDNN u8s8 BRGeMM requires AMX-INT8 or AVX512-VNNI");
         return llvm::Error::success();
       });
 
@@ -795,11 +683,6 @@ void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v) {
       add(r, c, d, v, "vnni-dot4", "register-block", "vnni-dot4", 4, true,
           false);
   }
-  for (int64_t r : {16, 8, 64}) {
-    if (!m.integerPacking.empty())
-      add(r, 1, 256, v, "q4k-vnni", "q4k-simd-row", "q4k");
-    add(r, 1, 256, v, "q4k-simd", "q4k-simd-row", "q4k");
-  }
 
   // Vendor oneDNN BRGeMM candidates (AVX-512 32-ZMM bounded vs AMX 8-TMM)
   for (auto [r, c, d] : std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
@@ -814,7 +697,5 @@ void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v) {
     add(r, c, d, v, "onednn-brgemm-bf16", "brgemm-tile", "bf16", 2, true, true);
     add(r, c, d, v, "onednn-brgemm-s8", "brgemm-tile", "s8", 4, true, false);
   }
-  add(16, 1, 256, v, "onednn-brgemm-u8s8", "brgemm-tile", "q4k", 32, false,
-      false);
 }
 } // namespace CI_UNIT_NAMESPACE

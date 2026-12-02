@@ -31,37 +31,24 @@ void panelCost(compilerinfra::Unit &u) {
             if (kind == "quant_contract") {
               const auto *qSpec = intentdsl::kir::quantFormatSpec(math);
               if (!qSpec ||
-                  qSpec->roleLayout == intentdsl::kir::QuantRoleLayout::RecordGemv)
+                  qSpec->roleLayout !=
+                      intentdsl::kir::QuantRoleLayout::BlockScaledPair)
                 continue;
               auto latency = intentdsl::quantity(ctx, "dma_in_latency", "ns");
               auto bandwidth = intentdsl::quantity(ctx, "dma_in_bw", "B/ns");
-              if (qSpec->roleLayout ==
-                  intentdsl::kir::QuantRoleLayout::BlockScaledPair) {
-                double decElems = isCluster
-                                      ? ((t[0] / 4.0 + t[1] / 4.0) * t[2])
-                                      : ((t[0] + t[1]) * t[2]);
-                double coreFlops = isCluster
-                                       ? (2.0 * (t[0] / 2.0) * (t[1] / 2.0) * t[2])
-                                       : (2.0 * t[0] * t[1] * t[2]);
-                estimate.terms["local_filter_pack_bytes"] = {decElems * 2.0, "B"};
-                estimate.terms["pitched_input_transfers"] = {4.0, "count"};
-                if (latency && bandwidth) {
-                  double decNs = decElems * 0.45 + coreFlops / 2560.0 +
-                                 4.0 * *latency;
-                  estimate.timeNs = isCluster ? (clusterWaveFactor * decNs)
-                                              : decNs;
-                }
-              } else if (qSpec->roleLayout ==
-                         intentdsl::kir::QuantRoleLayout::GroupedWeightRhs) {
-                double rhsBytes = t[1] * t[2] * 0.5625;
-                double lhsBytes = t[0] * t[2] * 2.0 / 4.0;
-                double coreFlops = 2.0 * t[0] * t[1] * t[2];
-                estimate.terms["local_filter_pack_bytes"] = {rhsBytes, "B"};
-                estimate.terms["pitched_input_transfers"] = {3.0, "count"};
-                if (latency && bandwidth)
-                  estimate.timeNs = 3.0 * *latency +
-                                    (rhsBytes + lhsBytes) / *bandwidth +
-                                    (t[1] * t[2]) * 0.18 + coreFlops / 2560.0;
+              double decElems = isCluster
+                                    ? ((t[0] / 4.0 + t[1] / 4.0) * t[2])
+                                    : ((t[0] + t[1]) * t[2]);
+              double coreFlops = isCluster
+                                     ? (2.0 * (t[0] / 2.0) * (t[1] / 2.0) * t[2])
+                                     : (2.0 * t[0] * t[1] * t[2]);
+              estimate.terms["local_filter_pack_bytes"] = {decElems * 2.0, "B"};
+              estimate.terms["pitched_input_transfers"] = {4.0, "count"};
+              if (latency && bandwidth) {
+                double decNs = decElems * 0.45 + coreFlops / 2560.0 +
+                               4.0 * *latency;
+                estimate.timeNs = isCluster ? (clusterWaveFactor * decNs)
+                                            : decNs;
               }
               continue;
             }

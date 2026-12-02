@@ -119,13 +119,28 @@ llvm::Error localRowRule(const LocalOpView &v, PrintPoint at, PrintContext &c) {
     return llvm::Error::success();
   }
 
-  if (code == "stripe_tile_load" || code == "stripe_tile_store") {
+  auto idxTy = [&]() -> std::string {
+    return v.attrOfType<TypeAttr>("index_type").getValue().isInteger(64)
+               ? "ct.int64"
+               : "ct.int32";
+  };
+
+  if (code == "rows") {
+    expr = arg(0) + " * R + ct.arange(R, dtype=" + idxTy() + ")";
+  } else if (code == "columns") {
+    expr = "ct.astype(" + arg(0) + ", " + idxTy() + ") * W + ct.arange(W, dtype=" +
+           idxTy() + ")";
+  } else if (code == "stripe_owner_load") {
     auto s = std::to_string(v.attrOfType<IntegerAttr>("stride").getInt());
-    auto idxTy = v.attrOfType<StringAttr>("index_type").str();
+    expr = "ct.broadcast_to(ct.expand_dims(ct.gather(" + arg(0) +
+           ",ct.astype(" + arg(1) + "," + idxTy() + ")*" + s + "+" + arg(2) +
+           "),1),(R,W))";
+  } else if (code == "stripe_tile_load" || code == "stripe_tile_store") {
+    auto s = std::to_string(v.attrOfType<IntegerAttr>("stride").getInt());
     std::string hint = v.attrOfType<BoolAttr>("allow_tma").getValue()
                            ? ""
                            : ", allow_tma=False";
-    std::string index = "(ct.astype(" + arg(1) + ", " + idxTy + ") * (" + s +
+    std::string index = "(ct.astype(" + arg(1) + ", " + idxTy() + ") * (" + s +
                         " // R) + " + arg(2) + ", " + arg(3) + ")";
     if (code == "stripe_tile_store") {
       line("ct.store(" + arg(0) + ", " + index + ", " + arg(4) + hint + ")");
@@ -233,8 +248,7 @@ llvm::Error localRowRule(const LocalOpView &v, PrintPoint at, PrintContext &c) {
            "+ct.expand_dims(" + column + ",0)," +
            (wide ? "ct.uint64)" : "ct.int32)");
   } else if (code == "pid") {
-    expr = "ct.astype(ct.bid(0), " +
-           v.attrOfType<StringAttr>("index_type").str() + ")";
+    expr = "ct.astype(ct.bid(0), " + idxTy() + ")";
     if (v.attrOfType<BoolAttr>("column_tiles").getValue())
       expr += v.attrOfType<IntegerAttr>("axis").getInt() == 0
                   ? " // COLUMN_TILES"
@@ -443,15 +457,10 @@ void rowRules(TerminalPrinter &printer) {
   ops["ct_src.sqrt"] = PrintRule::format("$r0 = ct.sqrt($0)");
   ops["ct_src.exp"] = PrintRule::format("$r0 = ct.exp($0)");
   ops["ct_src.rsqrt"] = PrintRule::format("$r0 = ct.rsqrt($0)");
-  ops["ct_src.rows"] =
-      PrintRule::format("$r0 = $0 * R + ct.arange(R, dtype={index_type})");
-  ops["ct_src.columns"] = PrintRule::format(
-      "$r0 = ct.astype($0, {index_type}) * W + ct.arange(W, dtype={index_type})");
-  ops["ct_src.stripe_owner_load"] = PrintRule::format(
-      "$r0 = ct.broadcast_to(ct.expand_dims(ct.gather($0,ct.astype($1,{index_type})*{stride}+$2),1),(R,W))");
 
   // Local rules (LocalOpView only)
-  for (auto op : {"tiles", "yield", "stripe_tile_load", "stripe_tile_store",
+  for (auto op : {"tiles", "yield", "rows", "columns", "stripe_owner_load",
+                  "stripe_tile_load", "stripe_tile_store",
                   "rect_slab_load", "rect_slab_store", "gather_slab",
                   "scatter_slab", "active", "linear_index", "pid", "div", "mul", "add", "sub",
                   "bin_index", "zero_bins", "bin_panels", "read_bin_keys",

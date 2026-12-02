@@ -606,11 +606,9 @@ void bind(Unit &u) {
              "MLU370 (mtp_372) lacks native MX8/E8M0 block-scaled FP8 matrix instructions; BANG C decodes E4M3FN and E8M0 on NRAM"});
   addParity({"levels/execution/block::q4k-packed-contraction",
              "*",
-             ParityStatus::Implemented,
-             {"levels/execution/block::contraction",
-              "levels/storage/dsa::panel-supply", "exits/bangc::wram-conv-i8",
-              "exits/bangc::reduce32-sum"},
-             "GGUF Q4_K x Q8_K super-block subgroup unpacking with FP32 scale accumulation on NRAM"});
+             ParityStatus::Unsupported,
+             {},
+             "Software quantization is expressed via orthogonal Python author primitives"});
   addParity({"levels/execution/block::ordered-owner-pairing",
              "*",
              ParityStatus::Implemented,

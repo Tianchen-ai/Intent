@@ -98,11 +98,8 @@ capabilities(const llvm::json::Object &options) {
   table->globalAtomicBins=true;
   auto matrix=std::make_shared<intentdsl::block::MatrixTarget>();
   matrix->estimate="exits/cutile::matrix-issues";
-  matrix->supportsSplitGroupedRhs = true;
   matrix->structured.scaledE5M2=true;
   matrix->structured.sparsePanels=true;
-  matrix->flatSplitDequant = false;
-  matrix->splitDequantWriteScale = (*architecture == 90 ? 1.5 : 3.5);
   matrix->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);
   matrix->smMmaOpsPerNs = (*architecture == 90 ? 5200.0 : 1800.0);
   matrix->libraryGemmImpl = "exits/cutile::cublas-gemm";
@@ -116,16 +113,9 @@ capabilities(const llvm::json::Object &options) {
                                       "exits/cutile::native-dot",
                                       "exits/cutile::row-collective"}
            : std::vector<std::string>{"exits/cutile::native-dot",
-                                      "exits/cutile::row-collective"}},
-      {"q4k_dot", {"exits/cutile::row-collective"}}};
+                                      "exits/cutile::row-collective"}}};
   if (*architecture == 90)
     matrix->tiles = {
-        {2, 32, 256, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
-         "q4k_dot"},
-        {4, 32, 256, R"({"num_ctas":1,"occupancy":4,"opt_level":3})",
-         "q4k_dot"},
-        {8, 32, 256, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
-         "q4k_dot"},
         {16, 32, 32, R"({"num_ctas":1,"occupancy":2,"opt_level":3})"},
         {32, 64, 32, R"({"num_ctas":1,"occupancy":2,"opt_level":3})"},
         {32, 64, 64, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
@@ -133,18 +123,6 @@ capabilities(const llvm::json::Object &options) {
         {64, 32, 64, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
          "window_contract"},
         {64, 128, 64, R"({"num_ctas":1,"occupancy":1,"opt_level":3})"},
-        {32, 128, 128, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
-         "quant_contract", 2},
-        {64, 64, 64, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
-         "quant_contract", 2},
-        {64, 64, 128, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
-         "quant_contract", 2},
-        {64, 128, 128, R"({"num_ctas":1,"occupancy":1,"opt_level":3})",
-         "quant_contract", 2},
-        {128, 64, 128, R"({"num_ctas":1,"occupancy":1,"opt_level":3})",
-         "quant_contract", 2},
-        {128, 128, 64, R"({"num_ctas":1,"occupancy":1,"opt_level":3})",
-         "quant_contract", 2},
         {128, 128, 64, R"({"num_ctas":1,"occupancy":1,"opt_level":3})",
          "contract"},
         {64, 64, 256, R"({"num_ctas":1,"occupancy":1,"opt_level":3})",
@@ -157,12 +135,6 @@ capabilities(const llvm::json::Object &options) {
          "scaled_contract"}};
   else
     matrix->tiles = {
-        {2, 32, 256, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
-         "q4k_dot"},
-        {4, 32, 256, R"({"num_ctas":1,"occupancy":4,"opt_level":3})",
-         "q4k_dot"},
-        {8, 32, 256, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
-         "q4k_dot"},
         {16, 32, 32, R"({"num_ctas":1,"occupancy":2,"opt_level":3})"},
         {32, 64, 64, R"({"num_ctas":1,"occupancy":2,"opt_level":3})"},
         {64, 32, 64, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
@@ -171,20 +143,6 @@ capabilities(const llvm::json::Object &options) {
          "contract"},
         {64, 128, 64, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
          "contract"},
-        {32, 128, 128, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
-         "quant_contract", 2},
-        {64, 64, 64, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
-         "quant_contract", 2},
-        {64, 64, 128, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
-         "quant_contract", 2},
-        {64, 128, 64, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
-         "quant_contract", 2},
-        {64, 128, 128, R"({"num_ctas":1,"occupancy":1,"opt_level":3})",
-         "quant_contract", 2},
-        {128, 64, 128, R"({"num_ctas":1,"occupancy":1,"opt_level":3})",
-         "quant_contract", 2},
-        {128, 128, 64, R"({"num_ctas":1,"occupancy":1,"opt_level":3})",
-         "quant_contract", 2},
         {128, 128, 64, R"({"num_ctas":1,"occupancy":1,"opt_level":3})",
          "contract", 2},
         {64, 64, 256, R"({"num_ctas":1,"occupancy":1,"opt_level":3})",
