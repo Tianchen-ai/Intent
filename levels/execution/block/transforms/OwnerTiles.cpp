@@ -196,7 +196,7 @@ Value OwnerTiles::slice(Operation &old, ArrayRef<Value> outerCoords, Value mask,
       access.rectangle(*this, old, outerCoords, rows, stored, result))
     return result;
   auto lanesK = lanes(w);
-  if (old.hasAttr("block.broadcast_read") && !stored) {
+  if ((outerCoords.empty() || old.hasAttr("block.broadcast_read")) && !stored) {
     // The block verifier proved equality of every owner's source coordinates.
     SmallVector<Value> ix;
     for (auto coord : outerCoords)
@@ -343,6 +343,26 @@ bool OwnerTiles::canVectorizeIndependentLoop(scf::ForOp loop) {
   for (size_t i = 0; i < stores.size(); ++i) {
     auto sg = aliasGroup(stores[i].getMemRef());
     if (!sg)
+      return false;
+    // Parent snapshots are live across this publication. Keep the owner's
+    // lane layout when another member of the block could issue the store
+    // before the original lane has taken its snapshot.
+    if (rows > 1 && space
+                        .walk([&](memref::LoadOp load) {
+                          if (loop->isAncestor(load))
+                            return WalkResult::advance();
+                          auto group = aliasGroup(load.getMemRef());
+                          if (group && *group != *sg)
+                            return WalkResult::advance();
+                          for (auto *scope = loop.getOperation();
+                               scope && scope != &space;
+                               scope = scope->getParentOp())
+                            if (scope->getBlock() == load->getBlock() &&
+                                load->isBeforeInBlock(scope))
+                              return WalkResult::interrupt();
+                          return WalkResult::advance();
+                        })
+                        .wasInterrupted())
       return false;
     for (size_t j = i + 1; j < stores.size(); ++j) {
       auto og = aliasGroup(stores[j].getMemRef());
