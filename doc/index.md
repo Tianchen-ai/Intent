@@ -8,8 +8,19 @@ IntentDSL 是基于 [CompilerInfra](https://github.com/Tianchen-ai/compilerinfra
 
 *论文总览图（[PDF](images/paper-fig1-overview.pdf)）。图中目标标签对应原论文原型；当前 V2 五个原生出口为 Triton、cuTile、Mojo、Weft 与 BANG C。*
 
+## 快速安装
+
+在 **Linux x86_64**（`glibc >= 2.28`、**Python ≥ 3.10**）上可直接从 PyPI 安装预编译 `manylinux_2_28_x86_64` wheel（无需安装 LLVM/MLIR SDK；MLU370 共用同一 wheel，SG2044 `riscv64` 升级 `pip>=24.2` 后可直接安装 `manylinux_2_38_riscv64` 的 `"intentdsl[cpu]"`，详见[安装指南](install.md)）：
+
+```sh
+python -m pip install "intentdsl[cuda,cpu]"
+intentdsl setup --backend triton
+intentdsl doctor
+```
+
 ## 快速导航
 
+- **[安装指南](install.md)**：PyPI 预编译包安装（GPU `triton`/`cutile`、x86 CPU `weft`、MLU370 `bangc`、SG2044 `riscv64`）与安装校验。
 - **[从源码到第一次测量](first-route.md)**：并排检出三仓，完成安装、`setup`/`doctor` 检查、首次 GPU kernel 编译运行与 `Intent-Bench` 数值/计时闭环。
 - **[工具书（手册）](manual.md)**：安装与后端依赖、作者语言与数值合同、运行期 `I.jit` / `@I.program` 调用、组件开发查询及九个基础公式对照（同内容可通过离线 CLI `intentdsl manual --lang zh` 读取）。
 - **[产品架构](architecture.md)**：`KIR` → `Block` / `CPU` / `DSA` 编译树、命名边界保证、五出口合同与运行期生命周期（含 [KIR 数值合同](design/kir.md) 与 [CPU Attention 设计](design/cpu-attention.md)）。
