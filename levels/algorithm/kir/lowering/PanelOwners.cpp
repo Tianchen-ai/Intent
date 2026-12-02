@@ -552,6 +552,35 @@ struct Element {
   struct Range {
     Value start, stop, step;
   };
+  // Upper bound for a nonnegative index built from rectangular owner axes.
+  // Checked arithmetic keeps this proof valid even for full-width indices.
+  std::optional<int64_t> ownerMaximum(Value v, unsigned depth = 0) {
+    APInt c;
+    if (matchPattern(v, m_ConstantInt(&c)) && !c.isNegative())
+      return c.getSExtValue();
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      auto *space = arg.getOwner()->getParentOp();
+      if (space && space->getName().stripDialect() == "owner_space") {
+        unsigned i = arg.getArgNumber();
+        auto axes = space->getAttrOfType<DenseI64ArrayAttr>("axes");
+        if (axes && i < axes.size() && i < space->getNumOperands()) {
+          auto n = boundExtent(space->getOperand(i), axes[i], facts);
+          if (n && *n > 0)
+            return *n - 1;
+        }
+      }
+    }
+    auto *op = v.getDefiningOp();
+    if (depth >= 8 || !op || !isa<arith::AddIOp, arith::MulIOp>(op))
+      return {};
+    auto a = ownerMaximum(op->getOperand(0), depth + 1);
+    auto d = ownerMaximum(op->getOperand(1), depth + 1);
+    int64_t result;
+    if (!a || !d || (isa<arith::AddIOp>(op) ? llvm::AddOverflow(*a, *d, result)
+                                            : llvm::MulOverflow(*a, *d, result)))
+      return {};
+    return result;
+  }
   Range range(Value domain) {
     auto *op = domain.getDefiningOp();
     if (!op) {
@@ -568,6 +597,12 @@ struct Element {
     Value size = arg(0), lo = index(0), hi = size, step = index(1);
     unsigned p = 1;
     auto clip = [&](Value x) {
+      if (auto upper = ownerMaximum(x)) {
+        APInt n;
+        if (matchPattern(size, m_ConstantInt(&n)) && *upper <= n.getSExtValue())
+          return x;
+        return Value(b.createOrFold<arith::MinSIOp>(loc, size, x));
+      }
       auto neg = b.createOrFold<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
                                                x, index(0));
       Value v = choose(neg, b.createOrFold<arith::AddIOp>(loc, size, x), x);
@@ -591,6 +626,12 @@ struct Element {
     if (!matchPattern(step, m_ConstantInt(&s)) || !s.isStrictlyPositive()) {
       error(domain, "expected a statically positive range step");
       return index(0);
+    }
+    if (auto end = hi.getDefiningOp<arith::AddIOp>(); end && matchPattern(step, m_One())) {
+      for (unsigned i : {0u, 1u})
+        if (end->getOperand(i) == lo && ownerMaximum(end->getOperand(1 - i)) &&
+            ownerMaximum(hi))
+          return end->getOperand(1 - i);
     }
     auto delta = b.createOrFold<arith::SubIOp>(loc, hi, lo);
     return b.createOrFold<arith::CeilDivSIOp>(
@@ -1050,7 +1091,7 @@ struct Element {
             (!contract || contract != "off"))
           flags = arith::FastMathFlagsAttr::get(b.getContext(),
                                                 arith::FastMathFlags::contract);
-        if (dialect == "cpu" && residentMembers &&
+        if (residentMembers &&
             !fn->hasAttr("kir.strict_numerics") &&
             fn->getAttrOfType<StringAttr>("kir.normalization") != "source" &&
             !dot.hasAttr("fastmath")) {
@@ -1079,7 +1120,7 @@ struct Element {
             members.pop_back();
             b.create<scf::YieldOp>(l, next);
           });
-      if (dialect == "cpu" && residentMembers && reduction.size() == 1 &&
+      if (residentMembers && reduction.size() == 1 &&
           !integer && !fn->hasAttr("kir.strict_numerics") &&
           fn->getAttrOfType<StringAttr>("kir.normalization") != "source" &&
           (!flags || arith::bitEnumContainsAll(flags.getValue(),
@@ -1727,7 +1768,8 @@ struct Element {
       // Only a reduction promises an associative combine. A scan or an
       // author's ordered iteration retains its specified evaluation order.
       auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
-      if (!scan && dialect == "cpu" && !fn->hasAttr("kir.strict_numerics") &&
+      if (!scan && (dialect == "cpu" || residentMembers) &&
+          !fn->hasAttr("kir.strict_numerics") &&
           !(mode && mode == "source") && loop.getResult(0).getType().isF32()) {
         auto *yield = loop.getBody()->getTerminator();
         auto *combine = yield->getOperand(0).getDefiningOp();
@@ -1972,12 +2014,11 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     });
   }
   void optimizeOwner(func::FuncOp fn) {
-    if (dialect == "cpu" && fn.walk([](Operation *op) {
-                                return op->getName().stripDialect() ==
-                                               "lane_sum"
-                                           ? WalkResult::interrupt()
-                                           : WalkResult::advance();
-                              }).wasInterrupted())
+    if (fn.walk([](Operation *op) {
+            return op->getName().stripDialect() == "lane_sum"
+                       ? WalkResult::interrupt()
+                       : WalkResult::advance();
+          }).wasInterrupted())
       exposePanelArithmetic(fn);
     auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
     if (!abi)

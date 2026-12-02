@@ -336,10 +336,9 @@ void widenMemberLoops(func::FuncOp fn, StringRef dialect,
     auto &body = space.getRegion(0).front();
     for (auto loop : llvm::make_early_inc_range(body.getOps<scf::ForOp>()))
       widenPublication(loop, dialect, facts, limit, *abi->getAsArray());
-    if (dialect == "cpu") {
+    if (dialect == "cpu")
       exposeExactDifferences(space, facts);
-      fuseReadFolds(body);
-    }
+    fuseReadFolds(body);
   }
 }
 } // namespace intentdsl::kir
