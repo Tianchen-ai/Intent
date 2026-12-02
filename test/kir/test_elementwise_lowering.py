@@ -3,6 +3,35 @@ import json
 from itertools import chain
 
 import pytest
+from conftest import resolve_compiler_library
+from intentdsl import _compiler_installation, library_path
+from intentdsl.cache import compile_cached
+
+
+def compiler():
+    return _compiler_installation(library_path(resolve_compiler_library()))[0]
+
+
+def emitted_package(root, backend, options):
+    data, _, _ = compile_cached(compiler(), root, backend, {"options": options}, {})
+    return json.loads(data)
+
+
+def pointwise_stages(root, backend, options):
+    base = compiler()
+    disk = base.runtime("kir", "cache.disk")
+    stages = [f"{backend}@legal", f"{backend}@callable"]
+    key = disk.cache_key([base.installation_identity, base.configuration, root, backend, options, stages])
+    cache = disk.FileCacheManager(key, namespace="test-pointwise-stages")
+    result = cache.get_json("stages.json")
+    if result is not None:
+        return result
+    with base.derive({"exits": {backend: {"options": options}}}) as cc:
+        result = {stage: cc.compile(root, exit=backend, through=stage, text=True).decode()
+                  for stage in stages}
+        result["package"] = json.loads(cc.compile(root, exit=backend))
+    cache.put_json(result, "stages.json")
+    return result
 
 
 def target_options(name):
@@ -62,30 +91,22 @@ def pointwise_ir(opcode, arity, input_type, result_type):
     ]
 )))
 def test_map_to_callable(exit_name, op, arity, src, dst):
-    from compilerinfra import Compiler
-    from conftest import resolve_compiler_library
     options = target_options(exit_name)
     options["arguments"] = [dict(shape=[8], strides=[1])] * (arity + 1)
     root = pointwise_ir(op, arity, src, dst)
-    with Compiler(resolve_compiler_library()) as base, base.derive(
-        {"exits": {exit_name: {"options": options}}}
-    ) as cc:
-        legal = cc.compile(root, exit=exit_name, through=f"{exit_name}@legal", text=True)
-        assert b'"kir.map"' not in legal
-        terminal = cc.compile(root, exit=exit_name, through=f"{exit_name}@callable", text=True)
-        assert b'"kir.map"' not in terminal
-        package = json.loads(cc.compile(root, exit=exit_name))
-        assert package["task"] if exit_name == "weft" else package["source"]
+    stages = pointwise_stages(root, exit_name, options)
+    assert '"kir.map"' not in stages[f"{exit_name}@legal"]
+    assert '"kir.map"' not in stages[f"{exit_name}@callable"]
+    package = stages["package"]
+    assert package["task"] if exit_name == "weft" else package["source"]
 
 
 @pytest.mark.parametrize("exit_name", ["triton", "cutile", "weft", "mojo", "bangc"])
 def test_unsupported_math_type_at_legal(exit_name):
-    from compilerinfra import Compiler
-    from conftest import resolve_compiler_library
     options = target_options(exit_name)
     options["arguments"] = [dict(shape=[8], strides=[1])] * 2
     root = pointwise_ir("sin", 1, "f64", "f64")
-    with Compiler(resolve_compiler_library()) as base, base.derive(
+    with compiler().derive(
         {"exits": {exit_name: {"options": options}}}
     ) as cc, pytest.raises(ValueError, match=exit_name+"@legal"):
         cc.compile(root, exit=exit_name, through=exit_name+"@legal")

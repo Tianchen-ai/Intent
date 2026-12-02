@@ -1,17 +1,12 @@
 """Compile exact MLIR integer and IEEE comparisons through real exit pipelines."""
 
 import ctypes
-import json
 
 import numpy as np
 import pytest
-from compilerinfra import Compiler
-
-from conftest import resolve_compiler_library
-from test_elementwise_lowering import target_options
-
-
 import intentdsl as I
+from test_elementwise_lowering import compiler, emitted_package, target_options
+from test_panel_execution import launch_gpu, owner_function
 
 
 @I.kernel
@@ -107,10 +102,10 @@ def integer_op(a: I.In[I.i32, ("N",)], b: I.In[I.i32, ("N",)], out: I.Out[I.i32,
 def test_kir_requires_structured_signature(stage):
     source = I.canonical_ir(integer_op, code=1)
     assert b"kir.structured" in source
-    with Compiler(resolve_compiler_library()) as cc:
-        assert b"kir.structured" in cc.compile(source, exit="weft", through=stage, text=True)
-        with pytest.raises(ValueError, match="expected canonical structured KIR"):
-            cc.compile(source.replace(b"kir.structured, ", b"", 1), exit="weft", through=stage)
+    cc = compiler()
+    assert b"kir.structured" in cc.compile(source, exit="weft", through=stage, text=True)
+    with pytest.raises(ValueError, match="expected canonical structured KIR"):
+        cc.compile(source.replace(b"kir.structured, ", b"", 1), exit="weft", through=stage)
 
 
 def arith_ir(op):
@@ -216,11 +211,7 @@ def cases(op):
 def compiled(exit_name, op, size):
     opts = target_options(exit_name)
     opts["arguments"] = [dict(shape=[size], strides=[1])] * 3
-    with (
-        Compiler(resolve_compiler_library()) as base,
-        base.derive({"exits": {exit_name: {"options": opts}}}) as cc,
-    ):
-        return json.loads(cc.compile(arith_ir(op), exit=exit_name))
+    return emitted_package(arith_ir(op), exit_name, opts)
 
 
 @pytest.mark.parametrize("exit_name", ("triton", "cutile", "mojo", "weft", "bangc"))
@@ -247,11 +238,10 @@ def test_bangc_exact_native(op):
 
 @pytest.mark.parametrize("op", OPERATIONS)
 def test_weft_exact_native(op):
-    weft = pytest.importorskip("weft_core")
+    pytest.importorskip("weft_core")
     a, b, expected = cases(op)
     package = compiled("weft", op, len(a))
-    artifact = weft.compile_weftir(package["task"])
-    kernel = ctypes.CDLL(str(artifact.library)).owner_task_instance
+    kernel = owner_function("weft", package)
     kernel.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_size_t] * 2
     out = np.empty_like(expected)
     kernel(a.ctypes.data, b.ctypes.data, out.ctypes.data, 0, len(a))
@@ -260,26 +250,11 @@ def test_weft_exact_native(op):
 
 @pytest.mark.parametrize("op", OPERATIONS)
 @pytest.mark.parametrize("backend", ("triton", "cutile", "mojo"))
-def test_exact_native(backend, op, tmp_path):
-    import importlib.util
-    import os
-    import shutil
-    import subprocess
-    import sys
-
+def test_exact_native(backend, op):
     a, b, expected = cases(op)
     package = compiled(backend, op, len(a))
     if backend == "mojo":
-        mojo = os.environ.get("MOJO_BIN") or shutil.which("mojo")
-        if not mojo:
-            pytest.skip("requires Mojo SDK")
-        src = tmp_path / "exact.mojo"
-        src.write_text(package["source"])
-        library = tmp_path / "exact.so"
-        subprocess.run(
-            [mojo, "build", "--emit", "shared-lib", str(src), "-o", str(library)], check=True
-        )
-        fn = ctypes.CDLL(str(library)).owner_task
+        fn = owner_function("mojo", package)
         fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 2
         out = np.empty_like(expected)
         fn(a.ctypes.data, b.ctypes.data, out.ctypes.data, 0, len(a))
@@ -288,26 +263,10 @@ def test_exact_native(backend, op, tmp_path):
         if not torch.cuda.is_available():
             pytest.skip("requires CUDA")
         if backend == "cutile":
-            ct = pytest.importorskip("cuda.tile")
+            pytest.importorskip("cuda.tile")
         else:
             pytest.importorskip("triton")
-        src = tmp_path / "exact_kernel.py"
-        src.write_text(package["source"])
-        name = "exact_" + backend + "_" + op.replace(".", "_")
-        spec = importlib.util.spec_from_file_location(name, src)
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[name] = mod
-        try:
-            spec.loader.exec_module(mod)
-            args = [torch.from_numpy(v).cuda() for v in (a, b, np.empty_like(expected))]
-            config = package["rows"][0]
-            params = (*args, config["rows"], config["width"])
-            grid = tuple(package["grid"])
-            if backend == "cutile":
-                ct.launch(torch.cuda.current_stream(), grid, mod.kernel, params)
-            else:
-                mod.kernel[grid](*params, **config["native"])
-            out = args[2].cpu().numpy()
-        finally:
-            sys.modules.pop(name, None)
+        args = [torch.from_numpy(v).cuda() for v in (a, b, np.empty_like(expected))]
+        launch_gpu(backend, package, args)
+        out = args[2].cpu().numpy()
     np.testing.assert_array_equal(out, expected)

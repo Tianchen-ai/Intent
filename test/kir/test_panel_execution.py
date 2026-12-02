@@ -1,19 +1,18 @@
 """Real exit packages and numerical checks for batched online and source KIR."""
 
 import ctypes
-import importlib.util
-import json
+from dataclasses import asdict
+from functools import lru_cache
+import hashlib
 import math
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
+from tempfile import TemporaryDirectory
 
 import pytest
-from compilerinfra import Compiler
-from conftest import resolve_compiler_library
-from test_elementwise_lowering import target_options
+from test_elementwise_lowering import compiler, emitted_package, target_options
 
 SHAPES = [(2, 2, 3, 4), (2, 2, 131, 4), (2, 2, 131, 5), (2, 2, 3, 5), (2, 2, 3)]
 
@@ -57,11 +56,7 @@ def package(backend, dtype, mode):
     opts["arguments"] = [
         dict(shape=s, strides=[math.prod(s[i + 1 :]) for i in range(len(s))]) for s in SHAPES
     ]
-    with (
-        Compiler(resolve_compiler_library()) as base,
-        base.derive({"exits": {backend: {"options": opts}}}) as cc,
-    ):
-        return json.loads(cc.compile(attention_ir(dtype, mode), exit=backend))
+    return emitted_package(attention_ir(dtype, mode), backend, opts)
 
 
 @pytest.mark.parametrize("backend", ["triton", "cutile", "mojo", "bangc", "weft"])
@@ -77,10 +72,7 @@ def test_normalization_schedule(mode):
     opts["arguments"] = [
         dict(shape=s, strides=[math.prod(s[i + 1 :]) for i in range(len(s))]) for s in SHAPES
     ]
-    with (
-        Compiler(resolve_compiler_library()) as base,
-        base.derive({"exits": {"weft": {"options": opts}}}) as cc,
-    ):
+    with compiler().derive({"exits": {"weft": {"options": opts}}}) as cc:
         ir = cc.compile(attention_ir("bf16", mode), exit="weft", through="cpu@panels", text=True)
     if mode == "online":
         assert b"scf.for" in ir and b"iter_args" in ir and b"tensor.extract_slice" in ir
@@ -89,7 +81,93 @@ def test_normalization_schedule(mode):
         assert ir.count(b'"kir.reduce"') == 2 and ir.count(b'"kir.tensor_contract"') == 2
 
 
-def execute(backend, p, args, owners, tmp_path):
+@lru_cache(maxsize=4)
+def mojo_target(binary, mtime_ns):
+    return subprocess.check_output([binary, "build", "--print-effective-target"], text=True)
+
+
+@lru_cache(maxsize=1)
+def weft_target():
+    from weft_core.compile_ir import parse_options
+    from weft_core.cpu import target
+
+    cpu = target("native")
+    return cpu, parse_options(None, cpu).hash()
+
+
+def owner_function(backend, package):
+    """Load the bare owner entry used by these ABI tests (no host wrapper)."""
+    base = compiler()
+    disk = base.runtime("kir", "cache.disk")
+    if backend == "mojo":
+        binary = shutil.which(os.environ.get("MOJO_BIN") or os.environ.get("INTENT_MOJO") or "mojo")
+        if not binary:
+            pytest.skip("requires Mojo SDK")
+        stat = Path(binary).stat()
+        command = [binary, "build", "--emit", "shared-lib"]
+        tool = [command, stat.st_mtime_ns, stat.st_size, mojo_target(binary, stat.st_mtime_ns)]
+        source, entry = package["source"], "owner_task"
+    else:
+        weft = pytest.importorskip("weft_core")
+        from weft_core.compiler import identity
+
+        cpu, options = weft_target()
+        tool = [identity(), asdict(cpu), options]
+        source, entry = package["task"], "owner_task_instance"
+    key = disk.cache_key([base.installation_identity, backend, source, tool])
+    cache = disk.FileCacheManager(key, namespace="test-owner-libraries")
+    path = cache.get_file("owner.so")
+    if path is None:
+        if backend == "mojo":
+            with TemporaryDirectory() as tmp:
+                src, lib = Path(tmp, "owner.mojo"), Path(tmp, "owner.so")
+                src.write_text(source)
+                subprocess.run([*command, src, "-o", lib], check=True)
+                path = cache.put(lib.read_bytes(), "owner.so")
+        else:
+            artifact = weft.compile_weftir(source, target=cpu)
+            # Preserve the artifact's $ORIGIN-relative runtime dependencies.
+            # The toolchain options include their installed paths and build identities.
+            for relative, installed in artifact.metadata.runtime_files.items():
+                dependency = Path(cache.cache_dir, relative)
+                dependency.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    dependency.symlink_to(installed)
+                except FileExistsError:
+                    if dependency.resolve() != Path(installed).resolve():
+                        raise
+            path = cache.put(Path(artifact.library).read_bytes(), "owner.so")
+    return getattr(ctypes.CDLL(path), entry)
+
+
+def launch_gpu(backend, package, args):
+    import torch
+
+    base = compiler()
+    kernel = base.runtime(backend, "cache.source").load(package["source"], "kernel")
+    row = package["rows"][0]
+    params = (*args, row["rows"], row["width"])
+    grid = tuple(package["grid"])
+    force = base.runtime("kir", "cache.disk").always_compile()
+    with pytest.MonkeyPatch.context() as patch:
+        if backend == "triton":
+            if force:
+                patch.setenv("TRITON_ALWAYS_COMPILE", "1")
+            kernel[grid](*params, **row["native"])
+        else:
+            import cuda.tile as ct
+            dispatcher = base.runtime("cutile", "launch.dispatcher")
+            if force:
+                patch.setattr(dispatcher.default_tile_context.config, "cache_dir", None)
+            bound = dispatcher.BoundKernel(
+                kernel._pyfunc, hints={}, arch=torch.cuda.get_device_capability(),
+                source_hash=hashlib.sha256(package["source"].encode()).hexdigest(),
+            )
+            bound.prepare_native(params)
+            ct.launch(torch.cuda.current_stream(), grid, bound, params)
+
+
+def execute(backend, p, args, owners):
     if backend == "bangc":
         if not (Path(os.environ.get("NEUWARE_HOME", "/usr/local/neuware")) / "bin/cncc").exists():
             pytest.skip("requires CNCC and MLU")
@@ -106,41 +184,11 @@ def execute(backend, p, args, owners, tmp_path):
         ]
         run(p, arrays)
     elif backend in ("triton", "cutile"):
-        import torch
-
         if backend == "cutile":
-            ct = pytest.importorskip("cuda.tile")
-        path = tmp_path / "panel.py"
-        path.write_text(p["source"])
-        spec = importlib.util.spec_from_file_location("panel_kernel", path)
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[mod.__name__] = mod
-        try:
-            spec.loader.exec_module(mod)
-            row = p["rows"][0]
-            params = (*args, row["rows"], row["width"])
-            if backend == "triton":
-                mod.kernel[tuple(p["grid"])](*params, **row["native"])
-            else:
-                ct.launch(torch.cuda.current_stream(), tuple(p["grid"]), mod.kernel, params)
-        finally:
-            sys.modules.pop(mod.__name__, None)
+            pytest.importorskip("cuda.tile")
+        launch_gpu(backend, p, args)
     else:
-        if backend == "weft":
-            weft = pytest.importorskip("weft_core")
-            artifact = weft.compile_weftir(p["task"])
-            fn = ctypes.CDLL(str(artifact.library)).owner_task_instance
-        else:
-            mojo = os.environ.get("MOJO_BIN") or shutil.which("mojo")
-            if not mojo:
-                pytest.skip("requires Mojo")
-            path = tmp_path / "panel.mojo"
-            path.write_text(p["source"])
-            lib = tmp_path / "panel.so"
-            subprocess.run(
-                [mojo, "build", "--emit", "shared-lib", str(path), "-o", str(lib)], check=True
-            )
-            fn = ctypes.CDLL(str(lib)).owner_task
+        fn = owner_function(backend, p)
         fn.argtypes = [
             ctypes.c_float if isinstance(v, float) else ctypes.c_void_p for v in args
         ] + [ctypes.c_int64] * 2
@@ -149,7 +197,7 @@ def execute(backend, p, args, owners, tmp_path):
 
 @pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile", "bangc"])
 @pytest.mark.parametrize("element,mode", [("f16", "online"), ("bf16", "log2"), ("bf16", "strict")])
-def test_panel_values(backend, element, mode, tmp_path):
+def test_panel_values(backend, element, mode):
     torch = pytest.importorskip("torch")
     device = "cuda" if backend in ("triton", "cutile") else "cpu"
     if device == "cuda" and not torch.cuda.is_available():
@@ -160,7 +208,7 @@ def test_panel_values(backend, element, mode, tmp_path):
     # Force running maxima to change across panel boundaries.
     k[..., -2:, :] *= 4
     out, lse = [torch.full(s, float("nan"), device=device) for s in SHAPES[3:]]
-    execute(backend, package(backend, element, mode), [q, k, v, out, lse], lse.numel(), tmp_path)
+    execute(backend, package(backend, element, mode), [q, k, v, out, lse], lse.numel())
     scores = q.double() @ k.double().transpose(-1, -2)
     ref_lse = torch.logsumexp(scores, -1)
     if mode == "log2":
@@ -171,7 +219,7 @@ def test_panel_values(backend, element, mode, tmp_path):
 
 @pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile", "bangc"])
 @pytest.mark.parametrize("program", ["region_scan", "region_fold", "weighted_contract"])
-def test_region_values(backend, program, tmp_path):
+def test_region_values(backend, program):
     torch = pytest.importorskip("torch")
     device = "cuda" if backend in ("triton", "cutile") else "cpu"
     if device == "cuda" and not torch.cuda.is_available():
@@ -207,12 +255,8 @@ def test_region_values(backend, program, tmp_path):
         None if isinstance(a, float) else dict(shape=list(a.shape), strides=list(a.stride()))
         for a in args
     ]
-    with (
-        Compiler(resolve_compiler_library()) as base,
-        base.derive({"exits": {backend: {"options": opts}}}) as cc,
-    ):
-        pkg = json.loads(cc.compile(src, exit=backend))
-    execute(backend, pkg, args, owners, tmp_path)
+    pkg = emitted_package(src, backend, opts)
+    execute(backend, pkg, args, owners)
     if program == "region_scan":
         torch.testing.assert_close(out.double(), x.double().cumsum(0), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(
