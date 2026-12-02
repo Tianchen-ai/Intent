@@ -3,6 +3,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
@@ -83,6 +84,243 @@ Operation *singleEffect(Block &block) {
     effect = &op;
   }
   return effect;
+}
+
+// Project a rectangular contraction into affine windows of its inputs. The
+// execution operation takes (basis element, coefficient, prefix, endpoint)
+// as region arguments. Clone the author's scalar RHS expression over these
+// arguments; unrelated address maps or unsupported arithmetic fall back.
+bool selectWindow(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
+  Block *block = &fn.front();
+  SmallVector<Value, 3> iv, upper;
+  for (unsigned axis = 0; axis < 3; ++axis) {
+    auto *loop = singleEffect(*block);
+    if (!named(loop, "kir.forall") || loop->getNumOperands() != 1)
+      return false;
+    auto *r = loop->getOperand(0).getDefiningOp();
+    if (!named(r, "kir.domain") || !constant(r->getOperand(0), 0) || !constant(r->getOperand(2), 1))
+      return false;
+    block = &loop->getRegion(0).front();
+    iv.push_back(block->getArgument(0));
+    upper.push_back(r->getOperand(1));
+  }
+  auto *store = singleEffect(*block);
+  if (!named(store, "kir.view_store") || store->getAttrOfType<StringAttr>("layout") != "iiiaa")
+    return false;
+  auto dst = dyn_cast<BlockArgument>(store->getOperand(0));
+  if (!dst || dst.getOwner() != &fn.front() || !getElementTypeOrSelf(dst).isF32())
+    return false;
+  for (unsigned i = 0; i < 3; ++i)
+    if (nonnegativeIndex(store->getOperand(2 + i)) != iv[i] || !matchesExtent(upper[i], dst, i, facts))
+      return false;
+  auto *dot = store->getOperand(1).getDefiningOp();
+  if (!named(dot, "kir.tensor_contract") || dot->getNumOperands() != 2 ||
+      dot->getAttrOfType<DenseI64ArrayAttr>("axes_lhs").asArrayRef() != ArrayRef<int64_t>{1} ||
+      dot->getAttrOfType<DenseI64ArrayAttr>("axes_rhs").asArrayRef() != ArrayRef<int64_t>{0} ||
+      !dot->getAttrOfType<DenseI64ArrayAttr>("batch_lhs").empty() ||
+      !dot->getAttrOfType<DenseI64ArrayAttr>("batch_rhs").empty() ||
+      dot->hasAttr("denormal-fp-math") || dot->hasAttr("fastmath") ||
+      requiresSourceDot(dot, getElementTypeOrSelf(dot->getOperand(0))))
+    return false;
+  auto *transpose = dot->getOperand(0).getDefiningOp();
+  if (!named(transpose, "kir.transpose") ||
+      transpose->getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef() != ArrayRef<int64_t>{1, 0})
+    return false;
+  auto *left = transpose->getOperand(0).getDefiningOp();
+  if (!named(left, "kir.view_load") || left->getAttrOfType<StringAttr>("layout") != "idia" ||
+      nonnegativeIndex(left->getOperand(1)) != iv[0] || nonnegativeIndex(left->getOperand(3)) != iv[2])
+    return false;
+  Value lhs = left->getOperand(0);
+  auto argument = [&](Value v) {
+    auto arg = dyn_cast<BlockArgument>(v);
+    return arg && arg.getOwner() == &fn.front();
+  };
+  if (!argument(lhs) || !getElementTypeOrSelf(lhs).isBF16())
+    return false;
+  auto *slice = left->getOperand(2).getDefiningOp();
+  auto window = [&](Operation *s, Value base) {
+    return named(s, "kir.slice_domain") && s->getAttrOfType<StringAttr>("bounds") == "lu" &&
+           matchesExtent(s->getOperand(0), base, 1, facts);
+  };
+  if (!window(slice, lhs))
+    return false;
+  Value lo = slice->getOperand(1);
+  auto *end = slice->getOperand(2).getDefiningOp();
+  if (!mapOp(end, "add") || end->getOperand(0) != lo)
+    return false;
+  auto *widthOp = end->getOperand(1).getDefiningOp();
+  if (!named(widthOp, "kir.constant"))
+    return false;
+  int64_t width = cast<IntegerAttr>(widthOp->getAttr("value")).getInt();
+  auto *start = lo.getDefiningOp();
+  if (width <= 0 || !(width == 1 && lo == iv[1]) &&
+      !(mapOp(start, "mul") && start->getOperand(0) == iv[1] && constant(start->getOperand(1), width)))
+    return false;
+
+  Value basis, step, prefix, lastView;
+  int64_t group = 0;
+  DenseMap<Value, unsigned> leaves;
+  SmallVector<Operation *> expressions;
+  DenseSet<Value> visited;
+  std::function<bool(Value)> project = [&](Value v) {
+    if (!visited.insert(v).second) return true;
+    auto *op = v.getDefiningOp();
+    if (!op) return false;
+    if (named(op, "kir.view_load")) {
+      Value view = op->getOperand(0);
+      if (!argument(view)) return false;
+      auto layout = op->getAttrOfType<StringAttr>("layout");
+      if (layout == "idia") {
+        auto *s = op->getOperand(2).getDefiningOp();
+        if ((basis && basis != view) || !getElementTypeOrSelf(view).isBF16() ||
+            nonnegativeIndex(op->getOperand(1)) != iv[0] || !window(s, view) ||
+            s->getOperand(1) != lo)
+          return false;
+        auto *hi = s->getOperand(2).getDefiningOp();
+        if (!mapOp(hi, "add") || hi->getOperand(0) != lo || !constant(hi->getOperand(1), width))
+          return false;
+        Value h = nonnegativeIndex(op->getOperand(3));
+        int64_t stride = 1;
+        if (h != iv[2]) {
+          auto *div = h.getDefiningOp();
+          if (!mapOp(div, "floordiv") || div->getOperand(0) != iv[2]) return false;
+          auto *c = div->getOperand(1).getDefiningOp();
+          if (!named(c, "kir.constant")) return false;
+          stride = cast<IntegerAttr>(c->getAttr("value")).getInt();
+        }
+        if (stride <= 0 || (group && group != stride)) return false;
+        group = stride;
+        basis = view;
+        leaves[v] = 0;
+        return true;
+      }
+      if ((layout != "iiia" && layout != "iiii") || !getElementTypeOrSelf(view).isF32() ||
+          nonnegativeIndex(op->getOperand(1)) != iv[0] ||
+          nonnegativeIndex(op->getOperand(2)) != iv[2] ||
+          nonnegativeIndex(op->getOperand(3)) != iv[1] || boundExtent(view, 3, facts) != width)
+        return false;
+      if (layout == "iiii") {
+        if ((lastView && lastView != view) || !constant(op->getOperand(4), width - 1))
+          return false;
+        lastView = view;
+        leaves[v] = 3;
+      } else
+        leaves[v] = 1;
+      return true;
+    }
+    if (!getElementTypeOrSelf(v).isF32() && !getElementTypeOrSelf(v).isBF16()) return false;
+    if (named(op, "kir.constant")) {
+      if (!isa<FloatAttr>(op->getAttr("value")) || !v.getType().isF32()) return false;
+    } else if (named(op, "kir.slice")) {
+      if (op->getAttrOfType<StringAttr>("layout") != "an" || op->getNumOperands() != 1)
+        return false;
+    } else if (named(op, "kir.map")) {
+      auto code = op->getAttrOfType<StringAttr>("opcode").getValue();
+      if ((code != "cast" && code != "add" && code != "sub" && code != "mul" &&
+           code != "exp" && code != "minimum") || op->hasAttr("saturate") ||
+          op->hasAttr("fastmath") || op->hasAttr("denormal-fp-math"))
+        return false;
+      if (code != "cast" && !getElementTypeOrSelf(v).isF32()) return false;
+      for (auto operand : op->getOperands()) {
+        auto t = dyn_cast<RankedTensorType>(operand.getType());
+        auto out = dyn_cast<RankedTensorType>(v.getType());
+        if (t && (!out || t.getRank() != out.getRank())) return false;
+      }
+    } else return false;
+    if (!llvm::all_of(op->getOperands(), project)) return false;
+    expressions.push_back(op);
+    return true;
+  };
+  Value rhs = dot->getOperand(1);
+  if (!getElementTypeOrSelf(rhs).isBF16() || !project(rhs) || !basis || !lastView)
+    return false;
+  for (auto &entry : leaves) {
+    if (entry.second != 1) continue;
+    Value view = entry.first.getDefiningOp()->getOperand(0);
+    if (view == lastView) {
+      prefix = view;
+      entry.second = 2;
+    } else if (!step || step == view) step = view;
+    else return false;
+  }
+  if (!prefix || !step) return false;
+  auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
+  if (!abi) { llvm::consumeError(abi.takeError()); return false; }
+  auto dims = [&](Value v) -> const llvm::json::Array & {
+    return *(*abi->getAsArray())[cast<BlockArgument>(v).getArgNumber()].getAsObject()->getArray("dims");
+  };
+  for (auto arg : fn.getArguments()) {
+    if ((arg != dst && arg != lhs && arg != basis && arg != prefix && arg != step) ||
+        (*abi->getAsArray())[arg.getArgNumber()].getAsObject()->getString("direction") !=
+        (arg == dst ? "Out" : "In")) return false;
+  }
+  if (lhs == dst || basis == dst || step == dst || prefix == dst) return false;
+  const auto &a = dims(lhs), &w = dims(basis), &p = dims(step), &o = dims(dst);
+  if (p != dims(prefix) || a[0] != w[0] || a[1] != w[1] || a[0] != p[0] ||
+      a[2] != p[1] || o[0] != p[0] || o[1] != p[2] || o[2] != p[1] ||
+      o[3] != a[3] || o[4] != w[3]) return false;
+  auto chunks = boundExtent(step, 2, facts), groups = boundExtent(basis, 2, facts);
+  int64_t length, heads;
+  if (!chunks || !groups || __builtin_mul_overflow(*chunks, width, &length) ||
+      __builtin_mul_overflow(*groups, group, &heads) ||
+      boundExtent(lhs, 1, facts) != length || boundExtent(lhs, 2, facts) != heads)
+    return false;
+
+  fn.getContext()->loadDialect<math::MathDialect, arith::ArithDialect>();
+  Operation *old = &fn.front().front();
+  OpBuilder b(old);
+  OperationState root(store->getLoc(), (dialect + ".matrix_domain").str());
+  root.addOperands(dst);
+  root.addRegion();
+  b.setInsertionPointToStart(&b.create(root)->getRegion(0).emplaceBlock());
+  OperationState plan(dot->getLoc(), (dialect + ".window_contract").str());
+  plan.addOperands({lhs, basis, step, prefix});
+  plan.addTypes(RankedTensorType::get(cast<MemRefType>(dst.getType()).getShape(), b.getF32Type()));
+  plan.addAttribute("head_group", b.getI64IntegerAttr(group));
+  plan.addRegion();
+  Operation *contract = b.create(plan);
+  Block &region = contract->getRegion(0).emplaceBlock();
+  for (auto type : {b.getBF16Type(), b.getF32Type(), b.getF32Type(), b.getF32Type()})
+    region.addArgument(type, dot->getLoc());
+  b.setInsertionPointToStart(&region);
+  DenseMap<Value, Value> values;
+  for (auto [v, slot] : leaves) values[v] = region.getArgument(slot);
+  for (auto *op : expressions) {
+    auto v = op->getResult(0);
+    if (named(op, "kir.constant")) {
+      values[v] = b.create<arith::ConstantOp>(op->getLoc(), cast<FloatAttr>(op->getAttr("value")));
+      continue;
+    }
+    Value first = values.at(op->getOperand(0));
+    Type type = getElementTypeOrSelf(v);
+    if (named(op, "kir.slice") || (mapOp(op, "cast") && first.getType() == type)) {
+      values[v] = first;
+      continue;
+    }
+    auto code = op->getAttrOfType<StringAttr>("opcode").getValue();
+    StringRef name = llvm::StringSwitch<StringRef>(code)
+        .Case("exp", "math.exp").Case("add", "arith.addf").Case("sub", "arith.subf")
+        .Case("mul", "arith.mulf").Case("minimum", "arith.minimumf")
+        .Default(type.isF32() ? "arith.extf" : "arith.truncf");
+    OperationState inst(op->getLoc(), name);
+    for (Value x : op->getOperands()) inst.addOperands(values.at(x));
+    inst.addTypes(type);
+    values[v] = b.create(inst)->getResult(0);
+  }
+  OperationState yield(dot->getLoc(), (dialect + ".panel_value").str());
+  yield.addOperands(values.at(rhs));
+  b.create(yield);
+  b.setInsertionPointAfter(contract);
+  OperationState write(store->getLoc(), (dialect + ".publish_matrix").str());
+  write.addOperands({dst, contract->getResult(0)});
+  b.create(write);
+  b.create(OperationState(fn.getLoc(), (dialect + ".end").str()));
+  while (&*std::prev(fn.front().getTerminator()->getIterator()) != old)
+    std::prev(fn.front().getTerminator()->getIterator())->erase();
+  old->erase();
+  fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(dst.getArgNumber()));
+  fn->removeAttr("kir.structured");
+  return true;
 }
 
 // A bounded route selects both a token and its slot by Euclidean division.
@@ -306,6 +544,8 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
 bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, const CallFacts *facts) {
   if (fn->hasAttr("kir.strict_numerics"))
     return false;
+  if (selectWindow(fn, dialect, facts))
+    return true;
   if (selectBatchedLoop(fn, dialect, facts, features.segmentedSlices))
     return true;
   static constexpr StringLiteral sides[] = {"lhs", "rhs"};
