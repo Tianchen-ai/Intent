@@ -1610,7 +1610,7 @@ void OwnerTiles::associativeScatterLoop(
     if (isa<RankedTensorType>(v.getType()))
       ownerDep.insert(k);
   bool separable2D = (rows >= 16 && info.extent >= 32);
-  for (Operation &inst : loop.getBody()->without_terminator()) {
+  for (Operation &inst : llvm::make_pointee_range(info.operations)) {
     if (skipOps.contains(&inst))
       continue;
     if (auto st = dyn_cast<memref::StoreOp>(inst)) {
@@ -1718,7 +1718,7 @@ void OwnerTiles::associativeScatterLoop(
       return like(v, dst, ax);
     };
 
-    for (Operation &inst : loop.getBody()->without_terminator()) {
+    for (Operation &inst : llvm::make_pointee_range(info.operations)) {
       if (skipOps.contains(&inst))
         continue;
       if (auto itUpd = storeUpdates.find(&inst); itUpd != storeUpdates.end()) {
@@ -1753,7 +1753,12 @@ void OwnerTiles::associativeScatterLoop(
         (void)saw1;
         Value ptr = address(base, coords, axes);
         Value contrib2D = projectTo2D(at(u->contribution, env));
-        atomicAdd(base, ptr, contrib2D, valid2D);
+        Value active = valid2D;
+        if (u->guard) {
+          Value pred = projectTo2D(at(u->guard, env));
+          active = active ? Value(b.create<arith::AndIOp>(loc, active, pred)) : pred;
+        }
+        atomicAdd(base, ptr, contrib2D, active);
         continue;
       }
       if (auto c = dyn_cast<arith::ConstantOp>(inst)) {
@@ -1856,7 +1861,7 @@ void OwnerTiles::associativeScatterLoop(
 
   Values env = parent;
   env[loop.getInductionVar()] = l.getInductionVar();
-  for (Operation &inst : loop.getBody()->without_terminator()) {
+  for (Operation &inst : llvm::make_pointee_range(info.operations)) {
     if (skipOps.contains(&inst))
       continue;
     if (auto itUpd = storeUpdates.find(&inst); itUpd != storeUpdates.end()) {
@@ -1873,7 +1878,12 @@ void OwnerTiles::associativeScatterLoop(
       Type valTy =
           shaped({rows}, cast<MemRefType>(base.getType()).getElementType());
       Value contribVal = broadcast(at(u->contribution, env), valTy);
-      atomicAdd(base, ptr, contribVal, exactOwners ? Value{} : mask);
+      Value active = exactOwners ? Value{} : mask;
+      if (u->guard) {
+        Value pred = broadcast(at(u->guard, env), shaped({rows}, b.getI1Type()));
+        active = active ? Value(b.create<arith::AndIOp>(loc, active, pred)) : pred;
+      }
+      atomicAdd(base, ptr, contribVal, active);
       continue;
     }
     if (auto c = dyn_cast<arith::ConstantOp>(inst)) {

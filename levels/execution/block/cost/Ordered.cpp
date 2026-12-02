@@ -578,11 +578,12 @@ void orderedCost(Unit &u) {
               if (lanes == 1 && triLanes == 1 &&
                   loop.getNumRegionIterArgs() == 0) {
                 bool hasIndirectStore = false;
-                for (auto &inst : loop.getBody()->without_terminator())
-                  if (auto st = mlir::dyn_cast<mlir::memref::StoreOp>(inst))
-                    if (st.getIndices().empty() ||
-                        st.getIndices().back() != loop.getInductionVar())
-                      hasIndirectStore = true;
+                loop.walk([&](mlir::memref::StoreOp st) {
+                  if (st->getParentOfType<mlir::scf::ForOp>() == loop &&
+                      (st.getIndices().empty() ||
+                       st.getIndices().back() != loop.getInductionVar()))
+                    hasIndirectStore = true;
+                });
                 if (hasIndirectStore) {
                   if (auto ext = intentdsl::block::orderedStaticLoopExtent(
                           loop, fnOp, f);
@@ -595,7 +596,7 @@ void orderedCost(Unit &u) {
                     double sectorPenalty =
                         16.0 / std::min<double>(16.0, double(w) * 4.0);
                     dependency *= warpsInCta * smUnderutil * sectorPenalty *
-                                  (loop->hasAttr("kir.reassociate")
+                                  (loop->hasAttr("kir.reassociate") || loop->hasAttr("block.scatter_fold")
                                        ? double(*ext)
                                        : double(*ext) / 64.0);
                   }

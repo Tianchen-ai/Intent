@@ -1050,18 +1050,20 @@ struct AssociativeScatterUpdate {
   mlir::Operation *combiner = nullptr;
   mlir::memref::StoreOp store;
   mlir::Value contribution;
+  mlir::Value guard;
 };
 
 struct AssociativeScatterLoopInfo {
   int64_t extent = 0;
   llvm::SmallVector<AssociativeScatterUpdate, 2> updates;
+  llvm::SmallVector<mlir::Operation *> operations;
 };
 
 inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
                                         mlir::func::FuncOp fn,
                                         const CallFacts *facts,
                                         AssociativeScatterLoopInfo *out = nullptr) {
-  if (!loop || !fn || !loop->hasAttr("kir.reassociate") ||
+  if (!loop || !fn || !(loop->hasAttr("kir.reassociate") || loop->hasAttr("block.scatter_fold")) ||
       loop.getNumRegionIterArgs() != 0 ||
       !mlir::matchPattern(loop.getLowerBound(), mlir::m_Zero()) ||
       !mlir::matchPattern(loop.getStep(), mlir::m_One()) ||
@@ -1078,7 +1080,25 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
 
   llvm::SmallVector<mlir::memref::StoreOp, 2> stores;
   llvm::SmallVector<mlir::memref::LoadOp, 4> loads;
+  llvm::SmallVector<mlir::Operation *> operations;
   for (mlir::Operation &inst : loop.getBody()->without_terminator()) {
+    auto guard = mlir::dyn_cast<mlir::scf::IfOp>(inst);
+    if (!guard) {
+      operations.push_back(&inst);
+      continue;
+    }
+    // Only the target read-modify-write may be guarded. Other reads must
+    // remain on their original active domain when columns are coalesced.
+    if (guard.getNumResults() || !guard.getElseRegion().empty() ||
+        guard.thenBlock()->getOperations().size() != 4 ||
+        !mlir::isa<mlir::memref::LoadOp>(guard.thenBlock()->front()) ||
+        !mlir::isa<mlir::memref::StoreOp>(guard.thenYield()->getPrevNode()))
+      return false;
+    for (auto &inner : guard.thenBlock()->without_terminator())
+      operations.push_back(&inner);
+  }
+  for (auto *instPtr : operations) {
+    auto &inst = *instPtr;
     if (inst.getNumRegions() != 0)
       return false;
     if (auto st = mlir::dyn_cast<mlir::memref::StoreOp>(inst)) {
@@ -1106,7 +1126,7 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
     if (!elemTy.isF32() && !elemTy.isInteger(32))
       return false;
     mlir::Operation *comb = st.getValue().getDefiningOp();
-    if (!comb || comb->getBlock() != loop.getBody())
+    if (!comb || comb->getBlock() != st->getBlock())
       return false;
     if (elemTy.isInteger(32)) {
       if (!mlir::isa<mlir::arith::AddIOp>(comb))
@@ -1118,14 +1138,15 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
         return false;
     }
     auto ld = comb->getOperand(0).getDefiningOp<mlir::memref::LoadOp>();
-    if (!ld || ld->getBlock() != loop.getBody() || !ld.getResult().hasOneUse() ||
+    if (!ld || ld->getBlock() != st->getBlock() || !ld.getResult().hasOneUse() ||
         ld.getMemRef() != target || ld.getIndices() != st.getIndices())
       return false;
     mlir::Value contrib = comb->getOperand(1);
     if (orderedValueDependsOn(contrib, ld, loop.getBody()))
       return false;
     pairedLoads.insert(ld.getOperation());
-    updates.push_back({target, ld, comb, st, contrib});
+    auto branch = mlir::dyn_cast<mlir::scf::IfOp>(st->getParentOp());
+    updates.push_back({target, ld, comb, st, contrib, branch ? branch.getCondition() : mlir::Value{}});
   }
 
   for (auto ld : loads) {
@@ -1139,6 +1160,7 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
   if (out) {
     out->extent = *extOpt;
     out->updates = std::move(updates);
+    out->operations = std::move(operations);
   }
   return true;
 }

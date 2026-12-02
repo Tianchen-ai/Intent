@@ -3473,6 +3473,97 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       at.create<scf::YieldOp>(loc);
     });
   }
+  // In a Cartesian scatter, an identity key is an independent output
+  // partition. Traverse the indirect key once per feature, rather than
+  // searching every key separately for each destination cell.
+  bool featureScatter(func::FuncOp fn, Operation *op, ArrayRef<Operation *> old) {
+    if (dialect != "block" || !facts || fn->hasAttr("kir.strict_numerics"))
+      return false;
+    Value dst = op->getOperand(0);
+    auto *pair = op->getOperand(1).getDefiningOp();
+    auto *valid = op->getOperand(2).getDefiningOp();
+    auto *src = op->getOperand(3).getDefiningOp();
+    auto is = [](Operation *v, StringRef n) { return v && v->getName().getStringRef() == n; };
+    if (!is(pair, "kir.pack") || pair->getNumOperands() != 2 ||
+        !is(valid, "kir.constant") || valid->getAttrOfType<IntegerAttr>("value") != BoolAttr::get(fn.getContext(), true) ||
+        !is(src, "kir.view_load") || src->getAttrOfType<StringAttr>("layout") != "aa" ||
+        !cast<MemRefType>(dst.getType()).getElementType().isF32())
+      return false;
+    auto &merge = op->getRegion(0).front();
+    auto *add = merge.back().getOperand(0).getDefiningOp();
+    if (merge.getOperations().size() != 2 || !is(add, "kir.map") ||
+        add->getAttrOfType<StringAttr>("opcode") != "add" ||
+        !llvm::equal(add->getOperands(), merge.getArguments()) ||
+        add->hasAttr("denormal-fp-math") ||
+        (add->hasAttr("fastmath") && !hasFastMath(add, arith::FastMathFlags::reassoc)))
+      return false;
+    auto plane = [&](unsigned i, StringRef layout) -> Operation * {
+      auto *s = pair->getOperand(i).getDefiningOp();
+      return is(s, "kir.slice") && s->getAttrOfType<StringAttr>("layout") == layout
+                 ? s->getOperand(0).getDefiningOp() : nullptr;
+    };
+    auto *keys = plane(0, "an"), *cols = plane(1, "na");
+    if (!is(keys, "kir.view_load") || keys->getAttrOfType<StringAttr>("layout") != "a" ||
+        !is(cols, "kir.indices"))
+      return false;
+    auto *range = cols->getOperand(0).getDefiningOp();
+    auto lit = [&](Value v, int64_t i) {
+      auto *def = v.getDefiningOp();
+      return is(def, "kir.constant") && def->getAttrOfType<IntegerAttr>("value").getInt() == i;
+    };
+    Value values = src->getOperand(0), key = keys->getOperand(0);
+    auto elem = cast<MemRefType>(key.getType()).getElementType();
+    if (!is(range, "kir.domain") || !lit(range->getOperand(0), 0) ||
+        !lit(range->getOperand(2), 1) ||
+        !matchesExtent(range->getOperand(1), dst, 1, &*facts) ||
+        !matchesExtent(range->getOperand(1), values, 1, &*facts) ||
+        !cast<MemRefType>(values.getType()).getElementType().isF32() ||
+        (!elem.isSignlessInteger(32) && !elem.isSignlessInteger(64)))
+      return false;
+    auto n = boundExtent(key, 0, &*facts);
+    auto group = [&](Value v) -> std::optional<int64_t> {
+      auto arg = dyn_cast<BlockArgument>(v);
+      if (!arg || arg.getOwner() != &fn.front() || arg.getArgNumber() >= facts->arguments.size())
+        return {};
+      auto *desc = facts->arguments[arg.getArgNumber()].getAsObject();
+      return desc ? desc->getInteger("alias_group") : std::nullopt;
+    };
+    if (!n || n != boundExtent(values, 0, &*facts) || !group(dst) || !group(key) ||
+        !group(values) || group(key) == group(dst) || group(values) == group(dst))
+      return false;
+    OpBuilder b(old.front());
+    Location loc = op->getLoc();
+    OperationState owner(loc, "block.owner_space");
+    owner.addOperands(dst);
+    owner.addAttribute("axes", b.getDenseI64ArrayAttr({1}));
+    owner.addRegion();
+    auto &body = b.create(owner)->getRegion(0).emplaceBlock();
+    Value feature = body.addArgument(b.getIndexType(), loc);
+    b.setInsertionPointToStart(&body);
+    Value rows = b.createOrFold<memref::DimOp>(loc, dst, 0);
+    auto loop = b.create<scf::ForOp>(loc, b.create<arith::ConstantIndexOp>(loc, 0),
+        b.create<arith::ConstantIndexOp>(loc, *n), b.create<arith::ConstantIndexOp>(loc, 1),
+        ValueRange{}, [&](OpBuilder &at, Location l, Value i, ValueRange) {
+          Value k = at.create<arith::IndexCastOp>(l, at.getIndexType(), at.create<memref::LoadOp>(l, key, i));
+          Value x = at.create<memref::LoadOp>(l, values, ValueRange{i,feature});
+          Value live = at.create<arith::CmpIOp>(l, arith::CmpIPredicate::ult,k,rows);
+          at.create<scf::IfOp>(l,live,[&](OpBuilder &nested, Location pos) {
+            SmallVector<Value> address{k,feature};
+            Value previous = nested.create<memref::LoadOp>(pos,dst,address);
+            auto sum = nested.create<arith::AddFOp>(pos,previous,x,arith::FastMathFlags::reassoc);
+            nested.create<memref::StoreOp>(pos,sum,dst,address);
+            nested.create<scf::YieldOp>(pos);
+          });
+          at.create<scf::YieldOp>(l);
+        });
+    loop->setAttr("block.scatter_fold", b.getUnitAttr());
+    b.create(OperationState(loc,"block.end"));
+    fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(cast<BlockArgument>(dst).getArgNumber()));
+    fn->removeAttr("kir.structured");
+    for (auto *v : llvm::reverse(old)) v->erase();
+    return true;
+  }
+
   LogicalResult scatter(func::FuncOp fn, Operation *op) {
     auto dest = cast<BlockArgument>(op->getOperand(0));
     auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
@@ -3494,6 +3585,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       old.push_back(&i);
     }
     if (accumulate && inout) {
+      if (featureScatter(fn, op, old))
+        return success();
       auto selected = scatterAtomics(fn, *op, old);
       if (failed(selected))
         return failure();
