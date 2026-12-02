@@ -38,7 +38,16 @@ void matrixTiles(Tiles &t, intentdsl::block::MatrixAccess &p,
     auto next = b.create<arith::AddIOp>(loc, gp, t.integer(1));
     auto at = [&](Value i) -> Value {
       auto raw = t.read(bounds, t.address(bounds, i, {-1}));
-      return b.create<arith::ExtSIOp>(loc, b.getI64Type(), raw);
+      Value bound = b.create<arith::ExtSIOp>(loc, b.getI64Type(), raw);
+      if (p.routed())
+        return bound;
+      // A Python slice counts negative endpoints from the end, then clamps
+      // both endpoints independently. Reversed and empty intervals do no work.
+      Value extent = t.integer(m), zero = t.integer(0);
+      Value wrapped = b.create<arith::SelectOp>(
+          loc, less(bound, zero), b.create<arith::AddIOp>(loc, extent, bound), bound);
+      return b.create<arith::MinSIOp>(loc, extent,
+                                     b.create<arith::MaxSIOp>(loc, zero, wrapped));
     };
     groupStart = at(gp);
     end = at(next);

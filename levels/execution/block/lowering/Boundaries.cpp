@@ -226,7 +226,9 @@ void bind(Unit &unit) {
               else if (caps && !caps->streamingWidths.empty()) width=caps->streamingWidths.front();
               else if(caps && !caps->rows.empty()) width=caps->rows.front().width;
               auto matrix=profile.services.get<intentdsl::block::MatrixTarget>();
-              intentdsl::kir::buildPanels(pm,"block",width,matrix?matrix->structured:intentdsl::kir::MatrixFeatures{},profile.services.get<intentdsl::CallFacts>());
+              auto features = matrix ? matrix->structured : intentdsl::kir::MatrixFeatures{};
+              features.segmentedSlices = matrix && (profile.name == "triton" || profile.name == "cutile");
+              intentdsl::kir::buildPanels(pm,"block",width,features,profile.services.get<intentdsl::CallFacts>());
             }
             if (phase=="formed") {
               auto *machine =

@@ -36,10 +36,46 @@ Value nonnegativeIndex(Value v) {
   return v;
 }
 
+// Recover a shared row interval [offsets[i], offsets[i+1]) from two
+// independent slices. Each slice must be normalized against its own view.
+Value segmentBounds(Value in, Value input, Value out, Value output, Value iv,
+                    Value banks, const CallFacts *facts) {
+  auto *a = in.getDefiningOp(), *b = out.getDefiningOp();
+  auto slice = [&](Operation *op, Value view) {
+    return named(op, "kir.slice_domain") && op->getNumOperands() == 3 &&
+           op->getAttrOfType<StringAttr>("bounds") == "lu" &&
+           matchesExtent(op->getOperand(0), view, 0, facts);
+  };
+  if (!slice(a, input) || !slice(b, output) ||
+      a->getOperands().drop_front() != b->getOperands().drop_front())
+    return {};
+  auto at = [](Value bound) -> Operation * {
+    auto *cv = bound.getDefiningOp();
+    if (!mapOp(cv, "cast") || cv->hasAttr("saturate") || !bound.getType().isIndex())
+      return nullptr;
+    auto *ld = cv->getOperand(0).getDefiningOp();
+    return named(ld, "kir.view_load") && ld->getAttrOfType<StringAttr>("layout") == "i" &&
+                   ld->getResult(0).getType().isSignlessInteger(32) ? ld : nullptr;
+  };
+  auto *lo = at(a->getOperand(1)), *hi = at(a->getOperand(2));
+  if (!lo || !hi || lo->getOperand(0) != hi->getOperand(0) ||
+      nonnegativeIndex(lo->getOperand(1)) != iv)
+    return {};
+  auto *next = nonnegativeIndex(hi->getOperand(1)).getDefiningOp();
+  if (!mapOp(next, "add") || next->getOperand(0) != iv || !constant(next->getOperand(1), 1))
+    return {};
+  Value bounds = lo->getOperand(0);
+  auto groups = boundExtent(banks, 0, facts), length = boundExtent(bounds, 0, facts);
+  if (!groups || !length || *length < 1 || *length - 1 != *groups)
+    return {};
+  return bounds;
+}
+
 // Lift a pointwise batch iteration into the contraction's batch axis. Either
 // operand may be invariant across the batch; both free axes remain matrix
 // axes. Only complete, equally sized batches have this representation.
-bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
+bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *facts,
+                       bool segmentedSlices) {
   Operation *loop = nullptr;
   for (auto &op : fn.front().without_terminator()) {
     if (!loop && named(&op, "kir.forall"))
@@ -62,12 +98,15 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
     else if (!isMemoryEffectFree(&op) && !named(&op, "kir.view_load"))
       return false;
   }
-  if (!store || store->getAttrOfType<StringAttr>("layout") != "iaa" ||
-      nonnegativeIndex(store->getOperand(2)) != iv)
+  if (!store)
+    return false;
+  bool segmented = segmentedSlices && store->getAttrOfType<StringAttr>("layout") == "da";
+  if (!segmented && (store->getAttrOfType<StringAttr>("layout") != "iaa" ||
+                     nonnegativeIndex(store->getOperand(2)) != iv))
     return false;
   auto dst = dyn_cast<BlockArgument>(store->getOperand(0));
   if (!dst || dst.getOwner() != &fn.front() ||
-      !matchesExtent(range->getOperand(1), dst, 0, facts))
+      (!segmented && !matchesExtent(range->getOperand(1), dst, 0, facts)))
     return false;
   auto *dot = store->getOperand(1).getDefiningOp();
   auto *convert = mapOp(dot, "cast") ? dot : nullptr;
@@ -91,14 +130,16 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
       return false;
     auto base = dyn_cast<BlockArgument>(load->getOperand(0));
     auto layout = load->getAttrOfType<StringAttr>("layout").getValue();
-    if (!base || base.getOwner() != &fn.front() || (layout != "aa" && layout != "iaa"))
+    if (!base || base.getOwner() != &fn.front() ||
+        (segmented ? layout != (i == 0 ? "da" : "iaa") : layout != "aa" && layout != "iaa"))
       return false;
     bool batched = layout == "iaa";
     if (batched && (nonnegativeIndex(load->getOperand(1)) != iv ||
                     !matchesExtent(range->getOperand(1), base, 0, facts)))
       return false;
     auto k = dot->getAttrOfType<DenseI64ArrayAttr>(("axes_" + side).str());
-    if (k.size() != 1 || !dot->getAttrOfType<DenseI64ArrayAttr>(("batch_" + side).str()).empty())
+    if (k.size() != 1 || (segmented && i == 0 && k[0] != 1) ||
+        !dot->getAttrOfType<DenseI64ArrayAttr>(("batch_" + side).str()).empty())
       return false;
     operands.push_back(base);
     depthAxes.push_back(k[0] + batched);
@@ -108,6 +149,13 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
   }
   if (llvm::none_of(operands, [](Value v) { return cast<MemRefType>(v.getType()).getRank() == 3; }))
     return false;
+  if (segmented) {
+    Value bounds = segmentBounds(dot->getOperand(0).getDefiningOp()->getOperand(1),
+                                 operands[0], store->getOperand(2), dst, iv, operands[1], facts);
+    if (!bounds || !isa<BlockArgument>(bounds))
+      return false;
+    operands.push_back(bounds);
+  }
   auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
   if (!abi) { llvm::consumeError(abi.takeError()); return false; }
   for (auto arg : fn.getArguments()) {
@@ -117,7 +165,7 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
       return false;
   }
   auto elem = cast<MemRefType>(operands[0].getType()).getElementType();
-  if (!(elem.isF16() || elem.isBF16() || elem.isF32()) ||
+  if (requiresSourceDot(dot, elem) || !(elem.isF16() || elem.isBF16() || elem.isF32()) ||
       cast<MemRefType>(operands[1].getType()).getElementType() != elem)
     return false;
   auto mem = cast<MemRefType>(dst.getType());
@@ -128,17 +176,20 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
     auto i = cast<BlockArgument>(v).getArgNumber();
     return *(*abi->getAsArray())[i].getAsObject()->getArray("dims");
   };
-  if (dims(operands[0])[depthAxes[0]] != dims(operands[1])[depthAxes[1]])
+  if (llvm::is_contained(operands, Value(dst)) ||
+      dims(operands[0])[depthAxes[0]] != dims(operands[1])[depthAxes[1]])
     return false;
   for (unsigned i : {0u, 1u}) {
     const auto &ds = dims(operands[i]);
     for (unsigned d = 0; d < ds.size(); ++d)
-      if (d != depthAxes[i] && ds[d] != dims(dst)[int(d) == batchAxes[i] ? 0 : i + 1])
+      if (d != depthAxes[i] && !(segmented && int(d) == batchAxes[i]) &&
+          ds[d] != dims(dst)[segmented ? i : int(d) == batchAxes[i] ? 0 : i + 1])
         return false;
   }
   SmallVector<Operation *> old;
   for (auto &op : fn.front().without_terminator())
     old.push_back(&op);
+  fn.getContext()->loadDialect<arith::ArithDialect>();
   OpBuilder at(old.front());
   OperationState root(loop->getLoc(), (dialect + ".matrix_domain").str());
   root.addOperands(dst);
@@ -181,7 +232,7 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
 bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, const CallFacts *facts) {
   if (fn->hasAttr("kir.strict_numerics"))
     return false;
-  if (selectBatchedLoop(fn, dialect, facts))
+  if (selectBatchedLoop(fn, dialect, facts, features.segmentedSlices))
     return true;
   static constexpr StringLiteral sides[] = {"lhs", "rhs"};
   Operation *dot = nullptr, *store = nullptr;
