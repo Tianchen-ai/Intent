@@ -1,4 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
@@ -8,6 +9,7 @@
 #include "intentdsl/levels/execution/block/ir/PanelBounds.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Pass/Pass.h"
 using namespace mlir;
 using namespace compilerinfra;
 namespace intentdsl::block {
@@ -343,8 +345,31 @@ llvm::Error emitOwnerArtifact(func::FuncOp fn, StringRef src,
 }
 } // namespace intentdsl::block
 namespace CI_UNIT_NAMESPACE {
+namespace {
+struct ExposeFoldArithmetic
+    : PassWrapper<ExposeFoldArithmetic, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExposeFoldArithmetic)
+  void runOnOperation() final {
+    auto fn = getOperation();
+    if (fn.empty() || fn.front().empty())
+      return;
+    auto &space = fn.front().front();
+    if (space.getName().getStringRef() != "block.owner_space")
+      return;
+    if (llvm::any_of(space.getRegion(0).front().getOps<scf::ForOp>(),
+                     [](scf::ForOp loop) { return loop->hasAttr("kir.reassociate"); }))
+      intentdsl::kir::exposePanelArithmetic(fn);
+  }
+};
+} // namespace
 void registerOrdered(Unit &u) {
   using namespace intentdsl;
+  u.contributions.push_back(
+      {{"expose-fold-arithmetic", "block@formed",
+        [](OpPassManager &pm, const TargetProfile &) {
+          pm.addNestedPass<func::FuncOp>(std::make_unique<ExposeFoldArithmetic>());
+          return llvm::Error::success();
+        }, {}, {}, true}, COMPILERINFRA_SOURCE});
   DecisionFamily f;
   f.name = "ordered-owners";
   f.applies = [](Operation *o) {

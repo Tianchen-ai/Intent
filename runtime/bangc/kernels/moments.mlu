@@ -11,7 +11,8 @@ __mlu_func__ Moment merge_moments(Moment a, Moment b) {
     return a;
   int n = a.n + b.n;
   float delta = b.mean - a.mean;
-  float change = __cn_scalar_div_f32_rn(delta * (float)b.n, (float)n);
+  float fraction = __cn_scalar_div_f32_rn((float)b.n, (float)n);
+  float change = delta * fraction;
   return Moment{n, a.mean + change, a.m2 + b.m2 + delta * (float)a.n * change};
 }
 
@@ -19,8 +20,8 @@ __mlu_func__ Moment merge_moments(Moment a, Moment b) {
 // formula (doc/design/kir.md:235-240):
 // Each contiguous 32-element block [32*b .. 32*b + 31] is reduced by a 5-level
 // binary tree of adjacent equal-count merge_moments calls (m = 1, 2, 4, 8, 16;
-// n = 2*m, where (delta * m) / (2*m) == delta * 0.5f bit-for-bit in IEEE-754
-// binary32). When all inputs are 0.0f or have |x| in [2^-35, 2^55], every
+// n = 2*m, so the right count fraction is exactly 0.5f in binary32).
+// When all inputs are 0.0f or have |x| in [2^-35, 2^55], every
 // nonzero intermediate has magnitude >= 2^-125 (above subnormal FTZ and below
 // overflow). Block summaries and any tail [full .. live) are then merged in
 // adjacent source order via merge_moments.

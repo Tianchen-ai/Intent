@@ -16,6 +16,7 @@
 using namespace compilerinfra;
 using namespace mlir;
 namespace intentdsl::cpu {
+void useCarryStorage(OpPassManager &, const CallFacts &);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
                          StringRef storage, StringRef taskOp,
                          bool logicalBody) {
@@ -618,6 +619,8 @@ void bind(Unit &u) {
             } else if (phase!="buffers") {
               if (phase=="formed") {
                 auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
+                if (auto *facts = p.services.get<intentdsl::CallFacts>())
+                  intentdsl::cpu::useCarryStorage(pm, *facts);
                 intentdsl::kir::lowerPanelOwners(
                     pm, "cpu", p.services.get<intentdsl::CallFacts>(),
                     p.name == "weft",
