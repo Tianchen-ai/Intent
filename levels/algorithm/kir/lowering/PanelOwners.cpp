@@ -1,3 +1,4 @@
+#include "Combine.h"
 #include "BoundExtent.h"
 #include "IntegerMap.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
@@ -857,13 +858,11 @@ struct Element {
       Value v = op.getResult(0);
       if (name == "kir.reduce") {
         auto &merge = op.getRegion(0).front();
-        auto *add = merge.back().getOperand(0).getDefiningOp();
+        auto *add = binaryCombine(merge, "add");
         auto *init = op.getOperand(1).getDefiningOp();
         auto zero = init ? init->getAttrOfType<FloatAttr>("value") : FloatAttr{};
         if (!vectors.contains(op.getOperand(0)) || !v.getType().isF32() ||
-            !zero || !zero.getValue().isPosZero() || merge.getOperations().size() != 2 ||
-            !add || add->getAttrOfType<StringAttr>("opcode") != "add" ||
-            !llvm::equal(add->getOperands(), merge.getArguments()) ||
+            !zero || !zero.getValue().isPosZero() || !add ||
             add->hasAttr("denormal-fp-math") ||
             (add->hasAttr("fastmath") && !hasFastMath(add, arith::FastMathFlags::reassoc)))
           return false;
@@ -1424,11 +1423,7 @@ struct Element {
         op->getBlock() != store.getBlock() || !op->isBeforeInBlock(&store))
       return false;
     auto &region = op->getRegion(0).front();
-    if (region.getOperations().size() != 2 ||
-        region.front().getName().getStringRef() != "kir.map" ||
-        region.front().getAttrOfType<StringAttr>("opcode") != "add" ||
-        !llvm::equal(region.front().getOperands(), region.getArguments()) ||
-        region.back().getOperand(0) != region.front().getResult(0))
+    if (!binaryCombine(region, "add"))
       return false;
     auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
     if (!abi) {
@@ -1654,15 +1649,13 @@ struct Element {
         mul->hasAttr("denormal-fp-math"))
       return {};
     auto &merge = sum.getRegion(0).front();
-    auto *add = merge.back().getOperand(0).getDefiningOp();
+    auto *add = binaryCombine(merge, "add");
     auto *init = sum.getOperand(1).getDefiningOp();
     if (!init || init->getName().getStringRef() != "kir.constant")
       return {};
     auto ident = init->getAttrOfType<FloatAttr>("value");
-    if (!ident || !ident.getValue().isPosZero() || !isMap(add, "add") ||
-        merge.getOperations().size() != 2 || add->hasAttr("fastmath") ||
-        add->hasAttr("denormal-fp-math") ||
-        !llvm::equal(add->getOperands(), merge.getArguments()))
+    if (!ident || !ident.getValue().isPosZero() || !add ||
+        add->hasAttr("fastmath") || add->hasAttr("denormal-fp-math"))
       return {};
     SmallVector<Coords, 2> prefixes;
     for (Value v : mul->getOperands()) {
@@ -3916,10 +3909,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     if (!facts || !getElementTypeOrSelf(dst).isSignlessInteger(32))
       return false;
     auto &combine = scatter.getRegion(0).front();
-    auto *binary = combine.back().getOperand(0).getDefiningOp();
-    if (!binary || binary->getName().getStringRef() != "kir.map" ||
-        combine.getOperations().size() != 2 || binary->getNumOperands() != 2 ||
-        !llvm::equal(binary->getOperands(), combine.getArguments()))
+    auto *binary = binaryCombine(combine);
+    if (!binary)
       return false;
     auto code = binary->getAttrOfType<StringAttr>("opcode").getValue();
     auto kind = llvm::StringSwitch<StringRef>(code)
@@ -4131,10 +4122,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         !cast<MemRefType>(dst.getType()).getElementType().isF32())
       return false;
     auto &merge = op->getRegion(0).front();
-    auto *add = merge.back().getOperand(0).getDefiningOp();
-    if (merge.getOperations().size() != 2 || !is(add, "kir.map") ||
-        add->getAttrOfType<StringAttr>("opcode") != "add" ||
-        !llvm::equal(add->getOperands(), merge.getArguments()) ||
+    auto *add = binaryCombine(merge, "add");
+    if (!add ||
         add->hasAttr("denormal-fp-math") ||
         (add->hasAttr("fastmath") && !hasFastMath(add, arith::FastMathFlags::reassoc)))
       return false;

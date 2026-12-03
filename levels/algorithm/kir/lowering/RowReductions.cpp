@@ -1,3 +1,4 @@
+#include "Combine.h"
 #include "BoundExtent.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
@@ -38,10 +39,8 @@ bool axisIs(Operation *op, unsigned axis) {
 }
 StringRef combine(Region &region) {
   auto &b = region.front();
-  auto *op = b.back().getOperand(0).getDefiningOp();
-  if (b.getOperations().size() != 2 || !is(op, "kir.map") ||
-      op->hasAttr("fastmath") || op->hasAttr("denormal-fp-math") ||
-      !llvm::equal(op->getOperands(), b.getArguments()))
+  auto *op = binaryCombine(b);
+  if (!op || op->hasAttr("fastmath") || op->hasAttr("denormal-fp-math"))
     return {};
   return op->getAttrOfType<StringAttr>("opcode").getValue();
 }

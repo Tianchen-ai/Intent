@@ -1,3 +1,4 @@
+#include "Combine.h"
 #include "BoundExtent.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -57,10 +58,7 @@ struct Rows {
         !literal(uncast(op.getOperand(4)), 0))
       return {};
     auto &bb = op.getRegion(0).front();
-    auto combine = bb.back().getOperand(0).getDefiningOp();
-    if (bb.getOperations().size() != 2 || !mapCode(combine, "add") ||
-        !(combine->getOperand(0) == bb.getArgument(0) &&
-          combine->getOperand(1) == bb.getArgument(1)))
+    if (!binaryCombine(bb, "add"))
       return {};
     Value key = op.getOperand(0), data = key;
     auto *pred = op.getOperand(3).getDefiningOp();
@@ -320,9 +318,8 @@ bool segmentRow(func::FuncOp fn, Operation *loop, const CallFacts *facts) {
   auto *init = sum->getOperand(1).getDefiningOp();
   auto zero = named(init, "kir.constant") ? init->getAttrOfType<FloatAttr>("value") : FloatAttr{};
   auto &merge = sum->getRegion(0).front();
-  auto *combine = merge.back().getOperand(0).getDefiningOp();
-  if (!zero || !zero.getValue().isPosZero() || merge.getOperations().size() != 2 ||
-      !mapCode(combine, "add") || !llvm::equal(combine->getOperands(), merge.getArguments()) ||
+  auto *combine = binaryCombine(merge, "add");
+  if (!zero || !zero.getValue().isPosZero() || !combine ||
       combine->hasAttr("denormal-fp-math") ||
       (combine->hasAttr("fastmath") && !hasFastMath(combine, arith::FastMathFlags::reassoc)))
     return false;

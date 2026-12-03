@@ -1,3 +1,4 @@
+#include "Combine.h"
 #include "BoundExtent.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -27,13 +28,11 @@ Operation *reduceDef(Value v, StringRef opcode, int64_t axis, double id) {
   if (!op || op->getAttrOfType<IntegerAttr>("axis").getInt() != axis)
     return nullptr;
   auto &bb = op->getRegion(0).front();
-  auto *combine = mapDef(bb.back().getOperand(0), opcode);
+  auto *combine = binaryCombine(bb, opcode);
   auto *init = def(op->getOperand(1), "kir.constant");
   auto literal =
       init ? dyn_cast<FloatAttr>(init->getAttr("value")) : FloatAttr();
-  return combine && bb.getOperations().size() == 2 &&
-                 combine->getOperand(0) == bb.getArgument(0) &&
-                 combine->getOperand(1) == bb.getArgument(1) && literal &&
+  return combine && literal &&
                  literal.getValueAsDouble() == id
              ? op
              : nullptr;
@@ -610,10 +609,9 @@ FailureOr<bool> formPanelProgram(func::FuncOp fn, StringRef dialect,
           fold->getAttrOfType<IntegerAttr>("sources").getInt() != 2 ||
           fold->hasAttr("fastmath") || fold->hasAttr("denormal-fp-math")) return;
       auto &summary = fold->getRegion(0).front(), &combine = fold->getRegion(1).front();
-      auto *plus = mapDef(combine.back().getOperand(0), "add");
+      auto *plus = binaryCombine(combine, "add");
       auto *init = def(fold->getOperand(2), "kir.full");
       if (!plus || plus->hasAttr("fastmath") || plus->hasAttr("denormal-fp-math") ||
-          combine.getOperations().size() != 2 || !llvm::equal(plus->getOperands(), combine.getArguments()) ||
           !init) return;
       auto *zero = def(init->getOperand(0), "kir.constant");
       auto literal = zero ? zero->getAttrOfType<FloatAttr>("value") : FloatAttr{};
