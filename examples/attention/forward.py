@@ -1,7 +1,7 @@
 """Contractions and normalization inside independent query or split owners."""
 
 import intentdsl as I
-from .._types import Half, BFloat
+from .._types import Element
 
 
 @I.fn
@@ -71,12 +71,12 @@ def _batched_causal(q, k, v, y, scale):
     return (peak + I.log2(mass)) / I.LOG2E
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.bf16})
 def attention(
-    q: I.In[BFloat, ("*B", "HQ", "Q", "D")],
-    k: I.In[BFloat, ("*B", "HK", "K", "D")],
-    v: I.In[BFloat, ("*B", "HK", "K", "DV")],
-    y: I.Out[BFloat, ("*B", "HQ", "Q", "DV")],
+    q: I.In[Element, ("*B", "HQ", "Q", "D")],
+    k: I.In[Element, ("*B", "HK", "K", "D")],
+    v: I.In[Element, ("*B", "HK", "K", "DV")],
+    y: I.Out[Element, ("*B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
     if q.dim(-3) == k.dim(-3):
@@ -90,12 +90,12 @@ def attention(
                 y[b, h, :, :] = I.cast(result, y.dtype)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.bf16})
 def _training_head(
-    q: I.In[BFloat, ("*B", "HQ", "Q", "D")],
-    k: I.In[BFloat, ("*B", "HK", "K", "D")],
-    v: I.In[BFloat, ("*B", "HK", "K", "V")],
-    y: I.Out[BFloat, ("*B", "HQ", "Q", "V")],
+    q: I.In[Element, ("*B", "HQ", "Q", "D")],
+    k: I.In[Element, ("*B", "HK", "K", "D")],
+    v: I.In[Element, ("*B", "HK", "K", "V")],
+    y: I.Out[Element, ("*B", "HQ", "Q", "V")],
     lse: I.Out[I.f32, ("*B", "HQ", "Q")],
     scale: I.f32,
 ):
@@ -119,11 +119,11 @@ def attention_training(q, k, v, scale):
     return y, I.saved(lse)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f16})
 def merge_splits(
     partial: I.In[I.f32, ("B", "H", "S", "D")],
     lse: I.In[I.f32, ("B", "H", "S")],
-    y: I.Out[Half, ("B", "H", "D")],
+    y: I.Out[Element, ("B", "H", "D")],
 ):
     for b in I.parallel(lse.dim(0)):
         for h in I.parallel(lse.dim(1)):
@@ -135,11 +135,11 @@ def merge_splits(
             y[b, h, :] = I.cast(I.sum(terms, axis=0) * inv, y.dtype)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f16})
 def merge_log2_splits(
     partial: I.In[I.f32, ("B", "H", "S", "D")],
     lse: I.In[I.f32, ("B", "H", "S")],
-    y: I.Out[Half, ("B", "H", "D")],
+    y: I.Out[Element, ("B", "H", "D")],
 ):
     for b in I.parallel(lse.dim(0)):
         for h in I.parallel(lse.dim(1)):
@@ -164,11 +164,11 @@ def _page_panel(cache, table, origin, positions, kv):
     )
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f16})
 def paged_partials(
-    q: I.In[Half, ("B", "H", "D")],
-    keys: I.In[Half, ("P", "PS", "KV", "D")],
-    values: I.In[Half, ("P", "PS", "KV", "V")],
+    q: I.In[Element, ("B", "H", "D")],
+    keys: I.In[Element, ("P", "PS", "KV", "D")],
+    values: I.In[Element, ("P", "PS", "KV", "V")],
     pages: I.In[I.i32, ("BP",)],
     table: I.In[I.i32, ("Entries",)],
     lengths: I.In[I.i32, ("B",)],
@@ -207,12 +207,12 @@ def paged_decode(q, keys, values, pages, table, lengths, cuts, scale):
     return y
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f16})
 def sliding_window_attention(
-    q: I.In[Half, ("*B", "HQ", "Q", "D")],
-    k: I.In[Half, ("*B", "HK", "K", "D")],
-    v: I.In[Half, ("*B", "HK", "K", "DV")],
-    y: I.Out[Half, ("*B", "HQ", "Q", "DV")],
+    q: I.In[Element, ("*B", "HQ", "Q", "D")],
+    k: I.In[Element, ("*B", "HK", "K", "D")],
+    v: I.In[Element, ("*B", "HK", "K", "DV")],
+    y: I.Out[Element, ("*B", "HQ", "Q", "DV")],
     scale: I.f32,
     window: I.i32,
 ):
@@ -222,7 +222,7 @@ def sliding_window_attention(
     for b in I.parallel(q.shape[:-3]):
         for h in I.parallel(q.dim(-3)):
             kv = h // (q.dim(-3) // k.dim(-3))
-            if Half == I.f32:
+            if Element == I.f32:
                 scores = _scores(q[b, h, :, :], k[b, kv, :, :], scale)
                 result = _normalized_value(scores, valid, v[b, kv, :, :])
             else:
@@ -231,13 +231,13 @@ def sliding_window_attention(
             y[b, h, :, :] = I.cast(result, y.dtype)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.bf16})
 def alibi_attention(
-    q: I.In[BFloat, ("*B", "HQ", "Q", "D")],
-    k: I.In[BFloat, ("*B", "HK", "K", "D")],
-    v: I.In[BFloat, ("*B", "HK", "K", "DV")],
+    q: I.In[Element, ("*B", "HQ", "Q", "D")],
+    k: I.In[Element, ("*B", "HK", "K", "D")],
+    v: I.In[Element, ("*B", "HK", "K", "DV")],
     slopes: I.In[I.f32, ("HQ",)],
-    y: I.Out[BFloat, ("*B", "HQ", "Q", "DV")],
+    y: I.Out[Element, ("*B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
     rows = I.indices(I.domain(0, q.dim(-2)))[:, None]
@@ -248,7 +248,7 @@ def alibi_attention(
             scores = _scores(q[b, h, :, :], k[b, kv, :, :], scale) + slopes[h] * I.cast(
                 cols - rows, I.f32
             )
-            if BFloat == I.f32:
+            if Element == I.f32:
                 result = _normalized_value(scores, cols <= rows, v[b, kv, :, :])
             else:
                 result, logs = _base2_attention(scores * I.LOG2E, cols <= rows, v[b, kv, :, :])
@@ -272,12 +272,12 @@ def _unscaled_head(q, k, v, scale, approximate):
     return I.matmul(I.cast(p, v.dtype), v, acc=I.f32) * inv[:, None]
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.bf16})
 def attention_unscaled_max(
-    q: I.In[BFloat, ("*B", "HQ", "Q", "D")],
-    k: I.In[BFloat, ("*B", "HK", "K", "D")],
-    v: I.In[BFloat, ("*B", "HK", "K", "DV")],
-    y: I.Out[BFloat, ("*B", "HQ", "Q", "DV")],
+    q: I.In[Element, ("*B", "HQ", "Q", "D")],
+    k: I.In[Element, ("*B", "HK", "K", "D")],
+    v: I.In[Element, ("*B", "HK", "K", "DV")],
+    y: I.Out[Element, ("*B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
     for b in I.parallel(q.shape[:-3]):
@@ -287,12 +287,12 @@ def attention_unscaled_max(
             y[b, h, :, :] = I.cast(result, y.dtype)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.bf16})
 def attention_unscaled_max_approximate_exp(
-    q: I.In[BFloat, ("*B", "HQ", "Q", "D")],
-    k: I.In[BFloat, ("*B", "HK", "K", "D")],
-    v: I.In[BFloat, ("*B", "HK", "K", "DV")],
-    y: I.Out[BFloat, ("*B", "HQ", "Q", "DV")],
+    q: I.In[Element, ("*B", "HQ", "Q", "D")],
+    k: I.In[Element, ("*B", "HK", "K", "D")],
+    v: I.In[Element, ("*B", "HK", "K", "DV")],
+    y: I.Out[Element, ("*B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
     for b in I.parallel(q.shape[:-3]):
@@ -302,13 +302,13 @@ def attention_unscaled_max_approximate_exp(
             y[b, h, :, :] = I.cast(result, y.dtype)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.bf16})
 def retention_recurrence(
-    q: I.In[BFloat, ("B", "T", "H", "K")],
-    k: I.In[BFloat, ("B", "T", "H", "K")],
-    v: I.In[BFloat, ("B", "T", "H", "V")],
+    q: I.In[Element, ("B", "T", "H", "K")],
+    k: I.In[Element, ("B", "T", "H", "K")],
+    v: I.In[Element, ("B", "T", "H", "V")],
     gamma: I.In[I.f32, ("H",)],
-    out: I.Out[BFloat, ("B", "T", "H", "V")],
+    out: I.Out[Element, ("B", "T", "H", "V")],
     final: I.Out[I.f32, ("B", "H", "K", "V")],
     scale: I.f32,
 ):
@@ -322,5 +322,5 @@ def retention_recurrence(
                     query = I.cast(q[batch, time, head, :], I.f32) * scale
                     val = I.cast(v[batch, time, head, feature], I.f32)
                     state = state * decay + key * val
-                    out[batch, time, head, feature] = I.cast(I.sum(query * state, axis=0), BFloat)
+                    out[batch, time, head, feature] = I.cast(I.sum(query * state, axis=0), Element)
                 final[batch, head, :, feature] = state

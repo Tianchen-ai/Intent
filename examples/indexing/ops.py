@@ -1,9 +1,9 @@
 """Indexing, gather/scatter, histogram, compaction, routing, and sparse operators."""
 
 import intentdsl as I
-from .._types import Float, BFloat, opmath
+from .._types import Element, opmath
 
-CountOutput = I.DType("CountOutput", default=I.i32)
+CountOutput = I.DType("CountOutput")
 
 
 @I.kernel
@@ -76,12 +76,12 @@ def moe_alignment_into(
     return routes, expert_blocks, total
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f32})
 def nonzero(
-    values: I.In[Float, ("M", "N")], indices: I.Out[I.i32, ("M", "N")], counts: I.Out[I.i32, ("M",)]
+    values: I.In[Element, ("M", "N")], indices: I.Out[I.i32, ("M", "N")], counts: I.Out[I.i32, ("M",)]
 ):
     for r in I.parallel(values.dim(0)):
-        keep = values[r, :] != I.cast(0, Float)
+        keep = values[r, :] != I.cast(0, Element)
         ones = I.cast(keep, I.i32)
         ranks = I.cumsum(ones, axis=0, inclusive=False)
         cols = I.indices(I.domain(0, values.dim(1)))
@@ -90,9 +90,9 @@ def nonzero(
         counts[r] = I.sum(ones, axis=0)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f32})
 def count_partitions(
-    samples: I.In[Float, ("N",)],
+    samples: I.In[Element, ("N",)],
     counts: I.Out[I.i32, ("P", "B")],
     span: I.Constexpr[I.index] = 8192,
 ):
@@ -108,7 +108,7 @@ def count_partitions(
         )
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"CountOutput": I.i32})
 def merge_counts(partials: I.In[I.i32, ("P", "B")], bins: I.Out[CountOutput, ("B",)]):
     bins[:] = I.cast(I.sum(partials[:, :], axis=0), CountOutput)
 
@@ -149,67 +149,67 @@ def histogram_from_indices(samples, bin_count, span: I.Constexpr[I.index] = 8192
     return result
 
 
-@I.kernel
-def cumsum(values: I.In[Float, ("*M", "N")], prefix: I.Out[Float, ("*M", "N")]):
+@I.kernel(dtype_defaults={"Element": I.f32})
+def cumsum(values: I.In[Element, ("*M", "N")], prefix: I.Out[Element, ("*M", "N")]):
     for row in I.parallel(values.shape[:-1]):
-        prefix[row, :] = I.cast(I.cumsum(values[row, :], axis=0), Float)
+        prefix[row, :] = I.cast(I.cumsum(values[row, :], axis=0), Element)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.bf16})
 def embedding(
-    table: I.In[BFloat, ("V", "D")], ids: I.In[I.i64, ("T",)], output: I.Out[BFloat, ("T", "D")]
+    table: I.In[Element, ("V", "D")], ids: I.In[I.i64, ("T",)], output: I.Out[Element, ("T", "D")]
 ):
     for t in I.parallel(ids.dim(0)):
         output[t, :] = table[I.cast(ids[t], I.index), :]
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f32})
 def _csr_spmv(
     offsets: I.In[I.i32, ("R1",)],
     indices: I.In[I.i32, ("Z",)],
-    data: I.In[Float, ("Z",)],
-    x: I.In[Float, ("C",)],
-    y: I.Out[Float, ("R",)],
+    data: I.In[Element, ("Z",)],
+    x: I.In[Element, ("C",)],
+    y: I.Out[Element, ("R",)],
 ):
     for r in I.parallel(y.dim(0)):
         lo = I.cast(offsets[r], I.index)
         hi = I.cast(offsets[r + 1], I.index)
         members = I.indices(I.domain(lo, hi))
         columns = I.gather(indices, members, True, I.i32(0))
-        values = I.gather(data, members, True, I.cast(0.0, Float))
-        peers = I.gather(x, columns, True, I.cast(0.0, Float))
-        if Float == I.f32:
+        values = I.gather(data, members, True, I.cast(0.0, Element))
+        peers = I.gather(x, columns, True, I.cast(0.0, Element))
+        if Element == I.f32:
             y[r] = I.sum(values * peers, axis=0)
         else:
-            y[r] = I.cast(I.sum(opmath(values) * opmath(peers), axis=0), Float)
+            y[r] = I.cast(I.sum(opmath(values) * opmath(peers), axis=0), Element)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f32})
 def _jagged_mean(
-    values: I.In[Float, ("T", "D")], offsets: I.In[I.i32, ("B1",)], output: I.Out[Float, ("B", "D")]
+    values: I.In[Element, ("T", "D")], offsets: I.In[I.i32, ("B1",)], output: I.Out[Element, ("B", "D")]
 ):
     for b in I.parallel(output.dim(0)):
         lo = I.cast(offsets[b], I.index)
         hi = I.cast(offsets[b + 1], I.index)
         total = I.sum(values[lo:hi, :], axis=0)
-        output[b, :] = I.cast(total / I.cast(hi - lo, total.dtype), Float)
+        output[b, :] = I.cast(total / I.cast(hi - lo, total.dtype), Element)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f32})
 def embedding_bag_rows(
-    table: I.In[Float, ("V", "D")],
+    table: I.In[Element, ("V", "D")],
     indices: I.In[I.i32, ("T",)],
     offsets: I.In[I.i32, ("O",)],
-    out: I.Out[Float, ("B", "D")],
+    out: I.Out[Element, ("B", "D")],
 ):
     for b in I.parallel(out.dim(0)):
         lo = I.cast(offsets[b], I.index)
         hi = I.cast(offsets[b + 1], I.index)
         ids = indices[lo:hi]
         features = I.indices(I.domain(0, table.dim(1)))
-        rows = I.gather(table, (ids[:, None], features[None, :]), True, I.cast(0, Float))
+        rows = I.gather(table, (ids[:, None], features[None, :]), True, I.cast(0, Element))
         total = I.sum(rows, axis=0)
-        out[b, :] = I.cast(total / I.cast(I.maximum(hi - lo, 1), total.dtype), Float)
+        out[b, :] = I.cast(total / I.cast(I.maximum(hi - lo, 1), total.dtype), Element)
 
 
 @I.program
@@ -219,23 +219,23 @@ def embedding_bag(table, indices, offsets):
     return out
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f32})
 def index_add_copy(
-    base: I.In[Float, ("M", "D")],
-    out: I.Out[Float, ("M", "D")],
+    base: I.In[Element, ("M", "D")],
+    out: I.Out[Element, ("M", "D")],
 ):
     for row in I.parallel(base.dim(0)):
         out[row, :] = base[row, :]
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f32})
 def index_add_accumulate(
     indices: I.In[I.i32, ("N",)],
-    src: I.In[Float, ("N", "D")],
-    out: I.InOut[Float, ("M", "D")],
+    src: I.In[Element, ("N", "D")],
+    out: I.InOut[Element, ("M", "D")],
 ):
     rows = indices[:]
-    if Float == I.f32:
+    if Element == I.f32:
         cols = I.indices(I.domain(0, out.dim(1)))
         I.scatter_reduce(
             out, (rows[:, None], cols[None, :]), src[:, :], valid=True, combine=I.add, init=I.f32(0)
@@ -245,7 +245,7 @@ def index_add_accumulate(
             values = opmath(src[:, col])
             summed = I.reduce_by_key(rows, values, size=out.dim(0), combine=I.add,
                                      init=I.cast(0.0, values.dtype))
-            out[:, col] = I.cast(opmath(out[:, col]) + summed, Float)
+            out[:, col] = I.cast(opmath(out[:, col]) + summed, Element)
 
 
 @I.program
@@ -256,15 +256,15 @@ def index_add(base, indices, src):
     return out
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f32})
 def _topk_rows(
-    logits: I.In[Float, ("M", "V")],
-    values: I.Out[Float, ("M", "K")],
+    logits: I.In[Element, ("M", "V")],
+    values: I.Out[Element, ("M", "K")],
     indices: I.Out[I.i32, ("M", "K")],
 ):
     for row in I.parallel(logits.dim(0)):
         k = values.dim(1)
-        best = I.buffer((k,), Float, init=-I.inf)
+        best = I.buffer((k,), Element, init=-I.inf)
         order = I.buffer((k,), I.i32, init=-1)
         for col in I.ordered(logits.dim(1)):
             val = logits[row, col]

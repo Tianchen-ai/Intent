@@ -59,7 +59,7 @@ def test_shared_cpu_boundary(layout):
 def test_independent_cpu_switches(layout, backend):
     opts = target_options(backend)
     opts["arguments"] = [dict(shape=[5, 8], strides=[8, 1], alias_group=i) for i in range(2)]
-    source = I.canonical_ir(OBJECTS["relu"], dimensions={"Half": "f32"})
+    source = I.canonical_ir(OBJECTS["relu"], dimensions={"Element": "f32"})
     components = set(switches(layout, "levels/execution/cpu"))
 
     def executed(handle):
@@ -188,7 +188,7 @@ def test_pack_members_threshold_matches_storage(backend, dtype):
                      dtype=getattr(torch, dtype))
     kernel = I.jit(OBJECTS["nonzero"], backend=backend)
     with kernel.compilation_target(x) as cc:
-        dimensions = {"Float": "f16" if dtype == "float16" else "bf16", "M": 2, "N": 5}
+        dimensions = {"Element": "f16" if dtype == "float16" else "bf16", "M": 2, "N": 5}
         ir = cc.compile(I.canonical_ir(kernel.definition, dimensions=dimensions),
                         exit=backend, through="cpu@buffers", text=True)
     assert b'"cpu.pack_members"' in ir

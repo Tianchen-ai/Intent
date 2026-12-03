@@ -1,7 +1,7 @@
 """Causal attention gradients from saved natural logarithms and forward output."""
 
 import intentdsl as I
-from .._types import Half
+from .._types import Element
 
 
 @I.fn
@@ -52,10 +52,10 @@ def _gradient_product(left, right):
                          combine=I.add, identity=zero)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f16})
 def output_inner_product(
-    y: I.In[Half, ("B", "H", "T", "D")],
-    dy: I.In[Half, ("B", "H", "T", "D")],
+    y: I.In[Element, ("B", "H", "T", "D")],
+    dy: I.In[Element, ("B", "H", "T", "D")],
     delta: I.Out[I.f32, ("B", "H", "T")],
 ):
     values = I.cast(y[:, :, :, :], I.f32) * I.cast(dy[:, :, :, :], I.f32)
@@ -63,16 +63,16 @@ def output_inner_product(
     delta[:, :, :] = I.region_fold(values, axis=3, summarize=_sum_features,
                                   combine=I.add, identity=zero)
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f16})
 def key_value_grad(
-    q: I.In[Half, ("B", "HQ", "Q", "D")],
-    k: I.In[Half, ("B", "HK", "K", "D")],
-    v: I.In[Half, ("B", "HK", "K", "V")],
-    dy: I.In[Half, ("B", "HQ", "Q", "V")],
+    q: I.In[Element, ("B", "HQ", "Q", "D")],
+    k: I.In[Element, ("B", "HK", "K", "D")],
+    v: I.In[Element, ("B", "HK", "K", "V")],
+    dy: I.In[Element, ("B", "HQ", "Q", "V")],
     lse: I.In[I.f32, ("B", "HQ", "Q")],
     delta: I.In[I.f32, ("B", "HQ", "Q")],
-    dk: I.Out[Half, ("B", "HK", "K", "D")],
-    dv: I.Out[Half, ("B", "HK", "K", "V")],
+    dk: I.Out[Element, ("B", "HK", "K", "D")],
+    dv: I.Out[Element, ("B", "HK", "K", "V")],
     scale: I.f32,
 ):
     if q.dim(1) == k.dim(1):
@@ -101,15 +101,15 @@ def key_value_grad(
                 dk[b, kv, :, :] = I.cast(grad_k * scale, dk.dtype)
                 dv[b, kv, :, :] = I.cast(grad_v, dv.dtype)
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f16})
 def query_grad(
-    q: I.In[Half, ("B", "HQ", "Q", "D")],
-    k: I.In[Half, ("B", "HK", "K", "D")],
-    v: I.In[Half, ("B", "HK", "K", "V")],
-    dy: I.In[Half, ("B", "HQ", "Q", "V")],
+    q: I.In[Element, ("B", "HQ", "Q", "D")],
+    k: I.In[Element, ("B", "HK", "K", "D")],
+    v: I.In[Element, ("B", "HK", "K", "V")],
+    dy: I.In[Element, ("B", "HQ", "Q", "V")],
     lse: I.In[I.f32, ("B", "HQ", "Q")],
     delta: I.In[I.f32, ("B", "HQ", "Q")],
-    dq: I.Out[Half, ("B", "HQ", "Q", "D")],
+    dq: I.Out[Element, ("B", "HQ", "Q", "D")],
     scale: I.f32,
 ):
     if q.dim(1) == k.dim(1):

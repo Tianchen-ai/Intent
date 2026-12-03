@@ -973,7 +973,7 @@ def test_weft_exp_ftz_preserves_small_normal_weights():
                    denormal_fp_math="preserve-sign")
     from dataclasses import replace
     source = examples.attention_unscaled_max.source.replace(
-        b"@I.kernel", b'@I.kernel(denormal_fp_math="preserve-sign")', 1)
+        b"@I.kernel(", b'@I.kernel(denormal_fp_math="preserve-sign", ', 1)
     author = I.jit(replace(examples.attention_unscaled_max, source=source), library=library, backend="weft")
 
     def panel_modes(program):
@@ -1289,7 +1289,7 @@ def test_riscv_weft_target_profiles(
         else:
             assert "zvfbfmin" not in tgt.info.march.split("_")
 
-        root = I.canonical_ir(examples.softmax, dimensions={"Half": "f32"})
+        root = I.canonical_ir(examples.softmax, dimensions={"Element": "f32"})
         compile_opts = dict(
             opts,
             arguments=[

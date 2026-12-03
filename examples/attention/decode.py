@@ -1,17 +1,17 @@
 """Head-group and page-table projections with author-owned split workspaces."""
 
 import intentdsl as I
-from .._types import Half, BFloat
+from .._types import Element
 from .forward import merge_splits, _base2_attention, _scores, _page_panel
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.bf16})
 def grouped_partials(
-    q: I.In[BFloat, ("B", "H", 1, "D")],
-    keys: I.In[BFloat, ("B", "KV", "T", "D")],
-    values: I.In[BFloat, ("B", "KV", "T", "V")],
+    q: I.In[Element, ("B", "H", 1, "D")],
+    keys: I.In[Element, ("B", "KV", "T", "D")],
+    values: I.In[Element, ("B", "KV", "T", "V")],
     logs: I.Out[I.f32, ("B", "H", "S")],
-    partial: I.Out[BFloat, ("B", "H", "S", "V")],
+    partial: I.Out[Element, ("B", "H", "S", "V")],
     scale: I.f32,
     span: I.Constexpr[I.index] = 256,
 ):
@@ -22,15 +22,15 @@ def grouped_partials(
                 lo = s * span
                 scores = _scores(q[b, h, :, :], keys[b, kv, lo : lo + span, :], scale * I.LOG2E)
                 result, mass = _base2_attention(scores, True, values[b, kv, lo : lo + span, :])
-                partial[b, h, s, :] = I.cast(result[0, :], BFloat)
+                partial[b, h, s, :] = I.cast(result[0, :], Element)
                 logs[b, h, s] = mass[0]
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.bf16})
 def merge_grouped(
-    partial: I.In[BFloat, ("B", "H", "S", "D")],
+    partial: I.In[Element, ("B", "H", "S", "D")],
     logs: I.In[I.f32, ("B", "H", "S")],
-    out: I.Out[BFloat, ("B", "H", 1, "D")],
+    out: I.Out[Element, ("B", "H", 1, "D")],
 ):
     for b in I.parallel(logs.dim(0)):
         for h in I.parallel(logs.dim(1)):
@@ -41,7 +41,7 @@ def merge_grouped(
             out[b, h, 0, :] = I.cast(
                 numerator
                 * I.fdiv(I.f32(1), I.sum(weights, axis=0), approximate=True, flush_to_zero=True),
-                BFloat,
+                Element,
             )
 
 
@@ -55,12 +55,12 @@ def grouped_flash_decode(q, k, v, scale, span: I.Constexpr[I.index] = 256):
     return out
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f16})
 def latent_partials(
-    q: I.In[Half, ("B", "H", "C")],
-    qr: I.In[Half, ("B", "H", "R")],
-    latent: I.In[Half, ("P", "PS", "KV", "C")],
-    rope: I.In[Half, ("P", "PS", "KV", "R")],
+    q: I.In[Element, ("B", "H", "C")],
+    qr: I.In[Element, ("B", "H", "R")],
+    latent: I.In[Element, ("P", "PS", "KV", "C")],
+    rope: I.In[Element, ("P", "PS", "KV", "R")],
     pages: I.In[I.i32, ("BP",)],
     table: I.In[I.i32, ("Slots",)],
     lengths: I.In[I.i32, ("B",)],
@@ -90,7 +90,7 @@ def latent_partials(
                 inv = I.f32(1) / mass if lo < hi else I.f32(0)
                 partial[b, h, s, :] = (
                     I.sum(
-                        I.cast(content, I.f32) * I.cast(I.cast(weights[:, None], Half), I.f32),
+                        I.cast(content, I.f32) * I.cast(I.cast(weights[:, None], Element), I.f32),
                         axis=0,
                     )
                     * inv

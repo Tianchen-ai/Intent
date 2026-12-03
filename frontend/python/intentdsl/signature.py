@@ -13,21 +13,18 @@ class DType:
     """A named view element type. All occurrences bind to the same dtype.
 
     Use `T = I.DType("T", floating=True)` in view annotations and kernel
-    casts. A default supplies the type for unbound IR inspection and for
-    an output-only type when allocating an implicit result.
+    casts. Declare inspection and output allocation defaults on the kernel
+    with `@I.kernel(dtype_defaults={"T": I.f16})`.
     """
 
     name: str
     floating: bool = False
-    default: str | None = None
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name.isidentifier() or self.name in DTYPES:
             raise ValueError("a dtype parameter requires a distinct identifier")
         if type(self.floating) is not bool:
             raise TypeError("floating must be boolean")
-        if self.default is not None:
-            _check_dtype(self.name, self.floating, self.default)
 
 
 class SignatureMismatch(ValueError):
@@ -127,10 +124,10 @@ def _kernel_decorator(fn):
             and decorator.func.attr == "kernel"
             and isinstance(decorator.func.value, ast.Name)
         ):
-            allowed = {"fast_math", "denormal_fp_math"}
+            allowed = {"fast_math", "denormal_fp_math", "dtype_defaults"}
             if decorator.args or any(k.arg not in allowed for k in decorator.keywords):
                 raise ValueError(
-                    "kernel decorator accepts only fast_math and denormal_fp_math"
+                    "kernel decorator accepts fast_math, denormal_fp_math and dtype_defaults"
                 )
             kw = {k.arg: k.value for k in decorator.keywords}
             if len(kw) != len(decorator.keywords):
@@ -226,6 +223,19 @@ def spelling(node, owner):
 
 def signature(fn, symbols=None, origin=None):
     owner = namespace(fn)
+    defaults = {}
+    for decorator in fn.decorator_list:
+        if not isinstance(decorator, ast.Call) or getattr(decorator.func, "attr", None) != "kernel":
+            continue
+        for kw in decorator.keywords:
+            if kw.arg != "dtype_defaults":
+                continue
+            if not isinstance(kw.value, ast.Dict):
+                raise ValueError("dtype_defaults requires a literal mapping of parameter names to dtypes")
+            for k, v in zip(kw.value.keys, kw.value.values):
+                if not isinstance(k, ast.Constant) or not isinstance(k.value, str) or k.value in defaults:
+                    raise ValueError("dtype_defaults requires distinct named dtype parameters")
+                defaults[k.value] = spelling(v, owner)
     args = []
     for param in fn.args.args:
         where = diagnose(origin.at(param.annotation or param, fn.name)) if origin else nullcontext()
@@ -263,8 +273,9 @@ def signature(fn, symbols=None, origin=None):
                     raise ValueError(f"{param.arg}: a dtype variable must be inferred from a view")
                 spec = dict(name=param.arg, dtype=dtype.name, dtype_var=dtype.name,
                             floating=dtype.floating, dims=dims, direction=direction)
-                if dtype.default is not None:
-                    spec["dtype_default"] = dtype.default
+                if dtype.name in defaults:
+                    _check_dtype(dtype.name, dtype.floating, defaults[dtype.name])
+                    spec["dtype_default"] = defaults[dtype.name]
                 args.append(spec)
                 continue
             if constexpr and dtype in ("int","float"):
@@ -281,6 +292,9 @@ def signature(fn, symbols=None, origin=None):
             args.append(dict(name=param.arg, dtype=dtype, dims=dims, direction=direction))
             if constexpr:
                 args[-1]["constexpr"] = True
+    unused = defaults.keys() - {a.get("dtype_var") for a in args}
+    if unused:
+        raise ValueError(f"dtype defaults for undeclared parameters: {sorted(unused)}")
     return args
 
 

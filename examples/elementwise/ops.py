@@ -1,25 +1,25 @@
 """Elementwise, activation, optimizer, and rotary position operators."""
 
 import intentdsl as I
-from .._types import Half, BFloat, Float
+from .._types import Element
 
 
-@I.kernel
-def relu(x: I.In[Half, ("*M", "N")], out: I.Out[Half, ("*M", "N")]):
-    out[..., :] = I.maximum(x[..., :], I.cast(0.0, Half))
+@I.kernel(dtype_defaults={"Element": I.f16})
+def relu(x: I.In[Element, ("*M", "N")], out: I.Out[Element, ("*M", "N")]):
+    out[..., :] = I.maximum(x[..., :], I.cast(0.0, Element))
 
 
-@I.kernel
-def transpose(x: I.In[Half, ("M", "N")], out: I.Out[Half, ("N", "M")]):
+@I.kernel(dtype_defaults={"Element": I.f16})
+def transpose(x: I.In[Element, ("M", "N")], out: I.Out[Element, ("N", "M")]):
     for row in I.parallel(x.dim(0)):
         out[:, row] = x[row, :]
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.bf16})
 def swiglu(
-    gate: I.In[BFloat, ("*M", "N")],
-    up: I.In[BFloat, ("*M", "N")],
-    out: I.Out[BFloat, ("*M", "N")],
+    gate: I.In[Element, ("*M", "N")],
+    up: I.In[Element, ("*M", "N")],
+    out: I.Out[Element, ("*M", "N")],
 ):
     for row in I.parallel(gate.shape[:-1]):
         x = I.cast(gate[row, :], I.f32)
@@ -27,14 +27,14 @@ def swiglu(
         sigmoid = I.fdiv(
             one, one + I.exp(I.cast(0.0, I.f32) - x), approximate=True, flush_to_zero=True
         )
-        rounded = I.cast(x * sigmoid, BFloat)
+        rounded = I.cast(x * sigmoid, Element)
         out[row, :] = rounded * up[row, :]
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f16})
 def dropout(
-    x: I.In[Half, ("M", "N")],
-    out: I.Out[Half, ("M", "N")],
+    x: I.In[Element, ("M", "N")],
+    out: I.Out[Element, ("M", "N")],
     seed: I.i32,
     probability: I.f32,
     scale: I.f32,
@@ -50,16 +50,16 @@ def dropout(
         c = b ^ (b >> I.cast(4, I.i32))
         u = I.cast(c & I.cast(2147483647, I.i32), I.f32) / I.cast(2147483647.0, I.f32)
         out[row, :] = I.select(
-            u > probability, x[row, :] * I.cast(scale, Half), I.cast(0.0, Half)
+            u > probability, x[row, :] * I.cast(scale, Element), I.cast(0.0, Element)
         )
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f32})
 def adamw(
-    g: I.In[Float, ("N",)],
-    p: I.InOut[Float, ("N",)],
-    m: I.InOut[Float, ("N",)],
-    v: I.InOut[Float, ("N",)],
+    g: I.In[Element, ("N",)],
+    p: I.InOut[Element, ("N",)],
+    m: I.InOut[Element, ("N",)],
+    v: I.InOut[Element, ("N",)],
     lr: I.f32,
     beta1: I.f32,
     beta2: I.f32,
@@ -75,17 +75,17 @@ def adamw(
         square = beta2 * I.cast(v[i], I.f32) + ((one - beta2) * grad) * grad
         step = (mean / correction1) / (I.sqrt(square / correction2) + eps) + decay * I.cast(p[i], I.f32)
         updated = I.cast(p[i], I.f32) - lr * step
-        m[i] = I.cast(mean, Float)
-        v[i] = I.cast(square, Float)
-        p[i] = I.cast(updated, Float)
+        m[i] = I.cast(mean, Element)
+        v[i] = I.cast(square, Element)
+        p[i] = I.cast(updated, Element)
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f16})
 def rope(
-    q: I.InOut[Half, ("B", "HQ", "S", "D")],
-    k: I.InOut[Half, ("B", "HK", "S", "D")],
-    cosine: I.In[Half, (1, "S", "D")],
-    sine: I.In[Half, (1, "S", "D")],
+    q: I.InOut[Element, ("B", "HQ", "S", "D")],
+    k: I.InOut[Element, ("B", "HK", "S", "D")],
+    cosine: I.In[Element, (1, "S", "D")],
+    sine: I.In[Element, (1, "S", "D")],
 ):
     for b in I.parallel(q.dim(0)):
         for t in I.parallel(q.dim(2)):
@@ -104,12 +104,12 @@ def rope(
                 k[b, h, t, half:] = hi * c + lo * s
 
 
-@I.kernel
+@I.kernel(dtype_defaults={"Element": I.f16})
 def rotary_embedding_equivalent_index(
-    x: I.In[Half, ("R", "D")],
-    c: I.In[Half, ("U", "F")],
-    s: I.In[Half, ("U", "F")],
-    y: I.Out[Half, ("R", 2, "F")],
+    x: I.In[Element, ("R", "D")],
+    c: I.In[Element, ("U", "F")],
+    s: I.In[Element, ("U", "F")],
+    y: I.Out[Element, ("R", 2, "F")],
 ):
     for row in I.parallel(x.dim(0)):
         u = row // (x.dim(0) // c.dim(0))

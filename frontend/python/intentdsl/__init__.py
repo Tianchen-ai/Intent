@@ -181,7 +181,7 @@ class Definition:
 _FPMATH_MODES = ("strict", "relaxed", "bf16", "fast")
 
 
-def kernel(fn=None, *, fast_math=False, denormal_fp_math="ieee"):
+def kernel(fn=None, *, fast_math=False, denormal_fp_math="ieee", dtype_defaults=None):
     if type(fast_math) is not bool:
         raise ValueError("fast_math must be a boolean")
     if not valid_denormal_mode(denormal_fp_math):
