@@ -12,6 +12,8 @@ void expandOwnerProgram(func::FuncOp fn, StringRef unit, OwnerAccess access) {
       expandColumnFold(fn, root, unit);
     else {
       OwnerTiles tiles(fn, root, unit, access);
+      // Instruction selection consumes the candidate on the source space.
+      tiles.program->removeAttr("block.mapped_panel");
       (void)tiles.build();
     }
     root.erase();

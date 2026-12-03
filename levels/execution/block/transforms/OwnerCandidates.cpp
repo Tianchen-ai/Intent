@@ -62,7 +62,8 @@ void registerOwnerCandidates(Unit &u) {
     if (!tiles.empty()) space.setAttr("block.paired_tiles", b.getArrayAttr(tiles));
   });
   add("encoded-panels", [](Operation &space, const TargetProfile &p, Builder &b) {
-    if (space.getName().getStringRef() == "block.owner_space" &&
+    if ((p.name == "triton" || p.name == "cutile") &&
+        space.getName().getStringRef() == "block.owner_space" &&
         mappedProduct(&space, p.services.get<intentdsl::CallFacts>()))
       space.setAttr("block.mapped_panel", b.getUnitAttr());
     if (space.getName().getStringRef() == "block.matrix_domain")
