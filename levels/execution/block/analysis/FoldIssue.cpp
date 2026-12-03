@@ -618,6 +618,18 @@ std::optional<unsigned> issueAxis(Operation *op,
     bool dot = false, good = true;
     int64_t maxDepth = 0, operandBits = 32, shapedCarries = 0;
     bool sawOperand = false;
+    // Owner and token loads zero-fill feature tails. Size the MMA and its
+    // staging budget by the physical tile, leaving published extents logical.
+    auto accountDepth = [&](Value vector) {
+      auto axis = kir::memberAxis(vector);
+      auto *shape = axis ? facts->shapeOf(axis->first) : nullptr;
+      auto n = shape ? (*shape)[axis->second].getAsInteger() : std::nullopt;
+      if (!n || *n < 16 || *n > 512) {
+        good = false;
+        return;
+      }
+      maxDepth = std::max<int64_t>(maxDepth, llvm::PowerOf2Ceil(*n));
+    };
     for (auto loop : bb.getOps<scf::ForOp>())
       if (panelFold(loop, true)) {
         // Disjoint split intervals have no key panel to share, whereas a
@@ -648,12 +660,7 @@ std::optional<unsigned> issueAxis(Operation *op,
               good = false;
               continue;
             }
-            auto axis = kir::memberAxis(d->tokens);
-            auto *tensorShape = facts->shapeOf(axis->first);
-            auto n = (*tensorShape)[axis->second].getAsInteger();
-            good &= n && *n >= 16 && *n <= 512 && llvm::isPowerOf2_64(*n);
-            if (n)
-              maxDepth = std::max(maxDepth, *n);
+            accountDepth(d->tokens);
             dot = true;
           }
         }
@@ -666,9 +673,7 @@ std::optional<unsigned> issueAxis(Operation *op,
             good = false;
             continue;
           }
-          auto axis = kir::memberAxis(update->values);
-          auto n = (*facts->shapeOf(axis->first))[axis->second].getAsInteger();
-          good &= n && *n >= 16 && *n <= 512 && llvm::isPowerOf2_64(*n);
+          accountDepth(update->values);
         }
       }
     auto caps = p.services.get<OwnerMachine>();
