@@ -37,12 +37,13 @@ struct OrderedValuePanel {
   }
 };
 
-// The BF16 value contraction is legal only at the author's explicit round.
+// A narrow value contraction is legal only at the author's explicit round.
 // Replay keeps every other use of the same weight (e.g. mass) in f32.
 inline std::optional<OrderedValuePanel>
 orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
                   const OrderedDotPanel &qk, bool requiresFtz = true) {
   using namespace mlir;
+  requiresFtz &= qk.element.isBF16();
   std::optional<OrderedValuePanel> result;
   auto repeated = repeatedScore(space);
   space.walk([&](scf::ForOp loop) {
@@ -84,7 +85,7 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
     for (unsigned i = 0; i < 2; ++i) {
       auto *splat = mul->getOperand(i).getDefiningOp();
       auto ext = mul->getOperand(1 - i).getDefiningOp<arith::ExtFOp>();
-      auto *read = ext ? ext.getIn().getDefiningOp() : nullptr;
+      auto *read = (ext ? ext.getIn() : mul->getOperand(1 - i)).getDefiningOp();
       if (!splat || splat->getName().stripDialect() != "lane_splat" || !read ||
           read->getName().stripDialect() != "slice_read" ||
           read->getBlock() != loop.getBody())
@@ -92,12 +93,16 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
       auto factor = splat->getOperand(0).getDefiningOp<arith::ExtFOp>();
       auto narrow = factor ? factor.getIn().getDefiningOp<arith::TruncFOp>()
                            : arith::TruncFOp{};
-      if (!narrow || !narrow.getOut().getType().isBF16() ||
-          !narrow.getIn().getType().isF32())
-        continue;
+      Value weight = splat->getOperand(0);
+      if (!qk.element.isF32()) {
+        if (!narrow || narrow.getOut().getType() != qk.element ||
+            !narrow.getIn().getType().isF32())
+          continue;
+        weight = narrow.getIn();
+      }
       auto arg = dyn_cast<BlockArgument>(read->getOperand(0));
       auto ty = arg ? dyn_cast<MemRefType>(arg.getType()) : MemRefType{};
-      if (!ty || ty.getRank() < 2 || !ty.getElementType().isBF16() ||
+      if (!ty || ty.getRank() < 2 || ty.getElementType() != qk.element ||
           !isa<func::FuncOp>(arg.getOwner()->getParentOp()) ||
           read->getAttrOfType<IntegerAttr>("axis").getInt() !=
               ty.getRank() - 1 ||
@@ -124,7 +129,7 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
         }
       }
       if (!extent || (*shape)[shape->size() - 2].getAsInteger() != qk.tokens ||
-          qk.tokens % 2)
+          (qk.element.isBF16() && qk.tokens % 2))
         continue;
       auto group = record->getInteger("alias_group");
       bool unsafe =
@@ -148,7 +153,7 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
       if (!unsafe && extent <= INT64_MAX / 2)
         result =
             OrderedValuePanel{add,       read,   *shape->back().getAsInteger(),
-                              qk.tokens, extent, narrow.getIn()};
+                              qk.tokens, extent, weight};
     }
   });
   return result;

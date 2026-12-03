@@ -225,22 +225,23 @@ void registerMatrixContracts(Unit &u) {
         return llvm::Error::success();
       });
 
-  {
+  for (bool pack : {true, false}) {
     ImplementationContract c;
-    c.name = "pack-bf16-rows";
+    c.name = pack ? "pack-bf16-rows" : "check-value-rows";
     c.operation = "mojo_row.pack_value_table";
-    c.symbol = "intent_pack_bf16_rows";
-    c.source = ImplementationSource::External;
-    c.minimum = Reuse::Vendor;
-    c.dependencies = {"onednn"};
-    c.layout = "dense BF16 planes to VNNI row pairs";
-    c.numerical = "bit-preserving BF16 copy";
+    c.symbol = pack ? "intent_pack_bf16_rows" : "isfinite";
+    c.source = pack ? ImplementationSource::External : ImplementationSource::Builtin;
+    c.minimum = pack ? Reuse::Vendor : Reuse::Native;
+    if (pack)
+      c.dependencies = {"onednn"};
+    c.layout = pack ? "dense BF16 planes to VNNI row pairs" : "contiguous floating-point view";
+    c.numerical = pack ? "bit-preserving BF16 copy" : "IEEE exponent field classification";
     c.estimator = u.qualify("brgemm-tile");
     c.costParameters = {"vector_bits", "workers"};
-    c.available = [](const TargetProfile &p) {
-      return p.checkImplementation("exits/mojo::onednn-brgemm-bf16");
+    c.available = [pack](const TargetProfile &p) -> llvm::Error {
+      return pack ? p.checkImplementation("exits/mojo::onednn-brgemm-bf16") : llvm::Error::success();
     };
-    c.verify = [](Operation *op) {
+    c.verify = [pack](Operation *op) {
       auto slot = op->getAttrOfType<IntegerAttr>("slot").getInt();
       auto fn = op->getParentOfType<func::FuncOp>();
       if (!fn || slot < 0 || slot >= fn.getNumArguments())
@@ -249,8 +250,13 @@ void registerMatrixContracts(Unit &u) {
       auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "cpu.shape");
       auto strides =
           fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "cpu.strides");
-      if (!view || !view.getElementType().isBF16() || !shape || !strides ||
+      if (!view || !shape || !strides ||
           shape.size() < 2 || shape.size() != strides.size())
+        return failure();
+      auto elem = view.getElementType();
+      if (pack ? !elem.isBF16() || op->hasAttr("value_type")
+               : (!elem.isF16() && !elem.isF32()) || !op->hasAttr("check_finite") ||
+                 op->getAttrOfType<TypeAttr>("value_type") != TypeAttr::get(elem))
         return failure();
       int64_t count = 1;
       for (int i = shape.size() - 1; i >= 0; --i)
@@ -259,7 +265,7 @@ void registerMatrixContracts(Unit &u) {
           return failure();
       auto cols = shape.asArrayRef().back(), rows = shape[shape.size() - 2];
       return success(
-          rows % 2 == 0 && count <= INT64_MAX / 2 &&
+          (!pack || rows % 2 == 0) && count <= INT64_MAX / (elem.getIntOrFloatBitWidth() / 8) &&
           op->getAttrOfType<IntegerAttr>("rows").getInt() == count / cols &&
           op->getAttrOfType<IntegerAttr>("plane_rows").getInt() == rows &&
           op->getAttrOfType<IntegerAttr>("columns").getInt() == cols);
@@ -304,26 +310,26 @@ void registerMatrixContracts(Unit &u) {
     populateTypedContractSummaries(c);
     add(std::move(c));
   }
-  for (bool bf16 : {false, true}) {
+  for (StringRef elem : {"bf16", "f16", "f32"}) {
+    bool bf16 = elem == "bf16";
     ImplementationContract c;
-    c.name = bf16 ? "bf16-fold-gemm" : "f16-fold-gemm";
+    c.name = (elem + "-fold-gemm").str();
     c.operation = "mojo_row.fold_gemm";
     c.symbol = "intent_fold_brgemm";
     c.source = ImplementationSource::External;
     c.minimum = Reuse::Vendor;
     c.dependencies = {"onednn"};
-    c.operands = "worker plan and scratch, two native narrow input panels, F32 "
+    c.operands = "worker plan and scratch, two native input panels, F32 "
                  "destination";
     c.layout = "row-major with transposed B for scores or direct B for updates";
     c.accumulator = "F32";
     c.effects = "writes worker-private output and scratch";
     c.numerical = bf16 ? "native BF16 dot with F32 accumulation"
-                       : "F16 operands widened for F32 accumulation";
+                       : "F32 FMA with exact widening of narrower operands";
     c.estimator = u.qualify("brgemm-tile");
     c.costParameters = {"vector_bits", "workers"};
-    c.available = [bf16](const TargetProfile &p) {
-      return p.checkImplementation(bf16 ? "exits/mojo::onednn-brgemm-bf16"
-                                        : "exits/mojo::onednn-brgemm-f16");
+    c.available = [elem](const TargetProfile &p) {
+      return p.checkImplementation(("exits/mojo::onednn-brgemm-" + elem).str());
     };
     c.verify = [bf16](Operation *op) {
       if (bf16 && !intentdsl::kir::permitsBf16Dot(op))
@@ -332,13 +338,15 @@ void registerMatrixContracts(Unit &u) {
         return op->getAttrOfType<IntegerAttr>(n).getInt();
       };
       bool update = dim("add_c") == 1;
-      return success(dim("rows") > 0 && dim("cols") > 0 && dim("depth") > 0 &&
+      return success((op->getNumOperands() == 5 || (!update && op->getNumOperands() == 6)) &&
+                     dim("rows") > 0 && dim("cols") > 0 && dim("depth") > 0 &&
                      dim("lda") == dim("depth") &&
                      dim("ldb") == dim(update ? "cols" : "depth") &&
                      (update || dim("add_c") == 0));
     };
     TypedContract t;
-    t.shape.minOperands = t.shape.maxOperands = 5;
+    t.shape.minOperands = 5;
+    t.shape.maxOperands = 6;
     t.shape.minResults = t.shape.maxResults = 1;
     t.operandTypes = {ScalarTypeKind::Index};
     t.resultTypes = {ScalarTypeKind::I32};
@@ -346,33 +354,35 @@ void registerMatrixContracts(Unit &u) {
     c.typed = std::move(t);
     add(std::move(c));
   }
-  {
+  for (StringRef elem : {"bf16", "f16", "f32"}) {
+    bool bf16 = elem == "bf16";
     ImplementationContract c;
-    c.name = "bf16-value-prefix";
+    c.name = (elem + "-value-prefix").str();
     c.operation = "mojo_row.value_prefix";
-    c.symbol = "intent_brgemm_bf16_prefix";
+    c.symbol = bf16 ? "intent_brgemm_bf16_prefix" : "intent_brgemm_value_panel";
     c.source = ImplementationSource::External;
     c.minimum = Reuse::Vendor;
     c.dependencies = {"onednn"};
-    c.operands = "BF16 weights[M,lda], VNNI packed BF16 [K/2,N,2], F32 "
-                 "output[M,ldc], active K, QK context and scratch";
-    c.layout = "dense weight rows and interleaved value pairs";
+    c.operands = "weights, values, F32 output[M,ldc], active K, QK context and scratch";
+    c.layout = bf16 ? "dense weight rows and interleaved value pairs"
+                    : "token-major weight and value panels";
     c.accumulator = "F32";
     c.effects = "reads active prefix, writes output and scratch, restores the "
                 "QK hardware context";
-    c.numerical = "BF16 pair dot with f32 accumulator and flushed subnormals";
+    c.numerical = bf16 ? "BF16 pair dot with f32 accumulator and flushed subnormals"
+                       : "f32 FMA with exact widening of narrower operands";
     c.estimator = u.qualify("brgemm-tile");
     c.costParameters = {"vector_bits", "workers"};
-    c.available = [](const TargetProfile &p) {
-      return p.checkImplementation("exits/mojo::onednn-brgemm-bf16");
+    c.available = [elem](const TargetProfile &p) {
+      return p.checkImplementation(("exits/mojo::onednn-brgemm-" + elem).str());
     };
-    c.verify = [](Operation *op) {
+    c.verify = [bf16](Operation *op) {
       auto dim = [&](StringRef name) {
         return op->getAttrOfType<IntegerAttr>(name).getInt();
       };
       return success(dim("rows") > 0 && dim("columns") > 0 && dim("lda") > 0 &&
                      dim("ldc") >= dim("columns") &&
-                     intentdsl::kir::permitsBf16Dot(op));
+                     (!bf16 || intentdsl::kir::permitsBf16Dot(op)));
     };
     TypedContract t;
     t.shape.minOperands = t.shape.maxOperands = 6;

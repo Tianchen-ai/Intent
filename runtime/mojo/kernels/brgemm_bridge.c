@@ -137,6 +137,13 @@ static int same_key(const IntentBrgemmKey *a, const IntentBrgemmKey *b) {
          a->b_dt == b->b_dt && a->c_dt == b->c_dt && a->add_c == b->add_c;
 }
 
+static void transpose_f32(const float *restrict src, float *restrict dst,
+                          int64_t rows, int64_t cols, int64_t lds, int64_t ldd) {
+  for (int64_t j = 0; j < cols; ++j)
+    for (int64_t i = 0; i < rows; ++i)
+      dst[j * ldd + i] = src[i * lds + j];
+}
+
 const void *intent_brgemm_get_ex(int64_t M, int64_t N, int64_t K, int64_t lda,
                                  int64_t ldb, int64_t ldc, int32_t a_dt,
                                  int32_t b_dt, int32_t c_dt, int32_t add_c) {
@@ -282,12 +289,38 @@ int32_t intent_fold_brgemm(const void *primary, void *scratch,
                            int64_t m, int64_t n, int64_t k, int64_t lda,
                            int64_t ldb, int32_t add_c) {
   int dtype = ((const IntentBrgemmEntry *)primary)->key.a_dt;
+  const IntentBrgemmEntry *base = primary;
+  if (!add_c && m != base->key.M) {
+    if (m == 0)
+      return 0;
+    if (m < 0 || m > base->key.M)
+      return 1;
+    const void *sub = intent_brgemm_get(m, n, k, lda, n, n, dtype, dtype, 0);
+    if (!sub)
+      return 1;
+    void *own = NULL;
+    int64_t bytes = intent_brgemm_scratch_bytes(sub);
+    if (bytes > intent_brgemm_scratch_bytes(primary) && posix_memalign(&own, 64, bytes))
+      return 2;
+    int32_t status = intent_brgemm_thread_enter(sub);
+    if (!status)
+      status = intent_fold_brgemm(sub, own ? own : scratch, a, b, c, m, n, k, lda, ldb, 0);
+    free(own);
+    return status | intent_brgemm_thread_enter(primary);
+  }
   dnnl_pack_type_t layout;
   if (dnnl_brgemm_get_B_pack_type(&layout, map_dtype(dtype),
                                   map_dtype(dtype)) != dnnl_success)
     return 1;
   if (layout != dnnl_pack_type_no_trans && layout != dnnl_pack_type_pack32)
     return 1;
+  if (dtype == 0 && !add_c) {
+    if (layout != dnnl_pack_type_no_trans)
+      return 1;
+    float packed[k * n] __attribute__((aligned(64)));
+    transpose_f32((const float *)b, packed, n, k, ldb, n);
+    return intent_brgemm_tile(primary, a, packed, c, scratch);
+  }
   uint16_t packed[(!add_c || layout == dnnl_pack_type_pack32) ? k * n : 1]
       __attribute__((aligned(64)));
   if (layout == dnnl_pack_type_pack32) {
@@ -380,4 +413,54 @@ int32_t intent_brgemm_bf16_prefix(const uint16_t *a, const uint16_t *b,
     }
   }
   return 0;
+}
+
+// Weights arrive in token order, as produced by the SIMD replay loop.
+// Convert their layout without changing precision. F16 B may be either
+// ordinary rows or VNNI pairs, depending on the ukernel on this host.
+int32_t intent_brgemm_value_panel(const void *weights, const void *values,
+                                  float *out, int64_t m, int64_t n, int64_t k,
+                                  int64_t capacity, int64_t ldc,
+                                  const void *restore, void *scratch) {
+  if (!weights || !values || !out || !restore || k <= 0 || k > capacity ||
+      m <= 0 || n <= 0 || ldc < n)
+    return 4;
+  int dtype = ((const IntentBrgemmEntry *)restore)->key.a_dt;
+  dnnl_pack_type_t layout;
+  if ((dtype != 0 && dtype != 2) ||
+      dnnl_brgemm_get_B_pack_type(&layout, map_dtype(dtype), map_dtype(dtype)) != dnnl_success ||
+      (layout != dnnl_pack_type_no_trans && !(dtype == 2 && layout == dnnl_pack_type_pack32)))
+    return 1;
+  int pack = layout == dnnl_pack_type_pack32;
+  int64_t depth = k + (pack && (k & 1));
+  const void *plan = intent_brgemm_get(m, n, depth, depth, n, ldc, dtype, dtype, 0);
+  if (!plan)
+    return 1;
+  int64_t bytes = intent_brgemm_scratch_bytes(plan);
+  void *own = NULL, *lhs = NULL, *rhs = NULL;
+  size_t elem = dtype == 2 ? sizeof(uint16_t) : sizeof(float);
+  int32_t status = 2;
+  if (posix_memalign(&lhs, 64, elem * m * depth) ||
+      (pack && posix_memalign(&rhs, 64, elem * depth * n)) ||
+      (bytes > intent_brgemm_scratch_bytes(restore) && posix_memalign(&own, 64, bytes)))
+    goto done;
+  if (dtype == 0)
+    transpose_f32(weights, lhs, k, m, m, depth);
+  else {
+    intent_transpose_bf16(weights, lhs, k, m, m, depth);
+    if (depth != k)
+      for (int64_t i = 0; i < m; ++i)
+        ((uint16_t *)lhs)[i * depth + k] = 0;
+    if (pack)
+      intent_pack_bf16_rows(values, rhs, k, n, n);
+  }
+  status = intent_brgemm_thread_enter(plan);
+  if (!status)
+    status = intent_brgemm_tile(plan, lhs, pack ? rhs : values, out, own ? own : scratch);
+  status |= intent_brgemm_thread_enter(restore);
+done:
+  free(own);
+  free(rhs);
+  free(lhs);
+  return status;
 }

@@ -190,7 +190,10 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   if (!isRvv) {
     // A packed contraction can cover the whole task grain. The CPU decision
     // separately checks score capacity, dot depth and shared-input bounds.
-    caps->orderedMatrixOwners = p.features.count("amx_bf16") ? 256 : 0;
+    caps->orderedMatrixOwners = p.features.count("weft_brgemm_bf16") ||
+                                        p.features.count("weft_brgemm_f32") ||
+                                        p.features.count("weft_brgemm_f16")
+                                    ? 256 : 0;
     caps->dynamicPrefixContraction = caps->orderedMatrixOwners != 0;
     caps->staticCyclicFoldTasks = true;
   }

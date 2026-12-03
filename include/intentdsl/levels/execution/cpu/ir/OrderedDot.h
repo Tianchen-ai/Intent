@@ -4,7 +4,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 
 namespace intentdsl::cpu {
-// A batch of owners supplies adjacent BF16 rows of the left view. The fold
+// A batch of owners supplies adjacent rows of the left view. The fold
 // traverses rows of a common right view. Multiplication therefore gives a
 // [tokens, owners] score panel without narrowing either operand.
 inline int64_t scoreSlotLimit(const RowMachine &machine) {
@@ -38,6 +38,16 @@ inline bool acceptsScoreTile(const RowMachine &machine, int64_t tile,
 struct OrderedDotPanel {
   mlir::Operation *dot, *query, *key;
   int64_t depth, tokens;
+  mlir::Type element;
+
+  llvm::StringRef engine() const {
+    if (element.isBF16())
+      return "onednn-brgemm-bf16";
+    return element.isF16() ? "onednn-brgemm-f16" : "onednn-brgemm-f32";
+  }
+  std::string implementation(const compilerinfra::TargetProfile &p) const {
+    return ("exits/" + p.name + "::" + engine()).str();
+  }
 };
 
 inline std::optional<OrderedDotPanel> orderedDotPanel(mlir::Operation &space,
@@ -88,26 +98,42 @@ inline std::optional<OrderedDotPanel> orderedDotPanel(mlir::Operation &space,
       continue;
     for (auto &dot : loop.getBody()->without_terminator()) {
       if (dot.getName().stripDialect() != "lane_sum" ||
-          (requiresFtz && !intentdsl::kir::permitsBf16Dot(&dot)) ||
           !arith::bitEnumContainsAll(kir::getFastMathFlags(&dot),
                                      arith::FastMathFlags::reassoc))
         continue;
       auto mul = dot.getOperand(0).getDefiningOp<arith::MulFOp>();
-      if (!mul || (requiresFtz && !intentdsl::kir::permitsBf16Dot(mul)))
+      if (!mul || !getElementTypeOrSelf(mul.getType()).isF32())
         continue;
       Operation *q = nullptr, *k = nullptr;
       int64_t depth = 0;
+      Type element;
       for (Value v : mul.getOperands()) {
         auto ext = v.getDefiningOp<arith::ExtFOp>();
-        auto *read = ext ? ext.getIn().getDefiningOp() : nullptr;
+        auto *read = (ext ? ext.getIn() : v).getDefiningOp();
         if (!read || read->getName().stripDialect() != "slice_read")
           continue;
         auto arg = dyn_cast<BlockArgument>(read->getOperand(0));
         auto mt = arg ? dyn_cast<MemRefType>(arg.getType()) : MemRefType{};
-        if (!mt || !mt.getElementType().isBF16() || mt.getRank() < 2 ||
+        if (!mt || mt.getRank() < 2 ||
             read->getAttrOfType<IntegerAttr>("axis").getInt() !=
                 mt.getRank() - 1)
           continue;
+        Type t = mt.getElementType();
+        if ((!t.isF16() && !t.isBF16() && !t.isF32()) || (element && element != t))
+          continue;
+        if (requiresFtz && t.isBF16()) {
+          if (!kir::permitsBf16Dot(&dot) || !kir::permitsBf16Dot(mul))
+            continue;
+        } else if (t.isF32()) {
+          // Widened f16 products are exact in f32. For f32*f32 the FMA
+          // also needs the product's contract permission.
+          auto fn = space.getParentOfType<func::FuncOp>();
+          if (!compilerinfra::hasFastMath(mul, arith::FastMathFlags::contract) &&
+              (mul.getFastmath() != arith::FastMathFlags::none ||
+               !fn || fn->hasAttr("kir.strict_numerics") ||
+               fn->getAttrOfType<StringAttr>("kir.fp_contract") != "on"))
+            continue;
+        }
         auto *dims = facts.shapeOf(arg);
         auto *rec = arg.getArgNumber() < facts.arguments.size()
                         ? facts.arguments[arg.getArgNumber()].getAsObject()
@@ -117,7 +143,7 @@ inline std::optional<OrderedDotPanel> orderedDotPanel(mlir::Operation &space,
             strides->size() != dims->size())
           continue;
         int64_t d = dims->back().getAsInteger().value_or(0);
-        if (d < 2 || d % 2 || (depth && depth != d) ||
+        if (d <= 0 || (t.isBF16() && d % 2) || (depth && depth != d) ||
             strides->back().getAsInteger() != 1 ||
             (*strides)[dims->size() - 2].getAsInteger() != d)
           continue;
@@ -149,9 +175,10 @@ inline std::optional<OrderedDotPanel> orderedDotPanel(mlir::Operation &space,
             (*dims)[dims->size() - 2].getAsInteger().value_or(0) >= *tokens)
           k = read;
         depth = d;
+        element = t;
       }
       if (q && k)
-        return OrderedDotPanel{&dot, q, k, depth, *tokens};
+        return OrderedDotPanel{&dot, q, k, depth, *tokens, element};
     }
   }
   return {};
@@ -163,14 +190,8 @@ selectOrderedDot(mlir::Operation &space, const compilerinfra::TargetProfile &p,
   auto *facts = p.services.get<CallFacts>();
   auto *machine = p.services.get<RowMachine>();
   if (!facts || !machine || batch < machine->packedOwners ||
-      batch > std::max(machine->packedOwners, machine->orderedMatrixOwners) ||
-      !p.features.count("amx_bf16"))
+      batch > std::max(machine->packedOwners, machine->orderedMatrixOwners))
     return {};
-  std::string impl = "exits/" + p.name + "::onednn-brgemm-bf16";
-  if (auto err = p.checkImplementation(impl)) {
-    llvm::consumeError(std::move(err));
-    return {};
-  }
   auto panel = orderedDotPanel(space, *facts, axis, batch);
   // Use a whole packed owner vector; amortize each VNNI-pair load across a
   // matrix panel. A four-vector reduction is the minimum wide-slice backend.
@@ -179,6 +200,10 @@ selectOrderedDot(mlir::Operation &space, const compilerinfra::TargetProfile &p,
       panel->depth > 2 * batchScoreSlots / batch || panel->depth < 4 * lanes ||
       panel->depth % lanes || panel->tokens < batch)
     return {};
+  if (auto err = p.checkImplementation(panel->implementation(p))) {
+    llvm::consumeError(std::move(err));
+    return {};
+  }
   return panel;
 }
 } // namespace intentdsl::cpu

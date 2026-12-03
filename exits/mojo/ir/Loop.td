@@ -136,7 +136,8 @@ def MojoBrgemmCall : RowInst<"brgemm_call", [DeclareOpInterfaceMethods<MemoryEff
 }
 def MojoFoldGemm : RowInst<"fold_gemm", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments=(ins Index:$plan, Index:$scratch, AnyType:$lhs, AnyType:$rhs, AnyType:$output,
-      I64Attr:$rows, I64Attr:$cols, I64Attr:$depth, I64Attr:$lda, I64Attr:$ldb, I64Attr:$add_c);
+      Optional<Index>:$active_rows, I64Attr:$rows, I64Attr:$cols,
+      I64Attr:$depth, I64Attr:$lda, I64Attr:$ldb, I64Attr:$add_c);
   let results=(outs I32:$status);
 }
 def MojoCheckStatus : RowInst<"check_status"> {

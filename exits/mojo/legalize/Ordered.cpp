@@ -1865,6 +1865,33 @@ struct OrderedLowerer {
           argArray(view, "cpu.strides").asArrayRef().take_front(coords.size()));
     };
     Value q = lanes[0].lookup(p.query->getOperand(0));
+    if (!p.element.isBF16()) {
+      // Rows are contiguous by the panel proof. Pack the RHS according to
+      // the layout required by the installed oneDNN ISA for this dtype.
+      auto ptr = [&](Operation *read) {
+        return makeOp(b, loc, "ptr_offset",
+                      {lanes[0].lookup(read->getOperand(0)), address(read, 0)},
+                      {b.getIndexType()})->getResult(0);
+      };
+      auto i64 = [&](StringRef name, int64_t value) {
+        return b.getNamedAttr(name, b.getI64IntegerAttr(value));
+      };
+      SmallVector<Value> args{brgHandle, brgScratch, ptr(p.key), ptr(p.query), dots};
+      if (!matchPattern(loop.getUpperBound(), m_Constant())) {
+        materializeScalarLanes(loop.getUpperBound(), lanes);
+        args.push_back(lanes.front().lookup(loop.getUpperBound()));
+      }
+      Value rc = makeOp(b, loc, "fold_gemm", args,
+                        {b.getI32Type()},
+                        {i64("rows", p.tokens), i64("cols", batch),
+                         i64("depth", p.depth), i64("lda", p.depth),
+                         i64("ldb", p.depth), i64("add_c", 0),
+                         b.getNamedAttr("ci.implementation", b.getStringAttr(
+                              p.element.isF16() ? "exits/mojo::f16-fold-gemm"
+                                                : "exits/mojo::f32-fold-gemm"))})->getResult(0);
+      makeOp(b, loc, "check_status", {rc});
+      return;
+    }
     SmallVector<Value> rowBase;
     for (int i = 0; i < batch; ++i)
       rowBase.push_back(address(p.query, i));
@@ -2167,14 +2194,17 @@ struct OrderedLowerer {
             }
             auto view = candVRead->getOperand(0);
             coords.push_back(lb);
-            auto base = makeAddr(b, loc, packedValues, coords,
+            bool packed = dotPanel->element.isBF16();
+            Value table = packed ? packedValues : lanes[0].lookup(view);
+            auto base = makeAddr(b, loc, table, coords,
                                  argArray(view, "cpu.strides")
                                      .asArrayRef()
                                      .take_front(coords.size()));
-            auto ptr = makeOp(b, loc, "ptr_offset", {packedValues, base},
+            auto ptr = makeOp(b, loc, "ptr_offset", {table, base},
                               {b.getIndexType()})
                            ->getResult(0);
-            makeOp(
+            if (packed)
+              makeOp(
                 b, loc, "transpose_weights", {tokenWeights, weights, span}, {},
                 {b.getNamedAttr("columns", b.getI64IntegerAttr(batch)),
                  b.getNamedAttr("pitch", b.getI64IntegerAttr(dotPanel->tokens)),
@@ -2188,7 +2218,7 @@ struct OrderedLowerer {
             b.setInsertionPointToStart(guarded.elseBlock());
             emitZeroWideAccBuf();
             b.setInsertionPointToStart(guarded.thenBlock());
-            auto args = SmallVector<Value>{weights, ptr,       wideAccBuf,
+            auto args = SmallVector<Value>{packed ? weights : tokenWeights, ptr, wideAccBuf,
                                            span,    brgHandle, brgScratch};
             auto status =
                 makeOp(
@@ -2200,7 +2230,10 @@ struct OrderedLowerer {
                      b.getNamedAttr("ldc", b.getI64IntegerAttr(accStride)),
                      b.getNamedAttr(
                          "ci.implementation",
-                         b.getStringAttr("exits/mojo::bf16-value-prefix"))})
+                         b.getStringAttr(packed ? "exits/mojo::bf16-value-prefix"
+                                               : dotPanel->element.isF16()
+                                                   ? "exits/mojo::f16-value-prefix"
+                                                   : "exits/mojo::f32-value-prefix"))})
                     ->getResult(0);
             makeOp(b, loc, "check_status", {status});
           } else if (accExtent == 64 && lanes.size() == 16) {
@@ -2838,7 +2871,7 @@ struct OrderedLowerer {
           if (valuePanel && op.hasAttr("cpu.pv_engine")) {
             auto *splat = betaOrig.getDefiningOp();
             auto ext = splat->getOperand(0).getDefiningOp<arith::ExtFOp>();
-            auto raw = getBatchVec(ext.getIn(), lanes);
+            auto raw = getBatchVec(ext ? ext.getIn() : splat->getOperand(0), lanes);
             Value offset = makeAddr(b, loc, tokenWeights, {off}, {batch});
             makeOp(b, loc, "store_slice", {tokenWeights, offset, raw});
           } else if (vecActive && wideBatchSplats.count(betaOrig)) {
@@ -3321,6 +3354,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     lowerer.valuePanel = value;
   }
   bool pv = bool(lowerer.valuePanel);
+  bool packedPV = pv && panel->element.isBF16();
   bool checkFinite =
       pv && llvm::any_of(space.getRegion(0).front(), [](Operation &op) {
         return op.getName().getStringRef() == "cpu.all_finite";
@@ -3442,8 +3476,10 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     ownerFn->setAttr("brgemm", b.getUnitAttr());
     lowerer.brgHandle = fnBb.addArgument(b.getIndexType(), loc);
     lowerer.brgScratch = fnBb.addArgument(b.getIndexType(), loc);
-    if (pv) {
+    if (packedPV || checkFinite) {
       ownerFn->setAttr("packed_values", b.getUnitAttr());
+      if (!packedPV)
+        ownerFn->setAttr("value_type", TypeAttr::get(panel->element));
       lowerer.packedValues = fnBb.addArgument(b.getIndexType(), loc);
       if (checkFinite) {
         ownerFn->setAttr("check_finite", b.getUnitAttr());
@@ -3461,11 +3497,13 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
                      b.getNamedAttr("count", b.getI64IntegerAttr(count))})
           ->getResult(0);
     };
-    lowerer.packedQueries = buffer(b.getBF16Type(), batch * panel->depth);
+    if (panel->element.isBF16())
+      lowerer.packedQueries = buffer(b.getBF16Type(), batch * panel->depth);
     lowerer.dots = buffer(b.getF32Type(), batch * panel->tokens);
     if (pv) {
-      lowerer.weights = buffer(b.getBF16Type(), batch * panel->tokens);
-      lowerer.tokenWeights = buffer(b.getBF16Type(), batch * panel->tokens);
+      if (packedPV)
+        lowerer.weights = buffer(b.getBF16Type(), batch * panel->tokens);
+      lowerer.tokenWeights = buffer(panel->element, batch * panel->tokens);
     }
   }
 
@@ -3968,23 +4006,29 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
             b.getNamedAttr(
                 "dtype",
                 b.getI64IntegerAttr(
-                    foldPlan && !foldPlan->base.nativeBf16 ? 2 : 1)),
+                    foldPlan ? (foldPlan->base.nativeBf16 ? 1 : 2)
+                             : panel->element.isF32() ? 0 : panel->element.isF16() ? 2 : 1)),
             b.getNamedAttr("depth",
                            b.getI64IntegerAttr(foldPlan ? foldPlan->base.depth
                                                         : panel->depth))});
   }
-  if (pv) {
+  if (packedPV || checkFinite) {
     auto &value = *lowerer.valuePanel;
     cFn->setAttr("packed_values", b.getUnitAttr());
     auto arg = cast<BlockArgument>(value.read->getOperand(0));
+    if (!packedPV)
+      cFn->setAttr("borrowed_values", b.getUnitAttr());
     auto *pack = makeOp(b, loc, "pack_value_table", {}, {},
            {b.getNamedAttr("ci.implementation",
-                           b.getStringAttr("exits/mojo::pack-bf16-rows")),
+                           b.getStringAttr(packedPV ? "exits/mojo::pack-bf16-rows"
+                                                   : "exits/mojo::check-value-rows")),
             b.getNamedAttr("slot", b.getI64IntegerAttr(arg.getArgNumber())),
             b.getNamedAttr("rows",
                            b.getI64IntegerAttr(value.elements / value.columns)),
             b.getNamedAttr("columns", b.getI64IntegerAttr(value.columns)),
             b.getNamedAttr("plane_rows", b.getI64IntegerAttr(value.tokens))});
+    if (!packedPV)
+      pack->setAttr("value_type", TypeAttr::get(panel->element));
     if (checkFinite)
       pack->setAttr("check_finite", b.getUnitAttr());
   }
@@ -4013,7 +4057,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   auto *invoke = makeOp(b, loc, "c_owner_call", {}, {}, callAttrs);
   if (brg)
     invoke->setAttr("brgemm", b.getUnitAttr());
-  if (pv)
+  if (packedPV || checkFinite)
     invoke->setAttr("packed_values", b.getUnitAttr());
   if (checkFinite)
     invoke->setAttr("check_finite", b.getUnitAttr());

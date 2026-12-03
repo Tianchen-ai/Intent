@@ -193,8 +193,8 @@ LogicalResult verifyOwnerGrain(func::FuncOp fn, Operation &space,
        fn->getAttrOfType<StringAttr>("kir.normalization") != "online-eligible"))
     return space.emitError(
         "online normalization requires a permitted contraction chain");
-  auto implId = Builder(fn.getContext())
-                    .getStringAttr("exits/" + p.name + "::onednn-brgemm-bf16");
+  auto implId = dotPanel ? StringAttr::get(fn.getContext(), dotPanel->implementation(p))
+                         : StringAttr{};
   auto valueWidth = space.getAttrOfType<IntegerAttr>("cpu.value_width");
   auto valuePanel = valueWidth && dotPanel
                         ? orderedValuePanel(space, *facts, *dotPanel)
@@ -340,7 +340,7 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
           return false;
         for (unsigned i = 0; i < 2; ++i) {
           auto ext = mul->getOperand(i).getDefiningOp<arith::ExtFOp>();
-          auto *read = ext ? ext.getIn().getDefiningOp() : nullptr;
+          auto *read = (ext ? ext.getIn() : mul->getOperand(i)).getDefiningOp();
           if (!read || read->getName().stripDialect() != "slice_read")
             continue;
           Value view = read->getOperand(0);
@@ -640,7 +640,7 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
                   : std::nullopt;
     auto pv = qk ? orderedValuePanel(space, *p.services.get<CallFacts>(), *qk)
                  : std::nullopt;
-    auto engine = b.getStringAttr("exits/" + p.name + "::onednn-brgemm-bf16");
+    auto engine = qk ? b.getStringAttr(qk->implementation(p)) : StringAttr{};
     if (!pv || !pv->supported(p) || pv->columns != valueWidth.getInt() ||
         qk->dot->getAttr("cpu.panel_engine") != engine ||
         space
@@ -939,7 +939,7 @@ void ownerTasks(Unit &u) {
               retained.getInt() < panel->tokens)) ||
             (brg &&
              (!retained ||
-              d.getAs<StringAttr>("engine") != "onednn-brgemm-bf16" || !panel ||
+              !panel || d.getAs<StringAttr>("engine") != panel->engine() ||
               !tile ||
               !cpu::acceptsScoreTile(*p.services.get<cpu::RowMachine>(),
                                      tile.getInt(), panel->tokens, online))) ||
@@ -1238,14 +1238,14 @@ void ownerTasks(Unit &u) {
             return err;
         v->add->setAttr(
             "cpu.pv_engine",
-            b.getStringAttr("exits/" + p.name + "::onednn-brgemm-bf16"));
+            b.getStringAttr(panel->implementation(p)));
         o->setAttr("cpu.value_width", b.getI64IntegerAttr(v->columns));
         if (cpu::allowsWorkerOutputFtz(*o, p))
           o->setAttr("cpu.worker_output_ftz", b.getUnitAttr());
       }
       panel->dot->setAttr(
           "cpu.panel_engine",
-          b.getStringAttr("exits/" + p.name + "::onednn-brgemm-bf16"));
+          b.getStringAttr(panel->implementation(p)));
     }
     if (auto geometry = cpu::orderedGeometry(*o, p))
       o->setAttr("cpu.vector_panel", geometry);

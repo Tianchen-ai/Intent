@@ -1160,9 +1160,12 @@ struct OrderedLowerer {
           auto weights = sel(validScores, expWeight(delta, zeroS, scoreMatTy, maskMatTy),
                              zeroS, scoreMatTy);
           massVec = reduceOp(weights, "add", 1, vecBTy);
-          auto narrowedTy = scoreMatTy;
-          narrowedTy.replace(narrowedTy.find("<f32,") + 1, 3, scalarType(*plan.weightRoundType));
-          auto narrow = castOp(weights, narrowedTy);
+          auto narrow = weights;
+          if (plan.weightRoundType) {
+            auto narrowedTy = scoreMatTy;
+            narrowedTy.replace(narrowedTy.find("<f32,") + 1, 3, scalarType(*plan.weightRoundType));
+            narrow = castOp(weights, narrowedTy);
+          }
           SmallVector<Value> coordinates;
           for (auto [pos, c] : llvm::enumerate(plan.vCoords))
             if (int64_t(pos) != plan.vTokCoordPos)
@@ -4533,7 +4536,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     if (!lo || *lo != 0 || !tiledPlan.hasCausal || tiledPlan.hasLowerBound ||
         !tiledPlan.causalInclusive ||
         tiledPlan.causalBoundVal != srcBb.getArgument(tiledPlan.innerAx) ||
-        !tiledPlan.scoreEngine || !tiledPlan.valueEngine || !tiledPlan.weightRoundType ||
+        !tiledPlan.scoreEngine || !tiledPlan.valueEngine ||
         tiledPlan.valueWidth != tiledPlan.DV || batch % 2 || tiledPlan.KExt % batch ||
         maxStaticIndexVal(fn, tiledPlan.loop1.getUpperBound()) != tiledPlan.KExt)
       return space.emitError("prefix contraction requires an aligned causal panel with complete value width");

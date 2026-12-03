@@ -1989,9 +1989,11 @@ TerminalPrinter mojoMatrixPrinter() {
             params.push_back(bArgs[base + 3] +
                              ": Pointer[UInt8,MutUntrackedOrigin]");
           }
-          if (view.attrOfType<UnitAttr>("packed_values"))
-            params.push_back(bArgs[base + 4] +
-                             ": Pointer[BFloat16,MutUntrackedOrigin]");
+          if (view.attrOfType<UnitAttr>("packed_values")) {
+            auto elem = view.attrOfType<TypeAttr>("value_type");
+            auto name = elem ? mojoScalarType(elem.getValue()) : "BFloat16";
+            params.push_back(bArgs[base + 4] + ": Pointer[" + name + ",MutUntrackedOrigin]");
+          }
           if (view.attrOfType<UnitAttr>("check_finite"))
             params.push_back(bArgs[base + 5] + ": Int32");
           c.line("@export(\"owner_task\")");
@@ -2056,6 +2058,20 @@ TerminalPrinter mojoMatrixPrinter() {
                auto rows = number("rows"), cols = number("columns"),
                     plane = number("plane_rows");
                bool check = bool(view.attrOfType<UnitAttr>("check_finite"));
+               if (auto elem = view.attrOfType<TypeAttr>("value_type")) {
+                 bool half = elem.getValue().isF16();
+                 std::string word = half ? "uint16_t" : "uint32_t";
+                 std::string mask = half ? "0x7c00u" : "0x7f800000u";
+                 c.line("const void *vp=a" + number("slot") + ";");
+                 c.line("int32_t nonfinite=0;");
+                 c.line("#pragma omp parallel for num_threads(workers) schedule(static) if(workers>1) reduction(|:nonfinite)");
+                 c.line("for (int64_t i=0; i<" + rows + "LL*" + cols + "; ++i) {");
+                 c.line("    " + word + " bits;");
+                 c.line("    __builtin_memcpy(&bits,(const char*)vp+i*sizeof(bits),sizeof(bits));");
+                 c.line("    nonfinite |= (bits & " + mask + ") == " + mask + ";");
+                 c.line("}");
+                 return llvm::Error::success();
+               }
                c.line("uint16_t *vp=(uint16_t*)malloc(sizeof(uint16_t)*" + rows +
                       "LL*" + cols + ");");
                c.line("if (!vp) return 2;");
@@ -2074,14 +2090,33 @@ TerminalPrinter mojoMatrixPrinter() {
       PrintRule::format("external_call[\"intent_transpose_bf16\", "
                         "NoneType]($0,$1,Int64($2),Int64({columns}),Int64({"
                         "columns}),Int64({pitch}))");
-  rules["mojo_row.value_prefix"] =
-      PrintRule::format("var $r0=external_call[\"intent_brgemm_bf16_prefix\", "
-                        "Int32]($0,$1,$2,Int64({rows}),Int64({columns}),Int64($"
-                        "3),Int64({lda}),Int64({ldc}),$4,$5)");
-  rules["mojo_row.fold_gemm"] = PrintRule::format(
-      "var $r0 = external_call[\"intent_fold_brgemm\", "
-      "Int32]($0,$1,$2,$3,$4,Int64({rows}),Int64({cols}),Int64({depth}),Int64({"
-      "lda}),Int64({ldb}),Int32({add_c}))");
+  enterLocal("mojo_row.value_prefix", [](const LocalOpView &view, PrintContext &c) {
+    auto impl = view.attrOfType<StringAttr>("ci.implementation");
+    auto callee = impl == "exits/mojo::bf16-value-prefix" ? "intent_brgemm_bf16_prefix"
+                                                         : "intent_brgemm_value_panel";
+    auto number = [&](StringRef name) {
+      return std::to_string(view.attrOfType<IntegerAttr>(name).getInt());
+    };
+    auto a = view.operands();
+    c.line("var " + view.result(0).str() + "=external_call[\"" + callee +
+           "\", Int32](" + a[0] + "," + a[1] + "," + a[2] + ",Int64(" +
+           number("rows") + "),Int64(" + number("columns") + "),Int64(" + a[3] +
+           "),Int64(" + number("lda") + "),Int64(" + number("ldc") + ")," +
+           a[4] + "," + a[5] + ")");
+    return llvm::Error::success();
+  });
+  enterLocal("mojo_row.fold_gemm", [](const LocalOpView &view, PrintContext &c) {
+    auto a = view.operands();
+    auto attr = [&](StringRef key) {
+      return std::to_string(view.attrOfType<IntegerAttr>(key).getInt());
+    };
+    auto rows = a.size() > 5 ? a[5] : attr("rows");
+    c.line("var " + view.result(0).str() + " = external_call[\"intent_fold_brgemm\", Int32](" +
+           llvm::join(ArrayRef(a).take_front(5), ",") + ",Int64(" + rows + "),Int64(" +
+           attr("cols") + "),Int64(" + attr("depth") + "),Int64(" + attr("lda") +
+           "),Int64(" + attr("ldb") + "),Int32(" + attr("add_c") + "))");
+    return llvm::Error::success();
+  });
   rules["mojo_row.owner_brgemm_plan"] = PrintRule::format(
       "const void *bh = "
       "intent_brgemm_get({rows},{cols},{depth},{depth},{cols},{cols},{dtype},{"
@@ -2173,7 +2208,7 @@ TerminalPrinter mojoMatrixPrinter() {
         } else if (at == PrintPoint::BeginBlock) {
           c.indent++;
         } else if (at == PrintPoint::EndBlock) {
-          if (view.attrOfType<UnitAttr>("packed_values"))
+          if (view.attrOfType<UnitAttr>("packed_values") && !view.attrOfType<UnitAttr>("borrowed_values"))
             c.line("free(vp);");
           c.line(view.attrOfType<UnitAttr>("brgemm") ? "return status;"
                                                      : "return 0;");

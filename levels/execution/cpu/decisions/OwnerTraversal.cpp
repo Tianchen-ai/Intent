@@ -403,7 +403,8 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                           row.getDictionary(b.getContext()),
                           {"exclusive-output"}});
           if (selectedPanel && batch >= maximum) {
-            row.set("engine", b.getStringAttr("onednn-brgemm-bf16"));
+            row.set("engine", b.getStringAttr(selectedPanel->engine()));
+            auto implementation = selectedPanel->implementation(p);
             auto base = id + "-scores-brgemm";
             int64_t width =
                 p.services.get<intentdsl::cpu::RowMachine>()->orderedDotTokens;
@@ -420,7 +421,7 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
             int64_t limit = width ? 4 : 1;
             if (online) {
               // Both input panels and the live C tile share private L2.
-              int64_t bytes = sizeof(uint16_t) *
+              int64_t bytes = (selectedPanel->element.getIntOrFloatBitWidth() / 8) *
                               (selectedPanel->depth + value->columns) * width;
               int64_t room = machine.l2CacheBytes -
                              int64_t(sizeof(float)) * batch * value->columns;
@@ -440,7 +441,7 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                               "shared-interval-owners",
                               row.getDictionary(b.getContext()),
                               {"exclusive-output"},
-                              {"exits/" + p.name + "::onednn-brgemm-bf16"}});
+                              {implementation}});
               if (value && value->supported(p) &&
                   (slots >= selectedPanel->tokens || online || prefix)) {
                 NamedAttrList pv(row);
@@ -461,14 +462,14 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                               b.getI64IntegerAttr(selectedPanel->tokens));
                   cs.push_back({candidate + "-pv-prefix", "shared-interval-owners",
                                 dynamic.getDictionary(b.getContext()), {"exclusive-output"},
-                                {"exits/" + p.name + "::onednn-brgemm-bf16"}});
+                                {implementation}});
                 }
                 if (mult <= 4 && slots >= selectedPanel->tokens)
                   cs.push_back({candidate + "-pv",
                                 "shared-interval-owners",
                                 pv.getDictionary(b.getContext()),
                                 {"exclusive-output"},
-                                {"exits/" + p.name + "::onednn-brgemm-bf16"}});
+                                {implementation}});
                 if (online && selectedPanel->tokens % tile == 0) {
                   // The online fold spans all keys but stores only the current
                   // tile.
@@ -478,7 +479,7 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                                 "shared-interval-owners",
                                 pv.getDictionary(b.getContext()),
                                 {"exclusive-output"},
-                                {"exits/" + p.name + "::onednn-brgemm-bf16"}});
+                                {implementation}});
                 }
               }
             }

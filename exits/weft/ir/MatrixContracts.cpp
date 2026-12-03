@@ -83,11 +83,13 @@ static bool validOrderedBrgemm(mlir::Operation *op, int64_t axis,
           !inWt.getElementType().isF32() || inWt.getDims() != wt.getDims() ||
           inWt.getAxes() != wt.getAxes())
         return false;
-    } else {
+    } else if (!(i == 0 && element == "f32")) {
+      // A full-precision weight tile can feed PV directly from SSA. Its
+      // type and iteration axes describe the same dense register operand.
       return false;
     }
     unsigned red = ids[0] == axis ? 0 : 1;
-    if (!even(dims[red]) || (i && depth != dims[red]))
+    if ((element == "bf16" && !even(dims[red])) || (i && depth != dims[red]))
       return false;
     depth = dims[red];
     freeDims[i] = dims[1 - red];
@@ -377,7 +379,8 @@ void registerWeftMatrixContracts(Unit &u) {
            parent = parent->getParentOp())
         if (parent->getName().getStringRef() == "weft_host.owner_program")
           ownerDot = contractName == "onednn-brgemm-bf16" ||
-                     contractName == "onednn-brgemm-f16";
+                     contractName == "onednn-brgemm-f16" ||
+                     contractName == "onednn-brgemm-f32";
       ArrayRef<int64_t> expectedOver =
           vnniPack > 1 ? ArrayRef<int64_t>(packAxes)
                        : ArrayRef<int64_t>(singleAxis);
