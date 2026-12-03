@@ -1,12 +1,13 @@
 """Dense matrix contractions, batched/ragged GEMMs, triangular solves, and convolutions."""
 
 import intentdsl as I
+from examples._types import Float, Half, BFloat
 
 
 @I.kernel
 def mamba_chunk_state(
-    basis: I.In[I.bf16, ("B", "L", "G", "N")],
-    x: I.In[I.bf16, ("B", "L", "H", "P")],
+    basis: I.In[BFloat, ("B", "L", "G", "N")],
+    x: I.In[BFloat, ("B", "L", "H", "P")],
     dt: I.In[I.f32, ("B", "H", "C", "S")],
     decay: I.In[I.f32, ("B", "H", "C", "S")],
     state: I.Out[I.f32, ("B", "C", "H", "P", "N")],
@@ -23,7 +24,7 @@ def mamba_chunk_state(
                 coeff = I.exp(I.minimum(last - decay[b, h, c, :], I.f32(0))) * dt[b, h, c, :]
                 rhs = I.cast(
                     I.cast(basis[b, lo : lo + width, h // group_size, :], I.f32) * coeff[:, None],
-                    I.bf16,
+                    BFloat,
                 )
                 state[b, c, h, :, :] = I.matmul(
                     x[b, lo : lo + width, h, :], rhs, transpose_lhs=True, acc=I.f32
@@ -31,68 +32,61 @@ def mamba_chunk_state(
 
 
 @I.kernel
-def gemm(lhs: I.In[I.f16, ("M", "K")], rhs: I.In[I.f16, ("K", "N")], out: I.Out[I.f16, ("M", "N")]):
-    result = I.contract(lhs[:, :], rhs[:, :], axes=((1,), (0,)), acc=I.f32)
-    out[:, :] = I.cast(result, I.f16)
+def gemm(lhs: I.In[Half, ("*B", "M", "K")], rhs: I.In[Half, ("*B", "K", "N")], out: I.Out[Half, ("*B", "M", "N")]):
+    result = I.matmul(lhs[..., :, :], rhs[..., :, :], acc=I.f32)
+    out[..., :, :] = I.cast(result, Half)
 
 
 @I.kernel
 def batched_gemm(
-    lhs: I.In[I.bf16, ("B", "M", "K")],
-    rhs: I.In[I.bf16, ("B", "K", "N")],
-    out: I.Out[I.bf16, ("B", "M", "N")],
+    lhs: I.In[BFloat, ("*B", "M", "K")],
+    rhs: I.In[BFloat, ("*B", "K", "N")],
+    out: I.Out[BFloat, ("*B", "M", "N")],
 ):
-    total = I.contract(lhs[:, :, :], rhs[:, :, :], axes=((2,), (1,)), batch=((0,), (0,)), acc=I.f32)
-    out[:, :, :] = I.cast(total, I.bf16)
+    total = I.matmul(lhs[..., :, :], rhs[..., :, :], acc=I.f32)
+    out[..., :, :] = I.cast(total, BFloat)
 
 
 @I.kernel
 def batched_gemm_subnormal_ftz(
-    lhs: I.In[I.bf16, ("B", "M", "K")],
-    rhs: I.In[I.bf16, ("B", "K", "N")],
-    out: I.Out[I.bf16, ("B", "M", "N")],
+    lhs: I.In[BFloat, ("*B", "M", "K")],
+    rhs: I.In[BFloat, ("*B", "K", "N")],
+    out: I.Out[BFloat, ("*B", "M", "N")],
 ):
-    total = I.contract(
-        lhs[:, :, :],
-        rhs[:, :, :],
-        axes=((2,), (1,)),
-        batch=((0,), (0,)),
-        acc=I.f32,
-        allow_subnormal_ftz=True,
-    )
-    out[:, :, :] = I.cast(total, I.bf16)
+    total = I.matmul(lhs[..., :, :], rhs[..., :, :], acc=I.f32, allow_subnormal_ftz=True)
+    out[..., :, :] = I.cast(total, BFloat)
 
 
 @I.kernel
 def ragged_gemm(
-    tokens: I.In[I.f16, ("T", "K")],
+    tokens: I.In[Half, ("T", "K")],
     ends: I.In[I.i32, ("E1",)],
-    banks: I.In[I.f16, ("E", "K", "N")],
-    out: I.Out[I.f16, ("T", "N")],
+    banks: I.In[Half, ("E", "K", "N")],
+    out: I.Out[Half, ("T", "N")],
 ):
     for e in I.parallel(banks.dim(0)):
         lo = I.cast(ends[e], I.index)
         hi = I.cast(ends[e + 1], I.index)
-        out[lo:hi, :] = I.cast(I.matmul(tokens[lo:hi, :], banks[e, :, :], acc=I.f32), I.f16)
+        out[lo:hi, :] = I.cast(I.matmul(tokens[lo:hi, :], banks[e, :, :], acc=I.f32), Half)
 
 
 @I.kernel
 def qkv_projection(
-    x: I.In[I.f16, ("M", "K")],
-    weights: I.In[I.f16, ("P", "K", "N")],
-    out: I.Out[I.f16, ("P", "M", "N")],
+    x: I.In[Half, ("M", "K")],
+    weights: I.In[Half, ("P", "K", "N")],
+    out: I.Out[Half, ("P", "M", "N")],
 ):
     for p in I.parallel(weights.dim(0)):
-        out[p, :, :] = I.cast(I.matmul(x[:, :], weights[p, :, :], acc=I.f32), I.f16)
+        out[p, :, :] = I.cast(I.matmul(x[:, :], weights[p, :, :], acc=I.f32), Half)
 
 
 @I.kernel
 def _expert_projection(
-    x: I.In[I.bf16, ("T", "K")],
+    x: I.In[BFloat, ("T", "K")],
     offsets: I.In[I.i32, ("E1",)],
     routes: I.In[I.i32, ("R",)],
-    weights: I.In[I.bf16, ("E", "N", "K")],
-    out: I.Out[I.bf16, ("T", "Choices", "N")],
+    weights: I.In[BFloat, ("E", "N", "K")],
+    out: I.Out[BFloat, ("T", "Choices", "N")],
 ):
     choices = out.dim(1)
     for e in I.parallel(weights.dim(0)):
@@ -101,31 +95,31 @@ def _expert_projection(
             if (route >= 0) & (route < x.dim(0) * choices):
                 t = route // choices
                 result = I.contract(x[t, :], weights[e, :, :], axes=((0,), (1,)), acc=I.f32)
-                out[t, route % choices, :] = I.cast(result, I.bf16)
+                out[t, route % choices, :] = I.cast(result, BFloat)
 
 
 @I.kernel
 def gemm_nt(
-    lhs: I.In[I.f16, ("M", "K")],
-    rhs: I.In[I.f16, ("N", "K")],
-    out: I.Out[I.f16, ("M", "N")],
+    lhs: I.In[Half, ("M", "K")],
+    rhs: I.In[Half, ("N", "K")],
+    out: I.Out[Half, ("M", "N")],
 ):
     total = I.contract(lhs[:, :], rhs[:, :], axes=((1,), (1,)), acc=I.f32)
-    out[:, :] = I.cast(total, I.f16)
+    out[:, :] = I.cast(total, Half)
 
 
 @I.kernel
 def triangular_solve_copy(
-    rhs: I.In[I.f32, ("B", "N", "K")],
-    x: I.Out[I.f32, ("B", "N", "K")],
+    rhs: I.In[Float, ("B", "N", "K")],
+    x: I.Out[Float, ("B", "N", "K")],
 ):
     x[:, :, :] = rhs[:, :, :]
 
 
 @I.kernel
 def triangular_solve_inplace(
-    l: I.In[I.f32, ("B", "N", "N")],
-    x: I.InOut[I.f32, ("B", "N", "K")],
+    l: I.In[Float, ("B", "N", "N")],
+    x: I.InOut[Float, ("B", "N", "K")],
 ):
     for b in I.parallel(x.dim(0)):
         for col in I.parallel(x.dim(2)):
@@ -138,7 +132,7 @@ def triangular_solve_inplace(
 
 @I.program
 def triangular_solve(l, rhs):
-    x = I.output(I.f32, (rhs.dim(0), rhs.dim(1), rhs.dim(2)))
+    x = I.output(rhs.dtype, (rhs.dim(0), rhs.dim(1), rhs.dim(2)))
     triangular_solve_copy(rhs, x)
     triangular_solve_inplace(l, x)
     return x
@@ -146,10 +140,10 @@ def triangular_solve(l, rhs):
 
 @I.kernel
 def depthwise_conv2d(
-    x: I.In[I.f32, ("B", "C", "H", "W")],
-    weight: I.In[I.f32, ("C", "KH", "KW")],
-    bias: I.In[I.f32, ("C",)],
-    out: I.Out[I.f32, ("B", "C", "H", "W")],
+    x: I.In[Float, ("B", "C", "H", "W")],
+    weight: I.In[Float, ("C", "KH", "KW")],
+    bias: I.In[Float, ("C",)],
+    out: I.Out[Float, ("B", "C", "H", "W")],
 ):
     kh, kw = weight.dim(1), weight.dim(2)
     for b in I.parallel(out.dim(0)):
@@ -161,7 +155,7 @@ def depthwise_conv2d(
                     valid = ((h >= 0) & (h < x.dim(2)))[:, None] & ((w >= 0) & (w < x.dim(3)))[
                         None, :
                     ]
-                    samples = I.gather(x, (b, c, h[:, None], w[None, :]), valid, I.f32(0))
+                    samples = I.gather(x, (b, c, h[:, None], w[None, :]), valid, I.cast(0, Float))
                     out[b, c, r, col] = (
                         I.sum(I.sum(samples * weight[c, :, :], axis=1), axis=0) + bias[c]
                     )
@@ -169,6 +163,6 @@ def depthwise_conv2d(
 
 @I.program
 def expert_projection(x, offsets, routes, weights):
-    out = I.output(I.bf16, (x.dim(0), routes.dim(0) // x.dim(0), weights.dim(1)))
+    out = I.output(x.dtype, (x.dim(0), routes.dim(0) // x.dim(0), weights.dim(1)))
     _expert_projection(x, offsets, routes, weights, out)
     return out

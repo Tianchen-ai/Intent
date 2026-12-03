@@ -18,7 +18,7 @@ UNITS = {BLOCK: ("nodes", "block"), DSA: ("nodes", "dsa"),
          **{f"exits/{b}": ("exits", b) for b in ("triton", "cutile", "bangc")}}
 PROBES = {
     f"{BLOCK}::fold-stripes": ("layer_norm_backward", "triton"),
-    f"{BLOCK}::online-reduction": ("softmax_f32", "cutile"),
+    f"{BLOCK}::online-reduction": ("softmax[f32]", "cutile"),
     f"{BLOCK}::fold-tiles": ("attention", "triton"),
     f"{BLOCK}::encoded-panels": ("awq_int4_gemm", "cutile"),
     f"{BLOCK}::group-reads": ("retention_recurrence", "triton"),
@@ -26,7 +26,7 @@ PROBES = {
     f"{DSA}::reuse-fragments": ("layer_norm_backward", "bangc"),
     "exits/cutile::narrow-address": ("rope", "cutile"),
 }
-KERNELS = ("adamw", "rope", "swiglu", "softmax_f32", "rms_norm_backward",
+KERNELS = ("adamw", "rope", "swiglu", "softmax[f32]", "rms_norm_backward",
            "layer_norm_welford", "layer_norm_backward", "cumsum", "histogram",
            "nonzero", "topk_rows", "gemm", "q4_projection", "awq_int4_gemm",
            "ragged_gemm", "expert_projection", "attention", "paged_decode",

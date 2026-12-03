@@ -79,7 +79,7 @@ def test_all_exits_enforce_strict_typed_terminal_attrs():
 COMPILE_CASES = [
     ("bool_to_f32", bool_to_f32, [(19,), (19,)], {}),
     ("row_pred_to_f32", row_pred_to_f32, [(5, 17), (5,), (5, 17), (5,)], {}),
-    ("relu_f32", examples.relu_f32, [(4, 7), (4, 7)], {}),
+    ("relu", examples.relu, [(4, 7), (4, 7)], {}),
     ("softmax", examples.softmax, [(4, 7), (4, 7)], {}),
     ("layer_norm", examples.layer_norm, [(4, 16), (16,), (16,), (4, 16), None, None], {}),
     ("rms_norm", examples.rms_norm, [(4, 16), (16,), (4, 16), None, None], {}),

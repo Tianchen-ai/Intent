@@ -1,108 +1,93 @@
 """Reductions, normalizations, fused losses, and normalization backward passes."""
 
 import intentdsl as I
+from examples._types import Float, Half, BFloat
 
 
 @I.fn
 def _panel_sum(panel):
-    return I.sum(panel, axis=1, acc=I.f32)
+    return I.sum(panel, axis=-1, acc=I.f32)
 
 
 @I.fn
 def _panel_peak(panel):
-    return I.reduce(panel, axis=1, combine=I.max_num, init=I.neg_inf(I.f32))
+    return I.reduce(panel, axis=-1, combine=I.max_num, init=I.neg_inf(I.f32))
 
 
 @I.fn
 def _row_sum(v):
-    return I.region_fold(v, axis=1, summarize=_panel_sum, combine=I.add,
-                         identity=I.zeros((v.dim(0),), dtype=I.f32))
+    return I.region_fold(v, axis=-1, summarize=_panel_sum, combine=I.add,
+                         identity=I.zeros(v.shape[:-1], dtype=I.f32))
 
 
 @I.fn
 def _row_peak(v):
-    return I.region_fold(v, axis=1, summarize=_panel_peak, combine=I.max_num,
-                         identity=I.full((v.dim(0),), I.neg_inf(I.f32), dtype=I.f32))
+    return I.region_fold(v, axis=-1, summarize=_panel_peak, combine=I.max_num,
+                         identity=I.full(v.shape[:-1], I.neg_inf(I.f32), dtype=I.f32))
 
 
 @I.kernel
-def softmax(x: I.In[I.f16, ("M", "N")], out: I.Out[I.f16, ("M", "N")]):
-    v = I.cast(x[:, :], I.f32)
+def softmax(x: I.In[Half, ("*M", "N")], out: I.Out[Half, ("*M", "N")]):
+    v = I.cast(x[..., :], I.f32)
     m = _row_peak(v)
-    w = I.exp(v - m[:, None])
-    out[:, :] = I.cast(w / I.sum(w, axis=1, acc=I.f32)[:, None], I.f16)
+    w = I.exp(v - m[..., None])
+    out[..., :] = I.cast(w / I.sum(w, axis=-1, acc=I.f32)[..., None], Half)
 
 
 @I.kernel
-def softmax_f32(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-    v = x[:, :]
+def softmax_approximate_div(x: I.In[Half, ("*M", "N")], out: I.Out[Half, ("*M", "N")]):
+    v = I.cast(x[..., :], I.f32)
     m = _row_peak(v)
-    w = I.exp(v - m[:, None])
-    out[:, :] = w / I.sum(w, axis=1, acc=I.f32)[:, None]
-
-
-@I.kernel
-def softmax_approximate_div(x: I.In[I.f16, ("M", "N")], out: I.Out[I.f16, ("M", "N")]):
-    v = I.cast(x[:, :], I.f32)
-    m = _row_peak(v)
-    w = I.exp(v - m[:, None])
-    out[:, :] = I.cast(I.fdiv(w, I.sum(w, axis=1, acc=I.f32)[:, None], approximate=True), I.f16)
-
-
-@I.kernel
-def softmax_f32_approximate_div(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-    v = x[:, :]
-    m = _row_peak(v)
-    w = I.exp(v - m[:, None])
-    out[:, :] = I.fdiv(w, I.sum(w, axis=1, acc=I.f32)[:, None], approximate=True)
+    w = I.exp(v - m[..., None])
+    out[..., :] = I.cast(I.fdiv(w, I.sum(w, axis=-1, acc=I.f32)[..., None], approximate=True), Half)
 
 
 @I.kernel
 def rms_norm(
-    x: I.In[I.f32, ("M", "N")],
-    gain: I.In[I.f32, ("N",)],
-    out: I.Out[I.f32, ("M", "N")],
+    x: I.In[Float, ("*M", "N")],
+    gain: I.In[Float, ("N",)],
+    out: I.Out[Float, ("*M", "N")],
     inv_c: I.f32,
     eps: I.f32,
 ):
-    u = x[:, :]
+    u = I.cast(x[..., :], I.f32)
     s = _row_sum(u * u)
-    out[:, :] = (u * I.rsqrt(s * inv_c + eps)[:, None]) * gain[:]
+    out[..., :] = I.cast((u * I.rsqrt(s * inv_c + eps)[..., None]) * I.cast(gain[:], I.f32), Float)
 
 
 @I.kernel
 def layer_norm(
-    x: I.In[I.f32, ("R", "C")],
-    gain: I.In[I.f32, ("C",)],
-    offset: I.In[I.f32, ("C",)],
-    out: I.Out[I.f32, ("R", "C")],
+    x: I.In[Float, ("*R", "C")],
+    gain: I.In[Float, ("C",)],
+    offset: I.In[Float, ("C",)],
+    out: I.Out[Float, ("*R", "C")],
     inv_width: I.f32,
     epsilon: I.f32,
 ):
-    v = x[:, :]
+    v = I.cast(x[..., :], I.f32)
     mean = _row_sum(v) * inv_width
-    second = I.sum(v * v, axis=1, acc=I.f32) * inv_width
+    second = I.sum(v * v, axis=-1, acc=I.f32) * inv_width
     variance = second - mean * mean
-    out[:, :] = (v - mean[:, None]) * I.rsqrt(variance + epsilon)[:, None] * gain[:] + offset[:]
+    out[..., :] = I.cast((v - mean[..., None]) * I.rsqrt(variance + epsilon)[..., None] * I.cast(gain[:], I.f32) + I.cast(offset[:], I.f32), Float)
 
 
 @I.kernel
 def fused_add_rms_norm(
-    x: I.In[I.bf16, ("R", "C")],
-    residual: I.In[I.bf16, ("R", "C")],
-    weight: I.In[I.bf16, ("C",)],
-    out: I.Out[I.bf16, ("R", "C")],
-    residual_out: I.Out[I.bf16, ("R", "C")],
+    x: I.In[BFloat, ("R", "C")],
+    residual: I.In[BFloat, ("R", "C")],
+    weight: I.In[BFloat, ("C",)],
+    out: I.Out[BFloat, ("R", "C")],
+    residual_out: I.Out[BFloat, ("R", "C")],
     inv_width: I.f32,
     epsilon: I.f32,
     offset: I.f32,
 ):
     for row in I.parallel(x.dim(0)):
-        rounded = I.cast(I.cast(x[row, :], I.f32) + I.cast(residual[row, :], I.f32), I.bf16)
+        rounded = I.cast(I.cast(x[row, :], I.f32) + I.cast(residual[row, :], I.f32), BFloat)
         v = I.cast(rounded, I.f32)
         scale = I.rsqrt(I.sum(v * v, axis=0, acc=I.f32) * inv_width + epsilon)
         gain = I.cast(weight[:], I.f32) + offset
-        out[row, :] = I.cast(v * scale * gain, I.bf16)
+        out[row, :] = I.cast(v * scale * gain, BFloat)
         residual_out[row, :] = rounded
 
 
@@ -135,12 +120,12 @@ def _moments(samples):
 
 @I.kernel
 def batch_norm_training(
-    x: I.In[I.f16, ("B", "C", "S")],
+    x: I.In[Half, ("B", "C", "S")],
     weight: I.In[I.f32, ("C",)],
     bias: I.In[I.f32, ("C",)],
     moving_mean: I.InOut[I.f32, ("C",)],
     moving_var: I.InOut[I.f32, ("C",)],
-    y: I.Out[I.f16, ("B", "C", "S")],
+    y: I.Out[Half, ("B", "C", "S")],
     mean: I.Out[I.f32, ("C",)],
     inv_std: I.Out[I.f32, ("C",)],
     epsilon: I.f32,
@@ -159,14 +144,14 @@ def batch_norm_training(
         one = I.cast(1.0, I.f32)
         moving_mean[ch] = (one - momentum) * previous_mean + momentum * center
         moving_var[ch] = (one - momentum) * previous_var + momentum * variance * n / (n - one)
-        y[:, ch, :] = I.cast((samples - center) * inv * gain + offset, I.f16)
+        y[:, ch, :] = I.cast((samples - center) * inv * gain + offset, Half)
         mean[ch] = center
         inv_std[ch] = inv
 
 
 @I.program
 def batch_norm(x, weight, bias, moving_mean, moving_var, epsilon, momentum):
-    y = I.output(I.f16, (x.dim(0), x.dim(1), x.dim(2)))
+    y = I.output(x.dtype, (x.dim(0), x.dim(1), x.dim(2)))
     mean = I.output(I.f32, (x.dim(1),))
     inv = I.output(I.f32, (x.dim(1),))
     batch_norm_training(x, weight, bias, moving_mean, moving_var, y, mean, inv, epsilon, momentum)
@@ -175,8 +160,8 @@ def batch_norm(x, weight, bias, moving_mean, moving_var, epsilon, momentum):
 
 @I.kernel
 def merge_affine_gradients(
-    weight_partials: I.In[I.bf16, ("P", "F")],
-    bias_partials: I.In[I.bf16, ("P", "F")],
+    weight_partials: I.In[BFloat, ("P", "F")],
+    bias_partials: I.In[BFloat, ("P", "F")],
     dw: I.Out[I.f32, ("F",)],
     db: I.Out[I.f32, ("F",)],
 ):
@@ -189,14 +174,14 @@ def merge_affine_gradients(
 
 @I.kernel
 def layer_gradient_rows(
-    x: I.In[I.bf16, ("R", "N")],
-    dy: I.In[I.bf16, ("R", "N")],
-    gain: I.In[I.bf16, ("N",)],
+    x: I.In[BFloat, ("R", "N")],
+    dy: I.In[BFloat, ("R", "N")],
+    gain: I.In[BFloat, ("N",)],
     mean: I.In[I.f32, ("R",)],
     inv: I.In[I.f32, ("R",)],
-    dx: I.Out[I.bf16, ("R", "N")],
-    wp: I.InOut[I.bf16, ("Buckets", "N")],
-    bp: I.InOut[I.bf16, ("Buckets", "N")],
+    dx: I.Out[BFloat, ("R", "N")],
+    wp: I.InOut[BFloat, ("Buckets", "N")],
+    bp: I.InOut[BFloat, ("Buckets", "N")],
     inverse_width: I.f32,
 ):
     for bucket in I.parallel(wp.dim(0)):
@@ -212,19 +197,19 @@ def layer_gradient_rows(
             weighted = weight * grad
             center = I.sum(weighted, axis=0, acc=I.f32) * inverse_width
             projection = I.sum(normalized * weighted, axis=0, acc=I.f32) * inverse_width
-            dx[r, col] = I.cast((weighted - center - normalized * projection) * rs, I.bf16)
-            weight_term = I.cast(grad * normalized, I.bf16)
-            weight_sum = I.cast(I.cast(weight_sum, I.f32) + I.cast(weight_term, I.f32), I.bf16)
-            bias_sum = I.cast(I.cast(bias_sum, I.f32) + grad, I.bf16)
+            dx[r, col] = I.cast((weighted - center - normalized * projection) * rs, BFloat)
+            weight_term = I.cast(grad * normalized, BFloat)
+            weight_sum = I.cast(I.cast(weight_sum, I.f32) + I.cast(weight_term, I.f32), BFloat)
+            bias_sum = I.cast(I.cast(bias_sum, I.f32) + grad, BFloat)
         wp[bucket, col] = weight_sum
         bp[bucket, col] = bias_sum
 
 
 @I.program
 def layer_norm_backward(x, dy, gain, mean, inv, inverse_width, buckets: I.Constexpr[I.index] = 128):
-    dx = I.output(I.bf16, (x.dim(0), x.dim(1)))
-    wp = I.workspace(I.bf16, (buckets, x.dim(1)))
-    bp = I.workspace(I.bf16, (buckets, x.dim(1)))
+    dx = I.output(x.dtype, (x.dim(0), x.dim(1)))
+    wp = I.workspace(x.dtype, (buckets, x.dim(1)))
+    bp = I.workspace(x.dtype, (buckets, x.dim(1)))
     dw = I.output(I.f32, (x.dim(1),))
     db = I.output(I.f32, (x.dim(1),))
     I.fill(wp, 0)
@@ -236,12 +221,12 @@ def layer_norm_backward(x, dy, gain, mean, inv, inverse_width, buckets: I.Conste
 
 @I.kernel
 def group_input_gradient(
-    x: I.In[I.f16, ("B", "C", "S")],
-    dy: I.In[I.f16, ("B", "C", "S")],
-    gain: I.In[I.f16, ("C",)],
-    mean: I.In[I.f16, ("B", "G")],
-    inv: I.In[I.f16, ("B", "G")],
-    dx: I.Out[I.f16, ("B", "C", "S")],
+    x: I.In[Half, ("B", "C", "S")],
+    dy: I.In[Half, ("B", "C", "S")],
+    gain: I.In[Half, ("C",)],
+    mean: I.In[Half, ("B", "G")],
+    inv: I.In[Half, ("B", "G")],
+    dx: I.Out[Half, ("B", "C", "S")],
     inv_count: I.f32,
 ):
     width = x.dim(1) // mean.dim(1)
@@ -255,17 +240,17 @@ def group_input_gradient(
             grad = I.cast(dy[b, lo:hi, :], I.f32) * I.cast(gain[lo:hi, None], I.f32)
             a = I.sum(I.sum(grad, axis=1), axis=0) * inv_count
             bproj = I.sum(I.sum(z * grad, axis=1), axis=0) * inv_count
-            dx[b, lo:hi, :] = I.cast((grad - a - z * bproj) * I.cast(inv[b, g], I.f32), I.f16)
+            dx[b, lo:hi, :] = I.cast((grad - a - z * bproj) * I.cast(inv[b, g], I.f32), Half)
 
 
 @I.kernel
 def group_affine_gradient(
-    x: I.In[I.f16, ("B", "C", "S")],
-    dy: I.In[I.f16, ("B", "C", "S")],
-    mean: I.In[I.f16, ("B", "G")],
-    inv: I.In[I.f16, ("B", "G")],
-    dw: I.Out[I.f16, ("C",)],
-    db: I.Out[I.f16, ("C",)],
+    x: I.In[Half, ("B", "C", "S")],
+    dy: I.In[Half, ("B", "C", "S")],
+    mean: I.In[Half, ("B", "G")],
+    inv: I.In[Half, ("B", "G")],
+    dw: I.Out[Half, ("C",)],
+    db: I.Out[Half, ("C",)],
 ):
     width = x.dim(1) // mean.dim(1)
     for c in I.parallel(x.dim(1)):
@@ -274,15 +259,15 @@ def group_affine_gradient(
             inv[:, g, None], I.f32
         )
         grad = I.cast(dy[:, c, :], I.f32)
-        dw[c] = I.cast(I.sum(I.sum(z * grad, axis=1), axis=0), I.f16)
-        db[c] = I.cast(I.sum(I.sum(grad, axis=1), axis=0), I.f16)
+        dw[c] = I.cast(I.sum(I.sum(z * grad, axis=1), axis=0), Half)
+        db[c] = I.cast(I.sum(I.sum(grad, axis=1), axis=0), Half)
 
 
 @I.program
 def group_norm_backward(x, dy, gain, mean, inv, inv_count):
-    dx = I.output(I.f16, (x.dim(0), x.dim(1), x.dim(2)))
-    dw = I.output(I.f16, (x.dim(1),))
-    db = I.output(I.f16, (x.dim(1),))
+    dx = I.output(x.dtype, (x.dim(0), x.dim(1), x.dim(2)))
+    dw = I.output(x.dtype, (x.dim(1),))
+    db = I.output(x.dtype, (x.dim(1),))
     group_input_gradient(x, dy, gain, mean, inv, dx, inv_count)
     group_affine_gradient(x, dy, mean, inv, dw, db)
     return dx, dw, db
@@ -290,11 +275,11 @@ def group_norm_backward(x, dy, gain, mean, inv, inv_count):
 
 @I.kernel
 def dropout_norm_forward(
-    x: I.In[I.bf16, ("M", "N")],
-    residual: I.In[I.bf16, ("M", "N")],
-    gain: I.In[I.bf16, ("N",)],
-    normalized: I.Out[I.bf16, ("M", "N")],
-    summed: I.Out[I.bf16, ("M", "N")],
+    x: I.In[BFloat, ("M", "N")],
+    residual: I.In[BFloat, ("M", "N")],
+    gain: I.In[BFloat, ("N",)],
+    normalized: I.Out[BFloat, ("M", "N")],
+    summed: I.Out[BFloat, ("M", "N")],
     seed: I.u64,
     keep: I.f32,
     scale: I.f32,
@@ -307,24 +292,24 @@ def dropout_norm_forward(
         active = I.cast(keep > uniform, I.f32)
         value = I.cast(
             I.cast(x[row, :], I.f32) * active * scale + I.cast(residual[row, :], I.f32),
-            I.bf16,
+            BFloat,
         )
         z = I.cast(value, I.f32)
         inv = I.rsqrt(I.sum(z * z, axis=0, acc=I.f32) * inv_n + eps)
-        y = I.cast(z * inv * (I.cast(gain[:], I.f32) + bias), I.bf16)
+        y = I.cast(z * inv * (I.cast(gain[:], I.f32) + bias), BFloat)
         normalized[row, :] = y
         summed[row, :] = value
 
 
 @I.kernel
 def dropout_norm_backward(
-    x: I.In[I.bf16, ("M", "N")],
-    residual: I.In[I.bf16, ("M", "N")],
-    gain: I.In[I.bf16, ("N",)],
-    dy: I.In[I.bf16, ("M", "N")],
-    carry: I.In[I.bf16, ("M", "N")],
-    dx: I.Out[I.bf16, ("M", "N")],
-    dr: I.Out[I.bf16, ("M", "N")],
+    x: I.In[BFloat, ("M", "N")],
+    residual: I.In[BFloat, ("M", "N")],
+    gain: I.In[BFloat, ("N",)],
+    dy: I.In[BFloat, ("M", "N")],
+    carry: I.In[BFloat, ("M", "N")],
+    dx: I.Out[BFloat, ("M", "N")],
+    dr: I.Out[BFloat, ("M", "N")],
     seed: I.u64,
     keep: I.f32,
     scale: I.f32,
@@ -337,23 +322,23 @@ def dropout_norm_backward(
         active = I.cast(keep > uniform, I.f32)
         rounded = I.cast(
             I.cast(x[row, :], I.f32) * active * scale + I.cast(residual[row, :], I.f32),
-            I.bf16,
+            BFloat,
         )
         z = I.cast(rounded, I.f32)
         wdy = I.cast(dy[row, :], I.f32) * (I.cast(gain[:], I.f32) + bias)
         inv = I.rsqrt(I.sum(z * z, axis=0, acc=I.f32) * inv_n + eps)
         dot = I.sum(wdy * z, axis=0, acc=I.f32) * inv_n
         dz = wdy * inv - z * (inv * inv * inv) * dot + I.cast(carry[row, :], I.f32)
-        dx[row, :] = I.cast(dz * active * scale, I.bf16)
-        dr[row, :] = I.cast(dz, I.bf16)
+        dx[row, :] = I.cast(dz * active * scale, BFloat)
+        dr[row, :] = I.cast(dz, BFloat)
 
 
 @I.program
 def dropout_residual_rms_norm(x, residual, gain, dy, carry, seed, keep, scale, inv_n, eps, bias):
-    y = I.output(I.bf16, (x.dim(0), x.dim(1)))
-    summed = I.output(I.bf16, (x.dim(0), x.dim(1)))
-    dx = I.output(I.bf16, (x.dim(0), x.dim(1)))
-    dr = I.output(I.bf16, (x.dim(0), x.dim(1)))
+    y = I.output(x.dtype, (x.dim(0), x.dim(1)))
+    summed = I.output(x.dtype, (x.dim(0), x.dim(1)))
+    dx = I.output(x.dtype, (x.dim(0), x.dim(1)))
+    dr = I.output(x.dtype, (x.dim(0), x.dim(1)))
     dropout_norm_forward(x, residual, gain, y, summed, seed, keep, scale, inv_n, eps, bias)
     dropout_norm_backward(x, residual, gain, dy, carry, dx, dr, seed, keep, scale, inv_n, eps, bias)
     return y, summed, dx, dr
@@ -361,52 +346,52 @@ def dropout_residual_rms_norm(x, residual, gain, dy, carry, seed, keep, scale, i
 
 @I.kernel
 def cross_entropy(
-    logits: I.In[I.bf16, ("M", "V")],
-    targets: I.In[I.i32, ("M",)],
-    grad_loss: I.In[I.f32, ("M",)],
-    loss: I.Out[I.f32, ("M",)],
-    grad_logits: I.Out[I.bf16, ("M", "V")],
+    logits: I.In[BFloat, ("*M", "V")],
+    targets: I.In[I.i32, ("*M",)],
+    grad_loss: I.In[I.f32, ("*M",)],
+    loss: I.Out[I.f32, ("*M",)],
+    grad_logits: I.Out[BFloat, ("*M", "V")],
 ):
-    for r in I.parallel(logits.dim(0)):
+    for r in I.parallel(logits.shape[:-1]):
         v = I.cast(logits[r, :], I.f32)
         peak = I.reduce(v, axis=0, combine=I.max_num, init=-I.inf)
         mass = I.exp(v - peak)
         denom = I.sum(mass, axis=0)
         t = I.cast(targets[r], I.index)
         loss[r] = peak + I.log(denom) - v[t]
-        cols = I.indices(I.domain(0, logits.dim(1)))
-        grad_logits[r, :] = I.cast((mass / denom - I.cast(cols == t, I.f32)) * grad_loss[r], I.bf16)
+        cols = I.indices(I.domain(0, logits.dim(-1)))
+        grad_logits[r, :] = I.cast((mass / denom - I.cast(cols == t, I.f32)) * grad_loss[r], BFloat)
 
 
 @I.kernel
 def log_softmax_kl(
-    logits: I.In[I.f32, ("M", "V")],
-    target: I.In[I.f32, ("M", "V")],
-    log_probs: I.Out[I.f32, ("M", "V")],
-    kl: I.Out[I.f32, ("M",)],
+    logits: I.In[Float, ("*M", "V")],
+    target: I.In[Float, ("*M", "V")],
+    log_probs: I.Out[Float, ("*M", "V")],
+    kl: I.Out[Float, ("*M",)],
 ):
-    for r in I.parallel(logits.dim(0)):
-        v = logits[r, :]
+    for r in I.parallel(logits.shape[:-1]):
+        v = I.cast(logits[r, :], I.f32)
         m = I.reduce(v, axis=0, combine=I.max_num, init=-I.inf)
         lp = v - (m + I.log(I.sum(I.exp(v - m), axis=0)))
-        log_probs[r, :] = lp
-        p = target[r, :]
-        kl[r] = I.sum(I.select(p > 0, p * (I.log(p) - lp), I.f32(0)), axis=0)
+        log_probs[r, :] = I.cast(lp, Float)
+        p = I.cast(target[r, :], I.f32)
+        kl[r] = I.cast(I.sum(I.select(p > 0, p * (I.log(p) - lp), I.f32(0)), axis=0), Float)
 
 
 @I.kernel
 def layer_norm_welford(
-    x: I.In[I.f32, ("R", "C")],
-    gain: I.In[I.f32, ("C",)],
-    offset: I.In[I.f32, ("C",)],
-    out: I.Out[I.f32, ("R", "C")],
+    x: I.In[Float, ("*R", "C")],
+    gain: I.In[Float, ("C",)],
+    offset: I.In[Float, ("C",)],
+    out: I.Out[Float, ("*R", "C")],
     epsilon: I.f32,
 ):
-    for row in I.parallel(x.dim(0)):
-        v = x[row, :]
+    for row in I.parallel(x.shape[:-1]):
+        v = I.cast(x[row, :], I.f32)
         count, center, spread = _moments(v)
         variance = spread / I.cast(count, I.f32)
-        out[row, :] = (v - center) * I.rsqrt(variance + epsilon) * gain[:] + offset[:]
+        out[row, :] = I.cast((v - center) * I.rsqrt(variance + epsilon) * I.cast(gain[:], I.f32) + I.cast(offset[:], I.f32), Float)
 
 
 @I.fn
@@ -419,20 +404,20 @@ def _norm_rotate(src, weight, cosine, sine, dst, inv_d, eps):
                 n = u * I.rsqrt(I.sum(u * u, axis=0) * inv_d + eps) * I.cast(weight[:], I.f32)
                 c = I.cast(cosine[t, :], I.f32)
                 s = I.cast(sine[t, :], I.f32)
-                dst[b, h, t, :half] = I.cast(n[:half] * c - n[half:] * s, I.bf16)
-                dst[b, h, t, half:] = I.cast(n[half:] * c + n[:half] * s, I.bf16)
+                dst[b, h, t, :half] = I.cast(n[:half] * c - n[half:] * s, dst.dtype)
+                dst[b, h, t, half:] = I.cast(n[half:] * c + n[:half] * s, dst.dtype)
 
 
 @I.kernel
 def qk_norm_rope(
-    q: I.In[I.bf16, ("B", "HQ", "S", "D")],
-    k: I.In[I.bf16, ("B", "HK", "S", "D")],
-    q_weight: I.In[I.bf16, ("D",)],
-    k_weight: I.In[I.bf16, ("D",)],
-    cos: I.In[I.bf16, ("S", "Half")],
-    sin: I.In[I.bf16, ("S", "Half")],
-    q_out: I.Out[I.bf16, ("B", "HQ", "S", "D")],
-    k_out: I.Out[I.bf16, ("B", "HK", "S", "D")],
+    q: I.In[BFloat, ("B", "HQ", "S", "D")],
+    k: I.In[BFloat, ("B", "HK", "S", "D")],
+    q_weight: I.In[BFloat, ("D",)],
+    k_weight: I.In[BFloat, ("D",)],
+    cos: I.In[BFloat, ("S", "Half")],
+    sin: I.In[BFloat, ("S", "Half")],
+    q_out: I.Out[BFloat, ("B", "HQ", "S", "D")],
+    k_out: I.Out[BFloat, ("B", "HK", "S", "D")],
     inv_d: I.f32,
     eps: I.f32,
 ):
@@ -442,38 +427,41 @@ def qk_norm_rope(
 
 @I.kernel
 def rms_norm_input_grad(
-    x: I.In[I.bf16, ("M", "N")],
-    dy: I.In[I.bf16, ("M", "N")],
-    weight: I.In[I.bf16, ("N",)],
-    dx: I.Out[I.bf16, ("M", "N")],
-    rstd: I.Out[I.f32, ("M",)],
+    x: I.In[BFloat, ("*M", "N")],
+    dy: I.In[BFloat, ("*M", "N")],
+    weight: I.In[BFloat, ("N",)],
+    dx: I.Out[BFloat, ("*M", "N")],
+    rstd: I.Out[I.f32, ("*M",)],
     inv_n: I.f32,
     eps: I.f32,
 ):
-    for r in I.parallel(x.dim(0)):
+    for r in I.parallel(x.shape[:-1]):
         u = I.cast(x[r, :], I.f32)
         inv = I.rsqrt(I.sum(u * u, axis=0) * inv_n + eps)
         z = u * inv
         wdy = I.cast(dy[r, :], I.f32) * I.cast(weight[:], I.f32)
-        dx[r, :] = I.cast((wdy - z * (I.sum(wdy * z, axis=0) * inv_n)) * inv, I.bf16)
+        dx[r, :] = I.cast((wdy - z * (I.sum(wdy * z, axis=0) * inv_n)) * inv, BFloat)
         rstd[r] = inv
 
 
 @I.kernel
 def rms_norm_weight_grad(
-    x: I.In[I.bf16, ("M", "N")],
-    dy: I.In[I.bf16, ("M", "N")],
-    rstd: I.In[I.f32, ("M",)],
+    x: I.In[BFloat, ("*M", "N")],
+    dy: I.In[BFloat, ("*M", "N")],
+    rstd: I.In[I.f32, ("*M",)],
     dw: I.Out[I.f32, ("N",)],
 ):
-    dw[:] = I.sum(I.cast(dy[:, :], I.f32) * I.cast(x[:, :], I.f32) * rstd[:, None], axis=0)
+    terms = I.cast(dy[..., :], I.f32) * I.cast(x[..., :], I.f32) * rstd[..., None]
+    for _ in I.static_range(terms.ndim - 1):
+        terms = I.sum(terms, axis=0)
+    dw[:] = terms
 
 
 @I.program
 def rms_norm_backward(x, dy, weight, inv_n, eps):
-    dx = I.output(I.bf16, (x.dim(0), x.dim(1)))
-    rstd = I.workspace(I.f32, (x.dim(0),))
-    dw = I.output(I.f32, (x.dim(1),))
+    dx = I.output(x.dtype, x.shape)
+    rstd = I.workspace(I.f32, x.shape[:-1])
+    dw = I.output(I.f32, (x.dim(-1),))
     rms_norm_input_grad(x, dy, weight, dx, rstd, inv_n, eps)
     rms_norm_weight_grad(x, dy, rstd, dw)
     return dx, dw

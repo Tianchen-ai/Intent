@@ -59,7 +59,7 @@ def test_shared_cpu_boundary(layout):
 def test_independent_cpu_switches(layout, backend):
     opts = target_options(backend)
     opts["arguments"] = [dict(shape=[5, 8], strides=[8, 1], alias_group=i) for i in range(2)]
-    source = I.canonical_ir(OBJECTS["relu_f32"])
+    source = I.canonical_ir(OBJECTS["relu"], dimensions={"Half": "f32"})
     components = set(switches(layout, "levels/execution/cpu"))
 
     def executed(handle):

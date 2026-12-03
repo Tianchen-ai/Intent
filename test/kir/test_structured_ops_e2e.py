@@ -121,7 +121,7 @@ OWNER_CASES = [
     (search, [(7,), (1,)], {}),
     (insertion_top_k, [(3, 7), (3, 4), (3, 4)], {}),
     (examples.index_add_accumulate, [(7,), (7, 3), (5, 3)], {}),
-    (examples.relu_f32, [(4, 7), (4, 7)], {}),
+    (examples.relu, [(4, 7), (4, 7)], {}),
     (examples.embedding, [(9, 3), (7,), (7, 3)], {}),
     (examples.softmax, [(4, 7), (4, 7)], {}),
     (examples.count_partitions, [(17,), (3, 5)], {"span": 8}),

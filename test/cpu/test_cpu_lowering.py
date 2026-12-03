@@ -1289,7 +1289,7 @@ def test_riscv_weft_target_profiles(
         else:
             assert "zvfbfmin" not in tgt.info.march.split("_")
 
-        root = I.canonical_ir(examples.softmax_f32)
+        root = I.canonical_ir(examples.softmax, dimensions={"Half": "f32"})
         compile_opts = dict(
             opts,
             arguments=[

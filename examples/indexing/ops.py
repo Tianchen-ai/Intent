@@ -1,6 +1,7 @@
 """Indexing, gather/scatter, histogram, compaction, routing, and sparse operators."""
 
 import intentdsl as I
+from examples._types import Float, BFloat
 
 
 @I.kernel
@@ -75,10 +76,10 @@ def moe_alignment_into(
 
 @I.kernel
 def nonzero(
-    values: I.In[I.f32, ("M", "N")], indices: I.Out[I.i32, ("M", "N")], counts: I.Out[I.i32, ("M",)]
+    values: I.In[Float, ("M", "N")], indices: I.Out[I.i32, ("M", "N")], counts: I.Out[I.i32, ("M",)]
 ):
     for r in I.parallel(values.dim(0)):
-        keep = values[r, :] != I.f32(0)
+        keep = values[r, :] != I.cast(0, Float)
         ones = I.cast(keep, I.i32)
         ranks = I.cumsum(ones, axis=0, inclusive=False)
         cols = I.indices(I.domain(0, values.dim(1)))
@@ -89,7 +90,7 @@ def nonzero(
 
 @I.kernel
 def count_partitions(
-    samples: I.In[I.f32, ("N",)],
+    samples: I.In[Float, ("N",)],
     counts: I.Out[I.i32, ("P", "B")],
     span: I.Constexpr[I.index] = 8192,
 ):
@@ -152,14 +153,14 @@ def histogram_from_indices(samples, bin_count, span: I.Constexpr[I.index] = 8192
 
 
 @I.kernel
-def cumsum(values: I.In[I.f32, ("M", "N")], prefix: I.Out[I.f32, ("M", "N")]):
-    for row in I.parallel(values.dim(0)):
+def cumsum(values: I.In[Float, ("*M", "N")], prefix: I.Out[Float, ("*M", "N")]):
+    for row in I.parallel(values.shape[:-1]):
         prefix[row, :] = I.cumsum(values[row, :], axis=0)
 
 
 @I.kernel
 def embedding(
-    table: I.In[I.bf16, ("V", "D")], ids: I.In[I.i64, ("T",)], output: I.Out[I.bf16, ("T", "D")]
+    table: I.In[BFloat, ("V", "D")], ids: I.In[I.i64, ("T",)], output: I.Out[BFloat, ("T", "D")]
 ):
     for t in I.parallel(ids.dim(0)):
         output[t, :] = table[I.cast(ids[t], I.index), :]
@@ -169,56 +170,56 @@ def embedding(
 def _csr_spmv(
     offsets: I.In[I.i32, ("R1",)],
     indices: I.In[I.i32, ("Z",)],
-    data: I.In[I.f32, ("Z",)],
-    x: I.In[I.f32, ("C",)],
-    y: I.Out[I.f32, ("R",)],
+    data: I.In[Float, ("Z",)],
+    x: I.In[Float, ("C",)],
+    y: I.Out[Float, ("R",)],
 ):
     for r in I.parallel(y.dim(0)):
         lo = I.cast(offsets[r], I.index)
         hi = I.cast(offsets[r + 1], I.index)
         members = I.indices(I.domain(lo, hi))
         columns = I.gather(indices, members, True, I.i32(0))
-        values = I.gather(data, members, True, I.f32(0))
-        y[r] = I.sum(values * I.gather(x, columns, True, I.f32(0)), axis=0)
+        values = I.gather(data, members, True, I.cast(0, Float))
+        y[r] = I.sum(values * I.gather(x, columns, True, I.cast(0, Float)), axis=0)
 
 
 @I.kernel
 def _jagged_mean(
-    values: I.In[I.f32, ("T", "D")], offsets: I.In[I.i32, ("B1",)], output: I.Out[I.f32, ("B", "D")]
+    values: I.In[Float, ("T", "D")], offsets: I.In[I.i32, ("B1",)], output: I.Out[Float, ("B", "D")]
 ):
     for b in I.parallel(output.dim(0)):
         lo = I.cast(offsets[b], I.index)
         hi = I.cast(offsets[b + 1], I.index)
-        output[b, :] = I.sum(values[lo:hi, :], axis=0) / I.cast(hi - lo, I.f32)
+        output[b, :] = I.sum(values[lo:hi, :], axis=0) / I.cast(hi - lo, Float)
 
 
 @I.kernel
 def embedding_bag_rows(
-    table: I.In[I.f32, ("V", "D")],
+    table: I.In[Float, ("V", "D")],
     indices: I.In[I.i32, ("T",)],
     offsets: I.In[I.i32, ("O",)],
-    out: I.Out[I.f32, ("B", "D")],
+    out: I.Out[Float, ("B", "D")],
 ):
     for b in I.parallel(out.dim(0)):
         lo = I.cast(offsets[b], I.index)
         hi = I.cast(offsets[b + 1], I.index)
         ids = indices[lo:hi]
         features = I.indices(I.domain(0, table.dim(1)))
-        rows = I.gather(table, (ids[:, None], features[None, :]), True, I.f32(0))
-        out[b, :] = I.sum(rows, axis=0) / I.cast(I.maximum(hi - lo, 1), I.f32)
+        rows = I.gather(table, (ids[:, None], features[None, :]), True, I.cast(0, Float))
+        out[b, :] = I.sum(rows, axis=0) / I.cast(I.maximum(hi - lo, 1), Float)
 
 
 @I.program
 def embedding_bag(table, indices, offsets):
-    out = I.output(I.f32, (offsets.dim(0) - 1, table.dim(1)))
+    out = I.output(table.dtype, (offsets.dim(0) - 1, table.dim(1)))
     embedding_bag_rows(table, indices, offsets, out)
     return out
 
 
 @I.kernel
 def index_add_copy(
-    base: I.In[I.f32, ("M", "D")],
-    out: I.Out[I.f32, ("M", "D")],
+    base: I.In[Float, ("M", "D")],
+    out: I.Out[Float, ("M", "D")],
 ):
     for row in I.parallel(base.dim(0)):
         out[row, :] = base[row, :]
@@ -227,19 +228,19 @@ def index_add_copy(
 @I.kernel
 def index_add_accumulate(
     indices: I.In[I.i32, ("N",)],
-    src: I.In[I.f32, ("N", "D")],
-    out: I.InOut[I.f32, ("M", "D")],
+    src: I.In[Float, ("N", "D")],
+    out: I.InOut[Float, ("M", "D")],
 ):
     rows = indices[:]
     cols = I.indices(I.domain(0, out.dim(1)))
     I.scatter_reduce(
-        out, (rows[:, None], cols[None, :]), src[:, :], valid=True, combine=I.add, init=I.f32(0)
+        out, (rows[:, None], cols[None, :]), src[:, :], valid=True, combine=I.add, init=I.cast(0, Float)
     )
 
 
 @I.program
 def index_add(base, indices, src):
-    out = I.output(I.f32, (base.dim(0), base.dim(1)))
+    out = I.output(base.dtype, (base.dim(0), base.dim(1)))
     index_add_copy(base, out)
     index_add_accumulate(indices, src, out)
     return out
@@ -247,13 +248,13 @@ def index_add(base, indices, src):
 
 @I.kernel
 def _topk_rows(
-    logits: I.In[I.f32, ("M", "V")],
-    values: I.Out[I.f32, ("M", "K")],
+    logits: I.In[Float, ("M", "V")],
+    values: I.Out[Float, ("M", "K")],
     indices: I.Out[I.i32, ("M", "K")],
 ):
     for row in I.parallel(logits.dim(0)):
         k = values.dim(1)
-        best = I.buffer((k,), I.f32, init=-I.inf)
+        best = I.buffer((k,), Float, init=-I.inf)
         order = I.buffer((k,), I.i32, init=-1)
         for col in I.ordered(logits.dim(1)):
             val = logits[row, col]
@@ -316,7 +317,7 @@ def radix_pass(keys, values, divisor, bins: I.Constexpr[I.index] = 256):
 @I.program
 def topk_rows(logits, k: I.Constexpr[I.index] = 8):
     I.require((k >= 0) & (k <= logits.dim(1)))
-    values = I.output(I.f32, (logits.dim(0), k))
+    values = I.output(logits.dtype, (logits.dim(0), k))
     indices = I.output(I.i32, (logits.dim(0), k))
     _topk_rows(logits, values, indices)
     return values, indices
@@ -324,13 +325,13 @@ def topk_rows(logits, k: I.Constexpr[I.index] = 8):
 
 @I.program
 def csr_spmv(offsets, indices, data, x):
-    y = I.output(I.f32, (offsets.dim(0) - 1,))
+    y = I.output(x.dtype, (offsets.dim(0) - 1,))
     _csr_spmv(offsets, indices, data, x, y)
     return y
 
 
 @I.program
 def jagged_mean(values, offsets):
-    output = I.output(I.f32, (offsets.dim(0) - 1, values.dim(1)))
+    output = I.output(values.dtype, (offsets.dim(0) - 1, values.dim(1)))
     _jagged_mean(values, offsets, output)
     return output

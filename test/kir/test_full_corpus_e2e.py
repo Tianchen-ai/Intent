@@ -18,6 +18,7 @@ import intentdsl as I
 from compilerinfra import Compiler
 from conftest import resolve_compiler_library
 from intentdsl.composition import Program
+from intentdsl.signature import bind_view
 from test_examples_canonical import definitions, formals
 from test_elementwise_lowering import target_options
 from test_structured_ops_e2e import compile_package, philox_reference
@@ -27,6 +28,14 @@ from runtime.kir.binding.torch_views import torch_dtype
 F16, BF, F32, INT = torch.float16, torch.bfloat16, torch.float32, torch.int32
 EXITS = ("weft", "mojo", "triton", "cutile", "bangc")
 OBJECTS = {p.id.removeprefix("examples."): p.values[0] for p in definitions()}
+
+# Keep each original numerical case after its dtype-specific definition is merged.
+VARIANT_DTYPES = {
+    **{f"{name}[f32]": (name, F32) for name in ("relu", "softmax", "softmax_approximate_div")},
+    **{f"{name}[bf16]": (name, BF) for name in
+       ("flash_attention_backward", "output_inner_product", "key_value_grad", "query_grad")},
+}
+OBJECTS.update({label: OBJECTS[name] for label, (name, _) in VARIANT_DTYPES.items()})
 
 
 @dataclass
@@ -748,7 +757,10 @@ def make_case(label):
         if isinstance(obj, Program)
         else obj
     )
-    dtype = {"bf16": BF, "f16": F16}.get(formals(kernel)[0]["dtype"], F32)
+    first = formals(kernel)[0]
+    dtype = {"bf16": BF, "f16": F16}.get(first.get("dtype_default", first["dtype"]), F32)
+    if label in VARIANT_DTYPES:
+        dtype = VARIANT_DTYPES[label][1]
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(370)
         for factory in (
@@ -789,9 +801,7 @@ def compile_bangc(compiler, kernel, values):
             constants[arg["name"]] = value
         elif isinstance(value, torch.Tensor):
             facts.append(dict(shape=list(value.shape), strides=list(value.stride())))
-            dims.update(
-                (d, n) for d, n in zip(arg["dims"], value.shape) if isinstance(d, str)
-            )
+            bind_view(arg, {F16: "f16", BF: "bf16", F32: "f32"}.get(value.dtype, arg["dtype"]), value.shape, dims)
         elif isinstance(value, int) and not isinstance(value, bool):
             facts.append({"scalar": value})
         else:

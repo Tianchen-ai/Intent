@@ -1,44 +1,40 @@
 """Elementwise, activation, optimizer, and rotary position operators."""
 
 import intentdsl as I
+from examples._types import Half, BFloat, Float
 
 
 @I.kernel
-def relu(x: I.In[I.f16, ("M", "N")], out: I.Out[I.f16, ("M", "N")]):
-    out[:, :] = I.maximum(x[:, :], I.cast(0.0, I.f16))
+def relu(x: I.In[Half, ("*M", "N")], out: I.Out[Half, ("*M", "N")]):
+    out[..., :] = I.maximum(x[..., :], I.cast(0.0, Half))
 
 
 @I.kernel
-def relu_f32(x: I.In[I.f32, ("M", "N")], out: I.Out[I.f32, ("M", "N")]):
-    out[:, :] = I.maximum(x[:, :], I.cast(0.0, I.f32))
-
-
-@I.kernel
-def transpose(x: I.In[I.f16, ("M", "N")], out: I.Out[I.f16, ("N", "M")]):
+def transpose(x: I.In[Half, ("M", "N")], out: I.Out[Half, ("N", "M")]):
     for row in I.parallel(x.dim(0)):
         out[:, row] = x[row, :]
 
 
 @I.kernel
 def swiglu(
-    gate: I.In[I.bf16, ("M", "N")],
-    up: I.In[I.bf16, ("M", "N")],
-    out: I.Out[I.bf16, ("M", "N")],
+    gate: I.In[BFloat, ("*M", "N")],
+    up: I.In[BFloat, ("*M", "N")],
+    out: I.Out[BFloat, ("*M", "N")],
 ):
-    for row in I.parallel(gate.dim(0)):
+    for row in I.parallel(gate.shape[:-1]):
         x = I.cast(gate[row, :], I.f32)
         one = I.cast(1.0, I.f32)
         sigmoid = I.fdiv(
             one, one + I.exp(I.cast(0.0, I.f32) - x), approximate=True, flush_to_zero=True
         )
-        rounded = I.cast(x * sigmoid, I.bf16)
+        rounded = I.cast(x * sigmoid, BFloat)
         out[row, :] = rounded * up[row, :]
 
 
 @I.kernel
 def dropout(
-    x: I.In[I.f16, ("M", "N")],
-    out: I.Out[I.f16, ("M", "N")],
+    x: I.In[Half, ("M", "N")],
+    out: I.Out[Half, ("M", "N")],
     seed: I.i32,
     probability: I.f32,
     scale: I.f32,
@@ -54,16 +50,16 @@ def dropout(
         c = b ^ (b >> I.cast(4, I.i32))
         u = I.cast(c & I.cast(2147483647, I.i32), I.f32) / I.cast(2147483647.0, I.f32)
         out[row, :] = I.select(
-            u > probability, x[row, :] * I.cast(scale, I.f16), I.cast(0.0, I.f16)
+            u > probability, x[row, :] * I.cast(scale, Half), I.cast(0.0, Half)
         )
 
 
 @I.kernel
 def adamw(
-    g: I.In[I.f32, ("N",)],
-    p: I.InOut[I.f32, ("N",)],
-    m: I.InOut[I.f32, ("N",)],
-    v: I.InOut[I.f32, ("N",)],
+    g: I.In[Float, ("N",)],
+    p: I.InOut[Float, ("N",)],
+    m: I.InOut[Float, ("N",)],
+    v: I.InOut[Float, ("N",)],
     lr: I.f32,
     beta1: I.f32,
     beta2: I.f32,
@@ -74,22 +70,22 @@ def adamw(
 ):
     for i in I.parallel(g.dim(0)):
         one = I.cast(1.0, I.f32)
-        grad = g[i]
-        mean = beta1 * m[i] + (one - beta1) * grad
-        square = beta2 * v[i] + ((one - beta2) * grad) * grad
-        step = (mean / correction1) / (I.sqrt(square / correction2) + eps) + decay * p[i]
-        updated = p[i] - lr * step
-        m[i] = mean
-        v[i] = square
-        p[i] = updated
+        grad = I.cast(g[i], I.f32)
+        mean = beta1 * I.cast(m[i], I.f32) + (one - beta1) * grad
+        square = beta2 * I.cast(v[i], I.f32) + ((one - beta2) * grad) * grad
+        step = (mean / correction1) / (I.sqrt(square / correction2) + eps) + decay * I.cast(p[i], I.f32)
+        updated = I.cast(p[i], I.f32) - lr * step
+        m[i] = I.cast(mean, Float)
+        v[i] = I.cast(square, Float)
+        p[i] = I.cast(updated, Float)
 
 
 @I.kernel
 def rope(
-    q: I.InOut[I.f16, ("B", "HQ", "S", "D")],
-    k: I.InOut[I.f16, ("B", "HK", "S", "D")],
-    cosine: I.In[I.f16, (1, "S", "D")],
-    sine: I.In[I.f16, (1, "S", "D")],
+    q: I.InOut[Half, ("B", "HQ", "S", "D")],
+    k: I.InOut[Half, ("B", "HK", "S", "D")],
+    cosine: I.In[Half, (1, "S", "D")],
+    sine: I.In[Half, (1, "S", "D")],
 ):
     for b in I.parallel(q.dim(0)):
         for t in I.parallel(q.dim(2)):
@@ -110,10 +106,10 @@ def rope(
 
 @I.kernel
 def rotary_embedding_equivalent_index(
-    x: I.In[I.f16, ("R", "D")],
-    c: I.In[I.f16, ("U", "F")],
-    s: I.In[I.f16, ("U", "F")],
-    y: I.Out[I.f16, ("R", 2, "F")],
+    x: I.In[Half, ("R", "D")],
+    c: I.In[Half, ("U", "F")],
+    s: I.In[Half, ("U", "F")],
+    y: I.Out[Half, ("R", 2, "F")],
 ):
     for row in I.parallel(x.dim(0)):
         u = row // (x.dim(0) // c.dim(0))

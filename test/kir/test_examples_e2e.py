@@ -18,7 +18,7 @@ def test_native_host_library_cache(backend):
     if backend == "weft":
         pytest.importorskip("weft_core")
     x = torch.tensor([[-2.0, 1.5, -3.25]])
-    k = I.jit(examples.relu_f32, backend=backend)
+    k = I.jit(examples.relu, backend=backend)
     call = k.prepare(x)
     call.execute()
     torch.testing.assert_close(call.result(), x.relu())
@@ -56,7 +56,7 @@ def test_compiler_rebuild_invalidates_artifact(tmp_path, monkeypatch):
     x = torch.ones(2, 3)
 
     def prepare():
-        jit = I.jit(examples.relu_f32, backend="weft", library=copied)
+        jit = I.jit(examples.relu, backend="weft", library=copied)
         jit.prepare(x)
         return jit.mlir_compiles, jit.disk_cache_hits
 
@@ -83,7 +83,7 @@ def target(request):
     return backend, device
 
 
-@pytest.mark.parametrize("name", ["relu_f32", "softmax", "rms_norm", "layer_norm"])
+@pytest.mark.parametrize("name", ["relu", "softmax", "rms_norm", "layer_norm"])
 def test_rows(target, name):
     backend, device = target
     op = I.jit(getattr(examples, name), backend=backend)
@@ -94,7 +94,7 @@ def test_rows(target, name):
         if name == "softmax":
             x = x.half()
             args, expected = (x,), torch.softmax(x, dim=-1)
-        elif name == "relu_f32":
+        elif name == "relu":
             x = x.T
             args, expected = (x,), x.relu()
         elif name == "rms_norm":

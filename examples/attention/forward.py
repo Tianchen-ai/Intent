@@ -1,6 +1,7 @@
 """Contractions and normalization inside independent query or split owners."""
 
 import intentdsl as I
+from examples._types import Half, BFloat
 
 
 @I.fn
@@ -33,60 +34,60 @@ def _causal_head(q, k, v, scale):
 
 @I.fn
 def _key_peak(scores):
-    return I.reduce(scores, axis=3, combine=I.max_num, init=I.neg_inf(I.f32))
+    return I.reduce(scores, axis=-1, combine=I.max_num, init=I.neg_inf(I.f32))
 
 
 @I.fn
 def _batched_causal(q, k, v, y, scale):
     scores = I.matmul(q, k, transpose_rhs=True, acc=I.f32) * (scale * I.LOG2E)
-    keep = I.indices(scores, axis=2) >= I.indices(scores, axis=3)
+    keep = I.indices(scores, axis=-2) >= I.indices(scores, axis=-1)
     masked = I.select(keep, scores, I.neg_inf(I.f32))
-    initial = I.full((q.dim(0), q.dim(1), q.dim(2)), I.neg_inf(I.f32), dtype=I.f32)
-    peak = I.region_fold(masked, axis=3, summarize=_key_peak, combine=I.max_num, identity=initial)
-    weights = I.select(keep, I.exp2(scores - peak[:, :, :, None], approximate=True,
+    initial = I.full(q.shape[:-1], I.neg_inf(I.f32), dtype=I.f32)
+    peak = I.region_fold(masked, axis=-1, summarize=_key_peak, combine=I.max_num, identity=initial)
+    weights = I.select(keep, I.exp2(scores - peak[..., None], approximate=True,
                                     flush_to_zero=True), 0.0)
-    mass = I.sum(weights, axis=3)
+    mass = I.sum(weights, axis=-1)
     numerator = I.matmul(I.cast(weights, v.dtype), v, acc=I.f32)
     inv = I.select(mass == 0, I.f32(0), I.fdiv(I.f32(1), mass, approximate=True, flush_to_zero=True))
-    y[:, :, :, :] = I.cast(numerator * inv[:, :, :, None], y.dtype)
+    y[..., :] = I.cast(numerator * inv[..., None], y.dtype)
     return (peak + I.log2(mass)) / I.LOG2E
 
 
 @I.kernel
 def attention(
-    q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
-    k: I.In[I.bf16, ("B", "HK", "K", "D")],
-    v: I.In[I.bf16, ("B", "HK", "K", "DV")],
-    y: I.Out[I.bf16, ("B", "HQ", "Q", "DV")],
+    q: I.In[BFloat, ("*B", "HQ", "Q", "D")],
+    k: I.In[BFloat, ("*B", "HK", "K", "D")],
+    v: I.In[BFloat, ("*B", "HK", "K", "DV")],
+    y: I.Out[BFloat, ("*B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
-    if q.dim(1) == k.dim(1):
-        _batched_causal(q[:, :, :, :], k[:, :, :, :], v[:, :, :, :], y, scale)
+    if q.dim(-3) == k.dim(-3):
+        _batched_causal(q[..., :], k[..., :], v[..., :], y, scale)
     else:
-        I.require((k.dim(1) > 0) and (q.dim(1) % k.dim(1) == 0))
-        for b in I.parallel(q.dim(0)):
-            for h in I.parallel(q.dim(1)):
-                kv = h // (q.dim(1) // k.dim(1))
+        I.require((k.dim(-3) > 0) and (q.dim(-3) % k.dim(-3) == 0))
+        for b in I.parallel(q.shape[:-3]):
+            for h in I.parallel(q.dim(-3)):
+                kv = h // (q.dim(-3) // k.dim(-3))
                 result, log2_mass = _causal_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale)
                 y[b, h, :, :] = I.cast(result, y.dtype)
 
 
 @I.kernel
 def _training_head(
-    q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
-    k: I.In[I.bf16, ("B", "HK", "K", "D")],
-    v: I.In[I.bf16, ("B", "HK", "K", "V")],
-    y: I.Out[I.bf16, ("B", "HQ", "Q", "V")],
-    lse: I.Out[I.f32, ("B", "HQ", "Q")],
+    q: I.In[BFloat, ("*B", "HQ", "Q", "D")],
+    k: I.In[BFloat, ("*B", "HK", "K", "D")],
+    v: I.In[BFloat, ("*B", "HK", "K", "V")],
+    y: I.Out[BFloat, ("*B", "HQ", "Q", "V")],
+    lse: I.Out[I.f32, ("*B", "HQ", "Q")],
     scale: I.f32,
 ):
-    if q.dim(1) == k.dim(1):
-        lse_value = _batched_causal(q[:, :, :, :], k[:, :, :, :], v[:, :, :, :], y, scale)
-        lse[:, :, :] = lse_value
+    if q.dim(-3) == k.dim(-3):
+        lse_value = _batched_causal(q[..., :], k[..., :], v[..., :], y, scale)
+        lse[..., :] = lse_value
     else:
-        for b in I.parallel(q.dim(0)):
-            for h in I.parallel(q.dim(1)):
-                kv = h // (q.dim(1) // k.dim(1))
+        for b in I.parallel(q.shape[:-3]):
+            for h in I.parallel(q.dim(-3)):
+                kv = h // (q.dim(-3) // k.dim(-3))
                 result, log2_mass = _causal_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale)
                 y[b, h, :, :] = I.cast(result, y.dtype)
                 lse[b, h, :] = log2_mass / I.LOG2E
@@ -94,8 +95,8 @@ def _training_head(
 
 @I.program
 def attention_training(q, k, v, scale):
-    y = I.output(I.bf16, (q.dim(0), q.dim(1), q.dim(2), v.dim(3)))
-    lse = I.workspace(I.f32, (q.dim(0), q.dim(1), q.dim(2)))
+    y = I.output(q.dtype, q.shape[:-1] + (v.dim(-1),))
+    lse = I.workspace(I.f32, q.shape[:-1])
     _training_head(q, k, v, y, lse, scale)
     return y, I.saved(lse)
 
@@ -147,9 +148,9 @@ def _page_panel(cache, table, origin, positions, kv):
 
 @I.kernel
 def paged_partials(
-    q: I.In[I.f16, ("B", "H", "D")],
-    keys: I.In[I.f16, ("P", "PS", "KV", "D")],
-    values: I.In[I.f16, ("P", "PS", "KV", "V")],
+    q: I.In[Half, ("B", "H", "D")],
+    keys: I.In[Half, ("P", "PS", "KV", "D")],
+    values: I.In[Half, ("P", "PS", "KV", "V")],
     pages: I.In[I.i32, ("BP",)],
     table: I.In[I.i32, ("Entries",)],
     lengths: I.In[I.i32, ("B",)],
@@ -190,19 +191,19 @@ def paged_decode(q, keys, values, pages, table, lengths, cuts, scale):
 
 @I.kernel
 def sliding_window_attention(
-    q: I.In[I.f16, ("B", "HQ", "Q", "D")],
-    k: I.In[I.f16, ("B", "HK", "K", "D")],
-    v: I.In[I.f16, ("B", "HK", "K", "DV")],
-    y: I.Out[I.f16, ("B", "HQ", "Q", "DV")],
+    q: I.In[Half, ("*B", "HQ", "Q", "D")],
+    k: I.In[Half, ("*B", "HK", "K", "D")],
+    v: I.In[Half, ("*B", "HK", "K", "DV")],
+    y: I.Out[Half, ("*B", "HQ", "Q", "DV")],
     scale: I.f32,
     window: I.i32,
 ):
-    rows = I.indices(I.domain(0, q.dim(2)))[:, None]
-    cols = I.indices(I.domain(0, k.dim(2)))[None, :]
+    rows = I.indices(I.domain(0, q.dim(-2)))[:, None]
+    cols = I.indices(I.domain(0, k.dim(-2)))[None, :]
     valid = (cols <= rows) & (cols > rows - I.cast(window, I.index))
-    for b in I.parallel(q.dim(0)):
-        for h in I.parallel(q.dim(1)):
-            kv = h // (q.dim(1) // k.dim(1))
+    for b in I.parallel(q.shape[:-3]):
+        for h in I.parallel(q.dim(-3)):
+            kv = h // (q.dim(-3) // k.dim(-3))
             scores = _scores(q[b, h, :, :], k[b, kv, :, :], scale * I.LOG2E)
             result, logs = _base2_attention(scores, valid, v[b, kv, :, :])
             y[b, h, :, :] = I.cast(result, y.dtype)
@@ -210,18 +211,18 @@ def sliding_window_attention(
 
 @I.kernel
 def alibi_attention(
-    q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
-    k: I.In[I.bf16, ("B", "HK", "K", "D")],
-    v: I.In[I.bf16, ("B", "HK", "K", "DV")],
+    q: I.In[BFloat, ("*B", "HQ", "Q", "D")],
+    k: I.In[BFloat, ("*B", "HK", "K", "D")],
+    v: I.In[BFloat, ("*B", "HK", "K", "DV")],
     slopes: I.In[I.f32, ("HQ",)],
-    y: I.Out[I.bf16, ("B", "HQ", "Q", "DV")],
+    y: I.Out[BFloat, ("*B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
-    rows = I.indices(I.domain(0, q.dim(2)))[:, None]
-    cols = I.indices(I.domain(0, k.dim(2)))[None, :]
-    for b in I.parallel(q.dim(0)):
-        for h in I.parallel(q.dim(1)):
-            kv = h // (q.dim(1) // k.dim(1))
+    rows = I.indices(I.domain(0, q.dim(-2)))[:, None]
+    cols = I.indices(I.domain(0, k.dim(-2)))[None, :]
+    for b in I.parallel(q.shape[:-3]):
+        for h in I.parallel(q.dim(-3)):
+            kv = h // (q.dim(-3) // k.dim(-3))
             scores = _scores(q[b, h, :, :], k[b, kv, :, :], scale) + slopes[h] * I.cast(
                 cols - rows, I.f32
             )
@@ -248,41 +249,41 @@ def _unscaled_head(q, k, v, scale, approximate):
 
 @I.kernel
 def attention_unscaled_max(
-    q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
-    k: I.In[I.bf16, ("B", "HK", "K", "D")],
-    v: I.In[I.bf16, ("B", "HK", "K", "DV")],
-    y: I.Out[I.bf16, ("B", "HQ", "Q", "DV")],
+    q: I.In[BFloat, ("*B", "HQ", "Q", "D")],
+    k: I.In[BFloat, ("*B", "HK", "K", "D")],
+    v: I.In[BFloat, ("*B", "HK", "K", "DV")],
+    y: I.Out[BFloat, ("*B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
-    for b in I.parallel(q.dim(0)):
-        for h in I.parallel(q.dim(1)):
-            kv = h // (q.dim(1) // k.dim(1))
+    for b in I.parallel(q.shape[:-3]):
+        for h in I.parallel(q.dim(-3)):
+            kv = h // (q.dim(-3) // k.dim(-3))
             result = _unscaled_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale, False)
             y[b, h, :, :] = I.cast(result, y.dtype)
 
 
 @I.kernel
 def attention_unscaled_max_approximate_exp(
-    q: I.In[I.bf16, ("B", "HQ", "Q", "D")],
-    k: I.In[I.bf16, ("B", "HK", "K", "D")],
-    v: I.In[I.bf16, ("B", "HK", "K", "DV")],
-    y: I.Out[I.bf16, ("B", "HQ", "Q", "DV")],
+    q: I.In[BFloat, ("*B", "HQ", "Q", "D")],
+    k: I.In[BFloat, ("*B", "HK", "K", "D")],
+    v: I.In[BFloat, ("*B", "HK", "K", "DV")],
+    y: I.Out[BFloat, ("*B", "HQ", "Q", "DV")],
     scale: I.f32,
 ):
-    for b in I.parallel(q.dim(0)):
-        for h in I.parallel(q.dim(1)):
-            kv = h // (q.dim(1) // k.dim(1))
+    for b in I.parallel(q.shape[:-3]):
+        for h in I.parallel(q.dim(-3)):
+            kv = h // (q.dim(-3) // k.dim(-3))
             result = _unscaled_head(q[b, h, :, :], k[b, kv, :, :], v[b, kv, :, :], scale, True)
             y[b, h, :, :] = I.cast(result, y.dtype)
 
 
 @I.kernel
 def retention_recurrence(
-    q: I.In[I.bf16, ("B", "T", "H", "K")],
-    k: I.In[I.bf16, ("B", "T", "H", "K")],
-    v: I.In[I.bf16, ("B", "T", "H", "V")],
+    q: I.In[BFloat, ("B", "T", "H", "K")],
+    k: I.In[BFloat, ("B", "T", "H", "K")],
+    v: I.In[BFloat, ("B", "T", "H", "V")],
     gamma: I.In[I.f32, ("H",)],
-    out: I.Out[I.bf16, ("B", "T", "H", "V")],
+    out: I.Out[BFloat, ("B", "T", "H", "V")],
     final: I.Out[I.f32, ("B", "H", "K", "V")],
     scale: I.f32,
 ):
@@ -296,5 +297,5 @@ def retention_recurrence(
                     query = I.cast(q[batch, time, head, :], I.f32) * scale
                     val = I.cast(v[batch, time, head, feature], I.f32)
                     state = state * decay + key * val
-                    out[batch, time, head, feature] = I.cast(I.sum(query * state, axis=0), I.bf16)
+                    out[batch, time, head, feature] = I.cast(I.sum(query * state, axis=0), BFloat)
                 final[batch, head, :, feature] = state

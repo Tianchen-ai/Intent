@@ -11,7 +11,7 @@ import intentdsl as I
 import examples
 from compilerinfra import Compiler
 from intentdsl.composition import Program
-from intentdsl.signature import signature
+from intentdsl.signature import signature, resolve_signature
 from conftest import resolve_compiler_library
 
 
@@ -118,7 +118,7 @@ def program_inputs(program, n):
             continue
         _, kernel, slots = step
         dims = dimensions(kernel, n)
-        for slot, arg in zip(slots, formals(kernel), strict=True):
+        for slot, arg in zip(slots, resolve_signature(formals(kernel), dims), strict=True):
             if (
                 isinstance(slot, str)
                 and slot in program.signature.parameters
