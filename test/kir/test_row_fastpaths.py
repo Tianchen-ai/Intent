@@ -85,8 +85,8 @@ def formed(kernel, backend):
     for arg in formals(kernel):
         if arg.get("constexpr"):
             continue
-        shape = [sizes.get(s, s) for s in arg["dims"]]
-        dims.update((s, sizes[s]) for s in arg["dims"] if isinstance(s, str))
+        shape = [sizes[s.lstrip("*")] if isinstance(s, str) else s for s in arg["dims"]]
+        dims.update((s, n) for s, n in zip(arg["dims"], shape) if isinstance(s, str))
         facts.append(dict(shape=shape, strides=[math.prod(shape[i+1:]) for i in range(len(shape))])
                      if shape else None)
     options["arguments"] = facts
@@ -113,7 +113,7 @@ def test_wide_scan_has_a_legal_schedule(backend):
     from test_structured_ops_e2e import compile_package
     n = 32769
     package = compile_package(indexing.cumsum, [(2, n), (2, n)], backend,
-                              dimensions={"M": 2, "N": n})
+                              dimensions={"*M": (2,), "N": n})
     assert package["source"]
 
 
@@ -132,7 +132,7 @@ def test_token_folds(kernel, backend):
 @pytest.mark.parametrize("permission", ["ieee", "arcp", "strict", "arcp_ftz"])
 def test_cutile_uniform_tile_division(permission):
     # Exercise the same authored reduction with local division permissions.
-    dims = dict(M=3, V=32768)
+    dims = {"*M": 3, "V": 32768}
     root = I.canonical_ir(norms.cross_entropy, dimensions=dims)
     if permission != "ieee":
         root = root.replace(b'opcode = "fdiv"', b'opcode = "fdiv", fastmath = #arith.fastmath<arcp>')

@@ -3,6 +3,7 @@
 import json
 
 import pytest
+import intentdsl as I
 from compilerinfra import Compiler
 from conftest import resolve_compiler_library
 from test_elementwise_lowering import pointwise_ir, target_options
@@ -41,7 +42,7 @@ def test_bangc_wide_strided_dma():
         Compiler(resolve_compiler_library()) as base,
         base.derive({"exits": {"bangc": {"options": opts}}}) as cc,
     ):
-        data, _ = cc.compile_runtime(base.root_ir(examples.gemm.source), exit="bangc")
+        data, _ = cc.compile_runtime(I.canonical_ir(examples.gemm), exit="bangc")
         src = json.loads(data)["source"]
     assert str(pitch) + "LL" in src
     assert "(long long)(" + str(pitch) + "LL)" in src
@@ -69,7 +70,7 @@ def test_bangc_reads_wide_matrix_on_device():
         Compiler(resolve_compiler_library()) as base,
         base.derive({"exits": {"bangc": {"options": opts}}}) as cc,
     ):
-        p, _ = cc.compile_runtime(base.root_ir(examples.gemm.source), exit="bangc")
+        p, _ = cc.compile_runtime(I.canonical_ir(examples.gemm), exit="bangc")
     a = np.arange(256, dtype=np.float16).reshape(2, 128) % 7
     b = np.ones((128, 64), dtype=np.float16)
     b[:, ::2] *= 2

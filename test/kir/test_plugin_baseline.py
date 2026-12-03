@@ -116,7 +116,8 @@ def bound_target(compiler, backend, shapes, mode):
 def test_attention_panel_selection(compiler, backend, mode):
     q = (2, 8, 256, 64)
     kv = (2, 2, 256, 64)
-    root = I.canonical_ir(examples.attention, dimensions=dict(B=2, HQ=8, HK=2, Q=256, K=256, D=64, DV=64))
+    root = I.canonical_ir(examples.attention, dimensions={"*B": (2,), "HQ": 8, "HK": 2, "Q": 256,
+                                                         "K": 256, "D": 64, "DV": 64})
     with bound_target(compiler, backend, [q, kv, kv, q, None], mode) as cc:
         formed = cc.compile(root, exit=backend, through="block@formed", text=True)
         assert b'"kir.map"' not in formed
