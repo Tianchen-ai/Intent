@@ -724,7 +724,7 @@ struct OrderedLowerer {
                                llvm::function_ref<bool(const APFloat &)> pred) {
       auto c = v ? v.getDefiningOp<arith::ConstantOp>() : arith::ConstantOp{};
       auto fa = c ? dyn_cast<FloatAttr>(c.getValue()) : FloatAttr{};
-      return fa && fa.getType().isF32() && pred(fa.getValue());
+      return fa && pred(fa.getValue());
     };
     auto isNegInfVal = [&](Value v) {
       return isFloatConstPred(
@@ -1215,12 +1215,25 @@ struct OrderedLowerer {
                   // Initialize all loop-carried slots from initArgs.
                   llvm::DenseMap<Operation *, unsigned> outerAccCarryIdx;
                   auto *yieldOp = loop.getBody()->getTerminator();
+                  // OwnerStreams proved each carry is a row reduction or an
+                  // outer-product update. Both accumulate in float on MLU370.
+                  auto outerProduct = [&](unsigned k) -> Operation * {
+                    auto add = yieldOp->getOperand(k).getDefiningOp<arith::AddFOp>();
+                    if (!add)
+                      return nullptr;
+                    Value term = add.getLhs() == loop.getRegionIterArgs()[k]
+                                     ? add.getRhs() : add.getLhs();
+                    auto *producer = term.getDefiningOp();
+                    return producer && producer->getAttrOfType<StringAttr>("dsa.panel_role") == "strip_outer_acc"
+                               ? producer : nullptr;
+                  };
                   for (unsigned k = 0; k < loop.getNumResults(); ++k) {
                     Value initV = loop.getInitArgs()[k];
                     Value iterV = loop.getRegionIterArgs()[k];
                     Value resV = loop.getResult(k);
                     Value cSlot = slotAt(&op, k, b.getF32Type());
-                    if (resV.getType().isF32()) {
+                    Operation *outer = outerProduct(k);
+                    if (!outer) {
                       if (ownerScalars.contains(initV))
                         memcpy1D(cSlot, slotEnv.lookup(initV), cI64(M),
                                  "NRAM2NRAM");
@@ -1246,11 +1259,7 @@ struct OrderedLowerer {
                       }
                       panelFeat[iterV] = F;
                       panelFeat[resV] = F;
-                      Operation *comb = yieldOp->getOperand(k).getDefiningOp();
-                      Value term = comb->getOperand(0) == iterV
-                                       ? comb->getOperand(1)
-                                       : comb->getOperand(0);
-                      outerAccCarryIdx[term.getDefiningOp()] = k;
+                      outerAccCarryIdx[outer] = k;
                     }
                     slotEnv[iterV] = cSlot;
                     slotEnv[resV] = cSlot;
@@ -1294,7 +1303,7 @@ struct OrderedLowerer {
                     Value rhs = comb->getOperand(0) == iterV
                                     ? comb->getOperand(1)
                                     : comb->getOperand(0);
-                    if (loop.getResult(k).getType().isF32()) {
+                    if (!outerProduct(k)) {
                       Value pad = causalPadOf(rhs);
                       if (!pad || (isa<arith::MaxNumFOp>(comb) && !isNegInfVal(pad)) ||
                           (isa<arith::AddFOp>(comb) && !isZeroVal(pad)))
@@ -1894,7 +1903,7 @@ struct OrderedLowerer {
 
                     // Update scalar reduction carries at scf.yield.
                     for (unsigned k = 0; k < loop.getNumResults(); ++k) {
-                      if (!loop.getResult(k).getType().isF32())
+                      if (outerProduct(k))
                         continue;
                       Value iterV = loop.getRegionIterArgs()[k];
                       Value carrySlot = slotAt(&op, k, b.getF32Type());
