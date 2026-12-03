@@ -50,6 +50,40 @@ def test_unify_each_input_into_the_same_bindings():
         I.canonical_ir(row_bias)
 
 
+@I.fn
+def leading_extent(x):
+    return x.dim(0)
+
+
+@I.kernel
+def observed_axis(x: I.In[T, ("*B", "N")], y: I.Out[T, ("*B", "N")]):
+    y[..., :] = x[..., :] + I.cast(leading_extent(x), T)
+
+
+@I.kernel
+def broadcast_into_batch(x: I.In[T, ("*B", "N")], offsets: I.In[T, ("K", "N")],
+                         y: I.Out[T, ("*B", "N")]):
+    y[..., :] = x[..., :] + offsets[:, :]
+
+
+def test_only_independent_batch_axes_are_coalesced():
+    from intentdsl.unified.batch import coalescible
+
+    for kernel, legal in [(clamp, True), (row_bias, True), (observed_axis, False),
+                          (broadcast_into_batch, False)]:
+        node = ast.parse(kernel.source).body[0]
+        assert coalescible(kernel, node, signature(node, dict(kernel.symbols))) == legal
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    x = torch.zeros(3, 5, 7)
+    actual = I.jit(observed_axis, backend="weft").run(x)
+    torch.testing.assert_close(actual, x + 3)
+    bias = torch.arange(35, dtype=x.dtype).reshape(5, 7)
+    actual = I.jit(broadcast_into_batch, backend="weft").run(x, bias)
+    torch.testing.assert_close(actual, x + bias)
+
+
 @pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
 def test_same_jit_accepts_different_dtypes_and_batch_strides(backend):
     import shutil

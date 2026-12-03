@@ -25,11 +25,15 @@ class DType:
             _check_dtype(self.name, self.floating, self.default)
 
 
+class SignatureMismatch(ValueError):
+    """An actual view does not satisfy a declared dtype, shape or rank."""
+
+
 def _check_dtype(name, floating, value):
     if value not in DTYPES:
-        raise ValueError(f"{name}: expected an Intent dtype, got {value!r}")
+        raise SignatureMismatch(f"{name}: expected an Intent dtype, got {value!r}")
     if floating and not (value.startswith("f") or value == "bf16"):
-        raise ValueError(f"{name}: expected a floating-point dtype, got {value}")
+        raise SignatureMismatch(f"{name}: expected a floating-point dtype, got {value}")
 
 
 def bind_view(spec, dtype, shape, bindings):
@@ -38,27 +42,27 @@ def bind_view(spec, dtype, shape, bindings):
     def bind(symbol, value):
         prior = bindings.setdefault(symbol, value)
         if prior != value:
-            raise ValueError(f"{name}: inconsistent binding for {symbol}: expected {prior}, got {value}")
+            raise SignatureMismatch(f"{name}: inconsistent binding for {symbol}: expected {prior}, got {value}")
 
     if "dtype_var" in spec:
         _check_dtype(f"{name} ({spec['dtype_var']})", spec["floating"], dtype)
         bind(spec["dtype_var"], dtype)
     elif dtype != ("i64" if spec["dtype"] == "index" else spec["dtype"]):
-        raise ValueError(f"invalid view for {name}: expected dtype {spec['dtype']}, got {dtype}")
+        raise SignatureMismatch(f"invalid view for {name}: expected dtype {spec['dtype']}, got {dtype}")
     axes = spec["dims"]
     if axes and isinstance(axes[0], str) and axes[0].startswith("*"):
         rank = len(shape) - (len(axes) - 1)
         if rank < 0:
-            raise ValueError(f"invalid view for {name}: expected at least {len(axes)-1} dimensions, got {len(shape)}")
+            raise SignatureMismatch(f"invalid view for {name}: expected at least {len(axes)-1} dimensions, got {len(shape)}")
         bind(axes[0], tuple(shape[:rank]))
         axes, shape = axes[1:], shape[rank:]
     if len(axes) != len(shape):
-        raise ValueError(f"invalid view for {name}: expected rank {len(axes)}, got {len(shape)}")
+        raise SignatureMismatch(f"invalid view for {name}: expected rank {len(axes)}, got {len(shape)}")
     for axis, extent in zip(axes, shape):
         if isinstance(axis, str):
             bind(axis, extent)
         elif axis != extent:
-            raise ValueError(f"{name}: expected dimension {axis}, got {extent}")
+            raise SignatureMismatch(f"{name}: expected dimension {axis}, got {extent}")
 
 
 def expand_dims(axes, bindings):
