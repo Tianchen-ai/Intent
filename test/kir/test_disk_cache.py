@@ -97,7 +97,7 @@ def _available_backends():
     return backends
 
 
-def test_disk_cache_no_recompile_or_reautotune(tmp_path):
+def test_disk_cache_no_recompile_or_reautotune(tmp_path, cuda_device_lock):
     import pytest
 
     backends = _available_backends()
@@ -214,7 +214,7 @@ def test_always_compile_skips_read_and_overwrites_in_place(tmp_path, monkeypatch
         always_compile()
 
 
-def test_always_compile_forces_jit_recompile_in_place(tmp_path):
+def test_always_compile_forces_jit_recompile_in_place(tmp_path, cuda_device_lock):
     import pytest
 
     backends = _available_backends()

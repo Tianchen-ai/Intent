@@ -70,9 +70,9 @@ def test_structural_baseline(compiler, monkeypatch, label, backend, mode):
     run(compiler, monkeypatch, label, backend, mode)
 
 
-@pytest.mark.parametrize("component", PROBES)
-def test_individual_contribution(compiler, monkeypatch, component):
-    label, backend = PROBES[component]
+@pytest.mark.parametrize("component,label,backend", [(name, *case) for name, case in PROBES.items()],
+                         ids=list(PROBES))
+def test_individual_contribution(compiler, monkeypatch, component, label, backend):
     run(compiler, monkeypatch, label, backend, component)
 
 

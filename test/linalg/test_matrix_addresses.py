@@ -38,7 +38,7 @@ def test_wide_scale_offsets(exit_name):
         assert "tl.int64" in source
 
 
-def test_large_scale_stride_on_cuda():
+def test_large_scale_stride_on_cuda(cuda_device_lock):
     """Map only the three scale pages read by a real FP8 slow-path call."""
     from conftest import resolve_compiler_library
     resolve_compiler_library()

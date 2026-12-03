@@ -55,7 +55,7 @@ jobs:
           "$base" -c 'import site; print("import site; " + "; ".join("site.addsitedir(%r)" % p for p in site.getsitepackages()))' > "$site_dir/device-sdk.pth"
           . venv/bin/activate
           python -m pip install ./compilerinfra/python pytest
-          if [[ "$TARGET" == x86 ]]; then
+          if [[ "$TARGET" == x86 || "$TARGET" == gpu ]]; then
             python -m pip install ./compilerinfra/bench
           fi
           cmake -S compilerinfra -B sdk-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
