@@ -10,7 +10,12 @@ _DENORMAL_MODES = ("ieee", "preserve-sign", "positive-zero", "dynamic")
 
 @dataclass(frozen=True)
 class DType:
-    """A view element type bound by name. default is for unbound IR inspection."""
+    """A named view element type. All occurrences bind to the same dtype.
+
+    Use `T = I.DType("T", floating=True)` in view annotations and kernel
+    casts. A default supplies the type for unbound IR inspection and for
+    an output-only type when allocating an implicit result.
+    """
 
     name: str
     floating: bool = False
