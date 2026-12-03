@@ -371,7 +371,41 @@ Value readView(Operation *op) {
 // A chain ending in a scalar store is evaluated completely before that
 // store. Its input slice can be read on demand if no other mutation crosses
 // the chain. A tensor store can interleave individual reads and writes.
-bool consumedBeforeScalarStore(Operation &load) {
+// A pointwise update of an injective slice reads each old element before
+// overwriting that same element. Other views and remapped reads need a snapshot.
+bool samePointwiseSlice(Operation &load, Operation &store, const CallFacts *facts) {
+  if (!facts || load.getName().getStringRef() != "kir.view_load" ||
+      load.getOperand(0) != store.getOperand(0))
+    return false;
+  auto layout = load.getAttrOfType<StringAttr>("layout");
+  if (!layout || store.getAttr("layout") != layout ||
+      layout.getValue().count('a') != 1 ||
+      layout.getValue().find_first_not_of("ia") != StringRef::npos)
+    return false;
+  auto arg = dyn_cast<BlockArgument>(load.getOperand(0));
+  if (!arg || arg.getArgNumber() >= facts->arguments.size())
+    return false;
+  auto *desc = facts->arguments[arg.getArgNumber()].getAsObject();
+  auto *strides = desc ? desc->getArray("strides") : nullptr;
+  size_t axis = layout.getValue().find('a');
+  if (!strides || axis >= strides->size() || !(*strides)[axis].getAsInteger().value_or(0))
+    return false;
+  auto equal = [&](auto &self, Value a, Value b) -> bool {
+    if (a == b) return true;
+    auto *x = a.getDefiningOp(), *y = b.getDefiningOp();
+    if (!x || !y || x->getNumResults() != 1 || y->getNumResults() != 1 ||
+        x->getNumRegions() || y->getNumRegions() ||
+        !isPure(x) || !isPure(y)) return false;
+    return OperationEquivalence::isEquivalentTo(x, y,
+        [&](Value l, Value r) { return success(self(self, l, r)); },
+        nullptr, OperationEquivalence::IgnoreLocations);
+  };
+  auto reads = load.getOperands().drop_front(), writes = store.getOperands().drop_front(2);
+  return llvm::equal(reads, writes, [&](Value a, Value b) { return equal(equal, a, b); });
+}
+
+bool consumedBeforeStore(Operation &load, const CallFacts *facts) {
+  bool pointwise = true;
   DenseSet<Operation *> seen;
   SmallVector<Operation *> queue{&load};
   Operation *store = nullptr;
@@ -381,16 +415,19 @@ bool consumedBeforeScalarStore(Operation &load) {
       if (use->getBlock() != load.getBlock()) return false;
       if (!seen.insert(use).second) continue;
       if (use->getName().getStringRef() == "kir.view_store") {
-        if ((store && store != use) || isa<ShapedType>(use->getOperand(1).getType()))
+        if (store && store != use)
           return false;
         store = use;
-      } else if (isMemoryEffectFree(use) && !use->hasTrait<OpTrait::IsTerminator>())
+      } else if (isMemoryEffectFree(use) && !use->hasTrait<OpTrait::IsTerminator>()) {
+        pointwise &= use->getName().getStringRef() == "kir.map";
         queue.push_back(use);
-      else
+      } else
         return false;
     }
   }
-  if (!store) return false;
+  if (!store || (isa<ShapedType>(store->getOperand(1).getType()) &&
+                 !(pointwise && samePointwiseSlice(load, *store, facts))))
+    return false;
   for (auto it = std::next(load.getIterator()); &*it != store; ++it) {
     auto name = it->getName().getStringRef();
     if (name != "kir.view_load" && name != "kir.gather" && !isMemoryEffectFree(&*it))
@@ -3843,7 +3880,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
             return op.emitError("expected external input");
           // A deferred load can only be scalarized across stores when its
           // captured view is immutable over this execution.
-          if (!consumedBeforeScalarStore(op) && llvm::any_of(base.getUsers(), [](Operation *use) {
+          if (!consumedBeforeStore(op, dialect == "block" && facts ? &*facts : nullptr) &&
+              llvm::any_of(base.getUsers(), [](Operation *use) {
                 auto n = use->getName().getStringRef();
                 return n == "kir.view_store" || n.starts_with("kir.atomic.") ||
                        n.starts_with("kir.scatter_");
