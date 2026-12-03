@@ -333,13 +333,9 @@ LogicalResult verifyTensor(Operation *op) {
   }
   return op->emitOpError("unknown tensor operation");
 }
-LogicalResult contraction(Operation *op) {
-  if (op->getNumOperands() != 2 && op->getNumOperands() != 3)
-    return op->emitOpError("incorrect contraction arity");
-  auto l = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
-  auto r = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
-  if (!l || !r)
-    return op->emitOpError("requires tensor values");
+LogicalResult contraction(tensor_contract op) {
+  auto l = op.getLhs().getType();
+  auto r = op.getRhs().getType();
   if (!numeric(l.getElementType()) || !numeric(r.getElementType()) ||
       isa<FloatType>(l.getElementType()) != isa<FloatType>(r.getElementType()))
     return op->emitOpError(
@@ -370,8 +366,7 @@ LogicalResult contraction(Operation *op) {
   if (!acc || !numeric(acc.getValue()) ||
       shaped(dims, acc.getValue()) != op->getResult(0).getType())
     return op->emitOpError("incorrect free axes or accumulator");
-  if (op->getNumOperands() == 3 &&
-      op->getOperand(2).getType() != op->getResult(0).getType())
+  if (auto init = op.getInit(); init && init.getType() != op.getValue().getType())
     return op->emitOpError("incorrect contraction initializer");
   return success();
 }
@@ -565,6 +560,7 @@ LogicalResult broadcast::verify() { return verifyTensor(*this); }
 LogicalResult full::verify() { return verifyTensor(*this); }
 LogicalResult transpose::verify() { return verifyTensor(*this); }
 LogicalResult join::verify() { return verifyTensor(*this); }
+Value contractionInitializer(Operation *dot) { return cast<tensor_contract>(dot).getInit(); }
 LogicalResult tensor_contract::verify() { return contraction(*this); }
 namespace {
 Type typeAttr(Operation *op, StringRef key) {

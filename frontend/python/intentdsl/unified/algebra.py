@@ -402,7 +402,7 @@ class Algebra:
                 "preserve-sign" if value else "ieee"
             )
         operands = [l, r]
-        if init:
+        if init is not None:
             operands.append(self.expr(init, acc))
         return self.emit("kir.tensor_contract", operands, Type(acc, dims), attrs)
 

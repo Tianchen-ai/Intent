@@ -93,7 +93,12 @@ def Buffer : CanonicalOp<"buffer", [MemoryEffects<[MemAlloc]>]> {
   let results = (outs AnyMemRef:$buffer);
   let hasVerifier = 1;
 }
-foreach name = ["reshape", "broadcast", "full", "transpose", "join", "tensor_contract",
+def Tensor_tensor_contract : CanonicalOp<"tensor_contract", [Pure]> {
+  let arguments = (ins AnyRankedTensor:$lhs, AnyRankedTensor:$rhs, Optional<AnyType>:$init);
+  let results = (outs AnyType:$value);
+  let hasVerifier = 1;
+}
+foreach name = ["reshape", "broadcast", "full", "transpose", "join",
                 "tensor_scaled_contract", "sparse_contract",
                 "random_bits", "philox_uniform"] in {
   def Tensor_#name : CanonicalOp<name, [Pure]> {

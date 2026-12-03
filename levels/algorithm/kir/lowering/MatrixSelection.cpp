@@ -114,7 +114,7 @@ bool selectWindow(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
     if (nonnegativeIndex(store->getOperand(2 + i)) != iv[i] || !matchesExtent(upper[i], dst, i, facts))
       return false;
   auto *dot = store->getOperand(1).getDefiningOp();
-  if (!named(dot, "kir.tensor_contract") || dot->getNumOperands() != 2 ||
+  if (!named(dot, "kir.tensor_contract") || contractionInitializer(dot) ||
       dot->getAttrOfType<DenseI64ArrayAttr>("axes_lhs").asArrayRef() != ArrayRef<int64_t>{1} ||
       dot->getAttrOfType<DenseI64ArrayAttr>("axes_rhs").asArrayRef() != ArrayRef<int64_t>{0} ||
       !dot->getAttrOfType<DenseI64ArrayAttr>("batch_lhs").empty() ||
@@ -416,7 +416,7 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
       return false;
     dot = convert->getOperand(0).getDefiningOp();
   }
-  if (!named(dot, "kir.tensor_contract") || dot->getNumOperands() != 2 ||
+  if (!named(dot, "kir.tensor_contract") || contractionInitializer(dot) ||
       !getElementTypeOrSelf(dot->getResult(0)).isF32())
     return false;
   SmallVector<Value> operands;
@@ -607,7 +607,7 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, c
                                [&](Value x) { return views.contains(x); }))
         return false;
       if (n == "kir.tensor_contract") {
-        if (op.getNumOperands() != 2)
+        if (contractionInitializer(&op))
           return false;
         for (auto [i, side] : llvm::enumerate(sides)) {
           auto type = cast<RankedTensorType>(op.getOperand(i).getType());

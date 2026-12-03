@@ -5,6 +5,7 @@
 #include "mlir/Pass/PassManager.h"
 
 namespace intentdsl::kir {
+mlir::Value contractionInitializer(mlir::Operation *dot);
 // Derive a rectangular owner domain from the publication of pure tensor values.
 mlir::LogicalResult formElementwiseOwners(mlir::func::FuncOp fn,
                                           llvm::StringRef dialect);

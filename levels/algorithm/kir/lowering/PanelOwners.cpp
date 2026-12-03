@@ -1811,9 +1811,10 @@ struct Element {
         return error(dot.getResult(0),
                      "unsupported contraction accumulation type");
     }
+    Value initializer = contractionInitializer(&dot);
     Value initial =
-        dot.getNumOperands() == 3
-            ? get(dot.getOperand(2), output)
+        initializer
+            ? get(initializer, output)
             : Value(b.create<arith::ConstantOp>(loc, b.getZeroAttr(type)));
     auto [left, right] = projectProduct(&dot);
     auto reduction = axes(&dot, "axes_lhs");
@@ -1833,7 +1834,7 @@ struct Element {
          llvm::zip(axes(&dot, "batch_lhs"), axes(&dot, "batch_rhs")))
       checkPair(l, r);
     auto flags = dot.getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
-    if (residentMembers && type.isF32() && dot.getNumOperands() == 2 &&
+    if (residentMembers && type.isF32() && !initializer &&
         reduction.size() == 1 &&
         (!flags || arith::bitEnumContainsAll(flags.getValue(),
                                              arith::FastMathFlags::reassoc))) {

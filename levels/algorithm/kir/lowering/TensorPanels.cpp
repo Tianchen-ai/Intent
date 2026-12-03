@@ -65,7 +65,7 @@ struct ProductAxes {
 };
 std::optional<ProductAxes> matrixProduct(Operation *op) {
   if (!op || op->getName().getStringRef() != "kir.tensor_contract" ||
-      op->getNumOperands() != 2)
+      contractionInitializer(op))
     return {};
   auto axes = [&](StringRef key) {
     return op->getAttrOfType<DenseI64ArrayAttr>(key).asArrayRef();
