@@ -316,7 +316,10 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
                                                         "select", "sqrt", "rsqrt", "exp"}, name);
         if (t.isF64())
           return (target == MathTarget::Triton || target == MathTarget::CuTile) &&
-                 llvm::is_contained(ArrayRef<StringRef>{"cast", "add", "sub", "mul", "fdiv", "sqrt"}, name);
+                 llvm::is_contained(ArrayRef<StringRef>{
+                     "cast", "add", "sub", "mul", "fdiv", "maximum", "minimum",
+                     "maximum_num", "minimum_num", "select", "sqrt", "rsqrt",
+                     "exp", "exp2", "log", "log2", "eq", "ne", "gt", "ge", "lt", "le"}, name);
         return t.isF32() || t.isF16() || t.isBF16() || t.isIndex() ||
                t.isSignlessInteger(32) || t.isSignlessInteger(16) ||
                t.isSignlessInteger(8) || t.isInteger(1) ||
