@@ -1137,7 +1137,7 @@ def test_packed_reduction_simd_fastpath_and_bangc_panel_fold():
         }
         with base.derive({"exits": {"bangc": {"options": bangc_opts}}}) as cc_b:
             sup = cc_b.compile(
-                I.canonical_ir(examples.attention, dimensions={"B": 2, "HQ": 8, "HK": 2, "Q": 256, "K": 256, "D": 64, "DV": 64}),
+                I.canonical_ir(examples.attention, dimensions={"*B": (2,), "HQ": 8, "HK": 2, "Q": 256, "K": 256, "D": 64, "DV": 64}),
                 exit="bangc", through="dsa@supplied", text=True,
             ).decode()
             assert 'dsa.transfers = "panel-fold"' in sup
