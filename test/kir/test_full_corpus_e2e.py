@@ -22,7 +22,7 @@ from intentdsl.signature import bind_view
 from test_examples_canonical import definitions, formals
 from test_elementwise_lowering import target_options
 from test_structured_ops_e2e import compile_package, philox_reference
-from runtime.kir.binding.torch_views import torch_dtype
+from runtime.kir.binding.torch_views import describe_dtype, torch_dtype
 
 
 F16, BF, F32, INT = torch.float16, torch.bfloat16, torch.float32, torch.int32
@@ -31,6 +31,7 @@ OBJECTS = {p.id.removeprefix("examples."): p.values[0] for p in definitions()}
 
 # Keep each original numerical case after its dtype-specific definition is merged.
 VARIANT_DTYPES = {
+    "merge_counts[f32]": ("merge_counts", F32),
     **{f"{name}[f32]": (name, F32) for name in ("relu", "softmax", "softmax_approximate_div")},
     **{f"{name}[bf16]": (name, BF) for name in
        ("flash_attention_backward", "output_inner_product", "key_value_grad", "query_grad")},
@@ -402,7 +403,6 @@ def indexing_case(name, dtype):
         "histogram_from_indices",
         "count_partitions",
         "count_index_parts",
-        "merge_counts_f32",
         "merge_counts",
     ):
         samples = torch.tensor([1.25, -2.0, 1.75, 4.0, 7.0, -0.25, 2.0])
@@ -422,7 +422,7 @@ def indexing_case(name, dtype):
                 (samples, 5, span), bins.float() if name.endswith("indices") else bins
             )
         if name.startswith("merge"):
-            return case((counts,), bins.float() if name.endswith("f32") else bins)
+            return case((counts,), bins.float() if dtype == F32 else bins)
         return case((samples, span), counts)
     offsets, indices = ints([0, 2, 3, 7]), ints([4, 1, 4, 3, 0, 0, 2])
     x = normal(5, 4)
@@ -758,7 +758,7 @@ def make_case(label):
         else obj
     )
     first = formals(kernel)[0]
-    dtype = {"bf16": BF, "f16": F16}.get(first.get("dtype_default", first["dtype"]), F32)
+    dtype = {"i32": INT, "bf16": BF, "f16": F16}.get(first.get("dtype_default", first["dtype"]), F32)
     if label in VARIANT_DTYPES:
         dtype = VARIANT_DTYPES[label][1]
     with torch.random.fork_rng(devices=[]):
@@ -801,7 +801,7 @@ def compile_bangc(compiler, kernel, values):
             constants[arg["name"]] = value
         elif isinstance(value, torch.Tensor):
             facts.append(dict(shape=list(value.shape), strides=list(value.stride())))
-            bind_view(arg, {F16: "f16", BF: "bf16", F32: "f32"}.get(value.dtype, arg["dtype"]), value.shape, dims)
+            bind_view(arg, describe_dtype(value.dtype), value.shape, dims)
         elif isinstance(value, int) and not isinstance(value, bool):
             facts.append({"scalar": value})
         else:

@@ -104,7 +104,7 @@ def paged_mla_decode_partials(
 ):
     logs = I.workspace(I.f32, (q.dim(0), q.dim(1), splits))
     partial = I.workspace(I.f32, (q.dim(0), q.dim(1), splits, q.dim(2)))
-    out = I.output(I.f16, (q.dim(0), q.dim(1), q.dim(2)))
+    out = I.output(q.dtype, q.shape)
     latent_partials(q, qr, latent, rope, pages, table, lengths, logs, partial, scale)
     merge_splits(partial, logs, out)
     return out

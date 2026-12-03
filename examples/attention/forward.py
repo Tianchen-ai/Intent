@@ -25,6 +25,14 @@ def _base2_attention(scores, valid, values):
 
 
 @I.fn
+def _normalized_value(scores, valid, v):
+    peak = I.reduce(I.select(valid, scores, -I.inf), axis=1, combine=I.max_num, init=-I.inf)
+    weights = I.select(valid, I.exp(scores - peak[:, None]), 0.0)
+    probabilities = weights / I.sum(weights, axis=1)[:, None]
+    return I.matmul(probabilities, v, acc=I.f32)
+
+
+@I.fn
 def _causal_head(q, k, v, scale):
     rows = I.indices(I.domain(0, q.dim(0)))
     cols = I.indices(I.domain(0, k.dim(0)))
@@ -105,7 +113,7 @@ def attention_training(q, k, v, scale):
 def merge_splits(
     partial: I.In[I.f32, ("B", "H", "S", "D")],
     lse: I.In[I.f32, ("B", "H", "S")],
-    y: I.Out[I.f16, ("B", "H", "D")],
+    y: I.Out[Half, ("B", "H", "D")],
 ):
     for b in I.parallel(lse.dim(0)):
         for h in I.parallel(lse.dim(1)):
@@ -121,7 +129,7 @@ def merge_splits(
 def merge_log2_splits(
     partial: I.In[I.f32, ("B", "H", "S", "D")],
     lse: I.In[I.f32, ("B", "H", "S")],
-    y: I.Out[I.f16, ("B", "H", "D")],
+    y: I.Out[Half, ("B", "H", "D")],
 ):
     for b in I.parallel(lse.dim(0)):
         for h in I.parallel(lse.dim(1)):
@@ -183,7 +191,7 @@ def paged_partials(
 def paged_decode(q, keys, values, pages, table, lengths, cuts, scale):
     logs = I.workspace(I.f32, (q.dim(0), q.dim(1), (cuts.dim(0) - 1) // q.dim(0)))
     partial = I.workspace(I.f32, (q.dim(0), q.dim(1), (cuts.dim(0) - 1) // q.dim(0), values.dim(3)))
-    y = I.output(I.f16, (q.dim(0), q.dim(1), values.dim(3)))
+    y = I.output(q.dtype, (q.dim(0), q.dim(1), values.dim(3)))
     paged_partials(q, keys, values, pages, table, lengths, cuts, logs, partial, scale)
     merge_log2_splits(partial, logs, y)
     return y
@@ -204,8 +212,12 @@ def sliding_window_attention(
     for b in I.parallel(q.shape[:-3]):
         for h in I.parallel(q.dim(-3)):
             kv = h // (q.dim(-3) // k.dim(-3))
-            scores = _scores(q[b, h, :, :], k[b, kv, :, :], scale * I.LOG2E)
-            result, logs = _base2_attention(scores, valid, v[b, kv, :, :])
+            if Half == I.f32:
+                scores = _scores(q[b, h, :, :], k[b, kv, :, :], scale)
+                result = _normalized_value(scores, valid, v[b, kv, :, :])
+            else:
+                scores = _scores(q[b, h, :, :], k[b, kv, :, :], scale * I.LOG2E)
+                result, logs = _base2_attention(scores, valid, v[b, kv, :, :])
             y[b, h, :, :] = I.cast(result, y.dtype)
 
 
@@ -226,7 +238,10 @@ def alibi_attention(
             scores = _scores(q[b, h, :, :], k[b, kv, :, :], scale) + slopes[h] * I.cast(
                 cols - rows, I.f32
             )
-            result, logs = _base2_attention(scores * I.LOG2E, cols <= rows, v[b, kv, :, :])
+            if BFloat == I.f32:
+                result = _normalized_value(scores, cols <= rows, v[b, kv, :, :])
+            else:
+                result, logs = _base2_attention(scores * I.LOG2E, cols <= rows, v[b, kv, :, :])
             y[b, h, :, :] = I.cast(result, y.dtype)
 
 

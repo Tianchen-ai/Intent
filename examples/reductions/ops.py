@@ -1,45 +1,45 @@
 """Reductions, normalizations, fused losses, and normalization backward passes."""
 
 import intentdsl as I
-from examples._types import Float, Half, BFloat
+from examples._types import Float, Half, BFloat, opmath
 
 
 @I.fn
 def _panel_sum(panel):
-    return I.sum(panel, axis=-1, acc=I.f32)
+    return I.sum(panel, axis=-1, acc=panel.dtype)
 
 
 @I.fn
 def _panel_peak(panel):
-    return I.reduce(panel, axis=-1, combine=I.max_num, init=I.neg_inf(I.f32))
+    return I.reduce(panel, axis=-1, combine=I.max_num, init=I.neg_inf(panel.dtype))
 
 
 @I.fn
 def _row_sum(v):
     return I.region_fold(v, axis=-1, summarize=_panel_sum, combine=I.add,
-                         identity=I.zeros(v.shape[:-1], dtype=I.f32))
+                         identity=I.zeros(v.shape[:-1], dtype=v.dtype))
 
 
 @I.fn
 def _row_peak(v):
     return I.region_fold(v, axis=-1, summarize=_panel_peak, combine=I.max_num,
-                         identity=I.full(v.shape[:-1], I.neg_inf(I.f32), dtype=I.f32))
+                         identity=I.full(v.shape[:-1], I.neg_inf(v.dtype), dtype=v.dtype))
 
 
 @I.kernel
 def softmax(x: I.In[Half, ("*M", "N")], out: I.Out[Half, ("*M", "N")]):
-    v = I.cast(x[..., :], I.f32)
+    v = opmath(x[..., :])
     m = _row_peak(v)
     w = I.exp(v - m[..., None])
-    out[..., :] = I.cast(w / I.sum(w, axis=-1, acc=I.f32)[..., None], Half)
+    out[..., :] = I.cast(w / I.sum(w, axis=-1, acc=v.dtype)[..., None], Half)
 
 
 @I.kernel
 def softmax_approximate_div(x: I.In[Half, ("*M", "N")], out: I.Out[Half, ("*M", "N")]):
-    v = I.cast(x[..., :], I.f32)
+    v = opmath(x[..., :])
     m = _row_peak(v)
     w = I.exp(v - m[..., None])
-    out[..., :] = I.cast(I.fdiv(w, I.sum(w, axis=-1, acc=I.f32)[..., None], approximate=True), Half)
+    out[..., :] = I.cast(I.fdiv(w, I.sum(w, axis=-1, acc=v.dtype)[..., None], approximate=True), Half)
 
 
 @I.kernel
@@ -50,9 +50,9 @@ def rms_norm(
     inv_c: I.f32,
     eps: I.f32,
 ):
-    u = I.cast(x[..., :], I.f32)
+    u = opmath(x[..., :])
     s = _row_sum(u * u)
-    out[..., :] = I.cast((u * I.rsqrt(s * inv_c + eps)[..., None]) * I.cast(gain[:], I.f32), Float)
+    out[..., :] = I.cast((u * I.rsqrt(s * I.cast(inv_c, u.dtype) + I.cast(eps, u.dtype))[..., None]) * opmath(gain[:]), Float)
 
 
 @I.kernel
@@ -64,11 +64,11 @@ def layer_norm(
     inv_width: I.f32,
     epsilon: I.f32,
 ):
-    v = I.cast(x[..., :], I.f32)
-    mean = _row_sum(v) * inv_width
-    second = I.sum(v * v, axis=-1, acc=I.f32) * inv_width
+    v = opmath(x[..., :])
+    mean = _row_sum(v) * I.cast(inv_width, v.dtype)
+    second = I.sum(v * v, axis=-1, acc=v.dtype) * I.cast(inv_width, v.dtype)
     variance = second - mean * mean
-    out[..., :] = I.cast((v - mean[..., None]) * I.rsqrt(variance + epsilon)[..., None] * I.cast(gain[:], I.f32) + I.cast(offset[:], I.f32), Float)
+    out[..., :] = I.cast((v - mean[..., None]) * I.rsqrt(variance + I.cast(epsilon, v.dtype))[..., None] * opmath(gain[:]) + opmath(offset[:]), Float)
 
 
 @I.kernel
@@ -451,7 +451,11 @@ def rms_norm_weight_grad(
     rstd: I.In[I.f32, ("*M",)],
     dw: I.Out[I.f32, ("N",)],
 ):
-    terms = I.cast(dy[..., :], I.f32) * I.cast(x[..., :], I.f32) * rstd[..., None]
+    if x.ndim == 1:
+        inv = rstd[()]
+    else:
+        inv = rstd[..., None]
+    terms = I.cast(dy[..., :], I.f32) * I.cast(x[..., :], I.f32) * inv
     for _ in I.static_range(terms.ndim - 1):
         terms = I.sum(terms, axis=0)
     dw[:] = terms

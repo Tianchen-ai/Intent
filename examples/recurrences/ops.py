@@ -38,14 +38,14 @@ def causal_linear_attention(
     k: I.In[Float, ("B", "S", "K")],
     v: I.In[Float, ("B", "S", "V")],
     out: I.Out[Float, ("B", "S", "V")],
-    final: I.Out[Float, ("B", "K", "V")],
+    final: I.Out[I.f32, ("B", "K", "V")],
 ):
     for batch in I.parallel(q.dim(0)):
         for feature in I.parallel(v.dim(2)):
-            state = I.zeros((q.dim(2),), dtype=Float)
+            state = I.zeros((q.dim(2),), dtype=I.f32)
             for time in I.ordered(q.dim(1)):
-                state = state + k[batch, time, :] * v[batch, time, feature]
-                out[batch, time, feature] = I.sum(q[batch, time, :] * state, axis=0)
+                state = state + I.cast(k[batch, time, :], I.f32) * I.cast(v[batch, time, feature], I.f32)
+                out[batch, time, feature] = I.cast(I.sum(I.cast(q[batch, time, :], I.f32) * state, axis=0), Float)
             final[batch, :, feature] = state
 
 

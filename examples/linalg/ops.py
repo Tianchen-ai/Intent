@@ -1,7 +1,7 @@
 """Dense matrix contractions, batched/ragged GEMMs, triangular solves, and convolutions."""
 
 import intentdsl as I
-from examples._types import Float, Half, BFloat
+from examples._types import Float, Half, BFloat, opmath
 
 
 @I.kernel
@@ -32,7 +32,7 @@ def mamba_chunk_state(
 
 
 @I.kernel
-def gemm(lhs: I.In[Half, ("*B", "M", "K")], rhs: I.In[Half, ("*B", "K", "N")], out: I.Out[Half, ("*B", "M", "N")]):
+def gemm(lhs: I.In[Half, (..., "M", "K")], rhs: I.In[Half, (..., "K", "N")], out: I.Out[Half, (..., "M", "N")]):
     result = I.matmul(lhs[..., :, :], rhs[..., :, :], acc=I.f32)
     out[..., :, :] = I.cast(result, Half)
 
@@ -127,7 +127,7 @@ def triangular_solve_inplace(
             # inner column dot product over 0..r-1 is reassociable (LAPACK/cuSOLVER trsm).
             for r in I.ordered(x.dim(1)):
                 dot = I.sum(l[b, r, :r] * x[b, :r, col], axis=0)
-                x[b, r, col] = (x[b, r, col] - dot) / l[b, r, r]
+                x[b, r, col] = I.cast((I.cast(x[b, r, col], dot.dtype) - dot) / I.cast(l[b, r, r], dot.dtype), Float)
 
 
 @I.program
@@ -156,8 +156,8 @@ def depthwise_conv2d(
                         None, :
                     ]
                     samples = I.gather(x, (b, c, h[:, None], w[None, :]), valid, I.cast(0, Float))
-                    out[b, c, r, col] = (
-                        I.sum(I.sum(samples * weight[c, :, :], axis=1), axis=0) + bias[c]
+                    out[b, c, r, col] = I.cast(
+                        I.sum(I.sum(opmath(samples) * opmath(weight[c, :, :]), axis=1), axis=0) + opmath(bias[c]), Float
                     )
 
 

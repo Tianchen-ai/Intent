@@ -1,7 +1,9 @@
 """Indexing, gather/scatter, histogram, compaction, routing, and sparse operators."""
 
 import intentdsl as I
-from examples._types import Float, BFloat
+from examples._types import Float, BFloat, opmath
+
+CountOutput = I.DType("CountOutput", default=I.i32)
 
 
 @I.kernel
@@ -107,8 +109,8 @@ def count_partitions(
 
 
 @I.kernel
-def merge_counts(partials: I.In[I.i32, ("P", "B")], bins: I.Out[I.i32, ("B",)]):
-    bins[:] = I.sum(partials[:, :], axis=0)
+def merge_counts(partials: I.In[I.i32, ("P", "B")], bins: I.Out[CountOutput, ("B",)]):
+    bins[:] = I.cast(I.sum(partials[:, :], axis=0), CountOutput)
 
 
 @I.program
@@ -138,24 +140,19 @@ def count_index_parts(
         )
 
 
-@I.kernel
-def merge_counts_f32(parts: I.In[I.i32, ("P", "B")], output: I.Out[I.f32, ("B",)]):
-    output[:] = I.cast(I.sum(parts[:, :], axis=0), I.f32)
-
-
 @I.program
 def histogram_from_indices(samples, bin_count, span: I.Constexpr[I.index] = 8192):
     parts = I.workspace(I.i32, (I.ceildiv(samples.dim(0), span), bin_count))
     result = I.output(I.f32, (bin_count,))
     count_index_parts(samples, parts, span)
-    merge_counts_f32(parts, result)
+    merge_counts(parts, result)
     return result
 
 
 @I.kernel
 def cumsum(values: I.In[Float, ("*M", "N")], prefix: I.Out[Float, ("*M", "N")]):
     for row in I.parallel(values.shape[:-1]):
-        prefix[row, :] = I.cumsum(values[row, :], axis=0)
+        prefix[row, :] = I.cast(I.cumsum(values[row, :], axis=0), Float)
 
 
 @I.kernel
@@ -179,8 +176,12 @@ def _csr_spmv(
         hi = I.cast(offsets[r + 1], I.index)
         members = I.indices(I.domain(lo, hi))
         columns = I.gather(indices, members, True, I.i32(0))
-        values = I.gather(data, members, True, I.cast(0, Float))
-        y[r] = I.sum(values * I.gather(x, columns, True, I.cast(0, Float)), axis=0)
+        values = I.gather(data, members, True, I.cast(0.0, Float))
+        peers = I.gather(x, columns, True, I.cast(0.0, Float))
+        if Float == I.f32:
+            y[r] = I.sum(values * peers, axis=0)
+        else:
+            y[r] = I.cast(I.sum(opmath(values) * opmath(peers), axis=0), Float)
 
 
 @I.kernel
@@ -190,7 +191,8 @@ def _jagged_mean(
     for b in I.parallel(output.dim(0)):
         lo = I.cast(offsets[b], I.index)
         hi = I.cast(offsets[b + 1], I.index)
-        output[b, :] = I.sum(values[lo:hi, :], axis=0) / I.cast(hi - lo, Float)
+        total = I.sum(values[lo:hi, :], axis=0)
+        output[b, :] = I.cast(total / I.cast(hi - lo, total.dtype), Float)
 
 
 @I.kernel
@@ -206,7 +208,8 @@ def embedding_bag_rows(
         ids = indices[lo:hi]
         features = I.indices(I.domain(0, table.dim(1)))
         rows = I.gather(table, (ids[:, None], features[None, :]), True, I.cast(0, Float))
-        out[b, :] = I.sum(rows, axis=0) / I.cast(I.maximum(hi - lo, 1), Float)
+        total = I.sum(rows, axis=0)
+        out[b, :] = I.cast(total / I.cast(I.maximum(hi - lo, 1), total.dtype), Float)
 
 
 @I.program
@@ -232,10 +235,17 @@ def index_add_accumulate(
     out: I.InOut[Float, ("M", "D")],
 ):
     rows = indices[:]
-    cols = I.indices(I.domain(0, out.dim(1)))
-    I.scatter_reduce(
-        out, (rows[:, None], cols[None, :]), src[:, :], valid=True, combine=I.add, init=I.cast(0, Float)
-    )
+    if Float == I.f32:
+        cols = I.indices(I.domain(0, out.dim(1)))
+        I.scatter_reduce(
+            out, (rows[:, None], cols[None, :]), src[:, :], valid=True, combine=I.add, init=I.f32(0)
+        )
+    else:
+        for col in I.parallel(src.dim(1)):
+            values = opmath(src[:, col])
+            summed = I.reduce_by_key(rows, values, size=out.dim(0), combine=I.add,
+                                     init=I.cast(0.0, values.dtype))
+            out[:, col] = I.cast(opmath(out[:, col]) + summed, Float)
 
 
 @I.program
