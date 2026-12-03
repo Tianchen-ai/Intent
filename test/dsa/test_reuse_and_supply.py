@@ -114,3 +114,38 @@ def test_quotient_narrowing_keeps_negative_zero_and_subnormals(reciprocal):
                            denormal_fp_math="ieee")
     result = kernel.run(x.to("mlu"), divisor.to("mlu"), reciprocal).cpu()
     assert torch.equal(result.view(torch.int16), (x / divisor).half().view(torch.int16))
+
+
+
+@I.kernel
+def transpose_with_spare(out: I.Out[I.f16, ("N", "M")], spare: I.i32,
+                         x: I.In[I.f16, ("M", "N")],
+                         second: I.InOut[I.f16, ("N", "M")], copy: I.Constexpr[I.bool]):
+    for row in I.parallel(x.dim(0)):
+        values = x[row, :]
+        out[:, row] = values
+        if copy:
+            second[:, row] = values
+
+
+@pytest.mark.parametrize("alias,duplicate,eligible", [
+    (False, False, True), (True, False, False), (False, True, False),
+])
+def test_cnnl_matches_publication_operands(alias, duplicate, eligible):
+    from compilerinfra import Compiler
+    from conftest import resolve_compiler_library
+    opts = dict(calibration="mlu370", clusters=4, cores=4, isa=372,
+                nram_bytes=786432, wram_bytes=1048576,
+                arguments=[dict(shape=[31, 17], strides=[17, 1], alias_group=0),
+                           None, dict(shape=[17, 31], strides=[31, 1],
+                                      alias_group=0 if alias else 2),
+                           dict(shape=[31, 17], strides=[17, 1], alias_group=3)])
+    with Compiler(resolve_compiler_library()) as base, base.derive(
+        {"exits": {"bangc": {"reuse": "library", "options": opts}}}
+    ) as cc:
+        _, report = cc.compile_measured(
+            I.canonical_ir(transpose_with_spare, copy=duplicate), exit="bangc"
+        )
+    candidates = [e["details"].get("candidate") for e in report["events"]
+                  if e.get("action") == "candidate"]
+    assert ("library-cnnl" in candidates) == eligible

@@ -462,6 +462,10 @@ def CnnlMatmulOp : BangcOp<"cnnl_matmul",
                        I32Attr:$in_dtype, I32Attr:$out_dtype);
 }
 
+def LibraryEntryOp : BangcOp<"library_entry", [SingleBlock, NoTerminator, RecursiveMemoryEffects]> {
+  let arguments = (ins Variadic<AnyType>:$args, StrAttr:$kind);
+  let regions = (region AnyRegion:$body);
+}
 def CnnlRowOp : BangcOp<"cnnl_row_op",
                         [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins Variadic<AnyType>:$args, StrAttr:$kind,

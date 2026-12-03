@@ -199,11 +199,14 @@ void dmaCost(Unit &u) {
           auto d = cast<DictionaryAttr>(c.value);
           auto kind = d.getAs<StringAttr>("library_kind").getValue();
           double bytes = 0;
-          for (Value arg : fn.getArguments())
+          auto slots = d.getAs<DenseI64ArrayAttr>("library_slots");
+          for (auto slot : slots.asArrayRef()) {
+            Value arg = fn.getArgument(slot);
             if (isa<MemRefType>(arg.getType()))
               bytes += facts->viewBytes(arg);
+          }
           if (kind == "gather_rows")
-            bytes = facts->viewBytes(fn.getArgument(1)) + 2 * facts->viewBytes(fn.getArgument(2));
+            bytes = facts->viewBytes(fn.getArgument(slots[1])) + 2 * facts->viewBytes(fn.getArgument(slots[2]));
           CostEstimate e;
           e.scope = "full_call";
           e.bottleneck = "external library";

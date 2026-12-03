@@ -379,6 +379,31 @@ TerminalPrinter rowPrinter() {
                return llvm::Error::success();
              });
 
+  rules["bangc_src.library_entry"] = PrintRule::local(
+      [](const LocalOpView &view, PrintPoint at, PrintContext &c) {
+        if (at == PrintPoint::BeginBlock) {
+          auto kind = view.attrOfType<StringAttr>("kind").getValue();
+          if (kind == "gather_rows")
+            c.line("extern \"C\" int intent_cnnl_gather_rows(const void *, const void *, "
+                        "void *, long long, long long, long long, int, int, void *);");
+          else if (kind == "transpose")
+            c.line("extern \"C\" int intent_cnnl_transpose(const void *, "
+                        "void *, long long, long long, int, void *);");
+          else if (kind == "softmax")
+            c.line("extern \"C\" int intent_cnnl_softmax(const void *, "
+                        "void *, long long, long long, int, void *);");
+          else if (kind == "layer_norm")
+            c.line("extern \"C\" int intent_cnnl_layer_norm(const void *, "
+                        "const void *, const void *, void *, long long, long "
+                        "long, float, int, void *);");
+          c.line("extern \"C\" int intent_enqueue(" + formatArgs(view, true) + ", int cores, void *queue) {");
+          ++c.indent;
+        } else if (at == PrintPoint::Leave) {
+          --c.indent;
+          c.line("}");
+        }
+        return llvm::Error::success();
+      });
   enterLocal("bangc_src.cnnl_row_op",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto kind = view.attrOfType<StringAttr>("kind").getValue();
@@ -387,54 +412,27 @@ TerminalPrinter rowPrinter() {
                if (kind == "gather_rows") {
                  auto table = view.operand(0).str();
                  auto ids = cast<MemRefType>(view.operandType(1));
-                 c.line("extern \"C\" int intent_cnnl_gather_rows(const void *, const void *, "
-                        "void *, long long, long long, long long, int, int, void *);");
-                 c.line("extern \"C\" int intent_enqueue(" + formatArgs(view, true) +
-                        ", int cores, void *queue) {");
-                 ++c.indent;
                  c.line("return intent_cnnl_gather_rows(" + table + ", " + view.operand(1).str() +
                         ", " + view.operand(2).str() + ", " + table + "_d0, M, N, " +
                         std::to_string(eb) + ", " +
                         std::to_string(ids.getElementTypeBitWidth()) + ", queue);");
-                 --c.indent;
-                 c.line("}");
                  return llvm::Error::success();
                }
                if (kind == "transpose") {
-                 c.line("extern \"C\" int intent_cnnl_transpose(const void *, "
-                        "void *, long long, long long, int, void *);");
-                 c.line("extern \"C\" int intent_enqueue(" +
-                        formatArgs(view, true) + ", int cores, void *queue) {");
-                 ++c.indent;
                  c.line("(void)grid; (void)cores;");
                  c.line("return intent_cnnl_transpose(" +
                         view.operand(0).str() + ", " + view.operand(1).str() +
                         ", M, N, " + std::to_string(eb) + ", queue);");
-                 --c.indent;
-                 c.line("}");
                  return llvm::Error::success();
                }
                if (kind == "softmax") {
-                 c.line("extern \"C\" int intent_cnnl_softmax(const void *, "
-                        "void *, long long, long long, int, void *);");
-                 c.line("extern \"C\" int intent_enqueue(" +
-                        formatArgs(view, true) + ", int cores, void *queue) {");
-                 ++c.indent;
                  c.line("(void)grid; (void)cores;");
                  c.line("return intent_cnnl_softmax(" + view.operand(0).str() +
                         ", " + view.operand(1).str() + ", M, N, " +
                         std::to_string(dt) + ", queue);");
-                 --c.indent;
-                 c.line("}");
                  return llvm::Error::success();
                }
                if (kind == "layer_norm") {
-                 c.line("extern \"C\" int intent_cnnl_layer_norm(const void *, "
-                        "const void *, const void *, void *, long long, long "
-                        "long, float, int, void *);");
-                 c.line("extern \"C\" int intent_enqueue(" +
-                        formatArgs(view, true) + ", int cores, void *queue) {");
-                 ++c.indent;
                  c.line("(void)grid; (void)cores;");
                  c.line("return intent_cnnl_layer_norm(" +
                         view.operand(0).str() + ", " + view.operand(1).str() +
@@ -442,8 +440,6 @@ TerminalPrinter rowPrinter() {
                         view.operand(3).str() + ", M, N, (float)(" +
                         view.operand(4).str() + "), " + std::to_string(dt) +
                         ", queue);");
-                 --c.indent;
-                 c.line("}");
                  return llvm::Error::success();
                }
                return llvm::createStringError("unknown cnnl_row_op kind");
@@ -1442,6 +1438,7 @@ TerminalPrinter rowPrinter() {
                         {"vv", "vs", "sv", "vg"});
   p.allowEnumStringAttr("bangc_src.bf16_scalar", "mode",
                         {"widen", "narrow", "product"});
+  p.allowEnumStringAttr("bangc_src.library_entry", "kind", {"transpose", "softmax", "layer_norm", "gather_rows"});
   p.allowEnumStringAttr("bangc_src.cnnl_row_op", "kind",
                         {"gather_rows", "transpose", "softmax", "layer_norm"});
   const std::initializer_list<StringRef> denormalModes = {

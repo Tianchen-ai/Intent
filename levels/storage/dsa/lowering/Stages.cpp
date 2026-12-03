@@ -258,7 +258,10 @@ llvm::Error stageTransfers(Operation *op, Attribute a,
       if (item.getName().getStringRef() != "func.return")
         oldOps.push_back(&item);
     b.setInsertionPointToStart(&fn.front());
-    auto *call = inst(b, fn.getLoc(), "dsa.library_call", fn.getArguments(), {},
+    SmallVector<Value> args;
+    for (int64_t slot : decision.getAs<DenseI64ArrayAttr>("library_slots").asArrayRef())
+      args.push_back(fn.getArgument(slot));
+    auto *call = inst(b, fn.getLoc(), "dsa.library_call", args, {},
                       {b.getNamedAttr("kind", kind),
                        b.getNamedAttr("implementation", lib)});
     auto effDefault = profile.numerical.defaultFastMath;

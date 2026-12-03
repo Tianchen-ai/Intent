@@ -3548,7 +3548,7 @@ struct RowLowerer {
       if (!kind || oldOps.size() != 1 ||
           oldOps[0]->getName().getStringRef() != "dsa.library_call")
         return fn.emitError("expected single dsa.library_call op");
-      auto inMr = cast<MemRefType>(fn.getArgument(0).getType());
+      auto inMr = cast<MemRefType>(oldOps[0]->getOperand(0).getType());
       Type elem = inMr.getElementType();
       int32_t elemBytes =
           static_cast<int32_t>(llvm::divideCeil(inMr.getElementTypeBitWidth(), 8u));
@@ -3557,8 +3557,14 @@ struct RowLowerer {
                           : elem.isBF16() ? 17
                                           : 0;
       b.setInsertionPointToStart(hostBlk);
+      OperationState wrapper(loc, "bangc_src.library_entry");
+      wrapper.addOperands(fn.getArguments());
+      wrapper.addAttribute("kind", kind);
+      wrapper.addRegion();
+      auto *entry = b.create(wrapper);
+      b.createBlock(&entry->getRegion(0));
       OperationState cs(loc, "bangc_src.cnnl_row_op");
-      cs.addOperands(fn.getArguments());
+      cs.addOperands(oldOps[0]->getOperands());
       cs.addAttribute("kind", kind);
       cs.addAttribute("dtype_code", b.getI32IntegerAttr(dtypeCode));
       cs.addAttribute("elem_bytes", b.getI32IntegerAttr(elemBytes));
