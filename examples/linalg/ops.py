@@ -1,7 +1,7 @@
 """Dense matrix contractions, batched/ragged GEMMs, triangular solves, and convolutions."""
 
 import intentdsl as I
-from examples._types import Float, Half, BFloat, opmath
+from .._types import Float, Half, BFloat, opmath
 
 
 @I.kernel

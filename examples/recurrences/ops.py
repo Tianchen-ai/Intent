@@ -1,7 +1,7 @@
 """Algorithms with explicit order inside independent output owners."""
 
 import intentdsl as I
-from examples._types import Float, Half, BFloat
+from .._types import Float, Half, BFloat
 
 
 @I.kernel

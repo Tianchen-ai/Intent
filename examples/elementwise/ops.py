@@ -1,7 +1,7 @@
 """Elementwise, activation, optimizer, and rotary position operators."""
 
 import intentdsl as I
-from examples._types import Half, BFloat, Float
+from .._types import Half, BFloat, Float
 
 
 @I.kernel

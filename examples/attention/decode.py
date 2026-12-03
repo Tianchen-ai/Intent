@@ -1,7 +1,7 @@
 """Head-group and page-table projections with author-owned split workspaces."""
 
 import intentdsl as I
-from examples._types import Half, BFloat
+from .._types import Half, BFloat
 from .forward import merge_splits, _base2_attention, _scores, _page_panel
 
 

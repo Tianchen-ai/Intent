@@ -1,7 +1,7 @@
 """Causal attention gradients from saved natural logarithms and forward output."""
 
 import intentdsl as I
-from examples._types import Half
+from .._types import Half
 
 
 @I.fn

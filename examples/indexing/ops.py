@@ -1,7 +1,7 @@
 """Indexing, gather/scatter, histogram, compaction, routing, and sparse operators."""
 
 import intentdsl as I
-from examples._types import Float, BFloat, opmath
+from .._types import Float, BFloat, opmath
 
 CountOutput = I.DType("CountOutput", default=I.i32)
 

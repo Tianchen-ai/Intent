@@ -1,7 +1,7 @@
 """Reductions, normalizations, fused losses, and normalization backward passes."""
 
 import intentdsl as I
-from examples._types import Float, Half, BFloat, opmath
+from .._types import Float, Half, BFloat, opmath
 
 
 @I.fn

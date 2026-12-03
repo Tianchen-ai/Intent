@@ -1,7 +1,7 @@
 """Contractions and normalization inside independent query or split owners."""
 
 import intentdsl as I
-from examples._types import Half, BFloat
+from .._types import Half, BFloat
 
 
 @I.fn
