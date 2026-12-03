@@ -17,6 +17,16 @@ struct RepeatedScore {
   mlir::scf::ForOp first, second;
   mlir::Operation *record, *replay;
 };
+inline mlir::scf::ForOp returnedScoreFold(mlir::scf::YieldOp yield) {
+  if (yield.getNumOperands() == 0)
+    return {};
+  auto fold = yield.getOperand(0).getDefiningOp<mlir::scf::ForOp>();
+  if (!fold || fold->getBlock() != yield->getBlock() ||
+      !llvm::equal(fold.getResults(), yield.getOperands()))
+    return {};
+  return fold;
+}
+
 inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space) {
   using namespace mlir;
   auto &bb = space.getRegion(0).front();

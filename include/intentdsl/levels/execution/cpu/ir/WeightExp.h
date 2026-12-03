@@ -9,7 +9,7 @@ inline void registerWeightExp(compilerinfra::Unit &u) {
         "u10",
         "PyTorch 449b1768 torch/_inductor/codegen/cpp.py CppVecOverrides.exp "
         "and ATen/cpu/vec/vec512/vec512_float.h Vectorized<float>::exp "
-        "(Sleef_expf16_u10). For a BF16 weight with afn, "
+        "(Sleef_expf16_u10). For a BF16 or FP16 weight with afn, "
         "aten/src/ATen/native/cpu/FlashAttentionKernel.cpp:93-105 selects fexp_u20.",
         [](const compilerinfra::TargetProfile &, const llvm::json::Object &)
             -> std::optional<compilerinfra::SemanticChoice> {

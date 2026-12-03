@@ -3360,7 +3360,7 @@ struct OrderedLowerer {
               lanes[l][r] = lanes[laneStart].at(r);
           return success();
         }
-        if (knownTrueConds.contains(branch.getCondition())) {
+        auto emitThen = [&]() -> LogicalResult {
           auto yieldOp = branch.thenYield();
           yieldOp->remove();
           LogicalResult st =
@@ -3375,57 +3375,21 @@ struct OrderedLowerer {
             }
           }
           return success();
-        }
-        if (branch->hasAttr("cpu.window_guard")) {
-          if (auto pLoop = branch->getParentOfType<scf::ForOp>()) {
-            auto loC = staticIndexVal(fn, pLoop.getLowerBound());
-            auto hiC = staticIndexVal(fn, pLoop.getUpperBound());
-            std::optional<int64_t> winC;
-            if (auto cmpOp = branch.getCondition().getDefiningOp<arith::CmpIOp>())
-              winC = staticIndexVal(fn, cmpOp.getRhs());
-            if (loC && hiC && winC && (*hiC - *loC) <= *winC) {
-              for (Operation &inner : branch.thenBlock()->without_terminator()) {
-                if (inner.getName().getStringRef() == "cpu.buffer_store") {
-                  for (int64_t l = laneStart; l < laneStart + activeLanes; ++l) {
-                    TaskTerm val = lanes[l].at(inner.getOperand(0));
-                    TaskTerm off = castOp(lanes[l].at(inner.getOperand(2)), "si64");
-                    makeOp(b, loc, "task_ptr_store",
-                           {localBufs[l].v, off.v, scoreMask.v, val.v}, {},
-                           {b.getNamedAttr(
-                                "ptr_type",
-                                b.getStringAttr("!weft_kernel.pointer<f32>")),
-                            b.getNamedAttr("val_type", b.getStringAttr("f32"))});
-                  }
-                }
-              }
-              return success();
-            }
-          }
-        }
-        if (branch->hasAttr("cpu.window_branch")) {
-          if (auto cmpOp = branch.getCondition().getDefiningOp<arith::CmpIOp>()) {
-            if (auto subOp = cmpOp.getLhs().getDefiningOp<arith::SubIOp>()) {
-              auto hiC = staticIndexVal(fn, subOp.getLhs());
-              auto loC = staticIndexVal(fn, subOp.getRhs());
-              auto winC = staticIndexVal(fn, cmpOp.getRhs());
-              if (loC && hiC && winC && (*hiC - *loC) <= *winC) {
-                auto yieldOp = branch.thenYield();
-                yieldOp->remove();
-                LogicalResult st =
-                    lowerBlock(*branch.thenBlock(), activeLanes, laneStart);
-                branch.thenBlock()->push_back(yieldOp);
-                if (failed(st))
-                  return failure();
-                for (int64_t l = laneStart; l < laneStart + activeLanes; ++l) {
-                  for (auto [ret, yVal] :
-                       llvm::zip(branch.getResults(), yieldOp.getOperands())) {
-                    lanes[l][ret] = lanes[l].at(yVal);
-                  }
-                }
-                return success();
-              }
-            }
-          }
+        };
+        if (knownTrueConds.contains(branch.getCondition()))
+          return emitThen();
+        scf::ForOp windowFold;
+        if (branch->hasAttr("cpu.window_guard"))
+          windowFold = branch->getParentOfType<scf::ForOp>();
+        else if (branch->hasAttr("cpu.window_branch"))
+          windowFold = intentdsl::cpu::returnedScoreFold(branch.thenYield());
+        if (windowFold) {
+          auto slots = space.getAttrOfType<IntegerAttr>("cpu.batch_score_window");
+          auto lo = staticIndexVal(fn, windowFold.getLowerBound());
+          auto hi = staticIndexVal(fn, windowFold.getUpperBound());
+          if (slots && lo && hi && *lo >= 0 &&
+              (*hi <= *lo || *hi - *lo <= slots.getInt()))
+            return emitThen();
         }
         bool sharedCond = activeLanes > 1;
         Value c0 = lanes[laneStart].at(branch.getCondition()).v;

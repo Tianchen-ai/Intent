@@ -3,6 +3,7 @@
 #include "intentdsl/levels/execution/cpu/ir/InnerSimd.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
+#include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -143,7 +144,6 @@ bool matchTiledTwoPassContraction(
   Operation *stage2 = nullptr;
   for (auto candidate : srcBb.getOps<scf::ForOp>()) {
     if (!candidate->hasAttr("kir.reassociate") || candidate.getNumResults() != 1 ||
-        !candidate.getResult(0).getType().isF32() ||
         !isNegInfFloatConst(candidate.getInitArgs()[0]) ||
         staticCpuIndexVal(fn, candidate.getStep()) != 1 ||
         !isTopCommon(isTopCommon, candidate.getLowerBound()) ||
@@ -152,6 +152,7 @@ bool matchTiledTwoPassContraction(
     for (Operation *user : candidate.getResult(0).getUsers()) {
       auto *consumer = srcBb.findAncestorOpInBlock(*user);
       if (!consumer || consumer->getNumResults() != 2 ||
+          consumer->getResult(0).getType() != candidate.getResult(0).getType() ||
           !(isa<scf::ForOp>(consumer) || consumer->hasAttr("cpu.window_branch")))
         continue;
       if (stage2 && (stage2 != consumer || loop1 != candidate))
@@ -183,26 +184,27 @@ bool matchTiledTwoPassContraction(
         wb.getNumResults() != 2)
       return false;
     plan.windowBranch = wb;
-    for (Operation &top : wb.thenBlock()->without_terminator())
-      if (auto f = dyn_cast<scf::ForOp>(top))
-        plan.replayLoop = f;
-      else
-        return false;
-    for (Operation &eop : wb.elseBlock()->without_terminator())
-      if (auto f = dyn_cast<scf::ForOp>(eop))
-        plan.recomputeLoop = f;
-      else
-        return false;
+    auto replaceableFold = [](scf::YieldOp yield) -> scf::ForOp {
+      auto fold = returnedScoreFold(yield);
+      if (!fold)
+        return {};
+      for (Operation &op : yield->getBlock()->without_terminator())
+        if (&op != fold && (!op.use_empty() || !isPure(&op)))
+          return {};
+      return fold;
+    };
+    plan.replayLoop = replaceableFold(wb.thenYield());
+    plan.recomputeLoop = replaceableFold(wb.elseYield());
     if (!plan.replayLoop || !plan.recomputeLoop)
-      return false;
-    if (wb.thenYield().getOperands() != plan.replayLoop.getResults() ||
-        wb.elseYield().getOperands() != plan.recomputeLoop.getResults())
       return false;
   } else {
     return false;
   }
-  if (stage2->getNumResults() != 2 || !stage2->getResult(0).getType().isF32() ||
-      !isa<RankedTensorType>(stage2->getResult(1).getType()))
+  // Both emitters implement FP32 panel arithmetic, including widened half
+  // inputs. An explicitly narrow or FP64 carry takes the source-order path.
+  auto acc = dyn_cast<RankedTensorType>(stage2->getResult(1).getType());
+  if (!acc || !acc.getElementType().isF32() ||
+      stage2->getResult(0).getType() != acc.getElementType())
     return false;
   plan.stage2MassRes = stage2->getResult(0);
   plan.stage2AccRes = stage2->getResult(1);

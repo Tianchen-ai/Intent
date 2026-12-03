@@ -684,7 +684,14 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
     return space.emitError("invalid materialized score window");
 
   Operation *localBuf = nullptr;
-  unsigned stores = 0, loads = 0;
+  Operation *scoreStore = nullptr, *scoreLoad = nullptr;
+  auto validAccess = [&](Value buffer, Type valueType, OperandRange indices) {
+    if (!localBuf || buffer != localBuf->getResult(0))
+      return false;
+    auto memref = cast<MemRefType>(buffer.getType());
+    return valueType == memref.getElementType() &&
+           indices.size() == static_cast<size_t>(memref.getRank());
+  };
   bool badBuf =
       space
           .walk([&](Operation *op) {
@@ -696,23 +703,20 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
               auto role = op->getAttrOfType<StringAttr>("role");
               auto mt = dyn_cast<MemRefType>(op->getResult(0).getType());
               if (!elems || elems.getInt() <= 0 || !mt || mt.getRank() != 1 ||
-                  !mt.getElementType().isF32() || !role)
+                  mt.getDimSize(0) != elems.getInt() || !mt.getElementType().isF32() ||
+                  op->getAttr("element_type") != TypeAttr::get(mt.getElementType()) || !role)
                 return WalkResult::interrupt();
               localBuf = op;
             } else if (n == "cpu.buffer_store") {
-              ++stores;
-              if (!localBuf || op->getNumOperands() != 3 ||
-                  op->getOperand(1) != localBuf->getResult(0) ||
-                  !op->getOperand(0).getType().isF32() ||
-                  !op->getOperand(2).getType().isIndex())
+              if (scoreStore || !validAccess(op->getOperand(1), op->getOperand(0).getType(),
+                                             op->getOperands().drop_front(2)))
                 return WalkResult::interrupt();
+              scoreStore = op;
             } else if (n == "cpu.buffer_load") {
-              ++loads;
-              if (!localBuf || op->getNumOperands() != 2 ||
-                  op->getOperand(0) != localBuf->getResult(0) ||
-                  !op->getResult(0).getType().isF32() ||
-                  !op->getOperand(1).getType().isIndex())
+              if (scoreLoad || !validAccess(op->getOperand(0), op->getResult(0).getType(),
+                                            op->getOperands().drop_front()))
                 return WalkResult::interrupt();
+              scoreLoad = op;
             }
             return WalkResult::advance();
           })
@@ -724,7 +728,7 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
     int64_t expected = cached ? cached.getInt() : window.getInt();
     if (!localBuf ||
         localBuf->getAttrOfType<IntegerAttr>("elements").getInt() != expected ||
-        stores != 1 || loads != 1)
+        !scoreStore || !scoreLoad)
       return space.emitError("missing materialized local score buffer, store, or load");
     if (window) {
       int64_t slots = window.getInt();
@@ -756,18 +760,19 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
                sameBound(sameBound, sub.getRhs(), rhsWant);
       };
 
-      SmallVector<scf::IfOp, 2> guards, branches;
-      space.walk([&](scf::IfOp ifOp) {
-        if (ifOp->hasAttr("cpu.window_guard"))
-          guards.push_back(ifOp);
-        if (ifOp->hasAttr("cpu.window_branch"))
-          branches.push_back(ifOp);
-      });
-      if (guards.size() != 1 || branches.size() != 1)
-        return space.emitError(
-            "windowed owner task requires unique store guard and recompute branch");
-
-      scf::IfOp guardIf = guards[0], branchIf = branches[0];
+      auto guardIf = dyn_cast<scf::IfOp>(scoreStore->getParentOp());
+      auto branchIf = scoreLoad->getParentOfType<scf::IfOp>();
+      if (!guardIf || !branchIf || !guardIf->hasAttr("cpu.window_guard") ||
+          !branchIf->hasAttr("cpu.window_branch"))
+        return space.emitError("windowed score accesses require a store guard and a replay branch");
+      // Only the conditions actually guarding these accesses may use the
+      // masked-store and cached-replay lowerings. Other ifs lower normally.
+      if (space.walk([&](scf::IfOp op) {
+            return (op != guardIf && op->hasAttr("cpu.window_guard")) ||
+                           (op != branchIf && op->hasAttr("cpu.window_branch"))
+                       ? WalkResult::interrupt() : WalkResult::advance();
+          }).wasInterrupted())
+        return space.emitError("score window annotation on an unrelated branch");
       auto loop1 = dyn_cast_or_null<scf::ForOp>(guardIf->getParentOp());
       if (!loop1 || loop1->getBlock() != &space.getRegion(0).front() ||
           branchIf->getBlock() != &space.getRegion(0).front() ||
@@ -775,14 +780,13 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
           !guardIf.getElseRegion().empty() || branchIf.getElseRegion().empty())
         return space.emitError("invalid windowed fold or branch placement");
 
-      auto thenLoops =
-          llvm::to_vector(branchIf.getThenRegion().front().getOps<scf::ForOp>());
-      auto elseLoops =
-          llvm::to_vector(branchIf.getElseRegion().front().getOps<scf::ForOp>());
-      if (thenLoops.size() != 1 || elseLoops.size() != 1)
+      // Identify the folds by the state that is returned to the owner. Other
+      // computation in the branch need not have any particular op count.
+      auto thenLoop = returnedScoreFold(branchIf.thenYield());
+      auto elseLoop = returnedScoreFold(branchIf.elseYield());
+      if (!thenLoop || !elseLoop)
         return branchIf.emitError(
-            "window branch must wrap single replay and recompute folds");
-      scf::ForOp thenLoop = thenLoops[0], elseLoop = elseLoops[0];
+            "window branch must return the replay and recompute fold states");
       Value lo = loop1.getLowerBound(), hi = loop1.getUpperBound();
       if (!matchPattern(loop1.getStep(), m_One()) ||
           !matchPattern(thenLoop.getStep(), m_One()) ||
@@ -808,16 +812,7 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
         return guardIf.emitError(
             "window guard condition must compare (iv - lo) < window slots");
 
-      unsigned guardStores = 0;
-      bool validStoreIdx = true;
-      guardIf.getThenRegion().walk([&](Operation *o) {
-        if (o->getName().getStringRef() == "cpu.buffer_store") {
-          ++guardStores;
-          validStoreIdx &=
-              isSubOf(o->getOperand(2), loop1.getInductionVar(), lo);
-        }
-      });
-      if (guardStores != 1 || !validStoreIdx)
+      if (!isSubOf(scoreStore->getOperand(2), loop1.getInductionVar(), lo))
         return guardIf.emitError(
             "window guard must contain the buffer_store indexed at (iv - lo)");
 
@@ -838,27 +833,12 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
         return branchIf.emitError(
             "window branch condition must compare (hi - lo) <= window slots");
 
-      unsigned thenLoads = 0, elseLoads = 0;
-      bool validLoadIdx = true;
-      thenLoop.getBody()->walk([&](Operation *o) {
-        if (o->getName().getStringRef() == "cpu.buffer_load") {
-          ++thenLoads;
-          validLoadIdx &=
-              isSubOf(o->getOperand(1), thenLoop.getInductionVar(), lo);
-        }
-      });
-      branchIf.getElseRegion().walk([&](Operation *o) {
-        if (o->getName().getStringRef() == "cpu.buffer_load")
-          ++elseLoads;
-      });
-      if (thenLoads != 1 || !validLoadIdx)
+      if (!thenLoop->isAncestor(scoreLoad) ||
+          !isSubOf(scoreLoad->getOperand(1), thenLoop.getInductionVar(), lo))
         return branchIf.emitError(
             "window replay branch must read score window at (iv - lo)");
-      if (elseLoads != 0)
-        return branchIf.emitError(
-            "over-window recomputation branch must not read score window");
     }
-  } else if (localBuf || stores || loads) {
+  } else if (localBuf || scoreStore || scoreLoad) {
     return space.emitError("unexpected local buffer in unbuffered owner task");
   }
   return success();

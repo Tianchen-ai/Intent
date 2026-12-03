@@ -16,6 +16,7 @@
 #include "intentdsl/levels/execution/cpu/ir/TiledContraction.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 using namespace compilerinfra;
 using namespace mlir;
@@ -35,15 +36,19 @@ LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
   if (matrixTask(fn))
     return storage == "pending" ? verifyMatrixTask(fn, profile, storage)
                                 : verifyMatrixBuffers(fn, profile, storage);
-  if (fn.empty() || fn.front().getOperations().size() != 3)
+  if (!llvm::hasSingleElement(fn.getBody()) || fn.front().empty() ||
+      !isa<func::ReturnOp>(fn.front().back()) || fn.getNumResults() != 0)
     return fn.emitError("expected task, join, return");
   if(failed(intentdsl::verifyDomain(fn)))return failure();
   auto &task = fn.front().front();
-  auto *join = task.getNextNode();
-  if (task.getName().getStringRef() != taskOp ||
-      join->getName().getStringRef() != "cpu.join" ||
-      join->getOperand(0) != task.getResult(0))
+  if (task.getName().getStringRef() != taskOp || !task.getResult(0).hasOneUse())
     return fn.emitError("join must complete the owned task range");
+  auto *join = *task.getResult(0).getUsers().begin();
+  if (join->getBlock() != &fn.front() || join->getName().getStringRef() != "cpu.join")
+    return fn.emitError("join must complete the owned task range");
+  for (Operation &op : fn.front().without_terminator())
+    if (&op != &task && &op != join && !isPure(&op))
+      return op.emitError("unexpected host operation alongside the row task");
   auto rows = task.getAttrOfType<ArrayAttr>("rows");
   auto *machine = profile.services.get<RowMachine>();
   if (!machine || !machine->accepts(rows))
@@ -61,13 +66,23 @@ LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
   if (!llvm::hasSingleElement(task.getRegion(0)))
     return task.emitError("expected one task body");
   auto &body = task.getRegion(0).front();
+  auto domainArg = task.getAttrOfType<IntegerAttr>("domain_arg");
+  if (!domainArg || domainArg.getInt() < 0 ||
+      domainArg.getInt() >= int64_t(fn.getNumArguments()) ||
+      task.getOperands() != fn.getArguments() ||
+      body.getNumArguments() != 1 + fn.getNumArguments() ||
+      !body.getArgument(0).getType().isIndex() ||
+      TypeRange(body.getArguments().drop_front()) != fn.getArgumentTypes())
+    return task.emitError("invalid task capture ABI");
+  int64_t domain = domainArg.getInt();
   auto walk=task.getAttrOfType<StringAttr>("cpu.walk");
   auto tile=task.getAttrOfType<IntegerAttr>("cpu.tile");
   if(!walk || !tile || (walk!="source" && walk!="destination" && walk!="tile") ||
      tile.getInt()!=(walk=="tile"?32:1))
     return task.emitError("invalid task traversal");
   if(walk!="source"){
-    if(fn.getNumArguments()!=2 || body.getNumArguments()!=3 ||
+    // The transpose tile ABI takes one source and one destination matrix.
+    if(fn.getNumArguments()!=2 ||
        llvm::any_of(fn.getArgumentTypes(),[](Type t){auto m=dyn_cast<MemRefType>(t);return !m || m.getRank()!=2;}))
       return task.emitError("permuted tasks require two matrix views");
     if (storage != "pending" && walk == "tile" && logicalBody) {
@@ -95,13 +110,6 @@ LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
       if(accesses.wasInterrupted() || !writes)return task.emitError("permutation must copy input members to reversed output coordinates");
     }
   }
-  auto domain = task.getAttrOfType<IntegerAttr>("domain_arg").getInt();
-  if (domain < 0 || domain >= int64_t(fn.getNumArguments()) ||
-      task.getOperands() != fn.getArguments() ||
-      body.getNumArguments() != 1 + fn.getNumArguments() ||
-      !body.getArgument(0).getType().isIndex() ||
-      TypeRange(body.getArguments().drop_front()) != fn.getArgumentTypes())
-    return task.emitError("invalid task capture ABI");
   auto attr = task.getAttrOfType<StringAttr>(
       storage == "pending" ? "cpu.storage" : "cpu.realization");
   if (!attr || attr != (storage == "pending" ? "private-values" : storage) ||
@@ -121,24 +129,6 @@ LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
         return intentdsl::verifyRowComputation(
             fn, body.front().getRegion(0).front(),
             body.getArguments().drop_front(), domain, "cpu", true);
-      bool badWelford =
-          body.walk([](Operation *w) {
-                auto wn = w->getName().getStringRef();
-                if (wn == "cpu.welford") {
-                  auto tt = dyn_cast<TupleType>(w->getResult(0).getType());
-                  if (!tt || tt.size() != 3 || !tt.getType(0).isInteger(32) ||
-                      !tt.getType(1).isF32() || !tt.getType(2).isF32())
-                    return WalkResult::interrupt();
-                } else if (wn == "cpu.field") {
-                  auto pos = w->getAttrOfType<IntegerAttr>("position");
-                  if (!pos || pos.getInt() < 0 || pos.getInt() >= 3)
-                    return WalkResult::interrupt();
-                }
-                return WalkResult::advance();
-              })
-              .wasInterrupted();
-      if (badWelford)
-        return task.emitError("invalid CPU Welford summary tuple structure");
     }
     return intentdsl::verifyRowComputation(
         fn, body, body.getArguments().drop_front(), domain, "cpu", true);
@@ -199,7 +189,7 @@ bool zeroLiteral(Value v) {
 }
 
 // Inspect tensor users while every observation of this weight is still
-// visible. Its FP32 consumers must be sums, and its BF16 consumers must be
+// visible. Its FP32 consumers must be sums, and its narrowed consumers must be
 // contraction operands. Exporting the weight rules out the approximation.
 bool isReducedWeight(Value weight) {
   if (weight.hasOneUse()) {
@@ -224,7 +214,8 @@ bool isReducedWeight(Value weight) {
         return false;
       sum = true;
     } else if (mapIs(op, "cast") && !op->hasAttr("saturate") &&
-               getElementTypeOrSelf(op->getResult(0)).isBF16() &&
+               (getElementTypeOrSelf(op->getResult(0)).isBF16() ||
+                getElementTypeOrSelf(op->getResult(0)).isF16()) &&
                !op->use_empty() &&
                llvm::all_of(op->getUsers(), [](Operation *u) {
                  return u->getName().getStringRef() == "kir.tensor_contract";
