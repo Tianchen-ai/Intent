@@ -160,3 +160,17 @@ def test_mojo_multiowner_q4(monkeypatch):
     expected = 2 * case.expected[0].repeat(43)[:128]
     result = I.jit(OBJECTS["q4_projection"], backend="mojo").run(weights, activation)
     torch.testing.assert_close(result, expected, rtol=3e-5, atol=2e-5)
+
+
+def test_weft_welford_ragged_panel():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    x = torch.arange(125, dtype=torch.float32).repeat(3, 1)
+    x[1].fill_(2e34)
+    x[2, 0::2] = 2e38
+    x[2, 1::2] = 0
+    y = I.jit(OBJECTS["layer_norm_welford"], backend="weft").run(
+        x, torch.ones(125), torch.zeros(125), 1e-5)
+    expected = torch.zeros_like(x)
+    expected[0] = torch.nn.functional.layer_norm(x[0].double(), (125,)).float()
+    torch.testing.assert_close(y, expected)

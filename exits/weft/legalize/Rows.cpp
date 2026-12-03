@@ -3470,6 +3470,21 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
           std::string vecI1Ty = regionType("value", "i1", 1, w, axId);
           TaskTerm initZeroVec = rb.splatOp(rb.zeroF32, vecF32Ty);
           llvm::DenseSet<Operation *> skipW{first};
+          auto panelSum = [&](TaskTerm values, StringRef element) -> TaskTerm {
+            auto *r = makeOp(b, loc, "task_reduce", {values.v}, {b.getIndexType()},
+                             {b.getNamedAttr("kind", b.getStringAttr("add")),
+                              b.getNamedAttr("axis", b.getI64IntegerAttr(0)),
+                              b.getNamedAttr("in_type", b.getStringAttr(values.type)),
+                              b.getNamedAttr("val_type", b.getStringAttr(element))});
+            return {r->getResult(0), element.str()};
+          };
+          auto panelMean = [&](TaskTerm values, int width) {
+            // Summing finite lane means in FP32 can overflow before division.
+            // A wider sum also keeps the centered variance zero on constant rows.
+            auto wide = rb.castOp(values, regionType("value", "f64", 1, width, axId));
+            auto count = rb.lit(std::to_string(width) + ".0", "f64");
+            return rb.castOp(rb.bin("div", panelSum(wide, "f64"), count, "f64"), "f32");
+          };
 
           auto emitWelfordInner = [&](ArrayRef<TaskTerm> prefix,
                                       TaskTerm colCnt, TaskTerm pCnt,
@@ -3525,6 +3540,30 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
                          b.getArrayAttr({b.getStringAttr("si32"),
                                          b.getStringAttr(vecF32Ty),
                                          b.getStringAttr(vecF32Ty)}))});
+            }
+
+            // A contiguous row has one trailing panel. Admit its exact
+            // extent and merge its moments with the full panels below.
+            // Nested owner sweeps accumulate a tail across multiple rows.
+            if (!ownerAxis && rankDomain == 2 && staticInnerCols > 0 &&
+                staticInnerCols % w > 1) {
+              int width = staticInnerCols % w;
+              auto ty = regionType("value", "f32", 1, width, axId);
+              auto extent = rb.idx(width);
+              llvm::DenseMap<Value, TaskTerm> operands;
+              if (failed(rb.emitVectorPanelOps(subOps, {}, rowIv, prefix, tStart,
+                                               extent, width, baseDim, axId,
+                                               true, operands, &skipW)))
+                return failure();
+              TaskTerm samples = operands.at(first->getOperand(0));
+              auto count = rb.lit(std::to_string(width), "si32");
+              auto mean = panelMean(samples, width);
+              auto centered = rb.bin("sub", samples, mean, ty);
+              auto m2 = panelSum(rb.bin("mul", centered, centered, ty), "f32");
+              outState = {TaskTerm{pFor->getResult(0), "si32"},
+                          TaskTerm{pFor->getResult(1), vecF32Ty},
+                          TaskTerm{pFor->getResult(2), vecF32Ty}, count, mean, m2};
+              return success();
             }
 
             Operation *tFor = makeOp(
@@ -3634,32 +3673,17 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
                    m2Vec = finState[2];
           TaskTerm vecCnt =
               rb.bin("mul", nPanels, rb.lit(std::to_string(w), "si32"), "si32");
-          Value sumMeanV =
-              makeOp(b, loc, "task_reduce", {meanVec.v}, {b.getIndexType()},
-                     {b.getNamedAttr("kind", b.getStringAttr("add")),
-                      b.getNamedAttr("axis", b.getI64IntegerAttr(0)),
-                      b.getNamedAttr("in_type", b.getStringAttr(vecF32Ty)),
-                      b.getNamedAttr("val_type", b.getStringAttr("f32"))})
-                  ->getResult(0);
-          TaskTerm vecMeanCand =
-              rb.bin("div", {sumMeanV, "f32"},
-                     rb.lit(std::to_string(w) + ".0", "f32"), "f32");
+          TaskTerm vecMeanCand = panelMean(meanVec, w);
           TaskTerm dVec = rb.bin("sub", meanVec, vecMeanCand, vecF32Ty);
           TaskTerm m2Terms = rb.bin(
               "add", m2Vec,
               rb.bin("mul", rb.castOp(nPanels, "f32"),
                      rb.bin("mul", dVec, dVec, vecF32Ty), vecF32Ty),
               vecF32Ty);
-          Value sumM2V =
-              makeOp(b, loc, "task_reduce", {m2Terms.v}, {b.getIndexType()},
-                     {b.getNamedAttr("kind", b.getStringAttr("add")),
-                      b.getNamedAttr("axis", b.getI64IntegerAttr(0)),
-                      b.getNamedAttr("in_type", b.getStringAttr(vecF32Ty)),
-                      b.getNamedAttr("val_type", b.getStringAttr("f32"))})
-                  ->getResult(0);
+          TaskTerm sumM2 = panelSum(m2Terms, "f32");
           TaskTerm hasVec = rb.cmp("gt", vecCnt, rb.zeroCount, "i1");
           TaskTerm vecMean = rb.sel(hasVec, vecMeanCand, rb.zeroF32, "f32");
-          TaskTerm vecM2 = rb.sel(hasVec, {sumM2V, "f32"}, rb.zeroF32, "f32");
+          TaskTerm vecM2 = rb.sel(hasVec, sumM2, rb.zeroF32, "f32");
 
           // Combine vector summary with scalar tail summary.
           TaskTerm tCnt = finState[3], tMean = finState[4], tM2 = finState[5];
