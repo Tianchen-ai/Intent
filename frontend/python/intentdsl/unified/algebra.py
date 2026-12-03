@@ -24,6 +24,13 @@ class Algebra:
             return self.expr(n.value).ty.elem
         if isinstance(n, ast.Name) and n.id in self.constexpr:
             return self.constexpr[n.id]
+        if isinstance(n, ast.Name) and n.id in self.symbols:
+            dtype = self.static(n)
+            if dtype in DTYPES.values():
+                return dtype
+            if dtype in DTYPES:
+                return DTYPES[dtype]
+            raise ValueError(f"{n.id} is not a bound dtype")
         return DTYPES[self.path(n)]
 
     def bounds(self, args):
@@ -53,6 +60,8 @@ class Algebra:
         return result
 
     def extent_list(self, n):
+        if self.shape_slice(n):
+            return self.shape_extents(n)
         if isinstance(n, (ast.Tuple, ast.List)):
             return [self.expr(x, "index") for x in n.elts]
         val = self.expr(n)
@@ -427,6 +436,10 @@ class Algebra:
             for x in (source.elts if isinstance(source, ast.Tuple) else [source])
         ]
         caps = [self.expr(x) for x in operands.elts] if operands else []
+        if d < 0:
+            d += len(src[0].ty.shape)
+        if any(not 0 <= d < len(v.ty.shape) for v in src):
+            raise ValueError("region axis out of range")
         ident = self.expr(identity)
         sliced = []
         for v in src:
@@ -438,8 +451,14 @@ class Algebra:
             callback = self.path(func)
             return self.region(types, lambda *vs: [self.callback(callback, list(vs))])
 
+        summary, (summarized,) = region(summarize, [*sliced, *[v.ty for v in caps]])
+        if (ident.ty.kind == "tensor" and not ident.ty.shape and
+                summarized == Type(ident.ty.elem)):
+            # Reducing the only axis yields a scalar. An empty batch shape
+            # passed to full/zeros supplies the corresponding rank-zero tensor.
+            ident = self.emit("kir.slice", [ident], summarized, {"layout": json.dumps("")})
         regions = [
-            region(summarize, [*sliced, *[v.ty for v in caps]])[0],
+            summary,
             region(combine, [ident.ty, ident.ty])[0],
         ]
         args = [*src, *caps, ident]

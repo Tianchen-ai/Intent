@@ -7,7 +7,7 @@ import json
 import os
 
 from .completion import Completion
-from .signature import valid_denormal_mode
+from .signature import DType, valid_denormal_mode
 from .source import Source, diagnose
 
 
@@ -108,7 +108,11 @@ def fn(function):
 def canonical_ir(definition, *args, dimensions=None, **constexpr):
     """Return kernel IR bytes or the ordered tuple of kernel modules for a bound program.
 
-    A kernel accepts symbolic dimension bindings and constexpr keywords. A program
+    A kernel accepts dimension, dtype and batch bindings, for example
+    dimensions={"T": "f16", "*B": (2, 3), "N": 7}. With no bindings,
+    inspection uses each declared dtype default and one axis for a named batch
+    group. An anonymous leading ellipsis (...) has zero axes in unbound IR.
+    Kernels also accept constexpr keywords. A program
     accepts its usual call arguments and specializes its members from view metadata.
     Pass each module to Compiler.compile(through="kir@canonical").
     """

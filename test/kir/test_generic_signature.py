@@ -1,0 +1,71 @@
+"""Bound dtype and leading shape packs are visible in the physical KIR ABI."""
+import ast
+import pytest
+import intentdsl as I
+from compilerinfra import Compiler
+from conftest import resolve_compiler_library
+from intentdsl.signature import bind_view, resolve_signature, signature
+
+
+T = I.DType("T", floating=True)
+
+
+@I.kernel
+def row_bias(x: I.In[T, ("*B", "N")], bias: I.In[T, ("N",)], y: I.Out[T, ("*B", "N")]):
+    for row in I.parallel(x.shape[:-1]):
+        y[row, :] = x[row, :] + bias[...] + I.cast(1, T)
+
+
+@I.kernel
+def clamp(x: I.In[T, ("*B", "N")], y: I.Out[T, ("*B", "N")]):
+    y[..., :] = I.maximum(x[..., :], I.cast(0.0, x.dtype))
+
+
+@pytest.mark.parametrize("batch", [(), (3,), (2, 3)])
+@pytest.mark.parametrize("dtype", ["f16", "bf16", "f32", "f64"])
+def test_specialized_owner_domain_and_dtype(batch, dtype):
+    with Compiler(resolve_compiler_library()) as cc:
+        for kernel in (row_bias, clamp):
+            ir = I.canonical_ir(kernel, dimensions={"T": dtype, "*B": batch, "N": 7})
+            cc.compile(ir, exit="weft", through="kir@canonical")
+            if kernel is row_bias:
+                assert ir.count(b'"kir.forall"') == len(batch)
+            assert f"memref<{''.join(str(n)+'x' for n in batch)}7x{dtype},".encode() in ir
+
+
+def test_unify_each_input_into_the_same_bindings():
+    formals = signature(ast.parse(row_bias.source).body[0], dict(row_bias.symbols))
+    bound = {}
+    bind_view(formals[0], "f16", (3, 5, 7), bound)
+    bind_view(formals[1], "f16", (7,), bound)
+    assert bound == {"T": "f16", "*B": (3, 5), "N": 7}
+    assert resolve_signature(formals, bound)[2] == dict(name="y", dtype="f16", dims=[3, 5, 7], direction="Out")
+    with pytest.raises(ValueError, match="inconsistent binding for T"):
+        bind_view(formals[1], "bf16", (7,), bound)
+    with pytest.raises(ValueError, match="inconsistent binding for \\*B"):
+        bind_view(formals[0], "f16", (3, 7), bound)
+    with pytest.raises(ValueError, match="floating-point dtype"):
+        bind_view(formals[0], "i32", (3, 7), {})
+    with pytest.raises(ValueError, match="specialization for dtype T"):
+        I.canonical_ir(row_bias)
+
+
+@pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
+def test_same_jit_accepts_different_dtypes_and_batch_strides(backend):
+    import shutil
+    torch = pytest.importorskip("torch")
+    device = "cuda" if backend in {"triton", "cutile"} else "cpu"
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if backend == "mojo" and not shutil.which("mojo"):
+        pytest.skip("requires Mojo")
+    if backend != "mojo":
+        pytest.importorskip({"weft": "weft_core", "triton": "triton", "cutile": "cuda.tile"}[backend])
+    jit = I.jit(clamp, backend=backend)
+    for shape, dtype in [((17,), torch.float16), ((2, 3, 17), torch.float32),
+                         ((2, 3, 17), torch.bfloat16)]:
+        x = torch.arange(0, torch.Size(shape).numel(), device=device).reshape(shape).to(dtype) - 31
+        if dtype == torch.bfloat16:
+            x = x.transpose(0, 1)
+        y = jit.run(x)
+        torch.testing.assert_close(y, torch.maximum(x, torch.zeros_like(x)), rtol=0, atol=0)

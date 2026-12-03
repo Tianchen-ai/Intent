@@ -7,7 +7,7 @@ import math
 import operator
 from enum import Enum
 
-from ..signature import kernel_numeric_attributes, namespace, signature
+from ..signature import DType, kernel_numeric_attributes, namespace, resolve_signature, signature
 from ..source import Source, diagnose
 from contextlib import contextmanager
 from .algebra import Algebra
@@ -62,7 +62,7 @@ def captures(fn, source):
     return tuple(
         (key, value)
         for key, value in values.items()
-        if isinstance(value, (Helper, int, float, str, Enum))
+        if isinstance(value, (Helper, DType, int, float, str, Enum))
         or isinstance(value, type)
         and issubclass(value, Enum)
         or immutable_tuple(value)
@@ -111,14 +111,18 @@ class Lower(Algebra, Builder):
         self.formals = []
         with diagnose(self.location):
             all_params = signature(fn, self.symbols, origin)
+        bindings = dimensions or {}
         if dimensions:
             symbolic = {d for p in all_params for d in p["dims"] if isinstance(d, str)}
-            if dimensions.keys() - symbolic or any(
-                type(n) is not int or n < 0 for n in dimensions.values()
-            ):
+            variables = {p["dtype_var"] for p in all_params if "dtype_var" in p}
+            if dimensions.keys() - (symbolic | variables) or any(
+                not key.startswith("*") and (type(dimensions[key]) is not int or dimensions[key] < 0)
+                for key in symbolic.intersection(dimensions)):
                 raise ValueError("invalid symbolic extent specialization")
-            for p in all_params:
-                p["dims"] = [dimensions.get(d, d) for d in p["dims"]]
+        concrete = resolve_signature(all_params, bindings)
+        self.dtype_bindings = {p["dtype_var"]: c["dtype"] for p, c in zip(all_params, concrete)
+                               if "dtype_var" in p}
+        all_params = concrete
         marked = {p["name"] for p in all_params if p.get("constexpr")}
         if constexpr.keys() - marked:
             raise ValueError("specialization requires a constexpr formal")
@@ -168,6 +172,12 @@ class Lower(Algebra, Builder):
         raise ValueError(f"expected a qualified name at line {n.lineno}")
 
     def static(self, n):
+        if isinstance(n, ast.BinOp) and type(n.op) in (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv):
+            a, b = self.static(n.left), self.static(n.right)
+            if type(a) is not int or type(b) is not int:
+                raise ValueError("static extent arithmetic requires integers")
+            return {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+                    ast.FloorDiv: operator.floordiv}[type(n.op)](a, b)
         if isinstance(n, ast.Name) and self.env.get(n.id) in self.known_indices:
             return self.known_indices[self.env[n.id]]
         if (isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute)
@@ -191,6 +201,10 @@ class Lower(Algebra, Builder):
             return extent
         if isinstance(n, ast.Name) and n.id in self.symbols:
             v = self.symbols[n.id]
+            if isinstance(v, DType):
+                if v.name not in self.dtype_bindings:
+                    raise ValueError(f"dtype {v.name} does not occur in the kernel signature")
+                return DTYPES[self.dtype_bindings[v.name]]
         elif isinstance(n, ast.Name) and n.id in self.constexpr:
             v = self.constexpr[n.id]
         elif isinstance(n, ast.Attribute):
@@ -216,7 +230,8 @@ class Lower(Algebra, Builder):
 
     def expression(self, n, expected):
         if isinstance(n, ast.Name) and n.id in self.env:
-            return self.env[n.id]
+            value = self.env[n.id]
+            return self.pack(enumerate(value)) if isinstance(value, tuple) else value
         if isinstance(n, (ast.Tuple, ast.List)):
             return self.pack(enumerate(self.expr(x) for x in n.elts))
         if isinstance(n, (ast.Constant, ast.Name)):
@@ -411,7 +426,20 @@ class Lower(Algebra, Builder):
         no, _ = self.region([], lambda: [self.literal(False)], "scf.yield")
         return self.emit("scf.if", [first], BOOL, regions=[yes, no])
 
+    @staticmethod
+    def shape_slice(node):
+        return (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute)
+                and node.value.attr == "shape" and isinstance(node.slice, ast.Slice))
+
+    def shape_extents(self, node):
+        base = self.expr(node.value.value)
+        s = node.slice
+        selection = slice(*(self.static(v) if v else None for v in (s.lower, s.upper, s.step)))
+        return [self.dim(base, i) for i in range(len(base.ty.shape))[selection]]
+
     def access(self, node, store=None, update=None):
+        if self.shape_slice(node) and store is None and update is None:
+            return self.pack(enumerate(self.shape_extents(node)))
         if (isinstance(node.value, ast.Attribute) and node.value.attr == "shape"
                 and store is None and update is None and not isinstance(node.slice, ast.Slice)):
             return self.dim(self.expr(node.value.value), self.static(node.slice))
@@ -429,7 +457,23 @@ class Lower(Algebra, Builder):
         if base.ty.kind == "tuple":
             key = self.static(node.slice)
             return self.field(base, len(base.ty.fields) + key if key < 0 else key)
-        parts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        parts = []
+        for sub in (node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]):
+            binding = self.env.get(sub.id) if isinstance(sub, ast.Name) else None
+            if isinstance(binding, tuple):
+                parts.extend(binding)
+            else:
+                parts.append(sub)
+        dots = [i for i, sub in enumerate(parts) if isinstance(sub, ast.Constant) and sub.value is Ellipsis]
+        if dots:
+            if len(dots) != 1:
+                raise ValueError("a subscript accepts one ellipsis")
+            consumed = sum(not (isinstance(sub, ast.Constant) and sub.value in (None, Ellipsis))
+                           for sub in parts)
+            count = len(base.ty.shape) - consumed
+            if count < 0:
+                raise ValueError("too many indices")
+            parts[dots[0]:dots[0]+1] = [ast.Slice()] * count
         layout, dims, coords = [], [], []
         axis = 0
         for n in parts:
@@ -450,7 +494,7 @@ class Lower(Algebra, Builder):
                     coords.append(domain)
                     dims.append("?")
             else:
-                index = self.expr(n, "index")
+                index = n if isinstance(n, Value) else self.expr(n, "index")
                 if index.ty == DOMAIN:
                     layout.append("d")
                     dims.append("?")
@@ -459,7 +503,7 @@ class Lower(Algebra, Builder):
                         raise ValueError("scalar view coordinates require index dtype")
                     # Python scalar indexing counts negative positions from the end.
                     try:
-                        constant = self.static(n)
+                        constant = self.known_indices.get(n) if isinstance(n, Value) else self.static(n)
                     except (TypeError, ValueError, KeyError):
                         constant = None
                     if constant is None:
@@ -490,6 +534,12 @@ class Lower(Algebra, Builder):
                 "kir." + kind + "_store", [base, store, *coords], attrs=attrs
             )
         name = kind + "_load" if kind in ("buffer", "view") else "slice"
+        if kind == "value" and not base.ty.shape:
+            # A scalar reduction can acquire singleton axes for broadcasting.
+            if not dims:
+                return base
+            return self.emit("kir.full", [base, *[self.literal(1) for _ in dims]],
+                             Type(base.ty.elem, tuple(dims)))
         return self.emit(
             "kir." + name, [base, *coords], Type(base.ty.elem, tuple(dims)), attrs
         )
@@ -689,6 +739,43 @@ class Lower(Algebra, Builder):
         name = self.path(it.func)
         if name == "range" and not 1 <= len(it.args) <= 3:
             raise ValueError(BUILTIN_HINTS["range"])
+        if name == "static_range":
+            try:
+                bounds = [self.static(arg) for arg in it.args]
+            except ValueError:
+                bounds = None
+            if bounds is not None and all(type(n) is int for n in bounds):
+                for iv in range(*bounds):
+                    self.env.pop(s.target.id, None)
+                    self.constexpr[s.target.id] = iv
+                    self.statements(s.body)
+                return
+        if name == "parallel" and len(it.args) == 1:
+            item = it.args[0]
+            shape = item.value if isinstance(item, ast.Starred) else item
+            if self.shape_slice(shape):
+                if carries:
+                    raise ValueError("parallel loop cannot carry mutable SSA state")
+                bounds = self.shape_extents(shape)
+
+                def nested(coords):
+                    if len(coords) == len(bounds):
+                        self.env[s.target.id] = coords[0] if len(coords) == 1 else coords
+                        self.statements(s.body)
+                    else:
+                        domain = self.domain([bounds[len(coords)]])
+                        block, _ = self.region([INDEX], lambda iv: nested((*coords, iv)))
+                        self.emit("kir.forall", [domain], regions=[block])
+                    return []
+
+                if bounds:
+                    nested(())
+                else:
+                    # The Cartesian product of zero axes has one coordinate.
+                    with self.scope() as lines:
+                        nested(())
+                    self.lines.extend(lines)
+                return
         args = [self.expr(n, "index") for n in it.args]
         if name == "parallel":
             if carries:
@@ -770,6 +857,11 @@ def root_ir(source: bytes, *, kernel=None, **constexpr) -> bytes:
     def constant(n):
         if isinstance(n, ast.Name) and n.id in symbols:
             return symbols[n.id]
+        if isinstance(n, ast.Attribute) and n.attr in DTYPES:
+            return n.attr
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "DType":
+            return DType(*(constant(arg) for arg in n.args),
+                         **{kw.arg: constant(kw.value) for kw in n.keywords})
         return ast.literal_eval(n)
 
     def parameters(node):

@@ -3,7 +3,7 @@
 import ast
 from dataclasses import dataclass
 
-from ..signature import signature
+from ..signature import bind_view, signature
 
 
 @dataclass(frozen=True)
@@ -58,25 +58,9 @@ def member_ir(program, args, kwargs):
                         f"{callee.name}.{spec['name']}: expected a host scalar"
                     )
             else:
-                expected_dtype = "i64" if spec["dtype"] == "index" else spec["dtype"]
                 actual_dtype = storage_dtype(arg)
                 if actual_dtype == "index":
                     actual_dtype = "i64"
-                if actual_dtype != expected_dtype or len(arg.shape) != len(
-                    spec["dims"]
-                ):
-                    raise ValueError(
-                        f"{callee.name}.{spec['name']}: rank or dtype mismatch"
-                    )
-                for key, extent in zip(spec["dims"], arg.shape):
-                    expected = (
-                        key
-                        if isinstance(key, int)
-                        else dimensions.setdefault(key, extent)
-                    )
-                    if extent != expected:
-                        raise ValueError(
-                            f"{callee.name}.{spec['name']}: inconsistent extent {key}"
-                        )
+                bind_view(spec, actual_dtype, arg.shape, dimensions)
         roots.append(canonical_ir(callee, dimensions=dimensions, **constants))
     return tuple(roots)

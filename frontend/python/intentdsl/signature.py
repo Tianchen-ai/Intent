@@ -1,10 +1,100 @@
 import ast
 from contextlib import nullcontext
+from dataclasses import dataclass
 from .source import diagnose
 from .unified.types import DTYPES
 
 
 _DENORMAL_MODES = ("ieee", "preserve-sign", "positive-zero", "dynamic")
+
+
+@dataclass(frozen=True)
+class DType:
+    """A view element type bound by name. default is for unbound IR inspection."""
+
+    name: str
+    floating: bool = False
+    default: str | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name.isidentifier() or self.name in DTYPES:
+            raise ValueError("a dtype parameter requires a distinct identifier")
+        if type(self.floating) is not bool:
+            raise TypeError("floating must be boolean")
+        if self.default is not None:
+            _check_dtype(self.name, self.floating, self.default)
+
+
+def _check_dtype(name, floating, value):
+    if value not in DTYPES:
+        raise ValueError(f"{name}: expected an Intent dtype, got {value!r}")
+    if floating and not (value.startswith("f") or value == "bf16"):
+        raise ValueError(f"{name}: expected a floating-point dtype, got {value}")
+
+
+def bind_view(spec, dtype, shape, bindings):
+    """Unify one observed view's dtype, batch shape and individual extents."""
+    name = spec["name"]
+    def bind(symbol, value):
+        prior = bindings.setdefault(symbol, value)
+        if prior != value:
+            raise ValueError(f"{name}: inconsistent binding for {symbol}: expected {prior}, got {value}")
+
+    if "dtype_var" in spec:
+        _check_dtype(f"{name} ({spec['dtype_var']})", spec["floating"], dtype)
+        bind(spec["dtype_var"], dtype)
+    elif dtype != ("i64" if spec["dtype"] == "index" else spec["dtype"]):
+        raise ValueError(f"invalid view for {name}: expected dtype {spec['dtype']}, got {dtype}")
+    axes = spec["dims"]
+    if axes and isinstance(axes[0], str) and axes[0].startswith("*"):
+        rank = len(shape) - (len(axes) - 1)
+        if rank < 0:
+            raise ValueError(f"invalid view for {name}: expected at least {len(axes)-1} dimensions, got {len(shape)}")
+        bind(axes[0], tuple(shape[:rank]))
+        axes, shape = axes[1:], shape[rank:]
+    if len(axes) != len(shape):
+        raise ValueError(f"invalid view for {name}: expected rank {len(axes)}, got {len(shape)}")
+    for axis, extent in zip(axes, shape):
+        if isinstance(axis, str):
+            bind(axis, extent)
+        elif axis != extent:
+            raise ValueError(f"{name}: expected dimension {axis}, got {extent}")
+
+
+def expand_dims(axes, bindings):
+    """Expand a leading pack while preserving symbolic (including PyTorch) extents."""
+    dims = []
+    for axis in axes:
+        if isinstance(axis, str) and axis.startswith("*"):
+            batch = bindings.get(axis, (axis[1:],) if axis[1:] else ())
+            if type(batch) is int:
+                batch = (batch,)
+            if not isinstance(batch, (tuple, list)):
+                raise ValueError(f"{axis}: expected a tuple of batch extents")
+            dims.extend(batch)
+        else:
+            dims.append(bindings.get(axis, axis))
+    return dims
+
+
+def resolve_signature(formals, bindings):
+    """Produce the concrete KIR ABI, expanding a named leading batch pack."""
+    resolved = []
+    for formal in formals:
+        spec = dict(formal)
+        if "dtype_var" in spec:
+            symbol = spec.pop("dtype_var")
+            dtype = bindings.get(symbol, spec.pop("dtype_default", None))
+            if dtype is None:
+                raise ValueError(f"{spec['name']}: supply a specialization for dtype {symbol}")
+            _check_dtype(symbol, spec.pop("floating"), dtype)
+            spec["dtype"] = dtype
+        dims = expand_dims(spec["dims"], bindings)
+        if any(not (isinstance(n, str) or type(n) is int and n >= 0) for n in dims):
+            raise ValueError("invalid symbolic extent specialization")
+        spec["dims"] = dims
+        resolved.append(spec)
+    return resolved
 
 
 def valid_denormal_mode(mode):
@@ -146,15 +236,28 @@ def signature(fn, symbols=None, origin=None):
                 direction = spelling(ann.value, owner)
                 dims = [symbols[x.id] if symbols and isinstance(x,ast.Name) and x.id in symbols
                         else ast.literal_eval(x) for x in shape.elts]
+                dims = ["*" if x is Ellipsis else x for x in dims]
                 if (
                     direction not in ("In", "Out", "InOut")
                     or not dims
                     or not all(isinstance(x,str) or type(x) is int and x>=0 for x in dims)
                 ):
                     raise ValueError(f"unsupported view annotation: {ast.unparse(ann)}")
+                for index, dim in enumerate(dims):
+                    if isinstance(dim, str) and dim.startswith("*") and (index or (dim != "*" and not dim[1:].isidentifier())):
+                        raise ValueError("a named batch pack such as '*B' must be the leading dimension")
             else:
                 dtype, dims, direction = ann, [], "Scalar"
             dtype = (symbols or {}).get(dtype.id,dtype.id) if isinstance(dtype, ast.Name) else spelling(dtype, owner)
+            if isinstance(dtype, DType):
+                if direction == "Scalar":
+                    raise ValueError(f"{param.arg}: a dtype variable must be inferred from a view")
+                spec = dict(name=param.arg, dtype=dtype.name, dtype_var=dtype.name,
+                            floating=dtype.floating, dims=dims, direction=direction)
+                if dtype.default is not None:
+                    spec["dtype_default"] = dtype.default
+                args.append(spec)
+                continue
             if constexpr and dtype in ("int","float"):
                 dtype = {"int":"index","float":"f32"}[dtype]
             from enum import Enum
