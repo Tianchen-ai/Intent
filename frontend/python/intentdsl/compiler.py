@@ -11,7 +11,7 @@ from threading import RLock
 from weakref import WeakValueDictionary
 from . import BUILD_ID, Definition, canonical_ir
 from .source import Source, diagnose, native_error
-from .signature import bind_view, resolve_signature, signature
+from .signature import SignatureMismatch, bind_view, resolve_signature, signature
 from .unified.batch import coalescible
 from math import prod
 try:
@@ -231,6 +231,11 @@ class Kernel:
             adapter = self.torch_views if self.torch_views.accepts(value) else self.numpy_views
             shape = shapes[arg["name"]] if shapes is not None else tuple(value.shape)
             bind_view(arg, adapter.describe_dtype(value.dtype), shape, bindings)
+        for i in self._out_indices:
+            spec = self.args[i]
+            for dim in spec["dims"]:
+                if isinstance(dim, str) and dim not in bindings:
+                    raise SignatureMismatch(f"{spec['name']}: cannot infer dimension {dim}; supply an output view")
         return bindings, resolve_signature(self.args, bindings)
 
     def _batch_shapes(self, values):

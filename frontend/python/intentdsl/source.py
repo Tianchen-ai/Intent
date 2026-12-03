@@ -113,7 +113,10 @@ def diagnose(location, callers=()):
         raise error_type("\n".join([message, *(p.excerpt() for p in frames)])) from exc
 
 
-_FILE_POS = re.compile(r'"((?:\\[0-9a-fA-F]{2}|\\.|[^"\\])*)":(\d+):(\d+)')
+# Decode hexadecimal escapes after locating the closing quote. Giving an
+# escape two possible token lengths makes a failed match backtrack over all
+# escaped bytes in a printed operation.
+_FILE_POS = re.compile(r'"((?:\\.|[^"\\])*)":(\d+):(\d+)')
 
 
 def _unquote_path(path):
