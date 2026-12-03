@@ -225,6 +225,8 @@ Inductor 默认开启 `online_softmax`，其 Triton helper 实现分块合并。
 
 对于 `I.ordered`，Block 可以把同一 owner 重复访问的有界地址集提升为 SSA 值。在给定 shape 和 stride 下，每次访问都必须能分解为同一组 owner 坐标与常量偏移；写入后的读取使用最近一次写入的值，保留原求值顺序和类型转换。无法证明地址关系或工作集超出设备容量时，保留原循环。此分析与归约重结合无关。相关上游实现见 [MLIR affine-scalrep](https://mlir.llvm.org/docs/Passes/#-affine-scalrep)。
 
+GPU 的有序 owner 路径保留 binary64 数组的元素类型。Triton 的标量 double 参数须显式标注，精确 double 除法和开方使用 libdevice 的 double 重载。cuTile 的数组描述符支持 double；当前 Python 启动 ABI 的浮点标量按 f32 传递，编译时会诊断 f64 标量参数。[Triton libdevice](https://github.com/triton-lang/triton/blob/main/third_party/nvidia/language/cuda/libdevice.py) · [CUDA Tile Python 类型](https://docs.nvidia.com/cuda/cutile-python/)
+
 ## Region 的 source 与 captures
 
 `I.ordered` 将循环携带的 SSA 状态按源顺序传给下一次迭代。允许独立合并的贡献可以写成 `I.reduce`，按地址分组的更新使用 `I.scatter_reduce`。收缩可以写成 `I.matmul` 或 `I.contract`，概率窄化和因果遮蔽在作者指定的位置生效。

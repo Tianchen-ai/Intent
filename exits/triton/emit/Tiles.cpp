@@ -27,6 +27,8 @@ std::string dtype(Type t) {
   if (isa<Float8E5M2Type>(t)) return "tl.float8e5";
   if (isa<Float8E4M3FNType>(t))
     return "tl.float8e4nv";
+  if (t.isF64())
+    return "tl.float64";
   if (t.isF32())
     return "tl.float32";
   if (t.isInteger(16))
@@ -286,6 +288,9 @@ TerminalPrinter tilePrinter() {
     }
     if (auto f = dyn_cast<FloatAttr>(val)) {
       auto num = f.getValue();
+      if (f.getType().isF64())
+        return "tl.full(()," + std::to_string(num.bitcastToAPInt().getSExtValue()) +
+               ",tl.int64).to(tl.float64,bitcast=True)";
       if (num.isInfinity())
         return std::string(num.isNegative() ? "-float('inf')" : "float('inf')");
       if (num.isNaN())
@@ -321,7 +326,8 @@ TerminalPrinter tilePrinter() {
       }
       if (v.operation() == "arith.divf" &&
           v.attrOfType<StringAttr>("triton_src.division") != "reciprocal")
-        return "tl.div_rn(" + llvm::join(v.operands(), ",") + ")";
+        return std::string(getElementTypeOrSelf(v.resultType(0)).isF64() ? "libdevice.div_rn(" : "tl.div_rn(") +
+               llvm::join(v.operands(), ",") + ")";
       return (v.operand(0) + token + v.operand(1)).str();
     });
   leaf("arith.cmpi", [](const LocalOpView &v) {
@@ -352,7 +358,7 @@ TerminalPrinter tilePrinter() {
     return (viewHasFastMath(v, arith::FastMathFlags::afn) &&
                     !v.attr("triton_src.round_nearest")
                 ? "tl.sqrt(" + v.operand(0) + ")"
-                : "tl.sqrt_rn(" + v.operand(0) + ")")
+                : (getElementTypeOrSelf(v.resultType(0)).isF64() ? "libdevice.sqrt_rn(" : "tl.sqrt_rn(") + v.operand(0) + ")")
         .str();
   });
   p.operations["scf.while"]=PrintRule::local([](const LocalOpView &v,PrintPoint at,PrintContext &c)->llvm::Error{

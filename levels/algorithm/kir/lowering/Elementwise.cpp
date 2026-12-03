@@ -82,11 +82,13 @@ struct ScalarBuilder {
     }
     if (in.isIndex() && isa<FloatType>(out)) {
       Value integer = op("arith.index_cast", v, b.getI64Type());
+      if (out.isF64())
+        return op("arith.sitofp", integer, out);
       Value real = op("arith.sitofp", integer, b.getF32Type());
       return out.isF32() ? real : op("arith.truncf", real, out);
     }
     if (isa<FloatType>(in) && out.isIndex()) {
-      if (!in.isF32())
+      if (in.isF16() || in.isBF16())
         v = op("arith.extf", v, b.getF32Type());
       return op("arith.index_cast", op("arith.fptosi", v, b.getI64Type()), out);
     }
@@ -306,6 +308,11 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       auto spec = llvm::find_if(
           entries, [&](const Entry &e) { return e.opcode == name; });
       auto supportedType = [&](Type t) {
+        // The GPU arithmetic carriers and native sqrt accept binary64. The
+        // polynomial math expansions below are specifically binary32.
+        if (t.isF64())
+          return (target == MathTarget::Triton || target == MathTarget::CuTile) &&
+                 llvm::is_contained(ArrayRef<StringRef>{"cast", "add", "sub", "mul", "fdiv", "sqrt"}, name);
         return t.isF32() || t.isF16() || t.isBF16() || t.isIndex() ||
                t.isSignlessInteger(32) || t.isSignlessInteger(16) ||
                t.isSignlessInteger(8) || t.isInteger(1) ||

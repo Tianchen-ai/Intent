@@ -438,6 +438,9 @@ TerminalPrinter cutilePrinter() {
       return std::to_string(i.getInt());
     }
     auto number = cast<FloatAttr>(val).getValue();
+    if (t.isF64())
+      return "ct.bitcast(ct.full(()," + std::to_string(number.bitcastToAPInt().getSExtValue()) +
+             ",ct.int64),ct.float64)";
     if (number.isInfinity())
       return std::string(number.isNegative() ? "-float('inf')"
                                              : "float('inf')");

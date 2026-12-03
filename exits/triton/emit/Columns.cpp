@@ -20,7 +20,7 @@ void registerColumnRules(TerminalPrinter &printer) {
           std::vector<std::string> args;
           for (auto [id, ty] :
                llvm::zip(view.blockArguments(), view.blockArgumentTypes())) {
-            args.push_back(id);
+            args.push_back(ty.isF64() ? id + ":tl.float64" : id);
             if (row)
               if (auto mem = dyn_cast<MemRefType>(ty)) {
                 auto dims = mem.getRank();

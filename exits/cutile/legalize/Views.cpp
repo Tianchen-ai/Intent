@@ -1309,9 +1309,14 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
   SmallVector<func::FuncOp, 2> fns(module.getOps<func::FuncOp>());
   if (fns.empty() || fns.size() > (callable ? 2u : 1u))
     return failure();
-  for (auto f : fns)
+  for (auto f : fns) {
     if (f.empty() || f.front().empty())
       return failure();
+    // CUDA Tile binds Python floats as f32; ScalarAnnotation supports integer
+    // widths only. Array descriptors carry their own element dtype.
+    if (llvm::any_of(f.getArgumentTypes(), [](Type t) { return t.isF64(); }))
+      return f.emitError("cuTile does not support a binary64 scalar launch parameter");
+  }
   bool isSplitModule = fns.size() == 2;
   auto matrix = fns.back();
   if (isSplitModule &&

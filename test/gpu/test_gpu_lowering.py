@@ -45,9 +45,10 @@ def test_forward_ordered_private_slabs(exit_name):
     pytest.importorskip("cuda.tile" if exit_name == "cutile" else "triton")
 
     @I.kernel
-    def serial(scale: I.f32, x: I.InOut[I.f16, ("N", "N")]):
+    def serial(scale: I.f32, x: I.InOut[I.f64, ("N", "N")]):
         for i in I.ordered(1, x.dim(0)):
-            x[i, 0] = I.cast(I.cast(x[i - 1, 0], I.f32) + scale, I.f16)
+            prior = x[i - 1, 0]
+            x[i, 0] = I.sqrt(prior * prior) + I.f64(1) / I.cast(scale, I.f64)
 
     @I.kernel
     def batched(scale: I.f32, x: I.InOut[I.bf16, ("B", "H", "N", "N")]):
@@ -56,17 +57,20 @@ def test_forward_ordered_private_slabs(exit_name):
                 for i in I.ordered(1, x.dim(2)):
                     x[b, h, i, 0] = I.cast(I.cast(x[b, h, i - 1, 0], I.f32) + scale, I.bf16)
 
-    for kernel, shape, dtype in ((serial, (7, 7), torch.float16),
+    for kernel, shape, dtype in ((serial, (7, 7), torch.float64),
                                  (batched, (2, 3, 7, 7), torch.bfloat16)):
         # Include a non-unit column stride. Untouched columns must retain their values.
         x = torch.arange(shape[-1] * 2, device="cuda").to(dtype).expand(*shape[:-1], -1).clone()[..., ::2]
+        seed = 2.**-30 if dtype == torch.float64 else 0.
+        scale = 1.
+        x[..., 0, 0] = seed
         expected = x.clone()
-        expected[..., :, 0] = torch.arange(7, device="cuda")
+        expected[..., :, 0] = torch.arange(7, device="cuda", dtype=dtype) + seed
         program = I.jit(kernel, backend=exit_name, library=_require_library())
-        with program.compilation_target(1., x) as cc:
+        with program.compilation_target(scale, x) as cc:
             ir = cc.compile(I.canonical_ir(kernel), exit=exit_name, through="block@realized", text=True)
             assert b"block.forward_slab" in ir
-        program.run(1., x)
+        program.run(scale, x)
         torch.testing.assert_close(x, expected, atol=0, rtol=0)
 
 
