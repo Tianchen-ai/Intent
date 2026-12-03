@@ -18,6 +18,8 @@
 using namespace compilerinfra;
 using namespace mlir;
 namespace intentdsl {
+void registerCollapseBatch(compilerinfra::Unit &);
+void addBatchBinding(OpPassManager &, const TargetProfile &, bool emptyPack);
 LogicalResult verifyStructuredKernel(func::FuncOp);
 LogicalResult verifyRowComputation(func::FuncOp fn, Block &row, ValueRange captures, unsigned domainIndex, StringRef dialect, bool canonical) {
   auto abi = fn->getAttrOfType<StringAttr>("kir.abi");
@@ -462,6 +464,7 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
 } // namespace
 namespace CI_UNIT_NAMESPACE {
 void bind(Unit &unit) {
+  intentdsl::registerCollapseBatch(unit);
   unit.dialects = [](DialectRegistry &r) {
     r.insert<intentdsl::kir::KirDialect, func::FuncDialect, arith::ArithDialect,
              scf::SCFDialect, memref::MemRefDialect, math::MathDialect>();
@@ -471,6 +474,8 @@ void bind(Unit &unit) {
         {{canonical ? "canonical" : "imported",
           [canonical](OpPassManager &pm, const TargetProfile &profile) {
             if (canonical) {
+              // A scalar row result still needs its single publication owner.
+              intentdsl::addBatchBinding(pm, profile, /*emptyPack=*/true);
               intentdsl::kir::FastMathPolicy p;
               if (auto *svc =
                       profile.services.get<intentdsl::kir::FastMathPolicy>())

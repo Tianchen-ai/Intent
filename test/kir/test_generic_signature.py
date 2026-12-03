@@ -66,22 +66,37 @@ def broadcast_into_batch(x: I.In[T, ("*B", "N")], offsets: I.In[T, ("K", "N")],
     y[..., :] = x[..., :] + offsets[:, :]
 
 
+@I.kernel
+def observed_coordinate(x: I.In[T, ("*B", "N")], y: I.Out[T, ("*B", "N")]):
+    for i in I.parallel(x.dim(0)):
+        for j in I.parallel(x.dim(1)):
+            y[i, j, :] = x[i, j, :] + I.cast(i, T)
+
+
 def test_only_independent_batch_axes_are_coalesced():
-    from intentdsl.unified.batch import coalescible
-
-    for kernel, legal in [(clamp, True), (row_bias, True), (observed_axis, False),
-                          (broadcast_into_batch, False)]:
-        node = ast.parse(kernel.source).body[0]
-        assert coalescible(kernel, node, signature(node, dict(kernel.symbols))) == legal
-
     torch = pytest.importorskip("torch")
     pytest.importorskip("weft_core")
     x = torch.zeros(3, 5, 7)
-    actual = I.jit(observed_axis, backend="weft").run(x)
-    torch.testing.assert_close(actual, x + 3)
     bias = torch.arange(35, dtype=x.dtype).reshape(5, 7)
-    actual = I.jit(broadcast_into_batch, backend="weft").run(x, bias)
-    torch.testing.assert_close(actual, x + bias)
+    disable = {"nodes": {"kir": {"optimizations": {"levels/algorithm/kir::collapse-batch": False}}}}
+    for kernel, args, expected, collapsed, config in [
+        (clamp, (x,), x, True, {}),
+        (row_bias, (x, bias[0]), x + bias[0] + 1, True, {}),
+        (row_bias, (x, bias[0]), x + bias[0] + 1, False, disable),
+        (observed_axis, (x,), x + 3, False, {}),
+        (observed_coordinate, (x,), x + torch.arange(3)[:, None, None], False, {}),
+        (broadcast_into_batch, (x, bias), x + bias, False, {}),
+        (clamp, (x.transpose(0, 1),), x.transpose(0, 1), False, {}),
+    ]:
+        jit = I.jit(kernel, backend="weft", configuration=config)
+        call = jit.prepare(*args)
+        assert bool(call.batch_shapes) == collapsed
+        if collapsed:
+            assert b"memref<15x7xf32," in jit.root
+            if kernel is row_bias:
+                assert jit.root.count(b'"kir.forall"') == 1
+        call.execute()
+        torch.testing.assert_close(call.result(), expected)
 
 
 @pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])

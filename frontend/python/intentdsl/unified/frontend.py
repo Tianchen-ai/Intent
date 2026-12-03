@@ -120,6 +120,12 @@ class Lower(Algebra, Builder):
                 for key in symbolic.intersection(dimensions)):
                 raise ValueError("invalid symbolic extent specialization")
         concrete = resolve_signature(all_params, bindings)
+        batch_ranks = {}
+        for formal, resolved in zip(all_params, concrete, strict=True):
+            dims = formal["dims"]
+            if dims and isinstance(dims[0], str) and dims[0].startswith("*"):
+                batch_ranks[formal["name"]] = len(resolved["dims"]) - len(dims) + 1
+        self.batch_views = {}
         self.dtype_bindings = {p["dtype_var"]: c["dtype"] for p, c in zip(all_params, concrete)
                                if "dtype_var" in p}
         all_params = concrete
@@ -149,6 +155,8 @@ class Lower(Algebra, Builder):
             kind = "view" if spec["direction"] != "Scalar" else "value"
             val = self.fresh(Type(DTYPES[spec["dtype"]], dims, kind))
             self.formals.append(val)
+            if batch_ranks.get(key, 0) > 1:
+                self.batch_views[val] = batch_ranks[key]
             self.env[spec["name"]] = val
             if spec["direction"] == "In":
                 self.readonly[val] = spec["name"]
@@ -343,6 +351,15 @@ class Lower(Algebra, Builder):
         if not -len(val.ty.shape) <= axis < len(val.ty.shape):
             raise ValueError("axis out of range")
         extent = val.ty.shape[axis]
+        # Keep the SSA source of a specialized batch extent visible. A use
+        # as data differs from a use as a complete parallel iteration domain.
+        axis %= len(val.ty.shape)
+        if (axis < self.batch_views.get(val, 0) or
+                self.batch_views and val.ty.kind != "view" and len(val.ty.shape) > 0):
+            dim = self.emit("kir.dim", [val], INDEX, {"axis": integer(axis)})
+            if isinstance(extent, int):
+                self.known_indices[dim] = extent
+            return dim
         if isinstance(extent, int):
             dim = self.literal(extent, "index")
             if val.ty.kind == "view":

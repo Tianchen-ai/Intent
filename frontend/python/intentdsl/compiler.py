@@ -6,14 +6,13 @@ from enum import Enum
 from dataclasses import dataclass
 import json
 import os
+import re
 from pathlib import Path
 from threading import RLock
 from weakref import WeakValueDictionary
 from . import BUILD_ID, Definition, canonical_ir
 from .source import Source, diagnose, native_error
 from .signature import SignatureMismatch, bind_view, resolve_signature, signature
-from .unified.batch import coalescible
-from math import prod
 try:
     import torch as _torch_mod
 
@@ -155,7 +154,7 @@ class Kernel:
         self.generic = any(self.batch_axes) or any("dtype_var" in a for a in self.args)
         self.binding = (views.Signature(self.args, self.bound_signature)
                         if self.generic else views.Signature(self.args))
-        self.merge_batch = any(self.batch_axes) and coalescible(definition, node, self.args)
+        self._batch_plans = {}
         self.domain = compiler.runtime("kir", "binding.domain")
         self.disk_cache = compiler.runtime("kir", "cache.disk")
         self.torch_views = compiler.runtime("kir", "binding.torch_views")
@@ -204,11 +203,16 @@ class Kernel:
 
     def compilation_target(self, *inputs, outputs=None, **keywords):
         """Open the same configured compiler as prepare, for explicit development observation."""
-        _, _, device, values = self._bind_call(self._with_defaults(inputs, keywords), outputs)
+        values, _, device = self.binding.bind(self._with_defaults(inputs, keywords), outputs)
         facts = self.domain.arguments(
             self.runtime_args, self.runtime_values(values), scalar_slots=self._scalar_slots
         )
         key = self.target.profile(device, values)
+        shapes, _ = self._batch_plan(values, facts, key)
+        if shapes:
+            logical = self.runtime_values(self._logical_views(values, shapes))
+            facts = self.domain.arguments(self.runtime_args, logical, scalar_slots=self._scalar_slots)
+            key = self.target.profile(device, logical)
         return self._target_compiler(key, facts)
 
     def _target_compiler(self, key, facts):
@@ -238,31 +242,40 @@ class Kernel:
                     raise SignatureMismatch(f"{spec['name']}: cannot infer dimension {dim}; supply an output view")
         return bindings, resolve_signature(self.args, bindings)
 
-    def _batch_shapes(self, values):
-        """Fold a named batch only when every participating view admits the same linear index."""
-        if not self.merge_batch:
-            return ()
-        groups = {}
-        for i, (axis, arg, value) in enumerate(zip(self.batch_axes, self.args, values)):
-            if axis is not None:
-                count = value.ndim - len(arg["dims"]) + 1
-                if count != 1:
-                    groups.setdefault(axis, []).append((i, value, count))
-        shapes = []
-        for members in groups.values():
-            if members[0][2] == 0 and all(value.ndim >= 2 for _, value, _ in members):
-                continue
-            for _, value, count in members:
-                strides = (value.stride() if self.torch_views.accepts(value)
-                           else value.strides)
-                lanes = [(n, s) for n, s in zip(value.shape[:count], strides) if n != 1]
-                if any(a != n * b for (_, a), (n, b) in zip(lanes, lanes[1:])):
-                    break
-            else:
-                for i, value, count in members:
-                    shape = (prod(value.shape[:count]), *value.shape[count:])
-                    shapes.append((i, shape))
-        return tuple(shapes)
+    def _batch_plan(self, values, facts, key):
+        """Negotiate the logical view ABI at KIR before binding backend launch facts."""
+        if len(set(filter(None, self.batch_axes))) != 1:
+            return (), None
+        slots = [(i, v.ndim - len(a["dims"]) + 1) for i, (a, v) in
+                 enumerate(zip(self.args, values)) if self.batch_axes[i]]
+        if slots[0][1] == 1 or (slots[0][1] == 0 and all(values[i].ndim for i, _ in slots)):
+            return (), None
+        dimensions, constants, _ = self.specialization(values, facts)
+        geometry = tuple((tuple(f["shape"]), tuple(f["strides"]), f["alias_group"])
+                         if f and "shape" in f else (f or {}).get("scalar") for f in facts)
+        signature = key, geometry, tuple(dimensions.items()), tuple(constants.items())
+        if signature not in self._batch_plans or self.disk_cache.always_compile():
+            root = self.specialized_root(dimensions, constants)
+            by_slot = {self.args[i]["name"]: rank for i, rank in slots}
+            physical = [dict(f, batch_rank=by_slot[a["name"]]) if a["name"] in by_slot else f
+                        for a, f in zip(self.runtime_args, facts, strict=True)]
+            from .cache import compile_cached
+
+            options = dict(self.target.options(key), **self.math_options, arguments=physical)
+            try:
+                lowered, _, _ = compile_cached(self.compiler, root, self.backend, {"options": options},
+                                               {}, through="kir@canonical")
+            except ValueError as exc:
+                raise native_error(exc, self.definition, self.declaration) from exc
+            # MLIR prints embedded quotation marks in StringAttr as hex escapes.
+            # Bind exactly the view shapes published by the native boundary.
+            abi_text = re.search(rb'\bkir\.abi = "((?:[^"\\]|\\.)*)"', lowered)[1]
+            abi = json.loads(re.sub(rb"\\([\da-fA-F]{2})", lambda m: bytes.fromhex(m[1].decode()), abi_text))
+            views = {a["name"]: tuple(a["dims"]) for a in abi}
+            shapes = tuple((i, views[self.args[i]["name"]]) for i, _ in slots
+                           if views[self.args[i]["name"]] != tuple(values[i].shape))
+            self._batch_plans[signature] = shapes, lowered
+        return self._batch_plans[signature]
 
     def _logical_views(self, values, shapes):
         if not shapes:
@@ -272,10 +285,6 @@ class Kernel:
             v = values[i]
             values[i] = v.view(shape) if self.torch_views.accepts(v) else v.reshape(shape)
         return tuple(values)
-
-    def _bind_call(self, inputs, outputs):
-        values, result, device = self.binding.bind(inputs, outputs)
-        return values, result, device, self._logical_views(values, self._batch_shapes(values))
 
     def specialization(self, values, facts):
         constants = {arg["name"]: v for arg, v in zip(self.args, values, strict=True)
@@ -295,14 +304,25 @@ class Kernel:
         return dimensions, constants, abi
 
     def prepare(self, *inputs, outputs=None, artifact_file=None, **keywords):
-        physical, result, device, values = self._bind_call(self._with_defaults(inputs, keywords), outputs)
+        physical, result, device = self.binding.bind(self._with_defaults(inputs, keywords), outputs)
+        values = physical
         with self.lock:
             runtime_values = self.runtime_values(values)
             facts = self.domain.arguments(
                 self.runtime_args, runtime_values, scalar_slots=self._scalar_slots
             )
-            dimensions, constants, abi = self.specialization(values, facts)
             key = self.target.profile(device, runtime_values)
+            shapes, batch_root = self._batch_plan(values, facts, key)
+            if shapes:
+                values = self._logical_views(values, shapes)
+                runtime_values = self.runtime_values(values)
+                physical_facts = facts
+                facts = self.domain.arguments(self.runtime_args, runtime_values, scalar_slots=self._scalar_slots)
+                for f, physical_fact in zip(facts, physical_facts):
+                    if f and "shape" in f and f["shape"] != physical_fact["shape"]:
+                        f["batch_view"] = physical_fact
+                key = self.target.profile(device, runtime_values)
+            dimensions, constants, abi = self.specialization(values, facts)
             # The cost model consumes exact iteration counts and per-view strides.
             geometry_key = tuple(
                 None if a is None else (
@@ -311,7 +331,7 @@ class Kernel:
                 )
                 for a in facts
             )
-            cache_key = (self.build_id, key, geometry_key, tuple(constants.items()),
+            cache_key = (self.build_id, key, geometry_key, batch_root, tuple(constants.items()),
                          tuple(dimensions.items()) if self.generic else ())
             group = self.artifacts.setdefault(cache_key, []) if artifact_file is None else []
             if self.disk_cache.always_compile():
@@ -329,9 +349,9 @@ class Kernel:
                             "Cannot compile an IntentDSL kernel during CUDA Graph capture; "
                             "call prepare() or warmup() before capture"
                         )
-                self.root = self.specialized_root(dimensions, constants)
+                self.root = batch_root or self.specialized_root(dimensions, constants)
                 if artifact_file is None:
-                    emitted, receipt = self.emit_artifact(key, facts)
+                    emitted, receipt = self.emit_artifact(key, facts, batch_checkpoint=batch_root is not None)
                 else:
                     from compilerinfra.measured import unpack
 
@@ -376,7 +396,7 @@ class Kernel:
             return canonical_ir(self.definition, dimensions=dimensions, **constants)
         return _specialized_root(self.definition, tuple(dimensions.items()), tuple(constants.items()))
 
-    def emit_artifact(self, key, facts):
+    def emit_artifact(self, key, facts, *, batch_checkpoint=False):
         from .cache import compile_cached
 
         options = dict(self.target.options(key), **self.math_options, arguments=facts)
@@ -384,7 +404,8 @@ class Kernel:
         toolchain = provenance() if provenance else {}
         try:
             emitted, receipt, hit = compile_cached(
-                self.compiler, self.root, self.backend, {"options": options}, toolchain
+                self.compiler, self.root, self.backend, {"options": options}, toolchain,
+                after="kir@canonical" if batch_checkpoint else None,
             )
             self.disk_cache_hits += int(hit)
             self.mlir_compiles += int(not hit)
@@ -487,8 +508,9 @@ class Kernel:
 
                 capturing = torch.cuda.is_current_stream_capturing()
             if not capturing:
-                values, _, device, logical = self._bind_call(inputs, explicit_outputs)
-                facts = self.domain.arguments(self.runtime_args, self.runtime_values(logical))
+                values, _, device = self.binding.bind(inputs, explicit_outputs)
+                logical = self._logical_views(self.runtime_values(values), call.batch_shapes)
+                facts = self.domain.arguments(self.runtime_args, logical)
                 out_specs = []
                 for idx in self._out_indices:
                     sh = tuple(values[idx].shape)

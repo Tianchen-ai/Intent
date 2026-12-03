@@ -291,7 +291,19 @@ def _analyze_program(program_kernel):
     return param_specs, tuple(mutates), tuple(alloc_returns), fake_impl
 
 
-def _resolve_triton_trace_artifact(kernel, values, device):
+def _trace_facts(kernel, values):
+    facts = []
+    for spec, val in zip(kernel.runtime_args, kernel.runtime_values(values)):
+        if spec["direction"] == "Scalar":
+            facts.append(None)
+        else:
+            facts.append({"shape": [int(d) for d in val.shape],
+                          "strides": [int(s) for s in val.stride()],
+                          "alias_group": len(facts)})
+    return facts
+
+
+def _resolve_triton_trace_artifact(kernel, values, device, batch_root):
     """Compile or load a TMA-free Triton artifact outside dispatch mode without touching data_ptr."""
     import torch
     from torch.utils._mode_utils import no_dispatch
@@ -302,25 +314,10 @@ def _resolve_triton_trace_artifact(kernel, values, device):
             cache = {}
             kernel._triton_trace_cache = cache
 
-        hint_facts = []
-        idx_group = 0
-        for spec, val in zip(kernel.runtime_args, kernel.runtime_values(values)):
-            if spec["direction"] == "Scalar":
-                hint_facts.append(None)
-            else:
-                h_shape = [int(d) for d in val.shape]
-                h_strides = [int(s) for s in val.stride()]
-                hint_facts.append(
-                    {
-                        "shape": h_shape,
-                        "strides": h_strides,
-                        "alias_group": idx_group,
-                    }
-                )
-                idx_group += 1
+        hint_facts = _trace_facts(kernel, values)
         dimensions, constants, abi = kernel.specialization(values, hint_facts)
         geometry = tuple((tuple(f["shape"]), tuple(f["strides"])) if f else None for f in hint_facts)
-        group = cache.setdefault((device, geometry, tuple(constants.items()),
+        group = cache.setdefault((device, geometry, batch_root, tuple(constants.items()),
                                   tuple(dimensions.items()) if kernel.generic else ()), [])
         if kernel.disk_cache.always_compile():
             group.clear()
@@ -332,9 +329,9 @@ def _resolve_triton_trace_artifact(kernel, values, device):
                 break
 
         if artifact is None:
-            kernel.root = kernel.specialized_root(dimensions, constants)
+            kernel.root = batch_root or kernel.specialized_root(dimensions, constants)
             key = (device, False)  # allow_tma=False for wrap_triton compatibility
-            emitted, receipt = kernel.emit_artifact(key, hint_facts)
+            emitted, receipt = kernel.emit_artifact(key, hint_facts, batch_checkpoint=batch_root is not None)
             data = json.loads(emitted)
             artifact = kernel.target.materialize(data)
             artifact.emitted = emitted
@@ -376,8 +373,12 @@ def _launch_triton_step_wrapped(kernel, values, device):
     import torch
     from torch.library import wrap_triton
 
-    values = kernel._logical_views(values, kernel._batch_shapes(values))
-    artifact, row = _resolve_triton_trace_artifact(kernel, values, device)
+    batch_root = None
+    if any(kernel.batch_axes):
+        with kernel.lock:
+            shapes, batch_root = kernel._batch_plan(values, _trace_facts(kernel, values), (device, False))
+        values = kernel._logical_views(values, shapes)
+    artifact, row = _resolve_triton_trace_artifact(kernel, values, device, batch_root)
     values = kernel.runtime_values(values)
     sym_facts = [
         None

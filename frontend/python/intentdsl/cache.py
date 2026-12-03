@@ -19,7 +19,7 @@ def _read_package(cache):
         return emitted, json.loads(header), True
 
 
-def compile_cached(compiler, root, backend, overrides, toolchain):
+def compile_cached(compiler, root, backend, overrides, toolchain, *, through=None, after=None):
     disk = compiler.runtime("kir", "cache.disk")
     identity = getattr(compiler, "installation_identity", None)
     if identity is None:
@@ -27,11 +27,14 @@ def compile_cached(compiler, root, backend, overrides, toolchain):
     configuration = getattr(compiler, "configuration", None)
     if configuration is None:
         configuration = compiler.describe()["configuration"]
-    key = disk.cache_key({
+    identity = {
         "schema": 2, "build": BUILD_ID, "library": identity,
         "root": hashlib.sha256(root).hexdigest(), "backend": backend,
         "configuration": configuration, "exit_options": overrides, "toolchain": toolchain,
-    })
+    }
+    if through or after:
+        identity.update(through=through, after=after)
+    key = disk.cache_key(identity)
     cache = disk.FileCacheManager(key, namespace="artifacts")
     cached = _read_package(cache)
     if cached is not None:
@@ -43,7 +46,16 @@ def compile_cached(compiler, root, backend, overrides, toolchain):
         if cached is not None:
             return cached
         with compiler.derive({"exits": {backend: overrides}}) as target:
-            emitted, receipt = target.compile_runtime(root, exit=backend)
+            if through:
+                emitted = target.compile(root, exit=backend, through=through, text=True)
+                receipt = {}
+            elif after:
+                from compilerinfra.measured import unpack
+
+                package, _ = target.compile_replay(root, exit=backend, after=after)
+                receipt, emitted = unpack(package)
+            else:
+                emitted, receipt = target.compile_runtime(root, exit=backend)
         receipt["build_id"] = BUILD_ID
         if toolchain:
             receipt["downstream_toolchains"] = toolchain
