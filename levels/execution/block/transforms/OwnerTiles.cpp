@@ -412,15 +412,15 @@ bool OwnerTiles::canVectorizeIndependentLoop(scf::ForOp loop) {
   return true;
 }
 
-void OwnerTiles::rememberRow(scf::ForOp loop, memref::StoreOp store, Value tile, Value mask) {
+void OwnerTiles::rememberRow(scf::ForOp loop, memref::StoreOp store, Value tile, Value mask, int64_t validLanes) {
   if (rows == 1 && mask == active && loop->getParentOp() == &space && tile)
-    rowValues[store.getMemRef()] = {loop, SmallVector<Value>(store.getIndices().drop_back()), tile};
+    rowValues[store.getMemRef()] = {loop, SmallVector<Value>(store.getIndices().drop_back()), tile, validLanes};
 }
 
-Value OwnerTiles::previousRow(scf::ForOp loop, memref::LoadOp load, Type type, Value mask) {
+Value OwnerTiles::previousRow(scf::ForOp loop, memref::LoadOp load, Type type, Value mask, int64_t requiredLanes) {
   auto it = rowValues.find(load.getMemRef());
   if (it == rowValues.end() || mask != active || loop->getParentOp() != &space ||
-      it->second.tile.getType() != type ||
+      it->second.tile.getType() != type || requiredLanes > it->second.validLanes ||
       !llvm::equal(it->second.prefix, load.getIndices().drop_back()))
     return {};
   // Both operations are top-level siblings in one CTA. A disjoint-view
@@ -443,7 +443,8 @@ Value OwnerTiles::previousRow(scf::ForOp loop, memref::LoadOp load, Type type, V
 bool OwnerTiles::uniformRowPublication(scf::ForOp loop, const Values &parent, Value mask) {
   if (rows != 1 || loop->getParentOp() != &space || mask != active) return false;
   auto n = getConstantIntValue(loop.getUpperBound());
-  if (!n || *n < 2 || *n > 512 || !llvm::isPowerOf2_64(*n)) return false;
+  if (!n || *n <= 0 || *n > 512) return false;
+  int64_t width = llvm::PowerOf2Ceil(*n);
   auto stores = loop.getBody()->getOps<memref::StoreOp>();
   if (!llvm::hasSingleElement(stores)) return false;
   auto st = *stores.begin();
@@ -451,11 +452,15 @@ bool OwnerTiles::uniformRowPublication(scf::ForOp loop, const Values &parent, Va
   if (st.getIndices().empty() || st.getIndices().back() != iv) return false;
   auto ld = st.getValue().getDefiningOp<memref::LoadOp>();
   Value result;
-  auto type = shaped({*n}, st.getValue().getType());
+  auto type = shaped({width}, st.getValue().getType());
+  if (llvm::any_of(st.getIndices().drop_back(), [&](Value v) { return !loop.isDefinedOutsideOfLoop(v); }) ||
+      llvm::any_of(loop.getBody()->without_terminator(), [&](Operation &op) {
+        return &op != st && &op != ld && (op.getNumRegions() || !isPure(&op));
+      }))
+    return false;
   if (ld && ld->getBlock() == loop.getBody() && !ld.getIndices().empty() && ld.getIndices().back() == iv) {
-    if (loop.getBody()->getOperations().size() != 3) return false;
-    result = previousRow(loop, ld, type, mask);
-  } else if (loop.isDefinedOutsideOfLoop(st.getValue()) && loop.getBody()->getOperations().size() == 2) {
+    result = previousRow(loop, ld, type, mask, *n);
+  } else if (loop.isDefinedOutsideOfLoop(st.getValue())) {
     Value scalar = at(st.getValue(), parent);
     if (isa<ShapedType>(scalar.getType())) return false;
     result = like(scalar, type);
@@ -465,12 +470,18 @@ bool OwnerTiles::uniformRowPublication(scf::ForOp loop, const Values &parent, Va
   for (Value i : st.getIndices().drop_back()) {
     Value index = widen(at(i, parent));
     if (isa<ShapedType>(index.getType())) index = reduce(index, "max", 0);
-    coords.push_back(like(index, shaped({*n}, b.getI64Type())));
+    coords.push_back(like(index, shaped({width}, b.getI64Type())));
   }
-  coords.push_back(lanes(*n));
-  Value keep = exactOwners ? Value() : like(reduce(mask, "max", 0), shaped({*n}, b.getI1Type()));
+  Value offsets = lanes(width);
+  coords.push_back(offsets);
+  Value keep = exactOwners ? Value() : like(reduce(mask, "max", 0), shaped({width}, b.getI1Type()));
+  if (width != *n) {
+    Value tail = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, offsets,
+                                         like(integer(*n), offsets.getType()));
+    keep = keep ? Value(b.create<arith::AndIOp>(loc, keep, tail)) : tail;
+  }
   write(st.getMemRef(), address(st.getMemRef(), coords, SmallVector<int64_t>(coords.size(), 0)), result, keep);
-  rememberRow(loop, st, result, mask);
+  rememberRow(loop, st, result, mask, *n);
   return true;
 }
 
@@ -799,7 +810,7 @@ SmallVector<Value> OwnerTiles::exclusiveScanLoop(
   }
   ldCoords.push_back(lanesB);
   ldAxes.push_back(0);
-  Value cntVec = W == B ? previousRow(loop, srcLd, vecTy, mask) : Value{};
+  Value cntVec = W == B ? previousRow(loop, srcLd, vecTy, mask, B) : Value{};
   if (!cntVec) cntVec = read(srcLd.getMemRef(), address(srcLd.getMemRef(), ldCoords, ldAxes), validB);
 
   Value cnt2D = broadcast(cntVec, scan2DTy, 1);
@@ -829,7 +840,7 @@ SmallVector<Value> OwnerTiles::exclusiveScanLoop(
     stAxes.push_back(0);
     write(st.getMemRef(), address(st.getMemRef(), stCoords, stAxes),
           isIncl ? inclVec : exclVec, validB);
-    if (W == B) rememberRow(loop, st, isIncl ? inclVec : exclVec, mask);
+    if (W == B) rememberRow(loop, st, isIncl ? inclVec : exclVec, mask, B);
   }
 
   Value totalSum = reduce(cntVec, "sum", 0);
@@ -956,7 +967,7 @@ void OwnerTiles::boundedHistogramLoop(scf::ForOp loop,
   hCoords.push_back(lanesB);
   hAxes.push_back(0);
   Value hAddr = address(histSt.getMemRef(), hCoords, hAxes);
-  Value histInit = B_pad == B ? previousRow(loop, histLd, histVecTy, mask) : Value{};
+  Value histInit = B_pad == B ? previousRow(loop, histLd, histVecTy, mask, B) : Value{};
   if (!histInit) histInit = read(histSt.getMemRef(), hAddr, validB);
   if (useAtomicBins)
     atomicXchg(histSt.getMemRef(), hAddr, histInit, validB, "acq_rel", "block");
@@ -1133,7 +1144,7 @@ void OwnerTiles::boundedHistogramLoop(scf::ForOp loop,
   b.setInsertionPointAfter(pLoop);
 
   write(histSt.getMemRef(), hAddr, pLoop.getResult(0), validB);
-  if (B_pad == B) rememberRow(loop, histSt, pLoop.getResult(0), mask);
+  if (B_pad == B) rememberRow(loop, histSt, pLoop.getResult(0), mask, B);
 }
 
 void OwnerTiles::boundedScatterLoop(scf::ForOp loop,
@@ -1253,7 +1264,7 @@ void OwnerTiles::boundedScatterLoop(scf::ForOp loop,
     cCoords.push_back(lanesB);
     cAxes.push_back(0);
     cAddr = address(curSt.getMemRef(), cCoords, cAxes);
-    if (B_pad == B) curInit = previousRow(loop, curLd, shaped({B_pad}, b.getI32Type()), mask);
+    if (B_pad == B) curInit = previousRow(loop, curLd, shaped({B_pad}, b.getI32Type()), mask, B);
     if (!curInit) curInit = read(curSt.getMemRef(), cAddr, validB);
   }
 

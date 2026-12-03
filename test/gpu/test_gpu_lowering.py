@@ -14,6 +14,30 @@ def _require_library():
 
 
 @pytest.mark.parametrize("exit_name", ["triton", "cutile"])
+def test_partial_row_forwarding_keeps_tail(exit_name):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    pytest.importorskip("cuda.tile" if exit_name == "cutile" else "triton")
+
+    @I.kernel
+    def fill_copy(x: I.InOut[I.i32, ("B", "N")], y: I.Out[I.i32, ("B", "N")]):
+        for b in I.parallel(x.dim(0)):
+            for k in I.ordered(x.dim(1) - 1):
+                x[b, k] = I.i32(11)
+            for k in I.ordered(x.dim(1)):
+                y[b, k] = x[b, k]
+
+    x = torch.full((1, 8), 29, device="cuda", dtype=torch.int32)
+    expected = x.clone()
+    expected[:, :-1] = 11
+    copied = I.jit(fill_copy, backend=exit_name, library=_require_library())(x)
+    # InOut and Out are both public results.
+    torch.testing.assert_close(x, expected)
+    torch.testing.assert_close(copied[-1], expected)
+
+
+@pytest.mark.parametrize("exit_name", ["triton", "cutile"])
 def test_forward_ordered_private_slabs(exit_name):
     import torch
     if not torch.cuda.is_available():

@@ -15,10 +15,10 @@ struct OwnerTiles : Tiles {
   OwnerAccess access;
   using Values = llvm::DenseMap<Value, Value>;
   Values outer;
-  struct RowValue { Operation *producer; SmallVector<Value> prefix; Value tile; };
+  struct RowValue { Operation *producer; SmallVector<Value> prefix; Value tile; int64_t validLanes; };
   DenseMap<Value, RowValue> rowValues;
-  void rememberRow(scf::ForOp loop, memref::StoreOp store, Value tile, Value mask);
-  Value previousRow(scf::ForOp loop, memref::LoadOp load, Type type, Value mask);
+  void rememberRow(scf::ForOp loop, memref::StoreOp store, Value tile, Value mask, int64_t validLanes);
+  Value previousRow(scf::ForOp loop, memref::LoadOp load, Type type, Value mask, int64_t requiredLanes);
   bool uniformRowPublication(scf::ForOp loop, const Values &parent, Value mask);
   OwnerTiles(func::FuncOp fn, Operation &scope, StringRef unit,
              OwnerAccess access);
