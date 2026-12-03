@@ -22,7 +22,9 @@ using namespace mlir;
 using namespace compilerinfra;
 namespace CI_UNIT_NAMESPACE {
 #include "Strategies.inc"
-void normalize(OpPassManager &, const TargetProfile &);
+void normalize(OpPassManager &);
+void registerRowTransforms(Unit &);
+void registerOwnerCandidates(Unit &);
 void registerRealizer(Unit &);
 namespace {
 struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
@@ -33,38 +35,7 @@ struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
     if (fn->hasAttr("kir.structured")) {
       if (failed(intentdsl::kir::formElementwiseOwners(fn, "block")))
-        signalPassFailure();
-      return;
-    }
-    if (intentdsl::kir::orderedOwners(fn)) {
-      fn.walk([](Operation *op) {
-        if (op->getName().getStringRef() != "kir.map" ||
-            op->getNumOperands() != 2 || op->getNumResults() != 1 ||
-            !op->getOperand(0).getType().isF32() ||
-            !op->getOperand(1).getType().isF32() ||
-            !op->getResult(0).getType().isInteger(1))
-          return;
-        auto code = op->getAttrOfType<StringAttr>("opcode");
-        if (!code)
-          return;
-        auto pred =
-            llvm::StringSwitch<std::optional<arith::CmpFPredicate>>(
-                code.getValue())
-                .Case("eq", arith::CmpFPredicate::OEQ)
-                .Case("ne", arith::CmpFPredicate::ONE)
-                .Case("lt", arith::CmpFPredicate::OLT)
-                .Case("le", arith::CmpFPredicate::OLE)
-                .Case("gt", arith::CmpFPredicate::OGT)
-                .Case("ge", arith::CmpFPredicate::OGE)
-                .Default(std::nullopt);
-        if (!pred)
-          return;
-        OpBuilder b(op);
-        auto cmp = b.create<arith::CmpFOp>(op->getLoc(), *pred,
-                                           op->getOperand(0), op->getOperand(1));
-        op->getResult(0).replaceAllUsesWith(cmp.getResult());
-        op->erase();
-      });
+        return signalPassFailure();
     }
   }
 };
@@ -243,14 +214,16 @@ void bind(Unit &unit) {
     return llvm::Error::success();};
   unit.families.push_back({{std::move(f), "block@decided", "block@realized"},
                            COMPILERINFRA_SOURCE});
+  registerRowTransforms(unit);
+  registerOwnerCandidates(unit);
   registerStrategies(unit);
   registerRealizer(unit);
   for (StringRef phase : {"panels", "formed", "decided", "realized", "normalized"}) {
     unit.boundaries.push_back(
         {{phase.str(),
-          [phase](OpPassManager &pm, const TargetProfile &profile) {
+          [phase](OpPassManager &pm, const TargetProfile &profile) -> llvm::Error {
             if (phase == "normalized")
-              normalize(pm, profile);
+              normalize(pm);
             if (phase == "panels") {
               auto *caps = profile.services.get<intentdsl::RowCapacity>();
               int64_t width=0;
@@ -278,6 +251,15 @@ void bind(Unit &unit) {
                   pm, "block", profile.services.get<intentdsl::CallFacts>(),
                   false, resident);
               pm.addPass(std::make_unique<Form>());
+              using intentdsl::kir::MathTarget;
+              auto target = llvm::StringSwitch<std::optional<MathTarget>>(profile.name)
+                                .Case("triton", MathTarget::Triton)
+                                .Case("cutile", MathTarget::CuTile)
+                                .Case("bangc", MathTarget::BangC)
+                                .Default(std::nullopt);
+              if (!target)
+                return llvm::createStringError("unsupported block scalar target");
+              intentdsl::kir::legalizeElementwise(pm, *target);
             }
             return llvm::Error::success();
           },
@@ -291,6 +273,11 @@ void bind(Unit &unit) {
                 return fn.emitError("panel tensor operations require block instruction selection");
               }
               if (phase=="panels") return success();
+              if (fn.walk([](Operation *op) {
+                    return op->getName().getStringRef() == "kir.map"
+                               ? WalkResult::interrupt() : WalkResult::advance();
+                  }).wasInterrupted())
+                return fn.emitError("unlowered kir.map in block program");
               if (auto dm = fn->getAttr("denormal-fp-math")) {
                 auto s = dyn_cast<StringAttr>(dm);
                 if (!s || !intentdsl::kir::validDenormalMode(s.getValue()))

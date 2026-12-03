@@ -1,4 +1,5 @@
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/execution/block/ir/PanelBounds.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "intentdsl/levels/execution/block/ir/FoldStripes.h"
@@ -290,26 +291,7 @@ using namespace mlir;
 void formOnlineReductions(func::FuncOp, const compilerinfra::TargetProfile &);
 struct Normalize : PassWrapper<Normalize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Normalize)
-  compilerinfra::TargetProfile profile;
-  explicit Normalize(const compilerinfra::TargetProfile &p) : profile(p) {}
   void runOnOperation() final {
-    for (auto fn : getOperation().getOps<func::FuncOp>()) {
-      if (intentdsl::kir::orderedOwners(fn) &&
-          failed(intentdsl::block::forwardOwners(fn))) {
-        signalPassFailure();
-        return;
-      }
-      if (!intentdsl::kir::orderedOwners(fn) &&
-          !intentdsl::kir::matrixDomain(fn)) {
-        if (failed(intentdsl::block::foldStripes(fn, profile))) {
-          signalPassFailure();
-          return;
-        }
-        formOnlineReductions(fn, profile);
-        intentdsl::block::fuseOwnerReductions(fn, profile,
-                                              /*partitionOutputs=*/true);
-      }
-    }
     getOperation().walk([](Operation *op) {
       if (op->getName().getDialectNamespace() != "block" ||
           op->getNumResults() != 1)
@@ -334,7 +316,83 @@ struct Normalize : PassWrapper<Normalize, OperationPass<ModuleOp>> {
     });
   }
 };
-void normalize(OpPassManager &pm, const compilerinfra::TargetProfile &profile) {
-  pm.addPass(std::make_unique<Normalize>(profile));
+void normalize(OpPassManager &pm) {
+  pm.addPass(std::make_unique<Normalize>());
+}
+
+using FnTransform = LogicalResult (*)(func::FuncOp, const compilerinfra::TargetProfile &);
+
+struct TransformFunction : PassWrapper<TransformFunction, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TransformFunction)
+  FnTransform transform;
+  compilerinfra::TargetProfile profile;
+  TransformFunction(FnTransform transform, const compilerinfra::TargetProfile &profile)
+      : transform(transform), profile(profile) {}
+  void runOnOperation() final {
+    if (failed(transform(getOperation(), profile))) signalPassFailure();
+  }
+};
+
+void registerRowTransforms(compilerinfra::Unit &u) {
+  auto add = [&](StringRef name, StringRef stage, FnTransform transform, std::vector<std::string> after) {
+    u.contributions.push_back({{name.str(), stage.str(),
+        [transform](OpPassManager &pm, const compilerinfra::TargetProfile &p) {
+          pm.addNestedPass<func::FuncOp>(std::make_unique<TransformFunction>(transform, p));
+          return llvm::Error::success();
+        }, {}, std::move(after), true}, COMPILERINFRA_SOURCE});
+  };
+  add("expose-fold-arithmetic", "block@formed", [](func::FuncOp fn, const compilerinfra::TargetProfile &) {
+    if (!intentdsl::kir::orderedOwners(fn)) return success();
+    auto loops = fn.front().front().getRegion(0).front().getOps<scf::ForOp>();
+    if (!llvm::any_of(loops, [](scf::ForOp l) { return l->hasAttr("kir.reassociate"); })) return success();
+    fn.walk([](Operation *op) {
+      if (op->getNumResults() != 1 || op->getNumOperands() == 0 ||
+          op->getName().getDialectNamespace() != "arith" ||
+          !op->getResult(0).getType().isIntOrIndexOrFloat()) return;
+      OpBuilder b(op);
+      if (auto cvt = dyn_cast<arith::UIToFPOp>(op); cvt && cvt.getIn().getType().isInteger(1)) {
+        auto one = b.create<arith::ConstantOp>(op->getLoc(), b.getOneAttr(cvt.getType()));
+        auto zero = b.create<arith::ConstantOp>(op->getLoc(), b.getZeroAttr(cvt.getType()));
+        cvt.replaceAllUsesWith(b.create<arith::SelectOp>(op->getLoc(), cvt.getIn(), one, zero).getResult());
+        cvt.erase();
+      } else {
+        SmallVector<Value> folded;
+        if (succeeded(b.tryFold(op, folded)) && folded.size() == 1 && folded.front() != op->getResult(0)) {
+          op->getResult(0).replaceAllUsesWith(folded.front());
+          op->erase();
+        }
+      }
+    });
+    return success();
+  }, {});
+  add("fold-stripes", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
+    if (intentdsl::kir::orderedOwners(fn) || intentdsl::kir::matrixDomain(fn)) return success();
+    return intentdsl::block::foldStripes(fn, p);
+  }, {});
+  add("online-reduction", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
+    if (intentdsl::kir::orderedOwners(fn)) {
+      auto &space = fn.front().front();
+      auto *facts = p.services.get<intentdsl::CallFacts>();
+      if (facts && fn->getAttrOfType<StringAttr>("kir.normalization") == "online-eligible" &&
+          !space.hasAttr("block.fold_split")) {
+        for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
+          auto span = loop->getAttrOfType<IntegerAttr>("block.contribution_width");
+          if (!span || !loop->hasAttr("kir.reassociate")) continue;
+          auto lo = intentdsl::block::panelRange(loop.getLowerBound(), space, *facts);
+          auto hi = intentdsl::block::panelRange(loop.getUpperBound(), space, *facts);
+          if (lo && hi && (__int128(hi->hi) - lo->lo) > span.getInt())
+            loop->setAttr("block.online_normalization", UnitAttr::get(fn.getContext()));
+        }
+      }
+    } else if (!intentdsl::kir::matrixDomain(fn)) {
+      formOnlineReductions(fn, p);
+    }
+    return success();
+  }, {u.qualify("fold-stripes")});
+  add("fuse-owner-reductions", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
+    if (!intentdsl::kir::orderedOwners(fn) && !intentdsl::kir::matrixDomain(fn))
+      intentdsl::block::fuseOwnerReductions(fn, p, /*partitionOutputs=*/true);
+    return success();
+  }, {u.qualify("online-reduction")});
 }
 } // namespace CI_UNIT_NAMESPACE

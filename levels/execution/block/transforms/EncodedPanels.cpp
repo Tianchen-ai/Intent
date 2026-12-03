@@ -285,8 +285,11 @@ struct Panel {
                                          t.like(factor, fp.getType(), axis));
         };
         auto x = rescale(av, ax, 0), y = rescale(bv, bx, 1);
-        auto range =
-            p.dot.getPrevNode()->getAttrOfType<DenseI64ArrayAttr>("interval");
+        auto *dispatch = p.dot.getPrevNode();
+        auto range = dispatch ? dispatch->getAttrOfType<DenseI64ArrayAttr>("interval")
+                              : DenseI64ArrayAttr{};
+        if (!range)
+          return t.dot(x, y, false, acc);
         auto fast =
             b.create<arith::AndIOp>(loc, inRange(ax, range[0], range[1]),
                                     inRange(bx, range[0], range[1]));
@@ -300,8 +303,8 @@ struct Panel {
             [&]() { return t.dot(x, y, false, acc); });
       });
     };
-    if (!p.dot.getAttrOfType<BoolAttr>(t.symbol("neutral_scale_dispatch"))
-             .getValue())
+    auto neutral = p.dot.getAttrOfType<BoolAttr>(t.symbol("neutral_scale_dispatch"));
+    if (!neutral || !neutral.getValue())
       return general();
     auto g = t.lanes(groups);
     auto ax = readScale(sa, t.address(sa, {row, g}, {0, 1}), validRow, 0),
@@ -1177,6 +1180,15 @@ struct Panel {
   void run(ScaledPanelLowering native, MatrixPanelRead readNative,
            WindowPanelLowering windowNative, MatrixPanelWrite writeNative,
            bool flatRecordBitPlanes) {
+    if (!p.dot.hasAttr("block.encoded_panel")) {
+      native = nullptr;
+      flatRecordBitPlanes = false;
+      // The portable decoder indexes the declared group and member dimensions
+      // separately. A flattened native view belongs only to the fused reader.
+      if (p.dot.getName().stripDialect() == "scaled_contract" ||
+          p.dot.getName().stripDialect() == "quant_contract")
+        t.fn->removeAttr(t.symbol("native_views"));
+    }
     bool records = p.dot.getName().stripDialect() == "q4k_dot";
     bool isQuant = p.dot.getName().stripDialect() == "quant_contract";
     bool hasWindow = p.dot.getName().stripDialect() == "window_contract";

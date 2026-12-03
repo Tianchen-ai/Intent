@@ -14,20 +14,21 @@ void registerMixedOwners(Unit &u) {
       -> llvm::Expected<std::vector<StructuralCandidate>> {
     std::vector<StructuralCandidate> candidates;
     Builder b(o->getContext());
-    for (int rows : {4, 8, 16, 32, 64, 128})
-      for (int span : {32, 64, 128})
-        if (auto axis = intentdsl::block::issueAxis(o, p, rows, span)) {
-          auto d = b.getDictionaryAttr(
-              {b.getNamedAttr("memory", b.getStringAttr("matrix-fold")),
-               b.getNamedAttr("width", b.getI64IntegerAttr(rows)),
-               b.getNamedAttr("span", b.getI64IntegerAttr(span)),
-               b.getNamedAttr("axis", b.getI64IntegerAttr(*axis))});
-          candidates.push_back(
-              {"pair-" + std::to_string(rows) + "x" + std::to_string(span),
-               "fold-matrix-issue",
-               d,
-               {"disjoint-owners"}});
-        }
+    if (auto tiles = o->getAttrOfType<ArrayAttr>("block.paired_tiles"))
+      for (auto attr : tiles) {
+        auto tile = dyn_cast<DenseI64ArrayAttr>(attr);
+        if (!tile || tile.size() != 3)
+          return llvm::createStringError("invalid paired fold tile");
+        auto rows = tile[0], span = tile[1], axis = tile[2];
+        auto d = b.getDictionaryAttr(
+            {b.getNamedAttr("memory", b.getStringAttr("matrix-fold")),
+             b.getNamedAttr("width", b.getI64IntegerAttr(rows)),
+             b.getNamedAttr("span", b.getI64IntegerAttr(span)),
+             b.getNamedAttr("axis", b.getI64IntegerAttr(axis))});
+        candidates.push_back(
+            {"pair-" + std::to_string(rows) + "x" + std::to_string(span),
+             "fold-matrix-issue", d, {"disjoint-owners"}});
+      }
     for (int span : {16, 32, 64, 128, 256, 512, 1024, 2048, 4096})
       if (intentdsl::block::panelFolds(o, p, span)) {
         auto d = b.getDictionaryAttr(

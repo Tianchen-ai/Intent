@@ -367,10 +367,14 @@ void bind(Unit &u) {
   }
   u.dialects = dialect;
   supply(u);
+  u.contributions.push_back({{"reuse-fragments", "dsa@formed",
+      [](OpPassManager &pm, const TargetProfile &p) {
+        intentdsl::dsa::reuseFragments(pm, p);
+        return llvm::Error::success();
+      }, {}, {}, true}, COMPILERINFRA_SOURCE});
   for (bool ready : {false, true})
     u.boundaries.push_back({{ready ? "supplied" : "formed",
-                             [ready](OpPassManager &pm, const TargetProfile &p) {
-                               if (!ready) intentdsl::dsa::reuseFragments(pm, p);
+                             [](OpPassManager &, const TargetProfile &) {
                                return llvm::Error::success();
                              },
                              [ready](ModuleOp m, const TargetProfile &p) {

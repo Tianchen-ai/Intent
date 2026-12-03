@@ -62,7 +62,7 @@ static bool isLargeScalarOwnerSpace(Operation *space, const TargetProfile &p,
               .wasInterrupted();
 }
 static int64_t directWidth(Operation *space, const TargetProfile &p, int64_t count) {
-  if (p.name == "triton" || p.name == "cutile")
+  if (space->hasAttr("block.mapped_panel") && (p.name == "triton" || p.name == "cutile"))
     if (auto product = mappedProduct(space, p.services.get<CallFacts>()))
       for (int64_t width : {8192, 4096, 2048, 1024, 512, 256})
         if (product->tile(width).first) return width;
@@ -353,31 +353,8 @@ llvm::Error emitOwnerArtifact(func::FuncOp fn, StringRef src,
 }
 } // namespace intentdsl::block
 namespace CI_UNIT_NAMESPACE {
-namespace {
-struct ExposeFoldArithmetic
-    : PassWrapper<ExposeFoldArithmetic, OperationPass<func::FuncOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExposeFoldArithmetic)
-  void runOnOperation() final {
-    auto fn = getOperation();
-    if (fn.empty() || fn.front().empty())
-      return;
-    auto &space = fn.front().front();
-    if (space.getName().getStringRef() != "block.owner_space")
-      return;
-    if (llvm::any_of(space.getRegion(0).front().getOps<scf::ForOp>(),
-                     [](scf::ForOp loop) { return loop->hasAttr("kir.reassociate"); }))
-      intentdsl::kir::exposePanelArithmetic(fn);
-  }
-};
-} // namespace
 void registerOrdered(Unit &u) {
   using namespace intentdsl;
-  u.contributions.push_back(
-      {{"expose-fold-arithmetic", "block@formed",
-        [](OpPassManager &pm, const TargetProfile &) {
-          pm.addNestedPass<func::FuncOp>(std::make_unique<ExposeFoldArithmetic>());
-          return llvm::Error::success();
-        }, {}, {}, true}, COMPILERINFRA_SOURCE});
   DecisionFamily f;
   f.name = "ordered-owners";
   f.applies = [](Operation *o) {
@@ -387,6 +364,9 @@ void registerOrdered(Unit &u) {
   f.read = [](Operation *o) { return o->getAttr("block.owner_choice"); };
   f.write = [](Operation *o, Attribute a) {
     o->setAttr("block.owner_choice", a);
+    for (StringRef attr : {"block.forward_candidate", "block.column_candidate",
+                           "block.prefetch_widths", "block.paired_tiles"})
+      o->removeAttr(attr);
     return llvm::Error::success();
   };
   f.verify = [](Operation *o, Attribute a,
@@ -517,7 +497,7 @@ void registerOrdered(Unit &u) {
       -> llvm::Expected<std::vector<StructuralCandidate>> {
     auto count = block::ownerCount(o, *p.services.get<CallFacts>());
     std::vector<StructuralCandidate> cs;
-    bool eligible = block::canForwardOwners(o, p);
+    bool eligible = o->hasAttr("block.forward_candidate");
     auto b = Builder(o->getContext());
     if (auto plan = block::columnFold(*o, *p.services.get<CallFacts>())) {
       auto &machine = *p.services.get<block::OwnerMachine>();
@@ -535,7 +515,7 @@ void registerOrdered(Unit &u) {
                  {"disjoint-owners", "reassociable-fold"}});
           }
     }
-    if (block::columnPrefixes(o, p)) {
+    if (o->hasAttr("block.column_candidate")) {
       auto d = b.getDictionaryAttr(
           {b.getNamedAttr("width", b.getI64IntegerAttr(1)),
            b.getNamedAttr("memory", b.getStringAttr("columns"))});
@@ -548,8 +528,8 @@ void registerOrdered(Unit &u) {
       if (!block::legalWidth(a, count, maxDirectW))
         continue;
       if (w <= 32)
-        for (auto group : {4, 16})
-          if (block::canGroupReads(o, p, group)) {
+        if (auto groups = o->getAttrOfType<DenseI64ArrayAttr>("block.prefetch_widths"))
+          for (auto group : groups.asArrayRef()) {
             auto d = b.getDictionaryAttr(
                 {b.getNamedAttr("width", a),
                  b.getNamedAttr("memory", b.getStringAttr("prefetch")),
@@ -596,7 +576,7 @@ void registerOrdered(Unit &u) {
   r.name = "map-owner-tile";
   r.family = u.qualify("ordered-owners");
   r.apply = [](Operation *o, Attribute a, const TargetProfile &p,
-               RewriterBase &b) {
+               RewriterBase &b) -> llvm::Error {
     auto f = p.services.get<CallFacts>();
     auto fn = o->getParentOfType<func::FuncOp>();
     for (auto arg : fn.getArguments())
@@ -660,15 +640,6 @@ void registerOrdered(Unit &u) {
       for (auto loop : o->getRegion(0).front().getOps<scf::ForOp>())
         if (block::panelFold(loop, o->hasAttr("block.pair_axis"))) {
           loop->setAttr("block.contribution_width", d.get("span"));
-          // A second traversal rereads the score inputs. One panel already
-          // fits locally; streaming several panels can amortize rescaling.
-          auto lo = block::panelRange(loop.getLowerBound(), *o, *f);
-          auto hi = block::panelRange(loop.getUpperBound(), *o, *f);
-          if (loop->hasAttr("kir.reassociate") &&
-              fn->getAttrOfType<StringAttr>("kir.normalization") == "online-eligible" &&
-              !o->hasAttr("block.fold_split") && lo && hi &&
-              (__int128(hi->hi) - lo->lo) > d.getAs<IntegerAttr>("span").getInt())
-            loop->setAttr("block.online_normalization", b.getUnitAttr());
           for (auto &op : loop.getBody()->without_terminator()) {
             if (block::rectangularTokenLoad(op, loop))
               op.setAttr("block.rectangular_tokens", b.getUnitAttr());
@@ -711,8 +682,11 @@ void registerOrdered(Unit &u) {
       for (auto *s : reads->slices)
         s->setAttr("block.broadcast_read", b.getUnitAttr());
     }
-    if (d.getAs<StringAttr>("memory") == "forward")
+    if (d.getAs<StringAttr>("memory") == "forward") {
       o->setAttr("block.forward_slab", b.getUnitAttr());
+      if (failed(block::forwardOwners(fn)))
+        return llvm::createStringError("invalid forward owner plan");
+    }
     if (d.getAs<StringAttr>("memory") == "columns") {
       o->setAttr("block.column_prefixes", b.getUnitAttr());
       block::realizeColumns(fn);

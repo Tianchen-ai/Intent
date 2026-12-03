@@ -3186,7 +3186,7 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
 LogicalResult OwnerTiles::build() {
   Value blockId = pid(0);
   if ((unit == "exits/triton" || unit == "exits/cutile") && logical >= 256) {
-    if (auto product = mappedProduct(&space, nullptr); product && product->tile(logical).first) {
+    if (auto product = mappedProduct(&space, nullptr); space.hasAttr("block.mapped_panel") && product && product->tile(logical).first) {
       auto [bm, bn] = product->tile(logical);
       constexpr int64_t bk = 32;
       auto cols = integer(product->n / bn);
