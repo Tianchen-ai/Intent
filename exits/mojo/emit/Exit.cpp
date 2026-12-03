@@ -55,6 +55,9 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   auto caps = std::make_shared<intentdsl::cpu::RowMachine>();
   caps->maskedContiguousLoads = true;
   caps->vectorBits = *bits;
+  caps->legalizeScalars = [](OpPassManager &pm) {
+    intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Mojo);
+  };
   // The x86-64 AVX-512 encoding addresses 32 vector registers, AVX2 16.
   caps->ownerRegisters = *bits == 512 ? 32 : *bits == 256 ? 16 : 0;
   caps->l1CacheBytes = options.getInteger("l1_cache_bytes").value_or(0);
@@ -96,7 +99,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
 void registerBlockCost(Unit &);
 void registerOneDNN(Unit &);
 void registerMatrixContracts(Unit &);
-void registerMojoAddressOptimization(Unit &);
 void bind(Unit &u) {
   intentdsl::cpu::registerWeightExp(u);
   intentdsl::kir::registerDotSemantics(
@@ -116,7 +118,6 @@ void bind(Unit &u) {
   registerBlockCost(u);
   registerOneDNN(u);
   registerMatrixContracts(u);
-  registerMojoAddressOptimization(u);
   auto addParity = [&](ParityDeclaration d) {
     u.parity.push_back({std::move(d), COMPILERINFRA_SOURCE});
   };
@@ -181,7 +182,7 @@ void bind(Unit &u) {
   addParity({"levels/execution/cpu::narrow-i32-addressing",
              "x86",
              ParityStatus::Implemented,
-             {"exits/mojo::narrow-proven-addresses"},
+             {"levels/execution/cpu::narrow-address"},
              "proveNarrowAddress-backed 32-bit signed coordinate and offset narrowing"});
   addParity({"levels/execution/cpu::riscv-vector-execution",
              "riscv64",
@@ -193,8 +194,6 @@ void bind(Unit &u) {
     u.boundaries.push_back(
         {{phase.str(),
           [phase](OpPassManager &pm, const TargetProfile &p) {
-            if (phase == "legal")
-              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Mojo);
             if (phase == "callable")
               publishABI(pm);
             if (phase == "realized") {

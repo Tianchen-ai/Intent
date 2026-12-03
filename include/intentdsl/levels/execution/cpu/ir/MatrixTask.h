@@ -17,6 +17,44 @@ struct MatrixMachine {
   std::vector<MatrixImplementation> choices, records;
   std::string integerPacking, estimate;
   std::vector<MatrixImplementation> contracts;
+  void addContract(int64_t r, int64_t c, int64_t d, int64_t lanes,
+                   llvm::StringRef unitId, llvm::StringRef id,
+                   llvm::StringRef est, llvm::StringRef dtype,
+                   int64_t kAlign = 1, bool contigK = false,
+                   bool ftz = false) {
+    MatrixImplementation impl;
+    impl.rows = r;
+    impl.cols = c;
+    impl.depth = d;
+    impl.lanes = lanes;
+    impl.id = (unitId + "::" + id).str();
+    impl.estimator = (unitId + "::" + est).str();
+    impl.dtype = dtype.str();
+    impl.kAlign = kAlign;
+    impl.requiresContiguousLhsK = contigK;
+    impl.flushesSubnormals = ftz;
+    contracts.push_back(std::move(impl));
+  }
+  void populateVendorBrgemmContracts(llvm::StringRef unitId,
+                                     llvm::StringRef est, int64_t v) {
+    for (auto [r, c, d] :
+         std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
+             {6, 4 * v, 64}, {12, 4 * v, 64}, {8, 3 * v, 64}, {12, 3 * v, 64},
+             {12, 2 * v, 64}, {14, 2 * v, 64}, {8, 2 * v, 64}, {4, 2 * v, 64}}) {
+      addContract(r, c, d, v, unitId, "onednn-brgemm-f32", est, "f32", 1, true,
+                  false);
+      addContract(r, c, d, v, unitId, "onednn-brgemm-f16", est, "f16", 1, true,
+                  false);
+    }
+    for (auto [r, c, d] :
+         std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
+             {16, 4 * v, 64}, {32, 4 * v, 64}, {16, 2 * v, 64}, {32, 2 * v, 64}}) {
+      addContract(r, c, d, v, unitId, "onednn-brgemm-bf16", est, "bf16", 2,
+                  true, true);
+      addContract(r, c, d, v, unitId, "onednn-brgemm-s8", est, "s8", 4, true,
+                  false);
+    }
+  }
 };
 mlir::Operation *findMatrixTask(mlir::func::FuncOp);
 bool matrixTask(mlir::func::FuncOp);

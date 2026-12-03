@@ -22,7 +22,6 @@ TerminalPrinter weftTerminalPrinter();
 void registerWeftMatrixContracts(Unit &);
 void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &, int64_t,
                                  bool);
-void registerWeftAddressOptimization(Unit &);
 void publishWeftABI(OpPassManager &);
 void lower(OpPassManager &, StringRef, const intentdsl::CallFacts &,
            const RecordFields &, int64_t);
@@ -174,6 +173,9 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
 
   auto caps = std::make_shared<intentdsl::cpu::RowMachine>();
   caps->vectorBits = *bits;
+  caps->legalizeScalars = [](OpPassManager &pm) {
+    intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Weft);
+  };
   caps->l1CacheBytes = options.getInteger("l1_cache_bytes").value_or(0);
   caps->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);
   caps->structuredRows = false;
@@ -208,6 +210,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
     caps->wideningPanel = v;
   }
   caps->boundWidening = isRvv;
+  caps->integerNarrowCarry = true;
   if (isRvv)
     caps->repeatedScoreOwners = std::min<int64_t>(v, vecRegs / 4);
   else if (*bits >= 256)
@@ -260,7 +263,6 @@ void bind(Unit &u) {
       "FP8 matrix unit on this CPU target: no documented implementation.");
   nativePanelCost(u);
   registerWeftMatrixContracts(u);
-  registerWeftAddressOptimization(u);
   auto addParity = [&](ParityDeclaration d) {
     u.parity.push_back({std::move(d), COMPILERINFRA_SOURCE});
   };
@@ -310,50 +312,44 @@ void bind(Unit &u) {
              "*",
              ParityStatus::Implemented,
              {"levels/execution/cpu::row-reduction",
-              "levels/execution/cpu::row-scan", "exits/weft::task-values"},
+              "levels/execution/cpu::row-scan",
+              "levels/execution/cpu::allocate"},
              "Vectorized Weft row reductions, inclusive scan, Welford moments, and L1d row caching"});
   addParity({"levels/execution/cpu::keyed-ticket-reservation",
              "*",
              ParityStatus::Implemented,
              {"levels/execution/cpu::key-reduction",
-              "levels/execution/cpu::keyed-atomics", "exits/weft::task-values"},
+              "levels/execution/cpu::keyed-atomics",
+              "levels/execution/cpu::allocate"},
              "Private local_alloc range reservations, sharded key owners, and single-owner atomic RMW"});
   addParity({"levels/execution/cpu::tile-2d-transpose",
              "*",
              ParityStatus::Implemented,
              {"levels/execution/cpu::rectangular-copy",
-              "levels/execution/cpu::permutation", "exits/weft::task-values"},
+              "levels/execution/cpu::permutation",
+              "levels/execution/cpu::allocate"},
              "2D tile and destination-walk rectangular copy tasks"});
   addParity({"levels/execution/cpu::counter-philox-rng",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/cpu::pointwise", "exits/weft::task-values"},
+             {"levels/execution/cpu::pointwise",
+              "levels/execution/cpu::allocate"},
              "10-round Philox-4x32 counter RNG with 4-lane contiguous output reuse"});
   addParity({"levels/execution/cpu::narrow-i32-addressing",
              "*",
              ParityStatus::Implemented,
-             {"exits/weft::narrow-proven-addresses"},
+             {"levels/execution/cpu::narrow-address"},
              "proveNarrowAddress-verified 32-bit signed host tile offset narrowing"});
   addParity({"levels/execution/cpu::riscv-vector-execution",
              "*",
              ParityStatus::Implemented,
-             {"exits/weft::weft-simd-fma", "exits/weft::task-values"},
+             {"exits/weft::weft-simd-fma", "levels/execution/cpu::allocate"},
              "Native RVV 1.0 vector/panel compilation across SG2044, RVV V100, SpacemiT K1, K3 X100, and K3 A100"});
   u.dialects = dialect;
-  u.realizers.push_back(
-      {{"task-values", "levels/execution/cpu::storage",
-        [](Operation *op, Attribute requirement, const TargetProfile &p,
-           RewriterBase &rw) -> llvm::Error {
-          return intentdsl::cpu::realizeLocalValues(op, requirement, p, rw,
-                                                    "weft-task-ssa");
-        }},
-       COMPILERINFRA_SOURCE});
   for (StringRef phase : {"legal", "realized", "callable"})
     u.boundaries.push_back(
         {{phase.str(),
           [phase](OpPassManager &pm, const TargetProfile &p) {
-            if (phase == "legal")
-              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Weft);
             int64_t tailVec = 1;
             if (auto *rm = p.services.get<intentdsl::cpu::RowMachine>())
               tailVec = std::max<int64_t>(1, rm->vectorBits / 32);

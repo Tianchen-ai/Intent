@@ -7,6 +7,7 @@
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
+#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
@@ -385,16 +386,23 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
     getContext().getOrLoadDialect<arith::ArithDialect>();
     getContext().getOrLoadDialect<math::MathDialect>();
     if (intentdsl::cpu::matrixTask(f)) {
-      if (failed(lowerWeftMatrix(f, record)))
+      if (failed(lowerWeftMatrix(f, record))) {
         signalPassFailure();
+        return;
+      }
     } else if (intentdsl::cpu::ownerTask(f)) {
-      if (failed(lowerWeftOrdered(f, facts, record.grouped)))
+      if (failed(lowerWeftOrdered(f, facts, record.grouped))) {
         signalPassFailure();
+        return;
+      }
     } else {
       if (failed(lowerWeftRow(f, facts, record.grouped, tailVecWidth,
-                              record.privateStackBytes)))
+                              record.privateStackBytes))) {
         signalPassFailure();
+        return;
+      }
     }
+    intentdsl::cpu::narrowMaterializedAddresses(m);
   }
 };
 
@@ -458,7 +466,7 @@ LogicalResult verifyHost(ModuleOp m, const compilerinfra::TargetProfile &p,
   if (phase != "legal")
     return m.emitError("unlowered CPU task past weft@legal");
 
-  if (failed(intentdsl::cpu::verifyTask(m, p, "weft-task-ssa")))
+  if (failed(intentdsl::cpu::verifyTask(m, p, "private-values")))
     return failure();
   auto fn = *m.getOps<func::FuncOp>().begin();
   if (intentdsl::cpu::ownerTask(fn)) {

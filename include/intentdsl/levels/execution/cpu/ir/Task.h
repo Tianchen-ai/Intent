@@ -6,6 +6,8 @@ struct RowConfig {
   int64_t grain, columns;
 };
 struct RowMachine {
+  // Expose supported scalar instructions before analyzing loop vectorization.
+  void (*legalizeScalars)(mlir::OpPassManager &) = nullptr;
   int64_t vectorBits, workers;
   unsigned packedOwners = 0;
   unsigned repeatedScoreOwners = 0;
@@ -29,6 +31,7 @@ struct RowMachine {
   bool structuredRows = false;
   bool maskedContiguousLoads = false;
   bool boundWidening = false;
+  bool integerNarrowCarry = false;
   int64_t wideningPanel =
       0; // Fixed-width panels supported for mixed-width live values.
   mlir::ArrayAttr wideningConfigurations(mlir::MLIRContext *ctx) const;

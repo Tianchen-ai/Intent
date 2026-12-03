@@ -6,6 +6,7 @@
 #include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
+#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/Pack.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -530,10 +531,12 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       getContext().getOrLoadDialect<mlir::scf::SCFDialect>();
       intentdsl::cpu::lowerColumnPartition(fn);
       if (failed(memberAccesses(fn, true)) ||
-          failed(lowerMojoOrdered(fn, facts, lanes)))
+          failed(lowerMojoOrdered(fn, facts, lanes))) {
         signalPassFailure();
-      else
+      } else {
         bindNaturalExp(fn);
+        intentdsl::cpu::narrowMaterializedAddresses(getOperation());
+      }
       return;
     }
     if (intentdsl::cpu::findMatrixTask(first.getParentOfType<func::FuncOp>())) {
@@ -541,10 +544,12 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       getContext().getOrLoadDialect<mlir::arith::ArithDialect>();
       getContext().getOrLoadDialect<mlir::math::MathDialect>();
       auto fn = first.getParentOfType<func::FuncOp>();
-      if (failed(lowerMojoMatrix(fn)))
+      if (failed(lowerMojoMatrix(fn))) {
         signalPassFailure();
-      else
+      } else {
         bindNaturalExp(fn);
+        intentdsl::cpu::narrowMaterializedAddresses(getOperation());
+      }
       return;
     }
     for (auto fn : getOperation().getOps<func::FuncOp>())
@@ -636,10 +641,12 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
         Columns(op).run(effLanes, knownCols);
       }
     }
-    if (failed(lowerMojoRow(fn, effLanes, lanes)))
+    if (failed(lowerMojoRow(fn, effLanes, lanes))) {
       signalPassFailure();
-    else
+    } else {
       bindNaturalExp(fn);
+      intentdsl::cpu::narrowMaterializedAddresses(getOperation());
+    }
   }
 };
 } // namespace

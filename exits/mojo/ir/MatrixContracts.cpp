@@ -666,44 +666,15 @@ void registerMatrixContracts(Unit &u) {
 }
 
 void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v) {
-  auto add = [&](int64_t r, int64_t c, int64_t d, int64_t lanes,
-                 llvm::StringRef id, llvm::StringRef est, llvm::StringRef dtype,
-                 int64_t kAlign = 1, bool contigK = false, bool ftz = false) {
-    intentdsl::cpu::MatrixImplementation impl;
-    impl.rows = r;
-    impl.cols = c;
-    impl.depth = d;
-    impl.lanes = lanes;
-    impl.id = ("exits/mojo::" + id).str();
-    impl.estimator = ("exits/mojo::" + est).str();
-    impl.dtype = dtype.str();
-    impl.kAlign = kAlign;
-    impl.requiresContiguousLhsK = contigK;
-    impl.flushesSubnormals = ftz;
-    m.contracts.push_back(std::move(impl));
-  };
-
   for (auto [r, c, d] : std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
            {2, v, 32}, {4, 2 * v, 64}, {8, 2 * v, 64}, {8, 4 * v, 64},
            {8, 3 * v, 128}, {12, 2 * v, 128}}) {
-    add(r, c, d, v, "simd-fma", "register-block", "any");
+    m.addContract(r, c, d, v, "exits/mojo", "simd-fma", "register-block",
+                  "any");
     if (!m.integerPacking.empty())
-      add(r, c, d, v, "vnni-dot4", "register-block", "vnni-dot4", 4, true,
-          false);
+      m.addContract(r, c, d, v, "exits/mojo", "vnni-dot4", "register-block",
+                    "vnni-dot4", 4, true, false);
   }
-
-  // Vendor oneDNN BRGeMM candidates (AVX-512 32-ZMM bounded vs AMX 8-TMM)
-  for (auto [r, c, d] : std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
-           {4, 2 * v, 64}, {8, 2 * v, 64}, {12, 2 * v, 64}, {14, 2 * v, 64},
-           {6, 4 * v, 64}, {12, 4 * v, 64}, {8, 3 * v, 64}, {12, 3 * v, 64}}) {
-    add(r, c, d, v, "onednn-brgemm-f32", "brgemm-tile", "f32", 1, true, false);
-    add(r, c, d, v, "onednn-brgemm-f16", "brgemm-tile", "f16", 1, true, false);
-  }
-  for (auto [r, c, d] :
-       std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
-           {16, 2 * v, 64}, {32, 2 * v, 64}, {16, 4 * v, 64}, {32, 4 * v, 64}}) {
-    add(r, c, d, v, "onednn-brgemm-bf16", "brgemm-tile", "bf16", 2, true, true);
-    add(r, c, d, v, "onednn-brgemm-s8", "brgemm-tile", "s8", 4, true, false);
-  }
+  m.populateVendorBrgemmContracts("exits/mojo", "brgemm-tile", v);
 }
 } // namespace CI_UNIT_NAMESPACE

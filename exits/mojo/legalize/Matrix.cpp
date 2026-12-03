@@ -4,6 +4,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
+#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
@@ -15,7 +16,6 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
 
-bool canNarrowMojoAddress(Operation &op);
 TerminalPrinter mojoMatrixPrinter();
 
 namespace {
@@ -2577,7 +2577,8 @@ LogicalResult verifyMojoMatrix(ModuleOp m, const TargetProfile &p,
              op->emitError("mojo_row.address requires i32 or i64 index_bits");
              return WalkResult::interrupt();
            }
-           if (bits.getInt() == 32 && !canNarrowMojoAddress(*op)) {
+           if (bits.getInt() == 32 &&
+               !intentdsl::cpu::canNarrowLinearAddress(*op)) {
              op->emitError(
                  "32-bit matrix address lacks a proven signed i32 range");
              return WalkResult::interrupt();

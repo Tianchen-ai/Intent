@@ -471,56 +471,18 @@ void registerWeftMatrixContracts(Unit &u) {
 
 void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
                                  bool isRvv) {
-  auto add = [&](int64_t r, int64_t c, int64_t d, int64_t lanes,
-                 llvm::StringRef id, llvm::StringRef est, llvm::StringRef dtype,
-                 int64_t kAlign = 1, bool contigK = false, bool ftz = false) {
-    intentdsl::cpu::MatrixImplementation impl;
-    impl.rows = r;
-    impl.cols = c;
-    impl.depth = d;
-    impl.lanes = lanes;
-    impl.id = ("exits/weft::" + id).str();
-    impl.estimator = ("exits/weft::" + est).str();
-    impl.dtype = dtype.str();
-    impl.kAlign = kAlign;
-    impl.requiresContiguousLhsK = contigK;
-    impl.flushesSubnormals = ftz;
-    m.contracts.push_back(std::move(impl));
-  };
-
-  if (!isRvv) {
-    // Vendor triton-weft oneDNN BRGeMM builtin candidates on x86-64
-    for (auto [r, c, d] :
-         std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
-             {6, 4 * v, 64}, {12, 4 * v, 64}, {8, 3 * v, 64}, {12, 3 * v, 64},
-             {12, 2 * v, 64}, {14, 2 * v, 64}, {8, 2 * v, 64}, {4, 2 * v, 64}}) {
-      add(r, c, d, v, "onednn-brgemm-f32", "brgemm-panels", "f32", 1, true,
-          false);
-      add(r, c, d, v, "onednn-brgemm-f16", "brgemm-panels", "f16", 1, true,
-          false);
-    }
-    for (auto [r, c, d] :
-         std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
-             {16, 4 * v, 64},
-             {32, 4 * v, 64},
-             {16, 2 * v, 64},
-             {32, 2 * v, 64}}) {
-      add(r, c, d, v, "onednn-brgemm-bf16", "brgemm-panels", "bf16", 2, true,
-          true);
-      add(r, c, d, v, "onednn-brgemm-s8", "brgemm-panels", "s8", 4, true,
-          false);
-    }
-  }
-
-  // Native SIMD / RVV candidates (power-of-two RVV vector widths fit 32 RVV regs)
+  if (!isRvv)
+    m.populateVendorBrgemmContracts("exits/weft", "brgemm-panels", v);
   auto nativeShapes =
       isRvv ? std::vector<std::tuple<int64_t, int64_t, int64_t>>{
                   {4, 4 * v, 64}, {4, 2 * v, 64}, {8, 2 * v, 64}, {2, v, 32}}
             : std::vector<std::tuple<int64_t, int64_t, int64_t>>{
                   {4, 2 * v, 64}, {8, 4 * v, 128}, {8, 3 * v, 64}, {2, v, 32}};
   for (auto [r, c, d] : nativeShapes) {
-    add(r, c, d, v, "weft-simd-fma", "native-panels", "any");
-    add(r, c, d, v, "weft-f32-panel-fma", "native-panels", "f32");
+    m.addContract(r, c, d, v, "exits/weft", "weft-simd-fma", "native-panels",
+                  "any");
+    m.addContract(r, c, d, v, "exits/weft", "weft-f32-panel-fma",
+                  "native-panels", "f32");
   }
 }
 } // namespace CI_UNIT_NAMESPACE

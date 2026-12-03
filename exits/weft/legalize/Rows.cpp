@@ -6,6 +6,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/ProjectedLayout.h"
 #include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
+#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/Pack.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -19,7 +20,6 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
 
-bool canNarrowWeftAddress(Operation &op);
 TerminalPrinter weftTerminalPrinter();
 
 namespace {
@@ -4820,7 +4820,8 @@ LogicalResult verifyWeftRow(ModuleOp m, const TargetProfile &p, bool callable) {
                           "weft_host.address requires i32 or i64 index_bits");
                       return WalkResult::interrupt();
                     }
-                    if (bits.getInt() == 32 && !canNarrowWeftAddress(*op)) {
+                    if (bits.getInt() == 32 &&
+                        !intentdsl::cpu::canNarrowLinearAddress(*op)) {
                       op->emitError("32-bit Weft row address lacks a proven "
                                     "signed i32 range");
                       return WalkResult::interrupt();

@@ -1,3 +1,4 @@
+#include "intentdsl/levels/algorithm/kir/ir/ContractionShape.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -5,11 +6,15 @@
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
+#include "intentdsl/levels/execution/cpu/ir/InnerSimd.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
+#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerInvariantHoist.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/Pack.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include "intentdsl/levels/execution/cpu/ir/TiledContraction.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
@@ -17,6 +22,7 @@ using namespace compilerinfra;
 using namespace mlir;
 namespace intentdsl::cpu {
 void useCarryStorage(OpPassManager &, const CallFacts &);
+void addOwnerCanonicalizePass(OpPassManager &);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
                          StringRef storage, StringRef taskOp,
                          bool logicalBody) {
@@ -235,7 +241,18 @@ struct SelectWeightExp : PassWrapper<SelectWeightExp, OperationPass<ModuleOp>> {
   NumericalOptions numerical;
   explicit SelectWeightExp(const NumericalOptions &opts) : numerical(opts) {}
   void runOnOperation() final {
-    getOperation().walk([&](Operation *op) {
+    ModuleOp m = getOperation();
+    m.walk([&](Operation *op) {
+      if (op->getName().getStringRef() == "math.exp") {
+        if (!op->hasAttr("kir.exp_accuracy") &&
+            hasFastMath(op, arith::FastMathFlags::afn) &&
+            allowsOutputSubnormalFlush(op, numerical)) {
+          if (auto fn = op->getParentOfType<func::FuncOp>())
+            fn->setAttr("cpu.weight_exp_enabled",
+                        UnitAttr::get(&getContext()));
+        }
+        return;
+      }
       if (!mapIs(op, "exp"))
         return;
       op->removeAttr("cpu.weight_exp");
@@ -453,10 +470,86 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
         use->erase();
     }
   }
+  bool lowerScalarSparseBaseline(func::FuncOp fn) {
+    if (fn.empty() || fn.front().empty())
+      return true;
+    Operation &domain = fn.front().front();
+    if (domain.getName().getStringRef() != "cpu.matrix_domain" ||
+        domain.getRegion(0).empty() || domain.getRegion(0).front().empty())
+      return true;
+    Operation &dot = domain.getRegion(0).front().front();
+    if (dot.getName().getStringRef() != "cpu.sparse_matrix")
+      return true;
+    if (!facts) {
+      dot.emitError("missing call facts for sparse contraction");
+      return false;
+    }
+    Value out = domain.getOperand(0);
+    auto dims = intentdsl::kir::contractionShape(dot, out, *facts);
+    if (!dims) {
+      dot.emitError(llvm::toString(dims.takeError()));
+      return false;
+    }
+    int64_t stored = dims->k / 2;
+    OpBuilder b(&domain);
+    Location loc = dot.getLoc();
+    Value a = dot.getOperand(0), rhs = dot.getOperand(1);
+    OperationState owner(loc, "cpu.owner_space");
+    owner.addOperands({out, out});
+    owner.addAttribute("axes", b.getDenseI64ArrayAttr({0, 1}));
+    owner.addRegion();
+    Block &body = b.create(owner)->getRegion(0).emplaceBlock();
+    Value row = body.addArgument(b.getIndexType(), loc);
+    Value col = body.addArgument(b.getIndexType(), loc);
+    b.setInsertionPointToStart(&body);
+    auto c = [&](int64_t n) -> Value {
+      return b.create<arith::ConstantIndexOp>(loc, n);
+    };
+    Value zero = c(0), one = c(1), two = c(2), four = c(4);
+    Value initial = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0));
+    auto loop = b.create<scf::ForOp>(
+        loc, zero, c(stored), one, ValueRange{initial},
+        [&](OpBuilder &nested, Location, Value k, ValueRange carry) {
+          OpBuilder::InsertionGuard guard(b);
+          b.setInsertionPoint(nested.getInsertionBlock(),
+                              nested.getInsertionPoint());
+          Value group = b.create<arith::DivUIOp>(loc, k, two);
+          Value bit = b.create<arith::RemUIOp>(loc, k, two);
+          Value first =
+              b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, bit, zero);
+          auto load = [&](Value view, Value i, Value j) -> Value {
+            return b.create<memref::LoadOp>(loc, view, ValueRange{i, j});
+          };
+          Value member = b.create<arith::SelectOp>(
+              loc, first, load(dot.getOperand(2), row, group),
+              load(dot.getOperand(3), row, group));
+          Value pos = b.create<arith::AddIOp>(
+              loc, b.create<arith::MulIOp>(loc, group, four),
+              b.create<arith::IndexCastOp>(loc, b.getIndexType(), member));
+          Value lhs =
+              b.create<arith::ExtFOp>(loc, b.getF32Type(), load(a, row, k));
+          Value rval =
+              b.create<arith::ExtFOp>(loc, b.getF32Type(), load(rhs, pos, col));
+          auto flags = dot.getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+          Value product = b.create<arith::MulFOp>(loc, lhs, rval, flags);
+          Value next =
+              b.create<arith::AddFOp>(loc, carry.front(), product, flags);
+          b.create<scf::YieldOp>(loc, next);
+        });
+    b.create<memref::StoreOp>(loc, loop.getResult(0), out,
+                              ValueRange{row, col});
+    b.create(OperationState(loc, "cpu.end"));
+    domain.erase();
+    return true;
+  }
   void runOnOperation() final {
     getContext().getOrLoadDialect<intentdsl::cpu::CpuDialect>();
     if (!tasks) {
       auto fn = *getOperation().getOps<func::FuncOp>().begin();
+      if (!lowerScalarSparseBaseline(fn)) {
+        signalPassFailure();
+        return;
+      }
       if (fn->hasAttr("kir.structured")) {
         if (failed(intentdsl::kir::formElementwiseOwners(fn, "cpu")))
           signalPassFailure();
@@ -467,6 +560,7 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
       return;
     }
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
+    fn->removeAttr("cpu.weight_exp_enabled");
     auto *loop = &fn.front().front();
     if (loop->getName().getStringRef() == "cpu.panel_program") {
       loop->emitError("panel tensor operations require CPU task instruction selection");
@@ -602,35 +696,109 @@ void bind(Unit &u) {
           return intentdsl::cpu::realizeLocalValues(op, v, p, rw);
         }},
        COMPILERINFRA_SOURCE});
-  for (StringRef phase : {"panels", "formed", "tasked", "buffers"})
+  u.contributions.push_back(
+      {{"weight-exp",
+        "cpu@panels",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          if (p.features.count("avx512f"))
+            pm.addPass(std::make_unique<SelectWeightExp>(p.numerical));
+          return llvm::Error::success();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
+      {{"sparse-rows",
+        "cpu@panels",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
+          auto *facts = p.services.get<intentdsl::CallFacts>();
+          if (machine && machine->vectorBits && facts)
+            lowerSparseRows(pm, facts);
+          return llvm::Error::success();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
+      {{"carry-storage",
+        "cpu@panels",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          if (auto *facts = p.services.get<intentdsl::CallFacts>())
+            intentdsl::cpu::useCarryStorage(pm, *facts);
+          return llvm::Error::success();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
+      {{"owner-canonicalize",
+        "cpu@buffers",
+        [](OpPassManager &pm, const TargetProfile &) {
+          intentdsl::cpu::addOwnerCanonicalizePass(pm);
+          return llvm::Error::success();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
+      {{"inner-simd-reduction",
+        "cpu@vectorized",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          intentdsl::cpu::addInnerSimdReductionPass(pm, p);
+          return llvm::Error::success();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
+      {{"owner-invariant-hoist",
+        "cpu@vectorized",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          intentdsl::cpu::addOwnerInvariantHoistPass(
+              pm, p.services.get<intentdsl::CallFacts>());
+          return llvm::Error::success();
+        },
+        {},
+        {u.qualify("inner-simd-reduction")}},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
+      {{"tiled-online-contraction",
+        "cpu@vectorized",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          intentdsl::cpu::addTiledOnlineContractionPass(pm, p);
+          return llvm::Error::success();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
+      {{"narrow-address",
+        "cpu@vectorized",
+        [](OpPassManager &pm, const TargetProfile &) {
+          intentdsl::cpu::addNarrowAddressPass(pm);
+          return llvm::Error::success();
+        }},
+       COMPILERINFRA_SOURCE});
+  for (StringRef phase :
+       {"panels", "formed", "tasked", "buffers", "vectorized"})
     u.boundaries.push_back(
         {{phase.str(),
-          [phase](OpPassManager &pm, const TargetProfile &p) {
-            if (phase=="panels") {
-              auto *machine=p.services.get<intentdsl::cpu::RowMachine>();
+          [phase](OpPassManager &pm, const TargetProfile &p) -> llvm::Error {
+            if (phase == "panels") {
+              auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
               auto *facts = p.services.get<intentdsl::CallFacts>();
               intentdsl::kir::MatrixFeatures matrix;
               matrix.sparseRows = machine && machine->vectorBits && facts;
-              intentdsl::kir::buildPanels(pm,"cpu",machine?machine->vectorBits/32:0,matrix,p.services.get<intentdsl::CallFacts>());
-              if (p.features.count("avx512f"))
-                pm.addPass(std::make_unique<SelectWeightExp>(p.numerical));
-              if (matrix.sparseRows)
-                lowerSparseRows(pm, facts);
-            } else if (phase!="buffers") {
-              if (phase=="formed") {
+              intentdsl::kir::buildPanels(
+                  pm, "cpu", machine ? machine->vectorBits / 32 : 0, matrix,
+                  facts);
+            } else if (phase == "formed" || phase == "tasked") {
+              if (phase == "formed") {
                 auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
-                if (auto *facts = p.services.get<intentdsl::CallFacts>())
-                  intentdsl::cpu::useCarryStorage(pm, *facts);
                 intentdsl::kir::lowerPanelOwners(
                     pm, "cpu", p.services.get<intentdsl::CallFacts>(),
-                    p.name == "weft",
+                    machine && machine->integerNarrowCarry,
                     machine ? machine->vectorBits / 32 * machine->ownerRegisters
                             : 0);
                 if (p.features.count("avx512f"))
                   pm.addPass(std::make_unique<ExpandWeightExp>(p.numerical));
               }
-              pm.addPass(std::make_unique<Construct>(phase=="tasked",
-                                                     p.services.get<intentdsl::CallFacts>()));
+              pm.addPass(std::make_unique<Construct>(
+                  phase == "tasked", p.services.get<intentdsl::CallFacts>()));
+            } else if (phase == "vectorized") {
+              auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
+              if (!machine || !machine->legalizeScalars)
+                return llvm::createStringError("CPU target lacks scalar legalization");
+              machine->legalizeScalars(pm);
             }
             return llvm::Error::success();
           },

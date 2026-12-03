@@ -19,7 +19,7 @@ bool literal(Value v, int64_t n) {
 }
 bool code(Value v, StringRef kind) {
   auto *op = v.getDefiningOp();
-  return named(op, "kir.map") &&
+  return op && named(op, "kir.map") &&
          op->getAttrOfType<StringAttr>("opcode") == kind;
 }
 bool ownerIndex(Value v, Value iv) {
@@ -57,8 +57,9 @@ void bufferize(scf::ForOp loop, const CallFacts &facts) {
     return;
   auto fn = loop->getParentOfType<func::FuncOp>();
   auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
-  if (!abi) {
-    llvm::consumeError(abi.takeError());
+  if (!abi || !abi->getAsArray()) {
+    if (!abi)
+      llvm::consumeError(abi.takeError());
     return;
   }
   Value iv = owner->getRegion(0).front().getArgument(0);
@@ -87,7 +88,8 @@ void bufferize(scf::ForOp loop, const CallFacts &facts) {
         view.getArgNumber() >= facts.arguments.size())
       return;
     unsigned slot = view.getArgNumber();
-    if ((*abi->getAsArray())[slot].getAsObject()->getString("direction") !=
+    if (slot >= abi->getAsArray()->size() ||
+        (*abi->getAsArray())[slot].getAsObject()->getString("direction") !=
         "InOut")
       return;
     auto *record = facts.arguments[slot].getAsObject();
@@ -170,7 +172,7 @@ void bufferize(scf::ForOp loop, const CallFacts &facts) {
   auto zero = constant(0), one = constant(1), end = constant(width);
   auto replacement = b.create<scf::ForOp>(loc, loop.getLowerBound(),
                                           loop.getUpperBound(), loop.getStep());
-  replacement->setAttrs(loop->getAttrs());
+  replacement->setDiscardableAttrs(loop->getDiscardableAttrDictionary());
   b.setInsertionPointToStart(replacement.getBody());
   IRMapping remap;
   remap.map(loop.getInductionVar(), replacement.getInductionVar());
