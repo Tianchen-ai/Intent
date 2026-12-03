@@ -3,6 +3,8 @@
 from functools import partial
 from pathlib import Path
 import sys
+import shutil
+import os
 
 import pytest
 import intentdsl as I
@@ -12,7 +14,7 @@ from conftest import resolve_compiler_library
 # The corpus oracle and its sibling fixtures live in the KIR test directory.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kir"))
 try:
-    from test_full_corpus_e2e import OBJECTS, execute
+    from test_full_corpus_e2e import OBJECTS, execute, make_case
     from test_elementwise_lowering import target_options
 finally:
     sys.path.pop(0)
@@ -99,6 +101,10 @@ def largest_pair(x: I.In[I.i32, ("R", "N")], y: I.Out[I.i32, ("R", 2)]):
 @pytest.mark.parametrize("backend", ("weft", "mojo"))
 def test_integer_ranked_chain(backend):
     torch = pytest.importorskip("torch")
+    if backend == "mojo" and not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    if backend == "weft":
+        pytest.importorskip("weft_core")
     x = torch.arange(105, dtype=torch.int32).reshape(3, 35)
     x[1] = x[1].flip([0])
     x[2] = -3
@@ -111,3 +117,18 @@ def test_integer_ranked_chain(backend):
             ir = c.compile(I.canonical_ir(largest_pair), exit=backend, through="cpu@vectorized", text=True)
         assert (b"scf.if" in ir) == enabled
         torch.testing.assert_close(k.run(x), expected)
+
+
+def test_mojo_multiowner_q4(monkeypatch):
+    torch = pytest.importorskip("torch")
+    if not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    monkeypatch.setenv("INTENT_CPU_THREADS", "8")
+    case = make_case("q4_projection")
+    weights, activation = case.args
+    # Four groups and a full owner panel exercise nested SIMD and invariant hoisting.
+    weights = weights.repeat(43, 2, 1)[:128]
+    activation = activation.repeat(2, 1)
+    expected = 2 * case.expected[0].repeat(43)[:128]
+    result = I.jit(OBJECTS["q4_projection"], backend="mojo").run(weights, activation)
+    torch.testing.assert_close(result, expected, rtol=3e-5, atol=2e-5)

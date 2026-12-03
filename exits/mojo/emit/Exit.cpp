@@ -59,6 +59,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->vectorBits = *bits;
   caps->legalizeScalars = [](OpPassManager &pm) {
     intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Mojo);
+    intentdsl::kir::legalizeArithmetic(pm, intentdsl::kir::MathTarget::Mojo);
   };
   // The x86-64 AVX-512 encoding addresses 32 vector registers, AVX2 16.
   caps->ownerRegisters = *bits == 512 ? 32 : *bits == 256 ? 16 : 0;
@@ -199,7 +200,6 @@ void bind(Unit &u) {
             if (phase == "callable")
               publishABI(pm);
             if (phase == "realized") {
-              intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::Mojo);
               auto *caps = p.services.get<intentdsl::cpu::RowMachine>();
               if (caps)
                 realize(pm, caps->vectorBits,

@@ -175,6 +175,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->vectorBits = *bits;
   caps->legalizeScalars = [](OpPassManager &pm) {
     intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Weft);
+    intentdsl::kir::legalizeArithmetic(pm, intentdsl::kir::MathTarget::Weft);
   };
   caps->l1CacheBytes = options.getInteger("l1_cache_bytes").value_or(0);
   caps->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);
@@ -354,8 +355,6 @@ void bind(Unit &u) {
             if (auto *rm = p.services.get<intentdsl::cpu::RowMachine>())
               tailVec = std::max<int64_t>(1, rm->vectorBits / 32);
             const auto *rf = p.services.get<RecordFields>();
-            if (phase == "realized")
-              intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::Weft);
             lower(pm, phase, *p.services.get<intentdsl::CallFacts>(), *rf,
                   tailVec);
             if (phase == "callable")
