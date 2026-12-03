@@ -1,7 +1,7 @@
 name: hardware tests
 on:
   push:
-    branches: [main]
+    branches: [main, staging]
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
@@ -13,10 +13,19 @@ on:
         options: [all, gpu, x86, mlu, rvv]
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  candidate:
+    if: ${{ !github.event.deleted && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging') }}
+    uses: ./.github/workflows/candidate.yml
+    with:
+      workflow: hardware.yml
+      participants: gpu x86 mlu rvv
   hardware:
-    if: github.ref == 'refs/heads/main'
+    needs: candidate
+    if: needs.candidate.outputs.run == 'true'
+    name: ${{ matrix.label }} / ${{ needs.candidate.outputs.stamp }}
     strategy:
       fail-fast: false
       matrix:
@@ -25,6 +34,7 @@ jobs:
     timeout-minutes: 180
     env:
       TARGET: ${{ matrix.label }}
+      INFRA_SHA: ${{ needs.candidate.outputs.infra }}
     steps:
       # Shell checkout also works on native riscv64, without a bundled Node runtime.
       - name: Check out sources
@@ -38,7 +48,9 @@ jobs:
           git init -q Intent
           git -C Intent fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git -C Intent checkout -q --detach FETCH_HEAD
-          git clone -q --depth=1 --branch main https://github.com/Tianchen-ai/compilerinfra.git
+          git init -q compilerinfra
+          git -C compilerinfra fetch -q --depth=1 https://github.com/Tianchen-ai/compilerinfra.git "$INFRA_SHA"
+          git -C compilerinfra checkout -q --detach FETCH_HEAD
       - name: Install the native compiler and test the target
         shell: bash
         run: |

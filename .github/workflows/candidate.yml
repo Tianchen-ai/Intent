@@ -1,0 +1,73 @@
+name: Resolve candidate dependencies
+on:
+  workflow_call:
+    inputs:
+      workflow:
+        type: string
+        required: true
+      participants:
+        type: string
+        required: true
+    outputs:
+      infra:
+        value: ${{ jobs.resolve.outputs.infra }}
+      intent:
+        value: ${{ jobs.resolve.outputs.intent }}
+      stamp:
+        value: ${{ jobs.resolve.outputs.stamp }}
+      run:
+        value: ${{ jobs.resolve.outputs.run }}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      infra: ${{ steps.refs.outputs.infra }}
+      intent: ${{ steps.refs.outputs.intent }}
+      stamp: ${{ steps.refs.outputs.stamp }}
+      run: ${{ steps.refs.outputs.run }}
+    steps:
+      - id: refs
+        uses: actions/github-script@v7
+        env:
+          WORKFLOW_FILE: ${{ inputs.workflow }}
+          PARTICIPANTS: ${{ inputs.participants }}
+        with:
+          script: |
+            const repo = context.repo;
+            async function dependency(name) {
+              for (const ref of ['heads/staging', 'heads/main']) {
+                try {
+                  const r = await github.rest.git.getRef({...repo, repo: name, ref});
+                  return r.data.object.sha;
+                } catch (e) {
+                  if (e.status !== 404 || ref === 'heads/main') throw e;
+                }
+              }
+            }
+            const infra = await dependency('compilerinfra');
+            const intent = repo.repo.toLowerCase() === 'intent' ? context.sha : await dependency('Intent');
+            const stamp = infra + '/' + intent;
+            core.setOutput('infra', infra);
+            core.setOutput('intent', intent);
+            core.setOutput('stamp', stamp);
+            let run = true;
+            if (context.eventName === 'push' && context.ref === 'refs/heads/main') {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...repo, workflow_id: process.env.WORKFLOW_FILE, event: 'push',
+                branch: 'staging', head_sha: context.sha, status: 'success', per_page: 100
+              });
+              for (const r of runs) {
+                const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun,
+                  {...repo, run_id: r.id, per_page: 100});
+                if (process.env.PARTICIPANTS.split(' ').every(p => jobs.some(
+                    j => j.conclusion === 'success' && j.name === p + ' / ' + stamp))) {
+                  core.notice('Reusing verified staging run ' + r.id);
+                  run = false;
+                  break;
+                }
+              }
+            }
+            core.setOutput('run', String(run));
