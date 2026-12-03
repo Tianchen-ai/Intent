@@ -96,8 +96,8 @@ def test_same_jit_accepts_different_dtypes_and_batch_strides(backend):
     if backend != "mojo":
         pytest.importorskip({"weft": "weft_core", "triton": "triton", "cutile": "cuda.tile"}[backend])
     jit = I.jit(clamp, backend=backend)
-    for shape, dtype in [((17,), torch.float16), ((2, 3, 17), torch.float32),
-                         ((2, 3, 17), torch.bfloat16)]:
+    for shape, dtype in [((17,), torch.float16), ((17,), torch.float32),
+                         ((2, 3, 17), torch.float32), ((2, 3, 17), torch.bfloat16)]:
         x = torch.arange(0, torch.Size(shape).numel(), device=device).reshape(shape).to(dtype) - 31
         if dtype == torch.bfloat16:
             x = x.transpose(0, 1)
