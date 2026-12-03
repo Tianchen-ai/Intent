@@ -36,8 +36,18 @@ def _normalized_value(scores, valid, v):
 def _causal_head(q, k, v, scale):
     rows = I.indices(I.domain(0, q.dim(0)))
     cols = I.indices(I.domain(0, k.dim(0)))
-    scores = _scores(q, k, scale * I.LOG2E)
-    return _base2_attention(scores, rows[:, None] >= cols[None, :], v)
+    if q.dtype == I.f32:
+        scores = _scores(q, k, scale)
+        valid = rows[:, None] >= cols[None, :]
+        peak = I.reduce(I.select(valid, scores, -I.inf), axis=1, combine=I.max_num, init=-I.inf)
+        weights = I.select(valid, I.exp(scores - peak[:, None]), 0.0)
+        mass = I.sum(weights, axis=1)
+        result = I.matmul(weights / mass[:, None], v, acc=I.f32)
+        logs = (peak + I.log(mass)) * I.LOG2E
+    else:
+        scores = _scores(q, k, scale * I.LOG2E)
+        result, logs = _base2_attention(scores, rows[:, None] >= cols[None, :], v)
+    return result, logs
 
 
 @I.fn

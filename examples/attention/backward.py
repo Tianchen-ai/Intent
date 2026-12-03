@@ -9,15 +9,12 @@ def _derivatives(q, k, v, dy, lse, delta, scale):
     rows = I.indices(I.domain(0, q.dim(0)))[:, None]
     cols = I.indices(I.domain(0, k.dim(0)))[None, :]
     scores = I.matmul(q, k, transpose_rhs=True, acc=I.f32)
-    p = I.select(
-        cols <= rows,
-        I.exp2(
-            scores * (scale * I.LOG2E) - lse[:, None] * I.LOG2E,
-            approximate=True,
-            flush_to_zero=True,
-        ),
-        0.0,
-    )
+    if q.dtype == I.f32:
+        p = I.select(cols <= rows, I.exp(scores * scale - lse[:, None]), 0.0)
+    else:
+        p = I.select(cols <= rows,
+                     I.exp2(scores * (scale * I.LOG2E) - lse[:, None] * I.LOG2E,
+                            approximate=True, flush_to_zero=True), 0.0)
     dp = I.matmul(dy, v, transpose_rhs=True, acc=I.f32)
     return I.cast(p, q.dtype), I.cast(p * (dp - delta[:, None]), q.dtype)
 
@@ -29,9 +26,16 @@ def _sum_features(products):
 
 @I.fn
 def _batched_derivatives(q, k, v, dy, lse, delta, scale):
-    scores = I.matmul(q, k, transpose_rhs=True, acc=I.f32) * (scale * I.LOG2E)
-    keep = I.indices(scores, axis=2) >= I.indices(scores, axis=3)
-    p = I.select(keep, I.exp2(scores - lse[:, :, :, None] * I.LOG2E, approximate=True, flush_to_zero=True), 0.0)
+    raw = I.matmul(q, k, transpose_rhs=True, acc=I.f32)
+    if q.dtype == I.f32:
+        scores = raw * scale
+        keep = I.indices(scores, axis=2) >= I.indices(scores, axis=3)
+        p = I.select(keep, I.exp(scores - lse[:, :, :, None]), 0.0)
+    else:
+        scores = raw * (scale * I.LOG2E)
+        keep = I.indices(scores, axis=2) >= I.indices(scores, axis=3)
+        p = I.select(keep, I.exp2(scores - lse[:, :, :, None] * I.LOG2E,
+                                  approximate=True, flush_to_zero=True), 0.0)
     dp = I.matmul(dy, v, transpose_rhs=True, acc=I.f32)
     return I.cast(p, q.dtype), I.cast(p * (dp - delta[:, :, :, None]), q.dtype)
 
