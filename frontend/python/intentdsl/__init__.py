@@ -177,9 +177,7 @@ class Definition:
 _FPMATH_MODES = ("strict", "relaxed", "bf16", "fast")
 
 
-def kernel(fn=None, *, numerics=None, fast_math=False, denormal_fp_math="ieee"):
-    if numerics not in (None, "source", "relaxed_normalization"):
-        raise ValueError(f"unsupported kernel numerics: {numerics}")
+def kernel(fn=None, *, fast_math=False, denormal_fp_math="ieee"):
     if type(fast_math) is not bool:
         raise ValueError("fast_math must be a boolean")
     if not valid_denormal_mode(denormal_fp_math):
@@ -321,7 +319,6 @@ def jit(
     float32_matmul_precision=None,
     fast_math=False,
     denormal_fp_math=None,
-    numerics=None,
 ):
     """Bind a kernel or program to an installed compiler and backend.
 
@@ -346,10 +343,6 @@ def jit(
         if float32_matmul_precision not in ("highest", "high"):
             raise ValueError("float32_matmul_precision must be highest or high")
         math_options["float32_matmul_precision"] = float32_matmul_precision
-    if numerics is not None:
-        if numerics not in ("source", "relaxed_normalization"):
-            raise ValueError(f"unsupported normalization policy: {numerics}")
-        math_options["numerics"] = numerics
     if denormal_fp_math is not None:
         math_options["denormal_fp_math"] = denormal_fp_math
     base, exits = _compiler_installation(library_path(library), configuration)

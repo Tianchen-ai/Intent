@@ -914,7 +914,7 @@ def test_weft_exp_ftz_preserves_small_normal_weights():
     # flushed weight visible in the final BF16 result.
     scale = 87.332
     kernel = I.jit(examples.attention_unscaled_max, library=library, backend="weft",
-                   denormal_fp_math="preserve-sign", numerics="relaxed_normalization")
+                   denormal_fp_math="preserve-sign")
     from dataclasses import replace
     source = examples.attention_unscaled_max.source.replace(
         b"@I.kernel", b'@I.kernel(denormal_fp_math="preserve-sign")', 1)

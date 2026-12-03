@@ -350,9 +350,6 @@ LogicalResult verifyLogicalRows(ModuleOp module,StringRef dialect,bool canonical
     return module.emitError("expected one author kernel");
   auto fn = *funcs.begin();
 
-  if (auto permission = fn->getAttr("kir.relaxed_normalization");
-      permission && !isa<UnitAttr>(permission))
-    return fn.emitError("kir.relaxed_normalization must be a unit attribute");
   if (auto dm = fn->getAttr("denormal-fp-math")) {
     auto s = dyn_cast<StringAttr>(dm);
     if (!s || !kir::validDenormalMode(s.getValue()))
@@ -426,9 +423,7 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
         fn->setAttr("kir.normalization", StringAttr::get(ctx, "source"));
       } else if (!fn->hasAttr("kir.normalization")) {
         fn->setAttr("kir.normalization",
-                    StringAttr::get(ctx, policy.normalization.empty()
-                                             ? "online-eligible"
-                                             : policy.normalization));
+                    StringAttr::get(ctx, "online-eligible"));
       }
       if (!fn->hasAttr("kir.matmul_precision"))
         fn->setAttr("kir.matmul_precision",

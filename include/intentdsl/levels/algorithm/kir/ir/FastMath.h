@@ -11,10 +11,9 @@
 namespace intentdsl::kir {
 
 struct FastMathPolicy {
-  bool relaxedNormalization = false;
   bool explicitFastMath = false;
   bool explicitDenormal = false;
-  std::string normalization, matmulPrecision;
+  std::string matmulPrecision;
   mlir::arith::FastMathFlags defaultFlags = mlir::arith::FastMathFlags::none;
   std::string denormalFpMath = "ieee";
 };
@@ -135,13 +134,8 @@ parseFastMathPolicy(const llvm::json::Object &options) {
   using FMF = mlir::arith::FastMathFlags;
   FastMathPolicy policy;
   policy.explicitFastMath = options.get("fpmath_mode") || options.get("fast_math");
-  if (options.get("numerics")) {
-    auto mode = options.getString("numerics");
-    if (!mode || (*mode != "source" && *mode != "relaxed_normalization"))
-      return llvm::createStringError("numerics must be source or relaxed_normalization");
-    policy.relaxedNormalization = *mode == "relaxed_normalization";
-    policy.normalization = policy.relaxedNormalization ? "online-eligible" : "source";
-  }
+  if (options.get("numerics"))
+    return llvm::createStringError("use fpmath_mode=strict to preserve evaluation order");
   if (options.get("float32_matmul_precision")) {
     auto precision = options.getString("float32_matmul_precision");
     if (precision != "highest" && precision != "high")

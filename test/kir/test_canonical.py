@@ -478,10 +478,6 @@ def f(x:I.In[I.f32,("N",)], out:I.Out[I.f32,("N",)]):
         b'kir.normalization = "source"' in text and b'kir.fp_contract = "off"' in text
     )
     assert b"kir.strict_numerics" in text and b'kir.bf16_dot = "fp32-product"' in text
-    relaxed = root_ir(
-        source.replace(b"@I.kernel", b'@I.kernel(numerics="relaxed_normalization")')
-    )
-    compiler.compile(relaxed, exit="weft", through="kir@canonical")
     with compiler.derive(
         {"exits": {"triton": {"options": {"fpmath_mode": "strict"}}}}
     ) as strict_compiler:

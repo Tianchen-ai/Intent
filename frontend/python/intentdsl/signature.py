@@ -21,24 +21,21 @@ def _kernel_decorator(fn):
             and decorator.attr == "kernel"
             and isinstance(decorator.value, ast.Name)
         ):
-            return decorator.value.id, ("source", False, "ieee")
+            return decorator.value.id, (False, "ieee")
         if (
             isinstance(decorator, ast.Call)
             and isinstance(decorator.func, ast.Attribute)
             and decorator.func.attr == "kernel"
             and isinstance(decorator.func.value, ast.Name)
         ):
-            allowed = {"numerics", "fast_math", "denormal_fp_math"}
+            allowed = {"fast_math", "denormal_fp_math"}
             if decorator.args or any(k.arg not in allowed for k in decorator.keywords):
                 raise ValueError(
-                    "kernel decorator accepts only numerics, fast_math, and denormal_fp_math"
+                    "kernel decorator accepts only fast_math and denormal_fp_math"
                 )
             kw = {k.arg: k.value for k in decorator.keywords}
             if len(kw) != len(decorator.keywords):
                 raise ValueError("duplicate kernel decorator keyword")
-            val = ast.literal_eval(kw["numerics"]) if "numerics" in kw else "source"
-            if val not in ("source", "relaxed_normalization"):
-                raise ValueError(f"unsupported kernel numerics: {val}")
             fm = ast.literal_eval(kw["fast_math"]) if "fast_math" in kw else False
             if type(fm) is not bool:
                 raise ValueError("fast_math must be a boolean literal")
@@ -49,7 +46,7 @@ def _kernel_decorator(fn):
             )
             if not valid_denormal_mode(dm):
                 raise ValueError(f"unsupported denormal_fp_math: {dm}")
-            return decorator.func.value.id, (val, fm, dm)
+            return decorator.func.value.id, (fm, dm)
     raise ValueError("expected a qualified kernel decorator")
 
 
@@ -59,7 +56,7 @@ def kernel_numeric_attributes(fn, *, structured=False):
         if not isinstance(decorator, ast.Call) or getattr(decorator.func, "attr", None) != "kernel":
             continue
         keys = {kw.arg for kw in decorator.keywords}
-        numerics, fast, mode = _kernel_decorator(fn)[1]
+        fast, mode = _kernel_decorator(fn)[1]
         attrs = []
         if "denormal_fp_math" in keys or fast:
             attrs.append(f'"denormal-fp-math"="{mode}"')
@@ -68,8 +65,6 @@ def kernel_numeric_attributes(fn, *, structured=False):
             attrs.append("kir.author_fastmath")
             if structured and not fast:
                 attrs.append("kir.strict_numerics")
-        if "numerics" in keys:
-            attrs.append(f'kir.normalization="{"online-eligible" if numerics == "relaxed_normalization" else "source"}"')
         return "".join(", " + attr for attr in attrs)
     return ""
 
@@ -87,7 +82,7 @@ def namespace(fn):
 
 
 def kernel_math_policy(fn):
-    numerics, fast_math, denormal = _kernel_decorator(fn)[1]
+    fast_math, denormal = _kernel_decorator(fn)[1]
     flags = ()
     if fast_math:
         flags = ("fast",)

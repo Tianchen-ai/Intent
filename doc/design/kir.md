@@ -215,6 +215,12 @@ order 是操作属性，拒绝表外组合；一个逻辑原子地址上存在�
 - 零 stride 可用于广播读。若两个活跃并行成员经零 stride 或不同 `InOut` 子视图写到相同地址，普通唯一写非法，即使写入值相同。严格有序的部分重叠读写保持原先后，合并或原子遵守各自合同。后端优化须保留读写依赖；无法处理此绑定时给出出口诊断。
 - 首次调优按底层 allocation 隔离状态。恢复单位覆盖所有可能改写或通过别名观察的初始字节；保留所有活跃视图相对同一底层存储的 offset 和 stride，包含只读实参所见的重叠区域。每一试跑前还原初态，保持别名关系，按原序列执行本次试跑范围内的 fill 和调用；等该行全部异步访问完成才能复用试跑空间。丢弃试跑的输出，最终只在用户实参上提交一次选中行。无法隔离外部 effects 时按单行执行或诊断。例：`a=buf[0:8]` 和 `b=buf[4:12]` 的重叠四项在试跑中也须是同四项。
 
+### 浮点归约顺序
+
+默认情况下，纯 SSA 张量归约允许分块和并行重结合。若归约共享同一成员域，编译器可以保存块最大值、质量与加权和，并在合并时按最大值差重缩放。要求中间值、掩码、空域、类型转换与可观察写入满足该变换的条件。显式 `I.ordered` 按迭代顺序执行。在作者入口指定 `@I.kernel(fast_math=False)` 或在 JIT 指定 `fpmath_mode="strict"` 可保留源图求值顺序。
+
+Inductor 默认开启 `online_softmax`，其 Triton helper 实现分块合并。Triton 的 fused-attention 教程直接写出在线更新；教程展示的是算法，不代表 Triton 会自动重写任意表达式。[Inductor 配置](https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/config.py) · [分块合并实现](https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/runtime/triton_helpers.py) · [Triton fused attention](https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html)
+
 ## Region 的 source 与 captures
 
 `I.ordered` 将循环携带的 SSA 状态按源顺序传给下一次迭代。允许独立合并的贡献可以写成 `I.reduce`，按地址分组的更新使用 `I.scatter_reduce`。收缩可以写成 `I.matmul` 或 `I.contract`，概率窄化和因果遮蔽在作者指定的位置生效。
