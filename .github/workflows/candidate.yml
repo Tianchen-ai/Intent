@@ -38,7 +38,8 @@ jobs:
           script: |
             const repo = context.repo;
             async function dependency(name) {
-              for (const ref of ['heads/staging', 'heads/main']) {
+              const refs = context.ref === 'refs/heads/staging' ? ['heads/staging', 'heads/main'] : ['heads/main'];
+              for (const ref of refs) {
                 try {
                   const r = await github.rest.git.getRef({...repo, repo: name, ref});
                   return r.data.object.sha;
