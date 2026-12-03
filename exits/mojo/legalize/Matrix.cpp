@@ -2627,9 +2627,10 @@ LogicalResult verifyMojoMatrix(ModuleOp m, const TargetProfile &p,
     return prog.emitError("matrix_program uses_brgemm disagrees with panel body");
 
   if (usesBrgemm) {
-    bool sawScratchAlloc = false, sawScratchFree = false, sawNowait = false,
-         sawOmpFor = false, sawStaticGrid = false, sawCtxSwitch = false,
+    bool sawScratchAlloc = false, sawScratchFree = false, sawCtxSwitch = false,
          sawCtxRelease = false;
+    llvm::SmallPtrSet<Block *, 2> grids;
+    SmallVector<Operation *> calls;
     prog.getRegion(1).walk([&](Operation *op) {
       auto n = op->getName().getStringRef();
       if (n == "mojo_row.host_thread_scratch_alloc") {
@@ -2638,20 +2639,29 @@ LogicalResult verifyMojoMatrix(ModuleOp m, const TargetProfile &p,
         sawScratchAlloc = sb && sb.getInt() > 0 && al && al.getInt() == 64;
       } else if (n == "mojo_row.host_thread_scratch_free") {
         sawScratchFree = true;
-      } else if (n == "mojo_row.host_omp_for") {
-        sawOmpFor = true;
-        if (op->getAttrOfType<BoolAttr>("nowait").getValue())
-          sawNowait = true;
+      } else if (n == "mojo_row.host_call_panel") {
+        calls.push_back(op);
       } else if (n == "mojo_row.host_omp_thread_info") {
-        sawStaticGrid = true;
+        grids.insert(op->getBlock());
       } else if (n == "mojo_row.host_brgemm_ctx_switch") {
         sawCtxSwitch = true;
       } else if (n == "mojo_row.host_brgemm_ctx_release") {
         sawCtxRelease = true;
       }
     });
-    if (!sawScratchAlloc || !sawScratchFree ||
-        !(sawNowait || (!sawOmpFor && sawStaticGrid)) || !sawCtxSwitch ||
+    // Validate compute worksharing at each panel call. The preceding packing
+    // loop can require an OpenMP barrier even with a static compute grid.
+    auto scheduled = [&](Operation *call) {
+      for (auto *op = call; op != &prog; op = op->getParentOp()) {
+        if (op->getName().getStringRef() == "mojo_row.host_omp_for")
+          return op->getAttrOfType<BoolAttr>("nowait").getValue();
+        if (grids.contains(op->getBlock()))
+          return true;
+      }
+      return false;
+    };
+    if (!sawScratchAlloc || !sawScratchFree || calls.empty() ||
+        !llvm::all_of(calls, scheduled) || !sawCtxSwitch ||
         !sawCtxRelease)
       return prog.emitError(
           "BRGeMM host region lacks explicit scratch, nowait, or context IR");

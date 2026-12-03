@@ -310,6 +310,10 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       auto supportedType = [&](Type t) {
         // The GPU arithmetic carriers and native sqrt accept binary64. The
         // polynomial math expansions below are specifically binary32.
+        if (t.isF64() && (target == MathTarget::Mojo || target == MathTarget::Weft))
+          return llvm::is_contained(ArrayRef<StringRef>{"cast", "add", "sub", "mul", "fdiv",
+                                                        "maximum", "minimum", "maximum_num",
+                                                        "select", "sqrt", "rsqrt", "exp"}, name);
         if (t.isF64())
           return (target == MathTarget::Triton || target == MathTarget::CuTile) &&
                  llvm::is_contained(ArrayRef<StringRef>{"cast", "add", "sub", "mul", "fdiv", "sqrt"}, name);
