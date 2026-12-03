@@ -12,7 +12,7 @@ import tempfile
 
 
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 import torch.nn.functional as F
 import intentdsl as I
 from compilerinfra import Compiler

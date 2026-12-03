@@ -44,7 +44,7 @@ def sequential_dots(x: I.In[I.bf16, ("R", "K")], weights: I.In[I.f32, ("K",)],
 
 @pytest.mark.parametrize("backend", ["triton", "cutile"])
 def test_member_dot_preserves_ordered_carry(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     shapes = [(4, 17), (17,), (4,)]
@@ -65,7 +65,7 @@ def test_member_dot_preserves_ordered_carry(backend):
 
 @pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile", "bangc"])
 def test_ranked_record_and_effectful_rows(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     x = torch.arange(8, device=device, dtype=torch.float32).reshape(2, 4)

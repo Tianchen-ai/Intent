@@ -2,7 +2,7 @@
 
 import shutil
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 import intentdsl as I
 
 
@@ -22,6 +22,8 @@ def _sq_bwd(
 
 @pytest.mark.parametrize("backend", ("weft", "mojo"))
 def test_cpu_pytorch_integration(backend):
+    if backend == "weft":
+        pytest.importorskip("weft_core")
     if backend == "mojo" and shutil.which("mojo") is None:
         pytest.skip("mojo compiler not on PATH")
     from torch.library import opcheck

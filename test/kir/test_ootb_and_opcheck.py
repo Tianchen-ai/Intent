@@ -7,11 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import torch
 import intentdsl as I
 from conftest import resolve_compiler_library
 from runtime.cpu.binding import profile
-from runtime.triton.binding.target import Target as TritonTarget
 
 
 @pytest.mark.parametrize(
@@ -99,6 +97,8 @@ def test_cpu_facts(tmp_path, monkeypatch, model, arch, bits, flags, workers, fam
     ],
 )
 def test_cuda_properties(monkeypatch, name, sm, count, l2):
+    torch = pytest.importorskip("torch")
+    from runtime.triton.binding.target import Target as TritonTarget
     props = SimpleNamespace(
         name=name,
         major=sm // 10,
@@ -170,6 +170,7 @@ def square_twice(x):
 
 
 def test_program_replays_compiled_members(tmp_path, monkeypatch):
+    pytest.importorskip("weft_core")
     import numpy as np
 
     monkeypatch.setenv("INTENT_CPU_THREADS", "3")
@@ -204,6 +205,8 @@ def test_numpy_workspace_dtype(dtype, code):
 
 
 def test_registered_custom_opcheck(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
     monkeypatch.setenv("INTENT_CPU_THREADS", "2")
     monkeypatch.setenv("INTENT_CACHE_DIR", str(tmp_path / "cache"))
     op = I.jit(square, backend="weft", library=resolve_compiler_library())
@@ -244,6 +247,8 @@ def test_registered_custom_opcheck(monkeypatch, tmp_path):
     ],
 )
 def test_missing_python_sdk(monkeypatch, package, entry, hint):
+    if entry != "weft":
+        pytest.importorskip("torch")
     original = builtins.__import__
 
     def missing(name, *args, **kwargs):
@@ -266,6 +271,7 @@ def test_missing_python_sdk(monkeypatch, package, entry, hint):
             _weft_provenance.cache_clear()
             _weft_provenance()
         else:
+            torch = pytest.importorskip("torch")
             from runtime.bangc.binding.target import Target
 
             monkeypatch.delattr(torch, "mlu", raising=False)
@@ -283,6 +289,7 @@ def test_missing_mojo_compiler(monkeypatch):
 
 
 def test_missing_torch_triton_registration(monkeypatch):
+    torch = pytest.importorskip("torch")
     from intentdsl.torch_ops import _triton_registration
 
     monkeypatch.delattr(torch.library, "triton_op", raising=False)

@@ -143,6 +143,21 @@ def _probe_backend(name: str, compiler, native_doctor: dict, tri_info: dict) -> 
         if caps and scope and set(caps.get("cpus", ())) != set(scope):
             ready = False
             missing.append("CPU affinity mismatch with Weft native discovery")
+        cal_profile = ""
+        try:
+            desc_exit = compiler.describe().get("exits", {}).get("weft", {})
+            cal_profile = str(desc_exit.get("calibration_profile") or "")
+        except Exception:
+            pass
+        if not cal_profile and scope and caps.get("target"):
+            try:
+                prof_mod = compiler.runtime("cpu", "binding.profile")
+                t_info = caps["target"]
+                bits = int(t_info.get("vector_bits") or t_info.get("vlen_bits") or 0)
+                if bits > 0:
+                    cal_profile = str(prof_mod.calibration(tuple(scope), len(scope), bits) or "")
+            except Exception:
+                pass
         return {
             "ready": ready,
             "arch": platform.machine(),
@@ -150,6 +165,7 @@ def _probe_backend(name: str, compiler, native_doctor: dict, tri_info: dict) -> 
             "cc": cc_bin or "",
             "weft_core_version": tri_info.get("weft_core_version"),
             "triton_weft_version": tri_info.get("triton_weft_package"),
+            "calibration_profile": cal_profile,
             "target": caps.get("target") if caps else None,
             "missing": missing,
         }

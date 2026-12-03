@@ -140,7 +140,7 @@ def test_structured_owners(backend, kernel, shapes, constants):
 
 
 def native(kernel, backend, values, **constants):
-    import torch
+    torch = pytest.importorskip("torch")
     from test_examples_canonical import formals
 
     root = I.canonical_ir(kernel, **constants)
@@ -178,7 +178,7 @@ def native(kernel, backend, values, **constants):
     "name", ["gemm", "fp8_gemm", "mxfp4_gemm", "count_partitions", "chunk_state"]
 )
 def test_device_values(name, backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     gen = torch.Generator().manual_seed(105)
@@ -241,7 +241,7 @@ def test_device_values(name, backend):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_topk_values(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     a = torch.tensor(
@@ -260,7 +260,7 @@ def test_topk_values(backend):
 @pytest.mark.parametrize("backend", EXITS)
 @pytest.mark.parametrize("op", ["sparse", "scatter_add", "embedding"])
 def test_indirect_values(backend, op):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     rng = torch.Generator().manual_seed(43)
@@ -294,7 +294,7 @@ def test_indirect_values(backend, op):
 def device_for(backend):
     import os
     import shutil
-    import torch
+    torch = pytest.importorskip("torch")
 
     if backend == "bangc":
         pytest.importorskip("torch_mlu")
@@ -314,7 +314,7 @@ def device_for(backend):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_short_circuit_search(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     for values, position in [([-5, -1, 0, -3], 2), ([-1] * 4, 4), ([0] * 4, 0)]:
@@ -327,7 +327,7 @@ def test_short_circuit_search(backend):
 @pytest.mark.parametrize("backend", EXITS)
 @pytest.mark.parametrize("mixed", [True, False])
 def test_mixed_scale_values(backend, mixed):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     rng = torch.Generator().manual_seed(49)
@@ -356,7 +356,7 @@ def test_mixed_scale_values(backend, mixed):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_integer_scatter_add(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     keys = torch.tensor(
@@ -372,7 +372,7 @@ def test_integer_scatter_add(backend):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_row_compaction(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     x = torch.tensor(
@@ -392,7 +392,7 @@ def test_row_compaction(backend):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_route_tickets(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     keys = (torch.arange(28, device=device, dtype=torch.int32).reshape(7, 4) ** 2) % 3
@@ -435,7 +435,7 @@ def atomic_count(
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_atomic_sequence(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     c = torch.arange(7, device=device, dtype=torch.int32)
@@ -451,7 +451,7 @@ def test_atomic_sequence(backend):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_atomic_count(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     ids = (torch.arange(17, dtype=torch.int32, device=device) ** 2) % 5
@@ -478,7 +478,7 @@ def gemm_bias(
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_gemm_epilogue(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     gen = torch.Generator().manual_seed(39)
@@ -509,7 +509,7 @@ def test_private_counts_require_full_partitions(backend):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_histogram_stages(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     x = torch.tensor(
@@ -549,7 +549,7 @@ def mx_e5_mma(
 
 @pytest.mark.parametrize("backend", ["triton", "cutile"])
 def test_native_e5m2_mma(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     gen = torch.Generator().manual_seed(19)
@@ -587,7 +587,7 @@ def mixed_fp8_mma(
 
 @pytest.mark.parametrize("backend", ["triton", "cutile"])
 def test_mixed_fp8_mma(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     gen = torch.Generator().manual_seed(91)
@@ -626,7 +626,7 @@ def initialized_contract(
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_initialized_contract(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     a = (torch.arange(24, device=device, dtype=torch.int32) - 7).reshape(2, 3, 4)
@@ -656,7 +656,7 @@ def sliced_buffer(x: I.In[I.f32, ("M", 8)], out: I.Out[I.f32, ("M", 8)]):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_buffer_snapshots(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     x = torch.arange(24, dtype=torch.float32, device=device).reshape(3, 8)
@@ -669,7 +669,7 @@ def test_buffer_snapshots(backend):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_sparse_unselected_nan(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     a = torch.ones((3, 16), device=device, dtype=torch.float16)
@@ -694,7 +694,7 @@ def test_sparse_unselected_nan(backend):
 
 @pytest.mark.parametrize("backend", ["mojo", "weft"])
 def test_cpu_batched_bf16(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     rng = torch.Generator().manual_seed(104)
@@ -709,7 +709,7 @@ def test_cpu_batched_bf16(backend):
 
 @pytest.mark.parametrize("backend", ["mojo", "weft"])
 def test_sparse_cpu_row_tail(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     rng = torch.Generator().manual_seed(304)
@@ -740,7 +740,7 @@ def gcd_rows(a: I.In[I.i32, ("N",)], b: I.In[I.i32, ("N",)], out: I.Out[I.i32, (
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_divergent_while(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     x = torch.tensor([34, 144, 0, 0, 93, 12, 8], device=device, dtype=torch.int32)
@@ -761,7 +761,7 @@ def while_private(x: I.In[I.i32, ("N",)], out: I.Out[I.i32, ("N",)]):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_while_private_state(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     x = torch.tensor([3, -2, 0, 7, 6], device=device, dtype=torch.int32)
@@ -772,7 +772,7 @@ def test_while_private_state(backend):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_attention_example(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     gen = torch.Generator().manual_seed(72)
@@ -799,7 +799,7 @@ def masked_read(data: I.In[I.f32, ("M",)], keys: I.In[I.i32, ("N",)], out: I.Out
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_masked_gather(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     values = torch.tensor([3.0, -9.0, 6.0], device=device)
@@ -825,7 +825,7 @@ def philox_reference(seed, index):
 
 @pytest.mark.parametrize("backend", EXITS)
 def test_philox_words(backend):
-    import torch
+    torch = pytest.importorskip("torch")
 
     device = device_for(backend)
     seed = 0x12345678ABCDEF

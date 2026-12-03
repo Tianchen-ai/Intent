@@ -1,5 +1,7 @@
 """The reduced-weight exponential flushes its subnormal outputs."""
 
+import os
+import shutil
 import intentdsl as I
 import pytest
 import examples
@@ -47,6 +49,8 @@ def test_reduced_weight_exp_executes(backend):
     torch = pytest.importorskip("torch")
     if backend == "weft":
         pytest.importorskip("weft_core")
+    elif not shutil.which(os.environ.get("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
     lib = resolve_compiler_library()
     kernel = I.jit(examples.attention_unscaled_max_approximate_exp,
                    backend=backend, library=lib, denormal_fp_math="preserve-sign")

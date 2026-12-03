@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 
 
 _WORKER = """

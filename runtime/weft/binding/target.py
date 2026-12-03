@@ -51,17 +51,44 @@ def discover(scope):
         raise ValueError("Weft native discovery does not match the active CPU set")
     t = facts["target"]
     core_id = ""
+    cpuinfo_isa = None
     if cpu.arch == "riscv64":
         ids = set()
         for fields in cpu_records(scope).values():
             ids.add((fields.get("mvendorid", ""), fields.get("marchid", "")))
+            exts = {
+                tok.strip().lower()
+                for tok in fields.get("isa", "").split("_")[1:]
+                if tok.strip()
+            }
+            cpuinfo_isa = exts if cpuinfo_isa is None else (cpuinfo_isa & exts)
         if len(ids) > 1:
             raise ValueError("choose a homogeneous CPU set for native Weft")
         if ids:
             core_id = "/".join(ids.pop())
+        if cpuinfo_isa:
+            present = set(cpu.march.split("_")[1:])
+            bf16_exts = [
+                ext
+                for ext in ("zfbfmin", "zvfbfmin", "zvfbfwma")
+                if ext in cpuinfo_isa and ext not in present
+            ]
+            if bf16_exts:
+                from dataclasses import replace
+
+                cpu = replace(cpu, march=cpu.march + "".join("_" + e for e in bf16_exts))
     weft_ver = str(facts.get("weft_version") or getattr(weft_core, "__version__", ""))
-    isa = frozenset().union(*(facts.get(key) or () for key in
-                             ("available_isa_extensions", "execution_isa_extensions", "isa_extensions")))
+    isa = frozenset().union(
+        cpuinfo_isa or (),
+        *(
+            facts.get(key) or ()
+            for key in (
+                "available_isa_extensions",
+                "execution_isa_extensions",
+                "isa_extensions",
+            )
+        ),
+    )
     brg = dict(facts.get("onednn_brgemm") or {})
     caps = dict(facts.get("capabilities") or {})
     bits = int(t["vector_bits"] if cpu.arch == "x86_64" else t["vlen_bits"])
@@ -101,19 +128,21 @@ class Target:
     def options(self, key):
         scope, self.workers = key
         self.info, core, bits, vec_regs, max_lmul_eighths, private_stack_bytes, weft_ver, isa, brg = discover(scope)
+        prof = machine_profile(scope, self.workers, bits, self.info.arch, isa)
+        prof_isa = frozenset(prof["isa_extensions"])
         ver_nums = brg.get("version") or ()
         return dict(
-            **machine_profile(scope, self.workers, bits, self.info.arch, isa),
+            **prof,
             vector_registers=vec_regs,
             max_lmul_eighths=max_lmul_eighths,
             private_stack_bytes=private_stack_bytes,
             core=core,
-            zvfbfmin="zvfbfmin" in isa,
+            zvfbfmin="zvfbfmin" in prof_isa,
             grouped_i8=self.info.arch == "x86_64" and "+avx512vnni" in self.info.march,
-            avx512_vnni="avx512vnni" in isa,
-            avx512_fp16="avx512fp16" in isa,
-            amx_bf16="amx-bf16" in isa,
-            amx_int8="amx-int8" in isa,
+            avx512_vnni="avx512vnni" in prof_isa,
+            avx512_fp16="avx512fp16" in prof_isa,
+            amx_bf16="amx-bf16" in prof_isa,
+            amx_int8="amx-int8" in prof_isa,
             weft_version=weft_ver,
             weft_brgemm_available=bool(brg.get("available")),
             weft_brgemm_runtime=str(brg.get("runtime", "")),

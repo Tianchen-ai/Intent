@@ -4735,6 +4735,17 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
     }
   }
 
+  bool refreshedAccess = false;
+  for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
+    if (tkBb.getArgument(i).use_empty() &&
+        cast<StringAttr>(argAccess[i]).getValue() != "none") {
+      argAccess[i] = b.getStringAttr("none");
+      refreshedAccess = true;
+    }
+  }
+  if (refreshedAccess)
+    tk->setAttr("arg_access", b.getArrayAttr(argAccess));
+
   SmallVector<Operation *> toErase;
   for (Operation &op : fn.front())
     if (&op != prog && op.getName().getStringRef() != "func.return")
