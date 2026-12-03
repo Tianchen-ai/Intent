@@ -147,6 +147,7 @@ class Artifact:
         ctypes = {
             "f16": "_Float16",
             "f32": "float",
+            "f64": "double",
             "i8": "int8_t",
             "u8": "uint8_t",
             "i16": "int16_t",
