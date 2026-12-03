@@ -74,14 +74,12 @@ analyzeFoldProductsPanel(Operation &space, func::FuncOp fn,
     Operation *wExt = splat && splat->getNumOperands() >= 1
                           ? splat->getOperand(0).getDefiningOp()
                           : nullptr;
-    Operation *wTrunc = wExt && wExt->getNumOperands() >= 1
-                            ? wExt->getOperand(0).getDefiningOp()
-                            : nullptr;
-    if (!vRead || !wTrunc || wTrunc->getNumOperands() < 1)
+    auto widen = dyn_cast_or_null<arith::ExtFOp>(wExt);
+    if (!vRead || !widen || !widen.getIn().getDefiningOp<arith::TruncFOp>())
       return std::nullopt;
     FoldProductAccumTerm at;
     at.addOp = add;
-    at.weightHalf = wTrunc->getOperand(0);
+    at.weightHalf = widen.getIn();
     at.valueRead = vRead;
     out.accumulators.push_back(at);
   }

@@ -3881,7 +3881,7 @@ struct ProductPanel {
   };
   llvm::DenseMap<Value, Tile> cache{};
 
-  std::string type(StringRef elem, unsigned mask) {
+  std::string type(StringRef elem, unsigned mask, int64_t depthAxis = 0) {
     if (!mask)
       return elem.str();
     SmallVector<std::string> shape, ids;
@@ -3889,7 +3889,7 @@ struct ProductPanel {
     for (unsigned i = 0; i < 3; ++i)
       if (mask & (1u << i)) {
         shape.push_back(std::to_string(sizes[i]));
-        ids.push_back(std::to_string(axes[i]));
+        ids.push_back(std::to_string(i == 2 ? depthAxis : axes[i]));
       }
     return "!weft_kernel.value<" + elem.str() + ",[" + llvm::join(shape, ",") +
            "],[" + llvm::join(ids, ",") + "]>";
@@ -3908,7 +3908,7 @@ struct ProductPanel {
       auto base = l.slice2D(view, coords.drop_back(), mem.getRank() - 2,
                             mem.getRank() - 1);
       auto val = l.subview2D(base, offset.v, l.idx(0).v, count, p.depth, true,
-                             type(elem, axis | Depth));
+                             type(elem, axis | Depth, l.axesMap.at(view).back()));
       return {val, axis | Depth};
     }
     auto base =
@@ -3946,7 +3946,8 @@ struct ProductPanel {
       auto a = evaluate(st->ownerRead->getResult(0)),
            b = evaluate(st->stepRead->getResult(0));
       return {l.outerContractOp(
-                  a.term, b.term, axes[2], type("f32", Owner | Step),
+                  a.term, b.term, l.axesMap.at(st->ownerRead->getOperand(0)).back(),
+                  type("f32", Owner | Step),
                   l.b.getStringAttr(p.nativeBf16
                                         ? "exits/weft::onednn-brgemm-bf16"
                                         : "exits/weft::onednn-brgemm-f16")),
@@ -4026,17 +4027,19 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body, int64_t tokens,
     auto last = op->getOperands().back();
     if (last == p.owner || last == p.loop.getInductionVar()) {
       panel.axes[last == p.owner ? 0 : 1] = a[a.size() - 2];
-      panel.axes[2] = a.back();
     }
   };
   setAxes(panelPlan->scores.front().ownerRead);
   setAxes(panelPlan->scores.front().stepRead);
-  auto accTy = panel.type("f32", ProductPanel::Owner | ProductPanel::Depth);
-  auto init = l.newVec(l.lit("0.0", "f32"), accTy);
+  SmallVector<std::string> accTypes;
   SmallVector<Value> args{low.v, high.v, step.v};
   SmallVector<Attribute> tys;
   SmallVector<Type> results;
-  for (Value v : p.loop.getInitArgs()) {
+  for (const auto &at : panelPlan->accumulators) {
+    const auto depthAxis = l.axesMap.at(at.valueRead->getOperand(0)).back();
+    auto &accTy = accTypes.emplace_back(
+        panel.type("f32", ProductPanel::Owner | ProductPanel::Depth, depthAxis));
+    auto init = l.newVec(l.lit("0.0", "f32"), accTy);
     args.push_back(init.v);
     tys.push_back(b.getStringAttr(accTy));
     results.push_back(b.getIndexType());
@@ -4050,7 +4053,7 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body, int64_t tokens,
     b.setInsertionPointToStart(&bb);
     panel.t = {bb.addArgument(b.getIndexType(), l.loc), "index"};
     SmallVector<Value> values;
-    for (const auto &at : panelPlan->accumulators) {
+    for (auto [at, accTy] : llvm::zip(panelPlan->accumulators, accTypes)) {
       TaskTerm old{bb.addArgument(b.getIndexType(), l.loc), accTy};
       auto factors = panel.evaluate(at.weightHalf);
       auto data = panel.evaluate(at.valueRead->getResult(0));
@@ -4085,7 +4088,7 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body, int64_t tokens,
                        {b.getIndexType()},
                        {b.getNamedAttr("selector", b.getStringAttr("index")),
                         b.getNamedAttr("keep_columns", b.getUnitAttr()),
-                        b.getNamedAttr("in_type", b.getStringAttr(accTy)),
+                        b.getNamedAttr("in_type", b.getStringAttr(accTypes[i])),
                         b.getNamedAttr("point_type", b.getStringAttr("index")),
                         b.getNamedAttr("val_type", b.getStringAttr(ty))});
     fringeArgs.initial.push_back(row->getResult(0));
