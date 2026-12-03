@@ -26,6 +26,12 @@ Each exit registers its native matrix instruction's input, accumulator, and subn
 - `fpmath_mode="strict"`: Require separate multiply/add rounding (no FMA fusion) and source-order normalization.
 - `I.ordered`: Preserves declared sequential reduction or recurrence order.
 
+## Private Storage in Ordered Loops { #有序循环中的私有存储 }
+
+Under `I.ordered`, `Block` may promote a bounded set of addresses that one owner accesses repeatedly into SSA values. For the given shape and strides, every access must decompose into the same owner coordinates plus a constant offset; a read after a write takes the most recent written value, and the original evaluation order and type conversions are preserved. When the address relation cannot be proven or the working set exceeds device capacity, the loop is left unchanged. This analysis is independent of reduction reassociation; its upstream counterpart is [MLIR affine-scalrep](https://mlir.llvm.org/docs/Passes/#-affine-scalrep).
+
+The GPU ordered-owner path keeps binary64 array element types. Triton scalar double parameters are annotated explicitly, and exact double division and square root use the double overloads in libdevice. cuTile array descriptors support double, but the current Python launch ABI passes floating-point scalars as f32, so an f64 scalar parameter is diagnosed at compile time. [Triton libdevice](https://github.com/triton-lang/triton/blob/main/third_party/nvidia/language/cuda/libdevice.py) · [CUDA Tile Python types](https://docs.nvidia.com/cuda/cutile-python/)
+
 ## Inter-Member Shared Computation { #成员间共享 }
 
 During `@I.program` composition, `KIR` aligns argument views and proves equivalence across pure/read-only contractions, reductions, and causal bounds, allowing downstream `Block` and `CPU` planners to compute shared intermediates (such as `QK` and `dO·Vᵀ` tiles in backward attention) once across dependent members without violating numerical permissions or side-effect ordering.
