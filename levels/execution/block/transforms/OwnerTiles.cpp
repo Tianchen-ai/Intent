@@ -1580,7 +1580,8 @@ SmallVector<Value> OwnerTiles::selectionLoop(scf::ForOp loop,
     };
     Value live = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, pos, like(n, pos.getType()));
     live = b.create<arith::AndIOp>(loc, live, like(activeOwner, live.getType()));
-    Value data = readAt(pos, live);
+    Type storedType = sel.candidateVal.getType();
+    Value data = castElement(readAt(pos, live), b.getF32Type());
     Value nan = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::UNO, data, data);
     Value valid = b.create<arith::AndIOp>(loc, live, b.create<arith::XOrIOp>(loc, nan,
         like(b.create<arith::ConstantIntOp>(loc, 1, 1), nan.getType())));
@@ -1588,7 +1589,7 @@ SmallVector<Value> OwnerTiles::selectionLoop(scf::ForOp loop,
     Value negInf = scalar(-std::numeric_limits<float>::infinity());
     for (unsigned s = 0; s < sel.k; ++s) {
       if (s >= size) {
-        values.push_back(broadcast(negInf, shaped({1}, b.getF32Type())));
+        values.push_back(broadcast(castElement(negInf, storedType), shaped({1}, storedType)));
         indices.push_back(broadcast(b.create<arith::ConstantIntOp>(loc, -1, 32), shaped({1}, b.getI32Type())));
         continue;
       }
@@ -1601,7 +1602,7 @@ SmallVector<Value> OwnerTiles::selectionLoop(scf::ForOp loop,
       Value winner = select(pinned, integer(s), first);
       Value keep = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, winner, n);
       Value val = readAt(winner, b.create<arith::AndIOp>(loc, activeOwner, keep));
-      values.push_back(like(val, shaped({1}, b.getF32Type())));
+      values.push_back(like(val, shaped({1}, storedType)));
       indices.push_back(like(castElement(winner, b.getI32Type()), shaped({1}, b.getI32Type())));
       Value other = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, pos, like(winner, pos.getType()));
       valid = b.create<arith::AndIOp>(loc, valid, other);

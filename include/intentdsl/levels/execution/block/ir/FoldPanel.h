@@ -140,6 +140,15 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
              op->getAttrOfType<mlir::StringAttr>("opcode") == "negate";
     };
     auto fv = initArgs[s], iv = initArgs[k + s];
+    auto stripFPCasts = [](mlir::Value v) {
+      while (auto *op = v.getDefiningOp()) {
+        if (!mlir::isa<mlir::arith::ExtFOp, mlir::arith::TruncFOp>(op))
+          break;
+        v = op->getOperand(0);
+      }
+      return v;
+    };
+    fv = stripFPCasts(fv); // Infinity survives floating-point width changes.
     bool negFloat = negativeConstant(fv), negInt = negativeConstant(iv);
     if (negFloat) fv = fv.getDefiningOp()->getOperand(0);
     if (negInt) iv = iv.getDefiningOp()->getOperand(0);
@@ -152,10 +161,10 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
       negInt = !negInt;
       iv = sub.getRhs();
     }
-    auto fc = fv.getDefiningOp<mlir::arith::ConstantOp>();
+    auto fc = stripFPCasts(fv).getDefiningOp<mlir::arith::ConstantOp>();
     auto fa = fc ? mlir::dyn_cast<mlir::FloatAttr>(fc.getValue())
                  : mlir::FloatAttr();
-    if (!fa || !fa.getType().isF32() || !fa.getValue().isInfinity() ||
+    if (!fa || !fa.getValue().isInfinity() ||
         fa.getValue().isNegative() == negFloat)
       return false;
     auto ic = iv.getDefiningOp<mlir::arith::ConstantOp>();
@@ -209,7 +218,7 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
   mlir::Value tv0, fv0, ti0, fi0;
   mlir::Operation *opNv0 = nullptr, *opNi0 = nullptr;
   if (!matchSel(yield->getOperand(0), cond0, tv0, fv0, opNv0) ||
-      !tv0.getType().isF32() || fv0 != iterArgs[0] ||
+      !(tv0.getType().isF32() || tv0.getType().isF16() || tv0.getType().isBF16()) || fv0 != iterArgs[0] ||
       !matchSel(yield->getOperand(k), cond0, ti0, fi0, opNi0) ||
       fi0 != iterArgs[k])
     return false;
@@ -225,6 +234,7 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
   chainOps.insert(idxCast);
   mlir::Value candVal0 = tv0, curVal = tv0, curIdx = ti0;
   bool stable = bool(cond0.getDefiningOp<mlir::arith::AndIOp>());
+  if (!stable && !tv0.getType().isF32()) return false;
   if (stable) {
     auto read = candVal0.getDefiningOp<mlir::memref::LoadOp>();
     llvm::APInt n;
@@ -234,8 +244,15 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
   auto typedCmp = [&](mlir::Value v, llvm::StringRef opcode, mlir::Value a, mlir::Value b,
                       mlir::arith::CmpIPredicate ip, mlir::arith::CmpFPredicate fp) {
     auto *op = v.getDefiningOp();
+    auto operand = [&](mlir::Value v) {
+      if (auto ext = v.getDefiningOp<mlir::arith::ExtFOp>(); ext && ext->getBlock() == body) {
+        chainOps.insert(ext);
+        return ext.getIn();
+      }
+      return v;
+    };
     if (!op || op->getBlock() != body || op->getNumOperands() != 2 ||
-        op->getOperand(0) != a || (b ? op->getOperand(1) != b : !mlir::matchPattern(op->getOperand(1), mlir::m_Zero())))
+        operand(op->getOperand(0)) != a || (b ? operand(op->getOperand(1)) != b : !mlir::matchPattern(op->getOperand(1), mlir::m_Zero())))
       return false;
     auto i = mlir::dyn_cast<mlir::arith::CmpIOp>(op);
     auto f = mlir::dyn_cast<mlir::arith::CmpFOp>(op);
