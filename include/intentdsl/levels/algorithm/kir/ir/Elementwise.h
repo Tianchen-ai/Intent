@@ -17,7 +17,8 @@ mlir::FailureOr<bool> formPanelProgram(mlir::func::FuncOp,
 mlir::LogicalResult verifyPanelProgram(mlir::func::FuncOp,
                                        llvm::StringRef dialect);
 void lowerPanelOwners(mlir::OpPassManager &, llvm::StringRef, const CallFacts *,
-                      bool integerNarrowCarry = false, int64_t residentMembers = 0);
+                      bool integerNarrowCarry = false, int64_t residentMembers = 0,
+                      int64_t foldMembers = 0);
 struct MatrixFeatures {
   bool scaledE5M2 = false;
   bool sparsePanels = false;

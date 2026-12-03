@@ -249,7 +249,10 @@ void bind(Unit &unit) {
                       resident = std::max<int64_t>(resident, r.width);
               intentdsl::kir::lowerPanelOwners(
                   pm, "block", profile.services.get<intentdsl::CallFacts>(),
-                  false, resident);
+                  false, resident,
+                  // A member-wise fold schedules one owner across a token panel.
+                  // Its f32 members share the tile budget over at least 16 tokens.
+                  machine && machine->parallelMembers >= 16 ? machine->contributionLimit / 16 : 0);
               pm.addPass(std::make_unique<Form>());
               using intentdsl::kir::MathTarget;
               auto target = llvm::StringSwitch<std::optional<MathTarget>>(profile.name)

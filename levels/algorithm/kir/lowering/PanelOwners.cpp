@@ -2703,10 +2703,11 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
   std::optional<CallFacts> facts;
   bool integerNarrowCarry;
   int64_t residentMembers;
+  int64_t foldMembers;
   PanelOwners(StringRef d, const CallFacts *f, bool integerNarrowCarry,
-              int64_t residentMembers)
+              int64_t residentMembers, int64_t foldMembers)
       : dialect(d), integerNarrowCarry(integerNarrowCarry),
-        residentMembers(residentMembers) {
+        residentMembers(residentMembers), foldMembers(foldMembers) {
     if (f)
       facts = *f;
   }
@@ -3036,7 +3037,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     fusePublications(fn);
     dom.invalidate();
     eliminateCommonSubExpressions(rw, dom, fn);
-    widenMemberLoops(fn, dialect, facts ? &*facts : nullptr, residentMembers);
+    widenMemberLoops(fn, dialect, facts ? &*facts : nullptr,
+                     std::max(residentMembers, foldMembers));
     if (dialect == "block" && residentMembers)
       foldEmptyBranches();
     fn.walk([](scf::ForOp loop) {
@@ -4523,8 +4525,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
 } // namespace
 void lowerPanelOwners(OpPassManager &pm, StringRef dialect,
                       const CallFacts *facts, bool integerNarrowCarry,
-                      int64_t residentMembers) {
+                      int64_t residentMembers, int64_t foldMembers) {
   pm.addPass(std::make_unique<PanelOwners>(dialect, facts, integerNarrowCarry,
-                                           residentMembers));
+                                           residentMembers, foldMembers));
 }
 } // namespace intentdsl::kir

@@ -279,12 +279,14 @@ SmallVector<Value> OwnerTiles::panelLoop(scf::ForOp loop, const Values &parent,
     if (onlineAnchor != online->expOp)
       folded.insert(online->expOp);
   }
+  llvm::SmallPtrSet<Operation *, 4> mmaProducts;
   auto yielded = loop.getBody()->getTerminator()->getOperands();
   for (Value r : yielded) {
     auto *comb = r.getDefiningOp();
     folded.insert(comb);
     if (comb->hasAttr("block.masked_dot_update")) {
       auto *product = comb->getOperand(1).getDefiningOp();
+      mmaProducts.insert(product);
       folded.insert(product);
       for (Value input : product->getOperands())
         if (auto *op = input.getDefiningOp();
@@ -298,15 +300,18 @@ SmallVector<Value> OwnerTiles::panelLoop(scf::ForOp loop, const Values &parent,
     }
   }
   for (auto &o : *loop.getBody())
-    if (o.hasAttr("block.pair_dot"))
-      folded.insert(o.getOperand(0).getDefiningOp());
+    if (o.hasAttr("block.pair_dot")) {
+      auto *product = o.getOperand(0).getDefiningOp();
+      mmaProducts.insert(product);
+      folded.insert(product);
+    }
   for (auto &o : loop.getBody()->without_terminator())
     if (isa<arith::ExtFOp>(o) && o.getOperand(0).getDefiningOp() &&
         o.getOperand(0).getDefiningOp()->getName().stripDialect() ==
             "slice_read" &&
         !o.use_empty() &&
         llvm::all_of(o.getUsers(),
-                     [&](Operation *u) { return folded.contains(u); }))
+                     [&](Operation *u) { return mmaProducts.contains(u); }))
       folded.insert(&o);
   auto singleMember = [&](Fragment x) -> Value {
     if (x.axis != Axis::Owner)
