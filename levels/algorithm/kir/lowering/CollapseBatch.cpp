@@ -93,7 +93,10 @@ public:
     }
     if (packed.empty())
       return false;
-    if (prefix.empty()) {
+    bool scalarView = llvm::any_of(packed, [](Value v) {
+      return cast<MemRefType>(v.getType()).getRank() == 0;
+    });
+    if (prefix.empty() && scalarView) {
       if (!addSingleOwner())
         return false;
     } else if (!rewriteBlock(fn.front()))
@@ -123,10 +126,11 @@ public:
       if (!legalBounds.contains(dim))
         return false;
     for (Value v : packed) {
-      auto shaped = cast<ShapedType>(v.getType());
+      auto shaped = dyn_cast<ShapedType>(v.getType());
       SmallVector<int64_t> shape{linearSize};
-      llvm::append_range(shape, shaped.getShape().drop_front(prefix.size()));
-      if (auto view = dyn_cast<MemRefType>(shaped)) {
+      if (shaped)
+        llvm::append_range(shape, shaped.getShape().drop_front(prefix.size()));
+      if (auto view = dyn_cast<MemRefType>(v.getType())) {
         SmallVector<int64_t> strides(shape.size(), ShapedType::kDynamic);
         v.setType(MemRefType::get(shape, view.getElementType(),
                                   StridedLayoutAttr::get(fn.getContext(),
@@ -134,7 +138,8 @@ public:
                                                          strides),
                                   view.getMemorySpace()));
       } else {
-        v.setType(RankedTensorType::get(shape, shaped.getElementType()));
+        v.setType(
+            RankedTensorType::get(shape, getElementTypeOrSelf(v.getType())));
       }
     }
     fn.setType(builder.getFunctionType(fn.front().getArgumentTypes(), {}));
@@ -163,7 +168,8 @@ private:
     for (auto arg : fn.getArguments()) {
       if (!packed.contains(arg))
         continue;
-      if (cast<MemRefType>(arg.getType()).getRank() == 0)
+      if (!owner || cast<MemRefType>(arg.getType()).getRank() >
+                        cast<MemRefType>(owner.getType()).getRank())
         owner = arg;
       for (auto &use : arg.getUses()) {
         auto *op = use.getOwner();
@@ -237,6 +243,10 @@ private:
   }
   bool mark(Value value) {
     auto type = dyn_cast<RankedTensorType>(value.getType());
+    if (!type && prefix.empty() && value.getType().isIntOrIndexOrFloat()) {
+      packed.insert(value);
+      return true;
+    }
     if (!type || unsigned(type.getRank()) < prefix.size() ||
         type.getShape().take_front(prefix.size()) != ArrayRef<int64_t>(prefix))
       return false;
@@ -307,7 +317,8 @@ private:
   bool access(Operation *op, bool store) {
     auto layout = op->getAttrOfType<StringAttr>("layout").getValue();
     unsigned n = prefix.size(), start = store ? 2 : 1;
-    if (layout.size() < n)
+    if (layout.size() < n || llvm::any_of(op->getOperands().drop_front(start),
+                                          [&](Value v){return packed.contains(v);}))
       return false;
     auto leading = layout.take_front(n);
     if (leading == std::string(n, 'a')) {
@@ -335,17 +346,55 @@ private:
         return false;
     } else
       return false;
-    op->setAttr("layout", builder.getStringAttr(layout.drop_front(n - 1)));
+    op->setAttr("layout",
+                builder.getStringAttr(n ? layout.drop_front(n - 1).str()
+                                        : ("a" + layout).str()));
     return true;
   }
   bool rewriteBlock(Block &block) {
-    for (Operation &op : block)
+    for (Operation &op : llvm::make_early_inc_range(block))
       if (!rewrite(&op))
         return false;
     return true;
   }
   bool rewrite(Operation *op) {
     unsigned n = prefix.size();
+    if (!n && named(op, "kir.full")) {
+      if (llvm::any_of(op->getOperands().drop_front(),
+                       [&](Value v) { return packed.contains(v); }))
+        return false;
+      if (!packed.contains(op->getOperand(0))) {
+        if (op->getNumOperands() != 1)
+          return true;
+        // A scalar-shaped identity becomes a one-element row identity.
+        builder.setInsertionPoint(op);
+        OperationState state(op->getLoc(), "kir.constant");
+        state.addTypes(builder.getIndexType());
+        state.addAttribute("value", builder.getIndexAttr(1));
+        op->insertOperands(1, builder.create(state)->getResult(0));
+        return mark(op->getResult(0));
+      }
+      // Appending singleton axes to a row scalar is an unsqueeze.
+      auto sizes = op->getOperands().drop_front();
+      if (!llvm::all_of(sizes, [](Value v) { return literal(v) == 1; }))
+        return false;
+      builder.setInsertionPoint(op);
+      OperationState slice(op->getLoc(), "kir.slice");
+      slice.addTypes(op->getResultTypes());
+      slice.addOperands(op->getOperand(0));
+      slice.addAttribute("layout", builder.getStringAttr(
+                                       "a" + std::string(sizes.size(), 'n')));
+      Value expanded = builder.create(slice)->getResult(0);
+      op->getResult(0).replaceAllUsesWith(expanded);
+      op->erase();
+      return mark(expanded);
+    }
+    if (!n && named(op, "kir.slice") && packed.contains(op->getOperand(0)) &&
+        op->getAttrOfType<StringAttr>("layout").getValue().empty()) {
+      op->getResult(0).replaceAllUsesWith(op->getOperand(0));
+      op->erase();
+      return true;
+    }
     if (named(op, "kir.forall"))
       return loop(op);
     if (named(op, "kir.full") && op->getNumOperands() > n) {
@@ -390,12 +439,13 @@ private:
              access(op, named(op, "kir.view_store"));
     if (named(op, "kir.map")) {
       auto result = dyn_cast<RankedTensorType>(op->getResult(0).getType());
-      if (!result || !mark(op->getResult(0)))
+      if (!mark(op->getResult(0)))
         return false;
+      int64_t rank = result ? result.getRank() : 0;
       for (Value v : op->getOperands()) {
         auto t = dyn_cast<RankedTensorType>(v.getType());
-        if (t && (packed.contains(v) ? t.getRank() != result.getRank()
-                                     : t.getRank() > result.getRank() - int(n)))
+        int64_t operandRank = t ? t.getRank() : 0;
+        if (packed.contains(v) ? operandRank != rank : operandRank > rank - int(n))
           return false;
       }
       return true;
@@ -489,14 +539,17 @@ void addBatchBinding(OpPassManager &pm, const TargetProfile &p,
   auto *facts = p.services.get<CallFacts>();
   if (!facts)
     return;
+  bool negotiated = false, requiresOwner = false;
   for (const auto &arg : facts->arguments) {
     auto *view = arg.getAsObject();
-    auto rank = view ? view->getInteger("batch_rank") : std::nullopt;
-    if (rank && ((*rank == 0) == emptyPack)) {
-      pm.addPass(std::make_unique<CollapseBatch>(facts));
-      return;
-    }
+    if (!view || !view->getInteger("batch_rank"))
+      continue;
+    negotiated = true;
+    auto *shape = view->getArray("shape");
+    requiresOwner |= shape && shape->empty();
   }
+  if (negotiated && emptyPack == requiresOwner)
+    pm.addPass(std::make_unique<CollapseBatch>(facts));
 }
 void registerCollapseBatch(compilerinfra::Unit &u) {
   u.contributions.push_back({{"collapse-batch", "kir@canonical",

@@ -99,6 +99,20 @@ def test_only_independent_batch_axes_are_coalesced():
         torch.testing.assert_close(call.result(), expected)
 
 
+def test_empty_batch_region_fold_retains_row_reduction():
+    import examples
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    x = torch.linspace(-3, 5, 257)
+    jit = I.jit(examples.softmax, backend="weft")
+    call = jit.prepare(x)
+    assert call.batch_shapes == ((0, (1, 257)), (1, (1, 257)))
+    assert b'"kir.region_fold"' in jit.root and b"axis = 1 : i64" in jit.root
+    call.execute()
+    torch.testing.assert_close(call.result(), x.softmax(0))
+
+
 @pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
 def test_same_jit_accepts_different_dtypes_and_batch_strides(backend):
     import shutil

@@ -248,7 +248,7 @@ class Kernel:
             return (), None
         slots = [(i, v.ndim - len(a["dims"]) + 1) for i, (a, v) in
                  enumerate(zip(self.args, values)) if self.batch_axes[i]]
-        if slots[0][1] == 1 or (slots[0][1] == 0 and all(values[i].ndim for i, _ in slots)):
+        if slots[0][1] == 1 or (slots[0][1] == 0 and all(values[i].ndim >= 2 for i, _ in slots)):
             return (), None
         dimensions, constants, _ = self.specialization(values, facts)
         geometry = tuple((tuple(f["shape"]), tuple(f["strides"]), f["alias_group"])
