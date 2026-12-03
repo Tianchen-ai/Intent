@@ -1,13 +1,21 @@
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/ScoreCache.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
 
 namespace intentdsl::cpu {
 using namespace mlir;
 namespace {
 struct InsertionFold {
   memref::LoadOp input;
-  arith::CmpFPredicate order;
+  Operation *comparison;
+  Value compare(OpBuilder &b, Value lhs, Value rhs) const {
+    IRMapping map;
+    map.map(comparison->getOperand(0), lhs);
+    map.map(comparison->getOperand(1), rhs);
+    return b.clone(*comparison, map)->getResult(0);
+  }
   unsigned lastSlot;
 };
 
@@ -17,21 +25,21 @@ struct InsertionFold {
 std::optional<InsertionFold> insertionFold(scf::ForOp loop,
                                            const CallFacts &facts) {
   auto args = loop.getRegionIterArgs();
-  if (args.size() < 2 || !matchPattern(loop.getLowerBound(), m_Zero()) ||
+  if (args.empty() || !matchPattern(loop.getLowerBound(), m_Zero()) ||
       !matchPattern(loop.getStep(), m_One()))
     return {};
   auto yielded = loop.getBody()->getTerminator()->getOperands();
   memref::LoadOp input;
-  arith::CmpFOp prev;
+  Operation *prev = nullptr;
   llvm::DenseSet<Value> guards;
-  FloatAttr prevInit;
+  Value prevInit;
   unsigned lastSlot = 0;
   for (Operation &op : loop.getBody()->without_terminator()) {
     if (auto ld = dyn_cast<memref::LoadOp>(op)) {
       auto arg = dyn_cast<BlockArgument>(ld.getMemRef());
       if (input || !arg ||
           arg.getOwner() != &loop->getParentOfType<func::FuncOp>().front() ||
-          !ld.getType().isF32() || ld.getIndices().empty() ||
+          !ld.getType().isIntOrFloat() || ld.getIndices().empty() ||
           ld.getIndices().back() != loop.getInductionVar() ||
           !llvm::all_of(ld.getIndices().drop_back(), [&](Value x) {
             return loop.isDefinedOutsideOfLoop(x);
@@ -56,44 +64,64 @@ std::optional<InsertionFold> insertionFold(scf::ForOp loop,
         return {};
       continue;
     }
-    auto cmp = dyn_cast<arith::CmpFOp>(op);
-    if (!cmp || !input ||
-        (cmp.getPredicate() != arith::CmpFPredicate::OGT &&
-         cmp.getPredicate() != arith::CmpFPredicate::OLT))
+    auto fp = dyn_cast<arith::CmpFOp>(op);
+    auto ip = dyn_cast<arith::CmpIOp>(op);
+    if (!input || !(fp || ip))
       return {};
-    auto slot = dyn_cast<BlockArgument>(cmp.getRhs());
+    if (fp && fp.getPredicate() != arith::CmpFPredicate::OGT &&
+        fp.getPredicate() != arith::CmpFPredicate::OLT)
+      return {};
+    if (ip &&
+        !llvm::is_contained(
+            ArrayRef{arith::CmpIPredicate::slt, arith::CmpIPredicate::sgt,
+                     arith::CmpIPredicate::ult, arith::CmpIPredicate::ugt},
+            ip.getPredicate()))
+      return {};
+    auto slot = dyn_cast<BlockArgument>(op.getOperand(1));
     if (!slot || slot.getOwner() != loop.getBody() || slot.getArgNumber() == 0)
       return {};
     lastSlot = slot.getArgNumber() - 1;
-    auto init = loop.getInitArgs()[lastSlot].getDefiningOp<arith::ConstantOp>();
-    auto f = init ? dyn_cast<FloatAttr>(init.getValue()) : FloatAttr{};
-    if (!f || f.getValue().isNaN())
-      return {};
+    Value init = loop.getInitArgs()[lastSlot];
     if (!prev) {
-      if (cmp.getLhs() != input.getResult())
+      if (op.getOperand(0) != input.getResult())
         return {};
     } else {
-      auto loser = cmp.getLhs().getDefiningOp<arith::SelectOp>();
-      if (!loser || loser.getCondition() != prev.getResult() ||
-          loser.getTrueValue() != prev.getRhs() ||
-          loser.getFalseValue() != prev.getLhs() ||
-          cmp.getPredicate() != prev.getPredicate())
+      auto loser = op.getOperand(0).getDefiningOp<arith::SelectOp>();
+      if (!loser || loser.getCondition() != prev->getResult(0) ||
+          loser.getTrueValue() != prev->getOperand(1) ||
+          loser.getFalseValue() != prev->getOperand(0) ||
+          op.getName() != prev->getName() ||
+          op.getAttr("predicate") != prev->getAttr("predicate"))
         return {};
-      auto initialOrder = prevInit.getValue().compare(f.getValue());
-      if (initialOrder == (cmp.getPredicate() == arith::CmpFPredicate::OGT
-                               ? llvm::APFloat::cmpLessThan
-                               : llvm::APFloat::cmpGreaterThan))
-        return {};
+      if (init != prevInit) {
+        auto a = init.getDefiningOp<arith::ConstantOp>();
+        auto b = prevInit.getDefiningOp<arith::ConstantOp>();
+        if (!a || !b)
+          return {};
+        if (fp) {
+          auto lhs = cast<FloatAttr>(a.getValue()).getValue();
+          auto rhs = cast<FloatAttr>(b.getValue()).getValue();
+          if (lhs.isNaN() || rhs.isNaN() ||
+              arith::applyCmpPredicate(fp.getPredicate(), lhs, rhs))
+            return {};
+        } else if (arith::applyCmpPredicate(
+                       ip.getPredicate(),
+                       cast<IntegerAttr>(a.getValue()).getValue(),
+                       cast<IntegerAttr>(b.getValue()).getValue())) {
+          return {};
+        }
+      }
     }
     auto winner = yielded[lastSlot].getDefiningOp<arith::SelectOp>();
-    if (!winner || winner.getCondition() != cmp.getResult() ||
-        winner.getTrueValue() != cmp.getLhs() || winner.getFalseValue() != slot)
+    if (!winner || winner.getCondition() != op.getResult(0) ||
+        winner.getTrueValue() != op.getOperand(0) ||
+        winner.getFalseValue() != slot)
       return {};
-    guards.insert(cmp.getResult());
-    prev = cmp;
-    prevInit = f;
+    guards.insert(op.getResult(0));
+    prev = &op;
+    prevInit = init;
   }
-  if (guards.size() < 2)
+  if (!prev)
     return {};
   for (auto [next, old] : llvm::zip(yielded, args)) {
     Value v = next;
@@ -105,7 +133,7 @@ std::optional<InsertionFold> insertionFold(scf::ForOp loop,
     if (v != old)
       return {};
   }
-  return InsertionFold{input, prev.getPredicate(), lastSlot};
+  return InsertionFold{input, prev, lastSlot};
 }
 
 void screen(scf::ForOp loop, InsertionFold fold, int64_t count, int64_t width,
@@ -137,8 +165,7 @@ void screen(scf::ForOp loop, InsertionFold fold, int64_t count, int64_t width,
                 tb.clone(op, map);
           };
 
-          Value hit = ib.create<arith::CmpFOp>(loc, fold.order, x,
-                                               state[fold.lastSlot]);
+          Value hit = fold.compare(ib, x, state[fold.lastSlot]);
           auto step = ib.create<scf::IfOp>(
               loc, hit, update, [&](OpBuilder &eb, Location) {
                 eb.create<scf::YieldOp>(loc, state);
@@ -151,7 +178,7 @@ void screen(scf::ForOp loop, InsertionFold fold, int64_t count, int64_t width,
   Value dense, prev = keyAt(rw, lo);
   for (int64_t lane = 1; lane < width; ++lane) {
     Value x = keyAt(rw, rw.create<arith::ConstantIndexOp>(loc, lane));
-    Value better = rw.create<arith::CmpFOp>(loc, fold.order, x, prev);
+    Value better = fold.compare(rw, x, prev);
     dense = dense ? rw.create<arith::AndIOp>(loc, dense, better).getResult()
                   : better;
     prev = x;
@@ -170,8 +197,7 @@ void screen(scf::ForOp loop, InsertionFold fold, int64_t count, int64_t width,
           if (lane)
             iv = b.create<arith::AddIOp>(
                 loc, start, b.create<arith::ConstantIndexOp>(loc, lane));
-          Value qualifies = b.create<arith::CmpFOp>(
-              loc, fold.order, keyAt(b, iv), state[fold.lastSlot]);
+          Value qualifies = fold.compare(b, keyAt(b, iv), state[fold.lastSlot]);
           hit = hit ? b.create<arith::OrIOp>(loc, hit, qualifies).getResult()
                     : qualifies;
         }
@@ -192,23 +218,45 @@ void screen(scf::ForOp loop, InsertionFold fold, int64_t count, int64_t width,
   rw.create<scf::YieldOp>(loc, result.getResults());
   rw.replaceOp(loop, row.getResults());
 }
-} // namespace
 void screenRankedInsertions(Block &body, RewriterBase &rw,
-                            const compilerinfra::TargetProfile &p) {
-  auto *machine = p.services.get<RowMachine>();
-  auto *facts = p.services.get<CallFacts>();
-  if (!machine || !facts)
-    return;
-  int64_t width = machine->vectorBits / 32;
-  if (width < 2)
-    return;
+                            const CallFacts &facts, int64_t vectorBits) {
   for (auto loop : llvm::to_vector(body.getOps<scf::ForOp>())) {
-    auto count = detail::staticIndexValue(loop.getUpperBound(), *facts);
-    if (!count || *count < width)
+    auto count = detail::staticIndexValue(loop.getUpperBound(), facts);
+    if (!count)
       continue;
-    auto plan = insertionFold(loop, *facts);
-    if (plan)
+    auto plan = insertionFold(loop, facts);
+    if (!plan)
+      continue;
+    int64_t bits = plan->input.getType().getIntOrFloatBitWidth();
+    int64_t width = vectorBits / bits;
+    if (width >= 2 && *count >= width)
       screen(loop, *plan, *count, width, rw);
   }
+}
+struct RankedInsertions
+    : PassWrapper<RankedInsertions, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RankedInsertions)
+  int64_t vectorBits;
+  CallFacts facts;
+  RankedInsertions(int64_t bits, const CallFacts &facts)
+      : vectorBits(bits), facts(facts) {}
+  void runOnOperation() final {
+    IRRewriter rw(&getContext());
+    getOperation().walk([&](Operation *op) {
+      if (op->getName().getStringRef() == "cpu.owner_space" &&
+          !op->hasAttr("cpu.score_cache") &&
+          !op->hasAttr("cpu.batch_score_window"))
+        screenRankedInsertions(op->getRegion(0).front(), rw, facts, vectorBits);
+    });
+  }
+};
+} // namespace
+
+void addRankedInsertions(OpPassManager &pm,
+                         const compilerinfra::TargetProfile &p) {
+  auto *machine = p.services.get<RowMachine>();
+  auto *facts = p.services.get<CallFacts>();
+  if (machine && facts)
+    pm.addPass(std::make_unique<RankedInsertions>(machine->vectorBits, *facts));
 }
 } // namespace intentdsl::cpu

@@ -6,6 +6,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include <algorithm>
 
@@ -557,7 +558,8 @@ bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
       int64_t extent = dimOfCpuView(fn, mem, "cpu.shape", rank - 1);
       Type et = ld.getResult().getType();
       if (ld.getIndices().empty() ||
-          dimOfCpuView(fn, mem, "cpu.strides", rank - 1) != 1 || extent < W ||
+          dimOfCpuView(fn, mem, "cpu.strides", rank - 1) != 1 ||
+          (!opts.simpleBatchSimdOnly && extent < W) ||
           !vecElemOk(et) ||
           llvm::any_of(ld.getIndices().drop_back(), [&](Value idx) {
             return getClass(idx).kind != InnerSimdValClass::Uniform;
@@ -595,7 +597,8 @@ bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
                             isPureAffineShift(isPureAffineShift,
                                               st.getIndices().back())));
       if (!backOk || dimOfCpuView(fn, mem, "cpu.strides", rank - 1) != 1 ||
-          dimOfCpuView(fn, mem, "cpu.shape", rank - 1) < W || !vecElemOk(et) ||
+          (!opts.simpleBatchSimdOnly && dimOfCpuView(fn, mem, "cpu.shape", rank - 1) < W) ||
+          !vecElemOk(et) ||
           llvm::any_of(st.getIndices().drop_back(), [&](Value idx) {
             return getClass(idx).kind != InnerSimdValClass::Uniform;
           }))
@@ -646,7 +649,10 @@ bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
         isa<ShapedType>(bop.getResult(0).getType()))
       return false;
     Value res = bop.getResult(0);
-    if (isa<arith::FloorDivSIOp, arith::DivSIOp, arith::DivUIOp>(bop) &&
+    // Simple affine emitters can widen a memory-only loop from 16 to 32
+    // lanes. Quotient/remainder congruences proved at W do not transfer.
+    if (!opts.simpleBatchSimdOnly &&
+        isa<arith::FloorDivSIOp, arith::DivSIOp, arith::DivUIOp>(bop) &&
         res.getType().isIndex()) {
       auto lc = getClass(bop.getOperand(0));
       auto rc = getClass(bop.getOperand(1));
@@ -664,7 +670,8 @@ bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
         continue;
       }
     }
-    if (isa<arith::RemSIOp, arith::RemUIOp>(bop) && res.getType().isIndex()) {
+    if (!opts.simpleBatchSimdOnly && isa<arith::RemSIOp, arith::RemUIOp>(bop) &&
+        res.getType().isIndex()) {
       auto lc = getClass(bop.getOperand(0));
       auto rc = getClass(bop.getOperand(1));
       auto rhsC = staticCpuIndexVal(fn, bop.getOperand(1));
@@ -718,7 +725,8 @@ bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
       return getClass(opr).kind == InnerSimdValClass::Uniform;
     });
     if (allUniform) {
-      if (!pureVecOpOk(bop))
+      if (!pureVecOpOk(bop) &&
+          !(opts.simpleBatchSimdOnly && vecElemOk(res.getType()) && isMemoryEffectFree(&bop)))
         return false;
       bool mw = false, nn = false;
       if (auto mul = dyn_cast<arith::MulIOp>(bop);
@@ -778,11 +786,11 @@ struct InnerSimdReductionPass
             loop->setAttr("cpu.simd_exact_multiple", b.getUnitAttr());
           return;
         }
-        InnerSimdOptions mojoMultiOpts = strictOpts;
-        mojoMultiOpts.allowStoreLoop = false;
-        mojoMultiOpts.allowNestedIf = false;
-        mojoMultiOpts.allowExtendedOps = false;
-        if (analyzeInnerSimdLoop(fn, loop, mojoMultiOpts, plan)) {
+        InnerSimdOptions reductionOpts = strictOpts;
+        reductionOpts.allowStoreLoop = false;
+        reductionOpts.allowNestedIf = false;
+        reductionOpts.allowExtendedOps = false;
+        if (analyzeInnerSimdLoop(fn, loop, reductionOpts, plan)) {
           loop->setAttr("cpu.simd_inner_loop", b.getUnitAttr());
           if (plan.exactMultiple)
             loop->setAttr("cpu.simd_exact_multiple", b.getUnitAttr());

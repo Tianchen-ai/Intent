@@ -1,4 +1,3 @@
-#include "intentdsl/levels/algorithm/kir/ir/ContractionShape.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -184,6 +183,7 @@ llvm::Error realizeLocalValues(Operation *op, Attribute value,
 namespace CI_UNIT_NAMESPACE {
 void rowTasks(Unit &);
 void lowerSparseRows(OpPassManager &, const intentdsl::CallFacts *);
+LogicalResult lowerScalarSparseRows(func::FuncOp, const intentdsl::CallFacts *);
 namespace {
 bool mapIs(Operation *op, StringRef name) {
   return op && op->getName().getStringRef() == "kir.map" &&
@@ -217,9 +217,10 @@ bool isReducedWeight(Value weight) {
     if (op->getName().getStringRef() == "kir.reduce") {
       auto &body = op->getRegion(0).front();
       auto *combine = body.back().getOperand(0).getDefiningOp();
-      if (!zeroLiteral(op->getOperand(1)) || body.getOperations().size() != 2 ||
-          !mapIs(combine, "add") ||
-          !llvm::equal(combine->getOperands(), body.getArguments()))
+      // Only the yielded value matters in a verified pure combine region.
+      if (!zeroLiteral(op->getOperand(1)) || !mapIs(combine, "add") ||
+          !(llvm::equal(combine->getOperands(), body.getArguments()) ||
+            llvm::equal(llvm::reverse(combine->getOperands()), body.getArguments())))
         return false;
       sum = true;
     } else if (mapIs(op, "cast") && !op->hasAttr("saturate") &&
@@ -470,83 +471,11 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
         use->erase();
     }
   }
-  bool lowerScalarSparseBaseline(func::FuncOp fn) {
-    if (fn.empty() || fn.front().empty())
-      return true;
-    Operation &domain = fn.front().front();
-    if (domain.getName().getStringRef() != "cpu.matrix_domain" ||
-        domain.getRegion(0).empty() || domain.getRegion(0).front().empty())
-      return true;
-    Operation &dot = domain.getRegion(0).front().front();
-    if (dot.getName().getStringRef() != "cpu.sparse_matrix")
-      return true;
-    if (!facts) {
-      dot.emitError("missing call facts for sparse contraction");
-      return false;
-    }
-    Value out = domain.getOperand(0);
-    auto dims = intentdsl::kir::contractionShape(dot, out, *facts);
-    if (!dims) {
-      dot.emitError(llvm::toString(dims.takeError()));
-      return false;
-    }
-    int64_t stored = dims->k / 2;
-    OpBuilder b(&domain);
-    Location loc = dot.getLoc();
-    Value a = dot.getOperand(0), rhs = dot.getOperand(1);
-    OperationState owner(loc, "cpu.owner_space");
-    owner.addOperands({out, out});
-    owner.addAttribute("axes", b.getDenseI64ArrayAttr({0, 1}));
-    owner.addRegion();
-    Block &body = b.create(owner)->getRegion(0).emplaceBlock();
-    Value row = body.addArgument(b.getIndexType(), loc);
-    Value col = body.addArgument(b.getIndexType(), loc);
-    b.setInsertionPointToStart(&body);
-    auto c = [&](int64_t n) -> Value {
-      return b.create<arith::ConstantIndexOp>(loc, n);
-    };
-    Value zero = c(0), one = c(1), two = c(2), four = c(4);
-    Value initial = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0));
-    auto loop = b.create<scf::ForOp>(
-        loc, zero, c(stored), one, ValueRange{initial},
-        [&](OpBuilder &nested, Location, Value k, ValueRange carry) {
-          OpBuilder::InsertionGuard guard(b);
-          b.setInsertionPoint(nested.getInsertionBlock(),
-                              nested.getInsertionPoint());
-          Value group = b.create<arith::DivUIOp>(loc, k, two);
-          Value bit = b.create<arith::RemUIOp>(loc, k, two);
-          Value first =
-              b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, bit, zero);
-          auto load = [&](Value view, Value i, Value j) -> Value {
-            return b.create<memref::LoadOp>(loc, view, ValueRange{i, j});
-          };
-          Value member = b.create<arith::SelectOp>(
-              loc, first, load(dot.getOperand(2), row, group),
-              load(dot.getOperand(3), row, group));
-          Value pos = b.create<arith::AddIOp>(
-              loc, b.create<arith::MulIOp>(loc, group, four),
-              b.create<arith::IndexCastOp>(loc, b.getIndexType(), member));
-          Value lhs =
-              b.create<arith::ExtFOp>(loc, b.getF32Type(), load(a, row, k));
-          Value rval =
-              b.create<arith::ExtFOp>(loc, b.getF32Type(), load(rhs, pos, col));
-          auto flags = dot.getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
-          Value product = b.create<arith::MulFOp>(loc, lhs, rval, flags);
-          Value next =
-              b.create<arith::AddFOp>(loc, carry.front(), product, flags);
-          b.create<scf::YieldOp>(loc, next);
-        });
-    b.create<memref::StoreOp>(loc, loop.getResult(0), out,
-                              ValueRange{row, col});
-    b.create(OperationState(loc, "cpu.end"));
-    domain.erase();
-    return true;
-  }
   void runOnOperation() final {
     getContext().getOrLoadDialect<intentdsl::cpu::CpuDialect>();
     if (!tasks) {
       auto fn = *getOperation().getOps<func::FuncOp>().begin();
-      if (!lowerScalarSparseBaseline(fn)) {
+      if (failed(lowerScalarSparseRows(fn, facts))) {
         signalPassFailure();
         return;
       }
@@ -734,12 +663,19 @@ void bind(Unit &u) {
         }},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
+      {{"ranked-insertion",
+        "cpu@vectorized",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          intentdsl::cpu::addRankedInsertions(pm, p);
+          return llvm::Error::success();
+        }}, COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
       {{"inner-simd-reduction",
         "cpu@vectorized",
         [](OpPassManager &pm, const TargetProfile &p) {
           intentdsl::cpu::addInnerSimdReductionPass(pm, p);
           return llvm::Error::success();
-        }},
+        }, {u.qualify("ranked-insertion")}, {}},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
       {{"owner-invariant-hoist",

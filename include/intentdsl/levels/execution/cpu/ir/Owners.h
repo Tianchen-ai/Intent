@@ -12,8 +12,7 @@ mlir::LogicalResult verifyOwnerBuffers(
 llvm::Error materializeOwnerBuffers(
     mlir::func::FuncOp, mlir::RewriterBase &, const compilerinfra::TargetProfile &,
     llvm::StringRef realization = "private-values");
-void screenRankedInsertions(mlir::Block &, mlir::RewriterBase &,
-                            const compilerinfra::TargetProfile &);
+void addRankedInsertions(mlir::OpPassManager &, const compilerinfra::TargetProfile &);
 mlir::LogicalResult verifyOwnerGrain(mlir::func::FuncOp, mlir::Operation &,
                                      const compilerinfra::TargetProfile &);
 } // namespace intentdsl::cpu

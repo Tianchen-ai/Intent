@@ -19,7 +19,7 @@ bool literal(Value v, int64_t n) {
 }
 bool code(Value v, StringRef kind) {
   auto *op = v.getDefiningOp();
-  return op && named(op, "kir.map") &&
+  return named(op, "kir.map") &&
          op->getAttrOfType<StringAttr>("opcode") == kind;
 }
 bool ownerIndex(Value v, Value iv) {

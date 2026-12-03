@@ -2585,8 +2585,10 @@ struct OrderedLowerer {
       bool sharedAcrossLanes = false;
     };
     llvm::DenseMap<Operation *, HoistedSliceSet> hoistedSlices;
-    for (auto &[mOp, ax] : contigMemAxes) {
-      (void)ax;
+    for (Operation &op : loop.getBody()->without_terminator()) {
+      Operation *mOp = &op;
+      if (!contigMemAxes.contains(mOp))
+        continue;
       if (preBuild && !jp->jInvOps.contains(mOp))
         continue;
       if (preUse && jp->jInvOps.contains(mOp))
@@ -4126,12 +4128,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   auto foldTile = allowTiledOnline
                       ? space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_panel")
                       : DenseI64ArrayAttr{};
-  int64_t batch =
-      foldTile
-          ? foldTile[0]
-          : ((allowTiledOnline || !space.hasAttr("cpu.vector_panel"))
-                 ? bAttr.getInt()
-                 : 1);
+  int64_t batch = foldTile ? foldTile[0] : bAttr.getInt();
 
   OrderedLowerer lowerer{fn, space, b, loc, batch};
   lowerer.isRvv = rvv;

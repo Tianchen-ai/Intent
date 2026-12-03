@@ -37,6 +37,7 @@
         "levels/execution/cpu::owner-canonicalize": true,
         "levels/execution/cpu::owner-invariant-hoist": true,
         "levels/execution/cpu::inner-simd-reduction": true,
+        "levels/execution/cpu::ranked-insertion": true,
         "levels/execution/cpu::tiled-online-contraction": true,
         "levels/execution/cpu::narrow-address": true
       },

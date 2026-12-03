@@ -55,7 +55,7 @@ LogicalResult verifyOwnerLayouts(func::FuncOp fn, Operation &space,
       limit = std::max(limit, (*dims)[axis].getAsInteger().value_or(0));
   }
   if (!facts || !grain || grain.getInt() < 1 || grain.getInt() > limit ||
-      !llvm::isPowerOf2_64(grain.getInt()) ||
+      (!space.hasAttr("cpu.fold_panel") && !llvm::isPowerOf2_64(grain.getInt())) ||
       space.getAttr("cpu.owners") !=
           Builder(fn.getContext())
               .getI64IntegerAttr(kir::ownerCount(&space, *facts)))
@@ -472,10 +472,8 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
     }
   }
 
-  if (!cached && !window) {
-    screenRankedInsertions(body, rw, profile);
+  if (!cached && !window)
     return llvm::Error::success();
-  }
 
   Operation *recordOp = nullptr, *replayOp = nullptr;
   space.walk([&](Operation *op) {
@@ -902,6 +900,7 @@ void ownerTasks(Unit &u) {
   f.verify = [](Operation *o, Attribute a,
                 const TargetProfile &p) -> llvm::Error {
     int64_t limit = 256;
+    bool productPanels = false;
     if (auto d = dyn_cast<DictionaryAttr>(a)) {
       if (auto parts = d.getAs<IntegerAttr>("column_partitions")) {
         auto fold = kir::columnFold(*o, *p.services.get<CallFacts>());
@@ -911,6 +910,7 @@ void ownerTasks(Unit &u) {
                                  *p.services.get<cpu::RowMachine>()))
           return llvm::createStringError("invalid column reduction partition");
       } else if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_panel")) {
+        productPanels = true;
         auto *facts = p.services.get<CallFacts>();
         auto plan =
             kir::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts);
@@ -998,7 +998,7 @@ void ownerTasks(Unit &u) {
     }
     auto w = dyn_cast<IntegerAttr>(a);
     if (!w || w.getInt() < 1 || w.getInt() > limit ||
-        !llvm::isPowerOf2_64(w.getInt()))
+        (!productPanels && !llvm::isPowerOf2_64(w.getInt())))
       return llvm::createStringError("invalid ordered task grain");
     return llvm::Error::success();
   };
@@ -1100,11 +1100,27 @@ void ownerTasks(Unit &u) {
         auto &machine = *p.services.get<cpu::RowMachine>();
         int64_t owners = kir::ownerCount(o, *facts);
         bool wholePlane = machine.staticCyclicFoldTasks && !fold->rectangular &&
-                          extent > 0 && llvm::isPowerOf2_64(extent) &&
-                          owners / extent >= machine.workers;
+                          extent > 0 && owners / extent >= machine.workers;
         Builder b(o->getContext());
-        for (int64_t rows : {16, 32, 64, 128})
-          for (int64_t keys : {32, 64, 128, 256}) {
+        // Explore a bounded set of cache tile sizes. For non-aligned planes
+        // choose complete panels instead of dropping the contraction candidate.
+        auto panelSizes = [](int64_t extent, int64_t min, int64_t step) {
+          SmallVector<int64_t, 4> sizes;
+          for (int64_t cap = 2 * min; cap <= 16 * min; cap *= 2) {
+            for (int64_t tile = cap; tile >= min; tile -= step) {
+              if (extent % tile)
+                continue;
+              if (sizes.empty() || sizes.back() != tile)
+                sizes.push_back(tile);
+              break;
+            }
+          }
+          return sizes;
+        };
+        auto rowSizes = panelSizes(extent, 8, 1);
+        auto keySizes = panelSizes(fold->steps, 16, 16);
+        for (int64_t rows : rowSizes)
+          for (int64_t keys : keySizes) {
             if (!cpu::fitsProductPanel(*fold, rows, keys, extent, machine))
               continue;
             auto addGrain = [&](int64_t grain) {
