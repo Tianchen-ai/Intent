@@ -383,6 +383,8 @@ TerminalPrinter mojoMatrixPrinter() {
       PrintRule::format("var $r0 = $0.unsafe_gather($1)");
   rules["mojo_row.store_slice"] =
       PrintRule::format("$0.unsafe_offset($1).unsafe_store($2)");
+  rules["mojo_row.masked_store"] =
+      PrintRule::format("masked_store[{width}]($2, $0.unsafe_offset($1), $3)");
   rules["mojo_row.acc_insert_lane"] = PrintRule::format("$0[$1] = $2");
   rules["mojo_row.extract_lane_dyn"] = PrintRule::format("var $r0 = $0[$1]");
   enterLocal("mojo_row.splat_scalar",
@@ -1960,7 +1962,7 @@ TerminalPrinter mojoMatrixPrinter() {
           c.line("from std.math import floor, exp, sqrt, rsqrt, exp2, log, "
                  "max, min, abs, isnan, fma");
           c.line("from std.sys import llvm_intrinsic");
-          c.line("from std.sys.intrinsics import masked_load");
+          c.line("from std.sys.intrinsics import masked_load, masked_store");
           c.line("from std.memory import bitcast");
           emitRoundBf16(view, c);
           if (view.attrOfType<BoolAttr>("uses_stack").getValue())

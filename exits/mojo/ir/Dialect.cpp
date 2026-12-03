@@ -140,7 +140,8 @@ struct MojoSimdFmaContract
     if (op->getNumOperands() != 3 || op->getNumResults() != 1)
       return failure();
     auto vecTy = dyn_cast<VectorType>(op->getResult(0).getType());
-    if (!vecTy || vecTy.getRank() != 1 || vecTy.getDimSize(0) < 1 ||
+    if (!vecTy || vecTy.getRank() != 1 ||
+        !llvm::isPowerOf2_64(vecTy.getDimSize(0)) ||
         vecTy.isScalable())
       return failure();
     if (op->getOperand(0).getType() != vecTy ||

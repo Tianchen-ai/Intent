@@ -334,6 +334,9 @@ def MojoGatherSlice : RowInst<"gather_slice"> {
 def MojoStoreSlice : RowInst<"store_slice"> {
   let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value, OptionalAttr<I64Attr>:$slice_axis);
 }
+def MojoMaskedStore : RowInst<"masked_store"> {
+  let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value, AnyTensor:$mask, I64Attr:$width);
+}
 def MojoAccInsertLane : RowInst<"acc_insert_lane"> {
   let arguments=(ins AnyType:$slot, AnyType:$lane, AnyType:$scalar);
 }

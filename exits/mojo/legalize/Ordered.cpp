@@ -859,6 +859,18 @@ struct OrderedLowerer {
     return b.create<arith::ExtFOp>(loc, f32Ty, raw);
   }
 
+  Value activeLanes(int64_t width, int64_t valid) {
+    auto lanesTy = RankedTensorType::get({width}, b.getI32Type());
+    auto maskTy = RankedTensorType::get({width}, b.getI1Type());
+    auto widthAttr = b.getNamedAttr("width", b.getI64IntegerAttr(width));
+    Value lanes = makeOp(b, loc, "simd_iota_add", {constIdx(b, loc, 0)},
+                         {lanesTy}, {widthAttr})
+                      ->getResult(0);
+    Value limit = b.create<arith::ConstantIntOp>(loc, valid, 32);
+    return makeOp(b, loc, "simd_cmpi", {lanes, limit}, {maskTy},
+                  {b.getNamedAttr("pred", b.getStringAttr("lt"))})->getResult(0);
+  }
+
   Value emitSliceLoadGeneral(Value ptr, Value addr, Type vecTy, int64_t width,
                              int64_t valid, int64_t step, bool contig) {
     if (contig && valid == width)
@@ -866,6 +878,19 @@ struct OrderedLowerer {
                     {b.getNamedAttr("width", b.getI64IntegerAttr(width))})
           ->getResult(0);
     Type elemTy = cast<ShapedType>(vecTy).getElementType();
+    if (contig) {
+      int64_t bytes = elemTy.isIndex()
+                          ? sizeof(int64_t)
+                          : llvm::divideCeil(elemTy.getIntOrFloatBitWidth(), 8u);
+      auto widthAttr = b.getNamedAttr("width", b.getI64IntegerAttr(width));
+      Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(elemTy));
+      Value pad = makeOp(b, loc, "splat_scalar", {zero}, {vecTy},
+                         {widthAttr})->getResult(0);
+      return makeOp(b, loc, "masked_slice",
+                    {ptr, addr, activeLanes(width, valid), pad}, {vecTy},
+                    {widthAttr, b.getNamedAttr("bytes", b.getI64IntegerAttr(bytes))})
+          ->getResult(0);
+    }
     Value slot =
         makeOp(b, loc, "acc_decl", {}, {vecTy},
                {b.getNamedAttr("width", b.getI64IntegerAttr(width))})
@@ -892,6 +917,11 @@ struct OrderedLowerer {
                              int64_t valid, int64_t step, bool contig) {
     if (contig && valid == width) {
       makeOp(b, loc, "store_slice", {ptr, addr, val});
+      return;
+    }
+    if (contig) {
+      makeOp(b, loc, "masked_store", {ptr, addr, val, activeLanes(width, valid)}, {},
+             {b.getNamedAttr("width", b.getI64IntegerAttr(width))});
       return;
     }
     Type elemTy = cast<ShapedType>(val.getType()).getElementType();

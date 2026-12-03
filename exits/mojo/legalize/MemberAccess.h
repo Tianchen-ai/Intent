@@ -27,8 +27,7 @@ inline mlir::LogicalResult memberAccesses(mlir::func::FuncOp fn, bool assign) {
                                                             "cpu.strides");
       auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(base.getArgNumber(),
                                                           "cpu.shape");
-      vector = strides && shape && strides[ax] == 1 &&
-               llvm::isPowerOf2_64(shape[ax]);
+      vector = strides && shape && strides[ax] == 1 && shape[ax] > 0;
     }
     if (assign && vector)
       op->setAttr("mojo_row.contiguous_simd", UnitAttr::get(op->getContext()));
@@ -38,7 +37,7 @@ inline mlir::LogicalResult memberAccesses(mlir::func::FuncOp fn, bool assign) {
   });
   return result.wasInterrupted()
              ? fn.emitError(
-                   "SIMD load/store requires a full contiguous member slice")
+                   "SIMD load/store requires a contiguous member slice")
              : success();
 }
 } // namespace CI_UNIT_NAMESPACE

@@ -4,6 +4,7 @@ import intentdsl as I
 import json
 import os
 import re
+import shutil
 
 import pytest
 
@@ -897,9 +898,38 @@ def test_weft_ordered_tiled_contraction_extensions():
         assert f"elements = {batch * panel['score_slots']} : i64" in swa_ir
 
 
+def test_mojo_masked_attention_feature_tail(monkeypatch):
+    import examples
+    torch = pytest.importorskip("torch")
+    if not shutil.which(os.environ.get("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    library, _ = _require_compiler()
+    monkeypatch.setenv("INTENT_CPU_THREADS", "4")
+    rng = torch.Generator().manual_seed(11)
+    q, k, v = [
+        (torch.randn(shape, generator=rng) * .35).bfloat16()
+        for shape in ((1, 2, 128, 67), (1, 1, 131, 67), (1, 1, 131, 61))
+    ]
+    v = v.abs()
+    storage = torch.full((1, 2, 128, 64), -7, dtype=q.dtype)
+    kernel = I.jit(examples.attention, backend="mojo", library=library)
+    args = q, k, v, .125
+    call = kernel.prepare(*args, outputs=(storage[..., :61],))
+    assert "masked_store[64]" in call.artifact.data["source"]
+    call.enqueue()
+    scores = (q.double() @ k.double().transpose(-1, -2)) * .125
+    scores.masked_fill_(torch.arange(k.size(2)) > torch.arange(q.size(2))[:, None], -torch.inf)
+    w = (scores - scores.amax(-1, keepdim=True)).exp()
+    expected = (w.bfloat16().double() @ v.double()) / w.sum(-1, keepdim=True)
+    torch.testing.assert_close(call.result(), expected.bfloat16())
+    assert (storage[..., 61:] == -7).all()
+
+
 def test_mojo_ragged_column_panel(tmp_path):
     import examples
     torch = pytest.importorskip("torch")
+    if not shutil.which(os.environ.get("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
     library, _ = _require_compiler()
     rng = torch.Generator().manual_seed(11)
     a = torch.randn((127, 255), generator=rng).half()
