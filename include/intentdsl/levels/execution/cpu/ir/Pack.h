@@ -40,6 +40,12 @@ inline bool packed(mlir::Block &body){
 inline mlir::LogicalResult verifyPack(mlir::Block &body){
   using namespace mlir;
   auto &op=body.front();auto fn=op.getParentOfType<func::FuncOp>();
+  auto threshold = op.getAttrOfType<FloatAttr>("threshold");
+  if (!threshold || threshold.getType() != cast<MemRefType>(op.getOperand(0).getType()).getElementType())
+    return op.emitError("comparison threshold must have the input element type");
+  std::string inputType;
+  llvm::raw_string_ostream(inputType) << threshold.getType();
+  const std::string abiElement = llvm::StringRef(inputType).lower();
   auto abi=llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi").getValue());
   if(!abi){llvm::consumeError(abi.takeError());return op.emitError("invalid packing ABI");}
   const llvm::json::Array *shape=nullptr;
@@ -48,7 +54,7 @@ inline mlir::LogicalResult verifyPack(mlir::Block &body){
     if(!arg || arg.getOwner()!=&body || !arg.getArgNumber())return op.emitError("expected a task view");
     auto *slot=(*abi->getAsArray())[arg.getArgNumber()-1].getAsObject();
     auto dims=slot->getArray("dims");
-    if(slot->getString("direction")!=(i?"Out":"In") || slot->getString("dtype")!=(i?"i32":"f32") ||
+    if(slot->getString("direction")!=(i?"Out":"In") || slot->getString("dtype")!=(i?"i32":abiElement) ||
        !dims || dims->size()!=(i==2?1:2) || (i && (i==2?dims->front()!=shape->front():*dims!=*shape)))
       return op.emitError("source, packed values and count must cover the same owner rows");
     if(!i)shape=dims;

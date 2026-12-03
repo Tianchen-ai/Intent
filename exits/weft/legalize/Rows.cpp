@@ -3130,7 +3130,9 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
       }
     } else if (intentdsl::cpu::packed(bb)) {
       Operation &pack = bb.front();
-      TaskTerm rhs = rb.lit(stripTypeSuffix(pack.getAttr("threshold")), "f32");
+      auto threshold = pack.getAttrOfType<FloatAttr>("threshold");
+      std::string element = printMlirType(threshold.getType());
+      TaskTerm rhs = rb.lit(stripTypeSuffix(threshold), element);
       TaskTerm pad = rb.lit(
           std::to_string(pack.getAttrOfType<IntegerAttr>("fill").getInt()),
           "si32");
@@ -3148,7 +3150,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
         OpBuilder::InsertionGuard cg(b);
         b.setInsertionPointToEnd(&cBb);
         TaskTerm x =
-            rb.scalarSlice(pack.getOperand(0), {rowIv, colIv}, true, "f32");
+            rb.scalarSlice(pack.getOperand(0), {rowIv, colIv}, true, element);
         TaskTerm keep = rb.cmp("ne", x, rhs, "i1");
         Operation *ifOp =
             makeOp(b, loc, "task_if", {keep.v}, {},

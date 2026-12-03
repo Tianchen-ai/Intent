@@ -129,7 +129,12 @@ def Cpu_Dialect_ColumnSum : Op<Cpu_Dialect,"column_sum"> {
 def Cpu_Dialect_Different : Op<Cpu_Dialect,"ne",[Pure]> {let arguments=(ins AnyType:$lhs,AnyType:$rhs);let results=(outs AnyTensor:$mask);}
 def Cpu_Dialect_ColumnsI32 : Op<Cpu_Dialect,"member_index",[Pure]> {let arguments=(ins AnyMemRef:$domain,Index:$row);let results=(outs I32Tensor:$members);}
 def Cpu_Dialect_PrefixScatter : Op<Cpu_Dialect,"prefix_scatter"> {let arguments=(ins AnyMemRef:$output,AnyMemRef:$counts,Index:$owner,I1Tensor:$predicate,I32Tensor:$prefix,I32Tensor:$values,I32Attr:$fill);}
-def CpuPackTraversal : Op<Cpu_Dialect,"pack_members"> {let arguments=(ins AnyMemRef:$input,AnyMemRef:$output,AnyMemRef:$counts,F32Attr:$threshold,I32Attr:$fill);}
+def CpuPackThreshold : Attr<CPred<"::llvm::isa<::mlir::FloatAttr>($_self)">,
+                            "floating-point comparison threshold"> {
+  let storageType = "::mlir::FloatAttr";
+  let returnType = "::llvm::APFloat";
+}
+def CpuPackTraversal : Op<Cpu_Dialect,"pack_members"> {let arguments=(ins AnyMemRef:$input,AnyMemRef:$output,AnyMemRef:$counts,CpuPackThreshold:$threshold,I32Attr:$fill);}
 def Cpu_Dialect_Input : Op<Cpu_Dialect,"index_read"> {let arguments=(ins AnyMemRef:$base,I32Tensor:$key,UnitAttr:$in_bounds);let results=(outs I32Tensor:$values);}
 def Cpu_Dialect_Ticket : Op<Cpu_Dialect,"atomic_add"> {let arguments=(ins AnyMemRef:$base,I32Tensor:$key,I32:$delta,StrAttr:$ordering,UnitAttr:$in_bounds);let results=(outs I32Tensor:$values);}
 def Cpu_Dialect_Put : Op<Cpu_Dialect,"unique_put"> {let arguments=(ins AnyMemRef:$base,I32Tensor:$key,I32Tensor:$value,UnitAttr:$in_bounds);}

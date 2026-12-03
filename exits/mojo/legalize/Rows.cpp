@@ -602,13 +602,8 @@ struct RowLowerer {
                            {slots[srcSlot].ptrVal, inAddr},
                            {slots[srcSlot].elemTy})
                         ->getResult(0);
-      Value keep = isa<FloatType>(inVal.getType())
-                       ? b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::UNE,
-                                                 inVal, thresh)
-                             .getResult()
-                       : b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne,
-                                                 inVal, thresh)
-                             .getResult();
+      Value keep = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::UNE,
+                                           inVal, thresh);
       auto ifKeep = b.create<scf::IfOp>(loc, TypeRange{}, keep, false);
       b.setInsertionPointToStart(&ifKeep.getThenRegion().front());
       Value curCnt = readScalarSlot(countSlot);

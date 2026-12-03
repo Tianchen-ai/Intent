@@ -174,3 +174,25 @@ def test_weft_welford_ragged_panel():
     expected = torch.zeros_like(x)
     expected[0] = torch.nn.functional.layer_norm(x[0].double(), (125,)).float()
     torch.testing.assert_close(y, expected)
+
+
+@pytest.mark.parametrize("backend", ("weft", "mojo"))
+@pytest.mark.parametrize("dtype", ("float16", "bfloat16"))
+def test_pack_members_threshold_matches_storage(backend, dtype):
+    torch = pytest.importorskip("torch")
+    if backend == "weft":
+        pytest.importorskip("weft_core")
+    elif not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    x = torch.tensor([[0., float("nan"), -2., -0., 3.], [0., 0., 0., 0., 0.]],
+                     dtype=getattr(torch, dtype))
+    kernel = I.jit(OBJECTS["nonzero"], backend=backend)
+    with kernel.compilation_target(x) as cc:
+        dimensions = {"Float": "f16" if dtype == "float16" else "bf16", "M": 2, "N": 5}
+        ir = cc.compile(I.canonical_ir(kernel.definition, dimensions=dimensions),
+                        exit=backend, through="cpu@buffers", text=True)
+    assert b'"cpu.pack_members"' in ir
+    indices, count = kernel.run(x)
+    expected = torch.tensor([[1, 2, 4, -1, -1], [-1, -1, -1, -1, -1]], dtype=torch.int32)
+    torch.testing.assert_close(indices, expected, atol=0, rtol=0)
+    torch.testing.assert_close(count, torch.tensor([3, 0], dtype=torch.int32), atol=0, rtol=0)
