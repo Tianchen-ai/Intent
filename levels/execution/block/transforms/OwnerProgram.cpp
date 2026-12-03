@@ -6,8 +6,7 @@ void expandOwnerProgram(func::FuncOp fn, StringRef unit, OwnerAccess access) {
   fn.getContext()
       ->loadDialect<arith::ArithDialect, scf::SCFDialect, math::MathDialect>();
   auto &root = fn.front().front();
-  if (intentdsl::kir::orderedOwners(fn) &&
-      !root.hasAttr("block.column_prefixes")) {
+  if (intentdsl::kir::orderedOwners(fn)) {
     if (root.hasAttr("block.column_fold"))
       expandColumnFold(fn, root, unit);
     else {

@@ -47,7 +47,6 @@ TerminalPrinter tritonPrinter();
 void lowerRows(func::FuncOp, const TargetProfile &);
 LogicalResult verifyDynamicRows(func::FuncOp, const TargetProfile &);
 void tileContracts(Unit &);
-LogicalResult verifyColumnViews(func::FuncOp);
 LogicalResult verifyMatrixExit(func::FuncOp,const TargetProfile &);
 llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &);
 namespace {
@@ -702,8 +701,6 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
   }
   if (fn.front().front().getName().getStringRef() == "triton_src.tile_program")
     return phase == "callable" ? verifyTileProgram(fn, profile) : failure();
-  if (failed(verifyColumnViews(fn)))
-    return failure();
   if (intentdsl::kir::orderedOwners(fn)) {
     auto &owner = fn.front().front();
     auto rows = owner.getAttrOfType<IntegerAttr>("block.owner_tile");

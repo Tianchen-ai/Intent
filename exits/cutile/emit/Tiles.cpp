@@ -90,10 +90,6 @@ TerminalPrinter cutilePrinter() {
       "$r0 = ct.floor($0)+ct.astype((($0-ct.floor($0))>0.5)|((($0-ct.floor($0))==0.5)&((ct.astype(ct.floor($0),ct.int32)&1)!=0)),ct.float32)");
   p.operations["ct_src.tile_pid"] =
       PrintRule::format("$r0 = ct.astype(ct.bid({axis}),ct.int64)");
-  p.operations["ct_src.element"] = PrintRule::format(
-      "$r0 = ct.reshape(ct.extract($0,(ct.astype($1,ct.int32),),shape=(1,)),())");
-  p.operations["ct_src.outer_product"] = PrintRule::format(
-      "$r0 = ct.mul(ct.expand_dims($0,1),ct.expand_dims($1,0),rounding_mode=ct.RoundingMode.RN)");
   p.operations["arith.select"] = PrintRule::format("$r0 = ct.where($operands)");
   for (auto [n, token] : {std::pair{"muli", "*"},
                           {"addi", "+"},
@@ -530,33 +526,6 @@ TerminalPrinter cutilePrinter() {
             v.operand(1))
         .str();
   });
-  localExpr("ct_src.read_owner_matrix", [](const LocalOpView &v) {
-    auto n = axis(v.resultType(0));
-    return ("ct.reshape(ct.load(" + v.operand(0) + ",(" + v.operand(1) +
-            ",0,0),shape=(1," + n + "," + n + ")),(" + n + "," + n + "))")
-        .str();
-  });
-  localExpr("ct_src.store_column", [](const LocalOpView &v) {
-    auto n = axis(v.operandType(3));
-    return ("ct.scatter(" + v.operand(0) + ",(" + v.operand(1) + ",ct.arange(" +
-            n + ",dtype=ct.int64)," + v.operand(2) + ")," + v.operand(3) + ")")
-        .str();
-  });
-  localExpr("ct_src.column", [](const LocalOpView &v) {
-    auto n = axis(v.resultType(0));
-    return ("ct.reshape(ct.extract(" + v.operand(0) + ",(0,ct.astype(" +
-            v.operand(1) + ",ct.int32)),shape=(" + n + ",1)),(" + n + ",))")
-        .str();
-  });
-  localExpr("ct_src.lower_column", [](const LocalOpView &v) {
-    auto i = "ct.arange(" + axis(v.resultType(0)) + ",dtype=ct.int64)";
-    return ("ct.where(" + i + "<" + v.operand(2) + ",0.,ct.where(" + i +
-            "==" + v.operand(2) + "," + v.operand(1) + ",ct.truediv(" +
-            v.operand(0) + "," + v.operand(1) +
-            ",rounding_mode=ct.RoundingMode.RN)))")
-        .str();
-  });
-
   p.operations["func.func"] = PrintRule::local(
       [](const LocalOpView &v, PrintPoint at, PrintContext &c) -> llvm::Error {
         if (at == PrintPoint::BeginBlock) {

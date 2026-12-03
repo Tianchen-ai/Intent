@@ -4429,8 +4429,15 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           if (op.getName().getStringRef().starts_with("kir.atomic.") ||
               op.getName().getStringRef() == "kir.buffer")
             sequence = true;
-          if (isa<scf::WhileOp, scf::ForOp, scf::IfOp>(op))
+          if (isa<scf::WhileOp, scf::ForOp, scf::IfOp>(op)) {
             algebra = true;
+            sequence |= !isMemoryEffectFree(&op) && op.walk([](Operation *nested) {
+              if (auto effects = dyn_cast<MemoryEffectOpInterface>(nested);
+                  effects && effects.hasEffect<MemoryEffects::Write>())
+                return WalkResult::interrupt();
+              return WalkResult::advance();
+            }).wasInterrupted();
+          }
           if (op.getName().getStringRef() == "kir.forall") {
             sequence |= parallel != nullptr;
             parallel = &op;

@@ -80,7 +80,6 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
     if (!s || !intentdsl::kir::validDenormalMode(s.getValue()))
       return fn.emitError("invalid denormal-fp-math mode");
   }
-  bool columns = fn.front().front().hasAttr("block.column_prefixes");
   if (auto options =
           fn->getAttrOfType<ArrayAttr>("block.owner_native_options")) {
     auto *caps = p.services.get<intentdsl::RowCapacity>();
@@ -93,12 +92,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
         }))
       return fn.emitError("owner launch options must come from the target");
   }
-  if (columns) {
-    if (phase == "formed" || phase == "decided")
-      return fn.emitError("unexpected realized columns");
-    if (failed(verifyColumns(fn, dialect)))
-      return failure();
-  } else if (failed(kir::verifyOwners(fn, dialect)))
+  if (failed(kir::verifyOwners(fn, dialect)))
     return failure();
   auto &space = fn.front().front();
   auto facts = p.services.get<CallFacts>();
@@ -198,15 +192,6 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
     return space.emitError("owner space exceeds signed index range");
   auto tile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
   auto choice = space.getAttrOfType<DictionaryAttr>("block.owner_choice");
-  if (columns) {
-    auto caps = p.services.get<OwnerMachine>();
-    auto sh = fn.getArgAttrOfType<DenseI64ArrayAttr>(0, "block.shape");
-    if (!tile || tile.getInt() != 1 || !caps || !sh || sh.size() != 3 ||
-        sh[1] <= 0 || sh[1] > caps->residentElements / sh[1] ||
-        !llvm::isPowerOf2_64(sh[1]))
-      return space.emitError(
-          "column tile requires a supported private square matrix");
-  }
   if (phase == "formed")
     return success(!tile && !choice && !space.hasAttr("block.fold_split") &&
                    !space.hasAttr("block.column_fold"));
@@ -240,9 +225,6 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
           legalSharedReads(&space, p, choice)) ||
          (choice.getAs<StringAttr>("memory") == "forward" &&
           canForwardOwners(&space, p)) ||
-         (choice.getAs<StringAttr>("memory") == "columns" &&
-          columnPrefixes(&space, p) &&
-          choice.getAs<IntegerAttr>("width").getInt() == 1) ||
          (choice.getAs<StringAttr>("memory") == "prefetch" &&
           choice.getAs<IntegerAttr>("prefetch") &&
           (choice.getAs<IntegerAttr>("prefetch").getInt() == 4 ||
@@ -364,7 +346,7 @@ void registerOrdered(Unit &u) {
   f.read = [](Operation *o) { return o->getAttr("block.owner_choice"); };
   f.write = [](Operation *o, Attribute a) {
     o->setAttr("block.owner_choice", a);
-    for (StringRef attr : {"block.forward_candidate", "block.column_candidate",
+    for (StringRef attr : {"block.forward_candidate",
                            "block.prefetch_widths", "block.paired_tiles"})
       o->removeAttr(attr);
     return llvm::Error::success();
@@ -410,9 +392,6 @@ void registerOrdered(Unit &u) {
            block::legalSharedReads(o, p, d)) ||
           (d.getAs<StringAttr>("memory") == "forward" &&
            block::canForwardOwners(o, p)) ||
-          (d.getAs<StringAttr>("memory") == "columns" &&
-           d.getAs<IntegerAttr>("width").getInt() == 1 &&
-           block::columnPrefixes(o, p)) ||
           (d.getAs<StringAttr>("memory") == "prefetch" &&
            d.getAs<IntegerAttr>("prefetch") &&
            (d.getAs<IntegerAttr>("prefetch").getInt() == 4 ||
@@ -470,17 +449,14 @@ void registerOrdered(Unit &u) {
     }
     bool forward = d.getAs<StringAttr>("memory") == "forward";
     bool shared = d.getAs<StringAttr>("memory") == "shared";
-    bool columns = d && d.getAs<StringAttr>("memory") == "columns";
     auto fetch = d ? d.getAs<IntegerAttr>("prefetch") : IntegerAttr();
     if (!w ||
         c.topology != (fetch     ? "grouped-reads"
                        : shared  ? "shared-owner-reads"
-                       : columns ? "column-prefix"
                        : forward ? "resident-owner-slab"
                                  : "ordered-owner-tile") ||
         c.id != (fetch     ? "prefetch" + std::to_string(fetch.getInt()) + "-"
                  : shared  ? "shared-"
-                 : columns ? "columns-"
                  : forward ? "resident-"
                            : "owners-") +
                     std::to_string(w.getInt()) ||
@@ -514,12 +490,6 @@ void registerOrdered(Unit &u) {
                  d,
                  {"disjoint-owners", "reassociable-fold"}});
           }
-    }
-    if (o->hasAttr("block.column_candidate")) {
-      auto d = b.getDictionaryAttr(
-          {b.getNamedAttr("width", b.getI64IntegerAttr(1)),
-           b.getNamedAttr("memory", b.getStringAttr("columns"))});
-      cs.push_back({"columns-1", "column-prefix", d, {"disjoint-owners"}});
     }
     int64_t maxDirectW =
         block::directWidth(o, p, count);
@@ -686,10 +656,6 @@ void registerOrdered(Unit &u) {
       o->setAttr("block.forward_slab", b.getUnitAttr());
       if (failed(block::forwardOwners(fn)))
         return llvm::createStringError("invalid forward owner plan");
-    }
-    if (d.getAs<StringAttr>("memory") == "columns") {
-      o->setAttr("block.column_prefixes", b.getUnitAttr());
-      block::realizeColumns(fn);
     }
     if (auto group = d.getAs<IntegerAttr>("prefetch"))
       block::groupReads(fn, group.getInt());

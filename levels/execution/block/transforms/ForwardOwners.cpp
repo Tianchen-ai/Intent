@@ -10,39 +10,113 @@ namespace intentdsl::block {
 // Expand a bounded private slab into SSA. The dry run and the rewrite use
 // the same interpreter for induction values, memory addresses and work limit.
 namespace {
+// An unbatched ordered region may run under a single-owner guard. Rewrite
+// only the guarded block, leaving the launch predicate and its prologue intact.
+Block &workingBlock(Operation &space) {
+  Block &bb = space.getRegion(0).front();
+  if (bb.getNumArguments() == 1) {
+    for (auto branch : bb.getOps<scf::IfOp>()) {
+      auto cmp = branch.getCondition().getDefiningOp<arith::CmpIOp>();
+      if (cmp && cmp.getPredicate() == arith::CmpIPredicate::eq &&
+          cmp.getLhs() == bb.getArgument(0) && matchPattern(cmp.getRhs(), m_Zero()) &&
+          branch.getNumResults() == 0)
+        return *branch.thenBlock();
+    }
+  }
+  return bb;
+}
+
+BlockArgument storedView(Block &bb) {
+  BlockArgument arg;
+  bb.walk([&](memref::StoreOp store) {
+    arg = dyn_cast<BlockArgument>(store.getMemref());
+    return WalkResult::interrupt();
+  });
+  return arg;
+}
+
 struct Forward {
   Operation &space;
   ArrayRef<int64_t> dims, strides;
   OpBuilder *build;
+  BlockArgument view;
+  bool singleOwner;
+  int64_t capacity;
+  SmallVector<Value> projection;
+  llvm::SmallDenseSet<int64_t> addresses;
+  llvm::SmallDenseSet<int64_t> written;
+  size_t accesses = 0, initialReads = 0;
   size_t work = 0;
   llvm::SmallDenseMap<Value, int64_t> integers;
   IRMapping ssa;
   llvm::MapVector<int64_t, std::pair<SmallVector<Value>, Value>> writes;
   llvm::DenseMap<int64_t, Value> memory;
-  llvm::DenseMap<int64_t, Value> constants;
+  llvm::DenseMap<Attribute, Value> constants;
   void index(Value v, int64_t i) {
     integers[v] = i;
     if (build) {
-      auto &value = constants[i];
+      auto attr = build->getIntegerAttr(v.getType(), i);
+      auto &value = constants[attr];
       if (!value)
-        value = build->create<arith::ConstantIndexOp>(space.getLoc(), i);
+        value = build->create<arith::ConstantOp>(space.getLoc(), attr);
       ssa.map(v, value);
     }
   }
+  std::optional<int64_t> known(Value v) const {
+    if (auto it = integers.find(v); it != integers.end())
+      return it->second;
+    IntegerAttr attr;
+    if (matchPattern(v, m_Constant(&attr)) && attr.getValue().getBitWidth() <= 64)
+      return attr.getInt();
+    return std::nullopt;
+  }
+
+  bool foldIndex(Operation &op) {
+    if (op.getName().getDialectNamespace() != "arith" || op.getNumResults() != 1 ||
+        !(op.getResult(0).getType().isIndex() || op.getResult(0).getType().isInteger(1)))
+      return false;
+    SmallVector<Attribute> attrs;
+    for (auto v : op.getOperands()) {
+      auto n = known(v);
+      if (!n)
+        return false;
+      attrs.push_back(IntegerAttr::get(v.getType(), *n));
+    }
+    // fold hooks may update their operation in place; probing a candidate
+    // must leave the input program intact.
+    Operation *copy = op.clone();
+    SmallVector<OpFoldResult> folded;
+    std::optional<int64_t> result;
+    if (succeeded(copy->fold(attrs, folded)) && folded.size() == 1) {
+      if (auto attr = dyn_cast_if_present<IntegerAttr>(folded[0].dyn_cast<Attribute>()))
+        result = attr.getInt();
+      else if (Value v = folded[0].dyn_cast<Value>())
+        result = known(v);
+    }
+    copy->destroy();
+    if (result)
+      index(op.getResult(0), *result);
+    return result.has_value();
+  }
+
   bool body(Block &block) {
     for (auto &op : block.without_terminator()) {
-      if (++work > 24576)
+      for (Value result : op.getResults())
+        integers.erase(result);
+      constexpr size_t maxWork = 24576;
+      if (++work > maxWork)
         return false;
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
-        auto lo = integers.find(loop.getLowerBound()),
-             hi = integers.find(loop.getUpperBound()),
-             step = integers.find(loop.getStep());
-        if (lo == integers.end() || hi == integers.end() ||
-            step == integers.end() || step->second != 1)
+        auto lo = known(loop.getLowerBound()), hi = known(loop.getUpperBound());
+        if (!lo || !hi || known(loop.getStep()) != 1)
           return false;
-        auto lower = lo->second, upper = hi->second;
-        if (upper > lower && upper - lower > 64)
-          return false;
+        auto lower = *lo, upper = *hi;
+        if (upper > lower) {
+          uint64_t iterations = uint64_t(upper) - uint64_t(lower);
+          if (iterations > maxWork - work)
+            return false;
+          work += iterations;
+        }
         SmallVector<Value> carry;
         if (build)
           for (auto v : loop.getInitArgs())
@@ -68,39 +142,52 @@ struct Forward {
         continue;
       }
       if (auto d = dyn_cast<memref::DimOp>(op)) {
-        if (!d.getConstantIndex() || d.getSource() != space.getOperand(0))
+        if (!d.getConstantIndex() || d.getSource() != view)
           return false;
         index(d, dims[*d.getConstantIndex()]);
         continue;
       }
-      if (auto add = dyn_cast<arith::AddIOp>(op)) {
-        auto a = integers.find(add.getLhs()), b = integers.find(add.getRhs());
-        int64_t n;
-        if (a == integers.end() || b == integers.end() ||
-            __builtin_add_overflow(a->second, b->second, &n))
-          return false;
-        index(add.getResult(), n);
+      if (foldIndex(op))
         continue;
-      }
       auto load = dyn_cast<memref::LoadOp>(op);
       auto store = dyn_cast<memref::StoreOp>(op);
       if (load || store) {
         auto coords = load ? load.getIndices() : store.getIndices();
-        if ((load ? load.getMemref() : store.getMemref()) !=
-                space.getOperand(0) ||
-            coords.size() != dims.size() ||
-            coords[0] != space.getRegion(0).front().getArgument(0))
+        if ((load ? load.getMemref() : store.getMemref()) != view ||
+            coords.size() != dims.size())
           return false;
+        auto &owners = space.getRegion(0).front();
+        SmallVector<Value> origin(coords.size());
         int64_t address = 0;
-        for (unsigned i = 1; i < coords.size(); ++i) {
-          auto n = integers.find(coords[i]);
-          if (n == integers.end() || n->second < 0 || n->second >= dims[i])
-            return false;
+        for (auto [i, coord] : llvm::enumerate(coords)) {
+          if (auto arg = dyn_cast<BlockArgument>(coord); arg && arg.getOwner() == &owners) {
+            origin[i] = arg;
+            continue;
+          }
+          auto n = known(coord);
           int64_t term;
-          if (__builtin_mul_overflow(n->second, strides[i], &term) ||
+          if (!n || *n < 0 || *n >= dims[i] ||
+              __builtin_mul_overflow(*n, strides[i], &term) ||
               __builtin_add_overflow(address, term, &address))
             return false;
         }
+        if (projection.empty()) {
+          projection = origin;
+          if (!singleOwner && llvm::any_of(owners.getArguments(), [&](Value iv) {
+                return !llvm::is_contained(origin, iv);
+              }))
+            return false;
+        } else if (origin != projection) {
+          return false;
+        }
+        bool first = addresses.insert(address).second;
+        if (int64_t(addresses.size()) > capacity)
+          return false;
+        ++accesses;
+        if (store)
+          written.insert(address);
+        else if (first)
+          ++initialReads;
         if (build) {
           auto &value = memory[address];
           if (load) {
@@ -128,45 +215,76 @@ struct Forward {
 };
 } // namespace
 bool canForwardOwners(Operation *space,
-                      const compilerinfra::TargetProfile &target) {
+                      const compilerinfra::TargetProfile &target, double *gain) {
   auto caps = target.services.get<OwnerMachine>();
   auto fn = space->getParentOfType<func::FuncOp>();
-  if (!caps || !caps->residentElements || fn.getNumArguments() != 1 ||
-      space->getNumOperands() != 1 ||
-      space->getAttrOfType<DenseI64ArrayAttr>("axes")[0] != 0)
-    return false;
   auto f = target.services.get<CallFacts>();
-  auto *arg = f->arguments[0].getAsObject();
-  SmallVector<int64_t> dims, strides;
-  for (auto &v : *arg->getArray("shape"))
-    dims.push_back(*v.getAsInteger());
-  for (auto &v : *arg->getArray("strides"))
-    strides.push_back(*v.getAsInteger());
-  if (dims.size() < 2 || dims.size() != strides.size())
+  if (!caps || !f || caps->residentElements <= 0)
     return false;
-  int64_t size = 1;
-  for (auto n : ArrayRef<int64_t>(dims).drop_front())
-    if (n <= 0 || __builtin_mul_overflow(n, size, &size) ||
-        size > caps->residentElements)
+  auto &bb = workingBlock(*space);
+  auto view = storedView(bb);
+  if (!view || view.getOwner() != &fn.front() || view.getArgNumber() >= f->arguments.size())
+    return false;
+  auto *desc = f->arguments[view.getArgNumber()].getAsObject();
+  auto *shape = desc ? desc->getArray("shape") : nullptr;
+  auto *layout = desc ? desc->getArray("strides") : nullptr;
+  if (!shape || !layout || shape->empty() || shape->size() != layout->size())
+    return false;
+  SmallVector<int64_t> dims, strides;
+  SmallVector<std::pair<int64_t,int64_t>> spans;
+  for (auto [extent, stride] : llvm::zip(*shape, *layout)) {
+    auto n = extent.getAsInteger(), s = stride.getAsInteger();
+    if (!n || !s || *n <= 0 || *s == INT64_MIN)
       return false;
-  Forward plan{*space, dims, strides, nullptr};
-  return plan.body(space->getRegion(0).front());
+    dims.push_back(*n);
+    strides.push_back(*s);
+    if (*n > 1)
+      spans.emplace_back(std::abs(*s), *n);
+  }
+  bool single = &bb != &space->getRegion(0).front();
+  if (!single) {
+    // Distinct logical owner coordinates must name disjoint storage.
+    llvm::sort(spans);
+    int64_t covered = 0;
+    for (auto [stride, count] : spans) {
+      int64_t span;
+      if (stride <= covered || __builtin_mul_overflow(count - 1, stride, &span) ||
+          __builtin_add_overflow(covered, span, &covered))
+        return false;
+    }
+  }
+  Forward plan{*space, dims, strides, nullptr, view, single, caps->residentElements};
+  if (!plan.body(bb))
+    return false;
+  size_t transfers = plan.initialReads + plan.written.size();
+  if (!transfers || transfers >= plan.accesses)
+    return false;
+  if (gain)
+    *gain = double(plan.accesses) / transfers;
+  return true;
 }
 LogicalResult forwardOwners(func::FuncOp fn) {
   auto &space = fn.front().front();
   if (!space.hasAttr("block.forward_slab"))
     return success();
-  auto &bb = space.getRegion(0).front();
-  auto dims = fn.getArgAttrOfType<DenseI64ArrayAttr>(0, "block.shape"),
-       strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(0, "block.strides");
+  auto &bb = workingBlock(space);
+  auto view = storedView(bb);
+  if (!view || view.getOwner() != &fn.front())
+    return space.emitError("missing resident view");
+  auto slot = view.getArgNumber();
+  auto dims = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.shape"),
+       strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.strides");
+  if (!dims || !strides || dims.size() != strides.size())
+    return space.emitError("missing resident view layout");
   Block next;
   OpBuilder b(fn.getContext());
   b.setInsertionPointToEnd(&next);
-  Forward plan{space, dims.asArrayRef(), strides.asArrayRef(), &b};
+  Forward plan{space, dims.asArrayRef(), strides.asArrayRef(), &b, view,
+               &bb != &space.getRegion(0).front(), INT64_MAX};
   if (!plan.body(bb))
     return space.emitError("invalid static owner working set");
   for (auto &[key, write] : plan.writes)
-    b.create<memref::StoreOp>(space.getLoc(), write.second, space.getOperand(0),
+    b.create<memref::StoreOp>(space.getLoc(), write.second, view,
                               write.first);
   while (auto *last = bb.back().getPrevNode())
     last->erase();

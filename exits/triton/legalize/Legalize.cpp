@@ -22,43 +22,6 @@ LogicalResult verifyMatrixExit(func::FuncOp fn,const compilerinfra::TargetProfil
   return intentdsl::block::verifyScaleDispatch(
       fn, profile, "triton_src", cap->scaledMma ? "mx" : "bf16");
 }
-LogicalResult verifyColumnViews(func::FuncOp fn) {
-  if (!fn.empty() && !fn.front().empty() &&
-      fn.front().front().hasAttr("block.column_prefixes")) {
-    auto rnWalk = fn.walk([&](Operation *op) {
-      if (isa<arith::AddFOp, arith::SubFOp, math::SqrtOp>(op) &&
-          !op->hasAttr("triton_src.round_nearest")) {
-        op->emitError("Cholesky column update requires round-to-nearest");
-        return WalkResult::interrupt();
-      }
-      return WalkResult::advance();
-    });
-    if (rnWalk.wasInterrupted())
-      return failure();
-  }
-  auto walk = fn.walk([&](Operation *op) {
-    auto code = op->getName().getStringRef();
-    if (code != "triton_src.read_owner_matrix" && code != "triton_src.store_column")
-      return WalkResult::advance();
-    auto view = dyn_cast<BlockArgument>(op->getOperand(0));
-    if (view && view.getOwner() == &fn.front()) {
-      auto s = view.getArgNumber();
-      auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(s, "block.shape");
-      auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(s, "block.strides");
-      Builder b(fn.getContext());
-      if (shape && shape.size() == 3 && shape[1] == shape[2] &&
-          shape[1] > 0 && llvm::isPowerOf2_64(shape[1]) &&
-          shape[1] <= INT32_MAX && strides && strides.size() == 3 &&
-          op->getAttr("triton_src.view_strides") == strides &&
-          op->getAttr("triton_src.side") == b.getI64IntegerAttr(shape[1]) &&
-          op->getAttr("address_bits") == b.getI32IntegerAttr(64))
-        return WalkResult::advance();
-    }
-    op->emitError("requires a square column tile with ABI strides and i64 addressing");
-    return WalkResult::interrupt();
-  });
-  return success(!walk.wasInterrupted());
-}
 struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Legalize)
   bool tma = false, scaledMma = false;
@@ -74,14 +37,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
           op->hasAttr("block.pair_axis") &&
           op->getAttrOfType<IntegerAttr>("block.owner_tile").getInt() < 16)
         op->setAttr("triton_src.matrix_rows", Builder(&getContext()).getI64IntegerAttr(16));
-      if (op->getName().getStringRef() == "block.owner_space" &&
-          op->hasAttr("block.column_prefixes")) {
-        Builder b(&getContext());
-        op->walk([&](Operation *inner) {
-          if (isa<arith::AddFOp, arith::SubFOp, math::SqrtOp>(inner))
-            inner->setAttr("triton_src.round_nearest", b.getUnitAttr());
-        });
-      }
     });
     getOperation().walk<WalkOrder::PostOrder>([&](Operation *op) {
       if (op->getName().getDialectNamespace() != "block")
@@ -91,14 +46,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
           op->getLoc(), ("triton_src." + op->getName().stripDialect()).str());
       auto code = op->getName().stripDialect();
       auto args = op->getOperands();
-      if (code == "read_owner_matrix" || code == "store_column") {
-        auto slot = cast<BlockArgument>(args[0]).getArgNumber();
-        auto fn = op->getParentOfType<func::FuncOp>();
-        auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.shape");
-        state.addAttribute("triton_src.side", b.getI64IntegerAttr(shape[1]));
-        state.addAttribute("triton_src.view_strides", fn.getArgAttr(slot, "block.strides"));
-        state.addAttribute("address_bits", b.getI32IntegerAttr(64));
-      }
       if (code == "key_counts" || code == "sum_columns") {
         auto count = op->getAttrOfType<IntegerAttr>(
                            code == "key_counts" ? "span" : "extent")

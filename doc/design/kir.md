@@ -221,6 +221,10 @@ order 是操作属性，拒绝表外组合；一个逻辑原子地址上存在�
 
 Inductor 默认开启 `online_softmax`，其 Triton helper 实现分块合并。Triton 的 fused-attention 教程直接写出在线更新；教程展示的是算法，不代表 Triton 会自动重写任意表达式。[Inductor 配置](https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/config.py) · [分块合并实现](https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/torch/_inductor/runtime/triton_helpers.py) · [Triton fused attention](https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html)
 
+### 有序循环中的私有存储
+
+对于 `I.ordered`，Block 可以把同一 owner 重复访问的有界地址集提升为 SSA 值。在给定 shape 和 stride 下，每次访问都必须能分解为同一组 owner 坐标与常量偏移；写入后的读取使用最近一次写入的值，保留原求值顺序和类型转换。无法证明地址关系或工作集超出设备容量时，保留原循环。此分析与归约重结合无关。相关上游实现见 [MLIR affine-scalrep](https://mlir.llvm.org/docs/Passes/#-affine-scalrep)。
+
 ## Region 的 source 与 captures
 
 `I.ordered` 将循环携带的 SSA 状态按源顺序传给下一次迭代。允许独立合并的贡献可以写成 `I.reduce`，按地址分组的更新使用 `I.scatter_reduce`。收缩可以写成 `I.matmul` 或 `I.contract`，概率窄化和因果遮蔽在作者指定的位置生效。

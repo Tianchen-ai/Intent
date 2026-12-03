@@ -21,7 +21,6 @@ PROBES = {
     f"{BLOCK}::online-reduction": ("softmax_f32", "cutile"),
     f"{BLOCK}::fold-tiles": ("attention", "triton"),
     f"{BLOCK}::encoded-panels": ("awq_int4_gemm", "cutile"),
-    f"{BLOCK}::column-prefixes": ("cholesky", "cutile"),
     f"{BLOCK}::group-reads": ("retention_recurrence", "triton"),
     f"{BLOCK}::forward-owners": ("triangular_solve", "triton"),
     f"{DSA}::reuse-fragments": ("layer_norm_backward", "bangc"),

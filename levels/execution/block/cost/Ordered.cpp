@@ -338,16 +338,9 @@ void orderedCost(Unit &u) {
               e.terms["shared_panel_read_bytes"] = {panelBytes, "B"};
             }
           }
-          if (intentdsl::block::canForwardOwners(op, ctx.target)) {
-            auto sh = f->shapeOf(op->getOperand(0));
-            auto n = (*sh)[sh->size() - 1].getAsInteger().value_or(1);
-            // Register forwarding keeps scalar update chains, whereas the
-            // rank-one schedule updates all residual columns in parallel.
-            auto mode = choice.getAs<mlir::StringAttr>("memory");
-            dependency = mode == "columns"   ? 1.
-                         : mode == "forward" ? n
-                                             : double(n) * n;
-          }
+          if (auto gain = op->getAttrOfType<mlir::FloatAttr>("block.forward_candidate");
+              gain && choice.getAs<mlir::StringAttr>("memory") != "forward")
+            dependency *= gain.getValueAsDouble();
           e.terms["member_issue_groups"] = {issueGroups, "count"};
           if (intentdsl::block::canGroupReads(op, ctx.target, 4)) {
             auto fetch = choice.getAs<mlir::IntegerAttr>("prefetch");

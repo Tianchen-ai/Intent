@@ -20,11 +20,9 @@ struct OwnerMachine {
   int64_t minHistogramPanelWidth = 0;
   int64_t sortPanelWidth = 0;
 };
-bool canForwardOwners(mlir::Operation *, const compilerinfra::TargetProfile &);
+bool canForwardOwners(mlir::Operation *, const compilerinfra::TargetProfile &,
+                      double *accessReduction = nullptr);
 mlir::LogicalResult forwardOwners(mlir::func::FuncOp);
-bool columnPrefixes(mlir::Operation *, const compilerinfra::TargetProfile &);
-void realizeColumns(mlir::func::FuncOp);
-mlir::LogicalResult verifyColumns(mlir::func::FuncOp, llvm::StringRef);
 bool canGroupReads(mlir::Operation *, const compilerinfra::TargetProfile &,
                    unsigned);
 void groupReads(mlir::func::FuncOp, unsigned);

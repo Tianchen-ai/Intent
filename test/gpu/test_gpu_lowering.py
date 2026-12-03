@@ -14,6 +14,39 @@ def _require_library():
 
 
 @pytest.mark.parametrize("exit_name", ["triton", "cutile"])
+def test_forward_ordered_private_slabs(exit_name):
+    import torch
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    pytest.importorskip("cuda.tile" if exit_name == "cutile" else "triton")
+
+    @I.kernel
+    def serial(scale: I.f32, x: I.InOut[I.f16, ("N", "N")]):
+        for i in I.ordered(1, x.dim(0)):
+            x[i, 0] = I.cast(I.cast(x[i - 1, 0], I.f32) + scale, I.f16)
+
+    @I.kernel
+    def batched(scale: I.f32, x: I.InOut[I.bf16, ("B", "H", "N", "N")]):
+        for b in I.parallel(x.dim(0)):
+            for h in I.parallel(x.dim(1)):
+                for i in I.ordered(1, x.dim(2)):
+                    x[b, h, i, 0] = I.cast(I.cast(x[b, h, i - 1, 0], I.f32) + scale, I.bf16)
+
+    for kernel, shape, dtype in ((serial, (7, 7), torch.float16),
+                                 (batched, (2, 3, 7, 7), torch.bfloat16)):
+        # Include a non-unit column stride. Untouched columns must retain their values.
+        x = torch.arange(shape[-1] * 2, device="cuda").to(dtype).expand(*shape[:-1], -1).clone()[..., ::2]
+        expected = x.clone()
+        expected[..., :, 0] = torch.arange(7, device="cuda")
+        program = I.jit(kernel, backend=exit_name, library=_require_library())
+        with program.compilation_target(1., x) as cc:
+            ir = cc.compile(I.canonical_ir(kernel), exit=exit_name, through="block@realized", text=True)
+            assert b"block.forward_slab" in ir
+        program.run(1., x)
+        torch.testing.assert_close(x, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("exit_name", ["triton", "cutile"])
 @pytest.mark.parametrize("ordered", [True, False], ids=["ordered", "associative"])
 def test_owner_rectangle_mismatched_domain_and_view_tail(exit_name, ordered):
     """Owner rectangle proof must check actual owner-domain start offsets, not view extent - tile."""

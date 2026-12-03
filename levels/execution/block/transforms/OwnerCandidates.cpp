@@ -37,13 +37,11 @@ void registerOwnerCandidates(Unit &u) {
           return llvm::Error::success();
         }, {}, {}, true}, COMPILERINFRA_SOURCE});
   };
-  add("column-prefixes", [](Operation &space, const TargetProfile &p, Builder &b) {
-    if (space.getName().getStringRef() == "block.owner_space" && columnPrefixes(&space, p))
-      space.setAttr("block.column_candidate", b.getUnitAttr());
-  });
   add("forward-owners", [](Operation &space, const TargetProfile &p, Builder &b) {
-    if (space.getName().getStringRef() == "block.owner_space" && canForwardOwners(&space, p))
-      space.setAttr("block.forward_candidate", b.getUnitAttr());
+    double accessReduction;
+    if (space.getName().getStringRef() == "block.owner_space" &&
+        canForwardOwners(&space, p, &accessReduction))
+      space.setAttr("block.forward_candidate", b.getF64FloatAttr(accessReduction));
   });
   add("group-reads", [](Operation &space, const TargetProfile &p, Builder &b) {
     if (space.getName().getStringRef() != "block.owner_space") return;
