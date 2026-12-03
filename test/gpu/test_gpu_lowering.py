@@ -783,3 +783,31 @@ def test_segment_panel_widens_half_features_before_sum(exit_name):
         ids.long(), table.float(), offsets.long(), mode="sum", include_last_offset=True
     )
     torch.testing.assert_close(result, expected)
+
+
+
+@pytest.mark.parametrize("exit_name", ["triton", "cutile"])
+def test_integer_panel_discards_biased_tail(exit_name):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    pytest.importorskip("cuda.tile" if exit_name == "cutile" else "triton")
+
+    @I.kernel
+    def biased_sum(x: I.In[I.i32, ("R", "N")], ids: I.In[I.i32, ("N",)],
+                   y: I.Out[I.i32, ("R",)]):
+        for row in I.parallel(y.dim(0)):
+            acc = I.i32(9)
+            for j in I.ordered(ids.dim(0)):
+                k = I.cast(ids[j], I.index)
+                acc = acc + (x[row, k] + I.i32(3))
+            y[row] = acc
+
+    x = torch.arange(63 * 23, device="cuda", dtype=torch.int32).reshape(63, 23) - 700
+    keys = torch.arange(22, -1, -1, device="cuda", dtype=torch.int32)
+    fn = I.jit(biased_sum, backend=exit_name, library=_require_library())
+    with fn.compilation_target(x, keys) as compiler:
+        ir = compiler.compile(I.canonical_ir(biased_sum), exit=exit_name,
+                              through=exit_name + "@callable", text=True)
+    assert b"tile_reduce" in ir
+    torch.testing.assert_close(fn(x, keys), x.sum(-1).int() + 3 * 23 + 9)

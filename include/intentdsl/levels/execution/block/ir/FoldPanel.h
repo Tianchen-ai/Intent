@@ -10,7 +10,8 @@ namespace intentdsl::block {
 // Each issued tile contains owners times reduction members. The same bound
 // is used by the selector and the tiled gather/map/reduce builder.
 inline int64_t integerPanelWidth(int64_t extent, int64_t owners) {
-  return std::min<int64_t>(extent, std::max<int64_t>(1, 2048 / owners));
+  return std::min(llvm::PowerOf2Ceil(extent),
+                  llvm::bit_floor<uint64_t>(std::max<int64_t>(1, 2048 / owners)));
 }
 inline bool rectangularTokenLoad(mlir::Operation &op, mlir::scf::ForOp loop) {
   if (op.getName().stripDialect() != "slice_read")

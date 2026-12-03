@@ -479,9 +479,10 @@ void orderedCost(Unit &u) {
                   loop.getBody()->getOps<mlir::memref::LoadOp>().empty())
                 return;
               auto extent = intentdsl::block::orderedStaticLoopExtent(loop, fnOp, f);
-              if (extent && *extent >= 16 && *extent <= 4096 && llvm::isPowerOf2_64(*extent)) {
+              if (extent && *extent >= 16 && *extent <= 4096) {
                 auto width = intentdsl::block::integerPanelWidth(*extent, w);
-                memberSteps += double(*extent) / width;
+                if (width >= 4)
+                  memberSteps += llvm::divideCeil(*extent, width);
               }
             });
             if (memberSteps > 1.) {

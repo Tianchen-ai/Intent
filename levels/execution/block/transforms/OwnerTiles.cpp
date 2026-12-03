@@ -2215,7 +2215,7 @@ Value OwnerTiles::integerPanelSum(scf::ForOp loop, const Values &parent, Value m
   auto value = [](Value v) { return getConstantIntValue(v); };
   auto n = value(loop.getUpperBound());
   if (value(loop.getLowerBound()) != 0 || value(loop.getStep()) != 1 || !n ||
-      *n < 16 || *n > 4096 || !llvm::isPowerOf2_64(*n))
+      *n < 16 || *n > 4096)
     return {};
   auto *add = loop.getBody()->getTerminator()->getOperand(0).getDefiningOp();
   if (!add || add->getBlock() != loop.getBody() || add->getNumOperands() != 2 ||
@@ -2248,7 +2248,7 @@ Value OwnerTiles::integerPanelSum(scf::ForOp loop, const Values &parent, Value m
   if (!load)
     return {};
   int64_t width = integerPanelWidth(*n, rows);
-  if (width < 4 || *n % width)
+  if (width < 4)
     return {};
   const int64_t lanes = rows * width;
   auto flat = [&](Value v, int axis) {
@@ -2257,7 +2257,16 @@ Value OwnerTiles::integerPanelSum(scf::ForOp loop, const Values &parent, Value m
   Value activeLanes = flat(mask, 0);
   auto tile = [&](Value start, Value init) -> Value {
     Values env;
-    env[loop.getInductionVar()] = flat(stepped(start, width), 1);
+    Value members = flat(stepped(start, width), 1);
+    Value valid;
+    if (*n % width) {
+      valid = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, members,
+                                      like(integer(*n), members.getType()));
+      // Re-evaluate the last valid member in padding lanes: its indirect
+      // addresses and divisors are defined. Discard its term before the sum.
+      members = select(valid, members, like(integer(*n - 1), members.getType()));
+    }
+    env[loop.getInductionVar()] = members;
     auto get = [&](Value v) -> Value {
       if (auto it = env.find(v); it != env.end())
         return it->second;
@@ -2283,10 +2292,14 @@ Value OwnerTiles::integerPanelSum(scf::ForOp loop, const Values &parent, Value m
       }
     }
     Value term = get(add->getOperand(add->getOperand(0) == carry ? 1 : 0));
+    if (valid) {
+      Value zero = b.create<arith::ConstantIntOp>(loc, 0, 32);
+      term = select(valid, term, like(zero, term.getType()));
+    }
     return b.create<arith::AddIOp>(loc, init, reduce(reshapeTile(term, {rows, width}), "sum", 1));
   };
   Value init = broadcast(at(loop.getInitArgs()[0], parent), shaped({rows}, b.getI32Type()));
-  if (width == *n)
+  if (width >= *n)
     return tile(integer(0), init);
   auto panels = b.create<scf::ForOp>(loc, integer(0), integer(*n), integer(width), ValueRange{init});
   b.setInsertionPointToStart(panels.getBody());
