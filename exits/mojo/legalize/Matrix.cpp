@@ -848,20 +848,32 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       }
     };
 
-    {
+    auto emitPanel = [&](int64_t columns) {
       OperationState fullIf(loc, "mojo_row.if_full_tile");
       fullIf.addOperands({argR, argC});
       fullIf.addAttribute("rows", b.getI64IntegerAttr(mr));
-      fullIf.addAttribute("cols", b.getI64IntegerAttr(nr));
+      fullIf.addAttribute("cols", b.getI64IntegerAttr(columns));
       fullIf.addAttribute("check_cols", b.getBoolAttr(true));
       Block &fBb = fullIf.addRegion()->emplaceBlock();
       b.create(fullIf);
       b.setInsertionPointToEnd(&fBb);
       Value z0 = constIdx(b, loc, 0);
-      emitSimdBody(lanes, mr, nr / lanes, z0, z0, &fBb);
+      // A partial column panel still shares each RHS vector across all rows.
+      // Cover the remainder with legal Mojo SIMD widths without overreading.
+      int64_t done = 0;
+      for (int64_t width = lanes; width > 0 && done < columns; width /= 2) {
+        int64_t vectors = (columns - done) / width;
+        if (vectors) {
+          emitSimdBody(width, mr, vectors, z0, done ? constIdx(b, loc, done) : z0, &fBb);
+          done += width * vectors;
+        }
+      }
       makeOp(b, loc, "end");
       b.setInsertionPointToEnd(&pfnBb);
-    }
+    };
+    emitPanel(nr);
+    if (int64_t remainder = N % nr)
+      emitPanel(remainder);
 
     Value c0 = constIdx(b, loc, 0), c1 = constIdx(b, loc, 1);
     Value rBound =

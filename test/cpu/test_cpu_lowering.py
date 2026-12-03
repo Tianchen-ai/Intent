@@ -897,6 +897,32 @@ def test_weft_ordered_tiled_contraction_extensions():
         assert f"elements = {batch * panel['score_slots']} : i64" in swa_ir
 
 
+def test_mojo_ragged_column_panel(tmp_path):
+    import examples
+    torch = pytest.importorskip("torch")
+    library, _ = _require_compiler()
+    rng = torch.Generator().manual_seed(11)
+    a = torch.randn((127, 255), generator=rng).half()
+    b = torch.randn((255, 191), generator=rng).half()
+    kernel = I.jit(examples.gemm, backend="mojo", library=library)
+    source = I.canonical_ir(examples.gemm, dimensions={"M": 127, "N": 191, "K": 255})
+    with kernel.compilation_target(a, b) as machine:
+        options = dict(machine.describe()["configuration"]["exits"]["mojo"]["options"],
+                       onednn_runtime=False)
+        with machine.derive({"exits": {"mojo": {"options": options}}}) as compiler:
+            ir = compiler.compile(source, exit="mojo", through="mojo@realized", text=True).decode()
+            package, _ = compiler.compile_measured(source, exit="mojo")
+    # Full-height tiles keep reusing RHS lanes on the partial column panel.
+    tiles = [line for line in ir.splitlines() if '"mojo_row.if_full_tile"' in line]
+    assert len(tiles) == 2
+    artifact = tmp_path / "panel.cimeas"
+    artifact.write_bytes(package)
+    call = kernel.prepare(a, b, artifact_file=artifact)
+    call.enqueue()
+    torch.testing.assert_close(call.result(), (a.double() @ b.double()).half(),
+                               atol=.001, rtol=.001)
+
+
 def test_weft_exp_ftz_preserves_small_normal_weights():
     library, _ = _require_compiler()
     pytest.importorskip("weft_core")
