@@ -21,7 +21,7 @@ GPU 执行性能由三层显式决定共同支配：
 | 决策族 | 位置 | 枚举候选 | 影响范围 |
 |---|---|---|---|
 | `levels/execution/block::contraction` | `block@decided` → `block@realized` | 目标合法 `(BM, BN, BK)` 输出驻留块及出口 `num_warps` / `num_stages` 或 `occupancy` 行 | 稠密、批处理、路由、窗口、MX8 FP8 与 Q4_K 收缩 |
-| `levels/execution/block::ordered-owners` | `block@decided` → `block@realized` | `pair-WxS`（协同矩阵折叠）、`tokens-S`（单 owner 贡献面板）、`shared-W`、`prefetch{4,16}-W`、`resident-W`、`columns-1`、`owners-W` | 注意力（因果/滑窗/ALiBi/分页解码）、交叉熵、扫描递推、Cholesky 等 |
+| `levels/execution/block::ordered-owners` | `block@decided` → `block@realized` | `pair-WxS`（协同矩阵折叠）、`tokens-S`（单 owner 贡献面板）、`shared-W`、`prefetch{4,16}-W`、`resident-W`、`owners-W` | 注意力（因果/滑窗/ALiBi/分页解码）、交叉熵、扫描递推、Cholesky 等 |
 | `levels/execution/block::structure` | `block@decided` → `block@realized` | `resident-R` / `stream-R`、`private-merge` / `global-atomic`、`source` / `destination` / `grid-tile` / `column-panels` / `segment-*` | 逐元素、转置、行归约、Welford、前缀和、直方图、分段归约 |
 | `exits/triton::narrow-proven-addresses` | `triton@callable` | `proveNarrowAddress` 32 位坐标窄化 vs 64 位回退（cuTile 在 `@callable` 同步执行同类窄化） | Tile 访存与多轴步长分解 |
 
