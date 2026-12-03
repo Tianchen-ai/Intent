@@ -196,3 +196,38 @@ def test_pack_members_threshold_matches_storage(backend, dtype):
     expected = torch.tensor([[1, 2, 4, -1, -1], [-1, -1, -1, -1, -1]], dtype=torch.int32)
     torch.testing.assert_close(indices, expected, atol=0, rtol=0)
     torch.testing.assert_close(count, torch.tensor([3, 0], dtype=torch.int32), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("backend", ("mojo", "weft"))
+@pytest.mark.parametrize("dtype", ("float16", "bfloat16"))
+def test_private_key_fold_with_tail_and_invalid_keys(backend, dtype):
+    torch = pytest.importorskip("torch")
+    if backend == "weft":
+        pytest.importorskip("weft_core")
+    elif not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    x = (torch.arange(513) % 31 - 4).to(getattr(torch, dtype)) + 0.25
+    result = torch.empty(2, 12, dtype=torch.int32)
+    kernel = I.jit(OBJECTS["count_partitions"], backend=backend)
+    kernel.prepare(x, span=512, outputs=result).execute()
+    expected = torch.stack([
+        torch.bincount(row[(row >= 0) & (row < 12)], minlength=12)
+        for row in x.long().split(512)
+    ])
+    torch.testing.assert_close(result, expected.int(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("backend", ("mojo", "weft"))
+def test_shared_binary64_row_reduction(backend, monkeypatch):
+    torch = pytest.importorskip("torch")
+    if backend == "weft":
+        pytest.importorskip("weft_core")
+    elif not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    monkeypatch.setenv("INTENT_CPU_THREADS", "4")
+    x = torch.linspace(-2, 4, 33 * 127, dtype=torch.double).reshape(33, 127)
+    kernel = I.jit(OBJECTS["softmax"], backend=backend)
+    torch.testing.assert_close(kernel.run(x), x.softmax(-1), atol=1e-12, rtol=1e-10)
+    with kernel.compilation_target(x) as compiler:
+        ir = compiler.compile(kernel.root, exit=backend, through="cpu@formed", text=True)
+    assert b'axes = array<i64: 0>' in ir

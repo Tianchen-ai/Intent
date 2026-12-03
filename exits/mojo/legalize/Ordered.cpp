@@ -295,7 +295,8 @@ struct OrderedLowerer {
 
   bool canBatchVecType(Type t) const {
     return batchSimd &&
-           (t.isF32() || t.isBF16() || t.isF16() || t.isIndex() ||
+           (t.isF32() || (inInnerVecLoop && t.isF64()) || t.isBF16() ||
+            t.isF16() || t.isIndex() ||
             t.isInteger(1) || t.isInteger(8) || t.isInteger(16) ||
             t.isInteger(32) || t.isInteger(64) || t.isUnsignedInteger(64));
   }
@@ -1598,9 +1599,7 @@ struct OrderedLowerer {
       return false;
 
     intentdsl::cpu::InnerSimdOptions simdOpts;
-    simdOpts.width = (vectorBits > 0 && vectorBits < 512)
-                         ? std::max<int64_t>(8, vectorBits / 32)
-                         : 16;
+    simdOpts.width = intentdsl::cpu::innerSimdWidth(loop, vectorBits);
     simdOpts.allowStoreLoop = true;
     simdOpts.allowNestedIf = false;
     simdOpts.allowExtendedOps = false;
@@ -1687,11 +1686,9 @@ struct OrderedLowerer {
         has64BitVal = true;
     }
 
-    int64_t W = 16;
+    int64_t W = simdOpts.width;
     if (!isRed && vectorBits >= 512 && allMem16Bit && !has64BitVal)
       W = 32;
-    else if (vectorBits > 0 && vectorBits < 512)
-      W = std::max<int64_t>(8, vectorBits / 32);
 
     Value lb = lane0.lookup(loop.getLowerBound());
     Value ub = lane0.lookup(loop.getUpperBound());
@@ -1714,26 +1711,20 @@ struct OrderedLowerer {
       vecEnd = b.create<arith::AddIOp>(loc, lb, vecSpan);
     }
 
-    auto f32xW = RankedTensorType::get({W}, b.getF32Type());
     Value scalarSlot, vAccSlot;
     if (isRed) {
       Value initOrig = loop.getInitArgs()[0];
-      scalarSlot = declSlot(b.getF32Type(), lane0.lookup(initOrig), initOrig);
-      Value identScalar =
-          isAdd ? constF32(b, loc, 0.0f)
-                : b.create<arith::ConstantOp>(
-                       loc, b.getF32Type(),
-                       b.getFloatAttr(b.getF32Type(),
-                                      llvm::APFloat::getInf(
-                                          llvm::APFloat::IEEEsingle(),
-                                          /*Negative=*/true)))
-                      ->getResult(0);
+      auto element = cast<FloatType>(initOrig.getType());
+      auto accType = RankedTensorType::get({W}, element);
+      scalarSlot = declSlot(element, lane0.lookup(initOrig), initOrig);
+      Value identScalar = b.create<arith::ConstantOp>(
+          loc, b.getFloatAttr(element, isAdd ? 0.0 : -INFINITY));
       Value identVec =
-          makeOp(b, loc, "splat_scalar", {identScalar}, {f32xW},
+          makeOp(b, loc, "splat_scalar", {identScalar}, {accType},
                  {b.getNamedAttr("width", b.getI64IntegerAttr(W))})
               ->getResult(0);
       vAccSlot =
-          makeOp(b, loc, "acc_decl", {identVec}, {f32xW},
+          makeOp(b, loc, "acc_decl", {identVec}, {accType},
                  {b.getNamedAttr("width", b.getI64IntegerAttr(W))})
               ->getResult(0);
     }
@@ -1818,9 +1809,9 @@ struct OrderedLowerer {
       b.setInsertionPointToStart(&redIf.getThenRegion().front());
       Value vFinal = readSlot(vAccSlot);
       Value vRed =
-          isAdd ? makeOp(b, loc, "lane_sum", {vFinal}, {b.getF32Type()})
+          isAdd ? makeOp(b, loc, "lane_sum", {vFinal}, {iterArg.getType()})
                       ->getResult(0)
-                : makeOp(b, loc, "lane_max", {vFinal}, {b.getF32Type()},
+                : makeOp(b, loc, "lane_max", {vFinal}, {iterArg.getType()},
                          {b.getNamedAttr("width", b.getI64IntegerAttr(W))})
                       ->getResult(0);
       Value curS = readSlot(scalarSlot);

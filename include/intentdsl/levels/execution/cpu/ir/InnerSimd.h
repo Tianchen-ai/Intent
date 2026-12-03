@@ -18,6 +18,7 @@ std::optional<int64_t> maxStaticCpuIndexVal(mlir::func::FuncOp fn,
 bool isStaticCpuMultipleOf(mlir::func::FuncOp fn, mlir::Value v, int64_t mod,
                            unsigned depth = 8);
 bool hasCausalPrefixSelect(mlir::func::FuncOp fn, mlir::scf::ForOp loop);
+int64_t innerSimdWidth(mlir::scf::ForOp loop, int64_t vectorBits);
 
 struct InnerSimdValClass {
   enum Kind { Uniform, Contiguous, Vec } kind = Uniform;

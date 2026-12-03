@@ -4374,8 +4374,13 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     std::string elem = view ? OrderedLowerer::carrierType(view.getElementType())
                             : OrderedLowerer::scalarType(v.getType());
     auto dir = abi[i].getAsObject()->getString("direction");
+    // A private reduction may initialize an output and then update it in
+    // place. The task ABI describes the resulting reads as well as writes.
+    bool readsOutput = dir == "Out" && llvm::any_of(v.getUsers(), [](Operation *op) {
+      return isa<memref::LoadOp>(op);
+    });
     argAliases.push_back(view ? 0 : -1);
-    argAccess.push_back(b.getStringAttr(partial          ? "readwrite"
+    argAccess.push_back(b.getStringAttr(partial || readsOutput ? "readwrite"
                                         : !view          ? "none"
                                         : dir == "Out"   ? "write"
                                         : dir == "InOut" ? "readwrite"

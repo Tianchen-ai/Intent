@@ -23,6 +23,8 @@ using namespace mlir;
 namespace intentdsl::cpu {
 void useCarryStorage(OpPassManager &, const CallFacts &);
 void addOwnerCanonicalizePass(OpPassManager &);
+void addInvariantRowsPass(OpPassManager &, const CallFacts *);
+void addKeyedFoldPass(OpPassManager &, const CallFacts *);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
                          StringRef storage, StringRef taskOp,
                          bool logicalBody) {
@@ -646,10 +648,28 @@ void bind(Unit &u) {
         }},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
+      {{"share-row-reductions",
+        "cpu@formed",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          if (auto *facts = p.services.get<intentdsl::CallFacts>())
+            intentdsl::cpu::addInvariantRowsPass(pm, facts);
+          return llvm::Error::success();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
       {{"owner-canonicalize",
         "cpu@buffers",
         [](OpPassManager &pm, const TargetProfile &) {
           intentdsl::cpu::addOwnerCanonicalizePass(pm);
+          return llvm::Error::success();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
+      {{"keyed-fold-interchange",
+        "cpu@vectorized",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          if (auto *facts = p.services.get<intentdsl::CallFacts>())
+            intentdsl::cpu::addKeyedFoldPass(pm, facts);
           return llvm::Error::success();
         }},
        COMPILERINFRA_SOURCE});

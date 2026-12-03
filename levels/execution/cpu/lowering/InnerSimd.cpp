@@ -270,6 +270,19 @@ InnerSimdValClass InnerSimdPlan::getClass(func::FuncOp fn, Value v) const {
           knownNonnegVal(fn, v, 6)};
 }
 
+int64_t innerSimdWidth(scf::ForOp loop, int64_t vectorBits) {
+  unsigned bits = 32;
+  for (auto &op : loop.getBody()->without_terminator()) {
+    for (Type type : op.getOperandTypes())
+      if (auto element = dyn_cast<FloatType>(type))
+        bits = std::max(bits, element.getWidth());
+    for (Type type : op.getResultTypes())
+      if (auto element = dyn_cast<FloatType>(type))
+        bits = std::max(bits, element.getWidth());
+  }
+  return std::max<int64_t>(1, (vectorBits ? vectorBits : 512) / bits);
+}
+
 bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
                           const InnerSimdOptions &opts, InnerSimdPlan &out) {
   out = InnerSimdPlan{};
@@ -298,7 +311,8 @@ bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
     if (!out.redOp || out.redOp->getBlock() != loop.getBody())
       return false;
     Type redTy = loop.getResult(0).getType();
-    if (redTy.isF32() && loop->hasAttr("kir.reassociate")) {
+    if ((redTy.isF32() || (opts.simpleBatchSimdOnly && redTy.isF64())) &&
+        loop->hasAttr("kir.reassociate")) {
       if (auto add = dyn_cast<arith::AddFOp>(out.redOp)) {
         if (opts.isRvv &&
             !compilerinfra::hasFastMath(out.redOp, arith::FastMathFlags::reassoc))
@@ -339,7 +353,8 @@ bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
   auto vecElemOk = [&](Type t) {
     if (opts.simpleBatchSimdOnly && (t.isInteger(8) || t.isInteger(16)))
       return false;
-    return t.isF32() || t.isBF16() || t.isF16() || t.isIndex() ||
+    return t.isF32() || (opts.simpleBatchSimdOnly && t.isF64()) ||
+           t.isBF16() || t.isF16() || t.isIndex() ||
            t.isInteger(1) || t.isInteger(8) || t.isInteger(16) ||
            t.isInteger(32) || t.isInteger(64) || t.isUnsignedInteger(64);
   };
@@ -797,9 +812,7 @@ struct InnerSimdReductionPass
           return;
         }
         InnerSimdOptions singleOpts = strictOpts;
-        singleOpts.width = (vectorBits > 0 && vectorBits < 512)
-                               ? std::max<int64_t>(8, vectorBits / 32)
-                               : 16;
+        singleOpts.width = innerSimdWidth(loop, vectorBits);
         singleOpts.allowNestedIf = false;
         singleOpts.allowExtendedOps = false;
         singleOpts.allowAffineShift = true;
