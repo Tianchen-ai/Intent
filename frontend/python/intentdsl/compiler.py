@@ -11,7 +11,9 @@ from threading import RLock
 from weakref import WeakValueDictionary
 from . import BUILD_ID, Definition, canonical_ir
 from .source import Source, diagnose, native_error
-from .signature import signature
+from .signature import bind_view, resolve_signature, signature
+from .unified.batch import coalescible
+from math import prod
 try:
     import torch as _torch_mod
 
@@ -37,6 +39,7 @@ class _FastEntry:
     out_specs: tuple
     result_indices: tuple
     single_result: bool
+    batch_shapes: tuple
 
 
 def _fast_arg_token(v):
@@ -56,7 +59,7 @@ def _fast_arg_token(v):
     if mod == "numpy" and tv.__name__ == "ndarray":
         return (
             tv,
-            v.dtype.str,
+            v.dtype,
             v.shape,
             v.strides,
             (v.ctypes.data & 15) == 0,
@@ -146,7 +149,13 @@ class Kernel:
             for pos, idx in enumerate(self._non_out_indices)
             if self.args[idx]["direction"] == "InOut"
         )
-        self.binding = compiler.runtime("kir", "binding.views").Signature(self.args)
+        views = compiler.runtime("kir", "binding.views")
+        self.batch_axes = tuple(a["dims"][0] if a["dims"] and str(a["dims"][0]).startswith("*")
+                                else None for a in self.args)
+        self.generic = any(self.batch_axes) or any("dtype_var" in a for a in self.args)
+        self.binding = (views.Signature(self.args, self.bound_signature)
+                        if self.generic else views.Signature(self.args))
+        self.merge_batch = any(self.batch_axes) and coalescible(definition, node, self.args)
         self.domain = compiler.runtime("kir", "binding.domain")
         self.disk_cache = compiler.runtime("kir", "cache.disk")
         self.torch_views = compiler.runtime("kir", "binding.torch_views")
@@ -195,7 +204,7 @@ class Kernel:
 
     def compilation_target(self, *inputs, outputs=None, **keywords):
         """Open the same configured compiler as prepare, for explicit development observation."""
-        values, _, device = self.binding.bind(self._with_defaults(inputs, keywords), outputs)
+        _, _, device, values = self._bind_call(self._with_defaults(inputs, keywords), outputs)
         facts = self.domain.arguments(
             self.runtime_args, self.runtime_values(values), scalar_slots=self._scalar_slots
         )
@@ -209,9 +218,69 @@ class Kernel:
     def runtime_values(self, values):
         return tuple(v for arg, v in zip(self.args, values, strict=True) if not arg.get("constexpr"))
 
+    def bound_signature(self, inputs, outputs=None, *, shapes=None):
+        bindings = {}
+        slots = list(zip(self._non_out_indices, inputs, strict=True))
+        if outputs is not None:
+            explicit = outputs if isinstance(outputs, (list, tuple)) else (outputs,)
+            slots.extend(zip(self._out_indices, explicit, strict=True))
+        for i, value in slots:
+            arg = self.args[i]
+            if arg["direction"] == "Scalar":
+                continue
+            adapter = self.torch_views if self.torch_views.accepts(value) else self.numpy_views
+            shape = shapes[arg["name"]] if shapes is not None else tuple(value.shape)
+            bind_view(arg, adapter.describe_dtype(value.dtype), shape, bindings)
+        return bindings, resolve_signature(self.args, bindings)
+
+    def _batch_shapes(self, values):
+        """Fold a named batch only when every participating view admits the same linear index."""
+        if not self.merge_batch:
+            return ()
+        groups = {}
+        for i, (axis, arg, value) in enumerate(zip(self.batch_axes, self.args, values)):
+            if axis is not None:
+                count = value.ndim - len(arg["dims"]) + 1
+                if count != 1:
+                    groups.setdefault(axis, []).append((i, value, count))
+        shapes = []
+        for members in groups.values():
+            if members[0][2] == 0 and all(value.ndim >= 2 for _, value, _ in members):
+                continue
+            for _, value, count in members:
+                strides = (value.stride() if self.torch_views.accepts(value)
+                           else value.strides)
+                lanes = [(n, s) for n, s in zip(value.shape[:count], strides) if n != 1]
+                if any(a != n * b for (_, a), (n, b) in zip(lanes, lanes[1:])):
+                    break
+            else:
+                for i, value, count in members:
+                    shape = (prod(value.shape[:count]), *value.shape[count:])
+                    shapes.append((i, shape))
+        return tuple(shapes)
+
+    def _logical_views(self, values, shapes):
+        if not shapes:
+            return values
+        values = list(values)
+        for i, shape in shapes:
+            v = values[i]
+            values[i] = v.view(shape) if self.torch_views.accepts(v) else v.reshape(shape)
+        return tuple(values)
+
+    def _bind_call(self, inputs, outputs):
+        values, result, device = self.binding.bind(inputs, outputs)
+        return values, result, device, self._logical_views(values, self._batch_shapes(values))
+
     def specialization(self, values, facts):
         constants = {arg["name"]: v for arg, v in zip(self.args, values, strict=True)
                      if arg.get("constexpr")}
+        if self.generic:
+            shapes = {a["name"]: f["shape"] for a, f in zip(self.runtime_args, facts, strict=True)
+                      if a["direction"] != "Scalar"}
+            bindings, args = self.bound_signature(tuple(values[i] for i in self._non_out_indices),
+                                                  tuple(values[i] for i in self._out_indices), shapes=shapes)
+            return bindings, constants, [a for a in args if not a.get("constexpr")]
         dimensions = {d: n for arg, fact in zip(self.runtime_args, facts, strict=True)
                       if fact is not None and "shape" in fact
                       for d, n in zip(arg["dims"], fact["shape"], strict=True)
@@ -221,7 +290,7 @@ class Kernel:
         return dimensions, constants, abi
 
     def prepare(self, *inputs, outputs=None, artifact_file=None, **keywords):
-        values, result, device = self.binding.bind(self._with_defaults(inputs, keywords), outputs)
+        physical, result, device, values = self._bind_call(self._with_defaults(inputs, keywords), outputs)
         with self.lock:
             runtime_values = self.runtime_values(values)
             facts = self.domain.arguments(
@@ -237,7 +306,8 @@ class Kernel:
                 )
                 for a in facts
             )
-            cache_key = (self.build_id, key, geometry_key, tuple(constants.items()))
+            cache_key = (self.build_id, key, geometry_key, tuple(constants.items()),
+                         tuple(dimensions.items()) if self.generic else ())
             group = self.artifacts.setdefault(cache_key, []) if artifact_file is None else []
             if self.disk_cache.always_compile():
                 group.clear()
@@ -273,7 +343,7 @@ class Kernel:
                     emitted_abi = [dict(arg, dims=[dimensions.get(d, d) for d in arg["dims"]])
                                    for arg in emitted_abi]
                 if emitted_abi != abi:
-                    raise ValueError("compiled ABI differs from author signature")
+                    raise ValueError(f"compiled ABI differs from author signature: expected {abi}, got {emitted_abi}")
                 share = artifact_file is None and not self.disk_cache.always_compile()
                 module_key = (self.compiler.library, self.backend, key, receipt["compilation_id"]) if share else None
                 with _materialize_lock:
@@ -290,6 +360,8 @@ class Kernel:
         call = artifact.bind(views, result, device, shape, key)
         # A prepared call may outlive its JIT object. Pin its installed module namespace.
         call.compiler_owner = self.compiler
+        call.batch_shapes = tuple((i, tuple(v.shape)) for i, (p, v) in enumerate(zip(
+            self.runtime_values(physical), runtime_values)) if p is not v)
         call.completion_type = Completion
         call.submit = self.target.submit
         return call
@@ -386,6 +458,7 @@ class Kernel:
                 for idx, val in zip(self._out_indices, alloc_outs):
                     values[idx] = val
                 values_t = self.runtime_values(values)
+                values_t = self._logical_views(values_t, entry.batch_shapes)
                 views = (
                     self.domain.bind_views(entry.call.artifact.data["domain"], entry.facts, values_t)
                     if entry.has_projected_views
@@ -409,15 +482,15 @@ class Kernel:
 
                 capturing = torch.cuda.is_current_stream_capturing()
             if not capturing:
-                values, _, device = self.binding.bind(inputs, explicit_outputs)
-                facts = self.domain.arguments(self.runtime_args, self.runtime_values(values))
+                values, _, device, logical = self._bind_call(inputs, explicit_outputs)
+                facts = self.domain.arguments(self.runtime_args, self.runtime_values(logical))
                 out_specs = []
                 for idx in self._out_indices:
                     sh = tuple(values[idx].shape)
                     dt = (
-                        self.torch_views.torch_dtype(self.args[idx]["dtype"])
+                        values[idx].dtype
                         if is_torch
-                        else self.args[idx]["dtype"]
+                        else self.numpy_views.describe_dtype(values[idx].dtype)
                     )
                     out_specs.append((sh, dt))
                 self._fast_table[fast_key] = _FastEntry(
@@ -429,6 +502,7 @@ class Kernel:
                     out_specs=tuple(out_specs),
                     result_indices=self._result_indices,
                     single_result=len(self._result_indices) == 1,
+                    batch_shapes=call.batch_shapes,
                 )
         return res
 

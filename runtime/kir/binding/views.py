@@ -102,10 +102,14 @@ def touches(a, first, b, second):
 
 
 class Signature:
-    def __init__(self, arguments):
+    def __init__(self, arguments, resolve=None):
         self.args = arguments
+        self.resolve = resolve
 
     def bind(self, inputs, outputs):
+        if self.resolve:
+            _, concrete = self.resolve(inputs, outputs)
+            return Signature(concrete).bind(inputs, outputs)
         arguments = [arg for arg in self.args if arg["direction"] != "Out"]
         if len(inputs) != len(arguments):
             raise TypeError("input count differs from signature")

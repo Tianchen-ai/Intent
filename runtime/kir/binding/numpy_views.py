@@ -5,13 +5,16 @@ def accepts(value):
     )
 
 
-def describe(a):
-    import numpy as np
-
+def describe_dtype(dt):
     dtype = {"bool": "bool", "bfloat16":"bf16", "float8_e4m3fn":"f8e4m3fn",
-             "float8_e5m2":"f8e5m2"}.get(a.dtype.name)
-    if dtype is None and a.dtype.kind in ("i","u","f") and a.dtype.isnative:
-        dtype = a.dtype.kind + str(8*a.dtype.itemsize)
+             "float8_e5m2":"f8e5m2"}.get(dt.name)
+    if dtype is None and dt.kind in ("i","u","f") and dt.isnative:
+        dtype = dt.kind + str(8*dt.itemsize)
+    return dtype
+
+
+def describe(a):
+    dtype = describe_dtype(a.dtype)
     if any(s % a.itemsize for s in a.strides):
         raise ValueError("nonintegral element stride")
     owner = a

@@ -35,8 +35,8 @@ class Program:
                     if not step[1](values):
                         raise ValueError("program precondition failed")
                 elif step[0] == "allocate":
-                    _, name, dtype, extents = step
-                    shape = tuple(get(values) for get in extents)
+                    _, name, _, _ = step
+                    shape, dtype = allocation(step, values)
                     if any(type(n) is not int or n < 0 for n in shape):
                         raise ValueError(f"{name}: invalid workspace or output extent {shape}")
                     values[name] = allocate(shape, dtype)
@@ -87,6 +87,31 @@ def _is_host_scalar(value):
     if tv in (int, float, bool) or isinstance(value, Enum):
         return True
     return tv.__module__.startswith("torch") and tv.__name__ in ("SymInt", "SymFloat")
+
+
+def allocation(step, values):
+    _, _, dtype, extents = step
+    shape = extents(values) if callable(extents) else tuple(get(values) for get in extents)
+    return tuple(shape), dtype(values) if callable(dtype) else dtype
+
+
+def _view_shape(expr, known, owner):
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        a = _view_shape(expr.left, known, owner)
+        b = _view_shape(expr.right, known, owner)
+        return lambda values: (*a(values), *b(values))
+    if isinstance(expr, ast.Tuple):
+        parts = tuple(_scalar(x, known, owner) for x in expr.elts)
+        return lambda values: tuple(f(values) for f in parts)
+    selection = slice(None)
+    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
+        selection = slice(*(ast.literal_eval(n) if n is not None else None
+                            for n in (expr.slice.lower, expr.slice.upper, expr.slice.step)))
+        expr = expr.value
+    if (isinstance(expr, ast.Attribute) and expr.attr == "shape" and
+            isinstance(expr.value, ast.Name) and expr.value.id in known):
+        return lambda values: values[expr.value.id].shape[selection]
+    raise ValueError("use a tuple of extents, view.shape, or a slice of view.shape")
 
 
 def _scalar(expr, known, owner):
@@ -205,12 +230,17 @@ def capture_program(fn):
                     raise ValueError("expected a fresh workspace or output declaration")
                 kind = spelling(call.func, owner)
                 dtype_node = call.args[0]
-                dtype = symbols.get(dtype_node.id) if isinstance(dtype_node,ast.Name) else spelling(dtype_node, owner)
+                if isinstance(dtype_node, ast.Attribute) and dtype_node.attr == "dtype":
+                    from .unified.program import storage_dtype
+                    slot = view(dtype_node.value)
+                    dtype = lambda values, slot=slot: storage_dtype(values[slot])
+                else:
+                    dtype = symbols.get(dtype_node.id) if isinstance(dtype_node,ast.Name) else spelling(dtype_node, owner)
                 shape = call.args[1]
-                if (kind not in ("workspace", "output", "saved") or dtype not in DTYPES
-                        or not isinstance(shape, ast.Tuple) or not shape.elts):
+                if kind not in ("workspace", "output", "saved") or not (callable(dtype) or dtype in DTYPES):
                     raise ValueError("invalid program allocation")
-                extents = tuple(_scalar(x, known, owner) for x in shape.elts)
+                extents = (tuple(_scalar(x, known, owner) for x in shape.elts)
+                           if isinstance(shape, ast.Tuple) else _view_shape(shape, known, owner))
                 known.add(dst.id)
                 allocated[dst.id] = kind
                 locations.append(location)
@@ -458,12 +488,12 @@ class ProgramKernel:
         call_iter = iter(prepared.steps)
         for step in self.definition.steps:
             if step[0] == "allocate":
-                _, name, dtype, extents = step
+                _, name, _, _ = step
                 sample_bound = dict(zip(param_names, sample_args))
                 for prev in exec_plan:
                     if prev[0] == "alloc":
                         sample_bound[prev[1]] = prev[4]
-                sh = tuple(get(sample_bound) for get in extents)
+                sh, dtype = allocation(step, sample_bound)
                 dt = torch_views.torch_dtype(dtype) if is_torch else dtype
                 placeholder = (
                     self.views.torch_views.allocate(sh, dtype, sample_args[first_tensor_idx].device)
@@ -477,7 +507,7 @@ class ProgramKernel:
             else:
                 call_obj = next(call_iter)
                 operands = self.kernels[step[1]].runtime_values(step[2])
-                exec_plan.append(("call", call_obj, operands))
+                exec_plan.append(("call", call_obj, operands, self.kernels[step[1]]))
 
         returns = self.definition.returns
         multiple = self.definition.multiple
@@ -505,11 +535,11 @@ class ProgramKernel:
                     else:
                         np_views.fill(dst, val)
                 else:
-                    _, call_obj, operands = item
+                    _, call_obj, operands, kernel = item
                     vals = tuple(
                         env[op] if isinstance(op, str) else op(env) for op in operands
                     )
-                    call_obj.launch_bound(vals)
+                    call_obj.launch_bound(kernel._logical_views(vals, call_obj.batch_shapes))
             return tuple(env[r] for r in returns) if multiple else env[returns[0]]
 
         return run_fast

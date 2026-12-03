@@ -114,11 +114,14 @@ def _build_kernel_fake(kernel):
         for spec, val in zip(non_outs, inputs):
             if spec["direction"] == "Scalar":
                 continue
-            if val.ndim != len(spec["dims"]):
+            if kernel.generic:
+                from .signature import bind_view
+                bind_view(spec, torch_views.describe_dtype(val.dtype), val.shape, dim_env)
+            elif val.ndim != len(spec["dims"]):
                 raise ValueError(
                     f"{spec['name']}: expected rank {len(spec['dims'])}, got {val.ndim}"
                 )
-            expected_dt = torch_views.torch_dtype(spec["dtype"])
+            expected_dt = torch_views.torch_dtype(dim_env.get(spec["dtype"], spec["dtype"]))
             if val.dtype != expected_dt:
                 raise ValueError(
                     f"{spec['name']}: expected dtype {expected_dt}, got {val.dtype}"
@@ -127,7 +130,7 @@ def _build_kernel_fake(kernel):
                 device = val.device
             elif val.device != device:
                 raise ValueError("arguments span devices")
-            for sym, ext in zip(spec["dims"], val.shape):
+            for sym, ext in zip(() if kernel.generic else spec["dims"], val.shape):
                 if isinstance(sym, int):
                     _sym_check(ext == sym, f"expected extent {sym}")
                 elif sym in dim_env:
@@ -135,10 +138,11 @@ def _build_kernel_fake(kernel):
                 else:
                     dim_env[sym] = ext
 
+        from .signature import expand_dims
         res = [
             torch.empty(
-                tuple(d if isinstance(d, int) else dim_env[d] for d in o["dims"]),
-                dtype=torch_views.torch_dtype(o["dtype"]),
+                expand_dims(o["dims"], dim_env),
+                dtype=torch_views.torch_dtype(dim_env.get(o["dtype"], o.get("dtype_default", o["dtype"]))),
                 device=device,
             )
             for o in outs
@@ -243,8 +247,9 @@ def _analyze_program(program_kernel):
             if step[0] == "require":
                 _sym_check(step[1](env))
             elif step[0] == "allocate":
-                _, name, dtype, extents = step
-                shape = tuple(get(env) for get in extents)
+                from .composition import allocation
+                name = step[1]
+                shape, dtype = allocation(step, env)
                 env[name] = torch.empty(
                     shape, dtype=torch_views.torch_dtype(dtype), device=device
                 )
@@ -256,6 +261,10 @@ def _analyze_program(program_kernel):
                     if spec["direction"] == "Scalar":
                         continue
                     val = env[op] if isinstance(op,str) else op(env)
+                    if ker.generic:
+                        from .signature import bind_view
+                        bind_view(spec, torch_views.describe_dtype(val.dtype), val.shape, dim_env)
+                        continue
                     if val.ndim != len(spec["dims"]):
                         raise ValueError(
                             f"{callee.name}.{spec['name']}: rank mismatch"
@@ -311,7 +320,8 @@ def _resolve_triton_trace_artifact(kernel, values, device):
                 idx_group += 1
         dimensions, constants, abi = kernel.specialization(values, hint_facts)
         geometry = tuple((tuple(f["shape"]), tuple(f["strides"])) if f else None for f in hint_facts)
-        group = cache.setdefault((device, geometry, tuple(constants.items())), [])
+        group = cache.setdefault((device, geometry, tuple(constants.items()),
+                                  tuple(dimensions.items()) if kernel.generic else ()), [])
         if kernel.disk_cache.always_compile():
             group.clear()
         artifact = None
@@ -366,6 +376,7 @@ def _launch_triton_step_wrapped(kernel, values, device):
     import torch
     from torch.library import wrap_triton
 
+    values = kernel._logical_views(values, kernel._batch_shapes(values))
     artifact, row = _resolve_triton_trace_artifact(kernel, values, device)
     values = kernel.runtime_values(values)
     sym_facts = [
@@ -595,8 +606,9 @@ def build_program_torch_op(program_kernel):
                 if step[0] == "require":
                     _sym_check(step[1](env))
                 elif step[0] == "allocate":
-                    _, name, dtype, extents = step
-                    shape = tuple(get(env) for get in extents)
+                    from .composition import allocation
+                    name = step[1]
+                    shape, dtype = allocation(step, env)
                     env[name] = torch.empty(
                         shape, dtype=torch_views.torch_dtype(dtype), device=device
                     )
