@@ -30,7 +30,8 @@ struct Publish : PassWrapper<Publish, OperationPass<ModuleOp>> {
     auto fn = *module.getOps<func::FuncOp>().begin();
     // The Mojo driver contracts across statements by default. Bind a global
     // switch and materialize the licensed SSA pairs in an expression/mixed kernel.
-    bool fast = fn->getAttrOfType<StringAttr>("kir.fp_contract") == "on" &&
+    auto contract = fn->getAttrOfType<StringAttr>("kir.fp_contract");
+    bool fast = contract && contract.getValue() == "on" &&
                 !fn->hasAttr("kir.strict_numerics");
     fn.walk([&](Operation *op) {
       if (op->getName().getStringRef() == "mojo_row.runtime_source")

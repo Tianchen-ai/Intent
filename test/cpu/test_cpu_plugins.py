@@ -1,6 +1,7 @@
 """Run the shared example oracles on the required CPU pipeline."""
 
 from functools import partial
+import json
 from pathlib import Path
 import sys
 import shutil
@@ -81,6 +82,33 @@ def test_independent_cpu_switches(layout, backend):
 def test_cpu_baseline(backend, label, all_off, monkeypatch):
     monkeypatch.setattr(I, "jit", partial(I.jit, configuration=all_off))
     execute(label, backend, None)
+
+
+@pytest.mark.parametrize("backend", ("weft", "mojo"))
+def test_rectangular_weighted_fold(layout, backend):
+    """Two products have distinct contraction axes of the same extent."""
+    options = dict(
+        arch="x86_64", vector_bits=512, workers=4, calibration="x86",
+        l2_cache_bytes=2 << 20, weft_version="0.2.0", weft_brgemm_runtime="SEQ",
+        weft_brgemm_available=True, weft_brgemm_f16=True,
+        arguments=[dict(shape=[rows, 64], strides=[64, 1], alias_group=i)
+                   for i, rows in enumerate((120, 240, 120, 240, 120))],
+    )
+    family = "levels/execution/cpu::ordered-owners"
+    defaults = layout["configuration"]["nodes"]["cpu"]["decisions"][family]
+    config = {
+        "nodes": {"cpu": {"decisions": {family: dict(defaults, candidate="product-30x48")}}},
+        "exits": {backend: {"options": options}},
+    }
+    with Compiler(resolve_compiler_library(), config) as compiler:
+        source = Path(__file__).with_name("weighted_fold.mlir").read_bytes()
+        artifact = json.loads(compiler.compile(source, exit=backend, after="cpu@panels"))
+    if backend == "weft":
+        # The Weft domain verifier diagnoses a mismatched depth axis even if
+        # the two operand types have exactly the same element type and shape.
+        assert pytest.importorskip("weft_core.compiler").parse_module(artifact["task"]).verify()
+    else:
+        assert artifact["onednn"] and "intent_fold_brgemm" in artifact["source"]
 
 
 @I.kernel
