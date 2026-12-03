@@ -452,13 +452,13 @@ def rms_norm_weight_grad(
     dw: I.Out[I.f32, ("N",)],
 ):
     if x.ndim == 1:
-        inv = rstd[()]
+        for col in I.parallel(x.dim(0)):
+            dw[col] = I.cast(dy[col], I.f32) * I.cast(x[col], I.f32) * rstd[()]
     else:
-        inv = rstd[..., None]
-    terms = I.cast(dy[..., :], I.f32) * I.cast(x[..., :], I.f32) * inv
-    for _ in I.static_range(terms.ndim - 1):
-        terms = I.sum(terms, axis=0)
-    dw[:] = terms
+        terms = I.cast(dy[..., :], I.f32) * I.cast(x[..., :], I.f32) * rstd[..., None]
+        for _ in I.static_range(terms.ndim - 1):
+            terms = I.sum(terms, axis=0)
+        dw[:] = terms
 
 
 @I.program

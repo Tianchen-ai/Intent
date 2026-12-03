@@ -160,7 +160,7 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
     typedMap |= t.isInteger(64) && (d=="i64" || d=="u64" || d=="index");
     typedMap |= t.isSignlessInteger(32) && d=="u32";
     typedMap |= t.isSignlessInteger(8) && (d=="i8" || d=="u8" || d=="f8e5m2" || d=="f8e4m3fn");
-    if ((rank ? dir != "In" && dir != "Out" && dir != "InOut"
+    if ((view ? dir != "In" && dir != "Out" && dir != "InOut"
               : dir != "Scalar") ||
         !(typedMap || (t.isF16() && d == "f16") || (t.isF32() && d == "f32") ||
           (t.isBF16() && d == "bf16") || (t.isF64() && d == "f64") ||

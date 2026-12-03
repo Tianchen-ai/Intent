@@ -418,33 +418,10 @@ struct OrderedLowerer {
 
   TaskTerm sliceView(int64_t l, Value view, ValueRange coords, int member,
                      bool admit, StringRef admitTy = "") {
-    auto elem = carrierType(cast<MemRefType>(view.getType()).getElementType());
-    TaskTerm viewTerm = lanes[l].at(view);
-    SmallVector<Value> ops{viewTerm.v};
-    SmallVector<Attribute> sels;
-    for (Value cVal : coords) {
-      ops.push_back(lanes[l].at(cVal).v);
-      sels.push_back(b.getStringAttr("index"));
-    }
-    std::string extStr, axStr;
-    if (member >= 0) {
-      sels.insert(sels.begin() + member, b.getStringAttr("all"));
-      extStr = std::to_string(dimOf(view, "cpu.shape", member));
-      axStr = std::to_string(axesMap.at(view)[member]);
-    }
-    std::string slTy = "!weft_kernel.slice<!weft_kernel.encoding<\"" + elem +
-                       "\",\"dense\",\"dense." + elem + "\",[]>,[" + extStr +
-                       "],[" + axStr + "]>";
-    std::string outTy = admit ? admitTy.str() : slTy;
-    Value res =
-        makeOp(b, loc, "task_slice", ops, {b.getIndexType()},
-               {b.getNamedAttr("view_type", b.getStringAttr(viewTerm.type)),
-                b.getNamedAttr("selectors", b.getArrayAttr(sels)),
-                b.getNamedAttr("slice_type", b.getStringAttr(slTy)),
-                b.getNamedAttr("val_type", b.getStringAttr(outTy)),
-                b.getNamedAttr("admit", b.getBoolAttr(admit))})
-            ->getResult(0);
-    return {res, outTy};
+    SmallVector<Value> indices;
+    for (Value coord : coords)
+      indices.push_back(lanes[l].at(coord).v);
+    return sliceViewWithVals(l, view, indices, member, admit, admitTy);
   }
 
   bool operandsUniform(Operation &op, int64_t first, int64_t count) {
@@ -2396,6 +2373,10 @@ struct OrderedLowerer {
     TaskTerm viewTerm = lanes[l].at(view);
     SmallVector<Value> ops{viewTerm.v};
     SmallVector<Attribute> sels;
+    if (cast<MemRefType>(view.getType()).getRank() == 0) {
+      ops.push_back(idx(0).v);
+      sels.push_back(b.getStringAttr("index"));
+    }
     for (Value cv : coordVals) {
       ops.push_back(cv);
       sels.push_back(b.getStringAttr("index"));
@@ -4389,18 +4370,18 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     auto view = dyn_cast<MemRefType>(v.getType());
     int64_t rank = view ? view.getRank() : 0;
     bool pointer=atomicViews.contains(v);
-    taskRanks.push_back(pointer?0:rank);
+    taskRanks.push_back(pointer || !view ? 0 : std::max<int64_t>(1, rank));
     std::string elem = view ? OrderedLowerer::carrierType(view.getElementType())
                             : OrderedLowerer::scalarType(v.getType());
     auto dir = abi[i].getAsObject()->getString("direction");
-    argAliases.push_back(rank ? 0 : -1);
+    argAliases.push_back(view ? 0 : -1);
     argAccess.push_back(b.getStringAttr(partial          ? "readwrite"
-                                        : !rank          ? "none"
+                                        : !view          ? "none"
                                         : dir == "Out"   ? "write"
                                         : dir == "InOut" ? "readwrite"
                                                          : "read"));
     std::string ty = elem;
-    if (rank) {
+    if (view) {
       auto shAttr = fn.getArgAttrOfType<DenseI64ArrayAttr>(i, "cpu.shape");
       auto stAttr = fn.getArgAttrOfType<DenseI64ArrayAttr>(i, "cpu.strides");
       bool dense = shAttr && stAttr && shAttr.size() == stAttr.size();
@@ -4416,6 +4397,13 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
         }
       }
       SmallVector<std::string> shape, axes;
+      // The host ABI carries a scalar-shaped view as a pointer with no
+      // strides. Its physical Weft view has one element, addressed at zero.
+      if (rank == 0) {
+        shape.push_back("1");
+        auto axis = dimNames.try_emplace({"__scalar_view", 0}, dimNames.size() + 1);
+        axes.push_back(std::to_string(axis.first->second));
+      }
       std::map<std::string, unsigned> occurrences;
       auto *labels = abi[i].getAsObject()->getArray("dims");
       for (int64_t j = 0; j < rank; ++j) {
