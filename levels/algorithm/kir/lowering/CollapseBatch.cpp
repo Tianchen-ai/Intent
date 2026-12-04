@@ -96,7 +96,20 @@ public:
     bool scalarView = llvm::any_of(packed, [](Value v) {
       return cast<MemRefType>(v.getType()).getRank() == 0;
     });
-    if (prefix.empty() && scalarView) {
+    // Carry aggregate reductions unchanged inside a single owner. Their
+    // component-wise state need not acquire a tensor dimension.
+    auto aggregateReduction = [&] {
+      return fn
+          .walk([](Operation *op) {
+            return named(op, "kir.reduce") &&
+                           isa<TupleType, intentdsl::kir::RecordType>(
+                               op->getResult(0).getType())
+                       ? WalkResult::interrupt()
+                       : WalkResult::advance();
+          })
+          .wasInterrupted();
+    };
+    if (prefix.empty() && (scalarView || aggregateReduction())) {
       if (!addSingleOwner())
         return false;
     } else if (!rewriteBlock(fn.front()))
