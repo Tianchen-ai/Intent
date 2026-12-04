@@ -651,7 +651,8 @@ def test_weft_attention_uses_runtime_dv_loop():
         assert "weft_kernel_take_status" not in vector["host"]
 
 
-def test_streamed_f16_attention_cost_uses_effective_matrix_isa():
+@pytest.mark.parametrize("dtype", ("f16", "f32"))
+def test_streamed_attention_cost_uses_effective_matrix_isa(dtype):
     from examples import attention_unscaled_max
 
     library, Compiler = _require_compiler()
@@ -661,14 +662,14 @@ def test_streamed_f16_attention_cost_uses_effective_matrix_isa():
     options = dict(arch="x86_64", vector_bits=512, workers=8, calibration="x86",
                    l1_cache_bytes=49152, l2_cache_bytes=2097152, avx512_fp16=True,
                    weft_version="0.2.0", weft_brgemm_available=True,
-                   weft_brgemm_runtime="SEQ", weft_brgemm_f16=True,
+                   weft_brgemm_runtime="SEQ", weft_brgemm_f16=True, weft_brgemm_f32=True,
                    arguments=arguments + [dict(scalar=0.125)])
-    source = I.canonical_ir(attention_unscaled_max, dimensions={"Element": "f16", "*B": (2,)})
+    source = I.canonical_ir(attention_unscaled_max, dimensions={"Element": dtype, "*B": (2,)})
     with Compiler(library) as base:
         for tile_f16 in (False, True):
             with base.derive({"exits": {"weft": {"options": dict(options, amx_fp16=tile_f16)}}}) as cc:
                 ir = cc.compile(source, exit="weft", through="cpu@tasked", text=True)
-                assert (b'cpu.panel_engine = "exits/weft::onednn-brgemm-f16"' in ir) == tile_f16
+                assert (b"cpu.panel_engine" in ir) == (tile_f16 and dtype == "f16")
 
 
 def test_gemm_nt_tls_panel_streaming_and_weft_assume_bounds():

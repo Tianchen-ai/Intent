@@ -83,7 +83,7 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
 } // namespace
 void ownerCost(Unit &u) {
   u.costModels.push_back(
-      {{"ordered-tasks", u.qualify("ordered-owners"), "12",
+      {{"ordered-tasks", u.qualify("ordered-owners"), "13",
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -173,28 +173,33 @@ void ownerCost(Unit &u) {
                               : std::nullopt;
             auto value = dot ? intentdsl::cpu::orderedValuePanel(*o, *f, *dot)
                              : std::nullopt;
-            // Streamed FP16 BRGEMM without AMX-FP16 widens to FP32 vector FMAs.
-            // rateVal already accounts for their full SIMD throughput.
-            bool vectorF16 = dot && dot->element.isF16() && rm->orderedDotTokens &&
-                             !ctx.target.features.count("amx_fp16");
-            double matrixWidth = vectorF16 ? 1 : std::min<int64_t>(batch, 16);
+            unsigned operandBytes =
+                dot ? dot->element.getIntOrFloatBitWidth() / 8 : 0;
+            // The vector rate includes all FP32 FMA lanes. Credit hardware
+            // matrix rows only when the operand format can use a tile dot.
+            bool vectorFma =
+                dot && rm->orderedDotTokens &&
+                (dot->element.isF32() ||
+                 (dot->element.isF16() &&
+                  !ctx.target.features.count("amx_fp16")));
+            double matrixWidth = vectorFma ? 1 : std::min<int64_t>(batch, 16);
             // Reusing both K and V across query panels requires room for
             // both tables and the score/weight streams between contractions.
             if (value && cache && cache.contains("value_width") &&
                 (prefix || !rm->orderedDotTokens) && rm->l2CacheBytes) {
               double perEntry = rm->orderedDotTokens
-                  ? sizeof(float) + sizeof(uint16_t) + 2 * sizeof(uint8_t)
-                  : 2 * (sizeof(float) + sizeof(uint16_t));
-              double operandBytes = panel->keys * double(sizeof(uint16_t)) *
-                                    (panel->depth + value->columns);
-              double workspace = batch * (panel->keys * perEntry +
-                                  panel->depth * sizeof(uint16_t) +
-                                  value->columns * sizeof(float));
-              e.terms["prefix_reuse_distance_bytes"] = {operandBytes + workspace, "B"};
+                  ? sizeof(float) + operandBytes + 2 * sizeof(uint8_t)
+                  : 2 * (sizeof(float) + operandBytes);
+              double planeBytes =
+                  panel->keys * double(operandBytes) * (panel->depth + value->columns);
+              double workspace =
+                  batch * (panel->keys * perEntry + panel->depth * operandBytes +
+                           value->columns * sizeof(float));
+              e.terms["prefix_reuse_distance_bytes"] = {planeBytes + workspace, "B"};
               // A plane revisited after a complete sweep is cold when its
               // reuse distance exceeds L2. Charge the reload per owner panel.
-              if (operandBytes + workspace > rm->l2CacheBytes)
-                *e.timeNs += (double(n) / batch) * operandBytes / bwVal;
+              if (planeBytes + workspace > rm->l2CacheBytes)
+                *e.timeNs += (double(n) / batch) * planeBytes / bwVal;
               else if (!prefix || (dot && panel->record == dot->dot))
                 sharedReadBw = intentdsl::quantity(ctx, "read_1_mid_bw", "B/ns").value_or(bwVal);
             }
@@ -220,17 +225,15 @@ void ownerCost(Unit &u) {
                 e.terms["prefix_contraction_keys"] = {keySpan, "count"};
               }
               double panels = std::ceil(double(n) / batch) * tileTrips;
-              double pack = panels * batch * panel->depth * sizeof(uint16_t);
-              // AMX reduces BF16 pairs across a complete owner tile. Every
-              // invocation pays the hardware context transition and packing.
+              double pack = panels * batch * panel->depth * operandBytes;
+              // Each BRGEMM submission pays for its worker context and panel
+              // preparation. Only VNNI layouts can consume a shared pair-pack.
               double sync =
                   intentdsl::quantity(ctx, "sync", "ns").value_or(launchVal);
               e.terms["brgemm_calls"] = {panels, "count"};
               e.terms["query_pack_bytes"] = {pack, "B"};
-              // A dense downstream tile is admitted and transposed to VNNI
-              // with scalar addressing and a padded destination. The native
-              // owner task instead keeps its transposed query panel across
-              // keys.
+              // The streamed implementation prepares each physical B tile.
+              // A reusable input in the correct layout avoids this local copy.
               if (rm->orderedDotTokens) {
                 double panelTokens = prefix ? keySpan : tokens;
                 double packedElements = panels * panelTokens * panel->depth;
@@ -267,24 +270,24 @@ void ownerCost(Unit &u) {
                       (2. * once + repeated) * sizeof(uint16_t) / bwVal + sync;
                   return double(once);
                 };
-                double keyPanelBytes = panelTokens * panel->depth * sizeof(uint16_t);
+                double keyPanelBytes = panelTokens * panel->depth * operandBytes;
                 if (dot)
                   packedElements = packingWork(dot->key, true, packedElements,
                                                keyPanelBytes);
                 e.terms["strided_pack_elements"] = {packedElements, "count"};
                 *e.timeNs += 3 * packedElements / scalarRate;
                 if (auto cols = cache.getAs<mlir::IntegerAttr>("value_width")) {
-                  // Two separately lowered vendor calls exchange FP32 scores
-                  // and BF16 weights through dense payload and validity arrays.
+                  // The two calls exchange accumulator scores and rounded
+                  // weights through dense payload and validity arrays.
                   double scoreEntries = panels * batch * panelTokens;
                   double valueEntries = panels * panelTokens * cols.getInt();
-                  double valuePanelBytes = panelTokens * cols.getInt() * sizeof(uint16_t);
+                  double valuePanelBytes = panelTokens * cols.getInt() * operandBytes;
                   if (value)
                     valueEntries = packingWork(value->read, false, valueEntries,
                                                valuePanelBytes);
                   double packedBytes =
                       2. * scoreEntries *
-                      (sizeof(float) + sizeof(uint16_t) + 2 * sizeof(uint8_t));
+                      (sizeof(float) + operandBytes + 2 * sizeof(uint8_t));
                   double gather =
                       intentdsl::quantity(ctx, "copy_gather_1_bw", "B/ns")
                           .value_or(bwVal);
@@ -297,7 +300,7 @@ void ownerCost(Unit &u) {
                   double scoreLive =
                       double(batch) * panelTokens *
                           (sizeof(float) + sizeof(uint8_t)) +
-                      batch * panel->depth * sizeof(uint16_t) + keyPanelBytes;
+                      batch * panel->depth * operandBytes + keyPanelBytes;
                   // A transformed score feeds both the maximum and the
                   // weight expression. It needs a second FP32 panel while
                   // the contraction result is still live at its producer.
@@ -307,13 +310,13 @@ void ownerCost(Unit &u) {
                   double valueLive =
                       outBytes +
                       double(batch) * panelTokens *
-                          (sizeof(uint16_t) + sizeof(uint8_t)) +
+                          (operandBytes + sizeof(uint8_t)) +
                       valuePanelBytes;
                   bool online = cache.contains("online");
                   if (prefix) {
                     // The same invocation passes a contiguous dynamic score
                     // matrix directly to max/exp/PV; no per-token-tile replay.
-                    packedBytes = scoreEntries * (sizeof(float) + sizeof(uint16_t));
+                    packedBytes = scoreEntries * (sizeof(float) + operandBytes);
                     gather = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns").value_or(bwVal);
                     scatter = intentdsl::quantity(ctx, "write_1_private_bw", "B/ns").value_or(bwVal);
                   }
@@ -331,7 +334,7 @@ void ownerCost(Unit &u) {
                     *e.timeNs += panels * outBytes * (1. / read + 1. / write);
                     e.terms["rescale_bytes"] = {2 * panels * outBytes, "B"};
                     double active =
-                        batch * tokens * (sizeof(float) + sizeof(uint16_t) + 2);
+                        batch * tokens * (sizeof(float) + operandBytes + 2);
                     double coldBytes = std::max(0., active - rm->l1CacheBytes);
                     packedBytes += 2 * panels * coldBytes;
                     // Single-use pointwise chains share one packet loop. The
