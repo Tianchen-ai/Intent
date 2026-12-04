@@ -317,8 +317,9 @@ private:
   bool access(Operation *op, bool store) {
     auto layout = op->getAttrOfType<StringAttr>("layout").getValue();
     unsigned n = prefix.size(), start = store ? 2 : 1;
-    if (layout.size() < n || llvm::any_of(op->getOperands().drop_front(start),
-                                          [&](Value v){return packed.contains(v);}))
+    if (layout.size() < n ||
+        llvm::any_of(op->getOperands().drop_front(start),
+                     [&](Value v) { return packed.contains(v); }))
       return false;
     auto leading = layout.take_front(n);
     if (leading == std::string(n, 'a')) {
@@ -397,13 +398,30 @@ private:
     }
     if (named(op, "kir.forall"))
       return loop(op);
-    if (named(op, "kir.full") && op->getNumOperands() > n) {
+    bool full = named(op, "kir.full"), reshape = named(op, "kir.reshape");
+    bool broadcast = named(op, "kir.broadcast");
+    if (n && (full || reshape || broadcast) && op->getNumOperands() > n) {
       bool matches = true;
       for (unsigned i = 0; i < n; ++i)
         matches &= isExtent(op->getOperand(i + 1), i) ||
                    literal(op->getOperand(i + 1)) == prefix[i];
       if (matches) {
-        if (!mark(op->getResult(0)) || packed.contains(op->getOperand(0)))
+        Value source = op->getOperand(0);
+        auto input = dyn_cast<RankedTensorType>(source.getType());
+        auto result = cast<RankedTensorType>(op->getResult(0).getType());
+        // Reshape preserves linear order; identical leading coordinates must
+        // span equally sized trailing slices. Broadcast uses trailing
+        // alignment.
+        if (!mark(op->getResult(0)) || (full && packed.contains(source)) ||
+            (reshape && (!packed.contains(source) || !input ||
+                         !input.hasStaticShape() || !result.hasStaticShape() ||
+                         input.getNumElements() != result.getNumElements())) ||
+            (broadcast && input &&
+             (packed.contains(source)
+                  ? input.getRank() != result.getRank()
+                  : input.getRank() > result.getRank() - int(n))) ||
+            llvm::any_of(op->getOperands().drop_front(),
+                         [&](Value v) { return packed.contains(v); }))
           return false;
         builder.setInsertionPoint(op);
         OperationState state(op->getLoc(), "kir.constant");
@@ -437,6 +455,16 @@ private:
         named(op, "kir.view_store"))
       return packed.contains(op->getOperand(0)) &&
              access(op, named(op, "kir.view_store"));
+    if (n && named(op, "kir.join")) {
+      int64_t axis = op->getAttrOfType<IntegerAttr>("axis").getInt();
+      if (axis < n ||
+          !llvm::all_of(
+              op->getOperands(), [&](Value v) { return packed.contains(v); }) ||
+          !mark(op->getResult(0)))
+        return false;
+      op->setAttr("axis", builder.getI64IntegerAttr(axis - n + 1));
+      return true;
+    }
     if (named(op, "kir.map")) {
       auto result = dyn_cast<RankedTensorType>(op->getResult(0).getType());
       if (!mark(op->getResult(0)))
@@ -445,7 +473,8 @@ private:
       for (Value v : op->getOperands()) {
         auto t = dyn_cast<RankedTensorType>(v.getType());
         int64_t operandRank = t ? t.getRank() : 0;
-        if (packed.contains(v) ? operandRank != rank : operandRank > rank - int(n))
+        if (packed.contains(v) ? operandRank != rank
+                               : operandRank > rank - int(n))
           return false;
       }
       return true;

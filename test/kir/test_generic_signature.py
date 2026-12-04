@@ -113,6 +113,41 @@ def test_empty_batch_region_fold_retains_row_reduction():
     torch.testing.assert_close(call.result(), x.softmax(0))
 
 
+@I.kernel
+def joined_rows(x: I.In[T, ("*B", "N")], bias: I.In[T, ("N",)], y: I.Out[T, ("*B", "K")]):
+    rows = I.reshape(x[..., :], x.shape)
+    y[..., :] = I.join(rows, I.broadcast(bias[:], x.shape), axis=-1)
+
+
+def test_shape_and_join_maps_preserve_batch_coordinates():
+    from test_elementwise_lowering import target_options
+
+    options = target_options("weft")
+    options["arguments"] = [
+        dict(shape=[2, 3, 7], strides=[21, 7, 1], batch_rank=2),
+        dict(shape=[7], strides=[1]),
+        dict(shape=[2, 3, 14], strides=[42, 14, 1], batch_rank=2),
+    ]
+    physical = I.canonical_ir(joined_rows, dimensions={"*B": (2, 3), "N": 7, "K": 14, "T": "f32"})
+    with Compiler(resolve_compiler_library(), {"exits": {"weft": {"options": options}}}) as cc:
+        root = cc.compile(physical, exit="weft", through="kir@canonical", text=True)
+    assert b"memref<6x7xf32," in root and b"memref<6x14xf32," in root
+    assert b'"kir.join"' in root and b"axis = 1 : i64" in root
+
+
+def test_batched_contraction_executes_after_collapse():
+    import examples
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    a = torch.randn(2, 3, 4, 7)
+    b = torch.randn(2, 3, 7, 5)
+    call = I.jit(examples.batched_gemm, backend="weft").prepare(a, b)
+    assert call.batch_shapes == ((0, (6, 4, 7)), (1, (6, 7, 5)), (2, (6, 4, 5)))
+    call.execute()
+    torch.testing.assert_close(call.result(), a @ b)
+
+
 @pytest.mark.parametrize("backend", ["weft", "mojo", "triton", "cutile"])
 def test_same_jit_accepts_different_dtypes_and_batch_strides(backend):
     import shutil
