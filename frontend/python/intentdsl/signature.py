@@ -117,7 +117,7 @@ def _kernel_decorator(fn):
             and decorator.attr == "kernel"
             and isinstance(decorator.value, ast.Name)
         ):
-            return decorator.value.id, (False, "ieee")
+            return decorator.value.id, (False, "ieee"), None
         if (
             isinstance(decorator, ast.Call)
             and isinstance(decorator.func, ast.Attribute)
@@ -142,7 +142,7 @@ def _kernel_decorator(fn):
             )
             if not valid_denormal_mode(dm):
                 raise ValueError(f"unsupported denormal_fp_math: {dm}")
-            return decorator.func.value.id, (fm, dm)
+            return decorator.func.value.id, (fm, dm), kw.get("dtype_defaults")
     raise ValueError("expected a qualified kernel decorator")
 
 
@@ -222,20 +222,15 @@ def spelling(node, owner):
 
 
 def signature(fn, symbols=None, origin=None):
-    owner = namespace(fn)
+    owner, _, default_expr = _kernel_decorator(fn)
     defaults = {}
-    for decorator in fn.decorator_list:
-        if not isinstance(decorator, ast.Call) or getattr(decorator.func, "attr", None) != "kernel":
-            continue
-        for kw in decorator.keywords:
-            if kw.arg != "dtype_defaults":
-                continue
-            if not isinstance(kw.value, ast.Dict):
-                raise ValueError("dtype_defaults requires a literal mapping of parameter names to dtypes")
-            for k, v in zip(kw.value.keys, kw.value.values):
-                if not isinstance(k, ast.Constant) or not isinstance(k.value, str) or k.value in defaults:
-                    raise ValueError("dtype_defaults requires distinct named dtype parameters")
-                defaults[k.value] = spelling(v, owner)
+    if default_expr is not None:
+        if not isinstance(default_expr, ast.Dict):
+            raise ValueError("dtype_defaults requires a literal mapping of parameter names to dtypes")
+        for key, dtype in zip(default_expr.keys, default_expr.values):
+            if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or key.value in defaults:
+                raise ValueError("dtype_defaults requires distinct named dtype parameters")
+            defaults[key.value] = spelling(dtype, owner)
     args = []
     for param in fn.args.args:
         where = diagnose(origin.at(param.annotation or param, fn.name)) if origin else nullcontext()

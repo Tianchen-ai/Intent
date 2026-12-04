@@ -10,6 +10,19 @@ from intentdsl.signature import bind_view, resolve_signature, signature
 T = I.DType("T", floating=True)
 
 
+@pytest.mark.parametrize("default", ("f16", "bf16", "f32"))
+def test_dtype_default_is_local_to_each_signature(default):
+    node = ast.parse(f"""@I.kernel(dtype_defaults={{"T": I.{default}}})
+def copy(x: I.In[T, ("N",)], y: I.Out[T, ("N",)]):
+    y[:] = x[:]
+""").body[0]
+    sig = signature(node, {"T": T})
+    assert [a["dtype"] for a in resolve_signature(sig, {"N": 3})] == [default, default]
+    bound = {}
+    bind_view(sig[0], "f64", (3,), bound)
+    assert [a["dtype"] for a in resolve_signature(sig, bound)] == ["f64", "f64"]
+
+
 @I.kernel
 def row_bias(x: I.In[T, ("*B", "N")], bias: I.In[T, ("N",)], y: I.Out[T, ("*B", "N")]):
     for row in I.parallel(x.shape[:-1]):
