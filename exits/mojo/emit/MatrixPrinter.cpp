@@ -835,14 +835,29 @@ TerminalPrinter mojoMatrixPrinter() {
                  tok = ">=";
                  break;
                }
+               auto operand = [&](unsigned i) -> std::string {
+                 std::string value = view.operand(i).str();
+                 using P = arith::CmpIPredicate;
+                 if (pred != P::ult && pred != P::ule && pred != P::ugt && pred != P::uge)
+                   return value;
+                 Type type = view.operandType(i);
+                 Type element = getElementTypeOrSelf(type);
+                 if (element.isUnsignedInteger() || element.isInteger(1))
+                   return value;
+                 if (element.isIndex())
+                   return c.file == "entry.c" ? "(uintptr_t)(" + value + ")"
+                                              : "UInt(" + value + ")";
+                 auto bits = std::to_string(element.getIntOrFloatBitWidth());
+                 if (c.file == "entry.c")
+                   return "(uint" + bits + "_t)(" + value + ")";
+                 return value + ".cast[DType.uint" + bits + "]()";
+               };
                if (c.file == "entry.c")
                  c.line("const int " + view.result(0).str() + " = (" +
-                        view.operand(0).str() + " " + tok.str() + " " +
-                        view.operand(1).str() + ");");
+                        operand(0) + " " + tok.str() + " " + operand(1) + ");");
                else
                  c.line("var " + view.result(0).str() + " = (" +
-                        view.operand(0).str() + " " + tok.str() + " " +
-                        view.operand(1).str() + ")");
+                        operand(0) + " " + tok.str() + " " + operand(1) + ")");
                return llvm::Error::success();
              });
 

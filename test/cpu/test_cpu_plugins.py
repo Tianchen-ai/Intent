@@ -200,21 +200,24 @@ def test_pack_members_threshold_matches_storage(backend, dtype):
 
 @pytest.mark.parametrize("backend", ("mojo", "weft"))
 @pytest.mark.parametrize("dtype", ("float16", "bfloat16"))
-def test_private_key_fold_with_tail_and_invalid_keys(backend, dtype):
+def test_private_key_fold_with_tail_and_invalid_keys(backend, dtype, monkeypatch):
     torch = pytest.importorskip("torch")
     if backend == "weft":
         pytest.importorskip("weft_core")
     elif not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
         pytest.skip("requires Mojo")
-    x = (torch.arange(513) % 31 - 4).to(getattr(torch, dtype)) + 0.25
-    result = torch.empty(2, 12, dtype=torch.int32)
+    monkeypatch.setenv("INTENT_CPU_THREADS", "4")
+    x = (torch.arange(8 * 8192 - 3) % 287 - 16).to(getattr(torch, dtype)) + 0.25
+    backing = torch.full((10, 256), -1, dtype=torch.int32)
+    result = backing[1:-1]
     kernel = I.jit(OBJECTS["count_partitions"], backend=backend)
-    kernel.prepare(x, span=512, outputs=result).execute()
+    kernel.prepare(x, span=8192, outputs=result).execute()
     expected = torch.stack([
-        torch.bincount(row[(row >= 0) & (row < 12)], minlength=12)
-        for row in x.long().split(512)
+        torch.bincount(row[(row >= 0) & (row < 256)], minlength=256)
+        for row in x.long().split(8192)
     ])
     torch.testing.assert_close(result, expected.int(), atol=0, rtol=0)
+    assert torch.all(backing[[0, -1]] == -1)
 
 
 @pytest.mark.parametrize("backend", ("mojo", "weft"))
