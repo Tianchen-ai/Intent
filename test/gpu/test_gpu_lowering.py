@@ -1,6 +1,7 @@
 """Minimal regression tests for audit-mig GPU correctness and legalization rules."""
 
 import intentdsl as I
+from examples._types import Float
 import json
 import os
 
@@ -751,32 +752,33 @@ def test_attention_head_specialization(backend,kv_heads):
 
 
 @pytest.mark.parametrize("exit_name", ["triton", "cutile"])
-def test_segment_panel_widens_half_features_before_sum(exit_name):
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_segment_panel_widens_half_features_before_sum(exit_name, dtype):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     pytest.importorskip("cuda.tile" if exit_name == "cutile" else "triton")
 
     @I.kernel
-    def gather_sum(table: I.In[I.f16, ("V", "D")], ids: I.In[I.i32, ("T",)],
+    def gather_sum(table: I.In[Float, ("V", "D")], ids: I.In[I.i32, ("T",)],
                    offsets: I.In[I.i32, ("O",)], out: I.Out[I.f32, ("B", "D")]):
         for row in I.parallel(out.dim(0)):
             lo = I.cast(offsets[row], I.index)
             hi = I.cast(offsets[row + 1], I.index)
             keys = ids[lo:hi]
             features = I.indices(I.domain(0, table.dim(1)))
-            values = I.gather(table, (keys[:, None], features[None, :]), True, I.f16(0))
+            values = I.gather(table, (keys[:, None], features[None, :]), True, I.cast(0.0, Float))
             out[row, :] = I.sum(I.cast(values, I.f32), axis=0)
 
-    table = torch.randn(321, 259, device="cuda", dtype=torch.float16)
+    table = torch.randn(321, 259, device="cuda", dtype=getattr(torch, dtype))
     ids = torch.arange(1905, device="cuda", dtype=torch.int32) % len(table)
     offsets = torch.arange(128, device="cuda", dtype=torch.int32) * 15
     offsets[1] = 0
     out = torch.empty((127, 259), device="cuda")
     kernel = I.jit(gather_sum, backend=exit_name, library=_require_library())
     with kernel.compilation_target(table, ids, offsets, outputs=(out,)) as compiler:
-        ir = compiler.compile(I.canonical_ir(gather_sum), exit=exit_name,
-                              through="block@realized", text=True)
+        root = I.canonical_ir(gather_sum, dimensions={"Float": {"float16": "f16", "bfloat16": "bf16"}[dtype]})
+        ir = compiler.compile(root, exit=exit_name, through="block@realized", text=True)
     assert b"block.token_span" in ir
     result = kernel(table, ids, offsets, outputs=(out,))
     expected = torch.nn.functional.embedding_bag(
