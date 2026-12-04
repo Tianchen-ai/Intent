@@ -4,9 +4,11 @@
 using namespace mlir;
 namespace intentdsl::block {
 namespace {
-Value widened(Value v) {
-  auto cast = v.getDefiningOp<arith::ExtFOp>();
-  return cast ? cast.getIn() : Value();
+// A panel product can consume binary32 directly or widened narrow inputs.
+Value panelOperand(Value v) {
+  if (!getElementTypeOrSelf(v).isF32()) return {};
+  if (auto ext = v.getDefiningOp<arith::ExtFOp>()) return ext.getIn();
+  return v;
 }
 } // namespace
 bool sharedCoordinate(Value v, BlockArgument owner, scf::ForOp loop,
@@ -112,7 +114,7 @@ std::optional<TileDot> tileDot(Operation *s, scf::ForOp loop) {
   if (!m)
     return {};
   for (unsigned j : {0u, 1u}) {
-    Value a = widened(m->getOperand(j)), b = widened(m->getOperand(1 - j));
+    Value a = panelOperand(m->getOperand(j)), b = panelOperand(m->getOperand(1 - j));
     if (a && b && a.getType() == b.getType() &&
         loop.isDefinedOutsideOfLoop(a) && b.getDefiningOp() &&
         b.getDefiningOp()->getBlock() == loop.getBody() &&
@@ -588,13 +590,13 @@ std::optional<TileAccumulate> tileAccumulate(Value v, scf::ForOp loop) {
     return {};
   for (unsigned j : {0u, 1u}) {
     auto *s = m->getOperand(j).getDefiningOp();
-    Value a = widened(m->getOperand(1 - j));
+    Value a = panelOperand(m->getOperand(1 - j));
     if (!a || !a.getDefiningOp() ||
         a.getDefiningOp()->getName().stripDialect() != "slice_read" ||
         a.getDefiningOp()->getBlock() != loop.getBody() || !s ||
         s->getName().stripDialect() != "lane_splat")
       continue;
-    Value w = widened(s->getOperand(0));
+    Value w = panelOperand(s->getOperand(0));
     if (w && w.getType() == cast<ShapedType>(a.getType()).getElementType())
       return TileAccumulate{a, w};
   }

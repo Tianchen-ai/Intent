@@ -1,6 +1,7 @@
 #include "intentdsl/levels/execution/block/ir/BucketRanges.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
+#include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/MappedProduct.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
@@ -655,6 +656,21 @@ void orderedCost(Unit &u) {
                                             ctx, "read_1_shared_bw", "B/ns")
                                             .value_or(*rate) +
                            spillBytes / *rate;
+          auto *matrix = ctx.target.services.get<intentdsl::block::MatrixTarget>();
+          if (e.timeNs && isMatrixFold && matrix && matrix->simtFoldFmas > 0 &&
+              op->getParentOfType<mlir::func::FuncOp>()->getAttrOfType<mlir::StringAttr>("kir.matmul_precision") != "high") {
+            bool simt = false;
+            for (auto loop : op->getRegion(0).front().getOps<mlir::scf::ForOp>())
+              for (auto &inst : loop.getBody()->without_terminator())
+                if (auto product = intentdsl::block::tileDot(&inst, loop))
+                  simt |= mlir::getElementTypeOrSelf(product->tokens).isF32();
+            if (simt) {
+              double pressure = std::max(1., std::max<int64_t>(16, w) * double(span.getInt()) *
+                                             foldLanes / matrix->simtFoldFmas);
+              *e.timeNs *= pressure;
+              e.terms["simt_tile_pressure"] = {pressure, "ratio"};
+            }
+          }
           return e;
         }},
        COMPILERINFRA_SOURCE});
