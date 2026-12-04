@@ -22,6 +22,24 @@ std::optional<int64_t> literal(Value value) {
   return {};
 }
 
+// A one-point domain whose induction variable is unused executes its body
+// exactly once. Keep operations in place relative to the enclosing block.
+bool inlineUnitOwner(Operation *op) {
+  if (!named(op, "kir.forall"))
+    return false;
+  auto *range = op->getOperand(0).getDefiningOp();
+  Block &body = op->getRegion(0).front();
+  if (!named(range, "kir.domain") || literal(range->getOperand(0)) != 0 ||
+      literal(range->getOperand(1)) != 1 ||
+      literal(range->getOperand(2)) != 1 || !body.getArgument(0).use_empty())
+    return false;
+  op->getBlock()->getOperations().splice(op->getIterator(), body.getOperations(),
+                                         body.begin(),
+                                         body.getTerminator()->getIterator());
+  op->erase();
+  return true;
+}
+
 // Work on a private clone. Nothing is published unless all edges, including
 // region yields and writes, agree on the new iteration space.
 class Collapse {
@@ -178,21 +196,8 @@ private:
     // empty batch. Its physical coordinate is (), so the induction variable
     // has no uses. The logical owner introduced below indexes the new axis.
     bool found = false;
-    for (Operation &op : llvm::make_early_inc_range(fn.front())) {
-      if (!named(&op, "kir.forall"))
-        continue;
-      Operation *range = op.getOperand(0).getDefiningOp();
-      Block &body = op.getRegion(0).front();
-      if (!named(range, "kir.domain") || literal(range->getOperand(0)) != 0 ||
-          literal(range->getOperand(1)) != 1 ||
-          literal(range->getOperand(2)) != 1 || !body.getArgument(0).use_empty())
-        continue;
-      fn.front().getOperations().splice(op.getIterator(), body.getOperations(),
-                                        body.begin(),
-                                        body.getTerminator()->getIterator());
-      op.erase();
-      found = true;
-    }
+    for (Operation &op : llvm::make_early_inc_range(fn.front()))
+      found |= inlineUnitOwner(&op);
     return found;
   }
 
@@ -600,6 +605,10 @@ struct CollapseBatch : PassWrapper<CollapseBatch, OperationPass<ModuleOp>> {
 } // namespace
 
 namespace intentdsl {
+void foldUnitOwners(func::FuncOp fn) {
+  fn.walk<WalkOrder::PostOrder>([](Operation *op) { inlineUnitOwner(op); });
+}
+
 void addBatchBinding(OpPassManager &pm, const TargetProfile &p,
                      bool emptyPack) {
   auto *facts = p.services.get<CallFacts>();
@@ -618,7 +627,10 @@ void addBatchBinding(OpPassManager &pm, const TargetProfile &p,
     pm.addPass(std::make_unique<CollapseBatch>(facts));
 }
 void registerCollapseBatch(compilerinfra::Unit &u) {
-  u.contributions.push_back({{"collapse-batch", "kir@canonical",
+  // At import, the KIR still distinguishes an explicit zero-rank iteration
+  // from an elementwise full-view program. Canonical KIR can then fold any
+  // unbound, degenerate loops even when this contribution is disabled.
+  u.contributions.push_back({{"collapse-batch", "kir@imported",
                               [](OpPassManager &pm, const TargetProfile &p) {
                                 addBatchBinding(pm, p, false);
                                 return llvm::Error::success();

@@ -19,6 +19,7 @@ using namespace compilerinfra;
 using namespace mlir;
 namespace intentdsl {
 void registerCollapseBatch(compilerinfra::Unit &);
+void foldUnitOwners(func::FuncOp);
 void addBatchBinding(OpPassManager &, const TargetProfile &, bool emptyPack);
 LogicalResult verifyStructuredKernel(func::FuncOp);
 LogicalResult verifyRowComputation(func::FuncOp fn, Block &row, ValueRange captures, unsigned domainIndex, StringRef dialect, bool canonical) {
@@ -401,6 +402,7 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
   void runOnOperation() final {
     auto *ctx = &getContext();
     for(auto fn:getOperation().getOps<func::FuncOp>()) {
+      intentdsl::foldUnitOwners(fn);
       auto configured =
           policy.explicitFastMath || target->numerical.explicitFastMath;
       bool strict = fn->hasAttr("kir.strict_numerics") ||

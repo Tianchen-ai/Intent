@@ -40,9 +40,13 @@ def test_specialized_owner_domain_and_dtype(batch, dtype):
     with Compiler(resolve_compiler_library()) as cc:
         for kernel in (row_bias, clamp):
             ir = I.canonical_ir(kernel, dimensions={"T": dtype, "*B": batch, "N": 7})
-            cc.compile(ir, exit="weft", through="kir@canonical")
+            canonical = cc.compile(ir, exit="weft", through="kir@canonical", text=True)
             if kernel is row_bias:
                 assert ir.count(b'"kir.forall"') == max(1, len(batch))
+                if not batch:
+                    # Without bound layout facts the single iteration executes
+                    # in place on the physical vector. No row mask is needed.
+                    assert b'"kir.forall"' not in canonical
             assert f"memref<{''.join(str(n)+'x' for n in batch)}7x{dtype},".encode() in ir
 
 
