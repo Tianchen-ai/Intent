@@ -494,7 +494,38 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
   bufState.addAttribute("element_type", TypeAttr::get(rw.getF32Type()));
   bufState.addAttribute("role", rw.getStringAttr(role));
   bufState.addTypes(MemRefType::get({slots}, rw.getF32Type()));
+  // Further consumers can share the recorded score when every token fits.
+  // Their epilogues (including division by a previously reduced mass) stay
+  // in their original loops. Re-prove equivalence and alias safety across
+  // the full interval before introducing any stores to the private window.
+  SmallVector<RepeatedScore> extraReplays;
+  if (window) {
+    auto producer = recordOp->getParentOfType<scf::ForOp>();
+    auto firstConsumer = replayOp->getParentOfType<scf::ForOp>();
+    auto lo = getConstantIntValue(producer.getLowerBound());
+    auto hi = getConstantIntValue(producer.getUpperBound());
+    if (lo && hi && *lo >= 0 && *hi >= *lo && *hi - *lo <= slots) {
+      for (auto next : body.getOps<scf::ForOp>()) {
+        if (!firstConsumer->isBeforeInBlock(next))
+          continue;
+        auto match = repeatedScore(space, next);
+        if (match && match->record == recordOp)
+          extraReplays.push_back(*match);
+      }
+    }
+  }
   Value buf = rw.create(bufState)->getResult(0);
+  for (auto &match : extraReplays) {
+    auto next = match.second;
+    rw.setInsertionPoint(match.replay);
+    auto offset = rw.create<arith::SubIOp>(loc, next.getInductionVar(), next.getLowerBound());
+    offset->setAttr("cpu.owner_common", rw.getUnitAttr());
+    OperationState ld(loc, "cpu.buffer_load");
+    ld.addOperands({buf, offset});
+    ld.addTypes(match.replay->getResultTypes());
+    rw.replaceOp(match.replay, rw.create(ld)->getResults());
+    eraseDeadInBlock(*next.getBody(), rw);
+  }
 
   if (cached) {
     auto loop1 = recordOp->getParentOfType<scf::ForOp>();
@@ -685,6 +716,7 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
 
   Operation *localBuf = nullptr;
   Operation *scoreStore = nullptr, *scoreLoad = nullptr;
+  SmallVector<Operation *> fullWindowReads;
   auto validAccess = [&](Value buffer, Type valueType, OperandRange indices) {
     if (!localBuf || buffer != localBuf->getResult(0))
       return false;
@@ -713,10 +745,16 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
                 return WalkResult::interrupt();
               scoreStore = op;
             } else if (n == "cpu.buffer_load") {
-              if (scoreLoad || !validAccess(op->getOperand(0), op->getResult(0).getType(),
+              if (!validAccess(op->getOperand(0), op->getResult(0).getType(),
                                             op->getOperands().drop_front()))
                 return WalkResult::interrupt();
-              scoreLoad = op;
+              auto branch = op->getParentOfType<scf::IfOp>();
+              if (window && (!branch || !branch->hasAttr("cpu.window_branch")))
+                fullWindowReads.push_back(op);
+              else if (!scoreLoad)
+                scoreLoad = op;
+              else
+                return WalkResult::interrupt();
             }
             return WalkResult::advance();
           })
@@ -788,6 +826,18 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
         return branchIf.emitError(
             "window branch must return the replay and recompute fold states");
       Value lo = loop1.getLowerBound(), hi = loop1.getUpperBound();
+      for (Operation *read : fullWindowReads) {
+        auto loop = dyn_cast<scf::ForOp>(read->getParentOp());
+        auto lower = getConstantIntValue(lo), upper = getConstantIntValue(hi);
+        if (!loop || loop->getBlock() != branchIf->getBlock() ||
+            !branchIf->isBeforeInBlock(loop) || !lower || !upper || *lower < 0 ||
+            *upper < *lower || *upper - *lower > slots ||
+            !matchPattern(loop.getStep(), m_One()) ||
+            !sameBound(sameBound, lo, loop.getLowerBound()) ||
+            !sameBound(sameBound, hi, loop.getUpperBound()) ||
+            !isSubOf(read->getOperand(1), loop.getInductionVar(), lo))
+          return read->emitError("additional score consumer must read the complete resident window");
+      }
       if (!matchPattern(loop1.getStep(), m_One()) ||
           !matchPattern(thenLoop.getStep(), m_One()) ||
           !matchPattern(elseLoop.getStep(), m_One()) ||

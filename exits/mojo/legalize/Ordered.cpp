@@ -2086,9 +2086,10 @@ struct OrderedLowerer {
         if (space.hasAttr("cpu.tiled_online") && hasWideIter &&
             (vAddrBuf || valuePanel) && batch >= 2 &&
             accExtent >= 32 && accExtent % 32 == 0) {
-          if (auto parentIf = dyn_cast<scf::IfOp>(loop->getParentOp())) {
-            if (parentIf->hasAttr("cpu.window_branch") &&
-                loop->getParentRegion() == &parentIf.getThenRegion()) {
+          auto parentIf = dyn_cast<scf::IfOp>(loop->getParentOp());
+          bool replay = parentIf && parentIf->hasAttr("cpu.window_branch") &&
+                        loop->getParentRegion() == &parentIf.getThenRegion();
+          if (replay || (valuePanel && valuePanel->separate && valuePanel->add->getBlock() == loop.getBody())) {
               bool bodyOk = true;
               for (Operation &bop : loop.getBody()->without_terminator()) {
                 if (bop.getNumRegions() != 0) {
@@ -2128,7 +2129,6 @@ struct OrderedLowerer {
               if (bodyOk && wideReads == 1 && wideAdds == 1 && candVRead &&
                   (vAddrBuf || candVRead == valuePanel->read))
                 canTileReplay = true;
-            }
           }
         }
 
@@ -4121,7 +4121,7 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
             if (!op->hasAttr("flush_output_denormals"))
               return WalkResult::advance();
             return op->getName().getStringRef() == "mojo_row.c_owner_call" &&
-                           op->hasAttr("packed_values") &&
+                           op->hasAttr("brgemm") &&
                            intentdsl::cpu::allowsWorkerOutputFtz(prog, p)
                        ? WalkResult::advance()
                        : WalkResult::interrupt();
@@ -4369,6 +4369,7 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
     }
   }
 
+  std::optional<compilerinfra::IntegerRangeContext> ranges;
   bool badAddr =
       m.walk([&](Operation *op) {
          if (auto bind = op->getAttrOfType<StringAttr>("ci.implementation")) {
@@ -4388,8 +4389,9 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
            op->emitError("mojo_row.address requires i32 or i64 index_bits");
            return WalkResult::interrupt();
          }
-         if (bits.getInt() == 32 &&
-             !intentdsl::cpu::canNarrowLinearAddress(*op)) {
+         if (bits.getInt() == 32 && !ranges)
+           ranges.emplace(fn.getOperation());
+         if (bits.getInt() == 32 && !intentdsl::cpu::canNarrowLinearAddress(*op, &*ranges)) {
            op->emitError(
                "32-bit ordered address lacks a proven signed i32 range");
            return WalkResult::interrupt();

@@ -5526,6 +5526,7 @@ LogicalResult verifyWeftOrdered(ModuleOp m, const TargetProfile &p,
       prog.getRegion(1).empty())
     return prog.emitError("incomplete weft_host.owner_program regions");
 
+  std::optional<compilerinfra::IntegerRangeContext> ranges;
   bool badAddr = m.walk([&](Operation *op) {
                     if (op->getName().getStringRef() != "weft_host.address")
                       return WalkResult::advance();
@@ -5535,8 +5536,9 @@ LogicalResult verifyWeftOrdered(ModuleOp m, const TargetProfile &p,
                           "weft_host.address requires i32 or i64 index_bits");
                       return WalkResult::interrupt();
                     }
-                    if (bits.getInt() == 32 &&
-                        !intentdsl::cpu::canNarrowLinearAddress(*op)) {
+                    if (bits.getInt() == 32 && !ranges)
+                      ranges.emplace(fn.getOperation());
+                    if (bits.getInt() == 32 && !intentdsl::cpu::canNarrowLinearAddress(*op, &*ranges)) {
                       op->emitError("32-bit Weft ordered address lacks a "
                                     "proven signed i32 range");
                       return WalkResult::interrupt();

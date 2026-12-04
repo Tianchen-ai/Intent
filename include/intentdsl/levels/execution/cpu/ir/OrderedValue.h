@@ -24,13 +24,15 @@ struct OrderedValuePanel {
   mlir::Operation *add, *read;
   int64_t columns, tokens, elements;
   mlir::Value weight;
+  bool separate = false;
   bool supported(const compilerinfra::TargetProfile &profile) const {
     auto &machine = *profile.services.get<RowMachine>();
     // orderedValuePanel already verified the effective FTZ mode of the
     // multiply and its accumulator, including author and per-op overrides.
     // Streamed PV writes whole vector strips. A short or partial strip
     // cannot use this matrix implementation, even if QK is admissible.
-    return columns >= machine.orderedValueMinColumns &&
+    return (!separate || machine.separateValueProjection) &&
+           columns >= machine.orderedValueMinColumns &&
            columns % machine.orderedValueColumnMultiple == 0 &&
            (!machine.orderedDotTokens ||
             (columns >= machine.orderedDotTokens && columns % machine.orderedDotTokens == 0));
@@ -47,7 +49,15 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
   std::optional<OrderedValuePanel> result;
   auto repeated = repeatedScore(space);
   space.walk([&](scf::ForOp loop) {
-    if (repeated) {
+    bool separate = loop.getNumRegionIterArgs() == 1 &&
+                    isa<RankedTensorType>(loop.getResult(0).getType()) &&
+                    loop->getBlock() == &space.getRegion(0).front();
+    if (separate) {
+      auto peak = qk.dot->getParentOfType<scf::ForOp>();
+      if (!peak->isBeforeInBlock(loop) ||
+          detail::staticIndexValue(loop.getUpperBound(), facts) != qk.tokens)
+        return;
+    } else if (repeated) {
       if (loop != repeated->second)
         return;
     } else {
@@ -56,13 +66,13 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
           loop->getParentRegion() != &branch.getThenRegion())
         return;
     }
-    if (result || loop.getNumRegionIterArgs() != 2 ||
+    if (result || (!separate && loop.getNumRegionIterArgs() != 2) ||
         !matchPattern(loop.getLowerBound(), m_Zero()) ||
         !matchPattern(loop.getStep(), m_One()))
       return;
     auto *yield = loop.getBody()->getTerminator();
-    auto add = yield->getOperand(1).getDefiningOp<arith::AddFOp>();
-    auto carry = loop.getRegionIterArgs()[1];
+    auto add = yield->getOperands().back().getDefiningOp<arith::AddFOp>();
+    auto carry = loop.getRegionIterArgs().back();
     if (!add ||
         !compilerinfra::hasFastMath(add, arith::FastMathFlags::reassoc) ||
         (requiresFtz ? !intentdsl::kir::permitsBf16Dot(add)
@@ -70,7 +80,7 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
                            add, arith::FastMathFlags::contract)) ||
         !carry.hasOneUse())
       return;
-    auto *zero = loop.getInitArgs()[1].getDefiningOp();
+    auto *zero = loop.getInitArgs().back().getDefiningOp();
     if (!zero || zero->getName().stripDialect() != "lane_splat" ||
         !matchPattern(zero->getOperand(0), m_PosZeroFloat()))
       return;
@@ -99,6 +109,28 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
             !narrow.getIn().getType().isF32())
           continue;
         weight = narrow.getIn();
+      }
+      if (separate) {
+        auto div = weight.getDefiningOp<arith::DivFOp>();
+        auto *denominator = div ? div.getRhs().getDefiningOp() : nullptr;
+        if (!denominator || denominator->getBlock() != loop->getBlock() ||
+            !denominator->isBeforeInBlock(loop))
+          continue;
+        if (auto mass = dyn_cast<scf::ForOp>(denominator)) {
+          auto again = repeatedScore(space, loop);
+          if (!repeated || repeated->second != mass || !again || again->record != repeated->record)
+            continue;
+        } else if (!denominator->hasAttr("cpu.window_branch") ||
+                   llvm::none_of(*loop.getBody(), [](Operation &op) {
+                     return op.getName().getStringRef() == "cpu.buffer_load";
+                   }))
+          continue;
+        if (llvm::any_of(loop.getBody()->without_terminator(), [](Operation &op) {
+              auto kind = op.getName().stripDialect();
+              return kind != "slice_read" && kind != "buffer_load" &&
+                     kind != "lane_sum" && kind != "lane_splat" && !isMemoryEffectFree(&op);
+            }))
+          continue;
       }
       auto arg = dyn_cast<BlockArgument>(read->getOperand(0));
       auto ty = arg ? dyn_cast<MemRefType>(arg.getType()) : MemRefType{};
@@ -153,7 +185,7 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
       if (!unsafe && extent <= INT64_MAX / 2)
         result =
             OrderedValuePanel{add,       read,   *shape->back().getAsInteger(),
-                              qk.tokens, extent, weight};
+                              qk.tokens, extent, weight, separate};
     }
   });
   return result;

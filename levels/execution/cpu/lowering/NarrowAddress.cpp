@@ -19,14 +19,14 @@ Operation *findIsolatedScope(Operation *op) {
 
 } // namespace
 
-bool canNarrowLinearAddress(Operation &op) {
+bool canNarrowLinearAddress(Operation &op, const compilerinfra::IntegerRangeContext *ranges) {
   if (!isa<compilerinfra::AddressOpInterface>(&op) || !op.hasAttr("strides"))
     return false;
   compilerinfra::AddressProofOptions opts;
   opts.targetBitwidth = 32;
   opts.fallbackBitwidth = 64;
   opts.isSigned = true;
-  return compilerinfra::proveNarrowAddress(&op, opts).proven;
+  return compilerinfra::proveNarrowAddress(&op, opts, ranges).proven;
 }
 
 void narrowMaterializedAddresses(ModuleOp module) {

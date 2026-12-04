@@ -251,3 +251,25 @@ def test_interchanged_window_keeps_per_member_rounding(backend):
     expected = lhs.float() @ rhs.half().float()
     kernel = I.jit(OBJECTS["mamba_chunk_state"], backend=backend)
     torch.testing.assert_close(kernel.run(basis, x, dt, decay), expected, atol=3e-6, rtol=2e-5)
+
+
+@pytest.mark.parametrize("backend", ("mojo", "weft"))
+def test_divide_probabilities_before_value_projection(backend, monkeypatch):
+    torch = pytest.importorskip("torch")
+    if backend == "weft":
+        pytest.importorskip("weft_core")
+    elif not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    monkeypatch.setenv("INTENT_CPU_THREADS", "4")
+    q = torch.zeros(1, 4, 128, 128)
+    k = torch.zeros_like(q[:, :1])
+    v = torch.full_like(k, 2.0e38)
+    slopes = torch.zeros(4)
+    kernel = I.jit(OBJECTS["alibi_attention"], backend=backend)
+    # Moving the division after the dot would overflow after the second key.
+    result = kernel.run(q, k, v, slopes, 1.0)
+    torch.testing.assert_close(result, v.expand_as(q), rtol=5e-6, atol=0)
+    v[:, :, -1, 0] = float("inf")
+    result = kernel.run(q, k, v, slopes, 1.0)
+    assert result[:, :, :-1, 0].isnan().all()
+    assert result[:, :, -1, 0].isposinf().all()

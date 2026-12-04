@@ -27,7 +27,8 @@ inline mlir::scf::ForOp returnedScoreFold(mlir::scf::YieldOp yield) {
   return fold;
 }
 
-inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space) {
+inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
+                                                  mlir::scf::ForOp consumer = {}) {
   using namespace mlir;
   auto &bb = space.getRegion(0).front();
   auto loops = llvm::to_vector(bb.getOps<scf::ForOp>());
@@ -265,6 +266,8 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space) {
 
     for (size_t j = i + 1; j < loops.size(); ++j) {
       auto b = loops[j];
+      if (consumer && consumer != b)
+        continue;
       if (!matchPattern(b.getStep(), m_One()) ||
           !sameExpr(sameExpr, a.getLowerBound(), b.getLowerBound(), nullptr,
                     nullptr, Value{}, Value{}) ||

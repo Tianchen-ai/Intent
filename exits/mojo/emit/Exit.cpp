@@ -73,6 +73,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   // The wide replay loop groups 16-lane chunks in pairs and stages
   // values larger than a single 32-element register block.
   caps->orderedValueMinColumns = 64;
+  caps->separateValueProjection = true;
   caps->orderedValueColumnMultiple = 32;
   caps->workers = *workers;
   int64_t v = *bits / 32;
