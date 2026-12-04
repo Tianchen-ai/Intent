@@ -758,6 +758,11 @@ struct RowLowerer {
               makeOp(b, loc, "scalar_cast", {ordIdx}, {b.getI32Type()})
                   ->getResult(0);
           vals.map(v.getResult(0), res);
+        } else if (n == "and" || n == "xor") {
+          Value lhs = vals.lookup(v.getOperand(0)), rhs = vals.lookup(v.getOperand(1));
+          Value result = n == "and" ? b.create<arith::AndIOp>(loc, lhs, rhs).getResult()
+                                    : b.create<arith::XOrIOp>(loc, lhs, rhs).getResult();
+          vals.map(v.getResult(0), result);
         } else if (n == "shr" || n == "shl" || n == "add") {
           Value lhs = vals.lookup(v.getOperand(0)),
                 rhs = vals.lookup(v.getOperand(1));

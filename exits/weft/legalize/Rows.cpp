@@ -3025,8 +3025,9 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
             TaskTerm rGlob = rb.bin("add", rb.origin, rowIv, "index");
             TaskTerm rOff = rb.bin("mul", rGlob, rb.columns, "index");
             rhs = rb.castOp(rb.bin("add", rOff, jIv, "index"), "si32");
-          } else if (n == "add" || n == "shr" || n == "shl") {
-            rhs = rb.bin(n, a(v, 0), a(v, 1), "si32");
+          } else if (n == "add" || n == "shr" || n == "shl" ||
+                     n == "and" || n == "xor") {
+            rhs = rb.bin(n, a(v, 0), a(v, 1), a(v, 0).type);
           } else if (n == "scan_sum") {
             unsigned sl = scanSlot(v.getResult(0));
             TaskTerm in = a(v, 0);
