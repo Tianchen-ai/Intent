@@ -240,6 +240,15 @@ const MatrixTile *findMatrixTile(Operation *domain, ArrayRef<int64_t> dims,
   }
   return nullptr;
 }
+bool simtF32Contract(Operation *domain, int64_t, const CallFacts &) {
+  auto fn = domain->getParentOfType<func::FuncOp>();
+  if (fn->getAttrOfType<StringAttr>("kir.matmul_precision") == "high") return false;
+  return domain->walk([](Operation *op) {
+    return op->getName().stripDialect() == "contract" &&
+                   cast<MemRefType>(op->getOperand(0).getType()).getElementType().isF32()
+               ? WalkResult::interrupt() : WalkResult::advance();
+  }).wasInterrupted();
+}
 bool supportsMatrixTile(Operation *domain, Attribute choice,
                         const compilerinfra::TargetProfile &profile) {
   auto dims = dyn_cast_or_null<DenseI64ArrayAttr>(choice);

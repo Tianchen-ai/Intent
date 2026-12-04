@@ -17,6 +17,7 @@ void matrixCost(Unit &u) {
           bool isSplitLib = tile.size() == 4 && tile[3] == 2;
           double tm = tile[0], tn = tile[1], tk = tile[2];
           bool records = false, nativeNarrow = false;
+          bool simt = intentdsl::block::simtF32Contract(op, tk, *f);
           double recordBytes = 144.0, recordElems = 256.0;
           double lhsElemBytes = 2.0, outElemBytes = 2.0;
           const intentdsl::kir::QuantFormatSpec *qSpec = nullptr;
@@ -210,7 +211,7 @@ void matrixCost(Unit &u) {
                                        1.0 / std::max(1, qSpec->blockElements)))
               : groupedRhs
                   ? (tm * tk * 2.0 + tn * tk * groupedRhsB)
-                  : ((tm + tn) * tk * 2.0);
+                  : ((tm + tn) * tk * (simt ? sizeof(float) : 2.0));
           if (shape->routed) {
             auto fn = op->getParentOfType<mlir::func::FuncOp>();
             auto bytes = [&](unsigned slot) {
@@ -315,6 +316,14 @@ void matrixCost(Unit &u) {
             e.terms.insert(local->terms.begin(), local->terms.end());
             if (local->timeNs && e.timeNs)
               *e.timeNs += waves * panels * *local->timeNs;
+          }
+          if (e.timeNs && mt->simtTileFmas && simt) {
+            // For SIMT the live multiply-add schedule grows with the volume
+            // of the tile. Excess work spills or serializes register fragments.
+            double tileOps = tm * tn * tk + (tm + tn) * tk;
+            double pressure = std::max(1., tileOps / mt->simtTileFmas);
+            *e.timeNs *= pressure;
+            e.terms["simt_tile_pressure"] = {pressure, "ratio"};
           }
           return e;
         }},

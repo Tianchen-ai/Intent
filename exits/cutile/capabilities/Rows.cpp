@@ -160,6 +160,14 @@ capabilities(const llvm::json::Object &options) {
     tile.pipelineResidentCTAs =
         native->getAsObject()->getInteger("occupancy").value_or(1);
   }
+  // IEEE f32 issues scalar FMAs. Keep an operand panel and its accumulator
+  // fragment resident together, instead of using a deep Tensor Core tile.
+  if (*architecture == 120) {
+    matrix->simtTileFmas = 32 * 64 * 16;
+    matrix->simtFoldFmas = 16 * 32 * 128;
+    matrix->tiles.push_back({32, 64, 16, R"({"num_ctas":1,"occupancy":2,"opt_level":3})", "contract", 0,
+                             intentdsl::block::simtF32Contract});
+  }
   if (auto err =
           profile.services.provide<intentdsl::block::MatrixTarget>(matrix))
     return std::move(err);

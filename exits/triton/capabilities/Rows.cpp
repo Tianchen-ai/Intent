@@ -102,6 +102,14 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
         {64, 128, 128, R"({"num_warps":8,"num_stages":2})", "scaled_contract"},
         {128, 128, 128, R"({"num_warps":8,"num_stages":2})", "scaled_contract"}};
 
+  // IEEE f32 issues scalar FMAs. Keep an operand panel and its accumulator
+  // fragment resident together, instead of using a deep Tensor Core tile.
+  if (*arch == 120) {
+    matrix->simtTileFmas = 64 * 64 * 16;
+    matrix->simtFoldFmas = 64 * 32 * 128;
+    matrix->tiles.push_back({64, 64, 16, R"({"num_warps":4,"num_stages":2})", "contract", 0,
+                             intentdsl::block::simtF32Contract});
+  }
   if (auto err =
           profile.services.provide<intentdsl::block::MatrixTarget>(matrix))
     return std::move(err);

@@ -16,7 +16,10 @@ struct MatrixTile {
   // Explicit residency requested from a native asynchronous tile scheduler.
   unsigned pipelineResidentCTAs = 0;
 };
+bool simtF32Contract(mlir::Operation *domain, int64_t depth, const CallFacts &facts);
 struct MatrixTarget {
+  int64_t simtTileFmas = 0;
+  int64_t simtFoldFmas = 0;
   std::vector<MatrixTile> tiles;
   std::string estimate;
   std::map<std::string, std::vector<std::string>> implementations;
