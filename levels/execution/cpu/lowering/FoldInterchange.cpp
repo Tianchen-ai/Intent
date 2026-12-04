@@ -1,5 +1,6 @@
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
@@ -11,10 +12,11 @@
 namespace intentdsl::cpu {
 using namespace mlir;
 namespace {
-// Interchange a loop over buckets and a guarded fold over samples. Each
-// sample addresses at most one bucket. The order of updates to that bucket
-// is unchanged, even for a non-associative combine or a weighted update.
-void interchange(scf::ForOp bins, const CallFacts &facts) {
+// Distribute independent folds into an initialized destination. A keyed
+// update visits only its matching bucket. A dense update can hoist a
+// shared sample projection outside the vectorizable member loop. Each
+// destination still observes the original sequence of updates.
+void interchange(scf::ForOp bins, const CallFacts &facts, int64_t vectorBits) {
   if (bins->getParentOp()->getName().getStringRef() != "cpu.owner_space" ||
       bins.getNumResults() || !matchPattern(bins.getLowerBound(), m_Zero()) ||
       !matchPattern(bins.getStep(), m_One()))
@@ -42,8 +44,6 @@ void interchange(scf::ForOp bins, const CallFacts &facts) {
   auto choice =
       body->getTerminator()->getOperand(0).getDefiningOp<arith::SelectOp>();
   auto carry = fold.getRegionIterArgs()[0];
-  if (!choice || choice.getFalseValue() != carry)
-    return;
   auto bin = bins.getInductionVar();
   auto equal = [&](auto &&self, Value condition) -> arith::CmpIOp {
     if (auto cmp = condition.getDefiningOp<arith::CmpIOp>();
@@ -57,10 +57,12 @@ void interchange(scf::ForOp bins, const CallFacts &facts) {
     }
     return {};
   };
-  auto cmp = equal(equal, choice.getCondition());
-  if (!cmp || cmp->getBlock() != body)
-    return;
-  Value key = cmp.getLhs() == bin ? cmp.getRhs() : cmp.getLhs();
+  auto cmp = choice && choice.getFalseValue() == carry
+                 ? equal(equal, choice.getCondition())
+                 : arith::CmpIOp();
+  Value key;
+  if (cmp && cmp->getBlock() == body)
+    key = cmp.getLhs() == bin ? cmp.getRhs() : cmp.getLhs();
 
   auto arg = dyn_cast<BlockArgument>(store.getMemref());
   auto fn = bins->getParentOfType<func::FuncOp>();
@@ -92,6 +94,7 @@ void interchange(scf::ForOp bins, const CallFacts &facts) {
       return;
   }
   DenseSet<Value> depends{bin, carry};
+  bool expensiveProjection = false, contiguousRead = false;
   for (auto &op : body->without_terminator()) {
     if (auto load = dyn_cast<memref::LoadOp>(op)) {
       auto input = dyn_cast<BlockArgument>(load.getMemref());
@@ -102,14 +105,29 @@ void interchange(scf::ForOp bins, const CallFacts &facts) {
       auto g = record ? record->getInteger("alias_group") : std::nullopt;
       if (!g || *g < 0 || g == group)
         return;
+      if (!load.getIndices().empty() && load.getIndices().back() == bin) {
+        auto *s = record->getArray("strides");
+        contiguousRead |= s && !s->empty() && s->back().getAsInteger() == 1;
+      }
     } else if (op.getNumRegions() || !isMemoryEffectFree(&op))
       return;
     if (llvm::any_of(op.getOperands(),
-                     [&](Value v) { return depends.contains(v); }))
+                     [&](Value v) { return depends.contains(v); })) {
       depends.insert(op.getResults().begin(), op.getResults().end());
+    } else if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::TanhOp>(op)) {
+      expensiveProjection = true;
+    }
   }
-  if (depends.contains(key))
+  if (key && depends.contains(key))
     return;
+  if (!key) {
+    Type element = store.getValue().getType();
+    if (!expensiveProjection || !contiguousRead || !vectorBits ||
+        !element.isIntOrFloat() || strides->back().getAsInteger() != 1 ||
+        upper.getZExtValue() <
+            llvm::divideCeil(vectorBits, element.getIntOrFloatBitWidth()))
+      return;
+  }
 
   OpBuilder b(bins);
   Location loc = bins.getLoc();
@@ -126,6 +144,26 @@ void interchange(scf::ForOp bins, const CallFacts &facts) {
   b.setInsertionPointToStart(samples.getBody());
   IRMapping map;
   map.map(fold.getInductionVar(), samples.getInductionVar());
+  if (!key) {
+    for (auto &op : body->without_terminator())
+      if (llvm::none_of(op.getResults(),
+                        [&](Value v) { return depends.contains(v); }))
+        b.clone(op, map);
+    auto members = b.create<scf::ForOp>(loc, bins.getLowerBound(),
+                                        bins.getUpperBound(), bins.getStep());
+    b.setInsertionPointToStart(members.getBody());
+    address.back() = members.getInductionVar();
+    map.map(bin, address.back());
+    map.map(carry, b.create<memref::LoadOp>(loc, arg, address));
+    for (auto &op : body->without_terminator())
+      if (llvm::any_of(op.getResults(),
+                       [&](Value v) { return depends.contains(v); }))
+        b.clone(op, map);
+    Value update = map.lookupOrDefault(body->getTerminator()->getOperand(0));
+    b.create<memref::StoreOp>(loc, update, arg, address);
+    bins.erase();
+    return;
+  }
   auto materialize = [&](auto &&self, Value v) -> Value {
     if (auto mapped = map.lookupOrNull(v))
       return mapped;
@@ -149,16 +187,21 @@ void interchange(scf::ForOp bins, const CallFacts &facts) {
   bins.erase();
 }
 
-struct KeyedFoldPass : PassWrapper<KeyedFoldPass, OperationPass<ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(KeyedFoldPass)
+struct FoldInterchangePass
+    : PassWrapper<FoldInterchangePass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldInterchangePass)
   const CallFacts *facts;
-  explicit KeyedFoldPass(const CallFacts *facts) : facts(facts) {}
+  int64_t vectorBits;
+  FoldInterchangePass(const CallFacts *facts, int64_t vectorBits)
+      : facts(facts), vectorBits(vectorBits) {}
   void runOnOperation() final {
-    getOperation().walk([&](scf::ForOp loop) { interchange(loop, *facts); });
+    getOperation().walk(
+        [&](scf::ForOp loop) { interchange(loop, *facts, vectorBits); });
   }
 };
 } // namespace
-void addKeyedFoldPass(OpPassManager &pm, const CallFacts *facts) {
-  pm.addPass(std::make_unique<KeyedFoldPass>(facts));
+void addFoldInterchangePass(OpPassManager &pm, const CallFacts *facts,
+                            int64_t vectorBits) {
+  pm.addPass(std::make_unique<FoldInterchangePass>(facts, vectorBits));
 }
 } // namespace intentdsl::cpu

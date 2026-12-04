@@ -557,8 +557,32 @@ bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
     if (isRed && llvm::is_contained(bop.getOperands(), out.iterArg))
       return false;
     if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
-      if (writtenViews.contains(ld.getMemref()))
-        return false;
+      if (writtenViews.contains(ld.getMemref())) {
+        // The contiguous store checks below guarantee distinct lanes.
+        // A read at the identical coordinates is a pointwise update; a
+        // shifted read might observe another iteration's store.
+        auto capture = dyn_cast<BlockArgument>(ld.getMemref());
+        auto attr = fn->getAttrOfType<StringAttr>("kir.abi");
+        if (!capture || capture.getOwner() != &fn.front() || !attr)
+          return false;
+        auto abi = llvm::json::parse(attr.getValue());
+        if (!abi) {
+          llvm::consumeError(abi.takeError());
+          return false;
+        }
+        auto *slots = abi->getAsArray();
+        if (!slots || slots->size() <= capture.getArgNumber())
+          return false;
+        auto *slot = (*slots)[capture.getArgNumber()].getAsObject();
+        // Independent Out storage cannot alias another argument. An InOut
+        // input can share its physical storage with another readable view.
+        if (!slot || slot->getString("direction") != "Out")
+          return false;
+        for (auto store : loop.getBody()->getOps<memref::StoreOp>())
+          if (store.getMemref() == ld.getMemref() &&
+              !llvm::equal(ld.getIndices(), store.getIndices()))
+            return false;
+      }
       Value mem = ld.getMemref();
       if (!isa<BlockArgument>(mem))
         return false;

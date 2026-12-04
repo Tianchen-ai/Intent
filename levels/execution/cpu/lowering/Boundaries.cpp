@@ -24,7 +24,7 @@ namespace intentdsl::cpu {
 void useCarryStorage(OpPassManager &, const CallFacts &);
 void addOwnerCanonicalizePass(OpPassManager &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *);
-void addKeyedFoldPass(OpPassManager &, const CallFacts *);
+void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
                          StringRef storage, StringRef taskOp,
                          bool logicalBody) {
@@ -665,11 +665,13 @@ void bind(Unit &u) {
         }},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
-      {{"keyed-fold-interchange",
+      {{"fold-interchange",
         "cpu@vectorized",
         [](OpPassManager &pm, const TargetProfile &p) {
-          if (auto *facts = p.services.get<intentdsl::CallFacts>())
-            intentdsl::cpu::addKeyedFoldPass(pm, facts);
+          if (auto *facts = p.services.get<intentdsl::CallFacts>()) {
+            auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
+            intentdsl::cpu::addFoldInterchangePass(pm, facts, machine ? machine->vectorBits : 0);
+          }
           return llvm::Error::success();
         }},
        COMPILERINFRA_SOURCE});

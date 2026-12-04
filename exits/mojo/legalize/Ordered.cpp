@@ -21,6 +21,7 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include <cmath>
@@ -2024,6 +2025,26 @@ struct OrderedLowerer {
         if (!fringe && !vecActive && lanes.size() == 1 &&
             tryLowerVectorizedInnerLoop(loop, lanes[0]))
           continue;
+        auto lower = getConstantIntValue(loop.getLowerBound());
+        auto upper = getConstantIntValue(loop.getUpperBound());
+        if (!fringe && !inInnerVecLoop && lanes.size() > 1 &&
+            !loop.getNumResults() && loop->hasAttr("cpu.simd_inner_loop") &&
+            lower && upper && *upper >= *lower &&
+            uint64_t(*upper) - uint64_t(*lower) >=
+                uint64_t(intentdsl::cpu::innerSimdWidth(loop, vectorBits))) {
+          // Each owner writes a disjoint row. Vectorize the contiguous member
+          // updates even when the scheduler groups multiple owners in a task.
+          visitUsedValuesDefinedAbove(loop.getRegion(), loop.getRegion(),
+              [&](OpOperand *use) { materializeScalarLanes(use->get(), lanes); });
+          for (Value v : loop->getOperands())
+            materializeScalarLanes(v, lanes);
+          if (tryLowerVectorizedInnerLoop(loop, lanes.front())) {
+            for (auto &lane : llvm::drop_begin(lanes))
+              if (!tryLowerVectorizedInnerLoop(loop, lane))
+                return loop.emitOpError("inconsistent owner SIMD geometry");
+            continue;
+          }
+        }
         materializeScalarLanes(loop.getLowerBound(), lanes);
         materializeScalarLanes(loop.getUpperBound(), lanes);
         materializeScalarLanes(loop.getStep(), lanes);

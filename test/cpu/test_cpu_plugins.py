@@ -231,3 +231,23 @@ def test_shared_binary64_row_reduction(backend, monkeypatch):
     with kernel.compilation_target(x) as compiler:
         ir = compiler.compile(kernel.root, exit=backend, through="cpu@formed", text=True)
     assert b'axes = array<i64: 0>' in ir
+
+
+@pytest.mark.parametrize("backend", ("mojo", "weft"))
+def test_interchanged_window_keeps_per_member_rounding(backend):
+    torch = pytest.importorskip("torch")
+    if backend == "weft":
+        pytest.importorskip("weft_core")
+    elif not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    rng = torch.Generator().manual_seed(19)
+    basis = torch.randn(1, 14, 1, 19, dtype=torch.float16, generator=rng)
+    x = torch.randn(1, 14, 2, 3, dtype=torch.float16, generator=rng)
+    dt = torch.rand(1, 2, 2, 7, generator=rng)
+    decay = torch.rand(dt.shape, generator=rng)
+    scale = (decay[..., -1:] - decay).clamp_max(0).exp() * dt
+    rhs = basis.reshape(1, 2, 1, 7, 19).float() * scale.transpose(1, 2)[..., None]
+    lhs = x.reshape(1, 2, 7, 2, 3).permute(0, 1, 3, 4, 2)
+    expected = lhs.float() @ rhs.half().float()
+    kernel = I.jit(OBJECTS["mamba_chunk_state"], backend=backend)
+    torch.testing.assert_close(kernel.run(basis, x, dt, decay), expected, atol=3e-6, rtol=2e-5)
