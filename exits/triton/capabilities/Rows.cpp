@@ -40,6 +40,7 @@ std::string probeCudaCalibration() {
 } // namespace
 llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   TargetProfile profile;
+  profile.features.insert("native-binary64-math");
   auto arch = options.getInteger("sm");
   if (!arch) {
     if (auto err = intentdsl::bindMathOptions(profile, options))

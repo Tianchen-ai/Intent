@@ -2387,7 +2387,8 @@ void bind(Unit &unit) {
               auto indices = p.services.get<intentdsl::cutile::ArrayIndices>();
               if (!indices)
                 return llvm::createStringError("missing array profile");
-              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::CuTile);
+              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::CuTile,
+                                                   p.features.count("native-binary64-math"));
               pm.addPass(std::make_unique<Lower>(*indices,*p.services.get<intentdsl::CallFacts>()));
             }
             return llvm::Error::success();

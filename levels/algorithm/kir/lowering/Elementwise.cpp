@@ -296,7 +296,8 @@ struct ScalarBuilder {
 struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Legalize)
   MathTarget target;
-  explicit Legalize(MathTarget target) : target(target) {}
+  bool nativeBinary64;
+  Legalize(MathTarget target, bool nativeBinary64) : target(target), nativeBinary64(nativeBinary64) {}
   void runOnOperation() final {
     getContext().loadDialect<arith::ArithDialect, math::MathDialect>();
     if (auto name = erfcName(target); !name.empty())
@@ -314,12 +315,15 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
           return llvm::is_contained(ArrayRef<StringRef>{"cast", "add", "sub", "mul", "fdiv",
                                                         "maximum", "minimum", "maximum_num",
                                                         "select", "sqrt", "rsqrt", "exp"}, name);
-        if (t.isF64())
-          return (target == MathTarget::Triton || target == MathTarget::CuTile) &&
+        if (t.isF64() && nativeBinary64 && spec != std::end(entries)) {
+          // Use dtype-preserving arithmetic or a registered native math op.
+          // The portable polynomial path is calibrated only for binary32.
+          return spec->standard.starts_with("arith.") ||
+                 (spec->standard.starts_with("math.") && !spec->native[unsigned(target)].empty()) ||
                  llvm::is_contained(ArrayRef<StringRef>{
-                     "cast", "add", "sub", "mul", "fdiv", "maximum", "minimum",
-                     "maximum_num", "minimum_num", "select", "sqrt", "rsqrt",
-                     "exp", "exp2", "log", "log2", "eq", "ne", "gt", "ge", "lt", "le"}, name);
+                     "cast", "mask", "eq", "ne", "gt", "ge", "lt", "le",
+                     "isnan", "isfinite", "isinf", "sigmoid"}, name);
+        }
         return t.isF32() || t.isF16() || t.isBF16() || t.isIndex() ||
                t.isSignlessInteger(32) || t.isSignlessInteger(16) ||
                t.isSignlessInteger(8) || t.isInteger(1) ||
@@ -405,8 +409,8 @@ void exposePanelArithmetic(func::FuncOp fn) {
   });
 }
 
-void legalizeElementwise(OpPassManager &pm, MathTarget target) {
-  pm.addPass(std::make_unique<Legalize>(target));
+void legalizeElementwise(OpPassManager &pm, MathTarget target, bool nativeBinary64) {
+  pm.addPass(std::make_unique<Legalize>(target, nativeBinary64));
 }
 StringRef weftMathKind(StringRef standardOp) {
   for (const Entry &e : entries)

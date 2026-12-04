@@ -973,7 +973,8 @@ void bind(Unit &unit) {
           [phase](OpPassManager &pm,
                   const TargetProfile &profile) -> llvm::Error {
             if (phase == "legal")
-              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Triton);
+              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Triton,
+                                                   profile.features.count("native-binary64-math"));
             if (phase == "legal")
               legalize(pm, profile);
             else {

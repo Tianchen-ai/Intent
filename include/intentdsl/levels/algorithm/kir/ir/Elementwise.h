@@ -30,7 +30,7 @@ bool selectIndexedRows(mlir::func::FuncOp, mlir::Operation *, llvm::StringRef di
                        const CallFacts *);
 void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width, MatrixFeatures, const CallFacts *, int64_t residentWidth = 0);
 enum class MathTarget { Triton, CuTile, Weft, Mojo, BangC };
-void legalizeElementwise(mlir::OpPassManager &, MathTarget);
+void legalizeElementwise(mlir::OpPassManager &, MathTarget, bool nativeBinary64 = false);
 void exposePanelArithmetic(mlir::func::FuncOp);
 void legalizeArithmetic(mlir::OpPassManager &, MathTarget);
 void legalizeArithmetic(mlir::ModuleOp, MathTarget);

@@ -102,11 +102,16 @@ def test_map_to_callable(exit_name, op, arity, src, dst):
 
 
 @pytest.mark.parametrize("exit_name", ["triton", "cutile", "weft", "mojo", "bangc"])
-def test_unsupported_math_type_at_legal(exit_name):
+def test_binary64_sin_target_capability(exit_name):
     options = target_options(exit_name)
     options["arguments"] = [dict(shape=[8], strides=[1])] * 2
     root = pointwise_ir("sin", 1, "f64", "f64")
     with compiler().derive(
         {"exits": {exit_name: {"options": options}}}
-    ) as cc, pytest.raises(ValueError, match=exit_name+"@legal"):
-        cc.compile(root, exit=exit_name, through=exit_name+"@legal")
+    ) as cc:
+        if exit_name in ("triton", "cutile"):
+            package = json.loads(cc.compile(root, exit=exit_name))
+            assert ".sin(" in package["source"]
+        else:
+            with pytest.raises(ValueError, match=exit_name+"@legal"):
+                cc.compile(root, exit=exit_name, through=exit_name+"@legal")

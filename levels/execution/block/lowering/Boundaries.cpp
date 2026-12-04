@@ -262,7 +262,7 @@ void bind(Unit &unit) {
                                 .Default(std::nullopt);
               if (!target)
                 return llvm::createStringError("unsupported block scalar target");
-              intentdsl::kir::legalizeElementwise(pm, *target);
+              intentdsl::kir::legalizeElementwise(pm, *target, profile.features.count("native-binary64-math"));
             }
             return llvm::Error::success();
           },
