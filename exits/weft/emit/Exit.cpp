@@ -142,7 +142,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
     if (options.getBoolean("grouped_i8").value_or(false) ||
         options.getBoolean("avx512_vnni").value_or(false))
       p.features.insert("avx512_vnni");
-    for (StringRef feat : {"avx512_fp16", "amx_bf16", "amx_int8"})
+    for (StringRef feat : {"avx512_fp16", "amx_fp16", "amx_bf16", "amx_int8"})
       if (options.getBoolean(feat).value_or(false))
         p.features.insert(feat.str());
 

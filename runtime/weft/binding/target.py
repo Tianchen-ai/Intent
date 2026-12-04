@@ -90,6 +90,16 @@ def discover(scope):
         ),
     )
     brg = dict(facts.get("onednn_brgemm") or {})
+    if cpu.arch == "x86_64" and brg.get("f16") and brg.get("library"):
+        # oneDNN can implement FP16 BRGEMM with widening AVX-512 FMAs.
+        # Its effective ISA also observes ONEDNN_MAX_CPU_ISA.
+        import ctypes
+
+        library = ctypes.CDLL(brg["library"])
+        isa_name = library.dnnl_cpu_isa2str
+        isa_name.restype = ctypes.c_char_p
+        effective = isa_name(library.dnnl_get_effective_cpu_isa())
+        brg["amx_fp16"] = effective.endswith((b"_amx_fp16", b"_amx_2"))
     caps = dict(facts.get("capabilities") or {})
     bits = int(t["vector_bits"] if cpu.arch == "x86_64" else t["vlen_bits"])
     vec_regs = int(
@@ -149,6 +159,7 @@ class Target:
             weft_brgemm_version=".".join(str(x) for x in ver_nums),
             weft_brgemm_f32=bool(brg.get("f32")),
             weft_brgemm_f16=bool(brg.get("f16")),
+            amx_fp16=bool(brg.get("amx_fp16")),
             weft_brgemm_bf16=bool(brg.get("bf16")),
             weft_brgemm_s8=bool(brg.get("s8")),
             weft_brgemm_u8s8=bool(brg.get("u8s8")),

@@ -83,7 +83,7 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
 } // namespace
 void ownerCost(Unit &u) {
   u.costModels.push_back(
-      {{"ordered-tasks", u.qualify("ordered-owners"), "10",
+      {{"ordered-tasks", u.qualify("ordered-owners"), "11",
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -153,11 +153,6 @@ void ownerCost(Unit &u) {
                   ? cache.getAs<mlir::IntegerAttr>("score_tile").getInt()
                   : rm->orderedDotTokens;
           bool prefix = cache && cache.contains("prefix");
-          // The streamed backend uses a sequence of hardware tiles; extra
-          // owners beyond AMX's 16 physical tile rows issue more multiplies.
-          constexpr int64_t amxTileRows = 16;
-          double matrixWidth =
-              std::min(batch, amxTileRows);
           if (panel && shared && rm->orderedDotTokens && cache &&
               cache.contains("window")) {
             auto owner = o->getRegion(0).front().getArgument(shared->axis);
@@ -178,6 +173,11 @@ void ownerCost(Unit &u) {
                               : std::nullopt;
             auto value = dot ? intentdsl::cpu::orderedValuePanel(*o, *f, *dot)
                              : std::nullopt;
+            // Streamed FP16 BRGEMM without AMX-FP16 widens to FP32 vector FMAs.
+            // rateVal already accounts for their full SIMD throughput.
+            bool vectorF16 = dot && dot->element.isF16() && rm->orderedDotTokens &&
+                             !ctx.target.features.count("amx_fp16");
+            double matrixWidth = vectorF16 ? 1 : std::min<int64_t>(batch, 16);
             // Reusing both K and V across query panels requires room for
             // both tables and the score/weight streams between contractions.
             if (value && cache && cache.contains("value_width") &&
