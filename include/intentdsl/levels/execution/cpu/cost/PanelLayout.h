@@ -11,6 +11,9 @@ inline int64_t invocationPanelElements(mlir::Operation &space,
                                        const RowMachine &machine,
                                        mlir::BlockArgument arg, int64_t tile,
                                        int64_t batch, bool transpose) {
+  // The invocation-wide pack interleaves two BF16 values per VNNI word.
+  if (!mlir::cast<mlir::MemRefType>(arg.getType()).getElementType().isBF16())
+    return 0;
   auto &record = *facts.arguments[arg.getArgNumber()].getAsObject();
   auto *shape = record.getArray("shape"), *strides = record.getArray("strides");
   auto group = record.getInteger("alias_group");

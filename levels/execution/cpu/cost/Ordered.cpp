@@ -83,7 +83,7 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
 } // namespace
 void ownerCost(Unit &u) {
   u.costModels.push_back(
-      {{"ordered-tasks", u.qualify("ordered-owners"), "11",
+      {{"ordered-tasks", u.qualify("ordered-owners"), "12",
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -241,6 +241,18 @@ void ownerCost(Unit &u) {
                     return repeated;
                   auto arg =
                       mlir::cast<mlir::BlockArgument>(read->getOperand(0));
+                  if (!dot->element.isBF16()) {
+                    // Dense BRGEMM accepts B[K,N] directly when N is unit
+                    // stride. B[N,K] still needs a local transpose per call.
+                    auto *record = f->arguments[arg.getArgNumber()].getAsObject();
+                    auto *strides = record ? record->getArray("strides") : nullptr;
+                    if (!transpose && strides && !strides->empty() &&
+                        strides->back().getAsInteger() == 1) {
+                      privateBytes = 0.;
+                      return 0.;
+                    }
+                    return repeated;
+                  }
                   int64_t once = intentdsl::cpu::invocationPanelElements(
                       *o, *f, *rm, arg, tokens, batch, transpose);
                   if (!once)

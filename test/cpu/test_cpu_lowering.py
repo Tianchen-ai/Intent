@@ -652,19 +652,18 @@ def test_weft_attention_uses_runtime_dv_loop():
 
 
 def test_streamed_f16_attention_cost_uses_effective_matrix_isa():
-    from examples import alibi_attention
+    from examples import attention_unscaled_max
 
     library, Compiler = _require_compiler()
     q = dict(shape=[2, 32, 2048, 128], strides=[32 * 2048 * 128, 2048 * 128, 128, 1])
     kv = dict(shape=[2, 8, 2048, 128], strides=[8 * 2048 * 128, 2048 * 128, 128, 1])
-    arguments = [dict(view, alias_group=i) for i, view in
-                 enumerate((q, kv, kv, dict(shape=[32], strides=[1]), q))]
+    arguments = [dict(view, alias_group=i) for i, view in enumerate((q, kv, kv, q))]
     options = dict(arch="x86_64", vector_bits=512, workers=8, calibration="x86",
                    l1_cache_bytes=49152, l2_cache_bytes=2097152, avx512_fp16=True,
                    weft_version="0.2.0", weft_brgemm_available=True,
                    weft_brgemm_runtime="SEQ", weft_brgemm_f16=True,
                    arguments=arguments + [dict(scalar=0.125)])
-    source = I.canonical_ir(alibi_attention, dimensions={"Element": "f16", "*B": (2,)})
+    source = I.canonical_ir(attention_unscaled_max, dimensions={"Element": "f16", "*B": (2,)})
     with Compiler(library) as base:
         for tile_f16 in (False, True):
             with base.derive({"exits": {"weft": {"options": dict(options, amx_fp16=tile_f16)}}}) as cc:
