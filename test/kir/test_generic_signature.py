@@ -42,7 +42,7 @@ def test_specialized_owner_domain_and_dtype(batch, dtype):
             ir = I.canonical_ir(kernel, dimensions={"T": dtype, "*B": batch, "N": 7})
             cc.compile(ir, exit="weft", through="kir@canonical")
             if kernel is row_bias:
-                assert ir.count(b'"kir.forall"') == len(batch)
+                assert ir.count(b'"kir.forall"') == max(1, len(batch))
             assert f"memref<{''.join(str(n)+'x' for n in batch)}7x{dtype},".encode() in ir
 
 
@@ -110,6 +110,20 @@ def test_only_independent_batch_axes_are_coalesced():
                 assert jit.root.count(b'"kir.forall"') == 1
         call.execute()
         torch.testing.assert_close(call.result(), expected)
+
+
+def test_empty_batch_keeps_explicit_parallel_row():
+    import examples
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    gate = torch.linspace(-4, 4, 127).to(torch.bfloat16)
+    up = torch.linspace(2, 1, 127).to(torch.bfloat16)
+    jit = I.jit(examples.swiglu, backend="weft")
+    call = jit.prepare(gate, up)
+    assert b'"kir.forall"' in jit.root and b'layout = "ia"' in jit.root
+    call.execute()
+    torch.testing.assert_close(call.result(), torch.nn.functional.silu(gate.float()).to(gate.dtype) * up)
 
 
 def test_empty_batch_region_fold_retains_row_reduction():

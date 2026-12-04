@@ -109,7 +109,8 @@ public:
           })
           .wasInterrupted();
     };
-    if (prefix.empty() && (scalarView || aggregateReduction())) {
+    if (prefix.empty() &&
+        (inlineUnitOwners() || scalarView || aggregateReduction())) {
       if (!addSingleOwner())
         return false;
     } else if (!rewriteBlock(fn.front()))
@@ -171,6 +172,29 @@ private:
   DenseSet<std::pair<Operation *, unsigned>> indexedUses;
   SmallVector<SmallVector<Operation *>> loops;
   SmallVector<Operation *> coords;
+
+  bool inlineUnitOwners() {
+    // Keep the author's explicit single-owner computation when binding an
+    // empty batch. Its physical coordinate is (), so the induction variable
+    // has no uses. The logical owner introduced below indexes the new axis.
+    bool found = false;
+    for (Operation &op : llvm::make_early_inc_range(fn.front())) {
+      if (!named(&op, "kir.forall"))
+        continue;
+      Operation *range = op.getOperand(0).getDefiningOp();
+      Block &body = op.getRegion(0).front();
+      if (!named(range, "kir.domain") || literal(range->getOperand(0)) != 0 ||
+          literal(range->getOperand(1)) != 1 ||
+          literal(range->getOperand(2)) != 1 || !body.getArgument(0).use_empty())
+        continue;
+      fn.front().getOperations().splice(op.getIterator(), body.getOperations(),
+                                        body.begin(),
+                                        body.getTerminator()->getIterator());
+      op.erase();
+      found = true;
+    }
+    return found;
+  }
 
   bool addSingleOwner() {
     // The empty Cartesian product has exactly one point. Make that owner

@@ -788,10 +788,11 @@ class Lower(Algebra, Builder):
                 if bounds:
                     nested(())
                 else:
-                    # The Cartesian product of zero axes has one coordinate.
-                    with self.scope() as lines:
-                        nested(())
-                    self.lines.extend(lines)
+                    # An empty Cartesian product has one owner and its coordinate
+                    # is the empty tuple. Preserve the author's iteration boundary.
+                    domain = self.domain([self.literal(1)])
+                    block, _ = self.region([INDEX], lambda _: nested(()))
+                    self.emit("kir.forall", [domain], regions=[block])
                 return
         args = [self.expr(n, "index") for n in it.args]
         if name == "parallel":
