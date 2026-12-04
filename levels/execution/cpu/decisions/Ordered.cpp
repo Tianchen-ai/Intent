@@ -994,7 +994,7 @@ void ownerTasks(Unit &u) {
               !cpu::acceptsScoreTile(*p.services.get<cpu::RowMachine>(),
                                      tile.getInt(), panel->tokens, online))) ||
             (d.contains("online") &&
-             (!valuePanel || !tile || panel->tokens % tile.getInt() ||
+             (!valuePanel || valuePanel->separate || !tile || panel->tokens % tile.getInt() ||
               o->getParentOfType<func::FuncOp>()->getAttrOfType<StringAttr>(
                   "kir.normalization") != "online-eligible")) ||
             d.size() != (retained ? 4u : 3u) + 2 * brg + bool(valueWidth) +

@@ -413,7 +413,7 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                           intentdsl::cpu::acceptsPrefixContraction(
                               *op, facts, machine, reuse->axis, batch, *value);
             bool online =
-                width && value && value->supported(p) &&
+                width && value && !value->separate && value->supported(p) &&
                 machine.maxVectorElements && machine.l1CacheBytes &&
                 machine.l2CacheBytes &&
                 op->getParentOfType<func::FuncOp>()->getAttrOfType<StringAttr>(
