@@ -308,7 +308,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     cols = -2;
 
   Type f32Ty = Float32Type::get(ctx);
-  Type bf16Ty = BFloat16Type::get(ctx);
 
   SmallVector<SlotSpec, 8> slots;
   auto addArgSlot = [&](Value v, Type overrideElem, SmallVector<int64_t> dims,
@@ -413,7 +412,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                  {CoordTag::Batch, CoordTag::ChunkTimesK, CoordTag::Head,
                   CoordTag::Src},
                  {3, 1});
-      slots.push_back({{bf16Ty, {K, cols}, {3, 2}},
+      Type element = dot.getRegion(0).front().back().getOperand(0).getType();
+      slots.push_back({{element, {K, cols}, {3, 2}},
                        BaseKind::Rhs,
                        0,
                        0,
@@ -787,12 +787,10 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   Block &hostTop = prog->getRegion(1).emplaceBlock();
   b.setInsertionPointToEnd(&hostTop);
 
-  bool usesBf16Math =
-      packing == "mapped-right-per-call" || packing == "mapped-f32-panels" ||
-      (packing == "f32-panels-per-call" &&
-       argDtype(slotOf(dot.getOperand(0))) == "bf16");
-  bool usesF16Math = packing == "f32-panels-per-call" &&
-                     argDtype(slotOf(dot.getOperand(0))) == "f16";
+  bool needsWidening = packing == "mapped-right-per-call" || packing == "mapped-f32-panels" ||
+                       packing == "f32-panels-per-call";
+  bool usesBf16Math = needsWidening && argDtype(slotOf(dot.getOperand(0))) == "bf16";
+  bool usesF16Math = needsWidening && argDtype(slotOf(dot.getOperand(0))) == "f16";
   bool usesMx8Math = (packing == "decoded-f32-per-call");
   bool usesU16PackTranspose = false;
   SmallVector<Attribute, 4> quantFormatAttrs;
@@ -833,6 +831,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   hfnState.addAttribute("extents", extents);
   hfnState.addAttribute("tile", tile);
   hfnState.addAttribute("uses_bf16_math", b.getBoolAttr(usesBf16Math));
+  if (dot.walk([](arith::MinimumFOp) { return WalkResult::interrupt(); }).wasInterrupted())
+    hfnState.addAttribute("uses_minimumf", b.getUnitAttr());
   hfnState.addAttribute("uses_f16_math", b.getBoolAttr(usesF16Math));
   hfnState.addAttribute("uses_mx8_math", b.getBoolAttr(usesMx8Math));
   hfnState.addAttribute("uses_u16_pack_transpose",
@@ -1164,7 +1164,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     for (Value v : pop->getOperands().drop_back())
       opSlots.push_back(slotOf(v));
 
-    if (pk == "map-window-rhs-f32" || pk == "map-window-rhs-bf16") {
+    if (pk.starts_with("map-window-rhs-")) {
       auto outSh = argShape(slotOf(dstArg));
       int64_t H = std::max<int64_t>(1, outSh[2]);
       int64_t chunks = std::max<int64_t>(1, outSh[1]);
@@ -1190,6 +1190,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       Value groupV = hDiv(headV, hConst(hg));
 
       auto &srcBb = pop->getRegion(0).front();
+      Type inputElement = srcBb.getArgument(0).getType();
       Operation *term = srcBb.getTerminator();
       llvm::DenseSet<Value> dependsOnCol{srcBb.getArgument(0)};
       bool hasStage1Transcendental = false;
@@ -1237,7 +1238,12 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
           hostArgs[opSlots[2]],
           idxVal(2, {batchV, headV, chunkV, hConst(K - 1)}), f32Ty,
           srcBb.getArgument(3).getType());
-      Type dstElemTy = pk == "map-window-rhs-f32" ? f32Ty : u16Ty;
+      Type dstElemTy = pk == "map-window-rhs-f32" ? f32Ty : term->getOperand(0).getType();
+      auto projected = [&](Value v) -> Value {
+        if (dstElemTy.isF32() && v.getType().isF16())
+          return b.create<arith::ExtFOp>(loc, dstElemTy, v);
+        return v;
+      };
       if (canFissionK) {
         SmallVector<Value, 4> wkBufs;
         for (size_t ci = 0; ci < kCut.size(); ++ci)
@@ -1282,17 +1288,17 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         Value ld0 = emitHostLoad(
             hostArgs[opSlots[0]],
             idxVal(0, {batchV, hAdd(hMul(chunkV, K_v), kIv), groupV, nIv}),
-            u16Ty, srcBb.getArgument(0).getType());
+            inputElement, inputElement);
         map2.map(srcBb.getArgument(0), ld0);
         for (auto &mop : srcBb.without_terminator())
           if (dependsOnCol.contains(mop.getResult(0)))
             b.clone(mop, map2);
         Value outIdx = hAdd(hMul(hAdd(hMul(gIv, K_v), kIv), N_v), nIv);
         makeOp(b, loc, "host_panel_yield",
-               {map2.lookup(term->getOperand(0)), dstBuf, outIdx}, {},
+               {projected(map2.lookup(term->getOperand(0))), dstBuf, outIdx}, {},
                {b.getNamedAttr("dst_type", TypeAttr::get(dstElemTy)),
                 b.getNamedAttr("widen_bf16",
-                               b.getBoolAttr(pk == "map-window-rhs-f32"))});
+                               b.getBoolAttr(dstElemTy.isF32() && term->getOperand(0).getType().isBF16()))});
       } else {
         Block *kBb = makeHostFor(z0, K_v, c1);
         enterBlock(kBb);
@@ -1316,17 +1322,17 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         Value ld0 = emitHostLoad(
             hostArgs[opSlots[0]],
             idxVal(0, {batchV, hAdd(hMul(chunkV, K_v), kIv), groupV, nIv}),
-            u16Ty, srcBb.getArgument(0).getType());
+            inputElement, inputElement);
         mapping.map(srcBb.getArgument(0), ld0);
         for (auto &mop : srcBb.without_terminator())
           if (dependsOnCol.contains(mop.getResult(0)))
             b.clone(mop, mapping);
         Value outIdx = hAdd(hMul(hAdd(hMul(gIv, K_v), kIv), N_v), nIv);
         makeOp(b, loc, "host_panel_yield",
-               {mapping.lookup(term->getOperand(0)), dstBuf, outIdx}, {},
+               {projected(mapping.lookup(term->getOperand(0))), dstBuf, outIdx}, {},
                {b.getNamedAttr("dst_type", TypeAttr::get(dstElemTy)),
                 b.getNamedAttr("widen_bf16",
-                               b.getBoolAttr(pk == "map-window-rhs-f32"))});
+                               b.getBoolAttr(dstElemTy.isF32() && term->getOperand(0).getType().isBF16()))});
       }
     } else if (pk == "widen-window-lhs") {
       auto outSh = argShape(slotOf(dstArg));
@@ -1353,8 +1359,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                          hMul(hAdd(hMul(chunkV, K_v), kIv), hConst(st[1]))),
                     hMul(headV, hConst(st[2]))),
                hMul(mIv, hConst(st[3])));
-      emitElemAssign("expand_bf", dstBuf, dstIdx, f32Ty, hostArgs[opSlots[0]],
-                     srcIdx, u16Ty, 4);
+      auto dt = argDtype(opSlots[0]);
+      emitElemAssign(dt == "bf16" ? "expand_bf" : dt == "f16" ? "expand_f16" : "assign",
+                     dstBuf, dstIdx, f32Ty, hostArgs[opSlots[0]], srcIdx, dt == "f32" ? f32Ty : u16Ty, 4);
     } else if (pk == "widen-lhs-f32") {
       auto st = argStrides(opSlots[0]);
       std::string dt = argDtype(opSlots[0]);

@@ -916,7 +916,8 @@ TerminalPrinter mojoMatrixPrinter() {
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                if (c.file == "entry.c") {
                  c.line("const float " + view.result(0).str() +
-                        " = expand_bf(" + view.operand(0).str() + ");");
+                        (view.operandType(0).isBF16() ? " = expand_bf(" : " = expand_f16(") +
+                        view.operand(0).str() + ");");
                  return llvm::Error::success();
                }
                auto t = view.resultType(0);
@@ -932,6 +933,11 @@ TerminalPrinter mojoMatrixPrinter() {
   enterLocal("arith.truncf",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                if (c.file == "entry.c") {
+                 if (view.resultType(0).isF16()) {
+                   c.line("const uint16_t " + view.result(0).str() + " = _cvtss_sh(" +
+                          view.operand(0).str() + ", _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);");
+                   return llvm::Error::success();
+                 }
                  c.line("const uint16_t " + view.result(0).str() +
                         " = narrow_bf(" + view.operand(0).str() + ");");
                  return llvm::Error::success();
@@ -1306,7 +1312,10 @@ TerminalPrinter mojoMatrixPrinter() {
           if (view.attrOfType<BoolAttr>("uses_bf16_math").getValue()) {
             c.line("static inline float expand_bf(uint16_t v){uint32_t b=(uint32_t)v<<16;float f;memcpy(&f,&b,4);return f;}");
             c.line("static inline uint16_t narrow_bf(float f){uint32_t b;memcpy(&b,&f,4);if((b&0x7fffffff)>0x7f800000)return (b>>16)|64;return (b+32767+((b>>16)&1))>>16;}");
+          }
+          if (view.attrOfType<BoolAttr>("uses_bf16_math").getValue() || view.attrOfType<UnitAttr>("uses_minimumf"))
             c.line("static inline float min_ieee(float a,float b){return isnan(a)?a:isnan(b)?b:fminf(a,b);}");
+          if (view.attrOfType<BoolAttr>("uses_bf16_math").getValue()) {
             c.line("static inline void widen_bf16_span(float *out, const uint16_t *src, int64_t n){");
             c.line("  if (n <= 0) return; size_t i=0, un=(size_t)n;");
             c.line("#if defined(__AVX512F__)");

@@ -945,9 +945,19 @@ TerminalPrinter weftTerminalPrinter() {
   rules["arith.subf"] = PrintRule::format("const float $r0 = $0 - $1;");
   rules["arith.mulf"] = PrintRule::format("const float $r0 = $0 * $1;");
   rules["arith.divf"] = PrintRule::format("const float $r0 = $0 / $1;");
-  rules["arith.extf"] = PrintRule::format("const float $r0 = expand_bf($0);");
-  rules["arith.truncf"] =
-      PrintRule::format("const uint16_t $r0 = narrow_bf($0);");
+  enterLocal("arith.extf", [](const LocalOpView &v, PrintContext &c) {
+    auto source = v.operand(0).str();
+    c.line("const float " + v.result(0).str() + " = " +
+           (v.operandType(0).isBF16() ? "expand_bf(" + source + ")" : "(float)" + source) + ";");
+    return llvm::Error::success();
+  });
+  enterLocal("arith.truncf", [](const LocalOpView &v, PrintContext &c) {
+    bool bf = v.resultType(0).isBF16();
+    auto source = v.operand(0).str();
+    c.line("const " + cHostScalarType(v.resultType(0)) + " " + v.result(0).str() + " = " +
+           (bf ? "narrow_bf(" + source + ")" : "(_Float16)" + source) + ";");
+    return llvm::Error::success();
+  });
   rules["arith.minimumf"] =
       PrintRule::format("const float $r0 = min_ieee($0, $1);");
   rules["arith.maximumf"] = PrintRule::format(
@@ -1189,7 +1199,10 @@ TerminalPrinter weftTerminalPrinter() {
           if (view.attrOfType<BoolAttr>("uses_bf16_math").getValue()) {
             c.line("static inline float expand_bf(uint16_t v){uint32_t b=(uint32_t)v<<16;float f;memcpy(&f,&b,4);return f;}");
             c.line("static inline uint16_t narrow_bf(float f){uint32_t b;memcpy(&b,&f,4);if((b&0x7fffffff)>0x7f800000)return (b>>16)|64;return (b+32767+((b>>16)&1))>>16;}");
+          }
+          if (view.attrOfType<BoolAttr>("uses_bf16_math").getValue() || view.attrOfType<UnitAttr>("uses_minimumf"))
             c.line("static inline float min_ieee(float a,float b){return isnan(a)?a:isnan(b)?b:fminf(a,b);}");
+          if (view.attrOfType<BoolAttr>("uses_bf16_math").getValue()) {
             c.line("static inline void widen_bf16_span(float *out, const uint16_t *src, int64_t n){");
             c.line("  if (n <= 0) return; int64_t i=0;");
             c.line("#if defined(__AVX512F__)");

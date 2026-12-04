@@ -93,10 +93,13 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
           allocBuf("heap", clampCount(G, M, K), 4, "lhs-panels", f32Ty);
       emitPrep({dot.getOperand(0), left}, "widen-window-lhs");
     }
-    Value right = allocBuf("heap", clampCount(G, K, N), wide ? 4 : 2,
-                           "rhs-panels", wide ? Type(f32Ty) : rw.getBF16Type());
+    Type element = dot.getRegion(0).front().back().getOperand(0).getType();
+    Type storage = wide ? Type(f32Ty) : element;
+    Value right = allocBuf("heap", clampCount(G, K, N), storage.getIntOrFloatBitWidth() / 8,
+                           "rhs-panels", storage);
     emitPrep({dot.getOperand(1), dot.getOperand(2), dot.getOperand(3), right},
-             wide ? "map-window-rhs-f32" : "map-window-rhs-bf16",
+             wide || storage.isF32() ? "map-window-rhs-f32" :
+             storage.isBF16() ? "map-window-rhs-bf16" : "map-window-rhs-f16",
              {rw.getNamedAttr("head_group", dot.getAttr("head_group"))},
              &dot.getRegion(0));
   } else if (packing == "rhs-panels-per-call") {
