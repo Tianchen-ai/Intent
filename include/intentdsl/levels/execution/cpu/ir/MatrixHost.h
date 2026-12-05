@@ -3,8 +3,25 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
 namespace intentdsl::cpu {
-enum class PanelCoord { Zero, Group, Col, ColumnTile, Row, Src, Dest, DestDivMult, DestModMult, Batch, Chunk, ChunkTimesK, Head };
-struct OriginTerm { PanelCoord coord; int64_t stride; };
+enum class PanelCoord {
+  Zero,
+  Group,
+  Col,
+  ColumnTile,
+  Row,
+  Src,
+  Dest,
+  DestDivMult,
+  DestModMult,
+  Batch,
+  Chunk,
+  ChunkTimesK,
+  Head
+};
+struct OriginTerm {
+  PanelCoord coord;
+  int64_t stride;
+};
 struct PanelOrigin {
   mlir::Value zero, group, column, row, src, dest, batch, chunk, head, depth;
   int64_t tileWidth, multiplicity;
@@ -12,12 +29,15 @@ struct PanelOrigin {
 };
 struct PanelLayout {
   llvm::SmallVector<PanelCoord> origin;
-  llvm::SmallVector<int,2> axes;
+  llvm::SmallVector<int, 2> axes;
 };
-mlir::FailureOr<PanelLayout> readContractLayout(mlir::Operation &domain, unsigned operand);
-void bindContractLayouts(mlir::Operation &domain, mlir::Operation &dot, mlir::Builder &);
+mlir::FailureOr<PanelLayout> readContractLayout(mlir::Operation &domain,
+                                                unsigned operand);
+void bindContractLayouts(mlir::Operation &domain, mlir::Operation &dot,
+                         mlir::Builder &);
 struct MatrixRouting {
-  int64_t offsetsSlot = -1, offsetsStride = 0, routesSlot = -1, routesStride = 0, multiplicity = 1;
+  int64_t offsetsSlot = -1, offsetsStride = 0, routesSlot = -1,
+          routesStride = 0, multiplicity = 1;
 };
 MatrixRouting matrixRouting(mlir::Operation &domain);
 
@@ -25,9 +45,12 @@ struct MatrixBuffers {
   llvm::SmallVector<mlir::Operation *> allocations, preparations, releases;
   mlir::Operation *streamLeft = nullptr, *streamRight = nullptr;
   explicit MatrixBuffers(mlir::func::FuncOp);
-  void addHostRequirements(mlir::OperationState &, mlir::Operation &dot, llvm::StringRef packing) const;
-  mlir::LogicalResult prepare(mlir::OpBuilder &b, mlir::Block *team,
-      llvm::function_ref<mlir::LogicalResult(mlir::Operation *, bool)> emit) const;
+  void addHostRequirements(mlir::OperationState &, mlir::Operation &dot,
+                           llvm::StringRef packing) const;
+  mlir::LogicalResult
+  prepare(mlir::OpBuilder &b, mlir::Block *team,
+          llvm::function_ref<mlir::LogicalResult(mlir::Operation *, bool)> emit)
+      const;
 };
 
 // A preparation operates on the bound program arguments and one scratch panel.
@@ -40,13 +63,21 @@ struct PanelHost {
   mlir::Value dest, zero, one, rows, columns, depth, tileColumns, columnTiles;
   int64_t k, nr;
 
-  using Store = llvm::function_ref<void(mlir::Value, mlir::Value, mlir::Value, mlir::Type, bool)>;
-  using Loop = llvm::function_ref<mlir::Block *(mlir::Value, mlir::Value, mlir::Value)>;
+  using Store = llvm::function_ref<void(mlir::Value, mlir::Value, mlir::Value,
+                                        mlir::Type, bool)>;
+  using Loop =
+      llvm::function_ref<mlir::Block *(mlir::Value, mlir::Value, mlir::Value)>;
   void mappedWindow(mlir::Block *group, mlir::DenseI64ArrayAttr outputShape,
-                    Loop simd, llvm::function_ref<mlir::Value()> scratch, Store store);
+                    Loop simd, llvm::function_ref<mlir::Value()> scratch,
+                    Store store);
+  mlir::Type inputStorage() const;
+  void widenInput(mlir::Value destIndex, mlir::Value source,
+                  mlir::Value sourceIndex);
   void decodeBlock(mlir::Block *work, bool left);
   void gatherRows(mlir::Block *work, int64_t multiplicity);
-  mlir::LogicalResult pack(llvm::function_ref<mlir::Block *(int64_t, bool)> outer, Loop simd);
+  mlir::LogicalResult
+  pack(llvm::function_ref<mlir::Block *(int64_t, bool)> outer, Loop simd);
+
 private:
   mlir::Value input(unsigned i) const;
   mlir::DenseI64ArrayAttr strides(unsigned i) const;

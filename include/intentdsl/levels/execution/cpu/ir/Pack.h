@@ -37,6 +37,16 @@ inline mlir::LogicalResult packMemberLoop(mlir::Block &body) {
 inline bool packed(mlir::Block &body){
   return llvm::hasSingleElement(body.without_terminator()) && body.front().getName().getStringRef()=="cpu.pack_members";
 }
+struct PackMembers {
+  mlir::Value input, packedIndices, count;
+  mlir::FloatAttr threshold;
+  mlir::IntegerAttr fill;
+  explicit PackMembers(mlir::Operation &op)
+      : input(op.getOperand(0)), packedIndices(op.getOperand(1)),
+        count(op.getOperand(2)),
+        threshold(op.getAttrOfType<mlir::FloatAttr>("threshold")),
+        fill(op.getAttrOfType<mlir::IntegerAttr>("fill")) {}
+};
 inline mlir::LogicalResult verifyPack(mlir::Block &body){
   using namespace mlir;
   auto &op=body.front();auto fn=op.getParentOfType<func::FuncOp>();

@@ -7,20 +7,33 @@ namespace intentdsl::cpu {
 using namespace mlir;
 
 Value PanelOrigin::coordinate(HostBuilder &b, PanelCoord c) const {
-  switch(c) {
-  case PanelCoord::Zero: return zero;
-  case PanelCoord::Group: return group;
-  case PanelCoord::Col: return column;
-  case PanelCoord::ColumnTile: return b.div(column, b.index(tileWidth));
-  case PanelCoord::Row: return row;
-  case PanelCoord::Src: return src;
-  case PanelCoord::Dest: return dest;
-  case PanelCoord::DestDivMult: return b.div(dest, b.index(multiplicity));
-  case PanelCoord::DestModMult: return b.rem(dest, b.index(multiplicity));
-  case PanelCoord::Batch: return batch;
-  case PanelCoord::Chunk: return chunk;
-  case PanelCoord::ChunkTimesK: return b.mul(chunk,depth);
-  case PanelCoord::Head: return head;
+  switch (c) {
+  case PanelCoord::Zero:
+    return zero;
+  case PanelCoord::Group:
+    return group;
+  case PanelCoord::Col:
+    return column;
+  case PanelCoord::ColumnTile:
+    return b.div(column, b.index(tileWidth));
+  case PanelCoord::Row:
+    return row;
+  case PanelCoord::Src:
+    return src;
+  case PanelCoord::Dest:
+    return dest;
+  case PanelCoord::DestDivMult:
+    return b.div(dest, b.index(multiplicity));
+  case PanelCoord::DestModMult:
+    return b.rem(dest, b.index(multiplicity));
+  case PanelCoord::Batch:
+    return batch;
+  case PanelCoord::Chunk:
+    return chunk;
+  case PanelCoord::ChunkTimesK:
+    return b.mul(chunk, depth);
+  case PanelCoord::Head:
+    return head;
   }
   llvm_unreachable("invalid panel coordinate");
 }
@@ -30,32 +43,53 @@ Value PanelOrigin::coordinate(HostBuilder &b, PanelCoord c) const {
 void bindContractLayouts(Operation &domain, Operation &dot, Builder &b) {
   SmallVector<Attribute> maps;
   for (bool left : {true, false}) {
-    int64_t reduction = dot.getAttrOfType<IntegerAttr>(left ? "lhs_k" : "rhs_k").getInt();
-    int64_t group = dot.getAttrOfType<IntegerAttr>(left ? "lhs_batch" : "rhs_batch").getInt();
-    int64_t rank = cast<MemRefType>(dot.getOperand(left ? 0 : 1).getType()).getRank();
-    SmallVector<AffineExpr> axes;
-    for (int64_t i=0; i<rank; ++i)
-      axes.push_back(b.getAffineDimExpr(i == reduction ? 3 : i == group ? 0 : left ? 1 : 2));
-    maps.push_back(AffineMapAttr::get(AffineMap::get(4,0,axes,b.getContext())));
+    int64_t reduction =
+        dot.getAttrOfType<IntegerAttr>(left ? "lhs_k" : "rhs_k").getInt();
+    int64_t group =
+        dot.getAttrOfType<IntegerAttr>(left ? "lhs_batch" : "rhs_batch")
+            .getInt();
+    int64_t rank =
+        cast<MemRefType>(dot.getOperand(left ? 0 : 1).getType()).getRank();
+    SmallVector<AffineExpr> axes(rank, b.getAffineConstantExpr(0));
+    int64_t member = 0;
+    while (member == group || member == reduction)
+      ++member;
+    axes[member] = b.getAffineDimExpr(left ? 1 : 2);
+    axes[reduction] = b.getAffineDimExpr(3);
+    if (group >= 0)
+      axes[group] = b.getAffineDimExpr(0);
+    maps.push_back(
+        AffineMapAttr::get(AffineMap::get(4, 0, axes, b.getContext())));
   }
-  domain.setAttr("cpu.operand_maps",b.getArrayAttr(maps));
+  domain.setAttr("cpu.operand_maps", b.getArrayAttr(maps));
 }
 FailureOr<PanelLayout> readContractLayout(Operation &domain, unsigned operand) {
   auto maps = domain.getAttrOfType<ArrayAttr>("cpu.operand_maps");
-  if (!maps || operand >= maps.size()) return domain.emitError("missing CPU contract operand map");
+  if (!maps || operand >= maps.size())
+    return domain.emitError("missing CPU contract operand map");
   auto attr = dyn_cast<AffineMapAttr>(maps[operand]);
-  if (!attr || !attr.getValue().isProjectedPermutation()) return domain.emitError("invalid panel indexing map");
+  if (!attr || attr.getValue().getNumDims() != 4 ||
+      !attr.getValue().isProjectedPermutation(/*allowZeroInResults=*/true))
+    return domain.emitError("invalid panel indexing map");
   PanelLayout layout;
-  static constexpr PanelCoord coords[] = {PanelCoord::Group,PanelCoord::Src,PanelCoord::Col,PanelCoord::Zero};
+  static constexpr PanelCoord coords[] = {PanelCoord::Group, PanelCoord::Src,
+                                          PanelCoord::Col, PanelCoord::Zero};
   auto map = attr.getValue();
-  layout.axes.assign(2,-1);
-  for (auto [i,expr] : llvm::enumerate(map.getResults())) {
+  layout.axes.assign(2, -1);
+  for (auto [i, expr] : llvm::enumerate(map.getResults())) {
+    if (isa<AffineConstantExpr>(expr)) {
+      layout.origin.push_back(PanelCoord::Zero);
+      continue;
+    }
     auto d = cast<AffineDimExpr>(expr).getPosition();
-    if (d >= 4 || d == (operand ? 1u : 2u)) return domain.emitError("unexpected panel axis");
+    if (d >= 4 || d == (operand ? 1u : 2u))
+      return domain.emitError("unexpected panel axis");
     layout.origin.push_back(coords[d]);
-    if (d) layout.axes[operand ? d != 3 : d == 3] = i;
+    if (d)
+      layout.axes[operand ? d != 3 : d == 3] = i;
   }
-  if (llvm::is_contained(layout.axes, -1)) return domain.emitError("missing matrix panel axis");
+  if (llvm::is_contained(layout.axes, -1))
+    return domain.emitError("missing matrix panel axis");
   return layout;
 }
 MatrixRouting matrixRouting(Operation &domain) {
@@ -65,12 +99,15 @@ MatrixRouting matrixRouting(Operation &domain) {
   auto slot = [](Value v) { return cast<BlockArgument>(v).getArgNumber(); };
   if (Value offsets = kir::contractOffsets(dot)) {
     result.offsetsSlot = slot(offsets);
-    result.offsetsStride = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(offsets), "cpu.strides")[0];
+    result.offsetsStride =
+        fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(offsets), "cpu.strides")[0];
   }
   if (Value routes = kir::contractRoutes(dot)) {
     result.routesSlot = slot(routes);
-    result.routesStride = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(routes), "cpu.strides")[0];
-    result.multiplicity = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(domain.getOperand(0)), "cpu.shape")[1];
+    result.routesStride =
+        fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(routes), "cpu.strides")[0];
+    result.multiplicity = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+        slot(domain.getOperand(0)), "cpu.shape")[1];
   }
   return result;
 }
@@ -78,20 +115,29 @@ MatrixRouting matrixRouting(Operation &domain) {
 MatrixBuffers::MatrixBuffers(func::FuncOp fn) {
   for (auto &op : fn.front()) {
     auto name = op.getName().getStringRef();
-    if (name == "cpu.alloc_buffer") allocations.push_back(&op);
-    else if (name == "cpu.release_buffer") releases.push_back(&op);
+    if (name == "cpu.alloc_buffer")
+      allocations.push_back(&op);
+    else if (name == "cpu.release_buffer")
+      releases.push_back(&op);
     else if (name == "cpu.prepare_panels") {
       preparations.push_back(&op);
       auto kind = op.getAttrOfType<StringAttr>("kind");
-      if (kind == "widen-lhs-f32") streamLeft = &op;
-      if (kind == "widen-pack-rhs-f32") streamRight = &op;
+      if (kind == "widen-lhs-f32")
+        streamLeft = &op;
+      if (kind == "widen-pack-rhs-f32")
+        streamRight = &op;
     }
   }
 }
-void MatrixBuffers::addHostRequirements(OperationState &hfnState, Operation &dot, StringRef packing) const {
+void MatrixBuffers::addHostRequirements(OperationState &hfnState,
+                                        Operation &dot,
+                                        StringRef packing) const {
   Builder b(dot.getContext());
-  auto inputType = [](Value v) { return cast<ShapedType>(v.getType()).getElementType(); };
-  bool needsWidening = packing == "mapped-right-per-call" || packing == "mapped-f32-panels" ||
+  auto inputType = [](Value v) {
+    return cast<ShapedType>(v.getType()).getElementType();
+  };
+  bool needsWidening = packing == "mapped-right-per-call" ||
+                       packing == "mapped-f32-panels" ||
                        packing == "f32-panels-per-call";
   bool usesBf16Math = needsWidening && inputType(dot.getOperand(0)).isBF16();
   bool usesF16Math = needsWidening && inputType(dot.getOperand(0)).isF16();
@@ -117,7 +163,8 @@ void MatrixBuffers::addHostRequirements(OperationState &hfnState, Operation &dot
   }
 
   hfnState.addAttribute("uses_bf16_math", b.getBoolAttr(usesBf16Math));
-  if (dot.walk([](arith::MinimumFOp) { return WalkResult::interrupt(); }).wasInterrupted())
+  if (dot.walk([](arith::MinimumFOp) { return WalkResult::interrupt(); })
+          .wasInterrupted())
     hfnState.addAttribute("uses_minimumf", b.getUnitAttr());
   hfnState.addAttribute("uses_f16_math", b.getBoolAttr(usesF16Math));
   hfnState.addAttribute("uses_mx8_math", b.getBoolAttr(usesMx8Math));
@@ -127,12 +174,14 @@ void MatrixBuffers::addHostRequirements(OperationState &hfnState, Operation &dot
     hfnState.addAttribute("quant_formats", b.getArrayAttr(quantFormatAttrs));
 }
 
-LogicalResult MatrixBuffers::prepare(OpBuilder &b, Block *team,
+LogicalResult MatrixBuffers::prepare(
+    OpBuilder &b, Block *team,
     llvm::function_ref<LogicalResult(Operation *, bool)> emit) const {
   for (auto [i, prep] : llvm::enumerate(preparations)) {
     OpBuilder::InsertionGuard save(b);
     b.setInsertionPoint(team->getTerminator());
-    if (failed(emit(prep, i + 1 < preparations.size()))) return failure();
+    if (failed(emit(prep, i + 1 < preparations.size())))
+      return failure();
   }
   return success();
 }
@@ -140,191 +189,226 @@ Value PanelHost::input(unsigned i) const {
   return arguments[cast<BlockArgument>(prep.getOperand(i)).getArgNumber()];
 }
 DenseI64ArrayAttr PanelHost::strides(unsigned i) const {
-  return prep.getParentOfType<func::FuncOp>().getArgAttrOfType<DenseI64ArrayAttr>(
-      cast<BlockArgument>(prep.getOperand(i)).getArgNumber(), "cpu.strides");
+  return prep.getParentOfType<func::FuncOp>()
+      .getArgAttrOfType<DenseI64ArrayAttr>(
+          cast<BlockArgument>(prep.getOperand(i)).getArgNumber(),
+          "cpu.strides");
 }
 Type PanelHost::element(unsigned i) const {
   return cast<MemRefType>(prep.getOperand(i).getType()).getElementType();
 }
-void PanelHost::mappedWindow(Block *group, DenseI64ArrayAttr outputShape, Loop simd,
-     llvm::function_ref<Value()> scratch, Store store) {
+Type PanelHost::inputStorage() const {
+  return element(0).isF32() ? Type(b.getF32Type())
+                            : Type(b.getIntegerType(16, false));
+}
+void PanelHost::widenInput(Value destIndex, Value source, Value sourceIndex) {
+  auto type = element(0);
+  host.element(type.isBF16()  ? "expand_bf"
+               : type.isF16() ? "expand_f16"
+                              : "assign",
+               dest, destIndex, b.getF32Type(), source, sourceIndex,
+               inputStorage(), 4);
+}
+void PanelHost::mappedWindow(Block *group, DenseI64ArrayAttr outputShape,
+                             Loop simd, llvm::function_ref<Value()> scratch,
+                             Store store) {
   Location loc = prep.getLoc();
   Type f32Ty = b.getF32Type();
   auto pk = prep.getAttrOfType<StringAttr>("kind");
-      
-      int64_t H = std::max<int64_t>(1, outputShape[2]);
-      int64_t chunks = std::max<int64_t>(1, outputShape[1]);
-      int64_t hg = prep.getAttrOfType<IntegerAttr>("head_group").getInt();
-      auto idxVal = [&](unsigned idx, ArrayRef<Value> coords) -> Value {
-        auto st = strides(idx);
-        Value acc = zero;
-        for (auto [ax, cv] : llvm::enumerate(coords))
-          if (st[ax] != 0)
-            acc = host.add(acc, host.mul(cv, host.index(st[ax])));
-        return acc;
-      };
-      host.enter(group);
-      Value gIv = group->getArgument(0);
-      Value headV = host.rem(gIv, host.index(H));
-      Value chunkV = host.rem(host.div(gIv, host.index(H)), host.index(chunks));
-      Value batchV = host.div(host.div(gIv, host.index(H)), host.index(chunks));
-      Value groupV = host.div(headV, host.index(hg));
 
-      auto &srcBb = prep.getRegion(0).front();
-      Type inputElement = srcBb.getArgument(0).getType();
-      Operation *term = srcBb.getTerminator();
-      auto kCut = intentdsl::cpu::panelMapCut(prep);
-      bool canFissionK = !kCut.empty();
+  int64_t H = std::max<int64_t>(1, outputShape[2]);
+  int64_t chunks = std::max<int64_t>(1, outputShape[1]);
+  int64_t hg = prep.getAttrOfType<IntegerAttr>("head_group").getInt();
+  auto idxVal = [&](unsigned idx, ArrayRef<Value> coords) -> Value {
+    auto st = strides(idx);
+    Value acc = zero;
+    for (auto [ax, cv] : llvm::enumerate(coords))
+      if (st[ax] != 0)
+        acc = host.add(acc, host.mul(cv, host.index(st[ax])));
+    return acc;
+  };
+  host.enter(group);
+  Value gIv = group->getArgument(0);
+  Value headV = host.rem(gIv, host.index(H));
+  Value chunkV = host.rem(host.div(gIv, host.index(H)), host.index(chunks));
+  Value batchV = host.div(host.div(gIv, host.index(H)), host.index(chunks));
+  Value groupV = host.div(headV, host.index(hg));
 
-      Value ld3 = host.load(
-          input(2),
-          idxVal(2, {batchV, headV, chunkV, host.index(k - 1)}), f32Ty,
-          srcBb.getArgument(3).getType());
-      Type dstElemTy = pk == "map-window-rhs-f32" ? f32Ty : term->getOperand(0).getType();
-      auto projected = [&](Value v) -> Value {
-        if (dstElemTy.isF32() && v.getType().isF16())
-          return b.create<arith::ExtFOp>(loc, dstElemTy, v);
-        return v;
-      };
-      auto loadInvariants = [&](IRMapping &mapping, Value row) {
-        for (unsigned arg : {1u, 2u}) {
-          auto value = host.load(input(arg), idxVal(arg, {batchV, headV, chunkV, row}),
-                                  f32Ty, srcBb.getArgument(arg).getType());
-          mapping.map(srcBb.getArgument(arg), value);
-        }
-        mapping.map(srcBb.getArgument(3), ld3);
-        for (auto &op : srcBb.without_terminator())
-          if (!op.hasAttr("cpu.panel_column")) b.clone(op, mapping);
-      };
-      SmallVector<Value> buffers;
-      if (canFissionK) {
-        for (size_t i=0;i<kCut.size();++i) buffers.push_back(scratch());
-        auto *loop = host.loop(zero,depth,one);
-        host.enter(loop);
-        IRMapping first;
-        auto row = loop->getArgument(0);
-        loadInvariants(first,row);
-        for (auto [v,buf] : llvm::zip_equal(kCut,buffers))
-          store(first.lookup(v),buf,row,f32Ty,false);
-        host.enter(group);
-      }
-      Block *loop = host.loop(zero,depth,one);
-      host.enter(loop);
-      Value row = loop->getArgument(0);
-      IRMapping mapping;
-      if (canFissionK) {
-        mapping.map(srcBb.getArgument(3), ld3);
-        for (auto [v,buf] : llvm::zip_equal(kCut,buffers))
-          mapping.map(v, host.load(buf,row,f32Ty,v.getType()));
-      } else {
-        loadInvariants(mapping,row);
-      }
-      Block *lanes = simd(zero,columns,one);
-      host.enter(lanes);
-      Value col = lanes->getArgument(0);
-      Value addr = idxVal(0,{batchV,host.add(host.mul(chunkV,depth),row),groupV,col});
-      mapping.map(srcBb.getArgument(0),host.load(input(0),addr,inputElement,inputElement));
-      for (auto &op : srcBb.without_terminator())
-        if (op.hasAttr("cpu.panel_column")) b.clone(op,mapping);
-      Value offset = host.add(host.mul(host.add(host.mul(gIv,depth),row),columns),col);
-      auto result = term->getOperand(0);
-      store(projected(mapping.lookup(result)),dest,offset,dstElemTy,dstElemTy.isF32() && result.getType().isBF16());
+  auto &srcBb = prep.getRegion(0).front();
+  Type inputElement = srcBb.getArgument(0).getType();
+  Operation *term = srcBb.getTerminator();
+  auto kCut = intentdsl::cpu::panelMapCut(prep);
+  bool canFissionK = !kCut.empty();
+
+  Value ld3 =
+      host.load(input(2), idxVal(2, {batchV, headV, chunkV, host.index(k - 1)}),
+                f32Ty, srcBb.getArgument(3).getType());
+  Type dstElemTy =
+      pk == "map-window-rhs-f32" ? f32Ty : term->getOperand(0).getType();
+  auto projected = [&](Value v) -> Value {
+    if (dstElemTy.isF32() && v.getType().isF16())
+      return b.create<arith::ExtFOp>(loc, dstElemTy, v);
+    return v;
+  };
+  auto loadInvariants = [&](IRMapping &mapping, Value row) {
+    for (unsigned arg : {1u, 2u}) {
+      auto value =
+          host.load(input(arg), idxVal(arg, {batchV, headV, chunkV, row}),
+                    f32Ty, srcBb.getArgument(arg).getType());
+      mapping.map(srcBb.getArgument(arg), value);
+    }
+    mapping.map(srcBb.getArgument(3), ld3);
+    for (auto &op : srcBb.without_terminator())
+      if (!op.hasAttr("cpu.panel_column"))
+        b.clone(op, mapping);
+  };
+  SmallVector<Value> buffers;
+  if (canFissionK) {
+    for (size_t i = 0; i < kCut.size(); ++i)
+      buffers.push_back(scratch());
+    auto *loop = host.loop(zero, depth, one);
+    host.enter(loop);
+    IRMapping first;
+    auto row = loop->getArgument(0);
+    loadInvariants(first, row);
+    for (auto [v, buf] : llvm::zip_equal(kCut, buffers))
+      store(first.lookup(v), buf, row, f32Ty, false);
+    host.enter(group);
+  }
+  Block *loop = host.loop(zero, depth, one);
+  host.enter(loop);
+  Value row = loop->getArgument(0);
+  IRMapping mapping;
+  if (canFissionK) {
+    mapping.map(srcBb.getArgument(3), ld3);
+    for (auto [v, buf] : llvm::zip_equal(kCut, buffers))
+      mapping.map(v, host.load(buf, row, f32Ty, v.getType()));
+  } else {
+    loadInvariants(mapping, row);
+  }
+  Block *lanes = simd(zero, columns, one);
+  host.enter(lanes);
+  Value col = lanes->getArgument(0);
+  Value addr =
+      idxVal(0, {batchV, host.add(host.mul(chunkV, depth), row), groupV, col});
+  mapping.map(srcBb.getArgument(0),
+              host.load(input(0), addr, inputElement, inputElement));
+  for (auto &op : srcBb.without_terminator())
+    if (op.hasAttr("cpu.panel_column"))
+      b.clone(op, mapping);
+  Value offset =
+      host.add(host.mul(host.add(host.mul(gIv, depth), row), columns), col);
+  auto result = term->getOperand(0);
+  store(projected(mapping.lookup(result)), dest, offset, dstElemTy,
+        dstElemTy.isF32() && result.getType().isBF16());
 }
 void PanelHost::decodeBlock(Block *work, bool left) {
   Type f32Ty = b.getF32Type(), u8Ty = b.getIntegerType(8, false);
   if (left) {
-      auto stA = strides(0);
-      auto stS = strides(1);
-      auto scaleType = element(1);
-      int64_t scCode = scaleType.isF16() ? 1 : (scaleType.isBF16() ? 2 : 0);
-      int64_t scBytes =
-          scaleType.isF32() ? 4 : (scaleType.isF16() || scaleType.isBF16() ? 2 : 1);
+    auto stA = strides(0);
+    auto stS = strides(1);
+    auto scaleType = element(1);
+    int64_t scCode = scaleType.isF16() ? 1 : (scaleType.isBF16() ? 2 : 0);
+    int64_t scBytes = scaleType.isF32()
+                          ? 4
+                          : (scaleType.isF16() || scaleType.isBF16() ? 2 : 1);
 
-      host.enter(work);
-      Value rIv = work->getArgument(0);
-      Value dstPtr = host.address(f32Ty, false, dest, host.mul(rIv, depth));
-      Value srcPtr =
-          host.address(u8Ty, true, input(0), host.mul(rIv, host.index(stA[0])));
-      Value scPtr = host.address(u8Ty, true, input(1),
-                            host.mul(rIv, host.index(stS[0] * scBytes)));
-      host.span("decode_quant_block_lhs", {dstPtr, srcPtr, scPtr, depth}, 4,
-               {stA[1], stA[2], stS[1], scCode}, prep.getAttr("format"));
+    host.enter(work);
+    Value rIv = work->getArgument(0);
+    Value dstPtr = host.address(f32Ty, false, dest, host.mul(rIv, depth));
+    Value srcPtr =
+        host.address(u8Ty, true, input(0), host.mul(rIv, host.index(stA[0])));
+    Value scPtr = host.address(u8Ty, true, input(1),
+                               host.mul(rIv, host.index(stS[0] * scBytes)));
+    host.span("decode_quant_block_lhs", {dstPtr, srcPtr, scPtr, depth}, 4,
+              {stA[1], stA[2], stS[1], scCode}, prep.getAttr("format"));
   } else {
-      auto stB = strides(0);
-      auto stS = strides(1);
-      auto scaleType = element(1);
-      int64_t scCode = scaleType.isF16() ? 1 : (scaleType.isBF16() ? 2 : 0);
-      int64_t colAx =
-          prep.getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
+    auto stB = strides(0);
+    auto stS = strides(1);
+    auto scaleType = element(1);
+    int64_t scCode = scaleType.isF16() ? 1 : (scaleType.isBF16() ? 2 : 0);
+    int64_t colAx =
+        prep.getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
 
-      host.enter(work);
-      Value pIv = work->getArgument(0);
-      Value cV = host.mul(pIv, tileColumns);
-      Value validV = host.min(host.sub(columns, cV), tileColumns);
-      Value dstPtr = host.address(f32Ty, false, dest, host.mul(pIv, host.index(k * nr)));
-      host.span("decode_quant_block_rhs",
-               {dstPtr, input(0), input(1), cV, validV,
-                tileColumns, depth},
-               4, {stB[0], stB[1], stB[2], stS[0], stS[1], scCode, colAx},
-               prep.getAttr("format"));
+    host.enter(work);
+    Value pIv = work->getArgument(0);
+    Value cV = host.mul(pIv, tileColumns);
+    Value validV = host.min(host.sub(columns, cV), tileColumns);
+    Value dstPtr =
+        host.address(f32Ty, false, dest, host.mul(pIv, host.index(k * nr)));
+    host.span("decode_quant_block_rhs",
+              {dstPtr, input(0), input(1), cV, validV, tileColumns, depth}, 4,
+              {stB[0], stB[1], stB[2], stS[0], stS[1], scCode, colAx},
+              prep.getAttr("format"));
   }
 }
 void PanelHost::gatherRows(Block *work, int64_t mult) {
   auto stA = strides(0), stR = strides(2);
   Type type = element(0), f32Ty = b.getF32Type(), i32Ty = b.getI32Type();
   Type u16Ty = b.getIntegerType(16, false), u8Ty = b.getIntegerType(8, false);
-  bool wide = prep.getAttrOfType<StringAttr>("kind") == "gather-widen-routed-lhs-f32";
+  bool wide =
+      prep.getAttrOfType<StringAttr>("kind") == "gather-widen-routed-lhs-f32";
   int64_t ak = prep.getAttrOfType<IntegerAttr>("lhs_k").getInt();
-      host.enter(work);
-      Value rIv = work->getArgument(0);
-      Value routeDest = host.loadIndex(input(2),
-                                        host.mul(rIv, host.index(stR[0])), i32Ty);
-      Value srcV = host.div(routeDest, host.index(mult));
-      if (wide) {
-        Value fromPtr = host.address(u16Ty, true, input(0),
-                                host.mul(srcV, host.index(stA[1 - ak])));
-        Value toPtr = host.address(f32Ty, false, dest, host.mul(rIv, depth));
-        Block *kBb = host.loop(zero, depth, one);
-        host.enter(kBb);
-        Value kIv = kBb->getArgument(0);
-        host.element(type.isBF16() ? "expand_bf" : "expand_f16", toPtr, kIv,
-                       f32Ty, fromPtr, host.mul(kIv, host.index(stA[ak])), u16Ty, 4);
-      } else {
-        int64_t bytes =
-            type.getIntOrFloatBitWidth() / 8;
-        Value fromPtr = host.address(u8Ty, true, input(0),
-                                host.mul(srcV, host.index(stA[1 - ak] * bytes)));
-        Value toPtr =
-            host.address(u8Ty, false, dest, host.mul(rIv, host.index(k * bytes)));
-        if (stA[ak] == 1) {
-          host.span("memcpy", {toPtr, fromPtr, depth}, bytes);
-        } else {
-          Block *kBb = host.loop(zero, depth, one);
-          host.enter(kBb);
-          Value kIv = kBb->getArgument(0);
-          host.copyElement(host.address(u8Ty, false, toPtr, host.mul(kIv, host.index(bytes))),
-                         host.address(u8Ty, true, fromPtr,
-                                 host.mul(kIv, host.index(stA[ak] * bytes))),
-                         bytes);
-        }
-      }
+  host.enter(work);
+  Value rIv = work->getArgument(0);
+  Value routeDest =
+      host.loadIndex(input(2), host.mul(rIv, host.index(stR[0])), i32Ty);
+  Value srcV = host.div(routeDest, host.index(mult));
+  if (wide) {
+    Value fromPtr = host.address(u16Ty, true, input(0),
+                                 host.mul(srcV, host.index(stA[1 - ak])));
+    Value toPtr = host.address(f32Ty, false, dest, host.mul(rIv, depth));
+    Block *kBb = host.loop(zero, depth, one);
+    host.enter(kBb);
+    Value kIv = kBb->getArgument(0);
+    host.element(type.isBF16() ? "expand_bf" : "expand_f16", toPtr, kIv, f32Ty,
+                 fromPtr, host.mul(kIv, host.index(stA[ak])), u16Ty, 4);
+  } else {
+    int64_t bytes = type.getIntOrFloatBitWidth() / 8;
+    Value fromPtr = host.address(
+        u8Ty, true, input(0), host.mul(srcV, host.index(stA[1 - ak] * bytes)));
+    Value toPtr =
+        host.address(u8Ty, false, dest, host.mul(rIv, host.index(k * bytes)));
+    if (stA[ak] == 1) {
+      host.span("memcpy", {toPtr, fromPtr, depth}, bytes);
+    } else {
+      Block *kBb = host.loop(zero, depth, one);
+      host.enter(kBb);
+      Value kIv = kBb->getArgument(0);
+      host.copyElement(
+          host.address(u8Ty, false, toPtr, host.mul(kIv, host.index(bytes))),
+          host.address(u8Ty, true, fromPtr,
+                       host.mul(kIv, host.index(stA[ak] * bytes))),
+          bytes);
+    }
+  }
 }
-LogicalResult PanelHost::pack(llvm::function_ref<Block *(int64_t, bool)> outer, Loop simd) {
+LogicalResult PanelHost::pack(llvm::function_ref<Block *(int64_t, bool)> outer,
+                              Loop simd) {
   bool vnni = prep.getAttrOfType<StringAttr>("kind") == "pack-vnni";
-  SmallVector<Value> bounds = {Value{}, zero, one, rows, columns, depth, tileColumns, columnTiles};
+  SmallVector<Value> bounds = {Value{}, zero,  one,         rows,
+                               columns, depth, tileColumns, columnTiles};
   if (vnni) {
     auto word = prep.getAttrOfType<IntegerAttr>("k_block").getInt();
     bounds.push_back(host.index(llvm::alignTo(k, word)));
     bounds.push_back(host.index(k / word * word));
     bounds.push_back(host.index(word));
   }
-  auto *block = outer(prep.getAttrOfType<IntegerAttr>("cpu.pack_iterations").getInt(), vnni);
+  auto *block = outer(
+      prep.getAttrOfType<IntegerAttr>("cpu.pack_iterations").getInt(), vnni);
   host.enter(block);
   bounds[0] = block->getArgument(0);
-  return lowerPanelLoop(b, prep, input(0), dest, bounds, {
-      [&](Value lo, Value hi, Value step, bool vector) { return vector ? simd(lo, hi, step) : host.loop(lo, hi, step); },
-      [&](Value cond) { return host.guard(cond); },
-      [&](Type t, bool ro, Value base, Value offset) { return host.address(t, ro, base, offset); },
-      [&](bool span, ValueRange args, ArrayRef<NamedAttribute> attrs) { host.transfer(span, args, attrs); }});
+  return lowerPanelLoop(
+      b, prep, input(0), dest, bounds,
+      {[&](Value lo, Value hi, Value step, bool vector) {
+         return vector ? simd(lo, hi, step) : host.loop(lo, hi, step);
+       },
+       [&](Value cond) { return host.guard(cond); },
+       [&](Type t, bool ro, Value base, Value offset) {
+         return host.address(t, ro, base, offset);
+       },
+       [&](bool span, ValueRange args, ArrayRef<NamedAttribute> attrs) {
+         host.transfer(span, args, attrs);
+       }});
 }
 } // namespace intentdsl::cpu

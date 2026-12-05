@@ -185,24 +185,29 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
 // State writes and divergent while loops preclude evaluating a control
 // region just once. A target can additionally require separate slice reads.
 void planSharedRegions(Operation &space, const RowMachine &caps) {
-  space.walk([&](Operation *root) {
-    if (!isa<scf::IfOp, scf::ForOp>(root) || root->hasAttr("cpu.window_guard") ||
-        root->hasAttr("cpu.window_branch")) return;
-    auto unsafe = root->walk([&](Operation *op) {
-      auto n = op->getName().getStringRef();
-      if (auto loop = dyn_cast<scf::ForOp>(op); loop && readOwnerPrefix(loop))
-        return WalkResult::interrupt();
-      if (isa<scf::WhileOp>(op) || n == "cpu.all_finite" || n == "cpu.buffer_load" ||
-          n == "cpu.buffer_store" || n == "cpu.owner_atomic" || n == "cpu.slice_write")
-        return WalkResult::interrupt();
-      if (n == "cpu.slice_read")
-        return caps.sharedOwnerSlices ? WalkResult::advance() : WalkResult::interrupt();
-      if (isa<memref::LoadOp, memref::DimOp, scf::IfOp, scf::ForOp, scf::YieldOp>(op))
-        return WalkResult::advance();
-      return isMemoryEffectFree(op) ? WalkResult::advance() : WalkResult::interrupt();
-    });
-    if (!unsafe.wasInterrupted())
-      root->setAttr("cpu.share_owner_body", UnitAttr::get(root->getContext()));
+  llvm::SmallPtrSet<Operation *, 16> unsafeRegions;
+  space.walk<WalkOrder::PostOrder>([&](Operation *op) {
+    auto n = op->getName().getStringRef();
+    bool unsafe = unsafeRegions.erase(op);
+    if (auto loop = dyn_cast<scf::ForOp>(op))
+      unsafe |= bool(readOwnerPrefix(loop));
+    else if (n == "cpu.slice_read")
+      unsafe |= !caps.sharedOwnerSlices;
+    else if (isa<scf::WhileOp>(op) || n == "cpu.all_finite" ||
+             n == "cpu.buffer_load" || n == "cpu.buffer_store" ||
+             n == "cpu.owner_atomic" || n == "cpu.slice_write")
+      unsafe = true;
+    else if (!isa<memref::LoadOp, memref::DimOp, scf::IfOp, scf::YieldOp>(op))
+      unsafe |= !isMemoryEffectFree(op);
+
+    if (unsafe) {
+      if (op != &space)
+        unsafeRegions.insert(op->getParentOp());
+    } else if (isa<scf::IfOp, scf::ForOp>(op) &&
+               !op->hasAttr("cpu.window_guard") &&
+               !op->hasAttr("cpu.window_branch")) {
+      op->setAttr("cpu.share_owner_body", UnitAttr::get(op->getContext()));
+    }
   });
 }
 
@@ -232,7 +237,9 @@ struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
 } // namespace
 
 bool uniformOwnerInputs(Operation &op, llvm::function_ref<bool(Value)> same) {
-  if (!op.hasAttr("cpu.share_owner_body") || !llvm::all_of(op.getOperands(), same)) return false;
+  if (!op.hasAttr("cpu.share_owner_body") ||
+      !llvm::all_of(op.getOperands(), same))
+    return false;
   llvm::SetVector<Value> captures;
   getUsedValuesDefinedAbove(op.getRegions(), captures);
   return llvm::all_of(captures, same);

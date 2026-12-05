@@ -22,6 +22,38 @@ struct SharedOwnerInvPlan {
   llvm::SmallVector<mlir::Value, 8> gBoundaryVals;
   llvm::DenseMap<mlir::Value, mlir::Value> gBufs;
   llvm::DenseMap<mlir::Operation *, JPlan> jPlans;
+
+  void allocateBuffers(
+      llvm::function_ref<mlir::Value(mlir::Type, int64_t)> allocate) {
+    for (auto value : gBoundaryVals)
+      gBufs[value] = allocate(value.getType(), G);
+    for (auto &entry : jPlans) {
+      auto &plan = entry.second;
+      for (auto value : plan.jBoundaryVals)
+        plan.jBufs[value] = allocate(value.getType(), G * plan.J);
+    }
+  }
+};
+
+// Interpret the invariant cut at one inner SIMD loop. A producer outside
+// the cut is skipped during preparation; a cached producer is restored
+// from its boundary buffer (if live) during replay.
+struct InnerInvariantPhase {
+  const SharedOwnerInvPlan::JPlan *cut;
+  bool preparing, replaying;
+  InnerInvariantPhase(const SharedOwnerInvPlan &owner, mlir::scf::ForOp loop,
+                      bool prepare, bool replay) {
+    auto it = owner.jPlans.find(loop.getOperation());
+    cut = it == owner.jPlans.end() ? nullptr : &it->second;
+    preparing = prepare && cut;
+    replaying = replay && cut;
+  }
+  bool skip(mlir::Operation *op) const {
+    return preparing && !cut->jInvOps.contains(op);
+  }
+  bool restore(mlir::Operation *op) const {
+    return replaying && cut->jInvOps.contains(op);
+  }
 };
 
 bool readOwnerInvPlan(mlir::Block &srcBb, SharedOwnerInvPlan &out);

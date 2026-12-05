@@ -535,7 +535,8 @@ void matrixTasks(Unit &u) {
                   b.getStringAttr("gather-once-private-output"));
     auto row = cast<DenseI64ArrayAttr>(t);
     auto *caps = p.services.get<cpu::MatrixMachine>();
-    if (kind == "contract") cpu::bindContractLayouts(*op,dot,b);
+    if (kind == "contract")
+      cpu::bindContractLayouts(*op, dot, b);
     op->setAttr("cpu.output_tile",
                 b.getDenseI64ArrayAttr(row.asArrayRef().take_front(4)));
     auto pack = cpu::packingFor(dot, kind, row[4], *caps);

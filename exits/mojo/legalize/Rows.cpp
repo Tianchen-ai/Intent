@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
+#include "intentdsl/levels/execution/cpu/ir/Pack.h"
 #include "intentdsl/levels/execution/cpu/ir/RowSchedule.h"
 #include "compilerinfra/Assembly.h"
 #include "compilerinfra/Proofs.h"
@@ -581,17 +582,17 @@ struct RowLowerer {
   }
 
   void emitPackMembers(Operation &packOp, Value r) {
-    unsigned srcSlot = slotIndex(packOp.getOperand(0));
-    unsigned dstSlot = slotIndex(packOp.getOperand(1));
-    unsigned cntSlot = slotIndex(packOp.getOperand(2));
+    intentdsl::cpu::PackMembers pack(packOp);
+    unsigned srcSlot = slotIndex(pack.input);
+    unsigned dstSlot = slotIndex(pack.packedIndices);
+    unsigned cntSlot = slotIndex(pack.count);
     Value c0 = constIdx(b, loc, 0), c1 = constIdx(b, loc, 1);
     Value countSlot = declScalarSlot(b.getIndexType(), c0);
     Value thresh =
-        makeOp(b, loc, "scalar_const", {}, {slots[srcSlot].elemTy},
-               {b.getNamedAttr("value",
-                               packOp.getAttrOfType<TypedAttr>("threshold"))})
+        makeOp(b, loc, "scalar_const", {}, {pack.threshold.getType()},
+               {b.getNamedAttr("value", pack.threshold)})
             ->getResult(0);
-    int32_t fillInt = packOp.getAttrOfType<IntegerAttr>("fill").getInt();
+    int32_t fillInt = pack.fill.getInt();
     Value fillVal = constI32(b, loc, fillInt);
 
     {
@@ -601,10 +602,10 @@ struct RowLowerer {
       OpBuilder::InsertionGuard jg(b);
       b.setInsertionPointToEnd(&jBb);
       Value inAddr = emitViewAddr(srcSlot, {r, j});
-      Value inVal = makeOp(b, loc, "load_scalar",
-                           {slots[srcSlot].ptrVal, inAddr},
-                           {slots[srcSlot].elemTy})
-                        ->getResult(0);
+      Value inVal =
+          makeOp(b, loc, "load_scalar", {slots[srcSlot].ptrVal, inAddr},
+                 {pack.threshold.getType()})
+              ->getResult(0);
       Value keep = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::UNE,
                                            inVal, thresh);
       auto ifKeep = b.create<scf::IfOp>(loc, TypeRange{}, keep, false);
@@ -763,7 +764,7 @@ struct RowLowerer {
           vals.map(v.getResult(0), res);
         } else if (auto name = intentdsl::cpu::memberBinary(v); !name.empty()) {
           auto lhs = vals.lookup(v.getOperand(0));
-          OperationState primitive(loc,name);
+          OperationState primitive(loc, name);
           primitive.addOperands({lhs, vals.lookup(v.getOperand(1))});
           primitive.addTypes(lhs.getType());
           vals.map(v.getResult(0), b.create(primitive)->getResult(0));
@@ -3699,7 +3700,8 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
   RowLowerer lowerer{fn, task, b, loc, fullWidth, simdWidth};
   lowerer.projected = fn->hasAttr("kir.iteration") && !fn->hasAttr("kir.owner_axis");
   auto dispatch = intentdsl::cpu::readRowDispatch(task);
-  if (failed(dispatch)) return failure();
+  if (failed(dispatch))
+    return failure();
   lowerer.projectedRank = dispatch->projectedRank;
   if (auto oa = fn->getAttrOfType<IntegerAttr>("kir.owner_axis"))
     lowerer.ownerAxis = oa.getInt();

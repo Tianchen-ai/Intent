@@ -29,25 +29,31 @@ bool canNarrowLinearAddress(Operation &op, const compilerinfra::IntegerRangeCont
   return compilerinfra::proveNarrowAddress(&op, opts, ranges).proven;
 }
 
-LogicalResult verifyMaterializedAddresses(Operation *scope, StringRef addressOp) {
+LogicalResult verifyMaterializedAddresses(Operation *scope,
+                                          StringRef addressOp) {
   std::optional<compilerinfra::IntegerRangeContext> ranges;
-  return failure(scope->walk([&](Operation *op) {
-    if (op->getName().getStringRef() != addressOp)
-      return WalkResult::advance();
-    auto bits = op->getAttrOfType<IntegerAttr>("index_bits");
-    if (!bits || (bits.getInt() != 32 && bits.getInt() != 64)) {
-      op->emitOpError("requires i32 or i64 index_bits");
-      return WalkResult::interrupt();
-    }
-    if (bits.getInt() == 32) {
-      if (!ranges) ranges.emplace(scope);
-      if (!canNarrowLinearAddress(*op, &*ranges)) {
-        op->emitOpError("32-bit ordered address lacks a proven signed i32 range");
-        return WalkResult::interrupt();
-      }
-    }
-    return WalkResult::advance();
-  }).wasInterrupted());
+  return failure(
+      scope
+          ->walk([&](Operation *op) {
+            if (op->getName().getStringRef() != addressOp)
+              return WalkResult::advance();
+            auto bits = op->getAttrOfType<IntegerAttr>("index_bits");
+            if (!bits || (bits.getInt() != 32 && bits.getInt() != 64)) {
+              op->emitOpError("requires i32 or i64 index_bits");
+              return WalkResult::interrupt();
+            }
+            if (bits.getInt() == 32) {
+              if (!ranges)
+                ranges.emplace(scope);
+              if (!canNarrowLinearAddress(*op, &*ranges)) {
+                op->emitOpError(
+                    "32-bit ordered address lacks a proven signed i32 range");
+                return WalkResult::interrupt();
+              }
+            }
+            return WalkResult::advance();
+          })
+          .wasInterrupted());
 }
 
 void narrowMaterializedAddresses(ModuleOp module) {

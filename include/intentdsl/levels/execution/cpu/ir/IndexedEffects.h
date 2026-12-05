@@ -13,8 +13,11 @@ inline llvm::StringRef memberBinary(mlir::Operation &op) {
     return mlir::isa<mlir::FloatType>(type) ? "arith.addf" : "arith.addi";
   }
   return llvm::StringSwitch<llvm::StringRef>(n)
-      .Case("and", "arith.andi").Case("xor", "arith.xori")
-      .Case("shr", "arith.shrsi").Case("shl", "arith.shli").Default({});
+      .Case("and", "arith.andi")
+      .Case("xor", "arith.xori")
+      .Case("shr", "arith.shrsi")
+      .Case("shl", "arith.shli")
+      .Default({});
 }
 
 struct Reservations {mlir::Operation *update{}, *load{}, *scatter{}, *offsets{};};

@@ -241,15 +241,17 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     views.push_back({s, argDtype(s), std::move(terms), std::move(pSt), isOut});
   };
 
-  auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] = intentdsl::cpu::matrixRouting(domain);
+  auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
+      intentdsl::cpu::matrixRouting(domain);
   bool grouped = offsetsSlot >= 0;
 
   if (kind == "contract") {
-      for (unsigned i=0;i<2;++i) {
-        auto layout = intentdsl::cpu::readContractLayout(domain,i);
-        if (failed(layout)) return failure();
-        addOrigin(dot.getOperand(i),layout->origin,layout->axes);
-      }
+    for (unsigned i = 0; i < 2; ++i) {
+      auto layout = intentdsl::cpu::readContractLayout(domain, i);
+      if (failed(layout))
+        return failure();
+      addOrigin(dot.getOperand(i), layout->origin, layout->axes);
+    }
     if (packing == "f32-panels-per-call") {
       views[0].dtype = views[1].dtype = "f32";
       int64_t lhsPanelStride =
@@ -275,20 +277,32 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       views[0].panelStrides = {K, 1};
     }
   } else if (kind == "scaled_contract") {
-    views.push_back(
-        {slotOf(dot.getOperand(0)), "f32", {{PanelCoord::Src, K}}, {K, 1}, false});
-    views.push_back(
-        {slotOf(dot.getOperand(2)), "f32", {{PanelCoord::Col, 1}}, {N, 1}, false});
+    views.push_back({slotOf(dot.getOperand(0)),
+                     "f32",
+                     {{PanelCoord::Src, K}},
+                     {K, 1},
+                     false});
+    views.push_back({slotOf(dot.getOperand(2)),
+                     "f32",
+                     {{PanelCoord::Col, 1}},
+                     {N, 1},
+                     false});
   } else if (kind == "quant_contract" && packing == "decoded-f32-panels") {
     const auto *qSpec = intentdsl::kir::lookupQuantFormat(
         dot.getAttrOfType<StringAttr>("format").getValue());
     if (!qSpec ||
         qSpec->roleLayout != intentdsl::kir::QuantRoleLayout::BlockScaledPair)
       return dot.emitError("unsupported software-quantized contraction in exits/mojo");
-    views.push_back(
-        {slotOf(dot.getOperand(0)), "f32", {{PanelCoord::Src, K}}, {K, 1}, false});
-    views.push_back(
-        {slotOf(dot.getOperand(2)), "f32", {{PanelCoord::Col, 1}}, {nr, 1}, false});
+    views.push_back({slotOf(dot.getOperand(0)),
+                     "f32",
+                     {{PanelCoord::Src, K}},
+                     {K, 1},
+                     false});
+    views.push_back({slotOf(dot.getOperand(2)),
+                     "f32",
+                     {{PanelCoord::Col, 1}},
+                     {nr, 1},
+                     false});
   } else {
     return dot.emitError("unsupported contraction kind in exits/mojo: ") << kind;
   }
@@ -322,9 +336,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                PanelCoord::Dest, PanelCoord::Col},
               {3, 4}, true);
   else if (routed)
-    addOrigin(dstArg,
-              {PanelCoord::DestDivMult, PanelCoord::DestModMult, PanelCoord::Col},
-              {0, 2}, true);
+    addOrigin(
+        dstArg,
+        {PanelCoord::DestDivMult, PanelCoord::DestModMult, PanelCoord::Col},
+        {0, 2}, true);
   else {
     int dstRank = cast<MemRefType>(dstArg.getType()).getRank();
     if (dstRank == 1)
@@ -920,8 +935,11 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                             bool simd, StringRef sched = "static",
                             int64_t chunkSize = 0) -> Block * {
     SmallVector<NamedAttribute> clauses;
-    if (!nowait) clauses.push_back(b.getNamedAttr("nowait", b.getBoolAttr(false)));
-    if (chunkSize > 0) clauses.push_back(b.getNamedAttr("chunk_size", b.getI64IntegerAttr(chunkSize)));
+    if (!nowait)
+      clauses.push_back(b.getNamedAttr("nowait", b.getBoolAttr(false)));
+    if (chunkSize > 0)
+      clauses.push_back(
+          b.getNamedAttr("chunk_size", b.getI64IntegerAttr(chunkSize)));
     return host.workshare({lb, ub, step}, simd, nowait, sched, clauses);
   };
   auto emitGuardNotThrOk = [&]() {
@@ -939,7 +957,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
 
   host.enter(&hBb);
   Value z0 = host.index(0), c1 = host.index(1);
-  Value M_v = host.index(M), N_v = host.index(N), K_v = host.index(K), G_v = host.index(G);
+  Value M_v = host.index(M), N_v = host.index(N), K_v = host.index(K),
+        G_v = host.index(G);
   Value mr_v = host.index(mr), nr_v = host.index(nr);
   Value mb_v = host.index(mbStatic), nc_v = host.index(ncStatic),
         jobs_v = host.index(jobsStatic);
@@ -961,8 +980,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       continue;
     Type elemTy = elemBytes == 4 ? f32Ty : elemBytes == 2 ? u16Ty : u8Ty;
     int64_t count = aop->getAttrOfType<IntegerAttr>("elements").getInt();
-    Value buf = host.allocate(host.index(count), elemTy, wsSlot, place, elemBytes, std::nullopt,
-                          activeHeapPtrs, activeHeapSlots);
+    Value buf =
+        host.allocate(host.index(count), elemTy, wsSlot, place, elemBytes,
+                      std::nullopt, activeHeapPtrs, activeHeapSlots);
     hostBufs[aop->getResult(0)] = {buf, wsSlot};
     if (wsSlot == 0)
       leftBuf = buf;
@@ -991,7 +1011,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
            {b.getNamedAttr("kc_split", b.getBoolAttr(useKcMacro))});
     Block *planIf =
         host.guard(host.bitAnd(host.cmp(arith::CmpIPredicate::sgt, jobs_v, z0),
-                        host.cmp(arith::CmpIPredicate::sgt, K_v, z0)));
+                               host.cmp(arith::CmpIPredicate::sgt, K_v, z0)));
     host.enter(planIf);
     if (grouped) {
       Block *gBb = host.loop(z0, G_v, c1);
@@ -1000,8 +1020,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value offHi = host.loadIndex(
           hostArgs[offsetsSlot],
           host.mul(host.add(gIv, c1), host.index(offsetsStride)), i32Ty);
-      Value offLo = host.loadIndex(
-          hostArgs[offsetsSlot], host.mul(gIv, host.index(offsetsStride)), i32Ty);
+      Value offLo =
+          host.loadIndex(hostArgs[offsetsSlot],
+                         host.mul(gIv, host.index(offsetsStride)), i32Ty);
       makeOp(b, loc, "host_brgemm_mark_rows", {host.sub(offHi, offLo)});
       host.enter(planIf);
     } else {
@@ -1010,7 +1031,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Block *ciBb = host.loop(z0, host.index(2), c1);
     host.enter(ciBb);
     Value ciIv = ciBb->getArgument(0);
-    Value fullN = host.select(host.cmp(arith::CmpIPredicate::sge, N_v, nr_v), nr_v, z0);
+    Value fullN =
+        host.select(host.cmp(arith::CmpIPredicate::sge, N_v, nr_v), nr_v, z0);
     Value remN = host.rem(N_v, nr_v);
     Value cVal =
         host.select(host.cmp(arith::CmpIPredicate::eq, ciIv, z0), fullN, remN);
@@ -1062,177 +1084,222 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   } else if (buffers.preparations.empty()) {
     ntVal = host.min(jobs_v, workersVal);
   } else {
-    ntVal = (G * (M * K + K * N) > 32768) ? workersVal : host.min(jobs_v, workersVal);
+    ntVal = (G * (M * K + K * N) > 32768) ? workersVal
+                                          : host.min(jobs_v, workersVal);
   }
-  Block *parBb = host.region(
-      "host_omp_parallel",
-      {ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1)},
-      {b.getNamedAttr("reduce_rc", b.getBoolAttr(true))}, false);
+  Block *parBb =
+      host.region("host_omp_parallel",
+                  {ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1)},
+                  {b.getNamedAttr("reduce_rc", b.getBoolAttr(true))}, false);
 
-  if (!useTlsPanelStream && failed(buffers.prepare(b, parBb, [&](Operation *pop, bool more) -> LogicalResult {
-    bool hasNextPrep = more;
-    StringRef pk = pop->getAttrOfType<StringAttr>("kind").getValue();
-    SmallVector<int64_t> opSlots;
-    for (Value v : pop->getOperands().drop_back())
-      opSlots.push_back(slotOf(v));
-    Value dstBuf = hostBufs.lookup(pop->getOperands().back()).first;
+  if (!useTlsPanelStream &&
+      failed(buffers.prepare(
+          b, parBb, [&](Operation *pop, bool more) -> LogicalResult {
+            bool hasNextPrep = more;
+            StringRef pk = pop->getAttrOfType<StringAttr>("kind").getValue();
+            SmallVector<int64_t> opSlots;
+            for (Value v : pop->getOperands().drop_back())
+              opSlots.push_back(slotOf(v));
+            Value dstBuf = hostBufs.lookup(pop->getOperands().back()).first;
 
-    intentdsl::cpu::PanelHost panel{host, b, *pop, hostArgs, dstBuf, z0, c1, M_v, N_v, K_v, nr_v, nc_v, K, nr};
-    if (pk.starts_with("map-window-rhs-")) {
-      Block *gBb = makeHostOmpFor(z0, G_v, c1, false, false);
-      panel.mappedWindow(gBb, argShape(slotOf(dstArg)),
-        [&](Value lo, Value hi, Value step) { return makeHostOmpFor(lo, hi, step, false, true); },
-        [&]() { return host.allocate(K_v, f32Ty, 3, "stack", 4); },
-        [&](Value value, Value buffer, Value offset, Type type, bool widen) {
-          makeOp(b, loc, "host_panel_yield", {buffer, offset, value}, {},
-                {b.getNamedAttr("dst_type", TypeAttr::get(type)),
-                 b.getNamedAttr("widen_bf16", b.getBoolAttr(widen))});
-        });
-    } else if (pk == "widen-window-lhs") {
-      auto outSh = argShape(slotOf(dstArg));
-      int64_t H = std::max<int64_t>(1, outSh[2]);
-      int64_t chunks = std::max<int64_t>(1, outSh[1]);
-      auto st = argStrides(opSlots[0]);
-      int64_t kTiles = (K + 7) / 8;
-      Block *pBb =
-          makeHostOmpFor(z0, host.index(G * kTiles), c1, hasNextPrep, false);
-      host.enter(pBb);
-      Value pWl = pBb->getArgument(0);
-      Value gV = kTiles ? host.div(pWl, host.index(kTiles)) : z0;
-      Value kbV = kTiles ? host.mul(host.rem(pWl, host.index(kTiles)), host.index(8)) : z0;
-      Value kEnd = host.min(host.add(kbV, host.index(8)), K_v);
-      Value batchV = host.div(host.div(gV, host.index(H)), host.index(chunks));
-      Value chunkV = host.rem(host.div(gV, host.index(H)), host.index(chunks));
-      Value headV = host.rem(gV, host.index(H));
-      Block *mbBb = host.loop(z0, M_v, host.index(8));
-      host.enter(mbBb);
-      Value mbIv = mbBb->getArgument(0);
-      Value mEnd = host.min(host.add(mbIv, host.index(8)), M_v);
-      Block *kBb = host.loop(kbV, kEnd, c1);
-      host.enter(kBb);
-      Value kIv = kBb->getArgument(0);
-      Value srcOff = host.add(
-          host.add(host.mul(batchV, host.index(st[0])),
-               host.mul(host.add(host.mul(chunkV, K_v), kIv), host.index(st[1]))),
-          host.mul(headV, host.index(st[2])));
-      auto dt = argDtype(opSlots[0]);
-      Type storage = dt == "f32" ? f32Ty : u16Ty;
-      Value srcRow = host.address(storage, true, hostArgs[opSlots[0]], srcOff);
-      Block *mBb = makeHostOmpFor(mbIv, mEnd, c1, false, true);
-      host.enter(mBb);
-      Value mIv = mBb->getArgument(0);
-      Value dstIdx = host.add(host.mul(host.add(host.mul(gV, M_v), mIv), K_v), kIv);
-      host.element(dt == "bf16" ? "expand_bf" : dt == "f16" ? "expand_f16" : "assign",
-                     dstBuf, dstIdx, f32Ty, srcRow, host.mul(mIv, host.index(st[3])), storage, 4);
-    } else if (intentdsl::cpu::hasPanelLoop(pk)) {
-      if (failed(panel.pack([&](int64_t count, bool vnni) {
-      return
-          makeHostOmpFor(z0, host.index(count), c1, !vnni && hasNextPrep, false);
-      }, [&](Value lo, Value hi, Value step) { return makeHostOmpFor(lo, hi, step, false, true); }))) return failure();
-    } else if (pk == "pack-signed-dot4") {
-      auto st = argStrides(opSlots[0]);
-      int64_t bk = pop->getAttrOfType<IntegerAttr>("rhs_k").getInt();
-      int64_t bb = pop->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      int64_t bn = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
-      int64_t banks = pop->getAttrOfType<IntegerAttr>("cpu.banks").getInt();
-      Block *pBb = makeHostOmpFor(z0, host.index(banks * ncStatic), c1, false, false);
-      host.enter(pBb);
-      Value pIv = pBb->getArgument(0);
-      Value gV = ncStatic ? host.div(pIv, nc_v) : z0;
-      Value cV = ncStatic ? host.mul(host.rem(pIv, nc_v), nr_v) : z0;
-      Value outPtr =
-          host.address(u8Ty, false, dstBuf, host.mul(pIv, host.index(nr * (K + 4))));
-      Value corrPtr = host.address(u32Ty, false,
-                              host.address(u8Ty, false, outPtr, host.index(K * nr)), z0);
-      host.span("zero", {corrPtr, nr_v}, 4);
-      Block *kBb = host.loop(z0, K_v, host.index(4));
-      host.enter(kBb);
-      Value kIv = kBb->getArgument(0);
-      Value baseOff = host.add(host.add(host.mul(gV, host.index(bb < 0 ? 0 : st[bb])),
-                                host.mul(cV, host.index(st[bn]))),
-                           host.mul(kIv, host.index(st[bk])));
-      Value basePtr = host.address(i8Ty, true, hostArgs[opSlots[0]], baseOff);
-      Value dstKPtr = host.address(u8Ty, false, outPtr, host.mul(kIv, nr_v));
-      Block *jBb = makeHostOmpFor(z0, nr_v, c1, false, true);
-      host.enter(jBb);
-      Value jIv = jBb->getArgument(0);
-      makeOp(b, loc, "host_elem_op", {dstKPtr, basePtr, corrPtr, jIv}, {},
-             {b.getNamedAttr("op", b.getStringAttr("dot4_quad")),
-              b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(1)),
-              b.getNamedAttr("strides",
-                             b.getDenseI64ArrayAttr({st[bn], st[bk]}))});
-    } else if (pk == "decode-mx8-lhs") {
-      auto stA = argStrides(opSlots[0]);
-      auto stS = argStrides(opSlots[1]);
-      Block *rBb = makeHostOmpFor(z0, M_v, c1, hasNextPrep, false);
-      host.enter(rBb);
-      Value rIv = rBb->getArgument(0);
-      Block *gBb = host.loop(z0, host.index(K / 32), c1);
-      host.enter(gBb);
-      Value gIv = gBb->getArgument(0);
-      Value scVal = host.loadIndex(
-          hostArgs[opSlots[1]],
-          host.add(host.mul(rIv, host.index(stS[0])), host.mul(gIv, host.index(stS[1]))), u8Ty);
-      Block *tBb = host.loop(z0, host.index(32), c1);
-      host.enter(tBb);
-      Value tIv = tBb->getArgument(0);
-      Value aVal = host.loadIndex(
-          hostArgs[opSlots[0]],
-          host.add(host.add(host.mul(rIv, host.index(stA[0])), host.mul(gIv, host.index(stA[1]))),
-               host.mul(tIv, host.index(stA[2]))),
-          u8Ty);
-      Value dstIdx = host.add(host.add(host.mul(rIv, K_v), host.mul(gIv, host.index(32))), tIv);
-      makeOp(b, loc, "host_elem_op", {dstBuf, dstIdx, aVal, scVal}, {},
-             {b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
-              b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
-    } else if (pk == "decode-mx8-rhs") {
-      auto stB = argStrides(opSlots[0]);
-      auto stS = argStrides(opSlots[1]);
-      int64_t colAx =
-          pop->getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
-      Block *gBb = makeHostOmpFor(z0, host.index(K / 32), c1, false, false);
-      host.enter(gBb);
-      Value gIv = gBb->getArgument(0);
-      Block *tBb = host.loop(z0, host.index(32), c1);
-      host.enter(tBb);
-      Value tIv = tBb->getArgument(0);
-      Block *cBb = host.loop(z0, N_v, c1);
-      host.enter(cBb);
-      Value cIv = cBb->getArgument(0);
-      Value bVal = host.loadIndex(
-          hostArgs[opSlots[0]],
-          host.add(host.add(host.mul(gIv, host.index(stB[0])), host.mul(tIv, host.index(stB[1]))),
-               host.mul(cIv, host.index(stB[2]))),
-          u8Ty);
-      Value scIdx = colAx == 0
-                        ? host.add(host.mul(cIv, host.index(stS[0])),
-                               host.mul(gIv, host.index(stS[1])))
-                        : host.add(host.mul(gIv, host.index(stS[0])),
-                               host.mul(cIv, host.index(stS[1])));
-      Value scVal = host.loadIndex(hostArgs[opSlots[1]], scIdx, u8Ty);
-      Value dstIdx = host.add(host.mul(host.add(host.mul(gIv, host.index(32)), tIv), N_v), cIv);
-      makeOp(b, loc, "host_elem_op", {dstBuf, dstIdx, bVal, scVal}, {},
-             {b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
-              b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
-    } else if (pk == "decode-quant-block-lhs") {
-      Block *rBb = makeHostOmpFor(z0, M_v, c1, hasNextPrep, false);
-      panel.decodeBlock(rBb, true);
-    } else if (pk == "decode-quant-block-rhs") {
-      Block *pBb = makeHostOmpFor(z0, nc_v, c1, hasNextPrep, false);
-      panel.decodeBlock(pBb, false);
-    } else if (pk == "gather-routed-lhs" ||
-               pk == "gather-widen-routed-lhs-f32") {
-      auto stO = argStrides(opSlots[1]);
-      Value activeBegin = host.loadIndex(hostArgs[opSlots[1]], z0, i32Ty);
-      Value activeEnd = host.loadIndex(hostArgs[opSlots[1]],
-                                        host.index(G * stO[0]), i32Ty);
-      Block *rBb = makeHostOmpFor(activeBegin, activeEnd, c1, false, false);
-      panel.gatherRows(rBb, pop->getAttrOfType<IntegerAttr>("multiplicity").getInt());
-    } else {
-      return pop->emitError("unsupported matrix preparation kind ") << pk;
-    }
-    return success();
-  }))) return failure();
+            intentdsl::cpu::PanelHost panel{host, b,    *pop, hostArgs, dstBuf,
+                                            z0,   c1,   M_v,  N_v,      K_v,
+                                            nr_v, nc_v, K,    nr};
+            if (pk.starts_with("map-window-rhs-")) {
+              Block *gBb = makeHostOmpFor(z0, G_v, c1, false, false);
+              panel.mappedWindow(
+                  gBb, argShape(slotOf(dstArg)),
+                  [&](Value lo, Value hi, Value step) {
+                    return makeHostOmpFor(lo, hi, step, false, true);
+                  },
+                  [&]() { return host.allocate(K_v, f32Ty, 3, "stack", 4); },
+                  [&](Value value, Value buffer, Value offset, Type type,
+                      bool widen) {
+                    makeOp(
+                        b, loc, "host_panel_yield", {buffer, offset, value}, {},
+                        {b.getNamedAttr("dst_type", TypeAttr::get(type)),
+                         b.getNamedAttr("widen_bf16", b.getBoolAttr(widen))});
+                  });
+            } else if (pk == "widen-window-lhs") {
+              auto outSh = argShape(slotOf(dstArg));
+              int64_t H = std::max<int64_t>(1, outSh[2]);
+              int64_t chunks = std::max<int64_t>(1, outSh[1]);
+              auto st = argStrides(opSlots[0]);
+              int64_t kTiles = (K + 7) / 8;
+              Block *pBb = makeHostOmpFor(z0, host.index(G * kTiles), c1,
+                                          hasNextPrep, false);
+              host.enter(pBb);
+              Value pWl = pBb->getArgument(0);
+              Value gV = kTiles ? host.div(pWl, host.index(kTiles)) : z0;
+              Value kbV = kTiles ? host.mul(host.rem(pWl, host.index(kTiles)),
+                                            host.index(8))
+                                 : z0;
+              Value kEnd = host.min(host.add(kbV, host.index(8)), K_v);
+              Value batchV =
+                  host.div(host.div(gV, host.index(H)), host.index(chunks));
+              Value chunkV =
+                  host.rem(host.div(gV, host.index(H)), host.index(chunks));
+              Value headV = host.rem(gV, host.index(H));
+              Block *mbBb = host.loop(z0, M_v, host.index(8));
+              host.enter(mbBb);
+              Value mbIv = mbBb->getArgument(0);
+              Value mEnd = host.min(host.add(mbIv, host.index(8)), M_v);
+              Block *kBb = host.loop(kbV, kEnd, c1);
+              host.enter(kBb);
+              Value kIv = kBb->getArgument(0);
+              Value srcOff = host.add(
+                  host.add(host.mul(batchV, host.index(st[0])),
+                           host.mul(host.add(host.mul(chunkV, K_v), kIv),
+                                    host.index(st[1]))),
+                  host.mul(headV, host.index(st[2])));
+              Type storage = panel.inputStorage();
+              Value srcRow =
+                  host.address(storage, true, hostArgs[opSlots[0]], srcOff);
+              Block *mBb = makeHostOmpFor(mbIv, mEnd, c1, false, true);
+              host.enter(mBb);
+              Value mIv = mBb->getArgument(0);
+              Value dstIdx = host.add(
+                  host.mul(host.add(host.mul(gV, M_v), mIv), K_v), kIv);
+              panel.widenInput(dstIdx, srcRow,
+                               host.mul(mIv, host.index(st[3])));
+            } else if (intentdsl::cpu::hasPanelLoop(pk)) {
+              if (failed(panel.pack(
+                      [&](int64_t count, bool vnni) {
+                        return makeHostOmpFor(z0, host.index(count), c1,
+                                              !vnni && hasNextPrep, false);
+                      },
+                      [&](Value lo, Value hi, Value step) {
+                        return makeHostOmpFor(lo, hi, step, false, true);
+                      })))
+                return failure();
+            } else if (pk == "pack-signed-dot4") {
+              auto st = argStrides(opSlots[0]);
+              int64_t bk = pop->getAttrOfType<IntegerAttr>("rhs_k").getInt();
+              int64_t bb =
+                  pop->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
+              int64_t bn =
+                  pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
+              int64_t banks =
+                  pop->getAttrOfType<IntegerAttr>("cpu.banks").getInt();
+              Block *pBb = makeHostOmpFor(z0, host.index(banks * ncStatic), c1,
+                                          false, false);
+              host.enter(pBb);
+              Value pIv = pBb->getArgument(0);
+              Value gV = ncStatic ? host.div(pIv, nc_v) : z0;
+              Value cV = ncStatic ? host.mul(host.rem(pIv, nc_v), nr_v) : z0;
+              Value outPtr = host.address(
+                  u8Ty, false, dstBuf, host.mul(pIv, host.index(nr * (K + 4))));
+              Value corrPtr = host.address(
+                  u32Ty, false,
+                  host.address(u8Ty, false, outPtr, host.index(K * nr)), z0);
+              host.span("zero", {corrPtr, nr_v}, 4);
+              Block *kBb = host.loop(z0, K_v, host.index(4));
+              host.enter(kBb);
+              Value kIv = kBb->getArgument(0);
+              Value baseOff = host.add(
+                  host.add(host.mul(gV, host.index(bb < 0 ? 0 : st[bb])),
+                           host.mul(cV, host.index(st[bn]))),
+                  host.mul(kIv, host.index(st[bk])));
+              Value basePtr =
+                  host.address(i8Ty, true, hostArgs[opSlots[0]], baseOff);
+              Value dstKPtr =
+                  host.address(u8Ty, false, outPtr, host.mul(kIv, nr_v));
+              Block *jBb = makeHostOmpFor(z0, nr_v, c1, false, true);
+              host.enter(jBb);
+              Value jIv = jBb->getArgument(0);
+              makeOp(
+                  b, loc, "host_elem_op", {dstKPtr, basePtr, corrPtr, jIv}, {},
+                  {b.getNamedAttr("op", b.getStringAttr("dot4_quad")),
+                   b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(1)),
+                   b.getNamedAttr("strides",
+                                  b.getDenseI64ArrayAttr({st[bn], st[bk]}))});
+            } else if (pk == "decode-mx8-lhs") {
+              auto stA = argStrides(opSlots[0]);
+              auto stS = argStrides(opSlots[1]);
+              Block *rBb = makeHostOmpFor(z0, M_v, c1, hasNextPrep, false);
+              host.enter(rBb);
+              Value rIv = rBb->getArgument(0);
+              Block *gBb = host.loop(z0, host.index(K / 32), c1);
+              host.enter(gBb);
+              Value gIv = gBb->getArgument(0);
+              Value scVal =
+                  host.loadIndex(hostArgs[opSlots[1]],
+                                 host.add(host.mul(rIv, host.index(stS[0])),
+                                          host.mul(gIv, host.index(stS[1]))),
+                                 u8Ty);
+              Block *tBb = host.loop(z0, host.index(32), c1);
+              host.enter(tBb);
+              Value tIv = tBb->getArgument(0);
+              Value aVal = host.loadIndex(
+                  hostArgs[opSlots[0]],
+                  host.add(host.add(host.mul(rIv, host.index(stA[0])),
+                                    host.mul(gIv, host.index(stA[1]))),
+                           host.mul(tIv, host.index(stA[2]))),
+                  u8Ty);
+              Value dstIdx = host.add(
+                  host.add(host.mul(rIv, K_v), host.mul(gIv, host.index(32))),
+                  tIv);
+              makeOp(b, loc, "host_elem_op", {dstBuf, dstIdx, aVal, scVal}, {},
+                     {b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
+                      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
+            } else if (pk == "decode-mx8-rhs") {
+              auto stB = argStrides(opSlots[0]);
+              auto stS = argStrides(opSlots[1]);
+              int64_t colAx =
+                  pop->getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
+              Block *gBb =
+                  makeHostOmpFor(z0, host.index(K / 32), c1, false, false);
+              host.enter(gBb);
+              Value gIv = gBb->getArgument(0);
+              Block *tBb = host.loop(z0, host.index(32), c1);
+              host.enter(tBb);
+              Value tIv = tBb->getArgument(0);
+              Block *cBb = host.loop(z0, N_v, c1);
+              host.enter(cBb);
+              Value cIv = cBb->getArgument(0);
+              Value bVal = host.loadIndex(
+                  hostArgs[opSlots[0]],
+                  host.add(host.add(host.mul(gIv, host.index(stB[0])),
+                                    host.mul(tIv, host.index(stB[1]))),
+                           host.mul(cIv, host.index(stB[2]))),
+                  u8Ty);
+              Value scIdx = colAx == 0
+                                ? host.add(host.mul(cIv, host.index(stS[0])),
+                                           host.mul(gIv, host.index(stS[1])))
+                                : host.add(host.mul(gIv, host.index(stS[0])),
+                                           host.mul(cIv, host.index(stS[1])));
+              Value scVal = host.loadIndex(hostArgs[opSlots[1]], scIdx, u8Ty);
+              Value dstIdx = host.add(
+                  host.mul(host.add(host.mul(gIv, host.index(32)), tIv), N_v),
+                  cIv);
+              makeOp(b, loc, "host_elem_op", {dstBuf, dstIdx, bVal, scVal}, {},
+                     {b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
+                      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
+            } else if (pk == "decode-quant-block-lhs") {
+              Block *rBb = makeHostOmpFor(z0, M_v, c1, hasNextPrep, false);
+              panel.decodeBlock(rBb, true);
+            } else if (pk == "decode-quant-block-rhs") {
+              Block *pBb = makeHostOmpFor(z0, nc_v, c1, hasNextPrep, false);
+              panel.decodeBlock(pBb, false);
+            } else if (pk == "gather-routed-lhs" ||
+                       pk == "gather-widen-routed-lhs-f32") {
+              auto stO = argStrides(opSlots[1]);
+              Value activeBegin =
+                  host.loadIndex(hostArgs[opSlots[1]], z0, i32Ty);
+              Value activeEnd = host.loadIndex(hostArgs[opSlots[1]],
+                                               host.index(G * stO[0]), i32Ty);
+              Block *rBb =
+                  makeHostOmpFor(activeBegin, activeEnd, c1, false, false);
+              panel.gatherRows(
+                  rBb,
+                  pop->getAttrOfType<IntegerAttr>("multiplicity").getInt());
+            } else {
+              return pop->emitError("unsupported matrix preparation kind ")
+                     << pk;
+            }
+            return success();
+          })))
+    return failure();
 
   struct HostCoordEnv {
     Value g, c, r, dest, src, R, C, batch, chunk, head, ci, cb, aTile, bGrp;
@@ -1240,9 +1307,11 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   };
   auto evalOrigin = [&](const ViewDesc &v, const HostCoordEnv &env) -> Value {
     Value acc = z0;
-    intentdsl::cpu::PanelOrigin origin{z0,env.g,env.c,env.r,env.src,env.dest,env.batch,env.chunk,env.head,K_v,nr,multiplicity};
+    intentdsl::cpu::PanelOrigin origin{
+        z0,        env.g,     env.c,    env.r, env.src, env.dest,
+        env.batch, env.chunk, env.head, K_v,   nr,      multiplicity};
     for (const auto &term : v.originTerms) {
-      Value symVal = origin.coordinate(host,term.coord);
+      Value symVal = origin.coordinate(host, term.coord);
       acc = host.add(acc, host.mul(symVal, host.index(term.stride)));
     }
     return acc;
@@ -1257,16 +1326,18 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Value basePtr;
     if (routed && i == 0) {
       int64_t mBytes = packing == "f32-panels-per-call" ? 4 : argElemBytes;
-      basePtr = host.address(u8Ty, false, membersBuf, host.mul(env.r, host.index(K * mBytes)));
+      basePtr = host.address(u8Ty, false, membersBuf,
+                             host.mul(env.r, host.index(K * mBytes)));
     } else if (routed && v.writes) {
-      env.routedOutBuf =
-          host.allocate(host.index(mr * nr * argElemBytes), u8Ty, 3, "stack", 1);
+      env.routedOutBuf = host.allocate(host.index(mr * nr * argElemBytes), u8Ty,
+                                       3, "stack", 1);
       basePtr = env.routedOutBuf;
     } else if (useTlsPanelStream && i == 0) {
       basePtr = env.aTile;
     } else if (useTlsPanelStream && i == 1) {
-      basePtr = host.address(f32Ty, false, env.bGrp,
-                        host.mul(host.sub(env.ci, env.cb), host.index(K * nr)));
+      basePtr =
+          host.address(f32Ty, false, env.bGrp,
+                       host.mul(host.sub(env.ci, env.cb), host.index(K * nr)));
     } else if (i == 0 && (packing == "mapped-f32-panels" ||
                           packing == "decoded-f32-per-call" ||
                           packing == "decoded-f32-panels")) {
@@ -1276,7 +1347,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value rowIdx = ab < 0 ? env.src : host.add(host.mul(env.g, M_v), env.src);
       basePtr = host.address(
           f32Ty, false, leftBuf,
-          host.mul(rowIdx, host.index(intentdsl::cpu::paddedLhsPanelStride(K))));
+          host.mul(rowIdx,
+                   host.index(intentdsl::cpu::paddedLhsPanelStride(K))));
     } else if (i == 1 &&
                (packing == "mapped-right-per-call" ||
                 packing == "mapped-f32-panels" ||
@@ -1285,10 +1357,11 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       basePtr = host.address(rTy, false, rhsBuf, evalOrigin(v, env));
     } else if (i == 1 && packing == "signed-dot4-panels") {
       int64_t bb = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      Value pIdx = bb < 0 ? host.div(env.c, nr_v)
-                          : host.add(host.mul(env.g, nc_v), host.div(env.c, nr_v));
-      basePtr =
-          host.address(u8Ty, false, rhsBuf, host.mul(pIdx, host.index(nr * (K + 4))));
+      Value pIdx = bb < 0
+                       ? host.div(env.c, nr_v)
+                       : host.add(host.mul(env.g, nc_v), host.div(env.c, nr_v));
+      basePtr = host.address(u8Ty, false, rhsBuf,
+                             host.mul(pIdx, host.index(nr * (K + 4))));
     } else if (i == 1 && (packing == "rhs-panels-per-call" ||
                           packing == "f32-panels-per-call" ||
                           packing == "decoded-f32-panels" ||
@@ -1304,13 +1377,15 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       int64_t kSpan = packing == "vnni-pack32-panels"
                           ? (((K + kAlignBlk - 1) / kAlignBlk) * kAlignBlk)
                           : K;
-      Value pIdx = bb < 0 ? host.div(env.c, nr_v)
-                          : host.add(host.mul(env.g, nc_v), host.div(env.c, nr_v));
+      Value pIdx = bb < 0
+                       ? host.div(env.c, nr_v)
+                       : host.add(host.mul(env.g, nc_v), host.div(env.c, nr_v));
       basePtr = host.address(u8Ty, false, rhsBuf,
-                        host.mul(pIdx, host.index(kSpan * nr * pBytes)));
+                             host.mul(pIdx, host.index(kSpan * nr * pBytes)));
     } else {
-      basePtr = host.address(u8Ty, false, hostArgs[v.slot],
-                        host.mul(evalOrigin(v, env), host.index(argElemBytes)));
+      basePtr =
+          host.address(u8Ty, false, hostArgs[v.slot],
+                       host.mul(evalOrigin(v, env), host.index(argElemBytes)));
     }
     if (floatOff)
       basePtr = host.address(f32Ty, true, basePtr, floatOff);
@@ -1357,15 +1432,17 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Value tidV = tinfo->getResult(0), nthV = tinfo->getResult(1);
     Value c0t = host.div(host.mul(nc_v, tidV), nthV);
     Value c1t = host.div(host.mul(nc_v, host.add(tidV, c1)), nthV);
-    Value bGrpBuf = host.allocate(host.index(tlsCg * K * nr), f32Ty, 1, "tls", 4);
+    Value bGrpBuf =
+        host.allocate(host.index(tlsCg * K * nr), f32Ty, 1, "tls", 4);
     Value aTileBuf = host.allocate(host.index(mr * ldaPad), f32Ty, 0, "tls", 4);
     Value cMacroBuf;
     if (useKcMacro)
       cMacroBuf = host.allocate(host.index(mr * nr), f32Ty, 3, "stack", 4);
     Value okCond = host.bitAnd(
-        host.bitAnd(makeOp(b, loc, "host_thr_ok", {}, {b.getI1Type()})->getResult(0),
-             makeOp(b, loc, "host_ptr_valid", {bGrpBuf}, {b.getI1Type()})
-                 ->getResult(0)),
+        host.bitAnd(
+            makeOp(b, loc, "host_thr_ok", {}, {b.getI1Type()})->getResult(0),
+            makeOp(b, loc, "host_ptr_valid", {bGrpBuf}, {b.getI1Type()})
+                ->getResult(0)),
         makeOp(b, loc, "host_ptr_valid", {aTileBuf}, {b.getI1Type()})
             ->getResult(0));
     Block *okIf = host.guard(okCond);
@@ -1391,31 +1468,38 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         Block *kBb = host.loop(z0, K_v, c1);
         host.enter(kBb);
         Value kIv = kBb->getArgument(0);
-        Value srcPtr = host.address(u16Ty, true, hostArgs[rhsSlot],
-                               host.add(host.mul(kIv, host.index(stB[bk])), cV));
+        Value srcPtr =
+            host.address(u16Ty, true, hostArgs[rhsSlot],
+                         host.add(host.mul(kIv, host.index(stB[bk])), cV));
         Value outPtr = host.address(
             f32Ty, false, bGrpBuf,
             host.mul(host.add(host.mul(host.sub(ciIv, cbIv), K_v), kIv), nr_v));
         host.span(dtB == "bf16" ? "widen_bf16" : "widen_f16",
-                 {outPtr, srcPtr, validV}, 4);
-        Block *zIf = host.guard(host.cmp(arith::CmpIPredicate::slt, validV, nr_v));
+                  {outPtr, srcPtr, validV}, 4);
+        Block *zIf =
+            host.guard(host.cmp(arith::CmpIPredicate::slt, validV, nr_v));
         host.enter(zIf);
         host.span("zero",
-                 {host.address(f32Ty, false, outPtr, validV), host.sub(nr_v, validV)}, 4);
+                  {host.address(f32Ty, false, outPtr, validV),
+                   host.sub(nr_v, validV)},
+                  4);
       } else if (stB[bk] == 1) {
         Value srcPtr = host.address(u16Ty, true, hostArgs[rhsSlot],
-                               host.mul(cV, host.index(stB[bn])));
-        Value outPtr = host.address(f32Ty, false, bGrpBuf,
-                               host.mul(host.sub(ciIv, cbIv), host.index(K * nr)));
-        host.span(dtB == "bf16" ? "widen_transpose_bf16" : "widen_transpose_f16",
-                 {outPtr, srcPtr, K_v, validV, nr_v, host.index(stB[bn])}, 4);
+                                    host.mul(cV, host.index(stB[bn])));
+        Value outPtr =
+            host.address(f32Ty, false, bGrpBuf,
+                         host.mul(host.sub(ciIv, cbIv), host.index(K * nr)));
+        host.span(dtB == "bf16" ? "widen_transpose_bf16"
+                                : "widen_transpose_f16",
+                  {outPtr, srcPtr, K_v, validV, nr_v, host.index(stB[bn])}, 4);
       } else {
         Block *kBb = host.loop(z0, K_v, c1);
         host.enter(kBb);
         Value kIv = kBb->getArgument(0);
-        Value srcPtr = host.address(u16Ty, true, hostArgs[rhsSlot],
-                               host.add(host.mul(kIv, host.index(stB[bk])),
-                                    host.mul(cV, host.index(stB[bn]))));
+        Value srcPtr =
+            host.address(u16Ty, true, hostArgs[rhsSlot],
+                         host.add(host.mul(kIv, host.index(stB[bk])),
+                                  host.mul(cV, host.index(stB[bn]))));
         Value outPtr = host.address(
             f32Ty, false, bGrpBuf,
             host.mul(host.add(host.mul(host.sub(ciIv, cbIv), K_v), kIv), nr_v));
@@ -1423,12 +1507,16 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         host.enter(jBb);
         Value jIv = jBb->getArgument(0);
         host.element(dtB == "bf16" ? "expand_bf" : "expand_f16", outPtr, jIv,
-                       f32Ty, srcPtr, host.mul(jIv, host.index(stB[bn])), u16Ty, 4);
+                     f32Ty, srcPtr, host.mul(jIv, host.index(stB[bn])), u16Ty,
+                     4);
         host.enter(kBb);
-        Block *zIf = host.guard(host.cmp(arith::CmpIPredicate::slt, validV, nr_v));
+        Block *zIf =
+            host.guard(host.cmp(arith::CmpIPredicate::slt, validV, nr_v));
         host.enter(zIf);
         host.span("zero",
-                 {host.address(f32Ty, false, outPtr, validV), host.sub(nr_v, validV)}, 4);
+                  {host.address(f32Ty, false, outPtr, validV),
+                   host.sub(nr_v, validV)},
+                  4);
       }
     }
     host.enter(cbBb);
@@ -1449,10 +1537,13 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Block *rwBb = host.loop(z0, RV, c1);
       host.enter(rwBb);
       Value rwIv = rwBb->getArgument(0);
-      Value aIn = host.address(u16Ty, true, hostArgs[lhsSlot],
-                          host.mul(host.add(rV, rwIv), host.index(stA[am])));
-      Value aOut = host.address(f32Ty, false, aTileBuf, host.mul(rwIv, host.index(ldaPad)));
-      host.span(dtA == "bf16" ? "widen_bf16" : "widen_f16", {aOut, aIn, K_v}, 4);
+      Value aIn =
+          host.address(u16Ty, true, hostArgs[lhsSlot],
+                       host.mul(host.add(rV, rwIv), host.index(stA[am])));
+      Value aOut = host.address(f32Ty, false, aTileBuf,
+                                host.mul(rwIv, host.index(ldaPad)));
+      host.span(dtA == "bf16" ? "widen_bf16" : "widen_f16", {aOut, aIn, K_v},
+                4);
     }
     host.enter(riBb);
     Block *ciBb = host.loop(cbIv, ceV, c1);
@@ -1472,7 +1563,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         Value p0 = emitViewPtrVal(0, env);
         Value aSub = host.address(f32Ty, true, p0, k0Iv);
         Value p1 = emitViewPtrVal(1, env);
-        Value bSub = host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
+        Value bSub =
+            host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
         Value bh =
             makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV, k0Iv},
                    {b.getIndexType()},
@@ -1493,7 +1585,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       for (size_t i = 0; i < views.size(); ++i)
         pVals.push_back(emitViewPtrVal(
             i, env,
-            i == 0 ? kLastV : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
+            i == 0 ? kLastV
+                   : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
       emitCallPanel(pVals, RV, CV, bh, brgScratchVal, cMacroBuf);
     } else {
       Value bh =
@@ -1523,9 +1616,11 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         host.cmp(arith::CmpIPredicate::eq, host.rem(nthV, host.index(4)), z0);
     Value mod2Eq0 =
         host.cmp(arith::CmpIPredicate::eq, host.rem(nthV, host.index(2)), z0);
-    Value tnV = ncStatic >= 4
-                    ? host.select(mod4Eq0, host.index(4), host.select(mod2Eq0, host.index(2), c1))
-                    : (ncStatic >= 2 ? host.select(mod2Eq0, host.index(2), c1) : c1);
+    Value tnV =
+        ncStatic >= 4
+            ? host.select(mod4Eq0, host.index(4),
+                          host.select(mod2Eq0, host.index(2), c1))
+            : (ncStatic >= 2 ? host.select(mod2Eq0, host.index(2), c1) : c1);
     Value tmV = host.div(nthV, tnV);
     Value txV = host.rem(tidV, tnV);
     Value tyV = host.div(tidV, tnV);
@@ -1553,7 +1648,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value p0 = emitViewPtrVal(0, env);
       Value aSub = host.address(f32Ty, true, p0, k0Iv);
       Value p1 = emitViewPtrVal(1, env);
-      Value bSub = host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
+      Value bSub =
+          host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
       Value bh =
           makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV, k0Iv},
                  {b.getIndexType()},
@@ -1571,7 +1667,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     for (size_t i = 0; i < views.size(); ++i)
       pVals.push_back(emitViewPtrVal(
           i, env,
-          i == 0 ? kLastV : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
+          i == 0 ? kLastV
+                 : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
     emitCallPanel(pVals, RV, CV, bh, brgScratchVal, cMacroBuf);
   } else if (useKcMacro) {
     int64_t cb = ncStatic >= 4 ? 4 : (ncStatic >= 2 ? 2 : 1);
@@ -1594,8 +1691,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Value mrem = host.rem(mjobIv, host.index(ncM * mbM));
     Value cmV = host.div(mrem, host.index(mbM));
     Value rmV = host.rem(mrem, host.index(mbM));
-    Value cbCur = host.min(host.sub(nc_v, host.mul(cmV, host.index(cb))), host.index(cb));
-    Value rbCur = host.min(host.sub(mb_v, host.mul(rmV, host.index(rb))), host.index(rb));
+    Value cbCur =
+        host.min(host.sub(nc_v, host.mul(cmV, host.index(cb))), host.index(cb));
+    Value rbCur =
+        host.min(host.sub(mb_v, host.mul(rmV, host.index(rb))), host.index(rb));
     {
       Block *k0Bb = host.loop(z0, kLastV, host.index(kBrgemmKc));
       host.enter(k0Bb);
@@ -1607,7 +1706,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value CV = host.min(host.sub(N_v, cV), nr_v);
       HostCoordEnv envB{gV, cV, z0, z0, z0, z0, CV, z0, z0, z0, {}, {}, {}, {}, {}};
       Value p1 = emitViewPtrVal(1, envB);
-      Value bSub = host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
+      Value bSub =
+          host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
       Block *ri1Bb = host.loop(z0, rbCur, c1);
       host.enter(ri1Bb);
       Value riIv = ri1Bb->getArgument(0);
@@ -1617,9 +1717,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       HostCoordEnv envA{gV, cV, rV, rV, rV, RV, CV, z0, z0, z0, {}, {}, {}, {}, {}};
       Value p0 = emitViewPtrVal(0, envA);
       Value aSub = host.address(f32Ty, true, p0, k0Iv);
-      Value cSub = host.address(
-          f32Ty, false, cMacroBuf,
-          host.mul(host.add(host.mul(riIv, host.index(cb)), ciIv), host.index(tileElems)));
+      Value cSub =
+          host.address(f32Ty, false, cMacroBuf,
+                       host.mul(host.add(host.mul(riIv, host.index(cb)), ciIv),
+                                host.index(tileElems)));
       Value bh =
           makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV, k0Iv},
                  {b.getIndexType()},
@@ -1651,10 +1752,12 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       for (size_t i = 0; i < views.size(); ++i)
         pVals.push_back(emitViewPtrVal(
             i, env,
-            i == 0 ? kLastV : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
-      Value cSub = host.address(
-          f32Ty, false, cMacroBuf,
-          host.mul(host.add(host.mul(riIv, host.index(cb)), ciIv), host.index(tileElems)));
+            i == 0 ? kLastV
+                   : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
+      Value cSub =
+          host.address(f32Ty, false, cMacroBuf,
+                       host.mul(host.add(host.mul(riIv, host.index(cb)), ciIv),
+                                host.index(tileElems)));
       emitCallPanel(pVals, RV, CV, bh, brgScratchVal, cSub);
     }
   } else {
@@ -1729,14 +1832,14 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         host.mul(host.add(routedEnv.r, iIv), host.index(routesStride)), i32Ty);
     Value outOff = host.mul(
         host.add(host.add(host.mul(host.div(di, host.index(multiplicity)),
-                       host.index(origDstStrides[0])),
-                  host.mul(host.rem(di, host.index(multiplicity)),
-                       host.index(origDstStrides[1]))),
-             host.mul(routedEnv.c, host.index(origDstStrides[2]))),
+                                   host.index(origDstStrides[0])),
+                          host.mul(host.rem(di, host.index(multiplicity)),
+                                   host.index(origDstStrides[1]))),
+                 host.mul(routedEnv.c, host.index(origDstStrides[2]))),
         host.index(dstBytes));
     Value outPtr = host.address(u8Ty, false, hostArgs[slotOf(dstArg)], outOff);
     Value fromPtr = host.address(u8Ty, true, routedEnv.routedOutBuf,
-                            host.mul(iIv, host.index(nr * dstBytes)));
+                                 host.mul(iIv, host.index(nr * dstBytes)));
     if (origDstStrides[2] == 1) {
       host.span("memcpy", {outPtr, fromPtr, routedEnv.C}, dstBytes);
     } else {
@@ -1745,8 +1848,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value jIv = jBb->getArgument(0);
       host.copyElement(
           host.address(u8Ty, false, outPtr,
-                  host.mul(jIv, host.index(origDstStrides[2] * dstBytes))),
-          host.address(u8Ty, true, fromPtr, host.mul(jIv, host.index(dstBytes))), dstBytes);
+                       host.mul(jIv, host.index(origDstStrides[2] * dstBytes))),
+          host.address(u8Ty, true, fromPtr,
+                       host.mul(jIv, host.index(dstBytes))),
+          dstBytes);
     }
   }
 

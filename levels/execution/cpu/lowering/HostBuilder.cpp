@@ -3,180 +3,176 @@
 namespace intentdsl::cpu {
 using namespace mlir;
 
-Operation *HostBuilder::op(StringRef name, ValueRange inputs, TypeRange types, ArrayRef<NamedAttribute> attrs) {
+Operation *HostBuilder::op(StringRef name, ValueRange inputs, TypeRange types,
+                           ArrayRef<NamedAttribute> attrs) {
   OperationState s(loc, (dialect + "." + name).str());
   s.addOperands(inputs);
   s.addTypes(types);
   s.addAttributes(attrs);
   return b.create(s);
 }
-Block *HostBuilder::workshare(ValueRange boundsAndControls, bool simd, bool nowait, StringRef schedule,
+Block *HostBuilder::workshare(ValueRange boundsAndControls, bool simd,
+                              bool nowait, StringRef schedule,
                               ArrayRef<NamedAttribute> clauses) {
   NamedAttrList attrs(clauses);
   attrs.set("schedule", b.getStringAttr(schedule));
   attrs.set("simd", b.getBoolAttr(simd));
-  if (nowait) attrs.set("nowait", b.getBoolAttr(true));
+  if (nowait)
+    attrs.set("nowait", b.getBoolAttr(true));
   return region("host_omp_for", boundsAndControls, attrs.getAttrs(), true);
 }
 Value HostBuilder::index(int64_t v) {
-    return b.create<arith::ConstantIndexOp>(loc, v);
-  }
+  return b.create<arith::ConstantIndexOp>(loc, v);
+}
 
 Value HostBuilder::boolean(bool v) {
-    return b.create<arith::ConstantIntOp>(loc, v ? 1 : 0, 1);
-  }
+  return b.create<arith::ConstantIntOp>(loc, v ? 1 : 0, 1);
+}
 
 Value HostBuilder::zeroF32() {
-    return b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0f));
-  }
+  return b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0f));
+}
 
 Value HostBuilder::add(Value x, Value y) {
-    return b.create<arith::AddIOp>(loc, x, y);
-  }
+  return b.create<arith::AddIOp>(loc, x, y);
+}
 
 Value HostBuilder::sub(Value x, Value y) {
-    return b.create<arith::SubIOp>(loc, x, y);
-  }
+  return b.create<arith::SubIOp>(loc, x, y);
+}
 
 Value HostBuilder::mul(Value x, Value y) {
-    return b.create<arith::MulIOp>(loc, x, y);
-  }
+  return b.create<arith::MulIOp>(loc, x, y);
+}
 
 Value HostBuilder::div(Value x, Value y) {
-    return b.create<arith::DivSIOp>(loc, x, y);
-  }
+  return b.create<arith::DivSIOp>(loc, x, y);
+}
 
 Value HostBuilder::rem(Value x, Value y) {
-    return b.create<arith::RemSIOp>(loc, x, y);
-  }
+  return b.create<arith::RemSIOp>(loc, x, y);
+}
 
 Value HostBuilder::min(Value x, Value y) {
-    return b.create<arith::MinSIOp>(loc, x, y);
-  }
+  return b.create<arith::MinSIOp>(loc, x, y);
+}
 
 Value HostBuilder::cmp(arith::CmpIPredicate p, Value x, Value y) {
-    return b.create<arith::CmpIOp>(loc, p, x, y);
-  }
+  return b.create<arith::CmpIOp>(loc, p, x, y);
+}
 
 Value HostBuilder::select(Value c, Value t, Value f) {
-    return b.create<arith::SelectOp>(loc, c, t, f);
-  }
+  return b.create<arith::SelectOp>(loc, c, t, f);
+}
 
 Value HostBuilder::bitAnd(Value x, Value y) {
-    return b.create<arith::AndIOp>(loc, x, y);
-  }
+  return b.create<arith::AndIOp>(loc, x, y);
+}
 
 Value HostBuilder::bitOr(Value x, Value y) {
-    return b.create<arith::OrIOp>(loc, x, y);
-  }
+  return b.create<arith::OrIOp>(loc, x, y);
+}
 
 Value HostBuilder::logicalNot(Value x) {
-    return b.create<arith::XOrIOp>(loc, x, boolean(true));
-  }
+  return b.create<arith::XOrIOp>(loc, x, boolean(true));
+}
 
 void HostBuilder::enter(Block *bb) { b.setInsertionPoint(bb->getTerminator()); }
 
-Block * HostBuilder::region(StringRef opName, ValueRange operands,
-                            ArrayRef<NamedAttribute> attrs,
-                            bool withIv) {
-    OperationState s(loc, (dialect + "." + opName).str());
-    s.addOperands(operands);
-    s.addAttributes(attrs);
-    Block &bb = s.addRegion()->emplaceBlock();
-    if (withIv)
-      bb.addArgument(b.getIndexType(), loc);
-    b.create(s);
-    OpBuilder::InsertionGuard g(b);
-    b.setInsertionPointToEnd(&bb);
-    op( "end");
-    return &bb;
-  }
+Block *HostBuilder::region(StringRef opName, ValueRange operands,
+                           ArrayRef<NamedAttribute> attrs, bool withIv) {
+  OperationState s(loc, (dialect + "." + opName).str());
+  s.addOperands(operands);
+  s.addAttributes(attrs);
+  Block &bb = s.addRegion()->emplaceBlock();
+  if (withIv)
+    bb.addArgument(b.getIndexType(), loc);
+  b.create(s);
+  OpBuilder::InsertionGuard g(b);
+  b.setInsertionPointToEnd(&bb);
+  op("end");
+  return &bb;
+}
 
-Block * HostBuilder::guard(Value cond) {
-    return region("host_if", {cond}, {}, false);
-  }
+Block *HostBuilder::guard(Value cond) {
+  return region("host_if", {cond}, {}, false);
+}
 
-Block * HostBuilder::loop(Value lb, Value ub, Value step) {
-    return region("host_for", {lb, ub, step}, {}, true);
-  }
+Block *HostBuilder::loop(Value lb, Value ub, Value step) {
+  return region("host_for", {lb, ub, step}, {}, true);
+}
 
-Value HostBuilder::address(Type elemTy, bool isConst, Value base,
-                     Value off) {
-    return op( "host_ptr_offset", {base, off}, {b.getIndexType()},
-                  {b.getNamedAttr("elem_type", TypeAttr::get(elemTy)),
-                   b.getNamedAttr("is_const", b.getBoolAttr(isConst))})
-        ->getResult(0);
-  }
+Value HostBuilder::address(Type elemTy, bool isConst, Value base, Value off) {
+  return op("host_ptr_offset", {base, off}, {b.getIndexType()},
+            {b.getNamedAttr("elem_type", TypeAttr::get(elemTy)),
+             b.getNamedAttr("is_const", b.getBoolAttr(isConst))})
+      ->getResult(0);
+}
 
-Value HostBuilder::load(Value basePtr, Value idx, Type elemTy,
-                          Type resTy) {
-    return op( "host_load_scalar", {basePtr, idx},
-                  {resTy ? resTy : elemTy},
-                  {b.getNamedAttr("elem_type", TypeAttr::get(elemTy))})
-        ->getResult(0);
-  }
+Value HostBuilder::load(Value basePtr, Value idx, Type elemTy, Type resTy) {
+  return op("host_load_scalar", {basePtr, idx}, {resTy ? resTy : elemTy},
+            {b.getNamedAttr("elem_type", TypeAttr::get(elemTy))})
+      ->getResult(0);
+}
 
 Value HostBuilder::loadIndex(Value basePtr, Value idx, Type elemTy) {
-    return load(basePtr, idx, elemTy, b.getIndexType());
-  }
+  return load(basePtr, idx, elemTy, b.getIndexType());
+}
 
 void HostBuilder::span(StringRef opKind, ValueRange args, int64_t eb,
-                      ArrayRef<int64_t> params,
-                      Attribute fmtAttr) {
-    SmallVector<NamedAttribute, 4> attrs{
-        b.getNamedAttr("op", b.getStringAttr(opKind)),
-        b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb))};
-    if (!params.empty())
-      attrs.push_back(
-          b.getNamedAttr("params", b.getDenseI64ArrayAttr(params)));
-    if (fmtAttr)
-      attrs.push_back(b.getNamedAttr("format", fmtAttr));
-    op( "host_span_op", args, {}, attrs);
-  }
+                       ArrayRef<int64_t> params, Attribute fmtAttr) {
+  SmallVector<NamedAttribute, 4> attrs{
+      b.getNamedAttr("op", b.getStringAttr(opKind)),
+      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb))};
+  if (!params.empty())
+    attrs.push_back(b.getNamedAttr("params", b.getDenseI64ArrayAttr(params)));
+  if (fmtAttr)
+    attrs.push_back(b.getNamedAttr("format", fmtAttr));
+  op("host_span_op", args, {}, attrs);
+}
 
 void HostBuilder::element(StringRef opKind, Value dstPtr, Value dstIdx,
-                            Type dstTy, Value srcPtr, Value srcIdx, Type srcTy,
-                            int64_t eb) {
-    op( "host_elem_op", {dstPtr, dstIdx, srcPtr, srcIdx}, {},
-           {b.getNamedAttr("op", b.getStringAttr(opKind)),
-            b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb)),
-            b.getNamedAttr("dst_type", TypeAttr::get(dstTy)),
-            b.getNamedAttr("src_type", TypeAttr::get(srcTy))});
-  }
+                          Type dstTy, Value srcPtr, Value srcIdx, Type srcTy,
+                          int64_t eb) {
+  op("host_elem_op", {dstPtr, dstIdx, srcPtr, srcIdx}, {},
+     {b.getNamedAttr("op", b.getStringAttr(opKind)),
+      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb)),
+      b.getNamedAttr("dst_type", TypeAttr::get(dstTy)),
+      b.getNamedAttr("src_type", TypeAttr::get(srcTy))});
+}
 
 void HostBuilder::copyElement(Value dstPtr, Value srcPtr, int64_t eb) {
-    op( "host_elem_op", {dstPtr, srcPtr}, {},
-           {b.getNamedAttr("op", b.getStringAttr("memcpy")),
-            b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb))});
-  }
+  op("host_elem_op", {dstPtr, srcPtr}, {},
+     {b.getNamedAttr("op", b.getStringAttr("memcpy")),
+      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb))});
+}
 
 void HostBuilder::storeElement(Value dstPtr, Value dstIdx, Type dstTy,
-                              Value val, int64_t eb) {
-    op( "host_elem_op", {dstPtr, dstIdx, val}, {},
-           {b.getNamedAttr("op", b.getStringAttr("assign")),
-            b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb)),
-            b.getNamedAttr("dst_type", TypeAttr::get(dstTy))});
-  }
+                               Value val, int64_t eb) {
+  op("host_elem_op", {dstPtr, dstIdx, val}, {},
+     {b.getNamedAttr("op", b.getStringAttr("assign")),
+      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb)),
+      b.getNamedAttr("dst_type", TypeAttr::get(dstTy))});
+}
 
 Value HostBuilder::allocate(Value count, Type elemTy, int64_t wsSlot,
-                       StringRef place, int64_t elemBytes,
-                       std::optional<int64_t> staticCnt,
-                       ArrayRef<Value> cleanPtrs,
-                       ArrayRef<int64_t> cleanSlots) {
-    SmallVector<NamedAttribute, 6> attrs{
-        b.getNamedAttr("elem_type", TypeAttr::get(elemTy)),
-        b.getNamedAttr("ws_slot", b.getI64IntegerAttr(wsSlot)),
-        b.getNamedAttr("placement", b.getStringAttr(place)),
-        b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(elemBytes))};
-    if (staticCnt)
-      attrs.push_back(
-          b.getNamedAttr("static_count", b.getI64IntegerAttr(*staticCnt)));
-    if (!cleanSlots.empty())
-      attrs.push_back(
-          b.getNamedAttr("cleanup_slots", b.getDenseI64ArrayAttr(cleanSlots)));
-    SmallVector<Value> ops{count};
-    ops.append(cleanPtrs.begin(), cleanPtrs.end());
-    return op( "host_alloc", ops, {b.getIndexType()}, attrs)
-        ->getResult(0);
-  }
+                            StringRef place, int64_t elemBytes,
+                            std::optional<int64_t> staticCnt,
+                            ArrayRef<Value> cleanPtrs,
+                            ArrayRef<int64_t> cleanSlots) {
+  SmallVector<NamedAttribute, 6> attrs{
+      b.getNamedAttr("elem_type", TypeAttr::get(elemTy)),
+      b.getNamedAttr("ws_slot", b.getI64IntegerAttr(wsSlot)),
+      b.getNamedAttr("placement", b.getStringAttr(place)),
+      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(elemBytes))};
+  if (staticCnt)
+    attrs.push_back(
+        b.getNamedAttr("static_count", b.getI64IntegerAttr(*staticCnt)));
+  if (!cleanSlots.empty())
+    attrs.push_back(
+        b.getNamedAttr("cleanup_slots", b.getDenseI64ArrayAttr(cleanSlots)));
+  SmallVector<Value> ops{count};
+  ops.append(cleanPtrs.begin(), cleanPtrs.end());
+  return op("host_alloc", ops, {b.getIndexType()}, attrs)->getResult(0);
+}
 } // namespace intentdsl::cpu
