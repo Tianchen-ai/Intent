@@ -727,6 +727,8 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
   bool badBuf =
       space
           .walk([&](Operation *op) {
+            if (kir::privateStorage(*op))
+              return WalkResult::advance();
             auto n = op->getName().getStringRef();
             if (n == "cpu.local_buffer") {
               if (localBuf || op->getBlock() != &space.getRegion(0).front())

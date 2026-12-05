@@ -125,6 +125,7 @@ struct OrderedLowerer {
       : fn(fn), space(space), b(b), loc(loc), batch(batch),
         vectorBits(vectorBits) {}
   Value localStackBuf;
+  DenseMap<Value, Value> privateStacks;
   BlockArgument innerOwnerArg;
   bool batchSimd = false;
   bool inInnerVecLoop = false;
@@ -481,6 +482,8 @@ struct OrderedLowerer {
       return false;
     auto n = op.getName().getStringRef();
     auto kind = op.getName().stripDialect();
+    if (intentdsl::kir::privateStorage(op))
+      return false;
     if (!inInnerVecLoop && op.getNumResults() == 1 &&
         !isa<ShapedType>(op.getResult(0).getType()) &&
         (isMemoryEffectFree(&op) || isa<memref::LoadOp>(op)) &&
@@ -946,6 +949,10 @@ struct OrderedLowerer {
                               IRMapping &map) {
     auto n = op.getName().getStringRef();
     auto kind = op.getName().stripDialect();
+    if (auto alloc = dyn_cast<memref::AllocaOp>(op)) {
+      map.map(alloc.getResult(), privateStacks.at(alloc.getResult()));
+      return success();
+    }
     if (n == "cpu.all_finite") {
       if (!valuePanel) {
         map.map(op.getResult(0), b.create<arith::ConstantIntOp>(loc, 0, 1));
@@ -966,22 +973,24 @@ struct OrderedLowerer {
     if (n == "cpu.buffer_store") {
       Value val = map.lookup(op.getOperand(0));
       Value off = map.lookup(op.getOperand(2));
+      Value ptr = map.lookup(op.getOperand(1));
       Value addr =
           batch == 1
-              ? makeAddr(b, loc, localStackBuf, {off}, {1})
-              : makeAddr(b, loc, localStackBuf,
+              ? makeAddr(b, loc, ptr, {off}, {1})
+              : makeAddr(b, loc, ptr,
                          {off, constIdx(b, loc, laneIdx)}, {batch, 1});
-      makeOp(b, loc, "store_scalar", {localStackBuf, addr, val});
+      makeOp(b, loc, "store_scalar", {ptr, addr, val});
       return success();
     }
     if (n == "cpu.buffer_load") {
       Value off = map.lookup(op.getOperand(1));
+      Value ptr = map.lookup(op.getOperand(0));
       Value addr =
           batch == 1
-              ? makeAddr(b, loc, localStackBuf, {off}, {1})
-              : makeAddr(b, loc, localStackBuf,
+              ? makeAddr(b, loc, ptr, {off}, {1})
+              : makeAddr(b, loc, ptr,
                          {off, constIdx(b, loc, laneIdx)}, {batch, 1});
-      Value res = makeOp(b, loc, "load_scalar", {localStackBuf, addr},
+      Value res = makeOp(b, loc, "load_scalar", {ptr, addr},
                          {op.getResult(0).getType()})
                       ->getResult(0);
       map.map(op.getResult(0), res);
@@ -3455,7 +3464,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   }
   lowerer.wideViews.resize(batch);
   lowerer.wideSplats.resize(batch);
-  bool usesStack = bool(foldTile) || foundLocalBuf != nullptr ||
+  bool usesStack = !space.getRegion(0).front().getOps<memref::AllocaOp>().empty() ||
+                   bool(foldTile) || foundLocalBuf != nullptr ||
                    lowerer.invFloatsPerLane > 0 || lowerer.accExtent > 0;
 
   OperationState progState(loc, "mojo_row.ordered_program");
@@ -3511,6 +3521,14 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
 
   b.setInsertionPointToEnd(&fnBb);
 
+  for (auto alloc : space.getRegion(0).front().getOps<memref::AllocaOp>()) {
+    auto ty = alloc.getType();
+    lowerer.privateStacks[alloc.getResult()] =
+        makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
+               {b.getNamedAttr("dtype", TypeAttr::get(ty.getElementType())),
+                b.getNamedAttr("count", b.getI64IntegerAttr(batch * ty.getNumElements()))})
+            ->getResult(0);
+  }
   if (brg && !foldTile) {
     auto buffer = [&](Type dtype, int64_t count) {
       return makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},

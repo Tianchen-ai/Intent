@@ -1032,7 +1032,109 @@ struct Element {
   struct Local {
     SmallVector<int64_t> shape;
     Coords slots;
+    Value storage;
   };
+  Value privateRead(Value storage, Value at) {
+    OperationState s(loc, "cpu.buffer_load");
+    s.addOperands({storage, at});
+    s.addTypes(getElementTypeOrSelf(storage));
+    return b.create(s)->getResult(0);
+  }
+  void privateWrite(Value storage, Value at, Value value) {
+    OperationState s(loc, "cpu.buffer_store");
+    s.addOperands({value, storage, at});
+    b.create(s);
+  }
+  Value allocatePrivate(Block &owner, int64_t count, Type element, Value init) {
+    Value storage;
+    {
+      OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPointToStart(&owner);
+      storage = b.create<memref::AllocaOp>(loc, MemRefType::get({count}, element));
+    }
+    auto fill = b.create<scf::ForOp>(loc, index(0), index(count), index(1));
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointToStart(fill.getBody());
+    privateWrite(storage, fill.getInductionVar(), init);
+    return storage;
+  }
+
+  // A final tensor read observes the last writer. Earlier scalar reads are
+  // captured on the spot. Overlapping tensor snapshots retain the SSA path.
+  static bool canBufferize(Value buf) {
+    Block *scope = buf.getDefiningOp()->getBlock();
+    SmallVector<Operation *> writes, reads;
+    for (Operation *user : buf.getUsers()) {
+      auto name = user->getName().getStringRef();
+      if (name == "kir.buffer_store") {
+        auto layout = user->getAttrOfType<StringAttr>("layout").getValue();
+        if (layout.empty() || layout.find_first_not_of('i') != StringRef::npos)
+          return false;
+        writes.push_back(scope->findAncestorOpInBlock(*user));
+      } else if (name == "kir.buffer_load") {
+        if (rank(user->getResult(0))) {
+          if (user->getBlock() != scope)
+            return false;
+          reads.push_back(user);
+        }
+      } else
+        return false;
+    }
+    return !writes.empty() && llvm::all_of(writes, [&](Operation *store) {
+      return store && llvm::all_of(reads, [&](Operation *read) {
+        return store->isBeforeInBlock(read);
+      });
+    });
+  }
+  static bool nativePrivateElement(Type t) {
+    return t.isF16() || t.isBF16() || t.isF32() || t.isF64() ||
+           t.isInteger(8) || t.isInteger(16) || t.isInteger(32) || t.isInteger(64);
+  }
+
+  // A dense elementwise epilogue consumes every bucket. Visit the inputs
+  // once and keep each bucket's accumulator in its original dtype and order.
+  bool materializeKeys(Operation &op, Block &owner) {
+    Value result = op.getResult(0), keys = op.getOperand(0);
+    Type elem = getElementTypeOrSelf(result);
+    if (dialect != "cpu" || rank(keys) != 1 || !nativePrivateElement(elem) ||
+        result.use_empty() || !llvm::all_of(result.getUsers(), [](Operation *u) {
+          return u->getName().getStringRef() == "kir.map";
+        }))
+      return false;
+    Value size = get(op.getOperand(2), {});
+    auto bins = getConstantIntValue(size);
+    if (!bins || *bins <= 0 || *bins > 4096)
+      return false;
+    Value storage = allocatePrivate(owner, *bins, elem, get(op.getOperand(4), {}));
+    auto *outer = b.getInsertionBlock();
+    b.create<scf::ForOp>(loc, index(0), extent(keys, 0), index(1), ValueRange{},
+        [&](OpBuilder &at, Location l, Value i, ValueRange) {
+          OpBuilder::InsertionGuard guard(b);
+          enter(at, outer);
+          Value key = get(keys, {i});
+          if (!key.getType().isIndex())
+            key = b.create<arith::IndexCastOp>(l, b.getIndexType(), key);
+          Value valid = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::ult, key, size);
+          Value mask = op.getOperand(3);
+          valid = b.createOrFold<arith::AndIOp>(l, valid, get(mask, broadcast(mask, {i})));
+          auto branch = b.create<scf::IfOp>(l, valid, false);
+          {
+            OpBuilder::InsertionGuard nested(b);
+            parent[branch.thenBlock()] = b.getInsertionBlock();
+            b.setInsertionPoint(branch.thenYield());
+            Block &combine = op.getRegion(0).front();
+            Value source = op.getOperand(1);
+            env[combine.getArgument(0)] = {privateRead(storage, key), {}};
+            env[combine.getArgument(1)] = {get(source, broadcast(source, {i})), {}};
+            privateWrite(storage, key, get(combine.getTerminator()->getOperand(0), {}));
+            for (Value arg : combine.getArguments())
+              env.erase(arg);
+          }
+          b.create<scf::YieldOp>(l);
+        });
+    tensors[result] = Local{{*bins}, {}, storage};
+    return true;
+  }
   llvm::MapVector<Value, Local> locals;
   DenseMap<Value, Local> snapshots;
   DenseMap<Value, Local> tensors;
@@ -2169,6 +2271,8 @@ struct Element {
     auto *enclosing = b.getInsertionBlock();
     if (auto it = tensors.find(v); it != tensors.end()) {
       auto &s = it->second;
+      if (s.storage)
+        return privateRead(s.storage, linear(s, c));
       if (s.slots.empty())
         return b.create<arith::ConstantOp>(
             loc, b.getZeroAttr(getElementTypeOrSelf(v)));
@@ -2293,6 +2397,12 @@ struct Element {
       if (snapshot == snapshots.end())
         return error(v, "missing lexical buffer snapshot");
       auto &buf = snapshot->second;
+      if (buf.storage) {
+        Value off = linear(buf, address(op, c, 1));
+        auto size = index(cast<MemRefType>(buf.storage.getType()).getNumElements());
+        Value valid = b.createOrFold<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, off, size);
+        return privateRead(buf.storage, choose(valid, off, index(0)));
+      }
       if (buf.slots.empty())
         return error(v, "read of an empty local buffer");
       Value off = linear(buf, address(op, c, 1)), val = buf.slots.front();
@@ -3478,10 +3588,16 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           auto zero = b.create<arith::ConstantOp>(
               l,
               b.getZeroAttr(cast<MemRefType>(buf.getType()).getElementType()));
-          local.slots.assign(count, zero);
+          if (dialect == "cpu" && count > 1 && Element::nativePrivateElement(zero.getType()) &&
+              Element::canBufferize(buf))
+            local.storage = e.allocatePrivate(bb, count, zero.getType(), zero);
+          else
+            local.slots.assign(count, zero);
           allocated.push_back(buf);
           continue;
         }
+        if (n == "kir.reduce_by_key" && e.materializeKeys(op, bb))
+          continue;
         if (n == "kir.buffer_load") {
           auto it = e.locals.find(op.getOperand(0));
           if (it == e.locals.end())
@@ -3496,6 +3612,17 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         if (n == "kir.buffer_store") {
           auto &local = e.locals[op.getOperand(0)];
           auto layout = op.getAttrOfType<StringAttr>("layout").getValue();
+          if (local.storage) {
+            Value at = e.linear(local, e.address(&op, {}, 2));
+            auto size = e.index(cast<MemRefType>(local.storage.getType()).getNumElements());
+            auto valid = b.createOrFold<arith::CmpIOp>(l, arith::CmpIPredicate::ult, at, size);
+            Value value = e.get(op.getOperand(1), {});
+            auto branch = b.create<scf::IfOp>(l, valid, false);
+            OpBuilder::InsertionGuard guard(b);
+            b.setInsertionPoint(branch.thenYield());
+            e.privateWrite(local.storage, at, value);
+            continue;
+          }
           if (llvm::all_of(layout, [](char c) { return c == 'a'; })) {
             for (unsigned i = 0; i < local.slots.size(); ++i) {
               Coords cs;

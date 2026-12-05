@@ -3404,8 +3404,28 @@ struct OrderedLowerer {
                         const intentdsl::cpu::FoldRemainder *fringe = nullptr) {
     StringRef name = op.getName().getStringRef();
     StringRef kind = op.getName().stripDialect();
-    if (kind == "end" || name == "cpu.local_buffer")
+    if (kind == "end" || name == "cpu.local_buffer" || isa<memref::AllocaOp>(op))
       return success();
+    if (Value storage = intentdsl::kir::privateStorage(op)) {
+      bool read = name == "cpu.buffer_load";
+      Type ty = cast<MemRefType>(storage.getType()).getElementType();
+      auto elem = scalarType(ty);
+      for (int64_t l = laneStart; l < laneStart + activeLanes; ++l) {
+        auto ptr = lanes[l].at(storage);
+        auto offset = castOp(lanes[l].at(op.getOperands().back()), "si64");
+        auto mask = lit("true", "i1");
+        auto data = read ? lit(isa<FloatType>(ty) ? "0.0" : "0", elem)
+                         : lanes[l].at(op.getOperand(0));
+        auto *access = makeOp(b, loc, read ? "task_ptr_load" : "task_ptr_store",
+                              {ptr.v, offset.v, mask.v, data.v},
+                              read ? TypeRange{b.getIndexType()} : TypeRange{},
+                              {b.getNamedAttr("ptr_type", b.getStringAttr(ptr.type)),
+                               b.getNamedAttr("val_type", b.getStringAttr(elem))});
+        if (read)
+          lanes[l][op.getResult(0)] = {access->getResult(0), elem};
+      }
+      return success();
+    }
     if (name == "cpu.all_finite") {
       if (finiteView != op.getOperand(0) || !minimumPackedTokens.v)
         return op.emitError("missing packed finiteness bound");
@@ -4753,6 +4773,17 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   TaskTerm stepTerm = lowerer.idx(batch);
 
   auto &srcBb = space.getRegion(0).front();
+  for (auto alloc : srcBb.getOps<memref::AllocaOp>()) {
+    auto ty = alloc.getType();
+    std::string ptr = "!weft_kernel.pointer<" + lowerer.scalarType(ty.getElementType()) + ">";
+    for (auto &lane : lowerer.lanes) {
+      Value buf = makeOp(b, loc, "task_local_alloc", {}, {b.getIndexType()},
+                         {b.getNamedAttr("elements", b.getI64IntegerAttr(ty.getNumElements())),
+                          b.getNamedAttr("alignment", b.getI64IntegerAttr(64)),
+                          b.getNamedAttr("ptr_type", b.getStringAttr(ptr))})->getResult(0);
+      lane[alloc.getResult()] = {buf, ptr};
+    }
+  }
   Operation *localBufOp = nullptr;
   for (Operation &op : srcBb) {
     if (op.getName().getStringRef() == "cpu.local_buffer") {

@@ -254,6 +254,30 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
     return newView || it->second == projection;
   };
   auto walk = op.getRegion(0).walk([&](Operation *child) {
+    if (dialect == "cpu") {
+      if (auto alloc = dyn_cast<memref::AllocaOp>(child)) {
+        auto ty = alloc.getType();
+        if (alloc->getBlock() != &body || ty.getRank() != 1 || !ty.hasStaticShape() ||
+            ty.getNumElements() <= 0 || !ty.getLayout().isIdentity() ||
+            !llvm::all_of(alloc->getUsers(), [&](Operation *u) {
+              return privateStorage(*u) == alloc.getResult();
+            })) {
+          alloc.emitError("expected flat owner-private storage");
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      }
+      if (auto buffer = privateStorage(*child)) {
+        bool read = child->getName().stripDialect() == "buffer_load";
+        Type elem = read ? child->getResult(0).getType() : child->getOperand(0).getType();
+        if (child->getNumOperands() != (read ? 2u : 3u) ||
+            elem != cast<MemRefType>(buffer.getType()).getElementType()) {
+          child->emitError("expected a flat private index and matching element type");
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      }
+    }
     StringRef ns = child->getName().getDialectNamespace();
     auto kind = child->getName().stripDialect();
     auto sameDomain = [&](Value a, Value b) {
