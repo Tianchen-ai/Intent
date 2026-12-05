@@ -221,6 +221,13 @@ struct MatrixLowerer {
     makeOp("fill", {dst, lanes, val});
   }
 
+  // The vector fill and the following DMA/scalar stores use different
+  // engines. Complete padding before publishing the live part of the panel.
+  void clearInputPanel(Value dst, Value lanes, Value zero) {
+    fillVec(dst, lanes, zero);
+    sync("compute");
+  }
+
   scf::ForOp forLoop(Value lb, Value ub, Value step,
                      llvm::function_ref<void(Value)> bodyFn) {
     return b.create<scf::ForOp>(
@@ -1266,7 +1273,7 @@ struct MatrixLowerer {
             b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nk,
                                     cI64(bk)));
         ifThen(needZero, [&]() {
-          fillVec(trans, cI64(bk * bm),
+          clearInputPanel(trans, cI64(bk * bm),
                   b.create<arith::ConstantOp>(
                       loc, b.getZeroAttr(b.getBF16Type())));
         });
@@ -1292,7 +1299,7 @@ struct MatrixLowerer {
             b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nk,
                                     cI64(bk)));
         ifThen(needZero, [&]() {
-          fillVec(right, cI64(bk * bn),
+          clearInputPanel(right, cI64(bk * bn),
                   b.create<arith::ConstantOp>(
                       loc, b.getZeroAttr(b.getBF16Type())));
         });
@@ -1342,7 +1349,7 @@ struct MatrixLowerer {
       }
 
       Value targetBuf = lhs ? left : right;
-      fillVec(targetBuf, cI64(lhs ? bm * bk : bk * bn),
+      clearInputPanel(targetBuf, cI64(lhs ? bm * bk : bk * bn),
               b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getBF16Type())));
       if (lhs) {
         forLoop(cI64(0), nk, cI64(1), [&](Value k) {
@@ -1405,7 +1412,7 @@ struct MatrixLowerer {
           b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, nc, cI64(bn)),
           b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, nk, cI64(bk)));
       auto guardIf =
-          ifThen(partial, [&]() { fillVec(trans, cI64(bk * bn), zeroElem); });
+          ifThen(partial, [&]() { clearInputPanel(trans, cI64(bk * bn), zeroElem); });
       Value base = termPtr(v, kAx, bAx, c, kk, gVal);
       if (Operation *addrOp = base.getDefiningOp()) {
         addrOp->setAttr("bangc.tile_axes",
@@ -1460,7 +1467,7 @@ struct MatrixLowerer {
         b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, inner,
                                 cI64(pitch)));
     auto guardIf = ifThen(
-        partial, [&]() { fillVec(buf, cI64(outerCap * pitch), zeroElem); });
+        partial, [&]() { clearInputPanel(buf, cI64(outerCap * pitch), zeroElem); });
 
     if (mode == "routed-row-dma") {
       forLoop(cI64(0), nr, cI64(1), [&](Value i) {
@@ -3775,6 +3782,8 @@ struct MatrixLowerer {
                     });
                   });
                 }
+                if (productRow)
+                  sync("compute"); // The next K stage reuses the RHS panel.
                 b.create<scf::YieldOp>(loc, ValueRange{iter[0]});
               });
           strictFlag = kLoop.getResult(0);
