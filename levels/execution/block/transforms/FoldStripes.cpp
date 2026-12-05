@@ -356,7 +356,6 @@ LogicalResult foldStripes(func::FuncOp fn,
   // assign any carry-entry unary adapters (e.g. bf16->f32 cast on carry-in)
   // to the consuming stripe.
   struct Carry {
-    unsigned producerIdx = 0;
     Value init;
     SmallVector<Value> next;
   };
@@ -456,12 +455,6 @@ LogicalResult foldStripes(func::FuncOp fn,
 
   if (stripeOps[0].empty())
     return success();
-  for (int64_t k = 0; k < K; ++k) {
-    if (stripeOps[k].size() != stripeOps[0].size() ||
-        stripeStores[k].size() != stripeStores[0].size())
-      return success();
-  }
-
   // Ensure every striped Out/InOut public slot is written once per stripe.
   for (int64_t s = 0; size_t(s) < plan->pubSlots.size(); ++s) {
     auto *obj = plan->pubSlots[s].getAsObject();
@@ -481,89 +474,78 @@ LogicalResult foldStripes(func::FuncOp fn,
 
   llvm::SmallDenseSet<Operation *, 8> postSet(postStores.begin(),
                                               postStores.end());
-  llvm::SmallDenseSet<unsigned, 8> isCarryProducer;
-  for (auto &c : carries) {
-    auto it = llvm::find_if(stripeOps[0], [&](Operation *op) {
-      return op->getResult(0) == c.next[0];
-    });
-    if (it == stripeOps[0].end())
-      return success();
-    c.producerIdx = unsigned(std::distance(stripeOps[0].begin(), it));
-    for (int64_t k = 0; k < K; ++k)
-      if (stripeOps[k][c.producerIdx]->getResult(0) != c.next[k])
-        return success();
-    isCarryProducer.insert(c.producerIdx);
-  }
-
-  // Verify exact isomorphism across all K stripes.
+  auto slotOf = [&](Operation *op) -> const ArgDesc & {
+    return plan->args[cast<BlockArgument>(op->getOperand(0)).getArgNumber()];
+  };
+  // Match each published value and loop carry by its backward SSA slice.
+  // Independent operations can appear in different orders in each stripe.
   for (int64_t k = 0; k < K; ++k) {
-    llvm::DenseMap<Value, Value> mapK;
+    DenseMap<Value, Value> mapped;
+    DenseSet<Value> outputs;
     for (const auto &c : carries) {
-      Value expectedIn = (k == 0) ? c.init : c.next[k - 1];
-      if (mapK.contains(c.init))
+      if (!mapped.try_emplace(c.init, k ? c.next[k - 1] : c.init).second)
         return success();
-      mapK[c.init] = expectedIn;
+      outputs.insert(c.next[k]);
     }
-    llvm::SmallDenseSet<Operation *, 64> allowedUsers(stripeOps[k].begin(),
-                                                      stripeOps[k].end());
-    allowedUsers.insert(stripeStores[k].begin(), stripeStores[k].end());
-
-    for (unsigned j = 0; j < stripeOps[0].size(); ++j) {
-      Operation *op0 = stripeOps[0][j], *opK = stripeOps[k][j];
-      if (op0->getName() != opK->getName() ||
-          op0->getResultTypes() != opK->getResultTypes() ||
-          op0->getNumOperands() != opK->getNumOperands())
-        return success();
-      auto n = op0->getName().stripDialect();
-      if (n == "load") {
-        const auto &d0 =
-            plan->args[cast<BlockArgument>(op0->getOperand(0)).getArgNumber()];
-        const auto &dK =
-            plan->args[cast<BlockArgument>(opK->getOperand(0)).getArgNumber()];
-        if (!d0.striped || !dK.striped || d0.pubSlot != dK.pubSlot ||
-            d0.kind != dK.kind || d0.stepIdx != 0 || dK.stepIdx != k)
-          return success();
+    auto equivalent = [&](auto &&match, Value a, Value b) -> bool {
+      if (auto it = mapped.find(a); it != mapped.end())
+        return it->second == b;
+      if (valStripe.lookup(a) == -1)
+        return a == b;
+      auto *x = a.getDefiningOp(), *y = b.getDefiningOp();
+      if (!x || !y || valStripe.lookup(a) != 0 || valStripe.lookup(b) != k ||
+          x->getName() != y->getName() || a.getType() != b.getType())
+        return false;
+      if (x->getName().stripDialect() == "load") {
+        const auto &left = slotOf(x), &right = slotOf(y);
+        if (!left.striped || !right.striped || left.pubSlot != right.pubSlot ||
+            left.kind != right.kind || left.stepIdx != 0 || right.stepIdx != k)
+          return false;
       } else {
-        if (op0->getAttrs() != opK->getAttrs())
-          return success();
-        for (unsigned p = 0; p < op0->getNumOperands(); ++p) {
-          Value a0 = op0->getOperand(p), aK = opK->getOperand(p);
-          if (auto it = mapK.find(a0); it != mapK.end()) {
-            if (aK != it->second)
-              return success();
-          } else {
-            if (valStripe.lookup(a0) != -1 || aK != a0)
-              return success();
-          }
-        }
+        if (x->getAttrs() != y->getAttrs() || x->getNumOperands() != y->getNumOperands())
+          return false;
+        for (auto [l, r] : llvm::zip(x->getOperands(), y->getOperands()))
+          if (!match(match, l, r))
+            return false;
       }
-      Value resK = opK->getResult(0);
-      for (Operation *u : resK.getUsers()) {
-        if (allowedUsers.contains(u))
-          continue;
-        if (!isCarryProducer.contains(j))
-          return success();
-        if (k + 1 < K) {
-          if (!llvm::is_contained(stripeOps[k + 1], u))
-            return success();
-        } else if (!postSet.contains(u)) {
-          return success();
-        }
-      }
-      mapK[op0->getResult(0)] = resK;
-    }
-
-    for (unsigned s = 0; s < stripeStores[0].size(); ++s) {
-      Operation *st0 = stripeStores[0][s], *stK = stripeStores[k][s];
-      const auto &d0 =
-          plan->args[cast<BlockArgument>(st0->getOperand(0)).getArgNumber()];
-      const auto &dK =
-          plan->args[cast<BlockArgument>(stK->getOperand(0)).getArgNumber()];
-      if (!d0.striped || !dK.striped || d0.pubSlot != dK.pubSlot ||
-          d0.stepIdx != 0 || dK.stepIdx != k ||
-          stK->getOperand(4) != mapK.lookup(st0->getOperand(4)))
+      mapped[a] = b;
+      return true;
+    };
+    for (auto &c : carries)
+      if (!equivalent(equivalent, c.next.front(), c.next[k]))
         return success();
+    SmallVector<Operation *> stores;
+    for (auto *first : stripeStores[0]) {
+      auto it = llvm::find_if(stripeStores[k], [&](Operation *store) {
+        return slotOf(store).pubSlot == slotOf(first).pubSlot;
+      });
+      if (it == stripeStores[k].end() || llvm::is_contained(stores, *it) ||
+          !equivalent(equivalent, first->getOperand(4), (*it)->getOperand(4)))
+        return success();
+      stores.push_back(*it);
     }
+    if (stores.size() != stripeStores[k].size()) return success();
+
+    DenseSet<Operation *> local(stripeOps[k].begin(), stripeOps[k].end());
+    local.insert(stores.begin(), stores.end());
+    SmallVector<Operation *> sorted;
+    for (auto *first : stripeOps[0]) {
+      Value match = mapped.lookup(first->getResult(0));
+      if (!match || !local.contains(match.getDefiningOp()) ||
+          llvm::is_contained(sorted, match.getDefiningOp()))
+        return success();
+      sorted.push_back(match.getDefiningOp());
+      for (auto *use : match.getUsers()) {
+        if (local.contains(use)) continue;
+        if (!outputs.contains(match) ||
+            !(k + 1 < K ? llvm::is_contained(stripeOps[k + 1], use)
+                        : postSet.contains(use)))
+          return success();
+      }
+    }
+    if (sorted.size() != stripeOps[k].size()) return success();
+    stripeOps[k] = std::move(sorted);
+    stripeStores[k] = std::move(stores);
   }
 
   // Verify that the folded schedule preserves original order for any pair of

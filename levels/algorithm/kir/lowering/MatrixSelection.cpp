@@ -92,17 +92,21 @@ Operation *singleEffect(Block &block) {
 // arguments; unrelated address maps or unsupported arithmetic fall back.
 bool selectWindow(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
   Block *block = &fn.front();
-  SmallVector<Value, 3> iv, upper;
-  for (unsigned axis = 0; axis < 3; ++axis) {
+  DenseMap<Value, Value> bounds;
+  while (bounds.size() < 3) {
     auto *loop = singleEffect(*block);
-    if (!named(loop, "kir.forall") || loop->getNumOperands() != 1)
-      return false;
-    auto *r = loop->getOperand(0).getDefiningOp();
-    if (!named(r, "kir.domain") || !constant(r->getOperand(0), 0) || !constant(r->getOperand(2), 1))
+    if (!named(loop, "kir.forall") || !loop->getNumOperands())
       return false;
     block = &loop->getRegion(0).front();
-    iv.push_back(block->getArgument(0));
-    upper.push_back(r->getOperand(1));
+    if (loop->getNumOperands() != block->getNumArguments())
+      return false;
+    for (auto [arg, domain] : llvm::zip(block->getArguments(), loop->getOperands())) {
+      auto *r = domain.getDefiningOp();
+      if (!named(r, "kir.domain") || !constant(r->getOperand(0), 0) ||
+          !constant(r->getOperand(2), 1))
+        return false;
+      bounds[arg] = r->getOperand(1);
+    }
   }
   auto *store = singleEffect(*block);
   if (!named(store, "kir.view_store") || store->getAttrOfType<StringAttr>("layout") != "iiiaa")
@@ -110,9 +114,19 @@ bool selectWindow(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
   auto dst = dyn_cast<BlockArgument>(store->getOperand(0));
   if (!dst || dst.getOwner() != &fn.front() || !getElementTypeOrSelf(dst).isF32())
     return false;
-  for (unsigned i = 0; i < 3; ++i)
-    if (nonnegativeIndex(store->getOperand(2 + i)) != iv[i] || !matchesExtent(upper[i], dst, i, facts))
+  // The store projection, rather than loop nesting, identifies batch, chunk
+  // and head. All three coordinates must cover independent complete axes.
+  SmallVector<Value, 3> iv;
+  for (unsigned i = 0; i < 3; ++i) {
+    Value coord = nonnegativeIndex(store->getOperand(2 + i));
+    auto found = bounds.find(coord);
+    if (found == bounds.end() || !matchesExtent(found->second, dst, i, facts))
       return false;
+    iv.push_back(coord);
+    bounds.erase(found);
+  }
+  if (!bounds.empty())
+    return false;
   auto *dot = store->getOperand(1).getDefiningOp();
   if (!named(dot, "kir.tensor_contract") || contractionInitializer(dot) ||
       dot->getAttrOfType<DenseI64ArrayAttr>("axes_lhs").asArrayRef() != ArrayRef<int64_t>{1} ||

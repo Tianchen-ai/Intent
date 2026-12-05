@@ -32,7 +32,10 @@ std::optional<Reduction> reduction(Operation &loop, StringRef algebra) {
     return {};
   auto *red = producer(combine->getOperand(1), "block.reduce");
   if (!red || red->getAttrOfType<StringAttr>("algebra") != algebra ||
-      !cast<ShapedType>(red->getResult(0).getType()).getElementType().isF32())
+      combine->getAttrOfType<StringAttr>("algebra") != algebra)
+    return {};
+  auto elem = cast<ShapedType>(red->getResult(0).getType()).getElementType();
+  if (!elem.isF32() && !elem.isF16() && !elem.isBF16() && !elem.isF64())
     return {};
   return Reduction{&loop, red, loop.getOperand(1), red->getOperand(0), red->getOperand(1)};
 }
@@ -94,10 +97,31 @@ bool fuse(Reduction peak, Reduction mass) {
 
   OpBuilder b(mass.loop);
   Location loc = mass.loop->getLoc();
-  Type row = peak.init.getType();
+  auto resultTy = cast<RankedTensorType>(peak.init.getType());
+  if (resultTy != mass.init.getType()) return false;
+  Type mathTy = resultTy.getElementType();
+  if (mathTy.isF16() || mathTy.isBF16())
+    mathTy = b.getF32Type();
+  Type row = resultTy.clone(mathTy);
+  auto make = [&](StringRef name, ValueRange args, Type type,
+                  ArrayRef<NamedAttribute> attrs = {}) {
+    OperationState st(loc, ("block." + name).str());
+    st.addOperands(args);
+    st.addTypes(type);
+    st.addAttributes(attrs);
+    return b.create(st)->getResult(0);
+  };
+  auto convert = [&](Value v, Type ty) {
+    return v.getType() == ty ? v : make("cast", v, ty);
+  };
+  auto identity = [&](Value v) {
+    return v.getType() == row ? v
+        : make("identity", {}, row, v.getDefiningOp()->getAttrs());
+  };
+  Value peakInit = identity(peak.init), massInit = identity(mass.init);
   auto predicate = cast<RankedTensorType>(row).clone(b.getI1Type());
   OperationState state(loc, "block.tiles");
-  state.addOperands({peak.loop->getOperand(0), peak.init, mass.init});
+  state.addOperands({peak.loop->getOperand(0), peakInit, massInit});
   state.addTypes({row, row});
   state.addAttribute("block.online_normalization", b.getUnitAttr());
   state.addRegion();
@@ -106,20 +130,28 @@ bool fuse(Reduction peak, Reduction mass) {
   IRMapping values;
   values.map(first.getArgument(0), body->getArgument(0));
   values.map(first.getArgument(1), body->getArgument(1));
+  SmallVector<Value> work{peak.input, peak.mask};
+  llvm::SmallPtrSet<Operation *, 16> needed;
+  while (!work.empty()) {
+    auto *op = work.pop_back_val().getDefiningOp();
+    if (op && op->getBlock() == &first && needed.insert(op).second)
+      llvm::append_range(work, op->getOperands());
+  }
   for (auto &op : first.without_terminator())
-    b.clone(op, values);
-  Value newMax = values.lookup(first.back().getOperand(0));
-  auto make = [&](StringRef name, ValueRange args, Type type) {
-    OperationState st(loc, ("block." + name).str());
-    st.addOperands(args);
-    st.addTypes(type);
-    return b.create(st)->getResult(0);
-  };
+    if (needed.contains(&op))
+      b.clone(op, values);
+  auto originalPanel = cast<RankedTensorType>(peak.input.getType());
+  auto panel = originalPanel.clone(mathTy);
+  Value scores = convert(values.lookupOrDefault(peak.input), panel);
+  Value mask = values.lookupOrDefault(peak.mask);
+  Value localMax = make("reduce", {scores, mask}, row, peak.reduce->getAttrs());
+  Value newMax = make("combine", {body->getArgument(1), localMax}, row,
+                      first.back().getOperand(0).getDefiningOp()->getAttrs());
   auto update = intentdsl::kir::mergeNormalizationPanel(
       Value(body->getArgument(1)), newMax, Value(body->getArgument(2)),
       [&](Value nextPeak) {
-        Value present = make("ne", {nextPeak, peak.init}, predicate);
-        return make("select", {present, nextPeak, mass.init}, row);
+        Value present = make("ne", {nextPeak, peakInit}, predicate);
+        return make("select", {present, nextPeak, massInit}, row);
       },
       [&](Value prior, Value origin) {
         Operation *delta = b.clone(*sub, values);
@@ -131,24 +163,17 @@ bool fuse(Reduction peak, Reduction mass) {
         return scale->getResult(0);
       },
       [&](Value origin) {
-        IRMapping weights;
-        weights.map(sub->getOperand(0), values.lookup(peak.input));
-        weights.map(sub->getOperand(1), origin);
-        weights.map(mass.mask, values.lookup(peak.mask));
-        b.clone(*sub, weights);
-        auto *weight = b.clone(*exp, weights);
-        return std::pair{b.clone(*mass.reduce, weights)->getResult(0),
-                         weight->getResult(0)};
+        Value delta = make("sub", {scores, origin}, panel, sub->getAttrs());
+        Value weight = make("exp", delta, panel, exp->getAttrs());
+        return std::pair{make("reduce", {weight, mask}, row, mass.reduce->getAttrs()),
+                         weight};
       },
       [&](Value oldMass, Value scale) {
         return make("mul", {oldMass, scale}, row);
       },
       [&](Value previous, Value current) {
-        IRMapping operands;
-        operands.map(second.getArgument(1), previous);
-        operands.map(mass.reduce->getResult(0), current);
-        return b.clone(*second.back().getOperand(0).getDefiningOp(), operands)
-            ->getResult(0);
+        return make("combine", {previous, current}, row,
+                    second.back().getOperand(0).getDefiningOp()->getAttrs());
       });
   OperationState yield(loc, "block.yield");
   yield.addOperands({newMax, std::get<1>(update)});
@@ -157,12 +182,12 @@ bool fuse(Reduction peak, Reduction mass) {
   b.setInsertionPointAfter(loop);
   // All valid scores at -infinity give exp(-inf - -inf). A leading
   // all-negative-infinite panel must still recover if a later score is finite.
-  Value ordinary = make("ne", {loop->getResult(0), peak.init}, predicate);
-  Value nanRow = make("sub", {peak.init, peak.init}, row);
+  Value ordinary = make("ne", {loop->getResult(0), peakInit}, predicate);
+  Value nanRow = make("sub", {peakInit, peakInit}, row);
   Value finalMass = make("select", {ordinary, loop->getResult(1), nanRow}, row);
-  mass.loop->getResult(0).replaceAllUsesWith(finalMass);
+  mass.loop->getResult(0).replaceAllUsesWith(convert(finalMass, resultTy));
   mass.loop->erase();
-  peak.loop->getResult(0).replaceAllUsesWith(loop->getResult(0));
+  peak.loop->getResult(0).replaceAllUsesWith(convert(loop->getResult(0), resultTy));
   peak.loop->erase();
   return true;
 }
