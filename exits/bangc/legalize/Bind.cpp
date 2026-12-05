@@ -2,7 +2,6 @@
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "Matrix.h"
 #include "Rows.h"
-#include "intentdsl/levels/storage/dsa/ir/Transfers.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/DotSemantics.h"
 #include "intentdsl/levels/algorithm/kir/ir/Segment.h"
@@ -153,11 +152,8 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Legalize)
   unsigned phase;
   compilerinfra::TargetProfile target;
-  intentdsl::CallFacts facts;
-  intentdsl::dsa::LocalSupply supply;
-  Legalize(unsigned step, const compilerinfra::TargetProfile &p,
-           const intentdsl::CallFacts &f, const intentdsl::dsa::LocalSupply &s)
-      : phase(step), target(p), facts(f), supply(s) {}
+  Legalize(unsigned step, const compilerinfra::TargetProfile &p)
+      : phase(step), target(p) {}
   void runOnOperation() final {
     auto f = *getOperation().getOps<func::FuncOp>().begin();
     if (phase == 2) {
@@ -304,7 +300,8 @@ LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
   if (failed(intentdsl::dsa::verifyProgram(m, p, true)))
     return failure();
   if(intentdsl::kir::matrixDomain(fn))return bindMatrix(fn,stage,false,p);
-  if (intentdsl::kir::orderedOwners(fn)) return success();
+  if (intentdsl::kir::orderedOwners(fn))
+    return success();
   auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
   if (layout && layout.contains("library_impl")) {
     if (fn->getAttrOfType<StringAttr>("bangc.space") != "external.cnnl" ||
@@ -506,9 +503,7 @@ void bind(Unit &u) {
               intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::BangC);
             if (stage == 2)
               intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::BangC);
-            pm.addPass(std::make_unique<Legalize>(
-                stage, p, *p.services.get<intentdsl::CallFacts>(),
-                *p.services.get<intentdsl::dsa::LocalSupply>()));
+            pm.addPass(std::make_unique<Legalize>(stage, p));
             if (stage == 2) legalizeDma(pm);
             return llvm::Error::success();
           },

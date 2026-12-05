@@ -4,7 +4,7 @@
 
 namespace intentdsl::dsa {
 mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
-                                        int64_t budget) {
+                                 int64_t budget) {
   using namespace mlir;
   auto &space = fn.front().front();
   auto trAttr = space.getAttrOfType<StringAttr>("dsa.transfers");
@@ -59,6 +59,55 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
     space.setAttr("dsa.deferred_bytes", needed);
   else if (space.getAttr("dsa.deferred_bytes") != needed)
     return space.emitError("deferred projection exceeds local footprint");
+  if (pack > 1) {
+    int64_t k = 0, steps = 0;
+    space.walk([&](Operation *op) {
+      for (Value v : op->getResults())
+        if (isa<RankedTensorType>(v.getType()))
+          k = kir::memberExtent(fn, v, "block.shape");
+      if (auto stream = op->getAttrOfType<DenseI64ArrayAttr>("dsa.stream"))
+        steps = stream[2];
+    });
+    if (k <= 0 || steps <= 0)
+      return space.emitError(
+          "packed streams require a member extent and step count");
+    auto chunk = std::min<int64_t>(steps, 128);
+    auto panel = Builder(fn.getContext())
+                     .getDenseI64ArrayAttr(
+                         {k, steps, chunk,
+                          scratch ? chunk * pack * k
+                                  : std::max<int64_t>(128, 2 * pack * k)});
+    if (assign)
+      space.setAttr("dsa.packed_panel", panel);
+    if (space.getAttr("dsa.packed_panel") != panel)
+      return space.emitError("invalid packed stream layout");
+    for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
+      Operation *candidate = nullptr;
+      if (scratch && chunk * pack % 32 == 0 &&
+          (steps % chunk) * pack % 32 == 0) {
+        for (auto &op : *loop.getBody()) {
+          if (op.getName().stripDialect() != "lane_splat")
+            continue;
+          auto ld = op.getOperand(0).getDefiningOp<memref::LoadOp>();
+          auto source = ld ? ld->getAttrOfType<DenseI64ArrayAttr>("dsa.stream")
+                           : DenseI64ArrayAttr{};
+          if (!source || source[4] != pack)
+            continue;
+          if (candidate) {
+            candidate = nullptr;
+            break;
+          }
+          candidate = &op;
+        }
+      }
+      for (auto &op : *loop.getBody()) {
+        if (assign && &op == candidate)
+          op.setAttr("dsa.prebroadcast", UnitAttr::get(fn.getContext()));
+        if (op.hasAttr("dsa.prebroadcast") != (&op == candidate))
+          return op.emitError("invalid packed broadcast");
+      }
+    }
+  }
   auto walk = fn.walk([&](Operation *op) {
     auto name = op->getName().stripDialect();
     StringRef mode;

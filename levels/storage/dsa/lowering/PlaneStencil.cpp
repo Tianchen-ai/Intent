@@ -3,10 +3,17 @@
 #include "mlir/IR/Matchers.h"
 namespace intentdsl::dsa {
 using namespace mlir;
-static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const compilerinfra::TargetProfile &profile) {
-  auto &space=fn.front().front();
-  auto dimAttr = [&](Value view,StringRef key,unsigned axis){
-    return fn.getArgAttrOfType<DenseI64ArrayAttr>(cast<BlockArgument>(view).getArgNumber(),key)[axis];
+static std::optional<PlaneStencilPlan>
+matchPlaneStencil(func::FuncOp fn,
+                  const compilerinfra::TargetProfile &profile) {
+  auto &space = fn.front().front();
+  auto dimAttr = [&](Value view, StringRef key, unsigned axis) {
+    auto arg = dyn_cast<BlockArgument>(view);
+    auto dims =
+        arg && arg.getOwner() == &fn.front()
+            ? fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), key)
+            : DenseI64ArrayAttr{};
+    return dims && axis < dims.size() ? dims[axis] : int64_t(-1);
   };
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
   auto &bb = space.getRegion(0).front();
@@ -22,11 +29,10 @@ static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const c
   Value wArg = bb.getArgument(na - 1);
   int64_t H = dimAttr(space.getOperand(na - 2), "block.shape", axes[na - 2]);
   int64_t W = dimAttr(space.getOperand(na - 1), "block.shape", axes[na - 1]);
-  int64_t WP = llvm::alignTo(W, 32);
-  if (H <= 0 || W < 8 || W > 16384 || H > 16384 / WP) return std::nullopt;
+  if (H <= 0 || W < 8 || W > 16384 || H > 16384 / llvm::alignTo(W, 32))
+    return std::nullopt;
   int64_t planeOwners = H * W;
-  if (H < 1 || W < 8 || planeOwners <= 0 || H * WP * 4 > 65536 ||
-      owners % planeOwners != 0)
+  if (owners % planeOwners != 0)
     return std::nullopt;
 
   auto planeInvariant = [&](Value v, Value loopIv = {}) {
@@ -55,7 +61,8 @@ static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const c
         return std::nullopt;
     }
   }
-  if (!outStore || !stencilLoop || stencilLoop.getNumResults()!=1 || !isa<BlockArgument>(outStore.getMemref()))
+  if (!outStore || !stencilLoop || stencilLoop.getNumResults() != 1 ||
+      !isa<BlockArgument>(outStore.getMemref()))
     return std::nullopt;
 
   Value outView = outStore.getMemref();
@@ -161,11 +168,13 @@ static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const c
       dimAttr(xView, "block.shape", xRank - 1) != W ||
       dimAttr(xView, "block.strides", xRank - 1) != 1 ||
       dimAttr(xView, "block.strides", xRank - 2) != W ||
-      llvm::any_of(xLoad.getIndices().drop_back(2),
-                   [&](Value c) { return !planeInvariant(c, iv); }))
+      llvm::any_of(
+          xLoad.getIndices().drop_back(2),
+          [&](Value c) { return !planeInvariant(c, iv); }))
     return std::nullopt;
 
-  // Verify public ABI disjointness (xView and weight reads must be In, outView Out).
+  // Verify public ABI disjointness (xView and weight reads must be In, outView
+  // Out).
   auto abiParsed =
       llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi").getValue());
   if (!abiParsed || !abiParsed->getAsArray()) {
@@ -203,7 +212,8 @@ static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const c
   if (!weightOk)
     return std::nullopt;
 
-  // Abstract interpretation of affine spatial expressions & 2D indicator rectangles.
+  // Abstract interpretation of affine spatial expressions & 2D indicator
+  // rectangles.
   struct AffVal {
     int kind = -1; // 0 = const, 1 = hArg + c, 2 = wArg + c
     int64_t c = 0;
@@ -231,19 +241,20 @@ static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const c
         outerAff[cst.getResult()] = {0, ia.getInt()};
     } else if (auto dOp = dyn_cast<memref::DimOp>(topOp)) {
       if (isa<BlockArgument>(dOp.getSource()) && dOp.getConstantIndex())
-        outerAff[dOp.getResult()] = {
-            0, dimAttr(dOp.getSource(), "block.shape",
-                       *dOp.getConstantIndex())};
+        outerAff[dOp.getResult()] = {0, dimAttr(dOp.getSource(), "block.shape",
+                                                *dOp.getConstantIndex())};
     }
   }
 
   PlaneStencilPlan plan;
   plan.H = H;
   plan.W = W;
-  plan.input=xLoad;
-  plan.output=outStore;
-  plan.weight=&termMul->getOpOperand(termMul.getLhs()==weightVal?0:1);
-  if(biasVal) plan.bias=&storedV.getDefiningOp()->getOpOperand(storedV.getDefiningOp()->getOperand(0)==biasVal?0:1);
+  plan.input = xLoad;
+  plan.output = outStore;
+  plan.weight = &termMul->getOpOperand(termMul.getLhs() == weightVal ? 0 : 1);
+  if (biasVal)
+    plan.bias = &storedV.getDefiningOp()->getOpOperand(
+        storedV.getDefiningOp()->getOperand(0) == biasVal ? 0 : 1);
   plan.xView = xView;
   plan.outView = outView;
   plan.biasVal = biasVal;
@@ -258,8 +269,7 @@ static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const c
     llvm::DenseMap<Value, Rect2D> rects;
     aff[iv] = {0, k};
 
-    std::function<bool(Operation &)> evalAffOp =
-        [&](Operation &op) -> bool {
+    std::function<bool(Operation &)> evalAffOp = [&](Operation &op) -> bool {
       if (auto cst = dyn_cast<arith::ConstantOp>(op)) {
         if (auto ia = dyn_cast<IntegerAttr>(cst.getValue())) {
           int64_t v = ia.getInt();
@@ -274,9 +284,8 @@ static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const c
       }
       if (auto dOp = dyn_cast<memref::DimOp>(op)) {
         if (isa<BlockArgument>(dOp.getSource()) && dOp.getConstantIndex()) {
-          aff[dOp.getResult()] = {
-              0, dimAttr(dOp.getSource(), "block.shape",
-                         *dOp.getConstantIndex())};
+          aff[dOp.getResult()] = {0, dimAttr(dOp.getSource(), "block.shape",
+                                             *dOp.getConstantIndex())};
           return true;
         }
         return false;
@@ -284,8 +293,7 @@ static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const c
       StringRef n = op.getName().getStringRef();
       if (n == "arith.addi" || n == "arith.subi" || n == "arith.floordivsi" ||
           n == "arith.divsi" || n == "arith.remsi" || n == "arith.muli") {
-        auto it0 = aff.find(op.getOperand(0)),
-             it1 = aff.find(op.getOperand(1));
+        auto it0 = aff.find(op.getOperand(0)), it1 = aff.find(op.getOperand(1));
         if (it0 == aff.end() || it1 == aff.end())
           return true;
         AffVal a0 = it0->second, a1 = it1->second;
@@ -312,13 +320,13 @@ static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const c
         Value lhs = cmp.getLhs(), rhs = cmp.getRhs();
         auto pred = cmp.getPredicate();
         if (pred == arith::CmpIPredicate::eq) {
-          if (rects.contains(lhs) && aff.contains(rhs) &&
-              aff[rhs].kind == 0 && aff[rhs].c == 1) {
+          if (rects.contains(lhs) && aff.contains(rhs) && aff[rhs].kind == 0 &&
+              aff[rhs].c == 1) {
             rects[cmp.getResult()] = rects[lhs];
             return true;
           }
-          if (rects.contains(rhs) && aff.contains(lhs) &&
-              aff[lhs].kind == 0 && aff[lhs].c == 1) {
+          if (rects.contains(rhs) && aff.contains(lhs) && aff[lhs].kind == 0 &&
+              aff[lhs].c == 1) {
             rects[cmp.getResult()] = rects[rhs];
             return true;
           }
@@ -425,8 +433,7 @@ static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const c
     if (!llvm::is_contained(partialWins, key))
       partialWins.push_back(key);
   }
-  int64_t xPadStride =
-      llvm::alignTo(64 + (H + 2 * plan.padH) * W + 64, 64);
+  int64_t xPadStride = llvm::alignTo(64 + (H + 2 * plan.padH) * W + 64, 64);
   int64_t outStride = llvm::alignTo(H * W + 64, 64);
   int64_t totalStencilNram =
       2 * llvm::alignTo(xPadStride * 4, 128) +
@@ -434,179 +441,225 @@ static std::optional<PlaneStencilPlan> matchPlaneStencil(func::FuncOp fn,const c
           llvm::alignTo(outStride * 4, 128) +
       512;
   auto supply = profile.services.get<intentdsl::dsa::LocalSupply>();
-  if (!supply ||
-      totalStencilNram > std::min(supply->budget, supply->capacity))
+  if (!supply || totalStencilNram > std::min(supply->budget, supply->capacity))
     return std::nullopt;
 
-      llvm::DenseSet<Operation *> inSlice;
-      std::function<void(Value)> collect = [&](Value v) {
-        Operation *def = v.getDefiningOp();
-        if (!def || def->getBlock() != plan.loop.getBody() ||
-            !inSlice.insert(def).second)
-          return;
-        for (Value u : def->getOperands())
-          collect(u);
-        plan.weightSlice.push_back(def);
-      };
-      collect(plan.weightVal);
+  llvm::DenseSet<Operation *> inSlice;
+  std::function<void(Value)> collect = [&](Value v) {
+    Operation *def = v.getDefiningOp();
+    if (!def || def->getBlock() != plan.loop.getBody() ||
+        !inSlice.insert(def).second)
+      return;
+    for (Value u : def->getOperands())
+      collect(u);
+    plan.weightSlice.push_back(def);
+  };
+  collect(plan.weightVal);
 
   llvm::DenseSet<Value> staged;
-        int64_t remBudget =
-            (supply ? std::min(supply->budget, supply->capacity) : 0) -
-            (2 * xPadStride * 4 + 6 * outStride * 4 + 2048);
-        auto tryStageParam = [&](memref::LoadOp ld) {
-          Value v = ld.getMemref();
-          auto ba = dyn_cast<BlockArgument>(v);
-          if (!ba || ba.getOwner() != &fn.front() || v == plan.xView ||
-              v == plan.outView || staged.contains(v))
-            return;
-          auto *obj = abiArr[ba.getArgNumber()].getAsObject();
-          if (!obj || obj->getString("direction").value_or("") != "In")
-            return;
-          auto mt = cast<MemRefType>(v.getType());
-          int64_t rnk = mt.getRank();
-          if (rnk < 1 || dimAttr(v, "block.strides", rnk - 1) != 1)
-            return;
-          int64_t totalElems =
-              std::max<int64_t>(1, dimAttr(v, "block.shape", 0)) *
-              std::max<int64_t>(1, dimAttr(v, "block.strides", 0));
-          int64_t elemBytes = mt.getElementTypeBitWidth() / 8;
-          if (totalElems <= 0 || totalElems > 16384 || elemBytes <= 0 ||
-              totalElems * elemBytes > remBudget)
-            return;
-          remBudget -= llvm::alignTo(totalElems * elemBytes, 128);
-          staged.insert(v);
-          plan.parameters.emplace_back(v,totalElems);
-        };
-        for (Operation &op : bb.without_terminator())
-          if (auto ld = dyn_cast<memref::LoadOp>(op))
-            tryStageParam(ld);
-        for (Operation *wOp : plan.weightSlice)
-          if (auto ld = dyn_cast<memref::LoadOp>(*wOp))
-            tryStageParam(ld);
+  int64_t remBudget =
+      (supply ? std::min(supply->budget, supply->capacity) : 0) -
+      (2 * xPadStride * 4 + 6 * outStride * 4 + 2048);
+  auto tryStageParam = [&](memref::LoadOp ld) {
+    Value v = ld.getMemref();
+    auto ba = dyn_cast<BlockArgument>(v);
+    if (!ba || ba.getOwner() != &fn.front() || v == plan.xView ||
+        v == plan.outView || staged.contains(v))
+      return;
+    auto *obj = abiArr[ba.getArgNumber()].getAsObject();
+    if (!obj || obj->getString("direction").value_or("") != "In")
+      return;
+    auto mt = cast<MemRefType>(v.getType());
+    int64_t rnk = mt.getRank();
+    if (rnk < 1 || dimAttr(v, "block.strides", rnk - 1) != 1)
+      return;
+    int64_t totalElems;
+    if (__builtin_mul_overflow(
+            std::max<int64_t>(1, dimAttr(v, "block.shape", 0)),
+            std::max<int64_t>(1, dimAttr(v, "block.strides", 0)), &totalElems))
+      return;
+    int64_t elemBytes = mt.getElementTypeBitWidth() / 8;
+    if (totalElems <= 0 || totalElems > 16384 || elemBytes <= 0 ||
+        totalElems * elemBytes > remBudget)
+      return;
+    remBudget -= llvm::alignTo(totalElems * elemBytes, 128);
+    staged.insert(v);
+    plan.parameters.emplace_back(v, totalElems);
+  };
+  for (Operation &op : bb.without_terminator())
+    if (auto ld = dyn_cast<memref::LoadOp>(op))
+      tryStageParam(ld);
+  for (Operation *wOp : plan.weightSlice)
+    if (auto ld = dyn_cast<memref::LoadOp>(*wOp))
+      tryStageParam(ld);
   return plan;
 }
 
-
 // Values at different lexical depths stay in their defining regions. Mark the
 // consuming operand (including block arguments), rather than numbering SSA.
-LogicalResult scheduleOwners(func::FuncOp fn,const compilerinfra::TargetProfile &profile,bool install) {
-    auto &space=fn.front().front();
-    int64_t tile = space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
-    int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
-    StringRef transfers =
-        space.getAttrOfType<StringAttr>("dsa.transfers").getValue();
-    auto packAttr = space.getAttrOfType<IntegerAttr>("dsa.owner_pack");
-    int64_t pack = packAttr ? packAttr.getInt() : 1;
-    int64_t panelM =
-        transfers == "panel-fold"
-            ? space.getAttrOfType<IntegerAttr>("dsa.panel_rows").getInt()
-            : 1;
-    auto indexed = transfers == "indexed-row-add"
-                       ? intentdsl::dsa::indexedRowAdd(fn, profile)
+LogicalResult scheduleOwners(func::FuncOp fn,
+                             const compilerinfra::TargetProfile &profile,
+                             bool install) {
+  auto &space = fn.front().front();
+  int64_t tile = space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
+  int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
+  StringRef transfers =
+      space.getAttrOfType<StringAttr>("dsa.transfers").getValue();
+  auto packAttr = space.getAttrOfType<IntegerAttr>("dsa.owner_pack");
+  int64_t pack = packAttr ? packAttr.getInt() : 1;
+  int64_t panelM =
+      transfers == "panel-fold"
+          ? space.getAttrOfType<IntegerAttr>("dsa.panel_rows").getInt()
+          : 1;
+  auto indexed = transfers == "indexed-row-add"
+                     ? intentdsl::dsa::indexedRowAdd(fn, profile)
+                     : std::nullopt;
+  if (transfers == "indexed-row-add" && !indexed)
+    return space.emitError("invalid bound owner program");
+  auto segGather = transfers == "segmented-row-gather"
+                       ? intentdsl::dsa::segmentedRowGather(fn, profile)
                        : std::nullopt;
-    if (transfers == "indexed-row-add" && !indexed)
-      return space.emitError("invalid bound owner program");
-    auto segGather = transfers == "segmented-row-gather"
-                         ? intentdsl::dsa::segmentedRowGather(fn, profile)
+  if (transfers == "segmented-row-gather" && !segGather)
+    return space.emitError("invalid bound owner program");
+  std::optional<PlaneStencilPlan> stencilPlan;
+  if (!indexed && !segGather && transfers != "panel-fold" && pack <= 1)
+    stencilPlan = matchPlaneStencil(fn, profile);
+  auto privatePlan = transfers == "private-rows"
+                         ? intentdsl::dsa::privateRows(fn, profile)
                          : std::nullopt;
-    if (transfers == "segmented-row-gather" && !segGather)
-      return space.emitError("invalid bound owner program");
-    std::optional<PlaneStencilPlan> stencilPlan;
-    if (!indexed && !segGather && transfers != "panel-fold" && pack <= 1)
-      stencilPlan = matchPlaneStencil(fn,profile);
-    auto privatePlan = transfers == "private-rows"
-                           ? intentdsl::dsa::privateRows(fn, profile)
-                           : std::nullopt;
-    if (transfers == "private-rows" && !privatePlan)
-      return space.emitError("invalid bound owner program");
-    bool isGeneral = transfers != "panel-fold" && pack <= 1 && !stencilPlan;
-    int64_t stencilTile = stencilPlan ? stencilPlan->H * stencilPlan->W : 1;
-    int64_t launchTile =
-        isGeneral ? 1 : std::max<int64_t>({tile, pack, panelM, stencilTile});
+  if (transfers == "private-rows" && !privatePlan)
+    return space.emitError("invalid bound owner program");
+  bool isGeneral = transfers != "panel-fold" && pack <= 1 && !stencilPlan;
+  int64_t stencilTile = stencilPlan ? stencilPlan->H * stencilPlan->W : 1;
+  int64_t launchTile =
+      isGeneral ? 1 : std::max<int64_t>({tile, pack, panelM, stencilTile});
 
-    if (privatePlan && privatePlan->lanes > 1)
-      launchTile = privatePlan->lanes;
-    if (indexed) {
-      owners = indexed->rows;
-      launchTile = indexed->batch;
-    }
-    if (segGather) {
-      owners = segGather->rows;
-      launchTile = 1;
-    }
+  if (privatePlan && privatePlan->lanes > 1)
+    launchTile = privatePlan->lanes;
+  if (indexed) {
+    owners = indexed->rows;
+    launchTile = indexed->batch;
+  }
+  if (segGather) {
+    owners = segGather->rows;
+    launchTile = 1;
+  }
 
   Builder b(fn.getContext());
-  auto field=[&](Operation &o,StringRef k,Attribute v) {
-    if(install && v) o.setAttr(k,v);
-    return o.getAttr(k)==v;
+  auto field = [&](Operation &o, StringRef k, Attribute v) {
+    if (install && v)
+      o.setAttr(k, v);
+    return o.getAttr(k) == v;
   };
-  if(!field(space,"dsa.owner_launch",b.getDenseI64ArrayAttr({owners,launchTile})))
+  if (!field(space, "dsa.owner_launch",
+             b.getDenseI64ArrayAttr({owners, launchTile})))
     return space.emitError("owner launch does not cover the selected tile");
   DenseI64ArrayAttr shape;
-  if(stencilPlan) shape=b.getDenseI64ArrayAttr({stencilPlan->H,stencilPlan->W,stencilPlan->padH});
-  if(!field(space,"dsa.plane_shape",shape)) return space.emitError("invalid plane stencil layout");
+  if (stencilPlan)
+    shape = b.getDenseI64ArrayAttr(
+        {stencilPlan->H, stencilPlan->W, stencilPlan->padH});
+  if (!field(space, "dsa.plane_shape", shape))
+    return space.emitError("invalid plane stencil layout");
   if (!stencilPlan) {
     if (!indexed && !segGather && isGeneral)
-      return scheduleStreams(fn,profile,privatePlan?privatePlan->bytes:0,install);
+      return scheduleStreams(fn, profile, privatePlan ? privatePlan->bytes : 0,
+                             install);
     return success();
   }
-  auto &plan=*stencilPlan;
-  SmallVector<int64_t> taps,parameters;
-  for(auto tap:plan.taps)
-    llvm::append_range(taps,std::array<int64_t,7>{tap.k,tap.dh,tap.dw,tap.ohLo,tap.ohHi,tap.owLo,tap.owHi});
-  for(auto [v,n]:plan.parameters) {parameters.push_back(cast<BlockArgument>(v).getArgNumber());parameters.push_back(n);}
-  if(!field(*plan.loop,"dsa.taps",b.getDenseI64ArrayAttr(taps)) ||
-     !field(space,"dsa.plane_parameters",b.getDenseI64ArrayAttr(parameters))) return space.emitError("invalid stencil taps or resident parameters");
-  auto status=space.walk([&](Operation *op){
-    auto operand=[&](OpOperand *v)->IntegerAttr{return v && v->getOwner()==op?b.getI32IntegerAttr(v->getOperandNumber()):IntegerAttr{};};
-    if(!field(*op,"dsa.plane_input",op==plan.input?b.getUnitAttr():UnitAttr{}) ||
-       !field(*op,"dsa.plane_output",op==plan.output?b.getUnitAttr():UnitAttr{}) ||
-       !field(*op,"dsa.weight_operand",operand(plan.weight)) || !field(*op,"dsa.bias_operand",operand(plan.bias))) return WalkResult::interrupt();
+  auto &plan = *stencilPlan;
+  SmallVector<int64_t> taps, parameters;
+  for (auto tap : plan.taps)
+    llvm::append_range(taps,
+                       std::array<int64_t, 7>{tap.k, tap.dh, tap.dw, tap.ohLo,
+                                              tap.ohHi, tap.owLo, tap.owHi});
+  for (auto [v, n] : plan.parameters) {
+    parameters.push_back(cast<BlockArgument>(v).getArgNumber());
+    parameters.push_back(n);
+  }
+  if (!field(*plan.loop, "dsa.taps", b.getDenseI64ArrayAttr(taps)) ||
+      !field(space, "dsa.plane_parameters", b.getDenseI64ArrayAttr(parameters)))
+    return space.emitError("invalid stencil taps or resident parameters");
+  DenseMap<Operation *, IntegerAttr> steps;
+  for (auto [i, op] : llvm::enumerate(plan.weightSlice))
+    steps[op] = b.getI32IntegerAttr(i);
+  auto status = space.walk([&](Operation *op) {
+    auto operand = [&](OpOperand *v) -> IntegerAttr {
+      return v && v->getOwner() == op
+                 ? b.getI32IntegerAttr(v->getOperandNumber())
+                 : IntegerAttr{};
+    };
+    if (!field(*op, "dsa.weight_step", steps.lookup(op)) ||
+        (op != plan.loop.getOperation() && op->hasAttr("dsa.taps")) ||
+        !field(*op, "dsa.plane_input",
+               op == plan.input ? b.getUnitAttr() : UnitAttr{}) ||
+        !field(*op, "dsa.plane_output",
+               op == plan.output ? b.getUnitAttr() : UnitAttr{}) ||
+        !field(*op, "dsa.weight_operand", operand(plan.weight)) ||
+        !field(*op, "dsa.bias_operand", operand(plan.bias)))
+      return WalkResult::interrupt();
     return WalkResult::advance();
   });
-  if(status.wasInterrupted()) return space.emitError("invalid plane stencil operand binding");
-  // The slice is topologically ordered, which can differ from lexical order.
-  for(auto [i,op]:llvm::enumerate(plan.weightSlice))
-    if(!field(*op,"dsa.weight_step",b.getI32IntegerAttr(i))) return op->emitError("invalid stencil weight slice");
+  if (status.wasInterrupted())
+    return space.emitError("invalid plane stencil operand binding");
   return success();
 }
 
 FailureOr<PlaneStencilPlan> readStencil(Operation &space) {
   PlaneStencilPlan plan;
-  auto fn=space.getParentOfType<func::FuncOp>();
-  auto shape=space.getAttrOfType<DenseI64ArrayAttr>("dsa.plane_shape");
-  auto params=space.getAttrOfType<DenseI64ArrayAttr>("dsa.plane_parameters");
-  if (!shape || shape.size()!=3 || !params || params.size()%2) return space.emitError("invalid supplied plane layout");
-  plan.H=shape[0]; plan.W=shape[1]; plan.padH=shape[2];
-  for(int i=0;i<params.size();i+=2) {
-    if(params[i]<0 || uint64_t(params[i])>=fn.getNumArguments())return space.emitError("invalid resident parameter slot");
-    plan.parameters.emplace_back(fn.getArgument(params[i]),params[i+1]);
+  auto fn = space.getParentOfType<func::FuncOp>();
+  auto shape = space.getAttrOfType<DenseI64ArrayAttr>("dsa.plane_shape");
+  auto params = space.getAttrOfType<DenseI64ArrayAttr>("dsa.plane_parameters");
+  if (!shape || shape.size() != 3 || !params || params.size() % 2)
+    return space.emitError("invalid supplied plane layout");
+  plan.H = shape[0];
+  plan.W = shape[1];
+  plan.padH = shape[2];
+  for (int i = 0; i < params.size(); i += 2) {
+    if (params[i] < 0 || uint64_t(params[i]) >= fn.getNumArguments())
+      return space.emitError("invalid resident parameter slot");
+    plan.parameters.emplace_back(fn.getArgument(params[i]), params[i + 1]);
   }
-  SmallVector<std::pair<unsigned,Operation *>> steps;
-  auto status=space.walk([&](Operation *op) {
-    if (op->hasAttr("dsa.plane_input")) plan.input=dyn_cast<memref::LoadOp>(op);
-    if (op->hasAttr("dsa.plane_output")) plan.output=dyn_cast<memref::StoreOp>(op);
-    for(auto name:{"dsa.weight_operand","dsa.bias_operand"})
-      if(auto i=op->getAttrOfType<IntegerAttr>(name)) {
-        if(i.getUInt()>=op->getNumOperands()) return WalkResult::interrupt();
-        (StringRef(name)=="dsa.weight_operand"?plan.weightVal:plan.biasVal)=op->getOperand(i.getUInt());
+  SmallVector<std::pair<unsigned, Operation *>> steps;
+  auto status = space.walk([&](Operation *op) {
+    if (op->hasAttr("dsa.plane_input"))
+      plan.input = dyn_cast<memref::LoadOp>(op);
+    if (op->hasAttr("dsa.plane_output"))
+      plan.output = dyn_cast<memref::StoreOp>(op);
+    for (auto name : {"dsa.weight_operand", "dsa.bias_operand"})
+      if (auto i = op->getAttrOfType<IntegerAttr>(name)) {
+        if (i.getUInt() >= op->getNumOperands())
+          return WalkResult::interrupt();
+        (StringRef(name) == "dsa.weight_operand" ? plan.weightVal
+                                                 : plan.biasVal) =
+            op->getOperand(i.getUInt());
       }
-    if(auto i=op->getAttrOfType<IntegerAttr>("dsa.weight_step")) steps.emplace_back(i.getUInt(),op);
-    if(auto t=op->getAttrOfType<DenseI64ArrayAttr>("dsa.taps")) {
-      plan.loop=dyn_cast<scf::ForOp>(op);
-      if(!plan.loop || t.size()%7) return WalkResult::interrupt();
-      for(int i=0;i<t.size();i+=7) plan.taps.push_back({t[i],t[i+1],t[i+2],t[i+3],t[i+4],t[i+5],t[i+6]});
+    if (auto i = op->getAttrOfType<IntegerAttr>("dsa.weight_step"))
+      steps.emplace_back(i.getUInt(), op);
+    if (auto t = op->getAttrOfType<DenseI64ArrayAttr>("dsa.taps")) {
+      plan.loop = dyn_cast<scf::ForOp>(op);
+      if (!plan.loop || t.size() % 7)
+        return WalkResult::interrupt();
+      for (int i = 0; i < t.size(); i += 7)
+        plan.taps.push_back(
+            {t[i], t[i + 1], t[i + 2], t[i + 3], t[i + 4], t[i + 5], t[i + 6]});
     }
     return WalkResult::advance();
   });
-  if(status.wasInterrupted() || !plan.loop || !plan.input || !plan.output || !plan.weightVal || plan.input.getIndices().size()<2 || plan.output.getIndices().size()<2)
+  if (status.wasInterrupted() || !plan.loop || !plan.input || !plan.output ||
+      !plan.weightVal || plan.input.getIndices().size() < 2 ||
+      plan.output.getIndices().size() < 2)
     return space.emitError("invalid supplied plane stencil bindings");
-  llvm::sort(steps,[](auto &a,auto &b){return a.first<b.first;});
-  for(auto [i,op]:steps) {if(i!=plan.weightSlice.size())return op->emitError("invalid weight slice order");plan.weightSlice.push_back(op);}
-  plan.xView=plan.input.getMemref(); plan.outView=plan.output.getMemref();
-  llvm::append_range(plan.xOuterCoords,plan.input.getIndices().drop_back(2));
-  llvm::append_range(plan.outOuterCoords,plan.output.getIndices().drop_back(2));
+  llvm::sort(steps, [](auto &a, auto &b) { return a.first < b.first; });
+  for (auto [i, op] : steps) {
+    if (i != plan.weightSlice.size())
+      return op->emitError("invalid weight slice order");
+    plan.weightSlice.push_back(op);
+  }
+  plan.xView = plan.input.getMemref();
+  plan.outView = plan.output.getMemref();
+  llvm::append_range(plan.xOuterCoords, plan.input.getIndices().drop_back(2));
+  llvm::append_range(plan.outOuterCoords,
+                     plan.output.getIndices().drop_back(2));
   return plan;
 }
 } // namespace intentdsl::dsa

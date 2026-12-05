@@ -16,10 +16,12 @@ struct PlaneStencilPlan {
   llvm::SmallVector<mlir::Value, 4> xOuterCoords, outOuterCoords;
   mlir::scf::ForOp loop;
   llvm::SmallVector<mlir::Operation *> weightSlice;
-  llvm::SmallVector<std::pair<mlir::Value,int64_t>> parameters;
+  llvm::SmallVector<std::pair<mlir::Value, int64_t>> parameters;
   llvm::SmallVector<StencilTapSpec, 16> taps;
 };
 
-mlir::LogicalResult scheduleOwners(mlir::func::FuncOp, const compilerinfra::TargetProfile &, bool install);
+mlir::LogicalResult scheduleOwners(mlir::func::FuncOp,
+                                   const compilerinfra::TargetProfile &,
+                                   bool install);
 mlir::FailureOr<PlaneStencilPlan> readStencil(mlir::Operation &space);
 } // namespace intentdsl::dsa

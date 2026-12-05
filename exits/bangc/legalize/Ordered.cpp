@@ -486,20 +486,8 @@ struct OrderedLowerer {
     auto scratchOffs =
         space.getAttrOfType<DenseI64ArrayAttr>("dsa.panel_scratch");
 
-    Type halfTy;
-    space.walk([&](Operation *op) {
-      if (halfTy)
-        return;
-      StringRef sn = op->getName().stripDialect();
-      if (sn == "slice_read" || sn == "slice_write") {
-        Value view = op->getOperand(sn == "slice_write" ? 1 : 0);
-        if (auto mt = dyn_cast<MemRefType>(view.getType())) {
-          Type et = mt.getElementType();
-          if (et.isBF16() || et.isF16())
-            halfTy = et;
-        }
-      }
-    });
+    auto element = space.getAttrOfType<TypeAttr>("dsa.panel_element");
+    Type halfTy = element ? element.getValue() : Type{};
     if (!halfTy || !scratchOffs || scratchOffs.size() < 3)
       return space.emitError("missing DSA panel-fold element type or scratch");
     int64_t halfB = halfTy.getIntOrFloatBitWidth() / 8;
@@ -721,20 +709,6 @@ struct OrderedLowerer {
                {b.getNamedAttr("kind", b.getStringAttr("f16_to_f32"))});
     };
 
-    auto isFloatConstPred = [](Value v,
-                               llvm::function_ref<bool(const APFloat &)> pred) {
-      auto c = v ? v.getDefiningOp<arith::ConstantOp>() : arith::ConstantOp{};
-      auto fa = c ? dyn_cast<FloatAttr>(c.getValue()) : FloatAttr{};
-      return fa && pred(fa.getValue());
-    };
-    auto isNegInfVal = [&](Value v) {
-      return isFloatConstPred(
-          v, [](const APFloat &x) { return x.isInfinity() && x.isNegative(); });
-    };
-    auto isZeroVal = [&](Value v) {
-      return isFloatConstPred(v, [](const APFloat &x) { return x.isZero(); });
-    };
-
     unsigned rowAxis =
         space.getAttrOfType<IntegerAttr>("dsa.panel_axis").getInt();
     Value rowArg = bb.getArgument(rowAxis);
@@ -781,21 +755,6 @@ struct OrderedLowerer {
               }
               Value rowBase = scalarEnv.lookup(rowArg);
               scalarEnv.erase(rowArg);
-
-              auto unwrapBridge = [](Value v) -> Value {
-                while (Operation *d = v.getDefiningOp()) {
-                  if (d->hasAttr("dsa.panel_role"))
-                    break;
-                  StringRef sn = d->getName().stripDialect();
-                  if (d->getName().getStringRef() == "arith.extf" ||
-                      sn == "lane_splat") {
-                    v = d->getOperand(0);
-                    continue;
-                  }
-                  break;
-                }
-                return v;
-              };
 
               auto evalScalarBlockForRow =
                   [&](Block &subBlk, Value r,
@@ -1107,7 +1066,8 @@ struct OrderedLowerer {
                            {}, {b.getNamedAttr("op", b.getStringAttr(opKind))});
                   } else {
                     Value pVal = lhsPanel ? lhs : rhs;
-                    Value spVal = unwrapBridge(lhsPanel ? rhs : lhs);
+                    Value spVal =
+                        intentdsl::dsa::panelSource(lhsPanel ? rhs : lhs);
                     Value pSlot = slotEnv.lookup(pVal);
                     bool revSub = (opKind == "sub" && !lhsPanel);
                     auto emitOne = [&](Value dP, Value sP, Value sc, int64_t n) {
@@ -1174,67 +1134,27 @@ struct OrderedLowerer {
 
                 if (role == "strip_loop") {
                   auto loop = cast<scf::ForOp>(op);
-                  int64_t K = -1;
-                  bool ubIsFullDimK = false;
-                  if (auto dimOp =
-                          loop.getUpperBound().getDefiningOp<memref::DimOp>()) {
-                    int64_t dRank =
-                        cast<MemRefType>(dimOp.getSource().getType()).getRank();
-                    if (isa<BlockArgument>(dimOp.getSource()) &&
-                        dimOp.getConstantIndex() &&
-                        *dimOp.getConstantIndex() == size_t(dRank - 2)) {
-                      K = dimAttr(dimOp.getSource(), "block.shape",
-                                  *dimOp.getConstantIndex());
-                      ubIsFullDimK = true;
-                    }
-                  }
-                  if (K < 0) {
-                    for (Operation &bop : loop.getBody()->without_terminator()) {
-                      if (auto r =
-                              bop.getAttrOfType<StringAttr>("dsa.panel_role");
-                          r && (r == "strip_slice" || r == "strip_dual_slice" ||
-                                r == "strip_transpose_slice")) {
-                        Value kv = bop.getOperand(0);
-                        int64_t rk = cast<MemRefType>(kv.getType()).getRank();
-                        K = dimAttr(kv, "block.shape", rk - 2);
-                        break;
-                      }
-                    }
-                  }
-                  bool paged = llvm::any_of(
-                      loop.getBody()->getOperations(), [](Operation &o) {
-                        auto r = o.getAttrOfType<StringAttr>("dsa.panel_role");
-                        return r && r.getValue().starts_with("paged_");
-                      });
-                  bool hasWindow =
-                      !paged &&
-                      (!matchPattern(loop.getLowerBound(), m_Zero()) ||
-                       !ubIsFullDimK);
+                  auto extent =
+                      op.getAttrOfType<IntegerAttr>("dsa.strip_extent");
+                  int64_t K = extent.getInt();
+                  bool hasWindow = op.hasAttr("dsa.window_bounds"),
+                       paged = op.hasAttr("dsa.paged_bounds");
                   curLoopHasWindow = hasWindow;
                   windowZeroedStrips.clear();
 
                   // Initialize all loop-carried slots from initArgs.
                   llvm::DenseMap<Operation *, unsigned> outerAccCarryIdx;
                   auto *yieldOp = loop.getBody()->getTerminator();
-                  // OwnerStreams proved each carry is a row reduction or an
-                  // outer-product update. Both accumulate in float on MLU370.
-                  auto outerProduct = [&](unsigned k) -> Operation * {
-                    auto add = yieldOp->getOperand(k).getDefiningOp<arith::AddFOp>();
-                    if (!add)
-                      return nullptr;
-                    Value term = add.getLhs() == loop.getRegionIterArgs()[k]
-                                     ? add.getRhs() : add.getLhs();
-                    auto *producer = term.getDefiningOp();
-                    return producer && producer->getAttrOfType<StringAttr>("dsa.panel_role") == "strip_outer_acc"
-                               ? producer : nullptr;
-                  };
+                  for (auto &product : loop.getBody()->without_terminator())
+                    if (auto slot = product.getAttrOfType<IntegerAttr>(
+                            "dsa.outer_carry"))
+                      outerAccCarryIdx[&product] = slot.getInt();
                   for (unsigned k = 0; k < loop.getNumResults(); ++k) {
                     Value initV = loop.getInitArgs()[k];
                     Value iterV = loop.getRegionIterArgs()[k];
                     Value resV = loop.getResult(k);
                     Value cSlot = slotAt(&op, k, b.getF32Type());
-                    Operation *outer = outerProduct(k);
-                    if (!outer) {
+                    if (!isa<RankedTensorType>(resV.getType())) {
                       if (ownerScalars.contains(initV))
                         memcpy1D(cSlot, slotEnv.lookup(initV), cI64(M),
                                  "NRAM2NRAM");
@@ -1248,7 +1168,7 @@ struct OrderedLowerer {
                         memcpy1D(cSlot, slotEnv.lookup(initV), cI64(M * F),
                                  "NRAM2NRAM");
                       } else {
-                        Value sp = unwrapBridge(initV);
+                        Value sp = intentdsl::dsa::panelSource(initV);
                         if (ownerScalars.contains(sp)) {
                           forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
                             fillVec(makeAddr(cSlot, {r}, {cI64(F)}, 1), cI64(F),
@@ -1260,7 +1180,6 @@ struct OrderedLowerer {
                       }
                       panelFeat[iterV] = F;
                       panelFeat[resV] = F;
-                      outerAccCarryIdx[outer] = k;
                     }
                     slotEnv[iterV] = cSlot;
                     slotEnv[resV] = cSlot;
@@ -1285,46 +1204,7 @@ struct OrderedLowerer {
 
                   // Check whether every carry update in this loop is identity-padded
                   // past the causal diagonal so strips t0 >= rowBase + M are no-ops.
-                  auto causalPadOf = [&](Value v) -> Value {
-                    Operation *d = v.getDefiningOp();
-                    if (!d || d->getAttrOfType<StringAttr>("dsa.panel_role") !=
-                                  StringAttr::get(b.getContext(),
-                                                  "strip_causal_mask"))
-                      return Value{};
-                    if (auto br = dyn_cast<scf::IfOp>(d))
-                      return br.elseBlock()->getTerminator()->getOperand(0);
-                    if (auto sel = dyn_cast<arith::SelectOp>(d))
-                      return sel.getFalseValue();
-                    return Value{};
-                  };
-                  bool canTrimCausal = true;
-                  for (unsigned k = 0; k < loop.getNumResults(); ++k) {
-                    Value iterV = loop.getRegionIterArgs()[k];
-                    Operation *comb = yieldOp->getOperand(k).getDefiningOp();
-                    Value rhs = comb->getOperand(0) == iterV
-                                    ? comb->getOperand(1)
-                                    : comb->getOperand(0);
-                    if (!outerProduct(k)) {
-                      Value pad = causalPadOf(rhs);
-                      if (!pad || (isa<arith::MaxNumFOp>(comb) && !isNegInfVal(pad)) ||
-                          (isa<arith::AddFOp>(comb) && !isZeroVal(pad)))
-                        canTrimCausal = false;
-                    } else {
-                      Operation *omul = rhs.getDefiningOp();
-                      bool okW = false;
-                      for (Value u : omul->getOperands()) {
-                        Value base = unwrapBridge(u);
-                        if (auto tr = base.getDefiningOp<arith::TruncFOp>()) {
-                          Value pad = causalPadOf(tr.getIn());
-                          if (pad && isZeroVal(pad))
-                            okW = true;
-                        }
-                      }
-                      if (!okW)
-                        canTrimCausal = false;
-                    }
-                  }
-
+                  bool canTrimCausal = op.hasAttr("dsa.trim_causal");
                   Value tStart = cI64(0);
                   Value tokLimit =
                       canTrimCausal
@@ -1641,8 +1521,8 @@ struct OrderedLowerer {
                       if (bRole == "strip_dot") {
                         auto mul =
                             bop.getOperand(0).getDefiningOp<arith::MulFOp>();
-                        Value u0 = unwrapBridge(mul.getLhs());
-                        Value u1 = unwrapBridge(mul.getRhs());
+                        Value u0 = intentdsl::dsa::panelSource(mul.getLhs());
+                        Value u1 = intentdsl::dsa::panelSource(mul.getRhs());
                         bool u0IsOwner =
                             u0.getDefiningOp() &&
                             u0.getDefiningOp()->getBlock() == &bb;
@@ -1829,8 +1709,10 @@ struct OrderedLowerer {
                       if (bRole == "strip_outer_acc") {
                         unsigned k = outerAccCarryIdx.lookup(&bop);
                         Value carrySlot = slotAt(&op, k, b.getF32Type());
-                        Value u0 = unwrapBridge(bop.getOperand(0));
-                        Value u1 = unwrapBridge(bop.getOperand(1));
+                        Value u0 =
+                            intentdsl::dsa::panelSource(bop.getOperand(0));
+                        Value u1 =
+                            intentdsl::dsa::panelSource(bop.getOperand(1));
                         bool u0IsW =
                             u0.getDefiningOp() &&
                             u0.getDefiningOp()->getAttrOfType<StringAttr>(
@@ -1904,7 +1786,7 @@ struct OrderedLowerer {
 
                     // Update scalar reduction carries at scf.yield.
                     for (unsigned k = 0; k < loop.getNumResults(); ++k) {
-                      if (outerProduct(k))
+                      if (isa<RankedTensorType>(loop.getResult(k).getType()))
                         continue;
                       Value iterV = loop.getRegionIterArgs()[k];
                       Value carrySlot = slotAt(&op, k, b.getF32Type());
@@ -2144,30 +2026,13 @@ struct OrderedLowerer {
         space.getAttrOfType<IntegerAttr>("dsa.deferred_bytes").getInt();
 
     Value innerOwner = bb.getArguments().back();
-    int64_t K = 32;
-    int64_t steps = 1;
-    scf::ForOp mainLoop;
-    for (auto &op : bb.without_terminator()) {
-      if (auto l = dyn_cast<scf::ForOp>(op))
-        mainLoop = l;
-    }
-    space.walk([&](Operation *op) {
-      for (Value r : op->getResults())
-        if (isa<RankedTensorType>(r.getType()))
-          K = memberExtent(r);
-      if (auto d = op->getAttrOfType<DenseI64ArrayAttr>("dsa.stream"))
-        steps = d[2];
-    });
-
-    int64_t chunkSteps = std::min<int64_t>(steps, 128);
+    auto panel = space.getAttrOfType<DenseI64ArrayAttr>("dsa.packed_panel");
+    int64_t K = panel[0], steps = panel[1], chunkSteps = panel[2];
     Value storage = memberBytes ? nramBuf(b.getI8Type(), memberBytes) : Value{};
     Value streambuf = nramBuf(b.getI8Type(), streamBytes);
     Value deferred =
         deferredBytes ? nramBuf(b.getF32Type(), steps * pack * K) : Value{};
-    Value workBuf =
-        nramBuf(b.getF32Type(),
-                deferredBytes ? chunkSteps * pack * K
-                              : std::max<int64_t>(128, pack * K * 2));
+    Value workBuf = nramBuf(b.getF32Type(), panel[3]);
     Value scalarOutBuf = nramBuf(b.getF32Type(), 32);
 
     auto isPackedVal = [&](Value v) {
@@ -2283,31 +2148,16 @@ struct OrderedLowerer {
                        carryTemps.push_back(tmpSlot);
                      }
 
-                     // Detect optional pre-broadcastable packed scalar load -> lane_splat.
-                     Operation *preBcastSplat = nullptr;
-                     Operation *preBcastLoad = nullptr;
-                     if (deferredBytes && (chunkSteps * pack) % 32 == 0 &&
-                         (steps % chunkSteps == 0 ||
-                          ((steps % chunkSteps) * pack) % 32 == 0)) {
-                       for (auto &bop : *loop.getBody()) {
-                         if (bop.getName().stripDialect() == "lane_splat") {
-                           Operation *ld = bop.getOperand(0).getDefiningOp();
-                           if (ld && isa<memref::LoadOp>(ld) &&
-                               ld->hasAttr("dsa.stream") &&
-                               ld->getAttrOfType<DenseI64ArrayAttr>("dsa.stream")[4] ==
-                                   pack) {
-                             if (!preBcastSplat) {
-                               preBcastSplat = &bop;
-                               preBcastLoad = ld;
-                             } else {
-                               preBcastSplat = nullptr;
-                               break;
-                             }
-                           }
-                         }
-                       }
-                     }
-
+                     auto splat =
+                         llvm::find_if(*loop.getBody(), [](Operation &op) {
+                           return op.hasAttr("dsa.prebroadcast");
+                         });
+                     Operation *preBcastSplat =
+                         splat == loop.getBody()->end() ? nullptr : &*splat;
+                     Operation *preBcastLoad =
+                         preBcastSplat
+                             ? preBcastSplat->getOperand(0).getDefiningOp()
+                             : nullptr;
                      StringRef loopImpl =
                          op.hasAttr("dsa.vector_mode")
                              ? op.getAttrOfType<StringAttr>("dsa.vector_mode")
@@ -2602,9 +2452,7 @@ struct OrderedLowerer {
     int64_t selectWidth = 0;
     int64_t slabBytes = 0;
     int64_t vecChunk = 1024;
-    Value rowCacheView, rowCacheRaw, rowCacheF32, rowCacheExpShift;
-    bool rowCacheExpReady = false;
-    bool rowCacheExpAfn = false;
+    Value rowCacheView, rowCacheRaw, rowCacheF32;
     int64_t rowCacheLen = 0;
     SmallVector<Value, 4> rowCacheOuter;
     llvm::DenseMap<Value, Value> env;
@@ -2648,147 +2496,25 @@ struct OrderedLowerer {
       return makeAddr(st.env.lookup(view), addrC, addrS, 0);
     };
 
-    auto matchesRowCache = [&](Value view, ValueRange indices) -> bool {
-      if (!st.rowCacheView || view != st.rowCacheView || st.rowCacheLen < N)
-        return false;
-      auto outer = indices.drop_back();
-      if (outer.size() != st.rowCacheOuter.size())
-        return false;
-      for (size_t i = 0; i < outer.size(); ++i)
-        if (outer[i] != st.rowCacheOuter[i])
-          return false;
+    if (loop->getAttr("dsa.cached_access") ==
+        b.getStringAttr("reduce_cached_row")) {
+      Value initVal = st.env.lookup(loop.getInitArgs()[0]);
+      bool isMax = isa<arith::MaxNumFOp>(redComb);
+      makeOp("row_reduce",
+             {redScalarOut, expRedScratch, st.rowCacheF32, cI64(1), cI64(N),
+              cI64(N)},
+             {},
+             {b.getNamedAttr("algebra",
+                             b.getStringAttr(isMax ? "max_num" : "sum"))},
+             "row-reduce");
+      Value blk = loadAt(redScalarOut, cI64(0));
+      st.env[loop.getResult(0)] =
+          isMax ? makeOp("scalar_math", {initVal, blk}, {b.getF32Type()},
+                         {b.getNamedAttr("op", b.getStringAttr("max_num"))})
+                      ->getResult(0)
+                : b.create<arith::AddFOp>(loc, initVal, blk).getResult();
       return true;
-    };
-
-    // Single-call full-row reduction when reducing directly over rowCacheF32.
-    if (isRed && !st.rowCacheExpReady && st.rowCacheView &&
-        N == st.rowCacheLen) {
-      Value iterV = loop.getRegionIterArgs()[0];
-      Value rhs = redComb->getOperand(0) == iterV ? redComb->getOperand(1)
-                                                  : redComb->getOperand(0);
-      memref::LoadOp redLd;
-      if (auto l = rhs.getDefiningOp<memref::LoadOp>())
-        redLd = l;
-      else if (rhs.getDefiningOp() &&
-               rhs.getDefiningOp()->getName().getStringRef() == "arith.extf")
-        redLd = rhs.getDefiningOp()->getOperand(0).getDefiningOp<memref::LoadOp>();
-      int otherOps = 0;
-      for (Operation &bop : body.without_terminator())
-        if (&bop != redComb && &bop != redLd.getOperation() &&
-            &bop != rhs.getDefiningOp())
-          ++otherOps;
-      if (redLd && otherOps == 0 &&
-          matchesRowCache(redLd.getMemref(), redLd.getIndices())) {
-        Value initVal = st.env.lookup(loop.getInitArgs()[0]);
-        bool isMax = isa<arith::MaxNumFOp>(redComb);
-        makeOp("row_reduce",
-               {redScalarOut, expRedScratch, st.rowCacheF32, cI64(1), cI64(N),
-                cI64(N)},
-               {},
-               {b.getNamedAttr("algebra",
-                               b.getStringAttr(isMax ? "max_num" : "sum"))},
-               "row-reduce");
-        Value blk = loadAt(redScalarOut, cI64(0));
-        st.env[loop.getResult(0)] =
-            isMax ? makeOp("scalar_math", {initVal, blk}, {b.getF32Type()},
-                           {b.getNamedAttr("op", b.getStringAttr("max_num"))})
-                        ->getResult(0)
-                  : b.create<arith::AddFOp>(loc, initVal, blk).getResult();
-        return true;
-      }
     }
-
-    auto matchShiftedRowExp = [&](scf::ForOp lp, Value &shiftOut,
-                                  Operation *&subOut,
-                                  Operation *&expOut) -> bool {
-      memref::LoadOp hitLd;
-      int viewRefs = 0;
-      lp.getBody()->walk([&](Operation *sub) {
-        if (llvm::is_contained(sub->getOperands(), st.rowCacheView)) {
-          ++viewRefs;
-          if (auto l = dyn_cast<memref::LoadOp>(sub))
-            hitLd = l;
-        }
-      });
-      if (viewRefs != 1 || !hitLd ||
-          !matchesRowCache(hitLd.getMemref(), hitLd.getIndices()))
-        return false;
-      Value rowF32 = hitLd.getResult();
-      if (!rowF32.getType().isF32()) {
-        if (!rowF32.hasOneUse())
-          return false;
-        Operation *ext = *rowF32.getUsers().begin();
-        if (ext->getName().getStringRef() != "arith.extf" ||
-            !ext->getResult(0).getType().isF32())
-          return false;
-        rowF32 = ext->getResult(0);
-      }
-      if (!rowF32.hasOneUse())
-        return false;
-      auto subOp = dyn_cast<arith::SubFOp>(*rowF32.getUsers().begin());
-      if (!subOp || subOp.getLhs() != rowF32 ||
-          !lp.isDefinedOutsideOfLoop(subOp.getRhs()) ||
-          !subOp.getResult().hasOneUse())
-        return false;
-      Operation *eOp = *subOp.getResult().getUsers().begin();
-      if (eOp->getName().getStringRef() != "math.exp")
-        return false;
-      shiftOut = subOp.getRhs();
-      subOut = subOp.getOperation();
-      expOut = eOp;
-      return true;
-    };
-
-    Operation *reuseSubOp = nullptr, *reuseExpOp = nullptr;
-    Operation *writeCacheExpOp = nullptr;
-    Value writeCacheShift;
-    if (st.rowCacheExpReady && st.rowCacheView && N == st.rowCacheLen) {
-      Value sh;
-      Operation *sOp = nullptr, *eOp = nullptr;
-      if (matchShiftedRowExp(loop, sh, sOp, eOp) && sh == st.rowCacheExpShift &&
-          compilerinfra::hasFastMath(eOp, arith::FastMathFlags::afn,
-                                     profile.numerical) == st.rowCacheExpAfn) {
-        reuseSubOp = sOp;
-        reuseExpOp = eOp;
-      }
-    } else if (!st.rowCacheExpReady && st.rowCacheView && N == st.rowCacheLen &&
-               loop->getBlock() == &space.getRegion(0).front()) {
-      Value sh;
-      Operation *sOp = nullptr, *eOp = nullptr;
-      if (matchShiftedRowExp(loop, sh, sOp, eOp)) {
-        bool eAfn = compilerinfra::hasFastMath(eOp, arith::FastMathFlags::afn,
-                                               profile.numerical);
-        bool allAfterMatch = true;
-        int reuseCount = 0;
-        for (Operation *cur = loop->getNextNode();
-             allAfterMatch && cur && !cur->hasTrait<OpTrait::IsTerminator>();
-             cur = cur->getNextNode()) {
-          bool touchesView = false;
-          cur->walk([&](Operation *w) {
-            if (llvm::is_contained(w->getOperands(), st.rowCacheView))
-              touchesView = true;
-          });
-          if (!touchesView)
-            continue;
-          auto nextLp = dyn_cast<scf::ForOp>(cur);
-          Value sh2;
-          Operation *s2 = nullptr, *e2 = nullptr;
-          if (nextLp && nextLp->hasAttr("dsa.vector_stream") &&
-              matchShiftedRowExp(nextLp, sh2, s2, e2) && sh2 == sh &&
-              compilerinfra::hasFastMath(e2, arith::FastMathFlags::afn,
-                                         profile.numerical) == eAfn) {
-            ++reuseCount;
-          } else {
-            allAfterMatch = false;
-          }
-        }
-        if (allAfterMatch && reuseCount > 0) {
-          writeCacheExpOp = eOp;
-          writeCacheShift = sh;
-        }
-      }
-    }
-
     auto emitChunkBody = [&](Value c0, Value curLanes,
                              llvm::DenseMap<Value, Value> &vecEnv) {
       llvm::DenseMap<Value, Value> scEnv = st.env;
@@ -2862,9 +2588,9 @@ struct OrderedLowerer {
           vecEnv[bop.getResult(0)] = dst;
           return;
         }
-        if (&bop == reuseSubOp)
+        if (bop.getAttr("dsa.cached_access") == b.getStringAttr("reuse_shift"))
           return;
-        if (&bop == reuseExpOp) {
+        if (bop.getAttr("dsa.cached_access") == b.getStringAttr("reuse_exp")) {
           vecEnv[bop.getResult(0)] =
               makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1);
           return;
@@ -2873,9 +2599,10 @@ struct OrderedLowerer {
           bool isExp2 = fnName == "math.exp2";
           bool afn = compilerinfra::hasFastMath(&bop, arith::FastMathFlags::afn,
                                                 profile.numerical);
-          Value dst = (&bop == writeCacheExpOp)
-                          ? makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1)
-                          : workSlot(nextSlot++, b.getF32Type());
+          Value dst =
+              bop.getAttr("dsa.cached_access") == b.getStringAttr("write_exp")
+                  ? makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1)
+                  : workSlot(nextSlot++, b.getF32Type());
           Value src = vecEnv.lookup(bop.getOperand(0));
           SmallVector<NamedAttribute> expAttrs;
           if (afn)
@@ -2966,7 +2693,8 @@ struct OrderedLowerer {
         if (&bop == redComb || isa<arith::CmpIOp>(bop))
           continue;
         if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
-          if (matchesRowCache(ld.getMemref(), ld.getIndices())) {
+          if (ld->getAttr("dsa.cached_access") ==
+              b.getStringAttr("read_cached_row")) {
             if (ld.getType().isF32()) {
               vecEnv[ld.getResult()] =
                   makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1);
@@ -3110,13 +2838,8 @@ struct OrderedLowerer {
         emitChunkBody(c0, curLanes, vecEnv);
       });
     }
-    if (writeCacheExpOp) {
+    if (loop->getAttr("dsa.cached_access") == b.getStringAttr("publish_exp"))
       sync("compute");
-      st.rowCacheExpReady = true;
-      st.rowCacheExpShift = writeCacheShift;
-      st.rowCacheExpAfn = compilerinfra::hasFastMath(
-          writeCacheExpOp, arith::FastMathFlags::afn, profile.numerical);
-    }
     return true;
   }
 
@@ -3583,9 +3306,8 @@ struct OrderedLowerer {
             return op.emitError("unsupported lane instruction ") << n;
           auto isSplat = [&](unsigned idx) {
             auto *def = op.getOperand(idx).getDefiningOp();
-            auto tag =
-                def ? def->getAttrOfType<StringAttr>("dsa.vector_mode")
-                    : StringAttr();
+            auto tag = def ? def->getAttrOfType<StringAttr>("dsa.vector_mode")
+                           : StringAttr();
             return tag && tag.getValue() == "broadcast-multiplier";
           };
           if (vOp == "mul" && isSplat(0) && isSplat(1)) {
@@ -3736,13 +3458,14 @@ struct OrderedLowerer {
 
     auto &weightSlice = plan.weightSlice;
     llvm::DenseMap<Value, Value> paramCache;
-    for (auto [view,count] : plan.parameters) {
-      auto type=cast<MemRefType>(view.getType()).getElementType();
-      auto ptr=nramBuf(type,llvm::alignTo(count,64));
-      memcpy1D(ptr,view,cI64(count),"GDRAM2NRAM");
-      paramCache[view]=ptr;
+    for (auto [view, count] : plan.parameters) {
+      auto type = cast<MemRefType>(view.getType()).getElementType();
+      auto ptr = nramBuf(type, llvm::alignTo(count, 64));
+      memcpy1D(ptr, view, cI64(count), "GDRAM2NRAM");
+      paramCache[view] = ptr;
     }
-    if (!paramCache.empty()) sync("io");
+    if (!paramCache.empty())
+      sync("io");
 
     auto bindOuterCoords = [&](Value pIdx, llvm::DenseMap<Value, Value> &env) {
       int64_t pitch = 1;
@@ -4106,7 +3829,8 @@ struct OrderedLowerer {
     if (memberBytes) {
       st.storage = nramBuf(b.getI8Type(), memberBytes);
     }
-    if (space.hasAttr("dsa.stream_scratch") && streamAttr && streamAttr.getInt()) {
+    if (space.hasAttr("dsa.stream_scratch") && streamAttr &&
+        streamAttr.getInt()) {
       st.streambuf = nramBuf(b.getI8Type(), streamAttr.getInt());
     }
     if (defAttr && defAttr.getInt()) {
@@ -4118,24 +3842,26 @@ struct OrderedLowerer {
       int64_t elemB = slabElem.getIntOrFloatBitWidth() / 8;
       st.slabLocal = nramBuf(slabElem, slabBytes / elemB);
     }
-    if (auto cache=space.getAttrOfType<DenseI64ArrayAttr>("dsa.cached_row")) {
-      st.rowCacheView=fn.getArgument(cache[0]);
-      st.rowCacheLen=cache[1];
-      for (auto i:cache.asArrayRef().drop_front(3)) st.rowCacheOuter.push_back(bb.getArgument(i));
-      if (cache[2]) st.rowCacheRaw=nramBuf(cast<MemRefType>(st.rowCacheView.getType()).getElementType(),st.rowCacheLen);
-      st.rowCacheF32=nramBuf(b.getF32Type(),st.rowCacheLen);
+    if (auto cache = space.getAttrOfType<DenseI64ArrayAttr>("dsa.cached_row")) {
+      st.rowCacheView = fn.getArgument(cache[0]);
+      st.rowCacheLen = cache[1];
+      for (auto i : cache.asArrayRef().drop_front(3))
+        st.rowCacheOuter.push_back(bb.getArgument(i));
+      if (cache[2])
+        st.rowCacheRaw = nramBuf(
+            cast<MemRefType>(st.rowCacheView.getType()).getElementType(),
+            st.rowCacheLen);
+      st.rowCacheF32 = nramBuf(b.getF32Type(), st.rowCacheLen);
     }
-    if (auto pool=space.getAttrOfType<DenseI64ArrayAttr>("dsa.vector_pool")) {
-      st.vecChunk=pool[0];
-      st.vecPool=nramBuf(b.getI8Type(),pool[1]);
+    if (auto pool = space.getAttrOfType<DenseI64ArrayAttr>("dsa.vector_pool")) {
+      st.vecChunk = pool[0];
+      st.vecPool = nramBuf(b.getI8Type(), pool[1]);
     }
     auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
     LogicalResult status = success();
     auto setOwnerCoords = [&](Value owner) {
       st.env.clear();
       st.streams.clear();
-      st.rowCacheExpReady = false;
-      st.rowCacheExpShift = Value{};
       for (Value arg : fn.getArguments())
         st.env[arg] = arg;
       int64_t pitch = 1;
@@ -4657,14 +4383,18 @@ struct OrderedLowerer {
   }
 
   LogicalResult run(ModuleOp m) {
-    auto schedule=space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch");
-    if(!schedule || schedule.size()!=2) return space.emitError("missing owner launch layout");
-    int64_t owners=schedule[0],launchTile=schedule[1];
-    int64_t slabBytes=space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
-    int64_t workers=profile.services.get<intentdsl::dsa::LocalSupply>()->consumers;
-    auto transfers=space.getAttrOfType<StringAttr>("dsa.transfers").getValue();
-    auto packAttr=space.getAttrOfType<IntegerAttr>("dsa.owner_pack");
-    int64_t pack=packAttr?packAttr.getInt():1;
+    auto schedule = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch");
+    if (!schedule || schedule.size() != 2)
+      return space.emitError("missing owner launch layout");
+    int64_t owners = schedule[0], launchTile = schedule[1];
+    int64_t slabBytes =
+        space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
+    int64_t workers =
+        profile.services.get<intentdsl::dsa::LocalSupply>()->consumers;
+    auto transfers =
+        space.getAttrOfType<StringAttr>("dsa.transfers").getValue();
+    auto packAttr = space.getAttrOfType<IntegerAttr>("dsa.owner_pack");
+    int64_t pack = packAttr ? packAttr.getInt() : 1;
     auto indexed = transfers == "indexed-row-add"
                        ? intentdsl::dsa::indexedRowAdd(fn, profile)
                        : std::nullopt;
@@ -4681,10 +4411,11 @@ struct OrderedLowerer {
     if (transfers == "private-rows" && !privatePlan)
       return failure();
     std::optional<intentdsl::dsa::PlaneStencilPlan> stencilPlan;
-    if(space.hasAttr("dsa.plane_shape")) {
-      auto plan=intentdsl::dsa::readStencil(space);
-      if(failed(plan)) return failure();
-      stencilPlan=std::move(*plan);
+    if (space.hasAttr("dsa.plane_shape")) {
+      auto plan = intentdsl::dsa::readStencil(space);
+      if (failed(plan))
+        return failure();
+      stencilPlan = std::move(*plan);
     }
     b.setInsertionPointToStart(&fn.front());
     OperationState progState(loc, "bangc_src.ordered_program");

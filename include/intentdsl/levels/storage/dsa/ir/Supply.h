@@ -1,3 +1,4 @@
+#include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #pragma once
 #include "compilerinfra/Assembly.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -20,7 +21,11 @@ struct LocalSupply {
                                    mlir::DictionaryAttr) = nullptr;
   bool (*streamComparison)(mlir::arith::CmpFPredicate) = nullptr;
 };
-mlir::LogicalResult rowSchedule(mlir::func::FuncOp, const compilerinfra::TargetProfile &, bool install);
+mlir::LogicalResult rowSweeps(mlir::func::FuncOp, const intentdsl::CallFacts &,
+                              bool install);
+mlir::LogicalResult rowSchedule(mlir::func::FuncOp,
+                                const compilerinfra::TargetProfile &,
+                                bool install);
 bool projectsConsecutiveRows(mlir::Operation *access, unsigned maskIndex);
 bool projectsTransposed2D(mlir::Operation *op);
 struct TemporaryLayout {

@@ -29,7 +29,9 @@ inline std::optional<int64_t> approximateScratch(mlir::Operation *op) {
   }
   if (!tiles)
     return {};
-  auto rhs = name == "block.div" ? dyn_cast<RankedTensorType>(op->getOperand(1).getType()) : RankedTensorType{};
+  auto rhs = name == "block.div"
+                 ? dyn_cast<RankedTensorType>(op->getOperand(1).getType())
+                 : RankedTensorType{};
   bool vecDivisor = rhs && rhs.getRank() == 2;
   if (name == "block.div" && !vecDivisor)
     return 0;
@@ -76,5 +78,4 @@ inline int32_t streamCmpfPredCode(mlir::arith::CmpFPredicate p, bool swapped) {
     return 0;
   }
 }
-
 }

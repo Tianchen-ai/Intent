@@ -1440,6 +1440,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     *opOffsets = std::move(map);
 
   PanelFoldSupply res;
+  res.element = halfTy;
   res.rowAxis = rowAxis;
   res.rows = M;
   res.span = S;

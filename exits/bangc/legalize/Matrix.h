@@ -83,7 +83,6 @@ inline mlir::LogicalResult bindMatrix(mlir::func::FuncOp fn, unsigned phase,
     if (primitive == "exact-i8-conv" && p.tile[2] > 1024)
       return p.dot.emitError(
           "signed byte partial dot exceeds exact binary32 integer range");
-
   }
   if (phase >= 2 &&
       !field(setup, "bangc.entry", b.getStringAttr("intent_enqueue")))

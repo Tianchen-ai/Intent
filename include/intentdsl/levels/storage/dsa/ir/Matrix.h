@@ -5,6 +5,9 @@
 #include <string>
 namespace intentdsl::dsa {
 struct MatrixStorage {
+  struct CoreLayout {
+    int64_t rows, columns, filterColumns, leftStages;
+  };
   int64_t (*privateBytes)(int64_t rows, int64_t columns, int64_t depth,
                           llvm::StringRef computation);
   int64_t wramBytes = 0;
@@ -18,6 +21,7 @@ struct MatrixStorage {
   // tiles also have an independent private implementation.
   llvm::StringRef (*panelPlacement)(block::MatrixAccess &, int64_t,
                                     const MatrixStorage &);
+  CoreLayout coreGrid{};
 };
 struct PanelPlan {
   int64_t participants;
@@ -27,7 +31,9 @@ struct PanelPlan {
   static std::optional<PanelPlan> read(mlir::Attribute, block::MatrixAccess &,
                                        const MatrixStorage &);
 };
-mlir::LogicalResult scheduleMatrixPanels(block::MatrixAccess &, mlir::Operation &, const MatrixStorage &, bool install);
+mlir::LogicalResult scheduleMatrixPanels(block::MatrixAccess &,
+                                         mlir::Operation &,
+                                         const MatrixStorage &, bool install);
 struct LibraryMatrixPlan {
   std::string impl;
   unsigned lhsSlot = 0, rhsSlot = 0, dstSlot = 0;

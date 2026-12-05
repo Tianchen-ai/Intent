@@ -16,8 +16,9 @@ static bool supportsSharedDecode(mlir::Operation *domain, int64_t depth,
       return mlir::WalkResult::advance();
     auto *shape = facts.shapeOf(op->getOperand(0));
     if (shape && shape->size() == 3 &&
-        intentdsl::dsa::sharedDecodeGroups(intentdsl::kir::quantFormatSpec(*op),
-                           (*shape)[1].getAsInteger().value_or(0), depth))
+        intentdsl::dsa::sharedDecodeGroups(
+            intentdsl::kir::quantFormatSpec(*op),
+            (*shape)[1].getAsInteger().value_or(0), depth))
       return mlir::WalkResult::interrupt();
     return mlir::WalkResult::advance();
   }).wasInterrupted();
@@ -113,11 +114,19 @@ capabilities(const llvm::json::Object &opts) {
   if (opts.getBoolean("cnnl_runtime").value_or(true))
     profile.features.insert("cnnl_runtime");
   matrices->estimate="exits/bangc::matrix-transfer";
-  if(auto e=profile.services.provide<intentdsl::dsa::MatrixStorage>(
-      std::make_shared<intentdsl::dsa::MatrixStorage>(intentdsl::dsa::MatrixStorage{
-          matrixPrivateBytes, wram.value_or(0), sram.value_or(0), *clusters,
-          *cores, "exits/bangc::cnnl-matmul-f16", "exits/bangc::cnnl-matmul-ftz",
-          "exits/bangc::cnnl-matmul-cost", panelPlacement})))return e;
+  if (auto e = profile.services.provide<intentdsl::dsa::MatrixStorage>(
+          std::make_shared<intentdsl::dsa::MatrixStorage>(
+              intentdsl::dsa::MatrixStorage{matrixPrivateBytes,
+                                            wram.value_or(0),
+                                            sram.value_or(0),
+                                            *clusters,
+                                            *cores,
+                                            "exits/bangc::cnnl-matmul-f16",
+                                            "exits/bangc::cnnl-matmul-ftz",
+                                            "exits/bangc::cnnl-matmul-cost",
+                                            panelPlacement,
+                                            {2, 2, 64, 2}})))
+    return e;
   if(auto e=profile.services.provide<intentdsl::block::MatrixTarget>(matrices))return e;
   if(auto error=caps->bind(opts))return error;
   caps->storeSectorBytes = 128;
@@ -135,7 +144,10 @@ capabilities(const llvm::json::Object &opts) {
           (*clusters) * (*cores), sizeof(float), true, 16, 12, 8192,
           "exits/bangc::cnnl-transpose", "exits/bangc::cnnl-softmax",
           "exits/bangc::cnnl-layer-norm", "exits/bangc::cnnl-row-cost",
-          "exits/bangc::cnnl-gather-rows", approximateScratch, keyPanel, [](mlir::arith::CmpFPredicate pred){return streamCmpfPredCode(pred,false)!=0;}});
+          "exits/bangc::cnnl-gather-rows", approximateScratch, keyPanel,
+          [](mlir::arith::CmpFPredicate pred) {
+            return streamCmpfPredCode(pred, false) != 0;
+          }});
   caps->stagedInputBudget=std::min(resource->capacity,resource->budget);
   if (auto err = profile.services.provide<intentdsl::block::OwnerMachine>(
           std::make_shared<intentdsl::block::OwnerMachine>(

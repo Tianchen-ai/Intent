@@ -44,7 +44,8 @@ broadcastSpans(mlir::func::FuncOp fn, const intentdsl::CallFacts &facts,
     layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
   int64_t liveBytes = 0;
   for (auto cfg : layout.getAs<ArrayAttr>("rows"))
-    liveBytes = std::max(liveBytes,
+    liveBytes = std::max(
+        liveBytes,
         cast<DictionaryAttr>(cfg).getAs<IntegerAttr>("bytes").getInt());
   int64_t remaining = std::min(machine.budget, machine.capacity) - liveBytes;
   auto workers = layout.getAs<IntegerAttr>("participants").getInt();
@@ -55,14 +56,17 @@ broadcastSpans(mlir::func::FuncOp fn, const intentdsl::CallFacts &facts,
       continue;
     auto source =
         fn.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(), "kir.source");
-    if (!source || source.getInt() < 0 || size_t(source.getInt()) >= abi->size())
+    if (!source || source.getInt() < 0 ||
+        size_t(source.getInt()) >= abi->size())
       continue;
     const auto *record = facts.arguments[source.getInt()].getAsObject();
     auto group = record ? record->getInteger("alias_group") : std::nullopt;
     if (!group || *group < 0 || writable.contains(*group))
       continue;
-    auto shape = intentdsl::projectedLayout(fn, arg.getArgNumber(), facts, true);
-    auto strides = intentdsl::projectedLayout(fn, arg.getArgNumber(), facts, false);
+    auto shape =
+        intentdsl::projectedLayout(fn, arg.getArgNumber(), facts, true);
+    auto strides =
+        intentdsl::projectedLayout(fn, arg.getArgNumber(), facts, false);
     int64_t runAxis = type.getRank() - 1;
     if (owner && owner.getInt() == runAxis)
       --runAxis;
@@ -77,9 +81,11 @@ broadcastSpans(mlir::func::FuncOp fn, const intentdsl::CallFacts &facts,
     double runs = double(reads) / workers;
     int64_t elements = 1;
     int64_t bytes = llvm::divideCeil(type.getElementTypeBitWidth(), 8u);
-    for (auto [n, stride] : llvm::zip(shape.asArrayRef(), strides.asArrayRef())) {
+    for (auto [n, stride] :
+         llvm::zip(shape.asArrayRef(), strides.asArrayRef())) {
       int64_t last;
-      if (n <= 0 || stride < 0 || __builtin_mul_overflow(n - 1, stride, &last) ||
+      if (n <= 0 || stride < 0 ||
+          __builtin_mul_overflow(n - 1, stride, &last) ||
           __builtin_add_overflow(elements, last, &elements)) {
         elements = 0;
         break;

@@ -54,6 +54,16 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
         ok = false;
       }
     });
+    auto element = TypeAttr::get(pf->element);
+    if (assign)
+      space.setAttr("dsa.panel_element", element);
+    if (space.getAttr("dsa.panel_element") != element)
+      return failure();
+    for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
+      if (loop->getAttr("dsa.panel_role") == b.getStringAttr("strip_loop") &&
+          failed(scheduleStrip(fn, loop, assign)))
+        return failure();
+    }
     auto scratchAttr = b.getDenseI64ArrayAttr(pf->scratchOffsets);
     auto bytesAttr = b.getI64IntegerAttr(pf->localBytes);
     if (assign) {
@@ -466,9 +476,11 @@ void ownerSupply(Unit &u) {
     auto bytes = d.getAs<IntegerAttr>("bytes");
 
     auto finish = [&]() -> llvm::Error {
-      auto caps=p.services.get<dsa::LocalSupply>();
-      if (failed(dsa::ownerVectors(fn,true,std::min(caps->budget,caps->capacity))) ||
-          failed(dsa::scheduleOwners(fn,p,true))) return llvm::createStringError("invalid ordered storage schedule");
+      auto caps = p.services.get<dsa::LocalSupply>();
+      if (failed(dsa::ownerVectors(fn, true,
+                                   std::min(caps->budget, caps->capacity))) ||
+          failed(dsa::scheduleOwners(fn, p, true)))
+        return llvm::createStringError("invalid ordered storage schedule");
       return llvm::Error::success();
     };
 

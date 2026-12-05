@@ -10,8 +10,11 @@ mlir::LogicalResult verifyOwners(mlir::func::FuncOp,
                                  const compilerinfra::TargetProfile &,
                                  bool supplied);
 
-mlir::LogicalResult ownerVectors(mlir::func::FuncOp,bool assign,int64_t budget);
-mlir::LogicalResult scheduleStreams(mlir::func::FuncOp, const compilerinfra::TargetProfile &, int64_t privateBytes,bool install);
+mlir::LogicalResult ownerVectors(mlir::func::FuncOp, bool assign,
+                                 int64_t budget);
+mlir::LogicalResult scheduleStreams(mlir::func::FuncOp,
+                                    const compilerinfra::TargetProfile &,
+                                    int64_t privateBytes, bool install);
 bool ownerValueDependsOn(mlir::Value v, mlir::Value target);
 
 struct PrivateRows {
@@ -62,7 +65,21 @@ struct OwnerStreams {
   int64_t pack = 1;
 };
 
+mlir::LogicalResult scheduleStrip(mlir::func::FuncOp, mlir::scf::ForOp,
+                                  bool install);
+inline mlir::Value panelSource(mlir::Value v) {
+  while (auto *op = v.getDefiningOp()) {
+    if (op->hasAttr("dsa.panel_role"))
+      break;
+    auto name = op->getName().getStringRef();
+    if (name != "arith.extf" && op->getName().stripDialect() != "lane_splat")
+      break;
+    v = op->getOperand(0);
+  }
+  return v;
+}
 struct PanelFoldSupply {
+  mlir::Type element;
   unsigned rowAxis = 0;
   int64_t rows = 0;
   int64_t span = 0;

@@ -169,11 +169,14 @@ LogicalResult verifyProgram(ModuleOp m, const compilerinfra::TargetProfile &p,
   auto fn = *fs.begin();
   if(kir::matrixDomain(fn))return verifyMatrix(fn,p,supplied);
   if (kir::orderedOwners(fn)) {
-    if (failed(verifyOwners(fn,p,supplied))) return failure();
-    if (!supplied) return success();
-    auto caps=p.services.get<LocalSupply>();
-    if(failed(ownerVectors(fn,false,std::min(caps->budget,caps->capacity))))return failure();
-    return scheduleOwners(fn,p,false);
+    if (failed(verifyOwners(fn, p, supplied)))
+      return failure();
+    if (!supplied)
+      return success();
+    auto caps = p.services.get<LocalSupply>();
+    if (failed(ownerVectors(fn, false, std::min(caps->budget, caps->capacity))))
+      return failure();
+    return scheduleOwners(fn, p, false);
   }
   if(failed(intentdsl::verifyDomain(fn)))return failure();
   auto d = fn->getAttrOfType<DictionaryAttr>(supplied ? "dsa.layout"
@@ -470,7 +473,8 @@ LogicalResult verifyProgram(ModuleOp m, const compilerinfra::TargetProfile &p,
   if (count == 0 || walk.wasInterrupted())
     return fn.emitError(
         "phase completion and staged fragment lifetimes differ");
-  if (failed(verifyLayout())) return failure();
-  return rowSchedule(fn,p,false);
+  if (failed(verifyLayout()))
+    return failure();
+  return rowSchedule(fn, p, false);
 }
 } // namespace intentdsl::dsa

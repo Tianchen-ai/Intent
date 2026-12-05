@@ -1,4 +1,3 @@
-#include "intentdsl/levels/storage/dsa/ir/ScaledPanels.h"
 #include "Matrix.h"
 #include "Rows.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
@@ -418,7 +417,12 @@ struct MatrixLowerer {
       intentdsl::kir::RightScale rightScale(p.dot);
       int64_t recBytes = spec->recordBytes;
       int64_t groups = shapeK / spec->blockElements;
-      int64_t groupsPerPanel = p.fold.getRegion(0).front().front().getAttrOfType<IntegerAttr>("dsa.groups_per_panel").getInt();
+      int64_t groupsPerPanel =
+          p.fold.getRegion(0)
+              .front()
+              .front()
+              .getAttrOfType<IntegerAttr>("dsa.groups_per_panel")
+              .getInt();
       int64_t panelRecBytes = groupsPerPanel * recBytes;
       int64_t panelElems = groupsPerPanel * spec->blockElements;
       int64_t convK = std::max<int64_t>(panelElems, 64);
@@ -1579,7 +1583,9 @@ struct MatrixLowerer {
         setup.getAttrOfType<IntegerAttr>("scratch_bytes").getInt();
     StringRef mode = p.dot.getAttrOfType<StringAttr>("bangc.matrix").getValue();
     StringRef writeback =
-        setup.hasAttr("library_impl") ? StringRef("cnnl-direct") : setup.getAttrOfType<StringAttr>("dsa.writeback").getValue();
+        setup.hasAttr("library_impl")
+            ? StringRef("cnnl-direct")
+            : setup.getAttrOfType<StringAttr>("dsa.writeback").getValue();
     bool hasBf16Guard = p.dot.hasAttr("bangc.bf16_arithmetic");
     bool isWindow = p.dot.getName().stripDialect() == "window_contract";
     bool isRagged = bool(p.offsets());
@@ -1698,9 +1704,7 @@ struct MatrixLowerer {
     Block *kBody = b.createBlock(&dk->getRegion(0));
     b.setInsertionPointToStart(kBody);
 
-    bool isUnion4 =
-        setup.getAttrOfType<StringAttr>("bangc.worker") == "cluster-union4";
-    bool isCluster512 = isUnion4 && bm == 512 && bn == 512;
+    auto coreTile = setup.getAttrOfType<DenseI64ArrayAttr>("dsa.core_tile");
     if (auto depth = setup.getAttrOfType<IntegerAttr>("dsa.resident_groups"))
       residentGroups = depth.getInt();
 
@@ -1924,10 +1928,14 @@ struct MatrixLowerer {
       }
     };
 
-    if (isCluster512 && (mode == "wram-conv" || mode == "exact-i8-conv") &&
+    if (coreTile && (mode == "wram-conv" || mode == "exact-i8-conv") &&
         !isWindow) {
-      constexpr int64_t CM = 512, CN = 512, coreBM = 256, coreBN = 256,
-                        HM = 128;
+      const int64_t
+          CM = bm,
+          CN = bn, coreBM = coreTile[0], coreBN = coreTile[1],
+          HM =
+              setup.getAttrOfType<IntegerAttr>("dsa.input_stage_rows").getInt(),
+          banks = setup.getAttrOfType<IntegerAttr>("dsa.filter_banks").getInt();
       Value symClusterId = makeSym("clusterId");
       Value symClusterDim = makeSym("clusterDim");
       constAnchor = symClusterDim.getDefiningOp();
@@ -1936,9 +1944,8 @@ struct MatrixLowerer {
       Type accElem = (mode == "exact-i8-conv") ? Type(b.getI32Type())
                                                : Type(b.getF32Type());
       auto &feeds = p.fold.getRegion(0).front().front().getRegion(0).front();
-      StringRef lhsMode = feeds.front()
-                              .getAttrOfType<StringAttr>("dsa.transfer")
-                              .getValue();
+      StringRef lhsMode =
+          feeds.front().getAttrOfType<StringAttr>("dsa.transfer").getValue();
       StringRef rhsMode = feeds.front()
                               .getNextNode()
                               ->getAttrOfType<StringAttr>("dsa.transfer")
@@ -1950,12 +1957,11 @@ struct MatrixLowerer {
       Value sB1 = sramBuf(inElem, CN * bk);
       Value sBt = (rhsMode != "filter-major-dma") ? sramBuf(inElem, CN * bk)
                                                   : Value{};
-      Value flt[4] = {wramBuf(inElem, 64 * bk), wramBuf(inElem, 64 * bk),
-                      wramBuf(inElem, 64 * bk), wramBuf(inElem, 64 * bk)};
-      Value acc[4] = {nramBuf(accElem, coreBM * 64),
-                      nramBuf(accElem, coreBM * 64),
-                      nramBuf(accElem, coreBM * 64),
-                      nramBuf(accElem, coreBM * 64)};
+      SmallVector<Value> flt, acc;
+      for (int64_t u = 0; u < banks; ++u)
+        flt.push_back(wramBuf(inElem, 64 * bk));
+      for (int64_t u = 0; u < banks; ++u)
+        acc.push_back(nramBuf(accElem, coreBM * 64));
       Value left0 = nramBuf(inElem, HM * bk);
       Value left1 = nramBuf(inElem, HM * bk);
       Value partial = (mode == "exact-i8-conv")
@@ -2024,7 +2030,7 @@ struct MatrixLowerer {
                      "bf16-panel-guard")
                   ->getResult(0);
           Value allOk = b.create<arith::AndIOp>(loc, okL0, okL1);
-          for (int u = 0; u < 4; ++u) {
+          for (int u = 0; u < banks; ++u) {
             Value bSub = makeAddr(bBase, {cI64(u * 64 * bk)}, {cI64(1)}, 4);
             memcpy1D(transSub, bSub, cI64(64 * bk), "SRAM2NRAM");
             sync("sram_to_nram");
@@ -2053,7 +2059,7 @@ struct MatrixLowerer {
                         loc, b.create<arith::SubIOp>(loc, nrCore, cI64(HM)),
                         cI64(0)),
                     cI64(HM));
-                for (int u = 0; u < 4; ++u) {
+                for (int u = 0; u < banks; ++u) {
                   Value colOff =
                       b.create<arith::AddIOp>(loc, subN, cI64(u * 64));
                   Value ncU = b.create<arith::MinSIOp>(
@@ -2096,7 +2102,7 @@ struct MatrixLowerer {
               [&]() {
                 Value accum = b.create<arith::CmpIOp>(
                     loc, arith::CmpIPredicate::ne, kk, cI64(0));
-                for (int u = 0; u < 4; ++u) {
+                for (int u = 0; u < banks; ++u) {
                   makeOp("wram_conv", {acc[u], left0, flt[u], accum}, {},
                          {b.getNamedAttr("bm", b.getI64IntegerAttr(HM)),
                           b.getNamedAttr("bn", b.getI64IntegerAttr(64)),
@@ -2106,7 +2112,7 @@ struct MatrixLowerer {
                                          b.getBoolAttr(true))},
                          "wram-conv-bf16");
                 }
-                for (int u = 0; u < 4; ++u) {
+                for (int u = 0; u < banks; ++u) {
                   Value accBot =
                       makeAddr(acc[u], {cI64(HM * 64)}, {cI64(1)}, 1);
                   makeOp("wram_conv", {accBot, left1, flt[u], accum}, {},
@@ -2148,17 +2154,17 @@ struct MatrixLowerer {
                    cKey);
           }
         };
-        for (int u = 0; u < 4; ++u) {
-          if (u + 1 < 4)
+        for (int u = 0; u < banks; ++u) {
+          if (u + 1 < banks)
             memcpy1D(flt[u + 1],
                      makeAddr(bBase, {cI64((u + 1) * 64 * bk)}, {cI64(1)}, 4),
                      cI64(64 * bk), "SRAM2WRAM", true);
           emitConvHalf(acc[u], left0, flt[u]);
-          if (u + 1 < 4)
+          if (u + 1 < banks)
             sync("sram_to_wram");
         }
         sync("sram_to_nram");
-        for (int u = 0; u < 4; ++u) {
+        for (int u = 0; u < banks; ++u) {
           Value accBot = makeAddr(acc[u], {cI64(HM * 64)}, {cI64(1)}, 1);
           emitConvHalf(accBot, left1, flt[u]);
         }
@@ -2166,9 +2172,8 @@ struct MatrixLowerer {
         return strictIn;
       };
 
-      bool canFastPipe =
-          (shapeK > 0) && (shapeK % bk == 0) && (lhsMode == "pitched-dma") &&
-          (rhsMode == "filter-major-dma" || rhsMode == "pitched-dma");
+      auto lookahead = setup.getAttrOfType<IntegerAttr>("dsa.panel_lookahead");
+      bool canFastPipe = lookahead && lookahead.getInt() != 0;
       int64_t lhsSt = (lhsMode == "pitched-dma") ? p.stride(lhsV, lfAx) : 0;
       int64_t rhsSt =
           (rhsMode == "filter-major-dma")
@@ -2215,7 +2220,7 @@ struct MatrixLowerer {
           if (mode == "exact-i8-conv" || hasBf16Guard || shapeK == 0) {
             ifThen(b.create<arith::XOrIOp>(loc, isMpu, cI1(true)), [&]() {
               Value zAcc = mode == "exact-i8-conv" ? cI32(0) : cF32(0.0f);
-              for (int u = 0; u < 4; ++u)
+              for (int u = 0; u < banks; ++u)
                 fillVec(acc[u], cI64(coreBM * 64), zAcc);
               sync("compute");
             });
@@ -2522,7 +2527,7 @@ struct MatrixLowerer {
                   b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt,
                                           coreNr, cI64(0))),
               [&]() {
-                for (int u = 0; u < 4; ++u) {
+                for (int u = 0; u < banks; ++u) {
                   Value colOff =
                       b.create<arith::AddIOp>(loc, subN, cI64(u * 64));
                   Value ncU = b.create<arith::MinSIOp>(
@@ -2563,19 +2568,25 @@ struct MatrixLowerer {
       return finalizeModule(/*union4Launch=*/true);
     }
 
-    if (isCluster512 && mode == "quant-format") {
+    if (coreTile && mode == "quant-format") {
       const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
       if (spec &&
           spec->roleLayout == intentdsl::kir::QuantRoleLayout::BlockScaledPair &&
           spec->packBits == 4 && spec->packFactor == 2 && !isRagged &&
           !isRouted) {
         int64_t groups = shapeK / spec->blockElements;
-        int64_t groupsPerPanel = setup.getAttrOfType<IntegerAttr>("dsa.groups_per_panel").getInt();
+        int64_t groupsPerPanel =
+            setup.getAttrOfType<IntegerAttr>("dsa.groups_per_panel").getInt();
         int64_t panelElems = groupsPerPanel * spec->blockElements;
         int64_t convK = std::max<int64_t>(panelElems, 64);
         if (groupsPerPanel) {
-          constexpr int64_t CM = 512, CN = 512, coreBM = 256, coreBN = 256,
-                            HM = 128;
+          const int64_t
+              CM = bm,
+              CN = bn, coreBM = coreTile[0], coreBN = coreTile[1],
+              HM = setup.getAttrOfType<IntegerAttr>("dsa.input_stage_rows")
+                       .getInt(),
+              banks =
+                  setup.getAttrOfType<IntegerAttr>("dsa.filter_banks").getInt();
           int64_t recBytes = spec->recordBytes;
           int64_t panelRecBytes = groupsPerPanel * recBytes;
           Value symClusterId = makeSym("clusterId");
@@ -2585,14 +2596,11 @@ struct MatrixLowerer {
           Value sA = sramBuf(b.getF16Type(), CM * convK);
           Value sB = sramBuf(b.getF16Type(), CN * convK);
           Value sOk = sramBuf(b.getI32Type(), 32);
-          Value flt[4] = {wramBuf(b.getF16Type(), 64 * convK),
-                          wramBuf(b.getF16Type(), 64 * convK),
-                          wramBuf(b.getF16Type(), 64 * convK),
-                          wramBuf(b.getF16Type(), 64 * convK)};
-          Value acc[4] = {nramBuf(b.getF32Type(), coreBM * 64),
-                          nramBuf(b.getF32Type(), coreBM * 64),
-                          nramBuf(b.getF32Type(), coreBM * 64),
-                          nramBuf(b.getF32Type(), coreBM * 64)};
+          SmallVector<Value> flt, acc;
+          for (int64_t u = 0; u < banks; ++u)
+            flt.push_back(wramBuf(b.getF16Type(), 64 * convK));
+          for (int64_t u = 0; u < banks; ++u)
+            acc.push_back(nramBuf(b.getF32Type(), coreBM * 64));
           Value left0 = nramBuf(b.getF16Type(), HM * convK);
           Value left1 = nramBuf(b.getF16Type(), HM * convK);
           Value aRawBuf =
@@ -2906,7 +2914,7 @@ struct MatrixLowerer {
                 loc, b.getZeroAttr(b.getF16Type()));
 
             ifThen(b.create<arith::XOrIOp>(loc, isMpu, cI1(true)), [&]() {
-              for (int u = 0; u < 4; ++u)
+              for (int u = 0; u < banks; ++u)
                 fillVec(acc[u], cI64(coreBM * 64), cF32(0.0f));
               sync("compute");
             });
@@ -3080,8 +3088,8 @@ struct MatrixLowerer {
                                   makeAddr(aBase, {cI64(HM * convK)}, {cI64(1)},
                                            4),
                                   cI64(HM * convK), "SRAM2NRAM", true);
-                              for (int u = 0; u < 4; ++u) {
-                                if (u + 1 < 4)
+                              for (int u = 0; u < banks; ++u) {
+                                if (u + 1 < banks)
                                   memcpy1D(flt[u + 1],
                                            makeAddr(bBase,
                                                     {cI64((u + 1) * 64 * convK)},
@@ -3098,11 +3106,11 @@ struct MatrixLowerer {
                                         b.getNamedAttr("mode",
                                                        b.getStringAttr("f16"))},
                                        "wram-conv-f16");
-                                if (u + 1 < 4)
+                                if (u + 1 < banks)
                                   sync("sram_to_wram");
                               }
                               sync("sram_to_nram");
-                              for (int u = 0; u < 4; ++u) {
+                              for (int u = 0; u < banks; ++u) {
                                 Value accBot = makeAddr(acc[u], {cI64(HM * 64)},
                                                         {cI64(1)}, 1);
                                 makeOp("wram_conv",
@@ -3139,7 +3147,7 @@ struct MatrixLowerer {
                                     [&]() {
                                       stageASlice(rH, nrH, u0);
                                       sync("io");
-                                      for (int u = 0; u < 4; ++u) {
+                                      for (int u = 0; u < banks; ++u) {
                                         Value colOff = b.create<arith::AddIOp>(
                                             loc, subN, cI64(u * 64));
                                         Value ncU = b.create<arith::MinSIOp>(
@@ -3561,7 +3569,7 @@ struct MatrixLowerer {
                     b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt,
                                             coreNr, cI64(0))),
                 [&]() {
-                  for (int u = 0; u < 4; ++u) {
+                  for (int u = 0; u < banks; ++u) {
                     Value colOff =
                         b.create<arith::AddIOp>(loc, subN, cI64(u * 64));
                     Value ncU = b.create<arith::MinSIOp>(
@@ -3589,7 +3597,7 @@ struct MatrixLowerer {
       }
     }
 
-    if (isCluster512)
+    if (coreTile)
       return p.dot.emitError("no cooperative implementation for the selected matrix tile");
     Type accElem = (mode == "exact-i8-conv") ? Type(b.getI32Type())
                                              : Type(b.getF32Type());
@@ -3698,10 +3706,11 @@ struct MatrixLowerer {
             fillVec(acc, cI64(bm * bn),
                     mode == "exact-i8-conv" ? cI32(0) : cF32(0.0f));
           auto &feeds = p.fold.getRegion(0).front().front().getRegion(0).front();
-          StringRef rhsTransfer = feeds.front()
-                                      .getNextNode()
-                                      ->getAttrOfType<StringAttr>("dsa.transfer")
-                                      .getValue();
+          StringRef rhsTransfer =
+              feeds.front()
+                  .getNextNode()
+                  ->getAttrOfType<StringAttr>("dsa.transfer")
+                  .getValue();
           bool asyncStages = !isWindow;
           auto kLoop = forLoopCarry(
               cI64(0), cI64(shapeK), cI64(bk), ValueRange{cI1(false)},

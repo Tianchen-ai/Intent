@@ -7,7 +7,8 @@ using namespace mlir;
 namespace {
 // Offset in bytes is pitch * (perGroup * R * slots + perMember).
 // The same formula describes every admitted specialization of this phase.
-LogicalResult phaseOffsets(func::FuncOp f, const LocalSupply &supply, bool install) {
+LogicalResult phaseOffsets(func::FuncOp f, const LocalSupply &supply,
+                           bool install) {
   Builder b(f.getContext());
   auto phases = f.walk([&](Operation *p) {
     if (p->getName().getStringRef() != "dsa.phase")
@@ -21,9 +22,14 @@ LogicalResult phaseOffsets(func::FuncOp f, const LocalSupply &supply, bool insta
     };
     auto &compute = p->getRegion(1).front();
     for (auto &o : p->getRegion(0).front().without_terminator()) {
-      if (o.getName().getStringRef() == "dsa.window" || o.getName().getStringRef()=="dsa.member_axis" || o.getName().getStringRef()=="dsa.slab_axis" || o.getName().getStringRef()=="dsa.lookup_axis" || o.hasAttr("dsa.shared"))
+      if (o.getName().getStringRef() == "dsa.window" ||
+          o.getName().getStringRef() == "dsa.member_axis" ||
+          o.getName().getStringRef() == "dsa.slab_axis" ||
+          o.getName().getStringRef() == "dsa.lookup_axis" ||
+          o.hasAttr("dsa.shared"))
         continue;
-      if (o.getName().getStringRef() != "dsa.copy_in" || !attach(o, "dsa.offset", grouped, 0))
+      if (o.getName().getStringRef() != "dsa.copy_in" ||
+          !attach(o, "dsa.offset", grouped, 0))
         return WalkResult::interrupt();
       grouped +=
           cast<MemRefType>(o.getOperand(0).getType()).getElementTypeBitWidth() /
@@ -42,7 +48,8 @@ LogicalResult phaseOffsets(func::FuncOp f, const LocalSupply &supply, bool insta
           8;
     }
     for (auto &o : p->getRegion(0).front().without_terminator()) {
-      if (o.getName().getStringRef() != "dsa.copy_in" || !o.hasAttr("dsa.shared"))
+      if (o.getName().getStringRef() != "dsa.copy_in" ||
+          !o.hasAttr("dsa.shared"))
         continue;
       if (!attach(o, "dsa.offset", grouped, local))
         return WalkResult::interrupt();
@@ -50,33 +57,42 @@ LogicalResult phaseOffsets(func::FuncOp f, const LocalSupply &supply, bool insta
           cast<MemRefType>(o.getOperand(0).getType()).getElementTypeBitWidth() /
           8;
     }
-    bool reuse=f->getAttrOfType<DictionaryAttr>("dsa.layout").contains("reuse_temporaries");
-    auto temporaries=reuse?intentdsl::dsa::placeTemporaries(compute):intentdsl::dsa::TemporaryLayout();
+    bool reuse = f->getAttrOfType<DictionaryAttr>("dsa.layout")
+                     .contains("reuse_temporaries");
+    auto temporaries = reuse ? intentdsl::dsa::placeTemporaries(compute)
+                             : intentdsl::dsa::TemporaryLayout();
     int64_t tempBase = local;
-    for(auto &o:compute){
-      if(o.getNumResults()!=1 || o.getName().getStringRef()=="dsa.await")continue;
-      auto t=dyn_cast<RankedTensorType>(o.getResult(0).getType());
-      if(!t || t.getRank()!=2)continue;
-      if (reuse && !temporaries.offsets.count(&o))return WalkResult::interrupt();
-      if (!attach(o, "dsa.offset", grouped, reuse ? tempBase + temporaries.offsets.lookup(&o) : local))
+    for (auto &o : compute) {
+      if (o.getNumResults() != 1 || o.getName().getStringRef() == "dsa.await")
+        continue;
+      auto t = dyn_cast<RankedTensorType>(o.getResult(0).getType());
+      if (!t || t.getRank() != 2)
+        continue;
+      if (reuse && !temporaries.offsets.count(&o))
         return WalkResult::interrupt();
-      local+=(t.getElementTypeBitWidth()+7)/8;
+      if (!attach(o, "dsa.offset", grouped,
+                  reuse ? tempBase + temporaries.offsets.lookup(&o) : local))
+        return WalkResult::interrupt();
+      local += (t.getElementTypeBitWidth() + 7) / 8;
     }
-    if(reuse)local = tempBase + temporaries.peak;
+    if (reuse)
+      local = tempBase + temporaries.peak;
     for (auto &o : compute)
       if (o.getName().getStringRef() == "dsa.reduce" &&
           !attach(o, "dsa.offset", grouped, local))
         return WalkResult::interrupt();
-    bool wideGroup =
-        f->getAttrOfType<DictionaryAttr>("dsa.layout")
-            .getAs<BoolAttr>("group_temporaries")
-            .getValue();
+    bool wideGroup = f->getAttrOfType<DictionaryAttr>("dsa.layout")
+                         .getAs<BoolAttr>("group_temporaries")
+                         .getValue();
     for (auto &o : compute) {
       auto code = o.getName().getStringRef();
       auto resTy = o.getNumResults() == 1
                        ? dyn_cast<RankedTensorType>(o.getResult(0).getType())
                        : RankedTensorType{};
-      if (supply.approxScratch && f->getAttrOfType<DictionaryAttr>("dsa.layout").contains("approximate_math") && supply.approxScratch(&o) == 0)
+      if (supply.approxScratch &&
+          f->getAttrOfType<DictionaryAttr>("dsa.layout")
+              .contains("approximate_math") &&
+          supply.approxScratch(&o) == 0)
         continue;
       if (code == "block.scan_sum") {
         auto addr = b.getDenseI64ArrayAttr({grouped, local});
@@ -115,18 +131,28 @@ LogicalResult phaseOffsets(func::FuncOp f, const LocalSupply &supply, bool insta
   return success();
 }
 IntegerAttr emptyCountSlot(Operation *phase) {
-  if(phase->getName().getStringRef()!="dsa.phase" || phase->getNumResults())return {};
+  if (phase->getName().getStringRef() != "dsa.phase" || phase->getNumResults())
+    return {};
   BlockArgument count;
-  for(auto &v:phase->getRegion(1).front()){
-    auto n=v.getName().getStringRef();
-    if(n=="dsa.scatter_fragment"){
-      if(count)return {};
-      count=dyn_cast<BlockArgument>(v.getOperand(1));
-    }else if(!llvm::is_contained(ArrayRef<StringRef>{"dsa.await","block.constant","block.ne","block.cast","block.scan_sum",
-        "block.member_tile","dsa.active","dsa.window","dsa.complete","dsa.drain","dsa.yield","block.active",
-        "block.rows","block.columns","dsa.end"},n))return {};
+  for (auto &v : phase->getRegion(1).front()) {
+    auto n = v.getName().getStringRef();
+    if (n == "dsa.scatter_fragment") {
+      if (count)
+        return {};
+      count = dyn_cast<BlockArgument>(v.getOperand(1));
+    } else if (!llvm::is_contained(
+                   ArrayRef<StringRef>{
+                       "dsa.await", "block.constant", "block.ne", "block.cast",
+                       "block.scan_sum", "block.member_tile", "dsa.active",
+                       "dsa.window", "dsa.complete", "dsa.drain", "dsa.yield",
+                       "block.active", "block.rows", "block.columns",
+                       "dsa.end"},
+                   n))
+      return {};
   }
-  return count?Builder(phase->getContext()).getI32IntegerAttr(count.getArgNumber()):IntegerAttr{};
+  return count ? Builder(phase->getContext())
+                     .getI32IntegerAttr(count.getArgNumber())
+               : IntegerAttr{};
 }
 static bool sameCopyInSpec(Operation &a, Operation &b) {
   if (a.getOperand(0) != b.getOperand(0) ||
@@ -164,8 +190,7 @@ static bool isPureReductionPhase(Operation &phaseOp, int64_t &outGrouped,
   outGrouped = 0;
   for (auto &c : fetch.without_terminator()) {
     StringRef cn = c.getName().getStringRef();
-    if (cn == "dsa.window" || cn == "dsa.member_axis" ||
-        cn == "dsa.slab_axis")
+    if (cn == "dsa.window" || cn == "dsa.member_axis" || cn == "dsa.slab_axis")
       continue;
     if (cn != "dsa.copy_in" || c.hasAttr("dsa.shared"))
       return false;
@@ -191,11 +216,14 @@ static bool isPureReductionPhase(Operation &phaseOp, int64_t &outGrouped,
     }
     if (n == "add" || n == "sub" || n == "mul" || n == "cast" ||
         n == "constant") {
-    if ((n == "mul" || n == "cast") && getElementTypeOrSelf(inst.getResult(0)).isBF16())
+      if ((n == "mul" || n == "cast") &&
+          getElementTypeOrSelf(inst.getResult(0)).isBF16())
         return false;
       if (auto off = inst.getAttrOfType<DenseI64ArrayAttr>("dsa.offset")) {
-        int64_t eb = llvm::divideCeil(
-            getElementTypeOrSelf(inst.getResult(0).getType()).getIntOrFloatBitWidth(), 8u);
+        int64_t eb =
+            llvm::divideCeil(getElementTypeOrSelf(inst.getResult(0).getType())
+                                 .getIntOrFloatBitWidth(),
+                             8u);
         outMaxLocal = std::max<int64_t>(outMaxLocal, off[1] + eb);
       }
       continue;
@@ -215,27 +243,34 @@ static bool blockHasCompute(Block &body) {
   return false;
 }
 } // namespace
-LogicalResult rowSchedule(func::FuncOp fn, const compilerinfra::TargetProfile &p, bool install) {
+LogicalResult rowSchedule(func::FuncOp fn,
+                          const compilerinfra::TargetProfile &p, bool install) {
   auto &supply = *p.services.get<LocalSupply>();
   auto &facts = *p.services.get<CallFacts>();
-  if (failed(phaseOffsets(fn,supply,install))) return failure();
+  if (failed(phaseOffsets(fn, supply, install)))
+    return failure();
   Builder b(fn.getContext());
   auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
   int64_t depth = layout.getAs<IntegerAttr>("depth").getInt();
-  auto spans = broadcastSpans(fn,facts,supply,layout);
+  auto spans = broadcastSpans(fn, facts, supply, layout);
   for (auto arg : fn.getArguments()) {
-    auto entry = llvm::find_if(spans,[&](const auto &s){return s.first==arg;});
-    auto count = entry == spans.end() ? IntegerAttr{} : b.getI64IntegerAttr(entry->second);
-    if (install && count) fn.setArgAttr(arg.getArgNumber(),"dsa.resident_span",count);
-    if (fn.getArgAttr(arg.getArgNumber(),"dsa.resident_span") != count)
+    auto entry =
+        llvm::find_if(spans, [&](const auto &s) { return s.first == arg; });
+    auto count = entry == spans.end() ? IntegerAttr{}
+                                      : b.getI64IntegerAttr(entry->second);
+    if (install && count)
+      fn.setArgAttr(arg.getArgNumber(), "dsa.resident_span", count);
+    if (fn.getArgAttr(arg.getArgNumber(), "dsa.resident_span") != count)
       return fn.emitError("invalid resident broadcast span");
   }
   DenseMap<Operation *, IntegerAttr> expected;
-  if (fn->getAttrOfType<StringAttr>("block.topology") != "resident" && !layout.contains("independent_columns"))
+  if (fn->getAttrOfType<StringAttr>("block.topology") != "resident" &&
+      !layout.contains("independent_columns"))
     fn.walk([&](Block *block) {
       SmallVector<Operation *> ops;
-      for (auto &op : *block) ops.push_back(&op);
-      for(size_t idx=0;idx<ops.size();++idx) {
+      for (auto &op : *block)
+        ops.push_back(&op);
+      for (size_t idx = 0; idx < ops.size(); ++idx) {
         Operation &op = *ops[idx];
         int64_t g0 = 0, l0 = 0;
         if (isPureReductionPhase(op, g0, l0)) {
@@ -265,15 +300,16 @@ LogicalResult rowSchedule(func::FuncOp fn, const compilerinfra::TargetProfile &p
               break;
             SmallVector<std::pair<Operation *, int64_t>> reuse;
             bool allCopiesMatch = true;
-            for (auto &fCopy :
-                 cand.getRegion(0).front().without_terminator()) {
+            for (auto &fCopy : cand.getRegion(0).front().without_terminator()) {
               if (fCopy.getName().getStringRef() != "dsa.copy_in")
                 continue;
               bool matched = false;
               for (auto &lCopy : op.getRegion(0).front().without_terminator()) {
                 if (lCopy.getName().getStringRef() == "dsa.copy_in" &&
                     sameCopyInSpec(lCopy, fCopy)) {
-                  reuse.emplace_back(&fCopy, std::distance(op.getRegion(0).front().begin(), lCopy.getIterator()));
+                  reuse.emplace_back(
+                      &fCopy, std::distance(op.getRegion(0).front().begin(),
+                                            lCopy.getIterator()));
                   matched = true;
                   break;
                 }
@@ -285,51 +321,78 @@ LogicalResult rowSchedule(func::FuncOp fn, const compilerinfra::TargetProfile &p
             }
             if (!allCopiesMatch)
               break;
-            for (auto [copy, index] : reuse) expected[copy] = b.getI64IntegerAttr(index);
+            for (auto [copy, index] : reuse)
+              expected[copy] = b.getI64IntegerAttr(index);
             expected[&cand] = b.getI64IntegerAttr(g0 - gc);
             fusedResults.push_back(cand.getResult(0));
             fusedCarries.push_back(cand.getOperand(0));
             ++idx;
           }
         }
-
       }
     });
-  auto status = fn.walk([&](Operation *op){
+  auto status = fn.walk([&](Operation *op) {
     auto code = op->getName().getStringRef();
-    bool phase = code == "dsa.phase", read = code=="dsa.copy_in", write=code=="dsa.write_back";
+    bool phase = code == "dsa.phase", read = code == "dsa.copy_in",
+         write = code == "dsa.write_back";
     auto field = [&](StringRef name, Attribute value) {
-      if (install && value) op->setAttr(name,value);
+      if (install && value)
+        op->setAttr(name, value);
       return op->getAttr(name) == value;
     };
-    bool valid=true;
+    bool valid = true;
     if (phase) {
-      auto &body=op->getRegion(1).front();
-      bool compute=blockHasCompute(body);
-      bool async=llvm::any_of(body,[](Operation &o){
-        auto flag=o.getAttrOfType<BoolAttr>("async");
-        return o.getName().getStringRef()=="dsa.write_back" && flag && flag.getValue();
+      auto &body = op->getRegion(1).front();
+      bool compute = blockHasCompute(body);
+      bool async = llvm::any_of(body, [](Operation &o) {
+        auto flag = o.getAttrOfType<BoolAttr>("async");
+        return o.getName().getStringRef() == "dsa.write_back" && flag &&
+               flag.getValue();
       });
-      bool copies=llvm::all_of(op->getRegion(0).front().without_terminator(),[](Operation &o){
-        return llvm::is_contained(ArrayRef<StringRef>{"dsa.window","dsa.member_axis","dsa.slab_axis","dsa.lookup_axis","dsa.copy_in"},o.getName().getStringRef());
-      });
-      auto slot=emptyCountSlot(op);
-      bool pipeline=async && compute && !layout.contains("ticket_panel") && !slot && copies;
-      valid=field("dsa.compute_phase",compute?b.getUnitAttr():UnitAttr{}) &&
-        field("dsa.pipeline_writes",pipeline?b.getUnitAttr():UnitAttr{}) &&
-        field("dsa.empty_count_slot",slot) && field("dsa.follow_phase",expected.lookup(op));
+      bool copies = llvm::all_of(
+          op->getRegion(0).front().without_terminator(), [](Operation &o) {
+            return llvm::is_contained(
+                ArrayRef<StringRef>{"dsa.window", "dsa.member_axis",
+                                    "dsa.slab_axis", "dsa.lookup_axis",
+                                    "dsa.copy_in"},
+                o.getName().getStringRef());
+          });
+      auto slot = emptyCountSlot(op);
+      bool pipeline = async && compute && !layout.contains("ticket_panel") &&
+                      !slot && copies;
+      valid =
+          field("dsa.compute_phase", compute ? b.getUnitAttr() : UnitAttr{}) &&
+          field("dsa.pipeline_writes",
+                pipeline ? b.getUnitAttr() : UnitAttr{}) &&
+          field("dsa.empty_count_slot", slot) &&
+          field("dsa.follow_phase", expected.lookup(op));
     }
-    if(read || write) {
-      bool indexed=read && op->getNumOperands()==4 && op->getOperand(2).getDefiningOp()->getName().getStringRef()=="dsa.lookup_axis";
-      valid=field("dsa.slab_loop", !indexed && fn->hasAttr("kir.owner_axis")?slabLoop(op,read,facts):DictionaryAttr{}) &&
-        field("dsa.indexed_loop",indexed?indexedLoop(b,depth,supply.indexScratchPerMember,supply.alignment):DictionaryAttr{}) &&
-        field("dsa.reuse_fetch",expected.lookup(op));
+    if (read || write) {
+      bool indexed =
+          read && op->getNumOperands() == 4 &&
+          op->getOperand(2).getDefiningOp()->getName().getStringRef() ==
+              "dsa.lookup_axis";
+      valid =
+          field("dsa.slab_loop", !indexed && fn->hasAttr("kir.owner_axis")
+                                     ? slabLoop(op, read, facts)
+                                     : DictionaryAttr{}) &&
+          field("dsa.indexed_loop",
+                indexed ? indexedLoop(b, depth, supply.indexScratchPerMember,
+                                      supply.alignment)
+                        : DictionaryAttr{}) &&
+          field("dsa.reuse_fetch", expected.lookup(op));
     }
-    if(code=="block.segment_fold" && kir::contiguousFeatureRead(op))
-      valid=field("dsa.panel_members",b.getI64IntegerAttr(supply.featurePanelMembers));
-    if (!valid){op->emitError("invalid supplied row schedule");return WalkResult::interrupt();}
+    if (code == "block.segment_fold" && kir::contiguousFeatureRead(op))
+      valid = field("dsa.panel_members",
+                    b.getI64IntegerAttr(supply.featurePanelMembers));
+    if (!valid) {
+      op->emitError("invalid supplied row schedule");
+      return WalkResult::interrupt();
+    }
     return WalkResult::advance();
   });
-  return success(!status.wasInterrupted());
+  if (status.wasInterrupted())
+    return failure();
+  return rowSweeps(fn, facts, install);
 }
 } // namespace intentdsl::dsa
