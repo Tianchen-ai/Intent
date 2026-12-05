@@ -33,7 +33,7 @@ def mamba_chunk_state(
 
 @I.kernel(dtype_defaults={"Element": I.f16})
 def gemm(lhs: I.In[Element, (..., "M", "K")], rhs: I.In[Element, (..., "K", "N")], out: I.Out[Element, (..., "M", "N")]):
-    result = I.matmul(lhs[..., :, :], rhs[..., :, :], acc=I.f32)
+    result = I.matmul(lhs[..., :, :], rhs[..., :, :])
     out[..., :, :] = I.cast(result, Element)
 
 
@@ -43,7 +43,7 @@ def batched_gemm(
     rhs: I.In[Element, ("*B", "K", "N")],
     out: I.Out[Element, ("*B", "M", "N")],
 ):
-    total = I.matmul(lhs[..., :, :], rhs[..., :, :], acc=I.f32)
+    total = I.matmul(lhs[..., :, :], rhs[..., :, :])
     out[..., :, :] = I.cast(total, Element)
 
 
@@ -53,7 +53,7 @@ def batched_gemm_subnormal_ftz(
     rhs: I.In[Element, ("*B", "K", "N")],
     out: I.Out[Element, ("*B", "M", "N")],
 ):
-    total = I.matmul(lhs[..., :, :], rhs[..., :, :], acc=I.f32, allow_subnormal_ftz=True)
+    total = I.matmul(lhs[..., :, :], rhs[..., :, :], allow_subnormal_ftz=True)
     out[..., :, :] = I.cast(total, Element)
 
 

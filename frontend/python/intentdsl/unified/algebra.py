@@ -371,7 +371,8 @@ class Algebra:
             l = transpose_last(l)
         if transpose_rhs and self.static(transpose_rhs):
             r = transpose_last(r)
-        acc = self.dtype(acc or acc_dtype) if acc or acc_dtype else "f32"
+        default_acc = "f64" if "f64" in (l.ty.elem, r.ty.elem) else "f32"
+        acc = self.dtype(acc or acc_dtype) if acc or acc_dtype else default_acc
         if axes:
             a, b = self.static(axes)
         else:
