@@ -10,8 +10,6 @@
 
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
-std::optional<int64_t> tritonOwnerRectangleAxis(Operation *, func::FuncOp);
-bool tritonOwnerRectPermitsTma(Operation *, func::FuncOp, bool);
 bool tritonPanelPermitsTma(Operation *, func::FuncOp, bool);
 bool tritonPagePermitsTma(Operation *, func::FuncOp, bool);
 
@@ -32,12 +30,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
     auto entryFn = *getOperation().getOps<func::FuncOp>().begin();
     if (tma)
       entryFn->setAttr("triton_src.tma", UnitAttr::get(&getContext()));
-    getOperation().walk([&](Operation *op) {
-      if (op->getName().getStringRef() == "block.owner_space" &&
-          op->hasAttr("block.pair_axis") &&
-          op->getAttrOfType<IntegerAttr>("block.owner_tile").getInt() < 16)
-        op->setAttr("triton_src.matrix_rows", Builder(&getContext()).getI64IntegerAttr(16));
-    });
     getOperation().walk<WalkOrder::PostOrder>([&](Operation *op) {
       if (op->getName().getDialectNamespace() != "block")
         return;
@@ -85,12 +77,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
         state.addAttribute("triton_src.page_tma", b.getUnitAttr());
       if (tritonPanelPermitsTma(op, fn, tma))
         state.addAttribute("triton_src.panel_tma", b.getUnitAttr());
-      if (auto rectAx = tritonOwnerRectangleAxis(op, fn)) {
-        state.addAttribute("triton_src.owner_rectangle",
-                           b.getI64IntegerAttr(*rectAx));
-        if (tritonOwnerRectPermitsTma(op, fn, tma))
-          state.addAttribute("triton_src.owner_tma", b.getUnitAttr());
-      }
       for (auto &region : op->getRegions())
         state.addRegion()->takeBody(region);
       auto *newOp = b.create(state);

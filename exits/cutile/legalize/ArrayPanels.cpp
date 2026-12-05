@@ -72,7 +72,7 @@ bool pureScalarCoord(Value v, unsigned depth = 0) {
 }
 bool rectangle(Tiles &t, Operation &op, ArrayRef<Value> coords, int64_t rows,
                Value stored, Value &result) {
-  auto rectAxis = op.getAttrOfType<IntegerAttr>("ct_src.owner_rectangle");
+  auto rectAxis = op.getAttrOfType<IntegerAttr>("block.owner_rectangle");
   if (!rectAxis) {
     auto ownersAttr = t.program->getAttrOfType<IntegerAttr>("block.owners");
     auto base = dyn_cast<BlockArgument>(op.getOperand(0));
@@ -264,22 +264,17 @@ bool groupedPanel(Tiles &t, Value view, ArrayRef<Value> coords,
 } // namespace
 mlir::Value nativeMatrixRead(Tiles &t, intentdsl::block::MatrixAccess &p,
                              bool left, Value group, Value panel) {
-  if (p.dot.getName().stripDialect() == "quant_contract" ||
-      (left && p.offsets()))
-    return {};
-  auto view = p.dot.getOperand(left ? 0 : 1);
-  int rank = p.rank(view);
-  int batch = p.axis(left ? "lhs_batch" : "rhs_batch");
-  int inner = p.axis(left ? "lhs_k" : "rhs_k");
-  if ((rank != 2 && rank != 3) || (batch != -1 && batch != 0))
-    return {};
+  auto axes=p.directPanel(left);
+  if(!axes)return {};
+  auto view=p.dot.getOperand(left?0:1);
+  int rank=p.rank(view),batch=axes[0],inner=axes[1];
   SmallVector<Value> at(rank);
   SmallVector<int64_t> dims(rank);
   if (batch == 0) {
     at[0] = group;
     dims[0] = 1;
   }
-  auto free = p.freeAxis(view, inner, batch);
+  auto free=axes[2];
   int64_t freeDim = p.tile[left ? 0 : 1];
   if (!llvm::isPowerOf2_64(freeDim) || !llvm::isPowerOf2_64(p.tile[2]))
     return {};

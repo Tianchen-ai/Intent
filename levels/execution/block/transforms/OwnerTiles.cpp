@@ -17,7 +17,7 @@ OwnerTiles::OwnerTiles(func::FuncOp f, Operation &s, StringRef unit,
                        OwnerAccess access)
     : Tiles(f, "owners", unit), space(s), access(access) {
   logical = s.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
-  auto native = s.getAttrOfType<IntegerAttr>(symbol("matrix_rows"));
+  auto native = s.getAttrOfType<IntegerAttr>("block.matrix_rows");
   rows = native ? native.getInt() : logical;
 }
 Type OwnerTiles::lifted(Value v) {

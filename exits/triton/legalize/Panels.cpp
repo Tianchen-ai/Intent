@@ -160,7 +160,7 @@ bool ownerRectangle(Tiles &t, Operation &op, ArrayRef<Value> coords,
                     int64_t rows, Value stored, Value &result) {
   if (!op.hasAttr("triton_src.owner_tma"))
     return false;
-  auto rectAxis = op.getAttrOfType<IntegerAttr>("triton_src.owner_rectangle");
+  auto rectAxis = op.getAttrOfType<IntegerAttr>("block.owner_rectangle");
   if (!rectAxis)
     return false;
   int64_t pos = rectAxis.getInt();
@@ -249,59 +249,6 @@ Value ownerPanel(Tiles &t, Operation &op, ArrayRef<Value> coords, Value start,
 }
 } // namespace
 
-std::optional<int64_t> tritonOwnerRectangleAxis(Operation *op, func::FuncOp fn) {
-  auto kind = op->getName().stripDialect();
-  if (kind != "slice_read" && kind != "slice_write")
-    return std::nullopt;
-  auto &space = fn.front().front();
-  auto pair = space.getAttrOfType<IntegerAttr>("block.pair_axis");
-  if (!pair || space.hasAttr("triton_src.matrix_rows") ||
-      op->getParentOp() != &space)
-    return std::nullopt;
-  auto &bb = space.getRegion(0).front();
-  auto coords = op->getOperands().drop_front(kind == "slice_write" ? 2 : 1);
-  if (coords.empty() ||
-      op->getAttrOfType<IntegerAttr>("axis").getInt() != int64_t(coords.size()))
-    return std::nullopt;
-  Value pairArg = bb.getArgument(pair.getInt());
-  int64_t pairPos = -1;
-  llvm::SmallDenseSet<Value, 4> seen;
-  for (auto [idx, v] : llvm::enumerate(coords)) {
-    auto arg = dyn_cast<BlockArgument>(v);
-    if (!arg || arg.getOwner() != &bb || !seen.insert(v).second)
-      return std::nullopt;
-    if (v == pairArg)
-      pairPos = idx;
-  }
-  if (pairPos < 0)
-    return std::nullopt;
-  auto view =
-      cast<BlockArgument>(op->getOperand(kind == "slice_write" ? 1 : 0));
-  auto shape =
-      fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(), "block.shape");
-  auto ownerTile =
-      space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
-  if (!shape || shape.size() != coords.size() + 1 || ownerTile <= 0 ||
-      shape[pairPos] < ownerTile || shape.asArrayRef().back() <= 0 ||
-      !llvm::isPowerOf2_64(shape.asArrayRef().back()))
-    return std::nullopt;
-  auto tailProof = compilerinfra::proveTailAccess(op);
-  if (!tailProof.proven ||
-      tailProof.kind != compilerinfra::TailKind::ExactInBounds)
-    return std::nullopt;
-  return pairPos;
-}
-
-bool tritonOwnerRectPermitsTma(Operation *op, func::FuncOp fn, bool permitTma) {
-  // Outer owner-rectangle transfers execute once per CTA outside the fold loop;
-  // device-side tl.make_tensor_descriptor creation and shared-memory staging
-  // only amortize on loop-carried panel/page transfers.
-  (void)op;
-  (void)fn;
-  (void)permitTma;
-  return false;
-}
-
 bool tritonPanelPermitsTma(Operation *op, func::FuncOp fn, bool permitTma) {
   if (!permitTma || !op->hasAttr("block.rectangular_tokens"))
     return false;
@@ -367,23 +314,17 @@ static bool matrixTmaAmortized(MatrixAccess &p) {
 
 Value tritonMatrixRead(Tiles &t, MatrixAccess &p, bool left, Value group,
                        Value panel) {
-  if (!t.fn->hasAttr("triton_src.tma") || !matrixTmaAmortized(p) ||
-      p.dot.getName().stripDialect() == "quant_contract" ||
-      (left && p.offsets()))
-    return {};
-  Value view = p.dot.getOperand(left ? 0 : 1);
-  int rank = p.rank(view);
-  int batch = p.axis(left ? "lhs_batch" : "rhs_batch");
-  int inner = p.axis(left ? "lhs_k" : "rhs_k");
-  if ((rank != 2 && rank != 3) || (batch != -1 && batch != 0))
-    return {};
+  auto axes=p.directPanel(left);
+  if(!axes || !t.fn->hasAttr("triton_src.tma") || !matrixTmaAmortized(p))return {};
+  auto view=p.dot.getOperand(left?0:1);
+  int rank=p.rank(view),batch=axes[0],inner=axes[1];
   SmallVector<int64_t> viewShape, viewStrides;
   int64_t elemBytes = 0;
   if (!directViewLayout(view, t.fn, viewShape, viewStrides, elemBytes))
     return {};
   auto &b = t.b;
   auto loc = t.loc;
-  int freeAx = p.freeAxis(view, inner, batch);
+  int freeAx=axes[2];
   int64_t freeTile = p.tile[left ? 0 : 1], kTile = p.tile[2];
   Value freeOff =
       b.create<arith::MulIOp>(loc, t.pid(left ? 0 : 1), t.integer(freeTile));

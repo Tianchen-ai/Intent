@@ -19,6 +19,7 @@ struct OwnerMachine {
   int64_t histogramPanelWidth = 0;
   int64_t minHistogramPanelWidth = 0;
   int64_t sortPanelWidth = 0;
+  int64_t minimumMatrixRows = 0;
 };
 bool canForwardOwners(mlir::Operation *, const compilerinfra::TargetProfile &,
                       double *accessReduction = nullptr);

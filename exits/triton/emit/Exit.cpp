@@ -37,8 +37,6 @@ bool tritonMatrixWrite(intentdsl::block::Tiles &,
                        ArrayRef<Value>);
 intentdsl::block::OwnerAccess
 tritonOwnerViews(const intentdsl::block::OwnerMachine *);
-std::optional<int64_t> tritonOwnerRectangleAxis(Operation *, func::FuncOp);
-bool tritonOwnerRectPermitsTma(Operation *, func::FuncOp, bool);
 bool tritonPanelPermitsTma(Operation *, func::FuncOp, bool);
 bool tritonPagePermitsTma(Operation *, func::FuncOp, bool);
 
@@ -702,13 +700,6 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
   if (fn.front().front().getName().getStringRef() == "triton_src.tile_program")
     return phase == "callable" ? verifyTileProgram(fn, profile) : failure();
   if (intentdsl::kir::orderedOwners(fn)) {
-    auto &owner = fn.front().front();
-    auto rows = owner.getAttrOfType<IntegerAttr>("block.owner_tile");
-    Attribute expected;
-    if (owner.hasAttr("block.pair_axis") && rows && rows.getInt() < 16)
-      expected = Builder(fn.getContext()).getI64IntegerAttr(16);
-    if (owner.getAttr("triton_src.matrix_rows") != expected)
-      return fn.emitError("invalid native matrix fragment height"), failure();
     if (failed(intentdsl::block::verifyOwnerMap(fn, profile, "triton_src",
                                                 "realized")))
       return failure();
@@ -723,13 +714,8 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
         op->emitError("Triton page TMA disagrees with layout");
         return WalkResult::interrupt();
       }
-      Attribute expectedRect;
-      if (auto rectAx = tritonOwnerRectangleAxis(op, fn))
-        expectedRect = Builder(fn.getContext()).getI64IntegerAttr(*rectAx);
-      if (op->getAttr("triton_src.owner_rectangle") != expectedRect ||
-          op->hasAttr("triton_src.owner_tma") !=
-              tritonOwnerRectPermitsTma(op, fn, tritonCap->permitTma)) {
-        op->emitError("Triton owner rectangle TMA disagrees with layout");
+      if(op->hasAttr("triton_src.owner_tma")){
+        op->emitError("outer owner rectangles do not use Triton descriptors");
         return WalkResult::interrupt();
       }
       return WalkResult::advance();

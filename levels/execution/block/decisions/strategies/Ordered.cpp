@@ -1,3 +1,4 @@
+#include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
@@ -72,6 +73,71 @@ static bool legalWidth(IntegerAttr width, int64_t owners, int64_t maxW = 128) {
   return width && width.getInt() > 0 && width.getInt() <= maxW &&
          llvm::isPowerOf2_64(width.getInt()) &&
          width.getInt() <= std::max<int64_t>(1, llvm::PowerOf2Ceil(owners));
+}
+static std::optional<int64_t> rectangleAxis(Operation *op, func::FuncOp fn) {
+  auto kind = op->getName().stripDialect();
+  if (kind != "slice_read" && kind != "slice_write")
+    return std::nullopt;
+  auto &space = fn.front().front();
+  auto pair = space.getAttrOfType<IntegerAttr>("block.pair_axis");
+  if (!pair || space.hasAttr("block.matrix_rows") ||
+      op->getParentOp() != &space)
+    return std::nullopt;
+  auto &bb = space.getRegion(0).front();
+  auto coords = op->getOperands().drop_front(kind == "slice_write" ? 2 : 1);
+  if (coords.empty() ||
+      op->getAttrOfType<IntegerAttr>("axis").getInt() != int64_t(coords.size()))
+    return std::nullopt;
+  Value pairArg = bb.getArgument(pair.getInt());
+  int64_t pairPos = -1;
+  llvm::SmallDenseSet<Value, 4> seen;
+  for (auto [idx, v] : llvm::enumerate(coords)) {
+    auto arg = dyn_cast<BlockArgument>(v);
+    if (!arg || arg.getOwner() != &bb || !seen.insert(v).second)
+      return std::nullopt;
+    if (v == pairArg)
+      pairPos = idx;
+  }
+  if (pairPos < 0)
+    return std::nullopt;
+  auto view =
+      cast<BlockArgument>(op->getOperand(kind == "slice_write" ? 1 : 0));
+  auto shape =
+      fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(), "block.shape");
+  auto ownerTile =
+      space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
+  if (!shape || shape.size() != coords.size() + 1 || ownerTile <= 0 ||
+      shape[pairPos] < ownerTile || shape.asArrayRef().back() <= 0 ||
+      !llvm::isPowerOf2_64(shape.asArrayRef().back()))
+    return std::nullopt;
+  auto tailProof = compilerinfra::proveTailAccess(op);
+  if (!tailProof.proven ||
+      tailProof.kind != compilerinfra::TailKind::ExactInBounds)
+    return std::nullopt;
+  return pairPos;
+}
+
+static LogicalResult ownerRectangles(func::FuncOp fn,const OwnerMachine &caps,bool install) {
+  auto &space=fn.front().front();Builder b(fn.getContext());
+  auto bind=[&](Operation &op,StringRef key,Attribute value){
+    if(install && value)op.setAttr(key,value);
+    return op.getAttr(key)==value;
+  };
+  auto tile=space.getAttrOfType<IntegerAttr>("block.owner_tile");
+  IntegerAttr height;
+  if(tile && space.hasAttr("block.pair_axis") && tile.getInt()<caps.minimumMatrixRows)
+    height=b.getI64IntegerAttr(caps.minimumMatrixRows);
+  if(!bind(space,"block.matrix_rows",height))return space.emitError("invalid matrix fragment height");
+  auto result=space.walk([&](Operation *op){
+    IntegerAttr projection;
+    if(caps.minimumMatrixRows)
+      if(auto axis=rectangleAxis(op,fn))projection=b.getI64IntegerAttr(*axis);
+    if(!bind(*op,"block.owner_rectangle",projection)){
+      op->emitError("invalid rectangular owner projection");return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return success(!result.wasInterrupted());
 }
 LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
                              StringRef dialect, StringRef phase) {
@@ -269,7 +335,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
           (expectedAlias && actualAlias.getInt() != *expectedAlias))
         return fn.emitError("owner alias group differs from the call");
     }
-  return success();
+  return ownerRectangles(fn,*p.services.get<OwnerMachine>(),false);
 }
 llvm::Error emitOwnerArtifact(func::FuncOp fn, StringRef src,
                               ArrayRef<llvm::json::Object> natives,
@@ -667,6 +733,7 @@ void registerOrdered(Unit &u) {
     }
     if (auto group = d.getAs<IntegerAttr>("prefetch"))
       block::groupReads(fn, group.getInt());
+    if(failed(block::ownerRectangles(fn,*p.services.get<block::OwnerMachine>(),true)))return llvm::createStringError("invalid owner rectangles");
     return llvm::Error::success();
   };
   u.realizers.push_back({std::move(r), COMPILERINFRA_SOURCE});

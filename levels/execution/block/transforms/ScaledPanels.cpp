@@ -28,6 +28,18 @@ StringRef scaleMode(Operation &dot,const MatrixTarget &caps) {
 }
 LogicalResult groups(MatrixAccess &p,const MatrixTarget &caps,bool install){
   auto kind=p.dot.getName().stripDialect();
+  if(kind=="contract"){
+    for(bool left:{true,false}){
+      auto view=p.dot.getOperand(left?0:1);
+      auto rank=p.rank(view), batch=p.axis(left?"lhs_batch":"rhs_batch"),inner=p.axis(left?"lhs_k":"rhs_k");
+      DenseI64ArrayAttr axes;
+      if(!(left && p.offsets()) && (rank==2 || rank==3) && (batch==-1 || batch==0))
+        axes=Builder(p.fn.getContext()).getDenseI64ArrayAttr({batch,inner,p.freeAxis(view,inner,batch)});
+      auto key=left?"block.left_panel_axes":"block.right_panel_axes";
+      if(install && axes)p.dot.setAttr(key,axes);
+      if(p.dot.getAttr(key)!=axes)return p.dot.emitError("invalid dense panel projection");
+    }
+  }
   bool packed=kind=="quant_contract" && packedFp4(p.dot);
   if(!packed && kind!="scaled_contract")return success();
   Builder b(p.fn.getContext());

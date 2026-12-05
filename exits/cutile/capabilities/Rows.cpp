@@ -82,7 +82,7 @@ capabilities(const llvm::json::Object &options) {
                   /*scatterPanelWidth=*/64,
                   /*histogramPanelWidth=*/residentEl * 2,
                   /*minHistogramPanelWidth=*/64,
-                  /*sortPanelWidth=*/warpSize * 16})))
+                  /*sortPanelWidth=*/warpSize * 16, /*minimumMatrixRows=*/16})))
     return err;
   std::string cal = options.getString("calibration")
                         .value_or(*architecture == 90 ? "sm90" : "sm120")

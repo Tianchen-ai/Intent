@@ -46,49 +46,6 @@ LogicalResult verifyArrayGeometry(func::FuncOp,const TargetProfile &);
 intentdsl::block::OwnerAccess
 nativeOwnerViews(const intentdsl::block::OwnerMachine *);
 namespace {
-std::optional<int64_t> ownerRectangleAxis(Operation *op, func::FuncOp fn) {
-  auto kind = op->getName().stripDialect();
-  if (kind != "slice_read" && kind != "slice_write")
-    return std::nullopt;
-  auto &space = fn.front().front();
-  auto pair = space.getAttrOfType<IntegerAttr>("block.pair_axis");
-  if (!pair || space.hasAttr("ct_src.matrix_rows") ||
-      op->getParentOp() != &space)
-    return std::nullopt;
-  auto &bb = space.getRegion(0).front();
-  auto coords = op->getOperands().drop_front(kind == "slice_write" ? 2 : 1);
-  if (coords.empty() ||
-      op->getAttrOfType<IntegerAttr>("axis").getInt() !=
-          int64_t(coords.size()))
-    return std::nullopt;
-  Value pairArg = bb.getArgument(pair.getInt());
-  int64_t pairPos = -1;
-  llvm::SmallDenseSet<Value, 4> seen;
-  for (auto [idx, v] : llvm::enumerate(coords)) {
-    auto arg = dyn_cast<BlockArgument>(v);
-    if (!arg || arg.getOwner() != &bb || !seen.insert(v).second)
-      return std::nullopt;
-    if (v == pairArg)
-      pairPos = idx;
-  }
-  if (pairPos < 0)
-    return std::nullopt;
-  auto view =
-      cast<BlockArgument>(op->getOperand(kind == "slice_write" ? 1 : 0));
-  auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
-                                                      "block.shape");
-  auto ownerTile =
-      space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
-  if (!shape || shape.size() != coords.size() + 1 || ownerTile <= 0 ||
-      shape[pairPos] < ownerTile || shape.asArrayRef().back() <= 0 ||
-      !llvm::isPowerOf2_64(shape.asArrayRef().back()))
-    return std::nullopt;
-  auto tailProof = compilerinfra::proveTailAccess(op);
-  if (!tailProof.proven ||
-      tailProof.kind != compilerinfra::TailKind::ExactInBounds)
-    return std::nullopt;
-  return pairPos;
-}
 bool rectangularSlab(Operation *op,func::FuncOp fn){
   auto arg=dyn_cast<BlockArgument>(op->getOperand(0));
   auto owner=fn->getAttrOfType<IntegerAttr>("kir.owner_axis");
@@ -334,7 +291,7 @@ bool panelPermitsTma(Operation *op, func::FuncOp fn,
 bool ownerRectPermitsTma(Operation *op, func::FuncOp fn,
                          const intentdsl::CallFacts &facts, bool permitTma) {
   if (op->getName().stripDialect() != "slice_read" ||
-      !ownerRectangleAxis(op, fn) ||
+      !op->hasAttr("block.owner_rectangle") ||
       !alignedProjectedView(op->getOperand(0), fn, facts, permitTma))
     return false;
   auto rows = fn.front().front().getAttrOfType<IntegerAttr>("block.owner_tile");
@@ -436,12 +393,6 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
     auto fn=*getOperation().getOps<func::FuncOp>().begin();
     if(tma)fn->setAttr("ct_src.tma",UnitAttr::get(fn.getContext()));
     if(failed(intentdsl::specializeProjectedLayout(fn,facts,"ct_src",true))){signalPassFailure();return;}
-    getOperation().walk([&](Operation *op) {
-      if (op->getName().getStringRef() == "block.owner_space" &&
-          op->hasAttr("block.pair_axis") &&
-          op->getAttrOfType<IntegerAttr>("block.owner_tile").getInt() < 16)
-        op->setAttr("ct_src.matrix_rows", Builder(&getContext()).getI64IntegerAttr(16));
-    });
     getContext().getOrLoadDialect<intentdsl::cutile::TileSource>();
     getOperation().walk<WalkOrder::PostOrder>([&](Operation *op) {
       if (op->getName().getDialectNamespace() != "block")
@@ -485,12 +436,8 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
         s.addAttribute("ct_src.page_tma", b.getUnitAttr());
       if (panelPermitsTma(op, fn, facts, tma))
         s.addAttribute("ct_src.panel_tma", b.getUnitAttr());
-      if (auto rectAxis = ownerRectangleAxis(op, fn)) {
-        s.addAttribute("ct_src.owner_rectangle",
-                       b.getI64IntegerAttr(*rectAxis));
-        if (ownerRectPermitsTma(op, fn, facts, tma))
-          s.addAttribute("ct_src.owner_tma", b.getUnitAttr());
-      }
+      if (ownerRectPermitsTma(op,fn,facts,tma))
+        s.addAttribute("ct_src.owner_tma",b.getUnitAttr());
       if (code == "sum_columns") {
         auto extent = op->getAttrOfType<IntegerAttr>("extent").getInt();
         s.addAttribute(
@@ -1729,16 +1676,6 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
     return verifyCutileTileProgram(matrix);
   }
   if (intentdsl::kir::orderedOwners(matrix)) {
-    {
-      auto &owner = matrix.front().front();
-      auto rows = owner.getAttrOfType<IntegerAttr>("block.owner_tile");
-      Attribute expected;
-      if (owner.hasAttr("block.pair_axis") && rows && rows.getInt() < 16)
-        expected = Builder(matrix.getContext()).getI64IntegerAttr(16);
-      if (owner.getAttr("ct_src.matrix_rows") != expected)
-        return matrix.emitError("invalid native matrix fragment height"),
-               failure();
-    }
     const auto *facts = profile.services.get<intentdsl::CallFacts>();
     if (!facts ||
         failed(intentdsl::specializeProjectedLayout(matrix, *facts, "ct_src",
@@ -1760,12 +1697,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
                       "compatible array layout");
         return WalkResult::interrupt();
       }
-      Attribute expectedRect;
-      if (auto rectAxis = ownerRectangleAxis(op, matrix))
-        expectedRect =
-            Builder(matrix.getContext()).getI64IntegerAttr(*rectAxis);
-      if (op->getAttr("ct_src.owner_rectangle") != expectedRect ||
-          op->hasAttr("ct_src.owner_tma") !=
+      if (op->hasAttr("ct_src.owner_tma") !=
               ownerRectPermitsTma(op, matrix, *facts, cap->permitTma)) {
         op->emitError("owner rectangle requires an aligned full group and "
                       "contiguous logical axes");
