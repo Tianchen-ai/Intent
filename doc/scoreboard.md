@@ -16,7 +16,7 @@
 
 1. **同设备最强成熟实现为主对照**：每一行从同设备已声明且通过数值判据的成熟候选（`Inductor` 原生编译产物、厂商/社区库 kernel 与 `eager`）中，由 `select_strongest_reference` 自动取三轮中位数最快者作为主对照；`eager` 同时保留在 CSV 的 `eager_reference` / `eager_us` 辅助列，Inductor 编译或数值失败均在 `inductor_status` / `inductor_note` 记录原生原因并回退次强同设备参照。
 2. **数值正确先行**：浮点输出以同输入 FP64 oracle 为基准，先按 dtype 默认容差核对，再支持 PyTorch Dynamo `same()` 的同量级参照误差界；整数、布尔、索引、NaN/Inf 位置及未写区哨兵逐项硬核对。完整规则见 [Intent-Bench 数值判据](https://github.com/Tianchen-ai/Intent-Bench/blob/main/docs/numerics.md)。
-3. **抗干扰与四分位离散度**：计时窗口通过设备独占锁与离散度门禁，快/平/慢分类基于三轮交错测量的四分位区间比值（`ratio_low` / `ratio_high`）判定。
+3. **抗干扰与四分位离散度**：计时窗口带离散度检查，快/平/慢分类基于三轮交错测量的四分位区间比值（`ratio_low` / `ratio_high`）判定。
 
 ## 同语义双档对照
 

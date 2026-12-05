@@ -31,7 +31,7 @@ INTENT_ROOT="$PWD" intent-bench run softmax --device cuda:0 --case 64x1024-float
 ```
 
 - `Intent-Bench` 中，workload 与数学 oracle 放在 `src/intent_bench/workloads/<领域>.py`，参照库绑定放在 `src/intent_bench/providers/<库>.py`，带许可证的上游参照放在 `src/intent_bench/references/<上游>/`。
-- 运行输出默认写入 `${XDG_STATE_HOME:-~/.local/state}/intent-bench/runs/<id>/` 并原子更新 `latest` 软链接；设备互斥锁 `/tmp/compilerinfra-<device>.lock` 由 `compilerinfra-bench` 设备层自动获取。
+- 运行输出默认写入 `${XDG_STATE_HOME:-~/.local/state}/intent-bench/runs/<id>/` 并原子更新 `latest` 软链接。
 
 ## 缺省语义与数值正确
 

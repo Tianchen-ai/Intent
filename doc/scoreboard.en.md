@@ -16,7 +16,7 @@ Across RTX 5090 D, Xeon 8470Q, and MLU370, this same-semantics scoreboard ([per-
 
 1. **Strongest mature same-device baseline**: For every row, `select_strongest_reference` automatically picks the fastest mature implementation on the same device that passes the numerical contract—evaluating `Inductor` (`torch.compile`), vendor/community library kernels, and `eager` execution. `eager` remains recorded in the auxiliary `eager_reference` / `eager_us` CSV columns, while Inductor compilation or numerical failures are logged verbatim in `inductor_status` / `inductor_note` before falling back to the next-fastest candidate.
 2. **Numerical contract first**: Floating-point outputs are checked against a same-input FP64 oracle using dtype tolerances and PyTorch Dynamo's `same()` error-amplification bound; integer, boolean, index, NaN/Inf positions, and unwritten output sentinels are verified exactly. Full rules live in the [Intent-Bench numerical criteria](https://github.com/Tianchen-ai/Intent-Bench/blob/main/docs/numerics.md).
-3. **Interleaved interquartile classification**: Timed windows run under exclusive device locks and contention checks. Faster / tied / slower verdicts use the interquartile ratio bounds (`ratio_low` / `ratio_high`) across three interleaved rounds.
+3. **Interleaved interquartile classification**: Timed windows run with contention checks. Faster / tied / slower verdicts use the interquartile ratio bounds (`ratio_low` / `ratio_high`) across three interleaved rounds.
 
 ## Explicit Dual-Tier Semantic Comparisons
 

@@ -79,7 +79,7 @@ def test_bangc_reads_wide_matrix_on_device():
     np.testing.assert_array_equal(out, a.astype("d") @ b.astype("d"))
 
 
-def test_cutile_reads_second_page_at_two_gib(tmp_path, cuda_device_lock):
+def test_cutile_reads_second_page_at_two_gib(tmp_path):
     """Reserve the virtual gap and back only the two pages actually accessed."""
     import importlib.util
     from contextlib import ExitStack

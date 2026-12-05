@@ -296,7 +296,7 @@ def test_fullgraph_dynamic_forward_backward(target):
         torch.testing.assert_close(grad, 2 * x + torch.where(x > 0, 0.25, -0.25))
 
 
-def test_fullgraph_uses_current_author_source(tmp_path, cuda_device_lock):
+def test_fullgraph_uses_current_author_source(tmp_path):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     pytest.importorskip("triton")

@@ -110,7 +110,7 @@ jobs:
           INTENTDSL_RELEASE_BUILD: '1'
           LDFLAGS: '-Wl,--no-relax'
         run: |
-          flock -w 900 /tmp/compilerinfra-rvv.lock bash -lc '
+          bash -lc '
             set -euo pipefail
             export PATH="$HOME/.local/bin:/usr/bin:/bin:$PATH"
             : "${LLVM20_PREFIX:?Set LLVM20_PREFIX to static PIC LLVM/MLIR 20.1.8 on the rvv runner}"

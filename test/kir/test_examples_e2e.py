@@ -29,7 +29,7 @@ def test_native_host_library_cache(backend):
     assert other.compilations[0]["cache_hit"]
 
 
-def test_static_row_executes_without_timing(monkeypatch, cuda_device_lock):
+def test_static_row_executes_without_timing(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     pytest.importorskip("triton")
