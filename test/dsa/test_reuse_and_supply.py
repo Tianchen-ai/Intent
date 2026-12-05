@@ -43,21 +43,22 @@ def test_mlu370_supply_cost_prefers_single_step_batch_over_multi_step_double_buf
     ops, persistent prologue loads and tail-synced writeback were added to the
     double-buffer overlap pool, and per-step DMA round-trip latency was omitted,
     causing layer_norm (64x1024) to pick double-buffer-shared-16 over the faster
-    single-step direct-shared-16-b4 while still preferring double-buffer-shared-16-b4
-    at large M (4096x1024).
+    single-step direct-shared-16-b4. At large M the repeated transfers should
+    overlap within the private-memory budget.
     """
     from conftest import resolve_compiler_library
     library = resolve_compiler_library()
     from compilerinfra import Compiler
     import examples as E
 
-    def _selected_supply(rows: int) -> tuple[str, list[str], dict]:
+    nram_bytes = 786432
+    def _selected_supply(rows: int) -> tuple[dict, dict]:
         opts = dict(
             calibration="mlu370",
             clusters=4,
             cores=4,
             isa=372,
-            nram_bytes=786432,
+            nram_bytes=nram_bytes,
             sram_bytes=4194304,
             wram_bytes=1048576,
             arguments=[
@@ -81,16 +82,18 @@ def test_mlu370_supply_cost_prefers_single_step_batch_over_multi_step_double_buf
         ]
         assert len(chosen) == 1
         row0 = next(iter(chosen[0]["rows"].values()))
-        return chosen[0]["candidate"], chosen[0].get("missing", []), row0["terms"]
+        assert chosen[0].get("missing", []) == []
+        return chosen[0], row0["terms"]
 
-    small_cand, small_missing, small_terms = _selected_supply(64)
-    assert small_missing == []
-    assert small_cand == "direct-shared-16-b4"
+    small, small_terms = _selected_supply(64)
+    assert small["candidate"] == "direct-shared-16-b4"
     assert small_terms["shared_prologue"]["value"] > 0.0
 
-    large_cand, large_missing, _ = _selected_supply(4096)
-    assert large_missing == []
-    assert large_cand == "double-buffer-shared-16-b4"
+    large, large_terms = _selected_supply(4096)
+    assert large["topology"] == "double-buffer-shared"
+    assert large_terms["steps"]["value"] > 1
+    assert large_terms["overlapped"]["value"] > 0
+    assert 0 < large_terms["working_set"]["value"] <= nram_bytes
 
 
 @pytest.mark.parametrize("reciprocal", [False, True])
