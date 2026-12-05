@@ -1173,8 +1173,11 @@ struct OrderedLowerer {
     StringRef ns = op.getName().getDialectNamespace();
     if (ns == "arith" || ns == "math" || n == "mojo_row.erfc") {
       Operation *cloned = b.clone(op, map);
-      cloned->removeAttr("cpu.owner_common");
-      cloned->removeAttr("cpu.weight_exp");
+      // These scalar instructions are already assigned to a Mojo lane.
+      // Keep arithmetic properties and discard the consumed CPU schedule.
+      for (NamedAttribute attr : cloned->getDiscardableAttrDictionary())
+        if (attr.getName().getValue().starts_with("cpu."))
+          cloned->removeAttr(attr.getName());
       cloned->removeAttr("mojo_row.pack_scalars");
       return success();
     }
@@ -3142,7 +3145,9 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
                     OperationState state(loc, op->getName());
                     state.addOperands(operands);
                     state.addTypes(ty);
-                    state.addAttributes(op->getAttrs());
+                    for (auto attr : op->getAttrs())
+                      if (!attr.getName().getValue().starts_with("cpu."))
+                        state.addAttribute(attr.getName(), attr.getValue());
                     x = b.create(state)->getResult(0);
                   }
                   values[v] = x;
