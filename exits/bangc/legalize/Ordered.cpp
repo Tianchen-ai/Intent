@@ -2446,11 +2446,11 @@ struct OrderedLowerer {
     Operation *redComb =
         isRed ? yieldOp->getOperand(0).getDefiningOp() : nullptr;
 
-    // Partition vecPool: slots 0..9 = 10 work vectors (chunk * 4B each),
-    // slot 10 = exp/reduce/narrow scratch, tail = scalarOut (128B).
-    auto offsets = buffer.array("vector_offsets");
-    auto workSlot = [&](int idx, Type elemTy) {
-      return nramPtr(st.vecPool, cI64(offsets[idx % offsets.size()]), elemTy);
+    auto workSlot = [&](Operation &site, Type elem, bool mask = false) {
+      auto offsets = site.getAttrOfType<DenseI64ArrayAttr>("dsa.stream_offsets")
+                         .asArrayRef();
+      return nramPtr(st.vecPool, cI64(mask ? offsets.front() : offsets.back()),
+                     elem);
     };
     Value expRedScratch =
         nramPtr(st.vecPool, cI64(buffer.extent("vector_scratch_offset")),
@@ -2497,10 +2497,10 @@ struct OrderedLowerer {
       llvm::DenseMap<Value, Value> scEnv = st.env;
       llvm::DenseMap<Value, Value> maskEnv;
       llvm::DenseMap<Value, Value> preWidened;
-      int nextSlot = 0;
 
-      auto emitBitSelect = [&](Value mask, Value tV, Value fV) -> Value {
-        Value dst = workSlot(nextSlot++, b.getF32Type());
+      auto emitBitSelect = [&](Operation &bop, Value mask, Value tV,
+                               Value fV) -> Value {
+        Value dst = workSlot(bop, b.getF32Type());
         bool tv = vecEnv.contains(tV), fv = vecEnv.contains(fV);
         if (tv && fv) {
           makeOp("vec_bitselect",
@@ -2538,7 +2538,7 @@ struct OrderedLowerer {
             return;
           }
           Type fromTy = inV.getType();
-          Value dst = workSlot(nextSlot++, b.getF32Type());
+          Value dst = workSlot(bop, b.getF32Type());
           Value src = vecEnv.lookup(inV);
           if (fromTy.isBF16())
             makeOp("bf16_tile", {dst, src, curLanes, curLanes}, {},
@@ -2552,7 +2552,7 @@ struct OrderedLowerer {
         }
         if (fnName == "arith.truncf") {
           Type toTy = bop.getResult(0).getType();
-          Value dst = workSlot(nextSlot++, toTy);
+          Value dst = workSlot(bop, toTy);
           Value src = vecEnv.lookup(bop.getOperand(0));
           if (toTy.isBF16())
             makeOp("bf16_tile",
@@ -2579,7 +2579,7 @@ struct OrderedLowerer {
           Value dst =
               bop.getAttr("dsa.cached_access") == b.getStringAttr("write_exp")
                   ? makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1)
-                  : workSlot(nextSlot++, b.getF32Type());
+                  : workSlot(bop, b.getF32Type());
           Value src = vecEnv.lookup(bop.getOperand(0));
           SmallVector<NamedAttribute> expAttrs;
           if (afn)
@@ -2600,7 +2600,7 @@ struct OrderedLowerer {
         if (fnName == "math.log") {
           Value src = vecEnv.lookup(bop.getOperand(0));
           if (activeMask) {
-            Value safeSrc = workSlot(nextSlot++, b.getF32Type());
+            Value safeSrc = workSlot(bop, b.getF32Type(), true);
             makeOp("vec_bitselect",
                    {safeSrc, expRedScratch, activeMask, src, cF32(1.0f),
                     curLanes},
@@ -2608,7 +2608,7 @@ struct OrderedLowerer {
                    "ieee-vec-bitselect");
             src = safeSrc;
           }
-          Value dst = workSlot(nextSlot++, b.getF32Type());
+          Value dst = workSlot(bop, b.getF32Type());
           makeOp("row_log", {dst, expRedScratch, src, curLanes, curLanes}, {},
                  {}, "validated-log");
           vecEnv[bop.getResult(0)] = dst;
@@ -2623,7 +2623,7 @@ struct OrderedLowerer {
           bool rhsIsVec = (v0 && v1);
           Value rhsOp = rhsIsVec ? vecEnv.lookup(u1)
                                  : scEnv.lookup(swapped ? u0 : u1);
-          Value mDst = workSlot(nextSlot++, b.getI32Type());
+          Value mDst = workSlot(bop, b.getI32Type());
           makeOp("vec_cmpf_mask",
                  {mDst, expRedScratch, lhsVec, rhsOp, curLanes}, {},
                  {b.getNamedAttr("pred_code", b.getI32IntegerAttr(pc)),
@@ -2633,9 +2633,9 @@ struct OrderedLowerer {
           return;
         }
         if (auto sel = dyn_cast<arith::SelectOp>(bop)) {
-          vecEnv[sel.getResult()] = emitBitSelect(
-              maskEnv.lookup(sel.getCondition()), sel.getTrueValue(),
-              sel.getFalseValue());
+          vecEnv[sel.getResult()] =
+              emitBitSelect(bop, maskEnv.lookup(sel.getCondition()),
+                            sel.getTrueValue(), sel.getFalseValue());
           return;
         }
         StringRef opKind = fnName == "arith.addf"   ? "add"
@@ -2643,7 +2643,7 @@ struct OrderedLowerer {
                                                     : "mul";
         Value u0 = bop.getOperand(0), u1 = bop.getOperand(1);
         bool v0 = vecEnv.contains(u0), v1 = vecEnv.contains(u1);
-        Value dst = workSlot(nextSlot++, b.getF32Type());
+        Value dst = workSlot(bop, b.getF32Type());
         if (v0 && v1) {
           makeOp("vec_binary",
                  {dst, vecEnv.lookup(u0), vecEnv.lookup(u1), curLanes}, {},
@@ -2684,7 +2684,7 @@ struct OrderedLowerer {
             }
             continue;
           }
-          Value dst = workSlot(nextSlot++, ld.getType());
+          Value dst = workSlot(bop, ld.getType());
           memcpy1D(dst,
                    streamChunkGlobalPtr(ld.getMemref(), ld.getIndices(), c0),
                    curLanes, "GDRAM2NRAM");
@@ -2710,7 +2710,7 @@ struct OrderedLowerer {
               emitPureOp(eOp, Value{});
             Value tY = iff.thenBlock()->getTerminator()->getOperand(0);
             Value eY = iff.elseBlock()->getTerminator()->getOperand(0);
-            vecEnv[iff.getResult(0)] = emitBitSelect(mVal, tY, eY);
+            vecEnv[iff.getResult(0)] = emitBitSelect(bop, mVal, tY, eY);
             continue;
           }
           auto cmp = iff.getCondition().getDefiningOp<arith::CmpIOp>();
@@ -2718,11 +2718,9 @@ struct OrderedLowerer {
                                 ? scEnv.lookup(cmp.getRhs())
                                 : scEnv.lookup(cmp.getLhs());
           Value baseV = iff.elseBlock()->getTerminator()->getOperand(0);
-          bool canInPlace = llvm::all_of(baseV.getUsers(), [&](Operation *u) {
-            return iff->isProperAncestor(u);
-          });
-          Value dst = canInPlace ? vecEnv.lookup(baseV)
-                                 : workSlot(nextSlot++, b.getF32Type());
+          bool canInPlace = !bop.hasAttr("dsa.stream_offsets");
+          Value dst =
+              canInPlace ? vecEnv.lookup(baseV) : workSlot(bop, b.getF32Type());
           if (!canInPlace) {
             sync("compute");
             memcpy1D(dst, vecEnv.lookup(baseV), curLanes, "NRAM2NRAM");
@@ -3185,19 +3183,10 @@ struct OrderedLowerer {
         if (kind == "slice_read" || write) {
           Value base = op.getOperand(write ? 1 : 0);
           int64_t axis = op.getAttrOfType<IntegerAttr>("axis").getInt();
-          if (!write && !op.hasAttr("dsa.stream") && st.rowCacheView &&
-              base == st.rowCacheView && elemTy.isF32() &&
-              lanes == st.rowCacheLen &&
-              axis == cast<MemRefType>(base.getType()).getRank() - 1) {
-            auto outerOps = op.getOperands().drop_front(1);
-            bool sameOuter = outerOps.size() == st.rowCacheOuter.size();
-            for (size_t i = 0; sameOuter && i < outerOps.size(); ++i)
-              if (outerOps[i] != st.rowCacheOuter[i])
-                sameOuter = false;
-            if (sameOuter) {
-              st.env[v] = st.rowCacheF32;
-              continue;
-            }
+          if (op.getAttrOfType<StringAttr>("dsa.cached_access") ==
+              "read_cached_row") {
+            st.env[v] = st.rowCacheF32;
+            continue;
           }
           SmallVector<Value> addrC, addrS;
           for (auto [i, c] :
@@ -3213,7 +3202,9 @@ struct OrderedLowerer {
                 cast<scf::ForOp>(op.getParentOp()).getInductionVar());
             memcpy1D(local, makeAddr(st.streams.lookup(&op), {iv}, {cI64(lanes)}, 1),
                      cI64(lanes), "NRAM2NRAM");
-          } else if (step == 1) {
+          } else if (auto binding =
+                         op.getAttrOfType<DictionaryAttr>("dsa.access_binding");
+                     binding && binding.contains("linear_slice")) {
             if (write)
               sync("compute");
             memcpy1D(write ? gPtr : local, write ? local : gPtr, cI64(lanes),

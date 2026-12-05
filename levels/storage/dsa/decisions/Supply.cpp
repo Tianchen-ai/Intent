@@ -402,8 +402,8 @@ void supply(Unit &u) {
     if(!d.getAs<ArrayAttr>("rows") || d.getAs<ArrayAttr>("rows").empty())return llvm::createStringError("no legal private storage row or DMA completion");
     if ((d.contains("histogram_panel") || d.contains("ticket_panel") ||
          d.contains("segment_gather")) &&
-        facts->keyPanel)
-      *check = facts->keyPanel(cast<func::FuncOp>(op), p, *check);
+        facts->supportsKeyPanels)
+      *check = intentdsl::dsa::keyPanel(cast<func::FuncOp>(op), p, *check);
     if (*check != d)
       return llvm::createStringError(
           "supply row costs, exclusion reasons or wait capability changed");
@@ -476,8 +476,8 @@ void supply(Unit &u) {
           std::string id = topology + "-" + std::to_string(n) +
                            (batch > 1 ? "-b" + std::to_string(batch) : "");
           cs.push_back({id,topology,*d,{"legal-private-supply"}});
-          if (facts->keyPanel)
-            if (auto panel = facts->keyPanel(fn, p, *d))
+          if (facts->supportsKeyPanels)
+            if (auto panel = intentdsl::dsa::keyPanel(fn, p, *d))
               cs.push_back({id + "-key-panel",
                             topology,
                             panel,

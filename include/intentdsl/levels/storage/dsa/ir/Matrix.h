@@ -3,13 +3,14 @@
 #include "intentdsl/levels/storage/dsa/ir/Supply.h"
 #include <optional>
 #include <string>
+namespace intentdsl::block {
+struct MatrixTarget;
+}
 namespace intentdsl::dsa {
 struct MatrixStorage {
   struct CoreLayout {
     int64_t rows, columns, filterColumns, leftStages;
   };
-  int64_t (*privateBytes)(int64_t rows, int64_t columns, int64_t depth,
-                          llvm::StringRef computation);
   int64_t wramBytes = 0;
   int64_t sramBytes = 0;
   int64_t clusters = 0;
@@ -17,10 +18,15 @@ struct MatrixStorage {
   std::string libraryF16Impl;
   std::string libraryFtzImpl;
   std::string libraryEstimator;
-  // Native placement supported for this tile and worker count. Shared-LHS
-  // tiles also have an independent private implementation.
-  llvm::StringRef (*panelPlacement)(block::MatrixAccess &, int64_t,
-                                    const MatrixStorage &);
+  // Native cooperative tile and launch geometry supported by the target.
+  struct CooperativeTile {
+    int64_t rows, columns, clusters, coresPerCluster, minimumSharedBytes;
+  } cooperative;
+  bool isCooperative(int64_t m, int64_t n) const;
+  llvm::StringRef placement(int64_t m, int64_t n, int64_t participants) const;
+  int64_t privateBytes(int64_t m, int64_t n, int64_t k,
+                       llvm::StringRef computation) const;
+  void restrictTiles(block::MatrixTarget &, int64_t budget) const;
   CoreLayout coreGrid{};
 };
 struct PanelPlan {

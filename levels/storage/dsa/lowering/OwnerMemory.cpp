@@ -156,10 +156,6 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
   }
   if (auto pool = s.getAttrOfType<DenseI64ArrayAttr>("dsa.vector_pool")) {
     b.privateBuffer("vector_pool", b.getI8Type(), pool[1]);
-    SmallVector<int64_t> offsets;
-    for (int i = 0; i < 10; ++i)
-      offsets.push_back(i * pool[0] * 4);
-    b.layout.set("vector_offsets", b.getDenseI64ArrayAttr(offsets));
     b.extent("vector_scratch_offset", 10 * pool[0] * 4);
     b.extent("vector_scalar_offset", 11 * pool[0] * 4);
   }

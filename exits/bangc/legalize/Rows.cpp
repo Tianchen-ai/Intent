@@ -1,6 +1,5 @@
 #include "Buffers.h"
 #include "Rows.h"
-#include "../capabilities/SegmentGather.h"
 #include "intentdsl/levels/storage/dsa/ir/Broadcast.h"
 #include "intentdsl/levels/storage/dsa/ir/Transfers.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
@@ -2025,13 +2024,14 @@ struct RowLowerer {
             }
 
             if (segmentTable && prim == "ordered_members") {
-              auto a = indexedProduct(&inst);
+              auto views = layout.getAs<DenseI64ArrayAttr>("segment_views");
               auto ptr =
                   makeAddr(getVal(inst.getOperand(0)), {col}, {cI64(1)}, 0);
               makeOp(
                   "segment_product",
-                  {dst, ptr, getVal(a->weights), getVal(a->indices),
-                   segmentTable, segmentOffsets, segmentScratch, live,
+                  {dst, ptr, getVal(fn.getArgument(views[0])),
+                   getVal(fn.getArgument(views[1])), segmentTable,
+                   segmentOffsets, segmentScratch, live,
                    cI64(layout.getAs<DenseI64ArrayAttr>("segment_gather")[2]),
                    cI64(buffer.size("segment_table"))},
                   {}, {}, "segmented-indexed-product");
@@ -3156,14 +3156,9 @@ struct RowLowerer {
       segmentTable = buffer("segment_table");
       segmentOffsets = buffer("segment_offsets");
       segmentScratch = buffer("segment_scratch");
-      for (auto *root : oldOps)
-        root->walk([&](Operation *op) {
-          if (op->getName().getStringRef() == "block.segment_fold") {
-            auto a = indexedProduct(op);
-            memcpy1D(segmentTable, a->table, cI64(spec[0]), "GDRAM2NRAM",
-                     false);
-          }
-        });
+      auto views = layout.getAs<DenseI64ArrayAttr>("segment_views");
+      memcpy1D(segmentTable, fn.getArgument(views[2]), cI64(spec[0]),
+               "GDRAM2NRAM", false);
     }
     prepareHistogram();
     if (failed(emitOuterOps(oldOps, cI64(0))))

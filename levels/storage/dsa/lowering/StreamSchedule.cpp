@@ -1,3 +1,4 @@
+#include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Matchers.h"
@@ -15,7 +16,8 @@ static int64_t dimAttr(Value view, StringRef key, unsigned axis) {
   return dims && axis < dims.size() ? dims[axis] : -1;
 }
 static bool streamLoop(Operation &space, scf::ForOp loop,
-                       const LocalSupply &caps) {
+                       const LocalSupply &caps,
+                       SmallVectorImpl<Operation *> &sites) {
   if (loop->getParentOp() != &space ||
       !matchPattern(loop.getLowerBound(), m_Zero()) ||
       !matchPattern(loop.getStep(), m_One()))
@@ -83,6 +85,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
         vecHalf.contains(bop.getOperand(0))) {
       vecF32.insert(bop.getResult(0));
       ++slotCount;
+      sites.push_back(&bop);
       return true;
     }
     if (!inSubBlock && fnName == "arith.truncf" &&
@@ -91,6 +94,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
         vecF32.contains(bop.getOperand(0))) {
       vecHalf.insert(bop.getResult(0));
       ++slotCount;
+      sites.push_back(&bop);
       return true;
     }
     if ((fnName == "math.exp" || fnName == "math.exp2" ||
@@ -98,6 +102,10 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
         vecF32.contains(bop.getOperand(0))) {
       vecF32.insert(bop.getResult(0));
       slotCount += (fnName == "math.log" && inSubBlock) ? 2 : 1;
+      auto iff = dyn_cast<scf::IfOp>(bop.getParentOp());
+      if (fnName == "math.log" && iff && bop.getBlock() == iff.thenBlock())
+        sites.push_back(&bop);
+      sites.push_back(&bop);
       return true;
     }
     if (auto cmpf = dyn_cast<arith::CmpFOp>(bop)) {
@@ -108,6 +116,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
             caps.streamComparison(cmpf.getPredicate())) {
           vecMask.insert(cmpf.getResult());
           ++slotCount;
+          sites.push_back(&bop);
           return true;
         }
       }
@@ -121,6 +130,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
             (vecF32.contains(tV) || vecF32.contains(fV))) {
           vecF32.insert(sel.getResult());
           ++slotCount;
+          sites.push_back(&bop);
           return true;
         }
       }
@@ -135,6 +145,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
           (okS(u0) && vecF32.contains(u1))) {
         vecF32.insert(bop.getResult(0));
         ++slotCount;
+        sites.push_back(&bop);
         return true;
       }
     }
@@ -153,6 +164,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
       else
         vecHalf.insert(ld.getResult());
       ++slotCount;
+      sites.push_back(&bop);
       continue;
     }
     if (auto stOp = dyn_cast<memref::StoreOp>(bop)) {
@@ -188,6 +200,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
             (vecF32.contains(tY) || vecF32.contains(eY))) {
           vecF32.insert(iff.getResult(0));
           ++slotCount;
+          sites.push_back(&bop);
           continue;
         }
         return false;
@@ -227,6 +240,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
         return false;
       vecF32.insert(iff.getResult(0));
       ++slotCount;
+      sites.push_back(&bop);
       continue;
     }
     if (checkPureOp(bop, false))
@@ -257,6 +271,20 @@ bindCachedReads(func::FuncOp fn, ArrayRef<int64_t> cache,
   if (!cache.empty()) {
     Value view = fn.getArgument(cache[0]);
     int64_t length = cache[1];
+    space.walk([&](Operation *op) {
+      if (op->getName().stripDialect() != "slice_read" ||
+          op->hasAttr("dsa.stream") || op->getOperand(0) != view ||
+          !cast<MemRefType>(view.getType()).getElementType().isF32() ||
+          op->getAttrOfType<IntegerAttr>("axis").getInt() !=
+              cast<MemRefType>(view.getType()).getRank() - 1 ||
+          kir::memberExtent(fn, op->getResult(0), "block.shape") != length)
+        return;
+      if (llvm::equal(op->getOperands().drop_front(),
+                      llvm::map_range(cache.drop_front(3), [&](int64_t i) {
+                        return bb.getArgument(i);
+                      })))
+        actions[op] = "read_cached_row";
+    });
     auto matches = [&](memref::LoadOp ld) {
       return ld && ld.getMemref() == view &&
              llvm::equal(ld.getIndices().drop_back(),
@@ -415,9 +443,14 @@ LogicalResult scheduleStreams(func::FuncOp fn,
       op.setAttr(key, v);
     return op.getAttr(key) == v;
   };
+  DenseMap<Operation *, SmallVector<Operation *>> scheduled;
   auto check = space.walk([&](scf::ForOp loop) {
+    SmallVector<Operation *> sites;
+    bool selected = streamLoop(space, loop, caps, sites);
+    if (selected)
+      scheduled[loop] = std::move(sites);
     return field(*loop, "dsa.vector_stream",
-                 streamLoop(space, loop, caps) ? b.getUnitAttr() : UnitAttr{})
+                 selected ? b.getUnitAttr() : UnitAttr{})
                ? WalkResult::advance()
                : WalkResult::interrupt();
   });
@@ -620,18 +653,53 @@ LogicalResult scheduleStreams(func::FuncOp fn,
                        : DenseI64ArrayAttr{}))
     return space.emitError("stream working set disagrees with the selected "
                            "loops and storage budget");
+  if (failed(bindCachedReads(fn, cache, profile, install)))
+    return failure();
+  DenseMap<Operation *, SmallVector<int64_t>> offsets;
   auto tiles = space.walk([&](scf::ForOp loop) {
     DenseI64ArrayAttr tile;
     if (poolBytes && loop->hasAttr("dsa.vector_stream")) {
       auto dim = loop.getUpperBound().getDefiningOp<memref::DimOp>();
       auto n = dimAttr(dim.getSource(), "block.shape", *dim.getConstantIndex());
       tile = b.getDenseI64ArrayAttr({n, std::min(n, chunk)});
+      int64_t next = 0;
+      for (Operation *op : scheduled[loop]) {
+        auto cached = op->getAttrOfType<StringAttr>("dsa.cached_access");
+        if (cached == "reuse_shift" || cached == "reuse_exp" ||
+            cached == "write_exp" || cached == "read_cached_row")
+          continue;
+        if (auto ext = dyn_cast<arith::ExtFOp>(op)) {
+          auto *src = ext.getIn().getDefiningOp();
+          if (src && src->getAttrOfType<StringAttr>("dsa.cached_access") ==
+                         "read_cached_row")
+            continue;
+        }
+        if (auto iff = dyn_cast<scf::IfOp>(op);
+            iff && iff.getCondition().getDefiningOp<arith::CmpIOp>()) {
+          Value base = iff.elseBlock()->getTerminator()->getOperand(0);
+          if (llvm::all_of(base.getUsers(), [&](Operation *user) {
+                return iff->isProperAncestor(user);
+              }))
+            continue;
+        }
+        offsets[op].push_back(next);
+        next += chunk * sizeof(float);
+      }
     }
     return field(*loop, "dsa.stream_tile", tile) ? WalkResult::advance()
                                                  : WalkResult::interrupt();
   });
   if (tiles.wasInterrupted())
     return space.emitError("invalid vector stream tile");
-  return bindCachedReads(fn, cache, profile, install);
+  auto bound = space.walk([&](Operation *op) {
+    auto it = offsets.find(op);
+    auto slots = it == offsets.end() ? DenseI64ArrayAttr{}
+                                     : b.getDenseI64ArrayAttr(it->second);
+    return field(*op, "dsa.stream_offsets", slots) ? WalkResult::advance()
+                                                   : WalkResult::interrupt();
+  });
+  if (bound.wasInterrupted())
+    return space.emitError("invalid stream working buffer offset");
+  return success();
 }
 } // namespace intentdsl::dsa

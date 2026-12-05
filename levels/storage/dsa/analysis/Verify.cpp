@@ -228,8 +228,8 @@ verifySupply(ModuleOp m, const compilerinfra::TargetProfile &p, bool supplied) {
     }
     if ((d.contains("histogram_panel") || d.contains("ticket_panel") ||
          d.contains("segment_gather")) &&
-        caps->keyPanel)
-      *expected = caps->keyPanel(fn, p, *expected);
+        caps->supportsKeyPanels)
+      *expected = keyPanel(fn, p, *expected);
     if (*expected != d)
       return fn.emitError("parameter rows or peak private allocation disagree "
                           "with live stages");

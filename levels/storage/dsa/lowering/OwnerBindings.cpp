@@ -80,6 +80,18 @@ LogicalResult bindOwnerAccesses(func::FuncOp fn,
   if (space.getAttr("dsa.owner_access") != desc)
     return space.emitError("invalid owner view or batch layout");
   auto walk = space.walk([&](Operation *op) {
+    auto code = op->getName().stripDialect();
+    if (code == "slice_read" || code == "slice_write") {
+      Value view = op->getOperand(code == "slice_write" ? 1 : 0);
+      if (auto arg = dyn_cast<BlockArgument>(view);
+          arg && arg.getOwner() == &fn.front()) {
+        auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+            arg.getArgNumber(), "block.strides");
+        auto axis = op->getAttrOfType<IntegerAttr>("axis").getInt();
+        if (strides && axis >= 0 && axis < strides.size() && strides[axis] == 1)
+          operations[op].set("linear_slice", b.getUnitAttr());
+      }
+    }
     if (auto stream = op->getAttrOfType<DenseI64ArrayAttr>("dsa.stream")) {
       auto view = op->getOperand(isa<memref::StoreOp>(op) ? 1 : 0);
       auto strides =

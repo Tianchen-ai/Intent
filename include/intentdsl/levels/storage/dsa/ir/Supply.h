@@ -16,11 +16,12 @@ struct LocalSupply {
   std::string libraryGatherImpl;
   // Scratch bytes per lane for an authorized alternative to certified math.
   std::optional<int64_t> (*approxScratch)(mlir::Operation *) = nullptr;
-  mlir::DictionaryAttr (*keyPanel)(mlir::func::FuncOp,
-                                   const compilerinfra::TargetProfile &,
-                                   mlir::DictionaryAttr) = nullptr;
+  bool supportsKeyPanels = false;
   bool (*streamComparison)(mlir::arith::CmpFPredicate) = nullptr;
 };
+mlir::DictionaryAttr keyPanel(mlir::func::FuncOp,
+                              const compilerinfra::TargetProfile &,
+                              mlir::DictionaryAttr);
 int64_t tailScratchPerColumn(mlir::Operation &, const LocalSupply &);
 mlir::LogicalResult bindRowTransfers(mlir::func::FuncOp, const CallFacts &,
                                      bool install);

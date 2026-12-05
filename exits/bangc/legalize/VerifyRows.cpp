@@ -182,45 +182,10 @@ static LogicalResult verifyBufferBindings(func::FuncOp fn) {
   }
   return success();
 }
-LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
-  auto funcs = m.getOps<func::FuncOp>();
-  if (!llvm::hasSingleElement(funcs))
-    return m.emitError("requires one tile function");
-  auto fn = *funcs.begin();
-  if (failed(intentdsl::verifyDomain(fn)) || failed(verifyAbi(fn)))
-    return failure();
-  if (auto err = intentdsl::verifyRows(
-          fn, fn->getAttrOfType<ArrayAttr>("block.configs"),
-          fn->getAttrOfType<StringAttr>("block.topology"),
-          fn->getAttrOfType<DenseI64ArrayAttr>("block.guard"), profile))
-    return fn.emitError() << llvm::toString(std::move(err));
-  auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
-  bool isLibRow = layout && layout.contains("library_impl");
-  if (!layout || !layout.getAs<ArrayAttr>("rows") ||
-      layout.getAs<ArrayAttr>("rows").empty() ||
-      fn->getAttrOfType<StringAttr>("bangc.space") !=
-          (isLibRow ? "external.cnnl" : "private.nram") ||
-      fn->getAttrOfType<StringAttr>("bangc.participant") !=
-          (isLibRow ? "host-queue" : "block"))
-    return fn.emitError("missing private NRAM layout or participant mapping");
-  if (fn.empty() || !llvm::hasSingleElement(fn.getBody()) ||
-      fn.front().getOperations().size() != 2)
-    return fn.emitError("expected lowered bangc_src.row_program and return");
-  auto &prog = fn.front().front();
-  if (prog.getName().getStringRef() != "bangc_src.row_program" ||
-      fn.front().back().getName().getStringRef() != "func.return")
-    return fn.emitError("expected terminal bangc_src.row_program");
-
-  llvm::SmallVector<char> expected;
-  llvm::raw_svector_ostream os(expected);
-  if (auto err = describeRowArtifact(fn, os))
-    return fn.emitError() << llvm::toString(std::move(err)), failure();
-  auto package = m->getAttrOfType<StringAttr>("bangc_src.package");
-  if (!package ||
-      package.getValue() != StringRef(expected.data(), expected.size()))
-    return fn.emitError(
-        "BANG C package disagrees with verified ABI or specialization rows");
-
+// Terminal verification checks the lowering's declarations and instructions;
+// the DSA verifier owns admission to the physical storage spaces.
+static LogicalResult verifyTerminalBindings(ModuleOp m, func::FuncOp fn,
+                                            const TargetProfile &profile) {
   if (failed(verifyBufferBindings(fn)))
     return failure();
   compilerinfra::IntegerRangeContext rangeCtx(fn.getOperation());
@@ -276,8 +241,51 @@ LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
     return failure();
 
   if (declaredResources != requiredResources)
-    return prog.emitError(
+    return fn.emitError(
         "runtime_source declarations disagree with bound implementations");
+  return success();
+}
+LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
+  auto funcs = m.getOps<func::FuncOp>();
+  if (!llvm::hasSingleElement(funcs))
+    return m.emitError("requires one tile function");
+  auto fn = *funcs.begin();
+  if (failed(intentdsl::verifyDomain(fn)) || failed(verifyAbi(fn)))
+    return failure();
+  if (auto err = intentdsl::verifyRows(
+          fn, fn->getAttrOfType<ArrayAttr>("block.configs"),
+          fn->getAttrOfType<StringAttr>("block.topology"),
+          fn->getAttrOfType<DenseI64ArrayAttr>("block.guard"), profile))
+    return fn.emitError() << llvm::toString(std::move(err));
+  auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
+  bool isLibRow = layout && layout.contains("library_impl");
+  if (!layout || !layout.getAs<ArrayAttr>("rows") ||
+      layout.getAs<ArrayAttr>("rows").empty() ||
+      fn->getAttrOfType<StringAttr>("bangc.space") !=
+          (isLibRow ? "external.cnnl" : "private.nram") ||
+      fn->getAttrOfType<StringAttr>("bangc.participant") !=
+          (isLibRow ? "host-queue" : "block"))
+    return fn.emitError("missing private NRAM layout or participant mapping");
+  if (fn.empty() || !llvm::hasSingleElement(fn.getBody()) ||
+      fn.front().getOperations().size() != 2)
+    return fn.emitError("expected lowered bangc_src.row_program and return");
+  auto &prog = fn.front().front();
+  if (prog.getName().getStringRef() != "bangc_src.row_program" ||
+      fn.front().back().getName().getStringRef() != "func.return")
+    return fn.emitError("expected terminal bangc_src.row_program");
+
+  llvm::SmallVector<char> expected;
+  llvm::raw_svector_ostream os(expected);
+  if (auto err = describeRowArtifact(fn, os))
+    return fn.emitError() << llvm::toString(std::move(err)), failure();
+  auto package = m->getAttrOfType<StringAttr>("bangc_src.package");
+  if (!package ||
+      package.getValue() != StringRef(expected.data(), expected.size()))
+    return fn.emitError(
+        "BANG C package disagrees with verified ABI or specialization rows");
+
+  if (failed(verifyTerminalBindings(m, fn, profile)))
+    return failure();
 
   if (failed(verifyScfCarryIds(m)))
     return failure();
@@ -313,64 +321,8 @@ LogicalResult verifyCallableMatrix(ModuleOp m, const TargetProfile &profile) {
       tasks.getInt() < 1 || scratch.getInt() < 0)
     return prog.emitError("invalid matrix tile or launch parameters");
 
-  if (failed(verifyBufferBindings(fn)))
+  if (failed(verifyTerminalBindings(m, fn, profile)))
     return failure();
-  compilerinfra::IntegerRangeContext rangeCtx(fn.getOperation());
-  std::set<std::string> declaredResources, requiredResources;
-  bool walkFailed = m.walk([&](Operation *op) {
-                       auto ns = op->getName().getDialectNamespace();
-                       if (ns != "builtin" && ns != "func" &&
-                           ns != "bangc_src" && ns != "scf" && ns != "arith" && ns != "math") {
-                         op->emitError("unlowered non-terminal operation in "
-                                       "bangc@callable");
-                         return WalkResult::interrupt();
-                       }
-                       auto fullName = op->getName().getStringRef();
-                       if (fullName == "bangc_src.address") {
-                         auto bits =
-                             op->getAttrOfType<IntegerAttr>("index_bits");
-                         if (!bits ||
-                             (bits.getInt() != 64 &&
-                              (bits.getInt() != 32 ||
-                               !canNarrowAddress(*op, fn, &rangeCtx)))) {
-                           op->emitError("address requires i64 or proven i32 "
-                                         "signed bounds");
-                           return WalkResult::interrupt();
-                         }
-                       }
-                       if (fullName == "bangc_src.runtime_source") {
-                         auto key =
-                             op->getAttrOfType<FlatSymbolRefAttr>("implementation");
-                         if (!key)
-                           return WalkResult::interrupt();
-                         auto it = profile.implementations.find(
-                             key.getValue().str());
-                         if (it == profile.implementations.end() ||
-                             it->second.source !=
-                                 ImplementationSource::Runtime ||
-                             !declaredResources.insert(it->second.resource)
-                                  .second) {
-                           op->emitError(
-                               "invalid or duplicate runtime_source binding");
-                           return WalkResult::interrupt();
-                         }
-                       }
-                       if (auto impl =
-                               op->getAttrOfType<StringAttr>("ci.implementation")) {
-                         auto it = profile.implementations.find(
-                             impl.getValue().str());
-                         if (it != profile.implementations.end() &&
-                             it->second.source == ImplementationSource::Runtime)
-                           requiredResources.insert(it->second.resource);
-                       }
-                       return WalkResult::advance();
-                     }).wasInterrupted();
-  if (walkFailed)
-    return failure();
-
-  if (declaredResources != requiredResources)
-    return prog.emitError(
-        "runtime_source declarations disagree with bound implementations");
 
   auto abiJson =
       llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi").getValue());
@@ -437,64 +389,8 @@ LogicalResult verifyCallableOrdered(ModuleOp m, const TargetProfile &profile) {
       owners.getInt() < 0 || tasks.getInt() < 1 || ownerBytes.getInt() < 0)
     return prog.emitError("invalid ordered owner launch parameters");
 
-  if (failed(verifyBufferBindings(fn)))
+  if (failed(verifyTerminalBindings(m, fn, profile)))
     return failure();
-  compilerinfra::IntegerRangeContext rangeCtx(fn.getOperation());
-  std::set<std::string> declaredResources, requiredResources;
-  bool walkFailed = m.walk([&](Operation *op) {
-                       auto ns = op->getName().getDialectNamespace();
-                       if (ns != "builtin" && ns != "func" &&
-                           ns != "bangc_src" && ns != "scf" && ns != "arith" && ns != "math") {
-                         op->emitError("unlowered non-terminal operation in "
-                                       "bangc@callable");
-                         return WalkResult::interrupt();
-                       }
-                       auto fullName = op->getName().getStringRef();
-                       if (fullName == "bangc_src.address") {
-                         auto bits =
-                             op->getAttrOfType<IntegerAttr>("index_bits");
-                         if (!bits ||
-                             (bits.getInt() != 64 &&
-                              (bits.getInt() != 32 ||
-                               !canNarrowAddress(*op, fn, &rangeCtx)))) {
-                           op->emitError("address requires i64 or proven i32 "
-                                         "signed bounds");
-                           return WalkResult::interrupt();
-                         }
-                       }
-                       if (fullName == "bangc_src.runtime_source") {
-                         auto key =
-                             op->getAttrOfType<FlatSymbolRefAttr>("implementation");
-                         if (!key)
-                           return WalkResult::interrupt();
-                         auto it = profile.implementations.find(
-                             key.getValue().str());
-                         if (it == profile.implementations.end() ||
-                             it->second.source !=
-                                 ImplementationSource::Runtime ||
-                             !declaredResources.insert(it->second.resource)
-                                  .second) {
-                           op->emitError(
-                               "invalid or duplicate runtime_source binding");
-                           return WalkResult::interrupt();
-                         }
-                       }
-                       if (auto impl =
-                               op->getAttrOfType<StringAttr>("ci.implementation")) {
-                         auto it = profile.implementations.find(
-                             impl.getValue().str());
-                         if (it != profile.implementations.end() &&
-                             it->second.source == ImplementationSource::Runtime)
-                           requiredResources.insert(it->second.resource);
-                       }
-                       return WalkResult::advance();
-                     }).wasInterrupted();
-  if (walkFailed)
-    return failure();
-
-  if (declaredResources != requiredResources)
-    return prog.emitError(
-        "runtime_source declarations disagree with bound implementations");
 
   auto abiJson =
       llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi").getValue());

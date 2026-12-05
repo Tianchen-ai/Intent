@@ -35,7 +35,8 @@ StringRef primitive(Operation *op, int64_t depth,
     return "approximate_exp";
   if(n=="block.segment_size") return "segment_size";
   if(n=="block.segment_fold"){
-    if(intentdsl::kir::contiguousFeatureRead(op))return "feature_panel_sum";
+    if (op->hasAttr("dsa.panel_members"))
+      return "feature_panel_sum";
     return "ordered_members";
   }
   if(n=="block.member_load" || n=="block.term")return op->getName().stripDialect();
@@ -78,31 +79,26 @@ StringRef primitive(Operation *op, int64_t depth,
   if (n == "dsa.phase")
     return "block_tasks";
   if (n == "dsa.copy_in") {
-    if(op->getNumOperands()==4 && op->getOperand(2).getDefiningOp()->getName().getStringRef()=="dsa.lookup_axis")
+    auto transfer = op->getAttrOfType<StringAttr>("dsa.transfer");
+    if (transfer == "indexed")
       return "indexed_dma";
-    if(op->getParentOfType<func::FuncOp>()->hasAttr("kir.owner_axis"))
+    if (transfer == "slab")
       return depth == 2 ? "segmented_slab_read_async" : "segmented_slab_read";
-    // The grouped transfer increments the view's penultimate stride. Prove
-    // that it is precisely the fastest logical row axis; earlier coordinates
-    // are invariant until that axis wraps. The emitted guard excludes wraps.
-    if (intentdsl::dsa::projectsConsecutiveRows(op, 1))
+    if (transfer == "group")
       return depth==2 ? "group_dma_async" : "group_dma";
     return depth == 2 ? "dma_async" : "dma";
   }
   if (n == "dsa.await")
     return depth == 2 ? "wait_slot" : "ready";
   if (n == "dsa.write_back") {
-    if(op->getParentOfType<func::FuncOp>()->hasAttr("kir.owner_axis"))return "segmented_slab_write";
-    auto layout =
-        op->getParentOfType<func::FuncOp>()->getAttrOfType<DictionaryAttr>(
-            "dsa.layout");
-    if (intentdsl::dsa::projectsTransposed2D(op) && layout &&
-        layout.getAs<BoolAttr>("group_temporaries") &&
-        layout.getAs<BoolAttr>("group_temporaries").getValue())
+    auto transfer = op->getAttrOfType<StringAttr>("dsa.transfer");
+    if (transfer == "slab")
+      return "segmented_slab_write";
+    if (transfer == "transpose")
       return op->getAttrOfType<BoolAttr>("async").getValue()
                  ? "transpose_store_async"
                  : "transpose_store";
-    if (intentdsl::dsa::projectsConsecutiveRows(op, 2))
+    if (transfer == "group")
       return op->getAttrOfType<BoolAttr>("async").getValue()
                  ? "group_store_async" : "group_store";
     return op->getAttrOfType<BoolAttr>("async").getValue()

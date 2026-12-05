@@ -23,7 +23,7 @@ std::optional<PanelPlan> PanelPlan::read(Attribute value, block::MatrixAccess &a
   if (!participants || !participants.getType().isInteger(64))
     return std::nullopt;
   int64_t n = participants.getInt();
-  auto supported = ms.panelPlacement(a, n, ms);
+  auto supported = ms.placement(a.tile[0], a.tile[1], n);
   if (supported.empty())
     return std::nullopt;
   // Older native checkpoints carried only the participant count.
@@ -384,7 +384,7 @@ void matrixSupply(Unit &u) {
     Builder b(op->getContext());
     auto ms = p.services.get<dsa::MatrixStorage>();
     for (auto n = cap->consumers; n > 0; n /= 2) {
-      auto placement = ms->panelPlacement(a, n, *ms);
+      auto placement = ms->placement(a.tile[0], a.tile[1], n);
       if (placement.empty())
         continue;
       auto propose = [&](StringRef kind) {

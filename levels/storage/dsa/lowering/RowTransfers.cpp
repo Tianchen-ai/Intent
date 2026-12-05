@@ -133,6 +133,22 @@ LogicalResult bindRowTransfers(func::FuncOp fn, const CallFacts &facts,
         return WalkResult::interrupt();
     }
     if (n == "dsa.copy_in" || n == "dsa.write_back") {
+      bool read = n == "dsa.copy_in";
+      StringRef mode = "row";
+      if (op->hasAttr("dsa.indexed_loop"))
+        mode = "indexed";
+      else if (fn->hasAttr("kir.owner_axis"))
+        mode = "slab";
+      else if (!read &&
+               layout.getAs<BoolAttr>("group_temporaries").getValue() &&
+               projectsTransposed2D(op))
+        mode = "transpose";
+      else if (projectsConsecutiveRows(op, read ? 1 : 2))
+        mode = "group";
+      if (install)
+        op->setAttr("dsa.transfer", b.getStringAttr(mode));
+      if (op->getAttr("dsa.transfer") != b.getStringAttr(mode))
+        return WalkResult::interrupt();
       auto width =
           llvm::divideCeil(cast<MemRefType>(op->getOperand(0).getType())
                                .getElementTypeBitWidth(),
