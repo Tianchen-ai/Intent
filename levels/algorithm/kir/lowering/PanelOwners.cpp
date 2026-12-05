@@ -435,6 +435,52 @@ bool consumedBeforeStore(Operation &load, const CallFacts *facts) {
   }
   return true;
 }
+
+// Parallelize the bucket axis of a pointwise keyed epilogue. An InOut
+// epilogue is legal when each lane reads only its own previous element and
+// no input aliases its publication.
+bool independentBuckets(func::FuncOp fn, Operation &store, const CallFacts *facts) {
+  auto layout = store.getAttrOfType<StringAttr>("layout").getValue();
+  if (!facts || layout.count('a') != 1 || layout.find_first_not_of("ia") != StringRef::npos)
+    return false;
+  Value dst = store.getOperand(0);
+  auto group = [&](Value v) -> std::optional<int64_t> {
+    auto arg = dyn_cast<BlockArgument>(v);
+    if (!arg || arg.getOwner() != &fn.front() || arg.getArgNumber() >= facts->arguments.size())
+      return {};
+    auto *desc = facts->arguments[arg.getArgNumber()].getAsObject();
+    return desc ? desc->getInteger("alias_group") : std::nullopt;
+  };
+  auto id = group(dst);
+  if (!id || *id < 0)
+    return false;
+  for (auto arg : fn.getArguments()) {
+    if (arg == dst || !isa<MemRefType>(arg.getType())) continue;
+    auto other = group(arg);
+    if (!other || *other < 0 || other == id) return false;
+  }
+  auto *desc = facts->arguments[cast<BlockArgument>(dst).getArgNumber()].getAsObject();
+  auto strides = desc->getArray("strides"), shape = facts->shapeOf(dst);
+  if (!strides || !shape || strides->size() != layout.size() || shape->size() != layout.size())
+    return false;
+  SmallVector<std::pair<int64_t, int64_t>> ordered;
+  for (auto [s, n] : llvm::zip(*strides, *shape)) {
+    auto stride = s.getAsInteger(), extent = n.getAsInteger();
+    if (!stride || !extent || *extent <= 0) return false;
+    if (*extent > 1) ordered.emplace_back(*stride, *extent);
+  }
+  llvm::sort(ordered);
+  int64_t span = 1;
+  for (auto [stride, extent] : ordered) {
+    int64_t delta;
+    if (stride < span || __builtin_mul_overflow(stride, extent - 1, &delta) ||
+        __builtin_add_overflow(span, delta, &span)) return false;
+  }
+  return llvm::all_of(dst.getUsers(), [&](Operation *use) {
+    return use == &store || use->getName().getStringRef() == "kir.dim" ||
+           (samePointwiseSlice(*use, store, facts) && consumedBeforeStore(*use, facts));
+  });
+}
 Value field(Operation *pack, Attribute key) {
   if (auto i = dyn_cast<IntegerAttr>(key))
     return pack->getOperand(i.getInt());
@@ -3408,9 +3454,11 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     // Other effects could be duplicated or skipped on an empty output.
     Operation *tileStore = nullptr;
     SmallVector<unsigned> freeAxes;
+    bool bucketFirst = false;
     if (loop) {
       Operation *inner = parallelNest.back();
       bool hasContraction = false;
+      bool keyed = false;
       bool clean =
           !loop->walk([&](Operation *op) {
                  auto name = op->getName().getStringRef();
@@ -3420,6 +3468,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
                    tileStore = op;
                  } else if (name == "kir.tensor_contract") {
                    hasContraction = true;
+                 } else if (name == "kir.reduce_by_key") {
+                   keyed = true;
                  } else if (!llvm::is_contained(parallelNest, op) &&
                             name != "kir.view_load" && name != "kir.gather" &&
                             !isMemoryEffectFree(op)) {
@@ -3448,6 +3498,16 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           }
         }
       }
+      if (dialect == "block" && clean && keyed && tileStore && freeAxes.empty() &&
+          llvm::all_of(fn.front().without_terminator(), [&](Operation &op) {
+            return &op == loop || op.getName().getStringRef() == "kir.view_load" || isMemoryEffectFree(&op);
+          }) && independentBuckets(fn, *tileStore, facts ? &*facts : nullptr)) {
+        bucketFirst = true;
+        unsigned axis = tileStore->getAttrOfType<StringAttr>("layout").getValue().find('a');
+        freeAxes.push_back(axis);
+        bases.insert(bases.begin(), tileStore->getOperand(0));
+        axes.insert(axes.begin(), axis);
+      }
     }
     SmallVector<Operation *> old;
     for (auto &op : fn.front().without_terminator())
@@ -3465,6 +3525,12 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     auto &bb = space->getRegion(0).emplaceBlock();
     b.setInsertionPointToStart(&bb);
     auto &body = loop ? loop->getRegion(0).front() : fn.front();
+    DenseMap<unsigned, Value> freeCoordinates;
+    if (bucketFirst) {
+      Value row = bb.addArgument(b.getIndexType(), l);
+      freeCoordinates[freeAxes.front()] = row;
+      e.nonnegative.insert(row);
+    }
     if (loop)
       for (auto *axisLoop : parallelNest) {
         auto iv = axisLoop->getRegion(0).front().getArgument(0);
@@ -3472,8 +3538,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         e.env[iv] = {mapped, {}};
         e.nonnegative.insert(mapped);
       }
-    DenseMap<unsigned, Value> freeCoordinates;
     for (auto axis : freeAxes) {
+      if (bucketFirst) break;
       Value v = bb.addArgument(b.getIndexType(), l);
       freeCoordinates[axis] = v;
       e.nonnegative.insert(v);

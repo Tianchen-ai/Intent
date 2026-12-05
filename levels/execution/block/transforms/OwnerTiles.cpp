@@ -2311,6 +2311,8 @@ Value OwnerTiles::integerPanelSum(scf::ForOp loop, const Values &parent, Value m
 
 SmallVector<Value> OwnerTiles::serialLoop(scf::ForOp loop, const Values &parent,
                                           Value mask) {
+  if (Value folded = keyedFold(loop, parent, mask))
+    return {folded};
   if (Value sum = integerPanelSum(loop, parent, mask))
     return {sum};
   if (auto extremum = extremumPanel(loop, parent, mask); !extremum.empty())
