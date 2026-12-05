@@ -221,7 +221,7 @@ mlir::DictionaryAttr keyPanel(mlir::func::FuncOp fn,
   auto extent = count->getAttrOfType<IntegerAttr>("extent").getInt();
   int64_t samples = std::min(span, extent);
   if (bins <= 0 || bins % 64 || bins > 32767 || samples <= 0 ||
-      (!elem.isF32() && !elem.isInteger(64)) ||
+      (!elem.isF32() && !elem.isF16() && !elem.isBF16() && !elem.isInteger(64)) ||
       intentdsl::dsa::boundViewField(ptr, 0, *facts, true) != 1)
     return {};
   auto capacity = std::min(local->capacity, local->budget);
@@ -244,6 +244,7 @@ mlir::DictionaryAttr keyPanel(mlir::func::FuncOp fn,
   samples = llvm::alignTo(samples, 32);
   if (samples > remaining / bytes ||
       llvm::alignTo(samples * bytes, 128) +
+              (elem.isBF16() ? llvm::alignTo(samples * sizeof(float), 128) : 0) +
               llvm::alignTo(samples * (elem.isInteger(64) ? 8 : 2), 128) +
               bins * 64 >
           remaining)

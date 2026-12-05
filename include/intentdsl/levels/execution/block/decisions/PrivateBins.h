@@ -58,7 +58,7 @@ privateBinStorage(mlir::Operation *region,
   if (n <= 0 || bins <= 0 || (*y)[0].getAsInteger().value_or(-1) < bins ||
       !span || span.getInt() <= 0 || span.getInt() > INT32_MAX ||
       rows != int64_t(llvm::divideCeil(n, span.getInt())) ||
-      (!elem.isF32() && !elem.isInteger(64)) ||
+      (!elem.isF32() && !elem.isF16() && !elem.isBF16() && !elem.isInteger(64)) ||
       bins % caps->privateBinGranule ||
       bins > *caps->privateBinCapacity / caps->privateBinBytes)
     return {};

@@ -863,10 +863,10 @@ void rowContracts(Unit &unit) {
       });
 
   add("wram-key-count", "key_histogram", "tile_key_histogram", "histogram.mlu",
-      "i32 bins, f32 or i64 samples, i16 keys and WRAM comparison rows",
+      "i32 bins, f16/f32 or i64 samples, i16 keys and WRAM comparison rows",
       "64 bins per WRAM tile", "i32", "writes private counts and encoded keys",
       "integer equality after truncation toward zero; invalid keys skipped",
-      makeTyped(7, 7, 0, {STK::I32, STK::F32, STK::I64, STK::I16}, {},
+      makeTyped(7, 7, 0, {STK::I32, STK::F16, STK::F32, STK::I64, STK::I16}, {},
                 {STK::I32}, EffectMask::ReadWrite, 64, std::nullopt),
       [](Operation *op) {
         auto elem = [&](int i) {
@@ -876,7 +876,7 @@ void rowContracts(Unit &unit) {
                        isSpace(op->getOperand(1), 1) &&
                        isSpace(op->getOperand(2), 1) &&
                        isSpace(op->getOperand(3), 3) && elem(0).isInteger(32) &&
-                       (elem(1).isF32() || elem(1).isInteger(64)) &&
+                       (elem(1).isF32() || elem(1).isF16() || elem(1).isInteger(64)) &&
                        isSpace(op->getOperand(4), 1) && elem(4).isInteger(16) &&
                        elem(2).isInteger(16) && elem(3).isInteger(16));
       });

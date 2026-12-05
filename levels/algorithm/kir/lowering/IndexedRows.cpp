@@ -82,7 +82,10 @@ struct Rows {
       data = toIndex->getOperand(0);
     if (auto *toInt = data.getDefiningOp();
         mapCode(toInt, "cast") && getElementTypeOrSelf(data).isInteger(32) &&
-        getElementTypeOrSelf(toInt->getOperand(0)).isF32())
+        (getElementTypeOrSelf(toInt->getOperand(0)).isF32() ||
+         (dialect == "block" &&
+          (getElementTypeOrSelf(toInt->getOperand(0)).isF16() ||
+           getElementTypeOrSelf(toInt->getOperand(0)).isBF16()))))
       data = toInt->getOperand(0);
     else if (!getElementTypeOrSelf(data).isInteger(32) &&
              !getElementTypeOrSelf(data).isInteger(64))

@@ -49,6 +49,8 @@ LogicalResult rowMemory(LocalMemory &b, func::FuncOp fn,
     if (!elem)
       return fn.emitError("histogram panel has no key source");
     b.privateBuffer("histogram_raw", elem, h[0]);
+    if (elem.isBF16())
+      b.privateBuffer("histogram_widened", b.getF32Type(), h[0]);
     b.privateBuffer("histogram_keys", b.getI16Type(),
                     h[0] * (elem.isInteger(64) ? 4 : 1));
     b.add("histogram_filters", "weights", b.getI16Type(), 64 * 32);

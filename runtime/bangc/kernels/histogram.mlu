@@ -3,6 +3,9 @@
 __mlu_func__ void encode_histogram_keys(short *dst, const float *src, int count) {
   __bang_float2int16_tz(dst, src, count, 0);
 }
+__mlu_func__ void encode_histogram_keys(short *dst, const half *src, int count) {
+  __bang_half2int16_tz(dst, src, count, 0);
+}
 __mlu_func__ void encode_histogram_keys(short *dst, const long long *src, int count) {
   // Compare all four words. The low word alone is sufficient only if all
   // upper bits are zero. Signed negative low words cannot match a valid bin.

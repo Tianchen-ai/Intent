@@ -124,7 +124,8 @@ LogicalResult verifyRowComputation(func::FuncOp fn, Block &row, ValueRange captu
       if(slot==captures.end() || op.getOperand(1)!=row.getArgument(0))return op.emitError("expected owned output and captured input");
       auto *input=(*args)[slot-captures.begin()].getAsObject();auto dims=input->getArray("dims");
       if(input->getString("direction")!="In" || !dims || axes.size()!=(counting?2:1) || dims->size()!=(counting?1:2) ||
-         (counting ? (op.getAttrOfType<IntegerAttr>("span").getInt()<=0 || (input->getString("dtype")!="f32" && input->getString("dtype")!="i64" && input->getString("dtype")!="i32")) :
+         (counting ? (op.getAttrOfType<IntegerAttr>("span").getInt()<=0 || (input->getString("dtype")!="f32" && input->getString("dtype")!="i64" && input->getString("dtype")!="i32" &&
+                     !(op.getName().getDialectNamespace()=="block" && (input->getString("dtype")=="f16" || input->getString("dtype")=="bf16")))) :
                      (input->getString("dtype")!="i32" || dims->back()!=axes.back())))
         return op.emitError("invalid key partition or column reduction domain");
       continue;

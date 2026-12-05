@@ -146,7 +146,7 @@ struct RowLowerer {
   Value storage;
   Value ticketCounts, ticketBases, ticketValues;
   Value segmentTable, segmentOffsets, segmentScratch;
-  Value histogramRaw, histogramKeys, histogramFilters, histogramAxis;
+  Value histogramRaw, histogramWide, histogramKeys, histogramFilters, histogramAxis;
   llvm::DenseMap<Value, Value> localBroadcasts;
   int64_t boundRows = 0, boundColumns = 0;
   bool fullMembers = false, fullColumns = false;
@@ -185,6 +185,7 @@ struct RowLowerer {
     histogramRaw =
         buffer("histogram_raw", storageElemType(b.getContext(), raw));
     histogramKeys = buffer("histogram_keys");
+    histogramWide = buffer("histogram_widened");
     histogramFilters = buffer("histogram_filters");
     histogramAxis = buffer("histogram_bins");
     forLoop(cI64(0), cI64(bins), cI64(1), [&](Value bin) {
@@ -1886,8 +1887,15 @@ struct RowLowerer {
                            memcpy1D(histogramRaw,
                                     makeAddr(ptr, {first}, {cI64(1)}, 0), take,
                                     "GDRAM2NRAM", false);
+                           Value samples = histogramRaw;
+                           if (histogramWide) {
+                             makeOp("bf16_tile", {histogramWide, samples, take, take}, {},
+                                    {b.getNamedAttr("mode", b.getStringAttr("widen"))},
+                                    "bf16-tile-convert");
+                             samples = histogramWide;
+                           }
                            makeOp("key_histogram",
-                                  {dst, histogramRaw, histogramKeys,
+                                  {dst, samples, histogramKeys,
                                    histogramFilters, histogramAxis, take,
                                    cI64(layout.getAs<DenseI64ArrayAttr>(
                                        "histogram_panel")[1])},
@@ -1915,7 +1923,10 @@ struct RowLowerer {
                         });
                       });
                   forLoop(cI64(0), take, cI64(1), [&](Value z) {
-                    Value bin = toI64(loadAt(panel, z));
+                    Value key = loadAt(panel, z);
+                    if (key.getType().isBF16() || key.getType().isF16())
+                      key = scalarCast(key, b.getF32Type());
+                    Value bin = toI64(key);
                     Value ge0 = b.create<arith::CmpIOp>(
                         loc, arith::CmpIPredicate::sge, bin, cI64(0));
                     Value ltL = b.create<arith::CmpIOp>(
