@@ -1,3 +1,4 @@
+#include "Buffers.h"
 #include "Matrix.h"
 #include "Rows.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
@@ -29,6 +30,7 @@ struct MatrixLowerer {
   intentdsl::block::MatrixAccess p;
   OpBuilder b;
   Location loc;
+  Buffers buffer{fn,b};
   Operation *constAnchor = nullptr;
   llvm::DenseMap<int64_t, Value> constI64Map;
   llvm::DenseMap<int32_t, Value> constI32Map;
@@ -128,24 +130,6 @@ struct MatrixLowerer {
   Value makeSym(StringRef s) {
     return makeOp("symbol", {}, {b.getI64Type()},
                   {b.getNamedAttr("name", b.getStringAttr(s))})
-        ->getResult(0);
-  }
-
-  Value nramBuf(Type elemTy, int64_t elements) {
-    return makeOp("nram_buffer", {}, {memSpacePtr(b.getContext(), elemTy, 1)},
-                  {b.getNamedAttr("elements", b.getI64IntegerAttr(elements))})
-        ->getResult(0);
-  }
-
-  Value wramBuf(Type elemTy, int64_t elements) {
-    return makeOp("wram_buffer", {}, {memSpacePtr(b.getContext(), elemTy, 3)},
-                  {b.getNamedAttr("elements", b.getI64IntegerAttr(elements))})
-        ->getResult(0);
-  }
-
-  Value sramBuf(Type elemTy, int64_t elements) {
-    return makeOp("sram_buffer", {}, {memSpacePtr(b.getContext(), elemTy, 4)},
-                  {b.getNamedAttr("elements", b.getI64IntegerAttr(elements))})
         ->getResult(0);
   }
 
@@ -423,42 +407,30 @@ struct MatrixLowerer {
               .front()
               .getAttrOfType<IntegerAttr>("dsa.groups_per_panel")
               .getInt();
-      int64_t panelRecBytes = groupsPerPanel * recBytes;
+      int64_t panelRecBytes = buffer.extent("record_pitch");
       int64_t panelElems = groupsPerPanel * spec->blockElements;
-      int64_t convK = std::max<int64_t>(panelElems, 64);
+      int64_t convK = buffer.extent("convolution_depth");
 
       Value aRawBuf =
-          nramBuf(b.getI8Type(), llvm::alignTo(bm * panelRecBytes, 64));
+          buffer("packed_left");
       Value bRawBuf =
-          nramBuf(b.getI8Type(), llvm::alignTo(panelRecBytes * bn, 64));
+          buffer("packed_right");
       Value saBuf =
-          nramBuf(b.getI8Type(), llvm::alignTo(bm * groupsPerPanel, 64));
+          buffer("left_scales");
       Value sbBuf =
-          nramBuf(b.getI8Type(), llvm::alignTo(bn * groupsPerPanel, 64));
-      Value leftF16 = nramBuf(b.getF16Type(), bm * convK);
-      Value transF16 = nramBuf(b.getF16Type(), bn * convK);
-      Value wFilter = wramBuf(b.getF16Type(), bn * convK);
-      Value rightBuf = nramBuf(b.getF32Type(), spec->blockElements * bn);
-      Value tmpBuf = nramBuf(b.getF32Type(), bn);
-      bool useLutSimd = quantLut && spec->packBits == 4 &&
-                        spec->packFactor == 2 && bn == 64 &&
-                        panelElems == convK;
+          buffer("right_scales");
+      Value leftF16 = buffer("left_half");
+      Value transF16 = buffer("decode_transposed");
+      Value wFilter = buffer("decode_filter");
+      Value rightBuf = buffer("decoded_row");
+      Value tmpBuf = buffer("scale_tmp");
+      bool useLutSimd = bool(buffer.type("decode_indices"));
       Value idxScratch =
-          useLutSimd
-              ? nramBuf(b.getI32Type(),
-                        llvm::alignTo(std::max(bm, bn) * panelRecBytes, 64))
-              : Value{};
+          buffer("decode_indices");
       Value scScratch =
-          useLutSimd
-              ? nramBuf(b.getF16Type(),
-                        std::max<int64_t>(
-                            8192,
-                            llvm::alignTo(std::max(bm, bn) * groupsPerPanel * 2,
-                                          64)))
-              : Value{};
+          buffer("decode_scales");
       Value trScratch =
-          useLutSimd ? nramBuf(b.getF16Type(), std::max(bm, bn) * convK)
-                     : Value{};
+          buffer("decode_transpose");
       fillVec(acc, cI64(bm * bn), cF32(0.0f));
 
       int32_t codeMask = (1 << spec->packBits) - 1;
@@ -941,8 +913,8 @@ struct MatrixLowerer {
     auto bm = p.tile[0], bn = p.tile[1], bk = p.tile[2], k = p.shape[2];
     auto left = p.dot.getOperand(0), right = p.dot.getOperand(1);
     Type elem = carrierElemType(left);
-    Value lhs = nramBuf(elem, bm * bk), rhs = nramBuf(elem, bn * bk),
-          filter = wramBuf(elem, bn * bk);
+    Value lhs = buffer("sparse_left", elem), rhs = buffer("sparse_right", elem),
+          filter = buffer("sparse_filter", elem);
     Value special = localVar(b.getI32Type(), 1);
     auto zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(elem));
     auto add = [&](Value x, Value y) -> Value {
@@ -1050,8 +1022,8 @@ struct MatrixLowerer {
     Value a = p.dot.getOperand(0), sa = p.dot.getOperand(1),
           rhs = p.dot.getOperand(2);
     intentdsl::kir::RightScale rightScale(p.dot);
-    Value rightBuf = nramBuf(b.getF32Type(), mx.group * bn);
-    Value tmpBuf = nramBuf(b.getF32Type(), bn);
+    Value rightBuf = buffer("decoded_row");
+    Value tmpBuf = buffer("scale_tmp");
 
     fillVec(acc, cI64(p.tile[0] * bn), cF32(0.0f));
     int64_t groups = p.shape[2] / mx.group;
@@ -1125,7 +1097,7 @@ struct MatrixLowerer {
         StringRef n = op.getName().getStringRef();
         if (op.getName().stripDialect() == "panel_value")
           break;
-        if (op.getOperand(0) == region.getArgument(0))
+        if (op.getNumOperands() && op.getOperand(0) == region.getArgument(0))
           continue;
         if (n == "arith.constant") {
           float fv =
@@ -1151,7 +1123,7 @@ struct MatrixLowerer {
           } else {
             Value dst = (op.getResult(0) == stopVal)
                             ? scales
-                            : nramBuf(b.getF32Type(), bk);
+                            : buffer("scale_intermediate");
             if (a.isVec && rhs.isVec) {
               makeOp("vec_binary", {dst, a.v, rhs.v, cI64(bk)}, {},
                      {b.getNamedAttr("op", b.getStringAttr(k))});
@@ -1176,7 +1148,7 @@ struct MatrixLowerer {
               rhs = env.lookup(op.getOperand(1));
           Value dst = (op.getResult(0) == stopVal)
                           ? scales
-                          : nramBuf(b.getF32Type(), bk);
+                          : buffer("scale_intermediate");
           Val vecIn = a.isVec ? a : rhs;
           Val scIn = a.isVec ? rhs : a;
           if (!vecIn.isVec || scIn.isVec)
@@ -1191,7 +1163,7 @@ struct MatrixLowerer {
           Val a = env.lookup(op.getOperand(0));
           Value dst = (op.getResult(0) == stopVal)
                           ? scales
-                          : nramBuf(b.getF32Type(), bk);
+                          : buffer("scale_intermediate");
           if (compilerinfra::hasFastMath(&op, arith::FastMathFlags::afn,
                                          profile.numerical)) {
             makeOp("row_exp_afn", {dst, expScratch, a.v, nk, cI64(bk)}, {},
@@ -1951,31 +1923,31 @@ struct MatrixLowerer {
                               ->getAttrOfType<StringAttr>("dsa.transfer")
                               .getValue();
 
-      Value sA0 = sramBuf(inElem, CM * bk);
-      Value sA1 = sramBuf(inElem, CM * bk);
-      Value sB0 = sramBuf(inElem, CN * bk);
-      Value sB1 = sramBuf(inElem, CN * bk);
-      Value sBt = (rhsMode != "filter-major-dma") ? sramBuf(inElem, CN * bk)
+      Value sA0 = buffer("shared_left", inElem);
+      Value sA1 = buffer("shared_left", inElem);
+      Value sB0 = buffer("shared_right", inElem);
+      Value sB1 = buffer("shared_right", inElem);
+      Value sBt = (rhsMode != "filter-major-dma") ? buffer("shared_transpose", inElem)
                                                   : Value{};
       SmallVector<Value> flt, acc;
       for (int64_t u = 0; u < banks; ++u)
-        flt.push_back(wramBuf(inElem, 64 * bk));
+        flt.push_back(buffer("filters", inElem));
       for (int64_t u = 0; u < banks; ++u)
-        acc.push_back(nramBuf(accElem, coreBM * 64));
-      Value left0 = nramBuf(inElem, HM * bk);
-      Value left1 = nramBuf(inElem, HM * bk);
+        acc.push_back(buffer("accumulators"));
+      Value left0 = buffer("left", inElem);
+      Value left1 = buffer("left", inElem);
       Value partial = (mode == "exact-i8-conv")
-                          ? nramBuf(b.getF32Type(), HM * 64)
+                          ? buffer("partial")
                           : Value{};
-      Value magSc = hasBf16Guard ? nramBuf(b.getBF16Type(), 4096) : Value{};
-      Value flgSc = hasBf16Guard ? nramBuf(b.getBF16Type(), 4096) : Value{};
+      Value magSc = buffer("magnitude");
+      Value flgSc = buffer("guard");
       Value transSub =
-          hasBf16Guard ? nramBuf(b.getBF16Type(), 64 * bk) : Value{};
+          buffer("transpose_guard");
       Value bias64;
       if (writeback == "pitched-dma") {
         for (auto &ep : epilogue)
           if (ep.kind == "add_columns")
-            bias64 = nramBuf(carrierElemType(ep.bias), 64);
+            bias64 = buffer(("bias_"+std::to_string(p.slot(ep.bias))), carrierElemType(ep.bias));
       }
 
       Value lhsV = p.dot.getOperand(0), rhsV = p.dot.getOperand(1);
@@ -2578,7 +2550,7 @@ struct MatrixLowerer {
         int64_t groupsPerPanel =
             setup.getAttrOfType<IntegerAttr>("dsa.groups_per_panel").getInt();
         int64_t panelElems = groupsPerPanel * spec->blockElements;
-        int64_t convK = std::max<int64_t>(panelElems, 64);
+        int64_t convK = buffer.extent("convolution_depth");
         if (groupsPerPanel) {
           const int64_t
               CM = bm,
@@ -2588,44 +2560,41 @@ struct MatrixLowerer {
               banks =
                   setup.getAttrOfType<IntegerAttr>("dsa.filter_banks").getInt();
           int64_t recBytes = spec->recordBytes;
-          int64_t panelRecBytes = groupsPerPanel * recBytes;
+          int64_t panelRecBytes = buffer.extent("record_pitch");
           Value symClusterId = makeSym("clusterId");
           Value symClusterDim = makeSym("clusterDim");
           constAnchor = symClusterDim.getDefiningOp();
 
-          Value sA = sramBuf(b.getF16Type(), CM * convK);
-          Value sB = sramBuf(b.getF16Type(), CN * convK);
-          Value sOk = sramBuf(b.getI32Type(), 32);
+          Value sA = buffer("shared_left");
+          Value sB = buffer("shared_right");
+          Value sOk = buffer("shared_flag");
           SmallVector<Value> flt, acc;
           for (int64_t u = 0; u < banks; ++u)
-            flt.push_back(wramBuf(b.getF16Type(), 64 * convK));
+            flt.push_back(buffer("filters"));
           for (int64_t u = 0; u < banks; ++u)
-            acc.push_back(nramBuf(b.getF32Type(), coreBM * 64));
-          Value left0 = nramBuf(b.getF16Type(), HM * convK);
-          Value left1 = nramBuf(b.getF16Type(), HM * convK);
+            acc.push_back(buffer("accumulators"));
+          Value left0 = buffer("left");
+          Value left1 = buffer("left");
           Value aRawBuf =
-              nramBuf(b.getI8Type(), llvm::alignTo(HM * panelRecBytes, 64));
+              buffer("packed_left");
           Value bRawBuf =
-              nramBuf(b.getI8Type(), llvm::alignTo(panelRecBytes * 64, 64));
+              buffer("packed_right");
           Value saBuf =
-              nramBuf(b.getI8Type(), llvm::alignTo(HM * groupsPerPanel, 64));
+              buffer("left_scales");
           Value sbBuf =
-              nramBuf(b.getI8Type(), llvm::alignTo(64 * groupsPerPanel, 64));
-          Value quantLut = nramBuf(b.getI32Type(), 256);
+              buffer("right_scales");
+          Value quantLut = buffer("lut");
           Value idxScratch =
-              nramBuf(b.getI32Type(), llvm::alignTo(HM * panelRecBytes, 64));
-          Value scScratch = nramBuf(
-              b.getF16Type(),
-              std::max<int64_t>(8192,
-                                llvm::alignTo(HM * groupsPerPanel * 2, 64)));
-          Value trScratch = nramBuf(b.getF16Type(), HM * convK);
-          Value rightF32 = nramBuf(b.getF32Type(), spec->blockElements * 64);
-          Value tmpF32 = nramBuf(b.getF32Type(), 64);
+              buffer("decode_indices");
+          Value scScratch = buffer("decode_scales");
+          Value trScratch = buffer("decode_transpose");
+          Value rightF32 = buffer("decoded_row");
+          Value tmpF32 = buffer("scale_tmp");
           Value bias64;
           if (writeback == "pitched-dma") {
             for (auto &ep : epilogue)
               if (ep.kind == "add_columns")
-                bias64 = nramBuf(carrierElemType(ep.bias), 64);
+                bias64 = buffer(("bias_"+std::to_string(p.slot(ep.bias))), carrierElemType(ep.bias));
           }
 
           Value isMpuInit = makeOp("is_mpu", {}, {b.getI1Type()})->getResult(0);
@@ -2666,12 +2635,12 @@ struct MatrixLowerer {
           int64_t tilesPerBatch = cmb * cnb;
 
           Value packedA, scalesA, packedB, scalesB;
-          int64_t panelKBytes = groups * recBytes;
+          int64_t panelKBytes = buffer.extent("reduction_pitch");
           if (residentGroups) {
-            packedA = sramBuf(b.getI8Type(), CM * panelKBytes);
-            packedB = sramBuf(b.getI8Type(), CN * panelKBytes);
-            scalesA = sramBuf(b.getI8Type(), CM * groups);
-            scalesB = sramBuf(b.getI8Type(), CN * groups);
+            packedA = buffer("resident_left");
+            packedB = buffer("resident_right");
+            scalesA = buffer("resident_left_scales");
+            scalesB = buffer("resident_right_scales");
           }
           auto stageASlice = [&](Value rS, Value nrS, Value u0) {
             if (packedA) {
@@ -3601,33 +3570,15 @@ struct MatrixLowerer {
       return p.dot.emitError("no cooperative implementation for the selected matrix tile");
     Type accElem = (mode == "exact-i8-conv") ? Type(b.getI32Type())
                                              : Type(b.getF32Type());
-    Value acc = nramBuf(accElem, bm * bn);
-    Value left, right, trans, filter, partial, flags, mapped, stepbuf,
-        prefixbuf, scales, expScratch, biasBuf;
     Type inElem = carrierElemType(p.dot.getOperand(0));
-    if (mode == "wram-conv" || mode == "exact-i8-conv" || mode == "f32-outer") {
-      left = nramBuf(inElem, bm * bk);
-      right = nramBuf(inElem, bk * bn);
-      if (mode != "f32-outer") {
-        trans = nramBuf(inElem, bk * bn);
-        filter = wramBuf(inElem, bk * bn);
-      }
-      if (mode == "exact-i8-conv")
-        partial = nramBuf(b.getF32Type(), bm * bn);
-    }
-    if (hasBf16Guard)
-      flags = nramBuf(b.getBF16Type(), bk * bn);
-    if (isWindow) {
-      mapped = nramBuf(b.getF32Type(), bk * bn);
-      stepbuf = nramBuf(b.getF32Type(), bk);
-      prefixbuf = nramBuf(b.getF32Type(), bk);
-      scales = nramBuf(b.getF32Type(), bk);
-      expScratch = nramBuf(b.getF32Type(), std::max<int64_t>(bk, 64));
-    }
+    Value acc=buffer("accumulators"), left=buffer("left",inElem), right=buffer("right",inElem),
+      trans=buffer("transposed",inElem),filter=buffer("filters",inElem),partial=buffer("partial"),
+      flags=buffer("guard"),mapped=buffer("mapped"),stepbuf=buffer("steps"),prefixbuf=buffer("prefix"),
+      scales=buffer("scales"),expScratch=buffer("exp_scratch"),biasBuf;
     if (writeback == "pitched-dma") {
       for (auto &ep : epilogue)
         if (ep.kind == "add_columns")
-          biasBuf = nramBuf(carrierElemType(ep.bias), bn);
+          biasBuf = buffer(("bias_"+std::to_string(p.slot(ep.bias))), carrierElemType(ep.bias));
     }
 
     Value quantLut;
@@ -3636,7 +3587,7 @@ struct MatrixLowerer {
         if (qSpec->roleLayout ==
                 intentdsl::kir::QuantRoleLayout::BlockScaledPair &&
             qSpec->packBits == 4) {
-          quantLut = nramBuf(b.getI32Type(), 256);
+          quantLut = buffer("lut");
           int32_t vc =
               qSpec->valueCode == intentdsl::kir::QuantValueCode::Fp4E2M1 ? 1
                                                                           : 0;

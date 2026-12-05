@@ -1,3 +1,4 @@
+#include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
 #include "intentdsl/levels/storage/dsa/ir/PlaneStencil.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -479,7 +480,7 @@ void ownerSupply(Unit &u) {
       auto caps = p.services.get<dsa::LocalSupply>();
       if (failed(dsa::ownerVectors(fn, true,
                                    std::min(caps->budget, caps->capacity))) ||
-          failed(dsa::scheduleOwners(fn, p, true)))
+          failed(dsa::scheduleOwners(fn, p, true)) || failed(dsa::bindLocalMemory(fn,p,true)))
         return llvm::createStringError("invalid ordered storage schedule");
       return llvm::Error::success();
     };

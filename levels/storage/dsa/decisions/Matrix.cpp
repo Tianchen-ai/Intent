@@ -1,3 +1,4 @@
+#include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
 #include "intentdsl/levels/storage/dsa/ir/Matrix.h"
 #include "mlir/IR/PatternMatch.h"
 #include <climits>
@@ -457,6 +458,7 @@ void matrixSupply(Unit &u) {
     if (failed(dsa::scheduleMatrixPanels(
             a, *panel, *p.services.get<dsa::MatrixStorage>(), true)))
       return llvm::createStringError("cannot schedule matrix transfers");
+    if(failed(dsa::bindLocalMemory(a.fn,p,true)))return llvm::createStringError("invalid matrix buffers");
     op->removeAttr("dsa.matrix_choice");
     return llvm::Error::success();
   };

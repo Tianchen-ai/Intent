@@ -1,3 +1,4 @@
+#include "Buffers.h"
 #include "../capabilities/VectorMath.h"
 #include "intentdsl/levels/storage/dsa/ir/PlaneStencil.h"
 #include "Rows.h"
@@ -34,6 +35,7 @@ struct OrderedLowerer {
   Operation &space;
   OpBuilder b;
   Location loc;
+  Buffers buffer{fn,b};
   Operation *constAnchor = nullptr;
   llvm::DenseMap<int64_t, Value> constI64Map;
   Value symGrid, symTaskId, symTaskDim;

@@ -1,3 +1,4 @@
+#include "Buffers.h"
 #include "Rows.h"
 #include "../capabilities/SegmentGather.h"
 #include "intentdsl/levels/storage/dsa/ir/Broadcast.h"
@@ -128,6 +129,7 @@ struct RowLowerer {
   const TargetProfile &profile;
   OpBuilder b;
   Location loc;
+  Buffers buffer{fn,b};
   DictionaryAttr layout;
   bool resident = false;
   bool independent = false;
