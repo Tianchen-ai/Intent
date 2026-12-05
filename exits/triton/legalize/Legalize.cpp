@@ -20,13 +20,13 @@ LogicalResult verifyMatrixExit(func::FuncOp fn,const compilerinfra::TargetProfil
   if (!cap || fn->hasAttr("triton_src.tma") != cap->permitTma)
     return fn.emitError("invalid Triton transfer capability");
   return intentdsl::block::verifyScaleDispatch(
-      fn, profile, "triton_src", cap->scaledMma ? "mx" : "bf16");
+      fn, profile, "triton_src");
 }
 struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Legalize)
-  bool tma = false, scaledMma = false;
+  bool tma = false;
   Legalize() = default;
-  Legalize(bool tma, bool scaledMma) : tma(tma), scaledMma(scaledMma) {}
+  explicit Legalize(bool tma) : tma(tma) {}
   void runOnOperation() final {
     getContext().getOrLoadDialect<intentdsl::itsrc::ItsrcDialect>();
     auto entryFn = *getOperation().getOps<func::FuncOp>().begin();
@@ -119,17 +119,10 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       OperationState add(store->getLoc(),"triton_src.bin_add");add.addOperands(body->getArgument(0));b.create(add);
       store->erase();count->erase();
     });
-    for(auto fn:getOperation().getOps<func::FuncOp>())if(intentdsl::kir::matrixDomain(fn)){
-      intentdsl::block::MatrixAccess p(fn);
-      if(p.dot.getName().stripDialect()=="scaled_contract"){
-        intentdsl::block::formScaleDispatch(p.dot, scaledMma ? "mx" : "bf16");
-      }
-    }
   }
 };
 void legalize(OpPassManager &pm, const compilerinfra::TargetProfile &profile) {
   auto cap = profile.services.get<intentdsl::itsrc::TritonTarget>();
-  pm.addPass(std::make_unique<Legalize>(cap && cap->permitTma,
-                                        cap && cap->scaledMma));
+  pm.addPass(std::make_unique<Legalize>(cap && cap->permitTma));
 }
 } // namespace CI_UNIT_NAMESPACE

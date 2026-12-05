@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/ScaleDispatch.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "mlir/IR/PatternMatch.h"
@@ -217,6 +218,7 @@ void registerContraction(Unit &u) {
     }
     if (const auto *matched = block::findMatrixTile(op, tile.asArrayRef(), p))
       op->setAttr("block.native_row", b.getStringAttr(matched->native));
+    if(auto caps=p.services.get<block::MatrixTarget>())block::planScaledPanels(fn,*caps);
     op->removeAttr("block.contraction");
     return llvm::Error::success();
   };

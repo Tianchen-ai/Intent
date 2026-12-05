@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/ScaledProduct.h"
 #include "../capabilities/Target.h"
 #include "compilerinfra/Assembly.h"
 #include "compilerinfra/Proofs.h"
@@ -560,32 +561,17 @@ Value tritonScaledPanels(Tiles &t, MatrixAccess &p) {
   auto &b = t.b;
   auto loc = t.loc;
   if (p.dot.getName().stripDialect() == "quant_contract") {
-    const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
-    if (!spec ||
-        spec->roleLayout != intentdsl::kir::QuantRoleLayout::BlockScaledPair ||
-        spec->valueCode != intentdsl::kir::QuantValueCode::Fp4E2M1 ||
-        spec->scaleCode != intentdsl::kir::QuantScaleCode::E8M0 ||
-        spec->packFactor != 2 || spec->blockElements != 32)
-      return {};
+    auto range=p.dot.getAttrOfType<DenseI64ArrayAttr>("block.packed_scale_interval");
+    if(!range)return {};
+    const auto *spec=intentdsl::kir::quantFormatSpec(p.dot);
     int64_t m = p.tile[0], n = p.tile[1], k = p.tile[2];
     int64_t totalM = p.shape[0], totalN = p.shape[1], totalK = p.shape[2];
-    if (k < 32 || k % 32 != 0 || totalK <= 0 || totalK % k != 0)
-      return {};
     int64_t g = k / 32, kBytes = k / 2;
     int64_t totalGroups = totalK / 32, totalKBytes = totalK / 2;
-    if (totalGroups <= 0 || totalGroups > 256 ||
-        !llvm::isPowerOf2_64(totalGroups))
-      return {};
     bool allowTma = t.fn->hasAttr("triton_src.tma");
     Value a = p.dot.getOperand(0), sa = p.dot.getOperand(1),
           rhs = p.dot.getOperand(2);
     intentdsl::kir::RightScale scale(p.dot);
-    auto castTo = [&](StringRef opName, Value v, Type e) {
-      OperationState st(loc, opName);
-      st.addOperands(v);
-      st.addTypes(cast<RankedTensorType>(v.getType()).clone(e));
-      return b.create(st)->getResult(0);
-    };
     auto lit = [&](int64_t val, Type ty) {
       return t.like(
           b.create<arith::ConstantOp>(loc, b.getIntegerAttr(t.elem(ty), val)),
@@ -649,24 +635,8 @@ Value tritonScaledPanels(Tiles &t, MatrixAccess &p) {
           loc, maskAllRS, rawAllRS,
           t.like(biasI8, cast<RankedTensorType>(rawAllRS.getType())));
     }
-    auto inside = [&](Value sTile) {
-      auto count = cast<RankedTensorType>(sTile.getType()).getNumElements();
-      Value codes =
-          castTo("arith.extui", reshapeTile(t, sTile, {count}), b.getI32Type());
-      codes = b.create<arith::AndIOp>(loc, codes, lit(255, codes.getType()));
-      return b.create<arith::AndIOp>(
-          loc,
-          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge,
-                                  t.reduce(codes, "min", 0),
-                                  b.create<arith::ConstantIntOp>(loc, 2, 32)),
-          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
-                                  t.reduce(codes, "max", 0),
-                                  b.create<arith::ConstantIntOp>(loc, 253, 32)));
-    };
-    Value validScales =
-        b.create<arith::AndIOp>(loc, inside(allLS), inside(allRS));
+    auto valid=b.create<arith::AndIOp>(loc,scalesInRange(t,allLS,range,true),scalesInRange(t,allRS,range,true));
     auto matrix = t.shaped({m, n}, b.getF32Type());
-    auto branch = b.create<scf::IfOp>(loc, TypeRange{matrix}, validScales, true);
     auto emitLoop = [&](bool fast) -> Value {
       int64_t stepK = fast ? k : 32;
       int64_t stepG = stepK / 32;
@@ -749,97 +719,12 @@ Value tritonScaledPanels(Tiles &t, MatrixAccess &p) {
                             b.getStringAttr("exits/triton::scaled-mma"))})
                    ->getResult(0);
       } else {
-        Value kk = t.lanes(stepK);
-        Value odd = b.create<arith::RemUIOp>(loc, kk, lit(2, kk.getType()));
-        Value sh1D = castTo(
-            "arith.trunci",
-            b.create<arith::MulIOp>(loc, odd, lit(4, kk.getType())),
-            b.getI32Type());
-        auto decodeFp4 = [&](Value codeI32) {
-          Type ty = codeI32.getType();
-          Type fTy = cast<RankedTensorType>(ty).clone(b.getF32Type());
-          Value s = b.create<arith::AndIOp>(
-              loc, b.create<arith::ShRUIOp>(loc, codeI32, lit(3, ty)), lit(1, ty));
-          Value e = b.create<arith::AndIOp>(
-              loc, b.create<arith::ShRUIOp>(loc, codeI32, lit(1, ty)), lit(3, ty));
-          Value mant = b.create<arith::AndIOp>(loc, codeI32, lit(1, ty));
-          Value isSub = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
-                                                e, lit(0, ty));
-          Value safeShift = b.create<arith::SelectOp>(
-              loc, isSub, lit(0, ty),
-              b.create<arith::SubIOp>(loc, e, lit(1, ty)));
-          Value normDbl = b.create<arith::ShLIOp>(
-              loc, b.create<arith::AddIOp>(loc, mant, lit(2, ty)), safeShift);
-          Value magF = castTo(
-              "arith.sitofp",
-              b.create<arith::SelectOp>(loc, isSub, mant, normDbl),
-              b.getF32Type());
-          Value neg = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, s,
-                                              lit(0, ty));
-          Value halfS = b.create<arith::SelectOp>(
-              loc, neg, t.like(t.scalar(-0.5f), fTy),
-              t.like(t.scalar(0.5f), fTy));
-          return b.create<arith::MulFOp>(loc, halfS, magF);
-        };
-        Value aU32 = castTo("arith.extui", lhsBytes, b.getI32Type());
-        aU32 = b.create<arith::AndIOp>(loc, aU32, lit(255, aU32.getType()));
-        Value aDup = reshapeTile(
-            t,
-            t.op("expand_scale", aU32,
-                 t.shaped({m, stepKBytes, 2}, b.getI32Type()),
-                 {b.getNamedAttr("axis", b.getI64IntegerAttr(2))})
-                ->getResult(0),
-            {m, stepK});
-        Value aNib = b.create<arith::AndIOp>(
-            loc,
-            b.create<arith::ShRUIOp>(loc, aDup, t.like(sh1D, aDup.getType(), 1)),
-            lit(15, aDup.getType()));
-        Value rU32 = castTo("arith.extui", rhsBytes, b.getI32Type());
-        rU32 = b.create<arith::AndIOp>(loc, rU32, lit(255, rU32.getType()));
-        Value rDup = reshapeTile(
-            t,
-            t.op("expand_scale", rU32,
-                 t.shaped({stepKBytes, 2, n}, b.getI32Type()),
-                 {b.getNamedAttr("axis", b.getI64IntegerAttr(1))})
-                ->getResult(0),
-            {stepK, n});
-        Value rNib = b.create<arith::AndIOp>(
-            loc,
-            b.create<arith::ShRUIOp>(loc, rDup, t.like(sh1D, rDup.getType(), 0)),
-            lit(15, rDup.getType()));
-        auto rescaleFp4 = [&](Value valF32, Value sTile, ArrayRef<int64_t> dims,
-                              int axis) {
-          Value codes = castTo("arith.extui", sTile, b.getI32Type());
-          codes = b.create<arith::AndIOp>(loc, codes, lit(255, codes.getType()));
-          Value factor =
-              t.op("e8m0", codes,
-                   cast<RankedTensorType>(sTile.getType()).clone(b.getF32Type()))
-                  ->getResult(0);
-          Value reshaped = reshapeTile(t, valF32, dims);
-          Value scaled =
-              t.op("expand_scale", factor, reshaped.getType(),
-                   {b.getNamedAttr("axis", b.getI64IntegerAttr(axis))})
-                  ->getResult(0);
-          return b.create<arith::MulFOp>(loc, reshaped, scaled);
-        };
-        next = t.dot(
-            reshapeTile(
-                t, rescaleFp4(decodeFp4(aNib), leftScale, {m, stepG, 32}, 2),
-                {m, stepK}),
-            reshapeTile(
-                t, rescaleFp4(decodeFp4(rNib), rightScaleGN, {stepG, 32, n}, 1),
-                {stepK, n}),
-            false, acc);
+        next=decodedProduct(t,lhsBytes,leftScale,rhsBytes,rightScaleGN,acc,stepK,true,false);
       }
       b.create<scf::YieldOp>(loc, next);
       return loop.getResult(0);
     };
-    b.setInsertionPointToStart(branch.thenBlock());
-    b.create<scf::YieldOp>(loc, emitLoop(true));
-    b.setInsertionPointToStart(branch.elseBlock());
-    b.create<scf::YieldOp>(loc, emitLoop(false));
-    b.setInsertionPointAfter(branch);
-    return branch.getResult(0);
+    return guardedProduct(t,valid,matrix,emitLoop);
   }
   auto format = intentdsl::kir::MX8Block{};
   int64_t m = p.tile[0], n = p.tile[1], k = p.tile[2], g = k / format.group;
@@ -854,12 +739,6 @@ Value tritonScaledPanels(Tiles &t, MatrixAccess &p) {
         rhs = p.dot.getOperand(2);
   intentdsl::kir::RightScale scale(p.dot);
 
-  auto castTo = [&](StringRef opName, Value v, Type e) {
-    OperationState st(loc, opName);
-    st.addOperands(v);
-    st.addTypes(cast<RankedTensorType>(v.getType()).clone(e));
-    return b.create(st)->getResult(0);
-  };
   auto cmpLt = [&](Value x, Value bound) {
     return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, x,
                                    t.like(bound, x.getType()));
@@ -947,19 +826,6 @@ Value tritonScaledPanels(Tiles &t, MatrixAccess &p) {
                : t.read(rhs, t.address(rhs, {kkGrp, kkLane, col}, {0, 0, 1}),
                         pairMask(validK, validCol));
 
-  auto inside = [&](Value sTile) {
-    auto count = cast<RankedTensorType>(sTile.getType()).getNumElements();
-    Value codes =
-        castTo("arith.extui", reshapeTile(t, sTile, {count}), b.getI32Type());
-    return b.create<arith::AndIOp>(
-        loc,
-        b.create<arith::CmpIOp>(
-            loc, arith::CmpIPredicate::sge, t.reduce(codes, "min", 0),
-            b.create<arith::ConstantIntOp>(loc, range[0], 32)),
-        b.create<arith::CmpIOp>(
-            loc, arith::CmpIPredicate::slt, t.reduce(codes, "max", 0),
-            b.create<arith::ConstantIntOp>(loc, range[1] + 1, 32)));
-  };
   auto product = [&](bool fast) -> Value {
     if (native && fast)
       return t
@@ -967,39 +833,13 @@ Value tritonScaledPanels(Tiles &t, MatrixAccess &p) {
               {b.getNamedAttr("ci.implementation",
                               b.getStringAttr("exits/triton::scaled-mma"))})
           ->getResult(0);
-    auto rescale = [&](Value x, Value s, ArrayRef<int64_t> dims, int axis) {
-      Value codes = castTo("arith.extui", s, b.getI32Type());
-      Value factor =
-          t.op("e8m0", codes,
-               cast<RankedTensorType>(s.getType()).clone(b.getF32Type()))
-              ->getResult(0);
-      Value val = castTo("arith.extf", reshapeTile(t, x, dims), b.getF32Type());
-      Value scaled = t.op("expand_scale", factor, val.getType(),
-                          {b.getNamedAttr("axis", b.getI64IntegerAttr(axis))})
-                         ->getResult(0);
-      Value out = b.create<arith::MulFOp>(loc, val, scaled);
-      return fast ? castTo("arith.truncf", out, b.getBF16Type()) : out;
-    };
-    return t.dot(
-        reshapeTile(t, rescale(lhs, leftScale, {m, g, format.group}, 2),
-                    {m, k}),
-        reshapeTile(t, rescale(rv, rightScaleGN, {g, format.group, n}, 1),
-                    {k, n}),
-        false, acc);
+    return decodedProduct(t,lhs,leftScale,rv,rightScaleGN,acc,k,false,fast);
   };
   if (dispatch->getAttrOfType<StringAttr>("on_match") == "float32") {
     b.create<scf::YieldOp>(loc, product(false));
   } else {
-    Value validScales =
-        b.create<arith::AndIOp>(loc, inside(leftScale), inside(rightScaleNG));
-    auto branch =
-        b.create<scf::IfOp>(loc, TypeRange{matrix}, validScales, true);
-    b.setInsertionPointToStart(branch.thenBlock());
-    b.create<scf::YieldOp>(loc, product(true));
-    b.setInsertionPointToStart(branch.elseBlock());
-    b.create<scf::YieldOp>(loc, product(false));
-    b.setInsertionPointAfter(branch);
-    b.create<scf::YieldOp>(loc, branch.getResults());
+    Value valid=b.create<arith::AndIOp>(loc,scalesInRange(t,leftScale,range,false),scalesInRange(t,rightScaleNG,range,false));
+    b.create<scf::YieldOp>(loc,guardedProduct(t,valid,matrix,product));
   }
   b.setInsertionPointAfter(loop);
   return loop.getResult(0);

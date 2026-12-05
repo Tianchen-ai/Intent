@@ -251,4 +251,6 @@ defm Matrix : MatrixExpressions<Iblock_Dialect>;
 include "intentdsl/levels/algorithm/kir/ir/Ordered.td"
 defm Ordered : OrderedOwners<Iblock_Dialect>;
 
+include "intentdsl/levels/execution/block/ir/ScaleDispatch.td"
+defm Scale : ScaleDispatch<Iblock_Dialect>;
 defm MatrixPanel : MatrixPanelLoop<Iblock_Dialect>;

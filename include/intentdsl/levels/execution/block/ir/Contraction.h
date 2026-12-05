@@ -18,6 +18,11 @@ struct MatrixTile {
 };
 bool simtF32Contract(mlir::Operation *domain, int64_t depth, const CallFacts &facts);
 struct MatrixTarget {
+  // A target may consume packed groups directly, or require two complete
+  // rectangular arrays. Native MX units can require matching operand formats.
+  enum class ScaledAccess { None, MaskedTiles, CompleteArrays };
+  ScaledAccess scaledAccess = ScaledAccess::None;
+  bool nativeScaledDot = false, mixedScaledDot = false;
   int64_t simtTileFmas = 0;
   int64_t simtFoldFmas = 0;
   std::vector<MatrixTile> tiles;

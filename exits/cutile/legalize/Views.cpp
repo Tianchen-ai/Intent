@@ -89,29 +89,6 @@ std::optional<int64_t> ownerRectangleAxis(Operation *op, func::FuncOp fn) {
     return std::nullopt;
   return pairPos;
 }
-bool isBlockScaledFp4Quant(Operation *op) {
-  if (op->getName().stripDialect() != "quant_contract")
-    return false;
-  const auto *spec = intentdsl::kir::quantFormatSpec(*op);
-  return spec &&
-         spec->roleLayout == intentdsl::kir::QuantRoleLayout::BlockScaledPair &&
-         spec->valueCode == intentdsl::kir::QuantValueCode::Fp4E2M1 &&
-         spec->scaleCode == intentdsl::kir::QuantScaleCode::E8M0;
-}
-DenseI64ArrayAttr adjacentScaleGroups(Operation *op,func::FuncOp fn){
-  int64_t groupSpan = 32;
-  if (const auto *spec = intentdsl::kir::quantFormatSpec(*op))
-    if (spec->roleLayout == intentdsl::kir::QuantRoleLayout::BlockScaledPair)
-      groupSpan = spec->recordBytes;
-  SmallVector<int64_t> slots;
-  for(unsigned pos:{0u,2u}){
-    auto i=cast<BlockArgument>(op->getOperand(pos)).getArgNumber();
-    auto s=fn.getArgAttrOfType<DenseI64ArrayAttr>(i,"block.strides");
-    int axis=pos==0?1:0;
-    if(s && s.size()==3 && s[axis]==groupSpan*s[axis+1])slots.push_back(i);
-  }
-  return Builder(fn.getContext()).getDenseI64ArrayAttr(slots);
-}
 bool rectangularSlab(Operation *op,func::FuncOp fn){
   auto arg=dyn_cast<BlockArgument>(op->getOperand(0));
   auto owner=fn->getAttrOfType<IntegerAttr>("kir.owner_axis");
@@ -452,9 +429,9 @@ bool tileLoadStorePermitsTma(Value viewArg, func::FuncOp fn,
 }
 struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Lower)
-  bool tma, scaledMma;
+  bool tma;
   intentdsl::CallFacts facts;
-  Lower(const intentdsl::cutile::ArrayIndices &indices,const intentdsl::CallFacts &f) : tma(indices.permitTma),scaledMma(indices.scaledMma),facts(f) {}
+  Lower(const intentdsl::cutile::ArrayIndices &indices,const intentdsl::CallFacts &f) : tma(indices.permitTma),facts(f) {}
   void runOnOperation() final {
     auto fn=*getOperation().getOps<func::FuncOp>().begin();
     if(tma)fn->setAttr("ct_src.tma",UnitAttr::get(fn.getContext()));
@@ -514,11 +491,6 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
         if (ownerRectPermitsTma(op, fn, facts, tma))
           s.addAttribute("ct_src.owner_tma", b.getUnitAttr());
       }
-      if (code == "scaled_contract" || isBlockScaledFp4Quant(op)) {
-        s.addAttribute("ct_src.flat_groups", adjacentScaleGroups(op, fn));
-        if (code == "quant_contract" && scaledMma)
-          s.addAttribute("ct_src.scaled_mma", b.getUnitAttr());
-      }
       if (code == "sum_columns") {
         auto extent = op->getAttrOfType<IntegerAttr>("extent").getInt();
         s.addAttribute(
@@ -559,7 +531,6 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
       for (auto &region : op->getRegions())
         s.addRegion()->takeBody(region);
       auto *lowered=b.create(s);
-      if(code=="scaled_contract")intentdsl::block::formScaleDispatch(*lowered,scaledMma?"mx":"bf16");
       op->replaceAllUsesWith(lowered);
       op->erase();
     });
@@ -826,19 +797,12 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
     }
     else if(intentdsl::kir::matrixDomain(fn)){
       intentdsl::block::MatrixAccess p(fn);
-      if(auto flat=p.dot.getAttrOfType<DenseI64ArrayAttr>("ct_src.flat_groups")){
+      if(auto flat=p.dot.getAttrOfType<DenseI64ArrayAttr>("block.flat_groups")){
         bool canUseFlat = true;
         int64_t packedK = p.shape[2];
         if (p.dot.getName().stripDialect() == "quant_contract") {
           const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
-          int64_t totalGroups = p.shape[2] / 32;
-          canUseFlat = spec && spec->packFactor == 2 && p.tile[2] >= 32 &&
-                       p.tile[2] % 32 == 0 && p.shape[0] > 0 &&
-                       p.shape[0] % p.tile[0] == 0 && p.shape[1] > 0 &&
-                       p.shape[1] % p.tile[1] == 0 && p.shape[2] > 0 &&
-                       p.shape[2] % p.tile[2] == 0 && totalGroups > 0 &&
-                       totalGroups <= 256 &&
-                       llvm::isPowerOf2_64(totalGroups) && flat.size() == 2;
+          canUseFlat=p.dot.hasAttr("block.packed_scale_interval");
           if (canUseFlat)
             packedK = p.shape[2] / spec->packFactor;
         }
@@ -1812,24 +1776,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
     return success(!result.wasInterrupted());
   }
   if (intentdsl::kir::matrixDomain(matrix)) {
-    if (failed(intentdsl::block::verifyScaleDispatch(
-            matrix, profile, "ct_src",
-            profile.services.get<intentdsl::cutile::ArrayIndices>()->scaledMma
-                ? "mx"
-                : "bf16")))
-      return failure();
-    return success(!matrix.walk([&](Operation *op){
-      if (op->getName().getStringRef() == "ct_src.scaled_contract")
-        return op->getAttr("ct_src.flat_groups") != adjacentScaleGroups(op, matrix)
-                   ? WalkResult::interrupt()
-                   : WalkResult::advance();
-      if (isBlockScaledFp4Quant(op))
-        return (op->getAttr("ct_src.flat_groups") !=
-                    adjacentScaleGroups(op, matrix) ||
-                op->hasAttr("ct_src.scaled_mma") != arrayCap->scaledMma)
-                   ? WalkResult::interrupt()
-                   : WalkResult::advance();
-      return WalkResult::advance();}).wasInterrupted());
+    return intentdsl::block::verifyScaleDispatch(matrix,profile,"ct_src");
   }
   if (failed(intentdsl::verifyMapping(module, profile, "ct_src")))
     return failure();

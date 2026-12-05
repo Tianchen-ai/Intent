@@ -99,6 +99,8 @@ capabilities(const llvm::json::Object &options) {
   table->globalAtomicBins=true;
   auto matrix=std::make_shared<intentdsl::block::MatrixTarget>();
   matrix->estimate="exits/cutile::matrix-issues";
+  matrix->scaledAccess=intentdsl::block::MatrixTarget::ScaledAccess::CompleteArrays;
+  matrix->nativeScaledDot=indices->scaledMma;
   matrix->structured.scaledE5M2=true;
   matrix->structured.sparsePanels=true;
   matrix->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);

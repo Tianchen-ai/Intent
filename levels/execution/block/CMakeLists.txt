@@ -10,7 +10,7 @@ foreach(strategy IN LISTS strategies)
 endforeach()
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/Strategies.inc"
      CONTENT "@declarations@\nstatic void registerStrategies(compilerinfra::Unit &unit) {\n@calls@}\n" @ONLY)
-compilerinfra_unit(SOURCES transforms/RowProgram.cpp transforms/MatrixProgram.cpp transforms/EncodedPanels.cpp transforms/OwnerProgram.cpp transforms/OwnerTiles.cpp transforms/KeyedFold.cpp transforms/FoldTiles.cpp transforms/FoldStripes.cpp
+compilerinfra_unit(SOURCES transforms/ScaledProduct.cpp transforms/ScaledPanels.cpp transforms/RowProgram.cpp transforms/MatrixProgram.cpp transforms/EncodedPanels.cpp transforms/OwnerProgram.cpp transforms/OwnerTiles.cpp transforms/KeyedFold.cpp transforms/FoldTiles.cpp transforms/FoldStripes.cpp
   cost/Tiles.cpp cost/Ordered.cpp cost/Contraction.cpp ir/Dialect.cpp analysis/VerifyTiles.cpp analysis/Contraction.cpp analysis/SharedReads.cpp analysis/FoldIssue.cpp analysis/Verify.cpp lowering/Boundaries.cpp decisions/Resident.cpp ${strategies} transforms/Realize.cpp transforms/Normalize.cpp transforms/OnlineReduction.cpp transforms/ForwardOwners.cpp transforms/GroupReads.cpp
   transforms/OwnerCandidates.cpp transforms/ColumnFold.cpp
   LINK_LIBRARIES ${parent}

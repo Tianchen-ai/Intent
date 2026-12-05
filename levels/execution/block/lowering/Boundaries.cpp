@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/ScaleDispatch.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -301,7 +302,7 @@ void bind(Unit &unit) {
             if(auto fn=*m.getOps<func::FuncOp>().begin();intentdsl::kir::matrixDomain(fn)){
               auto &region=fn.front().front();
               if(phase=="realized" || phase=="normalized")
-                return intentdsl::block::verifyTiledMatrix(fn, profile,
+                return intentdsl::block::verifyScaleDispatch(fn, profile,
                                                            "block");
               if(region.hasAttr("block.output_tile") || region.hasAttr("block.contraction")!=(phase=="decided"))
                 return region.emitError("contraction at incorrect decision boundary"),failure();
