@@ -29,6 +29,8 @@ static void stencilMemory(LocalMemory &b, const PlaneStencilPlan &p) {
   broadcastRows(b, h);
   int64_t inputPitch = llvm::alignTo(128 + (h + 2 * p.padH) * w, 64),
           outputPitch = llvm::alignTo(h * w + 64, 64);
+  const int64_t center = 64 + p.padH * w;
+  b.extent("plane_center", center);
   b.extent("input_pitch", inputPitch);
   b.extent("output_pitch", outputPitch);
   b.extent("plane_lanes", llvm::alignTo(h * w, 64));
@@ -45,7 +47,9 @@ static void stencilMemory(LocalMemory &b, const PlaneStencilPlan &p) {
     int64_t length = std::max<int64_t>(0, tap.ohHi - tap.ohLo) * w;
     auto rem = length % 64;
     lanes.push_back(b.getDenseI64ArrayAttr(
-        {length - rem, rem, int64_t(llvm::alignTo(length, 64))}));
+        {length - rem, rem, int64_t(llvm::alignTo(length, 64)),
+         length ? center + (tap.ohLo + tap.dh) * w + tap.dw : 0,
+         length ? tap.ohLo * w : 0}));
     if (tap.ohLo >= tap.ohHi || tap.owLo >= tap.owHi)
       continue;
     auto win = std::make_pair(tap.owLo, tap.owHi);

@@ -48,6 +48,7 @@ bool isSum(Operation &op) {
   return op.getName().getStringRef() == "dsa.reduce" &&
          op.getAttr("algebra") == StringAttr::get(op.getContext(), "sum");
 }
+constexpr int64_t reductionSlotElements = 32;
 LogicalResult planPhase(Operation &phase, int64_t maxStageSlots, bool wide,
                         bool install) {
   auto &body = phase.getRegion(1).front();
@@ -175,7 +176,8 @@ LogicalResult planPhase(Operation &phase, int64_t maxStageSlots, bool wide,
     }
 
     if (isSum(inst) && numRowSums >= 2 && maxStageSlots >= 2) {
-      slots[&inst] = b.getI64IntegerAttr(stagedSums.size());
+      slots[&inst] =
+          b.getI64IntegerAttr(stagedSums.size() * reductionSlotElements);
       stagedSums.push_back(&inst);
     }
   }
@@ -198,7 +200,7 @@ LogicalResult planPhase(Operation &phase, int64_t maxStageSlots, bool wide,
         !flag("dsa.stage_direct", writes.contains(&op)) ||
         !flag("dsa.after_reductions", after.contains(&op)) ||
         !flag("dsa.finish_reductions", flush.contains(&op)) ||
-        !field(op, "dsa.sum_slot", slots.lookup(&op)))
+        !field(op, "dsa.sum_offset", slots.lookup(&op)))
       return op.emitError("invalid row reduction or publication schedule");
   }
   return success();
@@ -275,7 +277,7 @@ LogicalResult rowSweeps(func::FuncOp fn, const CallFacts &facts, bool install) {
   bool wide = layout.getAs<BoolAttr>("group_temporaries").getValue();
   auto walk = fn.walk([&](Operation *op) {
     if (op->getName().getStringRef() == "dsa.phase" &&
-        failed(planPhase(*op, minPitch / 32, wide, install)))
+        failed(planPhase(*op, minPitch / reductionSlotElements, wide, install)))
       return WalkResult::interrupt();
     return WalkResult::advance();
   });

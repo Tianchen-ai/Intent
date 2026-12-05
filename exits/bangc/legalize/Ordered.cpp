@@ -3183,8 +3183,8 @@ struct OrderedLowerer {
         if (kind == "slice_read" || write) {
           Value base = op.getOperand(write ? 1 : 0);
           int64_t axis = op.getAttrOfType<IntegerAttr>("axis").getInt();
-          if (op.getAttrOfType<StringAttr>("dsa.cached_access") ==
-              "read_cached_row") {
+          if (op.getAttr("dsa.cached_access") ==
+              b.getStringAttr("read_cached_row")) {
             st.env[v] = st.rowCacheF32;
             continue;
           }
@@ -3351,10 +3351,10 @@ struct OrderedLowerer {
     auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
     auto &bb = space.getRegion(0).front();
     unsigned na = axes.size();
-    int64_t H = plan.H, W = plan.W, padH = plan.padH;
+    int64_t H = plan.H, W = plan.W;
     int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
     int64_t numPlanes = owners / (H * W);
-    int64_t leadFloats = 64;
+    int64_t center = buffer.extent("plane_center");
     int64_t xPadStride = buffer.extent("input_pitch"),
             outStride = buffer.extent("output_pitch"),
             alignedHW = buffer.extent("plane_lanes");
@@ -3379,8 +3379,8 @@ struct OrderedLowerer {
     }
     Value winAccBuf = buffer("window_accumulator");
     // Zero-fill padded ping-pong input borders and initialize masks once per core.
-    fillVec(xPadStorage, cI64(2 * xPadStride), cF32(0.0f));
-    fillVec(outStorage, cI64(2 * outStride), cF32(0.0f));
+    fillVec(xPadStorage, cI64(buffer.size("input_planes")), cF32(0.0f));
+    fillVec(outStorage, cI64(buffer.size("output_planes")), cF32(0.0f));
     sync("compute");
 
     for (auto [pw, mBuf] : llvm::zip(partialWins, winMasks)) {
@@ -3466,7 +3466,7 @@ struct OrderedLowerer {
     auto xCenterSlot = [&](Value bufIdx) {
       Value off = b.create<arith::AddIOp>(
           loc, b.create<arith::MulIOp>(loc, bufIdx, cI64(xPadStride)),
-          cI64(leadFloats + padH * W));
+          cI64(center));
       return makeAddr(xPadStorage, {off}, {cI64(1)}, 1);
     };
     auto outSlot = [&](Value bufIdx) {
@@ -3568,14 +3568,12 @@ struct OrderedLowerer {
               auto span =
                   cast<DenseI64ArrayAttr>(buffer.list("tap_lanes")[tp.k]);
               auto full64 = span[0], rem64 = span[1], alignedLanes = span[2];
-              int64_t relSrc =
-                  leadFloats + (tp.ohLo + padH + tp.dh) * W + tp.dw;
+              int64_t relSrc = span[3];
               Value srcPtr = makeAddr(
                   xPadStorage,
                   {b.create<arith::AddIOp>(loc, curXBaseOff, cI64(relSrc))},
                   {cI64(1)}, 1);
-              Value dstPtr =
-                  makeAddr(targetAcc, {cI64(tp.ohLo * W)}, {cI64(1)}, 1);
+              Value dstPtr = makeAddr(targetAcc, {cI64(span[4])}, {cI64(1)}, 1);
               if (overwrite) {
                 makeOp("vec_scalar",
                        {dstPtr, srcPtr, wScalar, cI64(alignedLanes)}, {},
@@ -3858,7 +3856,6 @@ struct OrderedLowerer {
       int64_t slabElems = 0;
       if (st.slabLocal) {
         Value a0 = fn.getArgument(0);
-        Type slabElem = cast<MemRefType>(a0.getType()).getElementType();
         slabElems = buffer.size("slab");
         slabGlobal = makeAddr(
             a0, {owner}, {cI64(dimAttr(a0, "block.strides", 0))}, 0);

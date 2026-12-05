@@ -149,7 +149,6 @@ struct RowLowerer {
   Value histogramRaw, histogramKeys, histogramFilters, histogramAxis;
   llvm::DenseMap<Value, Value> localBroadcasts;
   int64_t boundRows = 0, boundColumns = 0;
-  int64_t widthMultiple = 0;
   bool fullMembers = false, fullColumns = false;
   Value symM, symN, symGrid, symTaskId, symTaskDim, symR, symB, symEB, symW,
       symP, symBytes;
@@ -171,7 +170,6 @@ struct RowLowerer {
       multiMember = bounds.contains("multiple_members");
       boundRows = bounds.getAs<IntegerAttr>("rows").getInt();
       boundColumns = bounds.getAs<IntegerAttr>("columns").getInt();
-      widthMultiple = bounds.getAs<IntegerAttr>("width_multiple").getInt();
     }
   }
 
@@ -1726,16 +1724,14 @@ struct RowLowerer {
                            groupedShift));
             StringRef alg = prim == "row_sum" ? "sum" : "max_num";
             Value inPtr = getVal(inst.getOperand(0));
-            if (auto slot = inst.getAttrOfType<IntegerAttr>("dsa.sum_slot")) {
-              int64_t slotIdx = slot.getInt();
+            if (auto slot = inst.getAttrOfType<IntegerAttr>("dsa.sum_offset")) {
+              int64_t offset = slot.getInt();
               Value slotScratch =
-                  slotIdx == 0
-                      ? scratch
-                      : makeAddr(
-                            scratch,
-                            {b.create<arith::MulIOp>(loc, members,
-                                                     cI64(slotIdx * 32))},
-                            {cI64(1)}, 1);
+                  offset == 0 ? scratch
+                              : makeAddr(scratch,
+                                         {b.create<arith::MulIOp>(
+                                             loc, members, cI64(offset))},
+                                         {cI64(1)}, 1);
               makeOp("row_reduce",
                      {outSlice, slotScratch, inPtr, members, symP, live}, {},
                      {b.getNamedAttr("algebra", b.getStringAttr("sum")),

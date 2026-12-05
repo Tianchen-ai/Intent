@@ -665,13 +665,13 @@ LogicalResult scheduleStreams(func::FuncOp fn,
       int64_t next = 0;
       for (Operation *op : scheduled[loop]) {
         auto cached = op->getAttrOfType<StringAttr>("dsa.cached_access");
-        if (cached == "reuse_shift" || cached == "reuse_exp" ||
-            cached == "write_exp" || cached == "read_cached_row")
+        if (cached && (cached == "reuse_shift" || cached == "reuse_exp" ||
+                       cached == "write_exp" || cached == "read_cached_row"))
           continue;
         if (auto ext = dyn_cast<arith::ExtFOp>(op)) {
           auto *src = ext.getIn().getDefiningOp();
-          if (src && src->getAttrOfType<StringAttr>("dsa.cached_access") ==
-                         "read_cached_row")
+          if (src && src->getAttr("dsa.cached_access") ==
+                         b.getStringAttr("read_cached_row"))
             continue;
         }
         if (auto iff = dyn_cast<scf::IfOp>(op);

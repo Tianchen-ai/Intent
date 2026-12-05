@@ -407,7 +407,6 @@ struct MatrixLowerer {
               .getAttrOfType<IntegerAttr>("dsa.groups_per_panel")
               .getInt();
       int64_t panelRecBytes = buffer.extent("record_pitch");
-      int64_t panelElems = groupsPerPanel * spec->blockElements;
       int64_t convK = buffer.extent("convolution_depth");
 
       Value aRawBuf = buffer("packed_left");
@@ -664,7 +663,7 @@ struct MatrixLowerer {
               }
               Value zeroHalf = b.create<arith::ConstantOp>(
                   loc, b.getZeroAttr(b.getF16Type()));
-              if (panelElems < convK) {
+              if (buffer.hasLayout("padded_decode")) {
                 fillVec(leftF16, cI64(bm * convK), zeroHalf);
                 fillVec(transF16, cI64(bn * convK), zeroHalf);
               } else {
@@ -1914,9 +1913,7 @@ struct MatrixLowerer {
       Value sA1 = buffer("shared_left", inElem);
       Value sB0 = buffer("shared_right", inElem);
       Value sB1 = buffer("shared_right", inElem);
-      Value sBt = (rhsMode != "filter-major-dma")
-                      ? buffer("shared_transpose", inElem)
-                      : Value{};
+      Value sBt = buffer("shared_transpose", inElem);
       SmallVector<Value> flt, acc;
       for (int64_t u = 0; u < banks; ++u)
         flt.push_back(buffer("filters", inElem));
@@ -1924,7 +1921,7 @@ struct MatrixLowerer {
         acc.push_back(buffer("accumulators"));
       Value left0 = buffer("left", inElem);
       Value left1 = buffer("left", inElem);
-      Value partial = (mode == "exact-i8-conv") ? buffer("partial") : Value{};
+      Value partial = buffer("partial");
       Value magSc = buffer("magnitude");
       Value flgSc = buffer("guard");
       Value transSub = buffer("transpose_guard");
@@ -2144,13 +2141,13 @@ struct MatrixLowerer {
         Value rem = b.create<arith::RemSIOp>(loc, cjob, cI64(tilesPerBatch));
         Value crIdx = b.create<arith::DivSIOp>(loc, rem, cI64(cnb));
         Value ccIdx =
-            (!isRagged && cnb > 1)
+            buffer.hasLayout("diagonal_order")
                 ? b.create<arith::RemSIOp>(
-                      loc,
-                      b.create<arith::AddIOp>(
-                          loc, b.create<arith::RemSIOp>(loc, rem, cI64(cnb)),
-                          crIdx),
-                      cI64(cnb))
+                       loc,
+                       b.create<arith::AddIOp>(
+                           loc, b.create<arith::RemSIOp>(loc, rem, cI64(cnb)),
+                           crIdx),
+                       cI64(cnb))
                       .getResult()
                 : b.create<arith::RemSIOp>(loc, rem, cI64(cnb)).getResult();
         Value crInit = b.create<arith::MulIOp>(loc, crIdx, cI64(CM));
@@ -2538,7 +2535,7 @@ struct MatrixLowerer {
         int64_t groups = shapeK / spec->blockElements;
         int64_t groupsPerPanel =
             setup.getAttrOfType<IntegerAttr>("dsa.groups_per_panel").getInt();
-        int64_t panelElems = groupsPerPanel * spec->blockElements;
+        int64_t panelElems = buffer.extent("decoded_lanes");
         int64_t convK = buffer.extent("convolution_depth");
         if (groupsPerPanel) {
           const int64_t
@@ -2584,7 +2581,7 @@ struct MatrixLowerer {
 
           Value isMpuInit = makeOp("is_mpu", {}, {b.getI1Type()})->getResult(0);
           ifThen(b.create<arith::XOrIOp>(loc, isMpuInit, cI1(true)), [&]() {
-            if (panelElems < convK) {
+            if (buffer.hasLayout("padded_decode")) {
               // Each IPU owns HM rows in both shared panels. Pitched copies
               // below update only decoded lanes, so zero the padding once.
               auto core = b.create<arith::AndIOp>(loc, makeSym("coreId"), cI64(3));
@@ -2817,13 +2814,14 @@ struct MatrixLowerer {
                 b.create<arith::RemSIOp>(loc, cjob, cI64(tilesPerBatch));
             Value crIdx = b.create<arith::DivSIOp>(loc, rem, cI64(cnb));
             Value ccIdx =
-                (cnb > 1)
+                buffer.hasLayout("diagonal_order")
                     ? b.create<arith::RemSIOp>(
-                          loc,
-                          b.create<arith::AddIOp>(
-                              loc, b.create<arith::RemSIOp>(loc, rem, cI64(cnb)),
-                              crIdx),
-                          cI64(cnb))
+                           loc,
+                           b.create<arith::AddIOp>(
+                               loc,
+                               b.create<arith::RemSIOp>(loc, rem, cI64(cnb)),
+                               crIdx),
+                           cI64(cnb))
                           .getResult()
                     : b.create<arith::RemSIOp>(loc, rem, cI64(cnb)).getResult();
             Value cr = b.create<arith::MulIOp>(loc, crIdx, cI64(CM));
@@ -2982,7 +2980,7 @@ struct MatrixLowerer {
                               loc, coreId, cI64(HM * convK));
                           auto publish = [&](Value panel, Value decoded) {
                             Value dst = makeAddr(panel, {sOff}, {cI64(1)}, 4);
-                            if (convK == panelElems)
+                            if (!buffer.hasLayout("padded_decode"))
                               memcpy1D(dst, decoded, cI64(HM * convK), "NRAM2SRAM");
                             else
                               memcpy2D(dst, decoded, cI64(panelElems), cI64(convK),
@@ -3550,8 +3548,6 @@ struct MatrixLowerer {
 
     if (coreTile)
       return p.dot.emitError("no cooperative implementation for the selected matrix tile");
-    Type accElem = (mode == "exact-i8-conv") ? Type(b.getI32Type())
-                                             : Type(b.getF32Type());
     Type inElem = carrierElemType(p.dot.getOperand(0));
     Value acc = buffer("accumulators"), left = buffer("left", inElem),
           right = buffer("right", inElem), trans = buffer("transposed", inElem),

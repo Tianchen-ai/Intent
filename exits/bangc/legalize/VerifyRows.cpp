@@ -133,55 +133,60 @@ LogicalResult verifyAbi(func::FuncOp fn) {
 
 // The storage boundary has checked the footprint. Here check only that the
 // terminal declarations implement the supplied memref types and multiplicities.
+// The terminal declares concrete storage using a pointer and an element
+// count. Signed and unsigned integer carriers share a physical storage type.
 static LogicalResult verifyBufferBindings(func::FuncOp fn) {
   auto plan = fn->getAttrOfType<DictionaryAttr>("dsa.buffers");
   if (!plan)
     return fn.emitError("missing supplied buffer types");
-  DenseMap<Attribute, int64_t> bound;
+  Builder b(fn.getContext());
+  auto declaration = [&](int64_t count, Type element, Attribute space) {
+    if (auto i = dyn_cast<IntegerType>(element))
+      element = b.getIntegerType(i.getWidth());
+    return MemRefType::get({count}, element, AffineMap{}, space);
+  };
+  DenseMap<Type, int64_t> remaining;
+  for (auto entry : plan) {
+    auto attr = dyn_cast<TypeAttr>(entry.getValue());
+    auto type = attr ? dyn_cast<MemRefType>(attr.getValue()) : MemRefType{};
+    if (!type || type.getRank() != 2 || !type.hasStaticShape())
+      return fn.emitError("invalid supplied buffer type");
+    auto space = dyn_cast_or_null<StringAttr>(type.getMemorySpace());
+    if (!space ||
+        (space != "private" && space != "weights" && space != "shared"))
+      return fn.emitError("unknown supplied buffer address space");
+    auto id = b.getI32IntegerAttr(space == "private"   ? 1
+                                  : space == "weights" ? 3
+                                                       : 4);
+    remaining[declaration(type.getDimSize(1), type.getElementType(), id)] +=
+        type.getDimSize(0);
+  }
   auto walk = fn.walk([&](Operation *op) {
     auto name = op->getName().getStringRef();
-    StringRef space;
-    if (name == "bangc_src.nram_buffer")
-      space = "private";
-    else if (name == "bangc_src.wram_buffer")
-      space = "weights";
-    else if (name == "bangc_src.sram_buffer")
-      space = "shared";
-    else
+    int id = name == "bangc_src.nram_buffer"   ? 1
+             : name == "bangc_src.wram_buffer" ? 3
+             : name == "bangc_src.sram_buffer" ? 4
+                                               : 0;
+    if (!id)
       return WalkResult::advance();
-    auto role = op->getAttrOfType<StringAttr>("dsa.buffer");
-    auto attr = role ? plan.getAs<TypeAttr>(role.getValue()) : TypeAttr{};
-    auto type = attr ? dyn_cast<MemRefType>(attr.getValue()) : MemRefType{};
-    auto elements = op->getAttrOfType<IntegerAttr>("elements");
-    auto actual = dyn_cast<MemRefType>(op->getResult(0).getType());
-    if (!type || type.getRank() != 2 || !actual || !elements ||
-        type.getMemorySpace() != StringAttr::get(fn.getContext(), space) ||
-        actual.getMemorySpaceAsInt() != (space == "private"   ? 1u
-                                         : space == "weights" ? 3u
-                                                              : 4u) ||
-        elements.getInt() != type.getDimSize(1) ||
-        !(actual.getElementType() == type.getElementType() ||
-          (isa<IntegerType>(actual.getElementType()) &&
-           isa<IntegerType>(type.getElementType()) &&
-           actual.getElementTypeBitWidth() == type.getElementTypeBitWidth())) ||
-        ++bound[role] > type.getDimSize(0)) {
-      op->emitError("declaration disagrees with supplied buffer ") << role;
+    auto ptr = dyn_cast<MemRefType>(op->getResult(0).getType());
+    auto n = op->getAttrOfType<IntegerAttr>("elements");
+    if (!n || !ptr || ptr.getMemorySpace() != b.getI32IntegerAttr(id) ||
+        --remaining[declaration(n.getInt(), ptr.getElementType(),
+                                ptr.getMemorySpace())] < 0) {
+      op->emitError("no supplied allocation for this declaration");
       return WalkResult::interrupt();
     }
     return WalkResult::advance();
   });
   if (walk.wasInterrupted())
     return failure();
-  for (auto entry : plan) {
-    auto attr = dyn_cast<TypeAttr>(entry.getValue());
-    auto type = attr ? dyn_cast<MemRefType>(attr.getValue()) : MemRefType{};
-    if (!type || type.getRank() != 2 ||
-        bound.lookup(entry.getName()) != type.getDimSize(0))
-      return fn.emitError("missing declaration of supplied buffer ")
-             << entry.getName();
-  }
+  for (auto [type, count] : remaining)
+    if (count)
+      return fn.emitError("missing declaration for supplied buffer ") << type;
   return success();
 }
+
 // Terminal verification checks the lowering's declarations and instructions;
 // the DSA verifier owns admission to the physical storage spaces.
 static LogicalResult verifyTerminalBindings(ModuleOp m, func::FuncOp fn,

@@ -397,6 +397,11 @@ LogicalResult rowSchedule(func::FuncOp fn,
     if (code == "block.segment_fold" && kir::contiguousFeatureRead(op))
       valid = field("dsa.panel_members",
                     b.getI64IntegerAttr(supply.featurePanelMembers));
+    bool approximate = layout.contains("approximate_math") &&
+                       supply.approxScratch &&
+                       supply.approxScratch(op).has_value();
+    valid &= field("dsa.approximate_math",
+                   approximate ? b.getUnitAttr() : UnitAttr{});
     if (!valid) {
       op->emitError("invalid supplied row schedule");
       return WalkResult::interrupt();

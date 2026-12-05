@@ -44,7 +44,6 @@ public:
                                 carrier ? carrier : mem.getElementType(),
                                 AffineMap{}, b.getI32IntegerAttr(id)));
     st.addAttribute("elements", b.getI64IntegerAttr(mem.getDimSize(1)));
-    st.addAttribute("dsa.buffer", b.getStringAttr(name));
     return b.create(st)->getResult(0);
   }
 

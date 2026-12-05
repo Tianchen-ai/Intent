@@ -15,16 +15,10 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &);
 namespace {
-bool usesApproximateMath(Operation *op) {
-  if (!op || !approximateScratch(op))
-    return false;
-  auto layout = op->getParentOfType<func::FuncOp>()->getAttrOfType<DictionaryAttr>("dsa.layout");
-  return layout && layout.contains("approximate_math");
-}
 StringRef primitive(Operation *op, int64_t depth,
                     const NumericalOptions &numerical) {
   auto n = op->getName().getStringRef();
-  if (usesApproximateMath(op)) {
+  if (op->hasAttr("dsa.approximate_math")) {
     if (n == "block.sqrt") return "approximate_sqrt";
     return allowsInputSubnormalFlush(op) && allowsOutputSubnormalFlush(op)
                ? "approximate_div" : "guarded_reciprocal";
@@ -80,6 +74,8 @@ StringRef primitive(Operation *op, int64_t depth,
     return "block_tasks";
   if (n == "dsa.copy_in") {
     auto transfer = op->getAttrOfType<StringAttr>("dsa.transfer");
+    if (!transfer)
+      return {};
     if (transfer == "indexed")
       return "indexed_dma";
     if (transfer == "slab")
@@ -92,6 +88,8 @@ StringRef primitive(Operation *op, int64_t depth,
     return depth == 2 ? "wait_slot" : "ready";
   if (n == "dsa.write_back") {
     auto transfer = op->getAttrOfType<StringAttr>("dsa.transfer");
+    if (!transfer)
+      return {};
     if (transfer == "slab")
       return "segmented_slab_write";
     if (transfer == "transpose")

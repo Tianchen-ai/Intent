@@ -149,6 +149,8 @@ std::optional<SegmentedRowGather> readGather(func::FuncOp fn) {
     if (!a)
       return;
     auto k = a.getAs<StringAttr>("role");
+    if (!k)
+      return;
     if (k == "gather")
       r.fold = cast<scf::ForOp>(op);
     else if (k == "lo")

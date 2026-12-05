@@ -41,6 +41,7 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
                     int64_t copies = 1) {
     b.add(role, "weights", t, elements, copies);
   };
+  flag("diagonal_order", core && nt > 1 && !p.offsets());
   int64_t banks =
       core ? setup.getAttrOfType<IntegerAttr>("dsa.filter_banks").getInt() : 1;
   int64_t inputRows =
@@ -65,6 +66,9 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
     if (!spec || spec->roleLayout != kir::QuantRoleLayout::BlockScaledPair)
       return p.dot.emitError("no DSA panel layout for this quantized format");
     auto g = setup.getAttrOfType<IntegerAttr>("dsa.groups_per_panel").getInt();
+    if (!g || (core && (p.offsets() || p.routed())))
+      return p.dot.emitError(
+          "no cooperative panel supply for this group layout");
     auto pitch = g * spec->recordBytes,
          depth = std::max<int64_t>(64, g * spec->blockElements);
     auto total = p.shape[2] / spec->blockElements;
@@ -81,6 +85,8 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
     flag("pitched_right_scales", rs.column == 1 && p.stride(rs.view, 1) == 1);
     flag("single_record_row", pitch == 1);
     flag("single_scale_row", g == 1);
+    flag("padded_decode", depth != g * spec->blockElements);
+    b.extent("decoded_lanes", g * spec->blockElements);
     b.extent("record_pitch", pitch);
     b.extent("convolution_depth", depth);
     b.extent("reduction_pitch", total * spec->recordBytes);
@@ -135,6 +141,9 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
     return success();
   }
   if (core) {
+    if (kind != "contract" || !(elem.isF16() || elem.isBF16() || intDot))
+      return p.dot.emitError(
+          "no cooperative storage layout for this contraction");
     shared("shared_left", elem, m * k, 2);
     shared("shared_right", elem, n * k, 2);
     auto &rhs = *setup.getRegion(0).front().front().getNextNode();
@@ -193,9 +202,15 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
       DenseSet<Value> vectors{map.getArgument(1), map.getArgument(2)};
       if (!isa<BlockArgument>(stop)) {
         int64_t intermediates = 0;
+        DenseSet<Value> available{map.getArgument(1), map.getArgument(2),
+                                  map.getArgument(3)};
         for (auto &op : map.without_terminator()) {
           if (op.getResult(0) == stop)
             break;
+          if (!llvm::all_of(op.getOperands(),
+                            [&](Value v) { return available.contains(v); }))
+            continue;
+          available.insert(op.getResult(0));
           if (llvm::any_of(op.getOperands(),
                            [&](Value v) { return vectors.contains(v); })) {
             vectors.insert(op.getResult(0));
