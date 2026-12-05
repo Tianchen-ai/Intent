@@ -5,7 +5,7 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 void matrixCost(Unit &u) {
   u.costModels.push_back(
-      {{"tile-supply", u.qualify("contraction"), "1",
+      {{"tile-supply", u.qualify("contraction"), "2",
         [](mlir::Operation *op, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -242,7 +242,11 @@ void matrixCost(Unit &u) {
           // quantization collectives across tm rows per CTA panel.
           double issues = records ? 0.0 : (2 * waves * panels);
           e.terms["panel_load_issues"] = {issues, "count"};
-          auto sync = intentdsl::quantity(ctx, "sync", "ns");
+          // A dense SIMT dot advances through its panels inside one CTA launch.
+          // The calibrated stream synchronization is a host round trip.
+          auto sync = simt && !shape->routed
+                          ? std::nullopt
+                          : intentdsl::quantity(ctx, "sync", "ns");
           double waveBytes =
               records ? (tm * recordBytes *
                              std::max<int64_t>(1, f->participants) +
