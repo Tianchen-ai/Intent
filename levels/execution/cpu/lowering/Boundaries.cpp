@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/RowSchedule.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -329,6 +330,17 @@ struct ExpandWeightExp : PassWrapper<ExpandWeightExp, OperationPass<ModuleOp>> {
   }
 };
 } // namespace
+struct ScheduleRows : PassWrapper<ScheduleRows, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ScheduleRows)
+  ScheduleRows(const intentdsl::CallFacts &facts, const intentdsl::cpu::RowMachine &machine)
+      : facts(facts), machine(machine) {}
+  intentdsl::CallFacts facts;
+  intentdsl::cpu::RowMachine machine;
+  void runOnOperation() final {
+    for (auto fn : getOperation().getOps<func::FuncOp>())
+      intentdsl::cpu::scheduleRows(fn, facts, machine);
+  }
+};
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)
   bool tasks;
@@ -764,6 +776,8 @@ void bind(Unit &u) {
               if (!machine || !machine->legalizeScalars)
                 return llvm::createStringError("CPU target lacks scalar legalization");
               machine->legalizeScalars(pm);
+              if (auto *facts = p.services.get<intentdsl::CallFacts>())
+                pm.addPass(std::make_unique<ScheduleRows>(*facts, *machine));
             }
             return llvm::Error::success();
           },

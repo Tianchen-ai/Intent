@@ -17,7 +17,7 @@
 #include <algorithm>
 #include "Dialect.h.inc"
 using namespace mlir;
-#include "Lanes.h"
+#include "intentdsl/levels/execution/cpu/ir/RowSchedule.h"
 #include "NaturalExp.h"
 namespace CI_UNIT_NAMESPACE {
 LogicalResult lowerMojoMatrix(func::FuncOp);
@@ -230,25 +230,14 @@ public:
            src.getElementType() == dst.getElementType();
   }
   Columns(Operation *op) : b(op), task(op), loc(op->getLoc()) {}
-  void run(int64_t lanes, int64_t knownCols = -1) {
+  LogicalResult run(int64_t lanes) {
     auto &bb = task->getRegion(0).front();
     SmallVector<Operation *> original;
     for (auto &op : bb.without_terminator())
       original.push_back(&op);
-    bool hasUniform = false, hasExp = false, hasIrregular = false;
     for (auto *op : original) {
-      auto n = op->getName().stripDialect();
-      if (n == "write")
-        stores.push_back(op);
-      else if (n == "write_owner")
-        ownerStores.push_back(op);
-      else if (n == "uniform")
-        hasUniform = true;
-      else if (n == "exp")
-        hasExp = true;
-      else if (n == "scan_sum" || n == "ordered_sum" || n == "segment_length" ||
-               n == "count_keys" || n == "column_sum" || n == "gather_row")
-        hasIrregular = true;
+      if (op->getName().stripDialect() == "write") stores.push_back(op);
+      if (op->getName().stripDialect() == "write_owner") ownerStores.push_back(op);
     }
     b.setInsertionPoint(&bb.back());
     auto ordered = original;
@@ -257,178 +246,13 @@ public:
       return n != "write" && n != "write_owner";
     });
 
-    auto isReduction = [](Operation *op) {
-      auto n = op->getName().stripDialect();
-      return n == "sum" || n == "max_num" || n == "welford";
-    };
-
-    // Group reductions into dependency stages (fusing independent sums)
-    SmallVector<SmallVector<Operation *, 4>, 4> redStages;
-    llvm::DenseSet<Operation *> scheduledReds;
-    for (auto *op : ordered) {
-      if (!isReduction(op) || scheduledReds.contains(op))
-        continue;
-      if (op->getName().stripDialect() != "sum") {
-        scheduledReds.insert(op);
-        redStages.push_back({op});
-        continue;
-      }
-      auto dependsOnUnscheduledRed = [&](Operation *root) {
-        llvm::DenseSet<Operation *> seen;
-        SmallVector<Operation *, 16> work{root};
-        while (!work.empty()) {
-          Operation *cur = work.pop_back_val();
-          if (!seen.insert(cur).second)
-            continue;
-          if (cur != root && isReduction(cur) && !scheduledReds.contains(cur))
-            return true;
-          if (cur != root && isReduction(cur))
-            continue;
-          for (Value in : cur->getOperands())
-            if (auto *def = in.getDefiningOp(); def && def->getBlock() == &bb)
-              work.push_back(def);
-        }
-        return false;
-      };
-      const size_t maxStageSums = lanes >= 16 ? 16 : 8;
-      SmallVector<Operation *, 16> stage{op};
-      for (auto *cand : ordered) {
-        if (stage.size() >= maxStageSums)
-          break;
-        if (cand == op || cand->getName().stripDialect() != "sum" ||
-            scheduledReds.contains(cand))
-          continue;
-        if (!dependsOnUnscheduledRed(cand))
-          stage.push_back(cand);
-      }
-      for (auto *sOp : stage)
-        scheduledReds.insert(sOp);
-      redStages.push_back(std::move(stage));
-    }
-
-    // Check if uniform or exp intermediate tensor values from the final
-    // reduction stage can be retained in per-thread L1d scratch (cols <= 8192)
-    // for the store stage instead of recomputing Philox or exp.
-    SmallVector<Value, 4> cachedCut;
-    size_t cacheStageIdx = 0;
-    if (!hasIrregular &&
-        ((hasUniform && redStages.size() == 1) ||
-         (!hasUniform && hasExp && !redStages.empty())) &&
-        !stores.empty() && ownerStores.empty()) {
-      cacheStageIdx = redStages.size() - 1;
-      llvm::DenseSet<Operation *> priorReds;
-      for (size_t si = 0; si < cacheStageIdx; ++si)
-        for (Operation *ro : redStages[si])
-          priorReds.insert(ro);
-      llvm::DenseSet<Operation *> s1Ops, s2Ops;
-      {
-        SmallVector<Operation *, 16> work;
-        for (Operation *ro : redStages[cacheStageIdx])
-          if (auto *def = ro->getOperand(0).getDefiningOp();
-              def && def->getBlock() == &bb && !priorReds.contains(def))
-            work.push_back(def);
-        while (!work.empty()) {
-          Operation *cur = work.pop_back_val();
-          if (!s1Ops.insert(cur).second)
-            continue;
-          for (Value in : cur->getOperands())
-            if (auto *def = in.getDefiningOp();
-                def && def->getBlock() == &bb && !priorReds.contains(def))
-              work.push_back(def);
-        }
-      }
-      bool stageHasExpOrUniform =
-          hasUniform || llvm::any_of(s1Ops, [](Operation *o) {
-            return o->getName().stripDialect() == "exp";
-          });
-      if (stageHasExpOrUniform) {
-        {
-          SmallVector<Operation *, 16> work;
-          for (Operation *wo : stores)
-            if (auto *def = wo->getOperand(2).getDefiningOp();
-                def && def->getBlock() == &bb && !scheduledReds.contains(def))
-              work.push_back(def);
-          while (!work.empty()) {
-            Operation *cur = work.pop_back_val();
-            if (!s2Ops.insert(cur).second)
-              continue;
-            for (Value in : cur->getOperands())
-              if (auto *def = in.getDefiningOp();
-                  def && def->getBlock() == &bb && !scheduledReds.contains(def))
-                work.push_back(def);
-          }
-        }
-        llvm::DenseSet<Operation *> storeDirect;
-        for (Operation *wo : stores)
-          if (auto *def = wo->getOperand(2).getDefiningOp())
-            storeDirect.insert(def);
-
-        // Unwrap widening casts (bf16/f16 -> f32) from S1 boundary into S2 so
-        // the narrower bf16/f16 value is cached in L1d instead of f32
-        bool unwrapped = true;
-        llvm::DenseSet<Operation *> forcedRecompute;
-        while (unwrapped) {
-          unwrapped = false;
-          for (Operation *op : original) {
-            if (!s1Ops.contains(op) || forcedRecompute.contains(op) ||
-                op->getName().stripDialect() != "cast")
-              continue;
-            auto inTy = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
-            auto outTy = dyn_cast<RankedTensorType>(op->getResult(0).getType());
-            auto *inDef = op->getOperand(0).getDefiningOp();
-            if (!inTy || !outTy || !inDef || !s1Ops.contains(inDef) ||
-                inTy.getElementTypeBitWidth() >=
-                    outTy.getElementTypeBitWidth() ||
-                !(inTy.getElementType().isBF16() ||
-                  inTy.getElementType().isF16()))
-              continue;
-            bool usedInS2 =
-                storeDirect.contains(op) ||
-                llvm::any_of(op->getResult(0).getUsers(), [&](Operation *u) {
-                  return (s2Ops.contains(u) && !s1Ops.contains(u)) ||
-                         forcedRecompute.contains(u);
-                });
-            if (usedInS2) {
-              forcedRecompute.insert(op);
-              unwrapped = true;
-            }
-          }
-        }
-
-        bool validCut = true;
-        for (Operation *op : original) {
-          if (!s1Ops.contains(op) || forcedRecompute.contains(op) ||
-              op->getNumResults() != 1)
-            continue;
-          Value v = op->getResult(0);
-          bool usedOutside =
-              storeDirect.contains(op) ||
-              llvm::any_of(v.getUsers(), [&](Operation *u) {
-                return (s2Ops.contains(u) && !s1Ops.contains(u)) ||
-                       forcedRecompute.contains(u);
-              });
-          if (!usedOutside)
-            continue;
-          auto rt = dyn_cast<RankedTensorType>(v.getType());
-          if (!rt || !(rt.getElementType().isBF16() ||
-                       rt.getElementType().isF16() ||
-                       rt.getElementType().isF32())) {
-            validCut = false;
-            break;
-          }
-          cachedCut.push_back(v);
-        }
-        if (!validCut || cachedCut.empty() || cachedCut.size() > 4 ||
-            knownCols > 8192)
-          cachedCut.clear();
-      }
-    }
-
+    auto plan = intentdsl::cpu::readRowSchedule(*task);
+    if (failed(plan)) return failure();
+    auto &redStages = plan->stages;
+    auto &cachedCut = plan->cached;
+    size_t cacheStageIdx = redStages.empty() ? 0 : redStages.size() - 1;
     if (!cachedCut.empty()) {
-      int64_t cacheCap =
-          (knownCols > 0 && knownCols <= 8192)
-              ? llvm::alignTo(std::max<int64_t>(knownCols, 64), 64)
-              : 8192;
+      int64_t cacheCap = plan->cacheColumns;
       SmallVector<Attribute, 4> cacheTypes;
       for (Value cv : cachedCut)
         cacheTypes.push_back(
@@ -463,7 +287,7 @@ public:
         op->erase();
       task->setAttr("mojo_row.schedule", b.getStringAttr("static-row-groups"));
       task->setAttr("mojo_row.lanes", b.getI64IntegerAttr(lanes));
-      return;
+      return success();
     }
 
     size_t stageCursor = 0;
@@ -473,7 +297,7 @@ public:
         continue;
       if (n == "write_owner")
         continue;
-      if (isReduction(op)) {
+      if (intentdsl::cpu::isRowReduction(op)) {
         if (stageCursor >= redStages.size() ||
             redStages[stageCursor].front() != op)
           continue;
@@ -512,6 +336,7 @@ public:
       op->erase();
     task->setAttr("mojo_row.schedule", b.getStringAttr("static-row-groups"));
     task->setAttr("mojo_row.lanes", b.getI64IntegerAttr(lanes));
+    return success();
   }
 };
 struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
@@ -584,7 +409,9 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       signalPassFailure();
       return;
     }
-    int64_t effLanes = laneCount(op, lanes);
+    auto laneAttr = op->getAttrOfType<IntegerAttr>("cpu.row_lanes");
+    if (!laneAttr) { op->emitError("missing CPU row lane width"); return signalPassFailure(); }
+    int64_t effLanes = laneAttr.getInt();
     auto &body = op->getRegion(0).front();
     bool isTile = !body.without_terminator().empty() &&
                   body.front().getName().getStringRef() == "cpu.transpose_tile";
@@ -638,7 +465,7 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
           op->setAttr("mojo_row.known_rows",
                       IntegerAttr::get(IntegerType::get(&getContext(), 64),
                                        knownRows));
-        Columns(op).run(effLanes, knownCols);
+        if (failed(Columns(op).run(effLanes))) return signalPassFailure();
       }
     }
     if (failed(lowerMojoRow(fn, effLanes, lanes))) {

@@ -31,6 +31,7 @@ struct RowMachine {
   llvm::SmallVector<int64_t, 2> segmentWidths = {8};
   std::string estimate;
   bool structuredRows = false;
+  bool panelRowSweeps = false; // Runtime panels with bounded private scratch.
   bool maskedContiguousLoads = false;
   bool boundWidening = false;
   bool integerNarrowCarry = false;

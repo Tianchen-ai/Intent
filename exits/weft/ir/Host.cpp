@@ -396,8 +396,7 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
         return;
       }
     } else {
-      if (failed(lowerWeftRow(f, facts, record.grouped, tailVecWidth,
-                              record.privateStackBytes))) {
+      if (failed(lowerWeftRow(f, facts, record.grouped, tailVecWidth))) {
         signalPassFailure();
         return;
       }

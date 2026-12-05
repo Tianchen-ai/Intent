@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/RowSchedule.h"
 #include "Rows.h"
 #include "../ir/WeftTypes.h"
 #include "compilerinfra/Proofs.h"
@@ -1974,8 +1975,7 @@ bool canVectorizeSegmentSweep(Operation &task, ArrayRef<Operation *> ops) {
 } // namespace
 
 LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
-                           bool grouped, int64_t tailVecWidth,
-                           int64_t privateStackBytes) {
+                           bool grouped, int64_t tailVecWidth) {
   auto &task = fn.front().front();
   Location loc = fn.getLoc();
   OpBuilder b(&task);
@@ -2493,243 +2493,16 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
         hasSpecialSweep = true;
     }
 
-    auto isReductionOp = [](Operation *op) {
-      StringRef n = op->getName().stripDialect();
-      return n == "sum" || n == "max_num" || n == "welford";
-    };
-
-    SmallVector<SmallVector<Operation *, 4>, 8> redStages;
-    llvm::DenseSet<Operation *> scheduledReds;
-    if (!isTransposeTile && !intentdsl::cpu::atomicMembers(bb) &&
-        !intentdsl::cpu::packed(bb)) {
-      for (Operation *op : allOps) {
-        if (!isReductionOp(op) || scheduledReds.contains(op))
-          continue;
-        StringRef kind = op->getName().stripDialect();
-        if (kind == "welford") {
-          scheduledReds.insert(op);
-          redStages.push_back({op});
-          continue;
-        }
-        auto dependsOnUnscheduledRed = [&](Operation *root) {
-          llvm::DenseSet<Operation *> seen;
-          SmallVector<Operation *, 16> work{root};
-          while (!work.empty()) {
-            Operation *cur = work.pop_back_val();
-            if (!seen.insert(cur).second)
-              continue;
-            if (cur != root && isReductionOp(cur) &&
-                !scheduledReds.contains(cur))
-              return true;
-            if (cur != root && isReductionOp(cur))
-              continue;
-            for (Value in : cur->getOperands())
-              if (auto *def = in.getDefiningOp(); def && def->getBlock() == &bb)
-                work.push_back(def);
-          }
-          return false;
-        };
-        SmallVector<Operation *, 4> stage{op};
-        const size_t maxFusedReds =
-            (grouped && allOps.size() > 32) ? 2 : 4;
-        for (Operation *cand : allOps) {
-          if (stage.size() >= maxFusedReds)
-            break;
-          if (cand == op || cand->getName().stripDialect() != kind ||
-              scheduledReds.contains(cand))
-            continue;
-          if (!dependsOnUnscheduledRed(cand))
-            stage.push_back(cand);
-        }
-        for (Operation *sOp : stage)
-          scheduledReds.insert(sOp);
-        redStages.push_back(std::move(stage));
-      }
-    }
-
-    int64_t staticInnerCols = -1;
-    if (!isTransposeTile && walk != "destination" &&
-        !task.hasAttr("cpu.member_tasks")) {
-      int64_t domSlot = task.getAttrOfType<IntegerAttr>("domain_arg").getInt();
-      if (domSlot >= 0 && unsigned(domSlot) < fn.getNumArguments()) {
-        if (auto *sh = facts.shapeOf(fn.getArgument(domSlot));
-            sh && !sh->empty()) {
-          if (auto cExt = sh->back().getAsInteger(); cExt && *cExt > 0)
-            staticInnerCols = *cExt;
-        }
-      }
-    }
-    bool staticExactInnerPanels = false;
-    if (staticInnerCols > 0 && fixed > 0 && !ownerAxis) {
-      OpBuilder sb(b.getContext());
-      Location sloc = b.getUnknownLoc();
-      OperationState scopeSt(sloc, "weft_host.task_kernel");
-      scopeSt.addAttribute("sym_name", sb.getStringAttr("panel_tail_probe"));
-      scopeSt.addAttribute("source", sb.getStringAttr("panel_tail_probe"));
-      scopeSt.addAttribute("view_types", sb.getArrayAttr({}));
-      scopeSt.addAttribute("strided_slots", sb.getDenseI64ArrayAttr({}));
-      Block &sBb = scopeSt.addRegion()->emplaceBlock();
-      Value dummySl = sBb.addArgument(sb.getIndexType(), sloc);
-      OwningOpRef<Operation *> scopeOp(Operation::create(scopeSt));
-      sb.setInsertionPointToEnd(&sBb);
-      Value z0 = sb.create<arith::ConstantIndexOp>(sloc, 0);
-      Value cCols = sb.create<arith::ConstantIndexOp>(sloc, staticInnerCols);
-      Value cStep = sb.create<arith::ConstantIndexOp>(sloc, fixed);
-      Operation *pFor =
-          makeOp(sb, sloc, "task_for", {z0, cCols, cStep}, {},
-                 {sb.getNamedAttr("iter_types", sb.getArrayAttr({}))}, 1);
-      makeOp(sb, sloc, "end");
-      Block &pBb = pFor->getRegion(0).emplaceBlock();
-      Value pIv = pBb.addArgument(sb.getIndexType(), sloc);
-      sb.setInsertionPointToEnd(&pBb);
-      std::string baseSlTy = regionType("slice", "f32", 1, -2);
-      std::string vTy = regionType("value", "f32", 1, int(fixed));
-      Operation *subOp = makeOp(
-          sb, sloc, "task_subview", {dummySl, pIv}, {sb.getIndexType()},
-          {sb.getNamedAttr("static_extent", sb.getI64IntegerAttr(fixed)),
-           sb.getNamedAttr("container_extent",
-                           sb.getI64IntegerAttr(staticInnerCols)),
-           sb.getNamedAttr("slice_type", sb.getStringAttr(baseSlTy)),
-           sb.getNamedAttr("val_type", sb.getStringAttr(vTy)),
-           sb.getNamedAttr("admit", sb.getBoolAttr(true))});
-      makeOp(sb, sloc, "task_yield", {}, {},
-             {sb.getNamedAttr("val_types", sb.getArrayAttr({}))});
-      auto tp = compilerinfra::proveTailAccess(subOp);
-      staticExactInnerPanels =
-          tp.proven && tp.kind == compilerinfra::TailKind::ExactInBounds;
-    }
-
-    int64_t maxRowCacheCols = 8192;
-    SmallVector<Value, 4> cachedCut;
+    auto plan = intentdsl::cpu::readRowSchedule(task);
+    if (failed(plan)) return failure();
+    auto &redStages = plan->stages;
+    auto &cachedCut = plan->cached;
+    int64_t staticInnerCols = plan->columns;
+    bool staticExactInnerPanels = task.hasAttr("cpu.full_panels");
+    int64_t maxRowCacheCols = plan->cacheColumns;
     SmallVector<Value, 4> cachePtrs;
     SmallVector<std::string, 4> cacheElemSps;
-    if (!isTransposeTile && !intentdsl::cpu::atomicMembers(bb) &&
-        !intentdsl::cpu::packed(bb) && !ownerAxis && !whole && fixed > 0 &&
-        !hasSpecialSweep &&
-        (redStages.size() == 1 || redStages.size() == 2) &&
-        llvm::none_of(redStages,
-                      [](const auto &st) {
-                        return st.front()->getName().stripDialect() ==
-                               "welford";
-                      }) &&
-        !writes.empty() && ownedWrites.empty()) {
-      llvm::DenseSet<Operation *> priorReds;
-      for (size_t sIdx = 0; sIdx + 1 < redStages.size(); ++sIdx)
-        for (Operation *ro : redStages[sIdx])
-          priorReds.insert(ro);
-      const auto &lastStage = redStages.back();
-      llvm::DenseSet<Operation *> s1Ops, s2Ops, storeDirect;
-      {
-        SmallVector<Operation *, 16> work;
-        for (Operation *ro : lastStage)
-          if (auto *def = ro->getOperand(0).getDefiningOp();
-              def && def->getBlock() == &bb && !priorReds.contains(def))
-            work.push_back(def);
-        while (!work.empty()) {
-          Operation *cur = work.pop_back_val();
-          if (!s1Ops.insert(cur).second)
-            continue;
-          if (cur->getName().stripDialect() == "read_owner" ||
-              priorReds.contains(cur))
-            continue;
-          for (Value in : cur->getOperands())
-            if (auto *def = in.getDefiningOp();
-                def && def->getBlock() == &bb && !priorReds.contains(def))
-              work.push_back(def);
-        }
-      }
-      {
-        SmallVector<Operation *, 16> work;
-        for (Operation *wo : writes) {
-          if (auto *def = wo->getOperand(2).getDefiningOp();
-              def && def->getBlock() == &bb && !scheduledReds.contains(def)) {
-            storeDirect.insert(def);
-            work.push_back(def);
-          }
-        }
-        while (!work.empty()) {
-          Operation *cur = work.pop_back_val();
-          if (!s2Ops.insert(cur).second)
-            continue;
-          if (cur->getName().stripDialect() == "read_owner")
-            continue;
-          for (Value in : cur->getOperands())
-            if (auto *def = in.getDefiningOp();
-                def && def->getBlock() == &bb && !scheduledReds.contains(def))
-              work.push_back(def);
-        }
-      }
-      bool unwrapped = true;
-      llvm::DenseSet<Operation *> forcedRecompute;
-      while (unwrapped) {
-        unwrapped = false;
-        for (Operation *op : allOps) {
-          if (!s1Ops.contains(op) || forcedRecompute.contains(op) ||
-              op->getName().stripDialect() != "cast")
-            continue;
-          auto inTy = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
-          auto outTy = dyn_cast<RankedTensorType>(op->getResult(0).getType());
-          auto *inDef = op->getOperand(0).getDefiningOp();
-          if (!inTy || !outTy || !inDef || !s1Ops.contains(inDef) ||
-              inTy.getElementTypeBitWidth() >= outTy.getElementTypeBitWidth() ||
-              !(inTy.getElementType().isBF16() ||
-                inTy.getElementType().isF16()))
-            continue;
-          bool usedInS2 =
-              storeDirect.contains(op) ||
-              llvm::any_of(op->getResult(0).getUsers(), [&](Operation *u) {
-                return (s2Ops.contains(u) && !s1Ops.contains(u)) ||
-                       forcedRecompute.contains(u);
-              });
-          if (usedInS2) {
-            forcedRecompute.insert(op);
-            unwrapped = true;
-          }
-        }
-      }
-      bool validCut = true;
-      int64_t bytesPerCol = 0;
-      for (Operation *op : allOps) {
-        StringRef opKind = op->getName().stripDialect();
-        if (!s1Ops.contains(op) || forcedRecompute.contains(op) ||
-            opKind == "uniform" || opKind == "read" || opKind == "constant" ||
-            op->getNumResults() != 1 ||
-            !isa<ShapedType>(op->getResult(0).getType()))
-          continue;
-        Value v = op->getResult(0);
-        bool usedOutside =
-            storeDirect.contains(op) ||
-            llvm::any_of(v.getUsers(), [&](Operation *u) {
-              return (s2Ops.contains(u) && !s1Ops.contains(u)) ||
-                     forcedRecompute.contains(u);
-            });
-        if (!usedOutside)
-          continue;
-        auto rt = dyn_cast<RankedTensorType>(v.getType());
-        if (!rt || !(rt.getElementType().isBF16() ||
-                     rt.getElementType().isF16() ||
-                     rt.getElementType().isF32())) {
-          validCut = false;
-          break;
-        }
-        bytesPerCol += std::max<int64_t>(1, rt.getElementTypeBitWidth() / 8);
-        cachedCut.push_back(v);
-      }
-      int64_t maxCacheBytes =
-          std::max<int64_t>(16384, (privateStackBytes * 3) / 4);
-      maxRowCacheCols =
-          bytesPerCol > 0
-              ? std::min<int64_t>(8192,
-                                  (maxCacheBytes / bytesPerCol) & ~int64_t(63))
-              : 0;
-      if (staticInnerCols > 0)
-        maxRowCacheCols = std::min<int64_t>(
-            maxRowCacheCols,
-            std::max<int64_t>(64, (staticInnerCols + 63) & ~int64_t(63)));
-      if (!validCut || cachedCut.empty() || cachedCut.size() > 4 ||
-          maxRowCacheCols < std::max<int64_t>(64, fixed)) {
-        cachedCut.clear();
-      } else {
+    if (!cachedCut.empty()) {
         for (Value cv : cachedCut) {
           std::string eSp = weftSpelling(
               cast<RankedTensorType>(cv.getType()).getElementType());
@@ -2747,7 +2520,6 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
           cachePtrs.push_back(ptrV);
           cacheElemSps.push_back(eSp);
         }
-      }
     }
 
     // Outer loop over rows %r = 0 to %T step 1
@@ -2770,55 +2542,8 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
       int64_t tileW = task.getAttrOfType<IntegerAttr>("cpu.tile").getInt();
       int64_t tailVec =
           std::min<int64_t>(tileW, std::max<int64_t>(1, tailVecWidth));
-      int64_t staticCols = -1;
-      if (auto *sh = facts.shapeOf(fn.getArgument(domainArg)); sh && sh->size() == 2)
-        if (auto cExt = (*sh)[1].getAsInteger(); cExt && *cExt > 0)
-          staticCols = *cExt;
-      bool exactFullTile = false;
-      bool exactTailVec = false;
-      if (staticCols > 0 && tileW > 0) {
-        auto proveStaticStep = [&](int64_t stepW) -> bool {
-          if (stepW <= 0)
-            return false;
-          OpBuilder sb(b.getContext());
-          Location sloc = b.getUnknownLoc();
-          OperationState scopeSt(sloc, "weft_host.task_kernel");
-          scopeSt.addAttribute("sym_name", sb.getStringAttr("tail_probe"));
-          scopeSt.addAttribute("source", sb.getStringAttr("tail_probe"));
-          scopeSt.addAttribute("view_types", sb.getArrayAttr({}));
-          scopeSt.addAttribute("strided_slots", sb.getDenseI64ArrayAttr({}));
-          Block &sBb = scopeSt.addRegion()->emplaceBlock();
-          Value dummySl = sBb.addArgument(sb.getIndexType(), sloc);
-          OwningOpRef<Operation *> scopeOp(Operation::create(scopeSt));
-          sb.setInsertionPointToEnd(&sBb);
-          Value z0 = sb.create<arith::ConstantIndexOp>(sloc, 0);
-          Value cCols = sb.create<arith::ConstantIndexOp>(sloc, staticCols);
-          Value cStep = sb.create<arith::ConstantIndexOp>(sloc, stepW);
-          Operation *pFor =
-              makeOp(sb, sloc, "task_for", {z0, cCols, cStep}, {},
-                     {sb.getNamedAttr("iter_types", sb.getArrayAttr({}))}, 1);
-          makeOp(sb, sloc, "end");
-          Block &pBb = pFor->getRegion(0).emplaceBlock();
-          Value pIv = pBb.addArgument(sb.getIndexType(), sloc);
-          sb.setInsertionPointToEnd(&pBb);
-          std::string vTy = regionType("value", elem, 1, int(stepW));
-          Operation *subOp = makeOp(
-              sb, sloc, "task_subview", {dummySl, pIv}, {sb.getIndexType()},
-              {sb.getNamedAttr("static_extent", sb.getI64IntegerAttr(stepW)),
-               sb.getNamedAttr("container_extent",
-                               sb.getI64IntegerAttr(staticCols)),
-               sb.getNamedAttr("slice_type", sb.getStringAttr(baseSlTy)),
-               sb.getNamedAttr("val_type", sb.getStringAttr(vTy)),
-               sb.getNamedAttr("admit", sb.getBoolAttr(true))});
-          makeOp(sb, sloc, "task_yield", {}, {},
-                 {sb.getNamedAttr("val_types", sb.getArrayAttr({}))});
-          auto tp = compilerinfra::proveTailAccess(subOp);
-          return tp.proven && tp.kind == compilerinfra::TailKind::ExactInBounds;
-        };
-        exactFullTile = proveStaticStep(tileW);
-        if (!exactFullTile && tailVec > 1 && (tileW % tailVec == 0))
-          exactTailVec = proveStaticStep(tailVec);
-      }
+      bool exactFullTile = task.hasAttr("cpu.full_tiles");
+      bool exactTailVec = task.hasAttr("cpu.full_tail_vectors");
       TaskTerm tileTerm = rb.idx(tileW);
       TaskTerm tileCnt = rb.bin("div", rb.columns, tileTerm, "index");
       TaskTerm tileEnd = rb.bin("mul", tileCnt, tileTerm, "index");
@@ -3227,7 +2952,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
               rb.records.count(res))
             continue;
           StringRef n = op->getName().stripDialect();
-          if (n == "read" || n == "read_owner" || isReductionOp(op) ||
+          if (n == "read" || n == "read_owner" || intentdsl::cpu::isRowReduction(op) ||
               n == "ordered_sum" || n == "segment_length" ||
               n == "gather_row" || n == "count_keys" || n == "column_sum" ||
               n == "scan_sum" || n == "ordinal" || n == "uniform" ||
@@ -4345,7 +4070,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
             Operation *cur = work.pop_back_val();
             if (!seen.insert(cur).second)
               continue;
-            if (isReductionOp(cur)) {
+            if (intentdsl::cpu::isRowReduction(cur)) {
               usesAnyRed = true;
               if (!doneReds.contains(cur))
                 return false;
