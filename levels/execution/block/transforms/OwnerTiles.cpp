@@ -3279,6 +3279,7 @@ LogicalResult OwnerTiles::build() {
   }
   int64_t count = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  int64_t pairTail = 0;
   if (auto pair = space.getAttrOfType<IntegerAttr>("block.pair_axis")) {
     auto &bb = space.getRegion(0).front();
     auto pairArg = bb.getArgument(pair.getInt());
@@ -3299,10 +3300,10 @@ LogicalResult OwnerTiles::build() {
       }
     int64_t pairExtent =
         std::max<int64_t>(1, shape(space.getOperand(pair.getInt()))[axes[pair.getInt()]]);
-    if ((suffix != prefix) && pairExtent >= logical &&
-        pairExtent % logical == 0 && count > pairExtent &&
+    pairTail = pairExtent % logical ? pairExtent : 0;
+    if ((suffix != prefix) && pairExtent >= logical && count > pairExtent &&
         count % pairExtent == 0) {
-      int64_t rowTiles = pairExtent / logical, outerGroups = count / pairExtent;
+      int64_t rowTiles = llvm::divideCeil(pairExtent, logical), outerGroups = count / pairExtent;
       Value outerIdx =
           b.create<arith::RemUIOp>(loc, blockId, integer(outerGroups));
       Value tileRank =
@@ -3316,7 +3317,7 @@ LogicalResult OwnerTiles::build() {
     }
   }
   Value start = b.create<arith::MulIOp>(loc, blockId, integer(logical));
-  exactOwners = (rows == logical) && (count > 0) && (count % rows == 0);
+  exactOwners = !pairTail && (rows == logical) && (count > 0) && (count % rows == 0);
   if (rows == 1 && logical == 1 &&
       space.getRegion(0).front().getNumArguments() == 1)
     singleOwnerScalar = blockId;
@@ -3344,9 +3345,25 @@ LogicalResult OwnerTiles::build() {
     if (!group || i != group.getInt())
       order.push_back(i);
   int64_t pitch = 1;
+  Value outerGroup;
   for (int i : order) {
     auto size = std::max<int64_t>(1, shape(space.getOperand(i))[axes[i]]);
-    if (pitch == 1 && rows == logical && count > 0 && size % logical == 0) {
+    if (pairTail && i == group.getInt()) {
+      Value tiles = integer(llvm::divideCeil(size, logical));
+      outerGroup = b.create<arith::DivUIOp>(loc, blockId, tiles);
+      Value tile = b.create<arith::RemUIOp>(loc, blockId, tiles);
+      Value first = b.create<arith::MulIOp>(loc, tile, integer(logical));
+      Value member = b.create<arith::AddIOp>(loc, like(first, lane.getType()), lane);
+      active = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, member,
+                                       like(integer(size), member.getType()));
+      if (rows != logical)
+        active = b.create<arith::AndIOp>(loc, active, b.create<arith::CmpIOp>(
+            loc, arith::CmpIPredicate::ult, r, like(integer(logical), r.getType())));
+      outer[space.getRegion(0).front().getArgument(i)] =
+          select(active, member, like(integer(size - 1), member.getType()));
+      continue;
+    }
+    if (!outerGroup && pitch == 1 && rows == logical && count > 0 && size % logical == 0) {
       int64_t rowTiles = size / logical;
       Value tileIdx =
           count == size
@@ -3361,7 +3378,7 @@ LogicalResult OwnerTiles::build() {
     }
     // The first owner is aligned to logical. Dividing its consecutive
     // lanes by a multiple of logical gives one shared outer coordinate.
-    Value base = pitch % logical == 0 ? start : Value(owner);
+    Value base = outerGroup ? outerGroup : (pitch % logical == 0 ? start : Value(owner));
     if (count > 0 && count <= INT32_MAX && pitch <= INT32_MAX &&
         size <= INT32_MAX) {
       Value base32 = castElement(base, b.getI32Type());

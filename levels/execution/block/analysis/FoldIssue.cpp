@@ -615,7 +615,7 @@ std::optional<unsigned> issueAxis(Operation *op,
   for (int j = bb.getNumArguments() - 1; j >= 0; --j) {
     auto *shape = facts->shapeOf(op->getOperand(j));
     auto extent = (*shape)[axes[j]].getAsInteger();
-    if (!extent || *extent < rows || *extent % rows)
+    if (!extent || *extent < rows || *extent > INT64_MAX - rows)
       continue;
     bool dot = false, good = true;
     int64_t maxDepth = 0, operandBits = 32, shapedCarries = 0;

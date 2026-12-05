@@ -277,6 +277,14 @@ llvm::Error emitOwnerArtifact(func::FuncOp fn, StringRef src,
   auto &sp = fn.front().front();
   auto tile = sp.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
   auto count = sp.getAttrOfType<IntegerAttr>("block.owners").getInt();
+  int64_t grid = llvm::divideCeil(count, tile);
+  if (auto pair = sp.getAttrOfType<IntegerAttr>("block.pair_axis")) {
+    auto slot = cast<BlockArgument>(sp.getOperand(pair.getInt())).getArgNumber();
+    auto axes = sp.getAttrOfType<DenseI64ArrayAttr>("axes");
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.shape");
+    auto extent = shape[axes[pair.getInt()]];
+    grid = (count / extent) * llvm::divideCeil(extent, tile);
+  }
   int64_t foldSplit = 1;
   if (auto fs = sp.getAttrOfType<IntegerAttr>("block.fold_split"))
     foldSplit = std::max<int64_t>(1, fs.getInt());
@@ -297,7 +305,7 @@ llvm::Error emitOwnerArtifact(func::FuncOp fn, StringRef src,
       {"domain", publishDomain(fn)},
       {"guard", llvm::json::Object{{"min_width", 0}, {"max_width", nullptr}}},
       {"grid",
-       llvm::json::Array{int64_t(llvm::divideCeil(count, tile)), foldSplit, 1}},
+       llvm::json::Array{grid, foldSplit, 1}},
       {"direct_views", true},
       {"rows", std::move(rows)}};
   if (auto pre = fn->getAttrOfType<StringAttr>("block.pre_stage")) {
