@@ -22,6 +22,37 @@ bool canNarrowAddress(Operation &op, func::FuncOp,
 }
 
 namespace {
+// CNCC for mtp_372 can turn the sign test of a 64-bit subscript into a
+// miscompiled shift by 63. A half-open range starting at zero has a single
+// unsigned comparison, including when subtraction underflows at a border.
+struct LegalizeBounds : PassWrapper<LegalizeBounds, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LegalizeBounds)
+  void runOnOperation() final {
+    getOperation().walk([](arith::AndIOp both) {
+      auto lo = both.getLhs().getDefiningOp<arith::CmpIOp>();
+      auto hi = both.getRhs().getDefiningOp<arith::CmpIOp>();
+      if (!lo || !hi || !lo.getLhs().getType().isInteger(64))
+        return;
+      using P = arith::CmpIPredicate;
+      if (lo.getPredicate() == P::slt)
+        std::swap(lo, hi);
+      APInt upper;
+      if (lo.getPredicate() != P::sge || hi.getPredicate() != P::slt ||
+          lo.getLhs() != hi.getLhs() || !matchPattern(lo.getRhs(), m_Zero()) ||
+          !matchPattern(hi.getRhs(), m_ConstantInt(&upper)) || upper.isNegative())
+        return;
+      OpBuilder b(both);
+      auto valid = b.create<arith::CmpIOp>(both.getLoc(), P::ult,
+                                           hi.getLhs(), hi.getRhs());
+      both.replaceAllUsesWith(valid.getResult());
+      both.erase();
+      if (lo->use_empty())
+        lo.erase();
+      if (hi->use_empty())
+        hi.erase();
+    });
+  }
+};
 // CNCC's strided DMA fields have a signed 32-bit byte ABI. A wide pitch
 // belongs in pointer arithmetic, never in the intrinsic's stride parameter.
 struct LegalizeDma : PassWrapper<LegalizeDma, OperationPass<ModuleOp>> {
@@ -112,7 +143,8 @@ struct NarrowProvenAddresses
 };
 } // namespace
 
-void legalizeDma(OpPassManager &pm) {
+void legalizeAddressing(OpPassManager &pm) {
+  pm.addPass(std::make_unique<LegalizeBounds>());
   pm.addPass(std::make_unique<LegalizeDma>());
 }
 void addressOptimization(compilerinfra::Unit &u) {

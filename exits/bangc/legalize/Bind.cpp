@@ -488,7 +488,7 @@ void bind(Unit &u) {
             if (stage == 2)
               intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::BangC);
             pm.addPass(std::make_unique<Legalize>(stage, p));
-            if (stage == 2) legalizeDma(pm);
+            if (stage == 2) legalizeAddressing(pm);
             return llvm::Error::success();
           },
           [stage](ModuleOp m, const TargetProfile &p) {

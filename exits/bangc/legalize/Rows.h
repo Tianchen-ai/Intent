@@ -7,7 +7,7 @@
 namespace CI_UNIT_NAMESPACE {
 void rowContracts(compilerinfra::Unit &);
 void addressOptimization(compilerinfra::Unit &);
-void legalizeDma(mlir::OpPassManager &);
+void legalizeAddressing(mlir::OpPassManager &);
 bool canNarrowAddress(mlir::Operation &, mlir::func::FuncOp,
                       const compilerinfra::IntegerRangeContext *ranges = nullptr);
 void stampScfCarryIds(mlir::ModuleOp);
