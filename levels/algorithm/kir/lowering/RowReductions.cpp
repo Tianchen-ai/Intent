@@ -258,13 +258,19 @@ struct RowProjection {
     if (auto code = rowReduction(op, iv ? 0 : 1 - ownerAxis);
         !code.empty() && (iv || scalar)) {
       auto x = project(op->getOperand(0));
-      if (!x || x.getType() != vector(elem) || !(elem.isF32() || (binary64Rows && elem.isF64())))
+      bool narrowPeak = code == "maximum_num" && (elem.isF16() || elem.isBF16());
+      if (!x || x.getType() != vector(elem) ||
+          !(narrowPeak || elem.isF32() || (binary64Rows && elem.isF64())))
         return {};
+      Type acc = narrowPeak ? Type(b.getF32Type()) : elem;
+      if (narrowPeak)
+        x = emit(op, "cast", x, vector(acc))->getResult(0);
       auto *fold =
-          emit(op, code == "add" ? "sum" : "max_num", x, elem);
+          emit(op, code == "add" ? "sum" : "max_num", x, acc);
       reassociate(fold);
       collective = true;
-      return fold->getResult(0);
+      return narrowPeak ? emit(op, "cast", fold->getResults(), elem)->getResult(0)
+                        : fold->getResult(0);
     }
     if (!iv && is(op, "kir.slice") &&
         op->getAttrOfType<StringAttr>("layout") == "an")

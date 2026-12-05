@@ -69,6 +69,26 @@ void lowerRows(func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
   auto ownerAxis = fn->getAttrOfType<IntegerAttr>("kir.owner_axis");
   fn.walk<WalkOrder::PostOrder>([&](Operation *op) {
     auto code = op->getName().getStringRef();
+    if (code == "triton_src.exp") {
+      auto ty = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+      if (ty && (ty.getElementType().isF16() || ty.getElementType().isBF16())) {
+        // tl.exp accepts f32/f64. Preserve the declared rounding at the result.
+        OpBuilder b(op);
+        auto convert = [&](Value value, Type type) {
+          OperationState cast(op->getLoc(), "triton_src.cast");
+          cast.addOperands(value);
+          cast.addTypes(type);
+          return b.create(cast);
+        };
+        auto wide = ty.clone(b.getF32Type());
+        op->setOperand(0, convert(op->getOperand(0), wide)->getResult(0));
+        Value result = op->getResult(0);
+        result.setType(wide);
+        b.setInsertionPointAfter(op);
+        auto *rounded = convert(result, ty);
+        result.replaceAllUsesExcept(rounded->getResult(0), rounded);
+      }
+    }
     auto implementation = binding(code);
     if (!implementation.empty()) {
       op->setAttr("ci.implementation",

@@ -66,16 +66,40 @@ bool sameScore(Value a, Value b, Block &first, Block &second, IRMapping &map,
 }
 
 bool fuse(Reduction peak, Reduction mass) {
-  auto *exp = producer(mass.input, "block.exp");
+  auto beforePromotion = [](Value v) {
+    auto *cast = producer(v, "block.cast");
+    if (cast && getElementTypeOrSelf(v).isF32()) {
+      auto input = cast->getOperand(0);
+      auto elem = getElementTypeOrSelf(input);
+      if (elem.isF16() || elem.isBF16()) return input;
+    }
+    return v;
+  };
+  auto *exp = producer(beforePromotion(mass.input), "block.exp");
   auto *sub = exp ? producer(exp->getOperand(0), "block.sub") : nullptr;
-  if (!sub || sub->getOperand(1) != peak.loop->getResult(0) ||
+  if (!sub ||
       peak.loop->getOperand(0) != mass.loop->getOperand(0))
     return false;
   Block &first = peak.loop->getRegion(0).front(), &second = mass.loop->getRegion(0).front();
+  Value center = sub->getOperand(1);
+  auto *broadcast = producer(center, "block.broadcast_rows");
+  if (broadcast) center = broadcast->getOperand(0);
+  auto scoresIn = peak.input;
+  Operation *roundedPeak = nullptr;
+  if (center != peak.loop->getResult(0)) {
+    // A maximum of widened elements is itself exactly representable in the
+    // input dtype. Only peel that round trip, never an arbitrary narrowing.
+    scoresIn = beforePromotion(peak.input);
+    roundedPeak = producer(center, "block.cast");
+    if (scoresIn == peak.input || !roundedPeak || roundedPeak->getBlock() != &second ||
+        roundedPeak->getOperand(0) != peak.loop->getResult(0) ||
+        getElementTypeOrSelf(sub->getOperand(1)) != getElementTypeOrSelf(scoresIn))
+      return false;
+  }
   IRMapping same;
   same.map(first.getArgument(0), second.getArgument(0));
   SmallVector<Value> reads;
-  if (!sameScore(peak.input, sub->getOperand(0), first, second, same, reads) ||
+  if (!sameScore(scoresIn, sub->getOperand(0), first, second, same, reads) ||
       !sameScore(peak.mask, mass.mask, first, second, same, reads) || reads.empty() ||
       !compilerinfra::proveValueReplay(peak.loop, mass.loop, reads).proven)
     return false;
@@ -88,7 +112,7 @@ bool fuse(Reduction peak, Reduction mass) {
       !llvm::all_of(second.without_terminator(), safe))
     return false;
   for (auto *use : peak.loop->getResult(0).getUsers()) {
-    if (use == sub)
+    if (use == sub || use == roundedPeak || use == broadcast)
       continue;
     auto *ancestor = mass.loop->getBlock()->findAncestorOpInBlock(*use);
     if (!ancestor || ancestor == mass.loop || !mass.loop->isBeforeInBlock(ancestor))
@@ -163,9 +187,14 @@ bool fuse(Reduction peak, Reduction mass) {
         return scale->getResult(0);
       },
       [&](Value origin) {
-        Value delta = make("sub", {scores, origin}, panel, sub->getAttrs());
-        Value weight = make("exp", delta, panel, exp->getAttrs());
-        return std::pair{make("reduce", {weight, mask}, row, mass.reduce->getAttrs()),
+        auto input = values.lookupOrDefault(scoresIn);
+        Value offset = convert(origin, center.getType());
+        if (broadcast)
+          offset = make("broadcast_rows", offset, sub->getOperand(1).getType());
+        Value delta = make("sub", {input, offset},
+                           sub->getResult(0).getType(), sub->getAttrs());
+        Value weight = make("exp", delta, exp->getResult(0).getType(), exp->getAttrs());
+        return std::pair{make("reduce", {convert(weight, panel), mask}, row, mass.reduce->getAttrs()),
                          weight};
       },
       [&](Value oldMass, Value scale) {
