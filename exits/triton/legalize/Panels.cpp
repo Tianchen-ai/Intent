@@ -349,8 +349,16 @@ bool tritonPagePermitsTma(Operation *op, func::FuncOp fn, bool permitTma) {
   return tmaViewCompatible(viewShape, viewStrides, blockShape, elemBytes);
 }
 
-static bool matrixTmaAmortized(const MatrixAccess &p) {
+static bool matrixTmaAmortized(MatrixAccess &p) {
   if (p.shape[2] <= 0 || p.tile[2] <= 0)
+    return false;
+  // A shallow IEEE-FMA panel with contiguous K in both operands fits in
+  // one warp transaction per operand row. Load directly into registers.
+  if (p.dot.getName().stripDialect() == "contract" && p.tile[2] <= 32 &&
+      getElementTypeOrSelf(p.dot.getOperand(0)).isF32() &&
+      p.fn->getAttrOfType<StringAttr>("kir.matmul_precision") != "high" &&
+      p.stride(p.dot.getOperand(0), p.axis("lhs_k")) == 1 &&
+      p.stride(p.dot.getOperand(1), p.axis("rhs_k")) == 1)
     return false;
   int64_t kPanels = llvm::divideCeil(p.shape[2], p.tile[2]);
   return kPanels >= 8 || (p.tile[0] * p.tile[1] >= 4096 && kPanels >= 4);
