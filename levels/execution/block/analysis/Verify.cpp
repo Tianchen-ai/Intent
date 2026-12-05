@@ -141,12 +141,13 @@ LogicalResult verifyMapping(ModuleOp m,const compilerinfra::TargetProfile &p,Str
       auto size=kir::keyExtent(op,*p.services.get<CallFacts>());
       if(!size)return op->emitError()<<llvm::toString(size.takeError()),WalkResult::interrupt();
       ok &= op->getAttrOfType<IntegerAttr>("extent").getInt()==*size;
-      auto caps=p.services.get<RowCapacity>();
-      if(caps && (n=="sum_columns" || !tiles)) {
-        bool keys=n=="key_counts";
-        auto count=op->getAttrOfType<IntegerAttr>(keys?"span":"extent");
-        auto width=count ? caps->panelWidth(keys,count.getInt()):0;
-        if(width)ok &= op->getAttr("native_panel")==b.getI64IntegerAttr(width);
+      auto caps = p.services.get<RowCapacity>();
+      if (caps && (n == "sum_columns" || !tiles)) {
+        bool keys = n == "key_counts";
+        auto count = op->getAttrOfType<IntegerAttr>(keys ? "span" : "extent");
+        auto width = count ? caps->panelWidth(keys, count.getInt()) : 0;
+        if (width)
+          ok &= op->getAttr("native_panel") == b.getI64IntegerAttr(width);
       }
       if(n=="key_counts"){
         auto mode=op->getAttrOfType<StringAttr>("bin_mode");

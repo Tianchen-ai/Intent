@@ -42,11 +42,10 @@ struct MatrixTarget {
 };
 bool canSplitGroupedRhs(mlir::Operation *,
                         const compilerinfra::TargetProfile &);
-const MatrixTile *findMatrixTile(
-    mlir::Operation *, llvm::ArrayRef<int64_t>,
-    const compilerinfra::TargetProfile &,
-    mlir::DictionaryAttr native = {},
-    bool split = false);
+const MatrixTile *findMatrixTile(mlir::Operation *, llvm::ArrayRef<int64_t>,
+                                 const compilerinfra::TargetProfile &,
+                                 mlir::DictionaryAttr native = {},
+                                 bool split = false);
 bool supportsMatrixTile(mlir::Operation *, mlir::Attribute,
                         const compilerinfra::TargetProfile &);
 

@@ -173,7 +173,7 @@ TerminalPrinter cutilePrinter() {
           c.line(v.blockArguments()[0] + " = ct.astype(ct.bid(0),ct.int64)");
         return llvm::Error::success();
       });
-  intentdsl::block::registerPythonTileControl(p,"ct_src.carry_id");
+  intentdsl::block::registerPythonTileControl(p, "ct_src.carry_id");
   localExpr("ct_src.e8m0", [](const LocalOpView &v) {
     using F = intentdsl::kir::MX8Block;
     return ("ct.bitcast(ct.where(" + v.operand(0) +
@@ -284,12 +284,15 @@ TerminalPrinter cutilePrinter() {
   });
   localExpr("ct_src.tile_atomic_value",[](const LocalOpView &v) {
     auto code=v.attrOfType<StringAttr>("kind").getValue();
-    StringRef fn=code=="exchange"?"xchg":code=="compare_exchange"?"cas":code;
+    StringRef fn = code == "exchange"           ? "xchg"
+                   : code == "compare_exchange" ? "cas"
+                                                : code;
     auto rank=cast<MemRefType>(v.operandType(0)).getRank();
     SmallVector<std::string> indices;
     for(int i=0;i<rank;++i)indices.push_back(("ct.where("+v.operand(2)+","+v.operand(1)+"["+std::to_string(i)+"],-1)").str());
     std::string args=(v.operand(0)+",("+llvm::join(indices,",")+",)").str();
-    if(v.attr("zero_update"))args+=",0";
+    if (v.attr("zero_update"))
+      args += ",0";
     for(unsigned i=3;i<v.numOperands();++i)args+=","+v.operand(i).str();
     auto order=v.attrOfType<StringAttr>("ordering").getValue().upper();
     return "ct.atomic_"+fn.str()+"("+args+",memory_order=ct.MemoryOrder."+order+",memory_scope=ct.MemoryScope.DEVICE)";
@@ -411,13 +414,14 @@ TerminalPrinter cutilePrinter() {
       return "ct." + std::string(method) + "(" + llvm::join(v.operands(), ",") +
              ",rounding_mode=ct.RoundingMode.RN)";
     });
-  for (auto n : {"extf", "truncf", "extsi", "index_cast", "trunci",
-                 "sitofp", "fptosi"})
+  for (auto n :
+       {"extf", "truncf", "extsi", "index_cast", "trunci", "sitofp", "fptosi"})
     localExpr("arith." + std::string(n), [](const LocalOpView &v) {
       return ("ct.astype(" + v.operand(0) + "," + dtype(v.resultType(0)) + ")")
           .str();
     });
-  intentdsl::block::registerTileArithmetic(localExpr,{"ct.astype","ct.uint","ct.bool_",dtype});
+  intentdsl::block::registerTileArithmetic(
+      localExpr, {"ct.astype", "ct.uint", "ct.bool_", dtype});
   localExpr("arith.bitcast", [](const LocalOpView &v) {
     return ("ct.bitcast(" + v.operand(0) + "," + dtype(v.resultType(0)) + ")")
         .str();
@@ -575,10 +579,9 @@ TerminalPrinter cutilePrinter() {
                         {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
   p.allowEnumStringAttr("ct_src.tile_scalar_cas", "ordering",
                         {"relaxed", "acquire", "release", "acq_rel"});
-  p.allowEnumStringAttr(
-      "ct_src.tile_atomic_value", "kind",
-      {"add", "compare_exchange", "exchange", "and", "or",
-       "xor", "min", "max"});
+  p.allowEnumStringAttr("ct_src.tile_atomic_value", "kind",
+                        {"add", "compare_exchange", "exchange", "and", "or",
+                         "xor", "min", "max"});
   p.allowEnumStringAttr("ct_src.tile_atomic_value", "ordering",
                         {"relaxed", "acquire", "release", "acq_rel"});
   p.allowEnumStringAttr("ct_src.tile_read", "eviction_policy",

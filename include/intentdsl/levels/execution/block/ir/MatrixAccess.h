@@ -39,7 +39,8 @@ struct MatrixAccess {
     llvm_unreachable("verified contraction view");
   }
   mlir::DenseI64ArrayAttr directPanel(bool left) const {
-    return dot.getAttrOfType<mlir::DenseI64ArrayAttr>(left?"block.left_panel_axes":"block.right_panel_axes");
+    return dot.getAttrOfType<mlir::DenseI64ArrayAttr>(
+        left ? "block.left_panel_axes" : "block.right_panel_axes");
   }
   mlir::Value offsets() const { return kir::contractOffsets(dot); }
   mlir::Value routes() const { return kir::contractRoutes(dot); }

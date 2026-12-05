@@ -26,7 +26,8 @@ llvm::Error describeArtifact(ModuleOp m, llvm::raw_pwrite_stream &out) {
           return llvm::createStringError("invalid native array views");
         views = std::move(*value->getAsObject());
       }
-      return intentdsl::block::emitMatrixPackage(fn,"",out,3,std::move(views));
+      return intentdsl::block::emitMatrixPackage(fn, "", out, 3,
+                                                 std::move(views));
     }
     if (fn.front().front().hasAttr("block.pair_axis"))
       return intentdsl::block::emitOwnerArtifact(

@@ -296,15 +296,17 @@ private:
       if(n=="count_keys"){
         fragment.getDefiningOp()->setAttr("bin_mode",binMode);
       }
-      bool keys=n=="count_keys";
-      auto *caps=profile.services.get<intentdsl::RowCapacity>();
-      auto panel=keys ? keyPanel:IntegerAttr{};
-      if(!panel && caps){
-        auto count=op->getAttrOfType<IntegerAttr>(keys?"span":"extent");
-        auto width=caps->panelWidth(keys,count.getInt());
-        if(width)panel=rw.getI64IntegerAttr(width);
+      bool keys = n == "count_keys";
+      auto *caps = profile.services.get<intentdsl::RowCapacity>();
+      auto panel = keys ? keyPanel : IntegerAttr{};
+      if (!panel && caps) {
+        auto count = op->getAttrOfType<IntegerAttr>(keys ? "span" : "extent");
+        auto width = caps->panelWidth(keys, count.getInt());
+        if (width)
+          panel = rw.getI64IntegerAttr(width);
       }
-      if(panel)fragment.getDefiningOp()->setAttr("native_panel",panel);
+      if (panel)
+        fragment.getDefiningOp()->setAttr("native_panel", panel);
       local.map(v,fragment);return fragment;
     }
     if (n == "field") {

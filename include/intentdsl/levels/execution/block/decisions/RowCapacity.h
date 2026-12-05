@@ -56,10 +56,11 @@ struct RowCapacity {
   bool onlineRowReductions = false;
   bool binary64RowReductions = false;
   int64_t maxColumnPanel = 0, maxKeyPanel = 0, fixedKeyPanel = 0;
-  int64_t panelWidth(bool keys,int64_t count) const {
-    if(keys && fixedKeyPanel)return fixedKeyPanel;
-    return std::min<uint64_t>(keys?maxKeyPanel:maxColumnPanel,
-                              llvm::PowerOf2Ceil(std::max<int64_t>(1,count)));
+  int64_t panelWidth(bool keys, int64_t count) const {
+    if (keys && fixedKeyPanel)
+      return fixedKeyPanel;
+    return std::min<uint64_t>(keys ? maxKeyPanel : maxColumnPanel,
+                              llvm::PowerOf2Ceil(std::max<int64_t>(1, count)));
   }
   bool rectangularProjectedRows = false;
   llvm::SmallVector<unsigned> independentWidths;

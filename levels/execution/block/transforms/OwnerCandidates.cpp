@@ -60,8 +60,9 @@ void registerOwnerCandidates(Unit &u) {
           tiles.push_back(b.getDenseI64ArrayAttr({rows, span, *axis}));
     if (!tiles.empty()) space.setAttr("block.paired_tiles", b.getArrayAttr(tiles));
   });
-  add("encoded-panels", [](Operation &space, const TargetProfile &p, Builder &b) {
-    auto machine=p.services.get<OwnerMachine>();
+  add("encoded-panels", [](Operation &space, const TargetProfile &p,
+                           Builder &b) {
+    auto machine = p.services.get<OwnerMachine>();
     if (machine && machine->mappedPanelProducts &&
         space.getName().getStringRef() == "block.owner_space" &&
         mappedProduct(&space, p.services.get<intentdsl::CallFacts>()))

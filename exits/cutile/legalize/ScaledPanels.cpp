@@ -14,12 +14,14 @@ Value scaledPanels(Tiles &t, MatrixAccess &p) {
   auto &b = t.b;
   auto loc = t.loc;
   if (p.dot.getName().stripDialect() == "quant_contract") {
-    auto range=p.dot.getAttrOfType<DenseI64ArrayAttr>("block.packed_scale_interval");
-    if(!range)return {};
+    auto range =
+        p.dot.getAttrOfType<DenseI64ArrayAttr>("block.packed_scale_interval");
+    if (!range)
+      return {};
     int64_t m = p.tile[0], n = p.tile[1], k = p.tile[2];
     int64_t totalM = p.shape[0], totalN = p.shape[1], totalK = p.shape[2];
     int64_t totalGroups = totalK / 32;
-    bool native=p.dot.hasAttr("block.packed_native_dot");
+    bool native = p.dot.hasAttr("block.packed_native_dot");
     int64_t g = k / 32, kBytes = k / 2;
     Value a = p.dot.getOperand(0), sa = p.dot.getOperand(1),
           rhs = p.dot.getOperand(2);
@@ -41,7 +43,9 @@ Value scaledPanels(Tiles &t, MatrixAccess &p) {
     auto allRS = scale.column == 0
                      ? read(scale.view, {n, totalGroups}, {yblock, zero}, false)
                      : read(scale.view, {totalGroups, n}, {zero, yblock}, false);
-    auto valid=b.create<arith::AndIOp>(loc,scalesInRange(t,allLS,range,true),scalesInRange(t,allRS,range,true));
+    auto valid =
+        b.create<arith::AndIOp>(loc, scalesInRange(t, allLS, range, true),
+                                scalesInRange(t, allRS, range, true));
     auto matrix = t.shaped({m, n}, b.getF32Type());
     auto emitLoop = [&](bool fast) -> Value {
       auto loop = b.create<scf::ForOp>(
@@ -70,18 +74,19 @@ Value scaledPanels(Tiles &t, MatrixAccess &p) {
                             b.getStringAttr("exits/cutile::scaled-mma"))})
                    ->getResult(0);
       } else {
-        next=decodedProduct(t,lhsBytes,left,rhsBytes,right,acc,k,true,fast);
+        next = decodedProduct(t, lhsBytes, left, rhsBytes, right, acc, k, true,
+                              fast);
       }
       b.create<scf::YieldOp>(loc, next);
       return loop.getResult(0);
     };
-    return guardedProduct(t,valid,matrix,emitLoop);
+    return guardedProduct(t, valid, matrix, emitLoop);
   }
   auto format = intentdsl::kir::MX8Block{};
   auto m = p.tile[0], n = p.tile[1], k = p.tile[2], g = k / format.group;
   auto *dispatch = p.dot.getPrevNode();
   auto range = dispatch->getAttrOfType<DenseI64ArrayAttr>("interval");
-  bool native=dispatch->getAttrOfType<StringAttr>("on_match")=="mx";
+  bool native = dispatch->getAttrOfType<StringAttr>("on_match") == "mx";
   auto flat = p.dot.getAttrOfType<DenseI64ArrayAttr>("block.flat_groups");
   auto a = p.dot.getOperand(0), sa = p.dot.getOperand(1),
        rhs = p.dot.getOperand(2);
@@ -133,13 +138,15 @@ Value scaledPanels(Tiles &t, MatrixAccess &p) {
               {b.getNamedAttr("ci.implementation",
                               b.getStringAttr("exits/cutile::scaled-mma"))})
           ->getResult(0);
-    return decodedProduct(t,lhs,left,rv,right,acc,k,false,fast);
+    return decodedProduct(t, lhs, left, rv, right, acc, k, false, fast);
   };
   if (dispatch->getAttrOfType<StringAttr>("on_match") == "float32") {
     b.create<scf::YieldOp>(loc, product(false));
   } else {
-    Value valid=b.create<arith::AndIOp>(loc,scalesInRange(t,left,range,false),scalesInRange(t,right,range,false));
-    b.create<scf::YieldOp>(loc,guardedProduct(t,valid,matrix,product));
+    Value valid =
+        b.create<arith::AndIOp>(loc, scalesInRange(t, left, range, false),
+                                scalesInRange(t, right, range, false));
+    b.create<scf::YieldOp>(loc, guardedProduct(t, valid, matrix, product));
   }
   b.setInsertionPointAfter(loop);
   return loop.getResult(0);

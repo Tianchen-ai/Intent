@@ -210,8 +210,10 @@ TerminalPrinter tilePrinter() {
     auto order=v.attrOfType<StringAttr>("ordering").getValue().str();
     std::string ptr=(v.operand(0)+"+"+v.operand(1)).str(),mask=v.operand(2).str();
 
-    StringRef fn=kind=="exchange"?"xchg":kind;
-    return "tl.atomic_"+fn.str()+"("+ptr+","+(v.attr("zero_update")?"0":v.operand(3).str())+",mask="+mask+",sem='"+order+"',scope='gpu')";
+    StringRef fn = kind == "exchange" ? "xchg" : kind;
+    return "tl.atomic_" + fn.str() + "(" + ptr + "," +
+           (v.attr("zero_update") ? "0" : v.operand(3).str()) +
+           ",mask=" + mask + ",sem='" + order + "',scope='gpu')";
   });
   leaf("triton_src.tile_atomic_add", [](const LocalOpView &v) {
     return ("tl.atomic_add(" + v.operand(0) + "+" + v.operand(1) + "," +
@@ -326,7 +328,7 @@ TerminalPrinter tilePrinter() {
                 : (getElementTypeOrSelf(v.resultType(0)).isF64() ? "libdevice.sqrt_rn(" : "tl.sqrt_rn(") + v.operand(0) + ")")
         .str();
   });
-  intentdsl::block::registerPythonTileControl(p,"triton_src.carry_id");
+  intentdsl::block::registerPythonTileControl(p, "triton_src.carry_id");
   for (auto name :
        {"arith.truncf", "arith.extf", "arith.extsi", "arith.sitofp",
         "arith.fptosi", "arith.index_cast", "arith.trunci"})
@@ -334,7 +336,8 @@ TerminalPrinter tilePrinter() {
       return ("tl.cast(" + v.operand(0) + "," + dtype(v.resultType(0)) + ")")
           .str();
     });
-  intentdsl::block::registerTileArithmetic(leaf,{"tl.cast","tl.uint","tl.int1",dtype});
+  intentdsl::block::registerTileArithmetic(
+      leaf, {"tl.cast", "tl.uint", "tl.int1", dtype});
   p.operations["arith.divsi"] = PrintRule::format("$r0 = $0//$1");
   leaf("arith.bitcast", [](const LocalOpView &v) {
     return ("tl.cast(" + v.operand(0) + "," + dtype(v.resultType(0)) + ",bitcast=True)").str();
@@ -423,10 +426,9 @@ TerminalPrinter tritonPrinter() {
       {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
   printer.allowEnumStringAttr("triton_src.tile_scalar_cas", "ordering",
                               {"relaxed", "acquire", "release", "acq_rel"});
-  printer.allowEnumStringAttr(
-      "triton_src.tile_atomic_value", "kind",
-      {"add", "compare_exchange", "exchange", "and", "or",
-       "xor", "min", "max"});
+  printer.allowEnumStringAttr("triton_src.tile_atomic_value", "kind",
+                              {"add", "compare_exchange", "exchange", "and",
+                               "or", "xor", "min", "max"});
   printer.allowEnumStringAttr("triton_src.tile_atomic_value", "ordering",
                               {"relaxed", "acquire", "release", "acq_rel"});
   printer.allowEnumStringAttr("triton_src.tile_read", "eviction_policy",

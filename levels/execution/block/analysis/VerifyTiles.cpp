@@ -82,7 +82,10 @@ verifyTileProgram(func::FuncOp fn, const TargetProfile &profile,
     auto native = sp.getAttrOfType<DictionaryAttr>("block.native_row");
     auto caps = profile.services.get<intentdsl::block::MatrixTarget>();
     if (sp.hasAttr("block.split_library")) {
-      if (!native || native.size()!=1 || !native.getAs<BoolAttr>("library_gemm") || !native.getAs<BoolAttr>("library_gemm").getValue() || !dims || dims.size() != 4 ||
+      if (!native || native.size() != 1 ||
+          !native.getAs<BoolAttr>("library_gemm") ||
+          !native.getAs<BoolAttr>("library_gemm").getValue() || !dims ||
+          dims.size() != 4 ||
           llvm::any_of(dims.asArrayRef(), [](auto i) { return i < 0; }) ||
           !tile || tile.size() != 3 ||
           tile.asArrayRef() != ArrayRef<int64_t>{1, 1, 1} || !caps ||
@@ -257,17 +260,32 @@ verifyTileProgram(func::FuncOp fn, const TargetProfile &profile,
     if(name=="tile_scalar_cas" && !llvm::is_contained(ArrayRef<StringRef>{"relaxed","acquire","release","acq_rel"},op->getAttrOfType<StringAttr>("ordering").getValue()))
       return op->emitError("unsupported GPU compare-exchange ordering"),WalkResult::interrupt();
     if(name=="tile_atomic_value") {
-      bool zeroUpdate=bool(op->getAttrOfType<UnitAttr>("zero_update"));
+      bool zeroUpdate = bool(op->getAttrOfType<UnitAttr>("zero_update"));
       auto kind=op->getAttrOfType<StringAttr>("kind").getValue();
       auto order=op->getAttrOfType<StringAttr>("ordering").getValue();
       auto *addr=op->getOperand(1).getDefiningOp();auto result=cast<RankedTensorType>(op->getResult(0).getType());
-      if(!llvm::is_contained(ArrayRef<StringRef>{"relaxed","acquire","release","acq_rel"},order) ||
-         !llvm::is_contained(ArrayRef<StringRef>{"add","compare_exchange","exchange","and","or","xor","min","max"},kind) ||
-         !addr || addr->getName().stripDialect()!="tile_address" || addr->getOperand(0)!=op->getOperand(0) ||
-         !result.getElementType().isInteger(32) || !cast<MemRefType>(op->getOperand(0).getType()).getElementType().isInteger(32) ||
-         shape(op->getOperand(1).getType())!=result.getShape() || op->getOperand(2).getType()!=result.clone(IntegerType::get(fn.getContext(),1)) ||
-         (op->hasAttr("zero_update") && (!zeroUpdate || kind!="add")) || op->getNumOperands()!=(zeroUpdate?3:kind=="compare_exchange"?5:4) ||
-         !llvm::all_of(op->getOperands().drop_front(3),[&](Value v){return v.getType()==result;}))
+      if (!llvm::is_contained(
+              ArrayRef<StringRef>{"relaxed", "acquire", "release", "acq_rel"},
+              order) ||
+          !llvm::is_contained(ArrayRef<StringRef>{"add", "compare_exchange",
+                                                  "exchange", "and", "or",
+                                                  "xor", "min", "max"},
+                              kind) ||
+          !addr || addr->getName().stripDialect() != "tile_address" ||
+          addr->getOperand(0) != op->getOperand(0) ||
+          !result.getElementType().isInteger(32) ||
+          !cast<MemRefType>(op->getOperand(0).getType())
+               .getElementType()
+               .isInteger(32) ||
+          shape(op->getOperand(1).getType()) != result.getShape() ||
+          op->getOperand(2).getType() !=
+              result.clone(IntegerType::get(fn.getContext(), 1)) ||
+          (op->hasAttr("zero_update") && (!zeroUpdate || kind != "add")) ||
+          op->getNumOperands() != (zeroUpdate                   ? 3
+                                   : kind == "compare_exchange" ? 5
+                                                                : 4) ||
+          !llvm::all_of(op->getOperands().drop_front(3),
+                        [&](Value v) { return v.getType() == result; }))
         return op->emitError("unsupported atomic payload, address, scope or memory ordering"),WalkResult::interrupt();
     }
     if (name == "tile_read" || name == "tile_write" ||

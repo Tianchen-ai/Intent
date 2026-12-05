@@ -1,7 +1,9 @@
 #pragma once
+#include "intentdsl/levels/execution/block/ir/TileContracts.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 namespace intentdsl::cutile {
+inline constexpr block::MatrixOperands matrixOperands{1, false, false};
 struct ArrayIndices {
   unsigned bits;
   bool permitTma;

@@ -314,17 +314,18 @@ static bool matrixTmaAmortized(MatrixAccess &p) {
 
 Value tritonMatrixRead(Tiles &t, MatrixAccess &p, bool left, Value group,
                        Value panel) {
-  auto axes=p.directPanel(left);
-  if(!axes || !t.fn->hasAttr("triton_src.tma") || !matrixTmaAmortized(p))return {};
-  auto view=p.dot.getOperand(left?0:1);
-  int rank=p.rank(view),batch=axes[0],inner=axes[1];
+  auto axes = p.directPanel(left);
+  if (!axes || !t.fn->hasAttr("triton_src.tma") || !matrixTmaAmortized(p))
+    return {};
+  auto view = p.dot.getOperand(left ? 0 : 1);
+  int rank = p.rank(view), batch = axes[0], inner = axes[1];
   SmallVector<int64_t> viewShape, viewStrides;
   int64_t elemBytes = 0;
   if (!directViewLayout(view, t.fn, viewShape, viewStrides, elemBytes))
     return {};
   auto &b = t.b;
   auto loc = t.loc;
-  int freeAx=axes[2];
+  int freeAx = axes[2];
   int64_t freeTile = p.tile[left ? 0 : 1], kTile = p.tile[2];
   Value freeOff =
       b.create<arith::MulIOp>(loc, t.pid(left ? 0 : 1), t.integer(freeTile));
@@ -502,9 +503,11 @@ Value tritonScaledPanels(Tiles &t, MatrixAccess &p) {
   auto &b = t.b;
   auto loc = t.loc;
   if (p.dot.getName().stripDialect() == "quant_contract") {
-    auto range=p.dot.getAttrOfType<DenseI64ArrayAttr>("block.packed_scale_interval");
-    if(!range)return {};
-    const auto *spec=intentdsl::kir::quantFormatSpec(p.dot);
+    auto range =
+        p.dot.getAttrOfType<DenseI64ArrayAttr>("block.packed_scale_interval");
+    if (!range)
+      return {};
+    const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
     int64_t m = p.tile[0], n = p.tile[1], k = p.tile[2];
     int64_t totalM = p.shape[0], totalN = p.shape[1], totalK = p.shape[2];
     int64_t g = k / 32, kBytes = k / 2;
@@ -576,7 +579,9 @@ Value tritonScaledPanels(Tiles &t, MatrixAccess &p) {
           loc, maskAllRS, rawAllRS,
           t.like(biasI8, cast<RankedTensorType>(rawAllRS.getType())));
     }
-    auto valid=b.create<arith::AndIOp>(loc,scalesInRange(t,allLS,range,true),scalesInRange(t,allRS,range,true));
+    auto valid =
+        b.create<arith::AndIOp>(loc, scalesInRange(t, allLS, range, true),
+                                scalesInRange(t, allRS, range, true));
     auto matrix = t.shaped({m, n}, b.getF32Type());
     auto emitLoop = [&](bool fast) -> Value {
       int64_t stepK = fast ? k : 32;
@@ -660,12 +665,13 @@ Value tritonScaledPanels(Tiles &t, MatrixAccess &p) {
                             b.getStringAttr("exits/triton::scaled-mma"))})
                    ->getResult(0);
       } else {
-        next=decodedProduct(t,lhsBytes,leftScale,rhsBytes,rightScaleGN,acc,stepK,true,false);
+        next = decodedProduct(t, lhsBytes, leftScale, rhsBytes, rightScaleGN,
+                              acc, stepK, true, false);
       }
       b.create<scf::YieldOp>(loc, next);
       return loop.getResult(0);
     };
-    return guardedProduct(t,valid,matrix,emitLoop);
+    return guardedProduct(t, valid, matrix, emitLoop);
   }
   auto format = intentdsl::kir::MX8Block{};
   int64_t m = p.tile[0], n = p.tile[1], k = p.tile[2], g = k / format.group;
@@ -774,13 +780,16 @@ Value tritonScaledPanels(Tiles &t, MatrixAccess &p) {
               {b.getNamedAttr("ci.implementation",
                               b.getStringAttr("exits/triton::scaled-mma"))})
           ->getResult(0);
-    return decodedProduct(t,lhs,leftScale,rv,rightScaleGN,acc,k,false,fast);
+    return decodedProduct(t, lhs, leftScale, rv, rightScaleGN, acc, k, false,
+                          fast);
   };
   if (dispatch->getAttrOfType<StringAttr>("on_match") == "float32") {
     b.create<scf::YieldOp>(loc, product(false));
   } else {
-    Value valid=b.create<arith::AndIOp>(loc,scalesInRange(t,leftScale,range,false),scalesInRange(t,rightScaleNG,range,false));
-    b.create<scf::YieldOp>(loc,guardedProduct(t,valid,matrix,product));
+    Value valid =
+        b.create<arith::AndIOp>(loc, scalesInRange(t, leftScale, range, false),
+                                scalesInRange(t, rightScaleNG, range, false));
+    b.create<scf::YieldOp>(loc, guardedProduct(t, valid, matrix, product));
   }
   b.setInsertionPointAfter(loop);
   return loop.getResult(0);

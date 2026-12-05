@@ -17,8 +17,7 @@ LogicalResult verifyMatrixExit(func::FuncOp fn,const compilerinfra::TargetProfil
   auto cap = profile.services.get<intentdsl::itsrc::TritonTarget>();
   if (!cap || fn->hasAttr("triton_src.tma") != cap->permitTma)
     return fn.emitError("invalid Triton transfer capability");
-  return intentdsl::block::verifyScaleDispatch(
-      fn, profile, "triton_src");
+  return intentdsl::block::verifyScaleDispatch(fn, profile, "triton_src");
 }
 struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Legalize)

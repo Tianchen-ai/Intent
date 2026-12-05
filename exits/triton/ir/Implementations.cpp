@@ -10,69 +10,12 @@ namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
 using namespace compilerinfra;
 namespace {
-bool validMomentTuple(Type t, ArrayRef<int64_t> expectedRow = {}) {
-  auto tuple = dyn_cast<TupleType>(t);
-  if (!tuple || tuple.size() != 3)
-    return false;
-  auto c = dyn_cast<RankedTensorType>(tuple.getType(0));
-  auto m1 = dyn_cast<RankedTensorType>(tuple.getType(1));
-  auto m2 = dyn_cast<RankedTensorType>(tuple.getType(2));
-  if (!c || !m1 || !m2 || c.getRank() != 1 || m1.getRank() != 1 ||
-      m2.getRank() != 1 || !c.getElementType().isInteger(32) ||
-      !m1.getElementType().isF32() || !m2.getElementType().isF32() ||
-      c.getShape() != m1.getShape() || m1 != m2)
-    return false;
-  return expectedRow.empty() || c.getShape() == expectedRow;
-}
-
-bool validReducedShape(RankedTensorType input, int64_t axis, Type resultType) {
-  if (getElementTypeOrSelf(resultType) != input.getElementType())
-    return false;
-  if (axis == -1)
-    return !isa<ShapedType>(resultType);
-  if (axis < 0 || axis >= input.getRank())
-    return false;
-  SmallVector<int64_t> dims(input.getShape());
-  dims.erase(dims.begin() + axis);
-  if (dims.empty())
-    return !isa<ShapedType>(resultType);
-  auto out = dyn_cast<RankedTensorType>(resultType);
-  return out && out.getShape() == ArrayRef<int64_t>(dims);
-}
-
-bool validCollectiveElement(Type elem) {
-  return elem.isInteger(1) || elem.isInteger(32) || elem.isInteger(64) ||
-         elem.isF16() || elem.isBF16() || elem.isF32();
-}
-
+using intentdsl::block::validCollectiveElement;
+using intentdsl::block::validMomentTuple;
+using intentdsl::block::validReducedShape;
 LogicalResult dotSignature(Operation *op) {
-  if (!isMemoryEffectFree(op) || op->getNumResults() != 1 ||
-      (op->getNumOperands() != 2 && op->getNumOperands() != 3))
-    return failure();
-  auto trAttr = op->getAttrOfType<BoolAttr>("transpose_rhs");
-  if (!trAttr)
-    return failure();
-  auto l = shape(op->getOperand(0).getType()),
-       r = shape(op->getOperand(1).getType()),
-       m = shape(op->getResult(0).getType());
-  bool tr = trAttr.getValue();
-  auto element = getElementTypeOrSelf(op->getOperand(0).getType());
-  auto acc = getElementTypeOrSelf(op->getResult(0).getType());
-  bool type = element.isInteger(8)
-                  ? acc.isInteger(32)
-                  : ((isa<Float8E4M3FNType,Float8E5M2Type>(element) || element.isBF16() ||
-                      element.isF16() || element.isF32()) &&
-                     acc.isF32());
-  return success(
-      type && element == getElementTypeOrSelf(op->getOperand(1).getType()) &&
-      l.size() == 2 && r.size() == 2 && m.size() == 2 &&
-      !ShapedType::isDynamic(l[0]) && !ShapedType::isDynamic(l[1]) &&
-      !ShapedType::isDynamic(m[1]) && l[1] == r[tr ? 1 : 0] && m[0] == l[0] &&
-      m[1] == r[tr ? 0 : 1] && l[0] >= 16 && l[1] >= 16 && m[1] >= 16 &&
-      (op->getNumOperands() == 2 ||
-       op->getOperand(2).getType() == op->getResult(0).getType()));
+  return intentdsl::itsrc::matrixOperands.verify(op);
 }
-
 LogicalResult collectiveSignature(Operation *op) {
   if (!isMemoryEffectFree(op) || op->getNumOperands() != 1 ||
       op->getNumResults() != 1)
@@ -262,15 +205,7 @@ void tileContracts(Unit &unit) {
     tc.shape.minResults = 1;
     tc.shape.maxResults = 1;
     if (isDot) {
-      tc.shape.minOperands = 2;
-      tc.shape.maxOperands = 3;
-      tc.shape.operandRanks = {2, 2};
-      tc.shape.resultRanks = {2};
-      tc.operandTypes = {ScalarTypeKind::I8,  ScalarTypeKind::I32,
-                         ScalarTypeKind::F8E4M3FN, ScalarTypeKind::F8E5M2, ScalarTypeKind::F16,
-                         ScalarTypeKind::BF16, ScalarTypeKind::F32};
-      tc.resultTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
-      tc.accumulatorTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
+      tc = intentdsl::block::matrixTileContract(false);
     } else {
       tc.shape.minOperands = 1;
       tc.shape.maxOperands = 1;
@@ -302,60 +237,14 @@ void tileContracts(Unit &unit) {
     sc.numerical = "MX8 E8M0 block-scaled FP8 Tensor Core accumulation into FP32";
     sc.estimator = "exits/triton::matrix-issues";
     sc.costParameters = {"M", "N", "K"};
-    TypedContract tc;
-    tc.effects = EffectMask::None;
-    tc.shape.minOperands = 5;
-    tc.shape.maxOperands = 5;
-    tc.shape.minResults = 1;
-    tc.shape.maxResults = 1;
-    tc.shape.operandRanks = {2, 2, 2, 2, 2};
-    tc.shape.resultRanks = {2};
-    tc.operandTypes = {ScalarTypeKind::F8E4M3FN, ScalarTypeKind::F8E5M2, ScalarTypeKind::I8,
-                       ScalarTypeKind::F32};
-    tc.resultTypes = {ScalarTypeKind::F32};
-    tc.accumulatorTypes = {ScalarTypeKind::F32};
-    sc.typed = std::move(tc);
+    sc.typed = intentdsl::block::matrixTileContract(true);
     sc.available = [](const TargetProfile &p) -> llvm::Error {
       auto t = p.services.get<intentdsl::itsrc::TritonTarget>();
       if (!t || !t->scaledMma)
         return llvm::createStringError("missing Triton scaled MMA capability");
       return llvm::Error::success();
     };
-    sc.verify = [](Operation *o) -> LogicalResult {
-      if (!isMemoryEffectFree(o) || o->getNumOperands() != 5 ||
-          o->getNumResults() != 1)
-        return failure();
-      auto aTy = dyn_cast<RankedTensorType>(o->getOperand(0).getType());
-      auto lsTy = dyn_cast<RankedTensorType>(o->getOperand(1).getType());
-      auto bTy = dyn_cast<RankedTensorType>(o->getOperand(2).getType());
-      auto rsTy = dyn_cast<RankedTensorType>(o->getOperand(3).getType());
-      auto resTy = dyn_cast<RankedTensorType>(o->getResult(0).getType());
-      if (!aTy || !lsTy || !bTy || !rsTy || !resTy)
-        return failure();
-      auto fmtAttr = o->getAttrOfType<StringAttr>("format");
-      bool isFp4 = fmtAttr && fmtAttr.getValue() == "e2m1";
-      auto g = intentdsl::kir::MX8Block::group;
-      int64_t kElems = isFp4 ? aTy.getDimSize(1) * 2 : aTy.getDimSize(1);
-      bool elemOk = isFp4 ? (aTy.getElementType().isInteger(8) &&
-                             bTy.getElementType().isInteger(8))
-                          : (isa<Float8E4M3FNType,Float8E5M2Type>(aTy.getElementType()) &&
-                             isa<Float8E4M3FNType,Float8E5M2Type>(bTy.getElementType()));
-      return success(
-          aTy.getRank() == 2 && bTy.getRank() == 2 && resTy.getRank() == 2 &&
-          elemOk && (!fmtAttr || isFp4 || fmtAttr.getValue() == "e4m3") &&
-          resTy.getElementType().isF32() &&
-          o->getOperand(4).getType() == resTy &&
-          kElems > 0 && kElems % g == 0 &&
-          aTy.getDimSize(1) == bTy.getDimSize(0) &&
-          resTy.getDimSize(0) == aTy.getDimSize(0) &&
-          resTy.getDimSize(1) == bTy.getDimSize(1) &&
-          lsTy.getElementType().isInteger(8) &&
-          rsTy.getElementType().isInteger(8) &&
-          lsTy.getShape() ==
-              ArrayRef<int64_t>{aTy.getDimSize(0), kElems / g} &&
-          rsTy.getShape() ==
-              ArrayRef<int64_t>{bTy.getDimSize(1), kElems / g});
-    };
+    sc.verify = dotSignature;
     unit.implementations.push_back({std::move(sc), COMPILERINFRA_SOURCE});
   }
   {

@@ -11,9 +11,11 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   TargetProfile profile;
-  if(auto err=intentdsl::block::bindCudaProfile(profile,options))return err;
-  auto arch=options.getInteger("sm");
-  if(!arch)return profile;
+  if (auto err = intentdsl::block::bindCudaProfile(profile, options))
+    return err;
+  auto arch = options.getInteger("sm");
+  if (!arch)
+    return profile;
   if (*arch != 90 && *arch != 120)
     return llvm::createStringError("unsupported Triton GPU architecture");
   auto target = std::make_shared<intentdsl::itsrc::TritonTarget>();
@@ -24,11 +26,14 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
     return std::move(err);
   auto caps = std::make_shared<intentdsl::RowCapacity>();
   caps->onlineRowReductions = true;
-  caps->maxColumnPanel=256;
-  caps->maxKeyPanel=8192;
+  caps->maxColumnPanel = 256;
+  caps->maxKeyPanel = 8192;
   caps->binary64RowReductions = true;
   caps->globalAtomicBins=true;
-  auto matrix=intentdsl::block::cudaMatrixTarget("exits/triton",options,intentdsl::block::MatrixTarget::ScaledAccess::MaskedTiles,target->scaledMma,true);
+  auto matrix = intentdsl::block::cudaMatrixTarget(
+      "exits/triton", options,
+      intentdsl::block::MatrixTarget::ScaledAccess::MaskedTiles,
+      target->scaledMma, intentdsl::itsrc::matrixOperands.mixedMX);
   matrix->smMmaOpsPerNs = (*arch == 90 ? 4500.0 : 1800.0);
   matrix->librarySmMmaOpsPerNs = (*arch == 90 ? 5500.0 : 2100.0);
   if (*arch == 90)
@@ -128,7 +133,8 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
                   /*scatterPanelWidth=*/*arch == 90 ? 32 : 64,
                   /*histogramPanelWidth=*/residentEl * 2,
                   /*minHistogramPanelWidth=*/64,
-                  /*sortPanelWidth=*/*warp * *warp, /*minimumMatrixRows=*/16, /*mappedPanelProducts=*/true, /*scalarizeMaskedCAS=*/true})))
+                  /*sortPanelWidth=*/*warp * *warp, /*minimumMatrixRows=*/16,
+                  /*mappedPanelProducts=*/true, /*scalarizeMaskedCAS=*/true})))
     return err;
   std::string cal = options.getString("calibration")
                         .value_or(*arch == 90 ? "sm90" : "sm120")

@@ -339,7 +339,9 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Lower)
   bool tma;
   intentdsl::CallFacts facts;
-  Lower(const intentdsl::cutile::ArrayIndices &indices,const intentdsl::CallFacts &f) : tma(indices.permitTma),facts(f) {}
+  Lower(const intentdsl::cutile::ArrayIndices &indices,
+        const intentdsl::CallFacts &f)
+      : tma(indices.permitTma), facts(f) {}
   void runOnOperation() final {
     auto fn=*getOperation().getOps<func::FuncOp>().begin();
     if(tma)fn->setAttr("ct_src.tma",UnitAttr::get(fn.getContext()));
@@ -387,8 +389,8 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
         s.addAttribute("ct_src.page_tma", b.getUnitAttr());
       if (panelPermitsTma(op, fn, facts, tma))
         s.addAttribute("ct_src.panel_tma", b.getUnitAttr());
-      if (ownerRectPermitsTma(op,fn,facts,tma))
-        s.addAttribute("ct_src.owner_tma",b.getUnitAttr());
+      if (ownerRectPermitsTma(op, fn, facts, tma))
+        s.addAttribute("ct_src.owner_tma", b.getUnitAttr());
       if (slab && rectangularSlab(op, fn)) {
         s.addAttribute("ct_src.rectangular", b.getUnitAttr());
         bool bcast = code == "load" && broadcastInner(op->getOperand(0), fn);
@@ -688,12 +690,13 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
     }
     else if(intentdsl::kir::matrixDomain(fn)){
       intentdsl::block::MatrixAccess p(fn);
-      if(auto flat=p.dot.getAttrOfType<DenseI64ArrayAttr>("block.flat_groups")){
+      if (auto flat =
+              p.dot.getAttrOfType<DenseI64ArrayAttr>("block.flat_groups")) {
         bool canUseFlat = true;
         int64_t packedK = p.shape[2];
         if (p.dot.getName().stripDialect() == "quant_contract") {
           const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
-          canUseFlat=p.dot.hasAttr("block.packed_scale_interval");
+          canUseFlat = p.dot.hasAttr("block.packed_scale_interval");
           if (canUseFlat)
             packedK = p.shape[2] / spec->packFactor;
         }
@@ -1086,7 +1089,7 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
       // The callable ABI follows the target. Arithmetic starts at full width.
       f->setAttr("ct_src.index_bits", b.getI32IntegerAttr(intentdsl::cutile::indexBits(f, profile)));
       f->setAttr("ct_src.extra_params", computeCutileExtraParams(f));
-      intentdsl::block::stampCarryIds(f,"ct_src");
+      intentdsl::block::stampCarryIds(f, "ct_src");
       f.walk([&](Operation *op) {
         if (op->getName().getDialectNamespace() != "ct_src")
           return;
@@ -1203,7 +1206,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
       return f.emitError("callable index ABI disagrees with target");
     if(!arrayCap || f->hasAttr("ct_src.tma")!=arrayCap->permitTma)return f.emitError("invalid array transfer capability");
     auto commonWalk = f.walk([&](Operation *op) {
-      if(op->getName().getStringRef()=="ct_src.tile_read"){
+      if (op->getName().getStringRef() == "ct_src.tile_read") {
         if (auto attr = op->getAttr("ct_src.latency")) {
           auto latency = dyn_cast<IntegerAttr>(attr);
           if (!latency || !latency.getType().isInteger(32) ||
@@ -1236,13 +1239,14 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
     if (callable) {
       if (f->getAttr("ct_src.extra_params") != computeCutileExtraParams(f))
         return f.emitError("missing or mismatched ct_src.extra_params");
-      if (failed(intentdsl::block::verifyCarryIds(f,"ct_src")))
+      if (failed(intentdsl::block::verifyCarryIds(f, "ct_src")))
         return failure();
     }
   }
   auto verifyCutileTileProgram = [&](func::FuncOp tf) -> LogicalResult {
-    return intentdsl::block::verifyTileProgram(tf,profile,[&](Operation &op){
-      return intentdsl::cutile::indexBits(tf,profile)==32 && canNarrowCutileAddress(op);
+    return intentdsl::block::verifyTileProgram(tf, profile, [&](Operation &op) {
+      return intentdsl::cutile::indexBits(tf, profile) == 32 &&
+             canNarrowCutileAddress(op);
     });
   };
   if (isSplitModule) {
@@ -1280,7 +1284,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
         return WalkResult::interrupt();
       }
       if (op->hasAttr("ct_src.owner_tma") !=
-              ownerRectPermitsTma(op, matrix, *facts, cap->permitTma)) {
+          ownerRectPermitsTma(op, matrix, *facts, cap->permitTma)) {
         op->emitError("owner rectangle requires an aligned full group and "
                       "contiguous logical axes");
         return WalkResult::interrupt();
@@ -1290,7 +1294,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
     return success(!result.wasInterrupted());
   }
   if (intentdsl::kir::matrixDomain(matrix)) {
-    return intentdsl::block::verifyScaleDispatch(matrix,profile,"ct_src");
+    return intentdsl::block::verifyScaleDispatch(matrix, profile, "ct_src");
   }
   if (failed(intentdsl::verifyMapping(module, profile, "ct_src")))
     return failure();
@@ -1651,7 +1655,8 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
              ind.getOwner()->getParentOp()->getName().getStringRef() ==
                  "ct_src.tiles"));
     }
-    if(ok && n=="sum_columns")ok=!callable;
+    if (ok && n == "sum_columns")
+      ok = !callable;
     if (ok && n == "stripe_loop")
       ok = !callable;
     if (ok && (n == "stripe_tile_load" || n == "stripe_tile_store" ||
@@ -1840,7 +1845,8 @@ void bind(Unit &unit) {
               auto indices = p.services.get<intentdsl::cutile::ArrayIndices>();
               if (!indices)
                 return llvm::createStringError("missing array profile");
-              intentdsl::block::legalizeBlockMath(pm,intentdsl::kir::MathTarget::CuTile,p);
+              intentdsl::block::legalizeBlockMath(
+                  pm, intentdsl::kir::MathTarget::CuTile, p);
               pm.addPass(std::make_unique<Lower>(*indices,*p.services.get<intentdsl::CallFacts>()));
             }
             return llvm::Error::success();

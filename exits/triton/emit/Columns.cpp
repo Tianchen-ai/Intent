@@ -99,7 +99,6 @@ void registerColumnRules(TerminalPrinter &printer) {
         }
         return llvm::Error::success();
       });
-
 }
 
 } // namespace CI_UNIT_NAMESPACE

@@ -63,7 +63,8 @@ static bool isLargeScalarOwnerSpace(Operation *space, const TargetProfile &p,
               .wasInterrupted();
 }
 static int64_t directWidth(Operation *space, const TargetProfile &p, int64_t count) {
-  if (space->hasAttr("block.mapped_panel") && p.services.get<OwnerMachine>() && p.services.get<OwnerMachine>()->mappedPanelProducts)
+  if (space->hasAttr("block.mapped_panel") && p.services.get<OwnerMachine>() &&
+      p.services.get<OwnerMachine>()->mappedPanelProducts)
     if (auto product = mappedProduct(space, p.services.get<CallFacts>()))
       for (int64_t width : {8192, 4096, 2048, 1024, 512, 256})
         if (product->tile(width).first) return width;
@@ -102,8 +103,8 @@ static std::optional<int64_t> rectangleAxis(Operation *op, func::FuncOp fn) {
     return std::nullopt;
   auto view =
       cast<BlockArgument>(op->getOperand(kind == "slice_write" ? 1 : 0));
-  auto shape =
-      fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(), "block.shape");
+  auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
+                                                      "block.shape");
   auto ownerTile =
       space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
   if (!shape || shape.size() != coords.size() + 1 || ownerTile <= 0 ||
@@ -117,39 +118,57 @@ static std::optional<int64_t> rectangleAxis(Operation *op, func::FuncOp fn) {
   return pairPos;
 }
 
-static LogicalResult planOwnerAccess(func::FuncOp fn,const OwnerMachine &caps,bool install) {
-  auto &space=fn.front().front();Builder b(fn.getContext());
-  auto bind=[&](Operation &op,StringRef key,Attribute value){
-    if(install && value)op.setAttr(key,value);
-    return op.getAttr(key)==value;
+static LogicalResult planOwnerAccess(func::FuncOp fn, const OwnerMachine &caps,
+                                     bool install) {
+  auto &space = fn.front().front();
+  Builder b(fn.getContext());
+  auto bind = [&](Operation &op, StringRef key, Attribute value) {
+    if (install && value)
+      op.setAttr(key, value);
+    return op.getAttr(key) == value;
   };
-  auto tile=space.getAttrOfType<IntegerAttr>("block.owner_tile");
+  auto tile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
   IntegerAttr height;
-  if(tile && space.hasAttr("block.pair_axis") && tile.getInt()<caps.minimumMatrixRows)
-    height=b.getI64IntegerAttr(caps.minimumMatrixRows);
-  if(!bind(space,"block.matrix_rows",height))return space.emitError("invalid matrix fragment height");
+  if (tile && space.hasAttr("block.pair_axis") &&
+      tile.getInt() < caps.minimumMatrixRows)
+    height = b.getI64IntegerAttr(caps.minimumMatrixRows);
+  if (!bind(space, "block.matrix_rows", height))
+    return space.emitError("invalid matrix fragment height");
   DenseI64ArrayAttr panel;
-  if(caps.mappedPanelProducts && tile && space.hasAttr("block.mapped_panel"))
-    if(auto product=mappedProduct(&space,nullptr)){
-      auto [rows,cols]=product->tile(tile.getInt());
-      if(rows)panel=b.getDenseI64ArrayAttr({rows,cols,32});
+  if (caps.mappedPanelProducts && tile && space.hasAttr("block.mapped_panel"))
+    if (auto product = mappedProduct(&space, nullptr)) {
+      auto [rows, cols] = product->tile(tile.getInt());
+      if (rows)
+        panel = b.getDenseI64ArrayAttr({rows, cols, 32});
     }
-  if(!bind(space,"block.product_tile",panel))return space.emitError("invalid mapped product tile");
-  auto result=space.walk([&](Operation *op){
-    if(op->getName().stripDialect()=="owner_atomic"){
-      auto kind=op->getAttrOfType<StringAttr>("kind");
-      if(!kind)return op->emitError("missing atomic operation"),WalkResult::interrupt();
-      auto method=kind=="load" ? b.getStringAttr("add"):kind=="store" ? b.getStringAttr("exchange"):kind;
-      if(!bind(*op,"block.atomic_method",method) ||
-         !bind(*op,"block.zero_update",kind=="load" ? b.getUnitAttr():UnitAttr{}) ||
-         !bind(*op,"block.scalar_cas",caps.scalarizeMaskedCAS && kind=="compare_exchange" ? b.getUnitAttr():UnitAttr{}))
-        return op->emitError("invalid atomic instruction or predication"),WalkResult::interrupt();
+  if (!bind(space, "block.product_tile", panel))
+    return space.emitError("invalid mapped product tile");
+  auto result = space.walk([&](Operation *op) {
+    if (op->getName().stripDialect() == "owner_atomic") {
+      auto kind = op->getAttrOfType<StringAttr>("kind");
+      if (!kind)
+        return op->emitError("missing atomic operation"),
+               WalkResult::interrupt();
+      auto method = kind == "load"    ? b.getStringAttr("add")
+                    : kind == "store" ? b.getStringAttr("exchange")
+                                      : kind;
+      if (!bind(*op, "block.atomic_method", method) ||
+          !bind(*op, "block.zero_update",
+                kind == "load" ? b.getUnitAttr() : UnitAttr{}) ||
+          !bind(*op, "block.scalar_cas",
+                caps.scalarizeMaskedCAS && kind == "compare_exchange"
+                    ? b.getUnitAttr()
+                    : UnitAttr{}))
+        return op->emitError("invalid atomic instruction or predication"),
+               WalkResult::interrupt();
     }
     IntegerAttr projection;
-    if(caps.minimumMatrixRows)
-      if(auto axis=rectangleAxis(op,fn))projection=b.getI64IntegerAttr(*axis);
-    if(!bind(*op,"block.owner_rectangle",projection)){
-      op->emitError("invalid rectangular owner projection");return WalkResult::interrupt();
+    if (caps.minimumMatrixRows)
+      if (auto axis = rectangleAxis(op, fn))
+        projection = b.getI64IntegerAttr(*axis);
+    if (!bind(*op, "block.owner_rectangle", projection)) {
+      op->emitError("invalid rectangular owner projection");
+      return WalkResult::interrupt();
     }
     return WalkResult::advance();
   });
@@ -351,9 +370,10 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
           (expectedAlias && actualAlias.getInt() != *expectedAlias))
         return fn.emitError("owner alias group differs from the call");
     }
-  auto machine=p.services.get<OwnerMachine>();
-  if(!machine)return fn.emitError("missing owner machine capabilities");
-  return planOwnerAccess(fn,*machine,false);
+  auto machine = p.services.get<OwnerMachine>();
+  if (!machine)
+    return fn.emitError("missing owner machine capabilities");
+  return planOwnerAccess(fn, *machine, false);
 }
 llvm::Error emitOwnerArtifact(func::FuncOp fn, StringRef src,
                               ArrayRef<llvm::json::Object> natives,
@@ -751,8 +771,9 @@ void registerOrdered(Unit &u) {
     }
     if (auto group = d.getAs<IntegerAttr>("prefetch"))
       block::groupReads(fn, group.getInt());
-    auto machine=p.services.get<block::OwnerMachine>();
-    if(!machine || failed(block::planOwnerAccess(fn,*machine,true)))return llvm::createStringError("invalid realized owner access");
+    auto machine = p.services.get<block::OwnerMachine>();
+    if (!machine || failed(block::planOwnerAccess(fn, *machine, true)))
+      return llvm::createStringError("invalid realized owner access");
     return llvm::Error::success();
   };
   u.realizers.push_back({std::move(r), COMPILERINFRA_SOURCE});

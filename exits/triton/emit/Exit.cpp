@@ -43,10 +43,12 @@ bool tritonPanelPermitsTma(Operation *, func::FuncOp, bool);
 bool tritonPagePermitsTma(Operation *, func::FuncOp, bool);
 
 bool canNarrowAddress(Operation &);
-LogicalResult verifyTritonGeometry(func::FuncOp,const TargetProfile &);
-static LogicalResult verifyTileProgram(func::FuncOp fn,const TargetProfile &profile){
-  if(failed(verifyTritonGeometry(fn,profile)))return failure();
-  return intentdsl::block::verifyTileProgram(fn,profile,canNarrowAddress);
+LogicalResult verifyTritonGeometry(func::FuncOp, const TargetProfile &);
+static LogicalResult verifyTileProgram(func::FuncOp fn,
+                                       const TargetProfile &profile) {
+  if (failed(verifyTritonGeometry(fn, profile)))
+    return failure();
+  return intentdsl::block::verifyTileProgram(fn, profile, canNarrowAddress);
 }
 TerminalPrinter tritonPrinter();
 void lowerRows(func::FuncOp, const TargetProfile &);
@@ -69,15 +71,20 @@ ArrayAttr computeTritonRangeBounds(scf::ForOp loop) {
   return b.getArrayAttr(bounds);
 }
 
-void stampTritonCarryAndLoops(func::FuncOp fn){
-  intentdsl::block::stampCarryIds(fn,"triton_src");
-  fn.walk([](scf::ForOp loop){loop->setAttr("triton_src.range_bounds",computeTritonRangeBounds(loop));});
+void stampTritonCarryAndLoops(func::FuncOp fn) {
+  intentdsl::block::stampCarryIds(fn, "triton_src");
+  fn.walk([](scf::ForOp loop) {
+    loop->setAttr("triton_src.range_bounds", computeTritonRangeBounds(loop));
+  });
 }
-LogicalResult verifyTritonCarryAndLoops(func::FuncOp fn){
-  if(failed(intentdsl::block::verifyCarryIds(fn,"triton_src")))return failure();
-  auto walk=fn.walk([](scf::ForOp loop){
-    if(loop->getAttr("triton_src.range_bounds")!=computeTritonRangeBounds(loop)){
-      loop.emitError("missing or mismatched triton_src.range_bounds on scf.for");
+LogicalResult verifyTritonCarryAndLoops(func::FuncOp fn) {
+  if (failed(intentdsl::block::verifyCarryIds(fn, "triton_src")))
+    return failure();
+  auto walk = fn.walk([](scf::ForOp loop) {
+    if (loop->getAttr("triton_src.range_bounds") !=
+        computeTritonRangeBounds(loop)) {
+      loop.emitError(
+          "missing or mismatched triton_src.range_bounds on scf.for");
       return WalkResult::interrupt();
     }
     return WalkResult::advance();
@@ -425,7 +432,7 @@ llvm::Error describeKernel(func::FuncOp fn, const TargetProfile &profile,
   auto &entry = fn.front().front();
   if (entry.getName().getStringRef() == "triton_src.tile_program") {
     if (entry.getAttrOfType<StringAttr>("calling_convention") == "matrix") {
-      return intentdsl::block::emitMatrixPackage(fn,"",out,2);
+      return intentdsl::block::emitMatrixPackage(fn, "", out, 2);
     }
     if (entry.hasAttr("block.pair_axis")) {
       const auto *om = profile.services.get<intentdsl::block::OwnerMachine>();
@@ -607,7 +614,7 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
         op->emitError("Triton page TMA disagrees with layout");
         return WalkResult::interrupt();
       }
-      if(op->hasAttr("triton_src.owner_tma")){
+      if (op->hasAttr("triton_src.owner_tma")) {
         op->emitError("outer owner rectangles do not use Triton descriptors");
         return WalkResult::interrupt();
       }
@@ -839,7 +846,8 @@ void bind(Unit &unit) {
           [phase](OpPassManager &pm,
                   const TargetProfile &profile) -> llvm::Error {
             if (phase == "legal")
-              intentdsl::block::legalizeBlockMath(pm,intentdsl::kir::MathTarget::Triton,profile);
+              intentdsl::block::legalizeBlockMath(
+                  pm, intentdsl::kir::MathTarget::Triton, profile);
             if (phase == "legal")
               legalize(pm, profile);
             else {

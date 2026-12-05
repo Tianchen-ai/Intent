@@ -264,17 +264,18 @@ bool groupedPanel(Tiles &t, Value view, ArrayRef<Value> coords,
 } // namespace
 mlir::Value nativeMatrixRead(Tiles &t, intentdsl::block::MatrixAccess &p,
                              bool left, Value group, Value panel) {
-  auto axes=p.directPanel(left);
-  if(!axes)return {};
-  auto view=p.dot.getOperand(left?0:1);
-  int rank=p.rank(view),batch=axes[0],inner=axes[1];
+  auto axes = p.directPanel(left);
+  if (!axes)
+    return {};
+  auto view = p.dot.getOperand(left ? 0 : 1);
+  int rank = p.rank(view), batch = axes[0], inner = axes[1];
   SmallVector<Value> at(rank);
   SmallVector<int64_t> dims(rank);
   if (batch == 0) {
     at[0] = group;
     dims[0] = 1;
   }
-  auto free=axes[2];
+  auto free = axes[2];
   int64_t freeDim = p.tile[left ? 0 : 1];
   if (!llvm::isPowerOf2_64(freeDim) || !llvm::isPowerOf2_64(p.tile[2]))
     return {};

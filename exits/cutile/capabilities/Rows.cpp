@@ -9,9 +9,11 @@ namespace CI_UNIT_NAMESPACE {
 llvm::Expected<compilerinfra::TargetProfile>
 capabilities(const llvm::json::Object &options) {
   compilerinfra::TargetProfile profile;
-  if(auto err=intentdsl::block::bindCudaProfile(profile,options))return err;
-  auto architecture=options.getInteger("sm");
-  if(!architecture)return profile;
+  if (auto err = intentdsl::block::bindCudaProfile(profile, options))
+    return err;
+  auto architecture = options.getInteger("sm");
+  if (!architecture)
+    return profile;
   if (options.getBoolean("device_histogram").value_or(false))
     profile.features.insert("composed-key-counts");
   if (*architecture != 90 && *architecture != 120)
@@ -47,7 +49,8 @@ capabilities(const llvm::json::Object &options) {
                   /*scatterPanelWidth=*/64,
                   /*histogramPanelWidth=*/residentEl * 2,
                   /*minHistogramPanelWidth=*/64,
-                  /*sortPanelWidth=*/warpSize * 16, /*minimumMatrixRows=*/16, /*mappedPanelProducts=*/true, /*scalarizeMaskedCAS=*/false})))
+                  /*sortPanelWidth=*/warpSize * 16, /*minimumMatrixRows=*/16,
+                  /*mappedPanelProducts=*/true, /*scalarizeMaskedCAS=*/false})))
     return err;
   std::string cal = options.getString("calibration")
                         .value_or(*architecture == 90 ? "sm90" : "sm120")
@@ -60,11 +63,14 @@ capabilities(const llvm::json::Object &options) {
     return e;
   auto table = std::make_shared<intentdsl::RowCapacity>();
   table->onlineRowReductions = true;
-  table->maxColumnPanel=256;
-  table->fixedKeyPanel=64;
+  table->maxColumnPanel = 256;
+  table->fixedKeyPanel = 64;
   table->storeSectorBytes = 32;
   table->globalAtomicBins=true;
-  auto matrix=intentdsl::block::cudaMatrixTarget("exits/cutile",options,intentdsl::block::MatrixTarget::ScaledAccess::CompleteArrays,indices->scaledMma,false);
+  auto matrix = intentdsl::block::cudaMatrixTarget(
+      "exits/cutile", options,
+      intentdsl::block::MatrixTarget::ScaledAccess::CompleteArrays,
+      indices->scaledMma, intentdsl::cutile::matrixOperands.mixedMX);
   matrix->smMmaOpsPerNs = (*architecture == 90 ? 5200.0 : 1800.0);
   matrix->librarySmMmaOpsPerNs = (*architecture == 90 ? 5500.0 : 1700.0);
   if (*architecture == 90)

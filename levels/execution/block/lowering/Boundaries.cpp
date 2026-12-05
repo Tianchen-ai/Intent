@@ -270,7 +270,7 @@ void bind(Unit &unit) {
                                 .Default(std::nullopt);
               if (!target)
                 return llvm::createStringError("unsupported block scalar target");
-              intentdsl::block::legalizeBlockMath(pm,*target,profile);
+              intentdsl::block::legalizeBlockMath(pm, *target, profile);
             }
             return llvm::Error::success();
           },
@@ -303,7 +303,7 @@ void bind(Unit &unit) {
               auto &region=fn.front().front();
               if(phase=="realized" || phase=="normalized")
                 return intentdsl::block::verifyScaleDispatch(fn, profile,
-                                                           "block");
+                                                             "block");
               if(region.hasAttr("block.output_tile") || region.hasAttr("block.contraction")!=(phase=="decided"))
                 return region.emitError("contraction at incorrect decision boundary"),failure();
               if(phase=="decided" && !intentdsl::block::supportsMatrixTile(&region,region.getAttr("block.contraction"),profile))
