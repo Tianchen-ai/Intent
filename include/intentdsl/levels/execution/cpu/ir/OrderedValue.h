@@ -25,6 +25,7 @@ struct OrderedValuePanel {
   int64_t columns, tokens, elements;
   mlir::Value weight;
   bool separate = false;
+  mlir::Operation *weightSplat = nullptr;
   bool supported(const compilerinfra::TargetProfile &profile) const {
     auto &machine = *profile.services.get<RowMachine>();
     // orderedValuePanel already verified the effective FTZ mode of the
@@ -38,6 +39,12 @@ struct OrderedValuePanel {
             (columns >= machine.orderedDotTokens && columns % machine.orderedDotTokens == 0));
   }
 };
+
+struct ProjectionOperands {
+  std::optional<OrderedDotPanel> scores;
+  std::optional<OrderedValuePanel> values;
+};
+ProjectionOperands readProjectionOperands(mlir::Operation &space);
 
 // A narrow value contraction is legal only at the author's explicit round.
 // Replay keeps every other use of the same weight (e.g. mass) in f32.
@@ -185,7 +192,7 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
       if (!unsafe && extent <= INT64_MAX / 2)
         result =
             OrderedValuePanel{add,       read,   *shape->back().getAsInteger(),
-                              qk.tokens, extent, weight, separate};
+                              qk.tokens, extent, weight, separate, splat};
     }
   });
   return result;

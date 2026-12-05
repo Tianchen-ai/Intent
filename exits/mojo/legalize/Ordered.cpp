@@ -3183,7 +3183,6 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
 } // namespace
 
 LogicalResult lowerMojoOrdered(func::FuncOp fn,
-                               const intentdsl::CallFacts &facts,
                                int64_t vectorBits) {
   auto &task = fn.front().front();
   auto &space = task.getRegion(0).front().front();
@@ -3252,15 +3251,14 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   if (!foldTile)
     lowerer.analyzeChunkableWideMode();
   auto innerAxis = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
-  auto panel = innerAxis ? intentdsl::cpu::orderedDotPanel(
-                               space, facts, innerAxis.getInt(), batch)
-                         : std::nullopt;
+  auto projection = intentdsl::cpu::readProjectionOperands(space);
+  auto &panel = projection.scores;
   if (allowTiledOnline && panel && panel->dot->hasAttr("cpu.panel_engine") &&
       lowerer.chunkedMode)
     lowerer.dotPanel = panel;
   bool brg = bool(lowerer.dotPanel) || foldPlan.has_value();
   if (brg && space.hasAttr("cpu.value_width")) {
-    auto value = intentdsl::cpu::orderedValuePanel(space, facts, *panel);
+    auto &value = projection.values;
     if (!value)
       return space.emitError("weighted contraction has no proven value view");
     lowerer.valuePanel = value;

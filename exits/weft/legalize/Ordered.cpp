@@ -4657,14 +4657,11 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   bool useTiled2D =
       lowerer.matchTiledTwoPassContraction(srcBb, localBufOp, tiledPlan);
   if (!useTiled2D && allowTiledOnline && localBufOp && !rvv && batch > 1) {
-    auto axis = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
     auto geom = space.getAttrOfType<DictionaryAttr>("cpu.vector_panel");
     auto tile = geom ? geom.getAs<IntegerAttr>("token_tile") : IntegerAttr{};
-    auto qk = axis ? intentdsl::cpu::orderedDotPanel(space, facts,
-                                                     axis.getInt(), batch)
-                   : std::nullopt;
-    auto pv = qk ? intentdsl::cpu::orderedValuePanel(space, facts, *qk)
-                 : std::nullopt;
+    auto projection = intentdsl::cpu::readProjectionOperands(space);
+    auto &qk = projection.scores;
+    auto &pv = projection.values;
     if (pv && pv->separate && tile && tile.getInt() > 0 &&
         staticIndexVal(
             fn, pv->add->getParentOfType<scf::ForOp>().getUpperBound()) ==
