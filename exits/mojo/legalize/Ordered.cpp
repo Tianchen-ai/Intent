@@ -1242,14 +1242,8 @@ struct OrderedLowerer {
       return false;
 
     constexpr int64_t W = 16;
-    intentdsl::cpu::InnerSimdOptions simdOpts;
-    simdOpts.width = W;
-    simdOpts.allowStoreLoop = false;
-    simdOpts.allowNestedIf = false;
-    simdOpts.allowExtendedOps = false;
-    simdOpts.allowAffineShift = false;
     intentdsl::cpu::InnerSimdPlan simdPlan;
-    if (!intentdsl::cpu::analyzeInnerSimdLoop(fn, loop, simdOpts, simdPlan))
+    if (!intentdsl::cpu::readInnerSimdLoop(loop, true, simdPlan))
       return false;
 
     const bool isAdd = simdPlan.isAdd;
@@ -1268,7 +1262,7 @@ struct OrderedLowerer {
       return exactMultiple;
 
     using ValClass = intentdsl::cpu::InnerSimdValClass;
-    auto getClass = [&](Value v) { return simdPlan.getClass(fn, v); };
+    auto getClass = [&](Value v) { return simdPlan.vClass.lookup(v); };
     const auto &contigLoads = simdPlan.contigMemOps;
 
     auto *jp = (inOwnerInvPrecompute || useOwnerInvCache) &&
@@ -1574,15 +1568,8 @@ struct OrderedLowerer {
     if (!loop->hasAttr("cpu.simd_inner_loop"))
       return false;
 
-    intentdsl::cpu::InnerSimdOptions simdOpts;
-    simdOpts.width = intentdsl::cpu::innerSimdWidth(loop, vectorBits);
-    simdOpts.allowStoreLoop = true;
-    simdOpts.allowNestedIf = false;
-    simdOpts.allowExtendedOps = false;
-    simdOpts.allowAffineShift = true;
-    simdOpts.simpleBatchSimdOnly = true;
     intentdsl::cpu::InnerSimdPlan simdPlan;
-    if (!intentdsl::cpu::analyzeInnerSimdLoop(fn, loop, simdOpts, simdPlan))
+    if (!intentdsl::cpu::readInnerSimdLoop(loop, false, simdPlan))
       return false;
 
     const bool isRed = simdPlan.isReduction;
@@ -1591,87 +1578,11 @@ struct OrderedLowerer {
     Value iterArg = simdPlan.iterArg;
     Value stepTerm = simdPlan.stepTerm;
     Value ivOrig = loop.getInductionVar();
-    const bool allMem16Bit = simdPlan.allMem16Bit;
-
-    llvm::DenseSet<Value> dependsOnIv{ivOrig};
-    for (auto &[val, cls] : simdPlan.vClass)
-      if (cls.kind != intentdsl::cpu::InnerSimdValClass::Uniform)
-        dependsOnIv.insert(val);
-    auto isContigIvExpr = [&](auto &self, Value idx) -> bool {
-      if (idx == ivOrig)
-        return true;
-      if (auto add = idx.getDefiningOp<arith::AddIOp>())
-        return (self(self, add.getLhs()) &&
-                !dependsOnIv.contains(add.getRhs())) ||
-               (!dependsOnIv.contains(add.getLhs()) &&
-                self(self, add.getRhs()));
-      if (auto sub = idx.getDefiningOp<arith::SubIOp>())
-        return self(self, sub.getLhs()) &&
-               !dependsOnIv.contains(sub.getRhs());
-      return false;
-    };
-    for (Operation *mOp : simdPlan.contigMemOps) {
-      Value backIdx = isa<memref::LoadOp>(mOp)
-                          ? cast<memref::LoadOp>(mOp).getIndices().back()
-                          : cast<memref::StoreOp>(mOp).getIndices().back();
-      if (!isContigIvExpr(isContigIvExpr, backIdx))
-        return false;
-    }
-
-    llvm::DenseSet<Operation *> pureAddrOps;
-    for (Operation &bop : llvm::reverse(loop.getBody()->without_terminator())) {
-      if (!isa<arith::AddIOp, arith::SubIOp>(bop))
-        continue;
-      Value r = bop.getResult(0);
-      if (!dependsOnIv.contains(r) || !isContigIvExpr(isContigIvExpr, r))
-        continue;
-      bool onlyAddr = llvm::all_of(r.getUses(), [&](OpOperand &u) {
-        Operation *user = u.getOwner();
-        if (pureAddrOps.contains(user))
-          return true;
-        if (auto ld = dyn_cast<memref::LoadOp>(user))
-          return !ld.getIndices().empty() &&
-                 u.getOperandNumber() == ld.getNumOperands() - 1;
-        if (auto st = dyn_cast<memref::StoreOp>(user))
-          return !st.getIndices().empty() &&
-                 u.getOperandNumber() == st.getNumOperands() - 1;
-        return false;
-      });
-      if (onlyAddr)
-        pureAddrOps.insert(&bop);
-    }
-    bool ivUsedAsVecVal = llvm::any_of(ivOrig.getUses(), [&](OpOperand &u) {
-      Operation *user = u.getOwner();
-      if (pureAddrOps.contains(user))
-        return false;
-      if (auto ld = dyn_cast<memref::LoadOp>(user))
-        return ld.getIndices().empty() ||
-               u.getOperandNumber() != ld.getNumOperands() - 1;
-      if (auto st = dyn_cast<memref::StoreOp>(user))
-        return st.getIndices().empty() ||
-               u.getOperandNumber() != st.getNumOperands() - 1;
-      return true;
-    });
-    bool has64BitVal = ivUsedAsVecVal;
-    for (Operation &bop : loop.getBody()->without_terminator()) {
-      if (&bop == redOp || pureAddrOps.contains(&bop) ||
-          bop.getNumResults() != 1 || !dependsOnIv.contains(bop.getResult(0)))
-        continue;
-      Type rt = bop.getResult(0).getType();
-      if (rt.isIndex() || rt.isInteger(64) || rt.isUnsignedInteger(64))
-        has64BitVal = true;
-    }
-
-    int64_t W = simdOpts.width;
-    if (!isRed && vectorBits >= 512 && allMem16Bit && !has64BitVal)
-      W = 32;
-
+    const bool ivUsedAsVecVal = simdPlan.needsIvIota;
+    const int64_t W = simdPlan.width;
     Value lb = lane0.lookup(loop.getLowerBound());
     Value ub = lane0.lookup(loop.getUpperBound());
-    auto constLb = getConstantIntValue(loop.getLowerBound());
-    auto constUb = getConstantIntValue(loop.getUpperBound());
-    bool exactMultiple = constLb && constUb && *constUb >= *constLb &&
-                         ((*constUb - *constLb) % W == 0);
+    const bool exactMultiple = simdPlan.exactMultiple;
     Value c0 = constIdx(b, loc, 0), c1 = constIdx(b, loc, 1),
           cW = constIdx(b, loc, W);
     Value span = b.create<arith::SubIOp>(loc, ub, lb);
@@ -1736,11 +1647,11 @@ struct OrderedLowerer {
                 ->getResult(0);
       }
       for (Operation &bop : loop.getBody()->without_terminator()) {
-        if (&bop == redOp || pureAddrOps.contains(&bop))
+        if (&bop == redOp || bop.hasAttr("cpu.address_only"))
           continue;
         bool dep = isa<memref::StoreOp>(bop) ||
                    (bop.getNumResults() == 1 &&
-                    dependsOnIv.contains(bop.getResult(0)));
+                    simdPlan.vClass.contains(bop.getResult(0)));
         if (!dep) {
           if (failed(lowerSingleOp(bop, 0, vecLanes[0]))) {
             batch = savedBatch;

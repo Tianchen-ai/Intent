@@ -283,7 +283,18 @@ int64_t innerSimdWidth(scf::ForOp loop, int64_t vectorBits) {
   return std::max<int64_t>(1, (vectorBits ? vectorBits : 512) / bits);
 }
 
-bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
+struct InnerSimdOptions {
+  int64_t width = 16;
+  bool isRvv = false;
+  bool allowStoreLoop = true;
+  bool allowNestedIf = true;
+  bool allowExtendedOps = true;
+  bool allowAffineShift = false;
+  bool simpleBatchSimdOnly = false;
+  bool rejectCausalPrefix = false;
+};
+
+static bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
                           const InnerSimdOptions &opts, InnerSimdPlan &out) {
   out = InnerSimdPlan{};
   const int64_t W = opts.width;
@@ -790,13 +801,155 @@ bool analyzeInnerSimdLoop(func::FuncOp fn, scf::ForOp loop,
 }
 
 namespace {
+bool selectNativeWidth(scf::ForOp loop, int64_t vectorBits, InnerSimdPlan &simdPlan) {
+  Value ivOrig = loop.getInductionVar();
+    llvm::DenseSet<Value> dependsOnIv{ivOrig};
+    for (auto &[val, cls] : simdPlan.vClass)
+      if (cls.kind != InnerSimdValClass::Uniform)
+        dependsOnIv.insert(val);
+    auto isContigIvExpr = [&](auto &self, Value idx) -> bool {
+      if (idx == ivOrig)
+        return true;
+      if (auto add = idx.getDefiningOp<arith::AddIOp>())
+        return (self(self, add.getLhs()) &&
+                !dependsOnIv.contains(add.getRhs())) ||
+               (!dependsOnIv.contains(add.getLhs()) &&
+                self(self, add.getRhs()));
+      if (auto sub = idx.getDefiningOp<arith::SubIOp>())
+        return self(self, sub.getLhs()) &&
+               !dependsOnIv.contains(sub.getRhs());
+      return false;
+    };
+    for (Operation *mOp : simdPlan.contigMemOps) {
+      Value backIdx = isa<memref::LoadOp>(mOp)
+                          ? cast<memref::LoadOp>(mOp).getIndices().back()
+                          : cast<memref::StoreOp>(mOp).getIndices().back();
+      if (!isContigIvExpr(isContigIvExpr, backIdx))
+        return false;
+    }
+
+    llvm::DenseSet<Operation *> pureAddrOps;
+    for (Operation &bop : llvm::reverse(loop.getBody()->without_terminator())) {
+      if (!isa<arith::AddIOp, arith::SubIOp>(bop))
+        continue;
+      Value r = bop.getResult(0);
+      if (!dependsOnIv.contains(r) || !isContigIvExpr(isContigIvExpr, r))
+        continue;
+      bool onlyAddr = llvm::all_of(r.getUses(), [&](OpOperand &u) {
+        Operation *user = u.getOwner();
+        if (pureAddrOps.contains(user))
+          return true;
+        if (auto ld = dyn_cast<memref::LoadOp>(user))
+          return !ld.getIndices().empty() &&
+                 u.getOperandNumber() == ld.getNumOperands() - 1;
+        if (auto st = dyn_cast<memref::StoreOp>(user))
+          return !st.getIndices().empty() &&
+                 u.getOperandNumber() == st.getNumOperands() - 1;
+        return false;
+      });
+      if (onlyAddr)
+        pureAddrOps.insert(&bop);
+    }
+    bool ivUsedAsVecVal = llvm::any_of(ivOrig.getUses(), [&](OpOperand &u) {
+      Operation *user = u.getOwner();
+      if (pureAddrOps.contains(user))
+        return false;
+      if (auto ld = dyn_cast<memref::LoadOp>(user))
+        return ld.getIndices().empty() ||
+               u.getOperandNumber() != ld.getNumOperands() - 1;
+      if (auto st = dyn_cast<memref::StoreOp>(user))
+        return st.getIndices().empty() ||
+               u.getOperandNumber() != st.getNumOperands() - 1;
+      return true;
+    });
+    bool has64BitVal = ivUsedAsVecVal;
+    for (Operation &bop : loop.getBody()->without_terminator()) {
+      if (&bop == simdPlan.redOp || pureAddrOps.contains(&bop) ||
+          bop.getNumResults() != 1 || !dependsOnIv.contains(bop.getResult(0)))
+        continue;
+      Type rt = bop.getResult(0).getType();
+      if (rt.isIndex() || rt.isInteger(64) || rt.isUnsignedInteger(64))
+        has64BitVal = true;
+    }
+
+    int64_t W = simdPlan.width;
+    if (!simdPlan.isReduction && vectorBits >= 512 && simdPlan.allMem16Bit && !has64BitVal)
+      W = 32;
+
+    simdPlan.width = W;
+    simdPlan.needsIvIota = ivUsedAsVecVal;
+    auto lb = getConstantIntValue(loop.getLowerBound());
+    auto ub = getConstantIntValue(loop.getUpperBound());
+    simdPlan.exactMultiple = lb && ub && *ub >= *lb && (*ub - *lb) % W == 0;
+    Builder b(loop.getContext());
+    for (auto *addr : pureAddrOps)
+      addr->setAttr("cpu.address_only", b.getUnitAttr());
+    return true;
+}
+
+void recordLayout(scf::ForOp loop, const InnerSimdPlan &plan, bool multiple) {
+  Builder b(loop.getContext());
+  NamedAttrList attrs;
+  attrs.set("width", b.getI64IntegerAttr(plan.width));
+  if (plan.exactMultiple) attrs.set("full_vectors", b.getUnitAttr());
+  if (plan.needsIvIota) attrs.set("iota", b.getUnitAttr());
+  if (plan.isReduction) {
+    attrs.set("carry_operand", b.getI64IntegerAttr(plan.redOp->getOperand(0) == plan.iterArg ? 0 : 1));
+  }
+  loop->setAttr(multiple ? "cpu.group_inner_vector" : "cpu.inner_vector",
+                attrs.getDictionary(b.getContext()));
+  StringRef layout = multiple ? "cpu.group_lane_layout" : "cpu.lane_layout";
+  for (auto &[value, cls] : plan.vClass) {
+    if (auto *op = value.getDefiningOp(); op && cls.kind != InnerSimdValClass::Uniform)
+      op->setAttr(layout, b.getStringAttr(cls.kind == InnerSimdValClass::Vec ? "vector" : "ramp"));
+  }
+  for (auto *op : plan.contigMemOps)
+    op->setAttr(layout, b.getStringAttr("unit-stride"));
+}
+} // namespace
+
+bool readInnerSimdLoop(scf::ForOp loop, bool multiple, InnerSimdPlan &plan) {
+  auto shape = loop->getAttrOfType<DictionaryAttr>(multiple ? "cpu.group_inner_vector" : "cpu.inner_vector");
+  if (!shape)
+    return false;
+  plan.width = shape.getAs<IntegerAttr>("width").getInt();
+  plan.exactMultiple = bool(shape.get("full_vectors"));
+  plan.needsIvIota = bool(shape.get("iota"));
+  if (auto at = shape.getAs<IntegerAttr>("carry_operand")) {
+    if (loop.getNumRegionIterArgs() != 1 || at.getInt() < 0 || at.getInt() > 1)
+      return false;
+    plan.redOp = loop.getBody()->getTerminator()->getOperand(0).getDefiningOp();
+    plan.iterArg = loop.getRegionIterArgs()[0];
+    if (!plan.redOp || plan.redOp->getNumOperands() != 2 ||
+        plan.redOp->getOperand(at.getInt()) != plan.iterArg)
+      return false;
+    plan.stepTerm = plan.redOp->getOperand(1 - at.getInt());
+    plan.isReduction = true;
+    plan.isIntReduction = isa<arith::AddIOp>(plan.redOp);
+    plan.isAdd = plan.isIntReduction || isa<arith::AddFOp>(plan.redOp);
+  }
+  plan.vClass[loop.getInductionVar()].kind = InnerSimdValClass::Contiguous;
+  for (Operation &op : loop.getBody()->without_terminator()) {
+    auto layout = op.getAttrOfType<StringAttr>(multiple ? "cpu.group_lane_layout" : "cpu.lane_layout");
+    if (!layout)
+      continue;
+    if (layout == "unit-stride")
+      plan.contigMemOps.insert(&op);
+    if (op.getNumResults() == 1)
+      plan.vClass[op.getResult(0)].kind = layout == "ramp" ? InnerSimdValClass::Contiguous : InnerSimdValClass::Vec;
+  }
+  return true;
+}
+
+namespace {
 struct InnerSimdReductionPass
     : PassWrapper<InnerSimdReductionPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(InnerSimdReductionPass)
-  bool isRvv = false;
-  int64_t vectorBits = 0;
-  InnerSimdReductionPass(bool isRvv, int64_t vectorBits)
-      : isRvv(isRvv), vectorBits(vectorBits) {}
+  bool isRvv, nativeWidth;
+  int64_t vectorBits;
+  explicit InnerSimdReductionPass(const RowMachine &machine)
+      : isRvv(machine.boundWidening), nativeWidth(machine.nativeInnerVectorWidth),
+        vectorBits(machine.vectorBits) {}
 
   void runOnOperation() final {
     ModuleOp m = getOperation();
@@ -811,40 +964,23 @@ struct InnerSimdReductionPass
       space.walk([&](scf::ForOp loop) {
         loop->removeAttr("cpu.simd_inner_loop");
         loop->removeAttr("cpu.simd_exact_multiple");
-        InnerSimdOptions strictOpts;
-        strictOpts.width = 16;
-        strictOpts.isRvv = isRvv;
-        strictOpts.allowStoreLoop = true;
-        strictOpts.allowNestedIf = true;
-        strictOpts.allowExtendedOps = true;
-        strictOpts.allowAffineShift = false;
-        InnerSimdPlan plan;
-        if (analyzeInnerSimdLoop(fn, loop, strictOpts, plan)) {
+        for (bool multiple : {false, true}) {
+          InnerSimdOptions opts;
+          opts.isRvv = isRvv;
+          opts.allowStoreLoop = !multiple;
+          opts.allowNestedIf = !nativeWidth && !multiple;
+          opts.allowExtendedOps = !nativeWidth;
+          opts.simpleBatchSimdOnly = nativeWidth && !multiple;
+          opts.allowAffineShift = opts.simpleBatchSimdOnly;
+          opts.width = opts.simpleBatchSimdOnly ? innerSimdWidth(loop, vectorBits) : 16;
+          InnerSimdPlan plan;
+          if (!analyzeInnerSimdLoop(fn, loop, opts, plan) ||
+              (opts.simpleBatchSimdOnly && !selectNativeWidth(loop, vectorBits, plan)))
+            continue;
           loop->setAttr("cpu.simd_inner_loop", b.getUnitAttr());
-          if (plan.exactMultiple)
+          if (plan.exactMultiple && plan.width == 16)
             loop->setAttr("cpu.simd_exact_multiple", b.getUnitAttr());
-          return;
-        }
-        InnerSimdOptions reductionOpts = strictOpts;
-        reductionOpts.allowStoreLoop = false;
-        reductionOpts.allowNestedIf = false;
-        reductionOpts.allowExtendedOps = false;
-        if (analyzeInnerSimdLoop(fn, loop, reductionOpts, plan)) {
-          loop->setAttr("cpu.simd_inner_loop", b.getUnitAttr());
-          if (plan.exactMultiple)
-            loop->setAttr("cpu.simd_exact_multiple", b.getUnitAttr());
-          return;
-        }
-        InnerSimdOptions singleOpts = strictOpts;
-        singleOpts.width = innerSimdWidth(loop, vectorBits);
-        singleOpts.allowNestedIf = false;
-        singleOpts.allowExtendedOps = false;
-        singleOpts.allowAffineShift = true;
-        singleOpts.simpleBatchSimdOnly = true;
-        if (analyzeInnerSimdLoop(fn, loop, singleOpts, plan)) {
-          loop->setAttr("cpu.simd_inner_loop", b.getUnitAttr());
-          if (plan.exactMultiple && singleOpts.width == 16)
-            loop->setAttr("cpu.simd_exact_multiple", b.getUnitAttr());
+          recordLayout(loop, plan, multiple);
         }
       });
     }
@@ -855,9 +991,8 @@ struct InnerSimdReductionPass
 void addInnerSimdReductionPass(OpPassManager &pm,
                                const compilerinfra::TargetProfile &profile) {
   auto *rm = profile.services.get<RowMachine>();
-  bool isRvv = rm && rm->boundWidening;
-  int64_t vecBits = rm ? rm->vectorBits : 0;
-  pm.addPass(std::make_unique<InnerSimdReductionPass>(isRvv, vecBits));
+  if (rm)
+    pm.addPass(std::make_unique<InnerSimdReductionPass>(*rm));
 }
 
 } // namespace intentdsl::cpu

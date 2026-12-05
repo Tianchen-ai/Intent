@@ -34,17 +34,6 @@ struct InnerSimdValClass {
   bool nonneg = false;
 };
 
-struct InnerSimdOptions {
-  int64_t width = 16;
-  bool isRvv = false;
-  bool allowStoreLoop = true;
-  bool allowNestedIf = true;
-  bool allowExtendedOps = true;
-  bool allowAffineShift = false;
-  bool simpleBatchSimdOnly = false;
-  bool rejectCausalPrefix = false;
-};
-
 struct InnerSimdPlan {
   int64_t width = 16;
   bool isReduction = false;
@@ -63,8 +52,7 @@ struct InnerSimdPlan {
   InnerSimdValClass getClass(mlir::func::FuncOp fn, mlir::Value v) const;
 };
 
-bool analyzeInnerSimdLoop(mlir::func::FuncOp fn, mlir::scf::ForOp loop,
-                          const InnerSimdOptions &opts, InnerSimdPlan &out);
+bool readInnerSimdLoop(mlir::scf::ForOp, bool multipleOwners, InnerSimdPlan &);
 
 void addInnerSimdReductionPass(mlir::OpPassManager &pm,
                                const compilerinfra::TargetProfile &profile);

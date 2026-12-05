@@ -2588,15 +2588,8 @@ struct OrderedLowerer {
     }
 
     constexpr int64_t W = 16;
-    intentdsl::cpu::InnerSimdOptions simdOpts;
-    simdOpts.width = W;
-    simdOpts.isRvv = isRvv;
-    simdOpts.allowStoreLoop = activeLanes == 1;
-    simdOpts.allowNestedIf = activeLanes == 1;
-    simdOpts.allowExtendedOps = true;
-    simdOpts.allowAffineShift = false;
     intentdsl::cpu::InnerSimdPlan simdPlan;
-    if (!intentdsl::cpu::analyzeInnerSimdLoop(fn, loop, simdOpts, simdPlan))
+    if (!intentdsl::cpu::readInnerSimdLoop(loop, activeLanes != 1, simdPlan))
       return false;
 
     const bool isRed = simdPlan.isReduction;
@@ -2640,7 +2633,7 @@ struct OrderedLowerer {
       return exact;
 
     using ValClass = intentdsl::cpu::InnerSimdValClass;
-    auto getClass = [&](Value v) { return simdPlan.getClass(fn, v); };
+    auto getClass = [&](Value v) { return simdPlan.vClass.lookup(v); };
 
     auto *jp = (inOwnerInvPrecompute || useOwnerInvCache) &&
                        ownerInvPlan.jPlans.count(loop.getOperation())

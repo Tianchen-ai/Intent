@@ -35,6 +35,7 @@ struct RowMachine {
   unsigned ownerVectorLanes = 0, narrowOwnerVectorLanes = 0;
   bool rankOneOwnerSlices = false, unsignedOwnerCompare = false;
   bool unorderedOwnerNE = false, ieeeOwnerExtrema = false;
+  bool nativeInnerVectorWidth = false;
   bool clampOwnerPrefixes = false;
   unsigned windowUnrollBudget = 0;
   bool panelRowSweeps = false; // Runtime panels with bounded private scratch.
