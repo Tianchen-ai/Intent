@@ -3552,7 +3552,8 @@ struct MatrixLowerer {
     Value acc = buffer("accumulators"), left = buffer("left", inElem),
           right = buffer("right", inElem), trans = buffer("transposed", inElem),
           filter = buffer("filters", inElem), partial = buffer("partial"),
-          flags = buffer("guard"), mapped = buffer("mapped"),
+          flags = buffer("guard"), productRow = buffer("outer_product"),
+          mapped = buffer("mapped"),
           stepbuf = buffer("steps"), prefixbuf = buffer("prefix"),
           scales = buffer("scales"), expScratch = buffer("exp_scratch"),
           biasBuf;
@@ -3747,6 +3748,15 @@ struct MatrixLowerer {
                               loc, b.create<arith::MulIOp>(loc, i, cI64(bk)),
                               t),
                           b.getF32Type());
+                      if (productRow) {
+                        auto rhsRow = makeAddr(right, {t}, {cI64(bn)}, 1);
+                        auto accRow = makeAddr(acc, {i}, {cI64(bn)}, 1);
+                        makeOp("vec_scalar", {productRow, rhsRow, lv, cI64(bn)}, {},
+                               {b.getNamedAttr("op", b.getStringAttr("mul"))});
+                        makeOp("vec_binary", {accRow, accRow, productRow, cI64(bn)}, {},
+                               {b.getNamedAttr("op", b.getStringAttr("add"))});
+                        return;
+                      }
                       forLoop(cI64(0), nc, cI64(1), [&](Value j) {
                         Value rv = loadAt(
                             right,

@@ -176,6 +176,10 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
   } else {
     priv("left", elem, m * k);
     priv("right", elem, n * k);
+    // Each RHS panel row is contiguous, including zero padding in its tail.
+    // Supply a product row when it spans complete 128-byte vector blocks.
+    if (kind == "contract" && elem.isF32() && n % 32 == 0)
+      priv("outer_product", f32, n);
     if (elem.isBF16() || elem.isF16() || intDot) {
       priv("transposed", elem, k * n);
       filter("filters", elem, k * n);
