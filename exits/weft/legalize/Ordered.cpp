@@ -727,6 +727,47 @@ struct OrderedLowerer {
                          axes.size() - 2, axes.size() - 1);
     auto types = b.getArrayAttr({b.getStringAttr(accTy)});
     auto fullTokens = idx(p.tokens - p.tokens % T);
+    // Bound the projection of a conjunctive token mask over the owner group.
+    // A panel outside any conjunct has zero weights for positive normal divisors.
+    SmallVector<std::pair<arith::CmpIPredicate, TaskTerm>> limits;
+    TaskTerm positiveMass;
+    auto div = p.weight.getDefiningOp<arith::DivFOp>();
+    auto masked = div ? div.getLhs().getDefiningOp<arith::SelectOp>() : arith::SelectOp{};
+    if (masked && loop.isDefinedOutsideOfLoop(div.getRhs()) &&
+        matchPattern(masked.getFalseValue(), m_PosZeroFloat())) {
+      using Pred = arith::CmpIPredicate;
+      SmallVector<Value> conjuncts{masked.getCondition()};
+      while (!conjuncts.empty()) {
+        Value pred = conjuncts.pop_back_val();
+        if (auto both = pred.getDefiningOp<arith::AndIOp>()) {
+          llvm::append_range(conjuncts, both->getOperands());
+          continue;
+        }
+        auto test = pred.getDefiningOp<arith::CmpIOp>();
+        if (!test || test.getLhs() != loop.getInductionVar() ||
+            !loop.isDefinedOutsideOfLoop(test.getRhs()))
+          continue;
+        auto relation = test.getPredicate();
+        bool upper = relation == Pred::sle || relation == Pred::slt;
+        if (!upper && relation != Pred::sge && relation != Pred::sgt) continue;
+        TaskTerm bound;
+        for (auto &lane : lanes) {
+          auto v = castOp(lane.at(test.getRhs()), "si64");
+          bound = bound.v ? sel(cmp(upper ? "gt" : "lt", bound, v, "i1"),
+                                bound, v, "si64") : v;
+        }
+        limits.emplace_back(relation, bound);
+      }
+      if (!limits.empty()) {
+        auto minNormal = lit("0x00800000", "f32");
+        for (auto &lane : lanes) {
+          auto valid = cmp("ge", lane.at(div.getRhs()), minNormal, "i1");
+          positiveMass = positiveMass.v ? bin("and", positiveMass, valid, "i1") : valid;
+        }
+      }
+    }
+    auto element = scalarType(cast<MemRefType>(view.getType()).getElementType());
+    auto rhsTy = panelType(element, {T, N}, {token, column});
     auto *outer =
         makeOp(b, loc, "task_for", {zero.v, fullTokens.v, tile.v, init.v},
                {b.getIndexType()}, {b.getNamedAttr("iter_types", types)}, 1);
@@ -736,6 +777,32 @@ struct OrderedLowerer {
       TaskTerm start{bb.addArgument(b.getIndexType(), loc), "index"};
       TaskTerm prior{bb.addArgument(b.getIndexType(), loc), accTy};
       b.setInsertionPointToStart(&bb);
+      auto rhs = subview2D(slice, start.v, zero.v, T, N, true, rhsTy);
+      Operation *skip = nullptr;
+      if (!limits.empty()) {
+        TaskTerm outside;
+        auto first = castOp(start, "si64");
+        auto last = bin("add", first, lit(std::to_string(T - 1), "si64"), "si64");
+        for (auto &[rel, bound] : limits) {
+          using Pred = arith::CmpIPredicate;
+          bool upper = rel == Pred::sle || rel == Pred::slt;
+          auto part = cmp(rel == Pred::sle ? "gt" : rel == Pred::slt ? "ge" :
+                          rel == Pred::sge ? "lt" : "le", upper ? first : last, bound, "i1");
+          outside = outside.v ? bin("or", outside, part, "i1") : part;
+        }
+        auto empty = bin("and", outside, positiveMass, "i1");
+        skip = makeOp(b, loc, "task_if", {empty.v}, {b.getIndexType()},
+                      {b.getNamedAttr("res_types", types)}, 2);
+        b.setInsertionPointToEnd(&skip->getRegion(0).emplaceBlock());
+        // Zero times a non-finite value is observable in its output column.
+        // The zero-weight contribution is identical for every owner.
+        auto f32Tile = panelType("f32", {T, N}, {token, column});
+        auto zeroProducts = bin("mul", scoreZero, castOp(rhs, f32Tile), f32Tile);
+        auto contribution = reduceOp(zeroProducts, "add", 0, colTy);
+        auto next = bin("add", prior, contribution, accTy);
+        makeOp(b, loc, "task_yield", {next.v}, {}, {b.getNamedAttr("val_types", types)});
+        b.setInsertionPointToEnd(&skip->getRegion(1).emplaceBlock());
+      }
       auto *inner =
           makeOp(b, loc, "task_for", {zero.v, tile.v, idx(1).v}, {},
                  {b.getNamedAttr("iter_types", b.getArrayAttr({}))}, 1);
@@ -775,11 +842,7 @@ struct OrderedLowerer {
                  {b.getIndexType()},
                  {b.getNamedAttr("ptr_type", scratchTy),
                   b.getNamedAttr("val_type", b.getStringAttr(panel("f32")))});
-      auto element =
-          scalarType(cast<MemRefType>(view.getType()).getElementType());
       auto lhs = castOp({weights->getResult(0), panel("f32")}, panel(element));
-      auto rhs = subview2D(slice, start.v, zero.v, T, N, true,
-                           panelType(element, {T, N}, {token, column}));
       auto prod =
           outerContractOp(lhs, rhs, token, accTy,
                           p.add->getAttrOfType<StringAttr>("cpu.pv_engine"));
@@ -787,6 +850,11 @@ struct OrderedLowerer {
       next.v.getDefiningOp()->setAttr("fastmath", p.add->getAttr("fastmath"));
       makeOp(b, loc, "task_yield", {next.v}, {},
              {b.getNamedAttr("val_types", types)});
+      if (skip) {
+        b.setInsertionPointAfter(skip);
+        makeOp(b, loc, "task_yield", skip->getResults(), {},
+               {b.getNamedAttr("val_types", types)});
+      }
     }
     for (int64_t l = 0; l < batch; ++l) {
       auto row = extractRow({outer->getResult(0), accTy}, idx(l), colTy, true);
