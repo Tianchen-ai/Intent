@@ -201,18 +201,27 @@ class Kernel:
             raise TypeError("missing required kernel argument")
         return (*inputs, *(defaults[n] for n in names))
 
+    def _profile(self, device, values):
+        key = self.target.profile(device, values)
+        check = getattr(self.target, "unsupported_view", None)
+        if check:
+            reason = check(device, values)
+            if reason:
+                raise SignatureMismatch(reason)
+        return key
+
     def compilation_target(self, *inputs, outputs=None, **keywords):
         """Open the same configured compiler as prepare, for explicit development observation."""
         values, _, device = self.binding.bind(self._with_defaults(inputs, keywords), outputs)
         facts = self.domain.arguments(
             self.runtime_args, self.runtime_values(values), scalar_slots=self._scalar_slots
         )
-        key = self.target.profile(device, values)
+        key = self._profile(device, values)
         shapes, _ = self._batch_plan(values, facts, key)
         if shapes:
             logical = self.runtime_values(self._logical_views(values, shapes))
             facts = self.domain.arguments(self.runtime_args, logical, scalar_slots=self._scalar_slots)
-            key = self.target.profile(device, logical)
+            key = self._profile(device, logical)
         return self._target_compiler(key, facts)
 
     def _target_compiler(self, key, facts):
@@ -311,7 +320,7 @@ class Kernel:
             facts = self.domain.arguments(
                 self.runtime_args, runtime_values, scalar_slots=self._scalar_slots
             )
-            key = self.target.profile(device, runtime_values)
+            key = self._profile(device, runtime_values)
             shapes, batch_root = self._batch_plan(values, facts, key)
             if shapes:
                 values = self._logical_views(values, shapes)
@@ -321,7 +330,7 @@ class Kernel:
                 for f, physical_fact in zip(facts, physical_facts):
                     if f and "shape" in f and f["shape"] != physical_fact["shape"]:
                         f["batch_view"] = physical_fact
-                key = self.target.profile(device, runtime_values)
+                key = self._profile(device, runtime_values)
             dimensions, constants, abi = self.specialization(values, facts)
             # The cost model consumes exact iteration counts and per-view strides.
             geometry_key = tuple(

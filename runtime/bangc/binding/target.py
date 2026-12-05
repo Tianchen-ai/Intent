@@ -105,6 +105,15 @@ class Target:
             raise ValueError("BANG C requires inputs on a local MLU")
         return device
 
+    def unsupported_view(self, device, buffers):
+        if any(isinstance(value, torch.Tensor) and value.dtype == torch.float64
+               for value in buffers):
+            index = device.index if device.index is not None else torch.mlu.current_device()
+            if facts(index)["isa"] == 372:
+                return ("BANG C cannot bind a binary64 view on MLU370: torch_mlu "
+                        "converts its values to binary32 precision")
+        return None
+
     def options(self, device):
         return dict(facts(device.index),calibration="mlu370")
 
