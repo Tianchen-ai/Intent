@@ -81,6 +81,10 @@ std::string formatArgs(const LocalOpView &view, bool decl, bool device = false) 
     parts.push_back("N");
     parts.push_back("grid");
   }
+  if (device && view.attrOfType<IntegerAttr>("dispatch_span")) {
+    parts.push_back(decl ? "long long dispatch_begin" : "dispatch_begin");
+    parts.push_back(decl ? "long long dispatch_end" : "dispatch_end");
+  }
   return llvm::join(parts, ", ");
 }
 
@@ -326,6 +330,21 @@ TerminalPrinter rowPrinter() {
                  c.line(
                      "tile<<<dim, cnrtFuncTypeUnion4, (cnrtQueue_t)queue>>>(" +
                      formatArgs(view, false, true) + ");");
+               } else if (auto span = view.attrOfType<IntegerAttr>("dispatch_span")) {
+                 c.line("for (long long dispatch_begin = 0; dispatch_begin < grid;) {");
+                 ++c.indent;
+                 c.line("long long count = grid - dispatch_begin;");
+                 auto limit = std::to_string(span.getInt());
+                 c.line("if (count > " + limit + "LL) count = " + limit + "LL;");
+                 c.line("long long dispatch_end = dispatch_begin + count;");
+                 c.line("cnrtDim3_t dim = {(unsigned)(count < cores ? count : cores), 1, 1};");
+                 c.line("tile<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(" +
+                        formatArgs(view, false, true) + ");");
+                 c.line("int status = (int)cnrtGetLastError();");
+                 c.line("if (status) return status;");
+                 c.line("dispatch_begin = dispatch_end;");
+                 --c.indent;
+                 c.line("}");
                } else {
                  c.line("cnrtDim3_t dim = {(unsigned)(grid < cores ? grid : "
                         "cores), 1, 1};");
@@ -1397,7 +1416,8 @@ TerminalPrinter rowPrinter() {
   p.allowEnumStringAttr(
       "bangc_src.symbol", "name",
       {"B", "BK", "BM", "BN", "BYTES", "EB", "M", "N", "P", "R", "W",
-       "clusterDim", "clusterId", "coreId", "grid", "taskDim", "taskId"});
+       "clusterDim", "clusterId", "coreId", "grid", "taskDim", "taskId",
+       "dispatch_begin", "dispatch_end"});
   for (StringRef op : {"bangc_src.local_var", "bangc_src.moment_array"})
     p.allowEnumStringAttr(op, "extent_symbol", {"R", "EB"});
   for (StringRef op : {"bangc_src.memcpy_1d", "bangc_src.memcpy_2d"})

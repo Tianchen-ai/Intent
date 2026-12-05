@@ -104,13 +104,13 @@ def RuntimeSourceOp : BangcOp<"runtime_source"> {
 }
 
 def DeviceKernelOp : BangcOp<"device_kernel", [SingleBlock, NoTerminator]> {
-  let arguments = (ins Variadic<AnyType>:$args);
+  let arguments = (ins Variadic<AnyType>:$args, OptionalAttr<I64Attr>:$dispatch_span);
   let regions = (region AnyRegion:$body);
 }
 
 def HostEnqueueOp : BangcOp<"host_enqueue"> {
   let arguments = (ins Variadic<AnyType>:$args,
-                       OptionalAttr<StrAttr>:$func_type);
+                       OptionalAttr<StrAttr>:$func_type, OptionalAttr<I64Attr>:$dispatch_span);
 }
 
 def NramAllocOp : BangcOp<"nram_alloc",

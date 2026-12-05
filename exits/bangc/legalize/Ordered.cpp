@@ -45,6 +45,25 @@ struct OrderedLowerer {
   };
   SmallVector<PendingOrderedTailGuard, 8> orderedTailGuards;
 
+  // Persistent scalar folds can outlive the CNRT per-dispatch watchdog.
+  // Give each physical participant a bounded quantum of inner iterations;
+  // successive enqueues on the original queue cover disjoint owner ranges.
+  int64_t dispatchSpan(int64_t jobs, int64_t workers) {
+    constexpr int64_t iterationQuantum = 1 << 20;
+    int64_t longest = 1;
+    space.walk([&](scf::ForOp loop) {
+      APInt lb, ub, step;
+      if (matchPattern(loop.getLowerBound(), m_ConstantInt(&lb)) &&
+          matchPattern(loop.getUpperBound(), m_ConstantInt(&ub)) &&
+          matchPattern(loop.getStep(), m_ConstantInt(&step)) &&
+          !lb.isNegative() && ub.sgt(lb) && step.isStrictlyPositive())
+        longest = std::max<int64_t>(longest, llvm::divideCeil(
+            (ub - lb).getZExtValue(), step.getZExtValue()));
+    });
+    int64_t chunk = workers * std::max<int64_t>(1, iterationQuantum / longest);
+    return jobs > chunk ? chunk : 0;
+  }
+
   OrderedLowerer(func::FuncOp f, const TargetProfile &prof)
       : fn(f), profile(prof), space(f.front().front()), b(f.getContext()),
         loc(f.getLoc()) {}
@@ -4410,14 +4429,22 @@ struct OrderedLowerer {
 
     b.setInsertionPointToStart(deviceBlk);
     OperationState dkState(loc, "bangc_src.device_kernel");
+    int64_t span = transfers == "direct" && !stencilPlan &&
+                           !space.hasAttr("dsa.key_group")
+                       ? dispatchSpan(llvm::divideCeil(owners, launchTile), workers)
+                       : 0;
+    if (span)
+      dkState.addAttribute("dispatch_span", b.getI64IntegerAttr(span));
     dkState.addOperands(fn.getArguments());
     dkState.addRegion();
     Operation *dk = b.create(dkState);
     Block *kBody = b.createBlock(&dk->getRegion(0));
     b.setInsertionPointToStart(kBody);
 
-    symGrid = makeSym("grid");
+    symGrid = makeSym(span ? "dispatch_end" : "grid");
     symTaskId = makeSym("taskId");
+    if (span)
+      symTaskId = b.create<arith::AddIOp>(loc, symTaskId, makeSym("dispatch_begin"));
     symTaskDim = makeSym("taskDim");
     constAnchor = symTaskDim.getDefiningOp();
 
@@ -4431,7 +4458,9 @@ struct OrderedLowerer {
       return failure();
 
     b.setInsertionPointToStart(hostBlk);
-    makeOp("host_enqueue", fn.getArguments());
+    auto *enqueue = makeOp("host_enqueue", fn.getArguments());
+    if (span)
+      enqueue->setAttr("dispatch_span", b.getI64IntegerAttr(span));
 
     std::set<std::string> seenResources;
     SmallVector<std::string> neededImpls;

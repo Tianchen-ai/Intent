@@ -393,6 +393,16 @@ LogicalResult verifyCallableOrdered(ModuleOp m, const TargetProfile &profile) {
   if (!tile || !owners || !tasks || !ownerBytes || tile.getInt() < 1 ||
       owners.getInt() < 0 || tasks.getInt() < 1 || ownerBytes.getInt() < 0)
     return prog.emitError("invalid ordered owner launch parameters");
+  auto &deviceBody = prog.getRegion(1);
+  auto &hostBody = prog.getRegion(2);
+  if (!llvm::hasSingleElement(deviceBody) || deviceBody.front().empty() ||
+      !llvm::hasSingleElement(hostBody) || hostBody.front().empty())
+    return prog.emitError("missing ordered device or host entry");
+  auto &device = deviceBody.front().front();
+  auto &host = hostBody.front().front();
+  auto span = host.getAttrOfType<IntegerAttr>("dispatch_span");
+  if (device.getAttr("dispatch_span") != span || (span && span.getInt() < 1))
+    return prog.emitError("invalid ordered dispatch span");
 
   if (failed(verifyTerminalBindings(m, fn, profile)))
     return failure();
