@@ -84,8 +84,11 @@ def fill(value, scalar):
 
 def storage_bounds(a):
     import numpy as np
+    from . import torch_views
 
     owner = describe(a)[4]
+    if torch_views.accepts(owner):
+        return torch_views.storage_bounds(owner)
     raw = (
         np.ndarray((owner.nbytes,), dtype=np.uint8, buffer=owner)
         if isinstance(owner, np.ndarray)
