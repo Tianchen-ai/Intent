@@ -1,4 +1,4 @@
-#include "compilerinfra/Terminal.h"
+#include "Rounding.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/Literal.h"
 #include "intentdsl/levels/execution/block/ir/Grid.h"
@@ -158,15 +158,13 @@ llvm::Error localRowOp(const LocalOpView &v, PrintPoint point,
              : "tl.maximum(" + v.operand(0) + ", " + v.operand(1) + ")")
             .str();
   } else if (n == "div") {
-    e = (v.attrOfType<StringAttr>("triton_src.division") == "reciprocal"
-             ? v.operand(0) + " / " + v.operand(1)
-             : "tl.div_rn(" + v.operand(0) + ", " + v.operand(1) + ")")
-            .str();
+    e = v.attrOfType<StringAttr>("triton_src.division") == "reciprocal"
+            ? (v.operand(0) + " / " + v.operand(1)).str()
+            : roundedMath(v, "div", ", ");
   } else if (n == "sqrt") {
-    e = (viewHasFastMath(v, arith::FastMathFlags::afn)
-             ? "tl.sqrt(" + v.operand(0) + ")"
-             : "tl.sqrt_rn(" + v.operand(0) + ")")
-            .str();
+    e = viewHasFastMath(v, arith::FastMathFlags::afn)
+            ? ("tl.sqrt(" + v.operand(0) + ")").str()
+            : roundedMath(v, "sqrt");
   } else if (n == "cast") {
     auto t = getElementTypeOrSelf(v.resultType(0));
     e = (v.operand(0) + ".to(tl." +

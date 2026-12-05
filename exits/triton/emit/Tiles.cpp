@@ -1,3 +1,4 @@
+#include "Rounding.h"
 #include "intentdsl/levels/execution/block/ir/TileExpressions.h"
 #include "intentdsl/levels/execution/block/ir/TileControl.h"
 #include "../ir/TileShape.h"
@@ -317,16 +318,14 @@ TerminalPrinter tilePrinter() {
       }
       if (v.operation() == "arith.divf" &&
           v.attrOfType<StringAttr>("triton_src.division") != "reciprocal")
-        return std::string(getElementTypeOrSelf(v.resultType(0)).isF64() ? "libdevice.div_rn(" : "tl.div_rn(") +
-               llvm::join(v.operands(), ",") + ")";
+        return roundedMath(v, "div");
       return (v.operand(0) + token + v.operand(1)).str();
     });
   leaf("math.sqrt", [](const LocalOpView &v) {
-    return (viewHasFastMath(v, arith::FastMathFlags::afn) &&
+    return viewHasFastMath(v, arith::FastMathFlags::afn) &&
                     !v.attr("triton_src.round_nearest")
-                ? "tl.sqrt(" + v.operand(0) + ")"
-                : (getElementTypeOrSelf(v.resultType(0)).isF64() ? "libdevice.sqrt_rn(" : "tl.sqrt_rn(") + v.operand(0) + ")")
-        .str();
+                ? ("tl.sqrt(" + v.operand(0) + ")").str()
+                : roundedMath(v, "sqrt");
   });
   intentdsl::block::registerPythonTileControl(p, "triton_src.carry_id");
   for (auto name :
