@@ -163,6 +163,18 @@ def Cpu_PreparePanels : Inst<"prepare_panels"> {
   let results=(outs Index:$completion);
   let regions=(region VariadicRegion<AnyRegion>:$map);
 }
+// Typed pointer to an element inside a packed panel or a source view.
+def Cpu_PanelAddress : Inst<"panel_address", [Pure]> {
+  let arguments = (ins AnyMemRef:$base, Index:$offset, BoolAttr:$is_const);
+  let results = (outs AnyMemRef:$pointer);
+}
+def Cpu_PanelSpan : Inst<"panel_span"> {
+  let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op, I64Attr:$elem_bytes);
+}
+def Cpu_PanelElement : Inst<"panel_element"> {
+  let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op, I64Attr:$elem_bytes,
+                        OptionalAttr<TypeAttr>:$dst_type, OptionalAttr<TypeAttr>:$src_type);
+}
 def Cpu_ReleaseBuffer : Inst<"release_buffer"> {
   let arguments=(ins AnyMemRef:$buffer, StrAttr:$placement);
 }

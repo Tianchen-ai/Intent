@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "mlir/IR/Builders.h"
@@ -138,6 +139,8 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
       IRMapping mapping;
       cloneRegion->cloneInto(s.addRegion(), mapping);
     }
+    if (hasPanelLoop(prepKind))
+      s.addRegion();
     auto *prep = rw.create(s);
     bool lhs = prep->hasAttr("lhs_batch");
     auto batch = prep->getAttrOfType<IntegerAttr>(lhs ? "lhs_batch" : "rhs_batch");
@@ -162,6 +165,8 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
               std::clamp<int64_t>(1310720 / std::max<int64_t>(1, clampCount(K, nr, 4)), 1, 4)));
       }
     }
+    if (hasPanelLoop(prepKind))
+      buildPanelLoop(prep, M, N, K, nr, tiles);
     OperationState j(loc, "cpu.join");
     j.addOperands(prep->getResult(0));
     rw.create(j);
