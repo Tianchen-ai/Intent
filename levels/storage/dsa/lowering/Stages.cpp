@@ -335,6 +335,7 @@ llvm::Error stageTransfers(Operation *op, Attribute a,
   }
   fn->setAttr("dsa.layout", decision);
   fn->removeAttr("dsa.pending");
+  if (failed(rowSchedule(fn,profile,true))) return llvm::createStringError("cannot place row phases");
   return llvm::Error::success();
 }
 } // namespace intentdsl::dsa

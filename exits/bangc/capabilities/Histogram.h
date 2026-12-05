@@ -1,6 +1,6 @@
 #pragma once
-#include "../legalize/Broadcast.h"
-#include "../legalize/Slab.h"
+#include "intentdsl/levels/storage/dsa/ir/Broadcast.h"
+#include "intentdsl/levels/storage/dsa/ir/Transfers.h"
 #include "SegmentGather.h"
 #include "intentdsl/levels/storage/dsa/ir/Matrix.h"
 #include "mlir/IR/Builders.h"
@@ -48,9 +48,9 @@ ticketPanel(mlir::func::FuncOp fn, const compilerinfra::TargetProfile &profile,
   Value counter = update->getOperand(0);
   if (!counter.hasOneUse() || !isa<BlockArgument>(counter) ||
       !cast<MemRefType>(counter.getType()).getElementType().isInteger(32) ||
-      boundViewField(counter, 0, *facts, true) != 1)
+      intentdsl::dsa::boundViewField(counter, 0, *facts, true) != 1)
     return {};
-  auto bins = boundViewField(counter, 0, *facts, false);
+  auto bins = intentdsl::dsa::boundViewField(counter, 0, *facts, false);
   if (!bins || *bins < 1)
     return {};
   llvm::SmallDenseSet<int64_t> groups;
@@ -121,7 +121,7 @@ inline mlir::DictionaryAttr keyPanel(mlir::func::FuncOp fn,
   int64_t samples = std::min(span, extent);
   if (bins <= 0 || bins % 64 || bins > 32767 || samples <= 0 ||
       (!elem.isF32() && !elem.isInteger(64)) ||
-      boundViewField(ptr, 0, *facts, true) != 1)
+      intentdsl::dsa::boundViewField(ptr, 0, *facts, true) != 1)
     return {};
   auto capacity = std::min(local->capacity, local->budget);
   int64_t remaining = capacity;
@@ -133,7 +133,7 @@ inline mlir::DictionaryAttr keyPanel(mlir::func::FuncOp fn,
         remaining,
         capacity -
             cast<DictionaryAttr>(row).getAs<IntegerAttr>("bytes").getInt());
-  for (auto [v, n] : broadcastSpans(fn, *facts, *local, layout))
+  for (auto [v, n] : intentdsl::dsa::broadcastSpans(fn, *facts, *local, layout))
     remaining -= llvm::alignTo(
         n * cast<MemRefType>(v.getType()).getElementTypeBitWidth() / 8,
         local->alignment);

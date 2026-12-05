@@ -19,6 +19,7 @@ struct LocalSupply {
                                    const compilerinfra::TargetProfile &,
                                    mlir::DictionaryAttr) = nullptr;
 };
+mlir::LogicalResult rowSchedule(mlir::func::FuncOp, const compilerinfra::TargetProfile &, bool install);
 bool projectsConsecutiveRows(mlir::Operation *access, unsigned maskIndex);
 bool projectsTransposed2D(mlir::Operation *op);
 struct TemporaryLayout {

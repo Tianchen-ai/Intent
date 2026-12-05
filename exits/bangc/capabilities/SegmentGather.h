@@ -1,5 +1,5 @@
 #pragma once
-#include "../legalize/Slab.h"
+#include "intentdsl/levels/storage/dsa/ir/Transfers.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/storage/dsa/ir/Supply.h"
 #include "mlir/IR/Builders.h"
@@ -61,7 +61,7 @@ inline mlir::DictionaryAttr segmentGather(mlir::func::FuncOp fn,
     return {};
   for (Value v :
        {access->weights, access->indices, access->table, fold->getOperand(0)})
-    if (boundViewField(v, 0, *facts, true) != 1)
+    if (intentdsl::dsa::boundViewField(v, 0, *facts, true) != 1)
       return {};
   llvm::SmallDenseSet<int64_t> groups;
   for (BlockArgument a : fn.getArguments()) {
@@ -75,7 +75,7 @@ inline mlir::DictionaryAttr segmentGather(mlir::func::FuncOp fn,
     if (!g || *g < 0 || !groups.insert(*g).second)
       return {};
   }
-  auto size = boundViewField(access->table, 0, *facts, false);
+  auto size = intentdsl::dsa::boundViewField(access->table, 0, *facts, false);
   if (!size || *size < 1 || *size > UINT32_MAX / 4)
     return {};
   int64_t width = 0;

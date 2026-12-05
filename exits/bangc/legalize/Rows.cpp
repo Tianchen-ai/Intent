@@ -1,7 +1,7 @@
 #include "Rows.h"
 #include "../capabilities/SegmentGather.h"
-#include "Broadcast.h"
-#include "Slab.h"
+#include "intentdsl/levels/storage/dsa/ir/Broadcast.h"
+#include "intentdsl/levels/storage/dsa/ir/Transfers.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Segment.h"
@@ -195,7 +195,7 @@ struct RowLowerer {
       auto shape = dyn_cast<MemRefType>(domain.getType());
       auto owner = fn->getAttrOfType<IntegerAttr>("kir.owner_axis");
       for (int64_t i = 0; shape && i < shape.getRank(); ++i) {
-        auto extent = boundViewField(
+        auto extent = intentdsl::dsa::boundViewField(
             domain, i, *p.services.get<intentdsl::CallFacts>(), false);
         bool outer = owner ? i == owner.getInt() : i + 1 < shape.getRank();
         auto &size = outer ? m : n;
@@ -394,7 +394,7 @@ struct RowLowerer {
         ->getResult(0);
   }
   Value viewDim(Value view, int64_t axis) {
-    if (auto extent = boundViewField(
+    if (auto extent = intentdsl::dsa::boundViewField(
             view, axis, *profile.services.get<intentdsl::CallFacts>(), false))
       return cI64(*extent);
     if (constAnchor && isa<BlockArgument>(view)) {
@@ -415,7 +415,7 @@ struct RowLowerer {
         ->getResult(0);
   }
   Value viewStride(Value view, int64_t axis) {
-    if (auto stride = boundViewField(
+    if (auto stride = intentdsl::dsa::boundViewField(
             view, axis, *profile.services.get<intentdsl::CallFacts>(), true))
       return cI64(*stride);
     if (constAnchor && isa<BlockArgument>(view)) {
@@ -462,15 +462,6 @@ struct RowLowerer {
       lTerm = b.create<arith::MulIOp>(loc, lTerm, symEB);
     Value elems = b.create<arith::AddIOp>(loc, gTerm, lTerm);
     return b.create<arith::MulIOp>(loc, symP, elems);
-  }
-  static bool blockHasCompute(Block &body) {
-    for (auto &inst : body) {
-      StringRef n = inst.getName().stripDialect();
-      if (n != "window" && n != "member_axis" && n != "slab_axis" &&
-          n != "await" && n != "write_back" && n != "drain" && n != "complete")
-        return true;
-    }
-    return false;
   }
   Value localVar(Type elemTy, StringRef extent) {
     return makeOp("local_var", {}, {ptrType(b.getContext(), elemTy, 2)},
@@ -757,7 +748,7 @@ struct RowLowerer {
   void emitSlabTransfer(Operation &op, unsigned first, Value view, Value local,
                         Value rowIdx, Value col, Value live, bool load,
                         bool async = false) {
-    auto loop = op.getAttrOfType<DictionaryAttr>("bangc.slab_loop");
+    auto loop = op.getAttrOfType<DictionaryAttr>("dsa.slab_loop");
     auto getIdx = [&](StringRef key) {
       return loop.getAs<IntegerAttr>(key).getInt();
     };
@@ -779,11 +770,11 @@ struct RowLowerer {
     const auto &facts = *profile.services.get<intentdsl::CallFacts>();
     auto inner = getIdx("inner_stride"), outer = getIdx("outer_pitch");
     if (fullColumns && widthMultiple > 0 && slot >= 0 && outer >= 0) {
-      auto length = boundViewField(fn.getArgument(slot), getIdx("extent_axis"),
+      auto length = intentdsl::dsa::boundViewField(fn.getArgument(slot), getIdx("extent_axis"),
                                    facts, false);
       auto stride = inner < 0 ? std::optional<int64_t>(0)
-                              : boundViewField(view, inner, facts, true);
-      auto pitch = boundViewField(view, outer, facts, true);
+                              : intentdsl::dsa::boundViewField(view, inner, facts, true);
+      auto pitch = intentdsl::dsa::boundViewField(view, outer, facts, true);
       if (length && *length > 0 && widthMultiple % *length == 0 && stride &&
           pitch && *pitch >= 0 && *pitch <= INT32_MAX / elemBytes &&
           *length <= INT32_MAX / elemBytes) {
@@ -999,7 +990,7 @@ struct RowLowerer {
           break;
         }
       }
-      auto addr = op.getAttrOfType<DenseI64ArrayAttr>("bangc.offset");
+      auto addr = op.getAttrOfType<DenseI64ArrayAttr>("dsa.offset");
       if (valid && addr && addr[1] == 0 && offset >= 0)
         groups[src.getInt()].push_back({&op, offset, addr[0]});
     }
@@ -1165,7 +1156,7 @@ struct RowLowerer {
                       loc, c3,
                       b.create<arith::AndIOp>(
                           loc, c4, b.create<arith::AndIOp>(loc, c5, c6)))));
-          auto idxLoop = op.getAttrOfType<DictionaryAttr>("bangc.indexed_loop");
+          auto idxLoop = op.getAttrOfType<DictionaryAttr>("dsa.indexed_loop");
           int64_t perMember =
               idxLoop.getAs<IntegerAttr>("scratch_per_member").getInt();
           int64_t align =
@@ -1316,7 +1307,7 @@ struct RowLowerer {
               b.create<arith::ConstantIntOp>(loc, !atom->use_empty(), 1)},
              {}, {}, "key-reservation");
     }
-    bool bodyHasCompute = blockHasCompute(body);
+    bool bodyHasCompute = phaseOp->hasAttr("dsa.compute_phase");
     int64_t numRowSums = 0;
     for (auto &inst : body) {
       if (inst.getName().stripDialect() == "reduce" &&
@@ -1518,7 +1509,7 @@ struct RowLowerer {
                         : nramAt(elemTy,
                                  phaseByteOffset(
                                      inst.getAttrOfType<DenseI64ArrayAttr>(
-                                         "bangc.scratch"),
+                                         "dsa.scratch"),
                                      groupedShift));
               ifThenElse(
                   canTrans,
@@ -1716,7 +1707,7 @@ struct RowLowerer {
                 if (!pureVec) {
                   needFlush = true;
                 } else if (!directWriteDst.count(&inst)) {
-                  Attribute dstOff = inst.getAttr("bangc.offset");
+                  Attribute dstOff = inst.getAttr("dsa.offset");
                   for (auto &sr : stagedSums)
                     if (sr.inputOffsetAttr && dstOff == sr.inputOffsetAttr)
                       needFlush = true;
@@ -1956,7 +1947,7 @@ struct RowLowerer {
             Value scratch = nramAt(
                 b.getF32Type(),
                 phaseByteOffset(
-                    inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch"),
+                    inst.getAttrOfType<DenseI64ArrayAttr>("dsa.scratch"),
                     groupedShift));
             Value m = makeOp("summary_reduce",
                              {getVal(inst.getOperand(0)), scratch, live},
@@ -2031,7 +2022,7 @@ struct RowLowerer {
             Value scratch = nramAt(
                 b.getF32Type(),
                 phaseByteOffset(
-                    inst.getAttrOfType<DenseI64ArrayAttr>("bangc.offset"),
+                    inst.getAttrOfType<DenseI64ArrayAttr>("dsa.offset"),
                     groupedShift));
             StringRef alg = prim == "row_sum" ? "sum" : "max_num";
             Value inPtr = getVal(inst.getOperand(0));
@@ -2052,7 +2043,7 @@ struct RowLowerer {
                      "row-reduce");
               Attribute inOffAttr;
               if (Operation *inDef = inst.getOperand(0).getDefiningOp())
-                inOffAttr = inDef->getAttr("bangc.offset");
+                inOffAttr = inDef->getAttr("dsa.offset");
               stagedSums.push_back(
                   {resVal, outSlice, slotScratch, inPtr, inOffAttr});
               localMap[resVal] = outArr;
@@ -2075,14 +2066,14 @@ struct RowLowerer {
                     : nramAt(dstElem,
                              phaseByteOffset(
                                  inst.getAttrOfType<DenseI64ArrayAttr>(
-                                     "bangc.offset"),
+                                     "dsa.offset"),
                                  groupedShift));
             localMap[resVal] = dst;
 
             if (n == "gt" && rankOf(inst.getOperand(0).getType()) == 2 &&
                 elemOf(inst.getOperand(0).getType()).isF32() &&
                 inst.getOperand(1).getType().isF32()) {
-              auto off = inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch");
+              auto off = inst.getAttrOfType<DenseI64ArrayAttr>("dsa.scratch");
               Value mask =
                   nramAt(b.getI32Type(), phaseByteOffset(off, groupedShift));
               Value scratch = nramAt(
@@ -2113,7 +2104,7 @@ struct RowLowerer {
                 Value scratch = nramAt(
                     b.getI16Type(),
                     phaseByteOffset(
-                        inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch"),
+                        inst.getAttrOfType<DenseI64ArrayAttr>("dsa.scratch"),
                         groupedShift));
                 makeOp("mask_zero_b16",
                        {dst, scratch, getVal(inst.getOperand(0)),
@@ -2291,7 +2282,7 @@ struct RowLowerer {
               Value lim = toI64(
                   loadAt(makeAddr(offsetView, {rIdx1}, {offS0}, 0), cI64(0)));
               int64_t pm =
-                  inst.getAttrOfType<IntegerAttr>("bangc.panel_members")
+                  inst.getAttrOfType<IntegerAttr>("dsa.panel_members")
                       .getInt();
               Value panelOff = b.create<arith::SubIOp>(
                   loc, symBytes,
@@ -2456,7 +2447,7 @@ struct RowLowerer {
                   dstElem,
                   phaseByteOffset(
                       inst.getAttrOfType<DenseI64ArrayAttr>(
-                          "bangc.scan_scratch"),
+                          "dsa.scan_scratch"),
                       groupedShift));
               makeOp("scan_sum",
                      {dst, getVal(inst.getOperand(0)), scratch, lanes, live},
@@ -2476,7 +2467,7 @@ struct RowLowerer {
                 Value scratch = nramAt(
                     b.getBF16Type(),
                     phaseByteOffset(
-                        inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch"),
+                        inst.getAttrOfType<DenseI64ArrayAttr>("dsa.scratch"),
                         groupedShift));
                 Value oneRow = b.create<arith::CmpIOp>(
                     loc, arith::CmpIPredicate::eq, members, cI64(1));
@@ -2652,7 +2643,7 @@ struct RowLowerer {
               Value scratch = nramAt(
                   b.getF32Type(),
                   phaseByteOffset(
-                      inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch"),
+                      inst.getAttrOfType<DenseI64ArrayAttr>("dsa.scratch"),
                       groupedShift));
               Value oneRow = b.create<arith::CmpIOp>(
                   loc, arith::CmpIPredicate::eq, members, cI64(1));
@@ -2698,7 +2689,7 @@ struct RowLowerer {
               Value scratch = nramAt(
                   b.getF32Type(),
                   phaseByteOffset(
-                      inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch"),
+                      inst.getAttrOfType<DenseI64ArrayAttr>("dsa.scratch"),
                       groupedShift));
               Value oneRow = b.create<arith::CmpIOp>(
                   loc, arith::CmpIPredicate::eq, members, cI64(1));
@@ -2717,7 +2708,7 @@ struct RowLowerer {
               Value scratch = nramAt(
                   b.getF32Type(),
                   phaseByteOffset(
-                      inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch"),
+                      inst.getAttrOfType<DenseI64ArrayAttr>("dsa.scratch"),
                       groupedShift));
               Value oneRow = b.create<arith::CmpIOp>(
                   loc, arith::CmpIPredicate::eq, members, cI64(1));
@@ -2768,7 +2759,7 @@ struct RowLowerer {
                     scratch = nramAt(
                         b.getF32Type(),
                         phaseByteOffset(inst.getAttrOfType<DenseI64ArrayAttr>(
-                                            "bangc.scratch"),
+                                            "dsa.scratch"),
                                         groupedShift));
                   makeOp("vec_div_approx", {output, x, y, scratch, length}, {},
                          {b.getNamedAttr(
@@ -2785,7 +2776,7 @@ struct RowLowerer {
                 }
                 Value scratch = output;
                 if (auto scAttr =
-                        inst.getAttrOfType<DenseI64ArrayAttr>("bangc.scratch"))
+                        inst.getAttrOfType<DenseI64ArrayAttr>("dsa.scratch"))
                   scratch = nramAt(b.getF32Type(),
                                    phaseByteOffset(scAttr, groupedShift));
                 if (prim == "guarded_reciprocal") {
@@ -2814,7 +2805,7 @@ struct RowLowerer {
                       Value scratch = nramAt(
                           b.getF32Type(),
                           phaseByteOffset(inst.getAttrOfType<DenseI64ArrayAttr>(
-                                              "bangc.scratch"),
+                                              "dsa.scratch"),
                                           groupedShift));
                       Value bSlice = makeAddr(divisor, {j}, {cI64(1)}, 2);
                       makeOp("vec_div_rn",
@@ -2973,7 +2964,7 @@ struct RowLowerer {
     };
 
     if (auto emptyCount =
-            phaseOp->getAttrOfType<IntegerAttr>("bangc.empty_count_slot")) {
+            phaseOp->getAttrOfType<IntegerAttr>("dsa.empty_count_slot")) {
       Value dest = mapped.lookup(fn.getArgument(emptyCount.getInt()));
       Value destS0 = viewStride(dest, 0);
       Value isEmpty =
@@ -2992,85 +2983,6 @@ struct RowLowerer {
       return status;
     }
     return emitBodyMembers();
-  }
-
-  static bool sameCopyInSpec(Operation &a, Operation &b) {
-    if (a.getOperand(0) != b.getOperand(0) ||
-        a.getNumOperands() != b.getNumOperands() ||
-        a.getAttr("bangc.primitive") != b.getAttr("bangc.primitive") ||
-        a.hasAttr("dsa.shared") || b.hasAttr("dsa.shared"))
-      return false;
-    for (unsigned i = 2; i < a.getNumOperands(); ++i) {
-      auto ra = cast<OpResult>(a.getOperand(i));
-      auto rb = cast<OpResult>(b.getOperand(i));
-      Operation *da = ra.getOwner(), *db = rb.getOwner();
-      if (da->getName() != db->getName() ||
-          ra.getResultNumber() != rb.getResultNumber())
-        return false;
-      StringRef dn = da->getName().getStringRef();
-      if (dn == "dsa.lookup_axis")
-        return false;
-      if ((dn == "dsa.member_axis" || dn == "dsa.slab_axis") &&
-          (da->getOperand(1) != db->getOperand(1) ||
-           da->getAttr("axis") != db->getAttr("axis")))
-        return false;
-    }
-    return true;
-  }
-
-  static bool isPureReductionPhase(Operation &phaseOp, int64_t &outGrouped,
-                                   int64_t &outMaxLocal) {
-    if (phaseOp.getName().getStringRef() != "dsa.phase" ||
-        phaseOp.getNumResults() != 1 ||
-        isa<TupleType>(phaseOp.getResult(0).getType()) ||
-        phaseOp.hasAttr("bangc.empty_count_slot"))
-      return false;
-    auto &fetch = phaseOp.getRegion(0).front();
-    auto &body = phaseOp.getRegion(1).front();
-    outGrouped = 0;
-    for (auto &c : fetch.without_terminator()) {
-      StringRef cn = c.getName().getStringRef();
-      if (cn == "dsa.window" || cn == "dsa.member_axis" ||
-          cn == "dsa.slab_axis")
-        continue;
-      if (cn != "dsa.copy_in" || c.hasAttr("dsa.shared"))
-        return false;
-      outGrouped += llvm::divideCeil(
-          cast<MemRefType>(c.getOperand(0).getType()).getElementTypeBitWidth(),
-          8u);
-    }
-    outMaxLocal = 0;
-    for (auto &inst : body) {
-      StringRef n = inst.getName().stripDialect();
-      if (n == "window" || n == "member_axis" || n == "slab_axis" ||
-          n == "await" || n == "complete" || n == "combine")
-        continue;
-      if (n == "drain") {
-        if (inst.getNumOperands() != 0)
-          return false;
-        continue;
-      }
-      if (n == "reduce") {
-        if (auto off = inst.getAttrOfType<DenseI64ArrayAttr>("bangc.offset"))
-          outMaxLocal = std::max<int64_t>(outMaxLocal, off[1] + 4);
-        continue;
-      }
-      if (n == "add" || n == "sub" || n == "mul" || n == "cast" ||
-          n == "constant") {
-        StringRef pr =
-            inst.getAttrOfType<StringAttr>("bangc.primitive").getValue();
-        if (pr == "bf16_product" || pr == "bf16_round")
-          return false;
-        if (auto off = inst.getAttrOfType<DenseI64ArrayAttr>("bangc.offset")) {
-          int64_t eb = llvm::divideCeil(
-              elemOf(inst.getResult(0).getType()).getIntOrFloatBitWidth(), 8u);
-          outMaxLocal = std::max<int64_t>(outMaxLocal, off[1] + eb);
-        }
-        continue;
-      }
-      return false;
-    }
-    return outGrouped > 0;
   }
 
   struct FusedFollower {
@@ -3104,7 +3016,7 @@ struct RowLowerer {
       Type elem = elemOf(copy.getResult(0).getType());
       Value buf = nramAt(elem, phaseByteOffset(
                                    copy.getAttrOfType<DenseI64ArrayAttr>(
-                                       "bangc.offset")));
+                                       "dsa.offset")));
       copyBuffers[&copy] = buf;
     }
 
@@ -3118,18 +3030,13 @@ struct RowLowerer {
       for (auto &fCopy : fOp->getRegion(0).front().without_terminator()) {
         if (fCopy.getName().getStringRef() != "dsa.copy_in")
           continue;
-        for (auto &lCopy : fetch.without_terminator()) {
-          if (lCopy.getName().getStringRef() == "dsa.copy_in" &&
-              sameCopyInSpec(lCopy, fCopy)) {
-            fi.copyBuffers[&fCopy] = copyBuffers.lookup(&lCopy);
-            break;
-          }
-        }
+        auto source = fCopy.getAttrOfType<IntegerAttr>("dsa.reuse_fetch");
+        fi.copyBuffers[&fCopy] = copyBuffers.lookup(&*std::next(fetch.begin(), source.getInt()));
       }
       fInfos.push_back(std::move(fi));
     }
 
-    bool bodyHasCompute = blockHasCompute(body);
+    bool bodyHasCompute = phaseOp.hasAttr("dsa.compute_phase");
     bool phaseHasAsyncWrite = false;
     llvm::DenseMap<Operation *, Value> writeBuffers;
     for (auto &inst : body) {
@@ -3142,21 +3049,10 @@ struct RowLowerer {
       Type elem = cast<MemRefType>(inst.getOperand(0).getType()).getElementType();
       writeBuffers[&inst] = nramAt(
           elem, phaseByteOffset(
-                    inst.getAttrOfType<DenseI64ArrayAttr>("bangc.write_offset")));
+                    inst.getAttrOfType<DenseI64ArrayAttr>("dsa.write_offset")));
     }
 
-    bool hasOnlyCopyIn = true;
-    for (auto &copy : fetch.without_terminator()) {
-      auto cn = copy.getName().getStringRef();
-      if (cn != "dsa.window" && cn != "dsa.member_axis" &&
-          cn != "dsa.slab_axis" && cn != "dsa.lookup_axis" &&
-          cn != "dsa.copy_in")
-        hasOnlyCopyIn = false;
-    }
-    bool pipelinedAsyncWrite =
-        phaseHasAsyncWrite && bodyHasCompute && fInfos.empty() &&
-        !ticketCounts && !phaseOp.hasAttr("bangc.empty_count_slot") &&
-        hasOnlyCopyIn;
+    bool pipelinedAsyncWrite = phaseOp.hasAttr("dsa.pipeline_writes");
     Value loopEnd, loopStep;
 
     llvm::DenseMap<Value, Value> sMap;
@@ -3359,57 +3255,17 @@ struct RowLowerer {
           return failure();
       } else if (code == "phase") {
         SmallVector<std::pair<Operation *, int64_t>, 4> followers;
-        int64_t g0 = 0, l0 = 0;
-        if (!resident && !independent && isPureReductionPhase(op, g0, l0)) {
-          int64_t leaderUnits = g0 * depth + l0;
-          SmallVector<Value, 4> fusedResults{op.getResult(0)};
-          SmallVector<Value, 4> fusedCarries{op.getOperand(0)};
-          while (idx + 1 < ops.size()) {
-            Operation &cand = *ops[idx + 1];
-            if (cand.getName().getStringRef() == "block.identity") {
-              ++idx;
-              continue;
-            }
-            int64_t gc = 0, lc = 0;
-            if (!isPureReductionPhase(cand, gc, lc) || gc > g0)
-              break;
-            if (llvm::is_contained(fusedCarries, cand.getOperand(0)))
-              break;
-            bool usesPrior = false;
-            cand.walk([&](Operation *uOp) {
-              for (Value v : uOp->getOperands())
-                if (llvm::is_contained(fusedResults, v))
-                  usesPrior = true;
-            });
-            if (usesPrior)
-              break;
-            if ((g0 - gc) * depth + lc > leaderUnits)
-              break;
-            bool allCopiesMatch = true;
-            for (auto &fCopy :
-                 cand.getRegion(0).front().without_terminator()) {
-              if (fCopy.getName().getStringRef() != "dsa.copy_in")
-                continue;
-              bool matched = false;
-              for (auto &lCopy : op.getRegion(0).front().without_terminator()) {
-                if (lCopy.getName().getStringRef() == "dsa.copy_in" &&
-                    sameCopyInSpec(lCopy, fCopy)) {
-                  matched = true;
-                  break;
-                }
-              }
-              if (!matched) {
-                allCopiesMatch = false;
-                break;
-              }
-            }
-            if (!allCopiesMatch)
-              break;
-            followers.push_back({&cand, g0 - gc});
-            fusedResults.push_back(cand.getResult(0));
-            fusedCarries.push_back(cand.getOperand(0));
+        // The supplied layout binds each follower to a previously fetched tile.
+        while (idx + 1 < ops.size()) {
+          auto *next = ops[idx + 1];
+          if (next->getName().getStringRef() == "block.identity") {
             ++idx;
+            continue;
           }
+          auto shift = next->getAttrOfType<IntegerAttr>("dsa.follow_phase");
+          if (!shift) break;
+          followers.push_back({next, shift.getInt()});
+          ++idx;
         }
         if (failed(emitPhase(op, outerGroup, followers)))
           return failure();
@@ -3600,9 +3456,10 @@ struct RowLowerer {
     symBytes = makeSym("BYTES");
     constAnchor = symBytes.getDefiningOp();
 
-    for (auto [arg, elements] : broadcastSpans(
-             fn, *profile.services.get<intentdsl::CallFacts>(),
-             *profile.services.get<intentdsl::dsa::LocalSupply>())) {
+    for (auto arg : fn.getArguments()) {
+      auto span = fn.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(), "dsa.resident_span");
+      if (!span) continue;
+      auto elements = span.getInt();
       Type elem = cast<MemRefType>(arg.getType()).getElementType();
       Value local = makeOp("nram_buffer", {}, {ptrType(b.getContext(), elem, 1)},
                            {b.getNamedAttr("elements", b.getI64IntegerAttr(elements))})

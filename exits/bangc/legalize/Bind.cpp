@@ -3,7 +3,7 @@
 #include "Matrix.h"
 #include "OwnerVectors.h"
 #include "Rows.h"
-#include "Slab.h"
+#include "intentdsl/levels/storage/dsa/ir/Transfers.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/DotSemantics.h"
 #include "intentdsl/levels/algorithm/kir/ir/Segment.h"
@@ -150,129 +150,6 @@ StringRef primitive(Operation *op, int64_t depth,
     return op->getName().stripDialect();
   return {};
 }
-// Offset in bytes is pitch * (perGroup * R * slots + perMember).
-// The same formula describes every admitted specialization of this phase.
-LogicalResult offsets(func::FuncOp f, bool install) {
-  Builder b(f.getContext());
-  auto phases = f.walk([&](Operation *p) {
-    if (p->getName().getStringRef() != "dsa.phase")
-      return WalkResult::advance();
-    int64_t grouped = 0, local = 0;
-    auto attach = [&](Operation &o, StringRef attr, int64_t g, int64_t l) {
-      auto address = b.getDenseI64ArrayAttr({g, l});
-      if (install)
-        o.setAttr(attr, address);
-      return o.getAttr(attr) == address;
-    };
-    auto &compute = p->getRegion(1).front();
-    for (auto &o : p->getRegion(0).front().without_terminator()) {
-      if (o.getName().getStringRef() == "dsa.window" || o.getName().getStringRef()=="dsa.member_axis" || o.getName().getStringRef()=="dsa.slab_axis" || o.getName().getStringRef()=="dsa.lookup_axis" || o.hasAttr("dsa.shared"))
-        continue;
-      if (o.getName().getStringRef() != "dsa.copy_in" || !attach(o, "bangc.offset", grouped, 0))
-        return WalkResult::interrupt();
-      grouped +=
-          cast<MemRefType>(o.getOperand(0).getType()).getElementTypeBitWidth() /
-          8;
-    }
-    for (auto &o : compute) {
-      if (o.getName().getStringRef() != "dsa.write_back")
-        continue;
-      auto asyncAttr = o.getAttrOfType<BoolAttr>("async");
-      if (!asyncAttr || !asyncAttr.getValue())
-        continue;
-      if (!attach(o, "bangc.write_offset", grouped, 0))
-        return WalkResult::interrupt();
-      grouped +=
-          cast<MemRefType>(o.getOperand(0).getType()).getElementTypeBitWidth() /
-          8;
-    }
-    for (auto &o : p->getRegion(0).front().without_terminator()) {
-      if (o.getName().getStringRef() != "dsa.copy_in" || !o.hasAttr("dsa.shared"))
-        continue;
-      if (!attach(o, "bangc.offset", grouped, local))
-        return WalkResult::interrupt();
-      local +=
-          cast<MemRefType>(o.getOperand(0).getType()).getElementTypeBitWidth() /
-          8;
-    }
-    bool reuse=f->getAttrOfType<DictionaryAttr>("dsa.layout").contains("reuse_temporaries");
-    auto temporaries=reuse?intentdsl::dsa::placeTemporaries(compute):intentdsl::dsa::TemporaryLayout();
-    int64_t tempBase = local;
-    for(auto &o:compute){
-      if(o.getNumResults()!=1 || o.getName().getStringRef()=="dsa.await")continue;
-      auto t=dyn_cast<RankedTensorType>(o.getResult(0).getType());
-      if(!t || t.getRank()!=2)continue;
-      if (reuse && !temporaries.offsets.count(&o))return WalkResult::interrupt();
-      if (!attach(o, "bangc.offset", grouped, reuse ? tempBase + temporaries.offsets.lookup(&o) : local))
-        return WalkResult::interrupt();
-      local+=(t.getElementTypeBitWidth()+7)/8;
-    }
-    if(reuse)local = tempBase + temporaries.peak;
-    for (auto &o : compute)
-      if (o.getName().getStringRef() == "dsa.reduce" &&
-          !attach(o, "bangc.offset", grouped, local))
-        return WalkResult::interrupt();
-    bool wideGroup =
-        f->getAttrOfType<DictionaryAttr>("dsa.layout")
-            .getAs<BoolAttr>("group_temporaries")
-            .getValue();
-    for (auto &o : compute) {
-      auto code = o.getName().getStringRef();
-      auto resTy = o.getNumResults() == 1
-                       ? dyn_cast<RankedTensorType>(o.getResult(0).getType())
-                       : RankedTensorType{};
-      if (usesApproximateMath(&o) && *approximateScratch(&o) == 0)
-        continue;
-      if (code == "block.scan_sum") {
-        auto addr = b.getDenseI64ArrayAttr({grouped, local});
-        if (install)
-          o.setAttr("bangc.scan_scratch", addr);
-        if (o.getAttr("bangc.scan_scratch") != addr)
-          return WalkResult::interrupt();
-      }
-      if ((code == "block.gt" && resTy && resTy.getRank() == 2 &&
-           o.getOperand(1).getType().isF32()) ||
-          (code == "block.select" && resTy && resTy.getRank() == 2 &&
-           resTy.getElementType().isF16()) ||
-          (code == "block.mul" && resTy && resTy.getRank() == 2 &&
-           resTy.getElementType().isBF16()) ||
-          (code == "block.cast" && resTy && resTy.getRank() == 2 &&
-           resTy.getElementType().isBF16()) ||
-          (code == "block.div" && resTy && resTy.getRank() == 2 &&
-           resTy.getElementType().isF32()) ||
-          (code == "block.sqrt" && resTy && resTy.getRank() == 2 &&
-           resTy.getElementType().isF32()) ||
-          (code == "block.exp" && resTy && resTy.getRank() == 2 &&
-           resTy.getElementType().isF32()) ||
-          code == "block.summary_reduce" ||
-          (wideGroup && intentdsl::dsa::projectsTransposed2D(&o))) {
-        auto addr = b.getDenseI64ArrayAttr({grouped, local});
-        if (install)
-          o.setAttr("bangc.scratch", addr);
-        if (o.getAttr("bangc.scratch") != addr)
-          return WalkResult::interrupt();
-      }
-    }
-    return WalkResult::advance();
-  });
-  if (phases.wasInterrupted())
-    return f.emitError("private slot byte binding disagrees with its phase");
-  return success();
-}
-IntegerAttr emptyCountSlot(Operation *phase) {
-  if(phase->getName().getStringRef()!="dsa.phase" || phase->getNumResults())return {};
-  BlockArgument count;
-  for(auto &v:phase->getRegion(1).front()){
-    auto n=v.getName().getStringRef();
-    if(n=="dsa.scatter_fragment"){
-      if(count)return {};
-      count=dyn_cast<BlockArgument>(v.getOperand(1));
-    }else if(!llvm::is_contained(ArrayRef<StringRef>{"dsa.await","block.constant","block.ne","block.cast","block.scan_sum",
-        "block.member_tile","dsa.active","dsa.window","dsa.complete","dsa.drain","dsa.yield","block.active",
-        "block.rows","block.columns","dsa.end"},n))return {};
-  }
-  return count?Builder(phase->getContext()).getI32IntegerAttr(count.getArgNumber()):IntegerAttr{};
-}
 struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Legalize)
   unsigned phase;
@@ -347,10 +224,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       return;
     }
     if (phase == 0) {
-      if (failed(offsets(f, true))) {
-        signalPassFailure();
-        return;
-      }
       f->setAttr("bangc.space", b.getStringAttr("private.nram"));
       f->setAttr("bangc.participant", b.getStringAttr("block"));
       return;
@@ -371,11 +244,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
         return;
       }
       o->setAttr("bangc.primitive", b.getStringAttr(p));
-      if(p=="feature_panel_sum")o->setAttr("bangc.panel_members",b.getI64IntegerAttr(supply.featurePanelMembers));
-      if(p=="indexed_dma")o->setAttr("bangc.indexed_loop",indexedLoop(b,depth,supply.indexScratchPerMember,supply.alignment));
-      if(auto slot=emptyCountSlot(o))o->setAttr("bangc.empty_count_slot",slot);
-      if(p.starts_with("segmented_slab_"))
-        o->setAttr("bangc.slab_loop",slabLoop(o,!p.starts_with("segmented_slab_write"),facts));
 
     });
   }
@@ -498,8 +366,6 @@ LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
         !tasks || tasks > capacity->consumers)
       return fn.emitError("row exceeds available physical participants");
   }
-  if (failed(offsets(fn, false)))
-    return failure();
   if (stage == 2 && failed(callable(fn)))
     return failure();
   if (stage > 0 &&
@@ -507,20 +373,6 @@ LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
           if (o->getName().getDialectNamespace() == "func")
             return WalkResult::advance();
           auto k = primitive(o, depth, p.numerical);
-          if(o->getAttr("bangc.empty_count_slot")!=emptyCountSlot(o))
-            return o->emitError("empty owner publication disagrees with phase effects"),WalkResult::interrupt();
-          if(k=="feature_panel_sum" && o->getAttr("bangc.panel_members")!=Builder(m.getContext()).getI64IntegerAttr(capacity->featurePanelMembers))
-            return o->emitError("feature staging disagrees with reserved storage"), WalkResult::interrupt();
-          if(k=="indexed_dma" && o->getAttr("bangc.indexed_loop")!=indexedLoop(Builder(m.getContext()),depth,capacity->indexScratchPerMember,capacity->alignment))
-            return o->emitError("invalid index prefetch, member copies or completion"), WalkResult::interrupt();
-          DictionaryAttr loop;
-          if(k.starts_with("segmented_slab_"))
-            loop=slabLoop(o,!k.starts_with("segmented_slab_write"),*p.services.get<intentdsl::CallFacts>());
-          if(o->getAttr("bangc.slab_loop")!=loop){
-            o->emitError("segmented transfer loop differs from the projected strides");
-            return WalkResult::interrupt();
-          }
-
           if (k.empty() ||
               o->getAttrOfType<StringAttr>("bangc.primitive") != k) {
             o->emitError(

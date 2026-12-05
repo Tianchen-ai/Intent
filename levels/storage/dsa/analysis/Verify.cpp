@@ -464,6 +464,7 @@ LogicalResult verifyProgram(ModuleOp m, const compilerinfra::TargetProfile &p,
   if (count == 0 || walk.wasInterrupted())
     return fn.emitError(
         "phase completion and staged fragment lifetimes differ");
-  return verifyLayout();
+  if (failed(verifyLayout())) return failure();
+  return rowSchedule(fn,p,false);
 }
 } // namespace intentdsl::dsa

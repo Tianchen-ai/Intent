@@ -5,7 +5,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/MathExtras.h"
 
-namespace CI_UNIT_NAMESPACE {
+namespace intentdsl::dsa {
 // A tile reads a repeated scalar once per innermost run. Promote the
 // backing span only when it costs less than those GDRAM transactions and
 // fits alongside every candidate's live NRAM allocation.
@@ -97,4 +97,4 @@ broadcastSpans(mlir::func::FuncOp fn, const intentdsl::CallFacts &facts,
   }
   return spans;
 }
-} // namespace CI_UNIT_NAMESPACE
+} // namespace intentdsl::dsa

@@ -3,7 +3,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/ProjectedLayout.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
-namespace CI_UNIT_NAMESPACE {
+namespace intentdsl::dsa {
 // Resolve the same logical view that bind_views passes to the device.
 inline std::optional<int64_t> boundViewField(mlir::Value view, int64_t axis,
                                              const intentdsl::CallFacts &facts,
