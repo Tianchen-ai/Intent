@@ -110,6 +110,13 @@ bool computeAndMarkOwnerInvPlan(func::FuncOp fn, Operation &space,
   scf::ForOp gLoop;
   for (Operation &op : srcBb.without_terminator()) {
     if (auto lp = dyn_cast<scf::ForOp>(op)) {
+      // Initialization and publication can use the same trip count as the
+      // group loop. Only a group enclosing a SIMD reduction can own a cache.
+      if (llvm::none_of(lp.getBody()->getOps<scf::ForOp>(), [](scf::ForOp inner) {
+            return inner->hasAttr("cpu.simd_inner_loop") &&
+                   inner->hasAttr("cpu.simd_exact_multiple");
+          }))
+        continue;
       auto lbC = staticCpuIndexVal(fn, lp.getLowerBound());
       auto ubC = staticCpuIndexVal(fn, lp.getUpperBound());
       auto stC = staticCpuIndexVal(fn, lp.getStep());
@@ -314,6 +321,35 @@ bool computeAndMarkOwnerInvPlan(func::FuncOp fn, Operation &space,
 
   if (plan.jPlans.empty())
     return false;
+
+  // Compute only the backward slice needed to prepare the invariant lane
+  // values, or a cacheable scalar used in the owner. In particular a bounds
+  // check on a private buffer belongs next to its store in the owner loop.
+  llvm::DenseSet<Operation *> needed;
+  SmallVector<Operation *> pending;
+  auto require = [&](Value value) {
+    auto *producer = value.getDefiningOp();
+    if (producer && plan.gInvOps.contains(producer) && needed.insert(producer).second)
+      pending.push_back(producer);
+  };
+  for (auto &[loop, fragment] : plan.jPlans)
+    for (Operation *op : fragment.jInvOps)
+      for (Value operand : op->getOperands())
+        require(operand);
+  for (Operation *op : plan.gInvOps)
+    for (Value value : op->getResults())
+      if ((value.getType().isF32() || value.getType().isSignlessInteger(32)) &&
+          llvm::any_of(value.getUsers(), [&](Operation *use) {
+            auto *outer = gLoop.getBody()->findAncestorOpInBlock(*use);
+            return outer && !plan.gInvOps.contains(outer);
+          }))
+        require(value);
+  while (!pending.empty())
+    pending.pop_back_val()->walk([&](Operation *nested) {
+      for (Value operand : nested->getOperands())
+        require(operand);
+    });
+  plan.gInvOps = std::move(needed);
 
   llvm::DenseMap<Operation *, SmallVector<int64_t, 2>> gBoundIndices;
   for (Operation &op : gLoop.getBody()->without_terminator()) {
