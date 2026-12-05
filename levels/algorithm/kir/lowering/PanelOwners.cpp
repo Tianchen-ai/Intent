@@ -71,8 +71,10 @@ bool disjointCyclicRows(Operation *loop, func::FuncOp fn,
         literal(steps.getLowerBound()) != 0 || literal(steps.getStep()) != 1 ||
         !named(range, "kir.domain") || range->getOperand(0) != owner ||
         literal(range->getOperand(2)) != count ||
-        literal(range->getOperand(1)) != extent || extent % *count)
+        literal(range->getOperand(1)) != extent || extent < 0)
       return false;
+    // domain_size bounds the final partial round. Every visited row is
+    // owner + i * count, so different owners remain disjoint in that round.
     auto *size = steps.getUpperBound().getDefiningOp();
     return named(size, "kir.domain_size") &&
            size->getOperand(0) == coord->getOperand(0);
@@ -1419,14 +1421,20 @@ struct Element {
     return b.createOrFold<arith::CeilDivSIOp>(
         loc, b.createOrFold<arith::MaxSIOp>(loc, delta, index(0)), step);
   }
-  Value coordinate(Value domain, Value pos) {
+  Value coordinate(Value domain, Value pos, bool boundedPosition = false) {
     auto [lo, hi, step] = range(domain);
     Value delta = matchPattern(step, m_One())
                       ? pos
                       : b.createOrFold<arith::MulIOp>(loc, pos, step);
-    return matchPattern(lo, m_Zero())
+    Value coord = matchPattern(lo, m_Zero())
                ? delta
                : b.createOrFold<arith::AddIOp>(loc, delta, lo);
+    APInt stride;
+    if (boundedPosition && matchPattern(step, m_ConstantInt(&stride)) &&
+        stride.isStrictlyPositive() && ownerMaximum(lo, facts) &&
+        ownerMaximum(hi, facts))
+      nonnegative.insert(coord);
+    return coord;
   }
   Value sliceExtent(Operation *op, int axis) {
     int out = 0, src = 0, operand = 1;
@@ -2470,8 +2478,19 @@ struct Element {
       return coordinate(a(0), c[0]);
     if (n == "kir.domain_size")
       return length(a(0));
-    if (n == "kir.coordinate")
-      return coordinate(a(0), get(a(1), {}));
+    if (n == "kir.coordinate") {
+      auto iv = dyn_cast<BlockArgument>(a(1));
+      auto loop = iv ? dyn_cast<scf::ForOp>(iv.getOwner()->getParentOp())
+                     : scf::ForOp{};
+      // Only an induction over this domain's positions bounds lo + step * iv.
+      // An arbitrary position passed to kir.coordinate has no such guarantee.
+      auto *size = loop ? loop.getUpperBound().getDefiningOp() : nullptr;
+      bool bounded = size && size->getName().getStringRef() == "kir.domain_size" &&
+                     size->getOperand(0) == a(0) && iv == loop.getInductionVar() &&
+                     matchPattern(get(loop.getLowerBound(), {}), m_Zero()) &&
+                     matchPattern(get(loop.getStep(), {}), m_One());
+      return coordinate(a(0), get(a(1), {}), bounded);
+    }
     if (n == "kir.gather") {
       Value cond = get(a(2), broadcast(a(2), c));
       auto element = [&](bool load) -> Value {
