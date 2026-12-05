@@ -29,7 +29,7 @@ inline std::optional<int64_t> approximateScratch(mlir::Operation *op) {
   }
   if (!tiles)
     return {};
-  auto rhs = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
+  auto rhs = name == "block.div" ? dyn_cast<RankedTensorType>(op->getOperand(1).getType()) : RankedTensorType{};
   bool vecDivisor = rhs && rhs.getRank() == 2;
   if (name == "block.div" && !vecDivisor)
     return 0;
@@ -38,4 +38,43 @@ inline std::optional<int64_t> approximateScratch(mlir::Operation *op) {
     return 5 * sizeof(float);
   return tiles == 2 ? sizeof(float) : 0;
 }
+inline int32_t streamCmpfPredCode(mlir::arith::CmpFPredicate p, bool swapped) {
+  if (swapped) {
+    switch (p) {
+    case mlir::arith::CmpFPredicate::OGT:
+      p = mlir::arith::CmpFPredicate::OLT;
+      break;
+    case mlir::arith::CmpFPredicate::OGE:
+      p = mlir::arith::CmpFPredicate::OLE;
+      break;
+    case mlir::arith::CmpFPredicate::OLT:
+      p = mlir::arith::CmpFPredicate::OGT;
+      break;
+    case mlir::arith::CmpFPredicate::OLE:
+      p = mlir::arith::CmpFPredicate::OGE;
+      break;
+    default:
+      break;
+    }
+  }
+  switch (p) {
+  case mlir::arith::CmpFPredicate::OEQ:
+    return 1;
+  case mlir::arith::CmpFPredicate::OGT:
+    return 2;
+  case mlir::arith::CmpFPredicate::OGE:
+    return 3;
+  case mlir::arith::CmpFPredicate::OLT:
+    return 4;
+  case mlir::arith::CmpFPredicate::OLE:
+    return 5;
+  case mlir::arith::CmpFPredicate::ONE:
+    return 6;
+  case mlir::arith::CmpFPredicate::UNE:
+    return 7;
+  default:
+    return 0;
+  }
+}
+
 }

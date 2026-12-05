@@ -135,7 +135,7 @@ capabilities(const llvm::json::Object &opts) {
           (*clusters) * (*cores), sizeof(float), true, 16, 12, 8192,
           "exits/bangc::cnnl-transpose", "exits/bangc::cnnl-softmax",
           "exits/bangc::cnnl-layer-norm", "exits/bangc::cnnl-row-cost",
-          "exits/bangc::cnnl-gather-rows", approximateScratch, keyPanel});
+          "exits/bangc::cnnl-gather-rows", approximateScratch, keyPanel, [](mlir::arith::CmpFPredicate pred){return streamCmpfPredCode(pred,false)!=0;}});
   caps->stagedInputBudget=std::min(resource->capacity,resource->budget);
   if (auto err = profile.services.provide<intentdsl::block::OwnerMachine>(
           std::make_shared<intentdsl::block::OwnerMachine>(

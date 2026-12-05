@@ -546,7 +546,11 @@ LogicalResult scheduleOwners(func::FuncOp fn,const compilerinfra::TargetProfile 
   DenseI64ArrayAttr shape;
   if(stencilPlan) shape=b.getDenseI64ArrayAttr({stencilPlan->H,stencilPlan->W,stencilPlan->padH});
   if(!field(space,"dsa.plane_shape",shape)) return space.emitError("invalid plane stencil layout");
-  if (!stencilPlan) return success();
+  if (!stencilPlan) {
+    if (!indexed && !segGather && isGeneral)
+      return scheduleStreams(fn,profile,privatePlan?privatePlan->bytes:0,install);
+    return success();
+  }
   auto &plan=*stencilPlan;
   SmallVector<int64_t> taps,parameters;
   for(auto tap:plan.taps)

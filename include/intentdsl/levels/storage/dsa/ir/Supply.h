@@ -18,6 +18,7 @@ struct LocalSupply {
   mlir::DictionaryAttr (*keyPanel)(mlir::func::FuncOp,
                                    const compilerinfra::TargetProfile &,
                                    mlir::DictionaryAttr) = nullptr;
+  bool (*streamComparison)(mlir::arith::CmpFPredicate) = nullptr;
 };
 mlir::LogicalResult rowSchedule(mlir::func::FuncOp, const compilerinfra::TargetProfile &, bool install);
 bool projectsConsecutiveRows(mlir::Operation *access, unsigned maskIndex);

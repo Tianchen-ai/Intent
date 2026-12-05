@@ -1,0 +1,451 @@
+#include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/IR/TypeUtilities.h"
+namespace intentdsl::dsa {
+using namespace mlir;
+static int64_t dimAttr(Value view,StringRef key,unsigned axis) {
+  auto arg=cast<BlockArgument>(view);
+  auto fn=cast<func::FuncOp>(arg.getOwner()->getParentOp());
+  return fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(),key)[axis];
+}
+static bool streamLoop(Operation &space,scf::ForOp loop,const LocalSupply &caps) {
+  if (loop->getParentOp() != &space ||
+      !matchPattern(loop.getLowerBound(), m_Zero()) ||
+      !matchPattern(loop.getStep(), m_One()))
+    return false;
+  auto dimOp = loop.getUpperBound().getDefiningOp<memref::DimOp>();
+  if (!dimOp || !isa<BlockArgument>(dimOp.getSource()) ||
+      !dimOp.getConstantIndex())
+    return false;
+  int64_t N =
+      dimAttr(dimOp.getSource(), "block.shape", *dimOp.getConstantIndex());
+  if (N < 64 || N > 0x3fffffffLL || N % 64 != 0)
+    return false;
+
+  bool isRed = loop.getNumResults() == 1 && loop->hasAttr("kir.reassociate") &&
+               loop.getResult(0).getType().isF32();
+  bool isMap = loop.getNumResults() == 0;
+  if (!isRed && !isMap)
+    return false;
+
+  Value iv = loop.getInductionVar();
+  Block &body = *loop.getBody();
+  auto *yieldOp = body.getTerminator();
+  Operation *redComb = nullptr;
+  if (isRed) {
+    redComb = yieldOp->getOperand(0).getDefiningOp();
+    Value iterV = loop.getRegionIterArgs()[0];
+    if (!redComb || redComb->getBlock() != &body || !redComb->hasOneUse() ||
+        !isa<arith::MaxNumFOp, arith::AddFOp>(redComb) ||
+        (redComb->getOperand(0) != iterV && redComb->getOperand(1) != iterV))
+      return false;
+  }
+
+  auto checkContig1DAccess = [&](Value view, ValueRange indices) -> bool {
+    if (!isa<BlockArgument>(view))
+      return false;
+    Type et = cast<MemRefType>(view.getType()).getElementType();
+    if (!et.isF32() && !et.isF16() && !et.isBF16())
+      return false;
+    int64_t rank = cast<MemRefType>(view.getType()).getRank();
+    if (rank < 1 || int64_t(indices.size()) != rank ||
+        indices.back() != iv ||
+        dimAttr(view, "block.strides", rank - 1) != 1 ||
+        dimAttr(view, "block.shape", rank - 1) < N)
+      return false;
+    return llvm::all_of(indices.drop_back(), [&](Value c) {
+      return loop.isDefinedOutsideOfLoop(c);
+    });
+  };
+
+  llvm::DenseSet<Value> vecF32, vecHalf, vecMask, invSc;
+  auto okS = [&](Value v) {
+    return v.getType().isF32() &&
+           (loop.isDefinedOutsideOfLoop(v) || invSc.contains(v));
+  };
+
+  int slotCount = 0;
+  std::function<bool(Operation &, bool)> checkPureOp =
+      [&](Operation &bop, bool inSubBlock) -> bool {
+    StringRef fnName = bop.getName().getStringRef();
+    if (isa<arith::ConstantOp>(bop) && bop.getResult(0).getType().isF32()) {
+      invSc.insert(bop.getResult(0));
+      return true;
+    }
+    if (!inSubBlock && fnName == "arith.extf" &&
+        bop.getResult(0).getType().isF32() &&
+        vecHalf.contains(bop.getOperand(0))) {
+      vecF32.insert(bop.getResult(0));
+      ++slotCount;
+      return true;
+    }
+    if (!inSubBlock && fnName == "arith.truncf" &&
+        (bop.getResult(0).getType().isBF16() ||
+         bop.getResult(0).getType().isF16()) &&
+        vecF32.contains(bop.getOperand(0))) {
+      vecHalf.insert(bop.getResult(0));
+      ++slotCount;
+      return true;
+    }
+    if ((fnName == "math.exp" || fnName == "math.exp2" ||
+         fnName == "math.log") &&
+        vecF32.contains(bop.getOperand(0))) {
+      vecF32.insert(bop.getResult(0));
+      slotCount += (fnName == "math.log" && inSubBlock) ? 2 : 1;
+      return true;
+    }
+    if (auto cmpf = dyn_cast<arith::CmpFOp>(bop)) {
+      Value u0 = cmpf.getLhs(), u1 = cmpf.getRhs();
+      bool v0 = vecF32.contains(u0), v1 = vecF32.contains(u1);
+      if ((v0 && (v1 || okS(u1))) || (okS(u0) && v1)) {
+        if (caps.streamComparison && caps.streamComparison(cmpf.getPredicate())) {
+          vecMask.insert(cmpf.getResult());
+          ++slotCount;
+          return true;
+        }
+      }
+      return false;
+    }
+    if (auto sel = dyn_cast<arith::SelectOp>(bop)) {
+      if (sel.getType().isF32() && vecMask.contains(sel.getCondition())) {
+        Value tV = sel.getTrueValue(), fV = sel.getFalseValue();
+        if ((vecF32.contains(tV) || okS(tV)) &&
+            (vecF32.contains(fV) || okS(fV)) &&
+            (vecF32.contains(tV) || vecF32.contains(fV))) {
+          vecF32.insert(sel.getResult());
+          ++slotCount;
+          return true;
+        }
+      }
+      return false;
+    }
+    if ((fnName == "arith.addf" || fnName == "arith.subf" ||
+         fnName == "arith.mulf") &&
+        bop.getResult(0).getType().isF32()) {
+      Value u0 = bop.getOperand(0), u1 = bop.getOperand(1);
+      if ((vecF32.contains(u0) && vecF32.contains(u1)) ||
+          (vecF32.contains(u0) && okS(u1)) ||
+          (okS(u0) && vecF32.contains(u1))) {
+        vecF32.insert(bop.getResult(0));
+        ++slotCount;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  int numStores = 0;
+  for (Operation &bop : body.without_terminator()) {
+    if (&bop == redComb)
+      continue;
+    if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
+      if (!checkContig1DAccess(ld.getMemref(), ld.getIndices()))
+        return false;
+      if (ld.getType().isF32())
+        vecF32.insert(ld.getResult());
+      else
+        vecHalf.insert(ld.getResult());
+      ++slotCount;
+      continue;
+    }
+    if (auto stOp = dyn_cast<memref::StoreOp>(bop)) {
+      if (!isMap || !checkContig1DAccess(stOp.getMemref(), stOp.getIndices()))
+        return false;
+      Value val = stOp.getValue();
+      if (!vecF32.contains(val) && !vecHalf.contains(val))
+        return false;
+      ++numStores;
+      continue;
+    }
+    if (auto cmp = dyn_cast<arith::CmpIOp>(bop)) {
+      if (cmp.getPredicate() == arith::CmpIPredicate::eq &&
+          ((cmp.getLhs() == iv &&
+            loop.isDefinedOutsideOfLoop(cmp.getRhs())) ||
+           (cmp.getRhs() == iv &&
+            loop.isDefinedOutsideOfLoop(cmp.getLhs()))))
+        continue;
+      return false;
+    }
+    if (auto iff = dyn_cast<scf::IfOp>(bop)) {
+      if (iff.getNumResults() == 1 && iff.getResult(0).getType().isF32() &&
+          !iff.getElseRegion().empty() &&
+          vecMask.contains(iff.getCondition())) {
+        for (Operation &tOp : iff.thenBlock()->without_terminator())
+          if (!checkPureOp(tOp, true))
+            return false;
+        for (Operation &eOp : iff.elseBlock()->without_terminator())
+          if (!checkPureOp(eOp, true))
+            return false;
+        Value tY = iff.thenBlock()->getTerminator()->getOperand(0);
+        Value eY = iff.elseBlock()->getTerminator()->getOperand(0);
+        if ((vecF32.contains(tY) || okS(tY)) &&
+            (vecF32.contains(eY) || okS(eY)) &&
+            (vecF32.contains(tY) || vecF32.contains(eY))) {
+          vecF32.insert(iff.getResult(0));
+          ++slotCount;
+          continue;
+        }
+        return false;
+      }
+      if (!isMap || iff.getNumResults() != 1 ||
+          !iff.getResult(0).getType().isF32() || iff.getElseRegion().empty())
+        return false;
+      auto cmp = iff.getCondition().getDefiningOp<arith::CmpIOp>();
+      if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::eq ||
+          !((cmp.getLhs() == iv &&
+             loop.isDefinedOutsideOfLoop(cmp.getRhs())) ||
+            (cmp.getRhs() == iv &&
+             loop.isDefinedOutsideOfLoop(cmp.getLhs()))))
+        return false;
+      if (!iff.elseBlock()->without_terminator().empty())
+        return false;
+      Value baseV = iff.elseBlock()->getTerminator()->getOperand(0);
+      if (!vecF32.contains(baseV))
+        return false;
+      Operation *adjOp = nullptr;
+      for (Operation &tOp : iff.thenBlock()->without_terminator()) {
+        if (isa<arith::ConstantOp>(tOp) && tOp.getResult(0).getType().isF32()) {
+          invSc.insert(tOp.getResult(0));
+          continue;
+        }
+        if (!adjOp && isa<arith::AddFOp, arith::SubFOp>(tOp) &&
+            tOp.getResult(0).getType().isF32()) {
+          adjOp = &tOp;
+          continue;
+        }
+        return false;
+      }
+      if (!adjOp ||
+          iff.thenBlock()->getTerminator()->getOperand(0) !=
+              adjOp->getResult(0))
+        return false;
+      Value o0 = adjOp->getOperand(0), o1 = adjOp->getOperand(1);
+      if (!(o0 == baseV && okS(o1)) &&
+          !(isa<arith::AddFOp>(adjOp) && o1 == baseV && okS(o0)))
+        return false;
+      vecF32.insert(iff.getResult(0));
+      ++slotCount;
+      continue;
+    }
+    if (checkPureOp(bop, false))
+      continue;
+    return false;
+  }
+
+  if (slotCount > 10)
+    return false;
+  if (isRed) {
+    Value iterV = loop.getRegionIterArgs()[0];
+    Value rhs = redComb->getOperand(0) == iterV ? redComb->getOperand(1)
+                                                : redComb->getOperand(0);
+    return vecF32.contains(rhs);
+  }
+  return numStores > 0;
+}
+
+LogicalResult scheduleStreams(func::FuncOp fn,const compilerinfra::TargetProfile &profile,int64_t privateBytes,bool install) {
+  auto &space=fn.front().front();
+  auto &bb=space.getRegion(0).front();
+  auto &caps=*profile.services.get<LocalSupply>();
+  Builder b(fn.getContext());
+  auto field=[&](Operation &op,StringRef key,Attribute v) {
+    if(install && v) op.setAttr(key,v);
+    return op.getAttr(key)==v;
+  };
+  auto check=space.walk([&](scf::ForOp loop) {
+    return field(*loop,"dsa.vector_stream",streamLoop(space,loop,caps)?b.getUnitAttr():UnitAttr{}) ? WalkResult::advance() : WalkResult::interrupt();
+  });
+  if(check.wasInterrupted()) return space.emitError("invalid stream vectorization layout");
+  auto memberBytes=space.getAttrOfType<IntegerAttr>("dsa.member_bytes").getInt();
+  auto slabBytes=space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
+  auto streamAttr=space.getAttrOfType<IntegerAttr>("dsa.stream_bytes");
+  auto defAttr=space.getAttrOfType<IntegerAttr>("dsa.deferred_bytes");
+    bool needsReduce = false;
+    bool wantsVecPool = false;
+    space.walk([&](Operation *op) {
+      if (op->getName().stripDialect() == "lane_sum") {
+        auto im = op->getAttrOfType<StringAttr>("dsa.vector_mode");
+        if (!im || (im != "reduce32-reuse-product" &&
+                    im != "deferred-row-reduction"))
+          needsReduce = true;
+      }
+    });
+    int64_t maxVecN = 0;
+    for (Operation &topOp : bb.without_terminator()) {
+      if (auto lOp = dyn_cast<scf::ForOp>(topOp)) {
+        if (!privateBytes && lOp->hasAttr("dsa.vector_stream")) {
+          wantsVecPool = true;
+          auto dOp = lOp.getUpperBound().getDefiningOp<memref::DimOp>();
+          int64_t lN =
+              dimAttr(dOp.getSource(), "block.shape", *dOp.getConstantIndex());
+          maxVecN = std::max(maxVecN, lN);
+        }
+      }
+    }
+    int64_t usedNram = privateBytes;
+    if (needsReduce) usedNram+=256;
+    usedNram+=llvm::alignTo(memberBytes,128);
+    bool needsStreamBuf = false;
+    space.walk([&](scf::ForOp lOp) {
+      if (!lOp->hasAttr("dsa.vector_stream")) {
+        for (Operation &bop : *lOp.getBody())
+          if (bop.hasAttr("dsa.stream"))
+            needsStreamBuf = true;
+      }
+    });
+    if (needsStreamBuf && streamAttr) usedNram+=llvm::alignTo(streamAttr.getInt(),128);
+    if (defAttr) usedNram+=llvm::alignTo(defAttr.getInt(),128);
+    usedNram+=llvm::alignTo(slabBytes,128);
+    SmallVector<int64_t> cache;
+    int64_t chunk=0,poolBytes=0,staging=0;
+    if (wantsVecPool) {
+      auto supply = profile.services.get<intentdsl::dsa::LocalSupply>();
+      int64_t limit = supply ? std::min(supply->budget, supply->capacity) : 0;
+      constexpr int64_t minPoolBytes = 11 * 1024 * 4 + 128;
+
+      // Identify hot multi-pass contiguous "In" row view to stage once in NRAM.
+      if (auto abiParsed = llvm::json::parse(
+              fn->getAttrOfType<StringAttr>("kir.abi").getValue())) {
+        if (auto *abiArr = abiParsed->getAsArray()) {
+          struct CandRow {
+            Value view;
+            int64_t len = 0;
+            SmallVector<Value, 4> outer;
+            int hits = 0;
+            bool needsRaw = false;
+          };
+          SmallVector<CandRow, 4> cands;
+          auto recordRead = [&](Value v, ValueRange outer, int64_t len,
+                                bool rawNeeded) {
+            auto ba = dyn_cast<BlockArgument>(v);
+            if (!ba || ba.getOwner() != &fn.front() || len < 64 ||
+                len > 32768 || (len % 64 != 0))
+              return;
+            auto *obj = (*abiArr)[ba.getArgNumber()].getAsObject();
+            if (!obj || obj->getString("direction").value_or("") != "In")
+              return;
+            Type et = cast<MemRefType>(v.getType()).getElementType();
+            if (!et.isF32() && !et.isF16() && !et.isBF16())
+              return;
+            if (llvm::any_of(outer, [&](Value c) {
+                  auto ca = dyn_cast<BlockArgument>(c);
+                  return !ca || ca.getOwner() != &bb;
+                }))
+              return;
+            for (auto &cr : cands) {
+              if (cr.view == v && cr.len == len &&
+                  cr.outer.size() == outer.size() &&
+                  std::equal(cr.outer.begin(), cr.outer.end(), outer.begin())) {
+                ++cr.hits;
+                cr.needsRaw |= rawNeeded;
+                return;
+              }
+            }
+            CandRow nr;
+            nr.view = v;
+            nr.len = len;
+            nr.outer.assign(outer.begin(), outer.end());
+            nr.hits = 1;
+            nr.needsRaw = rawNeeded;
+            cands.push_back(std::move(nr));
+          };
+
+          for (Operation &topOp : bb.without_terminator()) {
+            if (auto lOp = dyn_cast<scf::ForOp>(topOp)) {
+              if (!lOp->hasAttr("dsa.vector_stream"))
+                continue;
+              auto dOp = lOp.getUpperBound().getDefiningOp<memref::DimOp>();
+              int64_t lN = dimAttr(dOp.getSource(), "block.shape",
+                                   *dOp.getConstantIndex());
+              for (Operation &bop : lOp.getBody()->without_terminator()) {
+                if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
+                  int64_t rnk =
+                      cast<MemRefType>(ld.getMemref().getType()).getRank();
+                  if (dimAttr(ld.getMemref(), "block.strides", rnk - 1) == 1 &&
+                      dimAttr(ld.getMemref(), "block.shape", rnk - 1) == lN) {
+                    bool rawNeeded =
+                        !ld.getType().isF32() &&
+                        llvm::any_of(ld.getResult().getUsers(),
+                                     [](Operation *u) {
+                                       return u->getName().getStringRef() !=
+                                              "arith.extf";
+                                     });
+                    recordRead(ld.getMemref(), ld.getIndices().drop_back(), lN,
+                               rawNeeded);
+                  }
+                }
+              }
+            } else if (topOp.getName().stripDialect() == "slice_read" &&
+                       !topOp.hasAttr("dsa.stream")) {
+              Value base = topOp.getOperand(0);
+              int64_t axis = topOp.getAttrOfType<IntegerAttr>("axis").getInt();
+              int64_t rnk = cast<MemRefType>(base.getType()).getRank();
+              if (axis == rnk - 1 &&
+                  dimAttr(base, "block.strides", axis) == 1) {
+                int64_t lN = kir::memberExtent(fn,topOp.getResult(0),"block.shape");
+                bool rawNeeded = !cast<MemRefType>(base.getType())
+                                      .getElementType()
+                                      .isF32();
+                recordRead(base, topOp.getOperands().drop_front(1), lN,
+                           rawNeeded);
+              }
+            }
+          }
+
+          int bestIdx = -1, bestHits = 1;
+          for (size_t i = 0; i < cands.size(); ++i) {
+            if (cands[i].hits > bestHits) {
+              bestHits = cands[i].hits;
+              bestIdx = int(i);
+            }
+          }
+          if (bestIdx >= 0) {
+            auto &best = cands[bestIdx];
+            Type et = cast<MemRefType>(best.view.getType()).getElementType();
+            bool allocRaw = !et.isF32() && best.needsRaw;
+            int64_t f32Bytes = llvm::alignTo(best.len * 4, 128);
+            int64_t rawBytes = allocRaw ? llvm::alignTo(best.len * 2, 128) : 0;
+            int64_t minStagePool =
+                (!et.isF32() && !allocRaw)
+                    ? std::max<int64_t>(minPoolBytes, best.len * 2)
+                    : minPoolBytes;
+            if (usedNram + f32Bytes + rawBytes +
+                    llvm::alignTo(minStagePool, 128) <=
+                limit) {
+              cache={cast<BlockArgument>(best.view).getArgNumber(),best.len,allocRaw};
+              for(auto v:best.outer) cache.push_back(cast<BlockArgument>(v).getArgNumber());
+              if(!et.isF32() && !allocRaw) staging=best.len*2;
+              usedNram += f32Bytes + rawBytes;
+            }
+          }
+        }
+      } else {
+        llvm::consumeError(abiParsed.takeError());
+      }
+
+      for (int64_t candChunk :
+           {int64_t(16384), int64_t(8192), int64_t(4096), int64_t(2048),
+            int64_t(1024)}) {
+        int64_t effChunk =
+            maxVecN > 0 ? std::min<int64_t>(candChunk,
+                                            llvm::alignTo(maxVecN, 64))
+                        : candChunk;
+        int64_t pBytes = std::max<int64_t>(11 * effChunk * 4 + 128,
+                                           staging);
+        if (usedNram + llvm::alignTo(pBytes, 128) <= limit) {
+          chunk=effChunk;
+          poolBytes=pBytes;
+          break;
+        }
+      }
+    }
+
+  if(!field(space,"dsa.reduce_scratch",needsReduce?b.getUnitAttr():UnitAttr{}) ||
+     !field(space,"dsa.stream_scratch",needsStreamBuf?b.getUnitAttr():UnitAttr{}) ||
+     !field(space,"dsa.cached_row",cache.empty()?DenseI64ArrayAttr{}:b.getDenseI64ArrayAttr(cache)) ||
+     !field(space,"dsa.vector_pool",poolBytes?b.getDenseI64ArrayAttr({chunk,poolBytes}):DenseI64ArrayAttr{}))
+    return space.emitError("stream working set disagrees with the selected loops and storage budget");
+  return success();
+}
+} // namespace intentdsl::dsa
