@@ -509,7 +509,8 @@ def MojoCRowHostFn : RowInst<"c_row_host_fn",[SingleBlock]> {
   let regions=(region AnyRegion:$body);
 }
 def MojoCRowPrep : RowInst<"c_row_prep"> {
-  let arguments=(ins BoolAttr:$single_dispatcher, BoolAttr:$member_tasks, BoolAttr:$swap_dest);
+  let arguments=(ins BoolAttr:$single_dispatcher, BoolAttr:$member_tasks,
+                     BoolAttr:$swap_dest, OptionalAttr<DenseI64ArrayAttr>:$transpose_slots);
 }
 def MojoCKeyOmpFor : RowInst<"c_key_omp_for",[SingleBlock]> {
   let arguments=(ins I64Attr:$key_extent);
@@ -537,5 +538,6 @@ def MojoCProjectedWhile : RowInst<"c_projected_while",[SingleBlock]> {
 def MojoCRowCall : RowInst<"c_row_call"> {
   let arguments=(ins ArrayAttr:$arg_types, StrAttr:$mode,
                      I64Attr:$proj_rank, BoolAttr:$member_tasks,
-                     BoolAttr:$has_seg, I64Attr:$dom_slot, I64Attr:$elem_bytes);
+                     BoolAttr:$has_seg, I64Attr:$dom_slot, I64Attr:$elem_bytes,
+                     OptionalAttr<I64Attr>:$transpose_dst);
 }

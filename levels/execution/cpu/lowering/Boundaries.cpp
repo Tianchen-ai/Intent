@@ -2,6 +2,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "intentdsl/levels/algorithm/kir/ir/Permutation.h"
+#include "intentdsl/levels/execution/cpu/ir/Traversal.h"
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
@@ -83,17 +84,20 @@ LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
      tile.getInt()!=(walk=="tile"?32:1))
     return task.emitError("invalid task traversal");
   if(walk!="source"){
-    // The transpose tile ABI takes one source and one destination matrix.
-    if(fn.getNumArguments()!=2 ||
-       llvm::any_of(fn.getArgumentTypes(),[](Type t){auto m=dyn_cast<MemRefType>(t);return !m || m.getRank()!=2;}))
+    auto dst = transposeDestination(task);
+    auto matrix = [&](unsigned slot) {
+      auto m = dyn_cast<MemRefType>(fn.getArgument(slot).getType());
+      return m && m.getRank() == 2;
+    };
+    if (!dst || *dst == domain || !matrix(domain) || !matrix(*dst))
       return task.emitError("permuted tasks require two matrix views");
     if (storage != "pending" && walk == "tile" && logicalBody) {
       if (!llvm::hasSingleElement(body.without_terminator()))
         return task.emitError("expected materialized cpu.transpose_tile");
       auto &tOp = body.front();
       if (tOp.getName().getStringRef() != "cpu.transpose_tile" ||
-          tOp.getOperand(0) != body.getArgument(1) ||
-          tOp.getOperand(1) != body.getArgument(2) ||
+          tOp.getOperand(0) != body.getArgument(1 + domain) ||
+          tOp.getOperand(1) != body.getArgument(1 + *dst) ||
           tOp.getAttrOfType<IntegerAttr>("tile").getInt() != 32)
         return tOp.emitError("invalid cpu.transpose_tile operands or tile size");
     } else if (logicalBody ||
@@ -106,8 +110,8 @@ LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
         ++writes;auto *read=o->getOperands().back().getDefiningOp();
         auto axes=o->getAttrOfType<DenseI64ArrayAttr>("axes");
         return (!axes || axes.asArrayRef()!=ArrayRef<int64_t>({1,0}) ||
-          o->getOperand(0)!=body.getArgument(2) || !read || (read->getName().stripDialect()!="read" && read->getName().stripDialect()!="read_panel") ||
-          read->getOperand(0)!=body.getArgument(1)) ? WalkResult::interrupt() : WalkResult::advance();
+          o->getOperand(0)!=body.getArgument(1 + *dst) || !read || (read->getName().stripDialect()!="read" && read->getName().stripDialect()!="read_panel") ||
+          read->getOperand(0)!=body.getArgument(1 + domain)) ? WalkResult::interrupt() : WalkResult::advance();
       });
       if(accesses.wasInterrupted() || !writes)return task.emitError("permutation must copy input members to reversed output coordinates");
     }
@@ -158,7 +162,11 @@ llvm::Error realizeLocalValues(Operation *op, Attribute value,
     OpBuilder::InsertionGuard g(rw);
     rw.setInsertionPoint(body.getTerminator());
     OperationState ts(op->getLoc(), "cpu.transpose_tile");
-    ts.addOperands({body.getArgument(1), body.getArgument(2)});
+    auto src = op->getAttrOfType<IntegerAttr>("domain_arg").getInt();
+    auto dst = transposeDestination(*op);
+    if (!dst)
+      return llvm::createStringError("missing transpose tile destination");
+    ts.addOperands({body.getArgument(1 + src), body.getArgument(1 + *dst)});
     ts.addAttribute("tile", rw.getI64IntegerAttr(32));
     rw.create(ts);
     for (Operation *m : llvm::reverse(oldOps))
@@ -511,6 +519,15 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
     s.addOperands(fn.getArguments());
     s.addTypes(b.getIndexType());
     s.addAttribute("cpu.walk",loop->getAttr("cpu.walk"));
+    if (loop->getAttrOfType<StringAttr>("cpu.walk") != "source") {
+      auto views = intentdsl::transposedCopyViews(loop);
+      if (!views) {
+        loop->emitError("permuted traversal requires a rectangular copy");
+        signalPassFailure();
+        return;
+      }
+      s.addAttribute("cpu.transpose_dst", b.getI64IntegerAttr(views->destination.getArgNumber()));
+    }
     if(auto partition=loop->getAttr("cpu.member_tasks"))s.addAttribute("cpu.member_tasks",partition);
     if(auto single=loop->getAttr("cpu.single_dispatcher"))s.addAttribute("cpu.single_dispatcher",single);
     if(auto keys=loop->getAttr("cpu.key_extent"))s.addAttribute("cpu.key_extent",keys);

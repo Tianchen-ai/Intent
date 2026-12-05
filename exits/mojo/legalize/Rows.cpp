@@ -5,6 +5,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Literal.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include "intentdsl/levels/execution/cpu/ir/Traversal.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -322,9 +323,9 @@ struct RowLowerer {
     return coords;
   }
 
-  void emitTransposeTile() {
-    auto &info0 = slots[0];
-    auto &info1 = slots[1];
+  void emitTransposeTile(unsigned src, unsigned dst) {
+    auto &info0 = slots[src];
+    auto &info1 = slots[dst];
     Value s0_0 = info0.strideVals[0], s0_1 = info0.strideVals[1];
     Value s1_0 = info1.strideVals[0], s1_1 = info1.strideVals[1];
     Value c32 = constIdx(b, loc, 32), c1 = constIdx(b, loc, 1),
@@ -354,8 +355,8 @@ struct RowLowerer {
       Block &bcBb = bcLoop->getRegion(0).emplaceBlock();
       Value bc = bcBb.addArgument(b.getIndexType(), loc);
       b.setInsertionPointToEnd(&bcBb);
-      Value srcOff = emitViewAddr(0, {br, bc});
-      Value dstOff = emitViewAddr(1, {bc, br});
+      Value srcOff = emitViewAddr(src, {br, bc});
+      Value dstOff = emitViewAddr(dst, {bc, br});
       makeOp(b, loc, "transpose_8x8",
              {info0.ptrVal, srcOff, s0_0, info1.ptrVal, dstOff, s1_0}, {},
              {b.getNamedAttr("dtype", TypeAttr::get(info0.elemTy)),
@@ -377,11 +378,11 @@ struct RowLowerer {
       Block &jBb = jLoop->getRegion(0).emplaceBlock();
       Value j = jBb.addArgument(b.getIndexType(), loc);
       b.setInsertionPointToEnd(&jBb);
-      Value srcAddr = emitViewAddr(0, {r, j});
+      Value srcAddr = emitViewAddr(src, {r, j});
       Value val =
           makeOp(b, loc, "load_scalar", {info0.ptrVal, srcAddr}, {info0.elemTy})
               ->getResult(0);
-      Value dstAddr = emitViewAddr(1, {j, r});
+      Value dstAddr = emitViewAddr(dst, {j, r});
       makeOp(b, loc, "store_scalar", {info1.ptrVal, dstAddr, val});
       makeOp(b, loc, "end");
       b.setInsertionPointToEnd(&rBb);
@@ -3828,7 +3829,8 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
   }
 
   if (isTileTranspose) {
-    lowerer.emitTransposeTile();
+    lowerer.emitTransposeTile(lowerer.slotIndex(body.front().getOperand(0)),
+                              lowerer.slotIndex(body.front().getOperand(1)));
   } else if (isReservations) {
     if (failed(lowerer.emitReservations(body)))
       return failure();
@@ -3927,10 +3929,14 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
   auto walkAttr = task.getAttrOfType<StringAttr>("cpu.walk");
   StringRef walk = walkAttr ? walkAttr.getValue() : "source";
   int64_t domSlot = task.getAttrOfType<IntegerAttr>("domain_arg").getInt();
+  auto dst = walk == "source" ? std::optional<unsigned>{}
+                              : intentdsl::cpu::transposeDestination(task);
+  if (walk != "source" && !dst)
+    return task.emitError("expected a transposed destination capture");
 
   auto hostArgTypesAttr = b.getArrayAttr(hostArgTypes);
   auto emitRowCall = [&](StringRef mode, int64_t elemBytes) {
-    makeOp(b, loc, "c_row_call", {}, {},
+    auto *call = makeOp(b, loc, "c_row_call", {}, {},
            {b.getNamedAttr("arg_types", hostArgTypesAttr),
             b.getNamedAttr("mode", b.getStringAttr(mode)),
             b.getNamedAttr("proj_rank",
@@ -3939,6 +3945,8 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
             b.getNamedAttr("has_seg", b.getBoolAttr(hasSeg)),
             b.getNamedAttr("dom_slot", b.getI64IntegerAttr(domSlot)),
             b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(elemBytes))});
+    if (mode == "tile")
+      call->setAttr("transpose_dst", b.getI64IntegerAttr(*dst));
   };
 
   auto *cHost = makeOp(
@@ -3963,7 +3971,7 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
   } else if (walk == "tile") {
     int64_t tileSz = task.getAttrOfType<IntegerAttr>("cpu.tile").getInt();
     int64_t elemBytes =
-        cast<MemRefType>(fn.getArgument(0).getType()).getElementTypeBitWidth() / 8;
+        cast<MemRefType>(fn.getArgument(domSlot).getType()).getElementTypeBitWidth() / 8;
     if (task.hasAttr("cpu.single_dispatcher"))
       makeOp(b, loc, "c_row_prep", {}, {},
              {b.getNamedAttr("single_dispatcher", b.getBoolAttr(true)),
@@ -3990,10 +3998,12 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
     bool singleDisp = task.hasAttr("cpu.single_dispatcher");
     bool swapDest = walk == "destination";
     if (singleDisp || memberTasks || swapDest) {
-      makeOp(b, loc, "c_row_prep", {}, {},
+      auto *prep = makeOp(b, loc, "c_row_prep", {}, {},
              {b.getNamedAttr("single_dispatcher", b.getBoolAttr(singleDisp)),
               b.getNamedAttr("member_tasks", b.getBoolAttr(memberTasks)),
               b.getNamedAttr("swap_dest", b.getBoolAttr(swapDest))});
+      if (swapDest)
+        prep->setAttr("transpose_slots", b.getDenseI64ArrayAttr({domSlot, *dst}));
     }
     auto emitDispatchBody = [&](Block &dstBb) {
       OpBuilder::InsertionGuard dg(b);

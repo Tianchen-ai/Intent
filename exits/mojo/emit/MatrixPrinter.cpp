@@ -2530,8 +2530,12 @@ TerminalPrinter mojoMatrixPrinter() {
                  c.line("rows = cols;");
                if (view.attrOfType<BoolAttr>("swap_dest").getValue()) {
                  c.line("int64_t t = rows; rows = cols; cols = t;");
-                 c.line("t = a0s0; a0s0 = a0s1; a0s1 = t;");
-                 c.line("t = a1s0; a1s0 = a1s1; a1s1 = t;");
+                 auto slots = view.attrOfType<DenseI64ArrayAttr>("transpose_slots");
+                 const int64_t legacy[] = {0, 1};
+                 for (auto slot : slots ? slots.asArrayRef() : ArrayRef<int64_t>(legacy)) {
+                   std::string n = "a" + std::to_string(slot);
+                   c.line("t = " + n + "s0; " + n + "s0 = " + n + "s1; " + n + "s1 = t;");
+                 }
                }
                return llvm::Error::success();
              });
@@ -2677,13 +2681,6 @@ TerminalPrinter mojoMatrixPrinter() {
                auto mode = view.attrOfType<StringAttr>("mode").getValue();
                int64_t bytes =
                    view.attrOfType<IntegerAttr>("elem_bytes").getInt();
-               if (mode == "tile") {
-                 std::string bs = std::to_string(bytes) + "LL";
-                 c.line("intent_row_interval((char*)a0+(r*a0s0+c*a0s1)*" + bs +
-                        ", a0s0, a0s1, (char*)a1+(c*a1s0+r*a1s1)*" + bs +
-                        ", a1s0, a1s1, 0, nr, nc, columns);");
-                 return llvm::Error::success();
-               }
                auto argTypes = view.attrOfType<ArrayAttr>("arg_types");
                int64_t projRank =
                    view.attrOfType<IntegerAttr>("proj_rank").getInt();
@@ -2693,12 +2690,19 @@ TerminalPrinter mojoMatrixPrinter() {
                int64_t domSlot =
                    view.attrOfType<IntegerAttr>("dom_slot").getInt();
                bool flatCols = (mode == "flat_cols");
+               auto transposeDst = view.attrOfType<IntegerAttr>("transpose_dst");
+               int64_t dstSlot = transposeDst ? transposeDst.getInt() : 1;
                SmallVector<std::string> callNames;
                for (size_t i = 0; i < argTypes.size(); ++i) {
                  std::string n = "a" + std::to_string(i);
                  Type type = cast<TypeAttr>(argTypes[i]).getValue();
                  auto viewTy = dyn_cast<MemRefType>(type);
-                 if (projRank > 0 && viewTy && viewTy.getRank() == projRank) {
+                 if (mode == "tile" && (int64_t(i) == domSlot || int64_t(i) == dstSlot)) {
+                   bool source = int64_t(i) == domSlot;
+                   callNames.push_back("(char*)" + n + "+(" + (source ? "r*" : "c*") + n +
+                                       "s0+" + (source ? "c*" : "r*") + n + "s1)*" +
+                                       std::to_string(bytes) + "LL");
+                 } else if (projRank > 0 && viewTy && viewTy.getRank() == projRank) {
                    std::string off = "0";
                    for (int64_t ax = 0; ax + 1 < projRank; ++ax)
                      off += "+c" + std::to_string(ax) + "*" + n + "s" +
@@ -2729,7 +2733,9 @@ TerminalPrinter mojoMatrixPrinter() {
                }
                std::string args = llvm::join(callNames, ",");
                std::string pre = args.empty() ? "" : (args + ", ");
-               if (mode == "key") {
+               if (mode == "tile") {
+                 c.line("intent_row_interval(" + pre + "0, nr, nc, columns);");
+               } else if (mode == "key") {
                  c.line("intent_row_interval(" + pre +
                         "0, rows, cols, columns, 16*(lines*b/n), 16*(lines*(b+1)/n));");
                } else if (mode == "projected") {

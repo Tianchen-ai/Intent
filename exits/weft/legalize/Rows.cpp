@@ -9,6 +9,7 @@
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/Pack.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include "intentdsl/levels/execution/cpu/ir/Traversal.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
@@ -2343,6 +2344,10 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
   }
 
   StringRef walk = task.getAttrOfType<StringAttr>("cpu.walk").getValue();
+  auto transposeDst = walk == "source" ? std::optional<unsigned>{} :
+                                          intentdsl::cpu::transposeDestination(task);
+  if (walk != "source" && !transposeDst)
+    return task.emitError("expected a transposed destination capture");
   bool isTransposeTile =
       (walk == "tile" && !bb.empty() &&
        bb.front().getName().getStringRef() == "cpu.transpose_tile");
@@ -2766,13 +2771,9 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
       int64_t tailVec =
           std::min<int64_t>(tileW, std::max<int64_t>(1, tailVecWidth));
       int64_t staticCols = -1;
-      if (fn.getNumArguments() >= 1) {
-        if (auto *sh = facts.shapeOf(fn.getArgument(0));
-            sh && sh->size() == 2) {
-          if (auto cExt = (*sh)[1].getAsInteger(); cExt && *cExt > 0)
-            staticCols = *cExt;
-        }
-      }
+      if (auto *sh = facts.shapeOf(fn.getArgument(domainArg)); sh && sh->size() == 2)
+        if (auto cExt = (*sh)[1].getAsInteger(); cExt && *cExt > 0)
+          staticCols = *cExt;
       bool exactFullTile = false;
       bool exactTailVec = false;
       if (staticCols > 0 && tileW > 0) {
@@ -4575,8 +4576,8 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
 
   if (walk == "destination") {
     std::swap(rowsV, colsV);
-    std::swap(slotStrideVals[0][0], slotStrideVals[0][1]);
-    std::swap(slotStrideVals[1][0], slotStrideVals[1][1]);
+    for (auto slot : {unsigned(domainArg), *transposeDst})
+      std::swap(slotStrideVals[slot][0], slotStrideVals[slot][1]);
   }
   if (members)
     rowsV = colsV;
@@ -4589,7 +4590,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
     for (int64_t axis = 0; axis < rank; ++axis) {
       if (!slotFacts[i].contiguous &&
           (ownerAxis || rank <= 2 || axis >= rank - 2)) {
-        stridePassVals.push_back(slotFacts[i].swapAxes
+        stridePassVals.push_back((slotFacts[i].swapAxes || (walk == "tile" && i == *transposeDst))
                                      ? slotStrideVals[i][1 - axis]
                                      : slotStrideVals[i][axis]);
       }
@@ -4612,27 +4613,26 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
     Value nrV = emitRowDef(hMin(hSub(rowsV, rV), twV));
     Value ncV = emitRowDef(hMin(hSub(colsV, cV), twV));
 
-    Value off0 = hAdd(hMul(rV, slotStrideVals[0][0]),
-                      hMul(cV, slotStrideVals[0][1]));
-    Value p0 = emitViewPtr(0, {slotBaseVals[0], off0});
-    Value off1 = hAdd(hMul(cV, slotStrideVals[1][0]),
-                      hMul(rV, slotStrideVals[1][1]));
-    Value p1 = emitViewPtr(1, {slotBaseVals[1], off1});
+    unsigned src = domainArg, dst = *transposeDst;
+    Value off0 = hAdd(hMul(rV, slotStrideVals[src][0]), hMul(cV, slotStrideVals[src][1]));
+    Value off1 = hAdd(hMul(cV, slotStrideVals[dst][0]), hMul(rV, slotStrideVals[dst][1]));
+    SmallVector<Value> args(slotBaseVals);
+    args[src] = emitViewPtr(src, {slotBaseVals[src], off0});
+    args[dst] = emitViewPtr(dst, {slotBaseVals[dst], off1});
     Value effPanel =
         hSel(hCmp(arith::CmpIPredicate::ne, panelV, z0), panelV, ncV);
-    makeOp(b, loc, "host_call_row_task",
-           {p0, p1, nrV, ncV, effPanel, slotStrideVals[0][0],
-            slotStrideVals[0][1], slotStrideVals[1][1], slotStrideVals[1][0]},
-           {},
+    args.append({nrV, ncV, effPanel});
+    llvm::append_range(args, stridePassVals);
+    makeOp(b, loc, "host_call_row_task", args, {},
            {b.getNamedAttr("callee", rowCallee),
-            b.getNamedAttr("num_slots", b.getI64IntegerAttr(2))});
+            b.getNamedAttr("num_slots", b.getI64IntegerAttr(slotBaseVals.size()))});
   } else {
     auto emitDispatchBody = [&](Value startV, Value countV, Value loV,
                                 Value hiV) {
       SmallVector<Value> callOps;
       for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
         int64_t rank = slotFacts[i].rank;
-        if (rank == 0) {
+        if (rank == 0 || (walk == "destination" && i != domainArg && i != *transposeDst)) {
           callOps.push_back(slotBaseVals[i]);
           continue;
         }
