@@ -19,36 +19,11 @@ using intentdsl::wefthost::WeftType;
 namespace {
 std::string irId(StringRef name) { return ("%" + name).str(); }
 
-void emitTupleUnpack(PrintContext &c, const LocalOpView &view, StringRef tup) {
-  for (unsigned i = 0; i < view.numResults(); ++i) {
-    Type resTy = view.resultType(i);
-    std::string t = formatWeftType(resTy);
-    std::string rId = irId(view.result(i));
-    std::string zId = rId + "_z";
-    if (t == "index") {
-      c.line(zId + "=arith.constant 0:index");
-      c.line(rId + "=\"weft_kernel.binary\"(" + tup.str() + "#" +
-             std::to_string(i) + "," + zId +
-             ") <{kind=\"add\"}>:(index,index)->index");
-      continue;
-    }
-    if (t == "i1") {
-      c.line(zId + "=\"weft_kernel.constant\"() <{value=false}>:()->i1");
-      c.line(rId + "=\"weft_kernel.binary\"(" + tup.str() + "#" +
-             std::to_string(i) + "," + zId +
-             ") <{kind=\"or\"}>:(i1,i1)->i1");
-      continue;
-    }
-    Type scElem =
-        isa<WeftType>(resTy) ? cast<WeftType>(resTy).getElementType() : resTy;
-    std::string scTy = formatWeftScalar(scElem);
-    std::string zLit = isa<FloatType>(scElem) ? "0.0" : "0";
-    c.line(zId + "=\"weft_kernel.constant\"() <{value=" + zLit + ":" + scTy +
-           "}>:()->" + scTy);
-    c.line(rId + "=\"weft_kernel.binary\"(" + tup.str() + "#" +
-           std::to_string(i) + "," + zId + ") <{kind=\"add\"}>:(" + t + "," +
-           scTy + ")->" + t);
-  }
+std::string resultIds(const LocalOpView &view) {
+  SmallVector<std::string> ids;
+  for (unsigned i = 0; i < view.numResults(); ++i)
+    ids.push_back(irId(view.result(i)));
+  return llvm::join(ids, ",");
 }
 
 std::string formatHostEntryParams(const LocalOpView &view, bool voidPointers,
@@ -722,7 +697,6 @@ TerminalPrinter weftTerminalPrinter() {
 
   rules["weft_host.task_while"] = PrintRule::local(
       [](const LocalOpView &v, PrintPoint point, PrintContext &c) -> llvm::Error {
-        std::string tuple = irId(v.result(0)) + "_t";
         if (point == PrintPoint::BeginBlock) {
           SmallVector<std::string> init, params, tys, args;
           for (auto [i, blockArg] : llvm::enumerate(v.blockArguments())) {
@@ -734,7 +708,7 @@ TerminalPrinter weftTerminalPrinter() {
             params.push_back(arg + ":" + ty);
           }
           std::string sig = llvm::join(tys, ",");
-          c.line(tuple + ":" + std::to_string(v.numResults()) + "=scf.while (" +
+          c.line(resultIds(v) + "=scf.while (" +
                  llvm::join(init, ",") + ") : (" + sig + ")->(" + sig + ") {");
           c.line("scf.condition(" + args.front() + ") " +
                  llvm::join(args, ",") + " : " + sig);
@@ -744,7 +718,6 @@ TerminalPrinter weftTerminalPrinter() {
         } else if (point == PrintPoint::EndBlock) {
           --c.indent;
           c.line("}");
-          emitTupleUnpack(c, v, tuple);
         }
         return llvm::Error::success();
       });
@@ -767,27 +740,15 @@ TerminalPrinter weftTerminalPrinter() {
                                 irId(view.operand(3 + i)));
               tys.push_back(formatWeftType(view.resultType(i)));
             }
-            if (view.numResults() == 1) {
-              c.line(irId(view.result(0)) + "=scf.for " + iv + "=" + lb +
-                     " to " + ub + " step " + st + " iter_args(" +
-                     llvm::join(carries, ",") + ")->(" + llvm::join(tys, ",") +
-                     ") {");
-            } else {
-              std::string tup = irId(view.result(0)) + "_t";
-              c.line(tup + ":" + std::to_string(view.numResults()) +
-                     "=scf.for " + iv + "=" + lb + " to " + ub + " step " + st +
-                     " iter_args(" + llvm::join(carries, ",") + ")->(" +
-                     llvm::join(tys, ",") + ") {");
-            }
+            c.line(resultIds(view) + "=scf.for " + iv + "=" + lb +
+                   " to " + ub + " step " + st + " iter_args(" +
+                   llvm::join(carries, ",") + ")->(" + llvm::join(tys, ",") +
+                   ") {");
           }
           c.indent++;
         } else if (at == PrintPoint::EndBlock) {
           c.indent--;
           c.line("}");
-          if (view.numResults() > 1) {
-            std::string tup = irId(view.result(0)) + "_t";
-            emitTupleUnpack(c, view, tup);
-          }
         }
         return llvm::Error::success();
       });
@@ -801,12 +762,8 @@ TerminalPrinter weftTerminalPrinter() {
         if (at == PrintPoint::Enter) {
           if (view.numResults() == 0) {
             c.line("scf.if " + irId(view.operand(0)) + " {");
-          } else if (view.numResults() == 1) {
-            c.line(irId(view.result(0)) + "=scf.if " + irId(view.operand(0)) +
-                   " -> (" + llvm::join(tys, ",") + ") {");
           } else {
-            std::string tup = irId(view.result(0)) + "_t";
-            c.line(tup + ":" + std::to_string(view.numResults()) + "=scf.if " +
+            c.line(resultIds(view) + "=scf.if " +
                    irId(view.operand(0)) + " -> (" + llvm::join(tys, ",") +
                    ") {");
           }
@@ -825,10 +782,6 @@ TerminalPrinter weftTerminalPrinter() {
           } else if (hasElse) {
             c.indent--;
             c.line("}");
-            if (view.numResults() > 1) {
-              std::string tup = irId(view.result(0)) + "_t";
-              emitTupleUnpack(c, view, tup);
-            }
           }
         }
         return llvm::Error::success();
