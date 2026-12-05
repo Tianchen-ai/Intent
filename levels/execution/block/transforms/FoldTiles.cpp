@@ -7,6 +7,63 @@ struct Fragment {
   Value value;
   Axis axis;
 };
+
+// For a Cartesian comparison of lane coordinates, min(lhs) <= max(rhs)
+// is exactly the test that at least one lane is active. Sink an exclusively
+// masked SIMT dot and its epilogue so an empty tile only publishes its fill.
+void guardMaskedDots(OwnerTiles &t, scf::ForOp loop) {
+  for (auto sel : llvm::make_early_inc_range(loop.getBody()->getOps<arith::SelectOp>())) {
+    auto cmp = sel.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!cmp || (cmp.getPredicate() != arith::CmpIPredicate::sle &&
+                 cmp.getPredicate() != arith::CmpIPredicate::slt))
+      continue;
+    auto axis = [](Value v) -> Operation * {
+      auto *op = v.getDefiningOp();
+      if (!op || op->getName().stripDialect() != "tile_broadcast")
+        return nullptr;
+      auto from = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+      auto to = dyn_cast<RankedTensorType>(v.getType());
+      return from && from.getRank() == 1 && to && to.getRank() == 2 ? op : nullptr;
+    };
+    auto *x = axis(cmp.getLhs()), *y = axis(cmp.getRhs());
+    if (!x || !y || x->getAttr("axis") == y->getAttr("axis"))
+      continue;
+    SmallVector<Operation *> producers;
+    bool hasDot = false;
+    auto visit = [&](auto &&self, Value v) -> void {
+      auto *op = v.getDefiningOp();
+      if (!op || op->getBlock() != sel->getBlock() || !v.hasOneUse() ||
+          op->getNumRegions() || op->getNumResults() != 1 || !isPure(op))
+        return;
+      for (Value input : op->getOperands()) self(self, input);
+      producers.push_back(op);
+      if (op->getName().stripDialect() == "tile_dot" &&
+          getElementTypeOrSelf(op->getOperand(0)).isF32())
+        hasDot = true;
+    };
+    visit(visit, sel.getTrueValue());
+    if (!hasDot) continue;
+    OpBuilder::InsertionGuard insertion(t.b);
+    t.b.setInsertionPoint(sel);
+    auto bound = [&](Operation *op, StringRef algebra) {
+      OpBuilder::InsertionGuard insertion(t.b);
+      auto v = op->getOperand(0);
+      if (loop.isDefinedOutsideOfLoop(v)) t.b.setInsertionPoint(loop);
+      return t.reduce(v, algebra, 0);
+    };
+    Value any = t.b.create<arith::CmpIOp>(sel.getLoc(), cmp.getPredicate(),
+                                          bound(x, "min"), bound(y, "max"));
+    auto guard = t.b.create<scf::IfOp>(sel.getLoc(), TypeRange{sel.getType()}, any, true);
+    sel.replaceAllUsesWith(guard.getResult(0));
+    t.b.setInsertionPointToStart(guard.elseBlock());
+    t.b.create<scf::YieldOp>(sel.getLoc(), sel.getFalseValue());
+    for (auto *producer : producers)
+      producer->moveBefore(guard.thenBlock(), guard.thenBlock()->end());
+    sel->moveBefore(guard.thenBlock(), guard.thenBlock()->end());
+    t.b.setInsertionPointToEnd(guard.thenBlock());
+    t.b.create<scf::YieldOp>(sel.getLoc(), sel.getResult());
+  }
+}
 } // namespace
 SmallVector<Value> OwnerTiles::panelLoop(scf::ForOp loop, const Values &parent,
                                          Value mask,
@@ -886,6 +943,8 @@ SmallVector<Value> OwnerTiles::panelLoop(scf::ForOp loop, const Values &parent,
     }
   }
   b.create<scf::YieldOp>(loc, next);
+  if (paired && fn->getAttrOfType<StringAttr>("kir.matmul_precision") != "high")
+    guardMaskedDots(*this, l);
   b.setInsertionPointAfter(l);
   auto restoreOrientation = [&](Value res, unsigned i) -> Value {
     if (!carryTransposed[i])
