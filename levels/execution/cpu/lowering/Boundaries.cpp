@@ -711,6 +711,14 @@ void bind(Unit &u) {
           return llvm::Error::success();
         }}, COMPILERINFRA_SOURCE});
   u.contributions.push_back(
+      {{"owner-loop-schedule", "cpu@vectorized",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          intentdsl::cpu::addOwnerLoopSchedule(pm, p);
+          return llvm::Error::success();
+        }, {}, {u.qualify("owner-invariant-hoist"), u.qualify("narrow-address"),
+                u.qualify("fold-interchange"), u.qualify("tiled-online-contraction")}},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
       {{"inner-simd-reduction",
         "cpu@vectorized",
         [](OpPassManager &pm, const TargetProfile &p) {

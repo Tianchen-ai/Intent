@@ -9,6 +9,14 @@
 
 namespace intentdsl::cpu {
 
+struct OwnerPrefix {
+  mlir::Value cmpResult, boundVal;
+  bool inclusive, canClamp;
+};
+std::optional<OwnerPrefix> readOwnerPrefix(mlir::scf::ForOp);
+void scheduleOwnerPrefixes(mlir::func::FuncOp, mlir::Operation &space);
+void addOwnerLoopSchedule(mlir::OpPassManager &, const compilerinfra::TargetProfile &);
+
 int64_t dimOfCpuView(mlir::func::FuncOp fn, mlir::Value view,
                      llvm::StringRef attrName, int64_t dimIdx);
 std::optional<int64_t> staticCpuIndexVal(mlir::func::FuncOp fn, mlir::Value v,

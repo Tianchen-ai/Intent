@@ -35,40 +35,6 @@ TerminalPrinter mojoMatrixPrinter();
 void lowerMojoScfIfs(Operation *rootOp);
 
 namespace {
-void unrollShortWindow(Operation &space) {
-  auto &body = space.getRegion(0).front();
-  for (auto loop : llvm::make_early_inc_range(body.getOps<scf::ForOp>())) {
-    auto hi = getConstantIntValue(loop.getUpperBound());
-    if (getConstantIntValue(loop.getLowerBound()) != 0 ||
-        getConstantIntValue(loop.getStep()) != 1 || !hi || *hi < 2 || *hi > 16)
-      continue;
-    // Unrolling a small fixed window exposes constant tap coordinates to
-    // the target compiler. Retain the source accumulator and guard order.
-    auto variesWithTap = [&](auto &self, Value value) -> bool {
-      if (value == loop.getInductionVar())
-        return true;
-      Operation *def = value.getDefiningOp();
-      return def && loop->isAncestor(def) &&
-             def->getName().getDialectNamespace() == "arith" &&
-             llvm::any_of(def->getOperands(),
-                          [&](Value operand) { return self(self, operand); });
-    };
-    bool guardedTap = false;
-    unsigned ops = 0;
-    loop.walk([&](Operation *op) {
-      ++ops;
-      if (auto load = dyn_cast<memref::LoadOp>(op))
-        guardedTap |= isa<scf::IfOp>(load->getParentOp()) &&
-                      llvm::any_of(load.getIndices(), [&](Value index) {
-                        return variesWithTap(variesWithTap, index);
-                      });
-    });
-    if (!guardedTap || ops * *hi > 512)
-      continue;
-    (void)loopUnrollByFactor(loop, *hi);
-  }
-}
-
 Operation *makeOp(OpBuilder &b, Location loc, StringRef name,
                   ValueRange operands = {}, TypeRange types = {},
                   ArrayRef<NamedAttribute> attrs = {},
@@ -3306,7 +3272,6 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
                                int64_t vectorBits) {
   auto &task = fn.front().front();
   auto &space = task.getRegion(0).front().front();
-  unrollShortWindow(space);
   Location loc = space.getLoc();
   OpBuilder b(&fn.front().front());
 
@@ -3602,168 +3567,16 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   if (batch == 1 && !foldTile && !brg && !pv && !windowAttr && !foundLocalBuf &&
       !useCyclic && !privateColumns && axes && axes.size() == 1 &&
       srcBody.getNumArguments() == 1) {
-    int64_t ext0 = std::max<int64_t>(
-        1, lowerer.argArray(space.getOperand(0), "cpu.shape")[axes[0]]);
-    BlockArgument ownerArg = srcBody.getArgument(0);
-    auto vecElemOk = [](Type t) {
-      return t.isF32() || t.isBF16() || t.isF16() || t.isIndex() ||
-             t.isInteger(1) || t.isInteger(32) || t.isInteger(64) ||
-             t.isUnsignedInteger(64);
-    };
-    auto aliasGroupOf = [&](Value mem) -> std::optional<int64_t> {
-      auto ba = dyn_cast<BlockArgument>(mem);
-      if (!ba || ba.getArgNumber() >= facts.arguments.size())
-        return std::nullopt;
-      if (auto *obj = facts.arguments[ba.getArgNumber()].getAsObject())
-        return obj->getInteger("alias_group");
-      return std::nullopt;
-    };
-    llvm::DenseSet<Value> depOwner{ownerArg};
-    llvm::DenseSet<Value> writtenViews, readViews, storedSoFar;
-    bool flatOk = (ext0 == owners && owners > 0);
-    bool hasContigMem = false;
-    bool allMem16Bit = true;
-    for (Operation &bop : srcBody.without_terminator()) {
-      if (!flatOk)
-        break;
-      if (bop.getNumRegions() != 0) {
-        flatOk = false;
-        break;
-      }
-      if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
-        readViews.insert(ld.getMemref());
-        if (storedSoFar.contains(ld.getMemref())) {
-          flatOk = false;
-          break;
-        }
-        bool anyOw = llvm::any_of(
-            ld.getIndices(), [&](Value v) { return depOwner.contains(v); });
-        if (!anyOw)
-          continue;
-        auto st = lowerer.argArray(ld.getMemref(), "cpu.strides");
-        Type et = ld.getResult().getType();
-        if (ld.getIndices().empty() || ld.getIndices().back() != ownerArg ||
-            !st || st.empty() || st[st.size() - 1] != 1 || !vecElemOk(et) ||
-            llvm::any_of(ld.getIndices().drop_back(),
-                         [&](Value v) { return depOwner.contains(v); })) {
-          flatOk = false;
-          break;
-        }
-        hasContigMem = true;
-        allMem16Bit &= (et.isF16() || et.isBF16());
-        depOwner.insert(ld.getResult());
-        continue;
-      }
-      if (auto sto = dyn_cast<memref::StoreOp>(bop)) {
-        writtenViews.insert(sto.getMemref());
-        storedSoFar.insert(sto.getMemref());
-        auto st = lowerer.argArray(sto.getMemref(), "cpu.strides");
-        Type et = sto.getValue().getType();
-        if (sto.getIndices().empty() || sto.getIndices().back() != ownerArg ||
-            !st || st.empty() || st[st.size() - 1] != 1 || !vecElemOk(et) ||
-            llvm::any_of(sto.getIndices().drop_back(),
-                         [&](Value v) { return depOwner.contains(v); })) {
-          flatOk = false;
-          break;
-        }
-        hasContigMem = true;
-        allMem16Bit &= (et.isF16() || et.isBF16());
-        continue;
-      }
-      if (isa<memref::DimOp, arith::ConstantOp, arith::ConstantIndexOp>(bop))
-        continue;
-      if (bop.getNumResults() != 1 ||
-          isa<ShapedType>(bop.getResult(0).getType()) ||
-          !vecElemOk(bop.getResult(0).getType())) {
-        flatOk = false;
-        break;
-      }
-      bool anyOw = llvm::any_of(
-          bop.getOperands(), [&](Value v) { return depOwner.contains(v); });
-      if (!anyOw)
-        continue;
-      bool opOk = false;
-      if (isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
-              arith::MaxNumFOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
-              arith::AndIOp, arith::OrIOp, arith::XOrIOp>(bop)) {
-        opOk = vecElemOk(bop.getOperand(0).getType()) &&
-               vecElemOk(bop.getOperand(1).getType());
-      } else if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp,
-                     math::RsqrtOp, arith::ExtFOp, arith::TruncFOp,
-                     arith::IndexCastOp, arith::SIToFPOp, arith::UIToFPOp,
-                     arith::FPToSIOp>(bop)) {
-        opOk = vecElemOk(bop.getOperand(0).getType());
-      } else if (auto ci = dyn_cast<arith::CmpIOp>(bop)) {
-        auto p = ci.getPredicate();
-        opOk = vecElemOk(ci.getLhs().getType()) &&
-               (p == arith::CmpIPredicate::eq ||
-                p == arith::CmpIPredicate::ne ||
-                p == arith::CmpIPredicate::slt ||
-                p == arith::CmpIPredicate::sle ||
-                p == arith::CmpIPredicate::sgt ||
-                p == arith::CmpIPredicate::sge);
-      } else if (auto cf = dyn_cast<arith::CmpFOp>(bop)) {
-        auto p = cf.getPredicate();
-        opOk = vecElemOk(cf.getLhs().getType()) &&
-               (p == arith::CmpFPredicate::OEQ ||
-                p == arith::CmpFPredicate::ONE ||
-                p == arith::CmpFPredicate::OLT ||
-                p == arith::CmpFPredicate::OLE ||
-                p == arith::CmpFPredicate::OGT ||
-                p == arith::CmpFPredicate::OGE);
-      } else if (auto sel = dyn_cast<arith::SelectOp>(bop)) {
-        opOk = sel.getCondition().getType().isInteger(1) &&
-               vecElemOk(sel.getTrueValue().getType());
-      }
-      if (!opOk) {
-        flatOk = false;
-        break;
-      }
-      depOwner.insert(bop.getResult(0));
-    }
-    for (Value wv : writtenViews) {
-      auto wag = aliasGroupOf(wv);
-      for (Value rv : readViews) {
-        if (wv == rv)
-          continue;
-        auto rag = aliasGroupOf(rv);
-        if (wag && rag && *wag == *rag)
-          flatOk = false;
-      }
-    }
-    if (flatOk && hasContigMem && !writtenViews.empty()) {
-      bool owUsedAsVecVal = llvm::any_of(ownerArg.getUses(), [](OpOperand &u) {
-        Operation *user = u.getOwner();
-        if (auto ld = dyn_cast<memref::LoadOp>(user))
-          return ld.getIndices().empty() ||
-                 u.getOperandNumber() != ld.getNumOperands() - 1;
-        if (auto st = dyn_cast<memref::StoreOp>(user))
-          return st.getIndices().empty() ||
-                 u.getOperandNumber() != st.getNumOperands() - 1;
-        return true;
-      });
-      bool has64BitVal = owUsedAsVecVal;
-      for (Operation &bop : srcBody.without_terminator()) {
-        if (bop.getNumResults() != 1 || !depOwner.contains(bop.getResult(0)))
-          continue;
-        Type rt = bop.getResult(0).getType();
-        if (rt.isIndex() || rt.isInteger(64) || rt.isUnsignedInteger(64))
-          has64BitVal = true;
-      }
-      int64_t flatW = 16;
-      if (vectorBits >= 512 && allMem16Bit && !has64BitVal)
-        flatW = 32;
-      else if (vectorBits > 0 && vectorBits < 512)
-        flatW = std::max<int64_t>(8, vectorBits / 32);
-
+    if (auto width = space.getAttrOfType<IntegerAttr>("cpu.owner_vector_lanes")) {
+      auto ownerArg = srcBody.getArgument(0);
+      int64_t flatW = width.getInt();
+      bool owUsedAsVecVal = space.hasAttr("cpu.owner_vector_iota");
       // Hoist owner-invariant scalar operations once before the SIMD loops.
       IRMapping invMap;
       for (auto [origArg, newParam] : llvm::zip(fn.getArguments(), paramVals))
         invMap.map(origArg, newParam);
       for (Operation &bop : srcBody.without_terminator()) {
-        bool dep = isa<memref::StoreOp>(bop) ||
-                   (bop.getNumResults() == 1 &&
-                    depOwner.contains(bop.getResult(0)));
+        bool dep = bop.hasAttr("cpu.vector_member");
         if (!dep) {
           if (failed(lowerer.lowerSingleOp(bop, 0, invMap)))
             return failure();
@@ -3792,9 +3605,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
                   ->getResult(0);
         }
         for (Operation &bop : srcBody.without_terminator()) {
-          bool dep = isa<memref::StoreOp>(bop) ||
-                     (bop.getNumResults() == 1 &&
-                      depOwner.contains(bop.getResult(0)));
+          bool dep = bop.hasAttr("cpu.vector_member");
           if (!dep)
             continue;
           if (!lowerer.tryLowerBatchVecOp(bop, vLanes))

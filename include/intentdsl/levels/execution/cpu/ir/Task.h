@@ -31,6 +31,12 @@ struct RowMachine {
   llvm::SmallVector<int64_t, 2> segmentWidths = {8};
   std::string estimate;
   bool structuredRows = false;
+  // Flat owner-vector primitives advertised by the target.
+  unsigned ownerVectorLanes = 0, narrowOwnerVectorLanes = 0;
+  bool rankOneOwnerSlices = false, unsignedOwnerCompare = false;
+  bool unorderedOwnerNE = false, ieeeOwnerExtrema = false;
+  bool clampOwnerPrefixes = false;
+  unsigned windowUnrollBudget = 0;
   bool panelRowSweeps = false; // Runtime panels with bounded private scratch.
   bool maskedContiguousLoads = false;
   bool boundWidening = false;
