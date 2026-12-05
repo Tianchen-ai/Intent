@@ -92,6 +92,7 @@ LogicalResult scheduleMatrixPanels(block::MatrixAccess &p, Operation &setup,
   for (auto &op : setup.getRegion(0).front().without_terminator()) {
     auto v = op.getOperand(0);
     auto role = op.getAttrOfType<StringAttr>("access").getValue();
+    bool linear = false;
     StringRef mode = "record";
     if (role == "window-left")
       mode = p.stride(v, 3) == 1 && p.tile[0] <= p.tile[1]
@@ -116,10 +117,18 @@ LogicalResult scheduleMatrixPanels(block::MatrixAccess &p, Operation &setup,
         mode = "filter-major-dma";
       else
         mode = p.stride(v, inner) == 1 ? "pitched-dma" : "indexed-pack";
+      if (mode == "filter-major-dma")
+        linear = p.stride(v, f) == p.tile[2];
+      if (mode == "pitched-dma")
+        linear = p.stride(v, lhs ? f : k) == p.tile[lhs ? 2 : 1];
     } else if (role == "quant-left")
       mode = p.stride(v, 1) == 1 ? "pitched-dma" : "indexed-pack";
     else if (role.starts_with("left-") || role.starts_with("right-"))
       mode = "group-scale";
+    if (linear && !field(op, "dsa.linear_panel", b.getUnitAttr()))
+      return op.emitError("missing contiguous panel transfer");
+    if (!linear && op.hasAttr("dsa.linear_panel"))
+      return op.emitError("invalid contiguous panel transfer");
     if (!field(op, "dsa.transfer", b.getStringAttr(mode)))
       return op.emitError("invalid matrix panel projection");
   }

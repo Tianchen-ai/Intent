@@ -91,6 +91,8 @@ struct PanelFoldSupply {
   int64_t stripTransferBytes = 0;
   llvm::SmallVector<int64_t, 3> scratchOffsets;
   llvm::DenseMap<mlir::Operation *, llvm::StringRef> roles;
+  llvm::DenseMap<mlir::Operation *, llvm::StringRef> filterTransfers;
+  llvm::DenseSet<mlir::Operation *> linearTransfers;
 };
 
 OwnerStreams ownerStreams(mlir::func::FuncOp,
@@ -102,8 +104,11 @@ std::optional<PanelFoldSupply> panelFoldSupply(
         nullptr);
 // Bind the SSA sites as well as the chosen extents: replay never enumerates
 // candidate batch sizes or repeats capacity-dependent private-row selection.
-mlir::LogicalResult bindOwnerAccesses(mlir::func::FuncOp,const std::optional<PrivateRows>&,
-    const std::optional<SegmentedRowGather>&,const std::optional<IndexedRowAdd>&,bool install);
+mlir::LogicalResult bindOwnerAccesses(mlir::func::FuncOp,
+                                      const std::optional<PrivateRows> &,
+                                      const std::optional<SegmentedRowGather> &,
+                                      const std::optional<IndexedRowAdd> &,
+                                      bool install);
 std::optional<PrivateRows> readPrivateRows(mlir::func::FuncOp);
 std::optional<IndexedRowAdd> readIndexedRows(mlir::func::FuncOp);
 std::optional<SegmentedRowGather> readGather(mlir::func::FuncOp);

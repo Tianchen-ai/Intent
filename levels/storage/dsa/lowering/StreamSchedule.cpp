@@ -620,6 +620,18 @@ LogicalResult scheduleStreams(func::FuncOp fn,
                        : DenseI64ArrayAttr{}))
     return space.emitError("stream working set disagrees with the selected "
                            "loops and storage budget");
+  auto tiles = space.walk([&](scf::ForOp loop) {
+    DenseI64ArrayAttr tile;
+    if (poolBytes && loop->hasAttr("dsa.vector_stream")) {
+      auto dim = loop.getUpperBound().getDefiningOp<memref::DimOp>();
+      auto n = dimAttr(dim.getSource(), "block.shape", *dim.getConstantIndex());
+      tile = b.getDenseI64ArrayAttr({n, std::min(n, chunk)});
+    }
+    return field(*loop, "dsa.stream_tile", tile) ? WalkResult::advance()
+                                                 : WalkResult::interrupt();
+  });
+  if (tiles.wasInterrupted())
+    return space.emitError("invalid vector stream tile");
   return bindCachedReads(fn, cache, profile, install);
 }
 } // namespace intentdsl::dsa

@@ -1451,6 +1451,34 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
   res.stripTransferSites = stripTransferSites;
   res.stripTransferBytes = stripTransferBytes;
   res.scratchOffsets = {magOff, flagOff, auxOff};
+  for (auto &rs : roleSpecs) {
+    auto &op = *rs.op;
+    StringRef role = rs.role;
+    if (role == "strip_dot" || role == "strip_outer_acc") {
+      int64_t columns = vals.lookup(op.getResult(0)).feat;
+      res.filterTransfers[&op] = columns == 64   ? "full-bank"
+                                 : columns == 32 ? "padded-bank"
+                                                 : "split-banks";
+    }
+    if (role == "owner_slice" || role == "strip_slice" ||
+        role == "strip_dual_slice" || role == "strip_transpose_slice" ||
+        role == "owner_write" || role.starts_with("paged_") ||
+        role == "strip_scalar_read") {
+      Value view = op.getOperand(role == "owner_write" ? 1 : 0);
+      auto shape = layout(view, "block.shape"),
+           strides = layout(view, "block.strides");
+      int64_t axis, width;
+      if (role == "strip_scalar_read") {
+        axis = strides.size() - 1;
+        width = 1;
+      } else {
+        width = shape.asArrayRef().back();
+        axis = role.starts_with("paged_") ? 1 : strides.size() - 2;
+      }
+      if (strides[axis] == width)
+        res.linearTransfers.insert(&op);
+    }
+  }
   res.roles = std::move(roleMap);
   return res;
 }

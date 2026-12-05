@@ -10,12 +10,18 @@ struct LocalMemory : mlir::Builder {
   mlir::NamedAttrList buffers, layout;
   void add(llvm::StringRef name, llvm::StringRef space, mlir::Type element,
            int64_t elements, int64_t instances = 1);
-  void privateBuffer(llvm::StringRef name, mlir::Type element, int64_t elements, int64_t instances=1) {
-    add(name,"private",element,elements,instances);
+  void privateBuffer(llvm::StringRef name, mlir::Type element, int64_t elements,
+                     int64_t instances = 1) {
+    add(name, "private", element, elements, instances);
   }
-  void extent(llvm::StringRef name,int64_t value){ layout.set(name,getI64IntegerAttr(value)); }
-  mlir::LogicalResult bind(mlir::func::FuncOp fn,bool install);
+  void extent(llvm::StringRef name, int64_t value) {
+    layout.set(name, getI64IntegerAttr(value));
+  }
+  mlir::LogicalResult bind(mlir::func::FuncOp fn, bool install);
 };
-mlir::LogicalResult bindLocalMemory(mlir::func::FuncOp,const compilerinfra::TargetProfile &,bool install);
-mlir::LogicalResult verifyLocalCapacity(mlir::func::FuncOp,const compilerinfra::TargetProfile &);
+mlir::LogicalResult bindLocalMemory(mlir::func::FuncOp,
+                                    const compilerinfra::TargetProfile &,
+                                    bool install);
+mlir::LogicalResult verifyLocalCapacity(mlir::func::FuncOp,
+                                        const compilerinfra::TargetProfile &);
 } // namespace intentdsl::dsa

@@ -44,6 +44,15 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       } else if (op->hasAttr("dsa.panel_role")) {
         ok = false;
       }
+      auto filter = pf->filterTransfers.lookup(op);
+      Attribute transfer = !filter.empty() ? b.getStringAttr(filter)
+                           : pf->linearTransfers.contains(op)
+                               ? b.getStringAttr("linear")
+                               : StringAttr{};
+      if (assign && transfer)
+        op->setAttr("dsa.panel_dma", transfer);
+      if (op->getAttr("dsa.panel_dma") != transfer)
+        ok = false;
       auto it = offsets.find(op);
       if (it != offsets.end()) {
         auto expected = b.getDenseI64ArrayAttr(it->second);
@@ -480,7 +489,8 @@ void ownerSupply(Unit &u) {
       auto caps = p.services.get<dsa::LocalSupply>();
       if (failed(dsa::ownerVectors(fn, true,
                                    std::min(caps->budget, caps->capacity))) ||
-          failed(dsa::scheduleOwners(fn, p, true)) || failed(dsa::bindLocalMemory(fn,p,true)))
+          failed(dsa::scheduleOwners(fn, p, true)) ||
+          failed(dsa::bindLocalMemory(fn, p, true)))
         return llvm::createStringError("invalid ordered storage schedule");
       return llvm::Error::success();
     };

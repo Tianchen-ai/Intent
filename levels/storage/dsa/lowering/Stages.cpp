@@ -277,7 +277,8 @@ llvm::Error stageTransfers(Operation *op, Attribute a,
       b.eraseOp(oldOp);
     fn->setAttr("dsa.layout", decision);
     fn->removeAttr("dsa.pending");
-    if(failed(bindLocalMemory(fn,profile,true)))return llvm::createStringError("invalid library storage");
+    if (failed(bindLocalMemory(fn, profile, true)))
+      return llvm::createStringError("invalid library storage");
     return llvm::Error::success();
   }
   if (fn->getAttrOfType<StringAttr>("block.topology") == "resident") {
@@ -337,7 +338,8 @@ llvm::Error stageTransfers(Operation *op, Attribute a,
   }
   fn->setAttr("dsa.layout", decision);
   fn->removeAttr("dsa.pending");
-  if (failed(rowSchedule(fn, profile, true)) || failed(bindLocalMemory(fn,profile,true)))
+  if (failed(rowSchedule(fn, profile, true)) ||
+      failed(bindLocalMemory(fn, profile, true)))
     return llvm::createStringError("cannot place row phases");
   return llvm::Error::success();
 }

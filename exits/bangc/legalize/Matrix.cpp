@@ -30,7 +30,7 @@ struct MatrixLowerer {
   intentdsl::block::MatrixAccess p;
   OpBuilder b;
   Location loc;
-  Buffers buffer{fn,b};
+  Buffers buffer{fn, b};
   Operation *constAnchor = nullptr;
   llvm::DenseMap<int64_t, Value> constI64Map;
   llvm::DenseMap<int32_t, Value> constI32Map;
@@ -202,14 +202,13 @@ struct MatrixLowerer {
   // Pack several consecutive reduction panels in a single rectangular DMA.
   // Both pitches and offsets are in source elements. Packing changes only
   // the physical row stride, so the same reader serves bytes and packed words.
-  void copyRectangle(Value dst, Value src, int64_t rows, int64_t width,
-                     int64_t dstPitch, int64_t srcPitch, StringRef dir,
-                     bool async = false) {
-    if (rows == 1 || (width == dstPitch && width == srcPitch))
-      memcpy1D(dst, src, cI64(rows * width), dir, async);
+  void copyRectangle(Value dst, Value src, StringRef name, StringRef dir) {
+    auto run = buffer.array(name);
+    if (run.size() == 1)
+      memcpy1D(dst, src, cI64(run[0]), dir);
     else
-      memcpy2D(dst, src, cI64(width), cI64(dstPitch), cI64(srcPitch),
-               cI64(rows - 1), dir, async);
+      memcpy2D(dst, src, cI64(run[0]), cI64(run[1]), cI64(run[2]), cI64(run[3]),
+               dir);
   }
 
   Value panelAddress(Value buffer, Value row, Value column, int64_t pitch) {
@@ -411,33 +410,26 @@ struct MatrixLowerer {
       int64_t panelElems = groupsPerPanel * spec->blockElements;
       int64_t convK = buffer.extent("convolution_depth");
 
-      Value aRawBuf =
-          buffer("packed_left");
-      Value bRawBuf =
-          buffer("packed_right");
-      Value saBuf =
-          buffer("left_scales");
-      Value sbBuf =
-          buffer("right_scales");
+      Value aRawBuf = buffer("packed_left");
+      Value bRawBuf = buffer("packed_right");
+      Value saBuf = buffer("left_scales");
+      Value sbBuf = buffer("right_scales");
       Value leftF16 = buffer("left_half");
       Value transF16 = buffer("decode_transposed");
       Value wFilter = buffer("decode_filter");
       Value rightBuf = buffer("decoded_row");
       Value tmpBuf = buffer("scale_tmp");
       bool useLutSimd = bool(buffer.type("decode_indices"));
-      Value idxScratch =
-          buffer("decode_indices");
-      Value scScratch =
-          buffer("decode_scales");
-      Value trScratch =
-          buffer("decode_transpose");
+      Value idxScratch = buffer("decode_indices");
+      Value scScratch = buffer("decode_scales");
+      Value trScratch = buffer("decode_transpose");
       fillVec(acc, cI64(bm * bn), cF32(0.0f));
 
       int32_t codeMask = (1 << spec->packBits) - 1;
       int32_t f16MinExp = spec->scaleBias - 13;
       int32_t f16MaxExp = spec->scaleBias + 13;
       forLoop(cI64(0), cI64(groups), cI64(groupsPerPanel), [&](Value u0) {
-        if (p.stride(a, 2) == 1 && p.stride(a, 1) == recBytes) {
+        if (buffer.hasLayout("linear_records")) {
           Value aBase = globalPtr(a, {r, u0, cI64(0)}, b.getI8Type());
           ifThenElse(
               b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nr,
@@ -472,10 +464,9 @@ struct MatrixLowerer {
           });
         }
 
-        if (p.stride(rhs, 2) == 1 &&
-            p.stride(rhs, 0) == recBytes * p.stride(rhs, 1)) {
+        if (buffer.hasLayout("pitched_records")) {
           Value bBase = globalPtr(rhs, {u0, cI64(0), c}, b.getI8Type());
-          if (panelRecBytes == 1)
+          if (buffer.hasLayout("single_record_row"))
             memcpy1D(bRawBuf, bBase, nc, "GDRAM2NRAM");
           else
             memcpy2D(bRawBuf, bBase, nc, cI64(bn), cI64(p.stride(rhs, 1)),
@@ -498,7 +489,7 @@ struct MatrixLowerer {
           });
         }
 
-        if (p.stride(sa, 1) == 1) {
+        if (buffer.hasLayout("linear_left_scales")) {
           Value saBase = globalPtr(sa, {r, u0}, b.getI8Type());
           ifThenElse(
               b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nr,
@@ -531,7 +522,7 @@ struct MatrixLowerer {
         // Stage rightScale into sbBuf. When rightScale is [G, N] contiguous and
         // nc == bn, load [groupsPerPanel, bn] via a single DMA (col_major = 2).
         Value rhsColMode = cI32(1);
-        if (rightScale.column == 0 && p.stride(rightScale.view, 1) == 1) {
+        if (buffer.hasLayout("linear_right_scales")) {
           Value sbBase =
               globalPtr(rightScale.view, {c, u0}, b.getI8Type());
           ifThenElse(
@@ -548,8 +539,7 @@ struct MatrixLowerer {
                          b.create<arith::SubIOp>(loc, nc, cI64(1)),
                          "GDRAM2NRAM");
               });
-        } else if (useLutSimd && rightScale.column == 1 &&
-                   p.stride(rightScale.view, 1) == 1) {
+        } else if (useLutSimd && buffer.hasLayout("pitched_right_scales")) {
           Value fullCols =
               b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nc, cI64(bn));
           rhsColMode =
@@ -559,7 +549,7 @@ struct MatrixLowerer {
               [&]() {
                 Value sbBase =
                     globalPtr(rightScale.view, {u0, c}, b.getI8Type());
-                if (groupsPerPanel == 1)
+                if (buffer.hasLayout("single_scale_row"))
                   memcpy1D(sbBuf, sbBase, cI64(bn), "GDRAM2NRAM");
                 else
                   memcpy2D(sbBuf, sbBase, cI64(bn), cI64(bn),
@@ -1263,9 +1253,8 @@ struct MatrixLowerer {
     int64_t bm = p.tile[0], bn = p.tile[1], bk = p.tile[2];
     Value v = p.dot.getOperand(lhs ? 0 : 1);
     auto &feeds = p.fold.getRegion(0).front().front().getRegion(0).front();
-    StringRef mode = (lhs ? feeds.front() : *feeds.front().getNextNode())
-                         .getAttrOfType<StringAttr>("dsa.transfer")
-                         .getValue();
+    auto &feed = lhs ? feeds.front() : *feeds.front().getNextNode();
+    StringRef mode = feed.getAttrOfType<StringAttr>("dsa.transfer").getValue();
 
     if (p.dot.getName().stripDialect() == "window_contract") {
       Value seqBase = b.create<arith::AddIOp>(
@@ -1320,7 +1309,8 @@ struct MatrixLowerer {
         for (auto [view, buf] :
              {std::pair{stepView, stepbuf}, std::pair{prefView, prefixbuf}}) {
           Value ptr = globalPtr(view, {batchVal, headVal, chunkVal, kk});
-          if (p.stride(view, 3) == 1) {
+          if (buffer.hasLayout("linear_window_" +
+                               std::to_string(p.slot(view)))) {
             memcpy1D(buf, ptr, nk, "GDRAM2NRAM");
           } else {
             ifThenElse(
@@ -1425,7 +1415,7 @@ struct MatrixLowerer {
         tailGuards.push_back(PendingTailGuard{guardIf.getOperation(), addrOp});
       }
       int64_t mStride = p.stride(v, memberAx);
-      if (mStride == bk) {
+      if (feed.hasAttr("dsa.linear_panel")) {
         Value fullK =
             b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nk, cI64(bk));
         ifThenElse(
@@ -1495,7 +1485,7 @@ struct MatrixLowerer {
         }
       }
       int64_t outerStride = p.stride(v, lhs ? memberAx : kAx);
-      if (outerStride == pitch) {
+      if (feed.hasAttr("dsa.linear_panel")) {
         Value fullIn = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
                                                inner, cI64(pitch));
         ifThenElse(
@@ -1638,9 +1628,7 @@ struct MatrixLowerer {
         cs.addAttribute("denormal-fp-math", mode);
       b.create(cs);
 
-      uint64_t grid = llvm::divideCeil(uint64_t(shapeM), uint64_t(bm)) *
-                      llvm::divideCeil(uint64_t(shapeN), uint64_t(bn)) *
-                      uint64_t(shapeB);
+      uint64_t grid = buffer.extent("launch_tiles");
       auto abiJson = llvm::json::parse(
           fn->getAttrOfType<StringAttr>("kir.abi").getValue());
       if (!abiJson)
@@ -1714,9 +1702,7 @@ struct MatrixLowerer {
                {b.getNamedAttr("implementation",
                                FlatSymbolRefAttr::get(b.getContext(), impl))});
 
-      uint64_t grid = llvm::divideCeil(uint64_t(shapeM), uint64_t(bm)) *
-                      llvm::divideCeil(uint64_t(shapeN), uint64_t(bn)) *
-                      uint64_t(shapeB);
+      uint64_t grid = buffer.extent("launch_tiles");
       auto abiJson =
           llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi").getValue());
       if (!abiJson)
@@ -1801,7 +1787,8 @@ struct MatrixLowerer {
       } else if (writeback == "pitched-dma") {
         for (auto &ep : epilogue) {
           if (ep.kind == "add_columns") {
-            if (p.stride(ep.bias, 0) == 1) {
+            if (buffer.hasLayout("linear_bias_" +
+                                 std::to_string(p.slot(ep.bias)))) {
               memcpy1D(bias64, globalPtr(ep.bias, {colU}), ncU, "GDRAM2NRAM");
               sync("io");
             } else {
@@ -1927,8 +1914,9 @@ struct MatrixLowerer {
       Value sA1 = buffer("shared_left", inElem);
       Value sB0 = buffer("shared_right", inElem);
       Value sB1 = buffer("shared_right", inElem);
-      Value sBt = (rhsMode != "filter-major-dma") ? buffer("shared_transpose", inElem)
-                                                  : Value{};
+      Value sBt = (rhsMode != "filter-major-dma")
+                      ? buffer("shared_transpose", inElem)
+                      : Value{};
       SmallVector<Value> flt, acc;
       for (int64_t u = 0; u < banks; ++u)
         flt.push_back(buffer("filters", inElem));
@@ -1936,18 +1924,16 @@ struct MatrixLowerer {
         acc.push_back(buffer("accumulators"));
       Value left0 = buffer("left", inElem);
       Value left1 = buffer("left", inElem);
-      Value partial = (mode == "exact-i8-conv")
-                          ? buffer("partial")
-                          : Value{};
+      Value partial = (mode == "exact-i8-conv") ? buffer("partial") : Value{};
       Value magSc = buffer("magnitude");
       Value flgSc = buffer("guard");
-      Value transSub =
-          buffer("transpose_guard");
+      Value transSub = buffer("transpose_guard");
       Value bias64;
       if (writeback == "pitched-dma") {
         for (auto &ep : epilogue)
           if (ep.kind == "add_columns")
-            bias64 = buffer(("bias_"+std::to_string(p.slot(ep.bias))), carrierElemType(ep.bias));
+            bias64 = buffer(("bias_" + std::to_string(p.slot(ep.bias))),
+                            carrierElemType(ep.bias));
       }
 
       Value lhsV = p.dot.getOperand(0), rhsV = p.dot.getOperand(1);
@@ -1963,10 +1949,8 @@ struct MatrixLowerer {
               : b.create<arith::ConstantOp>(loc, b.getZeroAttr(inElem))
                     .getResult();
 
-      int64_t cmb = std::max<int64_t>(
-          1, llvm::divideCeil(uint64_t(shapeM), uint64_t(CM)));
-      int64_t cnb = std::max<int64_t>(
-          1, llvm::divideCeil(uint64_t(shapeN), uint64_t(CN)));
+      int64_t cmb = buffer.extent("row_tiles");
+      int64_t cnb = buffer.extent("column_tiles");
       int64_t tilesPerBatch = cmb * cnb;
 
       auto emitSplitMCompute = [&](Value sramA, Value sramBFlt, Value coreId,
@@ -1988,18 +1972,20 @@ struct MatrixLowerer {
                    cI64(HM * bk), "SRAM2NRAM", true);
           sync("sram_to_nram");
           Value okL0 =
-              makeOp("bf16_panel_ok", {left0, magSc, flgSc, cI64(HM * bk)},
-                     {b.getI1Type()},
-                     {b.getNamedAttr("scratch_elements",
-                                     b.getI64IntegerAttr(4096))},
-                     "bf16-panel-guard")
+              makeOp(
+                  "bf16_panel_ok", {left0, magSc, flgSc, cI64(HM * bk)},
+                  {b.getI1Type()},
+                  {b.getNamedAttr("scratch_elements",
+                                  b.getI64IntegerAttr(buffer.size("guard")))},
+                  "bf16-panel-guard")
                   ->getResult(0);
           Value okL1 =
-              makeOp("bf16_panel_ok", {left1, magSc, flgSc, cI64(HM * bk)},
-                     {b.getI1Type()},
-                     {b.getNamedAttr("scratch_elements",
-                                     b.getI64IntegerAttr(4096))},
-                     "bf16-panel-guard")
+              makeOp(
+                  "bf16_panel_ok", {left1, magSc, flgSc, cI64(HM * bk)},
+                  {b.getI1Type()},
+                  {b.getNamedAttr("scratch_elements",
+                                  b.getI64IntegerAttr(buffer.size("guard")))},
+                  "bf16-panel-guard")
                   ->getResult(0);
           Value allOk = b.create<arith::AndIOp>(loc, okL0, okL1);
           for (int u = 0; u < banks; ++u) {
@@ -2007,11 +1993,12 @@ struct MatrixLowerer {
             memcpy1D(transSub, bSub, cI64(64 * bk), "SRAM2NRAM");
             sync("sram_to_nram");
             Value okR =
-                makeOp("bf16_panel_ok", {transSub, magSc, flgSc, cI64(64 * bk)},
-                       {b.getI1Type()},
-                       {b.getNamedAttr("scratch_elements",
-                                       b.getI64IntegerAttr(4096))},
-                       "bf16-panel-guard")
+                makeOp(
+                    "bf16_panel_ok", {transSub, magSc, flgSc, cI64(64 * bk)},
+                    {b.getI1Type()},
+                    {b.getNamedAttr("scratch_elements",
+                                    b.getI64IntegerAttr(buffer.size("guard")))},
+                    "bf16-panel-guard")
                     ->getResult(0);
             allOk = b.create<arith::AndIOp>(loc, allOk, okR);
             sync("compute");
@@ -2211,20 +2198,22 @@ struct MatrixLowerer {
 
           auto stageMpuFull = [&](Value dstA, Value dstB, Value kOff) {
             Value aPtr = termPtr(lhsV, lkAx, lbAx, cr, kOff, gVal);
-            if (lhsSt == bk)
+            if (setup.getRegion(0).front().front().hasAttr("dsa.linear_panel"))
               memcpy1D(dstA, aPtr, cI64(CM * bk), "GDRAM2SRAM");
             else
               memcpy2D(dstA, aPtr, cI64(bk), cI64(bk), cI64(lhsSt),
                        cI64(CM - 1), "GDRAM2SRAM");
             Value bPtr = termPtr(rhsV, rkAx, rbAx, cc, kOff, gVal);
             if (rhsMode == "filter-major-dma") {
-              if (rhsSt == bk)
+              if (setup.getRegion(0).front().front().getNextNode()->hasAttr(
+                      "dsa.linear_panel"))
                 memcpy1D(dstB, bPtr, cI64(CN * bk), "GDRAM2SRAM");
               else
                 memcpy2D(dstB, bPtr, cI64(bk), cI64(bk), cI64(rhsSt),
                          cI64(CN - 1), "GDRAM2SRAM");
             } else {
-              if (rhsSt == CN)
+              if (setup.getRegion(0).front().front().getNextNode()->hasAttr(
+                      "dsa.linear_panel"))
                 memcpy1D(dstB, bPtr, cI64(bk * CN), "GDRAM2SRAM");
               else
                 memcpy2D(dstB, bPtr, cI64(CN), cI64(CN), cI64(rhsSt),
@@ -2575,17 +2564,12 @@ struct MatrixLowerer {
             acc.push_back(buffer("accumulators"));
           Value left0 = buffer("left");
           Value left1 = buffer("left");
-          Value aRawBuf =
-              buffer("packed_left");
-          Value bRawBuf =
-              buffer("packed_right");
-          Value saBuf =
-              buffer("left_scales");
-          Value sbBuf =
-              buffer("right_scales");
+          Value aRawBuf = buffer("packed_left");
+          Value bRawBuf = buffer("packed_right");
+          Value saBuf = buffer("left_scales");
+          Value sbBuf = buffer("right_scales");
           Value quantLut = buffer("lut");
-          Value idxScratch =
-              buffer("decode_indices");
+          Value idxScratch = buffer("decode_indices");
           Value scScratch = buffer("decode_scales");
           Value trScratch = buffer("decode_transpose");
           Value rightF32 = buffer("decoded_row");
@@ -2594,7 +2578,8 @@ struct MatrixLowerer {
           if (writeback == "pitched-dma") {
             for (auto &ep : epilogue)
               if (ep.kind == "add_columns")
-                bias64 = buffer(("bias_"+std::to_string(p.slot(ep.bias))), carrierElemType(ep.bias));
+                bias64 = buffer(("bias_" + std::to_string(p.slot(ep.bias))),
+                                carrierElemType(ep.bias));
           }
 
           Value isMpuInit = makeOp("is_mpu", {}, {b.getI1Type()})->getResult(0);
@@ -2628,10 +2613,8 @@ struct MatrixLowerer {
           int32_t f16MinExp = spec->scaleBias - 13;
           int32_t f16MaxExp = spec->scaleBias + 13;
 
-          int64_t cmb = std::max<int64_t>(
-              1, llvm::divideCeil(uint64_t(shapeM), uint64_t(CM)));
-          int64_t cnb = std::max<int64_t>(
-              1, llvm::divideCeil(uint64_t(shapeN), uint64_t(CN)));
+          int64_t cmb = buffer.extent("row_tiles");
+          int64_t cnb = buffer.extent("column_tiles");
           int64_t tilesPerBatch = cmb * cnb;
 
           Value packedA, scalesA, packedB, scalesB;
@@ -2646,13 +2629,14 @@ struct MatrixLowerer {
             if (packedA) {
               Value row = b.create<arith::RemSIOp>(loc, rS, cI64(CM));
               Value byte = b.create<arith::MulIOp>(loc, u0, cI64(recBytes));
-              copyRectangle(aRawBuf, panelAddress(packedA, row, byte, panelKBytes),
-                            HM, panelRecBytes, panelRecBytes, panelKBytes, "SRAM2NRAM");
+              copyRectangle(aRawBuf,
+                            panelAddress(packedA, row, byte, panelKBytes),
+                            "stage_left", "SRAM2NRAM");
               copyRectangle(saBuf, panelAddress(scalesA, row, u0, groups),
-                            HM, groupsPerPanel, groupsPerPanel, groups, "SRAM2NRAM");
+                            "stage_left_scales", "SRAM2NRAM");
               return;
             }
-            if (p.stride(a, 2) == 1 && p.stride(a, 1) == recBytes) {
+            if (buffer.hasLayout("linear_records")) {
               Value aBase = globalPtr(a, {rS, u0, cI64(0)}, b.getI8Type());
               ifThenElse(
                   b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nrS,
@@ -2686,7 +2670,7 @@ struct MatrixLowerer {
                 });
               });
             }
-            if (p.stride(sa, 1) == 1) {
+            if (buffer.hasLayout("linear_left_scales")) {
               Value saBase = globalPtr(sa, {rS, u0}, b.getI8Type());
               ifThenElse(
                   b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nrS,
@@ -2722,15 +2706,14 @@ struct MatrixLowerer {
               Value col = b.create<arith::RemSIOp>(loc, cS, cI64(CN));
               Value byte = b.create<arith::MulIOp>(loc, u0, cI64(recBytes));
               copyRectangle(bRawBuf, panelAddress(packedB, byte, col, CN),
-                            panelRecBytes, 64, 64, CN, "SRAM2NRAM");
+                            "stage_right", "SRAM2NRAM");
               copyRectangle(sbBuf, panelAddress(scalesB, u0, col, CN),
-                            groupsPerPanel, 64, 64, CN, "SRAM2NRAM");
+                            "stage_right_scales", "SRAM2NRAM");
               return cI32(2);
             }
-            if (p.stride(rhs, 2) == 1 &&
-                p.stride(rhs, 0) == recBytes * p.stride(rhs, 1)) {
+            if (buffer.hasLayout("pitched_records")) {
               Value bBase = globalPtr(rhs, {u0, cI64(0), cS}, b.getI8Type());
-              if (panelRecBytes == 1)
+              if (buffer.hasLayout("single_record_row"))
                 memcpy1D(bRawBuf, bBase, ncS, "GDRAM2NRAM");
               else
                 memcpy2D(bRawBuf, bBase, ncS, cI64(64), cI64(p.stride(rhs, 1)),
@@ -2753,7 +2736,7 @@ struct MatrixLowerer {
               });
             }
             Value rhsColMode = cI32(1);
-            if (rightScale.column == 0 && p.stride(rightScale.view, 1) == 1) {
+            if (buffer.hasLayout("linear_right_scales")) {
               Value sbBase = globalPtr(rightScale.view, {cS, u0}, b.getI8Type());
               ifThenElse(
                   b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, ncS,
@@ -2769,8 +2752,7 @@ struct MatrixLowerer {
                              b.create<arith::SubIOp>(loc, ncS, cI64(1)),
                              "GDRAM2NRAM");
                   });
-            } else if (rightScale.column == 1 &&
-                       p.stride(rightScale.view, 1) == 1) {
+            } else if (buffer.hasLayout("pitched_right_scales")) {
               Value fullCols = b.create<arith::CmpIOp>(
                   loc, arith::CmpIPredicate::eq, ncS, cI64(64));
               rhsColMode =
@@ -2780,7 +2762,7 @@ struct MatrixLowerer {
                   [&]() {
                     Value sbBase =
                         globalPtr(rightScale.view, {u0, cS}, b.getI8Type());
-                    if (groupsPerPanel == 1)
+                    if (buffer.hasLayout("single_scale_row"))
                       memcpy1D(sbBuf, sbBase, cI64(64), "GDRAM2NRAM");
                     else
                       memcpy2D(sbBuf, sbBase, cI64(64), cI64(64),
@@ -2853,14 +2835,14 @@ struct MatrixLowerer {
             if (packedA) {
               ifThen(isMpu, [&]() {
                 Value z = cI64(0);
-                copyRectangle(packedA, globalPtr(a, {cr, z, z}), CM, panelKBytes,
-                              panelKBytes, p.stride(a, 0), "GDRAM2SRAM");
-                copyRectangle(scalesA, globalPtr(sa, {cr, z}), CM, groups,
-                              groups, p.stride(sa, 0), "GDRAM2SRAM");
-                copyRectangle(packedB, globalPtr(rhs, {z, z, cc}), panelKBytes, CN,
-                              CN, p.stride(rhs, 1), "GDRAM2SRAM");
-                copyRectangle(scalesB, globalPtr(rightScale.view, {z, cc}), groups,
-                              CN, CN, p.stride(rightScale.view, 0), "GDRAM2SRAM");
+                copyRectangle(packedA, globalPtr(a, {cr, z, z}), "fetch_left",
+                              "GDRAM2SRAM");
+                copyRectangle(scalesA, globalPtr(sa, {cr, z}),
+                              "fetch_left_scales", "GDRAM2SRAM");
+                copyRectangle(packedB, globalPtr(rhs, {z, z, cc}),
+                              "fetch_right", "GDRAM2SRAM");
+                copyRectangle(scalesB, globalPtr(rightScale.view, {z, cc}),
+                              "fetch_right_scales", "GDRAM2SRAM");
               });
               sync("cluster");
             }
@@ -3571,14 +3553,18 @@ struct MatrixLowerer {
     Type accElem = (mode == "exact-i8-conv") ? Type(b.getI32Type())
                                              : Type(b.getF32Type());
     Type inElem = carrierElemType(p.dot.getOperand(0));
-    Value acc=buffer("accumulators"), left=buffer("left",inElem), right=buffer("right",inElem),
-      trans=buffer("transposed",inElem),filter=buffer("filters",inElem),partial=buffer("partial"),
-      flags=buffer("guard"),mapped=buffer("mapped"),stepbuf=buffer("steps"),prefixbuf=buffer("prefix"),
-      scales=buffer("scales"),expScratch=buffer("exp_scratch"),biasBuf;
+    Value acc = buffer("accumulators"), left = buffer("left", inElem),
+          right = buffer("right", inElem), trans = buffer("transposed", inElem),
+          filter = buffer("filters", inElem), partial = buffer("partial"),
+          flags = buffer("guard"), mapped = buffer("mapped"),
+          stepbuf = buffer("steps"), prefixbuf = buffer("prefix"),
+          scales = buffer("scales"), expScratch = buffer("exp_scratch"),
+          biasBuf;
     if (writeback == "pitched-dma") {
       for (auto &ep : epilogue)
         if (ep.kind == "add_columns")
-          biasBuf = buffer(("bias_"+std::to_string(p.slot(ep.bias))), carrierElemType(ep.bias));
+          biasBuf = buffer(("bias_" + std::to_string(p.slot(ep.bias))),
+                           carrierElemType(ep.bias));
     }
 
     Value quantLut;
@@ -3601,10 +3587,8 @@ struct MatrixLowerer {
       }
     }
 
-    int64_t mb =
-        std::max<int64_t>(1, llvm::divideCeil(uint64_t(shapeM), uint64_t(bm)));
-    int64_t nb =
-        std::max<int64_t>(1, llvm::divideCeil(uint64_t(shapeN), uint64_t(bn)));
+    int64_t mb = buffer.extent("row_tiles");
+    int64_t nb = buffer.extent("column_tiles");
 
     LogicalResult status = success();
     forLoop(symTaskId, symGrid, symTaskDim, [&](Value job) {
@@ -3727,16 +3711,18 @@ struct MatrixLowerer {
                         makeOp("bf16_panel_ok",
                                {left, right, flags, cI64(bm * bk)},
                                {b.getI1Type()},
-                               {b.getNamedAttr("scratch_elements",
-                                               b.getI64IntegerAttr(bk * bn))},
+                               {b.getNamedAttr(
+                                   "scratch_elements",
+                                   b.getI64IntegerAttr(buffer.size("guard")))},
                                "bf16-panel-guard")
                             ->getResult(0);
                     Value okR =
                         makeOp("bf16_panel_ok",
                                {trans, right, flags, cI64(bn * bk)},
                                {b.getI1Type()},
-                               {b.getNamedAttr("scratch_elements",
-                                               b.getI64IntegerAttr(bk * bn))},
+                               {b.getNamedAttr(
+                                   "scratch_elements",
+                                   b.getI64IntegerAttr(buffer.size("guard")))},
                                "bf16-panel-guard")
                             ->getResult(0);
                     Value bothOk = b.create<arith::AndIOp>(loc, okL, okR);
@@ -3830,7 +3816,8 @@ struct MatrixLowerer {
           } else if (writeback == "pitched-dma") {
             for (auto &ep : epilogue) {
               if (ep.kind == "add_columns") {
-                if (p.stride(ep.bias, 0) == 1) {
+                if (buffer.hasLayout("linear_bias_" +
+                                     std::to_string(p.slot(ep.bias)))) {
                   memcpy1D(biasBuf, globalPtr(ep.bias, {c}), nc, "GDRAM2NRAM");
                   sync("io");
                 } else {

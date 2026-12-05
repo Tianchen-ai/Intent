@@ -129,7 +129,7 @@ struct RowLowerer {
   const TargetProfile &profile;
   OpBuilder b;
   Location loc;
-  Buffers buffer{fn,b};
+  Buffers buffer{fn, b};
   DictionaryAttr layout;
   bool resident = false;
   bool independent = false;
@@ -177,13 +177,19 @@ struct RowLowerer {
   }
 
   void prepareHistogram() {
-    ticketCounts=buffer("ticket_counts");ticketBases=buffer("ticket_counts");ticketValues=buffer("ticket_values");
-    auto panel=layout.getAs<DenseI64ArrayAttr>("histogram_panel");
-    if(!panel)return;
-    auto bins=panel[1];
-    auto raw=buffer.type("histogram_raw").getElementType();
-    histogramRaw=buffer("histogram_raw",storageElemType(b.getContext(),raw));
-    histogramKeys=buffer("histogram_keys");histogramFilters=buffer("histogram_filters");histogramAxis=buffer("histogram_bins");
+    ticketCounts = buffer("ticket_counts");
+    ticketBases = buffer("ticket_counts");
+    ticketValues = buffer("ticket_values");
+    auto panel = layout.getAs<DenseI64ArrayAttr>("histogram_panel");
+    if (!panel)
+      return;
+    auto bins = panel[1];
+    auto raw = buffer.type("histogram_raw").getElementType();
+    histogramRaw =
+        buffer("histogram_raw", storageElemType(b.getContext(), raw));
+    histogramKeys = buffer("histogram_keys");
+    histogramFilters = buffer("histogram_filters");
+    histogramAxis = buffer("histogram_bins");
     forLoop(cI64(0), cI64(bins), cI64(1), [&](Value bin) {
       auto row = makeAddr(histogramAxis, {bin}, {cI64(32)}, 1);
       fillVec(row, cI64(32),
@@ -369,6 +375,11 @@ struct RowLowerer {
     return makeOp("nram_ptr", {storage, byteOffset},
                   {ptrType(b.getContext(), elemTy, 1)})
         ->getResult(0);
+  }
+  Value tailScratch(Operation &op, Type element) {
+    auto scale = op.getAttrOfType<IntegerAttr>("dsa.scratch_tail").getInt();
+    auto size = b.create<arith::MulIOp>(loc, symP, cI64(scale));
+    return nramAt(element, b.create<arith::SubIOp>(loc, symBytes, size));
   }
   Value phaseByteOffset(DenseI64ArrayAttr parts, int64_t groupedShift = 0) {
     Value gTerm = cI64((parts[0] + groupedShift) * depth);
@@ -678,22 +689,22 @@ struct RowLowerer {
     Value outerStride = getIdx("outer_pitch") < 0
                             ? cI64(0)
                             : viewStride(view, getIdx("outer_pitch"));
-    int64_t elemBytes = llvm::divideCeil(
-        cast<MemRefType>(view.getType()).getElementTypeBitWidth(), 8u);
 
     // For complete tiles starting on a member boundary, all source runs
     // have the same length. Lower the entire rectangle to one strided DMA.
-    if(auto rectangular=op.getAttrOfType<StringAttr>("dsa.full_transfer")) {
-      Value base=buildSlabPtr(op,first,view,rowIdx,col);
-      Value runs=b.create<arith::DivSIOp>(loc,live,extent);
-      if(rectangular=="pitched"){
-        Value repeats=b.create<arith::SubIOp>(loc,runs,cI64(1));
-        memcpy2D(load?local:base,load?base:local,extent,load?extent:outerStride,load?outerStride:extent,repeats,
-                 load?"GDRAM2NRAM":"NRAM2GDRAM",load && async);
-      }else{
-        forLoop(cI64(0),runs,cI64(1),[&](Value i){
-          auto dst=makeAddr(local,{i},{extent},1);auto index=b.create<arith::MulIOp>(loc,i,outerStride);
-          fillVec(dst,extent,loadAt(base,index));
+    if (auto rectangular = op.getAttrOfType<StringAttr>("dsa.full_transfer")) {
+      Value base = buildSlabPtr(op, first, view, rowIdx, col);
+      Value runs = b.create<arith::DivSIOp>(loc, live, extent);
+      if (rectangular == "pitched") {
+        Value repeats = b.create<arith::SubIOp>(loc, runs, cI64(1));
+        memcpy2D(load ? local : base, load ? base : local, extent,
+                 load ? extent : outerStride, load ? outerStride : extent,
+                 repeats, load ? "GDRAM2NRAM" : "NRAM2GDRAM", load && async);
+      } else {
+        forLoop(cI64(0), runs, cI64(1), [&](Value i) {
+          auto dst = makeAddr(local, {i}, {extent}, 1);
+          auto index = b.create<arith::MulIOp>(loc, i, outerStride);
+          fillVec(dst, extent, loadAt(base, index));
         });
       }
       return;
@@ -779,7 +790,7 @@ struct RowLowerer {
                                            outerStride, run);
         Value c5 = b.create<arith::CmpIOp>(
             loc, arith::CmpIPredicate::sle, outerStride,
-            cI64(2147483647LL / std::max<int64_t>(1, elemBytes)));
+            cI64(op.getAttrOfType<IntegerAttr>("dsa.max_dma_pitch").getInt()));
         Value canPitched = b.create<arith::AndIOp>(
             loc, c1,
             b.create<arith::AndIOp>(
@@ -835,32 +846,35 @@ struct RowLowerer {
                      Value count, Value live,
                      const llvm::DenseMap<Operation *, Value> &buffers) {
     llvm::DenseSet<Operation *> issued;
-    auto runs=fetch.getParentOp()->getAttrOfType<ArrayAttr>("dsa.dma_runs");
-    if(!runs || runs.empty())return issued;
-    SmallVector<Operation*> copies;
-    for(auto &op:fetch)copies.push_back(&op);
-    for(auto entry:runs) {
-      auto run=cast<DenseI64ArrayAttr>(entry); auto *first=copies[run[2]];
-      auto arg=cast<BlockArgument>(first->getOperand(0));
-        auto dPitch = b.create<arith::MulIOp>(
-            loc, symP,
-            b.create<arith::MulIOp>(loc, symEB, cI64(run[0])));
-        auto target = buffers.lookup(first);
-        forLoop(cI64(0), count, cI64(1), [&](Value member) {
-          Value ignored;
-          auto row = b.create<arith::AddIOp>(loc, row0, member);
-          Value global =
-              buildRowPtr(*first, 2, mapped.lookup(arg), row, col, ignored);
-          auto localRow = b.create<arith::AddIOp>(
-              loc, b.create<arith::MulIOp>(loc, slot, symEB), member);
-          Value dest = makeAddr(target, {localRow}, {symP}, 1);
-          memcpy2D(dest, global, live, dPitch, cI64(run[1]), cI64(run.size()-3),
-                   "GDRAM2NRAM",
-                   first->getAttrOfType<StringAttr>("bangc.primitive")
-                       .getValue()
-                       .ends_with("_async"));
-        });
-      for(auto index:run.asArrayRef().drop_front(2))issued.insert(copies[index]);
+    auto runs = fetch.getParentOp()->getAttrOfType<ArrayAttr>("dsa.dma_runs");
+    if (!runs || runs.empty())
+      return issued;
+    SmallVector<Operation *> copies;
+    for (auto &op : fetch)
+      copies.push_back(&op);
+    for (auto entry : runs) {
+      auto run = cast<DenseI64ArrayAttr>(entry);
+      auto *first = copies[run[2]];
+      auto arg = cast<BlockArgument>(first->getOperand(0));
+      auto dPitch = b.create<arith::MulIOp>(
+          loc, symP, b.create<arith::MulIOp>(loc, symEB, cI64(run[0])));
+      auto target = buffers.lookup(first);
+      forLoop(cI64(0), count, cI64(1), [&](Value member) {
+        Value ignored;
+        auto row = b.create<arith::AddIOp>(loc, row0, member);
+        Value global =
+            buildRowPtr(*first, 2, mapped.lookup(arg), row, col, ignored);
+        auto localRow = b.create<arith::AddIOp>(
+            loc, b.create<arith::MulIOp>(loc, slot, symEB), member);
+        Value dest = makeAddr(target, {localRow}, {symP}, 1);
+        memcpy2D(dest, global, live, dPitch, cI64(run[1]), cI64(run.size() - 3),
+                 "GDRAM2NRAM",
+                 first->getAttrOfType<StringAttr>("bangc.primitive")
+                     .getValue()
+                     .ends_with("_async"));
+      });
+      for (auto index : run.asArrayRef().drop_front(2))
+        issued.insert(copies[index]);
     }
     return issued;
   }
@@ -895,8 +909,6 @@ struct RowLowerer {
         StringRef prim =
             op.getAttrOfType<StringAttr>("bangc.primitive").getValue();
         bool async = prim.ends_with("_async");
-        int64_t elemBytes = llvm::divideCeil(
-            cast<MemRefType>(src.getType()).getElementTypeBitWidth(), 8u);
 
         auto emitPerRowGather = [&]() {
           forLoop(cI64(0), count, cI64(1), [&](Value j) {
@@ -946,8 +958,8 @@ struct RowLowerer {
                                              srcS1, cI64(1));
           Value c4 = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt,
                                              srcD0, cI64(0));
-          Value maxSpan =
-              cI64(0xffffffffLL / std::max<int64_t>(1, elemBytes));
+          Value maxSpan = cI64(
+              op.getAttrOfType<IntegerAttr>("dsa.max_index_span").getInt());
           Value prod = b.create<arith::MulIOp>(loc, srcS0, srcD0);
           Value c5 = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge,
                                              srcS0, cI64(0));
@@ -1034,7 +1046,8 @@ struct RowLowerer {
                                              outer, live);
           Value c4 = b.create<arith::CmpIOp>(
               loc, arith::CmpIPredicate::sle, outer,
-              cI64(2147483647LL / std::max<int64_t>(1, elemBytes)));
+              cI64(
+                  op.getAttrOfType<IntegerAttr>("dsa.max_dma_pitch").getInt()));
           Value baseCoord =
               axis == 0 ? row0 : b.create<arith::RemSIOp>(loc, row0, dim);
           Value wrap = b.create<arith::AddIOp>(loc, baseCoord, count);
@@ -1193,8 +1206,6 @@ struct RowLowerer {
                                  bool async) {
           StringRef prim =
               inst.getAttrOfType<StringAttr>("bangc.primitive").getValue();
-          int64_t elemBytes = llvm::divideCeil(
-              cast<MemRefType>(ptr.getType()).getElementTypeBitWidth(), 8u);
           if (prim == "segmented_slab_write") {
             Value rIdx = b.create<arith::AddIOp>(loc, row0, j);
             emitSlabTransfer(inst, 3, ptr, src, rIdx, col, live, false);
@@ -1243,7 +1254,8 @@ struct RowLowerer {
                                           members),
                   b.create<arith::CmpIOp>(
                       loc, arith::CmpIPredicate::sle, outS0,
-                      cI64(2147483647LL / std::max<int64_t>(1, elemBytes))));
+                      cI64(inst.getAttrOfType<IntegerAttr>("dsa.max_dma_pitch")
+                               .getInt())));
               Value canTrans = b.create<arith::AndIOp>(
                   loc, ebAligned,
                   b.create<arith::AndIOp>(
@@ -1299,7 +1311,8 @@ struct RowLowerer {
                                                stride, live);
             Value c4 = b.create<arith::CmpIOp>(
                 loc, arith::CmpIPredicate::sle, stride,
-                cI64(2147483647LL / std::max<int64_t>(1, elemBytes)));
+                cI64(inst.getAttrOfType<IntegerAttr>("dsa.max_dma_pitch")
+                         .getInt()));
             Value baseCoord =
                 axis == 0 ? rIdx0 : b.create<arith::RemSIOp>(loc, rIdx0, dim);
             Value wrap = b.create<arith::AddIOp>(loc, baseCoord, members);
@@ -1513,9 +1526,7 @@ struct RowLowerer {
             Value prefix = getVal(inst.getOperand(6));
             Value payload = getVal(inst.getOperand(7));
             int32_t fillVal = inst.getAttrOfType<IntegerAttr>("fill").getInt();
-            Value pBytes = b.create<arith::MulIOp>(loc, symP, cI64(4));
-            Value packedBuf = nramAt(
-                b.getI32Type(), b.create<arith::SubIOp>(loc, symBytes, pBytes));
+            Value packedBuf = tailScratch(inst, b.getI32Type());
             Value hasElem = b.create<arith::CmpIOp>(
                 loc, arith::CmpIPredicate::sgt, live, cI64(0));
             Value totalCnt;
@@ -1761,10 +1772,11 @@ struct RowLowerer {
               auto off = inst.getAttrOfType<DenseI64ArrayAttr>("dsa.scratch");
               Value mask =
                   nramAt(b.getI32Type(), phaseByteOffset(off, groupedShift));
-              Value scratch = nramAt(
-                  b.getI32Type(),
-                  phaseByteOffset(b.getDenseI64ArrayAttr({off[0], off[1] + 4}),
-                                  groupedShift));
+              Value scratch =
+                  nramAt(b.getI32Type(),
+                         phaseByteOffset(inst.getAttrOfType<DenseI64ArrayAttr>(
+                                             "dsa.compare_scratch"),
+                                         groupedShift));
               makeOp("vec_cmpf_mask",
                      {mask, scratch, getVal(inst.getOperand(0)),
                       getVal(inst.getOperand(1)), lanes},
@@ -1835,10 +1847,7 @@ struct RowLowerer {
               Value base = getVal(inst.getOperand(0));
               Value keys = getVal(inst.getOperand(1));
               Value deltaVal = getVal(inst.getOperand(2));
-              Value twoPBytes = b.create<arith::MulIOp>(loc, symP, cI64(8));
-              Value deltaBuf = nramAt(
-                  b.getI32Type(),
-                  b.create<arith::SubIOp>(loc, symBytes, twoPBytes));
+              Value deltaBuf = tailScratch(inst, b.getI32Type());
               Value oldBuf = makeAddr(deltaBuf, {symP}, {cI64(1)}, 1);
               storeAt(deltaBuf, cI64(0), deltaVal);
               Value s0 = viewStride(base, 0);
@@ -1861,14 +1870,9 @@ struct RowLowerer {
             if (prim == "private_bin_count" || prim == "vector_sum_columns") {
               Value ptr = getVal(inst.getOperand(0));
               Type inElem = cast<MemRefType>(ptr.getType()).getElementType();
-              int64_t inBytes =
-                  llvm::divideCeil(inElem.getIntOrFloatBitWidth(), 8u);
               int64_t extent =
                   inst.getAttrOfType<IntegerAttr>("extent").getInt();
-              Value panelOff = b.create<arith::SubIOp>(
-                  loc, symBytes,
-                  b.create<arith::MulIOp>(loc, symP, cI64(inBytes)));
-              Value panel = nramAt(inElem, panelOff);
+              Value panel = tailScratch(inst, inElem);
               fillVec(dst, lanes, cI32(0));
               if (prim == "private_bin_count") {
                 int64_t span =
@@ -1968,10 +1972,7 @@ struct RowLowerer {
                   loadAt(makeAddr(offsetView, {rIdx1}, {offS0}, 0), cI64(0)));
               int64_t pm =
                   inst.getAttrOfType<IntegerAttr>("dsa.panel_members").getInt();
-              Value panelOff = b.create<arith::SubIOp>(
-                  loc, symBytes,
-                  b.create<arith::MulIOp>(loc, symP, cI64(pm * 4)));
-              Value panel = nramAt(b.getF32Type(), panelOff);
+              Value panel = tailScratch(inst, b.getF32Type());
               fillVec(dst, lanes, cF32(0.0f));
               Value vS0 = viewStride(vView, 0), vS1 = viewStride(vView, 1);
               forLoop(a, lim, cI64(pm), [&](Value i) {
@@ -2199,7 +2200,7 @@ struct RowLowerer {
               auto *ctrOp = inst.getOperand(1).getDefiningOp();
               if (ctrOp &&
                   ctrOp->getName().getStringRef() == "block.linear_index") {
-                int64_t alignedR=buffer.extent("random_scratch");
+                int64_t alignedR = buffer.extent("random_scratch");
                 Value scOff =
                     b.create<arith::SubIOp>(loc, symBytes, cI64(alignedR));
                 Value scPtr = nramAt(b.getI32Type(), scOff);
@@ -3143,7 +3144,8 @@ struct RowLowerer {
         continue;
       auto elements = span.getInt();
       Type elem = cast<MemRefType>(arg.getType()).getElementType();
-      Value local=buffer("broadcast_"+std::to_string(arg.getArgNumber()),storageElemType(b.getContext(),elem));
+      Value local = buffer("broadcast_" + std::to_string(arg.getArgNumber()),
+                           storageElemType(b.getContext(), elem));
       memcpy1D(local, arg, cI64(elements), "GDRAM2NRAM", true);
       localBroadcasts[arg] = local;
     }
@@ -3151,7 +3153,9 @@ struct RowLowerer {
       sync("io");
 
     if (auto spec = layout.getAs<DenseI64ArrayAttr>("segment_gather")) {
-      segmentTable=buffer("segment_table");segmentOffsets=buffer("segment_offsets");segmentScratch=buffer("segment_scratch");
+      segmentTable = buffer("segment_table");
+      segmentOffsets = buffer("segment_offsets");
+      segmentScratch = buffer("segment_scratch");
       for (auto *root : oldOps)
         root->walk([&](Operation *op) {
           if (op->getName().getStringRef() == "block.segment_fold") {

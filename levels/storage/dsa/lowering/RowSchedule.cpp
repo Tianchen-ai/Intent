@@ -89,6 +89,14 @@ LogicalResult phaseOffsets(func::FuncOp f, const LocalSupply &supply,
       auto resTy = o.getNumResults() == 1
                        ? dyn_cast<RankedTensorType>(o.getResult(0).getType())
                        : RankedTensorType{};
+      int64_t tail = tailScratchPerColumn(o, supply);
+      if (tail) {
+        auto width = b.getI64IntegerAttr(tail);
+        if (install)
+          o.setAttr("dsa.scratch_tail", width);
+        if (o.getAttr("dsa.scratch_tail") != width)
+          return WalkResult::interrupt();
+      }
       if (supply.approxScratch &&
           f->getAttrOfType<DictionaryAttr>("dsa.layout")
               .contains("approximate_math") &&
@@ -101,6 +109,10 @@ LogicalResult phaseOffsets(func::FuncOp f, const LocalSupply &supply,
         if (o.getAttr("dsa.scan_scratch") != addr)
           return WalkResult::interrupt();
       }
+      if (code == "block.gt" && resTy && resTy.getRank() == 2 &&
+          o.getOperand(1).getType().isF32() &&
+          !attach(o, "dsa.compare_scratch", grouped, local + sizeof(int32_t)))
+        return WalkResult::interrupt();
       if ((code == "block.gt" && resTy && resTy.getRank() == 2 &&
            o.getOperand(1).getType().isF32()) ||
           (code == "block.select" && resTy && resTy.getRank() == 2 &&
@@ -393,7 +405,8 @@ LogicalResult rowSchedule(func::FuncOp fn,
   });
   if (status.wasInterrupted())
     return failure();
-  if(failed(rowSweeps(fn,facts,install)))return failure();
-  return bindRowTransfers(fn,facts,install);
+  if (failed(rowSweeps(fn, facts, install)))
+    return failure();
+  return bindRowTransfers(fn, facts, install);
 }
 } // namespace intentdsl::dsa

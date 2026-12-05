@@ -458,7 +458,8 @@ void matrixSupply(Unit &u) {
     if (failed(dsa::scheduleMatrixPanels(
             a, *panel, *p.services.get<dsa::MatrixStorage>(), true)))
       return llvm::createStringError("cannot schedule matrix transfers");
-    if(failed(dsa::bindLocalMemory(a.fn,p,true)))return llvm::createStringError("invalid matrix buffers");
+    if (failed(dsa::bindLocalMemory(a.fn, p, true)))
+      return llvm::createStringError("invalid matrix buffers");
     op->removeAttr("dsa.matrix_choice");
     return llvm::Error::success();
   };

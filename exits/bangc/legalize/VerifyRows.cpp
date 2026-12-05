@@ -134,38 +134,51 @@ LogicalResult verifyAbi(func::FuncOp fn) {
 // The storage boundary has checked the footprint. Here check only that the
 // terminal declarations implement the supplied memref types and multiplicities.
 static LogicalResult verifyBufferBindings(func::FuncOp fn) {
-  auto plan=fn->getAttrOfType<DictionaryAttr>("dsa.buffers");
-  if(!plan)return fn.emitError("missing supplied buffer types");
-  DenseMap<Attribute,int64_t> bound;
-  auto walk=fn.walk([&](Operation *op) {
-    auto name=op->getName().getStringRef();
+  auto plan = fn->getAttrOfType<DictionaryAttr>("dsa.buffers");
+  if (!plan)
+    return fn.emitError("missing supplied buffer types");
+  DenseMap<Attribute, int64_t> bound;
+  auto walk = fn.walk([&](Operation *op) {
+    auto name = op->getName().getStringRef();
     StringRef space;
-    if(name=="bangc_src.nram_buffer")space="private";
-    else if(name=="bangc_src.wram_buffer")space="weights";
-    else if(name=="bangc_src.sram_buffer")space="shared";
-    else return WalkResult::advance();
-    auto role=op->getAttrOfType<StringAttr>("dsa.buffer");
-    auto attr=role?plan.getAs<TypeAttr>(role.getValue()):TypeAttr{};
-    auto type=attr?dyn_cast<MemRefType>(attr.getValue()):MemRefType{};
-    auto elements=op->getAttrOfType<IntegerAttr>("elements");
-    auto actual=dyn_cast<MemRefType>(op->getResult(0).getType());
-    if(!type || type.getRank()!=2 || !actual || !elements ||
-       type.getMemorySpace()!=StringAttr::get(fn.getContext(),space) ||
-       elements.getInt()!=type.getDimSize(1) ||
-       !(actual.getElementType()==type.getElementType() ||
-         (isa<IntegerType>(actual.getElementType()) && isa<IntegerType>(type.getElementType()) &&
-          actual.getElementTypeBitWidth()==type.getElementTypeBitWidth())) ||
-       ++bound[role]>type.getDimSize(0)) {
-      op->emitError("declaration disagrees with supplied buffer ")<<role;
+    if (name == "bangc_src.nram_buffer")
+      space = "private";
+    else if (name == "bangc_src.wram_buffer")
+      space = "weights";
+    else if (name == "bangc_src.sram_buffer")
+      space = "shared";
+    else
+      return WalkResult::advance();
+    auto role = op->getAttrOfType<StringAttr>("dsa.buffer");
+    auto attr = role ? plan.getAs<TypeAttr>(role.getValue()) : TypeAttr{};
+    auto type = attr ? dyn_cast<MemRefType>(attr.getValue()) : MemRefType{};
+    auto elements = op->getAttrOfType<IntegerAttr>("elements");
+    auto actual = dyn_cast<MemRefType>(op->getResult(0).getType());
+    if (!type || type.getRank() != 2 || !actual || !elements ||
+        type.getMemorySpace() != StringAttr::get(fn.getContext(), space) ||
+        actual.getMemorySpaceAsInt() != (space == "private"   ? 1u
+                                         : space == "weights" ? 3u
+                                                              : 4u) ||
+        elements.getInt() != type.getDimSize(1) ||
+        !(actual.getElementType() == type.getElementType() ||
+          (isa<IntegerType>(actual.getElementType()) &&
+           isa<IntegerType>(type.getElementType()) &&
+           actual.getElementTypeBitWidth() == type.getElementTypeBitWidth())) ||
+        ++bound[role] > type.getDimSize(0)) {
+      op->emitError("declaration disagrees with supplied buffer ") << role;
       return WalkResult::interrupt();
     }
     return WalkResult::advance();
   });
-  if(walk.wasInterrupted())return failure();
-  for(auto entry:plan) {
-    auto type=cast<MemRefType>(cast<TypeAttr>(entry.getValue()).getValue());
-    if(bound.lookup(entry.getName())!=type.getDimSize(0))
-      return fn.emitError("missing declaration of supplied buffer ")<<entry.getName();
+  if (walk.wasInterrupted())
+    return failure();
+  for (auto entry : plan) {
+    auto attr = dyn_cast<TypeAttr>(entry.getValue());
+    auto type = attr ? dyn_cast<MemRefType>(attr.getValue()) : MemRefType{};
+    if (!type || type.getRank() != 2 ||
+        bound.lookup(entry.getName()) != type.getDimSize(0))
+      return fn.emitError("missing declaration of supplied buffer ")
+             << entry.getName();
   }
   return success();
 }
@@ -208,7 +221,8 @@ LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
     return fn.emitError(
         "BANG C package disagrees with verified ABI or specialization rows");
 
-  if (failed(verifyBufferBindings(fn))) return failure();
+  if (failed(verifyBufferBindings(fn)))
+    return failure();
   compilerinfra::IntegerRangeContext rangeCtx(fn.getOperation());
   std::set<std::string> declaredResources, requiredResources;
   bool walkFailed = m.walk([&](Operation *op) {
@@ -295,10 +309,12 @@ LogicalResult verifyCallableMatrix(ModuleOp m, const TargetProfile &profile) {
   auto tasks = prog.getAttrOfType<IntegerAttr>("participants");
   auto scratch = prog.getAttrOfType<IntegerAttr>("scratch_bytes");
   if (!bm || !bn || !bk || !extents || extents.size() != 4 || !tasks ||
-      !scratch || tasks.getInt() < 1 || scratch.getInt()<0)
+      !scratch || bm.getInt() < 1 || bn.getInt() < 1 || bk.getInt() < 1 ||
+      tasks.getInt() < 1 || scratch.getInt() < 0)
     return prog.emitError("invalid matrix tile or launch parameters");
 
-  if (failed(verifyBufferBindings(fn)))return failure();
+  if (failed(verifyBufferBindings(fn)))
+    return failure();
   compilerinfra::IntegerRangeContext rangeCtx(fn.getOperation());
   std::set<std::string> declaredResources, requiredResources;
   bool walkFailed = m.walk([&](Operation *op) {
@@ -417,13 +433,12 @@ LogicalResult verifyCallableOrdered(ModuleOp m, const TargetProfile &profile) {
   auto owners = prog.getAttrOfType<IntegerAttr>("owners");
   auto tasks = prog.getAttrOfType<IntegerAttr>("participants");
   auto ownerBytes = prog.getAttrOfType<IntegerAttr>("owner_bytes");
-  if (!tile || !owners || !tasks || !ownerBytes ||
-      tile.getInt() < 1 || owners.getInt() < 0 || tasks.getInt() < 1 ||
-      ownerBytes.getInt() < 0)
-    return prog.emitError(
-        "invalid ordered owner launch parameters");
+  if (!tile || !owners || !tasks || !ownerBytes || tile.getInt() < 1 ||
+      owners.getInt() < 0 || tasks.getInt() < 1 || ownerBytes.getInt() < 0)
+    return prog.emitError("invalid ordered owner launch parameters");
 
-  if (failed(verifyBufferBindings(fn)))return failure();
+  if (failed(verifyBufferBindings(fn)))
+    return failure();
   compilerinfra::IntegerRangeContext rangeCtx(fn.getOperation());
   std::set<std::string> declaredResources, requiredResources;
   bool walkFailed = m.walk([&](Operation *op) {

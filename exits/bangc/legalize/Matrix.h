@@ -29,10 +29,9 @@ inline mlir::LogicalResult bindMatrix(mlir::func::FuncOp fn, unsigned phase,
       return setup.emitError("missing matrix queue entry");
     return success();
   }
-  auto ms = profile.services.get<intentdsl::dsa::MatrixStorage>();
-  auto attr = setup.getAttrOfType<StringAttr>("placement");
-  StringRef placement = attr ? attr.getValue() : ms->panelPlacement(
-      p, setup.getAttrOfType<IntegerAttr>("participants").getInt(), *ms);
+  auto placement = setup.getAttrOfType<StringAttr>("placement");
+  if (!placement)
+    return setup.emitError("missing DSA panel placement");
   bool isClusterTile = placement == "shared-tile";
   bool shared = isClusterTile || placement == "shared-lhs";
   StringRef spaceName = shared ? "cluster.sram" : "private.nram";
