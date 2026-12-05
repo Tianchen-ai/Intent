@@ -4056,9 +4056,8 @@ struct ProductPanel {
   }
 };
 
-LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body, int64_t tokens,
-                                const intentdsl::CallFacts &facts) {
-  auto panelPlan = intentdsl::cpu::analyzeFoldProductsPanel(l.space, l.fn, facts);
+LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body, int64_t tokens) {
+  auto panelPlan = intentdsl::cpu::readFoldProductPanels(l.space);
   if (!panelPlan)
     return l.space.emitError("cannot realize the selected fold panel");
   auto &p = panelPlan->base;
@@ -4188,7 +4187,6 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body, int64_t tokens,
 LogicalResult lowerWeftOrdered(func::FuncOp fn,
                                const intentdsl::CallFacts &facts, bool rvv) {
   auto &task = fn.front().front();
-  intentdsl::cpu::lowerColumnPartition(fn);
   auto &space = task.getRegion(0).front().front();
   auto privateColumns =
       space.getAttrOfType<DenseI64ArrayAttr>("cpu.private_columns");
@@ -4203,7 +4201,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     return fn.emitError() << llvm::toString(parsedAbi.takeError());
   const auto &abi = *parsedAbi->getAsArray();
 
-  int64_t owners = space.getAttrOfType<IntegerAttr>("cpu.owners").getInt();
+  auto partitions = space.getAttrOfType<IntegerAttr>("cpu.column_partitions");
+  int64_t owners = partitions ? partitions.getInt() : space.getAttrOfType<IntegerAttr>("cpu.owners").getInt();
   int64_t grain = space.getAttrOfType<IntegerAttr>("cpu.grain").getInt();
   auto bAttr = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
   if (!bAttr || bAttr.getInt() < 1)
@@ -5269,7 +5268,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   }
 
   LogicalResult bodyStatus =
-      foldTile ? lowerFoldProducts(lowerer, srcBb, foldTile[1], facts)
+      foldTile ? lowerFoldProducts(lowerer, srcBb, foldTile[1])
       : useTiled2D
           ? lowerer.lowerTiledTwoPassBody(srcBb, tiledPlan, iotaOwn64,
                                           iotaTok64, qSlotOff, tileSlotOff)

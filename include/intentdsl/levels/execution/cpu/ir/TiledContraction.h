@@ -31,8 +31,7 @@ struct FoldProductsPanelPlan {
 };
 
 std::optional<FoldProductsPanelPlan>
-analyzeFoldProductsPanel(mlir::Operation &space, mlir::func::FuncOp fn,
-                         const CallFacts &facts);
+readFoldProductPanels(mlir::Operation &space);
 
 struct SharedTiledTwoPassPlan {
   int64_t tokenTile = 0;

@@ -3237,7 +3237,7 @@ struct RowLowerer {
               unsigned offIdx = slotIndex(singleFeatSeg->getOperand(0));
               Type fElem = slots[fIdx].elemTy;
               int64_t knownCols = -1;
-              if (auto kc = task.getAttrOfType<IntegerAttr>("mojo_row.known_cols"))
+              if (auto kc = task.getAttrOfType<IntegerAttr>("cpu.row_columns"); kc && !fn->hasAttr("kir.owner_axis"))
                 knownCols = kc.getInt();
               int segK = (knownCols >= 8 * w && knownCols % (8 * w) == 0 &&
                           knownCols <= 16 * w)
@@ -4031,7 +4031,7 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
     int64_t chunkSize = 1;
     if (dynChunks) {
       int64_t knownRows = -1;
-      if (auto kr = task.getAttrOfType<IntegerAttr>("mojo_row.known_rows"))
+      if (auto kr = task.getAttrOfType<IntegerAttr>("cpu.row_count"))
         knownRows = kr.getInt();
       int64_t repGrain = 1;
       if (rowsAttr && !rowsAttr.empty())

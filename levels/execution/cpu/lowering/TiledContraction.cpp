@@ -34,14 +34,9 @@ bool isOneFloatConstVal(Value v) {
 }
 } // namespace
 
-std::optional<FoldProductsPanelPlan>
-analyzeFoldProductsPanel(Operation &space, func::FuncOp fn,
-                         const CallFacts &facts) {
-  auto base = kir::foldProducts(space, fn, facts);
-  if (!base)
-    return std::nullopt;
+static std::optional<FoldProductsPanelPlan> panelOperands(kir::FoldProducts base) {
   FoldProductsPanelPlan out;
-  out.base = std::move(*base);
+  out.base = std::move(base);
   for (Operation *prodOp : out.base.products) {
     Operation *mul = prodOp->getOperand(0).getDefiningOp();
     if (!mul || mul->getNumOperands() != 2)
@@ -85,6 +80,37 @@ analyzeFoldProductsPanel(Operation &space, func::FuncOp fn,
     out.accumulators.push_back(at);
   }
   return out;
+}
+
+std::optional<FoldProductsPanelPlan> readFoldProductPanels(Operation &space) {
+  Block &body = space.getRegion(0).front();
+  for (auto loop : body.getOps<scf::ForOp>()) {
+    auto desc = loop->getAttrOfType<DictionaryAttr>("cpu.product_panel");
+    if (!desc)
+      continue;
+    kir::FoldProducts base{};
+    base.loop = loop;
+    base.owner = body.getArguments().back();
+    base.steps = desc.getAs<IntegerAttr>("steps").getInt();
+    base.depth = desc.getAs<IntegerAttr>("depth").getInt();
+    base.prefix = bool(desc.get("prefix"));
+    base.monotoneBound = bool(desc.get("monotone"));
+    base.nativeBf16 = desc.getAs<TypeAttr>("element").getValue().isBF16();
+    for (Operation &op : body)
+      if (op.hasAttr("cpu.panel_bound"))
+        base.boundOps.push_back(&op);
+    for (Operation &op : *loop.getBody())
+      if (op.hasAttr("cpu.score_slot"))
+        base.products.push_back(&op);
+    if (base.products.empty())
+      return std::nullopt;
+    llvm::sort(base.products, [](Operation *a, Operation *b) {
+      return a->getAttrOfType<IntegerAttr>("cpu.score_slot").getInt() <
+             b->getAttrOfType<IntegerAttr>("cpu.score_slot").getInt();
+    });
+    return panelOperands(std::move(base));
+  }
+  return std::nullopt;
 }
 
 bool matchTiledTwoPassContraction(
@@ -1194,8 +1220,25 @@ struct TiledOnlineContractionPass
       space.removeAttr("cpu.tiled_online");
 
       if (space.hasAttr("cpu.fold_panel")) {
-        if (analyzeFoldProductsPanel(space, fn, facts))
-          space.setAttr("cpu.tiled_online", b.getUnitAttr());
+        auto base = kir::foldProducts(space, fn, facts);
+        auto panel = base ? panelOperands(std::move(*base)) : std::nullopt;
+        if (!panel)
+          continue;
+        auto &p = panel->base;
+        NamedAttrList attrs;
+        attrs.set("depth", b.getI64IntegerAttr(p.depth));
+        attrs.set("steps", b.getI64IntegerAttr(p.steps));
+        attrs.set("element", TypeAttr::get(p.nativeBf16 ? Type(b.getBF16Type()) : Type(b.getF16Type())));
+        if (p.prefix)
+          attrs.set("prefix", b.getUnitAttr());
+        if (p.monotoneBound)
+          attrs.set("monotone", b.getUnitAttr());
+        p.loop->setAttr("cpu.product_panel", attrs.getDictionary(b.getContext()));
+        for (auto *bound : p.boundOps)
+          bound->setAttr("cpu.panel_bound", b.getUnitAttr());
+        for (auto [i, dot] : llvm::enumerate(p.products))
+          dot->setAttr("cpu.score_slot", b.getI64IntegerAttr(i));
+        space.setAttr("cpu.tiled_online", b.getUnitAttr());
         continue;
       }
 

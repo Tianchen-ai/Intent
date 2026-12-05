@@ -904,72 +904,22 @@ struct RowTaskBuilder {
         redOps.push_back(sw.anchor);
     }
 
-    constexpr int kSegVec = 8;
-    auto canVecGatherOp = [&](Operation &segOp, int64_t width) -> bool {
-      if (segOp.getName().stripDialect() != "ordered_sum" ||
-          segOp.getNumRegions() != 1 || segOp.getRegion(0).empty())
-        return false;
-      auto &segBb = segOp.getRegion(0).front();
-      llvm::DenseSet<Value> vecVals;
-      vecVals.insert(segBb.getArgument(0));
-      for (Operation &scOp : segBb) {
-        StringRef scCode = scOp.getName().stripDialect();
-        if (scCode == "term")
-          return vecVals.contains(scOp.getOperand(0));
-        if (scCode == "member_load") {
-          if (scOp.getNumOperands() != 2)
-            return false;
-          auto vt = dyn_cast<MemRefType>(scOp.getOperand(0).getType());
-          auto ba = dyn_cast<BlockArgument>(scOp.getOperand(0));
-          if (!vt || vt.getRank() != 1 || !ba)
-            return false;
-          unsigned slot = ba.getArgNumber() - 1;
-          if (slotFacts[slot].indirectExtents.size() != 1 ||
-              slotFacts[slot].indirectExtents[0] <= width)
-            return false;
-          Value cVal = scOp.getOperand(1);
-          if (cVal != segBb.getArgument(0) && !vecVals.contains(cVal))
-            return false;
-          if (cVal != segBb.getArgument(0) &&
-              !cVal.getType().isInteger(32) && !cVal.getType().isInteger(64))
-            return false;
-          vecVals.insert(scOp.getResult(0));
-        } else if (scCode == "cast") {
-          if (!vecVals.contains(scOp.getOperand(0)))
-            return false;
-          vecVals.insert(scOp.getResult(0));
-        } else if (scCode == "mul" || scCode == "add") {
-          if (!scOp.getResult(0).getType().isF32())
-            return false;
-          vecVals.insert(scOp.getResult(0));
-        } else {
-          return false;
-        }
-      }
-      return false;
-    };
-
     if (!publish && !moments && !scalarRed && scanInits.empty() &&
         sw.writes.size() == 1) {
-      int segCnt = 0;
       Operation *onlySeg = nullptr;
-      for (Operation *opPtr : ops) {
-        StringRef n = opPtr->getName().stripDialect();
-        if (n == "write" || n == "write_owner")
+      for (auto *producer : ops) {
+        if (producer->getName().stripDialect() == "write" ||
+            producer->getName().stripDialect() == "write_owner")
           continue;
-        ++segCnt;
-        onlySeg = opPtr;
-      }
-      int64_t segVec = kSegVec;
-      if (segCnt == 1 && onlySeg) {
-        const bool reassocSeg =
-            intentdsl::kir::hasFastMath(onlySeg, arith::FastMathFlags::reassoc);
-        if (reassocSeg) {
-          if (auto swAttr = task.getAttrOfType<IntegerAttr>("cpu.segment_width"))
-            segVec = swAttr.getInt();
+        if (onlySeg) {
+          onlySeg = nullptr;
+          break;
         }
+        onlySeg = producer;
       }
-      if (segCnt == 1 && onlySeg && canVecGatherOp(*onlySeg, segVec)) {
+      auto width = onlySeg ? onlySeg->getAttrOfType<IntegerAttr>("cpu.gather_lanes") : IntegerAttr{};
+      if (width) {
+        int64_t segVec = width.getInt();
         Operation &op = *onlySeg;
         const bool reassocSeg =
             intentdsl::kir::hasFastMath(&op, arith::FastMathFlags::reassoc);
@@ -1922,56 +1872,6 @@ struct RowTaskBuilder {
     return success();
   }
 };
-bool dependsOn(Value v, Value target) {
-  if (v == target)
-    return true;
-  if (Operation *def = v.getDefiningOp()) {
-    for (Value opnd : def->getOperands())
-      if (dependsOn(opnd, target))
-        return true;
-  }
-  return false;
-}
-
-bool canVectorizeSegmentSweep(Operation &task, ArrayRef<Operation *> ops) {
-  int64_t domArg = task.getAttrOfType<IntegerAttr>("domain_arg").getInt();
-  if (cast<MemRefType>(task.getOperand(domArg).getType()).getRank() < 2)
-    return false;
-  for (Operation *opPtr : ops) {
-    if (opPtr->getName().stripDialect() != "ordered_sum")
-      continue;
-    if (opPtr->getNumRegions() != 1 || opPtr->getRegion(0).empty())
-      return false;
-    Block &segBb = opPtr->getRegion(0).front();
-    if (segBb.getNumArguments() != 2)
-      return false;
-    Value colArg = segBb.getArgument(1);
-    for (Operation *user : colArg.getUsers())
-      if (user->getBlock() != &segBb ||
-          user->getName().stripDialect() != "member_load")
-        return false;
-    for (Operation &scOp : segBb) {
-      if (scOp.getName().stripDialect() != "member_load")
-        continue;
-      auto vt = cast<MemRefType>(scOp.getOperand(0).getType());
-      auto coords = scOp.getOperands().drop_front();
-      if (coords.empty())
-        return false;
-      if (coords.back() == colArg) {
-        if (vt.getRank() != 2)
-          return false;
-        for (Value c : coords.drop_back())
-          if (dependsOn(c, colArg))
-            return false;
-      } else {
-        for (Value c : coords)
-          if (dependsOn(c, colArg))
-            return false;
-      }
-    }
-  }
-  return true;
-}
 } // namespace
 
 LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
@@ -2478,23 +2378,14 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
       }
     }
   } else {
-    SmallVector<Operation *> allOps, writes, ownedWrites;
-    bool hasSpecialSweep = false;
-    for (Operation &op : bb.without_terminator()) {
+    SmallVector<Operation *> allOps;
+    for (auto &op : bb.without_terminator())
       allOps.push_back(&op);
-      StringRef n = op.getName().stripDialect();
-      if (n == "write")
-        writes.push_back(&op);
-      else if (n == "write_owner")
-        ownedWrites.push_back(&op);
-      else if (n == "ordered_sum" || n == "segment_length" ||
-               n == "scan_sum" || n == "count_keys" || n == "column_sum" ||
-               n == "gather_row")
-        hasSpecialSweep = true;
-    }
-
     auto plan = intentdsl::cpu::readRowSchedule(task);
     if (failed(plan)) return failure();
+    auto &writes = plan->writes;
+    auto &ownedWrites = plan->ownerWrites;
+    bool hasSpecialSweep = task.hasAttr("cpu.irregular_sweep");
     auto &redStages = plan->stages;
     auto &cachedCut = plan->cached;
     int64_t staticInnerCols = plan->columns;
@@ -3857,7 +3748,9 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
         }
 
         if (scalarMembers || sw.prefixCarry || whole ||
-            (sw.segmentLoop && !canVectorizeSegmentSweep(task, subOps)))
+            (sw.segmentLoop && llvm::any_of(subOps, [](Operation *op) {
+               return op->getName().stripDialect() == "ordered_sum" && !op->hasAttr("cpu.feature_lanes");
+             })))
           return rb.emitScalarSweep(sw, subOps, rowIv);
 
         int axId = vecOwnerInner ? ownerVecAxisId : 2;
@@ -4058,83 +3951,15 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
           }
         }
       } else {
-        llvm::DenseSet<Operation *> doneReds, doneWrites;
-        auto writeReadyAndUsesRed = [&](Operation *w, bool &usesAnyRed) {
-          usesAnyRed = false;
-          llvm::DenseSet<Operation *> seen;
-          SmallVector<Operation *, 16> work;
-          if (auto *def = w->getOperand(2).getDefiningOp();
-              def && def->getBlock() == &bb)
-            work.push_back(def);
-          while (!work.empty()) {
-            Operation *cur = work.pop_back_val();
-            if (!seen.insert(cur).second)
-              continue;
-            if (intentdsl::cpu::isRowReduction(cur)) {
-              usesAnyRed = true;
-              if (!doneReds.contains(cur))
-                return false;
-              continue;
-            }
-            for (Value in : cur->getOperands())
-              if (auto *def = in.getDefiningOp(); def && def->getBlock() == &bb)
-                work.push_back(def);
-          }
-          return true;
-        };
-
-        const size_t maxFusedStores =
-            allOps.size() > 128
-                ? 1
-                : ((grouped && allOps.size() > 32) ? 2 : 4);
-        for (size_t sIdx = 0; sIdx < redStages.size(); ++sIdx) {
-          const auto &stage = redStages[sIdx];
-          if (failed(emitReductionStage(stage, {}, false)) ||
-              failed(emitAvailableScalars()))
-            return failure();
-          for (Operation *ro : stage)
-            doneReds.insert(ro);
-
-          if (redStages.size() > 1 && writes.size() > maxFusedStores &&
-              !hasSpecialSweep) {
-            SmallVector<Operation *, 4> ready;
-            for (Operation *w : writes) {
-              if (doneWrites.contains(w))
-                continue;
-              bool usesRed = false;
-              if (writeReadyAndUsesRed(w, usesRed) && usesRed)
-                ready.push_back(w);
-            }
-            for (size_t i = 0; i < ready.size(); i += maxFusedStores) {
-              auto chunk = ArrayRef<Operation *>(ready).slice(
-                  i, std::min(maxFusedStores, ready.size() - i));
-              if (failed(emitStoreSubset(chunk, false, {}, false)))
-                return failure();
-              for (Operation *cw : chunk)
-                doneWrites.insert(cw);
-            }
-          }
-        }
-
-        SmallVector<Operation *> remWrites;
-        for (Operation *w : writes)
-          if (!doneWrites.contains(w))
-            remWrites.push_back(w);
-        if (remWrites.empty()) {
-          if (failed(emitStoreSubset({}, true, {}, false)))
-            return failure();
-        } else if (remWrites.size() <= maxFusedStores || hasSpecialSweep) {
-          if (failed(emitStoreSubset(remWrites, true, {}, false)))
-            return failure();
-        } else {
-          if (failed(emitStoreSubset({}, true, {}, false)))
-            return failure();
-          for (size_t i = 0; i < remWrites.size(); i += maxFusedStores) {
-            auto chunk = ArrayRef<Operation *>(remWrites).slice(
-                i, std::min(maxFusedStores, remWrites.size() - i));
-            if (failed(emitStoreSubset(chunk, false, {}, false)))
+        size_t stage = 0;
+        for (const auto &publish : plan->publications) {
+          while (stage < publish.afterSweep) {
+            if (failed(emitReductionStage(redStages[stage++], {}, false)) ||
+                failed(emitAvailableScalars()))
               return failure();
           }
+          if (failed(emitStoreSubset(publish.writes, publish.owners, {}, false)))
+            return failure();
         }
       }
     }

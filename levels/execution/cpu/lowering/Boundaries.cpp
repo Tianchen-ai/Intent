@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/RowSchedule.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
@@ -338,6 +339,8 @@ struct ScheduleVectorLoops : PassWrapper<ScheduleVectorLoops, OperationPass<Modu
   intentdsl::cpu::RowMachine machine;
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
+      if (intentdsl::cpu::ownerTask(fn))
+        intentdsl::cpu::lowerColumnPartition(fn);
       intentdsl::cpu::scheduleRows(fn, facts, machine);
       intentdsl::cpu::schedulePanelMaps(fn);
     }

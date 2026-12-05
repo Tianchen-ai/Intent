@@ -3186,7 +3186,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   Location loc = space.getLoc();
   OpBuilder b(&fn.front().front());
 
-  int64_t owners = space.getAttrOfType<IntegerAttr>("cpu.owners").getInt();
+  auto partitions = space.getAttrOfType<IntegerAttr>("cpu.column_partitions");
+  int64_t owners = partitions ? partitions.getInt() : space.getAttrOfType<IntegerAttr>("cpu.owners").getInt();
   int64_t grain = space.getAttrOfType<IntegerAttr>("cpu.grain").getInt();
   int64_t batch = 1;
   if (auto bAttr = space.getAttrOfType<IntegerAttr>("cpu.owner_batch"))
@@ -3198,7 +3199,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
                       ? space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_panel")
                       : DenseI64ArrayAttr{};
   auto foldPlan =
-      foldTile ? intentdsl::cpu::analyzeFoldProductsPanel(space, fn, facts)
+      foldTile ? intentdsl::cpu::readFoldProductPanels(space)
                : std::nullopt;
   if (foldTile && !foldPlan)
     return space.emitError("invalid fold panel");

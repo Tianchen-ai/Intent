@@ -72,7 +72,7 @@ class Columns {
       if (fold) {
         if (auto fm = op->getAttr("fastmath"))
           physical->setAttr("fastmath", fm);
-        if (intentdsl::kir::contiguousFeatureRead(physical))
+        if (op->hasAttr("cpu.contiguous_feature"))
           physical->setAttr("feature_vector", b.getUnitAttr());
       }
       result = physical->getResult(0);
@@ -218,36 +218,17 @@ class Columns {
   }
 
 public:
-  static bool storeInterval(ArrayRef<Operation *> body, Operation *write) {
-    if (body.size() != 2 || body[1] != write ||
-        body[0]->getName().stripDialect() != "read" ||
-        write->getName().stripDialect() != "write" ||
-        write->getOperand(2) != body[0]->getResult(0))
-      return false;
-    auto src = cast<MemRefType>(body[0]->getOperand(0).getType());
-    auto dst = cast<MemRefType>(write->getOperand(0).getType());
-    return src.getRank() == 2 && dst.getRank() == 2 &&
-           src.getElementType() == dst.getElementType();
-  }
   Columns(Operation *op) : b(op), task(op), loc(op->getLoc()) {}
   LogicalResult run(int64_t lanes) {
     auto &bb = task->getRegion(0).front();
     SmallVector<Operation *> original;
     for (auto &op : bb.without_terminator())
       original.push_back(&op);
-    for (auto *op : original) {
-      if (op->getName().stripDialect() == "write") stores.push_back(op);
-      if (op->getName().stripDialect() == "write_owner") ownerStores.push_back(op);
-    }
     b.setInsertionPoint(&bb.back());
-    auto ordered = original;
-    std::stable_partition(ordered.begin(), ordered.end(), [](Operation *op) {
-      auto n = op->getName().stripDialect();
-      return n != "write" && n != "write_owner";
-    });
-
     auto plan = intentdsl::cpu::readRowSchedule(*task);
     if (failed(plan)) return failure();
+    stores.assign(plan->writes.begin(), plan->writes.end());
+    ownerStores.assign(plan->ownerWrites.begin(), plan->ownerWrites.end());
     auto &redStages = plan->stages;
     auto &cachedCut = plan->cached;
     size_t cacheStageIdx = redStages.empty() ? 0 : redStages.size() - 1;
@@ -290,45 +271,20 @@ public:
       return success();
     }
 
-    size_t stageCursor = 0;
-    for (auto *op : ordered) {
-      auto n = op->getName().stripDialect();
-      if (n == "write" && op != stores.front())
-        continue;
-      if (n == "write_owner")
-        continue;
-      if (intentdsl::cpu::isRowReduction(op)) {
-        if (stageCursor >= redStages.size() ||
-            redStages[stageCursor].front() != op)
-          continue;
-        auto &stage = redStages[stageCursor++];
-        auto *full = sweepGroup(stage, "full", {}, lanes, "", {}, {});
-        auto *done =
-            sweepGroup(stage, "tail", full->getResults(), 1, "", {}, {});
-        for (auto [idx, ro] : llvm::enumerate(stage))
-          reduced.map(ro->getResult(0), done->getResult(idx));
-        continue;
+    for (auto &stage : redStages) {
+      auto *full = sweepGroup(stage, "full", {}, lanes, "", {}, {});
+      auto *done = sweepGroup(stage, "tail", full->getResults(), 1, "", {}, {});
+      for (auto [idx, op] : llvm::enumerate(stage))
+        reduced.map(op->getResult(0), done->getResult(idx));
+    }
+    if (!stores.empty()) {
+      auto *op = stores.front();
+      if (auto interval = op->getAttrOfType<StringAttr>("cpu.store_range"))
+        sweep(op, interval.getValue(), {}, 1);
+      else {
+        auto full = sweep(op, "full", {}, lanes);
+        sweep(op, "tail", full, 1);
       }
-      if (n != "write")
-        continue;
-      if (original.size() == 2 &&
-          original.front()->getName().stripDialect() == "count_keys" &&
-          op->getOperand(2) == original.front()->getResult(0)) {
-        sweep(op, "private_bins", {}, 1);
-        continue;
-      }
-      if (original.size() == 2 &&
-          original.front()->getName().stripDialect() == "gather_row" &&
-          op->getOperand(2) == original.front()->getResult(0)) {
-        sweep(op, "indexed_copy", {}, 1);
-        continue;
-      }
-      if (storeInterval(original, op)) {
-        sweep(op, "copy", {}, 1);
-        continue;
-      }
-      auto full = sweep(op, "full", {}, lanes);
-      sweep(op, "tail", full, 1);
     }
     if (!ownerStores.empty())
       sweep(ownerStores.front(), "owners", {}, 1);
@@ -354,7 +310,6 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       getContext().getOrLoadDialect<mlir::arith::ArithDialect>();
       getContext().getOrLoadDialect<mlir::math::MathDialect>();
       getContext().getOrLoadDialect<mlir::scf::SCFDialect>();
-      intentdsl::cpu::lowerColumnPartition(fn);
       if (failed(memberAccesses(fn, true)) ||
           failed(lowerMojoOrdered(fn, facts, lanes))) {
         signalPassFailure();
@@ -415,58 +370,10 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
     auto &body = op->getRegion(0).front();
     bool isTile = !body.without_terminator().empty() &&
                   body.front().getName().getStringRef() == "cpu.transpose_tile";
-    if (!isTile) {
-      if (failed(intentdsl::cpu::packMemberLoop(body))) {
-        signalPassFailure();
-        return;
-      }
-      if (!intentdsl::cpu::packed(body) &&
-          !intentdsl::cpu::reservations(body) &&
-          !intentdsl::cpu::formReservations(body) &&
-          !intentdsl::cpu::atomicMembers(body) &&
-          !intentdsl::cpu::formAtomicMembers(body)) {
-        int64_t knownCols = -1, knownRows = -1;
-        auto walkAttr = op->getAttrOfType<StringAttr>("cpu.walk");
-        if ((!walkAttr || walkAttr.getValue() == "source") &&
-            !op->hasAttr("cpu.member_tasks")) {
-          if (auto domAttr = op->getAttrOfType<IntegerAttr>("domain_arg")) {
-            unsigned domIdx = domAttr.getInt();
-            if (domIdx < fn.getNumArguments()) {
-              if (auto *sh = facts.shapeOf(fn.getArgument(domIdx));
-                  sh && !sh->empty()) {
-                if (auto oa = fn->getAttrOfType<IntegerAttr>("kir.owner_axis")) {
-                  if (oa.getInt() >= 0 && size_t(oa.getInt()) < sh->size())
-                    if (auto rExt = (*sh)[oa.getInt()].getAsInteger())
-                      knownRows = *rExt;
-                } else {
-                  if (auto c = (*sh)[sh->size() - 1].getAsInteger())
-                    knownCols = *c;
-                  int64_t rProd = 1;
-                  for (size_t ax = 0; ax + 1 < sh->size(); ++ax) {
-                    auto dExt = (*sh)[ax].getAsInteger();
-                    if (!dExt || *dExt < 0) {
-                      rProd = -1;
-                      break;
-                    }
-                    rProd *= *dExt;
-                  }
-                  if (rProd >= 0)
-                    knownRows = rProd;
-                }
-              }
-            }
-          }
-        }
-        if (knownCols > 0)
-          op->setAttr("mojo_row.known_cols",
-                      IntegerAttr::get(IntegerType::get(&getContext(), 64),
-                                       knownCols));
-        if (knownRows > 0)
-          op->setAttr("mojo_row.known_rows",
-                      IntegerAttr::get(IntegerType::get(&getContext(), 64),
-                                       knownRows));
-        if (failed(Columns(op).run(effLanes))) return signalPassFailure();
-      }
+    if (!isTile && !intentdsl::cpu::packed(body) &&
+        !intentdsl::cpu::reservations(body) && !intentdsl::cpu::atomicMembers(body)) {
+      if (failed(Columns(op).run(effLanes)))
+        return signalPassFailure();
     }
     if (failed(lowerMojoRow(fn, effLanes, lanes))) {
       signalPassFailure();
