@@ -22,7 +22,6 @@
 using namespace compilerinfra;
 using namespace mlir;
 namespace intentdsl::cpu {
-void useCarryStorage(OpPassManager &, const CallFacts &);
 void addOwnerCanonicalizePass(OpPassManager &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
@@ -660,7 +659,7 @@ void bind(Unit &u) {
         "cpu@panels",
         [](OpPassManager &pm, const TargetProfile &p) {
           if (auto *facts = p.services.get<intentdsl::CallFacts>())
-            intentdsl::cpu::useCarryStorage(pm, *facts);
+            intentdsl::kir::useCarryStorage(pm, *facts);
           return llvm::Error::success();
         }},
        COMPILERINFRA_SOURCE});

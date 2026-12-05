@@ -16,6 +16,7 @@ mlir::FailureOr<bool> formPanelProgram(mlir::func::FuncOp,
                                        int64_t segmentWidth);
 mlir::LogicalResult verifyPanelProgram(mlir::func::FuncOp,
                                        llvm::StringRef dialect);
+void useCarryStorage(mlir::OpPassManager &, const CallFacts &);
 void lowerPanelOwners(mlir::OpPassManager &, llvm::StringRef, const CallFacts *,
                       bool integerNarrowCarry = false, int64_t residentMembers = 0,
                       int64_t foldMembers = 0);

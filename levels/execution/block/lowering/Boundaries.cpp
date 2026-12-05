@@ -215,6 +215,13 @@ void bind(Unit &unit) {
   unit.families.push_back({{std::move(f), "block@decided", "block@realized"},
                            COMPILERINFRA_SOURCE});
   registerRowTransforms(unit);
+  unit.contributions.push_back(
+      {{"carry-storage", "block@panels",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          if (auto *facts = p.services.get<intentdsl::CallFacts>())
+            intentdsl::kir::useCarryStorage(pm, *facts);
+          return llvm::Error::success();
+        }}, COMPILERINFRA_SOURCE});
   registerOwnerCandidates(unit);
   registerStrategies(unit);
   registerRealizer(unit);

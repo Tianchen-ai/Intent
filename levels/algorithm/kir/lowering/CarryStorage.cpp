@@ -5,7 +5,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 
-namespace intentdsl::cpu {
+namespace intentdsl::kir {
 using namespace mlir;
 namespace {
 bool named(Operation *op, StringRef name) {
@@ -248,4 +248,4 @@ struct CarryStorage : PassWrapper<CarryStorage, OperationPass<ModuleOp>> {
 void useCarryStorage(OpPassManager &pm, const CallFacts &facts) {
   pm.addPass(std::make_unique<CarryStorage>(facts));
 }
-} // namespace intentdsl::cpu
+} // namespace intentdsl::kir

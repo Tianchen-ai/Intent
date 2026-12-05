@@ -212,7 +212,7 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         // A row r = owner + K*t retains the owner's residue modulo K.
         // With power-of-two K this also holds in machine index arithmetic.
         auto k = bounds[i].getAsInteger();
-        if (dialect != "cpu" || body.getNumArguments() != 1 || !k || *k <= 1 ||
+        if (body.getNumArguments() != 1 || !k || *k <= 1 ||
             !llvm::isPowerOf2_64(*k))
           return false;
         auto multiple = [&](Value v) {

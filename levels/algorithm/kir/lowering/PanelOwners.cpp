@@ -3276,7 +3276,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
                     .wasInterrupted())
       loop = nullptr;
     if (loop && !projected(loop) &&
-        !(dialect == "cpu" && disjointCyclicRows(loop, fn, facts ? &*facts : nullptr)))
+        !disjointCyclicRows(loop, fn, facts ? &*facts : nullptr))
       loop = nullptr;
     SmallVector<Operation *> parallelNest;
     if (loop) {

@@ -2,6 +2,7 @@
   "reuse": "vendor",
   "nodes": {
     "block": {
+      "optimizations": {"levels/execution/block::carry-storage": true},
       "decisions": {
         "levels/execution/block::ordered-owners": {
           "strategies":["levels/execution/block::mixed-owner-reads","levels/execution/block::owner-widths"],
