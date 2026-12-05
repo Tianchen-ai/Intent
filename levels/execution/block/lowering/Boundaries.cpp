@@ -202,7 +202,7 @@ void bind(Unit &unit) {
         return llvm::Error::success();
       }
       if(c.topology!=walk.str() || c.id!=walk.str() || c.preconditions!=std::vector<std::string>{walk=="source"?"independent-members":"bijective-rectangular-copy"} ||
-         (walk!="source" && (!intentdsl::rectangularCopy(op) || (walk!="destination" && walk!="tile" && walk!="grid-tile") || topology!="stream")) ||
+         (walk!="source" && (!intentdsl::rectangularCopy(op, walk=="destination") || (walk!="destination" && walk!="tile" && walk!="grid-tile") || topology!="stream")) ||
          (walk=="grid-tile" && profile.services.get<intentdsl::RowCapacity>()->independentWidths.empty()))
         return llvm::createStringError("invalid traversal for the access domain");
       return llvm::Error::success();

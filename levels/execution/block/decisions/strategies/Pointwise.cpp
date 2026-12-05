@@ -71,7 +71,7 @@ void registerElementTraversal(Unit &u,bool indirect) {
     Builder b(op->getContext());auto caps=p.services.get<intentdsl::RowCapacity>();
     for(StringRef walk:{"source","destination","tile","grid-tile"}){
       if(walk=="grid-tile" && caps->independentWidths.empty()) continue;
-      if(walk!="source" && !intentdsl::rectangularCopy(op))continue;
+      if(walk!="source" && !intentdsl::rectangularCopy(op, walk=="destination"))continue;
       NamedAttrList d(cast<DictionaryAttr>(*v));d.set("walk",b.getStringAttr(walk));
       if(walk!="source"){
         SmallVector<Attribute> rows;

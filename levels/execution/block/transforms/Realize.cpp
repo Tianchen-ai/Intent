@@ -1,5 +1,6 @@
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/KeyReduction.h"
+#include "intentdsl/levels/algorithm/kir/ir/Permutation.h"
 #include "intentdsl/levels/execution/block/ir/Grid.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -21,12 +22,16 @@ public:
     if((choice.get("walk") && choice.getAs<StringAttr>("walk")=="destination")){
       auto json=llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi").getValue());
       fn->setAttr("kir.public_abi",fn->getAttr("kir.abi"));
-      fn->setAttr("kir.iteration",rw.getDenseI64ArrayAttr({0,1,1,0,0,0,1,0}));
+      auto copy = *intentdsl::transposedCopyViews(anchor);
+      int64_t src = copy.source.getArgNumber();
+      fn->setAttr("kir.iteration",rw.getDenseI64ArrayAttr({src,1,1,0,src,0,1,0}));
       auto i=rw.getAffineDimExpr(0),j=rw.getAffineDimExpr(1);
-      for(unsigned k=0;k<2;++k){
-        (*(*json->getAsArray())[k].getAsObject())["dims"]=llvm::json::Array{"outer","inner"};
+      for(unsigned k=0;k<fn.getNumArguments();++k){
         fn.setArgAttr(k,"kir.source",rw.getI64IntegerAttr(k));
-        fn.setArgAttr(k,"kir.indexing",AffineMapAttr::get(AffineMap::get(2,0,k?ArrayRef<AffineExpr>({i,j}):ArrayRef<AffineExpr>({j,i}),rw.getContext())));
+        if (fn.getArgument(k) != copy.source && fn.getArgument(k) != copy.destination)
+          continue;
+        (*(*json->getAsArray())[k].getAsObject())["dims"]=llvm::json::Array{"outer","inner"};
+        fn.setArgAttr(k,"kir.indexing",AffineMapAttr::get(AffineMap::get(2,0,k==src?ArrayRef<AffineExpr>({j,i}):ArrayRef<AffineExpr>({i,j}),rw.getContext())));
       }
       std::string abi;llvm::raw_string_ostream(abi)<<*json;
       fn->setAttr("kir.abi",rw.getStringAttr(abi));
