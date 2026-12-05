@@ -766,49 +766,30 @@ inline bool matchExclusiveScanLoop(mlir::scf::ForOp loop, mlir::func::FuncOp fn,
 
   mlir::Value iv = loop.getInductionVar();
   mlir::Value carry = loop.getRegionIterArgs()[0];
-  llvm::SmallVector<mlir::memref::LoadOp, 2> loads;
-  llvm::SmallVector<mlir::memref::StoreOp, 4> stores;
-  mlir::Operation *addOp = nullptr;
-  for (mlir::Operation &inst : loop.getBody()->without_terminator()) {
-    if (inst.getNumRegions() != 0)
-      return false;
-    if (auto ld = mlir::dyn_cast<mlir::memref::LoadOp>(inst)) {
-      loads.push_back(ld);
-      continue;
-    }
-    if (auto st = mlir::dyn_cast<mlir::memref::StoreOp>(inst)) {
-      stores.push_back(st);
-      continue;
-    }
-    if (mlir::isa<mlir::arith::AddIOp, mlir::arith::AddFOp>(inst)) {
-      if (addOp)
-        return false;
-      addOp = &inst;
-      continue;
-    }
-    if (!mlir::isa<mlir::arith::ConstantOp, mlir::arith::ConstantIndexOp,
-                   mlir::memref::DimOp>(inst))
-      return false;
-  }
-  if (loads.size() != 1 || !addOp ||
-      loop.getBody()->getTerminator()->getOperand(0) != addOp->getResult(0))
+  auto *addOp = loop.getBody()->getTerminator()->getOperand(0).getDefiningOp();
+  if (!addOp || addOp->getBlock() != loop.getBody() ||
+      !mlir::isa<mlir::arith::AddIOp, mlir::arith::AddFOp>(addOp) ||
+      (elemT.isF32() && !intentdsl::kir::hasFastMath(
+                            addOp, mlir::arith::FastMathFlags::reassoc)))
     return false;
-  if (elemT.isF32() &&
-      !intentdsl::kir::hasFastMath(addOp, mlir::arith::FastMathFlags::reassoc))
+  unsigned lane = addOp->getOperand(0) == carry ? 1 : 0;
+  if (addOp->getOperand(1 - lane) != carry)
     return false;
-
-  mlir::memref::LoadOp srcLd = loads[0];
-  if (srcLd.getIndices().empty() || srcLd.getIndices().back() != iv ||
+  auto srcLd = addOp->getOperand(lane).getDefiningOp<mlir::memref::LoadOp>();
+  if (!srcLd || srcLd->getBlock() != loop.getBody() ||
+      srcLd.getIndices().empty() || srcLd.getIndices().back() != iv ||
       !llvm::all_of(srcLd.getIndices().drop_back(), [&](mlir::Value v) {
         return loop.isDefinedOutsideOfLoop(v);
       }))
     return false;
-  bool combOk = (addOp->getOperand(0) == carry &&
-                 addOp->getOperand(1) == srcLd.getResult()) ||
-                (addOp->getOperand(1) == carry &&
-                 addOp->getOperand(0) == srcLd.getResult());
-  if (!combOk)
-    return false;
+  llvm::SmallVector<mlir::memref::StoreOp, 4> stores;
+  for (mlir::Operation &inst : loop.getBody()->without_terminator()) {
+    if (auto st = mlir::dyn_cast<mlir::memref::StoreOp>(inst))
+      stores.push_back(st);
+    else if (&inst != srcLd.getOperation() &&
+             (inst.getNumRegions() || !mlir::isMemoryEffectFree(&inst)))
+      return false;
+  }
 
   llvm::SmallVector<std::pair<mlir::memref::StoreOp, bool>, 4> classified;
   for (size_t i = 0; i < stores.size(); ++i) {
@@ -962,7 +943,7 @@ inline bool matchBoundedHistogramLoop(mlir::scf::ForOp loop,
     return false;
   if (guard && (llvm::any_of(guard.thenBlock()->without_terminator(), [&](mlir::Operation &op) {
                   return &op != histLd.getOperation() && &op != histSt.getOperation() &&
-                         &op != addOp && !mlir::isa<mlir::arith::ConstantOp>(op);
+                         &op != addOp && !mlir::isSpeculatable(&op);
                 }) ||
                 !histLd.getResult().hasOneUse() || !addOp->hasOneUse() ||
                 histLd->getBlock() != guard.thenBlock() ||
@@ -1216,9 +1197,7 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
     // Only the target read-modify-write may be guarded. Other reads must
     // remain on their original active domain when columns are coalesced.
     if (guard.getNumResults() || !guard.getElseRegion().empty() ||
-        guard.thenBlock()->getOperations().size() != 4 ||
-        !mlir::isa<mlir::memref::LoadOp>(guard.thenBlock()->front()) ||
-        !mlir::isa<mlir::memref::StoreOp>(guard.thenYield()->getPrevNode()))
+        guard.thenBlock()->without_terminator().empty())
       return false;
     for (auto &inner : guard.thenBlock()->without_terminator())
       operations.push_back(&inner);
@@ -1231,8 +1210,8 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
       stores.push_back(st);
     } else if (auto ld = mlir::dyn_cast<mlir::memref::LoadOp>(inst)) {
       loads.push_back(ld);
-    } else if (!mlir::isa<mlir::memref::DimOp>(inst) &&
-               !mlir::isMemoryEffectFree(&inst)) {
+    } else if (!mlir::isMemoryEffectFree(&inst) ||
+               (inst.getBlock() != loop.getBody() && !mlir::isSpeculatable(&inst))) {
       return false;
     }
   }
@@ -1244,9 +1223,12 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
   llvm::SmallDenseSet<mlir::Value, 4> targets;
   for (auto st : stores) {
     auto target = mlir::dyn_cast<mlir::BlockArgument>(st.getMemRef());
-    if (!target || target.getOwner() != &fn.front() ||
-        !targets.insert(target).second || !st.getValue().hasOneUse())
+    if (!target || target.getOwner() != &fn.front() || !st.getValue().hasOneUse() ||
+        llvm::any_of(targets, [&](mlir::Value other) {
+          return !orderedViewsDisjoint(fn, facts, target, other);
+        }))
       return false;
+    targets.insert(target);
     mlir::Type elemTy =
         mlir::cast<mlir::MemRefType>(target.getType()).getElementType();
     if (!elemTy.isF32() && !elemTy.isInteger(32))
@@ -1263,11 +1245,16 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
                                        mlir::arith::FastMathFlags::reassoc))
         return false;
     }
-    auto ld = comb->getOperand(0).getDefiningOp<mlir::memref::LoadOp>();
-    if (!ld || ld->getBlock() != st->getBlock() || !ld.getResult().hasOneUse() ||
-        ld.getMemRef() != target || ld.getIndices() != st.getIndices())
+    auto paired = [&](mlir::Value value) {
+      auto ld = value.getDefiningOp<mlir::memref::LoadOp>();
+      return ld && ld->getBlock() == st->getBlock() && value.hasOneUse() &&
+             ld.getMemRef() == target && ld.getIndices() == st.getIndices();
+    };
+    unsigned side = paired(comb->getOperand(0)) ? 0 : 1;
+    if (!paired(comb->getOperand(side)))
       return false;
-    mlir::Value contrib = comb->getOperand(1);
+    auto ld = comb->getOperand(side).getDefiningOp<mlir::memref::LoadOp>();
+    mlir::Value contrib = comb->getOperand(1 - side);
     if (orderedValueDependsOn(contrib, ld, loop.getBody()))
       return false;
     pairedLoads.insert(ld.getOperation());
@@ -1278,6 +1265,8 @@ inline bool matchAssociativeScatterLoop(mlir::scf::ForOp loop,
   for (auto ld : loads) {
     if (pairedLoads.contains(ld.getOperation()))
       continue;
+    if (ld->getBlock() != loop.getBody())
+      return false;
     for (const auto &u : updates)
       if (!orderedViewsDisjoint(fn, facts, u.targetView, ld.getMemRef()))
         return false;
