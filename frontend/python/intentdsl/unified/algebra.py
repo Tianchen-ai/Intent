@@ -571,9 +571,16 @@ class Algebra:
                 inclusive=str(self.static(inclusive) if inclusive else True).lower(),
                 reverse=str(self.static(reverse) if reverse else False).lower(),
             )
-        block, _ = self.region(
-            [ident.ty, ident.ty], lambda a, b: [self.callback(fn, [a, b])]
-        )
+        def combine_values(a, b):
+            result = self.callback(fn, [a, b])
+            if name in ("max", "min") and elem.startswith(("f", "bf")):
+                # A hardware maximum may synthesize a canonical NaN. Forward
+                # the first NaN operand when reducing in logical order.
+                result = self.map("select", [self.map("isnan", [b]), b, result])
+                result = self.map("select", [self.map("isnan", [a]), a, result])
+            return [result]
+
+        block, _ = self.region([ident.ty, ident.ty], combine_values)
         out = self.reduced_type(source.ty, d, prefix)
         return self.emit(
             "kir.scan" if prefix else "kir.reduce", args, out, attrs, [block]
