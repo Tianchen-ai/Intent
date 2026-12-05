@@ -50,7 +50,7 @@ bool identity(Value v, StringRef code) {
     p = p->getOperand(0).getDefiningOp();
   auto attr = is(p, "kir.constant") ? p->getAttrOfType<FloatAttr>("value")
                                     : FloatAttr{};
-  if (!attr || !attr.getType().isF32())
+  if (!attr)
     return code == "add" && v.getType().isInteger(32) && literal(v, 0);
   auto f = attr.getValue();
   return (code == "add" && f.isZero() && !f.isNegative()) ||
@@ -114,6 +114,7 @@ struct RowProjection {
   DenseMap<std::pair<Value, unsigned>, Value> cache;
   DenseSet<Value> owners, broadcasts, written;
   bool collective = false;
+  bool binary64Rows = false;
 
   llvm::json::Object &desc(Value a) {
     return *abi[cast<BlockArgument>(a).getArgNumber()].getAsObject();
@@ -257,10 +258,10 @@ struct RowProjection {
     if (auto code = rowReduction(op, iv ? 0 : 1 - ownerAxis);
         !code.empty() && (iv || scalar)) {
       auto x = project(op->getOperand(0));
-      if (!x || x.getType() != vector(b.getF32Type()) || !elem.isF32())
+      if (!x || x.getType() != vector(elem) || !(elem.isF32() || (binary64Rows && elem.isF64())))
         return {};
       auto *fold =
-          emit(op, code == "add" ? "sum" : "max_num", x, b.getF32Type());
+          emit(op, code == "add" ? "sum" : "max_num", x, elem);
       reassociate(fold);
       collective = true;
       return fold->getResult(0);
@@ -305,7 +306,7 @@ struct RowProjection {
                     .Case("bit_xor", "xor")
                     .Cases("shl", "shr", code)
                     .Default("");
-    if (kind.empty() || !(elem.isF32() || elem.isF16() || elem.isBF16() ||
+    if (kind.empty() || !(elem.isF32() || (binary64Rows && elem.isF64()) || elem.isF16() || elem.isBF16() ||
                           elem.isSignlessInteger(32) || elem.isInteger(1)))
       return {};
     SmallVector<Value> args;
@@ -630,7 +631,7 @@ bool RowProjection::offsets(ArrayRef<Operation *> writes) {
   return true;
 }
 
-bool lowerRows(func::FuncOp fn, StringRef dialect) {
+bool lowerRows(func::FuncOp fn, StringRef dialect, bool binary64Rows) {
   OpBuilder b(&fn.front().front());
   auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
   if (!abi) {
@@ -640,7 +641,7 @@ bool lowerRows(func::FuncOp fn, StringRef dialect) {
   auto &args = *abi->getAsArray();
   for (auto a : fn.getArguments()) {
     auto e = getElementTypeOrSelf(a);
-    if (!(e.isF16() || e.isBF16() || e.isF32() || e.isSignlessInteger(32) ||
+    if (!(e.isF16() || e.isBF16() || e.isF32() || (binary64Rows && e.isF64()) || e.isSignlessInteger(32) ||
           (isa<MemRefType>(a.getType()) ? e.isSignlessInteger(64)
                                         : e.isUnsignedInteger(64))))
       return false;
@@ -768,6 +769,7 @@ bool lowerRows(func::FuncOp fn, StringRef dialect) {
   Value row = bb.addArgument(b.getIndexType(), fn.getLoc());
   b.setInsertionPointToStart(&bb);
   RowProjection p{fn, dialect, args, domain, axis, iv, row, b};
+  p.binary64Rows = binary64Rows;
   bool ok = p.compact(effects) || p.offsets(effects);
   if (!ok) {
     for (auto *s : effects)
@@ -795,7 +797,7 @@ bool lowerRows(func::FuncOp fn, StringRef dialect) {
 }
 } // namespace
 bool selectRowReductions(func::FuncOp fn, StringRef dialect,
-                         int64_t maxResidentWidth) {
+                         int64_t maxResidentWidth, bool binary64Rows) {
   if (fn->hasAttr("kir.strict_numerics") ||
       fn->getAttrOfType<StringAttr>("kir.normalization") == "source")
     return false;
@@ -809,7 +811,7 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect,
   // leave the original region and its signature available to panel lowering.
   fn.getContext()->loadDialect<arith::ArithDialect>();
   OwningOpRef<func::FuncOp> trial(fn.clone());
-  if (!lowerRows(*trial, dialect))
+  if (!lowerRows(*trial, dialect, binary64Rows))
     return false;
   // A block scan cannot be spread over independent tiles. Leave a source
   // program for the generic panel lowerer if whole-row residency is unproven.
@@ -830,6 +832,6 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect,
   return true;
 }
 bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
-  return selectRowReductions(fn, dialect, 0);
+  return selectRowReductions(fn, dialect, 0, false);
 }
 } // namespace intentdsl::kir

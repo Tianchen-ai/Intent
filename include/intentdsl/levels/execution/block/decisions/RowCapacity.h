@@ -54,6 +54,7 @@ struct RowCapacity {
   // Rectangular tile consumers cannot span a carry between two projected
   // outer axes in one transfer. Other consumers linearize lanes separately.
   bool onlineRowReductions = false;
+  bool binary64RowReductions = false;
   bool rectangularProjectedRows = false;
   llvm::SmallVector<unsigned> independentWidths;
   // Width of an explicitly scheduled warp. With compiler-managed CTA

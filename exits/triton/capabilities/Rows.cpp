@@ -59,6 +59,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
     return std::move(err);
   auto caps = std::make_shared<intentdsl::RowCapacity>();
   caps->onlineRowReductions = true;
+  caps->binary64RowReductions = true;
   caps->globalAtomicBins=true;
   auto matrix=std::make_shared<intentdsl::block::MatrixTarget>();
   matrix->estimate="exits/triton::matrix-issues";

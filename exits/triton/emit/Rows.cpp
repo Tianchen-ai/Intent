@@ -152,7 +152,7 @@ llvm::Error localRowOp(const LocalOpView &v, PrintPoint point,
             .str();
   } else if (n == "identity") {
     e = std::string("tl.full((ROWS,), ") + (sum ? "0.0" : "-float('inf')") +
-        ", tl.float32)";
+        (getElementTypeOrSelf(v.resultType(0)).isF64() ? ", tl.float64)" : ", tl.float32)");
   } else if (n == "combine") {
     e = (sum ? v.operand(0) + " + " + v.operand(1)
              : "tl.maximum(" + v.operand(0) + ", " + v.operand(1) + ")")
@@ -173,6 +173,7 @@ llvm::Error localRowOp(const LocalOpView &v, PrintPoint point,
          std::string(t.isInteger(32) ? "int32"
                      : t.isBF16()    ? "bfloat16"
                      : t.isF16()     ? "float16"
+                     : t.isF64()     ? "float64"
                                      : "float32") +
          ")")
             .str();

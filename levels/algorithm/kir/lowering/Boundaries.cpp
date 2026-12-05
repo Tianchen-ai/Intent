@@ -51,9 +51,10 @@ LogicalResult verifyRowComputation(func::FuncOp fn, Block &row, ValueRange captu
         (!rank && direction != "Scalar"))
       return fn.emitError("direction disagrees with the scalar or view type");
     if (rank != desc->getArray("dims")->size() ||
-        (!elt.isF16() && !elt.isF32() && !elt.isBF16() && !elt.isInteger(32) &&
+        (!elt.isF16() && !elt.isF32() && !elt.isF64() && !elt.isBF16() && !elt.isInteger(32) &&
          !(rank == 0 && elt.isUnsignedInteger(64)) && !(rank && elt.isSignlessInteger(64))) ||
         desc->getString("dtype") != (elt.isF16()                 ? "f16"
+                                     : elt.isF64()               ? "f64"
                                      : elt.isBF16()              ? "bf16"
                                      : elt.isUnsignedInteger(64) ? "u64"
                                      : elt.isSignlessInteger(64) ? "i64"
@@ -297,9 +298,9 @@ LogicalResult verifyRowComputation(func::FuncOp fn, Block &row, ValueRange captu
         return op.emitError("row element type mismatch");
     } else if (name == "sum" || name == "max_num") {
       auto t = dyn_cast<RankedTensorType>(op.getOperand(0).getType());
-      if (!t || t.getRank() != 1 || !t.getElementType().isF32() ||
-          !op.getResult(0).getType().isF32())
-        return op.emitError("expected f32 row to scalar reduction");
+      if (!t || t.getRank() != 1 || !(t.getElementType().isF32() || t.getElementType().isF64()) ||
+          op.getResult(0).getType() != t.getElementType())
+        return op.emitError("expected a row reduction preserving f32 or f64");
     } else if (name == "end")
       continue;
     else {
@@ -311,7 +312,7 @@ LogicalResult verifyRowComputation(func::FuncOp fn, Block &row, ValueRange captu
       auto valueType = element(name == "select" ? op.getOperand(1).getType()
                                                 : op.getOperand(0).getType());
       auto allowed = [](Type t) {
-        return t.isF32() || t.isF16() || t.isBF16() || t.isInteger(32);
+        return t.isF32() || t.isF64() || t.isF16() || t.isBF16() || t.isInteger(32);
       };
       if ((!allowed(valueType) &&
            !(name == "cast" && valueType.isInteger(1))) ||

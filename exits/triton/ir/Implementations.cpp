@@ -154,8 +154,8 @@ void tileContracts(Unit &unit) {
       tc.shape.maxOperands = 1;
       tc.shape.operandRanks = {2};
       tc.shape.resultRanks = {1};
-      tc.operandTypes = {ScalarTypeKind::F32};
-      tc.resultTypes = {ScalarTypeKind::F32};
+      tc.operandTypes = {ScalarTypeKind::F32, ScalarTypeKind::F64};
+      tc.resultTypes = tc.operandTypes;
     } else {
       tc.shape.minOperands = 1;
       tc.shape.maxOperands = 1;
@@ -220,7 +220,7 @@ void tileContracts(Unit &unit) {
                        input.getRank() == 2 && out && out.getRank() == 1 &&
                        out.getDimSize(0) == input.getDimSize(0) &&
                        out.getElementType() == input.getElementType() &&
-                       input.getElementType().isF32());
+                       (input.getElementType().isF32() || input.getElementType().isF64()));
       }
       if (kind == "axis_reduce") {
         auto axisAttr = o->getAttrOfType<IntegerAttr>("axis");

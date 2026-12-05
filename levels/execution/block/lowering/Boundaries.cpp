@@ -236,7 +236,7 @@ void bind(Unit &unit) {
               int64_t residentWidth = 0;
               if (caps) for (const auto &r : caps->rows)
                 if (r.rows == 1) residentWidth = std::max<int64_t>(residentWidth, r.width);
-              intentdsl::kir::buildPanels(pm,"block",width,features,profile.services.get<intentdsl::CallFacts>(),residentWidth);
+              intentdsl::kir::buildPanels(pm,"block",width,features,profile.services.get<intentdsl::CallFacts>(),residentWidth, caps && caps->binary64RowReductions);
             }
             if (phase=="formed") {
               auto *machine =
