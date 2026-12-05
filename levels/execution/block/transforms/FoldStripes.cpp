@@ -27,10 +27,12 @@ struct ArgDesc {
 
 struct StripePlan {
   int64_t count = 1;
+  int64_t rows = 0;
   int64_t stride = 0;
   int64_t domainPubSlot = -1;
   llvm::json::Array pubSlots;
   SmallVector<ArgDesc> args;
+  SmallVector<Type> elements;
 };
 
 std::optional<int64_t> publicDimExtent(const llvm::json::Array &pubSlots,
@@ -68,20 +70,21 @@ std::optional<StripePlan> analyzeStripes(func::FuncOp fn,
   }
   StripePlan plan;
   plan.pubSlots = *parsed->getAsArray();
-  int64_t outerDim = 0;
-  if (bounds[0] < 0) {
-    outerDim = bounds[3];
-  } else {
-    auto ext = publicDimExtent(plan.pubSlots, facts, bounds[0], bounds[1]);
-    if (!ext || bounds[2] <= 0 || *ext % bounds[2] != 0)
-      return std::nullopt;
-    outerDim = *ext / bounds[2];
-  }
-  if (outerDim <= 0)
+  auto extent = [&](unsigned i) -> std::optional<int64_t> {
+    if (bounds[i] < 0)
+      return bounds[i + 3];
+    auto size = publicDimExtent(plan.pubSlots, facts, bounds[i], bounds[i + 1]);
+    if (!size || bounds[i + 2] <= 0 || *size % bounds[i + 2])
+      return {};
+    return *size / bounds[i + 2];
+  };
+  auto rows = extent(0), columns = extent(4);
+  if (!rows || *rows <= 0 || !columns || *columns <= 0)
     return std::nullopt;
-  plan.stride = outerDim;
+  plan.rows = *rows;
 
   plan.args.resize(fn.getNumArguments());
+  plan.elements.resize(plan.pubSlots.size());
   std::map<int64_t, SmallVector<unsigned>> byPub;
   for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
     auto srcAttr = fn.getArgAttrOfType<IntegerAttr>(i, "kir.source");
@@ -91,6 +94,10 @@ std::optional<StripePlan> analyzeStripes(func::FuncOp fn,
     ArgDesc d;
     d.pubSlot = srcAttr.getInt();
     auto ty = fn.getArgument(i).getType();
+    Type element = getElementTypeOrSelf(ty);
+    if (plan.elements[d.pubSlot] && plan.elements[d.pubSlot] != element)
+      return std::nullopt;
+    plan.elements[d.pubSlot] = element;
     if (!isa<MemRefType>(ty)) {
       if (fn.getArgAttr(i, "kir.indexing"))
         return std::nullopt;
@@ -112,20 +119,18 @@ std::optional<StripePlan> analyzeStripes(func::FuncOp fn,
       if (!intentdsl::coefficients(map.getResult(0), c0) ||
           !intentdsl::coefficients(map.getResult(1), c1))
         return std::nullopt;
-      if (c0[0] != 1 || c0[1] != 0 || c0[2] < 0 || c0[2] % plan.stride != 0 ||
+      if (c0[0] != 1 || c0[1] != 0 || c0[2] < 0 ||
           c1[0] != 0 || c1[1] != 1 || c1[2] != 0)
         return std::nullopt;
       d.kind = ArgKind::Matrix2D;
       d.offset = c0[2];
-      d.stepIdx = c0[2] / plan.stride;
     } else if (map.getNumResults() == 1) {
       SmallVector<int64_t, 3> c0(3, 0);
       if (!intentdsl::coefficients(map.getResult(0), c0))
         return std::nullopt;
-      if (c0[0] == 1 && c0[1] == 0 && c0[2] >= 0 && c0[2] % plan.stride == 0) {
+      if (c0[0] == 1 && c0[1] == 0 && c0[2] >= 0) {
         d.kind = ArgKind::Outer1D;
         d.offset = c0[2];
-        d.stepIdx = c0[2] / plan.stride;
       } else if (c0[0] == 0 && c0[1] == 1 && c0[2] == 0) {
         d.kind = ArgKind::Inner1D;
         d.offset = 0;
@@ -136,10 +141,16 @@ std::optional<StripePlan> analyzeStripes(func::FuncOp fn,
     } else {
       return std::nullopt;
     }
+    // Consecutive stripes translate the owner coordinate by a common pitch.
+    // The view can have padding between stripes or beyond the last stripe.
+    if (d.offset && (!plan.stride || d.offset < plan.stride))
+      plan.stride = d.offset;
     plan.args[i] = d;
     byPub[d.pubSlot].push_back(i);
   }
 
+  if (plan.stride < plan.rows)
+    return std::nullopt;
   int64_t stripeCount = -1;
   for (int64_t s = 0; size_t(s) < plan.pubSlots.size(); ++s) {
     auto it = byPub.find(s);
@@ -150,6 +161,9 @@ std::optional<StripePlan> analyzeStripes(func::FuncOp fn,
     for (unsigned idx : group)
       if (plan.args[idx].kind != kind)
         return std::nullopt;
+    if ((kind == ArgKind::Matrix2D || kind == ArgKind::Inner1D) &&
+        publicDimExtent(plan.pubSlots, facts, s, kind == ArgKind::Matrix2D ? 1 : 0) != columns)
+      return std::nullopt;  // The restored public views must mask the same members.
     bool allZero = llvm::all_of(
         group, [&](unsigned idx) { return plan.args[idx].offset == 0; });
     if (allZero) {
@@ -157,7 +171,7 @@ std::optional<StripePlan> analyzeStripes(func::FuncOp fn,
         return std::nullopt;
       if (kind == ArgKind::Matrix2D) {
         auto ext0 = publicDimExtent(plan.pubSlots, facts, s, 0);
-        if (!ext0 || *ext0 != plan.stride)
+        if (!ext0 || *ext0 != plan.rows)
           return std::nullopt;
         if (plan.domainPubSlot < 0)
           plan.domainPubSlot = s;
@@ -167,19 +181,21 @@ std::optional<StripePlan> analyzeStripes(func::FuncOp fn,
     if (kind != ArgKind::Matrix2D && kind != ArgKind::Outer1D)
       return std::nullopt;
     llvm::SmallDenseSet<int64_t, 32> steps;
-    int64_t maxStep = -1;
     for (unsigned idx : group) {
-      steps.insert(plan.args[idx].stepIdx);
-      maxStep = std::max(maxStep, plan.args[idx].stepIdx);
+      auto &desc = plan.args[idx];
+      if (desc.offset % plan.stride)
+        return std::nullopt;
+      desc.stepIdx = desc.offset / plan.stride;
+      steps.insert(desc.stepIdx);
     }
-    int64_t k = maxStep + 1;
-    if (k < 2 || int64_t(steps.size()) != k)
+    int64_t k = steps.size();
+    if (k < 2)
       return std::nullopt;
     for (int64_t step = 0; step < k; ++step)
       if (!steps.contains(step))
         return std::nullopt;
     auto ext0 = publicDimExtent(plan.pubSlots, facts, s, 0);
-    if (!ext0 || *ext0 != k * plan.stride)
+    if (!ext0 || *ext0 < plan.rows || k - 1 > (*ext0 - plan.rows) / plan.stride)
       return std::nullopt;
     if (stripeCount < 0)
       stripeCount = k;
@@ -194,21 +210,6 @@ std::optional<StripePlan> analyzeStripes(func::FuncOp fn,
   return plan;
 }
 
-Type scalarTypeFromABI(OpBuilder &b, StringRef dt) {
-  if (dt == "f16")
-    return b.getF16Type();
-  if (dt == "bf16")
-    return b.getBF16Type();
-  if (dt == "f32")
-    return b.getF32Type();
-  if (dt == "i32")
-    return b.getI32Type();
-  if (dt == "i64")
-    return b.getI64Type();
-  if (dt == "u64")
-    return b.getIntegerType(64, false);
-  return {};
-}
 } // namespace
 
 uint64_t foldableStripeCount(Operation *parallelOp) {
@@ -250,7 +251,8 @@ LogicalResult foldStripes(func::FuncOp fn,
   for (Attribute attr : configs) {
     auto d = dyn_cast<DictionaryAttr>(attr);
     auto r = d ? d.getAs<IntegerAttr>("rows") : IntegerAttr();
-    if (!r || r.getInt() <= 0 || plan->stride % r.getInt() != 0)
+    // cuTile addresses stripe origins in units of complete row tiles.
+    if (!r || r.getInt() <= 0 || plan->rows % r.getInt() || plan->stride % r.getInt())
       return success();
   }
 
@@ -603,12 +605,9 @@ LogicalResult foldStripes(func::FuncOp fn,
   SmallVector<Type> newArgTypes;
   for (size_t s = 0; s < plan->pubSlots.size(); ++s) {
     auto *obj = plan->pubSlots[s].getAsObject();
-    auto dt = obj->getString("dtype");
     auto *dims = obj->getArray("dims");
-    if (!dt || !dims)
-      return failure();
-    Type elemTy = scalarTypeFromABI(b, *dt);
-    if (!elemTy)
+    Type elemTy = plan->elements[s];
+    if (!dims || !elemTy)
       return failure();
     Type argTy = elemTy;
     if (!dims->empty()) {

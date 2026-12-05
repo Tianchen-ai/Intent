@@ -224,9 +224,11 @@ bool fuse(Reduction peak, Reduction mass) {
 
 void formOnlineReductions(func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
   auto caps = profile.services.get<intentdsl::RowCapacity>();
+  auto normalization = fn->getAttrOfType<StringAttr>("kir.normalization");
+  auto topology = fn->getAttrOfType<StringAttr>("block.topology");
   if (!caps || !caps->onlineRowReductions || caps->rows.empty() ||
-      fn->getAttrOfType<StringAttr>("kir.normalization") != "online-eligible" ||
-      fn->getAttrOfType<StringAttr>("block.topology") != "stream")
+      !normalization || normalization.getValue() != "online-eligible" ||
+      !topology || topology.getValue() != "stream")
     return;
   auto extent = caps->width(fn);
   if (!extent) {
