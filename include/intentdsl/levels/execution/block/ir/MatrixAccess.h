@@ -1,4 +1,5 @@
 #pragma once
+#include "intentdsl/levels/algorithm/kir/ir/Matrix.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
 namespace intentdsl::block {
 struct MatrixAccess {
@@ -37,9 +38,8 @@ struct MatrixAccess {
         return i;
     llvm_unreachable("verified contraction view");
   }
-  bool routed() const {
-    return dot.getName().stripDialect() == "contract" &&
-           dot.getNumOperands() == 4;
-  }
+  mlir::Value offsets() const { return kir::contractOffsets(dot); }
+  mlir::Value routes() const { return kir::contractRoutes(dot); }
+  bool routed() const { return bool(routes()); }
 };
 } // namespace intentdsl::block

@@ -1,4 +1,5 @@
 #include "../capabilities/Index.h"
+#include "intentdsl/levels/algorithm/kir/ir/Matrix.h"
 #include "intentdsl/levels/execution/block/ir/CollectiveIssue.h"
 #include "intentdsl/levels/execution/block/ir/MatrixIssue.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
@@ -18,7 +19,7 @@ void matrixIssues(compilerinfra::Unit &u) {
           if (!machine || machine->residentRegisters <= 0)
             return estimate;
           for (auto &dot : o->getRegion(0).front()) {
-            if (dot.getName().stripDialect() != "contract" || dot.getNumOperands() != 4)
+            if (!intentdsl::kir::contractRoutes(dot))
               continue;
             auto tile = mlir::cast<mlir::DenseI64ArrayAttr>(c.value);
             double m = tile[0], n = tile[1], k = tile[2];

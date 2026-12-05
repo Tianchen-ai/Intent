@@ -1,4 +1,5 @@
 #pragma once
+#include "intentdsl/levels/algorithm/kir/ir/Matrix.h"
 #include "intentdsl/levels/algorithm/kir/ir/PanelMap.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/algorithm/kir/ir/StorageLayout.h"
@@ -145,17 +146,17 @@ contractionShape(mlir::Operation &op, mlir::Value out, const CallFacts &f) {
           n = axis(b, i);
     }
     int64_t groups = batch != -1 ? axis(b, batch) : ab != -1 ? axis(a, ab) : 1;
-    bool grouped = !scaled && op.getNumOperands() > 2;
-    if (grouped && op.getNumOperands() == 4)
-      m = axis(op.getOperand(3), 0);
+    Value offsets = contractOffsets(op), routes = contractRoutes(op);
+    if (routes)
+      m = axis(routes, 0);
     if (m < 0 || n < 0 || k < 0 || groups < 0 ||
-        (grouped && axis(op.getOperand(2), 0) != groups + 1))
+        (offsets && axis(offsets, 0) != groups + 1))
       return llvm::createStringError("missing matrix geometry or offsets "
                                      "length differs from group count + 1");
     return ContractionShape{
         m,         n,       k,
         groups,    slot(a), slot(b),
-        slot(out), grouped, grouped && op.getNumOperands() == 4};
+        slot(out), bool(offsets), bool(routes)};
   }
 }
 } // namespace intentdsl::kir

@@ -1,6 +1,7 @@
 #include "Matrix.h"
 #include "../ir/WeftTypes.h"
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/algorithm/kir/ir/Matrix.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
@@ -287,13 +288,13 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   int64_t offsetsSlot = -1, offsetsStride = 0;
   int64_t routesSlot = -1, routesStride = 0, multiplicity = 1;
   bool grouped = false;
-  if (kind == "contract" && dot.getNumOperands() > 2) {
+  if (Value offsets = intentdsl::kir::contractOffsets(dot)) {
     grouped = true;
-    offsetsSlot = slotOf(dot.getOperand(2));
+    offsetsSlot = slotOf(offsets);
     offsetsStride = argStrides(offsetsSlot)[0];
   }
-  if (kind == "contract" && dot.getNumOperands() > 3) {
-    routesSlot = slotOf(dot.getOperand(3));
+  if (Value routes = intentdsl::kir::contractRoutes(dot)) {
+    routesSlot = slotOf(routes);
     routesStride = argStrides(routesSlot)[0];
     multiplicity = argShape(slotOf(dstArg))[1];
   }

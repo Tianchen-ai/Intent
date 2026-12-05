@@ -1,4 +1,5 @@
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/algorithm/kir/ir/Matrix.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
@@ -286,13 +287,13 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     } else if (!packing.empty()) {
       views[1].panelStrides = {nr, 1};
     }
-    if (dot.getNumOperands() > 2) {
+    if (Value offsets = intentdsl::kir::contractOffsets(dot)) {
       grouped = true;
-      offsetsSlot = slotOf(dot.getOperand(2));
+      offsetsSlot = slotOf(offsets);
       offsetsStride = argStrides(offsetsSlot)[0];
     }
-    if (dot.getNumOperands() > 3) {
-      routesSlot = slotOf(dot.getOperand(3));
+    if (Value routes = intentdsl::kir::contractRoutes(dot)) {
+      routesSlot = slotOf(routes);
       routesStride = argStrides(routesSlot)[0];
       multiplicity = argShape(slotOf(domain.getOperand(0)))[1];
     }

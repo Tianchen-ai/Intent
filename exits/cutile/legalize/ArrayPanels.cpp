@@ -265,7 +265,7 @@ bool groupedPanel(Tiles &t, Value view, ArrayRef<Value> coords,
 mlir::Value nativeMatrixRead(Tiles &t, intentdsl::block::MatrixAccess &p,
                              bool left, Value group, Value panel) {
   if (p.dot.getName().stripDialect() == "quant_contract" ||
-      (left && p.dot.getNumOperands() > 2))
+      (left && p.offsets()))
     return {};
   auto view = p.dot.getOperand(left ? 0 : 1);
   int rank = p.rank(view);

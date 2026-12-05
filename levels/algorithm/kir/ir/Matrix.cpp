@@ -5,7 +5,18 @@
 #include "llvm/Support/JSON.h"
 
 using namespace mlir;
+#include "MatrixInterfaces.h.inc"
+#include "MatrixInterfaces.cpp.inc"
+
 namespace intentdsl::kir {
+Value contractOffsets(Operation &op) {
+  auto contract = dyn_cast<MatrixSegments>(&op);
+  return contract ? contract.getOffsets() : Value{};
+}
+Value contractRoutes(Operation &op) {
+  auto contract = dyn_cast<MatrixSegments>(&op);
+  return contract ? contract.getRoutes() : Value{};
+}
 bool matrixDomain(func::FuncOp fn) {
   return fn && !fn.empty() && !fn.front().empty() &&
          fn.front().front().getName().stripDialect() == "matrix_domain";
@@ -146,18 +157,21 @@ LogicalResult verifyMatrixBody(func::FuncOp fn, Operation &domain,
             return s[i];
         llvm_unreachable("verified matrix rank");
       };
-      if (op.getNumOperands() == 2) {
+      Value offsets = contractOffsets(op), routes = contractRoutes(op);
+      if (routes && !offsets)
+        return op.emitError("routes require group offsets");
+      if (!offsets) {
         if (ab >= 0 || bb >= 0)
           shape.push_back(ab >= 0 ? A[ab] : B[bb]);
       } else {
-        if (ab != -1 || bb < 0 || op.getNumOperands() > 4)
+        if (ab != -1 || bb < 0)
           return op.emitError("segments require a bank of right matrices");
-        for (auto v : op.getOperands().drop_front(2))
-          if (shapes.lookup(v).size() != 1 || dtype(v) != "i32")
+        for (auto v : {offsets, routes})
+          if (v && (shapes.lookup(v).size() != 1 || dtype(v) != "i32"))
             return op.emitError("offsets and routes must be i32 vectors");
       }
       shape.push_back(free(A, ak, ab));
-      if (op.getNumOperands() == 4) {
+      if (routes) {
         auto declared = shapes.lookup(output);
         if (declared.size() != 3 || declared[1].getAsInteger().value_or(0) <= 0)
           return op.emitError(

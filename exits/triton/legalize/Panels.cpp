@@ -360,7 +360,7 @@ Value tritonMatrixRead(Tiles &t, MatrixAccess &p, bool left, Value group,
                        Value panel) {
   if (!t.fn->hasAttr("triton_src.tma") || !matrixTmaAmortized(p) ||
       p.dot.getName().stripDialect() == "quant_contract" ||
-      (left && p.dot.getNumOperands() > 2))
+      (left && p.offsets()))
     return {};
   Value view = p.dot.getOperand(left ? 0 : 1);
   int rank = p.rank(view);

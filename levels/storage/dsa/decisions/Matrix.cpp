@@ -41,7 +41,7 @@ std::optional<LibraryMatrixPlan> matchLibraryMatrix(block::MatrixAccess &a,
   if (p.reuse != Reuse::Library || !ms || ms->libraryEstimator.empty())
     return std::nullopt;
   if (a.dot.getName().stripDialect() != "contract" ||
-      a.dot.getNumOperands() != 2 || a.routed() ||
+      a.offsets() ||
       a.domain.getNumOperands() != 1)
     return std::nullopt;
   auto lhsArg = dyn_cast<BlockArgument>(a.dot.getOperand(0));

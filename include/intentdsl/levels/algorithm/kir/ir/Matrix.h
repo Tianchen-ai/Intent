@@ -2,6 +2,8 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
 namespace intentdsl::kir {
+mlir::Value contractOffsets(mlir::Operation &op);
+mlir::Value contractRoutes(mlir::Operation &op);
 bool matrixDomain(mlir::func::FuncOp fn);
 // A physical node may expose the logical calculation enclosed by its verified
 // reduction loop. Its result occupies the loop's SSA result in the epilogue.

@@ -508,6 +508,8 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
   root.addRegion();
   at.setInsertionPointToStart(&at.create(root)->getRegion(0).emplaceBlock());
   OperationState contract(dot->getLoc(), (dialect + ".contract").str());
+  contract.addAttribute("operandSegmentSizes",
+                        at.getDenseI32ArrayAttr({1, 1, segmented, inner != nullptr}));
   contract.addAttributes(attrs);
   contract.addOperands(operands);
   auto tensor = RankedTensorType::get(mem.getShape(), at.getF32Type());
@@ -741,6 +743,7 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, c
       next.addTypes(carrier(t));
     if (op == dot) {
       if (code == "contract") {
+        next.addAttribute("operandSegmentSizes", b.getDenseI32ArrayAttr({1, 1, 0, 0}));
         for (auto side : sides) {
           auto axes =
               op->getAttrOfType<DenseI64ArrayAttr>(("axes_" + side).str());

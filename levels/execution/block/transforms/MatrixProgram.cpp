@@ -31,10 +31,10 @@ void matrixTiles(Tiles &t, intentdsl::block::MatrixAccess &p,
                                    t.like(y, x.getType()));
   };
   bool sparse=p.dot.getName().stripDialect()=="sparse_matrix";
-  bool segmented = !splitWorkspace && !sparse && p.dot.getNumOperands() > 2;
+  bool segmented = !splitWorkspace && p.offsets();
   scf::IfOp active;
   if (segmented) {
-    auto bounds = p.dot.getOperand(2);
+    auto bounds = p.offsets();
     auto next = b.create<arith::AddIOp>(loc, gp, t.integer(1));
     auto at = [&](Value i) -> Value {
       auto raw = t.read(bounds, t.address(bounds, i, {-1}));
@@ -69,7 +69,7 @@ void matrixTiles(Tiles &t, intentdsl::block::MatrixAccess &p,
   Value multiplicity;
   bool isRouted = !splitWorkspace && p.routed();
   if (isRouted) {
-    auto route = p.dot.getOperand(3), y = p.domain.getOperand(0);
+    auto route = p.routes(), y = p.domain.getOperand(0);
     auto coord = b.create<arith::SelectOp>(
         loc, less(row, t.integer(0)), b.create<arith::AddIOp>(loc, row, t.like(t.integer(m), row.getType())), row);
     auto ids = t.read(route, t.address(route, coord.getResult(), {0}), validRow);

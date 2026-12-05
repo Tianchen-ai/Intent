@@ -297,7 +297,7 @@ LogicalResult verifyMatrixPartition(func::FuncOp fn, Operation &region,
   }
   auto facts = p.services.get<CallFacts>();
   auto s = kir::contractionShape(dot, region.getOperand(0), *facts);
-  bool routed = kind == "contract" && dot.getNumOperands() == 4;
+  bool routed = bool(kir::contractRoutes(dot));
   auto routing = region.getAttrOfType<StringAttr>("cpu.route_storage");
   if (routed ? (!routing || routing != "gather-once-private-output")
              : bool(routing))

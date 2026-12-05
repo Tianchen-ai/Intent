@@ -299,7 +299,7 @@ struct MatrixLowerer {
     Value ri = b.create<arith::AddIOp>(loc, r, off);
     if (!p.routed())
       return ri;
-    Value ids = p.dot.getOperand(3), dst = p.domain.getOperand(0);
+    Value ids = p.routes(), dst = p.domain.getOperand(0);
     int64_t q =
         fn.getArgAttrOfType<DenseI64ArrayAttr>(p.slot(dst), "block.shape")[1];
     Value raw = toI64(loadAt(globalPtr(ids, {ri}), cI64(0), b.getI32Type()));
@@ -1507,7 +1507,7 @@ struct MatrixLowerer {
     } else if (mode == "pitched-dma") {
       Value base =
           termPtr(v, kAx, bAx, lhs ? inputRow(r, cI64(0)) : c, kk, gVal);
-      if (!lhs || (!p.routed() && p.dot.getNumOperands() <= 2)) {
+      if (!lhs || !p.offsets()) {
         if (Operation *addrOp = base.getDefiningOp()) {
           int64_t outAx = lhs ? memberAx : kAx;
           int64_t inAx = lhs ? kAx : memberAx;
@@ -1583,11 +1583,10 @@ struct MatrixLowerer {
         setup.getAttrOfType<StringAttr>("bangc.writeback").getValue();
     bool hasBf16Guard = p.dot.hasAttr("bangc.bf16_arithmetic");
     bool isWindow = p.dot.getName().stripDialect() == "window_contract";
-    bool isRagged = p.dot.getName().stripDialect() == "contract" &&
-                    p.dot.getNumOperands() > 2;
+    bool isRagged = bool(p.offsets());
     bool isRouted = p.routed();
-    Value routedIds = isRouted ? p.dot.getOperand(3) : Value{};
-    Value raggedOffsets = isRagged ? p.dot.getOperand(2) : Value{};
+    Value routedIds = p.routes();
+    Value raggedOffsets = p.offsets();
     Value dst = p.domain.getOperand(0);
     Type outElem = carrierElemType(dst);
 

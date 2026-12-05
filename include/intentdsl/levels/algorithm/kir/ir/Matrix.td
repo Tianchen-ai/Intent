@@ -1,10 +1,12 @@
+include "intentdsl/levels/algorithm/kir/ir/MatrixInterfaces.td"
 // Logical operations shared by execution nodes which preserve the value region.
 multiclass MatrixExpressions<Dialect d> {
   def Domain : Op<d,"matrix_domain",[SingleBlock]> {
     let arguments=(ins AnyMemRef:$output); let regions=(region AnyRegion:$body);
   }
-  def Contract : Op<d,"contract"> {
-    let arguments=(ins AnyMemRef:$lhs, AnyMemRef:$rhs, Variadic<AnyMemRef>:$segments,
+  def Contract : Op<d,"contract",[AttrSizedOperandSegments, MatrixSegments]> {
+    let arguments=(ins AnyMemRef:$lhs, AnyMemRef:$rhs, Optional<AnyMemRef>:$offsets,
+                       Optional<AnyMemRef>:$routes,
                        I64Attr:$lhs_k,I64Attr:$rhs_k,I64Attr:$lhs_batch,I64Attr:$rhs_batch);
     let results=(outs AnyRankedTensor:$sums);
   }

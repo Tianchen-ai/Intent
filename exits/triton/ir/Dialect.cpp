@@ -13,6 +13,7 @@
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/Support/MathExtras.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
 #define GET_OP_CLASSES

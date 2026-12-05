@@ -13,6 +13,7 @@
 
 #include "Dialect.h.inc"
 #include "Dialect.cpp.inc"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
 #define GET_OP_CLASSES
