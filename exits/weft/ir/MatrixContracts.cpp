@@ -474,6 +474,8 @@ void registerWeftMatrixContracts(Unit &u) {
 
 void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
                                  bool isRvv) {
+  m.nativePanelProduct = !isRvv;
+  m.f32OuterRegisters = 16;
   if (!isRvv)
     m.populateVendorBrgemmContracts("exits/weft", "brgemm-panels", v);
   auto nativeShapes =

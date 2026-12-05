@@ -1964,7 +1964,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
            {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(0))});
     makeOp(b, loc, "host_free", {bGrpBuf}, {},
            {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(1))});
-  } else if (useKcMacro && G == 1 && mbStatic >= 8 && ncStatic >= 8) {
+  } else if (useKcMacro && domain.hasAttr("cpu.grid_2d")) {
     int64_t ldb = views[1].panelStrides[0];
     int64_t kLastStatic = ((K - 1) / kBrgemmKc) * kBrgemmKc;
     Value kLastV = hConst(kLastStatic);
@@ -2115,28 +2115,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Value jobIv = ptBb->getArgument(0);
     if (usesBrgemm)
       emitGuardNotThrOk();
-    int64_t rhsElemBytes =
-        cast<MemRefType>(fn.getArgument(views[1].slot).getType())
-            .getElementTypeBitWidth() /
-        8;
-    int64_t f32PanelBytes =
-        (packing == "f32-panels-per-call" || packing == "decoded-f32-panels")
-            ? 4
-            : rhsElemBytes;
-    int64_t tilePanelBytes = K * nr * f32PanelBytes;
-    int64_t tileLhsBytes = mr * K * f32PanelBytes;
-    int64_t colGroup = 1;
-    if (!windowed && !grouped && !packing.empty()) {
-      constexpr int64_t kL2TileBudget = (7 * 1024 * 1024) / 4; // 1.75 MiB
-      if (ncStatic >= 4 && 4 * tilePanelBytes + tileLhsBytes <= kL2TileBudget)
-        colGroup = 4;
-      else if (ncStatic >= 3 &&
-               3 * tilePanelBytes + tileLhsBytes <= kL2TileBudget)
-        colGroup = 3;
-      else if (ncStatic >= 2 &&
-               2 * tilePanelBytes + tileLhsBytes <= kL2TileBudget)
-        colGroup = 2;
-    }
+    int64_t colGroup = domain.getAttrOfType<IntegerAttr>("cpu.column_group").getInt();
     SmallVector<Type, 7> tcTypes(7, b.getIndexType());
     Operation *tcOp =
         makeOp(b, loc, "host_tile_coords", {jobIv}, tcTypes,

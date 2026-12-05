@@ -233,7 +233,6 @@ llvm::Error describeWeftMatrixPackage(func::FuncOp fn, Operation &prog,
 
 LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   MLIRContext *ctx = fn.getContext();
-  bool boundWidening = record.grouped;
   auto *task = intentdsl::cpu::findMatrixTask(fn);
   if (!task)
     return failure();
@@ -300,14 +299,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     multiplicity = argShape(slotOf(dstArg))[1];
   }
 
-  int64_t rowsDim =
-      (!grouped && !routed && M > 0 && mr > 0)
-          ? (M <= mr ? M : (M % mr == 0 ? mr : -1))
-          : -1;
-  int64_t cols = N <= nr ? N : (N % nr == 0 ? nr : -2);
-  bool isPack32 = (packing == "vnni-pack32-panels");
-  if (isPack32 && (cols < 0 || cols % 16 != 0))
-    cols = -2;
+  auto shape = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.panel_extents");
+  int64_t rowsDim = shape[0], cols = shape[1] < 0 ? -2 : shape[1];
+  bool isPack32 = packing == "vnni-pack32-panels";
 
   Type f32Ty = Float32Type::get(ctx);
 
@@ -657,16 +651,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   } else {
     bool isInt = slots[0].t.elemTy.isInteger(8);
     Type accElem = isInt ? i32Ty : f32Ty;
-    int64_t staticCols = slots.back().t.dims[1];
-    int64_t vecLanes = std::max<int64_t>(1, tile[3]);
-    int64_t colGroups =
-        staticCols > 0 ? (staticCols + vecLanes - 1) / vecLanes : 99;
-    bool canUseOuterContract =
-        (!boundWidening && (!isInt || usesBrgemm || isPack32)) ||
-        (slots[0].t.elemTy.isF32() && slots.back().t.elemTy.isF32() &&
-         staticCols > 0 && mr * colGroups <= 16);
-
-    if (canUseOuterContract) {
+    if (domain.hasAttr("cpu.tile_product")) {
       SmallVector<std::optional<Value>> aSel(slots[0].t.dims.size(),
                                              std::nullopt);
       SmallVector<std::optional<Value>> bSel(slots[1].t.dims.size(),
@@ -1526,8 +1511,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   };
   Block *jobsIfBb = makeHostIf(hCmp(arith::CmpIPredicate::sgt, jobs_v, z0));
   enterBlock(jobsIfBb);
-  bool use2DGrid = usesBrgemm && G == 1 && !grouped && !routed && !windowed &&
-                   mbStatic >= 8 && ncStatic >= 8;
+  bool use2DGrid = domain.hasAttr("cpu.grid_2d");
   Block *tlsParBb = nullptr;
   Value tlsATileBuf, tlsBGrpBuf;
   Value vG, vC, vR, vCiLocal, vEnd;

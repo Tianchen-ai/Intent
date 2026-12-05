@@ -17,6 +17,8 @@ struct MatrixMachine {
   std::vector<MatrixImplementation> choices, records;
   std::string integerPacking, estimate;
   int64_t brgemmKBlock = 0;
+  bool nativePanelProduct = false;
+  unsigned f32OuterRegisters = 0;
   std::vector<MatrixImplementation> contracts;
   void addContract(int64_t r, int64_t c, int64_t d, int64_t lanes,
                    llvm::StringRef unitId, llvm::StringRef id,
