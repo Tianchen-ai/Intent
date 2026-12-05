@@ -23,24 +23,8 @@ using namespace mlir;
 TerminalPrinter mojoMatrixPrinter();
 
 namespace {
-enum class OriginSym {
-  Zero,
-  Src,
-  Dest,
-  DestDivMult,
-  DestModMult,
-  Col,
-  Group,
-  Batch,
-  Chunk,
-  ChunkTimesK,
-  Head
-};
-
-struct OriginTerm {
-  OriginSym sym;
-  int64_t stride;
-};
+using intentdsl::cpu::OriginTerm;
+using intentdsl::cpu::PanelCoord;
 
 struct ViewDesc {
   unsigned slot;
@@ -243,13 +227,13 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   };
 
   SmallVector<ViewDesc> views;
-  auto addOrigin = [&](Value v, ArrayRef<OriginSym> idxSyms,
+  auto addOrigin = [&](Value v, ArrayRef<PanelCoord> idxSyms,
                        ArrayRef<int> panelAxes, bool isOut = false) {
     unsigned s = slotOf(v);
     auto st = argStrides(s);
     SmallVector<OriginTerm, 4> terms;
     for (auto [ax, sym] : llvm::enumerate(idxSyms))
-      if (sym != OriginSym::Zero && st[ax] != 0)
+      if (sym != PanelCoord::Zero && st[ax] != 0)
         terms.push_back({sym, st[ax]});
     SmallVector<int64_t> pSt;
     for (int ax : panelAxes)
@@ -261,25 +245,11 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   bool grouped = offsetsSlot >= 0;
 
   if (kind == "contract") {
-    auto addPanel = [&](Value v, int kAx, int bAx, bool isLhs) {
-      int rank = cast<MemRefType>(v.getType()).getRank();
-      SmallVector<OriginSym> idx(rank, OriginSym::Zero);
-      int freeAx = 0;
-      while (freeAx == kAx || freeAx == bAx)
-        ++freeAx;
-      idx[freeAx] = isLhs ? OriginSym::Src : OriginSym::Col;
-      if (bAx >= 0)
-        idx[bAx] = OriginSym::Group;
-      addOrigin(v, idx,
-                isLhs ? ArrayRef<int>{freeAx, kAx}
-                      : ArrayRef<int>{kAx, freeAx});
-    };
-    int ak = dot.getAttrOfType<IntegerAttr>("lhs_k").getInt();
-    int bk = dot.getAttrOfType<IntegerAttr>("rhs_k").getInt();
-    int ab = dot.getAttrOfType<IntegerAttr>("lhs_batch").getInt();
-    int bb = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-    addPanel(dot.getOperand(0), ak, ab, true);
-    addPanel(dot.getOperand(1), bk, bb, false);
+      for (unsigned i=0;i<2;++i) {
+        auto layout = intentdsl::cpu::readContractLayout(domain,i);
+        if (failed(layout)) return failure();
+        addOrigin(dot.getOperand(i),layout->origin,layout->axes);
+      }
     if (packing == "f32-panels-per-call") {
       views[0].dtype = views[1].dtype = "f32";
       int64_t lhsPanelStride =
@@ -291,24 +261,24 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     }
   } else if (kind == "window_contract") {
     addOrigin(dot.getOperand(0),
-              {OriginSym::Batch, OriginSym::ChunkTimesK, OriginSym::Head,
-               OriginSym::Src},
+              {PanelCoord::Batch, PanelCoord::ChunkTimesK, PanelCoord::Head,
+               PanelCoord::Src},
               {3, 1});
     views.push_back({slotOf(dot.getOperand(1)),
                      argDtype(slotOf(dot.getOperand(1))),
-                     {{OriginSym::Group, K * N}, {OriginSym::Col, 1}},
+                     {{PanelCoord::Group, K * N}, {PanelCoord::Col, 1}},
                      {N, 1},
                      false});
     if (packing == "mapped-f32-panels") {
       views[0].dtype = views[1].dtype = "f32";
-      views[0].originTerms = {{OriginSym::Group, M * K}, {OriginSym::Src, K}};
+      views[0].originTerms = {{PanelCoord::Group, M * K}, {PanelCoord::Src, K}};
       views[0].panelStrides = {K, 1};
     }
   } else if (kind == "scaled_contract") {
     views.push_back(
-        {slotOf(dot.getOperand(0)), "f32", {{OriginSym::Src, K}}, {K, 1}, false});
+        {slotOf(dot.getOperand(0)), "f32", {{PanelCoord::Src, K}}, {K, 1}, false});
     views.push_back(
-        {slotOf(dot.getOperand(2)), "f32", {{OriginSym::Col, 1}}, {N, 1}, false});
+        {slotOf(dot.getOperand(2)), "f32", {{PanelCoord::Col, 1}}, {N, 1}, false});
   } else if (kind == "quant_contract" && packing == "decoded-f32-panels") {
     const auto *qSpec = intentdsl::kir::lookupQuantFormat(
         dot.getAttrOfType<StringAttr>("format").getValue());
@@ -316,9 +286,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         qSpec->roleLayout != intentdsl::kir::QuantRoleLayout::BlockScaledPair)
       return dot.emitError("unsupported software-quantized contraction in exits/mojo");
     views.push_back(
-        {slotOf(dot.getOperand(0)), "f32", {{OriginSym::Src, K}}, {K, 1}, false});
+        {slotOf(dot.getOperand(0)), "f32", {{PanelCoord::Src, K}}, {K, 1}, false});
     views.push_back(
-        {slotOf(dot.getOperand(2)), "f32", {{OriginSym::Col, 1}}, {nr, 1}, false});
+        {slotOf(dot.getOperand(2)), "f32", {{PanelCoord::Col, 1}}, {nr, 1}, false});
   } else {
     return dot.emitError("unsupported contraction kind in exits/mojo: ") << kind;
   }
@@ -332,8 +302,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       unsigned bIdx = views.size();
       addOrigin(op.getOperand(1),
                 {cast<MemRefType>(dstArg.getType()).getRank() == 1
-                     ? OriginSym::Dest
-                     : OriginSym::Col},
+                     ? PanelCoord::Dest
+                     : PanelCoord::Col},
                 {0});
       epilogue.push_back({EpilogueStep::Bias, bIdx, {}, {}});
     } else if (n == "convert_matrix") {
@@ -348,21 +318,21 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
 
   if (kind == "window_contract")
     addOrigin(dstArg,
-              {OriginSym::Batch, OriginSym::Chunk, OriginSym::Head,
-               OriginSym::Dest, OriginSym::Col},
+              {PanelCoord::Batch, PanelCoord::Chunk, PanelCoord::Head,
+               PanelCoord::Dest, PanelCoord::Col},
               {3, 4}, true);
   else if (routed)
     addOrigin(dstArg,
-              {OriginSym::DestDivMult, OriginSym::DestModMult, OriginSym::Col},
+              {PanelCoord::DestDivMult, PanelCoord::DestModMult, PanelCoord::Col},
               {0, 2}, true);
   else {
     int dstRank = cast<MemRefType>(dstArg.getType()).getRank();
     if (dstRank == 1)
-      addOrigin(dstArg, {OriginSym::Dest}, {0}, true);
+      addOrigin(dstArg, {PanelCoord::Dest}, {0}, true);
     else if (dstRank == 2)
-      addOrigin(dstArg, {OriginSym::Dest, OriginSym::Col}, {0, 1}, true);
+      addOrigin(dstArg, {PanelCoord::Dest, PanelCoord::Col}, {0, 1}, true);
     else
-      addOrigin(dstArg, {OriginSym::Group, OriginSym::Dest, OriginSym::Col},
+      addOrigin(dstArg, {PanelCoord::Group, PanelCoord::Dest, PanelCoord::Col},
                 {1, 2}, true);
   }
   SmallVector<int64_t> origDstStrides(
@@ -1270,42 +1240,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   };
   auto evalOrigin = [&](const ViewDesc &v, const HostCoordEnv &env) -> Value {
     Value acc = z0;
+    intentdsl::cpu::PanelOrigin origin{z0,env.g,env.c,env.r,env.src,env.dest,env.batch,env.chunk,env.head,K_v,nr,multiplicity};
     for (const auto &term : v.originTerms) {
-      Value symVal = z0;
-      switch (term.sym) {
-      case OriginSym::Zero:
-        break;
-      case OriginSym::Src:
-        symVal = env.src;
-        break;
-      case OriginSym::Dest:
-        symVal = env.dest;
-        break;
-      case OriginSym::DestDivMult:
-        symVal = host.div(env.dest, host.index(multiplicity));
-        break;
-      case OriginSym::DestModMult:
-        symVal = host.rem(env.dest, host.index(multiplicity));
-        break;
-      case OriginSym::Col:
-        symVal = env.c;
-        break;
-      case OriginSym::Group:
-        symVal = env.g;
-        break;
-      case OriginSym::Batch:
-        symVal = env.batch;
-        break;
-      case OriginSym::Chunk:
-        symVal = env.chunk;
-        break;
-      case OriginSym::ChunkTimesK:
-        symVal = host.mul(env.chunk, K_v);
-        break;
-      case OriginSym::Head:
-        symVal = env.head;
-        break;
-      }
+      Value symVal = origin.coordinate(host,term.coord);
       acc = host.add(acc, host.mul(symVal, host.index(term.stride)));
     }
     return acc;

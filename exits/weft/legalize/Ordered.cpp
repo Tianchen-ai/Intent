@@ -2515,6 +2515,7 @@ struct OrderedLowerer {
     TaskTerm max(TaskTerm a, TaskTerm b) { return select(l.cmp("gt",a,b,"i1"),a,b); }
     TaskTerm tileProduct(TaskTerm a,TaskTerm step,int64_t) { return mul(a,step); }
     TaskTerm high;
+    TaskTerm upper(int64_t) { return high; }
     TaskTerm clamp(TaskTerm a, TaskTerm zero, int64_t extent) {
       a = select(l.cmp("lt",a,zero,"i1"),zero,a);
       high = index(extent);
@@ -4014,34 +4015,24 @@ struct ProductPanel {
   }
 };
 
-LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
+LogicalResult emitTaskProductTiles(OrderedLowerer &l, Block &body,
                                 int64_t tokens) {
   auto panelPlan = intentdsl::cpu::readFoldProductPanels(l.space);
   if (!panelPlan)
     return l.space.emitError("cannot realize the selected fold panel");
   auto &p = panelPlan->base;
   auto &b = l.b;
-  auto before = [&](int lane) {
-    for (auto &op : body) {
-      if (&op == p.loop.getOperation())
-        break;
-      if (failed(l.lowerOp(op, 1, lane)))
-        return failure();
-    }
-    return success();
-  };
   auto owner0 = l.lanes[0].at(p.owner);
   auto zero = l.idx(0), step = l.idx(tokens);
   OrderedLowerer::IndexMath math{l};
-  auto split = intentdsl::cpu::foldPanelBoundary(p, l.batch, tokens, zero, step, math, [](int64_t) {},
+  Operation *fold;
+  SmallVector<std::string> accTypes;
+  return intentdsl::cpu::lowerFoldProducts(p, l.batch, tokens, zero, step, math, [](int64_t) {},
       [&](int64_t lane, Value limit) -> FailureOr<TaskTerm> {
         for (auto *op : p.boundOps)
           if (failed(l.lowerOp(*op, 1, lane))) return failure();
         return l.lanes[lane].at(limit);
-      });
-  if (failed(split)) return failure();
-  auto bound = *split;
-  auto low = p.prefix ? zero : bound, high = p.prefix ? bound : math.high;
+      }, [&](TaskTerm low, TaskTerm high) {
   ProductPanel panel{l, p, llvm::DenseMap<Operation *, const intentdsl::cpu::FoldProductScoreTerm *>(), tokens, {}};
   for (const auto &st : panelPlan->scores)
     panel.scoreMap[st.productOp] = &st;
@@ -4057,7 +4048,6 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
   };
   setAxes(panelPlan->scores.front().ownerRead);
   setAxes(panelPlan->scores.front().stepRead);
-  SmallVector<std::string> accTypes;
   SmallVector<Value> args{low.v, high.v, step.v};
   SmallVector<Attribute> tys;
   SmallVector<Type> results;
@@ -4071,7 +4061,7 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
     results.push_back(b.getIndexType());
   }
   auto types = b.getArrayAttr(tys);
-  auto *fold = makeOp(b, l.loc, "task_for", args, results,
+  fold = makeOp(b, l.loc, "task_for", args, results,
                       {b.getNamedAttr("iter_types", types)}, 1);
   {
     OpBuilder::InsertionGuard g(b);
@@ -4094,6 +4084,8 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
     makeOp(b, l.loc, "task_yield", values, {},
            {b.getNamedAttr("val_types", types)});
   }
+  return success();
+  }, [&](TaskTerm bound) {
   auto *fringe =
       makeOp(b, l.loc, "task_for", {zero.v, l.idx(l.batch).v, l.idx(1).v}, {},
              {b.getNamedAttr("iter_types", b.getArrayAttr({}))}, 1);
@@ -4102,10 +4094,9 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
   b.setInsertionPointToStart(&fb);
   TaskTerm lane{fb.addArgument(b.getIndexType(), l.loc), "index"};
   l.lanes[0][p.owner] = l.bin("add", owner0, lane, "index");
-  if (failed(before(0)))
-    return failure();
-  auto fringeArgs = intentdsl::cpu::foldFringe(p, bound.v, [&](Value v) { return l.lanes[0].at(v).v; });
-  for (auto [i, initial] : llvm::enumerate(p.loop.getInitArgs())) {
+  auto result = intentdsl::cpu::emitFoldFringe(p, bound.v,
+      [&](Value v) { return l.lanes[0].at(v).v; },
+      [&](size_t i, Value initial) {
     auto ty = l.vectorType(initial);
     auto *row = makeOp(b, l.loc, "task_extract", {fold->getResult(i), lane.v},
                        {b.getIndexType()},
@@ -4114,16 +4105,17 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
                         b.getNamedAttr("in_type", b.getStringAttr(accTypes[i])),
                         b.getNamedAttr("point_type", b.getStringAttr("index")),
                         b.getNamedAttr("val_type", b.getStringAttr(ty))});
-    fringeArgs.initial.push_back(row->getResult(0));
-  }
-  if (failed(l.lowerOp(*p.loop, 1, 0, &fringeArgs)))
-    return failure();
-  for (Operation *op = p.loop->getNextNode(); op; op = op->getNextNode())
-    if (failed(l.lowerOp(*op, 1, 0)))
-      return failure();
+    return row->getResult(0);
+  }, [&](Operation *first, Operation *end, const intentdsl::cpu::FoldRemainder *tail) {
+    for (auto *op = first ? first : &body.front(); op && op != end; op=op->getNextNode())
+      if (failed(l.lowerOp(*op,1,0,tail))) return failure();
+    return success();
+  });
+  if (failed(result)) return failure();
   makeOp(b, l.loc, "task_yield", {}, {},
          {b.getNamedAttr("val_types", b.getArrayAttr({}))});
   return success();
+  });
 }
 } // namespace
 
@@ -5211,7 +5203,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   }
 
   LogicalResult bodyStatus =
-      foldTile ? lowerFoldProducts(lowerer, srcBb, foldTile[1])
+      foldTile ? emitTaskProductTiles(lowerer, srcBb, foldTile[1])
       : useTiled2D
           ? lowerer.lowerTiledTwoPassBody(srcBb, tiledPlan, iotaOwn64,
                                           iotaTok64, qSlotOff, tileSlotOff)
@@ -5481,26 +5473,7 @@ LogicalResult verifyWeftOrdered(ModuleOp m, const TargetProfile &p,
       prog.getRegion(1).empty())
     return prog.emitError("incomplete weft_host.owner_program regions");
 
-  std::optional<compilerinfra::IntegerRangeContext> ranges;
-  bool badAddr = m.walk([&](Operation *op) {
-                    if (op->getName().getStringRef() != "weft_host.address")
-                      return WalkResult::advance();
-                    auto bits = op->getAttrOfType<IntegerAttr>("index_bits");
-                    if (!bits || (bits.getInt() != 32 && bits.getInt() != 64)) {
-                      op->emitError(
-                          "weft_host.address requires i32 or i64 index_bits");
-                      return WalkResult::interrupt();
-                    }
-                    if (bits.getInt() == 32 && !ranges)
-                      ranges.emplace(fn.getOperation());
-                    if (bits.getInt() == 32 && !intentdsl::cpu::canNarrowLinearAddress(*op, &*ranges)) {
-                      op->emitError("32-bit Weft ordered address lacks a "
-                                    "proven signed i32 range");
-                      return WalkResult::interrupt();
-                    }
-                    return WalkResult::advance();
-                  }).wasInterrupted();
-  if (badAddr)
+  if (failed(intentdsl::cpu::verifyMaterializedAddresses(fn, "weft_host.address")))
     return failure();
 
   if (failed(weftTerminalPrinter().verify(m, p)))

@@ -49,26 +49,8 @@ struct WeftTypeSpec {
   }
 };
 
-enum class CoordTag {
-  Zero,
-  G,
-  C,
-  CTile,
-  R,
-  Src,
-  Dest,
-  DestDivMult,
-  DestModMult,
-  Batch,
-  Chunk,
-  ChunkTimesK,
-  Head,
-};
-
-struct AddrTerm {
-  CoordTag coord;
-  int64_t stride;
-};
+using intentdsl::cpu::OriginTerm;
+using intentdsl::cpu::PanelCoord;
 
 enum class BaseKind {
   ArgSlot,
@@ -83,7 +65,7 @@ struct SlotSpec {
   BaseKind baseKind = BaseKind::ArgSlot;
   unsigned argSlot = 0;
   int64_t byteOffset = 0;
-  SmallVector<AddrTerm> addrTerms;
+  SmallVector<OriginTerm> addrTerms;
   SmallVector<int64_t> panelStrides;
   bool writes = false;
   bool isRoutedTempOut = false;
@@ -289,13 +271,13 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   SmallVector<SlotSpec, 8> slots;
   auto addArgSlot = [&](Value v, Type overrideElem, SmallVector<int64_t> dims,
-                        SmallVector<int64_t> axes, ArrayRef<CoordTag> coordTags,
+                        SmallVector<int64_t> axes, ArrayRef<PanelCoord> coordTags,
                         ArrayRef<int> panelAxes, bool isWrite = false) {
     unsigned s = slotOf(v);
     auto st = argStrides(s);
-    SmallVector<AddrTerm> terms;
+    SmallVector<OriginTerm> terms;
     for (auto [ax, tag] : llvm::enumerate(coordTags))
-      if (tag != CoordTag::Zero)
+      if (tag != PanelCoord::Zero)
         terms.push_back({tag, st[ax]});
     SmallVector<int64_t> pSt;
     for (int ax : panelAxes)
@@ -314,36 +296,19 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   if (!emptyRed) {
     if (kind == "contract") {
-      int ak = dot.getAttrOfType<IntegerAttr>("lhs_k").getInt();
-      int bk = dot.getAttrOfType<IntegerAttr>("rhs_k").getInt();
       int ab = dot.getAttrOfType<IntegerAttr>("lhs_batch").getInt();
       int bb = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-
-      auto buildContractInput = [&](Value v, int kAx, int bAx, bool isLhs) {
-        int rank = cast<MemRefType>(v.getType()).getRank();
-        SmallVector<CoordTag> tags(rank, CoordTag::Zero);
-        int freeAx = 0;
-        while (freeAx == kAx || freeAx == bAx)
-          ++freeAx;
-        tags[freeAx] = isLhs ? CoordTag::Src : CoordTag::C;
-        if (bAx >= 0)
-          tags[bAx] = CoordTag::G;
-        addArgSlot(v, {},
-                   isLhs ? SmallVector<int64_t>{rowsDim, K}
-                         : SmallVector<int64_t>{K, cols},
-                   isLhs ? SmallVector<int64_t>{1, 3}
-                         : SmallVector<int64_t>{3, 2},
-                   tags,
-                   isLhs ? ArrayRef<int>{freeAx, kAx}
-                         : ArrayRef<int>{kAx, freeAx});
-      };
-      buildContractInput(dot.getOperand(0), ak, ab, true);
-      buildContractInput(dot.getOperand(1), bk, bb, false);
-
+      for (unsigned i=0;i<2;++i) {
+        auto layout = intentdsl::cpu::readContractLayout(domain,i);
+        if (failed(layout)) return failure();
+        addArgSlot(dot.getOperand(i), {},
+             i ? SmallVector<int64_t>{K,cols} : SmallVector<int64_t>{rowsDim,K},
+             i ? SmallVector<int64_t>{3,2} : SmallVector<int64_t>{1,3}, layout->origin, layout->axes);
+      }
       int64_t ncCount = nr > 0 ? (N + nr - 1) / nr : 0;
       if (routed) {
         slots[0].baseKind = BaseKind::Members;
-        slots[0].addrTerms = {{CoordTag::R, K}};
+        slots[0].addrTerms = {{PanelCoord::Row, K}};
         slots[0].panelStrides = {K, 1};
         if (packing == "f32-panels-per-call")
           slots[0].t.elemTy = f32Ty;
@@ -352,9 +317,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         slots[0].t.elemTy = f32Ty;
         slots[0].baseKind = BaseKind::Left;
         slots[0].addrTerms =
-            ab < 0 ? SmallVector<AddrTerm>{{CoordTag::Src, lhsStride}}
-                   : SmallVector<AddrTerm>{{CoordTag::G, M * lhsStride},
-                                           {CoordTag::Src, lhsStride}};
+            ab < 0 ? SmallVector<OriginTerm>{{PanelCoord::Src, lhsStride}}
+                   : SmallVector<OriginTerm>{{PanelCoord::Group, M * lhsStride},
+                                           {PanelCoord::Src, lhsStride}};
         slots[0].panelStrides = {lhsStride, 1};
       }
 
@@ -364,8 +329,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         slots[1].baseKind = BaseKind::Rhs;
         slots[1].addrTerms.clear();
         if (bb >= 0)
-          slots[1].addrTerms.push_back({CoordTag::G, ncCount * K * nr});
-        slots[1].addrTerms.push_back({CoordTag::CTile, K * nr});
+          slots[1].addrTerms.push_back({PanelCoord::Group, ncCount * K * nr});
+        slots[1].addrTerms.push_back({PanelCoord::ColumnTile, K * nr});
         slots[1].panelStrides = {nr, 1};
       } else if (isPack32) {
         int64_t kBlk = slots[0].t.elemTy.isInteger(8) ? 4 : 2;
@@ -381,21 +346,21 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         slots[1].baseKind = BaseKind::Rhs;
         slots[1].addrTerms.clear();
         if (bb >= 0)
-          slots[1].addrTerms.push_back({CoordTag::G, ncCount * kPad * nr});
-        slots[1].addrTerms.push_back({CoordTag::CTile, kPad * nr});
+          slots[1].addrTerms.push_back({PanelCoord::Group, ncCount * kPad * nr});
+        slots[1].addrTerms.push_back({PanelCoord::ColumnTile, kPad * nr});
         slots[1].panelStrides = {nr * kBlk, kBlk, 1};
       }
     } else if (kind == "window_contract") {
       addArgSlot(dot.getOperand(0), {}, {rowsDim, K}, {1, 3},
-                 {CoordTag::Batch, CoordTag::ChunkTimesK, CoordTag::Head,
-                  CoordTag::Src},
+                 {PanelCoord::Batch, PanelCoord::ChunkTimesK, PanelCoord::Head,
+                  PanelCoord::Src},
                  {3, 1});
       Type element = dot.getRegion(0).front().back().getOperand(0).getType();
       slots.push_back({{element, {K, cols}, {3, 2}},
                        BaseKind::Rhs,
                        0,
                        0,
-                       {{CoordTag::G, K * N}, {CoordTag::C, 1}},
+                       {{PanelCoord::Group, K * N}, {PanelCoord::Col, 1}},
                        {N, 1},
                        false,
                        false,
@@ -403,7 +368,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       if (packing == "mapped-f32-panels") {
         slots[0].t.elemTy = slots[1].t.elemTy = f32Ty;
         slots[0].baseKind = BaseKind::Left;
-        slots[0].addrTerms = {{CoordTag::G, M * K}, {CoordTag::Src, K}};
+        slots[0].addrTerms = {{PanelCoord::Group, M * K}, {PanelCoord::Src, K}};
         slots[0].panelStrides = {K, 1};
       }
     } else if (kind == "quant_contract" && packing == "decoded-f32-panels") {
@@ -414,7 +379,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                        BaseKind::Left,
                        0,
                        0,
-                       {{CoordTag::Src, K}},
+                       {{PanelCoord::Src, K}},
                        {K, 1},
                        false,
                        false,
@@ -423,7 +388,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                        BaseKind::Rhs,
                        0,
                        0,
-                       {{CoordTag::CTile, K * nr}},
+                       {{PanelCoord::ColumnTile, K * nr}},
                        {nr, 1},
                        false,
                        false,
@@ -433,7 +398,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                        BaseKind::Left,
                        0,
                        0,
-                       {{CoordTag::Src, K}},
+                       {{PanelCoord::Src, K}},
                        {K, 1},
                        false,
                        false,
@@ -442,7 +407,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                        BaseKind::Rhs,
                        0,
                        0,
-                       {{CoordTag::C, 1}},
+                       {{PanelCoord::Col, 1}},
                        {N, 1},
                        false,
                        false,
@@ -459,9 +424,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     if (n == "add_columns") {
       unsigned bIdx = slots.size();
       if (dstRank == 1)
-        addArgSlot(op.getOperand(1), {}, {rowsDim}, {1}, {CoordTag::Dest}, {0});
+        addArgSlot(op.getOperand(1), {}, {rowsDim}, {1}, {PanelCoord::Dest}, {0});
       else
-        addArgSlot(op.getOperand(1), {}, {cols}, {2}, {CoordTag::C}, {0});
+        addArgSlot(op.getOperand(1), {}, {cols}, {2}, {PanelCoord::Col}, {0});
       epilogue.push_back({EpilogueItem::Bias, bIdx, {}});
     } else if (n == "convert_matrix") {
       Type toT = elemScalarType(
@@ -472,8 +437,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   if (kind == "window_contract") {
     addArgSlot(dstArg, {}, {rowsDim, cols}, {1, 2},
-               {CoordTag::Batch, CoordTag::Chunk, CoordTag::Head,
-                CoordTag::Dest, CoordTag::C},
+               {PanelCoord::Batch, PanelCoord::Chunk, PanelCoord::Head,
+                PanelCoord::Dest, PanelCoord::Col},
                {3, 4}, true);
   } else if (routed) {
     int64_t dstBytes =
@@ -489,13 +454,13 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                      true,
                      mr * nr * dstBytes});
   } else if (dstRank == 1) {
-    addArgSlot(dstArg, {}, {rowsDim}, {1}, {CoordTag::Dest}, {0}, true);
+    addArgSlot(dstArg, {}, {rowsDim}, {1}, {PanelCoord::Dest}, {0}, true);
   } else if (dstRank == 2) {
-    addArgSlot(dstArg, {}, {rowsDim, cols}, {1, 2}, {CoordTag::Dest, CoordTag::C},
+    addArgSlot(dstArg, {}, {rowsDim, cols}, {1, 2}, {PanelCoord::Dest, PanelCoord::Col},
                {0, 1}, true);
   } else {
     addArgSlot(dstArg, {}, {rowsDim, cols}, {1, 2},
-               {CoordTag::G, CoordTag::Dest, CoordTag::C}, {1, 2}, true);
+               {PanelCoord::Group, PanelCoord::Dest, PanelCoord::Col}, {1, 2}, true);
   }
 
   SmallVector<int64_t> origDstStrides(
@@ -1328,37 +1293,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   Value vCols =
       emitDef(host.min(host.sub(N_v, vC), nr_v), std::max<int64_t>(0, nr));
 
-  auto resolveCoord = [&](CoordTag tag) -> Value {
-    switch (tag) {
-    case CoordTag::Zero:
-      return z0;
-    case CoordTag::G:
-      return vG;
-    case CoordTag::C:
-      return vC;
-    case CoordTag::CTile:
-      return host.div(vC, host.index(std::max<int64_t>(1, nr)));
-    case CoordTag::R:
-      return vR;
-    case CoordTag::Src:
-      return vSrc;
-    case CoordTag::Dest:
-      return vDest;
-    case CoordTag::DestDivMult:
-      return host.div(vDest, host.index(std::max<int64_t>(1, multiplicity)));
-    case CoordTag::DestModMult:
-      return host.rem(vDest, host.index(std::max<int64_t>(1, multiplicity)));
-    case CoordTag::Batch:
-      return vBatch;
-    case CoordTag::Chunk:
-      return vChunk;
-    case CoordTag::ChunkTimesK:
-      return host.mul(vChunk, K_v);
-    case CoordTag::Head:
-      return vHead;
-    }
-    return z0;
-  };
+  intentdsl::cpu::PanelOrigin origin{z0,vG,vC,vR,vSrc,vDest,vBatch,vChunk,vHead,K_v,
+                               std::max<int64_t>(1,nr),std::max<int64_t>(1,multiplicity)};
 
   auto resolveBase = [&](const SlotSpec &sl) -> Value {
     switch (sl.baseKind) {
@@ -1417,7 +1353,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     SmallVector<Value> addrCoords;
     SmallVector<int64_t> addrStrides;
     for (auto &term : sl.addrTerms) {
-      addrCoords.push_back(resolveCoord(term.coord));
+      addrCoords.push_back(origin.coordinate(host,term.coord));
       addrStrides.push_back(term.stride);
     }
     SmallVector<Value, 2> ptrOps{resolveBase(sl)};

@@ -2926,7 +2926,7 @@ llvm::Error describeMojoOrderedPackage(func::FuncOp fn, Operation &prog,
 }
 
 namespace {
-LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
+LogicalResult emitPackedProductTiles(OrderedLowerer &l, Block &body,
                                 SmallVectorImpl<IRMapping> &lanes,
                                 intentdsl::cpu::FoldProductsPanelPlan &plan,
                                 int64_t T, Operation *fn) {
@@ -3027,23 +3027,20 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
   struct IndexMath : intentdsl::cpu::HostBuilder {
     OpBuilder &builder;
     Location where;
+    Value upper(int64_t v) { return index(v); }
     Value max(Value a, Value b) { return builder.create<arith::MaxSIOp>(where, a,b); }
     Value clamp(Value a, Value z, int64_t hi) { auto low = max(z,a); return min(index(hi),low); }
     Value tileProduct(Value a, Value, int64_t n) { return mul(a,index(n)); }
   } math{{b,loc,"mojo_row"},b,loc};
   SmallVector<IRMapping, 1> boundLane;
-  auto split = intentdsl::cpu::foldPanelBoundary(p, B, T, zero, tile, math,
+  return intentdsl::cpu::lowerFoldProducts(p, B, T, zero, tile, math,
       [&](int64_t i) { boundLane.assign(1,lanes[0]); boundLane[0].map(p.owner, addIdx(b,loc,base,i)); },
       [&](int64_t, Value limit) -> FailureOr<Value> {
         for (auto *op : p.boundOps)
           if (failed(l.lowerBlock(body, boundLane, op, op->getNextNode()))) return failure();
         return boundLane[0].lookup(limit);
-      });
-  if (failed(split)) return failure();
-  Value bound = *split;
-  if (failed(range(
-          p.prefix ? zero : bound, p.prefix ? bound : constIdx(b, loc, p.steps),
-          T, [&](Value t) {
+      }, [&](Value lo, Value hi) {
+    return range(lo, hi, T, [&](Value t) {
             for (const auto &st : plan.scores) {
               Value out = scores.lookup(st.productOp->getResult(0));
               gemm(ptr(st.ownerRead, base, t), ptr(st.stepRead, base, t), out,
@@ -3099,20 +3096,18 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
             for (auto [n, at] : llvm::enumerate(plan.accumulators))
               gemm(weights[n], ptr(at.valueRead, base, t), accum[n], true);
             return success();
-          })))
-    return failure();
+          });
+  }, [&](Value bound) {
   return range(zero, constIdx(b, loc, B), 1, [&](Value i) {
     SmallVector<IRMapping, 1> row{lanes[0]};
     row[0].map(p.owner, sum(base, i));
-    if (failed(l.lowerBlock(body, row, nullptr, p.loop)))
-      return failure();
-    auto fringe = intentdsl::cpu::foldFringe(p, bound, [&](Value v) { return row[0].lookup(v); });
-    for (Value panel : accum)
-      fringe.initial.push_back(
-          l.loadContiguousSlice(panel, times(i, D), b.getF32Type(), D));
-    if (failed(l.lowerBlock(body, row, p.loop, p.loop->getNextNode(), &fringe)))
-      return failure();
-    return l.lowerBlock(body, row, p.loop->getNextNode());
+    return intentdsl::cpu::emitFoldFringe(p,bound,
+        [&](Value v) { return row[0].lookup(v); },
+        [&](size_t n, Value) { return l.loadContiguousSlice(accum[n],times(i,D),b.getF32Type(),D); },
+        [&](Operation *first,Operation *end,const intentdsl::cpu::FoldRemainder *tail) {
+          return l.lowerBlock(body,row,first,end,tail);
+        });
+  });
   });
 }
 } // namespace
@@ -3643,7 +3638,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     pitch *= ext;
   }
 
-  if (failed(foldTile ? lowerFoldProducts(lowerer, srcBody, lanes, *foldPlan,
+  if (failed(foldTile ? emitPackedProductTiles(lowerer, srcBody, lanes, *foldPlan,
                                           foldTile[1], ownerFn)
                       : lowerer.lowerBlock(srcBody, lanes)))
     return failure();
@@ -4049,8 +4044,7 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
     }
   }
 
-  std::optional<compilerinfra::IntegerRangeContext> ranges;
-  bool badAddr =
+  bool missingResource =
       m.walk([&](Operation *op) {
          if (auto bind = op->getAttrOfType<StringAttr>("ci.implementation")) {
            auto it = p.implementations.find(bind.getValue().str());
@@ -4062,23 +4056,9 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
              return WalkResult::interrupt();
            }
          }
-         if (op->getName().getStringRef() != "mojo_row.address")
-           return WalkResult::advance();
-         auto bits = op->getAttrOfType<IntegerAttr>("index_bits");
-         if (!bits || (bits.getInt() != 32 && bits.getInt() != 64)) {
-           op->emitError("mojo_row.address requires i32 or i64 index_bits");
-           return WalkResult::interrupt();
-         }
-         if (bits.getInt() == 32 && !ranges)
-           ranges.emplace(fn.getOperation());
-         if (bits.getInt() == 32 && !intentdsl::cpu::canNarrowLinearAddress(*op, &*ranges)) {
-           op->emitError(
-               "32-bit ordered address lacks a proven signed i32 range");
-           return WalkResult::interrupt();
-         }
          return WalkResult::advance();
        }).wasInterrupted();
-  if (badAddr)
+  if (missingResource || failed(intentdsl::cpu::verifyMaterializedAddresses(fn, "mojo_row.address")))
     return failure();
 
   if (failed(mojoMatrixPrinter().verify(m, p)))

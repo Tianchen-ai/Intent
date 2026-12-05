@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "mlir/IR/PatternMatch.h"
@@ -534,6 +535,7 @@ void matrixTasks(Unit &u) {
                   b.getStringAttr("gather-once-private-output"));
     auto row = cast<DenseI64ArrayAttr>(t);
     auto *caps = p.services.get<cpu::MatrixMachine>();
+    if (kind == "contract") cpu::bindContractLayouts(*op,dot,b);
     op->setAttr("cpu.output_tile",
                 b.getDenseI64ArrayAttr(row.asArrayRef().take_front(4)));
     auto pack = cpu::packingFor(dot, kind, row[4], *caps);

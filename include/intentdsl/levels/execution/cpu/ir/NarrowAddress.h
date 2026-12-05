@@ -8,6 +8,7 @@ namespace intentdsl::cpu {
 
 bool canNarrowLinearAddress(mlir::Operation &op,
                             const compilerinfra::IntegerRangeContext *ranges = nullptr);
+mlir::LogicalResult verifyMaterializedAddresses(mlir::Operation *scope, llvm::StringRef addressOp);
 void narrowMaterializedAddresses(mlir::ModuleOp module);
 void addNarrowAddressPass(mlir::OpPassManager &pm);
 

@@ -3,6 +3,19 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
 namespace intentdsl::cpu {
+enum class PanelCoord { Zero, Group, Col, ColumnTile, Row, Src, Dest, DestDivMult, DestModMult, Batch, Chunk, ChunkTimesK, Head };
+struct OriginTerm { PanelCoord coord; int64_t stride; };
+struct PanelOrigin {
+  mlir::Value zero, group, column, row, src, dest, batch, chunk, head, depth;
+  int64_t tileWidth, multiplicity;
+  mlir::Value coordinate(HostBuilder &, PanelCoord) const;
+};
+struct PanelLayout {
+  llvm::SmallVector<PanelCoord> origin;
+  llvm::SmallVector<int,2> axes;
+};
+mlir::FailureOr<PanelLayout> readContractLayout(mlir::Operation &domain, unsigned operand);
+void bindContractLayouts(mlir::Operation &domain, mlir::Operation &dot, mlir::Builder &);
 struct MatrixRouting {
   int64_t offsetsSlot = -1, offsetsStride = 0, routesSlot = -1, routesStride = 0, multiplicity = 1;
 };
