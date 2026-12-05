@@ -1,3 +1,4 @@
+#include "intentdsl/levels/storage/dsa/ir/PlaneStencil.h"
 #include "intentdsl/levels/execution/block/decisions/Verify.h"
 #include "../decisions/Plan.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -167,8 +168,13 @@ LogicalResult verifyProgram(ModuleOp m, const compilerinfra::TargetProfile &p,
     return m.emitError("requires one tile function");
   auto fn = *fs.begin();
   if(kir::matrixDomain(fn))return verifyMatrix(fn,p,supplied);
-  if (kir::orderedOwners(fn))
-    return verifyOwners(fn, p, supplied);
+  if (kir::orderedOwners(fn)) {
+    if (failed(verifyOwners(fn,p,supplied))) return failure();
+    if (!supplied) return success();
+    auto caps=p.services.get<LocalSupply>();
+    if(failed(ownerVectors(fn,false,std::min(caps->budget,caps->capacity))))return failure();
+    return scheduleOwners(fn,p,false);
+  }
   if(failed(intentdsl::verifyDomain(fn)))return failure();
   auto d = fn->getAttrOfType<DictionaryAttr>(supplied ? "dsa.layout"
                                                       : "dsa.pending");

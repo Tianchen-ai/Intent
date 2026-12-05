@@ -1,10 +1,9 @@
-#pragma once
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
-namespace CI_UNIT_NAMESPACE {
-inline mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
+namespace intentdsl::dsa {
+mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
                                         int64_t budget) {
   using namespace mlir;
   auto &space = fn.front().front();
@@ -13,8 +12,8 @@ inline mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
                  trAttr.getValue() == "segmented-row-gather")) {
     auto zero = IntegerAttr::get(IntegerType::get(fn.getContext(), 64), 0);
     if (assign)
-      space.setAttr("bangc.deferred_bytes", zero);
-    return success(space.getAttr("bangc.deferred_bytes") == zero);
+      space.setAttr("dsa.deferred_bytes", zero);
+    return success(space.getAttr("dsa.deferred_bytes") == zero);
   }
   auto streamBytes = space.getAttrOfType<IntegerAttr>("dsa.stream_bytes");
   auto memberBytes = space.getAttrOfType<IntegerAttr>("dsa.member_bytes");
@@ -57,8 +56,8 @@ inline mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
   auto needed =
       IntegerAttr::get(IntegerType::get(fn.getContext(), 64), scratch);
   if (assign)
-    space.setAttr("bangc.deferred_bytes", needed);
-  else if (space.getAttr("bangc.deferred_bytes") != needed)
+    space.setAttr("dsa.deferred_bytes", needed);
+  else if (space.getAttr("dsa.deferred_bytes") != needed)
     return space.emitError("deferred projection exceeds local footprint");
   auto walk = fn.walk([&](Operation *op) {
     auto name = op->getName().stripDialect();
@@ -117,13 +116,13 @@ inline mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
     if (deferred.contains(op))
       mode = "deferred-row-reduction";
     if (mode.empty()) {
-      if (!op->hasAttr("bangc.vector_impl"))
+      if (!op->hasAttr("dsa.vector_mode"))
         return WalkResult::advance();
     } else {
       auto attr = StringAttr::get(fn.getContext(), mode);
       if (assign)
-        op->setAttr("bangc.vector_impl", attr);
-      if (op->getAttr("bangc.vector_impl") == attr)
+        op->setAttr("dsa.vector_mode", attr);
+      if (op->getAttr("dsa.vector_mode") == attr)
         return WalkResult::advance();
     }
     op->emitError("invalid native implementation for this member extent, "
@@ -132,4 +131,4 @@ inline mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
   });
   return success(!walk.wasInterrupted());
 }
-} // namespace CI_UNIT_NAMESPACE
+} // namespace intentdsl::dsa

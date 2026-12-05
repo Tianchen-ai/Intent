@@ -10,6 +10,7 @@ mlir::LogicalResult verifyOwners(mlir::func::FuncOp,
                                  const compilerinfra::TargetProfile &,
                                  bool supplied);
 
+mlir::LogicalResult ownerVectors(mlir::func::FuncOp,bool assign,int64_t budget);
 bool ownerValueDependsOn(mlir::Value v, mlir::Value target);
 
 struct PrivateRows {

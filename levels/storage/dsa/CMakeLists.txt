@@ -1,6 +1,7 @@
 compilerinfra_target(block levels/execution/block)
-compilerinfra_unit(SOURCES lowering/RowSchedule.cpp cost/Supply.cpp cost/Contraction.cpp ir/Dialect.cpp analysis/Verify.cpp analysis/Lifetime.cpp analysis/OwnerStreams.cpp analysis/IndexedRowAdd.cpp analysis/SegmentedRowGather.cpp analysis/PrivateRows.cpp lowering/Stages.cpp decisions/Supply.cpp decisions/Library.cpp decisions/Matrix.cpp decisions/Ordered.cpp cost/Ordered.cpp transforms/ReuseFragments.cpp
-  LINK_LIBRARIES ${block}
+compilerinfra_target(kir levels/algorithm/kir)
+compilerinfra_unit(SOURCES lowering/OwnerVectors.cpp lowering/PlaneStencil.cpp lowering/MatrixPanels.cpp lowering/RowSchedule.cpp cost/Supply.cpp cost/Contraction.cpp ir/Dialect.cpp analysis/Verify.cpp analysis/Lifetime.cpp analysis/OwnerStreams.cpp analysis/IndexedRowAdd.cpp analysis/SegmentedRowGather.cpp analysis/PrivateRows.cpp lowering/Stages.cpp decisions/Supply.cpp decisions/Library.cpp decisions/Matrix.cpp decisions/Ordered.cpp cost/Ordered.cpp transforms/ReuseFragments.cpp
+  LINK_LIBRARIES ${block} ${kir}
   TABLEGEN "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=dsa"
            "ir/Ops.td Dialect.cpp.inc -gen-dialect-defs -dialect=dsa"
            "ir/Ops.td Ops.h.inc -gen-op-decls" "ir/Ops.td Ops.cpp.inc -gen-op-defs")

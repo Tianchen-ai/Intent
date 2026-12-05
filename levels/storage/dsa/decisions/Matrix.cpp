@@ -316,7 +316,7 @@ LogicalResult verifyMatrix(func::FuncOp fn, const TargetProfile &p,
         return entry.emitError(
             "incorrect matrix supply or completion dependency");
     }
-    return success();
+    return scheduleMatrixPanels(a,setup,*p.services.get<MatrixStorage>(),false);
   };
   return block::verifyTiledMatrix(fn, p, "block", verify);
 }
@@ -453,6 +453,8 @@ void matrixSupply(Unit &u) {
     OperationState ready(op->getLoc(), "dsa.panel_ready");
     ready.addOperands(completions);
     b.create(ready);
+    if (failed(dsa::scheduleMatrixPanels(a,*panel,*p.services.get<dsa::MatrixStorage>(),true)))
+      return llvm::createStringError("cannot schedule matrix transfers");
     op->removeAttr("dsa.matrix_choice");
     return llvm::Error::success();
   };

@@ -1,4 +1,4 @@
-#include "../capabilities/ScaledPanels.h"
+#include "intentdsl/levels/storage/dsa/ir/ScaledPanels.h"
 #include "Matrix.h"
 #include "Rows.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
@@ -418,8 +418,7 @@ struct MatrixLowerer {
       intentdsl::kir::RightScale rightScale(p.dot);
       int64_t recBytes = spec->recordBytes;
       int64_t groups = shapeK / spec->blockElements;
-      int64_t groupsPerPanel = std::gcd(
-          groups, std::max<int64_t>(1, bk / spec->blockElements));
+      int64_t groupsPerPanel = p.fold.getRegion(0).front().front().getAttrOfType<IntegerAttr>("dsa.groups_per_panel").getInt();
       int64_t panelRecBytes = groupsPerPanel * recBytes;
       int64_t panelElems = groupsPerPanel * spec->blockElements;
       int64_t convK = std::max<int64_t>(panelElems, 64);
@@ -1289,7 +1288,7 @@ struct MatrixLowerer {
     Value v = p.dot.getOperand(lhs ? 0 : 1);
     auto &feeds = p.fold.getRegion(0).front().front().getRegion(0).front();
     StringRef mode = (lhs ? feeds.front() : *feeds.front().getNextNode())
-                         .getAttrOfType<StringAttr>("bangc.transfer")
+                         .getAttrOfType<StringAttr>("dsa.transfer")
                          .getValue();
 
     if (p.dot.getName().stripDialect() == "window_contract") {
@@ -1580,7 +1579,7 @@ struct MatrixLowerer {
         setup.getAttrOfType<IntegerAttr>("scratch_bytes").getInt();
     StringRef mode = p.dot.getAttrOfType<StringAttr>("bangc.matrix").getValue();
     StringRef writeback =
-        setup.getAttrOfType<StringAttr>("bangc.writeback").getValue();
+        setup.hasAttr("library_impl") ? StringRef("cnnl-direct") : setup.getAttrOfType<StringAttr>("dsa.writeback").getValue();
     bool hasBf16Guard = p.dot.hasAttr("bangc.bf16_arithmetic");
     bool isWindow = p.dot.getName().stripDialect() == "window_contract";
     bool isRagged = bool(p.offsets());
@@ -1702,7 +1701,7 @@ struct MatrixLowerer {
     bool isUnion4 =
         setup.getAttrOfType<StringAttr>("bangc.worker") == "cluster-union4";
     bool isCluster512 = isUnion4 && bm == 512 && bn == 512;
-    if (auto depth = setup.getAttrOfType<IntegerAttr>("bangc.resident_groups"))
+    if (auto depth = setup.getAttrOfType<IntegerAttr>("dsa.resident_groups"))
       residentGroups = depth.getInt();
 
     symGrid = makeSym("grid");
@@ -1938,11 +1937,11 @@ struct MatrixLowerer {
                                                : Type(b.getF32Type());
       auto &feeds = p.fold.getRegion(0).front().front().getRegion(0).front();
       StringRef lhsMode = feeds.front()
-                              .getAttrOfType<StringAttr>("bangc.transfer")
+                              .getAttrOfType<StringAttr>("dsa.transfer")
                               .getValue();
       StringRef rhsMode = feeds.front()
                               .getNextNode()
-                              ->getAttrOfType<StringAttr>("bangc.transfer")
+                              ->getAttrOfType<StringAttr>("dsa.transfer")
                               .getValue();
 
       Value sA0 = sramBuf(inElem, CM * bk);
@@ -2571,7 +2570,7 @@ struct MatrixLowerer {
           spec->packBits == 4 && spec->packFactor == 2 && !isRagged &&
           !isRouted) {
         int64_t groups = shapeK / spec->blockElements;
-        int64_t groupsPerPanel = sharedDecodeGroups(spec, groups, bk);
+        int64_t groupsPerPanel = setup.getAttrOfType<IntegerAttr>("dsa.groups_per_panel").getInt();
         int64_t panelElems = groupsPerPanel * spec->blockElements;
         int64_t convK = std::max<int64_t>(panelElems, 64);
         if (groupsPerPanel) {
@@ -3701,7 +3700,7 @@ struct MatrixLowerer {
           auto &feeds = p.fold.getRegion(0).front().front().getRegion(0).front();
           StringRef rhsTransfer = feeds.front()
                                       .getNextNode()
-                                      ->getAttrOfType<StringAttr>("bangc.transfer")
+                                      ->getAttrOfType<StringAttr>("dsa.transfer")
                                       .getValue();
           bool asyncStages = !isWindow;
           auto kLoop = forLoopCarry(

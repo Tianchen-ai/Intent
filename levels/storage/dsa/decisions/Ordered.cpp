@@ -1,3 +1,4 @@
+#include "intentdsl/levels/storage/dsa/ir/PlaneStencil.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -464,6 +465,13 @@ void ownerSupply(Unit &u) {
     auto mode = d.getAs<StringAttr>("mode");
     auto bytes = d.getAs<IntegerAttr>("bytes");
 
+    auto finish = [&]() -> llvm::Error {
+      auto caps=p.services.get<dsa::LocalSupply>();
+      if (failed(dsa::ownerVectors(fn,true,std::min(caps->budget,caps->capacity))) ||
+          failed(dsa::scheduleOwners(fn,p,true))) return llvm::createStringError("invalid ordered storage schedule");
+      return llvm::Error::success();
+    };
+
     if (mode == "segmented-row-gather") {
       if (!dsa::segmentedRowGather(fn, p))
         return llvm::createStringError("invalid segmented row gather");
@@ -471,7 +479,7 @@ void ownerSupply(Unit &u) {
       o->removeAttr("dsa.owner_choice");
       o->setAttr("dsa.schedule", b.getStringAttr("participant-stride"));
       o->setAttr("dsa.transfers", mode);
-      return llvm::Error::success();
+      return finish();
     }
 
     if (mode == "panel-fold") {
@@ -486,7 +494,7 @@ void ownerSupply(Unit &u) {
       o->removeAttr("dsa.owner_choice");
       o->setAttr("dsa.schedule", b.getStringAttr("participant-stride"));
       o->setAttr("dsa.transfers", mode);
-      return llvm::Error::success();
+      return finish();
     }
 
     auto streams =
@@ -516,7 +524,7 @@ void ownerSupply(Unit &u) {
                mode == "stage-slab"
                    ? b.getStringAttr("read-before-work/write-on-completion")
                    : mode);
-    return llvm::Error::success();
+    return finish();
   };
   u.realizers.push_back({std::move(r), COMPILERINFRA_SOURCE});
 }

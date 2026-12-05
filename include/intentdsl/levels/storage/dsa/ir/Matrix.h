@@ -27,6 +27,7 @@ struct PanelPlan {
   static std::optional<PanelPlan> read(mlir::Attribute, block::MatrixAccess &,
                                        const MatrixStorage &);
 };
+mlir::LogicalResult scheduleMatrixPanels(block::MatrixAccess &, mlir::Operation &, const MatrixStorage &, bool install);
 struct LibraryMatrixPlan {
   std::string impl;
   unsigned lhsSlot = 0, rhsSlot = 0, dstSlot = 0;

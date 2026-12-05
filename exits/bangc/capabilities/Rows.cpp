@@ -1,5 +1,5 @@
 #include "Histogram.h"
-#include "ScaledPanels.h"
+#include "intentdsl/levels/storage/dsa/ir/ScaledPanels.h"
 #include "VectorMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
@@ -16,7 +16,7 @@ static bool supportsSharedDecode(mlir::Operation *domain, int64_t depth,
       return mlir::WalkResult::advance();
     auto *shape = facts.shapeOf(op->getOperand(0));
     if (shape && shape->size() == 3 &&
-        sharedDecodeGroups(intentdsl::kir::quantFormatSpec(*op),
+        intentdsl::dsa::sharedDecodeGroups(intentdsl::kir::quantFormatSpec(*op),
                            (*shape)[1].getAsInteger().value_or(0), depth))
       return mlir::WalkResult::interrupt();
     return mlir::WalkResult::advance();

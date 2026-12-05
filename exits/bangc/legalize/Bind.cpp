@@ -1,7 +1,6 @@
 #include "../capabilities/VectorMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "Matrix.h"
-#include "OwnerVectors.h"
 #include "Rows.h"
 #include "intentdsl/levels/storage/dsa/ir/Transfers.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
@@ -183,20 +182,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
           signalPassFailure();
         return;
       }
-      auto &space = f.front().front();
-      space.setAttr(
-          "bangc.workers",
-          Builder(f.getContext()).getI64IntegerAttr(supply.consumers));
-      space.setAttr(
-          "bangc.owner_memory",
-          StringAttr::get(
-              f.getContext(),
-              space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt()
-                  ? "private-nram"
-                  : "global"));
-      if (phase >= 1 && failed(ownerVectors(
-                            f, true, std::min(supply.budget, supply.capacity))))
-        signalPassFailure();
       return;
     }
     Builder b(&getContext());
@@ -319,24 +304,7 @@ LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
   if (failed(intentdsl::dsa::verifyProgram(m, p, true)))
     return failure();
   if(intentdsl::kir::matrixDomain(fn))return bindMatrix(fn,stage,false,p);
-  if (intentdsl::kir::orderedOwners(fn)) {
-    if (failed(intentdsl::dsa::verifyOwners(fn, p, true)))
-      return failure();
-    auto supply = p.services.get<intentdsl::dsa::LocalSupply>();
-    if (stage >= 1 &&
-        failed(ownerVectors(fn, false,
-                            std::min(supply->budget, supply->capacity))))
-      return failure();
-    auto &space = fn.front().front();
-    auto n = p.services.get<intentdsl::dsa::LocalSupply>()->consumers;
-    if (space.getAttrOfType<StringAttr>("bangc.owner_memory") !=
-        (space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt()
-             ? "private-nram"
-             : "global"))
-      return fn.emitError("invalid owner storage binding");
-    return success(n > 0 && space.getAttr("bangc.workers") ==
-                                Builder(fn.getContext()).getI64IntegerAttr(n));
-  }
+  if (intentdsl::kir::orderedOwners(fn)) return success();
   auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
   if (layout && layout.contains("library_impl")) {
     if (fn->getAttrOfType<StringAttr>("bangc.space") != "external.cnnl" ||

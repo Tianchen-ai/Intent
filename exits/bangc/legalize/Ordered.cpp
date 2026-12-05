@@ -1,4 +1,4 @@
-#include "OwnerVectors.h"
+#include "intentdsl/levels/storage/dsa/ir/PlaneStencil.h"
 #include "Rows.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -2140,7 +2140,7 @@ struct OrderedLowerer {
     int64_t streamBytes =
         space.getAttrOfType<IntegerAttr>("dsa.stream_bytes").getInt();
     int64_t deferredBytes =
-        space.getAttrOfType<IntegerAttr>("bangc.deferred_bytes").getInt();
+        space.getAttrOfType<IntegerAttr>("dsa.deferred_bytes").getInt();
 
     Value innerOwner = bb.getArguments().back();
     int64_t K = 32;
@@ -2308,8 +2308,8 @@ struct OrderedLowerer {
                      }
 
                      StringRef loopImpl =
-                         op.hasAttr("bangc.vector_impl")
-                             ? op.getAttrOfType<StringAttr>("bangc.vector_impl")
+                         op.hasAttr("dsa.vector_mode")
+                             ? op.getAttrOfType<StringAttr>("dsa.vector_mode")
                                    .getValue()
                              : StringRef();
 
@@ -2347,9 +2347,9 @@ struct OrderedLowerer {
                            StringRef bsn = bop.getName().stripDialect();
                            StringRef bfn = bop.getName().getStringRef();
                            StringRef bImpl =
-                               bop.hasAttr("bangc.vector_impl")
+                               bop.hasAttr("dsa.vector_mode")
                                    ? bop.getAttrOfType<StringAttr>(
-                                            "bangc.vector_impl")
+                                            "dsa.vector_mode")
                                          .getValue()
                                    : StringRef();
                            if (isa<memref::StoreOp>(bop)) {
@@ -2441,7 +2441,7 @@ struct OrderedLowerer {
                                  auto *def = bop.getOperand(idx).getDefiningOp();
                                  auto tag =
                                      def ? def->getAttrOfType<StringAttr>(
-                                               "bangc.vector_impl")
+                                               "dsa.vector_mode")
                                          : StringAttr();
                                  return tag &&
                                         tag.getValue() ==
@@ -2509,7 +2509,7 @@ struct OrderedLowerer {
                        Operation *defStore = nullptr;
                        for (auto &bop : *loop.getBody()) {
                          auto bTag =
-                             bop.getAttrOfType<StringAttr>("bangc.vector_impl");
+                             bop.getAttrOfType<StringAttr>("dsa.vector_mode");
                          if (isa<memref::StoreOp>(bop) && bTag &&
                              bTag.getValue() == "deferred-row-reduction")
                            defStore = &bop;
@@ -3421,7 +3421,7 @@ struct OrderedLowerer {
       if (bool(w) != publish)
         continue;
       Value local = st.streams.lookup(&access);
-      auto accTag = access.getAttrOfType<StringAttr>("bangc.vector_impl");
+      auto accTag = access.getAttrOfType<StringAttr>("dsa.vector_mode");
       if (w && accTag && accTag.getValue() == "deferred-row-reduction") {
         int64_t k = memberExtent(w.getValue().getDefiningOp()->getOperand(0));
         Value transDst = makeAddr(st.deferred, {cI64(d[2] * k)}, {cI64(1)}, 1);
@@ -3527,7 +3527,7 @@ struct OrderedLowerer {
         st.env[op.getResult(0)]=rmw->getResult(0);
         continue;
       }
-      auto implAttr = op.getAttrOfType<StringAttr>("bangc.vector_impl");
+      auto implAttr = op.getAttrOfType<StringAttr>("dsa.vector_mode");
       StringRef impl = implAttr ? implAttr.getValue() : StringRef();
 
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
@@ -3857,7 +3857,7 @@ struct OrderedLowerer {
           auto isSplat = [&](unsigned idx) {
             auto *def = op.getOperand(idx).getDefiningOp();
             auto tag =
-                def ? def->getAttrOfType<StringAttr>("bangc.vector_impl")
+                def ? def->getAttrOfType<StringAttr>("dsa.vector_mode")
                     : StringAttr();
             return tag && tag.getValue() == "broadcast-multiplier";
           };
@@ -3928,451 +3928,7 @@ struct OrderedLowerer {
   }
 
   // Abstract 2D spatial plane stencil matcher & NRAM DMA+vector lowerer.
-  struct StencilTapSpec {
-    int64_t k = 0;
-    int64_t dh = 0, dw = 0;
-    int64_t ohLo = 0, ohHi = 0, owLo = 0, owHi = 0;
-  };
-  struct PlaneStencilPlan {
-    int64_t H = 0, W = 0, WP = 0, padH = 1;
-    Value xView, outView, biasVal, weightVal;
-    SmallVector<Value, 4> xOuterCoords, outOuterCoords;
-    scf::ForOp loop;
-    SmallVector<StencilTapSpec, 16> taps;
-  };
-
-  std::optional<PlaneStencilPlan> matchPlaneStencil() {
-    auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
-    auto &bb = space.getRegion(0).front();
-    int64_t tile = space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
-    int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
-    int64_t slabBytes =
-        space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
-    if (!axes || axes.size() < 2 || bb.getNumArguments() != axes.size() ||
-        slabBytes != 0)
-      return std::nullopt;
-
-    unsigned na = axes.size();
-    Value hArg = bb.getArgument(na - 2);
-    Value wArg = bb.getArgument(na - 1);
-    int64_t H = dimAttr(space.getOperand(na - 2), "block.shape", axes[na - 2]);
-    int64_t W = dimAttr(space.getOperand(na - 1), "block.shape", axes[na - 1]);
-    int64_t WP = llvm::alignTo(W, 32);
-    int64_t planeOwners = H * W;
-    if (H < 1 || W < 8 || planeOwners <= 0 || H * WP * 4 > 65536 ||
-        owners % planeOwners != 0)
-      return std::nullopt;
-
-    auto planeInvariant = [&](Value v, Value loopIv = {}) {
-      return !intentdsl::dsa::ownerValueDependsOn(v, hArg) &&
-             !intentdsl::dsa::ownerValueDependsOn(v, wArg) &&
-             (!loopIv || !intentdsl::dsa::ownerValueDependsOn(v, loopIv));
-    };
-
-    memref::StoreOp outStore;
-    scf::ForOp stencilLoop;
-    for (Operation &op : bb.without_terminator()) {
-      if (auto stOp = dyn_cast<memref::StoreOp>(op)) {
-        if (outStore)
-          return std::nullopt;
-        outStore = stOp;
-      } else if (auto lOp = dyn_cast<scf::ForOp>(op)) {
-        if (stencilLoop)
-          return std::nullopt;
-        stencilLoop = lOp;
-      } else if (!isMemoryEffectFree(&op) && !isa<memref::LoadOp>(op)) {
-        return std::nullopt;
-      } else if (auto ldOp = dyn_cast<memref::LoadOp>(op)) {
-        if (!isa<BlockArgument>(ldOp.getMemref()) ||
-            llvm::any_of(ldOp.getIndices(),
-                         [&](Value c) { return !planeInvariant(c); }))
-          return std::nullopt;
-      }
-    }
-    if (!outStore || !stencilLoop || !isa<BlockArgument>(outStore.getMemref()))
-      return std::nullopt;
-
-    Value outView = outStore.getMemref();
-    if (!cast<MemRefType>(outView.getType()).getElementType().isF32() ||
-        outStore.getIndices().size() != na ||
-        outStore.getIndices()[na - 2] != hArg ||
-        outStore.getIndices()[na - 1] != wArg ||
-        dimAttr(outView, "block.strides", na - 1) != 1 ||
-        dimAttr(outView, "block.strides", na - 2) != W ||
-        llvm::any_of(outStore.getIndices().drop_back(2),
-                     [&](Value c) { return !planeInvariant(c); }))
-      return std::nullopt;
-
-    Value biasVal;
-    Value storedV = outStore.getValue();
-    if (storedV != stencilLoop.getResult(0)) {
-      auto addOp = storedV.getDefiningOp<arith::AddFOp>();
-      if (!addOp)
-        return std::nullopt;
-      if (addOp.getLhs() == stencilLoop.getResult(0) &&
-          planeInvariant(addOp.getRhs()))
-        biasVal = addOp.getRhs();
-      else if (addOp.getRhs() == stencilLoop.getResult(0) &&
-               planeInvariant(addOp.getLhs()))
-        biasVal = addOp.getLhs();
-      else
-        return std::nullopt;
-    }
-
-    llvm::APInt kAp;
-    if (!stencilLoop->hasAttr("kir.reassociate") ||
-        stencilLoop.getNumResults() != 1 ||
-        !stencilLoop.getResult(0).getType().isF32() ||
-        !matchPattern(stencilLoop.getLowerBound(), m_Zero()) ||
-        !matchPattern(stencilLoop.getStep(), m_One()) ||
-        !matchPattern(stencilLoop.getUpperBound(), m_ConstantInt(&kAp)))
-      return std::nullopt;
-    int64_t kTaps = kAp.getSExtValue();
-    auto initCst =
-        stencilLoop.getInitArgs()[0].getDefiningOp<arith::ConstantOp>();
-    auto initFa = initCst ? dyn_cast<FloatAttr>(initCst.getValue()) : FloatAttr{};
-    if (kTaps < 1 || kTaps > 64 || !initFa || !initFa.getValue().isZero())
-      return std::nullopt;
-
-    Block &lBody = *stencilLoop.getBody();
-    Value iv = stencilLoop.getInductionVar();
-    Value iterArg = stencilLoop.getRegionIterArgs()[0];
-    auto yieldAdd =
-        lBody.getTerminator()->getOperand(0).getDefiningOp<arith::AddFOp>();
-    if (!yieldAdd ||
-        (yieldAdd.getLhs() != iterArg && yieldAdd.getRhs() != iterArg))
-      return std::nullopt;
-    Value termV =
-        yieldAdd.getLhs() == iterArg ? yieldAdd.getRhs() : yieldAdd.getLhs();
-    auto termMul = termV.getDefiningOp<arith::MulFOp>();
-    if (!termMul)
-      return std::nullopt;
-
-    Value sampleVal, weightVal;
-    if (!intentdsl::dsa::ownerValueDependsOn(termMul.getRhs(), hArg) &&
-        !intentdsl::dsa::ownerValueDependsOn(termMul.getRhs(), wArg)) {
-      sampleVal = termMul.getLhs();
-      weightVal = termMul.getRhs();
-    } else if (!intentdsl::dsa::ownerValueDependsOn(termMul.getLhs(), hArg) &&
-               !intentdsl::dsa::ownerValueDependsOn(termMul.getLhs(), wArg)) {
-      sampleVal = termMul.getRhs();
-      weightVal = termMul.getLhs();
-    } else {
-      return std::nullopt;
-    }
-
-    auto sampleIf = sampleVal.getDefiningOp<scf::IfOp>();
-    if (!sampleIf || sampleIf.getNumResults() != 1 ||
-        sampleIf.getElseRegion().empty())
-      return std::nullopt;
-    Value elseY = sampleIf.elseBlock()->getTerminator()->getOperand(0);
-    auto elseCst = elseY.getDefiningOp<arith::ConstantOp>();
-    auto elseFa = elseCst ? dyn_cast<FloatAttr>(elseCst.getValue()) : FloatAttr{};
-    if (!elseFa || !elseFa.getValue().isZero())
-      return std::nullopt;
-
-    memref::LoadOp xLoad;
-    for (Operation &tOp : sampleIf.thenBlock()->without_terminator()) {
-      if (auto ld = dyn_cast<memref::LoadOp>(tOp)) {
-        if (xLoad)
-          return std::nullopt;
-        xLoad = ld;
-      } else if (!isMemoryEffectFree(&tOp)) {
-        return std::nullopt;
-      }
-    }
-    if (!xLoad ||
-        sampleIf.thenBlock()->getTerminator()->getOperand(0) !=
-            xLoad.getResult() ||
-        !isa<BlockArgument>(xLoad.getMemref()))
-      return std::nullopt;
-
-    Value xView = xLoad.getMemref();
-    unsigned xRank = cast<MemRefType>(xView.getType()).getRank();
-    if (!cast<MemRefType>(xView.getType()).getElementType().isF32() ||
-        xRank < 2 || xLoad.getIndices().size() != xRank ||
-        dimAttr(xView, "block.shape", xRank - 2) != H ||
-        dimAttr(xView, "block.shape", xRank - 1) != W ||
-        dimAttr(xView, "block.strides", xRank - 1) != 1 ||
-        dimAttr(xView, "block.strides", xRank - 2) != W ||
-        llvm::any_of(xLoad.getIndices().drop_back(2),
-                     [&](Value c) { return !planeInvariant(c, iv); }))
-      return std::nullopt;
-
-    // Verify public ABI disjointness (xView and weight reads must be In, outView Out).
-    auto abiParsed =
-        llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi").getValue());
-    if (!abiParsed || !abiParsed->getAsArray()) {
-      if (!abiParsed)
-        llvm::consumeError(abiParsed.takeError());
-      return std::nullopt;
-    }
-    const auto &abiArr = *abiParsed->getAsArray();
-    auto argDir = [&](Value v) -> StringRef {
-      auto ba = dyn_cast<BlockArgument>(v);
-      if (!ba || ba.getOwner() != &fn.front())
-        return "";
-      auto *obj = abiArr[ba.getArgNumber()].getAsObject();
-      return obj ? obj->getString("direction").value_or("") : "";
-    };
-    if (argDir(xView) != "In" || argDir(outView) != "Out")
-      return std::nullopt;
-
-    // Verify weightVal has no side effects other than reading In views.
-    bool weightOk = true;
-    lBody.walk([&](Operation *sub) {
-      if (sub == xLoad.getOperation())
-        return;
-      if (auto ld = dyn_cast<memref::LoadOp>(sub)) {
-        if (argDir(ld.getMemref()) != "In" ||
-            llvm::any_of(ld.getIndices(), [&](Value c) {
-              return intentdsl::dsa::ownerValueDependsOn(c, hArg) ||
-                     intentdsl::dsa::ownerValueDependsOn(c, wArg);
-            }))
-          weightOk = false;
-      } else if (isa<memref::StoreOp>(sub)) {
-        weightOk = false;
-      }
-    });
-    if (!weightOk)
-      return std::nullopt;
-
-    // Abstract interpretation of affine spatial expressions & 2D indicator rectangles.
-    struct AffVal {
-      int kind = -1; // 0 = const, 1 = hArg + c, 2 = wArg + c
-      int64_t c = 0;
-    };
-    struct Rect2D {
-      int64_t hLo = 0, hHi = 0, wLo = 0, wHi = 0;
-      bool empty() const { return hLo >= hHi || wLo >= wHi; }
-    };
-    auto intersectRect = [](Rect2D a, Rect2D b) -> Rect2D {
-      Rect2D r{std::max(a.hLo, b.hLo), std::min(a.hHi, b.hHi),
-               std::max(a.wLo, b.wLo), std::min(a.wHi, b.wHi)};
-      if (r.empty())
-        return {0, 0, 0, 0};
-      return r;
-    };
-
-    llvm::DenseMap<Value, AffVal> outerAff;
-    outerAff[hArg] = {1, 0};
-    outerAff[wArg] = {2, 0};
-    for (Operation &topOp : bb.without_terminator()) {
-      if (&topOp == stencilLoop.getOperation())
-        break;
-      if (auto cst = dyn_cast<arith::ConstantOp>(topOp)) {
-        if (auto ia = dyn_cast<IntegerAttr>(cst.getValue()))
-          outerAff[cst.getResult()] = {0, ia.getInt()};
-      } else if (auto dOp = dyn_cast<memref::DimOp>(topOp)) {
-        if (isa<BlockArgument>(dOp.getSource()) && dOp.getConstantIndex())
-          outerAff[dOp.getResult()] = {
-              0, dimAttr(dOp.getSource(), "block.shape",
-                         *dOp.getConstantIndex())};
-      }
-    }
-
-    PlaneStencilPlan plan;
-    plan.H = H;
-    plan.W = W;
-    plan.WP = WP;
-    plan.xView = xView;
-    plan.outView = outView;
-    plan.biasVal = biasVal;
-    plan.weightVal = weightVal;
-    plan.loop = stencilLoop;
-    llvm::append_range(plan.xOuterCoords, xLoad.getIndices().drop_back(2));
-    llvm::append_range(plan.outOuterCoords, outStore.getIndices().drop_back(2));
-
-    int64_t maxAbsDh = 1;
-    for (int64_t k = 0; k < kTaps; ++k) {
-      llvm::DenseMap<Value, AffVal> aff = outerAff;
-      llvm::DenseMap<Value, Rect2D> rects;
-      aff[iv] = {0, k};
-
-      std::function<bool(Operation &)> evalAffOp =
-          [&](Operation &op) -> bool {
-        if (auto cst = dyn_cast<arith::ConstantOp>(op)) {
-          if (auto ia = dyn_cast<IntegerAttr>(cst.getValue())) {
-            int64_t v = ia.getInt();
-            aff[cst.getResult()] = {0, v};
-            if (v == 1)
-              rects[cst.getResult()] = {0, H, 0, W};
-            else if (v == 0)
-              rects[cst.getResult()] = {0, 0, 0, 0};
-            return true;
-          }
-          return true;
-        }
-        if (auto dOp = dyn_cast<memref::DimOp>(op)) {
-          if (isa<BlockArgument>(dOp.getSource()) && dOp.getConstantIndex()) {
-            aff[dOp.getResult()] = {
-                0, dimAttr(dOp.getSource(), "block.shape",
-                           *dOp.getConstantIndex())};
-            return true;
-          }
-          return false;
-        }
-        StringRef n = op.getName().getStringRef();
-        if (n == "arith.addi" || n == "arith.subi" || n == "arith.floordivsi" ||
-            n == "arith.divsi" || n == "arith.remsi" || n == "arith.muli") {
-          auto it0 = aff.find(op.getOperand(0)),
-               it1 = aff.find(op.getOperand(1));
-          if (it0 == aff.end() || it1 == aff.end())
-            return true;
-          AffVal a0 = it0->second, a1 = it1->second;
-          if (n == "arith.addi" && (a0.kind == 0 || a1.kind == 0)) {
-            aff[op.getResult(0)] = {a0.kind ? a0.kind : a1.kind, a0.c + a1.c};
-          } else if (n == "arith.subi" && a1.kind == 0) {
-            aff[op.getResult(0)] = {a0.kind, a0.c - a1.c};
-          } else if (a0.kind == 0 && a1.kind == 0 && a1.c != 0) {
-            if (n == "arith.muli")
-              aff[op.getResult(0)] = {0, a0.c * a1.c};
-            else if (n == "arith.divsi")
-              aff[op.getResult(0)] = {0, a0.c / a1.c};
-            else if (n == "arith.floordivsi") {
-              int64_t q = a0.c / a1.c, r = a0.c % a1.c;
-              if (r != 0 && ((r ^ a1.c) < 0))
-                --q;
-              aff[op.getResult(0)] = {0, q};
-            } else if (n == "arith.remsi")
-              aff[op.getResult(0)] = {0, a0.c % a1.c};
-          }
-          return true;
-        }
-        if (auto cmp = dyn_cast<arith::CmpIOp>(op)) {
-          Value lhs = cmp.getLhs(), rhs = cmp.getRhs();
-          auto pred = cmp.getPredicate();
-          if (pred == arith::CmpIPredicate::eq) {
-            if (rects.contains(lhs) && aff.contains(rhs) &&
-                aff[rhs].kind == 0 && aff[rhs].c == 1) {
-              rects[cmp.getResult()] = rects[lhs];
-              return true;
-            }
-            if (rects.contains(rhs) && aff.contains(lhs) &&
-                aff[lhs].kind == 0 && aff[lhs].c == 1) {
-              rects[cmp.getResult()] = rects[rhs];
-              return true;
-            }
-          }
-          if (!aff.contains(lhs) || !aff.contains(rhs))
-            return true;
-          AffVal a0 = aff[lhs], a1 = aff[rhs];
-          if (a0.kind == 0 && a1.kind != 0) {
-            std::swap(a0, a1);
-            pred = arith::invertPredicate(pred); // wait: swap flips direction!
-            return false;
-          }
-          if ((a0.kind == 1 || a0.kind == 2) && a1.kind == 0) {
-            int64_t lim = a0.kind == 1 ? H : W;
-            int64_t rhsBound = a1.c - a0.c;
-            int64_t lo = 0, hi = lim;
-            if (pred == arith::CmpIPredicate::sge)
-              lo = std::max<int64_t>(0, rhsBound);
-            else if (pred == arith::CmpIPredicate::sgt)
-              lo = std::max<int64_t>(0, rhsBound + 1);
-            else if (pred == arith::CmpIPredicate::sle)
-              hi = std::min<int64_t>(lim, rhsBound + 1);
-            else if (pred == arith::CmpIPredicate::slt)
-              hi = std::min<int64_t>(lim, rhsBound);
-            else
-              return false;
-            if (lo >= hi)
-              rects[cmp.getResult()] = {0, 0, 0, 0};
-            else if (a0.kind == 1)
-              rects[cmp.getResult()] = {lo, hi, 0, W};
-            else
-              rects[cmp.getResult()] = {0, H, lo, hi};
-            return true;
-          }
-          return true;
-        }
-        if (n == "arith.andi") {
-          if (rects.contains(op.getOperand(0)) &&
-              rects.contains(op.getOperand(1)))
-            rects[op.getResult(0)] =
-                intersectRect(rects[op.getOperand(0)], rects[op.getOperand(1)]);
-          return true;
-        }
-        if (auto iff = dyn_cast<scf::IfOp>(op)) {
-          if (&op == sampleIf.getOperation())
-            return true;
-          if (iff.getNumResults() != 1 || iff.getElseRegion().empty() ||
-              !rects.contains(iff.getCondition()))
-            return false;
-          for (Operation &sub : iff.thenBlock()->without_terminator())
-            if (!evalAffOp(sub))
-              return false;
-          for (Operation &sub : iff.elseBlock()->without_terminator())
-            if (!evalAffOp(sub))
-              return false;
-          Value tY = iff.thenBlock()->getTerminator()->getOperand(0);
-          Value eY = iff.elseBlock()->getTerminator()->getOperand(0);
-          if (!rects.contains(tY) || !rects.contains(eY) || !rects[eY].empty())
-            return false;
-          rects[iff.getResult(0)] =
-              intersectRect(rects[iff.getCondition()], rects[tY]);
-          return true;
-        }
-        return true;
-      };
-
-      for (Operation &bop : lBody.without_terminator())
-        if (!evalAffOp(bop))
-          return std::nullopt;
-      if (!rects.contains(sampleIf.getCondition()))
-        return std::nullopt;
-      for (Operation &tOp : sampleIf.thenBlock()->without_terminator())
-        if (!isa<memref::LoadOp>(tOp) && !evalAffOp(tOp))
-          return std::nullopt;
-
-      Value ihV = xLoad.getIndices()[xRank - 2];
-      Value iwV = xLoad.getIndices()[xRank - 1];
-      if (!aff.contains(ihV) || !aff.contains(iwV) || aff[ihV].kind != 1 ||
-          aff[iwV].kind != 2)
-        return std::nullopt;
-      Rect2D validR = rects[sampleIf.getCondition()];
-      int64_t dh = aff[ihV].c, dw = aff[iwV].c;
-      if (!validR.empty()) {
-        if (validR.hLo + dh < 0 || validR.hHi - 1 + dh >= H ||
-            validR.wLo + dw < 0 || validR.wHi - 1 + dw >= W)
-          return std::nullopt;
-        maxAbsDh = std::max<int64_t>(maxAbsDh, std::abs(dh));
-      }
-      plan.taps.push_back(
-          {k, dh, dw, validR.hLo, validR.hHi, validR.wLo, validR.wHi});
-    }
-
-    plan.padH = maxAbsDh;
-    // Count distinct partial horizontal windows (owLo, owHi) != (0, W).
-    SmallVector<std::pair<int64_t, int64_t>, 8> partialWins;
-    for (const auto &tp : plan.taps) {
-      if (tp.ohLo >= tp.ohHi || tp.owLo >= tp.owHi)
-        continue;
-      if (std::abs(tp.dw) > 64)
-        return std::nullopt;
-      if (tp.owLo == 0 && tp.owHi == W)
-        continue;
-      std::pair<int64_t, int64_t> key{tp.owLo, tp.owHi};
-      if (!llvm::is_contained(partialWins, key))
-        partialWins.push_back(key);
-    }
-    int64_t xPadStride =
-        llvm::alignTo(64 + (H + 2 * plan.padH) * W + 64, 64);
-    int64_t outStride = llvm::alignTo(H * W + 64, 64);
-    int64_t totalStencilNram =
-        2 * llvm::alignTo(xPadStride * 4, 128) +
-        (3 + (partialWins.empty() ? 0 : 1) + int64_t(partialWins.size())) *
-            llvm::alignTo(outStride * 4, 128) +
-        512;
-    auto supply = profile.services.get<intentdsl::dsa::LocalSupply>();
-    if (!supply ||
-        totalStencilNram > std::min(supply->budget, supply->capacity))
-      return std::nullopt;
-
-    return plan;
-  }
-
-  LogicalResult lowerPlaneStencil(PlaneStencilPlan plan) {
+  LogicalResult lowerPlaneStencil(intentdsl::dsa::PlaneStencilPlan plan) {
     auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
     auto &bb = space.getRegion(0).front();
     unsigned na = axes.size();
@@ -4451,69 +4007,15 @@ struct OrderedLowerer {
       sync("all");
     }
 
-    // Collect loop-body ops needed to evaluate weightVal for a given iv = k.
-    SmallVector<Operation *, 16> weightSlice;
-    {
-      llvm::DenseSet<Operation *> inSlice;
-      std::function<void(Value)> collect = [&](Value v) {
-        Operation *def = v.getDefiningOp();
-        if (!def || def->getBlock() != plan.loop.getBody() ||
-            !inSlice.insert(def).second)
-          return;
-        for (Value u : def->getOperands())
-          collect(u);
-        weightSlice.push_back(def);
-      };
-      collect(plan.weightVal);
-    }
-
-    // Pre-stage small immutable "In" parameter views (weights, bias) into NRAM once!
+    auto &weightSlice = plan.weightSlice;
     llvm::DenseMap<Value, Value> paramCache;
-    if (auto abiParsed = llvm::json::parse(
-            fn->getAttrOfType<StringAttr>("kir.abi").getValue())) {
-      if (auto *abiArr = abiParsed->getAsArray()) {
-        auto supply = profile.services.get<intentdsl::dsa::LocalSupply>();
-        int64_t remBudget =
-            (supply ? std::min(supply->budget, supply->capacity) : 0) -
-            (2 * xPadStride * 4 + 6 * outStride * 4 + 2048);
-        auto tryStageParam = [&](memref::LoadOp ld) {
-          Value v = ld.getMemref();
-          auto ba = dyn_cast<BlockArgument>(v);
-          if (!ba || ba.getOwner() != &fn.front() || v == plan.xView ||
-              v == plan.outView || paramCache.contains(v))
-            return;
-          auto *obj = (*abiArr)[ba.getArgNumber()].getAsObject();
-          if (!obj || obj->getString("direction").value_or("") != "In")
-            return;
-          auto mt = cast<MemRefType>(v.getType());
-          int64_t rnk = mt.getRank();
-          if (rnk < 1 || dimAttr(v, "block.strides", rnk - 1) != 1)
-            return;
-          int64_t totalElems =
-              std::max<int64_t>(1, dimAttr(v, "block.shape", 0)) *
-              std::max<int64_t>(1, dimAttr(v, "block.strides", 0));
-          int64_t elemBytes = mt.getElementTypeBitWidth() / 8;
-          if (totalElems <= 0 || totalElems > 16384 || elemBytes <= 0 ||
-              totalElems * elemBytes > remBudget)
-            return;
-          remBudget -= llvm::alignTo(totalElems * elemBytes, 128);
-          Value pBuf =
-              nramBuf(mt.getElementType(), llvm::alignTo(totalElems, 64));
-          memcpy1D(pBuf, v, cI64(totalElems), "GDRAM2NRAM");
-          paramCache[v] = pBuf;
-        };
-        for (Operation &op : bb.without_terminator())
-          if (auto ld = dyn_cast<memref::LoadOp>(op))
-            tryStageParam(ld);
-        for (Operation *wOp : weightSlice)
-          if (auto ld = dyn_cast<memref::LoadOp>(*wOp))
-            tryStageParam(ld);
-        if (!paramCache.empty())
-          sync("io");
-      }
-    } else {
-      llvm::consumeError(abiParsed.takeError());
+    for (auto [view,count] : plan.parameters) {
+      auto type=cast<MemRefType>(view.getType()).getElementType();
+      auto ptr=nramBuf(type,llvm::alignTo(count,64));
+      memcpy1D(ptr,view,cI64(count),"GDRAM2NRAM");
+      paramCache[view]=ptr;
     }
+    if (!paramCache.empty()) sync("io");
 
     auto bindOuterCoords = [&](Value pIdx, llvm::DenseMap<Value, Value> &env) {
       int64_t pitch = 1;
@@ -4833,7 +4335,7 @@ struct OrderedLowerer {
     int64_t memberBytes =
         space.getAttrOfType<IntegerAttr>("dsa.member_bytes").getInt();
     auto streamAttr = space.getAttrOfType<IntegerAttr>("dsa.stream_bytes");
-    auto defAttr = space.getAttrOfType<IntegerAttr>("bangc.deferred_bytes");
+    auto defAttr = space.getAttrOfType<IntegerAttr>("dsa.deferred_bytes");
 
     GeneralState st;
     st.slabBytes = slabBytes;
@@ -4874,7 +4376,7 @@ struct OrderedLowerer {
     bool wantsVecPool = false;
     space.walk([&](Operation *op) {
       if (op->getName().stripDialect() == "lane_sum") {
-        auto im = op->getAttrOfType<StringAttr>("bangc.vector_impl");
+        auto im = op->getAttrOfType<StringAttr>("dsa.vector_mode");
         if (!im || (im != "reduce32-reuse-product" &&
                     im != "deferred-row-reduction"))
           needsReduce = true;
@@ -5605,20 +5107,14 @@ struct OrderedLowerer {
   }
 
   LogicalResult run(ModuleOp m) {
-    int64_t tile = space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
-    int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
-    int64_t slabBytes =
-        space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
-    int64_t workers =
-        space.getAttrOfType<IntegerAttr>("bangc.workers").getInt();
-    StringRef transfers =
-        space.getAttrOfType<StringAttr>("dsa.transfers").getValue();
-    auto packAttr = space.getAttrOfType<IntegerAttr>("dsa.owner_pack");
-    int64_t pack = packAttr ? packAttr.getInt() : 1;
-    int64_t panelM =
-        transfers == "panel-fold"
-            ? space.getAttrOfType<IntegerAttr>("dsa.panel_rows").getInt()
-            : 1;
+    auto schedule=space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch");
+    if(!schedule || schedule.size()!=2) return space.emitError("missing owner launch layout");
+    int64_t owners=schedule[0],launchTile=schedule[1];
+    int64_t slabBytes=space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
+    int64_t workers=profile.services.get<intentdsl::dsa::LocalSupply>()->consumers;
+    auto transfers=space.getAttrOfType<StringAttr>("dsa.transfers").getValue();
+    auto packAttr=space.getAttrOfType<IntegerAttr>("dsa.owner_pack");
+    int64_t pack=packAttr?packAttr.getInt():1;
     auto indexed = transfers == "indexed-row-add"
                        ? intentdsl::dsa::indexedRowAdd(fn, profile)
                        : std::nullopt;
@@ -5629,28 +5125,16 @@ struct OrderedLowerer {
                          : std::nullopt;
     if (transfers == "segmented-row-gather" && !segGather)
       return failure();
-    std::optional<PlaneStencilPlan> stencilPlan;
-    if (!indexed && !segGather && transfers != "panel-fold" && pack <= 1)
-      stencilPlan = matchPlaneStencil();
     auto privatePlan = transfers == "private-rows"
                            ? intentdsl::dsa::privateRows(fn, profile)
                            : std::nullopt;
     if (transfers == "private-rows" && !privatePlan)
       return failure();
-    bool isGeneral = transfers != "panel-fold" && pack <= 1 && !stencilPlan;
-    int64_t stencilTile = stencilPlan ? stencilPlan->H * stencilPlan->W : 1;
-    int64_t launchTile =
-        isGeneral ? 1 : std::max<int64_t>({tile, pack, panelM, stencilTile});
-
-    if (privatePlan && privatePlan->lanes > 1)
-      launchTile = privatePlan->lanes;
-    if (indexed) {
-      owners = indexed->rows;
-      launchTile = indexed->batch;
-    }
-    if (segGather) {
-      owners = segGather->rows;
-      launchTile = 1;
+    std::optional<intentdsl::dsa::PlaneStencilPlan> stencilPlan;
+    if(space.hasAttr("dsa.plane_shape")) {
+      auto plan=intentdsl::dsa::readStencil(space);
+      if(failed(plan)) return failure();
+      stencilPlan=std::move(*plan);
     }
     b.setInsertionPointToStart(&fn.front());
     OperationState progState(loc, "bangc_src.ordered_program");
@@ -5764,17 +5248,6 @@ LogicalResult lowerOrderedToCallable(ModuleOp m, const TargetProfile &profile) {
   if (!supply)
     return failure();
   auto &space = fn.front().front();
-  space.setAttr("bangc.workers",
-                Builder(ctx).getI64IntegerAttr(supply->consumers));
-  space.setAttr(
-      "bangc.owner_memory",
-      StringAttr::get(
-          ctx, space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt()
-                   ? "private-nram"
-                   : "global"));
-  if (failed(ownerVectors(fn, true,
-                          std::min(supply->budget, supply->capacity))))
-    return failure();
   fn->setAttr("bangc.entry", Builder(ctx).getStringAttr("intent_enqueue"));
   OrderedLowerer lowerer(fn, profile);
   if (failed(lowerer.run(m)))
