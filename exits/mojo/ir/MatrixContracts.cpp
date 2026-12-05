@@ -685,6 +685,7 @@ void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v) {
       m.addContract(r, c, d, v, "exits/mojo", "vnni-dot4", "register-block",
                     "vnni-dot4", 4, true, false);
   }
+  m.brgemmKBlock = 512;
   m.populateVendorBrgemmContracts("exits/mojo", "brgemm-tile", v);
 }
 } // namespace CI_UNIT_NAMESPACE

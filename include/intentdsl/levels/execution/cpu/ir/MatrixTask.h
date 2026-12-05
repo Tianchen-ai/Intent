@@ -11,17 +11,18 @@ struct MatrixImplementation {
   std::string dtype = {};
   int64_t kAlign = 1;
   bool requiresContiguousLhsK = false;
-  bool flushesSubnormals = false;
+  bool flushesSubnormals = false, brgemm = false;
 };
 struct MatrixMachine {
   std::vector<MatrixImplementation> choices, records;
   std::string integerPacking, estimate;
+  int64_t brgemmKBlock = 0;
   std::vector<MatrixImplementation> contracts;
   void addContract(int64_t r, int64_t c, int64_t d, int64_t lanes,
                    llvm::StringRef unitId, llvm::StringRef id,
                    llvm::StringRef est, llvm::StringRef dtype,
                    int64_t kAlign = 1, bool contigK = false,
-                   bool ftz = false) {
+                   bool ftz = false, bool brgemm = false) {
     MatrixImplementation impl;
     impl.rows = r;
     impl.cols = c;
@@ -33,6 +34,7 @@ struct MatrixMachine {
     impl.kAlign = kAlign;
     impl.requiresContiguousLhsK = contigK;
     impl.flushesSubnormals = ftz;
+    impl.brgemm = brgemm;
     contracts.push_back(std::move(impl));
   }
   void populateVendorBrgemmContracts(llvm::StringRef unitId,
@@ -42,20 +44,22 @@ struct MatrixMachine {
              {6, 4 * v, 64}, {12, 4 * v, 64}, {8, 3 * v, 64}, {12, 3 * v, 64},
              {12, 2 * v, 64}, {14, 2 * v, 64}, {8, 2 * v, 64}, {4, 2 * v, 64}}) {
       addContract(r, c, d, v, unitId, "onednn-brgemm-f32", est, "f32", 1, true,
-                  false);
+                  false, true);
       addContract(r, c, d, v, unitId, "onednn-brgemm-f16", est, "f16", 1, true,
-                  false);
+                  false, true);
     }
     for (auto [r, c, d] :
          std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
              {16, 4 * v, 64}, {32, 4 * v, 64}, {16, 2 * v, 64}, {32, 2 * v, 64}}) {
       addContract(r, c, d, v, unitId, "onednn-brgemm-bf16", est, "bf16", 2,
-                  true, true);
+                  true, true, true);
       addContract(r, c, d, v, unitId, "onednn-brgemm-s8", est, "s8", 4, true,
-                  false);
+                  false, true);
     }
   }
 };
+void schedulePanelMaps(mlir::func::FuncOp fn);
+llvm::SmallVector<mlir::Value> panelMapCut(mlir::Operation &prep);
 mlir::Operation *findMatrixTask(mlir::func::FuncOp);
 bool matrixTask(mlir::func::FuncOp);
 mlir::LogicalResult verifyMatrixPartition(mlir::func::FuncOp, mlir::Operation &,

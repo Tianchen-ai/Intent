@@ -330,15 +330,17 @@ struct ExpandWeightExp : PassWrapper<ExpandWeightExp, OperationPass<ModuleOp>> {
   }
 };
 } // namespace
-struct ScheduleRows : PassWrapper<ScheduleRows, OperationPass<ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ScheduleRows)
-  ScheduleRows(const intentdsl::CallFacts &facts, const intentdsl::cpu::RowMachine &machine)
+struct ScheduleVectorLoops : PassWrapper<ScheduleVectorLoops, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ScheduleVectorLoops)
+  ScheduleVectorLoops(const intentdsl::CallFacts &facts, const intentdsl::cpu::RowMachine &machine)
       : facts(facts), machine(machine) {}
   intentdsl::CallFacts facts;
   intentdsl::cpu::RowMachine machine;
   void runOnOperation() final {
-    for (auto fn : getOperation().getOps<func::FuncOp>())
+    for (auto fn : getOperation().getOps<func::FuncOp>()) {
       intentdsl::cpu::scheduleRows(fn, facts, machine);
+      intentdsl::cpu::schedulePanelMaps(fn);
+    }
   }
 };
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
@@ -785,7 +787,7 @@ void bind(Unit &u) {
                 return llvm::createStringError("CPU target lacks scalar legalization");
               machine->legalizeScalars(pm);
               if (auto *facts = p.services.get<intentdsl::CallFacts>())
-                pm.addPass(std::make_unique<ScheduleRows>(*facts, *machine));
+                pm.addPass(std::make_unique<ScheduleVectorLoops>(*facts, *machine));
             }
             return llvm::Error::success();
           },

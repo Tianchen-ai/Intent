@@ -206,7 +206,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   auto packingAttr = domain.getAttrOfType<StringAttr>("cpu.packing");
   StringRef packing = packingAttr ? packingAttr.getValue() : StringRef();
   bool routed = domain.hasAttr("cpu.route_storage");
-  bool usesBrgemm = implId.contains("onednn-brgemm");
+  bool usesBrgemm = domain.hasAttr("cpu.brgemm");
   bool allowSubnormalFtz = intentdsl::kir::permitsBf16Dot(&dot);
   bool emitFtz = implId == "exits/mojo::onednn-brgemm-bf16";
   if (emitFtz && !allowSubnormalFtz) {
@@ -415,10 +415,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   for (auto &v : views)
     paramDtypes.push_back(TypeAttr::get(mlirVecElemType(b, v.dtype)));
   bool usesVnni = implId == "exits/mojo::vnni-dot4";
-  constexpr int64_t kBrgemmKc = 512;
-  bool useKcMacro = (implId == "exits/mojo::onednn-brgemm-f32") &&
-                    kind != "window_contract" && !grouped && !routed &&
-                    !packing.empty() && K >= 1024;
+  auto kBlock = domain.getAttrOfType<IntegerAttr>("cpu.k_block");
+  bool useKcMacro = bool(kBlock);
+  int64_t kBrgemmKc = kBlock ? kBlock.getInt() : K;
   bool usesStack = usesBrgemm && !useKcMacro;
 
   OperationState pfnState(loc, "mojo_row.panel_fn");
@@ -952,19 +951,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         usesBf16Math = true;
       else if (dt == "f16")
         usesF16Math = true;
-    } else if (pk == "pack-rhs-panels") {
-      unsigned s0 = slotOf(pop->getOperand(0));
-      std::string dt = argDtype(s0);
-      int64_t bytes =
-          dt == "f32" || dt == "i32" ? 4 : dt == "i8" || dt == "u8" ? 1 : 2;
-      auto st = argStrides(s0);
-      int64_t bk = pop->getAttrOfType<IntegerAttr>("rhs_k").getInt();
-      int64_t bb = pop->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      int64_t bn = 0;
-      while (bn == bk || bn == bb)
-        ++bn;
-      if (bytes == 2 && st[bn] != 1 && st[bk] == 1)
-        usesU16PackTranspose = true;
+    } else if (pk == "pack-rhs-panels" && pop->hasAttr("cpu.transpose_panel")) {
+      usesU16PackTranspose |= cast<MemRefType>(pop->getOperand(0).getType()).getElementTypeBitWidth() == 16;
     }
     if (auto fmt = pop->getAttrOfType<StringAttr>("format")) {
       if (!llvm::is_contained(quantFormatAttrs, Attribute(fmt)))
@@ -1158,19 +1146,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   int64_t ncStatic = nr > 0 ? (N + nr - 1) / nr : 0;
   int64_t mbStatic = mr > 0 ? (M + mr - 1) / mr : 0;
   int64_t jobsStatic = G * mbStatic * ncStatic;
-  bool useTlsPanelStream = false;
-  if (usesBrgemm && implId == "exits/mojo::onednn-brgemm-f32" &&
-      packing == "f32-panels-per-call" && G == 1 && !grouped && !routed &&
-      kind != "window_contract" && prepOps.size() == 2 && tlsLhsPrep &&
-      tlsRhsPrep && ncStatic >= 8 && M * K >= 262144) {
-    auto stA = argStrides(slotOf(tlsLhsPrep->getOperand(0)));
-    int64_t ak = tlsLhsPrep->getAttrOfType<IntegerAttr>("lhs_k").getInt();
-    std::string dtA = argDtype(slotOf(tlsLhsPrep->getOperand(0)));
-    if (stA[ak] == 1 && (dtA == "f16" || dtA == "bf16"))
-      useTlsPanelStream = true;
-  }
-  int64_t tlsCg =
-      std::clamp<int64_t>(1310720 / std::max<int64_t>(1, K * nr * 4), 1, 4);
+  auto stream = domain.getAttrOfType<IntegerAttr>("cpu.stream_panel_group");
+  bool useTlsPanelStream = bool(stream);
+  int64_t tlsCg = stream ? stream.getInt() : 0;
 
   enterBlock(&hBb);
   Value z0 = hConst(0), c1 = hConst(1);
@@ -1340,48 +1318,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       auto &srcBb = pop->getRegion(0).front();
       Type inputElement = srcBb.getArgument(0).getType();
       Operation *term = srcBb.getTerminator();
-      llvm::DenseSet<Value> dependsOnCol{srcBb.getArgument(0)};
-      bool hasStage1Transcendental = false;
-      for (auto &mop : srcBb.without_terminator()) {
-        if (llvm::any_of(mop.getOperands(),
-                         [&](Value v) { return dependsOnCol.contains(v); })) {
-          dependsOnCol.insert(mop.getResult(0));
-        } else {
-          auto mn = mop.getName().getStringRef();
-          if (mn == "math.exp" || mn == "math.exp2" || mn == "math.log")
-            hasStage1Transcendental = true;
-        }
-      }
-      SmallVector<Value, 4> kCut;
-      bool canFissionK = hasStage1Transcendental && K > 0 && K <= 512;
-      if (canFissionK) {
-        auto maybeAddCut = [&](Value v) {
-          bool usedInStage2 =
-              (!dependsOnCol.contains(term->getOperand(0)) &&
-               term->getOperand(0) == v) ||
-              llvm::any_of(v.getUsers(), [&](Operation *u) {
-                return u == term ||
-                       (u->getNumResults() == 1 &&
-                        dependsOnCol.contains(u->getResult(0)));
-              });
-          if (!usedInStage2)
-            return;
-          if (!v.getType().isF32()) {
-            canFissionK = false;
-            return;
-          }
-          if (!llvm::is_contained(kCut, v))
-            kCut.push_back(v);
-        };
-        maybeAddCut(srcBb.getArgument(1));
-        maybeAddCut(srcBb.getArgument(2));
-        for (auto &mop : srcBb.without_terminator()) {
-          if (!dependsOnCol.contains(mop.getResult(0)))
-            maybeAddCut(mop.getResult(0));
-        }
-        if (kCut.empty() || kCut.size() > 4)
-          canFissionK = false;
-      }
+      auto kCut = intentdsl::cpu::panelMapCut(*pop);
+      bool canFissionK = !kCut.empty();
 
       Value ld3 = emitHostLoad(
           hostArgs[opSlots[2]],
@@ -1412,7 +1350,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           map1.map(srcBb.getArgument(2), ld2);
           map1.map(srcBb.getArgument(3), ld3);
           for (auto &mop : srcBb.without_terminator()) {
-            if (!dependsOnCol.contains(mop.getResult(0)))
+            if (!mop.hasAttr("cpu.panel_column"))
               b.clone(mop, map1);
           }
           for (size_t ci = 0; ci < kCut.size(); ++ci) {
@@ -1441,7 +1379,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
             inputElement, inputElement);
         map2.map(srcBb.getArgument(0), ld0);
         for (auto &mop : srcBb.without_terminator()) {
-          if (dependsOnCol.contains(mop.getResult(0)))
+          if (mop.hasAttr("cpu.panel_column"))
             b.clone(mop, map2);
         }
         Value outIdx = hAdd(hMul(hAdd(hMul(gIv, K_v), kIv), N_v), nIv);
@@ -1465,7 +1403,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         mapping.map(srcBb.getArgument(2), ld2);
         mapping.map(srcBb.getArgument(3), ld3);
         for (auto &mop : srcBb.without_terminator()) {
-          if (!dependsOnCol.contains(mop.getResult(0)))
+          if (!mop.hasAttr("cpu.panel_column"))
             b.clone(mop, mapping);
         }
         Block *nBb = makeHostOmpFor(z0, N_v, c1, false, true);
@@ -1477,7 +1415,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
             inputElement, inputElement);
         mapping.map(srcBb.getArgument(0), ld0);
         for (auto &mop : srcBb.without_terminator()) {
-          if (dependsOnCol.contains(mop.getResult(0)))
+          if (mop.hasAttr("cpu.panel_column"))
             b.clone(mop, mapping);
         }
         Value outIdx = hAdd(hMul(hAdd(hMul(gIv, K_v), kIv), N_v), nIv);
@@ -1528,10 +1466,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       std::string dt = argDtype(opSlots[0]);
       int64_t ak = pop->getAttrOfType<IntegerAttr>("lhs_k").getInt();
       int64_t ab = pop->getAttrOfType<IntegerAttr>("lhs_batch").getInt();
-      int64_t am = 0;
-      while (am == ak || am == ab)
-        ++am;
-      int64_t banks = ab < 0 ? 1 : G;
+      int64_t am = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
+      int64_t banks = pop->getAttrOfType<IntegerAttr>("cpu.banks").getInt();
       Block *rBb = makeHostOmpFor(z0, hConst(banks * M), c1, hasNextPrep, false);
       enterBlock(rBb);
       Value rowIv = rBb->getArgument(0);
@@ -1573,10 +1509,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       std::string dt = argDtype(opSlots[0]);
       int64_t bk = pop->getAttrOfType<IntegerAttr>("rhs_k").getInt();
       int64_t bb = pop->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      int64_t bn = 0;
-      while (bn == bk || bn == bb)
-        ++bn;
-      int64_t banks = bb < 0 ? 1 : G;
+      int64_t bn = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
+      int64_t banks = pop->getAttrOfType<IntegerAttr>("cpu.banks").getInt();
       Block *pBb =
           makeHostOmpFor(z0, hConst(banks * ncStatic), c1, hasNextPrep, false);
       enterBlock(pBb);
@@ -1637,10 +1571,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           dt == "f32" || dt == "i32" ? 4 : dt == "i8" || dt == "u8" ? 1 : 2;
       int64_t bk = pop->getAttrOfType<IntegerAttr>("rhs_k").getInt();
       int64_t bb = pop->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      int64_t bn = 0;
-      while (bn == bk || bn == bb)
-        ++bn;
-      int64_t banks = bb < 0 ? 1 : G;
+      int64_t bn = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
+      int64_t banks = pop->getAttrOfType<IntegerAttr>("cpu.banks").getInt();
       Block *pBb =
           makeHostOmpFor(z0, hConst(banks * ncStatic), c1, hasNextPrep, false);
       enterBlock(pBb);
@@ -1648,7 +1580,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value gV = ncStatic ? hDiv(pIv, nc_v) : z0;
       Value cV = ncStatic ? hMul(hRem(pIv, nc_v), nr_v) : z0;
       Value validV = hMin(hSub(N_v, cV), nr_v);
-      if (bytes == 2 && st[bn] != 1 && st[bk] == 1) {
+      if (bytes == 2 && pop->hasAttr("cpu.transpose_panel")) {
         Value srcOff = hAdd(hMul(gV, hConst(bb < 0 ? 0 : st[bb])),
                             hMul(cV, hConst(st[bn])));
         Value srcPtr = emitPtr(u16Ty, true, hostArgs[opSlots[0]], srcOff);
@@ -1697,10 +1629,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       auto st = argStrides(opSlots[0]);
       int64_t bk = pop->getAttrOfType<IntegerAttr>("rhs_k").getInt();
       int64_t bb = pop->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      int64_t bn = 0;
-      while (bn == bk || bn == bb)
-        ++bn;
-      int64_t banks = bb < 0 ? 1 : G;
+      int64_t bn = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
+      int64_t banks = pop->getAttrOfType<IntegerAttr>("cpu.banks").getInt();
       Block *pBb = makeHostOmpFor(z0, hConst(banks * ncStatic), c1, false, false);
       enterBlock(pBb);
       Value pIv = pBb->getArgument(0);
@@ -1734,10 +1664,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Type packElemTy = bytes == 1 ? u8Ty : u16Ty;
       int64_t bk = pop->getAttrOfType<IntegerAttr>("rhs_k").getInt();
       int64_t bb = pop->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      int64_t bn = 0;
-      while (bn == bk || bn == bb)
-        ++bn;
-      int64_t banks = bb < 0 ? 1 : G;
+      int64_t bn = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
+      int64_t banks = pop->getAttrOfType<IntegerAttr>("cpu.banks").getInt();
       int64_t kPad = ((K + kBlk - 1) / kBlk) * kBlk;
       int64_t kFull = (K / kBlk) * kBlk;
       Value kPadV = hConst(kPad), kFullV = hConst(kFull), kBlkV = hConst(kBlk);
@@ -2148,9 +2076,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       std::string dtB = argDtype(rhsSlot);
       int64_t bk = tlsRhsPrep->getAttrOfType<IntegerAttr>("rhs_k").getInt();
       int64_t bb = tlsRhsPrep->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      int64_t bn = 0;
-      while (bn == bk || bn == bb)
-        ++bn;
+      int64_t bn = tlsRhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
       Block *pbBb = makeHostFor(cbIv, ceV, c1);
       enterBlock(pbBb);
       Value ciIv = pbBb->getArgument(0);
@@ -2213,9 +2139,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       std::string dtA = argDtype(lhsSlot);
       int64_t ak = tlsLhsPrep->getAttrOfType<IntegerAttr>("lhs_k").getInt();
       int64_t ab = tlsLhsPrep->getAttrOfType<IntegerAttr>("lhs_batch").getInt();
-      int64_t am = 0;
-      while (am == ak || am == ab)
-        ++am;
+      int64_t am = tlsLhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
       Block *rwBb = makeHostFor(z0, RV, c1);
       enterBlock(rwBb);
       Value rwIv = rwBb->getArgument(0);

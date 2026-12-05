@@ -133,7 +133,7 @@ static llvm::Error checkContractPreconditions(Operation &region,
     return llvm::createStringError(
         "VNNI dot4 requires K>0, K%4==0, N%tile_n==0, unit LHS K stride, and "
         "direct i32 accumulation");
-  bool isBrgemm = llvm::StringRef(impl.id).contains("onednn-brgemm");
+  bool isBrgemm = impl.brgemm;
   if (isBrgemm && g->k <= 0)
     return llvm::createStringError(
         "oneDNN BRGeMM microkernel requires positive reduction extent K > 0");
@@ -290,6 +290,9 @@ LogicalResult verifyMatrixPartition(func::FuncOp fn, Operation &region,
     }
     if (!matched)
       return region.emitError("invalid matrix implementation or packing");
+    auto engine = region.getAttrOfType<StringAttr>("cpu.brgemm");
+    if (matched->brgemm != bool(engine) || (engine && engine != matched->dtype))
+      return region.emitError("matrix engine differs from selected implementation");
     if (auto err = p.checkImplementation(matched->id))
       return region.emitError() << llvm::toString(std::move(err));
     if (auto err = checkContractPreconditions(region, *matched, packCode, p))
@@ -535,9 +538,17 @@ void matrixTasks(Unit &u) {
     auto pack = cpu::packingFor(dot, kind, row[4], *caps);
     if (!pack.empty())
       op->setAttr("cpu.packing", b.getStringAttr(pack));
-    if (row.size() == 6)
-      op->setAttr("cpu.implementation",
-                  b.getStringAttr(caps->contracts[row[5]].id));
+    if (row.size() == 6) {
+      const auto &impl = caps->contracts[row[5]];
+      op->setAttr("cpu.implementation", b.getStringAttr(impl.id));
+      if (impl.brgemm) {
+        op->setAttr("cpu.brgemm", b.getStringAttr(impl.dtype));
+        if (impl.dtype == "f32" && caps->brgemmKBlock > 0 && !pack.empty() &&
+            kind != "window_contract" && !intentdsl::kir::contractOffsets(dot) &&
+            !intentdsl::kir::contractRoutes(dot) && g->k >= 2 * caps->brgemmKBlock)
+          op->setAttr("cpu.k_block", b.getI64IntegerAttr(caps->brgemmKBlock));
+      }
+    }
     op->setAttr("cpu.extents",
                 b.getDenseI64ArrayAttr({g->m, g->n, g->k, g->batches}));
     const auto *qSpec = cpu::quantSpec(dot);
