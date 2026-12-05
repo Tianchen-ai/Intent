@@ -292,6 +292,47 @@ class Call(PreparedLaunch):
             return
         ct.launch(stream, self.grid(row), kernel, self.args(row, values, workspace=ws))
 
+    def _tune_stateless(self, stream, values):
+        # The SDK budgets five seconds per configuration but performs at least
+        # five repeats after warmup. For a single launch longer than that
+        # budget, its measured GPU time is already a complete timing sample.
+        short = []
+        before = torch.cuda.Event(enable_timing=True)
+        after = torch.cuda.Event(enable_timing=True)
+        for i, (row, kernel) in self.candidates.items():
+            try:
+                before.record(stream)
+                self._launch_once(stream, row, kernel, values)
+                after.record(stream)
+                after.synchronize()
+                elapsed_ms = before.elapsed_time(after)
+            except Exception as exc:
+                self.failures[i] = str(exc)
+                continue
+            if elapsed_ms >= 5000:
+                self.timings[i] = [elapsed_ms * 1000]
+            else:
+                short.append(i)
+        if short:
+            try:
+                result = exhaustive_search(
+                    short, stream,
+                    lambda i: self.grid(self.candidates[i][0]),
+                    lambda i: self.candidates[i][1],
+                    lambda i: self.args(self.candidates[i][0], values),
+                    quiet=True,
+                )
+            except ValueError as exc:
+                if not self.timings:
+                    raise
+                self.failures.update((i, str(exc)) for i in short)
+            else:
+                self.failures.update((i, msg) for i, _, msg in result.failures)
+                self.timings.update((m.config, [m.mean_us]) for m in result.successes)
+        if not self.timings:
+            raise RuntimeError(f"cuTile had no executable tuning candidate: {self.failures}")
+        return min(self.timings, key=lambda i: self.timings[i][0])
+
     def launch_bound(self, values):
         with torch.cuda.device(self.device):
             r, k = self.selected
@@ -399,24 +440,7 @@ class Call(PreparedLaunch):
                                                 key=lambda i: median(self.timings[i]),
                                             )
                                         else:
-                                            result = exhaustive_search(
-                                                tuple(self.candidates),
-                                                stream,
-                                                lambda i: self.grid(self.candidates[i][0]),
-                                                lambda i: self.candidates[i][1],
-                                                lambda i: self.args(
-                                                    self.candidates[i][0], trials.values
-                                                ),
-                                                quiet=True,
-                                            )
-                                            self.failures.update(
-                                                (i, msg) for i, _, msg in result.failures
-                                            )
-                                            winner = result.best.config
-                                            self.timings = {
-                                                m.config: [m.mean_us]
-                                                for m in result.successes
-                                            }
+                                            winner = self._tune_stateless(stream, trials.values)
                                     a.winners[key] = (winner, self.timings)
                                     put_autotune(payload, winner, self.timings)
                                 winner, self.timings = a.winners[key]
