@@ -2247,10 +2247,9 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
   }
 
   StringRef walk = task.getAttrOfType<StringAttr>("cpu.walk").getValue();
-  auto transposeDst = walk == "source" ? std::optional<unsigned>{} :
-                                          intentdsl::cpu::transposeDestination(task);
-  if (walk != "source" && !transposeDst)
-    return task.emitError("expected a transposed destination capture");
+  auto dispatch = intentdsl::cpu::readRowDispatch(task);
+  if (failed(dispatch)) return failure();
+  auto transposeDst = dispatch->transpose;
   bool isTransposeTile =
       (walk == "tile" && !bb.empty() &&
        bb.front().getName().getStringRef() == "cpu.transpose_tile");
@@ -2643,8 +2642,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
             TaskTerm rGlob = rb.bin("add", rb.origin, rowIv, "index");
             TaskTerm rOff = rb.bin("mul", rGlob, rb.columns, "index");
             rhs = rb.castOp(rb.bin("add", rOff, jIv, "index"), "si32");
-          } else if (n == "add" || n == "shr" || n == "shl" ||
-                     n == "and" || n == "xor") {
+          } else if (!intentdsl::cpu::memberBinary(v).empty()) {
             rhs = rb.bin(n, a(v, 0), a(v, 1), a(v, 0).type);
           } else if (n == "scan_sum") {
             unsigned sl = scanSlot(v.getResult(0));
@@ -3977,11 +3975,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
   // ---------------- Region 1: host.c ----------------
   bool members = task.hasAttr("cpu.member_tasks");
   bool singleDispatcher = task.hasAttr("cpu.single_dispatcher");
-  bool projected = false;
-  for (const auto &sf : slotFacts)
-    projected |= (sf.rank > 2);
-  if (ownerAxis)
-    projected = false;
+  bool projected = dispatch->projectedRank > 0;
 
   SmallVector<Attribute> hostArgTypes;
   for (auto [i, entry] : llvm::enumerate(abi)) {
@@ -4117,7 +4111,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
 
   FlatSymbolRefAttr rowCallee = FlatSymbolRefAttr::get(ctx, "row_task");
 
-  if (walk == "tile") {
+  if (dispatch->mode == "tile") {
     int64_t tileW = task.getAttrOfType<IntegerAttr>("cpu.tile").getInt();
     Value twV = host.index(tileW);
     Value ntV = host.add(host.div(host.sub(colsV, c1), twV), c1);
@@ -4145,7 +4139,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
            {b.getNamedAttr("callee", rowCallee),
             b.getNamedAttr("num_slots", b.getI64IntegerAttr(slotBaseVals.size()))});
   } else {
-    auto emitDispatchBody = [&](Value startV, Value countV, Value loV,
+    auto callTaskWithSlices = [&](Value startV, Value countV, Value loV,
                                 Value hiV) {
       SmallVector<Value> callOps;
       for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
@@ -4226,7 +4220,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
           host.mul(host.index(16), host.div(host.mul(linesV, bIv), nThrV)));
       Value hiV = emitRowDef(
           host.mul(host.index(16), host.div(host.mul(linesV, host.add(bIv, c1)), nThrV)));
-      emitDispatchBody(startV, countV, loV, hiV);
+      callTaskWithSlices(startV, countV, loV, hiV);
     } else {
       Value chunkVal =
           projected ? slotDimVals[domainArg][slotFacts[domainArg].rank - 2]
@@ -4248,7 +4242,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
                                         host.sub(chunkVal, host.rem(curVar, chunkVal))))
                       : emitRowDef(host.sub(endBound, curVar));
         emitRowAssign(curVar, host.add(curVar, countV));
-        emitDispatchBody(startV, countV, {}, {});
+        callTaskWithSlices(startV, countV, {}, {});
       };
       Operation *sIf = makeOp(
           b, loc, "host_if", {host.cmp(arith::CmpIPredicate::sle, binsV, c1)}, {},

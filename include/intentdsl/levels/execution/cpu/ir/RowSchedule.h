@@ -16,6 +16,14 @@ struct RowSchedule {
 };
 bool isRowReduction(mlir::Operation *op);
 mlir::FailureOr<RowSchedule> readRowSchedule(mlir::Operation &task);
+// Row task traversal selected before conversion to a native host ABI.
+struct RowDispatch {
+  llvm::StringRef mode;
+  int64_t domain, projectedRank, columnGrain, chunk;
+  std::optional<unsigned> transpose;
+};
+mlir::FailureOr<RowDispatch> readRowDispatch(mlir::Operation &task);
+void scheduleRowDispatch(mlir::func::FuncOp fn, const RowMachine &machine);
 void scheduleRows(mlir::func::FuncOp fn, const CallFacts &facts,
                   const RowMachine &machine);
 } // namespace intentdsl::cpu

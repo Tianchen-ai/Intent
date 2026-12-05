@@ -1,3 +1,5 @@
+#include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "intentdsl/levels/execution/cpu/ir/InnerSimd.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
@@ -180,6 +182,30 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
     op->setAttr("cpu.vector_member", b.getUnitAttr());
 }
 
+// State writes and divergent while loops preclude evaluating a control
+// region just once. A target can additionally require separate slice reads.
+void planSharedRegions(Operation &space, const RowMachine &caps) {
+  space.walk([&](Operation *root) {
+    if (!isa<scf::IfOp, scf::ForOp>(root) || root->hasAttr("cpu.window_guard") ||
+        root->hasAttr("cpu.window_branch")) return;
+    auto unsafe = root->walk([&](Operation *op) {
+      auto n = op->getName().getStringRef();
+      if (auto loop = dyn_cast<scf::ForOp>(op); loop && readOwnerPrefix(loop))
+        return WalkResult::interrupt();
+      if (isa<scf::WhileOp>(op) || n == "cpu.all_finite" || n == "cpu.buffer_load" ||
+          n == "cpu.buffer_store" || n == "cpu.owner_atomic" || n == "cpu.slice_write")
+        return WalkResult::interrupt();
+      if (n == "cpu.slice_read")
+        return caps.sharedOwnerSlices ? WalkResult::advance() : WalkResult::interrupt();
+      if (isa<memref::LoadOp, memref::DimOp, scf::IfOp, scf::ForOp, scf::YieldOp>(op))
+        return WalkResult::advance();
+      return isMemoryEffectFree(op) ? WalkResult::advance() : WalkResult::interrupt();
+    });
+    if (!unsafe.wasInterrupted())
+      root->setAttr("cpu.share_owner_body", UnitAttr::get(root->getContext()));
+  });
+}
+
 struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OwnerLoops)
   OwnerLoops(const CallFacts &facts, const RowMachine &caps)
@@ -198,11 +224,19 @@ struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
         unrollShortWindow(space, caps.windowUnrollBudget);
       if (caps.clampOwnerPrefixes)
         scheduleOwnerPrefixes(fn, space);
+      planSharedRegions(space, caps);
       planOwnerLoop(fn, space, facts, caps);
     }
   }
 };
 } // namespace
+
+bool uniformOwnerInputs(Operation &op, llvm::function_ref<bool(Value)> same) {
+  if (!op.hasAttr("cpu.share_owner_body") || !llvm::all_of(op.getOperands(), same)) return false;
+  llvm::SetVector<Value> captures;
+  getUsedValuesDefinedAbove(op.getRegions(), captures);
+  return llvm::all_of(captures, same);
+}
 
 void addOwnerLoopSchedule(OpPassManager &pm,
                           const compilerinfra::TargetProfile &p) {

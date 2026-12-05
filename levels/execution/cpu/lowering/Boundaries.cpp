@@ -344,6 +344,7 @@ struct ScheduleVectorLoops
       if (intentdsl::cpu::ownerTask(fn))
         intentdsl::cpu::lowerColumnPartition(fn);
       intentdsl::cpu::scheduleRows(fn, facts, machine);
+      intentdsl::cpu::scheduleRowDispatch(fn, machine);
       intentdsl::cpu::schedulePanelMaps(fn);
     }
   }

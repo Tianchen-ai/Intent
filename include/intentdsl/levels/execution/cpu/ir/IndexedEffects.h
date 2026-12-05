@@ -1,8 +1,22 @@
 #pragma once
+#include "llvm/ADT/StringSwitch.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 namespace intentdsl::cpu {
+// Choose the typed scalar primitive behind the member tensor operation.
+inline llvm::StringRef memberBinary(mlir::Operation &op) {
+  auto n = op.getName().stripDialect();
+  if (n == "add") {
+    auto type = mlir::getElementTypeOrSelf(op.getResult(0).getType());
+    return mlir::isa<mlir::FloatType>(type) ? "arith.addf" : "arith.addi";
+  }
+  return llvm::StringSwitch<llvm::StringRef>(n)
+      .Case("and", "arith.andi").Case("xor", "arith.xori")
+      .Case("shr", "arith.shrsi").Case("shl", "arith.shli").Default({});
+}
+
 struct Reservations {mlir::Operation *update{}, *load{}, *scatter{}, *offsets{};};
 inline Reservations matchReservations(mlir::Block &body){
   using namespace mlir;

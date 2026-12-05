@@ -12,6 +12,7 @@ struct MatrixBuffers {
   llvm::SmallVector<mlir::Operation *> allocations, preparations, releases;
   mlir::Operation *streamLeft = nullptr, *streamRight = nullptr;
   explicit MatrixBuffers(mlir::func::FuncOp);
+  void addHostRequirements(mlir::OperationState &, mlir::Operation &dot, llvm::StringRef packing) const;
   mlir::LogicalResult prepare(mlir::OpBuilder &b, mlir::Block *team,
       llvm::function_ref<mlir::LogicalResult(mlir::Operation *, bool)> emit) const;
 };

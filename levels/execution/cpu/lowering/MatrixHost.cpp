@@ -36,6 +36,45 @@ MatrixBuffers::MatrixBuffers(func::FuncOp fn) {
     }
   }
 }
+void MatrixBuffers::addHostRequirements(OperationState &hfnState, Operation &dot, StringRef packing) const {
+  Builder b(dot.getContext());
+  auto inputType = [](Value v) { return cast<ShapedType>(v.getType()).getElementType(); };
+  bool needsWidening = packing == "mapped-right-per-call" || packing == "mapped-f32-panels" ||
+                       packing == "f32-panels-per-call";
+  bool usesBf16Math = needsWidening && inputType(dot.getOperand(0)).isBF16();
+  bool usesF16Math = needsWidening && inputType(dot.getOperand(0)).isF16();
+  bool usesMx8Math = (packing == "decoded-f32-per-call");
+  bool usesU16PackTranspose = false;
+  SmallVector<Attribute, 4> quantFormatAttrs;
+  for (Operation *pop : preparations) {
+    StringRef pk = pop->getAttrOfType<StringAttr>("kind").getValue();
+    if (pk == "widen-lhs-f32") {
+      Type dt = inputType(pop->getOperand(0));
+      if (dt.isBF16())
+        usesBf16Math = true;
+      else if (dt.isF16())
+        usesF16Math = true;
+    } else if (pk == "pack-rhs-panels" && pop->hasAttr("cpu.transpose_panel")) {
+      usesU16PackTranspose |= cast<MemRefType>(pop->getOperand(0).getType())
+                                  .getElementTypeBitWidth() == 16;
+    }
+    if (auto fmt = pop->getAttrOfType<StringAttr>("format")) {
+      if (!llvm::is_contained(quantFormatAttrs, Attribute(fmt)))
+        quantFormatAttrs.push_back(fmt);
+    }
+  }
+
+  hfnState.addAttribute("uses_bf16_math", b.getBoolAttr(usesBf16Math));
+  if (dot.walk([](arith::MinimumFOp) { return WalkResult::interrupt(); }).wasInterrupted())
+    hfnState.addAttribute("uses_minimumf", b.getUnitAttr());
+  hfnState.addAttribute("uses_f16_math", b.getBoolAttr(usesF16Math));
+  hfnState.addAttribute("uses_mx8_math", b.getBoolAttr(usesMx8Math));
+  hfnState.addAttribute("uses_u16_pack_transpose",
+                        b.getBoolAttr(usesU16PackTranspose));
+  if (!quantFormatAttrs.empty())
+    hfnState.addAttribute("quant_formats", b.getArrayAttr(quantFormatAttrs));
+}
+
 LogicalResult MatrixBuffers::prepare(OpBuilder &b, Block *team,
     llvm::function_ref<LogicalResult(Operation *, bool)> emit) const {
   for (auto [i, prep] : llvm::enumerate(preparations)) {

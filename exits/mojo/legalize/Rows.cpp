@@ -1,3 +1,5 @@
+#include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
+#include "intentdsl/levels/execution/cpu/ir/RowSchedule.h"
 #include "compilerinfra/Assembly.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -759,23 +761,12 @@ struct RowLowerer {
               makeOp(b, loc, "scalar_cast", {ordIdx}, {b.getI32Type()})
                   ->getResult(0);
           vals.map(v.getResult(0), res);
-        } else if (n == "and" || n == "xor") {
-          Value lhs = vals.lookup(v.getOperand(0)), rhs = vals.lookup(v.getOperand(1));
-          Value result = n == "and" ? b.create<arith::AndIOp>(loc, lhs, rhs).getResult()
-                                    : b.create<arith::XOrIOp>(loc, lhs, rhs).getResult();
-          vals.map(v.getResult(0), result);
-        } else if (n == "shr" || n == "shl" || n == "add") {
-          Value lhs = vals.lookup(v.getOperand(0)),
-                rhs = vals.lookup(v.getOperand(1));
-          Value res =
-              n == "add"
-                  ? (isa<FloatType>(lhs.getType())
-                         ? b.create<arith::AddFOp>(loc, lhs, rhs).getResult()
-                         : b.create<arith::AddIOp>(loc, lhs, rhs).getResult())
-                  : (n == "shl"
-                         ? b.create<arith::ShLIOp>(loc, lhs, rhs).getResult()
-                         : b.create<arith::ShRSIOp>(loc, lhs, rhs).getResult());
-          vals.map(v.getResult(0), res);
+        } else if (auto name = intentdsl::cpu::memberBinary(v); !name.empty()) {
+          auto lhs = vals.lookup(v.getOperand(0));
+          OperationState primitive(loc,name);
+          primitive.addOperands({lhs, vals.lookup(v.getOperand(1))});
+          primitive.addTypes(lhs.getType());
+          vals.map(v.getResult(0), b.create(primitive)->getResult(0));
         } else if (n == "scan_sum") {
           Value cSlot = carries.lookup(v.getResult(0));
           Value cur = readScalarSlot(cSlot);
@@ -3616,15 +3607,13 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
   bool hasKeyBounds = task.hasAttr("cpu.key_extent");
   bool isReservations = task.hasAttr("cpu.batch_extent");
   bool usesAtomic = false, usesMemcpy = false, usesPhilox = false,
-       usesMoments = false, usesScan = false, hasSegmentFold = false;
+       usesMoments = false, usesScan = false;
   task.walk([&](Operation *op) {
     auto n = op->getName().stripDialect();
     if (n == "reserve_tickets" ||
         (n == "atomic_members" && !task.hasAttr("cpu.single_dispatcher") &&
          !hasKeyBounds))
       usesAtomic = true;
-    if (n == "segment_fold" && op->hasAttr("feature_vector"))
-      hasSegmentFold = true;
     if (auto alg = op->getAttrOfType<StringAttr>("algebra");
         alg && alg.getValue() == "welford")
       usesMoments = true;
@@ -3709,11 +3698,9 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
 
   RowLowerer lowerer{fn, task, b, loc, fullWidth, simdWidth};
   lowerer.projected = fn->hasAttr("kir.iteration") && !fn->hasAttr("kir.owner_axis");
-  if (lowerer.projected) {
-    if (auto m0 = dyn_cast<MemRefType>(fn.getArgument(0).getType());
-        m0 && m0.getRank() > 2)
-      lowerer.projectedRank = m0.getRank();
-  }
+  auto dispatch = intentdsl::cpu::readRowDispatch(task);
+  if (failed(dispatch)) return failure();
+  lowerer.projectedRank = dispatch->projectedRank;
   if (auto oa = fn->getAttrOfType<IntegerAttr>("kir.owner_axis"))
     lowerer.ownerAxis = oa.getInt();
 
@@ -3774,59 +3761,6 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
                   b.getNamedAttr("count", b.getI64IntegerAttr(rowCacheCap))})
               ->getResult(0));
     }
-  }
-
-  bool flatColParallel = false;
-  if (!isTileTranspose && !isReservations && !hasKeyBounds &&
-      !task.hasAttr("cpu.member_tasks") &&
-      !task.hasAttr("cpu.single_dispatcher") && !lowerer.projectedRank &&
-      !lowerer.ownerAxis && !rowCacheAttr) {
-    auto walkAttrCheck = task.getAttrOfType<StringAttr>("cpu.walk");
-    StringRef wCheck = walkAttrCheck ? walkAttrCheck.getValue() : "source";
-    bool allViewsRank1 = true;
-    for (Type argTy : fn.getArgumentTypes()) {
-      if (auto m = dyn_cast<MemRefType>(argTy); m && m.getRank() != 1) {
-        allViewsRank1 = false;
-        break;
-      }
-    }
-    bool pureStoreSweeps =
-        wCheck == "source" && allViewsRank1 &&
-        body.without_terminator().begin() != body.without_terminator().end();
-    if (pureStoreSweeps) {
-      for (Operation &step : body.without_terminator()) {
-        if (step.getName().getStringRef() != "mojo_row.sweep") {
-          pureStoreSweeps = false;
-          break;
-        }
-        auto alg = step.getAttrOfType<StringAttr>("algebra");
-        auto rng = step.getAttrOfType<StringAttr>("range");
-        if (!alg || alg.getValue() != "store" || !rng ||
-            (rng.getValue() != "full" && rng.getValue() != "tail")) {
-          pureStoreSweeps = false;
-          break;
-        }
-      }
-    }
-    if (pureStoreSweeps) {
-      body.walk([&](Operation *sub) {
-        auto sn = sub->getName().stripDialect();
-        if (sn == "segment_fold" || sn == "segment_size" ||
-            sn == "key_counts" || sn == "sum_columns" ||
-            sn == "indexed_read" || sn == "owner_read" ||
-            sn == "owner_write") {
-          pureStoreSweeps = false;
-          return;
-        }
-        if (sn == "apply") {
-          auto k = sub->getAttrOfType<StringAttr>("kind");
-          if (k && (k.getValue() == "ordinal" || k.getValue() == "scan_sum" ||
-                    k.getValue() == "uniform"))
-            pureStoreSweeps = false;
-        }
-      });
-    }
-    flatColParallel = pureStoreSweeps;
   }
 
   if (isTileTranspose) {
@@ -3929,12 +3863,8 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
                 }).wasInterrupted();
   auto walkAttr = task.getAttrOfType<StringAttr>("cpu.walk");
   StringRef walk = walkAttr ? walkAttr.getValue() : "source";
-  int64_t domSlot = task.getAttrOfType<IntegerAttr>("domain_arg").getInt();
-  auto dst = walk == "source" ? std::optional<unsigned>{}
-                              : intentdsl::cpu::transposeDestination(task);
-  if (walk != "source" && !dst)
-    return task.emitError("expected a transposed destination capture");
-
+  int64_t domSlot = dispatch->domain;
+  auto dst = dispatch->transpose;
   auto hostArgTypesAttr = b.getArrayAttr(hostArgTypes);
   auto emitRowCall = [&](StringRef mode, int64_t elemBytes) {
     auto *call = makeOp(b, loc, "c_row_call", {}, {},
@@ -3985,8 +3915,8 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
     b.setInsertionPointToEnd(&tOmpBb);
     emitRowCall("tile", elemBytes);
     makeOp(b, loc, "end");
-  } else if (flatColParallel) {
-    int64_t colGrain = std::max<int64_t>(256, 16 * fullWidth);
+  } else if (dispatch->mode == "flat_cols") {
+    int64_t colGrain = dispatch->columnGrain;
     auto *fOmp = makeOp(b, loc, "c_flat_col_omp", {}, {},
                         {b.getNamedAttr("col_grain", b.getI64IntegerAttr(colGrain))},
                         1);
@@ -4006,7 +3936,7 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
       if (swapDest)
         prep->setAttr("transpose_slots", b.getDenseI64ArrayAttr({domSlot, *dst}));
     }
-    auto emitDispatchBody = [&](Block &dstBb) {
+    auto emitRowCallRegion = [&](Block &dstBb) {
       OpBuilder::InsertionGuard dg(b);
       b.setInsertionPointToEnd(&dstBb);
       if (lowerer.projectedRank) {
@@ -4021,28 +3951,14 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
         emitRowCall("projected", 0);
         makeOp(b, loc, "end");
       } else {
-        emitRowCall(memberTasks ? "members" : "standard", 0);
+        emitRowCall(dispatch->mode, 0);
         makeOp(b, loc, "end");
       }
     };
     auto *sGuard = makeOp(b, loc, "c_row_single_thread", {}, {}, {}, 1);
-    emitDispatchBody(sGuard->getRegion(0).emplaceBlock());
-    bool dynChunks =
-        hasSegmentFold && !singleDisp && !memberTasks && !lowerer.projectedRank;
-    int64_t chunkSize = 1;
-    if (dynChunks) {
-      int64_t knownRows = -1;
-      if (auto kr = task.getAttrOfType<IntegerAttr>("cpu.row_count"))
-        knownRows = kr.getInt();
-      int64_t repGrain = 1;
-      if (rowsAttr && !rowsAttr.empty())
-        repGrain =
-            cast<DictionaryAttr>(rowsAttr[0]).getAs<IntegerAttr>("grain").getInt();
-      if (knownRows > 0 && repGrain > 0) {
-        int64_t groups = (knownRows - 1) / repGrain + 1;
-        chunkSize = groups > 256 ? 8 : 1;
-      }
-    }
+    emitRowCallRegion(sGuard->getRegion(0).emplaceBlock());
+    bool dynChunks = dispatch->chunk > 0;
+    int64_t chunkSize = dynChunks ? dispatch->chunk : 1;
     auto *rOmp = makeOp(
         b, loc, "c_row_omp_parallel", {}, {},
         {b.getNamedAttr("schedule",
@@ -4050,7 +3966,7 @@ LogicalResult lowerMojoRow(func::FuncOp fn, int64_t fullWidth,
          b.getNamedAttr("chunk_size", b.getI64IntegerAttr(chunkSize))},
         1);
     makeOp(b, loc, "end");
-    emitDispatchBody(rOmp->getRegion(0).emplaceBlock());
+    emitRowCallRegion(rOmp->getRegion(0).emplaceBlock());
   }
 
   SmallVector<Operation *> toErase;

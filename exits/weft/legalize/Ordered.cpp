@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
 #include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "Ordered.h"
 #include "../ir/WeftTypes.h"
@@ -2459,26 +2460,8 @@ struct OrderedLowerer {
              narrowed(*o->getUsers().begin());
     };
 
-    const bool inPlanGBb = (inOwnerInvPrecompute || useOwnerInvCache) &&
-                           ownerInvPlan.gLoop &&
-                           &body == ownerInvPlan.gLoop.getBody();
-    for (Operation &op : body) {
-      if (!scoreRows.empty() && &op == separateScores->dot)
-        continue;
-      if (narrowed(&op) || multiplied(&op))
-        continue;
-      if (inPlanGBb) {
-        if (inOwnerInvPrecompute) {
-          if (isa<scf::YieldOp>(op))
-            continue;
-          if (!ownerInvPlan.gInvOps.contains(&op) &&
-              !ownerInvPlan.jPlans.count(&op))
-            continue;
-        } else if (useOwnerInvCache && ownerInvPlan.gInvOps.contains(&op) &&
-                   !isa<arith::ConstantOp, arith::ConstantIndexOp>(op)) {
-          continue;
-        }
-      }
+    for (auto &op : intentdsl::cpu::ownerInstructions(body, ownerInvPlan, inOwnerInvPrecompute, useOwnerInvCache, true)) {
+      if ((!scoreRows.empty() && &op == separateScores->dot) || narrowed(&op) || multiplied(&op)) continue;
       if (failed(lowerOp(op, activeLanes, laneStart)))
         return failure();
     }
@@ -2520,59 +2503,32 @@ struct OrderedLowerer {
     return {res, outTy};
   }
 
-  bool regionIsLaneUniform(Operation &root, int64_t laneStart,
-                           int64_t activeLanes) {
-    if (activeLanes <= 1 || root.hasAttr("cpu.window_guard") ||
-        root.hasAttr("cpu.window_branch"))
-      return false;
-    if (auto lp = dyn_cast<scf::ForOp>(root))
-      if (readOwnerPrefix(lp))
-        return false;
-    llvm::DenseSet<Value> localDefs;
-    root.walk([&](Operation *inner) {
-      for (Region &reg : inner->getRegions())
-        for (Block &blk : reg)
-          for (Value ba : blk.getArguments())
-            localDefs.insert(ba);
-      if (inner != &root)
-        for (Value r : inner->getResults())
-          localDefs.insert(r);
+  struct IndexMath {
+    OrderedLowerer &l;
+    TaskTerm index(int64_t v) { return l.idx(v); }
+    TaskTerm add(TaskTerm a, TaskTerm b) { return l.bin("add", a,b,"index"); }
+    TaskTerm sub(TaskTerm a, TaskTerm b) { return l.bin("sub", a,b,"index"); }
+    TaskTerm mul(TaskTerm a, TaskTerm b) { return l.bin("mul", a,b,"index"); }
+    TaskTerm div(TaskTerm a, TaskTerm b) { return l.bin("div", a,b,"index"); }
+    TaskTerm select(TaskTerm c,TaskTerm a,TaskTerm b) { return l.sel(c,a,b,"index"); }
+    TaskTerm min(TaskTerm a, TaskTerm b) { return select(l.cmp("lt",a,b,"i1"),a,b); }
+    TaskTerm max(TaskTerm a, TaskTerm b) { return select(l.cmp("gt",a,b,"i1"),a,b); }
+    TaskTerm tileProduct(TaskTerm a,TaskTerm step,int64_t) { return mul(a,step); }
+    TaskTerm high;
+    TaskTerm clamp(TaskTerm a, TaskTerm zero, int64_t extent) {
+      a = select(l.cmp("lt",a,zero,"i1"),zero,a);
+      high = index(extent);
+      return select(l.cmp("gt",a,high,"i1"),high,a);
+    }
+  };
+
+  bool regionIsLaneUniform(Operation &root, int64_t laneStart, int64_t activeLanes) {
+    return activeLanes > 1 && intentdsl::cpu::uniformOwnerInputs(root, [&](Value v) {
+      if (!lanes[laneStart].count(v)) return false;
+      for (int64_t i = laneStart + 1; i < laneStart + activeLanes; ++i)
+        if (!lanes[i].count(v) || lanes[i].at(v).v != lanes[laneStart].at(v).v) return false;
+      return true;
     });
-    bool uniform = true;
-    root.walk([&](Operation *inner) {
-      StringRef inName = inner->getName().getStringRef();
-      StringRef inKind = inner->getName().stripDialect();
-      if (isa<memref::StoreOp, scf::WhileOp>(inner) ||
-          inKind == "slice_write" || inKind == "owner_atomic" ||
-          inName == "cpu.buffer_store" || inName == "cpu.buffer_load" ||
-          inName == "cpu.all_finite") {
-        uniform = false;
-        return WalkResult::interrupt();
-      }
-      if (inner != &root)
-        if (auto lp = dyn_cast<scf::ForOp>(inner))
-          if (readOwnerPrefix(lp)) {
-            uniform = false;
-            return WalkResult::interrupt();
-          }
-      for (Value opr : inner->getOperands()) {
-        if (localDefs.contains(opr))
-          continue;
-        if (!lanes[laneStart].count(opr)) {
-          uniform = false;
-          return WalkResult::interrupt();
-        }
-        Value v0 = lanes[laneStart].at(opr).v;
-        for (int64_t l = laneStart + 1; l < laneStart + activeLanes; ++l) {
-          if (!lanes[l].count(opr) || lanes[l].at(opr).v != v0) {
-            uniform = false;
-            return WalkResult::interrupt();
-          }
-        }
-      }
-      return WalkResult::advance();
-    });
-    return uniform;
   }
 
   bool tryLowerVectorizedInnerLoop(scf::ForOp loop, int64_t laneStart,
@@ -2659,15 +2615,13 @@ struct OrderedLowerer {
     TaskTerm lbTerm = lanes[laneStart].at(loop.getLowerBound());
     TaskTerm ubTerm = lanes[laneStart].at(loop.getUpperBound());
     TaskTerm c0 = idx(0), c1 = idx(1), cW = idx(W);
-    TaskTerm vecEnd = ubTerm;
-    if (!exact) {
-      TaskTerm span = bin("sub", ubTerm, lbTerm, "index");
-      TaskTerm span64 = castOp(span, "si64");
-      TaskTerm geW = cmp("ge", span64, lit(std::to_string(W), "si64"), "i1");
-      TaskTerm aligned = bin("mul", bin("div", span, cW, "index"), cW, "index");
-      TaskTerm vecSpan = sel(geW, aligned, c0, "index");
-      vecEnd = bin("add", lbTerm, vecSpan, "index");
-    }
+    IndexMath math{*this};
+    TaskTerm active;
+    auto vecEnd = intentdsl::cpu::vectorEnd(math, lbTerm, ubTerm, c0, cW, exact, false,
+        [&](TaskTerm span, TaskTerm) {
+          auto signedSpan = castOp(span, "si64");
+          return cmp("ge", signedSpan, lit(std::to_string(W), "si64"), "i1");
+        }, active);
 
     // Hoist loop-invariant 1D row slices (admit=false) per active lane for
     // contiguous accesses whose prefix coordinates are defined outside loop.
@@ -3220,11 +3174,8 @@ struct OrderedLowerer {
       }
     }
 
-    if (preBuild)
-      return true;
-
     SmallVector<TaskTerm, 16> curScalars(activeLanes);
-    if (isRed) {
+    return intentdsl::cpu::finishVectorLoop(preBuild, isRed, exact, [&] {
       TaskTerm ran =
           cmp("gt", castOp(vecEnd, "si64"), castOp(lbTerm, "si64"), "i1");
       for (int64_t s = 0; s < activeLanes; ++s) {
@@ -3236,9 +3187,7 @@ struct OrderedLowerer {
             bin(isAdd ? "add" : "max", initS, redS, redElemStr);
         curScalars[s] = sel(ran, combined, initS, redElemStr);
       }
-    }
-
-    if (!exact) {
+    }, [&] {
       SmallVector<Value> tForOps{vecEnd.v, ubTerm.v, c1.v};
       SmallVector<Attribute> tIterTys;
       SmallVector<Type> tResTys;
@@ -3273,13 +3222,11 @@ struct OrderedLowerer {
         for (int64_t s = 0; s < activeLanes; ++s)
           curScalars[s] = {tFor->getResult(s), redElemStr};
       }
-    }
-
-    if (isRed) {
-      for (int64_t s = 0; s < activeLanes; ++s)
-        lanes[laneStart + s][loop.getResult(0)] = curScalars[s];
-    }
-    return true;
+      return true;
+    }, [&] {
+      for (int64_t lane = 0; lane < activeLanes; ++lane)
+        lanes[laneStart + lane][loop.getResult(0)] = curScalars[lane];
+    });
   }
 
   LogicalResult lowerOp(Operation &op, int64_t activeLanes, int64_t laneStart,
@@ -3332,19 +3279,30 @@ struct OrderedLowerer {
       return success();
     }
 
-      if(auto loop=dyn_cast<scf::WhileOp>(op)){
-        for(int64_t l=laneStart;l<laneStart+activeLanes;++l){
-          SmallVector<Value> init;SmallVector<Attribute> types;SmallVector<Type> tokens;
-          for(auto v:loop.getInits()){auto t=lanes[l].at(v);init.push_back(t.v);types.push_back(b.getStringAttr(t.type));tokens.push_back(b.getIndexType());}
-          auto *w=makeOp(b,loc,"task_while",init,tokens,{b.getNamedAttr("iter_types",b.getArrayAttr(types))},1);
-          auto &body=w->getRegion(0).emplaceBlock();auto &src=loop.getAfter().front();
-          {OpBuilder::InsertionGuard g(b);b.setInsertionPointToStart(&body);
-            for(auto [i,arg]:llvm::enumerate(src.getArguments()))lanes[l][arg]={body.addArgument(b.getIndexType(),loc),cast<StringAttr>(types[i]).str()};
-            if(failed(lowerBlock(src,1,l)))return failure();
-          }
-          for(auto [i,x]:llvm::enumerate(loop.getResults()))lanes[l][x]={w->getResult(i),cast<StringAttr>(types[i]).str()};
-        }
-        return success();
+      if (auto loop = dyn_cast<scf::WhileOp>(op)) {
+        struct Frame { SmallVector<Attribute> types; Operation *loop; };
+        return intentdsl::cpu::lowerOwnerWhile(loop,b,laneStart,activeLanes,
+          [&](ValueRange initial,int64_t lane) {
+            Frame f;
+            SmallVector<Value> init;
+            for (auto v : initial) {
+              auto term=lanes[lane].at(v);
+              init.push_back(term.v);
+              f.types.push_back(b.getStringAttr(term.type));
+            }
+            SmallVector<Type> tokens(init.size(),b.getIndexType());
+            f.loop=makeOp(b,loc,"task_while",init,tokens,
+                         {b.getNamedAttr("iter_types",b.getArrayAttr(f.types))},1);
+            return f;
+          },
+          [&](Frame &f) -> Block & { return f.loop->getRegion(0).emplaceBlock(); },
+          [&](Frame &f,int64_t lane,size_t i,Value arg) {
+            lanes[lane][arg]={b.getInsertionBlock()->addArgument(b.getIndexType(),loc),cast<StringAttr>(f.types[i]).str()};
+          },
+          [&](Frame &,Block &source,int64_t lane) { return lowerBlock(source,1,lane); },
+          [&](Frame &f,int64_t lane,size_t i,Value result) {
+            lanes[lane][result]={f.loop->getResult(i),cast<StringAttr>(f.types[i]).str()};
+          });
       }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
         if (!fringe && separateScores && activeLanes == batch &&
@@ -3740,20 +3698,20 @@ struct OrderedLowerer {
                   ->getResult(0);
           res = {v, "f32"};
         } else if(kind=="owner_atomic"){
-          Value base=op.getOperand(0);
-          auto rank=cast<MemRefType>(base.getType()).getRank();
+          intentdsl::cpu::OwnerAtomicAccess atomic(op);
+          Value base=atomic.base;
           TaskTerm offset=lit("0","si64");
-          for(int i=0;i<rank;++i){
+          for(auto [i, coord] : llvm::enumerate(atomic.indices)){
             auto stride=lit(std::to_string(dimOf(base,"cpu.strides",i)),"si64");
-            offset=bin("add",offset,bin("mul",castOp(val(i+1),"si64"),stride,"si64"),"si64");
+            offset=bin("add",offset,bin("mul",castOp(lanes[l].at(coord),"si64"),stride,"si64"),"si64");
           }
-          auto k=op.getAttrOfType<StringAttr>("kind").getValue();
+          auto k=atomic.kind;
           bool cas=k=="compare_exchange";
           auto zero=lit("0","si32");
-          auto update=k=="load"?zero:val(rank+(cas?2:1)), compare=cas?val(rank+1):zero;
-          auto *atomic=makeOp(b,loc,"task_ptr_atomic",{atomicOrigins.at(base),offset.v,lit("true","i1").v,update.v,compare.v},
-                              {b.getIndexType()},{b.getNamedAttr("kind",b.getStringAttr(cas?"cas":k=="exchange"?"xchg":k)),b.getNamedAttr("ordering",op.getAttr("ordering"))});
-          res={atomic->getResult(0),"si32"};
+          auto update=k=="load"?zero:lanes[l].at(atomic.data.back()), compare=cas?lanes[l].at(atomic.data.front()):zero;
+          auto *call=makeOp(b,loc,"task_ptr_atomic",{atomicOrigins.at(base),offset.v,lit("true","i1").v,update.v,compare.v},
+                              {b.getIndexType()},{b.getNamedAttr("kind",b.getStringAttr(cas?"cas":k=="exchange"?"xchg":k)),b.getNamedAttr("ordering",atomic.ordering)});
+          res={call->getResult(0),"si32"};
         } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
           res = sliceView(l, load.getMemref(), load.getIndices(), -1, true,
                           scalarType(load.getType()));
@@ -4074,29 +4032,16 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
   };
   auto owner0 = l.lanes[0].at(p.owner);
   auto zero = l.idx(0), step = l.idx(tokens);
-  TaskTerm common;
-  for (int i = 0; i < l.batch; ++i) {
-    if (p.monotoneBound && i != (p.prefix ? 0 : l.batch - 1))
-      continue;
-    for (auto *op : p.boundOps)
-      if (failed(l.lowerOp(*op, 1, i)))
-        return failure();
-    auto bound = l.lanes[i].at(p.prefix ? p.loop.getUpperBound()
-                                        : p.loop.getLowerBound());
-    if (!common.v)
-      common = bound;
-    else
-      common = l.sel(l.cmp(p.prefix ? "lt" : "gt", bound, common, "i1"), bound,
-                     common, "index");
-  }
-  auto bound = common;
-  if (!p.prefix)
-    bound = l.bin("add", bound, l.idx(tokens - 1), "index");
-  bound = l.bin("mul", l.bin("div", bound, step, "index"), step, "index");
-  bound = l.sel(l.cmp("lt", bound, zero, "i1"), zero, bound, "index");
-  auto extent = l.idx(p.steps);
-  bound = l.sel(l.cmp("gt", bound, extent, "i1"), extent, bound, "index");
-  auto low = p.prefix ? zero : bound, high = p.prefix ? bound : extent;
+  OrderedLowerer::IndexMath math{l};
+  auto split = intentdsl::cpu::foldPanelBoundary(p, l.batch, tokens, zero, step, math, [](int64_t) {},
+      [&](int64_t lane, Value limit) -> FailureOr<TaskTerm> {
+        for (auto *op : p.boundOps)
+          if (failed(l.lowerOp(*op, 1, lane))) return failure();
+        return l.lanes[lane].at(limit);
+      });
+  if (failed(split)) return failure();
+  auto bound = *split;
+  auto low = p.prefix ? zero : bound, high = p.prefix ? bound : math.high;
   ProductPanel panel{l, p, llvm::DenseMap<Operation *, const intentdsl::cpu::FoldProductScoreTerm *>(), tokens, {}};
   for (const auto &st : panelPlan->scores)
     panel.scoreMap[st.productOp] = &st;
@@ -4159,10 +4104,7 @@ LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
   l.lanes[0][p.owner] = l.bin("add", owner0, lane, "index");
   if (failed(before(0)))
     return failure();
-  intentdsl::cpu::FoldRemainder fringeArgs{
-      p.prefix ? bound.v : l.lanes[0].at(p.loop.getLowerBound()).v,
-      p.prefix ? l.lanes[0].at(p.loop.getUpperBound()).v : bound.v,
-      {}};
+  auto fringeArgs = intentdsl::cpu::foldFringe(p, bound.v, [&](Value v) { return l.lanes[0].at(v).v; });
   for (auto [i, initial] : llvm::enumerate(p.loop.getInitArgs())) {
     auto ty = l.vectorType(initial);
     auto *row = makeOp(b, l.loc, "task_extract", {fold->getResult(i), lane.v},
