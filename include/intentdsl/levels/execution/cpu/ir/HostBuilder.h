@@ -52,6 +52,9 @@ public:
   mlir::Block *workshare(mlir::ValueRange boundsAndControls, bool simd,
                          bool nowait, llvm::StringRef schedule,
                          llvm::ArrayRef<mlir::NamedAttribute> clauses);
+  void transfer(bool span, mlir::ValueRange inputs, llvm::ArrayRef<mlir::NamedAttribute> attrs) {
+    op(span ? "host_span_op" : "host_elem_op", inputs, {}, attrs);
+  }
 private:
   mlir::Operation *op(llvm::StringRef name, mlir::ValueRange inputs = {},
                       mlir::TypeRange types = {}, llvm::ArrayRef<mlir::NamedAttribute> attrs = {});

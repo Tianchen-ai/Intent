@@ -1,0 +1,41 @@
+#pragma once
+#include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+
+namespace intentdsl::cpu {
+struct MatrixRouting {
+  int64_t offsetsSlot = -1, offsetsStride = 0, routesSlot = -1, routesStride = 0, multiplicity = 1;
+};
+MatrixRouting matrixRouting(mlir::Operation &domain);
+
+struct MatrixBuffers {
+  llvm::SmallVector<mlir::Operation *> allocations, preparations, releases;
+  mlir::Operation *streamLeft = nullptr, *streamRight = nullptr;
+  explicit MatrixBuffers(mlir::func::FuncOp);
+  mlir::LogicalResult prepare(mlir::OpBuilder &b, mlir::Block *team,
+      llvm::function_ref<mlir::LogicalResult(mlir::Operation *, bool)> emit) const;
+};
+
+// A preparation operates on the bound program arguments and one scratch panel.
+// Group/team placement and the ABI of the typed store are supplied by the exit.
+struct PanelHost {
+  HostBuilder &host;
+  mlir::OpBuilder &b;
+  mlir::Operation &prep;
+  mlir::ValueRange arguments;
+  mlir::Value dest, zero, one, rows, columns, depth, tileColumns, columnTiles;
+  int64_t k, nr;
+
+  using Store = llvm::function_ref<void(mlir::Value, mlir::Value, mlir::Value, mlir::Type, bool)>;
+  using Loop = llvm::function_ref<mlir::Block *(mlir::Value, mlir::Value, mlir::Value)>;
+  void mappedWindow(mlir::Block *group, mlir::DenseI64ArrayAttr outputShape,
+                    Loop simd, llvm::function_ref<mlir::Value()> scratch, Store store);
+  void decodeBlock(mlir::Block *work, bool left);
+  void gatherRows(mlir::Block *work, int64_t multiplicity);
+  mlir::LogicalResult pack(llvm::function_ref<mlir::Block *(int64_t, bool)> outer, Loop simd);
+private:
+  mlir::Value input(unsigned i) const;
+  mlir::DenseI64ArrayAttr strides(unsigned i) const;
+  mlir::Type element(unsigned i) const;
+};
+} // namespace intentdsl::cpu
