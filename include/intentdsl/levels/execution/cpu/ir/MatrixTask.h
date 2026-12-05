@@ -23,8 +23,8 @@ struct MatrixMachine {
   void addContract(int64_t r, int64_t c, int64_t d, int64_t lanes,
                    llvm::StringRef unitId, llvm::StringRef id,
                    llvm::StringRef est, llvm::StringRef dtype,
-                   int64_t kAlign = 1, bool contigK = false,
-                   bool ftz = false, bool brgemm = false) {
+                   int64_t kAlign = 1, bool contigK = false, bool ftz = false,
+                   bool brgemm = false) {
     MatrixImplementation impl;
     impl.rows = r;
     impl.cols = c;

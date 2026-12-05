@@ -3237,7 +3237,8 @@ struct RowLowerer {
               unsigned offIdx = slotIndex(singleFeatSeg->getOperand(0));
               Type fElem = slots[fIdx].elemTy;
               int64_t knownCols = -1;
-              if (auto kc = task.getAttrOfType<IntegerAttr>("cpu.row_columns"); kc && !fn->hasAttr("kir.owner_axis"))
+              if (auto kc = task.getAttrOfType<IntegerAttr>("cpu.row_columns");
+                  kc && !fn->hasAttr("kir.owner_axis"))
                 knownCols = kc.getInt();
               int segK = (knownCols >= 8 * w && knownCols % (8 * w) == 0 &&
                           knownCols <= 16 * w)

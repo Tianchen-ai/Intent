@@ -953,7 +953,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       else if (dt == "f16")
         usesF16Math = true;
     } else if (pk == "pack-rhs-panels" && pop->hasAttr("cpu.transpose_panel")) {
-      usesU16PackTranspose |= cast<MemRefType>(pop->getOperand(0).getType()).getElementTypeBitWidth() == 16;
+      usesU16PackTranspose |= cast<MemRefType>(pop->getOperand(0).getType())
+                                  .getElementTypeBitWidth() == 16;
     }
     if (auto fmt = pop->getAttrOfType<StringAttr>("format")) {
       if (!llvm::is_contained(quantFormatAttrs, Attribute(fmt)))
@@ -1471,18 +1472,24 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         bounds.push_back(hConst(K / word * word));
         bounds.push_back(hConst(word));
       }
-      int64_t count = pop->getAttrOfType<IntegerAttr>("cpu.pack_iterations").getInt();
-      Block *outer = makeHostOmpFor(z0, hConst(count), c1, !vnni && hasNextPrep, false);
+      int64_t count =
+          pop->getAttrOfType<IntegerAttr>("cpu.pack_iterations").getInt();
+      Block *outer =
+          makeHostOmpFor(z0, hConst(count), c1, !vnni && hasNextPrep, false);
       enterBlock(outer);
       bounds[0] = outer->getArgument(0);
       auto loop = [&](Value lo, Value hi, Value step, bool simd) {
-        return simd ? makeHostOmpFor(lo, hi, step, false, true) : makeHostFor(lo, hi, step);
+        return simd ? makeHostOmpFor(lo, hi, step, false, true)
+                    : makeHostFor(lo, hi, step);
       };
-      auto transfer = [&](bool span, ValueRange operands, ArrayRef<NamedAttribute> attrs) {
-        makeOp(b, loc, span ? "host_span_op" : "host_elem_op", operands, {}, attrs);
+      auto transfer = [&](bool span, ValueRange operands,
+                          ArrayRef<NamedAttribute> attrs) {
+        makeOp(b, loc, span ? "host_span_op" : "host_elem_op", operands, {},
+               attrs);
       };
-      if (failed(intentdsl::cpu::lowerPanelLoop(b, *pop, hostArgs[opSlots[0]], dstBuf, bounds,
-                                               {loop, makeHostIf, emitPtr, transfer})))
+      if (failed(intentdsl::cpu::lowerPanelLoop(
+              b, *pop, hostArgs[opSlots[0]], dstBuf, bounds,
+              {loop, makeHostIf, emitPtr, transfer})))
         return failure();
     } else if (pk == "pack-signed-dot4") {
       auto st = argStrides(opSlots[0]);
@@ -1834,7 +1841,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       std::string dtB = argDtype(rhsSlot);
       int64_t bk = tlsRhsPrep->getAttrOfType<IntegerAttr>("rhs_k").getInt();
       int64_t bb = tlsRhsPrep->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      int64_t bn = tlsRhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
+      int64_t bn =
+          tlsRhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
       Block *pbBb = makeHostFor(cbIv, ceV, c1);
       enterBlock(pbBb);
       Value ciIv = pbBb->getArgument(0);
@@ -1897,7 +1905,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       std::string dtA = argDtype(lhsSlot);
       int64_t ak = tlsLhsPrep->getAttrOfType<IntegerAttr>("lhs_k").getInt();
       int64_t ab = tlsLhsPrep->getAttrOfType<IntegerAttr>("lhs_batch").getInt();
-      int64_t am = tlsLhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
+      int64_t am =
+          tlsLhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
       Block *rwBb = makeHostFor(z0, RV, c1);
       enterBlock(rwBb);
       Value rwIv = rwBb->getArgument(0);
@@ -2115,7 +2124,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Value jobIv = ptBb->getArgument(0);
     if (usesBrgemm)
       emitGuardNotThrOk();
-    int64_t colGroup = domain.getAttrOfType<IntegerAttr>("cpu.column_group").getInt();
+    int64_t colGroup =
+        domain.getAttrOfType<IntegerAttr>("cpu.column_group").getInt();
     SmallVector<Type, 7> tcTypes(7, b.getIndexType());
     Operation *tcOp =
         makeOp(b, loc, "host_tile_coords", {jobIv}, tcTypes,

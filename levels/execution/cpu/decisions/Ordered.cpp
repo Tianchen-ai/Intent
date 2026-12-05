@@ -38,8 +38,10 @@ LogicalResult verifyOwnerLayouts(func::FuncOp fn, Operation &space,
   auto facts = p.services.get<CallFacts>();
   auto grain = space.getAttrOfType<IntegerAttr>("cpu.grain");
   if (auto parts = space.getAttrOfType<IntegerAttr>("cpu.column_partitions")) {
-    auto plan = !facts ? std::nullopt : space.hasAttr("cpu.private_columns")
-                    ? privateColumnFold(space, *facts) : kir::columnFold(space, *facts);
+    auto plan = !facts ? std::nullopt
+                : space.hasAttr("cpu.private_columns")
+                    ? privateColumnFold(space, *facts)
+                    : kir::columnFold(space, *facts);
     if (!plan || !grain || grain.getInt() != 1 ||
         space.getAttr("cpu.column_rows") !=
             Builder(fn.getContext()).getI64IntegerAttr(plan->rows) ||

@@ -12,7 +12,8 @@ inline bool fitsColumnFold(const kir::ColumnFold &fold, int64_t parts,
          llvm::isPowerOf2_64(fold.columns) &&
          fold.columns <= machine.l1CacheBytes / int64_t(sizeof(float));
 }
-std::optional<kir::ColumnFold> privateColumnFold(mlir::Operation &space, const CallFacts &);
+std::optional<kir::ColumnFold> privateColumnFold(mlir::Operation &space,
+                                                 const CallFacts &);
 void lowerColumnPartition(mlir::func::FuncOp);
 mlir::LogicalResult verifyColumnReduction(mlir::func::FuncOp,
                                           llvm::StringRef ompLoop);

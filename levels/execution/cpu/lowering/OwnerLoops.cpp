@@ -61,7 +61,8 @@ bool hasVectorPrimitive(Operation &op, const RowMachine &caps) {
            p == P::OLT || p == P::OLE || p == P::OGT || p == P::OGE;
   }
   if (auto cmp = dyn_cast<arith::CmpIOp>(op))
-    return caps.unsignedOwnerCompare || cmp.getPredicate() == arith::CmpIPredicate::eq ||
+    return caps.unsignedOwnerCompare ||
+           cmp.getPredicate() == arith::CmpIPredicate::eq ||
            cmp.getPredicate() == arith::CmpIPredicate::ne ||
            cmp.getPredicate() == arith::CmpIPredicate::slt ||
            cmp.getPredicate() == arith::CmpIPredicate::sle ||
@@ -87,7 +88,8 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
   auto owners = space.getAttrOfType<IntegerAttr>("cpu.owners");
   if (!caps.ownerVectorLanes || !axes || axes.size() != 1 || !owners ||
       body.getNumArguments() != 1 || owners.getInt() <= 0 ||
-      dimOfCpuView(fn, space.getOperand(0), "cpu.shape", axes[0]) != owners.getInt())
+      dimOfCpuView(fn, space.getOperand(0), "cpu.shape", axes[0]) !=
+          owners.getInt())
     return;
   Value owner = body.getArgument(0);
   DenseSet<Value> varying{owner}, reads, writes;
@@ -115,12 +117,14 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
     }
     if (mem) {
       Type elem = cast<MemRefType>(mem.getType()).getElementType();
-      if (!isa<BlockArgument>(mem) || indices.empty() || indices.back() != owner ||
+      if (!isa<BlockArgument>(mem) || indices.empty() ||
+          indices.back() != owner ||
           llvm::any_of(indices.drop_back(), depends) ||
           dimOfCpuView(fn, mem, "cpu.strides", indices.size() - 1) != 1 ||
           !vectorElement(elem) ||
-          (caps.rankOneOwnerSlices && (indices.size() != 1 ||
-               dimOfCpuView(fn, mem, "cpu.shape", 0) < caps.ownerVectorLanes)))
+          (caps.rankOneOwnerSlices &&
+           (indices.size() != 1 ||
+            dimOfCpuView(fn, mem, "cpu.shape", 0) < caps.ownerVectorLanes)))
         return;
       narrowMemory &= elem.isF16() || elem.isBF16();
     } else {
@@ -144,7 +148,8 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
   }
   auto aliasGroup = [&](Value view) -> std::optional<int64_t> {
     auto arg = dyn_cast<BlockArgument>(view);
-    if (arg && arg.getOwner() == &fn.front() && arg.getArgNumber() < facts.arguments.size())
+    if (arg && arg.getOwner() == &fn.front() &&
+        arg.getArgNumber() < facts.arguments.size())
       if (auto *fact = facts.arguments[arg.getArgNumber()].getAsObject())
         return fact->getInteger("alias_group");
     return std::nullopt;
@@ -162,8 +167,9 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
     if (llvm::any_of(reads, mayAlias) || llvm::any_of(writes, mayAlias))
       return;
   }
-  unsigned lanes = narrowMemory && !iota && !wideValue ? caps.narrowOwnerVectorLanes
-                                                       : caps.ownerVectorLanes;
+  unsigned lanes = narrowMemory && !iota && !wideValue
+                       ? caps.narrowOwnerVectorLanes
+                       : caps.ownerVectorLanes;
   if (caps.rankOneOwnerSlices && owners.getInt() < lanes)
     return;
   Builder b(fn.getContext());
@@ -176,7 +182,8 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
 
 struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OwnerLoops)
-  OwnerLoops(const CallFacts &facts, const RowMachine &caps) : facts(facts), caps(caps) {}
+  OwnerLoops(const CallFacts &facts, const RowMachine &caps)
+      : facts(facts), caps(caps) {}
   const CallFacts &facts;
   const RowMachine &caps;
   void runOnOperation() final {
@@ -197,7 +204,8 @@ struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
 };
 } // namespace
 
-void addOwnerLoopSchedule(OpPassManager &pm, const compilerinfra::TargetProfile &p) {
+void addOwnerLoopSchedule(OpPassManager &pm,
+                          const compilerinfra::TargetProfile &p) {
   auto *facts = p.services.get<CallFacts>();
   auto *caps = p.services.get<RowMachine>();
   if (facts && caps)

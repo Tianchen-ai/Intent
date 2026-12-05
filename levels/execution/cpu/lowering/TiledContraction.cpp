@@ -34,7 +34,8 @@ bool isOneFloatConstVal(Value v) {
 }
 } // namespace
 
-static std::optional<FoldProductsPanelPlan> panelOperands(kir::FoldProducts base) {
+static std::optional<FoldProductsPanelPlan>
+panelOperands(kir::FoldProducts base) {
   FoldProductsPanelPlan out;
   out.base = std::move(base);
   for (Operation *prodOp : out.base.products) {
@@ -1228,12 +1229,15 @@ struct TiledOnlineContractionPass
         NamedAttrList attrs;
         attrs.set("depth", b.getI64IntegerAttr(p.depth));
         attrs.set("steps", b.getI64IntegerAttr(p.steps));
-        attrs.set("element", TypeAttr::get(p.nativeBf16 ? Type(b.getBF16Type()) : Type(b.getF16Type())));
+        attrs.set("element",
+                  TypeAttr::get(p.nativeBf16 ? Type(b.getBF16Type())
+                                             : Type(b.getF16Type())));
         if (p.prefix)
           attrs.set("prefix", b.getUnitAttr());
         if (p.monotoneBound)
           attrs.set("monotone", b.getUnitAttr());
-        p.loop->setAttr("cpu.product_panel", attrs.getDictionary(b.getContext()));
+        p.loop->setAttr("cpu.product_panel",
+                        attrs.getDictionary(b.getContext()));
         for (auto *bound : p.boundOps)
           bound->setAttr("cpu.panel_bound", b.getUnitAttr());
         for (auto [i, dot] : llvm::enumerate(p.products))

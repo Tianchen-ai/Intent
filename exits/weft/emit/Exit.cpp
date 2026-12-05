@@ -219,7 +219,8 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->ownerVectorLanes = caps->narrowOwnerVectorLanes = isRvv ? 8 : 16;
   caps->rankOneOwnerSlices = true;
   caps->clampOwnerPrefixes = true;
-  caps->unsignedOwnerCompare = caps->unorderedOwnerNE = caps->ieeeOwnerExtrema = true;
+  caps->unsignedOwnerCompare = caps->unorderedOwnerNE = caps->ieeeOwnerExtrema =
+      true;
   caps->integerNarrowCarry = true;
   if (isRvv)
     caps->repeatedScoreOwners = std::min<int64_t>(v, vecRegs / 4);

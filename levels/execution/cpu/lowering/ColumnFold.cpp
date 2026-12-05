@@ -9,7 +9,7 @@ using namespace mlir;
 void lowerColumnPartition(func::FuncOp fn) {
   auto &space = fn.front().front().getRegion(0).front().front();
   auto partitions = space.getAttrOfType<IntegerAttr>("cpu.column_partitions");
-  if (!partitions)
+  if (!partitions || space.hasAttr("cpu.private_columns"))
     return;
   Block &old = space.getRegion(0).front();
   auto fold = *old.getOps<scf::ForOp>().begin();
@@ -112,24 +112,28 @@ void lowerColumnPartition(func::FuncOp fn) {
                     {int64_t(output.getArgNumber()),
                      space.getAttrOfType<IntegerAttr>("cpu.owners").getInt()}));
   fn->setAttr("cpu.private_columns", space.getAttr("cpu.private_columns"));
-
 }
 
 // Validate the physical output and matrix extent against the specialized
 // arguments after the scalar column fold has become a private row loop.
-std::optional<kir::ColumnFold> privateColumnFold(Operation &space, const CallFacts &facts) {
+std::optional<kir::ColumnFold> privateColumnFold(Operation &space,
+                                                 const CallFacts &facts) {
   auto fn = space.getParentOfType<func::FuncOp>();
   auto binding = space.getAttrOfType<DenseI64ArrayAttr>("cpu.private_columns");
-  if (!binding || binding.size() != 2 || binding != fn->getAttr("cpu.private_columns") ||
-      binding[0] < 0 || uint64_t(binding[0]) >= fn.getNumArguments())
+  if (!binding || binding.size() != 2 ||
+      binding != fn->getAttr("cpu.private_columns") || binding[0] < 0 ||
+      uint64_t(binding[0]) >= fn.getNumArguments())
     return std::nullopt;
   Value output = fn.getArgument(binding[0]);
   auto *shape = facts.shapeOf(output);
-  auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(binding[0], "cpu.strides");
+  auto strides =
+      fn.getArgAttrOfType<DenseI64ArrayAttr>(binding[0], "cpu.strides");
   auto type = dyn_cast<MemRefType>(output.getType());
-  if (!shape || shape->size() != 1 || shape->front().getAsInteger() != binding[1] ||
+  if (!shape || shape->size() != 1 ||
+      shape->front().getAsInteger() != binding[1] ||
       kir::ownerCount(&space, facts) != binding[1] || !strides ||
-      strides.size() != 1 || strides[0] != 1 || !type || !type.getElementType().isF32())
+      strides.size() != 1 || strides[0] != 1 || !type ||
+      !type.getElementType().isF32())
     return std::nullopt;
   auto &body = space.getRegion(0).front();
   auto loops = body.getOps<scf::ForOp>();
@@ -137,17 +141,19 @@ std::optional<kir::ColumnFold> privateColumnFold(Operation &space, const CallFac
     return std::nullopt;
   auto loop = *loops.begin();
   auto *write = loop->getNextNode();
-  if (!loop->hasAttr("kir.reassociate") || loop.getNumResults() != 1 || !write ||
-      write->getName().getStringRef() != "cpu.slice_write" ||
-      write->getOperand(0) != loop.getResult(0) || write->getOperand(1) != output)
+  if (!loop->hasAttr("kir.reassociate") || loop.getNumResults() != 1 ||
+      !write || write->getName().getStringRef() != "cpu.slice_write" ||
+      write->getOperand(0) != loop.getResult(0) ||
+      write->getOperand(1) != output)
     return std::nullopt;
   std::optional<int64_t> rows;
   for (auto &op : loop.getBody()->without_terminator()) {
-    if (op.getName().getStringRef() != "cpu.slice_read" || op.getNumOperands() != 2)
+    if (op.getName().getStringRef() != "cpu.slice_read" ||
+        op.getNumOperands() != 2)
       continue;
     auto *matrix = facts.shapeOf(op.getOperand(0));
-    if (op.getOperand(1) != loop.getInductionVar() || !matrix || matrix->size() != 2 ||
-        (*matrix)[1].getAsInteger() != binding[1])
+    if (op.getOperand(1) != loop.getInductionVar() || !matrix ||
+        matrix->size() != 2 || (*matrix)[1].getAsInteger() != binding[1])
       return std::nullopt;
     auto r = (*matrix)[0].getAsInteger();
     if (!r || (rows && rows != r))

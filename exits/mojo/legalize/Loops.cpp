@@ -1,9 +1,8 @@
+#include "intentdsl/levels/execution/cpu/ir/RowSchedule.h"
 #include "MemberAccess.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/KeyReduction.h"
 #include "intentdsl/levels/algorithm/kir/ir/ProjectedLayout.h"
-#include "intentdsl/levels/algorithm/kir/ir/Segment.h"
-#include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
@@ -17,7 +16,6 @@
 #include <algorithm>
 #include "Dialect.h.inc"
 using namespace mlir;
-#include "intentdsl/levels/execution/cpu/ir/RowSchedule.h"
 #include "NaturalExp.h"
 namespace CI_UNIT_NAMESPACE {
 LogicalResult lowerMojoMatrix(func::FuncOp);
@@ -226,7 +224,8 @@ public:
       original.push_back(&op);
     b.setInsertionPoint(&bb.back());
     auto plan = intentdsl::cpu::readRowSchedule(*task);
-    if (failed(plan)) return failure();
+    if (failed(plan))
+      return failure();
     stores.assign(plan->writes.begin(), plan->writes.end());
     ownerStores.assign(plan->ownerWrites.begin(), plan->ownerWrites.end());
     auto &redStages = plan->stages;
@@ -365,13 +364,17 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       return;
     }
     auto laneAttr = op->getAttrOfType<IntegerAttr>("cpu.row_lanes");
-    if (!laneAttr) { op->emitError("missing CPU row lane width"); return signalPassFailure(); }
+    if (!laneAttr) {
+      op->emitError("missing CPU row lane width");
+      return signalPassFailure();
+    }
     int64_t effLanes = laneAttr.getInt();
     auto &body = op->getRegion(0).front();
     bool isTile = !body.without_terminator().empty() &&
                   body.front().getName().getStringRef() == "cpu.transpose_tile";
     if (!isTile && !intentdsl::cpu::packed(body) &&
-        !intentdsl::cpu::reservations(body) && !intentdsl::cpu::atomicMembers(body)) {
+        !intentdsl::cpu::reservations(body) &&
+        !intentdsl::cpu::atomicMembers(body)) {
       if (failed(Columns(op).run(effLanes)))
         return signalPassFailure();
     }

@@ -18,10 +18,10 @@ int64_t clampCount(int64_t a, int64_t b, int64_t c = 1, int64_t d = 1) {
     return INT64_MAX;
   return int64_t(prod);
 }
-// Partition the mapped RHS scalar DAG at column dependence. Values on the
-// cut are the only storage needed to reuse a costly K-only producer.
 } // namespace
 
+// Partition the mapped RHS scalar DAG at column dependence. Values on the
+// cut are the only storage needed to reuse a costly K-only producer.
 void schedulePanelMaps(func::FuncOp fn) {
   auto *task = findMatrixTask(fn);
   if (!task)
@@ -31,41 +31,45 @@ void schedulePanelMaps(func::FuncOp fn) {
   Builder b(fn.getContext());
   for (auto &prep : fn.front()) {
     if (prep.getName().getStringRef() != "cpu.prepare_panels" ||
-        !prep.getAttrOfType<StringAttr>("kind").getValue().starts_with("map-window-rhs-"))
+        !prep.getAttrOfType<StringAttr>("kind").getValue().starts_with(
+            "map-window-rhs-"))
       continue;
-  auto &body = prep.getRegion(0).front();
-  auto *yield = body.getTerminator();
-  DenseSet<Value> columns{body.getArgument(0)};
-  SmallVector<Value> invariant(body.getArguments().slice(1, 2));
-  bool expensive = false;
-  for (auto &op : body.without_terminator()) {
-    if (llvm::any_of(op.getOperands(), [&](Value v) { return columns.contains(v); })) {
-      columns.insert(op.getResult(0));
-      op.setAttr("cpu.panel_column", b.getUnitAttr());
-    } else {
-      invariant.push_back(op.getResult(0));
-      auto name = op.getName().getStringRef();
-      expensive |= name == "math.exp" || name == "math.exp2" || name == "math.log";
+    auto &body = prep.getRegion(0).front();
+    auto *yield = body.getTerminator();
+    DenseSet<Value> columns{body.getArgument(0)};
+    SmallVector<Value> invariant(body.getArguments().slice(1, 2));
+    bool expensive = false;
+    for (auto &op : body.without_terminator()) {
+      if (llvm::any_of(op.getOperands(),
+                       [&](Value v) { return columns.contains(v); })) {
+        columns.insert(op.getResult(0));
+        op.setAttr("cpu.panel_column", b.getUnitAttr());
+      } else {
+        invariant.push_back(op.getResult(0));
+        auto name = op.getName().getStringRef();
+        expensive |=
+            name == "math.exp" || name == "math.exp2" || name == "math.log";
+      }
     }
-  }
-  if (!expensive || k <= 0 || k > 512)
-    continue;
-  SmallVector<Value> cut;
-  for (Value value : invariant)
-    if (llvm::any_of(value.getUsers(), [&](Operation *user) {
-          return user == yield || user->hasAttr("cpu.panel_column");
-        }))
-      cut.push_back(value);
-  if (cut.size() > 4 || !llvm::all_of(cut, [](Value v) { return v.getType().isF32(); }))
-    continue;
-  SmallVector<int64_t> args;
-  for (Value value : cut) {
-    if (auto arg = dyn_cast<BlockArgument>(value))
-      args.push_back(arg.getArgNumber());
-    else
-      value.getDefiningOp()->setAttr("cpu.panel_retained", b.getUnitAttr());
-  }
-  prep.setAttr("cpu.panel_cut_args", b.getDenseI64ArrayAttr(args));
+    if (!expensive || k <= 0 || k > 512)
+      continue;
+    SmallVector<Value> cut;
+    for (Value value : invariant)
+      if (llvm::any_of(value.getUsers(), [&](Operation *user) {
+            return user == yield || user->hasAttr("cpu.panel_column");
+          }))
+        cut.push_back(value);
+    if (cut.size() > 4 ||
+        !llvm::all_of(cut, [](Value v) { return v.getType().isF32(); }))
+      continue;
+    SmallVector<int64_t> args;
+    for (Value value : cut) {
+      if (auto arg = dyn_cast<BlockArgument>(value))
+        args.push_back(arg.getArgNumber());
+      else
+        value.getDefiningOp()->setAttr("cpu.panel_retained", b.getUnitAttr());
+    }
+    prep.setAttr("cpu.panel_cut_args", b.getDenseI64ArrayAttr(args));
   }
 }
 
@@ -143,26 +147,32 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
       s.addRegion();
     auto *prep = rw.create(s);
     bool lhs = prep->hasAttr("lhs_batch");
-    auto batch = prep->getAttrOfType<IntegerAttr>(lhs ? "lhs_batch" : "rhs_batch");
+    auto batch =
+        prep->getAttrOfType<IntegerAttr>(lhs ? "lhs_batch" : "rhs_batch");
     if (batch) {
       auto arg = cast<BlockArgument>(prep->getOperand(0));
-      auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), "cpu.strides");
-      int64_t kAxis = prep->getAttrOfType<IntegerAttr>(lhs ? "lhs_k" : "rhs_k").getInt();
+      auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(),
+                                                            "cpu.strides");
+      int64_t kAxis =
+          prep->getAttrOfType<IntegerAttr>(lhs ? "lhs_k" : "rhs_k").getInt();
       int64_t free = 0;
       while (free == kAxis || free == batch.getInt())
         ++free;
       prep->setAttr("cpu.free_axis", rw.getI64IntegerAttr(free));
-      prep->setAttr("cpu.banks", rw.getI64IntegerAttr(batch.getInt() < 0 ? 1 : G));
+      prep->setAttr("cpu.banks",
+                    rw.getI64IntegerAttr(batch.getInt() < 0 ? 1 : G));
       if (!lhs && strides[free] != 1 && strides[kAxis] == 1)
         prep->setAttr("cpu.transpose_panel", rw.getUnitAttr());
       if (lhs && strides[kAxis] == 1 && packing == "f32-panels-per-call" &&
-          domain.getAttrOfType<StringAttr>("cpu.brgemm") == "f32" &&
-          G == 1 && !routed && !kir::contractOffsets(dot) && kind == "contract" &&
+          domain.getAttrOfType<StringAttr>("cpu.brgemm") == "f32" && G == 1 &&
+          !routed && !kir::contractOffsets(dot) && kind == "contract" &&
           tiles >= 8 && clampCount(M, K) >= 262144) {
         Type elem = cast<MemRefType>(arg.getType()).getElementType();
         if (elem.isF16() || elem.isBF16())
-          domain.setAttr("cpu.stream_panel_group", rw.getI64IntegerAttr(
-              std::clamp<int64_t>(1310720 / std::max<int64_t>(1, clampCount(K, nr, 4)), 1, 4)));
+          domain.setAttr(
+              "cpu.stream_panel_group",
+              rw.getI64IntegerAttr(std::clamp<int64_t>(
+                  1310720 / std::max<int64_t>(1, clampCount(K, nr, 4)), 1, 4)));
       }
     }
     if (hasPanelLoop(prepKind))

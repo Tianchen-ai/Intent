@@ -17,7 +17,6 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
@@ -3187,7 +3186,9 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   OpBuilder b(&fn.front().front());
 
   auto partitions = space.getAttrOfType<IntegerAttr>("cpu.column_partitions");
-  int64_t owners = partitions ? partitions.getInt() : space.getAttrOfType<IntegerAttr>("cpu.owners").getInt();
+  int64_t owners =
+      partitions ? partitions.getInt()
+                 : space.getAttrOfType<IntegerAttr>("cpu.owners").getInt();
   int64_t grain = space.getAttrOfType<IntegerAttr>("cpu.grain").getInt();
   int64_t batch = 1;
   if (auto bAttr = space.getAttrOfType<IntegerAttr>("cpu.owner_batch"))
@@ -3199,8 +3200,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
                       ? space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_panel")
                       : DenseI64ArrayAttr{};
   auto foldPlan =
-      foldTile ? intentdsl::cpu::readFoldProductPanels(space)
-               : std::nullopt;
+      foldTile ? intentdsl::cpu::readFoldProductPanels(space) : std::nullopt;
   if (foldTile && !foldPlan)
     return space.emitError("invalid fold panel");
   if (foldTile)
@@ -3479,7 +3479,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   if (batch == 1 && !foldTile && !brg && !pv && !windowAttr && !foundLocalBuf &&
       !useCyclic && !privateColumns && axes && axes.size() == 1 &&
       srcBody.getNumArguments() == 1) {
-    if (auto width = space.getAttrOfType<IntegerAttr>("cpu.owner_vector_lanes")) {
+    if (auto width =
+            space.getAttrOfType<IntegerAttr>("cpu.owner_vector_lanes")) {
       auto ownerArg = srcBody.getArgument(0);
       int64_t flatW = width.getInt();
       bool owUsedAsVecVal = space.hasAttr("cpu.owner_vector_iota");

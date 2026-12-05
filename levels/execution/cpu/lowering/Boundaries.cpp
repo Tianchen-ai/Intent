@@ -331,9 +331,11 @@ struct ExpandWeightExp : PassWrapper<ExpandWeightExp, OperationPass<ModuleOp>> {
   }
 };
 } // namespace
-struct ScheduleVectorLoops : PassWrapper<ScheduleVectorLoops, OperationPass<ModuleOp>> {
+struct ScheduleVectorLoops
+    : PassWrapper<ScheduleVectorLoops, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ScheduleVectorLoops)
-  ScheduleVectorLoops(const intentdsl::CallFacts &facts, const intentdsl::cpu::RowMachine &machine)
+  ScheduleVectorLoops(const intentdsl::CallFacts &facts,
+                      const intentdsl::cpu::RowMachine &machine)
       : facts(facts), machine(machine) {}
   intentdsl::CallFacts facts;
   intentdsl::cpu::RowMachine machine;
@@ -716,12 +718,15 @@ void bind(Unit &u) {
           return llvm::Error::success();
         }}, COMPILERINFRA_SOURCE});
   u.contributions.push_back(
-      {{"owner-loop-schedule", "cpu@vectorized",
+      {{"owner-loop-schedule",
+        "cpu@vectorized",
         [](OpPassManager &pm, const TargetProfile &p) {
           intentdsl::cpu::addOwnerLoopSchedule(pm, p);
           return llvm::Error::success();
-        }, {}, {u.qualify("owner-invariant-hoist"), u.qualify("narrow-address"),
-                u.qualify("fold-interchange"), u.qualify("tiled-online-contraction")}},
+        },
+        {},
+        {u.qualify("owner-invariant-hoist"), u.qualify("narrow-address"),
+         u.qualify("fold-interchange"), u.qualify("tiled-online-contraction")}},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
       {{"inner-simd-reduction",
@@ -790,7 +795,8 @@ void bind(Unit &u) {
                 return llvm::createStringError("CPU target lacks scalar legalization");
               machine->legalizeScalars(pm);
               if (auto *facts = p.services.get<intentdsl::CallFacts>())
-                pm.addPass(std::make_unique<ScheduleVectorLoops>(*facts, *machine));
+                pm.addPass(
+                    std::make_unique<ScheduleVectorLoops>(*facts, *machine));
             }
             return llvm::Error::success();
           },

@@ -917,7 +917,9 @@ struct RowTaskBuilder {
         }
         onlySeg = producer;
       }
-      auto width = onlySeg ? onlySeg->getAttrOfType<IntegerAttr>("cpu.gather_lanes") : IntegerAttr{};
+      auto width = onlySeg
+                       ? onlySeg->getAttrOfType<IntegerAttr>("cpu.gather_lanes")
+                       : IntegerAttr{};
       if (width) {
         int64_t segVec = width.getInt();
         Operation &op = *onlySeg;
@@ -2382,7 +2384,8 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
     for (auto &op : bb.without_terminator())
       allOps.push_back(&op);
     auto plan = intentdsl::cpu::readRowSchedule(task);
-    if (failed(plan)) return failure();
+    if (failed(plan))
+      return failure();
     auto &writes = plan->writes;
     auto &ownedWrites = plan->ownerWrites;
     bool hasSpecialSweep = task.hasAttr("cpu.irregular_sweep");
@@ -2394,23 +2397,20 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
     SmallVector<Value, 4> cachePtrs;
     SmallVector<std::string, 4> cacheElemSps;
     if (!cachedCut.empty()) {
-        for (Value cv : cachedCut) {
-          std::string eSp = weftSpelling(
-              cast<RankedTensorType>(cv.getType()).getElementType());
-          std::string ptrTy = "!weft_kernel.pointer<" + eSp + ">";
-          Value ptrV = makeOp(b, loc, "task_local_alloc", {},
-                              {b.getIndexType()},
-                              {b.getNamedAttr("elements",
-                                              b.getI64IntegerAttr(
-                                                  maxRowCacheCols)),
-                               b.getNamedAttr("alignment",
-                                              b.getI64IntegerAttr(64)),
-                               b.getNamedAttr("ptr_type",
-                                              b.getStringAttr(ptrTy))})
-                           ->getResult(0);
-          cachePtrs.push_back(ptrV);
-          cacheElemSps.push_back(eSp);
-        }
+      for (Value cv : cachedCut) {
+        std::string eSp =
+            weftSpelling(cast<RankedTensorType>(cv.getType()).getElementType());
+        std::string ptrTy = "!weft_kernel.pointer<" + eSp + ">";
+        Value ptrV =
+            makeOp(b, loc, "task_local_alloc", {}, {b.getIndexType()},
+                   {b.getNamedAttr("elements",
+                                   b.getI64IntegerAttr(maxRowCacheCols)),
+                    b.getNamedAttr("alignment", b.getI64IntegerAttr(64)),
+                    b.getNamedAttr("ptr_type", b.getStringAttr(ptrTy))})
+                ->getResult(0);
+        cachePtrs.push_back(ptrV);
+        cacheElemSps.push_back(eSp);
+      }
     }
 
     // Outer loop over rows %r = 0 to %T step 1
@@ -2843,11 +2843,11 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
               rb.records.count(res))
             continue;
           StringRef n = op->getName().stripDialect();
-          if (n == "read" || n == "read_owner" || intentdsl::cpu::isRowReduction(op) ||
-              n == "ordered_sum" || n == "segment_length" ||
-              n == "gather_row" || n == "count_keys" || n == "column_sum" ||
-              n == "scan_sum" || n == "ordinal" || n == "uniform" ||
-              n == "member_index")
+          if (n == "read" || n == "read_owner" ||
+              intentdsl::cpu::isRowReduction(op) || n == "ordered_sum" ||
+              n == "segment_length" || n == "gather_row" || n == "count_keys" ||
+              n == "column_sum" || n == "scan_sum" || n == "ordinal" ||
+              n == "uniform" || n == "member_index")
             continue;
           if (n == "field") {
             auto saved = rb.records.find(op->getOperand(0));
@@ -3749,7 +3749,8 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
 
         if (scalarMembers || sw.prefixCarry || whole ||
             (sw.segmentLoop && llvm::any_of(subOps, [](Operation *op) {
-               return op->getName().stripDialect() == "ordered_sum" && !op->hasAttr("cpu.feature_lanes");
+               return op->getName().stripDialect() == "ordered_sum" &&
+                      !op->hasAttr("cpu.feature_lanes");
              })))
           return rb.emitScalarSweep(sw, subOps, rowIv);
 
@@ -3958,7 +3959,8 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
                 failed(emitAvailableScalars()))
               return failure();
           }
-          if (failed(emitStoreSubset(publish.writes, publish.owners, {}, false)))
+          if (failed(
+                  emitStoreSubset(publish.writes, publish.owners, {}, false)))
             return failure();
         }
       }

@@ -98,27 +98,27 @@ std::optional<TightenedLoopBound> analyzeCausalLoop(func::FuncOp fn,
   if (staticCpuIndexVal(fn, loop.getStep()) != 1 || loop.getInitArgs().empty())
     return std::nullopt;
   bool hasBufStore = false;
-  bool unsafeEffect =
-      loop.getBody()
-          ->walk([&](Operation *op) {
-            if (op == loop.getBody()->getTerminator())
-              return WalkResult::advance();
-            StringRef n = op->getName().getStringRef();
-            if (isa<scf::ForOp>(op))
-              return WalkResult::interrupt();
-            if (isa<scf::IfOp, scf::YieldOp>(op))
-              return WalkResult::advance();
-            if (n == "cpu.buffer_store") {
-              hasBufStore = true;
-              return WalkResult::advance();
-            }
-            if (n == "cpu.buffer_load" || isa<memref::LoadOp, memref::DimOp>(op) ||
-                op->getName().stripDialect() == "slice_read" ||
-                isMemoryEffectFree(op))
-              return WalkResult::advance();
-            return WalkResult::interrupt();
-          })
-          .wasInterrupted();
+  bool unsafeEffect = loop.getBody()
+                          ->walk([&](Operation *op) {
+                            if (op == loop.getBody()->getTerminator())
+                              return WalkResult::advance();
+                            StringRef n = op->getName().getStringRef();
+                            if (isa<scf::ForOp>(op))
+                              return WalkResult::interrupt();
+                            if (isa<scf::IfOp, scf::YieldOp>(op))
+                              return WalkResult::advance();
+                            if (n == "cpu.buffer_store") {
+                              hasBufStore = true;
+                              return WalkResult::advance();
+                            }
+                            if (n == "cpu.buffer_load" ||
+                                isa<memref::LoadOp, memref::DimOp>(op) ||
+                                op->getName().stripDialect() == "slice_read" ||
+                                isMemoryEffectFree(op))
+                              return WalkResult::advance();
+                            return WalkResult::interrupt();
+                          })
+                          .wasInterrupted();
   if (unsafeEffect)
     return std::nullopt;
 
@@ -181,17 +181,22 @@ void scheduleOwnerPrefixes(func::FuncOp fn, Operation &space) {
     if (bound.hasBufferStore) {
       // A truncated store may leave its tail undefined. Only clamp when all
       // readers of local storage observe the same inclusive/exclusive prefix.
-      clamp = !space.walk([&](Operation *op) {
-        if (op->getName().getStringRef() != "cpu.buffer_load")
-          return WalkResult::advance();
-        auto at = bounds.find(op->getParentOfType<scf::ForOp>());
-        return at != bounds.end() && at->second.boundVal == bound.boundVal &&
-                       at->second.inclusive == bound.inclusive
-                   ? WalkResult::advance() : WalkResult::interrupt();
-      }).wasInterrupted();
+      clamp = !space
+                   .walk([&](Operation *op) {
+                     if (op->getName().getStringRef() != "cpu.buffer_load")
+                       return WalkResult::advance();
+                     auto at = bounds.find(op->getParentOfType<scf::ForOp>());
+                     return at != bounds.end() &&
+                                    at->second.boundVal == bound.boundVal &&
+                                    at->second.inclusive == bound.inclusive
+                                ? WalkResult::advance()
+                                : WalkResult::interrupt();
+                   })
+                   .wasInterrupted();
     }
     auto cmp = bound.cmpResult.getDefiningOp<arith::CmpIOp>();
-    cmp->setAttr("cpu.prefix_bound", b.getI64IntegerAttr(cmp.getLhs() == bound.boundVal ? 0 : 1));
+    cmp->setAttr("cpu.prefix_bound",
+                 b.getI64IntegerAttr(cmp.getLhs() == bound.boundVal ? 0 : 1));
     cmp->setAttr("cpu.clamp_prefix", b.getBoolAttr(clamp));
   }
 }
@@ -199,10 +204,14 @@ void scheduleOwnerPrefixes(func::FuncOp fn, Operation &space) {
 std::optional<OwnerPrefix> readOwnerPrefix(scf::ForOp loop) {
   for (auto cmp : loop.getBody()->getOps<arith::CmpIOp>()) {
     if (auto which = cmp->getAttrOfType<IntegerAttr>("cpu.prefix_bound")) {
+      auto clamp = cmp->getAttrOfType<BoolAttr>("cpu.clamp_prefix");
+      if (!clamp || which.getInt() < 0 || which.getInt() > 1)
+        return std::nullopt;
       auto pred = cmp.getPredicate();
       return OwnerPrefix{cmp.getResult(), cmp->getOperand(which.getInt()),
-                         pred == arith::CmpIPredicate::sle || pred == arith::CmpIPredicate::sge,
-                         cmp->getAttrOfType<BoolAttr>("cpu.clamp_prefix").getValue()};
+                         pred == arith::CmpIPredicate::sle ||
+                             pred == arith::CmpIPredicate::sge,
+                         clamp.getValue()};
     }
   }
   return std::nullopt;

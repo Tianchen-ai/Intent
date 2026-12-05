@@ -292,7 +292,8 @@ LogicalResult verifyMatrixPartition(func::FuncOp fn, Operation &region,
       return region.emitError("invalid matrix implementation or packing");
     auto engine = region.getAttrOfType<StringAttr>("cpu.brgemm");
     if (matched->brgemm != bool(engine) || (engine && engine != matched->dtype))
-      return region.emitError("matrix engine differs from selected implementation");
+      return region.emitError(
+          "matrix engine differs from selected implementation");
     if (auto err = p.checkImplementation(matched->id))
       return region.emitError() << llvm::toString(std::move(err));
     if (auto err = checkContractPreconditions(region, *matched, packCode, p))
@@ -544,8 +545,10 @@ void matrixTasks(Unit &u) {
       if (impl.brgemm) {
         op->setAttr("cpu.brgemm", b.getStringAttr(impl.dtype));
         if (impl.dtype == "f32" && caps->brgemmKBlock > 0 && !pack.empty() &&
-            kind != "window_contract" && !intentdsl::kir::contractOffsets(dot) &&
-            !intentdsl::kir::contractRoutes(dot) && g->k >= 2 * caps->brgemmKBlock)
+            kind != "window_contract" &&
+            !intentdsl::kir::contractOffsets(dot) &&
+            !intentdsl::kir::contractRoutes(dot) &&
+            g->k >= 2 * caps->brgemmKBlock)
           op->setAttr("cpu.k_block", b.getI64IntegerAttr(caps->brgemmKBlock));
       }
     }
@@ -560,17 +563,25 @@ void matrixTasks(Unit &u) {
     bool vnni = pack == "vnni-pack32-panels";
     if (vnni && cols % 16)
       cols = -1;
-    op->setAttr("cpu.panel_extents", b.getDenseI64ArrayAttr(
-        {rectangular && g->m > 0 ? fixedTile(g->m, row[0]) : -1, cols}));
+    op->setAttr(
+        "cpu.panel_extents",
+        b.getDenseI64ArrayAttr(
+            {rectangular && g->m > 0 ? fixedTile(g->m, row[0]) : -1, cols}));
 
-    auto element = [&](Value v) { return cast<ShapedType>(v.getType()).getElementType(); };
+    auto element = [&](Value v) {
+      return cast<ShapedType>(v.getType()).getElementType();
+    };
     bool decoded = pack == "decoded-f32-panels" || kind == "scaled_contract";
-    Type lhs = (decoded || pack == "f32-panels-per-call" || pack == "mapped-f32-panels")
-                   ? Type(b.getF32Type()) : element(dot.getOperand(0));
-    bool residentOuter = lhs.isF32() && element(op->getOperand(0)).isF32() &&
-                         cols > 0 && row[0] * llvm::divideCeil(cols, row[3]) <= caps->f32OuterRegisters;
-    if (residentOuter || (caps->nativePanelProduct &&
-                          (!lhs.isInteger(8) || op->hasAttr("cpu.brgemm") || vnni)))
+    Type lhs = (decoded || pack == "f32-panels-per-call" ||
+                pack == "mapped-f32-panels")
+                   ? Type(b.getF32Type())
+                   : element(dot.getOperand(0));
+    bool residentOuter =
+        lhs.isF32() && element(op->getOperand(0)).isF32() && cols > 0 &&
+        row[0] * llvm::divideCeil(cols, row[3]) <= caps->f32OuterRegisters;
+    if (residentOuter ||
+        (caps->nativePanelProduct &&
+         (!lhs.isInteger(8) || op->hasAttr("cpu.brgemm") || vnni)))
       op->setAttr("cpu.tile_product", b.getUnitAttr());
 
     const int64_t mb = llvm::divideCeil(g->m, row[0]);
@@ -581,9 +592,14 @@ void matrixTasks(Unit &u) {
 
     // Bound columns sharing a left panel by the resident working set.
     int64_t group = 1;
-    if (kind != "window_contract" && !grouped && !pack.empty() && dot.getNumOperands() >= 2) {
-      int64_t bytes = pack == "f32-panels-per-call" || pack == "decoded-f32-panels" ? 4
-                      : element(dot.getOperand(kind == "scaled_contract" ? 2 : 1)).getIntOrFloatBitWidth() / 8;
+    if (kind != "window_contract" && !grouped && !pack.empty() &&
+        dot.getNumOperands() >= 2) {
+      int64_t bytes =
+          pack == "f32-panels-per-call" || pack == "decoded-f32-panels"
+              ? 4
+              : element(dot.getOperand(kind == "scaled_contract" ? 2 : 1))
+                        .getIntOrFloatBitWidth() /
+                    8;
       constexpr int64_t tileBudget = 7 * 1024 * 1024 / 4;
       for (int64_t n = 2; n <= std::min<int64_t>(4, nb); ++n)
         if ((__int128(n) * row[1] + row[0]) * g->k * bytes <= tileBudget)

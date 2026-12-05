@@ -3376,8 +3376,7 @@ struct OrderedLowerer {
         Value simplifiedCmp;
         if (auto tight = readOwnerPrefix(loop)) {
           anyTightenedCausalLoop = true;
-          bool ok = tight->canClamp &&
-                    lanes[laneStart].count(tight->boundVal);
+          bool ok = tight->canClamp && lanes[laneStart].count(tight->boundVal);
           if (ok) {
             Value b0 = lanes[laneStart].at(tight->boundVal).v;
             for (int64_t l = laneStart + 1; l < laneStart + activeLanes; ++l)
@@ -4056,7 +4055,8 @@ struct ProductPanel {
   }
 };
 
-LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body, int64_t tokens) {
+LogicalResult lowerFoldProducts(OrderedLowerer &l, Block &body,
+                                int64_t tokens) {
   auto panelPlan = intentdsl::cpu::readFoldProductPanels(l.space);
   if (!panelPlan)
     return l.space.emitError("cannot realize the selected fold panel");
@@ -4202,7 +4202,9 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   const auto &abi = *parsedAbi->getAsArray();
 
   auto partitions = space.getAttrOfType<IntegerAttr>("cpu.column_partitions");
-  int64_t owners = partitions ? partitions.getInt() : space.getAttrOfType<IntegerAttr>("cpu.owners").getInt();
+  int64_t owners =
+      partitions ? partitions.getInt()
+                 : space.getAttrOfType<IntegerAttr>("cpu.owners").getInt();
   int64_t grain = space.getAttrOfType<IntegerAttr>("cpu.grain").getInt();
   auto bAttr = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
   if (!bAttr || bAttr.getInt() < 1)
@@ -4841,7 +4843,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   if (!foldTile && !useTiled2D && !localBufOp && !privateColumns &&
       !guardValues && atomicViews.empty() && batch == 1 && axesAttr &&
       axesAttr.size() == 1 && srcBb.getNumArguments() == 1) {
-    if (auto width = space.getAttrOfType<IntegerAttr>("cpu.owner_vector_lanes")) {
+    if (auto width =
+            space.getAttrOfType<IntegerAttr>("cpu.owner_vector_lanes")) {
       const int64_t flatW = width.getInt(), wideW = 4 * flatW;
       auto ownerArg = srcBb.getArgument(0);
       bool needsIvIota = space.hasAttr("cpu.owner_vector_iota");

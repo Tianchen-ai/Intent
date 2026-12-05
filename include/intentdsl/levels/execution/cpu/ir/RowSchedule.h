@@ -16,5 +16,6 @@ struct RowSchedule {
 };
 bool isRowReduction(mlir::Operation *op);
 mlir::FailureOr<RowSchedule> readRowSchedule(mlir::Operation &task);
-void scheduleRows(mlir::func::FuncOp fn, const CallFacts &facts, const RowMachine &machine);
+void scheduleRows(mlir::func::FuncOp fn, const CallFacts &facts,
+                  const RowMachine &machine);
 } // namespace intentdsl::cpu
