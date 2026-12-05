@@ -4,7 +4,7 @@ compilerinfra_unit(SOURCES
     ir/Dialect.cpp ir/Implementations.cpp
     capabilities/Rows.cpp cost/Matrix.cpp transforms/NarrowAddress.cpp
     legalize/Legalize.cpp legalize/Panels.cpp
-    legalize/Rows.cpp legalize/VerifyTiles.cpp
+    legalize/Rows.cpp
     emit/Exit.cpp emit/Rows.cpp emit/Columns.cpp emit/Tiles.cpp
   LINK_LIBRARIES ${parent} ${algorithm}
   TABLEGEN

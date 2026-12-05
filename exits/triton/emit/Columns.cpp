@@ -99,23 +99,7 @@ void registerColumnRules(TerminalPrinter &printer) {
         }
         return llvm::Error::success();
       });
-  rules["scf.yield"] = PrintRule::local(
-      [](const LocalOpView &view, PrintPoint at, PrintContext &p) -> llvm::Error {
-        if (at == PrintPoint::Enter && view.numOperands()) {
-          auto idAttr = view.attrOfType<IntegerAttr>("triton_src.carry_id");
-          if (!idAttr)
-            return llvm::createStringError(
-                "value-carrying scf.yield requires triton_src.carry_id");
-          std::string prefix = "_carry_" + std::to_string(idAttr.getInt()) + "_";
-          std::vector<std::string> lhs, rhs;
-          for (unsigned i = 0; i < view.numOperands(); ++i) {
-            lhs.push_back(prefix + std::to_string(i));
-            rhs.push_back(view.operand(i).str());
-          }
-          p.line(llvm::join(lhs, ",") + " = " + llvm::join(rhs, ","));
-        }
-        return llvm::Error::success();
-      });
+
 }
 
 } // namespace CI_UNIT_NAMESPACE

@@ -1,3 +1,5 @@
+#include "intentdsl/levels/execution/block/decisions/Cuda.h"
+#include "intentdsl/levels/execution/block/ir/TileControl.h"
 #include "../capabilities/Target.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "compilerinfra/Assembly.h"
@@ -40,7 +42,12 @@ tritonOwnerViews(const intentdsl::block::OwnerMachine *);
 bool tritonPanelPermitsTma(Operation *, func::FuncOp, bool);
 bool tritonPagePermitsTma(Operation *, func::FuncOp, bool);
 
-LogicalResult verifyTileProgram(func::FuncOp, const TargetProfile &);
+bool canNarrowAddress(Operation &);
+LogicalResult verifyTritonGeometry(func::FuncOp,const TargetProfile &);
+static LogicalResult verifyTileProgram(func::FuncOp fn,const TargetProfile &profile){
+  if(failed(verifyTritonGeometry(fn,profile)))return failure();
+  return intentdsl::block::verifyTileProgram(fn,profile,canNarrowAddress);
+}
 TerminalPrinter tritonPrinter();
 void lowerRows(func::FuncOp, const TargetProfile &);
 LogicalResult verifyDynamicRows(func::FuncOp, const TargetProfile &);
@@ -62,70 +69,21 @@ ArrayAttr computeTritonRangeBounds(scf::ForOp loop) {
   return b.getArrayAttr(bounds);
 }
 
-bool isTritonCarryOwner(Operation *op) {
-  return isa<scf::ForOp, scf::IfOp, scf::WhileOp>(op) ||
-         op->getName().getStringRef() == "triton_src.tiles";
+void stampTritonCarryAndLoops(func::FuncOp fn){
+  intentdsl::block::stampCarryIds(fn,"triton_src");
+  fn.walk([](scf::ForOp loop){loop->setAttr("triton_src.range_bounds",computeTritonRangeBounds(loop));});
 }
-
-bool isTritonCarryYield(Operation *op) {
-  return isa<scf::YieldOp>(op) ||
-         op->getName().getStringRef() == "triton_src.yield";
-}
-
-void stampTritonCarryAndLoops(func::FuncOp fn) {
-  Builder b(fn.getContext());
-  int64_t nextId = 0;
-  fn.walk([&](Operation *op) {
-    if (auto loop = dyn_cast<scf::ForOp>(op))
-      loop->setAttr("triton_src.range_bounds", computeTritonRangeBounds(loop));
-    if (isTritonCarryOwner(op) && op->getNumResults() > 0) {
-      auto idAttr = b.getI64IntegerAttr(nextId++);
-      op->setAttr("triton_src.carry_id", idAttr);
-      for (Region &reg : op->getRegions()) {
-        for (Block &blk : reg) {
-          if (blk.empty())
-            continue;
-          Operation &term = blk.back();
-          if (isTritonCarryYield(&term) && term.getNumOperands() > 0)
-            term.setAttr("triton_src.carry_id", idAttr);
-        }
-      }
-    }
-  });
-}
-
-LogicalResult verifyTritonCarryAndLoops(func::FuncOp fn) {
-  llvm::DenseSet<int64_t> seenIds;
-  auto res = fn.walk([&](Operation *op) {
-    if (auto loop = dyn_cast<scf::ForOp>(op)) {
-      if (loop->getAttr("triton_src.range_bounds") !=
-          computeTritonRangeBounds(loop)) {
-        loop.emitError("missing or mismatched triton_src.range_bounds on scf.for");
-        return WalkResult::interrupt();
-      }
-    }
-    if (isTritonCarryOwner(op) && op->getNumResults() > 0) {
-      auto idAttr = op->getAttrOfType<IntegerAttr>("triton_src.carry_id");
-      if (!idAttr || !seenIds.insert(idAttr.getInt()).second) {
-        op->emitError("missing or duplicate triton_src.carry_id");
-        return WalkResult::interrupt();
-      }
-    }
-    if (isTritonCarryYield(op) && op->getNumOperands() > 0) {
-      Operation *parent = op->getParentOp();
-      auto idAttr = op->getAttrOfType<IntegerAttr>("triton_src.carry_id");
-      if (!parent || !isTritonCarryOwner(parent) || !idAttr ||
-          parent->getAttr("triton_src.carry_id") != idAttr ||
-          parent->getNumResults() != op->getNumOperands()) {
-        op->emitError("triton_src.carry_id on yield disagrees with enclosing op");
-        return WalkResult::interrupt();
-      }
+LogicalResult verifyTritonCarryAndLoops(func::FuncOp fn){
+  if(failed(intentdsl::block::verifyCarryIds(fn,"triton_src")))return failure();
+  auto walk=fn.walk([](scf::ForOp loop){
+    if(loop->getAttr("triton_src.range_bounds")!=computeTritonRangeBounds(loop)){
+      loop.emitError("missing or mismatched triton_src.range_bounds on scf.for");
+      return WalkResult::interrupt();
     }
     return WalkResult::advance();
   });
-  return success(!res.wasInterrupted());
+  return success(!walk.wasInterrupted());
 }
-
 void promoteSteppedTmaLoops(func::FuncOp fn) {
   auto constInt = [](Value v) -> std::optional<int64_t> {
     if (auto ci = v.getDefiningOp<arith::ConstantIndexOp>())
@@ -348,26 +306,6 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
       promoteSteppedTmaLoops(f);
       bindContraction(f, profile);
       stampTritonCarryAndLoops(f);
-      if (!f.empty() && !f.front().empty() &&
-          f.front().front().getName().getStringRef() ==
-              "triton_src.tile_program") {
-        auto &sp = f.front().front();
-        if (auto raw = sp.getAttrOfType<StringAttr>("block.native_row")) {
-          if (auto parsed = llvm::json::parse(raw.getValue())) {
-            if (auto *obj = parsed->getAsObject()) {
-              SmallVector<NamedAttribute> fields;
-              for (const auto &kv : *obj)
-                if (auto iv = kv.second.getAsInteger())
-                  fields.push_back(
-                      b.getNamedAttr(kv.first.str(), b.getI64IntegerAttr(*iv)));
-              sp.setAttr("triton_src.native_row", b.getDictionaryAttr(fields));
-              sp.removeAttr("block.native_row");
-            }
-          } else {
-            llvm::consumeError(parsed.takeError());
-          }
-        }
-      }
       f.walk([&](Operation *op) {
         auto name = op->getName().getStringRef();
         if (name == "triton_src.div" || isa<arith::DivFOp>(op)) {
@@ -487,52 +425,7 @@ llvm::Error describeKernel(func::FuncOp fn, const TargetProfile &profile,
   auto &entry = fn.front().front();
   if (entry.getName().getStringRef() == "triton_src.tile_program") {
     if (entry.getAttrOfType<StringAttr>("calling_convention") == "matrix") {
-      auto dims = entry.getAttrOfType<DenseI64ArrayAttr>("block.extents");
-      auto tile = entry.getAttrOfType<DenseI64ArrayAttr>("block.output_tile");
-      auto nativeDict =
-          entry.getAttrOfType<DictionaryAttr>("triton_src.native_row");
-      auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
-      if (!abi)
-        return abi.takeError();
-      if (!dims || !tile || !nativeDict)
-        return llvm::createStringError("incomplete Triton matrix tile metadata");
-      llvm::json::Object nativeObj;
-      for (const NamedAttribute &na : nativeDict) {
-        auto ia = dyn_cast<IntegerAttr>(na.getValue());
-        if (!ia)
-          return llvm::createStringError("non-integer Triton native_row field");
-        nativeObj[na.getName().strref()] = ia.getInt();
-      }
-      auto ceil = [](int64_t a, int64_t b) { return a / b + (a % b != 0); };
-      llvm::json::Array rows{llvm::json::Object{
-          {"id", 0},
-          {"rows", tile[0]},
-          {"width", tile[1]},
-          {"native", std::move(nativeObj)}}};
-      llvm::json::Object pkg{
-          {"version", 2},
-          {"domain", intentdsl::publishDomain(fn)},
-          {"abi", std::move(*abi)},
-          {"rows", std::move(rows)},
-          {"guard",
-           llvm::json::Object{{"min_width", 0}, {"max_width", nullptr}}},
-          {"grid",
-           llvm::json::Array{ceil(dims[0], tile[0]), ceil(dims[1], tile[1]),
-                             dims[3]}},
-          {"entry", "kernel"},
-          {"matrix_views", true},
-          {"native_views", llvm::json::Object{}},
-          {"source", ""}};
-      if (auto preAttr = fn->getAttrOfType<StringAttr>("block.pre_stage")) {
-        auto pre = llvm::json::parse(preAttr.getValue());
-        if (!pre)
-          return pre.takeError();
-        pkg["pre_stage"] = std::move(*pre);
-      }
-      if (fn->hasAttr("block.library_gemm"))
-        pkg["library_gemm"] = true;
-      out << llvm::json::Value(std::move(pkg));
-      return llvm::Error::success();
+      return intentdsl::block::emitMatrixPackage(fn,"",out,2);
     }
     if (entry.hasAttr("block.pair_axis")) {
       const auto *om = profile.services.get<intentdsl::block::OwnerMachine>();
@@ -959,8 +852,7 @@ void bind(Unit &unit) {
           [phase](OpPassManager &pm,
                   const TargetProfile &profile) -> llvm::Error {
             if (phase == "legal")
-              intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Triton,
-                                                   profile.features.count("native-binary64-math"));
+              intentdsl::block::legalizeBlockMath(pm,intentdsl::kir::MathTarget::Triton,profile);
             if (phase == "legal")
               legalize(pm, profile);
             else {

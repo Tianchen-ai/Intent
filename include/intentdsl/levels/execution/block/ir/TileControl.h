@@ -1,0 +1,10 @@
+#pragma once
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include <string>
+
+namespace compilerinfra { struct TerminalPrinter; }
+namespace intentdsl::block {
+void stampCarryIds(mlir::func::FuncOp, llvm::StringRef dialect);
+mlir::LogicalResult verifyCarryIds(mlir::func::FuncOp,llvm::StringRef dialect);
+void registerPythonTileControl(compilerinfra::TerminalPrinter &,std::string carryAttr);
+}

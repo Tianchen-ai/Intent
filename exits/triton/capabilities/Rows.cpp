@@ -5,50 +5,15 @@
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "llvm/Support/MathExtras.h"
-#include <dlfcn.h>
+#include "intentdsl/levels/execution/block/decisions/Cuda.h"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
-namespace {
-std::string probeCudaCalibration() {
-  static const std::string detected = []() -> std::string {
-    void *lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib)
-      return "";
-    using InitFn = int (*)(unsigned);
-    using GetDevFn = int (*)(int *, int);
-    using GetAttrFn = int (*)(int *, int, int);
-    auto cuInit = reinterpret_cast<InitFn>(dlsym(lib, "cuInit"));
-    auto cuDeviceGet = reinterpret_cast<GetDevFn>(dlsym(lib, "cuDeviceGet"));
-    auto cuDeviceGetAttribute =
-        reinterpret_cast<GetAttrFn>(dlsym(lib, "cuDeviceGetAttribute"));
-    int dev = 0, major = 0, minor = 0;
-    if (cuInit && cuDeviceGet && cuDeviceGetAttribute && cuInit(0) == 0 &&
-        cuDeviceGet(&dev, 0) == 0 &&
-        cuDeviceGetAttribute(&major, 75, dev) == 0 &&
-        cuDeviceGetAttribute(&minor, 76, dev) == 0) {
-      int sm = major * 10 + minor;
-      if (sm == 90)
-        return "sm90";
-      if (sm == 120)
-        return "sm120";
-    }
-    return "";
-  }();
-  return detected;
-}
-} // namespace
 llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   TargetProfile profile;
-  profile.features.insert("native-binary64-math");
-  auto arch = options.getInteger("sm");
-  if (!arch) {
-    if (auto err = intentdsl::bindMathOptions(profile, options))
-      return std::move(err);
-    profile.services.calibrationProfile =
-        options.getString("calibration").value_or(probeCudaCalibration()).str();
-    return profile; // Static layout has no bound call arguments.
-  }
+  if(auto err=intentdsl::block::bindCudaProfile(profile,options))return err;
+  auto arch=options.getInteger("sm");
+  if(!arch)return profile;
   if (*arch != 90 && *arch != 120)
     return llvm::createStringError("unsupported Triton GPU architecture");
   auto target = std::make_shared<intentdsl::itsrc::TritonTarget>();
@@ -61,23 +26,9 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->onlineRowReductions = true;
   caps->binary64RowReductions = true;
   caps->globalAtomicBins=true;
-  auto matrix=std::make_shared<intentdsl::block::MatrixTarget>();
-  matrix->estimate="exits/triton::matrix-issues";
-  matrix->scaledAccess=intentdsl::block::MatrixTarget::ScaledAccess::MaskedTiles;
-  matrix->nativeScaledDot=target->scaledMma;
-  matrix->mixedScaledDot=true;
-  matrix->structured.scaledE5M2=true;
-  matrix->structured.sparsePanels=true;
-  matrix->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);
+  auto matrix=intentdsl::block::cudaMatrixTarget("exits/triton",options,intentdsl::block::MatrixTarget::ScaledAccess::MaskedTiles,target->scaledMma,true);
   matrix->smMmaOpsPerNs = (*arch == 90 ? 4500.0 : 1800.0);
-  matrix->libraryGemmImpl = "exits/triton::cublas-gemm";
   matrix->librarySmMmaOpsPerNs = (*arch == 90 ? 5500.0 : 2100.0);
-  matrix->implementations = {
-      {"contract", {"exits/triton::native-dot"}},
-      {"window_contract", {"exits/triton::native-dot"}},
-      {"scaled_contract",
-       {"exits/triton::scaled-mma", "exits/triton::native-dot",
-        "exits/triton::row-collective"}}};
   if (*arch == 90)
     matrix->tiles = {
         {16, 32, 32, R"({"num_warps":4,"num_stages":2})"},

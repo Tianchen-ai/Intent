@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/decisions/Cuda.h"
 #include "intentdsl/levels/execution/block/ir/ScaleDispatch.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
@@ -240,7 +241,6 @@ void bind(Unit &unit) {
               else if(caps && !caps->rows.empty()) width=caps->rows.front().width;
               auto matrix=profile.services.get<intentdsl::block::MatrixTarget>();
               auto features = matrix ? matrix->structured : intentdsl::kir::MatrixFeatures{};
-              features.segmentedSlices = matrix && (profile.name == "triton" || profile.name == "cutile");
               int64_t residentWidth = 0;
               if (caps) for (const auto &r : caps->rows)
                 if (r.rows == 1) residentWidth = std::max<int64_t>(residentWidth, r.width);
@@ -270,7 +270,7 @@ void bind(Unit &unit) {
                                 .Default(std::nullopt);
               if (!target)
                 return llvm::createStringError("unsupported block scalar target");
-              intentdsl::kir::legalizeElementwise(pm, *target, profile.features.count("native-binary64-math"));
+              intentdsl::block::legalizeBlockMath(pm,*target,profile);
             }
             return llvm::Error::success();
           },

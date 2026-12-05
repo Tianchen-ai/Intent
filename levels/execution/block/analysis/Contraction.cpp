@@ -138,9 +138,25 @@ bool canSplitGroupedRhs(Operation *domain,
       cast<MemRefType>(quantOp->getOperand(0).getType()).getElementType();
   return lhsElem.isF16() || lhsElem.isBF16() || lhsElem.isF32();
 }
+DictionaryAttr MatrixTile::parameters(MLIRContext *ctx) const {
+  Builder b(ctx);
+  auto parsed=llvm::json::parse(native);
+  if(!parsed){llvm::consumeError(parsed.takeError());return {};}
+  auto *object=parsed->getAsObject();
+  if(!object)return {};
+  SmallVector<NamedAttribute> fields;
+  for(auto &kv:*object){
+    Attribute value;
+    if(auto flag=kv.second.getAsBoolean())value=b.getBoolAttr(*flag);
+    else if(auto i=kv.second.getAsInteger())value=b.getI64IntegerAttr(*i);
+    else return {};
+    fields.push_back(b.getNamedAttr(kv.first.str(),value));
+  }
+  return b.getDictionaryAttr(fields);
+}
 const MatrixTile *findMatrixTile(Operation *domain, ArrayRef<int64_t> dims,
                                  const compilerinfra::TargetProfile &profile,
-                                 std::optional<StringRef> native, bool split) {
+                                 DictionaryAttr native, bool split) {
   auto target = profile.services.get<MatrixTarget>();
   if (!target)
     return nullptr;
@@ -149,7 +165,7 @@ const MatrixTile *findMatrixTile(Operation *domain, ArrayRef<int64_t> dims,
       static const MatrixTile kLibraryTile{1, 1, 1, R"({"library_gemm":true})",
                                            "contract", 0};
       if (dims[0] == 1 && dims[1] == 1 && dims[2] == 1 &&
-          (!native || *native == kLibraryTile.native) &&
+          (!native || native == kLibraryTile.parameters(domain->getContext())) &&
           !target->libraryGemmImpl.empty() &&
           canSplitGroupedRhs(domain, profile)) {
         Type outElem =
@@ -221,7 +237,7 @@ const MatrixTile *findMatrixTile(Operation *domain, ArrayRef<int64_t> dims,
       return nullptr;
     for (const MatrixTile &t : target->tiles) {
       if (dims == ArrayRef<int64_t>{t.m, t.n, t.k} &&
-          (!native || *native == t.native) &&
+          (!native || native == t.parameters(domain->getContext())) &&
           (!t.maxOperandBytes || operandBytes <= t.maxOperandBytes) &&
           (t.operation.empty() || t.operation == "contract") &&
           (!t.accepts || (facts && t.accepts(domain, t.k, *facts))))
@@ -232,7 +248,7 @@ const MatrixTile *findMatrixTile(Operation *domain, ArrayRef<int64_t> dims,
   bool explicitRecordTiles = target->implementations.count("q4k_dot") != 0;
   for (const MatrixTile &t : target->tiles) {
     if (dims == ArrayRef<int64_t>{t.m, t.n, t.k} &&
-        (!native || *native == t.native) &&
+        (!native || native == t.parameters(domain->getContext())) &&
         (!t.maxOperandBytes || operandBytes <= t.maxOperandBytes) &&
         domainMatchesTileOperation(domain, t.operation, explicitRecordTiles) &&
         (!t.accepts || (facts && t.accepts(domain, t.k, *facts))))
@@ -308,7 +324,7 @@ LogicalResult verifyTiledMatrix(func::FuncOp fn,
   auto actual = matrixShape(op, *p.services.get<CallFacts>());
   if (!actual)
     return fn.emitError() << llvm::toString(actual.takeError());
-  auto native = op->getAttrOfType<StringAttr>("block.native_row");
+  auto native = op->getAttrOfType<DictionaryAttr>("block.native_row");
   bool isSplit = op->hasAttr("block.split_dequant");
   bool isSplitLib = op->hasAttr("block.split_library");
   bool tileOk = false;
@@ -317,16 +333,16 @@ LogicalResult verifyTiledMatrix(func::FuncOp fn,
       SmallVector<int64_t, 4> libDims(tile.asArrayRef().begin(),
                                       tile.asArrayRef().end());
       libDims.push_back(2);
-      tileOk = isSplit && findMatrixTile(op, libDims, p, native.getValue());
+      tileOk = isSplit && findMatrixTile(op, libDims, p, native);
     } else if (auto stages =
                    op->getAttrOfType<IntegerAttr>("block.pipeline_stages")) {
       SmallVector<int64_t, 4> dims(tile.asArrayRef());
       dims.push_back(3);
       tileOk = !isSplit && stages.getInt() == 2 &&
-               findMatrixTile(op, dims, p, native.getValue());
+               findMatrixTile(op, dims, p, native);
     } else {
       tileOk =
-          findMatrixTile(op, tile.asArrayRef(), p, native.getValue(), isSplit);
+          findMatrixTile(op, tile.asArrayRef(), p, native, isSplit);
     }
   }
   if (!tileOk)
@@ -366,17 +382,20 @@ llvm::Error emitMatrixPackage(func::FuncOp fn, StringRef src,
   auto dims = op.getAttrOfType<DenseI64ArrayAttr>("block.extents");
   auto tile = op.getAttrOfType<DenseI64ArrayAttr>("block.output_tile");
   auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
-  auto native =
-      llvm::json::parse(op.getAttrOfType<StringAttr>("block.native_row"));
-  if (!abi)
-    return abi.takeError();
-  if (!native)
-    return native.takeError();
+  if (!abi) return abi.takeError();
+  auto row=op.getAttrOfType<DictionaryAttr>("block.native_row");
+  if(!row || !dims || !tile)return llvm::createStringError("incomplete matrix tile metadata");
+  llvm::json::Object native;
+  for(auto field:row){
+    if(auto flag=dyn_cast<BoolAttr>(field.getValue()))native[field.getName().strref()]=flag.getValue();
+    else if(auto value=dyn_cast<IntegerAttr>(field.getValue()))native[field.getName().strref()]=value.getInt();
+    else return llvm::createStringError("invalid native tile parameter");
+  }
   auto ceil = [](int64_t a, int64_t b) { return a / b + (a % b != 0); };
   llvm::json::Array rows{llvm::json::Object{{"id", 0},
                                             {"rows", tile[0]},
                                             {"width", tile[1]},
-                                            {"native", std::move(*native)}}};
+                                            {"native", std::move(native)}}};
   llvm::json::Object pkg{
       {"version", version},
       {"domain", publishDomain(fn)},

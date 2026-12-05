@@ -9,6 +9,7 @@ namespace intentdsl::block {
 struct MatrixTile {
   int64_t m, n, k;
   std::string native;
+  mlir::DictionaryAttr parameters(mlir::MLIRContext *) const;
   std::string operation = {};
   int64_t maxOperandBytes = 0;
   bool (*accepts)(mlir::Operation *domain, int64_t depth,
@@ -44,7 +45,7 @@ bool canSplitGroupedRhs(mlir::Operation *,
 const MatrixTile *findMatrixTile(
     mlir::Operation *, llvm::ArrayRef<int64_t>,
     const compilerinfra::TargetProfile &,
-    std::optional<llvm::StringRef> native = std::nullopt,
+    mlir::DictionaryAttr native = {},
     bool split = false);
 bool supportsMatrixTile(mlir::Operation *, mlir::Attribute,
                         const compilerinfra::TargetProfile &);

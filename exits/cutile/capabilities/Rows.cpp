@@ -4,52 +4,17 @@
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
-#include <dlfcn.h>
+#include "intentdsl/levels/execution/block/decisions/Cuda.h"
 namespace CI_UNIT_NAMESPACE {
-namespace {
-std::string probeCudaCalibration() {
-  static const std::string detected = []() -> std::string {
-    void *lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib)
-      return "";
-    using InitFn = int (*)(unsigned);
-    using GetDevFn = int (*)(int *, int);
-    using GetAttrFn = int (*)(int *, int, int);
-    auto cuInit = reinterpret_cast<InitFn>(dlsym(lib, "cuInit"));
-    auto cuDeviceGet = reinterpret_cast<GetDevFn>(dlsym(lib, "cuDeviceGet"));
-    auto cuDeviceGetAttribute =
-        reinterpret_cast<GetAttrFn>(dlsym(lib, "cuDeviceGetAttribute"));
-    int dev = 0, major = 0, minor = 0;
-    if (cuInit && cuDeviceGet && cuDeviceGetAttribute && cuInit(0) == 0 &&
-        cuDeviceGet(&dev, 0) == 0 &&
-        cuDeviceGetAttribute(&major, 75, dev) == 0 &&
-        cuDeviceGetAttribute(&minor, 76, dev) == 0) {
-      int sm = major * 10 + minor;
-      if (sm == 90)
-        return "sm90";
-      if (sm == 120)
-        return "sm120";
-    }
-    return "";
-  }();
-  return detected;
-}
-} // namespace
 llvm::Expected<compilerinfra::TargetProfile>
 capabilities(const llvm::json::Object &options) {
   compilerinfra::TargetProfile profile;
-  profile.features.insert("native-binary64-math");
-  if (options.empty() || !options.getInteger("sm")) {
-    if (auto err = intentdsl::bindMathOptions(profile, options))
-      return std::move(err);
-    profile.services.calibrationProfile =
-        options.getString("calibration").value_or(probeCudaCalibration()).str();
-    return profile;
-  }
+  if(auto err=intentdsl::block::bindCudaProfile(profile,options))return err;
+  auto architecture=options.getInteger("sm");
+  if(!architecture)return profile;
   if (options.getBoolean("device_histogram").value_or(false))
     profile.features.insert("composed-key-counts");
-  auto architecture = options.getInteger("sm");
-  if (!architecture || (*architecture != 90 && *architecture != 120))
+  if (*architecture != 90 && *architecture != 120)
     return llvm::createStringError(
         "cuTile requires SM90 or SM120 and a nonnegative bound width");
   auto bits = options.getInteger("index_bits");
@@ -97,26 +62,9 @@ capabilities(const llvm::json::Object &options) {
   table->onlineRowReductions = true;
   table->storeSectorBytes = 32;
   table->globalAtomicBins=true;
-  auto matrix=std::make_shared<intentdsl::block::MatrixTarget>();
-  matrix->estimate="exits/cutile::matrix-issues";
-  matrix->scaledAccess=intentdsl::block::MatrixTarget::ScaledAccess::CompleteArrays;
-  matrix->nativeScaledDot=indices->scaledMma;
-  matrix->structured.scaledE5M2=true;
-  matrix->structured.sparsePanels=true;
-  matrix->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);
+  auto matrix=intentdsl::block::cudaMatrixTarget("exits/cutile",options,intentdsl::block::MatrixTarget::ScaledAccess::CompleteArrays,indices->scaledMma,false);
   matrix->smMmaOpsPerNs = (*architecture == 90 ? 5200.0 : 1800.0);
-  matrix->libraryGemmImpl = "exits/cutile::cublas-gemm";
   matrix->librarySmMmaOpsPerNs = (*architecture == 90 ? 5500.0 : 1700.0);
-  matrix->implementations = {
-      {"contract", {"exits/cutile::native-dot"}},
-      {"window_contract", {"exits/cutile::native-dot"}},
-      {"scaled_contract",
-       indices->scaledMma
-           ? std::vector<std::string>{"exits/cutile::scaled-mma",
-                                      "exits/cutile::native-dot",
-                                      "exits/cutile::row-collective"}
-           : std::vector<std::string>{"exits/cutile::native-dot",
-                                      "exits/cutile::row-collective"}}};
   if (*architecture == 90)
     matrix->tiles = {
         {16, 32, 32, R"({"num_ctas":1,"occupancy":2,"opt_level":3})"},

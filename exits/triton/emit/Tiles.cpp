@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/TileControl.h"
 #include "../ir/TileShape.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "compilerinfra/Assembly.h"
@@ -361,44 +362,7 @@ TerminalPrinter tilePrinter() {
                 : (getElementTypeOrSelf(v.resultType(0)).isF64() ? "libdevice.sqrt_rn(" : "tl.sqrt_rn(") + v.operand(0) + ")")
         .str();
   });
-  p.operations["scf.while"]=PrintRule::local([](const LocalOpView &v,PrintPoint at,PrintContext &c)->llvm::Error{
-    auto id=v.attrOfType<IntegerAttr>("triton_src.carry_id");if(!id)return llvm::createStringError("missing while carry id");
-    std::string prefix="_carry_"+std::to_string(id.getInt())+"_";
-    if(at==PrintPoint::Enter){
-      for(unsigned i=0;i<v.numOperands();++i)c.line(prefix+std::to_string(i)+" = "+v.operand(i).str());
-      c.line("while "+prefix+"0:");
-      ++c.indent;
-    }else if(at==PrintPoint::BeginBlock){
-      for(auto [i,arg]:llvm::enumerate(v.blockArguments()))c.line(arg+" = "+prefix+std::to_string(i));
-    }else if(at==PrintPoint::Leave){
-      --c.indent;for(unsigned i=0;i<v.numResults();++i)c.line(v.result(i).str()+" = "+prefix+std::to_string(i));
-    }
-    return llvm::Error::success();
-  });
-  p.operations["scf.condition"]=PrintRule::local([](const LocalOpView &,PrintPoint,PrintContext &)->llvm::Error{return llvm::Error::success();});
-  p.operations["scf.if"] = PrintRule::local(
-      [](const LocalOpView &v, PrintPoint at, PrintContext &c) -> llvm::Error {
-        if (at == PrintPoint::Enter)
-          c.line("if " + v.operand(0) + ":");
-        if (at == PrintPoint::BeginRegion &&
-            c.region < v.numRegions() && v.numBlocks(c.region) > 0) {
-          if (c.region)
-            c.line("else:");
-          ++c.indent;
-        } else if (at == PrintPoint::EndRegion &&
-                   c.region < v.numRegions() && v.numBlocks(c.region) > 0) {
-          --c.indent;
-        } else if (at == PrintPoint::Leave && v.numResults() > 0) {
-          auto idAttr = v.attrOfType<IntegerAttr>("triton_src.carry_id");
-          if (!idAttr)
-            return llvm::createStringError(
-                "scf.if with results requires triton_src.carry_id");
-          std::string prefix = "_carry_" + std::to_string(idAttr.getInt()) + "_";
-          for (unsigned i = 0; i < v.numResults(); ++i)
-            c.line(v.result(i).str() + " = " + prefix + std::to_string(i));
-        }
-        return llvm::Error::success();
-      });
+  intentdsl::block::registerPythonTileControl(p,"triton_src.carry_id");
   for (auto name :
        {"arith.truncf", "arith.extf", "arith.extsi", "arith.sitofp",
         "arith.fptosi", "arith.index_cast", "arith.trunci"})

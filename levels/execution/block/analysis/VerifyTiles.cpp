@@ -79,10 +79,10 @@ verifyTileProgram(func::FuncOp fn, const TargetProfile &profile,
   } else if (mode == "matrix") {
     auto dims = sp.getAttrOfType<DenseI64ArrayAttr>("block.extents");
     auto tile = sp.getAttrOfType<DenseI64ArrayAttr>("block.output_tile");
-    auto native = sp.getAttrOfType<StringAttr>("block.native_row");
+    auto native = sp.getAttrOfType<DictionaryAttr>("block.native_row");
     auto caps = profile.services.get<intentdsl::block::MatrixTarget>();
     if (sp.hasAttr("block.split_library")) {
-      if (!dims || dims.size() != 4 ||
+      if (!native || native.size()!=1 || !native.getAs<BoolAttr>("library_gemm") || !native.getAs<BoolAttr>("library_gemm").getValue() || !dims || dims.size() != 4 ||
           llvm::any_of(dims.asArrayRef(), [](auto i) { return i < 0; }) ||
           !tile || tile.size() != 3 ||
           tile.asArrayRef() != ArrayRef<int64_t>{1, 1, 1} || !caps ||
@@ -107,7 +107,7 @@ verifyTileProgram(func::FuncOp fn, const TargetProfile &profile,
           !tile || tile.size() != 3 || !native || !caps ||
           !llvm::any_of(caps->tiles, [&](auto &t) {
             return tile.asArrayRef() == ArrayRef<int64_t>{t.m, t.n, t.k} &&
-                   native == t.native &&
+                   native == t.parameters(fn.getContext()) &&
                    (!t.maxOperandBytes || dotElemBytes <= t.maxOperandBytes);
           }))
         return sp.emitError(

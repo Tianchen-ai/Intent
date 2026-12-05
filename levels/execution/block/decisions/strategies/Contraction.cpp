@@ -216,8 +216,10 @@ void registerContraction(Unit &u) {
       yield.addOperands(calc.getResult(0));
       b.create(yield);
     }
-    if (const auto *matched = block::findMatrixTile(op, tile.asArrayRef(), p))
-      op->setAttr("block.native_row", b.getStringAttr(matched->native));
+    auto *matched = block::findMatrixTile(op, tile.asArrayRef(), p);
+    auto params=matched ? matched->parameters(fn.getContext()) : DictionaryAttr{};
+    if(!params)return llvm::createStringError("invalid native matrix tile parameters");
+    op->setAttr("block.native_row",params);
     if(auto caps=p.services.get<block::MatrixTarget>())block::planScaledPanels(fn,*caps);
     op->removeAttr("block.contraction");
     return llvm::Error::success();
