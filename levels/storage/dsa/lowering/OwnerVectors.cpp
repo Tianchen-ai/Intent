@@ -108,9 +108,48 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
       }
     }
   }
+  // Prove which private member values can carry an extra zero-filled suffix.
+  // A streamed view can have an unaligned base, and a packed slot can contain
+  // the next owner immediately after its live elements.
+  llvm::DenseMap<Value, int64_t> padded;
   auto walk = fn.walk([&](Operation *op) {
     auto name = op->getName().stripDialect();
     StringRef mode;
+    int64_t width = 0;
+    if (trAttr == "direct" && op->getNumResults() == 1 && pack == 1) {
+      Value value = op->getResult(0);
+      if (auto type = dyn_cast<RankedTensorType>(value.getType())) {
+        auto k = kir::memberExtent(fn, value, "block.shape");
+        if (k >= 32 && k % 32 && op->hasAttr("dsa.member_offsets")) {
+          auto bytes = type.getElementTypeBitWidth() / 8;
+          auto aligned = int64_t(llvm::alignTo(k, 32));
+          bool source = name == "slice_read";
+          bool preservesZero = name == "extf" || name == "addf" ||
+                               name == "subf" || name == "mulf";
+          Type element = type.getElementType();
+          // memberStorage rounds every private live interval up to at least
+          // a 64-byte alignment. Never extend into the next interval.
+          if ((element.isF32() || element.isF16() || element.isBF16()) &&
+              aligned * bytes <= int64_t(llvm::alignTo(k * bytes, 64)) &&
+              (source ||
+               (preservesZero && llvm::all_of(op->getOperands(), [&](Value v) {
+                  return padded.lookup(v) == aligned;
+                })))) {
+            width = aligned;
+            padded[value] = width;
+          }
+        }
+      } else if (name == "lane_sum")
+        width = padded.lookup(op->getOperand(0));
+    }
+    auto extent = width ? IntegerAttr::get(IndexType::get(fn.getContext()), width)
+                        : IntegerAttr{};
+    if (assign && extent)
+      op->setAttr("dsa.padded_lanes", extent);
+    if (op->getAttr("dsa.padded_lanes") != extent) {
+      op->emitError("invalid zero-padded member extent");
+      return WalkResult::interrupt();
+    }
     if (name == "lane_sum" &&
         intentdsl::kir::memberExtent(fn, op->getOperand(0), "block.shape") >
             32 &&
@@ -145,9 +184,7 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
       mode = "widen-bits";
     if ((name == "extf" || name == "truncf") &&
         isa<RankedTensorType>(op->getOperand(0).getType()) &&
-        intentdsl::kir::memberExtent(fn, op->getOperand(0), "block.shape") %
-                32 ==
-            0) {
+        (width || kir::memberExtent(fn, op->getOperand(0), "block.shape") % 32 == 0)) {
       auto from =
           cast<RankedTensorType>(op->getOperand(0).getType()).getElementType();
       auto to =

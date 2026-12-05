@@ -3154,6 +3154,9 @@ struct OrderedLowerer {
         bool write = kind == "slice_write";
         Value v = write ? op.getOperand(0) : op.getResult(0);
         int64_t lanes = memberExtent(v);
+        auto padded = op.getAttrOfType<IntegerAttr>("dsa.padded_lanes");
+        if (padded && kind != "slice_read")
+          lanes = padded.getInt();
         Type elemTy = cast<ShapedType>(v.getType()).getElementType();
         if (impl == "broadcast-multiplier") {
           st.env[v] = arg(0);
@@ -3181,6 +3184,14 @@ struct OrderedLowerer {
           st.env[v] = local;
 
         if (kind == "slice_read" || write) {
+          if (padded && !write) {
+            // Initialize only the suffix in the private slot. The DMA below
+            // reads exactly the logical row, even at the end of a view.
+            forLoop(cI64(lanes), cI64(padded.getInt()), cI64(1), [&](Value j) {
+              storeAt(local, j,
+                      b.create<arith::ConstantOp>(loc, b.getZeroAttr(elemTy)));
+            });
+          }
           Value base = op.getOperand(write ? 1 : 0);
           int64_t axis = op.getAttrOfType<IntegerAttr>("axis").getInt();
           if (op.getAttr("dsa.cached_access") ==
@@ -3314,6 +3325,8 @@ struct OrderedLowerer {
         if (impl == "deferred-row-reduction")
           continue;
         int64_t lanes = memberExtent(op.getOperand(0));
+        if (auto padded = op.getAttrOfType<IntegerAttr>("dsa.padded_lanes"))
+          lanes = padded.getInt();
         if (impl == "reduce32-reuse-product") {
           st.env[op.getResult(0)] =
               makeOp("reduce32_sum", {arg(0)}, {b.getF32Type()}, {},
