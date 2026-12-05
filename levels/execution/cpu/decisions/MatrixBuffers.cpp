@@ -164,7 +164,7 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
       if (!lhs && strides[free] != 1 && strides[kAxis] == 1)
         prep->setAttr("cpu.transpose_panel", rw.getUnitAttr());
       if (lhs && strides[kAxis] == 1 && packing == "f32-panels-per-call" &&
-          domain.getAttrOfType<StringAttr>("cpu.brgemm") == "f32" && G == 1 &&
+          domain.getAttr("cpu.brgemm") == rw.getStringAttr("f32") && G == 1 &&
           !routed && !kir::contractOffsets(dot) && kind == "contract" &&
           tiles >= 8 && clampCount(M, K) >= 262144) {
         Type elem = cast<MemRefType>(arg.getType()).getElementType();
