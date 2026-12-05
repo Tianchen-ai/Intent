@@ -661,7 +661,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     int64_t colGroups =
         staticCols > 0 ? (staticCols + vecLanes - 1) / vecLanes : 99;
     bool canUseOuterContract =
-        !boundWidening ||
+        (!boundWidening && (!isInt || usesBrgemm || isPack32)) ||
         (slots[0].t.elemTy.isF32() && slots.back().t.elemTy.isF32() &&
          staticCols > 0 && mr * colGroups <= 16);
 

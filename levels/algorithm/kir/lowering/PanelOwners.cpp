@@ -3880,7 +3880,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
             return op.emitError("expected external input");
           // A deferred load can only be scalarized across stores when its
           // captured view is immutable over this execution.
-          if (!consumedBeforeStore(op, dialect == "block" && facts ? &*facts : nullptr) &&
+          if (!consumedBeforeStore(op, facts ? &*facts : nullptr) &&
               llvm::any_of(base.getUsers(), [](Operation *use) {
                 auto n = use->getName().getStringRef();
                 return n == "kir.view_store" || n.starts_with("kir.atomic.") ||
