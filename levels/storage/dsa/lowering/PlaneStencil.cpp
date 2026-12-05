@@ -546,6 +546,8 @@ LogicalResult scheduleOwners(func::FuncOp fn,
     owners = segGather->rows;
     launchTile = 1;
   }
+  if (failed(bindKeyedIterations(fn, profile, launchTile, install)))
+    return failure();
 
   Builder b(fn.getContext());
   auto field = [&](Operation &o, StringRef k, Attribute v) {

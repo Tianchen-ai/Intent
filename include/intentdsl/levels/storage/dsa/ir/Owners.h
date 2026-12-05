@@ -41,6 +41,9 @@ struct IndexedRowAdd {
 };
 std::optional<IndexedRowAdd>
 indexedRowAdd(mlir::func::FuncOp, const compilerinfra::TargetProfile &);
+mlir::LogicalResult bindKeyedIterations(mlir::func::FuncOp,
+                                        const compilerinfra::TargetProfile &,
+                                        int64_t &launchTile, bool install);
 
 struct SegmentedRowGather {
   mlir::Value source, indices, offsets, destination;

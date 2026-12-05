@@ -79,6 +79,10 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
   auto &s = fn.front().front();
   auto f32 = b.getF32Type();
   auto i32 = b.getI32Type();
+  if (auto group = s.getAttrOfType<DenseI64ArrayAttr>("dsa.key_group")) {
+    b.privateBuffer("keys", i32, group[1]);
+    b.privateBuffer("matching_indices", i32, group[1]);
+  }
   if (s.hasAttr("dsa.plane_shape")) {
     auto p = readStencil(s);
     if (failed(p))

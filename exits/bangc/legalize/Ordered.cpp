@@ -2426,6 +2426,7 @@ struct OrderedLowerer {
     Value scanOut, scanScratch, selectVals, selectIdx, selectScratch;
     Operation *windowFold = nullptr;
     Value foldedColumn, windowLane;
+    Value matchingIndices, matches;
     int64_t selectWidth = 0;
     Value rowCacheView, rowCacheRaw, rowCacheF32;
     int64_t rowCacheLen = 0;
@@ -3036,10 +3037,12 @@ struct OrderedLowerer {
         }
 
         LogicalResult bodySt = success();
+        bool filtered = op.hasAttr("dsa.key_iteration");
         auto termLoop = forLoopCarry(
-            arg(0), arg(1), arg(2), scalarInits,
+            arg(0), filtered ? st.matches : arg(1), arg(2), scalarInits,
             [&](Value iv, ValueRange scIter) {
-              st.env[loop.getInductionVar()] = iv;
+              st.env[loop.getInductionVar()] =
+                  filtered ? toI64(loadAt(st.matchingIndices, iv)) : iv;
               for (auto [si, iterVal] : llvm::zip(scalarResIdx, scIter))
                 st.env[loop.getRegionIterArgs()[si]] = iterVal;
               if (failed(emitGeneralBlock(*loop.getBody(), st))) {
@@ -3753,6 +3756,37 @@ struct OrderedLowerer {
     auto &bb = space.getRegion(0).front();
     int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
     GeneralState st;
+    if (auto group = space.getAttrOfType<DenseI64ArrayAttr>("dsa.key_group")) {
+      Value keys = buffer("keys");
+      st.matchingIndices = buffer("matching_indices");
+      for (Value arg : fn.getArguments())
+        st.env[arg] = arg;
+      memcpy1D(keys, fn.getArgument(group[0]), cI64(group[1]), "GDRAM2NRAM");
+      sync("io");
+      LogicalResult emitted = success();
+      forLoop(symTaskId, symGrid, symTaskDim, [&](Value bucket) {
+        auto filter = forLoopCarry(cI64(0), cI64(group[1]), cI64(1), {cI64(0)},
+          [&](Value iv, ValueRange carry) {
+            Value hit = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                               toI64(loadAt(keys, iv)), bucket);
+            ifThen(hit, [&] {
+              storeAt(st.matchingIndices, carry[0],
+                      b.create<arith::TruncIOp>(loc, b.getI32Type(), iv));
+            });
+            Value count = b.create<arith::AddIOp>(loc, carry[0],
+                b.create<arith::ExtUIOp>(loc, b.getI64Type(), hit));
+            b.create<scf::YieldOp>(loc, count);
+          });
+        st.matches = filter.getResult(0);
+        st.env[bb.getArgument(0)] = bucket;
+        forLoop(cI64(0), cI64(group[2]), cI64(1), [&](Value col) {
+          st.env[bb.getArgument(1)] = col;
+          if (failed(emitGeneralBlock(bb, st)))
+            emitted = failure();
+        });
+      });
+      return emitted;
+    }
     llvm::DenseMap<Value, Value> rowValues;
     Value rowScratch, paddedSamples, products;
     if (privatePlan && privatePlan->windowFold) {

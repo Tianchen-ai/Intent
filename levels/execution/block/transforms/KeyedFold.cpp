@@ -1,5 +1,5 @@
 #include "OwnerTiles.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "intentdsl/levels/execution/block/ir/KeyedIteration.h"
 
 namespace intentdsl::block {
 // Search the keys cooperatively when a whole tile owns one bucket. Only
@@ -15,35 +15,13 @@ Value OwnerTiles::keyedFold(scf::ForOp loop, const Values &parent, Value mask) {
       !loop.getResult(0).getType().isIntOrFloat())
     return {};
   auto *body = loop.getBody();
-  auto selectOp = body->getTerminator()->getOperand(0).getDefiningOp<arith::SelectOp>();
-  if (!selectOp || selectOp.getFalseValue() != loop.getRegionIterArgs()[0] ||
-      !llvm::all_of(body->without_terminator(), [](Operation &op) {
-        return isa<memref::LoadOp>(op) || (!op.getNumRegions() && isMemoryEffectFree(&op));
-      }))
-    return {};
-  auto findTest = [&](auto &&self, Value value) -> arith::CmpIOp {
-    if (auto cmp = value.getDefiningOp<arith::CmpIOp>();
-        cmp && cmp.getPredicate() == arith::CmpIPredicate::eq)
-      return cmp;
-    if (auto both = value.getDefiningOp<arith::AndIOp>()) {
-      if (auto cmp = self(self, both.getLhs())) return cmp;
-      return self(self, both.getRhs());
-    }
-    return {};
-  };
-  auto cmp = findTest(findTest, selectOp.getCondition());
-  if (!cmp) return {};
-  Value key = cmp.getLhs(), bucket = cmp.getRhs();
-  if (loop.isDefinedOutsideOfLoop(key)) std::swap(key, bucket);
-  if (!loop.isDefinedOutsideOfLoop(bucket)) return {};
-  Value target = at(bucket, parent);
+  auto iteration = keyedIteration(loop);
+  if (!iteration) return {};
+  Value target = at(iteration->bucket, parent);
   if (isa<ShapedType>(target.getType())) return {};
-  auto cast = key.getDefiningOp<arith::IndexCastOp>();
-  auto load = (cast ? cast.getIn() : key).getDefiningOp<memref::LoadOp>();
-  auto source = load ? dyn_cast<BlockArgument>(load.getMemRef()) : BlockArgument{};
+  auto load = iteration->keys;
+  auto source = dyn_cast<BlockArgument>(load.getMemRef());
   if (!source || source.getOwner() != &fn.front() ||
-      load->getBlock() != body || load.getIndices().size() != 1 ||
-      load.getIndices().front() != loop.getInductionVar() ||
       shape(source)[0] < *end ||
       !(load.getType().isSignlessInteger(32) || load.getType().isSignlessInteger(64)))
     return {};
