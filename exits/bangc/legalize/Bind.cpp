@@ -321,16 +321,6 @@ LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
   if (fn->getAttrOfType<StringAttr>("bangc.space") != "private.nram" ||
       fn->getAttrOfType<StringAttr>("bangc.participant") != "block")
     return fn.emitError("missing private address or participant mapping");
-  auto capacity = p.services.get<intentdsl::dsa::LocalSupply>();
-  for (auto a : fn->getAttrOfType<ArrayAttr>("block.configs")) {
-    unsigned tasks = 0;
-    if (cast<DictionaryAttr>(a)
-            .getAs<StringAttr>("payload")
-            .getValue()
-            .getAsInteger(10, tasks) ||
-        !tasks || tasks > capacity->consumers)
-      return fn.emitError("row exceeds available physical participants");
-  }
   if (stage == 2 && failed(callable(fn)))
     return failure();
   if (stage > 0 &&

@@ -393,6 +393,7 @@ LogicalResult rowSchedule(func::FuncOp fn,
   });
   if (status.wasInterrupted())
     return failure();
-  return rowSweeps(fn, facts, install);
+  if(failed(rowSweeps(fn,facts,install)))return failure();
+  return bindRowTransfers(fn,facts,install);
 }
 } // namespace intentdsl::dsa

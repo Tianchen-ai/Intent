@@ -100,4 +100,11 @@ std::optional<PanelFoldSupply> panelFoldSupply(
     mlir::func::FuncOp, const compilerinfra::TargetProfile &,
     llvm::DenseMap<mlir::Operation *, llvm::SmallVector<int64_t>> *opOffsets =
         nullptr);
+// Bind the SSA sites as well as the chosen extents: replay never enumerates
+// candidate batch sizes or repeats capacity-dependent private-row selection.
+mlir::LogicalResult bindOwnerAccesses(mlir::func::FuncOp,const std::optional<PrivateRows>&,
+    const std::optional<SegmentedRowGather>&,const std::optional<IndexedRowAdd>&,bool install);
+std::optional<PrivateRows> readPrivateRows(mlir::func::FuncOp);
+std::optional<IndexedRowAdd> readIndexedRows(mlir::func::FuncOp);
+std::optional<SegmentedRowGather> readGather(mlir::func::FuncOp);
 } // namespace intentdsl::dsa

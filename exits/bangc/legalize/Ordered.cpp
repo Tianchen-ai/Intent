@@ -135,18 +135,6 @@ struct OrderedLowerer {
         ->getResult(0);
   }
 
-  Value nramBuf(Type elemTy, int64_t elements) {
-    return makeOp("nram_buffer", {}, {memSpacePtr(b.getContext(), elemTy, 1)},
-                  {b.getNamedAttr("elements", b.getI64IntegerAttr(elements))})
-        ->getResult(0);
-  }
-
-  Value wramBuf(Type elemTy, int64_t elements) {
-    return makeOp("wram_buffer", {}, {memSpacePtr(b.getContext(), elemTy, 3)},
-                  {b.getNamedAttr("elements", b.getI64IntegerAttr(elements))})
-        ->getResult(0);
-  }
-
   Value nramPtr(Value storageBuf, Value byteOff, Type elemTy) {
     return makeOp("nram_ptr", {storageBuf, byteOff},
                   {memSpacePtr(b.getContext(), elemTy, 1)})
@@ -494,8 +482,8 @@ struct OrderedLowerer {
       return space.emitError("missing DSA panel-fold element type or scratch");
     int64_t halfB = halfTy.getIntOrFloatBitWidth() / 8;
 
-    Value storage = nramBuf(b.getI8Type(), memberBytes);
-    Value filter = wramBuf(halfTy, wramBytes / halfB);
+    Value storage = buffer("members");
+    Value filter = buffer("filter");
 
     auto slotAt = [&](Operation *op, unsigned idx, Type elemTy) {
       int64_t off =
@@ -507,24 +495,17 @@ struct OrderedLowerer {
     Value flagScratch = nramPtr(storage, cI64(scratchOffs[1]), b.getBF16Type());
     Value scalarOutBuf = nramPtr(storage, cI64(scratchOffs[2]), b.getF32Type());
     Value reduceScratch =
-        nramPtr(storage, cI64(scratchOffs[2] + 128), b.getF32Type());
+        nramPtr(storage, cI64(buffer.extent("reduction_offset")), b.getF32Type());
     Value loBuf =
-        nramPtr(storage, cI64(scratchOffs[2] + 512), b.getI64Type());
+        nramPtr(storage, cI64(buffer.extent("lower_bound_offset")), b.getI64Type());
     Value hiBuf =
-        nramPtr(storage, cI64(scratchOffs[2] + 1024), b.getI64Type());
+        nramPtr(storage, cI64(buffer.extent("upper_bound_offset")), b.getI64Type());
     Value convTmp =
-        nramPtr(storage, cI64(scratchOffs[2] + 1536), b.getF32Type());
-    Value panelWork = nramBuf(b.getF32Type(), M * S);
-    Value panelScratch2 = nramBuf(b.getF32Type(), M * S);
-    Value panelRedOut = nramBuf(b.getF32Type(), std::max<int64_t>(M, 64));
-    bool hasStripIndex = false;
-    space.walk([&](Operation *op) {
-      if (op->getAttrOfType<StringAttr>("dsa.panel_role") ==
-          StringAttr::get(b.getContext(), "strip_index_f32"))
-        hasStripIndex = true;
-    });
-    Value iotaPanel =
-        hasStripIndex ? nramBuf(b.getF32Type(), M * S) : Value{};
+        nramPtr(storage, cI64(buffer.extent("conversion_offset")), b.getF32Type());
+    Value panelWork = buffer("panel_work");
+    Value panelScratch2 = buffer("panel_work");
+    Value panelRedOut = buffer("panel_reduction");
+    Value iotaPanel=buffer("panel_iota");
     if (iotaPanel) {
       forLoop(cI64(0), cI64(S), cI64(1), [&](Value j) {
         Value jf = b.create<arith::SIToFPOp>(
@@ -614,7 +595,7 @@ struct OrderedLowerer {
           sync("compute");
         } else if (Cdim == 32) {
           Value padNram =
-              nramPtr(storage, cI64(scratchOffs[2] + 1536), halfTy);
+              nramPtr(storage, cI64(buffer.extent("conversion_offset")), halfTy);
           fillVec(padNram, cI64(64 * Kdim),
                   b.create<arith::ConstantOp>(loc, b.getZeroAttr(halfTy)));
           memcpy1D(padNram, rhsFilterMajor, cI64(32 * Kdim), "NRAM2NRAM");
@@ -714,7 +695,7 @@ struct OrderedLowerer {
     unsigned rowAxis =
         space.getAttrOfType<IntegerAttr>("dsa.panel_axis").getInt();
     Value rowArg = bb.getArgument(rowAxis);
-    int64_t stepTile = std::max<int64_t>(tile, M);
+    int64_t stepTile = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch")[1];
     auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
 
     forLoop(symTaskId, symGrid, symTaskDim, [&](Value job) {
@@ -2030,18 +2011,18 @@ struct OrderedLowerer {
     Value innerOwner = bb.getArguments().back();
     auto panel = space.getAttrOfType<DenseI64ArrayAttr>("dsa.packed_panel");
     int64_t K = panel[0], steps = panel[1], chunkSteps = panel[2];
-    Value storage = memberBytes ? nramBuf(b.getI8Type(), memberBytes) : Value{};
-    Value streambuf = nramBuf(b.getI8Type(), streamBytes);
+    Value storage = memberBytes ? buffer("members") : Value{};
+    Value streambuf = buffer("streams");
     Value deferred =
-        deferredBytes ? nramBuf(b.getF32Type(), steps * pack * K) : Value{};
-    Value workBuf = nramBuf(b.getF32Type(), panel[3]);
-    Value scalarOutBuf = nramBuf(b.getF32Type(), 32);
+        deferredBytes ? buffer("deferred") : Value{};
+    Value workBuf = buffer("work");
+    Value scalarOutBuf = buffer("scalar");
 
     auto isPackedVal = [&](Value v) {
       return intentdsl::dsa::ownerValueDependsOn(v, innerOwner);
     };
 
-    int64_t stepTile = std::max<int64_t>(tile, pack);
+    int64_t stepTile = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch")[1];
     auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
     forLoop(symTaskId, symGrid, symTaskDim, [&](Value job) {
       forLoop(cI64(0), cI64(stepTile), cI64(pack), [&](Value sub) {
@@ -2477,15 +2458,16 @@ struct OrderedLowerer {
 
     // Partition vecPool: slots 0..9 = 10 work vectors (chunk * 4B each),
     // slot 10 = exp/reduce/narrow scratch, tail = scalarOut (128B).
+    auto offsets=buffer.array("vector_offsets");
     auto workSlot = [&](int idx, Type elemTy) {
-      return nramPtr(st.vecPool, cI64((idx % 10) * st.vecChunk * 4), elemTy);
+      return nramPtr(st.vecPool, cI64(offsets[idx % offsets.size()]), elemTy);
     };
     Value expRedScratch =
-        nramPtr(st.vecPool, cI64(10 * st.vecChunk * 4), b.getF32Type());
+        nramPtr(st.vecPool, cI64(buffer.extent("vector_scratch_offset")), b.getF32Type());
     Value narrowScratch =
-        nramPtr(st.vecPool, cI64(10 * st.vecChunk * 4), b.getBF16Type());
+        nramPtr(st.vecPool, cI64(buffer.extent("vector_scratch_offset")), b.getBF16Type());
     Value redScalarOut =
-        nramPtr(st.vecPool, cI64(11 * st.vecChunk * 4), b.getF32Type());
+        nramPtr(st.vecPool, cI64(buffer.extent("vector_scalar_offset")), b.getF32Type());
 
     auto streamChunkGlobalPtr = [&](Value view, ValueRange indices, Value c0) {
       SmallVector<Value> addrC, addrS;
@@ -3387,38 +3369,22 @@ struct OrderedLowerer {
     int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
     int64_t numPlanes = owners / (H * W);
     int64_t leadFloats = 64;
-    int64_t xPadStride = llvm::alignTo(leadFloats + (H + 2 * padH) * W + 64, 64);
-    int64_t outStride = llvm::alignTo(H * W + 64, 64);
-    int64_t alignedHW = llvm::alignTo(H * W, 64);
-
-    Value xPadStorage = nramBuf(b.getF32Type(), 2 * xPadStride);
-    Value outStorage = nramBuf(b.getF32Type(), 2 * outStride);
-    Value tmpBuf = nramBuf(b.getF32Type(), outStride);
-    Value maskScratch = nramBuf(b.getI32Type(), outStride);
+    int64_t xPadStride=buffer.extent("input_pitch"),outStride=buffer.extent("output_pitch"),alignedHW=buffer.extent("plane_lanes");
+    Value xPadStorage = buffer("input_planes");
+    Value outStorage = buffer("output_planes");
+    Value tmpBuf = buffer("products");
+    Value maskScratch = buffer("mask_scratch");
 
     SmallVector<std::pair<int64_t, int64_t>, 8> partialWins;
     SmallVector<Value, 8> winMasks;
     SmallVector<int64_t, 8> remCounts;
     SmallVector<Value, 8> remMasks;
-    for (const auto &tp : plan.taps) {
-      if (tp.ohLo >= tp.ohHi || tp.owLo >= tp.owHi)
-        continue;
-      if (!(tp.owLo == 0 && tp.owHi == W)) {
-        std::pair<int64_t, int64_t> key{tp.owLo, tp.owHi};
-        if (!llvm::is_contained(partialWins, key)) {
-          partialWins.push_back(key);
-          winMasks.push_back(nramBuf(b.getI32Type(), outStride));
-        }
-      }
-      int64_t rem = ((tp.ohHi - tp.ohLo) * W) % 64;
-      if (rem > 0 && !llvm::is_contained(remCounts, rem)) {
-        remCounts.push_back(rem);
-        remMasks.push_back(nramBuf(b.getI32Type(), 64));
-      }
+    for(auto entry:buffer.list("mask_ranges")) {
+      auto range=cast<DenseI64ArrayAttr>(entry);
+      if(range.size()==2){partialWins.emplace_back(range[0],range[1]);winMasks.push_back(buffer("window_mask"));}
+      else {remCounts.push_back(range[0]);remMasks.push_back(buffer("tail_mask"));}
     }
-    Value winAccBuf =
-        !partialWins.empty() ? nramBuf(b.getF32Type(), outStride) : Value{};
-
+    Value winAccBuf=buffer("window_accumulator");
     // Zero-fill padded ping-pong input borders and initialize masks once per core.
     fillVec(xPadStorage, cI64(2 * xPadStride), cF32(0.0f));
     fillVec(outStorage, cI64(2 * outStride), cF32(0.0f));
@@ -3462,7 +3428,7 @@ struct OrderedLowerer {
     llvm::DenseMap<Value, Value> paramCache;
     for (auto [view, count] : plan.parameters) {
       auto type = cast<MemRefType>(view.getType()).getElementType();
-      auto ptr = nramBuf(type, llvm::alignTo(count, 64));
+      auto ptr = buffer("parameter_"+std::to_string(cast<BlockArgument>(view).getArgNumber()));
       memcpy1D(ptr, view, cI64(count), "GDRAM2NRAM");
       paramCache[view] = ptr;
     }
@@ -3605,10 +3571,8 @@ struct OrderedLowerer {
             auto emitTapAccum = [&](const auto &tp, Value targetAcc,
                                     bool overwrite) {
               Value wScalar = evalTapWeight(tp.k);
-              int64_t exactLanes = (tp.ohHi - tp.ohLo) * W;
-              int64_t full64 = (exactLanes / 64) * 64;
-              int64_t rem64 = exactLanes - full64;
-              int64_t alignedLanes = llvm::alignTo(exactLanes, 64);
+              auto span=cast<DenseI64ArrayAttr>(buffer.list("tap_lanes")[tp.k]);
+              auto full64=span[0],rem64=span[1],alignedLanes=span[2];
               int64_t relSrc =
                   leadFloats + (tp.ohLo + padH + tp.dh) * W + tp.dw;
               Value srcPtr = makeAddr(
@@ -3796,53 +3760,51 @@ struct OrderedLowerer {
     if (privatePlan && privatePlan->windowFold) {
       auto window = *privatePlan->windowFold;
       st.windowFold = window.loop;
-      st.foldedColumn = nramBuf(b.getF32Type(), tile);
-      paddedSamples = nramBuf(b.getF16Type(), tile + window.taps - 1);
-      products = nramBuf(b.getF32Type(), tile);
+      st.foldedColumn = buffer("folded");
+      paddedSamples = buffer("samples");
+      products = buffer("products");
     }
     if (privatePlan && privatePlan->pointwise) {
-      for (Value v : privatePlan->inputs)
-        rowValues[v] = nramBuf(v.getType(), tile);
-      for (Value v : privatePlan->temporaries)
-        rowValues[v] = nramBuf(v.getType(), tile);
-      rowScratch = nramBuf(b.getF32Type(), tile * privatePlan->workArrays);
+      for (auto [i,v] : llvm::enumerate(privatePlan->inputs))
+        rowValues[v] = buffer("input_"+std::to_string(i));
+      for (auto [i,v] : llvm::enumerate(privatePlan->temporaries))
+        rowValues[v] = buffer("temporary_"+std::to_string(i));
+      rowScratch = buffer("row_scratch");
     }
     if (privatePlan) {
       for (Value v : privatePlan->views)
         st.privateRows[v] =
-            nramBuf(cast<MemRefType>(v.getType()).getElementType(),
-                    dimAttr(v, "block.shape",
-                            cast<MemRefType>(v.getType()).getRank() - 1));
+            buffer("row_"+std::to_string(cast<BlockArgument>(v).getArgNumber()));
       if (privatePlan->scanWidth) {
-        st.scanOut = nramBuf(b.getI32Type(), privatePlan->scanWidth);
-        st.scanScratch = nramBuf(b.getI32Type(), privatePlan->scanWidth);
+        st.scanOut = buffer("scan");
+        st.scanScratch = buffer("scan");
       }
       if (privatePlan->k) {
-        st.selectVals = nramBuf(b.getF32Type(), privatePlan->k);
-        st.selectIdx = nramBuf(b.getI32Type(), privatePlan->k);
+        st.selectVals = buffer("selected_values");
+        st.selectIdx = buffer("selected_indices");
         st.selectWidth = privatePlan->selectionWidth;
-        st.selectScratch = nramBuf(b.getI32Type(), st.selectWidth * 3);
+        st.selectScratch = buffer("select_scratch");
       }
     }
     if (space.hasAttr("dsa.reduce_scratch")) {
-      st.poolScratch = nramBuf(b.getF32Type(), 32);
-      st.scalarOut = nramBuf(b.getF32Type(), 32);
+      st.poolScratch = buffer("pool_scratch");
+      st.scalarOut = buffer("pool_scratch");
     }
     if (memberBytes) {
-      st.storage = nramBuf(b.getI8Type(), memberBytes);
+      st.storage = buffer("members");
     }
     if (space.hasAttr("dsa.stream_scratch") && streamAttr &&
         streamAttr.getInt()) {
-      st.streambuf = nramBuf(b.getI8Type(), streamAttr.getInt());
+      st.streambuf = buffer("streams");
     }
     if (defAttr && defAttr.getInt()) {
-      st.deferred = nramBuf(b.getF32Type(), defAttr.getInt() / 4);
+      st.deferred = buffer("deferred");
     }
     if (slabBytes) {
       Type slabElem =
           cast<MemRefType>(fn.getArgument(0).getType()).getElementType();
       int64_t elemB = slabElem.getIntOrFloatBitWidth() / 8;
-      st.slabLocal = nramBuf(slabElem, slabBytes / elemB);
+      st.slabLocal = buffer("slab");
     }
     if (auto cache = space.getAttrOfType<DenseI64ArrayAttr>("dsa.cached_row")) {
       st.rowCacheView = fn.getArgument(cache[0]);
@@ -3850,14 +3812,12 @@ struct OrderedLowerer {
       for (auto i : cache.asArrayRef().drop_front(3))
         st.rowCacheOuter.push_back(bb.getArgument(i));
       if (cache[2])
-        st.rowCacheRaw = nramBuf(
-            cast<MemRefType>(st.rowCacheView.getType()).getElementType(),
-            st.rowCacheLen);
-      st.rowCacheF32 = nramBuf(b.getF32Type(), st.rowCacheLen);
+        st.rowCacheRaw = buffer("cached_raw");
+      st.rowCacheF32 = buffer("cached_f32");
     }
     if (auto pool = space.getAttrOfType<DenseI64ArrayAttr>("dsa.vector_pool")) {
       st.vecChunk = pool[0];
-      st.vecPool = nramBuf(b.getI8Type(), pool[1]);
+      st.vecPool = buffer("vector_pool");
     }
     auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
     LogicalResult status = success();
@@ -3927,7 +3887,7 @@ struct OrderedLowerer {
       if (slabBytes) {
         Value a0 = fn.getArgument(0);
         Type slabElem = cast<MemRefType>(a0.getType()).getElementType();
-        slabElems = slabBytes / (slabElem.getIntOrFloatBitWidth() / 8);
+        slabElems = buffer.size("slab");
         slabGlobal = makeAddr(
             a0, {owner}, {cI64(dimAttr(a0, "block.strides", 0))}, 0);
         memcpy1D(st.slabLocal, slabGlobal, cI64(slabElems), "GDRAM2NRAM");
@@ -4031,9 +3991,9 @@ struct OrderedLowerer {
 
   LogicalResult lowerIndexedRowAdd(const intentdsl::dsa::IndexedRowAdd &p) {
     auto elem = cast<MemRefType>(p.source.getType()).getElementType();
-    auto keys = nramBuf(b.getI32Type(), p.batch);
-    auto rows = nramBuf(elem, p.batch * p.width);
-    auto old = nramBuf(elem, p.width);
+    auto keys = buffer("keys");
+    auto rows = buffer("source_rows");
+    auto old = buffer("old_row");
     forLoop(symTaskId, symGrid, symTaskDim, [&](Value job) {
       Value first = b.create<arith::MulIOp>(loc, job, cI64(p.batch));
       Value live = b.create<arith::MinSIOp>(
@@ -4060,15 +4020,15 @@ struct OrderedLowerer {
     auto &body = space.getRegion(0).front();
     int64_t srcStride = dimAttr(p.source, "block.strides", 0);
     int64_t dstStride = dimAttr(p.destination, "block.strides", 0);
-    int64_t outRowStride = p.outBatch > 1 ? p.width : p.pitch;
+    int64_t outRowStride = buffer.extent("output_stride");
 
-    Value offBuf = nramBuf(b.getI32Type(), p.offChunk + 1);
-    Value idxBuf = nramBuf(b.getI32Type(), std::max<int64_t>(1, p.idxCap));
-    Value idxTile = nramBuf(b.getI32Type(), p.gatherBatch);
-    Value accBuf = nramBuf(b.getF32Type(), p.pitch);
+    Value offBuf = buffer("offsets");
+    Value idxBuf = buffer("index_cache");
+    Value idxTile = buffer("index_tile");
+    Value accBuf = buffer("accumulator");
     Value stageStorage =
-        nramBuf(b.getF32Type(), 2 * p.gatherBatch * p.pitch);
-    Value outStage = nramBuf(b.getF32Type(), p.outBatch * outRowStride);
+        buffer("stage");
+    Value outStage = buffer("output");
 
     if (p.width < p.pitch) {
       fillVec(stageStorage, cI64(2 * p.gatherBatch * p.pitch), cF32(0.0f));
@@ -4398,17 +4358,17 @@ struct OrderedLowerer {
     auto packAttr = space.getAttrOfType<IntegerAttr>("dsa.owner_pack");
     int64_t pack = packAttr ? packAttr.getInt() : 1;
     auto indexed = transfers == "indexed-row-add"
-                       ? intentdsl::dsa::indexedRowAdd(fn, profile)
+                       ? intentdsl::dsa::readIndexedRows(fn)
                        : std::nullopt;
     if (transfers == "indexed-row-add" && !indexed)
       return failure();
     auto segGather = transfers == "segmented-row-gather"
-                         ? intentdsl::dsa::segmentedRowGather(fn, profile)
+                         ? intentdsl::dsa::readGather(fn)
                          : std::nullopt;
     if (transfers == "segmented-row-gather" && !segGather)
       return failure();
     auto privatePlan = transfers == "private-rows"
-                           ? intentdsl::dsa::privateRows(fn, profile)
+                           ? intentdsl::dsa::readPrivateRows(fn)
                            : std::nullopt;
     if (transfers == "private-rows" && !privatePlan)
       return failure();

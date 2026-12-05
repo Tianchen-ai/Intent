@@ -131,6 +131,44 @@ LogicalResult verifyAbi(func::FuncOp fn) {
 }
 } // namespace
 
+// The storage boundary has checked the footprint. Here check only that the
+// terminal declarations implement the supplied memref types and multiplicities.
+static LogicalResult verifyBufferBindings(func::FuncOp fn) {
+  auto plan=fn->getAttrOfType<DictionaryAttr>("dsa.buffers");
+  if(!plan)return fn.emitError("missing supplied buffer types");
+  DenseMap<Attribute,int64_t> bound;
+  auto walk=fn.walk([&](Operation *op) {
+    auto name=op->getName().getStringRef();
+    StringRef space;
+    if(name=="bangc_src.nram_buffer")space="private";
+    else if(name=="bangc_src.wram_buffer")space="weights";
+    else if(name=="bangc_src.sram_buffer")space="shared";
+    else return WalkResult::advance();
+    auto role=op->getAttrOfType<StringAttr>("dsa.buffer");
+    auto attr=role?plan.getAs<TypeAttr>(role.getValue()):TypeAttr{};
+    auto type=attr?dyn_cast<MemRefType>(attr.getValue()):MemRefType{};
+    auto elements=op->getAttrOfType<IntegerAttr>("elements");
+    auto actual=dyn_cast<MemRefType>(op->getResult(0).getType());
+    if(!type || type.getRank()!=2 || !actual || !elements ||
+       type.getMemorySpace()!=StringAttr::get(fn.getContext(),space) ||
+       elements.getInt()!=type.getDimSize(1) ||
+       !(actual.getElementType()==type.getElementType() ||
+         (isa<IntegerType>(actual.getElementType()) && isa<IntegerType>(type.getElementType()) &&
+          actual.getElementTypeBitWidth()==type.getElementTypeBitWidth())) ||
+       ++bound[role]>type.getDimSize(0)) {
+      op->emitError("declaration disagrees with supplied buffer ")<<role;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if(walk.wasInterrupted())return failure();
+  for(auto entry:plan) {
+    auto type=cast<MemRefType>(cast<TypeAttr>(entry.getValue()).getValue());
+    if(bound.lookup(entry.getName())!=type.getDimSize(0))
+      return fn.emitError("missing declaration of supplied buffer ")<<entry.getName();
+  }
+  return success();
+}
 LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
   auto funcs = m.getOps<func::FuncOp>();
   if (!llvm::hasSingleElement(funcs))
@@ -143,25 +181,15 @@ LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
           fn->getAttrOfType<StringAttr>("block.topology"),
           fn->getAttrOfType<DenseI64ArrayAttr>("block.guard"), profile))
     return fn.emitError() << llvm::toString(std::move(err));
-  auto capacity = profile.services.get<intentdsl::dsa::LocalSupply>();
   auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
   bool isLibRow = layout && layout.contains("library_impl");
-  if (!capacity || !layout || !layout.getAs<ArrayAttr>("rows") ||
+  if (!layout || !layout.getAs<ArrayAttr>("rows") ||
       layout.getAs<ArrayAttr>("rows").empty() ||
       fn->getAttrOfType<StringAttr>("bangc.space") !=
           (isLibRow ? "external.cnnl" : "private.nram") ||
       fn->getAttrOfType<StringAttr>("bangc.participant") !=
           (isLibRow ? "host-queue" : "block"))
     return fn.emitError("missing private NRAM layout or participant mapping");
-  for (auto a : fn->getAttrOfType<ArrayAttr>("block.configs")) {
-    unsigned tasks = 0;
-    if (cast<DictionaryAttr>(a)
-            .getAs<StringAttr>("payload")
-            .getValue()
-            .getAsInteger(10, tasks) ||
-        !tasks || tasks > capacity->consumers)
-      return fn.emitError("row exceeds available physical participants");
-  }
   if (fn.empty() || !llvm::hasSingleElement(fn.getBody()) ||
       fn.front().getOperations().size() != 2)
     return fn.emitError("expected lowered bangc_src.row_program and return");
@@ -180,20 +208,7 @@ LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
     return fn.emitError(
         "BANG C package disagrees with verified ABI or specialization rows");
 
-  int64_t reserved = 0;
-  for (auto attr : layout.getAs<ArrayAttr>("rows")) {
-    auto row = dyn_cast<DictionaryAttr>(attr);
-    auto bytes = row ? row.getAs<IntegerAttr>("bytes") : IntegerAttr{};
-    if (!bytes || bytes.getInt() < 0)
-      return fn.emitError("invalid row allocation");
-    reserved = std::max(reserved, bytes.getInt());
-  }
-  int64_t available = std::min(capacity->budget, capacity->capacity) - reserved;
-  if (available < 0)
-    return fn.emitError("row allocation exceeds private NRAM budget");
-
-  auto matrixStorage = profile.services.get<intentdsl::dsa::MatrixStorage>();
-  int64_t freeWram = matrixStorage ? matrixStorage->wramBytes : 0;
+  if (failed(verifyBufferBindings(fn))) return failure();
   compilerinfra::IntegerRangeContext rangeCtx(fn.getOperation());
   std::set<std::string> declaredResources, requiredResources;
   bool walkFailed = m.walk([&](Operation *op) {
@@ -205,36 +220,6 @@ LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
                          return WalkResult::interrupt();
                        }
                        auto fullName = op->getName().getStringRef();
-                       if (fullName == "bangc_src.wram_buffer") {
-                         auto n = op->getAttrOfType<IntegerAttr>("elements")
-                                      .getInt();
-                         auto bytes =
-                             cast<MemRefType>(op->getResult(0).getType())
-                                 .getElementTypeBitWidth() /
-                             8;
-                         if (bytes <= 0 || n <= 0 || n > freeWram / bytes) {
-                           op->emitError(
-                               "row filters exceed private WRAM capacity");
-                           return WalkResult::interrupt();
-                         }
-                         freeWram -= n * bytes;
-                       }
-                       if (fullName == "bangc_src.nram_buffer") {
-                         auto elements =
-                             op->getAttrOfType<IntegerAttr>("elements").getInt();
-                         auto type = cast<MemRefType>(op->getResult(0).getType());
-                         auto bytes =
-                             llvm::divideCeil(type.getElementTypeBitWidth(), 8u);
-                         if (elements <= 0 || elements > available / bytes) {
-                           op->emitError("row buffer exceeds private NRAM budget");
-                           return WalkResult::interrupt();
-                         }
-                         available -= llvm::alignTo(elements * bytes, capacity->alignment);
-                         if (available < 0) {
-                           op->emitError("aligned row buffers exceed private NRAM budget");
-                           return WalkResult::interrupt();
-                         }
-                       }
                        if (fullName == "bangc_src.address") {
                          auto bits = op->getAttrOfType<IntegerAttr>("index_bits");
                          if (!bits ||
@@ -309,19 +294,12 @@ LogicalResult verifyCallableMatrix(ModuleOp m, const TargetProfile &profile) {
   auto extents = prog.getAttrOfType<DenseI64ArrayAttr>("extents");
   auto tasks = prog.getAttrOfType<IntegerAttr>("participants");
   auto scratch = prog.getAttrOfType<IntegerAttr>("scratch_bytes");
-  auto capacity = profile.services.get<intentdsl::dsa::LocalSupply>();
   if (!bm || !bn || !bk || !extents || extents.size() != 4 || !tasks ||
-      !scratch || !capacity || tasks.getInt() < 1 ||
-      tasks.getInt() > capacity->consumers ||
-      scratch.getInt() > std::min(capacity->budget, capacity->capacity))
-    return prog.emitError("invalid matrix tile, participants or NRAM budget");
+      !scratch || tasks.getInt() < 1 || scratch.getInt()<0)
+    return prog.emitError("invalid matrix tile or launch parameters");
 
-  auto ms = profile.services.get<intentdsl::dsa::MatrixStorage>();
-  int64_t wramLimit = ms ? ms->wramBytes : 0;
-  int64_t sramLimit = ms ? ms->sramBytes : 0;
-
+  if (failed(verifyBufferBindings(fn)))return failure();
   compilerinfra::IntegerRangeContext rangeCtx(fn.getOperation());
-  int64_t totalNram = 0, totalWram = 0, totalSram = 0;
   std::set<std::string> declaredResources, requiredResources;
   bool walkFailed = m.walk([&](Operation *op) {
                        auto ns = op->getName().getDialectNamespace();
@@ -332,41 +310,6 @@ LogicalResult verifyCallableMatrix(ModuleOp m, const TargetProfile &profile) {
                          return WalkResult::interrupt();
                        }
                        auto fullName = op->getName().getStringRef();
-                       if (fullName == "bangc_src.nram_buffer") {
-                         auto elems =
-                             op->getAttrOfType<IntegerAttr>("elements");
-                         auto ty =
-                             dyn_cast<MemRefType>(op->getResult(0).getType());
-                         if (!elems || !ty)
-                           return WalkResult::interrupt();
-                         int64_t elemB =
-                             llvm::divideCeil(ty.getElementTypeBitWidth(), 8u);
-                         totalNram +=
-                             llvm::alignTo(elems.getInt() * elemB, 128);
-                       }
-                       if (fullName == "bangc_src.wram_buffer") {
-                         auto elems =
-                             op->getAttrOfType<IntegerAttr>("elements");
-                         auto ty =
-                             dyn_cast<MemRefType>(op->getResult(0).getType());
-                         if (!elems || !ty)
-                           return WalkResult::interrupt();
-                         int64_t elemB =
-                             llvm::divideCeil(ty.getElementTypeBitWidth(), 8u);
-                         totalWram += elems.getInt() * elemB;
-                       }
-                       if (fullName == "bangc_src.sram_buffer") {
-                         auto elems =
-                             op->getAttrOfType<IntegerAttr>("elements");
-                         auto ty =
-                             dyn_cast<MemRefType>(op->getResult(0).getType());
-                         if (!elems || !ty)
-                           return WalkResult::interrupt();
-                         int64_t elemB =
-                             llvm::divideCeil(ty.getElementTypeBitWidth(), 8u);
-                         totalSram +=
-                             llvm::alignTo(elems.getInt() * elemB, 128);
-                       }
                        if (fullName == "bangc_src.address") {
                          auto bits =
                              op->getAttrOfType<IntegerAttr>("index_bits");
@@ -409,12 +352,6 @@ LogicalResult verifyCallableMatrix(ModuleOp m, const TargetProfile &profile) {
   if (walkFailed)
     return failure();
 
-  if (totalNram > std::min(capacity->budget, capacity->capacity))
-    return prog.emitError("matrix NRAM buffers exceed private capacity");
-  if (totalWram > 0 && wramLimit > 0 && totalWram > wramLimit)
-    return prog.emitError("matrix WRAM buffers exceed filter capacity");
-  if (totalSram > 0 && (sramLimit <= 0 || totalSram > sramLimit))
-    return prog.emitError("matrix SRAM buffers exceed cluster capacity");
   if (declaredResources != requiredResources)
     return prog.emitError(
         "runtime_source declarations disagree with bound implementations");
@@ -480,20 +417,14 @@ LogicalResult verifyCallableOrdered(ModuleOp m, const TargetProfile &profile) {
   auto owners = prog.getAttrOfType<IntegerAttr>("owners");
   auto tasks = prog.getAttrOfType<IntegerAttr>("participants");
   auto ownerBytes = prog.getAttrOfType<IntegerAttr>("owner_bytes");
-  auto capacity = profile.services.get<intentdsl::dsa::LocalSupply>();
-  if (!tile || !owners || !tasks || !ownerBytes || !capacity ||
+  if (!tile || !owners || !tasks || !ownerBytes ||
       tile.getInt() < 1 || owners.getInt() < 0 || tasks.getInt() < 1 ||
-      tasks.getInt() > capacity->consumers || ownerBytes.getInt() < 0 ||
-      ownerBytes.getInt() > std::min(capacity->budget, capacity->capacity))
+      ownerBytes.getInt() < 0)
     return prog.emitError(
-        "invalid ordered owner tile, participants or slab capacity");
+        "invalid ordered owner launch parameters");
 
-  auto ms = profile.services.get<intentdsl::dsa::MatrixStorage>();
-  int64_t wramLimit = ms ? ms->wramBytes : 0;
-  int64_t sramLimit = ms ? ms->sramBytes : 0;
-
+  if (failed(verifyBufferBindings(fn)))return failure();
   compilerinfra::IntegerRangeContext rangeCtx(fn.getOperation());
-  int64_t totalNram = 0, totalWram = 0, totalSram = 0;
   std::set<std::string> declaredResources, requiredResources;
   bool walkFailed = m.walk([&](Operation *op) {
                        auto ns = op->getName().getDialectNamespace();
@@ -504,41 +435,6 @@ LogicalResult verifyCallableOrdered(ModuleOp m, const TargetProfile &profile) {
                          return WalkResult::interrupt();
                        }
                        auto fullName = op->getName().getStringRef();
-                       if (fullName == "bangc_src.nram_buffer") {
-                         auto elems =
-                             op->getAttrOfType<IntegerAttr>("elements");
-                         auto ty =
-                             dyn_cast<MemRefType>(op->getResult(0).getType());
-                         if (!elems || !ty)
-                           return WalkResult::interrupt();
-                         int64_t elemB =
-                             llvm::divideCeil(ty.getElementTypeBitWidth(), 8u);
-                         totalNram +=
-                             llvm::alignTo(elems.getInt() * elemB, 128);
-                       }
-                       if (fullName == "bangc_src.wram_buffer") {
-                         auto elems =
-                             op->getAttrOfType<IntegerAttr>("elements");
-                         auto ty =
-                             dyn_cast<MemRefType>(op->getResult(0).getType());
-                         if (!elems || !ty)
-                           return WalkResult::interrupt();
-                         int64_t elemB =
-                             llvm::divideCeil(ty.getElementTypeBitWidth(), 8u);
-                         totalWram += elems.getInt() * elemB;
-                       }
-                       if (fullName == "bangc_src.sram_buffer") {
-                         auto elems =
-                             op->getAttrOfType<IntegerAttr>("elements");
-                         auto ty =
-                             dyn_cast<MemRefType>(op->getResult(0).getType());
-                         if (!elems || !ty)
-                           return WalkResult::interrupt();
-                         int64_t elemB =
-                             llvm::divideCeil(ty.getElementTypeBitWidth(), 8u);
-                         totalSram +=
-                             llvm::alignTo(elems.getInt() * elemB, 128);
-                       }
                        if (fullName == "bangc_src.address") {
                          auto bits =
                              op->getAttrOfType<IntegerAttr>("index_bits");
@@ -581,12 +477,6 @@ LogicalResult verifyCallableOrdered(ModuleOp m, const TargetProfile &profile) {
   if (walkFailed)
     return failure();
 
-  if (totalNram > std::min(capacity->budget, capacity->capacity))
-    return prog.emitError("ordered NRAM buffers exceed private capacity");
-  if (totalWram > 0 && wramLimit > 0 && totalWram > wramLimit)
-    return prog.emitError("ordered WRAM buffers exceed filter capacity");
-  if (totalSram > 0 && (sramLimit <= 0 || totalSram > sramLimit))
-    return prog.emitError("ordered SRAM buffers exceed cluster capacity");
   if (declaredResources != requiredResources)
     return prog.emitError(
         "runtime_source declarations disagree with bound implementations");

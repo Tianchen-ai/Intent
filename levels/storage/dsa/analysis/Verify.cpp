@@ -486,9 +486,19 @@ LogicalResult verifyLocalCapacity(func::FuncOp fn,const compilerinfra::TargetPro
   int64_t nram=std::min(caps->budget,caps->capacity), wram=ms?ms->wramBytes:0, sram=ms?ms->sramBytes:0;
   // Row configurations share a single dynamically pitched arena. Reserve its largest specialization.
   if(auto layout=fn->getAttrOfType<DictionaryAttr>("dsa.layout")) {
+  for (auto a : fn->getAttrOfType<ArrayAttr>("block.configs")) {
+    unsigned tasks = 0;
+    if (cast<DictionaryAttr>(a)
+            .getAs<StringAttr>("payload")
+            .getValue()
+            .getAsInteger(10, tasks) ||
+        !tasks || tasks > caps->consumers)
+      return fn.emitError("row exceeds available physical participants");
+  }
     int64_t peak=0;
     for(auto item:layout.getAs<ArrayAttr>("rows")){
-      auto row=cast<DictionaryAttr>(item);
+      auto row=dyn_cast<DictionaryAttr>(item);
+      if(!row)return fn.emitError("invalid row configuration");
       auto bytes=row.getAs<IntegerAttr>("bytes");
       if(!bytes || bytes.getInt()<0 || bytes.getInt()>nram)return fn.emitError("invalid row storage reservation");
       peak=std::max(peak,bytes.getInt());

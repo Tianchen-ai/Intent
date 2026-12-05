@@ -21,6 +21,7 @@ struct LocalSupply {
                                    mlir::DictionaryAttr) = nullptr;
   bool (*streamComparison)(mlir::arith::CmpFPredicate) = nullptr;
 };
+mlir::LogicalResult bindRowTransfers(mlir::func::FuncOp,const CallFacts &,bool install);
 mlir::LogicalResult rowSweeps(mlir::func::FuncOp, const intentdsl::CallFacts &,
                               bool install);
 mlir::LogicalResult rowSchedule(mlir::func::FuncOp,

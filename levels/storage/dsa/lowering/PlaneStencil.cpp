@@ -529,6 +529,7 @@ LogicalResult scheduleOwners(func::FuncOp fn,
                          : std::nullopt;
   if (transfers == "private-rows" && !privatePlan)
     return space.emitError("invalid bound owner program");
+  if(failed(bindOwnerAccesses(fn,privatePlan,segGather,indexed,install)))return failure();
   bool isGeneral = transfers != "panel-fold" && pack <= 1 && !stencilPlan;
   int64_t stencilTile = stencilPlan ? stencilPlan->H * stencilPlan->W : 1;
   int64_t launchTile =

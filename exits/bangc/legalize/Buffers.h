@@ -11,6 +11,8 @@ public:
     return t ? mlir::cast<mlir::MemRefType>(t.getValue()): mlir::MemRefType{};
   }
   int64_t size(llvm::StringRef name) const {return type(name).getDimSize(1);}
+  mlir::ArrayAttr list(llvm::StringRef name) const {return fn->getAttrOfType<mlir::DictionaryAttr>("dsa.storage_layout").getAs<mlir::ArrayAttr>(name);}
+  mlir::DenseI64ArrayAttr array(llvm::StringRef name) const {return fn->getAttrOfType<mlir::DictionaryAttr>("dsa.storage_layout").getAs<mlir::DenseI64ArrayAttr>(name);}
   int64_t extent(llvm::StringRef name) const {
     return fn->getAttrOfType<mlir::DictionaryAttr>("dsa.storage_layout").getAs<mlir::IntegerAttr>(name).getInt();
   }
