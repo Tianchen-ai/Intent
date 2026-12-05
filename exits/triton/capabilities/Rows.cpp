@@ -24,6 +24,8 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
     return std::move(err);
   auto caps = std::make_shared<intentdsl::RowCapacity>();
   caps->onlineRowReductions = true;
+  caps->maxColumnPanel=256;
+  caps->maxKeyPanel=8192;
   caps->binary64RowReductions = true;
   caps->globalAtomicBins=true;
   auto matrix=intentdsl::block::cudaMatrixTarget("exits/triton",options,intentdsl::block::MatrixTarget::ScaledAccess::MaskedTiles,target->scaledMma,true);
@@ -126,7 +128,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
                   /*scatterPanelWidth=*/*arch == 90 ? 32 : 64,
                   /*histogramPanelWidth=*/residentEl * 2,
                   /*minHistogramPanelWidth=*/64,
-                  /*sortPanelWidth=*/*warp * *warp, /*minimumMatrixRows=*/16})))
+                  /*sortPanelWidth=*/*warp * *warp, /*minimumMatrixRows=*/16, /*mappedPanelProducts=*/true, /*scalarizeMaskedCAS=*/true})))
     return err;
   std::string cal = options.getString("calibration")
                         .value_or(*arch == 90 ? "sm90" : "sm120")

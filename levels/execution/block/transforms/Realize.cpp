@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/KeyReduction.h"
 #include "intentdsl/levels/algorithm/kir/ir/Permutation.h"
@@ -294,8 +295,16 @@ private:
                          vector(rw.getI32Type(),2),op->getAttrs())->getResult(0);
       if(n=="count_keys"){
         fragment.getDefiningOp()->setAttr("bin_mode",binMode);
-        if(keyPanel)fragment.getDefiningOp()->setAttr("native_panel",keyPanel);
       }
+      bool keys=n=="count_keys";
+      auto *caps=profile.services.get<intentdsl::RowCapacity>();
+      auto panel=keys ? keyPanel:IntegerAttr{};
+      if(!panel && caps){
+        auto count=op->getAttrOfType<IntegerAttr>(keys?"span":"extent");
+        auto width=caps->panelWidth(keys,count.getInt());
+        if(width)panel=rw.getI64IntegerAttr(width);
+      }
+      if(panel)fragment.getDefiningOp()->setAttr("native_panel",panel);
       local.map(v,fragment);return fragment;
     }
     if (n == "field") {

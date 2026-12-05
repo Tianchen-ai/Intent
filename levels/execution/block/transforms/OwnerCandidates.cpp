@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
 #include "intentdsl/levels/execution/block/ir/MappedProduct.h"
@@ -60,7 +61,8 @@ void registerOwnerCandidates(Unit &u) {
     if (!tiles.empty()) space.setAttr("block.paired_tiles", b.getArrayAttr(tiles));
   });
   add("encoded-panels", [](Operation &space, const TargetProfile &p, Builder &b) {
-    if ((p.name == "triton" || p.name == "cutile") &&
+    auto machine=p.services.get<OwnerMachine>();
+    if (machine && machine->mappedPanelProducts &&
         space.getName().getStringRef() == "block.owner_space" &&
         mappedProduct(&space, p.services.get<intentdsl::CallFacts>()))
       space.setAttr("block.mapped_panel", b.getUnitAttr());

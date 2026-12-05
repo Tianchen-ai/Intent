@@ -389,13 +389,6 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
         s.addAttribute("ct_src.panel_tma", b.getUnitAttr());
       if (ownerRectPermitsTma(op,fn,facts,tma))
         s.addAttribute("ct_src.owner_tma",b.getUnitAttr());
-      if (code == "sum_columns") {
-        auto extent = op->getAttrOfType<IntegerAttr>("extent").getInt();
-        s.addAttribute(
-            "native_panel",
-            b.getI64IntegerAttr(std::min<uint64_t>(
-                256, llvm::PowerOf2Ceil(std::max<int64_t>(1, extent)))));
-      }
       if (slab && rectangularSlab(op, fn)) {
         s.addAttribute("ct_src.rectangular", b.getUnitAttr());
         bool bcast = code == "load" && broadcastInner(op->getOperand(0), fn);
@@ -799,7 +792,6 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
       fn.walk<WalkOrder::PostOrder>([](Operation *op){
         if(op->getName().getDialectNamespace()!="ct_src") return;
         auto n=op->getName().stripDialect();
-        if(n=="key_counts" && !op->hasAttr("native_panel"))op->setAttr("native_panel",Builder(op->getContext()).getI64IntegerAttr(64));
         if(n=="indexed_tile_read" || n=="fill_ranges_at" || n=="segment_fold" || n=="segment_size" || n=="scatter_fragment" ||
            n=="sum_columns" || n=="key_counts" || n=="publish_offsets" || n=="stripe_loop")
           intentdsl::block::expandRowOperation(*op,"exits/cutile",false);
@@ -1659,15 +1651,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
              ind.getOwner()->getParentOp()->getName().getStringRef() ==
                  "ct_src.tiles"));
     }
-    if (ok && n == "sum_columns") {
-      auto panel = op->getAttrOfType<IntegerAttr>("native_panel");
-      auto extent = op->getAttrOfType<IntegerAttr>("extent");
-      int64_t expected = extent ? int64_t(std::min<uint64_t>(
-                                      256, llvm::PowerOf2Ceil(std::max<int64_t>(
-                                               1, extent.getInt()))))
-                                : 0;
-      ok = !callable && panel && panel.getInt() == expected;
-    }
+    if(ok && n=="sum_columns")ok=!callable;
     if (ok && n == "stripe_loop")
       ok = !callable;
     if (ok && (n == "stripe_tile_load" || n == "stripe_tile_store" ||

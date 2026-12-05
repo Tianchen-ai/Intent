@@ -26,7 +26,7 @@ StringRef scaleMode(Operation &dot,const MatrixTarget &caps) {
   if(kir::requiresSourceDot(&dot,lhs))return "float32";
   return caps.nativeScaledDot && (caps.mixedScaledDot || lhs==getElementTypeOrSelf(dot.getOperand(2))) ? "mx":"bf16";
 }
-LogicalResult groups(MatrixAccess &p,const MatrixTarget &caps,bool install){
+LogicalResult panelLayout(MatrixAccess &p,const MatrixTarget &caps,bool install){
   auto kind=p.dot.getName().stripDialect();
   if(kind=="contract"){
     for(bool left:{true,false}){
@@ -62,11 +62,11 @@ LogicalResult groups(MatrixAccess &p,const MatrixTarget &caps,bool install){
   return success();
 }
 }
-void planScaledPanels(func::FuncOp fn,const MatrixTarget &caps) {
-  if(caps.scaledAccess==MatrixTarget::ScaledAccess::None)return;
+LogicalResult planMatrixPanels(func::FuncOp fn,const MatrixTarget &caps) {
+  if(caps.scaledAccess==MatrixTarget::ScaledAccess::None)return success();
   MatrixAccess p(fn);
-  (void)groups(p,caps,true);
-  if(p.dot.getName().stripDialect()!="scaled_contract")return;
+  if(failed(panelLayout(p,caps,true)))return failure();
+  if(p.dot.getName().stripDialect()!="scaled_contract")return success();
   OpBuilder b(&p.dot);
   OperationState s(p.dot.getLoc(),"block.scale_dispatch");
   s.addOperands({p.dot.getOperand(1),kir::RightScale(p.dot).view});
@@ -74,6 +74,7 @@ void planScaledPanels(func::FuncOp fn,const MatrixTarget &caps) {
   s.addAttribute("on_match",b.getStringAttr(scaleMode(p.dot,caps)));
   s.addAttribute("otherwise",b.getStringAttr("float32"));
   b.create(s);
+  return success();
 }
 LogicalResult verifyScaleDispatch(func::FuncOp fn,const compilerinfra::TargetProfile &p,StringRef ns){
   auto *caps=p.services.get<MatrixTarget>();
@@ -90,6 +91,6 @@ LogicalResult verifyScaleDispatch(func::FuncOp fn,const compilerinfra::TargetPro
   if(failed(scaled?verifyTiledMatrix(fn,p,ns,check):verifyTiledMatrix(fn,p,ns)))return failure();
   if(!enabled)return success();
   MatrixAccess a(fn);
-  return groups(a,*caps,false);
+  return panelLayout(a,*caps,false);
 }
 } // namespace intentdsl::block

@@ -3133,8 +3133,8 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
       SmallVector<int64_t> axes(rank,0);
       SmallVector<Value> args{base,address(base,coords,axes),mask};
       for(unsigned i=1+rank;i<op.getNumOperands();++i)args.push_back(broadcast(arg(i),i32));
-      if(unit=="exits/triton" && op.getAttrOfType<StringAttr>("kind")=="compare_exchange"){
-        // tl.atomic_cas has no mask. Issue one native scalar CAS per live
+      if(op.hasAttr("block.scalar_cas")){
+        // The native compare-exchange has no lane predicate. Issue one native scalar CAS per live
         // logical lane, including partial tiles and divergent conditionals.
         Value laneIds=lanes(rows),zero=b.create<arith::ConstantIntOp>(loc,0,32);
         auto serial=b.create<scf::ForOp>(loc,integer(0),integer(rows),integer(1),ValueRange{broadcast(zero,i32)});
@@ -3151,7 +3151,11 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
         b.setInsertionPointAfter(branch);
         b.create<scf::YieldOp>(loc,select(lane,broadcast(branch.getResult(0),i32),serial.getRegionIterArgs()[0]));
         v=serial.getResult(0);
-      }else v=this->op("tile_atomic_value",args,i32,{b.getNamedAttr("kind",op.getAttr("kind")),b.getNamedAttr("ordering",op.getAttr("ordering"))})->getResult(0);
+      }else{
+        auto *rmw=this->op("tile_atomic_value",args,i32,{b.getNamedAttr("kind",op.getAttr("block.atomic_method")),b.getNamedAttr("ordering",op.getAttr("ordering"))});
+        if(op.hasAttr("block.zero_update"))rmw->setAttr("zero_update",b.getUnitAttr());
+        v=rmw->getResult(0);
+      }
     } else if (isa<memref::LoadOp, memref::StoreOp>(op)) {
       bool w = isa<memref::StoreOp>(op);
       auto base = arg(w ? 1 : 0);
@@ -3212,10 +3216,9 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
 
 LogicalResult OwnerTiles::build() {
   Value blockId = pid(0);
-  if ((unit == "exits/triton" || unit == "exits/cutile") && logical >= 256) {
-    if (auto product = mappedProduct(&space, nullptr); space.hasAttr("block.mapped_panel") && product && product->tile(logical).first) {
-      auto [bm, bn] = product->tile(logical);
-      constexpr int64_t bk = 32;
+  if(auto tile=space.getAttrOfType<DenseI64ArrayAttr>("block.product_tile")) {
+    if (auto product = mappedProduct(&space,nullptr)){
+      int64_t bm=tile[0],bn=tile[1],bk=tile[2];
       auto cols = integer(product->n / bn);
       Value row = stepped(b.create<arith::MulIOp>(loc, b.create<arith::DivUIOp>(loc, blockId, cols), integer(bm)), bm);
       Value col = stepped(b.create<arith::MulIOp>(loc, b.create<arith::RemUIOp>(loc, blockId, cols), integer(bn)), bn);

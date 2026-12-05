@@ -47,7 +47,7 @@ capabilities(const llvm::json::Object &options) {
                   /*scatterPanelWidth=*/64,
                   /*histogramPanelWidth=*/residentEl * 2,
                   /*minHistogramPanelWidth=*/64,
-                  /*sortPanelWidth=*/warpSize * 16, /*minimumMatrixRows=*/16})))
+                  /*sortPanelWidth=*/warpSize * 16, /*minimumMatrixRows=*/16, /*mappedPanelProducts=*/true, /*scalarizeMaskedCAS=*/false})))
     return err;
   std::string cal = options.getString("calibration")
                         .value_or(*architecture == 90 ? "sm90" : "sm120")
@@ -60,6 +60,8 @@ capabilities(const llvm::json::Object &options) {
     return e;
   auto table = std::make_shared<intentdsl::RowCapacity>();
   table->onlineRowReductions = true;
+  table->maxColumnPanel=256;
+  table->fixedKeyPanel=64;
   table->storeSectorBytes = 32;
   table->globalAtomicBins=true;
   auto matrix=intentdsl::block::cudaMatrixTarget("exits/cutile",options,intentdsl::block::MatrixTarget::ScaledAccess::CompleteArrays,indices->scaledMma,false);

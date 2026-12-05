@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/TileExpressions.h"
 #include "intentdsl/levels/execution/block/ir/TileControl.h"
 #include "../ir/TileShape.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
@@ -50,18 +51,7 @@ bool viewHasFastMath(const LocalOpView &v, arith::FastMathFlags req) {
 TerminalPrinter tilePrinter() {
   TerminalPrinter p;
   registerColumnRules(p);
-  auto leaf = [&](StringRef name, auto rule) {
-    p.operations[name.str()] = PrintRule::local(
-        [rule](const LocalOpView &view, PrintPoint at, PrintContext &c) {
-          if (at != PrintPoint::Enter)
-            return llvm::Error::success();
-          auto expr = rule(view);
-          if (!expr.empty())
-            c.line(view.numResults() ? view.result(0).str() + " = " + expr
-                                     : expr);
-          return llvm::Error::success();
-        });
-  };
+  intentdsl::block::TileExpressions leaf{p};
 
   // Declarative templates
   p.operations["triton_src.tile_program"] = PrintRule::format("");
@@ -220,8 +210,8 @@ TerminalPrinter tilePrinter() {
     auto order=v.attrOfType<StringAttr>("ordering").getValue().str();
     std::string ptr=(v.operand(0)+"+"+v.operand(1)).str(),mask=v.operand(2).str();
 
-    StringRef fn=kind=="load"?"add":(kind=="store"||kind=="exchange")?"xchg":kind;
-    return "tl.atomic_"+fn.str()+"("+ptr+","+(kind=="load"?"0":v.operand(3).str())+",mask="+mask+",sem='"+order+"',scope='gpu')";
+    StringRef fn=kind=="exchange"?"xchg":kind;
+    return "tl.atomic_"+fn.str()+"("+ptr+","+(v.attr("zero_update")?"0":v.operand(3).str())+",mask="+mask+",sem='"+order+"',scope='gpu')";
   });
   leaf("triton_src.tile_atomic_add", [](const LocalOpView &v) {
     return ("tl.atomic_add(" + v.operand(0) + "+" + v.operand(1) + "," +
@@ -311,8 +301,6 @@ TerminalPrinter tilePrinter() {
   });
   for (auto [name, token] : {std::pair{"arith.muli", "*"},
                              {"arith.addi", "+"},
-                             {"arith.divui", "//"},
-                             {"arith.remui", "%"},
                              {"arith.mulf", "*"},
                              {"arith.divf", "/"},
                              {"arith.subf", "-"},
@@ -331,30 +319,6 @@ TerminalPrinter tilePrinter() {
                llvm::join(v.operands(), ",") + ")";
       return (v.operand(0) + token + v.operand(1)).str();
     });
-  leaf("arith.cmpi", [](const LocalOpView &v) {
-    auto raw = v.attrOfType<IntegerAttr>("predicate").getValue().getZExtValue();
-    auto pred = arith::symbolizeCmpIPredicate(raw).value_or(
-        arith::CmpIPredicate::slt);
-    auto token = pred == arith::CmpIPredicate::sge   ? ">="
-                 : pred == arith::CmpIPredicate::sle ? "<="
-                 : pred == arith::CmpIPredicate::sgt ? ">"
-                 : pred == arith::CmpIPredicate::eq  ? "=="
-                 : pred == arith::CmpIPredicate::ne  ? "!="
-                                                     : "<";
-    return (v.operand(0) + token + v.operand(1)).str();
-  });
-  leaf("arith.cmpf", [](const LocalOpView &v) {
-    auto raw = v.attrOfType<IntegerAttr>("predicate").getValue().getZExtValue();
-    auto pred = arith::symbolizeCmpFPredicate(raw).value_or(
-        arith::CmpFPredicate::UNE);
-    auto token = pred == arith::CmpFPredicate::OEQ   ? "=="
-                 : pred == arith::CmpFPredicate::OGT ? ">"
-                 : pred == arith::CmpFPredicate::OGE ? ">="
-                 : pred == arith::CmpFPredicate::OLT ? "<"
-                 : pred == arith::CmpFPredicate::OLE ? "<="
-                                                     : "!=";
-    return (v.operand(0) + token + v.operand(1)).str();
-  });
   leaf("math.sqrt", [](const LocalOpView &v) {
     return (viewHasFastMath(v, arith::FastMathFlags::afn) &&
                     !v.attr("triton_src.round_nearest")
@@ -370,27 +334,7 @@ TerminalPrinter tilePrinter() {
       return ("tl.cast(" + v.operand(0) + "," + dtype(v.resultType(0)) + ")")
           .str();
     });
-  // arith integers are signless. Interpret the source bit pattern at its
-  // declared width before zero extending or applying unsigned operators.
-  auto unsignedType = [](Type t) {
-    auto elem=getElementTypeOrSelf(t);
-    if(elem.isInteger(1)) return std::string("tl.int1");
-    return std::string("tl.uint")+std::to_string(elem.isIndex()?64:elem.getIntOrFloatBitWidth());
-  };
-  leaf("arith.extui",[unsignedType](const LocalOpView &v){
-    return "tl.cast(tl.cast("+v.operand(0).str()+","+unsignedType(v.operandType(0))+"),"+dtype(v.resultType(0))+")";
-  });
-  leaf("arith.uitofp",[unsignedType](const LocalOpView &v){
-    auto elem = getElementTypeOrSelf(v.operandType(0));
-    std::string u = elem.isInteger(1) ? "tl.uint8" : unsignedType(v.operandType(0));
-    return "tl.cast(tl.cast("+v.operand(0).str()+","+u+"),"+dtype(v.resultType(0))+")";
-  });
-  for (auto [name,tok]:{std::pair{"arith.divui","//"},{"arith.remui","%"},{"arith.shrui",">>"}}) {
-    leaf(name,[tok,unsignedType](const LocalOpView &v) {
-      auto u=unsignedType(v.operandType(0));
-      return "tl.cast((tl.cast("+v.operand(0).str()+","+u+")"+tok+"tl.cast("+v.operand(1).str()+","+u+")),"+dtype(v.resultType(0))+")";
-    });
-  }
+  intentdsl::block::registerTileArithmetic(leaf,{"tl.cast","tl.uint","tl.int1",dtype});
   p.operations["arith.divsi"] = PrintRule::format("$r0 = $0//$1");
   leaf("arith.bitcast", [](const LocalOpView &v) {
     return ("tl.cast(" + v.operand(0) + "," + dtype(v.resultType(0)) + ",bitcast=True)").str();
@@ -481,7 +425,7 @@ TerminalPrinter tritonPrinter() {
                               {"relaxed", "acquire", "release", "acq_rel"});
   printer.allowEnumStringAttr(
       "triton_src.tile_atomic_value", "kind",
-      {"add", "store", "load", "compare_exchange", "exchange", "and", "or",
+      {"add", "compare_exchange", "exchange", "and", "or",
        "xor", "min", "max"});
   printer.allowEnumStringAttr("triton_src.tile_atomic_value", "ordering",
                               {"relaxed", "acquire", "release", "acq_rel"});
