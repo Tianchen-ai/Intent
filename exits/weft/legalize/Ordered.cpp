@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "Ordered.h"
 #include "../ir/WeftTypes.h"
 #include "Arithmetic.h"
@@ -5330,14 +5331,12 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   makeOp(b, loc, "end");
   b.setInsertionPoint(hFnBb.getTerminator());
 
-  auto hConst = [&](int64_t v) -> Value {
-    return b.create<arith::ConstantIndexOp>(loc, v);
-  };
-  Value z0 = hConst(0), c1 = hConst(1);
-  Value countVal = hConst(owners), tileVal = hConst(hostGrain);
+  intentdsl::cpu::HostBuilder host(b, loc, "weft_host");
+  Value z0 = host.index(0), c1 = host.index(1);
+  Value countVal = host.index(owners), tileVal = host.index(hostGrain);
   bool dynamic = lowerer.anyTightenedCausalLoop;
   Value chunksVal =
-      dynamic ? hConst((owners + hostGrain - 1) / hostGrain) : Value{};
+      dynamic ? host.index((owners + hostGrain - 1) / hostGrain) : Value{};
   Value parallelIf = b.create<arith::AndIOp>(
       loc, b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, workersVal, c1),
       dynamic ? b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt,
@@ -5436,7 +5435,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     auto dims = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "cpu.shape");
     callAttrs.push_back(
         b.getNamedAttr("finite_slot", b.getI64IntegerAttr(slot)));
-    callOps.push_back(hConst(dims[dims.size() - 2]));
+    callOps.push_back(host.index(dims[dims.size() - 2]));
   }
   for (auto [sIdx, dIdx] : stridedArgIndices)
     callOps.push_back(slotStrideArgs[sIdx][dIdx]);

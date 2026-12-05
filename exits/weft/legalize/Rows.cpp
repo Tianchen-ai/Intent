@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "intentdsl/levels/execution/cpu/ir/RowSchedule.h"
 #include "Rows.h"
 #include "../ir/WeftTypes.h"
@@ -4026,44 +4027,9 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
 
   b.setInsertionPointToEnd(&hFnBb);
   makeOp(b, loc, "end");
-  auto enterBlock = [&](Block *blk) {
-    b.setInsertionPoint(blk->getTerminator());
-  };
-  enterBlock(&hFnBb);
+  intentdsl::cpu::HostBuilder host(b, loc, "weft_host");
+  host.enter(&hFnBb);
 
-  auto hConst = [&](int64_t v) -> Value {
-    return b.create<arith::ConstantIndexOp>(loc, v);
-  };
-  auto hBool = [&](bool v) -> Value {
-    return b.create<arith::ConstantIntOp>(loc, v ? 1 : 0, 1);
-  };
-  auto hAdd = [&](Value x, Value y) -> Value {
-    return b.create<arith::AddIOp>(loc, x, y);
-  };
-  auto hSub = [&](Value x, Value y) -> Value {
-    return b.create<arith::SubIOp>(loc, x, y);
-  };
-  auto hMul = [&](Value x, Value y) -> Value {
-    return b.create<arith::MulIOp>(loc, x, y);
-  };
-  auto hDiv = [&](Value x, Value y) -> Value {
-    return b.create<arith::DivSIOp>(loc, x, y);
-  };
-  auto hRem = [&](Value x, Value y) -> Value {
-    return b.create<arith::RemSIOp>(loc, x, y);
-  };
-  auto hMin = [&](Value x, Value y) -> Value {
-    return b.create<arith::MinSIOp>(loc, x, y);
-  };
-  auto hCmp = [&](arith::CmpIPredicate p, Value x, Value y) -> Value {
-    return b.create<arith::CmpIOp>(loc, p, x, y);
-  };
-  auto hSel = [&](Value c, Value t, Value f) -> Value {
-    return b.create<arith::SelectOp>(loc, c, t, f);
-  };
-  auto hOr = [&](Value x, Value y) -> Value {
-    return b.create<arith::OrIOp>(loc, x, y);
-  };
   auto emitRowGuard = [&](Value cond, int32_t code) {
     makeOp(b, loc, "host_guard_return", {cond}, {},
            {b.getNamedAttr("code", b.getI32IntegerAttr(code))});
@@ -4116,15 +4082,15 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
         ->getResult(0);
   };
 
-  Value z0 = hConst(0), c1 = hConst(1);
-  Value badArgs = hOr(
-      hOr(hOr(hCmp(arith::CmpIPredicate::slt, rowsV, z0),
-              hCmp(arith::CmpIPredicate::slt, colsV, z0)),
-          hOr(hCmp(arith::CmpIPredicate::sle, grainV, z0),
-              hCmp(arith::CmpIPredicate::slt, panelV, z0))),
-      hCmp(arith::CmpIPredicate::sle, workersV, z0));
+  Value z0 = host.index(0), c1 = host.index(1);
+  Value badArgs = host.bitOr(
+      host.bitOr(host.bitOr(host.cmp(arith::CmpIPredicate::slt, rowsV, z0),
+              host.cmp(arith::CmpIPredicate::slt, colsV, z0)),
+          host.bitOr(host.cmp(arith::CmpIPredicate::sle, grainV, z0),
+              host.cmp(arith::CmpIPredicate::slt, panelV, z0))),
+      host.cmp(arith::CmpIPredicate::sle, workersV, z0));
   emitRowGuard(badArgs, 1);
-  emitRowGuard(hCmp(arith::CmpIPredicate::eq, rowsV, z0), 0);
+  emitRowGuard(host.cmp(arith::CmpIPredicate::eq, rowsV, z0), 0);
 
   if (walk == "destination") {
     std::swap(rowsV, colsV);
@@ -4153,26 +4119,26 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
 
   if (walk == "tile") {
     int64_t tileW = task.getAttrOfType<IntegerAttr>("cpu.tile").getInt();
-    Value twV = hConst(tileW);
-    Value ntV = hAdd(hDiv(hSub(colsV, c1), twV), c1);
-    Value mtV = hAdd(hDiv(hSub(rowsV, c1), twV), c1);
-    Block *pBb = emitRowOmpFor(z0, hMul(mtV, ntV), c1, workersV,
-                               hCmp(arith::CmpIPredicate::sgt, workersV, c1));
-    enterBlock(pBb);
+    Value twV = host.index(tileW);
+    Value ntV = host.add(host.div(host.sub(colsV, c1), twV), c1);
+    Value mtV = host.add(host.div(host.sub(rowsV, c1), twV), c1);
+    Block *pBb = emitRowOmpFor(z0, host.mul(mtV, ntV), c1, workersV,
+                               host.cmp(arith::CmpIPredicate::sgt, workersV, c1));
+    host.enter(pBb);
     Value gIv = pBb->getArgument(0);
-    Value rV = emitRowDef(hMul(hDiv(gIv, ntV), twV));
-    Value cV = emitRowDef(hMul(hRem(gIv, ntV), twV));
-    Value nrV = emitRowDef(hMin(hSub(rowsV, rV), twV));
-    Value ncV = emitRowDef(hMin(hSub(colsV, cV), twV));
+    Value rV = emitRowDef(host.mul(host.div(gIv, ntV), twV));
+    Value cV = emitRowDef(host.mul(host.rem(gIv, ntV), twV));
+    Value nrV = emitRowDef(host.min(host.sub(rowsV, rV), twV));
+    Value ncV = emitRowDef(host.min(host.sub(colsV, cV), twV));
 
     unsigned src = domainArg, dst = *transposeDst;
-    Value off0 = hAdd(hMul(rV, slotStrideVals[src][0]), hMul(cV, slotStrideVals[src][1]));
-    Value off1 = hAdd(hMul(cV, slotStrideVals[dst][0]), hMul(rV, slotStrideVals[dst][1]));
+    Value off0 = host.add(host.mul(rV, slotStrideVals[src][0]), host.mul(cV, slotStrideVals[src][1]));
+    Value off1 = host.add(host.mul(cV, slotStrideVals[dst][0]), host.mul(rV, slotStrideVals[dst][1]));
     SmallVector<Value> args(slotBaseVals);
     args[src] = emitViewPtr(src, {slotBaseVals[src], off0});
     args[dst] = emitViewPtr(dst, {slotBaseVals[dst], off1});
     Value effPanel =
-        hSel(hCmp(arith::CmpIPredicate::ne, panelV, z0), panelV, ncV);
+        host.select(host.cmp(arith::CmpIPredicate::ne, panelV, z0), panelV, ncV);
     args.append({nrV, ncV, effPanel});
     llvm::append_range(args, stridePassVals);
     makeOp(b, loc, "host_call_row_task", args, {},
@@ -4192,23 +4158,23 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
         if (slotFacts[i].tableRows || !slotFacts[i].indirectExtents.empty()) {
           // Base pointer unshifted
         } else if ((members && rank == 1) || slotFacts[i].taskIndices) {
-          ptrInputs.push_back(hMul(startV, slotStrideVals[i][0]));
+          ptrInputs.push_back(host.mul(startV, slotStrideVals[i][0]));
         } else if (ownerAxis) {
           ptrInputs.push_back(
-              hMul(startV, slotStrideVals[i][rank == 1 ? 0 : *ownerAxis]));
+              host.mul(startV, slotStrideVals[i][rank == 1 ? 0 : *ownerAxis]));
         } else if (rank > 2) {
           Value curRow = startV;
           Value offAcc = z0;
           for (int64_t j = rank - 2; j >= 0; --j) {
             Value dj = slotDimVals[i][j];
             Value sj = slotStrideVals[i][j];
-            offAcc = hAdd(offAcc, hMul(hRem(curRow, dj), sj));
-            curRow = hDiv(curRow, dj);
+            offAcc = host.add(offAcc, host.mul(host.rem(curRow, dj), sj));
+            curRow = host.div(curRow, dj);
           }
           ptrInputs.push_back(offAcc);
         } else if (rank == 2) {
           ptrInputs.push_back(
-              hMul(startV, slotStrideVals[i][slotFacts[i].swapAxes ? 1 : 0]));
+              host.mul(startV, slotStrideVals[i][slotFacts[i].swapAxes ? 1 : 0]));
         }
         callOps.push_back(emitViewPtr(i, ptrInputs));
       }
@@ -4216,7 +4182,7 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
       callOps.push_back(members ? c1 : countV);
       callOps.push_back(members ? countV : colsV);
       callOps.push_back(
-          hSel(hCmp(arith::CmpIPredicate::ne, panelV, z0), panelV, colsV));
+          host.select(host.cmp(arith::CmpIPredicate::ne, panelV, z0), panelV, colsV));
       if (absolute)
         callOps.push_back(startV);
       if (ownedKeys) {
@@ -4228,8 +4194,8 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
         for (int64_t j = 0; j < rankDomain - 1; ++j) {
           if (j != *ownerAxis) {
             Value dm = slotDimVals[domainArg][j];
-            lastV = hSel(hCmp(arith::CmpIPredicate::ne, dm, z0),
-                         hDiv(lastV, dm), z0);
+            lastV = host.select(host.cmp(arith::CmpIPredicate::ne, dm, z0),
+                         host.div(lastV, dm), z0);
           }
         }
         for (int64_t j = 0; j < rankDomain; ++j) {
@@ -4248,25 +4214,25 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
 
     if (auto keysAttr = task.getAttrOfType<IntegerAttr>("cpu.key_extent")) {
       int64_t keys = keysAttr.getInt();
-      Value linesV = hConst((keys + 15) / 16);
-      Value nThrV = hMin(workersV, linesV);
+      Value linesV = host.index((keys + 15) / 16);
+      Value nThrV = host.min(workersV, linesV);
       Block *pBb = emitRowOmpFor(z0, nThrV, c1, nThrV,
-                                 hCmp(arith::CmpIPredicate::sgt, nThrV, c1));
-      enterBlock(pBb);
+                                 host.cmp(arith::CmpIPredicate::sgt, nThrV, c1));
+      host.enter(pBb);
       Value bIv = pBb->getArgument(0);
       Value startV = emitRowDef(z0);
       Value countV = emitRowDef(rowsV);
       Value loV = emitRowDef(
-          hMul(hConst(16), hDiv(hMul(linesV, bIv), nThrV)));
+          host.mul(host.index(16), host.div(host.mul(linesV, bIv), nThrV)));
       Value hiV = emitRowDef(
-          hMul(hConst(16), hDiv(hMul(linesV, hAdd(bIv, c1)), nThrV)));
+          host.mul(host.index(16), host.div(host.mul(linesV, host.add(bIv, c1)), nThrV)));
       emitDispatchBody(startV, countV, loV, hiV);
     } else {
       Value chunkVal =
           projected ? slotDimVals[domainArg][slotFacts[domainArg].rank - 2]
                     : rowsV;
-      Value groupsV = hAdd(c1, hDiv(hSub(rowsV, c1), grainV));
-      Value binsV = hMin(groupsV, workersV);
+      Value groupsV = host.add(c1, host.div(host.sub(rowsV, c1), grainV));
+      Value binsV = host.min(groupsV, workersV);
       auto emitChunkWalk = [&](Value startInit, Value endBound) {
         Value curVar = emitRowDef(startInit, /*isMut=*/true);
         Operation *wOp =
@@ -4275,41 +4241,41 @@ LogicalResult lowerWeftRow(func::FuncOp fn, const intentdsl::CallFacts &facts,
         OpBuilder::InsertionGuard wg(b);
         b.setInsertionPointToEnd(&wBb);
         makeOp(b, loc, "end");
-        enterBlock(&wBb);
+        host.enter(&wBb);
         Value startV = emitRowDef(curVar);
         Value countV =
-            projected ? emitRowDef(hMin(hSub(endBound, curVar),
-                                        hSub(chunkVal, hRem(curVar, chunkVal))))
-                      : emitRowDef(hSub(endBound, curVar));
-        emitRowAssign(curVar, hAdd(curVar, countV));
+            projected ? emitRowDef(host.min(host.sub(endBound, curVar),
+                                        host.sub(chunkVal, host.rem(curVar, chunkVal))))
+                      : emitRowDef(host.sub(endBound, curVar));
+        emitRowAssign(curVar, host.add(curVar, countV));
         emitDispatchBody(startV, countV, {}, {});
       };
       Operation *sIf = makeOp(
-          b, loc, "host_if", {hCmp(arith::CmpIPredicate::sle, binsV, c1)}, {},
+          b, loc, "host_if", {host.cmp(arith::CmpIPredicate::sle, binsV, c1)}, {},
           {}, 1);
       {
         Block &sBb = sIf->getRegion(0).emplaceBlock();
         OpBuilder::InsertionGuard sg(b);
         b.setInsertionPointToEnd(&sBb);
         makeOp(b, loc, "end");
-        enterBlock(&sBb);
+        host.enter(&sBb);
         emitChunkWalk(z0, rowsV);
-        emitRowGuard(hBool(true), 0);
+        emitRowGuard(host.boolean(true), 0);
       }
       Block *pBb = emitRowOmpFor(z0, binsV, c1, binsV,
-                                 hCmp(arith::CmpIPredicate::sgt, binsV, c1));
-      enterBlock(pBb);
+                                 host.cmp(arith::CmpIPredicate::sgt, binsV, c1));
+      host.enter(pBb);
       Value bIv = pBb->getArgument(0);
-      Value qBase = hDiv(groupsV, binsV);
-      Value rBase = hRem(groupsV, binsV);
-      Value groupV = hMul(
-          hAdd(hMul(qBase, bIv), hDiv(hMul(rBase, bIv), binsV)), grainV);
-      Value bNext = hAdd(bIv, c1);
+      Value qBase = host.div(groupsV, binsV);
+      Value rBase = host.rem(groupsV, binsV);
+      Value groupV = host.mul(
+          host.add(host.mul(qBase, bIv), host.div(host.mul(rBase, bIv), binsV)), grainV);
+      Value bNext = host.add(bIv, c1);
       Value nextGroupV =
-          hMul(hAdd(hMul(qBase, bNext), hDiv(hMul(rBase, bNext), binsV)),
+          host.mul(host.add(host.mul(qBase, bNext), host.div(host.mul(rBase, bNext), binsV)),
                grainV);
       Value endV =
-          hSel(hCmp(arith::CmpIPredicate::eq, bNext, binsV), rowsV, nextGroupV);
+          host.select(host.cmp(arith::CmpIPredicate::eq, bNext, binsV), rowsV, nextGroupV);
       emitChunkWalk(groupV, endV);
     }
   }

@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Matrix.h"
@@ -988,44 +989,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   b.setInsertionPointToEnd(&hBb);
   makeOp(b, loc, "end");
 
-  auto enterBlock = [&](Block *bb) { b.setInsertionPoint(bb->getTerminator()); };
-  auto hConst = [&](int64_t v) -> Value { return constIdx(b, loc, v); };
-  auto hBool = [&](bool v) -> Value {
-    return b.create<arith::ConstantIntOp>(loc, v ? 1 : 0, 1);
-  };
-  auto hAdd = [&](Value x, Value y) -> Value {
-    return b.create<arith::AddIOp>(loc, x, y);
-  };
-  auto hSub = [&](Value x, Value y) -> Value {
-    return b.create<arith::SubIOp>(loc, x, y);
-  };
-  auto hMul = [&](Value x, Value y) -> Value {
-    return b.create<arith::MulIOp>(loc, x, y);
-  };
-  auto hDiv = [&](Value x, Value y) -> Value {
-    return b.create<arith::DivSIOp>(loc, x, y);
-  };
-  auto hRem = [&](Value x, Value y) -> Value {
-    return b.create<arith::RemSIOp>(loc, x, y);
-  };
-  auto hMin = [&](Value x, Value y) -> Value {
-    return b.create<arith::MinSIOp>(loc, x, y);
-  };
-  auto hCmp = [&](arith::CmpIPredicate p, Value x, Value y) -> Value {
-    return b.create<arith::CmpIOp>(loc, p, x, y);
-  };
-  auto hSel = [&](Value c, Value t, Value f) -> Value {
-    return b.create<arith::SelectOp>(loc, c, t, f);
-  };
-  auto hAnd = [&](Value x, Value y) -> Value {
-    return b.create<arith::AndIOp>(loc, x, y);
-  };
-  auto hOr = [&](Value x, Value y) -> Value {
-    return b.create<arith::OrIOp>(loc, x, y);
-  };
-  auto hNot = [&](Value x) -> Value {
-    return b.create<arith::XOrIOp>(loc, x, hBool(true));
-  };
+  intentdsl::cpu::HostBuilder host(b, loc, "mojo_row");
 
   Type f32Ty = b.getF32Type();
   Type i32Ty = b.getI32Type();
@@ -1034,107 +998,17 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   Type u16Ty = IntegerType::get(b.getContext(), 16, IntegerType::Unsigned);
   Type u32Ty = IntegerType::get(b.getContext(), 32, IntegerType::Unsigned);
 
-  auto openHostRegion = [&](StringRef opName, ValueRange operands,
-                            ArrayRef<NamedAttribute> attrs,
-                            bool withIv) -> Block * {
-    OperationState s(loc, ("mojo_row." + opName).str());
-    s.addOperands(operands);
-    s.addAttributes(attrs);
-    Block &bb = s.addRegion()->emplaceBlock();
-    if (withIv)
-      bb.addArgument(b.getIndexType(), loc);
-    b.create(s);
-    OpBuilder::InsertionGuard g(b);
-    b.setInsertionPointToEnd(&bb);
-    makeOp(b, loc, "end");
-    return &bb;
-  };
-  auto makeHostIf = [&](Value cond) -> Block * {
-    return openHostRegion("host_if", {cond}, {}, false);
-  };
-  auto makeHostFor = [&](Value lb, Value ub, Value step) -> Block * {
-    return openHostRegion("host_for", {lb, ub, step}, {}, true);
-  };
   auto makeHostOmpFor = [&](Value lb, Value ub, Value step, bool nowait,
                             bool simd, StringRef sched = "static",
                             int64_t chunkSize = 0) -> Block * {
-    SmallVector<NamedAttribute, 4> attrs{
-        b.getNamedAttr("nowait", b.getBoolAttr(nowait)),
-        b.getNamedAttr("simd", b.getBoolAttr(simd)),
-        b.getNamedAttr("schedule", b.getStringAttr(sched))};
-    if (chunkSize > 0)
-      attrs.push_back(
-          b.getNamedAttr("chunk_size", b.getI64IntegerAttr(chunkSize)));
-    return openHostRegion("host_omp_for", {lb, ub, step}, attrs, true);
-  };
-  auto emitPtr = [&](Type elemTy, bool isConst, Value base,
-                     Value off) -> Value {
-    return makeOp(b, loc, "host_ptr_offset", {base, off}, {b.getIndexType()},
-                  {b.getNamedAttr("elem_type", TypeAttr::get(elemTy)),
-                   b.getNamedAttr("is_const", b.getBoolAttr(isConst))})
-        ->getResult(0);
-  };
-  auto emitHostLoad = [&](Value basePtr, Value idx, Type elemTy,
-                          Type resTy = {}) -> Value {
-    return makeOp(b, loc, "host_load_scalar", {basePtr, idx},
-                  {resTy ? resTy : elemTy},
-                  {b.getNamedAttr("elem_type", TypeAttr::get(elemTy))})
-        ->getResult(0);
-  };
-  auto emitHostLoadIdx = [&](Value basePtr, Value idx, Type elemTy) -> Value {
-    return emitHostLoad(basePtr, idx, elemTy, b.getIndexType());
-  };
-  auto emitSpan = [&](StringRef opKind, ValueRange args, int64_t eb,
-                      ArrayRef<int64_t> params = {},
-                      Attribute fmtAttr = {}) {
-    SmallVector<NamedAttribute, 4> attrs{
-        b.getNamedAttr("op", b.getStringAttr(opKind)),
-        b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb))};
-    if (!params.empty())
-      attrs.push_back(
-          b.getNamedAttr("params", b.getDenseI64ArrayAttr(params)));
-    if (fmtAttr)
-      attrs.push_back(b.getNamedAttr("format", fmtAttr));
-    makeOp(b, loc, "host_span_op", args, {}, attrs);
-  };
-  auto emitElemAssign = [&](StringRef opKind, Value dstPtr, Value dstIdx,
-                            Type dstTy, Value srcPtr, Value srcIdx, Type srcTy,
-                            int64_t eb) {
-    makeOp(b, loc, "host_elem_op", {dstPtr, dstIdx, srcPtr, srcIdx}, {},
-           {b.getNamedAttr("op", b.getStringAttr(opKind)),
-            b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb)),
-            b.getNamedAttr("dst_type", TypeAttr::get(dstTy)),
-            b.getNamedAttr("src_type", TypeAttr::get(srcTy))});
-  };
-  auto emitElemMemcpy = [&](Value dstPtr, Value srcPtr, int64_t eb) {
-    makeOp(b, loc, "host_elem_op", {dstPtr, srcPtr}, {},
-           {b.getNamedAttr("op", b.getStringAttr("memcpy")),
-            b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb))});
-  };
-  auto emitAlloc = [&](Value count, Type elemTy, int64_t wsSlot,
-                       StringRef place, int64_t elemBytes,
-                       ArrayRef<Value> cleanPtrs = {},
-                       ArrayRef<int64_t> cleanSlots = {}) -> Value {
-    SmallVector<NamedAttribute, 5> attrs{
-        b.getNamedAttr("elem_type", TypeAttr::get(elemTy)),
-        b.getNamedAttr("ws_slot", b.getI64IntegerAttr(wsSlot)),
-        b.getNamedAttr("placement", b.getStringAttr(place)),
-        b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(elemBytes))};
-    if (!cleanSlots.empty())
-      attrs.push_back(
-          b.getNamedAttr("cleanup_slots", b.getDenseI64ArrayAttr(cleanSlots)));
-    return makeOp(b, loc, "host_alloc",
-                  [&]() {
-                    SmallVector<Value> ops{count};
-                    ops.append(cleanPtrs.begin(), cleanPtrs.end());
-                    return ops;
-                  }(),
-                  {b.getIndexType()}, attrs)
-        ->getResult(0);
+    SmallVector<NamedAttribute> clauses;
+    if (!nowait) clauses.push_back(b.getNamedAttr("nowait", b.getBoolAttr(false)));
+    if (chunkSize > 0) clauses.push_back(b.getNamedAttr("chunk_size", b.getI64IntegerAttr(chunkSize)));
+    return host.workshare({lb, ub, step}, simd, nowait, sched, clauses);
   };
   auto emitGuardNotThrOk = [&]() {
     Value ok = makeOp(b, loc, "host_thr_ok", {}, {b.getI1Type()})->getResult(0);
-    makeOp(b, loc, "host_guard_continue", {hNot(ok)});
+    makeOp(b, loc, "host_guard_continue", {host.logicalNot(ok)});
   };
 
   Operation *tlsLhsPrep = nullptr, *tlsRhsPrep = nullptr;
@@ -1152,12 +1026,12 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   bool useTlsPanelStream = bool(stream);
   int64_t tlsCg = stream ? stream.getInt() : 0;
 
-  enterBlock(&hBb);
-  Value z0 = hConst(0), c1 = hConst(1);
-  Value M_v = hConst(M), N_v = hConst(N), K_v = hConst(K), G_v = hConst(G);
-  Value mr_v = hConst(mr), nr_v = hConst(nr);
-  Value mb_v = hConst(mbStatic), nc_v = hConst(ncStatic),
-        jobs_v = hConst(jobsStatic);
+  host.enter(&hBb);
+  Value z0 = host.index(0), c1 = host.index(1);
+  Value M_v = host.index(M), N_v = host.index(N), K_v = host.index(K), G_v = host.index(G);
+  Value mr_v = host.index(mr), nr_v = host.index(nr);
+  Value mb_v = host.index(mbStatic), nc_v = host.index(ncStatic),
+        jobs_v = host.index(jobsStatic);
 
   llvm::DenseMap<Value, std::pair<Value, int64_t>> hostBufs;
   Value leftBuf, rhsBuf, membersBuf;
@@ -1176,7 +1050,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       continue;
     Type elemTy = elemBytes == 4 ? f32Ty : elemBytes == 2 ? u16Ty : u8Ty;
     int64_t count = aop->getAttrOfType<IntegerAttr>("elements").getInt();
-    Value buf = emitAlloc(hConst(count), elemTy, wsSlot, place, elemBytes,
+    Value buf = host.allocate(host.index(count), elemTy, wsSlot, place, elemBytes, std::nullopt,
                           activeHeapPtrs, activeHeapSlots);
     hostBufs[aop->getResult(0)] = {buf, wsSlot};
     if (wsSlot == 0)
@@ -1191,7 +1065,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     }
   }
 
-  enterBlock(&hBb);
+  host.enter(&hBb);
   if (usesBrgemm) {
     int64_t aDt = implId == "exits/mojo::onednn-brgemm-f32"    ? 0
                   : implId == "exits/mojo::onednn-brgemm-bf16" ? 1
@@ -1205,34 +1079,34 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     makeOp(b, loc, "host_brgemm_plan_decl", {}, {},
            {b.getNamedAttr("kc_split", b.getBoolAttr(useKcMacro))});
     Block *planIf =
-        makeHostIf(hAnd(hCmp(arith::CmpIPredicate::sgt, jobs_v, z0),
-                        hCmp(arith::CmpIPredicate::sgt, K_v, z0)));
-    enterBlock(planIf);
+        host.guard(host.bitAnd(host.cmp(arith::CmpIPredicate::sgt, jobs_v, z0),
+                        host.cmp(arith::CmpIPredicate::sgt, K_v, z0)));
+    host.enter(planIf);
     if (grouped) {
-      Block *gBb = makeHostFor(z0, G_v, c1);
-      enterBlock(gBb);
+      Block *gBb = host.loop(z0, G_v, c1);
+      host.enter(gBb);
       Value gIv = gBb->getArgument(0);
-      Value offHi = emitHostLoadIdx(
+      Value offHi = host.loadIndex(
           hostArgs[offsetsSlot],
-          hMul(hAdd(gIv, c1), hConst(offsetsStride)), i32Ty);
-      Value offLo = emitHostLoadIdx(
-          hostArgs[offsetsSlot], hMul(gIv, hConst(offsetsStride)), i32Ty);
-      makeOp(b, loc, "host_brgemm_mark_rows", {hSub(offHi, offLo)});
-      enterBlock(planIf);
+          host.mul(host.add(gIv, c1), host.index(offsetsStride)), i32Ty);
+      Value offLo = host.loadIndex(
+          hostArgs[offsetsSlot], host.mul(gIv, host.index(offsetsStride)), i32Ty);
+      makeOp(b, loc, "host_brgemm_mark_rows", {host.sub(offHi, offLo)});
+      host.enter(planIf);
     } else {
       makeOp(b, loc, "host_brgemm_mark_rows", {M_v});
     }
-    Block *ciBb = makeHostFor(z0, hConst(2), c1);
-    enterBlock(ciBb);
+    Block *ciBb = host.loop(z0, host.index(2), c1);
+    host.enter(ciBb);
     Value ciIv = ciBb->getArgument(0);
-    Value fullN = hSel(hCmp(arith::CmpIPredicate::sge, N_v, nr_v), nr_v, z0);
-    Value remN = hRem(N_v, nr_v);
+    Value fullN = host.select(host.cmp(arith::CmpIPredicate::sge, N_v, nr_v), nr_v, z0);
+    Value remN = host.rem(N_v, nr_v);
     Value cVal =
-        hSel(hCmp(arith::CmpIPredicate::eq, ciIv, z0), fullN, remN);
-    Block *cPosIf = makeHostIf(hCmp(arith::CmpIPredicate::sgt, cVal, z0));
-    enterBlock(cPosIf);
-    Block *rtBb = makeHostFor(c1, hConst(mr + 1), c1);
-    enterBlock(rtBb);
+        host.select(host.cmp(arith::CmpIPredicate::eq, ciIv, z0), fullN, remN);
+    Block *cPosIf = host.guard(host.cmp(arith::CmpIPredicate::sgt, cVal, z0));
+    host.enter(cPosIf);
+    Block *rtBb = host.loop(c1, host.index(mr + 1), c1);
+    host.enter(rtBb);
     Value rtIv = rtBb->getArgument(0);
     // Check r_seen[rt] via host_brgemm_lookup which guards on r_seen internally,
     // or load from r_seen? Even simpler: keep r_seen check inside lookup or
@@ -1253,15 +1127,15 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     };
     if (useKcMacro) {
       int64_t kTail = K - ((K - 1) / kBrgemmKc) * kBrgemmKc;
-      emitLookup("kc0", hConst(kBrgemmKc), 0);
-      emitLookup("kc1", hConst(kBrgemmKc), 1);
-      emitLookup("main", hConst(kTail), 1);
+      emitLookup("kc0", host.index(kBrgemmKc), 0);
+      emitLookup("kc1", host.index(kBrgemmKc), 1);
+      emitLookup("main", host.index(kTail), 1);
     } else {
       emitLookup("main", K_v, 0);
     }
   }
 
-  enterBlock(&hBb);
+  host.enter(&hBb);
   bool windowed = kind == "window_contract";
   int64_t headExt = 1, chunkExt = 1;
   if (windowed) {
@@ -1269,19 +1143,19 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     headExt = std::max<int64_t>(1, outSh[2]);
     chunkExt = std::max<int64_t>(1, outSh[1]);
   }
-  Block *jobsIf = makeHostIf(hCmp(arith::CmpIPredicate::sgt, jobs_v, z0));
-  enterBlock(jobsIf);
+  Block *jobsIf = host.guard(host.cmp(arith::CmpIPredicate::sgt, jobs_v, z0));
+  host.enter(jobsIf);
   Value ntVal;
   if (useTlsPanelStream) {
-    ntVal = hMin(nc_v, workersVal);
+    ntVal = host.min(nc_v, workersVal);
   } else if (prepOps.empty()) {
-    ntVal = hMin(jobs_v, workersVal);
+    ntVal = host.min(jobs_v, workersVal);
   } else {
-    ntVal = (G * (M * K + K * N) > 32768) ? workersVal : hMin(jobs_v, workersVal);
+    ntVal = (G * (M * K + K * N) > 32768) ? workersVal : host.min(jobs_v, workersVal);
   }
-  Block *parBb = openHostRegion(
+  Block *parBb = host.region(
       "host_omp_parallel",
-      {ntVal, hCmp(arith::CmpIPredicate::sgt, ntVal, c1)},
+      {ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1)},
       {b.getNamedAttr("reduce_rc", b.getBoolAttr(true))}, false);
 
   for (auto [popIdx, pop] : llvm::enumerate(prepOps)) {
@@ -1289,7 +1163,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       continue;
     bool hasNextPrep = popIdx + 1 < prepOps.size();
     OpBuilder::InsertionGuard prepGuard(b);
-    enterBlock(parBb);
+    host.enter(parBb);
     StringRef pk = pop->getAttrOfType<StringAttr>("kind").getValue();
     SmallVector<int64_t> opSlots;
     for (Value v : pop->getOperands().drop_back())
@@ -1306,16 +1180,16 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         Value acc = z0;
         for (auto [ax, cv] : llvm::enumerate(coords))
           if (st[ax] != 0)
-            acc = hAdd(acc, hMul(cv, hConst(st[ax])));
+            acc = host.add(acc, host.mul(cv, host.index(st[ax])));
         return acc;
       };
       Block *gBb = makeHostOmpFor(z0, G_v, c1, false, false);
-      enterBlock(gBb);
+      host.enter(gBb);
       Value gIv = gBb->getArgument(0);
-      Value headV = hRem(gIv, hConst(H));
-      Value chunkV = hRem(hDiv(gIv, hConst(H)), hConst(chunks));
-      Value batchV = hDiv(hDiv(gIv, hConst(H)), hConst(chunks));
-      Value groupV = hDiv(headV, hConst(hg));
+      Value headV = host.rem(gIv, host.index(H));
+      Value chunkV = host.rem(host.div(gIv, host.index(H)), host.index(chunks));
+      Value batchV = host.div(host.div(gIv, host.index(H)), host.index(chunks));
+      Value groupV = host.div(headV, host.index(hg));
 
       auto &srcBb = pop->getRegion(0).front();
       Type inputElement = srcBb.getArgument(0).getType();
@@ -1323,9 +1197,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       auto kCut = intentdsl::cpu::panelMapCut(*pop);
       bool canFissionK = !kCut.empty();
 
-      Value ld3 = emitHostLoad(
+      Value ld3 = host.load(
           hostArgs[opSlots[2]],
-          idxVal(2, {batchV, headV, chunkV, hConst(K - 1)}), f32Ty,
+          idxVal(2, {batchV, headV, chunkV, host.index(K - 1)}), f32Ty,
           srcBb.getArgument(3).getType());
       Type dstElemTy = pk == "map-window-rhs-f32" ? f32Ty : term->getOperand(0).getType();
       auto projected = [&](Value v) -> Value {
@@ -1336,16 +1210,16 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       if (canFissionK) {
         SmallVector<Value, 4> wkBufs;
         for (size_t ci = 0; ci < kCut.size(); ++ci)
-          wkBufs.push_back(emitAlloc(K_v, f32Ty, 3, "stack", 4));
+          wkBufs.push_back(host.allocate(K_v, f32Ty, 3, "stack", 4));
         {
-          Block *k1Bb = makeHostFor(z0, K_v, c1);
-          enterBlock(k1Bb);
+          Block *k1Bb = host.loop(z0, K_v, c1);
+          host.enter(k1Bb);
           Value kIv = k1Bb->getArgument(0);
           IRMapping map1;
-          Value ld1 = emitHostLoad(hostArgs[opSlots[1]],
+          Value ld1 = host.load(hostArgs[opSlots[1]],
                                    idxVal(1, {batchV, headV, chunkV, kIv}),
                                    f32Ty, srcBb.getArgument(1).getType());
-          Value ld2 = emitHostLoad(hostArgs[opSlots[2]],
+          Value ld2 = host.load(hostArgs[opSlots[2]],
                                    idxVal(2, {batchV, headV, chunkV, kIv}),
                                    f32Ty, srcBb.getArgument(2).getType());
           map1.map(srcBb.getArgument(1), ld1);
@@ -1362,29 +1236,29 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                     b.getNamedAttr("widen_bf16", b.getBoolAttr(false))});
           }
         }
-        enterBlock(gBb);
-        Block *k2Bb = makeHostFor(z0, K_v, c1);
-        enterBlock(k2Bb);
+        host.enter(gBb);
+        Block *k2Bb = host.loop(z0, K_v, c1);
+        host.enter(k2Bb);
         Value kIv = k2Bb->getArgument(0);
         IRMapping map2;
         map2.map(srcBb.getArgument(3), ld3);
         for (size_t ci = 0; ci < kCut.size(); ++ci) {
-          Value wkVal = emitHostLoad(wkBufs[ci], kIv, f32Ty, kCut[ci].getType());
+          Value wkVal = host.load(wkBufs[ci], kIv, f32Ty, kCut[ci].getType());
           map2.map(kCut[ci], wkVal);
         }
         Block *nBb = makeHostOmpFor(z0, N_v, c1, false, true);
-        enterBlock(nBb);
+        host.enter(nBb);
         Value nIv = nBb->getArgument(0);
-        Value ld0 = emitHostLoad(
+        Value ld0 = host.load(
             hostArgs[opSlots[0]],
-            idxVal(0, {batchV, hAdd(hMul(chunkV, K_v), kIv), groupV, nIv}),
+            idxVal(0, {batchV, host.add(host.mul(chunkV, K_v), kIv), groupV, nIv}),
             inputElement, inputElement);
         map2.map(srcBb.getArgument(0), ld0);
         for (auto &mop : srcBb.without_terminator()) {
           if (mop.hasAttr("cpu.panel_column"))
             b.clone(mop, map2);
         }
-        Value outIdx = hAdd(hMul(hAdd(hMul(gIv, K_v), kIv), N_v), nIv);
+        Value outIdx = host.add(host.mul(host.add(host.mul(gIv, K_v), kIv), N_v), nIv);
         makeOp(b, loc, "host_panel_yield",
                {dstBuf, outIdx, projected(map2.lookup(term->getOperand(0)))}, {},
                {b.getNamedAttr("dst_type", TypeAttr::get(dstElemTy)),
@@ -1392,13 +1266,13 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                                b.getBoolAttr(dstElemTy.isF32() && term->getOperand(0).getType().isBF16()))});
       } else {
         IRMapping mapping;
-        Block *kBb = makeHostFor(z0, K_v, c1);
-        enterBlock(kBb);
+        Block *kBb = host.loop(z0, K_v, c1);
+        host.enter(kBb);
         Value kIv = kBb->getArgument(0);
-        Value ld1 = emitHostLoad(hostArgs[opSlots[1]],
+        Value ld1 = host.load(hostArgs[opSlots[1]],
                                  idxVal(1, {batchV, headV, chunkV, kIv}),
                                  f32Ty, srcBb.getArgument(1).getType());
-        Value ld2 = emitHostLoad(hostArgs[opSlots[2]],
+        Value ld2 = host.load(hostArgs[opSlots[2]],
                                  idxVal(2, {batchV, headV, chunkV, kIv}),
                                  f32Ty, srcBb.getArgument(2).getType());
         mapping.map(srcBb.getArgument(1), ld1);
@@ -1409,18 +1283,18 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
             b.clone(mop, mapping);
         }
         Block *nBb = makeHostOmpFor(z0, N_v, c1, false, true);
-        enterBlock(nBb);
+        host.enter(nBb);
         Value nIv = nBb->getArgument(0);
-        Value ld0 = emitHostLoad(
+        Value ld0 = host.load(
             hostArgs[opSlots[0]],
-            idxVal(0, {batchV, hAdd(hMul(chunkV, K_v), kIv), groupV, nIv}),
+            idxVal(0, {batchV, host.add(host.mul(chunkV, K_v), kIv), groupV, nIv}),
             inputElement, inputElement);
         mapping.map(srcBb.getArgument(0), ld0);
         for (auto &mop : srcBb.without_terminator()) {
           if (mop.hasAttr("cpu.panel_column"))
             b.clone(mop, mapping);
         }
-        Value outIdx = hAdd(hMul(hAdd(hMul(gIv, K_v), kIv), N_v), nIv);
+        Value outIdx = host.add(host.mul(host.add(host.mul(gIv, K_v), kIv), N_v), nIv);
         makeOp(b, loc, "host_panel_yield",
                {dstBuf, outIdx, projected(mapping.lookup(term->getOperand(0)))}, {},
                {b.getNamedAttr("dst_type", TypeAttr::get(dstElemTy)),
@@ -1434,53 +1308,53 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       auto st = argStrides(opSlots[0]);
       int64_t kTiles = (K + 7) / 8;
       Block *pBb =
-          makeHostOmpFor(z0, hConst(G * kTiles), c1, hasNextPrep, false);
-      enterBlock(pBb);
+          makeHostOmpFor(z0, host.index(G * kTiles), c1, hasNextPrep, false);
+      host.enter(pBb);
       Value pWl = pBb->getArgument(0);
-      Value gV = kTiles ? hDiv(pWl, hConst(kTiles)) : z0;
-      Value kbV = kTiles ? hMul(hRem(pWl, hConst(kTiles)), hConst(8)) : z0;
-      Value kEnd = hMin(hAdd(kbV, hConst(8)), K_v);
-      Value batchV = hDiv(hDiv(gV, hConst(H)), hConst(chunks));
-      Value chunkV = hRem(hDiv(gV, hConst(H)), hConst(chunks));
-      Value headV = hRem(gV, hConst(H));
-      Block *mbBb = makeHostFor(z0, M_v, hConst(8));
-      enterBlock(mbBb);
+      Value gV = kTiles ? host.div(pWl, host.index(kTiles)) : z0;
+      Value kbV = kTiles ? host.mul(host.rem(pWl, host.index(kTiles)), host.index(8)) : z0;
+      Value kEnd = host.min(host.add(kbV, host.index(8)), K_v);
+      Value batchV = host.div(host.div(gV, host.index(H)), host.index(chunks));
+      Value chunkV = host.rem(host.div(gV, host.index(H)), host.index(chunks));
+      Value headV = host.rem(gV, host.index(H));
+      Block *mbBb = host.loop(z0, M_v, host.index(8));
+      host.enter(mbBb);
       Value mbIv = mbBb->getArgument(0);
-      Value mEnd = hMin(hAdd(mbIv, hConst(8)), M_v);
-      Block *kBb = makeHostFor(kbV, kEnd, c1);
-      enterBlock(kBb);
+      Value mEnd = host.min(host.add(mbIv, host.index(8)), M_v);
+      Block *kBb = host.loop(kbV, kEnd, c1);
+      host.enter(kBb);
       Value kIv = kBb->getArgument(0);
-      Value srcOff = hAdd(
-          hAdd(hMul(batchV, hConst(st[0])),
-               hMul(hAdd(hMul(chunkV, K_v), kIv), hConst(st[1]))),
-          hMul(headV, hConst(st[2])));
+      Value srcOff = host.add(
+          host.add(host.mul(batchV, host.index(st[0])),
+               host.mul(host.add(host.mul(chunkV, K_v), kIv), host.index(st[1]))),
+          host.mul(headV, host.index(st[2])));
       auto dt = argDtype(opSlots[0]);
       Type storage = dt == "f32" ? f32Ty : u16Ty;
-      Value srcRow = emitPtr(storage, true, hostArgs[opSlots[0]], srcOff);
+      Value srcRow = host.address(storage, true, hostArgs[opSlots[0]], srcOff);
       Block *mBb = makeHostOmpFor(mbIv, mEnd, c1, false, true);
-      enterBlock(mBb);
+      host.enter(mBb);
       Value mIv = mBb->getArgument(0);
-      Value dstIdx = hAdd(hMul(hAdd(hMul(gV, M_v), mIv), K_v), kIv);
-      emitElemAssign(dt == "bf16" ? "expand_bf" : dt == "f16" ? "expand_f16" : "assign",
-                     dstBuf, dstIdx, f32Ty, srcRow, hMul(mIv, hConst(st[3])), storage, 4);
+      Value dstIdx = host.add(host.mul(host.add(host.mul(gV, M_v), mIv), K_v), kIv);
+      host.element(dt == "bf16" ? "expand_bf" : dt == "f16" ? "expand_f16" : "assign",
+                     dstBuf, dstIdx, f32Ty, srcRow, host.mul(mIv, host.index(st[3])), storage, 4);
     } else if (intentdsl::cpu::hasPanelLoop(pk)) {
       bool vnni = pk == "pack-vnni";
       SmallVector<Value> bounds = {Value{}, z0, c1, M_v, N_v, K_v, nr_v, nc_v};
       if (vnni) {
         int64_t word = pop->getAttrOfType<IntegerAttr>("k_block").getInt();
-        bounds.push_back(hConst(llvm::alignTo(K, word)));
-        bounds.push_back(hConst(K / word * word));
-        bounds.push_back(hConst(word));
+        bounds.push_back(host.index(llvm::alignTo(K, word)));
+        bounds.push_back(host.index(K / word * word));
+        bounds.push_back(host.index(word));
       }
       int64_t count =
           pop->getAttrOfType<IntegerAttr>("cpu.pack_iterations").getInt();
       Block *outer =
-          makeHostOmpFor(z0, hConst(count), c1, !vnni && hasNextPrep, false);
-      enterBlock(outer);
+          makeHostOmpFor(z0, host.index(count), c1, !vnni && hasNextPrep, false);
+      host.enter(outer);
       bounds[0] = outer->getArgument(0);
       auto loop = [&](Value lo, Value hi, Value step, bool simd) {
         return simd ? makeHostOmpFor(lo, hi, step, false, true)
-                    : makeHostFor(lo, hi, step);
+                    : host.loop(lo, hi, step);
       };
       auto transfer = [&](bool span, ValueRange operands,
                           ArrayRef<NamedAttribute> attrs) {
@@ -1489,7 +1363,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       };
       if (failed(intentdsl::cpu::lowerPanelLoop(
               b, *pop, hostArgs[opSlots[0]], dstBuf, bounds,
-              {loop, makeHostIf, emitPtr, transfer})))
+              {loop, [&](Value c) { return host.guard(c); },
+               [&](Type t, bool ro, Value base, Value off) { return host.address(t, ro, base, off); }, transfer})))
         return failure();
     } else if (pk == "pack-signed-dot4") {
       auto st = argStrides(opSlots[0]);
@@ -1497,26 +1372,26 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       int64_t bb = pop->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
       int64_t bn = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
       int64_t banks = pop->getAttrOfType<IntegerAttr>("cpu.banks").getInt();
-      Block *pBb = makeHostOmpFor(z0, hConst(banks * ncStatic), c1, false, false);
-      enterBlock(pBb);
+      Block *pBb = makeHostOmpFor(z0, host.index(banks * ncStatic), c1, false, false);
+      host.enter(pBb);
       Value pIv = pBb->getArgument(0);
-      Value gV = ncStatic ? hDiv(pIv, nc_v) : z0;
-      Value cV = ncStatic ? hMul(hRem(pIv, nc_v), nr_v) : z0;
+      Value gV = ncStatic ? host.div(pIv, nc_v) : z0;
+      Value cV = ncStatic ? host.mul(host.rem(pIv, nc_v), nr_v) : z0;
       Value outPtr =
-          emitPtr(u8Ty, false, dstBuf, hMul(pIv, hConst(nr * (K + 4))));
-      Value corrPtr = emitPtr(u32Ty, false,
-                              emitPtr(u8Ty, false, outPtr, hConst(K * nr)), z0);
-      emitSpan("zero", {corrPtr, nr_v}, 4);
-      Block *kBb = makeHostFor(z0, K_v, hConst(4));
-      enterBlock(kBb);
+          host.address(u8Ty, false, dstBuf, host.mul(pIv, host.index(nr * (K + 4))));
+      Value corrPtr = host.address(u32Ty, false,
+                              host.address(u8Ty, false, outPtr, host.index(K * nr)), z0);
+      host.span("zero", {corrPtr, nr_v}, 4);
+      Block *kBb = host.loop(z0, K_v, host.index(4));
+      host.enter(kBb);
       Value kIv = kBb->getArgument(0);
-      Value baseOff = hAdd(hAdd(hMul(gV, hConst(bb < 0 ? 0 : st[bb])),
-                                hMul(cV, hConst(st[bn]))),
-                           hMul(kIv, hConst(st[bk])));
-      Value basePtr = emitPtr(i8Ty, true, hostArgs[opSlots[0]], baseOff);
-      Value dstKPtr = emitPtr(u8Ty, false, outPtr, hMul(kIv, nr_v));
+      Value baseOff = host.add(host.add(host.mul(gV, host.index(bb < 0 ? 0 : st[bb])),
+                                host.mul(cV, host.index(st[bn]))),
+                           host.mul(kIv, host.index(st[bk])));
+      Value basePtr = host.address(i8Ty, true, hostArgs[opSlots[0]], baseOff);
+      Value dstKPtr = host.address(u8Ty, false, outPtr, host.mul(kIv, nr_v));
       Block *jBb = makeHostOmpFor(z0, nr_v, c1, false, true);
-      enterBlock(jBb);
+      host.enter(jBb);
       Value jIv = jBb->getArgument(0);
       makeOp(b, loc, "host_elem_op", {dstKPtr, basePtr, corrPtr, jIv}, {},
              {b.getNamedAttr("op", b.getStringAttr("dot4_quad")),
@@ -1527,23 +1402,23 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       auto stA = argStrides(opSlots[0]);
       auto stS = argStrides(opSlots[1]);
       Block *rBb = makeHostOmpFor(z0, M_v, c1, hasNextPrep, false);
-      enterBlock(rBb);
+      host.enter(rBb);
       Value rIv = rBb->getArgument(0);
-      Block *gBb = makeHostFor(z0, hConst(K / 32), c1);
-      enterBlock(gBb);
+      Block *gBb = host.loop(z0, host.index(K / 32), c1);
+      host.enter(gBb);
       Value gIv = gBb->getArgument(0);
-      Value scVal = emitHostLoadIdx(
+      Value scVal = host.loadIndex(
           hostArgs[opSlots[1]],
-          hAdd(hMul(rIv, hConst(stS[0])), hMul(gIv, hConst(stS[1]))), u8Ty);
-      Block *tBb = makeHostFor(z0, hConst(32), c1);
-      enterBlock(tBb);
+          host.add(host.mul(rIv, host.index(stS[0])), host.mul(gIv, host.index(stS[1]))), u8Ty);
+      Block *tBb = host.loop(z0, host.index(32), c1);
+      host.enter(tBb);
       Value tIv = tBb->getArgument(0);
-      Value aVal = emitHostLoadIdx(
+      Value aVal = host.loadIndex(
           hostArgs[opSlots[0]],
-          hAdd(hAdd(hMul(rIv, hConst(stA[0])), hMul(gIv, hConst(stA[1]))),
-               hMul(tIv, hConst(stA[2]))),
+          host.add(host.add(host.mul(rIv, host.index(stA[0])), host.mul(gIv, host.index(stA[1]))),
+               host.mul(tIv, host.index(stA[2]))),
           u8Ty);
-      Value dstIdx = hAdd(hAdd(hMul(rIv, K_v), hMul(gIv, hConst(32))), tIv);
+      Value dstIdx = host.add(host.add(host.mul(rIv, K_v), host.mul(gIv, host.index(32))), tIv);
       makeOp(b, loc, "host_elem_op", {dstBuf, dstIdx, aVal, scVal}, {},
              {b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
               b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
@@ -1552,27 +1427,27 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       auto stS = argStrides(opSlots[1]);
       int64_t colAx =
           pop->getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
-      Block *gBb = makeHostOmpFor(z0, hConst(K / 32), c1, false, false);
-      enterBlock(gBb);
+      Block *gBb = makeHostOmpFor(z0, host.index(K / 32), c1, false, false);
+      host.enter(gBb);
       Value gIv = gBb->getArgument(0);
-      Block *tBb = makeHostFor(z0, hConst(32), c1);
-      enterBlock(tBb);
+      Block *tBb = host.loop(z0, host.index(32), c1);
+      host.enter(tBb);
       Value tIv = tBb->getArgument(0);
-      Block *cBb = makeHostFor(z0, N_v, c1);
-      enterBlock(cBb);
+      Block *cBb = host.loop(z0, N_v, c1);
+      host.enter(cBb);
       Value cIv = cBb->getArgument(0);
-      Value bVal = emitHostLoadIdx(
+      Value bVal = host.loadIndex(
           hostArgs[opSlots[0]],
-          hAdd(hAdd(hMul(gIv, hConst(stB[0])), hMul(tIv, hConst(stB[1]))),
-               hMul(cIv, hConst(stB[2]))),
+          host.add(host.add(host.mul(gIv, host.index(stB[0])), host.mul(tIv, host.index(stB[1]))),
+               host.mul(cIv, host.index(stB[2]))),
           u8Ty);
       Value scIdx = colAx == 0
-                        ? hAdd(hMul(cIv, hConst(stS[0])),
-                               hMul(gIv, hConst(stS[1])))
-                        : hAdd(hMul(gIv, hConst(stS[0])),
-                               hMul(cIv, hConst(stS[1])));
-      Value scVal = emitHostLoadIdx(hostArgs[opSlots[1]], scIdx, u8Ty);
-      Value dstIdx = hAdd(hMul(hAdd(hMul(gIv, hConst(32)), tIv), N_v), cIv);
+                        ? host.add(host.mul(cIv, host.index(stS[0])),
+                               host.mul(gIv, host.index(stS[1])))
+                        : host.add(host.mul(gIv, host.index(stS[0])),
+                               host.mul(cIv, host.index(stS[1])));
+      Value scVal = host.loadIndex(hostArgs[opSlots[1]], scIdx, u8Ty);
+      Value dstIdx = host.add(host.mul(host.add(host.mul(gIv, host.index(32)), tIv), N_v), cIv);
       makeOp(b, loc, "host_elem_op", {dstBuf, dstIdx, bVal, scVal}, {},
              {b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
               b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
@@ -1584,14 +1459,14 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       int64_t scBytes =
           scDt == "f32" ? 4 : (scDt == "f16" || scDt == "bf16" ? 2 : 1);
       Block *rBb = makeHostOmpFor(z0, M_v, c1, hasNextPrep, false);
-      enterBlock(rBb);
+      host.enter(rBb);
       Value rIv = rBb->getArgument(0);
-      Value dstPtr = emitPtr(f32Ty, false, dstBuf, hMul(rIv, K_v));
+      Value dstPtr = host.address(f32Ty, false, dstBuf, host.mul(rIv, K_v));
       Value srcPtr =
-          emitPtr(u8Ty, true, hostArgs[opSlots[0]], hMul(rIv, hConst(stA[0])));
-      Value scPtr = emitPtr(u8Ty, true, hostArgs[opSlots[1]],
-                            hMul(rIv, hConst(stS[0] * scBytes)));
-      emitSpan("decode_quant_block_lhs", {dstPtr, srcPtr, scPtr, K_v}, 4,
+          host.address(u8Ty, true, hostArgs[opSlots[0]], host.mul(rIv, host.index(stA[0])));
+      Value scPtr = host.address(u8Ty, true, hostArgs[opSlots[1]],
+                            host.mul(rIv, host.index(stS[0] * scBytes)));
+      host.span("decode_quant_block_lhs", {dstPtr, srcPtr, scPtr, K_v}, 4,
                {stA[1], stA[2], stS[1], scCode}, pop->getAttr("format"));
     } else if (pk == "decode-quant-block-rhs") {
       auto stB = argStrides(opSlots[0]);
@@ -1601,12 +1476,12 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       int64_t colAx =
           pop->getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
       Block *pBb = makeHostOmpFor(z0, nc_v, c1, hasNextPrep, false);
-      enterBlock(pBb);
+      host.enter(pBb);
       Value pIv = pBb->getArgument(0);
-      Value cV = hMul(pIv, nr_v);
-      Value validV = hMin(hSub(N_v, cV), nr_v);
-      Value dstPtr = emitPtr(f32Ty, false, dstBuf, hMul(pIv, hConst(K * nr)));
-      emitSpan("decode_quant_block_rhs",
+      Value cV = host.mul(pIv, nr_v);
+      Value validV = host.min(host.sub(N_v, cV), nr_v);
+      Value dstPtr = host.address(f32Ty, false, dstBuf, host.mul(pIv, host.index(K * nr)));
+      host.span("decode_quant_block_rhs",
                {dstPtr, hostArgs[opSlots[0]], hostArgs[opSlots[1]], cV, validV,
                 nr_v, K_v},
                4, {stB[0], stB[1], stB[2], stS[0], stS[1], scCode, colAx},
@@ -1620,40 +1495,40 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       int64_t ak = pop->getAttrOfType<IntegerAttr>("lhs_k").getInt();
       int64_t mult = pop->getAttrOfType<IntegerAttr>("multiplicity").getInt();
       bool wide = pk == "gather-widen-routed-lhs-f32";
-      Value activeBegin = emitHostLoadIdx(hostArgs[opSlots[1]], z0, i32Ty);
-      Value activeEnd = emitHostLoadIdx(hostArgs[opSlots[1]],
-                                        hConst(G * stO[0]), i32Ty);
+      Value activeBegin = host.loadIndex(hostArgs[opSlots[1]], z0, i32Ty);
+      Value activeEnd = host.loadIndex(hostArgs[opSlots[1]],
+                                        host.index(G * stO[0]), i32Ty);
       Block *rBb = makeHostOmpFor(activeBegin, activeEnd, c1, false, false);
-      enterBlock(rBb);
+      host.enter(rBb);
       Value rIv = rBb->getArgument(0);
-      Value routeDest = emitHostLoadIdx(hostArgs[opSlots[2]],
-                                        hMul(rIv, hConst(stR[0])), i32Ty);
-      Value srcV = hDiv(routeDest, hConst(mult));
+      Value routeDest = host.loadIndex(hostArgs[opSlots[2]],
+                                        host.mul(rIv, host.index(stR[0])), i32Ty);
+      Value srcV = host.div(routeDest, host.index(mult));
       if (wide) {
-        Value fromPtr = emitPtr(u16Ty, true, hostArgs[opSlots[0]],
-                                hMul(srcV, hConst(stA[1 - ak])));
-        Value toPtr = emitPtr(f32Ty, false, dstBuf, hMul(rIv, K_v));
-        Block *kBb = makeHostFor(z0, K_v, c1);
-        enterBlock(kBb);
+        Value fromPtr = host.address(u16Ty, true, hostArgs[opSlots[0]],
+                                host.mul(srcV, host.index(stA[1 - ak])));
+        Value toPtr = host.address(f32Ty, false, dstBuf, host.mul(rIv, K_v));
+        Block *kBb = host.loop(z0, K_v, c1);
+        host.enter(kBb);
         Value kIv = kBb->getArgument(0);
-        emitElemAssign(dt == "bf16" ? "expand_bf" : "expand_f16", toPtr, kIv,
-                       f32Ty, fromPtr, hMul(kIv, hConst(stA[ak])), u16Ty, 4);
+        host.element(dt == "bf16" ? "expand_bf" : "expand_f16", toPtr, kIv,
+                       f32Ty, fromPtr, host.mul(kIv, host.index(stA[ak])), u16Ty, 4);
       } else {
         int64_t bytes =
             dt == "f32" || dt == "i32" ? 4 : dt == "i8" || dt == "u8" ? 1 : 2;
-        Value fromPtr = emitPtr(u8Ty, true, hostArgs[opSlots[0]],
-                                hMul(srcV, hConst(stA[1 - ak] * bytes)));
+        Value fromPtr = host.address(u8Ty, true, hostArgs[opSlots[0]],
+                                host.mul(srcV, host.index(stA[1 - ak] * bytes)));
         Value toPtr =
-            emitPtr(u8Ty, false, dstBuf, hMul(rIv, hConst(K * bytes)));
+            host.address(u8Ty, false, dstBuf, host.mul(rIv, host.index(K * bytes)));
         if (stA[ak] == 1) {
-          emitSpan("memcpy", {toPtr, fromPtr, K_v}, bytes);
+          host.span("memcpy", {toPtr, fromPtr, K_v}, bytes);
         } else {
-          Block *kBb = makeHostFor(z0, K_v, c1);
-          enterBlock(kBb);
+          Block *kBb = host.loop(z0, K_v, c1);
+          host.enter(kBb);
           Value kIv = kBb->getArgument(0);
-          emitElemMemcpy(emitPtr(u8Ty, false, toPtr, hMul(kIv, hConst(bytes))),
-                         emitPtr(u8Ty, true, fromPtr,
-                                 hMul(kIv, hConst(stA[ak] * bytes))),
+          host.copyElement(host.address(u8Ty, false, toPtr, host.mul(kIv, host.index(bytes))),
+                         host.address(u8Ty, true, fromPtr,
+                                 host.mul(kIv, host.index(stA[ak] * bytes))),
                          bytes);
         }
       }
@@ -1680,10 +1555,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         symVal = env.dest;
         break;
       case OriginSym::DestDivMult:
-        symVal = hDiv(env.dest, hConst(multiplicity));
+        symVal = host.div(env.dest, host.index(multiplicity));
         break;
       case OriginSym::DestModMult:
-        symVal = hRem(env.dest, hConst(multiplicity));
+        symVal = host.rem(env.dest, host.index(multiplicity));
         break;
       case OriginSym::Col:
         symVal = env.c;
@@ -1698,13 +1573,13 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         symVal = env.chunk;
         break;
       case OriginSym::ChunkTimesK:
-        symVal = hMul(env.chunk, K_v);
+        symVal = host.mul(env.chunk, K_v);
         break;
       case OriginSym::Head:
         symVal = env.head;
         break;
       }
-      acc = hAdd(acc, hMul(symVal, hConst(term.stride)));
+      acc = host.add(acc, host.mul(symVal, host.index(term.stride)));
     }
     return acc;
   };
@@ -1718,38 +1593,38 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Value basePtr;
     if (routed && i == 0) {
       int64_t mBytes = packing == "f32-panels-per-call" ? 4 : argElemBytes;
-      basePtr = emitPtr(u8Ty, false, membersBuf, hMul(env.r, hConst(K * mBytes)));
+      basePtr = host.address(u8Ty, false, membersBuf, host.mul(env.r, host.index(K * mBytes)));
     } else if (routed && v.writes) {
       env.routedOutBuf =
-          emitAlloc(hConst(mr * nr * argElemBytes), u8Ty, 3, "stack", 1);
+          host.allocate(host.index(mr * nr * argElemBytes), u8Ty, 3, "stack", 1);
       basePtr = env.routedOutBuf;
     } else if (useTlsPanelStream && i == 0) {
       basePtr = env.aTile;
     } else if (useTlsPanelStream && i == 1) {
-      basePtr = emitPtr(f32Ty, false, env.bGrp,
-                        hMul(hSub(env.ci, env.cb), hConst(K * nr)));
+      basePtr = host.address(f32Ty, false, env.bGrp,
+                        host.mul(host.sub(env.ci, env.cb), host.index(K * nr)));
     } else if (i == 0 && (packing == "mapped-f32-panels" ||
                           packing == "decoded-f32-per-call" ||
                           packing == "decoded-f32-panels")) {
-      basePtr = emitPtr(f32Ty, false, leftBuf, evalOrigin(v, env));
+      basePtr = host.address(f32Ty, false, leftBuf, evalOrigin(v, env));
     } else if (i == 0 && packing == "f32-panels-per-call") {
       int64_t ab = dot.getAttrOfType<IntegerAttr>("lhs_batch").getInt();
-      Value rowIdx = ab < 0 ? env.src : hAdd(hMul(env.g, M_v), env.src);
-      basePtr = emitPtr(
+      Value rowIdx = ab < 0 ? env.src : host.add(host.mul(env.g, M_v), env.src);
+      basePtr = host.address(
           f32Ty, false, leftBuf,
-          hMul(rowIdx, hConst(intentdsl::cpu::paddedLhsPanelStride(K))));
+          host.mul(rowIdx, host.index(intentdsl::cpu::paddedLhsPanelStride(K))));
     } else if (i == 1 &&
                (packing == "mapped-right-per-call" ||
                 packing == "mapped-f32-panels" ||
                 packing == "decoded-f32-per-call")) {
       Type rTy = (packing == "mapped-right-per-call" && v.dtype != "f32") ? u16Ty : f32Ty;
-      basePtr = emitPtr(rTy, false, rhsBuf, evalOrigin(v, env));
+      basePtr = host.address(rTy, false, rhsBuf, evalOrigin(v, env));
     } else if (i == 1 && packing == "signed-dot4-panels") {
       int64_t bb = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      Value pIdx = bb < 0 ? hDiv(env.c, nr_v)
-                          : hAdd(hMul(env.g, nc_v), hDiv(env.c, nr_v));
+      Value pIdx = bb < 0 ? host.div(env.c, nr_v)
+                          : host.add(host.mul(env.g, nc_v), host.div(env.c, nr_v));
       basePtr =
-          emitPtr(u8Ty, false, rhsBuf, hMul(pIdx, hConst(nr * (K + 4))));
+          host.address(u8Ty, false, rhsBuf, host.mul(pIdx, host.index(nr * (K + 4))));
     } else if (i == 1 && (packing == "rhs-panels-per-call" ||
                           packing == "f32-panels-per-call" ||
                           packing == "decoded-f32-panels" ||
@@ -1765,16 +1640,16 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       int64_t kSpan = packing == "vnni-pack32-panels"
                           ? (((K + kAlignBlk - 1) / kAlignBlk) * kAlignBlk)
                           : K;
-      Value pIdx = bb < 0 ? hDiv(env.c, nr_v)
-                          : hAdd(hMul(env.g, nc_v), hDiv(env.c, nr_v));
-      basePtr = emitPtr(u8Ty, false, rhsBuf,
-                        hMul(pIdx, hConst(kSpan * nr * pBytes)));
+      Value pIdx = bb < 0 ? host.div(env.c, nr_v)
+                          : host.add(host.mul(env.g, nc_v), host.div(env.c, nr_v));
+      basePtr = host.address(u8Ty, false, rhsBuf,
+                        host.mul(pIdx, host.index(kSpan * nr * pBytes)));
     } else {
-      basePtr = emitPtr(u8Ty, false, hostArgs[v.slot],
-                        hMul(evalOrigin(v, env), hConst(argElemBytes)));
+      basePtr = host.address(u8Ty, false, hostArgs[v.slot],
+                        host.mul(evalOrigin(v, env), host.index(argElemBytes)));
     }
     if (floatOff)
-      basePtr = emitPtr(f32Ty, true, basePtr, floatOff);
+      basePtr = host.address(f32Ty, true, basePtr, floatOff);
     return basePtr;
   };
 
@@ -1796,7 +1671,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
             b.getNamedAttr("has_ext_c", b.getBoolAttr(bool(extCVal)))});
   };
 
-  enterBlock(parBb);
+  host.enter(parBb);
   Value brgScratchVal;
   if (usesBrgemm) {
     brgScratchVal =
@@ -1816,25 +1691,25 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Operation *tinfo = makeOp(b, loc, "host_omp_thread_info", {},
                               {b.getIndexType(), b.getIndexType()});
     Value tidV = tinfo->getResult(0), nthV = tinfo->getResult(1);
-    Value c0t = hDiv(hMul(nc_v, tidV), nthV);
-    Value c1t = hDiv(hMul(nc_v, hAdd(tidV, c1)), nthV);
-    Value bGrpBuf = emitAlloc(hConst(tlsCg * K * nr), f32Ty, 1, "tls", 4);
-    Value aTileBuf = emitAlloc(hConst(mr * ldaPad), f32Ty, 0, "tls", 4);
+    Value c0t = host.div(host.mul(nc_v, tidV), nthV);
+    Value c1t = host.div(host.mul(nc_v, host.add(tidV, c1)), nthV);
+    Value bGrpBuf = host.allocate(host.index(tlsCg * K * nr), f32Ty, 1, "tls", 4);
+    Value aTileBuf = host.allocate(host.index(mr * ldaPad), f32Ty, 0, "tls", 4);
     Value cMacroBuf;
     if (useKcMacro)
-      cMacroBuf = emitAlloc(hConst(mr * nr), f32Ty, 3, "stack", 4);
-    Value okCond = hAnd(
-        hAnd(makeOp(b, loc, "host_thr_ok", {}, {b.getI1Type()})->getResult(0),
+      cMacroBuf = host.allocate(host.index(mr * nr), f32Ty, 3, "stack", 4);
+    Value okCond = host.bitAnd(
+        host.bitAnd(makeOp(b, loc, "host_thr_ok", {}, {b.getI1Type()})->getResult(0),
              makeOp(b, loc, "host_ptr_valid", {bGrpBuf}, {b.getI1Type()})
                  ->getResult(0)),
         makeOp(b, loc, "host_ptr_valid", {aTileBuf}, {b.getI1Type()})
             ->getResult(0));
-    Block *okIf = makeHostIf(okCond);
-    enterBlock(okIf);
-    Block *cbBb = makeHostFor(c0t, c1t, hConst(tlsCg));
-    enterBlock(cbBb);
+    Block *okIf = host.guard(okCond);
+    host.enter(okIf);
+    Block *cbBb = host.loop(c0t, c1t, host.index(tlsCg));
+    host.enter(cbBb);
     Value cbIv = cbBb->getArgument(0);
-    Value ceV = hMin(hAdd(cbIv, hConst(tlsCg)), c1t);
+    Value ceV = host.min(host.add(cbIv, host.index(tlsCg)), c1t);
     {
       unsigned rhsSlot = slotOf(tlsRhsPrep->getOperand(0));
       auto stB = argStrides(rhsSlot);
@@ -1843,62 +1718,62 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       int64_t bb = tlsRhsPrep->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
       int64_t bn =
           tlsRhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
-      Block *pbBb = makeHostFor(cbIv, ceV, c1);
-      enterBlock(pbBb);
+      Block *pbBb = host.loop(cbIv, ceV, c1);
+      host.enter(pbBb);
       Value ciIv = pbBb->getArgument(0);
-      Value cV = hMul(ciIv, nr_v);
-      Value validV = hMin(hSub(N_v, cV), nr_v);
+      Value cV = host.mul(ciIv, nr_v);
+      Value validV = host.min(host.sub(N_v, cV), nr_v);
       if (stB[bn] == 1) {
-        Block *kBb = makeHostFor(z0, K_v, c1);
-        enterBlock(kBb);
+        Block *kBb = host.loop(z0, K_v, c1);
+        host.enter(kBb);
         Value kIv = kBb->getArgument(0);
-        Value srcPtr = emitPtr(u16Ty, true, hostArgs[rhsSlot],
-                               hAdd(hMul(kIv, hConst(stB[bk])), cV));
-        Value outPtr = emitPtr(
+        Value srcPtr = host.address(u16Ty, true, hostArgs[rhsSlot],
+                               host.add(host.mul(kIv, host.index(stB[bk])), cV));
+        Value outPtr = host.address(
             f32Ty, false, bGrpBuf,
-            hMul(hAdd(hMul(hSub(ciIv, cbIv), K_v), kIv), nr_v));
-        emitSpan(dtB == "bf16" ? "widen_bf16" : "widen_f16",
+            host.mul(host.add(host.mul(host.sub(ciIv, cbIv), K_v), kIv), nr_v));
+        host.span(dtB == "bf16" ? "widen_bf16" : "widen_f16",
                  {outPtr, srcPtr, validV}, 4);
-        Block *zIf = makeHostIf(hCmp(arith::CmpIPredicate::slt, validV, nr_v));
-        enterBlock(zIf);
-        emitSpan("zero",
-                 {emitPtr(f32Ty, false, outPtr, validV), hSub(nr_v, validV)}, 4);
+        Block *zIf = host.guard(host.cmp(arith::CmpIPredicate::slt, validV, nr_v));
+        host.enter(zIf);
+        host.span("zero",
+                 {host.address(f32Ty, false, outPtr, validV), host.sub(nr_v, validV)}, 4);
       } else if (stB[bk] == 1) {
-        Value srcPtr = emitPtr(u16Ty, true, hostArgs[rhsSlot],
-                               hMul(cV, hConst(stB[bn])));
-        Value outPtr = emitPtr(f32Ty, false, bGrpBuf,
-                               hMul(hSub(ciIv, cbIv), hConst(K * nr)));
-        emitSpan(dtB == "bf16" ? "widen_transpose_bf16" : "widen_transpose_f16",
-                 {outPtr, srcPtr, K_v, validV, nr_v, hConst(stB[bn])}, 4);
+        Value srcPtr = host.address(u16Ty, true, hostArgs[rhsSlot],
+                               host.mul(cV, host.index(stB[bn])));
+        Value outPtr = host.address(f32Ty, false, bGrpBuf,
+                               host.mul(host.sub(ciIv, cbIv), host.index(K * nr)));
+        host.span(dtB == "bf16" ? "widen_transpose_bf16" : "widen_transpose_f16",
+                 {outPtr, srcPtr, K_v, validV, nr_v, host.index(stB[bn])}, 4);
       } else {
-        Block *kBb = makeHostFor(z0, K_v, c1);
-        enterBlock(kBb);
+        Block *kBb = host.loop(z0, K_v, c1);
+        host.enter(kBb);
         Value kIv = kBb->getArgument(0);
-        Value srcPtr = emitPtr(u16Ty, true, hostArgs[rhsSlot],
-                               hAdd(hMul(kIv, hConst(stB[bk])),
-                                    hMul(cV, hConst(stB[bn]))));
-        Value outPtr = emitPtr(
+        Value srcPtr = host.address(u16Ty, true, hostArgs[rhsSlot],
+                               host.add(host.mul(kIv, host.index(stB[bk])),
+                                    host.mul(cV, host.index(stB[bn]))));
+        Value outPtr = host.address(
             f32Ty, false, bGrpBuf,
-            hMul(hAdd(hMul(hSub(ciIv, cbIv), K_v), kIv), nr_v));
-        Block *jBb = makeHostFor(z0, validV, c1);
-        enterBlock(jBb);
+            host.mul(host.add(host.mul(host.sub(ciIv, cbIv), K_v), kIv), nr_v));
+        Block *jBb = host.loop(z0, validV, c1);
+        host.enter(jBb);
         Value jIv = jBb->getArgument(0);
-        emitElemAssign(dtB == "bf16" ? "expand_bf" : "expand_f16", outPtr, jIv,
-                       f32Ty, srcPtr, hMul(jIv, hConst(stB[bn])), u16Ty, 4);
-        enterBlock(kBb);
-        Block *zIf = makeHostIf(hCmp(arith::CmpIPredicate::slt, validV, nr_v));
-        enterBlock(zIf);
-        emitSpan("zero",
-                 {emitPtr(f32Ty, false, outPtr, validV), hSub(nr_v, validV)}, 4);
+        host.element(dtB == "bf16" ? "expand_bf" : "expand_f16", outPtr, jIv,
+                       f32Ty, srcPtr, host.mul(jIv, host.index(stB[bn])), u16Ty, 4);
+        host.enter(kBb);
+        Block *zIf = host.guard(host.cmp(arith::CmpIPredicate::slt, validV, nr_v));
+        host.enter(zIf);
+        host.span("zero",
+                 {host.address(f32Ty, false, outPtr, validV), host.sub(nr_v, validV)}, 4);
       }
     }
-    enterBlock(cbBb);
-    Block *riBb = makeHostFor(z0, mb_v, c1);
-    enterBlock(riBb);
+    host.enter(cbBb);
+    Block *riBb = host.loop(z0, mb_v, c1);
+    host.enter(riBb);
     Value riIv = riBb->getArgument(0);
     emitGuardNotThrOk();
-    Value rV = hMul(riIv, mr_v);
-    Value RV = hMin(hSub(M_v, rV), mr_v);
+    Value rV = host.mul(riIv, mr_v);
+    Value RV = host.min(host.sub(M_v, rV), mr_v);
     {
       unsigned lhsSlot = slotOf(tlsLhsPrep->getOperand(0));
       auto stA = argStrides(lhsSlot);
@@ -1907,33 +1782,33 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       int64_t ab = tlsLhsPrep->getAttrOfType<IntegerAttr>("lhs_batch").getInt();
       int64_t am =
           tlsLhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
-      Block *rwBb = makeHostFor(z0, RV, c1);
-      enterBlock(rwBb);
+      Block *rwBb = host.loop(z0, RV, c1);
+      host.enter(rwBb);
       Value rwIv = rwBb->getArgument(0);
-      Value aIn = emitPtr(u16Ty, true, hostArgs[lhsSlot],
-                          hMul(hAdd(rV, rwIv), hConst(stA[am])));
-      Value aOut = emitPtr(f32Ty, false, aTileBuf, hMul(rwIv, hConst(ldaPad)));
-      emitSpan(dtA == "bf16" ? "widen_bf16" : "widen_f16", {aOut, aIn, K_v}, 4);
+      Value aIn = host.address(u16Ty, true, hostArgs[lhsSlot],
+                          host.mul(host.add(rV, rwIv), host.index(stA[am])));
+      Value aOut = host.address(f32Ty, false, aTileBuf, host.mul(rwIv, host.index(ldaPad)));
+      host.span(dtA == "bf16" ? "widen_bf16" : "widen_f16", {aOut, aIn, K_v}, 4);
     }
-    enterBlock(riBb);
-    Block *ciBb = makeHostFor(cbIv, ceV, c1);
-    enterBlock(ciBb);
+    host.enter(riBb);
+    Block *ciBb = host.loop(cbIv, ceV, c1);
+    host.enter(ciBb);
     Value ciIv = ciBb->getArgument(0);
     emitGuardNotThrOk();
-    Value cV = hMul(ciIv, nr_v);
-    Value CV = hMin(hSub(N_v, cV), nr_v);
+    Value cV = host.mul(ciIv, nr_v);
+    Value CV = host.min(host.sub(N_v, cV), nr_v);
     HostCoordEnv env{z0, cV, rV, rV, rV, RV, CV, z0, z0, z0,
                      ciIv, cbIv, aTileBuf, bGrpBuf, {}};
     if (useKcMacro) {
-      Value kLastV = hConst(kLastStatic);
+      Value kLastV = host.index(kLastStatic);
       {
-        Block *k0Bb = makeHostFor(z0, kLastV, hConst(kBrgemmKc));
-        enterBlock(k0Bb);
+        Block *k0Bb = host.loop(z0, kLastV, host.index(kBrgemmKc));
+        host.enter(k0Bb);
         Value k0Iv = k0Bb->getArgument(0);
         Value p0 = emitViewPtrVal(0, env);
-        Value aSub = emitPtr(f32Ty, true, p0, k0Iv);
+        Value aSub = host.address(f32Ty, true, p0, k0Iv);
         Value p1 = emitViewPtrVal(1, env);
-        Value bSub = emitPtr(f32Ty, true, p1, hMul(k0Iv, hConst(ldb)));
+        Value bSub = host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
         Value bh =
             makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV, k0Iv},
                    {b.getIndexType()},
@@ -1943,7 +1818,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         makeOp(b, loc, "host_brgemm_acc_call",
                {bh, aSub, bSub, cMacroBuf, brgScratchVal});
       }
-      enterBlock(ciBb);
+      host.enter(ciBb);
       Value bh =
           makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV},
                  {b.getIndexType()},
@@ -1954,7 +1829,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       for (size_t i = 0; i < views.size(); ++i)
         pVals.push_back(emitViewPtrVal(
             i, env,
-            i == 0 ? kLastV : (i == 1 ? hConst(kLastStatic * ldb) : Value{})));
+            i == 0 ? kLastV : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
       emitCallPanel(pVals, RV, CV, bh, brgScratchVal, cMacroBuf);
     } else {
       Value bh =
@@ -1968,7 +1843,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         pVals.push_back(emitViewPtrVal(i, env));
       emitCallPanel(pVals, RV, CV, bh, brgScratchVal);
     }
-    enterBlock(parBb);
+    host.enter(parBb);
     makeOp(b, loc, "host_free", {aTileBuf}, {},
            {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(0))});
     makeOp(b, loc, "host_free", {bGrpBuf}, {},
@@ -1976,45 +1851,45 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   } else if (useKcMacro && domain.hasAttr("cpu.grid_2d")) {
     int64_t ldb = views[1].panelStrides[0];
     int64_t kLastStatic = ((K - 1) / kBrgemmKc) * kBrgemmKc;
-    Value kLastV = hConst(kLastStatic);
+    Value kLastV = host.index(kLastStatic);
     Operation *tinfo = makeOp(b, loc, "host_omp_thread_info", {},
                               {b.getIndexType(), b.getIndexType()});
     Value tidV = tinfo->getResult(0), nthV = tinfo->getResult(1);
     Value mod4Eq0 =
-        hCmp(arith::CmpIPredicate::eq, hRem(nthV, hConst(4)), z0);
+        host.cmp(arith::CmpIPredicate::eq, host.rem(nthV, host.index(4)), z0);
     Value mod2Eq0 =
-        hCmp(arith::CmpIPredicate::eq, hRem(nthV, hConst(2)), z0);
+        host.cmp(arith::CmpIPredicate::eq, host.rem(nthV, host.index(2)), z0);
     Value tnV = ncStatic >= 4
-                    ? hSel(mod4Eq0, hConst(4), hSel(mod2Eq0, hConst(2), c1))
-                    : (ncStatic >= 2 ? hSel(mod2Eq0, hConst(2), c1) : c1);
-    Value tmV = hDiv(nthV, tnV);
-    Value txV = hRem(tidV, tnV);
-    Value tyV = hDiv(tidV, tnV);
-    Value c0t = hDiv(hMul(nc_v, txV), tnV);
-    Value c1t = hDiv(hMul(nc_v, hAdd(txV, c1)), tnV);
-    Value r0t = hDiv(hMul(mb_v, tyV), tmV);
-    Value r1t = hDiv(hMul(mb_v, hAdd(tyV, c1)), tmV);
-    Value cMacroBuf = emitAlloc(hConst(mr * nr), f32Ty, 3, "stack", 4);
-    Block *ciBb = makeHostFor(c0t, c1t, c1);
-    enterBlock(ciBb);
+                    ? host.select(mod4Eq0, host.index(4), host.select(mod2Eq0, host.index(2), c1))
+                    : (ncStatic >= 2 ? host.select(mod2Eq0, host.index(2), c1) : c1);
+    Value tmV = host.div(nthV, tnV);
+    Value txV = host.rem(tidV, tnV);
+    Value tyV = host.div(tidV, tnV);
+    Value c0t = host.div(host.mul(nc_v, txV), tnV);
+    Value c1t = host.div(host.mul(nc_v, host.add(txV, c1)), tnV);
+    Value r0t = host.div(host.mul(mb_v, tyV), tmV);
+    Value r1t = host.div(host.mul(mb_v, host.add(tyV, c1)), tmV);
+    Value cMacroBuf = host.allocate(host.index(mr * nr), f32Ty, 3, "stack", 4);
+    Block *ciBb = host.loop(c0t, c1t, c1);
+    host.enter(ciBb);
     Value ciIv = ciBb->getArgument(0);
-    Value cV = hMul(ciIv, nr_v);
-    Value CV = hMin(hSub(N_v, cV), nr_v);
-    Block *riBb = makeHostFor(r0t, r1t, c1);
-    enterBlock(riBb);
+    Value cV = host.mul(ciIv, nr_v);
+    Value CV = host.min(host.sub(N_v, cV), nr_v);
+    Block *riBb = host.loop(r0t, r1t, c1);
+    host.enter(riBb);
     Value riIv = riBb->getArgument(0);
     emitGuardNotThrOk();
-    Value rV = hMul(riIv, mr_v);
-    Value RV = hMin(hSub(M_v, rV), mr_v);
+    Value rV = host.mul(riIv, mr_v);
+    Value RV = host.min(host.sub(M_v, rV), mr_v);
     HostCoordEnv env{z0, cV, rV, rV, rV, RV, CV, z0, z0, z0, {}, {}, {}, {}, {}};
     {
-      Block *k0Bb = makeHostFor(z0, kLastV, hConst(kBrgemmKc));
-      enterBlock(k0Bb);
+      Block *k0Bb = host.loop(z0, kLastV, host.index(kBrgemmKc));
+      host.enter(k0Bb);
       Value k0Iv = k0Bb->getArgument(0);
       Value p0 = emitViewPtrVal(0, env);
-      Value aSub = emitPtr(f32Ty, true, p0, k0Iv);
+      Value aSub = host.address(f32Ty, true, p0, k0Iv);
       Value p1 = emitViewPtrVal(1, env);
-      Value bSub = emitPtr(f32Ty, true, p1, hMul(k0Iv, hConst(ldb)));
+      Value bSub = host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
       Value bh =
           makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV, k0Iv},
                  {b.getIndexType()},
@@ -2023,7 +1898,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       makeOp(b, loc, "host_brgemm_acc_call",
              {bh, aSub, bSub, cMacroBuf, brgScratchVal});
     }
-    enterBlock(riBb);
+    host.enter(riBb);
     Value bh =
         makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV}, {b.getIndexType()},
                {b.getNamedAttr("plan_kind", b.getStringAttr("main"))})
@@ -2032,7 +1907,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     for (size_t i = 0; i < views.size(); ++i)
       pVals.push_back(emitViewPtrVal(
           i, env,
-          i == 0 ? kLastV : (i == 1 ? hConst(kLastStatic * ldb) : Value{})));
+          i == 0 ? kLastV : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
     emitCallPanel(pVals, RV, CV, bh, brgScratchVal, cMacroBuf);
   } else if (useKcMacro) {
     int64_t cb = ncStatic >= 4 ? 4 : (ncStatic >= 2 ? 2 : 1);
@@ -2043,44 +1918,44 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     int64_t ncM = (ncStatic + cb - 1) / cb;
     int64_t mjobs = G * ncM * mbM;
     int64_t kLastStatic = ((K - 1) / kBrgemmKc) * kBrgemmKc;
-    Value kLastV = hConst(kLastStatic);
+    Value kLastV = host.index(kLastStatic);
     Value cMacroBuf =
-        emitAlloc(hConst(rb * cb * tileElems), f32Ty, 3, "stack", 4);
+        host.allocate(host.index(rb * cb * tileElems), f32Ty, 3, "stack", 4);
     Block *ptBb =
-        makeHostOmpFor(z0, hConst(mjobs), c1, true, false, "dynamic", 1);
-    enterBlock(ptBb);
+        makeHostOmpFor(z0, host.index(mjobs), c1, true, false, "dynamic", 1);
+    host.enter(ptBb);
     Value mjobIv = ptBb->getArgument(0);
     emitGuardNotThrOk();
-    Value gV = hDiv(mjobIv, hConst(ncM * mbM));
-    Value mrem = hRem(mjobIv, hConst(ncM * mbM));
-    Value cmV = hDiv(mrem, hConst(mbM));
-    Value rmV = hRem(mrem, hConst(mbM));
-    Value cbCur = hMin(hSub(nc_v, hMul(cmV, hConst(cb))), hConst(cb));
-    Value rbCur = hMin(hSub(mb_v, hMul(rmV, hConst(rb))), hConst(rb));
+    Value gV = host.div(mjobIv, host.index(ncM * mbM));
+    Value mrem = host.rem(mjobIv, host.index(ncM * mbM));
+    Value cmV = host.div(mrem, host.index(mbM));
+    Value rmV = host.rem(mrem, host.index(mbM));
+    Value cbCur = host.min(host.sub(nc_v, host.mul(cmV, host.index(cb))), host.index(cb));
+    Value rbCur = host.min(host.sub(mb_v, host.mul(rmV, host.index(rb))), host.index(rb));
     {
-      Block *k0Bb = makeHostFor(z0, kLastV, hConst(kBrgemmKc));
-      enterBlock(k0Bb);
+      Block *k0Bb = host.loop(z0, kLastV, host.index(kBrgemmKc));
+      host.enter(k0Bb);
       Value k0Iv = k0Bb->getArgument(0);
-      Block *ci1Bb = makeHostFor(z0, cbCur, c1);
-      enterBlock(ci1Bb);
+      Block *ci1Bb = host.loop(z0, cbCur, c1);
+      host.enter(ci1Bb);
       Value ciIv = ci1Bb->getArgument(0);
-      Value cV = hMul(hAdd(hMul(cmV, hConst(cb)), ciIv), nr_v);
-      Value CV = hMin(hSub(N_v, cV), nr_v);
+      Value cV = host.mul(host.add(host.mul(cmV, host.index(cb)), ciIv), nr_v);
+      Value CV = host.min(host.sub(N_v, cV), nr_v);
       HostCoordEnv envB{gV, cV, z0, z0, z0, z0, CV, z0, z0, z0, {}, {}, {}, {}, {}};
       Value p1 = emitViewPtrVal(1, envB);
-      Value bSub = emitPtr(f32Ty, true, p1, hMul(k0Iv, hConst(ldb)));
-      Block *ri1Bb = makeHostFor(z0, rbCur, c1);
-      enterBlock(ri1Bb);
+      Value bSub = host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
+      Block *ri1Bb = host.loop(z0, rbCur, c1);
+      host.enter(ri1Bb);
       Value riIv = ri1Bb->getArgument(0);
       emitGuardNotThrOk();
-      Value rV = hMul(hAdd(hMul(rmV, hConst(rb)), riIv), mr_v);
-      Value RV = hMin(hSub(M_v, rV), mr_v);
+      Value rV = host.mul(host.add(host.mul(rmV, host.index(rb)), riIv), mr_v);
+      Value RV = host.min(host.sub(M_v, rV), mr_v);
       HostCoordEnv envA{gV, cV, rV, rV, rV, RV, CV, z0, z0, z0, {}, {}, {}, {}, {}};
       Value p0 = emitViewPtrVal(0, envA);
-      Value aSub = emitPtr(f32Ty, true, p0, k0Iv);
-      Value cSub = emitPtr(
+      Value aSub = host.address(f32Ty, true, p0, k0Iv);
+      Value cSub = host.address(
           f32Ty, false, cMacroBuf,
-          hMul(hAdd(hMul(riIv, hConst(cb)), ciIv), hConst(tileElems)));
+          host.mul(host.add(host.mul(riIv, host.index(cb)), ciIv), host.index(tileElems)));
       Value bh =
           makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV, k0Iv},
                  {b.getIndexType()},
@@ -2089,19 +1964,19 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       makeOp(b, loc, "host_brgemm_acc_call",
              {bh, aSub, bSub, cSub, brgScratchVal});
     }
-    enterBlock(ptBb);
+    host.enter(ptBb);
     {
-      Block *ci2Bb = makeHostFor(z0, cbCur, c1);
-      enterBlock(ci2Bb);
+      Block *ci2Bb = host.loop(z0, cbCur, c1);
+      host.enter(ci2Bb);
       Value ciIv = ci2Bb->getArgument(0);
-      Value cV = hMul(hAdd(hMul(cmV, hConst(cb)), ciIv), nr_v);
-      Value CV = hMin(hSub(N_v, cV), nr_v);
-      Block *ri2Bb = makeHostFor(z0, rbCur, c1);
-      enterBlock(ri2Bb);
+      Value cV = host.mul(host.add(host.mul(cmV, host.index(cb)), ciIv), nr_v);
+      Value CV = host.min(host.sub(N_v, cV), nr_v);
+      Block *ri2Bb = host.loop(z0, rbCur, c1);
+      host.enter(ri2Bb);
       Value riIv = ri2Bb->getArgument(0);
       emitGuardNotThrOk();
-      Value rV = hMul(hAdd(hMul(rmV, hConst(rb)), riIv), mr_v);
-      Value RV = hMin(hSub(M_v, rV), mr_v);
+      Value rV = host.mul(host.add(host.mul(rmV, host.index(rb)), riIv), mr_v);
+      Value RV = host.min(host.sub(M_v, rV), mr_v);
       HostCoordEnv env{gV, cV, rV, rV, rV, RV, CV, z0, z0, z0, {}, {}, {}, {}, {}};
       Value bh =
           makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV},
@@ -2112,15 +1987,15 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       for (size_t i = 0; i < views.size(); ++i)
         pVals.push_back(emitViewPtrVal(
             i, env,
-            i == 0 ? kLastV : (i == 1 ? hConst(kLastStatic * ldb) : Value{})));
-      Value cSub = emitPtr(
+            i == 0 ? kLastV : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
+      Value cSub = host.address(
           f32Ty, false, cMacroBuf,
-          hMul(hAdd(hMul(riIv, hConst(cb)), ciIv), hConst(tileElems)));
+          host.mul(host.add(host.mul(riIv, host.index(cb)), ciIv), host.index(tileElems)));
       emitCallPanel(pVals, RV, CV, bh, brgScratchVal, cSub);
     }
   } else {
     Block *ptBb = makeHostOmpFor(z0, jobs_v, c1, true, false);
-    enterBlock(ptBb);
+    host.enter(ptBb);
     Value jobIv = ptBb->getArgument(0);
     if (usesBrgemm)
       emitGuardNotThrOk();
@@ -2147,7 +2022,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       rV = gbOp->getResult(0);
       endV = gbOp->getResult(1);
       makeOp(b, loc, "host_guard_continue",
-             {hCmp(arith::CmpIPredicate::sge, rV, endV)});
+             {host.cmp(arith::CmpIPredicate::sge, rV, endV)});
     }
     SmallVector<Value, 4> rcOps{rV, endV, cV};
     if (routed)
@@ -2179,46 +2054,46 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   }
 
   if (routed && routedPostScope) {
-    enterBlock(routedPostScope);
+    host.enter(routedPostScope);
     int64_t dstBytes =
         cast<MemRefType>(dstArg.getType()).getElementTypeBitWidth() / 8;
-    Block *sBb = makeHostFor(z0, routedEnv.R, c1);
-    enterBlock(sBb);
+    Block *sBb = host.loop(z0, routedEnv.R, c1);
+    host.enter(sBb);
     Value iIv = sBb->getArgument(0);
-    Value di = emitHostLoadIdx(
+    Value di = host.loadIndex(
         hostArgs[routesSlot],
-        hMul(hAdd(routedEnv.r, iIv), hConst(routesStride)), i32Ty);
-    Value outOff = hMul(
-        hAdd(hAdd(hMul(hDiv(di, hConst(multiplicity)),
-                       hConst(origDstStrides[0])),
-                  hMul(hRem(di, hConst(multiplicity)),
-                       hConst(origDstStrides[1]))),
-             hMul(routedEnv.c, hConst(origDstStrides[2]))),
-        hConst(dstBytes));
-    Value outPtr = emitPtr(u8Ty, false, hostArgs[slotOf(dstArg)], outOff);
-    Value fromPtr = emitPtr(u8Ty, true, routedEnv.routedOutBuf,
-                            hMul(iIv, hConst(nr * dstBytes)));
+        host.mul(host.add(routedEnv.r, iIv), host.index(routesStride)), i32Ty);
+    Value outOff = host.mul(
+        host.add(host.add(host.mul(host.div(di, host.index(multiplicity)),
+                       host.index(origDstStrides[0])),
+                  host.mul(host.rem(di, host.index(multiplicity)),
+                       host.index(origDstStrides[1]))),
+             host.mul(routedEnv.c, host.index(origDstStrides[2]))),
+        host.index(dstBytes));
+    Value outPtr = host.address(u8Ty, false, hostArgs[slotOf(dstArg)], outOff);
+    Value fromPtr = host.address(u8Ty, true, routedEnv.routedOutBuf,
+                            host.mul(iIv, host.index(nr * dstBytes)));
     if (origDstStrides[2] == 1) {
-      emitSpan("memcpy", {outPtr, fromPtr, routedEnv.C}, dstBytes);
+      host.span("memcpy", {outPtr, fromPtr, routedEnv.C}, dstBytes);
     } else {
-      Block *jBb = makeHostFor(z0, routedEnv.C, c1);
-      enterBlock(jBb);
+      Block *jBb = host.loop(z0, routedEnv.C, c1);
+      host.enter(jBb);
       Value jIv = jBb->getArgument(0);
-      emitElemMemcpy(
-          emitPtr(u8Ty, false, outPtr,
-                  hMul(jIv, hConst(origDstStrides[2] * dstBytes))),
-          emitPtr(u8Ty, true, fromPtr, hMul(jIv, hConst(dstBytes))), dstBytes);
+      host.copyElement(
+          host.address(u8Ty, false, outPtr,
+                  host.mul(jIv, host.index(origDstStrides[2] * dstBytes))),
+          host.address(u8Ty, true, fromPtr, host.mul(jIv, host.index(dstBytes))), dstBytes);
     }
   }
 
   if (usesBrgemm) {
-    enterBlock(parBb);
+    host.enter(parBb);
     makeOp(b, loc, "host_brgemm_ctx_release");
     makeOp(b, loc, "host_thread_scratch_free", {brgScratchVal}, {},
            {b.getNamedAttr("stack_bytes", b.getI64IntegerAttr(8192))});
   }
 
-  enterBlock(&hBb);
+  host.enter(&hBb);
   for (Operation *rop : releaseOps) {
     auto it = hostBufs.find(rop->getOperand(0));
     if (it == hostBufs.end())
