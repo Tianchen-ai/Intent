@@ -154,6 +154,9 @@ capabilities(const llvm::json::Object &options) {
          "scaled_contract"},
         {32, 64, 128, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
          "scaled_contract"}};
+  if (*architecture == 120 && !indices->permitTma)
+    matrix->tiles.push_back({64, 64, 128,
+        R"({"num_ctas":1,"occupancy":2,"opt_level":3})", "contract", 2});
   for (auto &tile : matrix->tiles) {
     auto native = llvm::json::parse(tile.native);
     if (!native)
