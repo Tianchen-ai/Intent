@@ -5,6 +5,7 @@
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "llvm/Support/MathExtras.h"
 #include <climits>
+#include <set>
 
 namespace intentdsl::dsa {
 using namespace mlir;
@@ -173,11 +174,11 @@ bool canAsyncWriteBack(func::FuncOp fn, int64_t depth) {
 static llvm::Expected<DictionaryAttr>
 planStorage(func::FuncOp fn, const LocalSupply &c, int64_t depth,
             int64_t participants, bool persistent, bool reuse, int64_t batch,
-            bool approximate) {
+            bool approximate, std::set<int64_t> *batchLimits = nullptr) {
   if (persistent && !reusableInput(fn))
     return llvm::createStringError(
         "persistent panel requires an immutable row-invariant input");
-  if (batch < 1 || batch > 4 || !llvm::isPowerOf2_64(batch) ||
+  if (batch < 1 ||
       (batch > 1 && !batchableInstances(fn)))
     return llvm::createStringError("invalid supply instance batch");
   if (participants <= 0 || participants > c.consumers)
@@ -212,7 +213,7 @@ planStorage(func::FuncOp fn, const LocalSupply &c, int64_t depth,
     for (auto attr : configs)
       if (auto r = dyn_cast<DictionaryAttr>(attr))
         if (auto rows = r.getAs<IntegerAttr>("rows"))
-          multiRow |= (rows.getInt() * batch) > 1;
+          multiRow |= rows.getInt() > 1 || batch > 1;
   wide = (wide && arithmetic != 0) || batch > 1 ||
          (multiRow && batchableInstances(fn)) ||
          (permuted2D && !hasCollective);
@@ -253,26 +254,52 @@ planStorage(func::FuncOp fn, const LocalSupply &c, int64_t depth,
       return llvm::createStringError("malformed source parameter row");
     auto r = row.getAs<IntegerAttr>("rows").getInt(),
          w = row.getAs<IntegerAttr>("width").getInt();
-    auto effR = r * batch;
-    // A pitched row must align even the narrowest supported element (f16).
+    if (r < 1 || w < 1)
+      return llvm::createStringError("nonpositive tile geometry");
     auto pitch = llvm::alignTo(w, c.alignment / 2);
-    int64_t bytes = 0;
-    for (auto p : phases) {
-      int64_t scratchBytes = (wide ? effR : 1) * pitch * p.collectiveBytes;
-      if (p.collectiveBytes)
-        scratchBytes =
-            std::max<int64_t>(scratchBytes, 32 * effR * int64_t(sizeof(float)));
-      bytes = std::max<int64_t>(
-          bytes, pitch * (depth * effR * (p.inputBytes + p.outputBytes) +
-                          (wide ? effR : 1) * (p.sharedBytes + p.vectorBytes)) +
-                     scratchBytes);
+    int64_t budget = std::min(c.budget, c.capacity);
+    // Every batched instance has a private row of staging and temporaries.
+    // Account for the two separately aligned scratch allocations as in the
+    // emitted layout. Saturate before narrowing an oversized batch request.
+    auto storageBytes = [&](int64_t count) -> int64_t {
+      int64_t members;
+      if (llvm::MulOverflow(r, count, members))
+        return INT64_MAX;
+      using Size = __int128_t;
+      auto align = [&](Size bytes) -> Size {
+        return (bytes + c.alignment - 1) / c.alignment * c.alignment;
+      };
+      Size bytes = 0;
+      for (auto p : phases) {
+        Size group = wide ? members : 1;
+        Size scratch = group * pitch * p.collectiveBytes;
+        if (p.collectiveBytes)
+          scratch = std::max(scratch, Size(32 * sizeof(float)) * members);
+        bytes = std::max(bytes, Size(pitch) *
+            (Size(depth) * members * (p.inputBytes + p.outputBytes) +
+             group * (p.sharedBytes + p.vectorBytes)) + scratch);
+      }
+      if (indexed)
+        bytes = align(bytes) + align(Size(c.indexScratchPerMember) * members);
+      if (hasUniform && c.randomScratchBytes > 0)
+        bytes = align(bytes) + align(c.randomScratchBytes);
+      return std::min<Size>(bytes, INT64_MAX);
+    };
+    auto bytes = storageBytes(batch);
+    if (batchLimits && bytes <= budget && (depth == 1 || c.asynchronous)) {
+      // For wide (multi-instance) groups storage is monotone in the batch.
+      // Probe the exact capacity edge of each available tile, including odd
+      // factors, in addition to the logarithmic interior search.
+      int64_t lo = batch, hi = budget / r;
+      while (lo < hi) {
+        int64_t mid = lo + (hi - lo + 1) / 2;
+        if (storageBytes(mid) <= budget)
+          lo = mid;
+        else
+          hi = mid - 1;
+      }
+      batchLimits->insert(lo);
     }
-    if (indexed)
-      bytes = llvm::alignTo(bytes, c.alignment) +
-              llvm::alignTo(c.indexScratchPerMember * effR, c.alignment);
-    if (hasUniform && c.randomScratchBytes > 0)
-      bytes = llvm::alignTo(bytes, c.alignment) +
-              llvm::alignTo(c.randomScratchBytes, c.alignment);
     auto reason = (depth == 2 && !c.asynchronous)
                       ? "no participant-local DMA completion"
                   : bytes > std::min(c.budget, c.capacity)
@@ -427,11 +454,24 @@ void supply(Unit &u) {
         return facts->approxScratch(i) ? WalkResult::interrupt() : WalkResult::advance();
       }).wasInterrupted();
       std::vector<StructuralCandidate> cs;
-      for(bool persistent:{false,true})for(int64_t n=facts->consumers;n>=1;n/=2){
+      for (bool persistent : {false, true}) {
         if(persistent && !intentdsl::dsa::reusableInput(fn))continue;
-        for (int64_t batch : {1, 2, 4}) {
-          if (batch > 1 && !canBatch)
-            continue;
+        std::set<int64_t> batches{1};
+        if (canBatch) {
+          for (bool approximate : {false, true}) {
+            if (approximate && !canApproximate)
+              continue;
+            auto probe = intentdsl::dsa::planStorage(fn, *facts, depth,
+                facts->consumers, persistent, true, 2, approximate, &batches);
+            if (!probe)
+              return probe.takeError();
+          }
+          int64_t maximum = *batches.rbegin();
+          for (int64_t factor = 1; factor <= maximum / 2; factor *= 2)
+            batches.insert(factor * 2);
+        }
+        for (int64_t n = facts->consumers; n >= 1; n /= 2)
+        for (int64_t batch : batches) {
           auto d=intentdsl::dsa::plan(fn,*facts,depth,n,persistent,batch);
           if(!d)return d.takeError();
           std::string topology=depth==1?"direct":"double-buffer";
