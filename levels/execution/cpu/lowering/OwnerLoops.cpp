@@ -94,7 +94,7 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
           owners.getInt())
     return;
   Value owner = body.getArgument(0);
-  DenseSet<Value> varying{owner}, reads, writes;
+  DenseSet<Value> varying{owner}, reads, writes, flatStreams, invariantReads;
   SmallVector<Operation *> members;
   auto depends = [&](Value v) { return varying.contains(v); };
   bool narrowMemory = true, wideValue = false, iota = false;
@@ -109,8 +109,10 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
         return;
       reads.insert(mem);
       indices = load.getIndices();
-      if (!llvm::any_of(indices, depends))
+      if (!llvm::any_of(indices, depends)) {
+        invariantReads.insert(mem);
         continue;
+      }
     } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
       mem = store.getMemref();
       writes.insert(mem);
@@ -129,6 +131,9 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
             dimOfCpuView(fn, mem, "cpu.shape", 0) < caps.ownerVectorLanes)))
         return;
       narrowMemory &= elem.isF16() || elem.isBF16();
+      if (indices.size() == 1 &&
+          !fn.getArgAttr(cast<BlockArgument>(mem).getArgNumber(), "kir.indexing"))
+        flatStreams.insert(mem);
     } else {
       if (isa<memref::DimOp, arith::ConstantOp>(op))
         continue;
@@ -162,9 +167,14 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
     auto group = aliasGroup(w);
     auto mayAlias = [&](Value v) {
       if (v == w)
-        return false;
+        return invariantReads.contains(v);
       auto other = aliasGroup(v);
-      return !group || !other || group == other;
+      if (group && other)
+        return *group < 0 || *other < 0 || group == other;
+      // Binding rejects partial overlaps with writable arguments. Identical
+      // flat views accessed at [owner] can only alias within the same lane.
+      return !flatStreams.contains(v) || !flatStreams.contains(w) ||
+             invariantReads.contains(v) || invariantReads.contains(w);
     };
     if (llvm::any_of(reads, mayAlias) || llvm::any_of(writes, mayAlias))
       return;
