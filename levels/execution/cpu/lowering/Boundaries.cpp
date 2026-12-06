@@ -773,6 +773,7 @@ void bind(Unit &u) {
               auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
               auto *facts = p.services.get<intentdsl::CallFacts>();
               intentdsl::kir::MatrixFeatures matrix;
+              matrix.routedSlices = facts && p.services.get<intentdsl::cpu::MatrixMachine>();
               matrix.sparseRows = machine && machine->vectorBits && facts;
               intentdsl::kir::buildPanels(
                   pm, "cpu", machine ? machine->vectorBits / 32 : 0, matrix,

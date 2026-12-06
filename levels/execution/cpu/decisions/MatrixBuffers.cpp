@@ -340,7 +340,7 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
     int64_t mult = fn.getArgAttrOfType<DenseI64ArrayAttr>(outSlot, "cpu.shape")[1];
     Value members = allocBuf("heap", clampCount(M, K), bytes, "routed-lhs",
                              wide ? Type(f32Ty) : aTy);
-    emitPrep({a, dot.getOperand(2), dot.getOperand(3), members},
+    emitPrep({a, kir::contractOffsets(dot), kir::contractRoutes(dot), members},
              wide ? "gather-widen-routed-lhs-f32" : "gather-routed-lhs",
              {rw.getNamedAttr("lhs_k", dot.getAttr("lhs_k")),
               rw.getNamedAttr("multiplicity", rw.getI64IntegerAttr(mult))});

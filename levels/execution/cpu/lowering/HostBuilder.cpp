@@ -60,6 +60,10 @@ Value HostBuilder::min(Value x, Value y) {
 Value HostBuilder::cmp(arith::CmpIPredicate p, Value x, Value y) {
   return b.create<arith::CmpIOp>(loc, p, x, y);
 }
+Value HostBuilder::inRange(Value x, int64_t extent) {
+  return bitAnd(cmp(arith::CmpIPredicate::sge, x, index(0)),
+                cmp(arith::CmpIPredicate::slt, x, index(extent)));
+}
 
 Value HostBuilder::select(Value c, Value t, Value f) {
   return b.create<arith::SelectOp>(loc, c, t, f);

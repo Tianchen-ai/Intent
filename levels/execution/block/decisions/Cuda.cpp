@@ -57,6 +57,7 @@ cudaMatrixTarget(llvm::StringRef unit, const llvm::json::Object &options,
   m->structured.scaledE5M2 = true;
   m->structured.sparsePanels = true;
   m->structured.segmentedSlices = true;
+  m->structured.routedSlices = true;
   m->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);
   m->libraryGemmImpl = (unit + "::cublas-gemm").str();
   m->implementations = {{"contract", {native}}, {"window_contract", {native}}};

@@ -25,6 +25,7 @@ struct MatrixFeatures {
   bool sparsePanels = false;
   bool sparseRows = false;
   bool segmentedSlices = false;
+  bool routedSlices = false;
 };
 bool selectMatrix(mlir::func::FuncOp, llvm::StringRef dialect, MatrixFeatures, const CallFacts *);
 bool selectIndexedRows(mlir::func::FuncOp, mlir::Operation *, llvm::StringRef dialect,

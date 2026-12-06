@@ -112,6 +112,22 @@ MatrixRouting matrixRouting(Operation &domain) {
   return result;
 }
 
+std::pair<Value, Value> routedPanel(HostBuilder &host, Value lo, Value hi,
+                                   Value tileOffset, Value routeCount) {
+  auto zero = host.index(0), one = host.index(1);
+  auto neg = [&](Value v) { return host.cmp(arith::CmpIPredicate::slt, v, zero); };
+  Block *parts = host.loop(host.select(neg(lo), zero, one),
+                           host.select(neg(hi), one, host.index(2)), one);
+  host.enter(parts);
+  Value wrapped = host.cmp(arith::CmpIPredicate::eq, parts->getArgument(0), zero);
+  Value start = host.select(wrapped, host.add(routeCount, lo),
+                            host.select(neg(lo), zero, lo));
+  Value end = host.select(wrapped, host.add(routeCount, host.min(hi, zero)), hi);
+  Value row = host.add(start, tileOffset);
+  host.enter(host.guard(host.cmp(arith::CmpIPredicate::slt, row, end)));
+  return {row, end};
+}
+
 MatrixBuffers::MatrixBuffers(func::FuncOp fn) {
   for (auto &op : fn.front()) {
     auto name = op.getName().getStringRef();
@@ -353,7 +369,10 @@ void PanelHost::gatherRows(Block *work, int64_t mult) {
   Value rIv = work->getArgument(0);
   Value routeDest =
       host.loadIndex(input(2), host.mul(rIv, host.index(stR[0])), i32Ty);
-  Value srcV = host.div(routeDest, host.index(mult));
+  auto shape = prep.getParentOfType<func::FuncOp>().getArgAttrOfType<DenseI64ArrayAttr>(
+      cast<BlockArgument>(prep.getOperand(0)).getArgNumber(), "cpu.shape");
+  auto live = host.inRange(routeDest, shape[1 - ak] * mult);
+  Value srcV = host.div(host.select(live, routeDest, zero), host.index(mult));
   if (wide) {
     Value fromPtr = host.address(u16Ty, true, input(0),
                                  host.mul(srcV, host.index(stA[1 - ak])));

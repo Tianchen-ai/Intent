@@ -40,6 +40,10 @@ struct MatrixRouting {
           routesStride = 0, multiplicity = 1;
 };
 MatrixRouting matrixRouting(mlir::Operation &domain);
+// Enter each contiguous physical part of a routed slice. Negative subscripts
+// wrap at the route table extent, so a panel must not span the wrap point.
+std::pair<mlir::Value, mlir::Value> routedPanel(HostBuilder &, mlir::Value lo,
+    mlir::Value hi, mlir::Value tileOffset, mlir::Value routeCount);
 
 struct MatrixBuffers {
   llvm::SmallVector<mlir::Operation *> allocations, preparations, releases;

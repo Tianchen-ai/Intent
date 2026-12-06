@@ -382,7 +382,7 @@ Value routeView(Operation *branch, Operation *loop, Operation *store,
 // operand may be invariant across the batch; both free axes remain matrix
 // axes. Only complete, equally sized batches have this representation.
 bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *facts,
-                       bool segmentedSlices) {
+                       MatrixFeatures features) {
   Operation *loop = nullptr;
   for (auto &op : fn.front().without_terminator()) {
     if (!loop && named(&op, "kir.forall"))
@@ -400,7 +400,7 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
   auto iv = body.getArgument(0);
   Operation *store = singleEffect(body);
   Operation *inner = nullptr, *guard = nullptr, *routeRange = nullptr;
-  if (segmentedSlices && named(store, "kir.forall") && store->getNumOperands() == 1) {
+  if (features.routedSlices && named(store, "kir.forall") && store->getNumOperands() == 1) {
     inner = store;
     routeRange = inner->getOperand(0).getDefiningOp();
     guard = singleEffect(inner->getRegion(0).front());
@@ -415,7 +415,7 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
   auto layout = store->getAttrOfType<StringAttr>("layout");
   if (inner && layout != "iia")
     return false;
-  bool segmented = inner || (segmentedSlices && layout == "da");
+  bool segmented = inner || (features.segmentedSlices && layout == "da");
   if (!segmented && (store->getAttrOfType<StringAttr>("layout") != "iaa" ||
                      nonnegativeIndex(store->getOperand(2)) != iv))
     return false;
@@ -510,7 +510,8 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
           ds[d] != dims(dst)[segmented ? i + (inner && i == 1) : int(d) == batchAxes[i] ? 0 : i + 1])
         return false;
   }
-  if (inner && dims(dst)[1].getAsInteger().value_or(0) <= 0)
+  if (inner && (dims(dst)[0].getAsInteger().value_or(0) <= 0 ||
+                dims(dst)[1].getAsInteger().value_or(0) <= 0))
     return false;
   SmallVector<Operation *> old;
   for (auto &op : fn.front().without_terminator())
@@ -562,7 +563,7 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, c
     return false;
   if (selectWindow(fn, dialect, facts))
     return true;
-  if (selectBatchedLoop(fn, dialect, facts, features.segmentedSlices))
+  if (selectBatchedLoop(fn, dialect, facts, features))
     return true;
   static constexpr StringLiteral sides[] = {"lhs", "rhs"};
   Operation *dot = nullptr, *store = nullptr;

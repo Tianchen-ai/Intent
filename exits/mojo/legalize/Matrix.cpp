@@ -1283,13 +1283,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               panel.decodeBlock(pBb, false);
             } else if (pk == "gather-routed-lhs" ||
                        pk == "gather-widen-routed-lhs-f32") {
-              auto stO = argStrides(opSlots[1]);
-              Value activeBegin =
-                  host.loadIndex(hostArgs[opSlots[1]], z0, i32Ty);
-              Value activeEnd = host.loadIndex(hostArgs[opSlots[1]],
-                                               host.index(G * stO[0]), i32Ty);
-              Block *rBb =
-                  makeHostOmpFor(activeBegin, activeEnd, c1, false, false);
+              Block *rBb = makeHostOmpFor(z0, M_v, c1, false, false);
               panel.gatherRows(
                   rBb,
                   pop->getAttrOfType<IntegerAttr>("multiplicity").getInt());
@@ -1780,7 +1774,12 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           rV = tcOp->getResult(2), endV = tcOp->getResult(3),
           batchV = tcOp->getResult(4), chunkV = tcOp->getResult(5),
           headV = tcOp->getResult(6);
-    if (grouped) {
+    if (routed) {
+      auto offsets = hostArgs[offsetsSlot], stride = host.index(offsetsStride);
+      auto lo = host.loadIndex(offsets, host.mul(gV, stride), i32Ty);
+      auto hi = host.loadIndex(offsets, host.mul(host.add(gV, c1), stride), i32Ty);
+      std::tie(rV, endV) = intentdsl::cpu::routedPanel(host, lo, hi, rV, M_v);
+    } else if (grouped) {
       Operation *gbOp = makeOp(
           b, loc, "host_grouped_bounds", {rV, gV, hostArgs[offsetsSlot]},
           {b.getIndexType(), b.getIndexType()},
@@ -1816,7 +1815,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       pVals.push_back(emitViewPtrVal(i, env));
 
     emitCallPanel(pVals, RV, CV, bhVal, brgScratchVal);
-    routedPostScope = ptBb;
+    routedPostScope = b.getInsertionBlock();
     routedEnv = env;
   }
 
@@ -1830,6 +1829,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Value di = host.loadIndex(
         hostArgs[routesSlot],
         host.mul(host.add(routedEnv.r, iIv), host.index(routesStride)), i32Ty);
+    host.enter(host.guard(host.inRange(di, argShape(slotOf(dstArg))[0] * multiplicity)));
     Value outOff = host.mul(
         host.add(host.add(host.mul(host.div(di, host.index(multiplicity)),
                                    host.index(origDstStrides[0])),
