@@ -277,8 +277,14 @@ TerminalPrinter cutilePrinter() {
                : value;
   });
   localExpr("ct_src.tile_write", [](const LocalOpView &v) {
+    // tile_read normalizes integer storage to signless arithmetic. Scatter
+    // requires the physical array dtype, including its signedness.
+    auto t = getElementTypeOrSelf(v.operandType(2));
+    auto value = isa<IntegerType>(t) && !t.isInteger(1)
+                     ? ("ct.astype(" + v.operand(2) + "," + v.operand(0) + ".dtype)").str()
+                     : v.operand(2).str();
     return ("ct.scatter(" + v.operand(0) + "," + v.operand(1) + "," +
-            v.operand(2) + (v.numOperands() == 4 ? ",mask=" + v.operand(3) : "") +
+            value + (v.numOperands() == 4 ? ",mask=" + v.operand(3) : "") +
             ")")
         .str();
   });
