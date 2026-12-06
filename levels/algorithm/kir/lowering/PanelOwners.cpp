@@ -21,6 +21,7 @@
 namespace intentdsl::kir {
 using namespace mlir;
 void widenMemberLoops(func::FuncOp, StringRef, const CallFacts *, int64_t);
+void fusePrivateReduction(func::FuncOp, Operation &, const CallFacts *);
 namespace {
 using Coords = SmallVector<Value>;
 
@@ -3261,6 +3262,13 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     eliminateCommonSubExpressions(rw, dom, fn);
   }
   LogicalResult forall(func::FuncOp fn, Operation *loop) {
+    if (loop && dialect == "block" && residentMembers && facts) {
+      auto stores = loop->getRegion(0).front().without_terminator();
+      for (Operation &op : llvm::make_early_inc_range(stores))
+        if (op.getName().getStringRef() == "kir.view_store" &&
+            independentBuckets(fn, op, &*facts))
+          fusePrivateReduction(fn, op, &*facts);
+    }
     if (dialect == "block" && residentMembers)
       promoteSlotLoops(fn);
     flattenState(fn);
