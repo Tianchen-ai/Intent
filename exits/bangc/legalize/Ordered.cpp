@@ -3042,7 +3042,9 @@ struct OrderedLowerer {
             int64_t lanes = memberExtent(resV);
             Value dst = nramPtr(st.storage, cI64(offsets[pos++]), et);
             Value tmp = nramPtr(st.storage, cI64(offsets[pos++]), et);
-            memcpy1D(dst, st.env.lookup(initV), cI64(lanes), "NRAM2NRAM");
+            auto seeds = op.getAttrOfType<DenseI64ArrayAttr>("dsa.carry_seed_lanes");
+            int64_t seedLanes = seeds && seeds[idx] ? seeds[idx] : lanes;
+            memcpy1D(dst, st.env.lookup(initV), cI64(seedLanes), "NRAM2NRAM");
             st.env[iterA] = st.env[resV] = dst;
             tensorSlots.push_back({dst, tmp});
             tensorLanes.push_back(lanes);

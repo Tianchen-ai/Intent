@@ -108,38 +108,72 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
       }
     }
   }
-  // Prove which private member values can carry an extra zero-filled suffix.
-  // A streamed view can have an unaligned base, and a packed slot can contain
-  // the next owner immediately after its live elements.
+  // A lane-local instruction may consume any initialized suffix. Only a
+  // proven zero suffix may participate in a horizontal sum.
   llvm::DenseMap<Value, int64_t> padded;
-  auto walk = fn.walk([&](Operation *op) {
+  llvm::DenseSet<Value> zeroSuffix;
+  auto capacity = [&](Value v) -> int64_t {
+    auto type = dyn_cast<RankedTensorType>(v.getType());
+    if (!type || trAttr != "direct" || pack != 1)
+      return 0;
+    Type elem = type.getElementType();
+    if (!elem.isF32() && !elem.isF16() && !elem.isBF16())
+      return 0;
+    auto k = kir::memberExtent(fn, v, "block.shape");
+    if (k < 32 || k % 32 == 0)
+      return 0;
+    int64_t lanes = llvm::alignTo(k, 32);
+    auto bytes = type.getElementTypeBitWidth() / 8;
+    // memberStorage rounds each private interval to at least 64 bytes.
+    return lanes * bytes <= int64_t(llvm::alignTo(k * bytes, 64)) ? lanes : 0;
+  };
+  auto walk = fn.walk<WalkOrder::PreOrder>([&](Operation *op) {
     auto name = op->getName().stripDialect();
     StringRef mode;
     int64_t width = 0;
-    if (trAttr == "direct" && op->getNumResults() == 1 && pack == 1) {
-      Value value = op->getResult(0);
-      if (auto type = dyn_cast<RankedTensorType>(value.getType())) {
-        auto k = kir::memberExtent(fn, value, "block.shape");
-        if (k >= 32 && k % 32 && op->hasAttr("dsa.member_offsets")) {
-          auto bytes = type.getElementTypeBitWidth() / 8;
-          auto aligned = int64_t(llvm::alignTo(k, 32));
-          bool source = name == "slice_read";
-          bool preservesZero = name == "extf" || name == "addf" ||
-                               name == "subf" || name == "mulf";
-          Type element = type.getElementType();
-          // memberStorage rounds every private live interval up to at least
-          // a 64-byte alignment. Never extend into the next interval.
-          if ((element.isF32() || element.isF16() || element.isBF16()) &&
-              aligned * bytes <= int64_t(llvm::alignTo(k * bytes, 64)) &&
-              (source ||
-               (preservesZero && llvm::all_of(op->getOperands(), [&](Value v) {
-                  return padded.lookup(v) == aligned;
-                })))) {
-            width = aligned;
-            padded[value] = width;
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      SmallVector<int64_t> seeds;
+      for (auto [init, arg, result] :
+           llvm::zip(loop.getInitArgs(), loop.getRegionIterArgs(), loop.getResults())) {
+        auto n = capacity(result);
+        if (n && op->hasAttr("dsa.member_offsets") && padded.lookup(init) == n) {
+          padded[arg] = padded[result] = n;
+          // The seed copy initializes the whole slot. Iterations overwrite
+          // only the logical prefix, leaving the seed suffix intact.
+          if (zeroSuffix.contains(init)) {
+            zeroSuffix.insert(arg);
+            zeroSuffix.insert(result);
           }
+        } else {
+          n = 0;
         }
-      } else if (name == "lane_sum")
+        seeds.push_back(n);
+      }
+      auto expected = llvm::any_of(seeds, [](int64_t n) { return n != 0; })
+                          ? Builder(fn.getContext()).getDenseI64ArrayAttr(seeds)
+                          : DenseI64ArrayAttr{};
+      if (assign && expected)
+        op->setAttr("dsa.carry_seed_lanes", expected);
+      if (op->getAttr("dsa.carry_seed_lanes") != expected) {
+        op->emitError("invalid private carry seed width");
+        return WalkResult::interrupt();
+      }
+    } else if (op->getNumResults() == 1) {
+      Value value = op->getResult(0);
+      auto n = capacity(value);
+      if (n && op->hasAttr("dsa.member_offsets")) {
+        bool local = name == "extf" || name == "truncf" || name == "addf" ||
+                     name == "subf" || name == "mulf";
+        if (name == "slice_read" || name == "lane_splat" ||
+            (local && llvm::all_of(op->getOperands(),
+                                  [&](Value v) { return padded.lookup(v) == n; }))) {
+          width = padded[value] = n;
+          if (name == "slice_read" ||
+              (local && llvm::all_of(op->getOperands(),
+                                     [&](Value v) { return zeroSuffix.contains(v); })))
+            zeroSuffix.insert(value);
+        }
+      } else if (name == "lane_sum" && zeroSuffix.contains(op->getOperand(0)))
         width = padded.lookup(op->getOperand(0));
     }
     auto extent = width ? IntegerAttr::get(IndexType::get(fn.getContext()), width)
