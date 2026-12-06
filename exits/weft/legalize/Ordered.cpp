@@ -3262,6 +3262,11 @@ struct OrderedLowerer {
       for (int64_t l = laneStart; l < laneStart + activeLanes; ++l) {
         auto ptr = lanes[l].at(storage);
         auto offset = castOp(lanes[l].at(op.getOperands().back()), "si64");
+        if (batch > 1) {
+          offset = bin("mul", offset, lit(std::to_string(batch), "si64"), "si64");
+          if (l)
+            offset = bin("add", offset, lit(std::to_string(l), "si64"), "si64");
+        }
         auto mask = lit("true", "i1");
         auto data = read ? lit(isa<FloatType>(ty) ? "0.0" : "0", elem)
                          : lanes[l].at(op.getOperand(0));
@@ -4635,13 +4640,12 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   for (auto alloc : srcBb.getOps<memref::AllocaOp>()) {
     auto ty = alloc.getType();
     std::string ptr = "!weft_kernel.pointer<" + lowerer.scalarType(ty.getElementType()) + ">";
-    for (auto &lane : lowerer.lanes) {
-      Value buf = makeOp(b, loc, "task_local_alloc", {}, {b.getIndexType()},
-                         {b.getNamedAttr("elements", b.getI64IntegerAttr(ty.getNumElements())),
+    Value buf = makeOp(b, loc, "task_local_alloc", {}, {b.getIndexType()},
+                         {b.getNamedAttr("elements", b.getI64IntegerAttr(ty.getNumElements() * batch)),
                           b.getNamedAttr("alignment", b.getI64IntegerAttr(64)),
                           b.getNamedAttr("ptr_type", b.getStringAttr(ptr))})->getResult(0);
+    for (auto &lane : lowerer.lanes)
       lane[alloc.getResult()] = {buf, ptr};
-    }
   }
   Operation *localBufOp = nullptr;
   for (Operation &op : srcBb) {

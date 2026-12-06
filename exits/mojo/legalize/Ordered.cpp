@@ -449,8 +449,12 @@ struct OrderedLowerer {
       return false;
     auto n = op.getName().getStringRef();
     auto kind = op.getName().stripDialect();
-    if (intentdsl::kir::privateStorage(op))
-      return false;
+    Value stack = localStackBuf;
+    if (auto alloc = intentdsl::kir::privateStorage(op)) {
+      if (inInnerVecLoop)
+        return false;
+      stack = privateStacks.lookup(alloc);
+    }
     if (!inInnerVecLoop && op.getNumResults() == 1 &&
         !isa<ShapedType>(op.getResult(0).getType()) &&
         (isMemoryEffectFree(&op) || isa<memref::LoadOp>(op)) &&
@@ -469,9 +473,9 @@ struct OrderedLowerer {
           }))
         return false;
       Value addr =
-          makeAddr(b, loc, localStackBuf, {lanes[0].lookup(offOrig)}, {batch});
+          makeAddr(b, loc, stack, {lanes[0].lookup(offOrig)}, {batch});
       makeOp(b, loc, "store_slice",
-             {localStackBuf, addr, getBatchVec(op.getOperand(0), lanes)});
+             {stack, addr, getBatchVec(op.getOperand(0), lanes)});
       return true;
     }
     if (n == "cpu.buffer_load") {
@@ -483,9 +487,9 @@ struct OrderedLowerer {
           }))
         return false;
       Value addr =
-          makeAddr(b, loc, localStackBuf, {lanes[0].lookup(offOrig)}, {batch});
+          makeAddr(b, loc, stack, {lanes[0].lookup(offOrig)}, {batch});
       batchVecs[op.getResult(0)] =
-          loadContiguousSlice(localStackBuf, addr, vecElemType(resTy), batch);
+          loadContiguousSlice(stack, addr, vecElemType(resTy), batch);
       return true;
     }
     if (auto load = dyn_cast<memref::LoadOp>(op)) {
