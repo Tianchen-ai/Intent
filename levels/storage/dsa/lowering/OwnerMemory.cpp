@@ -109,6 +109,19 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     b.privateBuffer("output", f32, p->outBatch * stride);
     return success();
   }
+  if (auto tile=s.getAttrOfType<DenseI64ArrayAttr>("dsa.product_tile")) {
+    auto m=tile[5],n=tile[6],k=tile[7];
+    b.privateBuffer("activation",b.getF16Type(),m*k);
+    b.privateBuffer("filter_source",b.getF16Type(),n*k);
+    b.add("filter","weights",b.getF16Type(),n*k);
+    b.privateBuffer("accumulator",b.getF32Type(),m*n);
+    b.privateBuffer("output",b.getF16Type(),m*n);
+    s.walk([&](memref::LoadOp read) {
+      if (auto w=read->getAttrOfType<DenseI64ArrayAttr>("dsa.filter_cache"))
+        b.privateBuffer("filter_input_"+std::to_string(w[0]),read.getType(),w[3]*w[4]);
+    });
+    return success();
+  }
   auto memberBytes = extent(s, "dsa.member_bytes");
   if (memberBytes)
     b.privateBuffer("members", b.getI8Type(), memberBytes);

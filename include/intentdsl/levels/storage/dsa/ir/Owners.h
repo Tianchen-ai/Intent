@@ -6,6 +6,9 @@
 #include "llvm/ADT/DenseMap.h"
 
 namespace intentdsl::dsa {
+mlir::LogicalResult bindProductTile(mlir::func::FuncOp fn,
+                                    const compilerinfra::TargetProfile &profile,
+                                    bool install);
 mlir::LogicalResult verifyOwners(mlir::func::FuncOp,
                                  const compilerinfra::TargetProfile &,
                                  bool supplied);

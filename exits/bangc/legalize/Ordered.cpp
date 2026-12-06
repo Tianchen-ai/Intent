@@ -4398,6 +4398,132 @@ struct OrderedLowerer {
     return success();
   }
 
+  LogicalResult lowerProductTile(DenseI64ArrayAttr plan) {
+    Value x = fn.getArgument(plan[0]), out = fn.getArgument(plan[1]);
+    int64_t M = plan[2], N = plan[3], K = plan[4], bm = plan[5], bn = plan[6],
+            bk = plan[7];
+    Operation *element = nullptr;
+    space.walk([&](Operation *op) {
+      if (op->hasAttr("dsa.filter_element"))
+        element = op;
+    });
+    if (!element)
+      return space.emitError("missing supplied filter expression");
+    auto fold = element->getParentOfType<scf::ForOp>();
+    Value owner = space.getRegion(0).front().getArgument(1);
+    Value lhs = buffer("activation"), src = buffer("filter_source"),
+          flt = buffer("filter");
+    Value acc = buffer("accumulator"), dst = buffer("output");
+    struct Window {
+      DenseI64ArrayAttr spec;
+      Value data;
+    };
+    llvm::MapVector<Operation *, Window> windows;
+    space.walk([&](memref::LoadOp rd) {
+      if (auto w = rd->getAttrOfType<DenseI64ArrayAttr>("dsa.filter_cache"))
+        windows.insert(
+            {rd, {w, buffer("filter_input_" + std::to_string(w[0]))}});
+    });
+    auto add = [&](Value x, Value y) -> Value {
+      return b.create<arith::AddIOp>(loc, x, y);
+    };
+    auto mul = [&](Value x, Value y) -> Value {
+      return b.create<arith::MulIOp>(loc, x, y);
+    };
+    auto live = [&](int64_t end, Value start, int64_t tile) -> Value {
+      if (end % tile == 0)
+        return cI64(tile);
+      return b.create<arith::MinSIOp>(
+          loc, cI64(tile), b.create<arith::SubIOp>(loc, cI64(end), start));
+    };
+    auto strideX = cI64(dimAttr(x, "block.strides", 0)),
+         strideC = cI64(dimAttr(out, "block.strides", 0));
+    Value zero =
+        b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF16Type()));
+    forLoop(symTaskId, symGrid, symTaskDim, [&](Value job) {
+      Value cols = cI64(llvm::divideCeil(N, bn));
+      Value row = mul(b.create<arith::DivSIOp>(loc, job, cols), cI64(bm));
+      Value col = mul(b.create<arith::RemSIOp>(loc, job, cols), cI64(bn));
+      Value rows = live(M, row, bm), ns = live(N, col, bn);
+      forLoop(cI64(0), cI64(K), cI64(bk), [&](Value start) {
+        Value ks = live(K, start, bk);
+        if (M % bm || K % bk)
+          fillVec(lhs, cI64(bm * bk), zero);
+        if (N % bn || K % bk)
+          fillVec(src, cI64(bn * bk), zero);
+        sync("all");
+        auto addr = makeAddr(x, {row, start}, {strideX, cI64(1)}, 0);
+        memcpy2D(lhs, addr, ks, cI64(bk), strideX,
+                 b.create<arith::SubIOp>(loc, rows, cI64(1)), "GDRAM2NRAM");
+        auto quotient = [&](Value v, int64_t d) -> Value {
+          return d == 1 ? v
+                        : b.create<arith::DivSIOp>(loc, v, cI64(d)).getResult();
+        };
+        for (auto &[op, w] : windows) {
+          auto view = cast<memref::LoadOp>(op).getMemref();
+          Value pitch = cI64(dimAttr(view, "block.strides", 0));
+          auto base = makeAddr(
+              view, {quotient(start, w.spec[1]), quotient(col, w.spec[2])},
+              {pitch, cI64(1)}, 0);
+          auto count = [&](Value size, int64_t d, int64_t max) {
+            return max == 1 ? cI64(1) : quotient(add(size, cI64(d - 1)), d);
+          };
+          memcpy2D(w.data, base, count(ns, w.spec[2], w.spec[4]),
+                   cI64(w.spec[4]), pitch,
+                   b.create<arith::SubIOp>(loc, count(ks, w.spec[1], w.spec[3]),
+                                           cI64(1)),
+                   "GDRAM2NRAM");
+        }
+        sync("io");
+        forLoop(cI64(0), ns, cI64(1), [&](Value n) {
+          forLoop(cI64(0), ks, cI64(1), [&](Value k) {
+            llvm::DenseMap<Value, Value> env;
+            env[owner] = add(col, n);
+            env[fold.getInductionVar()] = add(start, k);
+            auto emit = [&](auto &self, Value v) -> Value {
+              if (auto known = env.lookup(v))
+                return known;
+              auto *op = v.getDefiningOp();
+              if (!op)
+                return v;
+              if (auto it = windows.find(op); it != windows.end()) {
+                const auto &w = it->second;
+                return env[v] = loadAt(w.data, add(mul(quotient(k, w.spec[1]),
+                                                       cI64(w.spec[4])),
+                                                   quotient(n, w.spec[2])));
+              }
+              for (Value arg : op->getOperands())
+                self(self, arg);
+              return env[v] = lowerScalarExpr(*op, env);
+            };
+            storeAt(src, add(mul(n, cI64(bk)), k),
+                    emit(emit, element->getResult(0)));
+          });
+        });
+        sync("all");
+        memcpy1D(flt, src, cI64(bk * bn), "NRAM2WRAM");
+        sync("io");
+        Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne,
+                                              start, cI64(0));
+        makeOp("wram_conv", {acc, lhs, flt, carry}, {},
+               {b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
+                b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
+                b.getNamedAttr("bk", b.getI64IntegerAttr(bk)),
+                b.getNamedAttr("mode", b.getStringAttr("f16"))},
+               "wram-conv-f16");
+        sync("compute");
+      });
+      makeOp("vec_cast", {dst, acc, cI64(bm * bn)}, {},
+             {b.getNamedAttr("kind", b.getStringAttr("f32_to_f16"))});
+      sync("compute");
+      auto addr = makeAddr(out, {row, col}, {strideC, cI64(1)}, 0);
+      memcpy2D(addr, dst, ns, strideC, cI64(bn),
+               b.create<arith::SubIOp>(loc, rows, cI64(1)), "NRAM2GDRAM");
+      sync("io");
+    });
+    return success();
+  }
+
   LogicalResult run(ModuleOp m) {
     auto schedule = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch");
     if (!schedule || schedule.size() != 2)
@@ -4466,7 +4592,9 @@ struct OrderedLowerer {
     symTaskDim = makeSym("taskDim");
     constAnchor = symTaskDim.getDefiningOp();
 
-    LogicalResult st = indexed     ? lowerIndexedRowAdd(*indexed)
+    auto productTile = space.getAttrOfType<DenseI64ArrayAttr>("dsa.product_tile");
+    LogicalResult st = productTile ? lowerProductTile(productTile)
+                       : indexed     ? lowerIndexedRowAdd(*indexed)
                        : segGather ? lowerSegmentedRowGather(*segGather)
                        : transfers == "panel-fold" ? lowerPanelFold()
                        : pack > 1                  ? lowerPackedStreams(pack)

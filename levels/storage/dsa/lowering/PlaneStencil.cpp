@@ -550,6 +550,12 @@ LogicalResult scheduleOwners(func::FuncOp fn,
   }
   if (failed(bindKeyedIterations(fn, profile, launchTile, install)))
     return failure();
+  if (failed(bindProductTile(fn, profile, install))) return failure();
+  auto pt = space.getAttrOfType<DenseI64ArrayAttr>("dsa.product_tile");
+  if (pt) {
+    owners = llvm::divideCeil(pt[2],pt[5]) * llvm::divideCeil(pt[3],pt[6]);
+    launchTile = 1;
+  }
 
   Builder b(fn.getContext());
   auto field = [&](Operation &o, StringRef k, Attribute v) {
@@ -562,7 +568,7 @@ LogicalResult scheduleOwners(func::FuncOp fn,
     return space.emitError("owner launch does not cover the selected tile");
   IntegerAttr span;
   auto machine = profile.services.get<LocalSupply>();
-  if (transfers == "direct" && !stencilPlan && !space.hasAttr("dsa.key_group") &&
+  if (transfers == "direct" && !pt && !stencilPlan && !space.hasAttr("dsa.key_group") &&
       machine->iterationsPerDispatch > 0) {
     int64_t longest = 1;
     space.walk([&](scf::ForOp loop) {
