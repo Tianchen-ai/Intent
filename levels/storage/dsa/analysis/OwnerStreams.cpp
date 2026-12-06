@@ -9,6 +9,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include <numeric>
 
 using namespace mlir;
 namespace intentdsl::dsa {
@@ -409,6 +410,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     return padded[width] = llvm::alignTo(width, ms->coreGrid.filterColumns);
   };
   constexpr int64_t S = 64;
+  const int64_t divRows = std::gcd(M, caps->divisionGroupRows);
 
   auto rowInvariant = [&](Value v, Value loopIv = {}) {
     if (!ownerValueDependsOn(v, rowArg))
@@ -1017,8 +1019,12 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (auto div = dyn_cast<arith::DivFOp>(bop); div &&
           vals.count(div.getLhs()) && vals[div.getLhs()].kind == VKind::StripPanelF32 &&
           vals.count(div.getRhs()) && vals[div.getRhs()].kind == VKind::OwnerScalar) {
-        // The certified vector/scalar primitive uses five S-lane temporaries.
-        roleSpecs.push_back({&bop, "strip_row_div", {M * S * 4, 5 * S * 4}});
+        // Grouped certification needs four vector temporaries. A scalar-row
+        // repair can reuse the same storage and needs five strips.
+        roleSpecs.push_back(
+            {&bop,
+             "strip_row_div",
+             {M * S * 4, std::max<int64_t>(5, 4 * divRows) * S * 4}});
         vals[div.getResult()] = {VKind::StripPanelF32, S};
         continue;
       }
@@ -1517,6 +1523,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
   res.rowAxis = rowAxis;
   res.rows = M;
   res.span = S;
+  res.divisionGroupRows = divRows;
   res.wramBytes = wramBytes;
   res.localBytes = alloc.peak;
   res.ownerTransferSites = ownerTransferSites;

@@ -10,9 +10,76 @@ namespace {
 // Replaying expr per matrix tile is legal only for immutable, non-aliasing
 // inputs. Its own casts and integer operations are retained in the slice.
 using Caches = llvm::MapVector<Operation *, DenseI64ArrayAttr>;
+using FilterLanes = llvm::MapVector<Operation *, StringRef>;
+
+// Strip-mine a single varying chain along K. Packed words advance one cache
+// row per K; group parameters occupy one row for the entire strip.
+FilterLanes filterLanes(Value output, Value k, Value column,
+                        const Caches &windows) {
+  auto uniform = [&](auto &self, Value v) -> bool {
+    if (v == column)
+      return true;
+    auto *op = v.getDefiningOp();
+    if (!op || v == k)
+      return false;
+    if (isa<memref::LoadOp>(op)) {
+      auto w = windows.lookup(op);
+      return w && w[3] == 1;
+    }
+    return llvm::all_of(op->getOperands(),
+                        [&](Value in) { return self(self, in); });
+  };
+  FilterLanes result;
+  auto visit = [&](auto &self, Value v) -> bool {
+    auto *op = v.getDefiningOp();
+    if (!op)
+      return false;
+    if (isa<memref::LoadOp>(op)) {
+      auto w = windows.lookup(op);
+      if (!w || w[1] != 1 || !v.getType().isInteger(32))
+        return false;
+      result[op] = w[4] == 1 ? "contiguous" : w[2] > 1 ? "group_load" : "load";
+      return true;
+    }
+    if (op->getNumOperands() < 1 || op->getNumOperands() > 2)
+      return false;
+    StringRef prim;
+    if (isa<arith::ShRSIOp>(op))
+      prim = "ashr";
+    else if (isa<arith::AndIOp>(op))
+      prim = "band";
+    else if (isa<arith::SubIOp>(op))
+      prim = "sub";
+    else if (isa<arith::SIToFPOp>(op) && v.getType().isF32())
+      prim = "i32_to_f32";
+    else if (isa<arith::MulFOp>(op) && v.getType().isF32())
+      prim = "mul";
+    else if (isa<arith::TruncFOp>(op) && v == output && v.getType().isF16())
+      prim = "f32_to_f16_ieee";
+    else
+      return false;
+    unsigned lane = 0;
+    if (op->getNumOperands() == 2) {
+      if (op->hasTrait<OpTrait::IsCommutative>() &&
+          uniform(uniform, op->getOperand(0)))
+        lane = 1;
+      if (!uniform(uniform, op->getOperand(1 - lane)))
+        return false;
+    }
+    if (!self(self, op->getOperand(lane)))
+      return false;
+    result[op] = prim;
+    return true;
+  };
+  if (!visit(visit, output))
+    result.clear();
+  return result;
+}
+
 DenseI64ArrayAttr productTile(func::FuncOp fn,
                               const compilerinfra::TargetProfile &p,
-                              Operation *&root, Caches &caches) {
+                              Operation *&root, Caches &caches,
+                              FilterLanes &lanes) {
   auto ms = p.services.get<MatrixStorage>();
   auto caps = p.services.get<LocalSupply>();
   if (!ms || !caps || fn->hasAttr("kir.strict_numerics"))
@@ -166,6 +233,17 @@ DenseI64ArrayAttr productTile(func::FuncOp fn,
               .getDenseI64ArrayAttr({int64_t(windows.size()), dk, dn, h, w});
       budget -= llvm::alignTo(bytes, caps->alignment);
     }
+    auto chain = filterLanes(rhs.getIn(), loop.getInductionVar(),
+                             body.getArgument(1), windows);
+    int64_t vectors = 2 + llvm::any_of(chain, [](auto entry) {
+                        return entry.second == "group_load";
+                      });
+    int64_t scratch =
+        vectors * llvm::alignTo(bk * sizeof(float), caps->alignment);
+    if (bk * 2 % caps->alignment || budget < scratch + 2 * (bk * 2 + bn * 6))
+      chain.clear();
+    if (!chain.empty())
+      budget -= scratch;
     // Increase reuse along M until either NRAM or independent IPU work runs
     // out.
     auto rowGroups =
@@ -175,6 +253,7 @@ DenseI64ArrayAttr productTile(func::FuncOp fn,
     if (bm < 2)
       continue;
     caches = std::move(windows);
+    lanes = std::move(chain);
     root = rhs.getIn().getDefiningOp();
     return Builder(fn.getContext())
         .getDenseI64ArrayAttr({input.getArgNumber(), output.getArgNumber(),
@@ -188,7 +267,8 @@ LogicalResult bindProductTile(func::FuncOp fn,
                               bool install) {
   Operation *root = nullptr;
   Caches caches;
-  auto plan = productTile(fn, p, root, caches);
+  FilterLanes lanes;
+  auto plan = productTile(fn, p, root, caches, lanes);
   auto &s = fn.front().front();
   DictionaryAttr bounds;
   if (plan) {
@@ -206,11 +286,18 @@ LogicalResult bindProductTile(func::FuncOp fn,
     root->setAttr("dsa.filter_element", UnitAttr::get(fn.getContext()));
     for (auto [op, layout] : caches)
       op->setAttr("dsa.filter_cache", layout);
+    for (auto [op, prim] : lanes)
+      op->setAttr("dsa.filter_lane", StringAttr::get(fn.getContext(), prim));
   }
   return success(
-      s.getAttr("dsa.product_tile") == plan && s.getAttr("dsa.product_bounds") == bounds &&
+      s.getAttr("dsa.product_tile") == plan &&
+      s.getAttr("dsa.product_bounds") == bounds &&
       !s.walk([&](Operation *op) {
-          return (op->hasAttr("dsa.filter_element") != (op == root) ||
+          auto prim = lanes.lookup(op);
+          auto lane = prim.empty() ? StringAttr{}
+                                   : StringAttr::get(fn.getContext(), prim);
+          return (op->getAttr("dsa.filter_lane") != lane ||
+                  op->hasAttr("dsa.filter_element") != (op == root) ||
                   op->getAttr("dsa.filter_cache") != caches.lookup(op))
                      ? WalkResult::interrupt()
                      : WalkResult::advance();

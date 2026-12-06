@@ -110,6 +110,8 @@ capabilities(const llvm::json::Object &opts) {
   // larger persistent launches hit the CNRT watchdog. This is a work budget
   // per IPU, independent of the grid size and the length of the inner fold.
   resource->iterationsPerDispatch = 1 << 20;
+  // group_div_rn stores one reciprocal per member in ys[8].
+  resource->divisionGroupRows = 8;
   caps->stagedInputBudget=std::min(resource->capacity,resource->budget);
   if (auto err = profile.services.provide<intentdsl::block::OwnerMachine>(
           std::make_shared<intentdsl::block::OwnerMachine>(

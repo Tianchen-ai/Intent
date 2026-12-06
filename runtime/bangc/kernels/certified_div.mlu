@@ -507,7 +507,7 @@ __mlu_func__ void group_div_rn(float *dst, const float *a, const float *b_rows,
                                float *sc, int members, int pitch) {
   if (members <= 0 || pitch <= 0)
     return;
-  if (members == 1 || dst == a || pitch < 64 || (pitch % 64 != 0)) {
+  if (members == 1 || members > 8 || dst == a || pitch < 64 || (pitch % 64 != 0)) {
     for (int h = 0; h < members; ++h)
       certified_div_rn(dst + h * pitch, a + h * pitch, b_rows[h], sc, pitch,
                        pitch);
@@ -516,6 +516,24 @@ __mlu_func__ void group_div_rn(float *dst, const float *a, const float *b_rows,
   float min_a = 3.308722450212111e-24f;
   float max_a = 1.7014118346046923e+38f;
   float ys[8];
+  // For a positive finite divisor, RN(+/-0 / b) preserves the numerator
+  // bits. Test magnitudes as integers so subnormals cannot compare as zero.
+  int total = members * pitch;
+  __bang_band_scalar((int *)sc, (const int *)a, 0x7fffffff, total);
+  __bang_eq_scalar((int *)sc, (int *)sc, 0, total);
+  __bang_int322float(sc + total, (int *)sc, total, 0);
+  if (__bang_count(sc + total, total) == (unsigned)total) {
+    int positive_finite = 1;
+    for (int h = 0; h < members; ++h) {
+      union { float f; unsigned u; } b;
+      b.f = b_rows[h];
+      positive_finite &= b.u > 0 && b.u < 0x7f800000u;
+    }
+    if (positive_finite) {
+      __bang_bor_scalar((int *)dst, (const int *)a, 0, total);
+      return;
+    }
+  }
   for (int h = 0; h < members; ++h) {
     union {
       float f;
@@ -523,7 +541,7 @@ __mlu_func__ void group_div_rn(float *dst, const float *a, const float *b_rows,
     } ub;
     ub.f = b_rows[h];
     if (ub.u < 0x2c800000U || ub.u >= 0x52800000U ||
-        (ub.u & 0x007fffffU) == 0 || members > 8) {
+        (ub.u & 0x007fffffU) == 0) {
       for (int r = 0; r < members; ++r)
         certified_div_rn(dst + r * pitch, a + r * pitch, b_rows[r], sc, pitch,
                          pitch);
@@ -544,7 +562,6 @@ __mlu_func__ void group_div_rn(float *dst, const float *a, const float *b_rows,
     return;
   }
 
-  int total = members * pitch;
   float *q0 = sc;
   float *q_hi = sc + total;
   float *nrem = sc + 2 * total;

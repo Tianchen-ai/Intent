@@ -19,6 +19,7 @@ struct LocalSupply {
   bool supportsKeyPanels = false;
   bool (*streamComparison)(mlir::arith::CmpFPredicate) = nullptr;
   int64_t iterationsPerDispatch = 0;
+  int64_t divisionGroupRows = 1;
 };
 mlir::DictionaryAttr keyPanel(mlir::func::FuncOp,
                               const compilerinfra::TargetProfile &,

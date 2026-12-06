@@ -115,10 +115,20 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     auto output = cast<MemRefType>(fn.getArgument(tile[1]).getType()).getElementType();
     b.privateBuffer("activation",input,m*k);
     b.privateBuffer("filter_source",input,n*k);
+    if (s.walk([](Operation *op) {
+           return op->hasAttr("dsa.filter_lane") ? WalkResult::interrupt()
+                                                 : WalkResult::advance();
+         }).wasInterrupted()) {
+      b.privateBuffer("filter_int", i32, k);
+      b.privateBuffer("filter_float", f32, k);
+    }
     b.add("filter","weights",input,n*k);
     b.privateBuffer("accumulator",b.getF32Type(),m*n);
     b.privateBuffer("output",output,m*n);
     s.walk([&](memref::LoadOp read) {
+      if (auto lane = read->getAttrOfType<StringAttr>("dsa.filter_lane");
+          lane && lane.getValue() == "group_load")
+        b.privateBuffer("filter_words", i32, k);
       if (auto w=read->getAttrOfType<DenseI64ArrayAttr>("dsa.filter_cache"))
         b.privateBuffer("filter_input_"+std::to_string(w[0]),read.getType(),w[3]*w[4]);
     });

@@ -155,6 +155,13 @@ __mlu_func__ void row_exp(float *out, float *scratch, const float *in, int live,
       }
       return;
     }
+    // Binary32 exp rounds to +0 below -150*log(2). Use the first
+    // representable input below that threshold; NaNs fail the comparison.
+    __bang_le_scalar(scratch, (float *)in, -103.97208404541015625f, lanes);
+    if (__bang_count(scratch, live) == (unsigned)live) {
+      __bang_write_value(out, lanes, 0.0f);
+      return;
+    }
     for (int base = 0; base < lanes; base += 512) {
       if (base >= live)
         break;

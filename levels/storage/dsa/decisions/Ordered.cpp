@@ -51,6 +51,13 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
         ok = false;
       }
       auto filter = pf->filterTransfers.lookup(op);
+      auto group =
+          pf->roles.lookup(op) == "strip_row_div" && pf->divisionGroupRows > 1
+              ? b.getI64IntegerAttr(pf->divisionGroupRows)
+              : IntegerAttr{};
+      if (assign && group)
+        op->setAttr("dsa.division_rows", group);
+      ok &= op->getAttr("dsa.division_rows") == group;
       Attribute transfer = !filter.empty() ? b.getStringAttr(filter)
                            : pf->linearTransfers.contains(op)
                                ? b.getStringAttr("linear")
