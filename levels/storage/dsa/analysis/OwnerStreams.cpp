@@ -662,6 +662,15 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     }
     if (K < 0 || !halfTy)
       return false;
+    // A bounded strip with different active intervals per owner needs a
+    // finite-panel fallback for the value product. The existing fallback
+    // handles narrow storage; binary32 panels below span the full key range.
+    if (halfTy.isF32()) {
+      APInt ub;
+      if (!matchPattern(loop.getLowerBound(), m_Zero()) ||
+          !matchPattern(loop.getUpperBound(), m_ConstantInt(&ub)) ||
+          ub.getSExtValue() != K || !paged.empty()) return false;
+    }
 
     SmallVector<int64_t, 2> carryBytes;
     for (unsigned k = 0; k < loop.getNumResults(); ++k) {
