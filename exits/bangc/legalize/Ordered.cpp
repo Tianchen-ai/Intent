@@ -2140,7 +2140,8 @@ struct OrderedLowerer {
                                   "NRAM2NRAM");
                          sync("io");
                        }
-                       env[iterA] = env[resV] = dstSlot;
+                       env[resV] = dstSlot;
+                       env[iterA] = dstSlot;
                        carryTemps.push_back(tmpSlot);
                      }
 
@@ -3045,7 +3046,8 @@ struct OrderedLowerer {
             auto seeds = op.getAttrOfType<DenseI64ArrayAttr>("dsa.carry_seed_lanes");
             int64_t seedLanes = seeds && seeds[idx] ? seeds[idx] : lanes;
             memcpy1D(dst, st.env.lookup(initV), cI64(seedLanes), "NRAM2NRAM");
-            st.env[iterA] = st.env[resV] = dst;
+            st.env[resV] = dst;
+            st.env[iterA] = dst;
             tensorSlots.push_back({dst, tmp});
             tensorLanes.push_back(lanes);
           } else {

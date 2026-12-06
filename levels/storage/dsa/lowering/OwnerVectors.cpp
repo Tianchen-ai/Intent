@@ -137,7 +137,8 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
            llvm::zip(loop.getInitArgs(), loop.getRegionIterArgs(), loop.getResults())) {
         auto n = capacity(result);
         if (n && op->hasAttr("dsa.member_offsets") && padded.lookup(init) == n) {
-          padded[arg] = padded[result] = n;
+          padded[result] = n;
+          padded[arg] = n;
           // The seed copy initializes the whole slot. Iterations overwrite
           // only the logical prefix, leaving the seed suffix intact.
           if (zeroSuffix.contains(init)) {

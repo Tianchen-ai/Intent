@@ -322,12 +322,14 @@ matchPlaneStencil(func::FuncOp fn,
         if (pred == arith::CmpIPredicate::eq) {
           if (rects.contains(lhs) && aff.contains(rhs) && aff[rhs].kind == 0 &&
               aff[rhs].c == 1) {
-            rects[cmp.getResult()] = rects[lhs];
+            Rect2D rect = rects[lhs];
+            rects[cmp.getResult()] = rect;
             return true;
           }
           if (rects.contains(rhs) && aff.contains(lhs) && aff[lhs].kind == 0 &&
               aff[lhs].c == 1) {
-            rects[cmp.getResult()] = rects[rhs];
+            Rect2D rect = rects[rhs];
+            rects[cmp.getResult()] = rect;
             return true;
           }
         }

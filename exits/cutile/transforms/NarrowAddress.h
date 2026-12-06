@@ -274,7 +274,8 @@ struct NarrowAddresses : PassWrapper<NarrowAddresses, OperationPass<ModuleOp>> {
             st.addTypes(i32Of(op.getResult(0).getType()));
             Value nv = nb.create(st)->getResult(0);
             narrowed[op.getResult(0)] = nv;
-            bounds[op.getResult(0)] = bounds[src];
+            auto bound = bounds[src];
+            bounds[op.getResult(0)] = bound;
           } else if (auto cv = getConstI64(src); cv && inSafe(*cv, *cv)) {
             OpBuilder nb(&op);
             Value nv = makeConstI32(nb, op.getLoc(),
