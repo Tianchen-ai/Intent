@@ -40,6 +40,8 @@ capabilities(const llvm::json::Object &opts) {
         "BANG C requires the MLU370 CNRT ISA, local capacity and core counts");
   // cncc mtp_372 BANG C __bang_atomic_add: FP32 and I32 NRAM vector to GDRAM.
   profile.features.insert("row_atomic_add");
+  // bang_device_functions_math.h enables the binary32 convolution overload on mtp_372.
+  profile.features.insert("f32-panel-product");
   auto caps = std::make_shared<intentdsl::RowCapacity>();
   auto matrices=std::make_shared<intentdsl::block::MatrixTarget>();
   matrices->structured.sparsePanels=true;

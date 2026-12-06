@@ -125,6 +125,8 @@ struct WramConvContract
     if (!acc || !lhs || !flt || !acc.getElementType().isF32() ||
         !op->getOperand(3).getType().isInteger(1))
       return failure();
+    if (mode == "f32")
+      return success(lhs.getElementType().isF32() && flt.getElementType().isF32());
     if (mode == "f16")
       return success(lhs.getElementType().isF16() &&
                      flt.getElementType().isF16());

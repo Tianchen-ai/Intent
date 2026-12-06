@@ -138,20 +138,19 @@ void rowContracts(Unit &unit) {
                 type);
       });
 
-  addBuiltin(
-      "wram-conv-f16", "wram_conv", "__bang_conv/__bang_conv_partial",
+  for (bool wide : {false, true}) addBuiltin(
+      wide ? "wram-conv-f32" : "wram-conv-f16", "wram_conv", "__bang_conv/__bang_conv_partial",
       "exits/bangc::matrix-transfer",
-      "NRAM f32[BM, BN] accumulator, NRAM f16[BM, BK] input, WRAM f16[BN, BK] "
-      "filter and i1 accumulate flag",
+      "NRAM f32 accumulator, NRAM input, same-type WRAM filter and i1 accumulate flag",
       "NRAM row-major [BM, BK] x WRAM 64-channel filter [BN=64, BK]", "f32",
       "writes NRAM f32[BM, BN] accumulator",
-      "MLU370 matrix-engine FP16xFP16 contraction accumulated in FP32",
-      makeTyped(4, 4, 0, {STK::F32, STK::F16, STK::I1}, {}, {STK::F32},
+      "MLU370 matrix-engine contraction accumulated in FP32",
+      makeTyped(4, 4, 0, {STK::F32, wide ? STK::F32 : STK::F16, STK::I1}, {}, {STK::F32},
                 EffectMask::ReadWrite, 64, std::nullopt),
-      hasWram, [](Operation *op) {
+      hasWram, [wide](Operation *op) {
         auto mode = op->getAttrOfType<StringAttr>("mode");
         auto bn = op->getAttrOfType<IntegerAttr>("bn");
-        if (!mode || mode != "f16" || !bn || bn.getInt() != 64 ||
+        if (!mode || mode != (wide ? "f32" : "f16") || !bn || bn.getInt() != 64 ||
             op->getNumOperands() != 4)
           return failure();
         auto acc = dyn_cast<MemRefType>(op->getOperand(0).getType());
@@ -161,8 +160,8 @@ void rowContracts(Unit &unit) {
                        isSpace(op->getOperand(1), 1) &&
                        isSpace(op->getOperand(2), 3) &&
                        acc.getElementType().isF32() &&
-                       lhs.getElementType().isF16() &&
-                       flt.getElementType().isF16() &&
+                       (wide ? lhs.getElementType().isF32() : lhs.getElementType().isF16()) &&
+                       flt.getElementType() == lhs.getElementType() &&
                        op->getOperand(3).getType().isInteger(1));
       });
 

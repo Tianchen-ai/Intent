@@ -418,9 +418,10 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       return false;
     auto mt = cast<MemRefType>(view.getType());
     Type et = mt.getElementType();
-    if (!(isWrite && et.isF32()) && !et.isBF16() && !et.isF16())
+    if (!(et.isF32() && (isWrite || p.features.count("f32-panel-product"))) &&
+        !et.isBF16() && !et.isF16())
       return false;
-    if (!et.isF32() && halfTy && et != halfTy)
+    if (!(isWrite && et.isF32()) && halfTy && et != halfTy)
       return false;
     int64_t rank = mt.getRank();
     auto axisAttr = sl->getAttrOfType<IntegerAttr>("axis");
@@ -442,7 +443,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     outerExt = sh[hit - coords.begin()];
     if (featExt < 32 || (featExt > 64 && featExt % 64) || featExt % 32 != 0)
       return false;
-    if (!halfTy && !et.isF32())
+    if (!halfTy && !isWrite)
       halfTy = et;
     return true;
   };
@@ -830,15 +831,17 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
             return false;
         }
         if ((!gather && !checkSlice(&bop, iv, iv, kTok, kFeat)) || kTok != K ||
-            !bop.hasOneUse())
+            bop.use_empty())
           return false;
-        auto extOp = dyn_cast<arith::ExtFOp>(*bop.getUsers().begin());
-        auto extRt =
-            extOp ? dyn_cast<RankedTensorType>(extOp.getType()) : RankedTensorType{};
-        if (!extRt || !extRt.getElementType().isF32() || extOp.use_empty())
-          return false;
+        Value arithmetic = bop.getResult(0);
+        if (!halfTy.isF32()) {
+          auto extOp = dyn_cast<arith::ExtFOp>(*bop.getUsers().begin());
+          if (!bop.hasOneUse() || !extOp || !getElementTypeOrSelf(extOp.getResult()).isF32() ||
+              extOp.use_empty()) return false;
+          arithmetic = extOp.getResult();
+        }
         bool dot = false, outer = false;
-        for (Operation *use : extOp->getUsers()) {
+        for (Operation *use : arithmetic.getUsers()) {
           if (dotMulOps.contains(use))
             dot = true;
           else if (outerMulOps.contains(use))
@@ -856,7 +859,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           roleSpecs.push_back(
               {&bop, gather ? "paged_slice" : "strip_slice", {S * kFeat * hb}});
         vals[bop.getResult(0)] = {VKind::StripSliceHalf, kFeat};
-        vals[extOp.getResult()] = {VKind::StripSliceWidenRef, kFeat};
+        vals[arithmetic] = {VKind::StripSliceWidenRef, kFeat};
         int64_t panels = std::max<int64_t>(1, (K + S - 1) / S);
         stripTransferSites += panels;
         stripTransferBytes += K * kFeat * hb;
@@ -876,7 +879,8 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
 
       if (sn == "lane_splat") {
         auto it = vals.find(bop.getOperand(0));
-        if (it != vals.end() && it->second.kind == VKind::StripWeightSplatRef) {
+        if (it != vals.end() && (it->second.kind == VKind::StripWeightSplatRef ||
+            (halfTy.isF32() && it->second.kind == VKind::StripPanelF32))) {
           vals[bop.getResult(0)] = {VKind::StripWeightSplatRef, S};
           continue;
         }
@@ -920,8 +924,10 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         }
       }
 
-      if (isa<arith::CmpIOp>(bop) && isCausalCond(bop.getResult(0), iv))
+      if (isa<arith::CmpIOp>(bop) && isCausalCond(bop.getResult(0), iv)) {
+        vals[bop.getResult(0)] = {VKind::StripIndexInt, S};
         continue;
+      }
 
       if ((fnName == "arith.index_cast" || fnName == "arith.index_castui") &&
           bop.getOperand(0) == iv) {
@@ -931,9 +937,9 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
 
       if (fnName == "arith.sitofp" && bop.getResult(0).getType().isF32()) {
         Value src = bop.getOperand(0);
-        auto itS = vals.find(src);
-        if (src == iv ||
-            (itS != vals.end() && itS->second.kind == VKind::StripIndexInt)) {
+        auto *cast = src.getDefiningOp();
+        if (src == iv || (cast && isa<arith::IndexCastOp, arith::IndexCastUIOp>(cast) &&
+                          cast->getOperand(0) == iv)) {
           roleSpecs.push_back({&bop, "strip_index_f32", {M * S * 4}});
           vals[bop.getResult(0)] = {VKind::StripPanelF32, S};
           continue;
@@ -992,6 +998,26 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (classifyStripElem(bop, /*inThen=*/false))
         continue;
 
+      // Scalar operations of the original fold map over its row/token grid.
+      // Keep address and predicate expressions in SSA; materialize numeric
+      // panels consumed by subsequent vector operations.
+      if (halfTy.isF32() &&
+          (isa<arith::CmpIOp, arith::AndIOp, arith::IndexCastOp,
+               arith::SIToFPOp, arith::SelectOp, arith::DivFOp>(bop)) &&
+          llvm::all_of(bop.getOperands(), [&](Value x) {
+            if (x == iv || x == rowArg) return true;
+            auto it = vals.find(x);
+            if (it == vals.end()) return false;
+            auto k = it->second.kind;
+            return k == VKind::InvScalar || k == VKind::OwnerScalar ||
+                   k == VKind::StripPanelF32 || k == VKind::StripIndexInt;
+          })) {
+        bool materialize = bop.getResult(0).getType().isF32();
+        if (materialize)
+          roleSpecs.push_back({&bop, "strip_map", {M * S * 4}});
+        vals[bop.getResult(0)] = {materialize ? VKind::StripPanelF32 : VKind::StripIndexInt, S};
+        continue;
+      }
       return false;
     }
 
@@ -1039,7 +1065,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         return {};
       int64_t hb = halfBytes();
       roleSpecs.push_back({&op, "owner_slice", {M * feat * hb}});
-      vals[op.getResult(0)] = {VKind::OwnerPanelHalf, feat};
+      vals[op.getResult(0)] = {halfTy.isF32() ? VKind::OwnerPanelWidenRef : VKind::OwnerPanelHalf, feat};
       ownerTransferSites += 1;
       ownerTransferBytes += M * feat * hb;
       continue;

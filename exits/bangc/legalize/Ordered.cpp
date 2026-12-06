@@ -569,8 +569,8 @@ struct OrderedLowerer {
                                 Value rhsFilterMajor, int64_t Kdim,
                                 int64_t Cdim, bool accumulate) {
       auto runWram = [&](bool guardedWindow) {
-        StringRef mKind = halfTy.isBF16() ? "bf16" : "f16";
-        StringRef cKey = halfTy.isBF16() ? "wram-conv-bf16" : "wram-conv-f16";
+        StringRef mKind = halfTy.isF32() ? "f32" : halfTy.isBF16() ? "bf16" : "f16";
+        std::string cKey = ("wram-conv-" + mKind).str();
         auto makeConvAttrs = [&](int64_t bmVal, int64_t bnVal, int64_t bkVal) {
           SmallVector<NamedAttribute, 5> attrs{
               b.getNamedAttr("bm", b.getI64IntegerAttr(bmVal)),
@@ -1313,6 +1313,30 @@ struct OrderedLowerer {
                         continue;
                       StringRef bRole = bRoleAttr.getValue();
 
+                      if (bRole == "strip_map") {
+                        Value dst = slotAt(&bop, 0, b.getF32Type());
+                        forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
+                          forLoop(cI64(0), cI64(S), cI64(1), [&](Value j) {
+                            auto env = loopScalars;
+                            env[rowArg] = b.create<arith::AddIOp>(loc, rowBase, r);
+                            env[loop.getInductionVar()] = b.create<arith::AddIOp>(loc, t0, j);
+                            Value idx = b.create<arith::AddIOp>(loc, j,
+                                b.create<arith::MulIOp>(loc, r, cI64(S)));
+                            auto scalar = [&](auto &self, Value x) -> Value {
+                              if (auto val = env.lookup(x)) return val;
+                              if (auto slot = slotEnv.lookup(x))
+                                return env[x] = loadAt(slot, ownerScalars.contains(x) ? r : idx);
+                              auto *producer = x.getDefiningOp();
+                              for (Value arg : producer->getOperands()) self(self, arg);
+                              return env[x] = lowerScalarExpr(*producer, env);
+                            };
+                            storeAt(dst, idx, scalar(scalar, bop.getResult(0)));
+                          });
+                        });
+                        sync("all");
+                        slotEnv[bop.getResult(0)] = dst;
+                        continue;
+                      }
                       if (bRole == "strip_index_f32") {
                         Value dst = slotAt(&bop, 0, b.getF32Type());
                         if (iotaPanel && K >= 0 && K <= 16777216) {
@@ -1695,11 +1719,7 @@ struct OrderedLowerer {
                             intentdsl::dsa::panelSource(bop.getOperand(0));
                         Value u1 =
                             intentdsl::dsa::panelSource(bop.getOperand(1));
-                        bool u0IsW =
-                            u0.getDefiningOp() &&
-                            u0.getDefiningOp()->getAttrOfType<StringAttr>(
-                                "dsa.panel_role") ==
-                                StringAttr::get(b.getContext(), "strip_narrow");
+                        bool u0IsW = !transposed.count(u0);
                         Value wVal = u0IsW ? u0 : u1;
                         Value vVal = u0IsW ? u1 : u0;
                         int64_t DV = panelFeat.lookup(vVal);

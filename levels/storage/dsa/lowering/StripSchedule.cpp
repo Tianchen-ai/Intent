@@ -36,6 +36,11 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
     auto r = o.getAttrOfType<StringAttr>("dsa.panel_role");
     return r && r.getValue().starts_with("paged_");
   });
+  if (fn.front().front().getAttrOfType<TypeAttr>("dsa.panel_element").getValue().isF32()) {
+    APInt bound;
+    ubIsFullDimK |= matchPattern(loop.getUpperBound(), m_ConstantInt(&bound)) &&
+                    bound.getSExtValue() == K;
+  }
   bool hasWindow = !paged && (!matchPattern(loop.getLowerBound(), m_Zero()) ||
                               !ubIsFullDimK);
   auto isFloatConstPred = [](Value v,
