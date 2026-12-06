@@ -1313,10 +1313,52 @@ struct OrderedLowerer {
                         continue;
                       StringRef bRole = bRoleAttr.getValue();
 
-                      if (bRole == "strip_map") {
+                      if (bRole == "strip_interval" || bRole == "strip_interval_reversed" ||
+                          bRole == "strip_row_div") {
                         Value dst = slotAt(&bop, 0, b.getF32Type());
                         forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
-                          forLoop(cI64(0), cI64(S), cI64(1), [&](Value j) {
+                          auto ptr = [&](Value buf) {return makeAddr(buf,{r},{cI64(S)},1);};
+                          auto scalar = [&](Value v)->Value {
+                            if (v == rowArg) return b.create<arith::AddIOp>(loc,rowBase,r);
+                            return ownerScalars.contains(v) ? loadAt(slotEnv.lookup(v),r) : loopScalars.lookup(v);
+                          };
+                          auto d = ptr(dst);
+                          if (bRole == "strip_row_div") {
+                            makeOp("vec_div_rn", {d,ptr(slotEnv.lookup(bop.getOperand(0))),
+                                scalar(bop.getOperand(1)),slotAt(&bop,1,b.getF32Type()),cI64(S),cI64(S)},
+                                {},{b.getNamedAttr("mode",b.getStringAttr("vs"))},"ieee-div-rn-vs");
+                            sync("compute");
+                            return;
+                          }
+                          auto mask = bop.getOperand(0).getDefiningOp<arith::AndIOp>();
+                          // Clamp before subtracting: row bounds can be signed
+                          // and need not fall inside this token strip.
+                          auto endpoint = [&](unsigned side)->Value {
+                            auto cmp = mask.getOperand(side).getDefiningOp<arith::CmpIOp>();
+                            Value low=b.create<arith::SubIOp>(loc,t0,cI64(1));
+                            Value high=b.create<arith::AddIOp>(loc,low,cI64(S));
+                            Value end=b.create<arith::MinSIOp>(loc,high,
+                                b.create<arith::MaxSIOp>(loc,low,toI64(scalar(cmp.getRhs()))));
+                            return b.create<arith::SubIOp>(loc,end,low);
+                          };
+                          unsigned lower = bRole == "strip_interval_reversed";
+                          auto begin=endpoint(lower),end=endpoint(1-lower);
+                          fillVec(d,cI64(S),scalar(bop.getOperand(2)));
+                          sync("compute");
+                          ifThen(b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::sgt,end,begin),[&]{
+                            auto at=[&](Value v){return makeAddr(v,{begin},{cI64(1)},1);};
+                            memcpy1D(at(d),at(ptr(slotEnv.lookup(bop.getOperand(1)))),
+                              b.create<arith::SubIOp>(loc,end,begin),"NRAM2NRAM");
+                            sync("io");
+                          });
+                        });
+                        slotEnv[bop.getResult(0)] = dst;
+                        continue;
+                      }
+                      if (bRole == "strip_map" || bRole == "strip_row_broadcast") {
+                        Value dst = slotAt(&bop, 0, b.getF32Type());
+                        forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
+                          auto emitLane = [&](Value j) {
                             auto env = loopScalars;
                             env[rowArg] = b.create<arith::AddIOp>(loc, rowBase, r);
                             env[loop.getInductionVar()] = b.create<arith::AddIOp>(loc, t0, j);
@@ -1330,8 +1372,13 @@ struct OrderedLowerer {
                               for (Value arg : producer->getOperands()) self(self, arg);
                               return env[x] = lowerScalarExpr(*producer, env);
                             };
-                            storeAt(dst, idx, scalar(scalar, bop.getResult(0)));
-                          });
+                            Value value = scalar(scalar, bop.getResult(0));
+                            if (bRole == "strip_row_broadcast")
+                              fillVec(makeAddr(dst,{idx},{cI64(1)},1),cI64(S),value);
+                            else storeAt(dst,idx,value);
+                          };
+                          if (bRole == "strip_row_broadcast") emitLane(cI64(0));
+                          else forLoop(cI64(0), cI64(S), cI64(1), emitLane);
                         });
                         sync("all");
                         slotEnv[bop.getResult(0)] = dst;

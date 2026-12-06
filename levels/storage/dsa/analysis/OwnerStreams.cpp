@@ -1007,6 +1007,34 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (classifyStripElem(bop, /*inThen=*/false))
         continue;
 
+      if (auto div = dyn_cast<arith::DivFOp>(bop); div && halfTy.isF32() &&
+          vals.count(div.getLhs()) && vals[div.getLhs()].kind == VKind::StripPanelF32 &&
+          vals.count(div.getRhs()) && vals[div.getRhs()].kind == VKind::OwnerScalar) {
+        // The certified vector/scalar primitive uses five S-lane temporaries.
+        roleSpecs.push_back({&bop, "strip_row_div", {M * S * 4, 5 * S * 4}});
+        vals[div.getResult()] = {VKind::StripPanelF32, S};
+        continue;
+      }
+      if (auto sel = dyn_cast<arith::SelectOp>(bop); sel && halfTy.isF32() &&
+          vals.count(sel.getTrueValue()) && vals[sel.getTrueValue()].kind == VKind::StripPanelF32 &&
+          vals.count(sel.getFalseValue()) && vals[sel.getFalseValue()].kind == VKind::InvScalar) {
+        auto mask = sel.getCondition().getDefiningOp<arith::AndIOp>();
+        for (unsigned side : {0u, 1u}) {
+          if (!mask) break;
+          auto lo = mask.getOperand(side).getDefiningOp<arith::CmpIOp>();
+          auto hi = mask.getOperand(1-side).getDefiningOp<arith::CmpIOp>();
+          if (!lo || !hi || lo.getPredicate()!=arith::CmpIPredicate::sgt ||
+              hi.getPredicate()!=arith::CmpIPredicate::sle || lo.getLhs()!=iv ||
+              hi.getLhs()!=iv) continue;
+          auto bound=[&](Value v) { auto it=vals.find(v); return v==rowArg ||
+              (it!=vals.end() && (it->second.kind==VKind::InvScalar || it->second.kind==VKind::OwnerScalar)); };
+          if (!bound(lo.getRhs()) || !bound(hi.getRhs())) continue;
+          roleSpecs.push_back({&bop, side ? "strip_interval_reversed" : "strip_interval", {M*S*4}});
+          vals[sel.getResult()] = {VKind::StripPanelF32,S};
+          break;
+        }
+        if (vals.count(sel.getResult())) continue;
+      }
       // Scalar operations of the original fold map over its row/token grid.
       // Keep address and predicate expressions in SSA; materialize numeric
       // panels consumed by subsequent vector operations.
@@ -1023,7 +1051,9 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           })) {
         bool materialize = bop.getResult(0).getType().isF32();
         if (materialize)
-          roleSpecs.push_back({&bop, "strip_map", {M * S * 4}});
+          roleSpecs.push_back({&bop, ownerValueDependsOn(bop.getResult(0), iv)
+                                         ? "strip_map" : "strip_row_broadcast",
+                               {M * S * 4}});
         vals[bop.getResult(0)] = {materialize ? VKind::StripPanelF32 : VKind::StripIndexInt, S};
         continue;
       }
