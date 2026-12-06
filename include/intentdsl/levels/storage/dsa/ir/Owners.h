@@ -98,6 +98,7 @@ struct PanelFoldSupply {
   llvm::SmallVector<int64_t, 3> scratchOffsets;
   llvm::DenseMap<mlir::Operation *, llvm::StringRef> roles;
   llvm::DenseMap<mlir::Operation *, llvm::StringRef> filterTransfers;
+  llvm::SmallVector<int64_t> paddedWidths; // logical width, local row pitch
   llvm::DenseSet<mlir::Operation *> linearTransfers;
 };
 

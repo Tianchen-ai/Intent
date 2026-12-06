@@ -467,7 +467,7 @@ struct OrderedLowerer {
   LogicalResult lowerPanelFold() {
     auto &bb = space.getRegion(0).front();
     int64_t tile = space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
-    int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
+    int64_t owners = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch")[0];
     int64_t M = space.getAttrOfType<IntegerAttr>("dsa.panel_rows").getInt();
     int64_t S = space.getAttrOfType<IntegerAttr>("dsa.panel_span").getInt();
     auto scratchOffs =
@@ -530,6 +530,14 @@ struct OrderedLowerer {
       strides.push_back(cI64(dimAttr(view, "block.strides", rank - 2)));
       return makeAddr(view, coords, strides, 0);
     };
+    auto panelPitch = [&](int64_t width) {
+      auto pairs = space.getAttrOfType<DenseI64ArrayAttr>("dsa.panel_pitches");
+      if (pairs)
+        for (int i = 0; i < pairs.size(); i += 2)
+          if (pairs[i] == width)
+            return pairs[i + 1];
+      return width;
+    };
 
     auto stageRows = [&](Operation &site, Value dstNram, Value view, Value ptr,
                          Value nRows, int64_t maxRows, int64_t cols,
@@ -537,6 +545,14 @@ struct OrderedLowerer {
       int64_t rank = cast<MemRefType>(view.getType()).getRank();
       int64_t rowStride = dimAttr(view, "block.strides", rank - 2);
       Operation *tailIf = nullptr;
+      if (panelPitch(cols) != cols) {
+        fillVec(dstNram, cI64(maxRows * panelPitch(cols)),
+                b.create<arith::ConstantOp>(loc, b.getZeroAttr(halfTy)));
+        sync("compute");
+        memcpy2D(dstNram, ptr, cI64(cols), cI64(panelPitch(cols)), cI64(rowStride),
+                 b.create<arith::SubIOp>(loc, nRows, cI64(1)), "GDRAM2NRAM");
+        return nullptr;
+      }
       if (zeroTail) {
         tailIf = ifThen(
                      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
@@ -727,6 +743,8 @@ struct OrderedLowerer {
               for (unsigned i : ownerAxes) {
                 int64_t ext = std::max<int64_t>(
                     1, dimAttr(space.getOperand(i), "block.shape", axes[i]));
+                if (i == rowAxis)
+                  ext = llvm::divideCeil(ext, stepTile) * stepTile;
                 Value coord = b.create<arith::RemSIOp>(
                     loc, b.create<arith::DivSIOp>(loc, ownerBase, cI64(pitch)),
                     cI64(ext));
@@ -737,6 +755,14 @@ struct OrderedLowerer {
                 pitch *= ext;
               }
               Value rowBase = scalarEnv.lookup(rowArg);
+              int64_t rows = dimAttr(space.getOperand(rowAxis), "block.shape", axes[rowAxis]);
+              bool rowTail = rows % stepTile != 0;
+              auto activeRows = [&]() -> Value {
+                if (!rowTail) return cI64(M);
+                return b.create<arith::MinSIOp>(loc, cI64(M),
+                    b.create<arith::MaxSIOp>(loc, cI64(0),
+                      b.create<arith::SubIOp>(loc, cI64(rows), rowBase)));
+              };
               scalarEnv.erase(rowArg);
 
               auto evalScalarBlockForRow =
@@ -954,7 +980,7 @@ struct OrderedLowerer {
                 }
                 if (role == "owner_scalar_write") {
                   auto st = cast<memref::StoreOp>(op);
-                  forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
+                  forLoop(cI64(0), activeRows(), cI64(1), [&](Value r) {
                     SmallVector<Value> cs, ss;
                     for (auto [i, v] : llvm::enumerate(st.getIndices())) {
                       cs.push_back(v == rowArg ? Value(b.create<arith::AddIOp>(
@@ -977,11 +1003,11 @@ struct OrderedLowerer {
                     prefix.push_back(scalarEnv.lookup(c));
                   Value dst = slotAt(&op, 0, halfTy);
                   stageRows(op, dst, qView,
-                            sliceBasePtr(qView, prefix, rowBase), cI64(M), M, D,
-                            false);
+                            sliceBasePtr(qView, prefix, rowBase), activeRows(), M, D,
+                            rowTail);
                   sync("io");
                   slotEnv[op.getResult(0)] = dst;
-                  panelFeat[op.getResult(0)] = D;
+                  panelFeat[op.getResult(0)] = panelPitch(D);
                   continue;
                 }
 
@@ -1108,7 +1134,11 @@ struct OrderedLowerer {
                       yStride = stride;
                   }
                   Value yPtr = makeAddr(yView, cs, ss, 0);
-                  if (op.hasAttr("dsa.panel_dma"))
+                  int64_t width = dimAttr(yView, "block.shape", cs.size());
+                  if (width != F || rowTail)
+                    memcpy2D(yPtr, src, cI64(width), cI64(yStride), cI64(F),
+                             b.create<arith::SubIOp>(loc, activeRows(), cI64(1)), "NRAM2GDRAM");
+                  else if (op.hasAttr("dsa.panel_dma"))
                     memcpy1D(yPtr, src, cI64(M * F), "NRAM2GDRAM");
                   else
                     memcpy2D(yPtr, src, cI64(F), cI64(yStride), cI64(F),
@@ -1147,7 +1177,7 @@ struct OrderedLowerer {
                       ownerScalars.insert(resV);
                     } else {
                       int64_t F =
-                          intentdsl::kir::memberExtent(fn, resV, "block.shape");
+                          panelPitch(intentdsl::kir::memberExtent(fn, resV, "block.shape"));
                       if (slotEnv.contains(initV)) {
                         memcpy1D(cSlot, slotEnv.lookup(initV), cI64(M * F),
                                  "NRAM2NRAM");
@@ -1515,7 +1545,7 @@ struct OrderedLowerer {
                         }
                         sync("io");
                         slotEnv[bop.getResult(0)] = kSlot;
-                        panelFeat[bop.getResult(0)] = kFeat;
+                        panelFeat[bop.getResult(0)] = panelPitch(kFeat);
                         continue;
                       }
 
@@ -1562,12 +1592,12 @@ struct OrderedLowerer {
                                   true);
                         sync("io");
                         makeOp("tile_transpose",
-                               {vtSlot, vSlot, cI64(S), cI64(vFeat)}, {}, {},
+                               {vtSlot, vSlot, cI64(S), cI64(panelPitch(vFeat))}, {}, {},
                                "nram-transpose");
                         sync("compute");
                         slotEnv[bop.getResult(0)] = vSlot;
                         transposed[bop.getResult(0)] = vtSlot;
-                        panelFeat[bop.getResult(0)] = vFeat;
+                        panelFeat[bop.getResult(0)] = panelPitch(vFeat);
                         continue;
                       }
 

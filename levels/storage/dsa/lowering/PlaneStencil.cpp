@@ -540,6 +540,15 @@ LogicalResult scheduleOwners(func::FuncOp fn,
 
   if (privatePlan && privatePlan->lanes > 1)
     launchTile = privatePlan->lanes;
+  if (transfers == "panel-fold") {
+    auto axis = space.getAttrOfType<IntegerAttr>("dsa.panel_axis").getInt();
+    auto dim = space.getAttrOfType<DenseI64ArrayAttr>("axes")[axis];
+    auto view = cast<BlockArgument>(space.getOperand(axis));
+    auto n = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(), "block.shape")[dim];
+    if (n % launchTile)
+      launchTile = panelM;
+    owners = owners / n * (llvm::divideCeil(n, launchTile) * launchTile);
+  }
   if (indexed) {
     owners = indexed->rows;
     launchTile = indexed->batch;

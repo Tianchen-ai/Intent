@@ -31,6 +31,12 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       return success();
     }
     bool ok = true;
+    DenseI64ArrayAttr pitches;
+    if (!pf->paddedWidths.empty())
+      pitches = b.getDenseI64ArrayAttr(pf->paddedWidths);
+    if (assign && pitches)
+      space.setAttr("dsa.panel_pitches", pitches);
+    ok &= space.getAttr("dsa.panel_pitches") == pitches;
     space.walk([&](Operation *op) {
       if (op == &space)
         return;
