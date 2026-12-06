@@ -194,7 +194,8 @@ LogicalResult bindProductTile(func::FuncOp fn,
     Builder b(fn.getContext());
     NamedAttrList edges;
     edges.set("column_tiles", b.getI64IntegerAttr(llvm::divideCeil(plan[3],plan[6])));
-    for (auto [d,name] : llvm::enumerate(ArrayRef<StringRef>{"rows","columns","reduction"}))
+    static constexpr StringRef axes[] = {"rows", "columns", "reduction"};
+    for (auto [d,name] : llvm::enumerate(axes))
       if (plan[2+d] % plan[5+d]) edges.set(name,b.getUnitAttr());
     bounds = edges.getDictionary(fn.getContext());
   }
