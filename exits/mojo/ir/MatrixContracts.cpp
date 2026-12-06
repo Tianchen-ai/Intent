@@ -264,8 +264,15 @@ void registerMatrixContracts(Unit &u) {
             __builtin_mul_overflow(count, shape[i], &count))
           return failure();
       auto cols = shape.asArrayRef().back(), rows = shape[shape.size() - 2];
+      if (auto pitch = op->getAttrOfType<IntegerAttr>("packed_plane_rows")) {
+        if (!pack || !(rows % 2) || rows == INT64_MAX ||
+            pitch.getInt() != rows + 1 ||
+            count / rows > (INT64_MAX / 2) / pitch.getInt())
+          return failure();
+      } else if (pack && rows % 2)
+        return failure();
       return success(
-          (!pack || rows % 2 == 0) && count <= INT64_MAX / (elem.getIntOrFloatBitWidth() / 8) &&
+          count <= INT64_MAX / (elem.getIntOrFloatBitWidth() / 8) &&
           op->getAttrOfType<IntegerAttr>("rows").getInt() == count / cols &&
           op->getAttrOfType<IntegerAttr>("plane_rows").getInt() == rows &&
           op->getAttrOfType<IntegerAttr>("columns").getInt() == cols);

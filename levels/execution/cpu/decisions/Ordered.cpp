@@ -57,11 +57,36 @@ LogicalResult verifyOwnerLayouts(func::FuncOp fn, Operation &space,
     if (auto *dims = facts->shapeOf(space.getOperands().back()))
       limit = std::max(limit, (*dims)[axis].getAsInteger().value_or(0));
   }
+  int64_t owners = facts ? kir::ownerCount(&space, *facts) : -1;
+  if (auto pad = space.getAttrOfType<IntegerAttr>("cpu.owner_pitch")) {
+    // The grain boundary verifies independence before score buffering rewrites
+    // the loop nest. The physical packet layout survives that rewrite.
+    auto axis = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
+    auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+    auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
+    if (!facts || owners < 0 || !axis || axis.getInt() < 0 ||
+        axis.getInt() >= space.getNumOperands() || !axes ||
+        axes.size() != space.getNumOperands())
+      return space.emitError("missing bound owner geometry");
+    auto *shape = facts->shapeOf(space.getOperand(axis.getInt()));
+    int64_t dim = axes[axis.getInt()];
+    int64_t extent = shape && dim >= 0 && uint64_t(dim) < shape->size()
+                         ? (*shape)[dim].getAsInteger().value_or(0)
+                         : 0;
+    int64_t lanes = batch ? batch.getInt() : 0;
+    if (!grain || lanes < 2 || lanes > grain.getInt() / 2 || extent < lanes ||
+        extent % lanes == 0 || grain.getInt() % lanes ||
+        pad.getInt() < extent ||
+        pad.getInt() - extent != lanes - extent % lanes ||
+        pad.getInt() % grain.getInt() ||
+        llvm::MulOverflow(owners / extent, pad.getInt(), owners))
+      return space.emitError("invalid shifted owner tail");
+  }
   if (!facts || !grain || grain.getInt() < 1 || grain.getInt() > limit ||
-      (!space.hasAttr("cpu.fold_panel") && !llvm::isPowerOf2_64(grain.getInt())) ||
+      (!space.hasAttr("cpu.fold_panel") &&
+       !llvm::isPowerOf2_64(grain.getInt())) ||
       space.getAttr("cpu.owners") !=
-          Builder(fn.getContext())
-              .getI64IntegerAttr(kir::ownerCount(&space, *facts)))
+          Builder(fn.getContext()).getI64IntegerAttr(owners))
     return space.emitError(
         "owner range or task grain disagrees with call facts");
   for (auto arg : fn.getArguments())
@@ -106,9 +131,13 @@ LogicalResult verifyOwnerGrain(func::FuncOp fn, Operation &space,
         w > (space.hasAttr("cpu.value_width")
                  ? std::max(p.services.get<RowMachine>()->orderedMatrixOwners,
                             p.services.get<RowMachine>()->packedOwners)
-                 : std::max(p.services.get<RowMachine>()->packedOwners,
-                            space.hasAttr("cpu.batch_score_window") ? p.services.get<RowMachine>()->repeatedScoreOwners : 0u)) ||
-        !grain || grain.getInt() % w || reuse->group % w || reuse->extent % w)
+                 : std::max(
+                       p.services.get<RowMachine>()->packedOwners,
+                       space.hasAttr("cpu.batch_score_window")
+                           ? p.services.get<RowMachine>()->repeatedScoreOwners
+                           : 0u)) ||
+        !grain || !reuse->supports(w, grain.getInt()) ||
+        bool(reuse->extent % w) != space.hasAttr("cpu.owner_pitch"))
       return space.emitError("shared interval must project identical input "
                              "coordinates across independent owners");
     if (space.getRegion(0).hasOneBlock() && axis.getInt() >= 0 &&
@@ -441,6 +470,18 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
                  commonBound == body.getArgument(innerAttr.getInt())) {
         Value cB = maybeMarkCommon(rw.create<arith::ConstantIndexOp>(loc, B));
         Value c1 = maybeMarkCommon(rw.create<arith::ConstantIndexOp>(loc, 1));
+        // The displaced final packet overlaps its predecessor. Their common
+        // upper bound must cover both, including the last logical owner.
+        if (auto pitch = space.getAttrOfType<IntegerAttr>("cpu.owner_pitch")) {
+          Value from =
+              rw.create<arith::ConstantIndexOp>(loc, pitch.getInt() - 2 * B);
+          Value last =
+              rw.create<arith::ConstantIndexOp>(loc, pitch.getInt() - 1);
+          Value fringe = rw.create<arith::CmpIOp>(
+              loc, arith::CmpIPredicate::sge, commonBound, from);
+          commonBound =
+              rw.create<arith::SelectOp>(loc, fringe, last, commonBound);
+        }
         Value qGrp = maybeMarkCommon(
             rw.create<arith::FloorDivSIOp>(loc, commonBound, cB));
         Value nextGrp =
@@ -984,22 +1025,26 @@ void ownerTasks(Unit &u) {
                                     *o, *p.services.get<CallFacts>(), *panel)
                               : std::nullopt;
         if (!reuse || reuse->axis != inner.getInt() ||
-            (prefix && (online || !valuePanel || !tile ||
-                        tile.getInt() != p.services.get<cpu::RowMachine>()->orderedDotTokens ||
-                        !cpu::acceptsPrefixContraction(*o, *p.services.get<CallFacts>(),
-                             *p.services.get<cpu::RowMachine>(), inner.getInt(), w, *valuePanel))) ||
+            (prefix &&
+             (online || !valuePanel || !tile ||
+              tile.getInt() !=
+                  p.services.get<cpu::RowMachine>()->orderedDotTokens ||
+              !cpu::acceptsPrefixContraction(*o, *p.services.get<CallFacts>(),
+                                             *p.services.get<cpu::RowMachine>(),
+                                             inner.getInt(), w,
+                                             *valuePanel))) ||
             (valueWidth &&
              (!valuePanel || !valuePanel->supported(p) || !retained ||
               valuePanel->columns != valueWidth.getInt() ||
               retained.getInt() < panel->tokens)) ||
             (brg &&
-             (!retained ||
-              !panel || d.getAs<StringAttr>("engine") != panel->engine() ||
-              !tile ||
+             (!retained || !panel ||
+              d.getAs<StringAttr>("engine") != panel->engine() || !tile ||
               !cpu::acceptsScoreTile(*p.services.get<cpu::RowMachine>(),
                                      tile.getInt(), panel->tokens, online))) ||
             (d.contains("online") &&
-             (!valuePanel || valuePanel->separate || !tile || panel->tokens % tile.getInt() ||
+             (!valuePanel || valuePanel->separate || !tile ||
+              panel->tokens % tile.getInt() ||
               o->getParentOfType<func::FuncOp>()->getAttrOfType<StringAttr>(
                   "kir.normalization") != "online-eligible")) ||
             d.size() != (retained ? 4u : 3u) + 2 * brg + bool(valueWidth) +
@@ -1013,8 +1058,7 @@ void ownerTasks(Unit &u) {
                                 retained ? p.services.get<cpu::RowMachine>()
                                                ->repeatedScoreOwners
                                          : 0u)) ||
-            !grain || grain.getInt() % w || reuse->group % w ||
-            reuse->extent % w ||
+            !grain || !reuse->supports(w, grain.getInt()) ||
             (retained &&
              (retained.getInt() <= 0 ||
               (!online && !prefix &&
@@ -1261,6 +1305,12 @@ void ownerTasks(Unit &u) {
         }
         auto shared =
             *cpu::sharedInterval(o, *f, *p.services.get<cpu::RowMachine>());
+        if (shared.extent % ownerBatch) {
+          int64_t pitch = llvm::alignTo(shared.extent, ownerBatch);
+          if (llvm::MulOverflow(count / shared.extent, pitch, count))
+            return llvm::createStringError("shifted owner count overflow");
+          o->setAttr("cpu.owner_pitch", b.getI64IntegerAttr(pitch));
+        }
         o->walk([&](Operation *op) {
           if (op->getNumResults() == 1 &&
               cpu::invariantOwnerValue(op->getResult(0), *o, shared))

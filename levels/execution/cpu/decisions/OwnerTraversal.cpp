@@ -59,7 +59,8 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
   body.walk([&](Operation *op) {
     if (auto ld = dyn_cast<memref::LoadOp>(op))
       readViews.insert(ld.getMemref());
-    else if (op->getName().stripDialect() == "slice_read")
+    else if (op->getName().stripDialect() == "slice_read" ||
+             op->getName().stripDialect() == "all_finite")
       readViews.insert(op->getOperand(0));
     else if (auto st = dyn_cast<memref::StoreOp>(op))
       ++writeSites[st.getMemref()];
@@ -74,6 +75,101 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
     auto *st = obj ? obj->getArray("strides") : nullptr;
     return st && !st->empty() && (*st)[st->size() - 1].getAsInteger() == 1;
   };
+  // Replaying an edge is legal for independently published pure values.
+  // Private accumulation is reset for every owner. No published storage
+  // may be observed as an input, including through a different argument.
+  auto group = [&](Value v) -> std::optional<int64_t> {
+    auto arg = dyn_cast<BlockArgument>(v);
+    if (!arg ||
+        arg.getOwner() != &space->getParentOfType<func::FuncOp>().front() ||
+        arg.getArgNumber() >= facts.arguments.size())
+      return {};
+    auto rec = facts.arguments[arg.getArgNumber()].getAsObject();
+    return rec ? rec->getInteger("alias_group") : std::nullopt;
+  };
+  // A displaced packet repeats part of the score calculation; charge that
+  // work only to kernels which reuse the result across reduction passes.
+  bool repeatable =
+      machine.handlesPanelTails && !writeSites.empty() &&
+      repeatedScore(*space) &&
+      !body.walk([&](Operation *op) {
+             auto n = op->getName().stripDialect();
+             if (n == "buffer_load" || n == "buffer_store") {
+               auto *buffer =
+                   op->getOperand(n == "buffer_store").getDefiningOp();
+               return buffer &&
+                              buffer->getName().stripDialect() ==
+                                  "local_buffer" &&
+                              space->isProperAncestor(buffer)
+                          ? WalkResult::advance()
+                          : WalkResult::interrupt();
+             }
+             return isa<memref::LoadOp, memref::StoreOp, memref::AllocaOp,
+                        scf::ForOp, scf::IfOp>(op) ||
+                            n == "slice_read" || n == "slice_write" ||
+                            n == "local_buffer" || n == "all_finite" ||
+                            op->hasTrait<OpTrait::IsTerminator>() ||
+                            (!op->getNumRegions() && isMemoryEffectFree(op))
+                        ? WalkResult::advance()
+                        : WalkResult::interrupt();
+           })
+           .wasInterrupted();
+  for (auto [view, sites] : writeSites) {
+    auto write = group(view);
+    repeatable &= write && *write >= 0 && sites == 1 &&
+                  llvm::all_of(readViews, [&](Value read) {
+                    auto g = group(read);
+                    return g && *g >= 0 && g != write;
+                  });
+    for (auto [other, count] : writeSites)
+      if (view != other && group(other) == write)
+        repeatable = false;
+    if (!repeatable)
+      break;
+    // Every store projects every owner coordinate directly. Together with
+    // the stride proof this makes each owner's publication disjoint.
+    if (body.walk([&](Operation *op) {
+              OperandRange coords = op->getOperands();
+              if (auto st = dyn_cast<memref::StoreOp>(op);
+                  st && st.getMemref() == view)
+                coords = st.getIndices();
+              else if (op->getName().stripDialect() == "slice_write" &&
+                       op->getOperand(1) == view)
+                coords = coords.drop_front(2);
+              else
+                return WalkResult::advance();
+              return llvm::all_of(
+                         body.getArguments(),
+                         [&](Value v) { return llvm::count(coords, v) == 1; })
+                         ? WalkResult::advance()
+                         : WalkResult::interrupt();
+            })
+            .wasInterrupted()) {
+      repeatable = false;
+      break;
+    }
+    // Distinct projected coordinates must denote distinct physical cells.
+    auto *shape = facts.shapeOf(view);
+    auto *record =
+        facts.arguments[cast<BlockArgument>(view).getArgNumber()].getAsObject();
+    auto *strides = record->getArray("strides");
+    if (!shape || !strides || shape->size() != strides->size()) {
+      repeatable = false;
+      break;
+    }
+    SmallVector<std::pair<int64_t, int64_t>> layout;
+    for (auto [s, d] : llvm::zip(*strides, *shape))
+      if (auto extent = d.getAsInteger().value_or(0); extent > 1)
+        layout.emplace_back(s.getAsInteger().value_or(0), extent);
+    llvm::sort(layout);
+    int64_t span = 1, distance;
+    for (auto [stride, extent] : layout)
+      if (stride < span || llvm::MulOverflow(stride, extent - 1, distance) ||
+          llvm::AddOverflow(span, distance, span)) {
+        repeatable = false;
+        break;
+      }
+  }
   auto isDisjointStepStore = [&](memref::StoreOp st) {
     auto parentFor = dyn_cast<scf::ForOp>(st->getParentOp());
     if (!parentFor || parentFor->getBlock() != &body ||
@@ -273,13 +369,13 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
     }
     if (bytes <= 0)
       return {};
-    return OwnerReuse{axis, groupVal, *extent, bytes, quotient};
+    return OwnerReuse{axis, groupVal, *extent, bytes, quotient, repeatable};
   };
 
   auto scoreOf = [](const OwnerReuse &r) -> double {
     int64_t bestBatch = 1;
     for (int64_t w : {2, 4, 8, 16})
-      if (r.group % w == 0 && r.extent % w == 0)
+      if (r.supports(w, w) || r.supports(w, 2 * w))
         bestBatch = w;
     return bestBatch > 1 ? double(bestBatch) * r.readBytes : 0.0;
   };
@@ -371,7 +467,7 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
           panel ? std::max(maximum, machine.orderedMatrixOwners) : maximum;
       for (unsigned batch = 2; batch <= limit && batch <= unsigned(grain);
            batch *= 2) {
-        if (grain % batch || reuse->group % batch || reuse->extent % batch)
+        if (!reuse->supports(batch, grain))
           continue;
         bool matrixOnly = batch > maximum;
         auto selectedPanel =

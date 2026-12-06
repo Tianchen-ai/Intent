@@ -143,7 +143,7 @@ inline std::optional<OrderedDotPanel> orderedDotPanel(mlir::Operation &space,
             strides->size() != dims->size())
           continue;
         int64_t d = dims->back().getAsInteger().value_or(0);
-        if (d <= 0 || (t.isBF16() && d % 2) || (depth && depth != d) ||
+        if (d <= 0 || (depth && depth != d) ||
             strides->back().getAsInteger() != 1 ||
             (*strides)[dims->size() - 2].getAsInteger() != d)
           continue;
@@ -196,9 +196,10 @@ selectOrderedDot(mlir::Operation &space, const compilerinfra::TargetProfile &p,
   // Use a whole packed owner vector; amortize each VNNI-pair load across a
   // matrix panel. A four-vector reduction is the minimum wide-slice backend.
   auto lanes = machine->vectorBits / 32;
-  if (!panel || lanes <= 0 ||
-      panel->depth > 2 * batchScoreSlots / batch || panel->depth < 4 * lanes ||
-      panel->depth % lanes || panel->tokens < batch)
+  if (!panel || lanes <= 0 || panel->depth > 2 * batchScoreSlots / batch ||
+      panel->depth < 4 * lanes ||
+      (!machine->handlesPanelTails && panel->depth % lanes) ||
+      panel->tokens < batch)
     return {};
   if (auto err = p.checkImplementation(panel->implementation(p))) {
     llvm::consumeError(std::move(err));

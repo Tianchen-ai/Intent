@@ -34,9 +34,14 @@ struct OrderedValuePanel {
     // cannot use this matrix implementation, even if QK is admissible.
     return (!separate || machine.separateValueProjection) &&
            columns >= machine.orderedValueMinColumns &&
-           columns % machine.orderedValueColumnMultiple == 0 &&
+           (machine.handlesPanelTails ||
+            ((separate ||
+              !mlir::getElementTypeOrSelf(read->getOperand(0)).isBF16() ||
+              tokens % 2 == 0) &&
+             columns % machine.orderedValueColumnMultiple == 0)) &&
            (!machine.orderedDotTokens ||
-            (columns >= machine.orderedDotTokens && columns % machine.orderedDotTokens == 0));
+            (columns >= machine.orderedDotTokens &&
+             columns % machine.orderedDotTokens == 0));
   }
 };
 
@@ -167,8 +172,7 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
           break;
         }
       }
-      if (!extent || (*shape)[shape->size() - 2].getAsInteger() != qk.tokens ||
-          (qk.element.isBF16() && qk.tokens % 2))
+      if (!extent || (*shape)[shape->size() - 2].getAsInteger() != qk.tokens)
         continue;
       auto group = record->getInteger("alias_group");
       bool unsafe =

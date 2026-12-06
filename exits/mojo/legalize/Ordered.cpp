@@ -140,7 +140,7 @@ struct OrderedLowerer {
     if (!chunkedMode || !isa<RankedTensorType>(origVal.getType()))
       return false;
     int64_t k = memberLen(origVal);
-    return k >= 64 && k % 16 == 0;
+    return k >= 64;
   }
 
   int64_t simdWidthOf(Value origVal) {
@@ -167,7 +167,7 @@ struct OrderedLowerer {
           continue;
         int64_t k = memberLen(res);
         if (k >= 64) {
-          if (k % 16 != 0) {
+          if (k % 16 != 0 && !space.hasAttr("cpu.value_width")) {
             ok = false;
             return;
           }
@@ -223,9 +223,9 @@ struct OrderedLowerer {
     for (Operation &op : topBb) {
       if (op.getName().stripDialect() == "slice_read") {
         int64_t k = memberLen(op.getResult(0));
-        if (k >= 64 && k % 16 == 0) {
+        if (k >= 64) {
           invReadOffset[&op] = curOff;
-          curOff += k;
+          curOff += llvm::alignTo(k, 16);
         }
       }
     }
@@ -235,7 +235,9 @@ struct OrderedLowerer {
         curOff > 0 ? (curOff + ((curOff % 32 == 0) ? 16 : 0)) : 0;
     accExtent = foundAcc;
     accStride =
-        foundAcc > 0 ? (foundAcc + ((foundAcc % 32 == 0) ? 16 : 0)) : 0;
+        foundAcc > 0
+            ? (llvm::alignTo(foundAcc, 16) + ((foundAcc % 32 == 0) ? 16 : 0))
+            : 0;
   }
 
   Value declSlot(Type ty, Value initVal, Value origRef) {
@@ -829,19 +831,38 @@ struct OrderedLowerer {
       addr = makeAddr(b, loc, ref.ptr, {ref.baseAddr}, {1});
     else
       addr = makeAddr(b, loc, ref.ptr, {ref.baseAddr, cIdx}, {1, 1});
+    Value raw;
+    if (ref.extent % chunk && (!cCst || cCst.value() + chunk > ref.extent)) {
+      auto ty = RankedTensorType::get({chunk}, ref.rawElemType);
+      auto attr = b.getNamedAttr("width", b.getI64IntegerAttr(chunk));
+      auto zero =
+          b.create<arith::ConstantOp>(loc, b.getZeroAttr(ref.rawElemType));
+      auto pad =
+          makeOp(b, loc, "splat_scalar", {zero}, {ty}, {attr})->getResult(0);
+      raw =
+          makeOp(b, loc, "masked_slice",
+                 {ref.ptr, addr, activeLanes(chunk, ref.extent, cIdx), pad},
+                 {ty},
+                 {attr, b.getNamedAttr(
+                            "bytes",
+                            b.getI64IntegerAttr(
+                                ref.rawElemType.getIntOrFloatBitWidth() / 8))})
+              ->getResult(0);
+    } else
+      raw = loadContiguousSlice(ref.ptr, addr, ref.rawElemType, chunk);
     if (ref.rawElemType.isF32())
-      return loadContiguousSlice(ref.ptr, addr, b.getF32Type(), chunk);
-    Value raw = loadContiguousSlice(ref.ptr, addr, ref.rawElemType, chunk);
+      return raw;
     return b.create<arith::ExtFOp>(loc, f32Ty, raw);
   }
 
-  Value activeLanes(int64_t width, int64_t valid) {
+  Value activeLanes(int64_t width, int64_t valid, Value start = {}) {
     auto lanesTy = RankedTensorType::get({width}, b.getI32Type());
     auto maskTy = RankedTensorType::get({width}, b.getI1Type());
     auto widthAttr = b.getNamedAttr("width", b.getI64IntegerAttr(width));
-    Value lanes = makeOp(b, loc, "simd_iota_add", {constIdx(b, loc, 0)},
-                         {lanesTy}, {widthAttr})
-                      ->getResult(0);
+    Value lanes =
+        makeOp(b, loc, "simd_iota_add", {start ? start : constIdx(b, loc, 0)},
+               {lanesTy}, {widthAttr})
+            ->getResult(0);
     Value limit = b.create<arith::ConstantIntOp>(loc, valid, 32);
     return makeOp(b, loc, "simd_cmpi", {lanes, limit}, {maskTy},
                   {b.getNamedAttr("pred", b.getStringAttr("lt"))})->getResult(0);
@@ -1111,7 +1132,12 @@ struct OrderedLowerer {
           Value dstAddr = (cCst && cCst.value() == 0)
                               ? makeAddr(b, loc, ptr, {addr}, {1})
                               : makeAddr(b, loc, ptr, {addr, cIdx}, {1, 1});
-          makeOp(b, loc, "store_slice", {ptr, dstAddr, chunkVal});
+          if (k % 16 && (!cCst || cCst.value() + 16 > k))
+            makeOp(b, loc, "masked_store",
+                   {ptr, dstAddr, chunkVal, activeLanes(16, k, cIdx)}, {},
+                   {b.getNamedAttr("width", b.getI64IntegerAttr(16))});
+          else
+            makeOp(b, loc, "store_slice", {ptr, dstAddr, chunkVal});
         };
         if (k <= 128) {
           for (int64_t cOff = 0; cOff < k; cOff += 16)
@@ -1783,10 +1809,36 @@ struct OrderedLowerer {
       makeOp(b, loc, "end");
     }
     Value keyBase = address(p.key, 0);
+    if (p.depth % 2) {
+      for (int i = 0; i < batch; ++i) {
+        Value src = makeAddr(
+            b, loc, q, {rowBase[i], constIdx(b, loc, p.depth - 1)}, {1, 1});
+        Value at = constIdx(b, loc, (p.depth - 1) * batch + 2 * i);
+        auto last = makeOp(b, loc, "load_scalar", {q, src}, {b.getBF16Type()})
+                        ->getResult(0);
+        makeOp(b, loc, "store_scalar", {packedQueries, at, last});
+      }
+    }
     Value keys = makeOp(b, loc, "ptr_offset",
                         {lanes[0].lookup(p.key->getOperand(0)), keyBase},
                         {b.getIndexType()})
                      ->getResult(0);
+    if (p.depth % 2) {
+      Value rc = makeOp(b, loc, "value_prefix",
+                        {keys, packedQueries, dots, constIdx(b, loc, p.depth),
+                         brgHandle, brgScratch},
+                        {b.getI32Type()},
+                        {b.getNamedAttr("rows", b.getI64IntegerAttr(p.tokens)),
+                         b.getNamedAttr("columns", b.getI64IntegerAttr(batch)),
+                         b.getNamedAttr("lda", b.getI64IntegerAttr(p.depth)),
+                         b.getNamedAttr("ldc", b.getI64IntegerAttr(batch)),
+                         b.getNamedAttr(
+                             "ci.implementation",
+                             b.getStringAttr("exits/mojo::bf16-value-prefix"))})
+                     ->getResult(0);
+      makeOp(b, loc, "check_status", {rc});
+      return;
+    }
     Value status =
         makeOp(b, loc, "brgemm_call",
                {brgHandle, keys, packedQueries, dots, brgScratch},
@@ -1956,8 +2008,8 @@ struct OrderedLowerer {
         unsigned wideReads = 0, wideAdds = 0;
         bool canTileReplay = false;
         if (space.hasAttr("cpu.tiled_online") && hasWideIter &&
-            (vAddrBuf || valuePanel) && batch >= 2 &&
-            accExtent >= 32 && accExtent % 32 == 0) {
+            (vAddrBuf || valuePanel) && batch >= 2 && accExtent >= 32 &&
+            (valuePanel || accExtent % 32 == 0)) {
           auto parentIf = dyn_cast<scf::IfOp>(loop->getParentOp());
           bool replay = parentIf && parentIf->hasAttr("cpu.window_branch") &&
                         loop->getParentRegion() == &parentIf.getThenRegion();
@@ -2093,6 +2145,15 @@ struct OrderedLowerer {
                                  argArray(view, "cpu.strides")
                                      .asArrayRef()
                                      .take_front(coords.size()));
+            if (packed && valuePanel->tokens % 2) {
+              auto plane =
+                  constIdx(b, loc, valuePanel->tokens * valuePanel->columns);
+              auto head = b.create<arith::DivUIOp>(loc, base, plane);
+              base = b.create<arith::AddIOp>(
+                  loc, base,
+                  b.create<arith::MulIOp>(
+                      loc, head, constIdx(b, loc, valuePanel->columns)));
+            }
             auto ptr = makeOp(b, loc, "ptr_offset", {table, base},
                               {b.getIndexType()})
                            ->getResult(0);
@@ -2199,7 +2260,7 @@ struct OrderedLowerer {
               }
             }
           } else {
-            int64_t width = 32;
+            int64_t width = accExtent % 32 ? 16 : 32;
             if (auto geometry =
                     space.getAttrOfType<DictionaryAttr>("cpu.vector_panel")) {
               int64_t planned = geometry.getAs<IntegerAttr>("value_width").getInt();
@@ -3226,7 +3287,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
             return WalkResult::advance();
           })
           .wasInterrupted();
-  if (hasVariableOwnerTrip && owners >= 2 * batch) {
+  if (!space.hasAttr("cpu.owner_pitch") && hasVariableOwnerTrip &&
+      owners >= 2 * batch) {
     int64_t targetGrain = std::max<int64_t>(batch, owners / 64);
     targetGrain = ((targetGrain + batch - 1) / batch) * batch;
     grain = std::min(grain, targetGrain);
@@ -3324,7 +3386,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
         }
       }
     }
-    if (!hasOwnerContigMem && hasInnerContigFor) {
+    if (!space.hasAttr("cpu.owner_pitch") && !hasOwnerContigMem &&
+        hasInnerContigFor) {
       batch = 1;
       lowerer.batch = 1;
       lowerer.batchSimd = false;
@@ -3405,7 +3468,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
           ->getResult(0);
     };
     if (panel->element.isBF16())
-      lowerer.packedQueries = buffer(b.getBF16Type(), batch * panel->depth);
+      lowerer.packedQueries =
+          buffer(b.getBF16Type(), batch * llvm::alignTo(panel->depth, 2));
     lowerer.dots = buffer(b.getF32Type(), batch * panel->tokens);
     if (pv) {
       if (packedPV)
@@ -3646,6 +3710,12 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   for (unsigned ax : intentdsl::cpu::ownerRadices(space)) {
     int64_t ext = std::max<int64_t>(
         1, lowerer.argArray(space.getOperand(ax), "cpu.shape")[axes[ax]]);
+    auto padded = pitch == 1 && innerAttr && ax == unsigned(innerAttr.getInt())
+                      ? space.getAttrOfType<IntegerAttr>("cpu.owner_pitch")
+                      : IntegerAttr{};
+    int64_t logical = ext;
+    if (padded)
+      ext = padded.getInt();
     Value base =
         pitch == 1
             ? owner
@@ -3664,6 +3734,9 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
                          .getResult()
                    : b.create<arith::RemSIOp>(loc, base, constIdx(b, loc, ext))
                          .getResult());
+    if (padded)
+      coord = b.create<arith::MinSIOp>(loc, coord,
+                                       constIdx(b, loc, logical - batch));
     for (int64_t l = 0; l < batch; ++l) {
       Value laneCoord = coord;
       if (batch > 1 && pitch == 1 && innerAttr &&
@@ -3745,14 +3818,17 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
                 "rows", b.getI64IntegerAttr(foldTile ? batch : panel->tokens)),
             b.getNamedAttr("cols",
                            b.getI64IntegerAttr(foldTile ? foldTile[1] : batch)),
-            b.getNamedAttr(
-                "dtype",
-                b.getI64IntegerAttr(
-                    foldPlan ? (foldPlan->base.nativeBf16 ? 1 : 2)
-                             : panel->element.isF32() ? 0 : panel->element.isF16() ? 2 : 1)),
-            b.getNamedAttr("depth",
-                           b.getI64IntegerAttr(foldPlan ? foldPlan->base.depth
-                                                        : panel->depth))});
+            b.getNamedAttr("dtype",
+                           b.getI64IntegerAttr(
+                               foldPlan ? (foldPlan->base.nativeBf16 ? 1 : 2)
+                               : panel->element.isF32() ? 0
+                               : panel->element.isF16() ? 2
+                                                        : 1)),
+            b.getNamedAttr("depth", b.getI64IntegerAttr(
+                                        foldPlan ? foldPlan->base.depth
+                                        : panel->element.isF32()
+                                            ? panel->depth
+                                            : panel->depth & ~int64_t(1)))});
   }
   if (packedPV || checkFinite) {
     auto &value = *lowerer.valuePanel;
@@ -3771,6 +3847,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
             b.getNamedAttr("plane_rows", b.getI64IntegerAttr(value.tokens))});
     if (!packedPV)
       pack->setAttr("value_type", TypeAttr::get(panel->element));
+    else if (value.tokens % 2)
+      pack->setAttr("packed_plane_rows", b.getI64IntegerAttr(value.tokens + 1));
     if (checkFinite)
       pack->setAttr("check_finite", b.getUnitAttr());
   }

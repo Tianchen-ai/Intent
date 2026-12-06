@@ -82,6 +82,13 @@ struct CpuOwnerSpaceIndexedRegionModel
         int64_t groups = (*ext + t - 1) / t;
         upperExcl = groups * t;
         step = t;
+        if (op->hasAttr("cpu.owner_pitch")) {
+          // The last vector starts at extent - width, between regular starts.
+          if (*ext < t)
+            return failure();
+          upperExcl = *ext - t + 1;
+          step = 1;
+        }
       }
     }
     out = compilerinfra::RegionIndexBounds{};

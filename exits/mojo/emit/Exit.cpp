@@ -80,6 +80,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->orderedValueMinColumns = 64;
   caps->separateValueProjection = true;
   caps->orderedValueColumnMultiple = 32;
+  caps->handlesPanelTails = true;
   caps->workers = *workers;
   int64_t v = *bits / 32;
   auto matrix = std::make_shared<intentdsl::cpu::MatrixMachine>();

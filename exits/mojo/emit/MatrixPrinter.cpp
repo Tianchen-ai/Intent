@@ -2096,8 +2096,19 @@ TerminalPrinter mojoMatrixPrinter() {
                  c.line("}");
                  return llvm::Error::success();
                }
-               c.line("uint16_t *vp=(uint16_t*)malloc(sizeof(uint16_t)*" + rows +
-                      "LL*" + cols + ");");
+               std::string packedRows = rows, offset = "r";
+               if (auto pitch =
+                       view.attrOfType<IntegerAttr>("packed_plane_rows")) {
+                 int64_t count = view.attrOfType<IntegerAttr>("rows").getInt();
+                 int64_t planes =
+                     count /
+                     view.attrOfType<IntegerAttr>("plane_rows").getInt();
+                 packedRows = std::to_string(planes * pitch.getInt());
+                 offset =
+                     "(r/" + plane + "*" + std::to_string(pitch.getInt()) + ")";
+               }
+               c.line("uint16_t *vp=(uint16_t*)malloc(sizeof(uint16_t)*" +
+                      packedRows + "LL*" + cols + ");");
                c.line("if (!vp) return 2;");
                if (check)
                  c.line("int32_t nonfinite=0;");
@@ -2106,8 +2117,8 @@ TerminalPrinter mojoMatrixPrinter() {
                c.line("for(int64_t r=0;r<" + rows + ";r+=" + plane + ")");
                c.line(std::string(check ? "    nonfinite |= " : "    ") +
                       "intent_pack_bf16_rows((const uint16_t*)a" +
-                      number("slot") + "+r*" + cols + ",vp+r*" + cols + "," +
-                      plane + "," + cols + "," + cols + ");");
+                      number("slot") + "+r*" + cols + ",vp+" + offset + "*" +
+                      cols + "," + plane + "," + cols + "," + cols + ");");
                return llvm::Error::success();
              });
   rules["mojo_row.transpose_weights"] =

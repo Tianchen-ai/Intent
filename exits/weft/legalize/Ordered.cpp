@@ -5236,7 +5236,11 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   for (auto [pos, ax] : llvm::enumerate(radices)) {
     int64_t fullExt = std::max<int64_t>(
         1, lowerer.dimOf(space.getOperand(ax), "cpu.shape", axesAttr[ax]));
-    int64_t radixExt = (pos == 0 && batch > 1) ? (fullExt / batch) : fullExt;
+    auto padded = pos == 0 ? space.getAttrOfType<IntegerAttr>("cpu.owner_pitch")
+                           : IntegerAttr{};
+    int64_t radixExt = (pos == 0 && batch > 1)
+                           ? ((padded ? padded.getInt() : fullExt) / batch)
+                           : fullExt;
     TaskTerm d = lowerer.lit(std::to_string(radixExt), "ui64");
     TaskTerm rem =
         lowerer.castOp(lowerer.bin("mod", cursor, d, "ui64"), "index");
@@ -5244,6 +5248,11 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     TaskTerm baseCoord =
         (pos == 0 && batch > 1) ? lowerer.bin("mul", rem, stepTerm, "index")
                                 : rem;
+    if (padded) {
+      auto last = lowerer.idx(fullExt - batch);
+      baseCoord = lowerer.sel(lowerer.cmp("lt", baseCoord, last, "i1"),
+                              baseCoord, last, "index");
+    }
     for (int64_t l = 0; l < batch; ++l) {
       TaskTerm laneCoord = (pos == 0 && batch > 1 && l > 0)
                                ? lowerer.bin("add", baseCoord, lowerer.idx(l),
@@ -5274,8 +5283,9 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   int64_t hostGrain =
       usedFlat1DSimd
           ? std::max<int64_t>(grain, std::min<int64_t>(65536, flatTargetGrain))
-          : ((!useTiled2D && lowerer.anyTightenedCausalLoop &&
-              grain > targetCausalGrain && grain % targetCausalGrain == 0)
+          : ((!space.hasAttr("cpu.owner_pitch") && !useTiled2D &&
+              lowerer.anyTightenedCausalLoop && grain > targetCausalGrain &&
+              grain % targetCausalGrain == 0)
                  ? targetCausalGrain
                  : grain);
   prog->setAttr("grain", b.getI64IntegerAttr(hostGrain));

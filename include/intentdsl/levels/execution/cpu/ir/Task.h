@@ -22,6 +22,8 @@ struct RowMachine {
   // Width of a downstream score contraction. Zero covers the complete key
   // panel.
   unsigned orderedDotTokens = 0;
+  // Score and value panels accept partial member vectors and odd dot pairs.
+  bool handlesPanelTails = false;
   int64_t ownerStackBytes = 0, ownerRegisters = 0;
   int64_t l1CacheBytes = 0, l2CacheBytes = 0;
   unsigned maxVectorElements = 0;

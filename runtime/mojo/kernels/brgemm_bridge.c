@@ -1,4 +1,5 @@
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -6,6 +7,9 @@
 #include <string.h>
 #ifdef __SSE2__
 #include <emmintrin.h>
+#endif
+#ifdef __F16C__
+#include <immintrin.h>
 #endif
 #include "oneapi/dnnl/dnnl_ukernel.h"
 
@@ -281,6 +285,18 @@ int32_t intent_brgemm_tile(const void *handle, const void *A, const void *B,
              : 4;
 }
 
+static float widen_f16(uint16_t h) {
+#ifdef __F16C__
+  return _cvtsh_ss(h);
+#else
+  int exp = (h >> 10) & 31, frac = h & 1023;
+  float value = exp == 31
+                    ? (frac ? NAN : INFINITY)
+                    : ldexpf(exp ? frac + 1024 : frac, exp ? exp - 25 : -24);
+  return h >> 15 ? -value : value;
+#endif
+}
+
 // Narrow score panels transpose raw 16-bit words; weighted updates use the
 // source row layout and add to the live F32 accumulator. All callers supply
 // disjoint compiler-owned scratch and the worker's configured BRGEMM handle.
@@ -290,11 +306,39 @@ int32_t intent_fold_brgemm(const void *primary, void *scratch,
                            int64_t ldb, int32_t add_c) {
   int dtype = ((const IntentBrgemmEntry *)primary)->key.a_dt;
   const IntentBrgemmEntry *base = primary;
-  if (!add_c && m != base->key.M) {
-    if (m == 0)
-      return 0;
-    if (m < 0 || m > base->key.M)
+  if (!add_c && m == 0)
+    return 0;
+  if (m <= 0 || (!add_c && m > base->key.M))
+    return 1;
+  // A packed F16 ukernel consumes pairs. The physical strides of both
+  // inputs still include the real final element of an odd-depth score.
+  if (!add_c && dtype == 2 && (k & 1) && k > 1) {
+    const void *pairs =
+        intent_brgemm_get(m, n, k - 1, lda, n, n, dtype, dtype, 0);
+    if (!pairs)
       return 1;
+    void *own = NULL;
+    int64_t bytes = intent_brgemm_scratch_bytes(pairs);
+    if (bytes > intent_brgemm_scratch_bytes(primary) &&
+        posix_memalign(&own, 64, bytes))
+      return 2;
+    int32_t rc = intent_brgemm_thread_enter(pairs);
+    if (!rc)
+      rc = intent_fold_brgemm(pairs, own ? own : scratch, a, b, c, m, n, k - 1,
+                              lda, ldb, 0);
+    free(own);
+    rc |= intent_brgemm_thread_enter(primary);
+    if (rc)
+      return rc;
+    for (int64_t i = 0; i < m; ++i) {
+      float x = widen_f16(a[i * lda + k - 1]);
+      for (int64_t j = 0; j < n; ++j) {
+        c[i * n + j] += x * widen_f16(b[j * ldb + k - 1]);
+      }
+    }
+    return 0;
+  }
+  if (!add_c && m != base->key.M) {
     const void *sub = intent_brgemm_get(m, n, k, lda, n, n, dtype, dtype, 0);
     if (!sub)
       return 1;
