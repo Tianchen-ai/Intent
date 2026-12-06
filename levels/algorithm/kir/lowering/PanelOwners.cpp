@@ -1196,6 +1196,123 @@ struct Element {
     std::reverse(at.begin(), at.end());
     return at;
   }
+  // Interchange pointwise slice publications and their member loop when
+  // separate lanes cannot observe one another's writes. Materialize all
+  // values of a lane before publishing any of them, retaining lexical
+  // snapshots without building a register array and a dynamic select chain.
+  bool publishPointwiseSlices(Block &block) {
+    if (dialect != "block" || !residentMembers || !facts ||
+        block.getParentOp()->getName().getStringRef() != "kir.forall")
+      return false;
+    SmallVector<Operation *> stores, reads;
+    for (auto &op : block.without_terminator()) {
+      auto name = op.getName().getStringRef();
+      if (name == "kir.view_store") {
+        stores.push_back(&op);
+      } else if (name == "kir.view_load") {
+        if (!stores.empty()) return false;
+        reads.push_back(&op);
+      } else if (name != "kir.map" && name != "kir.constant" &&
+                 name != "kir.dim" && name != "kir.slice_domain" && name != "kir.domain") {
+        return false;
+      }
+    }
+    if (stores.size() < 2 || reads.empty()) return false;
+    Value dst = stores.front()->getOperand(0);
+    auto binding = dyn_cast<BlockArgument>(dst);
+    if (!binding || binding.getOwner() != &fn.front() ||
+        binding.getArgNumber() >= facts->arguments.size()) return false;
+    auto *desc = facts->arguments[binding.getArgNumber()].getAsObject();
+    auto *strides = desc ? desc->getArray("strides") : nullptr;
+    if (!strides || strides->empty() || !strides->back().getAsInteger().value_or(0))
+      return false;
+    DenseSet<int64_t> groups;
+    for (auto arg : fn.getArguments()) {
+      if (!isa<MemRefType>(arg.getType())) continue;
+      if (arg.getArgNumber() >= facts->arguments.size()) return false;
+      auto *info = facts->arguments[arg.getArgNumber()].getAsObject();
+      auto group = info ? info->getInteger("alias_group") : std::nullopt;
+      if (!group || *group < 0 || !groups.insert(*group).second) return false;
+    }
+    DenseSet<Value> visited;
+    auto pointwise = [&](auto &self, Value v) -> bool {
+      if (!isa<ShapedType>(v.getType())) return true;
+      if (rank(v) != 1) return false;
+      if (!visited.insert(v).second) return true;
+      auto *op = v.getDefiningOp();
+      if (!op) return false;
+      if (op->getName().getStringRef() == "kir.map")
+        return llvm::all_of(op->getOperands(), [&](Value x) { return self(self, x); });
+      if (op->getName().getStringRef() != "kir.view_load") return false;
+      if (op->getBlock() != &block) {
+        auto source = dyn_cast<BlockArgument>(op->getOperand(0));
+        if (!source || source.getOwner() != &fn.front() || source == dst ||
+            !llvm::all_of(source.getUsers(), [](Operation *user) {
+              return isa<memref::LoadOp>(user) ||
+                     user->getName().getStringRef() == "kir.view_load" ||
+                     user->getName().getStringRef() == "kir.dim";
+            })) return false;
+        reads.push_back(op);
+      }
+      return true;
+    };
+    for (auto *store : stores)
+      if (store->getOperand(0) != dst || rank(store->getOperand(1)) != 1 ||
+          !pointwise(pointwise, store->getOperand(1))) return false;
+
+    Coords prefix;
+    SmallVector<int64_t> starts;
+    SmallVector<int64_t> writeStarts;
+    int64_t width = 0;
+    SmallVector<Operation *> accesses(stores);
+    llvm::append_range(accesses, reads);
+    for (auto *op : accesses) {
+      auto layout = op->getAttrOfType<StringAttr>("layout").getValue();
+      if (!layout.ends_with("d") || layout.drop_back().find_first_not_of("i") != StringRef::npos)
+        return false;
+      auto domain = op->getOperands().back();
+      auto *def = domain.getDefiningOp();
+      if (!def || (def->getName().getStringRef() != "kir.slice_domain" &&
+                   def->getName().getStringRef() != "kir.domain")) return false;
+      auto source = dyn_cast<BlockArgument>(op->getOperand(0));
+      if (!source || source.getOwner() != &fn.front()) return false;
+      auto r = range(domain);
+      auto lo = getConstantIntValue(r.start), hi = getConstantIntValue(r.stop);
+      if (!lo || !hi || *lo < 0 || *hi <= *lo || getConstantIntValue(r.step) != 1 ||
+          (width && *hi - *lo != width)) return false;
+      width = *hi - *lo;
+      if (op->getOperand(0) != dst) continue;
+      bool store = op->getName().getStringRef() == "kir.view_store";
+      Coords row;
+      for (Value v : op->getOperands().drop_front(store ? 2 : 1).drop_back())
+        row.push_back(get(v, {}));
+      if (!starts.empty() && !llvm::equal(row, prefix, equivalent)) return false;
+      for (int64_t other : starts)
+        if (*lo != other && std::abs(*lo - other) < width) return false;
+      prefix = std::move(row);
+      starts.push_back(*lo);
+      if (store) writeStarts.push_back(*lo);
+    }
+    auto *outer = b.getInsertionBlock();
+    b.create<scf::ForOp>(loc, index(0), index(width), index(1), ValueRange{},
+        [&](OpBuilder &at, Location loc, Value lane, ValueRange) {
+      OpBuilder::InsertionGuard guard(b);
+      enter(at, outer);
+      Coords values;
+      for (auto *store : stores)
+        values.push_back(get(store->getOperand(1), {lane}));
+      for (auto [value, start] : llvm::zip(values, writeStarts)) {
+        Coords coordinates(prefix);
+        coordinates.push_back(b.createOrFold<arith::AddIOp>(loc, index(start), lane));
+        if (value.getType().isIndex() && !cast<MemRefType>(dst.getType()).getElementType().isIndex())
+          value = b.create<arith::IndexCastOp>(loc, b.getI64Type(), value);
+        b.create<memref::StoreOp>(loc, value, dst, coordinates);
+      }
+      b.create<scf::YieldOp>(loc);
+    });
+    return true;
+  }
+
   FailureOr<Local> capture(Value v) {
     Local result;
     Coords sizes;
@@ -3647,6 +3764,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       nest(0, 2);
     };
     statements = [&](Block &block) -> LogicalResult {
+      if (e.publishPointwiseSlices(block)) return success(!e.invalid);
       SmallVector<Value> allocated;
       for (auto &op : block.without_terminator()) {
         if (&op == space)
