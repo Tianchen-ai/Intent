@@ -560,6 +560,28 @@ LogicalResult scheduleOwners(func::FuncOp fn,
   if (!field(space, "dsa.owner_launch",
              b.getDenseI64ArrayAttr({owners, launchTile})))
     return space.emitError("owner launch does not cover the selected tile");
+  IntegerAttr span;
+  auto machine = profile.services.get<LocalSupply>();
+  if (transfers == "direct" && !stencilPlan && !space.hasAttr("dsa.key_group") &&
+      machine->iterationsPerDispatch > 0) {
+    int64_t longest = 1;
+    space.walk([&](scf::ForOp loop) {
+      APInt lo, hi, step;
+      if (matchPattern(loop.getLowerBound(), m_ConstantInt(&lo)) &&
+          matchPattern(loop.getUpperBound(), m_ConstantInt(&hi)) &&
+          matchPattern(loop.getStep(), m_ConstantInt(&step)) && !lo.isNegative() &&
+          hi.sgt(lo) && step.isStrictlyPositive())
+        longest = std::max<int64_t>(longest, llvm::divideCeil(
+            (hi - lo).getZExtValue(), step.getZExtValue()));
+    });
+    int64_t perWorker = std::max<int64_t>(1, machine->iterationsPerDispatch / longest);
+    int64_t limit;
+    if (!llvm::MulOverflow(perWorker, machine->consumers, limit) &&
+        llvm::divideCeil(owners, launchTile) > uint64_t(limit))
+      span = b.getI64IntegerAttr(limit);
+  }
+  if (!field(space, "dsa.dispatch_span", span))
+    return space.emitError("dispatch span does not match the participant budget");
   DenseI64ArrayAttr shape;
   if (stencilPlan)
     shape = b.getDenseI64ArrayAttr(

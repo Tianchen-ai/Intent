@@ -104,6 +104,10 @@ capabilities(const llvm::json::Object &opts) {
           approximateScratch, true, [](mlir::arith::CmpFPredicate pred) {
             return streamCmpfPredCode(pred, false) != 0;
           }});
+  // MLU370 scheduling policy measured on long scalar folds (8e0c5d62):
+  // larger persistent launches hit the CNRT watchdog. This is a work budget
+  // per IPU, independent of the grid size and the length of the inner fold.
+  resource->iterationsPerDispatch = 1 << 20;
   caps->stagedInputBudget=std::min(resource->capacity,resource->budget);
   if (auto err = profile.services.provide<intentdsl::block::OwnerMachine>(
           std::make_shared<intentdsl::block::OwnerMachine>(

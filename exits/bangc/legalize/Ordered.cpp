@@ -45,24 +45,6 @@ struct OrderedLowerer {
   };
   SmallVector<PendingOrderedTailGuard, 8> orderedTailGuards;
 
-  // Persistent scalar folds can outlive the CNRT per-dispatch watchdog.
-  // Give each physical participant a bounded quantum of inner iterations;
-  // successive enqueues on the original queue cover disjoint owner ranges.
-  int64_t dispatchSpan(int64_t jobs, int64_t workers) {
-    constexpr int64_t iterationQuantum = 1 << 20;
-    int64_t longest = 1;
-    space.walk([&](scf::ForOp loop) {
-      APInt lb, ub, step;
-      if (matchPattern(loop.getLowerBound(), m_ConstantInt(&lb)) &&
-          matchPattern(loop.getUpperBound(), m_ConstantInt(&ub)) &&
-          matchPattern(loop.getStep(), m_ConstantInt(&step)) &&
-          !lb.isNegative() && ub.sgt(lb) && step.isStrictlyPositive())
-        longest = std::max<int64_t>(longest, llvm::divideCeil(
-            (ub - lb).getZExtValue(), step.getZExtValue()));
-    });
-    int64_t chunk = workers * std::max<int64_t>(1, iterationQuantum / longest);
-    return jobs > chunk ? chunk : 0;
-  }
 
   OrderedLowerer(func::FuncOp f, const TargetProfile &prof)
       : fn(f), profile(prof), space(f.front().front()), b(f.getContext()),
@@ -3780,6 +3762,14 @@ struct OrderedLowerer {
     int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
     GeneralState st;
     if (auto group = space.getAttrOfType<DenseI64ArrayAttr>("dsa.key_group")) {
+      auto &module = fn->getParentOp()->getRegion(0).front();
+      auto plan = llvm::find_if(module, [](Operation &op) {
+        return op.getName().getStringRef() == "dsa.key_filter";
+      });
+      if (plan == module.end()) return space.emitError("missing key compaction region");
+      Block &filter = plan->getRegion(0).front();
+      if (filter.getNumArguments() != 6 || filter.back().getNumOperands() != 1)
+        return plan->emitError("invalid key compaction signature");
       Value keys = buffer("keys");
       st.matchingIndices = buffer("matching_indices");
       for (Value arg : fn.getArguments())
@@ -3788,19 +3778,24 @@ struct OrderedLowerer {
       sync("io");
       LogicalResult emitted = success();
       forLoop(symTaskId, symGrid, symTaskDim, [&](Value bucket) {
-        auto filter = forLoopCarry(cI64(0), cI64(group[1]), cI64(1), {cI64(0)},
-          [&](Value iv, ValueRange carry) {
-            Value hit = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
-                                               toI64(loadAt(keys, iv)), bucket);
-            ifThen(hit, [&] {
-              storeAt(st.matchingIndices, carry[0],
-                      b.create<arith::TruncIOp>(loc, b.getI32Type(), iv));
-            });
-            Value count = b.create<arith::AddIOp>(loc, carry[0],
-                b.create<arith::ExtUIOp>(loc, b.getI64Type(), hit));
-            b.create<scf::YieldOp>(loc, count);
+        IRMapping map;
+        SmallVector<Value> inputs{keys, st.matchingIndices, bucket, cI64(group[1]), cI64(0), cI64(1)};
+        map.map(filter.getArguments(), inputs);
+        for (auto &op : filter.without_terminator()) {
+          auto *copy = b.clone(op, map);
+          copy->walk([&](Operation *access) {
+            OpBuilder::InsertionGuard guard(b);
+            b.setInsertionPoint(access);
+            if (auto read = dyn_cast<memref::LoadOp>(access)) {
+              read.replaceAllUsesWith(loadAt(read.getMemref(), toI64(read.getIndices()[0])));
+              read.erase();
+            } else if (auto write = dyn_cast<memref::StoreOp>(access)) {
+              storeAt(write.getMemref(), toI64(write.getIndices()[0]), write.getValue());
+              write.erase();
+            }
           });
-        st.matches = filter.getResult(0);
+        }
+        st.matches = map.lookup(filter.back().getOperand(0));
         st.env[bb.getArgument(0)] = bucket;
         forLoop(cI64(0), cI64(group[2]), cI64(1), [&](Value col) {
           st.env[bb.getArgument(1)] = col;
@@ -3808,6 +3803,7 @@ struct OrderedLowerer {
             emitted = failure();
         });
       });
+      plan->erase();
       return emitted;
     }
     llvm::DenseMap<Value, Value> rowValues;
@@ -4433,10 +4429,8 @@ struct OrderedLowerer {
 
     b.setInsertionPointToStart(deviceBlk);
     OperationState dkState(loc, "bangc_src.device_kernel");
-    int64_t span = transfers == "direct" && !stencilPlan &&
-                           !space.hasAttr("dsa.key_group")
-                       ? dispatchSpan(llvm::divideCeil(owners, launchTile), workers)
-                       : 0;
+    auto dispatch = space.getAttrOfType<IntegerAttr>("dsa.dispatch_span");
+    int64_t span = dispatch ? dispatch.getInt() : 0;
     if (span)
       dkState.addAttribute("dispatch_span", b.getI64IntegerAttr(span));
     dkState.addOperands(fn.getArguments());

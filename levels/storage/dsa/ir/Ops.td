@@ -6,6 +6,12 @@ def SupplyDialect : Dialect {
   let cppNamespace = "::intentdsl::dsa";
 }
 
+// Stable compaction program evaluated once for each key bucket. Its inputs
+// are private key/index slots, the bucket, trip count, zero and unit stride.
+def KeyFilter : Op<SupplyDialect,"key_filter",[SingleBlock,IsolatedFromAbove]> {
+  let regions = (region AnyRegion:$body);
+}
+
 def MatrixSetup : Op<SupplyDialect,"panel_supply",[SingleBlock]> {
  let arguments=(ins I64Attr:$participants,I64Attr:$scratch_bytes,
                     OptionalAttr<StrAttr>:$library_impl,OptionalAttr<StrAttr>:$placement);

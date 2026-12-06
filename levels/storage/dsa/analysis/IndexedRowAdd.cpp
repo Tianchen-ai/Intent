@@ -179,7 +179,42 @@ LogicalResult bindKeyedIterations(func::FuncOp fn,
   if (install && layout) {
     selected->setAttr("dsa.key_iteration", UnitAttr::get(fn.getContext()));
     space.setAttr("dsa.key_group", layout);
+    OpBuilder b(fn);
+    b.setInsertionPointAfter(fn);
+    OperationState schedule(fn.getLoc(), "dsa.key_filter");
+    schedule.addRegion();
+    Block &filter = b.create(schedule)->getRegion(0).emplaceBlock();
+    auto l = fn.getLoc();
+    auto slot = MemRefType::get({ShapedType::kDynamic}, b.getI32Type());
+    auto keys = filter.addArgument(slot, l), indices = filter.addArgument(slot, l);
+    auto bucket = filter.addArgument(b.getI64Type(), l);
+    auto size = filter.addArgument(b.getI64Type(), l);
+    auto zero = filter.addArgument(b.getI64Type(), l);
+    auto unit = filter.addArgument(b.getI64Type(), l);
+    b.setInsertionPointToStart(&filter);
+    auto index = [&](Value v) { return b.create<arith::IndexCastOp>(l, b.getIndexType(), v); };
+    auto compact = b.create<scf::ForOp>(l, index(zero), index(size), index(unit),
+        ValueRange{zero}, [&](OpBuilder &at, Location loc, Value iv, ValueRange carry) {
+          auto key = at.create<memref::LoadOp>(loc, keys, iv);
+          auto wide = at.create<arith::ExtSIOp>(loc, at.getI64Type(), key);
+          auto hit = at.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, wide, bucket);
+          at.create<scf::IfOp>(loc, hit, [&](OpBuilder &then, Location site) {
+            auto src = then.create<arith::IndexCastOp>(site, then.getI32Type(), iv);
+            auto pos = then.create<arith::IndexCastOp>(site, then.getIndexType(), carry[0]);
+            then.create<memref::StoreOp>(site, src, indices, ValueRange{pos});
+            then.create<scf::YieldOp>(site);
+          });
+          auto inc = at.create<arith::ExtUIOp>(loc, at.getI64Type(), hit);
+          at.create<scf::YieldOp>(loc, at.create<arith::AddIOp>(loc, carry[0], inc).getResult());
+        });
+    OperationState end(l, "dsa.yield");
+    end.addOperands(compact.getResults());
+    b.create(end);
   }
+  auto filters = llvm::make_filter_range(fn->getParentOp()->getRegion(0).front(),
+      [](Operation &op) { return op.getName().getStringRef() == "dsa.key_filter"; });
+  if (llvm::range_size(filters) != (layout ? 1 : 0))
+    return space.emitError("expected one stable compaction schedule per key group");
   if (space.getAttr("dsa.key_group") != layout ||
       body.walk([&](Operation *op) {
         return op->hasAttr("dsa.key_iteration") == (op == selected.getOperation())
