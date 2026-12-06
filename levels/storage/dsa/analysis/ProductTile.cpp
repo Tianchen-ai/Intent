@@ -189,14 +189,24 @@ LogicalResult bindProductTile(func::FuncOp fn,
   Caches caches;
   auto plan = productTile(fn, p, root, caches);
   auto &s = fn.front().front();
+  DictionaryAttr bounds;
+  if (plan) {
+    Builder b(fn.getContext());
+    NamedAttrList edges;
+    edges.set("column_tiles", b.getI64IntegerAttr(llvm::divideCeil(plan[3],plan[6])));
+    for (auto [d,name] : llvm::enumerate(ArrayRef<StringRef>{"rows","columns","reduction"}))
+      if (plan[2+d] % plan[5+d]) edges.set(name,b.getUnitAttr());
+    bounds = edges.getDictionary(fn.getContext());
+  }
   if (install && plan) {
     s.setAttr("dsa.product_tile", plan);
+    s.setAttr("dsa.product_bounds", bounds);
     root->setAttr("dsa.filter_element", UnitAttr::get(fn.getContext()));
     for (auto [op, layout] : caches)
       op->setAttr("dsa.filter_cache", layout);
   }
   return success(
-      s.getAttr("dsa.product_tile") == plan &&
+      s.getAttr("dsa.product_tile") == plan && s.getAttr("dsa.product_bounds") == bounds &&
       !s.walk([&](Operation *op) {
           return (op->hasAttr("dsa.filter_element") != (op == root) ||
                   op->getAttr("dsa.filter_cache") != caches.lookup(op))

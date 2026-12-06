@@ -4477,8 +4477,11 @@ struct OrderedLowerer {
     auto mul = [&](Value x, Value y) -> Value {
       return b.create<arith::MulIOp>(loc, x, y);
     };
-    auto live = [&](int64_t end, Value start, int64_t tile) -> Value {
-      if (end % tile == 0)
+    auto bounds = space.getAttrOfType<DictionaryAttr>("dsa.product_bounds");
+    bool rowTail=bounds.contains("rows"), colTail=bounds.contains("columns"),
+         kTail=bounds.contains("reduction");
+    auto live = [&](int64_t end, Value start, int64_t tile, bool tail) -> Value {
+      if (!tail)
         return cI64(tile);
       return b.create<arith::MinSIOp>(
           loc, cI64(tile), b.create<arith::SubIOp>(loc, cI64(end), start));
@@ -4488,15 +4491,15 @@ struct OrderedLowerer {
     Value zero =
         b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF16Type()));
     forLoop(symTaskId, symGrid, symTaskDim, [&](Value job) {
-      Value cols = cI64(llvm::divideCeil(N, bn));
+      Value cols = cI64(bounds.getAs<IntegerAttr>("column_tiles").getInt());
       Value row = mul(b.create<arith::DivSIOp>(loc, job, cols), cI64(bm));
       Value col = mul(b.create<arith::RemSIOp>(loc, job, cols), cI64(bn));
-      Value rows = live(M, row, bm), ns = live(N, col, bn);
+      Value rows = live(M, row, bm, rowTail), ns = live(N, col, bn, colTail);
       forLoop(cI64(0), cI64(K), cI64(bk), [&](Value start) {
-        Value ks = live(K, start, bk);
-        if (M % bm || K % bk)
+        Value ks = live(K, start, bk, kTail);
+        if (rowTail || kTail)
           fillVec(lhs, cI64(bm * bk), zero);
-        if (N % bn || K % bk)
+        if (colTail || kTail)
           fillVec(src, cI64(bn * bk), zero);
         sync("all");
         auto addr = makeAddr(x, {row, start}, {strideX, cI64(1)}, 0);
