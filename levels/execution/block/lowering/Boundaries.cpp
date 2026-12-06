@@ -250,6 +250,10 @@ void bind(Unit &unit) {
               auto *machine =
                   profile.services.get<intentdsl::block::OwnerMachine>();
               int64_t resident = machine ? machine->residentElements : 0;
+              // Preserve complete contiguous row fragments when even a warp
+              // of independent owners fits the target's register budget.
+              if (machine && machine->warpSize > 0)
+                resident = std::max(resident, machine->residentRegisters / machine->warpSize);
               if (!resident)
                 if (auto *caps = profile.services.get<intentdsl::RowCapacity>())
                   for (const auto &r : caps->rows)
