@@ -4488,7 +4488,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
   // partition. Traverse the indirect key once per feature, rather than
   // searching every key separately for each destination cell.
   bool featureScatter(func::FuncOp fn, Operation *op, ArrayRef<Operation *> old) {
-    if (dialect != "block" || !facts || fn->hasAttr("kir.strict_numerics"))
+    if (!facts || fn->hasAttr("kir.strict_numerics"))
       return false;
     Value dst = op->getOperand(0);
     auto *pair = op->getOperand(1).getDefiningOp();
@@ -4542,7 +4542,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       return false;
     OpBuilder b(old.front());
     Location loc = op->getLoc();
-    OperationState owner(loc, "block.owner_space");
+    OperationState owner(loc, dialect + ".owner_space");
     owner.addOperands(dst);
     owner.addAttribute("axes", b.getDenseI64ArrayAttr({1}));
     owner.addRegion();
@@ -4565,8 +4565,9 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           });
           at.create<scf::YieldOp>(l);
         });
-    loop->setAttr("block.scatter_fold", b.getUnitAttr());
-    b.create(OperationState(loc,"block.end"));
+    if (dialect == "block")
+      loop->setAttr("block.scatter_fold", b.getUnitAttr());
+    b.create(OperationState(loc, dialect + ".end"));
     fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(cast<BlockArgument>(dst).getArgNumber()));
     fn->removeAttr("kir.structured");
     for (auto *v : llvm::reverse(old)) v->erase();
