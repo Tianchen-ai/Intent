@@ -25,7 +25,7 @@ using namespace compilerinfra;
 using namespace mlir;
 namespace intentdsl::cpu {
 void addOwnerCanonicalizePass(OpPassManager &);
-void addInvariantRowsPass(OpPassManager &, const CallFacts *);
+void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
                          StringRef storage, StringRef taskOp,
@@ -688,7 +688,7 @@ void bind(Unit &u) {
         "cpu@formed",
         [](OpPassManager &pm, const TargetProfile &p) {
           if (auto *facts = p.services.get<intentdsl::CallFacts>())
-            intentdsl::cpu::addInvariantRowsPass(pm, facts);
+            intentdsl::cpu::addInvariantRowsPass(pm, facts, p.services.get<intentdsl::cpu::RowMachine>());
           return llvm::Error::success();
         }},
        COMPILERINFRA_SOURCE});

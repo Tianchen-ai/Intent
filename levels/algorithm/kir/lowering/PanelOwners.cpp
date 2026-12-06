@@ -1187,6 +1187,44 @@ struct Element {
   llvm::MapVector<Value, Local> locals;
   DenseMap<Value, Local> snapshots;
   DenseMap<Value, Local> tensors;
+  // Preserve a computed vector at its defining iteration when a nested
+  // parallel loop consumes it repeatedly. Shape-only operations continue
+  // to project coordinates without allocating another copy.
+  bool packLoopInput(Operation &op, Block &owner, ArrayRef<Operation *> distributed) {
+    if (dialect != "cpu" || op.getNumResults() != 1 ||
+        (op.getName().getStringRef() != "kir.map" &&
+         op.getName().getStringRef() != "kir.reduce"))
+      return false;
+    Value result = op.getResult(0);
+    auto ty = dyn_cast<RankedTensorType>(result.getType());
+    if (!ty || ty.getRank() != 1 || !ty.hasStaticShape() ||
+        ty.getDimSize(0) < 2 || ty.getDimSize(0) > residentMembers ||
+        !nativePrivateElement(ty.getElementType()))
+      return false;
+    bool repeated = llvm::any_of(result.getUsers(), [&](Operation *user) {
+      auto *nested = op.getBlock()->findAncestorOpInBlock(*user);
+      return nested && nested->getName().getStringRef() == "kir.forall" &&
+             !llvm::is_contained(distributed, nested);
+    });
+    if (!repeated)
+      return false;
+    Value storage;
+    {
+      OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPointToStart(&owner);
+      storage = b.create<memref::AllocaOp>(loc, MemRefType::get(ty.getShape(), ty.getElementType()));
+    }
+    auto *outer = b.getInsertionBlock();
+    b.create<scf::ForOp>(loc, index(0), index(ty.getDimSize(0)), index(1), ValueRange{},
+        [&](OpBuilder &at, Location l, Value i, ValueRange) {
+          OpBuilder::InsertionGuard guard(b);
+          enter(at, outer);
+          privateWrite(storage, i, get(result, {i}));
+          b.create<scf::YieldOp>(l);
+        });
+    tensors[result] = Local{{ty.getDimSize(0)}, {}, storage};
+    return true;
+  }
   Coords elementCoords(const Local &t, int64_t flat) {
     Coords at;
     for (auto size : llvm::reverse(t.shape)) {
@@ -3807,6 +3845,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           allocated.push_back(buf);
           continue;
         }
+        if (e.packLoopInput(op, bb, parallelNest))
+          continue;
         if (n == "kir.reduce_by_key" && e.materializeKeys(op, bb))
           continue;
         if (n == "kir.buffer_load") {

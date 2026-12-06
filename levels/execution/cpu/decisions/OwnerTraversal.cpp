@@ -348,6 +348,13 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                           : machine.packedOwners;
     if (!maximum)
       return cs;
+    for (auto alloc : op->getRegion(0).front().getOps<memref::AllocaOp>())
+      if (alloc->hasAttr("cpu.packed_column")) {
+        auto type = alloc.getType();
+        auto bytes = type.getNumElements() * (type.getElementTypeBitWidth() / 8);
+        int64_t budget = machine.ownerStackBytes ? machine.ownerStackBytes : machine.l2CacheBytes;
+        maximum = std::min<int64_t>(maximum, budget / bytes);
+      }
     auto score = repeat ? intentdsl::cpu::reusableScores(
                               op, p, intentdsl::cpu::scoreSlotLimit(machine))
                         : std::nullopt;
