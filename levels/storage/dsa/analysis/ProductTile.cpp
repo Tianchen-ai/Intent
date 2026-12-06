@@ -130,8 +130,9 @@ DenseI64ArrayAttr productTile(func::FuncOp fn,
         as[1] != 1 || cs[1] != 1 || as[0] < a[1] || cs[0] < c[1] ||
         a[0] != c[0] || a[1] != upper.getSExtValue())
       continue;
-    constexpr int64_t bn = 64,
-                      bk = 64; // WRAM filter bank and aligned half panel.
+    int64_t bn = ms->coreGrid.filterColumns, bk = ms->filterDepth;
+    if (bn <= 0 || bk <= 0)
+      continue;
     int64_t budget = std::min(caps->capacity, caps->budget) - bn * bk * 2;
     if (c[1] < bn || a[1] < bk || ms->wramBytes < bn * bk * 2 || budget <= 0)
       continue;

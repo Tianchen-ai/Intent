@@ -111,11 +111,13 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
   }
   if (auto tile=s.getAttrOfType<DenseI64ArrayAttr>("dsa.product_tile")) {
     auto m=tile[5],n=tile[6],k=tile[7];
-    b.privateBuffer("activation",b.getF16Type(),m*k);
-    b.privateBuffer("filter_source",b.getF16Type(),n*k);
-    b.add("filter","weights",b.getF16Type(),n*k);
+    auto input = cast<MemRefType>(fn.getArgument(tile[0]).getType()).getElementType();
+    auto output = cast<MemRefType>(fn.getArgument(tile[1]).getType()).getElementType();
+    b.privateBuffer("activation",input,m*k);
+    b.privateBuffer("filter_source",input,n*k);
+    b.add("filter","weights",input,n*k);
     b.privateBuffer("accumulator",b.getF32Type(),m*n);
-    b.privateBuffer("output",b.getF16Type(),m*n);
+    b.privateBuffer("output",output,m*n);
     s.walk([&](memref::LoadOp read) {
       if (auto w=read->getAttrOfType<DenseI64ArrayAttr>("dsa.filter_cache"))
         b.privateBuffer("filter_input_"+std::to_string(w[0]),read.getType(),w[3]*w[4]);

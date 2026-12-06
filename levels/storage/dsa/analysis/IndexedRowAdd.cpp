@@ -181,9 +181,7 @@ LogicalResult bindKeyedIterations(func::FuncOp fn,
     space.setAttr("dsa.key_group", layout);
     OpBuilder b(fn);
     b.setInsertionPointAfter(fn);
-    OperationState schedule(fn.getLoc(), "dsa.key_filter");
-    schedule.addRegion();
-    Block &filter = b.create(schedule)->getRegion(0).emplaceBlock();
+    Block &filter = createKeyFilter(b, fn.getLoc());
     auto l = fn.getLoc();
     auto slot = MemRefType::get({ShapedType::kDynamic}, b.getI32Type());
     auto keys = filter.addArgument(slot, l), indices = filter.addArgument(slot, l);
@@ -211,8 +209,7 @@ LogicalResult bindKeyedIterations(func::FuncOp fn,
     end.addOperands(compact.getResults());
     b.create(end);
   }
-  auto filters = llvm::make_filter_range(fn->getParentOp()->getRegion(0).front(),
-      [](Operation &op) { return op.getName().getStringRef() == "dsa.key_filter"; });
+  auto filters = keyFilters(fn->getParentOp()->getRegion(0).front());
   if (llvm::range_size(filters) != (layout ? 1 : 0))
     return space.emitError("expected one stable compaction schedule per key group");
   if (space.getAttr("dsa.key_group") != layout ||

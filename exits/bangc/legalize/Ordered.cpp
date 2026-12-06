@@ -3860,10 +3860,9 @@ struct OrderedLowerer {
     GeneralState st;
     if (auto group = space.getAttrOfType<DenseI64ArrayAttr>("dsa.key_group")) {
       auto &module = fn->getParentOp()->getRegion(0).front();
-      auto plan = llvm::find_if(module, [](Operation &op) {
-        return op.getName().getStringRef() == "dsa.key_filter";
-      });
-      if (plan == module.end()) return space.emitError("missing key compaction region");
+      auto filters = intentdsl::dsa::keyFilters(module);
+      if (filters.size() != 1) return space.emitError("expected one key compaction region");
+      Operation *plan = filters.front();
       Block &filter = plan->getRegion(0).front();
       if (filter.getNumArguments() != 6 || filter.back().getNumOperands() != 1)
         return plan->emitError("invalid key compaction signature");
@@ -4518,8 +4517,16 @@ struct OrderedLowerer {
     };
     auto strideX = cI64(dimAttr(x, "block.strides", 0)),
          strideC = cI64(dimAttr(out, "block.strides", 0));
-    Value zero =
-        b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF16Type()));
+    auto elementType = [](Value buffer) {
+      return cast<MemRefType>(buffer.getType()).getElementType();
+    };
+    auto spelling = [](Type type) {
+      std::string name;
+      llvm::raw_string_ostream(name) << type;
+      return name;
+    };
+    std::string mode = spelling(elementType(lhs));
+    Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(elementType(lhs)));
     forLoop(symTaskId, symGrid, symTaskDim, [&](Value job) {
       Value cols = cI64(bounds.getAs<IntegerAttr>("column_tiles").getInt());
       Value row = mul(b.create<arith::DivSIOp>(loc, job, cols), cI64(bm));
@@ -4589,12 +4596,13 @@ struct OrderedLowerer {
                {b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
                 b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
                 b.getNamedAttr("bk", b.getI64IntegerAttr(bk)),
-                b.getNamedAttr("mode", b.getStringAttr("f16"))},
-               "wram-conv-f16");
+                b.getNamedAttr("mode", b.getStringAttr(mode))},
+               "wram-conv-" + mode);
         sync("compute");
       });
       makeOp("vec_cast", {dst, acc, cI64(bm * bn)}, {},
-             {b.getNamedAttr("kind", b.getStringAttr("f32_to_f16"))});
+             {b.getNamedAttr("kind", b.getStringAttr(spelling(elementType(acc)) +
+                                                     "_to_" + spelling(elementType(dst))))});
       sync("compute");
       auto addr = makeAddr(out, {row, col}, {strideC, cI64(1)}, 0);
       memcpy2D(addr, dst, ns, strideC, cI64(bn),

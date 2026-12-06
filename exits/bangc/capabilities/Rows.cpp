@@ -81,7 +81,7 @@ capabilities(const llvm::json::Object &opts) {
                                     "exits/bangc::cnnl-matmul-ftz",
                                     "exits/bangc::cnnl-matmul-cost",
                                     {512, 512, 4, 4, 2097152},
-                                    {2, 2, 64, 2}});
+                                    {2, 2, 64, 2}, 64});
   const auto privateBudget = std::min<int64_t>(*nram / 3 * 2, 512 * 1024);
   storage->restrictTiles(*matrices, privateBudget);
   if (auto e = profile.services.provide<intentdsl::dsa::MatrixStorage>(storage))

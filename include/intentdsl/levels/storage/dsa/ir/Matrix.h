@@ -28,6 +28,7 @@ struct MatrixStorage {
                        llvm::StringRef computation) const;
   void restrictTiles(block::MatrixTarget &, int64_t budget) const;
   CoreLayout coreGrid{};
+  int64_t filterDepth = 0;
 };
 struct PanelPlan {
   int64_t participants;

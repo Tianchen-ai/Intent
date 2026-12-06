@@ -42,6 +42,8 @@ struct IndexedRowAdd {
   mlir::Value keys, source, destination;
   int64_t rows, width, batch;
 };
+mlir::Block &createKeyFilter(mlir::OpBuilder &b, mlir::Location loc);
+llvm::SmallVector<mlir::Operation *, 1> keyFilters(mlir::Block &block);
 std::optional<IndexedRowAdd>
 indexedRowAdd(mlir::func::FuncOp, const compilerinfra::TargetProfile &);
 mlir::LogicalResult bindKeyedIterations(mlir::func::FuncOp,
