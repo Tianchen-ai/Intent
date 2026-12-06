@@ -1007,7 +1007,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (classifyStripElem(bop, /*inThen=*/false))
         continue;
 
-      if (auto div = dyn_cast<arith::DivFOp>(bop); div && halfTy.isF32() &&
+      if (auto div = dyn_cast<arith::DivFOp>(bop); div &&
           vals.count(div.getLhs()) && vals[div.getLhs()].kind == VKind::StripPanelF32 &&
           vals.count(div.getRhs()) && vals[div.getRhs()].kind == VKind::OwnerScalar) {
         // The certified vector/scalar primitive uses five S-lane temporaries.
@@ -1015,7 +1015,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         vals[div.getResult()] = {VKind::StripPanelF32, S};
         continue;
       }
-      if (auto sel = dyn_cast<arith::SelectOp>(bop); sel && halfTy.isF32() &&
+      if (auto sel = dyn_cast<arith::SelectOp>(bop); sel &&
           vals.count(sel.getTrueValue()) && vals[sel.getTrueValue()].kind == VKind::StripPanelF32 &&
           vals.count(sel.getFalseValue()) && vals[sel.getFalseValue()].kind == VKind::InvScalar) {
         auto mask = sel.getCondition().getDefiningOp<arith::AndIOp>();
@@ -1038,8 +1038,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       // Scalar operations of the original fold map over its row/token grid.
       // Keep address and predicate expressions in SSA; materialize numeric
       // panels consumed by subsequent vector operations.
-      if (halfTy.isF32() &&
-          (isa<arith::CmpIOp, arith::AndIOp, arith::IndexCastOp,
+      if ((isa<arith::CmpIOp, arith::AndIOp, arith::IndexCastOp,
                arith::SIToFPOp, arith::SelectOp, arith::DivFOp>(bop)) &&
           llvm::all_of(bop.getOperands(), [&](Value x) {
             if (x == iv || x == rowArg) return true;
