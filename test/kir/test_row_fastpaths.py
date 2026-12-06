@@ -225,7 +225,7 @@ def test_row_results(backend):
     torch.testing.assert_close(y, torch.zeros_like(x), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("rows, alias, parallel", [(8, False, True), (7, False, False), (8, True, False)])
+@pytest.mark.parametrize("rows, alias, parallel", [(8, False, True), (7, False, True), (8, True, False)])
 def test_cyclic_bucket_ownership(rows, alias, parallel):
     dims = dict(R=rows, N=17, Buckets=2)
     kernel = norms.layer_gradient_rows
@@ -241,6 +241,6 @@ def test_cyclic_bucket_ownership(rows, alias, parallel):
         ir = cc.compile(I.canonical_ir(kernel, dimensions=dims), exit="mojo",
                         through="cpu@formed", text=True).decode()
     # A single writer guards a serial bucket loop. Independent buckets are
-    # assigned directly to the CPU owner space.
+    # assigned directly to the CPU owner space, including an incomplete final round.
     assert '"cpu.owner_space"' in ir
     assert ("scf.if" not in ir) == parallel
