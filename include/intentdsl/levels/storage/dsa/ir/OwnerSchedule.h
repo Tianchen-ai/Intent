@@ -24,6 +24,13 @@ void emitLocalApply(mlir::OpBuilder &, mlir::Operation &scalar,
                     llvm::ArrayRef<int64_t> inputDivisors = {});
 mlir::LogicalResult materializeOwnerPanelSchedule(
     mlir::func::FuncOp, const compilerinfra::TargetProfile &, mlir::RewriterBase &);
+mlir::LogicalResult stripMineOwnerLoops(mlir::Operation &space);
+void copyPanel(mlir::OpBuilder &, mlir::Location, mlir::Value destination,
+               mlir::Value source, mlir::Value rows, int64_t columns,
+               int64_t destinationPitch, int64_t sourcePitch);
+void transposePanel(mlir::OpBuilder &, mlir::Location, mlir::Value destination,
+                    mlir::Value source, int64_t rows, int64_t columns);
+mlir::LogicalResult lowerPanelCopies(mlir::Operation &schedule);
 mlir::LogicalResult verifyOwnerSchedule(mlir::func::FuncOp,
                                         const compilerinfra::TargetProfile &);
 bool hasOwnerSchedule(mlir::func::FuncOp);

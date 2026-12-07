@@ -106,7 +106,6 @@ struct PanelFoldSupply {
   bool needsStripIndices = false;
   int64_t divisionGroupRows = 1;
   llvm::SmallVector<int64_t> paddedWidths; // logical width, local row pitch
-  llvm::DenseSet<mlir::Operation *> linearTransfers;
 };
 
 OwnerStreams ownerStreams(mlir::func::FuncOp,

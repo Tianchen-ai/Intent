@@ -279,39 +279,23 @@ LogicalResult PanelSchedule::emitPanels() {
     return width;
   };
 
-  auto stageRows = [&](Operation &site, Value dstNram, Value view, Value ptr,
-                       Value nRows, int64_t maxRows, int64_t cols,
-                       bool zeroTail) {
+  auto stageRows = [&](Value dst, Value view, Value source, Value count,
+                       int64_t maxRows, int64_t width, bool zeroTail) {
     int64_t rank = cast<MemRefType>(view.getType()).getRank();
-    int64_t rowStride = dimAttr(view, "block.strides", rank - 2);
-    if (panelPitch(cols) != cols) {
-      fillVec(dstNram, cI64(maxRows * panelPitch(cols)),
+    int64_t pitch = panelPitch(width);
+    auto fill = [&] {
+      fillVec(dst, cI64(maxRows * pitch),
               b.create<arith::ConstantOp>(loc, b.getZeroAttr(halfTy)));
+    };
+    if (pitch != width) {
+      fill();
       fence(FenceScope::Compute);
-      transfer(dstNram, ptr, cI64(cols), cI64(panelPitch(cols)), cI64(rowStride), b.create<arith::SubIOp>(loc, nRows, cI64(1)));
-      return;
+    } else if (zeroTail) {
+      ifThen(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                     count, cI64(maxRows)), fill);
     }
-    if (zeroTail) {
-      ifThen(
-                   b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
-                                           nRows, cI64(maxRows)),
-                   [&]() {
-                     fillVec(dstNram, cI64(maxRows * cols),
-                             b.create<arith::ConstantOp>(
-                                 loc, b.getZeroAttr(halfTy)));
-                   });
-    }
-    if (site.hasAttr("dsa.panel_contiguous")) {
-      transfer(dstNram, ptr, b.create<arith::MulIOp>(loc, nRows, cI64(cols)));
-    } else {
-      ifThenElse(
-          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nRows,
-                                  cI64(1)),
-          {}, [&]() { transfer(dstNram, ptr, cI64(cols)); },
-          [&]() {
-            transfer(dstNram, ptr, cI64(cols), cI64(cols), cI64(rowStride), b.create<arith::SubIOp>(loc, nRows, cI64(1)));
-          });
-    }
+    copyPanel(b, loc, dst, source, count, width, pitch,
+              dimAttr(view, "block.strides", rank - 2));
   };
 
   const auto bankColumns = profile.services.get<MatrixStorage>()->coreGrid.filterColumns;
@@ -675,7 +659,7 @@ LogicalResult PanelSchedule::emitPanels() {
                 for (Value c : op.getOperands().drop_front().drop_back())
                   prefix.push_back(scalarEnv.lookup(c));
                 Value dst = slotAt(&op, 0, halfTy);
-                stageRows(op, dst, qView,
+                stageRows(dst, qView,
                           sliceBasePtr(qView, prefix, rowBase), activeRows(), M, D,
                           rowTail);
                 fence(FenceScope::Transfer);
@@ -758,17 +742,13 @@ LogicalResult PanelSchedule::emitPanels() {
                 }
                 Value yPtr = makeAddr(yView, cs, ss);
                 int64_t width = dimAttr(yView, "block.shape", cs.size());
-                if (width != F || rowTail)
-                  transfer(yPtr, src, cI64(width), cI64(yStride), cI64(F), b.create<arith::SubIOp>(loc, activeRows(), cI64(1)));
-                else if (op.hasAttr("dsa.panel_contiguous"))
-                  transfer(yPtr, src, cI64(M * F));
-                else
-                  transfer(yPtr, src, cI64(F), cI64(yStride), cI64(F), cI64(M - 1));
+                copyPanel(b, loc, yPtr, src, activeRows(), width, yStride, F);
                 continue;
               }
 
               if (stripExtent) {
-                auto loop = cast<scf::ForOp>(op);
+                auto strip = cast<scf::ForOp>(op);
+                auto loop = *strip.getBody()->getOps<scf::ForOp>().begin();
                 int64_t K = stripExtent.getInt();
                 bool hasWindow = op.hasAttr("dsa.window_bounds"),
                      paged = op.hasAttr("dsa.paged_bounds");
@@ -778,9 +758,9 @@ LogicalResult PanelSchedule::emitPanels() {
                 // Initialize all loop-carried slots from initArgs.
                 auto *yieldOp = loop.getBody()->getTerminator();
                 for (unsigned k = 0; k < loop.getNumResults(); ++k) {
-                  Value initV = loop.getInitArgs()[k];
+                  Value initV = strip.getInitArgs()[k];
                   Value iterV = loop.getRegionIterArgs()[k];
-                  Value resV = loop.getResult(k);
+                  Value resV = strip.getResult(k);
                   Value cSlot = slotAt(&op, k, b.getF32Type());
                   if (!isa<RankedTensorType>(resV.getType())) {
                     if (ownerScalars.contains(initV))
@@ -854,8 +834,8 @@ LogicalResult PanelSchedule::emitPanels() {
                       cI64(0), cI64(M), cI64(1),
                       ValueRange{cI64(K), cI64(0), cI64(0), cI64(K)},
                       [&](Value r, ValueRange wSt) {
-                        Value rawLo = evalBoundAtRow(loop.getLowerBound(), r);
-                        Value rawHi = evalBoundAtRow(loop.getUpperBound(), r);
+                        Value rawLo = evalBoundAtRow(strip.getLowerBound(), r);
+                        Value rawHi = evalBoundAtRow(strip.getUpperBound(), r);
                         Value cLo = b.create<arith::MinSIOp>(
                             loc, cI64(K),
                             b.create<arith::MaxSIOp>(loc, cI64(0), rawLo));
@@ -899,8 +879,8 @@ LogicalResult PanelSchedule::emitPanels() {
                                ? toI64(loadAt(slotEnv.lookup(v), cI64(0)))
                                : toI64(scalarEnv.lookup(v));
                   };
-                  tStart = bound(loop.getLowerBound());
-                  tokLimit = bound(loop.getUpperBound());
+                  tStart = bound(strip.getLowerBound());
+                  tokLimit = bound(strip.getUpperBound());
                 }
                 auto prefixLive = [&](Value r, Value t0, Value nt) {
                   return b.create<arith::MinSIOp>(
@@ -918,7 +898,9 @@ LogicalResult PanelSchedule::emitPanels() {
                       nt);
                 };
 
-                forLoop(tStart, tokLimit, cI64(S), [&](Value t0) {
+                auto step = strip.getStep().getDefiningOp<arith::ConstantOp>();
+                Value stripWidth = cI64(cast<IntegerAttr>(step.getValue()).getInt());
+                forLoop(tStart, tokLimit, stripWidth, [&](Value t0) {
                   curStripT0 = t0;
                   Value nt = b.create<arith::MinSIOp>(
                       loc,
@@ -1198,37 +1180,39 @@ LogicalResult PanelSchedule::emitPanels() {
                         auto out = makeAddr(dst, {b.create<arith::SubIOp>(loc, from, t0)}, {cI64(f)});
                         Value len = b.create<arith::SubIOp>(loc, to, from);
                         int64_t stride = dimAttr(view, "block.strides", 1);
-                        if (bop.hasAttr("dsa.panel_contiguous"))
-                          transfer(out, src, b.create<arith::MulIOp>(loc, len, cI64(f)));
-                        else
-                          transfer(out, src, cI64(f), cI64(f), cI64(stride), b.create<arith::SubIOp>(loc, len, cI64(1)));
+                        copyPanel(b, loc, out, src, len, f, f, stride);
                       });
                       fence(FenceScope::Transfer);
                       slotEnv[bop.getResult(0)] = dst;
                       panelFeat[bop.getResult(0)] = f;
                       if (transpose) {
                         auto tr = slotAt(&bop, 1, halfTy);
-                        b.create<TransposePanelOp>(loc, tr, dst, cI64(S), cI64(f));
+                        transposePanel(b, loc, tr, dst, S, f);
                         fence(FenceScope::Compute);
                         transposed[bop.getResult(0)] = tr;
                       }
                       continue;
                     }
-                    if (slice && !transpose) {
-                      Value kView = bop.getOperand(0);
-                      int64_t kRank =
-                          cast<MemRefType>(kView.getType()).getRank();
-                      int64_t kFeat =
-                          dimAttr(kView, "block.shape", kRank - 1);
+                    if (slice) {
+                      Value view = bop.getOperand(0);
+                      int64_t rank = cast<MemRefType>(view.getType()).getRank();
+                      int64_t members = dimAttr(view, "block.shape", rank - 1);
+                      int64_t pitch = panelPitch(members);
                       SmallVector<Value> prefix;
                       for (Value c : bop.getOperands().drop_front().drop_back())
                         prefix.push_back(loopScalars.lookup(c));
-                      Value kSlot = slotAt(&bop, 0, halfTy);
-                      Value kPtr = sliceBasePtr(kView, prefix, t0);
-                      stageRows(bop, kSlot, kView, kPtr, nt, S, kFeat, K % S != 0);
+                      Value dst = slotAt(&bop, 0, halfTy);
+                      stageRows(dst, view, sliceBasePtr(view, prefix, t0),
+                                nt, S, members, K % S != 0);
                       fence(FenceScope::Transfer);
-                      slotEnv[bop.getResult(0)] = kSlot;
-                      panelFeat[bop.getResult(0)] = panelPitch(kFeat);
+                      if (transpose) {
+                        Value tr = slotAt(&bop, 1, halfTy);
+                        transposePanel(b, loc, tr, dst, S, pitch);
+                        fence(FenceScope::Compute);
+                        transposed[bop.getResult(0)] = tr;
+                      }
+                      slotEnv[bop.getResult(0)] = dst;
+                      panelFeat[bop.getResult(0)] = pitch;
                       continue;
                     }
 
@@ -1245,36 +1229,13 @@ LogicalResult PanelSchedule::emitPanels() {
                       Value slot = slotAt(&bop, 0, b.getF32Type());
                       auto ptr = makeAddr(ld.getMemref(), cs, ss);
                       fillVec(slot, cI64(S), cF32(0));
-                      if (bop.hasAttr("dsa.panel_contiguous"))
-                        transfer(slot, ptr, nt);
-                      else
-                        transfer(slot, ptr, cI64(1), cI64(1), ss.back(), b.create<arith::SubIOp>(loc, nt, cI64(1)));
+                      copyPanel(b, loc, slot, ptr, nt, 1, 1,
+                                dimAttr(ld.getMemref(), "block.strides",
+                                        ld.getIndices().size() - 1));
                       forLoop(cI64(1), cI64(M), cI64(1), [&](Value r) {
                         transfer(makeAddr(slot, {r}, {cI64(S)}), slot, cI64(S));
                       });
                       slotEnv[ld.getResult()] = slot;
-                      continue;
-                    }
-                    if (transpose) {
-                      Value vView = bop.getOperand(0);
-                      int64_t vRank =
-                          cast<MemRefType>(vView.getType()).getRank();
-                      int64_t vFeat =
-                          dimAttr(vView, "block.shape", vRank - 1);
-                      SmallVector<Value> prefix;
-                      for (Value c : bop.getOperands().drop_front().drop_back())
-                        prefix.push_back(loopScalars.lookup(c));
-                      Value vSlot = slotAt(&bop, 0, halfTy);
-                      Value vtSlot = slotAt(&bop, 1, halfTy);
-                      stageRows(bop, vSlot, vView,
-                                sliceBasePtr(vView, prefix, t0), nt, S, vFeat,
-                                K % S != 0);
-                      fence(FenceScope::Transfer);
-                      b.create<TransposePanelOp>(loc, vtSlot, vSlot, cI64(S), cI64(panelPitch(vFeat)));
-                      fence(FenceScope::Compute);
-                      slotEnv[bop.getResult(0)] = vSlot;
-                      transposed[bop.getResult(0)] = vtSlot;
-                      panelFeat[bop.getResult(0)] = panelPitch(vFeat);
                       continue;
                     }
 
@@ -1808,6 +1769,8 @@ LogicalResult PanelSchedule::run() {
   auto span = space.getAttrOfType<IntegerAttr>("dsa.dispatch_span");
   if (!launch || launch.size() != 2 || !bytes)
     return space.emitError("missing verified panel launch");
+  if (failed(stripMineOwnerLoops(space)))
+    return failure();
   b.setInsertionPoint(&space);
   schedule = b.create<OwnerScheduleOp>(
       loc, launch[0], launch[1], profile.services.get<LocalSupply>()->consumers,
@@ -1816,7 +1779,7 @@ LogicalResult PanelSchedule::run() {
   participant = b.create<ParticipantRangeOp>(loc, b.getI64Type(), b.getI64Type(),
                                               b.getI64Type(), span && span.getInt() > 0);
   constantAnchor = participant.getOperation();
-  if (failed(emitPanels()))
+  if (failed(emitPanels()) || failed(lowerPanelCopies(*schedule)))
     return failure();
   b.eraseOp(&space);
   return success();

@@ -1,8 +1,75 @@
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 namespace intentdsl::dsa {
 using namespace mlir;
+
+namespace {
+struct StripMine : OpRewritePattern<scf::ForOp> {
+  StripMine(MLIRContext *ctx, int64_t span) : OpRewritePattern(ctx), span(span) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &rewriter) const override {
+    if (!loop->hasAttr("dsa.strip_extent") || loop->hasAttr("dsa.strip_mined"))
+      return failure();
+    if (!matchPattern(loop.getStep(), m_One()))
+      return rewriter.notifyMatchFailure(loop, "strip schedule requires a unit step");
+
+    Location loc = loop.getLoc();
+    Type indexType = loop.getInductionVar().getType();
+    Value width = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getIntegerAttr(indexType, span));
+    auto strip = rewriter.create<scf::ForOp>(
+        loc, loop.getLowerBound(), loop.getUpperBound(), width, loop.getInitArgs());
+    strip->setAttrs(loop->getAttrs());
+    strip->setAttr("dsa.strip_mined", rewriter.getUnitAttr());
+    rewriter.setInsertionPointToStart(strip.getBody());
+    Value base = strip.getInductionVar();
+    Value end = rewriter.create<arith::MinSIOp>(
+        loc, loop.getUpperBound(), rewriter.create<arith::AddIOp>(loc, base, width));
+    auto points = rewriter.create<scf::ForOp>(
+        loc, base, end, loop.getStep(), strip.getRegionIterArgs());
+    rewriter.eraseBlock(points.getBody());
+    rewriter.inlineRegionBefore(loop.getRegion(), points.getRegion(),
+                               points.getRegion().end());
+    if (strip.getNumResults()) {
+      rewriter.setInsertionPointToEnd(strip.getBody());
+      rewriter.create<scf::YieldOp>(loc, points.getResults());
+    }
+    rewriter.replaceOp(loop, strip.getResults());
+    return success();
+  }
+
+  int64_t span;
+};
+} // namespace
+
+LogicalResult stripMineOwnerLoops(Operation &space) {
+  auto span = space.getAttrOfType<IntegerAttr>("dsa.panel_span");
+  if (!span || span.getInt() <= 0)
+    return space.emitOpError("missing strip width");
+  SmallVector<Operation *> loops;
+  for (Operation &op : space.getRegion(0).front().without_terminator())
+    if (isa<scf::ForOp>(op) && op.hasAttr("dsa.strip_extent"))
+      loops.push_back(&op);
+  RewritePatternSet patterns(space.getContext());
+  patterns.add<StripMine>(space.getContext(), span.getInt());
+  GreedyRewriteConfig config;
+  config.strictMode = GreedyRewriteStrictness::ExistingOps;
+  config.fold = false;
+  config.cseConstants = false;
+  config.enableRegionSimplification = GreedySimplifyRegionLevel::Disabled;
+  if (failed(applyOpPatternsGreedily(loops, std::move(patterns), config)))
+    return space.emitOpError("failed to strip-mine the owner loops");
+  for (Operation &op : space.getRegion(0).front().without_terminator())
+    if (op.hasAttr("dsa.strip_extent") && !op.hasAttr("dsa.strip_mined"))
+      return op.emitError("loop was not strip-mined");
+  return success();
+}
+
 LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
   Builder b(fn.getContext());
   auto *yieldOp = loop.getBody()->getTerminator();

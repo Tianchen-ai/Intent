@@ -1481,26 +1481,6 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
   res.stripTransferSites = stripTransferSites;
   res.stripTransferBytes = stripTransferBytes;
   res.scratchOffsets = {magOff, flagOff, auxOff};
-  for (auto &rs : slotRequests) {
-    auto &op = *rs.op;
-    auto name = op.getName().stripDialect();
-    bool stripLoad = op.getBlock() != &bb && isa<memref::LoadOp>(op);
-    if (name == "slice_read" || name == "slice_write" || stripLoad) {
-      Value view = op.getOperand(name == "slice_write" ? 1 : 0);
-      auto shape = layout(view, "block.shape"),
-           strides = layout(view, "block.strides");
-      int64_t axis, width;
-      if (stripLoad) {
-        axis = strides.size() - 1;
-        width = 1;
-      } else {
-        width = shape.asArrayRef().back();
-        axis = pagedReads.contains(&op) ? 1 : strides.size() - 2;
-      }
-      if (strides[axis] == width)
-        res.linearTransfers.insert(&op);
-    }
-  }
   res.memberWidths = std::move(memberWidths);
   res.intervalLowerOperands = std::move(intervalLowerOperands);
   res.ownerUniform = std::move(ownerUniform);

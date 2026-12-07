@@ -70,11 +70,6 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       if (assign && group)
         op->setAttr("dsa.division_rows", group);
       ok &= op->getAttr("dsa.division_rows") == group;
-      UnitAttr contiguous =
-          pf->linearTransfers.contains(op) ? b.getUnitAttr() : UnitAttr{};
-      if (assign && contiguous)
-        op->setAttr("dsa.panel_contiguous", contiguous);
-      ok &= op->getAttr("dsa.panel_contiguous") == contiguous;
       if (it != offsets.end()) {
         auto expected = b.getDenseI64ArrayAttr(it->second);
         if (assign)
