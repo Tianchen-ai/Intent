@@ -14,8 +14,19 @@
 #include <numeric>
 #include <set>
 
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
+using intentdsl::bangc_src::VecBinaryOp;
+using intentdsl::bangc_src::VecScalarOp;
+using intentdsl::bangc_src::VecCastOp;
+using intentdsl::bangc_src::VecBinaryOpcode;
+using intentdsl::bangc_src::symbolizeVecBinaryOpcode;
+using intentdsl::bangc_src::VecScalarOpcode;
+using intentdsl::bangc_src::symbolizeVecScalarOpcode;
+using intentdsl::bangc_src::VecCastKind;
 using namespace compilerinfra;
 
 namespace {
@@ -888,11 +899,9 @@ struct MatrixLowerer {
                           loc, decodeScalarQuantCode(code, *spec), saF);
                       Value t = b.create<arith::AddIOp>(loc, tBase, cI64(sub));
                       Value rRow = makeAddr(rightBuf, {t}, {cI64(bn)}, 1);
-                      makeOp("vec_scalar", {tmpBuf, rRow, av, cI64(bn)}, {},
-                             {b.getNamedAttr("op", b.getStringAttr("mul"))});
-                      makeOp("vec_binary", {accRow, accRow, tmpBuf, cI64(bn)},
-                             {},
-                             {b.getNamedAttr("op", b.getStringAttr("add"))});
+                      b.create<VecScalarOp>(loc, tmpBuf, rRow, av, cI64(bn), VecScalarOpcode::Mul);
+                      b.create<VecBinaryOp>(loc, accRow, accRow, tmpBuf, cI64(bn),
+                                                 VecBinaryOpcode::Add);
                     }
                   });
                 });
@@ -1059,10 +1068,8 @@ struct MatrixLowerer {
                      b.getI8Type()));
           Value av = decodeMX8(aByte, saByte, mx);
           Value rRow = makeAddr(rightBuf, {t}, {cI64(bn)}, 1);
-          makeOp("vec_scalar", {tmpBuf, rRow, av, cI64(bn)}, {},
-                 {b.getNamedAttr("op", b.getStringAttr("mul"))});
-          makeOp("vec_binary", {accRow, accRow, tmpBuf, cI64(bn)}, {},
-                 {b.getNamedAttr("op", b.getStringAttr("add"))});
+          b.create<VecScalarOp>(loc, tmpBuf, rRow, av, cI64(bn), VecScalarOpcode::Mul);
+          b.create<VecBinaryOp>(loc, accRow, accRow, tmpBuf, cI64(bn), VecBinaryOpcode::Add);
         });
       });
     });
@@ -1121,19 +1128,14 @@ struct MatrixLowerer {
                             ? scales
                             : buffer("scale_intermediate");
             if (a.isVec && rhs.isVec) {
-              makeOp("vec_binary", {dst, a.v, rhs.v, cI64(bk)}, {},
-                     {b.getNamedAttr("op", b.getStringAttr(k))});
+              b.create<VecBinaryOp>(loc, dst, a.v, rhs.v, cI64(bk), *symbolizeVecBinaryOpcode(k));
             } else if (a.isVec && !rhs.isVec) {
-              makeOp("vec_scalar", {dst, a.v, rhs.v, cI64(bk)}, {},
-                     {b.getNamedAttr("op", b.getStringAttr(k))});
+              b.create<VecScalarOp>(loc, dst, a.v, rhs.v, cI64(bk), *symbolizeVecScalarOpcode(k));
             } else if (k != "sub") {
-              makeOp("vec_scalar", {dst, rhs.v, a.v, cI64(bk)}, {},
-                     {b.getNamedAttr("op", b.getStringAttr(k))});
+              b.create<VecScalarOp>(loc, dst, rhs.v, a.v, cI64(bk), *symbolizeVecScalarOpcode(k));
             } else {
-              makeOp("vec_scalar", {dst, rhs.v, cF32(-1.0f), cI64(bk)}, {},
-                     {b.getNamedAttr("op", b.getStringAttr("mul"))});
-              makeOp("vec_scalar", {dst, dst, a.v, cI64(bk)}, {},
-                     {b.getNamedAttr("op", b.getStringAttr("add"))});
+              b.create<VecScalarOp>(loc, dst, rhs.v, cF32(-1.0f), cI64(bk), VecScalarOpcode::Mul);
+              b.create<VecScalarOp>(loc, dst, dst, a.v, cI64(bk), VecScalarOpcode::Add);
             }
             env[op.getResult(0)] = {dst, true};
           }
@@ -1770,8 +1772,7 @@ struct MatrixLowerer {
           Value f16Acc = makeOp("nram_ptr", {accSub, cI64(0)},
                                 {memSpacePtr(b.getContext(), b.getF16Type(), 1)})
                              ->getResult(0);
-          makeOp("vec_cast", {f16Acc, accSub, cI64(subM * subN)}, {},
-                 {b.getNamedAttr("kind", b.getStringAttr("f32_to_f16"))});
+          b.create<VecCastOp>(loc, f16Acc, accSub, cI64(subM * subN), VecCastKind::F32ToF16);
           accOut = f16Acc;
         }
       };
@@ -1806,8 +1807,7 @@ struct MatrixLowerer {
             }
             forLoop(cI64(0), coreNr, cI64(1), [&](Value i) {
               Value aRow = makeAddr(accSub, {i}, {cI64(subN)}, 1);
-              makeOp("vec_binary", {aRow, aRow, bias64, cI64(subN)}, {},
-                     {b.getNamedAttr("op", b.getStringAttr("add"))});
+              b.create<VecBinaryOp>(loc, aRow, aRow, bias64, cI64(subN), VecBinaryOpcode::Add);
             });
           }
         }
@@ -3758,10 +3758,10 @@ struct MatrixLowerer {
                       if (productRow) {
                         auto rhsRow = makeAddr(right, {t}, {cI64(bn)}, 1);
                         auto accRow = makeAddr(acc, {i}, {cI64(bn)}, 1);
-                        makeOp("vec_scalar", {productRow, rhsRow, lv, cI64(bn)}, {},
-                               {b.getNamedAttr("op", b.getStringAttr("mul"))});
-                        makeOp("vec_binary", {accRow, accRow, productRow, cI64(bn)}, {},
-                               {b.getNamedAttr("op", b.getStringAttr("add"))});
+                        b.create<VecScalarOp>(loc, productRow, rhsRow, lv, cI64(bn),
+                                                   VecScalarOpcode::Mul);
+                        b.create<VecBinaryOp>(loc, accRow, accRow, productRow, cI64(bn),
+                                                   VecBinaryOpcode::Add);
                         return;
                       }
                       forLoop(cI64(0), nc, cI64(1), [&](Value j) {
@@ -3808,8 +3808,7 @@ struct MatrixLowerer {
                   makeOp("nram_ptr", {acc, cI64(0)},
                          {memSpacePtr(b.getContext(), b.getF16Type(), 1)})
                       ->getResult(0);
-              makeOp("vec_cast", {f16Acc, acc, cI64(bm * bn)}, {},
-                     {b.getNamedAttr("kind", b.getStringAttr("f32_to_f16"))});
+              b.create<VecCastOp>(loc, f16Acc, acc, cI64(bm * bn), VecCastKind::F32ToF16);
               accOut = f16Acc;
             }
           };
@@ -3844,8 +3843,7 @@ struct MatrixLowerer {
                 }
                 forLoop(cI64(0), nr, cI64(1), [&](Value i) {
                   Value aRow = makeAddr(acc, {i}, {cI64(bn)}, 1);
-                  makeOp("vec_binary", {aRow, aRow, biasBuf, cI64(bn)}, {},
-                         {b.getNamedAttr("op", b.getStringAttr("add"))});
+                  b.create<VecBinaryOp>(loc, aRow, aRow, biasBuf, cI64(bn), VecBinaryOpcode::Add);
                 });
               }
             }

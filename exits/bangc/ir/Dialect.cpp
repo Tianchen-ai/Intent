@@ -5,11 +5,16 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/Interfaces/InferIntRangeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include <algorithm>
 #include <climits>
+#include "Opcodes.cpp.inc"
+#define GET_ATTRDEF_CLASSES
+#include "Attrs.cpp.inc"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
 #define GET_OP_CLASSES
@@ -1029,6 +1034,10 @@ void SymbolOp::inferResultRanges(ArrayRef<ConstantIntRanges>,
 }
 
 void BangcSrcDialect::initialize() {
+  addAttributes<
+#define GET_ATTRDEF_LIST
+#include "Attrs.cpp.inc"
+      >();
   addOperations<
 #define GET_OP_LIST
 #include "Ops.cpp.inc"

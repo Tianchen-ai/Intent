@@ -11,5 +11,9 @@ compilerinfra_unit(SOURCES
   TABLEGEN
     "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=bangc_src"
     "ir/Ops.td Dialect.cpp.inc -gen-dialect-defs -dialect=bangc_src"
+    "ir/Ops.td Opcodes.h.inc -gen-enum-decls"
+    "ir/Ops.td Opcodes.cpp.inc -gen-enum-defs"
+    "ir/Ops.td Attrs.h.inc -gen-attrdef-decls -attrdefs-dialect=bangc_src"
+    "ir/Ops.td Attrs.cpp.inc -gen-attrdef-defs -attrdefs-dialect=bangc_src"
     "ir/Ops.td Ops.h.inc -gen-op-decls"
     "ir/Ops.td Ops.cpp.inc -gen-op-defs")

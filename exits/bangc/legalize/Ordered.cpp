@@ -25,8 +25,19 @@
 #define GET_OP_CLASSES
 #include "intentdsl/levels/execution/block/Ops.h.inc"
 
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
+using intentdsl::bangc_src::VecBinaryOp;
+using intentdsl::bangc_src::VecScalarOp;
+using intentdsl::bangc_src::VecCastOp;
+using intentdsl::bangc_src::VecBinaryOpcode;
+using intentdsl::bangc_src::symbolizeVecBinaryOpcode;
+using intentdsl::bangc_src::VecScalarOpcode;
+using intentdsl::bangc_src::symbolizeVecScalarOpcode;
+using intentdsl::bangc_src::VecCastKind;
 using namespace compilerinfra;
 using intentdsl::iblock::OrderedLaneSum;
 using intentdsl::iblock::OrderedSliceRead;
@@ -623,8 +634,7 @@ struct OrderedLowerer {
             Value dstRow = makeAddr(outF32, {r}, {cI64(32)}, 1);
             Value srcRow = makeAddr(convTmp, {r}, {cI64(64)}, 1);
             if (accumulate)
-              makeOp("vec_binary", {dstRow, dstRow, srcRow, cI64(32)}, {},
-                     {b.getNamedAttr("op", b.getStringAttr("add"))});
+              b.create<VecBinaryOp>(loc, dstRow, dstRow, srcRow, cI64(32), VecBinaryOpcode::Add);
             else
               memcpy1D(dstRow, srcRow, cI64(32), "NRAM2NRAM");
           });
@@ -641,8 +651,7 @@ struct OrderedLowerer {
                   makeAddr(outF32, {r, fOff}, {cI64(Cdim), cI64(1)}, 1);
               Value srcRow = makeAddr(convTmp, {r}, {cI64(64)}, 1);
               if (accumulate)
-                makeOp("vec_binary", {dstRow, dstRow, srcRow, cI64(64)}, {},
-                       {b.getNamedAttr("op", b.getStringAttr("add"))});
+                b.create<VecBinaryOp>(loc, dstRow, dstRow, srcRow, cI64(64), VecBinaryOpcode::Add);
               else
                 memcpy1D(dstRow, srcRow, cI64(64), "NRAM2NRAM");
             });
@@ -1446,10 +1455,8 @@ struct OrderedLowerer {
                               loc, b.getF32Type(),
                               b.create<arith::TruncIOp>(loc, b.getI32Type(),
                                                         t0));
-                          makeOp("vec_scalar",
-                                 {dst, iotaPanel, t0F, cI64(M * S)}, {},
-                                 {b.getNamedAttr("op",
-                                                 b.getStringAttr("add"))});
+                          b.create<VecScalarOp>(loc, dst, iotaPanel, t0F, cI64(M * S),
+                                                     VecScalarOpcode::Add);
                           sync("compute");
                         } else {
                           forLoop(cI64(0), cI64(S), cI64(1), [&](Value j) {
@@ -1989,11 +1996,8 @@ struct OrderedLowerer {
                         emitPanelReduction(b, *comb, panelRedOut, panelWork,
                                            redSrc, cI64(M), cI64(S), cI64(S));
                         if (!isMax) {
-                          makeOp("vec_binary",
-                                 {carrySlot, carrySlot, panelRedOut, cI64(M)},
-                                 {},
-                                 {b.getNamedAttr("op",
-                                                 b.getStringAttr("add"))});
+                          b.create<VecBinaryOp>(loc, carrySlot, carrySlot, panelRedOut, cI64(M),
+                                                     VecBinaryOpcode::Add);
                           sync("compute");
                         } else {
                           sync("compute");
@@ -2470,22 +2474,17 @@ struct OrderedLowerer {
                                  fillVec(local, cI64(elems),
                                          b.create<arith::MulFOp>(loc, v0, v1));
                                } else if (vOp == "mul" && (isSplat(0) || isSplat(1))) {
-                                 makeOp("vec_scalar",
-                                        {local, isSplat(0) ? v1 : v0,
-                                         isSplat(0) ? v0 : v1, cI64(elems)},
-                                        {},
-                                        {b.getNamedAttr("op",
-                                                        b.getStringAttr("mul"))});
+                                 b.create<VecScalarOp>(loc, local, isSplat(0) ? v1 : v0,
+                                                            isSplat(0) ? v0 : v1, cI64(elems),
+                                                            VecScalarOpcode::Mul);
                                } else if (vOp == "mul" && (p0 != p1)) {
                                  makeOp("cycle_mul",
                                         {local, p0 ? v0 : v1, p0 ? v1 : v0,
                                          cI64(pack * K), cI64(K)},
                                         {}, {}, "cycle-mul");
                                } else {
-                                 makeOp("vec_binary",
-                                        {local, v0, v1, cI64(elems)}, {},
-                                        {b.getNamedAttr("op",
-                                                        b.getStringAttr(vOp))});
+                                 b.create<VecBinaryOp>(loc, local, v0, v1, cI64(elems),
+                                                            *symbolizeVecBinaryOpcode(vOp));
                                }
                              }
                              continue;
@@ -2732,8 +2731,7 @@ struct OrderedLowerer {
                    {b.getNamedAttr("mode", b.getStringAttr("widen"))},
                    "bf16-tile-convert");
           else
-            makeOp("vec_cast", {dst, src, curLanes}, {},
-                   {b.getNamedAttr("kind", b.getStringAttr("f16_to_f32"))});
+            b.create<VecCastOp>(loc, dst, src, curLanes, VecCastKind::F16ToF32);
           vecEnv[bop.getResult(0)] = dst;
           return;
         }
@@ -2747,8 +2745,7 @@ struct OrderedLowerer {
                    {b.getNamedAttr("mode", b.getStringAttr("narrow"))},
                    "bf16-tile-convert");
           else
-            makeOp("vec_cast", {dst, src, curLanes}, {},
-                   {b.getNamedAttr("kind", b.getStringAttr("f32_to_f16"))});
+            b.create<VecCastOp>(loc, dst, src, curLanes, VecCastKind::F32ToF16);
           vecEnv[bop.getResult(0)] = dst;
           return;
         }
@@ -2832,23 +2829,18 @@ struct OrderedLowerer {
         bool v0 = vecEnv.contains(u0), v1 = vecEnv.contains(u1);
         Value dst = workSlot(bop, b.getF32Type());
         if (v0 && v1) {
-          makeOp("vec_binary",
-                 {dst, vecEnv.lookup(u0), vecEnv.lookup(u1), curLanes}, {},
-                 {b.getNamedAttr("op", b.getStringAttr(opKind))});
+          b.create<VecBinaryOp>(loc, dst, vecEnv.lookup(u0), vecEnv.lookup(u1), curLanes,
+                                     *symbolizeVecBinaryOpcode(opKind));
         } else if (v0) {
-          makeOp("vec_scalar",
-                 {dst, vecEnv.lookup(u0), scEnv.lookup(u1), curLanes}, {},
-                 {b.getNamedAttr("op", b.getStringAttr(opKind))});
+          b.create<VecScalarOp>(loc, dst, vecEnv.lookup(u0), scEnv.lookup(u1), curLanes,
+                                     *symbolizeVecScalarOpcode(opKind));
         } else if (opKind == "sub") {
-          makeOp("vec_scalar",
-                 {dst, vecEnv.lookup(u1), cF32(-1.0f), curLanes}, {},
-                 {b.getNamedAttr("op", b.getStringAttr("mul"))});
-          makeOp("vec_scalar", {dst, dst, scEnv.lookup(u0), curLanes}, {},
-                 {b.getNamedAttr("op", b.getStringAttr("add"))});
+          b.create<VecScalarOp>(loc, dst, vecEnv.lookup(u1), cF32(-1.0f), curLanes,
+                                     VecScalarOpcode::Mul);
+          b.create<VecScalarOp>(loc, dst, dst, scEnv.lookup(u0), curLanes, VecScalarOpcode::Add);
         } else {
-          makeOp("vec_scalar",
-                 {dst, vecEnv.lookup(u1), scEnv.lookup(u0), curLanes}, {},
-                 {b.getNamedAttr("op", b.getStringAttr(opKind))});
+          b.create<VecScalarOp>(loc, dst, vecEnv.lookup(u1), scEnv.lookup(u0), curLanes,
+                                     *symbolizeVecScalarOpcode(opKind));
         }
         vecEnv[bop.getResult(0)] = dst;
       };
@@ -3175,8 +3167,7 @@ struct OrderedLowerer {
                  {st.scanOut, src, st.scanScratch, cI64(n), cI64(n)}, {}, {},
                  "inclusive-scan");
           auto seed = st.env.lookup(loop.getInitArgs()[0]);
-          makeOp("vec_scalar", {st.scanOut, st.scanOut, seed, cI64(n)}, {},
-                 {b.getNamedAttr("op", b.getStringAttr("add"))});
+          b.create<VecScalarOp>(loc, st.scanOut, st.scanOut, seed, cI64(n), VecScalarOpcode::Add);
           for (auto [store, inclusive] : scan.stores) {
             Value dst = st.privateRows.lookup(store.getMemref());
             if (inclusive)
@@ -3432,11 +3423,8 @@ struct OrderedLowerer {
                  {b.getNamedAttr("mode", b.getStringAttr("widen"))},
                  "bf16-tile-convert");
         } else if (impl == "widen-half" || impl == "narrow-half") {
-          makeOp("vec_cast", {local, arg(0), cI64(lanes)}, {},
-                 {b.getNamedAttr(
-                     "kind", b.getStringAttr(impl == "widen-half"
-                                                 ? "f16_to_f32"
-                                                 : "f32_to_f16"))});
+          b.create<VecCastOp>(loc, local, arg(0), cI64(lanes),
+                                   impl == "widen-half" ? VecCastKind::F16ToF32 : VecCastKind::F32ToF16);
         } else if (n == "arith.extf" || n == "arith.truncf") {
           Type from = cast<ShapedType>(op.getOperand(0).getType()).getElementType();
           if (from.isBF16() && elemTy.isF32() && lanes % 32 == 0) {
@@ -3488,13 +3476,11 @@ struct OrderedLowerer {
                     b.create<arith::MulFOp>(loc, arg(0), arg(1)));
           } else if (vOp == "mul" && (isSplat(0) || isSplat(1)) &&
                      elemTy.isF32() && lanes % 32 == 0) {
-            makeOp("vec_scalar",
-                   {local, arg(isSplat(0) ? 1 : 0), arg(isSplat(0) ? 0 : 1),
-                    cI64(lanes)},
-                   {}, {b.getNamedAttr("op", b.getStringAttr("mul"))});
+            b.create<VecScalarOp>(loc, local, arg(isSplat(0) ? 1 : 0), arg(isSplat(0) ? 0 : 1),
+                                       cI64(lanes), VecScalarOpcode::Mul);
           } else if (elemTy.isF32() && lanes % 32 == 0 && vOp != "div") {
-            makeOp("vec_binary", {local, arg(0), arg(1), cI64(lanes)}, {},
-                   {b.getNamedAttr("op", b.getStringAttr(vOp))});
+            b.create<VecBinaryOp>(loc, local, arg(0), arg(1), cI64(lanes),
+                                       *symbolizeVecBinaryOpcode(vOp));
           } else {
             sync("compute");
             forLoop(cI64(0), cI64(lanes), cI64(1), [&](Value j) {
@@ -3780,14 +3766,12 @@ struct OrderedLowerer {
                   {cI64(1)}, 1);
               Value dstPtr = makeAddr(targetAcc, {cI64(span[4])}, {cI64(1)}, 1);
               if (overwrite) {
-                makeOp("vec_scalar",
-                       {dstPtr, srcPtr, wScalar, cI64(alignedLanes)}, {},
-                       {b.getNamedAttr("op", b.getStringAttr("mul"))});
+                b.create<VecScalarOp>(loc, dstPtr, srcPtr, wScalar, cI64(alignedLanes),
+                                           VecScalarOpcode::Mul);
                 return;
               }
-              makeOp("vec_scalar",
-                     {tmpBuf, srcPtr, wScalar, cI64(alignedLanes)}, {},
-                     {b.getNamedAttr("op", b.getStringAttr("mul"))});
+              b.create<VecScalarOp>(loc, tmpBuf, srcPtr, wScalar, cI64(alignedLanes),
+                                         VecScalarOpcode::Mul);
               if (rem64 > 0) {
                 auto rIt = llvm::find(remCounts, rem64);
                 Value rMask = remMasks[rIt - remCounts.begin()];
@@ -3799,9 +3783,8 @@ struct OrderedLowerer {
                        {}, {b.getNamedAttr("mode", b.getStringAttr("vs"))},
                        "ieee-vec-bitselect");
               }
-              makeOp("vec_binary",
-                     {dstPtr, dstPtr, tmpBuf, cI64(alignedLanes)}, {},
-                     {b.getNamedAttr("op", b.getStringAttr("add"))});
+              b.create<VecBinaryOp>(loc, dstPtr, dstPtr, tmpBuf, cI64(alignedLanes),
+                                         VecBinaryOpcode::Add);
             };
 
             // 1. Center full-width taps (owLo == 0 && owHi == W).
@@ -3839,9 +3822,8 @@ struct OrderedLowerer {
                       cI64(alignedHW)},
                      {}, {b.getNamedAttr("mode", b.getStringAttr("vs"))},
                      "ieee-vec-bitselect");
-              makeOp("vec_binary",
-                     {curOut, curOut, winAccBuf, cI64(alignedHW)}, {},
-                     {b.getNamedAttr("op", b.getStringAttr("add"))});
+              b.create<VecBinaryOp>(loc, curOut, curOut, winAccBuf, cI64(alignedHW),
+                                         VecBinaryOpcode::Add);
             }
 
             sync("compute");
@@ -4095,9 +4077,8 @@ struct OrderedLowerer {
                    {}, {b.getNamedAttr("mode", b.getStringAttr("widen"))},
                    "bf16-tile-convert");
           else
-            makeOp("vec_cast",
-                   {st.rowCacheF32, rawStaging, cI64(st.rowCacheLen)}, {},
-                   {b.getNamedAttr("kind", b.getStringAttr("f16_to_f32"))});
+            b.create<VecCastOp>(loc, st.rowCacheF32, rawStaging, cI64(st.rowCacheLen),
+                                     VecCastKind::F16ToF32);
           sync("compute");
         }
       }
@@ -4166,16 +4147,14 @@ struct OrderedLowerer {
           fillVec(st.foldedColumn, cI64(tile), cF32(0));
           forLoop(cI64(0), cI64(window.taps), cI64(1), [&](Value tap) {
             auto row = makeAddr(paddedSamples, {tap}, {cI64(1)}, 1);
-            makeOp("vec_cast", {products, row, cI64(tile)}, {},
-                   {b.getNamedAttr("kind", b.getStringAttr("f16_to_f32"))});
+            b.create<VecCastOp>(loc, products, row, cI64(tile), VecCastKind::F16ToF32);
             Value weight = b.create<arith::ExtFOp>(
                 loc, b.getF32Type(),
                 loadAt(st.privateRows.lookup(window.weights), tap));
-            makeOp("vec_scalar", {products, products, weight, cI64(tile)}, {},
-                   {b.getNamedAttr("op", b.getStringAttr("mul"))});
-            makeOp("vec_binary",
-                   {st.foldedColumn, st.foldedColumn, products, cI64(tile)}, {},
-                   {b.getNamedAttr("op", b.getStringAttr("add"))});
+            b.create<VecScalarOp>(loc, products, products, weight, cI64(tile),
+                                       VecScalarOpcode::Mul);
+            b.create<VecBinaryOp>(loc, st.foldedColumn, st.foldedColumn, products, cI64(tile),
+                                       VecBinaryOpcode::Add);
           });
           sync("compute");
         }
@@ -4438,19 +4417,12 @@ struct OrderedLowerer {
                            {},
                            [&]() { fillVec(accBuf, cI64(p.pitch), cF32(0.0f)); },
                            [&]() {
-                             makeOp("vec_scalar",
-                                    {accBuf, stageRow(slot, cI64(0)),
-                                     cF32(0.0f), cI64(p.pitch)},
-                                    {},
-                                    {b.getNamedAttr("op",
-                                                    b.getStringAttr("add"))});
+                             b.create<VecScalarOp>(loc, accBuf, stageRow(slot, cI64(0)),
+                                                        cF32(0.0f), cI64(p.pitch),
+                                                        VecScalarOpcode::Add);
                              forLoop(cI64(1), cnt, cI64(1), [&](Value k) {
-                               makeOp("vec_binary",
-                                      {accBuf, accBuf, stageRow(slot, k),
-                                       cI64(p.pitch)},
-                                      {},
-                                      {b.getNamedAttr("op",
-                                                      b.getStringAttr("add"))});
+                               b.create<VecBinaryOp>(loc, accBuf, accBuf, stageRow(slot, k),
+                                                          cI64(p.pitch), VecBinaryOpcode::Add);
                              });
                            });
 
@@ -4465,16 +4437,11 @@ struct OrderedLowerer {
                        Value dstRow = outRow(outSlot);
                        if (p.rowScale) {
                          Value scaleVal = evalScale(curBag, loI32, hiI32);
-                         makeOp("vec_scalar",
-                                {dstRow, accBuf, scaleVal, cI64(outRowStride)},
-                                {},
-                                {b.getNamedAttr("op", b.getStringAttr("mul"))});
+                         b.create<VecScalarOp>(loc, dstRow, accBuf, scaleVal, cI64(outRowStride),
+                                                    VecScalarOpcode::Mul);
                        } else {
-                         makeOp("vec_scalar",
-                                {dstRow, accBuf, cF32(0.0f),
-                                 cI64(outRowStride)},
-                                {},
-                                {b.getNamedAttr("op", b.getStringAttr("add"))});
+                         b.create<VecScalarOp>(loc, dstRow, accBuf, cF32(0.0f),
+                                                    cI64(outRowStride), VecScalarOpcode::Add);
                        }
                        sync("compute");
 
@@ -4526,12 +4493,8 @@ struct OrderedLowerer {
                          });
                          sync("io");
                          forLoop(cI64(0), chunk, cI64(1), [&](Value k) {
-                           makeOp("vec_binary",
-                                  {accBuf, accBuf, stageRow(cI64(0), k),
-                                   cI64(p.pitch)},
-                                  {},
-                                  {b.getNamedAttr("op",
-                                                  b.getStringAttr("add"))});
+                           b.create<VecBinaryOp>(loc, accBuf, accBuf, stageRow(cI64(0), k),
+                                                      cI64(p.pitch), VecBinaryOpcode::Add);
                          });
                          sync("compute");
                        });
@@ -4540,13 +4503,11 @@ struct OrderedLowerer {
                        Value dstRow = outRow(cI64(0));
                        if (p.rowScale) {
                          Value scaleVal = evalScale(curBag, loI32, hiI32);
-                         makeOp("vec_scalar",
-                                {dstRow, accBuf, scaleVal, cI64(p.pitch)}, {},
-                                {b.getNamedAttr("op", b.getStringAttr("mul"))});
+                         b.create<VecScalarOp>(loc, dstRow, accBuf, scaleVal, cI64(p.pitch),
+                                                    VecScalarOpcode::Mul);
                        } else {
-                         makeOp("vec_scalar",
-                                {dstRow, accBuf, cF32(0.0f), cI64(p.pitch)}, {},
-                                {b.getNamedAttr("op", b.getStringAttr("add"))});
+                         b.create<VecScalarOp>(loc, dstRow, accBuf, cF32(0.0f), cI64(p.pitch),
+                                                    VecScalarOpcode::Add);
                        }
                        sync("compute");
                        memcpy1D(
@@ -4754,9 +4715,7 @@ struct OrderedLowerer {
                "wram-conv-" + mode);
         sync("compute");
       });
-      makeOp("vec_cast", {dst, acc, cI64(bm * bn)}, {},
-             {b.getNamedAttr("kind", b.getStringAttr(spelling(elementType(acc)) +
-                                                     "_to_" + spelling(elementType(dst))))});
+      b.create<VecCastOp>(loc, dst, acc, cI64(bm * bn), VecCastKind::F32ToF16);
       sync("compute");
       auto addr = makeAddr(out, {row, col}, {strideC, cI64(1)}, 0);
       memcpy2D(addr, dst, ns, strideC, cI64(bn),

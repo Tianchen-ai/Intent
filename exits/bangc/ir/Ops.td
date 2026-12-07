@@ -1,11 +1,60 @@
 include "mlir/IR/OpBase.td"
+include "mlir/IR/EnumAttr.td"
 include "mlir/Interfaces/InferIntRangeInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 
 def BangcSrc_Dialect : Dialect {
   let name = "bangc_src";
   let cppNamespace = "::intentdsl::bangc_src";
+  let useDefaultAttributePrinterParser = 1;
 }
+
+class BangcEnum<string name, string summary, list<I32EnumAttrCase> cases>
+    : I32EnumAttr<name, summary, cases> {
+  let cppNamespace = "::intentdsl::bangc_src";
+  let genSpecializedAttr = 0;
+}
+
+def VecAdd : I32EnumAttrCase<"Add", 0, "add">;
+def VecSub : I32EnumAttrCase<"Sub", 1, "sub">;
+def VecMul : I32EnumAttrCase<"Mul", 2, "mul">;
+def VecAnd : I32EnumAttrCase<"And", 3, "and">;
+def VecOr : I32EnumAttrCase<"Or", 4, "or">;
+def VecXor : I32EnumAttrCase<"Xor", 5, "xor">;
+def VecBitAnd : I32EnumAttrCase<"BitAnd", 6, "band">;
+def VecBitOr : I32EnumAttrCase<"BitOr", 7, "bor">;
+def VecBitXor : I32EnumAttrCase<"BitXor", 8, "bxor">;
+def VecEq : I32EnumAttrCase<"Eq", 9, "eq">;
+def VecNe : I32EnumAttrCase<"Ne", 10, "ne">;
+def VecLt : I32EnumAttrCase<"Lt", 11, "lt">;
+def VecLe : I32EnumAttrCase<"Le", 12, "le">;
+def VecGt : I32EnumAttrCase<"Gt", 13, "gt">;
+def VecGe : I32EnumAttrCase<"Ge", 14, "ge">;
+def VecMax : I32EnumAttrCase<"Max", 15, "max">;
+def VecMin : I32EnumAttrCase<"Min", 16, "min">;
+def VecArithmeticShiftRight : I32EnumAttrCase<"ArithmeticShiftRight", 17, "ashr">;
+def VecShiftLeft : I32EnumAttrCase<"ShiftLeft", 18, "shl">;
+
+defvar VectorBinaryCases = [
+  VecAdd, VecSub, VecMul, VecAnd, VecOr, VecXor, VecBitAnd, VecBitOr, VecBitXor,
+  VecEq, VecNe, VecLt, VecLe, VecGt, VecGe, VecMax, VecMin
+];
+def VecBinaryOpcode : BangcEnum<"VecBinaryOpcode", "binary vector instruction",
+                                VectorBinaryCases>;
+def VecScalarOpcode : BangcEnum<"VecScalarOpcode", "vector-scalar instruction",
+    !listconcat(VectorBinaryCases, [VecArithmeticShiftRight, VecShiftLeft])>;
+def VecBinaryOpcodeAttr : EnumAttr<BangcSrc_Dialect, VecBinaryOpcode, "vec_binary_opcode">;
+def VecScalarOpcodeAttr : EnumAttr<BangcSrc_Dialect, VecScalarOpcode, "vec_scalar_opcode">;
+
+def VecCastI32ToU8 : I32EnumAttrCase<"I32ToU8", 0, "i32_to_u8">;
+def VecCastI32ToF32 : I32EnumAttrCase<"I32ToF32", 1, "i32_to_f32">;
+def VecCastF32ToF16IEEE : I32EnumAttrCase<"F32ToF16IEEE", 2, "f32_to_f16_ieee">;
+def VecCastF32ToF16 : I32EnumAttrCase<"F32ToF16", 3, "f32_to_f16">;
+def VecCastF16ToF32 : I32EnumAttrCase<"F16ToF32", 4, "f16_to_f32">;
+
+def VecCastKind : BangcEnum<"VecCastKind", "vector conversion instruction",
+    [VecCastI32ToU8, VecCastI32ToF32, VecCastF32ToF16IEEE, VecCastF32ToF16, VecCastF16ToF32]>;
+def VecCastKindAttr : EnumAttr<BangcSrc_Dialect, VecCastKind, "vec_cast_kind">;
 
 def ErfcOp : Op<BangcSrc_Dialect, "erfc", [Pure]> {
   let arguments = (ins TypeOrContainer<F32, "f32 scalar or tile">:$input);
@@ -280,13 +329,13 @@ def AtomicAddOp : BangcOp<"atomic_add",
 def VecBinaryOp : BangcOp<"vec_binary",
                           [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$lhs, AnyMemRef:$rhs,
-                       I64:$lanes, StrAttr:$op);
+                       I64:$lanes, VecBinaryOpcodeAttr:$op);
 }
 
 def VecScalarOp : BangcOp<"vec_scalar",
                           [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, AnyType:$scalar,
-                       I64:$lanes, StrAttr:$op);
+                       I64:$lanes, VecScalarOpcodeAttr:$op);
 }
 
 def VecHalfRnOp : BangcOp<"vec_half_rn"> {
@@ -309,7 +358,7 @@ def LocalApplyOp : BangcOp<"local_apply",
 def VecCastOp : BangcOp<"vec_cast",
                         [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, I64:$lanes,
-                       StrAttr:$kind);
+                       VecCastKindAttr:$kind);
 }
 
 def MaskZeroB16Op : BangcOp<"mask_zero_b16", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {

@@ -15,8 +15,19 @@
 #include <numeric>
 #include <set>
 
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
+using intentdsl::bangc_src::VecBinaryOp;
+using intentdsl::bangc_src::VecScalarOp;
+using intentdsl::bangc_src::VecCastOp;
+using intentdsl::bangc_src::VecBinaryOpcode;
+using intentdsl::bangc_src::symbolizeVecBinaryOpcode;
+using intentdsl::bangc_src::VecScalarOpcode;
+using intentdsl::bangc_src::symbolizeVecScalarOpcode;
+using intentdsl::bangc_src::VecCastKind;
 using namespace compilerinfra;
 
 llvm::Error describeRowArtifact(func::FuncOp fn, llvm::raw_pwrite_stream &out) {
@@ -1780,10 +1791,8 @@ struct RowLowerer {
                      {b.getNamedAttr("pred_code", b.getI32IntegerAttr(2)),
                       b.getNamedAttr("rhs_is_vec", b.getBoolAttr(false))},
                      "ieee-vec-cmpf");
-              makeOp("vec_scalar", {mask, mask, cI32(-1), lanes}, {},
-                     {b.getNamedAttr("op", b.getStringAttr("mul"))});
-              makeOp("vec_cast", {dst, mask, lanes}, {},
-                     {b.getNamedAttr("kind", b.getStringAttr("i32_to_u8"))});
+              b.create<VecScalarOp>(loc, mask, mask, cI32(-1), lanes, VecScalarOpcode::Mul);
+              b.create<VecCastOp>(loc, dst, mask, lanes, VecCastKind::I32ToU8);
               continue;
             }
             if (n == "select" && dstElem.isF16() &&
@@ -1812,14 +1821,11 @@ struct RowLowerer {
               Value a = getVal(gt->getOperand(0)),
                     c = getVal(gt->getOperand(1));
               if (r0 == 2 && r1 == 2)
-                makeOp("vec_binary", {dst, a, c, lanes}, {},
-                       {b.getNamedAttr("op", b.getStringAttr("gt"))});
+                b.create<VecBinaryOp>(loc, dst, a, c, lanes, VecBinaryOpcode::Gt);
               else if (r0 == 2 && r1 == 0)
-                makeOp("vec_scalar", {dst, a, c, lanes}, {},
-                       {b.getNamedAttr("op", b.getStringAttr("gt"))});
+                b.create<VecScalarOp>(loc, dst, a, c, lanes, VecScalarOpcode::Gt);
               else
-                makeOp("vec_scalar", {dst, c, a, lanes}, {},
-                       {b.getNamedAttr("op", b.getStringAttr("lt"))});
+                b.create<VecScalarOp>(loc, dst, c, a, lanes, VecScalarOpcode::Lt);
               continue;
             }
 
@@ -1957,8 +1963,7 @@ struct RowLowerer {
                           storeAt(panel, k, loadAt(sPtr, cI64(0)));
                         });
                       });
-                  makeOp("vec_binary", {dst, dst, panel, lanes}, {},
-                         {b.getNamedAttr("op", b.getStringAttr("add"))});
+                  b.create<VecBinaryOp>(loc, dst, dst, panel, lanes, VecBinaryOpcode::Add);
                 });
               }
               continue;
@@ -2023,8 +2028,7 @@ struct RowLowerer {
                     });
                 forLoop(cI64(0), cnt, cI64(1), [&](Value h) {
                   Value pSlice = makeAddr(panel, {h}, {symP}, 1);
-                  makeOp("vec_binary", {dst, dst, pSlice, lanes}, {},
-                         {b.getNamedAttr("op", b.getStringAttr("add"))});
+                  b.create<VecBinaryOp>(loc, dst, dst, pSlice, lanes, VecBinaryOpcode::Add);
                 });
               });
               continue;
@@ -2242,8 +2246,8 @@ struct RowLowerer {
                                : Type{};
             if (n == "cast" && in0Elem.isInteger(32) && dstElem.isF32() &&
                 rankOf(inst.getOperand(0).getType()) == 2) {
-              makeOp("vec_cast", {dst, getVal(inst.getOperand(0)), lanes}, {},
-                     {b.getNamedAttr("kind", b.getStringAttr("i32_to_f32"))});
+              b.create<VecCastOp>(loc, dst, getVal(inst.getOperand(0)), lanes,
+                                       VecCastKind::I32ToF32);
               continue;
             }
             if ((n == "xor" || n == "and" || n == "shl" || n == "shr") &&
@@ -2251,23 +2255,22 @@ struct RowLowerer {
                 rankOf(inst.getOperand(0).getType()) == 2) {
               int rhs = rankOf(inst.getOperand(1).getType());
               if ((n == "xor" || n == "and") && (rhs == 0 || rhs == 2)) {
-                makeOp(
-                    rhs ? "vec_binary" : "vec_scalar",
-                    {dst, getVal(inst.getOperand(0)),
-                     getVal(inst.getOperand(1)), lanes},
-                    {},
-                    {b.getNamedAttr(
-                        "op", b.getStringAttr(n == "xor" ? "bxor" : "band"))});
+                Value lhs = getVal(inst.getOperand(0));
+                Value operand = getVal(inst.getOperand(1));
+                if (rhs)
+                  b.create<VecBinaryOp>(
+                      loc, dst, lhs, operand, lanes,
+                      n == "xor" ? VecBinaryOpcode::BitXor : VecBinaryOpcode::BitAnd);
+                else
+                  b.create<VecScalarOp>(
+                      loc, dst, lhs, operand, lanes,
+                      n == "xor" ? VecScalarOpcode::BitXor : VecScalarOpcode::BitAnd);
                 continue;
               }
               if ((n == "shr" || n == "shl") && rhs == 0) {
-                makeOp(
-                    "vec_scalar",
-                    {dst, getVal(inst.getOperand(0)),
-                     getVal(inst.getOperand(1)), lanes},
-                    {},
-                    {b.getNamedAttr(
-                        "op", b.getStringAttr(n == "shr" ? "ashr" : "shl"))});
+                b.create<VecScalarOp>(loc, dst, getVal(inst.getOperand(0)),
+                                           getVal(inst.getOperand(1)), lanes,
+                                           n == "shr" ? VecScalarOpcode::ArithmeticShiftRight : VecScalarOpcode::ShiftLeft);
                 continue;
               }
             }
@@ -2317,11 +2320,8 @@ struct RowLowerer {
                 makeOp("vec_half_rn", {dst, getVal(inst.getOperand(0)), lanes},
                        {}, {}, "ieee-half-rn");
               else
-                makeOp("vec_cast", {dst, getVal(inst.getOperand(0)), lanes}, {},
-                       {b.getNamedAttr("kind",
-                                       b.getStringAttr(dstElem.isF16()
-                                                           ? "f32_to_f16"
-                                                           : "f16_to_f32"))});
+                b.create<VecCastOp>(loc, dst, getVal(inst.getOperand(0)), lanes,
+                                         dstElem.isF16() ? VecCastKind::F32ToF16 : VecCastKind::F16ToF32);
               continue;
             }
             if (n == "exp" && dstElem.isF32() &&
@@ -2421,10 +2421,8 @@ struct RowLowerer {
                   int e;
                   float f = fa.getValueAsDouble();
                   if (std::frexp(f, &e) == 0.5f && e >= -94 && e <= 126) {
-                    makeOp("vec_scalar",
-                           {dst, getVal(inst.getOperand(0)), cF32(1.0f / f),
-                            lanes},
-                           {}, {b.getNamedAttr("op", b.getStringAttr("mul"))});
+                    b.create<VecScalarOp>(loc, dst, getVal(inst.getOperand(0)), cF32(1.0f / f),
+                                               lanes, VecScalarOpcode::Mul);
                     continue;
                   }
                 }
@@ -2523,24 +2521,21 @@ struct RowLowerer {
               int r0 = rankOf(inst.getOperand(0).getType());
               int r1 = rankOf(inst.getOperand(1).getType());
               if (r0 == 2 && r1 == 2) {
-                makeOp("vec_binary",
-                       {dst, getVal(inst.getOperand(0)),
-                        getVal(inst.getOperand(1)), lanes},
-                       {}, {b.getNamedAttr("op", b.getStringAttr(n))});
+                b.create<VecBinaryOp>(loc, dst, getVal(inst.getOperand(0)),
+                                           getVal(inst.getOperand(1)), lanes,
+                                           *symbolizeVecBinaryOpcode(n));
                 continue;
               }
               if (r0 == 2 && r1 == 0) {
-                makeOp("vec_scalar",
-                       {dst, getVal(inst.getOperand(0)),
-                        getVal(inst.getOperand(1)), lanes},
-                       {}, {b.getNamedAttr("op", b.getStringAttr(n))});
+                b.create<VecScalarOp>(loc, dst, getVal(inst.getOperand(0)),
+                                           getVal(inst.getOperand(1)), lanes,
+                                           *symbolizeVecScalarOpcode(n));
                 continue;
               }
               if (r0 == 0 && r1 == 2 && (n == "add" || n == "mul")) {
-                makeOp("vec_scalar",
-                       {dst, getVal(inst.getOperand(1)),
-                        getVal(inst.getOperand(0)), lanes},
-                       {}, {b.getNamedAttr("op", b.getStringAttr(n))});
+                b.create<VecScalarOp>(loc, dst, getVal(inst.getOperand(1)),
+                                           getVal(inst.getOperand(0)), lanes,
+                                           *symbolizeVecScalarOpcode(n));
                 continue;
               }
               if (r0 == 0 && r1 == 2 && n == "sub") {
@@ -2550,12 +2545,10 @@ struct RowLowerer {
                         : dstElem.isF16()
                               ? scalarCast(cF32(-1.0f), dstElem)
                               : cI32(-1);
-                makeOp("vec_scalar",
-                       {dst, getVal(inst.getOperand(1)), negOne, lanes}, {},
-                       {b.getNamedAttr("op", b.getStringAttr("mul"))});
-                makeOp("vec_scalar",
-                       {dst, dst, getVal(inst.getOperand(0)), lanes}, {},
-                       {b.getNamedAttr("op", b.getStringAttr("add"))});
+                b.create<VecScalarOp>(loc, dst, getVal(inst.getOperand(1)), negOne, lanes,
+                                           VecScalarOpcode::Mul);
+                b.create<VecScalarOp>(loc, dst, dst, getVal(inst.getOperand(0)), lanes,
+                                           VecScalarOpcode::Add);
                 continue;
               }
               if ((r0 == 2 && r1 == 1) ||
@@ -2567,8 +2560,7 @@ struct RowLowerer {
                   Value sH = makeAddr(vecIn, {h}, {symP}, 1);
                   Value sc =
                       loadAt(rowIn, b.create<arith::AddIOp>(loc, j, h));
-                  makeOp("vec_scalar", {dH, sH, sc, rowLanes}, {},
-                         {b.getNamedAttr("op", b.getStringAttr(n))});
+                  b.create<VecScalarOp>(loc, dH, sH, sc, rowLanes, *symbolizeVecScalarOpcode(n));
                 });
                 continue;
               }

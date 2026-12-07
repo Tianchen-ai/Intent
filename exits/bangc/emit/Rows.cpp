@@ -1,4 +1,5 @@
 #include "../legalize/Rows.h"
+#include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "compilerinfra/Product.h"
 #include "intentdsl/levels/algorithm/kir/ir/Literal.h"
@@ -10,6 +11,7 @@
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
 using namespace compilerinfra;
+using namespace intentdsl::bangc_src;
 
 namespace {
 std::string ctype(Type t) {
@@ -209,8 +211,6 @@ TerminalPrinter rowPrinter() {
   });
   rules["bangc_src.atomic_add"] =
       PrintRule::format("__bang_atomic_add($0, $1, $2, (int)($3));");
-  rules["bangc_src.vec_binary"] =
-      PrintRule::format("__bang_{op}($0, $1, $2, (int)($3));");
   rules["bangc_src.mask_zero_b16"] = PrintRule::format(
       "__cn_vector_cast_u8_to_s16((int)($4), $1, $2); "
       "__bang_mul_scalar($1,$1,(short)-1,(int)($4)); "
@@ -623,12 +623,22 @@ TerminalPrinter rowPrinter() {
                return llvm::Error::success();
              });
 
+  enterLocal("bangc_src.vec_binary",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               auto opcode = view.attrOfType<VecBinaryOpcodeAttr>("op").getValue();
+               c.line("__bang_" + stringifyVecBinaryOpcode(opcode) + "(" +
+                      view.operand(0) + ", " + view.operand(1) + ", " +
+                      view.operand(2) + ", (int)(" + view.operand(3) + "));");
+               return llvm::Error::success();
+             });
+
   enterLocal("bangc_src.vec_scalar",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto k = view.attrOfType<StringAttr>("op").getValue();
+               auto opcode = view.attrOfType<VecScalarOpcodeAttr>("op").getValue();
                auto sc = view.operand(2).str();
-               if (k == "ashr" || k == "shl") {
-                 auto fn = k == "ashr"
+               if (opcode == VecScalarOpcode::ArithmeticShiftRight ||
+                   opcode == VecScalarOpcode::ShiftLeft) {
+                 auto fn = opcode == VecScalarOpcode::ArithmeticShiftRight
                                ? "__cn_vector_shift_right_arithmetic_scalar_s32"
                                : "__cn_vector_shift_left_scalar_s32";
                  c.line(std::string(fn) + "((int)(" + view.operand(3).str() +
@@ -636,8 +646,9 @@ TerminalPrinter rowPrinter() {
                         view.operand(1).str() + "," + sc + ");");
                  return llvm::Error::success();
                }
-               std::string fnName = (k == "sub") ? "add" : k.str();
-               std::string scExpr = (k == "sub") ? "-(" + sc + ")" : sc;
+               bool subtract = opcode == VecScalarOpcode::Sub;
+               StringRef fnName = subtract ? "add" : stringifyVecScalarOpcode(opcode);
+               std::string scExpr = subtract ? "-(" + sc + ")" : sc;
                c.line("__bang_" + fnName + "_scalar(" + view.operand(0).str() +
                       ", " + view.operand(1).str() + ", " + scExpr + ", (int)(" +
                       view.operand(3).str() + "));");
@@ -646,27 +657,28 @@ TerminalPrinter rowPrinter() {
 
   enterLocal("bangc_src.vec_cast",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto k = view.attrOfType<StringAttr>("kind").getValue();
-               if (k == "i32_to_u8") {
+               auto kind = view.attrOfType<VecCastKindAttr>("kind").getValue();
+               if (kind == VecCastKind::I32ToU8) {
                  c.line("__cn_vector_cast_s32_to_u8((int)(" +
                         view.operand(2).str() + ")," + view.operand(0).str() +
                         "," + view.operand(1).str() + ");");
                  return llvm::Error::success();
                }
-               if (k == "i32_to_f32") {
+               if (kind == VecCastKind::I32ToF32) {
                  c.line("__bang_int322float(" + view.operand(0).str() + "," +
                         view.operand(1).str() + ",(int)(" +
                         view.operand(2).str() + "),0);");
                  return llvm::Error::success();
                }
-               if (k == "f32_to_f16_ieee") {
+               if (kind == VecCastKind::F32ToF16IEEE) {
                  c.line("__cn_vector_cast_f32_to_f16_rn((int)(" +
                         view.operand(2).str() + "), " + view.operand(0).str() +
                         ", " + view.operand(1).str() + ");");
                  return llvm::Error::success();
                }
-               std::string fnName = k == "f32_to_f16" ? "__bang_float2half_rn"
-                                                      : "__bang_half2float";
+               std::string fnName = kind == VecCastKind::F32ToF16
+                                        ? "__bang_float2half_rn"
+                                        : "__bang_half2float";
                c.line(fnName + "(" + view.operand(0).str() + ", " +
                       view.operand(1).str() + ", (int)(" +
                       view.operand(2).str() + "));");
@@ -1433,18 +1445,6 @@ TerminalPrinter rowPrinter() {
       "bangc_src.scalar_atomic", "kind",
       {"add", "store", "load", "compare_exchange", "exchange", "and", "or",
        "xor", "min", "max"});
-  p.allowEnumStringAttr(
-      "bangc_src.vec_binary", "op",
-      {"add", "sub", "mul", "and", "or", "xor", "band", "bor", "bxor", "eq",
-       "ne", "lt", "le", "gt", "ge", "max", "min"});
-  p.allowEnumStringAttr(
-      "bangc_src.vec_scalar", "op",
-      {"add", "sub", "mul", "and", "or", "xor", "band", "bor", "bxor", "ashr",
-       "shl", "eq", "ne", "lt", "le", "gt", "ge", "max", "min"});
-  p.allowEnumStringAttr(
-      "bangc_src.vec_cast", "kind",
-      {"i32_to_u8", "i32_to_f32", "f32_to_f16_ieee", "f32_to_f16",
-       "f16_to_f32"});
   p.allowEnumStringAttr(
       "bangc_src.scalar_math", "op",
       {"volatile_mul", "sqrt", "rsqrt", "exp", "exp2", "log", "fabs", "floor",

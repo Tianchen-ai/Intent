@@ -40,15 +40,15 @@ struct LocalScalarIntrinsic : OpConversionPattern<LocalApplyOp> {
         type != scalar.getType() ||
         !type.isInteger(32))
       return rewriter.notifyMatchFailure(op, "intrinsic requires one NRAM input and one scalar");
-    StringRef intrinsic;
+    VecScalarOpcode intrinsic;
     if constexpr (std::is_same_v<ScalarOp, arith::ShRSIOp>)
-      intrinsic = "ashr";
+      intrinsic = VecScalarOpcode::ArithmeticShiftRight;
     else if constexpr (std::is_same_v<ScalarOp, arith::AndIOp>)
-      intrinsic = "band";
+      intrinsic = VecScalarOpcode::BitAnd;
     else if constexpr (std::is_same_v<ScalarOp, arith::SubIOp>) {
       Value zero = rewriter.create<arith::ConstantIntOp>(op.getLoc(), 0, 32);
       scalar = rewriter.create<arith::SubIOp>(op.getLoc(), zero, scalar);
-      intrinsic = "add";
+      intrinsic = VecScalarOpcode::Add;
     }
     rewriter.create<VecScalarOp>(op.getLoc(), operands.getOutput(), source,
                                  scalar, operands.getLanes(), intrinsic);
@@ -75,7 +75,8 @@ struct LocalCastIntrinsic : OpConversionPattern<LocalApplyOp> {
                   : from.isF32() && to.isF16()))
       return rewriter.notifyMatchFailure(op, "no native strip conversion for these types or lane count");
     rewriter.create<VecCastOp>(op.getLoc(), dst, source, operands.getLanes(),
-                               fromInt ? "i32_to_f32" : "f32_to_f16_ieee");
+                               fromInt ? VecCastKind::I32ToF32
+                                       : VecCastKind::F32ToF16IEEE);
     rewriter.eraseOp(op);
     return success();
   }
@@ -98,21 +99,24 @@ struct LocalFloatBinary : OpConversionPattern<LocalApplyOp> {
     if (!lhsPanel && !rhsPanel)
       return rewriter.notifyMatchFailure(op, "vector binary requires an NRAM input");
     constexpr bool subtract = std::is_same_v<ScalarOp, arith::SubFOp>;
-    StringRef kind = subtract ? "sub" : std::is_same_v<ScalarOp, arith::AddFOp>
-                                           ? "add"
-                                           : "mul";
+    constexpr bool add = std::is_same_v<ScalarOp, arith::AddFOp>;
     auto loc = op.getLoc();
     Value output = operands.getOutput(), lanes = operands.getLanes();
     if (lhsPanel && rhsPanel) {
+      auto kind = subtract ? VecBinaryOpcode::Sub
+                           : add ? VecBinaryOpcode::Add : VecBinaryOpcode::Mul;
       rewriter.create<VecBinaryOp>(loc, output, lhs, rhs, lanes, kind);
     } else {
+      auto kind = subtract ? VecScalarOpcode::Sub
+                           : add ? VecScalarOpcode::Add : VecScalarOpcode::Mul;
       Value panel = lhsPanel ? lhs : rhs, scalar = lhsPanel ? rhs : lhs;
       if (subtract && !lhsPanel) {
         auto minusOne = rewriter.create<arith::ConstantFloatOp>(
             loc, llvm::APFloat(-1.0f), rewriter.getF32Type());
-        rewriter.create<VecScalarOp>(loc, output, panel, minusOne, lanes, "mul");
+        rewriter.create<VecScalarOp>(loc, output, panel, minusOne, lanes,
+                                     VecScalarOpcode::Mul);
         panel = output;
-        kind = "add";
+        kind = VecScalarOpcode::Add;
       }
       rewriter.create<VecScalarOp>(loc, output, panel, scalar, lanes, kind);
     }
@@ -232,7 +236,7 @@ struct LocalPanelCast : OpConversionPattern<LocalApplyOp> {
       return b.notifyMatchFailure(op, "requires fp16 or bf16 panel conversion");
     if (narrow.isF16()) {
       b.create<VecCastOp>(op.getLoc(), args.getOutput(), source, args.getLanes(),
-                           widening ? "f16_to_f32" : "f32_to_f16");
+                           widening ? VecCastKind::F16ToF32 : VecCastKind::F32ToF16);
     } else {
       constexpr StringLiteral implementation = "exits/bangc::bf16-tile-convert";
       if (auto error = profile.checkImplementation(implementation))
