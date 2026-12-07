@@ -10,6 +10,8 @@ void addressOptimization(compilerinfra::Unit &);
 void localApplyPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 void panelContractPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 void panelReducePatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
+void bindPatternRuntimeSource(mlir::RewriterBase &, mlir::Operation &,
+                              const compilerinfra::TargetProfile &, llvm::StringRef);
 void emitPanelReduction(mlir::OpBuilder &, mlir::Operation &combiner,
                         mlir::Value output, mlir::Value scratch, mlir::Value input,
                         mlir::Value rows, mlir::Value pitch, mlir::Value live,
@@ -25,7 +27,9 @@ void emitPanelContract(mlir::OpBuilder &, mlir::Location, mlir::Value output,
                        bool accumulate, bool guarded);
 void emitLocalApply(mlir::OpBuilder &, mlir::Operation &scalar,
                     mlir::Value output, mlir::Value lanes, bool full,
-                    mlir::ValueRange inputs, llvm::ArrayRef<int64_t> indexed = {});
+                    mlir::ValueRange inputs, llvm::ArrayRef<int64_t> indexed = {},
+                    mlir::Value scratch = {}, mlir::Value live = {},
+                    llvm::ArrayRef<int64_t> inputDivisors = {});
 mlir::Value emitSignedFloorDiv(mlir::OpBuilder &, mlir::Location,
                                mlir::Value lhs, mlir::Value rhs);
 void legalizeAddressing(mlir::OpPassManager &);

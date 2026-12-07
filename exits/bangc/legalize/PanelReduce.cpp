@@ -35,22 +35,7 @@ struct PoolPanel : OpConversionPattern<PanelReduceOp> {
         args.getRows(), args.getPitch(), args.getLive(), b.getStringAttr(algebra),
         b.getStringAttr("full"));
     row->setAttr("ci.implementation", b.getStringAttr(implementation));
-    auto entry = profile.implementations.find(implementation.str());
-    if (entry->second.source == ImplementationSource::Runtime) {
-      Block &sources = op->getParentOfType<OrderedProgramOp>().getSources().front();
-      bool declared = llvm::any_of(sources.getOps<RuntimeSourceOp>(),
-          [&](RuntimeSourceOp source) {
-            auto binding = profile.implementations.find(source.getImplementation().str());
-            return binding != profile.implementations.end() &&
-                   binding->second.resource == entry->second.resource;
-          });
-      if (!declared) {
-        OpBuilder::InsertionGuard guard(b);
-        b.setInsertionPointToEnd(&sources);
-        b.create<RuntimeSourceOp>(op.getLoc(),
-                                  FlatSymbolRefAttr::get(b.getContext(), implementation));
-      }
-    }
+    bindPatternRuntimeSource(b, *op, profile, implementation);
     b.eraseOp(op);
     return success();
   }
@@ -160,6 +145,29 @@ struct ScalarMemberFold : OpConversionPattern<PanelMemberFoldOp> {
   }
 };
 } // namespace
+
+void bindPatternRuntimeSource(RewriterBase &b, Operation &op,
+                              const TargetProfile &profile,
+                              StringRef implementation) {
+  auto entry = profile.implementations.find(implementation.str());
+  if (entry == profile.implementations.end() ||
+      entry->second.source != ImplementationSource::Runtime)
+    return;
+  auto program = op.getParentOfType<OrderedProgramOp>();
+  assert(program && "runtime panel patterns require an ordered program");
+  Block &sources = program.getSources().front();
+  auto runtimeSources = sources.getOps<RuntimeSourceOp>();
+  if (llvm::any_of(runtimeSources, [&](RuntimeSourceOp source) {
+        auto binding = profile.implementations.find(source.getImplementation().str());
+        return binding != profile.implementations.end() &&
+               binding->second.resource == entry->second.resource;
+      }))
+    return;
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPointToEnd(&sources);
+  b.create<RuntimeSourceOp>(op.getLoc(),
+                            FlatSymbolRefAttr::get(b.getContext(), implementation));
+}
 
 void emitPanelReduction(OpBuilder &b, Operation &combiner, Value output,
                         Value scratch, Value input, Value rows, Value pitch,

@@ -84,8 +84,9 @@ def PanelReduceOp : BangcOp<"panel_reduce", [SingleBlock, NoTerminator]> {
 
 // Fold a local expression over depth for each output cell. The body receives
 // the row, column, depth coordinate, and current accumulator.
-def PanelMemberFoldOp : BangcOp<"panel_member_fold", [SingleBlock]> {
-  let arguments = (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
+def PanelMemberFoldOp : BangcOp<"panel_member_fold",
+                               [SingleBlock, RecursiveMemoryEffects]> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$output,
                        I64:$rows, I64:$pitch, I64:$columns, I64:$depth,
                        UnitAttr:$read_initial);
   let regions = (region AnyRegion:$term);
@@ -295,10 +296,12 @@ def VecHalfRnOp : BangcOp<"vec_half_rn"> {
 // A single scalar operation over a strip. A memref input supplies one value
 // per lane, a scalar input is broadcast. The region arguments have the
 // original scalar types and its sole operation produces the stored value.
-def LocalApplyOp : BangcOp<"local_apply", [SingleBlock, NoTerminator]> {
-  let arguments = (ins AnyMemRef:$output, I64:$lanes, UnitAttr:$full,
+def LocalApplyOp : BangcOp<"local_apply",
+                          [AttrSizedOperandSegments, SingleBlock, NoTerminator]> {
+  let arguments = (ins AnyMemRef:$output, I64:$lanes, I64:$live, UnitAttr:$full,
                        OptionalAttr<DenseI64ArrayAttr>:$indexed_inputs,
-                       Variadic<AnyType>:$inputs);
+                       OptionalAttr<DenseI64ArrayAttr>:$input_divisors,
+                       Optional<AnyMemRef>:$scratch, Variadic<AnyType>:$inputs);
   let regions = (region AnyRegion:$body);
   let hasVerifier = 1;
 }

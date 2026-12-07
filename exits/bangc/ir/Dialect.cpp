@@ -461,6 +461,8 @@ LogicalResult LocalApplyOp::verify() {
   };
   if (!hasMemSpace(getOutput(), 1) || getBody().empty())
     return emitOpError("requires an NRAM output and a scalar body");
+  if (getScratch() && !hasMemSpace(getScratch(), 1))
+    return emitOpError("requires NRAM scratch");
   Block &body = getBody().front();
   if (!llvm::hasSingleElement(body) || body.getNumArguments() != getInputs().size())
     return emitOpError("requires one scalar operation with arguments matching inputs");
@@ -477,6 +479,13 @@ LogicalResult LocalApplyOp::verify() {
       if (i < 0 || uint64_t(i) >= getInputs().size() ||
           !getInputs()[i].getType().isInteger(64))
         return emitOpError("indexed input must refer to an i64 base");
+  if (auto divisors = getInputDivisorsAttr()) {
+    if (divisors.size() != getInputs().size())
+      return emitOpError("input divisors must match input count");
+    for (auto [input, divisor] : llvm::zip_equal(getInputs(), divisors.asArrayRef()))
+      if (divisor <= 0 || (divisor > 1 && !isa<MemRefType>(input.getType())))
+        return emitOpError("a group divisor must address an NRAM input");
+  }
   if (llvm::any_of(scalar.getOperands(), [&](Value operand) {
         auto arg = dyn_cast<BlockArgument>(operand);
         return !arg || arg.getOwner() != &body;

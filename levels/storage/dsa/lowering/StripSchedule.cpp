@@ -56,7 +56,7 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
   };
 
   // Skip strips only when the padding is an identity for every carry update.
-  auto causalPadOf = [&](Value v) -> Value {
+  auto prefixPadding = [&](Value v) -> Value {
     Operation *d = v.getDefiningOp();
     if (!d || !d->hasAttr("dsa.prefix_restricted"))
       return Value{};
@@ -66,32 +66,32 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
       return sel.getFalseValue();
     return Value{};
   };
-  bool canTrimCausal = true;
+  bool trimEmptyPrefix = true;
   for (unsigned k = 0; k < loop.getNumResults(); ++k) {
     Value iterV = loop.getRegionIterArgs()[k];
     Operation *comb = yieldOp->getOperand(k).getDefiningOp();
     Value rhs = comb->getOperand(0) == iterV ? comb->getOperand(1)
                                              : comb->getOperand(0);
     if (!isa<RankedTensorType>(iterV.getType())) {
-      Value pad = causalPadOf(rhs);
+      Value pad = prefixPadding(rhs);
       if (!((isa<arith::MaxNumFOp>(comb) && isNegInfVal(pad)) ||
             (isa<arith::AddFOp>(comb) && isZeroVal(pad))))
-        canTrimCausal = false;
+        trimEmptyPrefix = false;
     } else if (auto mul = rhs.getDefiningOp<arith::MulFOp>();
                mul && isa<arith::AddFOp>(comb)) {
       bool okW = false;
       for (Value u : mul->getOperands()) {
         Value base = panelSource(u);
         if (auto tr = base.getDefiningOp<arith::TruncFOp>()) {
-          Value pad = causalPadOf(tr.getIn());
+          Value pad = prefixPadding(tr.getIn());
           if (pad && isZeroVal(pad))
             okW = true;
         }
       }
       if (!okW)
-        canTrimCausal = false;
+        trimEmptyPrefix = false;
     } else {
-      canTrimCausal = false;
+      trimEmptyPrefix = false;
     }
   }
 
@@ -104,8 +104,8 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
       !field(loop, "dsa.paged_bounds", paged ? b.getUnitAttr() : UnitAttr{}) ||
       !field(loop, "dsa.window_bounds",
              hasWindow ? b.getUnitAttr() : UnitAttr{}) ||
-      !field(loop, "dsa.trim_causal",
-             canTrimCausal ? b.getUnitAttr() : UnitAttr{}))
+      !field(loop, "dsa.trim_prefix",
+             trimEmptyPrefix ? b.getUnitAttr() : UnitAttr{}))
     return loop.emitError("inconsistent folded strip iteration range");
   return success();
 }

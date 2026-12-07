@@ -477,9 +477,9 @@ struct OrderedLowerer {
     return Value{};
   }
 
-  // Lower cooperative panel fold ("panel-fold") op-by-op from DSA-assigned
-  // per-value roles and live-interval NRAM offsets (no whole-algorithm matching).
-  LogicalResult lowerPanelFold() {
+  // Materialize the owner/strip loops, buffer views, DMA and dependency fences.
+  // Local computations are legalized at bangc@callable.
+  LogicalResult materializePanelSchedule() {
     auto &bb = space.getRegion(0).front();
     int64_t tile = space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
     int64_t owners = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch")[0];
@@ -688,27 +688,6 @@ struct OrderedLowerer {
       }
     };
 
-    auto narrowPanel = [&](Value dstHalf, Value srcF32, int64_t count) {
-      if (halfTy.isBF16())
-        makeOp("bf16_tile",
-               {dstHalf, srcF32, magScratch, cI64(count), cI64(count)}, {},
-               {b.getNamedAttr("mode", b.getStringAttr("narrow"))},
-               "bf16-tile-convert");
-      else
-        makeOp("vec_cast", {dstHalf, srcF32, cI64(count)}, {},
-               {b.getNamedAttr("kind", b.getStringAttr("f32_to_f16"))});
-    };
-
-    auto widenPanel = [&](Value dstF32, Value srcHalf, int64_t count) {
-      if (halfTy.isBF16())
-        makeOp("bf16_tile", {dstF32, srcHalf, cI64(count), cI64(count)}, {},
-               {b.getNamedAttr("mode", b.getStringAttr("widen"))},
-               "bf16-tile-convert");
-      else
-        makeOp("vec_cast", {dstF32, srcHalf, cI64(count)}, {},
-               {b.getNamedAttr("kind", b.getStringAttr("f16_to_f32"))});
-    };
-
     unsigned rowAxis =
         space.getAttrOfType<IntegerAttr>("dsa.panel_axis").getInt();
     Value rowArg = bb.getArgument(rowAxis);
@@ -729,7 +708,7 @@ struct OrderedLowerer {
               llvm::DenseMap<Value, int64_t> panelFeat;
               llvm::DenseMap<Value, Value> transposed;
               llvm::DenseSet<Value> ownerScalars;
-              llvm::DenseSet<Value> causalMaskedStrips;
+              llvm::DenseSet<Value> prefixPaddedStrips;
               llvm::DenseSet<Value> windowZeroedStrips;
               bool curLoopHasWindow = false;
               Value curStripT0;
@@ -823,33 +802,19 @@ struct OrderedLowerer {
                   return makeAddr(panel, {r}, {cI64(S)}, 1);
                 };
                 if (isa<math::ExpOp, math::Exp2Op>(eop)) {
-                  bool isExp2 = isa<math::Exp2Op>(eop);
-                  bool afn = compilerinfra::hasFastMath(
-                      &eop, arith::FastMathFlags::afn, profile.numerical);
-                  StringRef expOp =
-                      afn ? (isExp2 ? "row_exp2_afn" : "row_exp_afn")
-                          : (isExp2 ? "row_exp2" : "row_exp");
-                  StringRef expImpl =
-                      afn ? (isExp2 ? "approximate-exp2" : "approximate-exp")
-                          : (isExp2 ? "exp2-u10" : "exp-u10");
-                  SmallVector<NamedAttribute> expAttrs;
-                  if (afn)
-                    expAttrs.push_back(b.getNamedAttr(
-                        "fastmath",
-                        arith::FastMathFlagsAttr::get(
-                            b.getContext(),
-                            compilerinfra::effectiveFastMath(
-                                &eop, profile.numerical.defaultFastMath))));
                   Value srcSlot = slotEnv.lookup(eop.getOperand(0));
+                  auto applyExp = [&](Value dst, Value scratch, Value input,
+                                      Value active, Value lanes) {
+                    emitLocalApply(b, eop, dst, lanes, active == lanes, {input},
+                                   {}, scratch, active);
+                  };
                   auto emitOne = [&](Value r, Value cnt) {
                     ifThen(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt,
                                                    cnt, cI64(0)),
                            [&]() {
                              Value dR = rowSlice(dstSlot, r);
                              Value sR = rowSlice(srcSlot, r);
-                             makeOp(expOp,
-                                    {dR, reduceScratch, sR, cnt, cI64(S)}, {},
-                                    expAttrs, expImpl);
+                             applyExp(dR, reduceScratch, sR, cnt, cI64(S));
                            });
                   };
                   if (singleRow) {
@@ -860,10 +825,8 @@ struct OrderedLowerer {
                     ifThenElse(
                         curFullWinStrip, {},
                         [&]() {
-                          makeOp(expOp,
-                                 {dstSlot, panelWork, srcSlot, cI64(M * S),
-                                  cI64(M * S)},
-                                 {}, expAttrs, expImpl);
+                          applyExp(dstSlot, panelWork, srcSlot, cI64(M * S),
+                                   cI64(M * S));
                         },
                         [&]() {
                           memcpy1D(panelScratch2, srcSlot, cI64(M * S),
@@ -892,20 +855,16 @@ struct OrderedLowerer {
                             });
                           });
                           sync("all");
-                          makeOp(expOp,
-                                 {dstSlot, panelWork, panelScratch2,
-                                  cI64(M * S), cI64(M * S)},
-                                 {}, expAttrs, expImpl);
+                          applyExp(dstSlot, panelWork, panelScratch2,
+                                   cI64(M * S), cI64(M * S));
                         });
                     windowZeroedStrips.insert(eop.getResult(0));
                   } else {
                     ifThenElse(
                         curFullWinStrip, {},
                         [&]() {
-                          makeOp(expOp,
-                                 {dstSlot, panelWork, srcSlot, cI64(M * S),
-                                  cI64(M * S)},
-                                 {}, expAttrs, expImpl);
+                          applyExp(dstSlot, panelWork, srcSlot, cI64(M * S),
+                                   cI64(M * S));
                         },
                         [&]() {
                           forLoop(cI64(0), cI64(M), cI64(1),
@@ -1027,7 +986,7 @@ struct OrderedLowerer {
                   Value src = slotEnv.lookup(op.getOperand(0));
                   int64_t F = panelFeat.lookup(op.getOperand(0));
                   Value dst = slotAt(&op, 0, b.getF32Type());
-                  widenPanel(dst, src, M * F);
+                  emitLocalApply(b, op, dst, cI64(M * F), true, {src}, {}, magScratch);
                   sync("compute");
                   slotEnv[op.getResult(0)] = dst;
                   panelFeat[op.getResult(0)] = F;
@@ -1074,7 +1033,7 @@ struct OrderedLowerer {
                   Value src = slotEnv.lookup(op.getOperand(0));
                   int64_t F = panelFeat.lookup(op.getOperand(0));
                   Value dst = slotAt(&op, 0, halfTy);
-                  narrowPanel(dst, src, M * F);
+                  emitLocalApply(b, op, dst, cI64(M * F), true, {src}, {}, magScratch);
                   sync("compute");
                   slotEnv[op.getResult(0)] = dst;
                   panelFeat[op.getResult(0)] = F;
@@ -1172,11 +1131,11 @@ struct OrderedLowerer {
                   }
 
                   // Check whether every carry update in this loop is identity-padded
-                  // past the causal diagonal so strips t0 >= rowBase + M are no-ops.
-                  bool canTrimCausal = op.hasAttr("dsa.trim_causal");
+                  // past the active prefix, so later strips cannot update a carry.
+                  bool trimEmptyPrefix = op.hasAttr("dsa.trim_prefix");
                   Value tStart = cI64(0);
                   Value tokLimit =
-                      canTrimCausal
+                      trimEmptyPrefix
                           ? b.create<arith::MinSIOp>(
                                  loc,
                                  b.create<arith::AddIOp>(loc, rowBase, cI64(M)),
@@ -1245,7 +1204,7 @@ struct OrderedLowerer {
                     tStart = bound(loop.getLowerBound());
                     tokLimit = bound(loop.getUpperBound());
                   }
-                  auto causalLive = [&](Value r, Value t0, Value nt) {
+                  auto prefixLive = [&](Value r, Value t0, Value nt) {
                     return b.create<arith::MinSIOp>(
                         loc,
                         b.create<arith::MaxSIOp>(
@@ -1284,7 +1243,7 @@ struct OrderedLowerer {
                     } else {
                       curFullWinStrip = fullNt;
                     }
-                    Value fullCausalStrip = b.create<arith::AndIOp>(
+                    Value fullPrefixStrip = b.create<arith::AndIOp>(
                         loc, fullNt,
                         b.create<arith::CmpIOp>(
                             loc, arith::CmpIPredicate::sle,
@@ -1319,6 +1278,21 @@ struct OrderedLowerer {
                         Operation &producer = *value.getDefiningOp();
                         if (producer.getName().stripDialect() == "lane_splat")
                           return values[value] = self(self, producer.getOperand(0));
+                        if (auto branch = dyn_cast<scf::IfOp>(producer)) {
+                          Value condition = self(self, branch.getCondition());
+                          auto yield = [&](scf::YieldOp source) {
+                            auto captured = values;
+                            Value result = self(self, source.getOperand(0));
+                            b.create<scf::YieldOp>(loc, result);
+                            values = std::move(captured);
+                          };
+                          auto lowered = ifThenElse(
+                              condition, {value.getType()},
+                              [&] { yield(branch.thenYield()); },
+                              [&] { yield(branch.elseYield()); },
+                              /*autoYield=*/false);
+                          return values[value] = lowered.getResult(0);
+                        }
                         if (!isa<ShapedType>(value.getType())) {
                           for (Value operand : producer.getOperands())
                             self(self, operand);
@@ -1383,16 +1357,11 @@ struct OrderedLowerer {
                             };
                             Value rhs =
                                 makeAddr(slotEnv.lookup(bop.getOperand(1)), {r},
-                                         {cI64(1)}, 2);
-                            makeOp(
-                                "vec_div_rn",
-                                {panel(dst),
-                                 panel(slotEnv.lookup(bop.getOperand(0))), rhs,
-                                 slotAt(&bop, 1, b.getF32Type()), members,
-                                 cI64(S)},
-                                {},
-                                {b.getNamedAttr("mode", b.getStringAttr("vg"))},
-                                "ieee-div-rn-vg");
+                                         {cI64(1)}, 1);
+                            emitLocalApply(
+                                b, bop, panel(dst), cI64(division.getInt() * S), true,
+                                {panel(slotEnv.lookup(bop.getOperand(0))), rhs}, {},
+                                slotAt(&bop, 1, b.getF32Type()), {}, {1, S});
                             sync("compute");
                           });
                           slotEnv[bop.getResult(0)] = dst;
@@ -1406,9 +1375,11 @@ struct OrderedLowerer {
                           };
                           auto d = ptr(dst);
                           if (division) {
-                            makeOp("vec_div_rn", {d,ptr(slotEnv.lookup(bop.getOperand(0))),
-                                scalar(bop.getOperand(1)),slotAt(&bop,1,b.getF32Type()),cI64(S),cI64(S)},
-                                {},{b.getNamedAttr("mode",b.getStringAttr("vs"))},"ieee-div-rn-vs");
+                            emitLocalApply(
+                                b, bop, d, cI64(S), true,
+                                {ptr(slotEnv.lookup(bop.getOperand(0))),
+                                 scalar(bop.getOperand(1))},
+                                {}, slotAt(&bop, 1, b.getF32Type()));
                             sync("compute");
                             return;
                           }
@@ -1705,6 +1676,21 @@ struct OrderedLowerer {
                         continue;
                       }
 
+                      if (offsets && !prefix && isa<scf::IfOp>(bop)) {
+                        Value dst = slotAt(&bop, 0, b.getF32Type());
+                        fillVec(dst, cI64(M * S), cF32(0.0f));
+                        sync("compute");
+                        emitPanelMemberFold(
+                            b, bop.getLoc(), dst, cI64(M), cI64(S), nt, cI64(1),
+                            /*readInitial=*/false,
+                            [&](Value row, Value token, Value, Value) {
+                              return elementAt(bop.getResult(0), row, token, cI64(0));
+                            });
+                        sync("all");
+                        slotEnv[bop.getResult(0)] = dst;
+                        continue;
+                      }
+
                       if (prefix) {
                         Value dst = slotAt(&bop, 0, b.getF32Type());
                         Value padSrc;
@@ -1719,7 +1705,7 @@ struct OrderedLowerer {
                                                    loopScalars);
 
                         ifThenElse(
-                            fullCausalStrip, {},
+                            fullPrefixStrip, {},
                             [&]() {
                               Value thenVal;
                               if (auto br = dyn_cast<scf::IfOp>(bop)) {
@@ -1751,7 +1737,7 @@ struct OrderedLowerer {
                             [&]() {
                               forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
                                 Value dRow = makeAddr(dst, {r}, {cI64(S)}, 1);
-                                Value live = causalLive(r, t0, nt);
+                                Value live = prefixLive(r, t0, nt);
                                 ifThenElse(
                                     b.create<arith::CmpIOp>(
                                         loc, arith::CmpIPredicate::sgt, live,
@@ -1802,7 +1788,7 @@ struct OrderedLowerer {
                               });
                             });
                         slotEnv[bop.getResult(0)] = dst;
-                        causalMaskedStrips.insert(bop.getResult(0));
+                        prefixPaddedStrips.insert(bop.getResult(0));
                         continue;
                       }
 
@@ -1810,7 +1796,7 @@ struct OrderedLowerer {
                         Value srcVal = bop.getOperand(0);
                         Value srcSlot = slotEnv.lookup(srcVal);
                         if (hasWindow && !windowZeroedStrips.contains(srcVal) &&
-                            !causalMaskedStrips.contains(srcVal)) {
+                            !prefixPaddedStrips.contains(srcVal)) {
                           ifThen(
                               b.create<arith::XOrIOp>(loc, curFullWinStrip,
                                                       cI1(true)),
@@ -1841,7 +1827,7 @@ struct OrderedLowerer {
                                 sync("all");
                               });
                         } else if (!windowZeroedStrips.contains(srcVal) &&
-                                   !causalMaskedStrips.contains(srcVal)) {
+                                   !prefixPaddedStrips.contains(srcVal)) {
                           ifThen(b.create<arith::CmpIOp>(
                                      loc, arith::CmpIPredicate::slt, nt,
                                      cI64(S)),
@@ -1861,7 +1847,7 @@ struct OrderedLowerer {
                                  });
                         }
                         Value dst = slotAt(&bop, 0, halfTy);
-                        narrowPanel(dst, srcSlot, M * S);
+                        emitLocalApply(b, bop, dst, cI64(M * S), true, {srcSlot}, {}, magScratch);
                         sync("compute");
                         slotEnv[bop.getResult(0)] = dst;
                         continue;
@@ -1994,7 +1980,7 @@ struct OrderedLowerer {
                         continue;
                       }
                       bool isMax = isa<arith::MaxNumFOp>(comb);
-                      bool masked = causalMaskedStrips.contains(stripV);
+                      bool masked = prefixPaddedStrips.contains(stripV);
                       bool zeroed = windowZeroedStrips.contains(stripV);
                       Value padId =
                           isMax ? cF32(-std::numeric_limits<float>::infinity())
@@ -2034,7 +2020,7 @@ struct OrderedLowerer {
                           Value fullRed =
                               masked ? b.create<arith::AndIOp>(
                                            loc, curFullWinStrip,
-                                           fullCausalStrip)
+                                           fullPrefixStrip)
                                            .getResult()
                                      : curFullWinStrip;
                           ifThenElse(
@@ -2052,7 +2038,7 @@ struct OrderedLowerer {
                                           b.create<arith::SubIOp>(
                                               loc, loadAt(loBuf, r), t0)));
                                   Value hiLim =
-                                      masked ? causalLive(r, t0, nt) : nt;
+                                      masked ? prefixLive(r, t0, nt) : nt;
                                   Value rHi = b.create<arith::MinSIOp>(
                                       loc, hiLim,
                                       b.create<arith::MaxSIOp>(
@@ -2073,7 +2059,7 @@ struct OrderedLowerer {
                               });
                         } else {
                           Value fullRed =
-                              masked ? fullCausalStrip : curFullWinStrip;
+                              masked ? fullPrefixStrip : curFullWinStrip;
                           ifThenElse(
                               fullRed, {},
                               [&]() { emitPanelReduce(stripSlot); },
@@ -2083,7 +2069,7 @@ struct OrderedLowerer {
                                 sync("io");
                                 forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
                                   Value cnt =
-                                      masked ? causalLive(r, t0, nt) : nt;
+                                      masked ? prefixLive(r, t0, nt) : nt;
                                   Value pRow = makeAddr(panelScratch2, {r},
                                                         {cI64(S)}, 1);
                                   forLoop(cnt, cI64(S), cI64(1), [&](Value j) {
@@ -2108,7 +2094,7 @@ struct OrderedLowerer {
                                   loc, cI64(0),
                                   b.create<arith::SubIOp>(
                                       loc, loadAt(loBuf, r), t0)));
-                          Value hiLim = masked ? causalLive(r, t0, nt) : nt;
+                          Value hiLim = masked ? prefixLive(r, t0, nt) : nt;
                           Value rHi = b.create<arith::MinSIOp>(
                               loc, hiLim,
                               b.create<arith::MaxSIOp>(
@@ -2155,7 +2141,7 @@ struct OrderedLowerer {
                         });
                       } else {
                         forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
-                          Value cnt = masked ? causalLive(r, t0, nt) : nt;
+                          Value cnt = masked ? prefixLive(r, t0, nt) : nt;
                           ifThen(
                               b.create<arith::CmpIOp>(
                                   loc, arith::CmpIPredicate::sgt, cnt, cI64(0)),
@@ -4852,7 +4838,7 @@ struct OrderedLowerer {
     LogicalResult st = productTile ? lowerProductTile(productTile)
                        : indexed     ? lowerIndexedRowAdd(*indexed)
                        : segGather ? lowerSegmentedRowGather(*segGather)
-                       : transfers == "panel-fold" ? lowerPanelFold()
+                       : transfers == "panel-fold" ? materializePanelSchedule()
                        : pack > 1                  ? lowerPackedStreams(pack)
                        : stencilPlan ? lowerPlaneStencil(*stencilPlan)
                                      : lowerGeneral(launchTile, privatePlan);

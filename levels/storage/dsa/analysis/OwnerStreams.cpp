@@ -377,7 +377,7 @@ OwnerStreams ownerStreams(func::FuncOp fn,
 }
 
 static std::optional<PanelFoldSupply>
-tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
+planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
              const compilerinfra::TargetProfile &p,
              llvm::DenseMap<Operation *, SmallVector<int64_t>> *opOffsets) {
   auto caps = p.services.get<LocalSupply>();
@@ -463,7 +463,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
            isMemoryEffectFree(&op);
   };
 
-  auto isCausalCond = [&](Value cond, Value iv) {
+  auto isRowPrefix = [&](Value cond, Value iv) {
     auto cmp = cond.getDefiningOp<arith::CmpIOp>();
     if (!cmp)
       return false;
@@ -527,7 +527,12 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     return M;
   };
 
-  auto checkScalarSubregion = [&](Block &subBlk) -> bool {
+  auto checkScalarSubregion = [&](Block &subBlk, bool allowStrip) -> bool {
+    auto available = [&](Value value) {
+      auto it = vals.find(value);
+      return it != vals.end() && !it->second.members &&
+             (allowStrip || !it->second.strip);
+    };
     llvm::DenseSet<Value> localOk;
     for (Operation &inOp : subBlk.without_terminator()) {
       if (!isScalarCompute(inOp))
@@ -535,8 +540,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       for (Value u : inOp.getOperands()) {
         if (u == rowArg || localOk.contains(u))
           continue;
-        auto it = vals.find(u);
-        if (it == vals.end() || (!it->second.invariant() && !it->second.ownerScalar()))
+        if (!available(u))
           return false;
       }
       localOk.insert(inOp.getResult(0));
@@ -547,8 +551,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     Value y = term->getOperand(0);
     if (y == rowArg || localOk.contains(y))
       return true;
-    auto it = vals.find(y);
-    return it != vals.end() && (it->second.invariant() || it->second.ownerScalar());
+    return available(y);
   };
 
   auto analyzeStripLoop = [&](scf::ForOp loop) -> bool {
@@ -854,7 +857,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         }
       }
 
-      if (isa<arith::CmpIOp>(bop) && isCausalCond(bop.getResult(0), iv)) {
+      if (isa<arith::CmpIOp>(bop) && isRowPrefix(bop.getResult(0), iv)) {
         vals[bop.getResult(0)] = {true, true, 0, {}};
         continue;
       }
@@ -879,25 +882,48 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
 
       if (auto br = dyn_cast<scf::IfOp>(bop)) {
         if (br.getNumResults() != 1 || !br.getResult(0).getType().isF32() ||
-            br.getElseRegion().empty() ||
-            !isCausalCond(br.getCondition(), iv))
+            br.getElseRegion().empty())
           return false;
-        for (Operation &eop : br.elseBlock()->without_terminator()) {
-          if (!isa<arith::ConstantOp>(eop))
-            return false;
-          vals[eop.getResult(0)] = {};
+        auto condition = vals.find(br.getCondition());
+        if (condition == vals.end() || condition->second.members ||
+            !checkScalarSubregion(*br.thenBlock(), /*allowStrip=*/true) ||
+            !checkScalarSubregion(*br.elseBlock(), /*allowStrip=*/true))
+          return false;
+        auto storedStrip = [&](Value value) {
+          auto it = vals.find(value);
+          return it != vals.end() && it->second.stripScalar() &&
+                 it->second.storedAs(f32);
+        };
+        Value pad = br.elseYield().getOperand(0);
+        bool uniformPad =
+            (vals.contains(pad) && vals.lookup(pad).invariant()) ||
+            isa_and_nonnull<arith::ConstantOp>(pad.getDefiningOp());
+        bool prefix = isRowPrefix(br.getCondition(), iv) && uniformPad;
+        llvm::DenseSet<Value> localStrips;
+        for (Operation &site : br.thenBlock()->without_terminator()) {
+          bool readsStrip = false;
+          for (Value operand : site.getOperands()) {
+            if (storedStrip(operand) || localStrips.contains(operand))
+              readsStrip = true;
+            else if (!vals.contains(operand) || vals.lookup(operand).strip ||
+                     !operand.getType().isF32())
+              prefix = false;
+          }
+          if (!readsStrip || !site.getResult(0).getType().isF32())
+            prefix = false;
+          localStrips.insert(site.getResult(0));
         }
-        Value padV = br.elseBlock()->getTerminator()->getOperand(0);
-        auto itPad = vals.find(padV);
-        if (itPad == vals.end() || !itPad->second.invariant())
-          return false;
-        for (Operation &inOp : br.thenBlock()->without_terminator())
-          if (!allocateStripValue(inOp))
-            return false;
-        Value thenY = br.thenBlock()->getTerminator()->getOperand(0);
-        auto itThen = vals.find(thenY);
-        if (itThen == vals.end() || (!itThen->second.stripScalar() || !itThen->second.storedAs(f32)))
-          return false;
+        Value thenValue = br.thenYield().getOperand(0);
+        prefix &= storedStrip(thenValue) || localStrips.contains(thenValue);
+        if (!prefix) {
+          slotRequests.push_back({&bop, {M * S * 4}});
+          vals[br.getResult(0)] = {true, true, 0, br.getResult(0)};
+          continue;
+        }
+        for (Operation &inOp : br.thenBlock()->without_terminator()) {
+          slotRequests.push_back({&inOp, {M * S * 4}});
+          vals[inOp.getResult(0)] = {true, true, 0, inOp.getResult(0)};
+        }
         slotRequests.push_back({&bop, {M * S * 4}});
         prefixRestricted.insert(&bop);
         vals[br.getResult(0)] = {true, true, 0, br.getResult(0)};
@@ -905,7 +931,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       }
 
       if (auto sel = dyn_cast<arith::SelectOp>(bop)) {
-        if (sel.getType().isF32() && isCausalCond(sel.getCondition(), iv)) {
+        if (sel.getType().isF32() && isRowPrefix(sel.getCondition(), iv)) {
           auto itT = vals.find(sel.getTrueValue());
           auto itF = vals.find(sel.getFalseValue());
           if (itT != vals.end() && itF != vals.end() &&
@@ -1189,8 +1215,8 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       auto itC = vals.find(sif.getCondition());
       if (itC == vals.end() ||
           (!itC->second.invariant() && !itC->second.ownerScalar()) ||
-          !checkScalarSubregion(*sif.thenBlock()) ||
-          !checkScalarSubregion(*sif.elseBlock()))
+          !checkScalarSubregion(*sif.thenBlock(), /*allowStrip=*/false) ||
+          !checkScalarSubregion(*sif.elseBlock(), /*allowStrip=*/false))
         return {};
       slotRequests.push_back(
           {&op, {scalarSlotBytes(sif.getResult(0).getType())}});
@@ -1492,7 +1518,7 @@ panelFoldSupply(func::FuncOp fn, const compilerinfra::TargetProfile &p,
   if (axes)
     for (int a = axes.size() - 1; a >= 0; --a)
       for (int64_t m : {64, 32, 16})
-        if (auto plan = tryPanelFold(a, m, fn, p, offsets))
+        if (auto plan = planPanelSupply(a, m, fn, p, offsets))
           return plan;
   return {};
 }

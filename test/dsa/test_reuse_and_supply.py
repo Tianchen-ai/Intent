@@ -152,3 +152,49 @@ def test_cnnl_matches_publication_operands(alias, duplicate, eligible):
     candidates = [e["details"].get("candidate") for e in report["events"]
                   if e.get("action") == "candidate"]
     assert ("library-cnnl" in candidates) == eligible
+
+
+@pytest.mark.parametrize("predicate_region", [False, True])
+def test_panel_fallback_legalizes_scf_carries(predicate_region):
+    import json
+    import re
+    from math import prod
+    from compilerinfra import Compiler
+    from conftest import resolve_compiler_library
+    from examples import alibi_attention
+
+    shapes = [(2, 32, 2048, 128), (2, 8, 2048, 128), (2, 8, 2048, 128),
+              (32,), (2, 32, 2048, 128)]
+    arguments = [
+        dict(shape=shape, strides=[prod(shape[i + 1:]) for i in range(len(shape))],
+             alias_group=slot)
+        for slot, shape in enumerate(shapes)
+    ]
+    options = dict(isa=372, cores=4, clusters=4, calibration="mlu370",
+                   nram_bytes=786432, wram_bytes=1048576, sram_bytes=4194304,
+                   arguments=[*arguments, None])
+    optimizations = {"exits/bangc::panel-reduce-pool": False}
+    canonical = I.canonical_ir(alibi_attention, dimensions={"*B": (2,), "Element": I.f16})
+    with Compiler(resolve_compiler_library()) as base, base.derive({
+        "exits": {"bangc": {"options": options, "optimizations": optimizations}}
+    }) as compiler:
+        after = None
+        if predicate_region:
+            def region(match):
+                indent, result, cond, yes, no = match.groups()
+                return (f"{indent}{result} = scf.if {cond} -> (f32) {{\n"
+                        f"{indent}  scf.yield {yes} : f32\n"
+                        f"{indent}}} else {{\n{indent}  scf.yield {no} : f32\n"
+                        f"{indent}}}")
+
+            after = "block@decided"
+            block = compiler.compile(canonical, exit="bangc", through=after, text=True)
+            block, changed = re.subn(
+                r"(?m)^( +)(%\w+) = arith.select (%\w+), (%\w+), (%\w+) : f32(?= loc)",
+                region, block.decode(),
+            )
+            assert changed
+            canonical = block.replace("arith.cmpi sle", "arith.cmpi slt").encode()
+        source = json.loads(compiler.compile(canonical, exit="bangc", after=after))["source"]
+    assert "__bang_conv(" in source
+    assert "group_sum(" not in source

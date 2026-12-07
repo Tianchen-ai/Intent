@@ -829,7 +829,7 @@ void rowContracts(Unit &unit) {
             intentdsl::bangc::storageAlignment(op->getOperand(1)) >= 64 &&
             intentdsl::bangc::storageAlignment(op->getOperand(3)) >= 64 &&
             rhsTy && rhsTy.getElementType().isF32() &&
-            isSpace(op->getOperand(2), 2));
+            (isSpace(op->getOperand(2), 1) || isSpace(op->getOperand(2), 2)));
       });
   addBuiltin("ieee-div-rn", "div_rn", "__cn_scalar_div_f32_rn",
              "exits/bangc::dma", "f32 dividend and divisor", "scalar", "f32",
