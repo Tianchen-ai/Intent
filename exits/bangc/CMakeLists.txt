@@ -4,7 +4,8 @@ compilerinfra_target(block levels/execution/block)
 compilerinfra_unit(SOURCES
     ir/Dialect.cpp ir/Implementations.cpp transforms/NarrowAddress.cpp
     cost/Transfers.cpp cost/Matrix.cpp capabilities/Rows.cpp capabilities/CNNL.cpp
-    legalize/Bind.cpp legalize/Rows.cpp legalize/Matrix.cpp legalize/Ordered.cpp legalize/Elementwise.cpp legalize/PanelContract.cpp legalize/VerifyRows.cpp
+    legalize/Bind.cpp legalize/Rows.cpp legalize/Matrix.cpp legalize/Ordered.cpp
+    legalize/Elementwise.cpp legalize/PanelContract.cpp legalize/PanelReduce.cpp legalize/VerifyRows.cpp
     emit/Rows.cpp
   LINK_LIBRARIES ${dsa} ${kir} ${block}
   TABLEGEN

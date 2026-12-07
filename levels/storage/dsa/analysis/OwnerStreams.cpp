@@ -473,35 +473,33 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
             cmp.getLhs() == iv && cmp.getRhs() == rowArg);
   };
 
-  // Value-driven shape classification across the owner space and each
-  // independent associative reduction pass (no whole-algorithm matching).
-  enum class VKind {
-    InvScalar,
-    OwnerScalar,
-    OwnerPanelHalf,
-    OwnerPanelWidenRef,
-    OwnerPanelF32,
-    OwnerSplat,
-    LoopScalarCarry,
-    LoopPanelCarry,
-    StripSliceHalf,
-    StripSliceWidenRef,
-    StripIndexInt,
-    StripPanelF32,
-    StripPanelHalf,
-    StripWeightSplatRef,
-    StripOuterTerm,
+  // Logical axes and the SSA value that owns a local allocation. A widened
+  // view and a splat can share the allocation of their input.
+  struct Placement {
+    bool owner = false;
+    bool strip = false;
+    int64_t members = 0;
+    Value storage;
+
+    bool invariant() const { return !owner && !strip && !members; }
+    bool ownerScalar() const { return owner && !strip && !members; }
+    bool ownerPanel() const { return !strip && members; }
+    bool stripScalar() const { return strip && !members; }
+    bool storedAs(Type element) const {
+      return storage && getElementTypeOrSelf(storage.getType()) == element;
+    }
+    bool readView() const {
+      auto *def = storage ? storage.getDefiningOp() : nullptr;
+      return def && def->getName().stripDialect() == "slice_read";
+    }
   };
-  struct VInfo {
-    VKind kind = VKind::InvScalar;
-    int64_t feat = 0;
-  };
-  llvm::DenseMap<Value, VInfo> vals;
+  Type f32 = Float32Type::get(fn.getContext());
+  llvm::DenseMap<Value, Placement> vals;
   for (Value arg : fn.getArguments())
-    vals[arg] = {VKind::InvScalar, 0};
+    vals[arg] = {};
   for (Value arg : bb.getArguments())
     if (arg != rowArg)
-      vals[arg] = {VKind::InvScalar, 0};
+      vals[arg] = {};
 
   struct SlotRequest {
     Operation *op;
@@ -543,8 +541,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         if (u == rowArg || localOk.contains(u))
           continue;
         auto it = vals.find(u);
-        if (it == vals.end() || (it->second.kind != VKind::InvScalar &&
-                                 it->second.kind != VKind::OwnerScalar))
+        if (it == vals.end() || (!it->second.invariant() && !it->second.ownerScalar()))
           return false;
       }
       localOk.insert(inOp.getResult(0));
@@ -556,8 +553,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     if (y == rowArg || localOk.contains(y))
       return true;
     auto it = vals.find(y);
-    return it != vals.end() && (it->second.kind == VKind::InvScalar ||
-                                it->second.kind == VKind::OwnerScalar);
+    return it != vals.end() && (it->second.invariant() || it->second.ownerScalar());
   };
 
   auto analyzeStripLoop = [&](scf::ForOp loop) -> bool {
@@ -568,8 +564,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (bnd == rowArg)
         return true;
       auto it = vals.find(bnd);
-      return it != vals.end() && (it->second.kind == VKind::InvScalar ||
-                                  it->second.kind == VKind::OwnerScalar);
+      return it != vals.end() && (it->second.invariant() || it->second.ownerScalar());
     };
     if (!okBound(loop.getLowerBound()) || !okBound(loop.getUpperBound()))
       return false;
@@ -626,7 +621,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           layout(view, "block.shape")[1] <= 0 ||
           !llvm::all_of(coords.drop_front(2), [&](Value c) {
             auto i = vals.find(c);
-            return i != vals.end() && i->second.kind == VKind::InvScalar;
+            return i != vals.end() && i->second.invariant();
           }))
         return false;
       if (!rowInvariant(loop.getLowerBound()) ||
@@ -675,23 +670,22 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (it == vals.end())
         return false;
       if (resTy.isF32()) {
-        if (it->second.kind != VKind::InvScalar &&
-            it->second.kind != VKind::OwnerScalar)
+        if (!it->second.invariant() && !it->second.ownerScalar())
           return false;
         carryBytes.push_back(M * 4);
-        vals[iterV] = {VKind::LoopScalarCarry, 0};
+        vals[iterV] = {true, false, 0, iterV};
       } else if (auto rt = dyn_cast<RankedTensorType>(resTy)) {
         if (!rt.getElementType().isF32())
           return false;
         int64_t F = kir::memberExtent(fn, loop.getResult(k), "block.shape");
         if (F < 32)
           return false;
-        if ((it->second.kind != VKind::OwnerSplat &&
-             it->second.kind != VKind::OwnerPanelF32) ||
-            it->second.feat != F)
+        if ((!it->second.ownerPanel() ||
+             (it->second.storage && !it->second.storedAs(f32))) ||
+            it->second.members != F)
           return false;
         carryBytes.push_back(M * pitch(F) * 4);
-        vals[iterV] = {VKind::LoopPanelCarry, F};
+        vals[iterV] = {true, false, F, iterV};
       } else {
         return false;
       }
@@ -708,9 +702,12 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (!comb || !comb->hasOneUse() || comb->getBlock() != &body)
         return false;
       Value iterV = loop.getRegionIterArgs()[k];
-      if (vals[iterV].kind == VKind::LoopScalarCarry) {
-        if (!isa<arith::MaxNumFOp, arith::AddFOp>(comb) ||
-            (comb->getOperand(0) != iterV && comb->getOperand(1) != iterV))
+      if (!vals[iterV].members) {
+        if (!isScalarCompute(*comb) || comb->getNumOperands() != 2 ||
+            llvm::count(comb->getOperands(), iterV) != 1 ||
+            !llvm::all_of(comb->getOperandTypes(), [](Type type) {
+              return type.isF32();
+            }))
           return false;
         yieldCombOps.insert(comb);
       } else {
@@ -745,16 +742,15 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         auto value = vals.find(operand);
         if (value == vals.end() || !operand.getType().isF32())
           return false;
-        if (value->second.kind == VKind::StripPanelF32)
+        if ((value->second.stripScalar() && value->second.storedAs(f32)))
           hasStripInput = true;
-        else if (value->second.kind != VKind::OwnerScalar &&
-                 value->second.kind != VKind::InvScalar)
+        else if (!value->second.ownerScalar() && !value->second.invariant())
           return false;
       }
       if (!hasStripInput)
         return false;
       slotRequests.push_back({&op, {M * S * 4}});
-      vals[op.getResult(0)] = {VKind::StripPanelF32, S};
+      vals[op.getResult(0)] = {true, true, 0, op.getResult(0)};
       return true;
     };
 
@@ -774,11 +770,11 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           auto itW = vals.find(bop.getOperand(side));
           auto itV = vals.find(bop.getOperand(1 - side));
           if (itW != vals.end() && itV != vals.end() &&
-              itW->second.kind == VKind::StripWeightSplatRef &&
-              itV->second.kind == VKind::StripSliceWidenRef) {
-            int64_t DV = itV->second.feat;
+              itW->second.stripScalar() && itW->second.storage &&
+              itV->second.strip && itV->second.members && itV->second.readView()) {
+            int64_t DV = itV->second.members;
             slotRequests.push_back({&bop, {}});
-            vals[bop.getResult(0)] = {VKind::StripOuterTerm, DV};
+            vals[bop.getResult(0)] = {true, true, DV, {}};
             wramBytes =
                 std::max<int64_t>(wramBytes, 64 * std::max<int64_t>(S, pitch(DV)) * hb);
             loopHasContraction = true;
@@ -801,7 +797,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
             layout(ld.getMemref(), "block.shape").asArrayRef().back() != K)
           return false;
         slotRequests.push_back({&bop, {M * S * 4}});
-        vals[ld.getResult()] = {VKind::StripPanelF32, S};
+        vals[ld.getResult()] = {true, true, 0, ld.getResult()};
         invLoads.push_back(&bop);
         continue;
       }
@@ -846,8 +842,9 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
                                          pitch(kFeat) * S * hb}});
         else
           slotRequests.push_back({&bop, {S * pitch(kFeat) * hb}});
-        vals[bop.getResult(0)] = {VKind::StripSliceHalf, kFeat};
-        vals[arithmetic] = {VKind::StripSliceWidenRef, kFeat};
+        Placement placement{false, true, kFeat, bop.getResult(0)};
+        vals[bop.getResult(0)] = placement;
+        vals[arithmetic] = placement;
         int64_t panels = std::max<int64_t>(1, (K + S - 1) / S);
         stripTransferSites += panels;
         stripTransferBytes += K * kFeat * hb;
@@ -858,18 +855,18 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         if (vals.contains(bop.getResult(0)))
           continue;
         auto it = vals.find(bop.getOperand(0));
-        if (it != vals.end() && it->second.kind == VKind::StripPanelHalf &&
+        if (it != vals.end() && it->second.stripScalar() && it->second.storedAs(halfTy) &&
             bop.getResult(0).getType().isF32()) {
-          vals[bop.getResult(0)] = {VKind::StripWeightSplatRef, S};
+          vals[bop.getResult(0)] = it->second;
           continue;
         }
       }
 
       if (sn == "lane_splat") {
         auto it = vals.find(bop.getOperand(0));
-        if (it != vals.end() && (it->second.kind == VKind::StripWeightSplatRef ||
-            (halfTy.isF32() && it->second.kind == VKind::StripPanelF32))) {
-          vals[bop.getResult(0)] = {VKind::StripWeightSplatRef, S};
+        if (it != vals.end() && it->second.stripScalar() &&
+            it->second.storedAs(halfTy)) {
+          vals[bop.getResult(0)] = it->second;
           continue;
         }
       }
@@ -883,12 +880,12 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           auto itQ = vals.find(mul.getOperand(side));
           auto itK = vals.find(mul.getOperand(1 - side));
           if (itQ != vals.end() && itK != vals.end() &&
-              itQ->second.kind == VKind::OwnerPanelWidenRef &&
-              itK->second.kind == VKind::StripSliceWidenRef &&
-              itQ->second.feat == itK->second.feat) {
-            int64_t D = itQ->second.feat;
+              itQ->second.ownerPanel() && itQ->second.readView() &&
+              itK->second.strip && itK->second.members && itK->second.readView() &&
+              itQ->second.members == itK->second.members) {
+            int64_t D = itQ->second.members;
             slotRequests.push_back({&bop, {M * S * 4}});
-            vals[bop.getResult(0)] = {VKind::StripPanelF32, S};
+            vals[bop.getResult(0)] = {true, true, 0, bop.getResult(0)};
             wramBytes =
                 std::max<int64_t>(wramBytes, 64 * std::max<int64_t>(pitch(D), S) * hb);
             loopHasContraction = true;
@@ -904,22 +901,22 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
 
       if (fnName == "arith.truncf") {
         auto it = vals.find(bop.getOperand(0));
-        if (it != vals.end() && it->second.kind == VKind::StripPanelF32 &&
+        if (it != vals.end() && it->second.stripScalar() && it->second.storedAs(f32) &&
             bop.getResult(0).getType() == halfTy) {
           slotRequests.push_back({&bop, {M * S * hb}});
-          vals[bop.getResult(0)] = {VKind::StripPanelHalf, S};
+          vals[bop.getResult(0)] = {true, true, 0, bop.getResult(0)};
           continue;
         }
       }
 
       if (isa<arith::CmpIOp>(bop) && isCausalCond(bop.getResult(0), iv)) {
-        vals[bop.getResult(0)] = {VKind::StripIndexInt, S};
+        vals[bop.getResult(0)] = {true, true, 0, {}};
         continue;
       }
 
       if ((fnName == "arith.index_cast" || fnName == "arith.index_castui") &&
           bop.getOperand(0) == iv) {
-        vals[bop.getResult(0)] = {VKind::StripIndexInt, S};
+        vals[bop.getResult(0)] = {true, true, 0, {}};
         continue;
       }
 
@@ -930,7 +927,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
                           cast->getOperand(0) == iv)) {
           slotRequests.push_back({&bop, {M * S * 4}});
           needsStripIndices = true;
-          vals[bop.getResult(0)] = {VKind::StripPanelF32, S};
+          vals[bop.getResult(0)] = {true, true, 0, bop.getResult(0)};
           continue;
         }
       }
@@ -943,22 +940,22 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         for (Operation &eop : br.elseBlock()->without_terminator()) {
           if (!isa<arith::ConstantOp>(eop))
             return false;
-          vals[eop.getResult(0)] = {VKind::InvScalar, 0};
+          vals[eop.getResult(0)] = {};
         }
         Value padV = br.elseBlock()->getTerminator()->getOperand(0);
         auto itPad = vals.find(padV);
-        if (itPad == vals.end() || itPad->second.kind != VKind::InvScalar)
+        if (itPad == vals.end() || !itPad->second.invariant())
           return false;
         for (Operation &inOp : br.thenBlock()->without_terminator())
           if (!allocateStripValue(inOp))
             return false;
         Value thenY = br.thenBlock()->getTerminator()->getOperand(0);
         auto itThen = vals.find(thenY);
-        if (itThen == vals.end() || itThen->second.kind != VKind::StripPanelF32)
+        if (itThen == vals.end() || (!itThen->second.stripScalar() || !itThen->second.storedAs(f32)))
           return false;
         slotRequests.push_back({&bop, {M * S * 4}});
         prefixRestricted.insert(&bop);
-        vals[br.getResult(0)] = {VKind::StripPanelF32, S};
+        vals[br.getResult(0)] = {true, true, 0, br.getResult(0)};
         continue;
       }
 
@@ -967,11 +964,11 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           auto itT = vals.find(sel.getTrueValue());
           auto itF = vals.find(sel.getFalseValue());
           if (itT != vals.end() && itF != vals.end() &&
-              itT->second.kind == VKind::StripPanelF32 &&
-              itF->second.kind == VKind::InvScalar) {
+              itT->second.stripScalar() && itT->second.storedAs(f32) &&
+              itF->second.invariant()) {
             slotRequests.push_back({&bop, {M * S * 4}});
             prefixRestricted.insert(&bop);
-            vals[sel.getResult()] = {VKind::StripPanelF32, S};
+            vals[sel.getResult()] = {true, true, 0, sel.getResult()};
             continue;
           }
         }
@@ -980,25 +977,25 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (isScalarCompute(bop) &&
           llvm::all_of(bop.getOperands(), [&](Value u) {
             auto it = vals.find(u);
-            return it != vals.end() && it->second.kind == VKind::InvScalar;
+            return it != vals.end() && it->second.invariant();
           })) {
-        vals[bop.getResult(0)] = {VKind::InvScalar, 0};
+        vals[bop.getResult(0)] = {};
         continue;
       }
 
       if (auto div = dyn_cast<arith::DivFOp>(bop); div &&
-          vals.count(div.getLhs()) && vals[div.getLhs()].kind == VKind::StripPanelF32 &&
-          vals.count(div.getRhs()) && vals[div.getRhs()].kind == VKind::OwnerScalar) {
+          vals.count(div.getLhs()) && vals[div.getLhs()].stripScalar() && vals[div.getLhs()].storedAs(f32) &&
+          vals.count(div.getRhs()) && vals[div.getRhs()].ownerScalar()) {
         // Grouped certification needs four vector temporaries. A scalar-row
         // repair can reuse the same storage and needs five strips.
         slotRequests.push_back(
             {&bop, {M * S * 4, std::max<int64_t>(5, 4 * divRows) * S * 4}});
-        vals[div.getResult()] = {VKind::StripPanelF32, S};
+        vals[div.getResult()] = {true, true, 0, div.getResult()};
         continue;
       }
       if (auto sel = dyn_cast<arith::SelectOp>(bop); sel &&
-          vals.count(sel.getTrueValue()) && vals[sel.getTrueValue()].kind == VKind::StripPanelF32 &&
-          vals.count(sel.getFalseValue()) && vals[sel.getFalseValue()].kind == VKind::InvScalar) {
+          vals.count(sel.getTrueValue()) && vals[sel.getTrueValue()].stripScalar() && vals[sel.getTrueValue()].storedAs(f32) &&
+          vals.count(sel.getFalseValue()) && vals[sel.getFalseValue()].invariant()) {
         auto mask = sel.getCondition().getDefiningOp<arith::AndIOp>();
         for (unsigned side : {0u, 1u}) {
           if (!mask) break;
@@ -1008,11 +1005,11 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
               hi.getPredicate()!=arith::CmpIPredicate::sle || lo.getLhs()!=iv ||
               hi.getLhs()!=iv) continue;
           auto bound=[&](Value v) { auto it=vals.find(v); return v==rowArg ||
-              (it!=vals.end() && (it->second.kind==VKind::InvScalar || it->second.kind==VKind::OwnerScalar)); };
+              (it!=vals.end() && (it->second.invariant() || it->second.ownerScalar())); };
           if (!bound(lo.getRhs()) || !bound(hi.getRhs())) continue;
           slotRequests.push_back({&bop, {M * S * 4}});
           intervalLowerOperands[&bop] = side;
-          vals[sel.getResult()] = {VKind::StripPanelF32,S};
+          vals[sel.getResult()] = {true, true, 0, sel.getResult()};
           break;
         }
         if (vals.count(sel.getResult())) continue;
@@ -1028,14 +1025,14 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
             if (x == iv || x == rowArg) return true;
             auto it = vals.find(x);
             if (it == vals.end()) return false;
-            auto k = it->second.kind;
-            return k == VKind::InvScalar || k == VKind::OwnerScalar ||
-                   k == VKind::StripPanelF32 || k == VKind::StripIndexInt;
+            return !it->second.members &&
+                   (!it->second.strip || !it->second.storage ||
+                    it->second.storedAs(f32));
           })) {
         bool materialize = bop.getResult(0).getType().isF32();
         if (materialize)
           slotRequests.push_back({&bop, {M * S * 4}});
-        vals[bop.getResult(0)] = {materialize ? VKind::StripPanelF32 : VKind::StripIndexInt, S};
+        vals[bop.getResult(0)] = {true, true, 0, materialize ? bop.getResult(0) : Value{}};
         continue;
       }
       return false;
@@ -1052,15 +1049,15 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       auto itR = vals.find(rhs);
       if (itR == vals.end())
         return false;
-      if (vals[iterV].kind == VKind::LoopScalarCarry) {
-        if (itR->second.kind != VKind::StripPanelF32)
+      if (!vals[iterV].members) {
+        if ((!itR->second.stripScalar() || !itR->second.storedAs(f32)))
           return false;
-        vals[loop.getResult(k)] = {VKind::OwnerScalar, 0};
+        vals[loop.getResult(k)] = {true, false, 0, loop.getResult(k)};
       } else {
-        if (itR->second.kind != VKind::StripOuterTerm ||
-            itR->second.feat != vals[iterV].feat)
+        if (!carryDestinations.count(rhs.getDefiningOp()) ||
+            itR->second.members != vals[iterV].members)
           return false;
-        vals[loop.getResult(k)] = {VKind::OwnerPanelF32, vals[iterV].feat};
+        vals[loop.getResult(k)] = {true, false, vals[iterV].members, loop.getResult(k)};
       }
     }
 
@@ -1085,7 +1082,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         return {};
       int64_t hb = halfBytes();
       slotRequests.push_back({&op, {M * pitch(feat) * hb}});
-      vals[op.getResult(0)] = {halfTy.isF32() ? VKind::OwnerPanelWidenRef : VKind::OwnerPanelHalf, feat};
+      vals[op.getResult(0)] = {true, false, feat, op.getResult(0)};
       ownerTransferSites += 1;
       ownerTransferBytes += M * feat * hb;
       continue;
@@ -1095,10 +1092,9 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       int64_t yRows = 0, feat = 0;
       auto itSrc = vals.find(op.getOperand(0));
       if (itSrc == vals.end() ||
-          (itSrc->second.kind != VKind::OwnerPanelHalf &&
-           itSrc->second.kind != VKind::OwnerPanelF32) ||
+          (!itSrc->second.ownerPanel() || !itSrc->second.storage) ||
           !checkSlice(&op, rowArg, Value{}, yRows, feat) ||
-          yRows != rowExtent || feat != itSrc->second.feat)
+          yRows != rowExtent || feat != itSrc->second.members)
         return {};
       int64_t hb = halfBytes();
       slotRequests.push_back({&op, {}});
@@ -1110,7 +1106,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     if (fnName == "arith.extf" &&
         isa<RankedTensorType>(op.getResult(0).getType())) {
       auto it = vals.find(op.getOperand(0));
-      if (it == vals.end() || it->second.kind != VKind::OwnerPanelHalf ||
+      if (it == vals.end() || (!it->second.ownerPanel() || !it->second.storedAs(halfTy)) ||
           !cast<RankedTensorType>(op.getResult(0).getType())
                .getElementType()
                .isF32())
@@ -1122,10 +1118,10 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
                                       "lane_sum";
                          });
       if (onlyDotUses) {
-        vals[op.getResult(0)] = {VKind::OwnerPanelWidenRef, it->second.feat};
+        vals[op.getResult(0)] = it->second;
       } else {
-        slotRequests.push_back({&op, {M * pitch(it->second.feat) * 4}});
-        vals[op.getResult(0)] = {VKind::OwnerPanelF32, it->second.feat};
+        slotRequests.push_back({&op, {M * pitch(it->second.members) * 4}});
+        vals[op.getResult(0)] = {true, false, it->second.members, op.getResult(0)};
       }
       continue;
     }
@@ -1133,14 +1129,14 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     if (fnName == "arith.truncf" &&
         isa<RankedTensorType>(op.getResult(0).getType())) {
       auto it = vals.find(op.getOperand(0));
-      if (it == vals.end() || it->second.kind != VKind::OwnerPanelF32 ||
+      if (it == vals.end() || (!it->second.ownerPanel() || !it->second.storedAs(f32)) ||
           !halfTy ||
           cast<RankedTensorType>(op.getResult(0).getType()).getElementType() !=
               halfTy)
         return {};
       int64_t hb = halfBytes();
-      slotRequests.push_back({&op, {M * pitch(it->second.feat) * hb}});
-      vals[op.getResult(0)] = {VKind::OwnerPanelHalf, it->second.feat};
+      slotRequests.push_back({&op, {M * pitch(it->second.members) * hb}});
+      vals[op.getResult(0)] = {true, false, it->second.members, op.getResult(0)};
       continue;
     }
 
@@ -1148,11 +1144,10 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       auto rt = dyn_cast<RankedTensorType>(op.getResult(0).getType());
       auto it = vals.find(op.getOperand(0));
       if (!rt || !rt.getElementType().isF32() || it == vals.end() ||
-          (it->second.kind != VKind::InvScalar &&
-           it->second.kind != VKind::OwnerScalar))
+          (!it->second.invariant() && !it->second.ownerScalar()))
         return {};
       int64_t feat = kir::memberExtent(fn, op.getResult(0), "block.shape");
-      vals[op.getResult(0)] = {VKind::OwnerSplat, feat};
+      vals[op.getResult(0)] = {it->second.owner, false, feat, {}};
       continue;
     }
 
@@ -1166,18 +1161,18 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       bool hasPanelInput = false;
       for (Value operand : op.getOperands()) {
         auto value = vals.find(operand);
-        if (value == vals.end() || value->second.feat != feat)
+        if (value == vals.end() || value->second.members != feat)
           return {};
-        if (value->second.kind == VKind::OwnerPanelF32)
+        if (value->second.ownerPanel() && value->second.storedAs(f32))
           hasPanelInput = true;
-        else if (value->second.kind != VKind::OwnerSplat)
+        else if (!value->second.ownerPanel() || value->second.storage)
           return {};
       }
       if (!hasPanelInput)
         return {};
       ownerElementwiseWidths[&op] = pitch(feat);
       slotRequests.push_back({&op, {M * pitch(feat) * 4}});
-      vals[op.getResult(0)] = {VKind::OwnerPanelF32, feat};
+      vals[op.getResult(0)] = {true, false, feat, op.getResult(0)};
       continue;
     }
 
@@ -1185,7 +1180,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       auto cs = st.getIndices();
       auto it = vals.find(st.getValue());
       if (llvm::count(cs, rowArg) != 1 || it == vals.end() ||
-          it->second.kind != VKind::OwnerScalar ||
+          !it->second.ownerScalar() ||
           !llvm::all_of(
               cs, [&](Value c) { return c == rowArg || rowInvariant(c); }))
         return {};
@@ -1199,7 +1194,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           group.getSExtValue() > 0 && group.getSExtValue() % M == 0) {
         slotRequests.push_back({&op, {}});
         ownerUniform.insert(&op);
-        vals[div.getResult()] = {VKind::InvScalar, 0};
+        vals[div.getResult()] = {};
         continue;
       }
     }
@@ -1210,7 +1205,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
                        [&](Value v) { return rowInvariant(v); })) {
         if (partialOwners)
           return {};
-        vals[ld.getResult()] = {VKind::OwnerScalar, 0};
+        vals[ld.getResult()] = {true, false, 0, ld.getResult()};
         slotRequests.push_back({&op, {M * 4}});
         invLoads.push_back(&op);
         continue;
@@ -1220,7 +1215,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           llvm::any_of(ld.getIndices(),
                        [&](Value c) { return !rowInvariant(c); }))
         return {};
-      vals[ld.getResult()] = {VKind::InvScalar, 0};
+      vals[ld.getResult()] = {};
       invLoads.push_back(&op);
       continue;
     }
@@ -1232,14 +1227,13 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         return {};
       auto itC = vals.find(sif.getCondition());
       if (itC == vals.end() ||
-          (itC->second.kind != VKind::InvScalar &&
-           itC->second.kind != VKind::OwnerScalar) ||
+          (!itC->second.invariant() && !itC->second.ownerScalar()) ||
           !checkScalarSubregion(*sif.thenBlock()) ||
           !checkScalarSubregion(*sif.elseBlock()))
         return {};
       slotRequests.push_back(
           {&op, {scalarSlotBytes(sif.getResult(0).getType())}});
-      vals[sif.getResult(0)] = {VKind::OwnerScalar, 0};
+      vals[sif.getResult(0)] = {true, false, 0, sif.getResult(0)};
       continue;
     }
 
@@ -1254,20 +1248,20 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         auto it = vals.find(u);
         if (it == vals.end())
           return {};
-        if (it->second.kind == VKind::OwnerScalar) {
+        if (it->second.ownerScalar()) {
           allInv = false;
           anyOwner = true;
-        } else if (it->second.kind != VKind::InvScalar) {
+        } else if (!it->second.invariant()) {
           return {};
         }
       }
       if (allInv) {
-        vals[op.getResult(0)] = {VKind::InvScalar, 0};
+        vals[op.getResult(0)] = {};
         continue;
       }
       if (anyOwner) {
         slotRequests.push_back({&op, {scalarSlotBytes(op.getResult(0).getType())}});
-        vals[op.getResult(0)] = {VKind::OwnerScalar, 0};
+        vals[op.getResult(0)] = {true, false, 0, op.getResult(0)};
         continue;
       }
     }

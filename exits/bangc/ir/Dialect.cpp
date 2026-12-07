@@ -416,6 +416,27 @@ LogicalResult PanelContractOp::verify() {
   return success();
 }
 
+LogicalResult PanelReduceOp::verify() {
+  for (Value buffer : {getOutput(), getScratch(), getInput()})
+    if (!hasMemSpace(buffer, 1) ||
+        !cast<MemRefType>(buffer.getType()).getElementType().isF32())
+      return emitOpError("requires f32 NRAM buffers");
+  if (getCombine().empty())
+    return emitOpError("requires a combiner");
+  Block &body = getCombine().front();
+  if (body.getNumArguments() != 2 || !llvm::hasSingleElement(body))
+    return emitOpError("requires one operation combining two row elements");
+  Operation &combiner = body.front();
+  if (combiner.getNumOperands() != 2 || combiner.getNumResults() != 1 ||
+      combiner.getNumRegions() || !isMemoryEffectFree(&combiner) ||
+      !combiner.getResult(0).getType().isF32() ||
+      !llvm::is_contained(combiner.getOperands(), body.getArgument(0)) ||
+      !llvm::is_contained(combiner.getOperands(), body.getArgument(1)) ||
+      !llvm::all_of(body.getArgumentTypes(), [](Type type) { return type.isF32(); }))
+    return emitOpError("requires a pure binary f32 combiner");
+  return success();
+}
+
 LogicalResult LocalApplyOp::verify() {
   auto localElement = [&](Value value) -> Type {
     if (hasMemSpace(value, 1))

@@ -1875,10 +1875,33 @@ struct OrderedLowerer {
                       Value iterV = loop.getRegionIterArgs()[k];
                       Value carrySlot = slotAt(&op, k, b.getF32Type());
                       Operation *comb = yieldOp->getOperand(k).getDefiningOp();
-                      Value stripV = comb->getOperand(0) == iterV
-                                         ? comb->getOperand(1)
-                                         : comb->getOperand(0);
+                      unsigned carryOperand = comb->getOperand(0) == iterV ? 0 : 1;
+                      Value stripV = comb->getOperand(1 - carryOperand);
                       Value stripSlot = slotEnv.lookup(stripV);
+                      if (!isa<arith::AddFOp, arith::MaxNumFOp>(comb)) {
+                        forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
+                          Value begin = cI64(0), end = nt;
+                          if (hasWindow) {
+                            begin = b.create<arith::MinSIOp>(
+                                loc, nt, b.create<arith::MaxSIOp>(
+                                             loc, begin, b.create<arith::SubIOp>(
+                                                             loc, loadAt(loBuf, r), t0)));
+                            end = b.create<arith::MaxSIOp>(
+                                loc, begin, b.create<arith::MinSIOp>(
+                                                loc, end, b.create<arith::SubIOp>(
+                                                              loc, loadAt(hiBuf, r), t0)));
+                          }
+                          Value out = makeAddr(carrySlot, {r}, {cI64(1)}, 1);
+                          Value src = makeAddr(stripSlot, {r, begin},
+                                               {cI64(S), cI64(1)}, 1);
+                          emitPanelReduction(
+                              b, *comb, out, reduceScratch, src, cI64(1), cI64(S),
+                              b.create<arith::SubIOp>(loc, end, begin),
+                              loadAt(carrySlot, r), carryOperand);
+                        });
+                        sync("all");
+                        continue;
+                      }
                       bool isMax = isa<arith::MaxNumFOp>(comb);
                       bool masked = causalMaskedStrips.contains(stripV);
                       bool zeroed = windowZeroedStrips.contains(stripV);
@@ -1886,14 +1909,8 @@ struct OrderedLowerer {
                           isMax ? cF32(-std::numeric_limits<float>::infinity())
                                 : cF32(0.0f);
                       auto emitPanelReduce = [&](Value redSrc) {
-                        makeOp("row_reduce",
-                               {panelRedOut, panelWork, redSrc, cI64(M),
-                                cI64(S), cI64(S)},
-                               {},
-                               {b.getNamedAttr("algebra",
-                                               b.getStringAttr(isMax ? "max_num"
-                                                                     : "sum"))},
-                               "row-reduce");
+                        emitPanelReduction(b, *comb, panelRedOut, panelWork,
+                                           redSrc, cI64(M), cI64(S), cI64(S));
                         if (!isMax) {
                           makeOp("vec_binary",
                                  {carrySlot, carrySlot, panelRedOut, cI64(M)},
@@ -2027,15 +2044,9 @@ struct OrderedLowerer {
                                   sync("compute");
                                   redIn = convTmp;
                                 }
-                                makeOp("row_reduce",
-                                       {scalarOutBuf, reduceScratch, redIn,
-                                        cI64(1), cI64(S), cI64(S)},
-                                       {},
-                                       {b.getNamedAttr(
-                                           "algebra",
-                                           b.getStringAttr(isMax ? "max_num"
-                                                                 : "sum"))},
-                                       "row-reduce");
+                                emitPanelReduction(b, *comb, scalarOutBuf,
+                                                   reduceScratch, redIn, cI64(1),
+                                                   cI64(S), cI64(S));
                                 Value cur = loadAt(carrySlot, r);
                                 Value blk = loadAt(scalarOutBuf, cI64(0));
                                 Value nxt =
@@ -2060,15 +2071,9 @@ struct OrderedLowerer {
                               [&]() {
                                 Value sRow =
                                     makeAddr(stripSlot, {r}, {cI64(S)}, 1);
-                                makeOp("row_reduce",
-                                       {scalarOutBuf, reduceScratch, sRow,
-                                        cI64(1), cI64(S), cnt},
-                                       {},
-                                       {b.getNamedAttr(
-                                           "algebra",
-                                           b.getStringAttr(isMax ? "max_num"
-                                                                 : "sum"))},
-                                       "row-reduce");
+                                emitPanelReduction(b, *comb, scalarOutBuf,
+                                                   reduceScratch, sRow, cI64(1),
+                                                   cI64(S), cnt);
                                 Value cur = loadAt(carrySlot, r);
                                 Value blk = loadAt(scalarOutBuf, cI64(0));
                                 Value nxt =

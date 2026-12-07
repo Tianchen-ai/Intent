@@ -71,6 +71,17 @@ def PanelContractOp : BangcOp<"panel_contract"> {
   let hasVerifier = 1;
 }
 
+// Fold each row's nonempty live prefix into output. With no initial value,
+// the first element is the seed and the combiner can be reassociated.
+def PanelReduceOp : BangcOp<"panel_reduce", [SingleBlock, NoTerminator]> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
+                       Arg<AnyMemRef, "", [MemWrite]>:$scratch,
+                       Arg<AnyMemRef, "", [MemRead]>:$input,
+                       I64:$rows, I64:$pitch, I64:$live, Optional<F32>:$initial);
+  let regions = (region AnyRegion:$combine);
+  let hasVerifier = 1;
+}
+
 def CycleMulOp : BangcOp<"cycle_mul",
                          [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, AnyMemRef:$cycle,

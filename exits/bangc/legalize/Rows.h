@@ -9,6 +9,11 @@ void rowContracts(compilerinfra::Unit &);
 void addressOptimization(compilerinfra::Unit &);
 void localApplyPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 void panelContractPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
+void panelReducePatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
+void emitPanelReduction(mlir::OpBuilder &, mlir::Operation &combiner,
+                        mlir::Value output, mlir::Value scratch, mlir::Value input,
+                        mlir::Value rows, mlir::Value pitch, mlir::Value live,
+                        mlir::Value initial = {}, unsigned carryOperand = 0);
 void emitPanelContract(mlir::OpBuilder &, mlir::Location, mlir::Value output,
                        mlir::Value lhs, mlir::Value rhs, mlir::Value filter,
                        int64_t rows, int64_t columns, int64_t depth,

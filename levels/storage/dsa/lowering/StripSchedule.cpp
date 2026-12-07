@@ -55,8 +55,7 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
     return isFloatConstPred(v, [](const APFloat &x) { return x.isZero(); });
   };
 
-  // OwnerStreams proved each carry is a row reduction or an
-  // outer-product update. Both accumulate in float on MLU370.
+  // Skip strips only when the padding is an identity for every carry update.
   auto outerProduct = [&](unsigned k) -> Operation * {
     auto add = yieldOp->getOperand(k).getDefiningOp<arith::AddFOp>();
     if (!add)
@@ -87,8 +86,8 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
                                              : comb->getOperand(0);
     if (!outerProduct(k)) {
       Value pad = causalPadOf(rhs);
-      if (!pad || (isa<arith::MaxNumFOp>(comb) && !isNegInfVal(pad)) ||
-          (isa<arith::AddFOp>(comb) && !isZeroVal(pad)))
+      if (!((isa<arith::MaxNumFOp>(comb) && isNegInfVal(pad)) ||
+            (isa<arith::AddFOp>(comb) && isZeroVal(pad))))
         canTrimCausal = false;
     } else {
       Operation *omul = rhs.getDefiningOp();
