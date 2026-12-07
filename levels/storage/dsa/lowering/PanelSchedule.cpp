@@ -255,7 +255,7 @@ LogicalResult PanelSchedule::emitPanels() {
     OpBuilder::InsertionGuard guard(b);
     b.setInsertionPoint(schedule);
     storage = allocate("members");
-    if (failed(promoteStripLoads(space, storage)))
+    if (failed(promotePanelReads(space, storage)))
       return failure();
   }
   Value filter = allocate("filter");
@@ -297,17 +297,6 @@ LogicalResult PanelSchedule::emitPanels() {
     }
   }
 
-  auto sliceBasePtr = [&](Value view, ValueRange prefixCoords, Value rowOrTok) {
-    int64_t rank = cast<MemRefType>(view.getType()).getRank();
-    SmallVector<Value> coords, strides;
-    for (int64_t i = 0; i < rank - 2; ++i) {
-      coords.push_back(prefixCoords[i]);
-      strides.push_back(cI64(dimAttr(view, "block.strides", i)));
-    }
-    coords.push_back(rowOrTok);
-    strides.push_back(cI64(dimAttr(view, "block.strides", rank - 2)));
-    return makeAddr(view, coords, strides);
-  };
   auto panelPitch = [&](int64_t width) {
     auto pairs = space.getAttrOfType<DenseI64ArrayAttr>("dsa.panel_pitches");
     if (pairs)
@@ -315,25 +304,6 @@ LogicalResult PanelSchedule::emitPanels() {
         if (pairs[i] == width)
           return pairs[i + 1];
     return width;
-  };
-
-  auto stageRows = [&](Value dst, Value view, Value source, Value count,
-                       int64_t maxRows, int64_t width, bool zeroTail) {
-    int64_t rank = cast<MemRefType>(view.getType()).getRank();
-    int64_t pitch = panelPitch(width);
-    auto fill = [&] {
-      fillVec(dst, cI64(maxRows * pitch),
-              b.create<arith::ConstantOp>(loc, b.getZeroAttr(halfTy)));
-    };
-    if (pitch != width) {
-      fill();
-      fence(FenceScope::Compute);
-    } else if (zeroTail) {
-      ifThen(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
-                                     count, cI64(maxRows)), fill);
-    }
-    copyPanel(b, loc, dst, source, count, width, pitch,
-              dimAttr(view, "block.strides", rank - 2));
   };
 
   const auto bankColumns = profile.services.get<MatrixStorage>()->coreGrid.filterColumns;
@@ -422,6 +392,43 @@ LogicalResult PanelSchedule::emitPanels() {
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
 
   bool invalidPromotion = false;
+  auto projectRead = [&](scf::ExecuteRegionOp stage,
+                         const llvm::DenseMap<Value, Value> &scalars,
+                         ArrayRef<std::pair<Value, Value>> substitutions)
+      -> SmallVector<Value, 2> {
+    IRMapping mapping;
+    SetVector<Value> captures;
+    getUsedValuesDefinedAbove(stage->getRegions(), captures);
+    for (Value capture : captures) {
+      if (capture == storage)
+        continue;
+      Value value = scalars.lookup(capture);
+      for (auto [argument, resolved] : substitutions)
+        if (capture == argument)
+          value = resolved;
+      if (!value) {
+        stage.emitOpError("panel promotion captured a varying coordinate");
+        invalidPromotion = true;
+        return {};
+      }
+      if (value != capture)
+        mapping.map(capture, capture.getType().isIndex() ? toIdx(value) : value);
+    }
+    auto emitted = cast<scf::ExecuteRegionOp>(b.clone(*stage, mapping));
+    Block &body = emitted.getRegion().front();
+    auto yield = cast<scf::YieldOp>(body.getTerminator());
+    SmallVector<Value, 2> slots(yield.getOperands());
+    b.eraseOp(yield);
+    b.inlineBlockBefore(&body, emitted);
+    b.eraseOp(emitted);
+    return slots;
+  };
+  auto slicePlacement = [](OrderedSliceRead read) {
+    auto view = read.getView().getDefiningOp<memref::ReinterpretCastOp>();
+    auto stage = view.getSource().getDefiningOp<scf::ExecuteRegionOp>();
+    auto layout = cast<StridedLayoutAttr>(view.getType().getLayout());
+    return std::pair{stage, layout.getStrides().front()};
+  };
   forLoop(participant.getId(), participant.getLimit(), participant.getStride(), [&](Value job) {
     forLoop(cI64(0), cI64(stepTile), cI64(M), [&](Value sub) {
       Value ownerBase = b.create<arith::AddIOp>(
@@ -690,20 +697,13 @@ LogicalResult PanelSchedule::emitPanels() {
                 });
                 continue;
               }
-              if (isa<OrderedSliceRead>(op)) {
-                Value qView = op.getOperand(0);
-                int64_t rank = cast<MemRefType>(qView.getType()).getRank();
-                int64_t D = dimAttr(qView, "block.shape", rank - 1);
-                SmallVector<Value> prefix;
-                for (Value c : op.getOperands().drop_front().drop_back())
-                  prefix.push_back(scalarEnv.lookup(c));
-                Value dst = slotAt(&op, 0, halfTy);
-                stageRows(dst, qView,
-                          sliceBasePtr(qView, prefix, rowBase), activeRows(), M, D,
-                          rowTail);
-                fence(FenceScope::Transfer);
-                slotEnv[op.getResult(0)] = dst;
-                panelFeat[op.getResult(0)] = panelPitch(D);
+              if (auto read = dyn_cast<OrderedSliceRead>(op)) {
+                auto [stage, pitch] = slicePlacement(read);
+                auto slots = projectRead(stage, scalarEnv, {{rowArg, rowBase}});
+                if (slots.empty())
+                  return;
+                slotEnv[read.getValues()] = slots.front();
+                panelFeat[read.getValues()] = pitch;
                 continue;
               }
 
@@ -940,6 +940,10 @@ LogicalResult PanelSchedule::emitPanels() {
                 auto step = strip.getStep().getDefiningOp<arith::ConstantOp>();
                 Value stripWidth = cI64(cast<IntegerAttr>(step.getValue()).getInt());
                 forLoop(tStart, tokLimit, stripWidth, [&](Value t0) {
+                  SmallVector<std::pair<Value, Value>, 2> stripCoordinates{
+                      {strip.getInductionVar(), t0}};
+                  if (paged)
+                    stripCoordinates.emplace_back(strip.getUpperBound(), tokLimit);
                   curStripT0 = t0;
                   Value nt = b.create<arith::MinSIOp>(
                       loc,
@@ -1238,56 +1242,26 @@ LogicalResult PanelSchedule::emitPanels() {
                       }
                       continue;
                     }
-                    if (slice) {
-                      Value view = bop.getOperand(0);
-                      int64_t rank = cast<MemRefType>(view.getType()).getRank();
-                      int64_t members = dimAttr(view, "block.shape", rank - 1);
-                      int64_t pitch = panelPitch(members);
-                      SmallVector<Value> prefix;
-                      for (Value c : bop.getOperands().drop_front().drop_back())
-                        prefix.push_back(loopScalars.lookup(c));
-                      Value dst = slotAt(&bop, 0, halfTy);
-                      stageRows(dst, view, sliceBasePtr(view, prefix, t0),
-                                nt, S, members, K % S != 0);
-                      fence(FenceScope::Transfer);
-                      if (transpose) {
-                        Value tr = slotAt(&bop, 1, halfTy);
-                        transposePanel(b, loc, tr, dst, S, pitch);
-                        fence(FenceScope::Compute);
-                        transposed[bop.getResult(0)] = tr;
-                      }
-                      slotEnv[bop.getResult(0)] = dst;
-                      panelFeat[bop.getResult(0)] = pitch;
+                    if (auto read = dyn_cast<OrderedSliceRead>(bop)) {
+                      auto [stage, pitch] = slicePlacement(read);
+                      auto slots = projectRead(stage, loopScalars, stripCoordinates);
+                      if (slots.empty())
+                        return;
+                      if (slots.size() == 2)
+                        transposed[read.getValues()] = slots[1];
+                      slotEnv[read.getValues()] = slots.front();
+                      panelFeat[read.getValues()] = pitch;
                       continue;
                     }
 
                     if (auto load = dyn_cast<memref::LoadOp>(bop)) {
                       auto stage = load.getMemref().getDefiningOp<scf::ExecuteRegionOp>();
-                      IRMapping mapping;
-                      SetVector<Value> captures;
-                      getUsedValuesDefinedAbove(stage->getRegions(), captures);
-                      for (Value capture : captures) {
-                        Value value = loopScalars.lookup(capture);
-                        if (capture == strip.getInductionVar())
-                          value = t0;
-                        else if (paged && capture == strip.getUpperBound())
-                          value = tokLimit;
-                        if (!value && capture != storage) {
-                          load.emitOpError("strip promotion captured a varying coordinate");
-                          invalidPromotion = true;
-                          return;
-                        }
-                        if (value && value != capture)
-                          mapping.map(capture, capture.getType().isIndex()
-                                                   ? toIdx(value) : value);
-                      }
-                      auto emitted = cast<scf::ExecuteRegionOp>(b.clone(*stage, mapping));
-                      Block &body = emitted.getRegion().front();
-                      auto yield = cast<scf::YieldOp>(body.getTerminator());
-                      slotEnv[load.getResult()] = yield.getOperand(0);
-                      b.eraseOp(yield);
-                      b.inlineBlockBefore(&body, emitted);
-                      b.eraseOp(emitted);
+                      if (!stage)
+                        continue;
+                      auto slots = projectRead(stage, loopScalars, stripCoordinates);
+                      if (slots.empty())
+                        return;
+                      slotEnv[load.getResult()] = slots.front();
                       continue;
                     }
 

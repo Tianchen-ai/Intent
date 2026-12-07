@@ -306,7 +306,7 @@ struct LocalIntervalSelect : OpConversionPattern<LocalApplyOp> {
       return b.notifyMatchFailure(op, "select predicate is not a contiguous signed interval");
     auto input = [&](Value v) -> Value {
       auto argument = dyn_cast<BlockArgument>(v);
-      return argument && argument.getOwner() == &body
+      return argument && argument.getOwner() == &body && argument != index
           ? args.getInputs()[argument.getArgNumber()] : Value{};
     };
     Value lo = input(lower.getRhs()), hi = input(upper.getRhs());

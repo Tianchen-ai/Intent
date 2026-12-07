@@ -1,4 +1,5 @@
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -7,9 +8,12 @@
 
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace intentdsl::dsa {
 using namespace mlir;
+using iblock::OrderedSliceRead;
 
 static memref::ReinterpretCastOp panelView(OpBuilder &b, Location loc,
                                            Value base, OpFoldResult rows,
@@ -53,8 +57,8 @@ void transposePanel(OpBuilder &b, Location loc, Value destination, Value source,
 }
 
 namespace {
-scf::ForOp enclosingStrip(memref::LoadOp load) {
-  auto points = dyn_cast<scf::ForOp>(load->getParentOp());
+scf::ForOp enclosingStrip(Operation *read) {
+  auto points = dyn_cast<scf::ForOp>(read->getParentOp());
   auto strip = points ? dyn_cast<scf::ForOp>(points->getParentOp()) : scf::ForOp{};
   return strip && strip->hasAttr("dsa.strip_mined") ? strip : scf::ForOp{};
 }
@@ -138,6 +142,132 @@ struct PromoteStripLoad : OpRewritePattern<memref::LoadOp> {
 
   Value storage;
   int64_t rows, width;
+};
+
+struct PromoteSliceRead : OpRewritePattern<OrderedSliceRead> {
+  PromoteSliceRead(MLIRContext *ctx, Operation &space, Value storage)
+      : OpRewritePattern(ctx), space(space), storage(storage) {}
+
+  LogicalResult matchAndRewrite(OrderedSliceRead read,
+                                PatternRewriter &b) const override {
+    if (read->hasAttr("dsa.panel_paged"))
+      return failure();
+    auto offsets = read->getAttrOfType<DenseI64ArrayAttr>("dsa.member_offsets");
+    auto view = dyn_cast<BlockArgument>(read.getView());
+    auto strip = enclosingStrip(read);
+    Block &owner = space.getRegion(0).front();
+    if (!offsets || !view || (read->getBlock() != &owner && !strip))
+      return failure();
+    auto fn = read->getParentOfType<func::FuncOp>();
+    if (view.getOwner() != &fn.front())
+      return failure();
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
+                                                        "block.strides");
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
+                                                      "block.shape");
+    if (!strides || !shape || shape.size() < 2 || read.getIndices().empty() ||
+        read.getIndices().size() != shape.size() - 1 ||
+        (offsets.size() != 1 && offsets.size() != 2))
+      return b.notifyMatchFailure(read, "requires a placed rectangular slice");
+    auto rowsFact = strip ? "dsa.panel_span" : "dsa.panel_rows";
+    int64_t rows = space.getAttrOfType<IntegerAttr>(rowsFact).getInt();
+    int64_t columns = shape.asArrayRef().back();
+    int64_t pitch = columns;
+    if (auto pitches = space.getAttrOfType<DenseI64ArrayAttr>("dsa.panel_pitches"))
+      for (size_t i = 0; i < pitches.size(); i += 2)
+        if (pitches[i] == columns)
+          pitch = pitches[i + 1];
+    Value point = read.getIndices().back();
+    Value origin = strip ? strip.getInductionVar() : point;
+    int64_t extent, tile;
+    if (strip) {
+      extent = strip->getAttrOfType<IntegerAttr>("dsa.strip_extent").getInt();
+      tile = rows;
+    } else {
+      auto rowAxis = space.getAttrOfType<IntegerAttr>("dsa.panel_axis").getInt();
+      auto axis = space.getAttrOfType<DenseI64ArrayAttr>("axes")[rowAxis];
+      auto domain = cast<BlockArgument>(space.getOperand(rowAxis));
+      extent = fn.getArgAttrOfType<DenseI64ArrayAttr>(domain.getArgNumber(),
+                                                     "block.shape")[axis];
+      tile = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch")[1];
+    }
+
+    Location loc = read.getLoc();
+    Type element = read.getValues().getType().getElementType();
+    auto privateView = MemRefType::get({ShapedType::kDynamic}, element,
+                                      AffineMap{}, b.getStringAttr("private"));
+    auto externalView = MemRefType::get({ShapedType::kDynamic}, element,
+                                       AffineMap{}, b.getStringAttr("external"));
+    SmallVector<Type, 2> resultTypes(offsets.size(), privateView);
+    auto stage = b.create<scf::ExecuteRegionOp>(loc, resultTypes);
+    {
+      OpBuilder::InsertionGuard guard(b);
+      b.createBlock(&stage.getRegion());
+      auto c = [&](int64_t n) -> Value {
+        return b.create<arith::ConstantIntOp>(loc, n, 64);
+      };
+      auto coordinate = [&](Value value) -> Value {
+        return value.getType().isIndex()
+            ? b.create<arith::IndexCastOp>(loc, b.getI64Type(), value).getResult()
+            : value;
+      };
+      SmallVector<Value> coords, pitches;
+      for (Value v : read.getIndices().drop_back())
+        coords.push_back(coordinate(v));
+      coords.push_back(coordinate(origin));
+      for (int64_t stride : strides.asArrayRef().drop_back())
+        pitches.push_back(c(stride));
+      Value source = b.create<LinearAddressOp>(loc, externalView, view, coords, pitches);
+      Value dst = b.create<LocalViewOp>(loc, privateView, storage, c(offsets[0]));
+      Value live = c(rows);
+      bool tail = extent % tile != 0;
+      if (strip || tail) {
+        Value remaining = b.create<arith::SubIOp>(loc, c(extent), coords.back());
+        if (!strip)
+          remaining = b.create<arith::MaxSIOp>(loc, remaining, c(0));
+        live = b.create<arith::MinSIOp>(loc, live, remaining);
+      }
+      auto fill = [&](OpBuilder &at) {
+        Value count = at.create<arith::ConstantIntOp>(loc, rows * pitch, 64);
+        Value pad = at.create<arith::ConstantOp>(loc, at.getZeroAttr(element));
+        at.create<LocalFillOp>(loc, dst, count, pad);
+      };
+      if (pitch != columns) {
+        fill(b);
+        b.create<FenceOp>(loc, FenceScope::Compute);
+      } else if (tail) {
+        Value partial = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                                live, c(rows));
+        b.create<scf::IfOp>(loc, partial, [&](OpBuilder &at, Location loc) {
+          fill(at);
+          at.create<scf::YieldOp>(loc);
+        });
+      }
+      copyPanel(b, loc, dst, source, live, columns, pitch, strides[strides.size() - 2]);
+      b.create<FenceOp>(loc, FenceScope::Transfer);
+      SmallVector<Value, 2> staged{dst};
+      if (offsets.size() == 2) {
+        auto transposed = b.create<LocalViewOp>(loc, privateView, storage, c(offsets[1]));
+        transposePanel(b, loc, transposed, dst, rows, pitch);
+        b.create<FenceOp>(loc, FenceScope::Compute);
+        staged.push_back(transposed);
+      }
+      b.create<scf::YieldOp>(loc, staged);
+    }
+    auto resident = panelView(b, loc, stage.getResult(0), b.getIndexAttr(rows),
+                               columns, {pitch, 1});
+    Value index = strip ? b.create<arith::SubIOp>(loc, point, origin).getResult()
+                        : b.create<arith::ConstantIndexOp>(loc, 0).getResult();
+    b.modifyOpInPlace(read, [&] {
+      read.getViewMutable().set(resident);
+      read.getIndicesMutable().assign(ValueRange{index});
+      read.setAxis(1);
+    });
+    return success();
+  }
+
+  Operation &space;
+  Value storage;
 };
 
 void eraseCopy(memref::CopyOp op, memref::ReinterpretCastOp dst,
@@ -287,32 +417,48 @@ struct StridedPanelCopy : OpRewritePattern<memref::CopyOp> {
 };
 } // namespace
 
-LogicalResult promoteStripLoads(Operation &space, Value storage) {
-  SmallVector<Operation *> loads;
+LogicalResult promotePanelReads(Operation &space, Value storage) {
+  SmallVector<Operation *> reads;
   space.walk([&](memref::LoadOp load) {
-    if (enclosingStrip(load))
-      loads.push_back(load);
+    if (enclosingStrip(load) && load->hasAttr("dsa.member_offsets"))
+      reads.push_back(load);
+  });
+  space.walk([&](OrderedSliceRead read) {
+    if (!read->hasAttr("dsa.panel_paged") &&
+        (read->getBlock() == &space.getRegion(0).front() || enclosingStrip(read)))
+      reads.push_back(read);
   });
   RewritePatternSet patterns(space.getContext());
   int64_t rows = space.getAttrOfType<IntegerAttr>("dsa.panel_rows").getInt();
   int64_t span = space.getAttrOfType<IntegerAttr>("dsa.panel_span").getInt();
   patterns.add<PromoteStripLoad>(space.getContext(), storage, rows, span);
+  patterns.add<PromoteSliceRead>(space.getContext(), space, storage);
   GreedyRewriteConfig config;
   config.fold = false;
   config.cseConstants = false;
   config.strictMode = GreedyRewriteStrictness::ExistingOps;
   config.enableRegionSimplification = GreedySimplifyRegionLevel::Disabled;
-  if (failed(applyOpPatternsGreedily(loads, std::move(patterns), config)))
+  if (failed(applyOpPatternsGreedily(reads, std::move(patterns), config)))
     return failure();
   auto unpromoted = space.walk([](memref::LoadOp load) {
-    if (enclosingStrip(load) &&
-        !load.getMemref().getDefiningOp<scf::ExecuteRegionOp>()) {
+    if (enclosingStrip(load) && load->hasAttr("dsa.member_offsets")) {
       load.emitOpError("could not promote the selected strip load");
       return WalkResult::interrupt();
     }
     return WalkResult::advance();
   });
-  return success(!unpromoted.wasInterrupted());
+  if (unpromoted.wasInterrupted())
+    return failure();
+  return success(!space.walk([&](OrderedSliceRead read) {
+    if (read->hasAttr("dsa.panel_paged") ||
+        (read->getBlock() != &space.getRegion(0).front() && !enclosingStrip(read)))
+      return WalkResult::advance();
+    auto cast = read.getView().getDefiningOp<memref::ReinterpretCastOp>();
+    if (cast && cast.getSource().getDefiningOp<scf::ExecuteRegionOp>())
+      return WalkResult::advance();
+    read.emitOpError("could not promote the selected rectangular read");
+    return WalkResult::interrupt();
+  }).wasInterrupted());
 }
 
 LogicalResult lowerPanelCopies(Operation &schedule) {
