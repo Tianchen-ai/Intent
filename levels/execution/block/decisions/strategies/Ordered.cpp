@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
@@ -193,7 +194,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
         }))
       return fn.emitError("owner launch options must come from the target");
   }
-  if (failed(kir::verifyOwners(fn, dialect)))
+  if (failed(kir::verifyOwners(fn, dialect)) || failed(verifyOwnerStrips(fn)))
     return failure();
   auto &space = fn.front().front();
   auto facts = p.services.get<CallFacts>();

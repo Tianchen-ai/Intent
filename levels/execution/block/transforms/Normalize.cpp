@@ -1,4 +1,5 @@
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/execution/block/ir/PanelBounds.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
@@ -363,6 +364,11 @@ void registerRowTransforms(compilerinfra::Unit &u) {
         }
       }
     });
+    return success();
+  }, {});
+  add("place-owner-strips", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &) {
+    if (intentdsl::kir::orderedOwners(fn))
+      intentdsl::block::planOwnerStrips(fn);
     return success();
   }, {});
   add("fold-stripes", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {

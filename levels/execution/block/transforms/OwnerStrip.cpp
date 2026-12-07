@@ -8,13 +8,15 @@ using namespace mlir;
 void hoistOwnerScalars(scf::ForOp loop,
                        llvm::function_ref<bool(Operation *)> isPlaced) {
   LoopLikeOpInterface region = cast<LoopLikeOpInterface>(loop.getOperation());
-  moveLoopInvariantCode(region.getLoopRegions(),
+  moveLoopInvariantCode(
+      region.getLoopRegions(),
       [&](Value v, Region *) { return region.isDefinedOutsideOfLoop(v); },
       [&](Operation *op, Region *) {
         return op->getNumResults() == 1 &&
                op->getResult(0).getType().isIntOrIndexOrFloat() &&
                !isPlaced(op) && isPure(op);
-      }, [&](Operation *op, Region *) { region.moveOutOfLoop(op); });
+      },
+      [&](Operation *op, Region *) { region.moveOutOfLoop(op); });
 }
 
 OwnerStrip stripMineOwner(RewriterBase &rw, scf::ForOp loop, int64_t width) {
@@ -23,8 +25,9 @@ OwnerStrip stripMineOwner(RewriterBase &rw, scf::ForOp loop, int64_t width) {
   Location loc = loop.getLoc();
   Value span = rw.create<arith::ConstantOp>(
       loc, rw.getIntegerAttr(loop.getInductionVar().getType(), width));
-  auto tiles = rw.create<scf::ForOp>(
-      loc, loop.getLowerBound(), loop.getUpperBound(), span, loop.getInitArgs());
+  auto tiles =
+      rw.create<scf::ForOp>(loc, loop.getLowerBound(), loop.getUpperBound(),
+                            span, loop.getInitArgs());
   for (NamedAttribute attr : loop->getDiscardableAttrs())
     tiles->setAttr(attr.getName(), attr.getValue());
   rw.setInsertionPointToStart(tiles.getBody());
@@ -33,10 +36,11 @@ OwnerStrip stripMineOwner(RewriterBase &rw, scf::ForOp loop, int64_t width) {
   Value remaining = rw.create<arith::SubIOp>(loc, loop.getUpperBound(), base);
   Value step = rw.create<arith::MinUIOp>(loc, remaining, span);
   Value end = rw.create<arith::AddIOp>(loc, base, step);
-  auto points = rw.create<scf::ForOp>(
-      loc, base, end, loop.getStep(), tiles.getRegionIterArgs());
+  auto points = rw.create<scf::ForOp>(loc, base, end, loop.getStep(),
+                                      tiles.getRegionIterArgs());
   rw.eraseBlock(points.getBody());
-  rw.inlineRegionBefore(loop.getRegion(), points.getRegion(), points.getRegion().end());
+  rw.inlineRegionBefore(loop.getRegion(), points.getRegion(),
+                        points.getRegion().end());
   if (tiles.getNumResults()) {
     rw.setInsertionPointToEnd(tiles.getBody());
     rw.create<scf::YieldOp>(loc, points.getResults());
