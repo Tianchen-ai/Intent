@@ -16,6 +16,7 @@ struct MemberStrip {
 std::optional<MemberStrip> classifyMemberStrip(mlir::func::FuncOp,
                                                mlir::Operation &, int64_t rows,
                                                mlir::scf::ForOp);
+void alignOnlineReductions(mlir::Operation &);
 void planOwnerStrips(mlir::func::FuncOp);
 mlir::LogicalResult verifyOwnerStrips(mlir::func::FuncOp);
 struct OwnerStrip {

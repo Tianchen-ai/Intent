@@ -280,15 +280,8 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
                      like(b.create<arith::SubIOp>(loc, limit, integer(1)),
                           indices.getType()));
   MemberTile s{*this, env, width, mask, inside, {}};
-  // A legacy outer unroll can visit a nested region several times. Only in
-  // that case specialize a private instance; the ordinary path moves the SCF.
-  auto scope = b.create<scf::ExecuteRegionOp>(loc, TypeRange{});
-  if (source->getParentOp() == &space)
-    scope.getRegion().takeBody(source.getRegion());
-  else {
-    IRMapping m;
-    source.getRegion().cloneInto(&scope.getRegion(), m);
-  }
+  auto scope=b.create<scf::ExecuteRegionOp>(loc,TypeRange{});
+  scope.getRegion().takeBody(source.getRegion());
   Block &points = scope.getRegion().front();
   s.placements[points.getArgument(0)] = {indices, Axis::Member};
   auto yield = cast<scf::YieldOp>(points.getTerminator());

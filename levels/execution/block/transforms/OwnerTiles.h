@@ -69,12 +69,12 @@ struct OwnerTiles : Tiles {
   SmallVector<Value> selectionLoop(scf::ForOp loop,
                                    const OrderedSelectionInfo &sel,
                                    const Values &env, Value mask);
-  std::optional<OnlinePanelFusion> matchOnlinePanelPair(scf::ForOp maxLoop,
-                                                        scf::ForOp sumLoop);
+  LogicalResult rewriteOwnerStrip(scf::ForOp, Values &, Value, Block::iterator &);
   SmallVector<Value> lowerBody(Block &body, Values env, Value mask);
   SmallVector<Value> serialLoop(scf::ForOp loop, const Values &env, Value mask);
   SmallVector<Value> tileContribution(scf::ForOp loop, const Values &env, Value mask,
                                const OnlinePanelFusion *online = nullptr);
   LogicalResult build();
 };
+std::optional<OwnerTiles::OnlinePanelFusion> proveRescaling(scf::ForOp, scf::ForOp);
 } // namespace intentdsl::block
