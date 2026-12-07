@@ -180,11 +180,10 @@ def PanelValueOp : Op<SupplyDialect, "panel_value",
   let arguments = (ins F32:$value);
 }
 
-// A single scalar operation over a strip. A memref input supplies one value
-// per lane, a scalar input is broadcast. The region arguments have the
-// original scalar types and its sole operation produces the stored value.
+// A scalar expression over a strip. A memref input supplies one value per
+// lane, a scalar input is broadcast. The body yields the stored value.
 def LocalApplyOp : Op<SupplyDialect, "local_apply",
-                          [AttrSizedOperandSegments, SingleBlock, NoTerminator]> {
+                          [AttrSizedOperandSegments, SingleBlock, IsolatedFromAbove]> {
   let arguments = (ins AnyMemRef:$output, I64:$lanes, I64:$live, UnitAttr:$full,
                        OptionalAttr<DenseI64ArrayAttr>:$indexed_inputs,
                        OptionalAttr<DenseI64ArrayAttr>:$input_divisors,

@@ -99,7 +99,6 @@ struct PanelFoldSupply {
   int64_t stripTransferBytes = 0;
   llvm::SmallVector<int64_t, 3> scratchOffsets;
   llvm::DenseMap<mlir::Operation *, int64_t> memberWidths;
-  llvm::DenseMap<mlir::Operation *, unsigned> intervalLowerOperands;
   llvm::DenseSet<mlir::Operation *> ownerUniform;
   llvm::DenseSet<mlir::Operation *> prefixRestricted;
   llvm::DenseSet<mlir::Operation *> pagedReads;

@@ -85,13 +85,19 @@ LogicalResult LocalApplyOp::verify() {
   if (getScratch() && !hasScheduledMemorySpace(getScratch(), 1))
     return emitOpError("requires NRAM scratch");
   Block &body = getBody().front();
-  if (!llvm::hasSingleElement(body) || body.getNumArguments() != getInputs().size())
-    return emitOpError("requires one scalar operation with arguments matching inputs");
-  Operation &scalar = body.front();
-  if (scalar.getNumResults() != 1 || scalar.getNumRegions() ||
-      !isMemoryEffectFree(&scalar) ||
-      localElement(getOutput()) != storageType(scalar.getResult(0).getType()))
-    return emitOpError("requires a pure scalar result matching the NRAM output");
+  if (body.empty())
+    return emitOpError("requires a scalar body");
+  auto yield = dyn_cast_or_null<Finish>(body.getTerminator());
+  if (!yield || yield.getValues().size() != 1 ||
+      localElement(getOutput()) != storageType(yield.getValues()[0].getType()))
+    return emitOpError("requires one result matching the NRAM output");
+  if (body.getNumArguments() != getInputs().size())
+    return emitOpError("requires scalar arguments matching the inputs");
+  for (Operation &scalar : body.without_terminator())
+    if (scalar.getNumRegions() || !isMemoryEffectFree(&scalar) ||
+        !llvm::all_of(scalar.getResultTypes(),
+                      [](Type type) { return type.isIntOrIndexOrFloat(); }))
+      return emitOpError("requires pure scalar operations");
   for (auto [arg, input] : llvm::zip_equal(body.getArguments(), getInputs()))
     if (storageType(arg.getType()) != storageType(localElement(input)))
       return emitOpError("input and scalar argument types differ");
@@ -107,11 +113,6 @@ LogicalResult LocalApplyOp::verify() {
       if (divisor <= 0 || (divisor > 1 && !isa<MemRefType>(input.getType())))
         return emitOpError("a group divisor must address an NRAM input");
   }
-  if (llvm::any_of(scalar.getOperands(), [&](Value operand) {
-        auto arg = dyn_cast<BlockArgument>(operand);
-        return !arg || arg.getOwner() != &body;
-      }))
-    return emitOpError("scalar body must read its own arguments");
   return success();
 }
 
@@ -128,10 +129,11 @@ void emitLocalApply(OpBuilder &b, Operation &source, Value output, Value lanes,
                                     scratch, inputs);
   OpBuilder::InsertionGuard insertion(b);
   Block *body = b.createBlock(&apply.getBody());
-  IRMapping args;
+  SmallVector<Value> args;
   for (Value operand : source.getOperands())
-    args.map(operand, body->addArgument(getElementTypeOrSelf(operand), loc));
-  auto *scalar = b.clone(source, args);
+    args.push_back(body->addArgument(getElementTypeOrSelf(operand), loc));
+  auto *scalar = b.clone(source);
+  scalar->setOperands(args);
   scalar->getResult(0).setType(getElementTypeOrSelf(source.getResult(0)));
   llvm::SmallVector<mlir::StringAttr> placement;
   for (auto attr : scalar->getAttrs())
@@ -139,6 +141,24 @@ void emitLocalApply(OpBuilder &b, Operation &source, Value output, Value lanes,
       placement.push_back(attr.getName());
   for (auto attr : placement)
     scalar->removeAttr(attr);
+  b.create<Finish>(loc, scalar->getResults());
+}
+
+void emitLocalExpression(OpBuilder &b, ArrayRef<Operation *> expression,
+                         ValueRange captures, ValueRange inputs, Value output,
+                         Value lanes, ArrayRef<int64_t> indexed) {
+  Location loc = expression.back()->getLoc();
+  auto op = b.create<LocalApplyOp>(
+      loc, output, lanes, lanes, b.getUnitAttr(), b.getDenseI64ArrayAttr(indexed),
+      DenseI64ArrayAttr{}, Value{}, inputs);
+  OpBuilder::InsertionGuard guard(b);
+  Block *body = b.createBlock(&op.getBody());
+  IRMapping mapping;
+  for (Value capture : captures)
+    mapping.map(capture, body->addArgument(capture.getType(), loc));
+  for (Operation *source : expression)
+    b.clone(*source, mapping);
+  b.create<Finish>(loc, mapping.lookup(expression.back()->getResult(0)));
 }
 
 void emitPanelReduction(OpBuilder &b, Operation &combiner, Value output,

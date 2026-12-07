@@ -504,7 +504,6 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
   };
   SmallVector<SlotRequest, 16> slotRequests;
   llvm::DenseMap<Operation *, int64_t> memberWidths;
-  llvm::DenseMap<Operation *, unsigned> intervalLowerOperands;
   llvm::DenseSet<Operation *> ownerUniform, prefixRestricted, pagedReads;
   bool needsStripIndices = false;
   SmallVector<Operation *, 8> scratchAnchors;
@@ -963,27 +962,6 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
             {&bop, {M * S * 4, std::max<int64_t>(5, 4 * divRows) * S * 4}});
         vals[div.getResult()] = {true, true, 0, div.getResult()};
         continue;
-      }
-      if (auto sel = dyn_cast<arith::SelectOp>(bop); sel &&
-          vals.count(sel.getTrueValue()) && vals[sel.getTrueValue()].stripScalar() && vals[sel.getTrueValue()].storedAs(f32) &&
-          vals.count(sel.getFalseValue()) && vals[sel.getFalseValue()].invariant()) {
-        auto mask = sel.getCondition().getDefiningOp<arith::AndIOp>();
-        for (unsigned side : {0u, 1u}) {
-          if (!mask) break;
-          auto lo = mask.getOperand(side).getDefiningOp<arith::CmpIOp>();
-          auto hi = mask.getOperand(1-side).getDefiningOp<arith::CmpIOp>();
-          if (!lo || !hi || lo.getPredicate()!=arith::CmpIPredicate::sgt ||
-              hi.getPredicate()!=arith::CmpIPredicate::sle || lo.getLhs()!=iv ||
-              hi.getLhs()!=iv) continue;
-          auto bound=[&](Value v) { auto it=vals.find(v); return v==rowArg ||
-              (it!=vals.end() && (it->second.invariant() || it->second.ownerScalar())); };
-          if (!bound(lo.getRhs()) || !bound(hi.getRhs())) continue;
-          slotRequests.push_back({&bop, {M * S * 4}});
-          intervalLowerOperands[&bop] = side;
-          vals[sel.getResult()] = {true, true, 0, sel.getResult()};
-          break;
-        }
-        if (vals.count(sel.getResult())) continue;
       }
       if (allocateStripValue(bop))
         continue;
@@ -1482,7 +1460,6 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
   res.stripTransferBytes = stripTransferBytes;
   res.scratchOffsets = {magOff, flagOff, auxOff};
   res.memberWidths = std::move(memberWidths);
-  res.intervalLowerOperands = std::move(intervalLowerOperands);
   res.ownerUniform = std::move(ownerUniform);
   res.prefixRestricted = std::move(prefixRestricted);
   res.pagedReads = std::move(pagedReads);

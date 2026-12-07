@@ -24,13 +24,24 @@ Type elementType(Value value) {
   return value.getType();
 }
 
+Operation *singleScalar(LocalApplyOp op) {
+  auto &body = op.getBody().front();
+  if (!llvm::hasSingleElement(body.without_terminator()))
+    return nullptr;
+  auto yield = cast<intentdsl::dsa::Finish>(body.getTerminator());
+  Operation &scalar = body.front();
+  return yield.getValues()[0].getDefiningOp() == &scalar &&
+                 llvm::equal(scalar.getOperands(), body.getArguments())
+      ? &scalar : nullptr;
+}
+
 template <typename ScalarOp>
 struct LocalScalarIntrinsic : OpConversionPattern<LocalApplyOp> {
   using OpConversionPattern<LocalApplyOp>::OpConversionPattern;
 
   LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
-    if (!isa<ScalarOp>(op.getBody().front().front()))
+    if (!isa_and_nonnull<ScalarOp>(singleScalar(op)))
       return failure();
     if (!op.getFull() || op.getIndexedInputsAttr() || op.getInputDivisorsAttr())
       return rewriter.notifyMatchFailure(op, "partial strip");
@@ -66,7 +77,7 @@ struct LocalCastIntrinsic : OpConversionPattern<LocalApplyOp> {
 
   LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
-    if (!isa<ScalarOp>(op.getBody().front().front()))
+    if (!isa_and_nonnull<ScalarOp>(singleScalar(op)))
       return failure();
     Value source = operands.getInputs().front(), dst = operands.getOutput();
     Type from = elementType(source), to = elementType(dst);
@@ -91,7 +102,7 @@ struct LocalFloatBinary : OpConversionPattern<LocalApplyOp> {
 
   LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
-    if (!isa<ScalarOp>(op.getBody().front().front()))
+    if (!isa_and_nonnull<ScalarOp>(singleScalar(op)))
       return failure();
     if (!op.getFull() || op.getIndexedInputsAttr() || op.getInputDivisorsAttr() ||
         !elementType(operands.getOutput()).isF32())
@@ -135,14 +146,14 @@ struct LocalExp : OpConversionPattern<LocalApplyOp> {
 
   LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
-    Operation &scalar = op.getBody().front().front();
-    if (!isa<ExpOp>(scalar))
+    Operation *scalar = singleScalar(op);
+    if (!isa_and_nonnull<ExpOp>(scalar))
       return failure();
     Value source = args.getInputs().front();
     if (!args.getScratch() || !isa<MemRefType>(source.getType()) ||
         !elementType(source).isF32() || !elementType(args.getOutput()).isF32())
       return b.notifyMatchFailure(op, "requires f32 input and scratch in NRAM");
-    bool approximate = hasFastMath(&scalar, arith::FastMathFlags::afn,
+    bool approximate = hasFastMath(scalar, arith::FastMathFlags::afn,
                                    profile.numerical);
     constexpr bool baseTwo = std::is_same_v<ExpOp, math::Exp2Op>;
     StringRef key = approximate ? (baseTwo ? "approximate-exp2" : "approximate-exp")
@@ -160,7 +171,7 @@ struct LocalExp : OpConversionPattern<LocalApplyOp> {
         : (baseTwo ? build(RowExp2Op{}) : build(RowExpOp{}));
     if (approximate)
       exp->setAttr("fastmath", arith::FastMathFlagsAttr::get(
-          b.getContext(), effectiveFastMath(&scalar, profile.numerical.defaultFastMath)));
+          b.getContext(), effectiveFastMath(scalar, profile.numerical.defaultFastMath)));
     exp->setAttr("ci.implementation", b.getStringAttr(implementation));
     bindPatternRuntimeSource(b, *op, profile, implementation);
     b.eraseOp(op);
@@ -178,7 +189,7 @@ struct LocalBroadcastDiv : OpConversionPattern<LocalApplyOp> {
 
   LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
-    if (!isa<arith::DivFOp>(op.getBody().front().front()))
+    if (!isa_and_nonnull<arith::DivFOp>(singleScalar(op)))
       return failure();
     Value numer = args.getInputs()[0], denom = args.getInputs()[1];
     if (!op.getFull() || !args.getScratch() ||
@@ -227,7 +238,7 @@ struct LocalPanelCast : OpConversionPattern<LocalApplyOp> {
 
   LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
-    if (!isa<CastOp>(op.getBody().front().front()))
+    if (!isa_and_nonnull<CastOp>(singleScalar(op)))
       return failure();
     Value source = args.getInputs().front();
     if (!op.getFull() || !args.getScratch() || !isa<MemRefType>(source.getType()))
@@ -261,6 +272,92 @@ private:
   const TargetProfile &profile;
 };
 
+// A contiguous selected interval can use nonoverlapping fills and one copy.
+// The range is inferred from the scalar expression after strip placement.
+struct LocalIntervalSelect : OpConversionPattern<LocalApplyOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto indexed = op.getIndexedInputsAttr();
+    auto width = args.getLanes().getDefiningOp<arith::ConstantIntOp>();
+    if (!op.getFull() || !indexed || indexed.size() != 1 ||
+        !width || width.value() <= 0 || op.getInputDivisorsAttr() ||
+        !elementType(args.getOutput()).isF32())
+      return failure();
+    Block &body = op.getBody().front();
+    auto result = cast<intentdsl::dsa::Finish>(body.getTerminator()).getValues()[0];
+    auto select = result.getDefiningOp<arith::SelectOp>();
+    auto mask = select ? select.getCondition().getDefiningOp<arith::AndIOp>()
+                       : arith::AndIOp{};
+    if (!mask)
+      return failure();
+    auto lower = mask.getLhs().getDefiningOp<arith::CmpIOp>();
+    auto upper = mask.getRhs().getDefiningOp<arith::CmpIOp>();
+    if (!lower || !upper)
+      return failure();
+    using Predicate = arith::CmpIPredicate;
+    if (lower.getPredicate() == Predicate::sle)
+      std::swap(lower, upper);
+    auto index = body.getArgument(indexed[0]);
+    if (lower.getPredicate() != Predicate::sgt ||
+        upper.getPredicate() != Predicate::sle ||
+        lower.getLhs() != index || upper.getLhs() != index)
+      return b.notifyMatchFailure(op, "select predicate is not a contiguous signed interval");
+    auto input = [&](Value v) -> Value {
+      auto argument = dyn_cast<BlockArgument>(v);
+      return argument && argument.getOwner() == &body
+          ? args.getInputs()[argument.getArgNumber()] : Value{};
+    };
+    Value lo = input(lower.getRhs()), hi = input(upper.getRhs());
+    Value source = input(select.getTrueValue()), pad = input(select.getFalseValue());
+    auto i64 = [](Value v) { return v && v.getType().isInteger(64); };
+    if (!i64(lo) || !i64(hi) || !source || !isa<MemRefType>(source.getType()) ||
+        !elementType(source).isF32() || !pad || !pad.getType().isF32())
+      return b.notifyMatchFailure(op, "requires scalar bounds and fill with a local f32 input");
+    Location loc = op.getLoc();
+    Value base = args.getInputs()[indexed[0]], count = args.getLanes();
+    Value one = b.create<arith::ConstantIntOp>(loc, 1, 64);
+    Value zero = b.create<arith::ConstantIntOp>(loc, 0, 64);
+    Value last = b.create<arith::AddIOp>(
+        loc, base, b.create<arith::SubIOp>(loc, count, one));
+    auto endpoint = [&](Value bound) -> Value {
+      Value clamped = b.create<arith::MaxSIOp>(
+          loc, base, b.create<arith::MinSIOp>(loc, last, bound));
+      Value length = b.create<arith::AddIOp>(
+          loc, b.create<arith::SubIOp>(loc, clamped, base), one);
+      Value below = b.create<arith::CmpIOp>(loc, Predicate::slt, bound, base);
+      return b.create<arith::SelectOp>(loc, below, zero, length);
+    };
+    Value begin = endpoint(lo);
+    Value end = b.create<arith::MaxSIOp>(loc, begin, endpoint(hi));
+    auto address = [&](OpBuilder &at, Value ptr, Value offset) -> Value {
+      return at.create<AddressOp>(loc, ptr.getType(), ptr, ValueRange{offset},
+                                  ValueRange{one}, at.getI32IntegerAttr(64));
+    };
+    auto nonempty = [&](Value size, function_ref<void(OpBuilder &)> emit) {
+      Value test = b.create<arith::CmpIOp>(loc, Predicate::sgt, size, zero);
+      b.create<scf::IfOp>(loc, test, [&](OpBuilder &at, Location loc) {
+        emit(at);
+        at.create<scf::YieldOp>(loc);
+      });
+    };
+    Value dest = args.getOutput();
+    nonempty(begin, [&](OpBuilder &at) { at.create<FillOp>(loc, dest, begin, pad); });
+    Value live = b.create<arith::SubIOp>(loc, end, begin);
+    nonempty(live, [&](OpBuilder &at) {
+      at.create<Memcpy1DOp>(loc, address(at, dest, begin), address(at, source, begin),
+                            live, at.getStringAttr("NRAM2NRAM"), false);
+    });
+    Value tail = b.create<arith::SubIOp>(loc, count, end);
+    nonempty(tail, [&](OpBuilder &at) {
+      at.create<FillOp>(loc, address(at, dest, end), tail, pad);
+    });
+    b.eraseOp(op);
+    return success();
+  }
+};
+
 struct LocalElementwise : OpConversionPattern<LocalApplyOp> {
   LocalElementwise(TypeConverter &converter, MLIRContext *context,
                    const TargetProfile &profile)
@@ -270,11 +367,12 @@ struct LocalElementwise : OpConversionPattern<LocalApplyOp> {
                                 ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
     Block &source = op.getBody().front();
-    Operation &scalar = source.front();
-    bool widenBF = isa<arith::ExtFOp>(scalar) &&
-                   scalar.getOperand(0).getType().isBF16();
-    bool narrowBF = isa<arith::TruncFOp>(scalar) &&
-                    scalar.getResult(0).getType().isBF16();
+    auto yield = cast<intentdsl::dsa::Finish>(source.getTerminator());
+    Operation *scalar = singleScalar(op);
+    bool widenBF = isa_and_nonnull<arith::ExtFOp>(scalar) &&
+                   scalar->getOperand(0).getType().isBF16();
+    bool narrowBF = isa_and_nonnull<arith::TruncFOp>(scalar) &&
+                    scalar->getResult(0).getType().isBF16();
     constexpr StringLiteral bf16Implementation = "exits/bangc::bf16-scalar-convert";
     if (widenBF || narrowBF) {
       if (auto error = profile.checkImplementation(bf16Implementation))
@@ -307,22 +405,28 @@ struct LocalElementwise : OpConversionPattern<LocalApplyOp> {
               value = b.create<arith::IndexCastOp>(loc, arg.getType(), value);
             mapping.map(arg, value);
           }
-          Value result;
           if (widenBF || narrowBF) {
             auto convert = b.create<Bf16ScalarOp>(
-                loc, scalar.getResult(0).getType(),
-                ValueRange{mapping.lookup(scalar.getOperand(0))},
+                loc, scalar->getResult(0).getType(),
+                ValueRange{mapping.lookup(scalar->getOperand(0))},
                 b.getStringAttr(widenBF ? "widen" : "narrow"));
             convert->setAttr("ci.implementation", b.getStringAttr(bf16Implementation));
-            result = convert.getResult();
-          } else if (isa<math::ExpOp, math::Exp2Op>(source.front())) {
-            StringRef kind = isa<math::Exp2Op>(source.front()) ? "exp2" : "exp";
-            Value input = mapping.lookup(source.front().getOperand(0));
-            result = b.create<ScalarMathOp>(
-                loc, b.getF32Type(), ValueRange{input}, b.getStringAttr(kind));
+            mapping.map(scalar->getResult(0), convert.getResult());
           } else {
-            result = b.clone(source.front(), mapping)->getResult(0);
+            for (Operation &site : source.without_terminator()) {
+              if (isa<math::ExpOp, math::Exp2Op>(site)) {
+                StringRef kind = isa<math::Exp2Op>(site) ? "exp2" : "exp";
+                Value input = mapping.lookup(site.getOperand(0));
+                auto math = b.create<ScalarMathOp>(
+                    loc, site.getResult(0).getType(), ValueRange{input},
+                    b.getStringAttr(kind));
+                mapping.map(site.getResult(0), math.getResult());
+              } else {
+                b.clone(site, mapping);
+              }
+            }
           }
+          Value result = mapping.lookup(yield.getValues()[0]);
           if (result.getType().isIndex())
             result = b.create<arith::IndexCastOp>(loc, b.getI64Type(), result);
           b.create<StoreScalarOp>(loc, operands.getOutput(), lane, result);
@@ -397,6 +501,14 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &profile) {
           patterns.add<LocalElementwise>(*converter, patterns.getContext(), profile);
+        }},
+       COMPILERINFRA_SOURCE});
+  u.patterns.push_back(
+      {{"local-interval-select", "bangc@callable", PatternKind::Conversion,
+        {root, arith::SelectOp::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &) {
+          patterns.add<LocalIntervalSelect>(*converter, patterns.getContext(), 2);
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(

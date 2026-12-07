@@ -22,6 +22,10 @@ void emitLocalApply(mlir::OpBuilder &, mlir::Operation &scalar,
                     mlir::ValueRange inputs, llvm::ArrayRef<int64_t> indexed = {},
                     mlir::Value scratch = {}, mlir::Value live = {},
                     llvm::ArrayRef<int64_t> inputDivisors = {});
+void emitLocalExpression(mlir::OpBuilder &, llvm::ArrayRef<mlir::Operation *>,
+                        mlir::ValueRange captures, mlir::ValueRange inputs,
+                        mlir::Value output, mlir::Value lanes,
+                        llvm::ArrayRef<int64_t> indexed);
 mlir::LogicalResult materializeOwnerPanelSchedule(
     mlir::func::FuncOp, const compilerinfra::TargetProfile &, mlir::RewriterBase &);
 mlir::LogicalResult stripMineOwnerLoops(mlir::Operation &space);

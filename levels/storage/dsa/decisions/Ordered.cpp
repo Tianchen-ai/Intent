@@ -50,13 +50,6 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       flag("dsa.owner_uniform", pf->ownerUniform.contains(op));
       flag("dsa.prefix_restricted", pf->prefixRestricted.contains(op));
       flag("dsa.panel_paged", pf->pagedReads.contains(op));
-      auto interval = pf->intervalLowerOperands.find(op);
-      auto lowerOperand = interval == pf->intervalLowerOperands.end()
-                              ? IntegerAttr{}
-                              : b.getI64IntegerAttr(interval->second);
-      if (assign && lowerOperand)
-        op->setAttr("dsa.interval_lower_operand", lowerOperand);
-      ok &= op->getAttr("dsa.interval_lower_operand") == lowerOperand;
       int64_t width = pf->memberWidths.lookup(op);
       auto panelWidth = width ? b.getI64IntegerAttr(width) : IntegerAttr{};
       if (assign && panelWidth)

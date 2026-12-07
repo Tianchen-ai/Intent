@@ -5,6 +5,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -26,6 +27,34 @@ using iblock::OrderedSliceRead;
 using iblock::OrderedSliceWrite;
 
 namespace {
+struct LocalExpression {
+  SetVector<Operation *> operations;
+  SetVector<Value> captures;
+
+  static FailureOr<LocalExpression>
+  get(Operation &root, function_ref<bool(Value)> isInput) {
+    LocalExpression expression;
+    BackwardSliceOptions options;
+    options.omitBlockArguments = true;
+    options.filter = [&](Operation *def) {
+      return def->getBlock() == root.getBlock() && def->getNumRegions() == 0 &&
+             def->getNumResults() == 1 && !isInput(def->getResult(0)) &&
+             def->getResult(0).getType().isIntOrIndexOrFloat() &&
+             isMemoryEffectFree(def);
+    };
+    getBackwardSlice(&root, &expression.operations, options);
+    expression.operations.insert(&root);
+    for (Operation *op : expression.operations)
+      for (Value arg : op->getOperands())
+        if (!expression.operations.contains(arg.getDefiningOp())) {
+          if (!isInput(arg))
+            return failure();
+          expression.captures.insert(arg);
+        }
+    return expression;
+  }
+};
+
 class PanelSchedule {
   func::FuncOp fn;
   Operation &space;
@@ -121,7 +150,8 @@ class PanelSchedule {
     Block *body = b.createBlock(&op.getBody());
     Value l = body->addArgument(b.getF32Type(), loc);
     Value r = body->addArgument(b.getF32Type(), loc);
-    b.create<arith::AddFOp>(loc, l, r);
+    Value sum = b.create<arith::AddFOp>(loc, l, r);
+    b.create<Finish>(loc, sum);
   }
   scf::ForOp forLoopCarry(Value begin, Value end, Value step, ValueRange initial,
                          llvm::function_ref<void(Value, ValueRange)> emit) {
@@ -996,8 +1026,6 @@ LogicalResult PanelSchedule::emitPanels() {
                   for (Operation &bop : loop.getBody()->without_terminator()) {
                     auto offsets =
                         bop.getAttrOfType<DenseI64ArrayAttr>("dsa.member_offsets");
-                    auto lowerOperand =
-                        bop.getAttrOfType<IntegerAttr>("dsa.interval_lower_operand");
                     auto division = bop.getAttrOfType<IntegerAttr>("dsa.division_rows");
                     bool prefix = bop.hasAttr("dsa.prefix_restricted");
                     bool slice = isa<OrderedSliceRead>(bop);
@@ -1021,9 +1049,9 @@ LogicalResult PanelSchedule::emitPanels() {
                       indexRamp = index == loop.getInductionVar();
                     }
 
-                    if (lowerOperand || division) {
+                    if (division) {
                       Value dst = slotAt(&bop, 0, b.getF32Type());
-                      if (division && division.getInt() > 1) {
+                      if (division.getInt() > 1) {
                         Value members = cI64(division.getInt());
                         forLoop(cI64(0), cI64(M), members, [&](Value r) {
                           auto panel = [&](Value slot) {
@@ -1046,36 +1074,12 @@ LogicalResult PanelSchedule::emitPanels() {
                           if (v == rowArg) return b.create<arith::AddIOp>(loc,rowBase,r);
                           return ownerScalars.contains(v) ? loadAt(slotEnv.lookup(v),r) : loopScalars.lookup(v);
                         };
-                        auto d = ptr(dst);
-                        if (division) {
-                          emitLocalApply(
-                              b, bop, d, cI64(S), true,
-                              {ptr(slotEnv.lookup(bop.getOperand(0))),
-                               scalar(bop.getOperand(1))},
-                              {}, slotAt(&bop, 1, b.getF32Type()));
-                          fence(FenceScope::Compute);
-                          return;
-                        }
-                        auto mask = bop.getOperand(0).getDefiningOp<arith::AndIOp>();
-                        // Clamp before subtracting: row bounds can be signed
-                        // and need not fall inside this token strip.
-                        auto endpoint = [&](unsigned side)->Value {
-                          auto cmp = mask.getOperand(side).getDefiningOp<arith::CmpIOp>();
-                          Value low=b.create<arith::SubIOp>(loc,t0,cI64(1));
-                          Value high=b.create<arith::AddIOp>(loc,low,cI64(S));
-                          Value end=b.create<arith::MinSIOp>(loc,high,
-                              b.create<arith::MaxSIOp>(loc,low,toI64(scalar(cmp.getRhs()))));
-                          return b.create<arith::SubIOp>(loc,end,low);
-                        };
-                        unsigned lower = lowerOperand.getInt();
-                        auto begin=endpoint(lower),end=endpoint(1-lower);
-                        fillVec(d,cI64(S),scalar(bop.getOperand(2)));
+                        emitLocalApply(
+                            b, bop, ptr(dst), cI64(S), true,
+                            {ptr(slotEnv.lookup(bop.getOperand(0))),
+                             scalar(bop.getOperand(1))},
+                            {}, slotAt(&bop, 1, b.getF32Type()));
                         fence(FenceScope::Compute);
-                        ifThen(b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::sgt,end,begin),[&]{
-                          auto at=[&](Value v){return makeAddr(v, {begin}, {cI64(1)});};
-                          transfer(at(d), at(ptr(slotEnv.lookup(bop.getOperand(1)))), b.create<arith::SubIOp>(loc,end,begin));
-                          fence(FenceScope::Transfer);
-                        });
                       });
                       slotEnv[bop.getResult(0)] = dst;
                       continue;
@@ -1084,7 +1088,39 @@ LogicalResult PanelSchedule::emitPanels() {
                       Value dst = slotAt(&bop, 0, b.getF32Type());
                       bool broadcast = !intentdsl::dsa::ownerValueDependsOn(
                           bop.getResult(0), loop.getInductionVar());
+                      Value iv = loop.getInductionVar();
+                      auto isInput = [&](Value v) {
+                        return v.getType().isIntOrIndexOrFloat() &&
+                               (v == rowArg || v == iv || loopScalars.contains(v) ||
+                                (slotEnv.contains(v) && !panelFeat.contains(v)));
+                      };
+                      auto expression = LocalExpression::get(bop, isInput);
                       forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
+                        if (!broadcast && succeeded(expression)) {
+                          auto rowPtr = [&](Value ptr) {
+                            return makeAddr(ptr, {r}, {cI64(S)});
+                          };
+                          SmallVector<Value> inputs;
+                          SmallVector<int64_t> indexed;
+                          for (Value v : expression->captures) {
+                            if (v == iv) {
+                              indexed.push_back(inputs.size());
+                              inputs.push_back(t0);
+                            } else if (v == rowArg) {
+                              inputs.push_back(b.create<arith::AddIOp>(loc, rowBase, r));
+                            } else if (Value scalar = loopScalars.lookup(v)) {
+                              inputs.push_back(scalar);
+                            } else if (ownerScalars.contains(v)) {
+                              inputs.push_back(loadAt(slotEnv.lookup(v), r));
+                            } else {
+                              inputs.push_back(rowPtr(slotEnv.lookup(v)));
+                            }
+                          }
+                          emitLocalExpression(b, expression->operations.getArrayRef(),
+                                              expression->captures.getArrayRef(), inputs,
+                                              rowPtr(dst), cI64(S), indexed);
+                          return;
+                        }
                         auto emitLane = [&](Value j) {
                           auto offset = b.create<arith::AddIOp>(
                               loc, j, b.create<arith::MulIOp>(loc, r, cI64(S)));
