@@ -166,7 +166,7 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       if(failed(bindMatrix(f,phase,true,target)))signalPassFailure();
       return;
     }
-    if (intentdsl::kir::orderedOwners(f)) {
+    if (intentdsl::kir::orderedOwners(f) || intentdsl::dsa::hasOwnerSchedule(f)) {
       if (phase == 2) {
         if (failed(lowerOrderedToCallable(getOperation(), target)))
           signalPassFailure();
@@ -294,7 +294,7 @@ LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
   if (failed(intentdsl::dsa::verifyProgram(m, p, true)))
     return failure();
   if(intentdsl::kir::matrixDomain(fn))return bindMatrix(fn,stage,false,p);
-  if (intentdsl::kir::orderedOwners(fn))
+  if (intentdsl::kir::orderedOwners(fn) || intentdsl::dsa::hasOwnerSchedule(fn))
     return success();
   auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
   if (layout && layout.contains("library_impl")) {
@@ -497,6 +497,7 @@ void bind(Unit &u) {
          COMPILERINFRA_SOURCE});
     ++stage;
   }
+  ownerSchedulePatterns(u, u.boundaries.back().value.gate);
   localApplyPatterns(u, u.boundaries.back().value.gate);
   panelContractPatterns(u, u.boundaries.back().value.gate);
   panelReducePatterns(u, u.boundaries.back().value.gate);

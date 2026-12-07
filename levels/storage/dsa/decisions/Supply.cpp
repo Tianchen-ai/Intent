@@ -3,6 +3,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/algorithm/kir/ir/Segment.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "llvm/Support/MathExtras.h"
 #include <climits>
 #include <set>
@@ -371,6 +372,7 @@ void supply(Unit &u) {
   family.applies = [](Operation *op) {
     return isa<func::FuncOp>(op) &&
            !intentdsl::kir::orderedOwners(cast<func::FuncOp>(op)) &&
+           !intentdsl::dsa::hasOwnerSchedule(cast<func::FuncOp>(op)) &&
            !intentdsl::kir::matrixDomain(cast<func::FuncOp>(op));
   };
   family.read = [](Operation *op) { return op->getAttr("dsa.pending"); };

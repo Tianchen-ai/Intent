@@ -1,4 +1,5 @@
 #include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/PlaneStencil.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -541,7 +542,12 @@ void ownerSupply(Unit &u) {
       o->removeAttr("dsa.owner_choice");
       o->setAttr("dsa.schedule", b.getStringAttr("participant-stride"));
       o->setAttr("dsa.transfers", mode);
-      return finish();
+      if (auto error = finish())
+        return error;
+      if (failed(dsa::verifyProgram(fn->getParentOfType<ModuleOp>(), p, true)) ||
+          failed(dsa::materializeOwnerPanelSchedule(fn, p, b)))
+        return llvm::createStringError("invalid supplied owner panel");
+      return llvm::Error::success();
     }
 
     auto streams =

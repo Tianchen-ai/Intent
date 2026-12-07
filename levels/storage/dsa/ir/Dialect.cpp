@@ -4,6 +4,8 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/IR/OpImplementation.h"
+#include "Enums.h.inc"
+#include "Enums.cpp.inc"
 #include "Dialect.h.inc"
 #include "Dialect.cpp.inc"
 #define GET_OP_CLASSES

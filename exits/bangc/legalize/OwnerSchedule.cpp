@@ -1,0 +1,264 @@
+#include "Rows.h"
+#include "intentdsl/exits/bangc/ir/Dialect.h"
+#include "intentdsl/levels/algorithm/kir/ir/Domain.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/SCF/Transforms/Patterns.h"
+#include "mlir/Transforms/DialectConversion.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/ADT/StringSwitch.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/storage/dsa/Ops.h.inc"
+
+namespace CI_UNIT_NAMESPACE {
+using namespace compilerinfra;
+using namespace mlir;
+using namespace intentdsl::bangc_src;
+namespace dsa = intentdsl::dsa;
+
+namespace {
+std::optional<unsigned> physicalSpace(MemRefType type) {
+  auto space = dyn_cast_or_null<StringAttr>(type.getMemorySpace());
+  if (!space)
+    return std::nullopt;
+  return llvm::StringSwitch<std::optional<unsigned>>(space.getValue())
+      .Case("external", 0).Case("private", 1).Case("weights", 3).Case("shared", 4)
+      .Default(std::nullopt);
+}
+
+template <typename Source, typename Target>
+struct ConvertLocalMemory : OpConversionPattern<Source> {
+  using OpConversionPattern<Source>::OpConversionPattern;
+  LogicalResult matchAndRewrite(Source op, typename Source::Adaptor args,
+                                ConversionPatternRewriter &b) const override {
+    SmallVector<Type> results;
+    if (failed(this->getTypeConverter()->convertTypes(op->getResultTypes(), results)))
+      return b.notifyMatchFailure(op, "unsupported local result type");
+    b.template replaceOpWithNewOp<Target>(op, results, args.getOperands());
+    return success();
+  }
+};
+
+struct ConvertAllocation : OpConversionPattern<dsa::LocalAllocOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(dsa::LocalAllocOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Type type = getTypeConverter()->convertType(op.getType());
+    switch (physicalSpace(cast<MemRefType>(op.getType())).value_or(0)) {
+    case 1: b.replaceOpWithNewOp<NramBufferOp>(op, type, args.getElementsAttr()); break;
+    case 3: b.replaceOpWithNewOp<WramBufferOp>(op, type, args.getElementsAttr()); break;
+    case 4: b.replaceOpWithNewOp<SramBufferOp>(op, type, args.getElementsAttr()); break;
+    default: return b.notifyMatchFailure(op, "cannot allocate external memory");
+    }
+    return success();
+  }
+};
+
+struct ConvertAddress : OpConversionPattern<dsa::LinearAddressOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(dsa::LinearAddressOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto address = b.replaceOpWithNewOp<AddressOp>(
+        op, getTypeConverter()->convertType(op.getType()), args.getBase(),
+        args.getCoordinates(), args.getStrides(), b.getI32IntegerAttr(64));
+    for (StringRef attr : {"block.tile_axes", "block.tile_sizes"})
+      if (auto fact = op->getAttr(attr))
+        address->setAttr(("bangc." + attr.drop_front(6)).str(), fact);
+    return success();
+  }
+};
+
+template <typename Source, typename Target>
+struct ConvertTransfer : OpConversionPattern<Source> {
+  using OpConversionPattern<Source>::OpConversionPattern;
+  LogicalResult matchAndRewrite(Source op, typename Source::Adaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto memory = [](Value value) -> StringRef {
+      auto memref = cast<MemRefType>(value.getType());
+      auto attr = dyn_cast_or_null<IntegerAttr>(memref.getMemorySpace());
+      switch (attr ? attr.getInt() : 0) {
+      case 0: return "GDRAM";
+      case 1: return "NRAM";
+      case 3: return "WRAM";
+      case 4: return "SRAM";
+      default: return {};
+      }
+    };
+    StringRef src = memory(args.getSource()), dst = memory(args.getDestination());
+    if (src.empty() || dst.empty())
+      return b.notifyMatchFailure(op, "unsupported DMA address space");
+    auto direction = b.getStringAttr((src + "2" + dst).str());
+    b.template replaceOpWithNewOp<Target>(op, TypeRange{}, args.getOperands(),
+        ArrayRef<NamedAttribute>{b.getNamedAttr("direction", direction),
+                                 b.getNamedAttr("async", args.getAsyncAttr())});
+    return success();
+  }
+};
+
+struct ConvertFence : OpConversionPattern<dsa::FenceOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(dsa::FenceOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto scope = args.getScope() == dsa::FenceScope::Transfer
+        ? "io" : dsa::stringifyFenceScope(args.getScope());
+    b.replaceOpWithNewOp<SyncOp>(op, b.getStringAttr(scope));
+    return success();
+  }
+};
+
+struct ConvertRange : OpConversionPattern<dsa::ParticipantRangeOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(dsa::ParticipantRangeOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto symbol = [&](StringRef name) -> Value {
+      return b.create<SymbolOp>(op.getLoc(), b.getI64Type(), b.getStringAttr(name));
+    };
+    Value limit = symbol(args.getDispatchSubset() ? "dispatch_end" : "grid");
+    Value id = symbol("taskId");
+    if (args.getDispatchSubset())
+      id = b.create<arith::AddIOp>(op.getLoc(), id, symbol("dispatch_begin"));
+    b.replaceOp(op, {id, limit, symbol("taskDim")});
+    return success();
+  }
+};
+
+template <typename Source, typename Target>
+struct ConvertPanelPrimitive : OpConversionPattern<Source> {
+  ConvertPanelPrimitive(TypeConverter &converter, MLIRContext *ctx,
+                        const TargetProfile &profile, StringRef implementation)
+      : OpConversionPattern<Source>(converter, ctx),
+        profile(profile), implementation(implementation) {}
+  LogicalResult matchAndRewrite(Source op, typename Source::Adaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (auto error = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    OperationState state(op.getLoc(), Target::getOperationName());
+    state.addTypes(op->getResultTypes());
+    state.addOperands(args.getOperands());
+    state.addAttributes(op->getAttrs());
+    if constexpr (std::is_same_v<Source, dsa::FinitePanelOp>) {
+      Type element = cast<MemRefType>(args.getInput().getType()).getElementType();
+      Value exponent = b.create<arith::ConstantIntOp>(
+          op.getLoc(), element.isF16() ? 0x7c00 : 0x7f80, 32);
+      state.addOperands(exponent);
+    }
+    state.addAttribute("ci.implementation", b.getStringAttr(implementation));
+    auto native = b.create(state);
+    bindPatternRuntimeSource(b, *op, profile, implementation);
+    b.replaceOp(op, native->getResults());
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+  StringRef implementation;
+};
+
+bool isBf16Cast(Operation *op) {
+  Type input = op->getOperand(0).getType(), output = op->getResult(0).getType();
+  return (input.isBF16() && output.isF32()) ||
+         (input.isF32() && output.isBF16());
+}
+
+template <typename Op>
+struct ConvertBf16Cast : OpConversionPattern<Op> {
+  ConvertBf16Cast(TypeConverter &converter, MLIRContext *ctx,
+                  const TargetProfile &profile)
+      : OpConversionPattern<Op>(converter, ctx), profile(profile) {}
+  LogicalResult matchAndRewrite(Op op, typename Op::Adaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (!isBf16Cast(op))
+      return failure();
+    constexpr StringLiteral implementation = "exits/bangc::bf16-scalar-convert";
+    if (auto error = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    auto scalar = b.create<Bf16ScalarOp>(
+        op.getLoc(), op.getType(), ValueRange{args.getIn()},
+        b.getStringAttr(op.getType().isBF16() ? "narrow" : "widen"));
+    scalar->setAttr("ci.implementation", b.getStringAttr(implementation));
+    bindPatternRuntimeSource(b, *op, profile, implementation);
+    b.replaceOp(op, scalar.getResult());
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+} // namespace
+
+void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
+  std::vector<std::string> roots;
+  auto illegal = [&](StringRef name) {
+    roots.push_back(name.str());
+    gate.illegalOps.insert(name.str());
+  };
+  illegal(dsa::LocalAllocOp::getOperationName());
+  illegal(dsa::LocalViewOp::getOperationName());
+  illegal(dsa::LinearAddressOp::getOperationName());
+  illegal(dsa::TransferOp::getOperationName());
+  illegal(dsa::StridedTransferOp::getOperationName());
+  illegal(dsa::FenceOp::getOperationName());
+  illegal(dsa::ParticipantRangeOp::getOperationName());
+  illegal(dsa::LoadElementOp::getOperationName());
+  illegal(dsa::StoreElementOp::getOperationName());
+  illegal(dsa::LocalFillOp::getOperationName());
+  illegal(dsa::TransposePanelOp::getOperationName());
+  illegal(dsa::NormalProductPanelOp::getOperationName());
+  illegal(dsa::FinitePanelOp::getOperationName());
+  for (StringRef name : {"arith.extf", "arith.truncf"}) {
+    roots.push_back(name.str());
+    gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
+      return !isBf16Cast(site);
+    });
+  }
+  for (StringRef name : {"scf.for", "scf.if", "scf.while", "scf.yield", "scf.condition"}) {
+    roots.push_back(name.str());
+    gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
+      auto scheduled = [](Type type) {
+        auto memref = dyn_cast<MemRefType>(type);
+        return memref && physicalSpace(memref).has_value();
+      };
+      if (llvm::any_of(site->getOperandTypes(), scheduled) ||
+          llvm::any_of(site->getResultTypes(), scheduled))
+        return false;
+      for (Region &region : site->getRegions())
+        for (Block &block : region)
+          if (llvm::any_of(block.getArgumentTypes(), scheduled))
+            return false;
+      return true;
+    });
+  }
+  u.patterns.push_back(
+      {{"ordered-schedule", "bangc@callable", PatternKind::Conversion, std::move(roots),
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &p) {
+          auto *ctx = patterns.getContext();
+          converter->addConversion([](MemRefType type) -> Type {
+            auto space = physicalSpace(type);
+            if (!space)
+              return type;
+            return MemRefType::Builder(type).setMemorySpace(
+                IntegerAttr::get(IntegerType::get(type.getContext(), 32), *space));
+          });
+          scf::populateSCFStructuralTypeConversions(*converter, patterns);
+          patterns.add<ConvertRange, ConvertAllocation, ConvertAddress, ConvertFence,
+                       ConvertLocalMemory<dsa::LocalViewOp, NramPtrOp>,
+                       ConvertLocalMemory<dsa::LoadElementOp, LoadScalarOp>,
+                       ConvertLocalMemory<dsa::StoreElementOp, StoreScalarOp>,
+                       ConvertLocalMemory<dsa::LocalFillOp, FillOp>,
+                       ConvertTransfer<dsa::TransferOp, Memcpy1DOp>,
+                       ConvertTransfer<dsa::StridedTransferOp, Memcpy2DOp>>(*converter, ctx);
+          patterns.add<ConvertPanelPrimitive<dsa::TransposePanelOp, TileTransposeOp>>(
+              *converter, ctx, p, "exits/bangc::nram-transpose");
+          patterns.add<ConvertPanelPrimitive<dsa::FinitePanelOp, FinitePanelOp>>(
+              *converter, ctx, p, "exits/bangc::finite-panel");
+          patterns.add<ConvertPanelPrimitive<dsa::NormalProductPanelOp, Bf16PanelGuardOp>>(
+              *converter, ctx, p, "exits/bangc::bf16-panel-guard");
+          patterns.add<ConvertBf16Cast<arith::ExtFOp>, ConvertBf16Cast<arith::TruncFOp>>(
+              *converter, ctx, p);
+        }}, COMPILERINFRA_SOURCE});
+}
+} // namespace CI_UNIT_NAMESPACE

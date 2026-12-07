@@ -1,4 +1,5 @@
 #include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/PlaneStencil.h"
 #include "intentdsl/levels/execution/block/decisions/Verify.h"
 #include "../decisions/Plan.h"
@@ -542,6 +543,9 @@ LogicalResult verifyLocalCapacity(func::FuncOp fn,
 }
 LogicalResult verifyProgram(ModuleOp m, const compilerinfra::TargetProfile &p,
                             bool supplied) {
+  auto funcs = m.getOps<func::FuncOp>();
+  if (supplied && llvm::hasSingleElement(funcs) && hasOwnerSchedule(*funcs.begin()))
+    return verifyOwnerSchedule(*funcs.begin(), p);
   if (failed(verifySupply(m, p, supplied)))
     return failure();
   if (!supplied)

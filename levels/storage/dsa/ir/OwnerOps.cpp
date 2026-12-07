@@ -1,0 +1,187 @@
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
+namespace intentdsl::dsa {
+using namespace mlir;
+namespace {
+bool hasScheduledMemorySpace(Value value, unsigned code) {
+  auto memref = dyn_cast<MemRefType>(value.getType());
+  if (!memref)
+    return false;
+  Attribute space = memref.getMemorySpace();
+  if (auto id = dyn_cast_or_null<IntegerAttr>(space))
+    return id.getInt() == code;
+  auto label = dyn_cast_or_null<StringAttr>(space);
+  return label && label == (code == 1 ? "private" : "weights");
+}
+} // namespace
+
+LogicalResult PanelContractOp::verify() {
+  auto element = [](Value value) {
+    return cast<MemRefType>(value.getType()).getElementType();
+  };
+  Type input = element(getLhs());
+  if (!hasScheduledMemorySpace(getOutput(), 1) || !element(getOutput()).isF32() ||
+      !hasScheduledMemorySpace(getLhs(), 1) || !hasScheduledMemorySpace(getRhs(), 1) ||
+      !hasScheduledMemorySpace(getFilter(), 3) ||
+      input != element(getRhs()) || input != element(getFilter()) ||
+      !(input.isF16() || input.isBF16() || input.isF32()))
+    return emitOpError("requires matching NRAM/WRAM inputs and an f32 NRAM accumulator");
+  if (getRowsAttr().getInt() <= 0 || getColumnsAttr().getInt() <= 0 ||
+      getDepthAttr().getInt() <= 0)
+    return emitOpError("requires positive panel dimensions");
+  return success();
+}
+
+LogicalResult PanelReduceOp::verify() {
+  for (Value buffer : {getOutput(), getScratch(), getInput()})
+    if (!hasScheduledMemorySpace(buffer, 1) ||
+        !cast<MemRefType>(buffer.getType()).getElementType().isF32())
+      return emitOpError("requires f32 NRAM buffers");
+  if (getCombine().empty())
+    return emitOpError("requires a combiner");
+  Block &body = getCombine().front();
+  if (body.getNumArguments() != 2 || !llvm::hasSingleElement(body))
+    return emitOpError("requires one operation combining two row elements");
+  Operation &combiner = body.front();
+  if (combiner.getNumOperands() != 2 || combiner.getNumResults() != 1 ||
+      combiner.getNumRegions() || !isMemoryEffectFree(&combiner) ||
+      !combiner.getResult(0).getType().isF32() ||
+      !llvm::is_contained(combiner.getOperands(), body.getArgument(0)) ||
+      !llvm::is_contained(combiner.getOperands(), body.getArgument(1)) ||
+      !llvm::all_of(body.getArgumentTypes(), [](Type type) { return type.isF32(); }))
+    return emitOpError("requires a pure binary f32 combiner");
+  return success();
+}
+
+LogicalResult PanelMemberFoldOp::verify() {
+  if (!hasScheduledMemorySpace(getOutput(), 1) ||
+      !cast<MemRefType>(getOutput().getType()).getElementType().isF32())
+    return emitOpError("requires an f32 NRAM output");
+  if (getTerm().empty() || getTerm().front().getNumArguments() != 4 ||
+      !llvm::all_of(getTerm().front().getArguments().take_front(3),
+                    [](Value value) { return value.getType().isInteger(64); }) ||
+      !getTerm().front().getArgument(3).getType().isF32() ||
+      !isa<PanelValueOp>(getTerm().front().getTerminator()))
+    return emitOpError("requires a term of row, column, depth and accumulator");
+  return success();
+}
+
+LogicalResult LocalApplyOp::verify() {
+  auto localElement = [&](Value value) -> Type {
+    if (hasScheduledMemorySpace(value, 1))
+      return cast<MemRefType>(value.getType()).getElementType();
+    return value.getType().isIntOrIndexOrFloat() ? value.getType() : Type{};
+  };
+  auto storageType = [&](Type type) -> Type {
+    return type && type.isIndex() ? IntegerType::get(getContext(), 64) : type;
+  };
+  if (!hasScheduledMemorySpace(getOutput(), 1) || getBody().empty())
+    return emitOpError("requires an NRAM output and a scalar body");
+  if (getScratch() && !hasScheduledMemorySpace(getScratch(), 1))
+    return emitOpError("requires NRAM scratch");
+  Block &body = getBody().front();
+  if (!llvm::hasSingleElement(body) || body.getNumArguments() != getInputs().size())
+    return emitOpError("requires one scalar operation with arguments matching inputs");
+  Operation &scalar = body.front();
+  if (scalar.getNumResults() != 1 || scalar.getNumRegions() ||
+      !isMemoryEffectFree(&scalar) ||
+      localElement(getOutput()) != storageType(scalar.getResult(0).getType()))
+    return emitOpError("requires a pure scalar result matching the NRAM output");
+  for (auto [arg, input] : llvm::zip_equal(body.getArguments(), getInputs()))
+    if (storageType(arg.getType()) != storageType(localElement(input)))
+      return emitOpError("input and scalar argument types differ");
+  if (auto indexed = getIndexedInputsAttr())
+    for (int64_t i : indexed.asArrayRef())
+      if (i < 0 || uint64_t(i) >= getInputs().size() ||
+          !getInputs()[i].getType().isInteger(64))
+        return emitOpError("indexed input must refer to an i64 base");
+  if (auto divisors = getInputDivisorsAttr()) {
+    if (divisors.size() != getInputs().size())
+      return emitOpError("input divisors must match input count");
+    for (auto [input, divisor] : llvm::zip_equal(getInputs(), divisors.asArrayRef()))
+      if (divisor <= 0 || (divisor > 1 && !isa<MemRefType>(input.getType())))
+        return emitOpError("a group divisor must address an NRAM input");
+  }
+  if (llvm::any_of(scalar.getOperands(), [&](Value operand) {
+        auto arg = dyn_cast<BlockArgument>(operand);
+        return !arg || arg.getOwner() != &body;
+      }))
+    return emitOpError("scalar body must read its own arguments");
+  return success();
+}
+
+void emitLocalApply(OpBuilder &b, Operation &source, Value output, Value lanes,
+                    bool full, ValueRange inputs, ArrayRef<int64_t> indexed,
+                    Value scratch, Value live, ArrayRef<int64_t> inputDivisors) {
+  const auto loc = source.getLoc();
+  auto apply = b.create<LocalApplyOp>(loc, output, lanes, live ? live : lanes,
+                                    full ? b.getUnitAttr() : UnitAttr{},
+                                    indexed.empty() ? DenseI64ArrayAttr{}
+                                                    : b.getDenseI64ArrayAttr(indexed),
+                                    inputDivisors.empty() ? DenseI64ArrayAttr{}
+                                                          : b.getDenseI64ArrayAttr(inputDivisors),
+                                    scratch, inputs);
+  OpBuilder::InsertionGuard insertion(b);
+  Block *body = b.createBlock(&apply.getBody());
+  IRMapping args;
+  for (Value operand : source.getOperands())
+    args.map(operand, body->addArgument(getElementTypeOrSelf(operand), loc));
+  auto *scalar = b.clone(source, args);
+  scalar->getResult(0).setType(getElementTypeOrSelf(source.getResult(0)));
+  llvm::SmallVector<mlir::StringAttr> placement;
+  for (auto attr : scalar->getAttrs())
+    if (attr.getName().strref().starts_with("dsa."))
+      placement.push_back(attr.getName());
+  for (auto attr : placement)
+    scalar->removeAttr(attr);
+}
+
+void emitPanelReduction(OpBuilder &b, Operation &combiner, Value output,
+                        Value scratch, Value input, Value rows, Value pitch,
+                        Value live, Value initial, unsigned carryOperand) {
+  auto loc = combiner.getLoc();
+  auto op = b.create<PanelReduceOp>(loc, output, scratch, input, rows, pitch,
+                                   live, initial);
+  OpBuilder::InsertionGuard guard(b);
+  auto *body = b.createBlock(&op.getCombine());
+  IRMapping map;
+  for (unsigned index : {carryOperand, 1 - carryOperand}) {
+    Value operand = combiner.getOperand(index);
+    map.map(operand, body->addArgument(operand.getType(), loc));
+  }
+  b.clone(combiner, map);
+}
+
+void emitPanelMemberFold(OpBuilder &b, Location loc, Value output, Value rows,
+                         Value pitch, Value columns, Value depth, bool readInitial,
+                         llvm::function_ref<Value(Value, Value, Value, Value)> term) {
+  auto op = b.create<PanelMemberFoldOp>(
+      loc, output, rows, pitch, columns, depth,
+      readInitial ? b.getUnitAttr() : UnitAttr{});
+  OpBuilder::InsertionGuard guard(b);
+  auto *block = b.createBlock(&op.getTerm());
+  for (unsigned i = 0; i < 3; ++i)
+    block->addArgument(b.getI64Type(), loc);
+  block->addArgument(b.getF32Type(), loc);
+  Value value = term(block->getArgument(0), block->getArgument(1),
+                     block->getArgument(2), block->getArgument(3));
+  b.create<PanelValueOp>(loc, value);
+}
+
+void emitPanelContract(OpBuilder &b, Location loc, Value output, Value lhs,
+                       Value rhs, Value filter, int64_t rows, int64_t columns,
+                       int64_t depth, bool accumulate, bool guarded,
+                       bool preserveSubnormals) {
+  b.create<PanelContractOp>(loc, output, lhs, rhs, filter,
+                            b.getI64IntegerAttr(rows), b.getI64IntegerAttr(columns),
+                            b.getI64IntegerAttr(depth), b.getBoolAttr(accumulate),
+                            guarded ? b.getUnitAttr() : UnitAttr{},
+                            preserveSubnormals ? b.getUnitAttr() : UnitAttr{});
+}
+
+} // namespace intentdsl::dsa

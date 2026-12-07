@@ -1,4 +1,5 @@
 include "mlir/IR/OpBase.td"
+include "mlir/IR/EnumAttr.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 
 def SupplyDialect : Dialect {
@@ -76,3 +77,118 @@ def SupplyIndexedPut : Op<SupplyDialect,"unique_put"> {let arguments=(ins AnyMem
 def SupplyDialect_PublishOffsets : Op<SupplyDialect,"publish_offsets"> {let arguments=(ins AnyMemRef:$offsets,AnyMemRef:$total,AnyTensor:$columns,I1Tensor:$active,I32Tensor:$prefix);let results=(outs I1:$done);}
 def SupplyDialect_RangesAt : Op<SupplyDialect,"fill_ranges_at"> {let arguments=(ins AnyMemRef:$out,AnyMemRef:$offsets,AnyTensor:$columns,I1Tensor:$active,I64Attr:$unit,UnitAttr:$disjoint_in_bounds);let results=(outs I1:$done);}
 def LibraryCall : Inst<"library_call", (ins Variadic<AnyType>:$args, StrAttr:$kind, StrAttr:$implementation), (outs)>;
+
+// An owner schedule has one device body. SCF in the body describes the
+// actual participant, owner and strip loops before target instruction binding.
+def OwnerScheduleOp : Inst<"owner_schedule",
+    (ins I64Attr:$owners, I64Attr:$tile, I64Attr:$participants,
+         I64Attr:$owner_bytes, I64Attr:$dispatch_span), (outs),
+    [SingleBlock, NoTerminator, RecursiveMemoryEffects]> {
+  let regions = (region AnyRegion:$body);
+}
+
+def ParticipantRangeOp : Inst<"participant_range",
+    (ins BoolAttr:$dispatch_subset), (outs I64:$id, I64:$limit, I64:$stride), [Pure]>;
+
+def LocalAllocOp : Inst<"local_alloc", (ins I64Attr:$elements),
+    (outs Res<AnyMemRef, "", [MemAlloc]>:$buffer)>;
+def LocalViewOp : Inst<"local_view", (ins AnyMemRef:$base, I64:$byte_offset),
+    (outs AnyMemRef:$view), [Pure]>;
+def LinearAddressOp : Inst<"linear_address",
+    (ins AnyMemRef:$base, Variadic<I64>:$coordinates, Variadic<I64>:$strides),
+    (outs AnyMemRef:$address), [Pure, AttrSizedOperandSegments]>;
+
+def TransferOp : Inst<"transfer",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$destination,
+         Arg<AnyMemRef, "", [MemRead]>:$source, I64:$elements, BoolAttr:$async),
+    (outs)>;
+def StridedTransferOp : Inst<"strided_transfer",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$destination,
+         Arg<AnyMemRef, "", [MemRead]>:$source, I64:$width, I64:$destination_stride,
+         I64:$source_stride, I64:$additional_rows, BoolAttr:$async), (outs)>;
+
+def WaitTransfer : I32EnumAttrCase<"Transfer", 0, "transfer">;
+def WaitCompute : I32EnumAttrCase<"Compute", 1, "compute">;
+def WaitAll : I32EnumAttrCase<"All", 2, "all">;
+def FenceScope : I32EnumAttr<"FenceScope", "operations completed at the fence",
+    [WaitTransfer, WaitCompute, WaitAll]> {
+  let cppNamespace = "::intentdsl::dsa";
+}
+def FenceOp : Inst<"fence", (ins FenceScope:$scope), (outs)>;
+
+def LocalFillOp : Inst<"local_fill",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$destination, I64:$elements,
+         AnyType:$value), (outs)>;
+def LoadElementOp : Inst<"load_element",
+    (ins Arg<AnyMemRef, "", [MemRead]>:$source, I64:$index), (outs AnyType:$value)>;
+def StoreElementOp : Inst<"store_element",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$destination, I64:$index, AnyType:$value),
+    (outs)>;
+def TransposePanelOp : Inst<"transpose_panel",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$output, Arg<AnyMemRef, "", [MemRead]>:$input,
+         I64:$rows, I64:$columns), (outs)>;
+
+// Scratch for panel predicates is explicitly placed. Both tests inspect all
+// resident elements, including any padding established by a preceding fill.
+def FinitePanelOp : Inst<"finite_panel",
+    (ins Arg<AnyMemRef, "", [MemRead]>:$input,
+         Arg<AnyMemRef, "", [MemWrite]>:$scratch, I64:$elements), (outs I1:$valid)>;
+def NormalProductPanelOp : Inst<"normal_product_panel",
+    (ins Arg<AnyMemRef, "", [MemRead]>:$input,
+         Arg<AnyMemRef, "", [MemWrite]>:$magnitude_scratch,
+         Arg<AnyMemRef, "", [MemWrite]>:$flag_scratch, I64:$elements,
+         I64Attr:$scratch_elements), (outs I1:$valid)>;
+
+// Compute one bank of a contraction. The schedule supplies both the NRAM
+// panel and its staged WRAM view. The NRAM operands also define the scalar
+// implementation.
+def PanelContractOp : Op<SupplyDialect, "panel_contract"> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$output,
+                       Arg<AnyMemRef, "", [MemRead]>:$lhs,
+                       Arg<AnyMemRef, "", [MemRead]>:$rhs,
+                       Arg<AnyMemRef, "", [MemRead]>:$filter,
+                       I64Attr:$rows, I64Attr:$columns, I64Attr:$depth,
+                       BoolAttr:$accumulate, UnitAttr:$guarded,
+                       UnitAttr:$preserve_subnormals);
+  let hasVerifier = 1;
+}
+
+// Fold each row's nonempty live prefix into output. With no initial value,
+// the first element is the seed and the combiner can be reassociated.
+def PanelReduceOp : Op<SupplyDialect, "panel_reduce", [SingleBlock, NoTerminator]> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
+                       Arg<AnyMemRef, "", [MemWrite]>:$scratch,
+                       Arg<AnyMemRef, "", [MemRead]>:$input,
+                       I64:$rows, I64:$pitch, I64:$live, Optional<F32>:$initial);
+  let regions = (region AnyRegion:$combine);
+  let hasVerifier = 1;
+}
+
+// Fold a local expression over depth for each output cell. The body receives
+// the row, column, depth coordinate, and current accumulator.
+def PanelMemberFoldOp : Op<SupplyDialect, "panel_member_fold",
+                               [SingleBlock, RecursiveMemoryEffects]> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$output,
+                       I64:$rows, I64:$pitch, I64:$columns, I64:$depth,
+                       UnitAttr:$read_initial);
+  let regions = (region AnyRegion:$term);
+  let hasVerifier = 1;
+}
+
+def PanelValueOp : Op<SupplyDialect, "panel_value",
+                         [Pure, Terminator, HasParent<"PanelMemberFoldOp">]> {
+  let arguments = (ins F32:$value);
+}
+
+// A single scalar operation over a strip. A memref input supplies one value
+// per lane, a scalar input is broadcast. The region arguments have the
+// original scalar types and its sole operation produces the stored value.
+def LocalApplyOp : Op<SupplyDialect, "local_apply",
+                          [AttrSizedOperandSegments, SingleBlock, NoTerminator]> {
+  let arguments = (ins AnyMemRef:$output, I64:$lanes, I64:$live, UnitAttr:$full,
+                       OptionalAttr<DenseI64ArrayAttr>:$indexed_inputs,
+                       OptionalAttr<DenseI64ArrayAttr>:$input_divisors,
+                       Optional<AnyMemRef>:$scratch, Variadic<AnyType>:$inputs);
+  let regions = (region AnyRegion:$body);
+  let hasVerifier = 1;
+}

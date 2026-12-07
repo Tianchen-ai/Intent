@@ -125,7 +125,8 @@ def test_attention_panel_selection(compiler, backend, mode):
         ir = cc.compile(root, exit=backend, through=stage, text=True)
     if backend == "bangc":
         # Storage supply is a decision family and remains independently selectable.
-        assert b'dsa.transfers = "panel-fold"' in ir
+        assert b'"dsa.owner_schedule"' in ir
+        assert b'"dsa.panel_contract"' in ir
     else:
         assert (b"block.pair_axis" in ir) == (mode == "default")
 

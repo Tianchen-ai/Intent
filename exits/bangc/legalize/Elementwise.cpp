@@ -8,11 +8,14 @@
 
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/storage/dsa/Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
 using namespace compilerinfra;
 using namespace intentdsl::bangc_src;
+using intentdsl::dsa::LocalApplyOp;
 
 namespace {
 Type elementType(Value value) {
@@ -375,32 +378,6 @@ Value emitSignedFloorDiv(OpBuilder &b, Location loc, Value lhs, Value rhs) {
   Value adjust = b.create<arith::AndIOp>(loc, nz, diff);
   return b.create<arith::SelectOp>(loc, adjust,
                                   b.create<arith::SubIOp>(loc, q, one), q);
-}
-
-void emitLocalApply(OpBuilder &b, Operation &source, Value output, Value lanes,
-                    bool full, ValueRange inputs, ArrayRef<int64_t> indexed,
-                    Value scratch, Value live, ArrayRef<int64_t> inputDivisors) {
-  const auto loc = source.getLoc();
-  auto apply = b.create<LocalApplyOp>(loc, output, lanes, live ? live : lanes,
-                                    full ? b.getUnitAttr() : UnitAttr{},
-                                    indexed.empty() ? DenseI64ArrayAttr{}
-                                                    : b.getDenseI64ArrayAttr(indexed),
-                                    inputDivisors.empty() ? DenseI64ArrayAttr{}
-                                                          : b.getDenseI64ArrayAttr(inputDivisors),
-                                    scratch, inputs);
-  OpBuilder::InsertionGuard insertion(b);
-  Block *body = b.createBlock(&apply.getBody());
-  IRMapping args;
-  for (Value operand : source.getOperands())
-    args.map(operand, body->addArgument(elementType(operand), loc));
-  auto *scalar = b.clone(source, args);
-  scalar->getResult(0).setType(elementType(source.getResult(0)));
-  llvm::SmallVector<mlir::StringAttr> placement;
-  for (auto attr : scalar->getAttrs())
-    if (attr.getName().strref().starts_with("dsa."))
-      placement.push_back(attr.getName());
-  for (auto attr : placement)
-    scalar->removeAttr(attr);
 }
 
 void localApplyPatterns(Unit &u, DialectGate &gate) {

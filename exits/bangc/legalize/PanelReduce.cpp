@@ -7,11 +7,16 @@
 
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/storage/dsa/Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
 using namespace intentdsl::bangc_src;
+using intentdsl::dsa::PanelMemberFoldOp;
+using intentdsl::dsa::PanelReduceOp;
+using intentdsl::dsa::PanelValueOp;
 
 namespace {
 template <typename Combiner>
@@ -167,38 +172,6 @@ void bindPatternRuntimeSource(RewriterBase &b, Operation &op,
   b.setInsertionPointToEnd(&sources);
   b.create<RuntimeSourceOp>(op.getLoc(),
                             FlatSymbolRefAttr::get(b.getContext(), implementation));
-}
-
-void emitPanelReduction(OpBuilder &b, Operation &combiner, Value output,
-                        Value scratch, Value input, Value rows, Value pitch,
-                        Value live, Value initial, unsigned carryOperand) {
-  auto loc = combiner.getLoc();
-  auto op = b.create<PanelReduceOp>(loc, output, scratch, input, rows, pitch,
-                                   live, initial);
-  OpBuilder::InsertionGuard guard(b);
-  auto *body = b.createBlock(&op.getCombine());
-  IRMapping map;
-  for (unsigned index : {carryOperand, 1 - carryOperand}) {
-    Value operand = combiner.getOperand(index);
-    map.map(operand, body->addArgument(operand.getType(), loc));
-  }
-  b.clone(combiner, map);
-}
-
-void emitPanelMemberFold(OpBuilder &b, Location loc, Value output, Value rows,
-                         Value pitch, Value columns, Value depth, bool readInitial,
-                         llvm::function_ref<Value(Value, Value, Value, Value)> term) {
-  auto op = b.create<PanelMemberFoldOp>(
-      loc, output, rows, pitch, columns, depth,
-      readInitial ? b.getUnitAttr() : UnitAttr{});
-  OpBuilder::InsertionGuard guard(b);
-  auto *block = b.createBlock(&op.getTerm());
-  for (unsigned i = 0; i < 3; ++i)
-    block->addArgument(b.getI64Type(), loc);
-  block->addArgument(b.getF32Type(), loc);
-  Value value = term(block->getArgument(0), block->getArgument(1),
-                     block->getArgument(2), block->getArgument(3));
-  b.create<PanelValueOp>(loc, value);
 }
 
 void panelReducePatterns(Unit &u, DialectGate &gate) {

@@ -7,11 +7,14 @@
 
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/storage/dsa/Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
 using namespace intentdsl::bangc_src;
+using intentdsl::dsa::PanelContractOp;
 
 namespace {
 struct WramPanelContract : OpConversionPattern<PanelContractOp> {
@@ -24,6 +27,8 @@ struct WramPanelContract : OpConversionPattern<PanelContractOp> {
     auto *storage = profile.services.get<intentdsl::dsa::MatrixStorage>();
     if (!storage || op.getColumns() != storage->coreGrid.filterColumns)
       return b.notifyMatchFailure(op, "columns do not match the target WRAM bank");
+    if (op.getPreserveSubnormals())
+      return b.notifyMatchFailure(op, "requires a subnormal-preserving product");
     Type element = cast<MemRefType>(args.getLhs().getType()).getElementType();
     StringRef mode = element.isF16() ? "f16" : element.isBF16() ? "bf16" : "f32";
     auto impl = ("exits/bangc::wram-conv-" + mode).str();
@@ -37,6 +42,38 @@ struct WramPanelContract : OpConversionPattern<PanelContractOp> {
     conv->setAttr("ci.implementation", b.getStringAttr(impl));
     if (op.getGuarded())
       conv->setAttr("bangc.guarded_bf16_window", b.getBoolAttr(true));
+    b.eraseOp(op);
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+
+struct IeeePanelContract : OpConversionPattern<PanelContractOp> {
+  IeeePanelContract(TypeConverter &converter, MLIRContext *context,
+                    const TargetProfile &profile)
+      : OpConversionPattern(converter, context, 2), profile(profile) {}
+
+  LogicalResult matchAndRewrite(PanelContractOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (!op.getPreserveSubnormals())
+      return failure();
+    if (!cast<MemRefType>(args.getLhs().getType()).getElementType().isBF16() ||
+        !op.getAccumulate())
+      return b.notifyMatchFailure(op, "requires initialized BF16 product output");
+    constexpr StringLiteral implementation = "exits/bangc::bf16-ieee-dot";
+    if (auto error = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    auto index = [&](int64_t value) -> Value {
+      return b.create<arith::ConstantIntOp>(op.getLoc(), value, 64);
+    };
+    Value rows = index(op.getRows()), columns = index(op.getColumns());
+    Value depth = index(op.getDepth());
+    auto dot = b.create<Bf16IeeeDotOp>(op.getLoc(), args.getOutput(), args.getLhs(),
+                                      args.getRhs(), rows, columns, depth, depth, columns);
+    dot->setAttr("ci.implementation", b.getStringAttr(implementation));
+    bindPatternRuntimeSource(b, *op, profile, implementation);
     b.eraseOp(op);
     return success();
   }
@@ -108,15 +145,6 @@ struct ScalarPanelContract : OpConversionPattern<PanelContractOp> {
 };
 } // namespace
 
-void emitPanelContract(OpBuilder &b, Location loc, Value output, Value lhs,
-                       Value rhs, Value filter, int64_t rows, int64_t columns,
-                       int64_t depth, bool accumulate, bool guarded) {
-  b.create<PanelContractOp>(loc, output, lhs, rhs, filter,
-                            b.getI64IntegerAttr(rows), b.getI64IntegerAttr(columns),
-                            b.getI64IntegerAttr(depth), b.getBoolAttr(accumulate),
-                            guarded ? b.getUnitAttr() : UnitAttr{});
-}
-
 void panelContractPatterns(Unit &u, DialectGate &gate) {
   std::string root = PanelContractOp::getOperationName().str();
   gate.illegalOps.insert(root);
@@ -130,7 +158,8 @@ void panelContractPatterns(Unit &u, DialectGate &gate) {
   u.patterns.push_back(
       {{"panel-scalar-product", "bangc@callable", PatternKind::Conversion, {root},
         [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &) {
+           const TargetProfile &profile) {
+          patterns.add<IeeePanelContract>(*converter, patterns.getContext(), profile);
           patterns.add<ScalarPanelContract>(*converter, patterns.getContext());
         }},
        COMPILERINFRA_SOURCE});

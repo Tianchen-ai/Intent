@@ -107,46 +107,6 @@ def WramConvOp : BangcOp<"wram_conv",
                        I64Attr:$bk);
 }
 
-// Compute one bank of a contraction. The schedule supplies both the NRAM
-// panel and its staged WRAM view. The NRAM operands also define the scalar
-// implementation.
-def PanelContractOp : BangcOp<"panel_contract"> {
-  let arguments = (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$output,
-                       Arg<AnyMemRef, "", [MemRead]>:$lhs,
-                       Arg<AnyMemRef, "", [MemRead]>:$rhs,
-                       Arg<AnyMemRef, "", [MemRead]>:$filter,
-                       I64Attr:$rows, I64Attr:$columns, I64Attr:$depth,
-                       BoolAttr:$accumulate, UnitAttr:$guarded);
-  let hasVerifier = 1;
-}
-
-// Fold each row's nonempty live prefix into output. With no initial value,
-// the first element is the seed and the combiner can be reassociated.
-def PanelReduceOp : BangcOp<"panel_reduce", [SingleBlock, NoTerminator]> {
-  let arguments = (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
-                       Arg<AnyMemRef, "", [MemWrite]>:$scratch,
-                       Arg<AnyMemRef, "", [MemRead]>:$input,
-                       I64:$rows, I64:$pitch, I64:$live, Optional<F32>:$initial);
-  let regions = (region AnyRegion:$combine);
-  let hasVerifier = 1;
-}
-
-// Fold a local expression over depth for each output cell. The body receives
-// the row, column, depth coordinate, and current accumulator.
-def PanelMemberFoldOp : BangcOp<"panel_member_fold",
-                               [SingleBlock, RecursiveMemoryEffects]> {
-  let arguments = (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$output,
-                       I64:$rows, I64:$pitch, I64:$columns, I64:$depth,
-                       UnitAttr:$read_initial);
-  let regions = (region AnyRegion:$term);
-  let hasVerifier = 1;
-}
-
-def PanelValueOp : BangcOp<"panel_value",
-                         [Pure, Terminator, HasParent<"PanelMemberFoldOp">]> {
-  let arguments = (ins F32:$value);
-}
-
 def CycleMulOp : BangcOp<"cycle_mul",
                          [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, AnyMemRef:$cycle,
@@ -340,19 +300,6 @@ def VecScalarOp : BangcOp<"vec_scalar",
 
 def VecHalfRnOp : BangcOp<"vec_half_rn"> {
   let arguments = (ins Arg<AnyMemRef,"",[MemWrite]>:$dst, Arg<AnyMemRef,"",[MemRead]>:$src, I64:$lanes);
-}
-
-// A single scalar operation over a strip. A memref input supplies one value
-// per lane, a scalar input is broadcast. The region arguments have the
-// original scalar types and its sole operation produces the stored value.
-def LocalApplyOp : BangcOp<"local_apply",
-                          [AttrSizedOperandSegments, SingleBlock, NoTerminator]> {
-  let arguments = (ins AnyMemRef:$output, I64:$lanes, I64:$live, UnitAttr:$full,
-                       OptionalAttr<DenseI64ArrayAttr>:$indexed_inputs,
-                       OptionalAttr<DenseI64ArrayAttr>:$input_divisors,
-                       Optional<AnyMemRef>:$scratch, Variadic<AnyType>:$inputs);
-  let regions = (region AnyRegion:$body);
-  let hasVerifier = 1;
 }
 
 def VecCastOp : BangcOp<"vec_cast",
