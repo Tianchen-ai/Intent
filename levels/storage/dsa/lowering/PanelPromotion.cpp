@@ -53,6 +53,93 @@ void transposePanel(OpBuilder &b, Location loc, Value destination, Value source,
 }
 
 namespace {
+scf::ForOp enclosingStrip(memref::LoadOp load) {
+  auto points = dyn_cast<scf::ForOp>(load->getParentOp());
+  auto strip = points ? dyn_cast<scf::ForOp>(points->getParentOp()) : scf::ForOp{};
+  return strip && strip->hasAttr("dsa.strip_mined") ? strip : scf::ForOp{};
+}
+
+// Bind one author load to the private storage selected by placement. Keep
+// staging at the access so scratch slots can be reused at their SSA lifetimes.
+struct PromoteStripLoad : OpRewritePattern<memref::LoadOp> {
+  PromoteStripLoad(MLIRContext *ctx, Value storage, int64_t rows, int64_t width)
+      : OpRewritePattern(ctx), storage(storage), rows(rows), width(width) {}
+
+  LogicalResult matchAndRewrite(memref::LoadOp load,
+                                PatternRewriter &b) const override {
+    auto offsets = load->getAttrOfType<DenseI64ArrayAttr>("dsa.member_offsets");
+    auto strip = enclosingStrip(load);
+    auto arg = dyn_cast<BlockArgument>(load.getMemref());
+    if (!offsets || !arg || !strip)
+      return failure();
+    auto fn = load->getParentOfType<func::FuncOp>();
+    if (arg.getOwner() != &fn.front())
+      return failure();
+    auto points = cast<scf::ForOp>(load->getParentOp());
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(),
+                                                        "block.strides");
+    auto extent = strip->getAttrOfType<IntegerAttr>("dsa.strip_extent");
+    if (!strides || !extent || offsets.size() != 1 || strides.empty() ||
+        load.getIndices().size() != strides.size() ||
+        load.getIndices().back() != points.getInductionVar())
+      return b.notifyMatchFailure(load, "requires an affine strip access with placed storage");
+
+    Location loc = load.getLoc();
+    Type element = load.getType();
+    auto privateView = MemRefType::get({ShapedType::kDynamic}, element,
+                                       AffineMap{}, b.getStringAttr("private"));
+    auto externalView = MemRefType::get({ShapedType::kDynamic}, element,
+                                        AffineMap{}, b.getStringAttr("external"));
+    auto staging = b.create<scf::ExecuteRegionOp>(loc, TypeRange{privateView});
+    {
+      OpBuilder::InsertionGuard guard(b);
+      b.createBlock(&staging.getRegion());
+      auto c = [&](int64_t n) -> Value {
+        return b.create<arith::ConstantIntOp>(loc, n, 64);
+      };
+      auto coordinate = [&](Value v) -> Value {
+        return b.create<arith::IndexCastOp>(loc, b.getI64Type(), v);
+      };
+      Value base = coordinate(strip.getInductionVar());
+      Value end = strip->hasAttr("dsa.paged_bounds")
+          ? coordinate(strip.getUpperBound()) : c(extent.getInt());
+      Value span = c(width);
+      Value remaining = b.create<arith::SubIOp>(loc, end, base);
+      Value live = b.create<arith::MinSIOp>(loc, span, remaining);
+      SmallVector<Value> indices, pitches;
+      for (Value v : load.getIndices().drop_back())
+        indices.push_back(coordinate(v));
+      indices.push_back(base);
+      for (int64_t stride : strides.asArrayRef())
+        pitches.push_back(c(stride));
+      Value source = b.create<LinearAddressOp>(loc, externalView, load.getMemref(),
+                                               indices, pitches);
+      Value slot = b.create<LocalViewOp>(loc, privateView, storage, c(offsets[0]));
+      Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(element));
+      b.create<LocalFillOp>(loc, slot, span, zero);
+      copyPanel(b, loc, slot, source, live, 1, 1, strides.asArrayRef().back());
+      Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+      Value endRow = b.create<arith::ConstantIndexOp>(loc, rows);
+      b.create<scf::ForOp>(loc, one, endRow, one, ValueRange{},
+          [&](OpBuilder &body, Location loc, Value row, ValueRange) {
+            Value r = body.create<arith::IndexCastOp>(loc, body.getI64Type(), row);
+            Value out = body.create<LinearAddressOp>(
+                loc, privateView, slot, ValueRange{r}, ValueRange{span});
+            body.create<TransferOp>(loc, out, slot, span, false);
+            body.create<scf::YieldOp>(loc);
+          });
+      b.create<scf::YieldOp>(loc, slot);
+    }
+    Value lane = b.create<arith::SubIOp>(loc, points.getInductionVar(),
+                                        strip.getInductionVar());
+    b.replaceOpWithNewOp<memref::LoadOp>(load, staging.getResult(0), ValueRange{lane});
+    return success();
+  }
+
+  Value storage;
+  int64_t rows, width;
+};
+
 void eraseCopy(memref::CopyOp op, memref::ReinterpretCastOp dst,
                memref::ReinterpretCastOp src, PatternRewriter &b) {
   b.eraseOp(op);
@@ -199,6 +286,34 @@ struct StridedPanelCopy : OpRewritePattern<memref::CopyOp> {
   }
 };
 } // namespace
+
+LogicalResult promoteStripLoads(Operation &space, Value storage) {
+  SmallVector<Operation *> loads;
+  space.walk([&](memref::LoadOp load) {
+    if (enclosingStrip(load))
+      loads.push_back(load);
+  });
+  RewritePatternSet patterns(space.getContext());
+  int64_t rows = space.getAttrOfType<IntegerAttr>("dsa.panel_rows").getInt();
+  int64_t span = space.getAttrOfType<IntegerAttr>("dsa.panel_span").getInt();
+  patterns.add<PromoteStripLoad>(space.getContext(), storage, rows, span);
+  GreedyRewriteConfig config;
+  config.fold = false;
+  config.cseConstants = false;
+  config.strictMode = GreedyRewriteStrictness::ExistingOps;
+  config.enableRegionSimplification = GreedySimplifyRegionLevel::Disabled;
+  if (failed(applyOpPatternsGreedily(loads, std::move(patterns), config)))
+    return failure();
+  auto unpromoted = space.walk([](memref::LoadOp load) {
+    if (enclosingStrip(load) &&
+        !load.getMemref().getDefiningOp<scf::ExecuteRegionOp>()) {
+      load.emitOpError("could not promote the selected strip load");
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return success(!unpromoted.wasInterrupted());
+}
 
 LogicalResult lowerPanelCopies(Operation &schedule) {
   SmallVector<Operation *> copies;

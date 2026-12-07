@@ -12,6 +12,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "Dialect.h.inc"
 
 #define GET_OP_CLASSES
@@ -249,7 +250,14 @@ LogicalResult PanelSchedule::emitPanels() {
   if (!halfTy || !scratchOffs || scratchOffs.size() < 3)
     return space.emitError("missing DSA panel-fold element type or scratch");
 
-  Value storage = allocate("members");
+  Value storage;
+  {
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPoint(schedule);
+    storage = allocate("members");
+    if (failed(promoteStripLoads(space, storage)))
+      return failure();
+  }
   Value filter = allocate("filter");
 
   auto slotAt = [&](Operation *op, unsigned idx, Type elemTy) {
@@ -413,6 +421,7 @@ LogicalResult PanelSchedule::emitPanels() {
       space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch")[1];
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
 
+  bool invalidPromotion = false;
   forLoop(participant.getId(), participant.getLimit(), participant.getStride(), [&](Value job) {
     forLoop(cI64(0), cI64(stepTile), cI64(M), [&](Value sub) {
       Value ownerBase = b.create<arith::AddIOp>(
@@ -1252,26 +1261,33 @@ LogicalResult PanelSchedule::emitPanels() {
                       continue;
                     }
 
-                    if (offsets && isa<memref::LoadOp>(bop)) {
-                      auto ld = cast<memref::LoadOp>(bop);
-                      SmallVector<Value> cs, ss;
-                      for (auto [i, v] : llvm::enumerate(ld.getIndices())) {
-                        cs.push_back(v == loop.getInductionVar()
-                                         ? t0
-                                         : loopScalars.lookup(v));
-                        ss.push_back(cI64(
-                            dimAttr(ld.getMemref(), "block.strides", i)));
+                    if (auto load = dyn_cast<memref::LoadOp>(bop)) {
+                      auto stage = load.getMemref().getDefiningOp<scf::ExecuteRegionOp>();
+                      IRMapping mapping;
+                      SetVector<Value> captures;
+                      getUsedValuesDefinedAbove(stage->getRegions(), captures);
+                      for (Value capture : captures) {
+                        Value value = loopScalars.lookup(capture);
+                        if (capture == strip.getInductionVar())
+                          value = t0;
+                        else if (paged && capture == strip.getUpperBound())
+                          value = tokLimit;
+                        if (!value && capture != storage) {
+                          load.emitOpError("strip promotion captured a varying coordinate");
+                          invalidPromotion = true;
+                          return;
+                        }
+                        if (value && value != capture)
+                          mapping.map(capture, capture.getType().isIndex()
+                                                   ? toIdx(value) : value);
                       }
-                      Value slot = slotAt(&bop, 0, b.getF32Type());
-                      auto ptr = makeAddr(ld.getMemref(), cs, ss);
-                      fillVec(slot, cI64(S), cF32(0));
-                      copyPanel(b, loc, slot, ptr, nt, 1, 1,
-                                dimAttr(ld.getMemref(), "block.strides",
-                                        ld.getIndices().size() - 1));
-                      forLoop(cI64(1), cI64(M), cI64(1), [&](Value r) {
-                        transfer(makeAddr(slot, {r}, {cI64(S)}), slot, cI64(S));
-                      });
-                      slotEnv[ld.getResult()] = slot;
+                      auto emitted = cast<scf::ExecuteRegionOp>(b.clone(*stage, mapping));
+                      Block &body = emitted.getRegion().front();
+                      auto yield = cast<scf::YieldOp>(body.getTerminator());
+                      slotEnv[load.getResult()] = yield.getOperand(0);
+                      b.eraseOp(yield);
+                      b.inlineBlockBefore(&body, emitted);
+                      b.eraseOp(emitted);
                       continue;
                     }
 
@@ -1796,7 +1812,8 @@ LogicalResult PanelSchedule::emitPanels() {
           });
     });
   });
-  return success();
+  b.moveOpAfter(storage.getDefiningOp(), participant);
+  return success(!invalidPromotion);
 }
 
 LogicalResult PanelSchedule::run() {
