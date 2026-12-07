@@ -137,7 +137,8 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     auto rows = extent(s, "dsa.panel_rows"), span = extent(s, "dsa.panel_span");
     broadcastRows(b, rows);
     b.extent("guard_elements", 4096);
-    b.privateBuffer("panel_work", f32, rows * span, 2);
+    b.privateBuffer("panel_work", f32, rows * span);
+    b.privateBuffer("panel_padding", f32, rows * span);
     b.privateBuffer("panel_reduction", f32, std::max<int64_t>(rows, 64));
     if (s.hasAttr("dsa.strip_indices"))
       b.privateBuffer("panel_iota", f32, rows * span);

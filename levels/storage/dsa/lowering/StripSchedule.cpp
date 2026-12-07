@@ -130,11 +130,9 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
   bool paged = llvm::any_of(loop.getBody()->getOperations(), [](Operation &o) {
     return o.hasAttr("dsa.panel_paged");
   });
-  if (fn.front().front().getAttrOfType<TypeAttr>("dsa.panel_element").getValue().isF32()) {
-    APInt bound;
-    ubIsFullDimK |= matchPattern(loop.getUpperBound(), m_ConstantInt(&bound)) &&
-                    bound.getSExtValue() == K;
-  }
+  APInt bound;
+  ubIsFullDimK |= matchPattern(loop.getUpperBound(), m_ConstantInt(&bound)) &&
+                  bound.getSExtValue() == K;
   bool hasWindow = !paged && (!matchPattern(loop.getLowerBound(), m_Zero()) ||
                               !ubIsFullDimK);
   auto isFloatConstPred = [](Value v,
