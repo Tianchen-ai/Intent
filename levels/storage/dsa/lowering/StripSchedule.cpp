@@ -32,6 +32,8 @@ struct StripMine : OpRewritePattern<scf::ForOp> {
         loc, loop.getUpperBound(), rewriter.create<arith::AddIOp>(loc, base, width));
     auto points = rewriter.create<scf::ForOp>(
         loc, base, end, loop.getStep(), strip.getRegionIterArgs());
+    if (Attribute placement = strip->getAttr("dsa.panel_placement"))
+      points->setAttr("dsa.panel_placement", placement);
     rewriter.eraseBlock(points.getBody());
     rewriter.inlineRegionBefore(loop.getRegion(), points.getRegion(),
                                points.getRegion().end());

@@ -4,6 +4,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
 namespace intentdsl::dsa {
+mlir::MemRefType panelPlacement(mlir::Value);
 void emitPanelReduction(mlir::OpBuilder &, mlir::Operation &combiner,
                         mlir::Value output, mlir::Value scratch, mlir::Value input,
                         mlir::Value rows, mlir::Value pitch, mlir::Value live,
@@ -29,7 +30,8 @@ void emitLocalExpression(mlir::OpBuilder &, llvm::ArrayRef<mlir::Operation *>,
 mlir::LogicalResult materializeOwnerPanelSchedule(
     mlir::func::FuncOp, const compilerinfra::TargetProfile &, mlir::RewriterBase &);
 mlir::LogicalResult stripMineOwnerLoops(mlir::Operation &space);
-mlir::LogicalResult promotePanelReads(mlir::Operation &space, mlir::Value storage);
+mlir::LogicalResult promotePanelAccesses(mlir::Operation &space,
+                                         mlir::Value storage);
 void copyPanel(mlir::OpBuilder &, mlir::Location, mlir::Value destination,
                mlir::Value source, mlir::Value rows, int64_t columns,
                int64_t destinationPitch, int64_t sourcePitch);

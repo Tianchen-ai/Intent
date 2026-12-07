@@ -1,4 +1,5 @@
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
@@ -7,6 +8,25 @@
 
 namespace intentdsl::dsa {
 using namespace mlir;
+
+MemRefType panelPlacement(Value value) {
+  Operation *producer = value.getDefiningOp();
+  unsigned result;
+  if (auto argument = dyn_cast<BlockArgument>(value)) {
+    producer = argument.getOwner()->getParentOp();
+    if (!isa_and_nonnull<scf::ForOp>(producer) || argument.getArgNumber() == 0)
+      return {};
+    result = argument.getArgNumber() - 1;
+  } else {
+    result = cast<OpResult>(value).getResultNumber();
+  }
+  auto types = producer->getAttrOfType<ArrayAttr>("dsa.panel_placement");
+  if (!types || result >= types.size())
+    return {};
+  auto type = dyn_cast<TypeAttr>(types[result]);
+  return type ? dyn_cast<MemRefType>(type.getValue()) : MemRefType{};
+}
+
 namespace {
 bool hasScheduledMemorySpace(Value value, unsigned code) {
   auto memref = dyn_cast<MemRefType>(value.getType());

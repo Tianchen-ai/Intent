@@ -1459,6 +1459,32 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
   res.stripTransferSites = stripTransferSites;
   res.stripTransferBytes = stripTransferBytes;
   res.scratchOffsets = {magOff, flagOff, auxOff};
+  Builder b(fn.getContext());
+  for (auto [value, where] : vals) {
+    auto result = dyn_cast<OpResult>(value);
+    if (!result || !where.storage)
+      continue;
+    SmallVector<int64_t, 3> extents;
+    if (where.owner)
+      extents.push_back(M);
+    if (where.strip)
+      extents.push_back(S);
+    if (where.members) {
+      auto paddedWidth = padded.find(where.members);
+      extents.push_back(paddedWidth == padded.end() ? where.members
+                                                    : paddedWidth->second);
+    }
+    if (extents.empty())
+      continue;
+    Type element = getElementTypeOrSelf(where.storage.getType());
+    if (element.isIndex())
+      element = b.getI64Type();
+    auto *producer = result.getOwner();
+    auto &types = res.residentTypes[producer];
+    types.resize(producer->getNumResults());
+    types[result.getResultNumber()] = MemRefType::get(
+        extents, element, AffineMap{}, b.getStringAttr("private"));
+  }
   res.memberWidths = std::move(memberWidths);
   res.ownerUniform = std::move(ownerUniform);
   res.prefixRestricted = std::move(prefixRestricted);

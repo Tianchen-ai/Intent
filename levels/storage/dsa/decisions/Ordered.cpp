@@ -55,6 +55,16 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       if (assign && panelWidth)
         op->setAttr("dsa.panel_width", panelWidth);
       ok &= op->getAttr("dsa.panel_width") == panelWidth;
+      ArrayAttr placement;
+      if (auto found = pf->residentTypes.find(op); found != pf->residentTypes.end()) {
+        SmallVector<Attribute> types;
+        for (Type type : found->second)
+          types.push_back(type ? Attribute(TypeAttr::get(type)) : b.getUnitAttr());
+        placement = b.getArrayAttr(types);
+      }
+      if (assign && placement)
+        op->setAttr("dsa.panel_placement", placement);
+      ok &= op->getAttr("dsa.panel_placement") == placement;
       auto it = offsets.find(op);
       auto group = isa<arith::DivFOp>(op) && it != offsets.end() &&
                            it->second.size() == 2

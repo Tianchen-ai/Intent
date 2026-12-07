@@ -28,6 +28,13 @@ using iblock::OrderedSliceRead;
 using iblock::OrderedSliceWrite;
 
 namespace {
+int64_t memberPitch(Value value) {
+  if (!isa<RankedTensorType>(value.getType()))
+    return 0;
+  auto type = panelPlacement(value);
+  return type ? type.getShape().back() : 0;
+}
+
 struct LocalExpression {
   SetVector<Operation *> operations;
   SetVector<Value> captures;
@@ -255,7 +262,7 @@ LogicalResult PanelSchedule::emitPanels() {
     OpBuilder::InsertionGuard guard(b);
     b.setInsertionPoint(schedule);
     storage = allocate("members");
-    if (failed(promotePanelReads(space, storage)))
+    if (failed(promotePanelAccesses(space, storage)))
       return failure();
   }
   Value filter = allocate("filter");
@@ -263,6 +270,10 @@ LogicalResult PanelSchedule::emitPanels() {
   auto slotAt = [&](Operation *op, unsigned idx, Type elemTy) {
     int64_t off =
         op->getAttrOfType<DenseI64ArrayAttr>("dsa.member_offsets")[idx];
+    if (idx < op->getNumResults())
+      if (auto type = panelPlacement(op->getResult(idx));
+          type && type.getElementType() == elemTy)
+        return Value(b.create<LocalViewOp>(loc, type, storage, cI64(off)));
     return nramPtr(storage, cI64(off), elemTy);
   };
 
@@ -296,15 +307,6 @@ LogicalResult PanelSchedule::emitPanels() {
       fence(FenceScope::Transfer);
     }
   }
-
-  auto panelPitch = [&](int64_t width) {
-    auto pairs = space.getAttrOfType<DenseI64ArrayAttr>("dsa.panel_pitches");
-    if (pairs)
-      for (int i = 0; i < pairs.size(); i += 2)
-        if (pairs[i] == width)
-          return pairs[i + 1];
-    return width;
-  };
 
   const auto bankColumns = profile.services.get<MatrixStorage>()->coreGrid.filterColumns;
   auto emitPanelProduct = [&](Value outF32, Value lhsHalf,
@@ -392,10 +394,11 @@ LogicalResult PanelSchedule::emitPanels() {
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
 
   bool invalidPromotion = false;
-  auto projectRead = [&](scf::ExecuteRegionOp stage,
-                         const llvm::DenseMap<Value, Value> &scalars,
-                         ArrayRef<std::pair<Value, Value>> substitutions)
-      -> SmallVector<Value, 2> {
+  auto projectAccess = [&](scf::ExecuteRegionOp stage,
+                           const llvm::DenseMap<Value, Value> &scalars,
+                           ArrayRef<std::pair<Value, Value>> substitutions,
+                           function_ref<Value(Value)> resident)
+      -> FailureOr<SmallVector<Value, 2>> {
     IRMapping mapping;
     SetVector<Value> captures;
     getUsedValuesDefinedAbove(stage->getRegions(), captures);
@@ -403,13 +406,15 @@ LogicalResult PanelSchedule::emitPanels() {
       if (capture == storage)
         continue;
       Value value = scalars.lookup(capture);
+      if (!value)
+        value = resident(capture);
       for (auto [argument, resolved] : substitutions)
         if (capture == argument)
           value = resolved;
       if (!value) {
         stage.emitOpError("panel promotion captured a varying coordinate");
         invalidPromotion = true;
-        return {};
+        return failure();
       }
       if (value != capture)
         mapping.map(capture, capture.getType().isIndex() ? toIdx(value) : value);
@@ -425,9 +430,7 @@ LogicalResult PanelSchedule::emitPanels() {
   };
   auto slicePlacement = [](OrderedSliceRead read) {
     auto view = read.getView().getDefiningOp<memref::ReinterpretCastOp>();
-    auto stage = view.getSource().getDefiningOp<scf::ExecuteRegionOp>();
-    auto layout = cast<StridedLayoutAttr>(view.getType().getLayout());
-    return std::pair{stage, layout.getStrides().front()};
+    return view.getSource().getDefiningOp<scf::ExecuteRegionOp>();
   };
   forLoop(participant.getId(), participant.getLimit(), participant.getStride(), [&](Value job) {
     forLoop(cI64(0), cI64(stepTile), cI64(M), [&](Value sub) {
@@ -439,7 +442,6 @@ LogicalResult PanelSchedule::emitPanels() {
           [&]() {
             llvm::DenseMap<Value, Value> scalarEnv;
             llvm::DenseMap<Value, Value> slotEnv;
-            llvm::DenseMap<Value, int64_t> panelFeat;
             llvm::DenseMap<Value, Value> transposed;
             llvm::DenseSet<Value> ownerScalars;
             llvm::DenseSet<Value> prefixPaddedStrips;
@@ -618,7 +620,6 @@ LogicalResult PanelSchedule::emitPanels() {
                 emitPanelApply(op, dst, scalarEnv, width.getInt(), {});
                 fence(FenceScope::Compute);
                 slotEnv[result] = dst;
-                panelFeat[result] = width.getInt();
                 continue;
               }
               auto stripExtent = op.getAttrOfType<IntegerAttr>("dsa.strip_extent");
@@ -626,6 +627,24 @@ LogicalResult PanelSchedule::emitPanels() {
               bool tensorCast = hasSlot && isa<arith::ExtFOp, arith::TruncFOp>(op) &&
                                 isa<RankedTensorType>(op.getResult(0).getType());
               bool rowAccess = hasSlot && isa<memref::LoadOp, scf::IfOp>(op);
+              if (auto stage = dyn_cast<scf::ExecuteRegionOp>(op)) {
+                if (stage.getNumResults())
+                  continue;
+                auto resident = [&](Value binding) -> Value {
+                  auto cast = binding.getDefiningOp<UnrealizedConversionCastOp>();
+                  if (!cast)
+                    return {};
+                  Value original = cast.getInputs().front();
+                  if (binding.getType().isIndex())
+                    return b.create<arith::ConstantIndexOp>(
+                        loc, memberPitch(original));
+                  return slotEnv.lookup(original);
+                };
+                if (failed(projectAccess(stage, scalarEnv, {{rowArg, rowBase}},
+                                         resident)))
+                  return;
+                continue;
+              }
               if (!stripExtent && !op.hasAttr("dsa.owner_uniform") &&
                   !isa<memref::StoreOp, OrderedSliceRead, OrderedSliceWrite>(op) &&
                   !tensorCast && !rowAccess) {
@@ -681,40 +700,23 @@ LogicalResult PanelSchedule::emitPanels() {
                     loc, rowBase, scalarEnv.lookup(op.getOperand(1)));
                 continue;
               }
-              if (isa<memref::StoreOp>(op)) {
-                auto st = cast<memref::StoreOp>(op);
-                forLoop(cI64(0), activeRows(), cI64(1), [&](Value r) {
-                  SmallVector<Value> cs, ss;
-                  for (auto [i, v] : llvm::enumerate(st.getIndices())) {
-                    cs.push_back(v == rowArg ? Value(b.create<arith::AddIOp>(
-                                                   loc, rowBase, r))
-                                             : scalarEnv.lookup(v));
-                    ss.push_back(
-                        cI64(dimAttr(st.getMemref(), "block.strides", i)));
-                  }
-                  storeAt(makeAddr(st.getMemref(), cs, ss), cI64(0),
-                          loadAt(slotEnv.lookup(st.getValue()), r));
-                });
-                continue;
-              }
               if (auto read = dyn_cast<OrderedSliceRead>(op)) {
-                auto [stage, pitch] = slicePlacement(read);
-                auto slots = projectRead(stage, scalarEnv, {{rowArg, rowBase}});
-                if (slots.empty())
+                auto stage = slicePlacement(read);
+                auto slots = projectAccess(stage, scalarEnv, {{rowArg, rowBase}},
+                                            [](Value) { return Value{}; });
+                if (failed(slots))
                   return;
-                slotEnv[read.getValues()] = slots.front();
-                panelFeat[read.getValues()] = pitch;
+                slotEnv[read.getValues()] = slots->front();
                 continue;
               }
 
               if (tensorCast && isa<arith::ExtFOp>(op)) {
                 Value src = slotEnv.lookup(op.getOperand(0));
-                int64_t F = panelFeat.lookup(op.getOperand(0));
+                int64_t F = memberPitch(op.getOperand(0));
                 Value dst = slotAt(&op, 0, b.getF32Type());
                 emitLocalApply(b, op, dst, cI64(M * F), true, {src}, {}, magScratch);
                 fence(FenceScope::Compute);
                 slotEnv[op.getResult(0)] = dst;
-                panelFeat[op.getResult(0)] = F;
                 continue;
               }
 
@@ -756,32 +758,11 @@ LogicalResult PanelSchedule::emitPanels() {
 
               if (tensorCast && isa<arith::TruncFOp>(op)) {
                 Value src = slotEnv.lookup(op.getOperand(0));
-                int64_t F = panelFeat.lookup(op.getOperand(0));
+                int64_t F = memberPitch(op.getOperand(0));
                 Value dst = slotAt(&op, 0, halfTy);
                 emitLocalApply(b, op, dst, cI64(M * F), true, {src}, {}, magScratch);
                 fence(FenceScope::Compute);
                 slotEnv[op.getResult(0)] = dst;
-                panelFeat[op.getResult(0)] = F;
-                continue;
-              }
-
-              if (isa<OrderedSliceWrite>(op)) {
-                Value src = slotEnv.lookup(op.getOperand(0));
-                int64_t F = panelFeat.lookup(op.getOperand(0));
-                Value yView = op.getOperand(1);
-                SmallVector<Value> cs, ss;
-                int64_t yStride = 0;
-                for (auto [i, v] :
-                     llvm::enumerate(op.getOperands().drop_front(2))) {
-                  cs.push_back(v == rowArg ? rowBase : scalarEnv.lookup(v));
-                  auto stride = dimAttr(yView, "block.strides", i);
-                  ss.push_back(cI64(stride));
-                  if (v == rowArg)
-                    yStride = stride;
-                }
-                Value yPtr = makeAddr(yView, cs, ss);
-                int64_t width = dimAttr(yView, "block.shape", cs.size());
-                copyPanel(b, loc, yPtr, src, activeRows(), width, yStride, F);
                 continue;
               }
 
@@ -808,8 +789,7 @@ LogicalResult PanelSchedule::emitPanels() {
                       fillVec(cSlot, cI64(M), scalarEnv.lookup(initV));
                     ownerScalars.insert(resV);
                   } else {
-                    int64_t F =
-                        panelPitch(intentdsl::kir::memberExtent(fn, resV, "block.shape"));
+                    int64_t F = memberPitch(resV);
                     if (slotEnv.contains(initV)) {
                       transfer(cSlot, slotEnv.lookup(initV), cI64(M * F));
                     } else {
@@ -823,8 +803,6 @@ LogicalResult PanelSchedule::emitPanels() {
                         fillVec(cSlot, cI64(M * F), scalarEnv.lookup(sp));
                       }
                     }
-                    panelFeat[iterV] = F;
-                    panelFeat[resV] = F;
                   }
                   slotEnv[iterV] = cSlot;
                   slotEnv[resV] = cSlot;
@@ -984,7 +962,7 @@ LogicalResult PanelSchedule::emitPanels() {
                         return local;
                       if (Value slot = slotEnv.lookup(value)) {
                         Value offset = row;
-                        if (int64_t width = panelFeat.lookup(value)) {
+                        if (int64_t width = memberPitch(value)) {
                           if (auto *def = value.getDefiningOp();
                               def && isa<OrderedSliceRead>(def) &&
                               def->getBlock() == loop.getBody())
@@ -1105,7 +1083,7 @@ LogicalResult PanelSchedule::emitPanels() {
                       auto isInput = [&](Value v) {
                         return v.getType().isIntOrIndexOrFloat() &&
                                (v == rowArg || v == iv || loopScalars.contains(v) ||
-                                (slotEnv.contains(v) && !panelFeat.contains(v)));
+                                (slotEnv.contains(v) && !memberPitch(v)));
                       };
                       auto expression = LocalExpression::get(bop, isInput);
                       forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
@@ -1233,7 +1211,6 @@ LogicalResult PanelSchedule::emitPanels() {
                       });
                       fence(FenceScope::Transfer);
                       slotEnv[bop.getResult(0)] = dst;
-                      panelFeat[bop.getResult(0)] = f;
                       if (transpose) {
                         auto tr = slotAt(&bop, 1, halfTy);
                         transposePanel(b, loc, tr, dst, S, f);
@@ -1243,14 +1220,14 @@ LogicalResult PanelSchedule::emitPanels() {
                       continue;
                     }
                     if (auto read = dyn_cast<OrderedSliceRead>(bop)) {
-                      auto [stage, pitch] = slicePlacement(read);
-                      auto slots = projectRead(stage, loopScalars, stripCoordinates);
-                      if (slots.empty())
+                      auto stage = slicePlacement(read);
+                      auto slots = projectAccess(stage, loopScalars, stripCoordinates,
+                                                 [](Value) { return Value{}; });
+                      if (failed(slots))
                         return;
-                      if (slots.size() == 2)
-                        transposed[read.getValues()] = slots[1];
-                      slotEnv[read.getValues()] = slots.front();
-                      panelFeat[read.getValues()] = pitch;
+                      if (slots->size() == 2)
+                        transposed[read.getValues()] = (*slots)[1];
+                      slotEnv[read.getValues()] = slots->front();
                       continue;
                     }
 
@@ -1258,10 +1235,11 @@ LogicalResult PanelSchedule::emitPanels() {
                       auto stage = load.getMemref().getDefiningOp<scf::ExecuteRegionOp>();
                       if (!stage)
                         continue;
-                      auto slots = projectRead(stage, loopScalars, stripCoordinates);
-                      if (slots.empty())
+                      auto slots = projectAccess(stage, loopScalars, stripCoordinates,
+                                                 [](Value) { return Value{}; });
+                      if (failed(slots))
                         return;
-                      slotEnv[load.getResult()] = slots.front();
+                      slotEnv[load.getResult()] = slots->front();
                       continue;
                     }
 
@@ -1279,10 +1257,10 @@ LogicalResult PanelSchedule::emitPanels() {
                             std::swap(lhs, rhs);
                             std::swap(left, right);
                           }
-                          int64_t width = panelFeat.lookup(lhs);
+                          int64_t width = memberPitch(lhs);
                           if (left->getBlock() == &bb &&
                               right->getBlock() == loop.getBody() && width > 0 &&
-                              width == panelFeat.lookup(rhs)) {
+                              width == memberPitch(rhs)) {
                             emitPanelProduct(dst, slotEnv.lookup(lhs),
                                              slotEnv.lookup(rhs), width, S, false);
                             contracted = true;
@@ -1502,7 +1480,7 @@ LogicalResult PanelSchedule::emitPanels() {
                     Value term = combine.getOperand(1 - seedArg);
                     Value carry = slotEnv.lookup(iter);
                     int64_t members = intentdsl::kir::memberExtent(fn, iter, "block.shape");
-                    int64_t stride = panelFeat.lookup(iter);
+                    int64_t stride = memberPitch(iter);
                     auto generic = [&] {
                       fence(FenceScope::Compute);
                       forLoop(cI64(0), activeRows(), cI64(1), [&](Value row) {
@@ -1545,8 +1523,8 @@ LogicalResult PanelSchedule::emitPanels() {
                       if (transposed.contains(lhs))
                         std::swap(lhs, rhs);
                       Value local = slotEnv.lookup(lhs);
-                      if (local && !ownerScalars.contains(lhs) && !panelFeat.count(lhs) &&
-                          transposed.contains(rhs) && panelFeat.lookup(rhs) == stride &&
+                      if (local && !ownerScalars.contains(lhs) && !memberPitch(lhs) &&
+                          transposed.contains(rhs) && memberPitch(rhs) == stride &&
                           cast<MemRefType>(local.getType()).getElementType() == halfTy) {
                         weights = local;
                         columns = transposed.lookup(rhs);

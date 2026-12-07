@@ -1,6 +1,7 @@
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -14,21 +15,32 @@
 namespace intentdsl::dsa {
 using namespace mlir;
 using iblock::OrderedSliceRead;
+using iblock::OrderedSliceWrite;
 
 static memref::ReinterpretCastOp panelView(OpBuilder &b, Location loc,
                                            Value base, OpFoldResult rows,
                                            int64_t columns,
-                                           ArrayRef<int64_t> strides) {
+                                           ArrayRef<OpFoldResult> strides) {
   auto original = cast<MemRefType>(base.getType());
-  auto layout = StridedLayoutAttr::get(b.getContext(), 0, strides);
+  SmallVector<int64_t, 2> staticStrides;
+  for (OpFoldResult stride : strides)
+    staticStrides.push_back(getConstantIntValue(stride).value_or(ShapedType::kDynamic));
+  auto layout = StridedLayoutAttr::get(b.getContext(), 0, staticStrides);
   int64_t extent = getConstantIntValue(rows).value_or(ShapedType::kDynamic);
   auto type = MemRefType::get({extent, columns}, original.getElementType(),
                               layout, original.getMemorySpace());
   return b.create<memref::ReinterpretCastOp>(
       loc, type, base, b.getIndexAttr(0),
       ArrayRef<OpFoldResult>{rows, b.getIndexAttr(columns)},
-      ArrayRef<OpFoldResult>{b.getIndexAttr(strides[0]),
-                             b.getIndexAttr(strides[1])});
+      strides);
+}
+
+static memref::ReinterpretCastOp panelView(OpBuilder &b, Location loc,
+                                           Value base, OpFoldResult rows,
+                                           int64_t columns, int64_t rowPitch,
+                                           int64_t columnPitch) {
+  return panelView(b, loc, base, rows, columns,
+                   {b.getIndexAttr(rowPitch), b.getIndexAttr(columnPitch)});
 }
 
 void copyPanel(OpBuilder &b, Location loc, Value destination, Value source,
@@ -41,18 +53,17 @@ void copyPanel(OpBuilder &b, Location loc, Value destination, Value source,
     rowCount = rows;
   else
     rowCount = b.create<arith::IndexCastOp>(loc, b.getIndexType(), rows).getResult();
-  auto src = panelView(b, loc, source, rowCount, columns, {sourcePitch, 1});
-  auto dst = panelView(b, loc, destination, rowCount, columns,
-                       {destinationPitch, 1});
+  auto src = panelView(b, loc, source, rowCount, columns, sourcePitch, 1);
+  auto dst = panelView(b, loc, destination, rowCount, columns, destinationPitch, 1);
   b.create<memref::CopyOp>(loc, src, dst);
 }
 
 void transposePanel(OpBuilder &b, Location loc, Value destination, Value source,
                     int64_t rows, int64_t columns) {
   auto src = panelView(b, loc, source, b.getIndexAttr(columns), rows,
-                       {1, columns});
+                       1, columns);
   auto dst = panelView(b, loc, destination, b.getIndexAttr(columns), rows,
-                       {rows, 1});
+                       rows, 1);
   b.create<memref::CopyOp>(loc, src, dst);
 }
 
@@ -62,6 +73,34 @@ scf::ForOp enclosingStrip(Operation *read) {
   auto strip = points ? dyn_cast<scf::ForOp>(points->getParentOp()) : scf::ForOp{};
   return strip && strip->hasAttr("dsa.strip_mined") ? strip : scf::ForOp{};
 }
+
+struct OwnerRows {
+  Value coordinate;
+  int64_t extent, rows, tile;
+
+  explicit OwnerRows(Operation &space) {
+    auto fn = space.getParentOfType<func::FuncOp>();
+    auto rowAxis = space.getAttrOfType<IntegerAttr>("dsa.panel_axis").getInt();
+    auto axis = space.getAttrOfType<DenseI64ArrayAttr>("axes")[rowAxis];
+    auto domain = cast<BlockArgument>(space.getOperand(rowAxis));
+    extent = fn.getArgAttrOfType<DenseI64ArrayAttr>(domain.getArgNumber(),
+                                                   "block.shape")[axis];
+    coordinate = space.getRegion(0).front().getArgument(rowAxis);
+    rows = space.getAttrOfType<IntegerAttr>("dsa.panel_rows").getInt();
+    tile = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch")[1];
+  }
+
+  Value live(OpBuilder &b, Location loc, Value base) const {
+    Value span = b.create<arith::ConstantIntOp>(loc, rows, 64);
+    if (extent % tile == 0)
+      return span;
+    Value end = b.create<arith::ConstantIntOp>(loc, extent, 64);
+    Value zero = b.create<arith::ConstantIntOp>(loc, 0, 64);
+    Value left = b.create<arith::SubIOp>(loc, end, base);
+    Value remaining = b.create<arith::MaxSIOp>(loc, zero, left);
+    return b.create<arith::MinSIOp>(loc, span, remaining);
+  }
+};
 
 // Bind one author load to the private storage selected by placement. Keep
 // staging at the access so scratch slots can be reused at their SSA lifetimes.
@@ -184,12 +223,9 @@ struct PromoteSliceRead : OpRewritePattern<OrderedSliceRead> {
       extent = strip->getAttrOfType<IntegerAttr>("dsa.strip_extent").getInt();
       tile = rows;
     } else {
-      auto rowAxis = space.getAttrOfType<IntegerAttr>("dsa.panel_axis").getInt();
-      auto axis = space.getAttrOfType<DenseI64ArrayAttr>("axes")[rowAxis];
-      auto domain = cast<BlockArgument>(space.getOperand(rowAxis));
-      extent = fn.getArgAttrOfType<DenseI64ArrayAttr>(domain.getArgNumber(),
-                                                     "block.shape")[axis];
-      tile = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch")[1];
+      auto ownerRows = OwnerRows(space);
+      extent = ownerRows.extent;
+      tile = ownerRows.tile;
     }
 
     Location loc = read.getLoc();
@@ -255,7 +291,7 @@ struct PromoteSliceRead : OpRewritePattern<OrderedSliceRead> {
       b.create<scf::YieldOp>(loc, staged);
     }
     auto resident = panelView(b, loc, stage.getResult(0), b.getIndexAttr(rows),
-                               columns, {pitch, 1});
+                               columns, pitch, 1);
     Value index = strip ? b.create<arith::SubIOp>(loc, point, origin).getResult()
                         : b.create<arith::ConstantIndexOp>(loc, 0).getResult();
     b.modifyOpInPlace(read, [&] {
@@ -268,6 +304,123 @@ struct PromoteSliceRead : OpRewritePattern<OrderedSliceRead> {
 
   Operation &space;
   Value storage;
+};
+
+struct PromoteSliceWrite : OpRewritePattern<OrderedSliceWrite> {
+  PromoteSliceWrite(MLIRContext *ctx, Operation &space)
+      : OpRewritePattern(ctx), space(space) {}
+
+  LogicalResult matchAndRewrite(OrderedSliceWrite write,
+                                PatternRewriter &b) const override {
+    if (write->getBlock() != &space.getRegion(0).front())
+      return failure();
+    auto view = cast<BlockArgument>(write.getView());
+    auto fn = write->getParentOfType<func::FuncOp>();
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
+                                                      "block.shape");
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
+                                                        "block.strides");
+    OwnerRows rows(space);
+    auto row = llvm::find(write.getIndices(), rows.coordinate);
+    if (row == write.getIndices().end())
+      return b.notifyMatchFailure(write, "slice destination has no owner-row coordinate");
+    auto rowAxis = std::distance(write.getIndices().begin(), row);
+    Location loc = write.getLoc();
+    Type element = cast<MemRefType>(view.getType()).getElementType();
+    auto privateView = MemRefType::get({ShapedType::kDynamic}, element,
+                                      AffineMap{}, b.getStringAttr("private"));
+    auto externalView = MemRefType::get({ShapedType::kDynamic}, element,
+                                       AffineMap{}, b.getStringAttr("external"));
+    auto storage = b.create<UnrealizedConversionCastOp>(
+        loc, TypeRange{privateView, b.getIndexType()}, ValueRange{write.getValues()});
+    auto stage = b.create<scf::ExecuteRegionOp>(loc, TypeRange{});
+    {
+      OpBuilder::InsertionGuard guard(b);
+      b.createBlock(&stage.getRegion());
+      SmallVector<Value> coordinates, pitches;
+      for (Value index : write.getIndices())
+        coordinates.push_back(index.getType().isIndex()
+            ? b.create<arith::IndexCastOp>(loc, b.getI64Type(), index).getResult()
+            : index);
+      for (int64_t stride : strides.asArrayRef().drop_back())
+        pitches.push_back(b.create<arith::ConstantIntOp>(loc, stride, 64));
+      Value destination = b.create<LinearAddressOp>(loc, externalView, view,
+                                                    coordinates, pitches);
+      int64_t columns = shape.asArrayRef().back();
+      Value count = rows.live(b, loc, coordinates[rowAxis]);
+      OpFoldResult extent;
+      if (auto n = getConstantIntValue(count))
+        extent = b.getIndexAttr(*n);
+      else
+        extent = b.create<arith::IndexCastOp>(loc, b.getIndexType(), count).getResult();
+      auto dst = panelView(b, loc, destination, extent, columns, strides[rowAxis], 1);
+      auto src = panelView(b, loc, storage.getResult(0), extent, columns,
+                           {storage.getResult(1), b.getIndexAttr(1)});
+      b.create<memref::CopyOp>(loc, src, dst);
+      b.create<scf::YieldOp>(loc);
+    }
+    b.eraseOp(write);
+    return success();
+  }
+
+  Operation &space;
+};
+
+struct PromoteOwnerStore : OpRewritePattern<memref::StoreOp> {
+  PromoteOwnerStore(MLIRContext *ctx, Operation &space)
+      : OpRewritePattern(ctx), space(space) {}
+
+  LogicalResult matchAndRewrite(memref::StoreOp store,
+                                PatternRewriter &b) const override {
+    if (store->getBlock() != &space.getRegion(0).front())
+      return failure();
+    auto view = cast<BlockArgument>(store.getMemref());
+    auto fn = store->getParentOfType<func::FuncOp>();
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
+                                                        "block.strides");
+    OwnerRows rows(space);
+    Location loc = store.getLoc();
+    Type element = store.getValue().getType();
+    auto privateView = MemRefType::get({ShapedType::kDynamic}, element,
+                                      AffineMap{}, b.getStringAttr("private"));
+    auto externalView = MemRefType::get({ShapedType::kDynamic}, element,
+                                       AffineMap{}, b.getStringAttr("external"));
+    auto storage = b.create<UnrealizedConversionCastOp>(
+        loc, TypeRange{privateView}, ValueRange{store.getValue()});
+    auto stage = b.create<scf::ExecuteRegionOp>(loc, TypeRange{});
+    {
+      OpBuilder::InsertionGuard guard(b);
+      b.createBlock(&stage.getRegion());
+      Value base = b.create<arith::IndexCastOp>(loc, b.getI64Type(), rows.coordinate);
+      Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+      Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+      Value end = b.create<arith::IndexCastOp>(loc, b.getIndexType(),
+                                              rows.live(b, loc, base));
+      b.create<scf::ForOp>(loc, zero, end, one, ValueRange{},
+          [&](OpBuilder &at, Location loc, Value iv, ValueRange) {
+            Value r = at.create<arith::IndexCastOp>(loc, at.getI64Type(), iv);
+            SmallVector<Value> coordinates, pitches;
+            for (auto [axis, index] : llvm::enumerate(store.getIndices())) {
+              Value coordinate = index == rows.coordinate
+                  ? at.create<arith::AddIOp>(loc, base, r).getResult()
+                  : at.create<arith::IndexCastOp>(loc, at.getI64Type(), index).getResult();
+              coordinates.push_back(coordinate);
+              pitches.push_back(at.create<arith::ConstantIntOp>(loc, strides[axis], 64));
+            }
+            Value out = at.create<LinearAddressOp>(loc, externalView, view,
+                                                    coordinates, pitches);
+            Value value = at.create<LoadElementOp>(loc, element, storage.getResult(0), r);
+            Value offset = at.create<arith::ConstantIntOp>(loc, 0, 64);
+            at.create<StoreElementOp>(loc, out, offset, value);
+            at.create<scf::YieldOp>(loc);
+          });
+      b.create<scf::YieldOp>(loc);
+    }
+    b.eraseOp(store);
+    return success();
+  }
+
+  Operation &space;
 };
 
 void eraseCopy(memref::CopyOp op, memref::ReinterpretCastOp dst,
@@ -417,7 +570,7 @@ struct StridedPanelCopy : OpRewritePattern<memref::CopyOp> {
 };
 } // namespace
 
-LogicalResult promotePanelReads(Operation &space, Value storage) {
+LogicalResult promotePanelAccesses(Operation &space, Value storage) {
   SmallVector<Operation *> reads;
   space.walk([&](memref::LoadOp load) {
     if (enclosingStrip(load) && load->hasAttr("dsa.member_offsets"))
@@ -428,11 +581,16 @@ LogicalResult promotePanelReads(Operation &space, Value storage) {
         (read->getBlock() == &space.getRegion(0).front() || enclosingStrip(read)))
       reads.push_back(read);
   });
+  Block &owners = space.getRegion(0).front();
+  for (Operation &op : owners.without_terminator())
+    if (isa<OrderedSliceWrite, memref::StoreOp>(op))
+      reads.push_back(&op);
   RewritePatternSet patterns(space.getContext());
   int64_t rows = space.getAttrOfType<IntegerAttr>("dsa.panel_rows").getInt();
   int64_t span = space.getAttrOfType<IntegerAttr>("dsa.panel_span").getInt();
   patterns.add<PromoteStripLoad>(space.getContext(), storage, rows, span);
   patterns.add<PromoteSliceRead>(space.getContext(), space, storage);
+  patterns.add<PromoteSliceWrite, PromoteOwnerStore>(space.getContext(), space);
   GreedyRewriteConfig config;
   config.fold = false;
   config.cseConstants = false;
