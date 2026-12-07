@@ -76,6 +76,7 @@ class PanelSchedule {
   ParticipantRangeOp participant;
   Operation *constantAnchor = nullptr;
   llvm::DenseMap<int64_t, Value> integers;
+  SmallVector<Operation *> suppliedStrips;
 
   Value cI64(int64_t n) {
     if (Value known = integers.lookup(n))
@@ -205,6 +206,20 @@ class PanelSchedule {
     emit(branch.thenBlock(), yes);
     emit(branch.elseBlock(), no);
     return branch;
+  }
+
+  Value projectScalarIf(scf::IfOp branch,
+                        function_ref<Value(Value)> project) {
+    SetVector<Value> captures;
+    captures.insert(branch.getCondition());
+    getUsedValuesDefinedAbove(branch->getRegions(), captures);
+    IRMapping mapping;
+    for (Value capture : captures) {
+      Value value = project(capture);
+      mapping.map(capture, capture.getType().isIndex() ? toIdx(value) : value);
+    }
+    Value result = b.clone(*branch, mapping)->getResult(0);
+    return result.getType().isIndex() ? toI64(result) : result;
   }
 
   Value lowerScalarExpr(Operation &op, const llvm::DenseMap<Value, Value> &env) {
@@ -494,19 +509,6 @@ LogicalResult PanelSchedule::emitPanels() {
               return slotEnv.lookup(original);
             };
 
-            auto evalScalarBlockForRow =
-                [&](Block &subBlk, Value r,
-                    const llvm::DenseMap<Value, Value> &baseScalars) -> Value {
-              llvm::DenseMap<Value, Value> rowEnv = baseScalars;
-              rowEnv[rowArg] = b.create<arith::AddIOp>(loc, rowBase, r);
-              for (Value os : ownerScalars)
-                rowEnv[os] = loadAt(slotEnv.lookup(os), r);
-              for (Operation &inOp : subBlk.without_terminator())
-                if (Value sv = lowerScalarExpr(inOp, rowEnv))
-                  rowEnv[inOp.getResult(0)] = sv;
-              return rowEnv.lookup(subBlk.getTerminator()->getOperand(0));
-            };
-
             auto emitPanelApply = [&](Operation &op, Value dst,
                                       const llvm::DenseMap<Value, Value> &env,
                                       int64_t width, Value singleRow) {
@@ -728,22 +730,14 @@ LogicalResult PanelSchedule::emitPanels() {
                 Value dst = slotAt(&op, 0, slotTy);
                 forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
                   if (auto sif = dyn_cast<scf::IfOp>(op)) {
-                    Value condV = sif.getCondition();
-                    Value cond = ownerScalars.contains(condV)
-                                     ? loadAt(slotEnv.lookup(condV), r)
-                                     : scalarEnv.lookup(condV);
-                    ifThenElse(
-                        cond, {},
-                        [&]() {
-                          storeAt(dst, r,
-                                  evalScalarBlockForRow(*sif.thenBlock(), r,
-                                                        scalarEnv));
-                        },
-                        [&]() {
-                          storeAt(dst, r,
-                                  evalScalarBlockForRow(*sif.elseBlock(), r,
-                                                        scalarEnv));
-                        });
+                    auto project = [&](Value value) -> Value {
+                      if (value == rowArg)
+                        return b.create<arith::AddIOp>(loc, rowBase, r);
+                      if (ownerScalars.contains(value))
+                        return loadAt(slotEnv.lookup(value), r);
+                      return scalarEnv.lookup(value);
+                    };
+                    storeAt(dst, r, projectScalarIf(sif, project));
                   } else {
                     llvm::DenseMap<Value, Value> rowEnv = scalarEnv;
                     rowEnv[rowArg] = b.create<arith::AddIOp>(loc, rowBase, r);
@@ -787,13 +781,9 @@ LogicalResult PanelSchedule::emitPanels() {
                                               {{rowArg, rowBase}}, resident);
                 if (failed(carries))
                   return;
-                for (auto [iter, result, slot] :
-                     llvm::zip_equal(loop.getRegionIterArgs(), strip.getResults(), *carries)) {
-                  slotEnv[iter] = slot;
-                  slotEnv[result] = slot;
+                for (Value result : strip.getResults())
                   if (!isa<RankedTensorType>(result.getType()))
                     ownerScalars.insert(result);
-                }
 
                 // Pre-evaluate owner/strip-invariant scalar ops in loop body.
                 llvm::DenseMap<Value, Value> loopScalars = scalarEnv;
@@ -903,7 +893,12 @@ LogicalResult PanelSchedule::emitPanels() {
 
                 auto step = strip.getStep().getDefiningOp<arith::ConstantOp>();
                 Value stripWidth = cI64(cast<IntegerAttr>(step.getValue()).getInt());
-                forLoop(tStart, tokLimit, stripWidth, [&](Value t0) {
+                auto supplied = forLoopCarry(tStart, tokLimit, stripWidth, *carries,
+                                             [&](Value t0, ValueRange args) {
+                  auto yield = b.create<scf::YieldOp>(loc, args);
+                  b.setInsertionPoint(yield);
+                  for (auto [iter, slot] : llvm::zip_equal(loop.getRegionIterArgs(), args))
+                    slotEnv[iter] = slot;
                   SmallVector<std::pair<Value, Value>, 2> stripCoordinates{
                       {strip.getInductionVar(), t0}};
                   if (paged)
@@ -966,19 +961,8 @@ LogicalResult PanelSchedule::emitPanels() {
                       if (producer.getName().stripDialect() == "lane_splat")
                         return values[value] = self(self, producer.getOperand(0));
                       if (auto branch = dyn_cast<scf::IfOp>(producer)) {
-                        Value condition = self(self, branch.getCondition());
-                        auto yield = [&](scf::YieldOp source) {
-                          auto captured = values;
-                          Value result = self(self, source.getOperand(0));
-                          b.create<scf::YieldOp>(loc, result);
-                          values = std::move(captured);
-                        };
-                        auto lowered = ifThenElse(
-                            condition, {value.getType()},
-                            [&] { yield(branch.thenYield()); },
-                            [&] { yield(branch.elseYield()); },
-                            /*autoYield=*/false);
-                        return values[value] = lowered.getResult(0);
+                        auto project = [&](Value capture) { return self(self, capture); };
+                        return values[value] = projectScalarIf(branch, project);
                       }
                       if (!isa<ShapedType>(value.getType())) {
                         for (Value operand : producer.getOperands())
@@ -1743,6 +1727,10 @@ LogicalResult PanelSchedule::emitPanels() {
                     }
                   }
                 });
+                suppliedStrips.push_back(supplied);
+                for (auto [source, result] : llvm::zip_equal(strip.getResults(),
+                                                               supplied.getResults()))
+                  slotEnv[source] = result;
                 curLoopHasWindow = false;
                 continue;
               }
@@ -1770,7 +1758,8 @@ LogicalResult PanelSchedule::run() {
   participant = b.create<ParticipantRangeOp>(loc, b.getI64Type(), b.getI64Type(),
                                               b.getI64Type(), span && span.getInt() > 0);
   constantAnchor = participant.getOperation();
-  if (failed(emitPanels()) || failed(lowerPanelCopies(*schedule)))
+  if (failed(emitPanels()) || failed(canonicalizeStripCarries(suppliedStrips)) ||
+      failed(lowerPanelCopies(*schedule)))
     return failure();
   b.eraseOp(&space);
   return success();

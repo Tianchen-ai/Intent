@@ -448,7 +448,9 @@ struct PlacePanelCarries : OpRewritePattern<scf::ForOp> {
     Location loc = strip.getLoc();
     SmallVector<Value> seeds;
     for (Value seed : strip.getInitArgs()) {
-      Value input = panelPlacement(seed) ? seed : panelSource(seed);
+      Value input = seed;
+      if (!panelPlacement(seed) && isa<RankedTensorType>(seed.getType()))
+        input = panelSource(seed);
       if (auto type = panelPlacement(input))
         input = b.create<UnrealizedConversionCastOp>(loc, TypeRange{type},
                                                      ValueRange{input}).getResult(0);

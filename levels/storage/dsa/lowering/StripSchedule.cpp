@@ -72,6 +72,20 @@ LogicalResult stripMineOwnerLoops(Operation &space) {
   return success();
 }
 
+LogicalResult canonicalizeStripCarries(ArrayRef<Operation *> strips) {
+  if (strips.empty())
+    return success();
+  auto *ctx = strips.front()->getContext();
+  RewritePatternSet patterns(ctx);
+  scf::ForOp::getCanonicalizationPatterns(patterns, ctx);
+  GreedyRewriteConfig config;
+  config.strictMode = GreedyRewriteStrictness::ExistingOps;
+  config.fold = false;
+  config.cseConstants = false;
+  config.enableRegionSimplification = GreedySimplifyRegionLevel::Disabled;
+  return applyOpPatternsGreedily(strips, std::move(patterns), config);
+}
+
 LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
   Builder b(fn.getContext());
   auto *yieldOp = loop.getBody()->getTerminator();
