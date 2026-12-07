@@ -40,16 +40,22 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
     space.walk([&](Operation *op) {
       if (op == &space)
         return;
-      auto rIt = pf->roles.find(op);
-      if (rIt != pf->roles.end()) {
-        auto expectedRole = b.getStringAttr(rIt->second);
-        if (assign)
-          op->setAttr("dsa.panel_role", expectedRole);
-        else if (op->getAttr("dsa.panel_role") != expectedRole)
-          ok = false;
-      } else if (op->hasAttr("dsa.panel_role")) {
-        ok = false;
-      }
+      auto flag = [&](StringRef key, bool needed) {
+        UnitAttr marker = needed ? b.getUnitAttr() : UnitAttr{};
+        if (assign && marker)
+          op->setAttr(key, marker);
+        ok &= op->getAttr(key) == marker;
+      };
+      flag("dsa.owner_uniform", pf->ownerUniform.contains(op));
+      flag("dsa.prefix_restricted", pf->prefixRestricted.contains(op));
+      flag("dsa.panel_paged", pf->pagedReads.contains(op));
+      auto interval = pf->intervalLowerOperands.find(op);
+      auto lowerOperand = interval == pf->intervalLowerOperands.end()
+                              ? IntegerAttr{}
+                              : b.getI64IntegerAttr(interval->second);
+      if (assign && lowerOperand)
+        op->setAttr("dsa.interval_lower_operand", lowerOperand);
+      ok &= op->getAttr("dsa.interval_lower_operand") == lowerOperand;
       int64_t width = pf->ownerElementwiseWidths.lookup(op);
       auto panelWidth = width ? b.getI64IntegerAttr(width) : IntegerAttr{};
       if (assign && panelWidth)
@@ -62,10 +68,11 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       if (assign && slot)
         op->setAttr("dsa.outer_carry", slot);
       ok &= op->getAttr("dsa.outer_carry") == slot;
-      auto group =
-          pf->roles.lookup(op) == "strip_row_div" && pf->divisionGroupRows > 1
-              ? b.getI64IntegerAttr(pf->divisionGroupRows)
-              : IntegerAttr{};
+      auto it = offsets.find(op);
+      auto group = isa<arith::DivFOp>(op) && it != offsets.end() &&
+                           it->second.size() == 2
+                       ? b.getI64IntegerAttr(pf->divisionGroupRows)
+                       : IntegerAttr{};
       if (assign && group)
         op->setAttr("dsa.division_rows", group);
       ok &= op->getAttr("dsa.division_rows") == group;
@@ -74,7 +81,6 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       if (assign && contiguous)
         op->setAttr("dsa.panel_contiguous", contiguous);
       ok &= op->getAttr("dsa.panel_contiguous") == contiguous;
-      auto it = offsets.find(op);
       if (it != offsets.end()) {
         auto expected = b.getDenseI64ArrayAttr(it->second);
         if (assign)
@@ -97,12 +103,16 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
     }
     auto scratchAttr = b.getDenseI64ArrayAttr(pf->scratchOffsets);
     auto bytesAttr = b.getI64IntegerAttr(pf->localBytes);
+    auto indexRamp = pf->needsStripIndices ? b.getUnitAttr() : UnitAttr{};
     if (assign) {
       space.setAttr("dsa.panel_scratch", scratchAttr);
       space.setAttr("dsa.member_bytes", bytesAttr);
+      if (indexRamp)
+        space.setAttr("dsa.strip_indices", indexRamp);
     }
     return success(ok && space.getAttr("dsa.panel_scratch") == scratchAttr &&
-                   space.getAttr("dsa.member_bytes") == bytesAttr);
+                   space.getAttr("dsa.member_bytes") == bytesAttr &&
+                   space.getAttr("dsa.strip_indices") == indexRamp);
   }
 
   auto &bb = space.getRegion(0).front();

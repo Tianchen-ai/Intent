@@ -28,6 +28,9 @@
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
 using namespace compilerinfra;
+using intentdsl::iblock::OrderedLaneSum;
+using intentdsl::iblock::OrderedSliceRead;
+using intentdsl::iblock::OrderedSliceWrite;
 
 namespace {
 MemRefType memSpacePtr(MLIRContext *ctx, Type elem, int64_t space) {
@@ -915,7 +918,7 @@ struct OrderedLowerer {
                 emitPanelApply(eop, dstSlot, lEnv, S, singleRow);
               };
 
-              // Walk bb in program order, emitting each op from its DSA role.
+              // Materialize the owner body in SSA order using supplied slots.
               for (Operation &op : bb.without_terminator()) {
                 if (auto width = op.getAttrOfType<IntegerAttr>("dsa.panel_width")) {
                   auto result = op.getResult(0);
@@ -926,10 +929,15 @@ struct OrderedLowerer {
                   panelFeat[result] = width.getInt();
                   continue;
                 }
-                auto roleAttr = op.getAttrOfType<StringAttr>("dsa.panel_role");
                 auto stripExtent = op.getAttrOfType<IntegerAttr>("dsa.strip_extent");
-                if (!roleAttr && !stripExtent) {
-                  if (op.hasAttr("dsa.member_offsets")) {
+                bool hasSlot = op.hasAttr("dsa.member_offsets");
+                bool tensorCast = hasSlot && isa<arith::ExtFOp, arith::TruncFOp>(op) &&
+                                  isa<RankedTensorType>(op.getResult(0).getType());
+                bool rowAccess = hasSlot && isa<memref::LoadOp, scf::IfOp>(op);
+                if (!stripExtent && !op.hasAttr("dsa.owner_uniform") &&
+                    !isa<memref::StoreOp, OrderedSliceRead, OrderedSliceWrite>(op) &&
+                    !tensorCast && !rowAccess) {
+                  if (hasSlot) {
                     SmallVector<Value> inputs;
                     SmallVector<int64_t> indexed;
                     for (auto [i, operand] : llvm::enumerate(op.getOperands())) {
@@ -977,14 +985,12 @@ struct OrderedLowerer {
                   }
                   continue;
                 }
-                StringRef role = roleAttr ? roleAttr.getValue() : StringRef{};
-
-                if (role == "owner_group") {
+                if (op.hasAttr("dsa.owner_uniform")) {
                   scalarEnv[op.getResult(0)] = b.create<arith::DivSIOp>(
                       loc, rowBase, scalarEnv.lookup(op.getOperand(1)));
                   continue;
                 }
-                if (role == "owner_scalar_write") {
+                if (isa<memref::StoreOp>(op)) {
                   auto st = cast<memref::StoreOp>(op);
                   forLoop(cI64(0), activeRows(), cI64(1), [&](Value r) {
                     SmallVector<Value> cs, ss;
@@ -1000,7 +1006,7 @@ struct OrderedLowerer {
                   });
                   continue;
                 }
-                if (role == "owner_slice") {
+                if (isa<OrderedSliceRead>(op)) {
                   Value qView = op.getOperand(0);
                   int64_t rank = cast<MemRefType>(qView.getType()).getRank();
                   int64_t D = dimAttr(qView, "block.shape", rank - 1);
@@ -1017,7 +1023,7 @@ struct OrderedLowerer {
                   continue;
                 }
 
-                if (role == "owner_widen") {
+                if (tensorCast && isa<arith::ExtFOp>(op)) {
                   Value src = slotEnv.lookup(op.getOperand(0));
                   int64_t F = panelFeat.lookup(op.getOperand(0));
                   Value dst = slotAt(&op, 0, b.getF32Type());
@@ -1028,7 +1034,7 @@ struct OrderedLowerer {
                   continue;
                 }
 
-                if (role == "owner_scalar") {
+                if (rowAccess) {
                   Type resTy = op.getResult(0).getType();
                   Type slotTy = resTy.isIndex() ? Type(b.getI64Type()) : resTy;
                   Value dst = slotAt(&op, 0, slotTy);
@@ -1064,7 +1070,7 @@ struct OrderedLowerer {
                   continue;
                 }
 
-                if (role == "owner_narrow") {
+                if (tensorCast && isa<arith::TruncFOp>(op)) {
                   Value src = slotEnv.lookup(op.getOperand(0));
                   int64_t F = panelFeat.lookup(op.getOperand(0));
                   Value dst = slotAt(&op, 0, halfTy);
@@ -1075,7 +1081,7 @@ struct OrderedLowerer {
                   continue;
                 }
 
-                if (role == "owner_write") {
+                if (isa<OrderedSliceWrite>(op)) {
                   Value src = slotEnv.lookup(op.getOperand(0));
                   int64_t F = panelFeat.lookup(op.getOperand(0));
                   Value yView = op.getOperand(1);
@@ -1157,8 +1163,7 @@ struct OrderedLowerer {
                   // Pre-evaluate owner/strip-invariant scalar ops in loop body.
                   llvm::DenseMap<Value, Value> loopScalars = scalarEnv;
                   for (Operation &bop : loop.getBody()->without_terminator()) {
-                    if (bop.hasAttr("dsa.panel_role") ||
-                        bop.hasAttr("dsa.member_offsets") ||
+                    if (bop.hasAttr("dsa.member_offsets") ||
                         bop.hasAttr("dsa.outer_carry") ||
                         isa<scf::ForOp, scf::IfOp>(bop))
                       continue;
@@ -1293,16 +1298,37 @@ struct OrderedLowerer {
                             b.create<arith::AddIOp>(loc, rowBase, cI64(1))));
 
                     for (Operation &bop : loop.getBody()->without_terminator()) {
-                      auto bRoleAttr =
-                          bop.getAttrOfType<StringAttr>("dsa.panel_role");
-                      StringRef bRole = bRoleAttr ? bRoleAttr.getValue() : StringRef{};
+                      auto offsets =
+                          bop.getAttrOfType<DenseI64ArrayAttr>("dsa.member_offsets");
+                      auto lowerOperand =
+                          bop.getAttrOfType<IntegerAttr>("dsa.interval_lower_operand");
+                      auto division = bop.getAttrOfType<IntegerAttr>("dsa.division_rows");
+                      bool prefix = bop.hasAttr("dsa.prefix_restricted");
+                      bool slice = isa<OrderedSliceRead>(bop);
+                      bool transpose = slice && offsets && offsets.size() > 1;
+                      bool scalarCompute = offsets && bop.getNumResults() == 1 &&
+                                           !bop.getNumRegions() &&
+                                           bop.getResult(0).getType().isF32() &&
+                                           !isa<OrderedLaneSum>(bop) &&
+                                           isMemoryEffectFree(&bop);
+                      bool inputsReady = scalarCompute &&
+                          llvm::all_of(bop.getOperands(), [&](Value v) {
+                            return slotEnv.contains(v) || loopScalars.contains(v);
+                          });
+                      bool indexRamp = false;
+                      if (auto toFloat = dyn_cast<arith::SIToFPOp>(bop);
+                          toFloat && scalarCompute) {
+                        Value index = toFloat.getIn();
+                        if (auto *cast = index.getDefiningOp();
+                            isa_and_nonnull<arith::IndexCastOp, arith::IndexCastUIOp>(cast))
+                          index = cast->getOperand(0);
+                        indexRamp = index == loop.getInductionVar();
+                      }
 
-                      if (bRole == "strip_interval" || bRole == "strip_interval_reversed" ||
-                          bRole == "strip_row_div") {
+                      if (lowerOperand || division) {
                         Value dst = slotAt(&bop, 0, b.getF32Type());
-                        if (auto group = bop.getAttrOfType<IntegerAttr>(
-                                "dsa.division_rows")) {
-                          Value members = cI64(group.getInt());
+                        if (division && division.getInt() > 1) {
+                          Value members = cI64(division.getInt());
                           forLoop(cI64(0), cI64(M), members, [&](Value r) {
                             auto panel = [&](Value slot) {
                               return makeAddr(slot, {r}, {cI64(S)}, 1);
@@ -1331,7 +1357,7 @@ struct OrderedLowerer {
                             return ownerScalars.contains(v) ? loadAt(slotEnv.lookup(v),r) : loopScalars.lookup(v);
                           };
                           auto d = ptr(dst);
-                          if (bRole == "strip_row_div") {
+                          if (division) {
                             makeOp("vec_div_rn", {d,ptr(slotEnv.lookup(bop.getOperand(0))),
                                 scalar(bop.getOperand(1)),slotAt(&bop,1,b.getF32Type()),cI64(S),cI64(S)},
                                 {},{b.getNamedAttr("mode",b.getStringAttr("vs"))},"ieee-div-rn-vs");
@@ -1349,7 +1375,7 @@ struct OrderedLowerer {
                                 b.create<arith::MaxSIOp>(loc,low,toI64(scalar(cmp.getRhs()))));
                             return b.create<arith::SubIOp>(loc,end,low);
                           };
-                          unsigned lower = bRole == "strip_interval_reversed";
+                          unsigned lower = lowerOperand.getInt();
                           auto begin=endpoint(lower),end=endpoint(1-lower);
                           fillVec(d,cI64(S),scalar(bop.getOperand(2)));
                           sync("compute");
@@ -1363,8 +1389,10 @@ struct OrderedLowerer {
                         slotEnv[bop.getResult(0)] = dst;
                         continue;
                       }
-                      if (bRole == "strip_map" || bRole == "strip_row_broadcast") {
+                      if (scalarCompute && !inputsReady && !indexRamp && !prefix) {
                         Value dst = slotAt(&bop, 0, b.getF32Type());
+                        bool broadcast = !intentdsl::dsa::ownerValueDependsOn(
+                            bop.getResult(0), loop.getInductionVar());
                         forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
                           auto emitLane = [&](Value j) {
                             auto env = loopScalars;
@@ -1381,18 +1409,18 @@ struct OrderedLowerer {
                               return env[x] = lowerScalarExpr(*producer, env);
                             };
                             Value value = scalar(scalar, bop.getResult(0));
-                            if (bRole == "strip_row_broadcast")
+                            if (broadcast)
                               fillVec(makeAddr(dst,{idx},{cI64(1)},1),cI64(S),value);
                             else storeAt(dst,idx,value);
                           };
-                          if (bRole == "strip_row_broadcast") emitLane(cI64(0));
+                          if (broadcast) emitLane(cI64(0));
                           else forLoop(cI64(0), cI64(S), cI64(1), emitLane);
                         });
                         sync("all");
                         slotEnv[bop.getResult(0)] = dst;
                         continue;
                       }
-                      if (bRole == "strip_index_f32") {
+                      if (indexRamp) {
                         Value dst = slotAt(&bop, 0, b.getF32Type());
                         if (iotaPanel && K >= 0 && K <= 16777216) {
                           Value t0F = b.create<arith::SIToFPOp>(
@@ -1426,7 +1454,7 @@ struct OrderedLowerer {
                         continue;
                       }
 
-                      if (bRole.starts_with("paged_")) {
+                      if (bop.hasAttr("dsa.panel_paged")) {
                         Value view = bop.getOperand(0);
                         auto coords = bop.getOperands().drop_front();
                         int64_t width = dimAttr(view, "block.shape", 1);
@@ -1489,7 +1517,7 @@ struct OrderedLowerer {
                         sync("io");
                         slotEnv[bop.getResult(0)] = dst;
                         panelFeat[bop.getResult(0)] = f;
-                        if (bRole == "paged_dual_slice") {
+                        if (transpose) {
                           auto tr = slotAt(&bop, 1, halfTy);
                           makeOp("tile_transpose", {tr, dst, cI64(S), cI64(f)},
                                  {}, {}, "nram-transpose");
@@ -1498,7 +1526,7 @@ struct OrderedLowerer {
                         }
                         continue;
                       }
-                      if (bRole == "strip_slice") {
+                      if (slice && !transpose) {
                         Value kView = bop.getOperand(0);
                         int64_t kRank =
                             cast<MemRefType>(kView.getType()).getRank();
@@ -1527,7 +1555,7 @@ struct OrderedLowerer {
                         continue;
                       }
 
-                      if (bRole == "strip_scalar_read") {
+                      if (offsets && isa<memref::LoadOp>(bop)) {
                         auto ld = cast<memref::LoadOp>(bop);
                         SmallVector<Value> cs, ss;
                         for (auto [i, v] : llvm::enumerate(ld.getIndices())) {
@@ -1553,8 +1581,7 @@ struct OrderedLowerer {
                         slotEnv[ld.getResult()] = slot;
                         continue;
                       }
-                      if (bRole == "strip_transpose_slice" ||
-                          bRole == "strip_dual_slice") {
+                      if (transpose) {
                         Value vView = bop.getOperand(0);
                         int64_t vRank =
                             cast<MemRefType>(vView.getType()).getRank();
@@ -1597,7 +1624,7 @@ struct OrderedLowerer {
                         continue;
                       }
 
-                      if (bRole == "strip_elem") {
+                      if (inputsReady && !prefix) {
                         Value dst = slotAt(&bop, 0, b.getF32Type());
                         emitStripElem(bop, dst, loopScalars, Value{}, nt);
                         sync("compute");
@@ -1605,7 +1632,7 @@ struct OrderedLowerer {
                         continue;
                       }
 
-                      if (bRole == "strip_causal_mask") {
+                      if (prefix) {
                         Value dst = slotAt(&bop, 0, b.getF32Type());
                         Value padSrc;
                         if (auto br = dyn_cast<scf::IfOp>(bop))
@@ -1706,7 +1733,7 @@ struct OrderedLowerer {
                         continue;
                       }
 
-                      if (bRole == "strip_narrow") {
+                      if (offsets && isa<arith::TruncFOp>(bop)) {
                         Value srcVal = bop.getOperand(0);
                         Value srcSlot = slotEnv.lookup(srcVal);
                         if (hasWindow && !windowZeroedStrips.contains(srcVal) &&

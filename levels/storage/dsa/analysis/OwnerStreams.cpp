@@ -503,14 +503,16 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     if (arg != rowArg)
       vals[arg] = {VKind::InvScalar, 0};
 
-  struct RoleSpec {
+  struct SlotRequest {
     Operation *op;
-    StringRef role;
     SmallVector<int64_t, 2> slotBytes;
   };
-  SmallVector<RoleSpec, 16> roleSpecs;
+  SmallVector<SlotRequest, 16> slotRequests;
   llvm::DenseMap<Operation *, unsigned> carryDestinations;
   llvm::DenseMap<Operation *, int64_t> ownerElementwiseWidths;
+  llvm::DenseMap<Operation *, unsigned> intervalLowerOperands;
+  llvm::DenseSet<Operation *> ownerUniform, prefixRestricted, pagedReads;
+  bool needsStripIndices = false;
   SmallVector<Operation *, 8> scratchAnchors;
   SmallVector<Operation *, 4> invLoads;
   int64_t wramBytes = 0;
@@ -734,7 +736,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       }
     }
 
-    auto allocateStripValue = [&](Operation &op, bool inThen) -> bool {
+    auto allocateStripValue = [&](Operation &op) -> bool {
       if (op.getNumResults() != 1 || op.getNumRegions() ||
           !op.getResult(0).getType().isF32() || !isMemoryEffectFree(&op))
         return false;
@@ -751,8 +753,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       }
       if (!hasStripInput)
         return false;
-      roleSpecs.push_back(
-          {&op, inThen ? "strip_then_elem" : "strip_elem", {M * S * 4}});
+      slotRequests.push_back({&op, {M * S * 4}});
       vals[op.getResult(0)] = {VKind::StripPanelF32, S};
       return true;
     };
@@ -776,7 +777,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
               itW->second.kind == VKind::StripWeightSplatRef &&
               itV->second.kind == VKind::StripSliceWidenRef) {
             int64_t DV = itV->second.feat;
-            roleSpecs.push_back({&bop, {}, {}});
+            slotRequests.push_back({&bop, {}});
             vals[bop.getResult(0)] = {VKind::StripOuterTerm, DV};
             wramBytes =
                 std::max<int64_t>(wramBytes, 64 * std::max<int64_t>(S, pitch(DV)) * hb);
@@ -799,7 +800,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
                           [&](Value v) { return rowInvariant(v, iv); }) ||
             layout(ld.getMemref(), "block.shape").asArrayRef().back() != K)
           return false;
-        roleSpecs.push_back({&bop, "strip_scalar_read", {M * S * 4}});
+        slotRequests.push_back({&bop, {M * S * 4}});
         vals[ld.getResult()] = {VKind::StripPanelF32, S};
         invLoads.push_back(&bop);
         continue;
@@ -831,24 +832,20 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
               extOp.use_empty()) return false;
           arithmetic = extOp.getResult();
         }
-        bool dot = false, outer = false;
+        bool outer = false;
         for (Operation *use : arithmetic.getUsers()) {
-          if (dotMulOps.contains(use))
-            dot = true;
-          else if (outerMulOps.contains(use))
+          if (outerMulOps.contains(use))
             outer = true;
-          else
+          else if (!dotMulOps.contains(use))
             return false;
         }
+        if (gather)
+          pagedReads.insert(&bop);
         if (outer)
-          roleSpecs.push_back({&bop,
-                               gather ? "paged_dual_slice"
-                               : dot  ? "strip_dual_slice"
-                                      : "strip_transpose_slice",
-                               {S * pitch(kFeat) * hb, pitch(kFeat) * S * hb}});
+          slotRequests.push_back({&bop, {S * pitch(kFeat) * hb,
+                                         pitch(kFeat) * S * hb}});
         else
-          roleSpecs.push_back(
-              {&bop, gather ? "paged_slice" : "strip_slice", {S * pitch(kFeat) * hb}});
+          slotRequests.push_back({&bop, {S * pitch(kFeat) * hb}});
         vals[bop.getResult(0)] = {VKind::StripSliceHalf, kFeat};
         vals[arithmetic] = {VKind::StripSliceWidenRef, kFeat};
         int64_t panels = std::max<int64_t>(1, (K + S - 1) / S);
@@ -890,7 +887,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
               itK->second.kind == VKind::StripSliceWidenRef &&
               itQ->second.feat == itK->second.feat) {
             int64_t D = itQ->second.feat;
-            roleSpecs.push_back({&bop, {}, {M * S * 4}});
+            slotRequests.push_back({&bop, {M * S * 4}});
             vals[bop.getResult(0)] = {VKind::StripPanelF32, S};
             wramBytes =
                 std::max<int64_t>(wramBytes, 64 * std::max<int64_t>(pitch(D), S) * hb);
@@ -909,7 +906,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         auto it = vals.find(bop.getOperand(0));
         if (it != vals.end() && it->second.kind == VKind::StripPanelF32 &&
             bop.getResult(0).getType() == halfTy) {
-          roleSpecs.push_back({&bop, "strip_narrow", {M * S * hb}});
+          slotRequests.push_back({&bop, {M * S * hb}});
           vals[bop.getResult(0)] = {VKind::StripPanelHalf, S};
           continue;
         }
@@ -931,7 +928,8 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         auto *cast = src.getDefiningOp();
         if (src == iv || (cast && isa<arith::IndexCastOp, arith::IndexCastUIOp>(cast) &&
                           cast->getOperand(0) == iv)) {
-          roleSpecs.push_back({&bop, "strip_index_f32", {M * S * 4}});
+          slotRequests.push_back({&bop, {M * S * 4}});
+          needsStripIndices = true;
           vals[bop.getResult(0)] = {VKind::StripPanelF32, S};
           continue;
         }
@@ -952,13 +950,14 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         if (itPad == vals.end() || itPad->second.kind != VKind::InvScalar)
           return false;
         for (Operation &inOp : br.thenBlock()->without_terminator())
-          if (!allocateStripValue(inOp, /*inThen=*/true))
+          if (!allocateStripValue(inOp))
             return false;
         Value thenY = br.thenBlock()->getTerminator()->getOperand(0);
         auto itThen = vals.find(thenY);
         if (itThen == vals.end() || itThen->second.kind != VKind::StripPanelF32)
           return false;
-        roleSpecs.push_back({&bop, "strip_causal_mask", {M * S * 4}});
+        slotRequests.push_back({&bop, {M * S * 4}});
+        prefixRestricted.insert(&bop);
         vals[br.getResult(0)] = {VKind::StripPanelF32, S};
         continue;
       }
@@ -970,7 +969,8 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           if (itT != vals.end() && itF != vals.end() &&
               itT->second.kind == VKind::StripPanelF32 &&
               itF->second.kind == VKind::InvScalar) {
-            roleSpecs.push_back({&bop, "strip_causal_mask", {M * S * 4}});
+            slotRequests.push_back({&bop, {M * S * 4}});
+            prefixRestricted.insert(&bop);
             vals[sel.getResult()] = {VKind::StripPanelF32, S};
             continue;
           }
@@ -991,10 +991,8 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           vals.count(div.getRhs()) && vals[div.getRhs()].kind == VKind::OwnerScalar) {
         // Grouped certification needs four vector temporaries. A scalar-row
         // repair can reuse the same storage and needs five strips.
-        roleSpecs.push_back(
-            {&bop,
-             "strip_row_div",
-             {M * S * 4, std::max<int64_t>(5, 4 * divRows) * S * 4}});
+        slotRequests.push_back(
+            {&bop, {M * S * 4, std::max<int64_t>(5, 4 * divRows) * S * 4}});
         vals[div.getResult()] = {VKind::StripPanelF32, S};
         continue;
       }
@@ -1012,13 +1010,14 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           auto bound=[&](Value v) { auto it=vals.find(v); return v==rowArg ||
               (it!=vals.end() && (it->second.kind==VKind::InvScalar || it->second.kind==VKind::OwnerScalar)); };
           if (!bound(lo.getRhs()) || !bound(hi.getRhs())) continue;
-          roleSpecs.push_back({&bop, side ? "strip_interval_reversed" : "strip_interval", {M*S*4}});
+          slotRequests.push_back({&bop, {M * S * 4}});
+          intervalLowerOperands[&bop] = side;
           vals[sel.getResult()] = {VKind::StripPanelF32,S};
           break;
         }
         if (vals.count(sel.getResult())) continue;
       }
-      if (allocateStripValue(bop, /*inThen=*/false))
+      if (allocateStripValue(bop))
         continue;
 
       // Scalar operations of the original fold map over its row/token grid.
@@ -1035,9 +1034,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           })) {
         bool materialize = bop.getResult(0).getType().isF32();
         if (materialize)
-          roleSpecs.push_back({&bop, ownerValueDependsOn(bop.getResult(0), iv)
-                                         ? "strip_map" : "strip_row_broadcast",
-                               {M * S * 4}});
+          slotRequests.push_back({&bop, {M * S * 4}});
         vals[bop.getResult(0)] = {materialize ? VKind::StripPanelF32 : VKind::StripIndexInt, S};
         continue;
       }
@@ -1067,7 +1064,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       }
     }
 
-    roleSpecs.push_back({loop.getOperation(), {}, std::move(carryBytes)});
+    slotRequests.push_back({loop.getOperation(), std::move(carryBytes)});
     scratchAnchors.push_back(loop.getOperation());
     return true;
   };
@@ -1087,7 +1084,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (!checkSlice(&op, rowArg, Value{}, qRows, feat) || qRows != rowExtent)
         return {};
       int64_t hb = halfBytes();
-      roleSpecs.push_back({&op, "owner_slice", {M * pitch(feat) * hb}});
+      slotRequests.push_back({&op, {M * pitch(feat) * hb}});
       vals[op.getResult(0)] = {halfTy.isF32() ? VKind::OwnerPanelWidenRef : VKind::OwnerPanelHalf, feat};
       ownerTransferSites += 1;
       ownerTransferBytes += M * feat * hb;
@@ -1104,7 +1101,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           yRows != rowExtent || feat != itSrc->second.feat)
         return {};
       int64_t hb = halfBytes();
-      roleSpecs.push_back({&op, "owner_write", {}});
+      slotRequests.push_back({&op, {}});
       ownerTransferSites += 1;
       ownerTransferBytes += M * feat * hb;
       continue;
@@ -1127,7 +1124,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (onlyDotUses) {
         vals[op.getResult(0)] = {VKind::OwnerPanelWidenRef, it->second.feat};
       } else {
-        roleSpecs.push_back({&op, "owner_widen", {M * pitch(it->second.feat) * 4}});
+        slotRequests.push_back({&op, {M * pitch(it->second.feat) * 4}});
         vals[op.getResult(0)] = {VKind::OwnerPanelF32, it->second.feat};
       }
       continue;
@@ -1142,7 +1139,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
               halfTy)
         return {};
       int64_t hb = halfBytes();
-      roleSpecs.push_back({&op, "owner_narrow", {M * pitch(it->second.feat) * hb}});
+      slotRequests.push_back({&op, {M * pitch(it->second.feat) * hb}});
       vals[op.getResult(0)] = {VKind::OwnerPanelHalf, it->second.feat};
       continue;
     }
@@ -1179,7 +1176,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (!hasPanelInput)
         return {};
       ownerElementwiseWidths[&op] = pitch(feat);
-      roleSpecs.push_back({&op, {}, {M * pitch(feat) * 4}});
+      slotRequests.push_back({&op, {M * pitch(feat) * 4}});
       vals[op.getResult(0)] = {VKind::OwnerPanelF32, feat};
       continue;
     }
@@ -1192,7 +1189,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           !llvm::all_of(
               cs, [&](Value c) { return c == rowArg || rowInvariant(c); }))
         return {};
-      roleSpecs.push_back({&op, "owner_scalar_write", {}});
+      slotRequests.push_back({&op, {}});
       continue;
     }
     if (auto div = dyn_cast<arith::FloorDivSIOp>(op);
@@ -1200,7 +1197,8 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       APInt group;
       if (matchPattern(div.getRhs(), m_ConstantInt(&group)) &&
           group.getSExtValue() > 0 && group.getSExtValue() % M == 0) {
-        roleSpecs.push_back({&op, "owner_group", {}});
+        slotRequests.push_back({&op, {}});
+        ownerUniform.insert(&op);
         vals[div.getResult()] = {VKind::InvScalar, 0};
         continue;
       }
@@ -1213,7 +1211,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         if (partialOwners)
           return {};
         vals[ld.getResult()] = {VKind::OwnerScalar, 0};
-        roleSpecs.push_back({&op, "owner_scalar", {M * 4}});
+        slotRequests.push_back({&op, {M * 4}});
         invLoads.push_back(&op);
         continue;
       }
@@ -1239,8 +1237,8 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           !checkScalarSubregion(*sif.thenBlock()) ||
           !checkScalarSubregion(*sif.elseBlock()))
         return {};
-      roleSpecs.push_back(
-          {&op, "owner_scalar", {scalarSlotBytes(sif.getResult(0).getType())}});
+      slotRequests.push_back(
+          {&op, {scalarSlotBytes(sif.getResult(0).getType())}});
       vals[sif.getResult(0)] = {VKind::OwnerScalar, 0};
       continue;
     }
@@ -1268,8 +1266,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         continue;
       }
       if (anyOwner) {
-        roleSpecs.push_back(
-            {&op, {}, {scalarSlotBytes(op.getResult(0).getType())}});
+        slotRequests.push_back({&op, {scalarSlotBytes(op.getResult(0).getType())}});
         vals[op.getResult(0)] = {VKind::OwnerScalar, 0};
         continue;
       }
@@ -1298,8 +1295,9 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     // Reordering reads across owners also requires disjoint drains. The
     // runtime alias groups describe storage; ABI direction alone does not.
     SmallVector<Value> reads, writes;
-    for (const auto &rs : roleSpecs) {
-      if (rs.role == "owner_write" || rs.role == "owner_scalar_write")
+    for (const auto &rs : slotRequests) {
+      if (isa<memref::StoreOp>(rs.op) ||
+          rs.op->getName().stripDialect() == "slice_write")
         writes.push_back(rs.op->getOperand(1));
       else if (rs.op->getName().stripDialect() == "slice_read")
         reads.push_back(rs.op->getOperand(0));
@@ -1366,8 +1364,9 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     aa.addAnalysisImplementation(LocalAliasAnalysis());
     aa.addAnalysisImplementation(PanelAliasModel{fn});
 
-    for (const auto &rs : roleSpecs) {
-      if (rs.role != "owner_slice")
+    for (const auto &rs : slotRequests) {
+      if (rs.op->getBlock() != &bb ||
+          rs.op->getName().stripDialect() != "slice_read")
         continue;
       Value view = rs.op->getOperand(0);
       Operation *lastTopUse = nullptr;
@@ -1416,12 +1415,8 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
   numberBlock(bb);
 
   llvm::DenseSet<Operation *> materialized;
-  llvm::DenseMap<Operation *, StringRef> roleMap;
-  for (const auto &rs : roleSpecs) {
+  for (const auto &rs : slotRequests)
     materialized.insert(rs.op);
-    if (!rs.role.empty())
-      roleMap[rs.op] = rs.role;
-  }
 
   auto liveEndOrd = [&](Value v, Operation *defOp) {
     unsigned hi = endOrd.lookup(defOp);
@@ -1453,13 +1448,13 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     return hi;
   };
 
-  llvm::sort(roleSpecs, [&](const RoleSpec &a, const RoleSpec &b) {
+  llvm::sort(slotRequests, [&](const SlotRequest &a, const SlotRequest &b) {
     return startOrd.lookup(a.op) < startOrd.lookup(b.op);
   });
 
   IntervalAlloc alloc(caps->alignment);
   llvm::DenseMap<Operation *, SmallVector<int64_t>> map;
-  for (const auto &rs : roleSpecs) {
+  for (const auto &rs : slotRequests) {
     if (rs.slotBytes.empty())
       continue;
     SmallVector<int64_t> offs;
@@ -1484,9 +1479,8 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       1536 + std::max<int64_t>(64 * 64 * halfBytes(), M * 64 * 4);
   int64_t auxOff = alloc.alloc(scratchLo, scratchHi, auxBytes);
 
-  bool iota = llvm::any_of(
-      roleSpecs, [](const RoleSpec &r) { return r.role == "strip_index_f32"; });
-  if (alloc.peak + (2 + iota) * M * S * 4 + std::max<int64_t>(64, M) * 4 >
+  if (alloc.peak + (2 + needsStripIndices) * M * S * 4 +
+          std::max<int64_t>(64, M) * 4 >
       std::min(caps->budget, caps->capacity))
     return {};
 
@@ -1506,31 +1500,33 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
   res.stripTransferSites = stripTransferSites;
   res.stripTransferBytes = stripTransferBytes;
   res.scratchOffsets = {magOff, flagOff, auxOff};
-  for (auto &rs : roleSpecs) {
+  for (auto &rs : slotRequests) {
     auto &op = *rs.op;
-    StringRef role = rs.role;
-    if (role == "owner_slice" || role == "strip_slice" ||
-        role == "strip_dual_slice" || role == "strip_transpose_slice" ||
-        role == "owner_write" || role.starts_with("paged_") ||
-        role == "strip_scalar_read") {
-      Value view = op.getOperand(role == "owner_write" ? 1 : 0);
+    auto name = op.getName().stripDialect();
+    bool stripLoad = op.getBlock() != &bb && isa<memref::LoadOp>(op);
+    if (name == "slice_read" || name == "slice_write" || stripLoad) {
+      Value view = op.getOperand(name == "slice_write" ? 1 : 0);
       auto shape = layout(view, "block.shape"),
            strides = layout(view, "block.strides");
       int64_t axis, width;
-      if (role == "strip_scalar_read") {
+      if (stripLoad) {
         axis = strides.size() - 1;
         width = 1;
       } else {
         width = shape.asArrayRef().back();
-        axis = role.starts_with("paged_") ? 1 : strides.size() - 2;
+        axis = pagedReads.contains(&op) ? 1 : strides.size() - 2;
       }
       if (strides[axis] == width)
         res.linearTransfers.insert(&op);
     }
   }
-  res.roles = std::move(roleMap);
   res.carryDestinations = std::move(carryDestinations);
   res.ownerElementwiseWidths = std::move(ownerElementwiseWidths);
+  res.intervalLowerOperands = std::move(intervalLowerOperands);
+  res.ownerUniform = std::move(ownerUniform);
+  res.prefixRestricted = std::move(prefixRestricted);
+  res.pagedReads = std::move(pagedReads);
+  res.needsStripIndices = needsStripIndices;
   for (auto [logical, physical] : padded)
     res.paddedWidths.append({logical, physical});
   return res;

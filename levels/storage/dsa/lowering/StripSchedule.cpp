@@ -22,9 +22,8 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
   }
   if (K < 0) {
     for (Operation &bop : loop.getBody()->without_terminator()) {
-      if (auto r = bop.getAttrOfType<StringAttr>("dsa.panel_role");
-          r && (r == "strip_slice" || r == "strip_dual_slice" ||
-                r == "strip_transpose_slice")) {
+      if (bop.getName().stripDialect() == "slice_read" &&
+          bop.hasAttr("dsa.member_offsets") && !bop.hasAttr("dsa.panel_paged")) {
         Value kv = bop.getOperand(0);
         int64_t rk = cast<MemRefType>(kv.getType()).getRank();
         K = dimAttr(kv, "block.shape", rk - 2);
@@ -33,8 +32,7 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
     }
   }
   bool paged = llvm::any_of(loop.getBody()->getOperations(), [](Operation &o) {
-    auto r = o.getAttrOfType<StringAttr>("dsa.panel_role");
-    return r && r.getValue().starts_with("paged_");
+    return o.hasAttr("dsa.panel_paged");
   });
   if (fn.front().front().getAttrOfType<TypeAttr>("dsa.panel_element").getValue().isF32()) {
     APInt bound;
@@ -73,8 +71,7 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
   };
   auto causalPadOf = [&](Value v) -> Value {
     Operation *d = v.getDefiningOp();
-    if (!d || d->getAttrOfType<StringAttr>("dsa.panel_role") !=
-                  StringAttr::get(b.getContext(), "strip_causal_mask"))
+    if (!d || !d->hasAttr("dsa.prefix_restricted"))
       return Value{};
     if (auto br = dyn_cast<scf::IfOp>(d))
       return br.elseBlock()->getTerminator()->getOperand(0);

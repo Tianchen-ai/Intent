@@ -139,12 +139,7 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     b.extent("guard_elements", 4096);
     b.privateBuffer("panel_work", f32, rows * span, 2);
     b.privateBuffer("panel_reduction", f32, std::max<int64_t>(rows, 64));
-    auto index = s.walk([&](Operation *op) {
-      return op->getAttr("dsa.panel_role") == b.getStringAttr("strip_index_f32")
-                 ? WalkResult::interrupt()
-                 : WalkResult::advance();
-    });
-    if (index.wasInterrupted())
+    if (s.hasAttr("dsa.strip_indices"))
       b.privateBuffer("panel_iota", f32, rows * span);
     b.extent("reduction_offset", panel[2] + 128);
     b.extent("lower_bound_offset", panel[2] + 512);

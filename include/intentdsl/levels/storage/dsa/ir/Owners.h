@@ -77,7 +77,7 @@ mlir::LogicalResult scheduleStrip(mlir::func::FuncOp, mlir::scf::ForOp,
                                   bool install);
 inline mlir::Value panelSource(mlir::Value v) {
   while (auto *op = v.getDefiningOp()) {
-    if (op->hasAttr("dsa.panel_role"))
+    if (op->hasAttr("dsa.member_offsets"))
       break;
     auto name = op->getName().getStringRef();
     if (name != "arith.extf" && op->getName().stripDialect() != "lane_splat")
@@ -98,9 +98,13 @@ struct PanelFoldSupply {
   int64_t stripTransferSites = 0;
   int64_t stripTransferBytes = 0;
   llvm::SmallVector<int64_t, 3> scratchOffsets;
-  llvm::DenseMap<mlir::Operation *, llvm::StringRef> roles;
   llvm::DenseMap<mlir::Operation *, unsigned> carryDestinations;
   llvm::DenseMap<mlir::Operation *, int64_t> ownerElementwiseWidths;
+  llvm::DenseMap<mlir::Operation *, unsigned> intervalLowerOperands;
+  llvm::DenseSet<mlir::Operation *> ownerUniform;
+  llvm::DenseSet<mlir::Operation *> prefixRestricted;
+  llvm::DenseSet<mlir::Operation *> pagedReads;
+  bool needsStripIndices = false;
   int64_t divisionGroupRows = 1;
   llvm::SmallVector<int64_t> paddedWidths; // logical width, local row pitch
   llvm::DenseSet<mlir::Operation *> linearTransfers;
