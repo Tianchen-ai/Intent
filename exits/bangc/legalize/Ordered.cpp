@@ -4710,8 +4710,7 @@ struct OrderedLowerer {
         makeOp("wram_conv", {acc, lhs, flt, carry}, {},
                {b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
                 b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
-                b.getNamedAttr("bk", b.getI64IntegerAttr(bk)),
-                b.getNamedAttr("mode", b.getStringAttr(mode))},
+                b.getNamedAttr("bk", b.getI64IntegerAttr(bk))},
                "wram-conv-" + mode);
         sync("compute");
       });

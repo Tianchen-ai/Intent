@@ -1,5 +1,6 @@
 #include "Rows.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
+#include "intentdsl/levels/storage/dsa/ir/Matrix.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -20,8 +21,9 @@ struct WramPanelContract : OpConversionPattern<PanelContractOp> {
 
   LogicalResult matchAndRewrite(PanelContractOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
-    if (op.getColumns() != 64)
-      return b.notifyMatchFailure(op, "matrix unit requires a 64-column WRAM bank");
+    auto *storage = profile.services.get<intentdsl::dsa::MatrixStorage>();
+    if (!storage || op.getColumns() != storage->coreGrid.filterColumns)
+      return b.notifyMatchFailure(op, "columns do not match the target WRAM bank");
     Type element = cast<MemRefType>(args.getLhs().getType()).getElementType();
     StringRef mode = element.isF16() ? "f16" : element.isBF16() ? "bf16" : "f32";
     auto impl = ("exits/bangc::wram-conv-" + mode).str();
@@ -31,8 +33,7 @@ struct WramPanelContract : OpConversionPattern<PanelContractOp> {
     Value accumulate = b.create<arith::ConstantIntOp>(loc, op.getAccumulate(), 1);
     auto conv = b.create<WramConvOp>(
         loc, ValueRange{args.getOutput(), args.getLhs(), args.getFilter(), accumulate},
-        op.getRowsAttr(), op.getColumnsAttr(), op.getDepthAttr(),
-        b.getStringAttr(mode));
+        op.getRowsAttr(), op.getColumnsAttr(), op.getDepthAttr());
     conv->setAttr("ci.implementation", b.getStringAttr(impl));
     if (op.getGuarded())
       conv->setAttr("bangc.guarded_bf16_window", b.getBoolAttr(true));

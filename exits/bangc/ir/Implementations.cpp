@@ -148,9 +148,9 @@ void rowContracts(Unit &unit) {
       makeTyped(4, 4, 0, {STK::F32, wide ? STK::F32 : STK::F16, STK::I1}, {}, {STK::F32},
                 EffectMask::ReadWrite, 64, std::nullopt),
       hasWram, [wide](Operation *op) {
-        auto mode = op->getAttrOfType<StringAttr>("mode");
+
         auto bn = op->getAttrOfType<IntegerAttr>("bn");
-        if (!mode || mode != (wide ? "f32" : "f16") || !bn || bn.getInt() != 64 ||
+        if (!bn || bn.getInt() != 64 ||
             op->getNumOperands() != 4)
           return failure();
         auto acc = dyn_cast<MemRefType>(op->getOperand(0).getType());
@@ -205,9 +205,9 @@ void rowContracts(Unit &unit) {
         "MLU370 matrix-engine BF16xBF16 contraction accumulated in FP32 over "
         "verified finite normal exponent window or native BF16 dot contract",
         std::move(bf16ConvTyped), hasWram, [](Operation *op) {
-          auto mode = op->getAttrOfType<StringAttr>("mode");
+
           auto bn = op->getAttrOfType<IntegerAttr>("bn");
-          if (!mode || mode != "bf16" || !bn || bn.getInt() != 64 ||
+          if (!bn || bn.getInt() != 64 ||
               op->getNumOperands() != 4)
             return failure();
           auto acc = dyn_cast<MemRefType>(op->getOperand(0).getType());
@@ -236,10 +236,10 @@ void rowContracts(Unit &unit) {
       makeTyped(4, 4, 0, {STK::I32, STK::F32, STK::I8, STK::UI8}, {},
                 {STK::I32}, EffectMask::ReadWrite, 64, std::nullopt),
       hasWram, [](Operation *op) {
-        auto mode = op->getAttrOfType<StringAttr>("mode");
+
         auto bn = op->getAttrOfType<IntegerAttr>("bn");
         auto bk = op->getAttrOfType<IntegerAttr>("bk");
-        if (!mode || mode != "i8" || !bn || bn.getInt() != 64 || !bk ||
+        if (!bn || bn.getInt() != 64 || !bk ||
             bk.getInt() > 1024 || op->getNumOperands() != 4)
           return failure();
         auto acc = dyn_cast<MemRefType>(op->getOperand(0).getType());

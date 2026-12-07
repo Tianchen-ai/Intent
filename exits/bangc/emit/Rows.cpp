@@ -776,14 +776,14 @@ TerminalPrinter rowPrinter() {
 
   enterLocal("bangc_src.wram_conv",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto mode = view.attrOfType<StringAttr>("mode").getValue();
+               Type element = cast<MemRefType>(view.operandType(2)).getElementType();
                auto bm =
                    std::to_string(view.attrOfType<IntegerAttr>("bm").getInt());
                auto bn =
                    std::to_string(view.attrOfType<IntegerAttr>("bn").getInt());
                auto bk =
                    std::to_string(view.attrOfType<IntegerAttr>("bk").getInt());
-               if (mode == "i8") {
+               if (element.isInteger(8)) {
                  auto acc = view.operand(0).str(),
                       part = view.operand(1).str(),
                       lhs = view.operand(2).str(),
@@ -799,7 +799,7 @@ TerminalPrinter rowPrinter() {
                }
                auto acc = view.operand(0).str(), lhs = view.operand(1).str(),
                     flt = view.operand(2).str(), accum = view.operand(3).str();
-               std::string ptrTy = mode == "f32" ? "float" : mode == "bf16" ? "bfloat16_t" : "half";
+               std::string ptrTy = ctype(element);
                c.line("if (" + accum + ") __bang_conv_partial(" + acc + ", (" +
                       ptrTy + " *)" + lhs + ", (" + ptrTy + " *)" + flt +
                       ", " + acc + ", " + bk + ", " + bm +
@@ -1422,7 +1422,6 @@ TerminalPrinter rowPrinter() {
       "$r0 = _rx.f; }}");
 
   p.forbidCodeStringAttrs = true;
-  p.allowEnumStringAttr("bangc_src.wram_conv", "mode", {"f16", "bf16", "f32", "i8"});
   p.allowEnumStringAttr("bangc_src.host_enqueue", "func_type",
                         {"union4", "block"});
   p.allowEnumStringAttr(

@@ -104,7 +104,7 @@ def IsMpuOp : BangcOp<"is_mpu", [Pure]> {
 def WramConvOp : BangcOp<"wram_conv",
                          [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins Variadic<AnyType>:$inputs, I64Attr:$bm, I64Attr:$bn,
-                       I64Attr:$bk, StrAttr:$mode);
+                       I64Attr:$bk);
 }
 
 // Compute one bank of a contraction. The schedule supplies both the NRAM

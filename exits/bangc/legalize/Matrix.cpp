@@ -673,8 +673,7 @@ struct MatrixLowerer {
                 makeOp("wram_conv", {acc, leftF16, wFilter, accum}, {},
                        {b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
                         b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
-                        b.getNamedAttr("bk", b.getI64IntegerAttr(convK)),
-                        b.getNamedAttr("mode", b.getStringAttr("f16"))},
+                        b.getNamedAttr("bk", b.getI64IntegerAttr(convK))},
                        "wram-conv-f16");
                 sync("compute");
                 return;
@@ -806,8 +805,7 @@ struct MatrixLowerer {
               makeOp("wram_conv", {acc, leftF16, wFilter, cI1(true)}, {},
                      {b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
                       b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
-                      b.getNamedAttr("bk", b.getI64IntegerAttr(convK)),
-                      b.getNamedAttr("mode", b.getStringAttr("f16"))},
+                      b.getNamedAttr("bk", b.getI64IntegerAttr(convK))},
                      "wram-conv-f16");
               sync("compute");
             },
@@ -997,9 +995,7 @@ struct MatrixLowerer {
                 {},
                 {b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
                  b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
-                 b.getNamedAttr("bk", b.getI64IntegerAttr(bk)),
-                 b.getNamedAttr(
-                     "mode", b.getStringAttr(elem.isBF16() ? "bf16" : "f16"))},
+                 b.getNamedAttr("bk", b.getI64IntegerAttr(bk))},
                 elem.isBF16() ? "wram-conv-bf16" : "wram-conv-f16");
             sync("compute");
           },
@@ -1967,7 +1963,6 @@ struct MatrixLowerer {
         Value bBase =
             makeAddr(sramBFlt, {b.create<arith::MulIOp>(loc, subN, cI64(bk))},
                      {cI64(1)}, 4);
-        StringRef mKind = inElem.isBF16() ? "bf16" : "f16";
         StringRef cKey = inElem.isBF16() ? "wram-conv-bf16" : "wram-conv-f16";
 
         if (hasBf16Guard) {
@@ -2070,7 +2065,6 @@ struct MatrixLowerer {
                          {b.getNamedAttr("bm", b.getI64IntegerAttr(HM)),
                           b.getNamedAttr("bn", b.getI64IntegerAttr(64)),
                           b.getNamedAttr("bk", b.getI64IntegerAttr(bk)),
-                          b.getNamedAttr("mode", b.getStringAttr("bf16")),
                           b.getNamedAttr("bangc.guarded_bf16_window",
                                          b.getBoolAttr(true))},
                          "wram-conv-bf16");
@@ -2082,7 +2076,6 @@ struct MatrixLowerer {
                          {b.getNamedAttr("bm", b.getI64IntegerAttr(HM)),
                           b.getNamedAttr("bn", b.getI64IntegerAttr(64)),
                           b.getNamedAttr("bk", b.getI64IntegerAttr(bk)),
-                          b.getNamedAttr("mode", b.getStringAttr("bf16")),
                           b.getNamedAttr("bangc.guarded_bf16_window",
                                          b.getBoolAttr(true))},
                          "wram-conv-bf16");
@@ -2105,15 +2098,13 @@ struct MatrixLowerer {
             makeOp("wram_conv", {aHalf, partial, lhsHalf, wFlt}, {},
                    {b.getNamedAttr("bm", b.getI64IntegerAttr(HM)),
                     b.getNamedAttr("bn", b.getI64IntegerAttr(64)),
-                    b.getNamedAttr("bk", b.getI64IntegerAttr(bk)),
-                    b.getNamedAttr("mode", b.getStringAttr("i8"))},
+                    b.getNamedAttr("bk", b.getI64IntegerAttr(bk))},
                    "wram-conv-i8");
           } else {
             makeOp("wram_conv", {aHalf, lhsHalf, wFlt, accum}, {},
                    {b.getNamedAttr("bm", b.getI64IntegerAttr(HM)),
                     b.getNamedAttr("bn", b.getI64IntegerAttr(64)),
-                    b.getNamedAttr("bk", b.getI64IntegerAttr(bk)),
-                    b.getNamedAttr("mode", b.getStringAttr(mKind))},
+                    b.getNamedAttr("bk", b.getI64IntegerAttr(bk))},
                    cKey);
           }
         };
@@ -3058,9 +3049,7 @@ struct MatrixLowerer {
                                         b.getNamedAttr("bn",
                                                        b.getI64IntegerAttr(64)),
                                         b.getNamedAttr(
-                                            "bk", b.getI64IntegerAttr(convK)),
-                                        b.getNamedAttr("mode",
-                                                       b.getStringAttr("f16"))},
+                                            "bk", b.getI64IntegerAttr(convK))},
                                        "wram-conv-f16");
                                 if (u + 1 < banks)
                                   sync("sram_to_wram");
@@ -3076,9 +3065,7 @@ struct MatrixLowerer {
                                         b.getNamedAttr("bn",
                                                        b.getI64IntegerAttr(64)),
                                         b.getNamedAttr(
-                                            "bk", b.getI64IntegerAttr(convK)),
-                                        b.getNamedAttr("mode",
-                                                       b.getStringAttr("f16"))},
+                                            "bk", b.getI64IntegerAttr(convK))},
                                        "wram-conv-f16");
                               }
                               sync("compute");
@@ -3687,20 +3674,17 @@ struct MatrixLowerer {
                       makeOp("wram_conv", {acc, partial, left, filter}, {},
                              {b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
                               b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
-                              b.getNamedAttr("bk", b.getI64IntegerAttr(bk)),
-                              b.getNamedAttr("mode", b.getStringAttr("i8"))},
+                              b.getNamedAttr("bk", b.getI64IntegerAttr(bk))},
                              "wram-conv-i8");
                     } else {
                       Value accum = b.create<arith::CmpIOp>(
                           loc, arith::CmpIPredicate::ne, kk, cI64(0));
-                      StringRef mKind = inElem.isBF16() ? "bf16" : "f16";
                       StringRef cKey =
                           inElem.isBF16() ? "wram-conv-bf16" : "wram-conv-f16";
                       SmallVector<NamedAttribute, 5> convAttrs{
                           b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
                           b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
-                          b.getNamedAttr("bk", b.getI64IntegerAttr(bk)),
-                          b.getNamedAttr("mode", b.getStringAttr(mKind))};
+                          b.getNamedAttr("bk", b.getI64IntegerAttr(bk))};
                       if (guardedWindow && inElem.isBF16())
                         convAttrs.push_back(b.getNamedAttr(
                             "bangc.guarded_bf16_window", b.getBoolAttr(true)));

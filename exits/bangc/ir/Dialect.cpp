@@ -99,19 +99,20 @@ struct I16AccContract
 struct WramConvContract
     : public compilerinfra::ContractOpInterface::ExternalModel<
           WramConvContract, WramConvOp> {
+  static bool isInteger(Operation *op) {
+    return op->getNumOperands() == 4 && isa<MemRefType>(op->getOperand(3).getType());
+  }
   Type getAccumulatorType(Operation *op) const {
-    auto mode = op->getAttrOfType<StringAttr>("mode");
-    if (mode && mode.getValue() == "i8")
+    if (isInteger(op))
       return IntegerType::get(op->getContext(), 32);
     return Float32Type::get(op->getContext());
   }
   LogicalResult verifyShapeAndTypes(Operation *op) const {
-    auto mode = op->getAttrOfType<StringAttr>("mode");
     auto bn = op->getAttrOfType<IntegerAttr>("bn");
     auto bk = op->getAttrOfType<IntegerAttr>("bk");
-    if (!mode || !bn || bn.getInt() != 64 || !bk || op->getNumOperands() != 4)
+    if (!bn || bn.getInt() <= 0 || !bk || bk.getInt() <= 0 || op->getNumOperands() != 4)
       return failure();
-    if (mode == "i8") {
+    if (isInteger(op)) {
       if (bk.getInt() > 1024)
         return failure();
       auto acc = dyn_cast<MemRefType>(op->getOperand(0).getType());
@@ -121,8 +122,8 @@ struct WramConvContract
       return success(acc && part && lhs && flt &&
                      acc.getElementType().isInteger(32) &&
                      part.getElementType().isF32() &&
-                     lhs.getElementType().getIntOrFloatBitWidth() == 8 &&
-                     flt.getElementType().getIntOrFloatBitWidth() == 8);
+                     lhs.getElementType().isInteger(8) &&
+                     flt.getElementType().isInteger(8));
     }
     auto acc = dyn_cast<MemRefType>(op->getOperand(0).getType());
     auto lhs = dyn_cast<MemRefType>(op->getOperand(1).getType());
@@ -130,21 +131,14 @@ struct WramConvContract
     if (!acc || !lhs || !flt || !acc.getElementType().isF32() ||
         !op->getOperand(3).getType().isInteger(1))
       return failure();
-    if (mode == "f32")
-      return success(lhs.getElementType().isF32() && flt.getElementType().isF32());
-    if (mode == "f16")
-      return success(lhs.getElementType().isF16() &&
-                     flt.getElementType().isF16());
-    if (mode == "bf16")
-      return success(lhs.getElementType().isBF16() &&
-                     flt.getElementType().isBF16());
-    return failure();
+    Type element = lhs.getElementType();
+    return success(element == flt.getElementType() &&
+                   (element.isF32() || element.isF16() || element.isBF16()));
   }
   LogicalResult verifyLayoutAndAddressSpace(Operation *op) const {
-    auto mode = op->getAttrOfType<StringAttr>("mode");
-    if (!mode || op->getNumOperands() != 4)
+    if (op->getNumOperands() != 4)
       return failure();
-    if (mode == "i8")
+    if (isInteger(op))
       return success(hasMemSpace(op->getOperand(0), 1) &&
                      hasMemSpace(op->getOperand(1), 1) &&
                      hasMemSpace(op->getOperand(2), 1) &&
@@ -532,7 +526,7 @@ void MomentSetOp::getEffects(EffectList &effects) {
 void WramConvOp::getEffects(EffectList &effects) {
   Operation *op = getOperation();
   if (op->getNumOperands() == 4) {
-    if (getMode() == "i8") {
+    if (WramConvContract::isInteger(op)) {
       addReadWrite(effects, op, 0);
       addWrite(effects, op, 1);
       addRead(effects, op, 2);
