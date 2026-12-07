@@ -279,8 +279,8 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
     auto tritonCap = profile.services.get<intentdsl::itsrc::TritonTarget>();
     if (intentdsl::kir::orderedOwners(fn)) {
       auto *om = profile.services.get<intentdsl::block::OwnerMachine>();
-      intentdsl::block::expandOwnerProgram(fn, "exits/triton",
-                                           tritonOwnerViews(om));
+      if (failed(intentdsl::block::expandOwnerProgram(fn, "exits/triton",
+                                           tritonOwnerViews(om)))) return signalPassFailure();
       if (failed(lowerOwnerFragments(fn))) return signalPassFailure();
     } else {
       auto mt = profile.services.get<intentdsl::block::MatrixTarget>();

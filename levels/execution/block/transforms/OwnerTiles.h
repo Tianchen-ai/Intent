@@ -16,6 +16,8 @@ struct OwnerTiles : Tiles {
   OwnerAccess access;
   using Values = llvm::DenseMap<Value, Value>;
   Values outer;
+  bool projectionFailed = false;
+  LogicalResult projectMap(ArrayRef<Operation *>, bool transfer, Values &, Value mask);
   struct RowValue { Operation *producer; SmallVector<Value> prefix; Value tile; int64_t validLanes; };
   DenseMap<Value, RowValue> rowValues;
   void rememberRow(scf::ForOp loop, memref::StoreOp store, Value tile, Value mask, int64_t validLanes);

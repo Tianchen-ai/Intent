@@ -686,8 +686,8 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
     auto *cap = profile.services.get<intentdsl::cutile::ArrayIndices>();
     if (intentdsl::kir::orderedOwners(fn)) {
       auto *om = profile.services.get<intentdsl::block::OwnerMachine>();
-      intentdsl::block::expandOwnerProgram(fn, "exits/cutile",
-                                           nativeOwnerViews(om));
+      if (failed(intentdsl::block::expandOwnerProgram(fn, "exits/cutile",
+                                           nativeOwnerViews(om)))) return signalPassFailure();
       if (failed(lowerOwnerFragments(fn))) return signalPassFailure();
     }
     else if(intentdsl::kir::matrixDomain(fn)){

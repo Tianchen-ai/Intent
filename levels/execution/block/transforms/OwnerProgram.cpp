@@ -3,7 +3,7 @@
 #include "OwnerTiles.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 namespace intentdsl::block {
-void expandOwnerProgram(func::FuncOp fn, StringRef unit, OwnerAccess access) {
+LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit, OwnerAccess access) {
   fn.getContext()
       ->loadDialect<iblock::IblockDialect, arith::ArithDialect, scf::SCFDialect, math::MathDialect>();
   auto &root = fn.front().front();
@@ -14,9 +14,10 @@ void expandOwnerProgram(func::FuncOp fn, StringRef unit, OwnerAccess access) {
       OwnerTiles tiles(fn, root, unit, access);
       // Instruction selection consumes the candidate on the source space.
       tiles.program->removeAttr("block.mapped_panel");
-      (void)tiles.build();
+      if (failed(tiles.build())) return failure();
     }
     root.erase();
   }
+  return success();
 }
 } // namespace intentdsl::block

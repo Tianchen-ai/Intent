@@ -2154,36 +2154,32 @@ SmallVector<Value> OwnerTiles::serialLoop(scf::ForOp loop, const Values &parent,
 SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
   for (auto it = body.begin(); it != body.end();) {
     Operation &op = *it++;
-    auto code = op.getName().stripDialect();
     auto arg = [&](unsigned i) { return at(op.getOperand(i), env); };
-    Value v;
     if (auto y = dyn_cast<scf::YieldOp>(op)) {
       SmallVector<Value> values;
       for (auto a : y.getOperands())
         values.push_back(at(a, env));
       return values;
     }
-    if (code == "end")
+    if (op.hasTrait<OpTrait::IsTerminator>())
       break;
-    if (op.getNumResults() == 1 && env.count(op.getResult(0)))
+    if (!op.getNumRegions()) {
+      SmallVector<Operation *> sites{&op};
+      while (it != body.end() && !it->getNumRegions() &&
+             !it->hasTrait<OpTrait::IsTerminator>())
+        sites.push_back(&*it++);
+      bool transfer = op.getBlock() == &space.getRegion(0).front() &&
+                      it == body.getTerminator()->getIterator();
+      if (failed(projectMap(sites, transfer, env, mask))) {
+        projectionFailed = true;
+        return {};
+      }
       continue;
-    if (isa<arith::ExtFOp>(op) && !op.use_empty() &&
-        llvm::all_of(op.getUsers(), [](Operation *u) {
-          auto fl = dyn_cast_or_null<scf::ForOp>(u->getParentOp());
-          return fl && fl->hasAttr("block.contribution_width") &&
-                 !u->use_empty() &&
-                 llvm::all_of(u->getUsers(), [](Operation *s) {
-                   return s->hasAttr("block.pair_dot");
-                 });
-        }))
-      continue;
-    if (auto c = dyn_cast<arith::ConstantOp>(op))
-      v = constant(c);
-    else if (auto d = dyn_cast<memref::DimOp>(op))
-      v = integer(shape(d.getSource())[*d.getConstantIndex()]);
-    else if (auto loop = dyn_cast<scf::ForOp>(op)) {
-      if(succeeded(rewriteOwnerStrip(loop,env,mask,it)))continue;
-      auto values=serialLoop(loop,env,mask);
+    }
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      if (succeeded(rewriteOwnerStrip(loop, env, mask, it)))
+        continue;
+      auto values = serialLoop(loop, env, mask);
       for (auto [old, val] : llvm::zip(op.getResults(), values))
         env[old] = val;
       continue;
@@ -2244,30 +2240,7 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
         env[ret] = select(cond, broadcast(t, type), broadcast(f, type));
       }
       continue;
-    } else if (auto sliceOp = dyn_cast<kir::OwnerSlice>(&op)) {
-      bool w = bool(sliceOp.getStoredMember());
-      SmallVector<Value> coords;
-      for (Value coord : sliceOp.getOwnerIndices())
-        coords.push_back(widen(at(coord, env)));
-      v = slice(op, coords, mask, w ? arg(0) : Value());
-      if (w)
-        continue;
-    } else if (isa<kir::OwnerLaneSplat>(op))
-      v = broadcast(arg(0), lifted(op.getResult(0)));
-    else if (isa<kir::OwnerLaneSum>(op)) {
-      Value value = arg(0);
-      auto n =
-          intentdsl::kir::memberExtent(fn, op.getOperand(0), "block.shape");
-      auto mat = cast<RankedTensorType>(value.getType());
-      if (n != mat.getDimSize(1)) {
-        auto r = lanes(mat.getDimSize(1));
-        auto valid = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, r,
-                                             like(integer(n), r.getType()));
-        value = select(broadcast(valid, mat.clone(b.getI1Type()), 1), value,
-                       broadcast(scalar(0), mat));
-      }
-      v = reduce(value, "sum", 1);
-    } else if(auto loop=dyn_cast<scf::WhileOp>(op)){
+    } else if (auto loop = dyn_cast<scf::WhileOp>(op)) {
       SmallVector<Value> init;
       for(auto [i,x]:llvm::enumerate(loop.getInits())){
         auto v=broadcast(at(x,env),lifted(loop.getResult(i)));
@@ -2295,100 +2268,13 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
       }
       for(auto [x,y]:llvm::zip_equal(op.getResults(),next.getResults().drop_front()))env[x]=y;
       continue;
-    } else if (isa<kir::OwnerAtomicAccess>(op)) {
-      auto base=arg(0);int rank=cast<MemRefType>(base.getType()).getRank();
-      auto ix=shaped({rows},b.getI64Type()), i32=shaped({rows},b.getI32Type());
-      SmallVector<Value> coords;
-      for(int i=0;i<rank;++i)coords.push_back(broadcast(widen(arg(1+i)),ix));
-      SmallVector<int64_t> axes(rank,0);
-      SmallVector<Value> args{base,address(base,coords,axes),mask};
-      for(unsigned i=1+rank;i<op.getNumOperands();++i)args.push_back(broadcast(arg(i),i32));
-      if (op.hasAttr("block.scalar_cas")) {
-        // The native compare-exchange has no lane predicate. Issue one native
-        // scalar CAS per live logical lane, including partial tiles and
-        // divergent conditionals.
-        Value laneIds=lanes(rows),zero=b.create<arith::ConstantIntOp>(loc,0,32);
-        auto serial=b.create<scf::ForOp>(loc,integer(0),integer(rows),integer(1),ValueRange{broadcast(zero,i32)});
-        OpBuilder::InsertionGuard g(b);b.setInsertionPointToStart(serial.getBody());
-        Value lane=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::eq,laneIds,broadcast(serial.getInductionVar(),ix));
-        Value live=reduce(b.create<arith::AndIOp>(loc,lane,mask),"max",0);
-        auto branch=b.create<scf::IfOp>(loc,TypeRange{b.getI32Type()},live,true);
-        b.setInsertionPointToStart(branch.thenBlock());
-        auto extract=[&](Value x,Value z){return reduce(select(lane,x,broadcast(z,x.getType())),"sum",0);};
-        Value old=this->op("tile_scalar_cas",{base,extract(args[1],integer(0)),extract(args[3],zero),extract(args[4],zero)},b.getI32Type(),
-                          {b.getNamedAttr("ordering",op.getAttr("ordering"))})->getResult(0);
-        b.create<scf::YieldOp>(loc,old);
-        b.setInsertionPointToStart(branch.elseBlock());b.create<scf::YieldOp>(loc,zero);
-        b.setInsertionPointAfter(branch);
-        b.create<scf::YieldOp>(loc,select(lane,broadcast(branch.getResult(0),i32),serial.getRegionIterArgs()[0]));
-        v=serial.getResult(0);
-      } else {
-        auto *rmw =
-            this->op("tile_atomic_value", args, i32,
-                     {b.getNamedAttr("kind", op.getAttr("block.atomic_method")),
-                      b.getNamedAttr("ordering", op.getAttr("ordering"))});
-        if (op.hasAttr("block.zero_update"))
-          rmw->setAttr("zero_update", b.getUnitAttr());
-        v = rmw->getResult(0);
-      }
-    } else if (isa<memref::LoadOp, memref::StoreOp>(op)) {
-      bool w = isa<memref::StoreOp>(op);
-      auto base = arg(w ? 1 : 0);
-      SmallVector<Value, 4> mapped;
-      bool allScalar = true;
-      for (auto c : op.getOperands().drop_front(w ? 2 : 1)) {
-        Value mc = widen(at(c, env));
-        if (isa<RankedTensorType>(mc.getType()))
-          allScalar = false;
-        mapped.push_back(mc);
-      }
-      auto ownersAttr = program->getAttrOfType<IntegerAttr>("block.owners");
-      if (!w && allScalar && access.scalarBroadcastRead && mask == active &&
-          ownersAttr && ownersAttr.getInt() > 0) {
-        SmallVector<int64_t, 4> sAxes(mapped.size(), -1);
-        Value sVal = read(base, address(base, mapped, sAxes));
-        v = broadcast(
-            sVal,
-            shaped({rows}, cast<MemRefType>(base.getType()).getElementType()));
-      } else {
-        SmallVector<Value> coords;
-        SmallVector<int64_t> axes;
-        auto ix = shaped({rows}, b.getI64Type());
-        for (auto mc : mapped) {
-          coords.push_back(broadcast(mc, ix));
-          axes.push_back(0);
-        }
-        auto ptr = address(base, coords, axes);
-        Value effMask = (exactOwners && mask == active) ? Value() : mask;
-        if (w) {
-          write(base, ptr,
-                broadcast(arg(0), shaped({rows}, elem(arg(0).getType()))),
-                effMask);
-          continue;
-        }
-        v = read(base, ptr, effMask);
-      }
-    } else {
-      SmallVector<Value> args;
-      Type shapeHint;
-      for (Value a : op.getOperands()) {
-        auto av = at(a, env);
-        args.push_back(av);
-        if (auto tt = dyn_cast<RankedTensorType>(av.getType());
-            tt && (!shapeHint ||
-                   tt.getRank() > cast<RankedTensorType>(shapeHint).getRank()))
-          shapeHint = tt;
-      }
-      auto e = elem(op.getResult(0).getType());
-      if (e.isIndex())
-        e = b.getI64Type();
-      v = apply(op, args, shapeHint ? retype(shapeHint, e) : e);
     }
-    env[op.getResult(0)] = v;
+    op.emitError("unsupported owner control region");
+    projectionFailed=true;
+    return {};
   }
   return {};
 }
-
 LogicalResult OwnerTiles::build() {
   Value blockId = pid(0);
   if (auto tile =
@@ -2586,6 +2472,7 @@ LogicalResult OwnerTiles::build() {
     pitch *= size;
   }
   lowerBody(space.getRegion(0).front(), outer, active);
+  if(projectionFailed)return failure();
   op("end");
   // Fold redundant zero-selects over zero-padded tile_read ops and eliminate
   // dead pure operations left behind by folded guards or unrolled bodies.

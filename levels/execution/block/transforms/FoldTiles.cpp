@@ -392,6 +392,12 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop, const Values &p
   BlockArgument pairOwner;
   if (auto pairAttr = space.getAttrOfType<IntegerAttr>("block.pair_axis"))
     pairOwner = space.getRegion(0).front().getArgument(pairAttr.getInt());
+  DenseMap<Value, int64_t> memberWidths;
+  loop.walk([&](Operation *op) {
+    for (Value v : op->getResults())
+      if (isa<RankedTensorType>(v.getType()))
+        memberWidths[v] = kir::memberExtent(fn, v, "block.shape");
+  });
   DenseSet<Value> sharedIndices;
   if(paired)loop.walk([&](Operation *op){for(Value v:op->getResults())if(v.getType().isIndex() && sharedCoordinate(v,pairOwner,loop,logical))sharedIndices.insert(v);});
   auto promoteInputs = [&](ArrayRef<Fragment> inputs, Value out, Axis &role,
@@ -406,7 +412,7 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop, const Values &p
         if (isa<RankedTensorType>(out.getType())) {
           auto n = std::max<int64_t>(
               1, llvm::PowerOf2Ceil(
-                     intentdsl::kir::memberExtent(fn, out, "block.shape")));
+                     memberWidths.lookup(out)));
           arg = broadcast(arg, shaped({span, n}, elem(arg.getType())),
                           x.axis == Axis::Token ? 0 : 1);
         }
@@ -698,8 +704,7 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop, const Values &p
       return failure();
     auto x = value(old.getSplatValue());
     int64_t n =
-        std::max<int64_t>(1, llvm::PowerOf2Ceil(intentdsl::kir::memberExtent(
-                                 fn, old->getResult(0), "block.shape")));
+        std::max<int64_t>(1, llvm::PowerOf2Ceil(memberWidths.lookup(old->getResult(0))));
     return publish(
         *old,
         {broadcast(singleMember(x),

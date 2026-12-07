@@ -38,6 +38,6 @@ struct OwnerAccess {
   int64_t sortPanelWidth = 0;
   mlir::Value (*sortKeys)(Tiles &, mlir::Value) = nullptr;
 };
-void expandOwnerProgram(mlir::func::FuncOp fn, llvm::StringRef unit,
+mlir::LogicalResult expandOwnerProgram(mlir::func::FuncOp fn, llvm::StringRef unit,
                         OwnerAccess access = {});
 } // namespace intentdsl::block
