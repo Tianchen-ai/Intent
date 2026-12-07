@@ -68,6 +68,7 @@ struct ScalarPanelReduce : OpConversionPattern<PanelReduceOp> {
     auto i64 = b.getI64Type();
     auto f32 = b.getF32Type();
     Block &combiner = op.getCombine().front();
+    int64_t carryId = nextScfCarryId(*op);
     Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
     Value one = b.create<arith::ConstantIndexOp>(loc, 1);
     Value rows = b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getRows());
@@ -94,10 +95,66 @@ struct ScalarPanelReduce : OpConversionPattern<PanelReduceOp> {
                 Value next = inner.clone(combiner.front(), map)->getResult(0);
                 inner.create<scf::YieldOp>(loc, next);
               });
+          stampScfCarryId(*reduction, carryId);
           rowBuilder.create<StoreScalarOp>(loc, args.getOutput(), rowIndex,
                                           reduction.getResult(0));
           rowBuilder.create<scf::YieldOp>(loc);
         });
+    b.eraseOp(op);
+    return success();
+  }
+};
+
+struct ScalarMemberFold : OpConversionPattern<PanelMemberFoldOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(PanelMemberFoldOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Location loc = op.getLoc();
+    Block &term = op.getTerm().front();
+    int64_t carryId = nextScfCarryId(*op);
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value zeroF = b.create<arith::ConstantFloatOp>(loc, APFloat(0.0f),
+                                                  b.getF32Type());
+    auto index = [&](Value value) {
+      return b.create<arith::IndexCastOp>(loc, b.getIndexType(), value);
+    };
+    Value rows = index(args.getRows()), columns = index(args.getColumns());
+    Value depth = index(args.getDepth());
+    auto loop = [&](OpBuilder &builder, Value end, auto body) {
+      builder.create<scf::ForOp>(loc, zero, end, one, ValueRange{},
+          [&](OpBuilder &inner, Location loc, Value iv, ValueRange) {
+            Value coord = inner.create<arith::IndexCastOp>(loc, b.getI64Type(), iv);
+            body(inner, coord);
+            inner.create<scf::YieldOp>(loc);
+          });
+    };
+    loop(b, rows, [&](OpBuilder &rowBuilder, Value row) {
+      loop(rowBuilder, columns, [&](OpBuilder &colBuilder, Value col) {
+        Value base = colBuilder.create<arith::MulIOp>(loc, row, args.getPitch());
+        Value offset = colBuilder.create<arith::AddIOp>(loc, base, col);
+        Value seed = zeroF;
+        if (op.getReadInitial())
+          seed = colBuilder.create<LoadScalarOp>(loc, b.getF32Type(), args.getOutput(),
+                                                 offset);
+        auto fold = colBuilder.create<scf::ForOp>(
+            loc, zero, depth, one, ValueRange{seed},
+            [&](OpBuilder &inner, Location loc, Value iv, ValueRange carry) {
+              Value coord = inner.create<arith::IndexCastOp>(loc, b.getI64Type(), iv);
+              IRMapping map;
+              map.map(term.getArguments(), ValueRange{row, col, coord, carry.front()});
+              for (Operation &site : term.without_terminator())
+                inner.clone(site, map);
+              Value value = map.lookupOrDefault(
+                  cast<PanelValueOp>(term.getTerminator()).getValue());
+              inner.create<scf::YieldOp>(loc, value);
+            });
+        stampScfCarryId(*fold, carryId);
+        colBuilder.create<StoreScalarOp>(loc, args.getOutput(), offset,
+                                         fold.getResult(0));
+      });
+    });
     b.eraseOp(op);
     return success();
   }
@@ -120,9 +177,27 @@ void emitPanelReduction(OpBuilder &b, Operation &combiner, Value output,
   b.clone(combiner, map);
 }
 
+void emitPanelMemberFold(OpBuilder &b, Location loc, Value output, Value rows,
+                         Value pitch, Value columns, Value depth, bool readInitial,
+                         llvm::function_ref<Value(Value, Value, Value, Value)> term) {
+  auto op = b.create<PanelMemberFoldOp>(
+      loc, output, rows, pitch, columns, depth,
+      readInitial ? b.getUnitAttr() : UnitAttr{});
+  OpBuilder::InsertionGuard guard(b);
+  auto *block = b.createBlock(&op.getTerm());
+  for (unsigned i = 0; i < 3; ++i)
+    block->addArgument(b.getI64Type(), loc);
+  block->addArgument(b.getF32Type(), loc);
+  Value value = term(block->getArgument(0), block->getArgument(1),
+                     block->getArgument(2), block->getArgument(3));
+  b.create<PanelValueOp>(loc, value);
+}
+
 void panelReducePatterns(Unit &u, DialectGate &gate) {
   std::string root = PanelReduceOp::getOperationName().str();
+  std::string memberSum = PanelMemberFoldOp::getOperationName().str();
   gate.illegalOps.insert(root);
+  gate.illegalOps.insert(memberSum);
   u.patterns.push_back(
       {{"panel-reduce-pool", "bangc@callable", PatternKind::Conversion, {root},
         [](RewritePatternSet &patterns, TypeConverter *converter,
@@ -132,10 +207,12 @@ void panelReducePatterns(Unit &u, DialectGate &gate) {
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
-      {{"panel-reduce-scalar", "bangc@callable", PatternKind::Conversion, {root},
+      {{"panel-reduce-scalar", "bangc@callable", PatternKind::Conversion,
+        {root, memberSum},
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &) {
-          patterns.add<ScalarPanelReduce>(*converter, patterns.getContext());
+          patterns.add<ScalarPanelReduce, ScalarMemberFold>(*converter,
+                                                            patterns.getContext());
         }},
        COMPILERINFRA_SOURCE});
 }

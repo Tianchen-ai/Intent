@@ -132,8 +132,8 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
   auto panel = s.getAttrOfType<DenseI64ArrayAttr>("dsa.panel_scratch");
   if (panel) {
     auto t = s.getAttrOfType<TypeAttr>("dsa.panel_element").getValue();
-    b.add("filter", "weights", t,
-          extent(s, "dsa.wram_bytes") / (t.getIntOrFloatBitWidth() / 8));
+    if (auto bytes = extent(s, "dsa.wram_bytes"))
+      b.add("filter", "weights", t, bytes / (t.getIntOrFloatBitWidth() / 8));
     auto rows = extent(s, "dsa.panel_rows"), span = extent(s, "dsa.panel_span");
     broadcastRows(b, rows);
     b.extent("guard_elements", 4096);

@@ -437,6 +437,19 @@ LogicalResult PanelReduceOp::verify() {
   return success();
 }
 
+LogicalResult PanelMemberFoldOp::verify() {
+  if (!hasMemSpace(getOutput(), 1) ||
+      !cast<MemRefType>(getOutput().getType()).getElementType().isF32())
+    return emitOpError("requires an f32 NRAM output");
+  if (getTerm().empty() || getTerm().front().getNumArguments() != 4 ||
+      !llvm::all_of(getTerm().front().getArguments().take_front(3),
+                    [](Value value) { return value.getType().isInteger(64); }) ||
+      !getTerm().front().getArgument(3).getType().isF32() ||
+      !isa<PanelValueOp>(getTerm().front().getTerminator()))
+    return emitOpError("requires a term of row, column, depth and accumulator");
+  return success();
+}
+
 LogicalResult LocalApplyOp::verify() {
   auto localElement = [&](Value value) -> Type {
     if (hasMemSpace(value, 1))

@@ -10,20 +10,31 @@ namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
 using namespace compilerinfra;
 
+void stampScfCarryId(Operation &op, int64_t id) {
+  auto attr = Builder(op.getContext()).getI64IntegerAttr(id);
+  op.setAttr("bangc.carry_id", attr);
+  for (Region &region : op.getRegions())
+    for (Block &block : region)
+      block.getTerminator()->setAttr("bangc.carry_id", attr);
+}
+
 void stampScfCarryIds(ModuleOp m) {
   int64_t nextId = 0;
-  Builder b(m.getContext());
   m.walk([&](Operation *op) {
     if (!isa<scf::ForOp, scf::IfOp, scf::WhileOp>(op) ||
         op->getNumResults() == 0)
       return;
-    auto idAttr = b.getI64IntegerAttr(nextId++);
-    op->setAttr("bangc.carry_id", idAttr);
-    for (Region &reg : op->getRegions())
-      for (Block &blk : reg)
-        if (!blk.empty())
-          blk.back().setAttr("bangc.carry_id", idAttr);
+    stampScfCarryId(*op, nextId++);
   });
+}
+
+int64_t nextScfCarryId(Operation &op) {
+  int64_t id = 0;
+  op.getParentOfType<ModuleOp>().walk([&](Operation *site) {
+    if (auto carry = site->getAttrOfType<IntegerAttr>("bangc.carry_id"))
+      id = std::max(id, carry.getInt() + 1);
+  });
+  return id;
 }
 
 LogicalResult verifyScfCarryIds(ModuleOp m) {

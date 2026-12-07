@@ -82,6 +82,21 @@ def PanelReduceOp : BangcOp<"panel_reduce", [SingleBlock, NoTerminator]> {
   let hasVerifier = 1;
 }
 
+// Fold a local expression over depth for each output cell. The body receives
+// the row, column, depth coordinate, and current accumulator.
+def PanelMemberFoldOp : BangcOp<"panel_member_fold", [SingleBlock]> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
+                       I64:$rows, I64:$pitch, I64:$columns, I64:$depth,
+                       UnitAttr:$read_initial);
+  let regions = (region AnyRegion:$term);
+  let hasVerifier = 1;
+}
+
+def PanelValueOp : BangcOp<"panel_value",
+                         [Pure, Terminator, HasParent<"PanelMemberFoldOp">]> {
+  let arguments = (ins F32:$value);
+}
+
 def CycleMulOp : BangcOp<"cycle_mul",
                          [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, AnyMemRef:$cycle,

@@ -488,10 +488,6 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     bool storedAs(Type element) const {
       return storage && getElementTypeOrSelf(storage.getType()) == element;
     }
-    bool readView() const {
-      auto *def = storage ? storage.getDefiningOp() : nullptr;
-      return def && def->getName().stripDialect() == "slice_read";
-    }
   };
   Type f32 = Float32Type::get(fn.getContext());
   llvm::DenseMap<Value, Placement> vals;
@@ -500,14 +496,14 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
   for (Value arg : bb.getArguments())
     if (arg != rowArg)
       vals[arg] = {};
+  vals[rowArg] = {true, false, 0, {}};
 
   struct SlotRequest {
     Operation *op;
     SmallVector<int64_t, 2> slotBytes;
   };
   SmallVector<SlotRequest, 16> slotRequests;
-  llvm::DenseMap<Operation *, unsigned> carryDestinations;
-  llvm::DenseMap<Operation *, int64_t> ownerElementwiseWidths;
+  llvm::DenseMap<Operation *, int64_t> memberWidths;
   llvm::DenseMap<Operation *, unsigned> intervalLowerOperands;
   llvm::DenseSet<Operation *> ownerUniform, prefixRestricted, pagedReads;
   bool needsStripIndices = false;
@@ -516,7 +512,6 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
   int64_t wramBytes = 0;
   int64_t ownerTransferSites = 0, ownerTransferBytes = 0;
   int64_t stripTransferSites = 0, stripTransferBytes = 0;
-  bool hasContraction = false;
 
   auto halfBytes = [&]() -> int64_t {
     return halfTy ? halfTy.getIntOrFloatBitWidth() / 8 : 2;
@@ -573,6 +568,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     llvm::DenseSet<Operation *> paged;
     int64_t K = -1;
     Value iv = loop.getInductionVar();
+    vals[iv] = {false, true, 0, {}};
     loop.walk([&](Operation *sub) {
       if (sub->getName().stripDialect() == "slice_read" &&
           isa<BlockArgument>(sub->getOperand(0))) {
@@ -695,44 +691,44 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     auto *yieldOp = body.getTerminator();
 
     llvm::DenseSet<Operation *> yieldCombOps;
-    llvm::DenseSet<Operation *> dotMulOps;
-    llvm::DenseSet<Operation *> outerMulOps;
+    llvm::DenseSet<Value> carryInputs;
+    int64_t hb = halfBytes();
     for (unsigned k = 0; k < loop.getNumResults(); ++k) {
       Operation *comb = yieldOp->getOperand(k).getDefiningOp();
       if (!comb || !comb->hasOneUse() || comb->getBlock() != &body)
         return false;
       Value iterV = loop.getRegionIterArgs()[k];
+      if (comb->getNumOperands() != 2 ||
+          llvm::count(comb->getOperands(), iterV) != 1 ||
+          !llvm::all_of(comb->getOperandTypes(),
+                        [&](Type type) { return type == iterV.getType(); }) ||
+          !isMemoryEffectFree(comb) || comb->getNumRegions())
+        return false;
       if (!vals[iterV].members) {
-        if (!isScalarCompute(*comb) || comb->getNumOperands() != 2 ||
-            llvm::count(comb->getOperands(), iterV) != 1 ||
-            !llvm::all_of(comb->getOperandTypes(), [](Type type) {
-              return type.isF32();
+        if (!isScalarCompute(*comb))
+          return false;
+      } else {
+        if (!comb->hasTrait<OpTrait::Elementwise>())
+          return false;
+        wramBytes = std::max(wramBytes,
+                            64 * std::max(S, pitch(vals[iterV].members)) * hb);
+        Value term = comb->getOperand(comb->getOperand(0) == iterV ? 1 : 0);
+        if (llvm::any_of(loop.getRegionIterArgs(), [&](Value carry) {
+              return ownerValueDependsOn(term, carry);
             }))
           return false;
-        yieldCombOps.insert(comb);
-      } else {
-        auto add = dyn_cast<arith::AddFOp>(comb);
-        if (!add ||
-            (add.getLhs() != iterV && add.getRhs() != iterV))
-          return false;
-        Value term = add.getLhs() == iterV ? add.getRhs() : add.getLhs();
-        auto mul = term.getDefiningOp<arith::MulFOp>();
-        if (!mul || !mul->hasOneUse() || mul->getBlock() != &body)
-          return false;
-        yieldCombOps.insert(comb);
-        outerMulOps.insert(mul.getOperation());
-        carryDestinations[mul.getOperation()] = k;
+        SmallVector<Value> work{term};
+        while (!work.empty()) {
+          Value value = work.pop_back_val();
+          if (!isa<ShapedType>(value.getType()) || !carryInputs.insert(value).second)
+            continue;
+          auto *def = value.getDefiningOp();
+          if (def && def->getBlock() == &body)
+            llvm::append_range(work, def->getOperands());
+        }
       }
+      yieldCombOps.insert(comb);
     }
-    for (Operation &bop : body.without_terminator()) {
-      if (bop.getName().stripDialect() == "lane_sum") {
-        auto mul = bop.getOperand(0).getDefiningOp<arith::MulFOp>();
-        if (!mul || !mul->hasOneUse() || mul->getBlock() != &body)
-          return false;
-        dotMulOps.insert(mul.getOperation());
-      }
-    }
-
     auto allocateStripValue = [&](Operation &op) -> bool {
       if (op.getNumResults() != 1 || op.getNumRegions() ||
           !op.getResult(0).getType().isF32() || !isMemoryEffectFree(&op))
@@ -754,39 +750,13 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       return true;
     };
 
-    int64_t hb = halfBytes();
-    bool loopHasContraction = false;
     for (Operation &bop : body.without_terminator()) {
       if (indexOps.contains(&bop))
         continue;
-      if (yieldCombOps.contains(&bop) || dotMulOps.contains(&bop))
+      if (yieldCombOps.contains(&bop))
         continue;
       StringRef sn = bop.getName().stripDialect();
       StringRef fnName = bop.getName().getStringRef();
-
-      if (outerMulOps.contains(&bop)) {
-        bool matched = false;
-        for (int side : {0, 1}) {
-          auto itW = vals.find(bop.getOperand(side));
-          auto itV = vals.find(bop.getOperand(1 - side));
-          if (itW != vals.end() && itV != vals.end() &&
-              itW->second.stripScalar() && itW->second.storage &&
-              itV->second.strip && itV->second.members && itV->second.readView()) {
-            int64_t DV = itV->second.members;
-            slotRequests.push_back({&bop, {}});
-            vals[bop.getResult(0)] = {true, true, DV, {}};
-            wramBytes =
-                std::max<int64_t>(wramBytes, 64 * std::max<int64_t>(S, pitch(DV)) * hb);
-            loopHasContraction = true;
-            hasContraction = true;
-            matched = true;
-            break;
-          }
-        }
-        if (!matched)
-          return false;
-        continue;
-      }
 
       if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
         auto coords = ld.getIndices();
@@ -818,33 +788,18 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
               bop.getAttrOfType<IntegerAttr>("axis").getInt() != sh.size() - 1)
             return false;
         }
-        if ((!gather && !checkSlice(&bop, iv, iv, kTok, kFeat)) || kTok != K ||
-            bop.use_empty())
+        if ((!gather && !checkSlice(&bop, iv, iv, kTok, kFeat)) || kTok != K)
           return false;
         Value arithmetic = bop.getResult(0);
-        if (!halfTy.isF32()) {
-          auto extOp = dyn_cast<arith::ExtFOp>(*bop.getUsers().begin());
-          if (!bop.hasOneUse() || !extOp || !getElementTypeOrSelf(extOp.getResult()).isF32() ||
-              extOp.use_empty()) return false;
-          arithmetic = extOp.getResult();
-        }
-        bool outer = false;
-        for (Operation *use : arithmetic.getUsers()) {
-          if (outerMulOps.contains(use))
-            outer = true;
-          else if (!dotMulOps.contains(use))
-            return false;
-        }
+        bool transpose = carryInputs.contains(arithmetic);
         if (gather)
           pagedReads.insert(&bop);
-        if (outer)
+        if (transpose)
           slotRequests.push_back({&bop, {S * pitch(kFeat) * hb,
                                          pitch(kFeat) * S * hb}});
         else
           slotRequests.push_back({&bop, {S * pitch(kFeat) * hb}});
-        Placement placement{false, true, kFeat, bop.getResult(0)};
-        vals[bop.getResult(0)] = placement;
-        vals[arithmetic] = placement;
+        vals[arithmetic] = {false, true, kFeat, arithmetic};
         int64_t panels = std::max<int64_t>(1, (K + S - 1) / S);
         stripTransferSites += panels;
         stripTransferBytes += K * kFeat * hb;
@@ -852,11 +807,9 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       }
 
       if (fnName == "arith.extf") {
-        if (vals.contains(bop.getResult(0)))
-          continue;
         auto it = vals.find(bop.getOperand(0));
-        if (it != vals.end() && it->second.stripScalar() && it->second.storedAs(halfTy) &&
-            bop.getResult(0).getType().isF32()) {
+        if (it != vals.end() && it->second.strip && it->second.storedAs(halfTy) &&
+            getElementTypeOrSelf(bop.getResult(0)).isF32()) {
           vals[bop.getResult(0)] = it->second;
           continue;
         }
@@ -869,33 +822,25 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           vals[bop.getResult(0)] = it->second;
           continue;
         }
+        if (it != vals.end() && !it->second.members) {
+          int64_t members = kir::memberExtent(fn, bop.getResult(0), "block.shape");
+          if (members <= 0)
+            return false;
+          vals[bop.getResult(0)] = {it->second.owner, it->second.strip, members, {}};
+          continue;
+        }
       }
 
       if (sn == "lane_sum") {
-        auto mul = bop.getOperand(0).getDefiningOp<arith::MulFOp>();
-        if (!mul)
+        auto input = vals.find(bop.getOperand(0));
+        if (input == vals.end() || !input->second.members ||
+            !bop.getResult(0).getType().isF32())
           return false;
-        bool matched = false;
-        for (int side : {0, 1}) {
-          auto itQ = vals.find(mul.getOperand(side));
-          auto itK = vals.find(mul.getOperand(1 - side));
-          if (itQ != vals.end() && itK != vals.end() &&
-              itQ->second.ownerPanel() && itQ->second.readView() &&
-              itK->second.strip && itK->second.members && itK->second.readView() &&
-              itQ->second.members == itK->second.members) {
-            int64_t D = itQ->second.members;
-            slotRequests.push_back({&bop, {M * S * 4}});
-            vals[bop.getResult(0)] = {true, true, 0, bop.getResult(0)};
-            wramBytes =
-                std::max<int64_t>(wramBytes, 64 * std::max<int64_t>(pitch(D), S) * hb);
-            loopHasContraction = true;
-            hasContraction = true;
-            matched = true;
-            break;
-          }
-        }
-        if (!matched)
-          return false;
+        int64_t members = input->second.members;
+        memberWidths[&bop] = members;
+        slotRequests.push_back({&bop, {M * S * 4}});
+        vals[bop.getResult(0)] = {true, true, 0, bop.getResult(0)};
+        wramBytes = std::max(wramBytes, 64 * std::max(pitch(members), S) * hb);
         continue;
       }
 
@@ -1017,6 +962,26 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       if (allocateStripValue(bop))
         continue;
 
+      if (bop.getNumResults() == 1 && !bop.getNumRegions() &&
+          isa<RankedTensorType>(bop.getResult(0).getType()) &&
+          bop.hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(&bop)) {
+        Placement result;
+        for (Value operand : bop.getOperands()) {
+          auto value = vals.find(operand);
+          if (value == vals.end() ||
+              (result.members && value->second.members &&
+               result.members != value->second.members))
+            return false;
+          result.owner |= value->second.owner;
+          result.strip |= value->second.strip;
+          result.members = std::max(result.members, value->second.members);
+        }
+        if (!result.members)
+          return false;
+        vals[bop.getResult(0)] = result;
+        continue;
+      }
+
       // Scalar operations of the original fold map over its row/token grid.
       // Keep address and predicate expressions in SSA; materialize numeric
       // panels consumed by subsequent vector operations.
@@ -1038,9 +1003,6 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       return false;
     }
 
-    if (!loopHasContraction)
-      return false;
-
     for (unsigned k = 0; k < loop.getNumResults(); ++k) {
       Operation *comb = yieldOp->getOperand(k).getDefiningOp();
       Value iterV = loop.getRegionIterArgs()[k];
@@ -1054,8 +1016,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           return false;
         vals[loop.getResult(k)] = {true, false, 0, loop.getResult(k)};
       } else {
-        if (!carryDestinations.count(rhs.getDefiningOp()) ||
-            itR->second.members != vals[iterV].members)
+        if (itR->second.members != vals[iterV].members)
           return false;
         vals[loop.getResult(k)] = {true, false, vals[iterV].members, loop.getResult(k)};
       }
@@ -1170,7 +1131,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       }
       if (!hasPanelInput)
         return {};
-      ownerElementwiseWidths[&op] = pitch(feat);
+      memberWidths[&op] = pitch(feat);
       slotRequests.push_back({&op, {M * pitch(feat) * 4}});
       vals[op.getResult(0)] = {true, false, feat, op.getResult(0)};
       continue;
@@ -1269,7 +1230,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     return {};
   }
 
-  if (!hasContraction || !halfTy || wramBytes <= 0 || wramBytes > ms->wramBytes)
+  if (!halfTy || wramBytes > ms->wramBytes || scratchAnchors.empty())
     return {};
 
   // Verify via CompilerInfra proveValueReplay that every resident owner_slice
@@ -1514,8 +1475,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         res.linearTransfers.insert(&op);
     }
   }
-  res.carryDestinations = std::move(carryDestinations);
-  res.ownerElementwiseWidths = std::move(ownerElementwiseWidths);
+  res.memberWidths = std::move(memberWidths);
   res.intervalLowerOperands = std::move(intervalLowerOperands);
   res.ownerUniform = std::move(ownerUniform);
   res.prefixRestricted = std::move(prefixRestricted);

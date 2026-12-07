@@ -56,18 +56,6 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
   };
 
   // Skip strips only when the padding is an identity for every carry update.
-  auto outerProduct = [&](unsigned k) -> Operation * {
-    auto add = yieldOp->getOperand(k).getDefiningOp<arith::AddFOp>();
-    if (!add)
-      return nullptr;
-    Value term = add.getLhs() == loop.getRegionIterArgs()[k] ? add.getRhs()
-                                                             : add.getLhs();
-    auto *producer = term.getDefiningOp();
-    auto destination = producer
-                           ? producer->getAttrOfType<IntegerAttr>("dsa.outer_carry")
-                           : IntegerAttr{};
-    return destination && destination.getInt() == k ? producer : nullptr;
-  };
   auto causalPadOf = [&](Value v) -> Value {
     Operation *d = v.getDefiningOp();
     if (!d || !d->hasAttr("dsa.prefix_restricted"))
@@ -84,15 +72,15 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
     Operation *comb = yieldOp->getOperand(k).getDefiningOp();
     Value rhs = comb->getOperand(0) == iterV ? comb->getOperand(1)
                                              : comb->getOperand(0);
-    if (!outerProduct(k)) {
+    if (!isa<RankedTensorType>(iterV.getType())) {
       Value pad = causalPadOf(rhs);
       if (!((isa<arith::MaxNumFOp>(comb) && isNegInfVal(pad)) ||
             (isa<arith::AddFOp>(comb) && isZeroVal(pad))))
         canTrimCausal = false;
-    } else {
-      Operation *omul = rhs.getDefiningOp();
+    } else if (auto mul = rhs.getDefiningOp<arith::MulFOp>();
+               mul && isa<arith::AddFOp>(comb)) {
       bool okW = false;
-      for (Value u : omul->getOperands()) {
+      for (Value u : mul->getOperands()) {
         Value base = panelSource(u);
         if (auto tr = base.getDefiningOp<arith::TruncFOp>()) {
           Value pad = causalPadOf(tr.getIn());
@@ -102,6 +90,8 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
       }
       if (!okW)
         canTrimCausal = false;
+    } else {
+      canTrimCausal = false;
     }
   }
 

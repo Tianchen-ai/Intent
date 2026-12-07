@@ -56,18 +56,11 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       if (assign && lowerOperand)
         op->setAttr("dsa.interval_lower_operand", lowerOperand);
       ok &= op->getAttr("dsa.interval_lower_operand") == lowerOperand;
-      int64_t width = pf->ownerElementwiseWidths.lookup(op);
+      int64_t width = pf->memberWidths.lookup(op);
       auto panelWidth = width ? b.getI64IntegerAttr(width) : IntegerAttr{};
       if (assign && panelWidth)
         op->setAttr("dsa.panel_width", panelWidth);
       ok &= op->getAttr("dsa.panel_width") == panelWidth;
-      auto carry = pf->carryDestinations.find(op);
-      auto slot = carry == pf->carryDestinations.end()
-                      ? IntegerAttr{}
-                      : b.getI64IntegerAttr(carry->second);
-      if (assign && slot)
-        op->setAttr("dsa.outer_carry", slot);
-      ok &= op->getAttr("dsa.outer_carry") == slot;
       auto it = offsets.find(op);
       auto group = isa<arith::DivFOp>(op) && it != offsets.end() &&
                            it->second.size() == 2

@@ -14,6 +14,11 @@ void emitPanelReduction(mlir::OpBuilder &, mlir::Operation &combiner,
                         mlir::Value output, mlir::Value scratch, mlir::Value input,
                         mlir::Value rows, mlir::Value pitch, mlir::Value live,
                         mlir::Value initial = {}, unsigned carryOperand = 0);
+void emitPanelMemberFold(mlir::OpBuilder &, mlir::Location, mlir::Value output,
+                         mlir::Value rows, mlir::Value pitch, mlir::Value columns,
+                         mlir::Value depth, bool readInitial,
+                         llvm::function_ref<mlir::Value(mlir::Value, mlir::Value,
+                                                       mlir::Value, mlir::Value)> term);
 void emitPanelContract(mlir::OpBuilder &, mlir::Location, mlir::Value output,
                        mlir::Value lhs, mlir::Value rhs, mlir::Value filter,
                        int64_t rows, int64_t columns, int64_t depth,
@@ -27,6 +32,8 @@ void legalizeAddressing(mlir::OpPassManager &);
 bool canNarrowAddress(mlir::Operation &, mlir::func::FuncOp,
                       const compilerinfra::IntegerRangeContext *ranges = nullptr);
 void stampScfCarryIds(mlir::ModuleOp);
+int64_t nextScfCarryId(mlir::Operation &);
+void stampScfCarryId(mlir::Operation &, int64_t);
 mlir::LogicalResult verifyScfCarryIds(mlir::ModuleOp);
 mlir::LogicalResult lowerRowsToCallable(mlir::ModuleOp,
                                         const compilerinfra::TargetProfile &);
