@@ -90,7 +90,7 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       return failure();
     for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
       if (offsets.contains(loop.getOperation()) &&
-          failed(scheduleStrip(fn, loop, assign)))
+          failed(scheduleStrip(fn, loop, pf->rowAxis, assign)))
         return failure();
     }
     auto scratchAttr = b.getDenseI64ArrayAttr(pf->scratchOffsets);

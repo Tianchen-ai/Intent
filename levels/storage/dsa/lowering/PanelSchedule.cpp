@@ -38,6 +38,10 @@ struct Strip {
   Value lower,upper,start,count,full;
   bool window;
 };
+struct Footprint {
+  Value source;
+  SmallVector<Value> prefix;
+};
 struct PanelTiling {
   func::FuncOp fn;
   Operation &space;
@@ -54,8 +58,8 @@ struct PanelTiling {
   Type halfTy;
   llvm::DenseMap<Value,Tile> buffers;
   llvm::MapVector<Operation *,Strip> strips;
+  llvm::DenseMap<Operation*,SmallVector<Footprint>> finiteSuffix;
   llvm::DenseMap<Value, Value> coordinates;
-  SmallVector<Operation*> bindings;
   bool invalid=false;
   Value cI64(int64_t n) {
     if (Value known = integers.lookup(n))
@@ -284,6 +288,7 @@ struct PanelTiling {
   Tile destination(Operation *op,Strip *s);
   void publish(Operation *op,Tile t,PatternRewriter &rw);
   void geometry(Strip &s);
+  Value prefixLimit(Strip &s, Value stop);
   void combine(scf::YieldOp yield,Strip &s);
   LogicalResult run();
 };
@@ -297,7 +302,7 @@ std::optional<Tile> PanelTiling::tile(Value v) {
   if(auto it=buffers.find(v);it!=buffers.end()) return it->second;
   if (auto a=dyn_cast<BlockArgument>(v);a && a.getArgNumber()) {
     auto loop=dyn_cast<scf::ForOp>(a.getOwner()->getParentOp());
-    if(loop) return tile(loop.getInitArgs()[a.getArgNumber()-1]);
+    if(loop && strips.contains(loop)) return tile(loop.getInitArgs()[a.getArgNumber()-1]);
   }
   if(auto loop=v.getDefiningOp<scf::ForOp>();loop && strips.contains(loop))
     return tile(loop.getInitArgs()[cast<OpResult>(v).getResultNumber()]);
@@ -369,7 +374,6 @@ Tile PanelTiling::destination(Operation *op,Strip *s) {
 void PanelTiling::publish(Operation *op,Tile t,PatternRewriter &rw){
   auto value=b.create<UnrealizedConversionCastOp>(op->getLoc(),op->getResultTypes(),t.buffer);
   buffers[value.getResult(0)]=t;
-  bindings.push_back(value);
   rw.replaceOp(op,value.getResults());
 }
 
@@ -608,6 +612,40 @@ struct UsePromotedScalar : OpRewritePattern<memref::LoadOp>{
   PanelTiling &t;
 };
 
+Value PanelTiling::prefixLimit(Strip &s,Value stop){
+  if(!s.tiles->hasAttr("dsa.trim_prefix"))return stop;
+  Value cut=min(stop,add(rowBase,cI64(M)));
+  auto it=finiteSuffix.find(s.tiles);
+  if(it==finiteSuffix.end())return cut;
+  Value finite=cI1(true);
+  for(auto &foot:it->second){
+    int axis=foot.prefix.size();
+    int64_t width=dimAttr(foot.source,"block.shape",axis+1);
+    Type elem=cast<MemRefType>(foot.source.getType()).getElementType();
+    Value panel=nramPtr(padding,cI64(0),elem);
+    SmallVector<Value> coords,strides;
+    for(auto [a,v]:llvm::enumerate(foot.prefix)){
+      coords.push_back(toI64(at(v,nullptr,cI64(0),cI64(0),cI64(0))));
+      strides.push_back(cI64(dimAttr(foot.source,"block.strides",a)));
+    }
+    coords.push_back(cut);strides.push_back(cI64(width));
+    Value base=makeAddr(foot.source,coords,strides);
+    Value count=mul(sub(stop,cut),cI64(width));
+    int64_t chunk=M*S;
+    auto check=forLoopCarry(cI64(0),count,cI64(chunk),finite,[&](Value i,ValueRange state){
+      auto live=min(cI64(chunk),sub(count,i));
+      ifThen(lt(live,cI64(chunk)),[&]{
+        fillVec(panel,cI64(chunk),b.create<arith::ConstantOp>(loc,b.getZeroAttr(elem)));
+        fence(FenceScope::Compute);
+      });
+      transfer(panel,offset(base,i),live);fence(FenceScope::Transfer);
+      Value ok=b.create<FinitePanelOp>(loc,b.getI1Type(),panel,magScratch,cI64(chunk));
+      b.create<scf::YieldOp>(loc,b.create<arith::AndIOp>(loc,ok,state.front()).getResult());
+    });
+    finite=check.getResult(0);
+  }
+  return b.create<arith::SelectOp>(loc,finite,cut,stop);
+}
 void PanelTiling::geometry(Strip &s){
   OpBuilder::InsertionGuard guard(b);
   b.setInsertionPoint(s.tiles);
@@ -631,10 +669,10 @@ void PanelTiling::geometry(Strip &s){
     fence(FenceScope::All);
     s.tiles.getLowerBoundMutable().assign(toIdx(mul(b.create<arith::DivSIOp>(loc,span.getResult(0),cI64(S)),cI64(S))));
     Value stop=span.getResult(1);
-    if(s.tiles->hasAttr("dsa.trim_prefix"))stop=min(stop,add(rowBase,cI64(M)));
+    stop=prefixLimit(s,stop);
     s.tiles.getUpperBoundMutable().assign(toIdx(stop));
   }else if(s.tiles->hasAttr("dsa.trim_prefix")){
-    s.tiles.getUpperBoundMutable().assign(toIdx(min(limit,add(rowBase,cI64(M)))));
+    s.tiles.getUpperBoundMutable().assign(toIdx(prefixLimit(s,limit)));
   }
   b.setInsertionPointToStart(s.tiles.getBody());
   s.start=toI64(s.tiles.getInductionVar());
@@ -690,6 +728,7 @@ void PanelTiling::combine(scf::YieldOp yield,Strip &s){
                               cI64(1),cI64(S),sub(hi,lo),loadAt(out,cI64(0)),arg);
         });fence(FenceScope::All);
       };
+      auto identity=comb->getAttrOfType<FloatAttr>("dsa.inactive_value");
       if(!isa<arith::AddFOp,arith::MaxNumFOp>(comb)){individual();continue;}
       auto dense=[&](Value input){
         emitPanelReduction(b,*comb,panelRedOut,panelWork,input,cI64(M),cI64(S),cI64(S),{},arg);
@@ -699,7 +738,8 @@ void PanelTiling::combine(scf::YieldOp yield,Strip &s){
         fence(FenceScope::Compute);
       };
       ifThenElse(s.full,{},[&]{dense(src->buffer);},[&]{
-        Value pad=isa<arith::AddFOp>(comb)?cF32(0):cF32(-std::numeric_limits<float>::infinity());
+        if(!identity){individual();return;}
+        Value pad=b.create<arith::ConstantOp>(loc,identity);
         dense(padInput(src->buffer,pad));
       });
       continue;
@@ -738,6 +778,22 @@ void PanelTiling::combine(scf::YieldOp yield,Strip &s){
   }
 }
 
+struct PlaceYield : OpRewritePattern<scf::YieldOp> {
+  PlaceYield(MLIRContext *ctx,PanelTiling &t):OpRewritePattern(ctx),t(t){}
+  LogicalResult matchAndRewrite(scf::YieldOp op,PatternRewriter &rw)const override{
+    auto *s=t.stripFor(op);
+    if(!s || op->getParentOp()!=s->points || !op.getNumOperands())return failure();
+    OpBuilder::InsertionGuard guard(t.b);
+    t.b.setInsertionPoint(op);
+    t.combine(op,*s);
+    rw.modifyOpInPlace(op,[&]{
+      for(auto [i,arg]:llvm::enumerate(s->points.getRegionIterArgs()))
+        if(t.tile(arg))op->setOperand(i,arg);
+    });
+    return success();
+  }
+  PanelTiling &t;
+};
 LogicalResult PanelTiling::run(){
   auto launch=space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch");
   auto axes=space.getAttrOfType<DenseI64ArrayAttr>("axes");
@@ -775,6 +831,11 @@ LogicalResult PanelTiling::run(){
       fence(FenceScope::Transfer);
     }
   }
+  space.walk([&](OrderedSliceRead read){
+    if(!read->hasAttr("dsa.prefix_requires_finite"))return;
+    auto strip=read->getParentOfType<scf::ForOp>()->getParentOfType<scf::ForOp>();
+    finiteSuffix[strip].push_back({read.getView(),SmallVector<Value>(read.getIndices().drop_back())});
+  });
   if(failed(promotePanelAccesses(space,storage)))return failure();
   SmallVector<Value> args(body.getNumArguments());
   Operation *anchor=nullptr;
@@ -803,11 +864,10 @@ LogicalResult PanelTiling::run(){
     Strip state{strip,points,strip.getLowerBound(),strip.getUpperBound(),{},{},{},
                 strip->hasAttr("dsa.window_bounds")&&!strip->hasAttr("dsa.paged_bounds")};
     strips.insert({strip,state});
-    auto seed=strip.getInitArgs().front().getDefiningOp<UnrealizedConversionCastOp>();
     for(auto [k,v]:llvm::enumerate(strip.getResults())){
       auto type=panelPlacement(v);if(!type)continue;
       bool member=isa<RankedTensorType>(v.getType());
-      auto physical=seed.getInputs()[k];
+      auto physical=strip.getInitArgs()[k].getDefiningOp<UnrealizedConversionCastOp>().getInputs().front();
       Tile t{physical,{},true,false,member?type.getShape().back():0,
              member?type.getStridesAndOffset().first.front():0};
       buffers[v]=buffers[points.getRegionIterArgs()[k]]=buffers[strip.getRegionIterArgs()[k]]=t;
@@ -825,21 +885,52 @@ LogicalResult PanelTiling::run(){
   }
 
   RewritePatternSet patterns(fn.getContext());
-  patterns.add<UsePromotedSlice,UsePromotedScalar,StripCoordinates,IntervalSelect,ComputeTile>(fn.getContext(),*this);
+  patterns.add<UsePromotedSlice,UsePromotedScalar,StripCoordinates,IntervalSelect,ComputeTile,PlaceYield>(fn.getContext(),*this);
   walkAndApplyPatterns(&space,FrozenRewritePatternSet(std::move(patterns)));
 
   for(auto &[key,s]:strips){
     auto yield=cast<scf::YieldOp>(s.points.getBody()->getTerminator());
-    b.setInsertionPoint(yield);
-    combine(yield,s);
     if(invalid)return failure();
     // All placed updates now operate on the carried allocation. Inline the
     // strip's point region in situ, keeping the strip loop and its region.
     SmallVector<Value> inside{s.tiles.getInductionVar()};
     llvm::append_range(inside,s.tiles.getRegionIterArgs());
+    if(!llvm::equal(yield.getOperands(),s.points.getRegionIterArgs())){
+      // Fission only tile work. The original point loop owns the scalar
+      // recurrence, including its source evaluation order and captures.
+      DenseSet<Operation*> scalar;
+      auto keep=[&](auto &self,Value v)->void{
+        auto *def=v.getDefiningOp();
+        if(!def||def->getBlock()!=s.points.getBody()||!scalar.insert(def).second)return;
+        for(auto arg:def->getOperands())self(self,arg);
+        SetVector<Value> captures;
+        getUsedValuesDefinedAbove(def->getRegions(),captures);
+        for(auto capture:captures)self(self,capture);
+      };
+      for(Value v:yield.getOperands())keep(keep,v);
+      for(auto &op:llvm::make_early_inc_range(s.points.getBody()->without_terminator())){
+        if(scalar.contains(&op))continue;
+        SetVector<Value> captures(op.operand_begin(), op.operand_end());
+        getUsedValuesDefinedAbove(op.getRegions(), captures);
+        for (Value capture : captures) {
+          if (auto arg = dyn_cast<BlockArgument>(capture);
+              arg && arg.getOwner() == s.points.getBody() &&
+              arg.getArgNumber() && !tile(arg) &&
+              yield.getOperand(arg.getArgNumber() - 1) != arg)
+            return op.emitOpError("tile work depends on a sequential point carry");
+          if (scalar.contains(capture.getDefiningOp()))
+            return op.emitOpError("tile work depends on a sequential point value");
+        }
+        for(auto [arg,base]:llvm::zip_equal(s.points.getBody()->getArguments(),inside))
+          arg.replaceUsesWithIf(base,[&](OpOperand &use){return op.isAncestor(use.getOwner());});
+        b.moveOpBefore(&op,s.points);
+      }
+      continue;
+    }
     b.eraseOp(yield);
     b.inlineBlockBefore(s.points.getBody(),s.points,inside);
     b.replaceOp(s.points,s.tiles.getRegionIterArgs());
+    s.points={};
   }
   SmallVector<UnrealizedConversionCastOp> casts;
   space.walk([&](UnrealizedConversionCastOp cast){casts.push_back(cast);});
@@ -854,11 +945,16 @@ LogicalResult PanelTiling::run(){
     b.replaceOp(cast,values);
   }
   for(auto &[key,s]:strips){
-    auto binding=s.tiles.getInitArgs().front().getDefiningOp<UnrealizedConversionCastOp>();
-    SmallVector<Value> inputs(binding.getInputs());
+    SmallVector<Value> inputs(s.tiles.getInitArgs());
     for(auto [k,v]:llvm::enumerate(inputs)){
+      if(!panelPlacement(s.tiles.getResult(k)))continue;
+      v=v.getDefiningOp<UnrealizedConversionCastOp>().getInputs().front();
       s.tiles.getRegionIterArgs()[k].setType(v.getType());
       s.tiles.getResult(k).setType(v.getType());
+      if(s.points) {
+        s.points.getRegionIterArgs()[k].setType(v.getType());
+        s.points.getResult(k).setType(v.getType());
+      }
     }
     s.tiles.getInitArgsMutable().assign(inputs);
   }

@@ -434,20 +434,25 @@ struct PlacePanelCarries : OpRewritePattern<scf::ForOp> {
     if (!strip->hasAttr("dsa.strip_mined") || !offsets ||
         offsets.size() != strip.getNumResults() || !strip.getNumResults())
       return failure();
-    if (auto binding = strip.getInitArgs().front().getDefiningOp<UnrealizedConversionCastOp>();
-        binding && binding.getInputs().front().getDefiningOp<scf::ExecuteRegionOp>())
-      return failure();
+    SmallVector<unsigned> placed;
     SmallVector<Type> types;
-    for (Value carry : strip.getResults()) {
+    for (auto [k, carry] : llvm::enumerate(strip.getResults())) {
       auto type = panelPlacement(carry);
-      if (!type || type.getRank() < 1 || type.getRank() > 2)
+      if (!type) continue;
+      if (auto cast = strip.getInitArgs()[k].getDefiningOp<UnrealizedConversionCastOp>();
+          cast && cast.getInputs().front().getDefiningOp<scf::ExecuteRegionOp>())
+        return failure();
+      if (type.getRank() < 1 || type.getRank() > 2)
         return b.notifyMatchFailure(strip, "carry has no placed owner view");
+      placed.push_back(k);
       types.push_back(type);
     }
+    if (placed.empty())return failure();
 
     Location loc = strip.getLoc();
     SmallVector<Value> seeds;
-    for (Value seed : strip.getInitArgs()) {
+    for (unsigned k : placed) {
+      Value seed=strip.getInitArgs()[k];
       Value input = seed;
       if (!panelPlacement(seed) && isa<RankedTensorType>(seed.getType()))
         input = panelSource(seed);
@@ -466,7 +471,7 @@ struct PlacePanelCarries : OpRewritePattern<scf::ForOp> {
       SmallVector<Value> views;
       for (auto [k, seed] : llvm::enumerate(seeds)) {
         auto type = cast<MemRefType>(types[k]);
-        Value dst = b.create<LocalViewOp>(loc, type, storage, c(offsets[k]));
+        Value dst = b.create<LocalViewOp>(loc, type, storage, c(offsets[placed[k]]));
         views.push_back(dst);
         auto [strides, offset] = type.getStridesAndOffset();
         int64_t cells = type.getDimSize(0) * strides.front();
@@ -496,9 +501,10 @@ struct PlacePanelCarries : OpRewritePattern<scf::ForOp> {
       b.create<FenceOp>(loc, FenceScope::Compute);
       b.create<scf::YieldOp>(loc, views);
     }
-    auto bound = b.create<UnrealizedConversionCastOp>(
-        loc, strip.getResultTypes(), stage.getResults());
-    b.modifyOpInPlace(strip, [&] { strip.getInitArgsMutable().assign(bound.getResults()); });
+    SmallVector<Value> inputs(strip.getInitArgs());
+    for (auto [k, view] : llvm::zip_equal(placed, stage.getResults()))
+      inputs[k]=b.create<UnrealizedConversionCastOp>(loc, strip.getResult(k).getType(), view).getResult(0);
+    b.modifyOpInPlace(strip, [&] { strip.getInitArgsMutable().assign(inputs); });
     return success();
   }
 
@@ -693,9 +699,12 @@ LogicalResult promotePanelAccesses(Operation &space, Value storage) {
   for (auto strip : owners.getOps<scf::ForOp>()) {
     if (!strip->hasAttr("dsa.strip_mined"))
       continue;
-    auto binding = strip.getInitArgs().front().getDefiningOp<UnrealizedConversionCastOp>();
-    if (!binding || !binding.getInputs().front().getDefiningOp<scf::ExecuteRegionOp>())
-      return strip.emitOpError("could not initialize the selected carry placement");
+    for(auto [result,input]:llvm::zip_equal(strip.getResults(),strip.getInitArgs())){
+      if (!panelPlacement(result))continue;
+      auto binding=input.getDefiningOp<UnrealizedConversionCastOp>();
+      if (!binding || !binding.getInputs().front().getDefiningOp<scf::ExecuteRegionOp>())
+        return strip.emitOpError("could not initialize the selected carry placement");
+    }
   }
   return success(!space.walk([&](OrderedSliceRead read) {
     if (read->hasAttr("dsa.panel_paged") ||

@@ -74,7 +74,7 @@ struct OwnerStreams {
 };
 
 mlir::LogicalResult scheduleStrip(mlir::func::FuncOp, mlir::scf::ForOp,
-                                  bool install);
+                                  unsigned ownerAxis, bool install);
 inline mlir::Value panelSource(mlir::Value v) {
   while (auto *op = v.getDefiningOp()) {
     if (op->hasAttr("dsa.member_offsets"))

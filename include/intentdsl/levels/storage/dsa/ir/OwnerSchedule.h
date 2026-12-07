@@ -30,7 +30,6 @@ void emitLocalExpression(mlir::OpBuilder &, llvm::ArrayRef<mlir::Operation *>,
 mlir::LogicalResult materializeOwnerPanelSchedule(
     mlir::func::FuncOp, const compilerinfra::TargetProfile &, mlir::RewriterBase &);
 mlir::LogicalResult stripMineOwnerLoops(mlir::Operation &space);
-mlir::LogicalResult canonicalizeStripCarries(llvm::ArrayRef<mlir::Operation *>);
 mlir::LogicalResult promotePanelAccesses(mlir::Operation &space,
                                          mlir::Value storage);
 void copyPanel(mlir::OpBuilder &, mlir::Location, mlir::Value destination,
