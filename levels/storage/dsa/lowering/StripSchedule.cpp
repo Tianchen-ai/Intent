@@ -153,6 +153,11 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
     return Value{};
   };
   bool trimEmptyPrefix = true;
+  auto field = [&](Operation *op, StringRef key, Attribute v) {
+    if (install && v)
+      op->setAttr(key, v);
+    return op->getAttr(key) == v;
+  };
   DenseSet<Operation *> finite;
   for (unsigned k = 0; k < loop.getNumResults(); ++k) {
     Value iterV = loop.getRegionIterArgs()[k];
@@ -160,19 +165,26 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
     Value rhs = comb->getOperand(0) == iterV ? comb->getOperand(1)
                                              : comb->getOperand(0);
     if (!isa<RankedTensorType>(iterV.getType())) {
-      if (auto neutral = arith::getNeutralElement(comb)) {
-        if (install)
-          comb->setAttr("dsa.inactive_value", *neutral);
-        if (comb->getAttr("dsa.inactive_value") != *neutral)
-          return failure();
-      }
+      if (!field(comb, "dsa.inactive_value",
+                 arith::getNeutralElement(comb).value_or(TypedAttr{})))
+        return failure();
       Value pad = prefixPadding(rhs);
       if (!((isa<arith::MaxNumFOp>(comb) && isNegInfVal(pad)) ||
             (isa<arith::AddFOp>(comb) && isZeroVal(pad))))
         trimEmptyPrefix = false;
     } else if (auto mul = rhs.getDefiningOp<arith::MulFOp>();
                mul && isa<arith::AddFOp>(comb)) {
-      bool okW = false;
+      // At a transfer tail both operands are padded. Inside a row-specific
+      // window the shared operand stays live and must admit zero padding.
+      auto element =
+          loop->getParentOp()->getAttrOfType<TypeAttr>("dsa.panel_element");
+      if (!element ||
+          !field(mul, "dsa.inactive_value",
+                 b.getZeroAttr(element.getValue())) ||
+          !field(mul, "dsa.check_padding_partner",
+                 hasWindow ? b.getUnitAttr() : UnitAttr{}))
+        return failure();
+      bool canSkipProduct = false;
       for (auto [i, u] : llvm::enumerate(mul->getOperands())) {
         Value base = panelSource(u);
         if (auto tr = base.getDefiningOp<arith::TruncFOp>()) {
@@ -205,21 +217,16 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
               }))
             continue;
           finite.insert(read);
-          okW = true;
+          canSkipProduct = true;
         }
       }
-      if (!okW)
+      if (!canSkipProduct)
         trimEmptyPrefix = false;
     } else {
       trimEmptyPrefix = false;
     }
   }
 
-  auto field = [&](Operation *op, StringRef key, Attribute v) {
-    if (install && v)
-      op->setAttr(key, v);
-    return op->getAttr(key) == v;
-  };
   for (Operation &op : loop.getBody()->without_terminator())
     if (!field(&op, "dsa.prefix_requires_finite",
                trimEmptyPrefix && finite.contains(&op) ? b.getUnitAttr()

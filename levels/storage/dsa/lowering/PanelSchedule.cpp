@@ -150,8 +150,10 @@ LogicalResult PanelTiling::run() {
 
   for (auto &[key, s] : strips) {
     auto yield = cast<scf::YieldOp>(s.points.getBody()->getTerminator());
-    if (invalid)
-      return failure();
+    for (auto [next, iter] :
+         llvm::zip_equal(yield.getOperands(), s.points.getRegionIterArgs()))
+      if (tile(iter) && next != iter)
+        return yield.emitOpError("placed carry has no in-place update");
     // All placed updates now operate on the carried allocation. Inline the
     // strip's point region in situ, keeping the strip loop and its region.
     SmallVector<Value> inside{s.tiles.getInductionVar()};

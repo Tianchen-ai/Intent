@@ -63,7 +63,6 @@ struct PanelTiling {
   llvm::MapVector<Operation *, Strip> strips;
   llvm::DenseMap<Operation *, SmallVector<Footprint>> finiteSuffix;
   llvm::DenseMap<Value, Value> coordinates;
-  bool invalid = false;
   Value cI64(int64_t n) {
     if (Value known = integers.lookup(n))
       return known;
@@ -219,7 +218,8 @@ struct PanelTiling {
   void publish(Operation *op, Tile t, PatternRewriter &rw);
   void geometry(Strip &s);
   Value prefixLimit(Strip &s, Value stop);
-  void combine(scf::YieldOp yield, Strip &s);
+  LogicalResult bufferizeUpdate(Operation *comb, Strip &s, Value iter,
+                                const Tile &dest, unsigned arg);
   LogicalResult run();
 };
 
