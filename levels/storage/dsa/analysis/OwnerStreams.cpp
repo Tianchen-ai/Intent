@@ -457,29 +457,10 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     return true;
   };
 
-  auto isPureScalarArith = [](Operation &op) {
-    if (op.getNumResults() != 1 ||
-        isa<RankedTensorType>(op.getResult(0).getType()) ||
-        !isMemoryEffectFree(&op) || isa<scf::ForOp, scf::IfOp>(op))
-      return false;
-    StringRef n = op.getName().getStringRef();
-    return n == "arith.constant" || n == "memref.dim" ||
-           n == "arith.index_cast" || n == "arith.index_castui" ||
-           n == "arith.extsi" || n == "arith.extui" || n == "arith.trunci" ||
-           n == "arith.sitofp" || n == "arith.uitofp" || n == "arith.fptosi" ||
-           n == "arith.fptoui" || n == "arith.addi" || n == "arith.subi" ||
-           n == "arith.muli" || n == "arith.divsi" || n == "arith.divui" ||
-           n == "arith.floordivsi" || n == "arith.remsi" ||
-           n == "arith.remui" || n == "arith.minsi" || n == "arith.maxsi" ||
-           n == "arith.minui" || n == "arith.maxui" || n == "arith.andi" ||
-           n == "arith.ori" || n == "arith.xori" || n == "arith.shli" ||
-           n == "arith.shrsi" || n == "arith.shrui" || n == "arith.addf" ||
-           n == "arith.subf" || n == "arith.mulf" || n == "arith.divf" ||
-           n == "arith.negf" || n == "arith.maxnumf" || n == "arith.minnumf" ||
-           n == "arith.extf" || n == "arith.truncf" || n == "arith.cmpi" ||
-           n == "arith.cmpf" || n == "arith.select" || n == "math.sqrt" ||
-           n == "math.exp" || n == "math.exp2" || n == "math.log" ||
-           n == "math.absf" || n == "math.floor";
+  auto isScalarCompute = [](Operation &op) {
+    return op.getNumResults() == 1 && !op.getNumRegions() &&
+           op.getResult(0).getType().isIntOrIndexOrFloat() &&
+           isMemoryEffectFree(&op);
   };
 
   auto isCausalCond = [&](Value cond, Value iv) {
@@ -553,7 +534,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
   auto checkScalarSubregion = [&](Block &subBlk) -> bool {
     llvm::DenseSet<Value> localOk;
     for (Operation &inOp : subBlk.without_terminator()) {
-      if (!isPureScalarArith(inOp))
+      if (!isScalarCompute(inOp))
         return false;
       for (Value u : inOp.getOperands()) {
         if (u == rowArg || localOk.contains(u))
@@ -994,7 +975,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         }
       }
 
-      if (isPureScalarArith(bop) &&
+      if (isScalarCompute(bop) &&
           llvm::all_of(bop.getOperands(), [&](Value u) {
             auto it = vals.find(u);
             return it != vals.end() && it->second.kind == VKind::InvScalar;
@@ -1041,8 +1022,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       // Scalar operations of the original fold map over its row/token grid.
       // Keep address and predicate expressions in SSA; materialize numeric
       // panels consumed by subsequent vector operations.
-      if ((isa<arith::CmpIOp, arith::AndIOp, arith::IndexCastOp,
-               arith::SIToFPOp, arith::SelectOp, arith::DivFOp>(bop)) &&
+      if (isScalarCompute(bop) &&
           llvm::all_of(bop.getOperands(), [&](Value x) {
             if (x == iv || x == rowArg) return true;
             auto it = vals.find(x);
@@ -1263,7 +1243,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       continue;
     }
 
-    if (isPureScalarArith(op)) {
+    if (isScalarCompute(op)) {
       bool allInv = true, anyOwner = false;
       for (Value u : op.getOperands()) {
         if (u == rowArg) {
@@ -1285,9 +1265,9 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         vals[op.getResult(0)] = {VKind::InvScalar, 0};
         continue;
       }
-      if (anyOwner && !isa<RankedTensorType>(op.getResult(0).getType())) {
+      if (anyOwner) {
         roleSpecs.push_back(
-            {&op, "owner_scalar", {scalarSlotBytes(op.getResult(0).getType())}});
+            {&op, {}, {scalarSlotBytes(op.getResult(0).getType())}});
         vals[op.getResult(0)] = {VKind::OwnerScalar, 0};
         continue;
       }
@@ -1527,12 +1507,6 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
   for (auto &rs : roleSpecs) {
     auto &op = *rs.op;
     StringRef role = rs.role;
-    if (role == "strip_dot" || role == "strip_outer_acc") {
-      int64_t columns = pitch(vals.lookup(op.getResult(0)).feat);
-      res.filterTransfers[&op] = columns == 64   ? "full-bank"
-                                 : columns == 32 ? "padded-bank"
-                                                 : "split-banks";
-    }
     if (role == "owner_slice" || role == "strip_slice" ||
         role == "strip_dual_slice" || role == "strip_transpose_slice" ||
         role == "owner_write" || role.starts_with("paged_") ||

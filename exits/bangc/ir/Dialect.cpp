@@ -421,6 +421,11 @@ LogicalResult LocalApplyOp::verify() {
   for (auto [arg, input] : llvm::zip_equal(body.getArguments(), getInputs()))
     if (storageType(arg.getType()) != storageType(localElement(input)))
       return emitOpError("input and scalar argument types differ");
+  if (auto indexed = getIndexedInputsAttr())
+    for (int64_t i : indexed.asArrayRef())
+      if (i < 0 || uint64_t(i) >= getInputs().size() ||
+          !getInputs()[i].getType().isInteger(64))
+        return emitOpError("indexed input must refer to an i64 base");
   if (llvm::any_of(scalar.getOperands(), [&](Value operand) {
         auto arg = dyn_cast<BlockArgument>(operand);
         return !arg || arg.getOwner() != &body;

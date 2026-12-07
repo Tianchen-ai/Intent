@@ -10,7 +10,9 @@ void addressOptimization(compilerinfra::Unit &);
 void localApplyPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 void emitLocalApply(mlir::OpBuilder &, mlir::Operation &scalar,
                     mlir::Value output, mlir::Value lanes, bool full,
-                    mlir::ValueRange inputs);
+                    mlir::ValueRange inputs, llvm::ArrayRef<int64_t> indexed = {});
+mlir::Value emitSignedFloorDiv(mlir::OpBuilder &, mlir::Location,
+                               mlir::Value lhs, mlir::Value rhs);
 void legalizeAddressing(mlir::OpPassManager &);
 bool canNarrowAddress(mlir::Operation &, mlir::func::FuncOp,
                       const compilerinfra::IntegerRangeContext *ranges = nullptr);

@@ -258,6 +258,7 @@ def VecHalfRnOp : BangcOp<"vec_half_rn"> {
 // original scalar types and its sole operation produces the stored value.
 def LocalApplyOp : BangcOp<"local_apply", [SingleBlock, NoTerminator]> {
   let arguments = (ins AnyMemRef:$output, I64:$lanes, UnitAttr:$full,
+                       OptionalAttr<DenseI64ArrayAttr>:$indexed_inputs,
                        Variadic<AnyType>:$inputs);
   let regions = (region AnyRegion:$body);
   let hasVerifier = 1;

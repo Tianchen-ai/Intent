@@ -55,7 +55,6 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       if (assign && panelWidth)
         op->setAttr("dsa.panel_width", panelWidth);
       ok &= op->getAttr("dsa.panel_width") == panelWidth;
-      auto filter = pf->filterTransfers.lookup(op);
       auto group =
           pf->roles.lookup(op) == "strip_row_div" && pf->divisionGroupRows > 1
               ? b.getI64IntegerAttr(pf->divisionGroupRows)
@@ -63,14 +62,11 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       if (assign && group)
         op->setAttr("dsa.division_rows", group);
       ok &= op->getAttr("dsa.division_rows") == group;
-      Attribute transfer = !filter.empty() ? b.getStringAttr(filter)
-                           : pf->linearTransfers.contains(op)
-                               ? b.getStringAttr("linear")
-                               : StringAttr{};
-      if (assign && transfer)
-        op->setAttr("dsa.panel_dma", transfer);
-      if (op->getAttr("dsa.panel_dma") != transfer)
-        ok = false;
+      UnitAttr contiguous =
+          pf->linearTransfers.contains(op) ? b.getUnitAttr() : UnitAttr{};
+      if (assign && contiguous)
+        op->setAttr("dsa.panel_contiguous", contiguous);
+      ok &= op->getAttr("dsa.panel_contiguous") == contiguous;
       auto it = offsets.find(op);
       if (it != offsets.end()) {
         auto expected = b.getDenseI64ArrayAttr(it->second);

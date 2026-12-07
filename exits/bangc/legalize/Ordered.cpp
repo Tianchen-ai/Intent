@@ -102,18 +102,7 @@ struct OrderedLowerer {
   }
 
   Value floorDivSI(Value lhs, Value rhs) {
-    Type ty = lhs.getType();
-    Value zero = ty.isInteger(32) ? cI32(0) : cI64(0);
-    Value one = ty.isInteger(32) ? cI32(1) : cI64(1);
-    Value q = b.create<arith::DivSIOp>(loc, lhs, rhs);
-    Value r = b.create<arith::RemSIOp>(loc, lhs, rhs);
-    Value nz = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, r, zero);
-    Value diffSign = b.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::slt, b.create<arith::XOrIOp>(loc, r, rhs),
-        zero);
-    Value adjust = b.create<arith::AndIOp>(loc, nz, diffSign);
-    return b.create<arith::SelectOp>(
-        loc, adjust, b.create<arith::SubIOp>(loc, q, one), q);
+    return emitSignedFloorDiv(b, loc, lhs, rhs);
   }
 
   Operation *makeOp(StringRef name, ValueRange operands, TypeRange results = {},
@@ -459,6 +448,23 @@ struct OrderedLowerer {
       }
       return b.clone(op, mapping)->getResult(0);
     }
+    if (op.getNumResults() == 1 && !op.getNumRegions() &&
+        op.getResult(0).getType().isIntOrIndexOrFloat() &&
+        isMemoryEffectFree(&op)) {
+      IRMapping mapping;
+      for (Value operand : op.getOperands()) {
+        Value value = env.lookup(operand);
+        if (!value)
+          return {};
+        if (operand.getType().isIndex())
+          value = toIdx(value);
+        if (value.getType() != operand.getType())
+          return {};
+        mapping.map(operand, value);
+      }
+      Value scalar = b.clone(op, mapping)->getResult(0);
+      return scalar.getType().isIndex() ? toI64(scalar) : scalar;
+    }
     return Value{};
   }
 
@@ -564,7 +570,7 @@ struct OrderedLowerer {
                      })
                      .getOperation();
       }
-      if (site.hasAttr("dsa.panel_dma")) {
+      if (site.hasAttr("dsa.panel_contiguous")) {
         memcpy1D(dstNram, ptr, b.create<arith::MulIOp>(loc, nRows, cI64(cols)),
                  "GDRAM2NRAM");
       } else {
@@ -581,7 +587,7 @@ struct OrderedLowerer {
       return tailIf;
     };
 
-    auto emitPanelProduct = [&](Operation &site, Value outF32, Value lhsHalf,
+    auto emitPanelProduct = [&](Value outF32, Value lhsHalf,
                                 Value rhsFilterMajor, int64_t Kdim,
                                 int64_t Cdim, bool accumulate) {
       auto runWram = [&](bool guardedWindow) {
@@ -598,14 +604,13 @@ struct OrderedLowerer {
                                            b.getBoolAttr(true)));
           return attrs;
         };
-        if (site.getAttrOfType<StringAttr>("dsa.panel_dma") == "full-bank") {
+        if (Cdim == 64) {
           sync("compute");
           memcpy1D(filter, rhsFilterMajor, cI64(64 * Kdim), "NRAM2WRAM");
           makeOp("wram_conv", {outF32, lhsHalf, filter, cI1(accumulate)}, {},
                  makeConvAttrs(M, 64, Kdim), cKey);
           sync("compute");
-        } else if (site.getAttrOfType<StringAttr>("dsa.panel_dma") ==
-                   "padded-bank") {
+        } else if (Cdim == 32) {
           Value padNram = nramPtr(
               storage, cI64(buffer.extent("conversion_offset")), halfTy);
           fillVec(padNram, cI64(64 * Kdim),
@@ -929,6 +934,27 @@ struct OrderedLowerer {
                 }
                 auto roleAttr = op.getAttrOfType<StringAttr>("dsa.panel_role");
                 if (!roleAttr) {
+                  if (op.hasAttr("dsa.member_offsets")) {
+                    SmallVector<Value> inputs;
+                    SmallVector<int64_t> indexed;
+                    for (auto [i, operand] : llvm::enumerate(op.getOperands())) {
+                      if (operand == rowArg) {
+                        indexed.push_back(i);
+                        inputs.push_back(rowBase);
+                      } else if (ownerScalars.contains(operand))
+                        inputs.push_back(slotEnv.lookup(operand));
+                      else
+                        inputs.push_back(scalarEnv.lookup(operand));
+                    }
+                    Value result = op.getResult(0);
+                    Type type = result.getType();
+                    Value dst = slotAt(&op, 0, type.isIndex() ? Type(b.getI64Type())
+                                                              : type);
+                    emitLocalApply(b, op, dst, cI64(M), false, inputs, indexed);
+                    slotEnv[result] = dst;
+                    ownerScalars.insert(result);
+                    continue;
+                  }
                   if (auto ld = dyn_cast<memref::LoadOp>(op)) {
                     if (llvm::all_of(ld.getOperands(),
                                      [&](Value u) { return scalarEnv.count(u); })) {
@@ -1072,7 +1098,7 @@ struct OrderedLowerer {
                   if (width != F || rowTail)
                     memcpy2D(yPtr, src, cI64(width), cI64(yStride), cI64(F),
                              b.create<arith::SubIOp>(loc, activeRows(), cI64(1)), "NRAM2GDRAM");
-                  else if (op.hasAttr("dsa.panel_dma"))
+                  else if (op.hasAttr("dsa.panel_contiguous"))
                     memcpy1D(yPtr, src, cI64(M * F), "NRAM2GDRAM");
                   else
                     memcpy2D(yPtr, src, cI64(F), cI64(yStride), cI64(F),
@@ -1457,7 +1483,7 @@ struct OrderedLowerer {
                               {cI64(f)}, 1);
                           Value len = b.create<arith::SubIOp>(loc, to, from);
                           int64_t stride = dimAttr(view, "block.strides", 1);
-                          if (bop.hasAttr("dsa.panel_dma"))
+                          if (bop.hasAttr("dsa.panel_contiguous"))
                             memcpy1D(out, src,
                                      b.create<arith::MulIOp>(loc, len, cI64(f)),
                                      "GDRAM2NRAM");
@@ -1520,7 +1546,7 @@ struct OrderedLowerer {
                         Value slot = slotAt(&bop, 0, b.getF32Type());
                         auto ptr = makeAddr(ld.getMemref(), cs, ss, 0);
                         fillVec(slot, cI64(S), cF32(0));
-                        if (bop.hasAttr("dsa.panel_dma"))
+                        if (bop.hasAttr("dsa.panel_contiguous"))
                           memcpy1D(slot, ptr, nt, "GDRAM2NRAM");
                         else
                           memcpy2D(slot, ptr, cI64(1), cI64(1), ss.back(),
@@ -1571,7 +1597,7 @@ struct OrderedLowerer {
                         Value kVal = u0IsOwner ? u1 : u0;
                         int64_t D = panelFeat.lookup(qVal);
                         Value dst = slotAt(&bop, 0, b.getF32Type());
-                        emitPanelProduct(bop, dst, slotEnv.lookup(qVal),
+                        emitPanelProduct(dst, slotEnv.lookup(qVal),
                                          slotEnv.lookup(kVal), D, S, false);
                         slotEnv[bop.getResult(0)] = dst;
                         continue;
@@ -1759,7 +1785,7 @@ struct OrderedLowerer {
                         Value vVal = u0IsW ? u1 : u0;
                         int64_t DV = panelFeat.lookup(vVal);
                         auto dense = [&] {
-                          emitPanelProduct(bop, carrySlot, slotEnv.lookup(wVal),
+                          emitPanelProduct(carrySlot, slotEnv.lookup(wVal),
                                            transposed.lookup(vVal), S, DV,
                                            true);
                         };
@@ -4581,16 +4607,8 @@ struct OrderedLowerer {
               SmallVector<Value> inputs;
               for (Value operand : op->getOperands())
                 inputs.push_back(self(self, operand));
-              if (!offset && op != element) {
-                if (Value value = lowerScalarExpr(*op, mapped))
-                  return mapped[v] = value;
-                IRMapping args;
-                for (auto [old, value] :
-                     llvm::zip_equal(op->getOperands(), inputs))
-                  args.map(old, old.getType().isIndex() ? toIdx(value) : value);
-                Value value = b.clone(*op, args)->getResult(0);
-                return mapped[v] = value.getType().isIndex() ? toI64(value) : value;
-              }
+              if (!offset && op != element)
+                return mapped[v] = lowerScalarExpr(*op, mapped);
               Value dst = op == element ? makeAddr(src, {n}, {cI64(bk)}, 1)
                                         : fragment(offset.getInt(), v.getType());
               if (auto read = dyn_cast<memref::LoadOp>(op)) {
