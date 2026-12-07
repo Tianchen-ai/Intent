@@ -7,7 +7,10 @@
 namespace CI_UNIT_NAMESPACE {
 void rowContracts(compilerinfra::Unit &);
 void addressOptimization(compilerinfra::Unit &);
-void filterPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
+void localApplyPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
+void emitLocalApply(mlir::OpBuilder &, mlir::Operation &scalar,
+                    mlir::Value output, mlir::Value lanes, bool full,
+                    mlir::ValueRange inputs);
 void legalizeAddressing(mlir::OpPassManager &);
 bool canNarrowAddress(mlir::Operation &, mlir::func::FuncOp,
                       const compilerinfra::IntegerRangeContext *ranges = nullptr);

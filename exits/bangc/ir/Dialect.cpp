@@ -399,7 +399,7 @@ struct AddressTiledAccessModel
 };
 } // namespace
 
-LogicalResult FilterApplyOp::verify() {
+LogicalResult LocalApplyOp::verify() {
   auto localElement = [&](Value value) -> Type {
     if (hasMemSpace(value, 1))
       return cast<MemRefType>(value.getType()).getElementType();

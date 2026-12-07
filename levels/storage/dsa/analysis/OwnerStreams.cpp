@@ -528,6 +528,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     SmallVector<int64_t, 2> slotBytes;
   };
   SmallVector<RoleSpec, 16> roleSpecs;
+  llvm::DenseMap<Operation *, int64_t> ownerElementwiseWidths;
   SmallVector<Operation *, 8> scratchAnchors;
   SmallVector<Operation *, 4> invLoads;
   int64_t wramBytes = 0;
@@ -750,38 +751,27 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       }
     }
 
-    auto classifyStripElem = [&](Operation &eop, bool inThen) -> bool {
-      StringRef en = eop.getName().getStringRef();
-      if (en == "math.exp" || en == "math.exp2") {
-        auto it = vals.find(eop.getOperand(0));
-        if (it == vals.end() || it->second.kind != VKind::StripPanelF32)
+    auto allocateStripValue = [&](Operation &op, bool inThen) -> bool {
+      if (op.getNumResults() != 1 || op.getNumRegions() ||
+          !op.getResult(0).getType().isF32() || !isMemoryEffectFree(&op))
+        return false;
+      bool hasStripInput = false;
+      for (Value operand : op.getOperands()) {
+        auto value = vals.find(operand);
+        if (value == vals.end() || !operand.getType().isF32())
           return false;
-        roleSpecs.push_back(
-            {&eop, inThen ? "strip_then_elem" : "strip_elem", {M * S * 4}});
-        vals[eop.getResult(0)] = {VKind::StripPanelF32, S};
-        return true;
+        if (value->second.kind == VKind::StripPanelF32)
+          hasStripInput = true;
+        else if (value->second.kind != VKind::OwnerScalar &&
+                 value->second.kind != VKind::InvScalar)
+          return false;
       }
-      if ((en == "arith.mulf" || en == "arith.addf" || en == "arith.subf") &&
-          eop.getResult(0).getType().isF32()) {
-        auto it0 = vals.find(eop.getOperand(0));
-        auto it1 = vals.find(eop.getOperand(1));
-        if (it0 == vals.end() || it1 == vals.end())
-          return false;
-        auto okKind = [](VKind k, Type t) {
-          return k == VKind::StripPanelF32 || k == VKind::OwnerScalar ||
-                 (k == VKind::InvScalar && t.isF32());
-        };
-        if (!okKind(it0->second.kind, eop.getOperand(0).getType()) ||
-            !okKind(it1->second.kind, eop.getOperand(1).getType()) ||
-            (it0->second.kind != VKind::StripPanelF32 &&
-             it1->second.kind != VKind::StripPanelF32))
-          return false;
-        roleSpecs.push_back(
-            {&eop, inThen ? "strip_then_elem" : "strip_elem", {M * S * 4}});
-        vals[eop.getResult(0)] = {VKind::StripPanelF32, S};
-        return true;
-      }
-      return false;
+      if (!hasStripInput)
+        return false;
+      roleSpecs.push_back(
+          {&op, inThen ? "strip_then_elem" : "strip_elem", {M * S * 4}});
+      vals[op.getResult(0)] = {VKind::StripPanelF32, S};
+      return true;
     };
 
     int64_t hb = halfBytes();
@@ -979,7 +969,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         if (itPad == vals.end() || itPad->second.kind != VKind::InvScalar)
           return false;
         for (Operation &inOp : br.thenBlock()->without_terminator())
-          if (!classifyStripElem(inOp, /*inThen=*/true))
+          if (!allocateStripValue(inOp, /*inThen=*/true))
             return false;
         Value thenY = br.thenBlock()->getTerminator()->getOperand(0);
         auto itThen = vals.find(thenY);
@@ -1013,9 +1003,6 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         continue;
       }
 
-      if (classifyStripElem(bop, /*inThen=*/false))
-        continue;
-
       if (auto div = dyn_cast<arith::DivFOp>(bop); div &&
           vals.count(div.getLhs()) && vals[div.getLhs()].kind == VKind::StripPanelF32 &&
           vals.count(div.getRhs()) && vals[div.getRhs()].kind == VKind::OwnerScalar) {
@@ -1048,6 +1035,9 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
         }
         if (vals.count(sel.getResult())) continue;
       }
+      if (allocateStripValue(bop, /*inThen=*/false))
+        continue;
+
       // Scalar operations of the original fold map over its row/token grid.
       // Keep address and predicate expressions in SSA; materialize numeric
       // panels consumed by subsequent vector operations.
@@ -1187,25 +1177,27 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       continue;
     }
 
-    if ((fnName == "arith.mulf" || fnName == "arith.addf" ||
-         fnName == "arith.subf") &&
+    if (op.getNumResults() == 1 && op.hasTrait<OpTrait::Elementwise>() &&
+        !op.getNumRegions() && isMemoryEffectFree(&op) &&
         isa<RankedTensorType>(op.getResult(0).getType())) {
       auto rt = cast<RankedTensorType>(op.getResult(0).getType());
-      auto it0 = vals.find(op.getOperand(0));
-      auto it1 = vals.find(op.getOperand(1));
-      if (!rt.getElementType().isF32() || it0 == vals.end() ||
-          it1 == vals.end())
+      if (!rt.getElementType().isF32())
         return {};
       int64_t feat = kir::memberExtent(fn, op.getResult(0), "block.shape");
-      auto okOp = [&](const VInfo &vi) {
-        return (vi.kind == VKind::OwnerPanelF32 || vi.kind == VKind::OwnerSplat) &&
-               vi.feat == feat;
-      };
-      if (!okOp(it0->second) || !okOp(it1->second) ||
-          (it0->second.kind != VKind::OwnerPanelF32 &&
-           it1->second.kind != VKind::OwnerPanelF32))
+      bool hasPanelInput = false;
+      for (Value operand : op.getOperands()) {
+        auto value = vals.find(operand);
+        if (value == vals.end() || value->second.feat != feat)
+          return {};
+        if (value->second.kind == VKind::OwnerPanelF32)
+          hasPanelInput = true;
+        else if (value->second.kind != VKind::OwnerSplat)
+          return {};
+      }
+      if (!hasPanelInput)
         return {};
-      roleSpecs.push_back({&op, "owner_vec", {M * pitch(feat) * 4}});
+      ownerElementwiseWidths[&op] = pitch(feat);
+      roleSpecs.push_back({&op, {}, {M * pitch(feat) * 4}});
       vals[op.getResult(0)] = {VKind::OwnerPanelF32, feat};
       continue;
     }
@@ -1445,7 +1437,8 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
   llvm::DenseMap<Operation *, StringRef> roleMap;
   for (const auto &rs : roleSpecs) {
     materialized.insert(rs.op);
-    roleMap[rs.op] = rs.role;
+    if (!rs.role.empty())
+      roleMap[rs.op] = rs.role;
   }
 
   auto liveEndOrd = [&](Value v, Operation *defOp) {
@@ -1560,6 +1553,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     }
   }
   res.roles = std::move(roleMap);
+  res.ownerElementwiseWidths = std::move(ownerElementwiseWidths);
   for (auto [logical, physical] : padded)
     res.paddedWidths.append({logical, physical});
   return res;

@@ -15,16 +15,16 @@ using namespace intentdsl::bangc_src;
 
 namespace {
 Type elementType(Value value) {
-  if (auto memref = dyn_cast<MemRefType>(value.getType()))
-    return memref.getElementType();
+  if (auto shaped = dyn_cast<ShapedType>(value.getType()))
+    return shaped.getElementType();
   return value.getType();
 }
 
 template <typename ScalarOp>
-struct FilterScalarIntrinsic : OpConversionPattern<FilterApplyOp> {
-  using OpConversionPattern<FilterApplyOp>::OpConversionPattern;
+struct LocalScalarIntrinsic : OpConversionPattern<LocalApplyOp> {
+  using OpConversionPattern<LocalApplyOp>::OpConversionPattern;
 
-  LogicalResult matchAndRewrite(FilterApplyOp op, OpAdaptor operands,
+  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
     if (!isa<ScalarOp>(op.getBody().front().front()))
       return failure();
@@ -37,8 +37,7 @@ struct FilterScalarIntrinsic : OpConversionPattern<FilterApplyOp> {
     Type type = elementType(operands.getOutput());
     if (!isa<MemRefType>(source.getType()) || type != elementType(source) ||
         type != scalar.getType() ||
-        (std::is_same_v<ScalarOp, arith::MulFOp> ? !type.isF32()
-                                                : !type.isInteger(32)))
+        !type.isInteger(32))
       return rewriter.notifyMatchFailure(op, "intrinsic requires one NRAM input and one scalar");
     StringRef intrinsic;
     if constexpr (std::is_same_v<ScalarOp, arith::ShRSIOp>)
@@ -49,8 +48,7 @@ struct FilterScalarIntrinsic : OpConversionPattern<FilterApplyOp> {
       Value zero = rewriter.create<arith::ConstantIntOp>(op.getLoc(), 0, 32);
       scalar = rewriter.create<arith::SubIOp>(op.getLoc(), zero, scalar);
       intrinsic = "add";
-    } else
-      intrinsic = "mul";
+    }
     rewriter.create<VecScalarOp>(op.getLoc(), operands.getOutput(), source,
                                  scalar, operands.getLanes(), intrinsic);
     rewriter.eraseOp(op);
@@ -59,10 +57,10 @@ struct FilterScalarIntrinsic : OpConversionPattern<FilterApplyOp> {
 };
 
 template <typename ScalarOp>
-struct FilterCastIntrinsic : OpConversionPattern<FilterApplyOp> {
-  using OpConversionPattern<FilterApplyOp>::OpConversionPattern;
+struct LocalCastIntrinsic : OpConversionPattern<LocalApplyOp> {
+  using OpConversionPattern<LocalApplyOp>::OpConversionPattern;
 
-  LogicalResult matchAndRewrite(FilterApplyOp op, OpAdaptor operands,
+  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
     if (!isa<ScalarOp>(op.getBody().front().front()))
       return failure();
@@ -80,10 +78,49 @@ struct FilterCastIntrinsic : OpConversionPattern<FilterApplyOp> {
   }
 };
 
-struct FilterElementwise : OpConversionPattern<FilterApplyOp> {
+template <typename ScalarOp>
+struct LocalFloatBinary : OpConversionPattern<LocalApplyOp> {
+  using OpConversionPattern<LocalApplyOp>::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor operands,
+                                ConversionPatternRewriter &rewriter) const override {
+    if (!isa<ScalarOp>(op.getBody().front().front()))
+      return failure();
+    if (!op.getFull() || !elementType(operands.getOutput()).isF32())
+      return rewriter.notifyMatchFailure(op, "vector binary requires a complete f32 strip");
+    Value lhs = operands.getInputs()[0], rhs = operands.getInputs()[1];
+    bool lhsPanel = isa<MemRefType>(lhs.getType());
+    bool rhsPanel = isa<MemRefType>(rhs.getType());
+    if (!lhsPanel && !rhsPanel)
+      return rewriter.notifyMatchFailure(op, "vector binary requires an NRAM input");
+    constexpr bool subtract = std::is_same_v<ScalarOp, arith::SubFOp>;
+    StringRef kind = subtract ? "sub" : std::is_same_v<ScalarOp, arith::AddFOp>
+                                           ? "add"
+                                           : "mul";
+    auto loc = op.getLoc();
+    Value output = operands.getOutput(), lanes = operands.getLanes();
+    if (lhsPanel && rhsPanel) {
+      rewriter.create<VecBinaryOp>(loc, output, lhs, rhs, lanes, kind);
+    } else {
+      Value panel = lhsPanel ? lhs : rhs, scalar = lhsPanel ? rhs : lhs;
+      if (subtract && !lhsPanel) {
+        auto minusOne = rewriter.create<arith::ConstantFloatOp>(
+            loc, llvm::APFloat(-1.0f), rewriter.getF32Type());
+        rewriter.create<VecScalarOp>(loc, output, panel, minusOne, lanes, "mul");
+        panel = output;
+        kind = "add";
+      }
+      rewriter.create<VecScalarOp>(loc, output, panel, scalar, lanes, kind);
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+struct LocalElementwise : OpConversionPattern<LocalApplyOp> {
   using OpConversionPattern::OpConversionPattern;
 
-  LogicalResult matchAndRewrite(FilterApplyOp op, OpAdaptor operands,
+  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
     Block &source = op.getBody().front();
@@ -118,32 +155,57 @@ struct FilterElementwise : OpConversionPattern<FilterApplyOp> {
 };
 } // namespace
 
-void filterPatterns(Unit &u, DialectGate &gate) {
-  const auto root = FilterApplyOp::getOperationName().str();
+void emitLocalApply(OpBuilder &b, Operation &source, Value output, Value lanes,
+                    bool full, ValueRange inputs) {
+  const auto loc = source.getLoc();
+  auto apply = b.create<LocalApplyOp>(loc, output, lanes,
+                                        full ? b.getUnitAttr() : UnitAttr{},
+                                        inputs);
+  OpBuilder::InsertionGuard insertion(b);
+  Block *body = b.createBlock(&apply.getBody());
+  IRMapping args;
+  for (Value operand : source.getOperands())
+    args.map(operand, body->addArgument(elementType(operand), loc));
+  auto *scalar = b.clone(source, args);
+  scalar->getResult(0).setType(elementType(source.getResult(0)));
+  llvm::SmallVector<mlir::StringAttr> placement;
+  for (auto attr : scalar->getAttrs())
+    if (attr.getName().strref().starts_with("dsa."))
+      placement.push_back(attr.getName());
+  for (auto attr : placement)
+    scalar->removeAttr(attr);
+}
+
+void localApplyPatterns(Unit &u, DialectGate &gate) {
+  const auto root = LocalApplyOp::getOperationName().str();
   gate.illegalOps.insert(root);
   u.patterns.push_back(
-      {{"filter-elementwise", "bangc@callable", PatternKind::Conversion, {root},
+      {{"local-elementwise", "bangc@callable", PatternKind::Conversion, {root},
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &) {
-          patterns.add<FilterElementwise>(*converter, patterns.getContext(), 1);
+          patterns.add<LocalElementwise>(*converter, patterns.getContext(), 1);
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
-      {{"filter-intrinsics", "bangc@callable", PatternKind::Conversion,
+      {{"local-intrinsics", "bangc@callable", PatternKind::Conversion,
         {root, arith::ShRSIOp::getOperationName().str(),
          arith::AndIOp::getOperationName().str(),
          arith::SubIOp::getOperationName().str(),
+         arith::AddFOp::getOperationName().str(),
+         arith::SubFOp::getOperationName().str(),
          arith::MulFOp::getOperationName().str(),
          arith::SIToFPOp::getOperationName().str(),
          arith::TruncFOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &) {
-          patterns.add<FilterScalarIntrinsic<arith::ShRSIOp>,
-                       FilterScalarIntrinsic<arith::AndIOp>,
-                       FilterScalarIntrinsic<arith::SubIOp>,
-                       FilterScalarIntrinsic<arith::MulFOp>,
-                       FilterCastIntrinsic<arith::SIToFPOp>,
-                       FilterCastIntrinsic<arith::TruncFOp>>(
+          patterns.add<LocalScalarIntrinsic<arith::ShRSIOp>,
+                       LocalScalarIntrinsic<arith::AndIOp>,
+                       LocalScalarIntrinsic<arith::SubIOp>,
+                       LocalFloatBinary<arith::AddFOp>,
+                       LocalFloatBinary<arith::SubFOp>,
+                       LocalFloatBinary<arith::MulFOp>,
+                       LocalCastIntrinsic<arith::SIToFPOp>,
+                       LocalCastIntrinsic<arith::TruncFOp>>(
               *converter, patterns.getContext(), 2);
         }},
        COMPILERINFRA_SOURCE});

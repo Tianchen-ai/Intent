@@ -50,6 +50,11 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       } else if (op->hasAttr("dsa.panel_role")) {
         ok = false;
       }
+      int64_t width = pf->ownerElementwiseWidths.lookup(op);
+      auto panelWidth = width ? b.getI64IntegerAttr(width) : IntegerAttr{};
+      if (assign && panelWidth)
+        op->setAttr("dsa.panel_width", panelWidth);
+      ok &= op->getAttr("dsa.panel_width") == panelWidth;
       auto filter = pf->filterTransfers.lookup(op);
       auto group =
           pf->roles.lookup(op) == "strip_row_div" && pf->divisionGroupRows > 1

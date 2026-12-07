@@ -19,13 +19,9 @@
 #include <set>
 #include <tuple>
 
-#define GET_OP_CLASSES
-#include "Ops.h.inc"
-
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
 using namespace compilerinfra;
-using intentdsl::bangc_src::FilterApplyOp;
 
 namespace {
 MemRefType memSpacePtr(MLIRContext *ctx, Type elem, int64_t space) {
@@ -782,15 +778,50 @@ struct OrderedLowerer {
                 return rowEnv.lookup(subBlk.getTerminator()->getOperand(0));
               };
 
+              auto emitPanelApply = [&](Operation &op, Value dst,
+                                        const llvm::DenseMap<Value, Value> &env,
+                                        int64_t width, Value singleRow) {
+                SmallVector<Value> operands;
+                for (Value operand : op.getOperands()) {
+                  if (isa<RankedTensorType>(operand.getType()) &&
+                      !slotEnv.contains(operand))
+                    operand = intentdsl::dsa::panelSource(operand);
+                  operands.push_back(operand);
+                }
+                auto rowSlice = [&](Value panel, Value row) {
+                  return row ? makeAddr(panel, {row}, {cI64(width)}, 1) : panel;
+                };
+                auto emit = [&](Value row) {
+                  SmallVector<Value> inputs;
+                  for (Value operand : operands) {
+                    if (ownerScalars.contains(operand))
+                      inputs.push_back(loadAt(slotEnv.lookup(operand), row));
+                    else if (auto panel = slotEnv.lookup(operand))
+                      inputs.push_back(rowSlice(panel, row));
+                    else
+                      inputs.push_back(env.lookup(operand));
+                  }
+                  emitLocalApply(b, op, rowSlice(dst, row),
+                                 cI64(row ? width : M * width), true, inputs);
+                };
+                if (singleRow)
+                  emit(singleRow);
+                else if (llvm::any_of(operands, [&](Value operand) {
+                           return ownerScalars.contains(operand);
+                         }))
+                  forLoop(cI64(0), cI64(M), cI64(1), emit);
+                else
+                  emit({});
+              };
+
               auto emitStripElem = [&](Operation &eop, Value dstSlot,
                                        const llvm::DenseMap<Value, Value> &lEnv,
                                        Value singleRow, Value activeCount) {
-                StringRef en = eop.getName().getStringRef();
                 auto rowSlice = [&](Value panel, Value r) {
                   return makeAddr(panel, {r}, {cI64(S)}, 1);
                 };
-                if (en == "math.exp" || en == "math.exp2") {
-                  bool isExp2 = en == "math.exp2";
+                if (isa<math::ExpOp, math::Exp2Op>(eop)) {
+                  bool isExp2 = isa<math::Exp2Op>(eop);
                   bool afn = compilerinfra::hasFastMath(
                       &eop, arith::FastMathFlags::afn, profile.numerical);
                   StringRef expOp =
@@ -882,71 +913,20 @@ struct OrderedLowerer {
                   return;
                 }
 
-                StringRef opKind = en == "arith.addf"   ? "add"
-                                   : en == "arith.subf" ? "sub"
-                                                        : "mul";
-                Value lhs = eop.getOperand(0), rhs = eop.getOperand(1);
-                bool lhsStrip = slotEnv.contains(lhs) && !ownerScalars.contains(lhs);
-                bool rhsStrip = slotEnv.contains(rhs) && !ownerScalars.contains(rhs);
-
-                if (lhsStrip && rhsStrip) {
-                  if (singleRow) {
-                    makeOp("vec_binary",
-                           {rowSlice(dstSlot, singleRow),
-                            rowSlice(slotEnv.lookup(lhs), singleRow),
-                            rowSlice(slotEnv.lookup(rhs), singleRow), cI64(S)},
-                           {}, {b.getNamedAttr("op", b.getStringAttr(opKind))});
-                  } else {
-                    makeOp("vec_binary",
-                           {dstSlot, slotEnv.lookup(lhs), slotEnv.lookup(rhs),
-                            cI64(M * S)},
-                           {}, {b.getNamedAttr("op", b.getStringAttr(opKind))});
-                  }
-                  return;
-                }
-
-                Value stripV = lhsStrip ? lhs : rhs;
-                Value scV = lhsStrip ? rhs : lhs;
-                Value srcSlot = slotEnv.lookup(stripV);
-                bool reverseSub = (opKind == "sub" && !lhsStrip);
-
-                auto emitRowScalar = [&](Value dPtr, Value sPtr, Value scVal,
-                                         int64_t len) {
-                  if (reverseSub) {
-                    makeOp("vec_scalar", {dPtr, sPtr, cF32(-1.0f), cI64(len)},
-                           {}, {b.getNamedAttr("op", b.getStringAttr("mul"))});
-                    makeOp("vec_scalar", {dPtr, dPtr, scVal, cI64(len)}, {},
-                           {b.getNamedAttr("op", b.getStringAttr("add"))});
-                  } else {
-                    makeOp("vec_scalar", {dPtr, sPtr, scVal, cI64(len)}, {},
-                           {b.getNamedAttr("op", b.getStringAttr(opKind))});
-                  }
-                };
-
-                if (ownerScalars.contains(scV)) {
-                  Value osBuf = slotEnv.lookup(scV);
-                  if (singleRow) {
-                    emitRowScalar(rowSlice(dstSlot, singleRow),
-                                  rowSlice(srcSlot, singleRow),
-                                  loadAt(osBuf, singleRow), S);
-                  } else {
-                    forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
-                      emitRowScalar(rowSlice(dstSlot, r), rowSlice(srcSlot, r),
-                                    loadAt(osBuf, r), S);
-                    });
-                  }
-                } else {
-                  Value invSc = lEnv.lookup(scV);
-                  if (singleRow)
-                    emitRowScalar(rowSlice(dstSlot, singleRow),
-                                  rowSlice(srcSlot, singleRow), invSc, S);
-                  else
-                    emitRowScalar(dstSlot, srcSlot, invSc, M * S);
-                }
+                emitPanelApply(eop, dstSlot, lEnv, S, singleRow);
               };
 
               // Walk bb in program order, emitting each op from its DSA role.
               for (Operation &op : bb.without_terminator()) {
+                if (auto width = op.getAttrOfType<IntegerAttr>("dsa.panel_width")) {
+                  auto result = op.getResult(0);
+                  Value dst = slotAt(&op, 0, b.getF32Type());
+                  emitPanelApply(op, dst, scalarEnv, width.getInt(), {});
+                  sync("compute");
+                  slotEnv[result] = dst;
+                  panelFeat[result] = width.getInt();
+                  continue;
+                }
                 auto roleAttr = op.getAttrOfType<StringAttr>("dsa.panel_role");
                 if (!roleAttr) {
                   if (auto ld = dyn_cast<memref::LoadOp>(op)) {
@@ -1059,56 +1039,6 @@ struct OrderedLowerer {
                   sync("compute");
                   slotEnv[op.getResult(0)] = dst;
                   ownerScalars.insert(op.getResult(0));
-                  continue;
-                }
-
-                if (role == "owner_vec") {
-                  Value dst = slotAt(&op, 0, b.getF32Type());
-                  StringRef en = op.getName().getStringRef();
-                  StringRef opKind = en == "arith.addf"   ? "add"
-                                     : en == "arith.subf" ? "sub"
-                                                          : "mul";
-                  Value lhs = op.getOperand(0), rhs = op.getOperand(1);
-                  bool lhsPanel = slotEnv.contains(lhs);
-                  bool rhsPanel = slotEnv.contains(rhs);
-                  int64_t F =
-                      panelFeat.lookup(lhsPanel ? lhs : rhs);
-                  if (lhsPanel && rhsPanel) {
-                    makeOp("vec_binary",
-                           {dst, slotEnv.lookup(lhs), slotEnv.lookup(rhs),
-                            cI64(M * F)},
-                           {}, {b.getNamedAttr("op", b.getStringAttr(opKind))});
-                  } else {
-                    Value pVal = lhsPanel ? lhs : rhs;
-                    Value spVal =
-                        intentdsl::dsa::panelSource(lhsPanel ? rhs : lhs);
-                    Value pSlot = slotEnv.lookup(pVal);
-                    bool revSub = (opKind == "sub" && !lhsPanel);
-                    auto emitOne = [&](Value dP, Value sP, Value sc, int64_t n) {
-                      if (revSub) {
-                        makeOp("vec_scalar", {dP, sP, cF32(-1.0f), cI64(n)}, {},
-                               {b.getNamedAttr("op", b.getStringAttr("mul"))});
-                        makeOp("vec_scalar", {dP, dP, sc, cI64(n)}, {},
-                               {b.getNamedAttr("op", b.getStringAttr("add"))});
-                      } else {
-                        makeOp("vec_scalar", {dP, sP, sc, cI64(n)}, {},
-                               {b.getNamedAttr("op", b.getStringAttr(opKind))});
-                      }
-                    };
-                    if (ownerScalars.contains(spVal)) {
-                      Value osBuf = slotEnv.lookup(spVal);
-                      forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
-                        emitOne(makeAddr(dst, {r}, {cI64(F)}, 1),
-                                makeAddr(pSlot, {r}, {cI64(F)}, 1),
-                                loadAt(osBuf, r), F);
-                      });
-                    } else {
-                      emitOne(dst, pSlot, scalarEnv.lookup(spVal), M * F);
-                    }
-                  }
-                  sync("compute");
-                  slotEnv[op.getResult(0)] = dst;
-                  panelFeat[op.getResult(0)] = F;
                   continue;
                 }
 
@@ -4673,19 +4603,8 @@ struct OrderedLowerer {
                       scalar[index] = loadAt(ptr, k);
                   storeAt(dst, k, lowerScalarExpr(*op, scalar));
                 });
-              } else {
-                auto apply = b.create<FilterApplyOp>(
-                    op->getLoc(), dst, count, full ? b.getUnitAttr() : UnitAttr{},
-                    inputs);
-                OpBuilder::InsertionGuard guard(b);
-                Block *body = b.createBlock(&apply.getBody());
-                IRMapping args;
-                for (Value operand : op->getOperands())
-                  args.map(operand, body->addArgument(operand.getType(), op->getLoc()));
-                auto *scalar = b.clone(*op, args);
-                scalar->removeAttr("dsa.filter_offset");
-                scalar->removeAttr("dsa.filter_element");
-              }
+              } else
+                emitLocalApply(b, *op, dst, count, full, inputs);
               return mapped[v] = dst;
             };
             emit(emit, element->getResult(0));
