@@ -799,7 +799,7 @@ TerminalPrinter rowPrinter() {
                }
                auto acc = view.operand(0).str(), lhs = view.operand(1).str(),
                     flt = view.operand(2).str(), accum = view.operand(3).str();
-               std::string ptrTy = ctype(element);
+               std::string ptrTy = element.isBF16() ? "bfloat16_t" : ctype(element);
                c.line("if (" + accum + ") __bang_conv_partial(" + acc + ", (" +
                       ptrTy + " *)" + lhs + ", (" + ptrTy + " *)" + flt +
                       ", " + acc + ", " + bk + ", " + bm +
