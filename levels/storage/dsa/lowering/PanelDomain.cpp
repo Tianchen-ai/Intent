@@ -1,0 +1,260 @@
+#include "PanelTiling.h"
+
+namespace intentdsl::dsa::panel {
+Value PanelTiling::prefixLimit(Strip &s, Value stop) {
+  if (!s.tiles->hasAttr("dsa.trim_prefix"))
+    return stop;
+  Value cut = min(stop, add(rowBase, cI64(M)));
+  auto it = finiteSuffix.find(s.tiles);
+  if (it == finiteSuffix.end())
+    return cut;
+  Value finite = cI1(true);
+  for (auto &foot : it->second) {
+    int axis = foot.prefix.size();
+    int64_t width = dimAttr(foot.source, "block.shape", axis + 1);
+    Type elem = cast<MemRefType>(foot.source.getType()).getElementType();
+    Value panel = nramPtr(padding, cI64(0), elem);
+    SmallVector<Value> coords, strides;
+    for (auto [a, v] : llvm::enumerate(foot.prefix)) {
+      coords.push_back(toI64(at(v, nullptr, cI64(0), cI64(0), cI64(0))));
+      strides.push_back(cI64(dimAttr(foot.source, "block.strides", a)));
+    }
+    coords.push_back(cut);
+    strides.push_back(cI64(width));
+    Value base = makeAddr(foot.source, coords, strides);
+    Value count = mul(sub(stop, cut), cI64(width));
+    int64_t chunk = M * S;
+    auto check = forLoopCarry(
+        cI64(0), count, cI64(chunk), finite, [&](Value i, ValueRange state) {
+          auto live = min(cI64(chunk), sub(count, i));
+          ifThen(lt(live, cI64(chunk)), [&] {
+            fillVec(panel, cI64(chunk),
+                    b.create<arith::ConstantOp>(loc, b.getZeroAttr(elem)));
+            fence(FenceScope::Compute);
+          });
+          transfer(panel, offset(base, i), live);
+          fence(FenceScope::Transfer);
+          Value ok = b.create<FinitePanelOp>(loc, b.getI1Type(), panel,
+                                             magScratch, cI64(chunk));
+          b.create<scf::YieldOp>(
+              loc, b.create<arith::AndIOp>(loc, ok, state.front()).getResult());
+        });
+    finite = check.getResult(0);
+  }
+  return b.create<arith::SelectOp>(loc, finite, cut, stop);
+}
+void PanelTiling::geometry(Strip &s) {
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(s.tiles);
+  auto extent =
+      s.tiles->getAttrOfType<IntegerAttr>("dsa.strip_extent").getInt();
+  Value limit = cI64(extent), zero = cI64(0), latest = zero, earliest = limit;
+  if (s.tiles->hasAttr("dsa.paged_bounds")) {
+    s.lower = toI64(at(s.lower, nullptr, zero, zero, zero));
+    s.upper = toI64(at(s.upper, nullptr, zero, zero, zero));
+  } else if (s.window) {
+    auto lo = s.lower, hi = s.upper;
+    s.lower = nramPtr(
+        storage,
+        cI64(layout().getAs<IntegerAttr>("lower_bound_offset").getInt()),
+        b.getI64Type());
+    s.upper = nramPtr(
+        storage,
+        cI64(layout().getAs<IntegerAttr>("upper_bound_offset").getInt()),
+        b.getI64Type());
+    auto span = forLoopCarry(
+        zero, cI64(M), cI64(1), {limit, zero, zero, limit},
+        [&](Value r, ValueRange a) {
+          Value begin = max(zero, toI64(at(lo, nullptr, r, zero, zero)));
+          Value end = min(limit, toI64(at(hi, nullptr, r, zero, zero)));
+          storeAt(s.lower, r, begin);
+          storeAt(s.upper, r, end);
+          b.create<scf::YieldOp>(loc,
+                                 ValueRange{min(a[0], begin), max(a[1], end),
+                                            max(a[2], begin), min(a[3], end)});
+        });
+    latest = span.getResult(2);
+    earliest = span.getResult(3);
+    fence(FenceScope::All);
+    s.tiles.getLowerBoundMutable().assign(toIdx(mul(
+        b.create<arith::DivSIOp>(loc, span.getResult(0), cI64(S)), cI64(S))));
+    Value stop = span.getResult(1);
+    stop = prefixLimit(s, stop);
+    s.tiles.getUpperBoundMutable().assign(toIdx(stop));
+  } else if (s.tiles->hasAttr("dsa.trim_prefix")) {
+    s.tiles.getUpperBoundMutable().assign(toIdx(prefixLimit(s, limit)));
+  }
+  b.setInsertionPointToStart(s.tiles.getBody());
+  s.start = toI64(s.tiles.getInductionVar());
+  s.count =
+      min(cI64(S),
+          sub(s.tiles->hasAttr("dsa.paged_bounds") ? s.upper : limit, s.start));
+  s.full =
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, s.count, cI64(S));
+  if (s.window) {
+    Value covered = b.create<arith::AndIOp>(
+        loc,
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle, latest,
+                                s.start),
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
+                                add(s.start, cI64(S)), earliest));
+    s.full = b.create<arith::AndIOp>(loc, s.full, covered);
+  }
+}
+
+namespace {
+struct IntervalSelect : OpRewritePattern<arith::SelectOp> {
+  IntervalSelect(MLIRContext *ctx, PanelTiling &t)
+      : OpRewritePattern(ctx, 3), t(t) {}
+  LogicalResult matchAndRewrite(arith::SelectOp op,
+                                PatternRewriter &rw) const override {
+    auto *s = t.stripFor(op);
+    auto src = t.tile(op.getTrueValue());
+    Value pad = op.getFalseValue();
+    if (!s || !op->hasAttr("dsa.member_offsets") || !src ||
+        !pad.getDefiningOp<arith::ConstantOp>())
+      return failure();
+    SmallVector<std::pair<arith::CmpIPredicate, Value>> bounds;
+    auto interval = [&](auto &self, Value mask) -> bool {
+      if (auto both = mask.getDefiningOp<arith::AndIOp>())
+        return self(self, both.getLhs()) && self(self, both.getRhs());
+      auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+      if (!cmp)
+        return false;
+      auto pred = cmp.getPredicate();
+      Value rhs = cmp.getRhs();
+      if (cmp.getLhs() != s->points.getInductionVar()) {
+        if (rhs != s->points.getInductionVar())
+          return false;
+        rhs = cmp.getLhs();
+        switch (pred) {
+        case arith::CmpIPredicate::slt:
+          pred = arith::CmpIPredicate::sgt;
+          break;
+        case arith::CmpIPredicate::sle:
+          pred = arith::CmpIPredicate::sge;
+          break;
+        case arith::CmpIPredicate::sgt:
+          pred = arith::CmpIPredicate::slt;
+          break;
+        case arith::CmpIPredicate::sge:
+          pred = arith::CmpIPredicate::sle;
+          break;
+        default:
+          return false;
+        }
+      }
+      if (t.varies(rhs, s, false) || (pred != arith::CmpIPredicate::slt &&
+                                      pred != arith::CmpIPredicate::sle &&
+                                      pred != arith::CmpIPredicate::sgt &&
+                                      pred != arith::CmpIPredicate::sge))
+        return false;
+      bounds.emplace_back(pred, rhs);
+      return true;
+    };
+    if (!interval(interval, op.getCondition()))
+      return failure();
+    OpBuilder::InsertionGuard guard(t.b);
+    auto limits = [&](Value row) {
+      Value lo = s->start, end = t.add(s->start, t.cI64(t.S)), hi = end;
+      for (auto [pred, rhs] : bounds) {
+        Value x = t.toI64(t.at(rhs, s, row, t.cI64(0), t.cI64(0)));
+        if (pred == arith::CmpIPredicate::sgt ||
+            pred == arith::CmpIPredicate::sle)
+          x = t.add(t.min(x, t.sub(end, t.cI64(1))), t.cI64(1));
+        if (pred == arith::CmpIPredicate::slt ||
+            pred == arith::CmpIPredicate::sle)
+          hi = t.min(hi, x);
+        else
+          lo = t.max(lo, x);
+      }
+      return std::pair{lo, hi};
+    };
+    t.b.setInsertionPoint(op);
+    auto dst = t.destination(op, s);
+    Value whole;
+    if (op->hasAttr("dsa.prefix_restricted")) {
+      whole = t.b.create<arith::CmpIOp>(op.getLoc(), arith::CmpIPredicate::sle,
+                                        t.add(s->start, t.cI64(t.S)),
+                                        t.add(t.rowBase, t.cI64(1)));
+    } else {
+      // Bound producers may belong to this strip. Keep the test here; LICM
+      // can move independent pure bound computations out of the SCF loop.
+      auto all = t.forLoopCarry(
+          t.cI64(0), t.cI64(t.M), t.cI64(1), t.cI1(true),
+          [&](Value r, ValueRange iter) {
+            auto [lo, hi] = limits(r);
+            auto cmp = [&](Value a, Value b) {
+              return t.b.create<arith::CmpIOp>(op.getLoc(),
+                                               arith::CmpIPredicate::sle, a, b);
+            };
+            Value ok = t.b.create<arith::AndIOp>(
+                op.getLoc(), cmp(lo, s->start),
+                cmp(t.add(s->start, t.cI64(t.S)), hi));
+            t.b.create<scf::YieldOp>(
+                op.getLoc(),
+                t.b.create<arith::AndIOp>(op.getLoc(), ok, iter.front())
+                    .getResult());
+          });
+      whole = all.getResult(0);
+    }
+    t.ifThenElse(
+        whole, {},
+        [&] {
+          t.transfer(dst.buffer, src->buffer, t.cI64(t.M * t.S));
+          t.fence(FenceScope::Transfer);
+        },
+        [&] {
+          t.fillVec(dst.buffer, t.cI64(t.M * t.S), pad);
+          t.fence(FenceScope::Compute);
+          t.forLoop(t.cI64(0), t.cI64(t.M), t.cI64(1), [&](Value row) {
+            auto [lo, hi] = limits(row);
+            lo = t.max(s->start, lo);
+            hi = t.min(t.add(s->start, t.cI64(t.S)), hi);
+            t.ifThen(t.lt(lo, hi), [&] {
+              auto at = t.add(t.mul(row, t.cI64(t.S)), t.sub(lo, s->start));
+              t.transfer(t.offset(dst.buffer, at), t.offset(src->buffer, at),
+                         t.sub(hi, lo));
+            });
+          });
+          t.fence(FenceScope::Transfer);
+        });
+    t.publish(op, dst, rw);
+    return success();
+  }
+  PanelTiling &t;
+};
+struct StripCoordinates : OpRewritePattern<arith::SIToFPOp> {
+  StripCoordinates(MLIRContext *ctx, PanelTiling &t)
+      : OpRewritePattern(ctx, 2), t(t) {}
+  LogicalResult matchAndRewrite(arith::SIToFPOp op,
+                                PatternRewriter &rw) const override {
+    auto *s = t.stripFor(op);
+    if (!s || !t.iota || !op->hasAttr("dsa.member_offsets") ||
+        s->tiles->getAttrOfType<IntegerAttr>("dsa.strip_extent").getInt() >
+            (1 << 24))
+      return failure();
+    Value index = op.getIn();
+    if (auto cast = index.getDefiningOp<arith::IndexCastOp>())
+      index = cast.getIn();
+    if (index != s->points.getInductionVar())
+      return failure();
+    OpBuilder::InsertionGuard g(t.b);
+    t.b.setInsertionPoint(op);
+    auto dst = t.destination(op, s);
+    auto base =
+        t.b.create<arith::SIToFPOp>(op.getLoc(), op.getType(), s->start);
+    t.addStrip(dst.buffer, t.iota, base, t.cI64(t.M * t.S));
+    t.fence(FenceScope::Compute);
+    t.publish(op, dst, rw);
+    return success();
+  }
+  PanelTiling &t;
+};
+} // namespace
+
+void populateDomainPatterns(RewritePatternSet &patterns, PanelTiling &tiling) {
+  patterns.add<IntervalSelect, StripCoordinates>(patterns.getContext(), tiling);
+}
+
+} // namespace intentdsl::dsa::panel

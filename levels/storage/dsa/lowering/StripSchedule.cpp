@@ -65,13 +65,15 @@ LogicalResult stripMineOwnerLoops(Operation &space) {
     LoopLikeOpInterface loop = cast<LoopLikeOpInterface>(op);
     // A resident value has a storage lifetime in the strip. Move only
     // speculatable scalar SSA computations across that allocation scope.
-    moveLoopInvariantCode(loop.getLoopRegions(),
+    moveLoopInvariantCode(
+        loop.getLoopRegions(),
         [&](Value v, Region *) { return loop.isDefinedOutsideOfLoop(v); },
         [](Operation *op, Region *) {
           return op->getNumResults() == 1 &&
                  op->getResult(0).getType().isIntOrIndexOrFloat() &&
                  !op->hasAttr("dsa.member_offsets") && isPure(op);
-        }, [&](Operation *invariant, Region *) { loop.moveOutOfLoop(invariant); });
+        },
+        [&](Operation *invariant, Region *) { loop.moveOutOfLoop(invariant); });
   }
   RewritePatternSet patterns(space.getContext());
   patterns.add<StripMine>(space.getContext(), span.getInt());
@@ -87,8 +89,6 @@ LogicalResult stripMineOwnerLoops(Operation &space) {
       return op.emitError("loop was not strip-mined");
   return success();
 }
-
-
 
 LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
                             unsigned ownerAxis, bool install) {
@@ -161,8 +161,10 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
                                              : comb->getOperand(0);
     if (!isa<RankedTensorType>(iterV.getType())) {
       if (auto neutral = arith::getNeutralElement(comb)) {
-        if (install) comb->setAttr("dsa.inactive_value", *neutral);
-        if (comb->getAttr("dsa.inactive_value") != *neutral) return failure();
+        if (install)
+          comb->setAttr("dsa.inactive_value", *neutral);
+        if (comb->getAttr("dsa.inactive_value") != *neutral)
+          return failure();
       }
       Value pad = prefixPadding(rhs);
       if (!((isa<arith::MaxNumFOp>(comb) && isNegInfVal(pad)) ||
@@ -171,30 +173,39 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
     } else if (auto mul = rhs.getDefiningOp<arith::MulFOp>();
                mul && isa<arith::AddFOp>(comb)) {
       bool okW = false;
-      for (auto [i,u] : llvm::enumerate(mul->getOperands())) {
+      for (auto [i, u] : llvm::enumerate(mul->getOperands())) {
         Value base = panelSource(u);
         if (auto tr = base.getDefiningOp<arith::TruncFOp>()) {
           Value pad = prefixPadding(tr.getIn());
-          if (!pad || !isZeroVal(pad)) continue;
+          if (!pad || !isZeroVal(pad))
+            continue;
           // Zero annihilates a floating product only with a finite partner.
           // Bind a checkable contiguous footprint to the trimming decision.
-          auto read=panelSource(mul->getOperand(1-i)).getDefiningOp<iblock::OrderedSliceRead>();
-          if (!read || read.getIndices().empty() || read.getIndices().back()!=loop.getInductionVar() ||
-              read->hasAttr("dsa.panel_paged")) continue;
-          auto arg=dyn_cast<BlockArgument>(read.getView());
-          if (!arg || arg.getOwner()!=&fn.front())continue;
-          auto type=cast<MemRefType>(arg.getType());
-          int rank=type.getRank();
-          if(rank<2 || read.getAxis()!=rank-1 || type.getElementTypeBitWidth()!=16 ||
-             dimAttr(arg,"block.strides",rank-1)!=1 ||
-             dimAttr(arg,"block.strides",rank-2)!=dimAttr(arg,"block.shape",rank-1))continue;
+          auto read = panelSource(mul->getOperand(1 - i))
+                          .getDefiningOp<iblock::OrderedSliceRead>();
+          if (!read || read.getIndices().empty() ||
+              read.getIndices().back() != loop.getInductionVar() ||
+              read->hasAttr("dsa.panel_paged"))
+            continue;
+          auto arg = dyn_cast<BlockArgument>(read.getView());
+          if (!arg || arg.getOwner() != &fn.front())
+            continue;
+          auto type = cast<MemRefType>(arg.getType());
+          int rank = type.getRank();
+          if (rank < 2 || read.getAxis() != rank - 1 ||
+              type.getElementTypeBitWidth() != 16 ||
+              dimAttr(arg, "block.strides", rank - 1) != 1 ||
+              dimAttr(arg, "block.strides", rank - 2) !=
+                  dimAttr(arg, "block.shape", rank - 1))
+            continue;
           Value owner = loop->getBlock()->getArgument(ownerAxis);
           if (!llvm::all_of(read.getIndices().drop_back(), [&](Value index) {
                 return loop.isDefinedOutsideOfLoop(index) &&
                        !ownerValueDependsOn(index, owner);
               }))
             continue;
-          finite.insert(read);okW=true;
+          finite.insert(read);
+          okW = true;
         }
       }
       if (!okW)
@@ -209,8 +220,11 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
       op->setAttr(key, v);
     return op->getAttr(key) == v;
   };
-  for (Operation &op:loop.getBody()->without_terminator())
-    if(!field(&op,"dsa.prefix_requires_finite",trimEmptyPrefix && finite.contains(&op)?b.getUnitAttr():UnitAttr{}))return failure();
+  for (Operation &op : loop.getBody()->without_terminator())
+    if (!field(&op, "dsa.prefix_requires_finite",
+               trimEmptyPrefix && finite.contains(&op) ? b.getUnitAttr()
+                                                       : UnitAttr{}))
+      return failure();
   if (!field(loop, "dsa.strip_extent", b.getI64IntegerAttr(K)) ||
       !field(loop, "dsa.paged_bounds", paged ? b.getUnitAttr() : UnitAttr{}) ||
       !field(loop, "dsa.window_bounds",
