@@ -24,6 +24,7 @@
 #include <set>
 
 namespace CI_UNIT_NAMESPACE {
+mlir::LogicalResult lowerOwnerFragments(mlir::func::FuncOp);
 using namespace mlir;
 using namespace compilerinfra;
 void legalize(OpPassManager &, const TargetProfile &);
@@ -280,6 +281,7 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
       auto *om = profile.services.get<intentdsl::block::OwnerMachine>();
       intentdsl::block::expandOwnerProgram(fn, "exits/triton",
                                            tritonOwnerViews(om));
+      if (failed(lowerOwnerFragments(fn))) return signalPassFailure();
     } else {
       auto mt = profile.services.get<intentdsl::block::MatrixTarget>();
       intentdsl::block::expandMatrixProgram(

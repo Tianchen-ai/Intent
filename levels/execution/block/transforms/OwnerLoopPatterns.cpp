@@ -1,3 +1,4 @@
+#include "llvm/Support/SaveAndRestore.h"
 #include "OwnerTiles.h"
 #include "mlir/Rewrite/PatternApplicator.h"
 
@@ -92,6 +93,7 @@ LogicalResult OwnerTiles::rewriteOwnerStrip(scf::ForOp source, Values &env,
   if (!source->hasAttr("block.member_strip") &&
       !source->hasAttr("block.contribution_width"))
     return failure();
+  llvm::SaveAndRestore<bool> fragments(blockFragments, true);
   PatternRewriter rw(fn.getContext());
   rw.setInsertionPoint(source);
   bool replay = source->getParentOp() != &space;

@@ -28,6 +28,7 @@
 
 #include "Dialect.h.inc"
 namespace CI_UNIT_NAMESPACE {
+mlir::LogicalResult lowerOwnerFragments(mlir::func::FuncOp);
 mlir::Value scaledPanels(intentdsl::block::Tiles &,intentdsl::block::MatrixAccess &);
 using namespace mlir;
 using namespace compilerinfra;
@@ -687,6 +688,7 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
       auto *om = profile.services.get<intentdsl::block::OwnerMachine>();
       intentdsl::block::expandOwnerProgram(fn, "exits/cutile",
                                            nativeOwnerViews(om));
+      if (failed(lowerOwnerFragments(fn))) return signalPassFailure();
     }
     else if(intentdsl::kir::matrixDomain(fn)){
       intentdsl::block::MatrixAccess p(fn);

@@ -1,4 +1,5 @@
 #pragma once
+#include "intentdsl/levels/execution/block/ir/RegisterTiles.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/execution/block/ir/MatrixAccess.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -13,6 +14,7 @@ struct Tiles {
   Location loc;
   func::FuncOp fn;
   Operation *program;
+  bool blockFragments = false;
   Operation *sourceDot = nullptr;
   StringRef dialect, unit;
   std::string symbol(StringRef name) const {
@@ -58,6 +60,7 @@ struct Tiles {
   Value like(Value v, Type type, int axis = -1) {
     if (type == v.getType())
       return v;
+    if(blockFragments)return fragment::broadcast(b,loc,type,v,axis);
     return op("tile_broadcast", v, type,
               {b.getNamedAttr("axis", b.getI64IntegerAttr(axis))})
         ->getResult(0);
@@ -74,6 +77,7 @@ struct Tiles {
         ->getResult(0);
   }
   Value lanes(int64_t n) {
+    if(blockFragments)return fragment::axis(b,loc,shaped({n},b.getI64Type()));
     return op("tile_axis", {}, shaped({n}, b.getI64Type()))->getResult(0);
   }
   Value stepped(Value first, int64_t n) {
@@ -92,6 +96,7 @@ struct Tiles {
     llvm::append_range(args, coordinates);
     auto strides = fn.getArgAttr(cast<BlockArgument>(base).getArgNumber(),
                                  "block.strides");
+    if(blockFragments)return fragment::address(b,loc,shaped(dims,b.getI64Type()),base,coordinates,projection,cast<DenseI64ArrayAttr>(strides));
     return op("tile_address", args, shaped(dims, b.getI64Type()),
               {b.getNamedAttr("projection", b.getDenseI64ArrayAttr(projection)),
                b.getNamedAttr("strides", strides),
@@ -105,12 +110,14 @@ struct Tiles {
     auto t = cast<MemRefType>(base.getType()).getElementType();
     if (auto s = dyn_cast<RankedTensorType>(addr.getType()))
       t = s.clone(t);
+    if(blockFragments)return fragment::read(b,loc,t,base,addr,mask);
     return op("tile_read", args, t)->getResult(0);
   }
   void write(Value base, Value addr, Value val, Value mask = {}) {
     SmallVector<Value> args{base, addr, val};
     if (mask)
       args.push_back(mask);
+    if(blockFragments)return fragment::write(b,loc,base,addr,val,mask);
     op("tile_write", args);
   }
   void atomicAdd(Value base, Value addr, Value val, Value mask = {}) {
@@ -212,6 +219,7 @@ struct Tiles {
     SmallVector<Value> args{a, rhs};
     if (acc)
       args.push_back(acc);
+    if(blockFragments)return fragment::dot(b,loc,t,a,rhs,acc,trans);
     return op("tile_dot", args, t,
               {b.getNamedAttr("transpose_rhs", b.getBoolAttr(trans)),
                b.getNamedAttr("ci.implementation",
@@ -222,6 +230,7 @@ struct Tiles {
     auto t = cast<RankedTensorType>(input.getType());
     SmallVector<int64_t> dims(t.getShape());
     dims.erase(dims.begin() + axis);
+    if(blockFragments)return fragment::reduce(b,loc,shaped(dims,t.getElementType()),input,algebra,axis);
     return op("tile_reduce", input, shaped(dims, t.getElementType()),
               {b.getNamedAttr("algebra", b.getStringAttr(algebra)),
                b.getNamedAttr("axis", b.getI64IntegerAttr(axis)),

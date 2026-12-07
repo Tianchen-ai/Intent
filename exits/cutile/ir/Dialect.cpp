@@ -19,6 +19,9 @@
 #include "Ops.h.inc"
 #define GET_OP_CLASSES
 #include "Ops.cpp.inc"
+#include "intentdsl/levels/execution/block/ir/ConvertRegisterTile.h"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace {
 using namespace mlir;
@@ -445,5 +448,26 @@ void intentdsl::cutile::TileSource::initialize() {
 namespace CI_UNIT_NAMESPACE {
 void registerIR(mlir::DialectRegistry &r) {
   r.insert<intentdsl::cutile::TileSource>();
+}
+} // namespace CI_UNIT_NAMESPACE
+
+namespace CI_UNIT_NAMESPACE {
+mlir::LogicalResult lowerOwnerFragments(mlir::func::FuncOp fn) {
+  auto *ctx=fn.getContext();
+  mlir::RewritePatternSet patterns(ctx);
+  mlir::ConversionTarget target(*ctx);
+  target.markUnknownOpDynamicallyLegal([](mlir::Operation *) {return true;});
+  namespace src=intentdsl::iblock;
+  namespace dst=intentdsl::cutile;
+  using intentdsl::block::ConvertRegisterTile;
+  target.addIllegalOp<src::TileAddr, src::TileRead, src::TileWrite, src::TileAxis, src::TileBroadcast, src::TileDot, src::TileReduce>();
+  patterns.add<ConvertRegisterTile<src::TileAddr,dst::TileAddr>>(ctx);
+  patterns.add<ConvertRegisterTile<src::TileRead,dst::TileRead>>(ctx);
+  patterns.add<ConvertRegisterTile<src::TileWrite,dst::TileWrite>>(ctx);
+  patterns.add<ConvertRegisterTile<src::TileAxis,dst::TileAxis>>(ctx);
+  patterns.add<ConvertRegisterTile<src::TileBroadcast,dst::TileBroadcast>>(ctx);
+  patterns.add<ConvertRegisterTile<src::TileDot,dst::TileDot>>(ctx,"exits/cutile::native-dot");
+  patterns.add<ConvertRegisterTile<src::TileReduce,dst::TileReduce>>(ctx,"exits/cutile::row-collective");
+  return mlir::applyPartialConversion(fn,target,std::move(patterns));
 }
 } // namespace CI_UNIT_NAMESPACE

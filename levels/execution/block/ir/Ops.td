@@ -254,3 +254,6 @@ defm Ordered : OrderedOwners<Iblock_Dialect>;
 include "intentdsl/levels/execution/block/ir/ScaleDispatch.td"
 defm Scale : ScaleDispatch<Iblock_Dialect>;
 defm MatrixPanel : MatrixPanelLoop<Iblock_Dialect>;
+
+class TileInstruction<string mnemonic, list<Trait> traits = []> : Inst<mnemonic,traits>;
+include "intentdsl/levels/execution/block/ir/MemberTileInstructions.td"

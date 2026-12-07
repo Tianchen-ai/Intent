@@ -1,10 +1,11 @@
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
 #include "OwnerTiles.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 namespace intentdsl::block {
 void expandOwnerProgram(func::FuncOp fn, StringRef unit, OwnerAccess access) {
   fn.getContext()
-      ->loadDialect<arith::ArithDialect, scf::SCFDialect, math::MathDialect>();
+      ->loadDialect<iblock::IblockDialect, arith::ArithDialect, scf::SCFDialect, math::MathDialect>();
   auto &root = fn.front().front();
   if (intentdsl::kir::orderedOwners(fn)) {
     if (root.hasAttr("block.column_fold"))
