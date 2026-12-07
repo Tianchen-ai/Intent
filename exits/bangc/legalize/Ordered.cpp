@@ -951,6 +951,7 @@ struct OrderedLowerer {
                     Value dst = slotAt(&op, 0, type.isIndex() ? Type(b.getI64Type())
                                                               : type);
                     emitLocalApply(b, op, dst, cI64(M), false, inputs, indexed);
+                    sync("compute");
                     slotEnv[result] = dst;
                     ownerScalars.insert(result);
                     continue;

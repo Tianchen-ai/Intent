@@ -125,7 +125,6 @@ struct LocalElementwise : OpConversionPattern<LocalApplyOp> {
                                 ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
     Block &source = op.getBody().front();
-    rewriter.create<SyncOp>(loc, "all");
     Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
     Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
     Value lanes = rewriter.create<arith::IndexCastOp>(
@@ -153,7 +152,6 @@ struct LocalElementwise : OpConversionPattern<LocalApplyOp> {
           b.create<StoreScalarOp>(loc, operands.getOutput(), lane, result);
           b.create<scf::YieldOp>(loc);
         });
-    rewriter.create<SyncOp>(loc, "all");
     rewriter.eraseOp(op);
     return success();
   }
