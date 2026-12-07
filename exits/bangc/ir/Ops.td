@@ -58,6 +58,19 @@ def WramConvOp : BangcOp<"wram_conv",
                        I64Attr:$bk, StrAttr:$mode);
 }
 
+// Compute one bank of a contraction. The schedule supplies both the NRAM
+// panel and its staged WRAM view. The NRAM operands also define the scalar
+// implementation.
+def PanelContractOp : BangcOp<"panel_contract"> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$output,
+                       Arg<AnyMemRef, "", [MemRead]>:$lhs,
+                       Arg<AnyMemRef, "", [MemRead]>:$rhs,
+                       Arg<AnyMemRef, "", [MemRead]>:$filter,
+                       I64Attr:$rows, I64Attr:$columns, I64Attr:$depth,
+                       BoolAttr:$accumulate, UnitAttr:$guarded);
+  let hasVerifier = 1;
+}
+
 def CycleMulOp : BangcOp<"cycle_mul",
                          [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, AnyMemRef:$cycle,

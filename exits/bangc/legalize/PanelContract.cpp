@@ -1,0 +1,137 @@
+#include "Rows.h"
+#include "intentdsl/exits/bangc/ir/Dialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Transforms/DialectConversion.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
+namespace CI_UNIT_NAMESPACE {
+using namespace compilerinfra;
+using namespace mlir;
+using namespace intentdsl::bangc_src;
+
+namespace {
+struct WramPanelContract : OpConversionPattern<PanelContractOp> {
+  WramPanelContract(TypeConverter &converter, MLIRContext *context,
+                    const TargetProfile &profile)
+      : OpConversionPattern(converter, context, 2), profile(profile) {}
+
+  LogicalResult matchAndRewrite(PanelContractOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (op.getColumns() != 64)
+      return b.notifyMatchFailure(op, "matrix unit requires a 64-column WRAM bank");
+    Type element = cast<MemRefType>(args.getLhs().getType()).getElementType();
+    StringRef mode = element.isF16() ? "f16" : element.isBF16() ? "bf16" : "f32";
+    auto impl = ("exits/bangc::wram-conv-" + mode).str();
+    if (auto error = profile.checkImplementation(impl))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    const auto loc = op.getLoc();
+    Value accumulate = b.create<arith::ConstantIntOp>(loc, op.getAccumulate(), 1);
+    auto conv = b.create<WramConvOp>(
+        loc, ValueRange{args.getOutput(), args.getLhs(), args.getFilter(), accumulate},
+        op.getRowsAttr(), op.getColumnsAttr(), op.getDepthAttr(),
+        b.getStringAttr(mode));
+    conv->setAttr("ci.implementation", b.getStringAttr(impl));
+    if (op.getGuarded())
+      conv->setAttr("bangc.guarded_bf16_window", b.getBoolAttr(true));
+    b.eraseOp(op);
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+
+struct ScalarPanelContract : OpConversionPattern<PanelContractOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(PanelContractOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Location loc = op.getLoc();
+    Type element = cast<MemRefType>(args.getLhs().getType()).getElementType();
+    auto f32 = b.getF32Type();
+    auto i64 = b.getI64Type();
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value rows = b.create<arith::ConstantIndexOp>(loc, op.getRows());
+    Value columns = b.create<arith::ConstantIndexOp>(loc, op.getColumns());
+    Value depth = b.create<arith::ConstantIndexOp>(loc, op.getDepth());
+    auto linear = [&](OpBuilder &builder, Value i, Value stride, Value j) {
+      Value base = builder.create<arith::MulIOp>(loc, i, stride);
+      Value index = builder.create<arith::AddIOp>(loc, base, j);
+      return builder.create<arith::IndexCastOp>(loc, i64, index).getResult();
+    };
+    auto load = [&](OpBuilder &builder, Value ptr, Value index) -> Value {
+      Value raw = builder.create<LoadScalarOp>(loc, element, ptr, index);
+      if (element.isF32())
+        return raw;
+      if (element.isF16())
+        return builder.create<arith::ExtFOp>(loc, f32, raw);
+      Value bits = builder.create<arith::BitcastOp>(loc, builder.getIntegerType(16),
+                                                   raw);
+      Value word = builder.create<arith::ExtUIOp>(loc, builder.getI32Type(), bits);
+      Value shift = builder.create<arith::ConstantIntOp>(loc, 16, 32);
+      Value shifted = builder.create<arith::ShLIOp>(loc, word, shift);
+      return builder.create<arith::BitcastOp>(loc, f32, shifted);
+    };
+    auto loop = [&](OpBuilder &builder, Value end, auto body) {
+      builder.create<scf::ForOp>(loc, zero, end, one, ValueRange{},
+          [&](OpBuilder &nested, Location loc, Value iv, ValueRange) {
+            body(nested, iv);
+            nested.create<scf::YieldOp>(loc);
+          });
+    };
+    loop(b, rows, [&](OpBuilder &rowBuilder, Value r) {
+      loop(rowBuilder, columns, [&](OpBuilder &colBuilder, Value c) {
+        Value out = linear(colBuilder, r, columns, c);
+        if (!op.getAccumulate()) {
+          Value initial = colBuilder.create<arith::ConstantFloatOp>(
+              loc, llvm::APFloat(0.0f), f32);
+          colBuilder.create<StoreScalarOp>(loc, args.getOutput(), out, initial);
+        }
+        loop(colBuilder, depth, [&](OpBuilder &inner, Value k) {
+          Value l = load(inner, args.getLhs(), linear(inner, r, depth, k));
+          Value right = load(inner, args.getRhs(), linear(inner, c, depth, k));
+          Value acc = inner.create<LoadScalarOp>(loc, f32, args.getOutput(), out);
+          Value term = inner.create<arith::MulFOp>(loc, l, right);
+          Value sum = inner.create<arith::AddFOp>(loc, acc, term);
+          inner.create<StoreScalarOp>(loc, args.getOutput(), out, sum);
+        });
+      });
+    });
+    b.eraseOp(op);
+    return success();
+  }
+};
+} // namespace
+
+void emitPanelContract(OpBuilder &b, Location loc, Value output, Value lhs,
+                       Value rhs, Value filter, int64_t rows, int64_t columns,
+                       int64_t depth, bool accumulate, bool guarded) {
+  b.create<PanelContractOp>(loc, output, lhs, rhs, filter,
+                            b.getI64IntegerAttr(rows), b.getI64IntegerAttr(columns),
+                            b.getI64IntegerAttr(depth), b.getBoolAttr(accumulate),
+                            guarded ? b.getUnitAttr() : UnitAttr{});
+}
+
+void panelContractPatterns(Unit &u, DialectGate &gate) {
+  std::string root = PanelContractOp::getOperationName().str();
+  gate.illegalOps.insert(root);
+  u.patterns.push_back(
+      {{"panel-matrix-unit", "bangc@callable", PatternKind::Conversion, {root},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &profile) {
+          patterns.add<WramPanelContract>(*converter, patterns.getContext(), profile);
+        }},
+       COMPILERINFRA_SOURCE});
+  u.patterns.push_back(
+      {{"panel-scalar-product", "bangc@callable", PatternKind::Conversion, {root},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &) {
+          patterns.add<ScalarPanelContract>(*converter, patterns.getContext());
+        }},
+       COMPILERINFRA_SOURCE});
+}
+} // namespace CI_UNIT_NAMESPACE

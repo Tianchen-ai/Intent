@@ -399,6 +399,23 @@ struct AddressTiledAccessModel
 };
 } // namespace
 
+LogicalResult PanelContractOp::verify() {
+  auto element = [](Value value) {
+    return cast<MemRefType>(value.getType()).getElementType();
+  };
+  Type input = element(getLhs());
+  if (!hasMemSpace(getOutput(), 1) || !element(getOutput()).isF32() ||
+      !hasMemSpace(getLhs(), 1) || !hasMemSpace(getRhs(), 1) ||
+      !hasMemSpace(getFilter(), 3) ||
+      input != element(getRhs()) || input != element(getFilter()) ||
+      !(input.isF16() || input.isBF16() || input.isF32()))
+    return emitOpError("requires matching NRAM/WRAM inputs and an f32 NRAM accumulator");
+  if (getRowsAttr().getInt() <= 0 || getColumnsAttr().getInt() <= 0 ||
+      getDepthAttr().getInt() <= 0)
+    return emitOpError("requires positive panel dimensions");
+  return success();
+}
+
 LogicalResult LocalApplyOp::verify() {
   auto localElement = [&](Value value) -> Type {
     if (hasMemSpace(value, 1))

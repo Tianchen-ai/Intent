@@ -509,6 +509,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     SmallVector<int64_t, 2> slotBytes;
   };
   SmallVector<RoleSpec, 16> roleSpecs;
+  llvm::DenseMap<Operation *, unsigned> carryDestinations;
   llvm::DenseMap<Operation *, int64_t> ownerElementwiseWidths;
   SmallVector<Operation *, 8> scratchAnchors;
   SmallVector<Operation *, 4> invLoads;
@@ -721,6 +722,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
           return false;
         yieldCombOps.insert(comb);
         outerMulOps.insert(mul.getOperation());
+        carryDestinations[mul.getOperation()] = k;
       }
     }
     for (Operation &bop : body.without_terminator()) {
@@ -774,7 +776,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
               itW->second.kind == VKind::StripWeightSplatRef &&
               itV->second.kind == VKind::StripSliceWidenRef) {
             int64_t DV = itV->second.feat;
-            roleSpecs.push_back({&bop, "strip_outer_acc", {}});
+            roleSpecs.push_back({&bop, {}, {}});
             vals[bop.getResult(0)] = {VKind::StripOuterTerm, DV};
             wramBytes =
                 std::max<int64_t>(wramBytes, 64 * std::max<int64_t>(S, pitch(DV)) * hb);
@@ -888,7 +890,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
               itK->second.kind == VKind::StripSliceWidenRef &&
               itQ->second.feat == itK->second.feat) {
             int64_t D = itQ->second.feat;
-            roleSpecs.push_back({&bop, "strip_dot", {M * S * 4}});
+            roleSpecs.push_back({&bop, {}, {M * S * 4}});
             vals[bop.getResult(0)] = {VKind::StripPanelF32, S};
             wramBytes =
                 std::max<int64_t>(wramBytes, 64 * std::max<int64_t>(pitch(D), S) * hb);
@@ -1065,7 +1067,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
       }
     }
 
-    roleSpecs.push_back({loop.getOperation(), "strip_loop", std::move(carryBytes)});
+    roleSpecs.push_back({loop.getOperation(), {}, std::move(carryBytes)});
     scratchAnchors.push_back(loop.getOperation());
     return true;
   };
@@ -1527,6 +1529,7 @@ tryPanelFold(unsigned rowAxis, int64_t M, func::FuncOp fn,
     }
   }
   res.roles = std::move(roleMap);
+  res.carryDestinations = std::move(carryDestinations);
   res.ownerElementwiseWidths = std::move(ownerElementwiseWidths);
   for (auto [logical, physical] : padded)
     res.paddedWidths.append({logical, physical});

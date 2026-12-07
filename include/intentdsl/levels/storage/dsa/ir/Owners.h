@@ -99,6 +99,7 @@ struct PanelFoldSupply {
   int64_t stripTransferBytes = 0;
   llvm::SmallVector<int64_t, 3> scratchOffsets;
   llvm::DenseMap<mlir::Operation *, llvm::StringRef> roles;
+  llvm::DenseMap<mlir::Operation *, unsigned> carryDestinations;
   llvm::DenseMap<mlir::Operation *, int64_t> ownerElementwiseWidths;
   int64_t divisionGroupRows = 1;
   llvm::SmallVector<int64_t> paddedWidths; // logical width, local row pitch

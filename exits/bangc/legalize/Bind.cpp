@@ -498,6 +498,7 @@ void bind(Unit &u) {
     ++stage;
   }
   localApplyPatterns(u, u.boundaries.back().value.gate);
+  panelContractPatterns(u, u.boundaries.back().value.gate);
   ExitImplementation exit;
   exit.capabilities = capabilities;
   exit.terminal = rowPrinter();

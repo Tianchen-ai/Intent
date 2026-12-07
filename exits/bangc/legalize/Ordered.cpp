@@ -6,18 +6,24 @@
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/JSON.h"
 #include <cmath>
 #include <limits>
 #include <set>
 #include <tuple>
+
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
@@ -591,24 +597,14 @@ struct OrderedLowerer {
                                 Value rhsFilterMajor, int64_t Kdim,
                                 int64_t Cdim, bool accumulate) {
       auto runWram = [&](bool guardedWindow) {
-        StringRef mKind = halfTy.isF32() ? "f32" : halfTy.isBF16() ? "bf16" : "f16";
-        std::string cKey = ("wram-conv-" + mKind).str();
-        auto makeConvAttrs = [&](int64_t bmVal, int64_t bnVal, int64_t bkVal) {
-          SmallVector<NamedAttribute, 5> attrs{
-              b.getNamedAttr("bm", b.getI64IntegerAttr(bmVal)),
-              b.getNamedAttr("bn", b.getI64IntegerAttr(bnVal)),
-              b.getNamedAttr("bk", b.getI64IntegerAttr(bkVal)),
-              b.getNamedAttr("mode", b.getStringAttr(mKind))};
-          if (guardedWindow && halfTy.isBF16())
-            attrs.push_back(b.getNamedAttr("bangc.guarded_bf16_window",
-                                           b.getBoolAttr(true)));
-          return attrs;
+        auto contract = [&](Value dst, Value rhs, bool carry) {
+          emitPanelContract(b, loc, dst, lhsHalf, rhs, filter,
+                            M, 64, Kdim, carry, guardedWindow);
         };
         if (Cdim == 64) {
           sync("compute");
           memcpy1D(filter, rhsFilterMajor, cI64(64 * Kdim), "NRAM2WRAM");
-          makeOp("wram_conv", {outF32, lhsHalf, filter, cI1(accumulate)}, {},
-                 makeConvAttrs(M, 64, Kdim), cKey);
+          contract(outF32, rhsFilterMajor, accumulate);
           sync("compute");
         } else if (Cdim == 32) {
           Value padNram = nramPtr(
@@ -618,8 +614,7 @@ struct OrderedLowerer {
           memcpy1D(padNram, rhsFilterMajor, cI64(32 * Kdim), "NRAM2NRAM");
           sync("io");
           memcpy1D(filter, padNram, cI64(64 * Kdim), "NRAM2WRAM");
-          makeOp("wram_conv", {convTmp, lhsHalf, filter, cI1(false)}, {},
-                 makeConvAttrs(M, 64, Kdim), cKey);
+          contract(convTmp, padNram, false);
           sync("compute");
           forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
             Value dstRow = makeAddr(outF32, {r}, {cI64(32)}, 1);
@@ -636,8 +631,7 @@ struct OrderedLowerer {
             Value fltSrc = makeAddr(rhsFilterMajor, {fOff}, {cI64(Kdim)}, 1);
             sync("compute");
             memcpy1D(filter, fltSrc, cI64(64 * Kdim), "NRAM2WRAM");
-            makeOp("wram_conv", {convTmp, lhsHalf, filter, cI1(false)}, {},
-                   makeConvAttrs(M, 64, Kdim), cKey);
+            contract(convTmp, fltSrc, false);
             sync("compute");
             forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
               Value dstRow =
@@ -933,7 +927,8 @@ struct OrderedLowerer {
                   continue;
                 }
                 auto roleAttr = op.getAttrOfType<StringAttr>("dsa.panel_role");
-                if (!roleAttr) {
+                auto stripExtent = op.getAttrOfType<IntegerAttr>("dsa.strip_extent");
+                if (!roleAttr && !stripExtent) {
                   if (op.hasAttr("dsa.member_offsets")) {
                     SmallVector<Value> inputs;
                     SmallVector<int64_t> indexed;
@@ -982,7 +977,7 @@ struct OrderedLowerer {
                   }
                   continue;
                 }
-                StringRef role = roleAttr.getValue();
+                StringRef role = roleAttr ? roleAttr.getValue() : StringRef{};
 
                 if (role == "owner_group") {
                   scalarEnv[op.getResult(0)] = b.create<arith::DivSIOp>(
@@ -1107,11 +1102,9 @@ struct OrderedLowerer {
                   continue;
                 }
 
-                if (role == "strip_loop") {
+                if (stripExtent) {
                   auto loop = cast<scf::ForOp>(op);
-                  auto extent =
-                      op.getAttrOfType<IntegerAttr>("dsa.strip_extent");
-                  int64_t K = extent.getInt();
+                  int64_t K = stripExtent.getInt();
                   bool hasWindow = op.hasAttr("dsa.window_bounds"),
                        paged = op.hasAttr("dsa.paged_bounds");
                   curLoopHasWindow = hasWindow;
@@ -1165,6 +1158,8 @@ struct OrderedLowerer {
                   llvm::DenseMap<Value, Value> loopScalars = scalarEnv;
                   for (Operation &bop : loop.getBody()->without_terminator()) {
                     if (bop.hasAttr("dsa.panel_role") ||
+                        bop.hasAttr("dsa.member_offsets") ||
+                        bop.hasAttr("dsa.outer_carry") ||
                         isa<scf::ForOp, scf::IfOp>(bop))
                       continue;
                     if (bop.getNumResults() == 1 &&
@@ -1300,9 +1295,7 @@ struct OrderedLowerer {
                     for (Operation &bop : loop.getBody()->without_terminator()) {
                       auto bRoleAttr =
                           bop.getAttrOfType<StringAttr>("dsa.panel_role");
-                      if (!bRoleAttr)
-                        continue;
-                      StringRef bRole = bRoleAttr.getValue();
+                      StringRef bRole = bRoleAttr ? bRoleAttr.getValue() : StringRef{};
 
                       if (bRole == "strip_interval" || bRole == "strip_interval_reversed" ||
                           bRole == "strip_row_div") {
@@ -1586,7 +1579,7 @@ struct OrderedLowerer {
                         continue;
                       }
 
-                      if (bRole == "strip_dot") {
+                      if (isa<intentdsl::iblock::OrderedLaneSum>(bop)) {
                         auto mul =
                             bop.getOperand(0).getDefiningOp<arith::MulFOp>();
                         Value u0 = intentdsl::dsa::panelSource(mul.getLhs());
@@ -1774,7 +1767,7 @@ struct OrderedLowerer {
                         continue;
                       }
 
-                      if (bRole == "strip_outer_acc") {
+                      if (bop.hasAttr("dsa.outer_carry")) {
                         unsigned k = outerAccCarryIdx.lookup(&bop);
                         Value carrySlot = slotAt(&op, k, b.getF32Type());
                         Value u0 =

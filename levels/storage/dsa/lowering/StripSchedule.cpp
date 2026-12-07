@@ -66,10 +66,10 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
     Value term = add.getLhs() == loop.getRegionIterArgs()[k] ? add.getRhs()
                                                              : add.getLhs();
     auto *producer = term.getDefiningOp();
-    return producer && producer->getAttr("dsa.panel_role") ==
-                           b.getStringAttr("strip_outer_acc")
-               ? producer
-               : nullptr;
+    auto destination = producer
+                           ? producer->getAttrOfType<IntegerAttr>("dsa.outer_carry")
+                           : IntegerAttr{};
+    return destination && destination.getInt() == k ? producer : nullptr;
   };
   auto causalPadOf = [&](Value v) -> Value {
     Operation *d = v.getDefiningOp();
@@ -121,10 +121,6 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop, bool install) {
       !field(loop, "dsa.trim_causal",
              canTrimCausal ? b.getUnitAttr() : UnitAttr{}))
     return loop.emitError("inconsistent folded strip iteration range");
-  for (unsigned i = 0; i < loop.getNumResults(); ++i)
-    if (auto *producer = outerProduct(i))
-      if (!field(producer, "dsa.outer_carry", b.getI64IntegerAttr(i)))
-        return producer->emitError("invalid outer-product carry");
   return success();
 }
 } // namespace intentdsl::dsa

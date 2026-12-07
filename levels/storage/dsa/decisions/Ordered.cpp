@@ -55,6 +55,13 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       if (assign && panelWidth)
         op->setAttr("dsa.panel_width", panelWidth);
       ok &= op->getAttr("dsa.panel_width") == panelWidth;
+      auto carry = pf->carryDestinations.find(op);
+      auto slot = carry == pf->carryDestinations.end()
+                      ? IntegerAttr{}
+                      : b.getI64IntegerAttr(carry->second);
+      if (assign && slot)
+        op->setAttr("dsa.outer_carry", slot);
+      ok &= op->getAttr("dsa.outer_carry") == slot;
       auto group =
           pf->roles.lookup(op) == "strip_row_div" && pf->divisionGroupRows > 1
               ? b.getI64IntegerAttr(pf->divisionGroupRows)
@@ -84,7 +91,7 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
     if (space.getAttr("dsa.panel_element") != element)
       return failure();
     for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
-      if (loop->getAttr("dsa.panel_role") == b.getStringAttr("strip_loop") &&
+      if (offsets.contains(loop.getOperation()) &&
           failed(scheduleStrip(fn, loop, assign)))
         return failure();
     }

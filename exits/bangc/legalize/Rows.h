@@ -8,6 +8,11 @@ namespace CI_UNIT_NAMESPACE {
 void rowContracts(compilerinfra::Unit &);
 void addressOptimization(compilerinfra::Unit &);
 void localApplyPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
+void panelContractPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
+void emitPanelContract(mlir::OpBuilder &, mlir::Location, mlir::Value output,
+                       mlir::Value lhs, mlir::Value rhs, mlir::Value filter,
+                       int64_t rows, int64_t columns, int64_t depth,
+                       bool accumulate, bool guarded);
 void emitLocalApply(mlir::OpBuilder &, mlir::Operation &scalar,
                     mlir::Value output, mlir::Value lanes, bool full,
                     mlir::ValueRange inputs, llvm::ArrayRef<int64_t> indexed = {});
