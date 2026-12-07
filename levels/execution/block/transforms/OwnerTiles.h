@@ -73,7 +73,7 @@ struct OwnerTiles : Tiles {
                                                         scf::ForOp sumLoop);
   SmallVector<Value> lowerBody(Block &body, Values env, Value mask);
   SmallVector<Value> serialLoop(scf::ForOp loop, const Values &env, Value mask);
-  SmallVector<Value> panelLoop(scf::ForOp loop, const Values &env, Value mask,
+  SmallVector<Value> tileContribution(scf::ForOp loop, const Values &env, Value mask,
                                const OnlinePanelFusion *online = nullptr);
   LogicalResult build();
 };

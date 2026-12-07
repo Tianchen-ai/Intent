@@ -2512,7 +2512,7 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
                   env[mid->getResult(0)] = broadcast(
                       at(mid->getOperand(0), env), lifted(mid->getResult(0)));
               }
-              auto fused = panelLoop(sumLoop, env, mask, &*online);
+              auto fused = tileContribution(sumLoop, env, mask, &*online);
               env[loop.getResult(0)] = fused.front();
               for (auto [old, val] : llvm::zip(
                        sumLoop.getResults(), ArrayRef<Value>(fused).drop_front()))
@@ -2526,7 +2526,7 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
         if (loop.getNumResults() || !uniformRowPublication(loop, env, mask))
           values = tileMembers(loop, env, mask, {width.getInt(), loop.getNumResults() != 0, stableExtreme(loop)});
       } else values = op.hasAttr("block.contribution_width")
-                        ? panelLoop(loop, env, mask)
+                        ? tileContribution(loop, env, mask)
                         : serialLoop(loop, env, mask);
       for (auto [old, val] : llvm::zip(op.getResults(), values))
         env[old] = val;
