@@ -7,6 +7,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "intentdsl/levels/storage/dsa/Dialect.h.inc"

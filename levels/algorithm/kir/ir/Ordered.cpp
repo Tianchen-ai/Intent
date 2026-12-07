@@ -1,3 +1,5 @@
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "OwnerInterfaces.cpp.inc"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"

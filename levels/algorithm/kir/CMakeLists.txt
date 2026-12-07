@@ -4,6 +4,8 @@ compilerinfra_unit(SOURCES ir/Dialect.cpp ir/Canonical.cpp ir/Matrix.cpp ir/Orde
   lowering/Elementwise.cpp lowering/PortableMath.cpp lowering/TensorPanels.cpp lowering/ArithmeticLegalization.cpp lowering/PanelOwners.cpp lowering/PrivateReduction.cpp lowering/MemberLoops.cpp lowering/MatrixSelection.cpp lowering/IndexedRows.cpp lowering/SpecializeShapes.cpp lowering/RowReductions.cpp lowering/CarryStorage.cpp
   LINK_LIBRARIES MLIRFuncDialect MLIRArithDialect MLIRMemRefDialect MLIRSCFDialect MLIRMathDialect MLIRTensorDialect
   TABLEGEN
+    "${PROJECT_SOURCE_DIR}/include/intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.td OwnerInterfaces.h.inc -gen-op-interface-decls"
+    "${PROJECT_SOURCE_DIR}/include/intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.td OwnerInterfaces.cpp.inc -gen-op-interface-defs"
     "${PROJECT_SOURCE_DIR}/include/intentdsl/levels/algorithm/kir/ir/MatrixInterfaces.td MatrixInterfaces.h.inc -gen-op-interface-decls"
     "${PROJECT_SOURCE_DIR}/include/intentdsl/levels/algorithm/kir/ir/MatrixInterfaces.td MatrixInterfaces.cpp.inc -gen-op-interface-defs"
     "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=kir"

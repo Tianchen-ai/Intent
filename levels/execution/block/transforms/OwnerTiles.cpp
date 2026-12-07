@@ -1,3 +1,4 @@
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "OwnerTiles.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/execution/block/ir/BucketRanges.h"
@@ -2587,17 +2588,17 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
         env[ret] = select(cond, broadcast(t, type), broadcast(f, type));
       }
       continue;
-    } else if (code == "slice_read" || code == "slice_write") {
-      bool w = code == "slice_write";
+    } else if (auto sliceOp = dyn_cast<kir::OwnerSlice>(&op)) {
+      bool w = bool(sliceOp.getStoredMember());
       SmallVector<Value> coords;
-      for (Value coord : op.getOperands().drop_front(w ? 2 : 1))
+      for (Value coord : sliceOp.getOwnerIndices())
         coords.push_back(widen(at(coord, env)));
       v = slice(op, coords, mask, w ? arg(0) : Value());
       if (w)
         continue;
-    } else if (code == "lane_splat")
+    } else if (isa<kir::OwnerLaneSplat>(op))
       v = broadcast(arg(0), lifted(op.getResult(0)));
-    else if (code == "lane_sum") {
+    else if (isa<kir::OwnerLaneSum>(op)) {
       Value value = arg(0);
       auto n =
           intentdsl::kir::memberExtent(fn, op.getOperand(0), "block.shape");
@@ -2638,7 +2639,7 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
       }
       for(auto [x,y]:llvm::zip_equal(op.getResults(),next.getResults().drop_front()))env[x]=y;
       continue;
-    } else if (code=="owner_atomic") {
+    } else if (isa<kir::OwnerAtomicAccess>(op)) {
       auto base=arg(0);int rank=cast<MemRefType>(base.getType()).getRank();
       auto ix=shaped({rows},b.getI64Type()), i32=shaped({rows},b.getI32Type());
       SmallVector<Value> coords;

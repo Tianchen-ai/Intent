@@ -1,5 +1,6 @@
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #define GET_OP_CLASSES
 #include "intentdsl/levels/execution/block/Ops.h.inc"

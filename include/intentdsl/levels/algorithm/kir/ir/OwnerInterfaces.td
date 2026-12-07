@@ -1,0 +1,32 @@
+#ifndef INTENTDSL_OWNER_INTERFACES
+#define INTENTDSL_OWNER_INTERFACES
+include "mlir/IR/OpBase.td"
+
+def OwnerSlice : OpInterface<"OwnerSlice"> {
+  let cppNamespace = "::intentdsl::kir";
+  let methods = [
+    InterfaceMethod<"Backing view", "::mlir::Value", "getOwnerView", (ins),
+                    [{}], [{ return $_op.getView(); }]>,
+    InterfaceMethod<"Unprojected coordinates", "::mlir::ValueRange", "getOwnerIndices", (ins),
+                    [{}], [{ return $_op.getIndices(); }]>,
+    InterfaceMethod<"Member axis", "int64_t", "getMemberAxis", (ins),
+                    [{}], [{ return $_op.getAxis(); }]>,
+    InterfaceMethod<"Published value, empty for a read", "::mlir::Value", "getStoredMember">
+  ];
+}
+def OwnerLaneSum : OpInterface<"OwnerLaneSum"> {
+  let cppNamespace = "::intentdsl::kir";
+  let methods = [InterfaceMethod<"Member values", "::mlir::Value", "getMembers", (ins),
+                                  [{}], [{ return $_op.getValues(); }]>];
+}
+def OwnerLaneSplat : OpInterface<"OwnerLaneSplat"> {
+  let cppNamespace = "::intentdsl::kir";
+  let methods = [InterfaceMethod<"Splat source", "::mlir::Value", "getSplatValue", (ins),
+                                  [{}], [{ return $_op.getScalar(); }]>];
+}
+def OwnerAtomicAccess : OpInterface<"OwnerAtomicAccess"> {
+  let cppNamespace = "::intentdsl::kir";
+  let methods = [InterfaceMethod<"Backing view", "::mlir::Value", "getAtomicView", (ins),
+                                  [{}], [{ return $_op.getBase(); }]>];
+}
+#endif
