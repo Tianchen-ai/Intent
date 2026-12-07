@@ -162,6 +162,72 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
   return true;
 }
 
+std::optional<ExtremeCarry> stableExtreme(scf::ForOp loop) {
+  auto iter = loop.getRegionIterArgs();
+  auto yielded = loop.getBody()->getTerminator()->getOperands();
+  std::optional<unsigned> valuePos, indexPos;
+  for (auto [i, next] : llvm::enumerate(yielded)) {
+    if (next == iter[i])
+      continue;
+    if (iter[i].getType().isIndex() && !indexPos)
+      indexPos = i;
+    else if (isa<FloatType>(iter[i].getType()) && !valuePos)
+      valuePos = i;
+    else
+      return std::nullopt;
+  }
+  if (!valuePos || !indexPos)
+    return std::nullopt;
+  Value lhs = iter[*valuePos], oldIndex = iter[*indexPos],
+        iv = loop.getInductionVar();
+  auto val = yielded[*valuePos].getDefiningOp<arith::SelectOp>();
+  auto idx = yielded[*indexPos].getDefiningOp<arith::SelectOp>();
+  if (!val || !idx || val.getCondition() != idx.getCondition() ||
+      val.getTrueValue() != lhs || idx.getTrueValue() != oldIndex ||
+      idx.getFalseValue() != iv)
+    return std::nullopt;
+  Value rhs = val.getFalseValue();
+  SmallVector<Value> pending{rhs};
+  DenseSet<Value> seen;
+  while (!pending.empty()) {
+    Value v = pending.pop_back_val();
+    if (!seen.insert(v).second || loop.isDefinedOutsideOfLoop(v) || v == iv)
+      continue;
+    auto *op = v.getDefiningOp();
+    if (!op || op->getBlock() != loop.getBody() || op->getNumRegions())
+      return std::nullopt;
+    llvm::append_range(pending, op->getOperands());
+  }
+  auto cmp = [](Value v, arith::CmpFPredicate pred, Value a, Value b) {
+    auto c = v.getDefiningOp<arith::CmpFOp>();
+    return c && c.getPredicate() == pred && c.getLhs() == a && c.getRhs() == b;
+  };
+  auto nan = [&](Value v, Value x) {
+    return cmp(v, arith::CmpFPredicate::UNO, x, x) ||
+           cmp(v, arith::CmpFPredicate::UNE, x, x);
+  };
+  auto test = val.getCondition().getDefiningOp<arith::SelectOp>();
+  if (!test || !nan(test.getCondition(), lhs))
+    return std::nullopt;
+  auto nanTie = test.getTrueValue().getDefiningOp<arith::SelectOp>();
+  auto order = test.getFalseValue().getDefiningOp<arith::OrIOp>();
+  if (!nanTie || !order || !nan(nanTie.getCondition(), rhs) ||
+      !matchPattern(nanTie.getFalseValue(), m_One()))
+    return std::nullopt;
+  auto tie = order.getRhs().getDefiningOp<arith::AndIOp>();
+  auto earlier = nanTie.getTrueValue().getDefiningOp<arith::CmpIOp>();
+  if (!tie || !earlier || tie.getRhs() != earlier.getResult() ||
+      earlier.getPredicate() != arith::CmpIPredicate::sle ||
+      earlier.getLhs() != oldIndex || earlier.getRhs() != iv ||
+      !cmp(tie.getLhs(), arith::CmpFPredicate::OEQ, lhs, rhs))
+    return std::nullopt;
+  bool max = cmp(order.getLhs(), arith::CmpFPredicate::OGT, lhs, rhs);
+  if (!max && !cmp(order.getLhs(), arith::CmpFPredicate::OLT, lhs, rhs))
+    return std::nullopt;
+
+  return ExtremeCarry{*valuePos, *indexPos, max};
+}
+
 std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
                                                Operation &space, int64_t rows,
                                                scf::ForOp loop) {
@@ -176,22 +242,25 @@ std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
             16, std::min<int64_t>(4096, budget ? budget.getInt() : 512) / rows),
         false};
   }
-  if (!matchPattern(loop.getLowerBound(), m_Zero()) ||
-      !matchPattern(loop.getStep(), m_One()))
+  auto extreme = stableExtreme(loop);
+  if (!matchPattern(loop.getStep(), m_One()) ||
+      (!extreme && !matchPattern(loop.getLowerBound(), m_Zero())) ||
+      (extreme && !getConstantIntValue(loop.getLowerBound())))
     return std::nullopt;
   auto n = getConstantIntValue(loop.getUpperBound());
-  if (!n || *n < 16 || *n > 4096)
+  if (!n || *n < (extreme ? 2 : 16) || *n > 4096)
     return std::nullopt;
-  for (auto [i, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
-    SmallVector<Operation *> combiners;
-    if (!arg.getType().isInteger(32) ||
-        !matchReduction(loop.getRegionIterArgs(), i, combiners) ||
-        combiners.size() != 1 || !isa<arith::AddIOp>(combiners.front()))
-      return std::nullopt;
-    if (cast<arith::AddIOp>(combiners.front()).getOverflowFlags() !=
-        arith::IntegerOverflowFlags::none)
-      return std::nullopt;
-  }
+  if (!extreme)
+    for (auto [i, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
+      SmallVector<Operation *> combiners;
+      if (!arg.getType().isInteger(32) ||
+          !matchReduction(loop.getRegionIterArgs(), i, combiners) ||
+          combiners.size() != 1 || !isa<arith::AddIOp>(combiners.front()))
+        return std::nullopt;
+      if (cast<arith::AddIOp>(combiners.front()).getOverflowFlags() !=
+          arith::IntegerOverflowFlags::none)
+        return std::nullopt;
+    }
   // Reordering the additions is legal modulo 2^32. Do not speculate loads
   // from guarded regions or reorder an observable write.
   for (Operation &op : loop.getBody()->without_terminator()) {
@@ -207,9 +276,9 @@ std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
       return std::nullopt;
   }
   int64_t width = integerPanelWidth(*n, rows);
-  if (width < 4)
+  if (width < 4 && !extreme)
     return std::nullopt;
-  return MemberStrip{width, true};
+  return MemberStrip{std::max<int64_t>(width, 2), true, extreme};
 }
 static IntegerAttr ownerWidth(Operation &space) {
   if (auto physical = space.getAttrOfType<IntegerAttr>("block.matrix_rows"))

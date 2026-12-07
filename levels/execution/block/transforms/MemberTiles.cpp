@@ -187,6 +187,75 @@ struct MemberSelect : OpRewritePattern<scf::IfOp> {
   }
   MemberTile &s;
 };
+// Reduce positions first. Recovering the winning bits preserves signed zero
+// and NaN payloads even on targets without a native gather primitive.
+static SmallVector<Value> reduceWinners(MemberTile &s, Fragment candidate,
+                                        Value positions, scf::ForOp strip,
+                                        ExtremeCarry carry) {
+  auto &t = s.t;
+  Axis domain = candidate.axis == Axis::Owner || candidate.axis == Axis::Both
+                    ? Axis::Both
+                    : Axis::Member;
+  unsigned axis = domain == Axis::Both ? 1 : 0;
+  Value x = s.expand(candidate, domain),
+        live = s.expand({s.inside, Axis::Member}, domain);
+  Value index = s.expand({positions, Axis::Member}, domain);
+  auto cmp = [&](arith::CmpFPredicate pred, Value a, Value b) -> Value {
+    return t.b.create<arith::CmpFOp>(t.loc, pred, a, b);
+  };
+  auto broadcastResult = [&](Value v) { return t.broadcast(v, x.getType()); };
+  auto element = cast<FloatType>(t.elem(x.getType()));
+  Value nan = cmp(arith::CmpFPredicate::UNO, x, x);
+  Value invalid = t.b.create<arith::AndIOp>(t.loc, nan, live);
+  Value neutral = t.b.create<arith::ConstantOp>(
+      t.loc,
+      t.b.getFloatAttr(element, APFloat::getInf(element.getFloatSemantics(),
+                                                carry.maximum)));
+  Value clean = t.select(live, t.select(nan, t.like(neutral, x.getType()), x),
+                         t.like(neutral, x.getType()));
+  Value peak = t.reduce(clean, carry.maximum ? "max" : "min", axis);
+  Value equal = t.b.create<arith::AndIOp>(
+      t.loc, live, cmp(arith::CmpFPredicate::OEQ, x, broadcastResult(peak)));
+  Value anyNan = t.reduce(invalid, "max", axis);
+  Value eligible =
+      t.select(t.broadcast(anyNan, live.getType()), invalid, equal);
+  Value position = t.reduce(
+      t.select(eligible, index, t.like(t.integer(INT64_MAX), index.getType())),
+      "min", axis);
+  Value hit = t.b.create<arith::CmpIOp>(t.loc, arith::CmpIPredicate::eq, index,
+                                        t.broadcast(position, index.getType()));
+  hit = t.b.create<arith::AndIOp>(t.loc, hit, live);
+  Type bitsType = s.type(domain, t.b.getIntegerType(element.getWidth()));
+  Value bits = t.b.create<arith::BitcastOp>(t.loc, bitsType, x);
+  Value zero = t.b.create<arith::ConstantIntOp>(t.loc, 0, element.getWidth());
+  Value one =
+      t.reduce(t.select(hit, bits, t.like(zero, bitsType)), "sum", axis);
+  Value winner = t.b.create<arith::BitcastOp>(
+      t.loc,
+      domain == Axis::Both ? s.type(Axis::Owner, element) : Type(element), one);
+  SmallVector<Value> next(strip.getRegionIterArgs());
+  Value prev = next[carry.value], pi = next[carry.index];
+  position = t.like(position, pi.getType());
+  winner = t.like(winner, prev.getType());
+  Value leftNan = cmp(arith::CmpFPredicate::UNO, prev, prev),
+        rightNan = cmp(arith::CmpFPredicate::UNO, winner, winner);
+  Value earlier =
+      t.b.create<arith::CmpIOp>(t.loc, arith::CmpIPredicate::sle, pi, position);
+  Value better =
+      cmp(carry.maximum ? arith::CmpFPredicate::OGT : arith::CmpFPredicate::OLT,
+          prev, winner);
+  Value tie = t.b.create<arith::AndIOp>(
+      t.loc, earlier, cmp(arith::CmpFPredicate::OEQ, prev, winner));
+  Value prefer =
+      t.select(leftNan,
+               t.select(rightNan, earlier,
+                        t.like(t.b.create<arith::ConstantIntOp>(t.loc, 1, 1),
+                               earlier.getType())),
+               t.b.create<arith::OrIOp>(t.loc, better, tie));
+  next[carry.value] = t.select(prefer, prev, winner);
+  next[carry.index] = t.select(prefer, pi, position);
+  return next;
+}
 } // namespace
 
 SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
@@ -198,8 +267,8 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
   Value limit = widen(at(source.getUpperBound(), env));
   if (isa<RankedTensorType>(limit.getType()))
     limit = reduce(limit, "max", 0);
-  auto strip =
-      b.create<scf::ForOp>(loc, integer(0), limit, integer(width), init);
+  auto strip = b.create<scf::ForOp>(loc, widen(at(source.getLowerBound(), env)),
+                                    limit, integer(width), init);
   strip->setAttr(symbol("runtime_range"), b.getUnitAttr());
   b.setInsertionPointToStart(strip.getBody());
   Value indices = stepped(strip.getInductionVar(), width);
@@ -224,25 +293,43 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
   s.placements[points.getArgument(0)] = {indices, Axis::Member};
   auto yield = cast<scf::YieldOp>(points.getTerminator());
   // Reassociate only the single-use combiners proved by matchReduction.
-  for (auto [i, state] : llvm::enumerate(strip.getRegionIterArgs())) {
-    auto comb = cast<arith::AddIOp>(yield.getOperand(i).getDefiningOp());
-    Value arg = points.getArgument(i + 1);
-    yield->setOperand(i, comb.getLhs() == arg ? comb.getRhs() : comb.getLhs());
-    comb.erase();
-  }
+  if (plan.extreme) {
+    Value candidate = yield.getOperand(plan.extreme->value)
+                          .getDefiningOp<arith::SelectOp>()
+                          .getFalseValue();
+    yield->setOperands(candidate);
+    for (auto *op = yield->getPrevNode(); op;) {
+      auto *prev = op->getPrevNode();
+      if (isOpTriviallyDead(op))
+        op->erase();
+      op = prev;
+    }
+  } else
+    for (auto [i, state] : llvm::enumerate(strip.getRegionIterArgs())) {
+      auto comb = cast<arith::AddIOp>(yield.getOperand(i).getDefiningOp());
+      Value arg = points.getArgument(i + 1);
+      yield->setOperand(i,
+                        comb.getLhs() == arg ? comb.getRhs() : comb.getLhs());
+      comb.erase();
+    }
   RewritePatternSet patterns(fn.getContext());
   patterns.add<MemberAccess<memref::LoadOp>, MemberAccess<memref::StoreOp>,
                MemberMath, MemberSelect, MemberConstant>(fn.getContext(), s);
   walkAndApplyPatterns(scope, FrozenRewritePatternSet(std::move(patterns)));
   SmallVector<Value> next;
-  for (auto [term, acc] :
-       llvm::zip_equal(yield.getOperands(), strip.getRegionIterArgs())) {
-    Value v = s.expand(s.get(term), Axis::Both);
-    Value zero = like(b.create<arith::ConstantIntOp>(loc, 0, 32), v.getType());
-    auto valid = s.expand({inside, Axis::Member}, Axis::Both);
-    next.push_back(b.create<arith::AddIOp>(
-        loc, acc, reduce(select(valid, v, zero), "sum", 1)));
-  }
+  if (plan.extreme)
+    next = reduceWinners(s, s.get(yield.getOperand(0)), indices, strip,
+                         *plan.extreme);
+  else
+    for (auto [term, acc] :
+         llvm::zip_equal(yield.getOperands(), strip.getRegionIterArgs())) {
+      Value v = s.expand(s.get(term), Axis::Both);
+      Value zero =
+          like(b.create<arith::ConstantIntOp>(loc, 0, 32), v.getType());
+      auto valid = s.expand({inside, Axis::Member}, Axis::Both);
+      next.push_back(b.create<arith::AddIOp>(
+          loc, acc, reduce(select(valid, v, zero), "sum", 1)));
+    }
   IRRewriter rw(b);
   rw.eraseOp(yield);
   // Uses of all bound block arguments have been converted at their uses.

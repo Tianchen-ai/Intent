@@ -3,9 +3,15 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
 namespace intentdsl::block {
+struct ExtremeCarry {
+  unsigned value, index;
+  bool maximum;
+};
+std::optional<ExtremeCarry> stableExtreme(mlir::scf::ForOp);
 struct MemberStrip {
   int64_t width;
   bool reduction;
+  std::optional<ExtremeCarry> extreme = std::nullopt;
 };
 std::optional<MemberStrip> classifyMemberStrip(mlir::func::FuncOp,
                                                mlir::Operation &, int64_t rows,

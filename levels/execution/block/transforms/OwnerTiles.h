@@ -53,7 +53,6 @@ struct OwnerTiles : Tiles {
   };
   SmallVector<Value> tileMembers(scf::ForOp, const Values &, Value, MemberStrip);
   Value keyedFold(scf::ForOp loop, const Values &parent, Value mask);
-  SmallVector<Value> extremumPanel(scf::ForOp loop, const Values &parent, Value mask);
   void triangularLoop(scf::ForOp loop, const TriangularRecurrenceInfo &tri,
                       const Values &env, Value mask);
   SmallVector<Value> exclusiveScanLoop(scf::ForOp loop,
