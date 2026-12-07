@@ -253,6 +253,16 @@ def VecHalfRnOp : BangcOp<"vec_half_rn"> {
   let arguments = (ins Arg<AnyMemRef,"",[MemWrite]>:$dst, Arg<AnyMemRef,"",[MemRead]>:$src, I64:$lanes);
 }
 
+// A single scalar operation over a strip. A memref input supplies one value
+// per lane, a scalar input is broadcast. The region arguments have the
+// original scalar types and its sole operation produces the stored value.
+def FilterApplyOp : BangcOp<"filter_apply", [SingleBlock, NoTerminator]> {
+  let arguments = (ins AnyMemRef:$output, I64:$lanes, UnitAttr:$full,
+                       Variadic<AnyType>:$inputs);
+  let regions = (region AnyRegion:$body);
+  let hasVerifier = 1;
+}
+
 def VecCastOp : BangcOp<"vec_cast",
                         [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, I64:$lanes,

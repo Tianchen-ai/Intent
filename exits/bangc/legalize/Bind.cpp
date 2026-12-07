@@ -497,6 +497,7 @@ void bind(Unit &u) {
          COMPILERINFRA_SOURCE});
     ++stage;
   }
+  filterPatterns(u, u.boundaries.back().value.gate);
   ExitImplementation exit;
   exit.capabilities = capabilities;
   exit.terminal = rowPrinter();

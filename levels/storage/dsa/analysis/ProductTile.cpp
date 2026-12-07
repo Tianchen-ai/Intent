@@ -10,76 +10,54 @@ namespace {
 // Replaying expr per matrix tile is legal only for immutable, non-aliasing
 // inputs. Its own casts and integer operations are retained in the slice.
 using Caches = llvm::MapVector<Operation *, DenseI64ArrayAttr>;
-using FilterLanes = llvm::MapVector<Operation *, StringRef>;
+struct FilterStorage {
+  llvm::MapVector<Operation *, int64_t> offsets;
+  std::optional<int64_t> induction;
+  int64_t bytes = 0;
+};
 
-// Strip-mine a single varying chain along K. Packed words advance one cache
-// row per K; group parameters occupy one row for the entire strip.
-FilterLanes filterLanes(Value output, Value k, Value column,
-                        const Caches &windows) {
-  auto uniform = [&](auto &self, Value v) -> bool {
-    if (v == column)
-      return true;
-    auto *op = v.getDefiningOp();
-    if (!op || v == k)
-      return false;
-    if (isa<memref::LoadOp>(op)) {
-      auto w = windows.lookup(op);
-      return w && w[3] == 1;
-    }
-    return llvm::all_of(op->getOperands(),
-                        [&](Value in) { return self(self, in); });
+FilterStorage filterStorage(Value output, Value k, const Caches &windows,
+                            int64_t lanes, int64_t alignment) {
+  FilterStorage storage;
+  DenseMap<Value, bool> varying;
+  auto allocate = [&](Type type) {
+    int64_t offset = storage.bytes;
+    int64_t size = type.isIndex() ? 8 : llvm::divideCeil(type.getIntOrFloatBitWidth(), 8);
+    storage.bytes += llvm::alignTo(lanes * size, alignment);
+    return offset;
   };
-  FilterLanes result;
-  auto visit = [&](auto &self, Value v) -> bool {
-    auto *op = v.getDefiningOp();
+  auto visit = [&](auto &self, Value value) -> bool {
+    if (auto it = varying.find(value); it != varying.end())
+      return it->second;
+    if (value == k) {
+      storage.induction = allocate(value.getType());
+      return varying[value] = true;
+    }
+    auto *op = value.getDefiningOp();
     if (!op)
-      return false;
-    if (isa<memref::LoadOp>(op)) {
-      auto w = windows.lookup(op);
-      if (!w || w[1] != 1 || !v.getType().isInteger(32))
-        return false;
-      result[op] = w[4] == 1 ? "contiguous" : w[2] > 1 ? "group_load" : "load";
-      return true;
+      return varying[value] = false;
+    if (auto window = windows.lookup(op)) {
+      if (window[3] == 1)
+        return varying[value] = false;
+      if (window[1] != 1 || window[4] != 1)
+        storage.offsets[op] = allocate(value.getType());
+      return varying[value] = true;
     }
-    if (op->getNumOperands() < 1 || op->getNumOperands() > 2)
-      return false;
-    StringRef prim;
-    if (isa<arith::ShRSIOp>(op))
-      prim = "ashr";
-    else if (isa<arith::AndIOp>(op))
-      prim = "band";
-    else if (isa<arith::SubIOp>(op))
-      prim = "sub";
-    else if (isa<arith::SIToFPOp>(op) && v.getType().isF32())
-      prim = "i32_to_f32";
-    else if (isa<arith::MulFOp>(op) && v.getType().isF32())
-      prim = "mul";
-    else if (isa<arith::TruncFOp>(op) && v == output && v.getType().isF16())
-      prim = "f32_to_f16_ieee";
-    else
-      return false;
-    unsigned lane = 0;
-    if (op->getNumOperands() == 2) {
-      if (op->hasTrait<OpTrait::IsCommutative>() &&
-          uniform(uniform, op->getOperand(0)))
-        lane = 1;
-      if (!uniform(uniform, op->getOperand(1 - lane)))
-        return false;
-    }
-    if (!self(self, op->getOperand(lane)))
-      return false;
-    result[op] = prim;
-    return true;
+    bool varies = false;
+    for (Value operand : op->getOperands())
+      varies |= self(self, operand);
+    if (varies && value != output)
+      storage.offsets[op] = allocate(value.getType());
+    return varying[value] = varies;
   };
-  if (!visit(visit, output))
-    result.clear();
-  return result;
+  visit(visit, output);
+  return storage;
 }
 
 DenseI64ArrayAttr productTile(func::FuncOp fn,
                               const compilerinfra::TargetProfile &p,
                               Operation *&root, Caches &caches,
-                              FilterLanes &lanes) {
+                              FilterStorage &storage) {
   auto ms = p.services.get<MatrixStorage>();
   auto caps = p.services.get<LocalSupply>();
   if (!ms || !caps || fn->hasAttr("kir.strict_numerics"))
@@ -164,11 +142,8 @@ DenseI64ArrayAttr productTile(func::FuncOp fn,
                llvm::all_of(rd.getIndices(),
                             [&](Value x) { return self(self, x); });
       }
-      if (!isa<arith::ConstantOp, arith::ExtFOp, arith::TruncFOp,
-               arith::IndexCastOp, arith::ShRSIOp, arith::ShRUIOp,
-               arith::AndIOp, arith::SubIOp, arith::AddIOp, arith::MulIOp,
-               arith::FloorDivSIOp, arith::RemSIOp, arith::SIToFPOp,
-               arith::MulFOp>(op))
+      if (op->getNumResults() != 1 || op->getNumRegions() ||
+          !v.getType().isIntOrIndexOrFloat() || !isMemoryEffectFree(op))
         return false;
       return llvm::all_of(op->getOperands(),
                           [&](Value x) { return self(self, x); });
@@ -233,17 +208,9 @@ DenseI64ArrayAttr productTile(func::FuncOp fn,
               .getDenseI64ArrayAttr({int64_t(windows.size()), dk, dn, h, w});
       budget -= llvm::alignTo(bytes, caps->alignment);
     }
-    auto chain = filterLanes(rhs.getIn(), loop.getInductionVar(),
-                             body.getArgument(1), windows);
-    int64_t vectors = 2 + llvm::any_of(chain, [](auto entry) {
-                        return entry.second == "group_load";
-                      });
-    int64_t scratch =
-        vectors * llvm::alignTo(bk * sizeof(float), caps->alignment);
-    if (bk * 2 % caps->alignment || budget < scratch + 2 * (bk * 2 + bn * 6))
-      chain.clear();
-    if (!chain.empty())
-      budget -= scratch;
+    auto fragments = filterStorage(rhs.getIn(), loop.getInductionVar(),
+                                   windows, bk, caps->alignment);
+    budget -= fragments.bytes;
     // Increase reuse along M until either NRAM or independent IPU work runs
     // out.
     auto rowGroups =
@@ -253,7 +220,7 @@ DenseI64ArrayAttr productTile(func::FuncOp fn,
     if (bm < 2)
       continue;
     caches = std::move(windows);
-    lanes = std::move(chain);
+    storage = std::move(fragments);
     root = rhs.getIn().getDefiningOp();
     return Builder(fn.getContext())
         .getDenseI64ArrayAttr({input.getArgNumber(), output.getArgNumber(),
@@ -267,8 +234,8 @@ LogicalResult bindProductTile(func::FuncOp fn,
                               bool install) {
   Operation *root = nullptr;
   Caches caches;
-  FilterLanes lanes;
-  auto plan = productTile(fn, p, root, caches, lanes);
+  FilterStorage storage;
+  auto plan = productTile(fn, p, root, caches, storage);
   auto &s = fn.front().front();
   DictionaryAttr bounds;
   if (plan) {
@@ -280,23 +247,33 @@ LogicalResult bindProductTile(func::FuncOp fn,
       if (plan[2+d] % plan[5+d]) edges.set(name,b.getUnitAttr());
     bounds = edges.getDictionary(fn.getContext());
   }
+  Builder b(fn.getContext());
+  auto bytes = storage.bytes ? b.getI64IntegerAttr(storage.bytes) : IntegerAttr{};
+  auto induction = storage.induction ? b.getI64IntegerAttr(*storage.induction)
+                                     : IntegerAttr{};
   if (install && plan) {
     s.setAttr("dsa.product_tile", plan);
     s.setAttr("dsa.product_bounds", bounds);
     root->setAttr("dsa.filter_element", UnitAttr::get(fn.getContext()));
     for (auto [op, layout] : caches)
       op->setAttr("dsa.filter_cache", layout);
-    for (auto [op, prim] : lanes)
-      op->setAttr("dsa.filter_lane", StringAttr::get(fn.getContext(), prim));
+    if (bytes)
+      s.setAttr("dsa.filter_bytes", bytes);
+    if (induction)
+      s.setAttr("dsa.filter_induction_offset", induction);
+    for (auto [op, offset] : storage.offsets)
+      op->setAttr("dsa.filter_offset", b.getI64IntegerAttr(offset));
   }
   return success(
       s.getAttr("dsa.product_tile") == plan &&
       s.getAttr("dsa.product_bounds") == bounds &&
+      s.getAttr("dsa.filter_bytes") == bytes &&
+      s.getAttr("dsa.filter_induction_offset") == induction &&
       !s.walk([&](Operation *op) {
-          auto prim = lanes.lookup(op);
-          auto lane = prim.empty() ? StringAttr{}
-                                   : StringAttr::get(fn.getContext(), prim);
-          return (op->getAttr("dsa.filter_lane") != lane ||
+          auto it = storage.offsets.find(op);
+          auto offset = it == storage.offsets.end() ? IntegerAttr{}
+                                                  : b.getI64IntegerAttr(it->second);
+          return (op->getAttr("dsa.filter_offset") != offset ||
                   op->hasAttr("dsa.filter_element") != (op == root) ||
                   op->getAttr("dsa.filter_cache") != caches.lookup(op))
                      ? WalkResult::interrupt()

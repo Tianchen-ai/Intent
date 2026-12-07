@@ -19,9 +19,13 @@
 #include <set>
 #include <tuple>
 
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
 using namespace compilerinfra;
+using intentdsl::bangc_src::FilterApplyOp;
 
 namespace {
 MemRefType memSpacePtr(MLIRContext *ctx, Type elem, int64_t space) {
@@ -4514,6 +4518,7 @@ struct OrderedLowerer {
     Value lhs = buffer("activation"), src = buffer("filter_source"),
           flt = buffer("filter");
     Value acc = buffer("accumulator"), dst = buffer("output");
+    Value fragments = buffer("filter_fragments");
     struct Window {
       DenseI64ArrayAttr spec;
       Value data;
@@ -4586,101 +4591,116 @@ struct OrderedLowerer {
                    "GDRAM2NRAM");
         }
         sync("io");
-        forLoop(cI64(0), ns, cI64(1), [&](Value n) {
-          auto emit = [&](auto &self, Value v, Value k,
-                          llvm::DenseMap<Value, Value> &env) -> Value {
-            if (v == owner)
-              return env[v] = add(col, n);
-            if (v == fold.getInductionVar())
-              return env[v] = add(start, k);
-            if (auto known = env.lookup(v))
-              return known;
-            auto *op = v.getDefiningOp();
-            if (!op)
-              return v;
-            if (auto it = windows.find(op); it != windows.end()) {
-              const auto &w = it->second;
-              return env[v] = loadAt(w.data, add(mul(quotient(k, w.spec[1]),
-                                                     cI64(w.spec[4])),
-                                                 quotient(n, w.spec[2])));
-            }
-            for (Value arg : op->getOperands())
-              self(self, arg, k, env);
-            return env[v] = lowerScalarExpr(*op, env);
-          };
-          auto scalar = [&] {
-            forLoop(cI64(0), ks, cI64(1), [&](Value k) {
-              llvm::DenseMap<Value, Value> env;
-              storeAt(src, add(mul(n, cI64(bk)), k),
-                      emit(emit, element->getResult(0), k, env));
-            });
-          };
-          auto vector = [&] {
-            llvm::DenseMap<Value, Value> env;
-            Value ints = buffer("filter_int"), floats = buffer("filter_float");
-            Value strip = cI64(bk), zeroK = cI64(0);
-            Value input;
-            for (Operation &op : *fold.getBody()) {
-              auto lane = op.getAttrOfType<StringAttr>("dsa.filter_lane");
-              if (!lane)
-                continue;
-              auto prim = lane.getValue();
-              if (prim == "load" || prim == "group_load" ||
-                  prim == "contiguous") {
-                auto w = windows.lookup(&op);
-                Value base =
-                    makeAddr(w.data, {quotient(n, w.spec[2])}, {cI64(1)}, 1);
-                input = prim == "group_load"   ? buffer("filter_words")
-                        : prim == "contiguous" ? base
-                                               : ints;
-                auto gather = [&] {
-                  memcpy2D(input, base, cI64(1), cI64(1), cI64(w.spec[4]),
-                           cI64(bk - 1), "NRAM2NRAM");
-                  sync("io");
-                };
-                if (prim == "group_load") {
-                  auto lane = b.create<arith::RemSIOp>(loc, n, cI64(w.spec[2]));
-                  ifThen(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
-                                                 lane, zeroK),
-                         gather);
-                } else if (prim == "load")
-                  gather();
-                continue;
+        auto stageFilter = [&](Value count, bool full) {
+          forLoop(cI64(0), ns, cI64(1), [&](Value n) {
+            llvm::DenseMap<Value, Value> mapped;
+            mapped[owner] = add(col, n);
+            auto fragment = [&](int64_t offset, Type type) {
+              return nramPtr(fragments, cI64(offset),
+                             type.isIndex() ? Type(b.getI64Type()) : type);
+            };
+            auto emit = [&](auto &self, Value v) -> Value {
+              if (auto value = mapped.lookup(v))
+                return value;
+              if (v == fold.getInductionVar()) {
+                auto offset = space.getAttrOfType<IntegerAttr>(
+                    "dsa.filter_induction_offset");
+                Value dst = fragment(offset.getInt(), v.getType());
+                forLoop(cI64(0), count, cI64(1), [&](Value k) {
+                  storeAt(dst, k, add(start, k));
+                });
+                return mapped[v] = dst;
               }
-              if (prim == "i32_to_f32" || prim == "f32_to_f16_ieee") {
-                Value target = prim == "i32_to_f32"
-                                   ? floats
-                                   : makeAddr(src, {n}, {strip}, 1);
-                makeOp("vec_cast", {target, input, strip}, {},
-                       {b.getNamedAttr("kind", lane)});
-                input = target;
-                continue;
+              Operation *op = v.getDefiningOp();
+              if (!op)
+                return mapped[v] = v;
+              auto offset = op->getAttrOfType<IntegerAttr>("dsa.filter_offset");
+              if (auto it = windows.find(op); it != windows.end()) {
+                const Window &w = it->second;
+                Value base = makeAddr(w.data, {quotient(n, w.spec[2])},
+                                      {cI64(1)}, 1);
+                if (w.spec[3] == 1)
+                  return mapped[v] = loadAt(base, cI64(0));
+                if (!offset)
+                  return mapped[v] = base;
+                Value dst = fragment(offset.getInt(), v.getType());
+                if (w.spec[1] == 1) {
+                  auto gather = [&] {
+                    memcpy2D(dst, base, cI64(1), cI64(1), cI64(w.spec[4]),
+                             b.create<arith::SubIOp>(loc, count, cI64(1)),
+                             "NRAM2NRAM");
+                    sync("io");
+                  };
+                  if (w.spec[2] != 1) {
+                    Value lane =
+                        b.create<arith::RemSIOp>(loc, n, cI64(w.spec[2]));
+                    ifThen(b.create<arith::CmpIOp>(
+                               loc, arith::CmpIPredicate::eq, lane, cI64(0)),
+                           gather);
+                  } else
+                    gather();
+                } else {
+                  forLoop(cI64(0), count, cI64(1), [&](Value k) {
+                    Value i = mul(quotient(k, w.spec[1]), cI64(w.spec[4]));
+                    storeAt(dst, k, loadAt(base, i));
+                  });
+                }
+                return mapped[v] = dst;
               }
-              auto *lhs = op.getOperand(0).getDefiningOp();
-              Value sc =
-                  op.getOperand(lhs && lhs->hasAttr("dsa.filter_lane") ? 1 : 0);
-              sc = emit(emit, sc, zeroK, env);
-              if (prim == "sub") {
-                sc = b.create<arith::SubIOp>(
-                    loc, b.create<arith::ConstantIntOp>(loc, 0, 32), sc);
-                prim = "add";
+
+              SmallVector<Value> inputs;
+              for (Value operand : op->getOperands())
+                inputs.push_back(self(self, operand));
+              if (!offset && op != element) {
+                if (Value value = lowerScalarExpr(*op, mapped))
+                  return mapped[v] = value;
+                IRMapping args;
+                for (auto [old, value] :
+                     llvm::zip_equal(op->getOperands(), inputs))
+                  args.map(old, old.getType().isIndex() ? toIdx(value) : value);
+                Value value = b.clone(*op, args)->getResult(0);
+                return mapped[v] = value.getType().isIndex() ? toI64(value) : value;
               }
-              Value target = op.getResult(0).getType().isF32() ? floats : ints;
-              makeOp("vec_scalar", {target, input, sc, strip}, {},
-                     {b.getNamedAttr("op", b.getStringAttr(prim))});
-              input = target;
-            }
+              Value dst = op == element ? makeAddr(src, {n}, {cI64(bk)}, 1)
+                                        : fragment(offset.getInt(), v.getType());
+              if (auto read = dyn_cast<memref::LoadOp>(op)) {
+                sync("all");
+                forLoop(cI64(0), count, cI64(1), [&](Value k) {
+                  auto scalar = mapped;
+                  for (Value index : read.getIndices())
+                    if (auto ptr = mapped.lookup(index);
+                        isa<MemRefType>(ptr.getType()))
+                      scalar[index] = loadAt(ptr, k);
+                  storeAt(dst, k, lowerScalarExpr(*op, scalar));
+                });
+              } else {
+                auto apply = b.create<FilterApplyOp>(
+                    op->getLoc(), dst, count, full ? b.getUnitAttr() : UnitAttr{},
+                    inputs);
+                OpBuilder::InsertionGuard guard(b);
+                Block *body = b.createBlock(&apply.getBody());
+                IRMapping args;
+                for (Value operand : op->getOperands())
+                  args.map(operand, body->addArgument(operand.getType(), op->getLoc()));
+                auto *scalar = b.clone(*op, args);
+                scalar->removeAttr("dsa.filter_offset");
+                scalar->removeAttr("dsa.filter_element");
+              }
+              return mapped[v] = dst;
+            };
+            emit(emit, element->getResult(0));
             sync("compute");
-          };
-          if (!element->hasAttr("dsa.filter_lane"))
-            scalar();
-          else if (kTail)
-            ifThenElse(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
-                                               ks, cI64(bk)),
-                       {}, vector, scalar);
-          else
-            vector();
-        });
+          });
+        };
+        const auto *caps = profile.services.get<intentdsl::dsa::LocalSupply>();
+        bool aligned = bk * 2 % caps->alignment == 0;
+        if (aligned && kTail)
+          ifThenElse(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                             ks, cI64(bk)),
+                     {}, [&] { stageFilter(cI64(bk), true); },
+                     [&] { stageFilter(ks, false); });
+        else
+          stageFilter(ks, aligned);
         sync("all");
         memcpy1D(flt, src, cI64(bk * bn), "NRAM2WRAM");
         sync("io");

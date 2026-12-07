@@ -399,6 +399,36 @@ struct AddressTiledAccessModel
 };
 } // namespace
 
+LogicalResult FilterApplyOp::verify() {
+  auto localElement = [&](Value value) -> Type {
+    if (hasMemSpace(value, 1))
+      return cast<MemRefType>(value.getType()).getElementType();
+    return value.getType().isIntOrIndexOrFloat() ? value.getType() : Type{};
+  };
+  auto storageType = [&](Type type) -> Type {
+    return type && type.isIndex() ? IntegerType::get(getContext(), 64) : type;
+  };
+  if (!hasMemSpace(getOutput(), 1) || getBody().empty())
+    return emitOpError("requires an NRAM output and a scalar body");
+  Block &body = getBody().front();
+  if (!llvm::hasSingleElement(body) || body.getNumArguments() != getInputs().size())
+    return emitOpError("requires one scalar operation with arguments matching inputs");
+  Operation &scalar = body.front();
+  if (scalar.getNumResults() != 1 || scalar.getNumRegions() ||
+      !isMemoryEffectFree(&scalar) ||
+      localElement(getOutput()) != storageType(scalar.getResult(0).getType()))
+    return emitOpError("requires a pure scalar result matching the NRAM output");
+  for (auto [arg, input] : llvm::zip_equal(body.getArguments(), getInputs()))
+    if (storageType(arg.getType()) != storageType(localElement(input)))
+      return emitOpError("input and scalar argument types differ");
+  if (llvm::any_of(scalar.getOperands(), [&](Value operand) {
+        auto arg = dyn_cast<BlockArgument>(operand);
+        return !arg || arg.getOwner() != &body;
+      }))
+    return emitOpError("scalar body must read its own arguments");
+  return success();
+}
+
 void NramBufferOp::getEffects(EffectList &effects) {
   effects.emplace_back(MemoryEffects::Allocate::get(),
                        getOperation()->getOpResult(0));
