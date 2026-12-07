@@ -785,21 +785,7 @@ LogicalResult PanelSchedule::emitPanels() {
                   if (!isa<RankedTensorType>(result.getType()))
                     ownerScalars.insert(result);
 
-                // Pre-evaluate owner/strip-invariant scalar ops in loop body.
-                llvm::DenseMap<Value, Value> loopScalars = scalarEnv;
-                for (Operation &bop : loop.getBody()->without_terminator()) {
-                  if (bop.hasAttr("dsa.member_offsets") ||
-                      isa<scf::ForOp, scf::IfOp>(bop))
-                    continue;
-                  if (bop.getNumResults() == 1 &&
-                      !isa<RankedTensorType>(bop.getResult(0).getType()) &&
-                      llvm::all_of(bop.getOperands(), [&](Value u) {
-                        return loopScalars.count(u);
-                      })) {
-                    if (Value sv = lowerScalarExpr(bop, loopScalars))
-                      loopScalars[bop.getResult(0)] = sv;
-                  }
-                }
+                const auto &loopScalars = scalarEnv;
 
                 // Check whether every carry update in this loop is identity-padded
                 // past the active prefix, so later strips cannot update a carry.

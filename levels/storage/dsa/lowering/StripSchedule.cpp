@@ -3,6 +3,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/Transforms/LoopInvariantCodeMotionUtils.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 namespace intentdsl::dsa {
 using namespace mlir;
@@ -57,6 +58,18 @@ LogicalResult stripMineOwnerLoops(Operation &space) {
   for (Operation &op : space.getRegion(0).front().without_terminator())
     if (isa<scf::ForOp>(op) && op.hasAttr("dsa.strip_extent"))
       loops.push_back(&op);
+  for (Operation *op : loops) {
+    LoopLikeOpInterface loop = cast<LoopLikeOpInterface>(op);
+    // A resident value has a storage lifetime in the strip. Move only
+    // speculatable scalar SSA computations across that allocation scope.
+    moveLoopInvariantCode(loop.getLoopRegions(),
+        [&](Value v, Region *) { return loop.isDefinedOutsideOfLoop(v); },
+        [](Operation *op, Region *) {
+          return op->getNumResults() == 1 &&
+                 op->getResult(0).getType().isIntOrIndexOrFloat() &&
+                 !op->hasAttr("dsa.member_offsets") && isPure(op);
+        }, [&](Operation *invariant, Region *) { loop.moveOutOfLoop(invariant); });
+  }
   RewritePatternSet patterns(space.getContext());
   patterns.add<StripMine>(space.getContext(), span.getInt());
   GreedyRewriteConfig config;
