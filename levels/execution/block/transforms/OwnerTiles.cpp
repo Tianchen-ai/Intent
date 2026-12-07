@@ -2474,6 +2474,9 @@ LogicalResult OwnerTiles::build() {
   lowerBody(space.getRegion(0).front(), outer, active);
   if(projectionFailed)return failure();
   op("end");
+  IRRewriter rw(fn.getContext());
+  for (auto strip : memberStrips)
+    (void)strip.promoteIfSingleIteration(rw);
   // Fold redundant zero-selects over zero-padded tile_read ops and eliminate
   // dead pure operations left behind by folded guards or unrolled bodies.
   auto isZeroVal = [](Value v) -> bool {

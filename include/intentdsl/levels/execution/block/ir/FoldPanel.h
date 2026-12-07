@@ -1,4 +1,7 @@
 #pragma once
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -50,30 +53,17 @@ inline bool panelFoldBlock(mlir::Block &block, bool topLevel) {
     }
     if (v.getNumRegions() != 0)
       return false;
-    auto kind = v.getName().stripDialect();
-    if (topLevel && (kind == "slice_read" || kind == "lane_sum" ||
-                     llvm::StringSwitch<bool>(v.getName().getStringRef())
-                         .Cases("memref.load", "arith.floordivsi",
-                                "arith.remsi", true)
-                         .Default(false)))
+    if (topLevel && (mlir::isa<mlir::memref::LoadOp, kir::OwnerLaneSum>(v) ||
+                     (mlir::isa<kir::OwnerSlice>(v) &&
+                      !mlir::cast<kir::OwnerSlice>(v).getStoredMember())))
       continue;
-    if (auto cmp = mlir::dyn_cast<mlir::arith::CmpIOp>(v)) {
-      if (!supportedPanelCmpI(cmp))
-        return false;
+    if (mlir::isa<mlir::arith::ConstantOp, kir::OwnerLaneSplat>(v))
       continue;
-    }
-    if (kind != "lane_splat" &&
-        !llvm::StringSwitch<bool>(v.getName().getStringRef())
-             .Cases("arith.index_cast", "arith.constant", true)
-             .Cases("arith.sitofp", "arith.fptosi", "arith.cmpf", true)
-             .Cases("arith.extf", "arith.truncf", "arith.maxnumf", true)
-             .Cases("arith.minnumf", "arith.minimumf", "arith.minsi", true)
-             .Cases("arith.addf", "arith.mulf", "arith.subf", "arith.divf", true)
-             .Cases("arith.addi", "arith.subi", "arith.muli", true)
-             .Cases("arith.andi", "arith.ori", "arith.xori", true)
-             .Cases("arith.select", "math.exp", "math.exp2", "math.log",
-                    "math.absf", true)
-             .Default(false))
+    // A point op lifts over the varying axes of its operands. An if converted
+    // to lane predicates may speculate only operations that are safe to move.
+    if (!v.hasTrait<mlir::OpTrait::Elementwise>() ||
+        !mlir::isMemoryEffectFree(&v) || v.getNumResults() != 1 ||
+        !v.getNumOperands() || (!topLevel && !mlir::isSpeculatable(&v)))
       return false;
   }
   return true;
@@ -367,15 +357,32 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
   return true;
 }
 inline bool panelFold(mlir::scf::ForOp loop, bool paired) {
-  return loop->hasAttr("kir.reassociate") ||
-         (paired && loop->hasAttr("block.ordered_members"));
+  if (!(loop->hasAttr("kir.reassociate") ||
+        (paired && loop->hasAttr("block.ordered_members"))) ||
+      !mlir::matchPattern(loop.getStep(), mlir::m_One()) ||
+      !loop.getNumRegionIterArgs())
+    return false;
+  for (auto [i, carry] : llvm::enumerate(loop.getRegionIterArgs())) {
+    llvm::SmallVector<mlir::Operation *> combine;
+    if (!mlir::matchReduction(loop.getRegionIterArgs(), i, combine) ||
+        combine.size() != 1 ||
+        !mlir::isa<mlir::arith::MaxNumFOp, mlir::arith::AddFOp>(
+            combine.front()) ||
+        combine.front()->getOperand(0) != carry)
+      return false;
+    if (loop->hasAttr("block.ordered_members") &&
+        (!mlir::isa<mlir::RankedTensorType>(carry.getType()) ||
+         !mlir::isa<mlir::arith::AddFOp>(combine.front())))
+      return false;
+  }
+  return panelFoldBlock(*loop.getBody(), true);
 }
 inline bool panelFolds(mlir::Operation *o,
                        const compilerinfra::TargetProfile &p, int64_t panel,
                        bool paired = false) {
   auto machine = p.services.get<OwnerMachine>();
-  if (!machine || machine->parallelMembers < 16 || panel < 16 ||
-      panel > 4096 || !llvm::isPowerOf2_64(panel))
+  if (!machine || machine->parallelMembers < 16 || panel < 16 || panel > 4096 ||
+      !llvm::isPowerOf2_64(panel))
     return false;
   if (panel > 512) {
     auto facts = p.services.get<CallFacts>();
@@ -385,31 +392,9 @@ inline bool panelFolds(mlir::Operation *o,
     if (maxExt > 0 && panel > int64_t(llvm::PowerOf2Ceil(maxExt)))
       return false;
   }
-  bool matched = false;
-  auto &body = o->getRegion(0).front();
-  for (auto loop : body.getOps<mlir::scf::ForOp>()) {
-    if (!panelFold(loop, paired))
-      continue;
-    if (!mlir::matchPattern(loop.getStep(), mlir::m_One()) ||
-        loop.getNumRegionIterArgs() == 0)
-      return false;
-    for (auto [idx, v] :
-         llvm::enumerate(loop.getBody()->getTerminator()->getOperands())) {
-      auto *op = v.getDefiningOp();
-      if (!op || !mlir::isa<mlir::arith::MaxNumFOp, mlir::arith::AddFOp>(op) ||
-          op->getOperand(0) != loop.getRegionIterArgs()[idx])
-        return false;
-      if (loop->hasAttr("block.ordered_members") &&
-          (!mlir::isa<mlir::RankedTensorType>(v.getType()) ||
-           !mlir::isa<mlir::arith::AddFOp>(op) ||
-           !loop.getRegionIterArgs()[idx].hasOneUse() || !op->hasOneUse()))
-        return false;
-    }
-    if (!panelFoldBlock(*loop.getBody(), true))
-      return false;
-    matched = true;
-  }
-  return matched;
+  return llvm::any_of(
+      o->getRegion(0).front().getOps<mlir::scf::ForOp>(),
+      [&](mlir::scf::ForOp loop) { return panelFold(loop, paired); });
 }
 inline bool hasReassociativeNormalization(mlir::Operation &space) {
   if (space.getNumRegions() == 0 || space.getRegion(0).empty())

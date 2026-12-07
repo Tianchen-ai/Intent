@@ -228,8 +228,18 @@ static SmallVector<Value> reduceWinners(MemberTile &s, Fragment candidate,
   Type bitsType = s.type(domain, t.b.getIntegerType(element.getWidth()));
   Value bits = t.b.create<arith::BitcastOp>(t.loc, bitsType, x);
   Value zero = t.b.create<arith::ConstantIntOp>(t.loc, 0, element.getWidth());
-  Value one =
-      t.reduce(t.select(hit, bits, t.like(zero, bitsType)), "sum", axis);
+  Value selected = t.select(hit, bits, t.like(zero, bitsType));
+  if (element.getWidth() < 32)
+    selected = t.b.create<arith::ExtUIOp>(
+        t.loc, s.type(domain, t.b.getI32Type()), selected);
+  Value one = t.reduce(selected, "sum", axis);
+  if (element.getWidth() < 32)
+    one = t.b.create<arith::TruncIOp>(
+        t.loc,
+        domain == Axis::Both
+            ? s.type(Axis::Owner, t.b.getIntegerType(element.getWidth()))
+            : Type(t.b.getIntegerType(element.getWidth())),
+        one);
   Value winner = t.b.create<arith::BitcastOp>(
       t.loc,
       domain == Axis::Both ? s.type(Axis::Owner, element) : Type(element), one);
@@ -270,6 +280,7 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
   auto strip = b.create<scf::ForOp>(loc, widen(at(source.getLowerBound(), env)),
                                     limit, integer(width), init);
   strip->setAttr(symbol("runtime_range"), b.getUnitAttr());
+  memberStrips.push_back(strip);
   b.setInsertionPointToStart(strip.getBody());
   Value indices = stepped(strip.getInductionVar(), width);
   Value bound = like(limit, indices.getType());
@@ -280,7 +291,7 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
                      like(b.create<arith::SubIOp>(loc, limit, integer(1)),
                           indices.getType()));
   MemberTile s{*this, env, width, mask, inside, {}};
-  auto scope=b.create<scf::ExecuteRegionOp>(loc,TypeRange{});
+  auto scope = b.create<scf::ExecuteRegionOp>(loc, TypeRange{});
   scope.getRegion().takeBody(source.getRegion());
   Block &points = scope.getRegion().front();
   s.placements[points.getArgument(0)] = {indices, Axis::Member};
