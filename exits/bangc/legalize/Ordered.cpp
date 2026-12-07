@@ -9,6 +9,7 @@
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "intentdsl/levels/storage/dsa/Dialect.h.inc"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -3166,6 +3167,7 @@ struct OrderedLowerer {
 LogicalResult lowerOrderedToCallable(ModuleOp m, const TargetProfile &profile) {
   auto *ctx = m.getContext();
   ctx->getOrLoadDialect<intentdsl::bangc_src::BangcSrcDialect>();
+  ctx->getOrLoadDialect<intentdsl::dsa::SupplyDialect>();
   ctx->getOrLoadDialect<scf::SCFDialect>();
   ctx->getOrLoadDialect<arith::ArithDialect>();
   auto fn = *m.getOps<func::FuncOp>().begin();
