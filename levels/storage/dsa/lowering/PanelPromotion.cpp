@@ -1,4 +1,5 @@
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
+#include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -423,6 +424,85 @@ struct PromoteOwnerStore : OpRewritePattern<memref::StoreOp> {
   Operation &space;
 };
 
+struct PlacePanelCarries : OpRewritePattern<scf::ForOp> {
+  PlacePanelCarries(MLIRContext *ctx, Value storage)
+      : OpRewritePattern(ctx), storage(storage) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp strip,
+                                PatternRewriter &b) const override {
+    auto offsets = strip->getAttrOfType<DenseI64ArrayAttr>("dsa.member_offsets");
+    if (!strip->hasAttr("dsa.strip_mined") || !offsets ||
+        offsets.size() != strip.getNumResults() || !strip.getNumResults())
+      return failure();
+    if (auto binding = strip.getInitArgs().front().getDefiningOp<UnrealizedConversionCastOp>();
+        binding && binding.getInputs().front().getDefiningOp<scf::ExecuteRegionOp>())
+      return failure();
+    SmallVector<Type> types;
+    for (Value carry : strip.getResults()) {
+      auto type = panelPlacement(carry);
+      if (!type || type.getRank() < 1 || type.getRank() > 2)
+        return b.notifyMatchFailure(strip, "carry has no placed owner view");
+      types.push_back(type);
+    }
+
+    Location loc = strip.getLoc();
+    SmallVector<Value> seeds;
+    for (Value seed : strip.getInitArgs()) {
+      Value input = panelPlacement(seed) ? seed : panelSource(seed);
+      if (auto type = panelPlacement(input))
+        input = b.create<UnrealizedConversionCastOp>(loc, TypeRange{type},
+                                                     ValueRange{input}).getResult(0);
+      seeds.push_back(input);
+    }
+    auto stage = b.create<scf::ExecuteRegionOp>(loc, types);
+    {
+      OpBuilder::InsertionGuard guard(b);
+      b.createBlock(&stage.getRegion());
+      auto c = [&](int64_t n) -> Value {
+        return b.create<arith::ConstantIntOp>(loc, n, 64);
+      };
+      SmallVector<Value> views;
+      for (auto [k, seed] : llvm::enumerate(seeds)) {
+        auto type = cast<MemRefType>(types[k]);
+        Value dst = b.create<LocalViewOp>(loc, type, storage, c(offsets[k]));
+        views.push_back(dst);
+        auto [strides, offset] = type.getStridesAndOffset();
+        int64_t cells = type.getDimSize(0) * strides.front();
+        if (auto seedType = dyn_cast<MemRefType>(seed.getType())) {
+          if (seedType.getRank() == type.getRank()) {
+            b.create<TransferOp>(loc, dst, seed, c(cells), false);
+            continue;
+          }
+          Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+          Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+          Value rows = b.create<arith::ConstantIndexOp>(loc, type.getDimSize(0));
+          Value pitch = c(strides.front());
+          b.create<scf::ForOp>(loc, zero, rows, one, ValueRange{},
+              [&](OpBuilder &at, Location loc, Value iv, ValueRange) {
+                Value r = at.create<arith::IndexCastOp>(loc, at.getI64Type(), iv);
+                Value out = at.create<LinearAddressOp>(
+                    loc, type, dst, ValueRange{r}, ValueRange{pitch});
+                Value fill = at.create<LoadElementOp>(
+                    loc, type.getElementType(), seed, r);
+                at.create<LocalFillOp>(loc, out, pitch, fill);
+                at.create<scf::YieldOp>(loc);
+              });
+        } else {
+          b.create<LocalFillOp>(loc, dst, c(cells), seed);
+        }
+      }
+      b.create<FenceOp>(loc, FenceScope::Compute);
+      b.create<scf::YieldOp>(loc, views);
+    }
+    auto bound = b.create<UnrealizedConversionCastOp>(
+        loc, strip.getResultTypes(), stage.getResults());
+    b.modifyOpInPlace(strip, [&] { strip.getInitArgsMutable().assign(bound.getResults()); });
+    return success();
+  }
+
+  Value storage;
+};
+
 void eraseCopy(memref::CopyOp op, memref::ReinterpretCastOp dst,
                memref::ReinterpretCastOp src, PatternRewriter &b) {
   b.eraseOp(op);
@@ -583,7 +663,7 @@ LogicalResult promotePanelAccesses(Operation &space, Value storage) {
   });
   Block &owners = space.getRegion(0).front();
   for (Operation &op : owners.without_terminator())
-    if (isa<OrderedSliceWrite, memref::StoreOp>(op))
+    if (isa<OrderedSliceWrite, memref::StoreOp>(op) || op.hasAttr("dsa.strip_mined"))
       reads.push_back(&op);
   RewritePatternSet patterns(space.getContext());
   int64_t rows = space.getAttrOfType<IntegerAttr>("dsa.panel_rows").getInt();
@@ -591,6 +671,7 @@ LogicalResult promotePanelAccesses(Operation &space, Value storage) {
   patterns.add<PromoteStripLoad>(space.getContext(), storage, rows, span);
   patterns.add<PromoteSliceRead>(space.getContext(), space, storage);
   patterns.add<PromoteSliceWrite, PromoteOwnerStore>(space.getContext(), space);
+  patterns.add<PlacePanelCarries>(space.getContext(), storage);
   GreedyRewriteConfig config;
   config.fold = false;
   config.cseConstants = false;
@@ -607,6 +688,13 @@ LogicalResult promotePanelAccesses(Operation &space, Value storage) {
   });
   if (unpromoted.wasInterrupted())
     return failure();
+  for (auto strip : owners.getOps<scf::ForOp>()) {
+    if (!strip->hasAttr("dsa.strip_mined"))
+      continue;
+    auto binding = strip.getInitArgs().front().getDefiningOp<UnrealizedConversionCastOp>();
+    if (!binding || !binding.getInputs().front().getDefiningOp<scf::ExecuteRegionOp>())
+      return strip.emitOpError("could not initialize the selected carry placement");
+  }
   return success(!space.walk([&](OrderedSliceRead read) {
     if (read->hasAttr("dsa.panel_paged") ||
         (read->getBlock() != &space.getRegion(0).front() && !enclosingStrip(read)))

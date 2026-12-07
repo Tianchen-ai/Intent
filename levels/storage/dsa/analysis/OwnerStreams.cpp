@@ -1469,11 +1469,8 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
       extents.push_back(M);
     if (where.strip)
       extents.push_back(S);
-    if (where.members) {
-      auto paddedWidth = padded.find(where.members);
-      extents.push_back(paddedWidth == padded.end() ? where.members
-                                                    : paddedWidth->second);
-    }
+    if (where.members)
+      extents.push_back(where.members);
     if (extents.empty())
       continue;
     Type element = getElementTypeOrSelf(where.storage.getType());
@@ -1482,8 +1479,16 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
     auto *producer = result.getOwner();
     auto &types = res.residentTypes[producer];
     types.resize(producer->getNumResults());
+    MemRefLayoutAttrInterface localLayout;
+    if (auto width = padded.find(where.members); width != padded.end()) {
+      SmallVector<int64_t, 3> strides(extents.size(), 1);
+      for (size_t axis = extents.size() - 1; axis > 0; --axis)
+        strides[axis - 1] = strides[axis] *
+            (axis == extents.size() - 1 ? width->second : extents[axis]);
+      localLayout = StridedLayoutAttr::get(fn.getContext(), 0, strides);
+    }
     types[result.getResultNumber()] = MemRefType::get(
-        extents, element, AffineMap{}, b.getStringAttr("private"));
+        extents, element, localLayout, b.getStringAttr("private"));
   }
   res.memberWidths = std::move(memberWidths);
   res.ownerUniform = std::move(ownerUniform);

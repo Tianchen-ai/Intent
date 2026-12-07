@@ -32,7 +32,10 @@ int64_t memberPitch(Value value) {
   if (!isa<RankedTensorType>(value.getType()))
     return 0;
   auto type = panelPlacement(value);
-  return type ? type.getShape().back() : 0;
+  if (!type)
+    return 0;
+  auto [strides, offset] = type.getStridesAndOffset();
+  return strides.size() > 1 ? strides[strides.size() - 2] : type.getShape().back();
 }
 
 struct LocalExpression {
@@ -481,6 +484,15 @@ LogicalResult PanelSchedule::emitPanels() {
                     b.create<arith::SubIOp>(loc, cI64(rows), rowBase)));
             };
             scalarEnv.erase(rowArg);
+            auto resident = [&](Value binding) -> Value {
+              auto cast = binding.getDefiningOp<UnrealizedConversionCastOp>();
+              if (!cast)
+                return {};
+              Value original = cast.getInputs().front();
+              if (binding.getType().isIndex())
+                return b.create<arith::ConstantIndexOp>(loc, memberPitch(original));
+              return slotEnv.lookup(original);
+            };
 
             auto evalScalarBlockForRow =
                 [&](Block &subBlk, Value r,
@@ -630,16 +642,6 @@ LogicalResult PanelSchedule::emitPanels() {
               if (auto stage = dyn_cast<scf::ExecuteRegionOp>(op)) {
                 if (stage.getNumResults())
                   continue;
-                auto resident = [&](Value binding) -> Value {
-                  auto cast = binding.getDefiningOp<UnrealizedConversionCastOp>();
-                  if (!cast)
-                    return {};
-                  Value original = cast.getInputs().front();
-                  if (binding.getType().isIndex())
-                    return b.create<arith::ConstantIndexOp>(
-                        loc, memberPitch(original));
-                  return slotEnv.lookup(original);
-                };
                 if (failed(projectAccess(stage, scalarEnv, {{rowArg, rowBase}},
                                          resident)))
                   return;
@@ -775,39 +777,23 @@ LogicalResult PanelSchedule::emitPanels() {
                 curLoopHasWindow = hasWindow;
                 windowZeroedStrips.clear();
 
-                // Initialize all loop-carried slots from initArgs.
+                // Bind the source recurrence to its placed views.
                 auto *yieldOp = loop.getBody()->getTerminator();
-                for (unsigned k = 0; k < loop.getNumResults(); ++k) {
-                  Value initV = strip.getInitArgs()[k];
-                  Value iterV = loop.getRegionIterArgs()[k];
-                  Value resV = strip.getResult(k);
-                  Value cSlot = slotAt(&op, k, b.getF32Type());
-                  if (!isa<RankedTensorType>(resV.getType())) {
-                    if (ownerScalars.contains(initV))
-                      transfer(cSlot, slotEnv.lookup(initV), cI64(M));
-                    else
-                      fillVec(cSlot, cI64(M), scalarEnv.lookup(initV));
-                    ownerScalars.insert(resV);
-                  } else {
-                    int64_t F = memberPitch(resV);
-                    if (slotEnv.contains(initV)) {
-                      transfer(cSlot, slotEnv.lookup(initV), cI64(M * F));
-                    } else {
-                      Value sp = intentdsl::dsa::panelSource(initV);
-                      if (ownerScalars.contains(sp)) {
-                        forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
-                          fillVec(makeAddr(cSlot, {r}, {cI64(F)}), cI64(F),
-                                  loadAt(slotEnv.lookup(sp), r));
-                        });
-                      } else {
-                        fillVec(cSlot, cI64(M * F), scalarEnv.lookup(sp));
-                      }
-                    }
-                  }
-                  slotEnv[iterV] = cSlot;
-                  slotEnv[resV] = cSlot;
+                auto binding =
+                    strip.getInitArgs().front().getDefiningOp<UnrealizedConversionCastOp>();
+                auto initialization =
+                    binding.getInputs().front().getDefiningOp<scf::ExecuteRegionOp>();
+                auto carries = projectAccess(initialization, scalarEnv,
+                                              {{rowArg, rowBase}}, resident);
+                if (failed(carries))
+                  return;
+                for (auto [iter, result, slot] :
+                     llvm::zip_equal(loop.getRegionIterArgs(), strip.getResults(), *carries)) {
+                  slotEnv[iter] = slot;
+                  slotEnv[result] = slot;
+                  if (!isa<RankedTensorType>(result.getType()))
+                    ownerScalars.insert(result);
                 }
-                fence(FenceScope::Compute);
 
                 // Pre-evaluate owner/strip-invariant scalar ops in loop body.
                 llvm::DenseMap<Value, Value> loopScalars = scalarEnv;
@@ -1479,7 +1465,7 @@ LogicalResult PanelSchedule::emitPanels() {
                     unsigned seedArg = combine.getOperand(0) == iter ? 0 : 1;
                     Value term = combine.getOperand(1 - seedArg);
                     Value carry = slotEnv.lookup(iter);
-                    int64_t members = intentdsl::kir::memberExtent(fn, iter, "block.shape");
+                    int64_t members = panelPlacement(iter).getShape().back();
                     int64_t stride = memberPitch(iter);
                     auto generic = [&] {
                       fence(FenceScope::Compute);
@@ -1561,7 +1547,7 @@ LogicalResult PanelSchedule::emitPanels() {
                     if (isa<RankedTensorType>(loop.getResult(k).getType()))
                       continue;
                     Value iterV = loop.getRegionIterArgs()[k];
-                    Value carrySlot = slotAt(&op, k, b.getF32Type());
+                    Value carrySlot = slotEnv.lookup(iterV);
                     Operation *comb = yieldOp->getOperand(k).getDefiningOp();
                     unsigned carryOperand = comb->getOperand(0) == iterV ? 0 : 1;
                     Value stripV = comb->getOperand(1 - carryOperand);
