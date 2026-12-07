@@ -6,7 +6,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Matchers.h"
-#include "mlir/Transforms/LoopInvariantCodeMotionUtils.h"
+#include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 namespace intentdsl::dsa {
 using namespace mlir;
@@ -22,30 +22,10 @@ struct StripMine : OpRewritePattern<scf::ForOp> {
     if (!matchPattern(loop.getStep(), m_One()))
       return rewriter.notifyMatchFailure(loop, "strip schedule requires a unit step");
 
-    Location loc = loop.getLoc();
-    Type indexType = loop.getInductionVar().getType();
-    Value width = rewriter.create<arith::ConstantOp>(
-        loc, rewriter.getIntegerAttr(indexType, span));
-    auto strip = rewriter.create<scf::ForOp>(
-        loc, loop.getLowerBound(), loop.getUpperBound(), width, loop.getInitArgs());
-    strip->setAttrs(loop->getAttrs());
+    auto [strip, points] = block::stripMineOwner(rewriter, loop, span);
     strip->setAttr("dsa.strip_mined", rewriter.getUnitAttr());
-    rewriter.setInsertionPointToStart(strip.getBody());
-    Value base = strip.getInductionVar();
-    Value end = rewriter.create<arith::MinSIOp>(
-        loc, loop.getUpperBound(), rewriter.create<arith::AddIOp>(loc, base, width));
-    auto points = rewriter.create<scf::ForOp>(
-        loc, base, end, loop.getStep(), strip.getRegionIterArgs());
     if (Attribute placement = strip->getAttr("dsa.panel_placement"))
       points->setAttr("dsa.panel_placement", placement);
-    rewriter.eraseBlock(points.getBody());
-    rewriter.inlineRegionBefore(loop.getRegion(), points.getRegion(),
-                               points.getRegion().end());
-    if (strip.getNumResults()) {
-      rewriter.setInsertionPointToEnd(strip.getBody());
-      rewriter.create<scf::YieldOp>(loc, points.getResults());
-    }
-    rewriter.replaceOp(loop, strip.getResults());
     return success();
   }
 
@@ -62,18 +42,9 @@ LogicalResult stripMineOwnerLoops(Operation &space) {
     if (isa<scf::ForOp>(op) && op.hasAttr("dsa.strip_extent"))
       loops.push_back(&op);
   for (Operation *op : loops) {
-    LoopLikeOpInterface loop = cast<LoopLikeOpInterface>(op);
-    // A resident value has a storage lifetime in the strip. Move only
-    // speculatable scalar SSA computations across that allocation scope.
-    moveLoopInvariantCode(
-        loop.getLoopRegions(),
-        [&](Value v, Region *) { return loop.isDefinedOutsideOfLoop(v); },
-        [](Operation *op, Region *) {
-          return op->getNumResults() == 1 &&
-                 op->getResult(0).getType().isIntOrIndexOrFloat() &&
-                 !op->hasAttr("dsa.member_offsets") && isPure(op);
-        },
-        [&](Operation *invariant, Region *) { loop.moveOutOfLoop(invariant); });
+    block::hoistOwnerScalars(cast<scf::ForOp>(op), [](Operation *op) {
+      return op->hasAttr("dsa.member_offsets");
+    });
   }
   RewritePatternSet patterns(space.getContext());
   patterns.add<StripMine>(space.getContext(), span.getInt());
