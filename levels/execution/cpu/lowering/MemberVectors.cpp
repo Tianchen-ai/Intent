@@ -309,8 +309,12 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
     if (view) {
       bool uniform = llvm::all_of(indices,
           [&](Value v) { return plan.lane(v) == Lane::Uniform; });
-      if (uniform && isa<scf::IfOp>(op.getParentOp()))
+      bool guarded = isa<scf::IfOp>(op.getParentOp());
+      if (uniform && guarded)
         return reject(&op, "guarded uniform access requires a scalar branch");
+      if (guarded && count && *count < 2 * width &&
+          !machine.maskedContiguousLoads)
+        return reject(&op, "a short guarded range would scalarize memory in every strip");
       // Transfers and gathers vary only along the last dimension. Stores
       // require a ramp so distinct lanes cannot publish to the same element.
       if ((!uniform || write) &&
