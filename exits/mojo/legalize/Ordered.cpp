@@ -18,6 +18,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/RegionUtils.h"
@@ -2799,6 +2800,36 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
       return llvm::any_of(def->getOperands(),
                           [&](Value opr) { return self(self, opr, target); });
     };
+    auto contiguousWidth = [&](Operation &op, Value index) -> int64_t {
+      Value source;
+      ValueRange coordinates;
+      int64_t width = 1;
+      if (auto read = dyn_cast<memref::LoadOp>(op)) {
+        source = read.getMemref();
+        coordinates = read.getIndices();
+      } else if (auto write = dyn_cast<memref::StoreOp>(op)) {
+        source = write.getMemref();
+        coordinates = write.getIndices();
+      } else if (auto read = dyn_cast<vector::TransferReadOp>(op)) {
+        if (!read.getPermutationMap().isMinorIdentity())
+          return 0;
+        source = read.getSource();
+        coordinates = read.getIndices();
+        width = read.getVectorType().getNumElements();
+      } else if (auto write = dyn_cast<vector::TransferWriteOp>(op)) {
+        if (!write.getPermutationMap().isMinorIdentity())
+          return 0;
+        source = write.getSource();
+        coordinates = write.getIndices();
+        width = write.getVectorType().getNumElements();
+      }
+      if (coordinates.empty() || !refsVal(refsVal, coordinates.back(), index))
+        return 0;
+      auto strides = lowerer.argArray(source, "cpu.strides");
+      return strides && !strides.empty() && strides.asArrayRef().back() == 1
+                 ? width
+                 : 0;
+    };
     bool hasOwnerContigMem = false;
     space.walk([&](Operation *op) {
       StringRef k = op->getName().stripDialect();
@@ -2807,19 +2838,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
         hasOwnerContigMem = true;
         return;
       }
-      if (auto ld = dyn_cast<memref::LoadOp>(op)) {
-        auto st = lowerer.argArray(ld.getMemref(), "cpu.strides");
-        if (innerArg && !ld.getIndices().empty() && st && !st.empty() &&
-            st[st.size() - 1] == 1 &&
-            refsVal(refsVal, ld.getIndices().back(), innerArg))
-          hasOwnerContigMem = true;
-      } else if (auto sto = dyn_cast<memref::StoreOp>(op)) {
-        auto st = lowerer.argArray(sto.getMemref(), "cpu.strides");
-        if (innerArg && !sto.getIndices().empty() && st && !st.empty() &&
-            st[st.size() - 1] == 1 &&
-            refsVal(refsVal, sto.getIndices().back(), innerArg))
-          hasOwnerContigMem = true;
-      }
+      hasOwnerContigMem |= contiguousWidth(*op, innerArg) != 0;
     });
     bool hasInnerContigFor = false;
     for (Operation &op : topBb) {
@@ -2827,24 +2846,11 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
       if (!f)
         continue;
       auto stCst = f.getStep().getDefiningOp<arith::ConstantIndexOp>();
-      if (!stCst || stCst.value() != 1)
+      if (!stCst || stCst.value() <= 0)
         continue;
       Value iv = f.getInductionVar();
-      for (Operation &bop : f.getBody()->without_terminator()) {
-        if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
-          auto st = lowerer.argArray(ld.getMemref(), "cpu.strides");
-          if (!ld.getIndices().empty() && st && !st.empty() &&
-              st[st.size() - 1] == 1 &&
-              refsVal(refsVal, ld.getIndices().back(), iv))
-            hasInnerContigFor = true;
-        } else if (auto sto = dyn_cast<memref::StoreOp>(bop)) {
-          auto st = lowerer.argArray(sto.getMemref(), "cpu.strides");
-          if (!sto.getIndices().empty() && st && !st.empty() &&
-              st[st.size() - 1] == 1 &&
-              refsVal(refsVal, sto.getIndices().back(), iv))
-            hasInnerContigFor = true;
-        }
-      }
+      hasInnerContigFor |= llvm::any_of(f.getBody()->without_terminator(),
+          [&](Operation &member) { return contiguousWidth(member, iv) == stCst.value(); });
     }
     if (!space.hasAttr("cpu.owner_pitch") && !hasOwnerContigMem &&
         hasInnerContigFor) {
