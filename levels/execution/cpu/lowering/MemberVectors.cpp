@@ -103,18 +103,16 @@ bool scalarElementwise(Operation &op) {
          llvm::all_of(op.getOperandTypes(), elementBits);
 }
 
-bool projectableBranch(Block &block, bool hasResults) {
-  unsigned effects = 0;
+bool projectableBranch(Block &block) {
   for (Operation &op : block.without_terminator()) {
-    if ((hasResults && isa<memref::LoadOp>(op)) ||
-        (!hasResults && isa<memref::StoreOp>(op))) {
-      ++effects;
+    // Every load and store receives its own mask. The same access analysis
+    // used for straight-line points checks their relative ordering.
+    if (isa<memref::LoadOp, memref::StoreOp>(op))
       continue;
-    }
     if (!scalarElementwise(op) || !isSpeculatable(&op))
       return false;
   }
-  return effects <= 1;
+  return true;
 }
 
 std::optional<int64_t> aliasGroup(func::FuncOp fn, const CallFacts &facts, Value v) {
@@ -275,10 +273,9 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
   SmallVector<Operation *> points;
   for (Operation &op : loop.getBody()->without_terminator()) {
     if (auto branch = dyn_cast<scf::IfOp>(op)) {
-      bool hasResults = branch.getNumResults() != 0;
       if (!llvm::all_of(branch.getResultTypes(), elementBits) ||
-          !projectableBranch(*branch.thenBlock(), hasResults) ||
-          (branch.elseBlock() && !projectableBranch(*branch.elseBlock(), hasResults)))
+          !projectableBranch(*branch.thenBlock()) ||
+          (branch.elseBlock() && !projectableBranch(*branch.elseBlock())))
         return reject(&op, "branch requires speculatable elementwise operations and isolated memory effects");
       for (Region &region : branch->getRegions())
         if (!region.empty())
