@@ -14,7 +14,11 @@ std::optional<PrefixCarry> matchPrefixCarry(scf::ForOp);
 void stagePrefixPoints(scf::ForOp, PrefixCarry);
 void populateStripPrefixes(RewritePatternSet &, StripProjection &, Value carry,
                            Value seed, PrefixCarry);
+void populateSortedPrefix(RewritePatternSet &, StripProjection &, Value carry,
+                           Value seed, PrefixCarry);
+void useNativeHistograms(scf::ForOp);
 void proveDistinctMemberStores(func::FuncOp, Operation &space);
+bool hasSortablePrefix(scf::ForOp);
 inline constexpr llvm::StringLiteral distinctMemberStore =
     "block.distinct_member_store";
 } // namespace intentdsl::block

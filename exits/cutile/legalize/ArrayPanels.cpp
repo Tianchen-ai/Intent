@@ -420,7 +420,7 @@ static Value sortKeys(Tiles &t, Value keys) {
     for (int64_t span = size / 2; span; span /= 2) {
       int64_t groups = n / (2 * span);
       Value block = reshape(t, keys, {groups, 2, span});
-      Type halfTy = t.shaped({groups, 1, span}, t.b.getI32Type());
+      Type halfTy = t.shaped({groups, 1, span}, t.elem(keys.getType()));
       auto half = [&](int64_t side) {
         return t
             .op("extract_half", block, halfTy,

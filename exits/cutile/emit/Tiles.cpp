@@ -72,6 +72,10 @@ TerminalPrinter cutilePrinter() {
       "$r0 = ct.extract($0,(0,{side},0),shape=({groups},1,{span}))");
   p.operations["ct_src.cat_pair"] =
       PrintRule::format("$r0 = ct.cat(($0,$1),1)");
+  p.operations["ct_src.tile_cat"] =
+      PrintRule::format("$r0 = ct.cat(($0,$1),0)");
+  p.operations["ct_src.tile_half"] =
+      PrintRule::format("$r0 = ct.extract($0,({side},),shape=({width},))");
   p.operations["ct_src.run_length_scan"] = PrintRule::format(
       "$r0 = ct.scan(($0,$1),0,lambda "
       "a,n,b,m:(b,ct.where(a==b,n+m,m)),(-1,0),reverse=({reverse}!=0))[1]");

@@ -233,4 +233,23 @@ void proveDistinctMemberStores(func::FuncOp fn, Operation &space) {
       store->setAttr(distinctMemberStore, UnitAttr::get(fn.getContext()));
   });
 }
+
+bool hasSortablePrefix(scf::ForOp loop) {
+  auto stores = loop.getBody()->getOps<memref::StoreOp>();
+  if (stores.empty() || !llvm::all_of(stores, [](memref::StoreOp store) {
+        return store->hasAttrOfType<UnitAttr>(distinctMemberStore);
+      }))
+    return false;
+  auto increment = indexedIncrement(loop);
+  auto prefix = matchPrefixCarry(loop);
+  if (!increment || !prefix || !prefix->observesOld || prefix->observesNext ||
+      !matchPattern(increment->delta, m_One()))
+    return false;
+  return llvm::all_of(loop.getRegionIterArgs().front().getUsers(), [&](Operation *op) {
+    if (op == prefix->combine)
+      return true;
+    auto extract = cast<tensor::ExtractOp>(op);
+    return llvm::equal(extract.getIndices(), ValueRange{increment->key});
+  });
+}
 } // namespace intentdsl::block

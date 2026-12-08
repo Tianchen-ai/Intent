@@ -84,6 +84,12 @@ TerminalPrinter tilePrinter() {
       PrintRule::format("$r0 = tl.cumsum($0,axis=1)");
   p.operations["triton_src.tile_sort"] =
       PrintRule::format("$r0 = tl.sort($0,0)");
+  p.operations["triton_src.tile_cat"] =
+      PrintRule::format("$r0 = tl.reshape(tl.trans(tl.join($0,$1)),(2*$0.shape[0],))");
+  p.operations["triton_src.tile_half"] = PrintRule::format(
+      "$r0 = tl.split(tl.trans(tl.reshape($0,(2,{width}))))[{side}]");
+  p.operations["triton_src.tile_run_sum"] = PrintRule::format(
+      "$r0 = tl.associative_scan(($0,$1),0,combine_sorted_run,reverse=({reverse}!=0))[1]");
   p.operations["triton_src.tile_gather"] =
       PrintRule::format("$r0 = tl.gather($0,$1,axis={axis})");
   p.operations["triton_src.tile_histogram"] =

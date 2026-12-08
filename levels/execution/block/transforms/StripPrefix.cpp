@@ -151,6 +151,10 @@ struct ProjectPrefixExtract : OpRewritePattern<tensor::ExtractOp> {
       : OpRewritePattern(ctx), s(strip) {}
   LogicalResult matchAndRewrite(tensor::ExtractOp op,
                                 PatternRewriter &rw) const override {
+    if (s.sortedTickets) {
+      s.replace(op, s.sortedTickets, Axis::Member, rw);
+      return success();
+    }
     auto it = s.placements.find(op.getTensor());
     if (it == s.placements.end() || !s.memberPayload)
       return failure();
@@ -185,5 +189,6 @@ void populateStripPrefixes(RewritePatternSet &patterns, StripProjection &s,
   auto *ctx = patterns.getContext();
   patterns.add<ProjectPrefix>(ctx, s, carry, seed, prefix);
   patterns.add<ProjectPrefixExtract>(ctx, s);
+  populateSortedPrefix(patterns, s, carry, seed, prefix);
 }
 } // namespace intentdsl::block

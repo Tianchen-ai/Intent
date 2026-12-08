@@ -519,6 +519,9 @@ void intentdsl::itsrc::ItsrcDialect::initialize() {
   TileAtomicXchg::attachInterface<
       TritonAtomicContractModel<TileAtomicXchg, false>>(*ctx);
   TileGather::attachInterface<TritonPureContractModel<TileGather>>(*ctx);
+  TileCat::attachInterface<TritonPureContractModel<TileCat>>(*ctx);
+  TileHalf::attachInterface<TritonPureContractModel<TileHalf>>(*ctx);
+  TileRunSum::attachInterface<TritonPureContractModel<TileRunSum>>(*ctx);
   TileHistogram::attachInterface<TritonPureContractModel<TileHistogram>>(*ctx);
   TileReduce::attachInterface<TritonPureContractModel<TileReduce>>(*ctx);
   RowReduce::attachInterface<TritonPureContractModel<RowReduce>>(*ctx);
@@ -562,6 +565,10 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
       src::TileDot::getOperationName().str(),
       src::TileReduce::getOperationName().str(),
       src::TileAtomicAdd::getOperationName().str(),
+      src::TileHistogram::getOperationName().str(),
+      src::TileCat::getOperationName().str(),
+      src::TileHalf::getOperationName().str(),
+      src::TileRunSum::getOperationName().str(),
       src::Dialect_ScanSum::getOperationName().str()};
   gate.illegalOps.insert(operations.begin(), operations.end());
   unit.patterns.push_back(
@@ -588,6 +595,12 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
               *converter, ctx, "exits/triton::inclusive-scan");
           patterns.add<ConvertRegisterTile<src::TileAtomicAdd, dst::TileAtomicAdd>>(
               *converter, ctx, "exits/triton::tile-atomic-add");
+          patterns.add<ConvertRegisterTile<src::TileHistogram, dst::TileHistogram>>(
+              *converter, ctx, "exits/triton::tile-histogram");
+          patterns.add<ConvertRegisterTile<src::TileCat, dst::TileCat>,
+                       ConvertRegisterTile<src::TileHalf, dst::TileHalf>>(*converter, ctx);
+          patterns.add<ConvertRegisterTile<src::TileRunSum, dst::TileRunSum>>(
+              *converter, ctx, "exits/triton::sorted-run-scan");
         }, true, {},
         [](mlir::DialectRegistry &registry) {
           registry.insert<dst::ItsrcDialect>();

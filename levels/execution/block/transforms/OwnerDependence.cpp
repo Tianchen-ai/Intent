@@ -467,6 +467,7 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
   }
   auto ownerTile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
   int64_t width = memberStripWidth(loop, space, *n, ownerTile.getInt(), p);
+  bool sorted = false;
   if (payload) {
     auto *machine = p.services.get<OwnerMachine>();
     if (!machine || machine->residentRegisters <= payload)
@@ -476,10 +477,18 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
     width = std::min<int64_t>(
         width, llvm::bit_floor<uint64_t>(
                    (machine->residentRegisters - payload) / (2 * payload)));
+    // The compact prefix sorts a seed and a point per lane in two vectors.
+    // Use it when a payload-wide strip would exceed the one-hot budget.
+    if (prefix && width < payload && *n >= payload &&
+        payload <= machine->sortPanelWidth / 2 &&
+        payload <= machine->residentRegisters / 16 && hasSortablePrefix(loop)) {
+      width = payload;
+      sorted = true;
+    }
   }
   if (width < (payload ? 2 : 4) && !extreme)
     return std::nullopt;
-  return MemberStrip{std::max<int64_t>(width, 2), true, extreme};
+  return MemberStrip{std::max<int64_t>(width, 2), true, extreme, sorted};
 }
 static IntegerAttr ownerWidth(Operation &space) {
   if (auto physical = space.getAttrOfType<IntegerAttr>("block.matrix_rows"))
@@ -499,6 +508,8 @@ void planOwnerStrips(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
       hoistOwnerScalars(loop, [](Operation *) { return false; });
       loop->setAttr("block.member_strip",
                     Builder(fn).getI64IntegerAttr(strip->width));
+      if (strip->sortedPrefix)
+        loop->setAttr("block.sorted_prefix", UnitAttr::get(fn.getContext()));
     }
   });
 }
@@ -513,7 +524,8 @@ LogicalResult verifyOwnerStrips(func::FuncOp fn,
                                                  fn, space, rows.getInt(), loop, p)
                                            : std::nullopt;
                          if (!proof || width != Builder(fn).getI64IntegerAttr(
-                                                    proof->width)) {
+                                                    proof->width) ||
+                             proof->sortedPrefix != loop->hasAttr("block.sorted_prefix")) {
                            loop.emitOpError("member strip requires independent "
                                             "accesses or associative carries");
                            return WalkResult::interrupt();

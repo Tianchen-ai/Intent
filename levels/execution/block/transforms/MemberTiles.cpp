@@ -92,6 +92,8 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   int64_t width = s.width;
   s.memberPayload = indexedCarryExtent(source);
   auto prefix = matchPrefixCarry(source);
+  s.sortedPrefix = prefix && source->hasAttr("block.sorted_prefix") &&
+                   access.sortKeys && hasSortablePrefix(source);
   if (prefix)
     stagePrefixPoints(source, *prefix);
   if (s.memberPayload || prefix)
@@ -110,6 +112,7 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   }
   auto [strip, domain] = s.createRange(source, begin, limit);
   memberStrips.push_back(strip);
+  s.memberAnchor = strip;
   Value indices = stepped(domain.getLowerBound(), width);
   auto lo = getConstantIntValue(source.getLowerBound());
   auto hi = getConstantIntValue(source.getUpperBound());
@@ -199,6 +202,8 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   b.setInsertionPointToEnd(strip.getBody());
   b.create<scf::YieldOp>(loc, next);
   b.setInsertionPointAfter(strip);
+  if (!prefix && s.memberPayload && access.nativeTileHistogram)
+    useNativeHistograms(strip);
   return SmallVector<Value>(strip.getResults());
 }
 } // namespace intentdsl::block

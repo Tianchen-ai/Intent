@@ -30,6 +30,9 @@ struct StripProjection {
   DenseMap<Value, Value> uniformCoordinates{};
   Value panelLower, panelUpper;
   int64_t memberPayload = 0;
+  bool sortedPrefix = false;
+  Value sortedTickets;
+  Operation *memberAnchor = nullptr;
 
   Fragment get(Value source);
   Fragment uniform(Fragment fragment);
@@ -52,6 +55,7 @@ struct StripProjection {
 
 void populateStripProjection(RewritePatternSet &, StripProjection &);
 void populateStripAtomics(RewritePatternSet &, StripProjection &);
+void populateShiftDivision(RewritePatternSet &, StripProjection &);
 LogicalResult formAtomicFolds(func::FuncOp, const compilerinfra::TargetProfile &,
                               bool early);
 } // namespace intentdsl::block

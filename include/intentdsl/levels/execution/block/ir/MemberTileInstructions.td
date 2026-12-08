@@ -24,3 +24,15 @@ def TileDot : TileInstruction<"tile_dot", [Pure]> {
 def TileReduce : TileInstruction<"tile_reduce", [Pure]> {
   let arguments=(ins AnyRankedTensor:$fragment, StrAttr:$algebra, I64Attr:$axis); let results=(outs AnyType:$result);
 }
+def TileCat : TileInstruction<"tile_cat", [Pure]> {
+  let arguments=(ins AnyRankedTensor:$left, AnyRankedTensor:$right);
+  let results=(outs AnyRankedTensor:$joined);
+}
+def TileHalf : TileInstruction<"tile_half", [Pure]> {
+  let arguments=(ins AnyRankedTensor:$tile, I64Attr:$side, I64Attr:$width);
+  let results=(outs AnyRankedTensor:$half);
+}
+def TileRunSum : TileInstruction<"tile_run_sum", [Pure]> {
+  let arguments=(ins I32Tensor:$keys, I32Tensor:$values, I64Attr:$reverse);
+  let results=(outs I32Tensor:$sums);
+}

@@ -262,3 +262,7 @@ def TileAtomicAdd : TileInstruction<"tile_atomic_add", [MemoryEffects<[MemRead, 
   let arguments=(ins AnyMemRef:$view, AnyType:$offset, AnyType:$fragment,
                      Optional<AnyType>:$mask, StrAttr:$order);
 }
+def TileHistogram : TileInstruction<"tile_histogram", [Pure]> {
+  let arguments=(ins AnyRankedTensor:$keys, I1Tensor:$mask, I64Attr:$bins);
+  let results=(outs I32Tensor:$counts);
+}

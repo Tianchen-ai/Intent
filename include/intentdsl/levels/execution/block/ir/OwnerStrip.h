@@ -13,6 +13,7 @@ struct MemberStrip {
   int64_t width;
   bool reduction;
   std::optional<ExtremeCarry> extreme = std::nullopt;
+  bool sortedPrefix = false;
 };
 int64_t memberStripWidth(mlir::scf::ForOp, mlir::Operation &space,
                          int64_t extent, int64_t ownerTile,

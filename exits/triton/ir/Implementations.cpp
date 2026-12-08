@@ -180,6 +180,41 @@ void tileContracts(Unit &unit) {
     };
     unit.implementations.push_back({std::move(c), COMPILERINFRA_SOURCE});
   }
+  {
+    ImplementationContract c;
+    c.name = "sorted-run-scan";
+    c.operation = "triton_src.tile_run_sum";
+    c.symbol = "combine_sorted_run";
+    c.source = ImplementationSource::Runtime;
+    c.resource = "runtime/triton/kernels/run_sum.py";
+    c.minimum = Reuse::Native;
+    c.operands = "sorted i32 keys and i32 contributions";
+    c.layout = "one-dimensional CTA tile";
+    c.accumulator = "i32";
+    c.effects = "pure within program instance";
+    c.numerical = "modular sum within each equal-key run";
+    c.estimator = "exits/triton::collective-steps";
+    c.costParameters = {"participants", "width"};
+    c.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.services.get<intentdsl::block::OwnerMachine>())
+        return llvm::createStringError("missing CUDA execution capabilities");
+      return llvm::Error::success();
+    };
+    TypedContract typed;
+    typed.shape.minOperands = typed.shape.maxOperands = 2;
+    typed.shape.minResults = typed.shape.maxResults = 1;
+    typed.operandTypes = typed.resultTypes = {ScalarTypeKind::I32};
+    c.typed = std::move(typed);
+    c.verify = [](Operation *op) {
+      auto type = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+      auto reverse = op->getAttrOfType<IntegerAttr>("reverse");
+      return success(type && type.getRank() == 1 && type.hasStaticShape() &&
+                     llvm::isPowerOf2_64(type.getDimSize(0)) && reverse &&
+                     (reverse.getInt() == 0 || reverse.getInt() == 1) &&
+                     llvm::all_of(op->getOperandTypes(), [&](Type t) { return t == type; }));
+    };
+    unit.implementations.push_back({std::move(c), COMPILERINFRA_SOURCE});
+  }
   for (bool isDot : {true, false}) {
     ImplementationContract c;
     c.name = isDot ? "native-dot" : "row-collective";
@@ -303,14 +338,14 @@ void tileContracts(Unit &unit) {
   }
   {
     ImplementationContract c;
-    c.name = "tile-sort-i32";
+    c.name = "tile-sort";
     c.operation = "triton_src.tile_sort";
     c.symbol = "tl.sort";
     c.source = ImplementationSource::Builtin;
     c.minimum = Reuse::Native;
-    c.operands = "one signed i32 register vector of power-of-two length";
+    c.operands = "one signed integer register vector of power-of-two length";
     c.layout = "one-dimensional CTA tile";
-    c.accumulator = "i32";
+    c.accumulator = "i32 or i64";
     c.effects = "pure within program instance";
     c.numerical = "exact ascending integer order";
     c.estimator = "exits/triton::collective-steps";
@@ -319,7 +354,7 @@ void tileContracts(Unit &unit) {
     tc.effects = EffectMask::None;
     tc.shape.minOperands = tc.shape.maxOperands = 1;
     tc.shape.minResults = tc.shape.maxResults = 1;
-    tc.operandTypes = tc.resultTypes = {ScalarTypeKind::I32};
+    tc.operandTypes = tc.resultTypes = {ScalarTypeKind::I32, ScalarTypeKind::I64};
     c.typed = std::move(tc);
     c.available = [](const TargetProfile &p) -> llvm::Error {
       if (!p.services.get<intentdsl::block::OwnerMachine>())
@@ -329,6 +364,7 @@ void tileContracts(Unit &unit) {
     c.verify = [](Operation *op) {
       auto keys = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
       return success(keys && keys.getRank() == 1 && keys.hasStaticShape() &&
+                     (keys.getElementType().isInteger(32) || keys.getElementType().isInteger(64)) &&
                      llvm::isPowerOf2_64(keys.getDimSize(0)) &&
                      keys == op->getResult(0).getType());
     };

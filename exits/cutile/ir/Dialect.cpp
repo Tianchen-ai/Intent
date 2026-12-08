@@ -422,6 +422,8 @@ void intentdsl::cutile::TileSource::initialize() {
   TileAtomicXchg::attachInterface<
       CutileAtomicContractModel<TileAtomicXchg, false>>(*ctx);
   TileReduce::attachInterface<CutilePureContractModel<TileReduce>>(*ctx);
+  TileCat::attachInterface<CutilePureContractModel<TileCat>>(*ctx);
+  TileHalf::attachInterface<CutilePureContractModel<TileHalf>>(*ctx);
   RowReduce::attachInterface<CutilePureContractModel<RowReduce>>(*ctx);
   Reduce::attachInterface<CutilePureContractModel<Reduce>>(*ctx);
   ScanSum::attachInterface<CutilePureContractModel<ScanSum>>(*ctx);
@@ -466,6 +468,9 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
       src::TileDot::getOperationName().str(),
       src::TileReduce::getOperationName().str(),
       src::TileAtomicAdd::getOperationName().str(),
+      src::TileCat::getOperationName().str(),
+      src::TileHalf::getOperationName().str(),
+      src::TileRunSum::getOperationName().str(),
       src::Dialect_ScanSum::getOperationName().str()};
   gate.illegalOps.insert(operations.begin(), operations.end());
   unit.patterns.push_back(
@@ -490,6 +495,10 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
               *converter, ctx, "exits/cutile::inclusive-scan");
           patterns.add<ConvertRegisterTile<src::TileAtomicAdd, dst::TileAtomicAdd>>(
               *converter, ctx, "exits/cutile::tile-atomic-add");
+          patterns.add<ConvertRegisterTile<src::TileCat, dst::TileCat>,
+                       ConvertRegisterTile<src::TileHalf, dst::TileHalf>>(*converter, ctx);
+          patterns.add<ConvertRegisterTile<src::TileRunSum, dst::RunLengthScan>>(
+              *converter, ctx, "exits/cutile::sorted-run-scan");
           patterns.add<ConvertRegisterTile<src::TileReduce, dst::TileReduce>>(
               *converter, ctx, "exits/cutile::row-collective");
         }, true, {},

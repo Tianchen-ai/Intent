@@ -430,6 +430,7 @@ struct StripLaneSum : OpInterfaceRewritePattern<kir::OwnerLaneSum> {
 
 void populateStripProjection(RewritePatternSet &patterns, StripProjection &s) {
   populateStripAtomics(patterns, s);
+  populateShiftDivision(patterns, s);
   patterns.add<MemberAccess<memref::LoadOp>, MemberAccess<memref::StoreOp>,
                MemberMath, MemberSelect, MemberConstant>(patterns.getContext(),
                                                          s);

@@ -7,11 +7,19 @@
 #include "intentdsl/levels/execution/block/ir/MatrixProgram.h"
 #include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
+#include "intentdsl/exits/triton/ir/Dialect.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/InferIntRangeInterface.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/MathExtras.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
@@ -809,7 +817,13 @@ tritonOwnerViews(const intentdsl::block::OwnerMachine *om) {
           /*histogramPanelWidth=*/om ? om->histogramPanelWidth : 0,
           /*minHistogramPanelWidth=*/om ? om->minHistogramPanelWidth : 0,
           /*scatterFragmentElements=*/0,
-          /*sortPanelWidth=*/om ? om->sortPanelWidth : 0};
+          /*sortPanelWidth=*/om ? om->sortPanelWidth : 0,
+          [](Tiles &t, Value keys) -> Value {
+            auto sort = t.b.create<intentdsl::itsrc::TileSort>(t.loc, keys.getType(), keys);
+            sort->setAttr("ci.implementation",
+                          t.b.getStringAttr("exits/triton::tile-sort"));
+            return sort;
+          }};
 }
 
 LogicalResult verifyTritonGeometry(func::FuncOp fn,
