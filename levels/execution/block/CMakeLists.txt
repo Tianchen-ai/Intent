@@ -13,7 +13,7 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/Strategies.inc"
 compilerinfra_unit(SOURCES analysis/TileContracts.cpp lowering/TileExpressions.cpp decisions/Cuda.cpp lowering/TileControl.cpp transforms/ScaledProduct.cpp transforms/ScaledPanels.cpp transforms/RowProgram.cpp transforms/MatrixProgram.cpp transforms/EncodedPanels.cpp transforms/OwnerProgram.cpp transforms/OwnerTiles.cpp transforms/PanelPoints.cpp transforms/FoldStripes.cpp
   cost/Tiles.cpp cost/Ordered.cpp cost/Contraction.cpp ir/Dialect.cpp ir/RegisterTiles.cpp analysis/VerifyTiles.cpp analysis/Contraction.cpp analysis/SharedReads.cpp analysis/FoldIssue.cpp analysis/Verify.cpp lowering/Boundaries.cpp decisions/Resident.cpp ${strategies} transforms/Realize.cpp transforms/Normalize.cpp transforms/OnlineReduction.cpp transforms/ForwardOwners.cpp transforms/GroupReads.cpp
   transforms/OwnerDependence.cpp transforms/OwnerMap.cpp transforms/MemberTiles.cpp transforms/StripProjection.cpp transforms/StripContraction.cpp transforms/StripPrefix.cpp transforms/ScatterAddresses.cpp transforms/AtomicFolds.cpp transforms/StripFastPaths.cpp transforms/OwnerStrips.cpp transforms/OnlinePair.cpp transforms/OwnerStrip.cpp transforms/GuardedRange.cpp transforms/OwnerCandidates.cpp transforms/IndexedCarries.cpp transforms/TileForwarding.cpp transforms/ColumnFold.cpp transforms/SelectionTiles.cpp
-  analysis/OwnerUniformity.cpp
+  analysis/OwnerUniformity.cpp transforms/OwnerPredication.cpp
   LINK_LIBRARIES ${parent} MLIRAnalysis MLIRSCFUtils
   TABLEGEN
     "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=block"

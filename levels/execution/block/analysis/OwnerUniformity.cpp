@@ -1,10 +1,17 @@
 #include "OwnerUniformity.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "mlir/Analysis/DataFlow/ConstantPropagationAnalysis.h"
 #include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 using namespace mlir;
 
@@ -54,7 +61,9 @@ public:
                                ArrayRef<const UniformityLattice *> inputs,
                                ArrayRef<UniformityLattice *> results) override {
     // Even equal atomic addresses do not give every owner the same result.
-    if (isa<kir::OwnerAtomicAccess, memref::AtomicRMWOp>(op) ||
+    if (isa<iblock::OwnerMax>(op))
+      return success();
+    if (isa<iblock::OwnerActive, kir::OwnerAtomicAccess, memref::AtomicRMWOp>(op) ||
         llvm::any_of(inputs, [](const UniformityLattice *input) {
           return input->getValue().varying;
         }))

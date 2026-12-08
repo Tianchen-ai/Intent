@@ -8,6 +8,16 @@ def Iblock_Dialect : Dialect {
 }
 class Inst<string mnemonic, list<Trait> traits = []>
     : Op<Iblock_Dialect, mnemonic, traits>;
+// Scalar owner-region operations consumed by owner tile conversion.
+def OwnerActive : Inst<"owner_active", [Pure]> {
+  let summary = "whether the current owner belongs to the logical domain";
+  let results = (outs I1:$active);
+}
+def OwnerMax : Inst<"owner_max", [Pure, SameOperandsAndResultType]> {
+  let summary = "signed maximum across owners, or any for i1";
+  let arguments = (ins AnySignlessIntegerOrIndex:$value);
+  let results = (outs AnySignlessIntegerOrIndex:$maximum);
+}
 def PanelProgram : Op<Iblock_Dialect, "panel_program", [SingleBlock, RecursiveMemoryEffects]> {
   let regions = (region SizedRegion<1>:$body);
 }

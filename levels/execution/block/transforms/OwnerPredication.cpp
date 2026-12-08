@@ -1,0 +1,295 @@
+#include "OwnerPredication.h"
+#include "../analysis/OwnerUniformity.h"
+#include "OwnerTiles.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
+using namespace mlir;
+
+namespace intentdsl::block {
+namespace {
+
+class OwnerPredication {
+public:
+  explicit OwnerPredication(Operation &space)
+      : rw(space.getContext()), space(space) {}
+  LogicalResult run();
+
+private:
+  LogicalResult normalize(Block &body, Value predicate);
+  LogicalResult convertIf(scf::IfOp branch, Value enclosing);
+  LogicalResult normalizeFor(scf::ForOp loop, Value predicate);
+  LogicalResult normalizeWhile(scf::WhileOp loop, Value predicate);
+  LogicalResult guard(Operation &op, Value predicate);
+  Value activeOwners();
+  Value intersection(Location loc, Value lhs, Value rhs);
+  Value literal(Location loc, Type type, int64_t value);
+
+  IRRewriter rw;
+  Operation &space;
+  llvm::SmallPtrSet<Operation *, 16> divergent;
+  Value active;
+};
+
+Value OwnerPredication::literal(Location loc, Type type, int64_t value) {
+  return rw.create<arith::ConstantOp>(loc, rw.getIntegerAttr(type, value));
+}
+
+Value OwnerPredication::activeOwners() {
+  if (!active) {
+    OpBuilder::InsertionGuard save(rw);
+    rw.setInsertionPointToStart(&space.getRegion(0).front());
+    active = rw.create<iblock::OwnerActive>(space.getLoc(), rw.getI1Type());
+  }
+  return active;
+}
+
+Value OwnerPredication::intersection(Location loc, Value lhs, Value rhs) {
+  return lhs ? Value(rw.create<arith::AndIOp>(loc, lhs, rhs)) : rhs;
+}
+
+LogicalResult OwnerPredication::run() {
+  OwnerUniformity uniformity(space);
+  if (failed(uniformity.run()))
+    return failure();
+  // Record control decisions before rewriting any of their defining values.
+  space.walk([&](Operation *op) {
+    bool varies = false;
+    if (auto branch = dyn_cast<scf::IfOp>(op))
+      varies = uniformity.varies(branch.getCondition());
+    else if (auto loop = dyn_cast<scf::ForOp>(op))
+      varies = llvm::any_of(loop->getOperands().take_front(3),
+                           [&](Value bound) { return uniformity.varies(bound); });
+    else if (auto loop = dyn_cast<scf::WhileOp>(op))
+      varies = uniformity.varies(loop.getConditionOp().getCondition());
+    if (varies)
+      divergent.insert(op);
+  });
+  return normalize(space.getRegion(0).front(), {});
+}
+
+LogicalResult OwnerPredication::normalize(Block &body, Value predicate) {
+  for (Operation &op : llvm::make_early_inc_range(body.without_terminator())) {
+    rw.setInsertionPoint(&op);
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      // The strip projection owns the point region and its lane mask.
+      if (isOwnerStrip(op) && !predicate)
+        continue;
+      if (isOwnerStrip(op))
+        return loop.emitOpError("owner strip requires a uniform enclosing path");
+      if (failed(normalizeFor(loop, predicate)))
+        return failure();
+    } else if (auto loop = dyn_cast<scf::WhileOp>(op)) {
+      if (failed(normalizeWhile(loop, predicate)))
+        return failure();
+    } else if (auto branch = dyn_cast<scf::IfOp>(op)) {
+      if (divergent.contains(branch)) {
+        if (failed(convertIf(branch, predicate)))
+          return failure();
+      } else if (failed(normalize(*branch.thenBlock(), predicate)) ||
+                 (!branch.getElseRegion().empty() &&
+                  failed(normalize(*branch.elseBlock(), predicate)))) {
+        return failure();
+      }
+    } else if (predicate && failed(guard(op, predicate))) {
+      return failure();
+    }
+  }
+  return success();
+}
+
+LogicalResult OwnerPredication::convertIf(scf::IfOp branch, Value enclosing) {
+  Location loc = branch.getLoc();
+  Value cond = branch.getCondition();
+  Value positive = intersection(loc, enclosing, cond);
+  Value negative;
+  if (!branch.getElseRegion().empty()) {
+    Value complement =
+        rw.create<arith::XOrIOp>(loc, cond, literal(loc, rw.getI1Type(), 1));
+    negative = intersection(loc, enclosing, complement);
+  }
+  auto lift = [&](Block *body, Value predicate,
+                  SmallVectorImpl<Value> &results) {
+    if (failed(normalize(*body, predicate)))
+      return failure();
+    Operation *yield = body->getTerminator();
+    llvm::append_range(results, yield->getOperands());
+    rw.eraseOp(yield);
+    rw.inlineBlockBefore(body, branch);
+    return success();
+  };
+  SmallVector<Value> yes, no, results;
+  if (failed(lift(branch.thenBlock(), positive, yes)) ||
+      (negative && failed(lift(branch.elseBlock(), negative, no))))
+    return failure();
+  rw.setInsertionPoint(branch);
+  for (auto [t, f] : llvm::zip_equal(yes, no))
+    results.push_back(rw.create<arith::SelectOp>(loc, cond, t, f));
+  rw.replaceOp(branch, results);
+  return success();
+}
+
+LogicalResult OwnerPredication::normalizeFor(scf::ForOp loop, Value predicate) {
+  if (!divergent.contains(loop))
+    return normalize(*loop.getBody(), predicate);
+  Location loc = loop.getLoc();
+  Value lower = loop.getLowerBound(), upper = loop.getUpperBound();
+  Value step = loop.getStep();
+  // Use an ordinal with unit step even if each owner has a different stride.
+  // The source scf.for contract requires a positive stride.
+  Type indexType = lower.getType();
+  Value zero = literal(loc, indexType, 0), one = literal(loc, indexType, 1);
+  Value domain = intersection(loc, predicate, activeOwners());
+  Value nonempty =
+      rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lower, upper);
+  Value entered = intersection(loc, domain, nonempty);
+  Value span = rw.create<arith::SubIOp>(loc, upper, lower);
+  span = rw.create<arith::SelectOp>(loc, entered, span, zero);
+  Value count = span;
+  bool unitStep = getConstantIntValue(step) == 1;
+  if (!unitStep) {
+    step = rw.create<arith::SelectOp>(loc, domain, step, one);
+    Value quotient = rw.create<arith::DivUIOp>(loc, span, step);
+    Value remainder = rw.create<arith::RemUIOp>(loc, span, step);
+    Value hasTail =
+        rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, remainder, zero);
+    Value tail = rw.create<arith::SelectOp>(loc, hasTail, one, zero);
+    count = rw.create<arith::AddIOp>(loc, quotient, tail);
+  }
+  Value limit = rw.create<iblock::OwnerMax>(loc, indexType, count);
+  auto replacement =
+      rw.create<scf::ForOp>(loc, zero, limit, one, loop.getInitArgs());
+  if (replacement.getNumResults() == 0)
+    rw.eraseOp(replacement.getBody()->getTerminator());
+  rw.setInsertionPointToStart(replacement.getBody());
+  Value ordinal = replacement.getInductionVar();
+  Value offset = unitStep ? ordinal
+                          : Value(rw.create<arith::MulIOp>(loc, ordinal, step));
+  Value index = rw.create<arith::AddIOp>(loc, lower, offset);
+  Value live = rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
+                                      ordinal, count);
+  auto *body = loop.getBody();
+  SmallVector<Value> args{index};
+  llvm::append_range(args, replacement.getRegionIterArgs());
+  rw.inlineBlockBefore(body, replacement.getBody(), replacement.getBody()->end(),
+                       args);
+  if (failed(normalize(*replacement.getBody(), live)))
+    return failure();
+  auto yield = cast<scf::YieldOp>(replacement.getBody()->getTerminator());
+  rw.setInsertionPoint(yield);
+  SmallVector<Value> next;
+  for (auto [result, carry] :
+       llvm::zip_equal(yield.getOperands(), replacement.getRegionIterArgs()))
+    next.push_back(rw.create<arith::SelectOp>(loc, live, result, carry));
+  rw.replaceOpWithNewOp<scf::YieldOp>(yield, next);
+  rw.replaceOp(loop, replacement.getResults());
+  return success();
+}
+
+LogicalResult OwnerPredication::normalizeWhile(scf::WhileOp loop,
+                                               Value predicate) {
+  if (!divergent.contains(loop) && !predicate)
+    return normalize(loop.getAfter().front(), {});
+  auto condition = loop.getConditionOp();
+  auto args = loop.getBeforeArguments();
+  // Ordered KIR computes the condition in the incoming carry and after
+  // each iteration. Its before region just forwards that carry.
+  if (args.empty() || condition.getCondition() != args.front() ||
+      !llvm::equal(condition.getArgs(), args) ||
+      !llvm::hasSingleElement(loop.getBefore().front()))
+    return loop.emitOpError("expected a loop-carried owner condition");
+
+  Location loc = loop.getLoc();
+  Value domain = intersection(loc, predicate, activeOwners());
+  Value live = intersection(loc, domain, loop.getInits().front());
+  Value any = rw.create<iblock::OwnerMax>(loc, rw.getI1Type(), live);
+  SmallVector<Value> initial{any, live};
+  llvm::append_range(initial, loop.getInits().drop_front());
+  SmallVector<Type> types(ValueRange(initial).getTypes());
+  auto replacement = rw.create<scf::WhileOp>(loc, types, initial);
+  SmallVector<Location> locations(types.size(), loc);
+  Block *before = rw.createBlock(&replacement.getBefore(), {}, types, locations);
+  rw.create<scf::ConditionOp>(loc, before->getArgument(0), before->getArguments());
+  Block *after = rw.createBlock(&replacement.getAfter(), {}, types, locations);
+  auto carried = after->getArguments().drop_front();
+  rw.inlineBlockBefore(&loop.getAfter().front(), after, after->end(), carried);
+  live = carried.front();
+  if (failed(normalize(*after, live)))
+    return failure();
+  auto yield = cast<scf::YieldOp>(after->getTerminator());
+  rw.setInsertionPoint(yield);
+  Value nextLive = intersection(loc, live, yield.getOperand(0));
+  SmallVector<Value> next{
+      rw.create<iblock::OwnerMax>(loc, rw.getI1Type(), nextLive), nextLive};
+  for (auto [result, carry] :
+       llvm::zip_equal(yield.getOperands().drop_front(), carried.drop_front()))
+    next.push_back(rw.create<arith::SelectOp>(loc, live, result, carry));
+  rw.replaceOpWithNewOp<scf::YieldOp>(yield, next);
+  rw.replaceOp(loop, replacement.getResults().drop_front());
+  return success();
+}
+
+LogicalResult OwnerPredication::guard(Operation &op, Value predicate) {
+  Location loc = op.getLoc();
+  if (isa<arith::DivSIOp, arith::DivUIOp, arith::CeilDivSIOp,
+          arith::CeilDivUIOp, arith::FloorDivSIOp, arith::RemSIOp,
+          arith::RemUIOp>(op)) {
+    Value rhs = op.getOperand(1);
+    // The floor/remainder ops in MLIR 20 also document invalid divisors,
+    // although they advertise unconditional speculatability.
+    if (auto divisor = getConstantIntValue(rhs); divisor && *divisor > 0)
+      return success();
+    Value safe = rw.create<arith::SelectOp>(
+        loc, predicate, rhs, literal(loc, rhs.getType(), 1));
+    rw.modifyOpInPlace(&op, [&] { op.setOperand(1, safe); });
+    return success();
+  }
+  if (isPure(&op))
+    return success();
+  if (isa<tensor::ExtractOp, tensor::InsertOp>(op)) {
+    unsigned first = isa<tensor::ExtractOp>(op) ? 1 : 2;
+    for (OpOperand &operand : op.getOpOperands().drop_front(first)) {
+      Value index = operand.get();
+      Value safe = rw.create<arith::SelectOp>(
+          loc, predicate, index, literal(loc, index.getType(), 0));
+      rw.modifyOpInPlace(&op, [&] { operand.set(safe); });
+    }
+    return success();
+  }
+  if (!isa<memref::LoadOp, memref::StoreOp, kir::OwnerSlice,
+           memref::AtomicRMWOp, kir::OwnerAtomicAccess>(op))
+    return op.emitOpError("no safe owner predication for this operation");
+
+  bool returnsValues = op.getNumResults() != 0;
+  auto branch =
+      rw.create<scf::IfOp>(loc, op.getResultTypes(), predicate, returnsValues);
+  branch->setAttr(ownerEffectGuard, rw.getUnitAttr());
+  rw.moveOpBefore(&op, branch.thenBlock(), branch.thenBlock()->begin());
+  if (returnsValues) {
+    rw.setInsertionPointAfter(&op);
+    auto yield = rw.create<scf::YieldOp>(loc, op.getResults());
+    rw.setInsertionPointToStart(branch.elseBlock());
+    SmallVector<Value> zeros;
+    for (Type type : op.getResultTypes())
+      zeros.push_back(rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(type)));
+    rw.create<scf::YieldOp>(loc, zeros);
+    rw.replaceUsesWithIf(op.getResults(), branch.getResults(),
+                         [&](OpOperand &use) { return use.getOwner() != yield; });
+  }
+  return success();
+}
+
+} // namespace
+
+LogicalResult normalizeOwnerControl(Operation &space) {
+  return OwnerPredication(space).run();
+}
+
+} // namespace intentdsl::block
