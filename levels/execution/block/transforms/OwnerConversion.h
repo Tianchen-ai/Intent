@@ -38,5 +38,6 @@ scf::ForOp convertOwnerForRegion(OwnerConversion &, scf::ForOp,
                                  scf::ForOpAdaptor, TypeRange,
                                  ConversionPatternRewriter &);
 LogicalResult convertOwnerRegion(OwnerTiles &, ValueRange coordinates);
+Value buildTileElementwise(OwnerTiles &, Operation &, ValueRange, Type);
 
 } // namespace intentdsl::block

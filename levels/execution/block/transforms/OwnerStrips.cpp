@@ -2,8 +2,6 @@
 #include "OwnerConversion.h"
 #include "StripContraction.h"
 #include "StripPrefix.h"
-#include "llvm/Support/SaveAndRestore.h"
-#include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
 namespace intentdsl::block {
 namespace {
@@ -81,46 +79,6 @@ bool isOwnerStrip(Operation &op) {
           op.hasAttr("block.contribution_width"));
 }
 
-LogicalResult OwnerTiles::projectStrip(scf::ForOp source, Values &env, Value mask) {
-  llvm::SaveAndRestore<bool> fragments(blockFragments, true);
-  if (source->hasAttr("block.selection_capacity")) {
-    if (auto width = selectionStripWidth(source, rows))
-      return projectSelection(source, env, mask, width);
-    auto serial = serialLoop(source, env, mask);
-    for (auto [original, value] :
-         llvm::zip_equal(source.getResults(), serial))
-      env[original] = value;
-    return success();
-  }
-  auto members = source->getAttrOfType<IntegerAttr>("block.member_strip");
-  if (members && source.getNumResults() == 0 &&
-      uniformRowPublication(source, env, mask))
-    return success();
-
-  auto guard = members ? OwnerGuardRange{} : guardedOwnerRange(source);
-  // Keep the logical graph intact for later uses, row reuse and nested replay.
-  // Only the clone's point region is consumed by per-op tile patterns.
-  OpBuilder staging(source);
-  auto points = cast<scf::ForOp>(staging.clone(*source));
-  auto width = members ? members
-      : source->getAttrOfType<IntegerAttr>("block.contribution_width");
-  auto capture = [&](Value value) { return at(value, env); };
-  StripProjection projection{*this, capture, width.getInt(), mask, {},
-                             source.getNumResults() != 0};
-  auto values = members ? projectMemberPoints(projection, points, stableExtreme(points))
-                        : projectPanelPoints(projection, points, guard);
-  points.erase();
-  if (failed(values))
-    return failure();
-  if (isMemoryPrefix(source))
-    return success();
-  for (auto [result, tile] : llvm::zip_equal(source.getResults(), *values)) {
-    if (projection.memberPayload)
-      tile = reshapeTile(tile, {1, projection.memberPayload});
-    env[result] = tile;
-  }
-  return success();
-}
 
 namespace {
 struct ConvertStrip : OpConversionPattern<scf::ForOp> {

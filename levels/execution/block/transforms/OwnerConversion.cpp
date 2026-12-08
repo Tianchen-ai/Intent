@@ -36,6 +36,28 @@ Value OwnerConversion::materialize(ConversionPatternRewriter &rw, Location loc,
   return value;
 }
 
+Value buildTileElementwise(OwnerTiles &t, Operation &op, ValueRange operands,
+                           Type resultType) {
+  if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(op)) {
+    Value value = operands.front();
+    auto src = t.elem(value.getType());
+    auto dst = t.elem(resultType);
+    if (src.isIndex())
+      return t.b.create<arith::IndexCastOp>(op.getLoc(), resultType, value);
+    if (src == dst)
+      return value;
+    if (isa<arith::IndexCastUIOp>(op) &&
+        src.getIntOrFloatBitWidth() < dst.getIntOrFloatBitWidth())
+      return t.b.create<arith::ExtUIOp>(op.getLoc(), resultType, value);
+    return t.castElement(value, dst);
+  }
+  if (isa<arith::SelectOp>(op))
+    return t.select(operands[0], operands[1], operands[2]);
+  OperationState replacement(op.getLoc(), op.getName(), operands,
+                             TypeRange{resultType}, op.getAttrs());
+  return t.b.create(replacement)->getResult(0);
+}
+
 namespace {
 template <class Op>
 struct ValuePattern : OpConversionPattern<Op> {
@@ -108,29 +130,7 @@ struct OwnerElementwise : ConversionPattern {
       operands.push_back(shape ? t.broadcast(input, shape.clone(t.elem(input.getType())))
                                : input);
 
-    if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(op)) {
-      Value value = operands.front();
-      auto src = t.elem(value.getType());
-      auto dst = t.elem(resultType);
-      if (src.isIndex()) {
-        value = rw.create<arith::IndexCastOp>(op->getLoc(), resultType, value);
-      } else if (src != dst) {
-        if (isa<arith::IndexCastUIOp>(op) &&
-            src.getIntOrFloatBitWidth() < dst.getIntOrFloatBitWidth())
-          value = rw.create<arith::ExtUIOp>(op->getLoc(), resultType, value);
-        else
-          value = t.castElement(value, dst);
-      }
-      rw.replaceOp(op, value);
-      return success();
-    }
-    if (isa<arith::SelectOp>(op)) {
-      rw.replaceOp(op, t.select(operands[0], operands[1], operands[2]));
-      return success();
-    }
-    OperationState replacement(op->getLoc(), op->getName(), operands,
-                               TypeRange{resultType}, op->getAttrs());
-    rw.replaceOp(op, rw.create(replacement)->getResults());
+    rw.replaceOp(op, buildTileElementwise(t, *op, operands, resultType));
     return success();
   }
   OwnerConversion &c;

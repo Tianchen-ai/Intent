@@ -220,33 +220,6 @@ PackedOwnerSelection OwnerTiles::packSelection(
                               version ? tile.getResults().back() : Value()};
 }
 
-LogicalResult OwnerTiles::projectSelection(scf::ForOp source, Values &env,
-                                           Value mask, int64_t width) {
-  auto capture = [&](Value value) { return at(value, env); };
-  OrderedSelectionInfo chain;
-  std::optional<SelectionOrder> order;
-  if (!analyzeSelectionChain(source, &chain, &order))
-    return source.emitOpError("selection order proof lost before strip projection");
-  auto packed = packSelection(source, chain, *order, capture, mask, width);
-  auto &results = packed.values;
-  if (Value replayOwners = packed.unordered) {
-    auto replay = b.create<scf::IfOp>(loc, TypeRange(ValueRange(results)),
-                                      reduce(replayOwners, "max", 0), true);
-    b.setInsertionPointToStart(replay.thenBlock());
-    auto slow = serialLoop(source, env, replayOwners);
-    if (rows != 1)
-      for (auto [value, fast] : llvm::zip_equal(slow, results))
-        value = select(replayOwners, value, fast);
-    b.create<scf::YieldOp>(loc, slow);
-    b.setInsertionPointToStart(replay.elseBlock());
-    b.create<scf::YieldOp>(loc, results);
-    b.setInsertionPointAfter(replay);
-    results.assign(replay.getResults().begin(), replay.getResults().end());
-  }
-  for (auto [original, result] : llvm::zip_equal(source.getResults(), results))
-    env[original] = result;
-  return success();
-}
 
 namespace {
 struct ConvertSelection : OpConversionPattern<scf::ForOp> {

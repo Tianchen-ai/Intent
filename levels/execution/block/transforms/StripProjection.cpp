@@ -1,6 +1,7 @@
 #include "StripProjection.h"
 #include "IndexedCarries.h"
 #include "OwnerPredication.h"
+#include "OwnerConversion.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 
 namespace intentdsl::block {
@@ -325,8 +326,9 @@ struct MemberMath : RewritePattern {
     for (auto input : inputs)
       args.push_back(s.expand(input, axis, payload));
     s.replace(op,
-              s.t.apply(*op, args,
-                        s.type(axis, getElementTypeOrSelf(result), payload)),
+              buildTileElementwise(
+                  s.t, *op, args,
+                  s.type(axis, getElementTypeOrSelf(result), payload)),
               axis, rw);
     return success();
   }
