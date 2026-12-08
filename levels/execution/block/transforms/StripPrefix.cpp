@@ -69,6 +69,20 @@ void stagePrefixPoints(scf::ForOp loop, PrefixCarry prefix) {
   // established that moving the contribution reads across publications is safe.
   auto &points = *loop.getBody();
   auto dependencies = termDependencies(prefix.term, points);
+  auto strategy = loop->getAttrOfType<StringAttr>("block.indexed_prefix");
+  if (strategy && strategy.getValue() == "pairwise") {
+    // The planner proved input reads disjoint from all strip publications.
+    // Issue reads with their own addresses before the cursor collective so
+    // they can overlap rank calculation. Ticket-dependent reads stay put.
+    for (auto load : points.getOps<memref::LoadOp>()) {
+      auto inputs = termDependencies(load.getResult(), points);
+      if (llvm::any_of(inputs, [&](Operation *op) {
+            return op == prefix.combine || isa<tensor::ExtractOp>(op);
+          }))
+        continue;
+      dependencies.insert(inputs.begin(), inputs.end());
+    }
+  }
   auto *first = &points.front();
   for (Operation &op : llvm::make_early_inc_range(points.without_terminator())) {
     if (!dependencies.contains(&op))
