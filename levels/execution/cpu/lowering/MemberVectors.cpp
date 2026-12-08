@@ -118,14 +118,67 @@ struct Access {
   bool write;
 };
 
+// Peel constant shifts while keeping the remaining coordinate as an SSA value.
+// Use unsigned arithmetic to model wrapping index arithmetic.
+std::pair<Value, uint64_t> offsetFromBase(func::FuncOp fn, Value index) {
+  uint64_t offset = 0;
+  while (index) {
+    if (auto constant = staticCpuIndexVal(fn, index))
+      return {Value(), offset + uint64_t(*constant)};
+    if (auto add = index.getDefiningOp<arith::AddIOp>()) {
+      if (auto rhs = staticCpuIndexVal(fn, add.getRhs())) {
+        offset += uint64_t(*rhs);
+        index = add.getLhs();
+        continue;
+      }
+      if (auto lhs = staticCpuIndexVal(fn, add.getLhs())) {
+        offset += uint64_t(*lhs);
+        index = add.getRhs();
+        continue;
+      }
+    }
+    if (auto sub = index.getDefiningOp<arith::SubIOp>())
+      if (auto rhs = staticCpuIndexVal(fn, sub.getRhs())) {
+        offset -= uint64_t(*rhs);
+        index = sub.getLhs();
+        continue;
+      }
+    break;
+  }
+  return {index, offset};
+}
+
+bool disjointStreams(const Access &a, const Access &b, func::FuncOp fn,
+                     const StripPlan &plan) {
+  if (plan.lane(a.indices.back()) != Lane::Ramp ||
+      plan.lane(b.indices.back()) != Lane::Ramp)
+    return false;
+  uint64_t delta = 0;
+  for (auto [axis, indices] : llvm::enumerate(llvm::zip_equal(a.indices, b.indices))) {
+    auto [lhs, rhs] = indices;
+    if (lhs == rhs)
+      continue;
+    auto [left, leftOffset] = offsetFromBase(fn, lhs);
+    auto [right, rightOffset] = offsetFromBase(fn, rhs);
+    if (left != right)
+      return false;
+    delta += (leftOffset - rightOffset) *
+             uint64_t(dimOfCpuView(fn, a.view, "cpu.strides", axis));
+  }
+  // The streams advance by one within a strip. Either ordering is safe
+  // when their physical starts are at least a strip apart.
+  return std::min(delta, uint64_t(0) - delta) >= uint64_t(plan.width);
+}
+
 bool independentAccesses(ArrayRef<Access> accesses, func::FuncOp fn,
-                         const CallFacts &facts) {
+                         const CallFacts &facts, const StripPlan &plan) {
   for (const auto &writer : accesses) {
     if (!writer.write)
       continue;
     for (const auto &other : accesses) {
       if (writer.view == other.view) {
-        if (!llvm::equal(writer.indices, other.indices))
+        if (!llvm::equal(writer.indices, other.indices) &&
+            (other.indices.empty() || !disjointStreams(writer, other, fn, plan)))
           return false;
         continue;
       }
@@ -140,19 +193,26 @@ bool independentAccesses(ArrayRef<Access> accesses, func::FuncOp fn,
 
 std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
                                    const RowMachine &machine,
-                                   const CallFacts &facts) {
+                                   const CallFacts &facts,
+                                   PatternRewriter &rw) {
+  auto reject = [&](Operation *op, StringRef reason) -> std::optional<StripPlan> {
+    (void)rw.notifyMatchFailure(op, [&](Diagnostic &d) {
+      d << op->getName() << ": " << reason;
+    });
+    return std::nullopt;
+  };
   auto lo = staticCpuIndexVal(fn, loop.getLowerBound());
   auto hi = staticCpuIndexVal(fn, loop.getUpperBound());
   if (loop->hasAttr("cpu.panel_engine") ||
       !loop.getInductionVar().getType().isIndex() ||
       staticCpuIndexVal(fn, loop.getStep()) != 1 || !lo || *lo < 0 ||
       (hi && *hi <= *lo))
-    return std::nullopt;
+    return reject(loop, "requires a nonnegative unit-step index range outside panel engines");
 
   auto count = hi ? std::optional<int64_t>(*hi - *lo) : std::nullopt;
   int64_t width = stripWidth(loop, machine, count);
   if (width < 2)
-    return std::nullopt;
+    return reject(loop, "fewer than two points fit the target vector registers");
   StripPlan plan;
   plan.width = width;
   plan.full = count && *count % width == 0;
@@ -161,11 +221,11 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
     SmallVector<Operation *, 2> chain;
     Value term = matchReduction(loop.getRegionIterArgs(), i, chain);
     if (!term || chain.size() != 1 || !term.getType().isIntOrFloat())
-      return std::nullopt;
+      return reject(loop, "carry is not a single scalar reduction");
     auto kind = shared::reorderableReduction(chain.front(), loop);
     auto identity = arith::getNeutralElement(chain.front());
     if (!kind || !identity)
-      return std::nullopt;
+      return reject(chain.front(), "carry has no permitted reduction or neutral element");
     if (isa<arith::AddFOp>(chain.front())) {
       // Adding +0 can change -0 even when reordering additions is permitted.
       auto type = cast<FloatType>(term.getType());
@@ -194,7 +254,7 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
     if (combiners.contains(&op))
       continue;
     if (op.getNumRegions() || op.hasAttr("cpu.panel_engine"))
-      return std::nullopt;
+      return reject(&op, "points operation has a region or a panel engine");
     Value view;
     ValueRange indices;
     bool write = false;
@@ -215,9 +275,9 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
            dimOfCpuView(fn, view, "cpu.strides", indices.size() - 1) != 1 ||
            !llvm::all_of(indices.drop_back(),
                [&](Value v) { return plan.lane(v) == Lane::Uniform; })))
-        return std::nullopt;
+        return reject(&op, "varying access is not contiguous in the last dimension");
       if (!uniform && !elementBits(cast<MemRefType>(view.getType()).getElementType()))
-        return std::nullopt;
+        return reject(&op, "memory element type cannot be projected");
       accesses.push_back({view, indices, write});
       hasTransfer |= !uniform;
       hasWrite |= write;
@@ -239,17 +299,19 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
         lane = isa<arith::RemUIOp, arith::RemSIOp>(op) ? Lane::Ramp
                                                     : Lane::Uniform;
     }
-    if (lane != Lane::Uniform &&
-        (!scalarElementwise(op) || (!plan.full && !isSpeculatable(&op))))
-      return std::nullopt;
+    if (lane != Lane::Uniform && !scalarElementwise(op))
+      return reject(&op, "varying operation has no scalar elementwise vector form");
+    if (lane != Lane::Uniform && !plan.full && !isSpeculatable(&op))
+      return reject(&op, "operation cannot be speculated on inactive tail lanes");
     if (lane == Lane::Uniform && !isMemoryEffectFree(&op))
-      return std::nullopt;
+      return reject(&op, "uniform operation has memory effects");
     for (Value v : op.getResults())
       plan.lanes[v] = lane;
   }
-  if (!hasTransfer || (!hasWrite && plan.reductions.empty()) ||
-      (hasWrite && !independentAccesses(accesses, fn, facts)))
-    return std::nullopt;
+  if (!hasTransfer || (!hasWrite && plan.reductions.empty()))
+    return reject(loop, "no varying memory access with a store or reduction");
+  if (hasWrite && !independentAccesses(accesses, fn, facts, plan))
+    return reject(loop, "cannot prove memory accesses independent across points");
   return plan;
 }
 
@@ -353,9 +415,9 @@ struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
     auto fn = loop->getParentOfType<func::FuncOp>();
     if (!ownerTask(fn) || !fn.front().front().isAncestor(loop))
       return failure();
-    auto plan = planStrip(loop, fn, machine, facts);
+    auto plan = planStrip(loop, fn, machine, facts, rw);
     if (!plan)
-      return rw.notifyMatchFailure(loop, "requires independent contiguous reads/writes or a reorderable carry");
+      return failure();
 
     shared::hoistOwnerScalars(loop, [](Operation *) { return false; });
     Location loc = loop.getLoc();
