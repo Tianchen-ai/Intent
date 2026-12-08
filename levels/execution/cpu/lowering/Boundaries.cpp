@@ -9,6 +9,8 @@
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
 #include "intentdsl/levels/execution/cpu/ir/InnerSimd.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/PatternMatch.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerInvariantHoist.h"
@@ -181,6 +183,11 @@ llvm::Error realizeLocalValues(Operation *op, Attribute value,
   return llvm::Error::success();
 }
 } // namespace intentdsl::cpu
+namespace intentdsl::cpu {
+void addMemberVectorPattern(mlir::RewritePatternSet &,
+                            const compilerinfra::TargetProfile &);
+}
+
 namespace CI_UNIT_NAMESPACE {
 void rowTasks(Unit &);
 void lowerSparseRows(OpPassManager &, const intentdsl::CallFacts *);
@@ -766,6 +773,14 @@ void bind(Unit &u) {
           intentdsl::cpu::addNarrowAddressPass(pm);
           return llvm::Error::success();
         }},
+       COMPILERINFRA_SOURCE});
+  u.patterns.push_back(
+      {{"member-vectors", "cpu@vectorized", PatternKind::Rewrite,
+        {scf::ForOp::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
+          intentdsl::cpu::addMemberVectorPattern(patterns, p);
+        }, false, {},
+        [](DialectRegistry &registry) { registry.insert<vector::VectorDialect>(); }},
        COMPILERINFRA_SOURCE});
   for (StringRef phase :
        {"panels", "formed", "tasked", "buffers", "vectorized"})
