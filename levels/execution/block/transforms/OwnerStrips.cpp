@@ -1,4 +1,5 @@
 #include "StripProjection.h"
+#include "OwnerConversion.h"
 #include "StripContraction.h"
 #include "StripPrefix.h"
 #include "llvm/Support/SaveAndRestore.h"
@@ -48,7 +49,11 @@ OwnerStrip StripProjection::createRange(scf::ForOp source, Value lower,
   Location loc = source.getLoc();
   SmallVector<Value> init;
   for (Value seed : memoryPrefix ? ValueRange() : ValueRange(source.getInitArgs())) {
-    Value tile = t.broadcast(t.at(seed, captures), t.lifted(seed));
+    Value tile = capture(seed);
+    // A payload carry has already been laid out by its defining operation.
+    // Its original seed may be an argument of a block unlinked by conversion.
+    if (!isa<RankedTensorType>(seed.getType()))
+      tile = t.broadcast(tile, t.lifted(seed));
     if (memberPayload)
       tile = t.reshapeTile(tile, {memberPayload});
     init.push_back(tile);
@@ -99,7 +104,8 @@ LogicalResult OwnerTiles::projectStrip(scf::ForOp source, Values &env, Value mas
   auto points = cast<scf::ForOp>(staging.clone(*source));
   auto width = members ? members
       : source->getAttrOfType<IntegerAttr>("block.contribution_width");
-  StripProjection projection{*this, env, width.getInt(), mask, {},
+  auto capture = [&](Value value) { return at(value, env); };
+  StripProjection projection{*this, capture, width.getInt(), mask, {},
                              source.getNumResults() != 0};
   auto values = members ? projectMemberPoints(projection, points, stableExtreme(points))
                         : projectPanelPoints(projection, points, guard);
@@ -114,5 +120,60 @@ LogicalResult OwnerTiles::projectStrip(scf::ForOp source, Values &env, Value mas
     env[result] = tile;
   }
   return success();
+}
+
+namespace {
+struct ConvertStrip : OpConversionPattern<scf::ForOp> {
+  ConvertStrip(MLIRContext *ctx, OwnerConversion &c)
+      : OpConversionPattern(ctx, /*benefit=*/2), c(c) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp source, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    auto members = source->getAttrOfType<IntegerAttr>("block.member_strip");
+    auto panel = source->getAttrOfType<IntegerAttr>("block.contribution_width");
+    if (!members && !panel)
+      return failure();
+    auto &t = c.tiles;
+    OpBuilder::InsertionGuard save(t.b);
+    t.b.setInsertionPoint(source);
+    auto capture = [&](Value value) {
+      for (auto [original, converted] :
+           llvm::zip_equal(source->getOperands(), adaptor.getOperands()))
+        if (original == value)
+          return converted;
+      return rw.getRemappedValue(value);
+    };
+    auto guard = members ? OwnerGuardRange{} : guardedOwnerRange(source);
+    OpBuilder staging(source);
+    auto points = cast<scf::ForOp>(staging.clone(*source));
+    StripProjection projection{t, capture, (members ? members : panel).getInt(),
+                               t.active, {}, source.getNumResults() != 0};
+    auto results = members
+                       ? t.projectMemberPoints(projection, points, stableExtreme(points))
+                       : t.projectPanelPoints(projection, points, guard);
+    points.erase();
+    if (failed(results))
+      return failure();
+    if (isMemoryPrefix(source)) {
+      auto read = source.getInitArgs().front().getDefiningOp();
+      auto *write = *source.getResult(0).getUsers().begin();
+      rw.eraseOp(write);
+      rw.eraseOp(source);
+      rw.eraseOp(read);
+      return success();
+    }
+    if (projection.memberPayload)
+      for (Value &result : *results)
+        result = t.reshapeTile(result, {1, projection.memberPayload});
+    rw.replaceOp(source, *results);
+    return success();
+  }
+  OwnerConversion &c;
+};
+} // namespace
+
+void populateOwnerStripConversions(RewritePatternSet &patterns,
+                                   OwnerConversion &conversion) {
+  patterns.add<ConvertStrip>(patterns.getContext(), conversion);
 }
 } // namespace intentdsl::block

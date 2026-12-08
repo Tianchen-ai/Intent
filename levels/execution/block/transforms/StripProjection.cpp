@@ -7,7 +7,7 @@ namespace intentdsl::block {
 Fragment StripProjection::get(Value source) {
   if (auto it = placements.find(source); it != placements.end())
     return it->second;
-  Value v = t.at(source, captures);
+  Value v = capture(source);
   return {v, isa<ShapedType>(v.getType()) ? Axis::Owner : Axis::Scalar};
 }
 Fragment StripProjection::uniform(Fragment fragment) {

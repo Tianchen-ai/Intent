@@ -1,0 +1,42 @@
+#pragma once
+
+#include "OwnerTiles.h"
+#include "GroupReads.h"
+#include "mlir/Transforms/DialectConversion.h"
+
+namespace intentdsl::block {
+
+class OwnerUniformity;
+
+struct OwnerSelectionPlan {
+  OrderedSelectionInfo chain;
+  SelectionOrder order;
+};
+struct OwnerReadGroup {
+  PanelRead first;
+  Value induction;
+  SmallVector<Operation *> reads;
+};
+
+struct OwnerConversion {
+  OwnerConversion(OwnerTiles &tiles, const OwnerUniformity &uniformity)
+      : tiles(tiles), uniformity(uniformity) {}
+  OwnerTiles &tiles;
+  const OwnerUniformity &uniformity;
+  DenseMap<Operation *, OwnerSelectionPlan> selections;
+  DenseMap<Operation *, OwnerReadGroup> readGroups;
+
+  Type typeFor(Value source) const;
+  Value materialize(ConversionPatternRewriter &, Location, Value, Type) const;
+};
+
+void populateOwnerSCFConversions(RewritePatternSet &, OwnerConversion &);
+void populateOwnerValueConversions(RewritePatternSet &, OwnerConversion &);
+void populateOwnerStripConversions(RewritePatternSet &, OwnerConversion &);
+void populateOwnerSelectionConversion(RewritePatternSet &, OwnerConversion &);
+scf::ForOp convertOwnerForRegion(OwnerConversion &, scf::ForOp,
+                                 scf::ForOpAdaptor, TypeRange,
+                                 ConversionPatternRewriter &);
+LogicalResult convertOwnerRegion(OwnerTiles &, ValueRange coordinates);
+
+} // namespace intentdsl::block

@@ -13,7 +13,7 @@ struct Fragment {
 // logical vector can additionally have a payload dimension.
 struct StripProjection {
   OwnerTiles &t;
-  const OwnerTiles::Values &captures;
+  llvm::function_ref<Value(Value)> capture;
   int64_t width;
   Value active, inside;
   bool reduction;

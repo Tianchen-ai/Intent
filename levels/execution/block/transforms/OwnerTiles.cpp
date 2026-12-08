@@ -1,5 +1,6 @@
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "OwnerTiles.h"
+#include "OwnerConversion.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/MappedProduct.h"
@@ -19,6 +20,8 @@ OwnerTiles::OwnerTiles(func::FuncOp f, Operation &s, StringRef unit,
   logical = s.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
   auto native = s.getAttrOfType<IntegerAttr>("block.matrix_rows");
   rows = native ? native.getInt() : logical;
+  if (auto pair = s.getAttrOfType<IntegerAttr>("block.pair_axis"))
+    pairOwner = s.getRegion(0).front().getArgument(pair.getInt());
 }
 Type OwnerTiles::lifted(Value v) {
   auto typ = v.getType(), e = elem(typ);
@@ -649,8 +652,13 @@ LogicalResult OwnerTiles::build() {
     }
     pitch *= size;
   }
-  lowerBody(space.getRegion(0).front(), outer, active);
-  if(projectionFailed)return failure();
+  SmallVector<Value> coordinates;
+  for (auto argument : space.getRegion(0).front().getArguments())
+    coordinates.push_back(outer.lookup(argument));
+  blockFragments = true;
+  if (failed(convertOwnerRegion(*this, coordinates)))
+    return failure();
+  blockFragments = false;
   op("end");
   IRRewriter rw(fn.getContext());
   for (auto strip : memberStrips)

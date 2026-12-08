@@ -41,7 +41,7 @@ struct OwnerAccess {
                                mlir::Value uniformIndex) = nullptr;
 };
 void expandOwnerPrograms(mlir::OpPassManager &, llvm::StringRef unit,
-                         OwnerAccess access, const OwnerMachine *);
+                         OwnerAccess access, const compilerinfra::TargetProfile &);
 mlir::LogicalResult verifyOwnerFragments(mlir::ModuleOp,
                                          const compilerinfra::TargetProfile &);
 } // namespace intentdsl::block

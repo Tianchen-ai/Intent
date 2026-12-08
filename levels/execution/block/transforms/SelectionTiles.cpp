@@ -1,4 +1,5 @@
 #include "StripProjection.h"
+#include "OwnerConversion.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 #include <limits>
@@ -119,14 +120,12 @@ int64_t selectionStripWidth(scf::ForOp loop, int64_t owners) {
   return width >= loop.getNumRegionIterArgs() / 2 ? width : 0;
 }
 
-LogicalResult OwnerTiles::projectSelection(scf::ForOp source, Values &env,
-                                           Value mask, int64_t width) {
-  OrderedSelectionInfo chain;
-  std::optional<SelectionOrder> order;
-  if (!analyzeSelectionChain(source, &chain, &order))
-    return source.emitOpError("selection order proof lost before strip projection");
-  bool version = order->domain == SelectionOrder::Domain::OrderedFloat;
-  SelectionKeys keys{*this, *order};
+PackedOwnerSelection OwnerTiles::packSelection(
+    scf::ForOp source, const OrderedSelectionInfo &chain,
+    const SelectionOrder &order, llvm::function_ref<Value(Value)> capture,
+    Value mask, int64_t width) {
+  bool version = order.domain == SelectionOrder::Domain::OrderedFloat;
+  SelectionKeys keys{*this, order};
   auto keyType = shaped({rows}, b.getI64Type());
   constexpr auto empty = std::numeric_limits<int64_t>::min();
   Value emptyKey = keys.literal(empty, keyType);
@@ -146,7 +145,7 @@ LogicalResult OwnerTiles::projectSelection(scf::ForOp source, Values &env,
   if (extent % width)
     inside = b.create<arith::CmpIOp>(loc, lt, positions,
                                       like(integer(extent), positions.getType()));
-  StripProjection strip{*this, env, width, mask, inside, true};
+  StripProjection strip{*this, capture, width, mask, inside, true};
   strip.full = exactOwners && mask == active && !inside;
   strip.placements[source.getInductionVar()] = {positions, Axis::Member};
   auto points = b.create<scf::ExecuteRegionOp>(loc, TypeRange{});
@@ -209,16 +208,28 @@ LogicalResult OwnerTiles::projectSelection(scf::ForOp source, Values &env,
 
   SmallVector<Value> results(source.getNumResults());
   for (unsigned i = 0; i < chain.k; ++i) {
-    Value seed = broadcast(at(source.getInitArgs()[i], env), lifted(source.getResult(i)));
+    Value seed = broadcast(capture(source.getInitArgs()[i]), lifted(source.getResult(i)));
     unsigned index = i + chain.k;
-    Value emptyIndex = broadcast(at(source.getInitArgs()[index], env),
+    Value emptyIndex = broadcast(capture(source.getInitArgs()[index]),
                                  lifted(source.getResult(index)));
     auto [value, pos] = keys.decode(tile.getResult(i), seed, emptyIndex);
     results[i] = value;
     results[index] = pos;
   }
-  if (version) {
-    Value replayOwners = tile.getResults().back();
+  return PackedOwnerSelection{std::move(results),
+                              version ? tile.getResults().back() : Value()};
+}
+
+LogicalResult OwnerTiles::projectSelection(scf::ForOp source, Values &env,
+                                           Value mask, int64_t width) {
+  auto capture = [&](Value value) { return at(value, env); };
+  OrderedSelectionInfo chain;
+  std::optional<SelectionOrder> order;
+  if (!analyzeSelectionChain(source, &chain, &order))
+    return source.emitOpError("selection order proof lost before strip projection");
+  auto packed = packSelection(source, chain, *order, capture, mask, width);
+  auto &results = packed.values;
+  if (Value replayOwners = packed.unordered) {
     auto replay = b.create<scf::IfOp>(loc, TypeRange(ValueRange(results)),
                                       reduce(replayOwners, "max", 0), true);
     b.setInsertionPointToStart(replay.thenBlock());
@@ -235,5 +246,53 @@ LogicalResult OwnerTiles::projectSelection(scf::ForOp source, Values &env,
   for (auto [original, result] : llvm::zip_equal(source.getResults(), results))
     env[original] = result;
   return success();
+}
+
+namespace {
+struct ConvertSelection : OpConversionPattern<scf::ForOp> {
+  ConvertSelection(MLIRContext *ctx, OwnerConversion &c)
+      : OpConversionPattern(ctx, /*benefit=*/3), c(c) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp source, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    auto &t = c.tiles;
+    auto width = selectionStripWidth(source, t.rows);
+    auto plan = c.selections.find(source);
+    if (!width || plan == c.selections.end())
+      return failure();
+    OpBuilder::InsertionGuard save(t.b);
+    t.b.setInsertionPoint(source);
+    auto capture = [&](Value value) { return rw.getRemappedValue(value); };
+    auto packed = t.packSelection(source, plan->second.chain, plan->second.order,
+                                  capture, t.active, width);
+    if (!packed.unordered) {
+      rw.replaceOp(source, packed.values);
+      return success();
+    }
+
+    Location loc = source.getLoc();
+    Value any = t.reduce(packed.unordered, "max", 0);
+    auto types = ValueRange(packed.values).getTypes();
+    auto replay = rw.create<scf::IfOp>(loc, types, any, true);
+    rw.setInsertionPointToStart(replay.thenBlock());
+    auto slow = convertOwnerForRegion(c, source, adaptor, types, rw);
+    rw.setInsertionPointAfter(slow);
+    t.b.setInsertionPointAfter(slow);
+    SmallVector<Value> results;
+    for (auto [serial, fast] : llvm::zip_equal(slow.getResults(), packed.values))
+      results.push_back(t.rows == 1 ? serial : t.select(packed.unordered, serial, fast));
+    rw.create<scf::YieldOp>(loc, results);
+    rw.setInsertionPointToStart(replay.elseBlock());
+    rw.create<scf::YieldOp>(loc, packed.values);
+    rw.replaceOp(source, replay.getResults());
+    return success();
+  }
+  OwnerConversion &c;
+};
+} // namespace
+
+void populateOwnerSelectionConversion(RewritePatternSet &patterns,
+                                      OwnerConversion &conversion) {
+  patterns.add<ConvertSelection>(patterns.getContext(), conversion);
 }
 } // namespace intentdsl::block

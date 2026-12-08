@@ -8,6 +8,10 @@
 namespace intentdsl::block {
 bool isOwnerStrip(Operation &);
 struct StripProjection;
+struct PackedOwnerSelection {
+  SmallVector<Value> values;
+  Value unordered;
+};
 // An owner is one parallel execution of the author's ordered region. Outside
 // panel folds scalars become [owner] and member vectors become [owner,member].
 struct OwnerTiles : Tiles {
@@ -15,6 +19,7 @@ struct OwnerTiles : Tiles {
   int64_t rows, logical;
   bool exactOwners = false;
   Value active, singleOwnerScalar;
+  BlockArgument pairOwner;
   OwnerAccess access;
   unsigned groupedPanelReads = 0;
   using Values = llvm::DenseMap<Value, Value>;
@@ -25,6 +30,10 @@ struct OwnerTiles : Tiles {
   LogicalResult projectScalarMap(ArrayRef<Operation *>, bool transfer, Values &, Value mask);
   LogicalResult projectStrip(scf::ForOp, Values &, Value mask);
   LogicalResult projectSelection(scf::ForOp, Values &, Value mask, int64_t width);
+  PackedOwnerSelection
+  packSelection(scf::ForOp, const OrderedSelectionInfo &, const SelectionOrder &,
+                llvm::function_ref<Value(Value)> capture, Value mask,
+                int64_t width);
   FailureOr<SmallVector<Value>> projectMemberPoints(
       StripProjection &, scf::ForOp, std::optional<ExtremeCarry>);
   FailureOr<SmallVector<Value>> projectPanelPoints(StripProjection &, scf::ForOp,

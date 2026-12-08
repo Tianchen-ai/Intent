@@ -108,10 +108,10 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   }
   if (s.memberPayload || prefix)
     s.singleOwner = true;
-  Value limit = widen(at(source.getUpperBound(), s.captures));
+  Value limit = widen(s.capture(source.getUpperBound()));
   if (isa<RankedTensorType>(limit.getType()))
     limit = reduce(limit, "max", 0);
-  Value begin = widen(at(source.getLowerBound(), s.captures));
+  Value begin = widen(s.capture(source.getLowerBound()));
   auto split = space.getAttrOfType<IntegerAttr>("block.fold_split");
   if (split) {
     int64_t extent = atomicFoldExtent(&space);

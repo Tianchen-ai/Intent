@@ -390,11 +390,6 @@ void registerRowTransforms(compilerinfra::Unit &u) {
   add("form-memory-atomics", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
     return intentdsl::block::formAtomicFolds(fn, p, false);
   }, {u.qualify("promote-indexed-carries")});
-  add("place-owner-strips", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
-    if (intentdsl::kir::orderedOwners(fn))
-      intentdsl::block::planOwnerStrips(fn, profile);
-    return success();
-  }, {u.qualify("form-memory-atomics")});
   add("fold-stripes", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
     if (intentdsl::kir::orderedOwners(fn) || intentdsl::kir::matrixDomain(fn)) return success();
     return intentdsl::block::foldStripes(fn, p);

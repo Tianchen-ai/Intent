@@ -115,17 +115,17 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
               ->getResult(0);
     return reduce(v, algebra, 0);
   };
-  Value lower = at(loop.getLowerBound(), projection.captures),
-        upper = at(loop.getUpperBound(), projection.captures);
+  Value lower = projection.capture(loop.getLowerBound()),
+        upper = projection.capture(loop.getUpperBound());
   bool full = loop->hasAttr("block.full_panels");
   projection.singleOwner = !paired;
   projection.full = full;
   projection.repairMaskedNaN = loop->hasAttr("block.repair_masked_nan");
   Value width = integer(span), lo = asScalar(lower, "min"), hi = asScalar(upper, "max");
   if (guard.lower.value)
-    guard.lower.value = asScalar(at(guard.lower.value, projection.captures), "min");
+    guard.lower.value = asScalar(projection.capture(guard.lower.value), "min");
   if (guard.upper.value)
-    guard.upper.value = asScalar(at(guard.upper.value, projection.captures), "max");
+    guard.upper.value = asScalar(projection.capture(guard.upper.value), "max");
   auto [begin, end] = clampOwnerRange(b, loc, lo, hi, guard);
   Value start =
       full && !guard.lower.value ? begin
@@ -175,9 +175,6 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
         llvm::all_of(o.getUsers(),
                      [&](Operation *u) { return mmaProducts.contains(u); }))
       folded.insert(&o);
-  BlockArgument pairOwner;
-  if (auto pairAttr = space.getAttrOfType<IntegerAttr>("block.pair_axis"))
-    pairOwner = space.getRegion(0).front().getArgument(pairAttr.getInt());
   DenseMap<Value, int64_t> payloads;
   DenseSet<Value> sharedIndices;
   loop.walk([&](Operation *op) {
