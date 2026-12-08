@@ -247,6 +247,9 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
   }
 
   plan.lanes[loop.getInductionVar()] = Lane::Ramp;
+  DenseSet<Value> alignedNonnegativeRamps;
+  if (*lo % width == 0)
+    alignedNonnegativeRamps.insert(loop.getInductionVar());
   SmallVector<Access> accesses;
   bool hasTransfer = false;
   bool hasWrite = false;
@@ -290,14 +293,18 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
     Lane lane = addressLane(op, plan);
     // A partition boundary aligned to the strip leaves the quotient uniform
     // and the remainder a ramp (e.g. the packed bytes in a quantized dot).
-    if (*lo % width == 0 &&
-        isa<arith::DivUIOp, arith::DivSIOp, arith::FloorDivSIOp,
+    if (isa<arith::DivUIOp, arith::DivSIOp, arith::FloorDivSIOp,
             arith::RemUIOp, arith::RemSIOp>(op) &&
-        op.getOperand(0) == loop.getInductionVar()) {
+        alignedNonnegativeRamps.contains(op.getOperand(0))) {
       auto divisor = staticCpuIndexVal(fn, op.getOperand(1));
-      if (divisor && *divisor > 0 && *divisor % width == 0)
-        lane = isa<arith::RemUIOp, arith::RemSIOp>(op) ? Lane::Ramp
-                                                    : Lane::Uniform;
+      if (divisor && *divisor > 0 && *divisor % width == 0) {
+        if (isa<arith::RemUIOp, arith::RemSIOp>(op)) {
+          lane = Lane::Ramp;
+          alignedNonnegativeRamps.insert(op.getResult(0));
+        } else {
+          lane = Lane::Uniform;
+        }
+      }
     }
     if (lane != Lane::Uniform && !scalarElementwise(op))
       return reject(&op, "varying operation has no scalar elementwise vector form");
