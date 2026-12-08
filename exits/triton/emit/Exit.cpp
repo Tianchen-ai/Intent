@@ -42,6 +42,7 @@ bool tritonMatrixWrite(intentdsl::block::Tiles &,
                        ArrayRef<Value>);
 intentdsl::block::OwnerAccess
 tritonOwnerViews(const intentdsl::block::OwnerMachine *);
+void orderPrefixPublications(func::FuncOp);
 bool tritonPanelPermitsTma(Operation *, func::FuncOp, bool);
 bool tritonPagePermitsTma(Operation *, func::FuncOp, bool);
 
@@ -284,6 +285,7 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
     auto module = getOperation();
     // Fragment expansion can insert a companion stage before the entry.
     auto fn = cast<func::FuncOp>(module.getBody()->back());
+    orderPrefixPublications(fn);
     auto tritonCap = profile.services.get<intentdsl::itsrc::TritonTarget>();
     if (intentdsl::kir::matrixDomain(fn)) {
       auto mt = profile.services.get<intentdsl::block::MatrixTarget>();

@@ -94,8 +94,10 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   auto prefix = matchPrefixCarry(source);
   s.sortedPrefix = prefix && source->hasAttr("block.sorted_prefix") &&
                    access.sortKeys && hasSortablePrefix(source);
-  if (prefix)
+  if (prefix) {
     stagePrefixPoints(source, *prefix);
+    program->setAttr("block.prefix_pipeline", b.getUnitAttr());
+  }
   if (s.memberPayload || prefix)
     s.singleOwner = true;
   Value limit = widen(at(source.getUpperBound(), s.captures));

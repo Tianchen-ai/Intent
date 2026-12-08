@@ -6,6 +6,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "intentdsl/levels/execution/block/ir/MatrixProgram.h"
 #include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
+#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/exits/triton/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
@@ -819,6 +820,33 @@ tritonOwnerViews(const intentdsl::block::OwnerMachine *om) {
                           t.b.getStringAttr("exits/triton::tile-sort"));
             return sort;
           }};
+}
+
+void orderPrefixPublications(func::FuncOp fn) {
+  namespace triton = intentdsl::itsrc;
+  fn.walk([&](triton::TileProgram program) {
+    if (!program->removeAttr("block.prefix_pipeline"))
+      return;
+    llvm::SmallDenseSet<Value, 4> pending;
+    for (Operation &phase : llvm::make_early_inc_range(
+             program.getProgram().front().without_terminator())) {
+      // A strip can publish a row with a different warp layout than the
+      // following consumer. Triton global stores alone do not order those
+      // warps. Place the barrier at the common, CTA-uniform scope.
+      auto readsPending = phase.walk([&](triton::TileRead read) {
+        return llvm::all_of(pending, [&](Value written) {
+          return intentdsl::block::orderedViewsDisjoint(
+              fn, nullptr, written, read.getView());
+        }) ? WalkResult::advance() : WalkResult::interrupt();
+      });
+      if (readsPending.wasInterrupted()) {
+        OpBuilder b(&phase);
+        b.create<triton::CtaBarrier>(phase.getLoc());
+        pending.clear();
+      }
+      phase.walk([&](triton::TileWrite write) { pending.insert(write.getView()); });
+    }
+  });
 }
 
 LogicalResult verifyTritonGeometry(func::FuncOp fn,
