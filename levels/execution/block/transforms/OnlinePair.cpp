@@ -305,6 +305,65 @@ PresenceProjection projectPresence(Value term, const MassProof &proof) {
   return {term};
 }
 
+// For a prefix guard on consecutive members, the first member witnesses
+// presence whenever any member does. Counted i32 panels widened before
+// scaling give an increasing signed i64 coordinate, including the lane offset.
+Value prefixPresence(OpBuilder &b, Location loc, PresenceProjection projection,
+                     const MassProof &proof, scf::ForOp loop) {
+  auto select = projection.source.getDefiningOp<arith::SelectOp>();
+  if (projection.reduceAxis < 0 || !select ||
+      !isZero(select.getFalseValue()) ||
+      !proof.exponentials.contains(select.getTrueValue()) ||
+      !loop.getInductionVar().getType().isInteger(32) ||
+      getConstantIntValue(loop.getStep()).value_or(0) <= 0)
+    return {};
+  auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
+  if (!cmp)
+    return {};
+  using P = arith::CmpIPredicate;
+  auto pred = cmp.getPredicate();
+  Value index = cmp.getLhs(), bound = cmp.getRhs();
+  if (pred == P::sge || pred == P::sgt) {
+    std::swap(index, bound);
+    pred = pred == P::sge ? P::sle : P::slt;
+  }
+  if (pred != P::sle && pred != P::slt)
+    return {};
+  auto indices = index.getDefiningOp<iblock::TileBroadcast>();
+  auto limits = bound.getDefiningOp<iblock::TileBroadcast>();
+  if (!indices || !limits || indices.getAxis() != projection.reduceAxis ||
+      limits.getAxis() != 1 - projection.reduceAxis ||
+      !loop.isDefinedOutsideOfLoop(limits.getValue()))
+    return {};
+  auto offset = indices.getValue().getDefiningOp<arith::AddIOp>();
+  if (!offset)
+    return {};
+  auto lane = offset.getRhs().getDefiningOp<iblock::TileAxis>();
+  auto base = offset.getLhs().getDefiningOp<iblock::TileBroadcast>();
+  if (!lane || !base)
+    return {};
+  auto product = base.getValue().getDefiningOp<arith::MulIOp>();
+  if (!product || !product.getType().isInteger(64))
+    return {};
+  auto widened = product.getLhs().getDefiningOp<arith::ExtSIOp>();
+  auto width = getConstantIntValue(product.getRhs());
+  auto laneType = cast<RankedTensorType>(lane.getType());
+  if (!widened || widened.getIn() != loop.getInductionVar() || !width ||
+      *width != laneType.getNumElements() ||
+      *width <= 0 || *width > INT64_MAX / (int64_t{1} << 31))
+    return {};
+  Value first = b.create<arith::ExtSIOp>(loc, b.getI64Type(), loop.getLowerBound());
+  first = b.create<arith::MulIOp>(
+      loc, first, b.create<arith::ConstantIntOp>(loc, *width, 64));
+  Value upper = limits.getValue();
+  Value inside = b.create<arith::CmpIOp>(
+      loc, pred, broadcast(b, loc, first, upper.getType()), upper);
+  Value nonempty = b.create<arith::CmpIOp>(
+      loc, P::slt, loop.getLowerBound(), loop.getUpperBound());
+  return b.create<arith::AndIOp>(
+      loc, inside, broadcast(b, loc, nonempty, inside.getType()));
+}
+
 struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -372,7 +431,13 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       if (inserted)
         projections.push_back(projection);
     }
-    for (auto projection : projections) {
+    SmallVector<Value> staticPresence;
+    SmallVector<unsigned> dynamicSlots(projections.size());
+    for (auto [i, projection] : llvm::enumerate(projections)) {
+      Value present = prefixPresence(rw, loc, projection, proof, mass);
+      staticPresence.push_back(present);
+      if (present)
+        continue;
       Type type = withElement(projection.source.getType(), rw.getI1Type());
       if (projection.reduceAxis >= 0) {
         SmallVector<int64_t> shape(cast<RankedTensorType>(type).getShape());
@@ -380,8 +445,8 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
         type = shape.empty() ? Type(rw.getI1Type())
                              : RankedTensorType::get(shape, rw.getI1Type());
       }
-      seeds.push_back(rw.create<arith::ConstantOp>(
-          loc, rw.getZeroAttr(type)));
+      dynamicSlots[i] = seeds.size();
+      seeds.push_back(rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(type)));
     }
     auto loop = rw.create<scf::ForOp>(
         loc, peak.getLowerBound(), peak.getUpperBound(), peak.getStep(), seeds);
@@ -447,10 +512,12 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
           }));
     }
     for (auto [i, projection] : llvm::enumerate(projections)) {
+      if (staticPresence[i])
+        continue;
       Value seen = emitPresence(rw, loc, projection.source, proof, map);
       if (projection.reduceAxis >= 0)
         seen = reduceAny(rw, loc, seen, projection.reduceAxis);
-      Value oldSeen = iter[i + 1 + terms.size()];
+      Value oldSeen = iter[dynamicSlots[i]];
       nextValues.push_back(rw.create<arith::OrIOp>(loc, oldSeen, seen));
     }
     rw.create<scf::YieldOp>(loc, nextValues);
@@ -459,7 +526,9 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
     Value allNegInf = empty(loop.getResult(0));
     SmallVector<Value> outputs;
     for (auto [i, init] : llvm::enumerate(mass.getInitArgs())) {
-      Value seen = loop.getResult(presenceSlots[i] + 1 + terms.size());
+      unsigned slot = presenceSlots[i];
+      Value seen = staticPresence[slot] ? staticPresence[slot]
+                                       : loop.getResult(dynamicSlots[slot]);
       auto presence = projectPresence(terms[i], proof);
       seen = broadcast(rw, loc, seen, withElement(init.getType(), rw.getI1Type()),
                        presence.broadcastAxis);
