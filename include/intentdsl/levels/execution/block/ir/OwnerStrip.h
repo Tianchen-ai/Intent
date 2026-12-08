@@ -2,6 +2,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
+namespace compilerinfra { struct TargetProfile; }
 namespace intentdsl::block {
 struct ExtremeCarry {
   unsigned value, index;
@@ -13,12 +14,13 @@ struct MemberStrip {
   bool reduction;
   std::optional<ExtremeCarry> extreme = std::nullopt;
 };
-std::optional<MemberStrip> classifyMemberStrip(mlir::func::FuncOp,
-                                               mlir::Operation &, int64_t rows,
-                                               mlir::scf::ForOp);
+int64_t memberStripWidth(mlir::scf::ForOp, mlir::Operation &space,
+                         int64_t extent, int64_t ownerTile,
+                         const compilerinfra::TargetProfile &);
 void alignOnlineReductions(mlir::Operation &);
-void planOwnerStrips(mlir::func::FuncOp);
-mlir::LogicalResult verifyOwnerStrips(mlir::func::FuncOp);
+void planOwnerStrips(mlir::func::FuncOp, const compilerinfra::TargetProfile &);
+mlir::LogicalResult verifyOwnerStrips(mlir::func::FuncOp,
+                                      const compilerinfra::TargetProfile &);
 struct OwnerStrip {
   mlir::scf::ForOp tiles, points;
 };

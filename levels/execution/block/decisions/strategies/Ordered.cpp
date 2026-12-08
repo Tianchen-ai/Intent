@@ -194,7 +194,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
         }))
       return fn.emitError("owner launch options must come from the target");
   }
-  if (failed(kir::verifyOwners(fn, dialect)) || failed(verifyOwnerStrips(fn)))
+  if (failed(kir::verifyOwners(fn, dialect)) || failed(verifyOwnerStrips(fn, p)))
     return failure();
   auto &space = fn.front().front();
   auto facts = p.services.get<CallFacts>();

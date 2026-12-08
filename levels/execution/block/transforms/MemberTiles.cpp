@@ -16,7 +16,7 @@ struct MemberTile {
   const OwnerTiles::Values &captures;
   int64_t width;
   Value active, inside;
-  DenseMap<Value, Fragment> placements;
+  DenseMap<Value, Fragment> placements{};
 
   Fragment get(Value source) {
     if (auto it = placements.find(source); it != placements.end())
@@ -55,9 +55,12 @@ struct MemberTile {
     SmallVector<int64_t> projection;
     flat = llvm::any_of(indices,
                         [&](Value v) { return get(v).axis == Axis::Both; });
-    if (axis == Axis::Both && !llvm::any_of(indices, [&](Value v) {
-          return get(v).axis == Axis::Owner;
-        }))
+    // A single owner has one address per member. Issue a one-dimensional
+    // gather instead of a rectangle with a singleton owner dimension.
+    if (axis == Axis::Both &&
+        (t.rows == 1 || !llvm::any_of(indices, [&](Value v) {
+           return get(v).axis == Axis::Owner;
+         })))
       flat = true;
     for (Value v : indices) {
       Fragment x = get(v);
@@ -73,6 +76,11 @@ struct MemberTile {
     return t.address(base, coords, projection);
   }
   Value mask(Axis axis) {
+    if (!inside) {
+      if (axis == Axis::Owner || axis == Axis::Both)
+        return expand({active, Axis::Owner}, axis);
+      return t.like(t.reduce(active, "max", 0), type(axis, t.b.getI1Type()));
+    }
     if (axis == Axis::Both)
       return t.b.create<arith::AndIOp>(t.loc,
                                        expand({active, Axis::Owner}, axis),
@@ -283,14 +291,19 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
   memberStrips.push_back(strip);
   b.setInsertionPointToStart(strip.getBody());
   Value indices = stepped(strip.getInductionVar(), width);
-  Value bound = like(limit, indices.getType());
-  Value inside =
-      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, indices, bound);
-  if (plan.reduction)
+  auto lo = getConstantIntValue(source.getLowerBound());
+  auto hi = getConstantIntValue(source.getUpperBound());
+  bool full = plan.reduction && lo && hi && *lo >= 0 && *hi >= *lo &&
+              (*hi - *lo) % width == 0;
+  Value inside;
+  if (!full || plan.extreme)
+    inside = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, indices,
+                                     like(limit, indices.getType()));
+  if (!full && plan.reduction)
     indices = select(inside, indices,
                      like(b.create<arith::SubIOp>(loc, limit, integer(1)),
                           indices.getType()));
-  MemberTile s{*this, env, width, mask, inside, {}};
+  MemberTile s{*this, env, width, mask, inside};
   auto scope = b.create<scf::ExecuteRegionOp>(loc, TypeRange{});
   scope.getRegion().takeBody(source.getRegion());
   Block &points = scope.getRegion().front();
@@ -327,12 +340,15 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
   else
     for (auto [term, acc] :
          llvm::zip_equal(yield.getOperands(), strip.getRegionIterArgs())) {
-      Value v = s.expand(s.get(term), Axis::Both);
-      Value zero =
-          like(b.create<arith::ConstantIntOp>(loc, 0, 32), v.getType());
-      auto valid = s.expand({inside, Axis::Member}, Axis::Both);
-      next.push_back(b.create<arith::AddIOp>(
-          loc, acc, reduce(select(valid, v, zero), "sum", 1)));
+      auto fragment = s.get(term);
+      Axis axis = s.join(fragment.axis, Axis::Member);
+      Value v = s.expand(fragment, axis);
+      if (inside) {
+        Value zero = like(b.create<arith::ConstantIntOp>(loc, 0, 32), v.getType());
+        v = select(s.expand({inside, Axis::Member}, axis), v, zero);
+      }
+      auto sum = reduce(v, "sum", axis == Axis::Both ? 1 : 0);
+      next.push_back(b.create<arith::AddIOp>(loc, acc, like(sum, acc.getType())));
     }
   IRRewriter rw(b);
   rw.eraseOp(yield);

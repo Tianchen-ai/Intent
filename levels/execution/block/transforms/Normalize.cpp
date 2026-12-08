@@ -366,9 +366,9 @@ void registerRowTransforms(compilerinfra::Unit &u) {
     });
     return success();
   }, {});
-  add("place-owner-strips", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &) {
+  add("place-owner-strips", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
     if (intentdsl::kir::orderedOwners(fn))
-      intentdsl::block::planOwnerStrips(fn);
+      intentdsl::block::planOwnerStrips(fn, profile);
     return success();
   }, {});
   add("fold-stripes", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {

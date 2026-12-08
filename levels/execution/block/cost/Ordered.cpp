@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/execution/block/ir/BucketRanges.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
@@ -481,7 +482,8 @@ void orderedCost(Unit &u) {
                 return;
               auto extent = intentdsl::block::orderedStaticLoopExtent(loop, fnOp, f);
               if (extent && *extent >= 16 && *extent <= 4096) {
-                auto width = intentdsl::block::integerPanelWidth(*extent, w);
+                auto width = intentdsl::block::memberStripWidth(
+                    loop, *op, *extent, w, ctx.target);
                 if (width >= 4)
                   memberSteps += llvm::divideCeil(*extent, width);
               }

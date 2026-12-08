@@ -228,9 +228,123 @@ std::optional<ExtremeCarry> stableExtreme(scf::ForOp loop) {
   return ExtremeCarry{*valuePos, *indexPos, max};
 }
 
-std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
-                                               Operation &space, int64_t rows,
-                                               scf::ForOp loop) {
+// Shared coordinates occupy one fragment per block. A member-varying
+// value that also depends on the owner occupies one fragment per owner lane.
+int64_t memberStripWidth(scf::ForOp loop, Operation &space, int64_t extent,
+                         int64_t ownerTile, const compilerinfra::TargetProfile &p) {
+  auto physical = space.getAttrOfType<IntegerAttr>("block.matrix_rows");
+  int64_t rows = physical ? physical.getInt() : ownerTile;
+  int64_t rectangularWidth = integerPanelWidth(extent, rows);
+  auto *machine = p.services.get<OwnerMachine>();
+  if (!machine || machine->residentRegisters <= 0)
+    return rectangularWidth;
+  enum { Owner = 1, Member = 2 };
+  DenseMap<Value, unsigned> axes;
+  auto dims = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  if (!dims)
+    return rectangularWidth;
+  auto *facts = p.services.get<CallFacts>();
+  // Follow the owner launch order. Its step is the logical tile size;
+  // the physical width only determines the size of an owner fragment.
+  auto first = space.getAttrOfType<IntegerAttr>("block.pair_axis");
+  if (!first)
+    first = space.getAttrOfType<IntegerAttr>("block.group_axis");
+  int64_t pitch = 1;
+  auto schedule = [&](unsigned i) {
+    auto *shape = facts ? facts->shapeOf(space.getOperand(i)) : nullptr;
+    int64_t size = shape && dims[i] >= 0 && uint64_t(dims[i]) < shape->size()
+                       ? (*shape)[dims[i]].getAsInteger().value_or(0)
+                       : 0;
+    bool uniform = pitch > 0 && pitch % ownerTile == 0;
+    axes[space.getRegion(0).front().getArgument(i)] = uniform ? 0u : Owner;
+    pitch = size > 0 && pitch <= INT64_MAX / size ? pitch * size : 0;
+  };
+  if (first)
+    schedule(first.getInt());
+  for (int i = dims.size() - 1; i >= 0; --i)
+    if (!first || first.getInt() != i)
+      schedule(i);
+  axes[loop.getInductionVar()] = Member;
+  std::function<unsigned(Value)> variation = [&](Value v) -> unsigned {
+    if (auto it = axes.find(v); it != axes.end())
+      return it->second;
+    unsigned mask = 0;
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      auto parent = dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
+      if (parent && v == parent.getInductionVar())
+        mask = variation(parent.getLowerBound()) |
+               variation(parent.getUpperBound()) | variation(parent.getStep());
+      else if (!isa<func::FuncOp>(arg.getOwner()->getParentOp()))
+        mask = Owner;
+    } else {
+      auto *op = v.getDefiningOp();
+      if (op->getNumRegions())
+        mask = Owner;
+      for (Value operand : op->getOperands())
+        mask |= variation(operand);
+    }
+    return axes[v] = mask;
+  };
+  // Count peak simultaneously live member-varying SSA words. Owner-only
+  // captures do not scale with strip width. Index registers are 64-bit.
+  DenseSet<Value> live;
+  int64_t peak = 0, words = 0;
+  bool mixed = false;
+  auto cost = [&](Value v) -> int64_t {
+    if (!v.getType().isIntOrIndexOrFloat())
+      return 0;
+    unsigned mask = variation(v);
+    if (!(mask & Member))
+      return 0;
+    mixed |= mask & Owner;
+    int64_t bits =
+        v.getType().isIndex() ? 64 : v.getType().getIntOrFloatBitWidth();
+    return llvm::divideCeil(bits, 32) * ((mask & Owner) ? rows : 1);
+  };
+  auto addLive = [&](Value value) {
+    if (live.insert(value).second)
+      words += cost(value);
+  };
+  auto yield = loop.getBody()->getTerminator()->getOperands();
+  // Account for the inputs to the horizontal reductions. The SCF carries
+  // and the scalar combiners no longer run on every member after conversion.
+  if (auto extrema = stableExtreme(loop)) {
+    auto select = yield[extrema->value].getDefiningOp<arith::SelectOp>();
+    addLive(select.getFalseValue());
+  } else {
+    for (auto [i, value] : llvm::enumerate(yield)) {
+      SmallVector<Operation *> combiners;
+      Value term = matchReduction(loop.getRegionIterArgs(), i, combiners);
+      // The cost model can see KIR before its combiners become arithmetic.
+      addLive(term ? term : value);
+    }
+  }
+  peak = words;
+  for (Operation &op : llvm::reverse(loop.getBody()->without_terminator())) {
+    if (llvm::none_of(op.getResults(), [&](Value v) { return live.contains(v); }))
+      continue;
+    for (Value v : op.getResults())
+      if (live.erase(v)) words -= cost(v);
+    for (Value v : op.getOperands())
+      addLive(v);
+    peak = std::max(peak, words);
+  }
+  // The emitted strip also needs a member index even when the term itself
+  // is invariant. Charge its index width as the minimum fragment demand.
+  int64_t wordsPerMember = std::max<int64_t>(2, peak);
+  int64_t budgetWidth = llvm::bit_floor<uint64_t>(
+      std::max<int64_t>(1, machine->residentRegisters / wordsPerMember));
+  // Keep the established limit on the issued rectangle. Exit legalization
+  // expands gathers, predicates and addresses beyond these live SSA values.
+  int64_t issueWidth = mixed ? rectangularWidth : llvm::PowerOf2Ceil(extent);
+  return std::min(budgetWidth, issueWidth);
+}
+
+static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
+                                                      Operation &space,
+                                                      int64_t rows,
+                                                      scf::ForOp loop,
+                                                      const compilerinfra::TargetProfile &p) {
   if (loop->hasAttr("block.contribution_width"))
     return std::nullopt;
   if (!loop.getNumResults()) {
@@ -275,7 +389,8 @@ std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
         !isMemoryEffectFree(&op))
       return std::nullopt;
   }
-  int64_t width = integerPanelWidth(*n, rows);
+  auto ownerTile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
+  int64_t width = memberStripWidth(loop, space, *n, ownerTile.getInt(), p);
   if (width < 4 && !extreme)
     return std::nullopt;
   return MemberStrip{std::max<int64_t>(width, 2), true, extreme};
@@ -285,13 +400,13 @@ static IntegerAttr ownerWidth(Operation &space) {
     return physical;
   return space.getAttrOfType<IntegerAttr>("block.owner_tile");
 }
-void planOwnerStrips(func::FuncOp fn) {
+void planOwnerStrips(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
   auto &space = fn.front().front();
   auto rows = ownerWidth(space);
   if (!rows)
     return;
   space.walk([&](scf::ForOp loop) {
-    if (auto strip = classifyMemberStrip(fn, space, rows.getInt(), loop)) {
+    if (auto strip = classifyMemberStrip(fn, space, rows.getInt(), loop, p)) {
       // The arithmetic remains in the author's SCF for consumers that stage
       // it in local storage; register-tile consumers use the member extent.
       hoistOwnerScalars(loop, [](Operation *) { return false; });
@@ -300,14 +415,15 @@ void planOwnerStrips(func::FuncOp fn) {
     }
   });
 }
-LogicalResult verifyOwnerStrips(func::FuncOp fn) {
+LogicalResult verifyOwnerStrips(func::FuncOp fn,
+                                const compilerinfra::TargetProfile &p) {
   auto &space = fn.front().front();
   auto rows = ownerWidth(space);
   return failure(space
                      .walk([&](scf::ForOp loop) {
                        if (auto width = loop->getAttr("block.member_strip")) {
                          auto proof = rows ? classifyMemberStrip(
-                                                 fn, space, rows.getInt(), loop)
+                                                 fn, space, rows.getInt(), loop, p)
                                            : std::nullopt;
                          if (!proof || width != Builder(fn).getI64IntegerAttr(
                                                     proof->width)) {
