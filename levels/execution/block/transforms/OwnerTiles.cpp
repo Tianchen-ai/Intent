@@ -248,34 +248,7 @@ Value OwnerTiles::slice(Operation &old, ArrayRef<Value> outerCoords, Value mask,
   }
   return read(view, ptr, valid);
 }
-void OwnerTiles::rememberRow(scf::ForOp loop, memref::StoreOp store, Value tile, Value mask, int64_t validLanes) {
-  if (rows == 1 && mask == active && loop->getParentOp() == &space && tile)
-    rowValues[store.getMemRef()] = {loop, SmallVector<Value>(store.getIndices().drop_back()), tile, validLanes};
-}
-
-Value OwnerTiles::previousRow(scf::ForOp loop, memref::LoadOp load, Type type, Value mask, int64_t requiredLanes) {
-  auto it = rowValues.find(load.getMemRef());
-  if (it == rowValues.end() || mask != active || loop->getParentOp() != &space ||
-      it->second.tile.getType() != type || requiredLanes > it->second.validLanes ||
-      !llvm::equal(it->second.prefix, load.getIndices().drop_back()))
-    return {};
-  // Both operations are top-level siblings in one CTA. A disjoint-view
-  // proof is required for every intervening write, including nested writes.
-  for (auto *p = it->second.producer->getNextNode(); p && p != loop; p = p->getNextNode()) {
-    if (p->walk([&](Operation *v) {
-          if (auto st = dyn_cast<memref::StoreOp>(v))
-            return orderedViewsDisjoint(fn, nullptr, st.getMemRef(), load.getMemRef())
-                       ? WalkResult::advance() : WalkResult::interrupt();
-          if (isa<scf::ForOp, scf::IfOp, memref::LoadOp>(v) || isMemoryEffectFree(v))
-            return WalkResult::advance();
-          return WalkResult::interrupt();
-        }).wasInterrupted()) return {};
-  }
-  return it->second.tile;
-}
-
-// A uniform row fill or a copy of a previously computed row needs no
-// round-trip through global memory between consecutive CTA collectives.
+// Broadcast an owner-invariant fill directly into one row publication.
 bool OwnerTiles::uniformRowPublication(scf::ForOp loop, const Values &parent, Value mask) {
   if (rows != 1 || loop->getParentOp() != &space || mask != active) return false;
   auto n = getConstantIntValue(loop.getUpperBound());
@@ -286,22 +259,17 @@ bool OwnerTiles::uniformRowPublication(scf::ForOp loop, const Values &parent, Va
   auto st = *stores.begin();
   auto iv = loop.getInductionVar();
   if (st.getIndices().empty() || st.getIndices().back() != iv) return false;
-  auto ld = st.getValue().getDefiningOp<memref::LoadOp>();
-  Value result;
   auto type = shaped({width}, st.getValue().getType());
-  if (llvm::any_of(st.getIndices().drop_back(), [&](Value v) { return !loop.isDefinedOutsideOfLoop(v); }) ||
+  if (!loop.isDefinedOutsideOfLoop(st.getValue()) ||
+      llvm::any_of(st.getIndices().drop_back(), [&](Value v) { return !loop.isDefinedOutsideOfLoop(v); }) ||
       llvm::any_of(loop.getBody()->without_terminator(), [&](Operation &op) {
-        return &op != st && &op != ld && (op.getNumRegions() || !isPure(&op));
+        return &op != st && (op.getNumRegions() || !isPure(&op));
       }))
     return false;
-  if (ld && ld->getBlock() == loop.getBody() && !ld.getIndices().empty() && ld.getIndices().back() == iv) {
-    result = previousRow(loop, ld, type, mask, *n);
-  } else if (loop.isDefinedOutsideOfLoop(st.getValue())) {
-    Value scalar = at(st.getValue(), parent);
-    if (isa<ShapedType>(scalar.getType())) return false;
-    result = like(scalar, type);
-  }
-  if (!result) return false;
+  Value scalar = at(st.getValue(), parent);
+  if (isa<ShapedType>(scalar.getType()))
+    return false;
+  Value result = like(scalar, type);
   SmallVector<Value> coords;
   for (Value i : st.getIndices().drop_back()) {
     Value index = widen(at(i, parent));
@@ -317,7 +285,6 @@ bool OwnerTiles::uniformRowPublication(scf::ForOp loop, const Values &parent, Va
     keep = keep ? Value(b.create<arith::AndIOp>(loc, keep, tail)) : tail;
   }
   write(st.getMemRef(), address(st.getMemRef(), coords, SmallVector<int64_t>(coords.size(), 0)), result, keep);
-  rememberRow(loop, st, result, mask, *n);
   return true;
 }
 
@@ -1303,6 +1270,7 @@ LogicalResult OwnerTiles::build() {
   IRRewriter rw(fn.getContext());
   for (auto strip : memberStrips)
     (void)strip.promoteIfSingleIteration(rw);
+  forwardTileReads();
   // Fold redundant zero-selects over zero-padded tile_read ops and eliminate
   // dead pure operations left behind by folded guards or unrolled bodies.
   auto isZeroVal = [](Value v) -> bool {

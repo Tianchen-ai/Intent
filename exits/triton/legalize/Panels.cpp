@@ -830,9 +830,9 @@ void orderPrefixPublications(func::FuncOp fn) {
     llvm::SmallDenseSet<Value, 4> pending;
     for (Operation &phase : llvm::make_early_inc_range(
              program.getProgram().front().without_terminator())) {
-      // A strip can publish a row with a different warp layout than the
-      // following consumer. Triton global stores alone do not order those
-      // warps. Place the barrier at the common, CTA-uniform scope.
+      // Block forwarding has removed the reads with a proven reaching tile.
+      // A remaining read of a possibly overlapping publication can run in
+      // a different warp layout. Order those phases at the CTA-uniform scope.
       auto readsPending = phase.walk([&](triton::TileRead read) {
         return llvm::all_of(pending, [&](Value written) {
           return intentdsl::block::orderedViewsDisjoint(
