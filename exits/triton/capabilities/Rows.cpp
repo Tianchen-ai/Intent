@@ -135,7 +135,8 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
                   /*minHistogramPanelWidth=*/64,
                   /*sortPanelWidth=*/*warp * *warp, /*minimumMatrixRows=*/16,
                   /*mappedPanelProducts=*/true, /*scalarizeMaskedCAS=*/true,
-                  /*atomicOwnerFolds=*/true})))
+                  /*atomicOwnerFolds=*/true, /*blockAtomicMemoryBins=*/false,
+                  /*nativeTileHistogram=*/true})))
     return err;
   std::string cal = options.getString("calibration")
                         .value_or(*arch == 90 ? "sm90" : "sm120")

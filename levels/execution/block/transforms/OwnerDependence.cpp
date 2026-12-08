@@ -477,6 +477,15 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
     width = std::min<int64_t>(
         width, llvm::bit_floor<uint64_t>(
                    (machine->residentRegisters - payload) / (2 * payload)));
+    // Native histograms keep one key and predicate per point. Their panel
+    // width does not need to reserve the expanded one-hot rectangle.
+    if (!prefix && machine->nativeTileHistogram && hasUnitIndexedCounts(loop)) {
+      int64_t limit = std::min<int64_t>(
+          machine->histogramPanelWidth,
+          (machine->residentRegisters - payload) / 4);
+      width = std::max<int64_t>(width, std::min<int64_t>(
+          llvm::bit_floor<uint64_t>(limit), llvm::PowerOf2Ceil(*n)));
+    }
     // The compact prefix sorts a seed and a point per lane in two vectors.
     // Use it when a payload-wide strip would exceed the one-hot budget.
     if (prefix && width < payload && *n >= payload &&

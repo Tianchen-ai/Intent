@@ -24,6 +24,7 @@ struct OwnerMachine {
   bool scalarizeMaskedCAS = false;
   bool atomicOwnerFolds = false;
   bool blockAtomicMemoryBins = false;
+  bool nativeTileHistogram = false;
 };
 bool canForwardOwners(mlir::Operation *, const compilerinfra::TargetProfile &,
                       double *accessReduction = nullptr);

@@ -252,4 +252,15 @@ bool hasSortablePrefix(scf::ForOp loop) {
     return llvm::equal(extract.getIndices(), ValueRange{increment->key});
   });
 }
+
+bool hasUnitIndexedCounts(scf::ForOp loop) {
+  auto increment = indexedIncrement(loop);
+  if (!increment)
+    return false;
+  if (matchPattern(increment->delta, m_One()))
+    return true;
+  auto mask = increment->delta.getDefiningOp<arith::SelectOp>();
+  return mask && matchPattern(mask.getTrueValue(), m_One()) &&
+         matchPattern(mask.getFalseValue(), m_Zero());
+}
 } // namespace intentdsl::block
