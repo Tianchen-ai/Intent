@@ -1,6 +1,7 @@
 #include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
 #include "mlir/Transforms/RegionUtils.h"
-#include "intentdsl/levels/execution/cpu/ir/InnerSimd.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
+#include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"

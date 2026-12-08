@@ -1,5 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
-#include "intentdsl/levels/execution/cpu/ir/InnerSimd.h"
+#include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/structured/shared/analysis/ReorderableReduction.h"
@@ -357,14 +357,9 @@ struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
     if (!plan)
       return rw.notifyMatchFailure(loop, "requires independent contiguous reads/writes or a reorderable carry");
 
-    shared::hoistOwnerScalars(loop, [](Operation *op) {
-      return op->hasAttr("cpu.owner_inv_j");
-    });
+    shared::hoistOwnerScalars(loop, [](Operation *) { return false; });
     Location loc = loop.getLoc();
     auto strip = shared::stripMineOwner(rw, loop, plan->width);
-    for (StringRef attr : {"cpu.simd_inner_loop", "cpu.simd_exact_multiple",
-                           "cpu.inner_vector", "cpu.group_inner_vector"})
-      strip.tiles->removeAttr(attr);
     auto points = strip.points;
     // Carries outside the strip retain their original types. The points
     // region only determines the parallel contribution to one strip.

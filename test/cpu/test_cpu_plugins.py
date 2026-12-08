@@ -50,8 +50,8 @@ def test_shared_cpu_boundary(layout):
     assert {layout["exits"][name]["at"] for name in ("weft", "mojo")} == {"cpu@vectorized"}
     cpu = switches(layout, "levels/execution/cpu")
     assert {name.rsplit("::", 1)[1] for name in cpu} >= {
-        "carry-storage", "inner-simd-reduction", "narrow-address", "owner-canonicalize",
-        "owner-invariant-hoist", "sparse-rows", "tiled-online-contraction", "weight-exp",
+        "carry-storage", "narrow-address", "owner-canonicalize",
+        "sparse-rows", "tiled-online-contraction", "weight-exp",
     }
 
 

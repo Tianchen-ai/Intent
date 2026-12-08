@@ -1,6 +1,6 @@
 #include "intentdsl/levels/execution/cpu/ir/TiledContraction.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
-#include "intentdsl/levels/execution/cpu/ir/InnerSimd.h"
+#include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"

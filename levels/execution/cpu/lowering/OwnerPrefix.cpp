@@ -1,4 +1,5 @@
-#include "intentdsl/levels/execution/cpu/ir/InnerSimd.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
+#include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"

@@ -37,7 +37,6 @@ struct RowMachine {
   unsigned ownerVectorLanes = 0, narrowOwnerVectorLanes = 0;
   bool rankOneOwnerSlices = false, unsignedOwnerCompare = false;
   bool unorderedOwnerNE = false, ieeeOwnerExtrema = false;
-  bool nativeInnerVectorWidth = false;
   bool columnWorksharing = false;
   bool sharedOwnerSlices = false;
   bool clampOwnerPrefixes = false;

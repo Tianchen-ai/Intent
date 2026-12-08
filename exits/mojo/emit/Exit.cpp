@@ -62,7 +62,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->narrowOwnerVectorLanes = *bits >= 512 ? 32 : caps->ownerVectorLanes;
   caps->windowUnrollBudget = 512;
   caps->columnWorksharing = true;
-  caps->nativeInnerVectorWidth = true;
   caps->legalizeScalars = [](OpPassManager &pm) {
     intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Mojo);
     intentdsl::kir::legalizeArithmetic(pm, intentdsl::kir::MathTarget::Mojo);

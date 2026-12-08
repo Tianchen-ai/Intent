@@ -77,6 +77,20 @@ std::string mojoTypeSpec(Type t) {
   return mojoScalarType(t);
 }
 
+std::string mojoFloatConstant(FloatAttr attr) {
+  auto value = attr.getValue();
+  Type type = attr.getType();
+  if (!value.isFinite()) {
+    auto bits = value.bitcastToAPInt();
+    return "bitcast[" + mojoDTypeName(type) + "](UInt" +
+           std::to_string(bits.getBitWidth()) + "(" +
+           std::to_string(bits.getZExtValue()) + "))";
+  }
+  llvm::SmallString<32> text;
+  value.toString(text);
+  return mojoScalarType(type) + "(" + text.str().str() + ")";
+}
+
 std::string cHostScalarType(Type t) {
   if (t.isF32())
     return "float";
@@ -493,6 +507,33 @@ TerminalPrinter mojoMatrixPrinter() {
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                std::string res = view.result(0).str();
                Type t = view.resultType(0);
+               if (auto dense = view.attrOfType<DenseElementsAttr>("value")) {
+                 if (!isa<VectorType>(t) || c.file == "entry.c")
+                   return llvm::createStringError("unsupported dense constant");
+                 SmallVector<std::string> values;
+                 auto append = [&](Attribute attr) {
+                   if (auto integer = dyn_cast<IntegerAttr>(attr)) {
+                     if (integer.getType().isInteger(1))
+                       values.push_back(integer.getInt() ? "True" : "False");
+                     else
+                       values.push_back(integer.getType().isUnsignedInteger()
+                           ? std::to_string(integer.getUInt())
+                           : std::to_string(integer.getInt()));
+                   } else {
+                     values.push_back(mojoFloatConstant(cast<FloatAttr>(attr)));
+                   }
+                 };
+                 if (dense.isSplat())
+                   append(dense.getSplatValue<Attribute>());
+                 else
+                   for (auto attr : dense.getValues<Attribute>())
+                     append(attr);
+                 std::string args = llvm::join(values, ", ");
+                 if (dense.isSplat() && getElementTypeOrSelf(t).isInteger(1))
+                   args = "fill=" + args;
+                 c.line("var " + res + " = " + mojoTypeSpec(t) + "(" + args + ")");
+                 return llvm::Error::success();
+               }
                if (c.file == "entry.c") {
                  if (auto fAttr = view.attrOfType<FloatAttr>("value")) {
                    llvm::SmallString<24> num;
@@ -514,24 +555,7 @@ TerminalPrinter mojoMatrixPrinter() {
                  return llvm::Error::success();
                }
                if (auto fAttr = view.attrOfType<FloatAttr>("value")) {
-                 auto apf = fAttr.getValue();
-                 std::string expr;
-                 if (apf.isInfinity()) {
-                   expr = apf.isNegative()
-                              ? "bitcast[DType.float32](UInt32(0xff800000))"
-                              : "bitcast[DType.float32](UInt32(0x7f800000))";
-                   if (!t.isF32())
-                     expr = mojoScalarType(t) + "(" + expr + ")";
-                 } else if (apf.isNaN()) {
-                   expr = "bitcast[DType.float32](UInt32(0x7fc00000))";
-                   if (!t.isF32())
-                     expr = mojoScalarType(t) + "(" + expr + ")";
-                 } else {
-                   llvm::SmallString<32> num;
-                   apf.toString(num);
-                   expr = mojoScalarType(t) + "(" + num.str().str() + ")";
-                 }
-                 c.line("var " + res + " = " + expr);
+                 c.line("var " + res + " = " + mojoFloatConstant(fAttr));
                  return llvm::Error::success();
                }
                auto iAttr = view.attrOfType<IntegerAttr>("value");

@@ -8,12 +8,11 @@
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
-#include "intentdsl/levels/execution/cpu/ir/InnerSimd.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
-#include "intentdsl/levels/execution/cpu/ir/OwnerInvariantHoist.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/Pack.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
@@ -736,27 +735,8 @@ void bind(Unit &u) {
           return llvm::Error::success();
         },
         {},
-        {u.qualify("owner-invariant-hoist"), u.qualify("narrow-address"),
+        {u.qualify("narrow-address"),
          u.qualify("fold-interchange"), u.qualify("tiled-online-contraction")}},
-       COMPILERINFRA_SOURCE});
-  u.contributions.push_back(
-      {{"inner-simd-reduction",
-        "cpu@vectorized",
-        [](OpPassManager &pm, const TargetProfile &p) {
-          intentdsl::cpu::addInnerSimdReductionPass(pm, p);
-          return llvm::Error::success();
-        }, {u.qualify("ranked-insertion")}, {}},
-       COMPILERINFRA_SOURCE});
-  u.contributions.push_back(
-      {{"owner-invariant-hoist",
-        "cpu@vectorized",
-        [](OpPassManager &pm, const TargetProfile &p) {
-          intentdsl::cpu::addOwnerInvariantHoistPass(
-              pm, p.services.get<intentdsl::CallFacts>());
-          return llvm::Error::success();
-        },
-        {},
-        {u.qualify("inner-simd-reduction")}},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
       {{"tiled-online-contraction",
@@ -779,7 +759,7 @@ void bind(Unit &u) {
         {scf::ForOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
           intentdsl::cpu::addMemberVectorPattern(patterns, p);
-        }, false, {},
+        }, true, {},
         [](DialectRegistry &registry) { registry.insert<vector::VectorDialect>(); }},
        COMPILERINFRA_SOURCE});
   for (StringRef phase :

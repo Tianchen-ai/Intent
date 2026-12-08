@@ -119,6 +119,38 @@ struct Reduction : OpConversionPattern<vector::ReductionOp> {
     auto loc = op.getLoc();
     auto type = op.getType();
     Value acc = a.getAcc();
+    auto vectorType = cast<VectorType>(op.getVector().getType());
+    if (vectorType.isScalable())
+      return failure();
+    if (type.isF32() && vectorType.getRank() == 1 &&
+        op.getKind() == vector::CombiningKind::MAXNUMF) {
+      Value input = a.getVector();
+      auto intVector = VectorType::get(vectorType.getShape(), rw.getI32Type());
+      Value bits = rw.create<arith::BitcastOp>(loc, intVector, input);
+      // Mojo's SIMD floating comparisons are ordered. Inspect the magnitude
+      // bits so maxnum ignores NaNs while retaining NaN for an all-NaN strip.
+      Value absMask = rw.create<arith::ConstantIntOp>(loc, 0x7fffffff, 32);
+      Value infinity = rw.create<arith::ConstantIntOp>(loc, 0x7f800000, 32);
+      Value magnitude = rw.create<arith::AndIOp>(
+          loc, bits, splat(rw, loc, intVector, absMask));
+      Value nan = rw.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::sgt, magnitude,
+          splat(rw, loc, intVector, infinity));
+      Value negativeInfinity = rw.create<arith::ConstantFloatOp>(
+          loc, APFloat::getInf(APFloat::IEEEsingle(), true), cast<FloatType>(type));
+      Value numbers = rw.create<arith::SelectOp>(
+          loc, nan, splat(rw, loc, vectorType, negativeInfinity), input);
+      Value maximum = rw.create<MojoLaneMax>(loc, type, numbers,
+                                              vectorType.getNumElements());
+      Value allNaN = rw.create<MojoLaneAll>(loc, rw.getI1Type(), nan);
+      Value quietNaN = rw.create<arith::ConstantFloatOp>(
+          loc, APFloat::getNaN(APFloat::IEEEsingle()), cast<FloatType>(type));
+      Value reduced = rw.create<arith::SelectOp>(loc, allNaN, quietNaN, maximum);
+      rw.replaceOp(op, acc ? vector::makeArithReduction(
+                                 rw, loc, op.getKind(), reduced, acc, op.getFastmathAttr())
+                           : reduced);
+      return success();
+    }
     if (op.getKind() == vector::CombiningKind::ADD &&
         (type.isF32() || type.isInteger(32))) {
       Value sum = rw.create<MojoLaneSum>(loc, type, a.getVector());
@@ -127,9 +159,6 @@ struct Reduction : OpConversionPattern<vector::ReductionOp> {
                            : sum);
       return success();
     }
-    auto vectorType = cast<VectorType>(op.getVector().getType());
-    if (vectorType.isScalable())
-      return failure();
     for (int64_t i = 0; i < vectorType.getNumElements(); ++i) {
       Value point = rw.create<arith::ConstantIndexOp>(loc, i);
       Value element = rw.create<MojoExtractLaneDyn>(loc, type, a.getVector(), point);

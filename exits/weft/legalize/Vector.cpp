@@ -24,7 +24,7 @@ Value castBetween(OpBuilder &b, Location loc, Type type, Value input) {
 Value native(OpBuilder &b, Location loc, Value value) {
   if (auto type = dyn_cast<VectorType>(value.getType()))
     return castBetween(b, loc, memberVectorType(type), value);
-  return castBetween(b, loc, memberScalarType(value.getType()), value);
+  return value;
 }
 
 struct Reconcile : OpRewritePattern<UnrealizedConversionCastOp> {
@@ -38,11 +38,12 @@ struct Reconcile : OpRewritePattern<UnrealizedConversionCastOp> {
       return success();
     }
     auto inner = op.getInputs().front().getDefiningOp<UnrealizedConversionCastOp>();
-    if (!inner || inner->getNumOperands() != 1 ||
-        inner.getInputs().front().getType() != op.getResult(0).getType())
-      return failure();
-    rw.replaceOp(op, inner.getInputs());
-    return success();
+    if (inner && inner->getNumOperands() == 1 &&
+        inner.getInputs().front().getType() == op.getResult(0).getType()) {
+      rw.replaceOp(op, inner.getInputs());
+      return success();
+    }
+    return failure();
   }
 };
 
@@ -181,7 +182,7 @@ struct Transfer : OpRewritePattern<Op> {
             loc, rowSlice, args, rw.getI64IntegerAttr(width), DenseI64ArrayAttr(),
             IntegerAttr(), rw.getBoolAttr(false));
         Value values = rw.create<TaskReshapeOp>(loc, rowVector,
-            native(rw, loc, op.getVector()), rw.getDenseI64ArrayAttr({0}));
+            native(rw, loc, op.getVector()), rw.getDenseI64ArrayAttr(vectorType.getAxes()));
         rw.create<TaskCommitOp>(loc, values, target);
         rw.eraseOp(op);
       }
@@ -252,7 +253,7 @@ struct Reduction : OpRewritePattern<vector::ReductionOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(vector::ReductionOp op, PatternRewriter &rw) const override {
     auto loc = op.getLoc();
-    auto type = memberScalarType(op.getType());
+    auto type = op.getType();
     auto kind = op.getKind();
     using Kind = vector::CombiningKind;
     StringRef operation;
@@ -290,8 +291,8 @@ struct Reduction : OpRewritePattern<vector::ReductionOp> {
       accum = accum ? binary(rw, loc, operation, accum, reduced, op.getFastmathAttr())
                     : reduced;
     }
-    if (type != memberScalarType(op.getType()))
-      accum = rw.create<TaskCastOp>(loc, memberScalarType(op.getType()), accum, "cast");
+    if (type != op.getType())
+      accum = rw.create<TaskCastOp>(loc, op.getType(), accum, "cast");
     rw.replaceOp(op, castBetween(rw, loc, op.getType(), accum));
     return success();
   }

@@ -1,32 +1,9 @@
 #pragma once
 #include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
-#include "intentdsl/levels/execution/cpu/ir/OwnerInvariantHoist.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 
 namespace intentdsl::cpu {
-// A group-invariant prepass computes the cut; its replay uses only the
-// remaining instructions. Scalar constants can be rematerialized in either.
-inline auto ownerInstructions(mlir::Block &body, const SharedOwnerInvPlan &plan,
-                              bool prepare, bool replay, bool terminator,
-                              mlir::Operation *first = nullptr,
-                              mlir::Operation *stop = nullptr) {
-  auto begin = first ? first->getIterator() : body.begin();
-  auto end = stop         ? stop->getIterator()
-             : terminator ? body.end()
-                          : body.getTerminator()->getIterator();
-  bool grouped = plan.gLoop && &body == &plan.gLoop->getRegion(0).front();
-  return llvm::make_filter_range(
-      llvm::make_range(begin, end), [=, &plan](mlir::Operation &op) {
-        if (!grouped)
-          return true;
-        if (prepare)
-          return !mlir::isa<mlir::scf::YieldOp>(op) &&
-                 (plan.gInvOps.contains(&op) || plan.jPlans.count(&op));
-        return !replay || !plan.gInvOps.contains(&op) ||
-               mlir::isa<mlir::arith::ConstantOp>(op);
-      });
-}
-
 // Each divergent owner has its own loop state. Bind all block arguments
 // before evaluating the body and publish results in source carry order.
 template <class Init, class Open, class Bind, class Emit, class Finish>
@@ -70,38 +47,6 @@ struct OwnerAtomicAccess {
 // SSA operand has the same physical representation in all active owners.
 bool uniformOwnerInputs(mlir::Operation &,
                         llvm::function_ref<bool(mlir::Value)> same);
-
-// Divide [lo, hi) into full vectors and a scalar tail. The native writer
-// spells index math and decides whether the reduction needs the active mask.
-template <class Index, class Ops, class Compare>
-Index vectorEnd(Ops &ops, Index lo, Index hi, Index zero, Index width,
-                bool exact, bool needMask, Compare compare, Index &active) {
-  if (exact && !needMask)
-    return hi;
-  auto span = ops.sub(hi, lo);
-  active = compare(span, width);
-  if (exact)
-    return hi;
-  auto aligned = ops.mul(ops.div(span, width), width);
-  return ops.add(lo, ops.select(active, aligned, zero));
-}
-
-// A vector strip contributes to the original scalar carry only after its
-// horizontal reduction. The scalar remainder must start from that value.
-inline bool finishVectorLoop(bool precompute, bool reduction, bool fullVectors,
-                             llvm::function_ref<void()> mergeLanes,
-                             llvm::function_ref<bool()> scalarRemainder,
-                             llvm::function_ref<void()> publishCarry) {
-  if (precompute)
-    return true;
-  if (reduction)
-    mergeLanes();
-  if (!fullVectors && !scalarRemainder())
-    return false;
-  if (reduction)
-    publishCarry();
-  return true;
-}
 
 // The full panel intersects all owner ranges. The scalar fringe uses the
 // complementary half-open range and the corresponding row of each tile carry.

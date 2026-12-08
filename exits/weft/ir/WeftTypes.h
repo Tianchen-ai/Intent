@@ -110,22 +110,12 @@ public:
   llvm::ArrayRef<int64_t> getAxes() const { return getImpl()->axes; }
 };
 
-inline mlir::Type memberScalarType(mlir::Type t) {
-  if (auto integer = llvm::dyn_cast<mlir::IntegerType>(t);
-      integer && integer.isSignless() && integer.getWidth() > 1)
-    return mlir::IntegerType::get(t.getContext(), integer.getWidth(),
-                                 mlir::IntegerType::Signed);
-  return t;
-}
-
 inline WeftType memberVectorType(mlir::VectorType t) {
   mlir::Type element = t.getElementType();
   if (element.isIndex())
-    element = mlir::IntegerType::get(t.getContext(), 64, mlir::IntegerType::Signed);
-  // Owner view dimensions are numbered from one. A member strip uses
-  // its own local dimension independently of the accessed views.
-  return WeftType::getValue(t.getContext(), memberScalarType(element),
-                            t.getShape(), {0});
+    element = mlir::IntegerType::get(t.getContext(), 64);
+  // Transfers relabel this positive logical axis to or from the view axis.
+  return WeftType::getValue(t.getContext(), element, t.getShape(), {1});
 }
 
 template <typename Lookup, typename Bind>
@@ -147,7 +137,7 @@ mlir::LogicalResult cloneLocal(mlir::OpBuilder &b, mlir::Operation &op,
   auto *cloned = b.clone(op, mapping);
   for (auto [source, result] : llvm::zip(op.getResults(), cloned->getResults())) {
     mlir::Value target = result;
-    mlir::Type type = memberScalarType(target.getType());
+    mlir::Type type = target.getType();
     if (auto vector = llvm::dyn_cast<mlir::VectorType>(target.getType()))
       type = memberVectorType(vector);
     if (type != target.getType())
