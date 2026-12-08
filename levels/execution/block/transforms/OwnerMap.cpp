@@ -24,6 +24,25 @@ struct ScalarMap : RewritePattern {
 
 LogicalResult OwnerTiles::projectMap(ArrayRef<Operation *> sites, bool transfer,
                                      Values &env, Value mask) {
+  for (;;) {
+    auto firstStrip = llvm::find_if(sites, [](Operation *op) {
+      return isOwnerStrip(*op);
+    });
+    if (firstStrip == sites.end())
+      return sites.empty() ? success()
+                           : projectScalarMap(sites, transfer, env, mask);
+    size_t count = std::distance(sites.begin(), firstStrip);
+    if (count && failed(projectScalarMap(sites.take_front(count), false, env, mask)))
+      return failure();
+    if (failed(projectStrip(cast<scf::ForOp>(*firstStrip), env, mask)))
+      return failure();
+    sites = sites.drop_front(count + 1);
+  }
+}
+
+LogicalResult OwnerTiles::projectScalarMap(ArrayRef<Operation *> sites,
+                                           bool transfer, Values &env,
+                                           Value mask) {
   llvm::SaveAndRestore<bool> fragments(blockFragments, true);
   auto scope = b.create<scf::ExecuteRegionOp>(loc, TypeRange{});
   Block *block = new Block();

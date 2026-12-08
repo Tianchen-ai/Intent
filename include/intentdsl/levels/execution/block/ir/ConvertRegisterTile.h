@@ -6,9 +6,10 @@ namespace intentdsl::block {
 // implementation contracts are bound here, after the block operation exists.
 template <class Source, class Target>
 struct ConvertRegisterTile : mlir::OpConversionPattern<Source> {
-  ConvertRegisterTile(mlir::MLIRContext *ctx,
+  ConvertRegisterTile(mlir::TypeConverter &converter, mlir::MLIRContext *ctx,
                       llvm::StringRef implementation = {})
-      : mlir::OpConversionPattern<Source>(ctx), implementation(implementation) {
+      : mlir::OpConversionPattern<Source>(converter, ctx),
+        implementation(implementation) {
   }
   mlir::LogicalResult
   matchAndRewrite(Source op, typename Source::Adaptor args,

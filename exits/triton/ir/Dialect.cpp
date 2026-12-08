@@ -1,5 +1,6 @@
 #include "intentdsl/exits/triton/ir/Dialect.h"
 #include "TileShape.h"
+#include "compilerinfra/Assembly.h"
 #include "compilerinfra/Contract.h"
 #include "compilerinfra/Proofs.h"
 #include "Dialect.cpp.inc"
@@ -547,22 +548,41 @@ void intentdsl::itsrc::ItsrcDialect::initialize() {
 }
 
 namespace CI_UNIT_NAMESPACE {
-mlir::LogicalResult lowerOwnerFragments(mlir::func::FuncOp fn) {
-  auto *ctx=fn.getContext();
-  mlir::RewritePatternSet patterns(ctx);
-  mlir::ConversionTarget target(*ctx);
-  target.markUnknownOpDynamicallyLegal([](mlir::Operation *) {return true;});
-  namespace src=intentdsl::iblock;
-  namespace dst=intentdsl::itsrc;
+void registerOwnerFragments(compilerinfra::Unit &unit,
+                             compilerinfra::DialectGate &gate) {
+  namespace src = intentdsl::iblock;
+  namespace dst = intentdsl::itsrc;
   using intentdsl::block::ConvertRegisterTile;
-  target.addIllegalOp<src::TileAddr, src::TileRead, src::TileWrite, src::TileAxis, src::TileBroadcast, src::TileDot, src::TileReduce>();
-  patterns.add<ConvertRegisterTile<src::TileAddr,dst::TileAddr>>(ctx);
-  patterns.add<ConvertRegisterTile<src::TileRead,dst::TileRead>>(ctx);
-  patterns.add<ConvertRegisterTile<src::TileWrite,dst::TileWrite>>(ctx);
-  patterns.add<ConvertRegisterTile<src::TileAxis,dst::TileAxis>>(ctx);
-  patterns.add<ConvertRegisterTile<src::TileBroadcast,dst::TileBroadcast>>(ctx);
-  patterns.add<ConvertRegisterTile<src::TileDot,dst::TileDot>>(ctx,"exits/triton::native-dot");
-  patterns.add<ConvertRegisterTile<src::TileReduce,dst::TileReduce>>(ctx,"exits/triton::row-collective");
-  return mlir::applyPartialConversion(fn,target,std::move(patterns));
+  std::vector<std::string> operations{
+      src::TileAddr::getOperationName().str(),
+      src::TileRead::getOperationName().str(),
+      src::TileWrite::getOperationName().str(),
+      src::TileAxis::getOperationName().str(),
+      src::TileBroadcast::getOperationName().str(),
+      src::TileDot::getOperationName().str(),
+      src::TileReduce::getOperationName().str()};
+  gate.illegalOps.insert(operations.begin(), operations.end());
+  unit.patterns.push_back(
+      {{"owner-fragments", "triton@fragments", compilerinfra::PatternKind::Conversion,
+        std::move(operations),
+        [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *converter,
+           const compilerinfra::TargetProfile &) {
+          auto *ctx = patterns.getContext();
+          patterns.add<ConvertRegisterTile<src::TileAddr, dst::TileAddr>>(
+              *converter, ctx);
+          patterns.add<ConvertRegisterTile<src::TileRead, dst::TileRead>>(
+              *converter, ctx);
+          patterns.add<ConvertRegisterTile<src::TileWrite, dst::TileWrite>>(
+              *converter, ctx);
+          patterns.add<ConvertRegisterTile<src::TileAxis, dst::TileAxis>>(
+              *converter, ctx);
+          patterns.add<ConvertRegisterTile<src::TileBroadcast, dst::TileBroadcast>>(
+              *converter, ctx);
+          patterns.add<ConvertRegisterTile<src::TileDot, dst::TileDot>>(
+              *converter, ctx, "exits/triton::native-dot");
+          patterns.add<ConvertRegisterTile<src::TileReduce, dst::TileReduce>>(
+              *converter, ctx, "exits/triton::row-collective");
+        }},
+       COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

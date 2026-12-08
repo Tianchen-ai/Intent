@@ -84,42 +84,36 @@ static SmallVector<Value> reduceWinners(StripProjection &s, Fragment candidate,
 }
 } // namespace
 
-SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
-                                           Value mask, MemberStrip plan) {
-  int64_t width = plan.width;
-  SmallVector<Value> init;
-  for (Value v : source.getInitArgs())
-    init.push_back(broadcast(at(v, env), lifted(v)));
-  Value limit = widen(at(source.getUpperBound(), env));
+FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
+    StripProjection &s, scf::ForOp source, std::optional<ExtremeCarry> extreme) {
+  int64_t width = s.width;
+  Value limit = widen(at(source.getUpperBound(), s.captures));
   if (isa<RankedTensorType>(limit.getType()))
     limit = reduce(limit, "max", 0);
-  auto strip = b.create<scf::ForOp>(loc, widen(at(source.getLowerBound(), env)),
-                                    limit, integer(width), init);
-  strip->setAttr(symbol("runtime_range"), b.getUnitAttr());
+  auto [strip, domain] = s.createRange(
+      source, widen(at(source.getLowerBound(), s.captures)), limit);
   memberStrips.push_back(strip);
-  b.setInsertionPointToStart(strip.getBody());
-  Value indices = stepped(strip.getInductionVar(), width);
+  Value indices = stepped(domain.getLowerBound(), width);
   auto lo = getConstantIntValue(source.getLowerBound());
   auto hi = getConstantIntValue(source.getUpperBound());
-  bool full = plan.reduction && lo && hi && *lo >= 0 && *hi >= *lo &&
+  bool full = s.reduction && lo && hi && *lo >= 0 && *hi >= *lo &&
               (*hi - *lo) % width == 0;
   Value inside;
-  if (!full || plan.extreme)
+  if (!full || extreme)
     inside = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, indices,
                                      like(limit, indices.getType()));
-  if (!full && plan.reduction)
+  if (!full && s.reduction)
     indices = select(inside, indices,
                      like(b.create<arith::SubIOp>(loc, limit, integer(1)),
                           indices.getType()));
-  StripProjection s{*this, env, width, mask, inside, plan.reduction};
-  auto scope = b.create<scf::ExecuteRegionOp>(loc, TypeRange{});
-  scope.getRegion().takeBody(source.getRegion());
-  Block &points = scope.getRegion().front();
+  s.inside = inside;
+  domain.getRegion().takeBody(source.getRegion());
+  Block &points = *domain.getBody();
   s.placements[points.getArgument(0)] = {indices, Axis::Member};
   auto yield = cast<scf::YieldOp>(points.getTerminator());
   // Reassociate only the single-use combiners proved by matchReduction.
-  if (plan.extreme) {
-    Value candidate = yield.getOperand(plan.extreme->value)
+  if (extreme) {
+    Value candidate = yield.getOperand(extreme->value)
                           .getDefiningOp<arith::SelectOp>()
                           .getFalseValue();
     yield->setOperands(candidate);
@@ -139,11 +133,12 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
     }
   RewritePatternSet patterns(fn.getContext());
   populateStripProjection(patterns, s);
-  walkAndApplyPatterns(scope, FrozenRewritePatternSet(std::move(patterns)));
+  walkAndApplyPatterns(domain, FrozenRewritePatternSet(std::move(patterns)));
+  b.setInsertionPoint(yield);
   SmallVector<Value> next;
-  if (plan.extreme)
+  if (extreme)
     next = reduceWinners(s, s.get(yield.getOperand(0)), indices, strip,
-                         *plan.extreme);
+                         *extreme);
   else
     for (auto [term, acc] :
          llvm::zip_equal(yield.getOperands(), strip.getRegionIterArgs())) {
@@ -159,12 +154,13 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
     }
   IRRewriter rw(b);
   rw.eraseOp(yield);
-  // Uses of all bound block arguments have been converted at their uses.
-  rw.inlineBlockBefore(&points, scope,
+  // Projected values dominate their uses independently of the scalar IV.
+  rw.inlineBlockBefore(&points, domain,
                        SmallVector<Value>(points.getNumArguments()));
-  rw.eraseOp(scope);
-  if (!init.empty())
-    b.create<scf::YieldOp>(loc, next);
+  rw.eraseOp(strip.getBody()->getTerminator());
+  rw.eraseOp(domain);
+  b.setInsertionPointToEnd(strip.getBody());
+  b.create<scf::YieldOp>(loc, next);
   b.setInsertionPointAfter(strip);
   return SmallVector<Value>(strip.getResults());
 }

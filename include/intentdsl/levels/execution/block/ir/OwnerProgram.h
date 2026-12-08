@@ -4,6 +4,10 @@
 namespace compilerinfra {
 struct TargetProfile;
 }
+namespace mlir {
+class ModuleOp;
+class OpPassManager;
+}
 namespace intentdsl::block {
 mlir::LogicalResult verifyCompanionStage(mlir::func::FuncOp stage,
                                          mlir::func::FuncOp main,
@@ -38,6 +42,8 @@ struct OwnerAccess {
   int64_t sortPanelWidth = 0;
   mlir::Value (*sortKeys)(Tiles &, mlir::Value) = nullptr;
 };
-mlir::LogicalResult expandOwnerProgram(mlir::func::FuncOp fn, llvm::StringRef unit,
-                        OwnerAccess access = {});
+void expandOwnerPrograms(mlir::OpPassManager &, llvm::StringRef unit,
+                         OwnerAccess access);
+mlir::LogicalResult verifyOwnerFragments(mlir::ModuleOp,
+                                         const compilerinfra::TargetProfile &);
 } // namespace intentdsl::block

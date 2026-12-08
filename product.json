@@ -72,6 +72,7 @@
       "description": "Local GPU Triton compiler",
       "boundaries": [
         "legal",
+        "fragments",
         "callable"
       ]
     },
@@ -104,6 +105,7 @@
       "description": "CUDA Tile Python array programs",
       "boundaries": [
         "legal",
+        "fragments",
         "callable"
       ]
     },

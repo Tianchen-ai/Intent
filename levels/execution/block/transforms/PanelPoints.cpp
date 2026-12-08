@@ -1,48 +1,52 @@
 #include "StripContraction.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
-using namespace mlir;
+
 namespace intentdsl::block {
 namespace {
-// Normalize the projected range before the strip consumes it. The strip
-// converts each panel ordinal back into the physical coordinate of lane 0.
-struct CountPanels : OpRewritePattern<scf::ForOp> {
-  using OpRewritePattern::OpRewritePattern;
+template <class Combiner>
+struct PanelReduction : OpRewritePattern<Combiner> {
+  PanelReduction(MLIRContext *ctx, StripProjection &projection, ValueRange carries)
+      : OpRewritePattern<Combiner>(ctx), s(projection), carries(carries) {}
 
-  LogicalResult matchAndRewrite(scf::ForOp loop,
-                                PatternRewriter &rw) const override {
-    auto span = loop->getAttrOfType<IntegerAttr>("block.counted_panels");
-    if (!span)
+  LogicalResult matchAndRewrite(Combiner op, PatternRewriter &rw) const override {
+    if (s.handles(op) || op->hasAttr("block.masked_dot_update"))
       return failure();
-    auto loc = loop.getLoc();
-    auto count = [&](Value bound, int64_t bias) -> Value {
-      int64_t width = span.getInt();
-      if (auto constant = getConstantIntValue(bound)) {
-        int64_t value = *constant + bias;
-        int64_t q = value / width - (value % width < 0);
-        return rw.create<arith::ConstantIntOp>(loc, q, 32);
-      }
-      if (bias)
-        bound = rw.create<arith::AddIOp>(
-            loc, bound, rw.create<arith::ConstantIntOp>(loc, bias, 64));
-      Value widthValue = rw.create<arith::ConstantIntOp>(loc, width, 64);
-      auto quotient = rw.create<arith::FloorDivSIOp>(loc, bound, widthValue);
-      return rw.create<arith::TruncIOp>(loc, rw.getI32Type(), quotient);
-    };
-    Value begin = count(loop.getLowerBound(), 0);
-    Value end = count(loop.getUpperBound(), span.getInt() - 1);
-    auto replacement = rw.create<scf::ForOp>(
-        loc, begin, end, rw.create<arith::ConstantIntOp>(loc, 1, 32),
-        loop.getInitArgs());
-    rw.replaceOp(loop, replacement.getResults());
+    auto argument = dyn_cast<BlockArgument>(op.getLhs());
+    if (!argument || argument.getOwner() != op->getBlock() ||
+        !argument.getArgNumber())
+      return failure();
+    auto &t = s.t;
+    OpBuilder::InsertionGuard insertion(t.b);
+    s.setInsertionPoint(op);
+    auto loc = op.getLoc();
+    Value acc = carries[argument.getArgNumber() - 1];
+    Fragment fragment = s.get(op.getRhs());
+    Axis domain = s.singleOwner ? Axis::Member : Axis::Both;
+    Value lanes = s.singleOwner ? s.uniform(fragment).value
+                                : s.expand(fragment, domain);
+    if (!isa<RankedTensorType>(lanes.getType()))
+      lanes = t.broadcast(lanes, s.type(domain, t.elem(lanes.getType())));
+    constexpr bool max = std::is_same_v<Combiner, arith::MaxNumFOp>;
+    if (!s.full)
+      lanes = t.select(s.mask(domain), lanes,
+                       t.broadcast(t.scalar(max ? -INFINITY : 0.f), lanes.getType()));
+    Value partial = t.reduce(lanes, max ? "max" : "sum", s.singleOwner ? 0 : 1);
+    int axis = s.singleOwner && isa<ShapedType>(op.getRhs().getType()) ? 1 : 0;
+    Value combined = t.b.create<Combiner>(
+        loc, acc, t.broadcast(partial, acc.getType(), axis), op.getFastmath());
+    s.replace(op, combined, Axis::Owner, rw);
     return success();
   }
+
+  StripProjection &s;
+  ValueRange carries;
 };
 
 // For a Cartesian comparison of lane coordinates, min(lhs) <= max(rhs)
 // is exactly the test that at least one lane is active. Sink an exclusively
 // masked SIMT dot and its epilogue so an empty tile only publishes its fill.
-void guardMaskedDots(OwnerTiles &t, scf::ForOp loop) {
+void guardMaskedStripDots(OwnerTiles &t, scf::ForOp loop) {
   for (auto sel : llvm::make_early_inc_range(loop.getBody()->getOps<arith::SelectOp>())) {
     auto cmp = sel.getCondition().getDefiningOp<arith::CmpIOp>();
     if (!cmp || (cmp.getPredicate() != arith::CmpIPredicate::sle &&
@@ -96,11 +100,10 @@ void guardMaskedDots(OwnerTiles &t, scf::ForOp loop) {
   }
 }
 } // namespace
-SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop,
-                                                const Values &parent,
-                                                Value mask) {
-  int64_t span =
-      loop->getAttrOfType<IntegerAttr>("block.contribution_width").getInt();
+
+FailureOr<SmallVector<Value>>
+OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop) {
+  int64_t span = projection.width;
   bool paired = space.hasAttr("block.pair_axis");
   auto asScalar = [&](Value v, StringRef algebra) -> Value {
     auto fragment = dyn_cast<RankedTensorType>(v.getType());
@@ -111,47 +114,26 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop,
               ->getResult(0);
     return reduce(v, algebra, 0);
   };
-  Value lower = at(loop.getLowerBound(), parent),
-        upper = at(loop.getUpperBound(), parent);
+  Value lower = at(loop.getLowerBound(), projection.captures),
+        upper = at(loop.getUpperBound(), projection.captures);
   bool full = loop->hasAttr("block.full_panels");
-  StripProjection projection{*this, parent, span, mask, {}, true};
   projection.singleOwner = !paired;
   projection.full = full;
   projection.repairMaskedNaN = loop->hasAttr("block.repair_masked_nan");
-  auto uniform = [&](Value v) { return asScalar(v, "min"); };
-  Value width = integer(span), lo = uniform(lower), hi = asScalar(upper, "max");
+  Value width = integer(span), lo = asScalar(lower, "min"), hi = asScalar(upper, "max");
   Value start =
       full ? lo
            : Value(b.create<arith::MulIOp>(
                  loc, b.create<arith::FloorDivSIOp>(loc, lo, width), width));
-  SmallVector<Value> init;
-  for (Value seed : loop.getInitArgs())
-    init.push_back(broadcast(at(seed, parent), lifted(seed)));
-  // Materialize the common SCF range using physical carry types.
-  auto range = b.create<scf::ForOp>(loc, start, hi, integer(1), init);
-  PatternRewriter rw(fn.getContext());
-  bool counted = loop->hasAttr("block.counted_panels");
-  if (counted) {
-    range->setAttr("block.counted_panels", b.getI64IntegerAttr(span));
-    auto next = std::next(range->getIterator());
-    rw.setInsertionPoint(range);
-    if (failed(CountPanels(fn.getContext()).matchAndRewrite(range, rw)))
-      llvm_unreachable("counted panel range requires a span");
-    range = cast<scf::ForOp>(&*std::prev(next));
-  }
-  auto [l, points] = stripMineOwner(rw, range, span, counted ? hi : Value());
-  l->setAttr(symbol("runtime_range"), b.getUnitAttr());
+  auto [l, points] = projection.createRange(loop, start, hi,
+                                           loop->hasAttr("block.counted_panels"));
   l->setAttr("block.contribution_width", b.getI64IntegerAttr(span));
   for (StringRef attr : {"kir.reassociate", "block.online_normalization"})
     if (Attribute permission = loop->getAttr(attr))
       l->setAttr(attr, permission);
-  b.setInsertionPoint(points);
-  Value base = points.getLowerBound();
-  projection.base = base;
+  projection.base = points.getLowerBound();
   Value token = projection.panelDomain(
       lo, hi, lower, upper, !paired || loop->hasAttr("block.uniform_tokens"));
-  Value any = projection.mask(Axis::Member);
-  Value live = projection.mask(Axis::Both);
   projection.placements[loop.getInductionVar()] = {token, Axis::Member};
   llvm::SmallPtrSet<Operation *, 16> folded;
   llvm::SmallPtrSet<Operation *, 4> mmaProducts;
@@ -205,8 +187,7 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop,
   projection.payloads = &payloads;
   projection.shared = &sharedIndices;
   projection.deferred = &folded;
-  // The handles are SSA operands so replacements automatically update the
-  // inputs of contractions and of the online algebra across local rewrites.
+  // Contraction inputs follow their producers' SSA replacements.
   OpBuilder anchors(loop.getBody()->getTerminator());
   auto anchorsOp = anchors.create<UnrealizedConversionCastOp>(loc, TypeRange{},
                                                               ValueRange{});
@@ -239,41 +220,24 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop,
   auto accIterArgs = l.getRegionIterArgs();
   populateStripContractions(patterns, projection, anchorsOp, dots, updates,
                             accIterArgs, loop->hasAttr("block.ordered_members"));
+  patterns.add<PanelReduction<arith::AddFOp>, PanelReduction<arith::MaxNumFOp>>(
+      ctx, projection, accIterArgs);
   walkAndApplyPatterns(points, FrozenRewritePatternSet(std::move(patterns)));
   SmallVector<Value> next;
-  for (auto [ret, carry] : llvm::zip_equal(yielded, accIterArgs)) {
-    if (projection.placements.contains(ret)) {
-      next.push_back(projection.get(ret).value);
-      continue;
+  for (Value ret : yielded) {
+    auto placement = projection.placements.find(ret);
+    if (placement == projection.placements.end()) {
+      points.emitOpError("no projection for panel carry");
+      return failure();
     }
-    auto *comb = ret.getDefiningOp();
-    auto combFlags = kir::getFastMathFlags(comb);
-    Value acc = carry;
-    auto rhs = comb->getOperand(1);
-    auto rhsFragment = projection.get(rhs);
-    auto x = paired ? projection.expand(rhsFragment, Axis::Both)
-                    : projection.uniform(rhsFragment).value;
-    Value keep = paired ? live : any;
-    if (!isa<RankedTensorType>(x.getType()))
-      x = broadcast(x, shaped({span}, elem(x.getType())));
-    bool max = isa<arith::MaxNumFOp>(comb);
-    Value term =
-        full ? x
-             : select(keep, x,
-                      broadcast(scalar(max ? -INFINITY : 0.f), x.getType()));
-    auto partial = reduce(term, max ? "max" : "sum", paired ? 1 : 0);
-    partial = broadcast(partial, acc.getType(),
-                        !paired && isa<ShapedType>(rhs.getType()) ? 1 : 0);
-    next.push_back(
-        max ? Value(b.create<arith::MaxNumFOp>(loc, acc, partial, combFlags))
-            : Value(b.create<arith::AddFOp>(loc, acc, partial, combFlags)));
+    next.push_back(placement->second.value);
   }
   l.getBody()->getTerminator()->erase();
   points.erase();
   b.setInsertionPointToEnd(l.getBody());
   b.create<scf::YieldOp>(loc, next);
   if (paired && fn->getAttrOfType<StringAttr>("kir.matmul_precision") != "high")
-    guardMaskedDots(*this, l);
+    guardMaskedStripDots(*this, l);
   b.setInsertionPointAfter(l);
   return SmallVector<Value>(l.getResults());
 }

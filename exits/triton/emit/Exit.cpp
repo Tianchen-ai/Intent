@@ -25,7 +25,7 @@
 #include <set>
 
 namespace CI_UNIT_NAMESPACE {
-mlir::LogicalResult lowerOwnerFragments(mlir::func::FuncOp);
+void registerOwnerFragments(compilerinfra::Unit &, compilerinfra::DialectGate &);
 using namespace mlir;
 using namespace compilerinfra;
 void legalize(OpPassManager &, const TargetProfile &);
@@ -278,12 +278,7 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
     auto module = getOperation();
     auto fn = *module.getOps<func::FuncOp>().begin();
     auto tritonCap = profile.services.get<intentdsl::itsrc::TritonTarget>();
-    if (intentdsl::kir::orderedOwners(fn)) {
-      auto *om = profile.services.get<intentdsl::block::OwnerMachine>();
-      if (failed(intentdsl::block::expandOwnerProgram(fn, "exits/triton",
-                                           tritonOwnerViews(om)))) return signalPassFailure();
-      if (failed(lowerOwnerFragments(fn))) return signalPassFailure();
-    } else {
+    if (intentdsl::kir::matrixDomain(fn)) {
       auto mt = profile.services.get<intentdsl::block::MatrixTarget>();
       intentdsl::block::expandMatrixProgram(
           fn, "exits/triton", tritonScaledPanels, tritonMatrixRead,
@@ -747,7 +742,7 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
 void matrixIssues(Unit &);
 void addressOptimization(Unit &);
 void bind(Unit &unit) {
-  intentdsl::kir::registerApproximateExp(unit, "triton@callable");
+  intentdsl::kir::registerApproximateExp(unit, "triton@fragments");
   for (auto format : {"bf16", "f16", "fp8"})
     intentdsl::kir::registerDotSemantics(
         unit, "triton", format, "NVIDIA PTX matrix multiply-accumulate",
@@ -844,7 +839,22 @@ void bind(Unit &unit) {
   unit.dialects = [](DialectRegistry &r) {
     r.insert<intentdsl::itsrc::ItsrcDialect>();
   };
-  for (StringRef phase : {"legal", "callable"})
+  for (StringRef phase : {"legal", "fragments", "callable"}) {
+    if (phase == "fragments") {
+      DialectGate gate;
+      registerOwnerFragments(unit, gate);
+      unit.boundaries.push_back(
+          {{"fragments",
+            [](OpPassManager &pm, const TargetProfile &p) -> llvm::Error {
+              auto *om = p.services.get<intentdsl::block::OwnerMachine>();
+              intentdsl::block::expandOwnerPrograms(pm, "exits/triton",
+                                                    tritonOwnerViews(om));
+              return llvm::Error::success();
+            },
+            intentdsl::block::verifyOwnerFragments, std::move(gate)},
+           COMPILERINFRA_SOURCE});
+      continue;
+    }
     unit.boundaries.push_back(
         {{phase.str(),
           [phase](OpPassManager &pm,
@@ -881,6 +891,7 @@ void bind(Unit &unit) {
             return success();
           }},
          COMPILERINFRA_SOURCE});
+  }
   ExitImplementation exit;
   exit.capabilities = capabilities;
   exit.terminal = tritonPrinter();

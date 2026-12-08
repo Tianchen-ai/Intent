@@ -6,6 +6,8 @@
 #include "intentdsl/levels/execution/block/ir/TileBuilder.h"
 
 namespace intentdsl::block {
+bool isOwnerStrip(Operation &);
+struct StripProjection;
 // An owner is one parallel execution of the author's ordered region. Outside
 // panel folds scalars become [owner] and member vectors become [owner,member].
 struct OwnerTiles : Tiles {
@@ -19,6 +21,11 @@ struct OwnerTiles : Tiles {
   SmallVector<scf::ForOp> memberStrips;
   bool projectionFailed = false;
   LogicalResult projectMap(ArrayRef<Operation *>, bool transfer, Values &, Value mask);
+  LogicalResult projectScalarMap(ArrayRef<Operation *>, bool transfer, Values &, Value mask);
+  LogicalResult projectStrip(scf::ForOp, Values &, Value mask);
+  FailureOr<SmallVector<Value>> projectMemberPoints(
+      StripProjection &, scf::ForOp, std::optional<ExtremeCarry>);
+  FailureOr<SmallVector<Value>> projectPanelPoints(StripProjection &, scf::ForOp);
   struct RowValue { Operation *producer; SmallVector<Value> prefix; Value tile; int64_t validLanes; };
   DenseMap<Value, RowValue> rowValues;
   void rememberRow(scf::ForOp loop, memref::StoreOp store, Value tile, Value mask, int64_t validLanes);
@@ -36,7 +43,6 @@ struct OwnerTiles : Tiles {
   Value slice(Operation &old, ArrayRef<Value> coords, Value mask,
               Value stored = {});
   Value at(Value old, const Values &env);
-  SmallVector<Value> tileMembers(scf::ForOp, const Values &, Value, MemberStrip);
   Value keyedFold(scf::ForOp loop, const Values &parent, Value mask);
   void triangularLoop(scf::ForOp loop, const TriangularRecurrenceInfo &tri,
                       const Values &env, Value mask);
@@ -54,11 +60,8 @@ struct OwnerTiles : Tiles {
   SmallVector<Value> selectionLoop(scf::ForOp loop,
                                    const OrderedSelectionInfo &sel,
                                    const Values &env, Value mask);
-  LogicalResult rewriteOwnerStrip(scf::ForOp, Values &, Value, Block::iterator &);
   SmallVector<Value> lowerBody(Block &body, Values env, Value mask);
   SmallVector<Value> serialLoop(scf::ForOp loop, const Values &env, Value mask);
-  SmallVector<Value> tileContribution(scf::ForOp loop, const Values &env,
-                                      Value mask);
   LogicalResult build();
 };
 } // namespace intentdsl::block

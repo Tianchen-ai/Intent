@@ -43,6 +43,8 @@ struct StripProjection {
   int64_t payload(Value result) const;
   void setInsertionPoint(Operation *op);
   bool handles(Operation *op) const;
+  OwnerStrip createRange(scf::ForOp, Value lower, Value upper,
+                         bool counted = false);
 };
 
 void populateStripProjection(RewritePatternSet &, StripProjection &);

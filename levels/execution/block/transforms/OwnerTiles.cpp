@@ -2163,9 +2163,9 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
     }
     if (op.hasTrait<OpTrait::IsTerminator>())
       break;
-    if (!op.getNumRegions()) {
+    if (!op.getNumRegions() || isOwnerStrip(op)) {
       SmallVector<Operation *> sites{&op};
-      while (it != body.end() && !it->getNumRegions() &&
+      while (it != body.end() && (!it->getNumRegions() || isOwnerStrip(*it)) &&
              !it->hasTrait<OpTrait::IsTerminator>())
         sites.push_back(&*it++);
       bool transfer = op.getBlock() == &space.getRegion(0).front() &&
@@ -2177,8 +2177,6 @@ SmallVector<Value> OwnerTiles::lowerBody(Block &body, Values env, Value mask) {
       continue;
     }
     if (auto loop = dyn_cast<scf::ForOp>(op)) {
-      if (succeeded(rewriteOwnerStrip(loop, env, mask, it)))
-        continue;
       auto values = serialLoop(loop, env, mask);
       for (auto [old, val] : llvm::zip(op.getResults(), values))
         env[old] = val;

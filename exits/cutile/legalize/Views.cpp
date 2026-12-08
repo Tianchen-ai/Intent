@@ -29,7 +29,7 @@
 
 #include "Dialect.h.inc"
 namespace CI_UNIT_NAMESPACE {
-mlir::LogicalResult lowerOwnerFragments(mlir::func::FuncOp);
+void registerOwnerFragments(compilerinfra::Unit &, compilerinfra::DialectGate &);
 mlir::Value scaledPanels(intentdsl::block::Tiles &,intentdsl::block::MatrixAccess &);
 using namespace mlir;
 using namespace compilerinfra;
@@ -685,13 +685,7 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
     Builder b(&getContext());
     getContext().loadDialect<arith::ArithDialect,scf::SCFDialect>();
     auto *cap = profile.services.get<intentdsl::cutile::ArrayIndices>();
-    if (intentdsl::kir::orderedOwners(fn)) {
-      auto *om = profile.services.get<intentdsl::block::OwnerMachine>();
-      if (failed(intentdsl::block::expandOwnerProgram(fn, "exits/cutile",
-                                           nativeOwnerViews(om)))) return signalPassFailure();
-      if (failed(lowerOwnerFragments(fn))) return signalPassFailure();
-    }
-    else if(intentdsl::kir::matrixDomain(fn)){
+    if (intentdsl::kir::matrixDomain(fn)) {
       intentdsl::block::MatrixAccess p(fn);
       if (auto flat =
               p.dot.getAttrOfType<DenseI64ArrayAttr>("block.flat_groups")) {
@@ -794,7 +788,7 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
         });
       });
     }
-    else {
+    else if (fn.front().front().getName().getStringRef() != "ct_src.tile_program") {
       fn.walk<WalkOrder::PostOrder>([](Operation *op){
         if(op->getName().getDialectNamespace()!="ct_src") return;
         auto n=op->getName().stripDialect();
@@ -1761,7 +1755,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
 } // namespace
 void matrixIssues(Unit &);
 void bind(Unit &unit) {
-  intentdsl::kir::registerApproximateExp(unit, "cutile@callable");
+  intentdsl::kir::registerApproximateExp(unit, "cutile@fragments");
   for (auto format : {"bf16", "f16", "fp8"})
     intentdsl::kir::registerDotSemantics(
         unit, "cutile", format, "NVIDIA PTX matrix multiply-accumulate",
@@ -1834,7 +1828,23 @@ void bind(Unit &unit) {
               "levels/execution/block::ordered-owners"},
              "proveNarrowAddress-verified 32-bit array coordinate indexing"});
   unit.dialects = registerIR;
-  for (bool callable : {false, true})
+  for (StringRef phase : {"legal", "fragments", "callable"}) {
+    if (phase == "fragments") {
+      DialectGate gate;
+      registerOwnerFragments(unit, gate);
+      unit.boundaries.push_back(
+          {{"fragments",
+            [](OpPassManager &pm, const TargetProfile &p) -> llvm::Error {
+              auto *om = p.services.get<intentdsl::block::OwnerMachine>();
+              intentdsl::block::expandOwnerPrograms(pm, "exits/cutile",
+                                                    nativeOwnerViews(om));
+              return llvm::Error::success();
+            },
+            intentdsl::block::verifyOwnerFragments, std::move(gate)},
+           COMPILERINFRA_SOURCE});
+      continue;
+    }
+    bool callable = phase == "callable";
     unit.boundaries.push_back(
         {{callable ? "callable" : "legal",
           [callable](OpPassManager &pm, const TargetProfile &p) -> llvm::Error {
@@ -1859,6 +1869,7 @@ void bind(Unit &unit) {
             return verify(m, p, callable);
           }},
          COMPILERINFRA_SOURCE});
+  }
   ExitImplementation exit;exit.capabilities=capabilities;exit.terminal=cutilePrinter();
   unit.exit=Located<ExitImplementation>{std::move(exit),COMPILERINFRA_SOURCE};
 }
