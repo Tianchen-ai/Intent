@@ -494,6 +494,9 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &) {
           patterns.add<ScalarFloorDiv>(*converter, patterns.getContext());
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<arith::ArithDialect>();
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
@@ -501,6 +504,9 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &profile) {
           patterns.add<LocalElementwise>(*converter, patterns.getContext(), profile);
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
@@ -509,6 +515,9 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &) {
           patterns.add<LocalIntervalSelect>(*converter, patterns.getContext(), 2);
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
@@ -519,6 +528,9 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
            const TargetProfile &profile) {
           patterns.add<LocalPanelCast<arith::ExtFOp>, LocalPanelCast<arith::TruncFOp>>(
               *converter, patterns.getContext(), profile);
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect>();
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
@@ -527,6 +539,9 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &profile) {
           patterns.add<LocalBroadcastDiv>(*converter, patterns.getContext(), profile);
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect>();
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
@@ -537,6 +552,9 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
            const TargetProfile &profile) {
           patterns.add<LocalExp<math::ExpOp>, LocalExp<math::Exp2Op>>(
               *converter, patterns.getContext(), profile);
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect>();
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
@@ -560,6 +578,9 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
                        LocalCastIntrinsic<arith::SIToFPOp>,
                        LocalCastIntrinsic<arith::TruncFOp>>(
               *converter, patterns.getContext(), 2);
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect>();
         }},
        COMPILERINFRA_SOURCE});
 }

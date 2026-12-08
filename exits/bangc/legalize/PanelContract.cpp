@@ -153,6 +153,9 @@ void panelContractPatterns(Unit &u, DialectGate &gate) {
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &profile) {
           patterns.add<WramPanelContract>(*converter, patterns.getContext(), profile);
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect>();
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
@@ -161,6 +164,9 @@ void panelContractPatterns(Unit &u, DialectGate &gate) {
            const TargetProfile &profile) {
           patterns.add<IeeePanelContract>(*converter, patterns.getContext(), profile);
           patterns.add<ScalarPanelContract>(*converter, patterns.getContext());
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
         }},
        COMPILERINFRA_SOURCE});
 }

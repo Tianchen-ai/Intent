@@ -13,7 +13,6 @@ namespace intentdsl::kir {
 using namespace mlir;
 
 LogicalResult formElementwiseOwners(func::FuncOp fn, StringRef dialect) {
-  fn.getContext()->loadDialect<arith::ArithDialect, memref::MemRefDialect>();
   auto &body = fn.front();
   auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
   if (!abi)

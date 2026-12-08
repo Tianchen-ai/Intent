@@ -401,6 +401,10 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
   const TargetProfile *target;
   Canonicalize(intentdsl::kir::FastMathPolicy p, const TargetProfile &profile)
       : policy(std::move(p)), target(&profile) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect>();
+  }
+
   void runOnOperation() final {
     auto *ctx = &getContext();
     for(auto fn:getOperation().getOps<func::FuncOp>()) {
@@ -443,7 +447,6 @@ struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {
                                                             : "native"));
       bool author = fn->hasAttr("kir.author_fastmath");
       if (configured || author) {
-        ctx->getOrLoadDialect<arith::ArithDialect>();
         auto flags =
             author ? (fn->getAttrOfType<StringAttr>("kir.fp_contract") == "on"
                           ? arith::FastMathFlags::fast

@@ -1,4 +1,6 @@
 #include "Combine.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "BoundExtent.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -668,9 +670,6 @@ FailureOr<bool> formPanelProgram(func::FuncOp fn, StringRef dialect,
   auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
   bool strict =
       fn->hasAttr("kir.strict_numerics") || (mode && mode == "source");
-  fn.getContext()
-      ->loadDialect<tensor::TensorDialect, arith::ArithDialect,
-                    scf::SCFDialect>();
   for (auto &op : llvm::make_early_inc_range(fn.front().without_terminator())) {
     if (strict)
       break;
@@ -735,8 +734,12 @@ struct BuildPanels : PassWrapper<BuildPanels, OperationPass<ModuleOp>> {
   const CallFacts *facts;
   BuildPanels(StringRef d, int64_t width, MatrixFeatures m, const CallFacts *f, int64_t residentWidth, bool binary64Rows)
       : dialect(d), width(width), residentWidth(residentWidth), binary64Rows(binary64Rows), matrix(m), facts(f) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<tensor::TensorDialect, arith::ArithDialect, scf::SCFDialect,
+                    math::MathDialect, memref::MemRefDialect>();
+  }
+
   void runOnOperation() final {
-    getContext().getOrLoadDialect(dialect);
     for (auto fn:getOperation().getOps<func::FuncOp>()) {
       if (!fn->hasAttr("kir.structured"))
         continue;

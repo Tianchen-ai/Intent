@@ -3946,9 +3946,6 @@ struct MatrixLowerer {
 
 LogicalResult lowerMatrixToCallable(ModuleOp m, const TargetProfile &profile) {
   auto *ctx = m.getContext();
-  ctx->getOrLoadDialect<intentdsl::bangc_src::BangcSrcDialect>();
-  ctx->getOrLoadDialect<scf::SCFDialect>();
-  ctx->getOrLoadDialect<arith::ArithDialect>();
   auto fn = *m.getOps<func::FuncOp>().begin();
   if (failed(bindMatrix(fn, 2, true, profile)))
     return failure();

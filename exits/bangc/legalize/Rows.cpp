@@ -3194,9 +3194,6 @@ struct RowLowerer {
 
 LogicalResult lowerRowsToCallable(ModuleOp m, const TargetProfile &profile) {
   auto *ctx = m.getContext();
-  ctx->getOrLoadDialect<intentdsl::bangc_src::BangcSrcDialect>();
-  ctx->getOrLoadDialect<scf::SCFDialect>();
-  ctx->getOrLoadDialect<arith::ArithDialect>();
   auto fn = *m.getOps<func::FuncOp>().begin();
   Builder b(ctx);
   fn->setAttr("bangc.entry", b.getStringAttr("intent_enqueue"));

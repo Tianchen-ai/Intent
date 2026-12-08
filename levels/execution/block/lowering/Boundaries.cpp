@@ -16,6 +16,8 @@
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -32,8 +34,12 @@ namespace {
 struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Form)
 
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<intentdsl::iblock::IblockDialect, arith::ArithDialect,
+                    memref::MemRefDialect>();
+  }
+
   void runOnOperation() final {
-    getContext().getOrLoadDialect<intentdsl::iblock::IblockDialect>();
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
     if (fn->hasAttr("kir.structured")) {
       if (failed(intentdsl::kir::formElementwiseOwners(fn, "block")))
@@ -364,6 +370,13 @@ void bind(Unit &unit) {
               return m.emitError("invalid operation or broadcast at ") << phase,
                      failure();
             return success();
+          }, {},
+          [phase](DialectRegistry &registry) {
+            if (phase == "panels" || phase == "formed")
+              registry.insert<intentdsl::iblock::IblockDialect>();
+            if (phase == "decided" || phase == "realized")
+              registry.insert<arith::ArithDialect, memref::MemRefDialect,
+                              scf::SCFDialect>();
           }},
          COMPILERINFRA_SOURCE});
   }

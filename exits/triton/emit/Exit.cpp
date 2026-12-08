@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/block/decisions/Cuda.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "intentdsl/levels/execution/block/ir/TileControl.h"
 #include "../capabilities/Target.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
@@ -274,6 +275,11 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BindCallable)
   TargetProfile profile;
   explicit BindCallable(const TargetProfile &p) : profile(p) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<intentdsl::itsrc::ItsrcDialect, arith::ArithDialect,
+                    scf::SCFDialect, math::MathDialect>();
+  }
+
   void runOnOperation() final {
     auto module = getOperation();
     // Fragment expansion can insert a companion stage before the entry.

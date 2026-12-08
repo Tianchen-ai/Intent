@@ -9,8 +9,6 @@ namespace intentdsl::block {
 namespace {
 LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
                                  OwnerAccess access) {
-  fn.getContext()
-      ->loadDialect<iblock::IblockDialect, arith::ArithDialect, scf::SCFDialect, math::MathDialect>();
   auto &root = fn.front().front();
   if (intentdsl::kir::orderedOwners(fn)) {
     if (root.hasAttr("block.column_fold")) {
@@ -36,6 +34,11 @@ struct ExpandOwnerPrograms
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExpandOwnerPrograms)
   ExpandOwnerPrograms(StringRef unit, OwnerAccess access)
       : unit(unit), access(access) {}
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<iblock::IblockDialect, arith::ArithDialect, scf::SCFDialect,
+                    math::MathDialect, memref::MemRefDialect>();
+  }
 
   void runOnOperation() override {
     for (auto fn : getOperation().getOps<func::FuncOp>())

@@ -491,8 +491,11 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
         use->erase();
     }
   }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<intentdsl::cpu::CpuDialect>();
+  }
+
   void runOnOperation() final {
-    getContext().getOrLoadDialect<intentdsl::cpu::CpuDialect>();
     if (!tasks) {
       auto fn = *getOperation().getOps<func::FuncOp>().begin();
       if (failed(lowerScalarSparseRows(fn, facts))) {
@@ -843,6 +846,10 @@ void bind(Unit &u) {
                     "formed segment vector width is outside target capabilities");
             }
             return success();
+          }, {},
+          [phase](DialectRegistry &registry) {
+            if (phase == "panels" || phase == "formed")
+              registry.insert<intentdsl::cpu::CpuDialect>();
           }},
          COMPILERINFRA_SOURCE});
 }

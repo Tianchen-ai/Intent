@@ -486,6 +486,9 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
               *converter, ctx, "exits/cutile::native-dot");
           patterns.add<ConvertRegisterTile<src::TileReduce, dst::TileReduce>>(
               *converter, ctx, "exits/cutile::row-collective");
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<dst::TileSource>();
         }},
        COMPILERINFRA_SOURCE});
 }

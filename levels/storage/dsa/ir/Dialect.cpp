@@ -19,7 +19,6 @@ void intentdsl::dsa::SupplyDialect::initialize() {
       >();
 }
 mlir::Block &intentdsl::dsa::createKeyFilter(mlir::OpBuilder &b, mlir::Location loc) {
-  b.getContext()->getOrLoadDialect<SupplyDialect>();
   return b.create<KeyFilter>(loc).getBody().emplaceBlock();
 }
 llvm::SmallVector<mlir::Operation *, 1> intentdsl::dsa::keyFilters(mlir::Block &block) {

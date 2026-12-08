@@ -299,15 +299,16 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
   intentdsl::CallFacts facts;
   Realize(int64_t lanes, const intentdsl::CallFacts &f)
       : lanes(lanes), facts(f) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<intentdsl::rowmojo::RowMojoDialect, arith::ArithDialect,
+                    math::MathDialect, scf::SCFDialect>();
+  }
+
   void runOnOperation() final {
     auto &first =
         (*getOperation().getOps<func::FuncOp>().begin()).front().front();
     if (first.getName().getStringRef() == "cpu.owner_task") {
       auto fn = first.getParentOfType<func::FuncOp>();
-      getContext().getOrLoadDialect<intentdsl::rowmojo::RowMojoDialect>();
-      getContext().getOrLoadDialect<mlir::arith::ArithDialect>();
-      getContext().getOrLoadDialect<mlir::math::MathDialect>();
-      getContext().getOrLoadDialect<mlir::scf::SCFDialect>();
       if (failed(memberAccesses(fn, true)) ||
           failed(lowerMojoOrdered(fn, lanes))) {
         signalPassFailure();
@@ -318,9 +319,6 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       return;
     }
     if (intentdsl::cpu::findMatrixTask(first.getParentOfType<func::FuncOp>())) {
-      getContext().getOrLoadDialect<intentdsl::rowmojo::RowMojoDialect>();
-      getContext().getOrLoadDialect<mlir::arith::ArithDialect>();
-      getContext().getOrLoadDialect<mlir::math::MathDialect>();
       auto fn = first.getParentOfType<func::FuncOp>();
       if (failed(lowerMojoMatrix(fn))) {
         signalPassFailure();
@@ -351,10 +349,6 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       signalPassFailure();
       return;
     }
-    getContext().getOrLoadDialect<intentdsl::rowmojo::RowMojoDialect>();
-    getContext().getOrLoadDialect<mlir::arith::ArithDialect>();
-    getContext().getOrLoadDialect<mlir::math::MathDialect>();
-    getContext().getOrLoadDialect<mlir::scf::SCFDialect>();
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
     auto *op = &fn.front().front();
     if (op->getName().getStringRef() != "cpu.task") {

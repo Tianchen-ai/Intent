@@ -39,6 +39,9 @@ inline void registerApproximateExp(compilerinfra::Unit &unit, const char *at) {
         [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *,
            const compilerinfra::TargetProfile &) {
           patterns.add<ApproximateExp>(patterns.getContext());
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<mlir::arith::ArithDialect, mlir::math::MathDialect>();
         }},
        COMPILERINFRA_SOURCE});
 }

@@ -298,8 +298,11 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   MathTarget target;
   bool nativeBinary64;
   Legalize(MathTarget target, bool nativeBinary64) : target(target), nativeBinary64(nativeBinary64) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect, math::MathDialect>();
+  }
+
   void runOnOperation() final {
-    getContext().loadDialect<arith::ArithDialect, math::MathDialect>();
     if (auto name = erfcName(target); !name.empty())
       getContext().getOrLoadDialect(name.split('.').first);
     auto walk = getOperation().walk([&](Operation *op) {
@@ -370,7 +373,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
 } // namespace
 
 void exposePanelArithmetic(func::FuncOp fn) {
-  fn.getContext()->loadDialect<math::MathDialect>();
   fn.walk([](Operation *op) {
     if (op->getName().getStringRef() != "kir.map" || op->hasAttr("saturate") ||
         op->hasAttr("cpu.weight_exp") || op->hasAttr("kir.exp_accuracy"))

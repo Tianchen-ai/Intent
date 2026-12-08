@@ -367,6 +367,11 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
   Lower(StringRef p, const intentdsl::CallFacts &f, const RecordFields &r,
         int64_t tv)
       : phase(p.str()), facts(f), record(r), tailVecWidth(tv) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<intentdsl::wefthost::WeftHostDialect, arith::ArithDialect,
+                    math::MathDialect>();
+  }
+
   void runOnOperation() final {
     ModuleOp m = getOperation();
     if (hasWeftMatrixProgram(m) || hasWeftRowProgram(m) ||
@@ -382,9 +387,6 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
     if (phase != "realized")
       return;
 
-    getContext().getOrLoadDialect<intentdsl::wefthost::WeftHostDialect>();
-    getContext().getOrLoadDialect<arith::ArithDialect>();
-    getContext().getOrLoadDialect<math::MathDialect>();
     if (intentdsl::cpu::matrixTask(f)) {
       if (failed(lowerWeftMatrix(f, record))) {
         signalPassFailure();

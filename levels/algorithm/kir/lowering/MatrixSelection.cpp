@@ -280,7 +280,6 @@ bool selectWindow(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
       boundExtent(lhs, 1, facts) != length || boundExtent(lhs, 2, facts) != heads)
     return false;
 
-  fn.getContext()->loadDialect<math::MathDialect, arith::ArithDialect>();
   Operation *old = &fn.front().front();
   OpBuilder b(old);
   OperationState root(store->getLoc(), (dialect + ".matrix_domain").str());
@@ -516,7 +515,6 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
   SmallVector<Operation *> old;
   for (auto &op : fn.front().without_terminator())
     old.push_back(&op);
-  fn.getContext()->loadDialect<arith::ArithDialect>();
   OpBuilder at(old.front());
   OperationState root(loop->getLoc(), (dialect + ".matrix_domain").str());
   root.addOperands(dst);
@@ -693,7 +691,6 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, c
   if (features.sparseRows && dot->getName().stripDialect() == "sparse_contract" &&
       store->getOperand(1) != dot->getResult(0))
     return false;
-  fn.getContext()->loadDialect<arith::ArithDialect>();
   SmallVector<Operation *> old;
   for (auto &op : fn.front().without_terminator())
     old.push_back(&op);

@@ -24,8 +24,11 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   bool tma = false;
   Legalize() = default;
   explicit Legalize(bool tma) : tma(tma) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<intentdsl::itsrc::ItsrcDialect, arith::ArithDialect>();
+  }
+
   void runOnOperation() final {
-    getContext().getOrLoadDialect<intentdsl::itsrc::ItsrcDialect>();
     auto entryFn = *getOperation().getOps<func::FuncOp>().begin();
     if (tma)
       entryFn->setAttr("triton_src.tma", UnitAttr::get(&getContext()));

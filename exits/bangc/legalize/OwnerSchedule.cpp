@@ -259,6 +259,9 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
               *converter, ctx, p, "exits/bangc::bf16-panel-guard");
           patterns.add<ConvertBf16Cast<arith::ExtFOp>, ConvertBf16Cast<arith::TruncFOp>>(
               *converter, ctx, p);
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
         }}, COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

@@ -1,4 +1,5 @@
 #include "../capabilities/VectorMath.h"
+#include "intentdsl/levels/storage/dsa/Dialect.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "Matrix.h"
 #include "Rows.h"
@@ -148,6 +149,11 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   compilerinfra::TargetProfile target;
   Legalize(unsigned step, const compilerinfra::TargetProfile &p)
       : phase(step), target(p) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<intentdsl::bangc_src::BangcSrcDialect, intentdsl::dsa::SupplyDialect,
+                    scf::SCFDialect, arith::ArithDialect>();
+  }
+
   void runOnOperation() final {
     auto f = *getOperation().getOps<func::FuncOp>().begin();
     if (phase == 2) {

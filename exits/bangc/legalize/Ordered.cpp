@@ -3173,10 +3173,6 @@ struct OrderedLowerer {
 
 LogicalResult lowerOrderedToCallable(ModuleOp m, const TargetProfile &profile) {
   auto *ctx = m.getContext();
-  ctx->getOrLoadDialect<intentdsl::bangc_src::BangcSrcDialect>();
-  ctx->getOrLoadDialect<intentdsl::dsa::SupplyDialect>();
-  ctx->getOrLoadDialect<scf::SCFDialect>();
-  ctx->getOrLoadDialect<arith::ArithDialect>();
   auto fn = *m.getOps<func::FuncOp>().begin();
   auto supply = profile.services.get<intentdsl::dsa::LocalSupply>();
   if (!supply)

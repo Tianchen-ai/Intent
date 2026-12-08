@@ -815,7 +815,6 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect,
     return false;
   // Projection also rewrites argument views. Commit the complete match or
   // leave the original region and its signature available to panel lowering.
-  fn.getContext()->loadDialect<arith::ArithDialect>();
   OwningOpRef<func::FuncOp> trial(fn.clone());
   if (!lowerRows(*trial, dialect, binary64Rows))
     return false;

@@ -582,6 +582,9 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
               *converter, ctx, "exits/triton::native-dot");
           patterns.add<ConvertRegisterTile<src::TileReduce, dst::TileReduce>>(
               *converter, ctx, "exits/triton::row-collective");
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<dst::ItsrcDialect>();
         }},
        COMPILERINFRA_SOURCE});
 }

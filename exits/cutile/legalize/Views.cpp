@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/block/decisions/Cuda.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "intentdsl/levels/execution/block/ir/TileControl.h"
 #include "../capabilities/Index.h"
 #include "../transforms/NarrowAddress.h"
@@ -292,12 +293,6 @@ bool tileLoadStorePermitsTma(Value viewArg, func::FuncOp fn,
     auto configs = fn->getAttrOfType<ArrayAttr>("block.configs");
     if (!rowDim || *rowDim <= 0 || !configs)
       return false;
-    fn.getContext()
-        ->getOrLoadDialect<arith::ArithDialect>();
-    fn.getContext()
-        ->getOrLoadDialect<memref::MemRefDialect>();
-    fn.getContext()
-        ->getOrLoadDialect<scf::SCFDialect>();
     OpBuilder b(&fn.front().front());
     Location loc = fn.getLoc();
     auto buf = b.create<memref::AllocOp>(
@@ -344,11 +339,15 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
   Lower(const intentdsl::cutile::ArrayIndices &indices,
         const intentdsl::CallFacts &f)
       : tma(indices.permitTma), facts(f) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<intentdsl::cutile::TileSource, arith::ArithDialect,
+                    memref::MemRefDialect, scf::SCFDialect>();
+  }
+
   void runOnOperation() final {
     auto fn=*getOperation().getOps<func::FuncOp>().begin();
     if(tma)fn->setAttr("ct_src.tma",UnitAttr::get(fn.getContext()));
     if(failed(intentdsl::specializeProjectedLayout(fn,facts,"ct_src",true))){signalPassFailure();return;}
-    getContext().getOrLoadDialect<intentdsl::cutile::TileSource>();
     getOperation().walk<WalkOrder::PostOrder>([&](Operation *op) {
       if (op->getName().getDialectNamespace() != "block")
         return;
@@ -680,10 +679,14 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Signature)
   TargetProfile profile;
   explicit Signature(const TargetProfile &p) : profile(p) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<intentdsl::cutile::TileSource, arith::ArithDialect,
+                    scf::SCFDialect, math::MathDialect>();
+  }
+
   void runOnOperation() final {
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
     Builder b(&getContext());
-    getContext().loadDialect<arith::ArithDialect,scf::SCFDialect>();
     auto *cap = profile.services.get<intentdsl::cutile::ArrayIndices>();
     if (intentdsl::kir::matrixDomain(fn)) {
       intentdsl::block::MatrixAccess p(fn);

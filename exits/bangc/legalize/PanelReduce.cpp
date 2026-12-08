@@ -185,6 +185,9 @@ void panelReducePatterns(Unit &u, DialectGate &gate) {
            const TargetProfile &profile) {
           patterns.add<PoolPanel<arith::AddFOp>, PoolPanel<arith::MaxNumFOp>>(
               *converter, patterns.getContext(), profile);
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect>();
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
@@ -194,6 +197,9 @@ void panelReducePatterns(Unit &u, DialectGate &gate) {
            const TargetProfile &) {
           patterns.add<ScalarPanelReduce, ScalarMemberFold>(*converter,
                                                             patterns.getContext());
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
         }},
        COMPILERINFRA_SOURCE});
 }

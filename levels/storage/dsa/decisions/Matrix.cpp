@@ -424,7 +424,6 @@ void matrixSupply(Unit &u) {
   r.family = u.qualify("panel-supply");
   r.apply = [](Operation *op, Attribute choice, const TargetProfile &p,
                RewriterBase &b) -> llvm::Error {
-    op->getContext()->getOrLoadDialect("dsa");
     block::MatrixAccess a(op->getParentOfType<func::FuncOp>());
     b.setInsertionPoint(&a.dot);
     OperationState setup(op->getLoc(), "dsa.panel_supply");

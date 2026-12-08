@@ -239,7 +239,6 @@ llvm::Error stageTransfers(Operation *op, Attribute a,
   auto fn = cast<func::FuncOp>(op);
   auto decision = cast<DictionaryAttr>(a);
   // Load the registered dialect also when resuming from a Block checkpoint.
-  fn.getContext()->getOrLoadDialect("dsa");
   if (auto lib = decision.getAs<StringAttr>("library_impl")) {
     auto kind = decision.getAs<StringAttr>("library_kind");
     if (!kind)
@@ -268,7 +267,6 @@ llvm::Error stageTransfers(Operation *op, Attribute a,
     auto effDefault = profile.numerical.defaultFastMath;
     if (auto *fmp = profile.services.get<intentdsl::kir::FastMathPolicy>())
       effDefault = effDefault | fmp->defaultFlags;
-    fn.getContext()->getOrLoadDialect<mlir::arith::ArithDialect>();
     if (!mathOps.empty())
       compilerinfra::propagateNumericalFlags(mathOps, call, effDefault);
     else if (effDefault != mlir::arith::FastMathFlags::none)
@@ -389,6 +387,10 @@ void bind(Unit &u) {
                              [ready](ModuleOp m, const TargetProfile &p) {
                                return intentdsl::dsa::verifyProgram(m, p,
                                                                     ready);
+                             }, {},
+                             [](DialectRegistry &registry) {
+                               dialect(registry);
+                               registry.insert<arith::ArithDialect>();
                              }},
                             COMPILERINFRA_SOURCE});
 }

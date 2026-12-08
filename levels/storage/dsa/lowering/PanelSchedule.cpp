@@ -294,7 +294,6 @@ using namespace compilerinfra;
 LogicalResult materializeOwnerPanelSchedule(func::FuncOp fn,
                                             const TargetProfile &profile,
                                             RewriterBase &b) {
-  fn.getContext()->getOrLoadDialect<SupplyDialect>();
   return panel::PanelTiling(fn, profile, b).run();
 }
 

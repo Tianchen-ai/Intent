@@ -709,8 +709,6 @@ void expandMatrixProgram(func::FuncOp fn, StringRef unit,
                          WindowPanelLowering window, MatrixPanelWrite write,
                          bool flatRecordBitPlanes, bool flatSplitDequant,
                          bool permitTma, StringRef libraryGemmImpl) {
-  fn.getContext()
-      ->loadDialect<arith::ArithDialect, scf::SCFDialect, math::MathDialect>();
   auto &root = fn.front().front();
   if (intentdsl::kir::matrixDomain(fn)) {
     intentdsl::block::MatrixAccess p(fn);

@@ -1,4 +1,5 @@
 #include "Combine.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "BoundExtent.h"
 #include "IntegerMap.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
@@ -4824,11 +4825,12 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     optimizeOwner(fn);
     return success();
   }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<memref::MemRefDialect, scf::SCFDialect, arith::ArithDialect,
+                    math::MathDialect, tensor::TensorDialect>();
+  }
+
   void runOnOperation() final {
-    getContext().getOrLoadDialect(dialect);
-    getContext()
-        .loadDialect<memref::MemRefDialect, scf::SCFDialect,
-                     arith::ArithDialect>();
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       if (fn->hasAttr("kir.structured")) {
         fuseIndependentDomains(fn);

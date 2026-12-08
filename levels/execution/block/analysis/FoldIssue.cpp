@@ -250,10 +250,6 @@ bool fullFoldPanels(scf::ForOp loop, const CallFacts &facts, int64_t span) {
     return false;
   if (loCst && hiCst && *loCst > *hiCst - span)
     return false;
-  auto *ctx = loop->getContext();
-  ctx->getOrLoadDialect<arith::ArithDialect>();
-  ctx->getOrLoadDialect<memref::MemRefDialect>();
-  ctx->getOrLoadDialect<scf::SCFDialect>();
   OpBuilder b(loop);
   Location loc = loop.getLoc();
   SmallVector<Operation *, 16> tempOps;
