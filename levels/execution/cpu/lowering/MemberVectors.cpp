@@ -103,6 +103,20 @@ bool scalarElementwise(Operation &op) {
          llvm::all_of(op.getOperandTypes(), elementBits);
 }
 
+bool projectableBranch(Block &block, bool hasResults) {
+  unsigned effects = 0;
+  for (Operation &op : block.without_terminator()) {
+    if ((hasResults && isa<memref::LoadOp>(op)) ||
+        (!hasResults && isa<memref::StoreOp>(op))) {
+      ++effects;
+      continue;
+    }
+    if (!scalarElementwise(op) || !isSpeculatable(&op))
+      return false;
+  }
+  return effects <= 1;
+}
+
 std::optional<int64_t> aliasGroup(func::FuncOp fn, const CallFacts &facts, Value v) {
   auto arg = dyn_cast<BlockArgument>(v);
   if (!arg || arg.getOwner() != &fn.front())
@@ -257,9 +271,30 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
   SmallVector<Access> accesses;
   bool hasTransfer = false;
   bool hasWrite = false;
+  SmallVector<Operation *> points;
   for (Operation &op : loop.getBody()->without_terminator()) {
+    if (auto branch = dyn_cast<scf::IfOp>(op)) {
+      bool hasResults = branch.getNumResults() != 0;
+      if (!llvm::all_of(branch.getResultTypes(), elementBits) ||
+          !projectableBranch(*branch.thenBlock(), hasResults) ||
+          (branch.elseBlock() && !projectableBranch(*branch.elseBlock(), hasResults)))
+        return reject(&op, "branch requires speculatable elementwise operations and isolated memory effects");
+      for (Region &region : branch->getRegions())
+        if (!region.empty())
+          for (Operation &nested : region.front().without_terminator())
+            points.push_back(&nested);
+    }
+    points.push_back(&op);
+  }
+  for (Operation *point : points) {
+    Operation &op = *point;
     if (combiners.contains(&op))
       continue;
+    if (isa<scf::IfOp>(op)) {
+      for (Value v : op.getResults())
+        plan.lanes[v] = Lane::Varying;
+      continue;
+    }
     if (op.getNumRegions() || op.hasAttr("cpu.panel_engine"))
       return reject(&op, "points operation has a region or a panel engine");
     Value view;
@@ -276,6 +311,8 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
     if (view) {
       bool uniform = llvm::all_of(indices,
           [&](Value v) { return plan.lane(v) == Lane::Uniform; });
+      if (uniform && isa<scf::IfOp>(op.getParentOp()))
+        return reject(&op, "guarded uniform access requires a scalar branch");
       // Transfers and gathers vary only along the last dimension. Stores
       // require a ramp so distinct lanes cannot publish to the same element.
       if ((!uniform || write) &&
@@ -359,6 +396,11 @@ struct ProjectTransfer : OpRewritePattern<MemoryOp> {
   ProjectTransfer(MLIRContext *ctx, PointProjection &projection)
       : OpRewritePattern<MemoryOp>(ctx, 2), projection(projection) {}
   LogicalResult matchAndRewrite(MemoryOp op, PatternRewriter &rw) const override {
+    if (op->getParentOp() != projection.points)
+      return failure();
+    return project(op, rw);
+  }
+  LogicalResult project(MemoryOp op, PatternRewriter &rw) const {
     OpBuilder::InsertionGuard guard(rw);
     rw.setInsertionPoint(projection.points);
     auto loc = op.getLoc();
@@ -421,6 +463,11 @@ struct ProjectElementwise : RewritePattern {
   ProjectElementwise(MLIRContext *ctx, PointProjection &projection)
       : RewritePattern(MatchAnyOpTypeTag(), 1, ctx), projection(projection) {}
   LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rw) const override {
+    if (op->getParentOp() != projection.points || isa<scf::IfOp>(op))
+      return failure();
+    return project(op, rw);
+  }
+  LogicalResult project(Operation *op, PatternRewriter &rw) const {
     if (op->hasTrait<OpTrait::IsTerminator>() ||
         llvm::any_of(projection.plan.reductions,
                      [&](const Reduction &r) { return r.combiner == op; }))
@@ -441,6 +488,57 @@ struct ProjectElementwise : RewritePattern {
     }
     return success();
   }
+  PointProjection &projection;
+};
+
+struct ProjectIf : OpRewritePattern<scf::IfOp> {
+  ProjectIf(MLIRContext *ctx, PointProjection &projection)
+      : OpRewritePattern(ctx, 2), projection(projection) {}
+
+  LogicalResult matchAndRewrite(scf::IfOp op, PatternRewriter &rw) const override {
+    auto loc = op.getLoc();
+    OpBuilder::InsertionGuard guard(rw);
+    rw.setInsertionPoint(projection.points);
+    Value condition = projection.vectorize(rw, loc, op.getCondition());
+    Value originalMask = projection.mask;
+    auto projectBranch = [&](Block *block, Value active) {
+      SmallVector<Value> results;
+      if (!block)
+        return results;
+      projection.mask = originalMask ? rw.create<arith::AndIOp>(
+                                           loc, originalMask, active).getResult()
+                                     : active;
+      for (Operation &nested : block->without_terminator()) {
+        LogicalResult projected = failure();
+        if (auto load = dyn_cast<memref::LoadOp>(nested))
+          projected = ProjectTransfer<memref::LoadOp>(rw.getContext(), projection)
+                          .project(load, rw);
+        else if (auto store = dyn_cast<memref::StoreOp>(nested))
+          projected = ProjectTransfer<memref::StoreOp>(rw.getContext(), projection)
+                          .project(store, rw);
+        else
+          projected = ProjectElementwise(rw.getContext(), projection).project(&nested, rw);
+        assert(succeeded(projected) && "validated points operation");
+        (void)projected;
+      }
+      for (Value result : block->getTerminator()->getOperands())
+        results.push_back(projection.vectorize(rw, loc, result));
+      projection.mask = originalMask;
+      return results;
+    };
+    auto whenTrue = projectBranch(op.thenBlock(), condition);
+    SmallVector<Value> whenFalse;
+    if (op.elseBlock()) {
+      Value ones = rw.create<arith::ConstantOp>(loc, rw.getBoolAttr(true));
+      Value all = rw.create<vector::BroadcastOp>(loc, condition.getType(), ones);
+      Value inverse = rw.create<arith::XOrIOp>(loc, condition, all);
+      whenFalse = projectBranch(op.elseBlock(), inverse);
+    }
+    for (auto [result, yes, no] : llvm::zip_equal(op.getResults(), whenTrue, whenFalse))
+      projection.vectors[result] = rw.create<arith::SelectOp>(loc, condition, yes, no);
+    return success();
+  }
+
   PointProjection &projection;
 };
 
@@ -476,7 +574,7 @@ struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
 
     RewritePatternSet patterns(rw.getContext());
     patterns.add<ProjectTransfer<memref::LoadOp>, ProjectTransfer<memref::StoreOp>,
-                 ProjectElementwise>(rw.getContext(), projection);
+                 ProjectElementwise, ProjectIf>(rw.getContext(), projection);
     walkAndApplyPatterns(points, FrozenRewritePatternSet(std::move(patterns)));
 
     if (plan->reductions.empty()) {
