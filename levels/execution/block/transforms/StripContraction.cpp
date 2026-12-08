@@ -83,11 +83,8 @@ Value replayDotUpdate(StripProjection &strip, Value acc, Value weights,
       loc, t.broadcast(w, acc.getType(), 0), t.broadcast(v, acc.getType(), 1),
       kir::getFastMathFlags(add.getRhs().getDefiningOp()));
   Value next = b.create<arith::AddFOp>(loc, current, product, add.getFastmath());
-  if (!strip.full) {
-    Value live = strip.mask(Axis::Both);
-    Value valid = extractLane(t, live, iv, 1, strip.width);
-    next = t.select(valid, next, current);
-  }
+  if (!strip.full)
+    next = t.select(strip.panelLaneMask(iv), next, current);
   b.create<scf::YieldOp>(loc, next);
   return loop.getResult(0);
 }

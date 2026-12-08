@@ -28,6 +28,7 @@ struct StripProjection {
   const DenseMap<Value, int64_t> *payloads = nullptr;
   const llvm::SmallPtrSetImpl<Operation *> *deferred = nullptr;
   DenseMap<Value, Value> uniformCoordinates{};
+  Value panelLower, panelUpper;
 
   Fragment get(Value source);
   Fragment uniform(Fragment fragment);
@@ -36,6 +37,7 @@ struct StripProjection {
   Value expand(Fragment fragment, Axis axis, int64_t payload = 0);
   Value address(Value base, ValueRange indices, Axis axis, bool &flat);
   Value mask(Axis axis);
+  Value panelLaneMask(Value lane);
   Value panelDomain(Value first, Value end, Value lower, Value upper,
                     bool uniformTokens);
   void replace(Operation *op, Value value, Axis axis, PatternRewriter &rw);

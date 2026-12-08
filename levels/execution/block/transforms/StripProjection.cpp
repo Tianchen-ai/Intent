@@ -119,6 +119,26 @@ Value StripProjection::mask(Axis axis) {
   return t.b.create<arith::AndIOp>(t.loc, t.like(owners, ty),
                                    t.like(members, ty));
 }
+
+Value StripProjection::panelLaneMask(Value lane) {
+  // Project the range comparisons to one member before forming the mask.
+  // The per-owner bounds and activity still apply to nonuniform panels.
+  Value position = t.b.create<arith::AddIOp>(t.loc, base, lane);
+  auto maskType = type(Axis::Owner, t.b.getI1Type());
+  if (pairedLive)
+    position = t.like(position, type(Axis::Owner, position.getType()));
+  auto cmp = [&](arith::CmpIPredicate pred, Value bound) -> Value {
+    return t.b.create<arith::CmpIOp>(
+        t.loc, pred, position, t.like(bound, position.getType()));
+  };
+  Value lower = cmp(arith::CmpIPredicate::sge, panelLower);
+  Value upper = cmp(arith::CmpIPredicate::slt, panelUpper);
+  Value member = t.b.create<arith::AndIOp>(t.loc, lower, upper);
+  if (pairedLive)
+    return t.b.create<arith::AndIOp>(t.loc, member, active);
+  return t.like(member, maskType);
+}
+
 Value StripProjection::panelDomain(Value first, Value limit, Value lower,
                                    Value upper, bool uniformTokens) {
   Value lanes = t.lanes(width);
@@ -138,6 +158,8 @@ Value StripProjection::panelDomain(Value first, Value limit, Value lower,
     inside = t.like(one, type(Axis::Member, t.b.getI1Type()));
     return indices;
   }
+  panelLower = uniformTokens ? first : lower;
+  panelUpper = uniformTokens ? limit : upper;
   inside = intersect(lowerBound(indices, t.like(first, indices.getType())),
                      upperBound(indices, t.like(limit, indices.getType())));
   if (uniformTokens)
