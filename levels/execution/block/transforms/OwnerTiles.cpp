@@ -1,5 +1,6 @@
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "OwnerTiles.h"
+#include "StripContraction.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/execution/block/ir/BucketRanges.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
@@ -2473,6 +2474,7 @@ LogicalResult OwnerTiles::build() {
   }
   lowerBody(space.getRegion(0).front(), outer, active);
   if(projectionFailed)return failure();
+  orientSmallStripDots(*this);
   op("end");
   IRRewriter rw(fn.getContext());
   for (auto strip : memberStrips)

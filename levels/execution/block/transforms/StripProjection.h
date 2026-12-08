@@ -22,7 +22,6 @@ struct StripProjection {
   Operation *destination = nullptr;
   Value base, pairedLive;
   bool singleOwner = false;
-  bool memberFirst = false;
   bool full = false;
   bool repairMaskedNaN = false;
   const llvm::DenseSet<Value> *shared = nullptr;
@@ -44,7 +43,6 @@ struct StripProjection {
   int64_t payload(Value result) const;
   void setInsertionPoint(Operation *op);
   bool handles(Operation *op) const;
-  int memberAxis() const { return memberFirst ? 0 : 1; }
 };
 
 void populateStripProjection(RewritePatternSet &, StripProjection &);

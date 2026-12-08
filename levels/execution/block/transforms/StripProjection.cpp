@@ -39,14 +39,10 @@ Type StripProjection::type(Axis axis, Type element, int64_t payload) {
   if (element.isIndex())
     element = t.b.getI64Type();
   SmallVector<int64_t, 3> shape;
-  if (axis == Axis::Both && memberFirst)
-    shape = {width, t.rows};
-  else {
-    if (axis == Axis::Owner || axis == Axis::Both)
-      shape.push_back(t.rows);
-    if (axis == Axis::Member || axis == Axis::Both)
-      shape.push_back(width);
-  }
+  if (axis == Axis::Owner || axis == Axis::Both)
+    shape.push_back(t.rows);
+  if (axis == Axis::Member || axis == Axis::Both)
+    shape.push_back(width);
   if (payload)
     shape.push_back(payload);
   return t.shaped(shape, element);
@@ -59,7 +55,7 @@ Axis StripProjection::join(Axis a, Axis b) {
 Value StripProjection::expand(Fragment x, Axis axis, int64_t payload) {
   int dim = payload && x.axis == Axis::Scalar ? 1 : 0;
   if (axis == Axis::Both)
-    dim = x.axis == Axis::Member ? memberAxis() : 1 - memberAxis();
+    dim = x.axis == Axis::Member ? 1 : 0;
   return t.broadcast(x.value, type(axis, t.elem(x.value.getType()), payload), dim);
 }
 void StripProjection::replace(Operation *op, Value value, Axis axis,
@@ -98,7 +94,7 @@ Value StripProjection::address(Value base, ValueRange indices, Axis axis,
     if (x.axis == Axis::Scalar)
       dim = -1;
     else if (axis == Axis::Both && x.axis == Axis::Member)
-      dim = memberAxis();
+      dim = 1;
     projection.push_back(flat ? 0 : dim);
   }
   return t.address(base, coords, projection);
@@ -160,7 +156,7 @@ Value StripProjection::panelDomain(Value first, Value limit, Value lower,
   pairedLive = intersect(intersect(pairedLive, across(inside, Axis::Member)),
                          across(active, Axis::Owner));
   if (repairMaskedNaN)
-    inside = t.reduce(pairedLive, "max", 1 - memberAxis());
+    inside = t.reduce(pairedLive, "max", 0);
   return indices;
 }
 int64_t StripProjection::payload(Value result) const {
