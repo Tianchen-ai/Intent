@@ -44,6 +44,7 @@ struct StripProjection {
   Value expand(Fragment fragment, Axis axis, int64_t payload = 0);
   Value address(Value base, ValueRange indices, Axis axis, bool &flat);
   Value mask(Axis axis);
+  Value mask(Axis axis, Value condition);
   Value panelLaneMask(Value lane);
   Value panelDomain(Value first, Value end, Value lower, Value upper,
                     bool uniformTokens);
@@ -58,6 +59,8 @@ struct StripProjection {
 
 void populateStripProjection(RewritePatternSet &, StripProjection &);
 void populateStripAtomics(RewritePatternSet &, StripProjection &);
+LogicalResult projectStripAtomic(StripProjection &, memref::AtomicRMWOp,
+                                 Value condition);
 void populateShiftDivision(RewritePatternSet &, StripProjection &);
 LogicalResult formAtomicFolds(func::FuncOp, const compilerinfra::TargetProfile &,
                               bool early);

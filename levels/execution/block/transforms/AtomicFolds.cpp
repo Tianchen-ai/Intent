@@ -1,4 +1,5 @@
 #include "IndexedCarries.h"
+#include "OwnerPredication.h"
 #include "StripProjection.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
@@ -132,36 +133,46 @@ struct ProjectAtomicUpdate : OpRewritePattern<memref::AtomicRMWOp> {
       : OpRewritePattern(ctx), s(strip) {}
   LogicalResult matchAndRewrite(memref::AtomicRMWOp op,
                                 PatternRewriter &rw) const override {
-    auto &t = s.t;
-    OpBuilder::InsertionGuard guard(t.b);
-    auto branch = dyn_cast<scf::IfOp>(op->getParentOp());
-    s.setInsertionPoint(branch ? branch.getOperation() : op.getOperation());
-    Axis domain = Axis::Both;
-    bool flat = false;
-    Value address = s.address(op.getMemref(), op.getIndices(), domain, flat);
-    Value active = s.mask(domain);
-    Value val = s.expand(s.get(op.getValue()), domain);
-    if (branch)
-      active = t.b.create<arith::AndIOp>(op.getLoc(), active,
-                                        s.expand(s.get(branch.getCondition()), domain));
-    if (flat) {
-      val = t.reshapeTile(val, {t.rows * s.width});
-      active = t.reshapeTile(active, {t.rows * s.width});
-    } else {
-      address = t.broadcast(address, s.type(domain, t.b.getI64Type()), 1);
-    }
-    auto atomic = t.b.create<iblock::TileAtomicAdd>(
-        op.getLoc(), op.getMemref(), address, val, active,
-        t.b.getStringAttr("relaxed"));
-    if (op.getKind() == arith::AtomicRMWKind::addf)
-      atomic->setAttr("fastmath", arith::FastMathFlagsAttr::get(
-          t.b.getContext(), arith::FastMathFlags::reassoc));
+    if (!s.handles(op) ||
+        guardedOwnerEffect(dyn_cast<scf::IfOp>(op->getParentOp())) == op)
+      return failure();
+    OpBuilder::InsertionGuard guard(s.t.b);
+    s.setInsertionPoint(op);
+    if (failed(projectStripAtomic(s, op, {})))
+      return failure();
     rw.eraseOp(op);
     return success();
   }
   StripProjection &s;
 };
 } // namespace
+
+LogicalResult projectStripAtomic(StripProjection &s, memref::AtomicRMWOp op,
+                                 Value condition) {
+  if (!op->use_empty() ||
+      (op.getKind() != arith::AtomicRMWKind::addi &&
+       op.getKind() != arith::AtomicRMWKind::addf))
+    return failure();
+  auto &t = s.t;
+  Axis domain = Axis::Both;
+  bool flat = false;
+  Value address = s.address(op.getMemref(), op.getIndices(), domain, flat);
+  Value active = condition ? s.mask(domain, condition) : s.mask(domain);
+  Value val = s.expand(s.get(op.getValue()), domain);
+  if (flat) {
+    val = t.reshapeTile(val, {t.rows * s.width});
+    active = t.reshapeTile(active, {t.rows * s.width});
+  } else {
+    address = t.broadcast(address, s.type(domain, t.b.getI64Type()), 1);
+  }
+  auto atomic = t.b.create<iblock::TileAtomicAdd>(
+      op.getLoc(), op.getMemref(), address, val, active,
+      t.b.getStringAttr("relaxed"));
+  if (op.getKind() == arith::AtomicRMWKind::addf)
+    atomic->setAttr("fastmath", arith::FastMathFlagsAttr::get(
+        t.b.getContext(), arith::FastMathFlags::reassoc));
+  return success();
+}
 
 LogicalResult formAtomicFolds(func::FuncOp fn,
                               const compilerinfra::TargetProfile &profile,

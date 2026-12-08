@@ -29,7 +29,6 @@ private:
   LogicalResult normalizeWhile(scf::WhileOp loop, Value predicate);
   LogicalResult guard(Operation &op, Value predicate);
   Value activeOwners();
-  Value intersection(Location loc, Value lhs, Value rhs);
   Value literal(Location loc, Type type, int64_t value);
 
   IRRewriter rw;
@@ -49,10 +48,6 @@ Value OwnerPredication::activeOwners() {
     active = rw.create<iblock::OwnerActive>(space.getLoc(), rw.getI1Type());
   }
   return active;
-}
-
-Value OwnerPredication::intersection(Location loc, Value lhs, Value rhs) {
-  return lhs ? Value(rw.create<arith::AndIOp>(loc, lhs, rhs)) : rhs;
 }
 
 LogicalResult OwnerPredication::run() {
@@ -79,18 +74,15 @@ LogicalResult OwnerPredication::normalize(Block &body, Value predicate) {
   for (Operation &op : llvm::make_early_inc_range(body.without_terminator())) {
     rw.setInsertionPoint(&op);
     if (auto loop = dyn_cast<scf::ForOp>(op)) {
-      // The strip projection owns the point region and its lane mask.
-      if (isOwnerStrip(op) && !predicate)
-        continue;
-      if (isOwnerStrip(op))
-        return loop.emitOpError("owner strip requires a uniform enclosing path");
       if (failed(normalizeFor(loop, predicate)))
         return failure();
     } else if (auto loop = dyn_cast<scf::WhileOp>(op)) {
       if (failed(normalizeWhile(loop, predicate)))
         return failure();
     } else if (auto branch = dyn_cast<scf::IfOp>(op)) {
-      if (divergent.contains(branch)) {
+      if (branch->hasAttr(ownerEffectGuard))
+        continue;
+      if (divergent.contains(branch) || (predicate && guardedOwnerEffect(branch))) {
         if (failed(convertIf(branch, predicate)))
           return failure();
       } else if (failed(normalize(*branch.thenBlock(), predicate)) ||
@@ -108,12 +100,12 @@ LogicalResult OwnerPredication::normalize(Block &body, Value predicate) {
 LogicalResult OwnerPredication::convertIf(scf::IfOp branch, Value enclosing) {
   Location loc = branch.getLoc();
   Value cond = branch.getCondition();
-  Value positive = intersection(loc, enclosing, cond);
+  Value positive = intersectOwnerMasks(rw, loc, enclosing, cond);
   Value negative;
   if (!branch.getElseRegion().empty()) {
     Value complement =
         rw.create<arith::XOrIOp>(loc, cond, literal(loc, rw.getI1Type(), 1));
-    negative = intersection(loc, enclosing, complement);
+    negative = intersectOwnerMasks(rw, loc, enclosing, complement);
   }
   auto lift = [&](Block *body, Value predicate,
                   SmallVectorImpl<Value> &results) {
@@ -137,7 +129,9 @@ LogicalResult OwnerPredication::convertIf(scf::IfOp branch, Value enclosing) {
 }
 
 LogicalResult OwnerPredication::normalizeFor(scf::ForOp loop, Value predicate) {
-  if (!divergent.contains(loop))
+  // The contribution projection already masks its varying interval using
+  // the chosen panel geometry. Propagate enclosing predicates into the body.
+  if (!divergent.contains(loop) || loop->hasAttr("block.contribution_width"))
     return normalize(*loop.getBody(), predicate);
   Location loc = loop.getLoc();
   Value lower = loop.getLowerBound(), upper = loop.getUpperBound();
@@ -146,10 +140,10 @@ LogicalResult OwnerPredication::normalizeFor(scf::ForOp loop, Value predicate) {
   // The source scf.for contract requires a positive stride.
   Type indexType = lower.getType();
   Value zero = literal(loc, indexType, 0), one = literal(loc, indexType, 1);
-  Value domain = intersection(loc, predicate, activeOwners());
+  Value domain = intersectOwnerMasks(rw, loc, predicate, activeOwners());
   Value nonempty =
       rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lower, upper);
-  Value entered = intersection(loc, domain, nonempty);
+  Value entered = intersectOwnerMasks(rw, loc, domain, nonempty);
   Value span = rw.create<arith::SubIOp>(loc, upper, lower);
   span = rw.create<arith::SelectOp>(loc, entered, span, zero);
   Value count = span;
@@ -207,8 +201,8 @@ LogicalResult OwnerPredication::normalizeWhile(scf::WhileOp loop,
     return loop.emitOpError("expected a loop-carried owner condition");
 
   Location loc = loop.getLoc();
-  Value domain = intersection(loc, predicate, activeOwners());
-  Value live = intersection(loc, domain, loop.getInits().front());
+  Value domain = intersectOwnerMasks(rw, loc, predicate, activeOwners());
+  Value live = intersectOwnerMasks(rw, loc, domain, loop.getInits().front());
   Value any = rw.create<iblock::OwnerMax>(loc, rw.getI1Type(), live);
   SmallVector<Value> initial{any, live};
   llvm::append_range(initial, loop.getInits().drop_front());
@@ -225,7 +219,7 @@ LogicalResult OwnerPredication::normalizeWhile(scf::WhileOp loop,
     return failure();
   auto yield = cast<scf::YieldOp>(after->getTerminator());
   rw.setInsertionPoint(yield);
-  Value nextLive = intersection(loc, live, yield.getOperand(0));
+  Value nextLive = intersectOwnerMasks(rw, loc, live, yield.getOperand(0));
   SmallVector<Value> next{
       rw.create<iblock::OwnerMax>(loc, rw.getI1Type(), nextLive), nextLive};
   for (auto [result, carry] :
@@ -287,6 +281,28 @@ LogicalResult OwnerPredication::guard(Operation &op, Value predicate) {
 }
 
 } // namespace
+
+Value intersectOwnerMasks(OpBuilder &builder, Location loc, Value lhs,
+                          Value rhs) {
+  if (!lhs || lhs == rhs)
+    return rhs;
+  if (!rhs)
+    return lhs;
+  return builder.create<arith::AndIOp>(loc, lhs, rhs);
+}
+
+Operation *guardedOwnerEffect(scf::IfOp branch) {
+  if (!branch || !llvm::hasSingleElement(branch.thenBlock()->without_terminator()))
+    return nullptr;
+  Operation &effect = branch.thenBlock()->front();
+  if (!isa<memref::LoadOp, memref::StoreOp, kir::OwnerSlice,
+           memref::AtomicRMWOp, kir::OwnerAtomicAccess>(effect))
+    return nullptr;
+  if (branch->hasAttr(ownerEffectGuard) ||
+      (branch.getElseRegion().empty() && effect.use_empty()))
+    return &effect;
+  return nullptr;
+}
 
 LogicalResult normalizeOwnerControl(Operation &space) {
   return OwnerPredication(space).run();

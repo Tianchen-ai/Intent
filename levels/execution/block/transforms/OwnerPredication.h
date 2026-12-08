@@ -1,11 +1,14 @@
 #pragma once
 
-#include "mlir/IR/Operation.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 
 namespace intentdsl::block {
 
 inline constexpr llvm::StringLiteral ownerEffectGuard = "block.owner_effect_guard";
 
 mlir::LogicalResult normalizeOwnerControl(mlir::Operation &space);
+mlir::Operation *guardedOwnerEffect(mlir::scf::IfOp branch);
+mlir::Value intersectOwnerMasks(mlir::OpBuilder &builder, mlir::Location loc,
+                                mlir::Value lhs, mlir::Value rhs);
 
 } // namespace intentdsl::block

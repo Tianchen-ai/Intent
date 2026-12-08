@@ -1,4 +1,5 @@
 #include "OwnerTiles.h"
+#include "OwnerPredication.h"
 #include "IndexedCarries.h"
 #include "StripPrefix.h"
 #include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
@@ -54,22 +55,21 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
   SmallVector<memref::AtomicRMWOp, 4> atomics;
   std::function<bool(Block &, bool)> checkBlock = [&](Block &blk,
                                                       bool top) -> bool {
-    for (Operation &inst : blk.without_terminator()) {
-      if (auto br = dyn_cast<scf::IfOp>(inst)) {
-        if (top && !br.getNumResults() && br.getElseRegion().empty() &&
-            !br.thenBlock()->getOps<memref::AtomicRMWOp>().empty() &&
-            checkBlock(*br.thenBlock(), false))
-          continue;
+    for (Operation &site : blk.without_terminator()) {
+      auto br = dyn_cast<scf::IfOp>(site);
+      Operation *guarded = guardedOwnerEffect(br);
+      if (br && !guarded) {
         if (br.getNumResults() == 0 || br.getElseRegion().empty() ||
             !checkBlock(*br.thenBlock(), false) ||
             !checkBlock(*br.elseBlock(), false))
           return false;
         continue;
       }
+      Operation &inst = guarded ? *guarded : site;
       if (inst.getNumRegions() != 0)
         return false;
       if (auto ld = dyn_cast<memref::LoadOp>(inst)) {
-        if (!top)
+        if (!top && !guarded)
           return false;
         auto arg = dyn_cast<BlockArgument>(ld.getMemRef());
         if (!arg || arg.getOwner() != &fn.front())
@@ -187,8 +187,12 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
         return false;
       if (*sg == *lg) {
         if (stores[i].getMemRef() != ld.getMemRef() ||
-            stores[i].getIndices() != ld.getIndices() ||
-            !ld->isBeforeInBlock(stores[i]))
+            stores[i].getIndices() != ld.getIndices())
+          return false;
+        Operation *readSite = loop.getBody()->findAncestorOpInBlock(*ld);
+        Operation *writeSite =
+            loop.getBody()->findAncestorOpInBlock(*stores[i]);
+        if (!readSite || !writeSite || !readSite->isBeforeInBlock(writeSite))
           return false;
       }
     }

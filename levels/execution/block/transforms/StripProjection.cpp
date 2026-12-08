@@ -1,5 +1,6 @@
 #include "StripProjection.h"
 #include "IndexedCarries.h"
+#include "OwnerPredication.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 
 namespace intentdsl::block {
@@ -128,6 +129,13 @@ Value StripProjection::mask(Axis axis) {
                                    t.like(members, ty));
 }
 
+Value StripProjection::mask(Axis axis, Value condition) {
+  auto predicate = get(condition);
+  if (singleOwner && memberPayload)
+    predicate = uniform(predicate);
+  return intersectOwnerMasks(t.b, t.loc, mask(axis), expand(predicate, axis));
+}
+
 Value StripProjection::panelLaneMask(Value lane) {
   // Project the range comparisons to one member before forming the mask.
   // The per-owner bounds and activity still apply to nonuniform panels.
@@ -205,57 +213,93 @@ bool StripProjection::handles(Operation *op) const {
 }
 
 namespace {
+template <class Op>
+std::optional<Fragment> projectMemberAccess(StripProjection &s, Op op,
+                                           Value condition) {
+  Axis axis = s.base ? Axis::Member : Axis::Scalar;
+  if (!s.base)
+    for (Value v : op.getIndices())
+      axis = s.join(axis, s.get(v).axis);
+  if constexpr (std::is_same_v<Op, memref::StoreOp>)
+    axis = Axis::Both;
+  if (condition)
+    axis = s.join(axis, s.get(condition).axis);
+  if (s.singleOwner && s.memberPayload) {
+    if (axis == Axis::Both)
+      axis = Axis::Member;
+    else if (axis == Axis::Owner)
+      axis = Axis::Scalar;
+  }
+  bool flat = false;
+  Value addr = s.address(op.getMemRef(), op.getIndices(), axis, flat);
+  bool allActive = s.memberPayload && s.t.exactOwners &&
+                   s.active == s.t.active && !s.inside && !s.base;
+  if (!flat && (condition || std::is_same_v<Op, memref::StoreOp>))
+    addr = s.t.broadcast(addr, s.type(axis, s.t.b.getI64Type()), condition ? 0 : 1);
+  constexpr bool isStore = std::is_same_v<Op, memref::StoreOp>;
+  Value valid = condition ? s.mask(axis, condition)
+                          : allActive || (!isStore && s.full) ? Value()
+                                                              : s.mask(axis);
+  if (flat && valid)
+    valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
+  if constexpr (isStore) {
+    auto value = s.expand(s.get(op.getValue()), axis);
+    if (flat)
+      value = s.t.reshapeTile(value, {s.t.rows * s.width});
+    s.t.write(op.getMemRef(), addr, value, valid);
+    return std::nullopt;
+  } else {
+    Value value = s.t.read(op.getMemRef(), addr, valid);
+    if (flat)
+      value = s.t.reshapeTile(value, {s.t.rows, s.width});
+    if (s.singleOwner && axis == Axis::Both)
+      return Fragment{s.t.reshapeTile(value, {s.width}), Axis::Member};
+    return Fragment{value, axis};
+  }
+}
+
 template <class Op> struct MemberAccess : OpRewritePattern<Op> {
   MemberAccess(MLIRContext *ctx, StripProjection &tile)
       : OpRewritePattern<Op>(ctx), s(tile) {}
   LogicalResult matchAndRewrite(Op op, PatternRewriter &rw) const override {
-    if (!s.handles(op))
+    if (!s.handles(op) ||
+        guardedOwnerEffect(dyn_cast<scf::IfOp>(op->getParentOp())) == op)
       return failure();
     OpBuilder::InsertionGuard guard(s.t.b);
     s.setInsertionPoint(op);
-    Axis axis = s.base ? Axis::Member : Axis::Scalar;
-    if (!s.base)
-      for (Value v : op.getIndices())
-        axis = s.join(axis, s.get(v).axis);
-    if constexpr (std::is_same_v<Op, memref::StoreOp>)
-      axis = Axis::Both;
-    if (s.singleOwner && s.memberPayload) {
-      if (axis == Axis::Both)
-        axis = Axis::Member;
-      else if (axis == Axis::Owner)
-        axis = Axis::Scalar;
-    }
-    bool flat = false;
-    Value addr = s.address(op.getMemRef(), op.getIndices(), axis, flat);
-    bool allActive = s.memberPayload && s.t.exactOwners &&
-                     s.active == s.t.active && !s.inside && !s.base;
-    // A store broadcasts its owner coordinate even when the address has only
-    // a member axis (the dependence proof excluded cross-owner conflicts).
-    if constexpr (std::is_same_v<Op, memref::StoreOp>) {
-      Value valid = allActive ? Value() : s.mask(axis);
-      auto value = s.expand(s.get(op.getValue()), axis);
-      if (addr.getType() != s.type(axis, s.t.b.getI64Type()) && !flat)
-        addr = s.t.broadcast(addr, s.type(axis, s.t.b.getI64Type()), 1);
-      if (flat) {
-        if (valid)
-          valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
-        value = s.t.reshapeTile(value, {s.t.rows * s.width});
-      }
-      s.t.write(op.getMemRef(), addr, value, valid);
+    if (auto result = projectMemberAccess(s, op, {}))
+      s.replace(op, result->value, result->axis, rw);
+    else
       rw.eraseOp(op);
-    } else {
-      Value valid = s.full || allActive ? Value() : s.mask(axis);
-      if (flat && valid)
-        valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
-      Value value = s.t.read(op.getMemRef(), addr, valid);
-      if (flat)
-        value = s.t.reshapeTile(value, {s.t.rows, s.width});
-      if (s.singleOwner && axis == Axis::Both) {
-        value = s.t.reshapeTile(value, {s.width});
-        axis = Axis::Member;
-      }
-      s.replace(op, value, axis, rw);
+    return success();
+  }
+  StripProjection &s;
+};
+struct MemberGuard : OpRewritePattern<scf::IfOp> {
+  MemberGuard(MLIRContext *ctx, StripProjection &s)
+      : OpRewritePattern(ctx, /*benefit=*/2), s(s) {}
+  LogicalResult matchAndRewrite(scf::IfOp branch,
+                                PatternRewriter &rw) const override {
+    auto *effect = guardedOwnerEffect(branch);
+    if (!effect || !s.handles(branch))
+      return failure();
+    OpBuilder::InsertionGuard guard(s.t.b);
+    s.setInsertionPoint(branch);
+    Value condition = branch.getCondition();
+    if (auto load = dyn_cast<memref::LoadOp>(effect)) {
+      auto result = *projectMemberAccess(s, load, condition);
+      s.replace(branch, result.value, result.axis, rw);
+      return success();
     }
+    if (auto store = dyn_cast<memref::StoreOp>(effect))
+      (void)projectMemberAccess(s, store, condition);
+    else if (auto atomic = dyn_cast<memref::AtomicRMWOp>(effect)) {
+      if (failed(projectStripAtomic(s, atomic, condition)))
+        return failure();
+    } else {
+      return failure();
+    }
+    rw.eraseOp(branch);
     return success();
   }
   StripProjection &s;
@@ -309,7 +353,7 @@ struct MemberSelect : OpRewritePattern<scf::IfOp> {
       : OpRewritePattern(ctx), s(s) {}
   LogicalResult matchAndRewrite(scf::IfOp op,
                                 PatternRewriter &rw) const override {
-    if (!s.handles(op))
+    if (!s.handles(op) || guardedOwnerEffect(op))
       return failure();
     if (!op.getNumResults()) {
       if (!op.getElseRegion().empty() ||
@@ -444,7 +488,7 @@ void populateStripProjection(RewritePatternSet &patterns, StripProjection &s) {
   populateStripAtomics(patterns, s);
   populateShiftDivision(patterns, s);
   patterns.add<MemberAccess<memref::LoadOp>, MemberAccess<memref::StoreOp>,
-               MemberMath, MemberSelect, MemberConstant>(patterns.getContext(),
+               MemberMath, MemberGuard, MemberSelect, MemberConstant>(patterns.getContext(),
                                                          s);
   if (s.memberPayload)
     patterns.add<StripSplat>(patterns.getContext(), s);
