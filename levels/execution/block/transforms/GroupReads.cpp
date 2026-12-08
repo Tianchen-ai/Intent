@@ -25,6 +25,10 @@ bool canGroupReads(Operation *o, const compilerinfra::TargetProfile &p,
   if (!llvm::hasSingleElement(loops))
     return false;
   auto loop = *loops.begin();
+  // Grouping unrolls the carry into a serial chain. A reassociable fold
+  // requires the yielded combiner to consume its own region iter argument.
+  if (loop->hasAttr("kir.reassociate"))
+    return false;
   auto d = loop.getUpperBound().getDefiningOp<memref::DimOp>();
   if (!matchPattern(loop.getLowerBound(), m_Zero()) ||
       !matchPattern(loop.getStep(), m_One()) ||
