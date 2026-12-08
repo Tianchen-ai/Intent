@@ -2390,15 +2390,15 @@ struct OrderedLowerer {
         continue;
       }
 
-      bool scalarUniform =
+      bool uniformResult =
           lanes.size() > 1 && op.getNumResults() == 1 &&
-          !isa<ShapedType>(op.getResult(0).getType()) &&
+          !isa<TensorType>(op.getResult(0).getType()) &&
           (isMemoryEffectFree(&op) || isa<memref::LoadOp>(op)) &&
           !op.getOperands().empty() &&
           llvm::all_of(op.getOperands(),
                        [&](Value opr) { return isLaneUniformVal(opr, lanes); });
       for (size_t l = 0; l < lanes.size(); ++l) {
-        if (l > 0 && (op.hasAttr("cpu.owner_common") || scalarUniform ||
+        if (l > 0 && (op.hasAttr("cpu.owner_common") || uniformResult ||
                       isa<arith::ConstantOp, arith::ConstantIndexOp>(op))) {
           if (op.getNumResults() == 1 && isWideVal(op.getResult(0))) {
             if (wideViews[0].count(op.getResult(0)))

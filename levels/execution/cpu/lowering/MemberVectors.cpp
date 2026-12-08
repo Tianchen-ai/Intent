@@ -372,9 +372,11 @@ struct ProjectTransfer : OpRewritePattern<MemoryOp> {
     if constexpr (std::is_same_v<MemoryOp, memref::LoadOp>) {
       Type element = op.getResult().getType();
       Value pad = rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(element));
-      Value out = rw.create<vector::TransferReadOp>(
+      auto out = rw.create<vector::TransferReadOp>(
           loc, projection.type(element), mem, idx, map, pad, projection.mask,
           inBounds);
+      if (auto common = op->getAttr("cpu.owner_common"))
+        out->setAttr("cpu.owner_common", common);
       projection.vectors[op.getResult()] = out;
     } else {
       Value value = projection.vectorize(rw, loc, op.getValue());

@@ -2996,22 +2996,26 @@ struct OrderedLowerer {
       bool isCommonQuotient = isa<arith::FloorDivSIOp>(op) &&
                               op.hasAttr("cpu.owner_common") &&
                               activeLanes == batch;
-      bool scalarArithmetic =
-          (op.getName().getDialectNamespace() == "arith" ||
-           op.getName().getDialectNamespace() == "math") &&
+      StringRef dialect = op.getName().getDialectNamespace();
+      bool localArithmetic =
+          (dialect == "arith" || dialect == "math" || dialect == "vector") &&
           isMemoryEffectFree(&op) && op.getNumResults() == 1 &&
-          !isa<ShapedType>(op.getResult(0).getType());
+          !isa<TensorType>(op.getResult(0).getType());
       bool emitOnce = activeLanes > 1 &&
-                      (isCommonQuotient || ((op.hasAttr("cpu.owner_common") || scalarArithmetic) &&
+                      (isCommonQuotient || ((op.hasAttr("cpu.owner_common") || localArithmetic) &&
                                             operandsUniform(op, laneStart, activeLanes)));
       int64_t count = emitOnce ? 1 : activeLanes;
       for (int64_t stepIdx = 0; stepIdx < count; ++stepIdx) {
         int64_t l = laneStart + stepIdx;
         auto val = [&](unsigned i) { return lanes[l].at(op.getOperand(i)); };
         TaskTerm res;
-        if (op.getName().getDialectNamespace() == "vector") {
+        if (dialect == "vector") {
           if (failed(cloneLocal(op, l)))
             return failure();
+          if (emitOnce)
+            for (int64_t k = 1; k < activeLanes; ++k)
+              for (Value v : op.getResults())
+                lanes[l + k][v] = lanes[l].at(v);
           continue;
         } else if (kind == "slice_read") {
           std::string vTy = vectorType(op.getResult(0));
