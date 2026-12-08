@@ -227,26 +227,27 @@ template <class Op> struct MemberAccess : OpRewritePattern<Op> {
     }
     bool flat = false;
     Value addr = s.address(op.getMemRef(), op.getIndices(), axis, flat);
-    Value valid = s.mask(axis);
     bool allActive = s.memberPayload && s.t.exactOwners &&
                      s.active == s.t.active && !s.inside && !s.base;
     // A store broadcasts its owner coordinate even when the address has only
     // a member axis (the dependence proof excluded cross-owner conflicts).
     if constexpr (std::is_same_v<Op, memref::StoreOp>) {
+      Value valid = allActive ? Value() : s.mask(axis);
       auto value = s.expand(s.get(op.getValue()), axis);
       if (addr.getType() != s.type(axis, s.t.b.getI64Type()) && !flat)
         addr = s.t.broadcast(addr, s.type(axis, s.t.b.getI64Type()), 1);
       if (flat) {
-        valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
+        if (valid)
+          valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
         value = s.t.reshapeTile(value, {s.t.rows * s.width});
       }
-      s.t.write(op.getMemRef(), addr, value, allActive ? Value() : valid);
+      s.t.write(op.getMemRef(), addr, value, valid);
       rw.eraseOp(op);
     } else {
-      if (flat)
+      Value valid = s.full || allActive ? Value() : s.mask(axis);
+      if (flat && valid)
         valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
-      Value value = s.t.read(op.getMemRef(), addr,
-                             s.full || allActive ? Value() : valid);
+      Value value = s.t.read(op.getMemRef(), addr, valid);
       if (flat)
         value = s.t.reshapeTile(value, {s.t.rows, s.width});
       if (s.singleOwner && axis == Axis::Both) {

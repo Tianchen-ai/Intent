@@ -128,8 +128,6 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   auto hi = getConstantIntValue(source.getUpperBound());
   bool full = (s.reduction || indexedMap) && lo && hi && *lo >= 0 && *hi >= *lo &&
               (*hi - *lo) % width == 0;
-  if (indexedMap)
-    s.full = full && exactOwners && s.active == active;
   Value inside;
   if (!full || extreme)
     inside = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, indices,
@@ -139,6 +137,8 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
                      like(b.create<arith::SubIOp>(loc, limit, integer(1)),
                           indices.getType()));
   s.inside = inside;
+  if (indexedMap)
+    s.full = !inside && exactOwners && s.active == active;
   domain.getRegion().takeBody(source.getRegion());
   Block &points = *domain.getBody();
   s.placements[points.getArgument(0)] = {indices, Axis::Member};

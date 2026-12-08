@@ -531,6 +531,7 @@ void orderedCost(Unit &u) {
                 double latencyHide = std::min<double>(
                     2.0, std::max<double>(1.0, activeCtas / sms));
                 bool hasNativeGather = caps && caps->nativeTileGather;
+                bool uniformExtract = caps && caps->nativeUniformColumnExtract;
                 // Without native tile gather, each step reduces a full [w, K]
                 // tile per CTA; fewer CTAs halve both reduction barriers and
                 // shared column loads. With native gather, extra resident CTAs
@@ -540,6 +541,13 @@ void orderedCost(Unit &u) {
                                             : (1.0 + 4.0 / double(std::max<int64_t>(1, w))) /
                                                   std::sqrt(latencyHide);
                 waves = std::ceil(blocks / sms);
+                if (uniformExtract) {
+                  // A uniform column extract bypasses the full-tile masked
+                  // reduction. Resident blocks can overlap the serial steps,
+                  // while a grid smaller than the device leaves SMs idle.
+                  waves = std::ceil(blocks / concurrentBlocks);
+                  reduceOverhead = 1.0 / (latencyHide * std::min(1.0, blocks / sms));
+                }
                 e.terms["issue_waves"] = {waves, "count"};
                 dependency *=
                     std::max<double>(1.0, double(carryExtent) / 64.0) *

@@ -224,6 +224,13 @@ TerminalPrinter cutilePrinter() {
     return "ct.broadcast_to(ct.reshape(" + extracted + "," + unitShape + ")," +
            dims(outTy) + ")";
   });
+  localExpr("ct_src.extract_column", [](const LocalOpView &v) {
+    auto rows = cast<RankedTensorType>(v.resultType(0)).getDimSize(0);
+    auto extent = std::to_string(rows);
+    return ("ct.reshape(ct.extract(" + v.operand(0) + ",(0,ct.astype(" +
+            v.operand(1) + ",ct.int32)),shape=(" + extent + ",1)),(" + extent +
+            ",))").str();
+  });
   localExpr("ct_src.rect_read", [](const LocalOpView &v) {
     auto coords = llvm::join(llvm::drop_begin(v.operands()), ",");
     auto latency = v.attrOfType<IntegerAttr>("latency");

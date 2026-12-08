@@ -37,6 +37,8 @@ struct OwnerAccess {
                        llvm::SmallVectorImpl<mlir::Value> &slices) = nullptr;
   int64_t scatterPanelWidth = 0;
   mlir::Value (*sortKeys)(Tiles &, mlir::Value) = nullptr;
+  mlir::Value (*extractColumn)(Tiles &, mlir::Value tile,
+                               mlir::Value uniformIndex) = nullptr;
 };
 void expandOwnerPrograms(mlir::OpPassManager &, llvm::StringRef unit,
                          OwnerAccess access, const OwnerMachine *);

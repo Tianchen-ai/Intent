@@ -110,13 +110,16 @@ LogicalResult OwnerTiles::projectScalarMap(ArrayRef<Operation *> sites,
   };
   auto extract = [&](tensor::ExtractOp op, PatternRewriter &rw) {
     Value tile = at(op.getTensor(), env);
+    Value index = at(op.getIndices().front(), env);
+    if (access.extractColumn && !isa<ShapedType>(index.getType()))
+      return publish(*op, access.extractColumn(*this, tile, index), rw);
     if (access.nativeTileGather) {
-      Value key = castElement(at(op.getIndices().front(), env), b.getI32Type());
+      Value key = castElement(index, b.getI32Type());
       key = broadcast(key, shaped({rows}, b.getI32Type()));
       auto gathered = tileGather(tile, reshapeTile(key, {rows, 1}), 1);
       return publish(*op, reshapeTile(gathered, {rows}), rw);
     }
-    Value match = cell(tile, at(op.getIndices().front(), env));
+    Value match = cell(tile, index);
     Type elemType = elem(tile.getType());
     auto ty = cast<RankedTensorType>(tile.getType()).clone(b.getI32Type());
     Value bits = elemType.isF32() ? Value(b.create<arith::BitcastOp>(loc, ty, tile))

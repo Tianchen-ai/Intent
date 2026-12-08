@@ -1,8 +1,16 @@
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/levels/execution/block/ir/TileBuilder.h"
+#include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
 using intentdsl::block::Tiles;
@@ -460,6 +468,12 @@ nativeOwnerViews(const intentdsl::block::OwnerMachine *om) {
           /*minMmaRows=*/om ? om->operandGroupRows : 0,
           groupedPanel,
           /*scatterPanelWidth=*/om ? om->scatterPanelWidth : 0,
-          sortKeys};
+          sortKeys,
+          [](Tiles &t, Value tile, Value column) -> Value {
+            auto type = cast<RankedTensorType>(tile.getType());
+            return t.b.create<intentdsl::cutile::ExtractColumn>(
+                t.loc, t.shaped({type.getDimSize(0)}, type.getElementType()),
+                tile, column);
+          }};
 }
 } // namespace CI_UNIT_NAMESPACE

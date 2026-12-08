@@ -56,7 +56,8 @@ capabilities(const llvm::json::Object &options) {
                   // cuTile's token_order_pass carries the last store token for
                   // a view across iterations and feeds it to the next gather.
                   /*orderedTileMemory=*/true,
-                  /*groupedPanelReads=*/4})))
+                  /*groupedPanelReads=*/4,
+                  /*nativeUniformColumnExtract=*/true})))
     return err;
   std::string cal = options.getString("calibration")
                         .value_or(*architecture == 90 ? "sm90" : "sm120")

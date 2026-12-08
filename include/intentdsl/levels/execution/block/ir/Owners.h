@@ -28,6 +28,7 @@ struct OwnerMachine {
   // Same-view reads and writes within one owner are ordered across strips.
   bool orderedTileMemory = false;
   unsigned groupedPanelReads = 0;
+  bool nativeUniformColumnExtract = false;
   // Preserve the previous owner unroll limits as target code-size budgets.
   unsigned fullUnrollTrips = 16;
   unsigned fullUnrollBodyOps = 48;
