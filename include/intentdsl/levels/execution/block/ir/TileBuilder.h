@@ -120,50 +120,6 @@ struct Tiles {
     if(blockFragments)return fragment::write(b,loc,base,addr,val,mask);
     op("tile_write", args);
   }
-  void atomicAdd(Value base, Value addr, Value val, Value mask = {}) {
-    SmallVector<Value> args{base, addr, val};
-    if (mask)
-      args.push_back(mask);
-    SmallVector<NamedAttribute, 2> attrs{
-        b.getNamedAttr("ci.implementation",
-                       b.getStringAttr((unit + "::tile-atomic-add").str())),
-        b.getNamedAttr("order", b.getStringAttr("relaxed"))};
-    if (isa<FloatType>(elem(val.getType())))
-      attrs.push_back(b.getNamedAttr(
-          "fastmath", arith::FastMathFlagsAttr::get(
-                          b.getContext(), arith::FastMathFlags::reassoc)));
-    op("tile_atomic_add", args, {}, attrs);
-  }
-  Value atomicFetchAdd(Value base, Value addr, Value val, Value mask,
-                       StringRef order, StringRef scope) {
-    SmallVector<Value> args{base, addr, val};
-    if (mask)
-      args.push_back(mask);
-    SmallVector<NamedAttribute, 4> attrs{
-        b.getNamedAttr("order", b.getStringAttr(order)),
-        b.getNamedAttr("scope", b.getStringAttr(scope)),
-        b.getNamedAttr(
-            "ci.implementation",
-            b.getStringAttr((unit + "::tile-atomic-fetch-add").str()))};
-    if (isa<FloatType>(elem(val.getType())))
-      attrs.push_back(b.getNamedAttr(
-          "fastmath", arith::FastMathFlagsAttr::get(
-                          b.getContext(), arith::FastMathFlags::reassoc)));
-    return op("tile_atomic_fetch_add", args, val.getType(), attrs)
-        ->getResult(0);
-  }
-  void atomicXchg(Value base, Value addr, Value val, Value mask,
-                  StringRef order, StringRef scope) {
-    SmallVector<Value> args{base, addr, val};
-    if (mask)
-      args.push_back(mask);
-    SmallVector<NamedAttribute, 3> attrs{
-        b.getNamedAttr("order", b.getStringAttr(order)),
-        b.getNamedAttr("scope", b.getStringAttr(scope)),
-        b.getNamedAttr("ci.implementation",
-                       b.getStringAttr((unit + "::tile-atomic-xchg").str()))};
-    op("tile_atomic_xchg", args, {}, attrs);
-  }
   Value tileGather(Value src, Value indices, int64_t axis) {
     auto sTy = cast<RankedTensorType>(src.getType());
     auto iTy = cast<RankedTensorType>(indices.getType());
@@ -173,15 +129,6 @@ struct Tiles {
                b.getNamedAttr(
                    "ci.implementation",
                    b.getStringAttr((unit + "::tile-gather").str()))})
-        ->getResult(0);
-  }
-  Value tileHistogram(Value keys, Value mask, int64_t bins) {
-    Type outTy = shaped({bins}, b.getI32Type());
-    return op("tile_histogram", {keys, mask}, outTy,
-              {b.getNamedAttr("bins", b.getI64IntegerAttr(bins)),
-               b.getNamedAttr(
-                   "ci.implementation",
-                   b.getStringAttr((unit + "::tile-histogram").str()))})
         ->getResult(0);
   }
   Value reshapeTile(Value val, ArrayRef<int64_t> dims) {

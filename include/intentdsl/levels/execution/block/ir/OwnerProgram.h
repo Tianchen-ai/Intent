@@ -28,7 +28,6 @@ struct OwnerAccess {
   bool scalarBroadcastRead = false;
   bool nativeTileGather = false;
   bool nativeTileHistogram = false;
-  bool blockAtomicMemoryBins = false;
   int64_t minMmaRows = 0;
   bool (*groupedPanel)(Tiles &, mlir::Value view,
                        llvm::ArrayRef<mlir::Value> coords, int64_t panelAxis,
@@ -36,10 +35,6 @@ struct OwnerAccess {
                        int64_t sliceAxis, int64_t sliceWidth, int64_t rows,
                        llvm::SmallVectorImpl<mlir::Value> &slices) = nullptr;
   int64_t scatterPanelWidth = 0;
-  int64_t histogramPanelWidth = 0;
-  int64_t minHistogramPanelWidth = 0;
-  int64_t scatterFragmentElements = 0;
-  int64_t sortPanelWidth = 0;
   mlir::Value (*sortKeys)(Tiles &, mlir::Value) = nullptr;
 };
 void expandOwnerPrograms(mlir::OpPassManager &, llvm::StringRef unit,

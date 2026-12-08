@@ -810,14 +810,9 @@ tritonOwnerViews(const intentdsl::block::OwnerMachine *om) {
           /*scalarBroadcastRead=*/true,
           /*nativeTileGather=*/true,
           /*nativeTileHistogram=*/true,
-          /*blockAtomicMemoryBins=*/false,
           /*minMmaRows=*/0,
           /*groupedPanel=*/nullptr,
           /*scatterPanelWidth=*/om ? om->scatterPanelWidth : 0,
-          /*histogramPanelWidth=*/om ? om->histogramPanelWidth : 0,
-          /*minHistogramPanelWidth=*/om ? om->minHistogramPanelWidth : 0,
-          /*scatterFragmentElements=*/0,
-          /*sortPanelWidth=*/om ? om->sortPanelWidth : 0,
           [](Tiles &t, Value keys) -> Value {
             auto sort = t.b.create<intentdsl::itsrc::TileSort>(t.loc, keys.getType(), keys);
             sort->setAttr("ci.implementation",

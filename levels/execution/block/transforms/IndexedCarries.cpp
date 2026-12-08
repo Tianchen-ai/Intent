@@ -1,4 +1,5 @@
 #include "IndexedCarries.h"
+#include "StripPrefix.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
@@ -45,16 +46,31 @@ int64_t indexedCarryExtent(scf::ForOp loop) {
 
 // Native strides also have to make distinct logical cells distinct in memory.
 // The owner verifier already establishes who owns each logical coordinate.
-bool injectiveSliceLayout(func::FuncOp fn, BlockArgument view) {
+static bool injectiveLayout(func::FuncOp fn, BlockArgument view,
+                            const CallFacts *facts) {
   auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
                                                     "block.shape");
   auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
                                                       "block.strides");
-  if (!shape || !strides || shape.size() != strides.size())
-    return cast<MemRefType>(view.getType()).getLayout().isIdentity();
+  SmallVector<int64_t> shapeValues, strideValues;
+  if (shape && strides) {
+    llvm::append_range(shapeValues, shape.asArrayRef());
+    llvm::append_range(strideValues, strides.asArrayRef());
+  } else if (facts && view.getArgNumber() < facts->arguments.size()) {
+    auto *desc = facts->arguments[view.getArgNumber()].getAsObject();
+    if (desc && desc->getArray("shape") && desc->getArray("strides")) {
+      for (const auto &dim : *desc->getArray("shape"))
+        shapeValues.push_back(dim.getAsInteger().value_or(0));
+      for (const auto &stride : *desc->getArray("strides"))
+        strideValues.push_back(stride.getAsInteger().value_or(-1));
+    }
+  }
+  auto type = cast<MemRefType>(view.getType());
+  if (shapeValues.size() != unsigned(type.getRank()) ||
+      shapeValues.size() != strideValues.size())
+    return type.getLayout().isIdentity();
   SmallVector<std::pair<int64_t, int64_t>> dimensions;
-  for (auto [extent, stride] : llvm::zip_equal(shape.asArrayRef(),
-                                               strides.asArrayRef())) {
+  for (auto [extent, stride] : llvm::zip_equal(shapeValues, strideValues)) {
     if (extent <= 0 || stride < 0)
       return false;
     if (extent > 1)
@@ -68,6 +84,10 @@ bool injectiveSliceLayout(func::FuncOp fn, BlockArgument view) {
     span += __int128(stride) * (extent - 1);
   }
   return true;
+}
+
+bool injectiveSliceLayout(func::FuncOp fn, BlockArgument view) {
+  return injectiveLayout(fn, view, nullptr);
 }
 
 namespace {
@@ -86,7 +106,7 @@ std::optional<IndexedSlice> matchIndexedSlice(
     const CallFacts &facts, int64_t budget) {
   auto view = dyn_cast<BlockArgument>(store.getMemRef());
   if (!view || view.getOwner() != &fn.front() ||
-      !injectiveSliceLayout(fn, view) ||
+      !injectiveLayout(fn, view, &facts) ||
       llvm::any_of(fn.getArguments(), [&](BlockArgument other) {
         return other != view && isa<MemRefType>(other.getType()) &&
                !orderedViewsDisjoint(fn, &facts, view, other);
@@ -342,6 +362,27 @@ struct PromoteIndexedCarries
   }
 };
 } // namespace
+
+void planIndexedCarries(func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
+  auto *machine = profile.services.get<OwnerMachine>();
+  auto *facts = profile.services.get<CallFacts>();
+  if (!kir::orderedOwners(fn) || !machine || !facts || machine->residentRegisters <= 0)
+    return;
+  auto &space = fn.front().front();
+  Builder builder(fn);
+  for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
+    if (matchPrefixCarry(loop))
+      loop->setAttr("block.prefix_candidate", builder.getUnitAttr());
+    loop.getRegion().walk([&](memref::StoreOp store) {
+      auto slice = matchIndexedSlice(loop, store, fn, space, *facts, machine->residentRegisters);
+      if (!slice)
+        return WalkResult::advance();
+      loop->setAttr("block.carry_payload",
+                    builder.getI64IntegerAttr(llvm::PowerOf2Ceil(slice->extent)));
+      return WalkResult::interrupt();
+    });
+  }
+}
 
 void registerIndexedCarries(compilerinfra::Unit &unit) {
   unit.contributions.push_back(

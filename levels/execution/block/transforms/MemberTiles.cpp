@@ -152,6 +152,8 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
       yield->setOperand(i, comb->getOperand(comb->getOperand(0) == arg ? 1 : 0));
       if (s.memberPayload) {
         identity = *arith::getNeutralElement(comb);
+        if (auto splat = dyn_cast<SplatElementsAttr>(identity))
+          identity = splat.getSplatValue<TypedAttr>();
         if (auto add = dyn_cast<arith::AddFOp>(comb))
           fastmath = add.getFastmathAttr();
       }

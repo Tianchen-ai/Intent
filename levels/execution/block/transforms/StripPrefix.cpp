@@ -108,7 +108,10 @@ struct ProjectPrefix : RewritePattern {
     if (s.inside) {
       Value live = t.broadcast(s.inside, cast<RankedTensorType>(term.getType())
                                             .clone(t.b.getI1Type()), 1);
-      Value zero = t.b.create<arith::ConstantOp>(loc, *arith::getNeutralElement(op));
+      auto neutral = *arith::getNeutralElement(op);
+      if (auto splat = dyn_cast<SplatElementsAttr>(neutral))
+        neutral = splat.getSplatValue<TypedAttr>();
+      Value zero = t.b.create<arith::ConstantOp>(loc, neutral);
       term = t.select(live, term, t.like(zero, term.getType()));
     }
     Value initial = s.memberPayload

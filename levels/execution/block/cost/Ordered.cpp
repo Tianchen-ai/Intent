@@ -1,6 +1,5 @@
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
-#include "intentdsl/levels/execution/block/ir/BucketRanges.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
@@ -562,45 +561,24 @@ void orderedCost(Unit &u) {
                 readCost += coeffBytes + stateBytes;
                 continue;
               }
-              intentdsl::block::ExclusiveScanLoopInfo scanInfo;
-              if (intentdsl::block::matchExclusiveScanLoop(loop, fnOp, f,
-                                                           &scanInfo)) {
-                hasPanelBucket = true;
-                panelBucketSteps += (w == 1) ? 1.0 : double(scanInfo.extent);
-                continue;
-              }
-              intentdsl::block::BoundedHistogramLoopInfo histInfo;
-              if (intentdsl::block::matchBoundedHistogramLoop(loop, fnOp, f,
-                                                              &histInfo)) {
-                hasPanelBucket = true;
-                int64_t ext =
-                    intentdsl::block::orderedStaticLoopExtent(loop, fnOp, f)
-                        .value_or(1024);
-                panelBucketSteps +=
-                    (w == 1) ? std::ceil(double(ext) / 64.0) : double(ext);
-                continue;
-              }
-              intentdsl::block::BoundedScatterLoopInfo scatInfo;
-              if (intentdsl::block::matchBoundedScatterLoop(loop, fnOp, f,
-                                                            &scatInfo)) {
-                hasPanelBucket = true;
-                int64_t ext =
-                    intentdsl::block::orderedStaticLoopExtent(loop, fnOp, f)
-                        .value_or(1024);
-                int64_t rankWidth = caps && caps->scatterPanelWidth > 0
-                                        ? caps->scatterPanelWidth
-                                        : 32;
-                auto sorted =
-                    caps && w == 1
-                        ? intentdsl::block::sortedBucketWidth(
-                              loop, fnOp, scatInfo, rankWidth,
-                              caps->sortPanelWidth, !caps->nativeTileGather)
-                        : 0;
-                panelBucketSteps +=
-                    w == 1
-                        ? std::ceil(double(ext) / (sorted ? sorted : rankWidth))
-                        : double(ext);
-                continue;
+              auto payload = loop->getAttrOfType<mlir::IntegerAttr>("block.carry_payload");
+              if (payload || loop->hasAttr("block.prefix_candidate")) {
+                auto ext = intentdsl::block::orderedStaticLoopExtent(loop, fnOp, f);
+                if (ext) {
+                  int64_t width = 1;
+                  if (w == 1) {
+                    width = intentdsl::block::memberStripWidth(loop, *op, *ext, w, ctx.target);
+                    if (payload && caps) {
+                      int64_t bins = payload.getInt();
+                      int64_t available = std::max<int64_t>(0, caps->residentRegisters - bins);
+                      width = std::min<int64_t>(width,
+                          llvm::bit_floor<uint64_t>(available / (2 * bins)));
+                    }
+                  }
+                  hasPanelBucket = true;
+                  panelBucketSteps += llvm::divideCeil(*ext, std::max<int64_t>(1, width));
+                  continue;
+                }
               }
               if (lanes == 1 && triLanes == 1 &&
                   loop.getNumRegionIterArgs() == 0) {

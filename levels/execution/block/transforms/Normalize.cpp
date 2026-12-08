@@ -372,6 +372,10 @@ void registerRowTransforms(compilerinfra::Unit &u) {
   add("form-atomic-folds", "block@formed", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
     return intentdsl::block::formAtomicFolds(fn, p, true);
   }, {u.qualify("expose-fold-arithmetic")});
+  add("plan-indexed-carries", "block@formed", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
+    intentdsl::block::planIndexedCarries(fn, p);
+    return success();
+  }, {u.qualify("form-atomic-folds")});
   add("form-memory-atomics", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
     return intentdsl::block::formAtomicFolds(fn, p, false);
   }, {u.qualify("promote-indexed-carries")});

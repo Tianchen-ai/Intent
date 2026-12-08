@@ -14,5 +14,6 @@ bool isReorderableSum(mlir::Operation *combiner, mlir::scf::ForOp loop);
 int64_t indexAxisExtent(mlir::arith::ConstantOp);
 int64_t indexedCarryExtent(mlir::scf::ForOp loop);
 bool injectiveSliceLayout(mlir::func::FuncOp fn, mlir::BlockArgument view);
+void planIndexedCarries(mlir::func::FuncOp, const compilerinfra::TargetProfile &);
 void registerIndexedCarries(compilerinfra::Unit &);
 } // namespace intentdsl::block
