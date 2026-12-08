@@ -9,11 +9,12 @@ struct ExtremeCarry {
   bool maximum;
 };
 std::optional<ExtremeCarry> stableExtreme(mlir::scf::ForOp);
+enum class IndexedPrefix { OneHot, Pairwise, Sorted };
 struct MemberStrip {
   int64_t width;
   bool reduction;
   std::optional<ExtremeCarry> extreme = std::nullopt;
-  bool sortedPrefix = false;
+  IndexedPrefix indexedPrefix = IndexedPrefix::OneHot;
 };
 int64_t memberStripWidth(mlir::scf::ForOp, mlir::Operation &space,
                          int64_t extent, int64_t ownerTile,

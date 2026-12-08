@@ -9,17 +9,18 @@ struct IndexedIncrement {
   Value key, delta;
 };
 
-std::optional<IndexedIncrement> indexedIncrement(scf::ForOp loop) {
+std::optional<IndexedIncrement> indexedIncrement(scf::ForOp loop,
+                                                  bool allowFloat = false) {
   if (!indexedCarryExtent(loop))
     return std::nullopt;
   auto carry = loop.getRegionIterArgs().front();
-  auto add = loop.getBody()->getTerminator()->getOperand(0)
-                 .getDefiningOp<arith::AddIOp>();
-  if (!add || !cast<RankedTensorType>(carry.getType()).getElementType().isInteger(32) ||
-      !isReorderableSum(add, loop))
+  auto *add = loop.getBody()->getTerminator()->getOperand(0).getDefiningOp();
+  auto elem = getElementTypeOrSelf(carry.getType());
+  if (!isReorderableSum(add, loop) ||
+      (!elem.isInteger(32) && !(allowFloat && elem.isF32())))
     return std::nullopt;
-  Value term = add.getLhs() == carry ? add.getRhs()
-               : add.getRhs() == carry ? add.getLhs() : Value();
+  Value term = add->getOperand(0) == carry ? add->getOperand(1)
+               : add->getOperand(1) == carry ? add->getOperand(0) : Value();
   auto select = term ? term.getDefiningOp<arith::SelectOp>() : arith::SelectOp();
   auto cmp = select ? select.getCondition().getDefiningOp<arith::CmpIOp>()
                     : arith::CmpIOp();
@@ -31,7 +32,9 @@ std::optional<IndexedIncrement> indexedIncrement(scf::ForOp loop) {
   auto zero = select.getFalseValue().getDefiningOp<kir::OwnerLaneSplat>();
   if (!key || !bins || indexAxisExtent(bins) !=
                            cast<RankedTensorType>(carry.getType()).getDimSize(0) ||
-      !delta || !zero || !matchPattern(zero.getSplatValue(), m_Zero()))
+      !delta || !zero || !(elem.isF32()
+                               ? matchPattern(zero.getSplatValue(), m_AnyZeroFloat())
+                               : matchPattern(zero.getSplatValue(), m_Zero())))
     return std::nullopt;
   return IndexedIncrement{key.getSplatValue(), delta.getSplatValue()};
 }
@@ -232,6 +235,10 @@ void proveDistinctMemberStores(func::FuncOp fn, Operation &space) {
     for (auto store : distinctStores(loop, fn))
       store->setAttr(distinctMemberStore, UnitAttr::get(fn.getContext()));
   });
+}
+
+bool hasPairwisePrefix(scf::ForOp loop) {
+  return indexedIncrement(loop, /*allowFloat=*/true).has_value();
 }
 
 bool hasSortablePrefix(scf::ForOp loop) {

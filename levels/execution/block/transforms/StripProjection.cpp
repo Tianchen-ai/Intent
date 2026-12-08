@@ -89,6 +89,8 @@ Value StripProjection::address(Value base, ValueRange indices, Axis axis,
     flat = true;
   for (Value v : indices) {
     Fragment x = get(v);
+    if (singleOwner && memberPayload)
+      x = uniform(x);
     x.value = t.widen(x.value);
     if (this->base) {
       x = uniform(x);
@@ -217,9 +219,17 @@ template <class Op> struct MemberAccess : OpRewritePattern<Op> {
         axis = s.join(axis, s.get(v).axis);
     if constexpr (std::is_same_v<Op, memref::StoreOp>)
       axis = Axis::Both;
+    if (s.singleOwner && s.memberPayload) {
+      if (axis == Axis::Both)
+        axis = Axis::Member;
+      else if (axis == Axis::Owner)
+        axis = Axis::Scalar;
+    }
     bool flat = false;
     Value addr = s.address(op.getMemRef(), op.getIndices(), axis, flat);
     Value valid = s.mask(axis);
+    bool allActive = s.memberPayload && s.t.exactOwners &&
+                     s.active == s.t.active && !s.inside && !s.base;
     // A store broadcasts its owner coordinate even when the address has only
     // a member axis (the dependence proof excluded cross-owner conflicts).
     if constexpr (std::is_same_v<Op, memref::StoreOp>) {
@@ -230,12 +240,13 @@ template <class Op> struct MemberAccess : OpRewritePattern<Op> {
         valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
         value = s.t.reshapeTile(value, {s.t.rows * s.width});
       }
-      s.t.write(op.getMemRef(), addr, value, valid);
+      s.t.write(op.getMemRef(), addr, value, allActive ? Value() : valid);
       rw.eraseOp(op);
     } else {
       if (flat)
         valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
-      Value value = s.t.read(op.getMemRef(), addr, s.full ? Value() : valid);
+      Value value = s.t.read(op.getMemRef(), addr,
+                             s.full || allActive ? Value() : valid);
       if (flat)
         value = s.t.reshapeTile(value, {s.t.rows, s.width});
       if (s.singleOwner && axis == Axis::Both) {

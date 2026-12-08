@@ -141,7 +141,7 @@ struct SortPrefix : RewritePattern {
     auto bits = llvm::Log2_64(2 * width);
     Value seedTag = shiftLeft(lanes, bits);
     Value pointTag = add(shiftLeft(keys, bits), add(lanes, splat(lanes, 1)));
-    Value initial = t.reshapeTile(seed, {width});
+    Value initial = seed;
     Value point = b.create<arith::ExtUIOp>(loc, initial.getType(), valid);
     Value input = b.create<iblock::TileCat>(loc, wide64, pack(seedTag, initial),
                                           pack(pointTag, point));
@@ -165,9 +165,8 @@ struct SortPrefix : RewritePattern {
     Value narrow = b.create<arith::TruncIOp>(loc, wide32, restored);
     s.sortedTickets = b.create<iblock::TileHalf>(loc, initial.getType(), narrow, 0, width);
     Value final = b.create<iblock::TileHalf>(loc, initial.getType(), narrow, 1, width);
-    Value next = t.reshapeTile(final, {1, width});
     auto *yield = op->getBlock()->getTerminator();
-    rw.modifyOpInPlace(yield, [&] { yield->setOperand(0, next); });
+    rw.modifyOpInPlace(yield, [&] { yield->setOperand(0, final); });
     rw.eraseOp(op);
     return success();
   }
@@ -239,7 +238,7 @@ template <typename Div> struct ShiftDivision : OpRewritePattern<Div> {
 
 void populateSortedPrefix(RewritePatternSet &patterns, StripProjection &s,
                           Value carry, Value seed, PrefixCarry prefix) {
-  if (s.sortedPrefix)
+  if (s.indexedPrefix == IndexedPrefix::Sorted && s.t.access.sortKeys)
     patterns.add<SortPrefix>(patterns.getContext(), s, carry, seed, prefix);
 }
 

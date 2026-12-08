@@ -19,6 +19,7 @@ void populateSortedPrefix(RewritePatternSet &, StripProjection &, Value carry,
 void useNativeHistograms(scf::ForOp);
 void proveDistinctMemberStores(func::FuncOp, Operation &space);
 bool hasSortablePrefix(scf::ForOp);
+bool hasPairwisePrefix(scf::ForOp);
 bool hasUnitIndexedCounts(scf::ForOp);
 inline constexpr llvm::StringLiteral distinctMemberStore =
     "block.distinct_member_store";

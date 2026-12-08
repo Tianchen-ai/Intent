@@ -46,8 +46,12 @@ OwnerStrip StripProjection::createRange(scf::ForOp source, Value lower,
   auto &b = t.b;
   Location loc = source.getLoc();
   SmallVector<Value> init;
-  for (Value seed : source.getInitArgs())
-    init.push_back(t.broadcast(t.at(seed, captures), t.lifted(seed)));
+  for (Value seed : source.getInitArgs()) {
+    Value tile = t.broadcast(t.at(seed, captures), t.lifted(seed));
+    if (memberPayload)
+      tile = t.reshapeTile(tile, {memberPayload});
+    init.push_back(tile);
+  }
   auto range = b.create<scf::ForOp>(loc, lower, upper, t.integer(1), init);
   PatternRewriter rw(b.getContext());
   if (counted) {
@@ -91,8 +95,11 @@ LogicalResult OwnerTiles::projectStrip(scf::ForOp source, Values &env, Value mas
   points.erase();
   if (failed(values))
     return failure();
-  for (auto [result, tile] : llvm::zip_equal(source.getResults(), *values))
+  for (auto [result, tile] : llvm::zip_equal(source.getResults(), *values)) {
+    if (projection.memberPayload)
+      tile = reshapeTile(tile, {1, projection.memberPayload});
     env[result] = tile;
+  }
   return success();
 }
 } // namespace intentdsl::block

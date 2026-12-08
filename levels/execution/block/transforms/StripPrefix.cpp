@@ -98,6 +98,22 @@ struct ProjectPrefix : RewritePattern {
     s.setInsertionPoint(op);
     Value term = s.expand(s.get(op->getOperand(op->getOperand(0) == carry ? 1 : 0)),
                           Axis::Member, s.memberPayload);
+    bool pairwise = s.indexedPrefix == IndexedPrefix::Pairwise;
+    if (pairwise) {
+      // The planner matched select(key == bin, delta, 0). Pull its key and
+      // delta back out of the broadcasts before masking the carry reduction.
+      auto select = term.getDefiningOp<arith::SelectOp>();
+      auto same = select.getCondition().getDefiningOp<arith::CmpIOp>();
+      auto member = [&](Value v) {
+        auto splat = v.getDefiningOp<iblock::TileBroadcast>();
+        assert(splat && (splat.getAxis() == -1 || splat.getAxis() == 1));
+        return s.expand({splat.getValue(),
+                         splat.getAxis() < 0 ? Axis::Scalar : Axis::Member},
+                        Axis::Member);
+      };
+      s.prefixKeys = member(same.getLhs());
+      s.prefixDeltas = member(select.getTrueValue());
+    }
     if (!s.memberPayload)
       term = t.reshapeTile(term, {1, s.width});
     auto add = [&](Value a, Value b) -> Value {
@@ -114,10 +130,21 @@ struct ProjectPrefix : RewritePattern {
       Value zero = t.b.create<arith::ConstantOp>(loc, neutral);
       term = t.select(live, term, t.like(zero, term.getType()));
     }
-    Value initial = s.memberPayload
-                        ? t.reshapeTile(seed, {s.memberPayload})
-                        : seed;
-    Value acc = t.broadcast(initial, term.getType(), 0);
+    auto yieldNext = [&](Value next) {
+      auto yield = cast<scf::YieldOp>(op->getBlock()->getTerminator());
+      rw.modifyOpInPlace(yield, [&] { yield->setOperand(0, next); });
+    };
+    if (pairwise) {
+      Value sum = t.reduce(term, "sum", 1);
+      s.prefixNext = add(seed, sum);
+      yieldNext(s.prefixNext);
+      if (prefix.observesNext)
+        s.replace(op, s.prefixNext, Axis::Owner, rw);
+      else
+        rw.eraseOp(op);
+      return success();
+    }
+    Value acc = t.broadcast(seed, term.getType(), 0);
     Value inclusive = t.b.create<iblock::Dialect_ScanSum>(loc, term.getType(), term);
     auto fragment = [&](Value tile) {
       return s.memberPayload ? tile : t.reshapeTile(tile, {s.width});
@@ -132,11 +159,8 @@ struct ProjectPrefix : RewritePattern {
       s.placements[carry] = {fragment(add(acc, exclusive)), Axis::Member};
     }
     Value sum = t.reduce(term, "sum", 1);
-    if (s.memberPayload)
-      sum = t.reshapeTile(sum, {1, s.memberPayload});
     Value next = add(seed, sum);
-    auto yield = cast<scf::YieldOp>(op->getBlock()->getTerminator());
-    rw.modifyOpInPlace(yield, [&] { yield->setOperand(0, next); });
+    yieldNext(next);
     if (prefix.observesNext)
       s.replace(op, fragment(add(acc, inclusive)), Axis::Member, rw);
     else
@@ -147,6 +171,97 @@ struct ProjectPrefix : RewritePattern {
   StripProjection &s;
   Value carry, seed;
   PrefixCarry prefix;
+};
+
+struct ProjectPairwisePrefixExtract : OpRewritePattern<tensor::ExtractOp> {
+  ProjectPairwisePrefixExtract(MLIRContext *ctx, StripProjection &s,
+                               Value carry, Value seed, PrefixCarry prefix)
+      : OpRewritePattern(ctx, 2), s(s), carry(carry), seed(seed) {
+    identity = *arith::getNeutralElement(prefix.combine);
+    if (auto splat = dyn_cast<SplatElementsAttr>(identity))
+      identity = splat.getSplatValue<TypedAttr>();
+    if (auto fp = dyn_cast<arith::AddFOp>(prefix.combine))
+      fastmath = fp.getFastmath();
+  }
+  LogicalResult matchAndRewrite(tensor::ExtractOp op,
+                                PatternRewriter &rw) const override {
+    bool exclusive = op.getTensor() == carry;
+    if (!exclusive && op.getTensor() != s.prefixNext)
+      return failure();
+    auto &t = s.t;
+    auto &b = t.b;
+    OpBuilder::InsertionGuard guard(b);
+    s.setInsertionPoint(op);
+    auto cmp = [&](arith::CmpIPredicate pred, Value lhs, Value rhs) -> Value {
+      return b.create<arith::CmpIOp>(t.loc, pred, lhs, rhs);
+    };
+    Value key = s.expand(s.uniform(s.get(op.getIndices().front())), Axis::Member);
+    Type elem = op.getType();
+    Type keyType = s.memberPayload <= INT32_MAX ? b.getI32Type() : b.getI64Type();
+    Value query = t.castElement(key, keyType);
+    Value start;
+    if (t.access.nativeTileGather && keyType.isInteger(32)) {
+      start = t.tileGather(seed, query, 0);
+    } else {
+      // Keep the selected bins contiguous so the lookup reduces a row.
+      auto keys = RankedTensorType::get({s.width, s.memberPayload}, keyType);
+      Value bins = t.castElement(t.lanes(s.memberPayload), keyType);
+      Value match = cmp(arith::CmpIPredicate::eq,
+                        t.broadcast(bins, keys, 1),
+                        t.broadcast(query, keys, 0));
+      // Reducing the selected bits preserves the exact seed, including -0.
+      Value initial = seed;
+      if (elem.isF32())
+        initial = b.create<arith::BitcastOp>(
+            t.loc, t.shaped({s.memberPayload}, b.getI32Type()), seed);
+      Value seeds = t.broadcast(initial, keys.clone(b.getI32Type()), 1);
+      Value empty = b.create<arith::ConstantIntOp>(t.loc, 0, 32);
+      start = t.reduce(t.select(match, seeds, t.like(empty, seeds.getType())),
+                       "sum", 1);
+      if (elem.isF32())
+        start = b.create<arith::BitcastOp>(t.loc, t.shaped({s.width}, elem), start);
+    }
+    auto matrix = [&](Type type) { return t.shaped({s.width, s.width}, type); };
+    // Positions are local to this strip. Indexed carries refer to a bounded
+    // slice, so its valid keys also fit when the payload fits in i32.
+    Value lanes = t.castElement(t.lanes(s.width), b.getI32Type());
+    Type positions = matrix(b.getI32Type());
+    // Row i observes key_i. Column j contributes iff its key matches and
+    // it precedes i (or equals i for an inclusive observation).
+    Value precedes = cmp(exclusive ? arith::CmpIPredicate::sgt
+                                   : arith::CmpIPredicate::sge,
+                         t.broadcast(lanes, positions, 0),
+                         t.broadcast(lanes, positions, 1));
+    Type pairs = matrix(keyType);
+    Value updates = t.castElement(s.prefixKeys, keyType);
+    Value same = cmp(arith::CmpIPredicate::eq, t.broadcast(query, pairs, 0),
+                     t.broadcast(updates, pairs, 1));
+    Value valid = b.create<arith::AndIOp>(t.loc, precedes, same);
+    if (s.inside)
+      valid = b.create<arith::AndIOp>(
+          t.loc, valid, t.broadcast(s.inside, matrix(b.getI1Type()), 1));
+    Value zero = b.create<arith::ConstantOp>(t.loc, identity);
+    Value contributions;
+    Value delta = s.prefixDeltas;
+    while (auto broadcast = delta.getDefiningOp<iblock::TileBroadcast>())
+      delta = broadcast.getValue();
+    if (elem.isInteger(32) && matchPattern(delta, m_One())) {
+      contributions = b.create<arith::ExtUIOp>(t.loc, matrix(elem), valid);
+    } else {
+      delta = t.broadcast(s.prefixDeltas, matrix(elem), 1);
+      contributions = t.select(valid, delta, t.like(zero, delta.getType()));
+    }
+    Value rank = t.reduce(contributions, "sum", 1);
+    Value ticket = elem.isF32()
+                       ? Value(b.create<arith::AddFOp>(t.loc, start, rank, fastmath))
+                       : Value(b.create<arith::AddIOp>(t.loc, start, rank));
+    s.replace(op, ticket, Axis::Member, rw);
+    return success();
+  }
+  StripProjection &s;
+  Value carry, seed;
+  TypedAttr identity;
+  arith::FastMathFlags fastmath = arith::FastMathFlags::none;
 };
 
 struct ProjectPrefixExtract : OpRewritePattern<tensor::ExtractOp> {
@@ -191,7 +306,10 @@ void populateStripPrefixes(RewritePatternSet &patterns, StripProjection &s,
                            Value carry, Value seed, PrefixCarry prefix) {
   auto *ctx = patterns.getContext();
   patterns.add<ProjectPrefix>(ctx, s, carry, seed, prefix);
-  patterns.add<ProjectPrefixExtract>(ctx, s);
+  if (s.indexedPrefix == IndexedPrefix::Pairwise)
+    patterns.add<ProjectPairwisePrefixExtract>(ctx, s, carry, seed, prefix);
+  else
+    patterns.add<ProjectPrefixExtract>(ctx, s);
   populateSortedPrefix(patterns, s, carry, seed, prefix);
 }
 } // namespace intentdsl::block

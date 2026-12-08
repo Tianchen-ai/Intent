@@ -30,7 +30,8 @@ struct StripProjection {
   DenseMap<Value, Value> uniformCoordinates{};
   Value panelLower, panelUpper;
   int64_t memberPayload = 0;
-  bool sortedPrefix = false;
+  IndexedPrefix indexedPrefix = IndexedPrefix::OneHot;
+  Value prefixKeys, prefixDeltas, prefixNext;
   Value sortedTickets;
   Operation *memberAnchor = nullptr;
 

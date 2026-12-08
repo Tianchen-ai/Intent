@@ -92,8 +92,9 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   int64_t width = s.width;
   s.memberPayload = indexedCarryExtent(source);
   auto prefix = matchPrefixCarry(source);
-  s.sortedPrefix = prefix && source->hasAttr("block.sorted_prefix") &&
-                   access.sortKeys && hasSortablePrefix(source);
+  if (auto strategy = source->getAttrOfType<StringAttr>("block.indexed_prefix"))
+    s.indexedPrefix = strategy.getValue() == "pairwise" ? IndexedPrefix::Pairwise
+                                                       : IndexedPrefix::Sorted;
   if (prefix) {
     stagePrefixPoints(source, *prefix);
     program->setAttr("block.prefix_pipeline", b.getUnitAttr());
@@ -206,7 +207,8 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   b.setInsertionPointToEnd(strip.getBody());
   b.create<scf::YieldOp>(loc, next);
   b.setInsertionPointAfter(strip);
-  if (!prefix && s.memberPayload && access.nativeTileHistogram)
+  if (s.memberPayload && access.nativeTileHistogram &&
+      (!prefix || s.indexedPrefix == IndexedPrefix::Pairwise))
     useNativeHistograms(strip);
   return SmallVector<Value>(strip.getResults());
 }

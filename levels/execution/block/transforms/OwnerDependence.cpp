@@ -397,6 +397,15 @@ static bool independentPrefixStores(func::FuncOp fn, scf::ForOp loop) {
   return true;
 }
 
+static StringRef prefixStrategy(IndexedPrefix strategy) {
+  switch (strategy) {
+  case IndexedPrefix::Pairwise: return "pairwise";
+  case IndexedPrefix::Sorted: return "sorted";
+  case IndexedPrefix::OneHot: return {};
+  }
+  llvm_unreachable("unknown indexed prefix strategy");
+}
+
 static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
                                                       Operation &space,
                                                       int64_t rows,
@@ -467,37 +476,64 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
   }
   auto ownerTile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
   int64_t width = memberStripWidth(loop, space, *n, ownerTile.getInt(), p);
-  bool sorted = false;
+  IndexedPrefix strategy = IndexedPrefix::OneHot;
   if (payload) {
     auto *machine = p.services.get<OwnerMachine>();
     if (!machine || machine->residentRegisters <= payload)
       return std::nullopt;
     // The carry stays resident and the one-hot comparisons and selected deltas
     // are live across members.
+    int64_t limit = width;
+    int64_t budget = machine->residentRegisters - payload;
     width = std::min<int64_t>(
         width, llvm::bit_floor<uint64_t>(
-                   (machine->residentRegisters - payload) / (2 * payload)));
+                   budget / (2 * payload)));
     // Native histograms keep one key and predicate per point. Their panel
     // width does not need to reserve the expanded one-hot rectangle.
-    if (!prefix && machine->nativeTileHistogram && hasUnitIndexedCounts(loop)) {
-      int64_t limit = std::min<int64_t>(
-          machine->histogramPanelWidth,
-          (machine->residentRegisters - payload) / 4);
+    if (!prefix && hasUnitIndexedCounts(loop)) {
+      // The dense unit-count reduction keeps a predicate per cell and one
+      // selected i32 term. The native form has only point-sized scratch.
+      int64_t limit = machine->nativeTileHistogram
+                          ? std::min(machine->histogramPanelWidth, budget / 4)
+                          : std::min(machine->minHistogramPanelWidth,
+                                     budget / (payload + 4));
       width = std::max<int64_t>(width, std::min<int64_t>(
           llvm::bit_floor<uint64_t>(limit), llvm::PowerOf2Ceil(*n)));
     }
-    // The compact prefix sorts a seed and a point per lane in two vectors.
-    // Use it when a payload-wide strip would exceed the one-hot budget.
-    if (prefix && width < payload && *n >= payload &&
+    if (prefix && hasPairwisePrefix(loop)) {
+      int64_t cap = std::min(limit, machine->scatterPanelWidth);
+      if (width >= 2)
+        cap = std::min(cap, payload);
+      bool nativeCounts = machine->nativeTileHistogram && hasUnitIndexedCounts(loop);
+      for (int64_t w = llvm::bit_floor<uint64_t>(std::max<int64_t>(0, cap));
+           w >= 2; w /= 2) {
+        // The rank, seed lookup and carry reduction are separate phases.
+        // Without native primitives, the latter two have a B-by-W tile.
+        int64_t scratch = std::max({w, nativeCounts ? int64_t(1) : payload,
+                                   machine->nativeTileGather ? int64_t(1) : payload});
+        if (w > budget / (scratch + 4))
+          continue;
+        // Compare work per point. One-hot scans scale with the bin count,
+        // while each pairwise rank visits W points in its own strip.
+        if (w >= width) {
+          width = w;
+          strategy = IndexedPrefix::Pairwise;
+        }
+        break;
+      }
+    }
+    // The compact prefix is the fallback when neither dense strategy fits
+    // a strip that can make progress in parallel.
+    if (prefix && width < 2 && *n >= payload &&
         payload <= machine->sortPanelWidth / 2 &&
         payload <= machine->residentRegisters / 16 && hasSortablePrefix(loop)) {
       width = payload;
-      sorted = true;
+      strategy = IndexedPrefix::Sorted;
     }
   }
   if (width < (payload ? 2 : 4) && !extreme)
     return std::nullopt;
-  return MemberStrip{std::max<int64_t>(width, 2), true, extreme, sorted};
+  return MemberStrip{std::max<int64_t>(width, 2), true, extreme, strategy};
 }
 static IntegerAttr ownerWidth(Operation &space) {
   if (auto physical = space.getAttrOfType<IntegerAttr>("block.matrix_rows"))
@@ -517,8 +553,8 @@ void planOwnerStrips(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
       hoistOwnerScalars(loop, [](Operation *) { return false; });
       loop->setAttr("block.member_strip",
                     Builder(fn).getI64IntegerAttr(strip->width));
-      if (strip->sortedPrefix)
-        loop->setAttr("block.sorted_prefix", UnitAttr::get(fn.getContext()));
+      if (auto strategy = prefixStrategy(strip->indexedPrefix); !strategy.empty())
+        loop->setAttr("block.indexed_prefix", Builder(fn).getStringAttr(strategy));
     }
   });
 }
@@ -532,9 +568,11 @@ LogicalResult verifyOwnerStrips(func::FuncOp fn,
                          auto proof = rows ? classifyMemberStrip(
                                                  fn, space, rows.getInt(), loop, p)
                                            : std::nullopt;
+                         auto strategy = loop->getAttrOfType<StringAttr>("block.indexed_prefix");
                          if (!proof || width != Builder(fn).getI64IntegerAttr(
                                                     proof->width) ||
-                             proof->sortedPrefix != loop->hasAttr("block.sorted_prefix")) {
+                             prefixStrategy(proof->indexedPrefix) !=
+                                 (strategy ? strategy.getValue() : StringRef())) {
                            loop.emitOpError("member strip requires independent "
                                             "accesses or associative carries");
                            return WalkResult::interrupt();
