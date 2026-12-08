@@ -16,6 +16,7 @@ struct MemberTile {
   const OwnerTiles::Values &captures;
   int64_t width;
   Value active, inside;
+  bool reduction;
   DenseMap<Value, Fragment> placements{};
 
   Fragment get(Value source) {
@@ -55,10 +56,10 @@ struct MemberTile {
     SmallVector<int64_t> projection;
     flat = llvm::any_of(indices,
                         [&](Value v) { return get(v).axis == Axis::Both; });
-    // A single owner has one address per member. Issue a one-dimensional
-    // gather instead of a rectangle with a singleton owner dimension.
+    // A single-owner reduction can gather directly along its reduced axis.
+    // Independent maps keep the rectangle for their matching stores.
     if (axis == Axis::Both &&
-        (t.rows == 1 || !llvm::any_of(indices, [&](Value v) {
+        ((reduction && t.rows == 1) || !llvm::any_of(indices, [&](Value v) {
            return get(v).axis == Axis::Owner;
          })))
       flat = true;
@@ -303,7 +304,7 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
     indices = select(inside, indices,
                      like(b.create<arith::SubIOp>(loc, limit, integer(1)),
                           indices.getType()));
-  MemberTile s{*this, env, width, mask, inside};
+  MemberTile s{*this, env, width, mask, inside, plan.reduction};
   auto scope = b.create<scf::ExecuteRegionOp>(loc, TypeRange{});
   scope.getRegion().takeBody(source.getRegion());
   Block &points = scope.getRegion().front();
