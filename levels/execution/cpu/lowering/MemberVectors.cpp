@@ -50,11 +50,15 @@ int64_t stripWidth(scf::ForOp loop, const RowMachine &machine,
   unsigned peakLive = 0;
   DenseSet<Value> live;
   Block &body = *loop.getBody();
+  DenseSet<Value> varying(body.getArguments().begin(), body.getArguments().end());
+  for (Operation &op : body)
+    if (llvm::any_of(op.getOperands(), [&](Value v) { return varying.contains(v); }))
+      varying.insert(op.getResults().begin(), op.getResults().end());
   for (Operation &op : llvm::reverse(body)) {
     for (Value v : op.getResults())
       live.erase(v);
     for (Value v : op.getOperands()) {
-      if (loop.isDefinedOutsideOfLoop(v) || v.getType().isIndex())
+      if (!varying.contains(v) || v.getType().isIndex())
         continue;
       live.insert(v);
       widest = std::max(widest, elementBits(v.getType()));
