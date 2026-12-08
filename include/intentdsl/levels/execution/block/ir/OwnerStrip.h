@@ -18,6 +18,7 @@ int64_t memberStripWidth(mlir::scf::ForOp, mlir::Operation &space,
                          int64_t extent, int64_t ownerTile,
                          const compilerinfra::TargetProfile &);
 mlir::LogicalResult fuseOnlineOwnerStrips(mlir::Operation &);
+void clampGuardedOwnerRanges(mlir::Operation &);
 mlir::LogicalResult
 prepareOnlineOwnerStrips(mlir::Operation &, int64_t width,
                          llvm::function_ref<bool(mlir::scf::ForOp)>);
