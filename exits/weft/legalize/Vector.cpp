@@ -250,7 +250,9 @@ struct Transfer : OpRewritePattern<Op> {
 };
 
 struct Gather : OpRewritePattern<vector::GatherOp> {
-  using OpRewritePattern::OpRewritePattern;
+  Gather(MLIRContext *ctx, bool hardwareGather)
+      : OpRewritePattern(ctx), hardwareGather(hardwareGather) {}
+
   LogicalResult matchAndRewrite(vector::GatherOp op,
                                 PatternRewriter &rw) const override {
     auto binding = op.getBase().getDefiningOp<UnrealizedConversionCastOp>();
@@ -264,13 +266,52 @@ struct Gather : OpRewritePattern<vector::GatherOp> {
         viewType.getDims().size() != op.getIndices().size())
       return failure();
 
-    // Weft views expose scalar indexed access. Visit only enabled lanes
-    // so inactive offsets never reach the memory operation.
     auto loc = op.getLoc();
     auto vectorType = memberVectorType(type);
     auto width = type.getNumElements();
     Value offsets = native(rw, loc, op.getIndexVec());
     Value mask = native(rw, loc, op.getMask());
+
+    // A Weft lookup from an admitted row forms a direct indexed snapshot
+    // in the x86 exit. Lookup has no independent passthrough mask, so
+    // partially active rows use guarded scalar accesses.
+    auto stripCasts = [](Value value) {
+      while (auto cast = value.getDefiningOp<UnrealizedConversionCastOp>()) {
+        if (cast.getInputs().size() != 1)
+          break;
+        value = cast.getInputs().front();
+      }
+      return value;
+    };
+    Value maskScalar;
+    Value maskProducer = stripCasts(mask);
+    if (auto fill = maskProducer.getDefiningOp<TaskNewOp>())
+      maskScalar = fill.getScalar();
+    else if (auto fill = maskProducer.getDefiningOp<vector::BroadcastOp>())
+      maskScalar = fill.getSource();
+    auto active = maskScalar ? stripCasts(maskScalar).getDefiningOp<TaskConstOp>()
+                             : TaskConstOp();
+    auto all = active ? dyn_cast<IntegerAttr>(active.getValue()) : IntegerAttr();
+    unsigned bits = type.getElementTypeBitWidth();
+    if (hardwareGather && all && all.getValue().isOne() &&
+        (bits == 32 || bits == 64) && viewType.getDims().back() > 0) {
+      auto indexType = cast<WeftType>(offsets.getType());
+      Value indices = binary(rw, loc, "add", offsets,
+                             splat(rw, loc, indexType, op.getIndices().back()));
+      auto unsignedIndex = IntegerType::get(rw.getContext(),
+          indexType.getElementType().getIntOrFloatBitWidth(), IntegerType::Unsigned);
+      auto unsignedType = WeftType::getValue(rw.getContext(), unsignedIndex,
+                                             indexType.getDims(), indexType.getAxes());
+      indices = rw.create<TaskCastOp>(loc, unsignedType, indices, "cast");
+      auto rowType = WeftType::getValue(rw.getContext(), vectorType.getElementType(),
+                                        viewType.getDims().take_back(),
+                                        viewType.getAxes().take_back());
+      Value row = slice(rw, loc, view, op.getIndices().drop_back(), true, rowType, true);
+      Value result = rw.create<TaskLookupOp>(loc, vectorType, row, indices, "in_bounds");
+      rw.replaceOp(op, castBetween(rw, loc, type, result));
+      return success();
+    }
+
     Value initial = native(rw, loc, op.getPassThru());
     Value lanes = iota(rw, loc, width);
     auto loop = rw.create<TaskForOp>(loc, TypeRange{vectorType},
@@ -302,6 +343,8 @@ struct Gather : OpRewritePattern<vector::GatherOp> {
     rw.replaceOp(op, castBetween(rw, loc, type, loop.getResult(0)));
     return success();
   }
+
+  bool hardwareGather;
 };
 
 struct Reduction : OpRewritePattern<vector::ReductionOp> {
@@ -367,9 +410,11 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
          vector::CreateMaskOp::getOperationName().str(),
          vector::ReductionOp::getOperationName().str(),
          UnrealizedConversionCastOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &) {
+        [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &profile) {
           patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
-                       Broadcast, Step, Mask, Gather, Reduction, Reconcile>(patterns.getContext());
+                       Broadcast, Step, Mask, Reduction, Reconcile>(patterns.getContext());
+          patterns.add<Gather>(patterns.getContext(), profile.features.count("avx2") ||
+                                                           profile.features.count("avx512f"));
         }, true, {},
         [](DialectRegistry &r) { r.insert<WeftHostDialect, vector::VectorDialect>(); }},
        COMPILERINFRA_SOURCE});
