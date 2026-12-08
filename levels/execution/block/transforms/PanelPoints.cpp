@@ -102,7 +102,8 @@ void guardMaskedStripDots(OwnerTiles &t, scf::ForOp loop) {
 } // namespace
 
 FailureOr<SmallVector<Value>>
-OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop) {
+OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
+                               OwnerGuardRange guard) {
   int64_t span = projection.width;
   bool paired = space.hasAttr("block.pair_axis");
   auto asScalar = [&](Value v, StringRef algebra) -> Value {
@@ -121,11 +122,16 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop) {
   projection.full = full;
   projection.repairMaskedNaN = loop->hasAttr("block.repair_masked_nan");
   Value width = integer(span), lo = asScalar(lower, "min"), hi = asScalar(upper, "max");
+  if (guard.lower.value)
+    guard.lower.value = asScalar(at(guard.lower.value, projection.captures), "min");
+  if (guard.upper.value)
+    guard.upper.value = asScalar(at(guard.upper.value, projection.captures), "max");
+  auto [begin, end] = clampOwnerRange(b, loc, lo, hi, guard);
   Value start =
-      full ? lo
+      full && !guard.lower.value ? begin
            : Value(b.create<arith::MulIOp>(
-                 loc, b.create<arith::FloorDivSIOp>(loc, lo, width), width));
-  auto [l, points] = projection.createRange(loop, start, hi,
+                 loc, b.create<arith::FloorDivSIOp>(loc, begin, width), width));
+  auto [l, points] = projection.createRange(loop, start, end,
                                            loop->hasAttr("block.counted_panels"));
   l->setAttr("block.contribution_width", b.getI64IntegerAttr(span));
   for (StringRef attr : {"kir.reassociate", "block.online_normalization"})

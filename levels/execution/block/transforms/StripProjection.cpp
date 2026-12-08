@@ -138,13 +138,8 @@ Value StripProjection::panelDomain(Value first, Value limit, Value lower,
     inside = t.like(one, type(Axis::Member, t.b.getI1Type()));
     return indices;
   }
-  // Lanes are already limited by the strip width. Comparing against the
-  // remaining extent also handles a partial strip without adding to its end.
-  Value remaining = t.b.create<arith::SubIOp>(t.loc, limit, base);
-  Value inTail = t.b.create<arith::CmpIOp>(
-      t.loc, arith::CmpIPredicate::ult, lanes,
-      t.like(remaining, lanes.getType()));
-  inside = intersect(lowerBound(indices, t.like(first, indices.getType())), inTail);
+  inside = intersect(lowerBound(indices, t.like(first, indices.getType())),
+                     upperBound(indices, t.like(limit, indices.getType())));
   if (uniformTokens)
     return indices;
   auto across = [&](Value value, Axis axis) {
@@ -153,8 +148,7 @@ Value StripProjection::panelDomain(Value first, Value limit, Value lower,
   Value positions = across(indices, Axis::Member);
   pairedLive = intersect(lowerBound(positions, across(lower, Axis::Owner)),
                          upperBound(positions, across(upper, Axis::Owner)));
-  pairedLive = intersect(intersect(pairedLive, across(inside, Axis::Member)),
-                         across(active, Axis::Owner));
+  pairedLive = intersect(pairedLive, across(active, Axis::Owner));
   if (repairMaskedNaN)
     inside = t.reduce(pairedLive, "max", 0);
   return indices;

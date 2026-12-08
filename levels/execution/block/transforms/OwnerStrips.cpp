@@ -77,6 +77,7 @@ LogicalResult OwnerTiles::projectStrip(scf::ForOp source, Values &env, Value mas
       uniformRowPublication(source, env, mask))
     return success();
 
+  auto guard = members ? OwnerGuardRange{} : guardedOwnerRange(source);
   // Keep the logical graph intact for later uses, row reuse and nested replay.
   // Only the clone's point region is consumed by per-op tile patterns.
   OpBuilder staging(source);
@@ -86,7 +87,7 @@ LogicalResult OwnerTiles::projectStrip(scf::ForOp source, Values &env, Value mas
   StripProjection projection{*this, env, width.getInt(), mask, {},
                              source.getNumResults() != 0};
   auto values = members ? projectMemberPoints(projection, points, stableExtreme(points))
-                        : projectPanelPoints(projection, points);
+                        : projectPanelPoints(projection, points, guard);
   points.erase();
   if (failed(values))
     return failure();

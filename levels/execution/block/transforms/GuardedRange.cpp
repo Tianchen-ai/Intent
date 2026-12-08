@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
+#include "intentdsl/levels/execution/block/ir/FoldIssue.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "mlir/Analysis/SliceAnalysis.h"
@@ -9,28 +10,31 @@
 namespace intentdsl::block {
 using namespace mlir;
 namespace {
-struct Limit {
-  Value value;
-  bool inclusive;
-};
-
-std::optional<Limit> limitFor(Value predicate, scf::ForOp loop) {
+void collectGuardBounds(Value predicate, scf::ForOp loop, OwnerGuardRange &range) {
+  if (auto conjunction = predicate.getDefiningOp<arith::AndIOp>()) {
+    collectGuardBounds(conjunction.getLhs(), loop, range);
+    collectGuardBounds(conjunction.getRhs(), loop, range);
+    return;
+  }
   auto cmp = predicate.getDefiningOp<arith::CmpIOp>();
   if (!cmp)
-    return {};
+    return;
   Value iv = loop.getInductionVar();
-  Value bound = cmp.getRhs();
-  auto pred = cmp.getPredicate();
+  bool ivOnLeft = cmp.getLhs() == iv;
+  if (!ivOnLeft && cmp.getRhs() != iv)
+    return;
+  Value bound = ivOnLeft ? cmp.getRhs() : cmp.getLhs();
+  if (!loop.isDefinedOutsideOfLoop(bound))
+    return;
   using P = arith::CmpIPredicate;
-  if (cmp.getLhs() != iv) {
-    if (cmp.getRhs() != iv || (pred != P::sge && pred != P::sgt))
-      return {};
-    bound = cmp.getLhs();
-    pred = pred == P::sge ? P::sle : P::slt;
-  }
-  if (!loop.isDefinedOutsideOfLoop(bound) || (pred != P::sle && pred != P::slt))
-    return {};
-  return Limit{bound, pred == P::sle};
+  auto pred = cmp.getPredicate();
+  bool less = pred == P::sle || pred == P::slt;
+  if (!less && pred != P::sge && pred != P::sgt)
+    return;
+  if (less == ivOnLeft)
+    range.upper = {bound, pred == P::sle || pred == P::sge};
+  else if (getConstantIntValue(loop.getStep()) == 1)
+    range.lower = {bound, pred == P::sle || pred == P::sge};
 }
 
 bool hasNeutralValue(Value v, Operation *combine) {
@@ -47,6 +51,12 @@ bool hasNeutralValue(Value v, Operation *combine) {
 }
 
 Value contributionGuard(Value term, Operation *combine) {
+  if (isa<arith::AddFOp>(combine))
+    while (auto *cast = term.getDefiningOp()) {
+      if (!isa<arith::TruncFOp, arith::ExtFOp>(cast))
+        break;
+      term = cast->getOperand(0);
+    }
   if (auto select = term.getDefiningOp<arith::SelectOp>();
       select && hasNeutralValue(select.getFalseValue(), combine))
     return select.getCondition();
@@ -73,8 +83,8 @@ bool maySkip(Operation *op) {
 
 // A branch may carry the original accumulator on its false edge, or the
 // combiner may see its identity there. Every carried result must be covered.
-std::optional<Limit> guardedLimit(scf::ForOp loop) {
-  Value guard;
+OwnerGuardRange guardedBounds(scf::ForOp loop) {
+  OwnerGuardRange range;
   if (loop.getNumRegionIterArgs() == 0) {
     scf::IfOp onlyEffect;
     for (Operation &op : loop.getBody()->without_terminator()) {
@@ -90,13 +100,15 @@ std::optional<Limit> guardedLimit(scf::ForOp loop) {
     }
     if (!onlyEffect)
       return {};
-    return limitFor(onlyEffect.getCondition(), loop);
+    collectGuardBounds(onlyEffect.getCondition(), loop, range);
+    return range;
   }
   if (loop.getBody()->walk([&](Operation *op) {
         return maySkip(op) ? WalkResult::advance() : WalkResult::interrupt();
       }).wasInterrupted())
     return {};
   auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+  bool first = true;
   for (auto [i, old] : llvm::enumerate(loop.getRegionIterArgs())) {
     Value next = yield.getOperand(i);
     if (next == old)
@@ -116,13 +128,27 @@ std::optional<Limit> guardedLimit(scf::ForOp loop) {
           !(loop->hasAttr("kir.reassociate") ||
             kir::hasFastMath(combiners[0], arith::FastMathFlags::reassoc)))
         return {};
-      condition = contributionGuard(term, combiners[0]);
+      auto *combine = combiners[0];
+      if (combine->hasAttr("block.masked_dot_update"))
+        if (auto dot = tileAccumulate(term, loop))
+          term = dot->weights;
+      condition = contributionGuard(term, combine);
     }
-    if (!condition || (guard && condition != guard))
+    if (!condition)
       return {};
-    guard = condition;
+    OwnerGuardRange carry;
+    collectGuardBounds(condition, loop, carry);
+    if (first) {
+      range = carry;
+      first = false;
+    } else {
+      if (!(range.lower == carry.lower))
+        range.lower = {};
+      if (!(range.upper == carry.upper))
+        range.upper = {};
+    }
   }
-  return guard ? limitFor(guard, loop) : std::nullopt;
+  return range;
 }
 
 scf::ForOp adjacentOnline(scf::ForOp loop, bool next) {
@@ -140,41 +166,57 @@ struct ClampGuardedRange : OpRewritePattern<scf::ForOp> {
 
   LogicalResult matchAndRewrite(scf::ForOp loop,
                                 PatternRewriter &rw) const override {
-    auto limit = guardedLimit(loop);
-    if (!limit)
+    // Panels tighten the traversal after projecting the bounds across owners.
+    if (loop->hasAttr("block.contribution_width"))
       return failure();
-    if (loop->hasAttr("block.online_normalization")) {
-      // A shared panel range is required by online fusion. Preserve the
-      // common traversal unless both reductions mask the same suffix.
-      auto other = adjacentOnline(loop, true);
-      auto previous = adjacentOnline(loop, false);
-      auto agrees = [&](scf::ForOp peer) {
-        auto bound = guardedLimit(peer);
-        return bound && bound->value == limit->value &&
-               bound->inclusive == limit->inclusive;
-      };
-      if ((!other || !agrees(other)) && (!previous || !agrees(previous)))
-        return rw.notifyMatchFailure(loop, "online pair needs the same guard bound");
-    }
-    Location loc = loop.getLoc();
-    Value upper = loop.getUpperBound();
-    Value clamped;
-    if (limit->inclusive) {
-      auto type = upper.getType();
-      Value one = rw.create<arith::ConstantOp>(loc, rw.getIntegerAttr(type, 1));
-      Value admitsExtra = rw.create<arith::CmpIOp>(
-          loc, arith::CmpIPredicate::slt, limit->value, upper);
-      Value inclusiveEnd = rw.create<arith::AddIOp>(loc, limit->value, one);
-      clamped = rw.create<arith::SelectOp>(loc, admitsExtra, inclusiveEnd, upper);
-    } else {
-      clamped = rw.create<arith::MinSIOp>(loc, upper, limit->value);
-    }
-    clamped = rw.create<arith::MaxSIOp>(loc, loop.getLowerBound(), clamped);
-    rw.modifyOpInPlace(loop, [&] { loop.getUpperBoundMutable().assign(clamped); });
+    auto range = guardedOwnerRange(loop);
+    if (!range.lower.value && !range.upper.value)
+      return failure();
+    auto [lo, hi] = clampOwnerRange(rw, loop.getLoc(), loop.getLowerBound(),
+                                    loop.getUpperBound(), range);
+    rw.modifyOpInPlace(loop, [&] {
+      loop.setLowerBound(lo);
+      loop.setUpperBound(hi);
+    });
     return success();
   }
 };
 } // namespace
+
+OwnerGuardRange guardedOwnerRange(scf::ForOp loop) {
+  auto range = guardedBounds(loop);
+  if (!loop->hasAttr("block.online_normalization"))
+    return range;
+  // Online fusion needs both strips to cover the same panels.
+  for (bool next : {true, false})
+    if (auto peer = adjacentOnline(loop, next);
+        peer && guardedBounds(peer) == range)
+      return range;
+  return {};
+}
+
+std::pair<Value, Value> clampOwnerRange(OpBuilder &b, Location loc, Value lo,
+                                       Value hi, OwnerGuardRange range) {
+  auto exclusive = [&](Value bound) -> Value {
+    // Select the original end if adding one would exceed it.
+    Value belowEnd = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                            bound, hi);
+    Value one = b.create<arith::ConstantOp>(
+        loc, b.getIntegerAttr(bound.getType(), 1));
+    Value next = b.create<arith::AddIOp>(loc, bound, one);
+    return b.create<arith::SelectOp>(loc, belowEnd, next, hi);
+  };
+  if (range.lower.value) {
+    Value begin = range.lower.inclusive ? range.lower.value
+                                        : exclusive(range.lower.value);
+    lo = b.create<arith::MaxSIOp>(loc, lo, begin);
+  }
+  if (range.upper.value)
+    hi = range.upper.inclusive ? exclusive(range.upper.value)
+                               : Value(b.create<arith::MinSIOp>(
+                                     loc, hi, range.upper.value));
+  return {lo, hi};
+}
 
 void clampGuardedOwnerRanges(Operation &scope) {
   RewritePatternSet patterns(scope.getContext());

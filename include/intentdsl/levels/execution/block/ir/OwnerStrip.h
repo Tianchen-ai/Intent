@@ -18,6 +18,23 @@ int64_t memberStripWidth(mlir::scf::ForOp, mlir::Operation &space,
                          int64_t extent, int64_t ownerTile,
                          const compilerinfra::TargetProfile &);
 mlir::LogicalResult fuseOnlineOwnerStrips(mlir::Operation &);
+struct OwnerGuardBound {
+  mlir::Value value;
+  bool inclusive = false;
+  bool operator==(const OwnerGuardBound &other) const {
+    return value == other.value && inclusive == other.inclusive;
+  }
+};
+struct OwnerGuardRange {
+  OwnerGuardBound lower, upper;
+  bool operator==(const OwnerGuardRange &other) const {
+    return lower == other.lower && upper == other.upper;
+  }
+};
+OwnerGuardRange guardedOwnerRange(mlir::scf::ForOp);
+std::pair<mlir::Value, mlir::Value>
+clampOwnerRange(mlir::OpBuilder &, mlir::Location, mlir::Value lower,
+                mlir::Value upper, OwnerGuardRange);
 void clampGuardedOwnerRanges(mlir::Operation &);
 mlir::LogicalResult
 prepareOnlineOwnerStrips(mlir::Operation &, int64_t width,

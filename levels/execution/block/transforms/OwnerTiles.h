@@ -25,7 +25,8 @@ struct OwnerTiles : Tiles {
   LogicalResult projectStrip(scf::ForOp, Values &, Value mask);
   FailureOr<SmallVector<Value>> projectMemberPoints(
       StripProjection &, scf::ForOp, std::optional<ExtremeCarry>);
-  FailureOr<SmallVector<Value>> projectPanelPoints(StripProjection &, scf::ForOp);
+  FailureOr<SmallVector<Value>> projectPanelPoints(StripProjection &, scf::ForOp,
+                                                    OwnerGuardRange);
   struct RowValue { Operation *producer; SmallVector<Value> prefix; Value tile; int64_t validLanes; };
   DenseMap<Value, RowValue> rowValues;
   void rememberRow(scf::ForOp loop, memref::StoreOp store, Value tile, Value mask, int64_t validLanes);

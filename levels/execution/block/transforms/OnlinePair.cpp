@@ -405,8 +405,6 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
     }
     llvm::append_range(nextValues, presence);
     rw.create<scf::YieldOp>(loc, nextValues);
-    DominanceInfo dominance(loop);
-    eliminateCommonSubExpressions(rw, dominance, loop);
 
     rw.setInsertionPointAfter(loop);
     Value allNegInf = empty(loop.getResult(0));
@@ -489,7 +487,8 @@ struct PrepareOnlinePanels : OpRewritePattern<scf::ForOp> {
   llvm::function_ref<bool(scf::ForOp)> canPlace;
 };
 
-LogicalResult applyOnlinePatterns(Operation &scope, RewritePatternSet patterns) {
+LogicalResult applyOnlinePatterns(Operation &scope, RewritePatternSet patterns,
+                                  bool *changed = nullptr) {
   SmallVector<Operation *> loops;
   scope.walk([&](scf::ForOp loop) { loops.push_back(loop); });
   GreedyRewriteConfig config;
@@ -497,14 +496,24 @@ LogicalResult applyOnlinePatterns(Operation &scope, RewritePatternSet patterns) 
   config.fold = false;
   config.cseConstants = false;
   config.enableRegionSimplification = GreedySimplifyRegionLevel::Disabled;
-  return applyOpPatternsGreedily(loops, std::move(patterns), config);
+  return applyOpPatternsGreedily(loops, std::move(patterns), config, changed);
 }
 } // namespace
 
 LogicalResult fuseOnlineOwnerStrips(Operation &scope) {
   RewritePatternSet patterns(scope.getContext());
   patterns.add<FuseOnlinePair>(scope.getContext());
-  return applyOnlinePatterns(scope, std::move(patterns));
+  bool changed = false;
+  if (failed(applyOnlinePatterns(scope, std::move(patterns), &changed)))
+    return failure();
+  if (changed) {
+    // The cloned panels can use equivalent constants and addresses defined
+    // above the fused loop. Include their definitions in the CSE traversal.
+    IRRewriter rewriter(scope.getContext());
+    DominanceInfo dominance(&scope);
+    eliminateCommonSubExpressions(rewriter, dominance, &scope);
+  }
+  return success();
 }
 
 LogicalResult
