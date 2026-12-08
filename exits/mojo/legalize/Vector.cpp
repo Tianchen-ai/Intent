@@ -141,6 +141,30 @@ struct Mask : OpConversionPattern<vector::CreateMaskOp> {
   }
 };
 
+StringRef nativeReduction(vector::CombiningKind kind, Type type) {
+  using Kind = vector::CombiningKind;
+  switch (kind) {
+  case Kind::ADD:
+    return type.isInteger(1) ? "" : "add";
+  case Kind::MUL:
+    return type.isInteger(1) ? "and" : "mul";
+  case Kind::AND:
+    return "and";
+  case Kind::OR:
+    return "or";
+  case Kind::MINSI:
+    return type.isInteger(1) ? "or" : "min";
+  case Kind::MAXSI:
+    return type.isInteger(1) ? "and" : "max";
+  case Kind::MINUI:
+    return type.isInteger(1) ? "and" : "";
+  case Kind::MAXUI:
+    return type.isInteger(1) ? "or" : "";
+  default:
+    return "";
+  }
+}
+
 struct Reduction : OpConversionPattern<vector::ReductionOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(vector::ReductionOp op, OpAdaptor a,
@@ -180,12 +204,12 @@ struct Reduction : OpConversionPattern<vector::ReductionOp> {
                            : reduced);
       return success();
     }
-    if (op.getKind() == vector::CombiningKind::ADD &&
-        (type.isF32() || type.isInteger(32))) {
-      Value sum = rw.create<MojoLaneSum>(loc, type, a.getVector());
+    StringRef method = nativeReduction(op.getKind(), type);
+    if (vectorType.getRank() == 1 && !method.empty()) {
+      Value reduced = rw.create<MojoHorizontalReduce>(loc, type, a.getVector(), method);
       rw.replaceOp(op, acc ? vector::makeArithReduction(
-                                 rw, loc, op.getKind(), sum, acc, op.getFastmathAttr())
-                           : sum);
+                                 rw, loc, op.getKind(), reduced, acc, op.getFastmathAttr())
+                           : reduced);
       return success();
     }
     for (int64_t i = 0; i < vectorType.getNumElements(); ++i) {
@@ -196,6 +220,19 @@ struct Reduction : OpConversionPattern<vector::ReductionOp> {
                 : element;
     }
     rw.replaceOp(op, acc);
+    return success();
+  }
+};
+
+struct Shuffle : OpConversionPattern<vector::ShuffleOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(vector::ShuffleOp op, OpAdaptor a,
+                                ConversionPatternRewriter &rw) const override {
+    auto type = op.getResult().getType();
+    if (type.isScalable() || type.getRank() != 1)
+      return failure();
+    rw.replaceOpWithNewOp<MojoSimdShuffle>(op, type, a.getV1(), a.getV2(),
+                                           op.getMaskAttr());
     return success();
   }
 };
@@ -221,11 +258,12 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
          vector::StepOp::getOperationName().str(),
          vector::CreateMaskOp::getOperationName().str(),
          vector::ReductionOp::getOperationName().str(),
+         vector::ShuffleOp::getOperationName().str(),
          vector::FMAOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const compilerinfra::TargetProfile &profile) {
           patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
-                       Broadcast, Step, Mask, Reduction, Fma>(*converter, patterns.getContext());
+                       Broadcast, Step, Mask, Reduction, Shuffle, Fma>(*converter, patterns.getContext());
           patterns.add<Gather>(*converter, patterns.getContext(),
                                profile.features.count("avx2") ||
                                    profile.features.count("avx512f"));

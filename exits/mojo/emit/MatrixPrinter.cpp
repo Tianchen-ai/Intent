@@ -205,6 +205,8 @@ TerminalPrinter mojoMatrixPrinter() {
     p.allowEnumStringAttr(arithOp, "denormal-fp-math", denormalModes);
   p.allowEnumStringAttr("math.absf", "denormal-fp-math", denormalModes);
   p.allowEnumStringAttr("math.roundeven", "denormal-fp-math", denormalModes);
+  p.allowEnumStringAttr("mojo_row.horizontal_reduce", "kind",
+                        {"add", "mul", "and", "or", "min", "max"});
 
   p.allowEnumStringAttr("mojo_row.vnni_dot4", "rhs_packing",
                         {"signed-dot4-panels"});
@@ -435,6 +437,32 @@ TerminalPrinter mojoMatrixPrinter() {
                return llvm::Error::success();
              });
   rules["mojo_row.lane_sum"] = PrintRule::format("var $r0 = $0.reduce_add()");
+  rules["mojo_row.horizontal_reduce"] =
+      PrintRule::format("var $r0 = $0.reduce_{kind}()");
+  enterLocal("mojo_row.simd_shuffle",
+             [](const LocalOpView &v, PrintContext &c) -> llvm::Error {
+               auto lhsType = cast<VectorType>(v.operandType(0));
+               auto mask = v.attrOfType<DenseI64ArrayAttr>("mask").asArrayRef();
+               SmallVector<std::string> lanes;
+               if (lhsType == v.operandType(1) && lhsType == v.resultType(0)) {
+                 for (int64_t lane : mask)
+                   lanes.push_back(std::to_string(std::max<int64_t>(0, lane)));
+                 c.line("var " + v.result(0).str() + " = " + v.operand(0).str() +
+                        ".shuffle[" + llvm::join(lanes, ", ") + "](" +
+                        v.operand(1).str() + ")");
+               } else {
+                 int64_t width = lhsType.getNumElements();
+                 for (int64_t lane : mask) {
+                   lane = std::max<int64_t>(0, lane);
+                   lanes.push_back(v.operand(lane < width ? 0 : 1).str() + "[" +
+                                   std::to_string(lane < width ? lane : lane - width) + "]");
+                 }
+                 c.line("var " + v.result(0).str() + " = " +
+                        mojoTypeSpec(v.resultType(0)) + "(" +
+                        llvm::join(lanes, ", ") + ")");
+               }
+               return llvm::Error::success();
+             });
   rules["mojo_row.lane_max"] = PrintRule::format(
       "var $r0 = bitcast[DType.float32](UInt32(0x7fc00000)) if $0.ne($0).reduce_or() else $0.reduce_max()");
   rules["mojo_row.lane_all"] = PrintRule::format("var $r0 = $0.reduce_and()");

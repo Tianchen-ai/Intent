@@ -362,6 +362,14 @@ def MojoLaneMax : RowInst<"lane_max"> {
   let arguments=(ins AnyType:$input, I64Attr:$width);
   let results=(outs F32:$result);
 }
+def MojoHorizontalReduce : RowInst<"horizontal_reduce", [Pure]> {
+  let arguments=(ins AnyShaped:$input, StrAttr:$kind);
+  let results=(outs AnyType:$result);
+}
+def MojoSimdShuffle : RowInst<"simd_shuffle", [Pure]> {
+  let arguments=(ins AnyShaped:$lhs, AnyShaped:$rhs, DenseI64ArrayAttr:$mask);
+  let results=(outs AnyShaped:$result);
+}
 def MojoLaneAll : RowInst<"lane_all", [Pure]> {
   let arguments=(ins AnyType:$input);
   let results=(outs I1:$result);
