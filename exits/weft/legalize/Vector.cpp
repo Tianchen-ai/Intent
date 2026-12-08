@@ -1,0 +1,320 @@
+#include "../ir/WeftTypes.h"
+#include "compilerinfra/Assembly.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/PatternMatch.h"
+#include "Dialect.h.inc"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
+namespace CI_UNIT_NAMESPACE {
+using namespace mlir;
+using namespace intentdsl::wefthost;
+
+namespace {
+Value castBetween(OpBuilder &b, Location loc, Type type, Value input) {
+  if (input.getType() == type)
+    return input;
+  if (auto cast = input.getDefiningOp<UnrealizedConversionCastOp>();
+      cast && cast->getNumOperands() == 1 && cast.getInputs().front().getType() == type)
+    return cast.getInputs().front();
+  return b.create<UnrealizedConversionCastOp>(loc, type, input).getResult(0);
+}
+
+Value native(OpBuilder &b, Location loc, Value value) {
+  if (auto type = dyn_cast<VectorType>(value.getType()))
+    return castBetween(b, loc, memberVectorType(type), value);
+  return castBetween(b, loc, memberScalarType(value.getType()), value);
+}
+
+struct Reconcile : OpRewritePattern<UnrealizedConversionCastOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(UnrealizedConversionCastOp op,
+                                PatternRewriter &rw) const override {
+    if (op->getNumOperands() != 1 || op->getNumResults() != 1)
+      return failure();
+    if (op.getInputs().front().getType() == op.getResult(0).getType()) {
+      rw.replaceOp(op, op.getInputs());
+      return success();
+    }
+    auto inner = op.getInputs().front().getDefiningOp<UnrealizedConversionCastOp>();
+    if (!inner || inner->getNumOperands() != 1 ||
+        inner.getInputs().front().getType() != op.getResult(0).getType())
+      return failure();
+    rw.replaceOp(op, inner.getInputs());
+    return success();
+  }
+};
+
+Value splat(OpBuilder &b, Location loc, WeftType type, Value input) {
+  if (input.getType() != type.getElementType())
+    input = b.create<TaskCastOp>(loc, type.getElementType(), input, "cast");
+  return b.create<TaskNewOp>(loc, type, input);
+}
+
+Value constant(OpBuilder &b, Location loc, int64_t n) {
+  return b.create<TaskConstOp>(loc, b.getIndexType(), b.getIndexAttr(n));
+}
+
+Value binary(OpBuilder &b, Location loc, StringRef kind, Value lhs, Value rhs,
+             arith::FastMathFlagsAttr fastmath = {}) {
+  return b.create<TaskBinaryOp>(loc, lhs.getType(), lhs, rhs,
+                                b.getStringAttr(kind), fastmath);
+}
+
+Value compare(OpBuilder &b, Location loc, StringRef pred, Value lhs, Value rhs) {
+  Type type = b.getI1Type();
+  if (auto shaped = dyn_cast<WeftType>(lhs.getType()))
+    type = WeftType::getValue(b.getContext(), type, shaped.getDims(), shaped.getAxes());
+  return b.create<TaskCompareOp>(loc, type, lhs, rhs, pred);
+}
+
+Value extract(OpBuilder &b, Location loc, Value vector, Value index) {
+  return b.create<TaskExtractOp>(
+      loc, cast<WeftType>(vector.getType()).getElementType(), vector, index,
+      b.getStringAttr("index"), UnitAttr());
+}
+
+struct Broadcast : OpRewritePattern<vector::BroadcastOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::BroadcastOp op, PatternRewriter &rw) const override {
+    if (!op.getSource().getType().isIntOrIndexOrFloat())
+      return failure();
+    auto type = cast<VectorType>(op.getType());
+    Value value = splat(rw, op.getLoc(), memberVectorType(type),
+                        native(rw, op.getLoc(), op.getSource()));
+    rw.replaceOp(op, castBetween(rw, op.getLoc(), type, value));
+    return success();
+  }
+};
+
+Value iota(OpBuilder &b, Location loc, int64_t width) {
+  auto type = memberVectorType(VectorType::get({width}, b.getIndexType()));
+  auto indices = WeftType::getValue(b.getContext(), b.getIndexType(),
+                                    type.getDims(), type.getAxes());
+  Value lanes = b.create<TaskIotaOp>(loc, indices, 0, width);
+  return b.create<TaskCastOp>(loc, type, lanes, "cast");
+}
+
+struct Step : OpRewritePattern<vector::StepOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::StepOp op, PatternRewriter &rw) const override {
+    auto type = op.getResult().getType();
+    if (type.isScalable())
+      return failure();
+    rw.replaceOp(op, castBetween(rw, op.getLoc(), type,
+                                  iota(rw, op.getLoc(), type.getNumElements())));
+    return success();
+  }
+};
+
+struct Mask : OpRewritePattern<vector::CreateMaskOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::CreateMaskOp op, PatternRewriter &rw) const override {
+    auto type = op.getVectorType();
+    if (type.isScalable() || type.getRank() != 1)
+      return failure();
+    auto loc = op.getLoc();
+    Value lanes = iota(rw, loc, type.getNumElements());
+    Value bound = splat(rw, loc, cast<WeftType>(lanes.getType()), op.getOperand(0));
+    rw.replaceOp(op, castBetween(rw, loc, type, compare(rw, loc, "lt", lanes, bound)));
+    return success();
+  }
+};
+
+Value slice(OpBuilder &b, Location loc, Value view, ValueRange indices,
+            bool wholeAxis, Type type, bool admit) {
+  SmallVector<Value> operands{view};
+  llvm::append_range(operands, indices);
+  SmallVector<Attribute> selectors(indices.size(), b.getStringAttr("index"));
+  if (wholeAxis)
+    selectors.push_back(b.getStringAttr("all"));
+  auto viewType = cast<WeftType>(view.getType());
+  auto sliceType = WeftType::getSlice(
+      b.getContext(), viewType.getElementType(),
+      wholeAxis ? viewType.getDims().take_back() : ArrayRef<int64_t>(),
+      wholeAxis ? viewType.getAxes().take_back() : ArrayRef<int64_t>());
+  return b.create<TaskSliceOp>(loc, admit ? type : sliceType, operands,
+                              b.getArrayAttr(selectors), sliceType, admit);
+}
+
+template <typename Op>
+struct Transfer : OpRewritePattern<Op> {
+  using OpRewritePattern<Op>::OpRewritePattern;
+  LogicalResult matchAndRewrite(Op op, PatternRewriter &rw) const override {
+    constexpr bool read = std::is_same_v<Op, vector::TransferReadOp>;
+    auto type = op.getVectorType();
+    auto loc = op.getLoc();
+    auto binding = op.getSource().template getDefiningOp<UnrealizedConversionCastOp>();
+    if (!binding || binding.getInputs().size() != 1 || type.isScalable() ||
+        type.getRank() != 1 || !op.getPermutationMap().isMinorIdentity() ||
+        op.getIndices().empty())
+      return failure();
+    Value view = binding.getInputs().front();
+    auto viewType = dyn_cast<WeftType>(view.getType());
+    if (!viewType || viewType.getKind() != WeftTypeKind::View ||
+        viewType.getDims().size() != op.getIndices().size() ||
+        (!op.isDimInBounds(0) && viewType.getDims().back() <= 0))
+      return failure();
+
+    auto vectorType = memberVectorType(type);
+    int64_t width = type.getNumElements();
+    if (op.isDimInBounds(0) && !op.getMask()) {
+      auto row = slice(rw, loc, view, op.getIndices().drop_back(), true, {}, false);
+      int64_t axis = viewType.getAxes().back();
+      auto rowVector = WeftType::getValue(rw.getContext(), vectorType.getElementType(),
+                                          {width}, {axis});
+      auto rowSlice = WeftType::getSlice(rw.getContext(), viewType.getElementType(),
+                                         {width}, {axis});
+      auto offset = op.getIndices().back();
+      auto args = ValueRange{row, offset};
+      // Use the slice dimension for the memory op, then relabel the local lanes.
+      if constexpr (read) {
+        Value values = rw.create<TaskSubviewOp>(
+            loc, rowVector, args, rw.getI64IntegerAttr(width), DenseI64ArrayAttr(),
+            IntegerAttr(), rw.getBoolAttr(true));
+        Value local = rw.create<TaskReshapeOp>(loc, vectorType, values,
+                                               rw.getDenseI64ArrayAttr({axis}));
+        rw.replaceOp(op, castBetween(rw, loc, type, local));
+      } else {
+        Value target = rw.create<TaskSubviewOp>(
+            loc, rowSlice, args, rw.getI64IntegerAttr(width), DenseI64ArrayAttr(),
+            IntegerAttr(), rw.getBoolAttr(false));
+        Value values = rw.create<TaskReshapeOp>(loc, rowVector,
+            native(rw, loc, op.getVector()), rw.getDenseI64ArrayAttr({0}));
+        rw.create<TaskCommitOp>(loc, values, target);
+        rw.eraseOp(op);
+      }
+      return success();
+    }
+
+    // Views do not expose a masked vector commit. Visit one lane at a time
+    // and execute the scalar access only inside its guard.
+    Value lanes = iota(rw, loc, width);
+    Value mask = op.getMask() ? native(rw, loc, op.getMask()) : Value();
+    Value initial;
+    if constexpr (read)
+      initial = splat(rw, loc, vectorType, native(rw, loc, op.getPadding()));
+    else
+      initial = native(rw, loc, op.getVector());
+
+    Value lo = constant(rw, loc, 0), hi = constant(rw, loc, width),
+          one = constant(rw, loc, 1);
+    auto loop = rw.create<TaskForOp>(loc,
+        read ? TypeRange{vectorType} : TypeRange{}, lo, hi, one,
+        read ? ValueRange{initial} : ValueRange{});
+    auto &body = loop.getBody().emplaceBlock();
+    Value lane = body.addArgument(rw.getIndexType(), loc);
+    Value carried = read ? body.addArgument(vectorType, loc) : initial;
+    rw.setInsertionPointToStart(&body);
+    SmallVector<Value> indices(op.getIndices());
+    indices.back() = binary(rw, loc, "add", indices.back(), lane);
+    Value valid = mask ? extract(rw, loc, mask, lane) : Value();
+    if (!op.isDimInBounds(0)) {
+      auto ui64 = IntegerType::get(rw.getContext(), 64, IntegerType::Unsigned);
+      Value point = rw.create<TaskCastOp>(loc, ui64, indices.back(), "cast");
+      Value extent = rw.create<TaskConstOp>(
+          loc, ui64, rw.getIntegerAttr(ui64, viewType.getDims().back()));
+      Value inRange = compare(rw, loc, "lt", point, extent);
+      valid = valid ? binary(rw, loc, "and", valid, inRange) : inRange;
+    }
+    auto guard = rw.create<TaskIfOp>(loc, read ? TypeRange{vectorType} : TypeRange{}, valid);
+    auto &inside = guard.getThenRegion().emplaceBlock();
+    auto &outside = guard.getElseRegion().emplaceBlock();
+    rw.setInsertionPointToStart(&inside);
+    if constexpr (read) {
+      Value loaded = slice(rw, loc, view, indices, false, vectorType.getElementType(), true);
+      Value isLane = compare(rw, loc, "eq", lanes, splat(rw, loc, cast<WeftType>(lanes.getType()), lane));
+      Value next = rw.create<TaskSelectOp>(loc, vectorType, isLane,
+          splat(rw, loc, vectorType, loaded), carried);
+      rw.create<TaskYieldOp>(loc, next);
+      rw.setInsertionPointToStart(&outside);
+      rw.create<TaskYieldOp>(loc, carried);
+    } else {
+      rw.create<TaskCommitOp>(loc, extract(rw, loc, carried, lane),
+                              slice(rw, loc, view, indices, false, {}, false));
+      rw.create<TaskYieldOp>(loc, ValueRange{});
+      rw.setInsertionPointToStart(&outside);
+      rw.create<TaskYieldOp>(loc, ValueRange{});
+    }
+    rw.setInsertionPointToEnd(&body);
+    rw.create<TaskYieldOp>(loc, guard.getResults());
+    rw.setInsertionPoint(op);
+    if constexpr (read)
+      rw.replaceOp(op, castBetween(rw, loc, type, loop.getResult(0)));
+    else
+      rw.eraseOp(op);
+    return success();
+  }
+};
+
+struct Reduction : OpRewritePattern<vector::ReductionOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::ReductionOp op, PatternRewriter &rw) const override {
+    auto loc = op.getLoc();
+    auto type = memberScalarType(op.getType());
+    auto kind = op.getKind();
+    using Kind = vector::CombiningKind;
+    StringRef operation;
+    switch (kind) {
+    case Kind::ADD: operation = "add"; break;
+    case Kind::MUL: operation = "mul"; break;
+    case Kind::MINIMUMF: operation = "minimum"; break;
+    case Kind::MAXIMUMF: operation = "maximum"; break;
+    case Kind::MINNUMF: case Kind::MINSI: case Kind::MINUI: operation = "min"; break;
+    case Kind::MAXNUMF: case Kind::MAXSI: case Kind::MAXUI: operation = "max"; break;
+    case Kind::AND: operation = "and"; break;
+    case Kind::OR: operation = "or"; break;
+    case Kind::XOR: operation = "xor"; break;
+    default: return failure();
+    }
+    Value input = native(rw, loc, op.getVector());
+    Value accum = op.getAcc() ? native(rw, loc, op.getAcc()) : Value();
+    if (kind == Kind::MINUI || kind == Kind::MAXUI) {
+      type = IntegerType::get(rw.getContext(), type.getIntOrFloatBitWidth(), IntegerType::Unsigned);
+      auto source = cast<WeftType>(input.getType());
+      auto unsignedType = WeftType::getValue(rw.getContext(), type, source.getDims(), source.getAxes());
+      input = rw.create<TaskCastOp>(loc, unsignedType, input, "cast");
+      if (accum)
+        accum = rw.create<TaskCastOp>(loc, type, accum, "cast");
+    }
+    if (kind == Kind::MUL) {
+      auto shape = cast<WeftType>(input.getType()).getDims();
+      for (int64_t i = 0; i < shape.front(); ++i) {
+        Value element = extract(rw, loc, input, constant(rw, loc, i));
+        accum = accum ? binary(rw, loc, operation, accum, element, op.getFastmathAttr())
+                      : element;
+      }
+    } else {
+      Value reduced = rw.create<TaskReduceOp>(loc, type, input, operation, 0);
+      accum = accum ? binary(rw, loc, operation, accum, reduced, op.getFastmathAttr())
+                    : reduced;
+    }
+    if (type != memberScalarType(op.getType()))
+      accum = rw.create<TaskCastOp>(loc, memberScalarType(op.getType()), accum, "cast");
+    rw.replaceOp(op, castBetween(rw, loc, op.getType(), accum));
+    return success();
+  }
+};
+} // namespace
+
+void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
+  gate.illegalDialects.insert(vector::VectorDialect::getDialectNamespace().str());
+  gate.illegalOps.insert(UnrealizedConversionCastOp::getOperationName().str());
+  unit.patterns.push_back(
+      {{"member-vectors", "weft@realized", compilerinfra::PatternKind::Rewrite,
+        {vector::TransferReadOp::getOperationName().str(),
+         vector::TransferWriteOp::getOperationName().str(),
+         vector::BroadcastOp::getOperationName().str(),
+         vector::StepOp::getOperationName().str(),
+         vector::CreateMaskOp::getOperationName().str(),
+         vector::ReductionOp::getOperationName().str(),
+         UnrealizedConversionCastOp::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &) {
+          patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
+                       Broadcast, Step, Mask, Reduction, Reconcile>(patterns.getContext());
+        }, true, {},
+        [](DialectRegistry &r) { r.insert<WeftHostDialect, vector::VectorDialect>(); }},
+       COMPILERINFRA_SOURCE});
+}
+} // namespace CI_UNIT_NAMESPACE

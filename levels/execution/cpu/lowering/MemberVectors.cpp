@@ -268,9 +268,10 @@ struct PointProjection {
     Value first = scalar.lookupOrDefault(v);
     Value result = b.create<vector::BroadcastOp>(loc, type(v.getType()), first);
     if (plan.lane(v) == Lane::Ramp) {
-      auto offsets = llvm::to_vector(llvm::seq<int64_t>(0, plan.width));
-      auto attr = DenseIntElementsAttr::get(type(v.getType()), offsets);
-      Value offset = b.create<arith::ConstantOp>(loc, attr);
+      auto indexType = type(b.getIndexType());
+      Value offset = b.create<vector::StepOp>(loc, indexType);
+      if (!v.getType().isIndex())
+        offset = b.create<arith::IndexCastOp>(loc, type(v.getType()), offset);
       result = b.create<arith::AddIOp>(loc, result, offset);
     }
     vectors[v] = result;
@@ -361,6 +362,9 @@ struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
     });
     Location loc = loop.getLoc();
     auto strip = shared::stripMineOwner(rw, loop, plan->width);
+    for (StringRef attr : {"cpu.simd_inner_loop", "cpu.simd_exact_multiple",
+                           "cpu.inner_vector", "cpu.group_inner_vector"})
+      strip.tiles->removeAttr(attr);
     auto points = strip.points;
     // Carries outside the strip retain their original types. The points
     // region only determines the parallel contribution to one strip.

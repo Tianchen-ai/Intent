@@ -258,7 +258,11 @@ TerminalPrinter mojoMatrixPrinter() {
 
   enterLocal("arith.select",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               if (c.file == "entry.c") {
+               if (isa<VectorType>(view.operandType(0))) {
+                 c.line("var " + view.result(0).str() + " = " +
+                        view.operand(0).str() + ".select(" +
+                        view.operand(1).str() + ", " + view.operand(2).str() + ")");
+               } else if (c.file == "entry.c") {
                  c.line("const " + cHostScalarType(view.resultType(0)) + " " +
                         view.result(0).str() + " = (" + view.operand(0).str() +
                         " ? " + view.operand(1).str() + " : " +
@@ -637,6 +641,16 @@ TerminalPrinter mojoMatrixPrinter() {
                                     : (uns ? "UInt" : "Int") + std::to_string(bits);
     return ty + "(" + val.str() + ")";
   };
+  for (auto [name, function] :
+       {std::pair{"arith.minui", "min"}, {"arith.maxui", "max"}})
+    enterLocal(name, [signedCast, function](const LocalOpView &v, PrintContext &c) {
+      Type type = v.resultType(0);
+      auto choice = std::string(function) + "(" +
+                    signedCast(v.operand(0), type, true) + ", " +
+                    signedCast(v.operand(1), type, true) + ")";
+      c.line("var " + v.result(0).str() + " = " + signedCast(choice, type, false));
+      return llvm::Error::success();
+    });
   for (auto [n, tok] :
        {std::pair{"arith.divui", "//"}, {"arith.remui", "%"}, {"arith.shrui", ">>"}}) {
     enterLocal(n, [signedCast, tok](const LocalOpView &v, PrintContext &c) {
@@ -798,6 +812,16 @@ TerminalPrinter mojoMatrixPrinter() {
                  return llvm::createStringError(
                      "unsupported arith.cmpf predicate");
                }
+               if (isa<VectorType>(view.operandType(0))) {
+                 StringRef method = llvm::StringSwitch<StringRef>(tok)
+                                   .Case("==", "eq").Case("!=", "ne")
+                                   .Case("<", "lt").Case("<=", "le")
+                                   .Case(">", "gt").Case(">=", "ge");
+                 c.line("var " + view.result(0).str() + " = " +
+                        view.operand(0).str() + "." + method.str() + "(" +
+                        view.operand(1).str() + ")");
+                 return llvm::Error::success();
+               }
                c.line("var " + view.result(0).str() + " = (" +
                       view.operand(0).str() + " " + tok.str() + " " +
                       view.operand(1).str() + ")");
@@ -844,6 +868,10 @@ TerminalPrinter mojoMatrixPrinter() {
                  Type element = getElementTypeOrSelf(type);
                  if (element.isUnsignedInteger() || element.isInteger(1))
                    return value;
+                 if (isa<VectorType>(type))
+                   return value + ".cast[DType.uint" +
+                          std::to_string(element.isIndex() ? 64 :
+                                             element.getIntOrFloatBitWidth()) + "]()";
                  if (element.isIndex())
                    return c.file == "entry.c" ? "(uintptr_t)(" + value + ")"
                                               : "UInt(" + value + ")";
@@ -852,7 +880,14 @@ TerminalPrinter mojoMatrixPrinter() {
                    return "(uint" + bits + "_t)(" + value + ")";
                  return value + ".cast[DType.uint" + bits + "]()";
                };
-               if (c.file == "entry.c")
+               if (isa<VectorType>(view.operandType(0))) {
+                 StringRef method = llvm::StringSwitch<StringRef>(tok)
+                                   .Case("==", "eq").Case("!=", "ne")
+                                   .Case("<", "lt").Case("<=", "le")
+                                   .Case(">", "gt").Case(">=", "ge");
+                 c.line("var " + view.result(0).str() + " = " + operand(0) +
+                        "." + method.str() + "(" + operand(1) + ")");
+               } else if (c.file == "entry.c")
                  c.line("const int " + view.result(0).str() + " = (" +
                         operand(0) + " " + tok.str() + " " + operand(1) + ");");
                else
@@ -863,9 +898,11 @@ TerminalPrinter mojoMatrixPrinter() {
 
   enterLocal("arith.index_cast",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               c.line("var " + view.result(0).str() + " = " +
-                      mojoScalarType(view.resultType(0)) + "(" +
-                      view.operand(0).str() + ")");
+               Type type = view.resultType(0);
+               std::string expr = isa<VectorType>(type)
+                   ? view.operand(0).str() + ".cast[" + mojoDTypeName(type) + "]()"
+                   : mojoScalarType(type) + "(" + view.operand(0).str() + ")";
+               c.line("var " + view.result(0).str() + " = " + expr);
                return llvm::Error::success();
              });
 

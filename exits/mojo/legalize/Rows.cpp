@@ -2580,6 +2580,13 @@ struct RowLowerer {
         map.map(op.getResult(0), res);
         continue;
       }
+      if (op.getName().getDialectNamespace() == "vector" ||
+          (op.getNumRegions() == 0 && isMemoryEffectFree(&op))) {
+        if (!llvm::all_of(op.getOperands(), [&](Value v) { return map.contains(v); }))
+          return op.emitError("missing mapped operand for local legalization");
+        b.clone(op, map);
+        continue;
+      }
       return op.emitError("unrecognized Mojo sweep instruction ")
              << op.getName().getStringRef();
     }

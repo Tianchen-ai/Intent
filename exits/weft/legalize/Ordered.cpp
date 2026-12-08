@@ -25,6 +25,8 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/JSON.h"
@@ -236,11 +238,23 @@ struct OrderedLowerer {
   }
 
   std::string vectorType(Value v) {
+    if (auto vector = dyn_cast<VectorType>(v.getType()))
+      return intentdsl::wefthost::formatWeftType(
+          intentdsl::wefthost::memberVectorType(vector));
     auto [base, axis] = *intentdsl::kir::memberAxis(v);
     return "!weft_kernel.value<" +
            scalarType(cast<ShapedType>(v.getType()).getElementType()) + ",[" +
            std::to_string(dimOf(base, "cpu.shape", axis)) + "],[" +
            std::to_string(axesMap.at(base)[axis]) + "]>";
+  }
+
+  LogicalResult cloneLocal(Operation &op, int64_t lane) {
+    return intentdsl::wefthost::cloneLocal(
+        b, op, [&](Value source) { return lanes[lane].lookup(source).v; },
+        [&](Value source, Value target) {
+          lanes[lane][source] = {
+              target, intentdsl::wefthost::formatWeftType(target.getType())};
+        });
   }
 
   TaskTerm sliceView(int64_t l, Value view, ValueRange coords, int member,
@@ -3711,7 +3725,11 @@ struct OrderedLowerer {
         int64_t l = laneStart + stepIdx;
         auto val = [&](unsigned i) { return lanes[l].at(op.getOperand(i)); };
         TaskTerm res;
-        if (kind == "slice_read") {
+        if (op.getName().getDialectNamespace() == "vector") {
+          if (failed(cloneLocal(op, l)))
+            return failure();
+          continue;
+        } else if (kind == "slice_read") {
           std::string vTy = vectorType(op.getResult(0));
           res = sliceView(l, op.getOperand(0), op.getOperands().drop_front(),
                           op.getAttrOfType<IntegerAttr>("axis").getInt(), true,
@@ -3778,14 +3796,14 @@ struct OrderedLowerer {
         } else if (name == "arith.extf" || name == "arith.truncf" ||
                    name == "arith.index_cast" || name == "arith.sitofp" ||
                    name == "arith.fptosi") {
-          std::string dstTy = isa<RankedTensorType>(op.getResult(0).getType())
+          std::string dstTy = isa<RankedTensorType, VectorType>(op.getResult(0).getType())
                                   ? vectorType(op.getResult(0))
                                   : scalarType(op.getResult(0).getType());
           res = castOp(val(0), dstTy);
         } else if (name == "arith.extui" || name == "arith.extsi" || name=="arith.trunci" ||
                    name == "arith.uitofp" || name=="arith.shrui" || name=="arith.divui" || name=="arith.remui") {
           auto resultType=op.getResult(0).getType();
-          std::string dest=isa<RankedTensorType>(resultType)?vectorType(op.getResult(0)):scalarType(resultType);
+          std::string dest=isa<RankedTensorType, VectorType>(resultType)?vectorType(op.getResult(0)):scalarType(resultType);
           auto unsignedTerm=[&](TaskTerm term,Type original) {
             Type el=getElementTypeOrSelf(original);
             if(el.isInteger(1)) return term;
@@ -3817,13 +3835,19 @@ struct OrderedLowerer {
             res=bin("sub",zero,castOp(a,dest),dest);
           } else res=castOp(a,dest);
         } else if (name == "arith.bitcast") {
-          auto dest = isa<RankedTensorType>(op.getResult(0).getType())
+          auto dest = isa<RankedTensorType, VectorType>(op.getResult(0).getType())
                           ? vectorType(op.getResult(0)) : scalarType(op.getResult(0).getType());
           auto in = val(0);
           res = {makeOp(b, loc, "task_cast", in.v, b.getIndexType(),
                      {b.getNamedAttr("op_kind", b.getStringAttr("bitcast")),
                       b.getNamedAttr("in_type", b.getStringAttr(in.type)),
                       b.getNamedAttr("val_type", b.getStringAttr(dest))})->getResult(0), dest};
+        } else if (name=="arith.minui" || name=="arith.maxui") {
+          auto x = val(0), y = val(1);
+          std::string u = "ui" + std::to_string(op.getResult(0).getType().isIndex()
+                                                  ? 64 : op.getResult(0).getType().getIntOrFloatBitWidth());
+          res = sel(cmp(name == "arith.minui" ? "lt" : "gt",
+                        castOp(x, u), castOp(y, u), "i1"), x, y, x.type);
         } else if (name=="arith.minsi" || name=="arith.maxsi") {
           auto x=val(0), y=val(1);
           auto sx=x.type=="index"?castOp(x,"si64"):x, sy=y.type=="index"?castOp(y,"si64"):y;
@@ -3836,7 +3860,7 @@ struct OrderedLowerer {
             res = val(1);
           } else {
             TaskTerm cT = val(0), tT = val(1), fT = val(2);
-            std::string dstTy = isa<RankedTensorType>(op.getResult(0).getType())
+            std::string dstTy = isa<RankedTensorType, VectorType>(op.getResult(0).getType())
                                     ? vectorType(op.getResult(0))
                                     : scalarType(op.getResult(0).getType());
             res = sel(cT, tT, fT, dstTy);
@@ -3851,6 +3875,8 @@ struct OrderedLowerer {
                       b.getNamedAttr("val_type", b.getStringAttr(in.type))})
                   ->getResult(0);
           res = {v, in.type};
+        } else if (isa<arith::NegFOp>(op)) {
+          res = unaryOp("neg", val(0));
         } else if (auto k = intentdsl::kir::weftMathKind(name);
                    !k.empty() && op.getNumOperands() == 1) {
           res = unaryOp(k, val(0));
@@ -3895,7 +3921,7 @@ struct OrderedLowerer {
         } else if (auto fcmp = dyn_cast<arith::CmpFOp>(op)) {
           StringRef pred=floatPredicate(fcmp.getPredicate());
           if(pred.empty())return op.emitError("floating predicate requires arithmetic legalization");
-          std::string cTy = isa<RankedTensorType>(op.getResult(0).getType())
+          std::string cTy = isa<RankedTensorType, VectorType>(op.getResult(0).getType())
                                 ? vectorType(op.getResult(0))
                                 : std::string("i1");
           res = cmp(pred, val(0), val(1), cTy);
@@ -3913,8 +3939,17 @@ struct OrderedLowerer {
                          .Case("arith.ori", "or")
                          .Case("arith.xori", "xor")
                          .Default("");
-          if (tok.empty())
-            return op.emitError("unhandled ordered Weft instruction ") << name;
+          if (tok.empty()) {
+            if (!isMemoryEffectFree(&op))
+              return op.emitError("unhandled ordered Weft instruction ") << name;
+            if (failed(cloneLocal(op, l)))
+              return failure();
+            if (emitOnce)
+              for (int64_t k = 1; k < activeLanes; ++k)
+                for (Value v : op.getResults())
+                  lanes[l + k][v] = lanes[l].at(v);
+            continue;
+          }
           if (op.getResult(0).getType().isIndex() &&
               (name=="arith.divsi" || name=="arith.remsi" || name=="arith.shrsi")) {
             auto lhs=castOp(val(0),"si64"), rhs=castOp(val(1),"si64");

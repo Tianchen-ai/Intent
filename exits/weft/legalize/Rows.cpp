@@ -16,6 +16,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/JSON.h"
@@ -765,6 +766,16 @@ struct RowTaskBuilder {
         continue;
       }
 
+      if (op.getName().getDialectNamespace() == "vector") {
+        if (failed(intentdsl::wefthost::cloneLocal(
+                b, op, [&](Value source) { return lookup(source).v; },
+                [&](Value source, Value target) {
+                  localMap[source] = {
+                      target, intentdsl::wefthost::formatWeftType(target.getType())};
+                })))
+          return failure();
+        continue;
+      }
       Type resType = op.getResult(0).getType();
       std::string outTy =
           isa<RankedTensorType>(resType)
@@ -817,7 +828,15 @@ struct RowTaskBuilder {
         localMap[op.getResult(0)] = lowerBinary(*this, op, bKind, lookup(op.getOperand(0)),
                                               lookup(op.getOperand(1)), outTy);
       } else {
-        return op.emitError("unsupported Weft task operation ") << code;
+        if (!isMemoryEffectFree(&op))
+          return op.emitError("unsupported Weft task operation ") << code;
+        if (failed(intentdsl::wefthost::cloneLocal(
+                b, op, [&](Value source) { return lookup(source).v; },
+                [&](Value source, Value target) {
+                  localMap[source] = {
+                      target, intentdsl::wefthost::formatWeftType(target.getType())};
+                })))
+          return failure();
       }
     }
 

@@ -1209,7 +1209,13 @@ struct OrderedLowerer {
       return success();
     }
     StringRef ns = op.getName().getDialectNamespace();
-    if (ns == "arith" || ns == "math" || n == "mojo_row.erfc") {
+    if (ns == "vector" || isMemoryEffectFree(&op)) {
+      if (op.getNumRegions())
+        return op.emitError("expected a local operation");
+      for (auto [i, v] : llvm::enumerate(op.getOperands()))
+        if (!map.contains(v))
+          return op.emitError("missing mapped operand ") << i
+                 << " for local legalization";
       Operation *cloned = b.clone(op, map);
       // These scalar instructions are already assigned to a Mojo lane.
       // Keep arithmetic properties and discard the consumed CPU schedule.

@@ -1,0 +1,177 @@
+#include "compilerinfra/Assembly.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Transforms/DialectConversion.h"
+#include "Dialect.h.inc"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
+namespace CI_UNIT_NAMESPACE {
+using namespace mlir;
+using namespace intentdsl::rowmojo;
+
+namespace {
+Value splat(OpBuilder &b, Location loc, VectorType type, Value value) {
+  return b.create<MojoSplatScalar>(loc, type, value, type.getNumElements());
+}
+
+Value laneIds(OpBuilder &b, Location loc, VectorType type, Value base) {
+  return b.create<MojoSimdIotaAdd>(loc, type, base, type.getNumElements());
+}
+
+template <typename Op>
+struct Transfer : OpConversionPattern<Op> {
+  using OpConversionPattern<Op>::OpConversionPattern;
+  LogicalResult matchAndRewrite(
+      Op op, typename Op::Adaptor a,
+      ConversionPatternRewriter &rw) const override {
+    auto view = dyn_cast<BlockArgument>(a.getSource());
+    auto fn = op->template getParentOfType<func::FuncOp>();
+    auto type = op.getVectorType();
+    if (!fn || !view || type.isScalable() || type.getRank() != 1 ||
+        !op.getPermutationMap().isMinorIdentity() || a.getIndices().empty())
+      return failure();
+    auto strides = fn.template getArgAttrOfType<DenseI64ArrayAttr>(
+        view.getArgNumber(), "cpu.strides");
+    if (!strides || strides.size() != a.getIndices().size() || strides.asArrayRef().back() != 1)
+      return failure();
+    Location loc = op.getLoc();
+    auto offset = rw.create<MojoAddress>(
+        loc, view, a.getIndices(), strides, rw.getI32IntegerAttr(64),
+        DenseI64ArrayAttr(), DenseI64ArrayAttr(), DenseI64ArrayAttr());
+    Value mask = a.getMask();
+    if (!op.isDimInBounds(0)) {
+      auto shape = fn.template getArgAttrOfType<DenseI64ArrayAttr>(
+          view.getArgNumber(), "cpu.shape");
+      if (!shape || shape.size() != strides.size())
+        return failure();
+      auto indices = VectorType::get(type.getShape(), rw.getIndexType());
+      Value lane = laneIds(rw, loc, indices, a.getIndices().back());
+      Value extent = rw.create<arith::ConstantIndexOp>(loc, shape.asArrayRef().back());
+      // Unsigned comparison excludes negative indices as well.
+      Value valid = rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
+                                            lane, splat(rw, loc, indices, extent));
+      mask = mask ? rw.create<arith::AndIOp>(loc, mask, valid).getResult() : valid;
+    }
+    auto width = rw.getI64IntegerAttr(type.getNumElements());
+    if constexpr (std::is_same_v<Op, vector::TransferReadOp>) {
+      if (mask) {
+        auto bytes = llvm::divideCeil(type.getElementTypeBitWidth(), 8);
+        rw.replaceOpWithNewOp<MojoMaskedSlice>(
+            op, type, view, offset, mask,
+            splat(rw, loc, type, a.getPadding()), width, rw.getI64IntegerAttr(bytes));
+      } else {
+        rw.replaceOpWithNewOp<MojoLoadSlice>(op, type, view, offset, width, IntegerAttr());
+      }
+    } else {
+      if (mask)
+        rw.replaceOpWithNewOp<MojoMaskedStore>(op, view, offset, a.getVector(), mask, width);
+      else
+        rw.replaceOpWithNewOp<MojoStoreSlice>(op, view, offset, a.getVector(), IntegerAttr());
+    }
+    return success();
+  }
+};
+
+struct Broadcast : OpConversionPattern<vector::BroadcastOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(vector::BroadcastOp op, OpAdaptor a,
+                                ConversionPatternRewriter &rw) const override {
+    if (!a.getSource().getType().isIntOrIndexOrFloat())
+      return failure();
+    rw.replaceOp(op, splat(rw, op.getLoc(), cast<VectorType>(op.getType()), a.getSource()));
+    return success();
+  }
+};
+
+struct Step : OpConversionPattern<vector::StepOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(vector::StepOp op, OpAdaptor,
+                                ConversionPatternRewriter &rw) const override {
+    Value zero = rw.create<arith::ConstantIndexOp>(op.getLoc(), 0);
+    rw.replaceOp(op, laneIds(rw, op.getLoc(), op.getResult().getType(), zero));
+    return success();
+  }
+};
+
+struct Mask : OpConversionPattern<vector::CreateMaskOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(vector::CreateMaskOp op, OpAdaptor a,
+                                ConversionPatternRewriter &rw) const override {
+    if (a.getOperands().size() != 1)
+      return failure();
+    auto loc = op.getLoc();
+    auto type = VectorType::get(op.getVectorType().getShape(), rw.getIndexType());
+    Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
+    rw.replaceOpWithNewOp<arith::CmpIOp>(
+        op, arith::CmpIPredicate::slt, laneIds(rw, loc, type, zero),
+        splat(rw, loc, type, a.getOperands().front()));
+    return success();
+  }
+};
+
+struct Reduction : OpConversionPattern<vector::ReductionOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(vector::ReductionOp op, OpAdaptor a,
+                                ConversionPatternRewriter &rw) const override {
+    auto loc = op.getLoc();
+    auto type = op.getType();
+    Value acc = a.getAcc();
+    if (op.getKind() == vector::CombiningKind::ADD &&
+        (type.isF32() || type.isInteger(32))) {
+      Value sum = rw.create<MojoLaneSum>(loc, type, a.getVector());
+      rw.replaceOp(op, acc ? vector::makeArithReduction(
+                                 rw, loc, op.getKind(), sum, acc, op.getFastmathAttr())
+                           : sum);
+      return success();
+    }
+    auto vectorType = cast<VectorType>(op.getVector().getType());
+    if (vectorType.isScalable())
+      return failure();
+    for (int64_t i = 0; i < vectorType.getNumElements(); ++i) {
+      Value point = rw.create<arith::ConstantIndexOp>(loc, i);
+      Value element = rw.create<MojoExtractLaneDyn>(loc, type, a.getVector(), point);
+      acc = acc ? vector::makeArithReduction(rw, loc, op.getKind(), element, acc,
+                                            op.getFastmathAttr())
+                : element;
+    }
+    rw.replaceOp(op, acc);
+    return success();
+  }
+};
+
+struct Fma : OpConversionPattern<vector::FMAOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(vector::FMAOp op, OpAdaptor a,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<math::FmaOp>(op, a.getLhs(), a.getRhs(), a.getAcc());
+    return success();
+  }
+};
+} // namespace
+
+void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
+  gate.illegalDialects.insert(vector::VectorDialect::getDialectNamespace().str());
+  unit.patterns.push_back(
+      {{"member-vectors", "mojo@realized", compilerinfra::PatternKind::Conversion,
+        {vector::TransferReadOp::getOperationName().str(),
+         vector::TransferWriteOp::getOperationName().str(),
+         vector::BroadcastOp::getOperationName().str(),
+         vector::StepOp::getOperationName().str(),
+         vector::CreateMaskOp::getOperationName().str(),
+         vector::ReductionOp::getOperationName().str(),
+         vector::FMAOp::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const compilerinfra::TargetProfile &) {
+          patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
+                       Broadcast, Step, Mask, Reduction, Fma>(*converter, patterns.getContext());
+        }, true, {},
+        [](DialectRegistry &r) {
+          r.insert<RowMojoDialect, arith::ArithDialect, math::MathDialect,
+                   vector::VectorDialect>();
+        }},
+       COMPILERINFRA_SOURCE});
+}
+} // namespace CI_UNIT_NAMESPACE

@@ -325,8 +325,8 @@ def MojoLoadSlice : RowInst<"load_slice"> {
   let results=(outs AnyType:$value);
 }
 def MojoMaskedSlice : RowInst<"masked_slice"> {
-  let arguments=(ins AnyType:$ptr, Index:$offset, AnyTensor:$mask, AnyTensor:$pad, I64Attr:$width, I64Attr:$bytes);
-  let results=(outs AnyTensor:$value);
+  let arguments=(ins AnyType:$ptr, Index:$offset, AnyShaped:$mask, AnyShaped:$pad, I64Attr:$width, I64Attr:$bytes);
+  let results=(outs AnyShaped:$value);
 }
 def MojoGatherSlice : RowInst<"gather_slice"> {
   let arguments=(ins AnyType:$ptr, AnyType:$offsets);
@@ -336,7 +336,7 @@ def MojoStoreSlice : RowInst<"store_slice"> {
   let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value, OptionalAttr<I64Attr>:$slice_axis);
 }
 def MojoMaskedStore : RowInst<"masked_store"> {
-  let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value, AnyTensor:$mask, I64Attr:$width);
+  let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value, AnyShaped:$mask, I64Attr:$width);
 }
 def MojoAccInsertLane : RowInst<"acc_insert_lane"> {
   let arguments=(ins AnyType:$slot, AnyType:$lane, AnyType:$scalar);

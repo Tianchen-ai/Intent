@@ -3,6 +3,8 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/TypeSupport.h"
@@ -107,6 +109,54 @@ public:
   llvm::ArrayRef<int64_t> getDims() const { return getImpl()->dims; }
   llvm::ArrayRef<int64_t> getAxes() const { return getImpl()->axes; }
 };
+
+inline mlir::Type memberScalarType(mlir::Type t) {
+  if (auto integer = llvm::dyn_cast<mlir::IntegerType>(t);
+      integer && integer.isSignless() && integer.getWidth() > 1)
+    return mlir::IntegerType::get(t.getContext(), integer.getWidth(),
+                                 mlir::IntegerType::Signed);
+  return t;
+}
+
+inline WeftType memberVectorType(mlir::VectorType t) {
+  mlir::Type element = t.getElementType();
+  if (element.isIndex())
+    element = mlir::IntegerType::get(t.getContext(), 64, mlir::IntegerType::Signed);
+  // Owner view dimensions are numbered from one. A member strip uses
+  // its own local dimension independently of the accessed views.
+  return WeftType::getValue(t.getContext(), memberScalarType(element),
+                            t.getShape(), {0});
+}
+
+template <typename Lookup, typename Bind>
+mlir::LogicalResult cloneLocal(mlir::OpBuilder &b, mlir::Operation &op,
+                               Lookup lookup, Bind bind) {
+  if (op.getNumRegions())
+    return op.emitError("expected a local operation");
+  auto loc = op.getLoc();
+  mlir::IRMapping mapping;
+  for (mlir::Value source : op.getOperands()) {
+    mlir::Value target = lookup(source);
+    if (!target)
+      return op.emitError("missing mapped operand for local legalization");
+    if (target.getType() != source.getType())
+      target = b.create<mlir::UnrealizedConversionCastOp>(
+                    loc, source.getType(), target).getResult(0);
+    mapping.map(source, target);
+  }
+  auto *cloned = b.clone(op, mapping);
+  for (auto [source, result] : llvm::zip(op.getResults(), cloned->getResults())) {
+    mlir::Value target = result;
+    mlir::Type type = memberScalarType(target.getType());
+    if (auto vector = llvm::dyn_cast<mlir::VectorType>(target.getType()))
+      type = memberVectorType(vector);
+    if (type != target.getType())
+      target = b.create<mlir::UnrealizedConversionCastOp>(loc, type, target)
+                   .getResult(0);
+    bind(source, target);
+  }
+  return mlir::success();
+}
 
 inline std::string joinI64List(llvm::ArrayRef<int64_t> xs) {
   llvm::SmallVector<std::string, 4> parts;
