@@ -4,6 +4,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/JSON.h"
 using namespace mlir;
@@ -30,6 +31,8 @@ std::optional<std::pair<BlockArgument, unsigned>> memberAxis(Value v) {
   }
   if (auto loop = dyn_cast<scf::ForOp>(op))
     return memberAxis(loop.getInitArgs()[cast<OpResult>(v).getResultNumber()]);
+  if (auto insert = dyn_cast<tensor::InsertOp>(op))
+    return memberAxis(insert.getDest());
   if (auto branch = dyn_cast<scf::IfOp>(op))
     return memberAxis(
         branch.thenYield().getOperand(cast<OpResult>(v).getResultNumber()));
@@ -111,6 +114,8 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
       !llvm::hasSingleElement(op.getRegion(0)))
     return fn.emitError("expected one independent owner region");
   auto &body = op.getRegion(0).front();
+  bool registerSlices = dialect == "block" || dialect == "triton_src" ||
+                        dialect == "ct_src";
   auto axes = op.getAttrOfType<DenseI64ArrayAttr>("axes");
   if (!axes || !op.getNumOperands() || axes.size() != op.getNumOperands() ||
       body.getNumArguments() != op.getNumOperands() || body.empty() ||
@@ -291,7 +296,12 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
              (*entry(sa->first)->getArray("dims"))[sa->second] ==
                  (*entry(sb->first)->getArray("dims"))[sb->second];
     };
-    if (ns == "arith" && child->getNumOperands() == 2 &&
+    // A static axis constant indexes the logical payload of a block slice.
+    bool axisConstant = registerSlices && isa<arith::CmpIOp>(child) &&
+                        isa_and_nonnull<arith::ConstantOp>(
+                            child->getOperand(1).getDefiningOp()) &&
+                        isa<RankedTensorType>(child->getOperand(1).getType());
+    if (ns == "arith" && child->getNumOperands() == 2 && !axisConstant &&
         !sameDomain(child->getOperand(0), child->getOperand(1))) {
       child->emitError("member arithmetic requires identical logical axes");
       return WalkResult::interrupt();
@@ -340,15 +350,19 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
           t.getElementType() !=
               cast<MemRefType>(base.getType()).getElementType())
         return WalkResult::interrupt();
-      if (kind == "slice_write") {
-        if (entry(base)->getString("direction") != "Out")
+      auto direction = entry(base)->getString("direction");
+      bool inoutSlice = registerSlices && direction == "InOut" &&
+                        t.hasStaticShape();
+      if (kind == "slice_write" || inoutSlice) {
+        if (kind == "slice_write" && direction != "Out" && !inoutSlice)
           return WalkResult::interrupt();
         SmallVector<Value> at(coords);
         at.insert(at.begin() + axis, Value{});
         if (!partition(base, at))
           return WalkResult::interrupt();
-        written.insert(base.getArgNumber());
-      } else if (entry(base)->getString("direction") != "In")
+        if (kind == "slice_write")
+          written.insert(base.getArgNumber());
+      } else if (direction != "In")
         return WalkResult::interrupt();
       return WalkResult::advance();
     }
@@ -402,6 +416,16 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         child->emitError("InOut read crosses output owner");
         return WalkResult::interrupt();
       }
+    } else if (registerSlices && isa<tensor::ExtractOp, tensor::InsertOp>(child)) {
+      Value tile = isa<tensor::ExtractOp>(child)
+                       ? cast<tensor::ExtractOp>(child).getTensor()
+                       : cast<tensor::InsertOp>(child).getDest();
+      auto t = dyn_cast<RankedTensorType>(tile.getType());
+      if (!t || t.getRank() != 1 || !t.hasStaticShape() ||
+          !(t.getElementType().isF32() || t.getElementType().isInteger(32)) ||
+          !memberAxis(tile))
+        return child->emitError("expected a static slice payload"),
+               WalkResult::interrupt();
     } else if (ns != "arith" && ns != "math" && child->getName().getStringRef() != "kir.map" &&
                !(kind == "erfc" && (ns == "triton_src" || ns == "mojo_row" || ns == "bangc_src")) &&
                child->getName().getStringRef() != "memref.dim" &&

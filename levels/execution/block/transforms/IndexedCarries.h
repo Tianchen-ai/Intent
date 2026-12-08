@@ -1,0 +1,17 @@
+#pragma once
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+
+namespace compilerinfra {
+struct TargetProfile;
+struct Unit;
+} // namespace compilerinfra
+
+namespace intentdsl::block {
+bool isReorderableSum(mlir::Operation *combiner, mlir::scf::ForOp loop);
+int64_t indexAxisExtent(mlir::arith::ConstantOp);
+int64_t indexedCarryExtent(mlir::scf::ForOp loop);
+void registerIndexedCarries(compilerinfra::Unit &);
+} // namespace intentdsl::block

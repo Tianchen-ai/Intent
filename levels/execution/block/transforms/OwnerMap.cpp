@@ -1,7 +1,9 @@
 #include "OwnerTiles.h"
+#include "IndexedCarries.h"
 #include "PanelProjection.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "llvm/Support/SaveAndRestore.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
 namespace intentdsl::block {
@@ -77,7 +79,42 @@ LogicalResult OwnerTiles::projectScalarMap(ArrayRef<Operation *> sites,
     return success();
   };
   auto literal = [&](arith::ConstantOp c, PatternRewriter &rw) {
+    if (int64_t extent = indexAxisExtent(c)) {
+      int64_t padded = llvm::PowerOf2Ceil(extent);
+      return publish(*c, broadcast(lanes(padded),
+                                   shaped({rows, padded}, b.getI64Type()), 1),
+                     rw);
+    }
     return publish(*c, constant(c), rw);
+  };
+  auto cell = [&](Value tile, Value key) -> Value {
+    auto type = cast<RankedTensorType>(tile.getType());
+    auto indices = type.clone(b.getI64Type());
+    Value axis = broadcast(lanes(type.getDimSize(1)), indices, 1);
+    return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, axis,
+                                   broadcast(widen(key), indices));
+  };
+  auto extract = [&](tensor::ExtractOp op, PatternRewriter &rw) {
+    Value tile = at(op.getTensor(), env);
+    Value match = cell(tile, at(op.getIndices().front(), env));
+    Type elemType = elem(tile.getType());
+    auto ty = cast<RankedTensorType>(tile.getType()).clone(b.getI32Type());
+    Value bits = elemType.isF32() ? Value(b.create<arith::BitcastOp>(loc, ty, tile))
+                                  : tile;
+    Value value = reduce(
+        select(match, bits,
+               like(b.create<arith::ConstantIntOp>(loc, 0, 32), ty)), "sum", 1);
+    if (elemType.isF32())
+      value = b.create<arith::BitcastOp>(loc, shaped({rows}, elemType), value);
+    return publish(*op, value, rw);
+  };
+  auto insert = [&](tensor::InsertOp op, PatternRewriter &rw) {
+    Value tile = at(op.getDest(), env);
+    Value match = cell(tile, at(op.getIndices().front(), env));
+    return publish(*op,
+                   select(match, broadcast(at(op.getScalar(), env),
+                                           tile.getType()), tile),
+                   rw);
   };
   auto extent = [&](memref::DimOp d, PatternRewriter &rw) {
     return publish(*d, integer(shape(d.getSource())[*d.getConstantIndex()]),
@@ -248,6 +285,8 @@ LogicalResult OwnerTiles::projectScalarMap(ArrayRef<Operation *> sites,
   auto *ctx = fn.getContext();
   RewritePatternSet rules(ctx);
   rules.add<PanelProjection<arith::ConstantOp>>(ctx, 2, literal);
+  rules.add<PanelProjection<tensor::ExtractOp>>(ctx, 2, extract);
+  rules.add<PanelProjection<tensor::InsertOp>>(ctx, 2, insert);
   rules.add<PanelProjection<memref::DimOp>>(ctx, 2, extent);
   rules.add<PanelProjection<kir::OwnerSlice, OpInterfaceRewritePattern>>(
       ctx, 2, sliceOp);

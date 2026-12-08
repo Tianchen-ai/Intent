@@ -1,4 +1,5 @@
 #include "StripProjection.h"
+#include "IndexedCarries.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 
 namespace intentdsl::block {
@@ -41,9 +42,12 @@ Type StripProjection::type(Axis axis, Type element, int64_t payload) {
   SmallVector<int64_t, 3> shape;
   if (axis == Axis::Owner || axis == Axis::Both)
     shape.push_back(t.rows);
+  bool payloadBeforeMember = memberPayload && payload && axis == Axis::Member;
+  if (payloadBeforeMember)
+    shape.push_back(payload);
   if (axis == Axis::Member || axis == Axis::Both)
     shape.push_back(width);
-  if (payload)
+  if (payload && !payloadBeforeMember)
     shape.push_back(payload);
   return t.shaped(shape, element);
 }
@@ -54,6 +58,8 @@ Axis StripProjection::join(Axis a, Axis b) {
 }
 Value StripProjection::expand(Fragment x, Axis axis, int64_t payload) {
   int dim = payload && x.axis == Axis::Scalar ? 1 : 0;
+  if (memberPayload && payload)
+    dim = x.axis == Axis::Member ? 1 : 0;
   if (axis == Axis::Both)
     dim = x.axis == Axis::Member ? 1 : 0;
   return t.broadcast(x.value, type(axis, t.elem(x.value.getType()), payload), dim);
@@ -176,6 +182,8 @@ Value StripProjection::panelDomain(Value first, Value limit, Value lower,
   return indices;
 }
 int64_t StripProjection::payload(Value result) const {
+  if (memberPayload && isa<RankedTensorType>(result.getType()))
+    return memberPayload;
   return payloads ? payloads->lookup(result) : 0;
 }
 Axis StripProjection::lift(Value result, SmallVectorImpl<Fragment> &inputs) {
@@ -230,6 +238,10 @@ template <class Op> struct MemberAccess : OpRewritePattern<Op> {
       Value value = s.t.read(op.getMemRef(), addr, s.full ? Value() : valid);
       if (flat)
         value = s.t.reshapeTile(value, {s.t.rows, s.width});
+      if (s.memberPayload && axis == Axis::Both) {
+        value = s.t.reshapeTile(value, {s.width});
+        axis = Axis::Member;
+      }
       s.replace(op, value, axis, rw);
     }
     return success();
@@ -269,11 +281,13 @@ struct MemberConstant : OpRewritePattern<arith::ConstantOp> {
       : OpRewritePattern(ctx), s(s) {}
   LogicalResult matchAndRewrite(arith::ConstantOp op,
                                 PatternRewriter &rw) const override {
-    if (!s.handles(op) || (!s.destination && !op.getType().isIndex()))
+    int64_t extent = s.memberPayload ? indexAxisExtent(op) : 0;
+    if (!s.handles(op) || (!s.destination && !op.getType().isIndex() && !extent))
       return failure();
     OpBuilder::InsertionGuard guard(s.t.b);
     s.setInsertionPoint(op);
-    s.replace(op, s.t.constant(op), Axis::Scalar, rw);
+    Value value = extent ? s.t.lanes(s.memberPayload) : s.t.constant(op);
+    s.replace(op, value, Axis::Scalar, rw);
     return success();
   }
   StripProjection &s;
@@ -411,6 +425,8 @@ void populateStripProjection(RewritePatternSet &patterns, StripProjection &s) {
   patterns.add<MemberAccess<memref::LoadOp>, MemberAccess<memref::StoreOp>,
                MemberMath, MemberSelect, MemberConstant>(patterns.getContext(),
                                                          s);
+  if (s.memberPayload)
+    patterns.add<StripSplat>(patterns.getContext(), s);
   if (s.destination)
     patterns.add<StripSlice, StripSplat, StripLaneSum>(patterns.getContext(), s);
 }

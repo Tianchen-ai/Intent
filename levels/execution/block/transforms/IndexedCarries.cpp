@@ -1,0 +1,355 @@
+#include "IndexedCarries.h"
+#include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
+#include "intentdsl/levels/execution/block/ir/PanelBounds.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/WalkPatternRewriteDriver.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
+namespace intentdsl::block {
+using namespace mlir;
+
+bool isReorderableSum(Operation *combiner, scf::ForOp loop) {
+  if (auto sum = dyn_cast_or_null<arith::AddIOp>(combiner))
+    return sum.getOverflowFlags() == arith::IntegerOverflowFlags::none;
+  return isa_and_nonnull<arith::AddFOp>(combiner) &&
+         (loop->hasAttr("kir.reassociate") ||
+          kir::hasFastMath(combiner, arith::FastMathFlags::reassoc));
+}
+
+int64_t indexAxisExtent(arith::ConstantOp op) {
+  auto labels = dyn_cast<DenseIntElementsAttr>(op.getValue());
+  if (!labels || !labels.getElementType().isIndex() || labels.getType().getRank() != 1)
+    return 0;
+  for (auto [i, label] : llvm::enumerate(labels.getValues<APInt>()))
+    if (label != i)
+      return 0;
+  return labels.getNumElements();
+}
+
+int64_t indexedCarryExtent(scf::ForOp loop) {
+  if (loop.getNumRegionIterArgs() != 1)
+    return 0;
+  Value seed = loop.getInitArgs().front();
+  auto slice = seed.getDefiningOp<kir::OwnerSlice>();
+  auto type = dyn_cast<RankedTensorType>(seed.getType());
+  if (!slice || slice.getStoredMember() || !type || !type.hasStaticShape())
+    return 0;
+  return llvm::PowerOf2Ceil(type.getDimSize(0));
+}
+
+namespace {
+struct IndexedSlice {
+  SmallVector<memref::LoadOp> loads;
+  memref::StoreOp store;
+  scf::IfOp guard;
+  Operation *sum;
+  Value delta;
+  unsigned axis;
+  int64_t extent;
+};
+
+// Native strides also have to make distinct logical cells distinct in memory.
+// The owner verifier already establishes who owns each logical coordinate.
+bool injectiveSliceLayout(func::FuncOp fn, BlockArgument view) {
+  auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
+                                                    "block.shape");
+  auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
+                                                      "block.strides");
+  if (!shape || !strides || shape.size() != strides.size())
+    return cast<MemRefType>(view.getType()).getLayout().isIdentity();
+  SmallVector<std::pair<int64_t, int64_t>> dimensions;
+  for (auto [extent, stride] : llvm::zip_equal(shape.asArrayRef(),
+                                               strides.asArrayRef())) {
+    if (extent <= 0 || stride < 0)
+      return false;
+    if (extent > 1)
+      dimensions.emplace_back(stride, extent);
+  }
+  llvm::sort(dimensions);
+  __int128 span = 1;
+  for (auto [stride, extent] : dimensions) {
+    if (stride < span)
+      return false;
+    span += __int128(stride) * (extent - 1);
+  }
+  return true;
+}
+
+std::optional<IndexedSlice> matchIndexedSlice(
+    scf::ForOp loop, memref::StoreOp store, func::FuncOp fn, Operation &space,
+    const CallFacts &facts, int64_t budget) {
+  auto view = dyn_cast<BlockArgument>(store.getMemRef());
+  if (!view || view.getOwner() != &fn.front() ||
+      !injectiveSliceLayout(fn, view) ||
+      llvm::any_of(fn.getArguments(), [&](BlockArgument other) {
+        return other != view && isa<MemRefType>(other.getType()) &&
+               !orderedViewsDisjoint(fn, &facts, view, other);
+      }))
+    return std::nullopt;
+  Type elem = store.getValue().getType();
+  if (!elem.isInteger(32) && !elem.isF32())
+    return std::nullopt;
+  std::optional<unsigned> axis;
+  for (auto [i, index] : llvm::enumerate(store.getIndices())) {
+    auto extent = orderedArgDim(fn, &facts, view, i);
+    if (!extent)
+      return std::nullopt;
+    if (loop.isDefinedOutsideOfLoop(index)) {
+      auto range = panelRange(index, space, facts);
+      if (!range || range->lo < 0 || range->hi >= *extent)
+        return std::nullopt;
+      continue;
+    }
+    if (axis || index == loop.getInductionVar() || *extent <= 0 ||
+        uint64_t(*extent) > uint64_t(budget) ||
+        llvm::PowerOf2Ceil(*extent) > uint64_t(budget))
+      return std::nullopt;
+    axis = i;
+  }
+  if (!axis)
+    return std::nullopt;
+  scf::IfOp guard;
+  Operation *sum = nullptr;
+  Value delta;
+  if (store->getBlock() != loop.getBody()) {
+    // A guarded modular increment can use a zero term on the inactive arm.
+    // This permits a pure contribution without speculating any guarded read.
+    guard = dyn_cast<scf::IfOp>(store->getParentOp());
+    sum = store.getValue().getDefiningOp();
+    if (!guard || guard->getBlock() != loop.getBody() ||
+        guard.thenBlock() != store->getBlock() || !guard.getElseRegion().empty() ||
+        guard.getNumResults() || !elem.isInteger(32) ||
+        store.getIndices()[*axis].getParentBlock() != loop.getBody() ||
+        !isReorderableSum(sum, loop) || sum->getBlock() != store->getBlock() ||
+        !sum->hasOneUse())
+      return std::nullopt;
+  }
+  SmallVector<memref::LoadOp> loads;
+  bool observable = loop.getRegion().walk([&](Operation *op) {
+    if (op == store || op == guard || isa<scf::YieldOp>(op))
+      return WalkResult::advance();
+    if (auto load = dyn_cast<memref::LoadOp>(op);
+        load && load.getMemRef() == view) {
+      if (load->getBlock() != store->getBlock() ||
+          load.getIndices() != store.getIndices())
+        return WalkResult::interrupt();
+      loads.push_back(load);
+      return WalkResult::advance();
+    }
+    if (guard && op->getBlock() == guard.thenBlock() && op != sum &&
+        (!isMemoryEffectFree(op) || !isSpeculatable(op)))
+      return WalkResult::interrupt();
+    if (op->getNumRegions())
+      return WalkResult::interrupt();
+    Value other;
+    if (auto rd = dyn_cast<memref::LoadOp>(op))
+      other = rd.getMemRef();
+    if (auto wr = dyn_cast<memref::StoreOp>(op))
+      other = wr.getMemRef();
+    return (other ? orderedViewsDisjoint(fn, &facts, view, other)
+                  : isMemoryEffectFree(op))
+               ? WalkResult::advance()
+               : WalkResult::interrupt();
+  }).wasInterrupted();
+  if (observable || loads.empty())
+    return std::nullopt;
+  if (guard) {
+    auto load = loads.front();
+    if (loads.size() != 1 || !load.getResult().hasOneUse() ||
+        !llvm::is_contained(sum->getOperands(), load.getResult()))
+      return std::nullopt;
+    delta = sum->getOperand(sum->getOperand(0) == load.getResult() ? 1 : 0);
+    if (delta == load.getResult())
+      return std::nullopt;
+  }
+  return IndexedSlice{std::move(loads), store, guard, sum, delta, *axis,
+                      *orderedArgDim(fn, &facts, view, *axis)};
+}
+
+// Replace a single indexed store with a carried SSA update, keeping the
+// original SCF body and preserving all other observations of the loaded cell.
+struct PromoteIndexedSlice : OpRewritePattern<scf::ForOp> {
+  PromoteIndexedSlice(MLIRContext *ctx, func::FuncOp fn, Operation &space,
+                      const CallFacts &facts, int64_t budget)
+      : OpRewritePattern(ctx), fn(fn), space(space), facts(facts),
+        budget(budget) {}
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &rw) const override {
+    auto lo = panelRange(loop.getLowerBound(), space, facts);
+    auto hi = panelRange(loop.getUpperBound(), space, facts);
+    if (!lo || !hi || lo->hi >= hi->lo ||
+        loop->hasAttr("block.contribution_width"))
+      return failure();
+    std::optional<IndexedSlice> slice;
+    loop.getRegion().walk([&](memref::StoreOp store) {
+      slice = matchIndexedSlice(loop, store, fn, space, facts, budget);
+      return slice ? WalkResult::interrupt() : WalkResult::advance();
+    });
+    if (!slice)
+      return failure();
+    auto &[loads, store, guard, sum, delta, axis, extent] = *slice;
+    Location loc = store.getLoc();
+    Value view = store.getMemRef(), key = store.getIndices()[axis];
+    SmallVector<Value> coords(store.getIndices());
+    coords.erase(coords.begin() + axis);
+    auto type = RankedTensorType::get({extent}, store.getValue().getType());
+    Value seed = rw.create<iblock::OrderedSliceRead>(loc, type, view, coords,
+                                                      axis);
+    auto rewrite = [&](OpBuilder &, Location, ArrayRef<BlockArgument> args) {
+      Value carry = args.front();
+      if (guard) {
+        auto load = loads.front();
+        for (Operation &op : llvm::make_early_inc_range(
+                 guard.thenBlock()->without_terminator()))
+          op.moveBefore(guard);
+        rw.setInsertionPoint(load);
+        key = rw.create<arith::SelectOp>(
+            loc, guard.getCondition(), key,
+            rw.create<arith::ConstantIndexOp>(loc, 0));
+        rw.setInsertionPoint(sum);
+        Value neutral = rw.create<arith::ConstantIntOp>(loc, 0, 32);
+        Value masked = rw.create<arith::SelectOp>(loc, guard.getCondition(),
+                                                 delta, neutral);
+        rw.modifyOpInPlace(sum, [&] {
+          sum->setOperand(sum->getOperand(0) == load.getResult() ? 1 : 0,
+                          masked);
+        });
+        rw.eraseOp(guard);
+      }
+      for (auto &op : llvm::make_early_inc_range(*store->getBlock())) {
+        if (&op == store) {
+          rw.setInsertionPoint(store);
+          carry = rw.create<tensor::InsertOp>(loc, store.getValue(), carry,
+                                              ValueRange{key});
+          rw.eraseOp(store);
+        } else if (llvm::is_contained(loads, dyn_cast<memref::LoadOp>(op))) {
+          rw.setInsertionPoint(&op);
+          rw.replaceOpWithNewOp<tensor::ExtractOp>(&op, carry, ValueRange{key});
+        }
+      }
+      return SmallVector<Value>{carry};
+    };
+    auto promoted = loop.replaceWithAdditionalYields(rw, seed, false, rewrite);
+    auto newLoop = cast<scf::ForOp>(promoted->getOperation());
+    rw.setInsertionPointAfter(newLoop);
+    rw.create<iblock::OrderedSliceWrite>(loc, newLoop.getResults().back(), view, coords,
+                                        axis);
+    return success();
+  }
+  func::FuncOp fn;
+  Operation &space;
+  const CallFacts &facts;
+  int64_t budget;
+};
+
+struct NormalizeIndexedSum : OpRewritePattern<tensor::InsertOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(tensor::InsertOp insert,
+                                PatternRewriter &rw) const override {
+    auto loop = insert->getParentOfType<scf::ForOp>();
+    auto sum = insert.getScalar().getDefiningOp();
+    if (!loop || !isReorderableSum(sum, loop) || insert.getIndices().size() != 1)
+      return failure();
+    Value carry = insert.getDest(), key = insert.getIndices().front();
+    Value delta;
+    for (unsigned i : {0u, 1u}) {
+      auto old = sum->getOperand(i).getDefiningOp<tensor::ExtractOp>();
+      if (old && old.getTensor() == carry && old.getIndices() == insert.getIndices())
+        delta = sum->getOperand(1 - i);
+    }
+    auto seed = dyn_cast<BlockArgument>(carry);
+    if (!delta || !seed || seed.getOwner() != loop.getBody() ||
+        seed.getArgNumber() == 0)
+      return failure();
+    auto slice = loop.getInitArgs()[seed.getArgNumber() - 1]
+                     .getDefiningOp<iblock::OrderedSliceRead>();
+    if (!slice)
+      return failure();
+    Location loc = insert.getLoc();
+    auto type = insert.getType();
+    int64_t extent = type.getDimSize(0);
+    auto indices = type.clone(rw.getIndexType());
+    auto bins = llvm::to_vector(llvm::seq<int64_t>(0, extent));
+    Value labels = rw.create<arith::ConstantOp>(
+        loc, DenseIntElementsAttr::get(indices, bins));
+    auto splat = [&](Value value, Type result) {
+      return rw.create<iblock::OrderedLaneSplat>(loc, result, value,
+                                                 slice.getView(), slice.getAxis());
+    };
+    Value same = rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                        splat(key, indices), labels);
+    Value neutral = rw.create<arith::ConstantOp>(loc, *arith::getNeutralElement(sum));
+    Value term = rw.create<arith::SelectOp>(loc, same, splat(delta, type),
+                                           splat(neutral, type));
+    if (auto add = dyn_cast<arith::AddFOp>(sum)) {
+      auto flags = add.getFastmath() | arith::FastMathFlags::reassoc;
+      rw.replaceOpWithNewOp<arith::AddFOp>(insert, carry, term, flags);
+    } else {
+      rw.replaceOpWithNewOp<arith::AddIOp>(insert, carry, term);
+    }
+    if (isOpTriviallyDead(sum)) {
+      Value a = sum->getOperand(0), b = sum->getOperand(1);
+      rw.eraseOp(sum);
+      auto eraseDeadExtract = [&](Value value) {
+        if (auto old = value.getDefiningOp<tensor::ExtractOp>();
+            old && old->use_empty())
+          rw.eraseOp(old);
+      };
+      eraseDeadExtract(a);
+      if (a != b)
+        eraseDeadExtract(b);
+    }
+    return success();
+  }
+};
+
+struct PromoteIndexedCarries
+    : PassWrapper<PromoteIndexedCarries, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PromoteIndexedCarries)
+  explicit PromoteIndexedCarries(const compilerinfra::TargetProfile &profile)
+      : profile(profile) {}
+  compilerinfra::TargetProfile profile;
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<tensor::TensorDialect>();
+  }
+  void runOnOperation() override {
+    auto fn = getOperation();
+    auto *machine = profile.services.get<OwnerMachine>();
+    auto *facts = profile.services.get<CallFacts>();
+    if (!kir::orderedOwners(fn) || !machine || machine->residentRegisters <= 0 ||
+        !facts)
+      return;
+    auto &space = fn.front().front();
+    auto width = space.getAttrOfType<IntegerAttr>("block.matrix_rows");
+    if (!width)
+      width = space.getAttrOfType<IntegerAttr>("block.owner_tile");
+    if (!width || width.getInt() != 1 || space.hasAttr("block.fold_split"))
+      return;
+    auto *ctx = fn.getContext();
+    RewritePatternSet promotion(ctx);
+    promotion.add<PromoteIndexedSlice>(ctx, fn, space, *facts,
+                                       machine->residentRegisters);
+    walkAndApplyPatterns(&space, FrozenRewritePatternSet(std::move(promotion)));
+    RewritePatternSet normalization(ctx);
+    normalization.add<NormalizeIndexedSum>(ctx);
+    walkAndApplyPatterns(&space, FrozenRewritePatternSet(std::move(normalization)));
+  }
+};
+} // namespace
+
+void registerIndexedCarries(compilerinfra::Unit &unit) {
+  unit.contributions.push_back(
+      {{"promote-indexed-carries", "block@normalized",
+        [](OpPassManager &pm, const compilerinfra::TargetProfile &profile) {
+          pm.addNestedPass<func::FuncOp>(
+              std::make_unique<PromoteIndexedCarries>(profile));
+          return llvm::Error::success();
+        }}, COMPILERINFRA_SOURCE});
+}
+} // namespace intentdsl::block

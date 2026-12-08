@@ -1,3 +1,4 @@
+#include "IndexedCarries.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/execution/block/ir/PanelBounds.h"
@@ -335,6 +336,7 @@ struct TransformFunction : PassWrapper<TransformFunction, OperationPass<func::Fu
 };
 
 void registerRowTransforms(compilerinfra::Unit &u) {
+  intentdsl::block::registerIndexedCarries(u);
   auto add = [&](StringRef name, StringRef stage, FnTransform transform, std::vector<std::string> after) {
     u.contributions.push_back({{name.str(), stage.str(),
         [transform](OpPassManager &pm, const compilerinfra::TargetProfile &p) {
@@ -370,7 +372,7 @@ void registerRowTransforms(compilerinfra::Unit &u) {
     if (intentdsl::kir::orderedOwners(fn))
       intentdsl::block::planOwnerStrips(fn, profile);
     return success();
-  }, {});
+  }, {u.qualify("promote-indexed-carries")});
   add("fold-stripes", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
     if (intentdsl::kir::orderedOwners(fn) || intentdsl::kir::matrixDomain(fn)) return success();
     return intentdsl::block::foldStripes(fn, p);

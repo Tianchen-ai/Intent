@@ -1,4 +1,5 @@
 #include "StripProjection.h"
+#include "IndexedCarries.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
 namespace intentdsl::block {
@@ -87,6 +88,9 @@ static SmallVector<Value> reduceWinners(StripProjection &s, Fragment candidate,
 FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
     StripProjection &s, scf::ForOp source, std::optional<ExtremeCarry> extreme) {
   int64_t width = s.width;
+  s.memberPayload = indexedCarryExtent(source);
+  if (s.memberPayload)
+    s.singleOwner = true;
   Value limit = widen(at(source.getUpperBound(), s.captures));
   if (isa<RankedTensorType>(limit.getType()))
     limit = reduce(limit, "max", 0);
@@ -111,6 +115,8 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   Block &points = *domain.getBody();
   s.placements[points.getArgument(0)] = {indices, Axis::Member};
   auto yield = cast<scf::YieldOp>(points.getTerminator());
+  TypedAttr identity;
+  arith::FastMathFlagsAttr fastmath;
   // Reassociate only the single-use combiners proved by matchReduction.
   if (extreme) {
     Value candidate = yield.getOperand(extreme->value)
@@ -125,11 +131,15 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
     }
   } else
     for (auto [i, state] : llvm::enumerate(strip.getRegionIterArgs())) {
-      auto comb = cast<arith::AddIOp>(yield.getOperand(i).getDefiningOp());
+      Operation *comb = yield.getOperand(i).getDefiningOp();
       Value arg = points.getArgument(i + 1);
-      yield->setOperand(i,
-                        comb.getLhs() == arg ? comb.getRhs() : comb.getLhs());
-      comb.erase();
+      yield->setOperand(i, comb->getOperand(comb->getOperand(0) == arg ? 1 : 0));
+      if (s.memberPayload) {
+        identity = *arith::getNeutralElement(comb);
+        if (auto add = dyn_cast<arith::AddFOp>(comb))
+          fastmath = add.getFastmathAttr();
+      }
+      comb->erase();
     }
   RewritePatternSet patterns(fn.getContext());
   populateStripProjection(patterns, s);
@@ -144,13 +154,22 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
          llvm::zip_equal(yield.getOperands(), strip.getRegionIterArgs())) {
       auto fragment = s.get(term);
       Axis axis = s.join(fragment.axis, Axis::Member);
-      Value v = s.expand(fragment, axis);
+      Value v = s.expand(fragment, axis, s.memberPayload);
       if (inside) {
-        Value zero = like(b.create<arith::ConstantIntOp>(loc, 0, 32), v.getType());
-        v = select(s.expand({inside, Axis::Member}, axis), v, zero);
+        Value zero = s.memberPayload
+                         ? Value(b.create<arith::ConstantOp>(
+                               loc, identity))
+                         : Value(b.create<arith::ConstantIntOp>(loc, 0, 32));
+        Value live = s.expand({inside, Axis::Member}, axis, s.memberPayload);
+        v = select(live, v, like(zero, v.getType()));
       }
-      auto sum = reduce(v, "sum", axis == Axis::Both ? 1 : 0);
-      next.push_back(b.create<arith::AddIOp>(loc, acc, like(sum, acc.getType())));
+      auto sum = reduce(v, "sum", s.memberPayload || axis == Axis::Both ? 1 : 0);
+      Value total = s.memberPayload ? broadcast(sum, acc.getType(), 1)
+                                    : like(sum, acc.getType());
+      next.push_back(fastmath
+                         ? Value(b.create<arith::AddFOp>(loc, acc, total,
+                                                        fastmath.getValue()))
+                         : Value(b.create<arith::AddIOp>(loc, acc, total)));
     }
   IRRewriter rw(b);
   rw.eraseOp(yield);

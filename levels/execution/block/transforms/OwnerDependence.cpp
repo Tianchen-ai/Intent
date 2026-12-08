@@ -1,4 +1,5 @@
 #include "OwnerTiles.h"
+#include "IndexedCarries.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -357,22 +358,21 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
         false};
   }
   auto extreme = stableExtreme(loop);
+  int64_t payload = indexedCarryExtent(loop);
   if (!matchPattern(loop.getStep(), m_One()) ||
       (!extreme && !matchPattern(loop.getLowerBound(), m_Zero())) ||
       (extreme && !getConstantIntValue(loop.getLowerBound())))
     return std::nullopt;
   auto n = getConstantIntValue(loop.getUpperBound());
-  if (!n || *n < (extreme ? 2 : 16) || *n > 4096)
+  if (!n || *n < (extreme || payload ? 2 : 16) ||
+      (!payload && *n > 4096) || (payload && (*n > INT32_MAX || rows != 1)))
     return std::nullopt;
   if (!extreme)
     for (auto [i, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
       SmallVector<Operation *> combiners;
-      if (!arg.getType().isInteger(32) ||
+      if ((!payload && !arg.getType().isInteger(32)) ||
           !matchReduction(loop.getRegionIterArgs(), i, combiners) ||
-          combiners.size() != 1 || !isa<arith::AddIOp>(combiners.front()))
-        return std::nullopt;
-      if (cast<arith::AddIOp>(combiners.front()).getOverflowFlags() !=
-          arith::IntegerOverflowFlags::none)
+          combiners.size() != 1 || !isReorderableSum(combiners.front(), loop))
         return std::nullopt;
     }
   // Reordering the additions is legal modulo 2^32. Do not speculate loads
@@ -383,15 +383,28 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
       if (base && base.getOwner() == &fn.front() && !load.getIndices().empty())
         continue;
     }
+    if (payload && isa<kir::OwnerLaneSplat>(op))
+      continue;
     if (op.getNumRegions() || op.getNumResults() != 1 ||
-        !op.getResult(0).getType().isIntOrIndexOrFloat() ||
+        !getElementTypeOrSelf(op.getResult(0)).isIntOrIndexOrFloat() ||
+        (!payload && isa<ShapedType>(op.getResult(0).getType())) ||
         (!isa<arith::ConstantOp>(op) && !op.hasTrait<OpTrait::Elementwise>()) ||
         !isMemoryEffectFree(&op))
       return std::nullopt;
   }
   auto ownerTile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
   int64_t width = memberStripWidth(loop, space, *n, ownerTile.getInt(), p);
-  if (width < 4 && !extreme)
+  if (payload) {
+    auto *machine = p.services.get<OwnerMachine>();
+    if (!machine || machine->residentRegisters <= payload)
+      return std::nullopt;
+    // The carry stays resident and the one-hot comparisons and selected deltas
+    // are live across members.
+    width = std::min<int64_t>(
+        width, llvm::bit_floor<uint64_t>(
+                   (machine->residentRegisters - payload) / (2 * payload)));
+  }
+  if (width < (payload ? 2 : 4) && !extreme)
     return std::nullopt;
   return MemberStrip{std::max<int64_t>(width, 2), true, extreme};
 }
