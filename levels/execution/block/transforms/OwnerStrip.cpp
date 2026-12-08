@@ -19,24 +19,37 @@ void hoistOwnerScalars(scf::ForOp loop,
       [&](Operation *op, Region *) { region.moveOutOfLoop(op); });
 }
 
-OwnerStrip stripMineOwner(RewriterBase &rw, scf::ForOp loop, int64_t width) {
+OwnerStrip stripMineOwner(RewriterBase &rw, scf::ForOp loop, int64_t width,
+                          Value pointUpper) {
   OpBuilder::InsertionGuard guard(rw);
   rw.setInsertionPoint(loop);
   Location loc = loop.getLoc();
+  bool counted = bool(pointUpper);
+  if (!counted)
+    pointUpper = loop.getUpperBound();
+  Type pointType = pointUpper.getType();
   Value span = rw.create<arith::ConstantOp>(
-      loc, rw.getIntegerAttr(loop.getInductionVar().getType(), width));
+      loc, rw.getIntegerAttr(pointType, width));
   auto tiles =
       rw.create<scf::ForOp>(loc, loop.getLowerBound(), loop.getUpperBound(),
-                            span, loop.getInitArgs());
+                            counted ? loop.getStep() : span,
+                            loop.getInitArgs());
   for (NamedAttribute attr : loop->getDiscardableAttrs())
     tiles->setAttr(attr.getName(), attr.getValue());
   rw.setInsertionPointToStart(tiles.getBody());
   Value base = tiles.getInductionVar();
+  Value pointStep = loop.getStep();
+  if (counted) {
+    base = rw.create<arith::MulIOp>(
+        loc, rw.create<arith::ExtSIOp>(loc, pointType, base), span);
+    pointStep = rw.create<arith::ConstantOp>(loc,
+                                            rw.getIntegerAttr(pointType, 1));
+  }
   // Clamp the increment before adding to avoid overflowing at the upper bound.
-  Value remaining = rw.create<arith::SubIOp>(loc, loop.getUpperBound(), base);
+  Value remaining = rw.create<arith::SubIOp>(loc, pointUpper, base);
   Value step = rw.create<arith::MinUIOp>(loc, remaining, span);
   Value end = rw.create<arith::AddIOp>(loc, base, step);
-  auto points = rw.create<scf::ForOp>(loc, base, end, loop.getStep(),
+  auto points = rw.create<scf::ForOp>(loc, base, end, pointStep,
                                       tiles.getRegionIterArgs());
   rw.eraseBlock(points.getBody());
   rw.inlineRegionBefore(loop.getRegion(), points.getRegion(),

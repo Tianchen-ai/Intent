@@ -1,0 +1,405 @@
+#include "StripProjection.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+
+namespace intentdsl::block {
+Fragment StripProjection::get(Value source) {
+  if (auto it = placements.find(source); it != placements.end())
+    return it->second;
+  Value v = t.at(source, captures);
+  return {v, isa<ShapedType>(v.getType()) ? Axis::Owner : Axis::Scalar};
+}
+Fragment StripProjection::uniform(Fragment fragment) {
+  if (fragment.axis != Axis::Owner)
+    return fragment;
+  auto tile = cast<RankedTensorType>(fragment.value.getType());
+  if (auto it = uniformCoordinates.find(fragment.value);
+      it != uniformCoordinates.end())
+    return {it->second, Axis::Scalar};
+  auto v = fragment.value;
+  OpBuilder::InsertionGuard guard(t.b);
+  if (destination)
+    if (auto strip = destination->getParentOfType<scf::ForOp>();
+        strip && strip.isDefinedOutsideOfLoop(v))
+      t.b.setInsertionPoint(strip);
+  if (tile.getRank() == 2) {
+    assert(singleOwner && "only a single owner can drop its payload axis");
+    v = t.op("drop_unit_owner", v,
+             t.shaped({tile.getDimSize(1)}, tile.getElementType()))->getResult(0);
+  } else {
+    if (t.rows != t.logical)
+      v = t.op("tile_prefix", v, t.shaped({t.logical}, tile.getElementType()))
+              ->getResult(0);
+    v = t.reduce(v, "min", 0);
+  }
+  uniformCoordinates[fragment.value] = v;
+  return {v, Axis::Scalar};
+}
+
+Type StripProjection::type(Axis axis, Type element, int64_t payload) {
+  if (element.isIndex())
+    element = t.b.getI64Type();
+  SmallVector<int64_t, 3> shape;
+  if (axis == Axis::Both && memberFirst)
+    shape = {width, t.rows};
+  else {
+    if (axis == Axis::Owner || axis == Axis::Both)
+      shape.push_back(t.rows);
+    if (axis == Axis::Member || axis == Axis::Both)
+      shape.push_back(width);
+  }
+  if (payload)
+    shape.push_back(payload);
+  return t.shaped(shape, element);
+}
+Axis StripProjection::join(Axis a, Axis b) {
+  if (a == b || b == Axis::Scalar)
+    return a;
+  return a == Axis::Scalar ? b : Axis::Both;
+}
+Value StripProjection::expand(Fragment x, Axis axis, int64_t payload) {
+  int dim = payload && x.axis == Axis::Scalar ? 1 : 0;
+  if (axis == Axis::Both)
+    dim = x.axis == Axis::Member ? memberAxis() : 1 - memberAxis();
+  return t.broadcast(x.value, type(axis, t.elem(x.value.getType()), payload), dim);
+}
+void StripProjection::replace(Operation *op, Value value, Axis axis,
+                              PatternRewriter &rw) {
+  Value replacement = value;
+  if (destination)
+    replacement = rw.create<UnrealizedConversionCastOp>(
+                        op->getLoc(), op->getResult(0).getType(), value)
+                      .getResult(0);
+  placements[replacement] = {value, axis};
+  rw.replaceOp(op, replacement);
+}
+Value StripProjection::address(Value base, ValueRange indices, Axis axis,
+                              bool &flat) {
+  SmallVector<Value> coords;
+  SmallVector<int64_t> projection;
+  flat = llvm::any_of(indices,
+                      [&](Value v) { return get(v).axis == Axis::Both; });
+  // A single-owner reduction can gather directly along its reduced axis.
+  // Independent maps keep the rectangle for their matching stores.
+  if (axis == Axis::Both &&
+      ((reduction && t.rows == 1) || !llvm::any_of(indices, [&](Value v) {
+         return get(v).axis == Axis::Owner;
+       })))
+    flat = true;
+  for (Value v : indices) {
+    Fragment x = get(v);
+    x.value = t.widen(x.value);
+    if (this->base) {
+      x = uniform(x);
+      x = {expand(x, Axis::Member), Axis::Member};
+    }
+    coords.push_back(flat ? t.reshapeTile(expand(x, Axis::Both), {t.rows * width})
+                          : x.value);
+    int64_t dim = 0;
+    if (x.axis == Axis::Scalar)
+      dim = -1;
+    else if (axis == Axis::Both && x.axis == Axis::Member)
+      dim = memberAxis();
+    projection.push_back(flat ? 0 : dim);
+  }
+  return t.address(base, coords, projection);
+}
+Value StripProjection::mask(Axis axis) {
+  if (base) {
+    if (axis == Axis::Both && pairedLive)
+      return pairedLive;
+    return expand({inside, Axis::Member}, axis);
+  }
+  if (!inside) {
+    if (axis == Axis::Owner || axis == Axis::Both)
+      return expand({active, Axis::Owner}, axis);
+    return t.like(t.reduce(active, "max", 0), type(axis, t.b.getI1Type()));
+  }
+  if (axis == Axis::Both)
+    return t.b.create<arith::AndIOp>(t.loc, expand({active, Axis::Owner}, axis),
+                                     expand({inside, Axis::Member}, axis));
+  Value owners = axis == Axis::Owner ? active : t.reduce(active, "max", 0);
+  Value members = axis == Axis::Member ? inside : t.reduce(inside, "max", 0);
+  auto ty = type(axis, t.b.getI1Type());
+  return t.b.create<arith::AndIOp>(t.loc, t.like(owners, ty),
+                                   t.like(members, ty));
+}
+Value StripProjection::panelDomain(Value first, Value limit, Value lower,
+                                   Value upper, bool uniformTokens) {
+  Value lanes = t.lanes(width);
+  Value indices = t.b.create<arith::AddIOp>(
+      t.loc, t.like(base, lanes.getType()), lanes);
+  auto lowerBound = [&](Value i, Value bound) {
+    return t.b.create<arith::CmpIOp>(t.loc, arith::CmpIPredicate::sge, i, bound);
+  };
+  auto upperBound = [&](Value i, Value bound) {
+    return t.b.create<arith::CmpIOp>(t.loc, arith::CmpIPredicate::slt, i, bound);
+  };
+  auto intersect = [&](Value a, Value b) -> Value {
+    return t.b.create<arith::AndIOp>(t.loc, a, b);
+  };
+  if (full) {
+    auto one = t.b.create<arith::ConstantOp>(t.loc, t.b.getBoolAttr(true));
+    inside = t.like(one, type(Axis::Member, t.b.getI1Type()));
+    return indices;
+  }
+  // Lanes are already limited by the strip width. Comparing against the
+  // remaining extent also handles a partial strip without adding to its end.
+  Value remaining = t.b.create<arith::SubIOp>(t.loc, limit, base);
+  Value inTail = t.b.create<arith::CmpIOp>(
+      t.loc, arith::CmpIPredicate::ult, lanes,
+      t.like(remaining, lanes.getType()));
+  inside = intersect(lowerBound(indices, t.like(first, indices.getType())), inTail);
+  if (uniformTokens)
+    return indices;
+  auto across = [&](Value value, Axis axis) {
+    return expand({value, axis}, Axis::Both);
+  };
+  Value positions = across(indices, Axis::Member);
+  pairedLive = intersect(lowerBound(positions, across(lower, Axis::Owner)),
+                         upperBound(positions, across(upper, Axis::Owner)));
+  pairedLive = intersect(intersect(pairedLive, across(inside, Axis::Member)),
+                         across(active, Axis::Owner));
+  if (repairMaskedNaN)
+    inside = t.reduce(pairedLive, "max", 1 - memberAxis());
+  return indices;
+}
+int64_t StripProjection::payload(Value result) const {
+  return payloads ? payloads->lookup(result) : 0;
+}
+Axis StripProjection::lift(Value result, SmallVectorImpl<Fragment> &inputs) {
+  Axis axis = Axis::Scalar;
+  for (auto &input : inputs) {
+    if (singleOwner || (shared && shared->contains(result)))
+      input = uniform(input);
+    axis = join(axis, input.axis);
+  }
+  return singleOwner && payload(result) ? Axis::Member : axis;
+}
+void StripProjection::setInsertionPoint(Operation *op) {
+  t.b.setInsertionPoint(destination ? destination : op);
+}
+bool StripProjection::handles(Operation *op) const {
+  return !deferred || !deferred->contains(op);
+}
+
+namespace {
+template <class Op> struct MemberAccess : OpRewritePattern<Op> {
+  MemberAccess(MLIRContext *ctx, StripProjection &tile)
+      : OpRewritePattern<Op>(ctx), s(tile) {}
+  LogicalResult matchAndRewrite(Op op, PatternRewriter &rw) const override {
+    if (!s.handles(op))
+      return failure();
+    OpBuilder::InsertionGuard guard(s.t.b);
+    s.setInsertionPoint(op);
+    Axis axis = s.base ? Axis::Member : Axis::Scalar;
+    if (!s.base)
+      for (Value v : op.getIndices())
+        axis = s.join(axis, s.get(v).axis);
+    if constexpr (std::is_same_v<Op, memref::StoreOp>)
+      axis = Axis::Both;
+    bool flat = false;
+    Value addr = s.address(op.getMemRef(), op.getIndices(), axis, flat);
+    Value valid = s.mask(axis);
+    // A store broadcasts its owner coordinate even when the address has only
+    // a member axis (the dependence proof excluded cross-owner conflicts).
+    if constexpr (std::is_same_v<Op, memref::StoreOp>) {
+      auto value = s.expand(s.get(op.getValue()), axis);
+      if (addr.getType() != s.type(axis, s.t.b.getI64Type()) && !flat)
+        addr = s.t.broadcast(addr, s.type(axis, s.t.b.getI64Type()), 1);
+      if (flat) {
+        valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
+        value = s.t.reshapeTile(value, {s.t.rows * s.width});
+      }
+      s.t.write(op.getMemRef(), addr, value, valid);
+      rw.eraseOp(op);
+    } else {
+      if (flat)
+        valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
+      Value value = s.t.read(op.getMemRef(), addr, s.full ? Value() : valid);
+      if (flat)
+        value = s.t.reshapeTile(value, {s.t.rows, s.width});
+      s.replace(op, value, axis, rw);
+    }
+    return success();
+  }
+  StripProjection &s;
+};
+struct MemberMath : RewritePattern {
+  MemberMath(MLIRContext *ctx, StripProjection &tile)
+      : RewritePattern(MatchTraitOpTypeTag(),
+                       TypeID::get<OpTrait::Elementwise>(), 1, ctx), s(tile) {}
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rw) const override {
+    if (!s.handles(op) || op->getNumResults() != 1 || op->getNumRegions() ||
+        !op->getNumOperands())
+      return failure();
+    OpBuilder::InsertionGuard guard(s.t.b);
+    s.setInsertionPoint(op);
+    SmallVector<Fragment> inputs;
+    for (Value v : op->getOperands())
+      inputs.push_back(s.get(v));
+    Value result = op->getResult(0);
+    Axis axis = s.lift(result, inputs);
+    int64_t payload = s.payload(result);
+    SmallVector<Value> args;
+    for (auto input : inputs)
+      args.push_back(s.expand(input, axis, payload));
+    s.replace(op,
+              s.t.apply(*op, args,
+                        s.type(axis, getElementTypeOrSelf(result), payload)),
+              axis, rw);
+    return success();
+  }
+  StripProjection &s;
+};
+struct MemberConstant : OpRewritePattern<arith::ConstantOp> {
+  MemberConstant(MLIRContext *ctx, StripProjection &s)
+      : OpRewritePattern(ctx), s(s) {}
+  LogicalResult matchAndRewrite(arith::ConstantOp op,
+                                PatternRewriter &rw) const override {
+    if (!s.handles(op) || (!s.destination && !op.getType().isIndex()))
+      return failure();
+    OpBuilder::InsertionGuard guard(s.t.b);
+    s.setInsertionPoint(op);
+    s.replace(op, s.t.constant(op), Axis::Scalar, rw);
+    return success();
+  }
+  StripProjection &s;
+};
+struct MemberSelect : OpRewritePattern<scf::IfOp> {
+  MemberSelect(MLIRContext *ctx, StripProjection &s)
+      : OpRewritePattern(ctx), s(s) {}
+  LogicalResult matchAndRewrite(scf::IfOp op,
+                                PatternRewriter &rw) const override {
+    if (!s.handles(op))
+      return failure();
+    OpBuilder::InsertionGuard guard(s.t.b);
+    s.setInsertionPoint(op);
+    auto cond = s.get(op.getCondition());
+    SmallVector<Value> values;
+    auto yes = op.thenYield(), no = op.elseYield();
+    SmallVector<Value> ys(yes.getOperands()), ns(no.getOperands());
+    if (!s.destination) {
+      rw.eraseOp(yes);
+      rw.eraseOp(no);
+      rw.inlineBlockBefore(op.thenBlock(), op);
+      rw.inlineBlockBefore(op.elseBlock(), op);
+    }
+    for (auto [result, a, b] : llvm::zip_equal(op.getResults(), ys, ns)) {
+      SmallVector<Fragment, 3> inputs{cond, s.get(a), s.get(b)};
+      auto axis = s.lift(result, inputs);
+      int64_t payload = s.payload(result);
+      Value v = s.t.select(s.expand(inputs[0], axis, payload),
+                           s.expand(inputs[1], axis, payload),
+                           s.expand(inputs[2], axis, payload));
+      Value replacement = v;
+      if (s.destination)
+        replacement = rw.create<UnrealizedConversionCastOp>(
+                            op.getLoc(), result.getType(), v)
+                          .getResult(0);
+      s.placements[replacement] = {v, axis};
+      values.push_back(replacement);
+    }
+    rw.replaceOp(op, values);
+    return success();
+  }
+  StripProjection &s;
+};
+
+struct StripSlice : OpInterfaceRewritePattern<kir::OwnerSlice> {
+  StripSlice(MLIRContext *ctx, StripProjection &s)
+      : OpInterfaceRewritePattern(ctx), s(s) {}
+  LogicalResult matchAndRewrite(kir::OwnerSlice op,
+                                PatternRewriter &rw) const override {
+    if (!s.handles(op) || op.getStoredMember())
+      return failure();
+    auto &t = s.t;
+    OpBuilder::InsertionGuard guard(t.b);
+    s.setInsertionPoint(op);
+    Value view = op.getOwnerView();
+    int64_t axis = op.getMemberAxis();
+    int64_t extent = t.shape(view)[axis];
+    SmallVector<Value> coords;
+    for (Value v : op.getOwnerIndices())
+      coords.push_back(t.widen(s.uniform(s.get(v)).value));
+    if (t.access.panel)
+      if (Value tile = t.access.panel(t, *op, coords, s.base, s.width, extent)) {
+        if (s.repairMaskedNaN && !s.full) {
+          Type element = t.elem(tile.getType());
+          auto maskType = cast<RankedTensorType>(tile.getType()).clone(
+              t.b.getI1Type());
+          tile = t.select(t.broadcast(s.inside, maskType, 0), tile,
+                          t.broadcast(t.castElement(t.scalar(0), element),
+                                      tile.getType()));
+        }
+        s.replace(op, tile, Axis::Member, rw);
+        return success();
+      }
+    for (Value &coord : coords)
+      coord = t.broadcast(coord, s.type(Axis::Member, t.b.getI64Type()));
+    SmallVector<int64_t> axes(coords.size(), 0);
+    int64_t padded = std::max<int64_t>(1, llvm::PowerOf2Ceil(extent));
+    Value lanes = t.lanes(padded);
+    coords.insert(coords.begin() + axis, lanes);
+    axes.insert(axes.begin() + axis, 1);
+    Value valid;
+    if (!s.full || padded != extent) {
+      Type maskType = s.type(Axis::Member, t.b.getI1Type(), padded);
+      valid = s.expand({s.inside, Axis::Member}, Axis::Member, padded);
+      if (padded != extent) {
+        Value within = t.b.create<arith::CmpIOp>(
+            t.loc, arith::CmpIPredicate::slt, lanes,
+            t.like(t.integer(extent), lanes.getType()));
+        valid = t.b.create<arith::AndIOp>(
+            t.loc, valid, t.broadcast(within, maskType, 1));
+      }
+    }
+    s.replace(op, t.read(view, t.address(view, coords, axes), valid),
+              Axis::Member, rw);
+    return success();
+  }
+  StripProjection &s;
+};
+
+struct StripSplat : OpInterfaceRewritePattern<kir::OwnerLaneSplat> {
+  StripSplat(MLIRContext *ctx, StripProjection &s)
+      : OpInterfaceRewritePattern(ctx), s(s) {}
+  LogicalResult matchAndRewrite(kir::OwnerLaneSplat op,
+                                PatternRewriter &rw) const override {
+    if (!s.handles(op))
+      return failure();
+    OpBuilder::InsertionGuard guard(s.t.b);
+    s.setInsertionPoint(op);
+    auto fragment = s.uniform(s.get(op.getSplatValue()));
+    Value result = s.expand(fragment, Axis::Member, s.payload(op->getResult(0)));
+    s.replace(op, result, Axis::Member, rw);
+    return success();
+  }
+  StripProjection &s;
+};
+
+struct StripLaneSum : OpInterfaceRewritePattern<kir::OwnerLaneSum> {
+  StripLaneSum(MLIRContext *ctx, StripProjection &s)
+      : OpInterfaceRewritePattern(ctx), s(s) {}
+  LogicalResult matchAndRewrite(kir::OwnerLaneSum op,
+                                PatternRewriter &rw) const override {
+    if (!s.handles(op) || op->hasAttr("block.pair_dot"))
+      return failure();
+    OpBuilder::InsertionGuard guard(s.t.b);
+    s.setInsertionPoint(op);
+    auto input = s.get(op.getMembers());
+    s.replace(op, s.t.reduce(input.value, "sum", 1), Axis::Member, rw);
+    return success();
+  }
+  StripProjection &s;
+};
+} // namespace
+
+void populateStripProjection(RewritePatternSet &patterns, StripProjection &s) {
+  patterns.add<MemberAccess<memref::LoadOp>, MemberAccess<memref::StoreOp>,
+               MemberMath, MemberSelect, MemberConstant>(patterns.getContext(),
+                                                         s);
+  if (s.destination)
+    patterns.add<StripSlice, StripSplat, StripLaneSum>(patterns.getContext(), s);
+}
+} // namespace intentdsl::block

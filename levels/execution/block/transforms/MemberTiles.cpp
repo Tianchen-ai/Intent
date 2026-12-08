@@ -1,204 +1,11 @@
-#include "OwnerTiles.h"
+#include "StripProjection.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
 namespace intentdsl::block {
 namespace {
-enum class Axis { Scalar, Owner, Member, Both };
-struct Fragment {
-  Value value;
-  Axis axis;
-};
-
-// A pointwise conversion changes SSA uses in the source block. Each leaf
-// chooses its own projection; a mixed gather alone needs a flattened address.
-struct MemberTile {
-  OwnerTiles &t;
-  const OwnerTiles::Values &captures;
-  int64_t width;
-  Value active, inside;
-  bool reduction;
-  DenseMap<Value, Fragment> placements{};
-
-  Fragment get(Value source) {
-    if (auto it = placements.find(source); it != placements.end())
-      return it->second;
-    Value v = t.at(source, captures);
-    return {v, isa<ShapedType>(v.getType()) ? Axis::Owner : Axis::Scalar};
-  }
-  Type type(Axis axis, Type element) {
-    if (element.isIndex())
-      element = t.b.getI64Type();
-    switch (axis) {
-    case Axis::Scalar:
-      return element;
-    case Axis::Owner:
-      return t.shaped({t.rows}, element);
-    case Axis::Member:
-      return t.shaped({width}, element);
-    case Axis::Both:
-      return t.shaped({t.rows, width}, element);
-    }
-    llvm_unreachable("unknown member projection");
-  }
-  Axis join(Axis a, Axis b) {
-    return a == b || b == Axis::Scalar ? a : a == Axis::Scalar ? b : Axis::Both;
-  }
-  Value expand(Fragment x, Axis axis) {
-    return t.broadcast(x.value, type(axis, t.elem(x.value.getType())),
-                       x.axis == Axis::Member ? 1 : 0);
-  }
-  void replace(Operation *op, Value value, Axis axis, PatternRewriter &rw) {
-    placements[value] = {value, axis};
-    rw.replaceOp(op, value);
-  }
-  Value address(Value base, ValueRange indices, Axis axis, bool &flat) {
-    SmallVector<Value> coords;
-    SmallVector<int64_t> projection;
-    flat = llvm::any_of(indices,
-                        [&](Value v) { return get(v).axis == Axis::Both; });
-    // A single-owner reduction can gather directly along its reduced axis.
-    // Independent maps keep the rectangle for their matching stores.
-    if (axis == Axis::Both &&
-        ((reduction && t.rows == 1) || !llvm::any_of(indices, [&](Value v) {
-           return get(v).axis == Axis::Owner;
-         })))
-      flat = true;
-    for (Value v : indices) {
-      Fragment x = get(v);
-      x.value = t.widen(x.value);
-      coords.push_back(
-          flat ? t.reshapeTile(expand(x, Axis::Both), {t.rows * width})
-               : x.value);
-      projection.push_back(flat                                           ? 0
-                           : x.axis == Axis::Scalar                       ? -1
-                           : axis == Axis::Both && x.axis == Axis::Member ? 1
-                                                                          : 0);
-    }
-    return t.address(base, coords, projection);
-  }
-  Value mask(Axis axis) {
-    if (!inside) {
-      if (axis == Axis::Owner || axis == Axis::Both)
-        return expand({active, Axis::Owner}, axis);
-      return t.like(t.reduce(active, "max", 0), type(axis, t.b.getI1Type()));
-    }
-    if (axis == Axis::Both)
-      return t.b.create<arith::AndIOp>(t.loc,
-                                       expand({active, Axis::Owner}, axis),
-                                       expand({inside, Axis::Member}, axis));
-    Value owners = axis == Axis::Owner ? active : t.reduce(active, "max", 0);
-    Value members = axis == Axis::Member ? inside : t.reduce(inside, "max", 0);
-    auto ty = type(axis, t.b.getI1Type());
-    return t.b.create<arith::AndIOp>(t.loc, t.like(owners, ty),
-                                     t.like(members, ty));
-  }
-};
-template <class Op> struct MemberAccess : OpRewritePattern<Op> {
-  MemberAccess(MLIRContext *ctx, MemberTile &tile)
-      : OpRewritePattern<Op>(ctx), s(tile) {}
-  LogicalResult matchAndRewrite(Op op, PatternRewriter &rw) const override {
-    OpBuilder::InsertionGuard guard(s.t.b);
-    s.t.b.setInsertionPoint(op);
-    Axis axis = Axis::Scalar;
-    for (Value v : op.getIndices())
-      axis = s.join(axis, s.get(v).axis);
-    if constexpr (std::is_same_v<Op, memref::StoreOp>)
-      axis = Axis::Both;
-    bool flat = false;
-    Value addr = s.address(op.getMemRef(), op.getIndices(), axis, flat);
-    Value valid = s.mask(axis);
-    // A store broadcasts its owner coordinate even when the address has only
-    // a member axis (the dependence proof excluded cross-owner conflicts).
-    if constexpr (std::is_same_v<Op, memref::StoreOp>) {
-      auto value = s.expand(s.get(op.getValue()), axis);
-      if (addr.getType() != s.type(axis, s.t.b.getI64Type()) && !flat)
-        addr = s.t.broadcast(addr, s.type(axis, s.t.b.getI64Type()), 1);
-      if (flat) {
-        valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
-        value = s.t.reshapeTile(value, {s.t.rows * s.width});
-      }
-      s.t.write(op.getMemRef(), addr, value, valid);
-      rw.eraseOp(op);
-    } else {
-      if (flat)
-        valid = s.t.reshapeTile(valid, {s.t.rows * s.width});
-      Value value = s.t.read(op.getMemRef(), addr, valid);
-      if (flat)
-        value = s.t.reshapeTile(value, {s.t.rows, s.width});
-      s.replace(op, value, axis, rw);
-    }
-    return success();
-  }
-  MemberTile &s;
-};
-struct MemberMath : RewritePattern {
-  MemberMath(MLIRContext *ctx, MemberTile &tile)
-      : RewritePattern(MatchAnyOpTypeTag(), 1, ctx), s(tile) {}
-  LogicalResult matchAndRewrite(Operation *op,
-                                PatternRewriter &rw) const override {
-    if (op->getNumResults() != 1 || !op->hasTrait<OpTrait::Elementwise>() ||
-        op->getNumRegions())
-      return failure();
-    OpBuilder::InsertionGuard guard(s.t.b);
-    s.t.b.setInsertionPoint(op);
-    Axis axis = Axis::Scalar;
-    for (auto v : op->getOperands())
-      axis = s.join(axis, s.get(v).axis);
-    SmallVector<Value> args;
-    for (auto v : op->getOperands())
-      args.push_back(s.expand(s.get(v), axis));
-    s.replace(op,
-              s.t.apply(*op, args,
-                        s.type(axis, getElementTypeOrSelf(op->getResult(0)))),
-              axis, rw);
-    return success();
-  }
-  MemberTile &s;
-};
-struct MemberConstant : OpRewritePattern<arith::ConstantOp> {
-  MemberConstant(MLIRContext *ctx, MemberTile &s)
-      : OpRewritePattern(ctx), s(s) {}
-  LogicalResult matchAndRewrite(arith::ConstantOp op,
-                                PatternRewriter &rw) const override {
-    if (!op.getType().isIndex())
-      return failure();
-    OpBuilder::InsertionGuard guard(s.t.b);
-    s.t.b.setInsertionPoint(op);
-    s.replace(op, s.t.constant(op), Axis::Scalar, rw);
-    return success();
-  }
-  MemberTile &s;
-};
-struct MemberSelect : OpRewritePattern<scf::IfOp> {
-  MemberSelect(MLIRContext *ctx, MemberTile &s) : OpRewritePattern(ctx), s(s) {}
-  LogicalResult matchAndRewrite(scf::IfOp op,
-                                PatternRewriter &rw) const override {
-    OpBuilder::InsertionGuard guard(s.t.b);
-    s.t.b.setInsertionPoint(op);
-    auto cond = s.get(op.getCondition());
-    SmallVector<Value> values;
-    auto yes = op.thenYield(), no = op.elseYield();
-    SmallVector<Value> ys(yes.getOperands()), ns(no.getOperands());
-    rw.eraseOp(yes);
-    rw.eraseOp(no);
-    rw.inlineBlockBefore(op.thenBlock(), op);
-    rw.inlineBlockBefore(op.elseBlock(), op);
-    for (auto [a, b] : llvm::zip_equal(ys, ns)) {
-      auto x = s.get(a), y = s.get(b);
-      auto axis = s.join(cond.axis, s.join(x.axis, y.axis));
-      auto v = s.t.select(s.expand(cond, axis), s.expand(x, axis),
-                          s.expand(y, axis));
-      s.placements[v] = {v, axis};
-      values.push_back(v);
-    }
-    rw.replaceOp(op, values);
-    return success();
-  }
-  MemberTile &s;
-};
 // Reduce positions first. Recovering the winning bits preserves signed zero
 // and NaN payloads even on targets without a native gather primitive.
-static SmallVector<Value> reduceWinners(MemberTile &s, Fragment candidate,
+static SmallVector<Value> reduceWinners(StripProjection &s, Fragment candidate,
                                         Value positions, scf::ForOp strip,
                                         ExtremeCarry carry) {
   auto &t = s.t;
@@ -304,7 +111,7 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
     indices = select(inside, indices,
                      like(b.create<arith::SubIOp>(loc, limit, integer(1)),
                           indices.getType()));
-  MemberTile s{*this, env, width, mask, inside, plan.reduction};
+  StripProjection s{*this, env, width, mask, inside, plan.reduction};
   auto scope = b.create<scf::ExecuteRegionOp>(loc, TypeRange{});
   scope.getRegion().takeBody(source.getRegion());
   Block &points = scope.getRegion().front();
@@ -331,8 +138,7 @@ SmallVector<Value> OwnerTiles::tileMembers(scf::ForOp source, const Values &env,
       comb.erase();
     }
   RewritePatternSet patterns(fn.getContext());
-  patterns.add<MemberAccess<memref::LoadOp>, MemberAccess<memref::StoreOp>,
-               MemberMath, MemberSelect, MemberConstant>(fn.getContext(), s);
+  populateStripProjection(patterns, s);
   walkAndApplyPatterns(scope, FrozenRewritePatternSet(std::move(patterns)));
   SmallVector<Value> next;
   if (plan.extreme)
