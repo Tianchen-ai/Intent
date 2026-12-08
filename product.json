@@ -8,6 +8,10 @@
       "responsibility": "Author semantics and numerical contracts"
     },
     {
+      "name": "structured",
+      "responsibility": "Target-independent structured control-flow transformations"
+    },
+    {
       "name": "execution",
       "responsibility": "Program instances, member coverage and traversal"
     },
@@ -28,9 +32,18 @@
       ]
     },
     {
+      "name": "shared",
+      "level": "structured",
+      "parent": "kir@canonical",
+      "contract": "Canonical SCF shared by execution nodes",
+      "boundaries": [
+        "ready"
+      ]
+    },
+    {
       "name": "block",
       "level": "execution",
-      "parent": "kir@canonical",
+      "parent": "shared@ready",
       "contract": "Parameterized block program",
       "boundaries": [
         "panels",
@@ -43,7 +56,7 @@
     {
       "name": "cpu",
       "level": "execution",
-      "parent": "kir@canonical",
+      "parent": "shared@ready",
       "contract": "Isolated row tasks over structured SSA values",
       "boundaries": [
         "panels",
