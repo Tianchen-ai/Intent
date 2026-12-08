@@ -282,8 +282,11 @@ TerminalPrinter tilePrinter() {
     if (auto i = dyn_cast<IntegerAttr>(val)) {
       if (i.getType().isInteger(1))
         return std::string(i.getValue().isZero() ? "False" : "True");
-      if (!isa<ShapedType>(v.resultType(0)) && v.resultType(0).isIndex())
-        return std::to_string(i.getInt());
+      // A bare integer assignment can become an i32 Triton scalar. Keep
+      // narrow operands at their IR width, including before signed extension.
+      if (i.getType().isInteger(8) || i.getType().isInteger(16))
+        return "tl.cast(" + std::to_string(i.getInt()) + "," +
+               dtype(v.resultType(0)) + ")";
       return std::to_string(i.getInt());
     }
     if (auto f = dyn_cast<FloatAttr>(val)) {
