@@ -33,6 +33,32 @@ int64_t indexAxisExtent(arith::ConstantOp op) {
   return labels.getNumElements();
 }
 
+tensor::InsertOp indexedMemberUpdate(scf::ForOp loop) {
+  if (loop.getNumRegionIterArgs() != 1 ||
+      getConstantIntValue(loop.getLowerBound()) != 0 ||
+      getConstantIntValue(loop.getStep()) != 1)
+    return {};
+  Value carry = loop.getRegionIterArgs().front();
+  auto type = dyn_cast<RankedTensorType>(carry.getType());
+  if (!type || type.getRank() != 1 || !type.hasStaticShape() ||
+      getConstantIntValue(loop.getUpperBound()) != type.getDimSize(0))
+    return {};
+  auto put = loop.getBody()->getTerminator()->getOperand(0)
+                 .getDefiningOp<tensor::InsertOp>();
+  if (!put || put.getDest() != carry || put->getBlock() != loop.getBody() ||
+      !put->hasOneUse() || put.getIndices() != ValueRange{loop.getInductionVar()})
+    return {};
+  for (Operation *user : carry.getUsers()) {
+    if (user == put)
+      continue;
+    auto read = dyn_cast<tensor::ExtractOp>(user);
+    if (!read || read->getBlock() != loop.getBody() ||
+        read.getIndices() != put.getIndices())
+      return {};
+  }
+  return put;
+}
+
 int64_t indexedCarryExtent(scf::ForOp loop) {
   if (loop.getNumRegionIterArgs() != 1)
     return 0;
@@ -91,6 +117,150 @@ bool injectiveSliceLayout(func::FuncOp fn, BlockArgument view) {
 }
 
 namespace {
+// Move the contribution of a publication to every future consumer. The
+// expanded carry gives each consumer its own accumulator across publications.
+struct ExpandRecurrenceCarry : OpRewritePattern<scf::ForOp> {
+  ExpandRecurrenceCarry(MLIRContext *ctx, Operation &space,
+                        const CallFacts &facts, const OwnerMachine &machine)
+      : OpRewritePattern(ctx), space(space), facts(facts),
+        machine(machine) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &rw) const override {
+    auto fn = loop->getParentOfType<func::FuncOp>();
+    auto extent = orderedStaticLoopExtent(loop, fn, &facts);
+    if (!extent || *extent < 2 || *extent > machine.residentElements ||
+        llvm::PowerOf2Ceil(*extent) > uint64_t(machine.residentRegisters) ||
+        loop.getNumResults() || getConstantIntValue(loop.getLowerBound()) != 0 ||
+        getConstantIntValue(loop.getStep()) != 1)
+      return failure();
+    auto folds = loop.getBody()->getOps<scf::ForOp>();
+    auto stores = loop.getBody()->getOps<memref::StoreOp>();
+    if (!llvm::hasSingleElement(folds) || !llvm::hasSingleElement(stores))
+      return failure();
+    auto fold = *folds.begin();
+    auto publish = *stores.begin();
+    Value row = loop.getInductionVar(), previous = fold.getInductionVar();
+    Value state = publish.getMemRef();
+    auto view = dyn_cast<BlockArgument>(state);
+    if (!view || view.getOwner() != &fn.front() ||
+        !injectiveLayout(fn, view, &facts) || !fold->isBeforeInBlock(publish) ||
+        fold.getNumRegionIterArgs() != 1 || fold.getUpperBound() != row ||
+        getConstantIntValue(fold.getLowerBound()) != 0 ||
+        getConstantIntValue(fold.getStep()) != 1 ||
+        !loop.isDefinedOutsideOfLoop(fold.getInitArgs().front()))
+      return failure();
+    Type element = fold.getResult(0).getType();
+    if (!element.isF32() && !element.isInteger(32))
+      return failure();
+    SmallVector<Operation *> combiners;
+    Value contribution = matchReduction(fold.getRegionIterArgs(), 0, combiners);
+    if (!contribution || combiners.size() != 1 ||
+        !isReorderableSum(combiners.front(), fold))
+      return failure();
+    auto access = publish.getIndices();
+    if (llvm::count(access, row) != 1 ||
+        !llvm::all_of(space.getRegion(0).front().getArguments(),
+                      [&](Value owner) { return llvm::is_contained(access, owner); }))
+      return failure();
+    for (Value idx : access)
+      if (idx != row && !loop.isDefinedOutsideOfLoop(idx))
+        return failure();
+    auto axis = std::distance(access.begin(), llvm::find(access, row));
+    if (orderedArgDim(fn, &facts, state, axis).value_or(0) < *extent)
+      return failure();
+    SmallVector<Value> predecessor(access);
+    predecessor[axis] = previous;
+    auto check = [&](Operation &op, bool inFold) {
+      if (auto load = dyn_cast<memref::LoadOp>(op)) {
+        if (load.getMemRef() == state)
+          return load.getIndices() == (inFold ? ValueRange(predecessor)
+                                              : ValueRange(access));
+        if (!orderedViewsDisjoint(fn, &facts, state, load.getMemRef()))
+          return false;
+        if (inFold)
+          for (auto [dim, idx] : llvm::enumerate(load.getIndices())) {
+            if (idx == row || idx == previous) {
+              if (orderedArgDim(fn, &facts, load.getMemRef(), dim).value_or(0) <
+                  *extent)
+                return false;
+            } else if (!loop.isDefinedOutsideOfLoop(idx)) {
+              return false;
+            }
+          }
+        return true;
+      }
+      return !op.getNumRegions() && isPure(&op);
+    };
+    bool hasPredecessor = false;
+    for (Operation &op : fold.getBody()->without_terminator()) {
+      if (!check(op, true) ||
+          llvm::any_of(op.getOperands(), [&](Value operand) {
+            return operand != row && operand.getParentBlock() != fold.getBody() &&
+                   !loop.isDefinedOutsideOfLoop(operand);
+          }))
+        return failure();
+      if (auto load = dyn_cast<memref::LoadOp>(op))
+        hasPredecessor |= load.getMemRef() == state;
+    }
+    if (!hasPredecessor)
+      return failure();
+    for (Operation &op : loop.getBody()->without_terminator())
+      if (&op != fold && &op != publish && !check(op, false))
+        return failure();
+
+    auto type = RankedTensorType::get({*extent}, element);
+    auto seed = fold.getInitArgs().front().getDefiningOp<arith::ConstantOp>();
+    if (!seed || !isa<IntegerAttr, FloatAttr>(seed.getValue()))
+      return failure();
+    auto loc = loop.getLoc();
+    Value init = rw.create<iblock::OrderedLaneSplat>(
+        loc, type, seed.getResult(), state, axis);
+    auto columns = rw.create<scf::ForOp>(
+        loc, loop.getLowerBound(), loop.getUpperBound(), loop.getStep(), init,
+        [&](OpBuilder &b, Location loc, Value col, ValueRange carry) {
+          IRMapping column;
+          column.map(row, col);
+          Value sum = b.create<tensor::ExtractOp>(loc, carry[0], col);
+          column.map(fold.getResult(0), sum);
+          for (Operation &op : loop.getBody()->without_terminator())
+            if (&op != fold)
+              b.clone(op, column);
+          auto rows = b.create<scf::ForOp>(
+              loc, loop.getLowerBound(), loop.getUpperBound(), loop.getStep(),
+              carry, [&](OpBuilder &b, Location loc, Value consumer, ValueRange state) {
+                Value old = b.create<tensor::ExtractOp>(loc, state[0], consumer);
+                IRMapping cell;
+                cell.map(row, consumer);
+                cell.map(previous, col);
+                cell.map(fold.getRegionIterArgs().front(), old);
+                for (Operation &op : fold.getBody()->without_terminator()) {
+                  auto load = dyn_cast<memref::LoadOp>(op);
+                  if (load && load.getMemRef() == view)
+                    cell.map(load.getResult(), column.lookupOrDefault(publish.getValue()));
+                  else
+                    b.clone(op, cell);
+                }
+                Value live = b.create<arith::CmpIOp>(
+                    loc, arith::CmpIPredicate::sgt, consumer, col);
+                Value next = b.create<arith::SelectOp>(
+                    loc, live,
+                    cell.lookup(fold.getBody()->getTerminator()->getOperand(0)), old);
+                Value updated = b.create<tensor::InsertOp>(loc, next, state[0], consumer);
+                b.create<scf::YieldOp>(loc, updated);
+              });
+          b.create<scf::YieldOp>(loc, rows.getResults());
+        });
+    columns->setAttr("block.expanded_carry", rw.getI64IntegerAttr(*extent));
+    rw.eraseOp(loop);
+    return success();
+  }
+
+  Operation &space;
+  const CallFacts &facts;
+  const OwnerMachine &machine;
+};
+
 struct IndexedSlice {
   SmallVector<memref::LoadOp> loads;
   memref::StoreOp store;
@@ -362,6 +532,17 @@ struct PromoteIndexedCarries
   }
 };
 } // namespace
+
+void expandRecurrenceCarries(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
+  auto *machine = p.services.get<OwnerMachine>();
+  auto *facts = p.services.get<CallFacts>();
+  if (!kir::orderedOwners(fn) || !facts || !machine || machine->residentRegisters <= 0)
+    return;
+  auto &space = fn.front().front();
+  RewritePatternSet patterns(fn.getContext());
+  patterns.add<ExpandRecurrenceCarry>(fn.getContext(), space, *facts, *machine);
+  walkAndApplyPatterns(&space, FrozenRewritePatternSet(std::move(patterns)));
+}
 
 void planIndexedCarries(func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
   auto *machine = profile.services.get<OwnerMachine>();

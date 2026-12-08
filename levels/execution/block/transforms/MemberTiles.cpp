@@ -90,6 +90,9 @@ static SmallVector<Value> reduceWinners(StripProjection &s, Fragment candidate,
 FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
     StripProjection &s, scf::ForOp source, std::optional<ExtremeCarry> extreme) {
   int64_t width = s.width;
+  bool indexedMap = bool(indexedMemberUpdate(source));
+  if (indexedMap)
+    s.reduction = false;
   s.memberPayload = indexedCarryExtent(source);
   auto prefix = matchPrefixCarry(source);
   if (isMemoryPrefix(source)) {
@@ -123,8 +126,10 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   Value indices = stepped(domain.getLowerBound(), width);
   auto lo = getConstantIntValue(source.getLowerBound());
   auto hi = getConstantIntValue(source.getUpperBound());
-  bool full = s.reduction && lo && hi && *lo >= 0 && *hi >= *lo &&
+  bool full = (s.reduction || indexedMap) && lo && hi && *lo >= 0 && *hi >= *lo &&
               (*hi - *lo) % width == 0;
+  if (indexedMap)
+    s.full = full && exactOwners && s.active == active;
   Value inside;
   if (!full || extreme)
     inside = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, indices,
@@ -140,8 +145,19 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   auto yield = cast<scf::YieldOp>(points.getTerminator());
   TypedAttr identity;
   arith::FastMathFlagsAttr fastmath;
+  SmallVector<StringRef> algebras;
   // Reassociate only the single-use combiners proved by matchReduction.
-  if (extreme) {
+  if (indexedMap) {
+    Value old = strip.getRegionIterArgs().front();
+    PatternRewriter rw(fn.getContext());
+    auto put = yield.getOperand(0).getDefiningOp<tensor::InsertOp>();
+    yield->setOperands(put.getScalar());
+    rw.eraseOp(put);
+    for (auto read : llvm::make_early_inc_range(points.getOps<tensor::ExtractOp>())) {
+      assert(read.getTensor() == points.getArgument(1));
+      s.replace(read, old, Axis::Both, rw);
+    }
+  } else if (extreme) {
     Value candidate = yield.getOperand(extreme->value)
                           .getDefiningOp<arith::SelectOp>()
                           .getFalseValue();
@@ -155,6 +171,8 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   } else if (!prefix)
     for (auto [i, state] : llvm::enumerate(strip.getRegionIterArgs())) {
       Operation *comb = yield.getOperand(i).getDefiningOp();
+      algebras.push_back(isa<arith::MinSIOp>(comb) ? "min"
+                         : isa<arith::MaxSIOp>(comb) ? "max" : "sum");
       Value arg = points.getArgument(i + 1);
       yield->setOperand(i, comb->getOperand(comb->getOperand(0) == arg ? 1 : 0));
       if (s.memberPayload) {
@@ -175,7 +193,13 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   walkAndApplyPatterns(domain, FrozenRewritePatternSet(std::move(patterns)));
   b.setInsertionPoint(yield);
   SmallVector<Value> next;
-  if (extreme)
+  if (indexedMap) {
+    Value old = strip.getRegionIterArgs().front();
+    Value value = s.expand(s.get(yield.getOperand(0)), Axis::Both);
+    next.push_back(inside ? select(s.expand({inside, Axis::Member}, Axis::Both),
+                                   value, old)
+                          : value);
+  } else if (extreme)
     next = reduceWinners(s, s.get(yield.getOperand(0)), indices, strip,
                          *extreme);
   else if (s.memoryPrefix)
@@ -183,23 +207,30 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   else if (prefix)
     next.push_back(yield.getOperand(0));
   else
-    for (auto [term, acc] :
-         llvm::zip_equal(yield.getOperands(), strip.getRegionIterArgs())) {
+    for (auto [term, acc, algebra] :
+         llvm::zip_equal(yield.getOperands(), strip.getRegionIterArgs(), algebras)) {
       auto fragment = s.get(term);
       Axis axis = s.join(fragment.axis, Axis::Member);
       Value v = s.expand(fragment, axis, s.memberPayload);
       if (inside) {
-        Value zero = s.memberPayload
+        Value neutral = s.memberPayload
                          ? Value(b.create<arith::ConstantOp>(
                                loc, identity))
-                         : Value(b.create<arith::ConstantIntOp>(loc, 0, 32));
+                         : Value(b.create<arith::ConstantIntOp>(
+                               loc, algebra == "min" ? INT32_MAX
+                                    : algebra == "max" ? INT32_MIN : 0, 32));
         Value live = s.expand({inside, Axis::Member}, axis, s.memberPayload);
-        v = select(live, v, like(zero, v.getType()));
+        v = select(live, v, like(neutral, v.getType()));
       }
-      auto sum = reduce(v, "sum", s.memberPayload || axis == Axis::Both ? 1 : 0);
+      auto sum = reduce(v, algebra, s.memberPayload || axis == Axis::Both ? 1 : 0);
       Value total = s.memberPayload ? broadcast(sum, acc.getType(), 1)
                                     : like(sum, acc.getType());
-      next.push_back(fastmath
+      if (algebra == "min")
+        next.push_back(b.create<arith::MinSIOp>(loc, acc, total));
+      else if (algebra == "max")
+        next.push_back(b.create<arith::MaxSIOp>(loc, acc, total));
+      else
+        next.push_back(fastmath
                          ? Value(b.create<arith::AddFOp>(loc, acc, total,
                                                         fastmath.getValue()))
                          : Value(b.create<arith::AddIOp>(loc, acc, total)));

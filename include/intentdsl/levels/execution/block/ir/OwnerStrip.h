@@ -38,6 +38,7 @@ std::pair<mlir::Value, mlir::Value>
 clampOwnerRange(mlir::OpBuilder &, mlir::Location, mlir::Value lower,
                 mlir::Value upper, OwnerGuardRange);
 void clampGuardedOwnerRanges(mlir::Operation &);
+void clampDataGuardedOwnerRanges(mlir::Operation &, int64_t width);
 mlir::LogicalResult
 prepareOnlineOwnerStrips(mlir::Operation &, int64_t width,
                          llvm::function_ref<bool(mlir::scf::ForOp)>);

@@ -27,13 +27,18 @@ struct OwnerMachine {
   bool nativeTileHistogram = false;
   // Same-view reads and writes within one owner are ordered across strips.
   bool orderedTileMemory = false;
+  unsigned groupedPanelReads = 0;
+  // Preserve the previous owner unroll limits as target code-size budgets.
+  unsigned fullUnrollTrips = 16;
+  unsigned fullUnrollBodyOps = 48;
 };
 bool canForwardOwners(mlir::Operation *, const compilerinfra::TargetProfile &,
                       double *accessReduction = nullptr);
 mlir::LogicalResult forwardOwners(mlir::func::FuncOp);
 bool canGroupReads(mlir::Operation *, const compilerinfra::TargetProfile &,
                    unsigned);
-void groupReads(mlir::func::FuncOp, unsigned);
+mlir::LogicalResult groupReads(mlir::func::FuncOp, unsigned,
+                               const CallFacts &);
 using kir::ownerCount;
 mlir::LogicalResult verifyOwnerMap(mlir::func::FuncOp,
                                    const compilerinfra::TargetProfile &,

@@ -17,6 +17,7 @@ mlir::LogicalResult
 verifyTileProgram(mlir::func::FuncOp, const compilerinfra::TargetProfile &,
                   llvm::function_ref<bool(mlir::Operation &)> provesNarrow);
 struct Tiles;
+struct OwnerMachine;
 struct OwnerAccess {
   // Return false when elementwise coordinates must be retained.
   bool (*rectangle)(Tiles &, mlir::Operation &, llvm::ArrayRef<mlir::Value>,
@@ -38,7 +39,7 @@ struct OwnerAccess {
   mlir::Value (*sortKeys)(Tiles &, mlir::Value) = nullptr;
 };
 void expandOwnerPrograms(mlir::OpPassManager &, llvm::StringRef unit,
-                         OwnerAccess access);
+                         OwnerAccess access, const OwnerMachine *);
 mlir::LogicalResult verifyOwnerFragments(mlir::ModuleOp,
                                          const compilerinfra::TargetProfile &);
 } // namespace intentdsl::block

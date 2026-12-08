@@ -1,4 +1,5 @@
 #include "OwnerTiles.h"
+#include "GroupReads.h"
 #include "IndexedCarries.h"
 #include "PanelProjection.h"
 #include "StripPrefix.h"
@@ -109,6 +110,12 @@ LogicalResult OwnerTiles::projectScalarMap(ArrayRef<Operation *> sites,
   };
   auto extract = [&](tensor::ExtractOp op, PatternRewriter &rw) {
     Value tile = at(op.getTensor(), env);
+    if (access.nativeTileGather) {
+      Value key = castElement(at(op.getIndices().front(), env), b.getI32Type());
+      key = broadcast(key, shaped({rows}, b.getI32Type()));
+      auto gathered = tileGather(tile, reshapeTile(key, {rows, 1}), 1);
+      return publish(*op, reshapeTile(gathered, {rows}), rw);
+    }
     Value match = cell(tile, at(op.getIndices().front(), env));
     Type elemType = elem(tile.getType());
     auto ty = cast<RankedTensorType>(tile.getType()).clone(b.getI32Type());
@@ -133,7 +140,54 @@ LogicalResult OwnerTiles::projectScalarMap(ArrayRef<Operation *> sites,
     return publish(*d, integer(shape(d.getSource())[*d.getConstantIndex()]),
                    rw);
   };
+  DenseMap<Operation *, Value> groupedResults;
+  auto groupRead = [&](Operation &site, PatternRewriter &rw) {
+    if (!groupedPanelReads || transfer || mask != active || !exactOwners)
+      return failure();
+    if (auto value = groupedResults.lookup(&site))
+      return publish(site, value, rw);
+    Operation *source = resultBindings.lookup(&site).getDefiningOp();
+    auto loop = dyn_cast<scf::ForOp>(source->getParentOp());
+    if (!loop)
+      return failure();
+    auto span = getConstantIntValue(loop.getStep());
+    if (!span || *span < groupedPanelReads || uint64_t(*span) > sites.size() ||
+        !llvm::isPowerOf2_64(*span))
+      return failure();
+    auto first = panelRead(*source, loop, *span, true);
+    if (!first || first->offset || !readOnlyInLoop(first->view, loop))
+      return failure();
+    SmallVector<Operation *> reads(*span, nullptr);
+    reads.front() = &site;
+    for (Operation *peer = site.getNextNode(); peer; peer = peer->getNextNode()) {
+      auto original = resultBindings.lookup(peer);
+      if (!original)
+        continue;
+      auto read = panelRead(*original.getDefiningOp(), loop, *span, true);
+      if (read && read->offset && read->view == first->view &&
+          read->panelAxis == first->panelAxis &&
+          read->sliceAxis == first->sliceAxis && read->coords == first->coords)
+        reads[read->offset] = peer;
+    }
+    if (llvm::is_contained(reads, nullptr))
+      return failure();
+    SmallVector<Value> coords, slices;
+    for (Value coord : first->coords)
+      coords.push_back(coord ? widen(at(coord, env)) : Value());
+    Value base = widen(at(loop.getInductionVar(), env));
+    if (isa<ShapedType>(base.getType()) ||
+        !access.groupedPanel(*this, first->view, coords, first->panelAxis, base,
+                             *span, first->sliceAxis, first->sliceWidth, rows,
+                             slices))
+      return failure();
+    for (auto [read, slice] :
+         llvm::zip_equal(ArrayRef(reads).drop_front(), ArrayRef(slices).drop_front()))
+      groupedResults[read] = slice;
+    return publish(site, slices.front(), rw);
+  };
   auto sliceOp = [&](kir::OwnerSlice access, PatternRewriter &rw) {
+    if (!access.getStoredMember() && succeeded(groupRead(*access, rw)))
+      return success();
     SmallVector<Value> coords;
     for (Value v : access.getOwnerIndices())
       coords.push_back(widen(at(v, env)));
@@ -208,6 +262,8 @@ LogicalResult OwnerTiles::projectScalarMap(ArrayRef<Operation *> sites,
     return publish(op, v, rw);
   };
   auto load = [&](memref::LoadOp op, PatternRewriter &rw) {
+    if (succeeded(groupRead(*op, rw)))
+      return success();
     return memory(op, rw);
   };
   auto store = [&](memref::StoreOp op, PatternRewriter &rw) {

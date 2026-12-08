@@ -30,15 +30,12 @@ void orderedCost(Unit &u) {
                       lanes, (*sh)[axis->second].getAsInteger().value_or(1));
               }
           });
-          int64_t triLanes = 1;
-          for (auto loop : op->getRegion(0).front().getOps<mlir::scf::ForOp>()) {
-            intentdsl::block::TriangularRecurrenceInfo tri;
-            if (intentdsl::block::matchTriangularRecurrence(
-                    loop, op->getParentOfType<mlir::func::FuncOp>(), f, &tri))
-              triLanes = std::max<int64_t>(
-                  triLanes,
-                  llvm::PowerOf2Ceil(std::max<int64_t>(2, tri.extent)));
-          }
+          int64_t carryLanes = 1;
+          for (auto loop : op->getRegion(0).front().getOps<mlir::scf::ForOp>())
+            if (auto extent =
+                    loop->getAttrOfType<mlir::IntegerAttr>("block.expanded_carry"))
+              carryLanes = std::max<int64_t>(
+                  carryLanes, llvm::PowerOf2Ceil(extent.getInt()));
           int64_t foldLanes = intentdsl::block::foldBodyLanes(op, *f);
           auto issue = caps ? caps->parallelMembers : 1;
           double blocks = llvm::divideCeil(n, w),
@@ -99,7 +96,7 @@ void orderedCost(Unit &u) {
           double issueGroups = std::ceil(
               double(w) *
               (span && !isMatrixFoldEarly ? foldLanes
-                                          : std::max(lanes, triLanes)) /
+                                          : std::max(lanes, carryLanes)) /
               issue);
           double dependency = 1;
           // A slice indexed by the fold induction variable is loaded once per
@@ -494,36 +491,22 @@ void orderedCost(Unit &u) {
               dependency *= memberSteps * processors / std::max(1., active);
               e.terms["serial_member_panels"] = {memberSteps - 1., "count"};
             }
-            dependency *= 1. + std::max(0., double(w) * std::max(lanes, triLanes) /
+            dependency *= 1. + std::max(0., double(w) * std::max(lanes, carryLanes) /
                                                 4096. -
                                                 1.);
             double panelBucketSteps = 0;
             bool hasPanelBucket = false;
             for (auto loop :
                  op->getRegion(0).front().getOps<mlir::scf::ForOp>()) {
-              intentdsl::block::OrderedSelectionInfo selInfo;
-              if (intentdsl::block::matchOrderedSelectionChain(loop,
-                                                               &selInfo)) {
-                int64_t ext =
-                    intentdsl::block::orderedStaticLoopExtent(loop, fnOp, f)
-                        .value_or(1024);
-                int64_t panelW = std::clamp<int64_t>(
-                    llvm::PowerOf2Ceil(std::max<int64_t>(1, ext)), 64, 1024);
-                if (w == 1)
-                  dependency *= std::max<double>(1.0, 2.0 * selInfo.k) / panelW;
-                else
-                  dependency *= std::max<double>(1.0, double(ext) / 16.0);
-                continue;
-              }
-              intentdsl::block::TriangularRecurrenceInfo triInfo;
-              if (intentdsl::block::matchTriangularRecurrence(loop, fnOp, f,
-                                                              &triInfo)) {
+              if (auto extent =
+                      loop->getAttrOfType<mlir::IntegerAttr>("block.expanded_carry")) {
+                int64_t carryExtent = extent.getInt();
                 double regBudget = (caps && caps->residentRegisters)
                                        ? double(caps->residentRegisters)
                                        : 32768.0;
                 double residentPerSm = std::clamp(
                     regBudget /
-                        std::max(1.0, double(w) * double(triLanes) * 2.0),
+                        std::max(1.0, double(w) * double(carryLanes) * 2.0),
                     1.0, 4.0);
                 double sms = std::max<double>(1.0, f->participants);
                 double concurrentBlocks =
@@ -543,20 +526,20 @@ void orderedCost(Unit &u) {
                 waves = std::ceil(blocks / sms);
                 e.terms["issue_waves"] = {waves, "count"};
                 dependency *=
-                    std::max<double>(1.0, double(triInfo.extent) / 64.0) *
+                    std::max<double>(1.0, double(carryExtent) / 64.0) *
                     reduceOverhead;
                 double sharedBatches = std::min<double>(
                     blocks,
                     hasNativeGather
                         ? std::max<double>(1.0, double(n) / 64.0)
                         : blocks);
-                double coeffBytes = 0.5 * double(triInfo.extent) *
-                                    double(triInfo.extent + 1) * 4.0 *
+                double coeffBytes = 0.5 * double(carryExtent) *
+                                    double(carryExtent + 1) * 4.0 *
                                     sharedBatches;
                 double sectorPenalty =
                     32.0 / std::min<double>(32.0, double(w) * 4.0);
                 double stateBytes =
-                    2.0 * double(triInfo.extent) * 4.0 * double(n) *
+                    2.0 * double(carryExtent) * 4.0 * double(n) *
                     sectorPenalty;
                 readCost += coeffBytes + stateBytes;
                 continue;
@@ -580,7 +563,7 @@ void orderedCost(Unit &u) {
                   continue;
                 }
               }
-              if (lanes == 1 && triLanes == 1 &&
+              if (lanes == 1 && carryLanes == 1 &&
                   loop.getNumRegionIterArgs() == 0) {
                 bool hasIndirectStore = false;
                 loop.walk([&](mlir::memref::StoreOp st) {

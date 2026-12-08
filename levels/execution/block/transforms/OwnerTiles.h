@@ -16,6 +16,7 @@ struct OwnerTiles : Tiles {
   bool exactOwners = false;
   Value active, singleOwnerScalar;
   OwnerAccess access;
+  unsigned groupedPanelReads = 0;
   using Values = llvm::DenseMap<Value, Value>;
   Values outer;
   SmallVector<scf::ForOp> memberStrips;
@@ -41,12 +42,6 @@ struct OwnerTiles : Tiles {
   Value slice(Operation &old, ArrayRef<Value> coords, Value mask,
               Value stored = {});
   Value at(Value old, const Values &env);
-  Value keyedFold(scf::ForOp loop, const Values &parent, Value mask);
-  void triangularLoop(scf::ForOp loop, const TriangularRecurrenceInfo &tri,
-                      const Values &env, Value mask);
-  SmallVector<Value> selectionLoop(scf::ForOp loop,
-                                   const OrderedSelectionInfo &sel,
-                                   const Values &env, Value mask);
   SmallVector<Value> lowerBody(Block &body, Values env, Value mask);
   SmallVector<Value> serialLoop(scf::ForOp loop, const Values &env, Value mask);
   LogicalResult build();

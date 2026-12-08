@@ -1840,7 +1840,7 @@ void bind(Unit &unit) {
             [](OpPassManager &pm, const TargetProfile &p) -> llvm::Error {
               auto *om = p.services.get<intentdsl::block::OwnerMachine>();
               intentdsl::block::expandOwnerPrograms(pm, "exits/cutile",
-                                                    nativeOwnerViews(om));
+                                                    nativeOwnerViews(om), om);
               return llvm::Error::success();
             },
             intentdsl::block::verifyOwnerFragments, std::move(gate)},

@@ -765,7 +765,8 @@ void registerOrdered(Unit &u) {
         return llvm::createStringError("invalid forward owner plan");
     }
     if (auto group = d.getAs<IntegerAttr>("prefetch"))
-      block::groupReads(fn, group.getInt());
+      if (failed(block::groupReads(fn, group.getInt(), *f)))
+        return llvm::createStringError("cannot unroll selected read group");
     auto machine = p.services.get<block::OwnerMachine>();
     if (!machine || failed(block::planOwnerAccess(fn, *machine, true)))
       return llvm::createStringError("invalid realized owner access");

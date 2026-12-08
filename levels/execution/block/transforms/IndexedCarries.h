@@ -3,6 +3,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 
 namespace compilerinfra {
 struct TargetProfile;
@@ -10,6 +11,9 @@ struct Unit;
 } // namespace compilerinfra
 
 namespace intentdsl::block {
+mlir::tensor::InsertOp indexedMemberUpdate(mlir::scf::ForOp loop);
+void expandRecurrenceCarries(mlir::func::FuncOp,
+                             const compilerinfra::TargetProfile &);
 bool isReorderableSum(mlir::Operation *combiner, mlir::scf::ForOp loop);
 int64_t indexAxisExtent(mlir::arith::ConstantOp);
 int64_t indexedCarryExtent(mlir::scf::ForOp loop);

@@ -414,6 +414,17 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
                                                       const compilerinfra::TargetProfile &p) {
   if (loop->hasAttr("block.contribution_width"))
     return std::nullopt;
+  if (auto write = indexedMemberUpdate(loop)) {
+    if (!llvm::all_of(loop.getBody()->without_terminator(), [&](Operation &op) {
+          if (auto read = dyn_cast<tensor::ExtractOp>(op))
+            return read.getTensor() == write.getDest();
+          return &op == write || isa<memref::LoadOp, arith::ConstantOp>(op) ||
+                 (op.hasTrait<OpTrait::Elementwise>() && isPure(&op));
+        }))
+      return std::nullopt;
+    return MemberStrip{int64_t(llvm::PowerOf2Ceil(write.getType().getDimSize(0))),
+                       false};
+  }
   if (!loop.getNumResults()) {
     if (!independentMap(fn, space, rows, loop))
       return std::nullopt;

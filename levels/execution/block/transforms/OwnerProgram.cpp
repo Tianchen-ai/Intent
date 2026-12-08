@@ -1,6 +1,7 @@
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
 #include "OwnerTiles.h"
+#include "GroupReads.h"
 #include "StripContraction.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "mlir/Pass/Pass.h"
@@ -8,7 +9,7 @@
 namespace intentdsl::block {
 namespace {
 LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
-                                 OwnerAccess access) {
+                                 OwnerAccess access, const OwnerMachine &machine) {
   auto &root = fn.front().front();
   if (intentdsl::kir::orderedOwners(fn)) {
     if (root.hasAttr("block.column_fold")) {
@@ -16,7 +17,15 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
       root.erase();
     } else {
       clampGuardedOwnerRanges(root);
+      auto group = access.groupedPanel ? machine.groupedPanelReads : 0;
+      // The matrix exit consumes its selected product directly from this
+      // region. Only loops entering owner map projection need these rewrites.
+      if (!root.hasAttr("block.product_tile")) {
+        clampDataGuardedOwnerRanges(root, access.scatterPanelWidth);
+        prepareOwnerLoops(root, machine, group);
+      }
       OwnerTiles tiles(fn, root, unit, access);
+      tiles.groupedPanelReads = group;
       // Instruction selection consumes the candidate on the source space.
       tiles.program->removeAttr("block.mapped_panel");
       if (failed(tiles.build())) return failure();
@@ -32,8 +41,8 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
 struct ExpandOwnerPrograms
     : PassWrapper<ExpandOwnerPrograms, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExpandOwnerPrograms)
-  ExpandOwnerPrograms(StringRef unit, OwnerAccess access)
-      : unit(unit), access(access) {}
+  ExpandOwnerPrograms(StringRef unit, OwnerAccess access, const OwnerMachine *machine)
+      : unit(unit), access(access), machine(machine ? *machine : OwnerMachine{1, 0}) {}
 
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<iblock::IblockDialect, arith::ArithDialect, scf::SCFDialect,
@@ -42,17 +51,19 @@ struct ExpandOwnerPrograms
 
   void runOnOperation() override {
     for (auto fn : getOperation().getOps<func::FuncOp>())
-      if (failed(expandOwnerProgram(fn, unit, access)))
+      if (failed(expandOwnerProgram(fn, unit, access, machine)))
         return signalPassFailure();
   }
 
   StringRef unit;
   OwnerAccess access;
+  OwnerMachine machine;
 };
 } // namespace
 
-void expandOwnerPrograms(OpPassManager &pm, StringRef unit, OwnerAccess access) {
-  pm.addPass(std::make_unique<ExpandOwnerPrograms>(unit, access));
+void expandOwnerPrograms(OpPassManager &pm, StringRef unit, OwnerAccess access,
+                         const OwnerMachine *machine) {
+  pm.addPass(std::make_unique<ExpandOwnerPrograms>(unit, access, machine));
 }
 
 LogicalResult verifyOwnerFragments(ModuleOp m, const compilerinfra::TargetProfile &) {
