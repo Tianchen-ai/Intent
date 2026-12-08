@@ -20,7 +20,12 @@ void useNativeHistograms(scf::ForOp);
 void proveDistinctMemberStores(func::FuncOp, Operation &space);
 bool hasSortablePrefix(scf::ForOp);
 bool hasPairwisePrefix(scf::ForOp);
+bool canKeepPrefixInMemory(scf::ForOp, Operation &space);
+bool isMemoryPrefix(scf::ForOp);
+void writeMemoryPrefix(StripProjection &);
 bool hasUnitIndexedCounts(scf::ForOp);
 inline constexpr llvm::StringLiteral distinctMemberStore =
     "block.distinct_member_store";
+inline constexpr llvm::StringLiteral inBoundsPrefixKey =
+    "block.in_bounds_prefix_key";
 } // namespace intentdsl::block

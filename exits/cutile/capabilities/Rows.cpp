@@ -51,7 +51,11 @@ capabilities(const llvm::json::Object &options) {
                   /*minHistogramPanelWidth=*/64,
                   /*sortPanelWidth=*/warpSize * 16, /*minimumMatrixRows=*/16,
                   /*mappedPanelProducts=*/true, /*scalarizeMaskedCAS=*/false,
-                  /*atomicOwnerFolds=*/true, /*blockAtomicMemoryBins=*/true})))
+                  /*atomicOwnerFolds=*/true, /*blockAtomicMemoryBins=*/true,
+                  /*nativeTileHistogram=*/false,
+                  // cuTile's token_order_pass carries the last store token for
+                  // a view across iterations and feeds it to the next gather.
+                  /*orderedTileMemory=*/true})))
     return err;
   std::string cal = options.getString("calibration")
                         .value_or(*architecture == 90 ? "sm90" : "sm120")

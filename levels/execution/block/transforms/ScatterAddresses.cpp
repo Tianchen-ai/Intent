@@ -232,8 +232,23 @@ void proveDistinctMemberStores(func::FuncOp fn, Operation &space) {
   space.walk([&](scf::ForOp loop) {
     for (auto store : loop.getBody()->getOps<memref::StoreOp>())
       store->removeAttr(distinctMemberStore);
-    for (auto store : distinctStores(loop, fn))
+    auto extracts = loop.getBody()->getOps<tensor::ExtractOp>();
+    for (auto extract : extracts)
+      extract->removeAttr(inBoundsPrefixKey);
+    auto stores = distinctStores(loop, fn);
+    if (stores.empty())
+      return;
+    for (auto store : stores)
       store->setAttr(distinctMemberStore, UnitAttr::get(fn.getContext()));
+    auto increment = indexedIncrement(loop);
+    Value carry = loop.getRegionIterArgs().front();
+    Value next = loop.getBody()->getTerminator()->getOperand(0);
+    // The matching histogram counted the same key under its KIR range
+    // precondition. That proof applies to both versions of the cursor.
+    for (auto extract : extracts)
+      if ((extract.getTensor() == carry || extract.getTensor() == next) &&
+          extract.getIndices() == ValueRange{increment->key})
+        extract->setAttr(inBoundsPrefixKey, UnitAttr::get(fn.getContext()));
   });
 }
 
@@ -258,6 +273,41 @@ bool hasSortablePrefix(scf::ForOp loop) {
     auto extract = cast<tensor::ExtractOp>(op);
     return llvm::equal(extract.getIndices(), ValueRange{increment->key});
   });
+}
+
+bool isMemoryPrefix(scf::ForOp loop) {
+  auto kind = loop->getAttrOfType<StringAttr>("block.indexed_prefix");
+  return kind && kind.getValue() == "memory" && loop->hasAttr("block.member_strip");
+}
+
+bool canKeepPrefixInMemory(scf::ForOp loop, Operation &space) {
+  if (loop->getParentOp() != &space || !hasSortablePrefix(loop))
+    return false;
+  Value initial = loop.getInitArgs().front(), final = loop.getResult(0);
+  if (!initial.hasOneUse() || !final.hasOneUse())
+    return false;
+  auto read = initial.getDefiningOp<kir::OwnerSlice>();
+  auto write = dyn_cast<kir::OwnerSlice>(*final.getUsers().begin());
+  if (!write || write.getStoredMember() != final ||
+      read.getOwnerView() != write.getOwnerView() ||
+      read.getMemberAxis() != write.getMemberAxis() ||
+      !llvm::equal(read.getOwnerIndices(), write.getOwnerIndices()) ||
+      read->getBlock() != loop->getBlock() || write->getBlock() != loop->getBlock())
+    return false;
+  // The virtual slice and its publication delimit exactly this carry. No
+  // intervening memory effect can observe the change in publication time.
+  auto onlyPureBetween = [](Operation *from, Operation *to) {
+    for (auto *op = from->getNextNode(); op != to; op = op->getNextNode())
+      if (!op || !isMemoryEffectFree(op))
+        return false;
+    return true;
+  };
+  // Every owner coordinate is encoded in the slice, whose layout was proved
+  // injective when the virtual carry was formed.
+  return onlyPureBetween(read, loop) && onlyPureBetween(loop, write) &&
+         llvm::all_of(space.getRegion(0).front().getArguments(), [&](Value owner) {
+           return llvm::is_contained(read.getOwnerIndices(), owner);
+         });
 }
 
 bool hasUnitIndexedCounts(scf::ForOp loop) {

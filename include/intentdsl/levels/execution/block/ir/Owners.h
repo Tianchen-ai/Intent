@@ -25,6 +25,8 @@ struct OwnerMachine {
   bool atomicOwnerFolds = false;
   bool blockAtomicMemoryBins = false;
   bool nativeTileHistogram = false;
+  // Same-view reads and writes within one owner are ordered across strips.
+  bool orderedTileMemory = false;
 };
 bool canForwardOwners(mlir::Operation *, const compilerinfra::TargetProfile &,
                       double *accessReduction = nullptr);

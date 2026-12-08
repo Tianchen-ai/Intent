@@ -92,9 +92,13 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   int64_t width = s.width;
   s.memberPayload = indexedCarryExtent(source);
   auto prefix = matchPrefixCarry(source);
-  if (auto strategy = source->getAttrOfType<StringAttr>("block.indexed_prefix"))
+  if (isMemoryPrefix(source)) {
+    s.memoryPrefix = source.getInitArgs().front().getDefiningOp();
+    s.indexedPrefix = IndexedPrefix::Memory;
+  } else if (auto strategy = source->getAttrOfType<StringAttr>("block.indexed_prefix")) {
     s.indexedPrefix = strategy.getValue() == "pairwise" ? IndexedPrefix::Pairwise
                                                        : IndexedPrefix::Sorted;
+  }
   if (prefix) {
     stagePrefixPoints(source, *prefix);
     program->setAttr("block.prefix_pipeline", b.getUnitAttr());
@@ -166,13 +170,16 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   populateStripProjection(patterns, s);
   if (prefix)
     populateStripPrefixes(patterns, s, points.getArgument(1),
-                          strip.getRegionIterArgs().front(), *prefix);
+                          s.memoryPrefix ? Value() : strip.getRegionIterArgs().front(),
+                          *prefix);
   walkAndApplyPatterns(domain, FrozenRewritePatternSet(std::move(patterns)));
   b.setInsertionPoint(yield);
   SmallVector<Value> next;
   if (extreme)
     next = reduceWinners(s, s.get(yield.getOperand(0)), indices, strip,
                          *extreme);
+  else if (s.memoryPrefix)
+    writeMemoryPrefix(s);
   else if (prefix)
     next.push_back(yield.getOperand(0));
   else

@@ -1,5 +1,6 @@
 #include "StripProjection.h"
 #include "StripContraction.h"
+#include "StripPrefix.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
@@ -46,7 +47,7 @@ OwnerStrip StripProjection::createRange(scf::ForOp source, Value lower,
   auto &b = t.b;
   Location loc = source.getLoc();
   SmallVector<Value> init;
-  for (Value seed : source.getInitArgs()) {
+  for (Value seed : memoryPrefix ? ValueRange() : ValueRange(source.getInitArgs())) {
     Value tile = t.broadcast(t.at(seed, captures), t.lifted(seed));
     if (memberPayload)
       tile = t.reshapeTile(tile, {memberPayload});
@@ -95,6 +96,8 @@ LogicalResult OwnerTiles::projectStrip(scf::ForOp source, Values &env, Value mas
   points.erase();
   if (failed(values))
     return failure();
+  if (isMemoryPrefix(source))
+    return success();
   for (auto [result, tile] : llvm::zip_equal(source.getResults(), *values)) {
     if (projection.memberPayload)
       tile = reshapeTile(tile, {1, projection.memberPayload});

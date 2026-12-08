@@ -1,6 +1,7 @@
 #include "OwnerTiles.h"
 #include "IndexedCarries.h"
 #include "PanelProjection.h"
+#include "StripPrefix.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -57,6 +58,18 @@ LogicalResult OwnerTiles::projectScalarMap(ArrayRef<Operation *> sites,
   for (Operation *source : sites) {
     if (source->getNumResults() == 1 && env.contains(source->getResult(0)))
       continue;
+    if (auto slice = dyn_cast<kir::OwnerSlice>(source)) {
+      // The strip publishes directly to this slice. Its virtual SSA boundary
+      // is used for dependence analysis, with no materialized row transfer.
+      Operation *loop = nullptr;
+      if (Value written = slice.getStoredMember())
+        loop = written.getDefiningOp();
+      else if (source->getResult(0).hasOneUse())
+        loop = *source->getResult(0).getUsers().begin();
+      if (auto carry = dyn_cast_or_null<scf::ForOp>(loop);
+          carry && isMemoryPrefix(carry))
+        continue;
+    }
     // A later legacy loop may query the scalar access graph (or replay this
     // block on another SCF iteration). Keep that graph for those consumers.
     Operation *site = source;

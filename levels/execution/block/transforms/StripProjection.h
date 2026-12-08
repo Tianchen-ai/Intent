@@ -32,6 +32,8 @@ struct StripProjection {
   int64_t memberPayload = 0;
   IndexedPrefix indexedPrefix = IndexedPrefix::OneHot;
   Value prefixKeys, prefixDeltas, prefixNext;
+  Operation *memoryPrefix = nullptr;
+  Value prefixAddress, prefixTicket, prefixFinal, prefixLeader;
   Value sortedTickets;
   Operation *memberAnchor = nullptr;
 

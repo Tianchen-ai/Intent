@@ -1,6 +1,7 @@
 #include "StripPrefix.h"
 #include "IndexedCarries.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 
@@ -82,6 +83,11 @@ void stagePrefixPoints(scf::ForOp loop, PrefixCarry prefix) {
 }
 
 namespace {
+bool canGatherPrefix(StripProjection &s, tensor::ExtractOp op) {
+  return s.t.access.nativeTileGather && s.memberPayload > 0 &&
+         s.memberPayload <= INT32_MAX && op->hasAttrOfType<UnitAttr>(inBoundsPrefixKey);
+}
+
 struct ProjectPrefix : RewritePattern {
   ProjectPrefix(MLIRContext *ctx, StripProjection &strip, Value carry,
                 Value seed, PrefixCarry prefix)
@@ -98,7 +104,7 @@ struct ProjectPrefix : RewritePattern {
     s.setInsertionPoint(op);
     Value term = s.expand(s.get(op->getOperand(op->getOperand(0) == carry ? 1 : 0)),
                           Axis::Member, s.memberPayload);
-    bool pairwise = s.indexedPrefix == IndexedPrefix::Pairwise;
+    bool pairwise = s.indexedPrefix == IndexedPrefix::Pairwise || s.memoryPrefix;
     if (pairwise) {
       // The planner matched select(key == bin, delta, 0). Pull its key and
       // delta back out of the broadcasts before masking the carry reduction.
@@ -113,6 +119,12 @@ struct ProjectPrefix : RewritePattern {
       };
       s.prefixKeys = member(same.getLhs());
       s.prefixDeltas = member(select.getTrueValue());
+    }
+    if (s.memoryPrefix) {
+      auto *yield = op->getBlock()->getTerminator();
+      rw.modifyOpInPlace(yield, [&] { yield->setOperands(ValueRange()); });
+      rw.eraseOp(op);
+      return success();
     }
     if (!s.memberPayload)
       term = t.reshapeTile(term, {1, s.width});
@@ -188,6 +200,10 @@ struct ProjectPairwisePrefixExtract : OpRewritePattern<tensor::ExtractOp> {
     bool exclusive = op.getTensor() == carry;
     if (!exclusive && op.getTensor() != s.prefixNext)
       return failure();
+    if (s.memoryPrefix && s.prefixTicket) {
+      s.replace(op, s.prefixTicket, Axis::Member, rw);
+      return success();
+    }
     auto &t = s.t;
     auto &b = t.b;
     OpBuilder::InsertionGuard guard(b);
@@ -200,7 +216,19 @@ struct ProjectPairwisePrefixExtract : OpRewritePattern<tensor::ExtractOp> {
     Type keyType = s.memberPayload <= INT32_MAX ? b.getI32Type() : b.getI64Type();
     Value query = t.castElement(key, keyType);
     Value start;
-    if (t.access.nativeTileGather && keyType.isInteger(32)) {
+    if (s.memoryPrefix) {
+      auto slice = cast<kir::OwnerSlice>(s.memoryPrefix);
+      SmallVector<Value> coords;
+      for (Value index : slice.getOwnerIndices())
+        coords.push_back(t.widen(s.uniform(s.get(index)).value));
+      coords.insert(coords.begin() + slice.getMemberAxis(), t.widen(query));
+      SmallVector<int64_t> axes(coords.size(), -1);
+      axes[slice.getMemberAxis()] = 0;
+      Value view = slice.getOwnerView();
+      s.prefixAddress = t.address(view, coords, axes);
+      Value mask = t.exactOwners && s.active == t.active ? s.inside : s.mask(Axis::Member);
+      start = t.read(view, s.prefixAddress, mask);
+    } else if (canGatherPrefix(s, op)) {
       start = t.tileGather(seed, query, 0);
     } else {
       // Keep the selected bins contiguous so the lookup reduces a row.
@@ -236,10 +264,10 @@ struct ProjectPairwisePrefixExtract : OpRewritePattern<tensor::ExtractOp> {
     Value updates = t.castElement(s.prefixKeys, keyType);
     Value same = cmp(arith::CmpIPredicate::eq, t.broadcast(query, pairs, 0),
                      t.broadcast(updates, pairs, 1));
-    Value valid = b.create<arith::AndIOp>(t.loc, precedes, same);
     if (s.inside)
-      valid = b.create<arith::AndIOp>(
-          t.loc, valid, t.broadcast(s.inside, matrix(b.getI1Type()), 1));
+      same = b.create<arith::AndIOp>(
+          t.loc, same, t.broadcast(s.inside, matrix(b.getI1Type()), 1));
+    Value valid = b.create<arith::AndIOp>(t.loc, precedes, same);
     Value zero = b.create<arith::ConstantOp>(t.loc, identity);
     Value contributions;
     Value delta = s.prefixDeltas;
@@ -255,6 +283,13 @@ struct ProjectPairwisePrefixExtract : OpRewritePattern<tensor::ExtractOp> {
     Value ticket = elem.isF32()
                        ? Value(b.create<arith::AddFOp>(t.loc, start, rank, fastmath))
                        : Value(b.create<arith::AddIOp>(t.loc, start, rank));
+    if (s.memoryPrefix) {
+      Value matches = b.create<arith::ExtUIOp>(t.loc, matrix(elem), same);
+      Value count = t.reduce(matches, "sum", 1);
+      s.prefixFinal = b.create<arith::AddIOp>(t.loc, start, count);
+      s.prefixLeader = cmp(arith::CmpIPredicate::eq, rank, t.like(zero, rank.getType()));
+      s.prefixTicket = ticket;
+    }
     s.replace(op, ticket, Axis::Member, rw);
     return success();
   }
@@ -262,6 +297,27 @@ struct ProjectPairwisePrefixExtract : OpRewritePattern<tensor::ExtractOp> {
   Value carry, seed;
   TypedAttr identity;
   arith::FastMathFlags fastmath = arith::FastMathFlags::none;
+};
+
+struct ProjectNativePrefixExtract : OpRewritePattern<tensor::ExtractOp> {
+  ProjectNativePrefixExtract(MLIRContext *ctx, StripProjection &s)
+      : OpRewritePattern(ctx, 2), s(s) {}
+  LogicalResult matchAndRewrite(tensor::ExtractOp op,
+                                PatternRewriter &rw) const override {
+    auto it = s.placements.find(op.getTensor());
+    if (s.sortedTickets || !canGatherPrefix(s, op) ||
+        it == s.placements.end() || it->second.axis != Axis::Member)
+      return failure();
+    auto &t = s.t;
+    OpBuilder::InsertionGuard guard(t.b);
+    s.setInsertionPoint(op);
+    Value key = s.expand(s.uniform(s.get(op.getIndices().front())), Axis::Member);
+    Value indices = t.reshapeTile(t.castElement(key, t.b.getI32Type()), {1, s.width});
+    Value value = t.tileGather(it->second.value, indices, 0);
+    s.replace(op, t.reshapeTile(value, {s.width}), Axis::Member, rw);
+    return success();
+  }
+  StripProjection &s;
 };
 
 struct ProjectPrefixExtract : OpRewritePattern<tensor::ExtractOp> {
@@ -302,14 +358,29 @@ struct ProjectPrefixExtract : OpRewritePattern<tensor::ExtractOp> {
 };
 } // namespace
 
+void writeMemoryPrefix(StripProjection &s) {
+  auto &t = s.t;
+  Value live = t.exactOwners && s.active == t.active ? s.inside : s.mask(Axis::Member);
+  Value leaders = s.prefixLeader;
+  if (live)
+    leaders = t.b.create<arith::AndIOp>(t.loc, leaders, live);
+  // Rank zero designates one writer per bin. On ordered tile memory the
+  // following strip's gather observes this publication through the loop token.
+  t.write(cast<kir::OwnerSlice>(s.memoryPrefix).getOwnerView(),
+          s.prefixAddress, s.prefixFinal, leaders);
+}
+
 void populateStripPrefixes(RewritePatternSet &patterns, StripProjection &s,
                            Value carry, Value seed, PrefixCarry prefix) {
   auto *ctx = patterns.getContext();
   patterns.add<ProjectPrefix>(ctx, s, carry, seed, prefix);
-  if (s.indexedPrefix == IndexedPrefix::Pairwise)
+  if (s.indexedPrefix == IndexedPrefix::Pairwise || s.memoryPrefix)
     patterns.add<ProjectPairwisePrefixExtract>(ctx, s, carry, seed, prefix);
-  else
+  else {
+    if (s.t.access.nativeTileGather)
+      patterns.add<ProjectNativePrefixExtract>(ctx, s);
     patterns.add<ProjectPrefixExtract>(ctx, s);
+  }
   populateSortedPrefix(patterns, s, carry, seed, prefix);
 }
 } // namespace intentdsl::block

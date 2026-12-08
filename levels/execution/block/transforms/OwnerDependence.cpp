@@ -400,6 +400,7 @@ static bool independentPrefixStores(func::FuncOp fn, scf::ForOp loop) {
 static StringRef prefixStrategy(IndexedPrefix strategy) {
   switch (strategy) {
   case IndexedPrefix::Pairwise: return "pairwise";
+  case IndexedPrefix::Memory: return "memory";
   case IndexedPrefix::Sorted: return "sorted";
   case IndexedPrefix::OneHot: return {};
   }
@@ -485,6 +486,18 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
     // are live across members.
     int64_t limit = width;
     int64_t budget = machine->residentRegisters - payload;
+    if (prefix && machine->orderedTileMemory && !machine->nativeTileGather &&
+        canKeepPrefixInMemory(loop, space)) {
+      int64_t cap = std::max<int64_t>(0, std::min(limit, machine->scatterPanelWidth));
+      for (int64_t w = llvm::bit_floor<uint64_t>(cap); w >= 2; w /= 2) {
+        // Both placements need the rank matrix. Without a register gather,
+        // the resident table also visits B*W cells for each of lookup and
+        // update. Memory issues one point read and at most one write per bin.
+        if (w <= machine->residentRegisters / (w + 4) &&
+            w + std::min(w, payload) < __int128(2) * payload * w)
+          return MemberStrip{w, true, extreme, IndexedPrefix::Memory};
+      }
+    }
     width = std::min<int64_t>(
         width, llvm::bit_floor<uint64_t>(
                    budget / (2 * payload)));
