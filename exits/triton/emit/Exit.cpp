@@ -276,7 +276,8 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
   explicit BindCallable(const TargetProfile &p) : profile(p) {}
   void runOnOperation() final {
     auto module = getOperation();
-    auto fn = *module.getOps<func::FuncOp>().begin();
+    // Fragment expansion can insert a companion stage before the entry.
+    auto fn = cast<func::FuncOp>(module.getBody()->back());
     auto tritonCap = profile.services.get<intentdsl::itsrc::TritonTarget>();
     if (intentdsl::kir::matrixDomain(fn)) {
       auto mt = profile.services.get<intentdsl::block::MatrixTarget>();
