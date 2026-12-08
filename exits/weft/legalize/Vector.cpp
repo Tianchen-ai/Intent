@@ -292,9 +292,8 @@ struct Gather : OpRewritePattern<vector::GatherOp> {
     auto active = maskScalar ? stripCasts(maskScalar).getDefiningOp<TaskConstOp>()
                              : TaskConstOp();
     auto all = active ? dyn_cast<IntegerAttr>(active.getValue()) : IntegerAttr();
-    unsigned bits = type.getElementTypeBitWidth();
     if (hardwareGather && all && all.getValue().isOne() &&
-        (bits == 32 || bits == 64) && viewType.getDims().back() > 0) {
+        viewType.getDims().back() > 0) {
       auto indexType = cast<WeftType>(offsets.getType());
       Value indices = binary(rw, loc, "add", offsets,
                              splat(rw, loc, indexType, op.getIndices().back()));
