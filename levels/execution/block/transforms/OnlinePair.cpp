@@ -281,6 +281,30 @@ Value emitPresence(OpBuilder &b, Location loc, Value term,
   return active;
 }
 
+struct PresenceProjection {
+  Value source;
+  int64_t reduceAxis = -1;
+  unsigned broadcastAxis = 0;
+};
+
+PresenceProjection projectPresence(Value term, const MassProof &proof) {
+  auto stripCasts = [](Value v) {
+    while (isa_and_nonnull<arith::ExtFOp, arith::TruncFOp>(v.getDefiningOp()))
+      v = v.getDefiningOp()->getOperand(0);
+    return v;
+  };
+  term = stripCasts(term);
+  if (auto reduce = term.getDefiningOp<iblock::TileReduce>())
+    return {stripCasts(reduce.getFragment()), int64_t(reduce.getAxis())};
+  if (auto dot = term.getDefiningOp<iblock::TileDot>()) {
+    Value input = proof.input(term);
+    bool lhs = input == dot.getA();
+    return {stripCasts(input), lhs || dot.getTransposeRhs() ? 1 : 0,
+            lhs ? 0u : 1u};
+  }
+  return {term};
+}
+
 struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -334,9 +358,31 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
     rw.setInsertionPoint(mass);
     SmallVector<Value> seeds(peak.getInitArgs());
     llvm::append_range(seeds, mass.getInitArgs());
-    for (Type type : mass.getResultTypes())
+    SmallVector<PresenceProjection> projections;
+    SmallVector<unsigned> presenceSlots;
+    DenseMap<std::pair<Value, int64_t>, unsigned> presenceKeys;
+    // Sum and dot can use the same active lanes. Carry their shared predicate
+    // along the retained axis, and broadcast it for repair after the loop.
+    for (Value term : terms) {
+      auto projection = projectPresence(term, proof);
+      auto [it, inserted] = presenceKeys.try_emplace(
+          std::make_pair(projection.source, projection.reduceAxis),
+          projections.size());
+      presenceSlots.push_back(it->second);
+      if (inserted)
+        projections.push_back(projection);
+    }
+    for (auto projection : projections) {
+      Type type = withElement(projection.source.getType(), rw.getI1Type());
+      if (projection.reduceAxis >= 0) {
+        SmallVector<int64_t> shape(cast<RankedTensorType>(type).getShape());
+        shape.erase(shape.begin() + projection.reduceAxis);
+        type = shape.empty() ? Type(rw.getI1Type())
+                             : RankedTensorType::get(shape, rw.getI1Type());
+      }
       seeds.push_back(rw.create<arith::ConstantOp>(
-          loc, rw.getZeroAttr(withElement(type, rw.getI1Type()))));
+          loc, rw.getZeroAttr(type)));
+    }
     auto loop = rw.create<scf::ForOp>(
         loc, peak.getLowerBound(), peak.getUpperBound(), peak.getStep(), seeds);
     for (NamedAttribute attr : peak->getDiscardableAttrs())
@@ -386,7 +432,7 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
                               op.getNumResults() == 1 ? op.getResult(0) : Value()))
         rw.clone(op, map);
 
-    SmallVector<Value> nextValues{newPeak}, presence;
+    SmallVector<Value> nextValues{newPeak};
     for (auto [i, term] : llvm::enumerate(terms)) {
       Value carry = iter[i + 1];
       Value scale = broadcast(rw, loc, alpha, carry.getType());
@@ -399,18 +445,24 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
           [&](Value a, Value b) -> Value {
             return rw.create<arith::AddFOp>(loc, a, b, addFlags[i]);
           }));
-      Value seen = emitPresence(rw, loc, term, proof, map);
-      Value oldSeen = iter[i + 1 + terms.size()];
-      presence.push_back(rw.create<arith::OrIOp>(loc, oldSeen, seen));
     }
-    llvm::append_range(nextValues, presence);
+    for (auto [i, projection] : llvm::enumerate(projections)) {
+      Value seen = emitPresence(rw, loc, projection.source, proof, map);
+      if (projection.reduceAxis >= 0)
+        seen = reduceAny(rw, loc, seen, projection.reduceAxis);
+      Value oldSeen = iter[i + 1 + terms.size()];
+      nextValues.push_back(rw.create<arith::OrIOp>(loc, oldSeen, seen));
+    }
     rw.create<scf::YieldOp>(loc, nextValues);
 
     rw.setInsertionPointAfter(loop);
     Value allNegInf = empty(loop.getResult(0));
     SmallVector<Value> outputs;
     for (auto [i, init] : llvm::enumerate(mass.getInitArgs())) {
-      Value seen = loop.getResult(i + 1 + terms.size());
+      Value seen = loop.getResult(presenceSlots[i] + 1 + terms.size());
+      auto presence = projectPresence(terms[i], proof);
+      seen = broadcast(rw, loc, seen, withElement(init.getType(), rw.getI1Type()),
+                       presence.broadcastAxis);
       Value repair = rw.create<arith::AndIOp>(
           loc, seen, broadcast(rw, loc, allNegInf, seen.getType()));
       auto element = cast<FloatType>(getElementTypeOrSelf(init.getType()));

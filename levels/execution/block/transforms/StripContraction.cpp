@@ -227,6 +227,23 @@ struct OrientSmallDot : OpRewritePattern<iblock::TileDot> {
   scf::ForOp strip;
   int64_t width;
 };
+
+struct ContractDotAccumulator : OpRewritePattern<arith::AddFOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(arith::AddFOp add,
+                                PatternRewriter &rw) const override {
+    auto dot = add.getRhs().getDefiningOp<iblock::TileDot>();
+    if (!dot || dot.getAcc() || !dot->hasOneUse() ||
+        !kir::hasFastMath(add, arith::FastMathFlags::reassoc |
+                                   arith::FastMathFlags::contract))
+      return failure();
+    rw.replaceOpWithNewOp<iblock::TileDot>(
+        add, add.getType(), dot.getA(), dot.getB(), add.getLhs(),
+        dot.getTransposeRhs());
+    rw.eraseOp(dot);
+    return success();
+  }
+};
 } // namespace
 
 void populateStripContractions(
@@ -239,15 +256,15 @@ void populateStripContractions(
                               carries, ordered);
 }
 
-void orientSmallStripDots(OwnerTiles &tiles) {
-  if (tiles.access.minMmaRows <= 0)
-    return;
+void optimizeStripContractions(OwnerTiles &tiles) {
   tiles.program->walk([&](scf::ForOp loop) {
     auto width = loop->getAttrOfType<IntegerAttr>("block.contribution_width");
     if (!width)
       return;
     RewritePatternSet patterns(loop.getContext());
-    patterns.add<OrientSmallDot>(loop.getContext(), tiles, loop, width.getInt());
+    if (tiles.access.minMmaRows > 0)
+      patterns.add<OrientSmallDot>(loop.getContext(), tiles, loop, width.getInt());
+    patterns.add<ContractDotAccumulator>(loop.getContext());
     walkAndApplyPatterns(loop, FrozenRewritePatternSet(std::move(patterns)));
   });
 }

@@ -15,5 +15,5 @@ void populateStripContractions(
     const DenseMap<Operation *, StripDotInputs> &scores,
     const DenseMap<Operation *, StripDotInputs> &updates, ValueRange carries,
     bool ordered);
-void orientSmallStripDots(OwnerTiles &);
+void optimizeStripContractions(OwnerTiles &);
 } // namespace intentdsl::block

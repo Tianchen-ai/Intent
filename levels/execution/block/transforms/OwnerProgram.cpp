@@ -25,7 +25,7 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
       root.erase();
       if (failed(fuseOnlineOwnerStrips(*tiles.program)))
         return failure();
-      orientSmallStripDots(tiles);
+      optimizeStripContractions(tiles);
     }
   }
   return success();
