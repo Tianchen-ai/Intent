@@ -166,8 +166,8 @@ std::pair<Value, uint64_t> offsetFromBase(func::FuncOp fn, Value index) {
   return {index, offset};
 }
 
-bool disjointStreams(const Access &a, const Access &b, func::FuncOp fn,
-                     const StripPlan &plan) {
+bool independentStreams(const Access &a, const Access &b, func::FuncOp fn,
+                        const StripPlan &plan) {
   if (plan.lane(a.indices.back()) != Lane::Ramp ||
       plan.lane(b.indices.back()) != Lane::Ramp)
     return false;
@@ -183,9 +183,10 @@ bool disjointStreams(const Access &a, const Access &b, func::FuncOp fn,
     delta += (leftOffset - rightOffset) *
              uint64_t(dimOfCpuView(fn, a.view, "cpu.strides", axis));
   }
-  // The streams advance by one within a strip. Either ordering is safe
-  // when their physical starts are at least a strip apart.
-  return std::min(delta, uint64_t(0) - delta) >= uint64_t(plan.width);
+  // Equal starts alias only within a lane. Otherwise disjoint streams
+  // need at least one strip between their physical starts.
+  return delta == 0 ||
+         std::min(delta, uint64_t(0) - delta) >= uint64_t(plan.width);
 }
 
 bool independentAccesses(ArrayRef<Access> accesses, func::FuncOp fn,
@@ -196,7 +197,7 @@ bool independentAccesses(ArrayRef<Access> accesses, func::FuncOp fn,
     for (const auto &other : accesses) {
       if (writer.view == other.view) {
         if (!llvm::equal(writer.indices, other.indices) &&
-            (other.indices.empty() || !disjointStreams(writer, other, fn, plan)))
+            (other.indices.empty() || !independentStreams(writer, other, fn, plan)))
           return false;
         continue;
       }

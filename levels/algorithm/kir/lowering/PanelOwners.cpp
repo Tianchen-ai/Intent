@@ -1240,7 +1240,9 @@ struct Element {
   // values of a lane before publishing any of them, retaining lexical
   // snapshots without building a register array and a dynamic select chain.
   bool publishPointwiseSlices(Block &block) {
-    if (dialect != "block" || !residentMembers || !facts ||
+    bool canProjectMembers = dialect == "cpu" ||
+                             (dialect == "block" && residentMembers);
+    if (!canProjectMembers || !facts ||
         block.getParentOp()->getName().getStringRef() != "kir.forall")
       return false;
     SmallVector<Operation *> stores, reads;
