@@ -35,6 +35,7 @@ private:
   Operation &space;
   llvm::SmallPtrSet<Operation *, 16> divergent;
   Value active;
+  bool changed = false;
 };
 
 Value OwnerPredication::literal(Location loc, Type type, int64_t value) {
@@ -51,23 +52,30 @@ Value OwnerPredication::activeOwners() {
 }
 
 LogicalResult OwnerPredication::run() {
-  OwnerUniformity uniformity(space);
-  if (failed(uniformity.run()))
-    return failure();
-  // Record control decisions before rewriting any of their defining values.
-  space.walk([&](Operation *op) {
-    bool varies = false;
-    if (auto branch = dyn_cast<scf::IfOp>(op))
-      varies = uniformity.varies(branch.getCondition());
-    else if (auto loop = dyn_cast<scf::ForOp>(op))
-      varies = llvm::any_of(loop->getOperands().take_front(3),
-                           [&](Value bound) { return uniformity.varies(bound); });
-    else if (auto loop = dyn_cast<scf::WhileOp>(op))
-      varies = uniformity.varies(loop.getConditionOp().getCondition());
-    if (varies)
-      divergent.insert(op);
-  });
-  return normalize(space.getRegion(0).front(), {});
+  do {
+    changed = false;
+    divergent.clear();
+    OwnerUniformity uniformity(space);
+    if (failed(uniformity.run()))
+      return failure();
+    // A load can be uniform inside its own branch but vary after that
+    // branch is flattened and its inactive lanes acquire a padding value.
+    space.walk([&](Operation *op) {
+      bool varies = false;
+      if (auto branch = dyn_cast<scf::IfOp>(op))
+        varies = uniformity.varies(branch.getCondition());
+      else if (auto loop = dyn_cast<scf::ForOp>(op))
+        varies = llvm::any_of(loop->getOperands().take_front(3),
+                             [&](Value bound) { return uniformity.varies(bound); });
+      else if (auto loop = dyn_cast<scf::WhileOp>(op))
+        varies = uniformity.varies(loop.getConditionOp().getCondition());
+      if (varies)
+        divergent.insert(op);
+    });
+    if (failed(normalize(space.getRegion(0).front(), {})))
+      return failure();
+  } while (changed);
+  return success();
 }
 
 LogicalResult OwnerPredication::normalize(Block &body, Value predicate) {
@@ -80,8 +88,14 @@ LogicalResult OwnerPredication::normalize(Block &body, Value predicate) {
       if (failed(normalizeWhile(loop, predicate)))
         return failure();
     } else if (auto branch = dyn_cast<scf::IfOp>(op)) {
-      if (branch->hasAttr(ownerEffectGuard))
+      if (branch->hasAttr(ownerEffectGuard)) {
+        if (predicate) {
+          Value condition = intersectOwnerMasks(
+              rw, branch.getLoc(), predicate, branch.getCondition());
+          rw.modifyOpInPlace(branch, [&] { branch->setOperand(0, condition); });
+        }
         continue;
+      }
       if (divergent.contains(branch) || (predicate && guardedOwnerEffect(branch))) {
         if (failed(convertIf(branch, predicate)))
           return failure();
@@ -98,6 +112,7 @@ LogicalResult OwnerPredication::normalize(Block &body, Value predicate) {
 }
 
 LogicalResult OwnerPredication::convertIf(scf::IfOp branch, Value enclosing) {
+  changed = true;
   Location loc = branch.getLoc();
   Value cond = branch.getCondition();
   Value positive = intersectOwnerMasks(rw, loc, enclosing, cond);
@@ -133,6 +148,7 @@ LogicalResult OwnerPredication::normalizeFor(scf::ForOp loop, Value predicate) {
   // the chosen panel geometry. Propagate enclosing predicates into the body.
   if (!divergent.contains(loop) || loop->hasAttr("block.contribution_width"))
     return normalize(*loop.getBody(), predicate);
+  changed = true;
   Location loc = loop.getLoc();
   Value lower = loop.getLowerBound(), upper = loop.getUpperBound();
   Value step = loop.getStep();
@@ -191,6 +207,7 @@ LogicalResult OwnerPredication::normalizeWhile(scf::WhileOp loop,
                                                Value predicate) {
   if (!divergent.contains(loop) && !predicate)
     return normalize(loop.getAfter().front(), {});
+  changed = true;
   auto condition = loop.getConditionOp();
   auto args = loop.getBeforeArguments();
   // Ordered KIR computes the condition in the incoming carry and after
@@ -271,8 +288,19 @@ LogicalResult OwnerPredication::guard(Operation &op, Value predicate) {
     auto yield = rw.create<scf::YieldOp>(loc, op.getResults());
     rw.setInsertionPointToStart(branch.elseBlock());
     SmallVector<Value> zeros;
-    for (Type type : op.getResultTypes())
-      zeros.push_back(rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(type)));
+    for (Type type : op.getResultTypes()) {
+      auto slice = dyn_cast<kir::OwnerSlice>(op);
+      if (slice && isa<RankedTensorType>(type)) {
+        auto element = getElementTypeOrSelf(type);
+        Value zero = rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(element));
+        auto name = (op.getName().getDialectNamespace() + ".lane_splat").str();
+        OperationState splat(loc, name, ValueRange{zero, slice.getOwnerView()},
+                             TypeRange{type}, {rw.getNamedAttr("axis", op.getAttr("axis"))});
+        zeros.push_back(rw.create(splat)->getResult(0));
+      } else {
+        zeros.push_back(rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(type)));
+      }
+    }
     rw.create<scf::YieldOp>(loc, zeros);
     rw.replaceUsesWithIf(op.getResults(), branch.getResults(),
                          [&](OpOperand &use) { return use.getOwner() != yield; });

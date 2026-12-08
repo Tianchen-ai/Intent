@@ -41,6 +41,8 @@ Value OwnerTiles::castElement(Value v, Type to) {
   Type from = elem(v.getType()), dst = retype(v.getType(), to);
   if (from == to)
     return v;
+  if (from.isIndex())
+    return b.create<arith::IndexCastOp>(loc, dst, v);
   if (isa<FloatType>(from) && isa<FloatType>(to)) {
     if (from.getIntOrFloatBitWidth() < to.getIntOrFloatBitWidth())
       return b.create<arith::ExtFOp>(loc, dst, v);
@@ -103,7 +105,7 @@ Value OwnerTiles::slice(Operation &old, ArrayRef<Value> outerCoords, Value mask,
   int64_t n = shape(view)[axis],
           w = std::max<int64_t>(1, llvm::PowerOf2Ceil(n));
   Value result;
-  if (access.rectangle &&
+  if (mask == active && access.rectangle &&
       access.rectangle(*this, old, outerCoords, rows, stored, result))
     return result;
   auto lanesK = lanes(w);

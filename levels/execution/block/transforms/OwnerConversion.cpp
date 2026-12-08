@@ -17,7 +17,11 @@ namespace intentdsl::block {
 
 Type OwnerConversion::typeFor(Value source) const {
   auto type = source.getType();
-  if (isa<RankedTensorType>(type) || uniformity.varies(source))
+  if (auto ranked = dyn_cast<RankedTensorType>(type)) {
+    auto width = llvm::PowerOf2Ceil(memberExtents.lookup(source));
+    return tiles.shaped({tiles.rows, int64_t(width)}, ranked.getElementType());
+  }
+  if (uniformity.varies(source))
     return tiles.lifted(source);
   return type.isIndex() ? tiles.b.getI64Type() : type;
 }
@@ -32,7 +36,28 @@ Value OwnerConversion::materialize(ConversionPatternRewriter &rw, Location loc,
     value = rw.create<arith::IndexCastOp>(loc, rw.getI64Type(), value);
   if (isa<RankedTensorType>(type))
     return tiles.broadcast(value, type);
-  assert(value.getType() == type && "cannot materialize a varying carry as scalar");
+  if (auto tensor = dyn_cast<RankedTensorType>(value.getType())) {
+    // Some strip producers physically keep a tile for an invariant result.
+    // Take the first live owner's bits so padded rows and NaNs do not affect
+    // the scalar forwarded to SCF.
+    Value lanes = tiles.lanes(tiles.rows);
+    Value limit = tiles.broadcast(tiles.integer(tiles.rows), lanes.getType());
+    Value first = tiles.reduce(tiles.select(tiles.active, lanes, limit), "min", 0);
+    Value leader = rw.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::eq, lanes,
+        tiles.broadcast(first, lanes.getType()));
+    bool floating = isa<FloatType>(type);
+    IntegerType bits = floating ? rw.getIntegerType(type.getIntOrFloatBitWidth())
+                                : cast<IntegerType>(type);
+    auto tileBits = tensor.clone(bits);
+    if (floating)
+      value = rw.create<arith::BitcastOp>(loc, tileBits, value);
+    Value zero = rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(bits));
+    value = tiles.reduce(
+        tiles.select(leader, value, tiles.broadcast(zero, tileBits)), "sum", 0);
+    if (floating)
+      value = rw.create<arith::BitcastOp>(loc, type, value);
+  }
   return value;
 }
 
@@ -125,10 +150,19 @@ struct OwnerElementwise : ConversionPattern {
     t.b.setInsertionPoint(op);
     Type resultType = c.typeFor(op->getResult(0));
     auto shape = dyn_cast<RankedTensorType>(resultType);
-    SmallVector<Value> operands;
     for (Value input : inputs)
+      if (auto inputShape = dyn_cast<RankedTensorType>(input.getType());
+          inputShape && (!shape || inputShape.getRank() > shape.getRank()))
+        shape = inputShape;
+    if (shape)
+      resultType = shape.clone(t.elem(resultType));
+    SmallVector<Value> operands;
+    for (Value input : inputs) {
+      if (t.elem(input.getType()).isIndex())
+        input = t.widen(input);
       operands.push_back(shape ? t.broadcast(input, shape.clone(t.elem(input.getType())))
                                : input);
+    }
 
     rw.replaceOp(op, buildTileElementwise(t, *op, operands, resultType));
     return success();
@@ -228,7 +262,7 @@ struct OwnerSum : OpInterfaceConversionPattern<kir::OwnerLaneSum> {
     t.b.setInsertionPoint(op);
     Value value = operands.front();
     auto matrix = cast<RankedTensorType>(value.getType());
-    auto extent = kir::memberExtent(t.fn, op.getMembers(), "block.shape");
+    auto extent = c.memberExtents.lookup(op.getMembers());
     if (extent != matrix.getDimSize(1)) {
       Value lane = t.lanes(matrix.getDimSize(1));
       Value valid = rw.create<arith::CmpIOp>(
@@ -308,7 +342,8 @@ Value convertAtomic(OwnerTiles &t, Operation &op, ValueRange operands,
 }
 
 FailureOr<Value> convertEffect(OwnerConversion &c, Operation &op,
-                               ValueRange args, Value condition) {
+                               ValueRange args, Value condition,
+                               ConversionPatternRewriter &rw) {
   auto &t = c.tiles;
   auto i1 = t.shaped({t.rows}, t.b.getI1Type());
   Value predicate = condition ? t.broadcast(condition, i1) : Value();
@@ -319,7 +354,10 @@ FailureOr<Value> convertEffect(OwnerConversion &c, Operation &op,
     Value view = args[writes ? 1 : 0];
     ValueRange indices = args.drop_front(writes ? 2 : 1);
     if (!writes && !condition && !isa<RankedTensorType>(c.typeFor(op.getResult(0)))) {
-      Value address = ownerAddress(t, view, indices, /*scalar=*/true);
+      SmallVector<Value> scalars;
+      for (Value index : indices)
+        scalars.push_back(c.materialize(rw, op.getLoc(), index, rw.getI64Type()));
+      Value address = ownerAddress(t, view, scalars, /*scalar=*/true);
       return t.read(view, address);
     }
     Value address = ownerAddress(t, view, indices, /*scalar=*/false);
@@ -366,7 +404,7 @@ struct OwnerEffect : Root {
     auto &t = c.tiles;
     OpBuilder::InsertionGuard save(t.b);
     t.b.setInsertionPoint(op);
-    auto result = convertEffect(c, *op, operands, {});
+    auto result = convertEffect(c, *op, operands, {}, rw);
     if (failed(result))
       return failure();
     if (*result)
@@ -413,7 +451,7 @@ struct OwnerGuard : ValuePattern<scf::IfOp> {
     auto &t = c.tiles;
     OpBuilder::InsertionGuard save(t.b);
     t.b.setInsertionPoint(op);
-    auto result = convertEffect(c, *effect, operands, adaptor.getCondition());
+    auto result = convertEffect(c, *effect, operands, adaptor.getCondition(), rw);
     if (failed(result))
       return failure();
     if (*result)
@@ -510,6 +548,68 @@ bool virtualPrefixInput(Operation *op) {
   return loop && isMemoryPrefix(loop);
 }
 
+std::optional<int64_t> ownerMemberExtent(OwnerTiles &tiles, Value value) {
+  if (auto select = value.getDefiningOp<arith::SelectOp>())
+    return ownerMemberExtent(tiles, select.getTrueValue());
+  if (auto axis = kir::memberAxis(value))
+    return tiles.shape(axis->first)[axis->second];
+  if (auto *op = value.getDefiningOp();
+      op && op->hasTrait<OpTrait::Elementwise>())
+    for (Value operand : op->getOperands())
+      if (isa<RankedTensorType>(operand.getType()))
+        if (auto extent = ownerMemberExtent(tiles, operand))
+          return extent;
+  auto type = cast<RankedTensorType>(value.getType());
+  if (type.getRank() == 1 && !type.isDynamicDim(0))
+    return type.getDimSize(0);
+  return std::nullopt;
+}
+
+LogicalResult analyzeStripInputs(OwnerConversion &c) {
+  auto &t = c.tiles;
+  auto record = [&](Value value) {
+    if (!isa<RankedTensorType>(value.getType()))
+      return success();
+    auto extent = ownerMemberExtent(t, value);
+    if (!extent) {
+      auto *site = value.getDefiningOp();
+      if (!site)
+        site = value.getParentBlock()->getParentOp();
+      site->emitOpError("owner value has no logical member extent");
+      return failure();
+    }
+    c.memberExtents.try_emplace(value, *extent);
+    return success();
+  };
+  auto walk = t.space.walk([&](Operation *op) {
+    for (Value value : op->getResults())
+      if (failed(record(value)))
+        return WalkResult::interrupt();
+    for (Region &region : op->getRegions())
+      for (Block &block : region)
+        for (auto arg : block.getArguments())
+          if (failed(record(arg)))
+            return WalkResult::interrupt();
+    auto loop = dyn_cast<scf::ForOp>(op);
+    if (!loop)
+      return WalkResult::advance();
+    if (loop->hasAttr("block.member_strip"))
+      c.extremes.try_emplace(loop, stableExtreme(loop));
+    if (loop->hasAttr("block.contribution_width")) {
+      c.panelRanges.try_emplace(loop, guardedOwnerRange(loop));
+      if (t.pairOwner)
+        loop.walk([&](Operation *site) {
+          for (Value value : site->getResults())
+            if (value.getType().isIndex() &&
+                sharedCoordinate(value, t.pairOwner, loop, t.logical))
+              c.sharedCoordinates.insert(value);
+        });
+    }
+    return WalkResult::advance();
+  });
+  return failure(walk.wasInterrupted());
+}
+
 } // namespace
 
 void populateOwnerValueConversions(RewritePatternSet &patterns,
@@ -530,6 +630,8 @@ LogicalResult convertOwnerRegion(OwnerTiles &tiles, ValueRange coordinates) {
   if (failed(uniformity.run()))
     return failure();
   OwnerConversion conversion(tiles, uniformity);
+  if (failed(analyzeStripInputs(conversion)))
+    return failure();
   planGroupedReads(conversion);
   auto selectionPlans = space.walk([&](scf::ForOp loop) {
     if (!selectionStripWidth(loop, tiles.rows))

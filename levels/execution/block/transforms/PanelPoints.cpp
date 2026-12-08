@@ -175,20 +175,6 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
         llvm::all_of(o.getUsers(),
                      [&](Operation *u) { return mmaProducts.contains(u); }))
       folded.insert(&o);
-  DenseMap<Value, int64_t> payloads;
-  DenseSet<Value> sharedIndices;
-  loop.walk([&](Operation *op) {
-    for (Value v : op->getResults()) {
-      if (isa<RankedTensorType>(v.getType()))
-        payloads[v] = std::max<int64_t>(
-            1, llvm::PowerOf2Ceil(kir::memberExtent(fn, v, "block.shape")));
-      if (paired && v.getType().isIndex() &&
-          sharedCoordinate(v, pairOwner, loop, logical))
-        sharedIndices.insert(v);
-    }
-  });
-  projection.payloads = &payloads;
-  projection.shared = &sharedIndices;
   projection.deferred = &folded;
   // Contraction inputs follow their producers' SSA replacements.
   OpBuilder anchors(loop.getBody()->getTerminator());

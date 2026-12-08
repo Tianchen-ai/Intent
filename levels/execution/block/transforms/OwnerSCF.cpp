@@ -43,11 +43,14 @@ struct ConvertOwnerFor : OwnerSCFPattern<scf::ForOp> {
   LogicalResult matchAndRewrite(scf::ForOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
     if (op->hasAttr("block.member_strip") ||
-        op->hasAttr("block.contribution_width") ||
-        llvm::any_of(adaptor.getOperands().take_front(3), [](Value value) {
-          return isa<ShapedType>(value.getType());
-        }))
+        op->hasAttr("block.contribution_width"))
       return failure();
+    for (Value bound : op->getOperands().take_front(3))
+      if (isa<ShapedType>(conversion.typeFor(bound))) {
+        op.emitOpError("expected an owner-uniform range after predication")
+            .attachNote(bound.getLoc()) << "still varies across owners: " << bound;
+        return failure();
+      }
     auto types = convertTypes(op.getResults());
     auto replacement = convertOwnerForRegion(conversion, op, adaptor, types, rw);
     rw.replaceOp(op, replacement.getResults());
@@ -60,10 +63,12 @@ struct ConvertOwnerIf : OwnerSCFPattern<scf::IfOp> {
   LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
     if (op->hasAttr(ownerEffectGuard) ||
-        !adaptor.getCondition().getType().isInteger(1))
+        !conversion.typeFor(op.getCondition()).isInteger(1))
       return failure();
+    auto condition = conversion.materialize(rw, op.getLoc(),
+                                            adaptor.getCondition(), rw.getI1Type());
     auto replacement = rw.create<scf::IfOp>(
-        op.getLoc(), convertTypes(op.getResults()), adaptor.getCondition(),
+        op.getLoc(), convertTypes(op.getResults()), condition,
         /*addThenBlock=*/false, /*addElseBlock=*/false);
     rw.inlineRegionBefore(op.getThenRegion(), replacement.getThenRegion(),
                           replacement.getThenRegion().end());
@@ -128,18 +133,23 @@ scf::ForOp convertOwnerForRegion(OwnerConversion &conversion, scf::ForOp source,
                                  scf::ForOpAdaptor adaptor, TypeRange carries,
                                  ConversionPatternRewriter &rw) {
   Location loc = source.getLoc();
+  Type ivType = source.getInductionVar().getType();
+  if (ivType.isIndex())
+    ivType = rw.getI64Type();
+  SmallVector<Value, 3> range;
+  for (Value bound : adaptor.getOperands().take_front(3))
+    range.push_back(conversion.materialize(rw, loc, bound, ivType));
   SmallVector<Value> inits;
   for (auto [value, type] : llvm::zip_equal(adaptor.getInitArgs(), carries))
     inits.push_back(conversion.materialize(rw, loc, value, type));
   auto replacement = rw.create<scf::ForOp>(
-      loc, adaptor.getLowerBound(), adaptor.getUpperBound(), adaptor.getStep(),
-      inits);
+      loc, range[0], range[1], range[2], inits);
   replacement->setAttr(conversion.tiles.symbol("runtime_range"),
                        rw.getUnitAttr());
   rw.eraseBlock(replacement.getBody());
   rw.inlineRegionBefore(source.getRegion(), replacement.getRegion(),
                         replacement.getRegion().begin());
-  SmallVector<Type> types{adaptor.getLowerBound().getType()};
+  SmallVector<Type> types{ivType};
   llvm::append_range(types, carries);
   convertBlock(replacement.getBody(), types, rw);
   return replacement;

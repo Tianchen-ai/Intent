@@ -25,6 +25,10 @@ struct OwnerConversion {
   const OwnerUniformity &uniformity;
   DenseMap<Operation *, OwnerSelectionPlan> selections;
   DenseMap<Operation *, OwnerReadGroup> readGroups;
+  DenseMap<Value, int64_t> memberExtents;
+  DenseMap<Operation *, std::optional<ExtremeCarry>> extremes;
+  DenseMap<Operation *, OwnerGuardRange> panelRanges;
+  llvm::DenseSet<Value> sharedCoordinates;
 
   Type typeFor(Value source) const;
   Value materialize(ConversionPatternRewriter &, Location, Value, Type) const;

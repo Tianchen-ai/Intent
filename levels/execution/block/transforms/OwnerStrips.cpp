@@ -101,13 +101,28 @@ struct ConvertStrip : OpConversionPattern<scf::ForOp> {
           return converted;
       return rw.getRemappedValue(value);
     };
-    auto guard = members ? OwnerGuardRange{} : guardedOwnerRange(source);
+    auto guard = c.panelRanges.lookup(source);
     OpBuilder staging(source);
-    auto points = cast<scf::ForOp>(staging.clone(*source));
+    IRMapping mapping;
+    auto points = cast<scf::ForOp>(staging.clone(*source, mapping));
     StripProjection projection{t, capture, (members ? members : panel).getInt(),
                                t.active, {}, source.getNumResults() != 0};
+    DenseMap<Value, int64_t> payloads;
+    DenseSet<Value> shared;
+    if (panel)
+      source.walk([&](Operation *op) {
+        for (Value value : op->getResults()) {
+          Value cloned = mapping.lookup(value);
+          if (auto extent = c.memberExtents.lookup(value))
+            payloads[cloned] = llvm::PowerOf2Ceil(extent);
+          if (c.sharedCoordinates.contains(value))
+            shared.insert(cloned);
+        }
+      });
+    projection.payloads = &payloads;
+    projection.shared = &shared;
     auto results = members
-                       ? t.projectMemberPoints(projection, points, stableExtreme(points))
+                       ? t.projectMemberPoints(projection, points, c.extremes.lookup(source))
                        : t.projectPanelPoints(projection, points, guard);
     points.erase();
     if (failed(results))
