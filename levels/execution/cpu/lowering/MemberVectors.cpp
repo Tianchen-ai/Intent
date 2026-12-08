@@ -448,23 +448,69 @@ struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
                  ProjectElementwise>(rw.getContext(), projection);
     walkAndApplyPatterns(points, FrozenRewritePatternSet(std::move(patterns)));
 
-    rw.setInsertionPoint(points);
-    SmallVector<Value> yields;
-    for (auto [reduction, initial] :
-         llvm::zip_equal(plan->reductions, points.getInitArgs())) {
-      Value term = projection.vectorize(rw, loc, reduction.term);
-      if (projection.mask) {
-        Value identity = rw.create<arith::ConstantOp>(loc, reduction.identity);
-        Value neutral = rw.create<vector::BroadcastOp>(loc, term.getType(), identity);
-        term = rw.create<arith::SelectOp>(loc, projection.mask, term, neutral);
-      }
-      auto flags = kir::getFastMathFlags(reduction.combiner);
-      if (isa<FloatType>(initial.getType()))
-        flags = flags | arith::FastMathFlags::reassoc;
-      yields.push_back(
-          rw.create<vector::ReductionOp>(loc, reduction.kind, term, initial, flags));
+    if (plan->reductions.empty()) {
+      rw.eraseOp(points);
+      return success();
     }
-    rw.replaceOp(points, yields);
+
+    // Keep independent lane carries live across strips. Horizontal reduction
+    // is required only after the strip loop completes.
+    auto tiles = strip.tiles;
+    SmallVector<Value> initial(tiles.getInitArgs());
+    SmallVector<Value> vectors;
+    rw.setInsertionPoint(tiles);
+    for (const auto &reduction : plan->reductions) {
+      Value neutral = rw.create<arith::ConstantOp>(loc, reduction.identity);
+      vectors.push_back(rw.create<vector::BroadcastOp>(
+          loc, projection.type(neutral.getType()), neutral));
+    }
+    auto carries = rw.create<scf::ForOp>(loc, tiles.getLowerBound(),
+                                        tiles.getUpperBound(), tiles.getStep(),
+                                        vectors);
+    for (NamedAttribute attr : tiles->getDiscardableAttrs())
+      carries->setAttr(attr.getName(), attr.getValue());
+    rw.setInsertionPoint(points);
+    SmallVector<Value> terms;
+    SmallVector<arith::FastMathFlagsAttr> flags;
+    for (auto [reduction, neutral] : llvm::zip_equal(plan->reductions, vectors)) {
+      Value term = projection.vectorize(rw, loc, reduction.term);
+      if (projection.mask)
+        term = rw.create<arith::SelectOp>(loc, projection.mask, term, neutral);
+      terms.push_back(term);
+      auto math = kir::getFastMathFlags(reduction.combiner);
+      if (isa<FloatType>(reduction.identity.getType()))
+        math = math | arith::FastMathFlags::reassoc;
+      flags.push_back(arith::FastMathFlagsAttr::get(rw.getContext(), math));
+    }
+    rw.eraseOp(tiles.getBody()->getTerminator());
+    rw.eraseOp(points);
+    SmallVector<Value> args{carries.getInductionVar()};
+    llvm::append_range(args, initial);
+    rw.mergeBlocks(tiles.getBody(), carries.getBody(), args);
+    rw.setInsertionPointToEnd(carries.getBody());
+    SmallVector<Value> next;
+    for (auto [reduction, term, carry, math] :
+         llvm::zip_equal(plan->reductions, terms, carries.getRegionIterArgs(), flags)) {
+      next.push_back(vector::makeArithReduction(rw, loc, reduction.kind, term,
+                                               carry, math));
+    }
+    rw.create<scf::YieldOp>(loc, next);
+
+    rw.setInsertionPoint(tiles);
+    Value nonempty;
+    if (!staticCpuIndexVal(fn, carries.getUpperBound()))
+      nonempty = rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                         carries.getLowerBound(), carries.getUpperBound());
+    SmallVector<Value> results;
+    for (auto [reduction, accum, init, math] :
+         llvm::zip_equal(plan->reductions, carries.getResults(), initial, flags)) {
+      Value value = rw.create<vector::ReductionOp>(loc, reduction.kind, accum,
+                                                    init, math.getValue());
+      if (nonempty)
+        value = rw.create<arith::SelectOp>(loc, nonempty, value, init);
+      results.push_back(value);
+    }
+    rw.replaceOp(tiles, results);
     return success();
   }
 
