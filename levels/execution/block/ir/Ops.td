@@ -257,3 +257,8 @@ defm MatrixPanel : MatrixPanelLoop<Iblock_Dialect>;
 
 class TileInstruction<string mnemonic, list<Trait> traits = []> : Inst<mnemonic,traits>;
 include "intentdsl/levels/execution/block/ir/MemberTileInstructions.td"
+
+def TileAtomicAdd : TileInstruction<"tile_atomic_add", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let arguments=(ins AnyMemRef:$view, AnyType:$offset, AnyType:$fragment,
+                     Optional<AnyType>:$mask, StrAttr:$order);
+}

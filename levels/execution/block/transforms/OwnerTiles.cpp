@@ -1830,14 +1830,6 @@ SmallVector<Value> OwnerTiles::serialLoop(scf::ForOp loop, const Values &parent,
                                           Value mask) {
   if (Value folded = keyedFold(loop, parent, mask))
     return {folded};
-  if (space.hasAttr("block.fold_split")) {
-    AssociativeScatterLoopInfo assocInfo;
-    if (matchAssociativeScatterLoop(loop, fn, nullptr, &assocInfo)) {
-      associativeScatterLoop(loop, assocInfo, parent, mask);
-      return {};
-    }
-  }
-
   TriangularRecurrenceInfo tri;
   if (matchTriangularRecurrence(loop, fn, nullptr, &tri)) {
     triangularLoop(loop, tri, parent, mask);

@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
+#include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
@@ -312,9 +313,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
          validColumnChoice(&space, p, choice) ||
          (choice.getAs<StringAttr>("memory") == "scatter-fold" &&
           choice.getAs<IntegerAttr>("split") &&
-          canSplitAssociativeScatter(
-              &space, facts, choice.getAs<IntegerAttr>("width").getInt(),
-              choice.getAs<IntegerAttr>("split").getInt())) ||
+          canSplitAtomicFold(&space, choice.getAs<IntegerAttr>("split").getInt())) ||
          (choice.getAs<StringAttr>("memory") == "matrix-fold" &&
           validPair(choice.getAs<IntegerAttr>("width"),
                     choice.getAs<IntegerAttr>("span"),
@@ -334,8 +333,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
           canGroupReads(&space, p,
                         choice.getAs<IntegerAttr>("prefetch").getInt()))));
   if (auto fs = space.getAttrOfType<IntegerAttr>("block.fold_split"))
-    if (!tile || !canSplitAssociativeScatter(&space, facts, tile.getInt(),
-                                             fs.getInt()))
+    if (!tile || !canSplitAtomicFold(&space, fs.getInt()))
       return space.emitError("invalid associative scatter fold split");
   if (choice || !legalWidth(tile, owners, maxDirectWidth) ||
       space.getAttr("block.owners") !=
@@ -488,10 +486,7 @@ void registerOrdered(Unit &u) {
     if (d && d.getAs<StringAttr>("memory") == "scatter-fold" &&
         count >= 0 && block::legalWidth(d.getAs<IntegerAttr>("width"), count) &&
         d.getAs<IntegerAttr>("split") &&
-        block::canSplitAssociativeScatter(
-            o, p.services.get<CallFacts>(),
-            d.getAs<IntegerAttr>("width").getInt(),
-            d.getAs<IntegerAttr>("split").getInt()))
+        block::canSplitAtomicFold(o, d.getAs<IntegerAttr>("split").getInt()))
       return llvm::Error::success();
     int64_t maxDirectW =
         block::directWidth(o, p, count);
@@ -637,8 +632,7 @@ void registerOrdered(Unit &u) {
       }
       if (w >= 32 && w <= 128) {
         for (int64_t split : {16, 64, 256, 512, 1024, 2048}) {
-          if (!block::canSplitAssociativeScatter(
-                  o, p.services.get<CallFacts>(), w, split))
+          if (!block::canSplitAtomicFold(o, split))
             continue;
           auto sd = b.getDictionaryAttr(
               {b.getNamedAttr("width", a),

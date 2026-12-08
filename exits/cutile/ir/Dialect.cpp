@@ -465,6 +465,7 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
       src::TileBroadcast::getOperationName().str(),
       src::TileDot::getOperationName().str(),
       src::TileReduce::getOperationName().str(),
+      src::TileAtomicAdd::getOperationName().str(),
       src::Dialect_ScanSum::getOperationName().str()};
   gate.illegalOps.insert(operations.begin(), operations.end());
   unit.patterns.push_back(
@@ -487,6 +488,8 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
               *converter, ctx, "exits/cutile::native-dot");
           patterns.add<ConvertRegisterTile<src::Dialect_ScanSum, dst::ScanSum>>(
               *converter, ctx, "exits/cutile::inclusive-scan");
+          patterns.add<ConvertRegisterTile<src::TileAtomicAdd, dst::TileAtomicAdd>>(
+              *converter, ctx, "exits/cutile::tile-atomic-add");
           patterns.add<ConvertRegisterTile<src::TileReduce, dst::TileReduce>>(
               *converter, ctx, "exits/cutile::row-collective");
         }, true, {},

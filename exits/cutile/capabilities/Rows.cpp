@@ -50,7 +50,8 @@ capabilities(const llvm::json::Object &options) {
                   /*histogramPanelWidth=*/residentEl * 2,
                   /*minHistogramPanelWidth=*/64,
                   /*sortPanelWidth=*/warpSize * 16, /*minimumMatrixRows=*/16,
-                  /*mappedPanelProducts=*/true, /*scalarizeMaskedCAS=*/false})))
+                  /*mappedPanelProducts=*/true, /*scalarizeMaskedCAS=*/false,
+                  /*atomicOwnerFolds=*/true, /*blockAtomicMemoryBins=*/true})))
     return err;
   std::string cal = options.getString("calibration")
                         .value_or(*architecture == 90 ? "sm90" : "sm120")

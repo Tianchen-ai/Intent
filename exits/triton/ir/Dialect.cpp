@@ -561,6 +561,7 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
       src::TileBroadcast::getOperationName().str(),
       src::TileDot::getOperationName().str(),
       src::TileReduce::getOperationName().str(),
+      src::TileAtomicAdd::getOperationName().str(),
       src::Dialect_ScanSum::getOperationName().str()};
   gate.illegalOps.insert(operations.begin(), operations.end());
   unit.patterns.push_back(
@@ -585,6 +586,8 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
               *converter, ctx, "exits/triton::row-collective");
           patterns.add<ConvertRegisterTile<src::Dialect_ScanSum, dst::Dialect_ScanSum>>(
               *converter, ctx, "exits/triton::inclusive-scan");
+          patterns.add<ConvertRegisterTile<src::TileAtomicAdd, dst::TileAtomicAdd>>(
+              *converter, ctx, "exits/triton::tile-atomic-add");
         }, true, {},
         [](mlir::DialectRegistry &registry) {
           registry.insert<dst::ItsrcDialect>();

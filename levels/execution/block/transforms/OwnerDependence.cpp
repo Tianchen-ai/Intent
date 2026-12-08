@@ -1,6 +1,7 @@
 #include "OwnerTiles.h"
 #include "IndexedCarries.h"
 #include "StripPrefix.h"
+#include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -45,12 +46,20 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
       return false;
   }
   Value iv = loop.getInductionVar();
+  bool atomicMap = loop->walk([](memref::AtomicRMWOp) {
+    return WalkResult::interrupt();
+  }).wasInterrupted();
   SmallVector<memref::LoadOp, 4> loads;
   SmallVector<memref::StoreOp, 4> stores;
+  SmallVector<memref::AtomicRMWOp, 4> atomics;
   std::function<bool(Block &, bool)> checkBlock = [&](Block &blk,
                                                       bool top) -> bool {
     for (Operation &inst : blk.without_terminator()) {
       if (auto br = dyn_cast<scf::IfOp>(inst)) {
+        if (top && !br.getNumResults() && br.getElseRegion().empty() &&
+            !br.thenBlock()->getOps<memref::AtomicRMWOp>().empty() &&
+            checkBlock(*br.thenBlock(), false))
+          continue;
         if (br.getNumResults() == 0 || br.getElseRegion().empty() ||
             !checkBlock(*br.thenBlock(), false) ||
             !checkBlock(*br.elseBlock(), false))
@@ -65,6 +74,10 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
         auto arg = dyn_cast<BlockArgument>(ld.getMemRef());
         if (!arg || arg.getOwner() != &fn.front())
           return false;
+        if (atomicMap) {
+          loads.push_back(ld);
+          continue;
+        }
         int ivCount = 0;
         for (Value idx : ld.getIndices()) {
           if (memberOffset(idx, loop))
@@ -90,6 +103,15 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
         stores.push_back(st);
         continue;
       }
+      if (auto atomic = dyn_cast<memref::AtomicRMWOp>(inst)) {
+        auto view = dyn_cast<BlockArgument>(atomic.getMemref());
+        if (!view || view.getOwner() != &fn.front() || !atomic->use_empty() ||
+            (atomic.getKind() != arith::AtomicRMWKind::addi &&
+             atomic.getKind() != arith::AtomicRMWKind::addf))
+          return false;
+        atomics.push_back(atomic);
+        continue;
+      }
       if (!isa<arith::ConstantOp>(inst) &&
           (!inst.hasTrait<OpTrait::Elementwise>() ||
            !isMemoryEffectFree(&inst) || inst.getNumResults() != 1 ||
@@ -99,7 +121,16 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
     }
     return true;
   };
-  if (!checkBlock(*loop.getBody(), true) || stores.empty())
+  if (!checkBlock(*loop.getBody(), true))
+    return false;
+  if (!atomics.empty()) {
+    return stores.empty() && llvm::all_of(atomics, [&](memref::AtomicRMWOp op) {
+      return llvm::all_of(loads, [&](memref::LoadOp load) {
+        return orderedViewsDisjoint(fn, nullptr, op.getMemref(), load.getMemRef());
+      });
+    });
+  }
+  if (stores.empty())
     return false;
   auto aliasGroup = [&](Value memrefVal) -> std::optional<int64_t> {
     auto arg = dyn_cast<BlockArgument>(memrefVal);
@@ -377,6 +408,17 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
     if (!independentMap(fn, space, rows, loop))
       return std::nullopt;
     auto budget = space.getAttrOfType<IntegerAttr>("block.token_span");
+    if (auto split = space.getAttrOfType<IntegerAttr>("block.fold_split")) {
+      auto *machine = p.services.get<OwnerMachine>();
+      int64_t extent = atomicFoldExtent(&space);
+      if (!machine || !extent)
+        return std::nullopt;
+      int64_t perBlock = llvm::divideCeil(extent, split.getInt());
+      int64_t elements = machine->warpSize * machine->maxGroupReads;
+      int64_t width = llvm::bit_floor<uint64_t>(std::max<int64_t>(1, elements / rows));
+      return MemberStrip{std::min<int64_t>(width, llvm::PowerOf2Ceil(perBlock)),
+                         false};
+    }
     return MemberStrip{
         std::max<int64_t>(
             16, std::min<int64_t>(4096, budget ? budget.getInt() : 512) / rows),

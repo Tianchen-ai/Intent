@@ -392,7 +392,15 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
       written.insert(capture.getArgNumber());
       return WalkResult::advance();
     }
-    if (auto store = dyn_cast<memref::StoreOp>(child)) {
+    if (auto atomic = dyn_cast<memref::AtomicRMWOp>(child)) {
+      auto view = dyn_cast<BlockArgument>(atomic.getMemref());
+      if (!view || view.getOwner() != &fn.front() ||
+          entry(view)->getString("direction") == "In" || !atomic->use_empty() ||
+          !partition(view, atomic.getIndices()))
+        return child->emitError("atomic fold requires a writable owner capture"),
+               WalkResult::interrupt();
+      written.insert(view.getArgNumber());
+    } else if (auto store = dyn_cast<memref::StoreOp>(child)) {
       auto v = dyn_cast<BlockArgument>(store.getMemref());
       if (!v || v.getOwner() != &fn.front() ||
           entry(v)->getString("direction") == "In") {

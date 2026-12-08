@@ -51,4 +51,7 @@ struct StripProjection {
 };
 
 void populateStripProjection(RewritePatternSet &, StripProjection &);
+void populateStripAtomics(RewritePatternSet &, StripProjection &);
+LogicalResult formAtomicFolds(func::FuncOp, const compilerinfra::TargetProfile &,
+                              bool early);
 } // namespace intentdsl::block

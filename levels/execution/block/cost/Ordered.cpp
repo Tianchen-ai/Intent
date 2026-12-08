@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
+#include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
 #include "intentdsl/levels/execution/block/ir/BucketRanges.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
@@ -432,11 +433,11 @@ void orderedCost(Unit &u) {
             e.terms["group_input_bytes"] = {readCost, "B"};
           }
           double waveSetup = 0;
-          if (choice.getAs<mlir::StringAttr>("memory") == "scatter-fold") {
-            int64_t split = choice.getAs<mlir::IntegerAttr>("split").getInt();
-            intentdsl::block::AssociativeScatterLoopInfo assocInfo;
-            intentdsl::block::canSplitAssociativeScatter(op, f, w, split,
-                                                         &assocInfo);
+          auto memory = choice.getAs<mlir::StringAttr>("memory");
+          int64_t foldExtent = intentdsl::block::atomicFoldExtent(op);
+          if (memory == "scatter-fold" || (foldExtent && memory == "direct")) {
+            auto splitAttr = choice.getAs<mlir::IntegerAttr>("split");
+            int64_t split = splitAttr ? splitAttr.getInt() : 1;
             double totalBlocks = blocks * double(split);
             double residentPerSm =
                 std::clamp(1024.0 / std::max<int64_t>(32, w), 2.0, 8.0);
@@ -446,9 +447,9 @@ void orderedCost(Unit &u) {
             e.terms["independent_blocks"] = {totalBlocks, "count"};
             e.terms["issue_waves"] = {waves, "count"};
             double itemsPerCta =
-                std::ceil(double(std::max<int64_t>(1, assocInfo.extent)) /
+                std::ceil(double(std::max<int64_t>(1, foldExtent)) /
                           double(split));
-            double panelN = (w >= 16 && assocInfo.extent >= 32) ? 8.0 : 1.0;
+            double panelN = (w >= 16 && foldExtent >= 32) ? 8.0 : 1.0;
             double stepsPerCta = std::ceil(itemsPerCta / panelN);
             double activeSlots = std::min<double>(totalBlocks, concurrentBlocks);
             double smUnderutil = concurrentBlocks / activeSlots;
@@ -457,7 +458,7 @@ void orderedCost(Unit &u) {
             dependency = stepsPerCta * smUnderutil * sectorPenalty;
             waveSetup = 0.8 * waves;
             double atomicBytes =
-                double(assocInfo.extent) *
+                double(foldExtent) *
                 (double(n) * 4.0 * sectorPenalty * 2.0 + 4.0 * blocks);
             readCost += atomicBytes;
             panelBytes = 0;

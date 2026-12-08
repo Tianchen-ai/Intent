@@ -299,6 +299,13 @@ struct MemberSelect : OpRewritePattern<scf::IfOp> {
                                 PatternRewriter &rw) const override {
     if (!s.handles(op))
       return failure();
+    if (!op.getNumResults()) {
+      if (!op.getElseRegion().empty() ||
+          !op.thenBlock()->without_terminator().empty())
+        return failure();
+      rw.eraseOp(op);
+      return success();
+    }
     OpBuilder::InsertionGuard guard(s.t.b);
     s.setInsertionPoint(op);
     auto cond = s.get(op.getCondition());
@@ -422,6 +429,7 @@ struct StripLaneSum : OpInterfaceRewritePattern<kir::OwnerLaneSum> {
 } // namespace
 
 void populateStripProjection(RewritePatternSet &patterns, StripProjection &s) {
+  populateStripAtomics(patterns, s);
   patterns.add<MemberAccess<memref::LoadOp>, MemberAccess<memref::StoreOp>,
                MemberMath, MemberSelect, MemberConstant>(patterns.getContext(),
                                                          s);

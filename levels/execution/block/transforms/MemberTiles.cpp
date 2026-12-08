@@ -1,6 +1,7 @@
 #include "StripProjection.h"
 #include "IndexedCarries.h"
 #include "StripPrefix.h"
+#include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
 namespace intentdsl::block {
@@ -98,8 +99,16 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   Value limit = widen(at(source.getUpperBound(), s.captures));
   if (isa<RankedTensorType>(limit.getType()))
     limit = reduce(limit, "max", 0);
-  auto [strip, domain] = s.createRange(
-      source, widen(at(source.getLowerBound(), s.captures)), limit);
+  Value begin = widen(at(source.getLowerBound(), s.captures));
+  auto split = space.getAttrOfType<IntegerAttr>("block.fold_split");
+  if (split) {
+    int64_t extent = atomicFoldExtent(&space);
+    int64_t span = llvm::divideCeil(extent, split.getInt() * width) * width;
+    begin = b.create<arith::MulIOp>(loc, pid(1), integer(span));
+    Value end = b.create<arith::AddIOp>(loc, begin, integer(span));
+    limit = b.create<arith::MinSIOp>(loc, limit, end);
+  }
+  auto [strip, domain] = s.createRange(source, begin, limit);
   memberStrips.push_back(strip);
   Value indices = stepped(domain.getLowerBound(), width);
   auto lo = getConstantIntValue(source.getLowerBound());

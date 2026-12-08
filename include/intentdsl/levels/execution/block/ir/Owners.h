@@ -22,6 +22,8 @@ struct OwnerMachine {
   int64_t minimumMatrixRows = 0;
   bool mappedPanelProducts = false;
   bool scalarizeMaskedCAS = false;
+  bool atomicOwnerFolds = false;
+  bool blockAtomicMemoryBins = false;
 };
 bool canForwardOwners(mlir::Operation *, const compilerinfra::TargetProfile &,
                       double *accessReduction = nullptr);
