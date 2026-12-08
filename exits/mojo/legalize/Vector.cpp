@@ -86,6 +86,35 @@ struct Broadcast : OpConversionPattern<vector::BroadcastOp> {
   }
 };
 
+struct Gather : OpConversionPattern<vector::GatherOp> {
+  Gather(TypeConverter &converter, MLIRContext *ctx, bool hardwareGather)
+      : OpConversionPattern(converter, ctx), hardwareGather(hardwareGather) {}
+
+  LogicalResult matchAndRewrite(vector::GatherOp op, OpAdaptor a,
+                                ConversionPatternRewriter &rw) const override {
+    auto view = dyn_cast<BlockArgument>(a.getBase());
+    auto fn = op->getParentOfType<func::FuncOp>();
+    auto type = op.getVectorType();
+    if (!fn || !view || type.getRank() != 1 || type.isScalable())
+      return failure();
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+        view.getArgNumber(), "cpu.strides");
+    if (!strides || strides.empty() || strides.size() != a.getIndices().size() ||
+        strides.asArrayRef().back() != 1)
+      return failure();
+    Value base = rw.create<MojoAddress>(
+        op.getLoc(), view, a.getIndices(), strides, rw.getI32IntegerAttr(64),
+        DenseI64ArrayAttr(), DenseI64ArrayAttr(), DenseI64ArrayAttr());
+    unsigned bits = type.getElementTypeBitWidth();
+    rw.replaceOpWithNewOp<MojoMaskedGather>(
+        op, type, view, base, a.getIndexVec(), a.getMask(), a.getPassThru(),
+        rw.getBoolAttr(hardwareGather && (bits == 32 || bits == 64)));
+    return success();
+  }
+
+  bool hardwareGather;
+};
+
 struct Step : OpConversionPattern<vector::StepOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(vector::StepOp op, OpAdaptor,
@@ -187,15 +216,19 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
       {{"member-vectors", "mojo@realized", compilerinfra::PatternKind::Conversion,
         {vector::TransferReadOp::getOperationName().str(),
          vector::TransferWriteOp::getOperationName().str(),
+         vector::GatherOp::getOperationName().str(),
          vector::BroadcastOp::getOperationName().str(),
          vector::StepOp::getOperationName().str(),
          vector::CreateMaskOp::getOperationName().str(),
          vector::ReductionOp::getOperationName().str(),
          vector::FMAOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *converter,
-           const compilerinfra::TargetProfile &) {
+           const compilerinfra::TargetProfile &profile) {
           patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
                        Broadcast, Step, Mask, Reduction, Fma>(*converter, patterns.getContext());
+          patterns.add<Gather>(*converter, patterns.getContext(),
+                               profile.features.count("avx2") ||
+                                   profile.features.count("avx512f"));
         }, true, {},
         [](DialectRegistry &r) {
           r.insert<RowMojoDialect, arith::ArithDialect, math::MathDialect,

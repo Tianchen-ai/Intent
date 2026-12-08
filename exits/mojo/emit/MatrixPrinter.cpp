@@ -399,6 +399,25 @@ TerminalPrinter mojoMatrixPrinter() {
              });
   rules["mojo_row.gather_slice"] =
       PrintRule::format("var $r0 = $0.unsafe_gather($1)");
+  enterLocal("mojo_row.masked_gather",
+             [](const LocalOpView &v, PrintContext &c) -> llvm::Error {
+               std::string target = v.result(0).str();
+               std::string base = v.operand(0).str() + ".unsafe_offset(" +
+                                  v.operand(1).str() + ")";
+               if (v.attrOfType<BoolAttr>("native").getValue()) {
+                 c.line("var " + target + " = " + base + ".unsafe_gather(" +
+                        v.operand(2).str() + ", " + v.operand(3).str() + ", " +
+                        v.operand(4).str() + ")");
+               } else {
+                 auto lanes = cast<VectorType>(v.resultType(0)).getNumElements();
+                 c.line("var " + target + " = " + v.operand(4).str());
+                 c.line("comptime for lane in range(" + std::to_string(lanes) + "):");
+                 c.line("    if " + v.operand(3).str() + "[lane]:");
+                 c.line("        " + target + "[lane] = " + base + ".unsafe_offset(Int(" +
+                        v.operand(2).str() + "[lane])).unsafe_load()");
+               }
+               return llvm::Error::success();
+             });
   rules["mojo_row.store_slice"] =
       PrintRule::format("$0.unsafe_offset($1).unsafe_store($2)");
   rules["mojo_row.masked_store"] =

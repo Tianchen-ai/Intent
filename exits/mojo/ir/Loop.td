@@ -332,6 +332,11 @@ def MojoGatherSlice : RowInst<"gather_slice"> {
   let arguments=(ins AnyType:$ptr, AnyType:$offsets);
   let results=(outs AnyType:$value);
 }
+def MojoMaskedGather : RowInst<"masked_gather"> {
+  let arguments=(ins AnyType:$ptr, Index:$base, AnyShaped:$offsets,
+                    AnyShaped:$mask, AnyShaped:$pad, BoolAttr:$native);
+  let results=(outs AnyShaped:$value);
+}
 def MojoStoreSlice : RowInst<"store_slice"> {
   let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value, OptionalAttr<I64Attr>:$slice_axis);
 }

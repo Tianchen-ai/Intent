@@ -276,13 +276,15 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
     if (view) {
       bool uniform = llvm::all_of(indices,
           [&](Value v) { return plan.lane(v) == Lane::Uniform; });
-      // A transfer is a contiguous stream. Invariant loads remain scalar.
+      // Transfers and gathers vary only along the last dimension. Stores
+      // require a ramp so distinct lanes cannot publish to the same element.
       if ((!uniform || write) &&
-          (indices.empty() || plan.lane(indices.back()) != Lane::Ramp ||
+          (indices.empty() || plan.lane(indices.back()) == Lane::Uniform ||
+           (write && plan.lane(indices.back()) != Lane::Ramp) ||
            dimOfCpuView(fn, view, "cpu.strides", indices.size() - 1) != 1 ||
            !llvm::all_of(indices.drop_back(),
                [&](Value v) { return plan.lane(v) == Lane::Uniform; })))
-        return reject(&op, "varying access is not contiguous in the last dimension");
+        return reject(&op, "access requires a unit-stride last dimension and independent stores");
       if (!uniform && !elementBits(cast<MemRefType>(view.getType()).getElementType()))
         return reject(&op, "memory element type cannot be projected");
       accesses.push_back({view, indices, write});
@@ -361,9 +363,6 @@ struct ProjectTransfer : OpRewritePattern<MemoryOp> {
     rw.setInsertionPoint(projection.points);
     auto loc = op.getLoc();
     auto mem = projection.scalar.lookupOrDefault(op.getMemRef());
-    SmallVector<Value> idx;
-    for (Value v : op.getIndices())
-      idx.push_back(projection.scalar.lookupOrDefault(v));
     if constexpr (std::is_same_v<MemoryOp, memref::LoadOp>) {
       if (projection.plan.lane(op.getResult()) == Lane::Uniform) {
         auto load = cast<memref::LoadOp>(rw.clone(*op, projection.scalar));
@@ -371,6 +370,32 @@ struct ProjectTransfer : OpRewritePattern<MemoryOp> {
         return success();
       }
     }
+    SmallVector<Value> idx;
+    for (Value v : op.getIndices().drop_back())
+      idx.push_back(projection.scalar.lookupOrDefault(v));
+    if constexpr (std::is_same_v<MemoryOp, memref::LoadOp>) {
+      if (projection.plan.lane(op.getIndices().back()) == Lane::Varying) {
+        Type element = op.getResult().getType();
+        auto type = projection.type(element);
+        idx.push_back(rw.create<arith::ConstantIndexOp>(loc, 0));
+        Value points = projection.vectorize(rw, loc, op.getIndices().back());
+        Value mask = projection.mask;
+        if (!mask) {
+          Value active = rw.create<arith::ConstantOp>(loc, rw.getBoolAttr(true));
+          mask = rw.create<vector::BroadcastOp>(
+              loc, projection.type(rw.getI1Type()), active);
+        }
+        Value zero = rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(element));
+        Value pad = rw.create<vector::BroadcastOp>(loc, type, zero);
+        auto gather = rw.create<vector::GatherOp>(loc, type, mem, idx, points,
+                                                  mask, pad);
+        if (auto common = op->getAttr("cpu.owner_common"))
+          gather->setAttr("cpu.owner_common", common);
+        projection.vectors[op.getResult()] = gather;
+        return success();
+      }
+    }
+    idx.push_back(projection.scalar.lookupOrDefault(op.getIndices().back()));
     auto map = AffineMap::get(idx.size(), 0, rw.getAffineDimExpr(idx.size() - 1));
     auto inBounds = rw.getBoolArrayAttr({projection.plan.full});
     if constexpr (std::is_same_v<MemoryOp, memref::LoadOp>) {

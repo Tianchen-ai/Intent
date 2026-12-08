@@ -249,6 +249,61 @@ struct Transfer : OpRewritePattern<Op> {
   }
 };
 
+struct Gather : OpRewritePattern<vector::GatherOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::GatherOp op,
+                                PatternRewriter &rw) const override {
+    auto binding = op.getBase().getDefiningOp<UnrealizedConversionCastOp>();
+    auto type = op.getVectorType();
+    if (!binding || binding.getInputs().size() != 1 || type.isScalable() ||
+        type.getRank() != 1 || op.getIndices().empty())
+      return failure();
+    Value view = binding.getInputs().front();
+    auto viewType = dyn_cast<WeftType>(view.getType());
+    if (!viewType || viewType.getKind() != WeftTypeKind::View ||
+        viewType.getDims().size() != op.getIndices().size())
+      return failure();
+
+    // Weft views expose scalar indexed access. Visit only enabled lanes
+    // so inactive offsets never reach the memory operation.
+    auto loc = op.getLoc();
+    auto vectorType = memberVectorType(type);
+    auto width = type.getNumElements();
+    Value offsets = native(rw, loc, op.getIndexVec());
+    Value mask = native(rw, loc, op.getMask());
+    Value initial = native(rw, loc, op.getPassThru());
+    Value lanes = iota(rw, loc, width);
+    auto loop = rw.create<TaskForOp>(loc, TypeRange{vectorType},
+        constant(rw, loc, 0), constant(rw, loc, width), constant(rw, loc, 1),
+        ValueRange{initial});
+    auto &body = loop.getBody().emplaceBlock();
+    Value lane = body.addArgument(rw.getIndexType(), loc);
+    Value carried = body.addArgument(vectorType, loc);
+    rw.setInsertionPointToStart(&body);
+    auto guard = rw.create<TaskIfOp>(loc, TypeRange{vectorType},
+                                     extract(rw, loc, mask, lane));
+    rw.setInsertionPointToStart(&guard.getThenRegion().emplaceBlock());
+    Value offset = rw.create<TaskCastOp>(loc, rw.getIndexType(),
+                                         extract(rw, loc, offsets, lane), "cast");
+    SmallVector<Value> indices(op.getIndices());
+    indices.back() = binary(rw, loc, "add", indices.back(), offset);
+    Value loaded = slice(rw, loc, view, indices, false,
+                         vectorType.getElementType(), true);
+    Value isLane = compare(rw, loc, "eq", lanes,
+                           splat(rw, loc, cast<WeftType>(lanes.getType()), lane));
+    Value result = rw.create<TaskSelectOp>(loc, vectorType, isLane,
+        splat(rw, loc, vectorType, loaded), carried);
+    rw.create<TaskYieldOp>(loc, result);
+    rw.setInsertionPointToStart(&guard.getElseRegion().emplaceBlock());
+    rw.create<TaskYieldOp>(loc, carried);
+    rw.setInsertionPointToEnd(&body);
+    rw.create<TaskYieldOp>(loc, guard.getResults());
+    rw.setInsertionPoint(op);
+    rw.replaceOp(op, castBetween(rw, loc, type, loop.getResult(0)));
+    return success();
+  }
+};
+
 struct Reduction : OpRewritePattern<vector::ReductionOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(vector::ReductionOp op, PatternRewriter &rw) const override {
@@ -306,6 +361,7 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
       {{"member-vectors", "weft@realized", compilerinfra::PatternKind::Rewrite,
         {vector::TransferReadOp::getOperationName().str(),
          vector::TransferWriteOp::getOperationName().str(),
+         vector::GatherOp::getOperationName().str(),
          vector::BroadcastOp::getOperationName().str(),
          vector::StepOp::getOperationName().str(),
          vector::CreateMaskOp::getOperationName().str(),
@@ -313,7 +369,7 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
          UnrealizedConversionCastOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &) {
           patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
-                       Broadcast, Step, Mask, Reduction, Reconcile>(patterns.getContext());
+                       Broadcast, Step, Mask, Gather, Reduction, Reconcile>(patterns.getContext());
         }, true, {},
         [](DialectRegistry &r) { r.insert<WeftHostDialect, vector::VectorDialect>(); }},
        COMPILERINFRA_SOURCE});
