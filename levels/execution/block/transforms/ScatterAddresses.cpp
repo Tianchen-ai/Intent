@@ -1,0 +1,236 @@
+#include "StripPrefix.h"
+#include "IndexedCarries.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+namespace intentdsl::block {
+namespace {
+struct IndexedIncrement {
+  Value key, delta;
+};
+
+std::optional<IndexedIncrement> indexedIncrement(scf::ForOp loop) {
+  if (!indexedCarryExtent(loop))
+    return std::nullopt;
+  auto carry = loop.getRegionIterArgs().front();
+  auto add = loop.getBody()->getTerminator()->getOperand(0)
+                 .getDefiningOp<arith::AddIOp>();
+  if (!add || !cast<RankedTensorType>(carry.getType()).getElementType().isInteger(32) ||
+      !isReorderableSum(add, loop))
+    return std::nullopt;
+  Value term = add.getLhs() == carry ? add.getRhs()
+               : add.getRhs() == carry ? add.getLhs() : Value();
+  auto select = term ? term.getDefiningOp<arith::SelectOp>() : arith::SelectOp();
+  auto cmp = select ? select.getCondition().getDefiningOp<arith::CmpIOp>()
+                    : arith::CmpIOp();
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::eq)
+    return std::nullopt;
+  auto key = cmp.getLhs().getDefiningOp<kir::OwnerLaneSplat>();
+  auto bins = cmp.getRhs().getDefiningOp<arith::ConstantOp>();
+  auto delta = select.getTrueValue().getDefiningOp<kir::OwnerLaneSplat>();
+  auto zero = select.getFalseValue().getDefiningOp<kir::OwnerLaneSplat>();
+  if (!key || !bins || indexAxisExtent(bins) !=
+                           cast<RankedTensorType>(carry.getType()).getDimSize(0) ||
+      !delta || !zero || !matchPattern(zero.getSplatValue(), m_Zero()))
+    return std::nullopt;
+  return IndexedIncrement{key.getSplatValue(), delta.getSplatValue()};
+}
+
+// View lowering normalizes negative indices by adding the dimension. On the
+// range established by the KIR precondition that adjustment is the identity.
+Value unwrapNegativeIndex(Value index, int64_t extent) {
+  auto normalize = index.getDefiningOp<arith::SelectOp>();
+  auto cmp = normalize ? normalize.getCondition().getDefiningOp<arith::CmpIOp>()
+                       : arith::CmpIOp();
+  auto add = normalize ? normalize.getTrueValue().getDefiningOp<arith::AddIOp>()
+                       : arith::AddIOp();
+  if (cmp && add && cmp.getPredicate() == arith::CmpIPredicate::slt &&
+      cmp.getLhs() == normalize.getFalseValue() &&
+      matchPattern(cmp.getRhs(), m_Zero()) && add.getLhs() == cmp.getLhs() &&
+      getConstantIntValue(add.getRhs()) == extent)
+    return cmp.getLhs();
+  return index;
+}
+
+Value countedKey(IndexedIncrement increment, int64_t bins) {
+  auto count = increment.delta.getDefiningOp<arith::SelectOp>();
+  auto safe = increment.key.getDefiningOp<arith::SelectOp>();
+  if (!count || !safe || safe.getCondition() != count.getCondition() ||
+      !matchPattern(safe.getFalseValue(), m_Zero()) ||
+      !matchPattern(count.getFalseValue(), m_Zero()) ||
+      !matchPattern(count.getTrueValue(), m_One()))
+    return {};
+  auto range = count.getCondition().getDefiningOp<arith::CmpIOp>();
+  // An unguarded scatter covers all points. A predicate containing any
+  // author activity mask cannot establish that equivalence.
+  if (!range || !range->hasAttrOfType<UnitAttr>("kir.precondition") ||
+      range.getPredicate() != arith::CmpIPredicate::ult ||
+      range.getLhs() != safe.getTrueValue() ||
+      getConstantIntValue(range.getRhs()) != bins)
+    return {};
+  return range.getLhs();
+}
+
+bool samePointValue(Value a, scf::ForOp left, Value b, scf::ForOp right) {
+  if (a == b ||
+      (a == left.getInductionVar() && b == right.getInductionVar()))
+    return true;
+  auto *x = a.getDefiningOp(), *y = b.getDefiningOp();
+  return x && y && x->getNumResults() == 1 && y->getNumResults() == 1 &&
+         x->getName() == y->getName() && a.getType() == b.getType() &&
+         x->getAttrs() == y->getAttrs() &&
+         x->getPropertiesAsAttribute() == y->getPropertiesAsAttribute() &&
+         ((isa<memref::LoadOp>(x) && x->getBlock() == left.getBody() &&
+           y->getBlock() == right.getBody()) || (isPure(x) && isPure(y))) &&
+         x->getNumRegions() == 0 && y->getNumRegions() == 0 &&
+         x->getNumOperands() == y->getNumOperands() &&
+         llvm::all_of(llvm::zip(x->getOperands(), y->getOperands()), [&](auto pair) {
+           return samePointValue(std::get<0>(pair), left, std::get<1>(pair), right);
+         });
+}
+
+bool mayWrite(Operation *root, func::FuncOp fn, Value view) {
+  return root->walk([&](Operation *op) {
+    if (isa<scf::ForOp, scf::IfOp>(op) || isMemoryEffectFree(op))
+      return WalkResult::advance();
+    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+    if (!effects)
+      return WalkResult::interrupt();
+    SmallVector<MemoryEffects::EffectInstance> accesses;
+    effects.getEffects(accesses);
+    for (auto &access : accesses) {
+      if (isa<MemoryEffects::Read>(access.getEffect()))
+        continue;
+      if (!access.getValue() ||
+          !orderedViewsDisjoint(fn, nullptr, view, access.getValue()))
+        return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  }).wasInterrupted();
+}
+
+Operation *previousWriter(Operation *before, func::FuncOp fn, Value view) {
+  for (auto *op = before->getPrevNode(); op; op = op->getPrevNode())
+    if (mayWrite(op, fn, view))
+      return op;
+  return nullptr;
+}
+
+bool fullRange(scf::ForOp loop, int64_t extent) {
+  return loop && matchPattern(loop.getLowerBound(), m_Zero()) &&
+         matchPattern(loop.getStep(), m_One()) &&
+         getConstantIntValue(loop.getUpperBound()) == extent;
+}
+
+template <typename Access>
+bool accessesSlice(Access op, scf::ForOp loop, kir::OwnerSlice slice) {
+  ValueRange indices = op.getIndices();
+  return op.getMemRef() == slice.getOwnerView() && !indices.empty() &&
+         slice.getMemberAxis() == int64_t(indices.size()) - 1 &&
+         indices.back() == loop.getInductionVar() &&
+         llvm::equal(indices.drop_back(), slice.getOwnerIndices());
+}
+
+SmallVector<memref::StoreOp> distinctStores(scf::ForOp scatter, func::FuncOp fn) {
+  auto increment = indexedIncrement(scatter);
+  auto size = getConstantIntValue(scatter.getUpperBound());
+  if (!increment || !size || *size <= 0 || *size > INT32_MAX ||
+      !fullRange(scatter, *size) || !matchPattern(increment->delta, m_One()))
+    return {};
+  Value init = scatter.getInitArgs().front();
+  auto cursor = init.getDefiningOp<kir::OwnerSlice>();
+  int64_t bins = cast<RankedTensorType>(init.getType()).getDimSize(0);
+  auto prefix = dyn_cast_or_null<scf::ForOp>(
+      previousWriter(cursor, fn, cursor.getOwnerView()));
+  if (!fullRange(prefix, bins) || prefix.getNumRegionIterArgs() != 1 ||
+      !matchPattern(prefix.getInitArgs().front(), m_Zero()))
+    return {};
+  Value old = prefix.getRegionIterArgs().front();
+  auto add = prefix.getBody()->getTerminator()->getOperand(0)
+                 .getDefiningOp<arith::AddIOp>();
+  if (!add || !isReorderableSum(add, prefix) ||
+      (add.getLhs() != old && add.getRhs() != old))
+    return {};
+  auto countLoad = (add.getLhs() == old ? add.getRhs() : add.getLhs())
+                       .getDefiningOp<memref::LoadOp>();
+  auto stores = prefix.getBody()->getOps<memref::StoreOp>();
+  if (!countLoad || countLoad->getBlock() != prefix.getBody() ||
+      !llvm::hasSingleElement(stores) || (*stores.begin()).getValue() != old ||
+      !accessesSlice(*stores.begin(), prefix, cursor) ||
+      !orderedViewsDisjoint(fn, nullptr, cursor.getOwnerView(), countLoad.getMemRef()))
+    return {};
+  if (llvm::any_of(prefix.getBody()->without_terminator(), [&](Operation &op) {
+        return &op != countLoad && &op != *stores.begin() && !isMemoryEffectFree(&op);
+      }))
+    return {};
+  auto counts = dyn_cast_or_null<kir::OwnerSlice>(
+      previousWriter(prefix, fn, countLoad.getMemRef()));
+  if (!counts || !counts.getStoredMember() ||
+      !accessesSlice(countLoad, prefix, counts))
+    return {};
+  auto countLoop = counts.getStoredMember().getDefiningOp<scf::ForOp>();
+  if (!fullRange(countLoop, *size) || countLoop->getBlock() != scatter->getBlock() ||
+      !indexedCarryExtent(countLoop))
+    return {};
+  auto seed = countLoop.getInitArgs().front().getDefiningOp<kir::OwnerSlice>();
+  auto count = indexedIncrement(countLoop);
+  if (!count || seed.getOwnerView() != counts.getOwnerView() ||
+      seed.getMemberAxis() != counts.getMemberAxis() ||
+      !llvm::equal(seed.getOwnerIndices(), counts.getOwnerIndices()) ||
+      cast<RankedTensorType>(countLoop.getResult(0).getType()).getDimSize(0) != bins)
+    return {};
+  auto clear = dyn_cast_or_null<scf::ForOp>(
+      previousWriter(seed, fn, seed.getOwnerView()));
+  if (!fullRange(clear, bins))
+    return {};
+  auto zeros = clear.getBody()->getOps<memref::StoreOp>();
+  if (!llvm::hasSingleElement(zeros) || !accessesSlice(*zeros.begin(), clear, seed) ||
+      !matchPattern((*zeros.begin()).getValue(), m_Zero()) ||
+      llvm::any_of(clear.getBody()->without_terminator(), [&](Operation &op) {
+        return &op != *zeros.begin() && !isMemoryEffectFree(&op);
+      }))
+    return {};
+  // A write to the count slice after its snapshot would invalidate the scan.
+  if (previousWriter(counts, fn, counts.getOwnerView()) != clear)
+    return {};
+  Value key = countedKey(*count, bins);
+  if (!key || !samePointValue(key, countLoop,
+                              unwrapNegativeIndex(increment->key, bins), scatter))
+    return {};
+  for (auto load : countLoop.getBody()->getOps<memref::LoadOp>())
+    for (auto *op = countLoop->getNextNode(); op != scatter; op = op->getNextNode())
+      if (!op || mayWrite(op, fn, load.getMemRef()))
+        return {};
+
+  SmallVector<memref::StoreOp> result;
+  for (auto store : scatter.getBody()->getOps<memref::StoreOp>()) {
+    auto view = dyn_cast<BlockArgument>(store.getMemRef());
+    if (!view || view.getOwner() != &fn.front() || store.getIndices().empty() ||
+        !injectiveSliceLayout(fn, view) ||
+        !llvm::all_of(store.getIndices().drop_back(),
+                      [&](Value v) { return scatter.isDefinedOutsideOfLoop(v); }))
+      continue;
+    auto extent = orderedArgDim(fn, nullptr, view, store.getIndices().size() - 1);
+    if (!extent || *extent < *size)
+      continue;
+    auto idx = unwrapNegativeIndex(store.getIndices().back(), *extent)
+                   .getDefiningOp<arith::IndexCastOp>();
+    auto ticket = idx ? idx.getIn().getDefiningOp<tensor::ExtractOp>()
+                      : tensor::ExtractOp();
+    if (ticket && ticket.getTensor() == scatter.getRegionIterArgs().front() &&
+        llvm::equal(ticket.getIndices(), ValueRange{increment->key}))
+      result.push_back(store);
+  }
+  return result;
+}
+} // namespace
+
+void proveDistinctMemberStores(func::FuncOp fn, Operation &space) {
+  space.walk([&](scf::ForOp loop) {
+    for (auto store : loop.getBody()->getOps<memref::StoreOp>())
+      store->removeAttr(distinctMemberStore);
+    for (auto store : distinctStores(loop, fn))
+      store->setAttr(distinctMemberStore, UnitAttr::get(fn.getContext()));
+  });
+}
+} // namespace intentdsl::block

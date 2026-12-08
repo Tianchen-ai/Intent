@@ -1,5 +1,6 @@
 #include "StripProjection.h"
 #include "IndexedCarries.h"
+#include "StripPrefix.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
 namespace intentdsl::block {
@@ -89,7 +90,10 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
     StripProjection &s, scf::ForOp source, std::optional<ExtremeCarry> extreme) {
   int64_t width = s.width;
   s.memberPayload = indexedCarryExtent(source);
-  if (s.memberPayload)
+  auto prefix = matchPrefixCarry(source);
+  if (prefix)
+    stagePrefixPoints(source, *prefix);
+  if (s.memberPayload || prefix)
     s.singleOwner = true;
   Value limit = widen(at(source.getUpperBound(), s.captures));
   if (isa<RankedTensorType>(limit.getType()))
@@ -129,7 +133,7 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
         op->erase();
       op = prev;
     }
-  } else
+  } else if (!prefix)
     for (auto [i, state] : llvm::enumerate(strip.getRegionIterArgs())) {
       Operation *comb = yield.getOperand(i).getDefiningOp();
       Value arg = points.getArgument(i + 1);
@@ -143,12 +147,17 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
     }
   RewritePatternSet patterns(fn.getContext());
   populateStripProjection(patterns, s);
+  if (prefix)
+    populateStripPrefixes(patterns, s, points.getArgument(1),
+                          strip.getRegionIterArgs().front(), *prefix);
   walkAndApplyPatterns(domain, FrozenRewritePatternSet(std::move(patterns)));
   b.setInsertionPoint(yield);
   SmallVector<Value> next;
   if (extreme)
     next = reduceWinners(s, s.get(yield.getOperand(0)), indices, strip,
                          *extreme);
+  else if (prefix)
+    next.push_back(yield.getOperand(0));
   else
     for (auto [term, acc] :
          llvm::zip_equal(yield.getOperands(), strip.getRegionIterArgs())) {

@@ -238,7 +238,7 @@ template <class Op> struct MemberAccess : OpRewritePattern<Op> {
       Value value = s.t.read(op.getMemRef(), addr, s.full ? Value() : valid);
       if (flat)
         value = s.t.reshapeTile(value, {s.t.rows, s.width});
-      if (s.memberPayload && axis == Axis::Both) {
+      if (s.singleOwner && axis == Axis::Both) {
         value = s.t.reshapeTile(value, {s.width});
         axis = Axis::Member;
       }

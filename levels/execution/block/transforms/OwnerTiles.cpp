@@ -1847,17 +1847,9 @@ SmallVector<Value> OwnerTiles::serialLoop(scf::ForOp loop, const Values &parent,
     OrderedSelectionInfo sel;
     if (matchOrderedSelectionChain(loop, &sel))
       return selectionLoop(loop, sel, parent, mask);
-    ExclusiveScanLoopInfo scanInfo;
-    if (matchExclusiveScanLoop(loop, fn, nullptr, &scanInfo))
-      return exclusiveScanLoop(loop, scanInfo, parent, mask);
     BoundedHistogramLoopInfo histInfo;
     if (matchBoundedHistogramLoop(loop, fn, nullptr, &histInfo)) {
       boundedHistogramLoop(loop, histInfo, parent, mask);
-      return {};
-    }
-    BoundedScatterLoopInfo scatInfo;
-    if (matchBoundedScatterLoop(loop, fn, nullptr, &scatInfo)) {
-      boundedScatterLoop(loop, scatInfo, parent, mask);
       return {};
     }
   }

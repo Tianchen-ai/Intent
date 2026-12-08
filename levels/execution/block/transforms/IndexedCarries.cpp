@@ -43,17 +43,6 @@ int64_t indexedCarryExtent(scf::ForOp loop) {
   return llvm::PowerOf2Ceil(type.getDimSize(0));
 }
 
-namespace {
-struct IndexedSlice {
-  SmallVector<memref::LoadOp> loads;
-  memref::StoreOp store;
-  scf::IfOp guard;
-  Operation *sum;
-  Value delta;
-  unsigned axis;
-  int64_t extent;
-};
-
 // Native strides also have to make distinct logical cells distinct in memory.
 // The owner verifier already establishes who owns each logical coordinate.
 bool injectiveSliceLayout(func::FuncOp fn, BlockArgument view) {
@@ -80,6 +69,17 @@ bool injectiveSliceLayout(func::FuncOp fn, BlockArgument view) {
   }
   return true;
 }
+
+namespace {
+struct IndexedSlice {
+  SmallVector<memref::LoadOp> loads;
+  memref::StoreOp store;
+  scf::IfOp guard;
+  Operation *sum;
+  Value delta;
+  unsigned axis;
+  int64_t extent;
+};
 
 std::optional<IndexedSlice> matchIndexedSlice(
     scf::ForOp loop, memref::StoreOp store, func::FuncOp fn, Operation &space,

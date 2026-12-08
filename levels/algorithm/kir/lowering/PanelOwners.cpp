@@ -1870,7 +1870,11 @@ struct Element {
           enter(at, outer);
           Value key = get(keys, {i});
           if (!key.getType().isIndex()) key = b.create<arith::IndexCastOp>(l, b.getIndexType(), key);
-          Value valid = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::ult, key, count);
+          auto inRange = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::ult, key, count);
+          // The keyed reduction requires active keys to be in range. Keep
+          // the defensive check separate from the author's activity mask.
+          inRange->setAttr("kir.precondition", b.getUnitAttr());
+          Value valid = inRange;
           Value mask = op->getOperand(3);
           valid = b.createOrFold<arith::AndIOp>(l, valid, get(mask, broadcast(mask, {i})));
           auto *enclosing = b.getInsertionBlock();

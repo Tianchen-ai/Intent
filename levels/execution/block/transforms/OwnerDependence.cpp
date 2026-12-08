@@ -1,7 +1,9 @@
 #include "OwnerTiles.h"
 #include "IndexedCarries.h"
+#include "StripPrefix.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 namespace intentdsl::block {
@@ -341,6 +343,29 @@ int64_t memberStripWidth(scf::ForOp loop, Operation &space, int64_t extent,
   return std::min(budgetWidth, issueWidth);
 }
 
+static bool independentPrefixStores(func::FuncOp fn, scf::ForOp loop) {
+  SmallVector<memref::StoreOp> stores;
+  for (auto store : loop.getBody()->getOps<memref::StoreOp>()) {
+    auto view = dyn_cast<BlockArgument>(store.getMemRef());
+    if (!view || view.getOwner() != &fn.front() ||
+        !injectiveSliceLayout(fn, view) || store.getIndices().empty() ||
+        (!store->hasAttrOfType<UnitAttr>(distinctMemberStore) &&
+         !memberOffset(store.getIndices().back(), loop)) ||
+        llvm::any_of(store.getIndices().drop_back(), [&](Value index) {
+          return !loop.isDefinedOutsideOfLoop(index);
+        }))
+      return false;
+    for (auto load : loop.getBody()->getOps<memref::LoadOp>())
+      if (!orderedViewsDisjoint(fn, nullptr, view, load.getMemRef()))
+        return false;
+    for (auto prior : stores)
+      if (!orderedViewsDisjoint(fn, nullptr, view, prior.getMemRef()))
+        return false;
+    stores.push_back(store);
+  }
+  return true;
+}
+
 static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
                                                       Operation &space,
                                                       int64_t rows,
@@ -359,15 +384,18 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
   }
   auto extreme = stableExtreme(loop);
   int64_t payload = indexedCarryExtent(loop);
+  auto prefix = matchPrefixCarry(loop);
+  if (prefix && (rows != 1 || !independentPrefixStores(fn, loop)))
+    return std::nullopt;
   if (!matchPattern(loop.getStep(), m_One()) ||
       (!extreme && !matchPattern(loop.getLowerBound(), m_Zero())) ||
       (extreme && !getConstantIntValue(loop.getLowerBound())))
     return std::nullopt;
   auto n = getConstantIntValue(loop.getUpperBound());
-  if (!n || *n < (extreme || payload ? 2 : 16) ||
+  if (!n || *n < (extreme || payload || prefix ? 2 : 16) ||
       (!payload && *n > 4096) || (payload && (*n > INT32_MAX || rows != 1)))
     return std::nullopt;
-  if (!extreme)
+  if (!extreme && !prefix)
     for (auto [i, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
       SmallVector<Operation *> combiners;
       if ((!payload && !arg.getType().isInteger(32)) ||
@@ -384,6 +412,9 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
         continue;
     }
     if (payload && isa<kir::OwnerLaneSplat>(op))
+      continue;
+    if (prefix && (isa<memref::StoreOp>(op) ||
+                   (payload && isa<tensor::ExtractOp>(op))))
       continue;
     if (op.getNumRegions() || op.getNumResults() != 1 ||
         !getElementTypeOrSelf(op.getResult(0)).isIntOrIndexOrFloat() ||
@@ -418,6 +449,7 @@ void planOwnerStrips(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
   auto rows = ownerWidth(space);
   if (!rows)
     return;
+  proveDistinctMemberStores(fn, space);
   space.walk([&](scf::ForOp loop) {
     if (auto strip = classifyMemberStrip(fn, space, rows.getInt(), loop, p)) {
       // The arithmetic remains in the author's SCF for consumers that stage
