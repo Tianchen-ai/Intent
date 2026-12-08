@@ -229,6 +229,7 @@ struct UnrollOwnerLoop : OpRewritePattern<scf::ForOp> {
 
   LogicalResult matchAndRewrite(scf::ForOp loop, PatternRewriter &rewriter) const override {
     if (loop->hasAttr("block.member_strip") ||
+        loop->hasAttr("block.selection_capacity") ||
         loop->hasAttr("block.contribution_width") ||
         getConstantIntValue(loop.getLowerBound()) != 0 ||
         getConstantIntValue(loop.getStep()) != 1)

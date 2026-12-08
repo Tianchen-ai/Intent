@@ -72,11 +72,21 @@ OwnerStrip StripProjection::createRange(scf::ForOp source, Value lower,
 bool isOwnerStrip(Operation &op) {
   return isa<scf::ForOp>(op) &&
          (op.hasAttr("block.member_strip") ||
+          op.hasAttr("block.selection_capacity") ||
           op.hasAttr("block.contribution_width"));
 }
 
 LogicalResult OwnerTiles::projectStrip(scf::ForOp source, Values &env, Value mask) {
   llvm::SaveAndRestore<bool> fragments(blockFragments, true);
+  if (source->hasAttr("block.selection_capacity")) {
+    if (auto width = selectionStripWidth(source, rows))
+      return projectSelection(source, env, mask, width);
+    auto serial = serialLoop(source, env, mask);
+    for (auto [original, value] :
+         llvm::zip_equal(source.getResults(), serial))
+      env[original] = value;
+    return success();
+  }
   auto members = source->getAttrOfType<IntegerAttr>("block.member_strip");
   if (members && source.getNumResults() == 0 &&
       uniformRowPublication(source, env, mask))

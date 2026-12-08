@@ -109,8 +109,15 @@ struct OrderedSelectionInfo {
   mlir::Value candidateIdx;
   llvm::SmallPtrSet<mlir::Operation *, 32> chainOps;
 };
-inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
-                                       OrderedSelectionInfo *out = nullptr) {
+struct SelectionOrder {
+  enum class Domain { All, OrderedFloat };
+  Domain domain;
+  bool descending;
+};
+
+inline bool analyzeSelectionChain(mlir::scf::ForOp loop,
+                                  OrderedSelectionInfo *out,
+                                  std::optional<SelectionOrder> *order) {
   if (loop->hasAttr("kir.reassociate") ||
       !mlir::matchPattern(loop.getLowerBound(), mlir::m_Zero()) ||
       !mlir::matchPattern(loop.getStep(), mlir::m_One()) ||
@@ -224,12 +231,13 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
   chainOps.insert(idxCast);
   mlir::Value candVal0 = tv0, curVal = tv0, curIdx = ti0;
   bool stable = bool(cond0.getDefiningOp<mlir::arith::AndIOp>());
-  if (!stable && !tv0.getType().isF32()) return false;
+  if (!stable && (order || !tv0.getType().isF32())) return false;
   if (stable) {
     auto read = candVal0.getDefiningOp<mlir::memref::LoadOp>();
     llvm::APInt n;
     if (!read || !mlir::matchPattern(loop.getUpperBound(), mlir::m_ConstantInt(&n)) ||
-        n.getSExtValue() < 1 || n.getSExtValue() > 8192) return false;
+        n.getSExtValue() < 1 ||
+        n.getSExtValue() > (order ? INT32_MAX : 8192)) return false;
   }
   auto typedCmp = [&](mlir::Value v, llvm::StringRef opcode, mlir::Value a, mlir::Value b,
                       mlir::arith::CmpIPredicate ip, mlir::arith::CmpFPredicate fp) {
@@ -253,10 +261,12 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
   };
   using IP = mlir::arith::CmpIPredicate;
   using FP = mlir::arith::CmpFPredicate;
+  std::optional<SelectionOrder> commonOrder;
   for (unsigned t = 0; t < k; ++t) {
     mlir::Value ct = condOf(yield->getOperand(t));
     if (!ct) return false;
     mlir::Value greater = ct;
+    mlir::arith::CmpFOp equal;
     if (stable) {
       // candidate is live AND (slot is empty OR larger value OR earlier tie).
       auto live = ct.getDefiningOp<mlir::arith::AndIOp>();
@@ -271,8 +281,31 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
       for (auto *op : {live.getOperation(), win.getOperation(), prior.getOperation(), tie.getOperation()})
         chainOps.insert(op);
       greater = prior.getRhs();
+      equal = tie.getLhs().getDefiningOp<mlir::arith::CmpFOp>();
     }
-    if (!typedCmp(greater, "gt", curVal, iterArgs[t], IP::sgt, FP::OGT))
+    if (order) {
+      auto strict = greater.getDefiningOp<mlir::arith::CmpFOp>();
+      if (!strict || !equal ||
+          (strict.getPredicate() != FP::OGT && strict.getPredicate() != FP::OLT))
+        return false;
+      bool descending = strict.getPredicate() == FP::OGT;
+      if (!typedCmp(greater, descending ? "gt" : "lt", curVal, iterArgs[t],
+                    descending ? IP::sgt : IP::slt,
+                    descending ? FP::OGT : FP::OLT))
+        return false;
+      // Ordered comparison gives the same equivalence classes as ordered
+      // equality, including signed zeros. A unique index strictly orders each
+      // class. NaNs fall outside that domain unless both comparisons permit nnan.
+      auto nnan = mlir::arith::FastMathFlags::nnan;
+      auto domain = bitEnumContainsAll(strict.getFastmath(), nnan) &&
+                            bitEnumContainsAll(equal.getFastmath(), nnan)
+                        ? SelectionOrder::Domain::All
+                        : SelectionOrder::Domain::OrderedFloat;
+      if (commonOrder && commonOrder->descending != descending)
+        return false;
+      if (!commonOrder || domain == SelectionOrder::Domain::OrderedFloat)
+        commonOrder = SelectionOrder{domain, descending};
+    } else if (!typedCmp(greater, "gt", curVal, iterArgs[t], IP::sgt, FP::OGT))
       return false;
     mlir::Value tv, fv, ti, fi;
     mlir::Operation *opNv = nullptr, *opNi = nullptr;
@@ -354,7 +387,13 @@ inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
     out->candidateIdx = ti0;
     out->chainOps = std::move(chainOps);
   }
+  if (order)
+    *order = commonOrder;
   return true;
+}
+inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
+                                       OrderedSelectionInfo *out = nullptr) {
+  return analyzeSelectionChain(loop, out, nullptr);
 }
 inline bool panelFold(mlir::scf::ForOp loop, bool paired) {
   if (!(loop->hasAttr("kir.reassociate") ||

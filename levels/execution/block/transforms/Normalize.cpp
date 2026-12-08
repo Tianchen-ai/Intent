@@ -372,6 +372,13 @@ void registerRowTransforms(compilerinfra::Unit &u) {
   add("form-atomic-folds", "block@formed", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
     return intentdsl::block::formAtomicFolds(fn, p, true);
   }, {u.qualify("expose-fold-arithmetic")});
+  add("plan-selection-strips", "block@formed",
+      [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
+        if (auto *machine = p.services.get<intentdsl::block::OwnerMachine>();
+            machine && intentdsl::kir::orderedOwners(fn))
+          intentdsl::block::planSelectionStrips(fn.front().front(), *machine);
+        return success();
+      }, {u.qualify("plan-indexed-carries")});
   add("plan-indexed-carries", "block@formed", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
     intentdsl::block::planIndexedCarries(fn, p);
     return success();

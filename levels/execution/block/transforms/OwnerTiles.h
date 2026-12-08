@@ -24,6 +24,7 @@ struct OwnerTiles : Tiles {
   LogicalResult projectMap(ArrayRef<Operation *>, bool transfer, Values &, Value mask);
   LogicalResult projectScalarMap(ArrayRef<Operation *>, bool transfer, Values &, Value mask);
   LogicalResult projectStrip(scf::ForOp, Values &, Value mask);
+  LogicalResult projectSelection(scf::ForOp, Values &, Value mask, int64_t width);
   FailureOr<SmallVector<Value>> projectMemberPoints(
       StripProjection &, scf::ForOp, std::optional<ExtremeCarry>);
   FailureOr<SmallVector<Value>> projectPanelPoints(StripProjection &, scf::ForOp,

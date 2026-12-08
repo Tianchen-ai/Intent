@@ -498,6 +498,22 @@ void orderedCost(Unit &u) {
             bool hasPanelBucket = false;
             for (auto loop :
                  op->getRegion(0).front().getOps<mlir::scf::ForOp>()) {
+              if (loop->hasAttr("block.selection_capacity")) {
+                int64_t extent = *mlir::getConstantIntValue(loop.getUpperBound());
+                auto width = intentdsl::block::selectionStripWidth(loop, w);
+                double slots = loop.getNumRegionIterArgs() / 2;
+                if (width) {
+                  auto panels = llvm::divideCeil(extent, width);
+                  double rounds = slots * (1 + llvm::Log2_64(width));
+                  if (panels > 1)
+                    rounds += slots * (slots + 1) / 2;
+                  dependency *= panels * rounds;
+                  e.terms["selection_panels"] = {double(panels), "count"};
+                } else {
+                  dependency *= extent * slots;
+                }
+                continue;
+              }
               if (auto extent =
                       loop->getAttrOfType<mlir::IntegerAttr>("block.expanded_carry")) {
                 int64_t carryExtent = extent.getInt();

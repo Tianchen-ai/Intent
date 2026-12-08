@@ -4,6 +4,9 @@
 
 namespace compilerinfra { struct TargetProfile; }
 namespace intentdsl::block {
+struct OwnerMachine;
+void planSelectionStrips(mlir::Operation &, const OwnerMachine &);
+int64_t selectionStripWidth(mlir::scf::ForOp, int64_t owners);
 struct ExtremeCarry {
   unsigned value, index;
   bool maximum;
