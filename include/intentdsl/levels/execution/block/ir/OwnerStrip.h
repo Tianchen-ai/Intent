@@ -17,7 +17,10 @@ struct MemberStrip {
 int64_t memberStripWidth(mlir::scf::ForOp, mlir::Operation &space,
                          int64_t extent, int64_t ownerTile,
                          const compilerinfra::TargetProfile &);
-void alignOnlineReductions(mlir::Operation &);
+mlir::LogicalResult fuseOnlineOwnerStrips(mlir::Operation &);
+mlir::LogicalResult
+prepareOnlineOwnerStrips(mlir::Operation &, int64_t width,
+                         llvm::function_ref<bool(mlir::scf::ForOp)>);
 void planOwnerStrips(mlir::func::FuncOp, const compilerinfra::TargetProfile &);
 mlir::LogicalResult verifyOwnerStrips(mlir::func::FuncOp,
                                       const compilerinfra::TargetProfile &);

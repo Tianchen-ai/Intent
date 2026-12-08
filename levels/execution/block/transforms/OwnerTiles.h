@@ -36,24 +36,6 @@ struct OwnerTiles : Tiles {
   Value slice(Operation &old, ArrayRef<Value> coords, Value mask,
               Value stored = {});
   Value at(Value old, const Values &env);
-  struct OnlinePanelFusion {
-    scf::ForOp maxLoop;
-    Value scoreVal;
-    Value condVal;
-    Operation *subOp = nullptr;
-    Operation *mulOp = nullptr;
-    Value scaleVal;
-    Operation *expOp = nullptr;
-    Operation *guardOp = nullptr;
-    Value weightVal;
-    bool isExp2 = false;
-    arith::FastMathFlags maxFlags = arith::FastMathFlags::none;
-    arith::FastMathFlags subFlags = arith::FastMathFlags::none;
-    arith::FastMathFlags scaleFlags = arith::FastMathFlags::none;
-    arith::FastMathFlags expFlags = arith::FastMathFlags::none;
-    Value causalUpper;
-    bool causalInclusive = false;
-  };
   SmallVector<Value> tileMembers(scf::ForOp, const Values &, Value, MemberStrip);
   Value keyedFold(scf::ForOp loop, const Values &parent, Value mask);
   void triangularLoop(scf::ForOp loop, const TriangularRecurrenceInfo &tri,
@@ -75,9 +57,8 @@ struct OwnerTiles : Tiles {
   LogicalResult rewriteOwnerStrip(scf::ForOp, Values &, Value, Block::iterator &);
   SmallVector<Value> lowerBody(Block &body, Values env, Value mask);
   SmallVector<Value> serialLoop(scf::ForOp loop, const Values &env, Value mask);
-  SmallVector<Value> tileContribution(scf::ForOp loop, const Values &env, Value mask,
-                               const OnlinePanelFusion *online = nullptr);
+  SmallVector<Value> tileContribution(scf::ForOp loop, const Values &env,
+                                      Value mask);
   LogicalResult build();
 };
-std::optional<OwnerTiles::OnlinePanelFusion> proveRescaling(scf::ForOp, scf::ForOp);
 } // namespace intentdsl::block

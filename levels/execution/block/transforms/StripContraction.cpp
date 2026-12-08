@@ -95,11 +95,9 @@ Value replayDotUpdate(StripProjection &strip, Value acc, Value weights,
 struct ContractCarry : OpRewritePattern<arith::AddFOp> {
   ContractCarry(MLIRContext *ctx, StripProjection &strip, Operation *inputs,
                 const DenseMap<Operation *, StripDotInputs> &dots,
-                ValueRange carries, const Value &alpha,
-                arith::FastMathFlags scaleFlags, bool ordered)
+                ValueRange carries, bool ordered)
       : OpRewritePattern(ctx, 2), strip(strip), inputs(inputs), dots(dots),
-        carries(carries), alpha(alpha), scaleFlags(scaleFlags),
-        ordered(ordered) {}
+        carries(carries), ordered(ordered) {}
   LogicalResult matchAndRewrite(arith::AddFOp op,
                                 PatternRewriter &rw) const override {
     auto found = dots.find(op);
@@ -121,10 +119,6 @@ struct ContractCarry : OpRewritePattern<arith::AddFOp> {
     weights = t.castElement(weights, t.elem(values.getType()));
     auto carry = cast<BlockArgument>(op.getLhs());
     Value acc = carries[carry.getArgNumber() - 1];
-    if (alpha)
-      acc = b.create<arith::MulFOp>(
-          loc, acc, t.broadcast(alpha, acc.getType(), 0),
-          op.getFastmath() & scaleFlags);
     if (ordered) {
       strip.replace(op, replayDotUpdate(strip, acc, weights, values, op),
                     Axis::Owner, rw);
@@ -160,8 +154,6 @@ struct ContractCarry : OpRewritePattern<arith::AddFOp> {
   Operation *inputs;
   const DenseMap<Operation *, StripDotInputs> &dots;
   ValueRange carries;
-  const Value &alpha;
-  arith::FastMathFlags scaleFlags;
   bool ordered;
 };
 
@@ -241,10 +233,10 @@ void populateStripContractions(
     RewritePatternSet &patterns, StripProjection &strip, Operation *operands,
     const DenseMap<Operation *, StripDotInputs> &scores,
     const DenseMap<Operation *, StripDotInputs> &updates, ValueRange carries,
-    const Value &alpha, arith::FastMathFlags scaleFlags, bool ordered) {
+    bool ordered) {
   patterns.add<ContractLaneSum>(patterns.getContext(), strip, operands, scores);
   patterns.add<ContractCarry>(patterns.getContext(), strip, operands, updates,
-                              carries, alpha, scaleFlags, ordered);
+                              carries, ordered);
 }
 
 void orientSmallStripDots(OwnerTiles &tiles) {

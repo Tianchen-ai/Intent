@@ -1,5 +1,4 @@
 #include "StripContraction.h"
-#include "PanelProjection.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 using namespace mlir;
@@ -97,9 +96,9 @@ void guardMaskedDots(OwnerTiles &t, scf::ForOp loop) {
   }
 }
 } // namespace
-SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop, const Values &parent,
-                                         Value mask,
-                                         const OnlinePanelFusion *online) {
+SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop,
+                                                const Values &parent,
+                                                Value mask) {
   int64_t span =
       loop->getAttrOfType<IntegerAttr>("block.contribution_width").getInt();
   bool paired = space.hasAttr("block.pair_axis");
@@ -121,61 +120,11 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop, const Values &p
   projection.repairMaskedNaN = loop->hasAttr("block.repair_masked_nan");
   auto uniform = [&](Value v) { return asScalar(v, "min"); };
   Value width = integer(span), lo = uniform(lower), hi = asScalar(upper, "max");
-  if (online && online->causalUpper) {
-    Value maxBnd = asScalar(at(online->causalUpper, parent), "max");
-    Value under = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
-                                          maxBnd, hi);
-    Value cap = online->causalInclusive
-                    ? Value(b.create<arith::AddIOp>(loc, maxBnd, integer(1)))
-                    : maxBnd;
-    hi = select(under, cap, hi);
-  }
   Value start =
       full ? lo
            : Value(b.create<arith::MulIOp>(
                  loc, b.create<arith::FloorDivSIOp>(loc, lo, width), width));
   SmallVector<Value> init;
-  bool needLoopSeen =
-      online && online->condVal && !online->causalUpper;
-  bool onlineUseExp2 = false;
-  Value hoistedScaleRow, hoistedScaleTile;
-  if (online) {
-    auto mTy = shaped({rows}, b.getF32Type());
-    init.push_back(broadcast(scalar(-INFINITY), mTy));
-    if (needLoopSeen) {
-      auto seenTy = shaped({rows}, b.getI32Type());
-      init.push_back(
-          broadcast(b.create<arith::ConstantIntOp>(loc, 0, 32), seenTy));
-    }
-    onlineUseExp2 =
-        online->isExp2 ||
-        bitEnumContainsAll(online->expFlags, arith::FastMathFlags::afn);
-    if (online->scaleVal && loop.isDefinedOutsideOfLoop(online->scaleVal)) {
-      Value rawS = at(online->scaleVal, parent);
-      if (!online->isExp2 && onlineUseExp2) {
-        Value log2e =
-            broadcast(scalar(1.4426950408889634f), rawS.getType());
-        rawS = b.create<arith::MulFOp>(loc, rawS, log2e, online->expFlags);
-      }
-      hoistedScaleRow = broadcast(rawS, mTy);
-      if (paired) {
-        Axis sAx = isa<RankedTensorType>(rawS.getType()) ? Axis::Owner
-                                                         : Axis::Scalar;
-        hoistedScaleTile = projection.expand({rawS, sAx}, Axis::Both);
-      } else {
-        Value s1 = isa<RankedTensorType>(rawS.getType())
-                       ? (cast<RankedTensorType>(rawS.getType()).getRank() == 2
-                              ? op("drop_unit_owner", rawS,
-                                   shaped({cast<RankedTensorType>(rawS.getType())
-                                               .getDimSize(1)},
-                                          elem(rawS.getType())))
-                                    ->getResult(0)
-                              : asScalar(rawS, "min"))
-                       : rawS;
-        hoistedScaleTile = broadcast(s1, shaped({span}, b.getF32Type()));
-      }
-    }
-  }
   for (Value seed : loop.getInitArgs())
     init.push_back(broadcast(at(seed, parent), lifted(seed)));
   // Materialize the common SCF range using physical carry types.
@@ -193,6 +142,9 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop, const Values &p
   auto [l, points] = stripMineOwner(rw, range, span, counted ? hi : Value());
   l->setAttr(symbol("runtime_range"), b.getUnitAttr());
   l->setAttr("block.contribution_width", b.getI64IntegerAttr(span));
+  for (StringRef attr : {"kir.reassociate", "block.online_normalization"})
+    if (Attribute permission = loop->getAttr(attr))
+      l->setAttr(attr, permission);
   b.setInsertionPoint(points);
   Value base = points.getLowerBound();
   projection.base = base;
@@ -202,17 +154,6 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop, const Values &p
   Value live = projection.mask(Axis::Both);
   projection.placements[loop.getInductionVar()] = {token, Axis::Member};
   llvm::SmallPtrSet<Operation *, 16> folded;
-  Operation *onlineAnchor = nullptr;
-  Value onlineMNew, onlineSeenNew, onlineAlpha;
-  if (online) {
-    onlineAnchor = online->guardOp ? online->guardOp : online->expOp;
-    folded.insert(onlineAnchor);
-    folded.insert(online->subOp);
-    if (online->mulOp)
-      folded.insert(online->mulOp);
-    if (onlineAnchor != online->expOp)
-      folded.insert(online->expOp);
-  }
   llvm::SmallPtrSet<Operation *, 4> mmaProducts;
   auto yielded = loop.getBody()->getTerminator()->getOperands();
   for (Value r : yielded) {
@@ -274,7 +215,6 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop, const Values &p
     anchorsOp->insertOperands(n, v);
     return n;
   };
-  auto saved = [&](unsigned i) { return anchorsOp->getOperand(i); };
   DenseMap<Operation *, StripDotInputs> updates, dots;
   for (Value r : yielded) {
     Operation *comb = r.getDefiningOp();
@@ -290,148 +230,17 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop, const Values &p
       dots.try_emplace(&site,
                        StripDotInputs{hold(inputs.rows), hold(inputs.tokens)});
     }
-  unsigned score = 0, condition = 0;
-  if (online) {
-    score = hold(online->scoreVal);
-    if (online->condVal)
-      condition = hold(online->condVal);
-  }
-  if (onlineAnchor)
-    onlineAnchor->walk([&](Operation *op) {
-      if (op != onlineAnchor)
-        folded.insert(op);
-    });
   points.getRegion().takeBody(loop.getRegion());
   b.setInsertionPoint(points);
   projection.destination = points;
-  auto rescale = [&](Operation &old, PatternRewriter &rw) {
-    Value sTile =
-        paired ? projection.expand(projection.get(saved(score)), Axis::Both)
-               : projection.uniform(projection.get(saved(score))).value;
-    if (!isa<RankedTensorType>(sTile.getType()))
-      sTile = broadcast(sTile, shaped({span}, b.getF32Type()));
-    Value validMask;
-    if (online->condVal) {
-      Value cTile = paired ? projection.expand(projection.get(saved(condition)), Axis::Both)
-                 : projection.uniform(projection.get(saved(condition))).value;
-      validMask = broadcast(
-          cTile, cast<RankedTensorType>(sTile.getType()).clone(b.getI1Type()));
-    }
-    if (!full) {
-      Value domMask = paired ? live : any;
-      validMask = validMask
-                      ? Value(b.create<arith::AndIOp>(loc, validMask, domMask))
-                      : domMask;
-    }
-    Value negInfTile = broadcast(scalar(-INFINITY), sTile.getType());
-    Value sMasked = validMask ? select(validMask, sTile, negInfTile) : sTile;
-    Value mPrev = l.getRegionIterArgs()[0];
-    if (needLoopSeen) {
-      Value seenPrev = l.getRegionIterArgs()[1];
-      Value rowValid =
-          validMask ? broadcast(reduce(castElement(validMask, b.getI32Type()),
-                                       "max", paired ? 1 : 0),
-                                seenPrev.getType())
-                    : broadcast(b.create<arith::ConstantIntOp>(loc, 1, 32),
-                                seenPrev.getType());
-      onlineSeenNew = b.create<arith::OrIOp>(loc, seenPrev, rowValid);
-    }
-    Value mPanel = broadcast(reduce(sMasked, "max", paired ? 1 : 0),
-                             mPrev.getType());
-    onlineMNew =
-        b.create<arith::MaxNumFOp>(loc, mPrev, mPanel, online->maxFlags);
-    Value negInfRow = broadcast(scalar(-INFINITY), onlineMNew.getType());
-    Value zeroRow = broadcast(scalar(0.f), onlineMNew.getType());
-    Value prevNegInf = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OEQ,
-                                               mPrev, negInfRow);
-    Value allMasked = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OEQ,
-                                              onlineMNew, negInfRow);
-    Value mSafe = select(allMasked, zeroRow, onlineMNew);
-    Value mDiff = b.create<arith::SubFOp>(loc, mPrev, mSafe, online->subFlags);
-    if (hoistedScaleRow) {
-      mDiff = b.create<arith::MulFOp>(loc, mDiff, hoistedScaleRow,
-                                      online->scaleFlags);
-    } else if (online->scaleVal) {
-      Value sRow = broadcast(projection.get(online->scaleVal).value, mDiff.getType());
-      mDiff = b.create<arith::MulFOp>(loc, mDiff, sRow, online->scaleFlags);
-      if (!online->isExp2 && onlineUseExp2)
-        mDiff = b.create<arith::MulFOp>(
-            loc, mDiff, broadcast(scalar(1.4426950408889634f), mDiff.getType()),
-            online->expFlags);
-    } else if (!online->isExp2 && onlineUseExp2) {
-      mDiff = b.create<arith::MulFOp>(
-          loc, mDiff, broadcast(scalar(1.4426950408889634f), mDiff.getType()),
-          online->expFlags);
-    }
-    Value rawAlpha =
-        onlineUseExp2
-            ? Value(b.create<math::Exp2Op>(loc, mDiff, online->expFlags))
-            : Value(b.create<math::ExpOp>(loc, mDiff, online->expFlags));
-    onlineAlpha = select(prevNegInf, zeroRow, rawAlpha);
-    Value mSafeTile =
-        paired ? projection.expand({mSafe, Axis::Owner}, Axis::Both)
-               : broadcast(projection.uniform({mSafe, Axis::Owner}).value, sTile.getType());
-    Value sShift =
-        b.create<arith::SubFOp>(loc, sTile, mSafeTile, online->subFlags);
-    if (hoistedScaleTile) {
-      sShift = b.create<arith::MulFOp>(loc, sShift, hoistedScaleTile,
-                                       online->scaleFlags);
-    } else if (online->scaleVal) {
-      auto sFrag = projection.get(online->scaleVal);
-      Value sTileScale = paired
-                             ? projection.expand(sFrag, Axis::Both)
-                             : broadcast(projection.uniform(sFrag).value,
-                                         sShift.getType());
-      sShift = b.create<arith::MulFOp>(loc, sShift,
-                                       broadcast(sTileScale, sShift.getType()),
-                                       online->scaleFlags);
-      if (!online->isExp2 && onlineUseExp2)
-        sShift = b.create<arith::MulFOp>(
-            loc, sShift,
-            broadcast(scalar(1.4426950408889634f), sShift.getType()),
-            online->expFlags);
-    } else if (!online->isExp2 && onlineUseExp2) {
-      sShift = b.create<arith::MulFOp>(
-          loc, sShift, broadcast(scalar(1.4426950408889634f), sShift.getType()),
-          online->expFlags);
-    }
-    Value wRaw =
-        onlineUseExp2
-            ? Value(b.create<math::Exp2Op>(loc, sShift, online->expFlags))
-            : Value(b.create<math::ExpOp>(loc, sShift, online->expFlags));
-    Value zeroTile = broadcast(scalar(0.f), sTile.getType());
-    Value wTile = validMask ? select(validMask, wRaw, zeroTile) : wRaw;
-
-    projection.replace(&old, wTile, paired ? Axis::Both : Axis::Member, rw);
-    return success();
-  };
   RewritePatternSet patterns(fn.getContext());
   auto *ctx = fn.getContext();
   populateStripProjection(patterns, projection);
-  unsigned onlineHead = online ? (needLoopSeen ? 2u : 1u) : 0u;
-  auto accIterArgs = l.getRegionIterArgs().drop_front(onlineHead);
-  arith::FastMathFlags scaleFlags =
-      online ? online->subFlags | online->expFlags : arith::FastMathFlags::none;
+  auto accIterArgs = l.getRegionIterArgs();
   populateStripContractions(patterns, projection, anchorsOp, dots, updates,
-                            accIterArgs, onlineAlpha, scaleFlags,
-                            loop->hasAttr("block.ordered_members"));
-  auto guardedWeight = [&](scf::IfOp op, PatternRewriter &rw) {
-    return op == onlineAnchor ? rescale(*op, rw) : failure();
-  };
-  auto weight = [&](Operation *op, PatternRewriter &rw) {
-    return op == onlineAnchor ? rescale(*op, rw) : failure();
-  };
-  if (onlineAnchor) {
-    patterns.add<PanelProjection<scf::IfOp>>(ctx, 2, guardedWeight);
-    patterns.add<PanelElementwise>(ctx, weight);
-  }
+                            accIterArgs, loop->hasAttr("block.ordered_members"));
   walkAndApplyPatterns(points, FrozenRewritePatternSet(std::move(patterns)));
   SmallVector<Value> next;
-  if (online) {
-    next.push_back(onlineMNew);
-    if (needLoopSeen)
-      next.push_back(onlineSeenNew);
-  }
   for (auto [ret, carry] : llvm::zip_equal(yielded, accIterArgs)) {
     if (projection.placements.contains(ret)) {
       next.push_back(projection.get(ret).value);
@@ -440,10 +249,6 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop, const Values &p
     auto *comb = ret.getDefiningOp();
     auto combFlags = kir::getFastMathFlags(comb);
     Value acc = carry;
-    if (online)
-      acc = b.create<arith::MulFOp>(
-          loc, acc, broadcast(onlineAlpha, acc.getType(), 0),
-          combFlags & scaleFlags);
     auto rhs = comb->getOperand(1);
     auto rhsFragment = projection.get(rhs);
     auto x = paired ? projection.expand(rhsFragment, Axis::Both)
@@ -470,48 +275,6 @@ SmallVector<Value> OwnerTiles::tileContribution(scf::ForOp loop, const Values &p
   if (paired && fn->getAttrOfType<StringAttr>("kir.matmul_precision") != "high")
     guardMaskedDots(*this, l);
   b.setInsertionPointAfter(l);
-  if (!online)
-    return SmallVector<Value>(l.getResults());
-  Value finalM = l.getResult(0);
-  auto rowI64Ty = shaped({rows}, b.getI64Type());
-  auto rowI1Ty = shaped({rows}, b.getI1Type());
-  Value hasValid;
-  if (needLoopSeen) {
-    Value finalSeen = l.getResult(1);
-    Value zeroSeen = broadcast(b.create<arith::ConstantIntOp>(loc, 0, 32),
-                               finalSeen.getType());
-    hasValid = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, finalSeen,
-                                       zeroSeen);
-  } else {
-    Value loRow = broadcast(widen(lower), rowI64Ty);
-    Value hiRow = broadcast(widen(upper), rowI64Ty);
-    hasValid =
-        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, loRow, hiRow);
-    if (online->causalUpper) {
-      Value cuRow = broadcast(widen(at(online->causalUpper, parent)), rowI64Ty);
-      Value zeroI64 = broadcast(integer(0), rowI64Ty);
-      Value cuOk = b.create<arith::CmpIOp>(
-          loc,
-          online->causalInclusive ? arith::CmpIPredicate::sge
-                                  : arith::CmpIPredicate::sgt,
-          cuRow, zeroI64);
-      hasValid = b.create<arith::AndIOp>(loc, hasValid, cuOk);
-    }
-    hasValid = broadcast(hasValid, rowI1Ty);
-  }
-  Value negInfM = broadcast(scalar(-INFINITY), finalM.getType());
-  Value mIsNegInf =
-      b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OEQ, finalM, negInfM);
-  Value allValidNegInf = b.create<arith::AndIOp>(loc, hasValid, mIsNegInf);
-  SmallVector<Value> outs{finalM};
-  for (Value res : l.getResults().drop_front(onlineHead)) {
-    auto resTy = cast<RankedTensorType>(res.getType());
-    Value nanMask = resTy.getRank() == 2
-                        ? broadcast(allValidNegInf, resTy.clone(b.getI1Type()), 0)
-                        : allValidNegInf;
-    outs.push_back(b.create<arith::SelectOp>(
-        loc, nanMask, broadcast(scalar(NAN), resTy), res));
-  }
-  return outs;
+  return SmallVector<Value>(l.getResults());
 }
 } // namespace intentdsl::block

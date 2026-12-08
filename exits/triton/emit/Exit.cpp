@@ -2,6 +2,7 @@
 #include "intentdsl/levels/execution/block/ir/TileControl.h"
 #include "../capabilities/Target.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "intentdsl/levels/algorithm/kir/ir/ApproximateExp.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/exits/triton/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -746,6 +747,7 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
 void matrixIssues(Unit &);
 void addressOptimization(Unit &);
 void bind(Unit &unit) {
+  intentdsl::kir::registerApproximateExp(unit, "triton@callable");
   for (auto format : {"bf16", "f16", "fp8"})
     intentdsl::kir::registerDotSemantics(
         unit, "triton", format, "NVIDIA PTX matrix multiply-accumulate",

@@ -1,4 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
+#include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Matchers.h"
@@ -15,19 +16,46 @@ static int64_t dimAttr(Value view, StringRef key, unsigned axis) {
          : DenseI64ArrayAttr{};
   return dims && axis < dims.size() ? dims[axis] : -1;
 }
-static bool streamLoop(Operation &space, scf::ForOp loop,
-                       const LocalSupply &caps,
-                       SmallVectorImpl<Operation *> &sites) {
-  if (loop->getParentOp() != &space ||
-      !matchPattern(loop.getLowerBound(), m_Zero()) ||
-      !matchPattern(loop.getStep(), m_One()))
-    return false;
+static int64_t streamExtent(Operation &space, scf::ForOp loop,
+                            bool staticRange = false) {
+  if (!matchPattern(loop.getStep(), m_One()))
+    return 0;
+  if (auto panel = dyn_cast<scf::ForOp>(loop->getParentOp());
+      panel && panel->getParentOp() == &space) {
+    auto span = panel->getAttrOfType<IntegerAttr>("block.stream_panel_width");
+    if (!span || loop.getLowerBound() != panel.getInductionVar() ||
+        getConstantIntValue(panel.getStep()) != span.getInt())
+      return 0;
+    auto bound = loop.getUpperBound().getDefiningOp<arith::AddIOp>();
+    auto clipped = bound ? bound.getRhs().getDefiningOp<arith::MinUIOp>()
+                         : arith::MinUIOp();
+    auto remaining = clipped ? clipped.getLhs().getDefiningOp<arith::SubIOp>()
+                             : arith::SubIOp();
+    auto end = getConstantIntValue(panel.getUpperBound());
+    if (!bound || bound.getLhs() != loop.getLowerBound() || !remaining ||
+        remaining.getRhs() != loop.getLowerBound() || !end || *end % 64 ||
+        getConstantIntValue(remaining.getLhs()) != end ||
+        getConstantIntValue(clipped.getRhs()) != span.getInt())
+      return 0;
+    return span.getInt();
+  }
+  if (loop->getParentOp() != &space || !matchPattern(loop.getLowerBound(), m_Zero()))
+    return 0;
+  if (staticRange)
+    if (auto n = getConstantIntValue(loop.getUpperBound()))
+      return *n;
   auto dimOp = loop.getUpperBound().getDefiningOp<memref::DimOp>();
   if (!dimOp || !isa<BlockArgument>(dimOp.getSource()) ||
       !dimOp.getConstantIndex())
-    return false;
-  int64_t N =
-      dimAttr(dimOp.getSource(), "block.shape", *dimOp.getConstantIndex());
+    return 0;
+  return dimAttr(dimOp.getSource(), "block.shape", *dimOp.getConstantIndex());
+}
+
+static bool streamLoop(Operation &space, scf::ForOp loop,
+                       const LocalSupply &caps,
+                       SmallVectorImpl<Operation *> &sites,
+                       bool staticRange = false) {
+  int64_t N = streamExtent(space, loop, staticRange);
   if (N < 64 || N > 0x3fffffffLL || N % 64 != 0)
     return false;
 
@@ -337,9 +365,7 @@ bindCachedReads(func::FuncOp fn, ArrayRef<int64_t> cache,
     for (auto loop : bb.getOps<scf::ForOp>()) {
       if (!loop->hasAttr("dsa.vector_stream"))
         continue;
-      auto d = loop.getUpperBound().getDefiningOp<memref::DimOp>();
-      int64_t extent =
-          dimAttr(d.getSource(), "block.shape", *d.getConstantIndex());
+      int64_t extent = streamExtent(space, loop);
       if (extent > length)
         continue;
       loop.walk([&](memref::LoadOp ld) {
@@ -438,6 +464,33 @@ LogicalResult scheduleStreams(func::FuncOp fn,
   auto &bb = space.getRegion(0).front();
   auto &caps = *profile.services.get<LocalSupply>();
   Builder b(fn.getContext());
+  auto memberBytes =
+      space.getAttrOfType<IntegerAttr>("dsa.member_bytes").getInt();
+  auto slabBytes = space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
+  auto streamAttr = space.getAttrOfType<IntegerAttr>("dsa.stream_bytes");
+  auto defAttr = space.getAttrOfType<IntegerAttr>("dsa.deferred_bytes");
+  constexpr int64_t chunkOptions[] = {16384, 8192, 4096, 2048, 1024};
+  auto streamBytes = [](int64_t width) { return 11 * width * 4 + 128; };
+  if (install && !privateBytes) {
+    int64_t reserved = llvm::alignTo(memberBytes, 128) +
+                       llvm::alignTo(slabBytes, 128);
+    if (streamAttr)
+      reserved += llvm::alignTo(streamAttr.getInt(), 128);
+    if (defAttr)
+      reserved += llvm::alignTo(defAttr.getInt(), 128);
+    auto width = llvm::find_if(chunkOptions, [&](int64_t width) {
+      return reserved + streamBytes(width) <= std::min(caps.budget, caps.capacity);
+    });
+    if (width != std::end(chunkOptions)) {
+      auto canPlace = [&](scf::ForOp loop) {
+        SmallVector<Operation *> sites;
+        return streamLoop(space, loop, caps, sites, true);
+      };
+      if (failed(block::prepareOnlineOwnerStrips(space, *width, canPlace)) ||
+          failed(block::fuseOnlineOwnerStrips(space)))
+        return space.emitError("cannot form online stream panels");
+    }
+  }
   auto field = [&](Operation &op, StringRef key, Attribute v) {
     if (install && v)
       op.setAttr(key, v);
@@ -456,11 +509,6 @@ LogicalResult scheduleStreams(func::FuncOp fn,
   });
   if (check.wasInterrupted())
     return space.emitError("invalid stream vectorization layout");
-  auto memberBytes =
-      space.getAttrOfType<IntegerAttr>("dsa.member_bytes").getInt();
-  auto slabBytes = space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
-  auto streamAttr = space.getAttrOfType<IntegerAttr>("dsa.stream_bytes");
-  auto defAttr = space.getAttrOfType<IntegerAttr>("dsa.deferred_bytes");
   bool needsReduce = false;
   bool wantsVecPool = false;
   space.walk([&](Operation *op) {
@@ -472,17 +520,12 @@ LogicalResult scheduleStreams(func::FuncOp fn,
     }
   });
   int64_t maxVecN = 0;
-  for (Operation &topOp : bb.without_terminator()) {
-    if (auto lOp = dyn_cast<scf::ForOp>(topOp)) {
-      if (!privateBytes && lOp->hasAttr("dsa.vector_stream")) {
-        wantsVecPool = true;
-        auto dOp = lOp.getUpperBound().getDefiningOp<memref::DimOp>();
-        int64_t lN =
-            dimAttr(dOp.getSource(), "block.shape", *dOp.getConstantIndex());
-        maxVecN = std::max(maxVecN, lN);
-      }
+  space.walk([&](scf::ForOp loop) {
+    if (!privateBytes && loop->hasAttr("dsa.vector_stream")) {
+      wantsVecPool = true;
+      maxVecN = std::max(maxVecN, streamExtent(space, loop));
     }
-  }
+  });
   int64_t usedNram = privateBytes;
   if (needsReduce)
     usedNram += 256;
@@ -558,9 +601,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
           if (auto lOp = dyn_cast<scf::ForOp>(topOp)) {
             if (!lOp->hasAttr("dsa.vector_stream"))
               continue;
-            auto dOp = lOp.getUpperBound().getDefiningOp<memref::DimOp>();
-            int64_t lN = dimAttr(dOp.getSource(), "block.shape",
-                                 *dOp.getConstantIndex());
+            int64_t lN = streamExtent(space, lOp);
             for (Operation &bop : lOp.getBody()->without_terminator()) {
               if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
                 int64_t rnk =
@@ -627,12 +668,11 @@ LogicalResult scheduleStreams(func::FuncOp fn,
       llvm::consumeError(abiParsed.takeError());
     }
 
-    for (int64_t candChunk : {int64_t(16384), int64_t(8192), int64_t(4096),
-                              int64_t(2048), int64_t(1024)}) {
+    for (int64_t candChunk : chunkOptions) {
       int64_t effChunk =
           maxVecN > 0 ? std::min<int64_t>(candChunk, llvm::alignTo(maxVecN, 64))
                       : candChunk;
-      int64_t pBytes = std::max<int64_t>(11 * effChunk * 4 + 128, staging);
+      int64_t pBytes = std::max(streamBytes(effChunk), staging);
       if (usedNram + llvm::alignTo(pBytes, 128) <= limit) {
         chunk = effChunk;
         poolBytes = pBytes;
@@ -659,8 +699,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
   auto tiles = space.walk([&](scf::ForOp loop) {
     DenseI64ArrayAttr tile;
     if (poolBytes && loop->hasAttr("dsa.vector_stream")) {
-      auto dim = loop.getUpperBound().getDefiningOp<memref::DimOp>();
-      auto n = dimAttr(dim.getSource(), "block.shape", *dim.getConstantIndex());
+      auto n = streamExtent(space, loop);
       tile = b.getDenseI64ArrayAttr({n, std::min(n, chunk)});
       int64_t next = 0;
       for (Operation *op : scheduled[loop]) {

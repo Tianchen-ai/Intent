@@ -4,6 +4,7 @@
 #include "../transforms/NarrowAddress.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 
+#include "intentdsl/levels/algorithm/kir/ir/ApproximateExp.h"
 #include "compilerinfra/Assembly.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -1760,6 +1761,7 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
 } // namespace
 void matrixIssues(Unit &);
 void bind(Unit &unit) {
+  intentdsl::kir::registerApproximateExp(unit, "cutile@callable");
   for (auto format : {"bf16", "f16", "fp8"})
     intentdsl::kir::registerDotSemantics(
         unit, "cutile", format, "NVIDIA PTX matrix multiply-accumulate",

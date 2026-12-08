@@ -389,7 +389,6 @@ void registerRowTransforms(compilerinfra::Unit &u) {
           if (lo && hi && (__int128(hi->hi) - lo->lo) > span.getInt())
             loop->setAttr("block.online_normalization", UnitAttr::get(fn.getContext()));
         }
-        intentdsl::block::alignOnlineReductions(space);
       }
     } else if (!intentdsl::kir::matrixDomain(fn)) {
       formOnlineReductions(fn, p);

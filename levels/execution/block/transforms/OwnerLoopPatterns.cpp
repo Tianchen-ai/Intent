@@ -31,29 +31,6 @@ struct LoopProjection {
     rw.replaceOp(loop, bridges);
   }
 };
-struct OnlinePair : OpRewritePattern<scf::ForOp> {
-  OnlinePair(MLIRContext *ctx, LoopProjection &p)
-      : OpRewritePattern(ctx, 3), p(p) {}
-  LogicalResult matchAndRewrite(scf::ForOp peak,
-                                PatternRewriter &rw) const override {
-    if (!peak->hasAttr("block.online_normalization"))
-      return failure();
-    auto sum = dyn_cast_or_null<scf::ForOp>(peak->getNextNode());
-    if (!sum)
-      return failure();
-    auto proof = proveRescaling(peak, sum);
-    if (!proof)
-      return rw.notifyMatchFailure(
-          peak, "no replayable peak and dependent exponential sum with "
-                "reassociation permission");
-    auto fused = p.tiles.tileContribution(sum, p.env, p.mask, &*proof);
-    p.resume = std::next(sum->getIterator());
-    p.publish(sum, ValueRange(fused).drop_front(), rw);
-    p.publish(peak, ValueRange(fused).take_front(), rw);
-    return success();
-  }
-  LoopProjection &p;
-};
 struct PanelStrip : OpRewritePattern<scf::ForOp> {
   PanelStrip(MLIRContext *ctx, LoopProjection &p)
       : OpRewritePattern(ctx, 2), p(p) {}
@@ -100,8 +77,7 @@ LogicalResult OwnerTiles::rewriteOwnerStrip(scf::ForOp source, Values &env,
   auto root = replay ? cast<scf::ForOp>(rw.clone(*source)) : source;
   LoopProjection projection{*this, env, mask, resume, {}};
   RewritePatternSet rules(fn.getContext());
-  rules.add<OnlinePair, PanelStrip, MemberStripPattern>(fn.getContext(),
-                                                        projection);
+  rules.add<PanelStrip, MemberStripPattern>(fn.getContext(), projection);
   FrozenRewritePatternSet frozen(std::move(rules));
   PatternApplicator apply(frozen);
   apply.applyDefaultCostModel();

@@ -1,335 +1,517 @@
-#include "OwnerTiles.h"
-#include "compilerinfra/Proofs.h"
-#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
-#include "mlir/Analysis/SliceAnalysis.h"
+#include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
+#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
+#include "intentdsl/levels/execution/block/ir/RegisterTiles.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OnlineNormalization.h"
+#include "mlir/Bytecode/BytecodeOpInterface.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Transforms/CSE.h"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace intentdsl::block {
-std::optional<OwnerTiles::OnlinePanelFusion>
-proveRescaling(scf::ForOp maxLoop, scf::ForOp sumLoop) {
-  auto fn = maxLoop->getParentOfType<func::FuncOp>();
-  if (fn->hasAttr("kir.strict_numerics") ||
-      fn->getAttrOfType<StringAttr>("kir.normalization") != "online-eligible")
-    return std::nullopt;
-  if (!maxLoop->hasAttr("block.online_normalization") ||
-      !sumLoop->hasAttr("block.online_normalization") ||
-      !maxLoop->hasAttr("kir.reassociate") ||
-      !sumLoop->hasAttr("kir.reassociate") ||
-      maxLoop->getAttr("block.contribution_width") !=
-          sumLoop->getAttr("block.contribution_width") ||
-      maxLoop->hasAttr("block.uniform_tokens") !=
-          sumLoop->hasAttr("block.uniform_tokens") ||
-      maxLoop->hasAttr("block.full_panels") !=
-          sumLoop->hasAttr("block.full_panels") ||
-      maxLoop->hasAttr("block.counted_panels") !=
-          sumLoop->hasAttr("block.counted_panels"))
-    return std::nullopt;
-  auto sameBound = [](Value a, Value b) {
-    if (a == b)
-      return true;
-    if (auto c1 = a.getDefiningOp<arith::ConstantOp>(),
-        c2 = b.getDefiningOp<arith::ConstantOp>();
-        c1 && c2)
-      return c1.getValue() == c2.getValue();
-    auto d1 = a.getDefiningOp<memref::DimOp>(),
-         d2 = b.getDefiningOp<memref::DimOp>();
-    return d1 && d2 && d1.getSource() == d2.getSource() &&
-           d1.getConstantIndex() &&
-           d1.getConstantIndex() == d2.getConstantIndex();
-  };
-  if (!sameBound(maxLoop.getLowerBound(), sumLoop.getLowerBound()) ||
-      !sameBound(maxLoop.getUpperBound(), sumLoop.getUpperBound()) ||
-      !sameBound(maxLoop.getStep(), sumLoop.getStep()))
-    return std::nullopt;
-  auto floatIs = [](Value v, llvm::function_ref<bool(const APFloat &)> pred) {
-    auto c = v ? v.getDefiningOp<arith::ConstantOp>() : arith::ConstantOp();
-    auto f = c ? dyn_cast<FloatAttr>(c.getValue()) : FloatAttr();
-    return f && f.getType().isF32() && pred(f.getValue());
-  };
-  auto isNegInf = [&](Value v) {
-    return floatIs(
-        v, [](const APFloat &x) { return x.isInfinity() && x.isNegative(); });
-  };
-  auto isPosZero = [&](Value v) {
-    return floatIs(
-        v, [](const APFloat &x) { return x.isZero() && !x.isNegative(); });
-  };
-  if (maxLoop.getNumResults() != 1 || !isNegInf(maxLoop.getInitArgs()[0]) ||
-      sumLoop.getNumResults() == 0)
-    return std::nullopt;
-  Value maxY = maxLoop.getBody()->getTerminator()->getOperand(0);
-  auto maxComb = maxY.getDefiningOp<arith::MaxNumFOp>();
-  if (!maxComb || maxComb.getLhs() != maxLoop.getRegionIterArgs()[0] ||
-      !intentdsl::kir::hasFastMath(maxComb, arith::FastMathFlags::reassoc))
-    return std::nullopt;
-  Value maxCand = maxComb.getRhs();
-  Value score1 = maxCand, cond1;
-  if (auto br1 = maxCand.getDefiningOp<scf::IfOp>()) {
-    if (br1.getNumResults() != 1 || br1.getElseRegion().empty() ||
-        !br1.thenBlock()->without_terminator().empty() ||
-        !isNegInf(br1.elseBlock()->getTerminator()->getOperand(0)))
-      return std::nullopt;
-    cond1 = br1.getCondition();
-    score1 = br1.thenBlock()->getTerminator()->getOperand(0);
-  } else if (auto sel1 = maxCand.getDefiningOp<arith::SelectOp>()) {
-    if (!isNegInf(sel1.getFalseValue()))
-      return std::nullopt;
-    cond1 = sel1.getCondition();
-    score1 = sel1.getTrueValue();
-  }
-  if (!score1.getType().isF32())
-    return std::nullopt;
-  for (Value initV : sumLoop.getInitArgs()) {
-    if (isPosZero(initV))
-      continue;
-    auto *sp = initV.getDefiningOp();
-    if (!isa_and_nonnull<kir::OwnerLaneSplat>(sp) ||
-        !isPosZero(sp->getOperand(0)))
-      return std::nullopt;
-  }
-  bool paired = sumLoop->getParentOp()->hasAttr("block.pair_axis");
-  Value wVal;
-  llvm::SmallPtrSet<Operation *, 8> allowedWUsers;
-  for (auto [idx, y] :
-       llvm::enumerate(sumLoop.getBody()->getTerminator()->getOperands())) {
-    auto add = y.getDefiningOp<arith::AddFOp>();
-    if (!add || add.getLhs() != sumLoop.getRegionIterArgs()[idx] ||
-        !intentdsl::kir::hasFastMath(add, arith::FastMathFlags::reassoc))
-      return std::nullopt;
-    Value rhs = add.getRhs();
-    if (!isa<ShapedType>(rhs.getType())) {
-      if (!rhs.getType().isF32() || (wVal && wVal != rhs))
-        return std::nullopt;
-      wVal = rhs;
-      allowedWUsers.insert(add);
-    } else if (paired && add->hasAttr("block.masked_dot_update")) {
-      auto accOps = intentdsl::block::tileAccumulate(rhs, sumLoop);
-      if (!accOps)
-        return std::nullopt;
-      auto tr = accOps->weights.getDefiningOp<arith::TruncFOp>();
-      if (!tr || !accOps->weights.hasOneUse())
-        return std::nullopt;
-      allowedWUsers.insert(tr);
-      Value wSrc = tr.getIn();
-      if (wVal && wVal != wSrc)
-        return std::nullopt;
-      wVal = wSrc;
-    } else if (!paired) {
-      auto mul = rhs.getDefiningOp<arith::MulFOp>();
-      if (!mul || !rhs.hasOneUse())
-        return std::nullopt;
-      Value foundW;
-      for (int s : {0, 1}) {
-        auto *sp = mul->getOperand(s).getDefiningOp();
-        if (!sp || sp->getName().stripDialect() != "lane_splat" ||
-            !mul->getOperand(s).hasOneUse())
-          continue;
-        Value ws = sp->getOperand(0);
-        if (auto ext = ws.getDefiningOp<arith::ExtFOp>();
-            ext && ws.hasOneUse()) {
-          if (auto tr = ext.getIn().getDefiningOp<arith::TruncFOp>();
-              tr && ext.getIn().hasOneUse()) {
-            allowedWUsers.insert(tr);
-            foundW = tr.getIn();
-            break;
-          }
-        }
-        allowedWUsers.insert(sp);
-        foundW = ws;
-        break;
-      }
-      if (!foundW || (wVal && wVal != foundW))
-        return std::nullopt;
-      wVal = foundW;
-    } else {
-      return std::nullopt;
-    }
-  }
-  if (!wVal || !wVal.getType().isF32())
-    return std::nullopt;
-  for (Operation *u : wVal.getUsers())
-    if (!allowedWUsers.contains(u))
-      return std::nullopt;
-  Value peakRes = maxLoop.getResult(0);
-  Operation *guardOp = nullptr;
-  Value expOut = wVal, cond2;
-  if (auto br2 = wVal.getDefiningOp<scf::IfOp>()) {
-    if (!cond1 || br2.getNumResults() != 1 || br2.getElseRegion().empty() ||
-        !isPosZero(br2.elseBlock()->getTerminator()->getOperand(0)))
-      return std::nullopt;
-    cond2 = br2.getCondition();
-    expOut = br2.thenBlock()->getTerminator()->getOperand(0);
-    guardOp = br2;
-    for (Operation &inner : br2.thenBlock()->without_terminator()) {
-      Operation *eDef = expOut.getDefiningOp();
-      Operation *argDef = eDef && eDef->getNumOperands() > 0
-                              ? eDef->getOperand(0).getDefiningOp()
-                              : nullptr;
-      bool isAllowedSub = false;
-      if (argDef) {
-        for (Value v : argDef->getOperands())
-          if (v.getDefiningOp() == &inner)
-            isAllowedSub = true;
-      }
-      if (&inner != eDef && &inner != argDef && !isAllowedSub)
-        return std::nullopt;
-    }
-  } else if (auto sel2 = wVal.getDefiningOp<arith::SelectOp>()) {
-    if (!cond1 || !isPosZero(sel2.getFalseValue()))
-      return std::nullopt;
-    cond2 = sel2.getCondition();
-    expOut = sel2.getTrueValue();
-    guardOp = sel2;
-  } else if (cond1) {
-    return std::nullopt;
-  }
-  Operation *expOp = expOut.getDefiningOp();
-  if (!expOp || !isa<math::ExpOp, math::Exp2Op>(expOp) ||
-      (guardOp && !expOut.hasOneUse()))
-    return std::nullopt;
-  Value expArg = expOp->getOperand(0);
-  if (!expArg.hasOneUse())
-    return std::nullopt;
-  Operation *mulOp = nullptr;
-  Value scaleVal;
-  arith::FastMathFlags scaleFlags = arith::FastMathFlags::none;
-  if (auto m = expArg.getDefiningOp<arith::MulFOp>()) {
-    for (int side : {0, 1}) {
-      Value candSub = m->getOperand(side);
-      Value other = m->getOperand(1 - side);
-      if (candSub.getDefiningOp<arith::SubFOp>() && candSub.hasOneUse() &&
-          sumLoop.isDefinedOutsideOfLoop(other) && other.getType().isF32()) {
-        mulOp = m;
-        expArg = candSub;
-        scaleVal = other;
-        scaleFlags = intentdsl::kir::getFastMathFlags(m);
-        break;
-      }
-    }
-  }
-  auto subOp = expArg.getDefiningOp<arith::SubFOp>();
-  if (!subOp || !expArg.hasOneUse() || subOp.getRhs() != peakRes)
-    return std::nullopt;
-  Value score2 = subOp.getLhs();
-  if (guardOp && score2.getDefiningOp() &&
-      guardOp->isProperAncestor(score2.getDefiningOp()))
-    return std::nullopt;
-  for (OpOperand &use : peakRes.getUses())
-    if (sumLoop->isProperAncestor(use.getOwner()) && use.getOwner() != subOp)
-      return std::nullopt;
-  llvm::DenseMap<std::pair<Value, Value>, bool> memo;
-  std::function<bool(Value, Value)> sameVal = [&](Value a, Value b) -> bool {
-    if (a.getType() != b.getType())
-      return false;
-    if (auto it = memo.find({a, b}); it != memo.end())
-      return it->second;
-    bool ok = false;
-    if (a == maxLoop.getInductionVar() || b == sumLoop.getInductionVar()) {
-      ok = (a == maxLoop.getInductionVar() && b == sumLoop.getInductionVar());
-    } else if (maxLoop.isDefinedOutsideOfLoop(a) &&
-               sumLoop.isDefinedOutsideOfLoop(b)) {
-      ok = sameBound(a, b);
-    } else {
-      Operation *da = a.getDefiningOp(), *db = b.getDefiningOp();
-      if (da && db && da->getBlock() == maxLoop.getBody() &&
-          db->getBlock() == sumLoop.getBody() &&
-          da->getName() == db->getName() &&
-          da->getResultTypes() == db->getResultTypes() &&
-          da->getNumOperands() == db->getNumOperands() &&
-          da->getNumRegions() == 0 &&
-          da->getAttrDictionary() == db->getAttrDictionary() &&
-          cast<OpResult>(a).getResultNumber() ==
-              cast<OpResult>(b).getResultNumber()) {
-        ok = true;
-        for (unsigned i = 0; i < da->getNumOperands() && ok; ++i)
-          ok = sameVal(da->getOperand(i), db->getOperand(i));
-      }
-    }
-    memo[{a, b}] = ok;
-    return ok;
-  };
-  if (!sameVal(score1, score2) || (cond1 && !sameVal(cond1, cond2)))
-    return std::nullopt;
-  // Prove via CompilerInfra's value-replay proof that no memory effect in
-  // maxLoop, between maxLoop and sumLoop, or in sumLoop can clobber or alias
-  // the memory locations read by maxLoop.
-  SmallVector<Value, 4> readViews;
-  llvm::SmallDenseSet<Value, 4> seenViews;
-  bool pureReads = true;
-  maxLoop.walk([&](Operation *inst) {
-    if (inst == maxLoop.getOperation())
-      return WalkResult::advance();
-    auto mem = dyn_cast<MemoryEffectOpInterface>(inst);
-    if (!mem) {
-      if (inst->getNumRegions() > 0 &&
-          inst->hasTrait<OpTrait::HasRecursiveMemoryEffects>())
-        return WalkResult::advance();
-      pureReads = false;
-      return WalkResult::interrupt();
-    }
-    SmallVector<MemoryEffects::EffectInstance, 4> effects;
-    mem.getEffects(effects);
-    for (const auto &eff : effects) {
-      if (isa<MemoryEffects::Write, MemoryEffects::Allocate,
-              MemoryEffects::Free>(eff.getEffect())) {
-        pureReads = false;
-        return WalkResult::interrupt();
-      }
-      if (isa<MemoryEffects::Read>(eff.getEffect())) {
-        Value v = eff.getValue();
-        if (!v) {
-          pureReads = false;
-          return WalkResult::interrupt();
-        }
-        if (seenViews.insert(v).second)
-          readViews.push_back(v);
-      }
-    }
-    return WalkResult::advance();
-  });
-  if (!pureReads ||
-      (!readViews.empty() &&
-       !compilerinfra::proveValueReplay(maxLoop, sumLoop, readViews).proven))
-    return std::nullopt;
-  bool causalInclusive = false;
-  Value causalUpper = causalMaskOwner(sumLoop, &causalInclusive);
-  return OwnerTiles::OnlinePanelFusion{
-      maxLoop,
-      score2,
-      cond2,
-      subOp,
-      mulOp,
-      scaleVal,
-      expOp,
-      guardOp,
-      wVal,
-      isa<math::Exp2Op>(expOp),
-      intentdsl::kir::getFastMathFlags(maxComb),
-      intentdsl::kir::getFastMathFlags(subOp),
-      scaleFlags,
-      intentdsl::kir::getFastMathFlags(expOp),
-      causalUpper,
-      causalInclusive};
+using namespace mlir;
+namespace {
+bool sameValue(Value a, Value b) {
+  if (a == b)
+    return true;
+  if (!a || !b)
+    return false;
+  auto *x = a.getDefiningOp();
+  auto *y = b.getDefiningOp();
+  if (!x || !y || !isPure(x) || !isPure(y) || x->getNumRegions() ||
+      y->getNumRegions() || cast<OpResult>(a).getResultNumber() !=
+                               cast<OpResult>(b).getResultNumber())
+    return false;
+  return OperationEquivalence::isEquivalentTo(
+      x, y, [](Value lhs, Value rhs) { return success(sameValue(lhs, rhs)); },
+      nullptr, OperationEquivalence::IgnoreLocations);
 }
 
-void alignOnlineReductions(Operation &owners) {
-  for (auto peak : owners.getRegion(0).front().getOps<scf::ForOp>()) {
-    if (!peak->hasAttr("block.online_normalization"))
-      continue;
-    auto *next = peak->getNextNode();
-    SmallVector<Operation *> gap;
-    while (next && !isa<scf::ForOp>(next) &&
-           !next->hasTrait<OpTrait::IsTerminator>() && isPure(next) &&
-           !next->getNumRegions() &&
-           llvm::none_of(next->getOperands(),
-                         [&](Value v) { return v.getDefiningOp() == peak; })) {
-      gap.push_back(next);
-      next = next->getNextNode();
-    }
-    auto sum = dyn_cast_or_null<scf::ForOp>(next);
-    if (!sum || !proveRescaling(peak, sum))
-      continue;
-    for (auto *op : gap)
-      op->moveBefore(peak);
+Value unbroadcast(Value v) {
+  while (auto op = v.getDefiningOp<iblock::TileBroadcast>())
+    v = op.getValue();
+  return v;
+}
+
+bool isFloatConstant(Value v, llvm::function_ref<bool(const APFloat &)> pred) {
+  auto c = unbroadcast(v).getDefiningOp<arith::ConstantOp>();
+  if (!c)
+    return false;
+  if (auto attr = dyn_cast<FloatAttr>(c.getValue()))
+    return pred(attr.getValue());
+  if (auto attr = dyn_cast<DenseFPElementsAttr>(c.getValue());
+      attr && attr.isSplat())
+    return pred(attr.getSplatValue<APFloat>());
+  return false;
+}
+
+bool isZero(Value v) {
+  return isFloatConstant(v, [](const APFloat &f) { return f.isZero(); });
+}
+bool isNegInf(Value v) {
+  return isFloatConstant(v, [](const APFloat &f) {
+    return f.isInfinity() && f.isNegative();
+  });
+}
+
+Value reductionTerm(scf::ForOp loop, unsigned i,
+                    SmallVectorImpl<Operation *> &combiners) {
+  Value term = matchReduction(loop.getRegionIterArgs(), i, combiners);
+  return combiners.size() == 1 ? term : Value();
+}
+
+bool reorderable(scf::ForOp loop, Operation *combine) {
+  return loop->hasAttr("kir.reassociate") ||
+         kir::hasFastMath(combine, arith::FastMathFlags::reassoc);
+}
+
+bool replayable(scf::ForOp loop) {
+  return !loop.walk([](Operation *op) {
+    if (op->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
+        isMemoryEffectFree(op))
+      return WalkResult::advance();
+    auto memory = dyn_cast<MemoryEffectOpInterface>(op);
+    if (!memory)
+      return WalkResult::interrupt();
+    SmallVector<MemoryEffects::EffectInstance> effects;
+    memory.getEffects(effects);
+    return llvm::all_of(effects, [](auto &effect) {
+      return isa<MemoryEffects::Read>(effect.getEffect());
+    }) ? WalkResult::advance() : WalkResult::interrupt();
+  }).wasInterrupted();
+}
+
+struct Exponent {
+  Operation *op;
+  Value scale;
+  arith::FastMathFlags subFlags;
+  arith::FastMathFlags mulFlags;
+};
+
+// These shapes only expose the existing center along independent lanes.
+bool isCenterView(Operation *op) {
+  if (isa<iblock::TileBroadcast>(op))
+    return true;
+  if (auto r = dyn_cast<iblock::TileReduce>(op)) {
+    auto ty = cast<RankedTensorType>(r.getFragment().getType());
+    return ty.getDimSize(r.getAxis()) == 1;
   }
+  return false;
+}
+
+struct MassProof {
+  scf::ForOp loop;
+  DenseSet<Value> exponentials;
+  SmallVector<Operation *> centerViews;
+  std::optional<Exponent> exponent;
+  DenseSet<Value> centerValues;
+
+  explicit MassProof(scf::ForOp loop) : loop(loop) {}
+
+  bool findExponentials(Value v, bool shifted = false, Value scale = {},
+                        arith::FastMathFlags subFlags = {},
+                        arith::FastMathFlags mulFlags = {}) {
+    bool found = false;
+    for (OpOperand &use : v.getUses()) {
+      Operation *op = use.getOwner();
+      if (!loop->isProperAncestor(op)) {
+        auto *ancestor = loop->getBlock()->findAncestorOpInBlock(*op);
+        if (ancestor && loop->isBeforeInBlock(ancestor))
+          continue;
+        if (shifted || !ancestor || !isCenterView(op))
+          return false;
+        centerViews.push_back(op);
+      }
+      if (!shifted) {
+        if (isCenterView(op)) {
+          centerValues.insert(op->getResult(0));
+          if (!findExponentials(op->getResult(0)))
+            return false;
+        } else if (auto sub = dyn_cast<arith::SubFOp>(op);
+                   sub && sub.getRhs() == v && sub.getLhs() != v) {
+          if (!findExponentials(sub, true, {}, sub.getFastmath()))
+            return false;
+        } else {
+          return false;
+        }
+      } else if (auto mul = dyn_cast<arith::MulFOp>(op); mul && !scale) {
+        Value other = unbroadcast(use.getOperandNumber() == 0 ? mul.getRhs()
+                                                             : mul.getLhs());
+        if (!loop.isDefinedOutsideOfLoop(other) || centerValues.contains(other) ||
+            !findExponentials(mul, true, other, subFlags, mul.getFastmath()))
+          return false;
+      } else if (isa<math::ExpOp, math::Exp2Op>(op)) {
+        if (exponent && (op->getName() != exponent->op->getName() ||
+                         !sameValue(scale, exponent->scale) ||
+                         subFlags != exponent->subFlags ||
+                         mulFlags != exponent->mulFlags ||
+                         kir::getFastMathFlags(op) !=
+                             kir::getFastMathFlags(exponent->op)))
+          return false;
+        exponent = Exponent{op, scale, subFlags, mulFlags};
+        exponentials.insert(op->getResult(0));
+      } else {
+        return false;
+      }
+      found = true;
+    }
+    return found;
+  }
+
+  bool independent(Value v) const {
+    if (exponentials.contains(v) || centerValues.contains(v))
+      return false;
+    auto *op = v.getDefiningOp();
+    if (!op || !loop->isProperAncestor(op))
+      return true;
+    return op->getNumRegions() == 0 &&
+           llvm::all_of(op->getOperands(),
+                        [&](Value operand) { return independent(operand); });
+  }
+
+  // Return the unique dependent input of a linear operation.
+  Value input(Value v) const {
+    auto *op = v.getDefiningOp();
+    if (!op || !loop->isProperAncestor(op))
+      return {};
+    if (isa<iblock::TileBroadcast, arith::ExtFOp, arith::TruncFOp>(op))
+      return op->getOperand(0);
+    if (auto reduce = dyn_cast<iblock::TileReduce>(op);
+        reduce && reduce.getAlgebra() == "sum")
+      return reduce.getFragment();
+    if (auto sel = dyn_cast<arith::SelectOp>(op); sel &&
+        independent(sel.getCondition())) {
+      if (isZero(sel.getFalseValue()))
+        return sel.getTrueValue();
+      if (isZero(sel.getTrueValue()))
+        return sel.getFalseValue();
+    }
+    if (isa<arith::MulFOp>(op) ||
+        (isa<iblock::TileDot>(op) && !cast<iblock::TileDot>(op).getAcc())) {
+      if (independent(op->getOperand(0)))
+        return op->getOperand(1);
+      if (independent(op->getOperand(1)))
+        return op->getOperand(0);
+    }
+    return {};
+  }
+
+  bool linear(Value v) const {
+    if (exponentials.contains(v))
+      return true;
+    if (auto nested = v.getDefiningOp<scf::ForOp>()) {
+      unsigned i = cast<OpResult>(v).getResultNumber();
+      SmallVector<Operation *> combine;
+      Value term = reductionTerm(nested, i, combine);
+      return term && isZero(nested.getInitArgs()[i]) &&
+             isa<arith::AddFOp>(combine[0]) && exponentials.contains(term);
+    }
+    Value next = input(v);
+    return next && linear(next);
+  }
+};
+
+Type withElement(Type type, Type element) {
+  if (auto shaped = dyn_cast<RankedTensorType>(type))
+    return shaped.clone(element);
+  return element;
+}
+
+Value broadcast(OpBuilder &b, Location loc, Value v, Type to, int axis = 0) {
+  return v.getType() == to ? v
+                           : fragment::broadcast(
+                                 b, loc, to, v,
+                                 isa<RankedTensorType>(v.getType()) ? axis : -1);
+}
+
+Value reduceAny(OpBuilder &b, Location loc, Value v, unsigned axis) {
+  auto ty = cast<RankedTensorType>(v.getType());
+  SmallVector<int64_t> shape(ty.getShape());
+  shape.erase(shape.begin() + axis);
+  Type type = shape.empty() ? Type(b.getI1Type())
+                            : RankedTensorType::get(shape, b.getI1Type());
+  return fragment::reduce(b, loc, type, v, "max", axis);
+}
+
+scf::ForOp followingFor(scf::ForOp peak) {
+  Operation *next = peak->getNextNode();
+  while (next && !isa<scf::ForOp>(next) && !next->getNumRegions() &&
+         !next->hasTrait<OpTrait::IsTerminator>() && isPure(next))
+    next = next->getNextNode();
+  return dyn_cast_or_null<scf::ForOp>(next);
+}
+
+// Propagate presence along the same path that carries the exponential. This
+// distinguishes an empty mask from a valid row of all negative infinities.
+Value emitPresence(OpBuilder &b, Location loc, Value term,
+                   const MassProof &proof, const IRMapping &mapping) {
+  Type ty = withElement(term.getType(), b.getI1Type());
+  auto predicate = [&](bool value) -> Value {
+    return b.create<arith::ConstantOp>(
+        loc, value ? b.getOneAttr(ty) : b.getZeroAttr(ty));
+  };
+  if (proof.exponentials.contains(term))
+    return predicate(true);
+  if (auto nested = term.getDefiningOp<scf::ForOp>())
+    return b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::slt,
+        mapping.lookupOrDefault(nested.getLowerBound()),
+        mapping.lookupOrDefault(nested.getUpperBound()));
+  Value input = proof.input(term);
+  Value active = emitPresence(b, loc, input, proof, mapping);
+  if (auto sel = term.getDefiningOp<arith::SelectOp>()) {
+    Value cond = mapping.lookupOrDefault(sel.getCondition());
+    return input == sel.getTrueValue()
+               ? b.create<arith::SelectOp>(loc, cond, active, predicate(false))
+               : b.create<arith::SelectOp>(loc, cond, predicate(false), active);
+  }
+  if (auto reduce = term.getDefiningOp<iblock::TileReduce>())
+    return reduceAny(b, loc, active, reduce.getAxis());
+  if (auto dot = term.getDefiningOp<iblock::TileDot>()) {
+    bool lhs = input == dot.getA();
+    unsigned inner = lhs || dot.getTransposeRhs() ? 1 : 0;
+    return broadcast(b, loc, reduceAny(b, loc, active, inner), ty, lhs ? 0 : 1);
+  }
+  if (auto expand = term.getDefiningOp<iblock::TileBroadcast>())
+    return broadcast(b, loc, active, ty, expand.getAxis());
+  return active;
+}
+
+struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::ForOp peak,
+                                PatternRewriter &rw) const override {
+    if (!peak->hasAttr("block.online_normalization"))
+      return failure();
+    if (peak.getNumResults() != 1 || !isNegInf(peak.getInitArgs()[0]))
+      return rw.notifyMatchFailure(peak, "peak must have one negative infinity seed");
+    auto mass = followingFor(peak);
+    if (!mass || !mass->hasAttr("block.online_normalization") ||
+        mass.getNumResults() == 0 ||
+        !sameValue(peak.getLowerBound(), mass.getLowerBound()) ||
+        !sameValue(peak.getUpperBound(), mass.getUpperBound()) ||
+        !sameValue(peak.getStep(), mass.getStep()))
+      return rw.notifyMatchFailure(peak, "mass must have the same panel range");
+
+    SmallVector<Operation *> combine;
+    if (!reductionTerm(peak, 0, combine) ||
+        !isa<arith::MaximumFOp, arith::MaxNumFOp>(combine[0]) ||
+        !reorderable(peak, combine[0]))
+      return rw.notifyMatchFailure(peak, "peak is not a reorderable maximum");
+    if (!replayable(peak) || !replayable(mass))
+      return rw.notifyMatchFailure(peak, "panel bodies have competing effects");
+    Value peakResult = peak.getResult(0);
+    MassProof proof{mass};
+    proof.centerValues.insert(peakResult);
+    if (!proof.findExponentials(peakResult) || !proof.exponent)
+      return rw.notifyMatchFailure(peak, "mass uses the peak outside exp(x - m)");
+    llvm::sort(proof.centerViews, [](Operation *a, Operation *b) {
+      return a->isBeforeInBlock(b);
+    });
+
+    SmallVector<Value> terms;
+    SmallVector<arith::FastMathFlags> addFlags;
+    for (auto [i, init] : llvm::enumerate(mass.getInitArgs())) {
+      combine.clear();
+      Value term = reductionTerm(mass, i, combine);
+      auto add = term ? dyn_cast<arith::AddFOp>(combine[0]) : arith::AddFOp();
+      if (!add || !isZero(init) || !reorderable(mass, add) ||
+          !proof.linear(term))
+        return rw.notifyMatchFailure(mass, "carry must add a linear function of exp");
+      terms.push_back(term);
+      addFlags.push_back(add.getFastmath());
+    }
+    for (Value init : mass.getInitArgs())
+      if (!proof.independent(init))
+        return rw.notifyMatchFailure(mass, "mass seed uses its center");
+
+    Location loc = mass.getLoc();
+    rw.setInsertionPoint(mass);
+    SmallVector<Value> seeds(peak.getInitArgs());
+    llvm::append_range(seeds, mass.getInitArgs());
+    for (Type type : mass.getResultTypes())
+      seeds.push_back(rw.create<arith::ConstantOp>(
+          loc, rw.getZeroAttr(withElement(type, rw.getI1Type()))));
+    auto loop = rw.create<scf::ForOp>(
+        loc, peak.getLowerBound(), peak.getUpperBound(), peak.getStep(), seeds);
+    for (NamedAttribute attr : peak->getDiscardableAttrs())
+      loop->setAttr(attr.getName(), attr.getValue());
+    loop->removeAttr("block.online_normalization");
+    // The fused recurrence depends on the previous center and mass together.
+    loop->removeAttr("kir.reassociate");
+    rw.setInsertionPointToStart(loop.getBody());
+    auto iter = loop.getRegionIterArgs();
+    IRMapping map;
+    map.map(peak.getInductionVar(), loop.getInductionVar());
+    map.map(peak.getRegionIterArgs()[0], iter[0]);
+    for (Operation &op : peak.getBody()->without_terminator())
+      rw.clone(op, map);
+    Value newPeak = map.lookup(peak.getBody()->getTerminator()->getOperand(0));
+    Value negInf = seeds[0];
+    auto empty = [&](Value v) -> Value {
+      return rw.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OEQ, v, negInf);
+    };
+    Value zero = rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(newPeak.getType()));
+    Value origin = rw.create<arith::SelectOp>(loc, empty(newPeak), zero, newPeak);
+    const auto &exp = *proof.exponent;
+    auto expFlags = kir::getFastMathFlags(exp.op);
+    auto select = [&](Value cond, Value a, Value b) -> Value {
+      return rw.create<arith::SelectOp>(loc, cond, a, b);
+    };
+    Value alpha = kir::normalizationAlpha(
+        Value(iter[0]), origin, zero, empty, select,
+        [&](Value old, Value current) -> Value {
+          Value delta = rw.create<arith::SubFOp>(loc, old, current, exp.subFlags);
+          if (exp.scale)
+            delta = rw.create<arith::MulFOp>(
+                loc, delta, broadcast(rw, loc, exp.scale, delta.getType()),
+                exp.mulFlags);
+          if (isa<math::Exp2Op>(exp.op))
+            return rw.create<math::Exp2Op>(loc, delta, expFlags);
+          return rw.create<math::ExpOp>(loc, delta, expFlags);
+        });
+
+    map.map(peakResult, origin);
+    for (Operation *view : proof.centerViews)
+      rw.clone(*view, map);
+    map.map(mass.getInductionVar(), loop.getInductionVar());
+    map.map(mass.getRegionIterArgs(), iter.slice(1, terms.size()));
+    for (Operation &op : mass.getBody()->without_terminator())
+      if (!llvm::is_contained(mass.getBody()->getTerminator()->getOperands(),
+                              op.getNumResults() == 1 ? op.getResult(0) : Value()))
+        rw.clone(op, map);
+
+    SmallVector<Value> nextValues{newPeak}, presence;
+    for (auto [i, term] : llvm::enumerate(terms)) {
+      Value carry = iter[i + 1];
+      Value scale = broadcast(rw, loc, alpha, carry.getType());
+      nextValues.push_back(kir::mergeNormalizationCarry(
+          carry, scale, map.lookupOrDefault(term),
+          [&](Value a, Value s) -> Value {
+            return rw.create<arith::MulFOp>(
+                loc, a, s, addFlags[i] & (exp.subFlags | expFlags));
+          },
+          [&](Value a, Value b) -> Value {
+            return rw.create<arith::AddFOp>(loc, a, b, addFlags[i]);
+          }));
+      Value seen = emitPresence(rw, loc, term, proof, map);
+      Value oldSeen = iter[i + 1 + terms.size()];
+      presence.push_back(rw.create<arith::OrIOp>(loc, oldSeen, seen));
+    }
+    llvm::append_range(nextValues, presence);
+    rw.create<scf::YieldOp>(loc, nextValues);
+    DominanceInfo dominance(loop);
+    eliminateCommonSubExpressions(rw, dominance, loop);
+
+    rw.setInsertionPointAfter(loop);
+    Value allNegInf = empty(loop.getResult(0));
+    SmallVector<Value> outputs;
+    for (auto [i, init] : llvm::enumerate(mass.getInitArgs())) {
+      Value seen = loop.getResult(i + 1 + terms.size());
+      Value repair = rw.create<arith::AndIOp>(
+          loc, seen, broadcast(rw, loc, allNegInf, seen.getType()));
+      auto element = cast<FloatType>(getElementTypeOrSelf(init.getType()));
+      Value nan = rw.create<arith::ConstantOp>(
+          loc, rw.getFloatAttr(element, APFloat::getNaN(element.getFloatSemantics())));
+      outputs.push_back(rw.create<arith::SelectOp>(
+          loc, repair, broadcast(rw, loc, nan, init.getType()), loop.getResult(i + 1)));
+    }
+    Operation *insertion = loop;
+    for (Operation *view : proof.centerViews) {
+      rw.moveOpAfter(view, insertion);
+      insertion = view;
+    }
+    rw.replaceOp(mass, outputs);
+    rw.replaceOp(peak, loop.getResult(0));
+    return success();
+  }
+};
+
+// Expose independently reducible point loops as panel partials on targets
+// that place the source points in local buffers instead of register tiles.
+struct PrepareOnlinePanels : OpRewritePattern<scf::ForOp> {
+  PrepareOnlinePanels(MLIRContext *ctx, int64_t width,
+                      llvm::function_ref<bool(scf::ForOp)> canPlace)
+      : OpRewritePattern(ctx), width(width), canPlace(canPlace) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp peak,
+                                PatternRewriter &rw) const override {
+    auto fn = peak->getParentOfType<func::FuncOp>();
+    if (fn->getAttrOfType<StringAttr>("kir.normalization") != "online-eligible" ||
+        peak->hasAttr("block.stream_panel_width") || peak.getNumResults() != 1 ||
+        !isNegInf(peak.getInitArgs()[0]) || !canPlace(peak))
+      return failure();
+    auto mass = followingFor(peak);
+    auto limit = getConstantIntValue(peak.getUpperBound());
+    if (!mass || mass.getNumResults() != 1 || !limit || *limit <= width ||
+        *limit % 64 || !isZero(mass.getInitArgs()[0]) || !canPlace(mass) ||
+        !sameValue(peak.getUpperBound(), mass.getUpperBound()))
+      return failure();
+    SmallVector<Operation *> peakCombine, massCombine;
+    Value max = reductionTerm(peak, 0, peakCombine);
+    Value sum = reductionTerm(mass, 0, massCombine);
+    if (!max || !sum || !isa<arith::MaxNumFOp, arith::MaximumFOp>(peakCombine[0]) ||
+        !isa<arith::AddFOp>(massCombine[0]) ||
+        !reorderable(peak, peakCombine[0]) || !reorderable(mass, massCombine[0]))
+      return failure();
+    MassProof proof(mass);
+    proof.centerValues.insert(peak.getResult(0));
+    if (!proof.findExponentials(peak.getResult(0)) ||
+        !proof.exponentials.contains(sum))
+      return failure();
+    auto split = [&](scf::ForOp loop, Operation *combine) {
+      Value init = loop.getInitArgs()[0];
+      auto [panels, points] = stripMineOwner(rw, loop, width);
+      auto loc = panels.getLoc();
+      points.getInitArgsMutable()[0].set(init);
+      if (auto permitted = panels->getAttr("kir.reassociate"))
+        points->setAttr("kir.reassociate", permitted);
+      panels->setAttr("block.stream_panel_width", rw.getI64IntegerAttr(width));
+      panels->setAttr("block.online_normalization", rw.getUnitAttr());
+      rw.setInsertionPoint(panels.getBody()->getTerminator());
+      IRMapping operands;
+      operands.map(combine->getOperands(),
+                   ValueRange{panels.getRegionIterArgs()[0], points.getResult(0)});
+      auto *update = rw.clone(*combine, operands);
+      panels.getBody()->getTerminator()->setOperand(0, update->getResult(0));
+    };
+    split(peak, peakCombine[0]);
+    split(mass, massCombine[0]);
+    return success();
+  }
+
+  int64_t width;
+  llvm::function_ref<bool(scf::ForOp)> canPlace;
+};
+
+LogicalResult applyOnlinePatterns(Operation &scope, RewritePatternSet patterns) {
+  SmallVector<Operation *> loops;
+  scope.walk([&](scf::ForOp loop) { loops.push_back(loop); });
+  GreedyRewriteConfig config;
+  config.strictMode = GreedyRewriteStrictness::ExistingOps;
+  config.fold = false;
+  config.cseConstants = false;
+  config.enableRegionSimplification = GreedySimplifyRegionLevel::Disabled;
+  return applyOpPatternsGreedily(loops, std::move(patterns), config);
+}
+} // namespace
+
+LogicalResult fuseOnlineOwnerStrips(Operation &scope) {
+  RewritePatternSet patterns(scope.getContext());
+  patterns.add<FuseOnlinePair>(scope.getContext());
+  return applyOnlinePatterns(scope, std::move(patterns));
+}
+
+LogicalResult
+prepareOnlineOwnerStrips(Operation &scope, int64_t width,
+                         llvm::function_ref<bool(scf::ForOp)> canPlace) {
+  RewritePatternSet patterns(scope.getContext());
+  patterns.add<PrepareOnlinePanels>(scope.getContext(), width, canPlace);
+  return applyOnlinePatterns(scope, std::move(patterns));
 }
 } // namespace intentdsl::block

@@ -1,9 +1,15 @@
 #include "compilerinfra/Assembly.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/OnlineNormalization.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
+#include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
@@ -127,30 +133,24 @@ bool fuse(Reduction peak, Reduction mass) {
   if (mathTy.isF16() || mathTy.isBF16())
     mathTy = b.getF32Type();
   Type row = resultTy.clone(mathTy);
-  auto make = [&](StringRef name, ValueRange args, Type type,
-                  ArrayRef<NamedAttribute> attrs = {}) {
-    OperationState st(loc, ("block." + name).str());
-    st.addOperands(args);
-    st.addTypes(type);
-    st.addAttributes(attrs);
-    return b.create(st)->getResult(0);
+  auto make = [&]<class Op>(Op, ValueRange args, Type type,
+                            ArrayRef<NamedAttribute> attrs = {}) {
+    return b.create<Op>(loc, TypeRange{type}, args, attrs)->getResult(0);
   };
   auto convert = [&](Value v, Type ty) {
-    return v.getType() == ty ? v : make("cast", v, ty);
+    return v.getType() == ty ? v : make(intentdsl::iblock::cast{}, v, ty);
   };
   auto identity = [&](Value v) {
     return v.getType() == row ? v
-        : make("identity", {}, row, v.getDefiningOp()->getAttrs());
+        : make(intentdsl::iblock::identity{}, {}, row, v.getDefiningOp()->getAttrs());
   };
   Value peakInit = identity(peak.init), massInit = identity(mass.init);
   auto predicate = cast<RankedTensorType>(row).clone(b.getI1Type());
-  OperationState state(loc, "block.tiles");
-  state.addOperands({peak.loop->getOperand(0), peakInit, massInit});
-  state.addTypes({row, row});
-  state.addAttribute("block.online_normalization", b.getUnitAttr());
-  state.addRegion();
-  Operation *loop = b.create(state);
-  Block *body = b.createBlock(&loop->getRegion(0), {}, {b.getIndexType(), row, row}, {loc, loc, loc});
+  auto loop = b.create<intentdsl::iblock::tiles>(
+      loc, TypeRange{row, row}, peak.loop->getOperand(0),
+      ValueRange{peakInit, massInit});
+  loop->setAttr("block.online_normalization", b.getUnitAttr());
+  Block *body = b.createBlock(&loop.getBody(), {}, {b.getIndexType(), row, row}, {loc, loc, loc});
   IRMapping values;
   values.map(first.getArgument(0), body->getArgument(0));
   values.map(first.getArgument(1), body->getArgument(1));
@@ -168,52 +168,58 @@ bool fuse(Reduction peak, Reduction mass) {
   auto panel = originalPanel.clone(mathTy);
   Value scores = convert(values.lookupOrDefault(peak.input), panel);
   Value mask = values.lookupOrDefault(peak.mask);
-  Value localMax = make("reduce", {scores, mask}, row, peak.reduce->getAttrs());
-  Value newMax = make("combine", {body->getArgument(1), localMax}, row,
+  Value localMax = make(intentdsl::iblock::reduce{}, {scores, mask}, row, peak.reduce->getAttrs());
+  Value newMax = make(intentdsl::iblock::combine{}, {body->getArgument(1), localMax}, row,
                       first.back().getOperand(0).getDefiningOp()->getAttrs());
   auto update = intentdsl::kir::mergeNormalizationPanel(
       Value(body->getArgument(1)), newMax, Value(body->getArgument(2)),
       [&](Value nextPeak) {
-        Value present = make("ne", {nextPeak, peakInit}, predicate);
-        return make("select", {present, nextPeak, massInit}, row);
+        Value present = make(intentdsl::iblock::Dialect_Different{}, {nextPeak, peakInit}, predicate);
+        return make(intentdsl::iblock::select{}, {present, nextPeak, massInit}, row);
       },
       [&](Value prior, Value origin) {
-        Operation *delta = b.clone(*sub, values);
-        delta->setOperands({prior, origin});
-        delta->getResult(0).setType(row);
-        Operation *scale = b.clone(*exp, values);
-        scale->setOperand(0, delta->getResult(0));
-        scale->getResult(0).setType(row);
-        return scale->getResult(0);
+        return intentdsl::kir::normalizationAlpha(
+            prior, origin, massInit,
+            [&](Value v) {
+              return make(intentdsl::iblock::Dialect_Different{},
+                          {v, peakInit}, predicate);
+            },
+            [&](Value present, Value zero, Value value) {
+              return make(intentdsl::iblock::select{}, {present, value, zero}, row);
+            },
+            [&](Value old, Value current) {
+              Value delta = make(intentdsl::iblock::sub{}, {old, current}, row,
+                                 sub->getAttrs());
+              return make(intentdsl::iblock::exp{}, delta, row, exp->getAttrs());
+            });
       },
       [&](Value origin) {
         auto input = values.lookupOrDefault(scoresIn);
         Value offset = convert(origin, center.getType());
         if (broadcast)
-          offset = make("broadcast_rows", offset, sub->getOperand(1).getType());
-        Value delta = make("sub", {input, offset},
+          offset = make(intentdsl::iblock::broadcast_rows{}, offset, sub->getOperand(1).getType());
+        Value delta = make(intentdsl::iblock::sub{}, {input, offset},
                            sub->getResult(0).getType(), sub->getAttrs());
-        Value weight = make("exp", delta, exp->getResult(0).getType(), exp->getAttrs());
-        return std::pair{make("reduce", {convert(weight, panel), mask}, row, mass.reduce->getAttrs()),
+        Value weight = make(intentdsl::iblock::exp{}, delta, exp->getResult(0).getType(), exp->getAttrs());
+        return std::pair{make(intentdsl::iblock::reduce{}, {convert(weight, panel), mask}, row, mass.reduce->getAttrs()),
                          weight};
       },
       [&](Value oldMass, Value scale) {
-        return make("mul", {oldMass, scale}, row);
+        return make(intentdsl::iblock::mul{}, {oldMass, scale}, row);
       },
       [&](Value previous, Value current) {
-        return make("combine", {previous, current}, row,
+        return make(intentdsl::iblock::combine{}, {previous, current}, row,
                     second.back().getOperand(0).getDefiningOp()->getAttrs());
       });
-  OperationState yield(loc, "block.yield");
-  yield.addOperands({newMax, std::get<1>(update)});
-  b.create(yield);
+  b.create<intentdsl::iblock::yield>(
+      loc, ValueRange{newMax, std::get<1>(update)});
 
   b.setInsertionPointAfter(loop);
   // All valid scores at -infinity give exp(-inf - -inf). A leading
   // all-negative-infinite panel must still recover if a later score is finite.
-  Value ordinary = make("ne", {loop->getResult(0), peakInit}, predicate);
-  Value nanRow = make("sub", {peakInit, peakInit}, row);
-  Value finalMass = make("select", {ordinary, loop->getResult(1), nanRow}, row);
+  Value ordinary = make(intentdsl::iblock::Dialect_Different{}, {loop->getResult(0), peakInit}, predicate);
+  Value nanRow = make(intentdsl::iblock::sub{}, {peakInit, peakInit}, row);
+  Value finalMass = make(intentdsl::iblock::select{}, {ordinary, loop->getResult(1), nanRow}, row);
   mass.loop->getResult(0).replaceAllUsesWith(convert(finalMass, resultTy));
   mass.loop->erase();
   peak.loop->getResult(0).replaceAllUsesWith(convert(loop->getResult(0), resultTy));

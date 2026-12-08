@@ -928,6 +928,12 @@ struct OrderedLowerer {
 
     auto tile = loop->getAttrOfType<DenseI64ArrayAttr>("dsa.stream_tile");
     int64_t N = tile[0], chunk = tile[1];
+    Value lower = cI64(0), upper = cI64(N);
+    if (auto panel = dyn_cast<scf::ForOp>(loop->getParentOp());
+        panel && panel->hasAttr("block.stream_panel_width")) {
+      lower = st.env.lookup(loop.getLowerBound());
+      upper = st.env.lookup(loop.getUpperBound());
+    }
     bool isRed = loop.getNumResults() == 1;
     Block &body = *loop.getBody();
     auto *yieldOp = body.getTerminator();
@@ -1263,10 +1269,10 @@ struct OrderedLowerer {
       Value rhs = redComb->getOperand(0) == iterV ? redComb->getOperand(1)
                                                   : redComb->getOperand(0);
       auto cLoop = forLoopCarry(
-          cI64(0), cI64(N), cI64(chunk), ValueRange{initVal},
+          lower, upper, cI64(chunk), ValueRange{initVal},
           [&](Value c0, ValueRange cIter) {
             Value curLanes = b.create<arith::MinSIOp>(
-                loc, b.create<arith::SubIOp>(loc, cI64(N), c0), cI64(chunk));
+                loc, b.create<arith::SubIOp>(loc, upper, c0), cI64(chunk));
             llvm::DenseMap<Value, Value> vecEnv;
             emitChunkBody(c0, curLanes, vecEnv);
             makeOp("row_reduce",
