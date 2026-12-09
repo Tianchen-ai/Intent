@@ -449,7 +449,8 @@ void bind(Unit &u) {
         {CapabilityDeclaration{name, cat, summary}, COMPILERINFRA_SOURCE});
   }
   u.dialects = [](DialectRegistry &r) {
-    r.insert<intentdsl::cpu::CpuDialect, mlir::tensor::TensorDialect>();
+    r.insert<intentdsl::cpu::CpuDialect, mlir::tensor::TensorDialect,
+             mlir::vector::VectorDialect>();
   };
   DecisionFamily f;
   f.name = "storage";
