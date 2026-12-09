@@ -33,6 +33,8 @@ mlir::LogicalResult materializeOwnerPanelSchedule(
     mlir::func::FuncOp, const compilerinfra::TargetProfile &, mlir::RewriterBase &);
 mlir::LogicalResult materializePointwiseOwnerSchedule(
     mlir::func::FuncOp, const compilerinfra::TargetProfile &, mlir::RewriterBase &);
+mlir::LogicalResult materializeColumnOwnerSchedule(
+    mlir::func::FuncOp, const compilerinfra::TargetProfile &, mlir::RewriterBase &);
 mlir::LogicalResult stripMineOwnerLoops(mlir::Operation &space);
 mlir::LogicalResult promotePanelAccesses(mlir::Operation &space,
                                          mlir::Value storage);

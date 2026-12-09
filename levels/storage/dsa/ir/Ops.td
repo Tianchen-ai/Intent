@@ -211,6 +211,11 @@ def TransposePanelOp : Inst<"transpose_panel",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output, Arg<AnyMemRef, "", [MemRead]>:$input,
          I64:$rows, I64:$columns), (outs)>;
 
+// Sum the live rows of a dense row-major f32 panel into its columns.
+def ColumnSumOp : Inst<"column_sum",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
+         Arg<AnyMemRef, "", [MemRead]>:$input, I64:$rows, I64:$columns), (outs)>;
+
 // Scratch for panel predicates is explicitly placed. Both tests inspect all
 // resident elements, including any padding established by a preceding fill.
 def FinitePanelOp : Inst<"finite_panel",

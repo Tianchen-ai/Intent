@@ -645,9 +645,13 @@ void ownerSupply(Unit &u) {
     o->setAttr("dsa.owner_supply", supplyAttr);
     if (auto error = finish())
       return error;
-    if (*supply == dsa::OwnerSupplyMode::Direct &&
-        failed(dsa::materializePointwiseOwnerSchedule(fn, p, b)))
-      return llvm::createStringError("invalid pointwise owner schedule");
+    if (*supply == dsa::OwnerSupplyMode::Direct) {
+      if (failed(dsa::materializePointwiseOwnerSchedule(fn, p, b)))
+        return llvm::createStringError("invalid pointwise owner schedule");
+      if (!dsa::hasOwnerSchedule(fn) &&
+          failed(dsa::materializeColumnOwnerSchedule(fn, p, b)))
+        return llvm::createStringError("invalid column owner schedule");
+    }
     return llvm::Error::success();
   };
   u.realizers.push_back({std::move(r), COMPILERINFRA_SOURCE});

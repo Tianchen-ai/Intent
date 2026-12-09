@@ -2,6 +2,7 @@
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/DialectConversion.h"
 
@@ -17,8 +18,65 @@ using namespace intentdsl::bangc_src;
 using intentdsl::dsa::PanelMemberFoldOp;
 using intentdsl::dsa::PanelReduceOp;
 using intentdsl::dsa::PanelValueOp;
+using intentdsl::dsa::ColumnSumOp;
 
 namespace {
+struct PoolColumns : OpConversionPattern<ColumnSumOp> {
+  PoolColumns(TypeConverter &converter, MLIRContext *context,
+              const TargetProfile &profile)
+      : OpConversionPattern(converter, context, 2), profile(profile) {}
+
+  LogicalResult matchAndRewrite(ColumnSumOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto columns = getConstantIntValue(args.getColumns());
+    if (!columns || *columns <= 0 || *columns % 32)
+      return b.notifyMatchFailure(op, "pooling requires a complete FP32 strip");
+    constexpr StringLiteral implementation = "exits/bangc::nram-sumpool";
+    if (auto error = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    // CNCC bang_device_functions_decls.h:57074 has the FP32 channel-last
+    // overload. A kernel spanning height with width 1 reduces each channel.
+    auto pool = b.replaceOpWithNewOp<SumpoolOp>(op, args.getOutput(),
+        args.getInput(), args.getColumns(), args.getRows());
+    pool->setAttr("ci.implementation", b.getStringAttr(implementation));
+    return success();
+  }
+  const TargetProfile &profile;
+};
+
+struct ScalarColumns : OpConversionPattern<ColumnSumOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(ColumnSumOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Location loc = op.getLoc();
+    Type i64 = b.getI64Type(), f32 = b.getF32Type();
+    int64_t carry = nextScfCarryId(*op);
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value rows = b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getRows());
+    Value cols = b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getColumns());
+    Value seed = b.create<arith::ConstantFloatOp>(loc, APFloat(0.0f), b.getF32Type());
+    b.create<scf::ForOp>(loc, zero, cols, one, ValueRange{},
+        [&](OpBuilder &at, Location loc, Value col, ValueRange) {
+          Value column = at.create<arith::IndexCastOp>(loc, i64, col);
+          auto reduce = at.create<scf::ForOp>(loc, zero, rows, one, ValueRange{seed},
+              [&](OpBuilder &inner, Location loc, Value row, ValueRange iter) {
+                Value r = inner.create<arith::IndexCastOp>(loc, i64, row);
+                Value offset = inner.create<arith::MulIOp>(loc, r, args.getColumns());
+                offset = inner.create<arith::AddIOp>(loc, offset, column);
+                Value input = inner.create<LoadScalarOp>(loc, f32, args.getInput(), offset);
+                Value next = inner.create<arith::AddFOp>(loc, iter.front(), input);
+                inner.create<scf::YieldOp>(loc, next);
+              });
+          stampScfCarryId(*reduce, carry);
+          at.create<StoreScalarOp>(loc, args.getOutput(), column, reduce.getResult(0));
+          at.create<scf::YieldOp>(loc);
+        });
+    b.eraseOp(op);
+    return success();
+  }
+};
+
 template <typename Combiner>
 struct PoolPanel : OpConversionPattern<PanelReduceOp> {
   PoolPanel(TypeConverter &converter, MLIRContext *context,
@@ -182,6 +240,24 @@ void panelReducePatterns(Unit &u, DialectGate &gate) {
   std::string memberSum = PanelMemberFoldOp::getOperationName().str();
   gate.illegalOps.insert(root);
   gate.illegalOps.insert(memberSum);
+  std::string columns = ColumnSumOp::getOperationName().str();
+  gate.illegalOps.insert(columns);
+  u.patterns.push_back(
+      {{"column-reduce-pool", "bangc@callable", PatternKind::Conversion, {columns},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &profile) {
+          patterns.add<PoolColumns>(*converter, patterns.getContext(), profile);
+        }, true, {}, [](DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect>();
+        }}, COMPILERINFRA_SOURCE});
+  u.patterns.push_back(
+      {{"column-reduce-scalar", "bangc@callable", PatternKind::Conversion, {columns},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &) {
+          patterns.add<ScalarColumns>(*converter, patterns.getContext());
+        }, true, {}, [](DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
+        }}, COMPILERINFRA_SOURCE});
   u.patterns.push_back(
       {{"panel-reduce-pool", "bangc@callable", PatternKind::Conversion, {root},
         [](RewritePatternSet &patterns, TypeConverter *converter,
