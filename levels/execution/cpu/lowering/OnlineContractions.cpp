@@ -100,7 +100,8 @@ bool narrowMaskedLoop(OrderedOwnerSpace space, const OwnerReuse &reuse,
 // Project the scalar guard across aligned owners. Each owner keeps its
 // point predicate even when the group shares the traversal or score reads.
 void groupScoreGuards(OrderedOwnerSpace space, const OwnerReuse &reuse,
-                      int64_t batch, const MaskedProducts &masked) {
+                      int64_t batch, const RowMachine &machine,
+                      const MaskedProducts &masked) {
   BlockArgument owner = space->getRegion(0).front().getArgument(reuse.axis);
   SmallVector<scf::IfOp> guards;
   space.walk([&](scf::IfOp guard) {
@@ -171,7 +172,29 @@ void groupScoreGuards(OrderedOwnerSpace space, const OwnerReuse &reuse,
                                           loop.getUpperBound());
       Value first = b.create<arith::MinSIOp>(loc, lower, end);
       Value clipped = b.create<arith::MinSIOp>(loc, upper, end);
-      Value last = b.create<arith::MaxSIOp>(loc, first, clipped);
+      Value last;
+      // For an aligned prefix, a half-full vector strip replaces one
+      // scalar QK reduction and one row update per remaining owner/key.
+      // Round only within the original extent and keep per-key masks and
+      // the excluded-value reduction in narrowMaskedLoop.
+      int64_t strip = machine.orderedDotTokens;
+      auto length = getConstantIntValue(loop.getUpperBound());
+      if (machine.panelRowSweeps && (strip == batch || strip == 2 * batch) &&
+          getConstantIntValue(loop.getLowerBound()) == 0 && length &&
+          *length % strip == 0 && reuse.extent <= *length &&
+          *length <= INT64_MAX - strip &&
+          range.upper.value == owner && range.upper.inclusive &&
+          !range.lower.value) {
+        Value tile = b.create<arith::ConstantIndexOp>(loc, strip);
+        Value pad = b.create<arith::ConstantIndexOp>(loc, strip - 1);
+        Value padded = b.create<arith::AddIOp>(loc, clipped, pad);
+        Value rounded = b.create<arith::DivSIOp>(loc, padded, tile);
+        first = loop.getLowerBound();
+        last = b.create<arith::MinSIOp>(
+            loc, b.create<arith::MulIOp>(loc, rounded, tile),
+            loop.getUpperBound());
+      } else
+        last = b.create<arith::MaxSIOp>(loc, first, clipped);
       if (narrowMaskedLoop(space, reuse, loop, first, last, it->second)) {
         IRRewriter rw(space.getContext());
         Value score = guard.thenYield().getOperand(0);
@@ -395,7 +418,7 @@ struct OnlineContractions
           }
         }
         if (reuse && batch)
-          groupScoreGuards(space, *reuse, batch.getInt(), masked);
+          groupScoreGuards(space, *reuse, batch.getInt(), *machine, masked);
         else
           space.walk([](scf::IfOp guard) { guard->removeAttr(scoreGuardMarker); });
         if (auto geometry = orderedGeometry(*space, profile)) {

@@ -1,6 +1,8 @@
-#include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
+#include "intentdsl/levels/execution/cpu/cost/PanelLayout.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
+#include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -486,6 +488,13 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                          : std::nullopt;
     auto vectorValue = vectorDot ? intentdsl::cpu::orderedValuePanel(*op, facts, *vectorDot, false)
                                  : std::nullopt;
+    auto peak = vectorDot ? vectorDot->dot->getParentOfType<scf::ForOp>()
+                          : scf::ForOp{};
+    auto range = peak ? intentdsl::shared::guardedOwnerRange(peak)
+                      : intentdsl::shared::OwnerGuardRange{};
+    bool ownerPrefix = range.upper.value ==
+                           op->getRegion(0).front().getArgument(reuse->axis) &&
+                       range.upper.inclusive && !range.lower.value;
     for (int grain : {2, 4, 8, 16, 32, 128, 256}) {
       unsigned limit =
           panel ? std::max(maximum, machine.orderedMatrixOwners) : maximum;
@@ -507,13 +516,14 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
              b.getNamedAttr("inner", b.getI64IntegerAttr(reuse->axis)),
              b.getNamedAttr("batch", b.getI64IntegerAttr(batch))});
         bool softwareFits = true;
+        int64_t valueWidth = 0;
         if (vectorValue && !vectorValue->separate && machine.orderedDotTokens) {
           auto scores = machine.orderedDotTokens;
           auto widen = !vectorDot->element.isF32();
-          auto width = intentdsl::cpu::orderedRegisterValueWidth(
+          valueWidth = intentdsl::cpu::orderedRegisterValueWidth(
               machine, batch, scores, vectorValue->columns, widen);
           softwareFits = intentdsl::cpu::orderedRegisterUse(
-                             machine, batch, scores, width, widen) <=
+                             machine, batch, scores, valueWidth, widen) <=
                          machine.ownerRegisters;
         }
         if (batch <= machine.packedOwners && softwareFits)
@@ -534,7 +544,24 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
               continue;
           }
           row.set("window", b.getI64IntegerAttr(slots));
-          if (!matrixOnly && softwareFits)
+          // With private output storage, neither phase needs to carry the
+          // other phase's accumulator. Budget the score and value tiles
+          // independently when a reusable prefix can amortize the storage.
+          bool phasedFits = ownerPrefix && vectorValue && !vectorValue->separate &&
+              valueWidth > 0 && valueWidth < vectorValue->columns &&
+              vectorDot->element.isBF16() && reuse->extent == vectorDot->tokens &&
+              slots >= vectorDot->tokens && batch <= machine.packedOwners &&
+              intentdsl::cpu::preferFiniteValuePrefix(
+                  machine, intentdsl::kir::ownerCount(op, facts), batch,
+                  vectorDot->tokens, vectorValue->columns, vectorValue->elements) &&
+              std::max(intentdsl::cpu::orderedRegisterUse(
+                           machine, batch, machine.orderedDotTokens, 0, /*widen=*/true),
+                       intentdsl::cpu::orderedRegisterUse(
+                           machine, batch, 0, valueWidth, /*widen=*/true)) <=
+                  machine.ownerRegisters &&
+              batch * vectorValue->columns * int64_t(sizeof(float)) <=
+                  std::min(machine.ownerStackBytes, machine.l1CacheBytes);
+          if (!matrixOnly && (softwareFits || phasedFits))
             cs.push_back({id + "-scores",
                           "shared-interval-owners",
                           row.getDictionary(b.getContext()),

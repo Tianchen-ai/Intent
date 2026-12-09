@@ -15,6 +15,8 @@ mlir::LogicalResult lowerWeftOrdered(mlir::func::FuncOp fn,
                                      bool rvv, const compilerinfra::TargetProfile &);
 mlir::LogicalResult realizeOrderedContractions(
     mlir::Operation &, const compilerinfra::TargetProfile &);
+void scanInvocationValues(mlir::Operation &owners, mlir::Operation &call,
+                          mlir::Value source, int64_t elements);
 void lowerInvocationPanels(
     mlir::func::FuncOp fn, mlir::Operation &program, mlir::Operation &kernel,
     mlir::Operation &team, mlir::DenseI64ArrayAttr slots,

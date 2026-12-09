@@ -188,6 +188,15 @@ Value findHostSlotBlockArg(Operation &hostOwnerFn, unsigned targetSlot) {
   return bb.getArgument(cursor);
 }
 
+void selectFiniteExtent(OpBuilder &b, Operation &call, Value nonfinite) {
+  unsigned extent = call.getAttrOfType<IntegerAttr>("num_slots").getInt() + 2;
+  auto loc = call.getLoc();
+  b.setInsertionPoint(&call);
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  Value bad = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, nonfinite, zero);
+  call.setOperand(extent, b.create<arith::SelectOp>(loc, bad, call.getOperand(extent), zero));
+}
+
 Value packHost(OpBuilder &b, Operation &team, Value hostSlotArg, const Panel &p,
                int64_t elements, ArrayRef<Value> cleanup, Value nonfiniteVar) {
   auto loc = team.getLoc();
@@ -276,6 +285,27 @@ Value packHost(OpBuilder &b, Operation &team, Value hostSlotArg, const Panel &p,
   return packedBuf;
 }
 } // namespace
+
+void scanInvocationValues(Operation &owners, Operation &call, Value source,
+                          int64_t elements) {
+  OpBuilder b(&owners);
+  auto loc = owners.getLoc();
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  Value end = b.create<arith::ConstantIndexOp>(loc, elements);
+  Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+  Value nonfinite =
+      makeHostOp(b, loc, "host_def_i64", {zero}, {b.getIndexType()},
+                 {b.getNamedAttr("is_mut", b.getBoolAttr(true))})->getResult(0);
+  auto *scan = makeHostOp(b, loc, "host_for", {zero, end, one}, {}, {}, true);
+  auto &body = scan->getRegion(0).emplaceBlock();
+  Value index = body.addArgument(b.getIndexType(), loc);
+  b.setInsertionPointToStart(&body);
+  makeHostOp(b, loc, "host_elem_op", {nonfinite, source, index}, {},
+             {b.getNamedAttr("op", b.getStringAttr("or_nonfinite_bf16")),
+              b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(2))});
+  makeHostOp(b, loc, "end");
+  selectFiniteExtent(b, call, nonfinite);
+}
 
 void lowerInvocationPanels(
     func::FuncOp fn, Operation &program, Operation &kernel, Operation &team,
@@ -456,17 +486,8 @@ void lowerInvocationPanels(
     call->setOperand(slot, packedBuf);
     cleanup.push_back(packedBuf);
   }
-  if (nonfiniteVar) {
-    unsigned extIdx =
-        unsigned(call->getAttrOfType<IntegerAttr>("num_slots").getInt()) + 2;
-    b.setInsertionPoint(call);
-    Value z0 = b.create<arith::ConstantIndexOp>(loc, 0);
-    Value hasNonfinite =
-        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, nonfiniteVar, z0);
-    Value guardedExt = b.create<arith::SelectOp>(
-        loc, hasNonfinite, call->getOperand(extIdx), z0);
-    call->setOperand(extIdx, guardedExt);
-  }
+  if (nonfiniteVar)
+    selectFiniteExtent(b, *call, nonfiniteVar);
   kernel.setAttr("view_types", b.getArrayAttr(viewTypes));
   program.setAttr("task_ranks", b.getDenseI64ArrayAttr(ranks));
 }

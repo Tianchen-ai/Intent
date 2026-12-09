@@ -262,6 +262,24 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
   auto window = space.getAttrOfType<IntegerAttr>("cpu.batch_score_window");
   auto batchAttr = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
   auto innerAttr = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
+  auto *machine = profile.services.get<RowMachine>();
+  auto *facts = profile.services.get<CallFacts>();
+  std::optional<OrderedValuePanel> prefixValues;
+  if (window && batchAttr && innerAttr && machine && facts &&
+      machine->panelRowSweeps && !space.hasAttr("cpu.score_tile") &&
+      !space.hasAttr("cpu.owner_pitch")) {
+    auto batch = batchAttr.getInt();
+    auto dot = orderedDotPanel(space, *facts, innerAttr.getInt(), batch,
+                               /*requiresFtz=*/false);
+    auto reuse = sharedInterval(&space, *facts, *machine);
+    if (dot && dot->element.isBF16() && dot->tokens <= window.getInt() &&
+        reuse && reuse->axis == innerAttr.getInt() && reuse->extent == dot->tokens)
+      if (auto value = orderedValuePanel(space, *facts, *dot, /*requiresFtz=*/false);
+          value && !value->separate && preferFiniteValuePrefix(
+              *machine, kir::ownerCount(&space, *facts), batch, dot->tokens,
+              value->columns, value->elements))
+        prefixValues = value;
+  }
 
   auto isCommonVal = [&](Value v) -> bool {
     if (!batchAttr || batchAttr.getInt() <= 1)
@@ -353,8 +371,11 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
       if (auto mul = dyn_cast<arith::MulFOp>(def)) {
         // A masked zero times Inf or NaN is observable. The selected PV
         // contract has already proved the packed view immutable for this call.
-        if (!mul->hasOneUse() ||
-            !(*mul->getUsers().begin())->hasAttr("cpu.pv_engine"))
+        if (!mul->hasOneUse())
+          return false;
+        auto *add = *mul->getUsers().begin();
+        if (!add->hasAttr("cpu.pv_engine") &&
+            (!prefixValues || add != prefixValues->add))
           return false;
         for (unsigned i = 0; i < 2; ++i) {
           auto ext = mul->getOperand(i).getDefiningOp<arith::ExtFOp>();
@@ -362,7 +383,8 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
           if (!read || read->getName().stripDialect() != "slice_read")
             continue;
           Value view = read->getOperand(0);
-          if ((!guardedView || guardedView == view) &&
+          if ((add->hasAttr("cpu.pv_engine") || read == prefixValues->read) &&
+              (!guardedView || guardedView == view) &&
               self(self, mul->getOperand(1-i), iv, boundOut)) {
             guardedView = view;
             return true;
@@ -433,7 +455,10 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
       }
     }
 
-    if (allBounded && commonBound) {
+    bool scanValues = guardedView && prefixValues &&
+                      guardedView == prefixValues->read->getOperand(0);
+    if (allBounded && commonBound &&
+        (!scanValues || commonBound == body.getArgument(innerAttr.getInt()))) {
       int64_t B = batchAttr ? batchAttr.getInt() : 1;
       bool canTighten = false;
       rw.setInsertionPoint(topLoops.front());
@@ -478,6 +503,14 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
       if (canTighten) {
         Value lo0 = topLoops.front().getLowerBound();
         Value hi0 = topLoops.front().getUpperBound();
+        if (scanValues) {
+          int64_t strip = machine->orderedDotTokens;
+          Value tile = maybeMarkCommon(rw.create<arith::ConstantIndexOp>(loc, strip));
+          Value padding = maybeMarkCommon(rw.create<arith::ConstantIndexOp>(loc, strip - 1));
+          Value padded = maybeMarkCommon(rw.create<arith::AddIOp>(loc, exclusive, padding));
+          Value trips = maybeMarkCommon(rw.create<arith::DivSIOp>(loc, padded, tile));
+          exclusive = maybeMarkCommon(rw.create<arith::MulIOp>(loc, trips, tile));
+        }
         if (guardedView) {
           OperationState check(loc, "cpu.all_finite");
           check.addOperands(guardedView);

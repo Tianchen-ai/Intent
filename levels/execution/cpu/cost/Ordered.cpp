@@ -11,6 +11,23 @@
 #include <numeric>
 
 namespace intentdsl::cpu {
+bool preferFiniteValuePrefix(const RowMachine &machine, int64_t owners,
+                             int64_t batch, int64_t keys, int64_t columns,
+                             int64_t elements) {
+  int64_t tile = machine.orderedDotTokens;
+  if (!machine.panelRowSweeps || tile <= 0 || keys % tile ||
+      keys % batch || batch > tile || keys <= tile)
+    return false;
+  // For an inclusive owner prefix, round the last shared key up to a
+  // packet. Compare the traffic avoided in private cache with one scan
+  // of the entire source plane at memory bandwidth.
+  double savedElements =
+      double(owners) / batch * ((keys - tile) / 2.) * columns;
+  double savedBytes = savedElements * sizeof(uint16_t);
+  double scanBytes = double(elements) * sizeof(uint16_t);
+  return savedBytes > 4. * scanBytes + machine.l1CacheBytes;
+}
+
 int64_t orderedRegisterUse(const RowMachine &machine, int64_t rows,
                            int64_t scores, int64_t values, bool widen) {
   int64_t lanes = std::max<int64_t>(1, machine.vectorBits / 32);
