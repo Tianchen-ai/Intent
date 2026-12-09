@@ -130,6 +130,19 @@ struct ProductSchedule {
   }
 
   Value scalar(Operation &source, const IRMapping &inputs) {
+    if (auto divide = dyn_cast<arith::FloorDivSIOp>(source)) {
+      auto divisor = getConstantIntValue(divide.getRhs());
+      if (divisor && *divisor > 0 && llvm::isPowerOf2_64(*divisor)) {
+        // Signed shift rounds toward negative infinity for these divisors.
+        Value input = inputs.lookupOrDefault(divide.getLhs());
+        if (input.getType().isIndex())
+          input = wide(input);
+        Value shift = b.create<arith::ConstantOp>(loc,
+            b.getIntegerAttr(input.getType(), llvm::Log2_64(*divisor)));
+        Value result = b.create<arith::ShRSIOp>(loc, input, shift);
+        return divide.getType().isIndex() ? castIndex(result) : result;
+      }
+    }
     IRMapping map;
     for (Value original : source.getOperands()) {
       Value value = inputs.lookupOrDefault(original);
@@ -531,7 +544,8 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
       } else {
         emitFilter(nk, aligned);
       }
-      s.fence(FenceScope::All);
+      // Window transfers have completed. Each column publishes its decoded
+      // values with a compute fence before this WRAM copy.
       b.create<TransferOp>(loc, filter, src, s.number(bk * bn), false);
       s.fence(FenceScope::Transfer);
       Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, start, zero);
