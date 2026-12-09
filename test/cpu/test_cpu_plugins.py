@@ -191,7 +191,10 @@ def test_pack_members_threshold_matches_storage(backend, dtype):
         dimensions = {"Element": "f16" if dtype == "float16" else "bf16", "M": 2, "N": 5}
         ir = cc.compile(I.canonical_ir(kernel.definition, dimensions=dimensions),
                         exit=backend, through="cpu@buffers", text=True)
-    assert b'"cpu.pack_members"' in ir
+    element = b"f16" if dtype == "float16" else b"bf16"
+    assert b'"cpu.owner_space"' in ir
+    assert any(b"arith.cmpf une" in line and b" : " + element in line
+               for line in ir.splitlines())
     indices, count = kernel.run(x)
     expected = torch.tensor([[1, 2, 4, -1, -1], [-1, -1, -1, -1, -1]], dtype=torch.int32)
     torch.testing.assert_close(indices, expected, atol=0, rtol=0)

@@ -30,7 +30,6 @@ using namespace compilerinfra;
 using namespace mlir;
 
 TerminalPrinter mojoMatrixPrinter();
-void lowerMojoScfIfs(Operation *rootOp);
 
 namespace {
 Operation *makeOp(OpBuilder &b, Location loc, StringRef name,
@@ -935,9 +934,12 @@ struct OrderedLowerer {
       return success();
     }
     if (auto load = dyn_cast<memref::LoadOp>(op);
-        load && intentdsl::cpu::isTaskPrivateBuffer(load.getMemref())) {
+        load && intentdsl::kir::privateStorage(op)) {
       Value pointer = privateStacks.at(load.getMemref());
       Value index = map.lookup(load.getIndices().front());
+      if (batch > 1 && !intentdsl::cpu::isTaskPrivateBuffer(load.getMemref()))
+        index = makeAddr(b, loc, pointer, {index, constIdx(b, loc, laneIdx)},
+                         {batch, 1});
       map.map(load, makeOp(b, loc, "load_scalar", {pointer, index},
                            {load.getType()})->getResult(0));
       return success();
@@ -3441,7 +3443,6 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn, int64_t vectorBits,
   }
   for (Operation *op : llvm::reverse(toErase))
     op->erase();
-  lowerMojoScfIfs(prog);
   return success();
 }
 

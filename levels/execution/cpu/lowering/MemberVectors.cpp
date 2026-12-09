@@ -280,12 +280,34 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
   auto hi = staticCpuIndexVal(fn, loop.getUpperBound());
   if (loop->hasAttr("cpu.panel_engine") ||
       !loop.getInductionVar().getType().isIndex() ||
-      staticCpuIndexVal(fn, loop.getStep()) != 1 || !lo || *lo < 0 ||
-      (hi && *hi <= *lo))
+      staticCpuIndexVal(fn, loop.getStep()) != 1 ||
+      (!lo && !loop->hasAttr("cpu.segment_member")) ||
+      (lo && (*lo < 0 || (hi && *hi <= *lo))))
     return reject(loop, "requires a nonnegative unit-step index range outside panel engines");
 
-  auto count = hi ? std::optional<int64_t>(*hi - *lo) : std::nullopt;
-  int64_t width = stripWidth(loop, machine, count);
+  auto count = hi && lo ? std::optional<int64_t>(*hi - *lo) : std::nullopt;
+  auto estimatedCount = count;
+  if (!estimatedCount && loop->hasAttr("cpu.segment_member")) {
+    Value lower = loop.getLowerBound();
+    if (auto index = lower.getDefiningOp<arith::IndexCastOp>())
+      lower = index.getIn();
+    if (auto offset = lower.getDefiningOp<memref::LoadOp>()) {
+      int64_t owners = dimOfCpuView(fn, offset.getMemref(), "cpu.shape", 0) - 1;
+      if (owners > 0)
+        for (auto load : loop.getBody()->getOps<memref::LoadOp>()) {
+          if (load.getIndices().size() != 1 ||
+              load.getIndices().front() != loop.getInductionVar())
+            continue;
+          int64_t items = dimOfCpuView(fn, load.getMemref(), "cpu.shape", 0);
+          if (items > 0) {
+            int64_t average = items / owners;
+            estimatedCount = estimatedCount ? std::min(*estimatedCount, average)
+                                            : average;
+          }
+        }
+    }
+  }
+  int64_t width = stripWidth(loop, machine, estimatedCount);
   if (width < 2)
     return reject(loop, "fewer than two points fit the target vector registers");
   StripPlan plan;
@@ -363,9 +385,9 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
   DenseSet<Value> alignedRamps;
   DenseSet<Value> nonnegativeRamps;
   std::optional<compilerinfra::IntegerRangeContext> ranges;
-  if (*lo % width == 0)
+  if (lo && *lo % width == 0)
     alignedRamps.insert(loop.getInductionVar());
-  if (*lo >= 0)
+  if (lo && *lo >= 0)
     nonnegativeRamps.insert(loop.getInductionVar());
   SmallVector<Access> accesses;
   bool hasTransfer = false;
@@ -751,14 +773,18 @@ struct TransposeMemberTile : OpRewritePattern<scf::ForOp> {
     int64_t fullRows = rows / tile * tile, fullColumns = *columns / tile * tile;
     Location loc = loop.getLoc();
     Value step = rw.create<arith::ConstantIndexOp>(loc, tile);
-    Value rowsEnd = rw.create<arith::ConstantIndexOp>(loc, fullRows);
     Value columnsEnd = rw.create<arith::ConstantIndexOp>(loc, fullColumns);
-    Value active = rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, row, rowsEnd);
     Value remainder = rw.create<arith::RemUIOp>(loc, row, step);
     Value head = rw.create<arith::CmpIOp>(
         loc, arith::CmpIPredicate::eq, remainder, loop.getLowerBound());
-    auto region = rw.create<scf::IfOp>(loc, active, /*withElseRegion=*/true);
-    rw.setInsertionPoint(region.thenYield());
+    scf::IfOp region;
+    if (fullRows != rows) {
+      Value rowsEnd = rw.create<arith::ConstantIndexOp>(loc, fullRows);
+      Value active =
+          rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, row, rowsEnd);
+      region = rw.create<scf::IfOp>(loc, active, /*withElseRegion=*/true);
+      rw.setInsertionPoint(region.thenYield());
+    }
     auto leader = rw.create<scf::IfOp>(loc, head, /*withElseRegion=*/false);
     rw.setInsertionPoint(leader.thenYield());
     auto blocks = rw.create<scf::ForOp>(loc, loop.getLowerBound(), columnsEnd, step);
@@ -785,8 +811,10 @@ struct TransposeMemberTile : OpRewritePattern<scf::ForOp> {
       remap.map(loop.getLowerBound(), columnsEnd);
       rw.clone(*loop, remap);
     }
-    rw.setInsertionPoint(region.elseYield());
-    rw.clone(*loop);
+    if (region) {
+      rw.setInsertionPoint(region.elseYield());
+      rw.clone(*loop);
+    }
     rw.eraseOp(loop);
     return success();
   }

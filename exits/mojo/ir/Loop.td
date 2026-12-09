@@ -8,36 +8,6 @@ def ErfcOp : Op<RowMojo_Dialect, "erfc", [Pure, SameOperandsAndResultType]> {
   let results = (outs TypeOrContainer<F32, "f32 scalar or tile">:$result);
 }
 class RowInst<string mnemonic,list<Trait> traits=[]> : Op<RowMojo_Dialect,mnemonic,traits>;
-def ScanColumns : RowInst<"sweep",[SingleBlock]> {
- let arguments=(ins Variadic<AnyType>:$initial, StrAttr:$range, I64Attr:$width, StrAttr:$algebra);
- let results=(outs Variadic<AnyType>:$result);let regions=(region AnyRegion:$body);
-}
-def LaneRead : RowInst<"read"> {let arguments=(ins AnyMemRef:$source,Index:$row,Index:$column);let results=(outs AnyFixedVectorOfNonZeroRank:$result);}
-def LaneWrite : RowInst<"write"> {let arguments=(ins AnyMemRef:$dest,Index:$row,Index:$column,AnyFixedVectorOfNonZeroRank:$value);}
-def RowCacheStore : RowInst<"row_cache_store"> {let arguments=(ins Index:$column,AnyType:$value,I64Attr:$slot);}
-def RowCacheLoad : RowInst<"row_cache_load"> {let arguments=(ins Index:$column,I64Attr:$slot);let results=(outs AnyType:$value);}
-def ValueExpr : RowInst<"apply"> {let arguments=(ins Variadic<AnyType>:$inputs,StrAttr:$kind);let results=(outs AnyType:$result);}
-def StepYield : RowInst<"yield",[Terminator]> {let arguments=(ins Variadic<AnyType>:$values);}
-def OwnerRead : RowInst<"owner_read"> {let arguments=(ins AnyMemRef:$source,Index:$row);let results=(outs AnyType:$value);}
-def MojoSegmentFold : RowInst<"segment_fold",[SingleBlock]> {
-  let arguments=(ins AnyMemRef:$offsets,Index:$row,Index:$column);
-  let results=(outs AnyVectorOfAnyRank:$values);let regions=(region AnyRegion:$body);
-}
-def MojoSegmentSize : RowInst<"segment_size"> {
-  let arguments=(ins AnyMemRef:$offsets,Index:$row,Index:$column);let results=(outs AnyVectorOfAnyRank:$values);
-}
-def OwnerWrite : RowInst<"owner_write"> {let arguments=(ins AnyMemRef:$destination,Index:$row,AnyType:$value);}
-def MojoIndirectRead : Op<RowMojo_Dialect,"indexed_read"> {
-  let arguments=(ins AnyMemRef:$table,AnyMemRef:$ids,Index:$row,Index:$col);
-  let results=(outs AnyVectorOfAnyRank:$lanes);
-}
-def RowMojo_Dialect_KeyCounts : Op<RowMojo_Dialect,"key_counts"> {
-  let arguments=(ins AnyMemRef:$source,Index:$row,Index:$column,I64Attr:$extent,I64Attr:$span);let results=(outs AnyVectorOfAnyRank:$counts);
-}
-def RowMojo_Dialect_SumColumns : Op<RowMojo_Dialect,"sum_columns"> {
-  let arguments=(ins AnyMemRef:$source,Index:$row,Index:$column,I64Attr:$extent);let results=(outs AnyVectorOfAnyRank:$counts);
-}
-
 // Terminal matrix operations
 def MojoMatrixProgram : RowInst<"matrix_program",[SingleBlock]> {
   let regions=(region AnyRegion:$panel, AnyRegion:$host);
@@ -432,9 +402,6 @@ def MojoCOwnerCall : RowInst<"c_owner_call"> {
 }
 
 // Terminal row operations
-def MojoRowProgram : RowInst<"row_program",[SingleBlock]> {
-  let regions=(region AnyRegion:$kernel, AnyRegion:$host);
-}
 def MojoRuntimeSource : RowInst<"runtime_source"> {
   let arguments=(ins FlatSymbolRefAttr:$implementation);
 }
@@ -496,26 +463,6 @@ def MojoTupleField : RowInst<"tuple_field"> {
 def MojoUniform : RowInst<"uniform", [Pure]> {
   let arguments=(ins UI64:$seed, AnyType:$counter, I64Attr:$width);
   let results=(outs AnyType:$samples);
-}
-def MojoWelfordVecStep : RowInst<"welford_vec_step", [Pure]> {
-  let arguments=(ins AnyType:$x, AnyType:$mean, AnyType:$m2, I32:$step_n, I64Attr:$width);
-  let results=(outs AnyType:$next_mean, AnyType:$next_m2);
-}
-def MojoWelfordVecReduce : RowInst<"welford_vec_reduce", [Pure]> {
-  let arguments=(ins I32:$step_n, AnyType:$mean, AnyType:$m2, I64Attr:$width);
-  let results=(outs AnyType:$summary);
-}
-def MojoWelfordScalarStep : RowInst<"welford_scalar_step", [Pure]> {
-  let arguments=(ins AnyType:$state, F32:$sample);
-  let results=(outs AnyType:$summary);
-}
-def MojoTranspose8x8 : RowInst<"transpose_8x8", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments=(ins AnyType:$src, Index:$src_off, Index:$src_s0,
-                     AnyType:$dst, Index:$dst_off, Index:$dst_s0, TypeAttr:$dtype);
-}
-def MojoSimdScanSum : RowInst<"simd_scan_sum", [Pure]> {
-  let arguments=(ins AnyType:$input, AnyType:$carry, I64Attr:$width);
-  let results=(outs AnyType:$prefix, AnyType:$next_carry);
 }
 def MojoCRowHostFn : RowInst<"c_row_host_fn",[SingleBlock]> {
   let arguments=(ins ArrayAttr:$arg_types, BoolAttr:$has_key_bounds);

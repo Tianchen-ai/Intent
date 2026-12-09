@@ -26,13 +26,6 @@ def MatrixProgramOp : Op<WeftHost_Dialect, "matrix_program"> {
   let regions = (region AnyRegion:$task, AnyRegion:$host);
 }
 
-def RowProgramOp : Op<WeftHost_Dialect, "row_program"> {
-  let arguments = (ins ArrayAttr:$rows, ArrayAttr:$shape_parameters,
-                       DenseI64ArrayAttr:$contiguous_slots,
-                       DenseI64ArrayAttr:$task_ranks);
-  let regions = (region AnyRegion:$task, AnyRegion:$host);
-}
-
 def OwnerProgramOp : Op<WeftHost_Dialect, "owner_program"> {
   let arguments = (ins I64Attr:$owners, I64Attr:$grain,
                        ArrayAttr:$shape_parameters,

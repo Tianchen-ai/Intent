@@ -235,6 +235,42 @@ Value broadcastWeight(OpBuilder &b, Location loc, Value value, Type type,
                                     splat.getAxisAttr());
 }
 
+// A contiguous memory-fed score needs only a load and arithmetic. Its peak
+// and mass are independent SIMD reductions. Fusing them here introduces a
+// scalar dependent exponential and rescales the running mass at every point.
+bool useIndependentSimdReductions(OrderedOwnerSpace space, func::FuncOp fn,
+                                  const RowMachine &machine) {
+  if (!space->hasAttr("cpu.row_projection"))
+    return false;
+  auto loops = space.getBody().front().getOps<scf::ForOp>();
+  auto first = loops.begin();
+  if (first == loops.end())
+    return false;
+  auto peak = *first;
+  auto hi = getConstantIntValue(peak.getUpperBound());
+  if (!hi || *hi < machine.vectorBits / 32 ||
+      getConstantIntValue(peak.getLowerBound()) != 0 ||
+      getConstantIntValue(peak.getStep()) != 1)
+    return false;
+  auto loads = peak.getBody()->getOps<memref::LoadOp>();
+  if (!llvm::hasSingleElement(loads))
+    return false;
+  auto load = *loads.begin();
+  auto buffer = dyn_cast<BlockArgument>(load.getMemref());
+  if (!buffer || buffer.getOwner() != &fn.front() || load.getIndices().empty() ||
+      load.getIndices().back() != peak.getInductionVar() ||
+      llvm::is_contained(load.getIndices().drop_back(), peak.getInductionVar()))
+    return false;
+  auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+      buffer.getArgNumber(), "cpu.strides");
+  if (!strides || strides.empty() || strides.asArrayRef().back() != 1)
+    return false;
+  return llvm::all_of(peak.getBody()->without_terminator(), [&](Operation &op) {
+    return &op == load.getOperation() ||
+           op.getName().getDialectNamespace() == "arith";
+  });
+}
+
 // Express the lanes of a pointwise slice expression as a reduction loop.
 // MemberVectors uses the ordinary access and register-pressure checks on it.
 struct LowerLaneSum : OpRewritePattern<OrderedLaneSum> {
@@ -345,7 +381,8 @@ struct OnlineContractions
         auto *machine = profile.services.get<RowMachine>();
         auto *facts = profile.services.get<CallFacts>();
         auto batch = space->getAttrOfType<IntegerAttr>("cpu.owner_batch");
-        if (!machine || !facts || space->hasAttr("cpu.score_tile") ||
+        if (!machine || !facts || useIndependentSimdReductions(space, fn, *machine) ||
+            space->hasAttr("cpu.score_tile") ||
             space->hasAttr("cpu.fold_tile") ||
             space->hasAttr("cpu.owner_pitch") ||
             (batch && batch.getInt() > machine->packedOwners))

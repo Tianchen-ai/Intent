@@ -34,31 +34,11 @@
           "strategies": ["levels/execution/cpu::contract-blocks"],
           "realizer": "levels/execution/cpu::own-output-blocks"
         },
-        "levels/execution/cpu::partition": {
-          "strategies": [
-            "levels/execution/cpu::tuple-reduction",
-            "levels/execution/cpu::row-scan",
-            "levels/execution/cpu::segment-reduction",
-            "levels/execution/cpu::key-reduction",
-            "levels/execution/cpu::keyed-atomics",
-            "levels/execution/cpu::scatter-reduction",
-            "levels/execution/cpu::indexed-rows",
-            "levels/execution/cpu::row-reduction",
-            "levels/execution/cpu::pointwise"
-          ],
-          "realizer": "levels/execution/cpu::group-rows"
-        },
         "levels/execution/cpu::storage": {
           "strategies": [
             "levels/execution/cpu::private-values"
           ],
           "realizer": "levels/execution/cpu::allocate"
-        },
-        "levels/execution/cpu::permutation": {
-          "strategies": [
-            "levels/execution/cpu::rectangular-copy"
-          ],
-          "realizer": "levels/execution/cpu::permute-rows"
         }
       }
     },

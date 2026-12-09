@@ -1,7 +1,6 @@
 #include "WeftTypes.h"
 #include "../legalize/Matrix.h"
 #include "../legalize/Ordered.h"
-#include "../legalize/Rows.h"
 #include "compilerinfra/Assembly.h"
 #include "compilerinfra/Contract.h"
 #include "compilerinfra/Proofs.h"
@@ -279,7 +278,6 @@ void intentdsl::wefthost::WeftHostDialect::initialize() {
   TaskContractOp::attachInterface<WeftTaskContractModel>(*ctx);
   MatrixProgramOp::attachInterface<WeftRegionBranchModel<MatrixProgramOp>>(
       *ctx);
-  RowProgramOp::attachInterface<WeftRegionBranchModel<RowProgramOp>>(*ctx);
   OwnerProgramOp::attachInterface<WeftRegionBranchModel<OwnerProgramOp>>(*ctx);
   TaskKernelOp::attachInterface<WeftRegionBranchModel<TaskKernelOp>>(*ctx);
   TaskScanOp::attachInterface<WeftRegionBranchModel<TaskScanOp>>(*ctx);
@@ -363,11 +361,10 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
   std::string phase;
   intentdsl::CallFacts facts;
   RecordFields record;
-  int64_t tailVecWidth;
   const compilerinfra::TargetProfile &profile;
   Lower(StringRef p, const intentdsl::CallFacts &f, const RecordFields &r,
-        int64_t tv, const compilerinfra::TargetProfile &target)
-      : phase(p.str()), facts(f), record(r), tailVecWidth(tv), profile(target) {}
+        const compilerinfra::TargetProfile &target)
+      : phase(p.str()), facts(f), record(r), profile(target) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<intentdsl::wefthost::WeftHostDialect, arith::ArithDialect,
                     math::MathDialect>();
@@ -375,8 +372,7 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
 
   void runOnOperation() final {
     ModuleOp m = getOperation();
-    if (hasWeftMatrixProgram(m) || hasWeftRowProgram(m) ||
-        hasWeftOwnerProgram(m))
+    if (hasWeftMatrixProgram(m) || hasWeftOwnerProgram(m))
       return;
     auto f = *m.getOps<func::FuncOp>().begin();
     if (phase == "legal") {
@@ -399,23 +395,19 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
         return;
       }
     } else {
-      if (failed(lowerWeftRow(f, facts, record.grouped, tailVecWidth))) {
-        signalPassFailure();
-        return;
-      }
+      f.emitError("expected an owner or matrix task for Weft");
+      return signalPassFailure();
     }
     intentdsl::cpu::narrowMaterializedAddresses(m);
   }
 };
 
-struct PublishWeftRowAndOrderedABI
-    : PassWrapper<PublishWeftRowAndOrderedABI, OperationPass<ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PublishWeftRowAndOrderedABI)
+struct PublishWeftOrderedABI
+    : PassWrapper<PublishWeftOrderedABI, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PublishWeftOrderedABI)
   void runOnOperation() final {
     ModuleOp m = getOperation();
-    bool isRow = hasWeftRowProgram(m);
-    bool isOwner = hasWeftOwnerProgram(m);
-    if (!isRow && !isOwner)
+    if (!hasWeftOwnerProgram(m))
       return;
     auto fn = *m.getOps<func::FuncOp>().begin();
     auto &prog = fn.front().front();
@@ -423,8 +415,7 @@ struct PublishWeftRowAndOrderedABI
     fn->setAttr("weft_host.entry", b.getStringAttr("intent_entry"));
     llvm::SmallVector<char> buf;
     llvm::raw_svector_ostream os(buf);
-    llvm::Error err = isRow ? describeWeftRowPackage(fn, prog, os)
-                            : describeWeftOrderedPackage(fn, prog, os);
+    llvm::Error err = describeWeftOrderedPackage(fn, prog, os);
     if (err) {
       m.emitError() << llvm::toString(std::move(err));
       signalPassFailure();
@@ -438,13 +429,13 @@ struct PublishWeftRowAndOrderedABI
 
 void lower(OpPassManager &pm, StringRef phase,
            const intentdsl::CallFacts &facts, const RecordFields &record,
-           int64_t tailVecWidth, const compilerinfra::TargetProfile &profile) {
-  pm.addPass(std::make_unique<Lower>(phase, facts, record, tailVecWidth, profile));
+           const compilerinfra::TargetProfile &profile) {
+  pm.addPass(std::make_unique<Lower>(phase, facts, record, profile));
 }
 
 void publishWeftABI(OpPassManager &pm) {
   publishWeftMatrixABI(pm);
-  pm.addPass(std::make_unique<PublishWeftRowAndOrderedABI>());
+  pm.addPass(std::make_unique<PublishWeftOrderedABI>());
 }
 
 LogicalResult verifyHost(ModuleOp m, const compilerinfra::TargetProfile &p,
@@ -454,11 +445,6 @@ LogicalResult verifyHost(ModuleOp m, const compilerinfra::TargetProfile &p,
     if (phase == "legal")
       return m.emitError("unexpected weft_host.matrix_program at weft@legal");
     return verifyWeftMatrix(m, p, callable);
-  }
-  if (hasWeftRowProgram(m)) {
-    if (phase == "legal")
-      return m.emitError("unexpected weft_host.row_program at weft@legal");
-    return verifyWeftRow(m, p, callable);
   }
   if (hasWeftOwnerProgram(m)) {
     if (phase == "legal")

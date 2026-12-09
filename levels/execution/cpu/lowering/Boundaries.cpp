@@ -1,20 +1,15 @@
 #include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
-#include "intentdsl/levels/execution/cpu/ir/RowSchedule.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
-#include "intentdsl/levels/algorithm/kir/ir/Permutation.h"
-#include "intentdsl/levels/execution/cpu/ir/Traversal.h"
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
-#include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
-#include "intentdsl/levels/execution/cpu/ir/Pack.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
@@ -32,8 +27,7 @@ void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBi
 void addOrderedProjections(OpPassManager &, const TargetProfile &);
 void addOnlineContractions(OpPassManager &, const TargetProfile &);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
-                         StringRef storage, StringRef taskOp,
-                         bool logicalBody) {
+                         StringRef storage) {
   auto funcs = m.getOps<func::FuncOp>();
   if (!llvm::hasSingleElement(funcs))
     return m.emitError("expected one host");
@@ -44,107 +38,7 @@ LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
   if (matrixTask(fn))
     return storage == "pending" ? verifyMatrixTask(fn, profile, storage)
                                 : verifyMatrixBuffers(fn, profile, storage);
-  if (!llvm::hasSingleElement(fn.getBody()) || fn.front().empty() ||
-      !isa<func::ReturnOp>(fn.front().back()) || fn.getNumResults() != 0)
-    return fn.emitError("expected task, join, return");
-  if(failed(intentdsl::verifyDomain(fn)))return failure();
-  auto &task = fn.front().front();
-  if (task.getName().getStringRef() != taskOp || !task.getResult(0).hasOneUse())
-    return fn.emitError("join must complete the owned task range");
-  auto *join = *task.getResult(0).getUsers().begin();
-  if (join->getBlock() != &fn.front() || join->getName().getStringRef() != "cpu.join")
-    return fn.emitError("join must complete the owned task range");
-  for (Operation &op : fn.front().without_terminator())
-    if (&op != &task && &op != join && !isPure(&op))
-      return op.emitError("unexpected host operation alongside the row task");
-  auto rows = task.getAttrOfType<ArrayAttr>("rows");
-  auto *machine = profile.services.get<RowMachine>();
-  if (!machine || !machine->accepts(rows))
-    return task.emitError("invalid row partition");
-  if (auto unroll = task.getAttr("cpu.unroll")) {
-    auto uInt = dyn_cast<IntegerAttr>(unroll);
-    if (!uInt || !machine->acceptsUnroll(uInt.getInt()))
-      return task.emitError("invalid row sweep unroll factor");
-  }
-  if (auto segW = task.getAttr("cpu.segment_width")) {
-    auto sInt = dyn_cast<IntegerAttr>(segW);
-    if (!sInt || !machine->acceptsSegmentWidth(sInt.getInt()))
-      return task.emitError("invalid segment vector width");
-  }
-  if (!llvm::hasSingleElement(task.getRegion(0)))
-    return task.emitError("expected one task body");
-  auto &body = task.getRegion(0).front();
-  auto domainArg = task.getAttrOfType<IntegerAttr>("domain_arg");
-  if (!domainArg || domainArg.getInt() < 0 ||
-      domainArg.getInt() >= int64_t(fn.getNumArguments()) ||
-      task.getOperands() != fn.getArguments() ||
-      body.getNumArguments() != 1 + fn.getNumArguments() ||
-      !body.getArgument(0).getType().isIndex() ||
-      TypeRange(body.getArguments().drop_front()) != fn.getArgumentTypes())
-    return task.emitError("invalid task capture ABI");
-  int64_t domain = domainArg.getInt();
-  auto walk=task.getAttrOfType<StringAttr>("cpu.walk");
-  auto tile=task.getAttrOfType<IntegerAttr>("cpu.tile");
-  if(!walk || !tile || (walk!="source" && walk!="destination" && walk!="tile") ||
-     tile.getInt()!=(walk=="tile"?32:1))
-    return task.emitError("invalid task traversal");
-  if(walk!="source"){
-    auto dst = transposeDestination(task);
-    auto matrix = [&](unsigned slot) {
-      auto m = dyn_cast<MemRefType>(fn.getArgument(slot).getType());
-      return m && m.getRank() == 2;
-    };
-    if (!dst || *dst == domain || !matrix(domain) || !matrix(*dst))
-      return task.emitError("permuted tasks require two matrix views");
-    if (storage != "pending" && walk == "tile" && logicalBody) {
-      if (!llvm::hasSingleElement(body.without_terminator()))
-        return task.emitError("expected materialized cpu.transpose_tile");
-      auto &tOp = body.front();
-      if (tOp.getName().getStringRef() != "cpu.transpose_tile" ||
-          tOp.getOperand(0) != body.getArgument(1 + domain) ||
-          tOp.getOperand(1) != body.getArgument(1 + *dst) ||
-          tOp.getAttrOfType<IntegerAttr>("tile").getInt() != 32)
-        return tOp.emitError("invalid cpu.transpose_tile operands or tile size");
-    } else if (logicalBody ||
-               !llvm::hasSingleElement(body.without_terminator()) ||
-               body.front().getName().getStringRef() != "cpu.transpose_tile") {
-      unsigned writes=0;
-      auto accesses=task.walk([&](Operation *o){
-        auto n=o->getName().stripDialect();
-        if(n!="write" && n!="write_panel")return WalkResult::advance();
-        ++writes;auto *read=o->getOperands().back().getDefiningOp();
-        auto axes=o->getAttrOfType<DenseI64ArrayAttr>("axes");
-        return (!axes || axes.asArrayRef()!=ArrayRef<int64_t>({1,0}) ||
-          o->getOperand(0)!=body.getArgument(1 + *dst) || !read || (read->getName().stripDialect()!="read" && read->getName().stripDialect()!="read_panel") ||
-          read->getOperand(0)!=body.getArgument(1 + domain)) ? WalkResult::interrupt() : WalkResult::advance();
-      });
-      if(accesses.wasInterrupted() || !writes)return task.emitError("permutation must copy input members to reversed output coordinates");
-    }
-  }
-  auto attr = task.getAttrOfType<StringAttr>(
-      storage == "pending" ? "cpu.storage" : "cpu.realization");
-  if (!attr || attr != (storage == "pending" ? "private-values" : storage) ||
-      (storage != "pending" && task.hasAttr("cpu.storage")))
-    return task.emitError("invalid storage handoff");
-  if (body.empty() || body.back().getName().getStringRef() != "cpu.end")
-    return task.emitError("missing task completion");
-  if (logicalBody) {
-    if (storage != "pending") {
-      if (walk == "tile")
-        return success();
-      if (packed(body))
-        return verifyPack(body);
-      if (reservations(body))
-        return verifyReservations(body, *profile.services.get<CallFacts>());
-      if (atomicMembers(body))
-        return intentdsl::verifyRowComputation(
-            fn, body.front().getRegion(0).front(),
-            body.getArguments().drop_front(), domain, "cpu", true);
-    }
-    return intentdsl::verifyRowComputation(
-        fn, body, body.getArguments().drop_front(), domain, "cpu", true);
-  }
-  return success();
+  return fn.emitError("expected an owner or matrix task");
 }
 llvm::Error realizeLocalValues(Operation *op, Attribute value,
                                const TargetProfile &profile, RewriterBase &rw,
@@ -157,32 +51,7 @@ llvm::Error realizeLocalValues(Operation *op, Attribute value,
   if (op->getName().getStringRef() == "cpu.owner_task")
     return materializeOwnerBuffers(op->getParentOfType<func::FuncOp>(), rw,
                                    profile, realization);
-  op->setAttr("cpu.realization", rw.getStringAttr(realization));
-  op->removeAttr("cpu.storage");
-  auto &body = op->getRegion(0).front();
-  if (op->getAttrOfType<StringAttr>("cpu.walk") == "tile") {
-    SmallVector<Operation *> oldOps;
-    for (Operation &m : body.without_terminator())
-      oldOps.push_back(&m);
-    OpBuilder::InsertionGuard g(rw);
-    rw.setInsertionPoint(body.getTerminator());
-    OperationState ts(op->getLoc(), "cpu.transpose_tile");
-    auto src = op->getAttrOfType<IntegerAttr>("domain_arg").getInt();
-    auto dst = transposeDestination(*op);
-    if (!dst)
-      return llvm::createStringError("missing transpose tile destination");
-    ts.addOperands({body.getArgument(1 + src), body.getArgument(1 + *dst)});
-    ts.addAttribute("tile", rw.getI64IntegerAttr(32));
-    rw.create(ts);
-    for (Operation *m : llvm::reverse(oldOps))
-      rw.eraseOp(m);
-    return llvm::Error::success();
-  }
-  if (failed(packMemberLoop(body)))
-    return llvm::createStringError("failed to materialize CPU member compaction");
-  if (!packed(body) && !formReservations(body))
-    formAtomicMembers(body);
-  return llvm::Error::success();
+  return llvm::createStringError("expected owner or matrix storage");
 }
 } // namespace intentdsl::cpu
 namespace intentdsl::cpu {
@@ -191,7 +60,6 @@ void addMemberVectorPattern(mlir::RewritePatternSet &,
 }
 
 namespace CI_UNIT_NAMESPACE {
-void rowTasks(Unit &);
 void lowerSparseRows(OpPassManager &, const intentdsl::CallFacts *);
 LogicalResult lowerScalarSparseRows(func::FuncOp, const intentdsl::CallFacts *);
 namespace {
@@ -343,17 +211,10 @@ struct ExpandWeightExp : PassWrapper<ExpandWeightExp, OperationPass<ModuleOp>> {
 struct ScheduleVectorLoops
     : PassWrapper<ScheduleVectorLoops, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ScheduleVectorLoops)
-  ScheduleVectorLoops(const intentdsl::CallFacts &facts,
-                      const intentdsl::cpu::RowMachine &machine)
-      : facts(facts), machine(machine) {}
-  intentdsl::CallFacts facts;
-  intentdsl::cpu::RowMachine machine;
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       if (intentdsl::cpu::ownerTask(fn))
         intentdsl::cpu::lowerColumnPartition(fn);
-      intentdsl::cpu::scheduleRows(fn, facts, machine);
-      intentdsl::cpu::scheduleRowDispatch(fn, machine);
       intentdsl::cpu::schedulePanelMaps(fn);
     }
   }
@@ -546,57 +407,16 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
       b.create(join);
       return;
     }
-    OperationState s(loc, "cpu.task");
-    s.addOperands(fn.getArguments());
-    s.addTypes(b.getIndexType());
-    s.addAttribute("cpu.walk",loop->getAttr("cpu.walk"));
-    if (loop->getAttrOfType<StringAttr>("cpu.walk") != "source") {
-      auto views = intentdsl::transposedCopyViews(loop);
-      if (!views) {
-        loop->emitError("permuted traversal requires a rectangular copy");
-        signalPassFailure();
-        return;
-      }
-      s.addAttribute("cpu.transpose_dst", b.getI64IntegerAttr(views->destination.getArgNumber()));
-    }
-    if(auto partition=loop->getAttr("cpu.member_tasks"))s.addAttribute("cpu.member_tasks",partition);
-    if(auto single=loop->getAttr("cpu.single_dispatcher"))s.addAttribute("cpu.single_dispatcher",single);
-    if(auto keys=loop->getAttr("cpu.key_extent"))s.addAttribute("cpu.key_extent",keys);
-    if(auto bins=loop->getAttr("cpu.batch_extent"))s.addAttribute("cpu.batch_extent",bins);
-    if(auto unroll=loop->getAttr("cpu.unroll"))s.addAttribute("cpu.unroll",unroll);
-    if(auto segW=loop->getAttr("cpu.segment_width"))s.addAttribute("cpu.segment_width",segW);
-    s.addAttribute("cpu.tile",loop->getAttr("cpu.tile"));
-    s.addAttribute("rows", loop->getAttr("cpu.row_groups"));
-    s.addAttribute(
-        "domain_arg",
-        b.getI64IntegerAttr(
-            cast<BlockArgument>(loop->getOperand(0)).getArgNumber()));
-    s.addRegion();
-    auto *task = b.create(s);
-    auto &body = task->getRegion(0).emplaceBlock();
-    IRMapping map;
-    map.map(loop->getRegion(0).front().getArgument(0),
-            body.addArgument(b.getIndexType(), loc));
-    for (auto a : fn.getArguments())
-      map.map(a, body.addArgument(a.getType(), loc));
-    b.setInsertionPointToEnd(&body);
-    for (auto &op : loop->getRegion(0).front())
-      b.clone(op, map);
-    b.setInsertionPoint(loop);
-    OperationState j(loc, "cpu.join");
-    j.addOperands(task->getResult(0));
-    b.create(j);
-    loop->erase();
+    loop->emitError("expected an owner or matrix before task formation");
+    signalPassFailure();
   }
 };
-void registerCost(Unit &);
 void matrixCost(Unit &);
 void matrixTasks(Unit &);
 void ownerTasks(Unit &);
 void sharedOwnerTraversal(Unit &);
 void ownerCost(Unit &);
 void bind(Unit &u) {
-  registerCost(u);
   matrixTasks(u);
   ownerTasks(u);
   sharedOwnerTraversal(u);
@@ -631,12 +451,10 @@ void bind(Unit &u) {
   u.dialects = [](DialectRegistry &r) {
     r.insert<intentdsl::cpu::CpuDialect, mlir::tensor::TensorDialect>();
   };
-  rowTasks(u);
   DecisionFamily f;
   f.name = "storage";
   f.applies = [](Operation *op) {
     return op->getName().getStringRef() == "cpu.owner_task" ||
-           op->getName().getStringRef() == "cpu.task" ||
            op->getName().getStringRef() == "cpu.matrix_task";
   };
   f.read = [](Operation *op) { return op->getAttr("cpu.storage"); };
@@ -696,13 +514,22 @@ void bind(Unit &u) {
         }},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
+      {{"row-to-owner",
+        "cpu@formed",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          intentdsl::cpu::addRowToOwnerPass(pm, p);
+          return llvm::Error::success();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
       {{"share-row-reductions",
         "cpu@formed",
         [](OpPassManager &pm, const TargetProfile &p) {
           if (auto *facts = p.services.get<intentdsl::CallFacts>())
             intentdsl::cpu::addInvariantRowsPass(pm, facts, p.services.get<intentdsl::cpu::RowMachine>());
           return llvm::Error::success();
-        }},
+        },
+        {}, {u.qualify("row-to-owner")}},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
       {{"online-contractions", "cpu@tasked",
@@ -807,16 +634,12 @@ void bind(Unit &u) {
               }
               pm.addPass(std::make_unique<Construct>(
                   phase == "tasked", p.services.get<intentdsl::CallFacts>()));
-              if (phase == "formed")
-                intentdsl::cpu::addRowToOwnerPass(pm, p);
             } else if (phase == "vectorized") {
               auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
               if (!machine || !machine->legalizeScalars)
                 return llvm::createStringError("CPU target lacks scalar legalization");
               machine->legalizeScalars(pm);
-              if (auto *facts = p.services.get<intentdsl::CallFacts>())
-                pm.addPass(
-                    std::make_unique<ScheduleVectorLoops>(*facts, *machine));
+              pm.addPass(std::make_unique<ScheduleVectorLoops>());
             }
             return llvm::Error::success();
           },
@@ -840,27 +663,7 @@ void bind(Unit &u) {
               if(failed(intentdsl::kir::verifyMatrix(fn,"cpu",true)))return failure();
               return intentdsl::cpu::verifyMatrixPartition(fn,fn.front().front(),p);
             }
-            if (failed(intentdsl::verifyLogicalRows(m, "cpu", true)))
-              return failure();
-            auto &op = (*m.getOps<func::FuncOp>().begin()).front().front();
-            auto rowGroups = op.getAttrOfType<ArrayAttr>("cpu.row_groups");
-            auto *caps = p.services.get<intentdsl::cpu::RowMachine>();
-            if (!caps || !caps->accepts(rowGroups))
-              return op.emitError(
-                  "formed row partition is outside target capabilities");
-            if (auto u = op.getAttr("cpu.unroll")) {
-              auto uInt = dyn_cast<IntegerAttr>(u);
-              if (!uInt || !caps->acceptsUnroll(uInt.getInt()))
-                return op.emitError(
-                    "formed row unroll factor is outside target capabilities");
-            }
-            if (auto sw = op.getAttr("cpu.segment_width")) {
-              auto sInt = dyn_cast<IntegerAttr>(sw);
-              if (!sInt || !caps->acceptsSegmentWidth(sInt.getInt()))
-                return op.emitError(
-                    "formed segment vector width is outside target capabilities");
-            }
-            return success();
+            return fn.emitError("expected an owner or matrix after CPU formation");
           }, {},
           [phase](DialectRegistry &registry) {
             if (phase == "panels" || phase == "formed")

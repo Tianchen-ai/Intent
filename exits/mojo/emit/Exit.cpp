@@ -10,6 +10,7 @@ using namespace compilerinfra;
 using namespace mlir;
 namespace CI_UNIT_NAMESPACE {
 void registerVectorPatterns(Unit &, DialectGate &);
+void registerControlPatterns(Unit &, DialectGate &);
 void dialect(DialectRegistry &);
 TerminalPrinter mojoMatrixPrinter();
 void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &, int64_t);
@@ -62,7 +63,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->ownerVectorLanes = std::clamp<int64_t>(*bits / 32, 8, 16);
   caps->narrowOwnerVectorLanes = *bits >= 512 ? 32 : caps->ownerVectorLanes;
   caps->windowUnrollBudget = 512;
-  caps->columnWorksharing = true;
   caps->legalizeScalars = [](OpPassManager &pm) {
     intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::Mojo);
     intentdsl::kir::legalizeArithmetic(pm, intentdsl::kir::MathTarget::Mojo);
@@ -97,12 +97,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   populateMojoMatrixContracts(*matrix, v);
   if (auto e = p.services.provide<intentdsl::cpu::MatrixMachine>(matrix))
     return e;
-  caps->rows = {{1, 64},
-                {2, *bits == 512 ? 128 : 64},
-                {4, *bits == 512 ? 128 : 64},
-                {8, 256}};
-  caps->unrollFactors = {1, 4};
-  caps->estimate = "exits/mojo::simd-row-primitive";
   if (auto e = p.services.provide<intentdsl::cpu::RowMachine>(caps))
     return e;
   return p;
@@ -167,30 +161,23 @@ void bind(Unit &u) {
   addParity({"levels/execution/cpu::row-reduction-and-scan",
              "x86",
              ParityStatus::Implemented,
-             {"exits/mojo::simd-scan-sum", "exits/mojo::welford-step",
-              "exits/mojo::welford-reduce", "exits/mojo::welford-combine",
-              "levels/execution/cpu::row-reduction",
-              "levels/execution/cpu::row-scan"},
-             "SIMD row reductions, Hillis-Steele scan, Welford moments, and L1d row caching"});
+             {"levels/execution/cpu::member-vectors", "exits/mojo::member-vectors"},
+             "Vectorized owner reductions, inclusive scan, and Welford moments"});
   addParity({"levels/execution/cpu::keyed-ticket-reservation",
              "x86",
              ParityStatus::Implemented,
-             {"levels/execution/cpu::key-reduction",
-              "levels/execution/cpu::keyed-atomics"},
-             "Private stack bin tallying, sharded key owners, and single-owner atomic elision"});
+             {"levels/execution/cpu::row-to-owner", "levels/execution/cpu::allocate"},
+             "Private histogram bins and owner atomic RMW"});
   addParity({"levels/execution/cpu::tile-2d-transpose",
              "x86",
              ParityStatus::Implemented,
-             {"exits/mojo::simd-transpose-8x8",
-              "levels/execution/cpu::rectangular-copy",
-              "levels/execution/cpu::permutation"},
-             "In-register 8x8 SIMD butterfly transpose within 32x32 tiles and destination walks"});
+             {"levels/execution/cpu::member-vectors", "exits/mojo::member-vectors"},
+             "Register tiles with contiguous output slices"});
   addParity({"levels/execution/cpu::counter-philox-rng",
              "x86",
              ParityStatus::Implemented,
-             {"exits/mojo::philox-uniform", "levels/execution/cpu::pointwise",
-              "levels/execution/cpu::allocate"},
-             "10-round Philox-4x32 SIMD uniform microkernel with 4-lane contiguous reuse"});
+             {"levels/execution/cpu::row-to-owner", "levels/execution/cpu::member-vectors"},
+             "10-round Philox-4x32 counter RNG"});
   addParity({"levels/execution/cpu::narrow-i32-addressing",
              "x86",
              ParityStatus::Implemented,
@@ -225,6 +212,7 @@ void bind(Unit &u) {
           }},
          COMPILERINFRA_SOURCE});
   registerVectorPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
+  registerControlPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   ExitImplementation exit;
   exit.terminal = mojoMatrixPrinter();
   exit.capabilities = capabilities;

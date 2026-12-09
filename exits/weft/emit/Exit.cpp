@@ -26,7 +26,7 @@ void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &, int64_t,
                                  bool);
 void publishWeftABI(OpPassManager &);
 void lower(OpPassManager &, StringRef, const intentdsl::CallFacts &,
-           const RecordFields &, int64_t, const TargetProfile &);
+           const RecordFields &, const TargetProfile &);
 LogicalResult verifyHost(ModuleOp, const TargetProfile &, StringRef);
 
 namespace {
@@ -181,7 +181,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   };
   caps->l1CacheBytes = options.getInteger("l1_cache_bytes").value_or(0);
   caps->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);
-  caps->structuredRows = false;
   caps->panelRowSweeps = true;
   // ConvertWeftToX86::physicalType uses private arrays above 4096 elements.
   if (p.features.count("weft_brgemm_bf16"))
@@ -241,16 +240,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
                        privStack})))
     return e;
 
-  // Locally reported mvendorid/marchid for the V100 core.
-  bool v100 =
-      options.getString("core") == "0x710/0x8000000058000002" && hasZvfbfmin;
-  int64_t columns =
-      isRvv ? std::max<int64_t>(32, 4 * v) : (*bits == 128 ? 32 : 64);
-  int64_t midGrain = (*bits == 1024 || (*bits == 256 && v100)) ? 2 : 4;
-  caps->rows = {{1, columns}, {midGrain, columns}, {8, columns}, {32, columns}};
-  caps->segmentWidths = (!isRvv && v >= 16) ? SmallVector<int64_t, 2>{8, 16}
-                                            : SmallVector<int64_t, 2>{8};
-  caps->estimate = "exits/weft::row-primitive";
   if (auto e = p.services.provide<intentdsl::cpu::RowMachine>(caps))
     return e;
   return p;
@@ -324,30 +313,23 @@ void bind(Unit &u) {
   addParity({"levels/execution/cpu::row-reduction-and-scan",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/cpu::row-reduction",
-              "levels/execution/cpu::row-scan",
-              "levels/execution/cpu::allocate"},
-             "Vectorized Weft row reductions, inclusive scan, Welford moments, and L1d row caching"});
+             {"levels/execution/cpu::member-vectors", "exits/weft::member-vectors"},
+             "Vectorized owner reductions, inclusive scan, and Welford moments"});
   addParity({"levels/execution/cpu::keyed-ticket-reservation",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/cpu::key-reduction",
-              "levels/execution/cpu::keyed-atomics",
-              "levels/execution/cpu::allocate"},
-             "Private local_alloc range reservations, sharded key owners, and single-owner atomic RMW"});
+             {"levels/execution/cpu::row-to-owner", "levels/execution/cpu::allocate"},
+             "Private histogram bins and owner atomic RMW"});
   addParity({"levels/execution/cpu::tile-2d-transpose",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/cpu::rectangular-copy",
-              "levels/execution/cpu::permutation",
-              "levels/execution/cpu::allocate"},
-             "2D tile and destination-walk rectangular copy tasks"});
+             {"levels/execution/cpu::member-vectors", "exits/weft::member-vectors"},
+             "Register tiles with contiguous output slices"});
   addParity({"levels/execution/cpu::counter-philox-rng",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/cpu::pointwise",
-              "levels/execution/cpu::allocate"},
-             "10-round Philox-4x32 counter RNG with 4-lane contiguous output reuse"});
+             {"levels/execution/cpu::row-to-owner", "levels/execution/cpu::member-vectors"},
+             "10-round Philox-4x32 counter RNG"});
   addParity({"levels/execution/cpu::narrow-i32-addressing",
              "*",
              ParityStatus::Implemented,
@@ -370,7 +352,7 @@ void bind(Unit &u) {
               intentdsl::cpu::addNativeVectorLowering(pm, tailVec * 32);
             const auto *rf = p.services.get<RecordFields>();
             lower(pm, phase, *p.services.get<intentdsl::CallFacts>(), *rf,
-                  tailVec, p);
+                  p);
             if (phase == "callable")
               publishWeftABI(pm);
             return llvm::Error::success();

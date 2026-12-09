@@ -175,25 +175,23 @@ def test_mojo_owner_axis_non_multiple_fast_span_and_weft_transpose_tail():
             "workers": 1,
             "calibration": "x86-1c",
             "arguments": [
-                {"shape": [m, n], "strides": [in_s0 or n, 1]},
-                {"shape": [n, m], "strides": [m, 1]},
+                {"shape": [m, n], "strides": [in_s0 or n, 1], "alias_group": 0},
+                {"shape": [n, m], "strides": [m, 1], "alias_group": 1},
             ],
         }
         with Compiler(library) as base, base.derive({"exits": {"weft": {"options": opts}}}) as cc:
             return cc.compile(
                 I.canonical_ir(examples.transpose),
-                exit="weft", through="weft@realized", text=True
+                exit="weft", through="cpu@vectorized", text=True
             ).decode()
 
     ir_exact_tile = weft_transpose_ir(2048, 2048, in_s0=2048)
     ir_unaligned = weft_transpose_ir(2048, 1003, in_s0=2048)
     ir_ext_100 = weft_transpose_ir(2048, 100, in_s0=2048)
-    # Exact tiles elide both vector-tail and scalar-tail inner task_for loops; N=1003 and N=100 retain them.
-    for ir in (ir_exact_tile, ir_unaligned):
-        assert re.search(r'"weft_host\.task_for"\(%\w+, %arg\d+, %\w+\) \(\{\s*\^bb0\(%\w+: index', ir)
-    assert ir_exact_tile.count("weft_host.task_for") == 2
-    assert ir_unaligned.count("weft_host.task_for") == 4
-    assert ir_ext_100.count("weft_host.task_for") == 4
+    for ir in (ir_exact_tile, ir_unaligned, ir_ext_100):
+        assert "vector.transpose" in ir and "vector.transfer_write" in ir
+    assert "memref.store" not in ir_exact_tile
+    assert "memref.store" in ir_unaligned and "memref.store" in ir_ext_100
     import importlib.util
     if importlib.util.find_spec("weft_core") is not None:
         t_in = torch.randn(2048, 2048, dtype=torch.float16)[:, :1003]
@@ -387,10 +385,10 @@ def test_weft_host_scheduling_is_explicit_in_realized_ir():
     assert "host_parallel_row_intervals" not in row_ir
     assert "weft_host.host_omp_for" in row_ir
     assert re.search(
-        r'"weft_host\.host_omp_for"\(%\w+, (%\w+), %\w+, \1, %\w+\)'
+        r'"weft_host\.host_omp_for"\(%\w+, %\w+, %\w+, %\w+, %\w+\)'
         r' <\{[^}]*has_num_threads = true', row_ir
     )
-    assert "weft_host.host_while" in row_ir
+    assert "arith.minsi" in row_ir and "weft_host.host_call_owner_task" in row_ir
 
 
 @pytest.mark.parametrize("stride", [1, 2])
@@ -556,23 +554,18 @@ def test_csr_spmv_reassoc_vs_strict_ordered_sum():
         with base.derive({"exits": {"mojo": {"options": base_opts}}}) as cc_m:
             m_reassoc = cc_m.compile(reassoc_root, exit="mojo", through="mojo@realized", text=True).decode()
             m_strict = cc_m.compile(strict_root, exit="mojo", through="mojo@realized", text=True).decode()
-            assert "mojo_row.gather_slice" in m_reassoc and "mojo_row.lane_sum" in m_reassoc
-            assert "mojo_row.lane_sum" not in m_strict
+            assert "mojo_row.masked_gather" in m_reassoc and "mojo_row.horizontal_reduce" in m_reassoc
+            assert "mojo_row.horizontal_reduce" not in m_strict
 
         with base.derive({"exits": {"weft": {"options": base_opts}}}) as cc_w:
-            w_tasked = cc_w.compile(reassoc_root, exit="weft", through="cpu@tasked", text=True).decode()
+            w_vector = cc_w.compile(reassoc_root, exit="weft", through="cpu@vectorized", text=True).decode()
             w_reassoc = cc_w.compile(reassoc_root, exit="weft", through="weft@realized", text=True).decode()
             w_strict = cc_w.compile(strict_root, exit="weft", through="weft@realized", text=True).decode()
-            assert "cpu.segment_width = 16 : i64" in w_tasked
+            assert "vector.gather" in w_vector and "vector<16xf32>" in w_vector
             assert "weft_host.task_reduce" in w_reassoc
-            assert "!weft_host.type<value,f32,[16],[2]>" in w_reassoc
             assert "weft_host.task_reduce" not in w_strict
-            # Checkpoint round-trip rejects invalid segment_width on cpu@tasked.
-            forged = w_tasked.replace("cpu.segment_width = 16 : i64", "cpu.segment_width = 32 : i64")
-            with pytest.raises(Exception):
-                cc_w.compile(forged.encode(), exit="weft", after="cpu@tasked", through="weft@realized", text=True)
 
-        # Short average segment length (nnz=8) selects segment_width=8 via CPU partition cost model.
+        # The member strip narrows to the short average segment length.
         short_opts = dict(base_opts)
         short_opts["arguments"] = [
             {"shape": [32769], "strides": [1]},
@@ -582,11 +575,10 @@ def test_csr_spmv_reassoc_vs_strict_ordered_sum():
             {"shape": [32768], "strides": [1]},
         ]
         with base.derive({"exits": {"weft": {"options": short_opts}}}) as cc_ws:
-            ws_tasked = cc_ws.compile(reassoc_root, exit="weft", through="cpu@tasked", text=True).decode()
+            ws_vector = cc_ws.compile(reassoc_root, exit="weft", through="cpu@vectorized", text=True).decode()
             ws_realized = cc_ws.compile(reassoc_root, exit="weft", through="weft@realized", text=True).decode()
-            assert "cpu.segment_width = 8 : i64" in ws_tasked
+            assert "vector.gather" in ws_vector and "vector<8xf32>" in ws_vector
             assert "weft_host.task_reduce" in ws_realized
-            assert "!weft_host.type<value,f32,[8],[2]>" in ws_realized
 
 
 def test_bound_integer_precondition():
@@ -1215,7 +1207,7 @@ def test_packed_reduction_simd_fastpath_and_bangc_panel_fold():
 
 
 @pytest.mark.parametrize(
-    ("expected_cal", "scope", "bits", "model", "mvendorid", "marchid", "cpuinfo_isa", "matrix_ext", "expect_zvfbfmin", "expect_mid_grain"),
+    ("expected_cal", "scope", "bits", "model", "mvendorid", "marchid", "cpuinfo_isa", "matrix_ext", "expect_zvfbfmin"),
     [
         (
             "sg2044",
@@ -1227,7 +1219,6 @@ def test_packed_reduction_simd_fastpath_and_bangc_panel_fold():
             "rv64imafdcv_zfh_zvfh",
             "none",
             False,
-            4,
         ),
         (
             "rvv-v100",
@@ -1239,7 +1230,6 @@ def test_packed_reduction_simd_fastpath_and_bangc_panel_fold():
             "rv64imafdcvh_zfbfmin_zfh_zba_zbb_zvfbfmin_zvfbfwma_zvfh",
             "none",
             True,
-            2,
         ),
         (
             "k1",
@@ -1251,7 +1241,6 @@ def test_packed_reduction_simd_fastpath_and_bangc_panel_fold():
             "rv64imafdcv_zfh_zba_zvfh_ime",
             "spacemit-ime1",
             False,
-            4,
         ),
         (
             "k3-x100",
@@ -1263,7 +1252,6 @@ def test_packed_reduction_simd_fastpath_and_bangc_panel_fold():
             "rv64imafdcvh_zfh_zba_zvfh",
             "none",
             False,
-            4,
         ),
         (
             "k3-a100",
@@ -1275,7 +1263,6 @@ def test_packed_reduction_simd_fastpath_and_bangc_panel_fold():
             "rv64imafdcvh_zfh_zba_zvfh",
             "spacemit-ime2",
             False,
-            2,
         ),
     ],
 )
@@ -1290,7 +1277,6 @@ def test_riscv_weft_target_profiles(
     cpuinfo_isa,
     matrix_ext,
     expect_zvfbfmin,
-    expect_mid_grain,
 ):
     from dataclasses import dataclass
     from types import SimpleNamespace
@@ -1372,9 +1358,10 @@ def test_riscv_weft_target_profiles(
             {"exits": {"weft": {"options": compile_opts}}}
         ) as cc:
             raw_pkg, _ = cc.compile_runtime(root, exit="weft")
+            vectorized = cc.compile(root, exit="weft", through="cpu@vectorized", text=True)
         pkg = json.loads(raw_pkg)
-        grains = [r["grain"] for r in pkg["rows"]]
-        assert grains[1] == expect_mid_grain
+        assert pkg["rows"] == [{"columns": 1, "grain": 8}]
+        assert f"vector<{bits // 32}xf32>".encode() in vectorized
 
         @I.kernel
         def _unused_second_input(

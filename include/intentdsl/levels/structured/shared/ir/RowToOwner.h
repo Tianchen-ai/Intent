@@ -441,6 +441,39 @@ struct Scan : OpConversionPattern<typename Row::Dialect_ScanSum> {
     Value one = rw.create<arith::ConstantIndexOp>(loc, 1);
     Value seed = rw.create<arith::ConstantIntOp>(loc, 0, 32);
     Value fill = rw.create<arith::ConstantIntOp>(loc, scatter.getFill(), 32);
+    if constexpr (Row::linearCompact) {
+      auto total = rw.create<scf::ForOp>(
+          loc, zero, end, one, seed,
+          [&](OpBuilder &b, Location loc, Value member, ValueRange carry) {
+            DenseMap<Value, Value> points;
+            Value delta = point(b, loc, input, member, points);
+            Value present = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne,
+                                                    delta, seed);
+            b.create<scf::IfOp>(loc, present, [&](OpBuilder &b, Location loc) {
+              (*indices)[axis] =
+                  b.create<arith::IndexCastOp>(loc, b.getIndexType(), carry.front());
+              Value position = b.create<arith::IndexCastOp>(loc, b.getI32Type(), member);
+              b.create<memref::StoreOp>(loc, position, view, *indices);
+              b.create<scf::YieldOp>(loc);
+            });
+            Value prefix = b.create<arith::AddIOp>(loc, carry.front(), delta);
+            b.create<scf::YieldOp>(loc, prefix);
+          });
+      Value last = rw.create<arith::IndexCastOp>(loc, rw.getIndexType(),
+                                                  total.getResult(0));
+      rw.create<scf::ForOp>(
+          loc, last, end, one, ValueRange{},
+          [&](OpBuilder &b, Location loc, Value member, ValueRange) {
+            (*indices)[axis] = member;
+            b.create<memref::StoreOp>(loc, fill, view, *indices);
+            b.create<scf::YieldOp>(loc);
+          });
+      rw.create<memref::StoreOp>(loc, total.getResult(0), scatter.getCounts(),
+                                 *counts);
+      rw.eraseOp(scatter);
+      rw.eraseOp(op);
+      return success();
+    }
     auto total = rw.create<scf::ForOp>(
         loc, zero, end, one, seed,
         [&](OpBuilder &b, Location loc, Value member, ValueRange carry) {

@@ -24,6 +24,7 @@ struct CpuRows {
   static constexpr llvm::StringLiteral momentsAttr = "cpu.moments";
   static constexpr llvm::StringLiteral momentSampleAttr = "cpu.moment_sample";
   static constexpr bool convertsScanCast = true;
+  static constexpr bool linearCompact = true;
   using CastOp = cpu::cast;
   using OrderedOwnerSpace = cpu::OrderedOwnerSpace;
   using read = cpu::read;
@@ -118,6 +119,7 @@ struct SegmentStore : OpConversionPattern<cpu::Dialect_Ordered> {
     Value step = rw.create<arith::ConstantIndexOp>(loc, 1);
     Value seed = rw.create<arith::ConstantFloatOp>(loc, APFloat(0.f), rw.getF32Type());
     auto loop = rw.create<scf::ForOp>(loc, begin, end, step, seed);
+    loop->setAttr("cpu.segment_member", rw.getUnitAttr());
     if (bitEnumContainsAll(flags(op), arith::FastMathFlags::reassoc))
       loop->setAttr("kir.reassociate", rw.getUnitAttr());
     rw.setInsertionPointToEnd(loop.getBody());
@@ -218,7 +220,7 @@ struct PrivateTickets : OpConversionPattern<cpu::Dialect_Ticket> {
     });
     auto type = mlir::cast<RankedTensorType>(op.getValues().getType());
     rw.replaceOp(op, generate(rw, loc, type, extent, [&](OpBuilder &b, Value i) {
-      return b.create<cpu::BufferLoad>(loc, b.getI32Type(), buffer, i).getResult();
+      return b.create<memref::LoadOp>(loc, buffer, i).getResult();
     }));
     return success();
   }
@@ -284,12 +286,32 @@ struct PrivateHistogram : OpConversionPattern<cpu::Dialect_CountKeys> {
     rw.create<scf::ForOp>(loc, begin, end, step, ValueRange{},
                          [&](OpBuilder &b, Location loc, Value point, ValueRange) {
       Value key = b.create<memref::LoadOp>(loc, source, point);
-      if (isa<FloatType>(key.getType()))
-        key = b.create<arith::FPToSIOp>(loc, b.getI32Type(), key);
-      if (!key.getType().isIndex())
-        key = b.create<arith::IndexCastOp>(loc, b.getIndexType(), key);
-      Value inRange = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, key, bins);
+      Value inRange;
+      if (auto type = dyn_cast<FloatType>(key.getType())) {
+        auto compare = (type.getWidth() == 64 || extent > (1 << 24))
+                           ? b.getF64Type()
+                           : b.getF32Type();
+        if (type != compare)
+          key = b.create<arith::ExtFOp>(loc, compare, key);
+        auto fp = [&](double value) -> Value {
+          return b.create<arith::ConstantOp>(loc, b.getFloatAttr(compare, value));
+        };
+        Value orderedLow =
+            b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OGT, key, fp(-1));
+        Value orderedHigh =
+            b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OLT, key,
+                                   fp(std::min<int64_t>(extent, int64_t{1} << 31)));
+        inRange = b.create<arith::AndIOp>(loc, orderedLow, orderedHigh);
+      } else {
+        if (!key.getType().isIndex())
+          key = b.create<arith::IndexCastOp>(loc, b.getIndexType(), key);
+        inRange = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, key, bins);
+      }
       b.create<scf::IfOp>(loc, inRange, [&](OpBuilder &b, Location loc) {
+        if (isa<FloatType>(key.getType())) {
+          key = b.create<arith::FPToSIOp>(loc, b.getI32Type(), key);
+          key = b.create<arith::IndexCastOp>(loc, b.getIndexType(), key);
+        }
         Value old = b.create<cpu::BufferLoad>(loc, b.getI32Type(), buffer, key);
         Value count = b.create<arith::AddIOp>(loc, old, one);
         b.create<cpu::BufferStore>(loc, count, buffer, key);

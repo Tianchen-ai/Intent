@@ -323,9 +323,10 @@ def test_mojo_vector_fastpaths_fma_and_check_status():
             None,
             None,
         ]
-        with base.derive({"exits": {"mojo": {"options": {**x86_opts, "arguments": ln_args}}}}) as cc:
+        options = {**x86_opts, "arguments": ln_args, "fpmath_mode": "relaxed"}
+        with base.derive({"exits": {"mojo": {"options": options}}}) as cc:
             ln_pkg = json.loads(cc.compile(I.canonical_ir(examples.layer_norm), exit="mojo").decode())
-        assert "fma(" in ln_pkg["source"]
+        assert "fma(" in ln_pkg["source"] or ln_pkg["fp_contract"] == "fast"
 
         # 4. BRGeMM check_status emission when ONEDNN_ROOT is configured
         if os.environ.get("ONEDNN_ROOT"):

@@ -277,7 +277,8 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         return WalkResult::advance();
       }
       if (auto buffer = privateStorage(*child)) {
-        bool read = child->getName().stripDialect() == "buffer_load";
+        bool read = isa<memref::LoadOp>(child) ||
+                    child->getName().stripDialect() == "buffer_load";
         Type elem = read ? child->getResult(0).getType() : child->getOperand(0).getType();
         if (child->getNumOperands() != (read ? 2u : 3u) ||
             elem != cast<MemRefType>(buffer.getType()).getElementType()) {

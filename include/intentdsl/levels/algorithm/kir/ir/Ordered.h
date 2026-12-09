@@ -6,9 +6,11 @@ namespace intentdsl::kir {
 // allocation. Only the latter is already present at the formed boundary.
 inline mlir::Value privateStorage(mlir::Operation &op) {
   auto name = op.getName().getStringRef();
-  if (name != "cpu.buffer_load" && name != "cpu.buffer_store")
+  if (name != "cpu.buffer_load" && name != "cpu.buffer_store" &&
+      name != "memref.load" && name != "memref.store")
     return {};
-  auto v = op.getOperand(name == "cpu.buffer_store" ? 1 : 0);
+  auto v = op.getOperand(name == "cpu.buffer_store" || name == "memref.store"
+                             ? 1 : 0);
   auto *alloc = v.getDefiningOp();
   return alloc && alloc->getName().getStringRef() == "memref.alloca" ? v : mlir::Value{};
 }

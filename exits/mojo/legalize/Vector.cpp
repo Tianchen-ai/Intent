@@ -2,6 +2,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "Dialect.h.inc"
@@ -254,6 +255,41 @@ struct Extract : OpConversionPattern<vector::ExtractOp> {
   }
 };
 
+struct Conditional : OpConversionPattern<scf::IfOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    auto loc = op.getLoc();
+    SmallVector<Value> slots;
+    for (Type type : op.getResultTypes())
+      slots.push_back(rw.create<MojoVarDecl>(loc, type));
+    bool hasElse = !op.getElseRegion().empty();
+    auto branch = rw.create<MojoIf>(loc, adaptor.getCondition(), hasElse);
+    for (NamedAttribute attr : op->getDiscardableAttrDictionary())
+      if (!isa<StringAttr>(attr.getValue()))
+        branch->setAttr(attr.getName(), attr.getValue());
+    auto moveArm = [&](Region &from, Region &to) {
+      rw.inlineRegionBefore(from, to, to.end());
+      auto &body = to.front();
+      rw.setInsertionPoint(body.getTerminator());
+      if (auto yield = dyn_cast<scf::YieldOp>(body.getTerminator())) {
+        for (auto [slot, value] : llvm::zip_equal(slots, yield.getOperands()))
+          rw.create<MojoVarAssign>(loc, slot, value);
+        rw.eraseOp(yield);
+      }
+      rw.setInsertionPointToEnd(&body);
+      if (body.empty())
+        rw.create<MojoPass>(loc);
+      rw.create<MojoEnd>(loc);
+    };
+    moveArm(op.getThenRegion(), branch.getThenRegion());
+    if (hasElse)
+      moveArm(op.getElseRegion(), branch.getElseRegion());
+    rw.replaceOp(op, slots);
+    return success();
+  }
+};
+
 struct Fma : OpConversionPattern<vector::FMAOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(vector::FMAOp op, OpAdaptor a,
@@ -291,6 +327,20 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
           r.insert<RowMojoDialect, arith::ArithDialect, math::MathDialect,
                    vector::VectorDialect>();
         }},
+       COMPILERINFRA_SOURCE});
+}
+
+void registerControlPatterns(compilerinfra::Unit &unit,
+                             compilerinfra::DialectGate &gate) {
+  gate.illegalOps.insert(scf::IfOp::getOperationName().str());
+  unit.patterns.push_back(
+      {{"control", "mojo@realized", compilerinfra::PatternKind::Conversion,
+        {scf::IfOp::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const compilerinfra::TargetProfile &) {
+          patterns.add<Conditional>(*converter, patterns.getContext());
+        }, true, {},
+        [](DialectRegistry &r) { r.insert<RowMojoDialect, scf::SCFDialect>(); }},
        COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

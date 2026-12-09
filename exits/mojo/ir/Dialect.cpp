@@ -252,41 +252,6 @@ struct MojoBrgemmContract
   }
 };
 
-struct MojoScanContract
-    : public compilerinfra::ContractOpInterface::ExternalModel<
-          MojoScanContract, MojoSimdScanSum> {
-  Type getAccumulatorType(Operation *op) const {
-    Type elem = getElementTypeOrSelf(op->getResult(0).getType());
-    if (elem.isInteger(32) || elem.isInteger(64) || elem.isF32())
-      return elem;
-    return Float32Type::get(op->getContext());
-  }
-  LogicalResult verifyShapeAndTypes(Operation *op) const {
-    if (op->getNumOperands() != 2 || op->getNumResults() != 2)
-      return failure();
-    auto wAttr = op->getAttrOfType<IntegerAttr>("width");
-    if (!wAttr || wAttr.getInt() < 1)
-      return failure();
-    Type elem = op->getOperand(1).getType();
-    if (!(elem.isF32() || elem.isSignlessInteger(32) ||
-          elem.isSignlessInteger(64)) ||
-        op->getResult(1).getType() != elem)
-      return failure();
-    if (wAttr.getInt() == 1 && !isa<ShapedType>(op->getOperand(0).getType()))
-      return success(op->getOperand(0).getType() == elem &&
-                     op->getResult(0).getType() == elem);
-    auto inVec = dyn_cast<VectorType>(op->getOperand(0).getType());
-    auto outVec = dyn_cast<VectorType>(op->getResult(0).getType());
-    return success(inVec && outVec && inVec == outVec && inVec.getRank() == 1 &&
-                   inVec.getDimSize(0) == wAttr.getInt() &&
-                   inVec.getElementType() == elem);
-  }
-};
-
-struct MojoTransposeContract
-    : public compilerinfra::ContractOpInterface::ExternalModel<
-          MojoTransposeContract, MojoTranspose8x8> {};
-
 struct MojoOwnerCoordRangeModel
     : public InferIntRangeInterface::ExternalModel<MojoOwnerCoordRangeModel,
                                                    MojoOwnerCoord> {
@@ -748,11 +713,6 @@ void MojoBrgemmCall::getEffects(EffectList &effects) {
   effects.emplace_back(MemoryEffects::Write::get());
 }
 
-void MojoTranspose8x8::getEffects(EffectList &effects) {
-  effects.emplace_back(MemoryEffects::Read::get());
-  effects.emplace_back(MemoryEffects::Write::get());
-}
-
 void intentdsl::rowmojo::RowMojoDialect::initialize() {
   addOperations<
 #define GET_OP_LIST
@@ -766,19 +726,10 @@ void intentdsl::rowmojo::RowMojoDialect::initialize() {
   MojoUniform::attachInterface<MojoI32AccContract<MojoUniform>>(*ctx);
   MojoReduceSum16x16::attachInterface<MojoF32AccContract<MojoReduceSum16x16>>(
       *ctx);
-  MojoWelfordVecStep::attachInterface<MojoF32AccContract<MojoWelfordVecStep>>(
-      *ctx);
-  MojoWelfordVecReduce::attachInterface<
-      MojoF32AccContract<MojoWelfordVecReduce>>(*ctx);
-  MojoWelfordScalarStep::attachInterface<
-      MojoF32AccContract<MojoWelfordScalarStep>>(*ctx);
-  MojoTranspose8x8::attachInterface<MojoTransposeContract>(*ctx);
-  MojoSimdScanSum::attachInterface<MojoScanContract>(*ctx);
   MojoOwnerCoord::attachInterface<MojoOwnerCoordRangeModel>(*ctx);
 
   MojoMatrixProgram::attachInterface<AllRegionsBranchModel<MojoMatrixProgram>>(
       *ctx);
-  MojoRowProgram::attachInterface<AllRegionsBranchModel<MojoRowProgram>>(*ctx);
   MojoOrderedProgram::attachInterface<
       AllRegionsBranchModel<MojoOrderedProgram>>(*ctx);
   MojoPanelFn::attachInterface<AllRegionsBranchModel<MojoPanelFn>>(*ctx);

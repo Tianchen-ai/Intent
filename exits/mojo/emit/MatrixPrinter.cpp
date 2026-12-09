@@ -515,21 +515,6 @@ TerminalPrinter mojoMatrixPrinter() {
   rules["mojo_row.tuple_read"] = PrintRule::format("var $r0 = $0");
   rules["mojo_row.tuple_write"] = PrintRule::format("$0 = $1");
   rules["mojo_row.tuple_field"] = PrintRule::format("var $r0 = $0[{position}]");
-  rules["mojo_row.welford_vec_reduce"] = PrintRule::format(
-      "var $r0 = welford_vec_reduce[{width}]($0, $1, $2)");
-  rules["mojo_row.welford_scalar_step"] = PrintRule::format(
-      "var $r0 = welford_scalar_step($0[0], $0[1], $0[2], $1)");
-  enterLocal("mojo_row.transpose_8x8",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               Type dt = view.attrOfType<TypeAttr>("dtype").getValue();
-               c.line("transpose_tile_8x8[" + mojoDTypeName(dt) + "](" +
-                      view.operand(0).str() + ", " + view.operand(1).str() +
-                      ", " + view.operand(2).str() + ", " +
-                      view.operand(3).str() + ", " + view.operand(4).str() +
-                      ", " + view.operand(5).str() + ")");
-               return llvm::Error::success();
-             });
-
   // ---------------- Strictly Local Rules (LocalOpView) ----------------
   auto twoFileProgram = PrintRule::local(
       [](const LocalOpView &, PrintPoint at, PrintContext &c) -> llvm::Error {
@@ -541,7 +526,6 @@ TerminalPrinter mojoMatrixPrinter() {
       });
   rules["mojo_row.matrix_program"] = twoFileProgram;
   rules["mojo_row.ordered_program"] = twoFileProgram;
-  rules["mojo_row.row_program"] = twoFileProgram;
 
   enterLocal("mojo_row.runtime_source",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
@@ -2583,36 +2567,6 @@ TerminalPrinter mojoMatrixPrinter() {
                         std::to_string(w) + "](" + view.operand(0).str() +
                         ", " + pos + ")");
                }
-               return llvm::Error::success();
-             });
-
-  enterLocal("mojo_row.welford_vec_step",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
-               auto r0 = view.result(0).str(), r1 = view.result(1).str();
-               c.line("var " + r0 + "_p = welford_vec_step[" +
-                      std::to_string(w) + "](" + view.operand(0).str() + ", " +
-                      view.operand(1).str() + ", " + view.operand(2).str() +
-                      ", " + view.operand(3).str() + ")");
-               c.line("var " + r0 + " = " + r0 + "_p[0]");
-               c.line("var " + r1 + " = " + r0 + "_p[1]");
-               return llvm::Error::success();
-             });
-
-  enterLocal("mojo_row.simd_scan_sum",
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               std::string dt = mojoDTypeName(view.resultType(0));
-               int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
-               auto r0 = view.result(0).str(), r1 = view.result(1).str();
-               std::string inExpr =
-                   w == 1 ? ("SIMD[" + dt + ",1](" + view.operand(0).str() + ")")
-                          : view.operand(0).str();
-               c.line("var " + r0 + "_p = simd_scan_sum[" + dt + "," +
-                      std::to_string(w) + "](" + inExpr + ", Scalar[" + dt +
-                      "](" + view.operand(1).str() + "))");
-               c.line("var " + r0 + " = " +
-                      (w == 1 ? (r0 + "_p[0][0]") : (r0 + "_p[0]")));
-               c.line("var " + r1 + " = " + r0 + "_p[1]");
                return llvm::Error::success();
              });
 

@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
+#include "intentdsl/levels/execution/cpu/ir/Task.h"
 namespace CI_UNIT_NAMESPACE {
 void registerBlockCost(compilerinfra::Unit &u) {
   u.costModels.push_back(
@@ -154,114 +155,21 @@ void registerBlockCost(compilerinfra::Unit &u) {
        COMPILERINFRA_SOURCE});
 
   u.costModels.push_back(
-      {{"simd-row-primitive", "levels/execution/cpu::partition", "2",
-        [](mlir::Operation *op, const compilerinfra::StructuralCandidate &c,
-           compilerinfra::CostContext &ctx)
-            -> llvm::Expected<compilerinfra::CostEstimate> {
-          auto [m, n] =
-              ctx.target.services.get<intentdsl::CallFacts>()->geometry(op);
-          auto d = mlir::cast<mlir::DictionaryAttr>(c.value);
-          if (d.getAs<mlir::StringAttr>("walk") == "destination")
-            std::swap(m, n);
-          if (d.contains("member_tasks")) {
-            n = m * n;
-            m = 1.;
-          }
-          double lanes =
-              ctx.target.services.get<intentdsl::cpu::RowMachine>()->vectorBits /
-              32.;
-          int64_t unroll = d.getAs<mlir::IntegerAttr>("unroll")
-                               ? d.getAs<mlir::IntegerAttr>("unroll").getInt()
-                               : 1;
-          unsigned uniforms = 0, moments = 0, scans = 0, reds = 0, exps = 0,
-                   divs = 0, reads = 0, writes = 0, bodyValues = 0;
-          bool scalarSweep = d.contains("single_dispatcher");
-          op->walk([&](mlir::Operation *i) {
-            auto k = i->getName().stripDialect();
-            uniforms += (k == "uniform");
-            moments += (k == "welford");
-            scans += (k == "scan_sum");
-            reds += (k == "sum" || k == "max_num");
-            exps += (k == "exp");
-            divs += (k == "div" || k == "sqrt" || k == "rsqrt");
-            reads += (k == "read" || k == "read_owner");
-            writes += (k == "write");
-            if (k == "atomic_add" || k == "unique_put" || k == "fill_ranges" ||
-                k == "write_offsets" || k == "pack_members" ||
-                k == "ordered_sum" || k == "tally_keys")
-              scalarSweep = true;
-            if (i != op && k != "end" && k != "constant" &&
-                i->getNumResults() == 1)
-              ++bodyValues;
-          });
-          double sweeps = scalarSweep ? std::ceil((m * n) / lanes)
-                                      : m * std::ceil(n / lanes);
-          double treeDepth = std::log2(std::max(1., lanes));
-          double archVecRegs = lanes >= 16. ? 32. : 16.;
-          double polyRegs = exps > 0 ? 6. : 0.;
-          double opScratch = exps > 0 ? 2. : (divs > 0 ? 1. : 0.);
-          double lanePeak = std::min<double>(
-              8., std::max<double>(1., 0.5 * double(reads) + opScratch +
-                                           0.2 * double(bodyValues)));
-          double overlap =
-              unroll > 1 ? (reds > 0 ? 2. : 4.) : 1.;
-          double liveVecs =
-              polyRegs + double(unroll) * double(reds) + overlap * lanePeak;
-          double spillVecs = std::max(0., liveVecs - archVecRegs);
-          double spillBytes = spillVecs * lanes * 4. * 2. * sweeps;
-          double unrolledBlocks =
-              m * std::floor(n / (lanes * double(unroll)));
-          double remBlocks =
-              sweeps - unrolledBlocks * double(unroll);
-          double chainSteps =
-              (unrolledBlocks + remBlocks) * (4. * double(reds) + 1.5) +
-              (unroll > 1 && unrolledBlocks == 0. && sweeps > 0. ? m * 4. : 0.);
-          compilerinfra::CostEstimate e;
-          e.scope = "row task";
-          e.bottleneck = spillBytes > 0. ? "SIMD register spill"
-                                         : "SIMD microkernel and loop issue";
-          double vecSteps =
-              sweeps * (10. * uniforms + 4. * moments + treeDepth * scans) +
-              m * treeDepth * moments + chainSteps;
-          e.terms["unroll_factor"] = {double(unroll), "count"};
-          e.terms["live_vectors"] = {liveVecs, "count"};
-          e.terms["spill_bytes"] = {spillBytes, "B"};
-          e.terms["reduction_and_loop_steps"] = {chainSteps, "instruction"};
-          e.terms["vector_steps"] = {vecSteps, "instruction"};
-          auto rate = intentdsl::quantity(ctx, "vector", "FLOP/ns"),
-               rdPriv = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns"),
-               wrPriv = intentdsl::quantity(ctx, "write_1_private_bw", "B/ns");
-          double effRate = rate.value_or(std::max(1., lanes * 2.));
-          double t = (vecSteps * lanes) / effRate;
-          if (spillBytes > 0. && rdPriv && wrPriv)
-            t += (spillBytes / 2.) * (1. / *rdPriv + 1. / *wrPriv);
-          else if (spillBytes > 0.)
-            t += spillBytes / 16.;
-          e.timeNs = t;
-          return e;
-        }},
-       COMPILERINFRA_SOURCE});
-
-  u.costModels.push_back(
-      {{"simd-tile-transpose", "levels/execution/cpu::permutation", "1",
-        [](mlir::Operation *op, const compilerinfra::StructuralCandidate &c,
-           compilerinfra::CostContext &ctx)
-            -> llvm::Expected<compilerinfra::CostEstimate> {
-          auto [m, n] =
-              ctx.target.services.get<intentdsl::CallFacts>()->geometry(op);
-          auto d = mlir::cast<mlir::DictionaryAttr>(c.value);
-          compilerinfra::CostEstimate e;
-          e.scope = "tile transpose";
-          e.bottleneck = "SIMD shuffle network";
-          double blocks8x8 = d.getAs<mlir::StringAttr>("walk") == "tile"
-                                 ? std::ceil(m / 8.) * std::ceil(n / 8.)
-                                 : 0.;
-          double shuffles = blocks8x8 * 24.;
-          e.terms["subblock_8x8_count"] = {blocks8x8, "count"};
-          e.terms["register_shuffles"] = {shuffles, "instruction"};
+      {{"member-primitive", "levels/execution/cpu::ordered-owners", "1",
+        [](mlir::Operation *op, const compilerinfra::StructuralCandidate &,
+           compilerinfra::CostContext &ctx) -> llvm::Expected<compilerinfra::CostEstimate> {
+          auto *machine = ctx.target.services.get<intentdsl::cpu::RowMachine>();
+          auto kind = op->getName().stripDialect();
+          double lanes = std::max(1., machine ? machine->vectorBits / 32. : 1.);
+          double issue = kind == "reduce_sum_16x16" ? 15. :
+                         kind == "uniform" ? 80. : 20.;
+          compilerinfra::CostEstimate estimate;
+          estimate.scope = "one SIMD primitive";
+          estimate.bottleneck = "vector issue";
+          estimate.terms["vector_instructions"] = {issue, "instruction"};
           if (auto rate = intentdsl::quantity(ctx, "vector", "FLOP/ns"))
-            e.timeNs = (shuffles * 8.) / *rate;
-          return e;
+            estimate.timeNs = issue * lanes / *rate;
+          return estimate;
         }},
        COMPILERINFRA_SOURCE});
 }

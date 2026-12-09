@@ -189,7 +189,6 @@ TerminalPrinter weftTerminalPrinter() {
         return llvm::Error::success();
       });
   rules["weft_host.matrix_program"] = programRule;
-  rules["weft_host.row_program"] = programRule;
   rules["weft_host.owner_program"] = programRule;
 
   // ---------------- Region 0 ("task.weftir") Local Ops ----------------
