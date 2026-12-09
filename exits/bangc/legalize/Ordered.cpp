@@ -1146,23 +1146,32 @@ struct OrderedLowerer {
         for(auto [x,y]:llvm::zip_equal(w.getResults(),loop.getResults()))st.env[x]=y;
         continue;
       }
-      if(kind=="owner_atomic"){
-        auto order=op.getAttrOfType<StringAttr>("ordering").getValue();
-        if(order=="seq_cst")return op.emitError("MLU370 has no cross-address sequential-consistency primitive");
-        auto view=op.getOperand(0);auto rank=cast<MemRefType>(view.getType()).getRank();
-        SmallVector<Value> coords,strides;
-        for(int i=0;i<rank;++i){
-          coords.push_back(arg(i+1));strides.push_back(cI64(dimAttr(view,"block.strides",i)));
+      if (auto atomic = dyn_cast<intentdsl::iblock::OrderedOwnerAtomic>(op)) {
+        auto order = atomic.getOrdering();
+        if (order == "seq_cst")
+          return op.emitError("MLU370 has no cross-address sequential-consistency primitive");
+        auto update = intentdsl::dsa::symbolizeAtomicUpdateKind(atomic.getKind());
+        if (!update)
+          return atomic.emitOpError("unsupported atomic update");
+        auto view = atomic.getBase();
+        auto rank = cast<MemRefType>(view.getType()).getRank();
+        SmallVector<Value> coords, strides, data;
+        for (int i = 0; i < rank; ++i) {
+          coords.push_back(arg(i + 1));
+          strides.push_back(cI64(dimAttr(view, "block.strides", i)));
         }
-        SmallVector<Value> args{makeAddr(arg(0),coords,strides,0)};
-        for(unsigned i=rank+1;i<op.getNumOperands();++i)args.push_back(arg(i));
+        for (unsigned i = rank + 1; i < op.getNumOperands(); ++i)
+          data.push_back(arg(i));
+        Value address = makeAddr(arg(0), coords, strides, 0);
         // CNCC uses a core fence before publishing GDRAM data in its shared
         // printf FIFO (bang_device_functions.h, __printf_core_fence).
-        if(order=="release" || order=="acq_rel")sync("all");
-        auto *rmw=makeOp("scalar_atomic",args,{b.getI32Type()},
-                       {b.getNamedAttr("kind",op.getAttr("kind"))});
-        if(order=="acquire" || order=="acq_rel")sync("all");
-        st.env[op.getResult(0)]=rmw->getResult(0);
+        if (order == "release" || order == "acq_rel")
+          sync("all");
+        auto rmw = b.create<intentdsl::dsa::AtomicUpdateOp>(
+            loc, b.getI32Type(), address, data, *update);
+        if (order == "acquire" || order == "acq_rel")
+          sync("all");
+        st.env[atomic.getOld()] = rmw.getOld();
         continue;
       }
       auto implAttr = op.getAttrOfType<MemberModeAttr>("dsa.vector_mode");
@@ -2022,14 +2031,10 @@ struct OrderedLowerer {
         Value src = makeAddr(tickets->keys, {baseOwner}, {width}, 0);
         memcpy1D(st.ticketKeys, src, lanes, "GDRAM2NRAM");
         sync("io");
-        // reservations.mlu uses the CNCC mtp_372 BANG C vector atomic
-        // __bang_atomic_add for contiguous runs of touched counters.
-        auto reserve = b.create<intentdsl::bangc_src::ReserveTicketsOp>(
+        b.create<intentdsl::dsa::ReserveTicketBatchOp>(
             loc, tickets->counters, st.ticketKeys, buffer("ticket_counts"),
             buffer("ticket_bases"), st.ticketValues, rows, width, width,
             cI64(tickets->bins), b.create<arith::ConstantIntOp>(loc, 1, 1));
-        reserve->setAttr(
-            "ci.implementation", b.getStringAttr("exits/bangc::key-reservation"));
         forLoop(baseOwner, endOwner, cI64(1), [&](Value owner) {
           Value lane = b.create<arith::SubIOp>(loc, owner, baseOwner);
           st.ticketBase = b.create<arith::MulIOp>(loc, lane, width);

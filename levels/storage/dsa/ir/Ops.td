@@ -176,6 +176,37 @@ def LoadElementOp : Inst<"load_element",
 def StoreElementOp : Inst<"store_element",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$destination, I64:$index, AnyType:$value),
     (outs)>;
+
+def AtomicLoad : I32EnumAttrCase<"Load", 0, "load">;
+def AtomicStore : I32EnumAttrCase<"Store", 1, "store">;
+def AtomicAdd : I32EnumAttrCase<"Add", 2, "add">;
+def AtomicExchange : I32EnumAttrCase<"Exchange", 3, "exchange">;
+def AtomicMin : I32EnumAttrCase<"Min", 4, "min">;
+def AtomicMax : I32EnumAttrCase<"Max", 5, "max">;
+def AtomicAnd : I32EnumAttrCase<"And", 6, "and">;
+def AtomicOr : I32EnumAttrCase<"Or", 7, "or">;
+def AtomicXor : I32EnumAttrCase<"Xor", 8, "xor">;
+def AtomicCompareExchange : I32EnumAttrCase<"CompareExchange", 9, "compare_exchange">;
+def AtomicUpdateKind : I32EnumAttr<"AtomicUpdateKind", "atomic update",
+    [AtomicLoad, AtomicStore, AtomicAdd, AtomicExchange, AtomicMin, AtomicMax,
+     AtomicAnd, AtomicOr, AtomicXor, AtomicCompareExchange]> {
+  let cppNamespace = "::intentdsl::dsa";
+}
+
+def AtomicUpdateOp : Inst<"atomic_update",
+    (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$address,
+         Variadic<I32>:$data, AtomicUpdateKind:$kind),
+    (outs I32:$old)>;
+
+def ReserveTicketBatchOp : Inst<"reserve_ticket_batch",
+    (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$counters,
+         Arg<AnyMemRef, "", [MemRead]>:$keys,
+         Arg<AnyMemRef, "", [MemWrite]>:$counts,
+         Arg<AnyMemRef, "", [MemWrite]>:$bases,
+         Arg<AnyMemRef, "", [MemWrite]>:$tickets,
+         I64:$rows, I64:$columns, I64:$pitch, I64:$bins, I1:$replay),
+    (outs)>;
+
 def TransposePanelOp : Inst<"transpose_panel",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output, Arg<AnyMemRef, "", [MemRead]>:$input,
          I64:$rows, I64:$columns), (outs)>;

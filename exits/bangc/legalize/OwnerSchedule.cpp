@@ -217,6 +217,41 @@ struct ConvertPhilox : OpConversionPattern<intentdsl::iblock::PhiloxUniform> {
 private:
   const TargetProfile &profile;
 };
+
+struct ConvertAtomicUpdate : OpConversionPattern<dsa::AtomicUpdateOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(dsa::AtomicUpdateOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    b.replaceOpWithNewOp<ScalarAtomicOp>(
+        op, op.getOld().getType(), args.getAddress(), args.getData(),
+        b.getStringAttr(dsa::stringifyAtomicUpdateKind(args.getKind())));
+    return success();
+  }
+};
+
+struct ConvertTicketBatch : OpConversionPattern<dsa::ReserveTicketBatchOp> {
+  ConvertTicketBatch(TypeConverter &converter, MLIRContext *ctx,
+                     const TargetProfile &profile)
+      : OpConversionPattern(converter, ctx), profile(profile) {}
+
+  LogicalResult matchAndRewrite(dsa::ReserveTicketBatchOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    // reservations.mlu groups touched bins for the mtp_372 __bang_atomic_add
+    // overload declared in CNCC bang_device_functions_decls.h.
+    constexpr StringLiteral implementation = "exits/bangc::key-reservation";
+    if (auto e = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(e)));
+    bindPatternRuntimeSource(b, *op, profile, implementation);
+    auto batch = b.replaceOpWithNewOp<ReserveTicketsOp>(
+        op, TypeRange{}, args.getOperands());
+    batch->setAttr("ci.implementation", b.getStringAttr(implementation));
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
 } // namespace
 
 void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
@@ -246,6 +281,8 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::ParticipantRangeOp::getOperationName());
   illegal(dsa::LoadElementOp::getOperationName());
   illegal(dsa::StoreElementOp::getOperationName());
+  illegal(dsa::AtomicUpdateOp::getOperationName());
+  illegal(dsa::ReserveTicketBatchOp::getOperationName());
   illegal(dsa::LocalFillOp::getOperationName());
   illegal(dsa::TransposePanelOp::getOperationName());
   illegal(dsa::NormalProductPanelOp::getOperationName());
@@ -301,6 +338,8 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
               *converter, ctx, p, "exits/bangc::bf16-panel-guard");
           patterns.add<ConvertBf16Cast<arith::ExtFOp>, ConvertBf16Cast<arith::TruncFOp>>(
               *converter, ctx, p);
+          patterns.add<ConvertAtomicUpdate>(*converter, ctx);
+          patterns.add<ConvertTicketBatch>(*converter, ctx, p);
         }, true, {},
         [](mlir::DialectRegistry &registry) {
           registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
