@@ -1,0 +1,37 @@
+#pragma once
+#include "mlir/Dialect/SCF/IR/SCF.h"
+
+namespace intentdsl::shared {
+struct PresenceProjection {
+  mlir::Value source;
+  int64_t reduceAxis = -1;
+  unsigned broadcastAxis = 0;
+};
+
+// Shape operations supplied by the execution layer. A scalar pair needs no
+// fragment operations. The proof and SCF recurrence are independent of them.
+struct OnlineLanes {
+  enum Kind { Other, Broadcast, Sum, Dot };
+  Kind (*kind)(mlir::Operation *) = nullptr;
+  bool (*centerView)(mlir::Operation *) = nullptr;
+  mlir::Value (*broadcast)(mlir::OpBuilder &, mlir::Location, mlir::Value,
+                          mlir::Type, int, mlir::Value) = nullptr;
+  mlir::Value (*reduceAny)(mlir::OpBuilder &, mlir::Location, mlir::Value,
+                          unsigned) = nullptr;
+  PresenceProjection (*project)(mlir::Value, mlir::Value) = nullptr;
+  mlir::Value (*prefix)(mlir::OpBuilder &, mlir::Location, PresenceProjection,
+                       mlir::scf::ForOp) = nullptr;
+};
+
+mlir::LogicalResult fuseOnlineOwnerStrips(mlir::Operation &, const OnlineLanes &,
+                                         llvm::StringRef marker);
+mlir::LogicalResult prepareOnlineOwnerStrips(
+    mlir::Operation &, int64_t width,
+    llvm::function_ref<bool(mlir::scf::ForOp)> canPlace, const OnlineLanes &,
+    llvm::StringRef panelWidth, llvm::StringRef marker);
+
+// A signed i32 IV extended before multiplying by a positive distance cannot
+// wrap in i64, including offsets in [0, distance).
+bool isWidenedIncreasingIndex(mlir::Value product, mlir::Value iv,
+                              int64_t distance);
+} // namespace intentdsl::shared

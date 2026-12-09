@@ -1,5 +1,5 @@
 compilerinfra_target(kir levels/algorithm/kir)
 compilerinfra_unit(SOURCES lowering/Boundaries.cpp transforms/OwnerStrip.cpp
-  transforms/GuardedRange.cpp
+  transforms/GuardedRange.cpp transforms/OnlinePair.cpp
   analysis/ReorderableReduction.cpp
   LINK_LIBRARIES ${kir})

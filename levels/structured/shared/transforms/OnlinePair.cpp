@@ -1,18 +1,15 @@
-#include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
-#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
-#include "intentdsl/levels/execution/block/ir/RegisterTiles.h"
-#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/structured/shared/ir/OnlinePair.h"
+#include "intentdsl/levels/structured/shared/ir/OwnerStrip.h"
 #include "intentdsl/levels/algorithm/kir/ir/OnlineNormalization.h"
-#include "mlir/Bytecode/BytecodeOpInterface.h"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
-#include "mlir/Interfaces/InferTypeOpInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/CSE.h"
-#define GET_OP_CLASSES
-#include "Ops.h.inc"
 
-namespace intentdsl::block {
+namespace intentdsl::shared {
 using namespace mlir;
 namespace {
 bool sameValue(Value a, Value b) {
@@ -31,14 +28,18 @@ bool sameValue(Value a, Value b) {
       nullptr, OperationEquivalence::IgnoreLocations);
 }
 
-Value unbroadcast(Value v) {
-  while (auto op = v.getDefiningOp<iblock::TileBroadcast>())
-    v = op.getValue();
+OnlineLanes::Kind laneKind(const OnlineLanes &lanes, Operation *op) {
+  return op && lanes.kind ? lanes.kind(op) : OnlineLanes::Other;
+}
+
+Value unbroadcast(Value v, const OnlineLanes &lanes) {
+  while (v && laneKind(lanes, v.getDefiningOp()) == OnlineLanes::Broadcast)
+    v = v.getDefiningOp()->getOperand(0);
   return v;
 }
 
-bool isFloatConstant(Value v, llvm::function_ref<bool(const APFloat &)> pred) {
-  auto c = unbroadcast(v).getDefiningOp<arith::ConstantOp>();
+bool isFloatConstant(Value v, const OnlineLanes &lanes, llvm::function_ref<bool(const APFloat &)> pred) {
+  auto c = unbroadcast(v, lanes).getDefiningOp<arith::ConstantOp>();
   if (!c)
     return false;
   if (auto attr = dyn_cast<FloatAttr>(c.getValue()))
@@ -49,11 +50,11 @@ bool isFloatConstant(Value v, llvm::function_ref<bool(const APFloat &)> pred) {
   return false;
 }
 
-bool isZero(Value v) {
-  return isFloatConstant(v, [](const APFloat &f) { return f.isZero(); });
+bool isZero(Value v, const OnlineLanes &lanes) {
+  return isFloatConstant(v, lanes, [](const APFloat &f) { return f.isZero(); });
 }
-bool isNegInf(Value v) {
-  return isFloatConstant(v, [](const APFloat &f) {
+bool isNegInf(Value v, const OnlineLanes &lanes) {
+  return isFloatConstant(v, lanes, [](const APFloat &f) {
     return f.isInfinity() && f.isNegative();
   });
 }
@@ -92,25 +93,15 @@ struct Exponent {
   arith::FastMathFlags mulFlags;
 };
 
-// These shapes only expose the existing center along independent lanes.
-bool isCenterView(Operation *op) {
-  if (isa<iblock::TileBroadcast>(op))
-    return true;
-  if (auto r = dyn_cast<iblock::TileReduce>(op)) {
-    auto ty = cast<RankedTensorType>(r.getFragment().getType());
-    return ty.getDimSize(r.getAxis()) == 1;
-  }
-  return false;
-}
-
 struct MassProof {
   scf::ForOp loop;
+  const OnlineLanes &lanes;
   DenseSet<Value> exponentials;
   SmallVector<Operation *> centerViews;
   std::optional<Exponent> exponent;
   DenseSet<Value> centerValues;
 
-  explicit MassProof(scf::ForOp loop) : loop(loop) {}
+  MassProof(scf::ForOp loop, const OnlineLanes &lanes) : loop(loop), lanes(lanes) {}
 
   bool findExponentials(Value v, bool shifted = false, Value scale = {},
                         arith::FastMathFlags subFlags = {},
@@ -122,12 +113,12 @@ struct MassProof {
         auto *ancestor = loop->getBlock()->findAncestorOpInBlock(*op);
         if (ancestor && loop->isBeforeInBlock(ancestor))
           continue;
-        if (shifted || !ancestor || !isCenterView(op))
+        if (shifted || !ancestor || !(lanes.centerView && lanes.centerView(op)))
           return false;
         centerViews.push_back(op);
       }
       if (!shifted) {
-        if (isCenterView(op)) {
+        if ((lanes.centerView && lanes.centerView(op))) {
           centerValues.insert(op->getResult(0));
           if (!findExponentials(op->getResult(0)))
             return false;
@@ -140,7 +131,7 @@ struct MassProof {
         }
       } else if (auto mul = dyn_cast<arith::MulFOp>(op); mul && !scale) {
         Value other = unbroadcast(use.getOperandNumber() == 0 ? mul.getRhs()
-                                                             : mul.getLhs());
+                                                             : mul.getLhs(), lanes);
         if (!loop.isDefinedOutsideOfLoop(other) || centerValues.contains(other) ||
             !findExponentials(mul, true, other, subFlags, mul.getFastmath()))
           return false;
@@ -178,20 +169,20 @@ struct MassProof {
     auto *op = v.getDefiningOp();
     if (!op || !loop->isProperAncestor(op))
       return {};
-    if (isa<iblock::TileBroadcast, arith::ExtFOp, arith::TruncFOp>(op))
+    if ((laneKind(lanes, op) == OnlineLanes::Broadcast ||
+        isa<arith::ExtFOp, arith::TruncFOp>(op)))
       return op->getOperand(0);
-    if (auto reduce = dyn_cast<iblock::TileReduce>(op);
-        reduce && reduce.getAlgebra() == "sum")
-      return reduce.getFragment();
+    if (laneKind(lanes, op) == OnlineLanes::Sum)
+      return op->getOperand(0);
     if (auto sel = dyn_cast<arith::SelectOp>(op); sel &&
         independent(sel.getCondition())) {
-      if (isZero(sel.getFalseValue()))
+      if (isZero(sel.getFalseValue(), lanes))
         return sel.getTrueValue();
-      if (isZero(sel.getTrueValue()))
+      if (isZero(sel.getTrueValue(), lanes))
         return sel.getFalseValue();
     }
     if (isa<arith::MulFOp>(op) ||
-        (isa<iblock::TileDot>(op) && !cast<iblock::TileDot>(op).getAcc())) {
+        laneKind(lanes, op) == OnlineLanes::Dot) {
       if (independent(op->getOperand(0)))
         return op->getOperand(1);
       if (independent(op->getOperand(1)))
@@ -207,7 +198,7 @@ struct MassProof {
       unsigned i = cast<OpResult>(v).getResultNumber();
       SmallVector<Operation *> combine;
       Value term = reductionTerm(nested, i, combine);
-      return term && isZero(nested.getInitArgs()[i]) &&
+      return term && isZero(nested.getInitArgs()[i], lanes) &&
              isa<arith::AddFOp>(combine[0]) && exponentials.contains(term);
     }
     Value next = input(v);
@@ -221,20 +212,9 @@ Type withElement(Type type, Type element) {
   return element;
 }
 
-Value broadcast(OpBuilder &b, Location loc, Value v, Type to, int axis = 0) {
-  return v.getType() == to ? v
-                           : fragment::broadcast(
-                                 b, loc, to, v,
-                                 isa<RankedTensorType>(v.getType()) ? axis : -1);
-}
-
-Value reduceAny(OpBuilder &b, Location loc, Value v, unsigned axis) {
-  auto ty = cast<RankedTensorType>(v.getType());
-  SmallVector<int64_t> shape(ty.getShape());
-  shape.erase(shape.begin() + axis);
-  Type type = shape.empty() ? Type(b.getI1Type())
-                            : RankedTensorType::get(shape, b.getI1Type());
-  return fragment::reduce(b, loc, type, v, "max", axis);
+Value broadcast(const OnlineLanes &lanes, OpBuilder &b, Location loc,
+                Value v, Type to, int axis = 0, Value shape = {}) {
+  return v.getType() == to ? v : lanes.broadcast(b, loc, v, to, axis, shape);
 }
 
 scf::ForOp followingFor(scf::ForOp peak) {
@@ -269,23 +249,19 @@ Value emitPresence(OpBuilder &b, Location loc, Value term,
                ? b.create<arith::SelectOp>(loc, cond, active, predicate(false))
                : b.create<arith::SelectOp>(loc, cond, predicate(false), active);
   }
-  if (auto reduce = term.getDefiningOp<iblock::TileReduce>())
-    return reduceAny(b, loc, active, reduce.getAxis());
-  if (auto dot = term.getDefiningOp<iblock::TileDot>()) {
-    bool lhs = input == dot.getA();
-    unsigned inner = lhs || dot.getTransposeRhs() ? 1 : 0;
-    return broadcast(b, loc, reduceAny(b, loc, active, inner), ty, lhs ? 0 : 1);
+  auto projection = proof.lanes.project
+                        ? proof.lanes.project(term, input)
+                        : PresenceProjection{term};
+  if (projection.reduceAxis >= 0) {
+    Value any = proof.lanes.reduceAny(b, loc, active, projection.reduceAxis);
+    return laneKind(proof.lanes, term.getDefiningOp()) == OnlineLanes::Dot
+               ? broadcast(proof.lanes, b, loc, any, ty, projection.broadcastAxis)
+               : any;
   }
-  if (auto expand = term.getDefiningOp<iblock::TileBroadcast>())
-    return broadcast(b, loc, active, ty, expand.getAxis());
+  if (laneKind(proof.lanes, term.getDefiningOp()) == OnlineLanes::Broadcast)
+    return broadcast(proof.lanes, b, loc, active, ty, projection.broadcastAxis);
   return active;
 }
-
-struct PresenceProjection {
-  Value source;
-  int64_t reduceAxis = -1;
-  unsigned broadcastAxis = 0;
-};
 
 PresenceProjection projectPresence(Value term, const MassProof &proof) {
   auto stripCasts = [](Value v) {
@@ -294,87 +270,38 @@ PresenceProjection projectPresence(Value term, const MassProof &proof) {
     return v;
   };
   term = stripCasts(term);
-  if (auto reduce = term.getDefiningOp<iblock::TileReduce>())
-    return {stripCasts(reduce.getFragment()), int64_t(reduce.getAxis())};
-  if (auto dot = term.getDefiningOp<iblock::TileDot>()) {
-    Value input = proof.input(term);
-    bool lhs = input == dot.getA();
-    return {stripCasts(input), lhs || dot.getTransposeRhs() ? 1 : 0,
-            lhs ? 0u : 1u};
-  }
-  return {term};
+  auto projection = proof.lanes.project
+                        ? proof.lanes.project(term, proof.input(term))
+                        : PresenceProjection{term};
+  projection.source = stripCasts(projection.source);
+  return projection;
 }
 
-// For a prefix guard on consecutive members, the first member witnesses
-// presence whenever any member does. Counted i32 panels widened before
-// scaling give an increasing signed i64 coordinate, including the lane offset.
-Value prefixPresence(OpBuilder &b, Location loc, PresenceProjection projection,
-                     const MassProof &proof, scf::ForOp loop) {
+Value staticPresenceFor(OpBuilder &b, Location loc, PresenceProjection projection,
+                        const MassProof &proof, scf::ForOp loop) {
   auto select = projection.source.getDefiningOp<arith::SelectOp>();
-  if (projection.reduceAxis < 0 || !select ||
-      !isZero(select.getFalseValue()) ||
-      !proof.exponentials.contains(select.getTrueValue()) ||
-      !loop.getInductionVar().getType().isInteger(32) ||
-      getConstantIntValue(loop.getStep()).value_or(0) <= 0)
+  if (!proof.lanes.prefix || projection.reduceAxis < 0 || !select ||
+      !isZero(select.getFalseValue(), proof.lanes) ||
+      !proof.exponentials.contains(select.getTrueValue()))
     return {};
-  auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
-  if (!cmp)
-    return {};
-  using P = arith::CmpIPredicate;
-  auto pred = cmp.getPredicate();
-  Value index = cmp.getLhs(), bound = cmp.getRhs();
-  if (pred == P::sge || pred == P::sgt) {
-    std::swap(index, bound);
-    pred = pred == P::sge ? P::sle : P::slt;
-  }
-  if (pred != P::sle && pred != P::slt)
-    return {};
-  auto indices = index.getDefiningOp<iblock::TileBroadcast>();
-  auto limits = bound.getDefiningOp<iblock::TileBroadcast>();
-  if (!indices || !limits || indices.getAxis() != projection.reduceAxis ||
-      limits.getAxis() != 1 - projection.reduceAxis ||
-      !loop.isDefinedOutsideOfLoop(limits.getValue()))
-    return {};
-  auto offset = indices.getValue().getDefiningOp<arith::AddIOp>();
-  if (!offset)
-    return {};
-  auto lane = offset.getRhs().getDefiningOp<iblock::TileAxis>();
-  auto base = offset.getLhs().getDefiningOp<iblock::TileBroadcast>();
-  if (!lane || !base)
-    return {};
-  auto product = base.getValue().getDefiningOp<arith::MulIOp>();
-  if (!product || !product.getType().isInteger(64))
-    return {};
-  auto widened = product.getLhs().getDefiningOp<arith::ExtSIOp>();
-  auto width = getConstantIntValue(product.getRhs());
-  auto laneType = cast<RankedTensorType>(lane.getType());
-  if (!widened || widened.getIn() != loop.getInductionVar() || !width ||
-      *width != laneType.getNumElements() ||
-      *width <= 0 || *width > INT64_MAX / (int64_t{1} << 31))
-    return {};
-  Value first = b.create<arith::ExtSIOp>(loc, b.getI64Type(), loop.getLowerBound());
-  first = b.create<arith::MulIOp>(
-      loc, first, b.create<arith::ConstantIntOp>(loc, *width, 64));
-  Value upper = limits.getValue();
-  Value inside = b.create<arith::CmpIOp>(
-      loc, pred, broadcast(b, loc, first, upper.getType()), upper);
-  Value nonempty = b.create<arith::CmpIOp>(
-      loc, P::slt, loop.getLowerBound(), loop.getUpperBound());
-  return b.create<arith::AndIOp>(
-      loc, inside, broadcast(b, loc, nonempty, inside.getType()));
+  return proof.lanes.prefix(b, loc, projection, loop);
 }
 
 struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
-  using OpRewritePattern::OpRewritePattern;
+  FuseOnlinePair(MLIRContext *ctx, const OnlineLanes &lanes, StringRef marker)
+      : OpRewritePattern(ctx), lanes(lanes), marker(marker) {}
+
+  const OnlineLanes &lanes;
+  StringRef marker;
 
   LogicalResult matchAndRewrite(scf::ForOp peak,
                                 PatternRewriter &rw) const override {
-    if (!peak->hasAttr("block.online_normalization"))
+    if (!peak->hasAttr(marker))
       return failure();
-    if (peak.getNumResults() != 1 || !isNegInf(peak.getInitArgs()[0]))
+    if (peak.getNumResults() != 1 || !isNegInf(peak.getInitArgs()[0], lanes))
       return rw.notifyMatchFailure(peak, "peak must have one negative infinity seed");
     auto mass = followingFor(peak);
-    if (!mass || !mass->hasAttr("block.online_normalization") ||
+    if (!mass || !mass->hasAttr(marker) ||
         mass.getNumResults() == 0 ||
         !sameValue(peak.getLowerBound(), mass.getLowerBound()) ||
         !sameValue(peak.getUpperBound(), mass.getUpperBound()) ||
@@ -389,7 +316,7 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
     if (!replayable(peak) || !replayable(mass))
       return rw.notifyMatchFailure(peak, "panel bodies have competing effects");
     Value peakResult = peak.getResult(0);
-    MassProof proof{mass};
+    MassProof proof{mass, lanes};
     proof.centerValues.insert(peakResult);
     if (!proof.findExponentials(peakResult) || !proof.exponent)
       return rw.notifyMatchFailure(peak, "mass uses the peak outside exp(x - m)");
@@ -403,7 +330,7 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       combine.clear();
       Value term = reductionTerm(mass, i, combine);
       auto add = term ? dyn_cast<arith::AddFOp>(combine[0]) : arith::AddFOp();
-      if (!add || !isZero(init) || !reorderable(mass, add) ||
+      if (!add || !isZero(init, lanes) || !reorderable(mass, add) ||
           !proof.linear(term))
         return rw.notifyMatchFailure(mass, "carry must add a linear function of exp");
       terms.push_back(term);
@@ -434,7 +361,7 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
     SmallVector<Value> staticPresence;
     SmallVector<unsigned> dynamicSlots(projections.size());
     for (auto [i, projection] : llvm::enumerate(projections)) {
-      Value present = prefixPresence(rw, loc, projection, proof, mass);
+      Value present = staticPresenceFor(rw, loc, projection, proof, mass);
       staticPresence.push_back(present);
       if (present)
         continue;
@@ -452,7 +379,7 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
         loc, peak.getLowerBound(), peak.getUpperBound(), peak.getStep(), seeds);
     for (NamedAttribute attr : peak->getDiscardableAttrs())
       loop->setAttr(attr.getName(), attr.getValue());
-    loop->removeAttr("block.online_normalization");
+    loop->removeAttr(marker);
     // The fused recurrence depends on the previous center and mass together.
     loop->removeAttr("kir.reassociate");
     rw.setInsertionPointToStart(loop.getBody());
@@ -480,7 +407,7 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
           Value delta = rw.create<arith::SubFOp>(loc, old, current, exp.subFlags);
           if (exp.scale)
             delta = rw.create<arith::MulFOp>(
-                loc, delta, broadcast(rw, loc, exp.scale, delta.getType()),
+                loc, delta, broadcast(lanes, rw, loc, exp.scale, delta.getType()),
                 exp.mulFlags);
           if (isa<math::Exp2Op>(exp.op))
             return rw.create<math::Exp2Op>(loc, delta, expFlags);
@@ -500,7 +427,7 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
     SmallVector<Value> nextValues{newPeak};
     for (auto [i, term] : llvm::enumerate(terms)) {
       Value carry = iter[i + 1];
-      Value scale = broadcast(rw, loc, alpha, carry.getType());
+      Value scale = broadcast(lanes, rw, loc, alpha, carry.getType(), 0, mass.getInitArgs()[i]);
       nextValues.push_back(kir::mergeNormalizationCarry(
           carry, scale, map.lookupOrDefault(term),
           [&](Value a, Value s) -> Value {
@@ -516,7 +443,7 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
         continue;
       Value seen = emitPresence(rw, loc, projection.source, proof, map);
       if (projection.reduceAxis >= 0)
-        seen = reduceAny(rw, loc, seen, projection.reduceAxis);
+        seen = lanes.reduceAny(rw, loc, seen, projection.reduceAxis);
       Value oldSeen = iter[dynamicSlots[i]];
       nextValues.push_back(rw.create<arith::OrIOp>(loc, oldSeen, seen));
     }
@@ -530,15 +457,15 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       Value seen = staticPresence[slot] ? staticPresence[slot]
                                        : loop.getResult(dynamicSlots[slot]);
       auto presence = projectPresence(terms[i], proof);
-      seen = broadcast(rw, loc, seen, withElement(init.getType(), rw.getI1Type()),
+      seen = broadcast(lanes, rw, loc, seen, withElement(init.getType(), rw.getI1Type()),
                        presence.broadcastAxis);
       Value repair = rw.create<arith::AndIOp>(
-          loc, seen, broadcast(rw, loc, allNegInf, seen.getType()));
+          loc, seen, broadcast(lanes, rw, loc, allNegInf, seen.getType()));
       auto element = cast<FloatType>(getElementTypeOrSelf(init.getType()));
       Value nan = rw.create<arith::ConstantOp>(
           loc, rw.getFloatAttr(element, APFloat::getNaN(element.getFloatSemantics())));
       outputs.push_back(rw.create<arith::SelectOp>(
-          loc, repair, broadcast(rw, loc, nan, init.getType()), loop.getResult(i + 1)));
+          loc, repair, broadcast(lanes, rw, loc, nan, init.getType(), 0, init), loop.getResult(i + 1)));
     }
     Operation *insertion = loop;
     for (Operation *view : proof.centerViews) {
@@ -555,20 +482,22 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
 // that place the source points in local buffers instead of register tiles.
 struct PrepareOnlinePanels : OpRewritePattern<scf::ForOp> {
   PrepareOnlinePanels(MLIRContext *ctx, int64_t width,
-                      llvm::function_ref<bool(scf::ForOp)> canPlace)
-      : OpRewritePattern(ctx), width(width), canPlace(canPlace) {}
+                      llvm::function_ref<bool(scf::ForOp)> canPlace,
+                      const OnlineLanes &lanes, StringRef panelWidth, StringRef marker)
+      : OpRewritePattern(ctx), width(width), canPlace(canPlace), lanes(lanes),
+        panelWidth(panelWidth), marker(marker) {}
 
   LogicalResult matchAndRewrite(scf::ForOp peak,
                                 PatternRewriter &rw) const override {
     auto fn = peak->getParentOfType<func::FuncOp>();
     if (fn->getAttrOfType<StringAttr>("kir.normalization") != "online-eligible" ||
-        peak->hasAttr("block.stream_panel_width") || peak.getNumResults() != 1 ||
-        !isNegInf(peak.getInitArgs()[0]) || !canPlace(peak))
+        peak->hasAttr(panelWidth) || peak.getNumResults() != 1 ||
+        !isNegInf(peak.getInitArgs()[0], lanes) || !canPlace(peak))
       return failure();
     auto mass = followingFor(peak);
     auto limit = getConstantIntValue(peak.getUpperBound());
     if (!mass || mass.getNumResults() != 1 || !limit || *limit <= width ||
-        *limit % 64 || !isZero(mass.getInitArgs()[0]) || !canPlace(mass) ||
+        *limit % 64 || !isZero(mass.getInitArgs()[0], lanes) || !canPlace(mass) ||
         !sameValue(peak.getUpperBound(), mass.getUpperBound()))
       return failure();
     SmallVector<Operation *> peakCombine, massCombine;
@@ -578,7 +507,7 @@ struct PrepareOnlinePanels : OpRewritePattern<scf::ForOp> {
         !isa<arith::AddFOp>(massCombine[0]) ||
         !reorderable(peak, peakCombine[0]) || !reorderable(mass, massCombine[0]))
       return failure();
-    MassProof proof(mass);
+    MassProof proof(mass, lanes);
     proof.centerValues.insert(peak.getResult(0));
     if (!proof.findExponentials(peak.getResult(0)) ||
         !proof.exponentials.contains(sum))
@@ -590,8 +519,8 @@ struct PrepareOnlinePanels : OpRewritePattern<scf::ForOp> {
       points.getInitArgsMutable()[0].set(init);
       if (auto permitted = panels->getAttr("kir.reassociate"))
         points->setAttr("kir.reassociate", permitted);
-      panels->setAttr("block.stream_panel_width", rw.getI64IntegerAttr(width));
-      panels->setAttr("block.online_normalization", rw.getUnitAttr());
+      panels->setAttr(panelWidth, rw.getI64IntegerAttr(width));
+      panels->setAttr(marker, rw.getUnitAttr());
       rw.setInsertionPoint(panels.getBody()->getTerminator());
       IRMapping operands;
       operands.map(combine->getOperands(),
@@ -606,6 +535,8 @@ struct PrepareOnlinePanels : OpRewritePattern<scf::ForOp> {
 
   int64_t width;
   llvm::function_ref<bool(scf::ForOp)> canPlace;
+  const OnlineLanes &lanes;
+  StringRef panelWidth, marker;
 };
 
 LogicalResult applyOnlinePatterns(Operation &scope, RewritePatternSet patterns,
@@ -621,9 +552,10 @@ LogicalResult applyOnlinePatterns(Operation &scope, RewritePatternSet patterns,
 }
 } // namespace
 
-LogicalResult fuseOnlineOwnerStrips(Operation &scope) {
+LogicalResult fuseOnlineOwnerStrips(Operation &scope, const OnlineLanes &lanes,
+                                   StringRef marker) {
   RewritePatternSet patterns(scope.getContext());
-  patterns.add<FuseOnlinePair>(scope.getContext());
+  patterns.add<FuseOnlinePair>(scope.getContext(), lanes, marker);
   bool changed = false;
   if (failed(applyOnlinePatterns(scope, std::move(patterns), &changed)))
     return failure();
@@ -639,9 +571,22 @@ LogicalResult fuseOnlineOwnerStrips(Operation &scope) {
 
 LogicalResult
 prepareOnlineOwnerStrips(Operation &scope, int64_t width,
-                         llvm::function_ref<bool(scf::ForOp)> canPlace) {
+                         llvm::function_ref<bool(scf::ForOp)> canPlace,
+                         const OnlineLanes &lanes, StringRef panelWidth,
+                         StringRef marker) {
   RewritePatternSet patterns(scope.getContext());
-  patterns.add<PrepareOnlinePanels>(scope.getContext(), width, canPlace);
+  patterns.add<PrepareOnlinePanels>(scope.getContext(), width, canPlace, lanes, panelWidth,
+                                     marker);
   return applyOnlinePatterns(scope, std::move(patterns));
 }
-} // namespace intentdsl::block
+bool isWidenedIncreasingIndex(Value product, Value iv, int64_t distance) {
+  auto multiply = product.getDefiningOp<arith::MulIOp>();
+  if (!multiply || !multiply.getType().isInteger(64))
+    return false;
+  auto widened = multiply.getLhs().getDefiningOp<arith::ExtSIOp>();
+  auto width = getConstantIntValue(multiply.getRhs());
+  return iv.getType().isInteger(32) && widened && widened.getIn() == iv &&
+         width == distance && distance > 0 &&
+         distance <= INT64_MAX / (int64_t{1} << 31);
+}
+} // namespace intentdsl::shared
