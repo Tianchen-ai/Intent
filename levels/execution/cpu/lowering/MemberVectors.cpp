@@ -1014,14 +1014,108 @@ struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
   const RowMachine &machine;
   const CallFacts &facts;
 };
+
+struct VectorizeColumnPackets : OpRewritePattern<scf::ForOp> {
+  VectorizeColumnPackets(MLIRContext *ctx, const RowMachine &machine,
+                         const CallFacts &facts)
+      : OpRewritePattern(ctx, 3), machine(machine), facts(facts) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp op,
+                                PatternRewriter &rw) const override {
+    auto lanes = op->getAttrOfType<IntegerAttr>("cpu.column_packets");
+    auto fn = op->getParentOfType<func::FuncOp>();
+    if (!ownerTask(fn) || op->getParentOp()->getName().getStringRef() !=
+                              "cpu.owner_space" ||
+        op->getBlock()->getNumArguments() || op.getNumResults() || !lanes ||
+        lanes.getInt() < 4 ||
+        lanes.getInt() != machine.vectorBits / 32)
+      return failure();
+    auto inner = op.getBody()->getOps<scf::ForOp>();
+    auto stores = op.getBody()->getOps<memref::StoreOp>();
+    if (!llvm::hasSingleElement(inner) || !llvm::hasSingleElement(stores))
+      return failure();
+    auto fold = *inner.begin();
+    auto store = *stores.begin();
+    if (fold.getNumRegionIterArgs() != 1)
+      return failure();
+    auto convert = store.getValue().getDefiningOp<arith::SIToFPOp>();
+    auto load = dyn_cast<memref::LoadOp>(fold.getBody()->front());
+    auto sum = fold.getBody()->getTerminator()->getOperand(0)
+                   .getDefiningOp<arith::AddIOp>();
+    auto total = staticCpuIndexVal(fn, op.getUpperBound());
+    auto height = staticCpuIndexVal(fn, fold.getUpperBound());
+    if (!load || !sum || !total || *total <= 0 || *total % lanes.getInt() ||
+        !height || *height <= 0 ||
+        !fold.getResult(0).getType().isInteger(32) ||
+        std::distance(fold.getBody()->begin(), fold.getBody()->end()) != 3 ||
+        std::distance(op.getBody()->begin(), op.getBody()->end()) !=
+            (convert ? 4 : 3) ||
+        staticCpuIndexVal(fn, op.getLowerBound()) != 0 ||
+        staticCpuIndexVal(fn, op.getStep()) != 1 ||
+        staticCpuIndexVal(fn, fold.getLowerBound()) != 0 ||
+        staticCpuIndexVal(fn, fold.getStep()) != 1 ||
+        (convert ? convert.getIn() : store.getValue()) != fold.getResult(0) ||
+        sum.getLhs() != fold.getRegionIterArgs().front() || sum.getRhs() != load ||
+        !llvm::equal(load.getIndices(),
+                     ValueRange{fold.getInductionVar(), op.getInductionVar()}) ||
+        !llvm::equal(store.getIndices(), ValueRange{op.getInductionVar()}) ||
+        dimOfCpuView(fn, load.getMemref(), "cpu.strides", 1) != 1 ||
+        dimOfCpuView(fn, store.getMemref(), "cpu.strides", 0) != 1 ||
+        dimOfCpuView(fn, load.getMemref(), "cpu.shape", 0) < *height ||
+        dimOfCpuView(fn, load.getMemref(), "cpu.shape", 1) < *total ||
+        dimOfCpuView(fn, store.getMemref(), "cpu.shape", 0) < *total)
+      return failure();
+    auto sourceSlot = argumentSlot(fn, load.getMemref());
+    auto destSlot = argumentSlot(fn, store.getMemref());
+    if (!sourceSlot || !destSlot)
+      return failure();
+    auto sourceAlias = aliasGroup(facts, *sourceSlot);
+    auto destAlias = aliasGroup(facts, *destSlot);
+    if (!sourceAlias || !destAlias || *sourceAlias < 0 || *destAlias < 0 ||
+        sourceAlias == destAlias)
+      return failure();
+    Location loc = op.getLoc();
+    auto packet = VectorType::get({lanes.getInt()}, rw.getI32Type());
+    Value stride = rw.create<arith::ConstantIndexOp>(loc, lanes.getInt());
+    Value initial = rw.create<vector::BroadcastOp>(loc, packet, fold.getInitArgs().front());
+    auto columns = rw.create<scf::ForOp>(loc, op.getLowerBound(),
+                                         op.getUpperBound(), stride);
+    rw.setInsertionPoint(columns.getBody()->getTerminator());
+    Value col = columns.getInductionVar();
+    Value zero = rw.create<arith::ConstantIntOp>(loc, 0, 32);
+    auto map = AffineMap::get(2, 0, rw.getAffineDimExpr(1));
+    auto inBounds = rw.getBoolArrayAttr({true});
+    auto rows = rw.create<scf::ForOp>(
+        loc, fold.getLowerBound(), fold.getUpperBound(), fold.getStep(), initial,
+        [&](OpBuilder &b, Location loc, Value row, ValueRange carry) {
+          Value counts = b.create<vector::TransferReadOp>(
+              loc, packet, load.getMemref(), ValueRange{row, col}, map, zero,
+              Value(), inBounds);
+          Value sum = b.create<arith::AddIOp>(loc, carry.front(), counts);
+          b.create<scf::YieldOp>(loc, sum);
+        });
+    Value result = rows.getResult(0);
+    if (convert)
+      result = rw.create<arith::SIToFPOp>(loc, packet.clone(convert.getType()), result);
+    rw.create<vector::TransferWriteOp>(
+        loc, Type{}, result, store.getMemref(), ValueRange{col},
+        rw.getMultiDimIdentityMap(1), Value(), inBounds);
+    rw.eraseOp(op);
+    return success();
+  }
+  const RowMachine &machine;
+  const CallFacts &facts;
+};
 } // namespace
 
 void addMemberVectorPattern(RewritePatternSet &patterns,
                             const compilerinfra::TargetProfile &profile) {
   auto *machine = profile.services.get<RowMachine>();
   auto *facts = profile.services.get<CallFacts>();
-  if (machine && facts)
+  if (machine && facts) {
     patterns.add<VectorizeMemberStrip, TransposeMemberTile>(
         patterns.getContext(), *machine, *facts);
+    patterns.add<VectorizeColumnPackets>(patterns.getContext(), *machine, *facts);
+  }
 }
 } // namespace intentdsl::cpu

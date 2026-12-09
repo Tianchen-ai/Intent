@@ -6,6 +6,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
+#include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/structured/shared/ir/RowToOwner.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/Pass.h"
@@ -253,6 +254,7 @@ struct ColumnStore : OpConversionPattern<cpu::Dialect_ColumnSum> {
           Value sum = b.create<arith::AddIOp>(loc, carry.front(), value);
           b.create<scf::YieldOp>(loc, sum);
         });
+    loop->setAttr("cpu.column_sum", rw.getUnitAttr());
     rw.setInsertionPoint(write);
     Value result = loop.getResult(0);
     if (convert)
@@ -590,10 +592,77 @@ void preferContiguousOutputOwners(OrderedOwnerSpace space, const CallFacts &fact
   space->setAttr(CpuRows::projectionAttr, builder.getI64IntegerAttr(*columns));
 }
 
+// Keep one cache-resident merge together so that its independent columns can
+// share registers without dispatching a separate OpenMP team.
+void keepSmallColumnFoldTogether(OrderedOwnerSpace space, const CallFacts &facts,
+                                 const RowMachine &machine) {
+  Block &owner = space.getBody().front();
+  auto folds = owner.getOps<scf::ForOp>();
+  auto stores = owner.getOps<memref::StoreOp>();
+  if (owner.getNumArguments() != 1 || !llvm::hasSingleElement(folds) ||
+      !llvm::hasSingleElement(stores))
+    return;
+  auto fold = *folds.begin();
+  auto store = *stores.begin();
+  auto convert = store.getValue().getDefiningOp<arith::SIToFPOp>();
+  Value integer = convert ? convert.getIn() : store.getValue();
+  if (!fold->hasAttr("cpu.column_sum") || !fold->hasOneUse() ||
+      integer != fold.getResult(0) ||
+      !llvm::equal(store.getIndices(), owner.getArguments()))
+    return;
+  auto load = dyn_cast<memref::LoadOp>(fold.getBody()->front());
+  auto source = load ? dyn_cast<BlockArgument>(load.getMemref()) : BlockArgument{};
+  auto output = dyn_cast<BlockArgument>(store.getMemref());
+  if (!source || !output || source == output ||
+      source.getArgNumber() >= facts.arguments.size() ||
+      output.getArgNumber() >= facts.arguments.size())
+    return;
+  auto *in = facts.arguments[source.getArgNumber()].getAsObject();
+  auto *out = facts.arguments[output.getArgNumber()].getAsObject();
+  auto *inStrides = in ? in->getArray("strides") : nullptr;
+  auto *outStrides = out ? out->getArray("strides") : nullptr;
+  auto sourceAlias = in ? in->getInteger("alias_group") : std::nullopt;
+  auto outputAlias = out ? out->getInteger("alias_group") : std::nullopt;
+  auto rows = getConstantIntValue(fold.getUpperBound());
+  auto *shape = facts.shapeOf(output);
+  auto columns = shape && shape->size() == 1
+                     ? shape->front().getAsInteger()
+                     : std::nullopt;
+  int64_t lanes = machine.vectorBits / 32;
+  if (!sourceAlias || !outputAlias || *sourceAlias < 0 || *outputAlias < 0 ||
+      sourceAlias == outputAlias || !inStrides || inStrides->size() != 2 ||
+      inStrides->back().getAsInteger() != 1 ||
+      !outStrides || outStrides->size() != 1 ||
+      outStrides->front().getAsInteger() != 1 || !rows || *rows <= 0 ||
+      !columns || *columns <= 0 || lanes < 4 || *columns % lanes ||
+      double(*columns) * (double(*rows) + 1) * sizeof(int32_t) >
+          machine.l1CacheBytes / 2.)
+    return;
+  if (llvm::any_of(owner.getArgument(0).getUsers(), [&](Operation *op) {
+        return op != load.getOperation() && op != store.getOperation();
+      }))
+    return;
+  OpBuilder b(fold);
+  Value end = b.create<arith::ConstantIndexOp>(fold.getLoc(), *columns);
+  auto outer = b.create<scf::ForOp>(fold.getLoc(), fold.getLowerBound(), end,
+                                    fold.getStep());
+  outer->setAttr("cpu.column_packets", b.getI64IntegerAttr(lanes));
+  fold->moveBefore(outer.getBody()->getTerminator());
+  if (convert)
+    convert->moveBefore(outer.getBody()->getTerminator());
+  store->moveBefore(outer.getBody()->getTerminator());
+  owner.getArgument(0).replaceAllUsesWith(outer.getInductionVar());
+  owner.eraseArgument(0);
+  space.getViewsMutable().clear();
+  space.setAxesAttr(b.getDenseI64ArrayAttr({}));
+}
+
 struct ConvertRows : PassWrapper<ConvertRows, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertRows)
-  explicit ConvertRows(const CallFacts &facts) : facts(facts) {}
-  explicit ConvertRows(const ConvertRows &other) : facts(other.facts) {}
+  ConvertRows(const CallFacts &facts, const RowMachine *machine)
+      : facts(facts), machine(machine) {}
+  explicit ConvertRows(const ConvertRows &other)
+      : facts(other.facts), machine(other.machine) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<CpuDialect, arith::ArithDialect, math::MathDialect,
                     memref::MemRefDialect, scf::SCFDialect, tensor::TensorDialect>();
@@ -668,13 +737,17 @@ struct ConvertRows : PassWrapper<ConvertRows, OperationPass<func::FuncOp>> {
         failed(bindProjectedRows(fn, space, facts)))
       return signalPassFailure();
     preferContiguousOutputOwners(space, facts);
+    if (machine)
+      keepSmallColumnFoldTogether(space, facts, *machine);
   }
   const CallFacts &facts;
+  const RowMachine *machine;
 };
 } // namespace
 
 void addRowToOwnerPass(OpPassManager &pm, const compilerinfra::TargetProfile &profile) {
   if (auto *facts = profile.services.get<CallFacts>())
-    pm.addNestedPass<func::FuncOp>(std::make_unique<ConvertRows>(*facts));
+    pm.addNestedPass<func::FuncOp>(
+        std::make_unique<ConvertRows>(*facts, profile.services.get<RowMachine>()));
 }
 } // namespace intentdsl::cpu
