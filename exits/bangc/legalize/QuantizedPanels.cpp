@@ -80,9 +80,10 @@ struct ScalarScaleRange : OpConversionPattern<E8M0PanelRangeOp> {
     auto loc = op.getLoc();
     Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
     Value step = b.create<arith::ConstantIndexOp>(loc, 1);
+    int64_t carryId = nextScfCarryId(*op);
     auto scan = [&](Value coefficients, Value count, Value initial) {
       Value end = b.create<arith::IndexCastOp>(loc, b.getIndexType(), count);
-      return b.create<scf::ForOp>(loc, zero, end, step, ValueRange{initial},
+      auto loop = b.create<scf::ForOp>(loc, zero, end, step, ValueRange{initial},
           [&](OpBuilder &at, Location, Value i, ValueRange keep) {
             Value index = at.create<arith::IndexCastOp>(loc, at.getI64Type(), i);
             Value byte = at.create<LoadScalarOp>(loc, at.getI8Type(), coefficients, index);
@@ -93,7 +94,9 @@ struct ScalarScaleRange : OpConversionPattern<E8M0PanelRangeOp> {
                                                    value, args.getMaximum());
             Value in = at.create<arith::AndIOp>(loc, lower, upper);
             at.create<scf::YieldOp>(loc, at.create<arith::AndIOp>(loc, keep.front(), in).getResult());
-          }).getResult(0);
+          });
+      stampScfCarryId(*loop, carryId++);
+      return loop.getResult(0);
     };
     Value yes = b.create<arith::ConstantIntOp>(loc, 1, 1);
     Value lhs = scan(args.getLeft(), args.getLeftElements(), yes);
