@@ -1241,6 +1241,33 @@ struct OrderedLowerer {
     });
   }
 
+  // Interleaving owners of a full-width multi-stream write keeps several
+  // output vectors per owner live. Keep those stores in one owner's loop.
+  bool preferMemberStores(scf::ForOp loop) {
+    if (loop.getNumRegionIterArgs())
+      return false;
+    unsigned writes = 0;
+    for (Operation &op : loop.getBody()->without_terminator()) {
+      if (auto store = dyn_cast<vector::TransferWriteOp>(op)) {
+        if (store.getMask() || !store.isDimInBounds(0) ||
+            !isa<BlockArgument>(store.getSource()) ||
+            store.getVectorType().getNumElements() < vectorBits / 32)
+          return false;
+        ++writes;
+      } else if (auto read = dyn_cast<vector::TransferReadOp>(op)) {
+        if (read.getMask() || !read.isDimInBounds(0) ||
+            !isa<BlockArgument>(read.getSource()))
+          return false;
+      } else if (op.getNumRegions() || !isMemoryEffectFree(&op) ||
+                 llvm::any_of(op.getResultTypes(), [](Type type) {
+                   return isa<TensorType>(type);
+                 })) {
+        return false;
+      }
+    }
+    return writes >= 2;
+  }
+
   void emitDotPanel(scf::ForOp loop, SmallVectorImpl<IRMapping> &lanes) {
     auto &p = *dotPanel;
     auto address = [&](Operation *read, unsigned lane) {
@@ -1397,6 +1424,31 @@ struct OrderedLowerer {
         continue;
       }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
+        if (!fringe && lanes.size() > 1 && preferMemberStores(loop)) {
+          llvm::SetVector<Value> captures;
+          getUsedValuesDefinedAbove(loop->getRegions(), captures);
+          for (Value value : captures)
+            materializeScalarLanes(value, lanes);
+          for (Value bound : loop->getOperands())
+            materializeScalarLanes(bound, lanes);
+          for (IRMapping &lane : lanes) {
+            auto *forOp = makeOp(
+                b, loc, "for_range",
+                {lane.lookup(loop.getLowerBound()),
+                 lane.lookup(loop.getUpperBound()), lane.lookup(loop.getStep())},
+                {}, {}, 1);
+            Block &body = forOp->getRegion(0).emplaceBlock();
+            SmallVector<IRMapping, 1> bodyLane{lane};
+            bodyLane[0].map(loop.getInductionVar(),
+                            body.addArgument(b.getIndexType(), loc));
+            OpBuilder::InsertionGuard guard(b);
+            b.setInsertionPointToEnd(&body);
+            if (failed(lowerBlock(*loop.getBody(), bodyLane)))
+              return failure();
+            makeOp(b, loc, "end");
+          }
+          continue;
+        }
         if (dotPanel && dotPanel->dot->getParentOp() == &op)
           emitDotPanel(loop, lanes);
         if (!fringe && regionIsOwnerUniform(op, lanes)) {
