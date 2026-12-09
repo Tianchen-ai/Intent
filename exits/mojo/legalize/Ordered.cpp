@@ -9,6 +9,7 @@
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
+#include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -2845,19 +2846,27 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn, int64_t vectorBits,
             auto isOwnerInvariant = [&](Value v) {
               if (!v)
                 return true;
+              if (intentdsl::cpu::staticCpuIndexVal(fn, v))
+                return true;
               if (auto *def = v.getDefiningOp()) {
-                if (isa<arith::ConstantOp, arith::ConstantIndexOp>(def))
-                  return true;
                 if (!space.isProperAncestor(def))
                   return true;
                 return false;
               }
               return !space.getRegion(0).isAncestor(v.getParentRegion());
             };
-            if (!isOwnerInvariant(loop.getLowerBound()) ||
-                !isOwnerInvariant(loop.getUpperBound()))
+            Value lower = loop.getLowerBound(), upper = loop.getUpperBound();
+            if (!isOwnerInvariant(loop.getStep()))
               return WalkResult::interrupt();
-            return WalkResult::advance();
+            if (isOwnerInvariant(lower) && isOwnerInvariant(upper))
+              return WalkResult::advance();
+            // A fringe can start at the owner coordinate and still have a
+            // fixed number of iterations. Keep its enclosing tiles static.
+            if (auto add = upper.getDefiningOp<arith::AddIOp>())
+              if ((add.getLhs() == lower && isOwnerInvariant(add.getRhs())) ||
+                  (add.getRhs() == lower && isOwnerInvariant(add.getLhs())))
+                return WalkResult::advance();
+            return WalkResult::interrupt();
           })
           .wasInterrupted();
   if (!space.hasAttr("cpu.owner_pitch") && hasVariableOwnerTrip &&
