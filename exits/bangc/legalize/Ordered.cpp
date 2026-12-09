@@ -16,6 +16,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "llvm/ADT/DenseMap.h"
@@ -1929,6 +1930,15 @@ struct OrderedLowerer {
         continue;
       }
 
+      if (auto extract = dyn_cast<tensor::ExtractOp>(op)) {
+        auto local = st.env.lookup(extract.getTensor());
+        if (!local || extract.getIndices().size() != 1)
+          return extract.emitOpError("requires a placed rank-one fragment");
+        sync("compute");
+        st.env[extract.getResult()] =
+            loadAt(local, toI64(st.env.lookup(extract.getIndices().front())));
+        continue;
+      }
       if (auto ld = dyn_cast<memref::LoadOp>(op)) {
         auto [ptr, idx] =
             generalScalarPtr(op, ld.getMemref(), ld.getIndices(), st);
