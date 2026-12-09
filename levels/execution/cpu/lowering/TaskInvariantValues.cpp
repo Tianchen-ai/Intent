@@ -8,10 +8,12 @@
 #include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/OperationSupport.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/RegionUtils.h"
@@ -59,6 +61,128 @@ DenseSet<Value> immutableViews(func::FuncOp fn, Operation &task,
     if (!writes.contains(group))
       immutable.insert(view);
   return immutable;
+}
+
+// Reuse an immutable point stream across dependent reductions and writeback.
+// A native packet stays in SSA. A wider row is staged once per owner.
+void retainRowValues(func::FuncOp fn, Operation &space,
+                     const RowMachine &machine,
+                     const DenseSet<Value> &immutable) {
+  auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
+  if (!space.hasAttr("cpu.row_projection") || !batch || batch.getInt() != 1)
+    return;
+  auto &owner = space.getRegion(0).front();
+  SmallVector<scf::ForOp> sweeps(owner.getOps<scf::ForOp>());
+  if (sweeps.size() != 3 ||
+      llvm::any_of(owner.without_terminator(), [](Operation &op) {
+        return !isa<scf::ForOp>(op) && !isMemoryEffectFree(&op);
+      }))
+    return;
+  auto [first, second, write] = std::tuple{sweeps[0], sweeps[1], sweeps[2]};
+  int64_t count = tripCount(fn, first);
+  if (count <= 0 || tripCount(fn, second) != count ||
+      tripCount(fn, write) != count || first.getNumResults() != 1 ||
+      second.getNumResults() != 1 || write.getNumResults() != 0)
+    return;
+  auto load = [&](scf::ForOp loop) -> memref::LoadOp {
+    auto reads = loop.getBody()->getOps<memref::LoadOp>();
+    if (!llvm::hasSingleElement(reads))
+      return {};
+    auto read = *reads.begin();
+    if (!immutable.contains(read.getMemref()) || read.getIndices().empty() ||
+        read.getIndices().back() != loop.getInductionVar() ||
+        dimOfCpuView(fn, read.getMemref(), "cpu.strides",
+                     read.getIndices().size() - 1) != 1 ||
+        llvm::any_of(read.getIndices().drop_back(), [&](Value index) {
+          return !loop.isDefinedOutsideOfLoop(index);
+        }))
+      return {};
+    return read;
+  };
+  auto input = load(first), replay = load(second), remap = load(write);
+  if (!input || !replay || !remap || input.getMemref() != replay.getMemref() ||
+      input.getMemref() != remap.getMemref() ||
+      !llvm::equal(input.getIndices().drop_back(), replay.getIndices().drop_back()) ||
+      !llvm::equal(input.getIndices().drop_back(), remap.getIndices().drop_back()))
+    return;
+  auto straightLine = [](scf::ForOp loop, bool stores) {
+    return llvm::all_of(loop.getBody()->without_terminator(), [&](Operation &op) {
+      return op.getNumRegions() == 0 &&
+             (isa<memref::LoadOp>(op) || (stores && isa<memref::StoreOp>(op)) ||
+              isMemoryEffectFree(&op));
+    });
+  };
+  if (!straightLine(first, false) || !straightLine(second, false) ||
+      !straightLine(write, true))
+    return;
+  DenseMap<Value, Value> corresponding{{replay, remap},
+                                        {second.getInductionVar(), write.getInductionVar()}};
+  Operation *exp = nullptr, *repeatedExp = nullptr;
+  for (auto &op : second.getBody()->without_terminator()) {
+    if (op.getNumResults() != 1 || !isMemoryEffectFree(&op))
+      continue;
+    for (auto &peer : write.getBody()->without_terminator()) {
+      if (!OperationEquivalence::isEquivalentTo(
+              &op, &peer,
+              [&](Value lhs, Value rhs) {
+                auto it = corresponding.find(lhs);
+                return success(it != corresponding.end()
+                                   ? it->second == rhs
+                                   : lhs == rhs &&
+                                         second.isDefinedOutsideOfLoop(lhs));
+              },
+              nullptr, OperationEquivalence::IgnoreLocations))
+        continue;
+      corresponding.try_emplace(op.getResult(0), peer.getResult(0));
+      if (isa<math::ExpOp, math::Exp2Op>(op)) {
+        exp = &op;
+        repeatedExp = &peer;
+      }
+      break;
+    }
+  }
+  if (!exp || !exp->getResult(0).getType().isIntOrFloat())
+    return;
+  auto elem = exp->getResult(0).getType();
+  int64_t bits = std::max(elem.getIntOrFloatBitWidth(),
+                          input.getType().getIntOrFloatBitWidth());
+  if (llvm::isPowerOf2_64(count) && count > 1 &&
+      count <= machine.vectorBits / bits && machine.ownerRegisters >= 4) {
+    space.setAttr("cpu.reuse_row_packet", UnitAttr::get(space.getContext()));
+    return;
+  }
+  int64_t bytes = llvm::divideCeil(elem.getIntOrFloatBitWidth(), 8) +
+                  llvm::divideCeil(input.getType().getIntOrFloatBitWidth(), 8);
+  int64_t available = machine.l1CacheBytes;
+  if (machine.ownerStackBytes > 0)
+    available = std::min(available, machine.ownerStackBytes);
+  if (count > available / bytes)
+    return;
+
+  OpBuilder b(first);
+  auto save = [&](scf::ForOp loop, Value value) {
+    b.setInsertionPointToStart(&owner);
+    auto buffer = b.create<memref::AllocaOp>(
+        loop.getLoc(), MemRefType::get({count}, value.getType()));
+    buffer->setAttr("cpu.task_private", b.getUnitAttr());
+    b.setInsertionPointAfter(value.getDefiningOp());
+    b.create<memref::StoreOp>(loop.getLoc(), value, buffer,
+                             ValueRange{loop.getInductionVar()});
+    return buffer.getResult();
+  };
+  auto reuse = [&](scf::ForOp loop, Operation *op, Value storage) {
+    b.setInsertionPoint(op);
+    Value loaded = b.create<memref::LoadOp>(op->getLoc(), storage,
+                                           ValueRange{loop.getInductionVar()});
+    op->getResult(0).replaceAllUsesWith(loaded);
+    op->erase();
+  };
+  reuse(second, replay, save(first, input));
+  reuse(write, repeatedExp, save(second, exp->getResult(0)));
+  for (Operation &op :
+       llvm::make_early_inc_range(llvm::reverse(*write.getBody())))
+    if (isOpTriviallyDead(&op))
+      op.erase();
 }
 
 // The projected window body still carries its authored weighted product.
@@ -486,6 +610,7 @@ struct TaskInvariantValues
       Operation &space = task.getRegion(0).front().front();
       auto immutable = immutableViews(fn, task, space, facts);
       materializeMaskedPrefixes(fn, space, machine, immutable);
+      retainRowValues(fn, space, machine, immutable);
       if (registerBytes <= 0 || machine.l1CacheBytes <= registerBytes)
         continue;
       auto owners = space.getAttrOfType<IntegerAttr>("cpu.owners");

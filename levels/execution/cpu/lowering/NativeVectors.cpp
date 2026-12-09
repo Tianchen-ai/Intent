@@ -1,11 +1,14 @@
 #include "intentdsl/levels/execution/cpu/ir/NativeVectors.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
 #include "mlir/Dialect/Vector/Transforms/VectorRewritePatterns.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Transforms/CSE.h"
 #include <numeric>
 
 namespace intentdsl::cpu {
@@ -115,6 +118,16 @@ struct LowerNativeVectors
     registry.insert<memref::MemRefDialect, vector::VectorDialect>();
   }
   void runOnOperation() override {
+    getOperation().walk([&](Operation *op) {
+      if (!op->removeAttr("cpu.reuse_row_packet"))
+        return;
+      IRRewriter rw(&getContext());
+      for (auto loop : llvm::make_early_inc_range(
+               op->getRegion(0).front().getOps<scf::ForOp>()))
+        (void)loop.promoteIfSingleIteration(rw);
+      DominanceInfo dominance(op);
+      eliminateCommonSubExpressions(rw, dominance, op);
+    });
     SmallVector<Operation *> registerTransposes;
     getOperation().walk([&](vector::TransposeOp op) {
       if (op->hasAttr("cpu.register_transpose"))
