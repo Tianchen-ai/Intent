@@ -11,6 +11,20 @@
 #include <numeric>
 
 namespace intentdsl::cpu {
+int64_t orderedPackedScoreDepth(const RowMachine &machine, int64_t rows,
+                                int64_t columns, int64_t depth,
+                                int64_t registerDepth) {
+  int64_t lanes = machine.vectorBits / 32;
+  if (depth <= registerDepth || !lanes || columns % lanes || depth % lanes)
+    return registerDepth;
+  // Budget the narrow inputs, widened Q and packed K, input validity, and
+  // the live score tile. A full-depth panel reuses Q across key strips.
+  int64_t live = (rows + columns) * depth * (2 + 4 + 1) +
+                 rows * columns * (4 + 1);
+  return live <= std::min(machine.ownerStackBytes, machine.l1CacheBytes)
+             ? depth : registerDepth;
+}
+
 bool preferFiniteValuePrefix(const RowMachine &machine, int64_t owners,
                              int64_t batch, int64_t keys, int64_t columns,
                              int64_t elements) {

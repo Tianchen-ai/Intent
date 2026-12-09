@@ -166,6 +166,34 @@ struct StripBuilder {
     return b.create<arith::ConstantOp>(loc, type, b.getZeroAttr(type));
   }
 
+  Value scratch(int64_t elements, StringRef role) {
+    auto f32 = b.getF32Type();
+    return b.create<LocalBuffer>(loc, MemRefType::get({elements}, f32),
+                                 b.getI64IntegerAttr(elements), TypeAttr::get(f32),
+                                 b.getStringAttr(role));
+  }
+
+  Value widen(Value value) {
+    auto type = mlir::cast<VectorType>(value.getType()).clone(b.getF32Type());
+    return b.create<arith::ExtFOp>(loc, type, value);
+  }
+
+  Value pack(Value input, Value buffer, bool transpose) {
+    Value value = widen(input);
+    if (transpose)
+      value = b.create<vector::TransposeOp>(loc, value, ArrayRef<int64_t>{1, 0});
+    auto type = mlir::cast<VectorType>(value.getType());
+    auto flatType = VectorType::get({type.getNumElements()}, b.getF32Type());
+    Value flat = b.create<vector::ShapeCastOp>(loc, flatType, value);
+    Value zero = index(0);
+    b.create<vector::TransferWriteOp>(
+        loc, flat, buffer, ValueRange{zero}, ArrayRef<bool>{true});
+    Value pad = b.create<arith::ConstantFloatOp>(loc, APFloat(0.0f), b.getF32Type());
+    Value loaded = b.create<vector::TransferReadOp>(
+        loc, flatType, buffer, ValueRange{zero}, pad, ArrayRef<bool>{true});
+    return b.create<vector::ShapeCastOp>(loc, type, loaded);
+  }
+
   Value read(Operation *source, const IRMapping &map, Value row, Value column,
              int64_t rows, int64_t columns) {
     Value view = map.lookupOrDefault(source->getOperand(0));
@@ -240,6 +268,13 @@ bool collectPointwise(scf::ForOp loop, ValueRange roots, ValueRange inputs,
     return false;
   llvm::append_range(producers, work);
   return true;
+}
+
+bool supportsNarrowOuterDot(const OrderedDotPanel &dot) {
+  auto product = dot.dot->getOperand(0).getDefiningOp<arith::MulFOp>();
+  return dot.element.isF16() ||
+         (dot.element.isBF16() && product &&
+          kir::permitsBf16Dot(dot.dot) && kir::permitsBf16Dot(product));
 }
 
 // The cache branch is redundant once the maximum reached key is proven to
@@ -349,6 +384,8 @@ struct OnlineTiles {
   int64_t rows, tokens, depth, columns;
   const RetainedStrip *retained = nullptr;
   bool bufferOutput = false;
+  bool packValues = false;
+  bool packKeys = false;
 
   Value points(OpBuilder &b, Location loc, Value first) const {
     auto type = VectorType::get({tokens}, b.getI64Type());
@@ -360,20 +397,19 @@ struct OnlineTiles {
   }
 
   Value scorePanel(OpBuilder &b, Location loc, const IRMapping &first,
-                   Value key, Value queries) const {
+                   Value key, Value queries, Value packedKeys) const {
     StripBuilder block{b, loc};
     Value zero = block.index(0);
     auto engine = dot.dot->getAttrOfType<StringAttr>("cpu.panel_engine");
-    auto product = dot.dot->getOperand(0).getDefiningOp<arith::MulFOp>();
-    bool outer = !engine && (dot.element.isF16() ||
-                            (dot.element.isBF16() && product &&
-                             kir::permitsBf16Dot(dot.dot) && kir::permitsBf16Dot(product)));
+    bool outer = !engine && !packedKeys && supportsNarrowOuterDot(dot);
     auto qk = [&](OpBuilder &builder, Value offset, Value prior) {
       StripBuilder panel{builder, loc};
       Value q = queries ? queries : panel.read(dot.query, first,
           first.lookup(dot.query->getOperands().back()), offset, rows, depth);
       Value k = panel.read(dot.key, first, key, offset, tokens, depth);
-      return panel.contract(q, k, prior, true, dot.dot, outer, engine);
+      if (packedKeys)
+        k = panel.pack(k, packedKeys, /*transpose=*/true);
+      return panel.contract(q, k, prior, !packedKeys, dot.dot, outer, engine);
     };
     Value scores = block.zeros(VectorType::get({rows, tokens}, b.getF32Type()));
     if (depth == dot.depth)
@@ -470,17 +506,15 @@ struct OnlineTiles {
     StripBuilder tile{b, loc};
     auto &first = members.front();
     auto [end, exact] = stripEnd(b, source, first);
-    Value q;
-    if (depth == dot.depth)
-      q = tile.read(dot.query, first, first.lookup(dot.query->getOperands().back()),
-                    tile.index(0), rows, depth);
+    Value q = hoistQuery(tile, first);
+    Value packedKeys = packKeys ? tile.scratch(tokens * depth, "packed_keys") : Value();
     auto init = llvm::map_to_vector(members, [&](IRMapping &member) {
       return member.lookupOrDefault(source.getInitArgs()[0]);
     });
     auto strips = b.create<scf::ForOp>(
         loc, first.lookupOrDefault(source.getLowerBound()), end, tile.index(tokens), init,
         [&](OpBuilder &body, Location at, Value key, ValueRange peaks) {
-          Value scores = scorePanel(body, at, first, key, q);
+          Value scores = scorePanel(body, at, first, key, q, packedKeys);
           Value indices = points(body, at, key);
           SmallVector<Value> next;
           for (auto [row, member] : llvm::enumerate(members)) {
@@ -503,6 +537,14 @@ struct OnlineTiles {
       SmallVector<Value, 1> outputs{result};
       bindRemainder(b, source, member, outputs, end, exact);
     }
+  }
+
+  Value hoistQuery(StripBuilder &tile, const IRMapping &first) const {
+    if (depth != dot.depth)
+      return {};
+    Value q = tile.read(dot.query, first, first.lookup(dot.query->getOperands().back()),
+                        tile.index(0), rows, depth);
+    return packKeys ? tile.widen(q) : q;
   }
 
   void emit(OpBuilder &b, scf::ForOp source, MutableArrayRef<IRMapping> lanes,
@@ -529,25 +571,22 @@ struct OnlineTiles {
     }
     Value storage;
     if (bufferOutput) {
-      int64_t elements = rows * online.columns;
-      storage = b.create<LocalBuffer>(loc, MemRefType::get({elements}, b.getF32Type()),
-                                      b.getI64IntegerAttr(elements), TypeAttr::get(b.getF32Type()),
-                                      b.getStringAttr("value_accumulator"));
+      storage = tile.scratch(rows * online.columns, "value_accumulator");
       for (int64_t row = 0; row < rows; ++row)
         b.create<vector::TransferWriteOp>(
             loc, init[row * args.size() + outIndex], storage,
             ValueRange{tile.index(row * online.columns)}, ArrayRef<bool>{true});
     }
-    Value queries;
-    if (!retained && depth == dot.depth)
-      queries = tile.read(dot.query, lanes.front(),
-                          lanes.front().lookup(dot.query->getOperands().back()), zero, rows, depth);
+    Value packedValues = packValues ? tile.scratch(tokens * columns, "packed_values") : Value();
+    Value packedKeys = !retained && packKeys
+                           ? tile.scratch(tokens * depth, "packed_keys") : Value();
+    Value queries = retained ? Value() : hoistQuery(tile, lanes.front());
     auto strips = b.create<scf::ForOp>(
         loc, first, full, step, init,
         [&](OpBuilder &body, Location at, Value keyStart, ValueRange carry) {
           StripBuilder block{body, at};
           Value scores = retained ? Value() :
-              scorePanel(body, at, lanes.front(), keyStart, queries);
+              scorePanel(body, at, lanes.front(), keyStart, queries, packedKeys);
           Value indices = points(body, at, keyStart);
 
           Value weights = block.zeros(weightType);
@@ -605,39 +644,58 @@ struct OnlineTiles {
 
           auto valueRow = VectorType::get({columns}, body.getF32Type());
           auto valueTile = VectorType::get({rows, columns}, body.getF32Type());
-          for (int64_t col = 0; col < online.columns; col += columns) {
-            Value acc = block.zeros(valueTile);
+          if (packedValues)
+            weights = block.widen(weights);
+          auto valueProjection = [&](OpBuilder &valuesBuilder, Value col) {
+            StripBuilder valuesBlock{valuesBuilder, at};
+            auto offset = [&](int64_t row) -> Value {
+              return valuesBuilder.create<arith::AddIOp>(
+                  at, valuesBlock.index(row * online.columns), col);
+            };
+            Value acc = valuesBlock.zeros(valueTile);
             for (int64_t row = 0; row < rows; ++row) {
               Value prior = carry[row * args.size() + outIndex];
               if (storage) {
-                Value pad = body.create<arith::ConstantFloatOp>(at, APFloat(0.0f),
-                                                                body.getF32Type());
-                prior = body.create<vector::TransferReadOp>(
-                    at, valueRow, storage, ValueRange{block.index(row * online.columns + col)},
+                Value pad = valuesBuilder.create<arith::ConstantFloatOp>(
+                    at, APFloat(0.0f), valuesBuilder.getF32Type());
+                prior = valuesBuilder.create<vector::TransferReadOp>(
+                    at, valueRow, storage, ValueRange{offset(row)},
                     pad, ArrayRef<bool>{true});
               }
               if (!retained) {
-                Value scale = body.create<vector::BroadcastOp>(at, valueRow, alphas[row]);
-                prior = body.create<arith::MulFOp>(at, prior, scale);
+                Value scale = valuesBuilder.create<vector::BroadcastOp>(at, valueRow, alphas[row]);
+                prior = valuesBuilder.create<arith::MulFOp>(at, prior, scale);
               }
-              acc = body.create<vector::InsertOp>(at, prior, acc, row);
+              acc = valuesBuilder.create<vector::InsertOp>(at, prior, acc, row);
             }
-            Value values = block.read(online.values, lanes.front(), keyStart,
-                                      block.index(col), tokens, columns);
+            Value values = valuesBlock.read(online.values, lanes.front(), keyStart,
+                                            col, tokens, columns);
+            if (packedValues)
+              values = valuesBlock.pack(values, packedValues, /*transpose=*/false);
             auto engine = online.add->getAttrOfType<StringAttr>("cpu.pv_engine");
-            Value pv = block.contract(weights, values, acc, false, online.add,
-                                      !engine && !online.weight.getType().isF32(), engine);
+            Value pv = valuesBlock.contract(weights, values, acc, false, online.add,
+                                            !engine && !packedValues &&
+                                                !online.weight.getType().isF32(), engine);
             for (int64_t row = 0; row < rows; ++row) {
               auto i = row * args.size() + outIndex;
-              Value part = body.create<vector::ExtractOp>(at, pv, row);
+              Value part = valuesBuilder.create<vector::ExtractOp>(at, pv, row);
               if (storage)
-                body.create<vector::TransferWriteOp>(
-                    at, part, storage, ValueRange{block.index(row * online.columns + col)},
+                valuesBuilder.create<vector::TransferWriteOp>(
+                    at, part, storage, ValueRange{offset(row)},
                     ArrayRef<bool>{true});
               else
                 next[i] = part;
             }
-          }
+          };
+          if (storage)
+            body.create<scf::ForOp>(
+                at, zero, block.index(online.columns), block.index(columns), ValueRange{},
+                [&](OpBuilder &inner, Location pos, Value col, ValueRange) {
+                  valueProjection(inner, col);
+                  inner.create<scf::YieldOp>(pos);
+                });
+          else
+            valueProjection(body, zero);
           body.create<scf::YieldOp>(at, next);
         });
     for (int64_t row = 0; row < rows; ++row) {
@@ -718,15 +776,20 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
   bool bufferOutput = width < online->columns && geometry.contains("buffer_values");
   if (width != online->columns && !bufferOutput)
     return false;
-  int64_t depth = std::gcd(dot.depth, tokens.getInt());
-  int64_t bytes = (rows + tokens.getInt()) * dot.depth * (2 + 4 + 1) +
-                  rows * tokens.getInt() * (4 + 1);
-  int64_t lanes = machine->vectorBits / 32;
-  if (dot.dot->hasAttr("cpu.panel_engine") ||
-      (lanes > 0 && dot.depth % lanes == 0 && tokens.getInt() % lanes == 0 &&
-       dot.depth <= 4096 / std::max(rows, tokens.getInt()) &&
-       bytes <= std::min(machine->ownerStackBytes, machine->l1CacheBytes)))
+  int64_t registerDepth = std::gcd(dot.depth, tokens.getInt());
+  int64_t depth = registerDepth;
+  if (dot.dot->hasAttr("cpu.panel_engine"))
     depth = dot.depth;
+  else if (dot.depth <= 4096 / std::max(rows, tokens.getInt()))
+    depth = orderedPackedScoreDepth(*machine, rows, tokens.getInt(), dot.depth, depth);
+  int64_t outputBytes = bufferOutput ? rows * online->columns * sizeof(float) : 0;
+  int64_t valueBytes = tokens.getInt() * width * (sizeof(uint16_t) + sizeof(float));
+  bool packValues = online->weight.getType().isF16() &&
+                    !online->add->hasAttr("cpu.pv_engine") &&
+                    outputBytes + valueBytes <= std::min(machine->ownerStackBytes,
+                                                          machine->l1CacheBytes);
+  bool packKeys = depth > registerDepth && supportsNarrowOuterDot(dot) &&
+                  !dot.dot->hasAttr("cpu.panel_engine");
 
   OpBuilder b(&body.front());
   SmallVector<Operation *> original;
@@ -736,7 +799,7 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
   auto loc = space.getLoc();
   Operation *groupStart = taskSetupEnd(body);
   OnlineTiles strips{dot, *online, rows, tokens.getInt(), depth, width,
-                    retained ? &*retained : nullptr, bufferOutput};
+                    retained ? &*retained : nullptr, bufferOutput, packValues, packKeys};
   for (Operation *op : original) {
     if (op == groupStart) {
       members.front().map(owner, owner);

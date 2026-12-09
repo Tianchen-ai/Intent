@@ -194,6 +194,24 @@ struct PanelTranspose : OpRewritePattern<vector::TransposeOp> {
   }
 };
 
+struct PanelShapeCast : OpRewritePattern<vector::ShapeCastOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::ShapeCastOp op,
+                                PatternRewriter &rw) const override {
+    auto source = op.getSourceVectorType();
+    auto result = op.getResultVectorType();
+    if (source.isScalable() || result.isScalable() ||
+        std::max(source.getRank(), result.getRank()) != 2)
+      return failure();
+    auto loc = op.getLoc();
+    Value input = panelNative(rw, loc, op.getSource());
+    auto axes = cast<WeftType>(input.getType()).getAxes();
+    Value reshaped = relabel(rw, loc, panelVectorType(result), input, axes);
+    rw.replaceOp(op, castBetween(rw, loc, result, reshaped));
+    return success();
+  }
+};
+
 struct PanelExtract : OpRewritePattern<vector::ExtractOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(vector::ExtractOp op,
@@ -1081,7 +1099,8 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
     llvm::append_range(stripOps, contract->getUsers());
   });
   kernel.walk([&](Operation *op) {
-    if (isa<vector::TransferReadOp, vector::ExtractOp, vector::InsertOp,
+    if (isa<vector::TransferReadOp, vector::ShapeCastOp, vector::TransposeOp,
+            vector::ExtractOp, vector::InsertOp,
             vector::BroadcastOp, UnrealizedConversionCastOp>(op) ||
         (isa<arith::ConstantOp>(op) && isa<VectorType>(op->getResult(0).getType())))
       panels.push_back(op);
@@ -1095,8 +1114,8 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
   config.fold = false;
   config.cseConstants = false;
   if (llvm::any_of(stripOps, [](Operation *op) { return op->hasAttr("cpu.ordered_panel"); })) {
-    patterns.add<PanelRead, PanelConstant, PanelExtract, PanelInsert, Broadcast,
-                 PanelBridge>(kernel.getContext());
+    patterns.add<PanelRead, PanelShapeCast, PanelTranspose, PanelConstant, PanelExtract,
+                 PanelInsert, Broadcast, PanelBridge>(kernel.getContext());
     for (Operation *op : panels)
       stripOps.push_back(op);
   }

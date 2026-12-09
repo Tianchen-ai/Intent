@@ -644,9 +644,11 @@ def test_weft_attention_online_and_brgemm_paths():
         tiled = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
         terminal = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
     contracts = [line for line in tiled.splitlines() if "vector.contract" in line]
-    assert sum("vector<16x64xbf16>" in line for line in contracts) == 1
+    assert len(contracts) == 2
+    assert any("vector<16x64xf32>, vector<64x16xf32>" in line for line in contracts)
     assert any(line.count("vector<16x16xbf16>") == 2 for line in contracts)
     assert 'role = "score_window"' in tiled and 'role = "value_accumulator"' in tiled
+    assert 'role = "packed_keys"' in tiled and "vector.transpose" in tiled
     assert "vector.transfer_write" in tiled and "vector.transfer_read" in tiled
     assert "arith.truncf" in tiled and "cpu.online_pair" not in tiled
     assert terminal.count('"weft_host.task_contract"') == len(contracts)

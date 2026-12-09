@@ -8,6 +8,10 @@ bool preferFiniteValuePrefix(const RowMachine &machine, int64_t owners,
                              int64_t batch, int64_t keys, int64_t columns,
                              int64_t elements);
 
+int64_t orderedPackedScoreDepth(const RowMachine &machine, int64_t rows,
+                                int64_t columns, int64_t depth,
+                                int64_t registerDepth);
+
 // Compare invocation-wide VNNI preparation with packing on every owner tile.
 // Count transfers in elements; the element size cancels in the comparison.
 inline int64_t invocationPanelElements(mlir::Operation &space,
