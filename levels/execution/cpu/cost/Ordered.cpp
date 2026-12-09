@@ -173,9 +173,10 @@ void ownerCost(Unit &u) {
             auto value = dot ? intentdsl::cpu::orderedValuePanel(*o, *f, *dot)
                              : std::nullopt;
             auto fn = o->getParentOfType<mlir::func::FuncOp>();
-            bool online = value && !value->separate && batch <= rm->packedOwners &&
-                          shared->extent % batch == 0 &&
-                          (!cache || !cache.contains("engine")) &&
+            // Keep the existing comparison between BRGEMM and its fallback
+            // for targets with design-time matrix throughput facts.
+            bool online = !rm->orderedMatrixOwners && value && !value->separate &&
+                          batch <= rm->packedOwners && shared->extent % batch == 0 &&
                           fn->getAttrOfType<mlir::StringAttr>("kir.normalization") ==
                               "online-eligible";
             double scoreSpan = keySpan;
