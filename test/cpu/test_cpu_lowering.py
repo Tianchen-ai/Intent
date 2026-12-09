@@ -886,7 +886,7 @@ def test_weft_online_contraction_variants():
                 ir = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
             # Runtime post-subtraction scaling uses the original two passes
             # when the scale cannot keep the running maximum a stable origin.
-            online = ir.split("} else {", 1)[0] if exponent == "math.exp " else ir
+            online = ir.split("\n        } else {", 1)[0] if exponent == "math.exp " else ir
             assert online.count("vector.reduction <add>") == 1
             assert online.count(exponent) == 2  # score weights and carry rescale
             assert "cpu.buffer_store" not in online

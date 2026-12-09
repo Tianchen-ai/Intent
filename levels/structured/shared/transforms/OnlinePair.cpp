@@ -4,10 +4,12 @@
 #include "intentdsl/levels/algorithm/kir/ir/OnlineNormalization.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "mlir/Transforms/CSE.h"
 
 namespace intentdsl::shared {
@@ -123,6 +125,7 @@ struct MassProof {
   SmallVector<Operation *> centerViews;
   std::optional<Exponent> exponent;
   DenseSet<Value> centerValues;
+  scf::ForOp sibling;
 
   MassProof(scf::ForOp loop, const OnlineLanes &lanes) : loop(loop), lanes(lanes) {}
 
@@ -133,6 +136,8 @@ struct MassProof {
     for (OpOperand &use : v.getUses()) {
       Operation *op = use.getOwner();
       if (!loop->isProperAncestor(op)) {
+        if (sibling && sibling->isProperAncestor(op))
+          continue;
         auto *ancestor = loop->getBlock()->findAncestorOpInBlock(*op);
         if (ancestor && loop->isBeforeInBlock(ancestor))
           continue;
@@ -319,6 +324,118 @@ Value staticPresenceFor(OpBuilder &b, Location loc, PresenceProjection projectio
   return proof.lanes.prefix(b, loc, projection, loop);
 }
 
+bool sameRange(scf::ForOp first, scf::ForOp second) {
+  return sameValue(first.getLowerBound(), second.getLowerBound()) &&
+         sameValue(first.getUpperBound(), second.getUpperBound()) &&
+         sameValue(first.getStep(), second.getStep());
+}
+
+void cloneGuardedScore(PatternRewriter &rw, scf::ForOp peak,
+                       arith::SelectOp mask, IRMapping &mapping) {
+  BackwardSliceOptions options;
+  options.filter = [&](Operation *op) { return op->getBlock() == peak.getBody(); };
+  options.inclusive = true;
+  options.omitBlockArguments = true;
+  options.omitUsesFromAbove = false;
+  auto cloneSlice = [&](Value root, IRMapping &map) {
+    llvm::SetVector<Operation *> slice;
+    getBackwardSlice(root, &slice, options);
+    for (Operation *op : slice)
+      if (llvm::none_of(op->getResults(), [&](Value v) { return map.contains(v); }))
+        rw.clone(*op, map);
+    return map.lookupOrDefault(root);
+  };
+  Value condition = cloneSlice(mask.getCondition(), mapping);
+  auto loc = mask.getLoc();
+  auto guard = rw.create<scf::IfOp>(loc, TypeRange{mask.getType()}, condition, true);
+  {
+    OpBuilder::InsertionGuard insertion(rw);
+    rw.setInsertionPointToStart(guard.thenBlock());
+    IRMapping scoreMap(mapping);
+    Value score = cloneSlice(mask.getTrueValue(), scoreMap);
+    rw.create<scf::YieldOp>(loc, score);
+    rw.setInsertionPointToStart(guard.elseBlock());
+    rw.create<scf::YieldOp>(loc, mapping.lookupOrDefault(mask.getFalseValue()));
+  }
+  mapping.map(mask.getTrueValue(), guard.getResult(0));
+  mapping.map(mask.getResult(), guard.getResult(0));
+}
+
+// Some source programs reduce the mass and weighted values in separately
+// written loops. Join read-only siblings before applying the same recurrence.
+// Their epilogues can still observe the two results independently.
+struct JoinMassLoops : OpRewritePattern<scf::ForOp> {
+  JoinMassLoops(MLIRContext *ctx, const OnlineLanes &lanes)
+      : OpRewritePattern(ctx), lanes(lanes) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp peak,
+                                PatternRewriter &rw) const override {
+    if (peak.getNumResults() != 1 || !isNegInf(peak.getInitArgs()[0], lanes))
+      return failure();
+    auto first = followingFor(peak);
+    if (!first || !first.getNumResults() || !sameRange(peak, first))
+      return failure();
+    Operation *next = first->getNextNode();
+    for (; next && !isa<scf::ForOp>(next); next = next->getNextNode())
+      if (next->hasTrait<OpTrait::IsTerminator>() || !isMemoryEffectFree(next))
+        return failure();
+    auto second = dyn_cast_or_null<scf::ForOp>(next);
+    if (!second || !second.getNumResults() || !sameRange(first, second) ||
+        !replayable(first) || !replayable(second))
+      return failure();
+
+    auto reduction = [&](scf::ForOp loop) {
+      MassProof proof(loop, lanes);
+      proof.sibling = loop == first ? second : first;
+      Value center = peak.getResult(0);
+      proof.centerValues.insert(center);
+      if (!proof.findExponentials(center) || !proof.exponent)
+        return false;
+      for (auto [i, init] : llvm::enumerate(loop.getInitArgs())) {
+        SmallVector<Operation *> combine;
+        Value term = reductionTerm(loop, i, combine);
+        if (!term || !isZero(init, lanes) || !isa<arith::AddFOp>(combine[0]) ||
+            !reorderable(loop, combine[0]) || !proof.linear(term))
+          return false;
+      }
+      return true;
+    };
+    if (!reduction(first) || !reduction(second))
+      return failure();
+    llvm::SetVector<Value> captured;
+    getUsedValuesDefinedAbove(second.getRegion(), captured);
+    captured.insert(second->operand_begin(), second->operand_end());
+    llvm::SetVector<Operation *> toHoist;
+    auto planHoist = [&](auto &self, Value value) -> bool {
+      auto *def = value.getDefiningOp();
+      if (!def || def->getBlock() != first->getBlock() || def->isBeforeInBlock(first))
+        return true;
+      if (def == first.getOperation() || def->getNumRegions() || !isPure(def))
+        return false;
+      if (toHoist.contains(def))
+        return true;
+      if (!llvm::all_of(def->getOperands(), [&](Value v) { return self(self, v); }))
+        return false;
+      toHoist.insert(def);
+      return true;
+    };
+    if (!llvm::all_of(captured, [&](Value v) { return planHoist(planHoist, v); }))
+      return failure();
+    for (Operation *def : toHoist)
+      rw.moveOpBefore(def, first);
+    rw.moveOpAfter(second, first);
+    auto permit = first->getAttr("kir.reassociate");
+    if (!second->hasAttr("kir.reassociate"))
+      permit = {};
+    auto fused = fuseIndependentSiblingForLoops(first, second, rw);
+    if (permit)
+      rw.modifyOpInPlace(fused, [&] { fused->setAttr("kir.reassociate", permit); });
+    return success();
+  }
+
+  const OnlineLanes &lanes;
+};
+
 struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
   FuseOnlinePair(MLIRContext *ctx, const OnlineLanes &lanes, StringRef marker)
       : OpRewritePattern(ctx), lanes(lanes), marker(marker) {}
@@ -337,10 +454,7 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       return rw.notifyMatchFailure(peak, "peak must have one negative infinity seed");
     auto mass = followingFor(peak);
     if (!mass || (!marker.empty() && !mass->hasAttr(marker)) ||
-        mass.getNumResults() == 0 ||
-        !sameValue(peak.getLowerBound(), mass.getLowerBound()) ||
-        !sameValue(peak.getUpperBound(), mass.getUpperBound()) ||
-        !sameValue(peak.getStep(), mass.getStep()))
+        mass.getNumResults() == 0 || !sameRange(peak, mass))
       return rw.notifyMatchFailure(peak, "mass must have the same panel range");
 
     SmallVector<Operation *> combine;
@@ -379,10 +493,11 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
     Value peakScore = peakTerm;
     OwnerGuardRange range;
     Value checkScale;
+    arith::SelectOp peakMask;
     if (lanes.scalarWeights) {
       if (!peakTerm.getType().isF32())
         return failure();
-      arith::SelectOp peakMask = peakTerm.getDefiningOp<arith::SelectOp>();
+      peakMask = peakTerm.getDefiningOp<arith::SelectOp>();
       if (peakMask && isNegInf(peakMask.getFalseValue(), lanes))
         peakScore = peakMask.getTrueValue();
       else
@@ -486,8 +601,19 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
     IRMapping map;
     map.map(peak.getInductionVar(), loop.getInductionVar());
     map.map(peak.getRegionIterArgs()[0], iter[0]);
-    for (Operation &op : peak.getBody()->without_terminator())
-      rw.clone(op, map);
+    // The weight mask was proved equivalent to the peak mask. Guard just
+    // the score producers where a masked value product must still evaluate
+    // zero times its original operand (including non-finite values).
+    if (peakMask && !range.lower.value && !range.upper.value &&
+        peakScore.getDefiningOp() &&
+        peakScore.getDefiningOp()->getBlock() == peak.getBody() &&
+        peak.isDefinedOutsideOfLoop(peakMask.getFalseValue())) {
+      cloneGuardedScore(rw, peak, peakMask, map);
+      rw.clone(*peak.getBody()->getTerminator()->getOperand(0).getDefiningOp(), map);
+    } else {
+      for (Operation &op : peak.getBody()->without_terminator())
+        rw.clone(op, map);
+    }
     Value newPeak = map.lookup(peak.getBody()->getTerminator()->getOperand(0));
     Value negInf = seeds[0];
     auto empty = [&](Value v) -> Value {
@@ -681,14 +807,21 @@ LogicalResult applyOnlinePatterns(Operation &scope, RewritePatternSet patterns,
 
 LogicalResult fuseOnlineOwnerStrips(Operation &scope, const OnlineLanes &lanes,
                                    StringRef marker, bool *didFuse) {
+  bool joined = false;
+  if (lanes.scalarWeights) {
+    RewritePatternSet joins(scope.getContext());
+    joins.add<JoinMassLoops>(scope.getContext(), lanes);
+    if (failed(applyOnlinePatterns(scope, std::move(joins), &joined)))
+      return failure();
+  }
   RewritePatternSet patterns(scope.getContext());
   patterns.add<FuseOnlinePair>(scope.getContext(), lanes, marker);
   bool changed = false;
   if (failed(applyOnlinePatterns(scope, std::move(patterns), &changed)))
     return failure();
   if (didFuse)
-    *didFuse = changed;
-  if (changed) {
+    *didFuse = changed || joined;
+  if (changed || joined) {
     // The cloned panels can use equivalent constants and addresses defined
     // above the fused loop. Include their definitions in the CSE traversal.
     IRRewriter rewriter(scope.getContext());
