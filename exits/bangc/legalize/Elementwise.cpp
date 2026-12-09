@@ -303,6 +303,8 @@ struct LocalPanelCast : OpConversionPattern<LocalApplyOp> {
     Type wide = elementType(widening ? args.getOutput() : source);
     if (!wide.isF32() || !(narrow.isF16() || narrow.isBF16()))
       return b.notifyMatchFailure(op, "requires fp16 or bf16 panel conversion");
+    if (!widening && narrow.isF16() && !args.getScratch())
+      return b.notifyMatchFailure(op, "use the scratch-free IEEE FP16 conversion");
     if (narrow.isF16()) {
       b.create<VecCastOp>(op.getLoc(), args.getOutput(), source, args.getLanes(),
                            widening ? VecCastKind::F16ToF32 : VecCastKind::F32ToF16);
