@@ -1,5 +1,6 @@
 #pragma once
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedDot.h"
 
@@ -58,6 +59,12 @@ inline std::optional<OrderedValuePanel>
 orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
                   const OrderedDotPanel &qk, bool requiresFtz = true) {
   using namespace mlir;
+  if (!qk.dot || !qk.key)
+    return {};
+  auto keyTransfer = dyn_cast<vector::TransferReadOp>(qk.key);
+  OperandRange keyPlane = keyTransfer
+      ? keyTransfer.getIndices().drop_back(2)
+      : qk.key->getOperands().drop_front().drop_back();
   requiresFtz &= qk.element.isBF16();
   std::optional<OrderedValuePanel> result;
   auto repeated = repeatedScore(space);
@@ -153,8 +160,7 @@ orderedValuePanel(mlir::Operation &space, const CallFacts &facts,
               ty.getRank() - 1 ||
           read->getOperands().back() != loop.getInductionVar())
         continue;
-      if (read->getOperands().drop_front().drop_back() !=
-          qk.key->getOperands().drop_front().drop_back())
+      if (read->getOperands().drop_front().drop_back() != keyPlane)
         continue;
       if (arg.getArgNumber() >= facts.arguments.size())
         continue;

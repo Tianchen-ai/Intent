@@ -181,6 +181,10 @@ def Cpu_LocalBuffer : Inst<"local_buffer"> {
   let arguments=(ins I64Attr:$elements, TypeAttr:$element_type, StrAttr:$role);
   let results=(outs AnyMemRef:$buffer);
 }
+def Cpu_OwnerLane : Inst<"owner_lane", [Pure]> {
+  let summary = "Position of this owner within the scheduled group";
+  let results = (outs Index:$lane);
+}
 def Cpu_BufferLoad : Inst<"buffer_load"> {
   let arguments=(ins AnyMemRef:$buffer, Variadic<Index>:$indices);
   let results=(outs AnyType:$value);

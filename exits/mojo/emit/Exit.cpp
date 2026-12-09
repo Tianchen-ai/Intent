@@ -11,6 +11,7 @@ using namespace compilerinfra;
 using namespace mlir;
 namespace CI_UNIT_NAMESPACE {
 void registerVectorPatterns(Unit &, DialectGate &);
+void registerContractionPatterns(Unit &);
 void registerControlPatterns(Unit &, DialectGate &);
 void registerEmptySuitePattern(Unit &, DialectGate &);
 void registerOwnerTaskPatterns(Unit &, DialectGate &);
@@ -83,6 +84,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   // The wide replay loop groups 16-lane chunks in pairs and stages
   // values larger than a single 32-element register block.
   caps->orderedValueMinColumns = 64;
+  caps->materializeMatrixScores = true;
   caps->separateValueProjection = true;
   caps->orderedValueColumnMultiple = 32;
   caps->handlesPanelTails = true;
@@ -215,6 +217,7 @@ void bind(Unit &u) {
           }},
          COMPILERINFRA_SOURCE});
   registerVectorPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
+  registerContractionPatterns(u);
   registerControlPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerOwnerTaskPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerMemoryPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);

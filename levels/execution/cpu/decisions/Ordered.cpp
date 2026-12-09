@@ -8,6 +8,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/execution/cpu/ir/ScoreCache.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 using namespace mlir;
@@ -723,19 +724,51 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
     return failure();
 
   auto valueWidth = space.getAttrOfType<IntegerAttr>("cpu.value_width");
+  vector::ContractionOp matrixScore;
+  bool badScore = space.walk([&](vector::ContractionOp op) {
+    if (!op->hasAttr("cpu.score_panel"))
+      return WalkResult::advance();
+    if (matrixScore)
+      return WalkResult::interrupt();
+    matrixScore = op;
+    return WalkResult::advance();
+  }).wasInterrupted();
+  auto projection = matrixScore ? readProjectionOperands(space) : ProjectionOperands{};
+  if (badScore || (matrixScore && !projection.scores))
+    return space.emitError("invalid materialized score contraction");
+  Value matrixScores;
+  if (matrixScore) {
+    auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
+    auto *load = projection.scores->dot;
+    auto keyLoop = load->getParentOfType<scf::ForOp>();
+    auto result = dyn_cast<VectorType>(matrixScore.getResult().getType());
+    auto store = matrixScore->hasOneUse()
+        ? dyn_cast<vector::TransferWriteOp>(*matrixScore->getUsers().begin())
+        : vector::TransferWriteOp{};
+    if (!batch || !keyLoop || !result || !store ||
+        !load->hasAttr("cpu.group_score_load") || load->getNumOperands() != 3 ||
+        load->getOperand(0) != store.getSource() ||
+        load->getOperand(1) != keyLoop.getInductionVar() ||
+        !load->getOperand(2).getDefiningOp() ||
+        load->getOperand(2).getDefiningOp()->getName().getStringRef() != "cpu.owner_lane" ||
+        result.getShape() != ArrayRef<int64_t>{projection.scores->tokens, batch.getInt()})
+      return matrixScore.emitError("invalid grouped score write or owner read");
+    matrixScores = store.getSource();
+  }
   if (space.hasAttr("cpu.worker_output_ftz") !=
       (valueWidth && allowsWorkerOutputFtz(space, p)))
     return space.emitError("invalid materialized worker denormal mode");
   if (valueWidth) {
     auto inner = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
     auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
-    auto qk = inner && batch
+    auto qk = matrixScore ? projection.scores : inner && batch
                   ? selectOrderedDot(space, p, inner.getInt(), batch.getInt())
                   : std::nullopt;
     auto pv = qk ? orderedValuePanel(space, *p.services.get<CallFacts>(), *qk)
                  : std::nullopt;
     auto engine = qk ? b.getStringAttr(qk->implementation(p)) : StringAttr{};
     if (!pv || !pv->supported(p) || pv->columns != valueWidth.getInt() ||
+        (matrixScore && matrixScore->getAttr("ci.implementation") != engine) ||
         qk->dot->getAttr("cpu.panel_engine") != engine ||
         space
             .walk([&](Operation *op) {
@@ -797,6 +830,23 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
               return WalkResult::advance();
             auto n = op->getName().getStringRef();
             if (n == "cpu.local_buffer") {
+              if (matrixScore && op->hasAttr("cpu.group_once")) {
+                auto elems = op->getAttrOfType<IntegerAttr>("elements");
+                auto type = dyn_cast<MemRefType>(op->getResult(0).getType());
+                auto role = op->getAttrOfType<StringAttr>("role");
+                if (!elems || elems.getInt() <= 0 || !type || !type.hasStaticShape() ||
+                    type.getNumElements() != elems.getInt() ||
+                    op->getAttr("element_type") != TypeAttr::get(type.getElementType()) ||
+                    !role ||
+                    (role == "score_panel"
+                         ? op->getResult(0) != matrixScores || type.getRank() != 2 ||
+                               !type.getElementType().isF32()
+                         : role != "packed_queries" || type.getRank() != 1 ||
+                               !type.getElementType().isBF16() ||
+                               !op->getParentOp()->hasAttr("cpu.group_once")))
+                  return WalkResult::interrupt();
+                return WalkResult::advance();
+              }
               if ((!explicitGroup && localBuf) ||
                   op->getBlock() != &space.getRegion(0).front())
                 return WalkResult::interrupt();
@@ -815,6 +865,16 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
                 return WalkResult::interrupt();
               scoreStore = op;
             } else if (n == "cpu.buffer_load") {
+              if (matrixScore && op == projection.scores->dot &&
+                  op->hasAttr("cpu.group_score_load")) {
+                auto *storage = op->getOperand(0).getDefiningOp();
+                auto role = storage ? storage->getAttrOfType<StringAttr>("role")
+                                    : StringAttr{};
+                return role == "score_panel" && storage->hasAttr("cpu.group_once") &&
+                               op->getNumOperands() == 3 &&
+                               op->getResult(0).getType().isF32()
+                           ? WalkResult::advance() : WalkResult::interrupt();
+              }
               if (!validAccess(op->getOperand(0), op->getResult(0).getType(),
                                             op->getOperands().drop_front()))
                 return WalkResult::interrupt();

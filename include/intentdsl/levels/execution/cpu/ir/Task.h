@@ -62,6 +62,7 @@ struct RowMachine {
   bool clampOwnerPrefixes = false;
   unsigned windowUnrollBudget = 0;
   bool panelRowSweeps = false; // Runtime panels with bounded private scratch.
+  bool materializeMatrixScores = false;
   bool maskedContiguousLoads = false;
   bool boundWidening = false;
   bool integerNarrowCarry = false;

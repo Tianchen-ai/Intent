@@ -102,8 +102,7 @@ struct OrderedLowerer {
   int64_t accStride = 0;
   Value invPrepackBuf;
   Value wideAccBuf;
-  std::optional<intentdsl::cpu::OrderedDotPanel> dotPanel;
-  Value brgHandle, brgScratch, packedQueries, dots;
+  Value brgHandle, brgScratch;
   Value vAddrBuf, packedValues, packedNonfinite, weights, tokenWeights;
   std::optional<intentdsl::cpu::OrderedValuePanel> valuePanel;
   bool emittedValuePanel = false;
@@ -1137,8 +1136,6 @@ struct OrderedLowerer {
     if (lanes.size() <= 1 ||
         root.hasAttr("cpu.window_guard") || root.hasAttr("cpu.window_branch"))
       return false;
-    if (dotPanel && dotPanel->dot->getParentOp() == &root)
-      return false;
     if (!root.hasAttr("cpu.share_owner_body") ||
         root.walk([&](Operation *op) {
               return llvm::any_of(op->getResults(),
@@ -1152,115 +1149,6 @@ struct OrderedLowerer {
       return !isWideVal(v) && !batchVecs.contains(v) &&
              isLaneUniformVal(v, lanes);
     });
-  }
-
-  void emitDotPanel(scf::ForOp loop, SmallVectorImpl<IRMapping> &lanes) {
-    auto &p = *dotPanel;
-    auto address = [&](Operation *read, unsigned lane) {
-      SmallVector<Value> coords;
-      for (auto x : read->getOperands().drop_front()) {
-        if (x == loop.getInductionVar())
-          coords.push_back(constIdx(b, loc, 0));
-        else {
-          materializeScalarLanes(x, lanes);
-          coords.push_back(lanes[lane].lookup(x));
-        }
-      }
-      Value view = read->getOperand(0);
-      return makeAddr(
-          b, loc, lanes[lane].lookup(view), coords,
-          argArray(view, "cpu.strides").asArrayRef().take_front(coords.size()));
-    };
-    Value q = lanes[0].lookup(p.query->getOperand(0));
-    if (!p.element.isBF16()) {
-      // Rows are contiguous by the panel proof. Pack the RHS according to
-      // the layout required by the installed oneDNN ISA for this dtype.
-      auto ptr = [&](Operation *read) {
-        return makeOp(b, loc, "ptr_offset",
-                      {lanes[0].lookup(read->getOperand(0)), address(read, 0)},
-                      {b.getIndexType()})->getResult(0);
-      };
-      auto i64 = [&](StringRef name, int64_t value) {
-        return b.getNamedAttr(name, b.getI64IntegerAttr(value));
-      };
-      SmallVector<Value> args{brgHandle, brgScratch, ptr(p.key), ptr(p.query), dots};
-      if (!matchPattern(loop.getUpperBound(), m_Constant())) {
-        materializeScalarLanes(loop.getUpperBound(), lanes);
-        args.push_back(lanes.front().lookup(loop.getUpperBound()));
-      }
-      Value rc = makeOp(b, loc, "fold_gemm", args,
-                        {b.getI32Type()},
-                        {i64("rows", p.tokens), i64("cols", batch),
-                         i64("depth", p.depth), i64("lda", p.depth),
-                         i64("ldb", p.depth), i64("add_c", 0),
-                         b.getNamedAttr("ci.implementation", b.getStringAttr(
-                              p.element.isF16() ? "exits/mojo::f16-fold-gemm"
-                                                : "exits/mojo::f32-fold-gemm"))})->getResult(0);
-      makeOp(b, loc, "check_status", {rc});
-      return;
-    }
-    SmallVector<Value> rowBase;
-    for (int i = 0; i < batch; ++i)
-      rowBase.push_back(address(p.query, i));
-    auto *pack = makeOp(b, loc, "for_range",
-                        {constIdx(b, loc, 0), constIdx(b, loc, p.depth / 2),
-                         constIdx(b, loc, 1)},
-                        {}, {}, 1);
-    {
-      OpBuilder::InsertionGuard guard(b);
-      Block &body = pack->getRegion(0).emplaceBlock();
-      Value pair = body.addArgument(b.getIndexType(), loc);
-      b.setInsertionPointToStart(&body);
-      for (int i = 0; i < batch; ++i) {
-        Value src = makeAddr(b, loc, q, {rowBase[i], pair}, {1, 2});
-        Value dst = makeAddr(b, loc, packedQueries, {pair, constIdx(b, loc, i)},
-                             {2 * batch, 2});
-        makeOp(b, loc, "store_slice",
-               {packedQueries, dst,
-                loadContiguousSlice(q, src, b.getBF16Type(), 2)});
-      }
-      makeOp(b, loc, "end");
-    }
-    Value keyBase = address(p.key, 0);
-    if (p.depth % 2) {
-      for (int i = 0; i < batch; ++i) {
-        Value src = makeAddr(
-            b, loc, q, {rowBase[i], constIdx(b, loc, p.depth - 1)}, {1, 1});
-        Value at = constIdx(b, loc, (p.depth - 1) * batch + 2 * i);
-        auto last = makeOp(b, loc, "load_scalar", {q, src}, {b.getBF16Type()})
-                        ->getResult(0);
-        makeOp(b, loc, "store_scalar", {packedQueries, at, last});
-      }
-    }
-    Value keys = makeOp(b, loc, "ptr_offset",
-                        {lanes[0].lookup(p.key->getOperand(0)), keyBase},
-                        {b.getIndexType()})
-                     ->getResult(0);
-    if (p.depth % 2) {
-      Value rc = makeOp(b, loc, "value_prefix",
-                        {keys, packedQueries, dots, constIdx(b, loc, p.depth),
-                         brgHandle, brgScratch},
-                        {b.getI32Type()},
-                        {b.getNamedAttr("rows", b.getI64IntegerAttr(p.tokens)),
-                         b.getNamedAttr("columns", b.getI64IntegerAttr(batch)),
-                         b.getNamedAttr("lda", b.getI64IntegerAttr(p.depth)),
-                         b.getNamedAttr("ldc", b.getI64IntegerAttr(batch)),
-                         b.getNamedAttr(
-                             "ci.implementation",
-                             b.getStringAttr("exits/mojo::bf16-value-prefix"))})
-                     ->getResult(0);
-      makeOp(b, loc, "check_status", {rc});
-      return;
-    }
-    Value status =
-        makeOp(b, loc, "brgemm_call",
-               {brgHandle, keys, packedQueries, dots, brgScratch},
-               {b.getI32Type()},
-               {b.getNamedAttr("allow_subnormal_ftz", b.getBoolAttr(true)),
-                b.getNamedAttr("ci.implementation",
-                               p.dot->getAttr("cpu.panel_engine"))})
-            ->getResult(0);
-    makeOp(b, loc, "check_status", {status});
   }
 
   // A single owner keeps loop-carried SSA values in SCF. The exit's loop
@@ -1338,6 +1226,33 @@ struct OrderedLowerer {
     for (auto &op : llvm::make_range(begin, end)) {
       if (!taskSetup && op.hasAttr("cpu.task_setup"))
         continue;
+      auto bindGroupBuffer = [&](Operation &buffer) {
+        Value pointer = privateStacks.at(buffer.getResult(0));
+        return b.create<UnrealizedConversionCastOp>(
+            loc, buffer.getResultTypes(), ValueRange{pointer}).getResult(0);
+      };
+      if (op.hasAttr("cpu.group_once") &&
+          op.getName().getStringRef() == "cpu.local_buffer") {
+        Value view = bindGroupBuffer(op);
+        for (auto &lane : lanes)
+          lane.map(op.getResult(0), view);
+        continue;
+      }
+      if (auto group = dyn_cast<scf::ExecuteRegionOp>(op);
+          group && op.hasAttr("cpu.group_once")) {
+        llvm::SetVector<Value> captures;
+        getUsedValuesDefinedAbove(group->getRegions(), captures);
+        for (Value value : captures)
+          materializeScalarLanes(value, lanes);
+        IRMapping mapping = lanes.front();
+        for (auto &inst : group.getRegion().front().without_terminator()) {
+          if (inst.getName().getStringRef() == "cpu.local_buffer")
+            mapping.map(inst.getResult(0), bindGroupBuffer(inst));
+          else
+            b.clone(inst, mapping);
+        }
+        continue;
+      }
       if (batch == 1 && !fringe && cloneSingleOwnerControl(op, lanes.front()))
         continue;
       if (auto w = dyn_cast<scf::WhileOp>(op)) {
@@ -1402,8 +1317,6 @@ struct OrderedLowerer {
           }
           continue;
         }
-        if (dotPanel && dotPanel->dot->getParentOp() == &op)
-          emitDotPanel(loop, lanes);
         if (!fringe && regionIsOwnerUniform(op, lanes)) {
           bool savedSimd = batchSimd;
           batchSimd = false;
@@ -1602,7 +1515,8 @@ struct OrderedLowerer {
             }
             auto view = candVRead->getOperand(0);
             coords.push_back(lb);
-            bool packed = dotPanel->element.isBF16();
+            auto element = cast<MemRefType>(view.getType()).getElementType();
+            bool packed = element.isBF16();
             Value table = packed ? packedValues : lanes[0].lookup(view);
             auto base = makeAddr(b, loc, table, coords,
                                  argArray(view, "cpu.strides")
@@ -1624,7 +1538,7 @@ struct OrderedLowerer {
               makeOp(
                 b, loc, "transpose_weights", {tokenWeights, weights, span}, {},
                 {b.getNamedAttr("columns", b.getI64IntegerAttr(batch)),
-                 b.getNamedAttr("pitch", b.getI64IntegerAttr(dotPanel->tokens)),
+                 b.getNamedAttr("pitch", b.getI64IntegerAttr(valuePanel->tokens)),
                  b.getNamedAttr(
                      "ci.implementation",
                      b.getStringAttr("exits/mojo::transpose-bf16-weights"))});
@@ -1643,12 +1557,12 @@ struct OrderedLowerer {
                     {b.getNamedAttr("rows", b.getI64IntegerAttr(batch)),
                      b.getNamedAttr("columns", b.getI64IntegerAttr(accExtent)),
                      b.getNamedAttr("lda",
-                                    b.getI64IntegerAttr(dotPanel->tokens)),
+                                    b.getI64IntegerAttr(valuePanel->tokens)),
                      b.getNamedAttr("ldc", b.getI64IntegerAttr(accStride)),
                      b.getNamedAttr(
                          "ci.implementation",
                          b.getStringAttr(packed ? "exits/mojo::bf16-value-prefix"
-                                               : dotPanel->element.isF16()
+                                               : element.isF16()
                                                    ? "exits/mojo::f16-value-prefix"
                                                    : "exits/mojo::f32-value-prefix"))})
                     ->getResult(0);
@@ -2118,13 +2032,30 @@ struct OrderedLowerer {
         continue;
       }
 
-      // Batched chunked wide dot product: lane_sum(mulf(wideA, wideB))
-      if (dotPanel && dotPanel->dot == &op) {
-        auto loop = cast<scf::ForOp>(op.getParentOp());
-        Value offset = makeAddr(
-            b, loc, dots, {lanes[0].lookup(loop.getInductionVar())}, {batch});
-        batchVecs[op.getResult(0)] =
-            loadContiguousSlice(dots, offset, b.getF32Type(), batch);
+      if (op.getName().getStringRef() == "cpu.owner_lane") {
+        for (auto [lane, mapping] : llvm::enumerate(lanes))
+          mapping.map(op.getResult(0), constIdx(b, loc, lane));
+        continue;
+      }
+      if (op.hasAttr("cpu.group_score_load")) {
+        Value storage = privateStacks.at(op.getOperand(0));
+        Value key = op.getOperand(1), position = op.getOperand(2);
+        auto type = cast<MemRefType>(op.getOperand(0).getType());
+        materializeScalarLanes(key, lanes);
+        auto address = [&](IRMapping &lane) {
+          return makeAddr(b, loc, storage,
+                          {lane.lookup(key), lane.lookup(position)},
+                          {type.getDimSize(1), 1});
+        };
+        if (vecActive) {
+          batchVecs[op.getResult(0)] = loadContiguousSlice(
+              storage, address(lanes.front()), b.getF32Type(), batch);
+        } else {
+          for (auto &lane : lanes)
+            lane.map(op.getResult(0),
+                makeOp(b, loc, "load_scalar", {storage, address(lane)},
+                       {b.getF32Type()})->getResult(0));
+        }
         continue;
       }
       if (op.getName().stripDialect() == "lane_sum" &&
@@ -2698,7 +2629,8 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
 
   Operation *foundLocalBuf = nullptr;
   for (Operation &op : space.getRegion(0).front()) {
-    if (op.getName().getStringRef() == "cpu.local_buffer") {
+    if (op.getName().getStringRef() == "cpu.local_buffer" &&
+        !op.hasAttr("cpu.group_once")) {
       foundLocalBuf = &op;
       break;
     }
@@ -2715,10 +2647,8 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
   }
   auto projection = intentdsl::cpu::readProjectionOperands(space);
   auto &panel = projection.scores;
-  if (panel && panel->dot->hasAttr("cpu.panel_engine") &&
-      lowerer.chunkedMode)
-    lowerer.dotPanel = panel;
-  bool brg = bool(lowerer.dotPanel) || productFold.has_value();
+  bool matrixScores = panel && panel->dot->hasAttr("cpu.group_score_load");
+  bool brg = matrixScores || productFold.has_value();
   if (brg && space.hasAttr("cpu.value_width")) {
     auto &value = projection.values;
     if (!value)
@@ -2737,6 +2667,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
   lowerer.wideSplats.resize(batch);
   bool usesStack = !space.getRegion(0).front().getOps<memref::AllocaOp>().empty() ||
                    bool(foldTile) || foundLocalBuf != nullptr ||
+                   matrixScores ||
                    lowerer.invStride > 0 || lowerer.accExtent > 0;
 
   OperationState progState(loc, "mojo_row.ordered_program");
@@ -2792,6 +2723,15 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
 
   b.setInsertionPointToEnd(&fnBb);
 
+  space.walk([&](Operation *op) {
+    if (op->getName().getStringRef() != "cpu.local_buffer" ||
+        !op->hasAttr("cpu.group_once"))
+      return;
+    lowerer.privateStacks[op->getResult(0)] =
+        makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
+            {b.getNamedAttr("dtype", op->getAttr("element_type")),
+             b.getNamedAttr("count", op->getAttr("elements"))})->getResult(0);
+  });
   for (auto alloc : space.getRegion(0).front().getOps<memref::AllocaOp>()) {
     auto ty = alloc.getType();
     lowerer.privateStacks[alloc.getResult()] =
@@ -2828,22 +2768,16 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
         if (auto translated = setup.front().lookupOrNull(value))
           taskValues.map(value, translated);
   }
-  if (brg && !foldTile) {
+  if (pv) {
     auto buffer = [&](Type dtype, int64_t count) {
       return makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
                     {b.getNamedAttr("dtype", TypeAttr::get(dtype)),
                      b.getNamedAttr("count", b.getI64IntegerAttr(count))})
           ->getResult(0);
     };
-    if (panel->element.isBF16())
-      lowerer.packedQueries =
-          buffer(b.getBF16Type(), batch * llvm::alignTo(panel->depth, 2));
-    lowerer.dots = buffer(b.getF32Type(), batch * panel->tokens);
-    if (pv) {
-      if (packedPV)
-        lowerer.weights = buffer(b.getBF16Type(), batch * panel->tokens);
-      lowerer.tokenWeights = buffer(panel->element, batch * panel->tokens);
-    }
+    if (packedPV)
+      lowerer.weights = buffer(b.getBF16Type(), batch * panel->tokens);
+    lowerer.tokenWeights = buffer(panel->element, batch * panel->tokens);
   }
 
   if (foundLocalBuf) {
