@@ -34,6 +34,9 @@ struct PoolPanel : OpConversionPattern<PanelReduceOp> {
     constexpr StringLiteral implementation = "exits/bangc::row-reduce";
     if (auto error = profile.checkImplementation(implementation))
       return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    // The CNCC 4.7.2 mtp_372 builtins used by reduce.mlu are
+    // __bang_reduce_sum and __bang_maxpool/__bang_argmax. The maxNum
+    // wrapper repairs NaN handling and signed-zero ties.
     StringRef algebra = std::is_same_v<Combiner, arith::AddFOp> ? "sum" : "max_num";
     auto row = b.create<RowReduceOp>(
         op.getLoc(), args.getOutput(), args.getScratch(), args.getInput(),

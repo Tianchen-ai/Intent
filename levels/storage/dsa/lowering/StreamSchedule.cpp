@@ -4,6 +4,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 namespace intentdsl::dsa {
 using namespace mlir;
 static int64_t dimAttr(Value view, StringRef key, unsigned axis) {
@@ -16,8 +17,7 @@ static int64_t dimAttr(Value view, StringRef key, unsigned axis) {
          : DenseI64ArrayAttr{};
   return dims && axis < dims.size() ? dims[axis] : -1;
 }
-static int64_t streamExtent(Operation &space, scf::ForOp loop,
-                            bool staticRange = false) {
+static int64_t streamExtent(Operation &space, scf::ForOp loop) {
   if (!matchPattern(loop.getStep(), m_One()))
     return 0;
   if (auto panel = dyn_cast<scf::ForOp>(loop->getParentOp());
@@ -41,9 +41,10 @@ static int64_t streamExtent(Operation &space, scf::ForOp loop,
   }
   if (loop->getParentOp() != &space || !matchPattern(loop.getLowerBound(), m_Zero()))
     return 0;
-  if (staticRange)
-    if (auto n = getConstantIntValue(loop.getUpperBound()))
-      return *n;
+  // A specialized owner projection carries its exact bound as an index
+  // constant; unspecialized owners can prove the same extent from the view.
+  if (auto n = getConstantIntValue(loop.getUpperBound()))
+    return *n;
   auto dimOp = loop.getUpperBound().getDefiningOp<memref::DimOp>();
   if (!dimOp || !isa<BlockArgument>(dimOp.getSource()) ||
       !dimOp.getConstantIndex())
@@ -53,16 +54,16 @@ static int64_t streamExtent(Operation &space, scf::ForOp loop,
 
 static bool streamLoop(Operation &space, scf::ForOp loop,
                        const LocalSupply &caps,
-                       SmallVectorImpl<Operation *> &sites,
-                       bool staticRange = false) {
-  int64_t N = streamExtent(space, loop, staticRange);
+                       SmallVectorImpl<Operation *> &sites) {
+  int64_t N = streamExtent(space, loop);
   if (N < 64 || N > 0x3fffffffLL || N % 64 != 0)
     return false;
 
   bool isRed = loop.getNumResults() == 1 && loop->hasAttr("kir.reassociate") &&
                loop.getResult(0).getType().isF32();
   bool isMap = loop.getNumResults() == 0;
-  if (!isRed && !isMap)
+  auto moments = block::momentTerms(loop);
+  if (!isRed && !isMap && moments.empty())
     return false;
 
   Value iv = loop.getInductionVar();
@@ -151,6 +152,18 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
       return false;
     }
     if (auto sel = dyn_cast<arith::SelectOp>(bop)) {
+      // Only one lane can satisfy an equality with the strip index. Seed
+      // the local strip with the false arm and update that lane if present.
+      auto at = sel.getCondition().getDefiningOp<arith::CmpIOp>();
+      if (!inSubBlock && at && at.getPredicate() == arith::CmpIPredicate::eq &&
+          ((at.getLhs() == iv && loop.isDefinedOutsideOfLoop(at.getRhs())) ||
+           (at.getRhs() == iv && loop.isDefinedOutsideOfLoop(at.getLhs()))) &&
+          okS(sel.getTrueValue()) && okS(sel.getFalseValue())) {
+        vecF32.insert(sel.getResult());
+        ++slotCount;
+        sites.push_back(&bop);
+        return true;
+      }
       if (sel.getType().isF32() && vecMask.contains(sel.getCondition())) {
         Value tV = sel.getTrueValue(), fV = sel.getFalseValue();
         if ((vecF32.contains(tV) || okS(tV)) &&
@@ -161,6 +174,15 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
           sites.push_back(&bop);
           return true;
         }
+      }
+      return false;
+    }
+    if (auto div = dyn_cast<arith::DivFOp>(bop)) {
+      if (!inSubBlock && vecF32.contains(div.getLhs()) && okS(div.getRhs())) {
+        vecF32.insert(div.getResult());
+        ++slotCount;
+        sites.push_back(&bop);
+        return true;
       }
       return false;
     }
@@ -182,6 +204,11 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
 
   int numStores = 0;
   for (Operation &bop : body.without_terminator()) {
+    if (!moments.empty() && !llvm::is_contained(moments, &bop)) {
+      if (!isMemoryEffectFree(&bop))
+        return false;
+      continue;
+    }
     if (&bop == redComb)
       continue;
     if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
@@ -278,6 +305,8 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
 
   if (slotCount > 10)
     return false;
+  if (!moments.empty())
+    return vecF32.contains(block::momentSample(body));
   if (isRed) {
     Value iterV = loop.getRegionIterArgs()[0];
     Value rhs = redComb->getOperand(0) == iterV ? redComb->getOperand(1)
@@ -484,7 +513,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
     if (width != std::end(chunkOptions)) {
       auto canPlace = [&](scf::ForOp loop) {
         SmallVector<Operation *> sites;
-        return streamLoop(space, loop, caps, sites, true);
+        return streamLoop(space, loop, caps, sites);
       };
       if (failed(block::prepareOnlineOwnerStrips(space, *width, canPlace)) ||
           failed(block::fuseOnlineOwnerStrips(space)))
@@ -520,10 +549,17 @@ LogicalResult scheduleStreams(func::FuncOp fn,
     }
   });
   int64_t maxVecN = 0;
+  int64_t scratchPlanes = 1;
   space.walk([&](scf::ForOp loop) {
     if (!privateBytes && loop->hasAttr("dsa.vector_stream")) {
       wantsVecPool = true;
       maxVecN = std::max(maxVecN, streamExtent(space, loop));
+      // welford_row uses two f32 planes for the range check and merge tree.
+      if (loop->hasAttr("block.moments"))
+        scratchPlanes = std::max<int64_t>(scratchPlanes, 2);
+      if (llvm::any_of(scheduled[loop],
+                       [](Operation *op) { return isa<arith::DivFOp>(op); }))
+        scratchPlanes = 6;
     }
   });
   int64_t usedNram = privateBytes;
@@ -672,7 +708,8 @@ LogicalResult scheduleStreams(func::FuncOp fn,
       int64_t effChunk =
           maxVecN > 0 ? std::min<int64_t>(candChunk, llvm::alignTo(maxVecN, 64))
                       : candChunk;
-      int64_t pBytes = std::max(streamBytes(effChunk), staging);
+      int64_t pBytes = std::max(
+          streamBytes(effChunk) + (scratchPlanes - 1) * effChunk * 4, staging);
       if (usedNram + llvm::alignTo(pBytes, 128) <= limit) {
         chunk = effChunk;
         poolBytes = pBytes;
@@ -689,7 +726,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
              cache.empty() ? DenseI64ArrayAttr{}
                            : b.getDenseI64ArrayAttr(cache)) ||
       !field(space, "dsa.vector_pool",
-             poolBytes ? b.getDenseI64ArrayAttr({chunk, poolBytes})
+             poolBytes ? b.getDenseI64ArrayAttr({chunk, poolBytes, scratchPlanes})
                        : DenseI64ArrayAttr{}))
     return space.emitError("stream working set disagrees with the selected "
                            "loops and storage budget");

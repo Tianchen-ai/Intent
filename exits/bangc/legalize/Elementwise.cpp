@@ -466,6 +466,20 @@ struct ScalarFloorDiv : OpConversionPattern<arith::FloorDivSIOp> {
     return success();
   }
 };
+
+struct ScalarRsqrt : OpConversionPattern<math::RsqrtOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(math::RsqrtOp op, OpAdaptor operands,
+                                ConversionPatternRewriter &rewriter) const override {
+    if (!op.getType().isF32())
+      return rewriter.notifyMatchFailure(op, "expected an f32 scalar");
+    rewriter.replaceOpWithNewOp<ScalarMathOp>(
+        op, op.getType(), ValueRange{operands.getOperand()},
+        rewriter.getStringAttr("rsqrt"));
+    return success();
+  }
+};
 } // namespace
 
 Value emitSignedFloorDiv(OpBuilder &b, Location loc, Value lhs, Value rhs) {
@@ -489,6 +503,21 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
   gate.illegalOps.insert(root);
   const auto floorDiv = arith::FloorDivSIOp::getOperationName().str();
   gate.illegalOps.insert(floorDiv);
+  const auto rsqrt = math::RsqrtOp::getOperationName().str();
+  gate.illegalOps.insert(rsqrt);
+  // CNCC 4.7.2/mtp_372 accepts __bang_rsqrt for NRAM vectors, but
+  // its scalar <math.h> declares sqrtf and has no rsqrtf. ScalarMath's
+  // rsqrt expands to 1.0f / sqrtf(x).
+  u.patterns.push_back(
+      {{"scalar-rsqrt", "bangc@callable", PatternKind::Conversion, {rsqrt},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &) {
+          patterns.add<ScalarRsqrt>(*converter, patterns.getContext());
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<math::MathDialect, BangcSrcDialect>();
+        }},
+       COMPILERINFRA_SOURCE});
   u.patterns.push_back(
       {{"scalar-floor-div", "bangc@callable", PatternKind::Conversion, {floorDiv},
         [](RewritePatternSet &patterns, TypeConverter *converter,

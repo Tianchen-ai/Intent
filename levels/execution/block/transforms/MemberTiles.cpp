@@ -173,13 +173,10 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
       s.replace(read, old, Axis::Both, rw);
     }
   } else if (moments) {
-    auto samples = points.getOps<arith::SubFOp>();
-    auto sample = llvm::find_if(samples, [](arith::SubFOp op) {
-      return op->hasAttr("block.moment_sample");
-    });
-    if (sample == samples.end())
+    auto sample = momentSample(points);
+    if (!sample)
       return source.emitError("moments carry has no sample"), failure();
-    yield->setOperands((*sample).getLhs());
+    yield->setOperands(sample);
     for (auto *op = yield->getPrevNode(); op;) {
       auto *previous = op->getPrevNode();
       if (isOpTriviallyDead(op))

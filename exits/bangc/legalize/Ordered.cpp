@@ -6,6 +6,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
+#include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
@@ -936,6 +937,7 @@ struct OrderedLowerer {
     }
     bool isRed = loop.getNumResults() == 1;
     Block &body = *loop.getBody();
+    auto momentTerms = intentdsl::block::momentTerms(loop);
     auto *yieldOp = body.getTerminator();
     Operation *redComb =
         isRed ? yieldOp->getOperand(0).getDefiningOp() : nullptr;
@@ -1016,6 +1018,21 @@ struct OrderedLowerer {
                  "ieee-vec-bitselect");
         }
         return dst;
+      };
+
+      auto atSelectedLane = [&](arith::CmpIOp cmp,
+                                llvm::function_ref<void(Value)> emit) {
+        Value index = cmp.getLhs() == loop.getInductionVar()
+                          ? scEnv.lookup(cmp.getRhs())
+                          : scEnv.lookup(cmp.getLhs());
+        Value relative = b.create<arith::SubIOp>(loc, toI64(index), c0);
+        auto inChunk = b.create<arith::CmpIOp>(
+            loc, arith::CmpIPredicate::ult, relative, curLanes);
+        ifThen(inChunk, [&] {
+          sync("all");
+          emit(relative);
+          sync("all");
+        });
       };
 
       std::function<void(Operation &, Value)> emitPureOp =
@@ -1125,9 +1142,29 @@ struct OrderedLowerer {
           return;
         }
         if (auto sel = dyn_cast<arith::SelectOp>(bop)) {
-          vecEnv[sel.getResult()] =
-              emitBitSelect(bop, maskEnv.lookup(sel.getCondition()),
-                            sel.getTrueValue(), sel.getFalseValue());
+          if (auto mask = maskEnv.lookup(sel.getCondition())) {
+            vecEnv[sel.getResult()] = emitBitSelect(
+                bop, mask, sel.getTrueValue(), sel.getFalseValue());
+          } else {
+            Value dst = workSlot(bop, b.getF32Type());
+            b.create<intentdsl::bangc_src::FillOp>(
+                loc, dst, curLanes, scEnv.lookup(sel.getFalseValue()));
+            atSelectedLane(sel.getCondition().getDefiningOp<arith::CmpIOp>(),
+                           [&](Value lane) {
+                             storeAt(dst, lane, scEnv.lookup(sel.getTrueValue()));
+                           });
+            vecEnv[sel.getResult()] = dst;
+          }
+          return;
+        }
+        if (auto div = dyn_cast<arith::DivFOp>(bop)) {
+          Value dst = workSlot(bop, b.getF32Type());
+          auto native = b.create<intentdsl::bangc_src::VecDivRnOp>(
+              loc, dst, vecEnv.lookup(div.getLhs()), scEnv.lookup(div.getRhs()),
+              expRedScratch, curLanes, curLanes, b.getStringAttr("vs"));
+          native->setAttr("ci.implementation",
+                          b.getStringAttr("exits/bangc::ieee-div-rn-vs"));
+          vecEnv[div.getResult()] = dst;
           return;
         }
         StringRef opKind = fnName == "arith.addf"   ? "add"
@@ -1154,6 +1191,8 @@ struct OrderedLowerer {
       };
 
       for (Operation &bop : body.without_terminator()) {
+        if (!momentTerms.empty() && !llvm::is_contained(momentTerms, &bop))
+          continue;
         if (&bop == redComb || isa<arith::CmpIOp>(bop))
           continue;
         if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
@@ -1262,7 +1301,28 @@ struct OrderedLowerer {
       }
     };
 
-    if (isRed) {
+    if (!momentTerms.empty()) {
+      using namespace intentdsl::bangc_src;
+      Value sample = intentdsl::block::momentSample(body);
+      auto moment = b.getTupleType({b.getI32Type(), b.getF32Type(), b.getF32Type()});
+      Value zero = b.create<SummaryZeroOp>(loc, moment);
+      auto carry = forLoopCarry(lower, upper, cI64(chunk), zero,
+          [&](Value start, ValueRange init) {
+            Value lanes = b.create<arith::MinSIOp>(
+                loc, b.create<arith::SubIOp>(loc, upper, start), cI64(chunk));
+            llvm::DenseMap<Value, Value> local;
+            emitChunkBody(start, lanes, local);
+            auto part = b.create<SummaryReduceOp>(
+                loc, moment, local.lookup(sample), expRedScratch, lanes);
+            part->setAttr("ci.implementation", b.getStringAttr("exits/bangc::moments-reduce"));
+            auto merged = b.create<SummaryMergeOp>(loc, moment, init.front(), part);
+            merged->setAttr("ci.implementation", b.getStringAttr("exits/bangc::moments-merge"));
+            b.create<scf::YieldOp>(loc, merged.getResult());
+          });
+      for (auto [i, result] : llvm::enumerate(loop.getResults()))
+        st.env[result] = b.create<SummaryFieldOp>(
+            loc, result.getType(), carry.getResult(0), b.getI64IntegerAttr(i));
+    } else if (isRed) {
       Value initVal = st.env.lookup(loop.getInitArgs()[0]);
       bool isMax = isa<arith::MaxNumFOp>(redComb);
       Value iterV = loop.getRegionIterArgs()[0];

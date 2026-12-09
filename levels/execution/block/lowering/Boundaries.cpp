@@ -88,7 +88,7 @@ void lowerOwners(OpPassManager &pm, const TargetProfile &profile) {
                      : 0;
   intentdsl::kir::lowerPanelOwners(
       pm, "block", profile.services.get<intentdsl::CallFacts>(), false,
-      resident, fold, profile.name != "triton" && profile.name != "cutile");
+      resident, fold, /*selectIndexed=*/false);
 }
 } // namespace
 void registerCost(Unit &);
@@ -277,10 +277,9 @@ void bind(Unit &unit) {
   unit.contributions.push_back(
       {{"form-panel-input", "block@panels",
         [](OpPassManager &pm, const TargetProfile &profile) {
-          if (profile.name == "triton" || profile.name == "cutile")
-            if (auto *facts = profile.services.get<intentdsl::CallFacts>())
-              pm.addNestedPass<func::FuncOp>(
-                  std::make_unique<ProjectIndexedRows>(*facts));
+          if (auto *facts = profile.services.get<intentdsl::CallFacts>())
+            pm.addNestedPass<func::FuncOp>(
+                std::make_unique<ProjectIndexedRows>(*facts));
           return llvm::Error::success();
         }, {unit.qualify("carry-storage")}}, COMPILERINFRA_SOURCE});
   registerOwnerCandidates(unit);
@@ -306,8 +305,7 @@ void bind(Unit &unit) {
               intentdsl::kir::buildPanels(pm,"block",width,features,profile.services.get<intentdsl::CallFacts>(),residentWidth, caps && caps->binary64RowReductions);
             }
             if (phase=="formed") {
-              if (profile.name == "triton" || profile.name == "cutile")
-                cleanRowProjection(pm);
+              cleanRowProjection(pm);
               lowerOwners(pm, profile);
               pm.addPass(std::make_unique<Form>());
               using intentdsl::kir::MathTarget;

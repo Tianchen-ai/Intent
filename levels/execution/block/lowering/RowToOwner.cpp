@@ -1045,16 +1045,12 @@ compilerinfra::DialectGate registerConversion(compilerinfra::Unit &unit,
                                                std::vector<std::string> operations) {
   compilerinfra::DialectGate gate;
   for (const auto &op : operations)
-    gate.dynamicOps.emplace(op, [](Operation *, const compilerinfra::TargetProfile &p) {
-      return p.name != "triton" && p.name != "cutile";
-    });
+    gate.illegalOps.insert(op);
   unit.patterns.push_back(
       {{"rows-to-owners", "block@panels", compilerinfra::PatternKind::Conversion,
         std::move(operations),
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const compilerinfra::TargetProfile &profile) {
-          if (profile.name != "triton" && profile.name != "cutile")
-            return;
           patterns.add<FormOwners>(*converter, patterns.getContext(),
                                    *profile.services.get<RowCapacity>());
           patterns.add<CountKeys>(*converter, patterns.getContext(),

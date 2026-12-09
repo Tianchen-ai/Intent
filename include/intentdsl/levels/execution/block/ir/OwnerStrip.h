@@ -14,6 +14,8 @@ struct ExtremeCarry {
 };
 std::optional<ExtremeCarry> stableExtreme(mlir::scf::ForOp);
 enum class IndexedPrefix { OneHot, Pairwise, Memory, Sorted };
+mlir::Value momentSample(mlir::Block &);
+llvm::SmallVector<mlir::Operation *> momentTerms(mlir::scf::ForOp);
 struct MemberStrip {
   int64_t width;
   bool reduction;
