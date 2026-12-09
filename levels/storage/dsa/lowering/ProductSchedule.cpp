@@ -406,9 +406,11 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
 LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
                                        RewriterBase &b) {
   auto setup = dyn_cast<MatrixSetup>(p.fold.getRegion(0).front().front());
-  if (!setup || setup->hasAttr("dsa.core_tile") || p.offsets() ||
-      p.dot.getName().stripDialect() != "contract" ||
-      setup->getAttrOfType<StringAttr>("dsa.writeback") != "pitched-dma")
+  if (!setup || setup->hasAttr("dsa.core_tile") ||
+      p.dot.getName().stripDialect() != "contract")
+    return success();
+  auto writeback = setup->getAttrOfType<StringAttr>("dsa.writeback");
+  if (writeback != "pitched-dma")
     return success();
   auto elem = [](Value v) { return cast<MemRefType>(v.getType()).getElementType(); };
   Value left = p.dot.getOperand(0), right = p.dot.getOperand(1),
@@ -419,11 +421,14 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
   bool narrow = epilogue && epilogue->getName().stripDialect() == "convert_matrix" &&
                 elem(out).isF16();
   auto *publish = narrow ? epilogue->getNextNode() : epilogue;
-  if (!publish || publish->getName().stripDialect() != "publish_matrix" ||
-      (!narrow && !elem(out).isF32()))
+  bool direct = writeback != "indexed-store" && publish &&
+                publish->getName().stripDialect() == "publish_matrix" &&
+                (narrow || elem(out).isF32());
+  if (!direct)
     return success();
   auto &reads = setup.getTransfers().front();
-  if (reads.front().getAttrOfType<StringAttr>("dsa.transfer") != "pitched-dma")
+  auto lhsTransfer = reads.front().getAttrOfType<StringAttr>("dsa.transfer");
+  if (lhsTransfer != "pitched-dma")
     return success();
   auto rhsTransfer = reads.front().getNextNode()->getAttrOfType<StringAttr>("dsa.transfer");
   bool filterMajor = rhsTransfer == "filter-major-dma";
@@ -449,6 +454,11 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
   auto i64 = b.getI64Type();
   auto workers = b.create<ParticipantRangeOp>(loc, i64, i64, i64, false);
   Value zero = s.number(0);
+  auto readIndex = [&](Value view, Value index) {
+    Value address = s.address(view, index, s.strides(view));
+    Value value = b.create<LoadElementOp>(loc, b.getI32Type(), address, zero);
+    return b.create<arith::ExtSIOp>(loc, i64, value).getResult();
+  };
   auto halfZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF16Type()));
   auto floatZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF32Type()));
   auto live = [&](int64_t extent, Value first, int64_t tile) -> Value {
@@ -478,24 +488,17 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
     else
       s.transfer(dst, src, width, dp, sp, rows, async);
   };
-  s.loop(workers.getId(), workers.getLimit(), workers.getStride(), [&](Value job) {
-    Value group = p.shape[3] == 1 ? zero : s.quotient(job, mTiles * nTiles);
-    Value rowTile = s.quotient(job, nTiles);
-    if (p.shape[3] != 1)
-      rowTile = b.create<arith::RemSIOp>(loc, rowTile, s.number(mTiles));
-    Value row = s.mul(rowTile, s.number(bm));
-    Value col = s.mul(b.create<arith::RemSIOp>(loc, job, s.number(nTiles)), s.number(bn));
-    Value nr = live(p.shape[0], row, bm), nc = live(p.shape[1], col, bn);
-    if (!p.shape[2])
-      b.create<LocalFillOp>(loc, acc, s.number(bm * bn), floatZero);
+  auto emitTile = [&](Value group, Value row, Value col, Value nr) {
+    Value nc = live(p.shape[1], col, bn);
     auto panel = [&](Value k) {
       Value nk = live(p.shape[2], k, bk);
-      if (p.shape[0] % bm || p.shape[2] % bk)
+      bool paddedRows = p.offsets() || p.shape[0] % bm;
+      if (paddedRows || p.shape[2] % bk)
         b.create<LocalFillOp>(loc, lhs, s.number(bm * bk), halfZero);
       Value staged = filterMajor ? packed : rhs;
       if (p.shape[1] % bn || p.shape[2] % bk)
         b.create<LocalFillOp>(loc, staged, s.number(bn * bk), halfZero);
-      if (p.shape[0] % bm || p.shape[1] % bn || p.shape[2] % bk)
+      if (paddedRows || p.shape[1] % bn || p.shape[2] % bk)
         s.fence(FenceScope::Compute);
       load(lhs, inputAddress(left, af, ak, row, k, group), nk, bk, leftPitch,
            nr, p.shape[2] % bk == 0);
@@ -521,6 +524,8 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
       s.loop(zero, s.number(p.shape[2]), s.number(bk), panel);
     else if (p.shape[2] > 0)
       panel(zero);
+    else
+      b.create<LocalFillOp>(loc, acc, s.number(bm * bn), floatZero);
     Value result = acc;
     if (narrow) {
       result = s.fragment(acc, 0, b.getF16Type());
@@ -535,12 +540,39 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
       b.create<Finish>(loc, value);
     }
     s.fence(FenceScope::Compute);
+    auto strides = s.strides(out);
     SmallVector<Value> coordinates;
     if (p.rank(out) == 3)
       coordinates.push_back(group);
     coordinates.append({row, col});
-    auto strides = s.strides(out);
-    s.transfer(s.address(out, coordinates, strides), result, nc, strides[strides.size() - 2], bn, nr);
+    s.transfer(s.address(out, coordinates, strides), result, nc,
+               strides[strides.size() - 2], bn, nr);
+  };
+  s.loop(workers.getId(), workers.getLimit(), workers.getStride(), [&](Value job) {
+    Value group = p.shape[3] == 1 ? zero : s.quotient(job, mTiles * nTiles);
+    Value rowTile = s.quotient(job, nTiles);
+    if (p.shape[3] != 1)
+      rowTile = b.create<arith::RemSIOp>(loc, rowTile, s.number(mTiles));
+    Value row = s.mul(rowTile, s.number(bm));
+    Value col = s.mul(b.create<arith::RemSIOp>(loc, job, s.number(nTiles)),
+                      s.number(bn));
+    Value offsets = p.offsets();
+    if (!offsets) {
+      emitTile(group, row, col, live(p.shape[0], row, bm));
+      return;
+    }
+    Value first = s.add(readIndex(offsets, group), row);
+    Value end = readIndex(offsets, s.add(group, s.number(1)));
+    Value active = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                          first, end);
+    b.create<scf::IfOp>(loc, active, [&](OpBuilder &at, Location) {
+      OpBuilder::InsertionGuard saved(b);
+      b.restoreInsertionPoint(at.saveInsertionPoint());
+      Value remainder = b.create<arith::SubIOp>(loc, end, first);
+      Value rows = b.create<arith::MinSIOp>(loc, remainder, s.number(bm));
+      emitTile(group, first, col, rows);
+      b.create<scf::YieldOp>(loc);
+    });
   });
   b.eraseOp(&p.domain);
   return success();
