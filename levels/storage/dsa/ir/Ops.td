@@ -216,6 +216,9 @@ def ColumnSumOp : Inst<"column_sum",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
          Arg<AnyMemRef, "", [MemRead]>:$input, I64:$rows, I64:$columns), (outs)>;
 
+def FragmentSumOp : Inst<"fragment_sum",
+    (ins Arg<AnyMemRef, "", [MemRead]>:$input, I64:$lanes), (outs F32:$sum)>;
+
 // Scratch for panel predicates is explicitly placed. Both tests inspect all
 // resident elements, including any padding established by a preceding fill.
 def FinitePanelOp : Inst<"finite_panel",

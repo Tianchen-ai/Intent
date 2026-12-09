@@ -19,8 +19,53 @@ using intentdsl::dsa::PanelMemberFoldOp;
 using intentdsl::dsa::PanelReduceOp;
 using intentdsl::dsa::PanelValueOp;
 using intentdsl::dsa::ColumnSumOp;
+using intentdsl::dsa::FragmentSumOp;
 
 namespace {
+struct Reduce32 : OpConversionPattern<FragmentSumOp> {
+  Reduce32(TypeConverter &converter, MLIRContext *ctx, const TargetProfile &profile)
+      : OpConversionPattern(converter, ctx, 2), profile(profile) {}
+
+  LogicalResult matchAndRewrite(FragmentSumOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (getConstantIntValue(args.getLanes()) != 32)
+      return b.notifyMatchFailure(op, "requires exactly 32 FP32 lanes");
+    constexpr StringLiteral implementation = "exits/bangc::reduce32-sum";
+    if (auto error = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    // CNCC bang_device_functions_decls.h declares the FP32
+    // __bang_reduce_sum used by the 32-lane primitive.
+    auto sum = b.replaceOpWithNewOp<Reduce32SumOp>(op, op.getType(), args.getInput());
+    sum->setAttr("ci.implementation", b.getStringAttr(implementation));
+    return success();
+  }
+  const TargetProfile &profile;
+};
+
+struct ScalarFragmentSum : OpConversionPattern<FragmentSumOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(FragmentSumOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Location loc = op.getLoc();
+    Value start = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value step = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value end = b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getLanes());
+    Value seed = b.create<arith::ConstantFloatOp>(loc, APFloat(0.0f), b.getF32Type());
+    auto loop = b.create<scf::ForOp>(
+        loc, start, end, step, ValueRange{seed},
+        [&](OpBuilder &at, Location loc, Value lane, ValueRange carry) {
+          Value index = at.create<arith::IndexCastOp>(loc, at.getI64Type(), lane);
+          Value value = at.create<LoadScalarOp>(loc, at.getF32Type(),
+                                                args.getInput(), index);
+          Value next = at.create<arith::AddFOp>(loc, carry.front(), value);
+          at.create<scf::YieldOp>(loc, next);
+        });
+    stampScfCarryId(*loop, nextScfCarryId(*op));
+    b.replaceOp(op, loop.getResults());
+    return success();
+  }
+};
+
 struct PoolColumns : OpConversionPattern<ColumnSumOp> {
   PoolColumns(TypeConverter &converter, MLIRContext *context,
               const TargetProfile &profile)
@@ -236,6 +281,20 @@ void bindPatternRuntimeSource(RewriterBase &b, Operation &op,
 }
 
 void panelReducePatterns(Unit &u, DialectGate &gate) {
+  std::string fragment = FragmentSumOp::getOperationName().str();
+  gate.illegalOps.insert(fragment);
+  u.patterns.push_back(
+      {{"fragment-reduce-32", "bangc@callable", PatternKind::Conversion, {fragment},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &profile) {
+          patterns.add<Reduce32>(*converter, patterns.getContext(), profile);
+        }, true, {}, {}}, COMPILERINFRA_SOURCE});
+  u.patterns.push_back(
+      {{"fragment-reduce-scalar", "bangc@callable", PatternKind::Conversion, {fragment},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &) {
+          patterns.add<ScalarFragmentSum>(*converter, patterns.getContext());
+        }, true, {}, {}}, COMPILERINFRA_SOURCE});
   std::string root = PanelReduceOp::getOperationName().str();
   std::string memberSum = PanelMemberFoldOp::getOperationName().str();
   gate.illegalOps.insert(root);

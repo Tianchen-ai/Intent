@@ -3,6 +3,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/DialectConversion.h"
 
@@ -293,7 +294,9 @@ struct LocalPanelCast : OpConversionPattern<LocalApplyOp> {
     if (!isa_and_nonnull<CastOp>(singleScalar(op)))
       return failure();
     Value source = args.getInputs().front();
-    if (!op.getFull() || !args.getScratch() || !isa<MemRefType>(source.getType()))
+    auto lanes = getConstantIntValue(args.getLanes());
+    if (!op.getFull() || !isa<MemRefType>(source.getType()) ||
+        (!args.getScratch() && (!lanes || *lanes % 32)))
       return b.notifyMatchFailure(op, "requires complete staged panels");
     constexpr bool widening = std::is_same_v<CastOp, arith::ExtFOp>;
     Type narrow = elementType(widening ? source : args.getOutput());
@@ -308,7 +311,7 @@ struct LocalPanelCast : OpConversionPattern<LocalApplyOp> {
       if (auto error = profile.checkImplementation(implementation))
         return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
       SmallVector<Value> buffers{args.getOutput(), source};
-      if (!widening)
+      if (!widening && args.getScratch())
         buffers.push_back(args.getScratch());
       auto convert = b.create<Bf16TileOp>(
           op.getLoc(), buffers, args.getLive(), args.getLanes(),

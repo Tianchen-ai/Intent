@@ -655,6 +655,9 @@ void ownerSupply(Unit &u) {
           failed(dsa::materializeScalarOwnerSchedule(fn, p, b)))
         return llvm::createStringError("invalid scalar owner schedule");
     }
+    if (!dsa::hasOwnerSchedule(fn) &&
+        failed(dsa::materializeFragmentOwnerSchedule(fn, p, b)))
+      return llvm::createStringError("invalid fragment owner schedule");
     return llvm::Error::success();
   };
   u.realizers.push_back({std::move(r), COMPILERINFRA_SOURCE});
