@@ -1870,6 +1870,9 @@ struct OrderedLowerer {
         } else if (impl == "widen-half" || impl == "narrow-half") {
           b.create<VecCastOp>(loc, local, arg(0), cI64(lanes),
                                    impl == "widen-half" ? VecCastKind::F16ToF32 : VecCastKind::F32ToF16);
+        } else if (isa<intentdsl::iblock::PhiloxUniform>(op)) {
+          sync("all");
+          emitLocalApply(b, op, local, cI64(lanes), true, {arg(0), arg(1)});
         } else if (isa<arith::AddIOp, arith::SIToFPOp>(op)) {
           SmallVector<Value> inputs;
           for (Value operand : op.getOperands())

@@ -1,6 +1,9 @@
 #include "Rows.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/Patterns.h"
@@ -12,6 +15,8 @@
 #include "Ops.h.inc"
 #define GET_OP_CLASSES
 #include "intentdsl/levels/storage/dsa/Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
@@ -187,9 +192,46 @@ struct ConvertBf16Cast : OpConversionPattern<Op> {
 private:
   const TargetProfile &profile;
 };
+
+struct ConvertPhilox : OpConversionPattern<intentdsl::iblock::PhiloxUniform> {
+  ConvertPhilox(TypeConverter &converter, MLIRContext *ctx,
+                const TargetProfile &profile)
+      : OpConversionPattern(converter, ctx), profile(profile) {}
+
+  LogicalResult matchAndRewrite(intentdsl::iblock::PhiloxUniform op,
+                                OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (!op.getValue().getType().isF32())
+      return b.notifyMatchFailure(op, "requires one logical Philox counter");
+    // Use the former row lowering's exact Philox4x32-10 element primitive.
+    constexpr StringLiteral implementation = "exits/bangc::philox4x32-element";
+    if (auto e = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(e)));
+    bindPatternRuntimeSource(b, *op, profile, implementation);
+    auto scalar = b.replaceOpWithNewOp<PhiloxAtOp>(
+        op, op.getValue().getType(), args.getKey(), args.getPosition());
+    scalar->setAttr("ci.implementation", b.getStringAttr(implementation));
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
 } // namespace
 
 void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
+  auto philox = intentdsl::iblock::PhiloxUniform::getOperationName().str();
+  gate.illegalOps.insert(philox);
+  u.patterns.push_back(
+      {{"owner-philox", "bangc@callable", PatternKind::Conversion, {philox},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &profile) {
+          patterns.add<ConvertPhilox>(*converter, patterns.getContext(), profile);
+        }, true, {},
+        [](DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, intentdsl::iblock::IblockDialect>();
+        }}, COMPILERINFRA_SOURCE});
+
   std::vector<std::string> roots;
   auto illegal = [&](StringRef name) {
     roots.push_back(name.str());
