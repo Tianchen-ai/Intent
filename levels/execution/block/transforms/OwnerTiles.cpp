@@ -42,7 +42,7 @@ Value OwnerTiles::castElement(Value v, Type to) {
   if (from == to)
     return v;
   if (from.isIndex())
-    return b.create<arith::IndexCastOp>(loc, dst, v);
+    return b.createOrFold<arith::IndexCastOp>(loc, dst, v);
   if (isa<FloatType>(from) && isa<FloatType>(to)) {
     if (from.getIntOrFloatBitWidth() < to.getIntOrFloatBitWidth())
       return b.create<arith::ExtFOp>(loc, dst, v);

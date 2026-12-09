@@ -149,13 +149,15 @@ struct OwnerElementwise : ConversionPattern {
     OpBuilder::InsertionGuard save(t.b);
     t.b.setInsertionPoint(op);
     Type resultType = c.typeFor(op->getResult(0));
-    auto shape = dyn_cast<RankedTensorType>(resultType);
+    // Converted coordinates can be scalar even when the original owner
+    // argument was varying. Compute once when all the operands are scalar;
+    // consumers materialize a broadcast if they need a tile.
+    RankedTensorType shape;
     for (Value input : inputs)
       if (auto inputShape = dyn_cast<RankedTensorType>(input.getType());
           inputShape && (!shape || inputShape.getRank() > shape.getRank()))
         shape = inputShape;
-    if (shape)
-      resultType = shape.clone(t.elem(resultType));
+    resultType = shape ? Type(shape.clone(t.elem(resultType))) : t.elem(resultType);
     SmallVector<Value> operands;
     for (Value input : inputs) {
       if (t.elem(input.getType()).isIndex())
