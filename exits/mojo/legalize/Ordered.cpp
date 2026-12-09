@@ -2811,13 +2811,13 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
         source = write.getMemref();
         coordinates = write.getIndices();
       } else if (auto read = dyn_cast<vector::TransferReadOp>(op)) {
-        if (!read.getPermutationMap().isMinorIdentity())
+        if (read.getMask() || !read.getPermutationMap().isMinorIdentity())
           return 0;
         source = read.getSource();
         coordinates = read.getIndices();
         width = read.getVectorType().getNumElements();
       } else if (auto write = dyn_cast<vector::TransferWriteOp>(op)) {
-        if (!write.getPermutationMap().isMinorIdentity())
+        if (write.getMask() || !write.getPermutationMap().isMinorIdentity())
           return 0;
         source = write.getSource();
         coordinates = write.getIndices();
