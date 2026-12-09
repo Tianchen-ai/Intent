@@ -61,6 +61,19 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
           e.bottleneck = "state accesses";
           auto bw = intentdsl::quantity(ctx, "dma_in_bw", "B/ns"),
                lat = intentdsl::quantity(ctx, "dma_in_latency", "ns");
+          if (auto plan = intentdsl::dsa::ownerTicketBatch(fn, ctx.target)) {
+            double width = plan->width;
+            double scalar = width * (reads + writes + 1);
+            double issues = c.id == "reserved-owner-tickets"
+                                ? scalar - 2 * width +
+                                      (plan->bins + 1.) / plan->rows
+                                : scalar;
+            e.bottleneck = "relaxed atomic ticket issues";
+            e.terms["transfer_issues_per_owner"] = {issues, "count"};
+            if (bw && lat)
+              e.timeNs = issues * *lat + 4 * width / *bw;
+            return e;
+          }
           if (auto library = intentdsl::dsa::planLibrary(fn, ctx.target);
               library && library->getAs<mlir::StringAttr>("library_kind") ==
                              "transpose") {

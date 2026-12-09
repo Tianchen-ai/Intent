@@ -75,7 +75,7 @@ static void stencilMemory(LocalMemory &b, const PlaneStencilPlan &p) {
                     llvm::alignTo(count, 64));
 }
 LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
-                          const compilerinfra::TargetProfile &) {
+                          const compilerinfra::TargetProfile &profile) {
   auto &s = fn.front().front();
   auto f32 = b.getF32Type();
   auto i32 = b.getI32Type();
@@ -179,6 +179,15 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     b.privateBuffer("vector_pool", b.getI8Type(), pool[0]);
     b.extent("vector_scratch_offset", pool[1]);
     b.extent("vector_scalar_offset", pool[2]);
+  }
+  if (s.getAttrOfType<StringAttr>("dsa.transfers") == "reserved-owner-tickets") {
+    auto plan = ownerTicketBatch(fn, profile);
+    if (!plan)
+      return s.emitError("missing ticket workspace");
+    b.privateBuffer("ticket_keys", i32, plan->rows * plan->width);
+    b.privateBuffer("ticket_values", i32, plan->rows * plan->width);
+    b.privateBuffer("ticket_counts", i32, plan->bins);
+    b.privateBuffer("ticket_bases", i32, plan->bins);
   }
   if (auto r = readPrivateRows(fn)) {
     auto tile = r->lanes;

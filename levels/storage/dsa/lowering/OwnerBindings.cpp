@@ -1,10 +1,112 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 namespace intentdsl::dsa {
 using namespace mlir;
 namespace {
 int64_t slot(Value v) { return cast<BlockArgument>(v).getArgNumber(); }
 } // namespace
+
+std::optional<OwnerTicketBatch> ownerTicketBatch(
+    func::FuncOp fn, const compilerinfra::TargetProfile &p) {
+  auto *caps = p.services.get<LocalSupply>();
+  if (!caps || !caps->supportsTicketBatches || caps->consumers <= 0 ||
+      caps->alignment <= 0)
+    return {};
+  auto &space = fn.front().front();
+  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  auto owners = space.getAttrOfType<IntegerAttr>("block.owners");
+  auto ownerTile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
+  if (!axes || axes.asArrayRef() != ArrayRef<int64_t>{0} || !owners ||
+      !ownerTile)
+    return {};
+  auto &body = space.getRegion(0).front();
+  scf::ForOp strip;
+  for (auto &op : body.without_terminator()) {
+    if (auto loop = dyn_cast<scf::ForOp>(op); loop && !strip)
+      strip = loop;
+    else if (!isPure(&op) || op.getNumRegions() ||
+             llvm::any_of(op.getResultTypes(), llvm::IsaPred<ShapedType>))
+      return {};
+  }
+  if (!strip || strip.getNumResults() ||
+      !matchPattern(strip.getLowerBound(), m_Zero()) ||
+      !matchPattern(strip.getStep(), m_One()))
+    return {};
+  auto width = getConstantIntValue(strip.getUpperBound());
+  if (!width || *width < 1 || *width > INT32_MAX)
+    return {};
+  Operation *fetch = nullptr;
+  for (auto &op : strip.getBody()->without_terminator()) {
+    if (op.getName().getStringRef() == "block.owner_atomic" && !fetch)
+      fetch = &op;
+    else if (auto st = dyn_cast<memref::StoreOp>(op)) {
+      if (!st->hasAttr("kir.disjoint_write"))
+        return {};
+    } else if (!isa<memref::LoadOp>(op) &&
+               (!isPure(&op) || op.getNumRegions() ||
+                llvm::any_of(op.getResultTypes(), llvm::IsaPred<ShapedType>)))
+      return {};
+  }
+  if (!fetch || fetch->getNumOperands() != 3 ||
+      !fetch->getResult(0).getType().isInteger(32) ||
+      fetch->getAttrOfType<StringAttr>("kind") != "add" ||
+      fetch->getAttrOfType<StringAttr>("ordering") != "relaxed" ||
+      !matchPattern(fetch->getOperand(2), m_One()))
+    return {};
+  Value counters = fetch->getOperand(0), member = strip.getInductionVar();
+  // Counter reads outside the reservation would observe a different order.
+  if (!counters.hasOneUse() || !isa<BlockArgument>(counters))
+    return {};
+  auto index = fetch->getOperand(1).getDefiningOp<arith::IndexCastOp>();
+  auto key = index ? index.getIn().getDefiningOp<memref::LoadOp>()
+                   : memref::LoadOp();
+  if (!key || !key.getType().isInteger(32) || key->getBlock() != strip.getBody() ||
+      !llvm::equal(key.getIndices(), ValueRange{body.getArgument(0), member}))
+    return {};
+  Value keys = key.getMemref();
+  if (keys != space.getOperand(0) || !isa<BlockArgument>(keys))
+    return {};
+  for (auto store : strip.getBody()->getOps<memref::StoreOp>())
+    if (store.getMemref() == keys)
+      return {};
+  // Touched counters and point results must be independent of the prefetched
+  // keys. Alias groups are bound by the call, including other read operands.
+  llvm::SmallDenseSet<int64_t> groups;
+  for (auto v : fn.getArguments()) {
+    if (!isa<MemRefType>(v.getType()))
+      continue;
+    auto group = fn.getArgAttrOfType<IntegerAttr>(slot(v), "block.alias_group");
+    if (!group || group.getInt() < 0 || !groups.insert(group.getInt()).second)
+      return {};
+  }
+  auto keyShape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(keys), "block.shape");
+  auto keySteps = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(keys), "block.strides");
+  auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(counters), "block.shape");
+  auto steps = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(counters), "block.strides");
+  if (!keyShape || keyShape.asArrayRef() != ArrayRef<int64_t>{owners.getInt(), *width} ||
+      !keySteps || keySteps.asArrayRef() != ArrayRef<int64_t>{*width, 1} ||
+      !shape || shape.size() != 1 || shape[0] < 1 || shape[0] > INT32_MAX ||
+      !steps || steps.asArrayRef() != ArrayRef<int64_t>{1})
+    return {};
+  int64_t rows = std::min(ownerTile.getInt(), owners.getInt() / caps->consumers);
+  int64_t limit = std::min(caps->budget, caps->capacity);
+  int64_t countersBytes = llvm::alignTo(shape[0] * 4, caps->alignment);
+  // A pessimistic bound is one atomic issue per touched counter. A tile
+  // smaller than the counter domain cannot amortize a full reservation.
+  rows = std::min(rows, (limit / 2 - countersBytes) / (*width * 4));
+  if (rows <= 1 || rows * *width <= shape[0] || rows * *width > INT32_MAX)
+    return {};
+  int64_t bytes = 2 * (countersBytes +
+                       int64_t(llvm::alignTo(rows * *width * 4, caps->alignment)));
+  if (bytes > limit)
+    return {};
+  return OwnerTicketBatch{keys, counters, member, key, fetch, rows, *width,
+                          shape[0], bytes};
+}
+
 LogicalResult bindOwnerAccesses(func::FuncOp fn,
                                 const std::optional<PrivateRows> &r,
                                 const std::optional<SegmentedRowGather> &g,

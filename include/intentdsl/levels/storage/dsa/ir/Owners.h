@@ -125,4 +125,11 @@ mlir::LogicalResult bindOwnerAccesses(mlir::func::FuncOp,
 std::optional<PrivateRows> readPrivateRows(mlir::func::FuncOp);
 std::optional<IndexedRowAdd> readIndexedRows(mlir::func::FuncOp);
 std::optional<SegmentedRowGather> readGather(mlir::func::FuncOp);
+struct OwnerTicketBatch {
+  mlir::Value keys, counters, member;
+  mlir::Operation *read, *fetch;
+  int64_t rows, width, bins, bytes;
+};
+std::optional<OwnerTicketBatch> ownerTicketBatch(
+    mlir::func::FuncOp, const compilerinfra::TargetProfile &);
 } // namespace intentdsl::dsa

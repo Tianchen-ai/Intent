@@ -288,6 +288,8 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
   auto &space = fn.front().front();
   if (!supplied) {
     auto d = space.getAttrOfType<DictionaryAttr>("dsa.owner_choice");
+    if (d && d.contains("library_impl"))
+      return success(planLibrary(fn, p) == d);
     auto b = d ? d.getAs<IntegerAttr>("bytes") : IntegerAttr();
     auto m = d ? d.getAs<StringAttr>("mode") : StringAttr();
     if (!b || !m)
@@ -300,6 +302,10 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
       return success(!b.getInt() && indexedRowAdd(fn, p).has_value());
     if (m == "segmented-row-gather")
       return success(!b.getInt() && segmentedRowGather(fn, p).has_value());
+    if (m == "reserved-owner-tickets") {
+      auto plan = ownerTicketBatch(fn, p);
+      return success(plan && plan->bytes == b.getInt());
+    }
     if (m == "panel-fold") {
       auto pf = panelFoldSupply(fn, p);
       return success(pf && b.getInt() == pf->wramBytes &&
@@ -337,6 +343,10 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
   if (transfers == "segmented-row-gather")
     return success(bytes.getInt() == 0 &&
                    segmentedRowGather(fn, p).has_value() &&
+                   space.getAttrOfType<StringAttr>("dsa.schedule") ==
+                       "participant-stride");
+  if (transfers == "reserved-owner-tickets")
+    return success(bytes.getInt() == 0 && ownerTicketBatch(fn, p) &&
                    space.getAttrOfType<StringAttr>("dsa.schedule") ==
                        "participant-stride");
   if (transfers == "panel-fold") {
@@ -420,6 +430,12 @@ void ownerSupply(Unit &u) {
     auto mode = d ? d.getAs<StringAttr>("mode") : StringAttr();
     if (!b || !mode)
       return llvm::createStringError("missing ordered supply mode");
+    if (mode == "reserved-owner-tickets") {
+      auto plan = dsa::ownerTicketBatch(fn, p);
+      if (!plan || b.getInt() != plan->bytes)
+        return llvm::createStringError("invalid owner ticket batch");
+      return llvm::Error::success();
+    }
     if (mode == "private-rows") {
       auto plan = dsa::privateRows(fn, p);
       if (!plan || plan->bytes != b.getInt())
@@ -497,6 +513,8 @@ void ownerSupply(Unit &u) {
       choices.push_back({
           "library-cnnl", "external-library", *library, {"exact-library-abi"},
           {library->getAs<StringAttr>("library_impl").getValue().str()}});
+    if (auto batch = dsa::ownerTicketBatch(fn, p))
+      add("reserved-owner-tickets", batch->bytes);
     if (auto rows = dsa::privateRows(fn, p))
       add("private-rows", rows->bytes);
     if (dsa::indexedRowAdd(fn, p))

@@ -557,6 +557,12 @@ LogicalResult scheduleOwners(func::FuncOp fn,
     owners = segGather->rows;
     launchTile = 1;
   }
+  if (transfers == "reserved-owner-tickets") {
+    auto plan = ownerTicketBatch(fn, profile);
+    if (!plan)
+      return space.emitError("cannot reserve the selected owner tickets");
+    launchTile = plan->rows;
+  }
   if (failed(bindKeyedIterations(fn, profile, launchTile, install)))
     return failure();
   if (failed(bindProductTile(fn, profile, install))) return failure();

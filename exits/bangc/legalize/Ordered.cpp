@@ -915,6 +915,8 @@ struct OrderedLowerer {
     Operation *windowFold = nullptr;
     Value foldedColumn, windowLane;
     Value matchingIndices, matches;
+    const intentdsl::dsa::OwnerTicketBatch *tickets = nullptr;
+    Value ticketKeys, ticketValues, ticketBase;
     int64_t selectWidth = 0;
     Value rowCacheView, rowCacheRaw, rowCacheF32;
     int64_t rowCacheLen = 0;
@@ -1458,6 +1460,13 @@ struct OrderedLowerer {
         break;
       if (&op == st.windowFold) {
         st.env[op.getResult(0)] = loadAt(st.foldedColumn, st.windowLane);
+        continue;
+      }
+      if (st.tickets && (&op == st.tickets->read || &op == st.tickets->fetch)) {
+        Value lane = b.create<arith::AddIOp>(
+            loc, st.ticketBase, st.env.lookup(st.tickets->member));
+        st.env[op.getResult(0)] = loadAt(
+            &op == st.tickets->read ? st.ticketKeys : st.ticketValues, lane);
         continue;
       }
       StringRef n = op.getName().getStringRef();
@@ -2291,10 +2300,16 @@ struct OrderedLowerer {
 
   LogicalResult
   lowerGeneral(int64_t tile,
-               const std::optional<intentdsl::dsa::PrivateRows> &privatePlan) {
+               const std::optional<intentdsl::dsa::PrivateRows> &privatePlan,
+               const std::optional<intentdsl::dsa::OwnerTicketBatch> &tickets) {
     auto &bb = space.getRegion(0).front();
     int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
     GeneralState st;
+    if (tickets) {
+      st.tickets = &*tickets;
+      st.ticketKeys = buffer("ticket_keys");
+      st.ticketValues = buffer("ticket_values");
+    }
     if (auto group = space.getAttrOfType<DenseI64ArrayAttr>("dsa.key_group")) {
       auto &module = fn->getParentOp()->getRegion(0).front();
       auto filters = intentdsl::dsa::keyFilters(module);
@@ -2548,7 +2563,29 @@ struct OrderedLowerer {
         Value endOwner = b.create<arith::MinSIOp>(
             loc, cI64(owners),
             b.create<arith::AddIOp>(loc, baseOwner, cI64(tile)));
-        forLoop(baseOwner, endOwner, cI64(1), emitSingleOwner);
+        if (!tickets) {
+          forLoop(baseOwner, endOwner, cI64(1), emitSingleOwner);
+          return;
+        }
+        Value rows = b.create<arith::SubIOp>(loc, endOwner, baseOwner);
+        Value width = cI64(tickets->width);
+        Value lanes = b.create<arith::MulIOp>(loc, rows, width);
+        Value src = makeAddr(tickets->keys, {baseOwner}, {width}, 0);
+        memcpy1D(st.ticketKeys, src, lanes, "GDRAM2NRAM");
+        sync("io");
+        // reservations.mlu uses the CNCC mtp_372 BANG C vector atomic
+        // __bang_atomic_add for contiguous runs of touched counters.
+        auto reserve = b.create<intentdsl::bangc_src::ReserveTicketsOp>(
+            loc, tickets->counters, st.ticketKeys, buffer("ticket_counts"),
+            buffer("ticket_bases"), st.ticketValues, rows, width, width,
+            cI64(tickets->bins), b.create<arith::ConstantIntOp>(loc, 1, 1));
+        reserve->setAttr(
+            "ci.implementation", b.getStringAttr("exits/bangc::key-reservation"));
+        forLoop(baseOwner, endOwner, cI64(1), [&](Value owner) {
+          Value lane = b.create<arith::SubIOp>(loc, owner, baseOwner);
+          st.ticketBase = b.create<arith::MulIOp>(loc, lane, width);
+          emitSingleOwner(owner);
+        });
       }
     });
     return status;
@@ -3123,6 +3160,11 @@ struct OrderedLowerer {
                            : std::nullopt;
     if (transfers == "private-rows" && !privatePlan)
       return failure();
+    auto tickets = transfers == "reserved-owner-tickets"
+                       ? intentdsl::dsa::ownerTicketBatch(fn, profile)
+                       : std::nullopt;
+    if (transfers == "reserved-owner-tickets" && !tickets)
+      return space.emitError("missing verified owner ticket batch");
     std::optional<intentdsl::dsa::PlaneStencilPlan> stencilPlan;
     if (space.hasAttr("dsa.plane_shape")) {
       auto plan = intentdsl::dsa::readStencil(space);
@@ -3172,7 +3214,8 @@ struct OrderedLowerer {
                          : segGather ? lowerSegmentedRowGather(*segGather)
                          : pack > 1                  ? lowerPackedStreams(pack)
                          : stencilPlan ? lowerPlaneStencil(*stencilPlan)
-                                       : lowerGeneral(launchTile, privatePlan);
+                                       : lowerGeneral(launchTile, privatePlan,
+                                                      tickets);
       if (failed(st))
         return failure();
     }
