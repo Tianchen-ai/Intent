@@ -12,6 +12,7 @@
 #include "intentdsl/levels/execution/block/ir/Access.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -27,6 +28,7 @@ namespace CI_UNIT_NAMESPACE {
 #include "Strategies.inc"
 void registerRowTransforms(Unit &);
 void registerOwnerCandidates(Unit &);
+void registerMatrixPrograms(Unit &);
 DialectGate registerRowToOwner(Unit &);
 void cleanRowProjection(OpPassManager &);
 namespace {
@@ -136,6 +138,7 @@ void bind(Unit &unit) {
           return llvm::Error::success();
         }, {unit.qualify("carry-storage")}}, COMPILERINFRA_SOURCE});
   registerOwnerCandidates(unit);
+  registerMatrixPrograms(unit);
   registerStrategies(unit);
   for (StringRef phase : {"panels", "formed", "decided", "realized", "normalized"}) {
     unit.boundaries.push_back(
@@ -189,6 +192,23 @@ void bind(Unit &unit) {
                 auto s = dyn_cast<StringAttr>(dm);
                 if (!s || !intentdsl::kir::validDenormalMode(s.getValue()))
                   return fn.emitError("invalid denormal-fp-math mode");
+              }
+            }
+            if (phase == "normalized") {
+              SmallVector<func::FuncOp, 2> fns(m.getOps<func::FuncOp>());
+              if (!fns.empty() && !fns.back().empty() &&
+                  !fns.back().front().empty() &&
+                  fns.back().front().front().getName().getStringRef() ==
+                      "block.tile_program") {
+                if (fns.size() > 2 ||
+                    (fns.size() == 2 &&
+                     failed(intentdsl::block::verifyCompanionStage(
+                         fns.front(), fns.back(), "block.entry", "block.tile_program"))))
+                  return failure();
+                for (auto f : fns)
+                  if (failed(intentdsl::block::verifyTileProgram(f, profile, {})))
+                    return failure();
+                return success();
               }
             }
             if (auto fn = *m.getOps<func::FuncOp>().begin();

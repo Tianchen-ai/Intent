@@ -39,6 +39,9 @@ struct MatrixTarget {
   double smMmaOpsPerNs = 0.0;
   std::string libraryGemmImpl;
   double librarySmMmaOpsPerNs = 0.0;
+  enum class GlobalTransfer { None, Descriptor, Rectangular };
+  GlobalTransfer globalTransfer = GlobalTransfer::None;
+  bool allowTensorMemory = false;
 };
 bool canSplitGroupedRhs(mlir::Operation *,
                         const compilerinfra::TargetProfile &);

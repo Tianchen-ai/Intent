@@ -387,6 +387,48 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
   namespace src = intentdsl::iblock;
   namespace dst = intentdsl::cutile;
   using intentdsl::block::ConvertRegisterTile;
+  auto matrixOps = std::vector<std::string>{
+      src::TileProgram::getOperationName().str(),
+      src::TilePid::getOperationName().str(),
+      src::end::getOperationName().str(),
+      src::MatrixScaledMMA::getOperationName().str(),
+      src::MatrixE8M0::getOperationName().str(),
+      src::MatrixFromLEHalf::getOperationName().str(),
+      src::MatrixLibraryGemm::getOperationName().str(),
+      src::MatrixReshape::getOperationName().str(),
+      src::MatrixTranspose::getOperationName().str(),
+      src::MatrixExpand::getOperationName().str(),
+      src::MatrixRectRead::getOperationName().str(),
+      src::MatrixRectWrite::getOperationName().str(),
+  };
+  gate.illegalOps.insert(matrixOps.begin(), matrixOps.end());
+  unit.patterns.push_back(
+      {{"matrix-fragments", "cutile@fragments",
+        compilerinfra::PatternKind::Conversion, std::move(matrixOps),
+        [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *converter,
+           const compilerinfra::TargetProfile &) {
+          auto *ctx = patterns.getContext();
+          patterns.add<intentdsl::block::ConvertTileProgram<src::TileProgram,
+                                                            dst::TileProgram>>(
+              *converter, ctx);
+          patterns.add<ConvertRegisterTile<src::TilePid, dst::TilePid>,
+                       ConvertRegisterTile<src::end, dst::MatrixEnd>,
+                       ConvertRegisterTile<src::MatrixE8M0, dst::E8M0>,
+                       ConvertRegisterTile<src::MatrixFromLEHalf, dst::FromLEHalf>,
+                       ConvertRegisterTile<src::MatrixLibraryGemm, dst::LibraryGemm>,
+                       ConvertRegisterTile<src::MatrixReshape, dst::ArrayReshape>,
+                       ConvertRegisterTile<src::MatrixTranspose, dst::ArrayTranspose>,
+                       ConvertRegisterTile<src::MatrixExpand, dst::ExpandScale>,
+                       ConvertRegisterTile<src::MatrixRectRead, dst::NativeRectRead>,
+                       ConvertRegisterTile<src::MatrixRectWrite, dst::RectWrite>>(*converter, ctx);
+          patterns.add<intentdsl::block::ConvertScaledMMA<src::MatrixScaledMMA,
+                                                          dst::NativeScaleMMA>>(
+              *converter, ctx, "exits/cutile::scaled-mma");
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<dst::TileSource>();
+        }},
+       COMPILERINFRA_SOURCE});
   std::vector<std::string> operations{
       src::TileAddr::getOperationName().str(),
       src::TileRead::getOperationName().str(),

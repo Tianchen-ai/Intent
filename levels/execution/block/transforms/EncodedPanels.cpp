@@ -1,6 +1,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/PanelMap.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
-#include "intentdsl/levels/execution/block/ir/MatrixProgram.h"
+#include "MatrixTransfers.h"
+#include "intentdsl/levels/execution/block/ir/Contraction.h"
 
 namespace intentdsl::block {
 using namespace mlir;
@@ -341,7 +342,7 @@ struct Panel {
         },
         general);
   }
-  Value window(Value &batch, Value &chunk, Value &head) {
+  Value window(const MatrixTarget &caps, Value &batch, Value &chunk, Value &head) {
     auto x = p.dot.getOperand(0), basis = p.dot.getOperand(1),
          dt = p.dot.getOperand(2), decay = p.dot.getOperand(3);
     int64_t heads = std::max<int64_t>(1, t.shape(dt)[1]),
@@ -353,6 +354,39 @@ struct Panel {
     chunk = b.create<arith::RemUIOp>(loc, headIndex, t.integer(chunks));
     Value group =
         b.create<arith::DivUIOp>(loc, head, t.integer(p.axis("head_group")));
+    if (k == 0)
+      return zero({p.tile[0], p.tile[1]});
+    using Transfer = MatrixTarget::GlobalTransfer;
+    bool full = k > 0 && k % bk == 0 && p.shape[0] > 0 && p.shape[1] > 0 &&
+                p.rank(x) == 4 && p.rank(basis) == 4 &&
+                p.rank(dt) == 4 && p.rank(decay) == 4;
+    auto transfer = full && p.dot.hasAttr("block.encoded_panel")
+                        ? caps.globalTransfer
+                        : Transfer::None;
+    SmallVector<int64_t> xShape, xStrides, basisShape, basisStrides;
+    SmallVector<int64_t> xTile{1, bk, 1, p.tile[0]}, basisTile{1, bk, 1, p.tile[1]};
+    if (transfer == Transfer::Descriptor) {
+      auto compatible = [&](Value view, auto &shape, auto &strides, auto &tile) {
+        auto bytes = llvm::divideCeil(
+            cast<MemRefType>(view.getType()).getElementTypeBitWidth(), 8);
+        return matrixDescriptorLayout(view, t.fn, shape, strides) &&
+               matrixDescriptorCompatible(shape, strides, tile, bytes);
+      };
+      if (!caps.allowTensorMemory || !compatible(x, xShape, xStrides, xTile) ||
+          !compatible(basis, basisShape, basisStrides, basisTile))
+        transfer = Transfer::None;
+    }
+    auto rect = [&](Value base, ValueRange indices, ArrayRef<int64_t> shape,
+                    bool tma) {
+      SmallVector<Value> args{base};
+      llvm::append_range(args, indices);
+      return t.op("rect_read", args,
+                  t.shaped(shape, cast<MemRefType>(base.getType()).getElementType()),
+                  {b.getNamedAttr("allow_tma", b.getBoolAttr(tma))})->getResult(0);
+    };
+    Value last = t.read(
+        decay, t.address(decay, {batch, head, chunk, t.integer(k - 1)},
+                          {-1, -1, -1, -1}));
     return fold(
         llvm::divideCeil(k, bk), zero({p.tile[0], p.tile[1]}),
         [&](Value it, Value carry) {
@@ -362,21 +396,44 @@ struct Panel {
           auto seq = b.create<arith::AddIOp>(
               loc, t.like(start, member.getType()), member);
           auto valid = cmp(arith::CmpIPredicate::slt, member, t.integer(k));
-          auto lhs =
-              t.read(x, t.address(x, {batch, seq, head, row}, {-1, 1, -1, 0}),
-                     pairMask(validRow, valid));
-          auto rhs = t.read(
-              basis, t.address(basis, {batch, seq, group, col}, {-1, 0, -1, 1}),
-              pairMask(valid, validCol));
-          auto readCoefficient = [&](Value tensor) {
+          Value lhs, rhs;
+          if (transfer == Transfer::Rectangular) {
+            Value outer = b.create<arith::MulIOp>(loc, chunk, t.integer(k / bk));
+            Value panel = b.create<arith::AddIOp>(loc, outer, it);
+            lhs = rect(x, {batch, panel, head, t.pid(0)}, xTile, caps.allowTensorMemory);
+            rhs = rect(basis, {batch, panel, group, t.pid(1)}, basisTile,
+                       caps.allowTensorMemory);
+          } else if (transfer == Transfer::Descriptor) {
+            Value depth = b.create<arith::AddIOp>(
+                loc, start, b.create<arith::MulIOp>(loc, it, t.integer(bk)));
+            Value m = b.create<arith::MulIOp>(loc, t.pid(0), t.integer(p.tile[0]));
+            Value n = b.create<arith::MulIOp>(loc, t.pid(1), t.integer(p.tile[1]));
+            lhs = readMatrixDescriptor(t, x, {batch, depth, head, m},
+                                       xShape, xStrides, xTile);
+            rhs = readMatrixDescriptor(t, basis, {batch, depth, group, n},
+                                       basisShape, basisStrides, basisTile);
+          } else {
+            lhs = t.read(x, t.address(x, {batch, seq, head, row}, {-1, 1, -1, 0}),
+                         pairMask(validRow, valid));
+            rhs = t.read(basis,
+                         t.address(basis, {batch, seq, group, col}, {-1, 0, -1, 1}),
+                         pairMask(valid, validCol));
+          }
+          if (transfer != Transfer::None) {
+            lhs = t.reshapeTile(lhs, {bk, p.tile[0]});
+            lhs = t.op("transpose", lhs, t.shaped({p.tile[0], bk}, t.elem(lhs.getType())))
+                      ->getResult(0);
+            rhs = t.reshapeTile(rhs, {bk, p.tile[1]});
+          }
+          auto readCoefficient = [&](Value tensor) -> Value {
+            if (transfer == Transfer::Rectangular)
+              return t.reshapeTile(rect(tensor, {batch, head, chunk, it},
+                                        {1, 1, 1, bk}, false), {bk});
             return t.read(tensor,
                           t.address(tensor, {batch, head, chunk, member},
                                     {-1, -1, -1, 0}),
                           valid);
           };
-          auto last = t.read(
-              decay, t.address(decay, {batch, head, chunk, t.integer(k - 1)},
-                               {-1, -1, -1, -1}));
           auto &body = p.dot.getRegion(0).front();
           IRMapping mapping;
           auto ty = cast<RankedTensorType>(rhs.getType());
@@ -402,6 +459,8 @@ struct Panel {
             mapping.map(old.getResult(0), v);
           }
           auto result = mapping.lookup(body.back().getOperand(0));
+          if (full)
+            return t.dot(lhs, result, false, carry);
           auto guard = t.like(valid, ty.clone(b.getI1Type()), 0);
           auto nil = b.create<arith::ConstantOp>(
               loc, ty,
@@ -476,7 +535,7 @@ struct Panel {
     }
     return castTo("arith.sitofp", codeI32, b.getF32Type());
   }
-  Value quantized(MatrixPanelRead readNative, bool flatRecordBitPlanes) {
+  Value quantized(const MatrixTarget &caps, bool flatRecordBitPlanes) {
     auto reshapeTile = [&](Value v, ArrayRef<int64_t> shape) {
       return t.op("reshape", v, t.shaped(shape, t.elem(v.getType())))
           ->getResult(0);
@@ -1024,7 +1083,7 @@ struct Panel {
               p.tile[2]);
           Value validK =
               cmp(arith::CmpIPredicate::slt, member, t.integer(p.shape[2]));
-          Value lhs = readNative ? readNative(t, p, true, gp, it) : Value();
+          Value lhs = readMatrixPanel(t, p, caps, true, gp, it);
           if (!lhs)
             lhs = t.read(a, t.address(a, {row, member}, {0, 1}),
                          pairMask(validRow, validK));
@@ -1035,7 +1094,7 @@ struct Panel {
           Value qwRaw;
           if (compactPackCols) {
             Value qwCompact =
-                readNative ? readNative(t, p, false, gp, it) : Value();
+                readMatrixPanel(t, p, caps, false, gp, it);
             if (!qwCompact)
               qwCompact = readPackedI32(
                   qw, t.address(qw, {member, packCol1D}, {0, 1}),
@@ -1177,18 +1236,8 @@ struct Panel {
       result.getDefiningOp()->setAttr(t.symbol("pipeline_stages"), stages);
     return result;
   }
-  void run(ScaledPanelLowering native, MatrixPanelRead readNative,
-           WindowPanelLowering windowNative, MatrixPanelWrite writeNative,
-           bool flatRecordBitPlanes) {
-    if (!p.dot.hasAttr("block.encoded_panel")) {
-      native = nullptr;
-      flatRecordBitPlanes = false;
-      // The portable decoder indexes the declared group and member dimensions
-      // separately. A flattened native view belongs only to the fused reader.
-      if (p.dot.getName().stripDialect() == "scaled_contract" ||
-          p.dot.getName().stripDialect() == "quant_contract")
-        t.fn->removeAttr(t.symbol("native_views"));
-    }
+  void place(const MatrixTarget &caps) {
+    bool encoded = p.dot.hasAttr("block.encoded_panel");
     bool records = p.dot.getName().stripDialect() == "q4k_dot";
     bool isQuant = p.dot.getName().stripDialect() == "quant_contract";
     bool hasWindow = p.dot.getName().stripDialect() == "window_contract";
@@ -1201,17 +1250,17 @@ struct Panel {
       const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
       if (spec &&
           spec->roleLayout == intentdsl::kir::QuantRoleLayout::BlockScaledPair &&
-          native)
-        acc = native(t, p);
+          encoded)
+        acc = placeScaledProduct(t, p, caps);
       if (!acc)
-        acc = quantized(readNative, flatRecordBitPlanes);
+        acc = quantized(caps, encoded && caps.flatRecordBitPlanes);
     } else if (hasWindow) {
-      if (windowNative)
-        acc = windowNative(t, p, batch, chunk, head);
+      acc = window(caps, batch, chunk, head);
+    } else {
+      acc = encoded ? placeScaledProduct(t, p, caps) : Value();
       if (!acc)
-        acc = window(batch, chunk, head);
-    } else
-      acc = native ? native(t, p) : scaled();
+        acc = scaled();
+    }
     IRMapping map;
     map.map(p.fold.getResult(0), acc);
     for (auto &op : p.domain.getRegion(0).front()) {
@@ -1235,7 +1284,7 @@ struct Panel {
         SmallVector<Value, 3> batches;
         if (hasWindow)
           batches.assign({batch, chunk, head});
-        if (!is1D && writeNative && writeNative(t, p, y, value, batches))
+        if (!is1D && writeMatrixTile(t, p, caps, y, value, batches))
           continue;
         auto ptr = is1D      ? t.address(y, row, {0})
                    : hasWindow ? t.address(y, {batch, chunk, head, row, col},
@@ -1248,11 +1297,7 @@ struct Panel {
   }
 };
 } // namespace
-void encodedTiles(Tiles &t, intentdsl::block::MatrixAccess &access,
-                  ScaledPanelLowering native, MatrixPanelRead readNative,
-                  WindowPanelLowering windowNative,
-                  MatrixPanelWrite writeNative, bool flatRecordBitPlanes) {
-  Panel(t, access).run(native, readNative, windowNative, writeNative,
-                       flatRecordBitPlanes);
+void placeEncodedTiles(Tiles &t, MatrixAccess &access, const MatrixTarget &caps) {
+  Panel(t, access).place(caps);
 }
 } // namespace intentdsl::block

@@ -18,10 +18,8 @@
 #include "intentdsl/levels/execution/block/ir/Access.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "intentdsl/levels/execution/block/ir/Grid.h"
-#include "intentdsl/levels/execution/block/ir/MatrixProgram.h"
 #include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
-#include "intentdsl/levels/execution/block/ir/ScaleDispatch.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Pass/Pass.h"
@@ -30,7 +28,6 @@
 #include "Dialect.h.inc"
 namespace CI_UNIT_NAMESPACE {
 void registerOwnerFragments(compilerinfra::Unit &, compilerinfra::DialectGate &);
-mlir::Value scaledPanels(intentdsl::block::Tiles &,intentdsl::block::MatrixAccess &);
 using namespace mlir;
 using namespace compilerinfra;
 void registerIR(DialectRegistry &);
@@ -38,14 +35,6 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &);
 llvm::Error describeArtifact(ModuleOp, llvm::raw_pwrite_stream &);
 TerminalPrinter cutilePrinter();
 void registerContracts(Unit &);
-Value nativeMatrixRead(intentdsl::block::Tiles &,
-                       intentdsl::block::MatrixAccess &, bool, Value, Value);
-Value nativeWindowPanels(intentdsl::block::Tiles &,
-                         intentdsl::block::MatrixAccess &, Value &, Value &,
-                         Value &);
-bool nativeMatrixWrite(intentdsl::block::Tiles &,
-                       intentdsl::block::MatrixAccess &, Value, Value,
-                       ArrayRef<Value>);
 LogicalResult verifyArrayGeometry(func::FuncOp,const TargetProfile &);
 intentdsl::block::OwnerAccess
 nativeOwnerViews(const intentdsl::block::OwnerMachine *);
@@ -344,8 +333,12 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
   }
 
   void runOnOperation() final {
-    auto fn=*getOperation().getOps<func::FuncOp>().begin();
-    if(tma)fn->setAttr("ct_src.tma",UnitAttr::get(fn.getContext()));
+    auto fn = cast<func::FuncOp>(getOperation().getBody()->back());
+    if (tma)
+      for (auto f : getOperation().getOps<func::FuncOp>())
+        f->setAttr("ct_src.tma", UnitAttr::get(fn.getContext()));
+    if (fn.front().front().getName().getStringRef() == "block.tile_program")
+      return;
     if(failed(intentdsl::specializeProjectedLayout(fn,facts,"ct_src",true))){signalPassFailure();return;}
     getOperation().walk<WalkOrder::PostOrder>([&](Operation *op) {
       if (op->getName().getDialectNamespace() != "block" ||
@@ -396,6 +389,7 @@ static void preserveProductRounding(func::FuncOp f) {
       auto n = use->getName().getStringRef();
       if ((n == "ct_src.add" || n == "ct_src.sub" || isa<arith::AddFOp, arith::SubFOp>(use)) &&
           (mul->hasAttr("ct_src.round_nearest") || use->hasAttr("ct_src.round_nearest") ||
+           mul->hasAttr("block.round_nearest") || use->hasAttr("block.round_nearest") ||
            !compilerinfra::hasFastMath(mul, arith::FastMathFlags::contract) ||
            !compilerinfra::hasFastMath(use, arith::FastMathFlags::contract))) {
         products.push_back(mul);
@@ -496,111 +490,19 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
   }
 
   void runOnOperation() final {
-    auto fn = *getOperation().getOps<func::FuncOp>().begin();
+    auto fn = cast<func::FuncOp>(getOperation().getBody()->back());
     Builder b(&getContext());
     auto *cap = profile.services.get<intentdsl::cutile::ArrayIndices>();
-    if (intentdsl::kir::matrixDomain(fn)) {
-      intentdsl::block::MatrixAccess p(fn);
-      if (auto flat =
-              p.dot.getAttrOfType<DenseI64ArrayAttr>("block.flat_groups")) {
-        bool canUseFlat = true;
-        int64_t packedK = p.shape[2];
-        if (p.dot.getName().stripDialect() == "quant_contract") {
-          const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
-          canUseFlat = p.dot.hasAttr("block.packed_scale_interval");
-          if (canUseFlat)
-            packedK = p.shape[2] / spec->packFactor;
-        }
-        if (canUseFlat) {
-          llvm::json::Object views;
-          for(auto slot:flat.asArrayRef())
-            views[std::to_string(slot)]=slot==p.slot(p.dot.getOperand(0))?llvm::json::Array{p.shape[0],packedK}:llvm::json::Array{packedK,p.shape[1]};
-          fn->setAttr("ct_src.native_views",b.getStringAttr(llvm::formatv("{0}",llvm::json::Value(std::move(views))).str()));
-        }
+    if (auto views = fn->getAttrOfType<DictionaryAttr>("block.native_views")) {
+      llvm::json::Object metadata;
+      for (auto view : views) {
+        llvm::json::Array shape;
+        for (auto extent : cast<DenseI64ArrayAttr>(view.getValue()).asArrayRef())
+          shape.push_back(extent);
+        metadata[view.getName().strref()] = std::move(shape);
       }
-      auto mt = profile.services.get<intentdsl::block::MatrixTarget>();
-      intentdsl::block::expandMatrixProgram(
-          fn, "exits/cutile", scaledPanels, nativeMatrixRead,
-          nativeWindowPanels, nativeMatrixWrite,
-          mt && mt->flatRecordBitPlanes, mt && mt->flatSplitDequant,
-          cap && cap->permitTma,
-          mt ? StringRef(mt->libraryGemmImpl) : StringRef(""));
-      if (cap && cap->preferRectRowReads) {
-        // Aligned 1-row contiguous loads inside a TMA contraction
-        // K-loop stall warpgroup scheduling when lowered as per-lane gathers.
-        // Rewrite unmasked aligned 2D 1-row tile_reads to non-TMA rect_reads.
-        auto extractAlignedBlock = [](Value coord, int64_t width) -> Value {
-          Value baseScalar = rowSegmentStart(coord, width);
-          if (!baseScalar)
-            return {};
-          if (auto mul = baseScalar.getDefiningOp<arith::MulIOp>()) {
-            for (int side : {0, 1}) {
-              if (auto c = mul->getOperand(side).getDefiningOp<arith::ConstantOp>())
-                if (auto ia = dyn_cast<IntegerAttr>(c.getValue());
-                    ia && ia.getValue().getSignificantBits() <= 64 &&
-                    ia.getInt() == width)
-                  return mul->getOperand(1 - side);
-            }
-          }
-          return {};
-        };
-        SmallVector<Operation *> rowReads;
-        fn.walk([&](Operation *op) {
-          if (op->getName().getStringRef() == "ct_src.tile_read" &&
-              op->getNumOperands() == 2 &&
-              op->getParentOfType<scf::ForOp>())
-            rowReads.push_back(op);
-        });
-        for (Operation *rd : rowReads) {
-          auto resTy = dyn_cast<RankedTensorType>(rd->getResult(0).getType());
-          auto view = dyn_cast<BlockArgument>(rd->getOperand(0));
-          Operation *addr = rd->getOperand(1).getDefiningOp();
-          if (!resTy || resTy.getRank() != 1 || !view ||
-              view.getOwner() != &fn.front() || !addr ||
-              addr->getName().getStringRef() != "ct_src.tile_address" ||
-              addr->getNumOperands() != 3)
-            continue;
-          auto mem = dyn_cast<MemRefType>(view.getType());
-          auto proj = addr->getAttrOfType<DenseI64ArrayAttr>("projection");
-          auto strides = addr->getAttrOfType<DenseI64ArrayAttr>("strides");
-          int64_t width = resTy.getDimSize(0);
-          if (!mem || mem.getRank() != 2 || !proj || proj.size() != 2 ||
-              proj[0] != -1 || proj[1] != 0 || !strides ||
-              strides.size() != 2 || strides[0] <= 0 || strides[1] != 1 ||
-              width <= 0 || !llvm::isPowerOf2_64(width))
-            continue;
-          Value rowScalar = addr->getOperand(1);
-          Value colBlock = extractAlignedBlock(addr->getOperand(2), width);
-          if (isa<ShapedType>(rowScalar.getType()) || !colBlock)
-            continue;
-          OpBuilder rb(rd);
-          Location rloc = rd->getLoc();
-          auto rectTy = RankedTensorType::get({1, width}, resTy.getElementType());
-          OperationState rSt(rloc, "ct_src.rect_read");
-          rSt.addOperands({view, rowScalar, colBlock});
-          rSt.addTypes(rectTy);
-          rSt.addAttribute("allow_tma", rb.getBoolAttr(false));
-          Value rect = rb.create(rSt)->getResult(0);
-          OperationState shSt(rloc, "ct_src.reshape");
-          shSt.addOperands(rect);
-          shSt.addTypes(resTy);
-          Value reshaped = rb.create(shSt)->getResult(0);
-          rd->getResult(0).replaceAllUsesWith(reshaped);
-          rd->erase();
-          if (addr->use_empty())
-            addr->erase();
-        }
-      }
-      fn.walk([&](scf::ForOp loop) {
-        if (!loop->hasAttr("ct_src.pipeline_stages"))
-          return;
-        // The hint is on the producer loads; tileiras assigns their
-        // asynchronous staging and schedules the downstream MMA.
-        loop.walk([&](Operation *op) {
-          if (op->getName().getStringRef() == "ct_src.rect_read")
-            op->setAttr("latency", b.getI32IntegerAttr(8));
-        });
-      });
+      fn->setAttr("ct_src.native_views", b.getStringAttr(
+          llvm::formatv("{0}", llvm::json::Value(std::move(metadata))).str()));
     }
     if (const auto *om = profile.services.get<intentdsl::block::OwnerMachine>();
         om && om->residentRegisters > 0) {
@@ -733,7 +635,8 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
       Value result = op->getResult(0);
       if (llvm::any_of(result.getUsers(), [&](Operation *user) {
             auto loop = dyn_cast<scf::ForOp>(user);
-            return loop && loop->hasAttr("ct_src.runtime_range") &&
+            return loop && (loop->hasAttr("ct_src.runtime_range") ||
+                            loop->hasAttr("block.runtime_range")) &&
                    (result == loop.getLowerBound() || result == loop.getUpperBound()) &&
                    loop.getBody()
                        ->walk([](scf::ForOp) { return WalkResult::interrupt(); })
@@ -854,7 +757,7 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
 LogicalResult verify(ModuleOp module, const TargetProfile &profile,
                      bool callable) {
   SmallVector<func::FuncOp, 2> fns(module.getOps<func::FuncOp>());
-  if (fns.empty() || fns.size() > (callable ? 2u : 1u))
+  if (fns.empty() || fns.size() > 2)
     return failure();
   for (auto f : fns) {
     if (f.empty() || f.front().empty())
@@ -866,12 +769,16 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
   }
   bool isSplitModule = fns.size() == 2;
   auto matrix = fns.back();
+  bool blockTiles = !callable &&
+                    matrix.front().front().getName().getStringRef() == "block.tile_program";
   if (isSplitModule &&
       failed(intentdsl::block::verifyCompanionStage(
-          fns.front(), matrix, "ct_src.entry", "ct_src.tile_program")))
+          fns.front(), matrix, blockTiles ? "block.entry" : "ct_src.entry",
+          blockTiles ? "block.tile_program" : "ct_src.tile_program")))
     return failure();
   if (!callable) {
-    if (!llvm::hasSingleElement(module.getBody()->getOperations()))
+    if (std::distance(module.getBody()->begin(), module.getBody()->end()) !=
+        static_cast<ptrdiff_t>(fns.size()))
       return failure();
   } else {
     auto attached=module->getAttrOfType<StringAttr>("ct_src.package");
@@ -959,6 +866,12 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
              canNarrowCutileAddress(op);
     });
   };
+  if (blockTiles) {
+    for (auto f : fns)
+      if (failed(intentdsl::block::verifyTileProgram(f, profile, {})))
+        return failure();
+    return success();
+  }
   if (isSplitModule) {
     for (auto f : fns) {
       if (failed(verifyArrayGeometry(f, profile)) ||
@@ -1002,9 +915,6 @@ LogicalResult verify(ModuleOp module, const TargetProfile &profile,
       return WalkResult::advance();
     });
     return success(!result.wasInterrupted());
-  }
-  if (intentdsl::kir::matrixDomain(matrix)) {
-    return intentdsl::block::verifyScaleDispatch(matrix, profile, "ct_src");
   }
   return matrix.emitError("expected an owner, tile, or matrix program");
 }

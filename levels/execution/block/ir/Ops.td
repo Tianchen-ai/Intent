@@ -259,6 +259,71 @@ defm MatrixPanel : MatrixPanelLoop<Iblock_Dialect>;
 class TileInstruction<string mnemonic, list<Trait> traits = []> : Inst<mnemonic,traits>;
 include "intentdsl/levels/execution/block/ir/MemberTileInstructions.td"
 
+def TilePid : TileInstruction<"tile_pid", [Pure]> {
+  let arguments = (ins I64Attr:$axis);
+  let results = (outs I64:$id);
+}
+def TileProgram : TileInstruction<"tile_program", [SingleBlock]> {
+  let arguments = (ins Variadic<AnyMemRef>:$domain, StrAttr:$calling_convention);
+  let regions = (region AnyRegion:$program);
+}
+def MatrixReshape : TileInstruction<"reshape", [Pure]> {
+  let arguments = (ins AnyRankedTensor:$value);
+  let results = (outs AnyRankedTensor:$result);
+}
+def MatrixTranspose : TileInstruction<"transpose", [Pure]> {
+  let arguments = (ins AnyRankedTensor:$value);
+  let results = (outs AnyRankedTensor:$result);
+}
+def MatrixExpand : TileInstruction<"expand_scale", [Pure]> {
+  let arguments = (ins AnyRankedTensor:$value, I64Attr:$axis);
+  let results = (outs AnyRankedTensor:$result);
+}
+def MatrixRectRead : TileInstruction<"rect_read", [MemoryEffects<[MemRead]>]> {
+  let arguments = (ins AnyMemRef:$base, Variadic<I64>:$indices,
+                       BoolAttr:$allow_tma, OptionalAttr<I32Attr>:$latency);
+  let results = (outs AnyRankedTensor:$tile);
+}
+def MatrixRectWrite : TileInstruction<"rect_write", [MemoryEffects<[MemWrite]>]> {
+  let arguments = (ins AnyMemRef:$base, AnyRankedTensor:$value,
+                       Variadic<I64>:$indices);
+}
+def MatrixDescriptor : TileInstruction<"make_desc", [Pure]> {
+  let arguments = (ins AnyMemRef:$base, DenseI64ArrayAttr:$view_shape,
+                       DenseI64ArrayAttr:$view_strides, DenseI64ArrayAttr:$block_shape);
+  let results = (outs AnyMemRef:$desc);
+}
+def MatrixDescRead : TileInstruction<"desc_read", [MemoryEffects<[MemRead]>]> {
+  let arguments = (ins AnyMemRef:$base, Variadic<I64>:$offsets,
+                       DenseI64ArrayAttr:$view_shape, DenseI64ArrayAttr:$view_strides,
+                       DenseI64ArrayAttr:$block_shape);
+  let results = (outs AnyRankedTensor:$tile);
+}
+def MatrixDescWrite : TileInstruction<"desc_write", [MemoryEffects<[MemWrite]>]> {
+  let arguments = (ins AnyMemRef:$base, AnyRankedTensor:$value, Variadic<I64>:$offsets,
+                       DenseI64ArrayAttr:$view_shape, DenseI64ArrayAttr:$view_strides,
+                       DenseI64ArrayAttr:$block_shape);
+}
+def MatrixScaledMMA : TileInstruction<"scaled_mma", [Pure]> {
+  let arguments = (ins AnyRankedTensor:$lhs, AnyRankedTensor:$left_scale,
+                       AnyRankedTensor:$rhs, AnyRankedTensor:$right_scale,
+                       AnyRankedTensor:$acc, UnitAttr:$packed_fp4);
+  let results = (outs AnyRankedTensor:$value);
+}
+def MatrixE8M0 : TileInstruction<"e8m0", [Pure]> {
+  let arguments = (ins AnyRankedTensor:$code);
+  let results = (outs AnyRankedTensor:$factor);
+}
+def MatrixFromLEHalf : TileInstruction<"from_le_half", [Pure]> {
+  let arguments = (ins AnyRankedTensor:$lo, AnyRankedTensor:$hi);
+  let results = (outs AnyRankedTensor:$number);
+}
+def MatrixLibraryGemm : TileInstruction<"library_gemm"> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$lhs,
+                       Arg<AnyMemRef, "", [MemRead]>:$rhs,
+                       Arg<AnyMemRef, "", [MemWrite]>:$out);
+}
+
 def TileAtomicAdd : TileInstruction<"tile_atomic_add", [MemoryEffects<[MemRead, MemWrite]>]> {
   let arguments=(ins AnyMemRef:$view, AnyType:$offset, AnyType:$fragment,
                      Optional<AnyType>:$mask, StrAttr:$order);

@@ -34,6 +34,9 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
       "exits/triton", options,
       intentdsl::block::MatrixTarget::ScaledAccess::MaskedTiles,
       target->scaledMma, intentdsl::itsrc::matrixOperands.mixedMX);
+  matrix->globalTransfer =
+      intentdsl::block::MatrixTarget::GlobalTransfer::Descriptor;
+  matrix->allowTensorMemory = target->permitTma;
   matrix->smMmaOpsPerNs = (*arch == 90 ? 4500.0 : 1800.0);
   matrix->librarySmMmaOpsPerNs = (*arch == 90 ? 5500.0 : 2100.0);
   if (*arch == 90)

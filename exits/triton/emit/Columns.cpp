@@ -72,8 +72,11 @@ void registerColumnRules(TerminalPrinter &printer) {
           auto bounds = view.attrOfType<ArrayAttr>("triton_src.range_bounds");
           auto stages =
               view.attrOfType<IntegerAttr>("triton_src.pipeline_stages");
+          if (!stages)
+            stages = view.attrOfType<IntegerAttr>("block.pipeline_stages");
           auto syntax = stages ? " in tl.range("
-                        : view.attr("triton_src.runtime_range")
+                        : (view.attr("triton_src.runtime_range") ||
+                           view.attr("block.runtime_range"))
                             ? " in range("
                             : " in tl.static_range(";
           auto bound = [&](unsigned idx) -> std::string {

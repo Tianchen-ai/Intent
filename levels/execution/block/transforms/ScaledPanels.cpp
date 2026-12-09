@@ -1,6 +1,14 @@
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/execution/block/ir/ScaleDispatch.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "intentdsl/levels/execution/block/Enums.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
 namespace intentdsl::block {
 using namespace mlir;
 namespace {
@@ -22,15 +30,15 @@ DenseI64ArrayAttr adjacentScaleGroups(MatrixAccess &p, int64_t span) {
   }
   return Builder(p.fn.getContext()).getDenseI64ArrayAttr(slots);
 }
-StringRef scaleMode(Operation &dot, const MatrixTarget &caps) {
+iblock::MatrixScaleMode scaleMode(Operation &dot, const MatrixTarget &caps) {
   auto lhs = getElementTypeOrSelf(dot.getOperand(0));
   if (kir::requiresSourceDot(&dot, lhs))
-    return "float32";
+    return iblock::MatrixScaleMode::IEEE;
   return caps.nativeScaledDot &&
                  (caps.mixedScaledDot ||
                   lhs == getElementTypeOrSelf(dot.getOperand(2)))
-             ? "mx"
-             : "bf16";
+             ? iblock::MatrixScaleMode::Native
+             : iblock::MatrixScaleMode::Bf16;
 }
 LogicalResult panelLayout(MatrixAccess &p, const MatrixTarget &caps,
                           bool install) {
@@ -95,12 +103,10 @@ LogicalResult planMatrixPanels(func::FuncOp fn, const MatrixTarget &caps) {
   if (p.dot.getName().stripDialect() != "scaled_contract")
     return success();
   OpBuilder b(&p.dot);
-  OperationState s(p.dot.getLoc(), "block.scale_dispatch");
-  s.addOperands({p.dot.getOperand(1), kir::RightScale(p.dot).view});
-  s.addAttribute("interval", b.getDenseI64ArrayAttr({87, 163}));
-  s.addAttribute("on_match", b.getStringAttr(scaleMode(p.dot, caps)));
-  s.addAttribute("otherwise", b.getStringAttr("float32"));
-  b.create(s);
+  b.create<iblock::ScaleSelect>(
+      p.dot.getLoc(), p.dot.getOperand(1), kir::RightScale(p.dot).view,
+      b.getDenseI64ArrayAttr({87, 163}),
+      b.getI32IntegerAttr(static_cast<int32_t>(scaleMode(p.dot, caps))));
   return success();
 }
 LogicalResult verifyScaleDispatch(func::FuncOp fn,
@@ -117,13 +123,13 @@ LogicalResult verifyScaleDispatch(func::FuncOp fn,
   auto check = [&](Operation &s) -> LogicalResult {
     auto *dot = s.getNextNode();
     Builder b(fn.getContext());
-    if (s.getName().getStringRef() != ns.str() + ".scale_dispatch" || !dot ||
+    auto dispatch = dyn_cast<iblock::ScaleSelect>(s);
+    if (!dispatch || !dot ||
         dot->getName().stripDialect() != "scaled_contract" ||
         s.getOperand(0) != dot->getOperand(1) ||
         s.getOperand(1) != kir::RightScale(*dot).view ||
         s.getAttr("interval") != b.getDenseI64ArrayAttr({87, 163}) ||
-        s.getAttr("on_match") != b.getStringAttr(scaleMode(*dot, *caps)) ||
-        s.getAttr("otherwise") != b.getStringAttr("float32"))
+        dispatch.getOnMatch() != static_cast<uint32_t>(scaleMode(*dot, *caps)))
       return s.emitError("invalid E8M0 dispatch");
     return success();
   };

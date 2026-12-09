@@ -36,8 +36,6 @@ include "intentdsl/levels/algorithm/kir/ir/Ordered.td"
 defm Ordered : OrderedOwners<Itsrc_Dialect>;
 
 defm NativePanels : MatrixPanelLoop<Itsrc_Dialect>;
-include "intentdsl/levels/execution/block/ir/ScaleDispatch.td"
-defm Scale : ScaleDispatch<Itsrc_Dialect>;
 class TileInstruction<string mnemonic, list<Trait> traits = []> : Op<Itsrc_Dialect, mnemonic, traits>;
 include "intentdsl/levels/execution/block/ir/TileInstructions.td"
 def Itsrc_MakeDesc : Op<Itsrc_Dialect, "make_desc", [Pure]> {

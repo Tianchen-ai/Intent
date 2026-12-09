@@ -264,7 +264,8 @@ TerminalPrinter tilePrinter() {
                    : v.operand(1).str();
     return ("tl.dot(" + v.operand(0) + "," + rhs +
             (v.numOperands() == 3 ? "," + v.operand(2) : "") +
-            (v.attr("triton_src.exact_acc") ? ",max_num_imprecise_acc=0" : "") +
+            ((v.attr("triton_src.exact_acc") || v.attr("block.exact_acc"))
+                 ? ",max_num_imprecise_acc=0" : "") +
             ",input_precision='" + v.attrOfType<StringAttr>("input_precision").getValue() + "',out_dtype=" + dtype(v.resultType(0)) + ")")
         .str();
   });

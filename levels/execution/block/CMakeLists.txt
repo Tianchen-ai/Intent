@@ -10,7 +10,7 @@ foreach(strategy IN LISTS strategies)
 endforeach()
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/Strategies.inc"
      CONTENT "@declarations@\nstatic void registerStrategies(compilerinfra::Unit &unit) {\n@calls@}\n" @ONLY)
-compilerinfra_unit(SOURCES analysis/TileContracts.cpp lowering/TileExpressions.cpp decisions/Cuda.cpp lowering/TileControl.cpp transforms/ScaledProduct.cpp transforms/ScaledPanels.cpp transforms/MatrixProgram.cpp transforms/EncodedPanels.cpp transforms/OwnerProgram.cpp transforms/OwnerTiles.cpp transforms/PanelPoints.cpp
+compilerinfra_unit(SOURCES analysis/TileContracts.cpp lowering/TileExpressions.cpp decisions/Cuda.cpp lowering/TileControl.cpp transforms/ScaledProduct.cpp transforms/ScaledPanels.cpp transforms/NativeScaledProduct.cpp transforms/MatrixProgram.cpp transforms/MatrixTransfers.cpp transforms/EncodedPanels.cpp transforms/OwnerProgram.cpp transforms/OwnerTiles.cpp transforms/PanelPoints.cpp
   cost/Ordered.cpp cost/Contraction.cpp ir/Dialect.cpp ir/RegisterTiles.cpp analysis/VerifyTiles.cpp analysis/Contraction.cpp analysis/SharedReads.cpp analysis/FoldIssue.cpp analysis/Verify.cpp lowering/Boundaries.cpp ${strategies} transforms/Normalize.cpp transforms/ForwardOwners.cpp transforms/GroupReads.cpp
   transforms/OwnerDependence.cpp transforms/MappedOwnerProduct.cpp transforms/MemberTiles.cpp transforms/StripProjection.cpp transforms/StripContraction.cpp transforms/StripPrefix.cpp transforms/ScatterAddresses.cpp transforms/AtomicFolds.cpp transforms/StripFastPaths.cpp transforms/OwnerStrips.cpp transforms/OnlineFragments.cpp transforms/OwnerStrip.cpp transforms/DataGuardedRange.cpp transforms/OwnerCandidates.cpp transforms/IndexedCarries.cpp transforms/TileForwarding.cpp transforms/ColumnFold.cpp transforms/SelectionTiles.cpp
   analysis/OwnerUniformity.cpp transforms/OwnerPredication.cpp
@@ -20,4 +20,6 @@ compilerinfra_unit(SOURCES analysis/TileContracts.cpp lowering/TileExpressions.c
     "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=block"
     "ir/Ops.td Dialect.cpp.inc -gen-dialect-defs -dialect=block"
     "ir/Ops.td Ops.h.inc -gen-op-decls"
+    "ir/Ops.td Enums.h.inc -gen-enum-decls"
+    "ir/Ops.td Enums.cpp.inc -gen-enum-defs"
     "ir/Ops.td Ops.cpp.inc -gen-op-defs")

@@ -14,9 +14,9 @@
 #include "intentdsl/levels/execution/block/ir/Access.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "intentdsl/levels/execution/block/ir/Grid.h"
-#include "intentdsl/levels/execution/block/ir/MatrixProgram.h"
 #include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
+#include "intentdsl/levels/execution/block/ir/TileControl.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -30,16 +30,6 @@ void registerOwnerFragments(compilerinfra::Unit &, compilerinfra::DialectGate &)
 using namespace mlir;
 using namespace compilerinfra;
 void legalize(OpPassManager &, const TargetProfile &);
-Value tritonScaledPanels(intentdsl::block::Tiles &,
-                         intentdsl::block::MatrixAccess &);
-Value tritonMatrixRead(intentdsl::block::Tiles &,
-                       intentdsl::block::MatrixAccess &, bool, Value, Value);
-Value tritonWindowPanels(intentdsl::block::Tiles &,
-                         intentdsl::block::MatrixAccess &, Value &, Value &,
-                         Value &);
-bool tritonMatrixWrite(intentdsl::block::Tiles &,
-                       intentdsl::block::MatrixAccess &, Value, Value,
-                       ArrayRef<Value>);
 intentdsl::block::OwnerAccess
 tritonOwnerViews(const intentdsl::block::OwnerMachine *);
 void orderPrefixPublications(func::FuncOp);
@@ -56,7 +46,6 @@ static LogicalResult verifyTileProgram(func::FuncOp fn,
 }
 TerminalPrinter tritonPrinter();
 void tileContracts(Unit &);
-LogicalResult verifyMatrixExit(func::FuncOp,const TargetProfile &);
 llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &);
 namespace {
 ArrayAttr computeTritonRangeBounds(scf::ForOp loop) {
@@ -93,138 +82,12 @@ LogicalResult verifyTritonCarryAndLoops(func::FuncOp fn) {
   });
   return success(!walk.wasInterrupted());
 }
-void promoteSteppedTmaLoops(func::FuncOp fn) {
-  auto constInt = [](Value v) -> std::optional<int64_t> {
-    if (auto ci = v.getDefiningOp<arith::ConstantIndexOp>())
-      return ci.value();
-    if (auto c = v.getDefiningOp<arith::ConstantIntOp>())
-      return c.value();
-    return std::nullopt;
-  };
-  SmallVector<scf::ForOp> candidates;
-  fn.walk([&](scf::ForOp loop) { candidates.push_back(loop); });
-  for (scf::ForOp loop : candidates) {
-    auto lo = constInt(loop.getLowerBound());
-    auto hi = constInt(loop.getUpperBound());
-    auto st = constInt(loop.getStep());
-    if (!lo || !hi || !st || *lo != 0 || *st != 1 || *hi <= 1)
-      continue;
-    Value iv = loop.getInductionVar();
-    Value ivI64 = iv;
-    arith::IndexCastOp ivCast;
-    if (iv.getType().isIndex()) {
-      for (Operation *u : iv.getUsers()) {
-        if (auto ic = dyn_cast<arith::IndexCastOp>(u);
-            ic && ic.getType().isInteger(64) && !ivCast)
-          ivCast = ic;
-        else {
-          ivCast = nullptr;
-          break;
-        }
-      }
-      if (!ivCast)
-        continue;
-      ivI64 = ivCast.getResult();
-    } else if (!iv.getType().isInteger(64)) {
-      continue;
-    }
-
-    int64_t stride = 0;
-    bool ok = true;
-    unsigned descReadCount = 0;
-    SmallVector<arith::MulIOp, 4> strideMuls;
-    for (Operation &inst : loop.getBody()->without_terminator()) {
-      if (inst.getName().getStringRef() != "triton_src.desc_read")
-        continue;
-      ++descReadCount;
-      for (Value off : inst.getOperands().drop_front()) {
-        auto mul = off.getDefiningOp<arith::MulIOp>();
-        if (!mul) {
-          if (off == ivI64)
-            ok = false;
-          continue;
-        }
-        std::optional<int64_t> factor;
-        if (mul.getLhs() == ivI64)
-          factor = constInt(mul.getRhs());
-        else if (mul.getRhs() == ivI64)
-          factor = constInt(mul.getLhs());
-        if (!factor)
-          continue;
-        if (*factor < 16 || !llvm::isPowerOf2_64(*factor) ||
-            (stride != 0 && stride != *factor)) {
-          ok = false;
-          break;
-        }
-        stride = *factor;
-      }
-      if (!ok)
-        break;
-    }
-    if (!ok || descReadCount == 0 || stride == 0 ||
-        *hi > INT32_MAX / stride)
-      continue;
-
-    for (Operation *u : ivI64.getUsers()) {
-      if (auto mul = dyn_cast<arith::MulIOp>(u)) {
-        std::optional<int64_t> f;
-        if (mul.getLhs() == ivI64)
-          f = constInt(mul.getRhs());
-        else if (mul.getRhs() == ivI64)
-          f = constInt(mul.getLhs());
-        if (f && *f == stride)
-          strideMuls.push_back(mul);
-      }
-    }
-
-    OpBuilder b(loop);
-    Location loc = loop.getLoc();
-    auto makeBound = [&](int64_t val) -> Value {
-      if (iv.getType().isIndex())
-        return b.create<arith::ConstantIndexOp>(loc, val);
-      return b.create<arith::ConstantIntOp>(loc, val, 64);
-    };
-    auto newLoop = b.create<scf::ForOp>(loc, makeBound(0),
-                                        makeBound(*hi * stride),
-                                        makeBound(stride), loop.getInitArgs());
-    if (loop->hasAttr("triton_src.runtime_range"))
-      newLoop->setAttr("triton_src.runtime_range", b.getUnitAttr());
-    Block &oldBody = *loop.getBody();
-    Block &newBody = *newLoop.getBody();
-    b.setInsertionPointToStart(&newBody);
-    Value newIv = newLoop.getInductionVar();
-    Value newIvI64 =
-        newIv.getType().isIndex()
-            ? Value(b.create<arith::IndexCastOp>(loc, b.getI64Type(), newIv))
-            : newIv;
-
-    for (auto mul : strideMuls) {
-      mul.replaceAllUsesWith(newIvI64);
-      mul.erase();
-    }
-    if (ivCast && ivCast->use_empty())
-      ivCast.erase();
-    else if (!ivI64.use_empty()) {
-      Value panelIdx = b.create<arith::DivUIOp>(
-          loc, newIvI64, b.create<arith::ConstantIntOp>(loc, stride, 64));
-      ivI64.replaceAllUsesWith(panelIdx);
-      if (ivCast)
-        ivCast.erase();
-    }
-    for (auto [oldArg, newArg] :
-         llvm::zip(oldBody.getArguments().drop_front(),
-                   newBody.getArguments().drop_front()))
-      oldArg.replaceAllUsesWith(newArg);
-    newBody.getOperations().splice(newBody.end(), oldBody.getOperations());
-    loop.replaceAllUsesWith(newLoop.getResults());
-    loop.erase();
-  }
-}
 
 llvm::Error describeArtifact(func::FuncOp, const TargetProfile &,
                              llvm::raw_pwrite_stream &);
 static bool canContract(Operation *op) {
   return !op->hasAttr("triton_src.round_nearest") &&
+         !op->hasAttr("block.round_nearest") &&
          compilerinfra::hasFastMath(op, arith::FastMathFlags::contract);
 }
 
@@ -285,20 +148,13 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
     auto fn = cast<func::FuncOp>(module.getBody()->back());
     orderPrefixPublications(fn);
     auto tritonCap = profile.services.get<intentdsl::itsrc::TritonTarget>();
-    if (intentdsl::kir::matrixDomain(fn)) {
-      auto mt = profile.services.get<intentdsl::block::MatrixTarget>();
-      intentdsl::block::expandMatrixProgram(
-          fn, "exits/triton", tritonScaledPanels, tritonMatrixRead,
-          tritonWindowPanels, tritonMatrixWrite,
-          mt && mt->flatRecordBitPlanes, mt && mt->flatSplitDequant,
-          tritonCap && tritonCap->permitTma,
-          mt ? StringRef(mt->libraryGemmImpl) : StringRef(""));
-    }
     Builder b(fn.getContext());
+    bool matrix = fn.front().front().getAttrOfType<StringAttr>("calling_convention") == "matrix";
     for (auto f : module.getOps<func::FuncOp>()) {
       if (tritonCap && tritonCap->permitTma)
         f->setAttr("triton_src.tma", b.getUnitAttr());
-      promoteSteppedTmaLoops(f);
+      if (!matrix)
+        intentdsl::block::stepDescriptorLoops(f, "triton_src.desc_read");
       bindContraction(f, profile);
       stampTritonCarryAndLoops(f);
       f.walk([&](Operation *op) {
@@ -518,19 +374,23 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
                                     StringRef phase) {
 
   SmallVector<func::FuncOp, 2> fns(m.getOps<func::FuncOp>());
-  if (fns.empty() || fns.size() > (phase == "callable" ? 2u : 1u))
+  if (fns.empty() || fns.size() > 2)
     return failure();
   for (auto f : fns)
     if (f.empty() || f.front().empty())
       return failure();
   bool isSplitModule = fns.size() == 2;
   auto fn = fns.back();
+  bool blockTiles = phase == "legal" &&
+                    fn.front().front().getName().getStringRef() == "block.tile_program";
   if (isSplitModule &&
       failed(intentdsl::block::verifyCompanionStage(
-          fns.front(), fn, "block.entry", "triton_src.tile_program")))
+          fns.front(), fn, "block.entry",
+          blockTiles ? "block.tile_program" : "triton_src.tile_program")))
     return failure();
   if (phase != "callable") {
-    if (!llvm::hasSingleElement(m.getBody()->getOperations()))
+    if (std::distance(m.getBody()->begin(), m.getBody()->end()) !=
+        static_cast<ptrdiff_t>(fns.size()))
       return failure();
   } else {
     if (!m->getAttrOfType<StringAttr>("triton_src.package"))
@@ -579,6 +439,12 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
     if (phase == "callable" && failed(verifyTritonCarryAndLoops(f)))
       return failure();
   }
+  if (blockTiles) {
+    for (auto f : fns)
+      if (failed(intentdsl::block::verifyTileProgram(f, profile, {})))
+        return failure();
+    return success();
+  }
   if (isSplitModule) {
     for (auto f : fns)
       if (failed(verifyTileProgram(f, profile)))
@@ -610,8 +476,6 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
     });
     return success(!tmaWalk.wasInterrupted());
   }
-  if (intentdsl::kir::matrixDomain(fn))
-    return verifyMatrixExit(fn, profile);
   return fn.emitError("expected an owner, tile, or matrix program");
 }
 void matrixIssues(Unit &);

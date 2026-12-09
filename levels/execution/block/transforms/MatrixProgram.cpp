@@ -1,20 +1,27 @@
-#include "intentdsl/levels/execution/block/ir/MatrixProgram.h"
+#include "MatrixTransfers.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/execution/block/ir/Contraction.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/execution/block/ir/TileBuilder.h"
+#include "intentdsl/levels/execution/block/ir/TileControl.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/IR/PatternMatch.h"
 #include "llvm/Support/JSON.h"
+
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace intentdsl::block {
 using namespace mlir;
 
-void encodedTiles(Tiles &, MatrixAccess &, ScaledPanelLowering,
-                  MatrixPanelRead, WindowPanelLowering, MatrixPanelWrite,
-                  bool flatRecordBitPlanes);
+void placeEncodedTiles(Tiles &, MatrixAccess &, const MatrixTarget &);
 namespace {
 // Lower the chosen panel loop with a loop-carried accumulator. The pointers
 // for both transposed and contiguous operands use their verified ABI strides.
-void matrixTiles(Tiles &t, intentdsl::block::MatrixAccess &p,
-                 MatrixPanelRead native, MatrixPanelWrite writeNative,
+void matrixTiles(Tiles &t, MatrixAccess &p, const MatrixTarget &caps,
                  Value splitWorkspace = {}) {
   auto &b = t.b;
   auto loc = t.loc;
@@ -30,7 +37,7 @@ void matrixTiles(Tiles &t, intentdsl::block::MatrixAccess &p,
     return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, x,
                                    t.like(y, x.getType()));
   };
-  bool sparse=p.dot.getName().stripDialect()=="sparse_matrix";
+  bool sparse = isa<iblock::MatrixSparseMatrix>(p.dot);
   bool segmented = !splitWorkspace && p.offsets();
   scf::IfOp active;
   if (segmented) {
@@ -138,12 +145,14 @@ void matrixTiles(Tiles &t, intentdsl::block::MatrixAccess &p,
     auto zero=b.create<arith::ConstantOp>(loc,b.getZeroAttr(x.getType()));
     return b.create<arith::SelectOp>(loc,first,x,b.create<arith::SelectOp>(loc,second,y,zero)).getResult();
   };
-  if(sparse)left=sparseFields(member,km);
-  else if(native)left=native(t,p,true,gp,panel);
+  if (sparse) left = sparseFields(member, km);
+  else left = readMatrixPanel(t, p, caps, true, gp, panel);
   if (!left)
     left = t.read(a, panelAddress(a, src, p.freeAxis(a, ak, ab), ak, ab, 0),
                   splitWorkspace && m % bm == 0 && k % bk == 0 ? Value() : mask(validRow, km, bm, bk));
-  auto right = native && !sparse ? native(t, p, false, gp, panel) : Value();
+  Value right;
+  if (!sparse)
+    right = readMatrixPanel(t, p, caps, false, gp, panel);
   if (!right)
     right =
         t.read(rhs, panelAddress(rhs, col, p.freeAxis(rhs, rk, rb), rk, rb, 1),
@@ -225,8 +234,7 @@ void matrixTiles(Tiles &t, intentdsl::block::MatrixAccess &p,
       SmallVector<Value, 1> batches;
       if (!segmented && !isRouted && p.rank(y) == 3)
         batches.push_back(gp);
-      if (!segmented && !isRouted && writeNative &&
-          writeNative(t, p, y, v, batches))
+      if (!segmented && !isRouted && writeMatrixTile(t, p, caps, y, v, batches))
         continue;
       Value addr;
       if (isRouted) {
@@ -378,9 +386,7 @@ Value decodeGroupedRhsValues(OpBuilder &b, Location loc, Tiles &t, Value wCode,
 }
 
 void splitGroupedRhsProgram(func::FuncOp fn, intentdsl::block::MatrixAccess &p,
-                            StringRef unit, MatrixPanelRead native,
-                            MatrixPanelWrite writeNative, bool flatSplitDequant,
-                            bool permitTma, StringRef libraryGemmImpl) {
+                            const MatrixTarget &caps) {
   const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
   assert(spec &&
          spec->roleLayout == intentdsl::kir::QuantRoleLayout::GroupedWeightRhs);
@@ -464,11 +470,10 @@ void splitGroupedRhsProgram(func::FuncOp fn, intentdsl::block::MatrixAccess &p,
         dqQz = spec->hasZeroView ? dqFn.getArgument(2) : Value(),
         dqWs = dqFn.getArgument(wsIdx);
 
-  bool isTriton = unit == "exits/triton";
-  bool isCutile = unit == "exits/cutile";
+  bool isCutile = caps.globalTransfer == MatrixTarget::GlobalTransfer::Rectangular;
   constexpr int64_t kFlatBlock = 1024;
   constexpr int64_t kTileK = 16, kTileN = 256;
-  bool useFlat1D = isTriton && flatSplitDequant;
+  bool useFlat1D = caps.flatSplitDequant;
   bool can2DRect =
       !useFlat1D && K % kTileK == 0 && N % kTileN == 0 && G % kTileK == 0 &&
       kTileN % packFactor == 0 && llvm::isPowerOf2_64(kTileN / packFactor);
@@ -476,8 +481,8 @@ void splitGroupedRhsProgram(func::FuncOp fn, intentdsl::block::MatrixAccess &p,
   if (!can2DRect)
     useFlat1D = true;
 
-  StringRef dialectName = fn.front().front().getName().getDialectNamespace();
-  Tiles dt(dqFn, "split_dequant", unit, dialectName, ValueRange{dqWs});
+  Tiles dt(dqFn, "split_dequant", "", "block", ValueRange{dqWs});
+  dt.blockFragments = true;
   dt.program->setAttr("block.dequant_extents", fb.getDenseI64ArrayAttr({K, N}));
   auto &db = dt.b;
   auto dlit = [&](int64_t n, Type type) {
@@ -498,7 +503,7 @@ void splitGroupedRhsProgram(func::FuncOp fn, intentdsl::block::MatrixAccess &p,
   };
   auto readPacked = [&](Value view, Value ptr, Value mask, bool evictLast) {
     Value raw = mask ? dt.read(view, ptr, mask) : dt.read(view, ptr);
-    if (evictLast && isTriton)
+    if (evictLast && caps.globalTransfer == MatrixTarget::GlobalTransfer::Descriptor)
       raw.getDefiningOp()->setAttr("eviction_policy",
                                    db.getStringAttr("evict_last"));
     if (dt.elem(raw.getType()).isInteger(32))
@@ -548,7 +553,7 @@ void splitGroupedRhsProgram(func::FuncOp fn, intentdsl::block::MatrixAccess &p,
     }
     Value scAddr = dt.address(dqSc, {gIdx, nIdx}, {0, 0});
     Value scVal = valid ? dt.read(dqSc, scAddr, valid) : dt.read(dqSc, scAddr);
-    if (isTriton)
+    if (caps.globalTransfer == MatrixTarget::GlobalTransfer::Descriptor)
       scVal.getDefiningOp()->setAttr("eviction_policy",
                                      db.getStringAttr("evict_last"));
     Value decoded = decodeGroupedRhsValues(db, loc, dt, wCode, zCode, scVal,
@@ -580,7 +585,7 @@ void splitGroupedRhsProgram(func::FuncOp fn, intentdsl::block::MatrixAccess &p,
       Type qwEl = cast<MemRefType>(dqQw.getType()).getElementType();
       qwCompact =
           dt.op("rect_read", {dqQw, pk, pn}, dt.shaped({kTileK, bnPack}, qwEl),
-                {db.getNamedAttr("allow_tma", db.getBoolAttr(permitTma))})
+                {db.getNamedAttr("allow_tma", db.getBoolAttr(caps.allowTensorMemory))})
               ->getResult(0);
       if (!qwEl.isInteger(32)) {
         Value u = dcast("arith.extui", qwCompact, db.getI32Type());
@@ -660,18 +665,19 @@ void splitGroupedRhsProgram(func::FuncOp fn, intentdsl::block::MatrixAccess &p,
   fn.setArgAttr(mainWsSlot, "block.strides", fb.getDenseI64ArrayAttr({N, 1}));
   Value mainWs = fn.getArgument(mainWsSlot);
 
-  Tiles tiles(fn, "matrix", unit);
+  Tiles tiles(fn, "matrix", "");
+  tiles.blockFragments = true;
   tiles.sourceDot = &p.dot;
   if (p.domain.hasAttr("block.split_library")) {
     tiles.program->setAttr("block.split_library", fb.getUnitAttr());
     fn->setAttr("block.library_gemm", fb.getUnitAttr());
     SmallVector<NamedAttribute, 1> implAttrs;
-    if (!libraryGemmImpl.empty())
+    if (!caps.libraryGemmImpl.empty())
       implAttrs.push_back(
-          fb.getNamedAttr("ci.implementation", fb.getStringAttr(libraryGemmImpl)));
+          fb.getNamedAttr("ci.implementation", fb.getStringAttr(caps.libraryGemmImpl)));
     tiles.op("library_gemm", {lhsArg, mainWs, outArg}, {}, implAttrs);
   } else {
-    matrixTiles(tiles, p, native, writeNative, mainWs);
+    matrixTiles(tiles, p, caps, mainWs);
   }
   tiles.op("end");
 
@@ -703,29 +709,88 @@ void splitGroupedRhsProgram(func::FuncOp fn, intentdsl::block::MatrixAccess &p,
   fn->setAttr("block.split_dequant", fb.getUnitAttr());
 }
 
-} // namespace
-void expandMatrixProgram(func::FuncOp fn, StringRef unit,
-                         ScaledPanelLowering scaled, MatrixPanelRead native,
-                         WindowPanelLowering window, MatrixPanelWrite write,
-                         bool flatRecordBitPlanes, bool flatSplitDequant,
-                         bool permitTma, StringRef libraryGemmImpl) {
-  auto &root = fn.front().front();
-  if (intentdsl::kir::matrixDomain(fn)) {
-    intentdsl::block::MatrixAccess p(fn);
-    if (p.domain.hasAttr("block.split_dequant")) {
-      splitGroupedRhsProgram(fn, p, unit, native, write, flatSplitDequant,
-                             permitTma, libraryGemmImpl);
-    } else {
-      Tiles tiles(fn, "matrix", unit);
-      tiles.sourceDot = &p.dot;
-      if (p.dot.getName().stripDialect() == "contract" || p.dot.getName().stripDialect()=="sparse_matrix")
-        matrixTiles(tiles, p, native, write);
-      else
-        encodedTiles(tiles, p, scaled, native, window, write,
-                     flatRecordBitPlanes);
-      tiles.op("end");
-    }
-    root.erase();
+void bindPackedViews(MatrixAccess &p, const MatrixTarget &caps) {
+  if (caps.scaledAccess != MatrixTarget::ScaledAccess::CompleteArrays ||
+      !p.dot.hasAttr("block.encoded_panel"))
+    return;
+  auto flat = p.dot.getAttrOfType<DenseI64ArrayAttr>("block.flat_groups");
+  if (!flat || flat.empty())
+    return;
+  int64_t k = p.shape[2];
+  if (isa<iblock::MatrixQuantContract>(p.dot)) {
+    if (!p.dot.hasAttr("block.packed_scale_interval"))
+      return;
+    k /= kir::quantFormatSpec(p.dot)->packFactor;
   }
+  Builder b(p.fn.getContext());
+  NamedAttrList views;
+  for (auto slot : flat.asArrayRef()) {
+    bool lhs = slot == p.slot(p.dot.getOperand(0));
+    views.set(std::to_string(slot),
+              b.getDenseI64ArrayAttr({lhs ? p.shape[0] : k,
+                                      lhs ? k : p.shape[1]}));
+  }
+  p.fn->setAttr("block.native_views", views.getDictionary(b.getContext()));
 }
+
+struct PlaceMatrix : OpRewritePattern<iblock::MatrixDomain> {
+  PlaceMatrix(MLIRContext *ctx, const MatrixTarget &caps)
+      : OpRewritePattern(ctx), caps(caps) {}
+
+  LogicalResult matchAndRewrite(iblock::MatrixDomain op,
+                                PatternRewriter &rewriter) const override {
+    auto fn = op->getParentOfType<func::FuncOp>();
+    MatrixAccess access(fn);
+    if (op->hasAttr("block.split_dequant")) {
+      splitGroupedRhsProgram(fn, access, caps);
+    } else {
+      bindPackedViews(access, caps);
+      Tiles tiles(fn, "matrix", "");
+      tiles.blockFragments = true;
+      tiles.sourceDot = &access.dot;
+      if (isa<iblock::MatrixContract, iblock::MatrixSparseMatrix>(access.dot))
+        matrixTiles(tiles, access, caps);
+      else
+        placeEncodedTiles(tiles, access, caps);
+      tiles.b.create<iblock::end>(tiles.loc);
+    }
+    if (caps.globalTransfer == MatrixTarget::GlobalTransfer::Descriptor)
+      stepDescriptorLoops(fn, iblock::MatrixDescRead::getOperationName());
+    fn.walk([&](scf::ForOp loop) {
+      if (!loop->hasAttr("block.pipeline_stages") ||
+          caps.globalTransfer != MatrixTarget::GlobalTransfer::Rectangular)
+        return;
+      loop.walk([&](iblock::MatrixRectRead read) {
+        read.setLatency(8);
+      });
+    });
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+  const MatrixTarget &caps;
+};
+} // namespace
 } // namespace intentdsl::block
+
+namespace CI_UNIT_NAMESPACE {
+void registerMatrixPrograms(compilerinfra::Unit &unit) {
+  using namespace compilerinfra;
+  using namespace mlir;
+  using namespace intentdsl::block;
+  unit.patterns.push_back(
+      {{"place-matrix", "block@normalized", PatternKind::Rewrite,
+        {intentdsl::iblock::MatrixDomain::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
+          auto *caps = p.services.get<MatrixTarget>();
+          if (caps && caps->globalTransfer != MatrixTarget::GlobalTransfer::None)
+            patterns.add<PlaceMatrix>(patterns.getContext(), *caps);
+        }, true, {},
+        [](DialectRegistry &registry) {
+          registry.insert<intentdsl::iblock::IblockDialect, arith::ArithDialect,
+                          scf::SCFDialect, math::MathDialect>();
+        }},
+       COMPILERINFRA_SOURCE});
+  registerMatrixTransferPatterns(unit);
+}
+} // namespace CI_UNIT_NAMESPACE

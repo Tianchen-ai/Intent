@@ -25,8 +25,6 @@ include "intentdsl/levels/algorithm/kir/ir/Ordered.td"
 defm Ordered : OrderedOwners<TileSource>;
 
 defm NativePanels : MatrixPanelLoop<TileSource>;
-include "intentdsl/levels/execution/block/ir/ScaleDispatch.td"
-defm Scale : ScaleDispatch<TileSource>;
 def MatrixEnd : Op<TileSource,"end",[Terminator]>;
 class TileInstruction<string mnemonic, list<Trait> traits = []> : Op<TileSource, mnemonic, traits>;
 include "intentdsl/levels/execution/block/ir/TileInstructions.td"

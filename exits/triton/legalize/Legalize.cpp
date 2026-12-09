@@ -1,7 +1,6 @@
 #include "../capabilities/Target.h"
 #include "intentdsl/levels/execution/block/ir/Access.h"
 #include "intentdsl/levels/execution/block/ir/MatrixAccess.h"
-#include "intentdsl/levels/execution/block/ir/ScaleDispatch.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/exits/triton/ir/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -13,12 +12,6 @@ using namespace mlir;
 bool tritonPanelPermitsTma(Operation *, func::FuncOp, bool);
 bool tritonPagePermitsTma(Operation *, func::FuncOp, bool);
 
-LogicalResult verifyMatrixExit(func::FuncOp fn,const compilerinfra::TargetProfile &profile){
-  auto cap = profile.services.get<intentdsl::itsrc::TritonTarget>();
-  if (!cap || fn->hasAttr("triton_src.tma") != cap->permitTma)
-    return fn.emitError("invalid Triton transfer capability");
-  return intentdsl::block::verifyScaleDispatch(fn, profile, "triton_src");
-}
 struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Legalize)
   bool tma = false;
@@ -29,12 +22,15 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   }
 
   void runOnOperation() final {
-    auto entryFn = *getOperation().getOps<func::FuncOp>().begin();
     if (tma)
-      entryFn->setAttr("triton_src.tma", UnitAttr::get(&getContext()));
+      for (auto f : getOperation().getOps<func::FuncOp>())
+        f->setAttr("triton_src.tma", UnitAttr::get(&getContext()));
     getOperation().walk<WalkOrder::PostOrder>([&](Operation *op) {
+      auto fn = op->getParentOfType<func::FuncOp>();
       if (op->getName().getDialectNamespace() != "block" ||
-          op->getName().getStringRef() == "block.philox_uniform")
+          op->getName().getStringRef() == "block.philox_uniform" ||
+          (fn && !fn.front().empty() &&
+           fn.front().front().getName().getStringRef() == "block.tile_program"))
         return;
       OpBuilder b(op);
       OperationState state(
@@ -42,7 +38,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       state.addOperands(op->getOperands());
       state.addTypes(op->getResultTypes());
       state.addAttributes(op->getAttrs());
-      auto fn = op->getParentOfType<func::FuncOp>();
       if (tritonPagePermitsTma(op, fn, tma))
         state.addAttribute("triton_src.page_tma", b.getUnitAttr());
       if (tritonPanelPermitsTma(op, fn, tma))

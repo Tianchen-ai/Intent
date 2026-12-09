@@ -1,10 +1,137 @@
 #include "intentdsl/levels/execution/block/ir/TileControl.h"
 #include "compilerinfra/Terminal.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "llvm/ADT/StringExtras.h"
 namespace intentdsl::block {
 using namespace mlir;
 using namespace compilerinfra;
+void stepDescriptorLoops(func::FuncOp fn, StringRef readOp) {
+  auto constInt = [](Value v) -> std::optional<int64_t> {
+    if (auto ci = v.getDefiningOp<arith::ConstantIndexOp>())
+      return ci.value();
+    if (auto c = v.getDefiningOp<arith::ConstantIntOp>())
+      return c.value();
+    return std::nullopt;
+  };
+  SmallVector<scf::ForOp> candidates;
+  fn.walk([&](scf::ForOp loop) { candidates.push_back(loop); });
+  for (scf::ForOp loop : candidates) {
+    auto lo = constInt(loop.getLowerBound());
+    auto hi = constInt(loop.getUpperBound());
+    auto st = constInt(loop.getStep());
+    if (!lo || !hi || !st || *lo != 0 || *st != 1 || *hi <= 1)
+      continue;
+    Value iv = loop.getInductionVar();
+    Value ivI64 = iv;
+    arith::IndexCastOp ivCast;
+    if (iv.getType().isIndex()) {
+      for (Operation *u : iv.getUsers()) {
+        if (auto ic = dyn_cast<arith::IndexCastOp>(u);
+            ic && ic.getType().isInteger(64) && !ivCast)
+          ivCast = ic;
+        else {
+          ivCast = nullptr;
+          break;
+        }
+      }
+      if (!ivCast)
+        continue;
+      ivI64 = ivCast.getResult();
+    } else if (!iv.getType().isInteger(64)) {
+      continue;
+    }
+
+    int64_t stride = 0;
+    bool ok = true;
+    unsigned descReadCount = 0;
+    SmallVector<arith::MulIOp, 4> strideMuls;
+    for (Operation &inst : loop.getBody()->without_terminator()) {
+      if (inst.getName().getStringRef() != readOp)
+        continue;
+      ++descReadCount;
+      for (Value off : inst.getOperands().drop_front()) {
+        auto mul = off.getDefiningOp<arith::MulIOp>();
+        if (!mul) {
+          if (off == ivI64)
+            ok = false;
+          continue;
+        }
+        std::optional<int64_t> factor;
+        if (mul.getLhs() == ivI64)
+          factor = constInt(mul.getRhs());
+        else if (mul.getRhs() == ivI64)
+          factor = constInt(mul.getLhs());
+        if (!factor)
+          continue;
+        if (*factor < 16 || !llvm::isPowerOf2_64(*factor) ||
+            (stride != 0 && stride != *factor)) {
+          ok = false;
+          break;
+        }
+        stride = *factor;
+      }
+      if (!ok)
+        break;
+    }
+    if (!ok || descReadCount == 0 || stride == 0 ||
+        *hi > INT32_MAX / stride)
+      continue;
+
+    for (Operation *u : ivI64.getUsers()) {
+      if (auto mul = dyn_cast<arith::MulIOp>(u)) {
+        std::optional<int64_t> f;
+        if (mul.getLhs() == ivI64)
+          f = constInt(mul.getRhs());
+        else if (mul.getRhs() == ivI64)
+          f = constInt(mul.getLhs());
+        if (f && *f == stride)
+          strideMuls.push_back(mul);
+      }
+    }
+
+    OpBuilder b(loop);
+    Location loc = loop.getLoc();
+    auto makeBound = [&](int64_t val) -> Value {
+      if (iv.getType().isIndex())
+        return b.create<arith::ConstantIndexOp>(loc, val);
+      return b.create<arith::ConstantIntOp>(loc, val, 64);
+    };
+    auto newLoop = b.create<scf::ForOp>(loc, makeBound(0),
+                                        makeBound(*hi * stride),
+                                        makeBound(stride), loop.getInitArgs());
+    newLoop->setAttrs(loop->getAttrs());
+    Block &oldBody = *loop.getBody();
+    Block &newBody = *newLoop.getBody();
+    b.setInsertionPointToStart(&newBody);
+    Value newIv = newLoop.getInductionVar();
+    Value newIvI64 =
+        newIv.getType().isIndex()
+            ? Value(b.create<arith::IndexCastOp>(loc, b.getI64Type(), newIv))
+            : newIv;
+
+    for (auto mul : strideMuls) {
+      mul.replaceAllUsesWith(newIvI64);
+      mul.erase();
+    }
+    if (ivCast && ivCast->use_empty())
+      ivCast.erase();
+    else if (!ivI64.use_empty()) {
+      Value panelIdx = b.create<arith::DivUIOp>(
+          loc, newIvI64, b.create<arith::ConstantIntOp>(loc, stride, 64));
+      ivI64.replaceAllUsesWith(panelIdx);
+      if (ivCast)
+        ivCast.erase();
+    }
+    for (auto [oldArg, newArg] :
+         llvm::zip(oldBody.getArguments().drop_front(),
+                   newBody.getArguments().drop_front()))
+      oldArg.replaceAllUsesWith(newArg);
+    newBody.getOperations().splice(newBody.end(), oldBody.getOperations());
+    loop.replaceAllUsesWith(newLoop.getResults());
+    loop.erase();
+  }
+}
 static bool carries(Operation *op, StringRef ns) {
   return isa<scf::ForOp, scf::IfOp, scf::WhileOp>(op) ||
          (op->getName().getDialectNamespace() == ns &&

@@ -8,7 +8,6 @@ struct ArrayIndices {
   unsigned bits;
   bool permitTma;
   bool scaledMma;
-  bool preferRectRowReads = false;
 };
 // This also validates profiles supplied directly through Compiler. A runtime
 // request for i32 is only a candidate until the bound byte pitches and the

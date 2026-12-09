@@ -27,7 +27,6 @@ capabilities(const llvm::json::Object &options) {
   indices->bits = *bits;
   indices->scaledMma=*architecture>=100;
   indices->permitTma = options.getBoolean("allow_tma").value_or(false);
-  indices->preferRectRowReads = true;
   int64_t warpSize = options.getInteger("warp_size").value_or(32);
   int64_t exchangeW = *architecture == 90 ? 64 : 32;
   int64_t residentEl = 256;
@@ -78,6 +77,9 @@ capabilities(const llvm::json::Object &options) {
       "exits/cutile", options,
       intentdsl::block::MatrixTarget::ScaledAccess::CompleteArrays,
       indices->scaledMma, intentdsl::cutile::matrixOperands.mixedMX);
+  matrix->globalTransfer =
+      intentdsl::block::MatrixTarget::GlobalTransfer::Rectangular;
+  matrix->allowTensorMemory = indices->permitTma;
   matrix->smMmaOpsPerNs = (*architecture == 90 ? 5200.0 : 1800.0);
   matrix->librarySmMmaOpsPerNs = (*architecture == 90 ? 5500.0 : 1700.0);
   if (*architecture == 90)
