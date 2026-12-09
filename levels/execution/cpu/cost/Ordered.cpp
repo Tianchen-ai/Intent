@@ -58,14 +58,14 @@ double stridedFoldBytes(mlir::scf::ForOp loop, mlir::Value owner,
 // in the batch. Each downstream matrix panel rounds that prefix to its tile.
 double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
                    mlir::Value owner, int64_t owners, int64_t batch,
-                   int64_t tile) {
+                   int64_t tile, bool upperBoundOnly = false) {
   using namespace mlir;
   auto loop = panel.record->getParentOfType<scf::ForOp>();
   auto guard = loop ? intentdsl::shared::guardedOwnerRange(loop)
                     : intentdsl::shared::OwnerGuardRange{};
   if (owners <= 0 || owners % batch || !llvm::isPowerOf2_64(tile) ||
       !llvm::isPowerOf2_64(batch) || guard.upper.value != owner ||
-      !guard.upper.inclusive || guard.lower.value)
+      !guard.upper.inclusive || (guard.lower.value && !upperBoundOnly))
     return panel.keys;
   // Sum ceil(min(j * batch, K) / tile) over complete query batches j.
   // Group equal rounded extents instead of scanning a potentially long axis.
@@ -86,7 +86,7 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
 } // namespace
 void ownerCost(Unit &u) {
   u.costModels.push_back(
-      {{"ordered-tasks", u.qualify("ordered-owners"), "13",
+      {{"ordered-tasks", u.qualify("ordered-owners"), "14",
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -167,14 +167,46 @@ void ownerCost(Unit &u) {
                           (cache.get("window") &&
                            cache.getAs<mlir::IntegerAttr>("window").getInt() >=
                                panel->keys));
-            double dots = double(n) * keySpan * (retained ? 1 : 2);
-            e.terms["score_dot_products"] = {dots, "count"};
-            double flop = 2. * dots * panel->depth;
             auto dot = shared ? intentdsl::cpu::orderedDotPanel(
                                     *o, *f, shared->axis, rm->packedOwners)
                               : std::nullopt;
             auto value = dot ? intentdsl::cpu::orderedValuePanel(*o, *f, *dot)
                              : std::nullopt;
+            auto fn = o->getParentOfType<mlir::func::FuncOp>();
+            bool online = value && !value->separate && batch <= rm->packedOwners &&
+                          shared->extent % batch == 0 &&
+                          (!cache || !cache.contains("engine")) &&
+                          fn->getAttrOfType<mlir::StringAttr>("kir.normalization") ==
+                              "online-eligible";
+            double scoreSpan = keySpan;
+            if (online) {
+              auto owner = o->getRegion(0).front().getArgument(shared->axis);
+              // The runtime lower bound can shorten the score traversal further.
+              // Its scalar value is unavailable at candidate selection.
+              scoreSpan = meanKeySpan(*panel, owner, shared->extent, batch, 1,
+                                      /*upperBoundOnly=*/true);
+              e.terms["online_score_span_upper_estimate"] = {scoreSpan, "count"};
+              // Masked value products still execute. Price the rescaling of
+              // the mass and each carried value once per authored key.
+              double rescale = double(n) * panel->keys * (1. + value->columns);
+              e.terms["online_rescale_work"] = {rescale, "FLOP"};
+              *e.timeNs += rescale / rateVal;
+              if (rm->vectorBits > 0 && rm->ownerRegisters > 0) {
+                auto lanes = std::max<int64_t>(1, rm->vectorBits / 32);
+                auto carry = batch * llvm::divideCeil(value->columns, lanes);
+                // Reserve two vector operands for the contraction and rescale.
+                auto spilled = std::max<int64_t>(0, carry + 2 - rm->ownerRegisters);
+                double bytes = 2. * sizeof(float) * lanes * spilled *
+                               n / batch * panel->keys;
+                auto privateBw = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns")
+                                     .value_or(bwVal);
+                e.terms["online_carry_spill_bytes"] = {bytes, "B"};
+                *e.timeNs += bytes / privateBw;
+              }
+            }
+            double dots = double(n) * scoreSpan * (retained || online ? 1 : 2);
+            e.terms["score_dot_products"] = {dots, "count"};
+            double flop = 2. * dots * panel->depth;
             unsigned operandBytes =
                 dot ? dot->element.getIntOrFloatBitWidth() / 8 : 0;
             // The vector rate includes all FP32 FMA lanes. Credit hardware
@@ -207,7 +239,8 @@ void ownerCost(Unit &u) {
             }
             if (shared) {
               if (value) {
-                double valueFlop = 2. * n * keySpan * value->columns;
+                double valueFlop =
+                    2. * n * (online ? panel->keys : keySpan) * value->columns;
                 e.terms["value_contraction_work"] = {valueFlop, "FLOP"};
                 bool matrixPV = cache && cache.contains("value_width");
                 *e.timeNs +=
@@ -377,7 +410,8 @@ void ownerCost(Unit &u) {
             auto bytes = shared->readBytes * trip * n / ownersPerLoad;
             // One of the two projections is replaced by a private FP32
             // store/load pair for the score of each owner.
-            if (together && cache.get("window")) {
+            if (together && cache.get("window") &&
+                !e.terms.count("online_rescale_work")) {
               double savedPerStep =
                   panel ? std::min(shared->readBytes, panel->readBytes)
                         : shared->readBytes * .5;
