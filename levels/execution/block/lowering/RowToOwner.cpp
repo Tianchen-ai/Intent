@@ -38,6 +38,10 @@ Value point(OpBuilder &b, Location loc, Value value, Value member,
             DenseMap<Value, Value> &points) {
   if (!isa<RankedTensorType>(value.getType()))
     return value;
+  // A shape-only cast does not change the member index. Peel it before
+  // extracting a value from a statically shaped carry.
+  while (auto cast = value.getDefiningOp<tensor::CastOp>())
+    value = cast.getSource();
   if (auto known = points.lookup(value))
     return known;
   auto generate = value.getDefiningOp<tensor::GenerateOp>();
@@ -490,15 +494,13 @@ struct ColumnSum : OpConversionPattern<iblock::Dialect_ColumnSum> {
     if (!space || src.getRank() != 2 || !space.getAxes().empty())
       return rw.notifyMatchFailure(op, "expected one owner for the column sum");
     Location loc = op.getLoc();
-    if (!op.getCounts().hasOneUse())
-      return rw.notifyMatchFailure(op, "column sums need a bound output view");
-    auto view = dyn_cast<iblock::write>(*op.getCounts().getUsers().begin());
-    if (!view)
-      return rw.notifyMatchFailure(op, "column sums need a bound output view");
     auto width = space->getAttrOfType<IntegerAttr>("block.row_projection").getInt();
     auto type = RankedTensorType::get({width}, rw.getI32Type());
     Value zero = rw.create<arith::ConstantIntOp>(loc, 0, 32);
-    Value seed = rw.create<iblock::OrderedLaneSplat>(loc, type, zero, view.getView(), 0);
+    // The source's column axis determines the carry shape, including when
+    // the result is cast before it reaches a store.
+    Value seed = rw.create<iblock::OrderedLaneSplat>(
+        loc, type, zero, adaptor.getSource(), 1);
     Value lo = rw.create<arith::ConstantIndexOp>(loc, 0);
     Value hi = rw.createOrFold<memref::DimOp>(loc, adaptor.getSource(), 0);
     Value step = rw.create<arith::ConstantIndexOp>(loc, 1);

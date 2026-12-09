@@ -503,8 +503,19 @@ def test_private_counts_require_full_partitions(backend):
             through=node + "@formed",
         )
 
-    assert node + ".count_keys" in form(3)
-    assert node + ".owner_space" in form(2)
+    partial, full = form(3), form(2)
+    assert node + ".owner_space" in full
+    if backend in ("triton", "cutile"):
+        # Full partitions own a single bin and carry one private counter.
+        # A partial partition owns the whole row and masks its vector
+        # updates at the input extent, including the last partition.
+        assert 'axes = array<i64: 1, 0>' in full
+        assert "iter_args" in full and "-> (i32)" in full
+        assert 'axes = array<i64: 0>' in partial
+        assert "iter_args" in partial and "-> (tensor<5xi32>)" in partial
+        assert "arith.cmpi slt" in partial and '"block.slice_write"' in partial
+    else:
+        assert node + ".count_keys" in partial
 
 
 @pytest.mark.parametrize("backend", EXITS)

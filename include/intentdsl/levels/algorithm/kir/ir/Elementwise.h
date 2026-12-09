@@ -19,7 +19,7 @@ mlir::LogicalResult verifyPanelProgram(mlir::func::FuncOp,
 void useCarryStorage(mlir::OpPassManager &, const CallFacts &);
 void lowerPanelOwners(mlir::OpPassManager &, llvm::StringRef, const CallFacts *,
                       bool integerNarrowCarry = false, int64_t residentMembers = 0,
-                      int64_t foldMembers = 0);
+                      int64_t foldMembers = 0, bool selectIndexed = true);
 struct MatrixFeatures {
   bool scaledE5M2 = false;
   bool sparsePanels = false;

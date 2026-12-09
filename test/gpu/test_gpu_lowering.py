@@ -687,21 +687,22 @@ def test_radix_pow2_l1scatter_qknr_and_index_add(exit_name):
 
 
 
-def test_triton_tuner():
+def test_triton_tuner(tmp_path, monkeypatch):
     """The chosen row minimizes the median of nine timing samples per candidate."""
     from statistics import median
     import examples
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
+    monkeypatch.setenv("INTENT_CACHE_DIR", str(tmp_path))
     device = torch.device("cuda")
-    gen = torch.Generator(device=device).manual_seed(73)
     library = _require_library()
-    kernel = I.jit(examples.layer_norm, backend="triton", library=library)
-    x = torch.randn((64,1024),generator=gen,device=device)
-    gain = torch.ones(1024,device=device)
-    offset = torch.zeros_like(gain)
-    call = kernel.prepare(x, gain, offset, 1/1024, 1e-5)
+    # Attention's Tensor Core schedule exposes launch candidates for timing.
+    kernel = I.jit(examples.attention, backend="triton", library=library)
+    q = torch.zeros((2, 8, 256, 64), device=device, dtype=torch.bfloat16)
+    k = torch.zeros((2, 2, 256, 64), device=device, dtype=q.dtype)
+    v = torch.zeros_like(k)
+    call = kernel.prepare(q, k, v, 0.125)
     call.launch()
     torch.cuda.synchronize(device)
     rep = call.tuning_report()
@@ -714,10 +715,10 @@ def test_triton_tuner():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         call.enqueue()
-    x.fill_(1)
+    v.fill_(1)
     graph.replay()
     torch.cuda.synchronize(device)
-    torch.testing.assert_close(call.result(), torch.zeros_like(x))
+    torch.testing.assert_close(call.result(), torch.ones_like(q))
 
 
 @pytest.mark.parametrize("backend", ["triton","cutile","weft","mojo","bangc"])

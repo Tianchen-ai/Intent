@@ -50,6 +50,25 @@ struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
   }
 };
 
+struct ProjectIndexedRows
+    : PassWrapper<ProjectIndexedRows, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ProjectIndexedRows)
+  intentdsl::CallFacts facts;
+  explicit ProjectIndexedRows(const intentdsl::CallFacts &facts) : facts(facts) {}
+
+  void runOnOperation() final {
+    auto fn = getOperation();
+    if (!fn->hasAttr("kir.structured"))
+      return;
+    // Only produce the row input of rows-to-owners here. Panel SCF and
+    // contractions are still the input to owner selection at block@formed.
+    for (auto &op : fn.front().without_terminator())
+      if (op.getName().getStringRef() == "kir.forall" &&
+          intentdsl::kir::selectIndexedRows(fn, &op, "block", &facts))
+        return;
+  }
+};
+
 void lowerOwners(OpPassManager &pm, const TargetProfile &profile) {
   auto *machine = profile.services.get<intentdsl::block::OwnerMachine>();
   int64_t resident = machine ? machine->residentElements : 0;
@@ -69,7 +88,7 @@ void lowerOwners(OpPassManager &pm, const TargetProfile &profile) {
                      : 0;
   intentdsl::kir::lowerPanelOwners(
       pm, "block", profile.services.get<intentdsl::CallFacts>(), false,
-      resident, fold);
+      resident, fold, profile.name != "triton" && profile.name != "cutile");
 }
 } // namespace
 void registerCost(Unit &);
@@ -259,7 +278,9 @@ void bind(Unit &unit) {
       {{"form-panel-input", "block@panels",
         [](OpPassManager &pm, const TargetProfile &profile) {
           if (profile.name == "triton" || profile.name == "cutile")
-            lowerOwners(pm, profile);
+            if (auto *facts = profile.services.get<intentdsl::CallFacts>())
+              pm.addNestedPass<func::FuncOp>(
+                  std::make_unique<ProjectIndexedRows>(*facts));
           return llvm::Error::success();
         }, {unit.qualify("carry-storage")}}, COMPILERINFRA_SOURCE});
   registerOwnerCandidates(unit);

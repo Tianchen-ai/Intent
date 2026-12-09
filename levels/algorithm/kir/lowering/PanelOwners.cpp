@@ -3079,10 +3079,12 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
   bool integerNarrowCarry;
   int64_t residentMembers;
   int64_t foldMembers;
+  bool selectIndexed;
   PanelOwners(StringRef d, const CallFacts *f, bool integerNarrowCarry,
-              int64_t residentMembers, int64_t foldMembers)
+              int64_t residentMembers, int64_t foldMembers, bool selectIndexed)
       : dialect(d), integerNarrowCarry(integerNarrowCarry),
-        residentMembers(residentMembers), foldMembers(foldMembers) {
+        residentMembers(residentMembers), foldMembers(foldMembers),
+        selectIndexed(selectIndexed) {
     if (f)
       facts = *f;
   }
@@ -4881,7 +4883,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           continue;
         }
         if (parallel) {
-          if (!selectIndexedRows(fn, parallel, dialect, facts ? &*facts : nullptr) &&
+          if (!(selectIndexed &&
+                selectIndexedRows(fn, parallel, dialect, facts ? &*facts : nullptr)) &&
               failed(forall(fn, partitionIndirectStore(parallel))))
             return signalPassFailure();
           continue;
@@ -4950,8 +4953,10 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
 } // namespace
 void lowerPanelOwners(OpPassManager &pm, StringRef dialect,
                       const CallFacts *facts, bool integerNarrowCarry,
-                      int64_t residentMembers, int64_t foldMembers) {
+                      int64_t residentMembers, int64_t foldMembers,
+                      bool selectIndexed) {
   pm.addPass(std::make_unique<PanelOwners>(dialect, facts, integerNarrowCarry,
-                                           residentMembers, foldMembers));
+                                           residentMembers, foldMembers,
+                                           selectIndexed));
 }
 } // namespace intentdsl::kir
