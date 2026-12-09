@@ -226,12 +226,20 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
     auto extent = (*shape)[axes[axis]].getAsInteger();
     if (!extent || *extent < 2)
       return {};
+    auto batch = space->getAttrOfType<IntegerAttr>("cpu.owner_batch");
+    int64_t alignedBatch =
+        batch && batch.getInt() > 1 && *extent % batch.getInt() == 0
+            ? batch.getInt()
+            : 0;
+    auto sameBound = [&](Value v) {
+      return sameInterval(v, h, Value{}, alignedBatch);
+    };
     if (!simpleWrites) {
       bool badBounds =
           body.walk([&](scf::ForOp loop) {
-                return (sameInterval(loop.getLowerBound(), h, Value{}) &&
-                        sameInterval(loop.getUpperBound(), h, Value{}) &&
-                        sameInterval(loop.getStep(), h, Value{}))
+                return (sameBound(loop.getLowerBound()) &&
+                        sameBound(loop.getUpperBound()) &&
+                        sameBound(loop.getStep()))
                            ? WalkResult::advance()
                            : WalkResult::interrupt();
               })
@@ -276,9 +284,9 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
     }
     double bytes = 0;
     for (auto loop : body.getOps<scf::ForOp>()) {
-      if (!sameInterval(loop.getLowerBound(), h, quotient) ||
-          !sameInterval(loop.getUpperBound(), h, quotient) ||
-          !sameInterval(loop.getStep(), h, quotient)) {
+      if (!sameInterval(loop.getLowerBound(), h, quotient, alignedBatch) ||
+          !sameInterval(loop.getUpperBound(), h, quotient, alignedBatch) ||
+          !sameInterval(loop.getStep(), h, quotient, alignedBatch)) {
         bytes = 0;
         break;
       }
@@ -289,7 +297,9 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
         if (quotient && !llvm::is_contained(cs, quotient))
           continue;
         if (!llvm::all_of(
-                cs, [&](Value v) { return sameInterval(v, h, quotient); }))
+                cs, [&](Value v) {
+                  return sameInterval(v, h, quotient, alignedBatch);
+                }))
           continue;
         auto *s = facts.shapeOf(read.getOperand(0));
         if (!s)
@@ -318,9 +328,9 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
         return false;
       };
       for (auto loop : body.getOps<scf::ForOp>()) {
-        if (!sameInterval(loop.getLowerBound(), h, Value{}) ||
-            !sameInterval(loop.getUpperBound(), h, Value{}) ||
-            !sameInterval(loop.getStep(), h, Value{})) {
+        if (!sameBound(loop.getLowerBound()) ||
+            !sameBound(loop.getUpperBound()) ||
+            !sameBound(loop.getStep())) {
           bytes = 0;
           break;
         }
@@ -398,7 +408,8 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
   for (auto d : body.getOps<arith::FloorDivSIOp>()) {
     auto h = dyn_cast<BlockArgument>(d.getLhs());
     auto group = d.getRhs().getDefiningOp<arith::ConstantIndexOp>();
-    if (!h || h.getOwner() != &body || !group || group.value() < 2)
+    if (!h || h.getOwner() != &body || !group || group.value() < 2 ||
+        d->hasAttr("cpu.owner_group_quotient"))
       continue;
     if (auto cand = evaluateCandidate(h, group.value(), d.getResult())) {
       double sc = scoreOf(*cand);

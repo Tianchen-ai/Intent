@@ -686,6 +686,34 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
     }
     rw.create<scf::YieldOp>(loc, nextValues);
 
+    if (lanes.maskedScalarRange && peakMask &&
+        !range.lower.value && !range.upper.value) {
+      SmallVector<ScalarMaskedProduct> products;
+      bool covered = llvm::all_of(llvm::enumerate(terms), [&](auto entry) {
+        unsigned i = entry.index();
+        Value term = entry.value();
+        auto mask = projectPresence(term, proof).source.getDefiningOp<arith::SelectOp>();
+        if (!mask)
+          return false;
+        auto mul = term.getDefiningOp<arith::MulFOp>();
+        Value weight = mul ? proof.input(term) : term;
+        for (Value v = weight; v; v = proof.input(v)) {
+          if (v == mask.getResult()) {
+            if (mul)
+              products.push_back({i + 1, mul.getLhs() == weight ? 0u : 1u});
+            return true;
+          }
+          Operation *op = v.getDefiningOp();
+          if (!op || !(isa<arith::ExtFOp, arith::TruncFOp>(op) ||
+                       laneKind(lanes, op) == OnlineLanes::Broadcast))
+            return false;
+        }
+        return false;
+      });
+      if (covered)
+        (*lanes.maskedScalarRange)(loop, products);
+    }
+
     rw.setInsertionPointAfter(loop);
     Value allNegInf = empty(loop.getResult(0));
     SmallVector<Value> outputs;

@@ -8,6 +8,13 @@ struct PresenceProjection {
   unsigned broadcastAxis = 0;
 };
 
+struct ScalarMaskedProduct {
+  unsigned carry;
+  unsigned weightOperand;
+};
+using MaskedScalarRange = llvm::function_ref<void(
+    mlir::scf::ForOp, llvm::ArrayRef<ScalarMaskedProduct>)>;
+
 // Shape operations supplied by the execution layer. A scalar pair needs no
 // fragment operations. The proof and SCF recurrence are independent of them.
 struct OnlineLanes {
@@ -25,6 +32,7 @@ struct OnlineLanes {
   bool scalarWeights = false;
   // A synthesized guard around originally unconditional score producers.
   llvm::StringRef scalarScoreGuardMarker;
+  const MaskedScalarRange *maskedScalarRange = nullptr;
 };
 
 mlir::LogicalResult fuseOnlineOwnerStrips(mlir::Operation &, const OnlineLanes &,

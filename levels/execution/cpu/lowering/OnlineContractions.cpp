@@ -26,26 +26,99 @@ using namespace mlir;
 namespace {
 constexpr StringLiteral scoreGuardMarker = "cpu.scalar_score_guard";
 
-// The recurrence must still visit masked value products (zero times a
-// non-finite input can be observable). Restrict just the scores to the
-// union of the aligned owner's ranges. Keep the author's mask per owner.
+using MaskedProducts =
+    DenseMap<Operation *, SmallVector<shared::ScalarMaskedProduct>>;
+
+// Outside the envelope every owner's weight is zero. Accumulate the
+// original zero products in a separate, owner-invariant traversal so Inf
+// and NaN in those operands still poison the corresponding output lane.
+bool narrowMaskedLoop(OrderedOwnerSpace space, const OwnerReuse &reuse,
+                      scf::ForOp loop, Value lower, Value upper,
+                      ArrayRef<shared::ScalarMaskedProduct> products) {
+  struct Residual {
+    unsigned carry;
+    Value operand;
+    OrderedSliceRead read;
+    arith::ExtFOp extend;
+    arith::FastMathFlags flags;
+  };
+  SmallVector<Residual> residuals;
+  for (auto product : products) {
+    auto update = loop.getBody()->getTerminator()->getOperand(product.carry)
+                      .getDefiningOp<arith::AddFOp>();
+    auto mul = update.getRhs().getDefiningOp<arith::MulFOp>();
+    Value operand = mul->getOperand(1 - product.weightOperand);
+    auto extend = operand.getDefiningOp<arith::ExtFOp>();
+    auto read = (extend ? extend.getIn() : operand).getDefiningOp<OrderedSliceRead>();
+    if (!read || read->getBlock() != loop.getBody() ||
+        !invariantOwnerValue(operand, *space, reuse) ||
+        llvm::any_of(read.getIndices(), [&](Value index) {
+          return index != loop.getInductionVar() &&
+                 !loop.isDefinedOutsideOfLoop(index);
+        }))
+      return false;
+    residuals.push_back({product.carry, operand, read, extend, mul.getFastmath()});
+  }
+  Value first = loop.getLowerBound(), end = loop.getUpperBound();
+  loop.setLowerBound(lower);
+  loop.setUpperBound(upper);
+  IRRewriter b(space.getContext());
+  b.setInsertionPoint(loop);
+  Location loc = loop.getLoc();
+  auto emit = [&](Value first, Value end, Value initial, const Residual &term) {
+    auto tail = b.create<scf::ForOp>(
+        loc, first, end, loop.getStep(), ValueRange{initial},
+        [&](OpBuilder &body, Location at, Value iv, ValueRange carry) {
+          IRMapping map;
+          map.map(loop.getInductionVar(), iv);
+          body.clone(*term.read, map);
+          if (term.extend)
+            body.clone(*term.extend, map);
+          Value seed = loop.getInitArgs()[term.carry];
+          Value product = body.create<arith::MulFOp>(
+              at, seed, map.lookup(term.operand), term.flags);
+          Value sum = body.create<arith::AddFOp>(at, carry.front(), product);
+          body.create<scf::YieldOp>(at, sum);
+        });
+    return tail.getResult(0);
+  };
+  for (const Residual &term : residuals) {
+    Value seed = loop.getInitArgs()[term.carry];
+    Value prefix = emit(first, lower, seed, term);
+    Value outside = emit(upper, end, prefix, term);
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointAfter(loop);
+    Value inside = loop.getResult(term.carry);
+    auto sum = b.create<arith::AddFOp>(loc, inside, outside);
+    b.replaceAllUsesExcept(inside, sum, sum);
+  }
+  return true;
+}
+
+// Project the scalar guard across aligned owners. Each owner keeps its
+// point predicate even when the group shares the traversal or score reads.
 void groupScoreGuards(OrderedOwnerSpace space, const OwnerReuse &reuse,
-                      int64_t batch) {
+                      int64_t batch, const MaskedProducts &masked) {
   BlockArgument owner = space->getRegion(0).front().getArgument(reuse.axis);
+  SmallVector<scf::IfOp> guards;
   space.walk([&](scf::IfOp guard) {
-    if (!guard->removeAttr(scoreGuardMarker) || batch < 2 || reuse.extent % batch)
-      return;
+    if (guard->removeAttr(scoreGuardMarker))
+      guards.push_back(guard);
+  });
+  if (batch < 2 || reuse.extent % batch)
+    return;
+  for (scf::IfOp guard : guards) {
     auto loop = dyn_cast<scf::ForOp>(guard->getParentOp());
     if (!loop || getConstantIntValue(loop.getStep()) != 1)
-      return;
+      continue;
     auto range = shared::guardedPredicateRange(guard.getCondition(), loop);
     if (!range.lower.value && !range.upper.value)
-      return;
+      continue;
     if (llvm::none_of(guard.thenBlock()->getOps<OrderedSliceRead>(),
                       [&](OrderedSliceRead read) {
                         return invariantOwnerValue(read.getResult(), *space, reuse);
                       }))
-      return;
+      continue;
 
     OpBuilder b(loop);
     Location loc = guard.getLoc();
@@ -63,7 +136,7 @@ void groupScoreGuards(OrderedOwnerSpace space, const OwnerReuse &reuse,
     if (!collect(collect, range.lower.value) ||
         !collect(collect, range.upper.value) ||
         (slice.empty() && range.lower.value != owner && range.upper.value != owner))
-      return;
+      continue;
 
     Value width = b.create<arith::ConstantIndexOp>(loc, batch);
     Value ordinal = b.create<arith::FloorDivSIOp>(loc, owner, width);
@@ -91,6 +164,23 @@ void groupScoreGuards(OrderedOwnerSpace space, const OwnerReuse &reuse,
     }
     auto [lower, upper] = shared::clampOwnerRange(
         b, loc, loop.getLowerBound(), loop.getUpperBound(), envelope);
+    if (auto it = masked.find(loop); it != masked.end()) {
+      Value end = b.create<arith::MaxSIOp>(loc, loop.getLowerBound(),
+                                          loop.getUpperBound());
+      Value first = b.create<arith::MinSIOp>(loc, lower, end);
+      Value last = b.create<arith::MaxSIOp>(loc, first, upper);
+      if (narrowMaskedLoop(space, reuse, loop, first, last, it->second)) {
+        IRRewriter rw(space.getContext());
+        Value score = guard.thenYield().getOperand(0);
+        Value absent = guard.elseYield().getOperand(0);
+        Value condition = guard.getCondition();
+        rw.eraseOp(guard.thenYield());
+        rw.inlineBlockBefore(guard.thenBlock(), guard);
+        rw.setInsertionPoint(guard);
+        rw.replaceOpWithNewOp<arith::SelectOp>(guard, condition, score, absent);
+        continue;
+      }
+    }
     b.setInsertionPoint(guard);
     Value point = loop.getInductionVar();
     Value atLeast = b.create<arith::CmpIOp>(
@@ -104,7 +194,7 @@ void groupScoreGuards(OrderedOwnerSpace space, const OwnerReuse &reuse,
     Value score = b.create<arith::SelectOp>(loc, mask, yield.getOperand(0),
                                            guard.elseYield().getOperand(0));
     yield->setOperand(0, score);
-  });
+  }
 }
 
 shared::OnlineLanes::Kind laneKind(Operation *op) {
@@ -233,7 +323,16 @@ struct OnlineContractions
               scoreUses.emplace_back(op, name, attr);
         });
         bool changed = false;
-        if (failed(shared::fuseOnlineOwnerStrips(*space, lanes, {}, &changed)))
+        MaskedProducts masked;
+        auto record =
+            [&](scf::ForOp loop, ArrayRef<shared::ScalarMaskedProduct> products) {
+              auto &stored = masked[loop];
+              llvm::append_range(stored, products);
+            };
+        shared::MaskedScalarRange recordMaskedProducts(record);
+        auto scalarLanes = lanes;
+        scalarLanes.maskedScalarRange = &recordMaskedProducts;
+        if (failed(shared::fuseOnlineOwnerStrips(*space, scalarLanes, {}, &changed)))
           return WalkResult::interrupt();
         if (!changed) {
           for (auto &[op, name, attr] : scoreUses)
@@ -252,7 +351,7 @@ struct OnlineContractions
           }
         }
         if (reuse && batch)
-          groupScoreGuards(space, *reuse, batch.getInt());
+          groupScoreGuards(space, *reuse, batch.getInt(), masked);
         else
           space.walk([](scf::IfOp guard) { guard->removeAttr(scoreGuardMarker); });
         if (auto geometry = orderedGeometry(*space, profile))
