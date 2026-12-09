@@ -10,9 +10,7 @@ int64_t packedScoreDepth(const compilerinfra::TargetProfile &, int64_t rows,
                          int64_t columns, int64_t depth, int64_t registerDepth);
 mlir::LogicalResult bindWeftMemberStores(mlir::Operation &task, bool rvv,
                                          bool assign);
-mlir::LogicalResult lowerWeftOrdered(mlir::func::FuncOp fn,
-                                     const intentdsl::CallFacts &facts,
-                                     bool rvv, const compilerinfra::TargetProfile &);
+void registerOwnerTaskPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 mlir::LogicalResult realizeOrderedContractions(
     mlir::Operation &, const compilerinfra::TargetProfile &);
 void scanInvocationValues(mlir::Operation &owners, mlir::Operation &call,

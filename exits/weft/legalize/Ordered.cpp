@@ -1,6 +1,7 @@
 #include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
 #include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "Ordered.h"
+#include "Matrix.h"
 #include "../ir/WeftTypes.h"
 #include "Arithmetic.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -2565,17 +2566,16 @@ LogicalResult lowerProductFold(OrderedLowerer &l, Block &body,
 }
 } // namespace
 
-LogicalResult lowerWeftOrdered(func::FuncOp fn,
+static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
                                const intentdsl::CallFacts &facts, bool rvv,
                                const compilerinfra::TargetProfile &profile) {
-  auto &task = fn.front().front();
+  auto fn = task.getParentOfType<func::FuncOp>();
   auto &space = task.getRegion(0).front().front();
   auto privateColumns =
       space.getAttrOfType<DenseI64ArrayAttr>("cpu.private_columns");
   if (privateColumns && failed(bindWeftMemberStores(task, rvv, true)))
     return failure();
   Location loc = fn.getLoc();
-  OpBuilder b(&task);
 
   auto abiAttr = fn->getAttrOfType<StringAttr>("kir.abi");
   auto parsedAbi = llvm::json::parse(abiAttr.getValue());
@@ -3720,13 +3720,54 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   }
   if (refreshedAccess)
     tk->setAttr("arg_access", b.getArrayAttr(argAccess));
-  SmallVector<Operation *> toErase;
-  for (Operation &op : fn.front())
-    if (&op != prog && op.getName().getStringRef() != "func.return")
-      toErase.push_back(&op);
-  for (Operation *op : llvm::reverse(toErase))
-    op->erase();
   return success();
+}
+
+namespace {
+struct RealizeOwnerTask : RewritePattern {
+  RealizeOwnerTask(MLIRContext *ctx, const TargetProfile &profile)
+      : RewritePattern("cpu.owner_task", 1, ctx), profile(profile) {}
+
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rw) const override {
+    auto *facts = profile.services.get<intentdsl::CallFacts>();
+    auto *record = profile.services.get<RecordFields>();
+    if (!facts || !record)
+      return rw.notifyMatchFailure(op, "missing Weft call facts or target record");
+    // Panel legalization runs its own pattern driver while building the
+    // program. Publish the completed program after its internal rewrites.
+    OpBuilder build(op);
+    if (failed(lowerWeftOrdered(*op, build, *facts, record->grouped, profile))) {
+      if (auto *program = op->getPrevNode();
+          program && program->getName().getStringRef() == "weft_host.owner_program")
+        program->erase();
+      return failure();
+    }
+    rw.getListener()->notifyOperationInserted(op->getPrevNode(), {});
+    intentdsl::cpu::narrowMaterializedAddresses(op->getParentOfType<ModuleOp>());
+    rw.setInsertionPoint(op);
+    auto done = rw.create<arith::ConstantIndexOp>(op->getLoc(), 0);
+    done->setAttr("cpu.synchronous_completion", rw.getUnitAttr());
+    rw.replaceOp(op, done.getResult());
+    return success();
+  }
+
+  const TargetProfile &profile;
+};
+} // namespace
+
+void registerOwnerTaskPatterns(Unit &unit, DialectGate &gate) {
+  gate.illegalOps.insert("cpu.owner_task");
+  gate.illegalOps.insert("cpu.join");
+  unit.patterns.push_back(
+      {{"owner-task", "weft@realized", PatternKind::Rewrite,
+        {"cpu.owner_task", "cpu.join"},
+        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
+          patterns.add<RealizeOwnerTask>(patterns.getContext(), profile);
+          patterns.add<intentdsl::cpu::JoinSynchronousTask>(patterns.getContext());
+        }, true, {},
+        [](DialectRegistry &r) {
+          r.insert<intentdsl::wefthost::WeftHostDialect, arith::ArithDialect>();
+        }}, COMPILERINFRA_SOURCE});
 }
 
 bool hasWeftOwnerProgram(ModuleOp m) {

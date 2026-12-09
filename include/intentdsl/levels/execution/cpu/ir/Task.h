@@ -1,7 +1,24 @@
 #pragma once
 #include "compilerinfra/Assembly.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/PatternMatch.h"
 namespace intentdsl::cpu {
+// Owner exits execute their launch and implicit barrier in a synchronous host
+// program. A join on the completed launch has no remaining work to schedule.
+struct JoinSynchronousTask : mlir::RewritePattern {
+  explicit JoinSynchronousTask(mlir::MLIRContext *context)
+      : RewritePattern("cpu.join", 1, context) {}
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::Operation *op, mlir::PatternRewriter &rw) const override {
+    auto *completion = op->getOperand(0).getDefiningOp();
+    if (!completion || !completion->hasAttr("cpu.synchronous_completion"))
+      return rw.notifyMatchFailure(op, "task's synchronous launch is not materialized");
+    rw.eraseOp(op);
+    return mlir::success();
+  }
+};
+
 inline bool isTaskPrivateBuffer(mlir::Value value) {
   auto *def = value.getDefiningOp();
   return def && def->hasAttr("cpu.task_private");

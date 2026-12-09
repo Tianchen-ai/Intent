@@ -390,10 +390,7 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
         return;
       }
     } else if (intentdsl::cpu::ownerTask(f)) {
-      if (failed(lowerWeftOrdered(f, facts, record.grouped, profile))) {
-        signalPassFailure();
-        return;
-      }
+      return;
     } else {
       f.emitError("expected an owner or matrix task for Weft");
       return signalPassFailure();

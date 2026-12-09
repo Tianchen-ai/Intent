@@ -12,12 +12,13 @@ namespace CI_UNIT_NAMESPACE {
 void registerVectorPatterns(Unit &, DialectGate &);
 void registerControlPatterns(Unit &, DialectGate &);
 void registerEmptySuitePattern(Unit &, DialectGate &);
+void registerOwnerTaskPatterns(Unit &, DialectGate &);
 void dialect(DialectRegistry &);
 TerminalPrinter mojoMatrixPrinter();
 void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &, int64_t);
 void publishABI(OpPassManager &);
 LogicalResult verifyLoops(ModuleOp, const TargetProfile &, bool callable);
-void realize(OpPassManager &, int64_t, const intentdsl::CallFacts &);
+void realizeMatrix(OpPassManager &);
 namespace {
 std::string probeHostMojoCalibration() {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -199,11 +200,8 @@ void bind(Unit &u) {
               intentdsl::cpu::addNativeVectorLowering(pm, caps->vectorBits);
             if (phase == "callable")
               publishABI(pm);
-            if (phase == "realized") {
-              if (caps)
-                realize(pm, caps->vectorBits,
-                        *p.services.get<intentdsl::CallFacts>());
-            }
+            if (phase == "realized" && caps)
+              realizeMatrix(pm);
             return llvm::Error::success();
           },
           [phase](ModuleOp m, const TargetProfile &p) {
@@ -214,6 +212,7 @@ void bind(Unit &u) {
          COMPILERINFRA_SOURCE});
   registerVectorPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerControlPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
+  registerOwnerTaskPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerEmptySuitePattern(u, u.boundaries.back().value.gate);
   ExitImplementation exit;
   exit.terminal = mojoMatrixPrinter();

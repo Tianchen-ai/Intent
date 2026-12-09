@@ -1,4 +1,3 @@
-#include "MemberAccess.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
@@ -12,7 +11,6 @@ using namespace mlir;
 #include "NaturalExp.h"
 namespace CI_UNIT_NAMESPACE {
 LogicalResult lowerMojoMatrix(func::FuncOp);
-LogicalResult lowerMojoOrdered(func::FuncOp, int64_t, const intentdsl::CallFacts &);
 void dialect(DialectRegistry &r) {
   r.insert<intentdsl::rowmojo::RowMojoDialect, mlir::arith::ArithDialect,
            mlir::math::MathDialect, mlir::scf::SCFDialect>();
@@ -20,10 +18,6 @@ void dialect(DialectRegistry &r) {
 namespace {
 struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Realize)
-  int64_t lanes;
-  intentdsl::CallFacts facts;
-  Realize(int64_t lanes, const intentdsl::CallFacts &f)
-      : lanes(lanes), facts(f) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<intentdsl::rowmojo::RowMojoDialect, arith::ArithDialect,
                     math::MathDialect, scf::SCFDialect>();
@@ -32,23 +26,15 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
   void runOnOperation() final {
     auto &first =
         (*getOperation().getOps<func::FuncOp>().begin()).front().front();
-    if (first.getName().getStringRef() == "cpu.owner_task") {
-      auto fn = first.getParentOfType<func::FuncOp>();
-      if (failed(memberAccesses(fn, true)) ||
-          failed(lowerMojoOrdered(fn, lanes, facts))) {
-        signalPassFailure();
-      } else {
-        bindNaturalExp(fn);
-        intentdsl::cpu::narrowMaterializedAddresses(getOperation());
-      }
+    if (first.getName().getStringRef() == "cpu.owner_task")
       return;
-    }
     if (intentdsl::cpu::findMatrixTask(first.getParentOfType<func::FuncOp>())) {
       auto fn = first.getParentOfType<func::FuncOp>();
       if (failed(lowerMojoMatrix(fn))) {
         signalPassFailure();
       } else {
-        bindNaturalExp(fn);
+        IRRewriter rewriter(&getContext());
+        bindNaturalExp(fn.front().front(), rewriter);
         intentdsl::cpu::narrowMaterializedAddresses(getOperation());
       }
       return;
@@ -58,7 +44,7 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
   }
 };
 } // namespace
-void realize(OpPassManager &pm, int64_t lanes, const intentdsl::CallFacts &f) {
-  pm.addPass(std::make_unique<Realize>(lanes, f));
+void realizeMatrix(OpPassManager &pm) {
+  pm.addPass(std::make_unique<Realize>());
 }
 } // namespace CI_UNIT_NAMESPACE

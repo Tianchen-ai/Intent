@@ -19,6 +19,7 @@ using namespace mlir;
 
 namespace CI_UNIT_NAMESPACE {
 void registerVectorPatterns(Unit &, DialectGate &);
+void registerOwnerTaskPatterns(Unit &, DialectGate &);
 void dialect(DialectRegistry &);
 TerminalPrinter weftTerminalPrinter();
 void registerWeftMatrixContracts(Unit &);
@@ -362,6 +363,7 @@ void bind(Unit &u) {
           }},
          COMPILERINFRA_SOURCE});
   registerVectorPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
+  registerOwnerTaskPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   ExitImplementation exit;
   exit.terminal = weftTerminalPrinter();
   exit.capabilities = capabilities;

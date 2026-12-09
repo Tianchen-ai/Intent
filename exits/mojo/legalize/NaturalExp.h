@@ -2,6 +2,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/IR/PatternMatch.h"
 
 namespace CI_UNIT_NAMESPACE {
 inline constexpr llvm::StringLiteral expU10 = "exits/mojo::exp-u10";
@@ -18,9 +19,9 @@ inline bool isNaturalExp(mlir::Operation *op) {
 
 // Select the same runtime implementation after the target has formed its
 // scalar, SIMD, or packed-owner arithmetic. The other program region is C.
-inline void bindNaturalExp(mlir::func::FuncOp fn) {
+inline void bindNaturalExp(mlir::Operation &program, mlir::RewriterBase &b) {
   using namespace mlir;
-  auto &region = fn.front().front().getRegion(0);
+  auto &region = program.getRegion(0);
   SmallVector<Operation *> exps;
   region.walk([&](Operation *op) {
     if (isNaturalExp(op))
@@ -28,12 +29,12 @@ inline void bindNaturalExp(mlir::func::FuncOp fn) {
   });
   if (exps.empty())
     return;
-  OpBuilder b(fn.getContext());
+  OpBuilder::InsertionGuard guard(b);
   auto impl = b.getStringAttr(expU10);
   b.setInsertionPointToStart(&region.front());
-  OperationState decl(fn.getLoc(), "mojo_row.runtime_source");
+  OperationState decl(program.getLoc(), "mojo_row.runtime_source");
   decl.addAttribute("implementation",
-                    FlatSymbolRefAttr::get(fn.getContext(), expU10));
+                    FlatSymbolRefAttr::get(program.getContext(), expU10));
   b.create(decl);
   for (auto *op : exps) {
     auto ty = op->getResult(0).getType();
@@ -59,8 +60,7 @@ inline void bindNaturalExp(mlir::func::FuncOp fn) {
     Value out = b.create(call)->getResult(0);
     if (!elem.isF32())
       out = b.create<arith::TruncFOp>(loc, ty, out);
-    op->getResult(0).replaceAllUsesWith(out);
-    op->erase();
+    b.replaceOp(op, out);
   }
   // x86 VCVTNEPS2BF16 flushes subnormal lanes even with MXCSR.FTZ clear.
   // Reuse the preserving RNE conversion used for BF16 matrix epilogues.
@@ -73,15 +73,15 @@ inline void bindNaturalExp(mlir::func::FuncOp fn) {
     auto *function = trunc->getParentOp();
     while (function->getParentRegion() != &region)
       function = function->getParentOp();
-    function->setAttr("uses_round_bf16", b.getBoolAttr(true));
+    b.modifyOpInPlace(function,
+                      [&] { function->setAttr("uses_round_bf16", b.getBoolAttr(true)); });
     auto shape = dyn_cast<ShapedType>(dst);
     b.setInsertionPoint(trunc);
     OperationState round(trunc.getLoc(), "mojo_row.epilogue_round_bf16");
     round.addOperands(trunc.getIn());
     round.addTypes(dst);
     round.addAttribute("width", b.getI64IntegerAttr(shape ? shape.getNumElements() : 1));
-    trunc.replaceAllUsesWith(b.create(round)->getResult(0));
-    trunc.erase();
+    b.replaceOp(trunc, b.create(round)->getResult(0));
   });
 }
 

@@ -18,6 +18,17 @@ using namespace mlir;
 using namespace intentdsl::wefthost;
 
 namespace {
+template <typename Op, typename Pattern>
+struct InWeftProgram : Pattern {
+  using Pattern::Pattern;
+  LogicalResult matchAndRewrite(Op op, PatternRewriter &rw) const override {
+    for (Operation *parent = op->getParentOp(); parent; parent = parent->getParentOp())
+      if (parent->getName().getStringRef() == "cpu.owner_task")
+        return rw.notifyMatchFailure(op, "owner lanes are not materialized yet");
+    return Pattern::matchAndRewrite(op, rw);
+  }
+};
+
 Value castBetween(OpBuilder &b, Location loc, Type type, Value input) {
   if (input.getType() == type)
     return input;
@@ -1004,7 +1015,8 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
           {vector::ContractionOp::getOperationName().str()},
           [brgemm](RewritePatternSet &patterns, TypeConverter *,
                    const compilerinfra::TargetProfile &profile) {
-            patterns.add<ValueContraction>(patterns.getContext(), profile, brgemm);
+            patterns.add<InWeftProgram<vector::ContractionOp, ValueContraction>>(
+                patterns.getContext(), profile, brgemm);
           }, true, {},
           [](DialectRegistry &r) { r.insert<WeftHostDialect, vector::VectorDialect>(); }},
          COMPILERINFRA_SOURCE});
@@ -1021,12 +1033,22 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
          vector::ExtractOp::getOperationName().str(),
          UnrealizedConversionCastOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &profile) {
-          patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
-                       Broadcast, Step, Mask, Reduction, MemberShift,
-                       ExchangeLaneBit, PanelShuffle, MemberExtract, Reconcile>(
-              patterns.getContext());
-          patterns.add<Gather>(patterns.getContext(), profile.features.count("avx2") ||
-                                                           profile.features.count("avx512f"));
+          patterns.add<
+              InWeftProgram<vector::TransferReadOp, Transfer<vector::TransferReadOp>>,
+              InWeftProgram<vector::TransferWriteOp, Transfer<vector::TransferWriteOp>>,
+              InWeftProgram<vector::BroadcastOp, Broadcast>,
+              InWeftProgram<vector::StepOp, Step>,
+              InWeftProgram<vector::CreateMaskOp, Mask>,
+              InWeftProgram<vector::ReductionOp, Reduction>,
+              InWeftProgram<vector::ShuffleOp, MemberShift>,
+              InWeftProgram<vector::ShuffleOp, ExchangeLaneBit>,
+              InWeftProgram<vector::ShuffleOp, PanelShuffle>,
+              InWeftProgram<vector::ExtractOp, MemberExtract>,
+              InWeftProgram<UnrealizedConversionCastOp, Reconcile>>(
+                  patterns.getContext());
+          patterns.add<InWeftProgram<vector::GatherOp, Gather>>(
+              patterns.getContext(), profile.features.count("avx2") ||
+                                         profile.features.count("avx512f"));
         }, true, {},
         [](DialectRegistry &r) { r.insert<WeftHostDialect, vector::VectorDialect>(); }},
        COMPILERINFRA_SOURCE});

@@ -1,4 +1,6 @@
 #include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
+#include "MemberAccess.h"
+#include "NaturalExp.h"
 #include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "compilerinfra/Assembly.h"
@@ -10,6 +12,7 @@
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
+#include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -25,6 +28,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include <cmath>
 #include <set>
+#include "Dialect.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
@@ -2805,12 +2809,12 @@ LogicalResult lowerProductFold(
 }
 } // namespace
 
-LogicalResult lowerMojoOrdered(func::FuncOp fn, int64_t vectorBits,
+static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
+                               int64_t vectorBits,
                                const intentdsl::CallFacts &facts) {
-  auto &task = fn.front().front();
+  auto fn = task.getParentOfType<func::FuncOp>();
   auto &space = task.getRegion(0).front().front();
   Location loc = space.getLoc();
-  OpBuilder b(&fn.front().front());
 
   auto partitions = space.getAttrOfType<IntegerAttr>("cpu.column_partitions");
   int64_t owners =
@@ -3448,14 +3452,49 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn, int64_t vectorBits,
     invoke->setAttr("flush_output_denormals", b.getUnitAttr());
   makeOp(b, loc, "end");
 
-  SmallVector<Operation *> toErase;
-  for (Operation &op : fn.front()) {
-    if (&op != prog && op.getName().getStringRef() != "func.return")
-      toErase.push_back(&op);
-  }
-  for (Operation *op : llvm::reverse(toErase))
-    op->erase();
+  bindNaturalExp(*prog, b);
   return success();
+}
+
+namespace {
+struct RealizeOwnerTask : RewritePattern {
+  RealizeOwnerTask(MLIRContext *ctx, const TargetProfile &profile)
+      : RewritePattern("cpu.owner_task", 1, ctx), profile(profile) {}
+
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rw) const override {
+    auto *facts = profile.services.get<intentdsl::CallFacts>();
+    auto *machine = profile.services.get<intentdsl::cpu::RowMachine>();
+    if (!facts || !machine)
+      return rw.notifyMatchFailure(op, "missing Mojo call facts or CPU machine");
+    if (failed(memberAccesses(op->getParentOfType<func::FuncOp>(), true)) ||
+        failed(lowerMojoOrdered(*op, rw, machine->vectorBits, *facts)))
+      return failure();
+    intentdsl::cpu::narrowMaterializedAddresses(op->getParentOfType<ModuleOp>());
+    rw.setInsertionPoint(op);
+    auto done = rw.create<arith::ConstantIndexOp>(op->getLoc(), 0);
+    done->setAttr("cpu.synchronous_completion", rw.getUnitAttr());
+    rw.replaceOp(op, done.getResult());
+    return success();
+  }
+
+  const TargetProfile &profile;
+};
+} // namespace
+
+void registerOwnerTaskPatterns(Unit &unit, DialectGate &gate) {
+  gate.illegalOps.insert("cpu.owner_task");
+  gate.illegalOps.insert("cpu.join");
+  unit.patterns.push_back(
+      {{"owner-task", "mojo@realized", PatternKind::Rewrite,
+        {"cpu.owner_task", "cpu.join"},
+        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
+          patterns.add<RealizeOwnerTask>(patterns.getContext(), profile);
+          patterns.add<intentdsl::cpu::JoinSynchronousTask>(patterns.getContext());
+        }, true, {},
+        [](DialectRegistry &r) {
+          r.insert<intentdsl::rowmojo::RowMojoDialect, arith::ArithDialect,
+                   math::MathDialect, scf::SCFDialect>();
+        }}, COMPILERINFRA_SOURCE});
 }
 
 bool hasMojoOrderedProgram(ModuleOp m) {
