@@ -1053,6 +1053,13 @@ struct OrderedLowerer {
     auto outputTy = panelType("f32", {batch, width}, {owner, column});
     auto valueTy = panelType(element, {tokens, width}, {token, column});
     auto rowTy = panelType("f32", {width}, {column});
+    auto packedValueTy = panelType("f32", {tokens, width}, {token, column});
+    // A complete strip has no row or column fringe. Its widened V panel and
+    // the buffered numerator share the task's private cache.
+    int64_t outputBytes = outputStorage ? batch * columns * sizeof(float) : 0;
+    bool packValues = element == "f16" &&
+        outputBytes + tokens * width * int64_t(sizeof(uint16_t) + sizeof(float)) <=
+            projectionScratchBytes;
     auto slice = slice2D(view, strip.values->getOperands().drop_front().drop_back(),
                          rank - 2, rank - 1);
     auto weights = newVec(lit("0.0", element), weightTy);
@@ -1116,6 +1123,8 @@ struct OrderedLowerer {
         auto type = cast<WeftType>(parseWeftType(b.getContext(), row.type));
         row = reshape(row, rowTilesTy, type.getAxes());
       }
+    if (packValues)
+      weights = castOp(weights, panelType("f32", {batch, tokens}, {owner, token}));
     auto applyTile = [&](TaskTerm firstColumn, int64_t tile) {
       auto output = newVec(lit("0.0", "f32"), outputTy);
       for (int64_t lane = 0; lane < batch; ++lane) {
@@ -1130,6 +1139,28 @@ struct OrderedLowerer {
         output = insert(output, row, lane);
       }
       auto values = subview2D(slice, start.v, firstColumn.v, tokens, width, true, valueTy);
+      if (packValues) {
+        auto scratchTy = b.getStringAttr("!weft_kernel.pointer<f32>");
+        auto scratch = makeOp(
+            b, loc, "task_local_alloc", {}, {b.getIndexType()},
+            {b.getNamedAttr("elements", b.getI64IntegerAttr(tokens * width)),
+             b.getNamedAttr("alignment", b.getI64IntegerAttr(64)),
+             b.getNamedAttr("ptr_type", scratchTy)})->getResult(0);
+        auto rows = stripOffsets(tokens, token);
+        auto rowOffsets = bin("mul", rows, lit(std::to_string(width), "si64"), rows.type);
+        auto offsets = bin("add", rowOffsets, stripOffsets(width, column),
+                           panelType("si64", {tokens, width}, {token, column}));
+        auto mask = newVec(lit("true", "i1"), panelType("i1", {tokens, width}, {token, column}));
+        auto zeros = newVec(lit("0.0", "f32"), packedValueTy);
+        auto attrs = SmallVector<NamedAttribute>{
+            b.getNamedAttr("ptr_type", scratchTy),
+            b.getNamedAttr("val_type", b.getStringAttr(packedValueTy))};
+        auto wide = castOp(values, packedValueTy);
+        makeOp(b, loc, "task_ptr_store", {scratch, offsets.v, mask.v, wide.v}, {}, attrs);
+        auto *load = makeOp(b, loc, "task_ptr_load", {scratch, offsets.v, mask.v, zeros.v},
+                            {b.getIndexType()}, attrs);
+        values = {load->getResult(0), packedValueTy};
+      }
       auto partial = contractValueStrip(weights, values, output, strip.add, {}, true);
       for (int64_t lane = 0; lane < batch; ++lane) {
         auto row = extractRow(partial, idx(lane), rowTy, true);
@@ -3114,7 +3145,9 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
       }
     }
   }
-  if (lowerer.separateScores && lowerer.separateScores->element.isBF16()) {
+  if (lowerer.separateScores &&
+      (lowerer.separateScores->element.isBF16() ||
+       lowerer.separateScores->element.isF16())) {
     int64_t depth = lowerer.separateScores->depth;
     int64_t tokens = lowerer.projectionTile;
     lowerer.scoreDepth =
