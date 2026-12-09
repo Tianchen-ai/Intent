@@ -176,9 +176,9 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     b.privateBuffer("cached_f32", f32, cache[1]);
   }
   if (auto pool = s.getAttrOfType<DenseI64ArrayAttr>("dsa.vector_pool")) {
-    b.privateBuffer("vector_pool", b.getI8Type(), pool[1]);
-    b.extent("vector_scratch_offset", 10 * pool[0] * 4);
-    b.extent("vector_scalar_offset", (10 + pool[2]) * pool[0] * 4);
+    b.privateBuffer("vector_pool", b.getI8Type(), pool[0]);
+    b.extent("vector_scratch_offset", pool[1]);
+    b.extent("vector_scalar_offset", pool[2]);
   }
   if (auto r = readPrivateRows(fn)) {
     auto tile = r->lanes;

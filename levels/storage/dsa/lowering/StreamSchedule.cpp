@@ -5,6 +5,7 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "llvm/Support/MathExtras.h"
 namespace intentdsl::dsa {
 using namespace mlir;
 static int64_t dimAttr(Value view, StringRef key, unsigned axis) {
@@ -101,7 +102,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
            (loop.isDefinedOutsideOfLoop(v) || invSc.contains(v));
   };
 
-  int slotCount = 0;
   std::function<bool(Operation &, bool)> checkPureOp =
       [&](Operation &bop, bool inSubBlock) -> bool {
     StringRef fnName = bop.getName().getStringRef();
@@ -113,7 +113,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
         bop.getResult(0).getType().isF32() &&
         vecHalf.contains(bop.getOperand(0))) {
       vecF32.insert(bop.getResult(0));
-      ++slotCount;
       sites.push_back(&bop);
       return true;
     }
@@ -122,7 +121,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
          bop.getResult(0).getType().isF16()) &&
         vecF32.contains(bop.getOperand(0))) {
       vecHalf.insert(bop.getResult(0));
-      ++slotCount;
       sites.push_back(&bop);
       return true;
     }
@@ -130,7 +128,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
          fnName == "math.log") &&
         vecF32.contains(bop.getOperand(0))) {
       vecF32.insert(bop.getResult(0));
-      slotCount += (fnName == "math.log" && inSubBlock) ? 2 : 1;
       auto iff = dyn_cast<scf::IfOp>(bop.getParentOp());
       if (fnName == "math.log" && iff && bop.getBlock() == iff.thenBlock())
         sites.push_back(&bop);
@@ -144,7 +141,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
         if (caps.streamComparison &&
             caps.streamComparison(cmpf.getPredicate())) {
           vecMask.insert(cmpf.getResult());
-          ++slotCount;
           sites.push_back(&bop);
           return true;
         }
@@ -160,7 +156,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
            (at.getRhs() == iv && loop.isDefinedOutsideOfLoop(at.getLhs()))) &&
           okS(sel.getTrueValue()) && okS(sel.getFalseValue())) {
         vecF32.insert(sel.getResult());
-        ++slotCount;
         sites.push_back(&bop);
         return true;
       }
@@ -170,7 +165,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
             (vecF32.contains(fV) || okS(fV)) &&
             (vecF32.contains(tV) || vecF32.contains(fV))) {
           vecF32.insert(sel.getResult());
-          ++slotCount;
           sites.push_back(&bop);
           return true;
         }
@@ -180,7 +174,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     if (auto div = dyn_cast<arith::DivFOp>(bop)) {
       if (!inSubBlock && vecF32.contains(div.getLhs()) && okS(div.getRhs())) {
         vecF32.insert(div.getResult());
-        ++slotCount;
         sites.push_back(&bop);
         return true;
       }
@@ -194,7 +187,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
           (vecF32.contains(u0) && okS(u1)) ||
           (okS(u0) && vecF32.contains(u1))) {
         vecF32.insert(bop.getResult(0));
-        ++slotCount;
         sites.push_back(&bop);
         return true;
       }
@@ -218,7 +210,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
         vecF32.insert(ld.getResult());
       else
         vecHalf.insert(ld.getResult());
-      ++slotCount;
       sites.push_back(&bop);
       continue;
     }
@@ -254,7 +245,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
             (vecF32.contains(eY) || okS(eY)) &&
             (vecF32.contains(tY) || vecF32.contains(eY))) {
           vecF32.insert(iff.getResult(0));
-          ++slotCount;
           sites.push_back(&bop);
           continue;
         }
@@ -294,7 +284,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
           !(isa<arith::AddFOp>(adjOp) && o1 == baseV && okS(o0)))
         return false;
       vecF32.insert(iff.getResult(0));
-      ++slotCount;
       sites.push_back(&bop);
       continue;
     }
@@ -303,8 +292,6 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     return false;
   }
 
-  if (slotCount > 10)
-    return false;
   if (!moments.empty())
     return vecF32.contains(block::momentSample(body));
   if (isRed) {
@@ -315,6 +302,45 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
   }
   return numStores > 0;
 }
+
+namespace {
+struct StreamWorkspace {
+  int64_t workPlanes = 0;
+  int64_t scratchPlanes = 1;
+  int64_t extent = 0;
+
+  void include(scf::ForOp loop, ArrayRef<Operation *> sites, int64_t length) {
+    workPlanes = std::max<int64_t>(workPlanes, sites.size());
+    extent = std::max(extent, length);
+    // Welford's range check and merge tree borrow two planes. The certified
+    // division primitive uses six planes for reciprocal and correction.
+    if (loop->hasAttr("block.moments"))
+      scratchPlanes = std::max<int64_t>(scratchPlanes, 2);
+    if (llvm::any_of(sites, llvm::IsaPred<arith::DivFOp>))
+      scratchPlanes = 6;
+  }
+
+  int64_t scratchOffset(int64_t width) const {
+    return workPlanes * width * sizeof(float);
+  }
+
+  int64_t scalarOffset(int64_t width) const {
+    return (workPlanes + scratchPlanes) * width * sizeof(float);
+  }
+
+  int64_t fit(int64_t available, int64_t alignment) const {
+    // Both f32 and 16-bit accesses must keep their strips DMA-aligned.
+    auto lanes = alignment / sizeof(uint16_t);
+    int64_t width = (available - alignment) /
+                    ((workPlanes + scratchPlanes) * int64_t(sizeof(float)));
+    if (width < int64_t(lanes) || !extent)
+      return 0;
+    auto fullWidth = llvm::alignTo(extent, lanes);
+    return fullWidth <= uint64_t(width) ? fullWidth
+                                       : uint64_t{1} << llvm::Log2_64(width);
+  }
+};
+} // namespace
 
 // A staged row can be overwritten by shifted exp only when every later read
 // agrees on the SSA shift and math flags. Bind each read to that producer.
@@ -498,24 +524,27 @@ LogicalResult scheduleStreams(func::FuncOp fn,
   auto slabBytes = space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
   auto streamAttr = space.getAttrOfType<IntegerAttr>("dsa.stream_bytes");
   auto defAttr = space.getAttrOfType<IntegerAttr>("dsa.deferred_bytes");
-  constexpr int64_t chunkOptions[] = {16384, 8192, 4096, 2048, 1024};
-  auto streamBytes = [](int64_t width) { return 11 * width * 4 + 128; };
+  const int64_t alignment = caps.alignment;
+  const int64_t limit = std::min(caps.budget, caps.capacity);
   if (install && !privateBytes) {
-    int64_t reserved = llvm::alignTo(memberBytes, 128) +
-                       llvm::alignTo(slabBytes, 128);
+    int64_t reserved = llvm::alignTo(memberBytes, alignment) +
+                       llvm::alignTo(slabBytes, alignment);
     if (streamAttr)
-      reserved += llvm::alignTo(streamAttr.getInt(), 128);
+      reserved += llvm::alignTo(streamAttr.getInt(), alignment);
     if (defAttr)
-      reserved += llvm::alignTo(defAttr.getInt(), 128);
-    auto width = llvm::find_if(chunkOptions, [&](int64_t width) {
-      return reserved + streamBytes(width) <= std::min(caps.budget, caps.capacity);
+      reserved += llvm::alignTo(defAttr.getInt(), alignment);
+    StreamWorkspace provisional;
+    space.walk([&](scf::ForOp loop) {
+      SmallVector<Operation *> sites;
+      if (streamLoop(space, loop, caps, sites))
+        provisional.include(loop, sites, streamExtent(space, loop));
     });
-    if (width != std::end(chunkOptions)) {
+    if (int64_t width = provisional.fit(limit - reserved, alignment)) {
       auto canPlace = [&](scf::ForOp loop) {
         SmallVector<Operation *> sites;
         return streamLoop(space, loop, caps, sites);
       };
-      if (failed(block::prepareOnlineOwnerStrips(space, *width, canPlace)) ||
+      if (failed(block::prepareOnlineOwnerStrips(space, width, canPlace)) ||
           failed(block::fuseOnlineOwnerStrips(space)))
         return space.emitError("cannot form online stream panels");
     }
@@ -526,20 +555,12 @@ LogicalResult scheduleStreams(func::FuncOp fn,
     return op.getAttr(key) == v;
   };
   DenseMap<Operation *, SmallVector<Operation *>> scheduled;
-  auto check = space.walk([&](scf::ForOp loop) {
+  space.walk([&](scf::ForOp loop) {
     SmallVector<Operation *> sites;
-    bool selected = streamLoop(space, loop, caps, sites);
-    if (selected)
+    if (!privateBytes && streamLoop(space, loop, caps, sites))
       scheduled[loop] = std::move(sites);
-    return field(*loop, "dsa.vector_stream",
-                 selected ? b.getUnitAttr() : UnitAttr{})
-               ? WalkResult::advance()
-               : WalkResult::interrupt();
   });
-  if (check.wasInterrupted())
-    return space.emitError("invalid stream vectorization layout");
   bool needsReduce = false;
-  bool wantsVecPool = false;
   space.walk([&](Operation *op) {
     if (op->getName().stripDialect() == "lane_sum") {
       auto im = op->getAttrOfType<StringAttr>("dsa.vector_mode");
@@ -548,43 +569,54 @@ LogicalResult scheduleStreams(func::FuncOp fn,
         needsReduce = true;
     }
   });
-  int64_t maxVecN = 0;
-  int64_t scratchPlanes = 1;
-  space.walk([&](scf::ForOp loop) {
-    if (!privateBytes && loop->hasAttr("dsa.vector_stream")) {
-      wantsVecPool = true;
-      maxVecN = std::max(maxVecN, streamExtent(space, loop));
-      // welford_row uses two f32 planes for the range check and merge tree.
-      if (loop->hasAttr("block.moments"))
-        scratchPlanes = std::max<int64_t>(scratchPlanes, 2);
-      if (llvm::any_of(scheduled[loop],
-                       [](Operation *op) { return isa<arith::DivFOp>(op); }))
-        scratchPlanes = 6;
-    }
-  });
+  StreamWorkspace workspace;
+  for (const auto &[op, sites] : scheduled) {
+    auto loop = cast<scf::ForOp>(op);
+    workspace.include(loop, sites, streamExtent(space, loop));
+  }
   int64_t usedNram = privateBytes;
   if (needsReduce)
     usedNram += 256;
-  usedNram += llvm::alignTo(memberBytes, 128);
-  bool needsStreamBuf = false;
-  space.walk([&](scf::ForOp lOp) {
-    if (!lOp->hasAttr("dsa.vector_stream")) {
-      for (Operation &bop : *lOp.getBody())
-        if (bop.hasAttr("dsa.stream"))
-          needsStreamBuf = true;
-    }
-  });
-  if (needsStreamBuf && streamAttr)
-    usedNram += llvm::alignTo(streamAttr.getInt(), 128);
+  usedNram += llvm::alignTo(memberBytes, alignment);
   if (defAttr)
-    usedNram += llvm::alignTo(defAttr.getInt(), 128);
-  usedNram += llvm::alignTo(slabBytes, 128);
+    usedNram += llvm::alignTo(defAttr.getInt(), alignment);
+  usedNram += llvm::alignTo(slabBytes, alignment);
+  auto needsStreamBuffer = [&]() {
+    return space.walk([&](scf::ForOp loop) {
+      if (!scheduled.contains(loop) &&
+          llvm::any_of(*loop.getBody(),
+                       [](Operation &op) { return op.hasAttr("dsa.stream"); }))
+        return WalkResult::interrupt();
+      return WalkResult::advance();
+    }).wasInterrupted();
+  };
+  auto streamBufferBytes = [&]() {
+    return streamAttr ? llvm::alignTo(streamAttr.getInt(), alignment) : 0;
+  };
+  bool needsStreamBuf = needsStreamBuffer();
+  if (needsStreamBuf)
+    usedNram += streamBufferBytes();
+  if (!scheduled.empty() && !workspace.fit(limit - usedNram, alignment)) {
+    scheduled.clear();
+    workspace = {};
+    if (!needsStreamBuf && needsStreamBuffer()) {
+      needsStreamBuf = true;
+      usedNram += streamBufferBytes();
+    }
+  }
+  auto check = space.walk([&](scf::ForOp loop) {
+    auto selected = scheduled.contains(loop) ? b.getUnitAttr() : UnitAttr{};
+    return field(*loop, "dsa.vector_stream", selected)
+               ? WalkResult::advance()
+               : WalkResult::interrupt();
+  });
+  if (check.wasInterrupted())
+    return space.emitError("invalid stream vectorization layout");
   SmallVector<int64_t> cache;
   int64_t chunk = 0, poolBytes = 0, staging = 0;
-  if (wantsVecPool) {
-    auto supply = profile.services.get<intentdsl::dsa::LocalSupply>();
-    int64_t limit = supply ? std::min(supply->budget, supply->capacity) : 0;
-    constexpr int64_t minPoolBytes = 11 * 1024 * 4 + 128;
+  if (workspace.extent) {
+    const int64_t minLanes = alignment / sizeof(uint16_t);
+    const int64_t minPoolBytes = workspace.scalarOffset(minLanes) + alignment;
 
     // Identify hot multi-pass contiguous "In" row view to stage once in NRAM.
     if (auto abiParsed = llvm::json::parse(
@@ -681,14 +713,15 @@ LogicalResult scheduleStreams(func::FuncOp fn,
           auto &best = cands[bestIdx];
           Type et = cast<MemRefType>(best.view.getType()).getElementType();
           bool allocRaw = !et.isF32() && best.needsRaw;
-          int64_t f32Bytes = llvm::alignTo(best.len * 4, 128);
-          int64_t rawBytes = allocRaw ? llvm::alignTo(best.len * 2, 128) : 0;
+          int64_t f32Bytes = llvm::alignTo(best.len * 4, alignment);
+          int64_t rawBytes =
+              allocRaw ? llvm::alignTo(best.len * 2, alignment) : 0;
           int64_t minStagePool =
               (!et.isF32() && !allocRaw)
                   ? std::max<int64_t>(minPoolBytes, best.len * 2)
                   : minPoolBytes;
           if (usedNram + f32Bytes + rawBytes +
-                  llvm::alignTo(minStagePool, 128) <=
+                  llvm::alignTo(minStagePool, alignment) <=
               limit) {
             cache = {cast<BlockArgument>(best.view).getArgNumber(), best.len,
                      allocRaw};
@@ -704,18 +737,9 @@ LogicalResult scheduleStreams(func::FuncOp fn,
       llvm::consumeError(abiParsed.takeError());
     }
 
-    for (int64_t candChunk : chunkOptions) {
-      int64_t effChunk =
-          maxVecN > 0 ? std::min<int64_t>(candChunk, llvm::alignTo(maxVecN, 64))
-                      : candChunk;
-      int64_t pBytes = std::max(
-          streamBytes(effChunk) + (scratchPlanes - 1) * effChunk * 4, staging);
-      if (usedNram + llvm::alignTo(pBytes, 128) <= limit) {
-        chunk = effChunk;
-        poolBytes = pBytes;
-        break;
-      }
-    }
+    chunk = workspace.fit(limit - usedNram, alignment);
+    if (chunk)
+      poolBytes = std::max(workspace.scalarOffset(chunk) + alignment, staging);
   }
 
   if (!field(space, "dsa.reduce_scratch",
@@ -726,7 +750,9 @@ LogicalResult scheduleStreams(func::FuncOp fn,
              cache.empty() ? DenseI64ArrayAttr{}
                            : b.getDenseI64ArrayAttr(cache)) ||
       !field(space, "dsa.vector_pool",
-             poolBytes ? b.getDenseI64ArrayAttr({chunk, poolBytes, scratchPlanes})
+             poolBytes ? b.getDenseI64ArrayAttr(
+                             {poolBytes, workspace.scratchOffset(chunk),
+                              workspace.scalarOffset(chunk)})
                        : DenseI64ArrayAttr{}))
     return space.emitError("stream working set disagrees with the selected "
                            "loops and storage budget");
