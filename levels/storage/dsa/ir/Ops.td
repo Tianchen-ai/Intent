@@ -219,6 +219,17 @@ def ColumnSumOp : Inst<"column_sum",
 def FragmentSumOp : Inst<"fragment_sum",
     (ins Arg<AnyMemRef, "", [MemRead]>:$input, I64:$lanes), (outs F32:$sum)>;
 
+// Welford summaries carry (count, mean, M2) across placed strips.
+def MomentIdentityOp : Inst<"moment_identity", (ins), (outs AnyTuple:$summary), [Pure]>;
+def MomentStripOp : Inst<"moment_strip",
+    (ins Arg<AnyMemRef, "", [MemRead]>:$input,
+         Arg<AnyMemRef, "", [MemWrite]>:$scratch, I64:$lanes),
+    (outs AnyTuple:$summary)>;
+def MomentMergeOp : Inst<"moment_merge",
+    (ins AnyTuple:$lhs, AnyTuple:$rhs), (outs AnyTuple:$summary), [Pure]>;
+def MomentFieldOp : Inst<"moment_field",
+    (ins AnyTuple:$summary, I64Attr:$position), (outs AnyType:$value), [Pure]>;
+
 // Scratch for panel predicates is explicitly placed. Both tests inspect all
 // resident elements, including any padding established by a preceding fill.
 def FinitePanelOp : Inst<"finite_panel",

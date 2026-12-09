@@ -20,8 +20,43 @@ using intentdsl::dsa::PanelReduceOp;
 using intentdsl::dsa::PanelValueOp;
 using intentdsl::dsa::ColumnSumOp;
 using intentdsl::dsa::FragmentSumOp;
+using intentdsl::dsa::MomentFieldOp;
+using intentdsl::dsa::MomentIdentityOp;
+using intentdsl::dsa::MomentMergeOp;
+using intentdsl::dsa::MomentStripOp;
 
 namespace {
+template <typename Source, typename Target>
+struct ConvertMoment : OpConversionPattern<Source> {
+  ConvertMoment(TypeConverter &converter, MLIRContext *ctx, const TargetProfile &profile)
+      : OpConversionPattern<Source>(converter, ctx), profile(profile) {}
+
+  LogicalResult matchAndRewrite(Source op, typename Source::Adaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if constexpr (std::is_same_v<Source, MomentFieldOp>) {
+      b.template replaceOpWithNewOp<Target>(
+          op, op.getType(), args.getSummary(), args.getPositionAttr());
+    } else {
+      StringRef implementation;
+      if constexpr (std::is_same_v<Source, MomentStripOp>)
+        implementation = "exits/bangc::moments-reduce";
+      if constexpr (std::is_same_v<Source, MomentMergeOp>)
+        implementation = "exits/bangc::moments-merge";
+      if (!implementation.empty()) {
+        if (auto error = profile.checkImplementation(implementation))
+          return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+        bindPatternRuntimeSource(b, *op, profile, implementation);
+      }
+      auto result = b.template replaceOpWithNewOp<Target>(
+          op, op->getResultTypes(), args.getOperands());
+      if (!implementation.empty())
+        result->setAttr("ci.implementation", b.getStringAttr(implementation));
+    }
+    return success();
+  }
+  const TargetProfile &profile;
+};
+
 struct Reduce32 : OpConversionPattern<FragmentSumOp> {
   Reduce32(TypeConverter &converter, MLIRContext *ctx, const TargetProfile &profile)
       : OpConversionPattern(converter, ctx, 2), profile(profile) {}
@@ -281,6 +316,20 @@ void bindPatternRuntimeSource(RewriterBase &b, Operation &op,
 }
 
 void panelReducePatterns(Unit &u, DialectGate &gate) {
+  std::vector<std::string> moments{
+      MomentIdentityOp::getOperationName().str(), MomentStripOp::getOperationName().str(),
+      MomentMergeOp::getOperationName().str(), MomentFieldOp::getOperationName().str()};
+  gate.illegalOps.insert(moments.begin(), moments.end());
+  u.patterns.push_back(
+      {{"strip-moments", "bangc@callable", PatternKind::Conversion, std::move(moments),
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &profile) {
+          patterns.add<ConvertMoment<MomentIdentityOp, SummaryZeroOp>,
+                       ConvertMoment<MomentStripOp, SummaryReduceOp>,
+                       ConvertMoment<MomentMergeOp, SummaryMergeOp>,
+                       ConvertMoment<MomentFieldOp, SummaryFieldOp>>(
+              *converter, patterns.getContext(), profile);
+        }, true, {}, {}}, COMPILERINFRA_SOURCE});
   std::string fragment = FragmentSumOp::getOperationName().str();
   gate.illegalOps.insert(fragment);
   u.patterns.push_back(

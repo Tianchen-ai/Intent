@@ -1,6 +1,7 @@
 #include "StreamMaterialization.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -52,8 +53,19 @@ struct Strip {
   Value iv, start, lanes, scratch, scalar;
   Operation *combiner = nullptr;
   Value carry;
+  scf::YieldOp momentYield;
+  DenseMap<Operation *, Value> activeMasks;
 
   Value slot(OpBuilder &b, Operation *op, Type element) const {
+    if (op->getNumResults() == 1 && op->getResult(0).getType() == element &&
+        op->getResult(0).hasOneUse()) {
+      auto store = dyn_cast<memref::StoreOp>(*op->getResult(0).user_begin());
+      if (store && store->getBlock() == op->getBlock() &&
+          store.getValue() == op->getResult(0)) {
+        if (Value row = buffers.batchRows.lookup(store.getMemref()))
+          return startAt(b, op->getLoc(), row, start);
+      }
+    }
     auto offsets = op->getAttrOfType<DenseI64ArrayAttr>("dsa.stream_offsets");
     return view(b, op->getLoc(), buffers.pool, offsets.asArrayRef().back(), element);
   }
@@ -83,6 +95,9 @@ struct StripPattern : OpConversionPattern<Op> {
       : OpConversionPattern<Op>(ctx, benefit), strip(strip) {}
   const Strip &strip;
 };
+
+template <typename Body>
+void maskApply(OpBuilder &, Location, const Strip &, Value, ValueRange, Body);
 
 struct ReadStrip : StripPattern<memref::LoadOp> {
   using StripPattern::StripPattern;
@@ -116,6 +131,15 @@ struct WriteStrip : StripPattern<memref::StoreOp> {
                                 ConversionPatternRewriter &b) const override {
     auto loc = op.getLoc();
     Value local = strip.buffers.batchRows.lookup(op.getMemref());
+    if (local) {
+      auto staged = args.getValue().getDefiningOp<LinearAddressOp>();
+      if (staged && staged.getBase() == local &&
+          llvm::equal(staged.getCoordinates(), ValueRange{strip.start})) {
+        // The producer already wrote the slice in the DMA writeback bank.
+        b.eraseOp(op);
+        return success();
+      }
+    }
     Value dst = local ? startAt(b, loc, local, strip.start)
                       : strip.global(b, loc, args.getMemref(), args.getIndices());
     b.create<FenceOp>(loc, FenceScope::Compute);
@@ -154,7 +178,22 @@ struct Apply : StripPattern<Map> {
     Value scratch = strip.scratch;
     if (elem.isBF16())
       scratch = view(b, loc, strip.buffers.pool, strip.buffers.scratchOffset, elem);
-    emitLocalApply(b, *op, output, strip.lanes, true, args.getOperands(), {}, scratch);
+    SmallVector<Value> inputs(args.getOperands());
+    if constexpr (std::is_same_v<Map, math::LogOp>) {
+      if (Value active = strip.activeMasks.lookup(op)) {
+        auto offsets = op->template getAttrOfType<DenseI64ArrayAttr>("dsa.stream_offsets");
+        Value safe = view(b, loc, strip.buffers.pool, offsets.asArrayRef().front(), elem);
+        Value mask = b.getRemappedValue(active);
+        Value one = b.create<arith::ConstantFloatOp>(loc, APFloat(1.0f), b.getF32Type());
+        maskApply(b, loc, strip, safe, ValueRange{mask, inputs.front(), one},
+                  [&](ValueRange values) -> Value {
+          Value bit = b.create<arith::TruncIOp>(loc, b.getI1Type(), values[0]);
+          return b.create<arith::SelectOp>(loc, bit, values[1], values[2]);
+        });
+        inputs.front() = safe;
+      }
+    }
+    emitLocalApply(b, *op, output, strip.lanes, true, inputs, {}, scratch);
     b.replaceOp(op, output);
     return success();
   }
@@ -240,6 +279,102 @@ struct Select : StripPattern<arith::SelectOp> {
       });
     }
     b.replaceOp(op, dst);
+    return success();
+  }
+};
+
+struct AdjustMember : StripPattern<scf::IfOp> {
+  using StripPattern::StripPattern;
+  LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor,
+                                ConversionPatternRewriter &b) const override {
+    auto cmp = op.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::eq ||
+        (cmp.getLhs() != strip.iv && cmp.getRhs() != strip.iv))
+      return b.notifyMatchFailure(op, "expected a single selected member");
+    auto loc = op.getLoc();
+    Value base = op.elseYield().getOperand(0);
+    Value output = b.getRemappedValue(base);
+    if (op->hasAttr("dsa.stream_offsets")) {
+      Value copy = strip.slot(b, op, b.getF32Type());
+      b.create<FenceOp>(loc, FenceScope::Compute);
+      b.create<TransferOp>(loc, copy, output, strip.lanes, false);
+      b.create<FenceOp>(loc, FenceScope::Transfer);
+      output = copy;
+    }
+    Value index = cmp.getLhs() == strip.iv ? cmp.getRhs() : cmp.getLhs();
+    index = i64(b, loc, b.getRemappedValue(index));
+    Value high = b.create<arith::ShRUIOp>(loc, index, number(b, loc, 32));
+    auto narrow = [&](Value value) -> Value {
+      return b.create<arith::TruncIOp>(loc, b.getI32Type(), value);
+    };
+    Value low = narrow(index), first = narrow(strip.start);
+    Value end = b.create<arith::AddIOp>(loc, first, narrow(strip.lanes));
+    Value zero = b.create<arith::ConstantIntOp>(loc, 0, 32);
+    using P = arith::CmpIPredicate;
+    Value highZero = b.create<arith::CmpIOp>(loc, P::eq, narrow(high), zero);
+    Value ge = b.create<arith::CmpIOp>(loc, P::sge, low, first);
+    Value lt = b.create<arith::CmpIOp>(loc, P::slt, low, end);
+    Value inside = b.create<arith::AndIOp>(
+        loc, highZero, b.create<arith::AndIOp>(loc, ge, lt));
+    b.create<scf::IfOp>(loc, inside, [&](OpBuilder &at, Location loc) {
+      at.create<FenceOp>(loc, FenceScope::All);
+      Value relative = at.create<arith::SubIOp>(loc, low, first);
+      Value lane = at.create<arith::ExtUIOp>(loc, at.getI64Type(), relative);
+      Value previous = at.create<LoadElementOp>(loc, at.getF32Type(), output, lane);
+      IRMapping map;
+      map.map(base, previous);
+      for (Operation &site : op.thenBlock()->without_terminator())
+        at.clone(site, map);
+      at.create<StoreElementOp>(loc, output, lane, map.lookup(op.thenYield().getOperand(0)));
+      at.create<FenceOp>(loc, FenceScope::All);
+      at.create<scf::YieldOp>(loc);
+    });
+    b.replaceOp(op, output);
+    return success();
+  }
+};
+
+// Placement admits pure FP32 arms for a lane predicate. Materialize those
+// arms in the strip and retain the guarded value selection as SSA.
+void materializeMaskedBranches(scf::ForOp loop, RewriterBase &b,
+                               DenseMap<Operation *, Value> &activeMasks) {
+  auto branches = llvm::to_vector(loop.getBody()->getOps<scf::IfOp>());
+  for (auto branch : branches) {
+    auto cmp = branch.getCondition().getDefiningOp<arith::CmpFOp>();
+    if (!cmp)
+      continue;
+    b.setInsertionPoint(branch);
+    auto arm = [&](Block *region, bool guarded) {
+      IRMapping map;
+      for (Operation &op : region->without_terminator()) {
+        auto *copy = b.clone(op, map);
+        if (guarded && isa<math::LogOp>(copy))
+          activeMasks[copy] = branch.getCondition();
+      }
+      return map.lookupOrDefault(cast<scf::YieldOp>(region->back()).getOperand(0));
+    };
+    Value yes = arm(branch.thenBlock(), true);
+    Value no = arm(branch.elseBlock(), false);
+    auto select = b.create<arith::SelectOp>(branch.getLoc(), branch.getCondition(), yes, no);
+    select->setAttr("dsa.stream_offsets", branch->getAttr("dsa.stream_offsets"));
+    b.replaceOp(branch, select.getResult());
+  }
+}
+
+struct MergeMoments : StripPattern<scf::YieldOp> {
+  using StripPattern::StripPattern;
+  LogicalResult matchAndRewrite(scf::YieldOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (op != strip.momentYield)
+      return failure();
+    Location loc = op.getLoc();
+    Value input = args.getResults().front();
+    if (!isa<MemRefType>(input.getType()))
+      return b.notifyMatchFailure(op, "expected a placed sample strip");
+    Type summary = strip.carry.getType();
+    Value part = b.create<MomentStripOp>(loc, summary, input, strip.scratch, strip.lanes);
+    Value merged = b.create<MomentMergeOp>(loc, summary, strip.carry, part);
+    b.replaceOpWithNewOp<scf::YieldOp>(op, merged);
     return success();
   }
 };
@@ -373,8 +508,14 @@ LogicalResult materializeStreamStrip(scf::ForOp loop, const StreamBuffers &buffe
   }
 
   auto step = b.create<arith::ConstantIndexOp>(loc, tile.getChunk());
+  auto moments = block::momentTerms(loop);
+  SmallVector<Value> init(loop.getInitArgs());
+  if (!moments.empty()) {
+    auto type = b.getTupleType({b.getI32Type(), b.getF32Type(), b.getF32Type()});
+    init = {b.create<MomentIdentityOp>(loc, type).getResult()};
+  }
   auto stripLoop = b.create<scf::ForOp>(loc, loop.getLowerBound(), loop.getUpperBound(),
-                                         step, loop.getInitArgs());
+                                         step, init);
   if (!stripLoop.getBody()->empty())
     b.eraseOp(stripLoop.getBody()->getTerminator());
   b.setInsertionPointToStart(stripLoop.getBody());
@@ -383,16 +524,29 @@ LogicalResult materializeStreamStrip(scf::ForOp loop, const StreamBuffers &buffe
   Value live = b.create<arith::MinUIOp>(loc, remaining, step);
   Value lanes = i64(b, loc, live);
   IRMapping mapping;
-  mapping.map(loop.getBody()->getArguments(), stripLoop.getBody()->getArguments());
-  for (Operation &op : *loop.getBody())
-    b.clone(op, mapping);
+  scf::YieldOp momentYield;
+  if (moments.empty()) {
+    mapping.map(loop.getBody()->getArguments(), stripLoop.getBody()->getArguments());
+    for (Operation &op : *loop.getBody())
+      b.clone(op, mapping);
+  } else {
+    mapping.map(loop.getInductionVar(), iv);
+    for (Operation *op : moments)
+      b.clone(*op, mapping);
+    Value sample = mapping.lookupOrDefault(block::momentSample(*loop.getBody()));
+    momentYield = b.create<scf::YieldOp>(loc, sample);
+  }
+  DenseMap<Operation *, Value> masks;
+  materializeMaskedBranches(stripLoop, b, masks);
   Strip strip{buffers, iv, start, lanes, scratch, scalar,
               combiner ? mapping.lookup(combiner) : nullptr,
-              combiner ? stripLoop.getRegionIterArgs()[0] : Value{}};
+              combiner || momentYield ? stripLoop.getRegionIterArgs()[0] : Value{},
+              momentYield, std::move(masks)};
   ConversionTarget target(*b.getContext());
   target.markUnknownOpDynamicallyLegal([&](Operation *op) {
-    if (op == strip.combiner || op->hasAttr("dsa.stream_offsets") ||
-        isa<memref::StoreOp>(op))
+    if (op == strip.combiner || op == strip.momentYield ||
+        op->hasAttr("dsa.stream_offsets") ||
+        isa<memref::StoreOp>(op) || (isa<scf::IfOp>(op) && op->getNumResults()))
       return false;
     if (auto access = cacheAccess(op); access && !isa<scf::ForOp>(op))
       return false;
@@ -410,13 +564,23 @@ LogicalResult materializeStreamStrip(scf::ForOp loop, const StreamBuffers &buffe
       b.getContext(), strip);
   patterns.add<Reduce<arith::AddFOp>, Reduce<arith::MaxNumFOp>>(
       b.getContext(), strip, 2);
+  patterns.add<MergeMoments, AdjustMember>(b.getContext(), strip);
   if (failed(applyFullConversion(stripLoop.getOperation(), target, std::move(patterns))))
     return failure();
   if (cacheAccess(loop) == CacheAccess::PublishExp) {
     b.setInsertionPointAfter(stripLoop);
     b.create<FenceOp>(loc, FenceScope::Compute);
   }
-  b.replaceOp(loop, stripLoop.getResults());
+  if (moments.empty()) {
+    b.replaceOp(loop, stripLoop.getResults());
+  } else {
+    b.setInsertionPointAfter(stripLoop);
+    SmallVector<Value> results;
+    for (auto [position, type] : llvm::enumerate(loop.getResultTypes()))
+      results.push_back(b.create<MomentFieldOp>(
+          loc, type, stripLoop.getResult(0), b.getI64IntegerAttr(position)));
+    b.replaceOp(loop, results);
+  }
   return success();
 }
 } // namespace intentdsl::dsa
