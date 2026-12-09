@@ -14,7 +14,7 @@ using namespace mlir;
 using namespace intentdsl::rowmojo;
 
 namespace {
-Value splat(OpBuilder &b, Location loc, VectorType type, Value value) {
+Value splat(OpBuilder &b, Location loc, ShapedType type, Value value) {
   return b.create<MojoSplatScalar>(loc, type, value, type.getNumElements());
 }
 
@@ -142,6 +142,50 @@ struct Mask : OpConversionPattern<vector::CreateMaskOp> {
   }
 };
 
+// Mojo's SIMD floating comparisons are ordered. Classify NaNs by their
+// magnitude bits before selecting the numeric operand.
+Value nanMask(OpBuilder &b, Location loc, Value input) {
+  auto type = cast<ShapedType>(input.getType());
+  auto element = cast<FloatType>(type.getElementType());
+  auto infinity = APFloat::getInf(element.getFloatSemantics()).bitcastToAPInt();
+  auto intType = b.getIntegerType(infinity.getBitWidth());
+  auto intVector = type.clone(intType);
+  auto constant = [&](const APInt &value) {
+    Value scalar = b.create<arith::ConstantOp>(loc, b.getIntegerAttr(intType, value));
+    return splat(b, loc, intVector, scalar);
+  };
+  Value bits = b.create<arith::BitcastOp>(loc, intVector, input);
+  Value magnitude = b.create<arith::AndIOp>(
+      loc, bits, constant(APInt::getSignedMaxValue(infinity.getBitWidth())));
+  return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, magnitude,
+                                constant(infinity));
+}
+
+bool simdMaxNum(Type result) {
+  auto type = dyn_cast<ShapedType>(result);
+  if (!type || !type.hasStaticShape() || type.getRank() != 1 ||
+      (isa<VectorType>(type) && cast<VectorType>(type).isScalable()))
+    return false;
+  auto elem = type.getElementType();
+  return elem.isF16() || elem.isBF16() || elem.isF32() || elem.isF64();
+}
+
+struct VectorMaxNum : OpConversionPattern<arith::MaxNumFOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(arith::MaxNumFOp op,
+                                OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    if (!simdMaxNum(op.getType()))
+      return failure();
+    auto loc = op.getLoc();
+    Value lhs = adaptor.getLhs(), rhs = adaptor.getRhs();
+    Value greater = rw.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OGT, lhs, rhs);
+    Value chooseLhs = rw.create<arith::OrIOp>(loc, greater, nanMask(rw, loc, rhs));
+    rw.replaceOpWithNewOp<arith::SelectOp>(op, chooseLhs, lhs, rhs);
+    return success();
+  }
+};
+
 StringRef nativeReduction(vector::CombiningKind kind, Type type) {
   using Kind = vector::CombiningKind;
   switch (kind) {
@@ -179,17 +223,7 @@ struct Reduction : OpConversionPattern<vector::ReductionOp> {
     if (type.isF32() && vectorType.getRank() == 1 &&
         op.getKind() == vector::CombiningKind::MAXNUMF) {
       Value input = a.getVector();
-      auto intVector = VectorType::get(vectorType.getShape(), rw.getI32Type());
-      Value bits = rw.create<arith::BitcastOp>(loc, intVector, input);
-      // Mojo's SIMD floating comparisons are ordered. Inspect the magnitude
-      // bits so maxnum ignores NaNs while retaining NaN for an all-NaN strip.
-      Value absMask = rw.create<arith::ConstantIntOp>(loc, 0x7fffffff, 32);
-      Value infinity = rw.create<arith::ConstantIntOp>(loc, 0x7f800000, 32);
-      Value magnitude = rw.create<arith::AndIOp>(
-          loc, bits, splat(rw, loc, intVector, absMask));
-      Value nan = rw.create<arith::CmpIOp>(
-          loc, arith::CmpIPredicate::sgt, magnitude,
-          splat(rw, loc, intVector, infinity));
+      Value nan = nanMask(rw, loc, input);
       Value negativeInfinity = rw.create<arith::ConstantFloatOp>(
           loc, APFloat::getInf(APFloat::IEEEsingle(), true), cast<FloatType>(type));
       Value numbers = rw.create<arith::SelectOp>(
@@ -302,6 +336,19 @@ struct Fma : OpConversionPattern<vector::FMAOp> {
 
 void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
   gate.illegalDialects.insert(vector::VectorDialect::getDialectNamespace().str());
+  unit.patterns.push_back(
+      {{"vector-maxnum", "mojo@realized", compilerinfra::PatternKind::Conversion,
+        {arith::MaxNumFOp::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *types,
+           const compilerinfra::TargetProfile &) {
+          patterns.add<VectorMaxNum>(*types, patterns.getContext());
+        }, true,
+        {{arith::MaxNumFOp::getOperationName().str(),
+          [](Operation *op, const compilerinfra::TargetProfile &) {
+            return !simdMaxNum(op->getResult(0).getType());
+          }}},
+        [](DialectRegistry &r) { r.insert<RowMojoDialect, arith::ArithDialect>(); }},
+       COMPILERINFRA_SOURCE});
   unit.patterns.push_back(
       {{"member-vectors", "mojo@realized", compilerinfra::PatternKind::Conversion,
         {vector::TransferReadOp::getOperationName().str(),

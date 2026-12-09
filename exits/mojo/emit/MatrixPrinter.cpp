@@ -274,7 +274,7 @@ TerminalPrinter mojoMatrixPrinter() {
 
   enterLocal("arith.select",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               if (isa<VectorType>(view.operandType(0))) {
+               if (isa<ShapedType>(view.operandType(0))) {
                  c.line("var " + view.result(0).str() + " = " +
                         view.operand(0).str() + ".select(" +
                         view.operand(1).str() + ", " + view.operand(2).str() + ")");
@@ -871,7 +871,7 @@ TerminalPrinter mojoMatrixPrinter() {
                  return llvm::createStringError(
                      "unsupported arith.cmpf predicate");
                }
-               if (isa<VectorType>(view.operandType(0))) {
+               if (isa<ShapedType>(view.operandType(0))) {
                  StringRef method = llvm::StringSwitch<StringRef>(tok)
                                    .Case("==", "eq").Case("!=", "ne")
                                    .Case("<", "lt").Case("<=", "le")
@@ -939,7 +939,7 @@ TerminalPrinter mojoMatrixPrinter() {
                    return "(uint" + bits + "_t)(" + value + ")";
                  return value + ".cast[DType.uint" + bits + "]()";
                };
-               if (isa<VectorType>(view.operandType(0))) {
+               if (isa<ShapedType>(view.operandType(0))) {
                  StringRef method = llvm::StringSwitch<StringRef>(tok)
                                    .Case("==", "eq").Case("!=", "ne")
                                    .Case("<", "lt").Case("<=", "le")
@@ -970,13 +970,10 @@ TerminalPrinter mojoMatrixPrinter() {
                auto lhs = view.operand(0).str(), rhs = view.operand(1).str(),
                     res = view.result(0).str();
                if (isa<ShapedType>(view.resultType(0)))
-                 c.line("var " + res + " = " + lhs + ".ne(" + lhs +
-                        ").select(" + lhs + ", " + rhs + ".ne(" + rhs +
-                        ").select(" + rhs + ", max(" + lhs + ", " + rhs + ")))");
-               else
-                 c.line("var " + res + " = " + lhs + " if isnan(" + rhs +
-                        ") else (" + rhs + " if isnan(" + lhs +
-                        ") else max(" + lhs + ", " + rhs + "))");
+                 return llvm::createStringError("vector maxnum requires legalization");
+               c.line("var " + res + " = " + lhs + " if isnan(" + rhs +
+                      ") else (" + rhs + " if isnan(" + lhs +
+                      ") else max(" + lhs + ", " + rhs + "))");
                return llvm::Error::success();
              });
 
