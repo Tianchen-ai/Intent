@@ -2,6 +2,9 @@
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "intentdsl/levels/storage/dsa/ir/Matrix.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -10,6 +13,8 @@
 
 #define GET_OP_CLASSES
 #include "intentdsl/levels/storage/dsa/Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace intentdsl::dsa {
 using namespace mlir;
@@ -72,12 +77,14 @@ struct ProductSchedule {
         arg.getArgNumber(), "block.strides").asArrayRef();
   }
   int64_t pitch(Value view) { return strides(view).front(); }
-  Value address(Value base, ValueRange coords, ArrayRef<int64_t> pitches) {
+  Value address(Value base, ValueRange coords, ArrayRef<int64_t> pitches,
+                Type element = {}) {
     auto type = cast<MemRefType>(base.getType());
     auto space = type.getMemorySpace();
     if (!space)
       space = b.getStringAttr("external");
-    auto ptr = MemRefType::get({ShapedType::kDynamic}, type.getElementType(), AffineMap{}, space);
+    auto ptr = MemRefType::get({ShapedType::kDynamic},
+        element ? element : type.getElementType(), AffineMap{}, space);
     SmallVector<Value> strides;
     for (int64_t stride : pitches)
       strides.push_back(number(stride));
@@ -236,6 +243,153 @@ struct ProductSchedule {
     fence(FenceScope::Compute);
   }
 };
+
+Value decodeScaledByte(ProductSchedule &s, Value byte, Value scale,
+                       const kir::MX8Block &layout) {
+  auto &b = s.b;
+  auto loc = s.loc;
+  auto i32 = [&](int32_t value) -> Value {
+    return b.create<arith::ConstantIntOp>(loc, value, 32);
+  };
+  auto f32 = [&](float value) -> Value {
+    return b.create<arith::ConstantFloatOp>(loc, APFloat(value), b.getF32Type());
+  };
+  Value sign = b.create<arith::AndIOp>(loc, byte, i32(128));
+  Value magnitude = b.create<arith::AndIOp>(loc, byte, i32(127));
+  Value mantissa = b.create<arith::AndIOp>(loc, magnitude, i32(7));
+  Value exponent = b.create<arith::ShRUIOp>(loc, magnitude, i32(3));
+  Value exceptional = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                              magnitude, i32(127));
+  Value biased = b.create<arith::AddIOp>(loc, exponent, i32(120));
+  Value normal = b.create<arith::OrIOp>(
+      loc, b.create<arith::ShLIOp>(loc, biased, i32(23)),
+      b.create<arith::ShLIOp>(loc, mantissa, i32(20)));
+  Value bits = b.create<arith::OrIOp>(
+      loc, b.create<arith::ShLIOp>(loc, sign, i32(24)),
+      b.create<arith::SelectOp>(loc, exceptional, i32(0x7fc00000), normal));
+  Value negative = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, sign, i32(0));
+  Value signedUnit = b.create<arith::SelectOp>(loc, negative, f32(-1), f32(1));
+  Value significand = b.create<arith::SIToFPOp>(loc, b.getF32Type(), mantissa);
+  Value denormal = b.create<arith::MulFOp>(
+      loc, b.create<arith::MulFOp>(loc, signedUnit, significand), f32(0x1p-9f));
+  Value isNormal = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne,
+                                           exponent, i32(0));
+  Value decoded = b.create<arith::SelectOp>(loc, isNormal,
+      b.create<arith::BitcastOp>(loc, b.getF32Type(), bits), denormal);
+  Value missingScale = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                               scale, i32(layout.nan));
+  Value lowestScale = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, scale, i32(0));
+  Value scaleExponent = b.create<arith::AddIOp>(loc, scale, i32(127 - layout.bias));
+  Value scaleBits = b.create<arith::SelectOp>(
+      loc, missingScale, i32(0x7fc00000),
+      b.create<arith::SelectOp>(loc, lowestScale, i32(1 << (149 - layout.bias)),
+                               b.create<arith::ShLIOp>(loc, scaleExponent, i32(23))));
+  return b.create<arith::MulFOp>(loc, decoded,
+      b.create<arith::BitcastOp>(loc, b.getF32Type(), scaleBits));
+}
+
+void accumulateScaledPanels(ProductSchedule &s, block::MatrixAccess &p,
+                            const kir::MX8Block &layout, Value accumulator,
+                            Value row, Value col, Value nr, Value nc) {
+  auto &b = s.b;
+  auto loc = s.loc;
+  Value left = p.dot.getOperand(0), leftScale = p.dot.getOperand(1);
+  Value right = p.dot.getOperand(2);
+  kir::RightScale rightScale(p.dot);
+  Value decoded = s.buffer("decoded_row"), scaled = s.buffer("scale_tmp");
+  Value zero = s.number(0), one = s.number(1), columns = s.number(p.tile[1]);
+  auto f32 = b.getF32Type();
+  Value initial = b.create<arith::ConstantOp>(loc, b.getZeroAttr(f32));
+  b.create<LocalFillOp>(loc, accumulator, s.number(p.tile[0] * p.tile[1]), initial);
+  if (p.shape[1] % p.tile[1])
+    b.create<LocalFillOp>(loc, decoded, s.number(layout.group * p.tile[1]), initial);
+  auto byte = [&](Value source, ValueRange indices) -> Value {
+    auto i8 = b.getI8Type();
+    Value addr = s.address(source, indices, s.strides(source), i8);
+    Value raw = b.create<LoadElementOp>(loc, i8, addr, zero);
+    return b.create<arith::ExtUIOp>(loc, b.getI32Type(), raw);
+  };
+  auto update = [&](Value output, Value lhs, Value rhs, bool multiply) {
+    auto apply = b.create<LocalApplyOp>(loc, output, columns, columns,
+        b.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{},
+        ValueRange{lhs, rhs});
+    OpBuilder::InsertionGuard saved(b);
+    auto *body = b.createBlock(&apply.getBody(), {}, {f32, f32}, {loc, loc});
+    Value x = body->getArgument(0), y = body->getArgument(1);
+    Value value = multiply ? Value(b.create<arith::MulFOp>(loc, x, y))
+                           : Value(b.create<arith::AddFOp>(loc, x, y));
+    b.create<Finish>(loc, value);
+  };
+  s.loop(zero, s.number(p.shape[2] / layout.group), one, [&](Value group) {
+    s.loop(zero, nc, one, [&](Value j) {
+      Value column = s.add(col, j);
+      SmallVector<Value, 2> coords(2);
+      coords[rightScale.column] = column;
+      coords[rightScale.group] = group;
+      Value factor = byte(rightScale.view, coords);
+      s.loop(zero, s.number(layout.group), one, [&](Value k) {
+        Value value = decodeScaledByte(s, byte(right, {group, k, column}), factor, layout);
+        Value index = s.add(s.mul(k, columns), j);
+        b.create<StoreElementOp>(loc, decoded, index, value);
+      });
+    });
+    s.loop(zero, nr, one, [&](Value i) {
+      Value token = s.add(row, i), factor = byte(leftScale, {token, group});
+      Value output = s.address(accumulator, i, {p.tile[1]});
+      s.loop(zero, s.number(layout.group), one, [&](Value k) {
+        Value value = decodeScaledByte(s, byte(left, {token, group, k}), factor, layout);
+        Value rhs = s.address(decoded, k, {p.tile[1]});
+        update(scaled, rhs, value, true);
+        update(output, output, scaled, false);
+      });
+    });
+  });
+}
+
+void publishScaledTile(ProductSchedule &s, block::MatrixAccess &p, Value acc,
+                       Value output, Value row, Value col, Value nr, Value nc) {
+  auto &b = s.b;
+  auto loc = s.loc;
+  Value zero = s.number(0), one = s.number(1);
+  auto castValue = [&](Value v, Type type) -> Value {
+    Type from = v.getType();
+    if (type == from)
+      return v;
+    if (from.isInteger(32))
+      return b.create<arith::SIToFPOp>(loc, type, v);
+    if (type.isInteger(32))
+      return b.create<arith::FPToSIOp>(loc, type, v);
+    if (!from.isF32())
+      v = b.create<arith::ExtFOp>(loc, b.getF32Type(), v);
+    return type.isF32() ? v : Value(b.create<arith::TruncFOp>(loc, type, v));
+  };
+  s.loop(zero, nr, one, [&](Value i) {
+    Value r = s.add(row, i), values = s.address(acc, i, {p.tile[1]});
+    s.loop(zero, nc, one, [&](Value j) {
+      Value c = s.add(col, j);
+      Value value = b.create<LoadElementOp>(loc, b.getF32Type(), values, j);
+      for (Operation *op = p.fold.getNextNode(); op; op = op->getNextNode()) {
+        if (auto bias = dyn_cast<iblock::MatrixAddColumns>(op)) {
+          Value view = bias.getBias();
+          Value address = s.address(view, c, s.strides(view));
+          Type type = value.getType();
+          Value delta = b.create<LoadElementOp>(loc, type, address, zero);
+          if (type.isInteger(32))
+            value = b.create<arith::AddIOp>(loc, value, delta);
+          else {
+            auto f32 = b.getF32Type();
+            value = castValue(b.create<arith::AddFOp>(
+                loc, castValue(value, f32), castValue(delta, f32)), type);
+          }
+        } else if (auto convert = dyn_cast<iblock::MatrixConvertMatrix>(op)) {
+          value = castValue(value, getElementTypeOrSelf(convert.getType()));
+        }
+      }
+      Value to = s.address(output, {r, c}, s.strides(output));
+      b.create<StoreElementOp>(loc, to, zero, value);
+    });
+  });
+}
 } // namespace
 
 LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
@@ -406,18 +560,26 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
 LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
                                        RewriterBase &b) {
   auto setup = dyn_cast<MatrixSetup>(p.fold.getRegion(0).front().front());
+  bool scaled = p.dot.getName().stripDialect() == "scaled_contract";
   if (!setup || setup->hasAttr("dsa.core_tile") ||
-      p.dot.getName().stripDialect() != "contract")
+      (!scaled && p.dot.getName().stripDialect() != "contract"))
     return success();
   auto writeback = setup->getAttrOfType<StringAttr>("dsa.writeback");
   bool routed = writeback == "routed-row-dma";
-  if (!routed && writeback != "pitched-dma")
+  if (!scaled && !routed && writeback != "pitched-dma")
     return success();
   auto elem = [](Value v) { return cast<MemRefType>(v.getType()).getElementType(); };
-  Value left = p.dot.getOperand(0), right = p.dot.getOperand(1),
+  Value left = p.dot.getOperand(0), right = p.dot.getOperand(scaled ? 2 : 1),
         out = p.domain.getOperand(0);
-  if (!elem(left).isF16() || !elem(right).isF16())
+  kir::MX8Type encoding;
+  if (scaled) {
+    auto storage = p.dot.getAttrOfType<TypeAttr>("kir.storage");
+    encoding = storage ? dyn_cast<kir::MX8Type>(storage.getValue()) : kir::MX8Type{};
+    if (!encoding)
+      return p.dot.emitError("native scaled panels require E4M3 storage");
+  } else if (!elem(left).isF16() || !elem(right).isF16()) {
     return success();
+  }
   auto *epilogue = p.fold.getNextNode();
   bool narrow = epilogue && epilogue->getName().stripDialect() == "convert_matrix" &&
                 elem(out).isF16();
@@ -425,15 +587,15 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
   bool direct = writeback != "indexed-store" && publish &&
                 publish->getName().stripDialect() == "publish_matrix" &&
                 (narrow || elem(out).isF32());
-  if (!direct)
+  if (!scaled && !direct)
     return success();
   auto &reads = setup.getTransfers().front();
   auto lhsTransfer = reads.front().getAttrOfType<StringAttr>("dsa.transfer");
-  if (lhsTransfer != (routed ? "routed-row-dma" : "pitched-dma"))
+  if (!scaled && lhsTransfer != (routed ? "routed-row-dma" : "pitched-dma"))
     return success();
   auto rhsTransfer = reads.front().getNextNode()->getAttrOfType<StringAttr>("dsa.transfer");
   bool filterMajor = rhsTransfer == "filter-major-dma";
-  if (!filterMajor && rhsTransfer != "pitched-dma")
+  if (!scaled && !filterMajor && rhsTransfer != "pitched-dma")
     return success();
 
   auto fn = p.fn;
@@ -477,11 +639,11 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
     coordinates[kAxis] = k;
     return s.address(view, coordinates, s.strides(view));
   };
-  int64_t ak = p.axis("lhs_k"), ab = p.axis("lhs_batch");
-  int64_t rk = p.axis("rhs_k"), rb = p.axis("rhs_batch");
+  int64_t ak = scaled ? 0 : p.axis("lhs_k"), ab = scaled ? -1 : p.axis("lhs_batch");
+  int64_t rk = scaled ? 0 : p.axis("rhs_k"), rb = scaled ? -1 : p.axis("rhs_batch");
   int64_t af = p.freeAxis(left, ak, ab), rf = p.freeAxis(right, rk, rb);
-  int64_t leftPitch = p.stride(left, af);
-  int64_t rightPitch = p.stride(right, filterMajor ? rf : rk);
+  int64_t leftPitch = scaled ? 0 : p.stride(left, af);
+  int64_t rightPitch = scaled ? 0 : p.stride(right, filterMajor ? rf : rk);
   auto validPitch = [](int64_t pitch) { return pitch >= 0 && pitch <= INT32_MAX / 2; };
   bool async = validPitch(leftPitch) && validPitch(rightPitch);
   auto load = [&](Value dst, Value src, Value width, int64_t dp, int64_t sp,
@@ -532,7 +694,14 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
       b.create<PanelContractOp>(loc, acc, lhs, packed, filter, carry, bm, bn, bk, false);
       s.fence(FenceScope::Compute);
     };
-    if (p.shape[2] > bk)
+    if (scaled) {
+      accumulateScaledPanels(s, p, encoding.getLayout(), acc, row, col, nr, nc);
+      if (!direct) {
+        s.fence(FenceScope::Compute);
+        publishScaledTile(s, p, acc, out, row, col, nr, nc);
+        return;
+      }
+    } else if (p.shape[2] > bk)
       s.loop(zero, s.number(p.shape[2]), s.number(bk), panel);
     else if (p.shape[2] > 0)
       panel(zero);

@@ -306,56 +306,6 @@ struct MatrixLowerer {
     return b.create<arith::DivSIOp>(loc, raw, cI64(q));
   }
 
-  // Decode E4M3FN byte x and E8M0 scale byte strictly from KIR MX8Block layout.
-  Value decodeMX8(Value xByte, Value scaleByte,
-                  const intentdsl::kir::MX8Block &mx) {
-    Value sign = b.create<arith::ShLIOp>(
-        loc, b.create<arith::AndIOp>(loc, xByte, cI32(128)), cI32(24));
-    Value mag = b.create<arith::AndIOp>(loc, xByte, cI32(127));
-    Value m = b.create<arith::AndIOp>(loc, mag, cI32(7));
-    Value e = b.create<arith::ShRUIOp>(loc, mag, cI32(3));
-    Value isNanVal =
-        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, mag, cI32(127));
-    Value normBits = b.create<arith::OrIOp>(
-        loc, sign,
-        b.create<arith::SelectOp>(
-            loc, isNanVal, cI32(0x7fc00000),
-            b.create<arith::OrIOp>(
-                loc,
-                b.create<arith::ShLIOp>(
-                    loc, b.create<arith::AddIOp>(loc, e, cI32(120)), cI32(23)),
-                b.create<arith::ShLIOp>(loc, m, cI32(20)))));
-    Value normF = b.create<arith::BitcastOp>(loc, b.getF32Type(), normBits);
-    Value neg = b.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::ne,
-        b.create<arith::AndIOp>(loc, xByte, cI32(128)), cI32(0));
-    Value sgnF =
-        b.create<arith::SelectOp>(loc, neg, cF32(-1.0f), cF32(1.0f));
-    Value subF = b.create<arith::MulFOp>(
-        loc,
-        b.create<arith::MulFOp>(
-            loc, sgnF, b.create<arith::SIToFPOp>(loc, b.getF32Type(), m)),
-        cF32(0.001953125f));
-    Value isNorm =
-        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, e, cI32(0));
-    Value valF = b.create<arith::SelectOp>(loc, isNorm, normF, subF);
-
-    Value scNan = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
-                                          scaleByte, cI32(mx.nan));
-    Value scZero = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
-                                           scaleByte, cI32(0));
-    int32_t zeroExpBits = 1 << (149 - mx.bias);
-    Value shiftedSc = b.create<arith::ShLIOp>(
-        loc, b.create<arith::AddIOp>(loc, scaleByte, cI32(127 - mx.bias)),
-        cI32(23));
-    Value factorBits = b.create<arith::SelectOp>(
-        loc, scNan, cI32(0x7fc00000),
-        b.create<arith::SelectOp>(loc, scZero, cI32(zeroExpBits), shiftedSc));
-    Value factorF =
-        b.create<arith::BitcastOp>(loc, b.getF32Type(), factorBits);
-    return b.create<arith::MulFOp>(loc, valF, factorF);
-  }
-
   Value decodeScalarQuantCode(Value codeI32,
                               const intentdsl::kir::QuantFormatSpec &spec) {
     if (spec.valueCode == intentdsl::kir::QuantValueCode::Fp4E2M1) {
@@ -1012,64 +962,6 @@ struct MatrixLowerer {
             });
           });
     });
-  }
-
-  LogicalResult emitScaledMX8(Value acc, Value r, Value c, Value nr, Value nc) {
-    auto mxAttr = p.dot.getAttrOfType<TypeAttr>("kir.storage");
-    if (!mxAttr || !isa<intentdsl::kir::MX8Type>(mxAttr.getValue()))
-      return p.dot.emitError("native BANG C MX8 panels require E4M3 storage");
-    auto mx = cast<intentdsl::kir::MX8Type>(mxAttr.getValue()).getLayout();
-    int64_t bn = p.tile[1];
-    Value a = p.dot.getOperand(0), sa = p.dot.getOperand(1),
-          rhs = p.dot.getOperand(2);
-    intentdsl::kir::RightScale rightScale(p.dot);
-    Value rightBuf = buffer("decoded_row");
-    Value tmpBuf = buffer("scale_tmp");
-
-    fillVec(acc, cI64(p.tile[0] * bn), cF32(0.0f));
-    int64_t groups = p.shape[2] / mx.group;
-    forLoop(cI64(0), cI64(groups), cI64(1), [&](Value u) {
-      forLoop(cI64(0), nc, cI64(1), [&](Value j) {
-        Value cj = b.create<arith::AddIOp>(loc, c, j);
-        SmallVector<Value> sbCoords(2);
-        sbCoords[rightScale.column] = cj;
-        sbCoords[rightScale.group] = u;
-        Value sbByte = b.create<arith::ExtUIOp>(
-            loc, b.getI32Type(),
-            loadAt(globalPtr(rightScale.view, sbCoords, b.getI8Type()), cI64(0),
-                   b.getI8Type()));
-        forLoop(cI64(0), cI64(mx.group), cI64(1), [&](Value t) {
-          Value bByte = b.create<arith::ExtUIOp>(
-              loc, b.getI32Type(),
-              loadAt(globalPtr(rhs, {u, t, cj}, b.getI8Type()), cI64(0),
-                     b.getI8Type()));
-          Value dec = decodeMX8(bByte, sbByte, mx);
-          Value idx = b.create<arith::AddIOp>(
-              loc, b.create<arith::MulIOp>(loc, t, cI64(bn)), j);
-          storeAt(rightBuf, idx, dec);
-        });
-      });
-
-      forLoop(cI64(0), nr, cI64(1), [&](Value i) {
-        Value ri = b.create<arith::AddIOp>(loc, r, i);
-        Value saByte = b.create<arith::ExtUIOp>(
-            loc, b.getI32Type(),
-            loadAt(globalPtr(sa, {ri, u}, b.getI8Type()), cI64(0),
-                   b.getI8Type()));
-        Value accRow = makeAddr(acc, {i}, {cI64(bn)}, 1);
-        forLoop(cI64(0), cI64(mx.group), cI64(1), [&](Value t) {
-          Value aByte = b.create<arith::ExtUIOp>(
-              loc, b.getI32Type(),
-              loadAt(globalPtr(a, {ri, u, t}, b.getI8Type()), cI64(0),
-                     b.getI8Type()));
-          Value av = decodeMX8(aByte, saByte, mx);
-          Value rRow = makeAddr(rightBuf, {t}, {cI64(bn)}, 1);
-          b.create<VecScalarOp>(loc, tmpBuf, rRow, av, cI64(bn), VecScalarOpcode::Mul);
-          b.create<VecBinaryOp>(loc, accRow, accRow, tmpBuf, cI64(bn), VecBinaryOpcode::Add);
-        });
-      });
-    });
-    return success();
   }
 
   // Lower window_contract row-scale sub-DAG on BK-lane NRAM vectors.
@@ -3544,9 +3436,6 @@ struct MatrixLowerer {
         Value strictFlag = cI1(false);
         if (mode == "sparse-wram") {
           emitSparseMatrix(acc, r, c, nr, nc);
-        } else if (mode == "scaled-f32") {
-          if (failed(emitScaledMX8(acc, r, c, nr, nc)))
-            status = failure();
         } else if (mode == "quant-format") {
           if (failed(emitQuantizedFromDescriptor(acc, r, c, nr, nc, quantLut)))
             status = failure();

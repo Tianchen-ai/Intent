@@ -46,6 +46,8 @@ inline mlir::LogicalResult bindMatrix(mlir::func::FuncOp fn, unsigned phase,
     if (name == "q4k_dot")
       return p.dot.emitError(
           "software quantization is expressed via orthogonal Python author primitives");
+    if (name == "scaled_contract")
+      return p.dot.emitError("expected a placed DSA scaled matrix launch");
     if (name == "quant_contract") {
       const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
       if (!spec ||
@@ -56,7 +58,6 @@ inline mlir::LogicalResult bindMatrix(mlir::func::FuncOp fn, unsigned phase,
             "only hardware BlockScaledPair MXFP4 quant_contract is supported");
     }
     StringRef primitive = name == "sparse_matrix"       ? "sparse-wram"
-                          : name == "scaled_contract"     ? "scaled-f32"
                           : name == "quant_contract"      ? "quant-format"
                           : type.isF16() || type.isBF16() ? "wram-conv"
                           : type.isInteger(8)             ? "exact-i8-conv"
