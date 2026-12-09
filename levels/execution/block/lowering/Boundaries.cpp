@@ -29,6 +29,8 @@ namespace CI_UNIT_NAMESPACE {
 void normalize(OpPassManager &);
 void registerRowTransforms(Unit &);
 void registerOwnerCandidates(Unit &);
+void registerRowToOwner(Unit &);
+void cleanRowProjection(OpPassManager &);
 void registerRealizer(Unit &);
 namespace {
 struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
@@ -223,6 +225,7 @@ void bind(Unit &unit) {
   unit.families.push_back({{std::move(f), "block@decided", "block@realized"},
                            COMPILERINFRA_SOURCE});
   registerRowTransforms(unit);
+  registerRowToOwner(unit);
   unit.contributions.push_back(
       {{"carry-storage", "block@panels",
         [](OpPassManager &pm, const TargetProfile &p) {
@@ -253,6 +256,8 @@ void bind(Unit &unit) {
               intentdsl::kir::buildPanels(pm,"block",width,features,profile.services.get<intentdsl::CallFacts>(),residentWidth, caps && caps->binary64RowReductions);
             }
             if (phase=="formed") {
+              if (profile.name == "triton" || profile.name == "cutile")
+                cleanRowProjection(pm);
               auto *machine =
                   profile.services.get<intentdsl::block::OwnerMachine>();
               int64_t resident = machine ? machine->residentElements : 0;
