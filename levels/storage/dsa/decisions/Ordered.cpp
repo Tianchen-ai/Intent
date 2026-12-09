@@ -2,6 +2,7 @@
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/PlaneStencil.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "Plan.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/PatternMatch.h"
@@ -407,6 +408,13 @@ void ownerSupply(Unit &u) {
   f.verify = [](Operation *o, Attribute a,
                 const TargetProfile &p) -> llvm::Error {
     auto d = dyn_cast<DictionaryAttr>(a);
+    if (d && d.contains("library_impl")) {
+      auto fn = o->getParentOfType<func::FuncOp>();
+      if (dsa::planLibrary(fn, p) != d)
+        return llvm::createStringError("owner publication differs from the library ABI");
+      return p.checkImplementationForOp(
+          d.getAs<StringAttr>("library_impl").getValue(), fn);
+    }
     auto b = d ? d.getAs<IntegerAttr>("bytes") : IntegerAttr();
     auto fn = o->getParentOfType<func::FuncOp>();
     auto mode = d ? d.getAs<StringAttr>("mode") : StringAttr();
@@ -452,6 +460,12 @@ void ownerSupply(Unit &u) {
   f.verifyCandidate = [](Operation *, const StructuralCandidate &c,
                          const TargetProfile &) -> llvm::Error {
     auto d = dyn_cast<DictionaryAttr>(c.value);
+    if (d && d.contains("library_impl") && c.id == "library-cnnl" &&
+        c.topology == "external-library" &&
+        c.preconditions == std::vector<std::string>{"exact-library-abi"} &&
+        c.implementations == std::vector<std::string>{
+            d.getAs<StringAttr>("library_impl").getValue().str()})
+      return llvm::Error::success();
     if (!d || !d.getAs<StringAttr>("mode") ||
         d.getAs<StringAttr>("mode") != c.id || c.topology != c.id ||
         c.preconditions != std::vector<std::string>{"exclusive-owner"})
@@ -479,6 +493,10 @@ void ownerSupply(Unit &u) {
     };
     add("direct", 0);
     auto fn = o->getParentOfType<func::FuncOp>();
+    if (auto library = dsa::planLibrary(fn, p))
+      choices.push_back({
+          "library-cnnl", "external-library", *library, {"exact-library-abi"},
+          {library->getAs<StringAttr>("library_impl").getValue().str()}});
     if (auto rows = dsa::privateRows(fn, p))
       add("private-rows", rows->bytes);
     if (dsa::indexedRowAdd(fn, p))
@@ -505,6 +523,8 @@ void ownerSupply(Unit &u) {
                RewriterBase &b) -> llvm::Error {
     auto fn = o->getParentOfType<func::FuncOp>();
     auto d = cast<DictionaryAttr>(a);
+    if (d.contains("library_impl"))
+      return dsa::stageTransfers(fn, d, p, b);
     auto mode = d.getAs<StringAttr>("mode");
     auto bytes = d.getAs<IntegerAttr>("bytes");
 

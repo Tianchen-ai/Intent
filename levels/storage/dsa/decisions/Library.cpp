@@ -1,6 +1,9 @@
 #include "Plan.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
 
 namespace intentdsl::dsa {
 using namespace mlir;
@@ -159,6 +162,44 @@ struct Call {
   StringRef kind;
   SmallVector<Value> args;
 };
+
+std::optional<Call> ownerTranspose(Operation &space, Value domain, int64_t m,
+                                   int64_t n) {
+  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  auto owners = space.getAttrOfType<IntegerAttr>("block.owners");
+  if (!axes || axes.asArrayRef() != ArrayRef<int64_t>{0} ||
+      !owners || owners.getInt() != m || space.getNumOperands() != 1 ||
+      space.getOperand(0) != domain)
+    return {};
+  auto &body = space.getRegion(0).front();
+  if (body.getNumArguments() != 1)
+    return {};
+  scf::ForOp strip;
+  for (auto &op : body.without_terminator()) {
+    if (isa<arith::ConstantOp>(op))
+      continue;
+    if (strip || !isa<scf::ForOp>(op))
+      return {};
+    strip = cast<scf::ForOp>(op);
+  }
+  if (!strip || strip.getNumResults() ||
+      !matchPattern(strip.getLowerBound(), m_Zero()) ||
+      !matchPattern(strip.getStep(), m_One()) ||
+      getConstantIntValue(strip.getUpperBound()) != n)
+    return {};
+  auto &members = *strip.getBody();
+  if (members.getOperations().size() != 3)
+    return {};
+  auto read = dyn_cast<memref::LoadOp>(members.front());
+  auto write = dyn_cast<memref::StoreOp>(*std::next(members.begin()));
+  Value row = body.getArgument(0), col = strip.getInductionVar();
+  if (!read || !write || write.getValue() != read.getResult() ||
+      read.getMemref() != domain ||
+      !llvm::equal(read.getIndices(), ValueRange{row, col}) ||
+      !llvm::equal(write.getIndices(), ValueRange{col, row}))
+    return {};
+  return Call{"transpose", {domain, write.getMemref()}};
+}
 
 std::optional<Call> matchCall(Operation &store) {
   Value out = store.getOperand(0), v = store.getOperand(4);
@@ -320,11 +361,7 @@ planLibrary(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
       caps->libraryEstimator.empty() ||
       (fn->hasAttr("kir.owner_axis") || fn->hasAttr("kir.iteration")))
     return std::nullopt;
-  auto configs = fn->getAttrOfType<ArrayAttr>("block.configs");
-  if (!configs || configs.empty())
-    return std::nullopt;
-  auto firstRow = dyn_cast<DictionaryAttr>(configs[0]);
-  if (!firstRow || !firstRow.getAs<IntegerAttr>("id"))
+  if (fn.empty() || fn.front().empty())
     return std::nullopt;
 
   auto [mD, nD] = facts->geometry(fn);
@@ -342,6 +379,8 @@ planLibrary(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
     if (!kind || first.getNextNode() != fn.front().getTerminator())
       return std::nullopt;
     call = Call{kind.getValue(), SmallVector<Value>(first.getOperands())};
+  } else if (kir::orderedOwners(fn)) {
+    call = ownerTranspose(first, fn.getArgument(domain), m, n);
   } else if (auto *store = publication(fn, fn.getArgument(domain))) {
     call = matchCall(*store);
   }
@@ -364,7 +403,11 @@ planLibrary(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
 
   Builder b(fn.getContext());
   NamedAttrList rowAttrs;
-  rowAttrs.set("id", firstRow.get("id"));
+  auto configs = fn->getAttrOfType<ArrayAttr>("block.configs");
+  auto id = configs && !configs.empty()
+                ? cast<DictionaryAttr>(configs[0]).getAs<IntegerAttr>("id")
+                : b.getI64IntegerAttr(0);
+  rowAttrs.set("id", id);
   rowAttrs.set("bytes", b.getI64IntegerAttr(0));
   rowAttrs.set("pitch", b.getI64IntegerAttr(64));
 

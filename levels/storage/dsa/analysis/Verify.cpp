@@ -32,17 +32,19 @@ verifySupply(ModuleOp m, const compilerinfra::TargetProfile &p, bool supplied) {
   auto caps = p.services.get<LocalSupply>();
   if (fn.empty() || !llvm::hasSingleElement(fn.getBody()))
     return fn.emitError("expected one defined tile region");
-  if (auto err = intentdsl::verifyRows(fn,
+  if (fn->hasAttr("block.configs")) {
+    if (auto err = intentdsl::verifyRows(fn,
           fn->getAttrOfType<ArrayAttr>("block.configs"),
           fn->getAttrOfType<StringAttr>("block.topology"),
           fn->getAttrOfType<DenseI64ArrayAttr>("block.guard"), p))
-    return fn.emitError() << llvm::toString(std::move(err));
-  Builder builder(m.getContext());
-  if (fn->getAttr("block.grid") !=
-      builder.getStrArrayAttr({"ceildiv", "M", "rows"}))
-    return fn.emitError("row ownership requires the parent's instance grid");
-  if (!supplied && failed(intentdsl::verifyMapping(m, p, "block")))
-    return failure();
+      return fn.emitError() << llvm::toString(std::move(err));
+    Builder builder(m.getContext());
+    if (fn->getAttr("block.grid") !=
+        builder.getStrArrayAttr({"ceildiv", "M", "rows"}))
+      return fn.emitError("row ownership requires the parent's instance grid");
+    if (!supplied && failed(intentdsl::verifyMapping(m, p, "block")))
+      return failure();
+  }
   if (!d || !caps || !d.getAs<ArrayAttr>("rows") ||
       d.getAs<ArrayAttr>("rows").empty() || !d.getAs<IntegerAttr>("depth") ||
       !d.getAs<IntegerAttr>("batch"))
@@ -75,7 +77,8 @@ LogicalResult verifyLocalCapacity(func::FuncOp fn,
           wram = ms ? ms->wramBytes : 0, sram = ms ? ms->sramBytes : 0;
   // Row configurations share a single dynamically pitched arena. Reserve its
   // largest specialization.
-  if (auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout")) {
+  if (auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
+      layout && fn->hasAttr("block.configs")) {
     for (auto a : fn->getAttrOfType<ArrayAttr>("block.configs")) {
       unsigned tasks = 0;
       if (cast<DictionaryAttr>(a)

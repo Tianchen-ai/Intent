@@ -268,11 +268,11 @@ LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
   auto fn = *funcs.begin();
   if (failed(intentdsl::verifyDomain(fn)) || failed(verifyAbi(fn)))
     return failure();
-  if (auto err = intentdsl::verifyRows(
-          fn, fn->getAttrOfType<ArrayAttr>("block.configs"),
-          fn->getAttrOfType<StringAttr>("block.topology"),
-          fn->getAttrOfType<DenseI64ArrayAttr>("block.guard"), profile))
-    return fn.emitError() << llvm::toString(std::move(err));
+  if (auto configs = fn->getAttrOfType<ArrayAttr>("block.configs"))
+    if (auto err = intentdsl::verifyRows(
+            fn, configs, fn->getAttrOfType<StringAttr>("block.topology"),
+            fn->getAttrOfType<DenseI64ArrayAttr>("block.guard"), profile))
+      return fn.emitError() << llvm::toString(std::move(err));
   auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
   if (!layout || !layout.contains("library_impl") ||
       !layout.getAs<ArrayAttr>("rows") ||

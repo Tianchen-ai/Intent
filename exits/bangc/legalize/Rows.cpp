@@ -12,24 +12,30 @@ llvm::Error describeRowArtifact(func::FuncOp fn, llvm::raw_pwrite_stream &out) {
     return llvm::createStringError("missing supplied DSA layout");
   auto depth = layout.getAs<IntegerAttr>("depth").getInt();
   llvm::json::Array rows;
-  for (auto a : layout.getAs<ArrayAttr>("rows")) {
-    auto allocation = cast<DictionaryAttr>(a);
-    auto id = allocation.getAs<IntegerAttr>("id");
-    for (auto attr : fn->getAttrOfType<ArrayAttr>("block.configs")) {
-      auto row = cast<DictionaryAttr>(attr);
-      if (row.get("id") != id)
-        continue;
-      unsigned tasks = 0;
-      if (row.getAs<StringAttr>("payload").getValue().getAsInteger(10, tasks))
-        return llvm::createStringError("invalid physical task count");
-      rows.push_back(llvm::json::Object{
-          {"id", id.getInt()},
-          {"rows", row.getAs<IntegerAttr>("rows").getInt()},
-          {"width", row.getAs<IntegerAttr>("width").getInt()},
-          {"bytes", allocation.getAs<IntegerAttr>("bytes").getInt()},
-          {"pitch", allocation.getAs<IntegerAttr>("pitch").getInt()},
-          {"tasks", layout.getAs<IntegerAttr>("participants").getInt()}});
+  if (auto configs = fn->getAttrOfType<ArrayAttr>("block.configs")) {
+    for (auto a : layout.getAs<ArrayAttr>("rows")) {
+      auto allocation = cast<DictionaryAttr>(a);
+      auto id = allocation.getAs<IntegerAttr>("id");
+      for (auto attr : configs) {
+        auto row = cast<DictionaryAttr>(attr);
+        if (row.get("id") != id)
+          continue;
+        unsigned tasks = 0;
+        if (row.getAs<StringAttr>("payload").getValue().getAsInteger(10, tasks))
+          return llvm::createStringError("invalid physical task count");
+        rows.push_back(llvm::json::Object{
+            {"id", id.getInt()},
+            {"rows", row.getAs<IntegerAttr>("rows").getInt()},
+            {"width", row.getAs<IntegerAttr>("width").getInt()},
+            {"bytes", allocation.getAs<IntegerAttr>("bytes").getInt()},
+            {"pitch", allocation.getAs<IntegerAttr>("pitch").getInt()},
+            {"tasks", layout.getAs<IntegerAttr>("participants").getInt()}});
+      }
     }
+  } else {
+    // A CNNL enqueue covers the entire bound call in one host entry.
+    rows.push_back(llvm::json::Object{{"id", 0}, {"rows", 1}, {"width", 1},
+                                     {"bytes", 0}, {"pitch", 64}, {"tasks", 1}});
   }
   auto abi =
       llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi").getValue());
@@ -41,8 +47,12 @@ llvm::Error describeRowArtifact(func::FuncOp fn, llvm::raw_pwrite_stream &out) {
   auto mapping = layout.contains("independent_columns")
                      ? intentdsl::block::grid(builder, true)
                      : fn->getAttrOfType<ArrayAttr>("block.grid");
-  for (auto expr : mapping)
-    axes.push_back(intentdsl::block::gridExpression(expr));
+  if (mapping) {
+    for (auto expr : mapping)
+      axes.push_back(intentdsl::block::gridExpression(expr));
+  }
+  llvm::json::Value grid = mapping ? llvm::json::Value(std::move(axes))
+                                  : llvm::json::Value(1);
   llvm::json::Object pkgObj{
       {"version", 2},
       {"source", ""},
@@ -50,10 +60,10 @@ llvm::Error describeRowArtifact(func::FuncOp fn, llvm::raw_pwrite_stream &out) {
       {"abi", std::move(*abi)},
       {"rows", std::move(rows)},
       {"depth", depth},
-      {"grid", llvm::json::Array{std::move(axes), 1, 1}},
+      {"grid", llvm::json::Array{std::move(grid), 1, 1}},
       {"guard",
-       llvm::json::Object{{"min_width", guard[0]},
-                          {"max_width", guard[1] < 0
+       llvm::json::Object{{"min_width", guard ? guard[0] : 0},
+                          {"max_width", !guard || guard[1] < 0
                                             ? llvm::json::Value(nullptr)
                                             : llvm::json::Value(guard[1])}}}};
   if (layout.contains("library_impl"))

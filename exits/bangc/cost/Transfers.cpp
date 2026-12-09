@@ -194,8 +194,10 @@ void dmaCost(Unit &u) {
         [](Operation *op, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto *facts = ctx.target.services.get<intentdsl::CallFacts>();
-          auto [m, n] = facts->geometry(op);
-          auto fn = cast<func::FuncOp>(op);
+          auto fn = dyn_cast<func::FuncOp>(op);
+          if (!fn)
+            fn = op->getParentOfType<func::FuncOp>();
+          auto [m, n] = facts->geometry(fn);
           auto d = cast<DictionaryAttr>(c.value);
           auto kind = d.getAs<StringAttr>("library_kind").getValue();
           double bytes = 0;

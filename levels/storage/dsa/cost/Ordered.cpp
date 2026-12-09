@@ -1,4 +1,5 @@
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "../decisions/Plan.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
@@ -10,9 +11,11 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto fn = o->getParentOfType<mlir::func::FuncOp>();
-          auto b = mlir::cast<mlir::DictionaryAttr>(c.value)
-                       .getAs<mlir::IntegerAttr>("bytes")
-                       .getInt();
+          auto decision = mlir::cast<mlir::DictionaryAttr>(c.value);
+          auto *supply = ctx.target.services.get<intentdsl::dsa::LocalSupply>();
+          if (decision.contains("library_impl"))
+            return ctx.local(supply->libraryEstimator);
+          auto b = decision.getAs<mlir::IntegerAttr>("bytes").getInt();
           int reads = 0, writes = 0, slices = 0;
           int64_t foldSteps = 1;
           o->walk([&](mlir::Operation *v) {
@@ -58,6 +61,27 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
           e.bottleneck = "state accesses";
           auto bw = intentdsl::quantity(ctx, "dma_in_bw", "B/ns"),
                lat = intentdsl::quantity(ctx, "dma_in_latency", "ns");
+          if (auto library = intentdsl::dsa::planLibrary(fn, ctx.target);
+              library && library->getAs<mlir::StringAttr>("library_kind") ==
+                             "transpose") {
+            auto *facts = ctx.target.services.get<intentdsl::CallFacts>();
+            auto [rows, columns] = facts->geometry(fn);
+            auto slots = library->getAs<mlir::DenseI64ArrayAttr>("library_slots");
+            double bytes = facts->viewBytes(fn.getArgument(slots[0])) +
+                           facts->viewBytes(fn.getArgument(slots[1]));
+            double visits = rows * columns * (reads + writes);
+            auto launch = intentdsl::quantity(ctx, "launch", "ns");
+            e.scope = "full_call";
+            e.bottleneck = "scalar transposed accesses";
+            e.terms["bytes"] = {bytes, "B"};
+            e.terms["accesses"] = {visits, "count"};
+            if (bw && lat && launch) {
+              e.timeNs = *launch + bytes / *bw +
+                         visits * *lat / std::max<int64_t>(1, supply->consumers);
+              e.rows["0"] = {e.terms, e.timeNs};
+            }
+            return e;
+          }
           if (auto plan = intentdsl::dsa::privateRows(fn, ctx.target); plan) {
             double issues =
                 c.id != "private-rows"
