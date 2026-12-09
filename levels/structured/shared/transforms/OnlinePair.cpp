@@ -198,8 +198,12 @@ struct MassProof {
     auto *op = v.getDefiningOp();
     if (!op || !loop->isProperAncestor(op))
       return {};
-    if ((laneKind(lanes, op) == OnlineLanes::Broadcast ||
-        isa<arith::ExtFOp, arith::TruncFOp>(op)))
+    // CPU scalar PV must round weights at the final center. Rescaling the
+    // already rounded contribution changes that result even in exact
+    // arithmetic. Preserve the existing block contraction policy here.
+    if (laneKind(lanes, op) == OnlineLanes::Broadcast ||
+        isa<arith::ExtFOp>(op) ||
+        (!lanes.scalarWeights && isa<arith::TruncFOp>(op)))
       return op->getOperand(0);
     if (laneKind(lanes, op) == OnlineLanes::Sum)
       return op->getOperand(0);

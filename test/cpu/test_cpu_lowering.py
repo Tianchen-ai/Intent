@@ -610,7 +610,7 @@ def test_bound_integer_precondition():
 
 
 def test_weft_attention_online_and_brgemm_paths():
-    """Verify one score reduction in the online loop and one PV contraction per BRGEMM strip."""
+    """Verify score replay and one PV contraction per BRGEMM strip."""
     library, Compiler = _require_compiler()
     import examples
 
@@ -632,8 +632,9 @@ def test_weft_attention_online_and_brgemm_paths():
         vectorized = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
         ir = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
     assert "weft_host.task_for" in ir
-    _assert_single_online_score(vectorized, ir)
-    assert "cpu.buffer_load" not in vectorized
+    assert vectorized.count("cpu.score_product") == 1
+    assert "cpu.buffer_store" in vectorized and "cpu.buffer_load" in vectorized
+    assert "cpu.online_pair" not in vectorized and "arith.truncf " in vectorized
     with Compiler(library) as base:
         strict = dict(opts, fpmath_mode="strict")
         with base.derive({"exits": {"weft": {"options": strict}}}) as cc:
@@ -879,7 +880,7 @@ def test_weft_vectorized_class_reductions_execute():
 
 
 def test_weft_online_contraction_variants():
-    """Check score reuse, exponent form and two-sided masks in the vectorized owner."""
+    """Check online F32 and score replay with narrowed weights."""
     library, Compiler = _require_compiler()
     import examples
 
@@ -921,7 +922,8 @@ def test_weft_online_contraction_variants():
         ):
             options = {**base_opts, "arguments": arguments}
             config = {"exits": {"weft": {"options": options}}}
-            if program is examples.attention_unscaled_max:
+            versioned = program is examples.attention_unscaled_max
+            if versioned:
                 # Exercise the versioned scale guard with an online candidate.
                 # The automatic decision can retain a complete score window.
                 family = "levels/execution/cpu::ordered-owners"
@@ -930,30 +932,35 @@ def test_weft_online_contraction_variants():
                     family: dict(decision, candidate="shared-256x16")
                 }}}
             with base.derive(config) as cc:
-                root = I.canonical_ir(program)
+                root = I.canonical_ir(
+                    program, dimensions={"Element": "f32", "*B": (2,)} if versioned else None
+                )
                 ir = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
                 realized = ""
                 if ("cpu.score_product" in ir or
                     program in (examples.alibi_attention, examples.attention_unscaled_max)):
                     realized = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
-            # Runtime post-subtraction scaling uses the original two passes
-            # when the scale cannot keep the running maximum a stable origin.
-            online = ir.split("\n        } else {", 1)[0] if exponent == "math.exp " else ir
-            _assert_single_online_score(online, realized)
-            assert online.count(exponent) == 2  # score weights and carry rescale
-            assert "cpu.buffer_store" not in online
-            assert "cpu.local_buffer" not in online
-            if exponent == "math.exp2 ":
-                assert '"denormal-fp-math" = "preserve-sign"' in online
-            else:
+            if versioned:
+                # Nonpositive runtime scales keep the author's two passes.
+                online = ir.split("\n        } else {", 1)[0]
+                _assert_single_online_score(online, realized)
+                assert online.count(exponent) == 2  # weights and carry rescale
+                assert "cpu.buffer_store" not in online and "cpu.local_buffer" not in online
                 assert "arith.cmpf ogt" in online and "arith.cmpf olt" in online
                 assert not any(float(n) == pytest.approx(-87.33654)
                                for n in re.findall(r"value = ([-+0-9.eE]+) : f32", realized))
+            else:
+                # Save QK once so PV can round weights at the full row maximum.
+                assert ir.count("cpu.score_product") == 1
+                assert "cpu.buffer_store" in ir and "cpu.buffer_load" in ir
+                assert "cpu.online_pair" not in ir and "arith.truncf " in ir
+                assert ir.count(exponent) == 2  # cached and uncached score paths
+                assert '"denormal-fp-math" = "preserve-sign"' in ir
             if program is examples.alibi_attention:
                 assert 'kind = "exp2"' in realized
                 assert 'value = -1.260000e+02 : f32' in realized
             if program is examples.sliding_window_attention:
-                assert "arith.cmpi sle" in online and "arith.cmpi sgt" in online
+                assert "arith.cmpi sle" in ir and "arith.cmpi sgt" in ir
 
 
 def test_mojo_masked_attention_feature_tail(monkeypatch):
