@@ -689,86 +689,16 @@ struct OrderedLowerer {
           scEnv[cst.getResult()] = lowerScalarExpr(bop, scEnv);
           return;
         }
-        StringRef fnName = bop.getName().getStringRef();
-        if (fnName == "arith.extf") {
-          Value inV = bop.getOperand(0);
-          if (preWidened.contains(inV)) {
-            vecEnv[bop.getResult(0)] = preWidened.lookup(inV);
+        if (auto ext = dyn_cast<arith::ExtFOp>(bop))
+          if (Value widened = preWidened.lookup(ext.getIn())) {
+            vecEnv[ext.getResult()] = widened;
             return;
           }
-          Type fromTy = inV.getType();
-          Value dst = workSlot(bop, b.getF32Type());
-          Value src = vecEnv.lookup(inV);
-          if (fromTy.isBF16())
-            makeOp("bf16_tile", {dst, src, curLanes, curLanes}, {},
-                   {b.getNamedAttr("mode", b.getStringAttr("widen"))},
-                   "bf16-tile-convert");
-          else
-            b.create<VecCastOp>(loc, dst, src, curLanes, VecCastKind::F16ToF32);
-          vecEnv[bop.getResult(0)] = dst;
-          return;
-        }
-        if (fnName == "arith.truncf") {
-          Type toTy = bop.getResult(0).getType();
-          Value dst = workSlot(bop, toTy);
-          Value src = vecEnv.lookup(bop.getOperand(0));
-          if (toTy.isBF16())
-            makeOp("bf16_tile",
-                   {dst, src, narrowScratch, curLanes, curLanes}, {},
-                   {b.getNamedAttr("mode", b.getStringAttr("narrow"))},
-                   "bf16-tile-convert");
-          else
-            b.create<VecCastOp>(loc, dst, src, curLanes, VecCastKind::F32ToF16);
-          vecEnv[bop.getResult(0)] = dst;
-          return;
-        }
         if (bop.getAttr("dsa.cached_access") == CacheAccessAttr::get(b.getContext(), CacheAccess::ReuseShift))
           return;
         if (bop.getAttr("dsa.cached_access") == CacheAccessAttr::get(b.getContext(), CacheAccess::ReuseExp)) {
           vecEnv[bop.getResult(0)] =
               makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1);
-          return;
-        }
-        if (fnName == "math.exp" || fnName == "math.exp2") {
-          bool isExp2 = fnName == "math.exp2";
-          bool afn = compilerinfra::hasFastMath(&bop, arith::FastMathFlags::afn,
-                                                profile.numerical);
-          Value dst =
-              bop.getAttr("dsa.cached_access") == CacheAccessAttr::get(b.getContext(), CacheAccess::WriteExp)
-                  ? makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1)
-                  : workSlot(bop, b.getF32Type());
-          Value src = vecEnv.lookup(bop.getOperand(0));
-          SmallVector<NamedAttribute> expAttrs;
-          if (afn)
-            expAttrs.push_back(b.getNamedAttr(
-                "fastmath",
-                arith::FastMathFlagsAttr::get(
-                    b.getContext(),
-                    compilerinfra::effectiveFastMath(
-                        &bop, profile.numerical.defaultFastMath))));
-          makeOp(afn ? (isExp2 ? "row_exp2_afn" : "row_exp_afn")
-                     : (isExp2 ? "row_exp2" : "row_exp"),
-                 {dst, expRedScratch, src, curLanes, curLanes}, {}, expAttrs,
-                 afn ? (isExp2 ? "approximate-exp2" : "approximate-exp")
-                     : (isExp2 ? "exp2-u10" : "exp-u10"));
-          vecEnv[bop.getResult(0)] = dst;
-          return;
-        }
-        if (fnName == "math.log") {
-          Value src = vecEnv.lookup(bop.getOperand(0));
-          if (activeMask) {
-            Value safeSrc = workSlot(bop, b.getF32Type(), true);
-            makeOp("vec_bitselect",
-                   {safeSrc, expRedScratch, activeMask, src, cF32(1.0f),
-                    curLanes},
-                   {}, {b.getNamedAttr("mode", b.getStringAttr("vs"))},
-                   "ieee-vec-bitselect");
-            src = safeSrc;
-          }
-          Value dst = workSlot(bop, b.getF32Type());
-          makeOp("row_log", {dst, expRedScratch, src, curLanes, curLanes}, {},
-                 {}, "validated-log");
-          vecEnv[bop.getResult(0)] = dst;
           return;
         }
         if (auto cmpf = dyn_cast<arith::CmpFOp>(bop)) {
@@ -805,37 +735,27 @@ struct OrderedLowerer {
           }
           return;
         }
-        if (auto div = dyn_cast<arith::DivFOp>(bop)) {
-          Value dst = workSlot(bop, b.getF32Type());
-          auto native = b.create<intentdsl::bangc_src::VecDivRnOp>(
-              loc, dst, vecEnv.lookup(div.getLhs()), scEnv.lookup(div.getRhs()),
-              expRedScratch, curLanes, curLanes, b.getStringAttr("vs"));
-          native->setAttr("ci.implementation",
-                          b.getStringAttr("exits/bangc::ieee-div-rn-vs"));
-          vecEnv[div.getResult()] = dst;
-          return;
+        Value result = bop.getResult(0);
+        auto cache = bop.getAttrOfType<CacheAccessAttr>("dsa.cached_access");
+        Value output = cache && cache.getValue() == CacheAccess::WriteExp
+                           ? makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1)
+                           : workSlot(bop, result.getType());
+        SmallVector<Value> inputs;
+        for (Value operand : bop.getOperands())
+          inputs.push_back(vecEnv.contains(operand) ? vecEnv.lookup(operand)
+                                                     : scEnv.lookup(operand));
+        if (activeMask && isa<math::LogOp>(bop)) {
+          // Evaluate inactive lanes at a safe argument before the masked store.
+          Value safe = workSlot(bop, b.getF32Type(), true);
+          makeOp("vec_bitselect", {safe, expRedScratch, activeMask, inputs[0],
+                                    cF32(1.0f), curLanes},
+                 {}, {b.getNamedAttr("mode", b.getStringAttr("vs"))},
+                 "ieee-vec-bitselect");
+          inputs[0] = safe;
         }
-        StringRef opKind = fnName == "arith.addf"   ? "add"
-                           : fnName == "arith.subf" ? "sub"
-                                                    : "mul";
-        Value u0 = bop.getOperand(0), u1 = bop.getOperand(1);
-        bool v0 = vecEnv.contains(u0), v1 = vecEnv.contains(u1);
-        Value dst = workSlot(bop, b.getF32Type());
-        if (v0 && v1) {
-          b.create<VecBinaryOp>(loc, dst, vecEnv.lookup(u0), vecEnv.lookup(u1), curLanes,
-                                     *symbolizeVecBinaryOpcode(opKind));
-        } else if (v0) {
-          b.create<VecScalarOp>(loc, dst, vecEnv.lookup(u0), scEnv.lookup(u1), curLanes,
-                                     *symbolizeVecScalarOpcode(opKind));
-        } else if (opKind == "sub") {
-          b.create<VecScalarOp>(loc, dst, vecEnv.lookup(u1), cF32(-1.0f), curLanes,
-                                     VecScalarOpcode::Mul);
-          b.create<VecScalarOp>(loc, dst, dst, scEnv.lookup(u0), curLanes, VecScalarOpcode::Add);
-        } else {
-          b.create<VecScalarOp>(loc, dst, vecEnv.lookup(u1), scEnv.lookup(u0), curLanes,
-                                     *symbolizeVecScalarOpcode(opKind));
-        }
-        vecEnv[bop.getResult(0)] = dst;
+        Value scratch = result.getType().isBF16() ? narrowScratch : expRedScratch;
+        emitLocalApply(b, bop, output, curLanes, true, inputs, {}, scratch);
+        vecEnv[result] = output;
       };
 
       for (Operation &bop : body.without_terminator()) {
@@ -1449,13 +1369,12 @@ struct OrderedLowerer {
           } else {
             if (write)
               sync("compute");
-            forLoop(cI64(0), cI64(lanes), cI64(1), [&](Value j) {
-              Value elemG = makeAddr(gPtr, {j}, {cI64(step)}, 0);
-              if (write)
-                storeAt(elemG, cI64(0), loadAt(local, j));
-              else
-                storeAt(local, j, loadAt(elemG, cI64(0)));
-            });
+            b.create<intentdsl::dsa::StridedTransferOp>(
+                loc, write ? gPtr : local, write ? local : gPtr, cI64(1),
+                cI64(write ? step : 1), cI64(write ? 1 : step),
+                cI64(lanes - 1), false);
+            if (!write)
+              sync("io");
           }
         } else if (kind == "lane_splat") {
           fillVec(local, cI64(lanes), arg(0));

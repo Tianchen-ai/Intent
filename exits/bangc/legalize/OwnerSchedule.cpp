@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/Patterns.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -95,10 +96,63 @@ struct ConvertTransfer : OpConversionPattern<Source> {
     StringRef src = memory(args.getSource()), dst = memory(args.getDestination());
     if (src.empty() || dst.empty())
       return b.notifyMatchFailure(op, "unsupported DMA address space");
+    if constexpr (std::is_same_v<Source, dsa::StridedTransferOp>) {
+      // CNCC bang_device_functions.h:1092 and :1238 take byte pitches.
+      // In particular, the source pitch is signed even for positive strides.
+      auto fits = [&](Value count, Value view, uint64_t max) {
+        auto size = getConstantIntValue(count);
+        auto type = cast<MemRefType>(view.getType());
+        uint64_t bytes = llvm::divideCeil(type.getElementTypeBitWidth(), 8u);
+        return !size || (*size >= 0 && uint64_t(*size) <= max / bytes);
+      };
+      if (!fits(args.getSourceStride(), args.getSource(), INT32_MAX) ||
+          !fits(args.getDestinationStride(), args.getDestination(), UINT32_MAX) ||
+          !fits(args.getWidth(), args.getSource(), UINT32_MAX))
+        return b.notifyMatchFailure(op, "byte pitch or copy width exceeds CNCC DMA fields");
+    }
     auto direction = b.getStringAttr((src + "2" + dst).str());
     b.template replaceOpWithNewOp<Target>(op, TypeRange{}, args.getOperands(),
         ArrayRef<NamedAttribute>{b.getNamedAttr("direction", direction),
                                  b.getNamedAttr("async", args.getAsyncAttr())});
+    return success();
+  }
+};
+
+struct ScalarStridedTransfer : OpConversionPattern<dsa::StridedTransferOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(dsa::StridedTransferOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Type element = cast<MemRefType>(args.getSource().getType()).getElementType();
+    if (args.getAsync() ||
+        element != cast<MemRefType>(args.getDestination().getType()).getElementType())
+      return b.notifyMatchFailure(op, "scalar copy requires synchronous matching elements");
+    Location loc = op.getLoc();
+    Value one = b.create<arith::ConstantIntOp>(loc, 1, 64);
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value step = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value rows = b.create<arith::AddIOp>(loc, args.getAdditionalRows(), one);
+    Value end = b.create<arith::IndexCastOp>(loc, b.getIndexType(), rows);
+    Value width = b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getWidth());
+    b.create<scf::ForOp>(
+        loc, zero, end, step, ValueRange{},
+        [&](OpBuilder &outer, Location loc, Value row, ValueRange) {
+          Value r = outer.create<arith::IndexCastOp>(loc, outer.getI64Type(), row);
+          Value from = outer.create<arith::MulIOp>(loc, r, args.getSourceStride());
+          Value to = outer.create<arith::MulIOp>(loc, r, args.getDestinationStride());
+          outer.create<scf::ForOp>(
+              loc, zero, width, step, ValueRange{},
+              [&](OpBuilder &inner, Location loc, Value column, ValueRange) {
+                Value c = inner.create<arith::IndexCastOp>(loc, inner.getI64Type(), column);
+                Value src = inner.create<arith::AddIOp>(loc, from, c);
+                Value dst = inner.create<arith::AddIOp>(loc, to, c);
+                Value value = inner.create<LoadScalarOp>(loc, element, args.getSource(), src);
+                inner.create<StoreScalarOp>(loc, args.getDestination(), dst, value);
+                inner.create<scf::YieldOp>(loc);
+              });
+          outer.create<scf::YieldOp>(loc);
+        });
+    b.eraseOp(op);
     return success();
   }
 };
@@ -328,8 +382,10 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
                        ConvertLocalMemory<dsa::LoadElementOp, LoadScalarOp>,
                        ConvertLocalMemory<dsa::StoreElementOp, StoreScalarOp>,
                        ConvertLocalMemory<dsa::LocalFillOp, FillOp>,
-                       ConvertTransfer<dsa::TransferOp, Memcpy1DOp>,
-                       ConvertTransfer<dsa::StridedTransferOp, Memcpy2DOp>>(*converter, ctx);
+                       ConvertTransfer<dsa::TransferOp, Memcpy1DOp>>(*converter, ctx);
+          patterns.add<ConvertTransfer<dsa::StridedTransferOp, Memcpy2DOp>>(
+              *converter, ctx, 2);
+          patterns.add<ScalarStridedTransfer>(*converter, ctx, 1);
           patterns.add<ConvertPanelPrimitive<dsa::TransposePanelOp, TileTransposeOp>>(
               *converter, ctx, p, "exits/bangc::nram-transpose");
           patterns.add<ConvertPanelPrimitive<dsa::FinitePanelOp, FinitePanelOp>>(

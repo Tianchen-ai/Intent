@@ -204,6 +204,36 @@ private:
   const TargetProfile &profile;
 };
 
+struct LocalLog : OpConversionPattern<LocalApplyOp> {
+  LocalLog(TypeConverter &converter, MLIRContext *context,
+           const TargetProfile &profile)
+      : OpConversionPattern(converter, context, 2), profile(profile) {}
+
+  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (!isa_and_nonnull<math::LogOp>(singleScalar(op)))
+      return failure();
+    Value source = args.getInputs().front();
+    if (!op.getFull() || !args.getScratch() || !isa<MemRefType>(source.getType()) ||
+        !elementType(source).isF32() || !elementType(args.getOutput()).isF32())
+      return b.notifyMatchFailure(op, "requires a full f32 strip and NRAM scratch");
+    // row_log in exp.mlu uses CNCC __bang_active_loghp and repairs the
+    // values outside the intrinsic's accuracy range with scalar logf.
+    constexpr StringLiteral implementation = "exits/bangc::validated-log";
+    if (auto error = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    auto log = b.create<RowLogOp>(op.getLoc(), args.getOutput(), args.getScratch(),
+                                 source, args.getLive(), args.getLanes());
+    log->setAttr("ci.implementation", b.getStringAttr(implementation));
+    bindPatternRuntimeSource(b, *op, profile, implementation);
+    b.eraseOp(op);
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+
 struct LocalBroadcastDiv : OpConversionPattern<LocalApplyOp> {
   LocalBroadcastDiv(TypeConverter &converter, MLIRContext *context,
                     const TargetProfile &profile)
@@ -606,6 +636,17 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
         }, true, {},
         [](mlir::DialectRegistry &registry) {
           registry.insert<BangcSrcDialect, arith::ArithDialect>();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.patterns.push_back(
+      {{"local-log", "bangc@callable", PatternKind::Conversion,
+        {root, math::LogOp::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &profile) {
+          patterns.add<LocalLog>(*converter, patterns.getContext(), profile);
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, math::MathDialect>();
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
