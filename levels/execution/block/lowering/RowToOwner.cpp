@@ -1038,11 +1038,11 @@ struct CleanRowProjection
 };
 
 template <typename... Patterns>
-void registerConversion(compilerinfra::Unit &unit,
-                        std::vector<std::string> operations) {
-  std::map<std::string, compilerinfra::OpLegality> legality;
+compilerinfra::DialectGate registerConversion(compilerinfra::Unit &unit,
+                                               std::vector<std::string> operations) {
+  compilerinfra::DialectGate gate;
   for (const auto &op : operations)
-    legality.emplace(op, [](Operation *, const compilerinfra::TargetProfile &p) {
+    gate.dynamicOps.emplace(op, [](Operation *, const compilerinfra::TargetProfile &p) {
       return p.name != "triton" && p.name != "cutile";
     });
   unit.patterns.push_back(
@@ -1057,10 +1057,11 @@ void registerConversion(compilerinfra::Unit &unit,
           patterns.add<CountKeys>(*converter, patterns.getContext(),
                                   *profile.services.get<CallFacts>());
           patterns.add<Patterns...>(*converter, patterns.getContext());
-        }, false, std::move(legality), [](DialectRegistry &r) {
+        }, true, {}, [](DialectRegistry &r) {
           r.insert<arith::ArithDialect, math::MathDialect, memref::MemRefDialect,
                    scf::SCFDialect, tensor::TensorDialect>();
         }}, COMPILERINFRA_SOURCE});
+  return gate;
 }
 } // namespace
 
@@ -1068,8 +1069,8 @@ void cleanRowProjection(OpPassManager &pm) {
   pm.addNestedPass<func::FuncOp>(std::make_unique<CleanRowProjection>());
 }
 
-void registerRowToOwner(compilerinfra::Unit &unit) {
-  registerConversion<
+compilerinfra::DialectGate registerRowToOwner(compilerinfra::Unit &unit) {
+  return registerConversion<
       Read, Write, ReadOwner, WriteOwner, Constant, ColumnSum, Scan,
       SegmentFold, SegmentLength, SegmentRead, SegmentTerm,
       Ordinal, Uniform, Gather, GatherRow, MemberIndex, FillRanges, ReserveTicket,
@@ -1103,6 +1104,12 @@ void registerRowToOwner(compilerinfra::Unit &unit) {
              "block.unique_put", "block.prefix_scatter", "block.member_index",
              "block.gather_row", "block.select", "block.xor", "block.shl",
              "block.shr", "block.gt", "block.ne", "block.maximum", "block.uniform",
-             "block.fill_ranges", "block.tiles"});
+             "block.fill_ranges", "block.tiles", "block.combine",
+             "block.axis_reduce", "block.map", "block.key_counts",
+             "block.sum_columns", "block.segment_fold", "block.segment_size",
+             "block.publish_offsets", "block.scatter_fragment",
+             "block.indexed_tile_read", "block.index_read_at",
+             "block.atomic_add_at", "block.unique_put_at", "block.fill_ranges_at",
+             "block.stripe_loop", "block.stripe_load", "block.stripe_store"});
 }
 } // namespace CI_UNIT_NAMESPACE

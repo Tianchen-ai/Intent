@@ -29,7 +29,7 @@ namespace CI_UNIT_NAMESPACE {
 void normalize(OpPassManager &);
 void registerRowTransforms(Unit &);
 void registerOwnerCandidates(Unit &);
-void registerRowToOwner(Unit &);
+DialectGate registerRowToOwner(Unit &);
 void cleanRowProjection(OpPassManager &);
 void registerRealizer(Unit &);
 namespace {
@@ -247,7 +247,7 @@ void bind(Unit &unit) {
   unit.families.push_back({{std::move(f), "block@decided", "block@realized"},
                            COMPILERINFRA_SOURCE});
   registerRowTransforms(unit);
-  registerRowToOwner(unit);
+  auto rowGate = registerRowToOwner(unit);
   unit.contributions.push_back(
       {{"carry-storage", "block@panels",
         [](OpPassManager &pm, const TargetProfile &p) {
@@ -261,7 +261,7 @@ void bind(Unit &unit) {
           if (profile.name == "triton" || profile.name == "cutile")
             lowerOwners(pm, profile);
           return llvm::Error::success();
-        }, {unit.qualify("carry-storage")}, {}, false}, COMPILERINFRA_SOURCE});
+        }, {unit.qualify("carry-storage")}}, COMPILERINFRA_SOURCE});
   registerOwnerCandidates(unit);
   registerStrategies(unit);
   registerRealizer(unit);
@@ -387,7 +387,7 @@ void bind(Unit &unit) {
               return m.emitError("invalid operation or broadcast at ") << phase,
                      failure();
             return success();
-          }, {},
+          }, phase == "panels" ? rowGate : DialectGate{},
           [phase](DialectRegistry &registry) {
             if (phase == "panels" || phase == "formed")
               registry.insert<intentdsl::iblock::IblockDialect>();

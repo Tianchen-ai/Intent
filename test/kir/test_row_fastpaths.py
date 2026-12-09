@@ -101,6 +101,10 @@ def formed(kernel, backend):
 @pytest.mark.parametrize("kernel,ops", [pytest.param(k, ops, id=k.name) for k, ops in CASES])
 def test_row_collective(kernel, ops, backend):
     stage, ir = formed(kernel, backend)
+    if backend in ("triton", "cutile"):
+        assert '"block.owner_space"' in ir
+        assert all(f'"block.{op}"' not in ir for op in ops)
+        return
     if stage == "block" and kernel in (norms.rms_norm_weight_grad, norms.merge_affine_gradients):
         assert '"block.owner_space"' in ir
         return
