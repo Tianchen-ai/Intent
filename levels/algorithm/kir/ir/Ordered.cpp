@@ -407,7 +407,10 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         child->emitError("store requires a writable capture");
         return WalkResult::interrupt();
       }
-      if (!partition(v, store.getIndices())) {
+      // scatter_unique declares globally disjoint indices instead of deriving
+      // them from a rectangular owner coordinate.
+      if (!store->hasAttrOfType<UnitAttr>("kir.disjoint_write") &&
+          !partition(v, store.getIndices())) {
         child->emitError("inconsistent output ownership");
         return WalkResult::interrupt();
       }
@@ -435,6 +438,7 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         return child->emitError("expected a static slice payload"),
                WalkResult::interrupt();
     } else if (ns != "arith" && ns != "math" && child->getName().getStringRef() != "kir.map" &&
+               child->getName().getStringRef() != "block.philox_uniform" &&
                !(kind == "erfc" && (ns == "triton_src" || ns == "mojo_row" || ns == "bangc_src")) &&
                child->getName().getStringRef() != "memref.dim" &&
                child->getName().getStringRef() != "scf.for" &&

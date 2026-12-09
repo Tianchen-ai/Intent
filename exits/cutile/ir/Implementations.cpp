@@ -153,14 +153,17 @@ void registerContracts(Unit &unit) {
       if (n == "uniform") {
         if (op->getNumOperands() != 2)
           return failure();
-        auto pos = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
-        auto out = dyn_cast<RankedTensorType>(op->getResult(0).getType());
-        return success(op->getOperand(0).getType().isUnsignedInteger(64) &&
-                       pos && out && pos.getRank() >= 1 &&
-                       pos.getElementType().isUnsignedInteger(64) &&
-                       out.getElementType().isF32() &&
-                       pos.getShape() == out.getShape() &&
-                       op->hasAttr("quad_aligned") == quad);
+        Type position = op->getOperand(1).getType();
+        Type value = op->getResult(0).getType();
+        if (!op->getOperand(0).getType().isUnsignedInteger(64) ||
+            op->hasAttr("quad_aligned") != quad)
+          return failure();
+        if (auto tile = dyn_cast<RankedTensorType>(position)) {
+          Type element = tile.getElementType();
+          return success((element.isInteger(64) || element.isUnsignedInteger(64)) &&
+                         value == tile.clone(Float32Type::get(op->getContext())));
+        }
+        return success(!quad && position.isInteger(64) && value.isF32());
       }
       if (n == "reduce") {
         if (op->getNumOperands() != 2)

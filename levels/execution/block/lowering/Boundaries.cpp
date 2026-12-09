@@ -49,6 +49,28 @@ struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
     }
   }
 };
+
+void lowerOwners(OpPassManager &pm, const TargetProfile &profile) {
+  auto *machine = profile.services.get<intentdsl::block::OwnerMachine>();
+  int64_t resident = machine ? machine->residentElements : 0;
+  // Preserve a whole contiguous member fragment when it fits across a warp
+  // of independent owners.
+  if (machine && machine->warpSize > 0)
+    resident = std::max(resident, machine->residentRegisters / machine->warpSize);
+  if (!resident)
+    if (auto *caps = profile.services.get<intentdsl::RowCapacity>())
+      for (const auto &row : caps->rows)
+        if (row.rows == 1)
+          resident = std::max<int64_t>(resident, row.width);
+  // A member-wise fold schedules one owner across a token panel. Its f32
+  // members share the tile budget over at least 16 tokens.
+  int64_t fold = machine && machine->parallelMembers >= 16
+                     ? machine->contributionLimit / 16
+                     : 0;
+  intentdsl::kir::lowerPanelOwners(
+      pm, "block", profile.services.get<intentdsl::CallFacts>(), false,
+      resident, fold);
+}
 } // namespace
 void registerCost(Unit &);
 void matrixCost(Unit &);
@@ -233,6 +255,13 @@ void bind(Unit &unit) {
             intentdsl::kir::useCarryStorage(pm, *facts);
           return llvm::Error::success();
         }}, COMPILERINFRA_SOURCE});
+  unit.contributions.push_back(
+      {{"form-panel-input", "block@panels",
+        [](OpPassManager &pm, const TargetProfile &profile) {
+          if (profile.name == "triton" || profile.name == "cutile")
+            lowerOwners(pm, profile);
+          return llvm::Error::success();
+        }, {unit.qualify("carry-storage")}, {}, false}, COMPILERINFRA_SOURCE});
   registerOwnerCandidates(unit);
   registerStrategies(unit);
   registerRealizer(unit);
@@ -258,24 +287,7 @@ void bind(Unit &unit) {
             if (phase=="formed") {
               if (profile.name == "triton" || profile.name == "cutile")
                 cleanRowProjection(pm);
-              auto *machine =
-                  profile.services.get<intentdsl::block::OwnerMachine>();
-              int64_t resident = machine ? machine->residentElements : 0;
-              // Preserve complete contiguous row fragments when even a warp
-              // of independent owners fits the target's register budget.
-              if (machine && machine->warpSize > 0)
-                resident = std::max(resident, machine->residentRegisters / machine->warpSize);
-              if (!resident)
-                if (auto *caps = profile.services.get<intentdsl::RowCapacity>())
-                  for (const auto &r : caps->rows)
-                    if (r.rows == 1)
-                      resident = std::max<int64_t>(resident, r.width);
-              intentdsl::kir::lowerPanelOwners(
-                  pm, "block", profile.services.get<intentdsl::CallFacts>(),
-                  false, resident,
-                  // A member-wise fold schedules one owner across a token panel.
-                  // Its f32 members share the tile budget over at least 16 tokens.
-                  machine && machine->parallelMembers >= 16 ? machine->contributionLimit / 16 : 0);
+              lowerOwners(pm, profile);
               pm.addPass(std::make_unique<Form>());
               using intentdsl::kir::MathTarget;
               auto target = llvm::StringSwitch<std::optional<MathTarget>>(profile.name)

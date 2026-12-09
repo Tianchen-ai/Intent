@@ -65,7 +65,12 @@ int64_t indexedCarryExtent(scf::ForOp loop) {
   Value seed = loop.getInitArgs().front();
   auto slice = seed.getDefiningOp<kir::OwnerSlice>();
   auto type = dyn_cast<RankedTensorType>(seed.getType());
-  if (!slice || slice.getStoredMember() || !type || !type.hasStaticShape())
+  if (!type || !type.hasStaticShape())
+    return 0;
+  auto zero = seed.getDefiningOp<iblock::OrderedLaneSplat>();
+  bool counters = zero && type.getElementType().isInteger(32) &&
+                  matchPattern(zero.getScalar(), m_Zero());
+  if ((!slice || slice.getStoredMember()) && !counters)
     return 0;
   return llvm::PowerOf2Ceil(type.getDimSize(0));
 }

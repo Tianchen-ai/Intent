@@ -19,7 +19,10 @@ Type OwnerConversion::typeFor(Value source) const {
   auto type = source.getType();
   if (auto ranked = dyn_cast<RankedTensorType>(type)) {
     auto width = llvm::PowerOf2Ceil(memberExtents.lookup(source));
-    return tiles.shaped({tiles.rows, int64_t(width)}, ranked.getElementType());
+    auto element = ranked.getElementType();
+    if (element.isIndex())
+      element = tiles.b.getI64Type();
+    return tiles.shaped({tiles.rows, int64_t(width)}, element);
   }
   if (uniformity.varies(source))
     return tiles.lifted(source);
@@ -183,6 +186,19 @@ struct OwnerDim : ValuePattern<memref::DimOp> {
       return failure();
     rw.replaceOpWithNewOp<arith::ConstantIntOp>(
         op, c.tiles.shape(adaptor.getSource())[*index], 64);
+    return success();
+  }
+};
+
+struct OwnerPhilox : ValuePattern<iblock::PhiloxUniform> {
+  using ValuePattern::ValuePattern;
+  LogicalResult matchAndRewrite(iblock::PhiloxUniform op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    Type type = rw.getF32Type();
+    if (auto tile = dyn_cast<RankedTensorType>(adaptor.getPosition().getType()))
+      type = tile.clone(type);
+    rw.replaceOpWithNewOp<iblock::PhiloxUniform>(
+        op, type, adaptor.getKey(), adaptor.getPosition());
     return success();
   }
 };
@@ -628,7 +644,7 @@ LogicalResult analyzeStripInputs(OwnerConversion &c) {
 void populateOwnerValueConversions(RewritePatternSet &patterns,
                                    OwnerConversion &conversion) {
   patterns.add<OwnerLiteral, OwnerActiveMask, OwnerMaximum, OwnerElementwise,
-               OwnerDim, OwnerExtract, OwnerInsert, OwnerSplat, OwnerSum,
+               OwnerDim, OwnerPhilox, OwnerExtract, OwnerInsert, OwnerSplat, OwnerSum,
                OwnerMemory<memref::LoadOp>, OwnerMemory<memref::StoreOp>,
                OwnerMemory<memref::AtomicRMWOp>,
                OwnerMemoryInterface<kir::OwnerSlice>,

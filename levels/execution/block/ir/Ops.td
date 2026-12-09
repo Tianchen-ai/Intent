@@ -183,6 +183,10 @@ def Iblock_sqrt : Inst<"sqrt", [Pure]> { let arguments=(ins AnyType:$input); let
 def Iblock_uniform : Inst<"uniform", [Pure]> {
   let arguments=(ins UI64:$seed,AnyTensor:$counter);let results=(outs AnyTensor:$result);
 }
+def Iblock_PhiloxUniform : Inst<"philox_uniform", [Pure]> {
+  let arguments = (ins UI64:$key, AnyTypeOf<[I64, RankedTensorOf<[I64]>]>:$position);
+  let results = (outs AnyTypeOf<[F32, RankedTensorOf<[F32]>]>:$value);
+}
 def Iblock_Dialect_welfordOp : Op<Iblock_Dialect,"welford",[Pure]> {
   let arguments = (ins AnyRankedTensor:$samples); let results = (outs AnyTuple:$summary);
 }

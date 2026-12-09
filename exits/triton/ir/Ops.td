@@ -51,8 +51,8 @@ def Itsrc_neutralize : Inst<"neutralize"> {
   let results = (outs AnyTensor:$result);
 }
 def Itsrc_uniform : Inst<"uniform", [Pure]> {
-  let arguments = (ins UI64:$key, RankedTensorOf<[UI64]>:$position);
-  let results = (outs RankedTensorOf<[F32]>:$value);
+  let arguments = (ins UI64:$key, AnyTypeOf<[I64, RankedTensorOf<[I64, UI64]>]>:$position);
+  let results = (outs AnyTypeOf<[F32, RankedTensorOf<[F32]>]>:$value);
 }
 def Itsrc_reduce : Inst<"reduce", [Pure]> {
   let arguments = (ins AnyTensor:$value, StrAttr:$algebra);

@@ -471,6 +471,7 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
       src::TileCat::getOperationName().str(),
       src::TileHalf::getOperationName().str(),
       src::TileRunSum::getOperationName().str(),
+      src::PhiloxUniform::getOperationName().str(),
       src::Dialect_summary_reduceOp::getOperationName().str(),
       src::Dialect_summary_fieldOp::getOperationName().str(),
       src::Dialect_ScanSum::getOperationName().str()};
@@ -507,6 +508,8 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
                        ConvertRegisterTile<src::TileHalf, dst::TileHalf>>(*converter, ctx);
           patterns.add<ConvertRegisterTile<src::TileRunSum, dst::RunLengthScan>>(
               *converter, ctx, "exits/cutile::sorted-run-scan");
+          patterns.add<ConvertRegisterTile<src::PhiloxUniform, dst::Uniform>>(
+              *converter, ctx, "exits/cutile::random");
           patterns.add<ConvertRegisterTile<src::TileReduce, dst::TileReduce>>(
               *converter, ctx, "exits/cutile::row-collective");
         }, true, {},

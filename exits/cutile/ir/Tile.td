@@ -32,7 +32,7 @@ def SlabWrite : Inst<"scatter_slab",(ins AnyMemRef:$array,AnyTensor:$rows,AnyTen
 def RectSlabLoad : Inst<"rect_slab_load",(ins AnyMemRef:$array,Index:$rowBlock,Index:$columnBlock,I64Attr:$owner_axis,I64Attr:$inner_extent,BoolAttr:$broadcast_inner,BoolAttr:$allow_tma),(outs AnyTensor:$values)>;
 def RectSlabStore : Inst<"rect_slab_store",(ins AnyMemRef:$array,Index:$rowBlock,Index:$columnBlock,AnyTensor:$values,I64Attr:$owner_axis,I64Attr:$inner_extent,BoolAttr:$allow_tma),(outs)>;
 def Reduce : Inst<"reduce",(ins AnyTensor:$values,I1Tensor:$mask,StrAttr:$algebra),(outs AnyTensor:$summary),[Pure]>;
-def Uniform : Inst<"uniform",(ins UI64:$key,RankedTensorOf<[UI64]>:$position),(outs RankedTensorOf<[F32]>:$value),[Pure]>;
+def Uniform : Inst<"uniform",(ins UI64:$key,AnyTypeOf<[I64,RankedTensorOf<[I64,UI64]>]>:$position),(outs AnyTypeOf<[F32,RankedTensorOf<[F32]>]>:$value),[Pure]>;
 def Identity : Inst<"identity",(ins StrAttr:$algebra),(outs AnyType:$result)>;
 def Combine : Inst<"combine",(ins AnyType:$lhs,AnyType:$rhs,StrAttr:$algebra),(outs AnyType:$result)>;
 def Sweep : Inst<"tiles",(ins MemRefRankOf<[AnyType],[1,2,3,4]>:$domain,Variadic<AnyType>:$initial),(outs Variadic<AnyType>:$summary)> {let regions=(region AnyRegion:$body);}

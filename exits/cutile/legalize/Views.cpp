@@ -349,7 +349,8 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
     if(tma)fn->setAttr("ct_src.tma",UnitAttr::get(fn.getContext()));
     if(failed(intentdsl::specializeProjectedLayout(fn,facts,"ct_src",true))){signalPassFailure();return;}
     getOperation().walk<WalkOrder::PostOrder>([&](Operation *op) {
-      if (op->getName().getDialectNamespace() != "block")
+      if (op->getName().getDialectNamespace() != "block" ||
+          op->getName().getStringRef() == "block.philox_uniform")
         return;
       OpBuilder b(op);
       auto code = op->getName().stripDialect();

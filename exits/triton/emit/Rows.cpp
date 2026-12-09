@@ -126,9 +126,12 @@ llvm::Error localRowOp(const LocalOpView &v, PrintPoint point,
   std::string e;
   if (n == "uniform") {
     auto prefix = ("rng" + v.result(0)).str();
-    auto lane = ("(" + v.operand(1) + " & 3)").str();
+    auto position = v.operand(1).str();
+    if (!getElementTypeOrSelf(v.operandType(1)).isUnsignedInteger(64))
+      position = "tl.cast(" + position + ", tl.uint64)";
+    auto lane = "(" + position + " & 3)";
     c.line(prefix + "a, " + prefix + "b, " + prefix + "c, " + prefix +
-           "d = tl.randint4x(" + v.operand(0) + ", " + v.operand(1) + " >> 2)");
+           "d = tl.randint4x(" + v.operand(0) + ", " + position + " >> 2)");
     e = "(tl.where(" + lane + " == 0," + prefix + "a,tl.where(" + lane +
         " == 1," + prefix + "b,tl.where(" + lane + " == 2," + prefix + "c," +
         prefix +

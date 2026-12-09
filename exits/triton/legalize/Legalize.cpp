@@ -33,7 +33,8 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
     if (tma)
       entryFn->setAttr("triton_src.tma", UnitAttr::get(&getContext()));
     getOperation().walk<WalkOrder::PostOrder>([&](Operation *op) {
-      if (op->getName().getDialectNamespace() != "block")
+      if (op->getName().getDialectNamespace() != "block" ||
+          op->getName().getStringRef() == "block.philox_uniform")
         return;
       OpBuilder b(op);
       OperationState state(

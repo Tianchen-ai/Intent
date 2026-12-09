@@ -569,6 +569,7 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
       src::TileCat::getOperationName().str(),
       src::TileHalf::getOperationName().str(),
       src::TileRunSum::getOperationName().str(),
+      src::PhiloxUniform::getOperationName().str(),
       src::Dialect_summary_reduceOp::getOperationName().str(),
       src::Dialect_summary_fieldOp::getOperationName().str(),
       src::Dialect_ScanSum::getOperationName().str()};
@@ -603,6 +604,8 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
                        ConvertRegisterTile<src::TileHalf, dst::TileHalf>>(*converter, ctx);
           patterns.add<ConvertRegisterTile<src::TileRunSum, dst::TileRunSum>>(
               *converter, ctx, "exits/triton::sorted-run-scan");
+          patterns.add<ConvertRegisterTile<src::PhiloxUniform, dst::uniform>>(
+              *converter, ctx);
           patterns.add<ConvertRegisterTile<src::Dialect_summary_reduceOp,
                                            dst::Dialect_summary_reduceOp>>(
               *converter, ctx, "exits/triton::moments-reduction");
