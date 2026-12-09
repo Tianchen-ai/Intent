@@ -1,4 +1,5 @@
 #include "intentdsl/levels/structured/shared/ir/OnlinePair.h"
+#include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "intentdsl/levels/structured/shared/ir/OwnerStrip.h"
 #include "intentdsl/levels/algorithm/kir/ir/OnlineNormalization.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
@@ -86,6 +87,27 @@ bool replayable(scf::ForOp loop) {
   }).wasInterrupted();
 }
 
+// With read-only bodies and no interfering operation between the loops,
+// equivalent reads at corresponding iterations observe the same input.
+bool sameIterationValue(Value a, Value b, scf::ForOp first, scf::ForOp second) {
+  IRMapping known;
+  known.map(first.getInductionVar(), second.getInductionVar());
+  auto compare = [&](auto &self, Value x, Value y) -> LogicalResult {
+    if (x == y || known.lookupOrNull(x) == y)
+      return success();
+    auto *lhs = x.getDefiningOp();
+    auto *rhs = y.getDefiningOp();
+    if (!lhs || !rhs || cast<OpResult>(x).getResultNumber() !=
+                            cast<OpResult>(y).getResultNumber())
+      return failure();
+    return success(OperationEquivalence::isEquivalentTo(
+        lhs, rhs, [&](Value u, Value v) { return self(self, u, v); },
+        [&](Value u, Value v) { known.map(u, v); },
+        OperationEquivalence::IgnoreLocations));
+  };
+  return succeeded(compare(compare, a, b));
+}
+
 struct Exponent {
   Operation *op;
   Value scale;
@@ -97,6 +119,7 @@ struct MassProof {
   scf::ForOp loop;
   const OnlineLanes &lanes;
   DenseSet<Value> exponentials;
+  SmallVector<Value> scores;
   SmallVector<Operation *> centerViews;
   std::optional<Exponent> exponent;
   DenseSet<Value> centerValues;
@@ -124,6 +147,7 @@ struct MassProof {
             return false;
         } else if (auto sub = dyn_cast<arith::SubFOp>(op);
                    sub && sub.getRhs() == v && sub.getLhs() != v) {
+          scores.push_back(sub.getLhs());
           if (!findExponentials(sub, true, {}, sub.getFastmath()))
             return false;
         } else {
@@ -264,6 +288,14 @@ Value emitPresence(OpBuilder &b, Location loc, Value term,
 }
 
 PresenceProjection projectPresence(Value term, const MassProof &proof) {
+  if (proof.lanes.scalarWeights) {
+    // Peel only shape expansion and linear operators. Stop at the scalar
+    // predicate of the weight, which witnesses presence for all value lanes.
+    while (isa<ShapedType>(term.getType()) ||
+           isa_and_nonnull<arith::ExtFOp, arith::TruncFOp>(term.getDefiningOp()))
+      term = proof.input(term);
+    return {term};
+  }
   auto stripCasts = [](Value v) {
     while (isa_and_nonnull<arith::ExtFOp, arith::TruncFOp>(v.getDefiningOp()))
       v = v.getDefiningOp()->getOperand(0);
@@ -296,12 +328,12 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
 
   LogicalResult matchAndRewrite(scf::ForOp peak,
                                 PatternRewriter &rw) const override {
-    if (!peak->hasAttr(marker))
+    if (!marker.empty() && !peak->hasAttr(marker))
       return failure();
     if (peak.getNumResults() != 1 || !isNegInf(peak.getInitArgs()[0], lanes))
       return rw.notifyMatchFailure(peak, "peak must have one negative infinity seed");
     auto mass = followingFor(peak);
-    if (!mass || !mass->hasAttr(marker) ||
+    if (!mass || (!marker.empty() && !mass->hasAttr(marker)) ||
         mass.getNumResults() == 0 ||
         !sameValue(peak.getLowerBound(), mass.getLowerBound()) ||
         !sameValue(peak.getUpperBound(), mass.getUpperBound()) ||
@@ -309,7 +341,8 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       return rw.notifyMatchFailure(peak, "mass must have the same panel range");
 
     SmallVector<Operation *> combine;
-    if (!reductionTerm(peak, 0, combine) ||
+    Value peakTerm = reductionTerm(peak, 0, combine);
+    if (!peakTerm ||
         !isa<arith::MaximumFOp, arith::MaxNumFOp>(combine[0]) ||
         !reorderable(peak, combine[0]))
       return rw.notifyMatchFailure(peak, "peak is not a reorderable maximum");
@@ -339,6 +372,37 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
     for (Value init : mass.getInitArgs())
       if (!proof.independent(init))
         return rw.notifyMatchFailure(mass, "mass seed uses its center");
+
+    Value peakScore = peakTerm;
+    OwnerGuardRange range;
+    if (lanes.scalarWeights) {
+      if (!peakTerm.getType().isF32())
+        return failure();
+      arith::SelectOp peakMask = peakTerm.getDefiningOp<arith::SelectOp>();
+      if (peakMask && isNegInf(peakMask.getFalseValue(), lanes))
+        peakScore = peakMask.getTrueValue();
+      else
+        peakMask = {};
+      for (Value term : terms) {
+        // A scalar center cannot rescale a per-lane mask with a different
+        // definition of presence. The same point predicate must guard both.
+        Value point = projectPresence(term, proof).source;
+        if (auto mask = point.getDefiningOp<arith::SelectOp>()) {
+          if (!peakMask || !isZero(mask.getFalseValue(), lanes) ||
+              !sameIterationValue(peakMask.getCondition(), mask.getCondition(),
+                                  peak, mass))
+            return failure();
+        } else if (peakMask) {
+          return failure();
+        }
+      }
+      for (Value score : proof.scores)
+        if (!sameIterationValue(peakScore, score, peak, mass))
+          return rw.notifyMatchFailure(mass, "score differs from the peak term");
+      auto guarded = guardedOwnerRange(peak);
+      if (guarded == guardedOwnerRange(mass))
+        range = guarded;
+    }
 
     Location loc = mass.getLoc();
     rw.setInsertionPoint(mass);
@@ -375,11 +439,14 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       dynamicSlots[i] = seeds.size();
       seeds.push_back(rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(type)));
     }
-    auto loop = rw.create<scf::ForOp>(
-        loc, peak.getLowerBound(), peak.getUpperBound(), peak.getStep(), seeds);
+    Value lo = peak.getLowerBound(), hi = peak.getUpperBound();
+    if (range.lower.value || range.upper.value)
+      std::tie(lo, hi) = clampOwnerRange(rw, loc, lo, hi, range);
+    auto loop = rw.create<scf::ForOp>(loc, lo, hi, peak.getStep(), seeds);
     for (NamedAttribute attr : peak->getDiscardableAttrs())
       loop->setAttr(attr.getName(), attr.getValue());
-    loop->removeAttr(marker);
+    if (!marker.empty())
+      loop->removeAttr(marker);
     // The fused recurrence depends on the previous center and mass together.
     loop->removeAttr("kir.reassociate");
     rw.setInsertionPointToStart(loop.getBody());
@@ -419,9 +486,14 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       rw.clone(*view, map);
     map.map(mass.getInductionVar(), loop.getInductionVar());
     map.map(mass.getRegionIterArgs(), iter.slice(1, terms.size()));
+    if (lanes.scalarWeights)
+      for (Value score : proof.scores)
+        map.map(score, map.lookupOrDefault(peakScore));
     for (Operation &op : mass.getBody()->without_terminator())
       if (!llvm::is_contained(mass.getBody()->getTerminator()->getOperands(),
-                              op.getNumResults() == 1 ? op.getResult(0) : Value()))
+                              op.getNumResults() == 1 ? op.getResult(0) : Value()) &&
+          !(lanes.scalarWeights && op.getNumResults() == 1 &&
+            llvm::is_contained(proof.scores, op.getResult(0))))
         rw.clone(op, map);
 
     SmallVector<Value> nextValues{newPeak};
@@ -457,8 +529,9 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       Value seen = staticPresence[slot] ? staticPresence[slot]
                                        : loop.getResult(dynamicSlots[slot]);
       auto presence = projectPresence(terms[i], proof);
-      seen = broadcast(lanes, rw, loc, seen, withElement(init.getType(), rw.getI1Type()),
-                       presence.broadcastAxis);
+      if (!lanes.scalarWeights)
+        seen = broadcast(lanes, rw, loc, seen, withElement(init.getType(), rw.getI1Type()),
+                         presence.broadcastAxis);
       Value repair = rw.create<arith::AndIOp>(
           loc, seen, broadcast(lanes, rw, loc, allNegInf, seen.getType()));
       auto element = cast<FloatType>(getElementTypeOrSelf(init.getType()));
@@ -553,12 +626,14 @@ LogicalResult applyOnlinePatterns(Operation &scope, RewritePatternSet patterns,
 } // namespace
 
 LogicalResult fuseOnlineOwnerStrips(Operation &scope, const OnlineLanes &lanes,
-                                   StringRef marker) {
+                                   StringRef marker, bool *didFuse) {
   RewritePatternSet patterns(scope.getContext());
   patterns.add<FuseOnlinePair>(scope.getContext(), lanes, marker);
   bool changed = false;
   if (failed(applyOnlinePatterns(scope, std::move(patterns), &changed)))
     return failure();
+  if (didFuse)
+    *didFuse = changed;
   if (changed) {
     // The cloned panels can use equivalent constants and addresses defined
     // above the fused loop. Include their definitions in the CSE traversal.

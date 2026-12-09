@@ -33,6 +33,8 @@ std::optional<std::pair<BlockArgument, unsigned>> memberAxis(Value v) {
     return memberAxis(loop.getInitArgs()[cast<OpResult>(v).getResultNumber()]);
   if (auto insert = dyn_cast<tensor::InsertOp>(op))
     return memberAxis(insert.getDest());
+  if (auto select = dyn_cast<arith::SelectOp>(op))
+    return memberAxis(select.getTrueValue());
   if (auto branch = dyn_cast<scf::IfOp>(op))
     return memberAxis(
         branch.thenYield().getOperand(cast<OpResult>(v).getResultNumber()));
@@ -304,6 +306,12 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
       child->emitError("member arithmetic requires identical logical axes");
       return WalkResult::interrupt();
     }
+    if (auto select = dyn_cast<arith::SelectOp>(child);
+        ns == "arith" && select &&
+        !sameDomain(select.getTrueValue(), select.getFalseValue())) {
+      child->emitError("member select requires identical logical axes");
+      return WalkResult::interrupt();
+    }
     if (auto loop = dyn_cast<scf::ForOp>(child))
       for (auto [initial, updated] :
            llvm::zip(loop.getInitArgs(),
@@ -474,7 +482,8 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
               !loop.getRegion().walk([](Operation *v) {
                 bool read = isa<memref::LoadOp, memref::DimOp>(v) ||
                             v->getName().stripDialect() == "slice_read";
-                return read || isMemoryEffectFree(v) || isa<scf::IfOp>(v)
+                return read || isMemoryEffectFree(v) ||
+                               isa<scf::IfOp, scf::ForOp>(v)
                            ? WalkResult::advance()
                            : WalkResult::interrupt();
               }).wasInterrupted();

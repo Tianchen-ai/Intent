@@ -29,6 +29,7 @@ void addOwnerCanonicalizePass(OpPassManager &);
 void addTaskInvariantValuesPass(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
+void addOnlineContractions(OpPassManager &, const CallFacts *);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
                          StringRef storage, StringRef taskOp,
                          bool logicalBody) {
@@ -798,6 +799,8 @@ void bind(Unit &u) {
               }
               pm.addPass(std::make_unique<Construct>(
                   phase == "tasked", p.services.get<intentdsl::CallFacts>()));
+              if (phase == "formed")
+                intentdsl::cpu::addOnlineContractions(pm, p.services.get<intentdsl::CallFacts>());
             } else if (phase == "vectorized") {
               auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
               if (!machine || !machine->legalizeScalars)

@@ -21,10 +21,13 @@ struct OnlineLanes {
   PresenceProjection (*project)(mlir::Value, mlir::Value) = nullptr;
   mlir::Value (*prefix)(mlir::OpBuilder &, mlir::Location, PresenceProjection,
                        mlir::scf::ForOp) = nullptr;
+  // A scalar exponential is shared by all elements of a carried value.
+  bool scalarWeights = false;
 };
 
 mlir::LogicalResult fuseOnlineOwnerStrips(mlir::Operation &, const OnlineLanes &,
-                                         llvm::StringRef marker);
+                                         llvm::StringRef marker = {},
+                                         bool *changed = nullptr);
 mlir::LogicalResult prepareOnlineOwnerStrips(
     mlir::Operation &, int64_t width,
     llvm::function_ref<bool(mlir::scf::ForOp)> canPlace, const OnlineLanes &,
