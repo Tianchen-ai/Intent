@@ -3042,6 +3042,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn, int64_t vectorBits,
   }
   Block &ownerBody = space.getRegion(0).front();
   auto *setupEnd = intentdsl::cpu::taskSetupEnd(ownerBody);
+  IRMapping taskValues;
   if (setupEnd != &ownerBody.front()) {
     SmallVector<IRMapping, 1> setup(1);
     for (auto [orig, target] : llvm::zip(fn.getArguments(), paramVals))
@@ -3060,6 +3061,10 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn, int64_t vectorBits,
     }
     if (failed(lowerer.lowerBlock(ownerBody, setup, nullptr, setupEnd, nullptr, true)))
       return failure();
+    for (auto &op : llvm::make_range(ownerBody.begin(), setupEnd->getIterator()))
+      for (Value value : op.getResults())
+        if (auto translated = setup.front().lookupOrNull(value))
+          taskValues.map(value, translated);
   }
   if (brg && !foldTile) {
     auto buffer = [&](Type dtype, int64_t count) {
@@ -3246,7 +3251,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn, int64_t vectorBits,
   Value owner = oBb.addArgument(b.getIndexType(), loc);
 
   b.setInsertionPointToEnd(&oBb);
-  SmallVector<IRMapping, 16> lanes(batch);
+  SmallVector<IRMapping, 16> lanes(batch, taskValues);
   for (auto [origArg, newParam] : llvm::zip(fn.getArguments(), paramVals))
     for (auto &m : lanes)
       m.map(origArg, newParam);

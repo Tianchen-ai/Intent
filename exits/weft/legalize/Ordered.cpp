@@ -2696,9 +2696,17 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     }
   }
   for (auto &op : llvm::make_range(srcBb.begin(),
-                                  intentdsl::cpu::taskSetupEnd(srcBb)->getIterator()))
+                                  intentdsl::cpu::taskSetupEnd(srcBb)->getIterator())) {
     if (failed(lowerer.lowerSingleOpInBlock(op, 1, 0)))
       return failure();
+    for (Value value : op.getResults())
+      if (auto found = lowerer.lanes.front().find(value);
+          found != lowerer.lanes.front().end()) {
+        TaskTerm term = found->second;
+        for (auto &lane : llvm::drop_begin(lowerer.lanes))
+          lane[value] = term;
+      }
+  }
   Operation *localBufOp = nullptr;
   for (Operation &op : srcBb) {
     if (op.getName().getStringRef() == "cpu.local_buffer") {

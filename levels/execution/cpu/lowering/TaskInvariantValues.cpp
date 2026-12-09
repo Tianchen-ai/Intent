@@ -145,9 +145,6 @@ void materializeMaskedPrefixes(func::FuncOp fn, Operation &space,
   Location loc = repair.getLoc();
   b.setInsertionPointToStart(&body);
   auto countsType = VectorType::get({cols}, b.getI16Type());
-  auto storage = b.create<memref::AllocaOp>(
-      loc, MemRefType::get({(*rows + 1) * cols}, countsType.getElementType()));
-  storage->setAttr("cpu.task_private", b.getUnitAttr());
   Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
   Value step = b.create<arith::ConstantIndexOp>(loc, 1);
   Value end = b.create<arith::ConstantIndexOp>(loc, *rows);
@@ -155,15 +152,10 @@ void materializeMaskedPrefixes(func::FuncOp fn, Operation &space,
   Value none = b.create<arith::ConstantIntOp>(loc, 0, b.getI16Type());
   Value empty = b.create<vector::BroadcastOp>(loc, countsType, none);
   const bool inBounds[] = {true};
-  auto init = b.create<vector::TransferWriteOp>(
-      loc, empty, storage, ValueRange{zero}, ArrayRef<bool>(inBounds));
-  init->setAttr("cpu.task_setup", b.getUnitAttr());
   IRMapping setupMap;
   for (Operation *op : projection)
     b.clone(*op, setupMap);
-  auto scan = b.create<scf::ForOp>(
-      loc, zero, end, step, ValueRange{empty},
-      [&](OpBuilder &body, Location at, Value k, ValueRange old) {
+  auto increment = [&](OpBuilder &body, Location at, Value k) {
         auto elem = mlir::cast<FloatType>(viewType.getElementType());
         auto valuesType = VectorType::get({cols}, elem);
         SmallVector<Value> indices;
@@ -177,29 +169,74 @@ void materializeMaskedPrefixes(func::FuncOp fn, Operation &space,
         if (!elem.isF32())
           values = body.create<arith::ExtFOp>(
               at, VectorType::get({cols}, body.getF32Type()), values);
-        Value increment = shared::nonfiniteIncrement(body, at, values, countsType);
-        Value next = body.create<arith::AddIOp>(at, old.front(), increment);
-        Value afterRow = body.create<arith::AddIOp>(at, k, step);
-        Value offset = body.create<arith::MulIOp>(at, afterRow, width);
-        body.create<vector::TransferWriteOp>(at, next, storage, ValueRange{offset},
-                                             ArrayRef<bool>(inBounds));
-        body.create<scf::YieldOp>(at, next);
-      });
-  scan->setAttr("cpu.task_setup", b.getUnitAttr());
+        return shared::nonfiniteIncrement(body, at, values, countsType);
+  };
   space.setAttr("cpu.task_owner_span", b.getI64IntegerAttr(taskSpan));
 
-  b.setInsertionPoint(repair);
-  auto readCount = [&](Value row) -> Value {
-    Value offset = b.create<arith::MulIOp>(loc, row, width);
-    auto read = b.create<vector::TransferReadOp>(
-        loc, countsType, storage, ValueRange{offset}, none, ArrayRef<bool>(inBounds));
-    read->setAttr("cpu.owner_common", b.getUnitAttr());
-    return read;
-  };
-  Value before = readCount(valueLoop.getLowerBound());
-  Value through = readCount(valueLoop.getUpperBound());
-  Value total = readCount(end);
-  Value outside = shared::nonfiniteOutside(b, loc, before, through, total);
+  Value outside;
+  if (taskSpan == grain.getInt() && *rows <= taskSpan &&
+      cols <= machine.l1CacheBytes / ((*rows + 1) * int64_t(sizeof(uint16_t))) &&
+      cols * 2 * int64_t(sizeof(uint16_t)) * 8 <=
+          machine.ownerRegisters * machine.vectorBits) {
+    // A short plane needs no table. The excluded ranges are outside one
+    // interval, so their existence depends only on the first and last hit.
+    auto position = [&](OpBuilder &builder, Location at, Value row) {
+      Value index = builder.create<arith::IndexCastOp>(at, builder.getI16Type(), row);
+      return builder.create<vector::BroadcastOp>(at, countsType, index).getResult();
+    };
+    Value absent = position(b, loc, end);
+    auto scan = b.create<scf::ForOp>(
+        loc, zero, end, step, ValueRange{absent, empty},
+        [&](OpBuilder &body, Location at, Value k, ValueRange range) {
+          Value nonfinite = body.create<arith::CmpIOp>(
+              at, arith::CmpIPredicate::ne, increment(body, at, k), empty);
+          Value first = body.create<arith::MinUIOp>(at, range[0], position(body, at, k));
+          Value next = body.create<arith::AddIOp>(at, k, step);
+          Value lower = body.create<arith::SelectOp>(at, nonfinite, first, range[0]);
+          Value upper = body.create<arith::SelectOp>(
+              at, nonfinite, position(body, at, next), range[1]);
+          body.create<scf::YieldOp>(at, ValueRange{lower, upper});
+        });
+    scan->setAttr("cpu.task_setup", b.getUnitAttr());
+    b.setInsertionPoint(repair);
+    Value before = b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::ult, scan.getResult(0),
+        position(b, loc, valueLoop.getLowerBound()));
+    Value after = b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::ugt, scan.getResult(1),
+        position(b, loc, valueLoop.getUpperBound()));
+    outside = b.create<arith::OrIOp>(loc, before, after);
+  } else {
+    auto storage = b.create<memref::AllocaOp>(
+        loc, MemRefType::get({(*rows + 1) * cols}, countsType.getElementType()));
+    storage->setAttr("cpu.task_private", b.getUnitAttr());
+    auto init = b.create<vector::TransferWriteOp>(
+        loc, empty, storage, ValueRange{zero}, ArrayRef<bool>(inBounds));
+    init->setAttr("cpu.task_setup", b.getUnitAttr());
+    auto scan = b.create<scf::ForOp>(
+        loc, zero, end, step, ValueRange{empty},
+        [&](OpBuilder &body, Location at, Value k, ValueRange old) {
+          Value next = body.create<arith::AddIOp>(at, old.front(), increment(body, at, k));
+          Value afterRow = body.create<arith::AddIOp>(at, k, step);
+          Value offset = body.create<arith::MulIOp>(at, afterRow, width);
+          body.create<vector::TransferWriteOp>(at, next, storage, ValueRange{offset},
+                                               ArrayRef<bool>(inBounds));
+          body.create<scf::YieldOp>(at, next);
+        });
+    scan->setAttr("cpu.task_setup", b.getUnitAttr());
+    b.setInsertionPoint(repair);
+    auto readCount = [&](Value row) -> Value {
+      Value offset = b.create<arith::MulIOp>(loc, row, width);
+      auto read = b.create<vector::TransferReadOp>(
+          loc, countsType, storage, ValueRange{offset}, none, ArrayRef<bool>(inBounds));
+      read->setAttr("cpu.owner_common", b.getUnitAttr());
+      return read;
+    };
+    Value before = readCount(valueLoop.getLowerBound());
+    Value through = readCount(valueLoop.getUpperBound());
+    Value total = readCount(end);
+    outside = shared::nonfiniteOutside(b, loc, before, through, total);
+  }
   auto bad = VectorType::get({cols}, b.getF32Type());
   Value nan = b.create<arith::ConstantFloatOp>(
       loc, APFloat::getNaN(APFloat::IEEEsingle()), b.getF32Type());
