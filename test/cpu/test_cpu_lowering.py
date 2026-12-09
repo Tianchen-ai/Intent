@@ -24,9 +24,20 @@ def _assert_single_online_score(vectorized, realized):
     if "cpu.score_product" in vectorized:
         contracts = [line for line in realized.splitlines()
                      if '"weft_host.task_contract"' in line]
-        assert len(contracts) == 1
-        assert 'engine = "vector"' in contracts[0]
-        assert 'kind = "outer_contract"' in contracts[0]
+        if contracts:
+            assert len(contracts) == 1
+            assert 'engine = "vector"' in contracts[0]
+            assert 'kind = "outer_contract"' in contracts[0]
+        else:
+            # The upstream outer product expands the same score block into vector FMA rows.
+            rows = [
+                line for line in realized.splitlines()
+                if '"weft_host.task_binary"' in line
+                and '#arith.fastmath<contract>' in line
+                and '!weft_host.type<value,f32,[' in line
+            ]
+            assert any('kind = "mul"' in line for line in rows)
+            assert any('kind = "add"' in line for line in rows)
 
 
 def test_mojo_simd_fma_tail_proof_uses_actual_loop_offset():
@@ -909,7 +920,16 @@ def test_weft_online_contraction_variants():
             (examples.sliding_window_attention, swa_args, "math.exp2 "),
         ):
             options = {**base_opts, "arguments": arguments}
-            with base.derive({"exits": {"weft": {"options": options}}}) as cc:
+            config = {"exits": {"weft": {"options": options}}}
+            if program is examples.attention_unscaled_max:
+                # Exercise the versioned scale guard with an online candidate.
+                # The automatic decision can retain a complete score window.
+                family = "levels/execution/cpu::ordered-owners"
+                decision = base.describe()["configuration"]["nodes"]["cpu"]["decisions"][family]
+                config["nodes"] = {"cpu": {"decisions": {
+                    family: dict(decision, candidate="shared-256x16")
+                }}}
+            with base.derive(config) as cc:
                 root = I.canonical_ir(program)
                 ir = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
                 realized = ""

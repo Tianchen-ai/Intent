@@ -609,20 +609,41 @@ struct OrderedLowerer {
     auto ranks = [&](Operation *read) {
       return cast<MemRefType>(read->getOperand(0).getType()).getRank();
     };
-    auto panel = [&](Operation *read, TaskTerm start, int64_t rows) {
+    auto panelSlice = [&](Operation *read) {
       Value view = read->getOperand(0);
-      auto axes = ArrayRef(axesMap.at(view)).take_back(2);
-      auto slice = slice2D(view, read->getOperands().drop_front().drop_back(),
-                           ranks(read) - 2, ranks(read) - 1);
-      auto ty = panelType(scalarType(p.element), {rows, p.depth}, axes);
-      return subview2D(slice, start.v, idx(0).v, rows, p.depth, true, ty);
+      return slice2D(view, read->getOperands().drop_front().drop_back(),
+                     ranks(read) - 2, ranks(read) - 1);
     };
-    auto q = panel(p.query, lanes[0].at(p.query->getOperands().back()), batch);
+    auto panel = [&](TaskTerm slice, TaskTerm row, TaskTerm depth,
+                     int64_t rows, int64_t columns) {
+      auto type = cast<intentdsl::wefthost::WeftType>(slice.v.getType());
+      auto ty = panelType(scalarType(p.element), {rows, columns}, type.getAxes());
+      return subview2D(slice, row.v, depth.v, rows, columns, true, ty);
+    };
+    auto query = panelSlice(p.query), key = panelSlice(p.key);
+    auto firstOwner = lanes[0].at(p.query->getOperands().back());
     int64_t T = projectionTile;
     auto keyAxes = ArrayRef(axesMap.at(p.key->getOperand(0))).take_back(2);
     auto ty = panelType("f32", {batch, T}, {projectionOwnerAxis, keyAxes[0]});
     auto rowTy = panelType("f32", {T}, {keyAxes[0]});
     auto zero = idx(0), one = idx(1), tile = idx(T);
+    auto engine = p.dot->getAttrOfType<StringAttr>("cpu.panel_engine");
+    auto flags = p.dot->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+    auto product = p.dot->getOperand(0).getDefiningOp<arith::MulFOp>();
+    // Widened FP16 multiplies are exact in FP32. The other input formats
+    // require the contraction permission established at the score dot.
+    bool vectorOuterProduct = !engine && product &&
+        (p.element.isF16() ||
+         (p.element.isBF16()
+              ? intentdsl::kir::permitsBf16Dot(p.dot) &&
+                    intentdsl::kir::permitsBf16Dot(product)
+              : intentdsl::kir::hasFastMath(
+                    product, arith::FastMathFlags::contract) ||
+                    fn->getAttrOfType<StringAttr>("kir.fp_contract") == "on"));
+    int64_t depthTile = std::gcd(T, p.depth);
+    TaskTerm q;
+    if (!vectorOuterProduct || depthTile == p.depth)
+      q = panel(query, firstOwner, zero, batch, p.depth);
     auto begin = lanes.front().at(loop.getLowerBound());
     auto limit = lanes.front().at(loop.getUpperBound());
     bool fromZero = staticIndexVal(fn, loop.getLowerBound()) == 0;
@@ -652,11 +673,30 @@ struct OrderedLowerer {
       auto &bb = outer->getRegion(0).emplaceBlock();
       TaskTerm start{bb.addArgument(b.getIndexType(), loc), "index"};
       b.setInsertionPointToStart(&bb);
-      auto k = panel(p.key, start, T);
-      auto engine = p.dot->getAttrOfType<StringAttr>("cpu.panel_engine");
-      auto flags = p.dot->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
       auto acc = newVec(lit("0.0", "f32"), ty);
-      auto scores = contractStrip(q, k, acc, true, flags, engine);
+      TaskTerm scores;
+      if (vectorOuterProduct && depthTile < p.depth) {
+        auto scoreTypes = b.getArrayAttr({b.getStringAttr(ty)});
+        SmallVector<Value> inputs{zero.v, idx(p.depth).v, idx(depthTile).v, acc.v};
+        auto *partials = makeOp(b, loc, "task_for", inputs, {b.getIndexType()},
+                                {b.getNamedAttr("iter_types", scoreTypes)}, 1);
+        {
+          OpBuilder::InsertionGuard depthGuard(b);
+          auto &body = partials->getRegion(0).emplaceBlock();
+          TaskTerm depth{body.addArgument(b.getIndexType(), loc), "index"};
+          TaskTerm accum{body.addArgument(b.getIndexType(), loc), ty};
+          b.setInsertionPointToStart(&body);
+          auto queries = panel(query, firstOwner, depth, batch, depthTile);
+          auto keys = panel(key, start, depth, T, depthTile);
+          auto partial = contractStrip(queries, keys, accum, true, flags, {}, true);
+          makeOp(b, loc, "task_yield", {partial.v}, {},
+                 {b.getNamedAttr("val_types", scoreTypes)});
+        }
+        scores = {partials->getResult(0), ty};
+      } else {
+        auto keys = panel(key, start, zero, T, p.depth);
+        scores = contractStrip(q, keys, acc, true, flags, engine, vectorOuterProduct);
+      }
       SmallVector<Value> prior;
       for (size_t i = 0; i < types.size(); ++i)
         prior.push_back(bb.addArgument(b.getIndexType(), loc));
