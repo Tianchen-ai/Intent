@@ -651,6 +651,9 @@ void ownerSupply(Unit &u) {
       if (!dsa::hasOwnerSchedule(fn) &&
           failed(dsa::materializeColumnOwnerSchedule(fn, p, b)))
         return llvm::createStringError("invalid column owner schedule");
+      if (!dsa::hasOwnerSchedule(fn) &&
+          failed(dsa::materializeScalarOwnerSchedule(fn, p, b)))
+        return llvm::createStringError("invalid scalar owner schedule");
     }
     return llvm::Error::success();
   };
