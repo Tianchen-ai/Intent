@@ -5,6 +5,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
+#include "intentdsl/levels/structured/shared/ir/Moments.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
 #define GET_OP_CLASSES
@@ -249,26 +250,11 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
     Value bm = b.create<iblock::Dialect_summary_fieldOp>(loc, floatRow, summary, 1);
     Value bv = b.create<iblock::Dialect_summary_fieldOp>(loc, floatRow, summary, 2);
     auto state = strip.getRegionIterArgs();
-    Value an = state[0], am = state[1], av = state[2];
-    Value n = b.create<arith::AddIOp>(loc, an, bn);
-    Value divisor = b.create<arith::MaxSIOp>(
-        loc, n, like(b.create<arith::ConstantIntOp>(loc, 1, 32), count));
-    Value fraction = b.create<arith::DivFOp>(
-        loc, b.create<arith::SIToFPOp>(loc, floatRow, bn),
-        b.create<arith::SIToFPOp>(loc, floatRow, divisor));
-    Value delta = b.create<arith::SubFOp>(loc, bm, am);
-    Value correction = b.create<arith::MulFOp>(loc, delta, fraction);
-    Value central = b.create<arith::MulFOp>(
-        loc, delta, b.create<arith::SIToFPOp>(loc, floatRow, an));
-    auto add = [&](Value x, Value y) -> Value {
-      return b.create<arith::AddFOp>(loc, x, y);
-    };
-    Value spread = add(add(av, bv), b.create<arith::MulFOp>(loc, central, correction));
-    Value zero = like(b.create<arith::ConstantIntOp>(loc, 0, 32), count);
-    Value leftEmpty = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, an, zero);
-    Value rightEmpty = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, bn, zero);
-    next = {n, select(leftEmpty, bm, select(rightEmpty, am, add(am, correction))),
-            select(leftEmpty, bv, select(rightEmpty, av, spread))};
+    auto merged = shared::mergeMoments(
+        b, loc, {state[0], state[1], state[2]}, {bn, bm, bv},
+        [&](Value x, Type type) { return like(x, type); },
+        [&](Value cond, Value x, Value y) { return select(cond, x, y); });
+    next.assign(merged.begin(), merged.end());
   } else if (extreme)
     next = reduceWinners(s, s.get(yield.getOperand(0)), indices, strip,
                          *extreme);

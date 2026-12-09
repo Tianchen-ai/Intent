@@ -1,5 +1,6 @@
 #pragma once
 
+#include "intentdsl/levels/structured/shared/analysis/ReorderableReduction.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -14,7 +15,7 @@ namespace intentdsl::block {
 mlir::tensor::InsertOp indexedMemberUpdate(mlir::scf::ForOp loop);
 void expandRecurrenceCarries(mlir::func::FuncOp,
                              const compilerinfra::TargetProfile &);
-bool isReorderableSum(mlir::Operation *combiner, mlir::scf::ForOp loop);
+using shared::isReorderableSum;
 int64_t indexAxisExtent(mlir::arith::ConstantOp);
 int64_t indexedCarryExtent(mlir::scf::ForOp loop);
 bool injectiveSliceLayout(mlir::func::FuncOp fn, mlir::BlockArgument view);

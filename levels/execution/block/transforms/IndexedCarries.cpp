@@ -15,14 +15,6 @@
 namespace intentdsl::block {
 using namespace mlir;
 
-bool isReorderableSum(Operation *combiner, scf::ForOp loop) {
-  if (auto sum = dyn_cast_or_null<arith::AddIOp>(combiner))
-    return sum.getOverflowFlags() == arith::IntegerOverflowFlags::none;
-  return isa_and_nonnull<arith::AddFOp>(combiner) &&
-         (loop->hasAttr("kir.reassociate") ||
-          kir::hasFastMath(combiner, arith::FastMathFlags::reassoc));
-}
-
 int64_t indexAxisExtent(arith::ConstantOp op) {
   auto labels = dyn_cast<DenseIntElementsAttr>(op.getValue());
   if (!labels || !labels.getElementType().isIndex() || labels.getType().getRank() != 1)

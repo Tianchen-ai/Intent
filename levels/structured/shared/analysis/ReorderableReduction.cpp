@@ -1,8 +1,17 @@
 #include "intentdsl/levels/structured/shared/analysis/ReorderableReduction.h"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 
 namespace intentdsl::shared {
 using namespace mlir;
+
+bool isReorderableSum(Operation *combiner, scf::ForOp loop) {
+  if (auto sum = dyn_cast_or_null<arith::AddIOp>(combiner))
+    return sum.getOverflowFlags() == arith::IntegerOverflowFlags::none;
+  return isa_and_nonnull<arith::AddFOp>(combiner) &&
+         (loop->hasAttr("kir.reassociate") ||
+          kir::hasFastMath(combiner, arith::FastMathFlags::reassoc));
+}
 
 std::optional<vector::CombiningKind> reorderableReduction(
     Operation *combiner, scf::ForOp loop) {
