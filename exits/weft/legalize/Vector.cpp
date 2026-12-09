@@ -1,5 +1,6 @@
 #include "../ir/WeftTypes.h"
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
@@ -636,6 +637,20 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
         left.getAxes()[0] != result.getAxes()[0] ||
         right.getAxes()[1 - rk] != result.getAxes()[1])
       return failure();
+    if (op->hasAttr("weft.outer_product")) {
+      auto *machine = profile.services.get<intentdsl::cpu::RowMachine>();
+      int64_t lanes = machine ? machine->vectorBits / 32 : 0;
+      // DenseOuterProduct in triton-weft emits one SIMD accumulator per
+      // result row. BF16 panels benefit from its packed RHS and widening
+      // loads. Small FP16 strips are cheaper to expand directly.
+      if (brgemm || !profile.features.count("avx512f") ||
+          !profile.features.count("triton_weft_v0_2") || !lanes ||
+          !result.getElementType().isF32() || !left.getElementType().isBF16() ||
+          !right.getElementType().isBF16() || left.getDims()[1] < 4 ||
+          result.getDims()[1] < lanes ||
+          machine->ownerRegisters / llvm::divideCeil(result.getDims()[1], lanes) < 6)
+        return failure();
+    }
     StringRef engine = "vector";
     StringAttr implementation = rw.getStringAttr("exits/weft::weft-simd-fma");
     if (brgemm) {
@@ -674,12 +689,7 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
 LogicalResult realizeOrderedContractions(Operation &kernel,
                                          const compilerinfra::TargetProfile &profile) {
   SmallVector<Operation *> stripOps;
-  SmallVector<Operation *> outerOps;
   kernel.walk([&](vector::ContractionOp contract) {
-    if (contract->hasAttr("weft.outer_product")) {
-      outerOps.push_back(contract);
-      return;
-    }
     for (Value operand : contract->getOperands())
       if (auto bridge = operand.getDefiningOp<UnrealizedConversionCastOp>())
         stripOps.push_back(bridge);
@@ -697,6 +707,11 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
   if (!stripOps.empty() &&
       failed(applyOpPatternsGreedily(stripOps, std::move(patterns), config)))
     return failure();
+  SmallVector<Operation *> outerOps;
+  kernel.walk([&](vector::ContractionOp contract) {
+    if (contract->hasAttr("weft.outer_product"))
+      outerOps.push_back(contract);
+  });
   if (outerOps.empty())
     return success();
 
