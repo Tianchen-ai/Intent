@@ -38,9 +38,7 @@ using intentdsl::bangc_src::VecBinaryOp;
 using intentdsl::bangc_src::VecScalarOp;
 using intentdsl::bangc_src::VecCastOp;
 using intentdsl::bangc_src::VecBinaryOpcode;
-using intentdsl::bangc_src::symbolizeVecBinaryOpcode;
 using intentdsl::bangc_src::VecScalarOpcode;
-using intentdsl::bangc_src::symbolizeVecScalarOpcode;
 using intentdsl::bangc_src::VecCastKind;
 using namespace compilerinfra;
 using intentdsl::dsa::CacheAccess;
@@ -947,15 +945,13 @@ struct OrderedLowerer {
         continue;
       auto l = dyn_cast<memref::LoadOp>(access);
       auto w = dyn_cast<memref::StoreOp>(access);
-      bool sliced = access.getName().stripDialect() == "slice_read";
+      auto slice = dyn_cast<OrderedSliceRead>(access);
       Value view =
           l ? l.getMemref() : w ? w.getMemref() : access.getOperand(0);
       SmallVector<Value> coords;
-      if (sliced) {
-        llvm::append_range(coords, access.getOperands().drop_front());
-        coords.insert(coords.begin() +
-                          access.getAttrOfType<IntegerAttr>("axis").getInt(),
-                      Value{});
+      if (slice) {
+        llvm::append_range(coords, slice.getIndices());
+        coords.insert(coords.begin() + slice.getAxis(), Value{});
       } else {
         llvm::append_range(coords, l ? l.getIndices() : w.getIndices());
       }
@@ -1041,9 +1037,7 @@ struct OrderedLowerer {
             &op == st.tickets->read ? st.ticketKeys : st.ticketValues, lane);
         continue;
       }
-      StringRef n = op.getName().getStringRef();
-      StringRef kind = op.getName().stripDialect();
-      if (kind == "end" || n == "scf.yield")
+      if (op.hasTrait<OpTrait::IsTerminator>())
         continue;
       auto arg = [&](unsigned i) { return st.env.lookup(op.getOperand(i)); };
       if(auto w=dyn_cast<scf::WhileOp>(op)){
@@ -1064,31 +1058,10 @@ struct OrderedLowerer {
         continue;
       }
       if (auto atomic = dyn_cast<intentdsl::iblock::OrderedOwnerAtomic>(op)) {
-        auto order = atomic.getOrdering();
-        if (order == "seq_cst")
-          return op.emitError("MLU370 has no cross-address sequential-consistency primitive");
-        auto update = intentdsl::dsa::symbolizeAtomicUpdateKind(atomic.getKind());
-        if (!update)
-          return atomic.emitOpError("unsupported atomic update");
-        auto view = atomic.getBase();
-        auto rank = cast<MemRefType>(view.getType()).getRank();
-        SmallVector<Value> coords, strides, data;
-        for (int i = 0; i < rank; ++i) {
-          coords.push_back(arg(i + 1));
-          strides.push_back(cI64(dimAttr(view, "block.strides", i)));
-        }
-        for (unsigned i = rank + 1; i < op.getNumOperands(); ++i)
-          data.push_back(arg(i));
-        Value address = makeAddr(arg(0), coords, strides, 0);
-        // CNCC uses a core fence before publishing GDRAM data in its shared
-        // printf FIFO (bang_device_functions.h, __printf_core_fence).
-        if (order == "release" || order == "acq_rel")
-          sync("all");
-        auto rmw = b.create<intentdsl::dsa::AtomicUpdateOp>(
-            loc, b.getI32Type(), address, data, *update);
-        if (order == "acquire" || order == "acq_rel")
-          sync("all");
-        st.env[atomic.getOld()] = rmw.getOld();
+        IRMapping map;
+        for (auto [idx, operand] : llvm::enumerate(op.getOperands()))
+          map.map(operand, operand.getType().isIndex() ? toIdx(arg(idx)) : arg(idx));
+        st.env[atomic.getOld()] = b.clone(op, map)->getResult(0);
         continue;
       }
       auto implAttr = op.getAttrOfType<MemberModeAttr>("dsa.vector_mode");
@@ -1245,14 +1218,14 @@ struct OrderedLowerer {
         continue;
       }
 
-      if (kind == "slice_write" ||
+      if (isa<OrderedSliceWrite>(op) ||
           (op.getNumResults() &&
            isa<RankedTensorType>(op.getResult(0).getType()))) {
-        bool write = kind == "slice_write";
+        bool write = isa<OrderedSliceWrite>(op);
         Value v = write ? op.getOperand(0) : op.getResult(0);
         int64_t lanes = memberExtent(v);
         auto padded = op.getAttrOfType<IntegerAttr>("dsa.padded_lanes");
-        if (padded && kind != "slice_read")
+        if (padded && !isa<OrderedSliceRead>(op))
           lanes = padded.getInt();
         Type elemTy = cast<ShapedType>(v.getType()).getElementType();
         if (impl == MemberMode::BroadcastMultiplier) {
@@ -1280,7 +1253,7 @@ struct OrderedLowerer {
         if (!write)
           st.env[v] = local;
 
-        if (kind == "slice_read" || write) {
+        if (isa<OrderedSliceRead>(op) || write) {
           if (padded && !write) {
             // Initialize only the suffix in the private slot. The DMA below
             // reads exactly the logical row, even at the end of a view.
@@ -1329,7 +1302,7 @@ struct OrderedLowerer {
             if (!write)
               sync("io");
           }
-        } else if (kind == "lane_splat") {
+        } else if (isa<intentdsl::iblock::OrderedLaneSplat>(op)) {
           fillVec(local, cI64(lanes), arg(0));
         } else if (impl == MemberMode::WidenBits) {
           makeOp("bf16_tile", {local, arg(0), cI64(lanes), cI64(lanes)}, {},
@@ -1346,7 +1319,7 @@ struct OrderedLowerer {
           for (Value operand : op.getOperands())
             inputs.push_back(st.env.lookup(operand));
           emitLocalApply(b, op, local, cI64(lanes), true, inputs);
-        } else if (n == "arith.extf" || n == "arith.truncf") {
+        } else if (isa<arith::ExtFOp, arith::TruncFOp>(op)) {
           Type from = cast<ShapedType>(op.getOperand(0).getType()).getElementType();
           if (from.isBF16() && elemTy.isF32() && lanes % 32 == 0) {
             makeOp("bf16_tile", {local, arg(0), cI64(lanes), cI64(lanes)}, {},
@@ -1371,7 +1344,7 @@ struct OrderedLowerer {
                               {b.getNamedAttr("mode", b.getStringAttr("narrow"))},
                               "bf16-scalar-convert")
                            ->getResult(0);
-              else if (n == "arith.extf")
+              else if (isa<arith::ExtFOp>(op))
                 vOut = b.create<arith::ExtFOp>(loc, elemTy, vIn);
               else
                 vOut = b.create<arith::TruncFOp>(loc, elemTy, vIn);
@@ -1379,38 +1352,32 @@ struct OrderedLowerer {
             });
           }
         } else {
-          StringRef vOp = n == "arith.addf"   ? "add"
-                          : n == "arith.subf" ? "sub"
-                          : n == "arith.mulf" ? "mul"
-                          : n == "arith.divf" ? "div"
-                                              : "";
-          if (vOp.empty())
-            return op.emitError("unsupported lane instruction ") << n;
+          if (!isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp>(op))
+            return op.emitError("unsupported lane instruction ") << op.getName();
           auto isSplat = [&](unsigned idx) {
             auto *def = op.getOperand(idx).getDefiningOp();
             auto tag = def ? def->getAttrOfType<MemberModeAttr>("dsa.vector_mode")
                            : MemberModeAttr();
             return tag && tag.getValue() == MemberMode::BroadcastMultiplier;
           };
-          if (vOp == "mul" && isSplat(0) && isSplat(1)) {
+          if (isa<arith::MulFOp>(op) && isSplat(0) && isSplat(1)) {
             fillVec(local, cI64(lanes),
                     b.create<arith::MulFOp>(loc, arg(0), arg(1)));
-          } else if (vOp == "mul" && (isSplat(0) || isSplat(1)) &&
+          } else if (isa<arith::MulFOp>(op) && (isSplat(0) || isSplat(1)) &&
                      elemTy.isF32() && lanes % 32 == 0) {
             b.create<VecScalarOp>(loc, local, arg(isSplat(0) ? 1 : 0), arg(isSplat(0) ? 0 : 1),
                                        cI64(lanes), VecScalarOpcode::Mul);
-          } else if (elemTy.isF32() && lanes % 32 == 0 && vOp != "div") {
-            b.create<VecBinaryOp>(loc, local, arg(0), arg(1), cI64(lanes),
-                                       *symbolizeVecBinaryOpcode(vOp));
+          } else if (elemTy.isF32() && lanes % 32 == 0 && !isa<arith::DivFOp>(op)) {
+            emitLocalApply(b, op, local, cI64(lanes), true, {arg(0), arg(1)});
           } else {
             sync("compute");
             forLoop(cI64(0), cI64(lanes), cI64(1), [&](Value j) {
               Value l = loadAt(arg(0), j), r = loadAt(arg(1), j);
-              Value res = vOp == "add"
+              Value res = isa<arith::AddFOp>(op)
                               ? b.create<arith::AddFOp>(loc, l, r).getResult()
-                          : vOp == "sub"
+                          : isa<arith::SubFOp>(op)
                               ? b.create<arith::SubFOp>(loc, l, r).getResult()
-                          : vOp == "mul"
+                          : isa<arith::MulFOp>(op)
                               ? b.create<arith::MulFOp>(loc, l, r).getResult()
                               : b.create<arith::DivFOp>(loc, l, r).getResult();
               storeAt(local, j, res);
@@ -1420,7 +1387,7 @@ struct OrderedLowerer {
         continue;
       }
 
-      if (kind == "lane_sum") {
+      if (isa<OrderedLaneSum>(op)) {
         if (impl == MemberMode::DeferredReduction)
           continue;
         int64_t lanes = memberExtent(op.getOperand(0));
@@ -1461,7 +1428,7 @@ struct OrderedLowerer {
 
       Value sv = lowerScalarExpr(op, st.env);
       if (!sv)
-        return op.emitError("unhandled ordered BANG instruction ") << n;
+        return op.emitError("unhandled ordered BANG instruction ") << op.getName();
       st.env[op.getResult(0)] = sv;
     }
     return success();
@@ -2101,16 +2068,16 @@ struct OrderedLowerer {
     int64_t owners = schedule[0], launchTile = schedule[1];
     int64_t slabBytes = space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
     int64_t workers = profile.services.get<intentdsl::dsa::LocalSupply>()->consumers;
-    auto transfers = space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply");
-    auto privatePlan = transfers && transfers.getValue() == OwnerSupplyMode::PrivateRows
+    auto supply = space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply");
+    auto privatePlan = supply && supply.getValue() == OwnerSupplyMode::PrivateRows
                            ? intentdsl::dsa::readPrivateRows(fn)
                            : std::nullopt;
-    if (transfers && transfers.getValue() == OwnerSupplyMode::PrivateRows && !privatePlan)
+    if (supply && supply.getValue() == OwnerSupplyMode::PrivateRows && !privatePlan)
       return failure();
-    auto tickets = transfers && transfers.getValue() == OwnerSupplyMode::Tickets
+    auto tickets = supply && supply.getValue() == OwnerSupplyMode::Tickets
                        ? intentdsl::dsa::ownerTicketBatch(fn, profile)
                        : std::nullopt;
-    if (transfers && transfers.getValue() == OwnerSupplyMode::Tickets && !tickets)
+    if (supply && supply.getValue() == OwnerSupplyMode::Tickets && !tickets)
       return space.emitError("missing verified owner ticket batch");
     b.setInsertionPointToStart(&fn.front());
     OperationState progState(loc, "bangc_src.ordered_program");
