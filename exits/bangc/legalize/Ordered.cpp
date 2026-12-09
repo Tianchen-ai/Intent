@@ -1802,6 +1802,19 @@ struct OrderedLowerer {
         } else if (impl == "widen-half" || impl == "narrow-half") {
           b.create<VecCastOp>(loc, local, arg(0), cI64(lanes),
                                    impl == "widen-half" ? VecCastKind::F16ToF32 : VecCastKind::F32ToF16);
+        } else if (isa<arith::AddIOp, arith::SIToFPOp>(op)) {
+          // Integer column carries use scalar arith.addi's wrapping semantics.
+          // Publish a cast with the same element type as the author result.
+          sync("compute");
+          forLoop(cI64(0), cI64(lanes), cI64(1), [&](Value j) {
+            Value lhs = loadAt(arg(0), j);
+            Value result;
+            if (isa<arith::AddIOp>(op))
+              result = b.create<arith::AddIOp>(loc, lhs, loadAt(arg(1), j));
+            else
+              result = b.create<arith::SIToFPOp>(loc, elemTy, lhs);
+            storeAt(local, j, result);
+          });
         } else if (n == "arith.extf" || n == "arith.truncf") {
           Type from = cast<ShapedType>(op.getOperand(0).getType()).getElementType();
           if (from.isBF16() && elemTy.isF32() && lanes % 32 == 0) {
