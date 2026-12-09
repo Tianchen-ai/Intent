@@ -2,6 +2,7 @@
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -55,9 +56,11 @@ static int64_t streamExtent(Operation &space, scf::ForOp loop) {
 
 static bool streamLoop(Operation &space, scf::ForOp loop,
                        const LocalSupply &caps,
-                       SmallVectorImpl<Operation *> &sites) {
+                       SmallVectorImpl<Operation *> &sites,
+                       bool allowTail = false) {
   int64_t N = streamExtent(space, loop);
-  if (N < 64 || N > 0x3fffffffLL || N % 64 != 0)
+  auto lanes = caps.alignment / int64_t(sizeof(uint16_t));
+  if (N < lanes || N > 0x3fffffffLL || (!allowTail && N % lanes))
     return false;
 
   bool isRed = loop.getNumResults() == 1 && loop->hasAttr("kir.reassociate") &&
@@ -304,6 +307,33 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
 }
 
 namespace {
+void separateStreamTails(Operation &space, const LocalSupply &caps) {
+  int64_t lanes = caps.alignment / sizeof(uint16_t);
+  auto &body = space.getRegion(0).front();
+  for (auto loop : llvm::make_early_inc_range(body.getOps<scf::ForOp>())) {
+    int64_t length = streamExtent(space, loop);
+    if (length < lanes || length % lanes == 0)
+      continue;
+    // A stream already placed on an enclosing owner pack describes its
+    // original full extent. Its transfers must stay with that loop.
+    if (loop->hasAttr("dsa.member_offsets") ||
+        llvm::any_of(*loop.getBody(),
+                     [](Operation &op) { return op.hasAttr("dsa.stream"); }))
+      continue;
+    SmallVector<Operation *> sites;
+    if (!streamLoop(space, loop, caps, sites, /*allowTail=*/true))
+      continue;
+    OpBuilder b(loop);
+    Value boundary = b.create<arith::ConstantIndexOp>(
+        loop.getLoc(), length - length % lanes);
+    IRMapping mapping;
+    auto prefix = cast<scf::ForOp>(b.clone(*loop, mapping));
+    prefix.setUpperBound(boundary);
+    loop.setLowerBound(boundary);
+    loop.getInitArgsMutable().assign(prefix.getResults());
+  }
+}
+
 struct StreamWorkspace {
   int64_t workPlanes = 0;
   int64_t scratchPlanes = 1;
@@ -527,6 +557,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
   const int64_t alignment = caps.alignment;
   const int64_t limit = std::min(caps.budget, caps.capacity);
   if (install && !privateBytes) {
+    separateStreamTails(space, caps);
     int64_t reserved = llvm::alignTo(memberBytes, alignment) +
                        llvm::alignTo(slabBytes, alignment);
     if (streamAttr)
