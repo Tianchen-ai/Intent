@@ -1,6 +1,5 @@
 #include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
-#include "intentdsl/levels/storage/dsa/ir/PlaneStencil.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "Plan.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -15,7 +14,7 @@ namespace {
 // Allocate private NRAM slots for carried and intermediate member fragments
 // from their actual SSA live intervals, reusing non-overlapping lifetimes.
 LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
-                            int64_t pack, bool panelFold, bool assign,
+                            bool panelFold, bool assign,
                             int64_t *required = nullptr) {
   auto caps = p.services.get<LocalSupply>();
   if (!caps || caps->alignment <= 0)
@@ -109,7 +108,6 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
   }
 
   auto &bb = space.getRegion(0).front();
-  Value innerOwner = bb.getNumArguments() ? bb.getArguments().back() : Value{};
   llvm::DenseMap<Operation *, unsigned> startOrd, endOrd;
   unsigned nextOrd = 0;
   std::function<void(Block &)> numberBlock = [&](Block &blk) {
@@ -181,12 +179,9 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       if (!kir::memberAxis(v))
         return WalkResult::interrupt();
       auto k = kir::memberExtent(fn, v, "block.shape");
-      int64_t factor =
-          (pack > 1 && innerOwner && ownerValueDependsOn(v, innerOwner)) ? pack
-                                                                         : 1;
-      int64_t elems = 0, bytes = 0;
-      if (k < 0 || __builtin_mul_overflow(factor, k, &elems) ||
-          __builtin_mul_overflow(std::max<int64_t>(64, elems),
+      int64_t bytes = 0;
+      if (k < 0 ||
+          __builtin_mul_overflow(std::max<int64_t>(64, k),
                                  int64_t(t.getElementTypeBitWidth() / 8),
                                  &bytes))
         return WalkResult::interrupt();
@@ -265,7 +260,7 @@ int64_t privateBytes(func::FuncOp fn, const TargetProfile &p) {
 }
 
 bool fits(func::FuncOp fn, const TargetProfile &p, int64_t extra,
-          int64_t pack = 1, bool panelFold = false) {
+          bool panelFold = false) {
   int64_t members = 0;
   auto cap = p.services.get<LocalSupply>();
   if (!cap || extra < 0)
@@ -276,7 +271,7 @@ bool fits(func::FuncOp fn, const TargetProfile &p, int64_t extra,
     return pf && ms && extra == pf->wramBytes && pf->wramBytes <= ms->wramBytes &&
            pf->localBytes <= std::min(cap->budget, cap->capacity);
   }
-  return succeeded(memberStorage(fn, p, pack, false, false, &members)) &&
+  return succeeded(memberStorage(fn, p, false, false, &members)) &&
          members <= std::min(cap->budget, cap->capacity) - extra;
 }
 } // namespace
@@ -300,10 +295,6 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
       auto plan = privateRows(fn, p);
       return success(plan && plan->bytes == b.getInt());
     }
-    if (m == "indexed-row-add")
-      return success(!b.getInt() && indexedRowAdd(fn, p).has_value());
-    if (m == "segmented-row-gather")
-      return success(!b.getInt() && segmentedRowGather(fn, p).has_value());
     if (m == "reserved-owner-tickets") {
       auto plan = ownerTicketBatch(fn, p);
       return success(plan && plan->bytes == b.getInt());
@@ -311,12 +302,11 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
     if (m == "panel-fold") {
       auto pf = panelFoldSupply(fn, p);
       return success(pf && b.getInt() == pf->wramBytes &&
-                     fits(fn, p, b.getInt(), 1, true));
+                     fits(fn, p, b.getInt(), true));
     }
     auto streams = m == "streamed-owner-views" ? ownerStreams(fn, p)
                                                : OwnerStreams{};
-    int64_t pack = m == "streamed-owner-views" ? streams.pack : 1;
-    if (!fits(fn, p, b.getInt(), pack, false))
+    if (!fits(fn, p, b.getInt(), false))
       return space.emitError("insufficient private capacity for supply choice");
     return success((m == "direct" && b.getInt() == 0) ||
                    (m == "stage-slab" && b.getInt() > 0 &&
@@ -337,7 +327,7 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
                    space.getAttrOfType<StringAttr>("dsa.schedule") ==
                        "participant-stride" &&
                    succeeded(bindOwnerBatch(fn, p, choice, false)) &&
-                   succeeded(memberStorage(fn, p, 1, false, false)));
+                   succeeded(memberStorage(fn, p, false, false)));
   }
 
   if (transfers == "private-rows") {
@@ -346,15 +336,6 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
                    space.getAttrOfType<StringAttr>("dsa.schedule") ==
                        "participant-stride");
   }
-  if (transfers == "indexed-row-add")
-    return success(bytes.getInt() == 0 && indexedRowAdd(fn, p).has_value() &&
-                   space.getAttrOfType<StringAttr>("dsa.schedule") ==
-                       "participant-stride");
-  if (transfers == "segmented-row-gather")
-    return success(bytes.getInt() == 0 &&
-                   segmentedRowGather(fn, p).has_value() &&
-                   space.getAttrOfType<StringAttr>("dsa.schedule") ==
-                       "participant-stride");
   if (transfers == "reserved-owner-tickets")
     return success(bytes.getInt() == 0 && ownerTicketBatch(fn, p) &&
                    space.getAttrOfType<StringAttr>("dsa.schedule") ==
@@ -371,25 +352,21 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
         span.getInt() != pf->span || wram.getInt() != pf->wramBytes || !sched ||
         sched.getValue() != "participant-stride")
       return space.emitError("invalid cooperative panel fold supply");
-    return memberStorage(fn, p, 1, true, false);
+    return memberStorage(fn, p, true, false);
   }
 
   auto streaming = transfers == "streamed-owner-views";
-  int64_t pack = 1;
   if (streaming) {
     auto plan = ownerStreams(fn, p);
     auto size = space.getAttrOfType<IntegerAttr>("dsa.stream_bytes");
-    auto packAttr = space.getAttrOfType<IntegerAttr>("dsa.owner_pack");
-    if (!size || !plan.bytes || size.getInt() != plan.bytes || !packAttr ||
-        packAttr.getInt() != plan.pack)
-      return space.emitError("invalid stream capacity or owner pack");
-    pack = plan.pack;
+    if (!size || !plan.bytes || size.getInt() != plan.bytes)
+      return space.emitError("invalid stream capacity");
     llvm::DenseSet<Operation *> known;
     for (auto &t : plan.transfers) {
       known.insert(t.access);
       auto d = t.access->getAttrOfType<DenseI64ArrayAttr>("dsa.stream");
       if (!d || d.asArrayRef() !=
-                    ArrayRef<int64_t>{t.offset, t.axis, t.steps, t.width, t.pack})
+                    ArrayRef<int64_t>{t.offset, t.axis, t.steps, t.width})
         return t.access->emitError("incorrect stream transfer");
     }
     if (space
@@ -407,7 +384,7 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
        transfers.getValue() !=
            (bytes.getInt() ? "read-before-work/write-on-completion" : "direct")))
     return space.emitError("missing owner transfer or completion");
-  return memberStorage(fn, p, pack, false, false);
+  return memberStorage(fn, p, false, false);
 }
 } // namespace intentdsl::dsa
 
@@ -471,28 +448,17 @@ void ownerSupply(Unit &u) {
         return llvm::createStringError("invalid private row selection or scan");
       return llvm::Error::success();
     }
-    if (mode == "indexed-row-add") {
-      if (b.getInt() || !dsa::indexedRowAdd(fn, p))
-        return llvm::createStringError("invalid indexed row reduction");
-      return llvm::Error::success();
-    }
-    if (mode == "segmented-row-gather") {
-      if (b.getInt() || !dsa::segmentedRowGather(fn, p))
-        return llvm::createStringError("invalid segmented row gather");
-      return llvm::Error::success();
-    }
     if (mode == "panel-fold") {
       auto pf = dsa::panelFoldSupply(fn, p);
       if (!pf || b.getInt() != pf->wramBytes ||
-          !dsa::fits(fn, p, b.getInt(), 1, true))
+          !dsa::fits(fn, p, b.getInt(), true))
         return llvm::createStringError("panel fold exceeds NRAM/WRAM supply");
       return llvm::Error::success();
     }
     auto streams =
         mode == "streamed-owner-views" ? dsa::ownerStreams(fn, p)
                                        : dsa::OwnerStreams{};
-    int64_t pack = mode == "streamed-owner-views" ? streams.pack : 1;
-    if (!dsa::fits(fn, p, b.getInt(), pack, false) ||
+    if (!dsa::fits(fn, p, b.getInt(), false) ||
         !((mode == "direct" && !b.getInt()) ||
           (mode == "stage-slab" && b.getInt() > 0 &&
            b.getInt() == dsa::privateBytes(fn, p)) ||
@@ -592,18 +558,14 @@ void ownerSupply(Unit &u) {
       add("reserved-owner-tickets", batch->bytes);
     if (auto rows = dsa::privateRows(fn, p))
       add("private-rows", rows->bytes);
-    if (dsa::indexedRowAdd(fn, p))
-      add("indexed-row-add", 0);
-    if (dsa::segmentedRowGather(fn, p))
-      add("segmented-row-gather", 0);
     if (auto bytes = dsa::privateBytes(fn, p);
         bytes && dsa::fits(fn, p, bytes))
       add("stage-slab", bytes);
     if (auto streams = dsa::ownerStreams(fn, p);
-        streams.bytes && dsa::fits(fn, p, streams.bytes, streams.pack))
+        streams.bytes && dsa::fits(fn, p, streams.bytes))
       add("streamed-owner-views", streams.bytes);
     if (auto pf = dsa::panelFoldSupply(fn, p);
-        pf && dsa::fits(fn, p, pf->wramBytes, 1, true))
+        pf && dsa::fits(fn, p, pf->wramBytes, true))
       add("panel-fold", pf->wramBytes);
     return choices;
   };
@@ -634,19 +596,9 @@ void ownerSupply(Unit &u) {
     if (mode == "owner-batch" && failed(dsa::bindOwnerBatch(fn, p, d, true)))
       return llvm::createStringError("cannot bind owner batch transfers");
 
-    if (mode == "segmented-row-gather") {
-      if (!dsa::segmentedRowGather(fn, p))
-        return llvm::createStringError("invalid segmented row gather");
-      o->setAttr("dsa.owner_bytes", b.getI64IntegerAttr(0));
-      o->removeAttr("dsa.owner_choice");
-      o->setAttr("dsa.schedule", b.getStringAttr("participant-stride"));
-      o->setAttr("dsa.transfers", mode);
-      return finish();
-    }
-
     if (mode == "panel-fold") {
       auto pf = dsa::panelFoldSupply(fn, p);
-      if (!pf || failed(dsa::memberStorage(fn, p, 1, true, true)))
+      if (!pf || failed(dsa::memberStorage(fn, p, true, true)))
         return llvm::createStringError("cannot place panel fold fragments");
       o->setAttr("dsa.owner_bytes", b.getI64IntegerAttr(0));
       o->setAttr("dsa.panel_axis", b.getI64IntegerAttr(pf->rowAxis));
@@ -667,8 +619,7 @@ void ownerSupply(Unit &u) {
     auto streams =
         mode == "streamed-owner-views" ? dsa::ownerStreams(fn, p)
                                        : dsa::OwnerStreams{};
-    int64_t pack = mode == "streamed-owner-views" ? streams.pack : 1;
-    if (failed(dsa::memberStorage(fn, p, pack, false, true)))
+    if (failed(dsa::memberStorage(fn, p, false, true)))
       return llvm::createStringError("cannot place carried member values");
     o->setAttr("dsa.owner_bytes",
                mode == "stage-slab" ? bytes : b.getI64IntegerAttr(0));
@@ -682,9 +633,8 @@ void ownerSupply(Unit &u) {
       for (auto &t : streams.transfers)
         t.access->setAttr("dsa.stream",
                           b.getDenseI64ArrayAttr(
-                              {t.offset, t.axis, t.steps, t.width, t.pack}));
+                              {t.offset, t.axis, t.steps, t.width}));
       o->setAttr("dsa.stream_bytes", bytes);
-      o->setAttr("dsa.owner_pack", b.getI64IntegerAttr(pack));
     }
     o->setAttr("dsa.schedule", b.getStringAttr("participant-stride"));
     o->setAttr("dsa.transfers",

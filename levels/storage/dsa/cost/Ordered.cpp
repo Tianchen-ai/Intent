@@ -203,42 +203,6 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
             }
             return e;
           }
-          if (auto plan = intentdsl::dsa::indexedRowAdd(fn, ctx.target)) {
-            // Compare transfer issues and bytes on the same per-column basis.
-            bool atomic = c.id == "indexed-row-add";
-            double rows = plan->rows, width = plan->width;
-            double issues =
-                atomic ? (rows + 2. * std::ceil(rows / plan->batch)) / width
-                       : rows * (reads + writes);
-            double bytes = atomic ? rows * (12. + 4. / width) : rows * 16.;
-            e.bottleneck =
-                atomic ? "vector atomic updates" : "scalar indexed updates";
-            e.terms["transfer_issues_per_owner"] = {issues, "count"};
-            if (bw && lat)
-              e.timeNs = issues * *lat + bytes / *bw;
-            return e;
-          }
-          if (auto plan = intentdsl::dsa::segmentedRowGather(fn, ctx.target)) {
-            bool batched = c.id == "segmented-row-gather";
-            double owners = std::max<int64_t>(1, plan->rows);
-            double avgBag = plan->totalIndices > 0
-                                ? double(plan->totalIndices) / owners
-                                : 1.0;
-            double chunks = std::ceil(owners / double(plan->offChunk));
-            double issues =
-                batched ? 1.0 + (2.0 * chunks +
-                                 std::ceil(owners / double(plan->outBatch))) /
-                                    owners
-                        : 3.0 + 2.0 * avgBag;
-            double bytes =
-                8.0 + avgBag * (4.0 + plan->width * 4.0) + plan->width * 4.0;
-            e.bottleneck = batched ? "pipelined indirect row gather"
-                                   : "synchronous per-index row gather";
-            e.terms["transfer_issues_per_owner"] = {issues, "count"};
-            if (bw && lat)
-              e.timeNs = issues * *lat + bytes / *bw;
-            return e;
-          }
           auto pf = intentdsl::dsa::panelFoldSupply(fn, ctx.target);
           if (pf && (c.id == "panel-fold" || c.id == "direct")) {
             double m = pf->rows;
@@ -269,12 +233,9 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
             transfers = 0;
             for (auto t : streams.transfers)
               transfers += c.id == "streamed-owner-views"
-                               ? 1.0 / std::max<int64_t>(1, streams.pack)
+                               ? 1.0
                                : t.steps;
-            totalBytes = c.id == "streamed-owner-views"
-                             ? double(streams.bytes) /
-                                   std::max<int64_t>(1, streams.pack)
-                             : double(streams.bytes);
+            totalBytes = streams.bytes;
           }
           e.terms["memory_access_sites"] = {double(reads + writes + slices),
                                             "count"};

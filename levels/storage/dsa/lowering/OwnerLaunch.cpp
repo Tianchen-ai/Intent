@@ -1,0 +1,93 @@
+#include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/IR/Matchers.h"
+namespace intentdsl::dsa {
+using namespace mlir;
+// Values at different lexical depths stay in their defining regions. Mark the
+// consuming operand (including block arguments), rather than numbering SSA.
+LogicalResult scheduleOwners(func::FuncOp fn,
+                             const compilerinfra::TargetProfile &profile,
+                             bool install) {
+  auto &space = fn.front().front();
+  int64_t tile = space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
+  int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
+  StringRef transfers =
+      space.getAttrOfType<StringAttr>("dsa.transfers").getValue();
+  int64_t panelM =
+      transfers == "panel-fold"
+          ? space.getAttrOfType<IntegerAttr>("dsa.panel_rows").getInt()
+          : 1;
+  auto privatePlan = transfers == "private-rows"
+                         ? intentdsl::dsa::privateRows(fn, profile)
+                         : std::nullopt;
+  if (transfers == "private-rows" && !privatePlan)
+    return space.emitError("invalid bound owner program");
+  if (failed(bindOwnerAccesses(fn, privatePlan, install)))
+    return failure();
+  int64_t launchTile = transfers == "panel-fold" ? std::max(tile, panelM) : 1;
+
+  if (privatePlan && privatePlan->lanes > 1)
+    launchTile = privatePlan->lanes;
+  if (auto plan = readOwnerBatch(space))
+    launchTile = plan->batch;
+  if (transfers == "panel-fold") {
+    auto axis = space.getAttrOfType<IntegerAttr>("dsa.panel_axis").getInt();
+    auto dim = space.getAttrOfType<DenseI64ArrayAttr>("axes")[axis];
+    auto view = cast<BlockArgument>(space.getOperand(axis));
+    auto n = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(), "block.shape")[dim];
+    if (n % launchTile)
+      launchTile = panelM;
+    owners = owners / n * (llvm::divideCeil(n, launchTile) * launchTile);
+  }
+  if (transfers == "reserved-owner-tickets") {
+    auto plan = ownerTicketBatch(fn, profile);
+    if (!plan)
+      return space.emitError("cannot reserve the selected owner tickets");
+    launchTile = plan->rows;
+  }
+  if (failed(bindKeyedIterations(fn, profile, launchTile, install)))
+    return failure();
+  if (failed(bindProductTile(fn, profile, install))) return failure();
+  auto pt = space.getAttrOfType<DenseI64ArrayAttr>("dsa.product_tile");
+  if (pt) {
+    owners = llvm::divideCeil(pt[2],pt[5]) * llvm::divideCeil(pt[3],pt[6]);
+    launchTile = 1;
+  }
+
+  Builder b(fn.getContext());
+  auto field = [&](Operation &o, StringRef k, Attribute v) {
+    if (install && v)
+      o.setAttr(k, v);
+    return o.getAttr(k) == v;
+  };
+  if (!field(space, "dsa.owner_launch",
+             b.getDenseI64ArrayAttr({owners, launchTile})))
+    return space.emitError("owner launch does not cover the selected tile");
+  IntegerAttr span;
+  auto machine = profile.services.get<LocalSupply>();
+  if (transfers == "direct" && !pt && !space.hasAttr("dsa.key_group") &&
+      machine->iterationsPerDispatch > 0) {
+    int64_t longest = 1;
+    space.walk([&](scf::ForOp loop) {
+      APInt lo, hi, step;
+      if (matchPattern(loop.getLowerBound(), m_ConstantInt(&lo)) &&
+          matchPattern(loop.getUpperBound(), m_ConstantInt(&hi)) &&
+          matchPattern(loop.getStep(), m_ConstantInt(&step)) && !lo.isNegative() &&
+          hi.sgt(lo) && step.isStrictlyPositive())
+        longest = std::max<int64_t>(longest, llvm::divideCeil(
+            (hi - lo).getZExtValue(), step.getZExtValue()));
+    });
+    int64_t perWorker = std::max<int64_t>(1, machine->iterationsPerDispatch / longest);
+    int64_t limit;
+    if (!llvm::MulOverflow(perWorker, machine->consumers, limit) &&
+        llvm::divideCeil(owners, launchTile) > uint64_t(limit))
+      span = b.getI64IntegerAttr(limit);
+  }
+  if (!field(space, "dsa.dispatch_span", span))
+    return space.emitError("dispatch span does not match the participant budget");
+  if (transfers == "panel-fold")
+    return success();
+  return scheduleStreams(fn, profile, privatePlan ? privatePlan->bytes : 0,
+                         install);
+}
+} // namespace intentdsl::dsa

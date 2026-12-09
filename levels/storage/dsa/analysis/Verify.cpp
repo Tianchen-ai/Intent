@@ -1,6 +1,5 @@
 #include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
-#include "intentdsl/levels/storage/dsa/ir/PlaneStencil.h"
 #include "intentdsl/levels/execution/block/decisions/Verify.h"
 #include "../decisions/Plan.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"

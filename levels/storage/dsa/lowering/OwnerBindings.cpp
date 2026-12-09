@@ -109,8 +109,6 @@ std::optional<OwnerTicketBatch> ownerTicketBatch(
 
 LogicalResult bindOwnerAccesses(func::FuncOp fn,
                                 const std::optional<PrivateRows> &r,
-                                const std::optional<SegmentedRowGather> &g,
-                                const std::optional<IndexedRowAdd> &x,
                                 bool install) {
   Builder b(fn.getContext());
   auto &space = fn.front().front();
@@ -123,24 +121,6 @@ LogicalResult bindOwnerAccesses(func::FuncOp fn,
     if (op)
       operations[op].set("role", b.getStringAttr(role));
   };
-  if (x) {
-    dims("indexed_views",
-         {slot(x->keys), slot(x->source), slot(x->destination)});
-    dims("indexed_shape", {x->rows, x->width, x->batch});
-  }
-  if (g) {
-    dims("gather_views", {slot(g->source), slot(g->indices), slot(g->offsets),
-                          slot(g->destination)});
-    dims("gather_shape", {g->rows, g->width, g->pitch, g->totalIndices,
-                          g->offChunk, g->idxCap, g->gatherBatch, g->outBatch});
-    mark(g->fold, "gather");
-    mark(g->loLoad, "lo");
-    mark(g->hiLoad, "hi");
-    mark(g->writeOp, "publish");
-    mark(g->zeroSplat, "zero");
-    mark(g->scaleSplat, "scale");
-    mark(g->scaleMul, "scale_product");
-  }
   if (r) {
     SmallVector<Attribute> views;
     for (Value v : r->views) {
@@ -212,64 +192,6 @@ LogicalResult bindOwnerAccesses(func::FuncOp fn,
   if (walk.wasInterrupted())
     return space.emitError("invalid owner access bindings");
   return success();
-}
-std::optional<IndexedRowAdd> readIndexedRows(func::FuncOp fn) {
-  auto d = fn.front().front().getAttrOfType<DictionaryAttr>("dsa.owner_access");
-  auto shape = d.getAs<DenseI64ArrayAttr>("indexed_shape"),
-       v = d.getAs<DenseI64ArrayAttr>("indexed_views");
-  if (!shape || !v)
-    return {};
-  return IndexedRowAdd{fn.getArgument(v[0]),
-                       fn.getArgument(v[1]),
-                       fn.getArgument(v[2]),
-                       shape[0],
-                       shape[1],
-                       shape[2]};
-}
-std::optional<SegmentedRowGather> readGather(func::FuncOp fn) {
-  auto &space = fn.front().front();
-  auto d = space.getAttrOfType<DictionaryAttr>("dsa.owner_access");
-  auto s = d.getAs<DenseI64ArrayAttr>("gather_shape"),
-       v = d.getAs<DenseI64ArrayAttr>("gather_views");
-  if (!s || !v)
-    return {};
-  SegmentedRowGather r;
-  r.source = fn.getArgument(v[0]);
-  r.indices = fn.getArgument(v[1]);
-  r.offsets = fn.getArgument(v[2]);
-  r.destination = fn.getArgument(v[3]);
-  r.rows = s[0];
-  r.width = s[1];
-  r.pitch = s[2];
-  r.totalIndices = s[3];
-  r.offChunk = s[4];
-  r.idxCap = s[5];
-  r.gatherBatch = s[6];
-  r.outBatch = s[7];
-  space.walk([&](Operation *op) {
-    auto a = op->getAttrOfType<DictionaryAttr>("dsa.access_binding");
-    if (!a)
-      return;
-    auto k = a.getAs<StringAttr>("role");
-    if (!k)
-      return;
-    if (k == "gather")
-      r.fold = cast<scf::ForOp>(op);
-    else if (k == "lo")
-      r.loLoad = op;
-    else if (k == "hi")
-      r.hiLoad = op;
-    else if (k == "zero")
-      r.zeroSplat = op;
-    else if (k == "publish")
-      r.writeOp = op;
-    else if (k == "scale") {
-      r.scaleSplat = op;
-      r.rowScale = op->getOperand(0);
-    } else if (k == "scale_product")
-      r.scaleMul = op;
-  });
-  return r;
 }
 std::optional<PrivateRows> readPrivateRows(func::FuncOp fn) {
   auto &space = fn.front().front();

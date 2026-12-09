@@ -8,8 +8,7 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
   using namespace mlir;
   auto &space = fn.front().front();
   auto trAttr = space.getAttrOfType<StringAttr>("dsa.transfers");
-  if (trAttr && (trAttr.getValue() == "panel-fold" ||
-                 trAttr.getValue() == "segmented-row-gather")) {
+  if (trAttr == "panel-fold") {
     auto zero = IntegerAttr::get(IntegerType::get(fn.getContext(), 64), 0);
     if (assign)
       space.setAttr("dsa.deferred_bytes", zero);
@@ -17,8 +16,6 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
   }
   auto streamBytes = space.getAttrOfType<IntegerAttr>("dsa.stream_bytes");
   auto memberBytes = space.getAttrOfType<IntegerAttr>("dsa.member_bytes");
-  auto packAttr = space.getAttrOfType<IntegerAttr>("dsa.owner_pack");
-  int64_t pack = packAttr ? packAttr.getInt() : 1;
   int64_t available = budget - (streamBytes ? streamBytes.getInt() : 0) -
                       (memberBytes ? memberBytes.getInt() : 0);
   llvm::SmallDenseSet<Operation *> deferred;
@@ -36,13 +33,11 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
         continue;
       auto k =
           intentdsl::kir::memberExtent(fn, sum->getOperand(0), "block.shape");
-      int64_t totalRows = transfer[2] * pack;
-      int64_t chunkRows =
-          pack > 1 ? std::min<int64_t>(transfer[2], 128) * pack : totalRows;
+      int64_t totalRows = transfer[2];
       int64_t defBytes = 0, workBytes = 0, size = 0;
       if (k != 32 || totalRows % 32 || totalRows > 2048 ||
           __builtin_mul_overflow(totalRows, 4 * k, &defBytes) ||
-          __builtin_mul_overflow(chunkRows, 4 * k, &workBytes) ||
+          __builtin_mul_overflow(totalRows, 4 * k, &workBytes) ||
           __builtin_add_overflow(defBytes, workBytes, &size) ||
           size > available)
         continue;
@@ -59,62 +54,13 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
     space.setAttr("dsa.deferred_bytes", needed);
   else if (space.getAttr("dsa.deferred_bytes") != needed)
     return space.emitError("deferred projection exceeds local footprint");
-  if (pack > 1) {
-    int64_t k = 0, steps = 0;
-    space.walk([&](Operation *op) {
-      for (Value v : op->getResults())
-        if (isa<RankedTensorType>(v.getType()))
-          k = kir::memberExtent(fn, v, "block.shape");
-      if (auto stream = op->getAttrOfType<DenseI64ArrayAttr>("dsa.stream"))
-        steps = stream[2];
-    });
-    if (k <= 0 || steps <= 0)
-      return space.emitError(
-          "packed streams require a member extent and step count");
-    auto chunk = std::min<int64_t>(steps, 128);
-    auto panel = Builder(fn.getContext())
-                     .getDenseI64ArrayAttr(
-                         {k, steps, chunk,
-                          scratch ? chunk * pack * k
-                                  : std::max<int64_t>(128, 2 * pack * k)});
-    if (assign)
-      space.setAttr("dsa.packed_panel", panel);
-    if (space.getAttr("dsa.packed_panel") != panel)
-      return space.emitError("invalid packed stream layout");
-    for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
-      Operation *candidate = nullptr;
-      if (scratch && chunk * pack % 32 == 0 &&
-          (steps % chunk) * pack % 32 == 0) {
-        for (auto &op : *loop.getBody()) {
-          if (op.getName().stripDialect() != "lane_splat")
-            continue;
-          auto ld = op.getOperand(0).getDefiningOp<memref::LoadOp>();
-          auto source = ld ? ld->getAttrOfType<DenseI64ArrayAttr>("dsa.stream")
-                           : DenseI64ArrayAttr{};
-          if (!source || source[4] != pack)
-            continue;
-          if (candidate) {
-            candidate = nullptr;
-            break;
-          }
-          candidate = &op;
-        }
-      }
-      for (auto &op : *loop.getBody()) {
-        if (assign && &op == candidate)
-          op.setAttr("dsa.prebroadcast", UnitAttr::get(fn.getContext()));
-        if (op.hasAttr("dsa.prebroadcast") != (&op == candidate))
-          return op.emitError("invalid packed broadcast");
-      }
-    }
-  }
   // A lane-local instruction may consume any initialized suffix. Only a
   // proven zero suffix may participate in a horizontal sum.
   llvm::DenseMap<Value, int64_t> padded;
   llvm::DenseSet<Value> zeroSuffix;
   auto capacity = [&](Value v) -> int64_t {
     auto type = dyn_cast<RankedTensorType>(v.getType());
-    if (!type || trAttr != "direct" || pack != 1)
+    if (!type || trAttr != "direct")
       return 0;
     Type elem = type.getElementType();
     if (!elem.isF32() && !elem.isF16() && !elem.isBF16())
@@ -190,7 +136,7 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
             32 &&
         available - scratch >= 128)
       mode = "pool-members";
-    if (name == "lane_sum" && pack == 1 && op->getOperand(0).hasOneUse() &&
+    if (name == "lane_sum" && op->getOperand(0).hasOneUse() &&
         op->getOperand(0).getDefiningOp() &&
         op->getOperand(0).getDefiningOp()->getName().getStringRef() ==
             "arith.mulf" &&
@@ -204,10 +150,7 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
             "arith.mulf" &&
         intentdsl::kir::memberExtent(fn, op->getResult(0), "block.shape") %
                 32 ==
-            0 &&
-        (pack == 1 || !intentdsl::dsa::ownerValueDependsOn(
-                          op->getOperand(0),
-                          space.getRegion(0).front().getArguments().back())))
+            0)
       mode = "broadcast-multiplier";
     if (name == "extf" && isa<RankedTensorType>(op->getOperand(0).getType()) &&
         cast<RankedTensorType>(op->getOperand(0).getType())

@@ -140,240 +140,80 @@ OwnerStreams ownerStreams(func::FuncOp fn,
         cast<BlockArgument>(v).getArgNumber(), k);
   };
 
-  auto buildForPack = [&](int64_t pack) -> OwnerStreams {
-    OwnerStreams result;
-    result.pack = pack;
-    auto &bb = space.getRegion(0).front();
-    Value innerOwner = bb.getNumArguments() ? bb.getArguments().back() : Value{};
-    if (pack > 1) {
-      auto tileAttr = space.getAttrOfType<IntegerAttr>("block.owner_tile");
-      auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
-      if (!tileAttr || !axes || axes.empty() || !innerOwner)
-        return {};
-      int64_t tile = tileAttr.getInt();
-      int64_t innerExt =
-          layout(space.getOperand(axes.size() - 1),
-                 "block.shape")[axes[axes.size() - 1]];
-      int64_t stepTile = std::max<int64_t>(tile, pack);
-      if ((tile % pack != 0 && pack % tile != 0) || innerExt < stepTile ||
-          innerExt % stepTile != 0)
-        return {};
-      int loopCount = 0;
-      int64_t commonK = -1;
-      bool ok = true;
-      for (auto &topOp : bb.without_terminator()) {
-        if (auto loop = dyn_cast<scf::ForOp>(topOp)) {
-          ++loopCount;
-          if (ownerValueDependsOn(loop.getLowerBound(), innerOwner) ||
-              ownerValueDependsOn(loop.getUpperBound(), innerOwner) ||
-              ownerValueDependsOn(loop.getStep(), innerOwner))
-            ok = false;
-          for (Value init : loop.getInitArgs())
-            if (!isa<RankedTensorType>(init.getType()) &&
-                ownerValueDependsOn(init, innerOwner))
-              ok = false;
-        } else if (isa<scf::IfOp, memref::LoadOp, memref::StoreOp>(topOp) ||
-                   topOp.getName().stripDialect() == "slice_read") {
-          if (llvm::any_of(topOp.getOperands(), [&](Value v) {
-                return ownerValueDependsOn(v, innerOwner);
-              }))
-            ok = false;
-        } else if (topOp.getName().stripDialect() == "slice_write") {
-          Value vec = topOp.getOperand(0), view = topOp.getOperand(1);
-          auto vt = dyn_cast<RankedTensorType>(vec.getType());
-          if (!vt || !vt.getElementType().isF32()) {
-            ok = false;
-            continue;
-          }
-          int64_t sAxis = topOp.getAttrOfType<IntegerAttr>("axis").getInt();
-          SmallVector<Value> coords(topOp.getOperands().drop_front(2));
-          coords.insert(coords.begin() + sAxis, Value{});
-          auto st = layout(view, "block.strides");
-          int fPos = -1;
-          for (auto [ci, cv] : llvm::enumerate(coords)) {
-            if (!cv)
-              continue;
-            if (cv == innerOwner) {
-              if (fPos >= 0 || st[ci] != 1)
-                ok = false;
-              fPos = ci;
-            } else if (ownerValueDependsOn(cv, innerOwner)) {
-              ok = false;
-            }
-          }
-          if (fPos < 0)
-            ok = false;
-        }
-      }
-      if (!ok || loopCount != 1)
-        return {};
-      space.walk([&](Operation *op) {
-        if (isa<scf::IfOp>(op))
-          ok = false;
-        if (auto loop = dyn_cast<scf::ForOp>(op)) {
-          if (op->getBlock() != &bb)
-            ok = false;
-        }
-        if (op->getName().stripDialect() == "lane_sum") {
-          int64_t k = kir::memberExtent(fn, op->getOperand(0), "block.shape");
-          if (k < 32 || k % 32 != 0 || (commonK > 0 && commonK != k))
-            ok = false;
-          commonK = k;
-        }
-        for (Value r : op->getResults()) {
-          if (auto rt = dyn_cast<RankedTensorType>(r.getType())) {
-            if (!rt.getElementType().isF32())
-              ok = false;
-            int64_t k = kir::memberExtent(fn, r, "block.shape");
-            if (k < 32 || k % 32 != 0 || (commonK > 0 && commonK != k))
-              ok = false;
-            commonK = k;
-            StringRef sn = op->getName().stripDialect();
-            StringRef fnName = op->getName().getStringRef();
-            if (sn != "slice_read" && sn != "lane_splat" &&
-                fnName != "scf.for" && fnName != "arith.addf" &&
-                fnName != "arith.subf" && fnName != "arith.mulf")
-              ok = false;
-          }
-        }
-      });
-      if (!ok || commonK <= 0)
-        return {};
+  OwnerStreams result;
+  for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
+    auto bound = loop.getUpperBound().getDefiningOp<memref::DimOp>();
+    if (!bound || !bound.getConstantIndex() ||
+        !matchPattern(loop.getLowerBound(), m_Zero()) ||
+        !matchPattern(loop.getStep(), m_One())) {
+      continue;
     }
-
-    for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
-      auto bound = loop.getUpperBound().getDefiningOp<memref::DimOp>();
-      if (!bound || !bound.getConstantIndex() ||
-          !matchPattern(loop.getLowerBound(), m_Zero()) ||
-          !matchPattern(loop.getStep(), m_One())) {
-        if (pack > 1)
-          return {};
+    auto steps =
+        layout(bound.getSource(), "block.shape")[*bound.getConstantIndex()];
+    if (!steps || steps > INT_MAX) {
+      continue;
+    }
+    for (auto &op : *loop.getBody()) {
+      SmallVector<Value> coords;
+      Value view;
+      int member = -1;
+      if (auto l = dyn_cast<memref::LoadOp>(op)) {
+        view = l.getMemref();
+        llvm::append_range(coords, l.getIndices());
+      } else if (auto s = dyn_cast<memref::StoreOp>(op)) {
+        view = s.getMemref();
+        llvm::append_range(coords, s.getIndices());
+      } else if (op.getName().stripDialect() == "slice_read") {
+        view = op.getOperand(0);
+        llvm::append_range(coords, op.getOperands().drop_front());
+        member = op.getAttrOfType<IntegerAttr>("axis").getInt();
+        coords.insert(coords.begin() + member, Value{});
+      } else if (op.getName().stripDialect() == "slice_write") {
+        continue;
+      } else {
         continue;
       }
-      auto steps =
-          layout(bound.getSource(), "block.shape")[*bound.getConstantIndex()];
-      if (!steps || steps > INT_MAX) {
-        if (pack > 1)
-          return {};
+      auto axis = llvm::find(coords, loop.getInductionVar()) - coords.begin();
+      if (axis == int64_t(coords.size()) ||
+          llvm::count(coords, loop.getInductionVar()) != 1) {
         continue;
       }
-      for (auto &op : *loop.getBody()) {
-        SmallVector<Value> coords;
-        Value view;
-        int member = -1;
-        if (auto l = dyn_cast<memref::LoadOp>(op)) {
-          view = l.getMemref();
-          llvm::append_range(coords, l.getIndices());
-        } else if (auto s = dyn_cast<memref::StoreOp>(op)) {
-          view = s.getMemref();
-          llvm::append_range(coords, s.getIndices());
-        } else if (op.getName().stripDialect() == "slice_read") {
-          view = op.getOperand(0);
-          llvm::append_range(coords, op.getOperands().drop_front());
-          member = op.getAttrOfType<IntegerAttr>("axis").getInt();
-          coords.insert(coords.begin() + member, Value{});
-        } else if (op.getName().stripDialect() == "slice_write") {
-          if (pack > 1)
-            return {};
-          continue;
-        } else {
-          if (pack > 1 && op.getName().getStringRef() != "scf.yield") {
-            // Scalar values inside a packed loop that depend on innerOwner are
-            // only supported via streamed loads/lane_splat/lane_sum->store.
-            for (Value r : op.getResults()) {
-              if (!isa<RankedTensorType>(r.getType()) &&
-                  ownerValueDependsOn(r, innerOwner) &&
-                  op.getName().stripDialect() != "lane_sum")
-                return {};
-            }
-          }
-          continue;
-        }
-        auto axis = llvm::find(coords, loop.getInductionVar()) - coords.begin();
-        if (axis == int64_t(coords.size()) ||
-            llvm::count(coords, loop.getInductionVar()) != 1) {
-          if (pack > 1)
-            return {};
-          continue;
-        }
-        if (llvm::any_of(coords, [&](Value v) {
-              return v && v != loop.getInductionVar() &&
-                     !loop.isDefinedOutsideOfLoop(v);
+      if (llvm::any_of(coords, [&](Value v) {
+            return v && v != loop.getInductionVar() &&
+                   !loop.isDefinedOutsideOfLoop(v);
+          })) {
+        continue;
+      }
+      auto sh = layout(view, "block.shape"),
+           stride = layout(view, "block.strides");
+      if (steps > sh[axis] || (member >= 0 && stride[member] != 1)) {
+        continue;
+      }
+      if (isa<memref::StoreOp>(op)) {
+        if (llvm::any_of(view.getUsers(), [&](Operation *other) {
+              return other != &op && isa<memref::StoreOp>(other);
             })) {
-          if (pack > 1)
-            return {};
           continue;
         }
-        auto sh = layout(view, "block.shape"),
-             stride = layout(view, "block.strides");
-        if (steps > sh[axis] || (member >= 0 && stride[member] != 1)) {
-          if (pack > 1)
-            return {};
-          continue;
-        }
-        if (isa<memref::StoreOp>(op)) {
-          if (llvm::any_of(view.getUsers(), [&](Operation *other) {
-                return other != &op && isa<memref::StoreOp>(other);
-              })) {
-            if (pack > 1)
-              return {};
-            continue;
-          }
-        }
-        int64_t accessPack = 1;
-        if (pack > 1) {
-          auto elemTy = cast<MemRefType>(view.getType()).getElementType();
-          if (!elemTy.isF32())
-            return {};
-          int fPos = -1;
-          bool anyDep = false;
-          for (auto [ci, cv] : llvm::enumerate(coords)) {
-            if (!cv || int64_t(ci) == axis)
-              continue;
-            if (cv == innerOwner) {
-              if (fPos >= 0 || member >= 0 || stride[ci] != 1)
-                return {};
-              fPos = ci;
-              anyDep = true;
-            } else if (ownerValueDependsOn(cv, innerOwner)) {
-              return {};
-            }
-          }
-          if (isa<memref::StoreOp>(op) && fPos < 0)
-            return {};
-          accessPack = anyDep ? pack : 1;
-        }
-        int64_t width = member >= 0 ? sh[member] : accessPack, bytes = 0;
-        result.bytes = llvm::alignTo(result.bytes, 128);
-        if (width <= 0 || __builtin_mul_overflow(width, steps, &bytes) ||
-            __builtin_mul_overflow(bytes,
-                                   (int64_t)cast<MemRefType>(view.getType())
-                                           .getElementTypeBitWidth() /
-                                       8,
-                                   &bytes))
-          return {};
-        result.transfers.push_back(
-            {&op, result.bytes, axis, steps, width, accessPack});
-        if (__builtin_add_overflow(bytes, result.bytes, &result.bytes))
-          return {};
       }
-    }
-    if (!result.bytes || result.bytes > limit)
-      return {};
-    return result;
-  };
-
-  auto tileAttr = space.getAttrOfType<IntegerAttr>("block.owner_tile");
-  if (tileAttr && tileAttr.getInt() >= 1) {
-    for (int64_t cand : {int64_t(8), int64_t(4), int64_t(2)}) {
-      if (tileAttr.getInt() % cand == 0 || cand % tileAttr.getInt() == 0) {
-        auto packed = buildForPack(cand);
-        if (packed.bytes > 0)
-          return packed;
-      }
+      int64_t width = member >= 0 ? sh[member] : 1, bytes = 0;
+      result.bytes = llvm::alignTo(result.bytes, caps->alignment);
+      if (width <= 0 || __builtin_mul_overflow(width, steps, &bytes) ||
+          __builtin_mul_overflow(bytes,
+                                 (int64_t)cast<MemRefType>(view.getType())
+                                         .getElementTypeBitWidth() /
+                                     8,
+                                 &bytes))
+        return {};
+      result.transfers.push_back(
+          {&op, result.bytes, axis, steps, width});
+      if (__builtin_add_overflow(bytes, result.bytes, &result.bytes))
+        return {};
     }
   }
-  return buildForPack(1);
+  if (result.bytes > limit)
+    return {};
+  return result;
 }
 
 static std::optional<PanelFoldSupply>
