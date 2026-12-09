@@ -294,6 +294,17 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
   for (auto *site : instructions)
     if (auto w = site->getAttrOfType<DenseI64ArrayAttr>("dsa.filter_cache"))
       windows.insert({site, {w, s.buffer("filter_input_" + std::to_string(w[0]))}});
+  auto supportsAsyncRead = [&](Value view) {
+    auto type = cast<MemRefType>(view.getType());
+    auto bytes = llvm::divideCeil(type.getElementTypeBitWidth(), 8u);
+    auto pitch = s.pitch(view);
+    return pitch >= 0 && uint64_t(pitch) <= INT32_MAX / bytes;
+  };
+  bool asyncReads = supportsAsyncRead(input) &&
+                    llvm::all_of(windows, [&](const auto &entry) {
+                      return supportsAsyncRead(
+                          cast<memref::LoadOp>(entry.first).getMemRef());
+                    });
   auto i64 = b.getI64Type();
   auto range = b.create<ParticipantRangeOp>(loc, i64, i64, i64, bool(dispatch && dispatch.getInt()));
   auto live = [&](int64_t end, Value first, int64_t tile, StringRef axis) -> Value {
@@ -316,9 +327,12 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
         b.create<LocalFillOp>(loc, lhs, s.number(bm * bk), padding);
       if (bounds.contains("columns") || bounds.contains("reduction"))
         b.create<LocalFillOp>(loc, src, s.number(bn * bk), padding);
-      s.fence(FenceScope::All);
+      if (bounds.contains("rows") || bounds.contains("columns") ||
+          bounds.contains("reduction"))
+        s.fence(FenceScope::Compute);
       auto inputPitch = s.pitch(input);
-      s.transfer(lhs, s.address(input, {row, start}, {inputPitch, 1}), nk, bk, inputPitch, nr);
+      s.transfer(lhs, s.address(input, {row, start}, {inputPitch, 1}), nk, bk,
+                 inputPitch, nr, asyncReads);
       for (auto &[site, window] : windows) {
         auto [dims, storage] = window;
         Value view = cast<memref::LoadOp>(site).getMemRef();
@@ -326,12 +340,16 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
         Value base = s.address(view, {s.quotient(start, dims[1]), s.quotient(col, dims[2])},
                                {pitch, 1});
         auto count = [&](Value size, int64_t div, int64_t extent) -> Value {
-          return extent == 1 ? one : s.quotient(s.add(size, s.number(div - 1)), div);
+          if (extent == 1)
+            return one;
+          if (auto constant = getConstantIntValue(size))
+            return s.number(llvm::divideCeil(*constant, div));
+          return s.quotient(s.add(size, s.number(div - 1)), div);
         };
         s.transfer(storage, base, count(nc, dims[2], dims[4]), dims[4], pitch,
-                   count(nk, dims[1], dims[3]));
+                   count(nk, dims[1], dims[3]), asyncReads);
       }
-      s.fence(FenceScope::Transfer);
+      s.fence(asyncReads ? FenceScope::GlobalRead : FenceScope::Transfer);
       bool aligned = bk * 2 % caps->alignment == 0;
       auto emitFilter = [&](Value depth, bool full) {
         s.loop(zero, nc, one, [&](Value n) {
