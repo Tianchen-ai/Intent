@@ -106,6 +106,23 @@ reusableScores(mlir::Operation *o, const compilerinfra::TargetProfile &p,
     if (kind == "lane_sum" && cur->getNumOperands() == 1 &&
         isa<RankedTensorType>(cur->getOperand(0).getType()))
       depth += detail::tensorSliceExtent(cur->getOperand(0), *facts);
+    if (auto fold = dyn_cast<scf::ForOp>(cur)) {
+      auto begin = detail::staticIndexValue(fold.getLowerBound(), *facts);
+      auto end = detail::staticIndexValue(fold.getUpperBound(), *facts);
+      if (begin && end && *begin >= 0 && *end > *begin &&
+          matchPattern(fold.getStep(), m_One())) {
+        auto reads = fold.getBody()->getOps<memref::LoadOp>();
+        if (!reads.empty()) {
+          depth += *end - *begin;
+          for (auto read : reads)
+            if (llvm::any_of(read.getIndices(), [&](Value index) {
+                  return detail::dependsOnValue(index, iv);
+                }))
+              readBytes += (*end - *begin) *
+                           (read.getType().getIntOrFloatBitWidth() / 8.);
+        }
+      }
+    }
     if (kind == "slice_read" &&
         llvm::any_of(cur->getOperands().drop_front(),
                      [&](Value c) { return detail::dependsOnValue(c, iv); })) {

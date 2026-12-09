@@ -116,6 +116,10 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
     return isMemoryEffectFree(op) || isa<memref::LoadOp, memref::DimOp>(op) ||
            stripped == "slice_read" || stripped == "lane_splat";
   };
+  auto mapped = [](Operation *op, StringRef opcode) {
+    return op && op->getName().getStringRef() == "kir.map" &&
+           op->getAttrOfType<StringAttr>("opcode") == opcode;
+  };
 
   auto collectExprReadViews =
       [&](ArrayRef<Value> roots,
@@ -160,6 +164,15 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
             work.push_back(in);
         continue;
       }
+      if (auto fold = dyn_cast<scf::ForOp>(def)) {
+        for (Operation &point : *fold.getBody()) {
+          if (point.getNumRegions() || !isPureOrRead(&point))
+            return false;
+          llvm::append_range(work, point.getOperands());
+        }
+        llvm::append_range(work, fold->getOperands());
+        continue;
+      }
       if (def->getNumRegions() != 0 || !isPureOrRead(def))
         return false;
       for (Value in : def->getOperands())
@@ -168,10 +181,14 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
     return true;
   };
 
-  auto isNegInf = [](Value v) {
+  auto isNegInf = [&](Value v) {
+    bool negate = v && mapped(v.getDefiningOp(), "negate");
+    if (negate)
+      v = v.getDefiningOp()->getOperand(0);
     auto cst = v ? v.getDefiningOp<arith::ConstantOp>() : arith::ConstantOp();
     auto fa = cst ? dyn_cast<FloatAttr>(cst.getValue()) : FloatAttr();
-    return fa && fa.getValue().isNegInfinity();
+    return fa && fa.getValue().isInfinity() &&
+           fa.getValue().isNegative() != negate;
   };
 
   auto sameExpr = [&](auto &self, Value x, Value y, Block *bx, Block *by,
@@ -180,8 +197,7 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
       return true;
     auto *p = x ? x.getDefiningOp() : nullptr;
     auto *q = y ? y.getDefiningOp() : nullptr;
-    if (!p || !q || p->getName() != q->getName() || p->getNumRegions() != 0 ||
-        q->getNumRegions() != 0 || p->getNumResults() != 1 ||
+    if (!p || !q || p->getName() != q->getName() || p->getNumResults() != 1 ||
         q->getNumResults() != 1 || x.getType() != y.getType() ||
         nonMarkAttrs(p) != nonMarkAttrs(q) ||
         p->getPropertiesAsAttribute() != q->getPropertiesAsAttribute() ||
@@ -197,7 +213,23 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
     } else if (p->getBlock() != &bb || q->getBlock() != &bb) {
       return false;
     }
-    if (!isPureOrRead(p) || !isPureOrRead(q))
+    if (isa<scf::ForOp>(p)) {
+      DenseMap<Value, Value> equivalent;
+      auto matches = [&](Value lhs, Value rhs) {
+        if (auto match = equivalent.find(lhs); match != equivalent.end())
+          return success(match->second == rhs);
+        return success(self(self, lhs, rhs, bx, by, ivX, ivY));
+      };
+      for (auto [lhs, rhs] : llvm::zip(p->getOperands(), q->getOperands()))
+        if (failed(matches(lhs, rhs)))
+          return false;
+      return OperationEquivalence::isRegionEquivalentTo(
+          &p->getRegion(0), &q->getRegion(0), matches,
+          [&](Value lhs, Value rhs) { equivalent[lhs] = rhs; },
+          OperationEquivalence::IgnoreLocations);
+    }
+    if (p->getNumRegions() || q->getNumRegions() ||
+        !isPureOrRead(p) || !isPureOrRead(q))
       return false;
     return llvm::all_of(
         llvm::zip(p->getOperands(), q->getOperands()), [&](auto pair) {
@@ -211,16 +243,14 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
     if (a.getNumResults() != 1 || !a.getResult(0).getType().isF32() ||
         !matchPattern(a.getStep(), m_One()))
       continue;
-    auto peak = a.getBody()
-                    ->getTerminator()
-                    ->getOperand(0)
-                    .getDefiningOp<arith::MaxNumFOp>();
-    if (!peak)
+    auto *peak = a.getBody()->getTerminator()->getOperand(0).getDefiningOp();
+    if (!isa_and_nonnull<arith::MaxNumFOp, arith::MaximumFOp>(peak) &&
+        !mapped(peak, "maximum_num") && !mapped(peak, "maximum"))
       continue;
     Value iterArg = a.getRegionIterArgs()[0];
-    Value candA = peak.getLhs() == iterArg
-                      ? peak.getRhs()
-                      : (peak.getRhs() == iterArg ? peak.getLhs() : Value{});
+    Value candA = peak->getOperand(0) == iterArg ? peak->getOperand(1)
+                   : peak->getOperand(1) == iterArg ? peak->getOperand(0)
+                                                   : Value{};
     if (!candA)
       continue;
 
@@ -278,10 +308,12 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
       Operation *matchedReplay = nullptr;
       Value condB;
       bool ambiguous = false;
-      b.getBody()->walk([&](arith::SubFOp sub) {
-        if (sub.getRhs() != a.getResult(0))
+      b.getBody()->walk([&](Operation *sub) {
+        if ((!isa<arith::SubFOp>(sub) && !mapped(sub, "sub")) ||
+            sub->getOperand(1) != a.getResult(0))
           return;
-        auto *repOp = sub.getLhs().getDefiningOp();
+        Value replay = sub->getOperand(0);
+        auto *repOp = replay.getDefiningOp();
         if (!repOp || repOp->getBlock() != b.getBody()) {
           ambiguous = true;
           return;
@@ -305,7 +337,7 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
             }
           }
         }
-        if (!sameExpr(sameExpr, scoreA, sub.getLhs(), a.getBody(), b.getBody(),
+        if (!sameExpr(sameExpr, scoreA, replay, a.getBody(), b.getBody(),
                       a.getInductionVar(), b.getInductionVar())) {
           ambiguous = true;
           return;
