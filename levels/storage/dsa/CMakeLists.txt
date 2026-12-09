@@ -3,6 +3,8 @@ compilerinfra_target(kir levels/algorithm/kir)
 compilerinfra_unit(SOURCES decisions/PanelCapacity.cpp lowering/OwnerBindings.cpp lowering/LocalMemory.cpp lowering/MatrixMemory.cpp lowering/OwnerMemory.cpp lowering/PanelSchedule.cpp lowering/PanelCompute.cpp lowering/PanelCarry.cpp lowering/PanelContract.cpp lowering/PanelDomain.cpp lowering/PanelAccess.cpp lowering/PanelPromotion.cpp lowering/StripSchedule.cpp lowering/StreamSchedule.cpp lowering/OwnerVectors.cpp lowering/OwnerLaunch.cpp lowering/ProductSchedule.cpp lowering/MatrixPanels.cpp cost/Supply.cpp cost/Contraction.cpp ir/Dialect.cpp ir/OwnerOps.cpp analysis/Verify.cpp analysis/OwnerStreams.cpp lowering/KeyedIterations.cpp analysis/ProductTile.cpp analysis/PrivateRows.cpp lowering/Stages.cpp decisions/Supply.cpp decisions/Library.cpp decisions/Matrix.cpp decisions/Ordered.cpp cost/Ordered.cpp transforms/ReuseFragments.cpp
   SOURCES lowering/PointwiseSchedule.cpp lowering/ScalarSchedule.cpp lowering/ColumnSchedule.cpp
           lowering/FragmentSchedule.cpp lowering/StreamMaterialization.cpp
+          lowering/MatrixSchedule.cpp lowering/CooperativeMatrix.cpp
+          lowering/WindowMatrix.cpp lowering/Mxfp4Matrix.cpp
   LINK_LIBRARIES ${block} ${kir} MLIRArithValueBoundsOpInterfaceImpl
   TABLEGEN "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=dsa"
            "ir/Ops.td Dialect.cpp.inc -gen-dialect-defs -dialect=dsa"
