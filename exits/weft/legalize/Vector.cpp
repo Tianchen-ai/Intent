@@ -1,6 +1,6 @@
 #include "../ir/WeftTypes.h"
+#include "Ordered.h"
 #include "compilerinfra/Assembly.h"
-#include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
@@ -638,17 +638,13 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
         right.getAxes()[1 - rk] != result.getAxes()[1])
       return failure();
     if (op->hasAttr("weft.outer_product")) {
-      auto *machine = profile.services.get<intentdsl::cpu::RowMachine>();
-      int64_t lanes = machine ? machine->vectorBits / 32 : 0;
       // DenseOuterProduct in triton-weft emits one SIMD accumulator per
       // result row. BF16 panels benefit from its packed RHS and widening
       // loads. Small FP16 strips are cheaper to expand directly.
-      if (brgemm || !profile.features.count("avx512f") ||
-          !profile.features.count("triton_weft_v0_2") || !lanes ||
-          !result.getElementType().isF32() || !left.getElementType().isBF16() ||
-          !right.getElementType().isBF16() || left.getDims()[1] < 4 ||
-          result.getDims()[1] < lanes ||
-          machine->ownerRegisters / llvm::divideCeil(result.getDims()[1], lanes) < 6)
+      if (brgemm || !result.getElementType().isF32() ||
+          !left.getElementType().isBF16() || !right.getElementType().isBF16() ||
+          !supportsNativeBf16Panel(profile, left.getDims()[0], result.getDims()[1],
+                                  left.getDims()[1]))
         return failure();
     }
     StringRef engine = "vector";

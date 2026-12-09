@@ -1,9 +1,44 @@
 #include "../legalize/Matrix.h"
+#include "../legalize/Ordered.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include <algorithm>
 #include <cmath>
 
 namespace CI_UNIT_NAMESPACE {
+bool supportsNativeBf16Panel(const compilerinfra::TargetProfile &profile,
+                             int64_t rows, int64_t columns, int64_t depth) {
+  auto *machine = profile.services.get<intentdsl::cpu::RowMachine>();
+  int64_t lanes = machine ? machine->vectorBits / 32 : 0;
+  if (!profile.features.count("avx512f") ||
+      !profile.features.count("triton_weft_v0_2") || !lanes ||
+      columns < lanes || depth < 4)
+    return false;
+  // ConvertWeftToX86::physicalType uses arrays above 4096 elements.
+  constexpr int64_t maxVectorElements = 4096;
+  return depth <= maxVectorElements / std::max(rows, columns) &&
+         columns <= maxVectorElements / rows &&
+         machine->ownerRegisters / llvm::divideCeil(columns, lanes) >= 6;
+}
+
+int64_t packedScoreDepth(const compilerinfra::TargetProfile &profile, int64_t rows,
+                         int64_t columns, int64_t depth, int64_t registerDepth) {
+  if (depth <= registerDepth || !supportsNativeBf16Panel(profile, rows, columns, depth))
+    return registerDepth;
+  const auto &machine = *profile.services.get<intentdsl::cpu::RowMachine>();
+  int64_t lanes = machine.vectorBits / 32;
+  if (columns % lanes || depth % lanes)
+    return registerDepth;
+  // The native transpose keeps the BF16 source and FP32 packed K in task
+  // storage. Also budget for widened Q, source validity and the score tile.
+  int64_t live = (rows + columns) * depth * (2 + 4 + 1) +
+                 rows * columns * (4 + 1);
+  if (live > std::min(machine.ownerStackBytes, machine.l1CacheBytes))
+    return registerDepth;
+  // The full-depth panel reuses Q across token strips and keeps the score
+  // accumulators in a single reduction loop. K is packed once for all rows.
+  return depth;
+}
+
 void nativePanelCost(compilerinfra::Unit &u) {
   u.costModels.push_back(
       {{"native-panels", "levels/execution/cpu::matrix-partition", "2",

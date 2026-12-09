@@ -134,6 +134,7 @@ struct OrderedLowerer {
   DenseSet<Operation *> stripScoreOperations;
   SmallVector<TaskTerm> scoreRows;
   int64_t projectionTile = 0, projectionWidth = 0, projectionOwnerAxis = 0;
+  int64_t scoreDepth = 0;
   int64_t projectionScratchBytes = 0;
   DenseMap<Value,Value> atomicOrigins;
   bool isRvv = false;
@@ -640,7 +641,8 @@ struct OrderedLowerer {
               : intentdsl::kir::hasFastMath(
                     product, arith::FastMathFlags::contract) ||
                     fn->getAttrOfType<StringAttr>("kir.fp_contract") == "on"));
-    int64_t depthTile = std::gcd(T, p.depth);
+    int64_t depthTile = vectorOuterProduct && scoreDepth
+                            ? scoreDepth : std::gcd(T, p.depth);
     TaskTerm q;
     if (!vectorOuterProduct || depthTile == p.depth)
       q = panel(query, firstOwner, zero, batch, p.depth);
@@ -2781,6 +2783,12 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
         lowerer.projectionOwnerAxis = owner;
       }
     }
+  }
+  if (lowerer.separateScores && lowerer.separateScores->element.isBF16()) {
+    int64_t depth = lowerer.separateScores->depth;
+    int64_t tokens = lowerer.projectionTile;
+    lowerer.scoreDepth =
+        packedScoreDepth(profile, batch, tokens, depth, std::gcd(tokens, depth));
   }
   if (localBufOp) {
     int64_t slots =
