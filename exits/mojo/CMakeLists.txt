@@ -12,6 +12,7 @@ compilerinfra_unit(SOURCES
   legalize/Matrix.cpp
   legalize/Memory.cpp
   legalize/Ordered.cpp
+  legalize/OwnerTask.cpp
   legalize/Vector.cpp
   LINK_LIBRARIES ${cpu} ${algorithm} MLIRSCFUtils
   TABLEGEN "ir/Loop.td Dialect.h.inc -gen-dialect-decls -dialect=mojo_row"

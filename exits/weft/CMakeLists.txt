@@ -8,6 +8,7 @@ compilerinfra_unit(SOURCES
   ir/MatrixContracts.cpp
   legalize/Matrix.cpp
   legalize/Ordered.cpp
+  legalize/OwnerTask.cpp
   legalize/Vector.cpp
   legalize/OrderedPacking.cpp
   LINK_LIBRARIES ${cpu} ${algorithm} MLIRVectorTransforms
