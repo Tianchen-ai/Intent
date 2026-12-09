@@ -1233,6 +1233,10 @@ struct OrderedLowerer {
           else
             b.clone(inst, mapping);
         }
+        for (auto [result, value] :
+             llvm::zip_equal(group.getResults(), group.getRegion().front().back().getOperands()))
+          for (auto &lane : lanes)
+            lane.map(result, mapping.lookup(value));
         continue;
       }
       if (batch == 1 && !fringe && cloneSingleOwnerControl(op, lanes.front()))

@@ -305,7 +305,8 @@ struct BrgemmValuePanel : OpRewritePattern<vector::ContractionOp> {
     Value span = active(a, rows);
     if (!full(a) || !stride || !full(c) || !span || span != active(b, cols) ||
         !llvm::all_of(a.getIndices(), zero) || !llvm::all_of(c.getIndices(), zero) ||
-        !llvm::all_of(b.getIndices().take_back(2), zero) || c.getMask() ||
+        !zero(b.getIndices().back()) ||
+        (packed && !zero(b.getIndices().drop_back().back())) || c.getMask() ||
         aStorage.getShape() != lhs.getShape() || !aStorage.getLayout().isIdentity() ||
         cStorage.getRank() != 2 || cStorage.getDimSize(0) != rows ||
         cStorage.getDimSize(1) < cols || !cStorage.getLayout().isIdentity())

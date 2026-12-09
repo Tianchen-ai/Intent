@@ -23,6 +23,7 @@ namespace intentdsl::cpu {
 void addOwnerCanonicalizePass(OpPassManager &);
 void addRowToOwnerPass(OpPassManager &, const TargetProfile &);
 void addTaskInvariantValuesPass(OpPassManager &, const TargetProfile &);
+void addGuardedReplayRanges(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
 void addOnlineContractions(OpPassManager &, const TargetProfile &);
@@ -539,12 +540,20 @@ void bind(Unit &u) {
         }},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
+      {{"guarded-replay-ranges", "cpu@buffers",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          intentdsl::cpu::addGuardedReplayRanges(pm, p);
+          return llvm::Error::success();
+        },
+        {}, {u.qualify("owner-canonicalize")}},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
       {{"task-invariant-values", "cpu@buffers",
         [](OpPassManager &pm, const TargetProfile &p) {
           intentdsl::cpu::addTaskInvariantValuesPass(pm, p);
           return llvm::Error::success();
         },
-        {}, {u.qualify("owner-canonicalize")}},
+        {}, {u.qualify("guarded-replay-ranges")}},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
       {{"fold-interchange",

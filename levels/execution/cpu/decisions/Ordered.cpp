@@ -736,6 +736,13 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
   auto projection = matrixScore ? readProjectionOperands(space) : ProjectionOperands{};
   if (badScore || (matrixScore && !projection.scores))
     return space.emitError("invalid materialized score contraction");
+  auto relativeToken = [](Value token, scf::ForOp loop) {
+    if (matchPattern(loop.getLowerBound(), m_Zero()))
+      return token == loop.getInductionVar();
+    auto offset = token.getDefiningOp<arith::SubIOp>();
+    return offset && offset.getLhs() == loop.getInductionVar() &&
+           offset.getRhs() == loop.getLowerBound();
+  };
   Value matrixScores;
   if (matrixScore) {
     auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
@@ -748,7 +755,7 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
     if (!batch || !keyLoop || !result || !store ||
         !load->hasAttr("cpu.group_score_load") || load->getNumOperands() != 3 ||
         load->getOperand(0) != store.getSource() ||
-        load->getOperand(1) != keyLoop.getInductionVar() ||
+        !relativeToken(load->getOperand(1), keyLoop) ||
         !load->getOperand(2).getDefiningOp() ||
         load->getOperand(2).getDefiningOp()->getName().getStringRef() != "cpu.owner_lane" ||
         result.getShape() != ArrayRef<int64_t>{projection.scores->tokens, batch.getInt()})
@@ -904,7 +911,7 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
                 return loop && loop->hasAttr("cpu.value_replay") &&
                                op->getNumOperands() == 4 &&
                                op->getOperand(0).getType() == type.getElementType() &&
-                               op->getOperand(2) == loop.getInductionVar() &&
+                               relativeToken(op->getOperand(2), loop) &&
                                op->getOperand(3).getDefiningOp() &&
                                op->getOperand(3).getDefiningOp()->getName().getStringRef() ==
                                    "cpu.owner_lane"

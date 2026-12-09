@@ -24,78 +24,13 @@
 
 namespace intentdsl::cpu {
 using namespace mlir;
+bool narrowMaskedLoop(OrderedOwnerSpace, const OwnerReuse &, scf::ForOp,
+                      Value, Value, ArrayRef<shared::ScalarMaskedProduct>);
 namespace {
 constexpr StringLiteral scoreGuardMarker = "cpu.scalar_score_guard";
 
 using MaskedProducts =
     DenseMap<Operation *, SmallVector<shared::ScalarMaskedProduct>>;
-
-// Outside the envelope every owner's weight is zero. Accumulate the
-// original zero products in a separate, owner-invariant traversal so Inf
-// and NaN in those operands still poison the corresponding output lane.
-bool narrowMaskedLoop(OrderedOwnerSpace space, const OwnerReuse &reuse,
-                      scf::ForOp loop, Value lower, Value upper,
-                      ArrayRef<shared::ScalarMaskedProduct> products) {
-  struct Residual {
-    unsigned carry;
-    Value operand;
-    OrderedSliceRead read;
-    arith::ExtFOp extend;
-    arith::FastMathFlags flags;
-  };
-  SmallVector<Residual> residuals;
-  for (auto product : products) {
-    auto update = loop.getBody()->getTerminator()->getOperand(product.carry)
-                      .getDefiningOp<arith::AddFOp>();
-    auto mul = update.getRhs().getDefiningOp<arith::MulFOp>();
-    Value operand = mul->getOperand(1 - product.weightOperand);
-    auto extend = operand.getDefiningOp<arith::ExtFOp>();
-    auto read = (extend ? extend.getIn() : operand).getDefiningOp<OrderedSliceRead>();
-    if (!read || read->getBlock() != loop.getBody() ||
-        !invariantOwnerValue(operand, *space, reuse) ||
-        llvm::any_of(read.getIndices(), [&](Value index) {
-          return index != loop.getInductionVar() &&
-                 !loop.isDefinedOutsideOfLoop(index);
-        }))
-      return false;
-    residuals.push_back({product.carry, operand, read, extend, mul.getFastmath()});
-  }
-  Value first = loop.getLowerBound(), end = loop.getUpperBound();
-  loop.setLowerBound(lower);
-  loop.setUpperBound(upper);
-  IRRewriter b(space.getContext());
-  b.setInsertionPoint(loop);
-  Location loc = loop.getLoc();
-  auto emit = [&](Value first, Value end, Value initial, const Residual &term) {
-    auto tail = b.create<scf::ForOp>(
-        loc, first, end, loop.getStep(), ValueRange{initial},
-        [&](OpBuilder &body, Location at, Value iv, ValueRange carry) {
-          IRMapping map;
-          map.map(loop.getInductionVar(), iv);
-          body.clone(*term.read, map);
-          if (term.extend)
-            body.clone(*term.extend, map);
-          Value seed = loop.getInitArgs()[term.carry];
-          Value product = body.create<arith::MulFOp>(
-              at, seed, map.lookup(term.operand), term.flags);
-          Value sum = body.create<arith::AddFOp>(at, carry.front(), product);
-          body.create<scf::YieldOp>(at, sum);
-        });
-    return tail.getResult(0);
-  };
-  for (const Residual &term : residuals) {
-    Value seed = loop.getInitArgs()[term.carry];
-    Value prefix = emit(first, lower, seed, term);
-    Value outside = emit(upper, end, prefix, term);
-    OpBuilder::InsertionGuard guard(b);
-    b.setInsertionPointAfter(loop);
-    Value inside = loop.getResult(term.carry);
-    auto sum = b.create<arith::AddFOp>(loc, inside, outside);
-    sum->setAttr("cpu.masked_product_tail", b.getUnitAttr());
-    b.replaceAllUsesExcept(inside, sum, sum);
-  }
-  return true;
-}
 
 // Project the scalar guard across aligned owners. Each owner keeps its
 // point predicate even when the group shares the traversal or score reads.

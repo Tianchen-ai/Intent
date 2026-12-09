@@ -21,6 +21,9 @@ using namespace mlir;
 
 bool materializeOrderedTiles(Operation &, const compilerinfra::TargetProfile &,
                              const ProjectionOperands &, int64_t);
+void materializeGuardedReplayRange(Operation &, const OrderedDotPanel &,
+                                   const OrderedValuePanel &, const CallFacts &,
+                                   const RowMachine &, int64_t);
 
 void bindScoreProjection(Operation &space, const OrderedDotPanel &score) {
   Builder b(space.getContext());
@@ -171,14 +174,23 @@ void materializeMatrixScore(const OrderedDotPanel &panel, int64_t batch) {
     queries = read(panel.query, queryBase, zero, queryType);
   }
   auto keyType = VectorType::get({panel.tokens, panel.depth}, panel.element);
+  Value first = loop.getLowerBound(), end = loop.getUpperBound();
+  bool clipped = !matchPattern(first, m_Zero());
+  Value length = clipped ? b.create<arith::SubIOp>(loc, end, first).getResult() : end;
+  scf::IfOp nonempty;
+  if (clipped) {
+    Value positive = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, length, zero);
+    nonempty = b.create<scf::IfOp>(loc, positive, false);
+    b.setInsertionPointToStart(nonempty.thenBlock());
+  }
   Value active;
   if (!panel.element.isBF16() &&
-      !matchPattern(loop.getUpperBound(), m_Constant())) {
+      !matchPattern(length, m_Constant())) {
     auto mask = VectorType::get(keyType.getShape(), b.getI1Type());
     active = b.create<vector::CreateMaskOp>(
-        loc, mask, ValueRange{loop.getUpperBound(), index(panel.depth)});
+        loc, mask, ValueRange{length, index(panel.depth)});
   }
-  Value keys = read(panel.key, zero, zero, keyType, active);
+  Value keys = read(panel.key, clipped ? first : zero, zero, keyType, active);
   keys.getDefiningOp()->setAttr("cpu.key_panel", b.getUnitAttr());
   panel.key->removeAttr("cpu.key_panel");
   auto resultType = VectorType::get({panel.tokens, batch}, b.getF32Type());
@@ -199,12 +211,17 @@ void materializeMatrixScore(const OrderedDotPanel &panel, int64_t batch) {
       contract->setAttr(name, attr);
   b.create<vector::TransferWriteOp>(loc, contract, scores, ValueRange{zero, zero},
                                      ArrayRef<bool>{true, true});
+  if (nonempty)
+    b.setInsertionPointAfter(nonempty);
   b.create<scf::YieldOp>(loc);
 
   b.setInsertionPoint(panel.dot);
   Value lane = b.create<OwnerLane>(loc, b.getIndexType());
+  Value point = loop.getInductionVar();
+  if (clipped)
+    point = b.create<arith::SubIOp>(loc, point, first);
   auto load = b.create<BufferLoad>(
-      loc, b.getF32Type(), scores, ValueRange{loop.getInductionVar(), lane});
+      loc, b.getF32Type(), scores, ValueRange{point, lane});
   load->setAttr("cpu.group_score_load", b.getUnitAttr());
   load->setAttr("cpu.score_product", b.getUnitAttr());
   load->setAttr("cpu.panel_engine", engine);
@@ -262,8 +279,12 @@ void materializeValueReplay(Operation &space, const OrderedValuePanel &panel,
   Value rounded = panel.weightSplat->getOperand(0);
   if (!element.isF32())
     rounded = rounded.getDefiningOp<arith::ExtFOp>().getIn();
+  Value first = replay.getLowerBound(), offset = replay.getInductionVar();
+  bool clipped = !matchPattern(first, m_Zero());
+  if (clipped)
+    offset = b.create<arith::SubIOp>(loc, offset, first);
   b.create<BufferStore>(loc, rounded, weights,
-                        ValueRange{replay.getInductionVar(), lane});
+                        ValueRange{offset, lane});
 
   // The fold no longer carries a numerator. Retain the scalar results and
   // replace the old member result with a read from the explicit tile.
@@ -297,6 +318,8 @@ void materializeValueReplay(Operation &space, const OrderedValuePanel &panel,
   auto &tile = group.getRegion().emplaceBlock();
   b.setInsertionPointToStart(&tile);
   Value zero = index(0), span = scalar.getUpperBound();
+  if (clipped)
+    span = b.create<arith::SubIOp>(loc, span, first);
   auto rowType = VectorType::get({panel.columns}, b.getF32Type());
   auto emitVectorReplay = [&] {
     int64_t lanes = std::gcd(panel.columns, machine.ownerVectorLanes);
@@ -382,7 +405,7 @@ void materializeValueReplay(Operation &space, const OrderedValuePanel &panel,
           b.getBoolArrayAttr({true, true}));
     };
     Value a = read(weightType, weights, ValueRange{zero, zero});
-    outer.append({zero, zero});
+    outer.append({clipped ? first : zero, zero});
     Value v = read(valueType, view, outer);
     auto m = b.getAffineDimExpr(0), n = b.getAffineDimExpr(1), k = b.getAffineDimExpr(2);
     auto map = [&](ArrayRef<AffineExpr> axes) {
@@ -472,6 +495,10 @@ struct BindOrderedProjections
         auto projection = readProjectionOperands(space);
         auto *machine = profile.services.get<RowMachine>();
         if (machine && machine->materializeMatrixScores && projection.scores) {
+          if (projection.values && !projection.valueContract)
+            materializeGuardedReplayRange(space, *projection.scores,
+                *projection.values, *profile.services.get<CallFacts>(), *machine,
+                batch.getInt());
           materializeMatrixScore(*projection.scores, batch.getInt());
           if (projection.values && !projection.valueContract)
             materializeValueReplay(space, *projection.values, *machine, batch.getInt());
