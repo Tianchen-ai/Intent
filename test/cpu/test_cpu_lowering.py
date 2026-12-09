@@ -635,8 +635,23 @@ def test_weft_attention_online_and_brgemm_paths():
         contracts = [line for line in managed.splitlines()
                      if '"weft_host.task_contract"' in line]
         assert len(contracts) == 2  # one QK and one PV per complete strip
+        qk, = [line for line in contracts
+               if ') -> !weft_host.type<value,f32,[64,64],[3,6]>' in line]
+        assert (
+            "over = array<i64: 4>" in qk
+            or (
+                re.search(r'over = array<i64: \d+, \d+>', qk)
+                and qk.count('bf16,[64,32,2]') == 1
+                and qk.count('bf16,[32,64,2]') == 1
+            )
+        )
         pv_contract, = [line for line in contracts
                         if ') -> !weft_host.type<value,f32,[64,64],[3,7]>' in line]
+        # VNNI splits the 64-key axis into 32 adjacent pairs.
+        assert re.search(r'over = array<i64: \d+, \d+>', pv_contract)
+        assert pv_contract.count('bf16,[64,32,2]') == 1
+        assert pv_contract.count('bf16,[32,64,2]') == 1
+        assert managed.index(qk) < managed.index(pv_contract)
         assert 'engine = "onednn-brgemm-bf16"' in pv_contract
         assert 'ci.implementation = "exits/weft::onednn-brgemm-bf16"' in pv_contract
         team = managed.index('"weft_host.host_omp_parallel"')

@@ -480,6 +480,79 @@ struct OrderedLowerer {
     return {op->getResult(0), ty.str()};
   }
 
+  TaskTerm stripOffsets(int64_t width, int64_t axis) {
+    auto ty = panelType("index", {width}, {axis});
+    auto *op = makeOp(b, loc, "task_iota", {}, {b.getIndexType()},
+                      {b.getNamedAttr("start", b.getI64IntegerAttr(0)),
+                       b.getNamedAttr("end", b.getI64IntegerAttr(width)),
+                       b.getNamedAttr("val_type", b.getStringAttr(ty))});
+    return castOp({op->getResult(0), ty}, panelType("si64", {width}, {axis}));
+  }
+
+  struct ScoreWindowStrip {
+    Value peak, record;
+    SmallVector<Operation *> pointwise;
+  };
+
+  std::optional<ScoreWindowStrip> scoreWindowStrip(scf::ForOp loop,
+                                                   Value product) {
+    if (localBufs.empty())
+      return std::nullopt;
+    SmallVector<Operation *> combines;
+    Value peak = matchReduction(loop.getRegionIterArgs(), 0, combines);
+    if (!peak || combines.size() != 1 || !isa<arith::MaxNumFOp>(combines.front()) ||
+        (!loop->hasAttr("kir.reassociate") &&
+         !intentdsl::kir::hasFastMath(combines.front(), arith::FastMathFlags::reassoc)))
+      return std::nullopt;
+    auto seed = loop.getInitArgs()[0].getDefiningOp<arith::ConstantFloatOp>();
+    if (!seed || !seed.value().isInfinity() || !seed.value().isNegative())
+      return std::nullopt;
+    auto slots = space.getAttrOfType<IntegerAttr>("cpu.batch_score_window");
+    auto hi = intentdsl::cpu::maxStaticCpuIndexVal(fn, loop.getUpperBound());
+    if (!slots || !hi || *hi > slots.getInt())
+      return std::nullopt;
+    Value record;
+    for (auto &op : loop.getBody()->without_terminator()) {
+      if (stripScoreOperations.contains(&op) || isMemoryEffectFree(&op))
+        continue;
+      auto guard = dyn_cast<scf::IfOp>(&op);
+      if (!guard || !guard->hasAttr("cpu.window_guard") || record ||
+          !guard.getElseRegion().empty() ||
+          !llvm::hasSingleElement(guard.thenBlock()->without_terminator()))
+        return std::nullopt;
+      auto &store = guard.thenBlock()->front();
+      if (store.getName().getStringRef() != "cpu.buffer_store")
+        return std::nullopt;
+      auto sub = store.getOperand(2).getDefiningOp<arith::SubIOp>();
+      if (store.getOperand(2) != loop.getInductionVar() &&
+          (!sub || sub.getLhs() != loop.getInductionVar() ||
+           staticIndexVal(fn, sub.getRhs()) != 0))
+        return std::nullopt;
+      record = store.getOperand(0);
+    }
+    if (!record)
+      return std::nullopt;
+
+    llvm::SmallSetVector<Operation *, 16> pointwise;
+    auto collect = [&](auto &self, Value v) -> bool {
+      if (v == product || v == loop.getInductionVar() || loop.isDefinedOutsideOfLoop(v))
+        return true;
+      auto *op = v.getDefiningOp();
+      if (!op || !isStripPointwise(op) || !isMemoryEffectFree(op))
+        return false;
+      if (pointwise.contains(op))
+        return true;
+      if (!llvm::all_of(op->getOperands(), [&](Value x) { return self(self, x); }))
+        return false;
+      pointwise.insert(op);
+      return true;
+    };
+    if (!collect(collect, peak) || !collect(collect, record) ||
+        loop.isDefinedOutsideOfLoop(peak) || loop.isDefinedOutsideOfLoop(record))
+      return std::nullopt;
+    return ScoreWindowStrip{peak, record, {pointwise.begin(), pointwise.end()}};
+  }
+
   // Strip-mine the score dot; the original loop still applies the author's
   // mask, bias, maximum and private-window stores in their original order.
   LogicalResult lowerSeparateScores(scf::ForOp loop) {
@@ -514,6 +587,7 @@ struct OrderedLowerer {
     auto rowTy = panelType("f32", {T}, {keyAxes[0]});
     auto zero = idx(0), one = idx(1), tile = idx(T),
          end = completeStrips(loop, p.tokens, T);
+    auto window = scoreWindowStrip(loop, p.dot->getResult(0));
     SmallVector<Value> args{zero.v, end.v, tile.v};
     SmallVector<Attribute> types(batch, b.getStringAttr("f32"));
     SmallVector<Type> resultTypes(batch, b.getIndexType());
@@ -531,14 +605,33 @@ struct OrderedLowerer {
       auto scores =
           outerContractOp(q, k, keyAxes[1], ty,
                           p.dot->getAttrOfType<StringAttr>("cpu.panel_engine"));
-      args = {zero.v, tile.v, one.v};
+      SmallVector<Value> prior;
       for (int64_t l = 0; l < batch; ++l) {
-        args.push_back(bb.addArgument(b.getIndexType(), loc));
+        prior.push_back(bb.addArgument(b.getIndexType(), loc));
         scoreRows.push_back(extractRow(scores, idx(l), rowTy, true));
       }
-      auto *inner = makeOp(b, loc, "task_for", args, resultTypes,
-                           {b.getNamedAttr("iter_types", attrs)}, 1);
-      {
+      SmallVector<Value> next;
+      if (window) {
+        auto offsets = stripOffsets(T, keyAxes[0]);
+        auto tokens = bin("add", castOp(start, "si64"), offsets, offsets.type);
+        auto mask = newVec(scoreMask, panelType("i1", {T}, {keyAxes[0]}));
+        for (int64_t l = 0; l < batch; ++l) {
+          auto terms = lowerStripPointwise(window->pointwise,
+              {{loop.getInductionVar(), tokens}, {p.dot->getResult(0), scoreRows[l]}},
+              T, keyAxes[0], l);
+          makeOp(b, loc, "task_ptr_store",
+                 {localBufs[l].v, tokens.v, mask.v, terms.at(window->record).v},
+                 {}, {b.getNamedAttr("ptr_type", b.getStringAttr(localBufs[l].type)),
+                      b.getNamedAttr("val_type", b.getStringAttr(rowTy))});
+          auto maximum = reduceOp(terms.at(window->peak), "max", 0, "f32");
+          next.push_back(bin("max", {prior[l], "f32"}, maximum, "f32").v);
+        }
+      } else {
+        args = {zero.v, tile.v, one.v};
+        llvm::append_range(args, prior);
+        auto *inner = makeOp(b, loc, "task_for", args, resultTypes,
+                             {b.getNamedAttr("iter_types", attrs)}, 1);
+        next.append(inner->result_begin(), inner->result_end());
         OpBuilder::InsertionGuard g(b);
         auto &body = inner->getRegion(0).emplaceBlock();
         TaskTerm offset{body.addArgument(b.getIndexType(), loc), "index"};
@@ -553,9 +646,9 @@ struct OrderedLowerer {
         }
         if (failed(lowerBlock(*loop.getBody(), batch, 0)))
           return failure();
-        scoreRows.clear();
       }
-      makeOp(b, loc, "task_yield", inner->getResults(), {},
+      scoreRows.clear();
+      makeOp(b, loc, "task_yield", next, {},
              {b.getNamedAttr("val_types", attrs)});
     }
     for (int64_t l = 0; l < batch; ++l) {
@@ -584,12 +677,11 @@ struct OrderedLowerer {
   // Evaluate one owner's pointwise expressions over the complete token strip.
   // The retained score window proves the vector load is in bounds.
   DenseMap<Value, TaskTerm>
-  lowerStripPointwise(ArrayRef<Operation *> producers, Value iv, TaskTerm tokens,
+  lowerStripPointwise(ArrayRef<Operation *> producers, DenseMap<Value, TaskTerm> terms,
                       int64_t width, int64_t axis, int64_t lane) {
     auto vector = [&](Type type) {
       return panelType(type.isIndex() ? "si64" : scalarType(type), {width}, {axis});
     };
-    DenseMap<Value, TaskTerm> terms{{iv, tokens}};
     auto splat = [&](Value value) -> TaskTerm {
       auto [entry, inserted] = terms.try_emplace(value);
       if (inserted) {
@@ -696,12 +788,7 @@ struct OrderedLowerer {
     auto rowsTy = panelType("si64", {batch}, {owner});
     auto colTy = panelType("f32", {N}, {column});
     auto ramp = [&](int64_t len, int64_t axis) {
-      auto ty = panelType("index", {len}, {axis});
-      auto *op = makeOp(b, loc, "task_iota", {}, {b.getIndexType()},
-                        {b.getNamedAttr("start", b.getI64IntegerAttr(0)),
-                         b.getNamedAttr("end", b.getI64IntegerAttr(len)),
-                         b.getNamedAttr("val_type", b.getStringAttr(ty))});
-      return castOp({op->getResult(0), ty}, panelType("si64", {len}, {axis}));
+      return stripOffsets(len, axis);
     };
     auto offsets = bin(
         "add",
@@ -816,8 +903,9 @@ struct OrderedLowerer {
         auto rowMask = newVec(scoreMask, panelType("i1", {T}, {token}));
         auto rowType = panelType("f32", {T}, {token});
         for (int64_t l = 0; l < batch; ++l) {
-          auto values = lowerStripPointwise(producers.getArrayRef(), loop.getInductionVar(),
-                                            tokens, T, token, l);
+          auto values = lowerStripPointwise(producers.getArrayRef(),
+                                            {{loop.getInductionVar(), tokens}},
+                                            T, token, l);
           auto addr = bin("add", offsetsInRow, lit(std::to_string(l * T), "si64"),
                           offsetsInRow.type);
           auto value = castOp(values.at(p.weight), rowType);
