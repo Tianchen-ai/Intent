@@ -438,8 +438,50 @@ struct OrderedLowerer {
       return b.create<arith::DivFOp>(loc, a(0), a(1));
     if (n == "arith.negf")
       return b.create<arith::NegFOp>(loc, a(0));
-    if (auto cmp = dyn_cast<arith::CmpIOp>(op))
-      return b.create<arith::CmpIOp>(loc, cmp.getPredicate(), a(0), a(1));
+    if (auto cmp = dyn_cast<arith::CmpIOp>(op)) {
+      auto predicate = cmp.getPredicate();
+      Value lhs = a(0), rhs = a(1);
+      auto globalLoad = [](Value v) -> intentdsl::bangc_src::LoadScalarOp {
+        auto load = v.getDefiningOp<intentdsl::bangc_src::LoadScalarOp>();
+        if (!load)
+          return {};
+        auto ptr = cast<MemRefType>(load.getPtr().getType());
+        auto addressSpace = dyn_cast_or_null<IntegerAttr>(ptr.getMemorySpace());
+        if (!ptr.getElementType().isInteger(64) ||
+            (addressSpace && addressSpace.getInt() != 0))
+          return {};
+        return load;
+      };
+      if (lhs.getType().isInteger(64) && rhs.getType().isInteger(64) &&
+          (predicate == arith::CmpIPredicate::eq ||
+           predicate == arith::CmpIPredicate::ne) &&
+          (globalLoad(lhs) || globalLoad(rhs))) {
+        // On mtp_372, a scalar GDRAM load followed by CNCC's eq.gpr.s64
+        // aliases values that differ in bits 48–63. Compare the two
+        // little-endian words from memory before using the scalar ALU.
+        auto words = [&](Value v) -> std::pair<Value, Value> {
+          if (auto load = globalLoad(v)) {
+            OpBuilder::InsertionGuard guard(b);
+            b.setInsertionPoint(load);
+            Value ptr = makeAddr(load.getPtr(), {}, {}, 0, b.getI32Type());
+            Value low = b.create<arith::MulIOp>(loc, load.getIndex(), cI64(2));
+            Value high = b.create<arith::AddIOp>(loc, low, cI64(1));
+            return {loadAt(ptr, low), loadAt(ptr, high)};
+          }
+          Value high = b.create<arith::ShRUIOp>(loc, v, cI64(32));
+          return {b.create<arith::TruncIOp>(loc, b.getI32Type(), v),
+                  b.create<arith::TruncIOp>(loc, b.getI32Type(), high)};
+        };
+        auto [lhsLow, lhsHigh] = words(lhs);
+        auto [rhsLow, rhsHigh] = words(rhs);
+        Value lo = b.create<arith::CmpIOp>(loc, predicate, lhsLow, rhsLow);
+        Value hi = b.create<arith::CmpIOp>(loc, predicate, lhsHigh, rhsHigh);
+        if (predicate == arith::CmpIPredicate::eq)
+          return b.create<arith::AndIOp>(loc, lo, hi);
+        return b.create<arith::OrIOp>(loc, lo, hi);
+      }
+      return b.create<arith::CmpIOp>(loc, predicate, lhs, rhs);
+    }
     if (auto cmpf = dyn_cast<arith::CmpFOp>(op)) {
       Value lhs = a(0), rhs = a(1);
       if (lhs.getType().isBF16()) {
