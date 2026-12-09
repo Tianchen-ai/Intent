@@ -2619,7 +2619,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
         lowerer.separatePanel = pv;
         auto scoreLoop = qk->dot->getParentOfType<scf::ForOp>();
         auto &ka = lowerer.axesMap.at(qk->key->getOperand(0));
-        if (qk->dot->hasAttr("cpu.panel_engine") && scoreLoop.getNumRegionIterArgs() == 1 &&
+        if (scoreLoop.getNumRegionIterArgs() == 1 &&
             scoreLoop.getResult(0).getType().isF32() &&
             stripRange(scoreLoop, pv->tokens) &&
             qa.back() == ka.back() && owner != ka[ka.size() - 2] &&

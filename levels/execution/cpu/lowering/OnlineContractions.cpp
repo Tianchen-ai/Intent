@@ -319,6 +319,17 @@ struct OnlineContractions
             space->hasAttr("cpu.owner_pitch") ||
             (batch && batch.getInt() > machine->packedOwners))
           return WalkResult::advance();
+        auto scalarLanes = lanes;
+        if (machine->panelRowSweeps && machine->ownerStackBytes) {
+          auto geometry = space->getAttrOfType<DictionaryAttr>("cpu.vector_panel");
+          auto slots = geometry ? geometry.getAs<IntegerAttr>("score_slots")
+                                : IntegerAttr{};
+          auto loops = space.getBody().front().getOps<scf::ForOp>();
+          if (slots && !loops.empty())
+            if (auto span = detail::staticIndexValue((*loops.begin()).getUpperBound(), *facts);
+                span && slots.getInt() >= *span)
+              scalarLanes.versionRuntimeScale = false;
+        }
         SmallVector<std::tuple<Operation *, StringRef, Attribute>> scoreUses;
         space.walk([&](Operation *op) {
           for (StringRef name : {"cpu.record_score", "cpu.replay_score"})
@@ -333,7 +344,6 @@ struct OnlineContractions
               llvm::append_range(stored, products);
             };
         shared::MaskedScalarRange recordMaskedProducts(record);
-        auto scalarLanes = lanes;
         scalarLanes.maskedScalarRange = &recordMaskedProducts;
         if (failed(shared::fuseOnlineOwnerStrips(*space, scalarLanes, {}, &changed)))
           return WalkResult::interrupt();

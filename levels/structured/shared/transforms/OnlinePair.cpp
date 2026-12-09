@@ -529,8 +529,10 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
           if (!number || !number.getValue().isFinite() ||
               number.getValue().isNegative() || number.getValue().isZero())
             return failure();
-        } else {
+        } else if (lanes.versionRuntimeScale) {
           checkScale = scale;
+        } else {
+          return rw.notifyMatchFailure(mass, "retained score panel avoids runtime scale versioning");
         }
       }
       auto guarded = guardedOwnerRange(peak);

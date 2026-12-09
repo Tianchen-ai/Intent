@@ -59,7 +59,8 @@ void bindProjectionOperands(Operation &space, const CallFacts &facts, int64_t ba
   if (!scores)
     return;
   auto values = orderedValuePanel(space, facts, *scores);
-  if (!scores->dot->hasAttr("cpu.panel_engine") && (!values || !values->separate))
+  if (!scores->dot->hasAttr("cpu.panel_engine") &&
+      !space.hasAttr("cpu.batch_score_window") && (!values || !values->separate))
     return;
   bindScoreProjection(space, *scores);
   Builder b(space.getContext());
