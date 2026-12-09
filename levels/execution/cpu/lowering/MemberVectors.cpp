@@ -69,24 +69,8 @@ int64_t stripWidth(scf::ForOp loop, const RowMachine &machine,
   if (native < 2 || machine.ownerRegisters <= 0)
     return 1;
   // A normalized strip's live values must fit the target's vector file.
+  // Narrow strips reduce pressure when several owners share the task.
   int64_t width = native;
-  // A pointwise map can move a full narrow memory vector and split wider
-  // intermediates across registers. Carries still start at arithmetic width.
-  bool narrowStreams = true;
-  bool writes = false;
-  for (Operation &op : body) {
-    Type element;
-    if (auto read = dyn_cast<memref::LoadOp>(op))
-      element = read.getType();
-    else if (auto write = dyn_cast<memref::StoreOp>(op)) {
-      element = write.getValue().getType();
-      writes = true;
-    }
-    if (element)
-      narrowStreams &= element.isF16() || element.isBF16();
-  }
-  if (narrowStreams && writes && !loop.getNumRegionIterArgs())
-    width = std::max<int64_t>(width, machine.narrowOwnerVectorLanes);
   while (width >= 2 && (std::max(peakLive, 1u) * width + native - 1) /
                              native > machine.ownerRegisters)
     width /= 2;
