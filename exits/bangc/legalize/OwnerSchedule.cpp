@@ -382,6 +382,9 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::TransposePanelOp::getOperationName());
   illegal(dsa::NormalProductPanelOp::getOperationName());
   illegal(dsa::FinitePanelOp::getOperationName());
+  illegal(dsa::SubnormalBf16ProductOp::getOperationName());
+  illegal(dsa::NarrowBf16AccumulatorOp::getOperationName());
+  illegal(dsa::FinitePanelOp::getOperationName());
   for (StringRef name : {"arith.extf", "arith.truncf"}) {
     roots.push_back(name.str());
     gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
@@ -433,6 +436,10 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
               *converter, ctx, p, "exits/bangc::finite-panel");
           patterns.add<ConvertPanelPrimitive<dsa::NormalProductPanelOp, Bf16PanelGuardOp>>(
               *converter, ctx, p, "exits/bangc::bf16-panel-guard");
+          patterns.add<ConvertPanelPrimitive<dsa::SubnormalBf16ProductOp, Bf16IeeeDotOp>>(
+              *converter, ctx, p, "exits/bangc::bf16-ieee-dot");
+          patterns.add<ConvertPanelPrimitive<dsa::NarrowBf16AccumulatorOp, Bf16AccNarrowOp>>(
+              *converter, ctx, p, "exits/bangc::bf16-acc-narrow");
           patterns.add<ConvertBf16Cast<arith::ExtFOp>, ConvertBf16Cast<arith::TruncFOp>>(
               *converter, ctx, p);
           patterns.add<ConvertAtomicUpdate>(*converter, ctx);

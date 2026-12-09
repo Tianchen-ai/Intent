@@ -2,6 +2,7 @@
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "intentdsl/levels/storage/dsa/ir/Matrix.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
+#include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
@@ -579,28 +580,31 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
       (!scaled && p.dot.getName().stripDialect() != "contract"))
     return success();
   auto writeback = setup->getAttrOfType<StringAttr>("dsa.writeback");
-  bool routed = writeback == "routed-row-dma";
+  bool routed = p.routed();
   if (!scaled && !routed && writeback != "pitched-dma")
     return success();
   auto elem = [](Value v) { return cast<MemRefType>(v.getType()).getElementType(); };
   Value left = p.dot.getOperand(0), right = p.dot.getOperand(scaled ? 2 : 1),
         out = p.domain.getOperand(0);
+  Type inputType = elem(left), outputType = elem(out);
+  bool bf16 = inputType.isBF16();
+  bool checked = bf16 && !kir::permitsBf16Dot(&p.dot);
   kir::MX8Type encoding;
   if (scaled) {
     auto storage = p.dot.getAttrOfType<TypeAttr>("kir.storage");
     encoding = storage ? dyn_cast<kir::MX8Type>(storage.getValue()) : kir::MX8Type{};
     if (!encoding)
       return p.dot.emitError("native scaled panels require E4M3 storage");
-  } else if (!elem(left).isF16() || !elem(right).isF16()) {
+  } else if (!(inputType.isF16() || bf16) || inputType != elem(right)) {
     return success();
   }
   auto *epilogue = p.fold.getNextNode();
-  bool narrow = epilogue && epilogue->getName().stripDialect() == "convert_matrix" &&
-                elem(out).isF16();
+  bool narrow = isa_and_nonnull<iblock::MatrixConvertMatrix>(epilogue) &&
+                (outputType.isF16() || outputType.isBF16());
   auto *publish = narrow ? epilogue->getNextNode() : epilogue;
-  bool direct = writeback != "indexed-store" && publish &&
-                publish->getName().stripDialect() == "publish_matrix" &&
-                (narrow || elem(out).isF32());
+  bool direct = isa_and_nonnull<iblock::MatrixPublish>(publish) &&
+                (narrow || outputType.isF32()) &&
+                (routed || writeback == "pitched-dma");
   if (!scaled && !direct)
     return success();
   auto &reads = setup.getTransfers().front();
@@ -638,8 +642,11 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
   };
   int64_t routeWidth = routed ? fn.getArgAttrOfType<DenseI64ArrayAttr>(
       p.slot(out), "block.shape")[1] : 0;
-  auto halfZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF16Type()));
+  auto inputZero = b.create<arith::ConstantOp>(
+      loc, b.getZeroAttr(scaled ? Type(b.getF16Type()) : inputType));
   auto floatZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF32Type()));
+  Value noFallback = b.create<arith::ConstantIntOp>(loc, 0, 1);
+  Value guard = checked ? s.buffer("guard") : Value{};
   auto live = [&](int64_t extent, Value first, int64_t tile) -> Value {
     if (extent % tile == 0)
       return s.number(tile);
@@ -669,14 +676,14 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
   };
   auto emitTile = [&](Value group, Value row, Value col, Value nr) {
     Value nc = live(p.shape[1], col, bn);
-    auto panel = [&](Value k) {
+    auto panel = [&](Value k, Value priorFallback) -> Value {
       Value nk = live(p.shape[2], k, bk);
       bool paddedRows = p.offsets() || p.shape[0] % bm;
       if (paddedRows || p.shape[2] % bk)
-        b.create<LocalFillOp>(loc, lhs, s.number(bm * bk), halfZero);
+        b.create<LocalFillOp>(loc, lhs, s.number(bm * bk), inputZero);
       Value staged = filterMajor ? packed : rhs;
       if (p.shape[1] % bn || p.shape[2] % bk)
-        b.create<LocalFillOp>(loc, staged, s.number(bn * bk), halfZero);
+        b.create<LocalFillOp>(loc, staged, s.number(bn * bk), inputZero);
       if (paddedRows || p.shape[1] % bn || p.shape[2] % bk)
         s.fence(FenceScope::Compute);
       auto loadLeft = [&] {
@@ -712,15 +719,52 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
         b.create<TransposePanelOp>(loc, packed, rhs, s.number(bk), s.number(bn));
         s.fence(FenceScope::Compute);
       }
-      b.create<TransferOp>(loc, filter, packed, s.number(bk * bn), false);
-      if (overlap)
-        s.fence(FenceScope::GlobalRead);
       Value carry;
       if (k != zero)
         carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, k, zero);
-      b.create<PanelContractOp>(loc, acc, lhs, packed, filter, carry, bm, bn, bk, false);
+      auto native = [&](bool guarded) {
+        b.create<TransferOp>(loc, filter, packed, s.number(bk * bn), false);
+        if (overlap && !checked)
+          s.fence(FenceScope::GlobalRead);
+        auto contract = b.create<PanelContractOp>(loc, acc, lhs, packed, filter,
+                                                  carry, bm, bn, bk, false);
+        if (guarded)
+          contract.setGuardedAttr(b.getUnitAttr());
+      };
+      if (!checked) {
+        native(false);
+        s.fence(FenceScope::Compute);
+        return priorFallback;
+      }
+      if (overlap)
+        s.fence(FenceScope::GlobalRead);
+      auto scratch = b.getI64IntegerAttr(bn * bk);
+      Value lhsOk = b.create<NormalProductPanelOp>(
+          loc, b.getI1Type(), lhs, rhs, guard, s.number(bm * bk), scratch);
+      Value rhsOk = b.create<NormalProductPanelOp>(
+          loc, b.getI1Type(), packed, rhs, guard, s.number(bn * bk), scratch);
+      Value normal = b.create<arith::AndIOp>(loc, lhsOk, rhsOk);
+      Value abnormal = b.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::eq, normal, noFallback);
+      Value fallback = b.create<arith::OrIOp>(loc, priorFallback, abnormal);
+      b.create<scf::IfOp>(loc, fallback,
+          [&](OpBuilder &at, Location) {
+            OpBuilder::InsertionGuard saved(b);
+            b.restoreInsertionPoint(at.saveInsertionPoint());
+            b.create<SubnormalBf16ProductOp>(loc, acc, lhs, packed, nr, nc,
+                                            nk, s.number(bk), s.number(bn));
+            b.create<scf::YieldOp>(loc);
+          },
+          [&](OpBuilder &at, Location) {
+            OpBuilder::InsertionGuard saved(b);
+            b.restoreInsertionPoint(at.saveInsertionPoint());
+            native(true);
+            b.create<scf::YieldOp>(loc);
+          });
       s.fence(FenceScope::Compute);
+      return fallback;
     };
+    Value fallback = noFallback;
     if (scaled) {
       accumulateScaledPanels(s, p, encoding.getLayout(), acc, row, col, nr, nc);
       if (!direct) {
@@ -728,24 +772,45 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
         publishScaledTile(s, p, acc, out, row, col, nr, nc);
         return;
       }
-    } else if (p.shape[2] > bk)
-      s.loop(zero, s.number(p.shape[2]), s.number(bk), panel);
-    else if (p.shape[2] > 0)
-      panel(zero);
-    else
-      b.create<LocalFillOp>(loc, acc, s.number(bm * bn), floatZero);
+    } else {
+      if (checked || p.shape[2] == 0) {
+        b.create<LocalFillOp>(loc, acc, s.number(bm * bn), floatZero);
+        s.fence(FenceScope::Compute);
+      }
+      if (p.shape[2] > bk && checked) {
+        Value end = s.castIndex(s.number(p.shape[2]));
+        Value step = s.castIndex(s.number(bk));
+        auto loop = b.create<scf::ForOp>(
+            loc, s.castIndex(zero), end, step, ValueRange{noFallback},
+            [&](OpBuilder &at, Location, Value iv, ValueRange carry) {
+              OpBuilder::InsertionGuard saved(b);
+              b.restoreInsertionPoint(at.saveInsertionPoint());
+              b.create<scf::YieldOp>(loc, panel(s.wide(iv), carry.front()));
+            });
+        fallback = loop.getResult(0);
+      } else if (p.shape[2] > bk) {
+        s.loop(zero, s.number(p.shape[2]), s.number(bk),
+               [&](Value k) { panel(k, noFallback); });
+      } else if (p.shape[2] > 0) {
+        fallback = panel(zero, noFallback);
+      }
+    }
     Value result = acc;
     if (narrow) {
-      result = s.fragment(acc, 0, b.getF16Type());
+      result = s.fragment(acc, 0, outputType);
       // Convert the complete block before writing only the live rectangle.
       Value count = s.number(bm * bn);
-      auto apply = b.create<LocalApplyOp>(loc, result, count, count,
-          b.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{},
-          ValueRange{acc});
-      OpBuilder::InsertionGuard saved(b);
-      auto *body = b.createBlock(&apply.getBody(), {}, {b.getF32Type()}, {loc});
-      Value value = b.create<arith::TruncFOp>(loc, b.getF16Type(), body->getArgument(0));
-      b.create<Finish>(loc, value);
+      if (outputType.isBF16()) {
+        b.create<NarrowBf16AccumulatorOp>(loc, result, acc, count, fallback);
+      } else {
+        auto apply = b.create<LocalApplyOp>(loc, result, count, count,
+            b.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{},
+            ValueRange{acc});
+        OpBuilder::InsertionGuard saved(b);
+        auto *body = b.createBlock(&apply.getBody(), {}, {b.getF32Type()}, {loc});
+        Value value = b.create<arith::TruncFOp>(loc, outputType, body->getArgument(0));
+        b.create<Finish>(loc, value);
+      }
     }
     s.fence(FenceScope::Compute);
     auto strides = s.strides(out);
@@ -755,8 +820,16 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
         Value token = s.quotient(route, routeWidth);
         Value lane = b.create<arith::RemSIOp>(loc, route, s.number(routeWidth));
         Value destination = s.address(out, {token, lane, col}, strides);
-        b.create<TransferOp>(loc, destination, s.address(result, i, {bn}),
-                             nc, false);
+        auto src = s.address(result, i, {bn});
+        if (strides.back() == 1) {
+          b.create<TransferOp>(loc, destination, src, nc, false);
+        } else {
+          s.loop(zero, nc, s.number(1), [&](Value j) {
+            auto target = s.address(destination, j, {strides.back()});
+            auto value = b.create<LoadElementOp>(loc, outputType, src, j);
+            b.create<StoreElementOp>(loc, target, zero, value);
+          });
+        }
       });
       return;
     }

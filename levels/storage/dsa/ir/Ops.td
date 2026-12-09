@@ -258,6 +258,16 @@ def NormalProductPanelOp : Inst<"normal_product_panel",
          Arg<AnyMemRef, "", [MemWrite]>:$magnitude_scratch,
          Arg<AnyMemRef, "", [MemWrite]>:$flag_scratch, I64:$elements,
          I64Attr:$scratch_elements), (outs I1:$valid)>;
+def SubnormalBf16ProductOp : Inst<"subnormal_bf16_product",
+    (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$accumulator,
+         Arg<AnyMemRef, "", [MemRead]>:$lhs,
+         Arg<AnyMemRef, "", [MemRead]>:$rhs,
+         I64:$rows, I64:$columns, I64:$depth, I64:$input_pitch,
+         I64:$accumulator_pitch), (outs)>;
+def NarrowBf16AccumulatorOp : Inst<"narrow_bf16_accumulator",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
+         Arg<AnyMemRef, "", [MemRead]>:$accumulator,
+         I64:$elements, I1:$preserve_subnormals), (outs)>;
 
 // Compute one bank of a contraction. The schedule supplies both the NRAM
 // panel and its staged WRAM view. The NRAM operands also define the scalar

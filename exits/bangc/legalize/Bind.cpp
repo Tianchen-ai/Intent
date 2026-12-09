@@ -37,8 +37,11 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       getOperation()->setAttr("bangc.fp_contract", StringAttr::get(
           f.getContext(), !policy || policy == "off" ? "off" : "on"));
     }
-    if (intentdsl::dsa::hasMatrixLaunch(f))
+    if (intentdsl::dsa::hasMatrixLaunch(f) || intentdsl::dsa::hasOwnerSchedule(f)) {
+      if (phase == 2)
+        stampScfCarryIds(getOperation());
       return;
+    }
     if(intentdsl::kir::matrixDomain(f)){
       if (phase == 2) {
         if (failed(lowerMatrixToCallable(getOperation(), target)))
@@ -46,11 +49,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
         return;
       }
       if(failed(bindMatrix(f,phase,true,target)))signalPassFailure();
-      return;
-    }
-    if (intentdsl::dsa::hasOwnerSchedule(f)) {
-      if (phase == 2)
-        stampScfCarryIds(getOperation());
       return;
     }
     Builder b(&getContext());
