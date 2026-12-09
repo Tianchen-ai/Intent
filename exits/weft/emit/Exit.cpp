@@ -197,6 +197,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
                                         p.features.count("weft_brgemm_f16")
                                     ? 256 : 0;
     caps->separateValueProjection = true;
+    caps->staticCyclicFoldTasks = true;
   }
   caps->workers = *workers;
   if (isRvv) {

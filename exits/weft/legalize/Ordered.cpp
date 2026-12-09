@@ -334,7 +334,7 @@ struct OrderedLowerer {
   }
 
   TaskTerm contractValueStrip(TaskTerm weights, TaskTerm values, TaskTerm carry,
-                              arith::AddFOp update) {
+                              arith::AddFOp update, StringAttr engine = {}) {
     auto typeOf = [&](TaskTerm term) {
       return cast<intentdsl::wefthost::WeftType>(
           intentdsl::wefthost::parseWeftType(b.getContext(), term.type));
@@ -360,7 +360,9 @@ struct OrderedLowerer {
     auto contract = b.create<vector::ContractionOp>(
         loc, acc.getType(), asVector(weights), asVector(values), acc,
         maps, iterators);
-    if (auto engine = update->getAttrOfType<StringAttr>("cpu.pv_engine"))
+    if (!engine)
+      engine = update->getAttrOfType<StringAttr>("cpu.pv_engine");
+    if (engine)
       contract->setAttr("ci.implementation", engine);
     contract->setAttr("fastmath", update.getFastmathAttr());
     return {b.create<UnrealizedConversionCastOp>(loc, typeOf(carry),
@@ -1815,6 +1817,234 @@ LogicalResult bindWeftMemberStores(Operation &task, bool rvv, bool assign) {
   return success(!result.wasInterrupted());
 }
 
+namespace {
+struct ProductStrip {
+  OrderedLowerer &l;
+  intentdsl::kir::FoldProducts &p;
+  llvm::DenseMap<Operation *, const intentdsl::kir::FoldProducts::Score *>
+      scoreMap;
+  int64_t tokens;
+  TaskTerm t;
+  int64_t axes[3] = {};
+  enum { Owner = 1, Step = 2, Depth = 4 };
+  struct Tile {
+    TaskTerm term;
+    unsigned axes;
+  };
+  llvm::DenseMap<Value, Tile> cache{};
+
+  std::string type(StringRef elem, unsigned mask, int64_t depthAxis = 0) {
+    if (!mask)
+      return elem.str();
+    SmallVector<std::string> shape, ids;
+    int64_t sizes[] = {l.batch, tokens, p.depth};
+    for (unsigned i = 0; i < 3; ++i)
+      if (mask & (1u << i)) {
+        shape.push_back(std::to_string(sizes[i]));
+        ids.push_back(std::to_string(i == 2 ? depthAxis : axes[i]));
+      }
+    return "!weft_kernel.value<" + elem.str() + ",[" + llvm::join(shape, ",") +
+           "],[" + llvm::join(ids, ",") + "]>";
+  }
+
+  Tile read(Operation *op, bool vector) {
+    Value view = op->getOperand(0);
+    auto coords = op->getOperands().drop_front();
+    bool own = coords.back() == p.owner;
+    unsigned axis = own ? Owner : Step;
+    auto offset = own ? l.lanes[0].at(p.owner) : t;
+    int64_t count = own ? l.batch : tokens;
+    auto mem = cast<MemRefType>(view.getType());
+    auto elem = l.scalarType(mem.getElementType());
+    if (vector) {
+      auto base = l.slice2D(view, coords.drop_back(), mem.getRank() - 2,
+                            mem.getRank() - 1);
+      auto val = l.subview2D(base, offset.v, l.idx(0).v, count, p.depth, true,
+                             type(elem, axis | Depth, l.axesMap.at(view).back()));
+      return {val, axis | Depth};
+    }
+    auto base =
+        l.sliceView(0, view, coords.drop_back(), mem.getRank() - 1, false);
+    auto &b = l.b;
+    auto result = type(elem, axis);
+    auto *sub =
+        makeOp(b, l.loc, "task_subview", {base.v, offset.v}, {b.getIndexType()},
+               {b.getNamedAttr("static_extent", b.getI64IntegerAttr(count)),
+                b.getNamedAttr("slice_type", b.getStringAttr(base.type)),
+                b.getNamedAttr("val_type", b.getStringAttr(result)),
+                b.getNamedAttr("admit", b.getBoolAttr(true))});
+    return {{sub->getResult(0), result}, axis};
+  }
+  Tile evaluate(Value v) {
+    auto it = cache.find(v);
+    if (it != cache.end())
+      return it->second;
+    auto val = emit(v);
+    cache[v] = val;
+    return val;
+  }
+  Tile emit(Value v) {
+    auto *op = v.getDefiningOp();
+    if (!op)
+      return {l.lanes[0].at(v), 0};
+    auto kind = op->getName().stripDialect();
+    if (kind == "slice_read" || isa<memref::LoadOp>(op))
+      return read(op, kind == "slice_read");
+    if (auto c = dyn_cast<arith::ConstantOp>(op))
+      return {l.lit(stripTypeSuffix(c.getValue()), l.scalarType(v.getType())),
+              0};
+    if (kind == "lane_sum") {
+      const auto *st = scoreMap.lookup(op);
+      auto a = evaluate(st->ownerRead->getResult(0)),
+           b = evaluate(st->stepRead->getResult(0));
+      return {l.outerContractOp(
+                  a.term, b.term, l.axesMap.at(st->ownerRead->getOperand(0)).back(),
+                  type("f32", Owner | Step),
+                  l.b.getStringAttr(p.nativeBf16
+                                        ? "exits/weft::onednn-brgemm-bf16"
+                                        : "exits/weft::onednn-brgemm-f16")),
+              Owner | Step};
+    }
+    auto a = evaluate(op->getOperand(0));
+    if (isa<arith::ExtFOp, arith::TruncFOp>(op))
+      return {
+          l.castOp(a.term, type(l.scalarType(getElementTypeOrSelf(v.getType())),
+                                a.axes)),
+          a.axes};
+    if (isa<math::Exp2Op>(op))
+      return {l.unaryOp("exp2", a.term), a.axes};
+    auto b = evaluate(op->getOperand(1));
+    auto axes = a.axes | b.axes;
+    auto element = l.scalarType(v.getType());
+    auto result = type(element, axes);
+    if (a.axes == Step && (b.axes & Owner))
+      a.term = l.sel(l.lit("false", "i1"), b.term, a.term, result);
+    return {l.bin(isa<arith::MulFOp>(op)   ? "mul"
+                  : isa<arith::SubFOp>(op) ? "sub"
+                                           : "add",
+                  a.term, b.term, result),
+            axes};
+  }
+};
+
+LogicalResult lowerProductFold(OrderedLowerer &l, Block &body,
+                               intentdsl::kir::FoldProducts &p, int64_t tokens) {
+  auto &b = l.b;
+  auto owner0 = l.lanes[0].at(p.owner);
+  auto zero = l.idx(0), step = l.idx(tokens);
+  OrderedLowerer::IndexMath math{l};
+  Operation *fold;
+  SmallVector<std::string> accTypes;
+  return intentdsl::cpu::lowerFoldProducts(
+      p, l.batch, tokens, zero, step, math, [](int64_t) {},
+      [&](int64_t lane, Value limit) -> FailureOr<TaskTerm> {
+        for (auto *op : p.boundOps)
+          if (failed(l.lowerOp(*op, 1, lane)))
+            return failure();
+        return l.lanes[lane].at(limit);
+      },
+      [&](TaskTerm low, TaskTerm high) {
+        ProductStrip panel{
+            l,
+            p,
+            llvm::DenseMap<Operation *,
+                           const intentdsl::kir::FoldProducts::Score *>(),
+            tokens,
+            {}};
+        for (const auto &st : p.scores)
+          panel.scoreMap[st.dot] = &st;
+        auto setAxes = [&](Operation *op) {
+          if (op->getName().stripDialect() != "slice_read")
+            return;
+          auto view = op->getOperand(0);
+          auto a = l.axesMap.at(view);
+          auto last = op->getOperands().back();
+          if (last == p.owner || last == p.loop.getInductionVar()) {
+            panel.axes[last == p.owner ? 0 : 1] = a[a.size() - 2];
+          }
+        };
+        setAxes(p.scores.front().ownerRead);
+        setAxes(p.scores.front().stepRead);
+        SmallVector<Value> args{low.v, high.v, step.v};
+        SmallVector<Attribute> tys;
+        SmallVector<Type> results;
+        for (const auto &at : p.accumulations) {
+          const auto depthAxis =
+              l.axesMap.at(at.valueRead->getOperand(0)).back();
+          auto &accTy = accTypes.emplace_back(panel.type(
+              "f32", ProductStrip::Owner | ProductStrip::Depth, depthAxis));
+          auto init = l.newVec(l.lit("0.0", "f32"), accTy);
+          args.push_back(init.v);
+          tys.push_back(b.getStringAttr(accTy));
+          results.push_back(b.getIndexType());
+        }
+        auto types = b.getArrayAttr(tys);
+        fold = makeOp(b, l.loc, "task_for", args, results,
+                      {b.getNamedAttr("iter_types", types)}, 1);
+        {
+          OpBuilder::InsertionGuard g(b);
+          auto &bb = fold->getRegion(0).emplaceBlock();
+          b.setInsertionPointToStart(&bb);
+          panel.t = {bb.addArgument(b.getIndexType(), l.loc), "index"};
+          SmallVector<Value> values;
+          for (auto [at, accTy] :
+               llvm::zip(p.accumulations, accTypes)) {
+            TaskTerm old{bb.addArgument(b.getIndexType(), l.loc), accTy};
+            auto factors = panel.evaluate(at.weight);
+            auto data = panel.evaluate(at.valueRead->getResult(0));
+            auto implementation = b.getStringAttr(
+                p.nativeBf16 ? "exits/weft::onednn-brgemm-bf16"
+                             : "exits/weft::onednn-brgemm-f16");
+            auto next = l.contractValueStrip(factors.term, data.term, old,
+                                             cast<arith::AddFOp>(at.add),
+                                             implementation);
+            values.push_back(next.v);
+          }
+          makeOp(b, l.loc, "task_yield", values, {},
+                 {b.getNamedAttr("val_types", types)});
+        }
+        return success();
+      },
+      [&](TaskTerm bound) {
+        auto *fringe =
+            makeOp(b, l.loc, "task_for", {zero.v, l.idx(l.batch).v, l.idx(1).v},
+                   {}, {b.getNamedAttr("iter_types", b.getArrayAttr({}))}, 1);
+        auto &fb = fringe->getRegion(0).emplaceBlock();
+        OpBuilder::InsertionGuard g(b);
+        b.setInsertionPointToStart(&fb);
+        TaskTerm lane{fb.addArgument(b.getIndexType(), l.loc), "index"};
+        l.lanes[0][p.owner] = l.bin("add", owner0, lane, "index");
+        auto result = intentdsl::cpu::emitFoldFringe(
+            p, bound.v, [&](Value v) { return l.lanes[0].at(v).v; },
+            [&](size_t i, Value initial) {
+              auto ty = l.vectorType(initial);
+              auto *row = makeOp(
+                  b, l.loc, "task_extract", {fold->getResult(i), lane.v},
+                  {b.getIndexType()},
+                  {b.getNamedAttr("selector", b.getStringAttr("index")),
+                   b.getNamedAttr("keep_columns", b.getUnitAttr()),
+                   b.getNamedAttr("in_type", b.getStringAttr(accTypes[i])),
+                   b.getNamedAttr("point_type", b.getStringAttr("index")),
+                   b.getNamedAttr("val_type", b.getStringAttr(ty))});
+              return row->getResult(0);
+            },
+            [&](Operation *first, Operation *end,
+                const intentdsl::cpu::FoldRemainder *tail) {
+              for (auto *op = first ? first : &body.front(); op && op != end;
+                   op = op->getNextNode())
+                if (failed(l.lowerOp(*op, 1, 0, tail)))
+                  return failure();
+              return success();
+            });
+        if (failed(result))
+          return failure();
+        makeOp(b, l.loc, "task_yield", {}, {},
+               {b.getNamedAttr("val_types", b.getArrayAttr({}))});
+        return success();
+      });
+}
+} // namespace
+
 LogicalResult lowerWeftOrdered(func::FuncOp fn,
                                const intentdsl::CallFacts &facts, bool rvv,
                                const compilerinfra::TargetProfile &profile) {
@@ -1841,7 +2071,12 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   auto bAttr = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
   if (!bAttr || bAttr.getInt() < 1)
     return space.emitError("missing cpu.owner_batch decision from cpu@tasked");
-  int64_t batch = bAttr.getInt();
+  auto foldTile = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_tile");
+  auto productFold = foldTile ? intentdsl::kir::foldProducts(space, fn, facts)
+                              : std::nullopt;
+  if (foldTile && !productFold)
+    return space.emitError("selected weighted fold has no contraction");
+  int64_t batch = foldTile ? foldTile[0] : bAttr.getInt();
 
   OrderedLowerer lowerer{fn, space, b, loc, batch};
   lowerer.isRvv = rvv;
@@ -2705,7 +2940,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     }
   }
 
-  if (failed(lowerer.lowerBlock(srcBb, batch, 0)))
+  if (failed(productFold ? lowerProductFold(lowerer, srcBb, *productFold, foldTile[1])
+                         : lowerer.lowerBlock(srcBb, batch, 0)))
     return failure();
   makeOp(b, loc, "task_yield", {}, {},
          {b.getNamedAttr("val_types", b.getArrayAttr({}))});

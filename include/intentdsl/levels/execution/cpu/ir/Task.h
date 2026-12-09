@@ -29,6 +29,7 @@ struct RowMachine {
   // Static cyclic worksharing can repeatedly assign the longest rows of a
   // triangular fold to the same worker on each independent plane.
   bool powerOfTwoFoldAccumulator = false;
+  bool staticCyclicFoldTasks = false;
   unsigned orderedValueMinColumns = 1, orderedValueColumnMultiple = 1;
   // Width of a downstream score contraction. Zero covers the complete key
   // panel.

@@ -19,7 +19,7 @@ using namespace mlir;
 #include "NaturalExp.h"
 namespace CI_UNIT_NAMESPACE {
 LogicalResult lowerMojoMatrix(func::FuncOp);
-LogicalResult lowerMojoOrdered(func::FuncOp, int64_t);
+LogicalResult lowerMojoOrdered(func::FuncOp, int64_t, const intentdsl::CallFacts &);
 LogicalResult lowerMojoRow(func::FuncOp, int64_t, int64_t);
 void dialect(DialectRegistry &r) {
   r.insert<intentdsl::rowmojo::RowMojoDialect, mlir::arith::ArithDialect,
@@ -310,7 +310,7 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
     if (first.getName().getStringRef() == "cpu.owner_task") {
       auto fn = first.getParentOfType<func::FuncOp>();
       if (failed(memberAccesses(fn, true)) ||
-          failed(lowerMojoOrdered(fn, lanes))) {
+          failed(lowerMojoOrdered(fn, lanes, facts))) {
         signalPassFailure();
       } else {
         bindNaturalExp(fn);

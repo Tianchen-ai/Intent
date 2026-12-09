@@ -126,7 +126,8 @@ struct OnlineContractions
     lanes.broadcast = broadcastWeight;
     lanes.scalarWeights = true;
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
-      if (fn->getAttrOfType<StringAttr>("kir.normalization") != "online-eligible")
+      auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
+      if (!mode || mode.getValue() != "online-eligible")
         continue;
       auto result = fn.walk([&](OrderedOwnerSpace space) {
         // Decisions can choose a matrix contraction with a retained score
@@ -135,6 +136,7 @@ struct OnlineContractions
         auto *facts = profile.services.get<CallFacts>();
         auto batch = space->getAttrOfType<IntegerAttr>("cpu.owner_batch");
         if (!machine || !facts || space->hasAttr("cpu.score_tile") ||
+            space->hasAttr("cpu.fold_tile") ||
             space->hasAttr("cpu.owner_pitch") ||
             (batch && batch.getInt() > machine->packedOwners))
           return WalkResult::advance();

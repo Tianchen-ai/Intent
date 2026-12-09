@@ -1,4 +1,5 @@
 #include "compilerinfra/Proofs.h"
+#include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedGeometry.h"
@@ -48,6 +49,13 @@ LogicalResult verifyOwnerLayouts(func::FuncOp fn, Operation &space,
   }
   if (facts && failed(kir::verifyProjectedOwners(space, *facts)))
     return failure();
+  int64_t limit = 256;
+  if (facts && space.hasAttr("cpu.fold_tile")) {
+    auto axis =
+        space.getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef().back();
+    if (auto *dims = facts->shapeOf(space.getOperands().back()))
+      limit = std::max(limit, (*dims)[axis].getAsInteger().value_or(0));
+  }
   int64_t owners = facts ? kir::ownerCount(&space, *facts) : -1;
   if (auto pad = space.getAttrOfType<IntegerAttr>("cpu.owner_pitch")) {
     // The grain boundary verifies independence before score buffering rewrites
@@ -73,8 +81,8 @@ LogicalResult verifyOwnerLayouts(func::FuncOp fn, Operation &space,
         llvm::MulOverflow(owners / extent, pad.getInt(), owners))
       return space.emitError("invalid shifted owner tail");
   }
-  if (!facts || !grain || grain.getInt() < 1 || grain.getInt() > 256 ||
-      !llvm::isPowerOf2_64(grain.getInt()) ||
+  if (!facts || !grain || grain.getInt() < 1 || grain.getInt() > limit ||
+      (!space.hasAttr("cpu.fold_tile") && !llvm::isPowerOf2_64(grain.getInt())) ||
       space.getAttr("cpu.owners") !=
           Builder(fn.getContext()).getI64IntegerAttr(owners))
     return space.emitError(
@@ -953,6 +961,7 @@ void ownerTasks(Unit &u) {
   f.verify = [](Operation *o, Attribute a,
                 const TargetProfile &p) -> llvm::Error {
     int64_t limit = 256;
+    bool productPanels = false;
     if (auto d = dyn_cast<DictionaryAttr>(a)) {
       if (auto parts = d.getAs<IntegerAttr>("column_partitions")) {
         auto fold = kir::columnFold(*o, *p.services.get<CallFacts>());
@@ -961,6 +970,27 @@ void ownerTasks(Unit &u) {
             !cpu::fitsColumnFold(*fold, parts.getInt(),
                                  *p.services.get<cpu::RowMachine>()))
           return llvm::createStringError("invalid column reduction partition");
+      } else if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_tile")) {
+        productPanels = true;
+        auto *facts = p.services.get<CallFacts>();
+        auto plan =
+            kir::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts);
+        auto *shape = facts->shapeOf(o->getOperands().back());
+        auto axis =
+            o->getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef().back();
+        if (!shape || !plan || tile.size() != 2 ||
+            !d.getAs<IntegerAttr>("grain") ||
+            !cpu::fitsProductPanel(*plan, tile[0], tile[1],
+                                   (*shape)[axis].getAsInteger().value_or(0),
+                                   *p.services.get<cpu::RowMachine>()) ||
+            d.getAs<IntegerAttr>("grain").getInt() % tile[0])
+          return llvm::createStringError("invalid contraction fold panel");
+        limit = std::max(limit, (*shape)[axis].getAsInteger().value_or(0));
+        if (auto error = p.checkImplementation("exits/" + p.name +
+                                               (plan->nativeBf16
+                                                    ? "::onednn-brgemm-bf16"
+                                                    : "::onednn-brgemm-f16")))
+          return error;
       } else if (auto inner = d.getAs<IntegerAttr>("inner")) {
         auto reuse = cpu::sharedInterval(o, *p.services.get<CallFacts>(),
                                          *p.services.get<cpu::RowMachine>());
@@ -1014,7 +1044,7 @@ void ownerTasks(Unit &u) {
     }
     auto w = dyn_cast<IntegerAttr>(a);
     if (!w || w.getInt() < 1 || w.getInt() > limit ||
-        !llvm::isPowerOf2_64(w.getInt()))
+        (!productPanels && !llvm::isPowerOf2_64(w.getInt())))
       return llvm::createStringError("invalid ordered task grain");
     return llvm::Error::success();
   };
@@ -1028,6 +1058,17 @@ void ownerTasks(Unit &u) {
             c.preconditions != std::vector<std::string>{"exclusive-output",
                                                         "reassociable-fold"})
           return llvm::createStringError("invalid split column candidate");
+        return llvm::Error::success();
+      }
+      if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_tile")) {
+        if (!w || tile.size() != 2 || c.topology != "product-panels" ||
+            c.id != "product-" + std::to_string(tile[0]) + "x" +
+                        std::to_string(tile[1]) +
+                        (w.getInt() == 2 * tile[0]
+                             ? ""
+                             : "-g" + std::to_string(w.getInt())))
+          return llvm::createStringError(
+              "incorrect contraction fold candidate");
         return llvm::Error::success();
       }
       bool shared = bool(d.getAs<IntegerAttr>("inner"));
@@ -1085,6 +1126,63 @@ void ownerTasks(Unit &u) {
                       {"exclusive-output", "reassociable-fold"}});
         if (parts == machine.workers)
           break;
+      }
+    }
+    if (auto fold =
+            kir::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts)) {
+      auto engine =
+          "exits/" + p.name +
+          (fold->nativeBf16 ? "::onednn-brgemm-bf16" : "::onednn-brgemm-f16");
+      if (auto err = p.checkImplementation(engine))
+        llvm::consumeError(std::move(err));
+      else {
+        auto axis =
+            o->getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef().back();
+        auto extent = (*facts->shapeOf(o->getOperands().back()))[axis]
+                          .getAsInteger()
+                          .value_or(0);
+        auto &machine = *p.services.get<cpu::RowMachine>();
+        int64_t owners = kir::ownerCount(o, *facts);
+        bool wholePlane = machine.staticCyclicFoldTasks && !fold->rectangular &&
+                          extent > 0 && owners / extent >= machine.workers;
+        Builder b(o->getContext());
+        // Explore a bounded set of cache tile sizes. For non-aligned planes
+        // choose complete panels instead of dropping the contraction candidate.
+        auto panelSizes = [](int64_t extent, int64_t min, int64_t step) {
+          SmallVector<int64_t, 4> sizes;
+          for (int64_t cap = 2 * min; cap <= 16 * min; cap *= 2) {
+            for (int64_t tile = cap; tile >= min; tile -= step) {
+              if (extent % tile)
+                continue;
+              if (sizes.empty() || sizes.back() != tile)
+                sizes.push_back(tile);
+              break;
+            }
+          }
+          return sizes;
+        };
+        auto rowSizes = panelSizes(extent, 8, 1);
+        auto keySizes = panelSizes(fold->steps, 16, 16);
+        for (int64_t rows : rowSizes)
+          for (int64_t keys : keySizes) {
+            if (!cpu::fitsProductPanel(*fold, rows, keys, extent, machine))
+              continue;
+            auto addGrain = [&](int64_t grain) {
+              auto d = b.getDictionaryAttr(
+                  {b.getNamedAttr("grain", b.getI64IntegerAttr(grain)),
+                   b.getNamedAttr("fold_tile",
+                                  b.getDenseI64ArrayAttr({rows, keys}))});
+              std::string id =
+                  "product-" + std::to_string(rows) + "x" + std::to_string(keys);
+              if (grain != 2 * rows)
+                id += "-g" + std::to_string(grain);
+              cs.push_back({id, "product-panels", d,
+                            {"exclusive-output", "reassociable-fold"}, {engine}});
+            };
+            addGrain(2 * rows);
+            if (wholePlane && extent > 2 * rows)
+              addGrain(extent);
+          }
       }
     }
     if (auto panel = cpu::reusableScores(o, p)) {
@@ -1151,6 +1249,8 @@ void ownerTasks(Unit &u) {
         o->setAttr("cpu.column_partitions", parts);
         o->setAttr("cpu.column_rows",
                    b.getI64IntegerAttr(kir::columnFold(*o, *f)->rows));
+      } else if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_tile")) {
+        o->setAttr("cpu.fold_tile", tile);
       } else if (auto axis = d.getAs<IntegerAttr>("inner")) {
         o->setAttr("cpu.innermost_owner", axis);
         useBrgemm = d.contains("engine");

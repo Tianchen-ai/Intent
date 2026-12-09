@@ -1,3 +1,4 @@
+#include "intentdsl/levels/algorithm/kir/ir/FoldProducts.h"
 #include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "intentdsl/levels/execution/cpu/cost/PanelLayout.h"
 #include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
@@ -407,6 +408,71 @@ void ownerCost(Unit &u) {
                              std::max(0., 1. / *strided - 1. / *unit) *
                              workers / activeWorkers;
               }
+            }
+          }
+          if (auto plan = intentdsl::kir::foldProducts(
+                  *o, o->getParentOfType<mlir::func::FuncOp>(), *f)) {
+            auto tile = cache
+                            ? cache.getAs<mlir::DenseI64ArrayAttr>("fold_tile")
+                            : mlir::DenseI64ArrayAttr{};
+            double rows = tile ? tile[0] : 1, keys = tile ? tile[1] : 1;
+            double steps = plan->steps * (plan->rectangular ? 1. : 0.5);
+            double calls = std::ceil(n / rows) * std::ceil(steps / keys);
+            double reductions =
+                plan->scores.size() + plan->loop.getNumResults();
+            double edge = tile ? (plan->rectangular
+                                      ? 0.
+                                      : std::min(steps, (rows + keys) * 0.5))
+                               : steps;
+            double panelBytes =
+                n * plan->depth *
+                (2 * (steps - edge) * (1 / rows + 1 / keys) + 2 * edge);
+            double flop = 2 * n * plan->depth * reductions;
+            double width = std::min(rows, keys);
+            double callCost = launchVal;
+            double privateTraffic = 0.;
+            if (tile && rm->maxVectorElements) {
+              // The array lowering exchanges score payloads and validity
+              // between opaque BRGEMMs. Pointwise evaluation and narrowing
+              // revisit the working set once it no longer fits private L1.
+              double live = rows * keys *
+                  (plan->scores.size() * (sizeof(float) + 1) +
+                   plan->loop.getNumResults() * (sizeof(uint16_t) + 1));
+              privateTraffic = 2 * calls * std::max(0., live - rm->l1CacheBytes);
+              // The right operand is transposed/packed per rectangle; the
+              // left operand is contiguous along the reduction axis.
+              privateTraffic += calls * keys * plan->depth * 2 * sizeof(uint16_t);
+              width = std::min(width, double(rm->ownerRegisters));
+              callCost = intentdsl::quantity(ctx, "sync", "ns").value_or(launchVal);
+              e.terms["fold_tile_transfer_bytes"] = {privateTraffic, "B"};
+            }
+            e.terms["panel_input_bytes"] = {panelBytes, "B"};
+            e.terms["fringe_steps_per_owner"] = {edge, "count"};
+            e.timeNs =
+                launchVal + (panelBytes + privateTraffic) / bwVal +
+                flop *
+                    (edge +
+                     (steps - edge) / std::max(1., width / 8.)) /
+                    rateVal +
+                (tile ? calls * reductions * callCost / workers : 0);
+            if (tile && tasks > 0 && rm->staticCyclicFoldTasks) {
+              // Contiguous owners share the same read-only row tables.
+              // A new task can run on another worker and has to bring its
+              // reduction operands into private cache again. A whole plane
+              // also gives each task the same triangular iteration count.
+              auto axis = o->getAttrOfType<mlir::DenseI64ArrayAttr>("axes")
+                              .asArrayRef().back();
+              auto plane = (*f->shapeOf(o->getOperands().back()))[axis]
+                               .getAsInteger().value();
+              double bytes = double(plan->depth) * plan->steps *
+                             sizeof(uint16_t) * plan->scores.size();
+              double workersPerPlane =
+                  std::min<double>(workers, std::ceil(double(plane) / w));
+              double handoff = double(n) / plane * (workersPerPlane - 1.);
+              double refill = handoff * std::min(bytes, double(rm->l2CacheBytes));
+              e.terms["fold_task_refill_bytes"] = {refill, "B"};
+              *e.timeNs *= waves * workers / tasks;
+              *e.timeNs += refill / bwVal + tasks * callCost / workers;
             }
           }
           return e;
