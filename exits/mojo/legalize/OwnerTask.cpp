@@ -11,7 +11,6 @@
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
-#include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -1359,6 +1358,43 @@ struct OrderedLowerer {
 
   // A single owner keeps loop-carried SSA values in SCF. The exit's loop
   // pattern materializes the corresponding Mojo variables.
+  bool cloneSingleOwnerControl(Operation &source, IRMapping &mapping) {
+    if (!isa<scf::ForOp, scf::IfOp, scf::WhileOp>(source))
+      return false;
+    if (source.walk([&](Operation *op) {
+          if (op->hasAttr("cpu.task_setup") ||
+              llvm::any_of(op->getResultTypes(), llvm::IsaPred<TensorType>))
+            return WalkResult::interrupt();
+          StringRef dialect = op->getName().getDialectNamespace();
+          if (isa<scf::ForOp, scf::IfOp, scf::WhileOp, scf::YieldOp,
+                  scf::ConditionOp>(op) || dialect == "arith")
+            return WalkResult::advance();
+          if (auto exp = dyn_cast<math::Exp2Op>(op))
+            if (exp.getType().isF32() &&
+                bitEnumContainsAll(exp.getFastmath(), arith::FastMathFlags::afn))
+              return WalkResult::interrupt();
+          if (dialect == "math" || isa<memref::DimOp>(op) ||
+              op->getName().getStringRef() == "cpu.owner_atomic" ||
+              ((dialect == "vector" || isa<memref::LoadOp, memref::StoreOp>(op)) &&
+               !llvm::any_of(op->getOperands(), [&](Value v) {
+                 return privateStacks.contains(v);
+               })))
+            return WalkResult::advance();
+          return WalkResult::interrupt();
+        }).wasInterrupted())
+      return false;
+    llvm::SetVector<Value> captures;
+    getUsedValuesDefinedAbove(source.getRegions(), captures);
+    captures.insert(source.operand_begin(), source.operand_end());
+    if (!llvm::all_of(captures, [&](Value v) {
+          auto mapped = mapping.lookupOrNull(v);
+          return mapped && mapped.getType() == v.getType();
+        }))
+      return false;
+    b.clone(source, mapping);
+    return true;
+  }
+
   LogicalResult projectSingleOwnerLoop(scf::ForOp source, IRMapping &lane) {
     SmallVector<Value> initial;
     for (Value value : source.getInitArgs())
@@ -1395,42 +1431,36 @@ struct OrderedLowerer {
     for (auto &op : llvm::make_range(begin, end)) {
       if (!taskSetup && op.hasAttr("cpu.task_setup"))
         continue;
+      if (batch == 1 && !fringe && cloneSingleOwnerControl(op, lanes.front()))
+        continue;
       if (auto w = dyn_cast<scf::WhileOp>(op)) {
         for (auto init : w.getInits())
           materializeScalarLanes(init, lanes);
-        SmallVector<IRMapping, 1> bodyMap;
-        auto emitted = intentdsl::cpu::lowerOwnerWhile(
-            w, b, 0, lanes.size(),
-            [&](ValueRange initial, int64_t lane) {
-              SmallVector<Value> slots;
-              for (Value v : initial)
-                slots.push_back(
-                    declSlot(v.getType(), lanes[lane].lookup(v), v));
-              bodyMap.assign(1, lanes[lane]);
-              return slots;
-            },
-            [&](auto &slots) -> Block & {
-              return makeOp(b, loc, "while_state", slots.front(), {}, {}, 1)
-                  ->getRegion(0)
-                  .emplaceBlock();
-            },
-            [&](auto &slots, int64_t, size_t i, Value arg) {
-              bodyMap[0].map(arg, readSlot(slots[i]));
-            },
-            [&](auto &slots, Block &source, int64_t) {
-              if (failed(lowerBlock(source, bodyMap)))
-                return failure();
-              for (auto [slot, v] :
-                   llvm::zip_equal(slots, source.back().getOperands()))
-                writeSlot(slot, bodyMap[0].lookup(v));
-              makeOp(b, loc, "end");
-              return success();
-            },
-            [&](auto &slots, int64_t lane, size_t i, Value result) {
-              lanes[lane].map(result, readSlot(slots[i]));
-            });
-        if (failed(emitted))
-          return failure();
+        for (IRMapping &lane : lanes) {
+          SmallVector<Value> initial;
+          for (Value v : w.getInits())
+            initial.push_back(lane.lookup(v));
+          auto loop = b.create<scf::WhileOp>(loc, w.getResultTypes(), initial);
+          IRMapping condition;
+          b.cloneRegionBefore(w.getBefore(), loop.getBefore(),
+                              loop.getBefore().end(), condition);
+          {
+            OpBuilder::InsertionGuard guard(b);
+            SmallVector<Location> argLocs(initial.size(), loc);
+            auto *body = b.createBlock(&loop.getAfter(), {},
+                                       w.getResultTypes(), argLocs);
+            SmallVector<IRMapping, 1> bodyMap{lane};
+            bodyMap.front().map(w.getAfterArguments(), body->getArguments());
+            Block &source = w.getAfter().front();
+            if (failed(lowerBlock(source, bodyMap)))
+              return failure();
+            SmallVector<Value> next;
+            for (Value v : source.back().getOperands())
+              next.push_back(bodyMap.front().lookup(v));
+            b.create<scf::YieldOp>(loc, next);
+          }
+          lane.map(w.getResults(), loop.getResults());
+        }
         continue;
       }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {

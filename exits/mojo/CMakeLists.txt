@@ -8,6 +8,7 @@ compilerinfra_unit(SOURCES
   ir/Dialect.cpp
   ir/MatrixContracts.cpp
   legalize/ABI.cpp
+  legalize/Control.cpp
   legalize/Loops.cpp
   legalize/Matrix.cpp
   legalize/Memory.cpp
