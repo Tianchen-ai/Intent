@@ -290,6 +290,7 @@ void bind(Unit &u) {
     ++stage;
   }
   ownerSchedulePatterns(u, u.boundaries.back().value.gate);
+  scalarOwnerPatterns(u, u.boundaries.back().value.gate);
   localApplyPatterns(u, u.boundaries.back().value.gate);
   panelContractPatterns(u, u.boundaries.back().value.gate);
   panelReducePatterns(u, u.boundaries.back().value.gate);
