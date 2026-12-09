@@ -2,6 +2,8 @@
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/execution/cpu/ir/ScoreCache.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
+#include "compilerinfra/Proofs.h"
 
 namespace intentdsl::cpu {
 // A batch of owners supplies adjacent rows of the left view. The fold
@@ -48,11 +50,15 @@ struct OrderedDotPanel {
   }
 };
 
+bool preferOutputVectorizedDot(const OrderedDotPanel &, const RowMachine &,
+                               int64_t rows, int64_t outputs);
+
 inline std::optional<OrderedDotPanel> orderedDotPanel(mlir::Operation &space,
                                                       const CallFacts &facts,
                                                       int64_t axis,
                                                       int64_t batch,
-                                                      bool requiresFtz = true) {
+                                                      bool requiresFtz = true,
+                                                      bool allowClamped = false) {
   using namespace mlir;
   if (axis < 0 ||
       size_t(axis) >= space.getRegion(0).front().getNumArguments() ||
@@ -60,10 +66,17 @@ inline std::optional<OrderedDotPanel> orderedDotPanel(mlir::Operation &space,
     return {};
   auto &body = space.getRegion(0).front();
   auto owner = body.getArgument(axis);
+  auto fn = space.getParentOfType<func::FuncOp>();
   for (auto loop : body.getOps<scf::ForOp>()) {
-    if (detail::staticIndexValue(loop.getLowerBound(), facts) != 0 ||
-        detail::staticIndexValue(loop.getStep(), facts) != 1)
+    if (detail::staticIndexValue(loop.getStep(), facts) != 1)
       continue;
+    if (detail::staticIndexValue(loop.getLowerBound(), facts) != 0) {
+      if (!allowClamped)
+        continue;
+      auto lower = compilerinfra::IntegerRangeContext(fn).query(loop.getLowerBound());
+      if (!lower || lower->smin().isNegative())
+        continue;
+    }
     Value limit = loop.getUpperBound();
     // The bounded owner prefix is represented as min(prefix, original limit).
     if (auto sel = limit.getDefiningOp<arith::SelectOp>()) {
@@ -74,6 +87,8 @@ inline std::optional<OrderedDotPanel> orderedDotPanel(mlir::Operation &space,
         limit = sel.getFalseValue();
     }
     auto tokens = detail::staticIndexValue(limit, facts);
+    if (!tokens && allowClamped)
+      tokens = maxStaticCpuIndexVal(fn, loop.getUpperBound());
     bool writes =
         loop.walk([](Operation *op) {
               if (op->getNumRegions())
@@ -125,7 +140,6 @@ inline std::optional<OrderedDotPanel> orderedDotPanel(mlir::Operation &space,
         } else if (t.isF32()) {
           // Widened f16 products are exact in f32. For f32*f32 the FMA
           // also needs the product's contract permission.
-          auto fn = space.getParentOfType<func::FuncOp>();
           if (!compilerinfra::hasFastMath(mul, arith::FastMathFlags::contract) &&
               (mul.getFastmath() != arith::FastMathFlags::none ||
                !fn || fn->hasAttr("kir.strict_numerics") ||

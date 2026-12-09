@@ -8,6 +8,14 @@
 namespace intentdsl::cpu {
 using namespace mlir;
 
+void bindScoreProjection(Operation &space, const OrderedDotPanel &score) {
+  Builder b(space.getContext());
+  space.setAttr("cpu.score_shape", b.getDenseI64ArrayAttr({score.tokens, score.depth}));
+  score.query->setAttr("cpu.query_panel", b.getUnitAttr());
+  score.key->setAttr("cpu.key_panel", b.getUnitAttr());
+  score.dot->setAttr("cpu.score_product", b.getUnitAttr());
+}
+
 ProjectionOperands readProjectionOperands(Operation &space) {
   ProjectionOperands result;
   auto shape = space.getAttrOfType<DenseI64ArrayAttr>("cpu.score_shape");
@@ -53,11 +61,8 @@ void bindProjectionOperands(Operation &space, const CallFacts &facts, int64_t ba
   auto values = orderedValuePanel(space, facts, *scores);
   if (!scores->dot->hasAttr("cpu.panel_engine") && (!values || !values->separate))
     return;
+  bindScoreProjection(space, *scores);
   Builder b(space.getContext());
-  space.setAttr("cpu.score_shape", b.getDenseI64ArrayAttr({scores->tokens, scores->depth}));
-  scores->query->setAttr("cpu.query_panel", b.getUnitAttr());
-  scores->key->setAttr("cpu.key_panel", b.getUnitAttr());
-  scores->dot->setAttr("cpu.score_product", b.getUnitAttr());
   if (values) {
     space.setAttr("cpu.value_shape", b.getDenseI64ArrayAttr({values->elements, values->columns}));
     if (values->separate) space.setAttr("cpu.separate_projection", b.getUnitAttr());

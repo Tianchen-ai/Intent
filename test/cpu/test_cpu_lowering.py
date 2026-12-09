@@ -16,6 +16,19 @@ def _require_compiler():
     return library, Compiler
 
 
+def _assert_single_online_score(vectorized, realized):
+    assert (
+        vectorized.count("vector.reduction <add>")
+        + vectorized.count("cpu.score_product")
+    ) == 1
+    if "cpu.score_product" in vectorized:
+        contracts = [line for line in realized.splitlines()
+                     if '"weft_host.task_contract"' in line]
+        assert len(contracts) == 1
+        assert 'engine = "vector"' in contracts[0]
+        assert 'kind = "outer_contract"' in contracts[0]
+
+
 def test_mojo_simd_fma_tail_proof_uses_actual_loop_offset():
     """Item 1a: K=4097 with depth=64 must NOT pass proveTailAccess with offset=0."""
     library, Compiler = _require_compiler()
@@ -608,7 +621,7 @@ def test_weft_attention_online_and_brgemm_paths():
         vectorized = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
         ir = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
     assert "weft_host.task_for" in ir
-    assert vectorized.count("vector.reduction <add>") == 1
+    _assert_single_online_score(vectorized, ir)
     assert "cpu.buffer_load" not in vectorized
     with Compiler(library) as base:
         strict = dict(opts, fpmath_mode="strict")
@@ -899,12 +912,14 @@ def test_weft_online_contraction_variants():
             with base.derive({"exits": {"weft": {"options": options}}}) as cc:
                 root = I.canonical_ir(program)
                 ir = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
-                if program in (examples.alibi_attention, examples.attention_unscaled_max):
+                realized = ""
+                if ("cpu.score_product" in ir or
+                    program in (examples.alibi_attention, examples.attention_unscaled_max)):
                     realized = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
             # Runtime post-subtraction scaling uses the original two passes
             # when the scale cannot keep the running maximum a stable origin.
             online = ir.split("\n        } else {", 1)[0] if exponent == "math.exp " else ir
-            assert online.count("vector.reduction <add>") == 1
+            _assert_single_online_score(online, realized)
             assert online.count(exponent) == 2  # score weights and carry rescale
             assert "cpu.buffer_store" not in online
             assert "cpu.local_buffer" not in online

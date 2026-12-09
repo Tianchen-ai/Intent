@@ -169,7 +169,8 @@ void groupScoreGuards(OrderedOwnerSpace space, const OwnerReuse &reuse,
       Value end = b.create<arith::MaxSIOp>(loc, loop.getLowerBound(),
                                           loop.getUpperBound());
       Value first = b.create<arith::MinSIOp>(loc, lower, end);
-      Value last = b.create<arith::MaxSIOp>(loc, first, upper);
+      Value clipped = b.create<arith::MinSIOp>(loc, upper, end);
+      Value last = b.create<arith::MaxSIOp>(loc, first, clipped);
       if (narrowMaskedLoop(space, reuse, loop, first, last, it->second)) {
         IRRewriter rw(space.getContext());
         Value score = guard.thenYield().getOperand(0);
@@ -219,7 +220,8 @@ struct LowerLaneSum : OpRewritePattern<OrderedLaneSum> {
   LogicalResult matchAndRewrite(OrderedLaneSum sum,
                                 PatternRewriter &rw) const override {
     using Flags = arith::FastMathFlags;
-    if (!kir::hasFastMath(sum, Flags::reassoc))
+    if (sum->hasAttr("cpu.score_product") ||
+        !kir::hasFastMath(sum, Flags::reassoc))
       return failure();
     int64_t extent = -1;
     llvm::SetVector<Operation *> slice;
@@ -355,10 +357,18 @@ struct OnlineContractions
           groupScoreGuards(space, *reuse, batch.getInt(), masked);
         else
           space.walk([](scf::IfOp guard) { guard->removeAttr(scoreGuardMarker); });
-        if (auto geometry = orderedGeometry(*space, profile))
+        if (auto geometry = orderedGeometry(*space, profile)) {
           space->setAttr("cpu.vector_panel", geometry);
-        else
+          if (reuse && batch && machine->panelRowSweeps) {
+            auto dot = orderedDotPanel(*space, *facts, reuse->axis, batch.getInt(),
+                                       /*requiresFtz=*/false, /*allowClamped=*/true);
+            auto tokens = geometry.getAs<IntegerAttr>("token_tile").getInt();
+            if (dot && preferOutputVectorizedDot(*dot, *machine, batch.getInt(), tokens))
+              bindScoreProjection(*space, *dot);
+          }
+        } else {
           space->removeAttr("cpu.vector_panel");
+        }
         RewritePatternSet patterns(space.getContext());
         patterns.add<LowerLaneSum>(space.getContext(), *facts);
         walkAndApplyPatterns(space, FrozenRewritePatternSet(std::move(patterns)));

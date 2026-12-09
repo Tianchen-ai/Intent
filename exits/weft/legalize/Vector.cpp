@@ -442,11 +442,14 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
     auto m = getAffineDimExpr(0, op.getContext());
     auto n = getAffineDimExpr(1, op.getContext());
     auto k = getAffineDimExpr(2, op.getContext());
-    if (op.getKind() != vector::CombiningKind::ADD ||
-        maps != SmallVector<AffineMap>{AffineMap::get(3, 0, {m, k}, op.getContext()),
-                                     AffineMap::get(3, 0, {k, n}, op.getContext()),
-                                     AffineMap::get(3, 0, {m, n}, op.getContext())})
+    auto map = [&](ArrayRef<AffineExpr> dims) {
+      return AffineMap::get(3, 0, dims, op.getContext());
+    };
+    if (op.getKind() != vector::CombiningKind::ADD || maps.size() != 3 ||
+        maps[0] != map({m, k}) || maps[2] != map({m, n}) ||
+        (maps[1] != map({k, n}) && maps[1] != map({n, k})))
       return failure();
+    unsigned rk = maps[1] == map({k, n}) ? 0 : 1;
     auto bound = [](Value v) -> Value {
       auto cast = v.getDefiningOp<UnrealizedConversionCastOp>();
       if (cast && cast.getInputs().size() == 1 &&
@@ -460,9 +463,9 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
     auto left = cast<WeftType>(lhs.getType()), right = cast<WeftType>(rhs.getType());
     auto result = cast<WeftType>(acc.getType());
     if (left.getAxes().size() != 2 || right.getAxes().size() != 2 ||
-        result.getAxes().size() != 2 || left.getAxes()[1] != right.getAxes()[0] ||
+        result.getAxes().size() != 2 || left.getAxes()[1] != right.getAxes()[rk] ||
         left.getAxes()[0] != result.getAxes()[0] ||
-        right.getAxes()[1] != result.getAxes()[1])
+        right.getAxes()[1 - rk] != result.getAxes()[1])
       return failure();
     StringRef engine = "vector";
     StringAttr implementation = rw.getStringAttr("exits/weft::weft-simd-fma");
@@ -474,7 +477,7 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
           left.getDims()[1] < 2 || left.getDims()[1] % 2 ||
           (elt.isBF16() ? selected != "exits/weft::onednn-brgemm-bf16"
                         : !elt.isF16() || selected != "exits/weft::onednn-brgemm-f16"))
-        return rw.notifyMatchFailure(op, "BRGEMM requires an aligned BF16 or F16 value strip");
+        return rw.notifyMatchFailure(op, "BRGEMM requires an aligned BF16 or F16 strip");
       if (auto err = profile.checkImplementation(selected.getValue())) {
         llvm::consumeError(std::move(err));
         return rw.notifyMatchFailure(op, "BRGEMM engine is unavailable");

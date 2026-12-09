@@ -8,6 +8,28 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+
+namespace intentdsl::cpu {
+bool preferOutputVectorizedDot(const OrderedDotPanel &panel,
+                               const RowMachine &machine, int64_t rows,
+                               int64_t outputs) {
+  int64_t lanes = machine.vectorBits / 32;
+  if (lanes <= 1 || outputs < lanes || outputs > panel.tokens)
+    return false;
+  int64_t resultVectors = llvm::divideCeil(outputs, lanes);
+  if (rows * resultVectors + 2 > machine.ownerRegisters)
+    return false;
+  int64_t inputVectors = llvm::divideCeil(panel.depth, lanes);
+  auto reduce = llvm::Log2_64_Ceil(lanes);
+  // The output-axis path transposes the shared operand once per panel.
+  // Count its interleave operations and one RHS vector read at each K.
+  double horizontal = double(rows) * outputs * (2 * inputVectors + reduce);
+  double outer = double(rows + 1) * resultVectors * panel.depth +
+                 2. * outputs * inputVectors * reduce;
+  return outer < horizontal;
+}
+} // namespace intentdsl::cpu
+
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 namespace {

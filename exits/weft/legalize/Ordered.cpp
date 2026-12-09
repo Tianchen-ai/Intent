@@ -352,8 +352,9 @@ struct OrderedLowerer {
     return {v, outTy.str()};
   }
 
-  TaskTerm contractValueStrip(TaskTerm weights, TaskTerm values, TaskTerm carry,
-                              arith::AddFOp update, StringAttr engine = {}) {
+  TaskTerm contractStrip(TaskTerm lhs, TaskTerm rhs, TaskTerm carry,
+                         bool transposeRhs, arith::FastMathFlagsAttr fastmath,
+                         StringAttr engine = {}) {
     auto typeOf = [&](TaskTerm term) {
       return cast<intentdsl::wefthost::WeftType>(
           intentdsl::wefthost::parseWeftType(b.getContext(), term.type));
@@ -368,7 +369,8 @@ struct OrderedLowerer {
     auto map = [&](ArrayRef<AffineExpr> results) -> Attribute {
       return AffineMapAttr::get(AffineMap::get(3, 0, results, b.getContext()));
     };
-    auto maps = b.getArrayAttr({map({m, k}), map({k, n}), map({m, n})});
+    auto maps = b.getArrayAttr(
+        {map({m, k}), transposeRhs ? map({n, k}) : map({k, n}), map({m, n})});
     auto iterator = [&](vector::IteratorType kind) {
       return vector::IteratorTypeAttr::get(b.getContext(), kind);
     };
@@ -377,16 +379,23 @@ struct OrderedLowerer {
                                      iterator(vector::IteratorType::reduction)});
     Value acc = asVector(carry);
     auto contract = b.create<vector::ContractionOp>(
-        loc, acc.getType(), asVector(weights), asVector(values), acc,
+        loc, acc.getType(), asVector(lhs), asVector(rhs), acc,
         maps, iterators);
-    if (!engine)
-      engine = update->getAttrOfType<StringAttr>("cpu.pv_engine");
     if (engine)
       contract->setAttr("ci.implementation", engine);
-    contract->setAttr("fastmath", update.getFastmathAttr());
+    if (fastmath)
+      contract->setAttr("fastmath", fastmath);
     return {b.create<UnrealizedConversionCastOp>(loc, typeOf(carry),
                                                  contract.getResult()).getResult(0),
             carry.type};
+  }
+
+  TaskTerm contractValueStrip(TaskTerm weights, TaskTerm values, TaskTerm carry,
+                              arith::AddFOp update, StringAttr engine = {}) {
+    if (!engine)
+      engine = update->getAttrOfType<StringAttr>("cpu.pv_engine");
+    return contractStrip(weights, values, carry, false, update.getFastmathAttr(),
+                         engine);
   }
 
   TaskTerm completeStrips(scf::ForOp loop, int64_t extent, int64_t width) {
@@ -606,14 +615,28 @@ struct OrderedLowerer {
     auto keyAxes = ArrayRef(axesMap.at(p.key->getOperand(0))).take_back(2);
     auto ty = panelType("f32", {batch, T}, {projectionOwnerAxis, keyAxes[0]});
     auto rowTy = panelType("f32", {T}, {keyAxes[0]});
-    auto zero = idx(0), one = idx(1), tile = idx(T),
-         end = completeStrips(loop, p.tokens, T);
-    auto window = scoreWindowStrip(loop, p.dot->getResult(0));
-    SmallVector<Value> args{zero.v, end.v, tile.v};
-    SmallVector<Attribute> types(batch, b.getStringAttr("f32"));
-    SmallVector<Type> resultTypes(batch, b.getIndexType());
-    for (auto &lane : lanes)
-      args.push_back(lane.at(loop.getInitArgs().front()).v);
+    auto zero = idx(0), one = idx(1), tile = idx(T);
+    auto begin = lanes.front().at(loop.getLowerBound());
+    auto limit = lanes.front().at(loop.getUpperBound());
+    bool fromZero = staticIndexVal(fn, loop.getLowerBound()) == 0;
+    auto end = fromZero ? completeStrips(loop, p.tokens, T) : begin;
+    if (!fromZero) {
+      auto count = bin("max", bin("sub", limit, begin, "index"), zero, "index");
+      auto full = bin("mul", bin("div", count, tile, "index"), tile, "index");
+      end = bin("add", begin, full, "index");
+    }
+    auto window = loop.getNumResults() == 1
+                      ? scoreWindowStrip(loop, p.dot->getResult(0)) : std::nullopt;
+    SmallVector<Value> args{begin.v, end.v, tile.v};
+    SmallVector<Attribute> types;
+    for (auto &lane : lanes) {
+      for (Value init : loop.getInitArgs()) {
+        auto term = lane.at(init);
+        args.push_back(term.v);
+        types.push_back(b.getStringAttr(term.type));
+      }
+    }
+    SmallVector<Type> resultTypes(types.size(), b.getIndexType());
     auto attrs = b.getArrayAttr(types);
     auto *outer = makeOp(b, loc, "task_for", args, resultTypes,
                          {b.getNamedAttr("iter_types", attrs)}, 1);
@@ -623,12 +646,14 @@ struct OrderedLowerer {
       TaskTerm start{bb.addArgument(b.getIndexType(), loc), "index"};
       b.setInsertionPointToStart(&bb);
       auto k = panel(p.key, start, T);
-      auto scores =
-          outerContractOp(q, k, keyAxes[1], ty,
-                          p.dot->getAttrOfType<StringAttr>("cpu.panel_engine"));
+      auto engine = p.dot->getAttrOfType<StringAttr>("cpu.panel_engine");
+      auto flags = p.dot->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+      auto acc = newVec(lit("0.0", "f32"), ty);
+      auto scores = contractStrip(q, k, acc, true, flags, engine);
       SmallVector<Value> prior;
-      for (int64_t l = 0; l < batch; ++l) {
+      for (size_t i = 0; i < types.size(); ++i)
         prior.push_back(bb.addArgument(b.getIndexType(), loc));
+      for (int64_t l = 0; l < batch; ++l) {
         scoreRows.push_back(extractRow(scores, idx(l), rowTy, true));
       }
       SmallVector<Value> next;
@@ -660,8 +685,9 @@ struct OrderedLowerer {
         auto iv = bin("add", start, offset, "index");
         for (int64_t l = 0; l < batch; ++l) {
           lanes[l][loop.getInductionVar()] = iv;
-          lanes[l][loop.getRegionIterArgs().front()] = {
-              body.addArgument(b.getIndexType(), loc), "f32"};
+          for (auto [j, arg] : llvm::enumerate(loop.getRegionIterArgs()))
+            lanes[l][arg] = {body.addArgument(b.getIndexType(), loc),
+                             cast<StringAttr>(types[l * loop.getNumResults() + j]).str()};
           lanes[l][p.dot->getResult(0)] =
               extractRow(scoreRows[l], offset, "f32", false);
         }
@@ -673,11 +699,14 @@ struct OrderedLowerer {
              {b.getNamedAttr("val_types", attrs)});
     }
     for (int64_t l = 0; l < batch; ++l) {
-      auto partial = outer->getResult(l);
-      lanes[l][loop.getResult(0)] = {partial, "f32"};
-      if (!isStaticMultipleOf(fn, loop.getUpperBound(), T)) {
+      auto partial = outer->getResults().slice(l * loop.getNumResults(),
+                                                loop.getNumResults());
+      for (auto [j, result] : llvm::enumerate(loop.getResults()))
+        lanes[l][result] = {partial[j],
+                            cast<StringAttr>(types[l * loop.getNumResults() + j]).str()};
+      if (!fromZero || !isStaticMultipleOf(fn, loop.getUpperBound(), T)) {
         intentdsl::cpu::FoldRemainder tail{
-            end.v, lanes[l].at(loop.getUpperBound()).v, {partial}};
+            end.v, limit.v, SmallVector<Value>(partial)};
         if (failed(lowerOp(*loop, 1, l, &tail)))
           return failure();
       }
@@ -1217,7 +1246,8 @@ struct OrderedLowerer {
     }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
         if (!fringe && separateScores && activeLanes == batch &&
-            loop == separateScores->dot->getParentOp())
+            loop == separateScores->dot->getParentOp() &&
+            operandsUniform(op, laneStart, activeLanes))
           return lowerSeparateScores(loop);
         if (!fringe && separatePanel && activeLanes == batch &&
             separatePanel->add->getBlock() == loop.getBody())
@@ -2545,6 +2575,23 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     if (op.getName().getStringRef() == "cpu.local_buffer") {
       localBufOp = &op;
       break;
+    }
+  }
+  if (!localBufOp && !rvv && batch > 1) {
+    auto projection = intentdsl::cpu::readProjectionOperands(space);
+    auto geom = space.getAttrOfType<DictionaryAttr>("cpu.vector_panel");
+    auto tile = geom ? geom.getAs<IntegerAttr>("token_tile") : IntegerAttr{};
+    if (projection.scores && tile && tile.getInt() > 0) {
+      auto &score = *projection.scores;
+      auto &qa = lowerer.axesMap.at(score.query->getOperand(0));
+      auto &ka = lowerer.axesMap.at(score.key->getOperand(0));
+      auto owner = qa[qa.size() - 2];
+      if (qa.back() == ka.back() && owner != ka[ka.size() - 2] &&
+          ka[ka.size() - 2] != ka.back() && owner != ka.back()) {
+        lowerer.separateScores = score;
+        lowerer.projectionTile = tile.getInt();
+        lowerer.projectionOwnerAxis = owner;
+      }
     }
   }
   if (localBufOp && !rvv && batch > 1) {
