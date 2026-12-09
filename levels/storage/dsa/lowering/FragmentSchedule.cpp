@@ -64,6 +64,7 @@ bool hasMembers(Operation *op) {
 struct Placement {
   func::FuncOp fn;
   Value members, scratch, scalar, slab;
+  DenseMap<Value, Value> privateRows;
   DenseMap<Operation *, SmallVector<int64_t>> widths;
 
   DenseI64ArrayAttr layout(Value view, StringRef name) const {
@@ -97,6 +98,16 @@ struct Placement {
       strides.push_back(number(b, loc, layoutStrides[axis]));
     }
     return address(b, loc, view, "external", coords, strides);
+  }
+
+  bool isLocal(Value view) const {
+    if (privateRows.contains(view))
+      return true;
+    if (auto space = dyn_cast_or_null<StringAttr>(
+            cast<MemRefType>(view.getType()).getMemorySpace()))
+      return space == "private";
+    func::FuncOp function = fn;
+    return slab && view == function.getArgument(0);
   }
 };
 
@@ -299,23 +310,34 @@ struct Carry : PlacedPattern<scf::ForOp> {
 };
 
 template <typename Access>
-struct SlabAccess : PlacedPattern<Access> {
+struct LocalAccess : PlacedPattern<Access> {
   using PlacedPattern<Access>::PlacedPattern;
   LogicalResult matchAndRewrite(Access op, typename Access::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
     Location loc = op.getLoc();
-    auto strides = this->placement.layout(op.getMemref(), "block.strides");
-    SmallVector<Value> indices, steps;
-    for (auto [index, step] : llvm::zip_equal(args.getIndices().drop_front(),
-                                             strides.asArrayRef().drop_front())) {
-      indices.push_back(asI64(b, loc, index));
-      steps.push_back(number(b, loc, step));
+    const auto &p = this->placement;
+    Value ptr = args.getMemref(), index;
+    if (Value row = p.privateRows.lookup(op.getMemref())) {
+      ptr = row;
+      index = asI64(b, loc, args.getIndices().back());
+    } else if (ptr.getType() == pointer(cast<MemRefType>(ptr.getType()).getElementType(),
+                                      "private")) {
+      index = asI64(b, loc, args.getIndices().front());
+    } else {
+      auto strides = p.layout(op.getMemref(), "block.strides");
+      SmallVector<Value> indices, steps;
+      for (auto [coord, step] : llvm::zip_equal(args.getIndices().drop_front(),
+                                               strides.asArrayRef().drop_front())) {
+        indices.push_back(asI64(b, loc, coord));
+        steps.push_back(number(b, loc, step));
+      }
+      ptr = address(b, loc, p.slab, "private", indices, steps);
+      index = number(b, loc, 0);
     }
-    Value ptr = address(b, loc, this->placement.slab, "private", indices, steps);
     if constexpr (std::is_same_v<Access, memref::LoadOp>)
-      b.template replaceOpWithNewOp<LoadElementOp>(op, op.getType(), ptr, number(b, loc, 0));
+      b.template replaceOpWithNewOp<LoadElementOp>(op, op.getType(), ptr, index);
     else
-      b.template replaceOpWithNewOp<StoreElementOp>(op, ptr, number(b, loc, 0), args.getValue());
+      b.template replaceOpWithNewOp<StoreElementOp>(op, ptr, index, args.getValue());
     return success();
   }
 };
@@ -326,11 +348,29 @@ LogicalResult materializeFragmentOwnerSchedule(
   auto &space = fn.front().front();
   auto supply = space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply");
   if ((supply.getValue() != OwnerSupplyMode::Direct &&
-       supply.getValue() != OwnerSupplyMode::Slab) ||
-      space.hasAttr("dsa.product_tile") || space.hasAttr("dsa.key_group") ||
+       supply.getValue() != OwnerSupplyMode::Slab &&
+       supply.getValue() != OwnerSupplyMode::Tickets) ||
+      space.hasAttr("dsa.product_tile") ||
       space.hasAttr("dsa.vector_pool") || space.hasAttr("dsa.stream_scratch"))
     return success();
 
+  auto group = space.getAttrOfType<DenseI64ArrayAttr>("dsa.key_group");
+  Operation *filter = nullptr;
+  if (group) {
+    auto filters = keyFilters(fn->getParentOp()->getRegion(0).front());
+    if (filters.size() != 1)
+      return space.emitError("expected one supplied key compaction");
+    filter = filters.front();
+    auto &body = filter->getRegion(0).front();
+    if (body.getNumArguments() != 6 || body.back().getNumOperands() != 1)
+      return filter->emitError("invalid key compaction signature");
+  }
+  std::optional<OwnerTicketBatch> tickets;
+  if (supply.getValue() == OwnerSupplyMode::Tickets) {
+    tickets = ownerTicketBatch(fn, profile);
+    if (!tickets)
+      return space.emitError("missing verified owner tickets");
+  }
   auto launch = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch");
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
   auto buffers = fn->getAttrOfType<DictionaryAttr>("dsa.buffers");
@@ -352,23 +392,47 @@ LogicalResult materializeFragmentOwnerSchedule(
                                   type.getDimSize(1));
   };
   Placement placement{fn, alloc("members"), alloc("pool_scratch"),
-                      alloc("pool_scratch"), alloc("slab"),
+                      alloc("pool_scratch"), alloc("slab"), DenseMap<Value, Value>{},
                       DenseMap<Operation *, SmallVector<int64_t>>{}};
+  Value keyBuffer, matching, counts, bases, reserved;
+  if (filter) {
+    keyBuffer = alloc("keys");
+    matching = alloc("matching_indices");
+    b.create<TransferOp>(loc, keyBuffer, fn.getArgument(group[0]),
+                         number(b, loc, group[1]), false);
+    b.create<FenceOp>(loc, FenceScope::Transfer);
+  }
+  if (tickets) {
+    keyBuffer = alloc("ticket_keys");
+    reserved = alloc("ticket_values");
+    counts = alloc("ticket_counts");
+    bases = alloc("ticket_bases");
+  }
   Type i64 = b.getI64Type();
   auto range = b.create<ParticipantRangeOp>(loc, i64, i64, i64, bool(span));
-  auto emitOwner = [&](OpBuilder &at, Value id) {
-    IRMapping mapping;
+  auto ownerCoordinates = [&](OpBuilder &at, Value id, IRMapping &mapping) {
     int64_t pitch = 1;
     for (unsigned i = axes.size(); i-- > 0;) {
       auto size = placement.layout(space.getOperand(i), "block.shape")[axes[i]];
       Value coord = id;
       if (pitch > 1)
-        coord = at.create<arith::DivUIOp>(loc, coord, number(at, loc, pitch));
-      coord = size == 1 ? number(at, loc, 0)
-                        : at.create<arith::RemUIOp>(loc, coord, number(at, loc, size)).getResult();
+        coord = llvm::isPowerOf2_64(pitch)
+                    ? at.create<arith::ShRUIOp>(
+                          loc, coord, number(at, loc, llvm::Log2_64(pitch))).getResult()
+                    : at.create<arith::DivSIOp>(loc, coord, number(at, loc, pitch)).getResult();
+      if (size == 1)
+        coord = number(at, loc, 0);
+      else
+        coord = llvm::isPowerOf2_64(size)
+                    ? at.create<arith::AndIOp>(loc, coord, number(at, loc, size - 1)).getResult()
+                    : at.create<arith::RemSIOp>(loc, coord, number(at, loc, size)).getResult();
       mapping.map(source.getArgument(i), asIndex(at, loc, coord));
       pitch *= size;
     }
+  };
+  auto emitOwner = [&](OpBuilder &at, Value id, Value ticketBase = {}) {
+    IRMapping mapping;
+    ownerCoordinates(at, id, mapping);
     Value global, elements;
     if (placement.slab) {
       Value view = fn.getArgument(0);
@@ -381,6 +445,21 @@ LogicalResult materializeFragmentOwnerSchedule(
     }
     for (Operation &op : source.without_terminator())
       at.clone(op, mapping);
+    if (tickets) {
+      auto replace = [&](Operation *source, Value buffer) {
+        Value result = mapping.lookup(source->getResult(0));
+        OpBuilder::InsertionGuard guard(at);
+        auto *site = result.getDefiningOp();
+        at.setInsertionPoint(site);
+        Value lane = asI64(at, loc, mapping.lookup(tickets->member));
+        lane = at.create<arith::AddIOp>(loc, ticketBase, lane);
+        Value value = at.create<LoadElementOp>(loc, result.getType(), buffer, lane);
+        result.replaceAllUsesWith(value);
+        site->erase();
+      };
+      replace(tickets->read, keyBuffer);
+      replace(tickets->fetch, reserved);
+    }
     if (placement.slab) {
       at.create<FenceOp>(loc, FenceScope::Compute);
       at.create<TransferOp>(loc, global, placement.slab, elements, false);
@@ -390,18 +469,70 @@ LogicalResult materializeFragmentOwnerSchedule(
       loc, asIndex(b, loc, range.getId()), asIndex(b, loc, range.getLimit()),
       asIndex(b, loc, range.getStride()), ValueRange{},
       [&](OpBuilder &at, Location loc, Value job, ValueRange) {
-        if (launch[1] == 1) {
+        if (filter) {
+          auto &body = filter->getRegion(0).front();
+          IRMapping map;
+          map.map(body.getArguments(), ValueRange{keyBuffer, matching,
+              asI64(at, loc, job), number(at, loc, group[1]), number(at, loc, 0),
+              number(at, loc, 1)});
+          for (Operation &op : body.without_terminator())
+            at.clone(op, map);
+          Value matches = asIndex(at, loc, map.lookup(body.back().getOperand(0)));
+          at.create<scf::ForOp>(
+              loc, at.create<arith::ConstantIndexOp>(loc, 0),
+              at.create<arith::ConstantIndexOp>(loc, group[2]),
+              at.create<arith::ConstantIndexOp>(loc, 1), ValueRange{},
+              [&](OpBuilder &inner, Location loc, Value col, ValueRange) {
+                IRMapping mapping;
+                mapping.map(source.getArguments(), ValueRange{job, col});
+                for (Operation &op : source.without_terminator()) {
+                  auto copy = inner.clone(op, mapping);
+                  copy->walk([&](scf::ForOp loop) {
+                    if (!loop->hasAttr("dsa.key_iteration"))
+                      return;
+                    loop.setUpperBound(matches);
+                    OpBuilder::InsertionGuard guard(inner);
+                    inner.setInsertionPointToStart(loop.getBody());
+                    Value index = asI64(inner, loc, loop.getInductionVar());
+                    Value row = inner.create<LoadElementOp>(
+                        loc, inner.getI32Type(), matching, index);
+                    auto actual = asIndex(inner, loc, row);
+                    loop.getInductionVar().replaceAllUsesExcept(actual,
+                                                                 index.getDefiningOp());
+                    loop->removeAttr("dsa.key_iteration");
+                  });
+                }
+                inner.create<scf::YieldOp>(loc);
+              });
+        } else if (launch[1] == 1 && !tickets) {
           emitOwner(at, asI64(at, loc, job));
         } else {
           Value count = number(at, loc, launch[1]);
           Value first = at.create<arith::MulIOp>(loc, asI64(at, loc, job), count);
           Value end = at.create<arith::AddIOp>(loc, first, count);
           end = at.create<arith::MinUIOp>(loc, end, number(at, loc, launch[0]));
+          Value width;
+          if (tickets) {
+            width = number(at, loc, tickets->width);
+            Value rows = at.create<arith::SubIOp>(loc, end, first);
+            Value live = at.create<arith::MulIOp>(loc, rows, width);
+            Value global = address(at, loc, tickets->keys, "external", first, width);
+            at.create<TransferOp>(loc, keyBuffer, global, live, false);
+            at.create<FenceOp>(loc, FenceScope::Transfer);
+            Value replay = at.create<arith::ConstantIntOp>(loc, 1, 1);
+            at.create<ReserveTicketBatchOp>(loc, tickets->counters, keyBuffer, counts,
+                bases, reserved, rows, width, width, number(at, loc, tickets->bins), replay);
+          }
           at.create<scf::ForOp>(
               loc, asIndex(at, loc, first), asIndex(at, loc, end),
               at.create<arith::ConstantIndexOp>(loc, 1), ValueRange{},
               [&](OpBuilder &inner, Location loc, Value owner, ValueRange) {
-                emitOwner(inner, asI64(inner, loc, owner));
+                Value ownerId = asI64(inner, loc, owner), ticketBase;
+                if (tickets) {
+                  Value row = inner.create<arith::SubIOp>(loc, ownerId, first);
+                  ticketBase = inner.create<arith::MulIOp>(loc, row, width);
+                }
+                emitOwner(inner, ownerId, ticketBase);
                 inner.create<scf::YieldOp>(loc);
               });
         }
@@ -429,15 +560,12 @@ LogicalResult materializeFragmentOwnerSchedule(
   });
   ConversionTarget target(*fn.getContext());
   target.markUnknownOpDynamicallyLegal([](Operation *op) { return !hasMembers(op); });
-  if (placement.slab) {
-    auto external = [&](Value view) { return view != fn.getArgument(0); };
-    target.addDynamicallyLegalOp<memref::LoadOp>([external](memref::LoadOp op) {
-      return external(op.getMemref());
-    });
-    target.addDynamicallyLegalOp<memref::StoreOp>([external](memref::StoreOp op) {
-      return external(op.getMemref());
-    });
-  }
+  target.addDynamicallyLegalOp<memref::LoadOp>([&](memref::LoadOp op) {
+    return !placement.isLocal(op.getMemref());
+  });
+  target.addDynamicallyLegalOp<memref::StoreOp>([&](memref::StoreOp op) {
+    return !placement.isLocal(op.getMemref());
+  });
   RewritePatternSet patterns(fn.getContext());
   patterns.add<Slice<OrderedSliceRead>, Slice<OrderedSliceWrite>, Splat, Sum, Extract,
                Carry, MapFragment<arith::AddFOp>, MapFragment<arith::SubFOp>,
@@ -448,12 +576,13 @@ LogicalResult materializeFragmentOwnerSchedule(
                MapFragment<math::LogOp>, MapFragment<math::Log2Op>,
                MapFragment<math::SqrtOp>, MapFragment<math::AbsFOp>>(
       converter, fn.getContext(), placement);
-  if (placement.slab)
-    patterns.add<SlabAccess<memref::LoadOp>, SlabAccess<memref::StoreOp>>(
-        converter, fn.getContext(), placement);
+  patterns.add<LocalAccess<memref::LoadOp>, LocalAccess<memref::StoreOp>>(
+      converter, fn.getContext(), placement);
   if (failed(applyFullConversion(schedule.getOperation(), target, std::move(patterns))))
     return failure();
   b.eraseOp(&space);
+  if (filter)
+    b.eraseOp(filter);
   return success();
 }
 } // namespace intentdsl::dsa
