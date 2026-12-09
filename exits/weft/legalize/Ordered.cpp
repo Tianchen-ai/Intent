@@ -140,7 +140,6 @@ struct OrderedLowerer {
   int64_t projectionTile = 0, projectionWidth = 0, projectionOwnerAxis = 0;
   int64_t scoreDepth = 0;
   int64_t projectionScratchBytes = 0;
-  DenseMap<Value,Value> atomicOrigins;
   bool isRvv = false;
 
 
@@ -2038,17 +2037,10 @@ struct OrderedLowerer {
         return success();
       }
 
-      if (auto store = dyn_cast<memref::StoreOp>(op)) {
-        for (int64_t l = laneStart; l < laneStart + activeLanes; ++l) {
-          TaskTerm val = lanes[l].at(store.getValue());
-          TaskTerm sl =
-              sliceView(l, store.getMemref(), store.getIndices(), -1, false);
-          if (store->hasAttr("cpu.in_bounds"))
-            sl.v.getDefiningOp()->setAttr("weft_host.in_bounds", b.getUnitAttr());
-          makeOp(b, loc, "task_commit", {val.v, sl.v}, {},
-                 {b.getNamedAttr("val_type", b.getStringAttr(val.type)),
-                  b.getNamedAttr("slice_type", b.getStringAttr(sl.type))});
-        }
+      if (isa<memref::StoreOp>(op)) {
+        for (int64_t l = laneStart; l < laneStart + activeLanes; ++l)
+          if (failed(cloneLocal(op, l)))
+            return failure();
         return success();
       }
 
@@ -2068,7 +2060,7 @@ struct OrderedLowerer {
         int64_t l = laneStart + stepIdx;
         auto val = [&](unsigned i) { return lanes[l].at(op.getOperand(i)); };
         TaskTerm res;
-        if (dialect == "vector") {
+        if (dialect == "vector" || isa<memref::LoadOp>(op) || kind == "owner_atomic") {
           if (failed(cloneLocal(op, l)))
             return failure();
           if (emitOnce)
@@ -2105,35 +2097,6 @@ struct OrderedLowerer {
                       b.getNamedAttr("val_type", b.getStringAttr("f32"))})
                   ->getResult(0);
           res = {v, "f32"};
-        } else if(kind=="owner_atomic"){
-          intentdsl::cpu::OwnerAtomicAccess atomic(op);
-          Value base = atomic.base;
-          TaskTerm offset=lit("0","si64");
-          for (auto [i, coord] : llvm::enumerate(atomic.indices)) {
-            auto stride=lit(std::to_string(dimOf(base,"cpu.strides",i)),"si64");
-            offset = bin(
-                "add", offset,
-                bin("mul", castOp(lanes[l].at(coord), "si64"), stride, "si64"),
-                "si64");
-          }
-          auto k = atomic.kind;
-          bool cas=k=="compare_exchange";
-          auto zero=lit("0","si32");
-          auto update = k == "load" ? zero : lanes[l].at(atomic.data.back()),
-               compare = cas ? lanes[l].at(atomic.data.front()) : zero;
-          auto *call = makeOp(
-              b, loc, "task_ptr_atomic",
-              {atomicOrigins.at(base), offset.v, lit("true", "i1").v, update.v,
-               compare.v},
-              {b.getIndexType()},
-              {b.getNamedAttr("kind", b.getStringAttr(cas               ? "cas"
-                                                      : k == "exchange" ? "xchg"
-                                                                        : k)),
-               b.getNamedAttr("ordering", atomic.ordering)});
-          res = {call->getResult(0), "si32"};
-        } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
-          res = sliceView(l, load.getMemref(), load.getIndices(), -1, true,
-                          scalarType(load.getType()));
         } else if (auto d = dyn_cast<memref::DimOp>(op)) {
           res = idx(dimOf(d.getSource(), "cpu.shape", *d.getConstantIndex()));
         } else if (auto c = dyn_cast<arith::ConstantOp>(op)) {
@@ -3015,7 +2978,7 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
 
   b.setInsertionPointToEnd(&tkBb);
   for(auto [i,view]:llvm::enumerate(fn.getArguments()))if(atomicViews.contains(view)){
-    auto base=tkBb.getArgument(i);lowerer.atomicOrigins[view]=base;
+    auto base=tkBb.getArgument(i);
     SmallVector<Value> args{base};
     for(auto attr:{"cpu.shape","cpu.strides"}){
       for(int64_t n:fn.getArgAttrOfType<DenseI64ArrayAttr>(i,attr).asArrayRef())args.push_back(lowerer.idx(n).v);

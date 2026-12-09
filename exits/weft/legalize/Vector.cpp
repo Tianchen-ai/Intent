@@ -1,14 +1,16 @@
 #include "../ir/WeftTypes.h"
 #include "Ordered.h"
 #include "compilerinfra/Assembly.h"
-#include "mlir/Transforms/DialectConversion.h"
 #include "intentdsl/levels/execution/cpu/ir/NativeVectors.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
 #include "mlir/Dialect/Vector/Transforms/VectorRewritePatterns.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "Dialect.h.inc"
 #define GET_OP_CLASSES
@@ -88,6 +90,17 @@ struct Reconcile : OpRewritePattern<UnrealizedConversionCastOp> {
     if (inner && inner->getNumOperands() == 1 &&
         inner.getInputs().front().getType() == op.getResult(0).getType()) {
       rw.replaceOp(op, inner.getInputs());
+      return success();
+    }
+    auto input = dyn_cast<IntegerType>(op.getInputs().front().getType());
+    auto output = dyn_cast<IntegerType>(op.getResult(0).getType());
+    if (input && output && input.getWidth() == output.getWidth() &&
+        (input.isSignless() || output.isSignless())) {
+      // Both signed and signless carriers spell the same signed Weft type.
+      if (!input.isUnsigned() && !output.isUnsigned())
+        rw.replaceOp(op, op.getInputs());
+      else
+        rw.replaceOpWithNewOp<TaskCastOp>(op, output, op.getInputs().front(), "cast");
       return success();
     }
     return failure();
@@ -446,6 +459,78 @@ Value slice(OpBuilder &b, Location loc, Value view, ValueRange indices,
   return b.create<TaskSliceOp>(loc, admit ? type : sliceType, operands,
                               b.getArrayAttr(selectors), sliceType, admit);
 }
+
+// Owner projection keeps the source operand types until host-access
+// legalization. Open the bridge to the already materialized ABI view.
+Value physicalOperand(Value value) {
+  auto bridge = value.getDefiningOp<UnrealizedConversionCastOp>();
+  return bridge && bridge.getInputs().size() == 1 ? bridge.getInputs().front() : value;
+}
+
+template <typename Op>
+struct ScalarAccess : OpRewritePattern<Op> {
+  using OpRewritePattern<Op>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(Op op, PatternRewriter &rw) const override {
+    Value view = physicalOperand(op.getMemref());
+    auto type = dyn_cast<WeftType>(view.getType());
+    if (!type || type.getKind() != WeftTypeKind::View)
+      return rw.notifyMatchFailure(op, "ABI view is not materialized");
+    auto loc = op.getLoc();
+    SmallVector<Value> indices(op.getIndices());
+    if (indices.empty())
+      indices.push_back(constant(rw, loc, 0));
+    if (indices.size() != type.getDims().size())
+      return rw.notifyMatchFailure(op, "ABI view rank does not match the access");
+    if constexpr (std::is_same_v<Op, memref::LoadOp>) {
+      Type source = op.getType();
+      Type element = parseWeftScalar(rw.getContext(), formatWeftScalar(source));
+      Value loaded = slice(rw, loc, view, indices, false, element, true);
+      rw.replaceOp(op, castBetween(rw, loc, source, loaded));
+    } else {
+      Value target = slice(rw, loc, view, indices, false, Type{}, false);
+      if (op->hasAttr("cpu.in_bounds"))
+        target.getDefiningOp()->setAttr("weft_host.in_bounds", rw.getUnitAttr());
+      rw.create<TaskCommitOp>(loc, physicalOperand(op.getValue()), target);
+      rw.eraseOp(op);
+    }
+    return success();
+  }
+};
+
+struct ScalarAtomic : RewritePattern {
+  explicit ScalarAtomic(MLIRContext *ctx)
+      : RewritePattern("cpu.owner_atomic", 1, ctx) {}
+
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rw) const override {
+    intentdsl::cpu::OwnerAtomicAccess atomic(*op);
+    auto view = physicalOperand(atomic.base).getDefiningOp<TaskBindAtomicView>();
+    if (!view || view.getExtentsAndStrides().size() != 2 * atomic.indices.size())
+      return rw.notifyMatchFailure(op, "atomic view has no materialized pointer and strides");
+    auto loc = op->getLoc();
+    auto si64 = IntegerType::get(rw.getContext(), 64, IntegerType::Signed);
+    auto si32 = IntegerType::get(rw.getContext(), 32, IntegerType::Signed);
+    auto asOffset = [&](Value value) {
+      return rw.create<TaskCastOp>(loc, si64, value, "cast").getResult();
+    };
+    Value offset = rw.create<TaskConstOp>(loc, si64, rw.getIntegerAttr(si64, 0));
+    auto strides = view.getExtentsAndStrides().drop_front(atomic.indices.size());
+    for (auto [coord, stride] : llvm::zip_equal(atomic.indices, strides))
+      offset = binary(rw, loc, "add", offset,
+                      binary(rw, loc, "mul", asOffset(coord), asOffset(stride)));
+    Value zero = rw.create<TaskConstOp>(loc, si32, rw.getIntegerAttr(si32, 0));
+    Value active = rw.create<TaskConstOp>(loc, rw.getI1Type(), rw.getBoolAttr(true));
+    bool cas = atomic.kind == "compare_exchange";
+    Value update = atomic.kind == "load" ? zero : physicalOperand(atomic.data.back());
+    Value expected = cas ? physicalOperand(atomic.data.front()) : zero;
+    StringRef kind = cas ? "cas" : atomic.kind == "exchange" ? "xchg" : atomic.kind;
+    Value result = rw.create<TaskPtrAtomic>(loc, si32, view.getPtr(), offset, active,
+                                             update, expected, kind,
+                                             cast<StringAttr>(atomic.ordering).getValue());
+    rw.replaceOp(op, castBetween(rw, loc, op->getResult(0).getType(), result));
+    return success();
+  }
+};
 
 template <typename Op>
 struct Transfer : OpRewritePattern<Op> {
@@ -1038,6 +1123,19 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
 void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
   gate.illegalDialects.insert(vector::VectorDialect::getDialectNamespace().str());
   gate.illegalOps.insert(UnrealizedConversionCastOp::getOperationName().str());
+  std::vector<std::string> memory{
+      memref::LoadOp::getOperationName().str(), memref::StoreOp::getOperationName().str(),
+      "cpu.owner_atomic"};
+  gate.illegalOps.insert(memory.begin(), memory.end());
+  unit.patterns.push_back(
+      {{"scalar-memory", "weft@realized", compilerinfra::PatternKind::Rewrite,
+        std::move(memory),
+        [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &) {
+          patterns.add<ScalarAccess<memref::LoadOp>, ScalarAccess<memref::StoreOp>,
+                       ScalarAtomic>(patterns.getContext());
+        }, true, {},
+        [](DialectRegistry &r) { r.insert<WeftHostDialect, memref::MemRefDialect>(); }},
+       COMPILERINFRA_SOURCE});
   gate.dynamicOps.emplace(TaskSliceOp::getOperationName().str(),
                           [](Operation *op, const compilerinfra::TargetProfile &) {
                             return !op->hasAttr("weft_host.in_bounds");
