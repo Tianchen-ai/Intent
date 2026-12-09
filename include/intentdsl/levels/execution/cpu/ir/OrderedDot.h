@@ -53,6 +53,11 @@ struct OrderedDotPanel {
 bool preferOutputVectorizedDot(const OrderedDotPanel &, const RowMachine &,
                                int64_t rows, int64_t outputs);
 
+int64_t orderedRegisterUse(const RowMachine &, int64_t rows,
+                           int64_t scores, int64_t values, bool widen);
+int64_t orderedRegisterValueWidth(const RowMachine &, int64_t rows,
+                                  int64_t scores, int64_t columns, bool widen);
+
 inline std::optional<OrderedDotPanel> orderedDotPanel(mlir::Operation &space,
                                                       const CallFacts &facts,
                                                       int64_t axis,

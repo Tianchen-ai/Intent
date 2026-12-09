@@ -710,8 +710,41 @@ struct OrderedLowerer {
     return ScoreWindowStrip{peak, record, {pointwise.begin(), pointwise.end()}};
   }
 
-  // Strip-mine the score dot; the original loop still applies the author's
-  // mask, bias, maximum and private-window stores in their original order.
+  TaskTerm onlineOutputOffsets(int64_t row, int64_t columns, int64_t offset,
+                               int64_t width, int64_t axis) {
+    auto positions = stripOffsets(width, axis);
+    return bin("add", positions,
+               lit(std::to_string(row * columns + offset), "si64"), positions.type);
+  }
+
+  TaskTerm onlineOutputOffsets(int64_t row, int64_t columns, TaskTerm offset,
+                               int64_t width, int64_t axis) {
+    auto positions = onlineOutputOffsets(row, columns, 0, width, axis);
+    return bin("add", positions, castOp(offset, "si64"), positions.type);
+  }
+
+  void storeOnlineOutput(Value storage, TaskTerm positions, TaskTerm value,
+                         int64_t width, int64_t axis) {
+    auto mask = newVec(lit("true", "i1"), panelType("i1", {width}, {axis}));
+    makeOp(b, loc, "task_ptr_store", {storage, positions.v, mask.v, value.v},
+           {}, {b.getNamedAttr("ptr_type", b.getStringAttr("!weft_kernel.pointer<f32>")),
+                b.getNamedAttr("val_type", b.getStringAttr(value.type))});
+  }
+
+  TaskTerm loadOnlineOutput(Value storage, TaskTerm positions,
+                            int64_t width, int64_t axis) {
+    auto type = panelType("f32", {width}, {axis});
+    auto mask = newVec(lit("true", "i1"), panelType("i1", {width}, {axis}));
+    auto zeros = newVec(lit("0.0", "f32"), type);
+    auto *load = makeOp(
+        b, loc, "task_ptr_load", {storage, positions.v, mask.v, zeros.v},
+        {b.getIndexType()},
+        {b.getNamedAttr("ptr_type", b.getStringAttr("!weft_kernel.pointer<f32>")),
+         b.getNamedAttr("val_type", b.getStringAttr(type))});
+    return {load->getResult(0), type};
+  }
+
+  // Strip-mine the score dot while preserving the author's pointwise fold.
   LogicalResult lowerSeparateScores(scf::ForOp loop) {
     auto &p = *separateScores;
     BackwardSliceOptions options;
@@ -777,10 +810,26 @@ struct OrderedLowerer {
     auto window = loop.getNumResults() == 1
                       ? scoreWindowStrip(loop, p.dot->getResult(0)) : std::nullopt;
     auto online = onlineValueStrip(loop, p);
+    Value outputStorage;
+    int64_t outputAxis = 0;
+    auto geometry = space.getAttrOfType<DictionaryAttr>("cpu.vector_panel");
+    if (online && geometry && geometry.contains("buffer_values")) {
+      int64_t columns = online->columns;
+      outputAxis = axesMap.at(online->values->getOperand(0)).back();
+      auto pointer = intentdsl::wefthost::WeftType::getPointer(b.getContext(), b.getF32Type());
+      outputStorage = b.create<intentdsl::wefthost::TaskLocalAllocOp>(
+          loc, pointer, b.getI64IntegerAttr(batch * columns), b.getI64IntegerAttr(64));
+      for (int64_t l = 0; l < batch; ++l)
+        storeOnlineOutput(outputStorage,
+                          onlineOutputOffsets(l, columns, 0, columns, outputAxis),
+                          lanes[l].at(loop.getInitArgs()[2]), columns, outputAxis);
+    }
     SmallVector<Value> args{begin.v, end.v, tile.v};
     SmallVector<Attribute> types;
     for (auto &lane : lanes) {
-      for (Value init : loop.getInitArgs()) {
+      for (auto [i, init] : llvm::enumerate(loop.getInitArgs())) {
+        if (outputStorage && i == 2)
+          continue;
         auto term = lane.at(init);
         args.push_back(term.v);
         types.push_back(b.getStringAttr(term.type));
@@ -820,16 +869,22 @@ struct OrderedLowerer {
         scores = contractStrip(q, keys, acc, true, flags, engine, vectorOuterProduct);
       }
       SmallVector<Value> prior;
-      for (size_t i = 0; i < types.size(); ++i)
-        prior.push_back(bb.addArgument(b.getIndexType(), loc));
+      for (int64_t l = 0; l < batch; ++l)
+        for (unsigned i = 0; i < loop.getNumResults(); ++i)
+          prior.push_back(outputStorage && i == 2
+                              ? Value()
+                              : bb.addArgument(b.getIndexType(), loc));
       for (int64_t l = 0; l < batch; ++l) {
         scoreRows.push_back(extractRow(scores, idx(l), rowTy, true));
       }
       SmallVector<Value> next;
       if (online) {
         if (failed(lowerOnlineValueStrip(loop, *online, p.dot->getResult(0),
-                                         start, keyAxes[0], prior, next)))
+                                         start, keyAxes[0], prior, next,
+                                         outputStorage)))
           return failure();
+        if (outputStorage)
+          llvm::erase(next, Value());
       } else if (window) {
         auto offsets = stripOffsets(T, keyAxes[0]);
         auto tokens = bin("add", castOp(start, "si64"), offsets, offsets.type);
@@ -871,15 +926,25 @@ struct OrderedLowerer {
       makeOp(b, loc, "task_yield", next, {},
              {b.getNamedAttr("val_types", attrs)});
     }
+    unsigned carry = 0;
     for (int64_t l = 0; l < batch; ++l) {
-      auto partial = outer->getResults().slice(l * loop.getNumResults(),
-                                                loop.getNumResults());
-      for (auto [j, result] : llvm::enumerate(loop.getResults()))
-        lanes[l][result] = {partial[j],
-                            cast<StringAttr>(types[l * loop.getNumResults() + j]).str()};
+      SmallVector<Value> partial;
+      for (auto [j, result] : llvm::enumerate(loop.getResults())) {
+        TaskTerm term;
+        if (outputStorage && j == 2) {
+          int64_t columns = online->columns;
+          term = loadOnlineOutput(outputStorage,
+                                 onlineOutputOffsets(l, columns, 0, columns, outputAxis),
+                                 columns, outputAxis);
+        } else {
+          term = {outer->getResult(carry), cast<StringAttr>(types[carry]).str()};
+          ++carry;
+        }
+        lanes[l][result] = term;
+        partial.push_back(term.v);
+      }
       if (!fromZero || !isStaticMultipleOf(fn, loop.getUpperBound(), T)) {
-        intentdsl::cpu::FoldRemainder tail{
-            end.v, limit.v, SmallVector<Value>(partial)};
+        intentdsl::cpu::FoldRemainder tail{end.v, limit.v, partial};
         if (failed(lowerOp(*loop, 1, l, &tail)))
           return failure();
       }
@@ -974,7 +1039,8 @@ struct OrderedLowerer {
 
   LogicalResult lowerOnlineValueStrip(scf::ForOp loop, const OnlineValueStrip &strip,
                                       Value dot, TaskTerm start, int64_t token,
-                                      ArrayRef<Value> prior, SmallVectorImpl<Value> &next) {
+                                      ArrayRef<Value> prior, SmallVectorImpl<Value> &next,
+                                      Value outputStorage) {
     using namespace intentdsl::wefthost;
     auto view = strip.values->getOperand(0);
     int64_t rank = cast<MemRefType>(view.getType()).getRank();
@@ -999,7 +1065,7 @@ struct OrderedLowerer {
     };
 
     auto args = loop.getRegionIterArgs();
-    SmallVector<TaskTerm> scaledRows;
+    SmallVector<TaskTerm> alphas, scaledRows;
     for (int64_t lane = 0; lane < batch; ++lane) {
       auto &terms = lanes[lane];
       for (auto [i, arg] : llvm::enumerate(args))
@@ -1015,6 +1081,7 @@ struct OrderedLowerer {
         if (failed(lowerOp(*op, 1, lane)))
           return failure();
       auto alpha = terms.at(strip.alpha);
+      alphas.push_back(alpha);
       SmallVector<Value, 3> outputs{strip.mass, strip.weight};
       if (strip.seen)
         outputs.push_back(strip.seen);
@@ -1022,7 +1089,8 @@ struct OrderedLowerer {
                                           outputs);
       // The prior numerator is scaled once. The weights in the contraction
       // all use this strip's final center, and preserve the author's cast.
-      scaledRows.push_back(bin("mul", terms.at(args[2]), alpha, terms.at(args[2]).type));
+      if (!outputStorage)
+        scaledRows.push_back(bin("mul", terms.at(args[2]), alpha, terms.at(args[2]).type));
       weights = insert(weights, weighted.at(strip.weight), lane);
       auto mass = bin("mul", terms.at(args[1]), alpha, "f32");
       auto add = reduceOp(weighted.at(strip.mass), "add", 0, "f32");
@@ -1048,18 +1116,46 @@ struct OrderedLowerer {
         auto type = cast<WeftType>(parseWeftType(b.getContext(), row.type));
         row = reshape(row, rowTilesTy, type.getAxes());
       }
-    for (int64_t t = 0; t < tiles; ++t) {
+    auto applyTile = [&](TaskTerm firstColumn, int64_t tile) {
       auto output = newVec(lit("0.0", "f32"), outputTy);
       for (int64_t lane = 0; lane < batch; ++lane) {
-        auto row = tiles == 1 ? rows[lane] : extractRow(rows[lane], idx(t), rowTy, true);
+        TaskTerm row;
+        if (outputStorage) {
+          auto positions = onlineOutputOffsets(lane, columns, firstColumn, width, column);
+          row = loadOnlineOutput(outputStorage, positions, width, column);
+          row = bin("mul", row, alphas[lane], row.type);
+        } else {
+          row = tiles == 1 ? rows[lane] : extractRow(rows[lane], idx(tile), rowTy, true);
+        }
         output = insert(output, row, lane);
       }
-      auto values = subview2D(slice, start.v, idx(t * width).v, tokens, width, true, valueTy);
+      auto values = subview2D(slice, start.v, firstColumn.v, tokens, width, true, valueTy);
       auto partial = contractValueStrip(weights, values, output, strip.add, {}, true);
       for (int64_t lane = 0; lane < batch; ++lane) {
         auto row = extractRow(partial, idx(lane), rowTy, true);
-        rows[lane] = tiles == 1 ? row : insert(rows[lane], row, t);
+        if (outputStorage)
+          storeOnlineOutput(outputStorage,
+                            onlineOutputOffsets(lane, columns, firstColumn, width, column),
+                            row, width, column);
+        else
+          rows[lane] = tiles == 1 ? row : insert(rows[lane], row, tile);
       }
+    };
+    if (outputStorage) {
+      // Keep the weights outside the Dv loop so the native contraction can
+      // share their packed storage across all value panels of this strip.
+      auto *columnLoop = makeOp(
+          b, loc, "task_for", {idx(0).v, idx(columns).v, idx(width).v}, {},
+          {b.getNamedAttr("iter_types", b.getArrayAttr({}))}, 1);
+      auto &body = columnLoop->getRegion(0).emplaceBlock();
+      auto firstColumn = body.addArgument(b.getIndexType(), loc);
+      OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPointToStart(&body);
+      applyTile({firstColumn, "index"}, 0);
+      makeOp(b, loc, "task_yield");
+    } else {
+      for (int64_t tile = 0; tile < tiles; ++tile)
+        applyTile(idx(tile * width), tile);
     }
     for (auto [lane, row] : llvm::enumerate(rows)) {
       auto &type = scaledRows[lane].type;

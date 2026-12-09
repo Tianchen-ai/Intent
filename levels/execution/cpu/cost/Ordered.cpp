@@ -8,8 +8,34 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include <numeric>
 
 namespace intentdsl::cpu {
+int64_t orderedRegisterUse(const RowMachine &machine, int64_t rows,
+                           int64_t scores, int64_t values, bool widen) {
+  int64_t lanes = std::max<int64_t>(1, machine.vectorBits / 32);
+  // Keep registers available for the broadcast, the two input packets,
+  // widening inputs, and mask/pointwise intermediates.
+  int64_t temporary = 1 + 2 + (widen ? 2 : 0) + 3;
+  return rows * (llvm::divideCeil(scores, lanes) +
+                 llvm::divideCeil(values, lanes)) +
+         temporary;
+}
+
+int64_t orderedRegisterValueWidth(const RowMachine &machine, int64_t rows,
+                                  int64_t scores, int64_t columns, bool widen) {
+  if (!rows || !columns || !machine.ownerRegisters ||
+      orderedRegisterUse(machine, rows, scores, columns, widen) <=
+          machine.ownerRegisters)
+    return columns;
+  int64_t lanes = std::max<int64_t>(1, machine.vectorBits / 32);
+  int64_t free = machine.ownerRegisters -
+                 orderedRegisterUse(machine, rows, scores, 0, widen);
+  int64_t packets = llvm::bit_floor(uint64_t(std::max<int64_t>(1, free / rows)));
+  int64_t width = std::gcd(columns, packets * lanes);
+  return width >= lanes ? width : columns;
+}
+
 bool preferOutputVectorizedDot(const OrderedDotPanel &panel,
                                const RowMachine &machine, int64_t rows,
                                int64_t outputs) {
@@ -17,7 +43,8 @@ bool preferOutputVectorizedDot(const OrderedDotPanel &panel,
   if (lanes <= 1 || outputs < lanes || outputs > panel.tokens)
     return false;
   int64_t resultVectors = llvm::divideCeil(outputs, lanes);
-  if (rows * resultVectors + 2 > machine.ownerRegisters)
+  if (orderedRegisterUse(machine, rows, outputs, 0, !panel.element.isF32()) >
+      machine.ownerRegisters)
     return false;
   int64_t inputVectors = llvm::divideCeil(panel.depth, lanes);
   auto reduce = llvm::Log2_64_Ceil(lanes);
@@ -108,7 +135,7 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
 } // namespace
 void ownerCost(Unit &u) {
   u.costModels.push_back(
-      {{"ordered-tasks", u.qualify("ordered-owners"), "14",
+      {{"ordered-tasks", u.qualify("ordered-owners"), "16",
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -190,14 +217,14 @@ void ownerCost(Unit &u) {
                            cache.getAs<mlir::IntegerAttr>("window").getInt() >=
                                panel->keys));
             auto dot = shared ? intentdsl::cpu::orderedDotPanel(
-                                    *o, *f, shared->axis, rm->packedOwners)
+                                    *o, *f, shared->axis, rm->packedOwners,
+                                    /*requiresFtz=*/false)
                               : std::nullopt;
-            auto value = dot ? intentdsl::cpu::orderedValuePanel(*o, *f, *dot)
+            auto value = dot ? intentdsl::cpu::orderedValuePanel(
+                                   *o, *f, *dot, /*requiresFtz=*/false)
                              : std::nullopt;
             auto fn = o->getParentOfType<mlir::func::FuncOp>();
-            // Keep the existing comparison between BRGEMM and its fallback
-            // for targets with design-time matrix throughput facts.
-            bool online = !rm->orderedMatrixOwners && value && !value->separate &&
+            bool online = value && !value->separate && !(cache && cache.get("engine")) &&
                           batch <= rm->packedOwners && shared->extent % batch == 0 &&
                           fn->getAttrOfType<mlir::StringAttr>("kir.normalization") ==
                               "online-eligible";
@@ -209,25 +236,32 @@ void ownerCost(Unit &u) {
               scoreSpan = meanKeySpan(*panel, owner, shared->extent, batch, 1,
                                       /*upperBoundOnly=*/true);
               e.terms["online_score_span_upper_estimate"] = {scoreSpan, "count"};
-              // Masked value products still execute. Price the rescaling of
-              // the mass and each carried value once per authored key.
-              double rescale = double(n) * panel->keys * (1. + value->columns);
+              // The streamed outer product rescales once per score strip.
+              // A scalar-key traversal rescales at each authored step.
+              auto strip = rm->panelRowSweeps && tile > 0 ? tile : int64_t(1);
+              auto strips = std::ceil(scoreSpan / strip);
+              double rescale = double(n) * strips * (1. + value->columns);
               e.terms["online_rescale_work"] = {rescale, "FLOP"};
               *e.timeNs += rescale / rateVal;
-              // A downstream row sweep can already place wide carries in
-              // private scratch. Their live width alone does not predict an
-              // extra spill on each iteration.
-              if (!rm->panelRowSweeps && rm->vectorBits > 0 &&
-                  rm->ownerRegisters > 0) {
+              if (rm->vectorBits > 0 && rm->ownerRegisters > 0) {
                 auto lanes = std::max<int64_t>(1, rm->vectorBits / 32);
-                auto carry = batch * llvm::divideCeil(value->columns, lanes);
-                // Reserve two vector operands for the contraction and rescale.
-                auto spilled = std::max<int64_t>(0, carry + 2 - rm->ownerRegisters);
-                double bytes = 2. * sizeof(float) * lanes * spilled *
-                               n / batch * panel->keys;
+                auto widen = !dot->element.isF32();
+                auto width = intentdsl::cpu::orderedRegisterValueWidth(
+                    *rm, batch, strip, value->columns, widen);
+                bool buffered = rm->panelRowSweeps && width < value->columns &&
+                    batch * value->columns * int64_t(sizeof(float)) <=
+                        std::min(rm->ownerStackBytes, rm->l1CacheBytes);
+                auto live = intentdsl::cpu::orderedRegisterUse(
+                    *rm, batch, strip, buffered ? width : value->columns, widen);
+                auto overflow = std::max<int64_t>(0, live - rm->ownerRegisters);
+                double bytes = 2. * sizeof(float) * double(n) *
+                               (buffered ? value->columns * strips : 0);
+                bytes += 2. * sizeof(float) * lanes * overflow *
+                         double(n) / batch * scoreSpan;
                 auto privateBw = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns")
                                      .value_or(bwVal);
-                e.terms["online_carry_spill_bytes"] = {bytes, "B"};
+                e.terms["online_carry_registers"] = {double(live), "count"};
+                e.terms["online_private_carry_bytes"] = {bytes, "B"};
                 *e.timeNs += bytes / privateBw;
               }
             }
@@ -266,8 +300,8 @@ void ownerCost(Unit &u) {
             }
             if (shared) {
               if (value) {
-                double valueFlop =
-                    2. * n * (online ? panel->keys : keySpan) * value->columns;
+                double valueSpan = online ? scoreSpan : keySpan;
+                double valueFlop = 2. * n * valueSpan * value->columns;
                 e.terms["value_contraction_work"] = {valueFlop, "FLOP"};
                 bool matrixPV = cache && cache.contains("value_width");
                 *e.timeNs +=
@@ -295,6 +329,25 @@ void ownerCost(Unit &u) {
                 double panelTokens = tokens;
                 double packedElements = panels * panelTokens * panel->depth;
                 double scalarRate = rateVal / (rm->vectorBits / 32);
+                if (vectorFma && rm->ownerRegisters) {
+                  auto lanes = rm->vectorBits / 32;
+                  auto available = rm->ownerRegisters -
+                      intentdsl::cpu::orderedRegisterUse(
+                          *rm, 0, 0, 0, !dot->element.isF32());
+                  auto repeatedRightBytes = [&](int64_t reduced, int64_t outputs) {
+                    auto packets = llvm::divideCeil(outputs, lanes);
+                    auto rows = std::max<int64_t>(1, available / packets);
+                    auto reloads = llvm::divideCeil(batch, rows) - 1;
+                    return panels * reduced * outputs * operandBytes * reloads;
+                  };
+                  double bytes = repeatedRightBytes(panel->depth, tokens);
+                  if (auto cols = cache.getAs<mlir::IntegerAttr>("value_width"))
+                    bytes += repeatedRightBytes(tokens, cols.getInt());
+                  auto privateBw = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns")
+                                       .value_or(bwVal);
+                  e.terms["brgemm_simd_rhs_reloads"] = {bytes, "B"};
+                  *e.timeNs += bytes / privateBw;
+                }
                 auto packingWork = [&](mlir::Operation *read, bool transpose,
                                        double repeated, double &privateBytes) {
                   if (!value || !cache.contains("value_width"))

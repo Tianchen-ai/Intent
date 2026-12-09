@@ -481,7 +481,7 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
     auto panel =
         repeat ? intentdsl::cpu::selectOrderedDot(*op, p, reuse->axis, maximum)
                : std::nullopt;
-    auto vectorDot = machine.repeatedScoreOwners
+    auto vectorDot = score && machine.ownerRegisters
                          ? intentdsl::cpu::orderedDotPanel(*op, facts, reuse->axis, maximum, false)
                          : std::nullopt;
     auto vectorValue = vectorDot ? intentdsl::cpu::orderedValuePanel(*op, facts, *vectorDot, false)
@@ -506,7 +506,17 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
             {b.getNamedAttr("grain", b.getI64IntegerAttr(grain)),
              b.getNamedAttr("inner", b.getI64IntegerAttr(reuse->axis)),
              b.getNamedAttr("batch", b.getI64IntegerAttr(batch))});
-        if (batch <= machine.packedOwners)
+        bool softwareFits = true;
+        if (vectorValue && !vectorValue->separate && machine.orderedDotTokens) {
+          auto scores = machine.orderedDotTokens;
+          auto widen = !vectorDot->element.isF32();
+          auto width = intentdsl::cpu::orderedRegisterValueWidth(
+              machine, batch, scores, vectorValue->columns, widen);
+          softwareFits = intentdsl::cpu::orderedRegisterUse(
+                             machine, batch, scores, width, widen) <=
+                         machine.ownerRegisters;
+        }
+        if (batch <= machine.packedOwners && softwareFits)
           cs.push_back({id, "shared-interval-owners", d, {"exclusive-output"}});
         if (repeat) {
           NamedAttrList row(d);
@@ -524,7 +534,7 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
               continue;
           }
           row.set("window", b.getI64IntegerAttr(slots));
-          if (!matrixOnly)
+          if (!matrixOnly && softwareFits)
             cs.push_back({id + "-scores",
                           "shared-interval-owners",
                           row.getDictionary(b.getContext()),

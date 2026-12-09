@@ -26,16 +26,17 @@ orderedGeometry(mlir::Operation &space, const compilerinfra::TargetProfile &p) {
       columns =
           std::max(columns, (*dims)[axis.getInt()].getAsInteger().value_or(0));
   });
-  int64_t lanes = machine->vectorBits / 32;
-  int64_t width = columns;
-  if (auto pv = space.getAttrOfType<IntegerAttr>("cpu.value_width"))
-    width = pv.getInt();
-  else if (rows % 4 == 0 && columns > lanes && columns % lanes == 0 &&
-           rows * columns >= machine->ownerRegisters * lanes) {
-    // Leave registers for the two score operands and reductions.
-    int64_t registers = machine->ownerRegisters / 2;
-    width = std::gcd(columns, lanes * std::max<int64_t>(1, registers / rows));
-  }
+  auto inner = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
+  auto dot = inner ? orderedDotPanel(space, *facts, inner.getInt(), rows,
+                                     /*requiresFtz=*/false, /*allowClamped=*/true)
+                   : std::nullopt;
+  auto pv = space.getAttrOfType<IntegerAttr>("cpu.value_width");
+  auto widthFor = [&](int64_t scoreWidth) {
+    return pv ? pv.getInt()
+              : orderedRegisterValueWidth(*machine, rows, scoreWidth, columns,
+                                          dot && !dot->element.isF32());
+  };
+  int64_t width = widthFor(tokens);
   int64_t cached = 0;
   Builder b(space.getContext());
   if (!tokens || !machine->ownerStackBytes) {
@@ -61,20 +62,25 @@ orderedGeometry(mlir::Operation &space, const compilerinfra::TargetProfile &p) {
           std::min(cached, std::max<int64_t>(1, budget / tileBytes) * tokens);
     }
   }
-  auto inner = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
   if (machine->repeatedScoreOwners && cached && inner && !score) {
     auto dot = orderedDotPanel(space, *facts, inner.getInt(), rows, false);
     int64_t paired = 2 * tokens;
     if (dot && paired <= machine->wideningPanel && paired <= dot->tokens &&
         cached % paired == 0 &&
+        orderedRegisterUse(*machine, rows, paired, widthFor(paired),
+                           !dot->element.isF32()) <= machine->ownerRegisters &&
         vectorScoreBytes(rows, paired, dot->depth, std::min(cached, dot->tokens),
                          columns) <= machine->ownerStackBytes)
       tokens = paired;
   }
+  width = widthFor(tokens);
   NamedAttrList geometry;
   geometry.set("token_tile", b.getI64IntegerAttr(tokens));
   geometry.set("value_width", b.getI64IntegerAttr(width));
   geometry.set("score_slots", b.getI64IntegerAttr(cached));
+  if (!pv && width < columns && rows * columns * int64_t(sizeof(float)) <=
+                                   std::min(machine->l1CacheBytes, machine->ownerStackBytes))
+    geometry.set("buffer_values", b.getUnitAttr());
   if (score && inner && machine->orderedDotTokens &&
       space.hasAttr("cpu.value_width")) {
     auto dot = orderedDotPanel(space, *facts, inner.getInt(), rows);
