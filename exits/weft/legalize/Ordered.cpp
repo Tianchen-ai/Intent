@@ -2043,6 +2043,8 @@ struct OrderedLowerer {
           TaskTerm val = lanes[l].at(store.getValue());
           TaskTerm sl =
               sliceView(l, store.getMemref(), store.getIndices(), -1, false);
+          if (store->hasAttr("cpu.in_bounds"))
+            sl.v.getDefiningOp()->setAttr("weft_host.in_bounds", b.getUnitAttr());
           makeOp(b, loc, "task_commit", {val.v, sl.v}, {},
                  {b.getNamedAttr("val_type", b.getStringAttr(val.type)),
                   b.getNamedAttr("slice_type", b.getStringAttr(sl.type))});

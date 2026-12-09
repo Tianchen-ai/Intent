@@ -195,7 +195,8 @@ bool lowerSerialTickets(cpu::parallel source, const CallFacts &facts) {
               Value dest = b.create<arith::IndexCastOp>(loc, b.getIndexType(), position);
               Value ordinal = b.create<arith::AddIOp>(loc, base, member);
               Value payload = b.create<arith::IndexCastOp>(loc, b.getI32Type(), ordinal);
-              b.create<memref::StoreOp>(loc, payload, routes, dest);
+              auto store = b.create<memref::StoreOp>(loc, payload, routes, dest);
+              store->setAttr("cpu.in_bounds", b.getUnitAttr());
               b.create<scf::YieldOp>(loc);
             });
         b.create<scf::YieldOp>(loc);

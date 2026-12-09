@@ -1,6 +1,7 @@
 #include "../ir/WeftTypes.h"
 #include "Ordered.h"
 #include "compilerinfra/Assembly.h"
+#include "mlir/Transforms/DialectConversion.h"
 #include "intentdsl/levels/execution/cpu/ir/NativeVectors.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -18,6 +19,35 @@ using namespace mlir;
 using namespace intentdsl::wefthost;
 
 namespace {
+struct AssumeSliceBounds : OpConversionPattern<TaskSliceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(TaskSliceOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    ValueRange operands = adaptor.getOperands();
+    auto type = dyn_cast<WeftType>(operands.front().getType());
+    if (!type || type.getDims().size() != op.getSelectors().size())
+      return rw.notifyMatchFailure(op, "missing slice extents");
+    ValueRange indices = operands.drop_front();
+    auto loc = op.getLoc();
+    for (auto [selector, extent] : llvm::zip_equal(op.getSelectors(), type.getDims())) {
+      if (cast<StringAttr>(selector) != "index")
+        continue;
+      Value index = indices.front();
+      indices = indices.drop_front();
+      if (extent <= 0)
+        continue;
+      Type ui64 = IntegerType::get(rw.getContext(), 64, IntegerType::Unsigned);
+      index = rw.create<TaskCastOp>(loc, ui64, index, "cast");
+      Value limit = rw.create<TaskConstOp>(loc, ui64, rw.getIntegerAttr(ui64, extent));
+      Value inBounds = rw.create<TaskCompareOp>(loc, rw.getI1Type(), index, limit, "lt");
+      rw.create<TaskAssumeOp>(loc, inBounds);
+    }
+    rw.modifyOpInPlace(op, [&] { op->removeAttr("weft_host.in_bounds"); });
+    return success();
+  }
+};
+
 template <typename Op, typename Pattern>
 struct InWeftProgram : Pattern {
   using Pattern::Pattern;
@@ -1008,6 +1038,18 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
 void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
   gate.illegalDialects.insert(vector::VectorDialect::getDialectNamespace().str());
   gate.illegalOps.insert(UnrealizedConversionCastOp::getOperationName().str());
+  gate.dynamicOps.emplace(TaskSliceOp::getOperationName().str(),
+                          [](Operation *op, const compilerinfra::TargetProfile &) {
+                            return !op->hasAttr("weft_host.in_bounds");
+                          });
+  unit.patterns.push_back(
+      {{"proven-slice-bounds", "weft@realized", compilerinfra::PatternKind::Conversion,
+        {TaskSliceOp::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *types,
+           const compilerinfra::TargetProfile &) {
+          patterns.add<AssumeSliceBounds>(*types, patterns.getContext());
+        }, true, {},
+        [](DialectRegistry &r) { r.insert<WeftHostDialect>(); }}, COMPILERINFRA_SOURCE});
   for (bool brgemm : {true, false})
     unit.patterns.push_back(
         {{brgemm ? "value-contraction-brgemm" : "value-contraction-vector",
