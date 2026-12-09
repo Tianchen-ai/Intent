@@ -2237,6 +2237,9 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
                                const compilerinfra::TargetProfile &profile) {
   auto fn = task.getParentOfType<func::FuncOp>();
   auto &space = task.getRegion(0).front().front();
+  if (space.hasAttr("cpu.explicit_owner_group") &&
+      failed(fuseWeftPackedContractions(space, profile)))
+    return failure();
   auto privateColumns =
       space.getAttrOfType<DenseI64ArrayAttr>("cpu.private_columns");
   if (privateColumns && failed(bindWeftMemberStores(task, rvv, true)))

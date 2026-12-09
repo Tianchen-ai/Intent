@@ -12,6 +12,8 @@ mlir::LogicalResult bindWeftMemberStores(mlir::Operation &task, bool rvv,
                                          bool assign);
 void registerOwnerTaskPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 mlir::LogicalResult convertWeftControlTypes(mlir::Operation &);
+mlir::LogicalResult fuseWeftPackedContractions(
+    mlir::Operation &, const compilerinfra::TargetProfile &);
 mlir::LogicalResult realizeOrderedContractions(
     mlir::Operation &, const compilerinfra::TargetProfile &);
 void scanInvocationValues(mlir::Operation &owners, mlir::Operation &call,

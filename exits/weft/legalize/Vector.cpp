@@ -1,15 +1,18 @@
 #include "../ir/WeftTypes.h"
 #include "Ordered.h"
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/execution/cpu/ir/NativeVectors.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
 #include "mlir/Dialect/Vector/Transforms/VectorRewritePatterns.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "Dialect.h.inc"
@@ -989,6 +992,91 @@ struct ExchangeLaneBit : OpRewritePattern<vector::ShuffleOp> {
   }
 };
 
+// The native narrow outer product can do the widening transpose and consume
+// it directly. Eliminate an explicit private pack only if this contraction
+// is its sole reader and the complete store reaches it without interference.
+struct FusePackedContraction : OpRewritePattern<vector::ContractionOp> {
+  FusePackedContraction(MLIRContext *context, const compilerinfra::TargetProfile &p)
+      : OpRewritePattern(context), profile(p) {}
+
+  LogicalResult matchAndRewrite(vector::ContractionOp op,
+                                PatternRewriter &rw) const override {
+    if (!op->hasAttr("cpu.ordered_panel") || op->hasAttr("ci.implementation") ||
+        op.getKind() != vector::CombiningKind::ADD)
+      return failure();
+    auto lhs = op.getLhs().getDefiningOp<arith::ExtFOp>();
+    auto packed = op.getRhs().getDefiningOp<vector::ShapeCastOp>();
+    auto read = packed ? packed.getSource().getDefiningOp<vector::TransferReadOp>()
+                       : vector::TransferReadOp{};
+    if (!lhs || !read || !packed.getResult().hasOneUse() ||
+        !read.getResult().hasOneUse() || read.getMask() ||
+        read.getVectorType().getRank() != 1 || !read.isDimInBounds(0) ||
+        !read.getPermutationMap().isMinorIdentity() ||
+        getConstantIntValue(read.getIndices().front()) != 0)
+      return failure();
+    Value buffer = read.getSource();
+    auto *alloc = buffer.getDefiningOp();
+    auto users = llvm::to_vector(buffer.getUsers());
+    if (!alloc || alloc->getName().getStringRef() != "cpu.local_buffer" ||
+        users.size() != 2)
+      return failure();
+    auto write = dyn_cast<vector::TransferWriteOp>(users[0] == read ? users[1] : users[0]);
+    if (!write || write.getSource() != buffer || write.getMask() ||
+        write.getVectorType() != read.getVectorType() || !write.isDimInBounds(0) ||
+        write.getPermutationMap() != read.getPermutationMap() ||
+        getConstantIntValue(write.getIndices().front()) != 0 ||
+        write->getBlock() != read->getBlock() || !write->isBeforeInBlock(read))
+      return failure();
+    for (auto *between = write->getNextNode(); between != read; between = between->getNextNode())
+      if (!isMemoryEffectFree(between))
+        return failure();
+    auto linear = write.getVector().getDefiningOp<vector::ShapeCastOp>();
+    auto transpose = linear ? linear.getSource().getDefiningOp<vector::TransposeOp>()
+                            : vector::TransposeOp{};
+    auto rhs = transpose ? transpose.getVector().getDefiningOp<arith::ExtFOp>()
+                         : arith::ExtFOp{};
+    if (!rhs || transpose.getPermutation() != ArrayRef<int64_t>{1, 0} ||
+        transpose.getType() != packed.getType())
+      return failure();
+    auto left = dyn_cast<VectorType>(lhs.getIn().getType());
+    auto right = dyn_cast<VectorType>(rhs.getIn().getType());
+    if (!left || !right || left.getRank() != 2 || right.getRank() != 2 ||
+        left.getElementType() != right.getElementType() ||
+        !(left.getElementType().isF16() ||
+          (left.getElementType().isBF16() && intentdsl::kir::permitsBf16Dot(op))) ||
+        !supportsNativeSimdPanel(profile, left.getDimSize(0), right.getDimSize(0),
+                                 left.getDimSize(1)))
+      return failure();
+    auto m = rw.getAffineDimExpr(0), n = rw.getAffineDimExpr(1), k = rw.getAffineDimExpr(2);
+    auto map = [&](ArrayRef<AffineExpr> dims) {
+      return AffineMap::get(3, 0, dims, rw.getContext());
+    };
+    if (op.getIndexingMapsArray() !=
+        SmallVector<AffineMap>{map({m, k}), map({k, n}), map({m, n})})
+      return failure();
+
+    auto narrow = rw.create<vector::ContractionOp>(
+        op.getLoc(), op.getType(), lhs.getIn(), rhs.getIn(), op.getAcc(),
+        rw.getAffineMapArrayAttr({map({m, k}), map({n, k}), map({m, n})}),
+        op.getIteratorTypes());
+    narrow->setAttr("cpu.ordered_panel", rw.getUnitAttr());
+    narrow->setAttr("cpu.output_vectorized", rw.getUnitAttr());
+    if (auto fastmath = op->getAttr("fastmath"))
+      narrow->setAttr("fastmath", fastmath);
+    rw.replaceOp(op, narrow.getResult());
+    rw.eraseOp(packed);
+    rw.eraseOp(read);
+    rw.eraseOp(write);
+    for (Operation *def : {linear.getOperation(), transpose.getOperation(),
+                           rhs.getOperation(), lhs.getOperation(), alloc})
+      if (def->use_empty())
+        rw.eraseOp(def);
+    return success();
+  }
+
+  const compilerinfra::TargetProfile &profile;
+};
+
 struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
   ValueContraction(MLIRContext *ctx, const compilerinfra::TargetProfile &profile,
                    bool brgemm)
@@ -1086,6 +1174,19 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
   bool brgemm;
 };
 } // namespace
+
+LogicalResult fuseWeftPackedContractions(Operation &space,
+                                         const compilerinfra::TargetProfile &profile) {
+  SmallVector<Operation *> contractions;
+  space.walk([&](vector::ContractionOp op) { contractions.push_back(op); });
+  RewritePatternSet patterns(space.getContext());
+  patterns.add<FusePackedContraction>(space.getContext(), profile);
+  GreedyRewriteConfig config;
+  config.strictMode = GreedyRewriteStrictness::ExistingOps;
+  config.fold = false;
+  config.cseConstants = false;
+  return applyOpPatternsGreedily(contractions, std::move(patterns), config);
+}
 
 LogicalResult realizeOrderedContractions(Operation &kernel,
                                          const compilerinfra::TargetProfile &profile) {
