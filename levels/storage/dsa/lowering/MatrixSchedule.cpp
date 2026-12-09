@@ -319,7 +319,10 @@ void accumulateSparsePanels(PlacedMatrix &s, block::MatrixAccess &p,
           b.restoreInsertionPoint(at.saveInsertionPoint());
           b.create<TransferOp>(loc, filter, rhs, s.number(bk * bn), false);
           Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, k, zero);
-          b.create<PanelContractOp>(loc, acc, lhs, rhs, filter, carry, bm, bn, bk, false);
+          auto contract = b.create<PanelContractOp>(
+              loc, acc, lhs, rhs, filter, carry, bm, bn, bk, false);
+          if (elem.isBF16() && !kir::permitsBf16Dot(&p.dot))
+            contract.setPreserveSubnormalsAttr(b.getUnitAttr());
           s.fence(FenceScope::Compute);
           b.create<scf::YieldOp>(loc);
         });

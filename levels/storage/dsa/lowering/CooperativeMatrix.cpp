@@ -23,7 +23,9 @@ LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
   auto output = element(out);
   bool narrow = !int8 && isa_and_nonnull<iblock::MatrixConvertMatrix>(epilogue) &&
                 (output.isF16() || output.isBF16());
-  bool direct = setup->getAttrOfType<StringAttr>("dsa.writeback") == "pitched-dma" &&
+  auto writeback = setup->getAttrOfType<StringAttr>("dsa.writeback");
+  bool routeDma = writeback == "routed-row-dma";
+  bool direct = (writeback == "pitched-dma" || routeDma) &&
       (narrow || output == accType) &&
       isa_and_nonnull<iblock::MatrixPublish>(narrow ? epilogue->getNextNode() : epilogue);
 
@@ -422,6 +424,17 @@ LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
               else
                 b.create<NarrowF16AccumulatorOp>(loc, result, acc[bank], count);
               s.fence(FenceScope::Compute);
+            }
+            if (routeDma) {
+              s.loop(zero, liveRows, one, [&](Value i) {
+                Value route = readIndex(routes, s.add(r, i));
+                Value token = s.quotient(route, routeWidth);
+                Value lane = b.create<arith::RemSIOp>(loc, route, s.number(routeWidth));
+                Value destination = s.address(out, {token, lane, c}, strides);
+                Value source = s.address(result, i, {bankCols});
+                b.create<TransferOp>(loc, destination, source, liveCols, false);
+              });
+              return;
             }
             SmallVector<Value> coords;
             if (p.rank(out) == 3)
