@@ -45,7 +45,12 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       if(failed(bindMatrix(f,phase,true,target)))signalPassFailure();
       return;
     }
-    if (intentdsl::kir::orderedOwners(f) || intentdsl::dsa::hasOwnerSchedule(f)) {
+    if (intentdsl::dsa::hasOwnerSchedule(f)) {
+      if (phase == 2)
+        stampScfCarryIds(getOperation());
+      return;
+    }
+    if (intentdsl::kir::orderedOwners(f)) {
       if (phase == 2) {
         if (failed(lowerOrderedToCallable(getOperation(), target)))
           signalPassFailure();

@@ -53,7 +53,7 @@ struct PrivateRows {
   llvm::SmallVector<mlir::Value> inputs, temporaries;
   int64_t workArrays = 0;
   int64_t lanes = 1;
-  int64_t bytes = 0, scanWidth = 0, selectionWidth = 0, k = 0;
+  int64_t bytes = 0;
 };
 std::optional<PrivateRows> privateRows(mlir::func::FuncOp,
                                        const compilerinfra::TargetProfile &);

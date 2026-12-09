@@ -193,13 +193,6 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
                          (c.id == "direct" ? 4 * issues
                                            : 2.0 * plan->bytes / plan->lanes) /
                              *bw;
-              if (plan->k && c.id != "private-rows") {
-                // A scalar comparison chain still executes for every member of
-                // a staged row.
-                auto rate = intentdsl::quantity(ctx, "compute", "lane/ns");
-                if (rate)
-                  *e.timeNs += foldSteps * plan->k / *rate;
-              }
             }
             return e;
           }

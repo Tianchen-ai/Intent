@@ -118,13 +118,6 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
       b.privateBuffer("row_" + std::to_string(slot), element(v),
                       shape.asArrayRef().back());
     }
-    if (r->scanWidth)
-      b.privateBuffer("scan", i32, r->scanWidth, 2);
-    if (r->k) {
-      b.privateBuffer("selected_values", f32, r->k);
-      b.privateBuffer("selected_indices", i32, r->k);
-      b.privateBuffer("select_scratch", i32, 3 * r->selectionWidth);
-    }
     if (r->windowFold) {
       b.privateBuffer("folded", f32, tile);
       b.privateBuffer("samples", b.getF16Type(),

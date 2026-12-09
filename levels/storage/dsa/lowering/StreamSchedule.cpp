@@ -1,5 +1,4 @@
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
-#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"

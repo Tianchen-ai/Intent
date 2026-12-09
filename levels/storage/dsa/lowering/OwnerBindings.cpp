@@ -131,7 +131,7 @@ LogicalResult bindOwnerAccesses(func::FuncOp fn,
     }
     binding.set("private_views", b.getArrayAttr(views));
     dims("private_shape",
-         {r->lanes, r->scanWidth, r->selectionWidth, r->k, r->workArrays});
+         {r->lanes, r->workArrays});
     if (r->windowFold) {
       auto w = *r->windowFold;
       mark(w.loop, "window");
@@ -201,10 +201,7 @@ std::optional<PrivateRows> readPrivateRows(func::FuncOp fn) {
     return {};
   PrivateRows r;
   r.lanes = s[0];
-  r.scanWidth = s[1];
-  r.selectionWidth = s[2];
-  r.k = s[3];
-  r.workArrays = s[4];
+  r.workArrays = s[1];
   auto &body = space.getRegion(0).front();
   for (auto a : d.getAs<ArrayAttr>("private_views")) {
     auto data = cast<DenseI64ArrayAttr>(a);

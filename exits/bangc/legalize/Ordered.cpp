@@ -4,7 +4,6 @@
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
-#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
@@ -541,13 +540,11 @@ struct OrderedLowerer {
     Value storage, streambuf, deferred, slabLocal, poolScratch, scalarOut,
         vecPool;
     llvm::DenseMap<Value, Value> privateRows;
-    Value scanOut, scanScratch, selectVals, selectIdx, selectScratch;
     Operation *windowFold = nullptr;
     Value foldedColumn, windowLane;
     Value matchingIndices, matches;
     const intentdsl::dsa::OwnerTicketBatch *tickets = nullptr;
     Value ticketKeys, ticketValues, ticketBase;
-    int64_t selectWidth = 0;
     Value rowCacheView, rowCacheRaw, rowCacheF32;
     int64_t rowCacheLen = 0;
     SmallVector<Value, 4> rowCacheOuter;
@@ -1098,50 +1095,6 @@ struct OrderedLowerer {
       std::optional<MemberMode> impl = implAttr ? std::optional(implAttr.getValue()) : std::nullopt;
 
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
-        intentdsl::block::OrderedSelectionInfo sel;
-        if (st.selectScratch &&
-            loop->getBlock() == &space.getRegion(0).front() &&
-            intentdsl::block::matchOrderedSelectionChain(loop, &sel)) {
-          auto ld = sel.candidateVal.getDefiningOp<memref::LoadOp>();
-          if (ld && ld.getIndices().back() == loop.getInductionVar() &&
-              st.privateRows.count(ld.getMemref())) {
-            makeOp("ordered_select",
-                   {st.selectVals, st.selectIdx,
-                    st.privateRows.lookup(ld.getMemref()), st.selectScratch,
-                    arg(1), cI64(sel.k), cI64(st.selectWidth)},
-                   {}, {}, "ordered-selection");
-            for (unsigned i = 0; i < sel.k; ++i) {
-              st.env[loop.getResult(i)] = loadAt(st.selectVals, cI64(i));
-              st.env[loop.getResult(i + sel.k)] = loadAt(st.selectIdx, cI64(i));
-            }
-            continue;
-          }
-        }
-        intentdsl::block::ExclusiveScanLoopInfo scan;
-        if (st.scanScratch && loop->getBlock() == &space.getRegion(0).front() &&
-            intentdsl::block::matchExclusiveScanLoop(loop, fn, nullptr,
-                                                     &scan) &&
-            loop.getResult(0).getType().isInteger(32)) {
-          auto n = scan.extent;
-          Value src = st.privateRows.lookup(scan.srcLoad.getMemref());
-          makeOp("scan_sum",
-                 {st.scanOut, src, st.scanScratch, cI64(n), cI64(n)}, {}, {},
-                 "inclusive-scan");
-          auto seed = st.env.lookup(loop.getInitArgs()[0]);
-          b.create<VecScalarOp>(loc, st.scanOut, st.scanOut, seed, cI64(n), VecScalarOpcode::Add);
-          for (auto [store, inclusive] : scan.stores) {
-            Value dst = st.privateRows.lookup(store.getMemref());
-            if (inclusive)
-              memcpy1D(dst, st.scanOut, cI64(n), "NRAM2NRAM");
-            else {
-              storeAt(dst, cI64(0), seed);
-              memcpy1D(makeAddr(dst, {cI64(1)}, {cI64(1)}, 1), st.scanOut,
-                       cI64(n - 1), "NRAM2NRAM");
-            }
-          }
-          st.env[loop.getResult(0)] = loadAt(st.scanOut, cI64(n - 1));
-          continue;
-        }
         if (st.privateRows.empty() && tryEmitVectorStreamLoop(loop, st))
           continue;
         emitGeneralStreamTransfers(loop, false, st);
@@ -1665,16 +1618,6 @@ struct OrderedLowerer {
       for (Value v : privatePlan->views)
         st.privateRows[v] = buffer(
             "row_" + std::to_string(cast<BlockArgument>(v).getArgNumber()));
-      if (privatePlan->scanWidth) {
-        st.scanOut = buffer("scan");
-        st.scanScratch = buffer("scan");
-      }
-      if (privatePlan->k) {
-        st.selectVals = buffer("selected_values");
-        st.selectIdx = buffer("selected_indices");
-        st.selectWidth = privatePlan->selectionWidth;
-        st.selectScratch = buffer("select_scratch");
-      }
     }
     if (space.hasAttr("dsa.reduce_scratch")) {
       st.poolScratch = buffer("pool_scratch");
@@ -1770,23 +1713,8 @@ struct OrderedLowerer {
         memcpy1D(st.slabLocal, slabGlobal, cI64(slabElems), "GDRAM2NRAM");
         sync("io");
       }
-      auto moveRow = [&](Value v, bool store) {
-        auto global =
-            makeAddr(v, {owner}, {cI64(dimAttr(v, "block.strides", 0))}, 0);
-        auto nr = st.privateRows.lookup(v);
-        memcpy1D(store ? global : nr, store ? nr : global,
-                 cI64(dimAttr(v, "block.shape", 1)),
-                 store ? "NRAM2GDRAM" : "GDRAM2NRAM");
-      };
-      if (privatePlan && privatePlan->lanes == 1)
-        for (auto v : privatePlan->views)
-          moveRow(v, false);
       if (failed(emitGeneralBlock(bb, st)))
         status = failure();
-      if (privatePlan && privatePlan->lanes == 1)
-        for (auto v : privatePlan->views)
-          if (privatePlan->writes.contains(v))
-            moveRow(v, true);
       if (st.slabLocal) {
         sync("compute");
         memcpy1D(slabGlobal, st.slabLocal, cI64(slabElems), "NRAM2GDRAM");
@@ -2166,20 +2094,14 @@ struct OrderedLowerer {
     return success();
   }
 
-  LogicalResult run(ModuleOp m) {
-    auto supplied = dyn_cast<intentdsl::dsa::OwnerScheduleOp>(space);
+  LogicalResult run() {
     auto schedule = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch");
-    if (!supplied && (!schedule || schedule.size() != 2))
+    if (!schedule || schedule.size() != 2)
       return space.emitError("missing owner launch layout");
-    int64_t owners = supplied ? supplied.getOwners() : schedule[0];
-    int64_t launchTile = supplied ? supplied.getTile() : schedule[1];
-    int64_t slabBytes = supplied
-        ? supplied.getOwnerBytes()
-        : space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
-    int64_t workers =
-        profile.services.get<intentdsl::dsa::LocalSupply>()->consumers;
-    auto transfers = supplied ? OwnerSupplyModeAttr{}
-                              : space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply");
+    int64_t owners = schedule[0], launchTile = schedule[1];
+    int64_t slabBytes = space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
+    int64_t workers = profile.services.get<intentdsl::dsa::LocalSupply>()->consumers;
+    auto transfers = space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply");
     auto privatePlan = transfers && transfers.getValue() == OwnerSupplyMode::PrivateRows
                            ? intentdsl::dsa::readPrivateRows(fn)
                            : std::nullopt;
@@ -2207,32 +2129,28 @@ struct OrderedLowerer {
     b.setInsertionPointToStart(deviceBlk);
     OperationState dkState(loc, "bangc_src.device_kernel");
     auto dispatch = space.getAttrOfType<IntegerAttr>("dsa.dispatch_span");
-    int64_t span = supplied ? supplied.getDispatchSpan() : dispatch ? dispatch.getInt() : 0;
+    int64_t span = dispatch ? dispatch.getInt() : 0;
     if (span)
       dkState.addAttribute("dispatch_span", b.getI64IntegerAttr(span));
     dkState.addOperands(fn.getArguments());
     dkState.addRegion();
     Operation *dk = b.create(dkState);
-    if (supplied) {
-      dk->getRegion(0).takeBody(supplied.getBody());
-    } else {
-      Block *kBody = b.createBlock(&dk->getRegion(0));
-      b.setInsertionPointToStart(kBody);
+    Block *kBody = b.createBlock(&dk->getRegion(0));
+    b.setInsertionPointToStart(kBody);
 
-      symGrid = makeSym(span ? "dispatch_end" : "grid");
-      symTaskId = makeSym("taskId");
-      if (span)
-        symTaskId = b.create<arith::AddIOp>(loc, symTaskId, makeSym("dispatch_begin"));
-      symTaskDim = makeSym("taskDim");
-      constAnchor = symTaskDim.getDefiningOp();
+    symGrid = makeSym(span ? "dispatch_end" : "grid");
+    symTaskId = makeSym("taskId");
+    if (span)
+      symTaskId = b.create<arith::AddIOp>(loc, symTaskId, makeSym("dispatch_begin"));
+    symTaskDim = makeSym("taskDim");
+    constAnchor = symTaskDim.getDefiningOp();
 
-      auto productTile = space.getAttrOfType<DenseI64ArrayAttr>("dsa.product_tile");
-      LogicalResult st = productTile ? lowerProductTile(productTile)
-                                         : lowerGeneral(launchTile, privatePlan,
-                                                      tickets);
-      if (failed(st))
-        return failure();
-    }
+    auto productTile = space.getAttrOfType<DenseI64ArrayAttr>("dsa.product_tile");
+    LogicalResult st = productTile ? lowerProductTile(productTile)
+                                       : lowerGeneral(launchTile, privatePlan,
+                                                    tickets);
+    if (failed(st))
+      return failure();
 
     b.setInsertionPointToStart(hostBlk);
     auto *enqueue = makeOp("host_enqueue", fn.getArguments());
@@ -2257,47 +2175,53 @@ struct OrderedLowerer {
              {b.getNamedAttr("implementation",
                              FlatSymbolRefAttr::get(b.getContext(), impl))});
 
-    auto abiJson =
-        llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi").getValue());
-    if (!abiJson)
-      return llvm::consumeError(abiJson.takeError()), failure();
-
+    auto metadata = orderedPackage(fn, owners, launchTile, workers, slabBytes);
+    if (failed(metadata))
+      return failure();
+    fn->getParentOfType<ModuleOp>()->setAttr("bangc_src.package", *metadata);
+    fn->setAttr("bangc.entry", b.getStringAttr("intent_enqueue"));
     space.erase();
-
-    llvm::SmallVector<char> metadata;
-    llvm::raw_svector_ostream os(metadata);
-    os << llvm::json::Value(llvm::json::Object{
-        {"version", 2},
-        {"source", ""},
-        {"abi", std::move(*abiJson)},
-        {"domain", intentdsl::publishDomain(fn)},
-        {"grid",
-         llvm::json::Array{int64_t(llvm::divideCeil(owners, launchTile)), 1,
-                           1}},
-        {"guard", llvm::json::Object{{"min_width", 0}, {"max_width", nullptr}}},
-        {"rows", llvm::json::Array{llvm::json::Object{{"id", 0},
-                                                      {"rows", 1},
-                                                      {"width", 1},
-                                                      {"pitch", 1},
-                                                      {"bytes", slabBytes},
-                                                      {"tasks", workers}}}}});
-    m->setAttr("bangc_src.package",
-               b.getStringAttr(StringRef(metadata.data(), metadata.size())));
     return success();
   }
 };
 } // namespace
 
+FailureOr<StringAttr> orderedPackage(func::FuncOp fn, int64_t owners,
+                                    int64_t launchTile, int64_t workers,
+                                    int64_t slabBytes) {
+  Builder b(fn.getContext());
+  auto abiJson =
+      llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi").getValue());
+  if (!abiJson)
+    return llvm::consumeError(abiJson.takeError()), failure();
+
+  llvm::SmallVector<char> metadata;
+  llvm::raw_svector_ostream os(metadata);
+  os << llvm::json::Value(llvm::json::Object{
+      {"version", 2},
+      {"source", ""},
+      {"abi", std::move(*abiJson)},
+      {"domain", intentdsl::publishDomain(fn)},
+      {"grid",
+       llvm::json::Array{int64_t(llvm::divideCeil(owners, launchTile)), 1,
+                         1}},
+      {"guard", llvm::json::Object{{"min_width", 0}, {"max_width", nullptr}}},
+      {"rows", llvm::json::Array{llvm::json::Object{{"id", 0},
+                                                    {"rows", 1},
+                                                    {"width", 1},
+                                                    {"pitch", 1},
+                                                    {"bytes", slabBytes},
+                                                    {"tasks", workers}}}}});
+  return b.getStringAttr(StringRef(metadata.data(), metadata.size()));
+}
+
 LogicalResult lowerOrderedToCallable(ModuleOp m, const TargetProfile &profile) {
-  auto *ctx = m.getContext();
   auto fn = *m.getOps<func::FuncOp>().begin();
   auto supply = profile.services.get<intentdsl::dsa::LocalSupply>();
   if (!supply)
     return failure();
-  auto &space = fn.front().front();
-  fn->setAttr("bangc.entry", Builder(ctx).getStringAttr("intent_enqueue"));
   OrderedLowerer lowerer(fn, profile);
-  if (failed(lowerer.run(m)))
+  if (failed(lowerer.run()))
     return failure();
   stampScfCarryIds(m);
   return success();

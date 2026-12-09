@@ -272,6 +272,45 @@ private:
   const TargetProfile &profile;
 };
 
+struct ConvertOwnerSchedule : OpConversionPattern<dsa::OwnerScheduleOp> {
+  ConvertOwnerSchedule(TypeConverter &converter, MLIRContext *ctx,
+                       const TargetProfile &profile)
+      : OpConversionPattern(converter, ctx), profile(profile) {}
+
+  LogicalResult matchAndRewrite(dsa::OwnerScheduleOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto fn = op->getParentOfType<func::FuncOp>();
+    auto metadata = orderedPackage(fn, args.getOwners(), args.getTile(),
+                                  args.getParticipants(), args.getOwnerBytes());
+    if (failed(metadata))
+      return failure();
+    auto module = fn->getParentOfType<ModuleOp>();
+    b.modifyOpInPlace(module, [&] { module->setAttr("bangc_src.package", *metadata); });
+    b.modifyOpInPlace(fn, [&] { fn->setAttr("bangc.entry", b.getStringAttr("intent_enqueue")); });
+    Location loc = op.getLoc();
+    auto program = b.create<OrderedProgramOp>(loc, args.getTile(), args.getOwners(),
+                                               args.getParticipants(), args.getOwnerBytes());
+    b.createBlock(&program.getSources());
+    IntegerAttr span;
+    if (args.getDispatchSpan())
+      span = args.getDispatchSpanAttr();
+    b.createBlock(&program.getDevice());
+    auto kernel = b.create<DeviceKernelOp>(loc, fn.getArguments(), span);
+    b.inlineRegionBefore(op.getBody(), kernel.getBody(), kernel.getBody().end());
+    b.createBlock(&program.getHost());
+    b.create<HostEnqueueOp>(loc, fn.getArguments(), StringAttr{}, span);
+    kernel.walk([&](Operation *site) {
+      if (auto impl = site->getAttrOfType<StringAttr>("ci.implementation"))
+        bindPatternRuntimeSource(b, *site, profile, impl.getValue());
+    });
+    b.eraseOp(op);
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+
 struct ConvertAtomicUpdate : OpConversionPattern<dsa::AtomicUpdateOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -326,6 +365,7 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
     roots.push_back(name.str());
     gate.illegalOps.insert(name.str());
   };
+  illegal(dsa::OwnerScheduleOp::getOperationName());
   illegal(dsa::LocalAllocOp::getOperationName());
   illegal(dsa::LocalViewOp::getOperationName());
   illegal(dsa::LinearAddressOp::getOperationName());
@@ -396,6 +436,7 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
               *converter, ctx, p);
           patterns.add<ConvertAtomicUpdate>(*converter, ctx);
           patterns.add<ConvertTicketBatch>(*converter, ctx, p);
+          patterns.add<ConvertOwnerSchedule>(*converter, ctx, p);
         }, true, {},
         [](mlir::DialectRegistry &registry) {
           registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();

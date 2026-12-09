@@ -1,6 +1,5 @@
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
-#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Analysis/AliasAnalysis.h"
 #include "mlir/Analysis/AliasAnalysis/LocalAliasAnalysis.h"

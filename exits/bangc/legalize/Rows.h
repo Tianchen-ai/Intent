@@ -15,6 +15,9 @@ void addressOptimization(compilerinfra::Unit &);
 void localApplyPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 void panelContractPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 void ownerSchedulePatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
+mlir::FailureOr<mlir::StringAttr>
+orderedPackage(mlir::func::FuncOp, int64_t owners, int64_t tile,
+               int64_t participants, int64_t ownerBytes);
 void panelReducePatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 void bindPatternRuntimeSource(mlir::RewriterBase &, mlir::Operation &,
                               const compilerinfra::TargetProfile &, llvm::StringRef);
