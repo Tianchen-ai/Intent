@@ -353,12 +353,21 @@ FailureOr<Value> convertEffect(OwnerConversion &c, Operation &op,
     bool writes = isa<memref::StoreOp>(op);
     Value view = args[writes ? 1 : 0];
     ValueRange indices = args.drop_front(writes ? 2 : 1);
-    if (!writes && !condition && !isa<RankedTensorType>(c.typeFor(op.getResult(0)))) {
-      SmallVector<Value> scalars;
-      for (Value index : indices)
-        scalars.push_back(c.materialize(rw, op.getLoc(), index, rw.getI64Type()));
-      Value address = ownerAddress(t, view, scalars, /*scalar=*/true);
-      return t.read(view, address);
+    if (!writes && !condition) {
+      Type result = c.typeFor(op.getResult(0));
+      auto owners = t.program->getAttrOfType<IntegerAttr>("block.owners");
+      bool sharedAddress = t.access.scalarBroadcastRead && owners &&
+                           owners.getInt() > 0 &&
+                           llvm::none_of(indices, [](Value index) {
+                             return isa<ShapedType>(index.getType());
+                           });
+      if (!isa<RankedTensorType>(result) || sharedAddress) {
+        SmallVector<Value> scalars;
+        for (Value index : indices)
+          scalars.push_back(c.materialize(rw, op.getLoc(), index, rw.getI64Type()));
+        Value address = ownerAddress(t, view, scalars, /*scalar=*/true);
+        return t.broadcast(t.read(view, address), result);
+      }
     }
     Value address = ownerAddress(t, view, indices, /*scalar=*/false);
     if (!writes)
