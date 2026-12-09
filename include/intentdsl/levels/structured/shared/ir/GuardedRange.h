@@ -28,4 +28,12 @@ clampOwnerRange(mlir::OpBuilder &, mlir::Location, mlir::Value lower,
 void clampGuardedOwnerRanges(mlir::Operation &, GuardedTerm = nullptr,
                              LoopPredicate online = nullptr,
                              LoopPredicate deferred = nullptr);
+
+// A mask on just one product operand still evaluates zero times the other.
+// Count exceptional values of that operand in a half-open prefix.
+mlir::Value nonfiniteIncrement(mlir::OpBuilder &, mlir::Location,
+                               mlir::Value operand, mlir::Type countType);
+mlir::Value nonfiniteOutside(mlir::OpBuilder &, mlir::Location,
+                             mlir::Value before, mlir::Value through,
+                             mlir::Value total);
 } // namespace intentdsl::shared

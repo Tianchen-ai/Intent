@@ -20,7 +20,7 @@ std::optional<std::pair<BlockArgument, unsigned>> memberAxis(Value v) {
   }
   auto *op = v.getDefiningOp();
   auto kind = op->getName().stripDialect();
-  if (kind == "slice_read" || kind == "lane_splat") {
+  if (kind == "slice_read" || kind == "lane_splat" || kind == "lane_vector") {
     auto view =
         dyn_cast<BlockArgument>(op->getOperand(kind == "slice_read" ? 0 : 1));
     auto ax = op->getAttrOfType<IntegerAttr>("axis");

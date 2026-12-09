@@ -1575,6 +1575,12 @@ struct OrderedLowerer {
           res = sliceView(l, op.getOperand(0), op.getOperands().drop_front(),
                           op.getAttrOfType<IntegerAttr>("axis").getInt(), true,
                           vTy);
+        } else if (kind == "lane_vector") {
+          res = {makeOp(b, loc, "task_reshape", {val(0).v}, {b.getIndexType()},
+                       {b.getNamedAttr("order", b.getDenseI64ArrayAttr({1})),
+                        b.getNamedAttr("val_type", b.getStringAttr(
+                            vectorType(op.getResult(0))))})->getResult(0),
+                 vectorType(op.getResult(0))};
         } else if (kind == "lane_splat") {
           std::string vTy = vectorType(op.getResult(0));
           TaskTerm s = val(0);
@@ -2519,6 +2525,17 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     for (auto &lane : lowerer.lanes)
       lane[alloc.getResult()] = {buf, ptr};
   }
+  if (space.hasAttr("cpu.task_owner_span")) {
+    TaskTerm cursor = lowerer.castOp({symLO, "index"}, "ui64");
+    auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+    for (unsigned ax : intentdsl::cpu::ownerRadices(space)) {
+      auto extent = lowerer.lit(std::to_string(std::max<int64_t>(1,
+          lowerer.dimOf(space.getOperand(ax), "cpu.shape", axes[ax]))), "ui64");
+      auto rem = lowerer.bin("mod", cursor, extent, "ui64");
+      lowerer.lanes[0][srcBb.getArgument(ax)] = lowerer.castOp(rem, "index");
+      cursor = lowerer.bin("div", cursor, extent, "ui64");
+    }
+  }
   for (auto &op : llvm::make_range(srcBb.begin(),
                                   intentdsl::cpu::taskSetupEnd(srcBb)->getIterator()))
     if (failed(lowerer.lowerSingleOpInBlock(op, 1, 0)))
@@ -2974,6 +2991,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
               grain % targetCausalGrain == 0)
                  ? targetCausalGrain
                  : grain);
+  if (auto span = space.getAttrOfType<IntegerAttr>("cpu.task_owner_span"))
+    hostGrain = span.getInt();
   prog->setAttr("grain", b.getI64IntegerAttr(hostGrain));
   // Region 1: host.c
   SmallVector<Attribute> hostArgTypes;

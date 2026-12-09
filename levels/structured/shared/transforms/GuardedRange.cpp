@@ -3,6 +3,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
@@ -240,6 +241,39 @@ void clampGuardedOwnerRanges(Operation &scope, GuardedTerm project,
   RewritePatternSet patterns(scope.getContext());
   patterns.add<ClampGuardedRange>(scope.getContext(), project, online, deferred);
   walkAndApplyPatterns(&scope, FrozenRewritePatternSet(std::move(patterns)));
+}
+
+Value nonfiniteIncrement(OpBuilder &b, Location loc, Value operand,
+                         Type countType) {
+  auto operandType = cast<ShapedType>(operand.getType());
+  auto elem = cast<FloatType>(operandType.getElementType());
+  auto splat = [&](ShapedType shape, TypedAttr value) -> Value {
+    if (auto vec = dyn_cast<VectorType>(shape)) {
+      Value scalar = b.create<arith::ConstantOp>(loc, value);
+      return b.create<vector::BroadcastOp>(loc, vec, scalar);
+    }
+    return b.create<arith::ConstantOp>(loc, DenseElementsAttr::get(shape, value));
+  };
+  auto limit = [&](bool negative) -> Value {
+    return splat(operandType, b.getFloatAttr(
+        elem, APFloat::getInf(elem.getFloatSemantics(), negative)));
+  };
+  Value above = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OGT,
+                                        operand, limit(true));
+  Value below = b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OLT,
+                                        operand, limit(false));
+  Value finite = b.create<arith::AndIOp>(loc, above, below);
+  auto counts = cast<ShapedType>(countType);
+  Type countElem = counts.getElementType();
+  Value zero = splat(counts, b.getIntegerAttr(countElem, 0));
+  Value one = splat(counts, b.getIntegerAttr(countElem, 1));
+  return b.create<arith::SelectOp>(loc, finite, zero, one);
+}
+
+Value nonfiniteOutside(OpBuilder &b, Location loc, Value before, Value through,
+                       Value total) {
+  Value inside = b.create<arith::SubIOp>(loc, through, before);
+  return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, total, inside);
 }
 
 } // namespace intentdsl::shared

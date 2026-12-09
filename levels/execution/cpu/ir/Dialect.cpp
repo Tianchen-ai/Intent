@@ -188,6 +188,20 @@ struct CpuScalarElementAccessModel
 };
 } // namespace
 
+mlir::LogicalResult intentdsl::cpu::LaneVectorOp::verify() {
+  auto input = getInput().getType();
+  auto result = getValues().getType();
+  auto view = getShapeView().getType();
+  if (input.getRank() != 1 || result.getRank() != 1 ||
+      getAxis() >= uint64_t(view.getRank()) ||
+      result.getElementType() != input.getElementType())
+    return emitOpError("requires a vector and a member with the same element type");
+  for (int64_t size : {result.getDimSize(0), view.getDimSize(getAxis())})
+    if (!mlir::ShapedType::isDynamic(size) && size != input.getDimSize(0))
+      return emitOpError("requires vector width to match the member extent");
+  return mlir::success();
+}
+
 void intentdsl::cpu::CpuDialect::initialize() {
   addOperations<
 #define GET_OP_LIST

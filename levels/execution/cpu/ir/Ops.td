@@ -11,6 +11,12 @@ def CPU_AllFiniteOp : Inst<"all_finite"> {
   let arguments = (ins Arg<AnyMemRef, "packed input", [MemRead]>:$view);
   let results = (outs I1:$finite);
 }
+def CPU_LaneVectorOp : Inst<"lane_vector", [Pure]> {
+  let arguments = (ins AnyFixedVectorOfNonZeroRank:$input,
+                       AnyMemRef:$shapeView, I64Attr:$axis);
+  let results = (outs AnyRankedTensor:$values);
+  let hasVerifier = 1;
+}
 def CPU_WelfordOp : Inst<"welford", [Pure]> { let arguments=(ins AnyRankedTensor:$samples); let results=(outs AnyTuple:$summary); }
 def CPU_FieldOp : Inst<"field", [Pure]> { let arguments=(ins AnyTuple:$summary,I64Attr:$position); let results=(outs AnyType:$element); }
 def PanelProgram : Op<Cpu_Dialect, "panel_program", [SingleBlock, RecursiveMemoryEffects]> {

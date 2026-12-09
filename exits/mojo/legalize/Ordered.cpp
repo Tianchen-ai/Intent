@@ -1094,6 +1094,12 @@ struct OrderedLowerer {
       map.map(outOrig, res);
       return success();
     }
+    if (kind == "lane_vector") {
+      Value native = makeOp(b, loc, "simd_bitcast",
+          {map.lookup(op.getOperand(0))}, {op.getResult(0).getType()})->getResult(0);
+      map.map(op.getResult(0), native);
+      return success();
+    }
     if (kind == "slice_read" || kind == "slice_write") {
       bool write = kind == "slice_write";
       Value origVec = write ? op.getOperand(0) : op.getResult(0);
@@ -2808,6 +2814,9 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn, int64_t vectorBits,
       partitions ? partitions.getInt()
                  : space.getAttrOfType<IntegerAttr>("cpu.owners").getInt();
   int64_t grain = space.getAttrOfType<IntegerAttr>("cpu.grain").getInt();
+  auto ownerSpan = space.getAttrOfType<IntegerAttr>("cpu.task_owner_span");
+  if (ownerSpan)
+    grain = ownerSpan.getInt();
   int64_t batch = 1;
   if (auto bAttr = space.getAttrOfType<IntegerAttr>("cpu.owner_batch"))
     batch = bAttr.getInt();
@@ -3037,6 +3046,18 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn, int64_t vectorBits,
     SmallVector<IRMapping, 1> setup(1);
     for (auto [orig, target] : llvm::zip(fn.getArguments(), paramVals))
       setup.front().map(orig, target);
+    if (ownerSpan) {
+      Value cursor = b.create<arith::IndexCastOp>(loc, b.getIndexType(), loArg);
+      auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+      for (unsigned ax : intentdsl::cpu::ownerRadices(space)) {
+        int64_t extent = std::max<int64_t>(1,
+            lowerer.argArray(space.getOperand(ax), "cpu.shape")[axes[ax]]);
+        Value radix = constIdx(b, loc, extent);
+        Value rem = b.create<arith::RemSIOp>(loc, cursor, radix);
+        setup.front().map(ownerBody.getArgument(ax), rem);
+        cursor = b.create<arith::DivSIOp>(loc, cursor, radix);
+      }
+    }
     if (failed(lowerer.lowerBlock(ownerBody, setup, nullptr, setupEnd, nullptr, true)))
       return failure();
   }

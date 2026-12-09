@@ -90,6 +90,7 @@ bool narrowMaskedLoop(OrderedOwnerSpace space, const OwnerReuse &reuse,
     b.setInsertionPointAfter(loop);
     Value inside = loop.getResult(term.carry);
     auto sum = b.create<arith::AddFOp>(loc, inside, outside);
+    sum->setAttr("cpu.masked_product_tail", b.getUnitAttr());
     b.replaceAllUsesExcept(inside, sum, sum);
   }
   return true;

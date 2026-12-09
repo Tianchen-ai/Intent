@@ -1,15 +1,23 @@
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
+#include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/RegionUtils.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace intentdsl::cpu {
 using namespace mlir;
@@ -42,7 +50,7 @@ DenseSet<Value> immutableViews(func::FuncOp fn, Operation &task,
     groups[arg] = *group;
     if (llvm::any_of(arg.getUsers(), [&](Operation *op) {
           return op != &task && op != &space &&
-                 !isa<memref::LoadOp, memref::DimOp>(op);
+                 !isa<memref::LoadOp, memref::DimOp, OrderedSliceRead>(op);
         }))
       writes.insert(*group);
   }
@@ -51,6 +59,159 @@ DenseSet<Value> immutableViews(func::FuncOp fn, Operation &task,
     if (!writes.contains(group))
       immutable.insert(view);
   return immutable;
+}
+
+// The projected window body still carries its authored weighted product.
+// Materialize prefixes once for the immutable source plane and let each
+// group query its two endpoints instead of reloading the excluded rows.
+void materializeMaskedPrefixes(func::FuncOp fn, Operation &space,
+                               const RowMachine &machine,
+                               const DenseSet<Value> &immutable) {
+  auto inner = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
+  auto owners = space.getAttrOfType<IntegerAttr>("cpu.owners");
+  auto grain = space.getAttrOfType<IntegerAttr>("cpu.grain");
+  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  Block &body = space.getRegion(0).front();
+  SmallVector<arith::AddFOp> repairs;
+  for (auto add : body.getOps<arith::AddFOp>())
+    if (add->removeAttr("cpu.masked_product_tail"))
+      repairs.push_back(add);
+  if (!inner || !owners || !grain || repairs.size() != 1)
+    return;
+  auto repair = repairs.front();
+  Value owner = body.getArgument(inner.getInt());
+  int64_t taskSpan = dimOfCpuView(fn, space.getOperand(inner.getInt()),
+                                  "cpu.shape", axes[inner.getInt()]);
+  if (taskSpan < grain.getInt() || taskSpan % grain.getInt() ||
+      owners.getInt() / taskSpan < machine.workers)
+    return;
+
+  auto valueLoop = repair.getLhs().getDefiningOp<scf::ForOp>();
+  auto suffix = repair.getRhs().getDefiningOp<scf::ForOp>();
+  if (!valueLoop || !suffix || suffix.getNumRegionIterArgs() != 1)
+    return;
+  auto prefix = suffix.getInitArgs().front().getDefiningOp<scf::ForOp>();
+  if (!prefix)
+    return;
+  auto reads = prefix.getBody()->getOps<OrderedSliceRead>();
+  if (!llvm::hasSingleElement(reads))
+    return;
+  auto read = *reads.begin();
+  Value view = read.getView();
+  auto viewType = mlir::cast<MemRefType>(view.getType());
+  int64_t axis = read.getAxis();
+  auto coordinates = read.getIndices();
+  auto rows = staticCpuIndexVal(fn, suffix.getUpperBound());
+  int64_t cols = dimOfCpuView(fn, view, "cpu.shape", axis);
+  if (!rows || *rows <= 0 || *rows > UINT16_MAX || cols <= 0 ||
+      !llvm::isPowerOf2_64(cols) ||
+      (machine.maxVectorElements && cols > machine.maxVectorElements) ||
+      staticCpuIndexVal(fn, prefix.getLowerBound()) != 0 ||
+      axis < 1 || axis != viewType.getRank() - 1 || coordinates.empty() ||
+      coordinates.back() != prefix.getInductionVar() ||
+      dimOfCpuView(fn, view, "cpu.strides", axis) != 1 ||
+      dimOfCpuView(fn, view, "cpu.shape", axis - 1) < *rows ||
+      !immutable.contains(view) ||
+      cols > (machine.l2CacheBytes - machine.l2CacheBytes / 4) /
+                 (int64_t(sizeof(uint16_t)) * (*rows + 1)))
+    return;
+
+  // Only coordinates independent of the full owner axis can be evaluated
+  // using the first owner of a task. Do not use the weaker packet proof here.
+  llvm::SetVector<Operation *> projection;
+  auto collect = [&](auto &self, Value v) -> bool {
+    if (auto arg = dyn_cast<BlockArgument>(v))
+      return v != owner &&
+             (arg.getOwner() == &body || arg.getOwner() == &fn.front());
+    auto *op = v.getDefiningOp();
+    if (projection.contains(op))
+      return true;
+    if (op->getBlock() != &body || op->getName().getDialectNamespace() != "arith" ||
+        op->getNumRegions() || !isPure(op) ||
+        !llvm::all_of(op->getOperands(), [&](Value in) { return self(self, in); }))
+      return false;
+    projection.insert(op);
+    return true;
+  };
+  if (!llvm::all_of(coordinates.drop_back(),
+                    [&](Value v) { return collect(collect, v); }))
+    return;
+  auto seed = valueLoop.getInitArgs()[mlir::cast<OpResult>(repair.getLhs()).getResultNumber()]
+                  .getDefiningOp<OrderedLaneSplat>();
+  if (!seed)
+    return;
+
+  IRRewriter b(space.getContext());
+  Location loc = repair.getLoc();
+  b.setInsertionPointToStart(&body);
+  auto countsType = VectorType::get({cols}, b.getI16Type());
+  auto storage = b.create<memref::AllocaOp>(
+      loc, MemRefType::get({(*rows + 1) * cols}, countsType.getElementType()));
+  storage->setAttr("cpu.task_private", b.getUnitAttr());
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  Value step = b.create<arith::ConstantIndexOp>(loc, 1);
+  Value end = b.create<arith::ConstantIndexOp>(loc, *rows);
+  Value width = b.create<arith::ConstantIndexOp>(loc, cols);
+  Value none = b.create<arith::ConstantIntOp>(loc, 0, b.getI16Type());
+  Value empty = b.create<vector::BroadcastOp>(loc, countsType, none);
+  const bool inBounds[] = {true};
+  auto init = b.create<vector::TransferWriteOp>(
+      loc, empty, storage, ValueRange{zero}, ArrayRef<bool>(inBounds));
+  init->setAttr("cpu.task_setup", b.getUnitAttr());
+  IRMapping setupMap;
+  for (Operation *op : projection)
+    b.clone(*op, setupMap);
+  auto scan = b.create<scf::ForOp>(
+      loc, zero, end, step, ValueRange{empty},
+      [&](OpBuilder &body, Location at, Value k, ValueRange old) {
+        auto elem = mlir::cast<FloatType>(viewType.getElementType());
+        auto valuesType = VectorType::get({cols}, elem);
+        SmallVector<Value> indices;
+        for (Value v : coordinates.drop_back())
+          indices.push_back(setupMap.lookupOrDefault(v));
+        indices.append({k, zero});
+        Value pad = body.create<arith::ConstantFloatOp>(at, APFloat::getZero(
+                     elem.getFloatSemantics()), elem);
+        Value values = body.create<vector::TransferReadOp>(
+            at, valuesType, view, indices, pad, ArrayRef<bool>(inBounds));
+        if (!elem.isF32())
+          values = body.create<arith::ExtFOp>(
+              at, VectorType::get({cols}, body.getF32Type()), values);
+        Value increment = shared::nonfiniteIncrement(body, at, values, countsType);
+        Value next = body.create<arith::AddIOp>(at, old.front(), increment);
+        Value afterRow = body.create<arith::AddIOp>(at, k, step);
+        Value offset = body.create<arith::MulIOp>(at, afterRow, width);
+        body.create<vector::TransferWriteOp>(at, next, storage, ValueRange{offset},
+                                             ArrayRef<bool>(inBounds));
+        body.create<scf::YieldOp>(at, next);
+      });
+  scan->setAttr("cpu.task_setup", b.getUnitAttr());
+  space.setAttr("cpu.task_owner_span", b.getI64IntegerAttr(taskSpan));
+
+  b.setInsertionPoint(repair);
+  auto readCount = [&](Value row) -> Value {
+    Value offset = b.create<arith::MulIOp>(loc, row, width);
+    auto read = b.create<vector::TransferReadOp>(
+        loc, countsType, storage, ValueRange{offset}, none, ArrayRef<bool>(inBounds));
+    read->setAttr("cpu.owner_common", b.getUnitAttr());
+    return read;
+  };
+  Value before = readCount(valueLoop.getLowerBound());
+  Value through = readCount(valueLoop.getUpperBound());
+  Value total = readCount(end);
+  Value outside = shared::nonfiniteOutside(b, loc, before, through, total);
+  auto bad = VectorType::get({cols}, b.getF32Type());
+  Value nan = b.create<arith::ConstantFloatOp>(
+      loc, APFloat::getNaN(APFloat::IEEEsingle()), b.getF32Type());
+  Value nanRow = b.create<vector::BroadcastOp>(loc, bad, nan);
+  Value zeroRow = b.create<vector::BroadcastOp>(loc, bad, seed.getSplatValue());
+  Value poison = b.create<arith::SelectOp>(loc, outside, nanRow, zeroRow);
+  auto member = b.create<LaneVectorOp>(
+      loc, repair.getType(), poison, seed.getShapeView(), seed.getAxis());
+  member->setAttr("cpu.owner_common", b.getUnitAttr());
+  repair.getRhsMutable().assign(member);
+  b.eraseOp(suffix);
+  b.eraseOp(prefix);
 }
 
 struct Slice {
@@ -275,22 +436,27 @@ struct TaskInvariantValues
   const RowMachine &machine;
   const CallFacts &facts;
 
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<vector::VectorDialect>();
+  }
+
   void runOnOperation() final {
     int64_t registerBytes = machine.ownerRegisters * machine.vectorBits / 8;
-    if (registerBytes <= 0 || machine.l1CacheBytes <= registerBytes)
-      return;
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       if (!ownerTask(fn))
         continue;
       Operation &task = fn.front().front();
       Operation &space = task.getRegion(0).front().front();
+      auto immutable = immutableViews(fn, task, space, facts);
+      materializeMaskedPrefixes(fn, space, machine, immutable);
+      if (registerBytes <= 0 || machine.l1CacheBytes <= registerBytes)
+        continue;
       auto owners = space.getAttrOfType<IntegerAttr>("cpu.owners");
       auto grain = space.getAttrOfType<IntegerAttr>("cpu.grain");
       auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
       if (!owners || !grain || !batch ||
           std::min(owners.getInt(), grain.getInt()) <= batch.getInt())
         continue;
-      auto immutable = immutableViews(fn, task, space, facts);
       int64_t available = machine.l1CacheBytes;
       if (machine.ownerStackBytes > 0)
         available = std::min(available, machine.ownerStackBytes);
