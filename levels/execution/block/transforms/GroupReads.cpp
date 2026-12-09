@@ -1,4 +1,5 @@
 #include "GroupReads.h"
+#include "OwnerPredication.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -167,8 +168,13 @@ std::optional<PanelRead> panelRead(Operation &op, scf::ForOp loop,
                                    unsigned width, bool unrolled) {
   if (op.getBlock() != loop.getBody())
     return {};
-  auto load = dyn_cast<memref::LoadOp>(op);
-  auto slice = dyn_cast<kir::OwnerSlice>(op);
+  // Before unrolling, use the guarded address to assess the panel shape.
+  // Unrolling keeps each guard and its load together. Grouped access after
+  // unrolling still requires an unguarded load.
+  Operation *effect =
+      unrolled ? nullptr : guardedOwnerEffect(dyn_cast<scf::IfOp>(&op));
+  auto load = dyn_cast<memref::LoadOp>(effect ? effect : &op);
+  auto slice = dyn_cast<kir::OwnerSlice>(effect ? effect : &op);
   if (!load && (!slice || slice.getStoredMember()))
     return {};
   auto view = load ? load.getMemRef() : slice.getOwnerView();
