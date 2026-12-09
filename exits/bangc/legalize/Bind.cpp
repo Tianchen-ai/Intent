@@ -427,21 +427,21 @@ void bind(Unit &u) {
   addParity({"levels/execution/block::row-reduction-and-scan",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/block::structure",
-              "levels/storage/dsa::supply", "exits/bangc::row-reduce",
+             {"levels/execution/block::rows-to-owners",
+              "levels/storage/dsa::ordered-supply", "exits/bangc::row-reduce",
               "exits/bangc::inclusive-scan", "exits/bangc::moments-reduce",
               "exits/bangc::moments-merge"},
              "NRAM sumpool/maxpool row reductions, Hillis-Steele inclusive scan, and binary-tree Welford moments"});
   addParity({"levels/execution/block::shared-private-histogram",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/block::structure",
-              "levels/storage/dsa::supply"},
-             "Per-core NRAM private bin histogram accumulation before global merge"});
+             {"levels/execution/block::rows-to-owners",
+              "levels/storage/dsa::ordered-supply"},
+             "Owner-local bin counters before global merge"});
   addParity({"levels/execution/block::counter-philox-rng",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/block::structure",
+             {"levels/execution/block::rows-to-owners",
               "exits/bangc::philox4x32-linear",
               "exits/bangc::philox4x32-element"},
              "Vectorized NRAM 10-round Philox-4x32 uniform random generator"});

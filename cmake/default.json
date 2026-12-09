@@ -11,22 +11,6 @@
         "levels/execution/block::contraction": {
           "strategies": ["levels/execution/block::matrix-tiles"],
           "realizer": "levels/execution/block::tile-matrix"
-        },
-        "levels/execution/block::structure": {
-          "strategies": [
-            "levels/execution/block::tuple-reduction",
-            "levels/execution/block::row-scan",
-            "levels/execution/block::counts-by-key",
-            "levels/execution/block::column-panels",
-            "levels/execution/block::complete-bins",
-            "levels/execution/block::prefix-scatter",
-            "levels/execution/block::keyed-atomics",
-            "levels/execution/block::segment-members",
-            "levels/execution/block::indexed-rows",
-            "levels/execution/block::row-reduction",
-            "levels/execution/block::pointwise"
-          ],
-          "realizer": "levels/execution/block::tile-rows"
         }
       }
     },

@@ -1073,8 +1073,7 @@ void bind(Unit &unit) {
              "*",
              ParityStatus::Implemented,
              {"levels/execution/block::contraction",
-              "levels/execution/block::ordered-owners",
-              "levels/execution/block::structure"},
+              "levels/execution/block::ordered-owners"},
              "Hardware TMA 2D/ND rectangular tile loads via ct.load(..., allow_tma=True)"});
   addParity({"levels/execution/block::narrow-i32-addressing",
              "*",
