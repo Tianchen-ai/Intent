@@ -380,6 +380,8 @@ planLibrary(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
       return std::nullopt;
     call = Call{kind.getValue(), SmallVector<Value>(first.getOperands())};
   } else if (kir::orderedOwners(fn)) {
+    if (caps->ownerLibraryEstimator.empty())
+      return {};
     call = ownerTranspose(first, fn.getArgument(domain), m, n);
   } else if (auto *store = publication(fn, fn.getArgument(domain))) {
     call = matchCall(*store);

@@ -88,7 +88,8 @@ LogicalResult lowerLibraryToCallable(ModuleOp m) {
   fn->setAttr("bangc.entry", b.getStringAttr("intent_enqueue"));
   OperationState progState(loc, "bangc_src.row_program");
   progState.addAttribute("batch", layout.get("batch"));
-  progState.addAttribute("depth", layout.get("depth"));
+  progState.addAttribute("depth",
+                         b.getI64IntegerAttr(layout.getAs<IntegerAttr>("depth").getInt()));
   for (unsigned i = 0; i < 3; ++i)
     progState.addRegion();
   auto *prog = b.create(progState);

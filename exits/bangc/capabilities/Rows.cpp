@@ -112,6 +112,7 @@ capabilities(const llvm::json::Object &opts) {
   resource->iterationsPerDispatch = 1 << 20;
   // group_div_rn stores one reciprocal per member in ys[8].
   resource->divisionGroupRows = 8;
+  resource->ownerLibraryEstimator = "exits/bangc::cnnl-owner-cost";
   caps->stagedInputBudget=std::min(resource->capacity,resource->budget);
   if (auto err = profile.services.provide<intentdsl::block::OwnerMachine>(
           std::make_shared<intentdsl::block::OwnerMachine>(

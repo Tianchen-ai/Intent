@@ -10,7 +10,8 @@ void supply(Unit &u) {
   DecisionFamily family;
   family.name = "supply";
   family.applies = [](Operation *op) {
-    return isa<func::FuncOp>(op) &&
+    return isa<func::FuncOp>(op) && op->hasAttr("block.configs") &&
+           !op->hasAttr("dsa.layout") &&
            !intentdsl::kir::orderedOwners(cast<func::FuncOp>(op)) &&
            !intentdsl::dsa::hasOwnerSchedule(cast<func::FuncOp>(op)) &&
            !intentdsl::kir::matrixDomain(cast<func::FuncOp>(op));

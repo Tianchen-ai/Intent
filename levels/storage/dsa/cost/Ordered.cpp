@@ -14,7 +14,7 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
           auto decision = mlir::cast<mlir::DictionaryAttr>(c.value);
           auto *supply = ctx.target.services.get<intentdsl::dsa::LocalSupply>();
           if (decision.contains("library_impl"))
-            return ctx.local(supply->libraryEstimator);
+            return ctx.local(supply->ownerLibraryEstimator);
           auto b = decision.getAs<mlir::IntegerAttr>("bytes").getInt();
           int reads = 0, writes = 0, slices = 0;
           int64_t foldSteps = 1;

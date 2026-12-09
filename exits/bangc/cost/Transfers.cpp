@@ -189,53 +189,58 @@ void dmaCost(Unit &u) {
           return e;
         }},
        COMPILERINFRA_SOURCE});
+  auto estimateLibrary = [](Operation *op, const StructuralCandidate &c,
+                            CostContext &ctx) -> llvm::Expected<CostEstimate> {
+    auto *facts = ctx.target.services.get<intentdsl::CallFacts>();
+    auto fn = dyn_cast<func::FuncOp>(op);
+    if (!fn)
+      fn = op->getParentOfType<func::FuncOp>();
+    auto [m, n] = facts->geometry(fn);
+    auto d = cast<DictionaryAttr>(c.value);
+    auto kind = d.getAs<StringAttr>("library_kind").getValue();
+    double bytes = 0;
+    auto slots = d.getAs<DenseI64ArrayAttr>("library_slots");
+    for (auto slot : slots.asArrayRef()) {
+      Value arg = fn.getArgument(slot);
+      if (isa<MemRefType>(arg.getType()))
+        bytes += facts->viewBytes(arg);
+    }
+    if (kind == "gather_rows")
+      bytes = facts->viewBytes(fn.getArgument(slots[1])) +
+              2 * facts->viewBytes(fn.getArgument(slots[2]));
+    CostEstimate e;
+    e.scope = "full_call";
+    e.bottleneck = "external library";
+    e.terms["bytes"] = {bytes, "B"};
+    auto bw = intentdsl::quantity(ctx, "read_1", "B/ns"),
+         launch = intentdsl::quantity(ctx, "launch", "ns"),
+         startup = intentdsl::quantity(ctx, "first_io", "ns"),
+         vec = intentdsl::quantity(ctx, "compute", "lane/ns");
+    if (bw && launch && startup && vec) {
+      double computeNs =
+          (kind == "transpose" || kind == "gather_rows")
+              ? 0.0
+              : (3.0 * m * n) /
+                    (std::max(1.0, double(facts->participants)) * (*vec));
+      double timeNs =
+          1.35 * (*launch) + bytes / (*bw) + computeNs;
+      e.timeNs = timeNs;
+      if (auto rows = d.getAs<ArrayAttr>("rows"); rows && !rows.empty()) {
+        auto id = cast<DictionaryAttr>(rows[0]).getAs<IntegerAttr>("id");
+        RowPrediction pred;
+        pred.terms = e.terms;
+        pred.timeNs = timeNs;
+        e.rows[std::to_string(id.getInt())] = std::move(pred);
+      }
+    }
+    return e;
+  };
   u.costModels.push_back(
-      {{"cnnl-row-cost", "levels/storage/dsa::supply", "2",
-        [](Operation *op, const StructuralCandidate &c,
-           CostContext &ctx) -> llvm::Expected<CostEstimate> {
-          auto *facts = ctx.target.services.get<intentdsl::CallFacts>();
-          auto fn = dyn_cast<func::FuncOp>(op);
-          if (!fn)
-            fn = op->getParentOfType<func::FuncOp>();
-          auto [m, n] = facts->geometry(fn);
-          auto d = cast<DictionaryAttr>(c.value);
-          auto kind = d.getAs<StringAttr>("library_kind").getValue();
-          double bytes = 0;
-          auto slots = d.getAs<DenseI64ArrayAttr>("library_slots");
-          for (auto slot : slots.asArrayRef()) {
-            Value arg = fn.getArgument(slot);
-            if (isa<MemRefType>(arg.getType()))
-              bytes += facts->viewBytes(arg);
-          }
-          if (kind == "gather_rows")
-            bytes = facts->viewBytes(fn.getArgument(slots[1])) + 2 * facts->viewBytes(fn.getArgument(slots[2]));
-          CostEstimate e;
-          e.scope = "full_call";
-          e.bottleneck = "external library";
-          e.terms["bytes"] = {bytes, "B"};
-          auto bw = intentdsl::quantity(ctx, "read_1", "B/ns"),
-               launch = intentdsl::quantity(ctx, "launch", "ns"),
-               startup = intentdsl::quantity(ctx, "first_io", "ns"),
-               vec = intentdsl::quantity(ctx, "compute", "lane/ns");
-          if (bw && launch && startup && vec) {
-            double computeNs =
-                (kind == "transpose" || kind == "gather_rows")
-                    ? 0.0
-                    : (3.0 * m * n) /
-                          (std::max(1.0, double(facts->participants)) * (*vec));
-            double timeNs =
-                1.35 * (*launch) + bytes / (*bw) + computeNs;
-            e.timeNs = timeNs;
-            if (auto rows = d.getAs<ArrayAttr>("rows"); rows && !rows.empty()) {
-              auto id = cast<DictionaryAttr>(rows[0]).getAs<IntegerAttr>("id");
-              RowPrediction pred;
-              pred.terms = e.terms;
-              pred.timeNs = timeNs;
-              e.rows[std::to_string(id.getInt())] = std::move(pred);
-            }
-          }
-          return e;
-        }},
+      {{"cnnl-row-cost", "levels/storage/dsa::supply", "2", estimateLibrary},
+       COMPILERINFRA_SOURCE});
+  u.costModels.push_back(
+      {{"cnnl-owner-cost", "levels/storage/dsa::ordered-supply", "2",
+        estimateLibrary},
        COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

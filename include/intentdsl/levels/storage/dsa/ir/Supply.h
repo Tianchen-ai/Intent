@@ -20,6 +20,7 @@ struct LocalSupply {
   bool (*streamComparison)(mlir::arith::CmpFPredicate) = nullptr;
   int64_t iterationsPerDispatch = 0;
   int64_t divisionGroupRows = 1;
+  std::string ownerLibraryEstimator;
 };
 mlir::LogicalResult verifyProgram(mlir::ModuleOp,
                                   const compilerinfra::TargetProfile &,
