@@ -8,12 +8,79 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/IR/OperationSupport.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/CSE.h"
 
 namespace intentdsl::cpu {
 using namespace mlir;
 namespace {
+bool hasSharedPointWork(scf::ForOp first, scf::ForOp second) {
+  DenseMap<Value, Value> common{{second.getInductionVar(),
+                                 first.getInductionVar()}};
+  unsigned computations = 0;
+  for (Operation &op : second.getBody()->without_terminator()) {
+    if (op.getNumResults() != 1 ||
+        !llvm::any_of(op.getOperands(), [&](Value v) { return common.contains(v); }))
+      continue;
+    for (Operation &peer : first.getBody()->without_terminator()) {
+      if (!OperationEquivalence::isEquivalentTo(
+              &peer, &op,
+              [&](Value lhs, Value rhs) {
+                return success(common.lookup(rhs) == lhs);
+              },
+              nullptr, OperationEquivalence::IgnoreLocations))
+        continue;
+      common.try_emplace(op.getResult(0), peer.getResult(0));
+      if (!isa<memref::LoadOp>(op) && !op.getResult(0).getType().isIndex() &&
+          ++computations >= 2)
+        return true;
+      break;
+    }
+  }
+  return false;
+}
+
+void fuseReadOnlyPointLoops(Operation &space, const RowMachine &caps) {
+  IRRewriter rewriter(space.getContext());
+  auto eligible = [](scf::ForOp loop) {
+    return loop && loop.getNumResults() != 0 && loop->getAttrs().empty() &&
+           llvm::all_of(loop.getResultTypes(),
+                        [](Type type) { return type.isSignlessInteger(); }) &&
+           llvm::all_of(loop.getBody()->without_terminator(), [](Operation &op) {
+             return isa<memref::LoadOp>(op) ||
+                    (op.getNumRegions() == 0 && isPure(&op));
+           });
+  };
+  space.walk<WalkOrder::PostOrder>([&](Block *body) {
+    for (Operation *op = !body->empty() ? &body->front() : nullptr; op;) {
+      auto first = dyn_cast<scf::ForOp>(op);
+      op = op->getNextNode();
+      auto second = dyn_cast_or_null<scf::ForOp>(op);
+      if (!eligible(first) || !eligible(second) ||
+          first.getNumResults() + second.getNumResults() > caps.ownerRegisters ||
+          first.getLowerBound() != second.getLowerBound() ||
+          first.getUpperBound() != second.getUpperBound() ||
+          first.getStep() != second.getStep())
+        continue;
+      // Fusion retains each carry's evaluation order. It is profitable only
+      // when it removes repeated point work and the carries fit the registers.
+      llvm::SetVector<Value> inputs;
+      getUsedValuesDefinedAbove(second.getRegion(), inputs);
+      inputs.insert(second->operand_begin(), second->operand_end());
+      if (llvm::any_of(first.getResults(), [&](Value v) { return inputs.contains(v); }) ||
+          !hasSharedPointWork(first, second))
+        continue;
+      op = fuseIndependentSiblingForLoops(first, second, rewriter);
+      DominanceInfo dominance(op);
+      eliminateCommonSubExpressions(rewriter, dominance, op);
+    }
+  });
+}
+
 void unrollShortWindow(Operation &space, unsigned budget) {
   auto &body = space.getRegion(0).front();
   for (auto loop : llvm::make_early_inc_range(body.getOps<scf::ForOp>())) {
@@ -240,6 +307,7 @@ struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
         unrollShortWindow(space, caps.windowUnrollBudget);
       if (caps.clampOwnerPrefixes)
         scheduleOwnerPrefixes(fn, space);
+      fuseReadOnlyPointLoops(space, caps);
       planSharedRegions(space, caps);
       planOwnerLoop(fn, space, facts, caps);
     }
