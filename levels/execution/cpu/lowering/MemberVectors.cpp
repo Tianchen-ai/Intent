@@ -125,16 +125,20 @@ bool projectableBranch(Block &block) {
   return true;
 }
 
-std::optional<int64_t> aliasGroup(func::FuncOp fn, const CallFacts &facts, Value v) {
+std::optional<unsigned> argumentSlot(func::FuncOp fn, Value v) {
   auto arg = dyn_cast<BlockArgument>(v);
   if (!arg || arg.getOwner() != &fn.front())
     return std::nullopt;
   unsigned slot = arg.getArgNumber();
   if (auto source = fn.getArgAttrOfType<IntegerAttr>(slot, "kir.source"))
     slot = source.getInt();
-  if (slot >= facts.arguments.size())
-    return std::nullopt;
-  auto *record = facts.arguments[slot].getAsObject();
+  return slot;
+}
+
+std::optional<int64_t> aliasGroup(const CallFacts &facts, unsigned slot) {
+  auto *record = slot < facts.arguments.size()
+                     ? facts.arguments[slot].getAsObject()
+                     : nullptr;
   return record ? record->getInteger("alias_group") : std::nullopt;
 }
 
@@ -199,6 +203,16 @@ bool independentStreams(const Access &a, const Access &b, func::FuncOp fn,
 
 bool independentAccesses(ArrayRef<Access> accesses, func::FuncOp fn,
                          const CallFacts &facts, const StripPlan &plan) {
+  auto attr = fn->getAttrOfType<StringAttr>("kir.abi");
+  auto abi = llvm::json::parse(attr ? attr.getValue() : "[]");
+  if (!abi)
+    llvm::consumeError(abi.takeError());
+  auto *slots = abi ? abi->getAsArray() : nullptr;
+  auto independentOutput = [&](unsigned slot) {
+    auto *entry = slots && slot < slots->size() ? (*slots)[slot].getAsObject()
+                                               : nullptr;
+    return entry && entry->getString("direction") == "Out";
+  };
   for (const auto &writer : accesses) {
     if (!writer.write)
       continue;
@@ -211,9 +225,20 @@ bool independentAccesses(ArrayRef<Access> accesses, func::FuncOp fn,
       }
       if (isTaskPrivateBuffer(writer.view) || isTaskPrivateBuffer(other.view))
         continue;
-      auto a = aliasGroup(fn, facts, writer.view);
-      auto b = aliasGroup(fn, facts, other.view);
-      if (!a || !b || *a < 0 || *b < 0 || a == b)
+      auto a = argumentSlot(fn, writer.view);
+      auto b = argumentSlot(fn, other.view);
+      if (!a || !b || a == b)
+        return false;
+      auto groupA = aliasGroup(facts, *a);
+      auto groupB = aliasGroup(facts, *b);
+      if (groupA && groupB && *groupA >= 0 && *groupB >= 0) {
+        if (groupA == groupB)
+          return false;
+        continue;
+      }
+      // Binding checks that independent Out views do not overlap any
+      // other argument, even when a compile-only caller supplies no groups.
+      if (!independentOutput(*a) && !independentOutput(*b))
         return false;
     }
   }
