@@ -63,7 +63,7 @@ DenseI64ArrayAttr productTile(func::FuncOp fn,
   if (!ms || !caps || fn->hasAttr("kir.strict_numerics"))
     return {};
   auto &space = fn.front().front();
-  if (space.getAttrOfType<StringAttr>("dsa.transfers") != "direct")
+  if (space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply").getValue() != OwnerSupplyMode::Direct)
     return {};
   auto &body = space.getRegion(0).front();
   if (body.getNumArguments() != 2)

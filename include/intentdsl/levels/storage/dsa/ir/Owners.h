@@ -2,6 +2,7 @@
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/levels/storage/dsa/ir/Matrix.h"
 #include "intentdsl/levels/storage/dsa/ir/Supply.h"
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "llvm/ADT/DenseMap.h"
 

@@ -11,26 +11,26 @@ LogicalResult scheduleOwners(func::FuncOp fn,
   auto &space = fn.front().front();
   int64_t tile = space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
   int64_t owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
-  StringRef transfers =
-      space.getAttrOfType<StringAttr>("dsa.transfers").getValue();
+  auto transfers =
+      space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply").getValue();
   int64_t panelM =
-      transfers == "panel-fold"
+      transfers == OwnerSupplyMode::PanelFold
           ? space.getAttrOfType<IntegerAttr>("dsa.panel_rows").getInt()
           : 1;
-  auto privatePlan = transfers == "private-rows"
+  auto privatePlan = transfers == OwnerSupplyMode::PrivateRows
                          ? intentdsl::dsa::privateRows(fn, profile)
                          : std::nullopt;
-  if (transfers == "private-rows" && !privatePlan)
+  if (transfers == OwnerSupplyMode::PrivateRows && !privatePlan)
     return space.emitError("invalid bound owner program");
   if (failed(bindOwnerAccesses(fn, privatePlan, install)))
     return failure();
-  int64_t launchTile = transfers == "panel-fold" ? std::max(tile, panelM) : 1;
+  int64_t launchTile = transfers == OwnerSupplyMode::PanelFold ? std::max(tile, panelM) : 1;
 
   if (privatePlan && privatePlan->lanes > 1)
     launchTile = privatePlan->lanes;
   if (auto plan = readOwnerBatch(space))
     launchTile = plan->batch;
-  if (transfers == "panel-fold") {
+  if (transfers == OwnerSupplyMode::PanelFold) {
     auto axis = space.getAttrOfType<IntegerAttr>("dsa.panel_axis").getInt();
     auto dim = space.getAttrOfType<DenseI64ArrayAttr>("axes")[axis];
     auto view = cast<BlockArgument>(space.getOperand(axis));
@@ -39,7 +39,7 @@ LogicalResult scheduleOwners(func::FuncOp fn,
       launchTile = panelM;
     owners = owners / n * (llvm::divideCeil(n, launchTile) * launchTile);
   }
-  if (transfers == "reserved-owner-tickets") {
+  if (transfers == OwnerSupplyMode::Tickets) {
     auto plan = ownerTicketBatch(fn, profile);
     if (!plan)
       return space.emitError("cannot reserve the selected owner tickets");
@@ -65,7 +65,7 @@ LogicalResult scheduleOwners(func::FuncOp fn,
     return space.emitError("owner launch does not cover the selected tile");
   IntegerAttr span;
   auto machine = profile.services.get<LocalSupply>();
-  if (transfers == "direct" && !pt && !space.hasAttr("dsa.key_group") &&
+  if (transfers == OwnerSupplyMode::Direct && !pt && !space.hasAttr("dsa.key_group") &&
       machine->iterationsPerDispatch > 0) {
     int64_t longest = 1;
     space.walk([&](scf::ForOp loop) {
@@ -85,7 +85,7 @@ LogicalResult scheduleOwners(func::FuncOp fn,
   }
   if (!field(space, "dsa.dispatch_span", span))
     return space.emitError("dispatch span does not match the participant budget");
-  if (transfers == "panel-fold")
+  if (transfers == OwnerSupplyMode::PanelFold)
     return success();
   return scheduleStreams(fn, profile, privatePlan ? privatePlan->bytes : 0,
                          install);

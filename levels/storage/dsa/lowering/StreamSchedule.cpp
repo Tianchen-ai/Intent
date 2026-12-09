@@ -7,6 +7,7 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ValueBoundsOpInterface.h"
 #include "llvm/Support/MathExtras.h"
 namespace intentdsl::dsa {
 using namespace mlir;
@@ -20,46 +21,52 @@ static int64_t dimAttr(Value view, StringRef key, unsigned axis) {
          : DenseI64ArrayAttr{};
   return dims && axis < dims.size() ? dims[axis] : -1;
 }
-static int64_t streamExtent(Operation &space, scf::ForOp loop) {
+static int64_t streamExtent(Operation &space, scf::ForOp loop,
+                            const LocalSupply &caps) {
   if (!matchPattern(loop.getStep(), m_One()))
     return 0;
-  if (auto panel = dyn_cast<scf::ForOp>(loop->getParentOp());
-      panel && panel->getParentOp() == &space) {
-    auto span = panel->getAttrOfType<IntegerAttr>("block.stream_panel_width");
-    if (!span || loop.getLowerBound() != panel.getInductionVar() ||
-        getConstantIntValue(panel.getStep()) != span.getInt())
-      return 0;
-    auto bound = loop.getUpperBound().getDefiningOp<arith::AddIOp>();
-    auto clipped = bound ? bound.getRhs().getDefiningOp<arith::MinUIOp>()
-                         : arith::MinUIOp();
-    auto remaining = clipped ? clipped.getLhs().getDefiningOp<arith::SubIOp>()
-                             : arith::SubIOp();
-    auto end = getConstantIntValue(panel.getUpperBound());
-    if (!bound || bound.getLhs() != loop.getLowerBound() || !remaining ||
-        remaining.getRhs() != loop.getLowerBound() || !end || *end % 64 ||
-        getConstantIntValue(remaining.getLhs()) != end ||
-        getConstantIntValue(clipped.getRhs()) != span.getInt())
-      return 0;
-    return span.getInt();
-  }
-  if (loop->getParentOp() != &space || !matchPattern(loop.getLowerBound(), m_Zero()))
+  using presburger::BoundType;
+  auto *ctx = loop.getContext();
+  auto delta = getAffineDimExpr(0, ctx) - getAffineDimExpr(1, ctx);
+  auto map = AffineMap::get(2, 0, delta);
+  auto bound = [&](scf::ForOp range, BoundType kind) {
+    Value operands[] = {range.getUpperBound(), range.getLowerBound()};
+    return ValueBoundsConstraintSet::computeConstantBound(
+        kind, ValueBoundsConstraintSet::Variable(map, ArrayRef<Value>(operands)),
+        [](Value v, std::optional<int64_t> axis, ValueBoundsConstraintSet &bounds) {
+          if (axis) {
+            int64_t extent = dimAttr(v, "block.shape", *axis);
+            if (extent >= 0)
+              bounds.bound(v)[*axis] == extent;
+          } else if (auto minimum = v.getDefiningOp<arith::MinUIOp>()) {
+            // A nonnegative constant caps an unsigned minimum in signed index
+            // arithmetic too. MLIR 20 does not model minui in ValueBounds.
+            for (Value input : minimum->getOperands())
+              if (auto limit = getConstantIntValue(input); limit && *limit >= 0)
+                bounds.bound(v) <= *limit;
+          }
+          return false;
+        }, /*closedUB=*/true);
+  };
+  if (loop->getParentOp() == &space && matchPattern(loop.getLowerBound(), m_Zero()))
+    return bound(loop, BoundType::EQ).value_or(0);
+  auto panel = dyn_cast<scf::ForOp>(loop->getParentOp());
+  if (!panel || panel->getParentOp() != &space ||
+      !panel->hasAttr("block.stream_panel_width"))
     return 0;
-  // A specialized owner projection carries its exact bound as an index
-  // constant; unspecialized owners can prove the same extent from the view.
-  if (auto n = getConstantIntValue(loop.getUpperBound()))
-    return *n;
-  auto dimOp = loop.getUpperBound().getDefiningOp<memref::DimOp>();
-  if (!dimOp || !isa<BlockArgument>(dimOp.getSource()) ||
-      !dimOp.getConstantIndex())
+  auto extent = bound(loop, BoundType::UB);
+  auto total = bound(panel, BoundType::EQ);
+  if (failed(extent) || failed(total) || *extent <= 0 || *total <= 0)
     return 0;
-  return dimAttr(dimOp.getSource(), "block.shape", *dimOp.getConstantIndex());
+  int64_t lanes = caps.alignment / sizeof(uint16_t);
+  return lanes && *total % lanes == 0 ? *extent : 0;
 }
 
 static bool streamLoop(Operation &space, scf::ForOp loop,
                        const LocalSupply &caps,
                        SmallVectorImpl<Operation *> &sites,
                        bool allowTail = false) {
-  int64_t N = streamExtent(space, loop);
+  int64_t N = streamExtent(space, loop, caps);
   auto lanes = caps.alignment / int64_t(sizeof(uint16_t));
   if (N < lanes || N > 0x3fffffffLL || (!allowTail && N % lanes))
     return false;
@@ -312,7 +319,7 @@ void separateStreamTails(Operation &space, const LocalSupply &caps) {
   int64_t lanes = caps.alignment / sizeof(uint16_t);
   auto &body = space.getRegion(0).front();
   for (auto loop : llvm::make_early_inc_range(body.getOps<scf::ForOp>())) {
-    int64_t length = streamExtent(space, loop);
+    int64_t length = streamExtent(space, loop, caps);
     if (length < lanes || length % lanes == 0)
       continue;
     // A stream already placed on an enclosing owner pack describes its
@@ -412,7 +419,7 @@ ownerBatchFacts(func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
       continue;
     }
     SmallVector<Operation *> sites;
-    int64_t width = streamExtent(space, loop);
+    int64_t width = streamExtent(space, loop, *caps);
     if (!streamLoop(space, loop, *caps, sites))
       return {};
     auto check = loop.walk([&](Operation *access) {
@@ -542,10 +549,11 @@ std::optional<OwnerBatch> readOwnerBatch(Operation &space) {
 static LogicalResult
 bindCachedReads(func::FuncOp fn, ArrayRef<int64_t> cache,
                 const compilerinfra::TargetProfile &profile, bool install) {
+  const auto &caps = *profile.services.get<LocalSupply>();
   auto &space = fn.front().front();
   auto &bb = space.getRegion(0).front();
   Builder b(fn.getContext());
-  DenseMap<Operation *, StringRef> actions;
+  DenseMap<Operation *, CacheAccessAttr> actions;
   if (!cache.empty()) {
     Value view = fn.getArgument(cache[0]);
     int64_t length = cache[1];
@@ -561,7 +569,7 @@ bindCachedReads(func::FuncOp fn, ArrayRef<int64_t> cache,
                       llvm::map_range(cache.drop_front(3), [&](int64_t i) {
                         return bb.getArgument(i);
                       })))
-        actions[op] = "read_cached_row";
+        actions[op] = CacheAccessAttr::get(b.getContext(), CacheAccess::ReadRow);
     });
     auto matches = [&](memref::LoadOp ld) {
       return ld && ld.getMemref() == view &&
@@ -615,12 +623,12 @@ bindCachedReads(func::FuncOp fn, ArrayRef<int64_t> cache,
     for (auto loop : bb.getOps<scf::ForOp>()) {
       if (!loop->hasAttr("dsa.vector_stream"))
         continue;
-      int64_t extent = streamExtent(space, loop);
+      int64_t extent = streamExtent(space, loop, caps);
       if (extent > length)
         continue;
       loop.walk([&](memref::LoadOp ld) {
         if (matches(ld))
-          actions[ld] = "read_cached_row";
+          actions[ld] = CacheAccessAttr::get(b.getContext(), CacheAccess::ReadRow);
       });
       if (extent != length)
         continue;
@@ -646,7 +654,7 @@ bindCachedReads(func::FuncOp fn, ArrayRef<int64_t> cache,
             ++otherOps;
         if (redLd && otherOps == 0 && matches(redLd)) {
 
-          actions[loop] = "reduce_cached_row";
+          actions[loop] = CacheAccessAttr::get(b.getContext(), CacheAccess::ReduceRow);
           continue;
         }
       }
@@ -658,8 +666,8 @@ bindCachedReads(func::FuncOp fn, ArrayRef<int64_t> cache,
                                             profile.numerical);
       if (cachedShift) {
         if (shift == cachedShift && afn == approximate) {
-          actions[sub] = "reuse_shift";
-          actions[exp] = "reuse_exp";
+          actions[sub] = CacheAccessAttr::get(b.getContext(), CacheAccess::ReuseShift);
+          actions[exp] = CacheAccessAttr::get(b.getContext(), CacheAccess::ReuseExp);
         }
         continue;
       }
@@ -687,8 +695,8 @@ bindCachedReads(func::FuncOp fn, ArrayRef<int64_t> cache,
         reuse = true;
       }
       if (reuse) {
-        actions[exp] = "write_exp";
-        actions[loop] = "publish_exp";
+        actions[exp] = CacheAccessAttr::get(b.getContext(), CacheAccess::WriteExp);
+        actions[loop] = CacheAccessAttr::get(b.getContext(), CacheAccess::PublishExp);
         cachedShift = shift;
         approximate = afn;
       }
@@ -696,10 +704,10 @@ bindCachedReads(func::FuncOp fn, ArrayRef<int64_t> cache,
   }
   auto status = space.walk([&](Operation *op) {
     auto kind = actions.lookup(op);
-    if (install && !kind.empty())
-      op->setAttr("dsa.cached_access", b.getStringAttr(kind));
-    auto a = op->getAttrOfType<StringAttr>("dsa.cached_access");
-    if (bool(a) != !kind.empty() || (a && a.getValue() != kind)) {
+    if (install && kind)
+      op->setAttr("dsa.cached_access", kind);
+    auto a = op->getAttrOfType<CacheAccessAttr>("dsa.cached_access");
+    if (a != kind) {
       op->emitError("invalid use of the resident row");
       return WalkResult::interrupt();
     }
@@ -734,7 +742,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
     space.walk([&](scf::ForOp loop) {
       SmallVector<Operation *> sites;
       if (streamLoop(space, loop, caps, sites))
-        provisional.include(loop, sites, streamExtent(space, loop));
+        provisional.include(loop, sites, streamExtent(space, loop, caps));
     });
     if (int64_t width = provisional.fit(limit - reserved, alignment)) {
       auto canPlace = [&](scf::ForOp loop) {
@@ -760,16 +768,17 @@ LogicalResult scheduleStreams(func::FuncOp fn,
   bool needsReduce = false;
   space.walk([&](Operation *op) {
     if (op->getName().stripDialect() == "lane_sum") {
-      auto im = op->getAttrOfType<StringAttr>("dsa.vector_mode");
+      auto im = op->getAttrOfType<MemberModeAttr>("dsa.vector_mode");
       if (!im ||
-          (im != "reduce32-reuse-product" && im != "deferred-row-reduction"))
+          (im.getValue() != MemberMode::ReduceProduct &&
+           im.getValue() != MemberMode::DeferredReduction))
         needsReduce = true;
     }
   });
   StreamWorkspace workspace;
   for (const auto &[op, sites] : scheduled) {
     auto loop = cast<scf::ForOp>(op);
-    workspace.include(loop, sites, streamExtent(space, loop));
+    workspace.include(loop, sites, streamExtent(space, loop, caps));
   }
   int64_t usedNram = privateBytes + (ownerBatch ? ownerBatch->stagedBytes() : 0);
   if (needsReduce)
@@ -869,7 +878,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
           if (auto lOp = dyn_cast<scf::ForOp>(topOp)) {
             if (!lOp->hasAttr("dsa.vector_stream"))
               continue;
-            int64_t lN = streamExtent(space, lOp);
+            int64_t lN = streamExtent(space, lOp, caps);
             for (Operation &bop : lOp.getBody()->without_terminator()) {
               if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
                 int64_t rnk =
@@ -960,20 +969,20 @@ LogicalResult scheduleStreams(func::FuncOp fn,
     return failure();
   DenseMap<Operation *, SmallVector<int64_t>> offsets;
   auto tiles = space.walk([&](scf::ForOp loop) {
-    DenseI64ArrayAttr tile;
+    StreamTileAttr tile;
     if (poolBytes && loop->hasAttr("dsa.vector_stream")) {
-      auto n = streamExtent(space, loop);
-      tile = b.getDenseI64ArrayAttr({n, std::min(n, chunk)});
+      auto n = streamExtent(space, loop, caps);
+      tile = StreamTileAttr::get(b.getContext(), n, std::min(n, chunk));
       int64_t next = 0;
       for (Operation *op : scheduled[loop]) {
-        auto cached = op->getAttrOfType<StringAttr>("dsa.cached_access");
-        if (cached && (cached == "reuse_shift" || cached == "reuse_exp" ||
-                       cached == "write_exp" || cached == "read_cached_row"))
+        auto cached = op->getAttrOfType<CacheAccessAttr>("dsa.cached_access");
+        if (cached && (cached.getValue() == CacheAccess::ReuseShift || cached.getValue() == CacheAccess::ReuseExp ||
+                       cached.getValue() == CacheAccess::WriteExp || cached.getValue() == CacheAccess::ReadRow))
           continue;
         if (auto ext = dyn_cast<arith::ExtFOp>(op)) {
           auto *src = ext.getIn().getDefiningOp();
           if (src && src->getAttr("dsa.cached_access") ==
-                         b.getStringAttr("read_cached_row"))
+                         CacheAccessAttr::get(b.getContext(), CacheAccess::ReadRow))
             continue;
         }
         if (auto iff = dyn_cast<scf::IfOp>(op);

@@ -44,6 +44,14 @@ using intentdsl::bangc_src::VecScalarOpcode;
 using intentdsl::bangc_src::symbolizeVecScalarOpcode;
 using intentdsl::bangc_src::VecCastKind;
 using namespace compilerinfra;
+using intentdsl::dsa::CacheAccess;
+using intentdsl::dsa::CacheAccessAttr;
+using intentdsl::dsa::MemberMode;
+using intentdsl::dsa::MemberModeAttr;
+using intentdsl::dsa::OwnerSupplyMode;
+using intentdsl::dsa::OwnerSupplyModeAttr;
+using intentdsl::dsa::StreamAccessAttr;
+using intentdsl::dsa::StreamTileAttr;
 using intentdsl::iblock::OrderedLaneSum;
 using intentdsl::iblock::OrderedSliceRead;
 using intentdsl::iblock::OrderedSliceWrite;
@@ -552,8 +560,8 @@ struct OrderedLowerer {
     if (!st.vecPool || !loop->hasAttr("dsa.vector_stream"))
       return false;
 
-    auto tile = loop->getAttrOfType<DenseI64ArrayAttr>("dsa.stream_tile");
-    int64_t N = tile[0], chunk = tile[1];
+    auto tile = loop->getAttrOfType<StreamTileAttr>("dsa.stream_tile");
+    int64_t N = tile.getExtent(), chunk = tile.getChunk();
     Value lower = cI64(0), upper = cI64(N);
     if (auto panel = dyn_cast<scf::ForOp>(loop->getParentOp());
         panel && panel->hasAttr("block.stream_panel_width")) {
@@ -609,7 +617,7 @@ struct OrderedLowerer {
     };
 
     if (loop->getAttr("dsa.cached_access") ==
-        b.getStringAttr("reduce_cached_row")) {
+        CacheAccessAttr::get(b.getContext(), CacheAccess::ReduceRow)) {
       Value initVal = st.env.lookup(loop.getInitArgs()[0]);
       bool isMax = isa<arith::MaxNumFOp>(redComb);
       makeOp("row_reduce",
@@ -714,9 +722,9 @@ struct OrderedLowerer {
           vecEnv[bop.getResult(0)] = dst;
           return;
         }
-        if (bop.getAttr("dsa.cached_access") == b.getStringAttr("reuse_shift"))
+        if (bop.getAttr("dsa.cached_access") == CacheAccessAttr::get(b.getContext(), CacheAccess::ReuseShift))
           return;
-        if (bop.getAttr("dsa.cached_access") == b.getStringAttr("reuse_exp")) {
+        if (bop.getAttr("dsa.cached_access") == CacheAccessAttr::get(b.getContext(), CacheAccess::ReuseExp)) {
           vecEnv[bop.getResult(0)] =
               makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1);
           return;
@@ -726,7 +734,7 @@ struct OrderedLowerer {
           bool afn = compilerinfra::hasFastMath(&bop, arith::FastMathFlags::afn,
                                                 profile.numerical);
           Value dst =
-              bop.getAttr("dsa.cached_access") == b.getStringAttr("write_exp")
+              bop.getAttr("dsa.cached_access") == CacheAccessAttr::get(b.getContext(), CacheAccess::WriteExp)
                   ? makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1)
                   : workSlot(bop, b.getF32Type());
           Value src = vecEnv.lookup(bop.getOperand(0));
@@ -837,7 +845,7 @@ struct OrderedLowerer {
           continue;
         if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
           if (ld->getAttr("dsa.cached_access") ==
-              b.getStringAttr("read_cached_row")) {
+              CacheAccessAttr::get(b.getContext(), CacheAccess::ReadRow)) {
             if (ld.getType().isF32()) {
               vecEnv[ld.getResult()] =
                   makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1);
@@ -1009,7 +1017,7 @@ struct OrderedLowerer {
         emitChunkBody(c0, curLanes, vecEnv);
       });
     }
-    if (loop->getAttr("dsa.cached_access") == b.getStringAttr("publish_exp"))
+    if (loop->getAttr("dsa.cached_access") == CacheAccessAttr::get(b.getContext(), CacheAccess::PublishExp))
       sync("compute");
     return true;
   }
@@ -1017,7 +1025,7 @@ struct OrderedLowerer {
   void emitGeneralStreamTransfers(scf::ForOp loop, bool publish,
                                   GeneralState &st) {
     for (auto &access : *loop.getBody()) {
-      auto d = access.getAttrOfType<DenseI64ArrayAttr>("dsa.stream");
+      auto d = access.getAttrOfType<StreamAccessAttr>("dsa.stream");
       if (!d)
         continue;
       auto l = dyn_cast<memref::LoadOp>(access);
@@ -1036,42 +1044,42 @@ struct OrderedLowerer {
       }
       Type elemTy = cast<MemRefType>(view.getType()).getElementType();
       if (!publish) {
-        Value local = nramPtr(st.streambuf, cI64(d[0]), elemTy);
+        Value local = nramPtr(st.streambuf, cI64(d.getOffset()), elemTy);
         st.streams[&access] = local;
       }
       if (bool(w) != publish)
         continue;
       Value local = st.streams.lookup(&access);
-      auto accTag = access.getAttrOfType<StringAttr>("dsa.vector_mode");
-      if (w && accTag && accTag.getValue() == "deferred-row-reduction") {
+      auto accTag = access.getAttrOfType<MemberModeAttr>("dsa.vector_mode");
+      if (w && accTag && accTag.getValue() == MemberMode::DeferredReduction) {
         int64_t k = memberExtent(w.getValue().getDefiningOp()->getOperand(0));
-        Value transDst = makeAddr(st.deferred, {cI64(d[2] * k)}, {cI64(1)}, 1);
+        Value transDst = makeAddr(st.deferred, {cI64(d.getSteps() * k)}, {cI64(1)}, 1);
         sync("compute");
-        makeOp("tile_transpose", {transDst, st.deferred, cI64(d[2]), cI64(k)},
+        makeOp("tile_transpose", {transDst, st.deferred, cI64(d.getSteps()), cI64(k)},
                {}, {}, "nram-transpose");
-        makeOp("sumpool", {local, transDst, cI64(d[2]), cI64(k)}, {}, {},
+        makeOp("sumpool", {local, transDst, cI64(d.getSteps()), cI64(k)}, {}, {},
                "nram-sumpool");
         sync("compute");
       }
       SmallVector<Value> addrC, addrS;
       for (auto [ax, cv] : llvm::enumerate(coords)) {
-        if (cv && int64_t(ax) != d[1]) {
+        if (cv && int64_t(ax) != d.getAxis()) {
           addrC.push_back(st.env.lookup(cv));
           addrS.push_back(cI64(dimAttr(view, "block.strides", ax)));
         }
       }
       Value gPtr = makeAddr(view, addrC, addrS, 0);
-      int64_t width = d[3];
-      int64_t stepStride = dimAttr(view, "block.strides", d[1]);
+      int64_t width = d.getWidth();
+      int64_t stepStride = dimAttr(view, "block.strides", d.getAxis());
       if (auto binding =
               access.getAttrOfType<DictionaryAttr>("dsa.access_binding");
           binding && binding.contains("linear_stream")) {
         memcpy1D(publish ? gPtr : local, publish ? local : gPtr,
-                 cI64(d[2] * width), publish ? "NRAM2GDRAM" : "GDRAM2NRAM");
+                 cI64(d.getSteps() * width), publish ? "NRAM2GDRAM" : "GDRAM2NRAM");
       } else {
         memcpy2D(publish ? gPtr : local, publish ? local : gPtr, cI64(width),
                  cI64(publish ? stepStride : width),
-                 cI64(publish ? width : stepStride), cI64(d[2] - 1),
+                 cI64(publish ? width : stepStride), cI64(d.getSteps() - 1),
                  publish ? "NRAM2GDRAM" : "GDRAM2NRAM");
       }
       if (!publish)
@@ -1083,8 +1091,8 @@ struct OrderedLowerer {
                                            ValueRange at, GeneralState &st) {
     if (Value cache = st.privateRows.lookup(view))
       return {cache, st.env.lookup(at.back())};
-    if (auto d = op.getAttrOfType<DenseI64ArrayAttr>("dsa.stream"))
-      return {st.streams.lookup(&op), st.env.lookup(at[d[1]])};
+    if (auto d = op.getAttrOfType<StreamAccessAttr>("dsa.stream"))
+      return {st.streams.lookup(&op), st.env.lookup(at[d.getAxis()])};
     SmallVector<Value> coords, strides;
     for (auto [a, idxV] : llvm::enumerate(at)) {
       if (!st.slabLocal || a != 0) {
@@ -1157,8 +1165,8 @@ struct OrderedLowerer {
         st.env[op.getResult(0)]=rmw->getResult(0);
         continue;
       }
-      auto implAttr = op.getAttrOfType<StringAttr>("dsa.vector_mode");
-      StringRef impl = implAttr ? implAttr.getValue() : StringRef();
+      auto implAttr = op.getAttrOfType<MemberModeAttr>("dsa.vector_mode");
+      std::optional<MemberMode> impl = implAttr ? std::optional(implAttr.getValue()) : std::nullopt;
 
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
         intentdsl::block::OrderedSelectionInfo sel;
@@ -1254,7 +1262,7 @@ struct OrderedLowerer {
                 return;
               }
               auto yieldOps = loop.getBody()->getTerminator()->getOperands();
-              if (impl == "single-carry") {
+              if (impl == MemberMode::SingleCarry) {
                 Value yv = yieldOps[0];
                 memcpy1D(st.env.lookup(loop.getResult(0)), st.env.lookup(yv),
                          cI64(memberExtent(yv)), "NRAM2NRAM");
@@ -1347,7 +1355,7 @@ struct OrderedLowerer {
       }
 
       if (auto store = dyn_cast<memref::StoreOp>(op)) {
-        if (impl != "deferred-row-reduction") {
+        if (impl != MemberMode::DeferredReduction) {
           auto [ptr, idx] = generalScalarPtr(op, store.getMemref(),
                                              store.getIndices(), st);
           storeAt(ptr, idx, arg(0));
@@ -1365,11 +1373,11 @@ struct OrderedLowerer {
         if (padded && kind != "slice_read")
           lanes = padded.getInt();
         Type elemTy = cast<ShapedType>(v.getType()).getElementType();
-        if (impl == "broadcast-multiplier") {
+        if (impl == MemberMode::BroadcastMultiplier) {
           st.env[v] = arg(0);
           continue;
         }
-        if (impl == "stream-view") {
+        if (impl == MemberMode::StreamView) {
           Value iv =
               st.env.lookup(cast<scf::ForOp>(op.getParentOp()).getInductionVar());
           st.env[v] = makeAddr(st.streams.lookup(&op), {iv}, {cI64(lanes)}, 1);
@@ -1378,7 +1386,7 @@ struct OrderedLowerer {
         Value local;
         if (write) {
           local = arg(0);
-        } else if (impl == "deferred-row-reduction") {
+        } else if (impl == MemberMode::DeferredReduction) {
           Value iv =
               st.env.lookup(cast<scf::ForOp>(op.getParentOp()).getInductionVar());
           local = makeAddr(st.deferred, {iv}, {cI64(lanes)}, 1);
@@ -1402,7 +1410,7 @@ struct OrderedLowerer {
           Value base = op.getOperand(write ? 1 : 0);
           int64_t axis = op.getAttrOfType<IntegerAttr>("axis").getInt();
           if (op.getAttr("dsa.cached_access") ==
-              b.getStringAttr("read_cached_row")) {
+              CacheAccessAttr::get(b.getContext(), CacheAccess::ReadRow)) {
             st.env[v] = st.rowCacheF32;
             continue;
           }
@@ -1442,13 +1450,13 @@ struct OrderedLowerer {
           }
         } else if (kind == "lane_splat") {
           fillVec(local, cI64(lanes), arg(0));
-        } else if (impl == "widen-bits") {
+        } else if (impl == MemberMode::WidenBits) {
           makeOp("bf16_tile", {local, arg(0), cI64(lanes), cI64(lanes)}, {},
                  {b.getNamedAttr("mode", b.getStringAttr("widen"))},
                  "bf16-tile-convert");
-        } else if (impl == "widen-half" || impl == "narrow-half") {
+        } else if (impl == MemberMode::WidenHalf || impl == MemberMode::NarrowHalf) {
           b.create<VecCastOp>(loc, local, arg(0), cI64(lanes),
-                                   impl == "widen-half" ? VecCastKind::F16ToF32 : VecCastKind::F32ToF16);
+                                   impl == MemberMode::WidenHalf ? VecCastKind::F16ToF32 : VecCastKind::F32ToF16);
         } else if (isa<intentdsl::iblock::PhiloxUniform>(op)) {
           sync("all");
           emitLocalApply(b, op, local, cI64(lanes), true, {arg(0), arg(1)});
@@ -1499,9 +1507,9 @@ struct OrderedLowerer {
             return op.emitError("unsupported lane instruction ") << n;
           auto isSplat = [&](unsigned idx) {
             auto *def = op.getOperand(idx).getDefiningOp();
-            auto tag = def ? def->getAttrOfType<StringAttr>("dsa.vector_mode")
-                           : StringAttr();
-            return tag && tag.getValue() == "broadcast-multiplier";
+            auto tag = def ? def->getAttrOfType<MemberModeAttr>("dsa.vector_mode")
+                           : MemberModeAttr();
+            return tag && tag.getValue() == MemberMode::BroadcastMultiplier;
           };
           if (vOp == "mul" && isSplat(0) && isSplat(1)) {
             fillVec(local, cI64(lanes),
@@ -1532,12 +1540,12 @@ struct OrderedLowerer {
       }
 
       if (kind == "lane_sum") {
-        if (impl == "deferred-row-reduction")
+        if (impl == MemberMode::DeferredReduction)
           continue;
         int64_t lanes = memberExtent(op.getOperand(0));
         if (auto padded = op.getAttrOfType<IntegerAttr>("dsa.padded_lanes"))
           lanes = padded.getInt();
-        if (impl == "reduce32-reuse-product") {
+        if (impl == MemberMode::ReduceProduct) {
           st.env[op.getResult(0)] =
               makeOp("reduce32_sum", {arg(0)}, {b.getF32Type()}, {},
                      "reduce32-sum")
@@ -2246,17 +2254,17 @@ struct OrderedLowerer {
         : space.getAttrOfType<IntegerAttr>("dsa.owner_bytes").getInt();
     int64_t workers =
         profile.services.get<intentdsl::dsa::LocalSupply>()->consumers;
-    StringRef transfers = supplied
-        ? StringRef{} : space.getAttrOfType<StringAttr>("dsa.transfers").getValue();
-    auto privatePlan = transfers == "private-rows"
+    auto transfers = supplied ? OwnerSupplyModeAttr{}
+                              : space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply");
+    auto privatePlan = transfers && transfers.getValue() == OwnerSupplyMode::PrivateRows
                            ? intentdsl::dsa::readPrivateRows(fn)
                            : std::nullopt;
-    if (transfers == "private-rows" && !privatePlan)
+    if (transfers && transfers.getValue() == OwnerSupplyMode::PrivateRows && !privatePlan)
       return failure();
-    auto tickets = transfers == "reserved-owner-tickets"
+    auto tickets = transfers && transfers.getValue() == OwnerSupplyMode::Tickets
                        ? intentdsl::dsa::ownerTicketBatch(fn, profile)
                        : std::nullopt;
-    if (transfers == "reserved-owner-tickets" && !tickets)
+    if (transfers && transfers.getValue() == OwnerSupplyMode::Tickets && !tickets)
       return space.emitError("missing verified owner ticket batch");
     b.setInsertionPointToStart(&fn.front());
     OperationState progState(loc, "bangc_src.ordered_program");

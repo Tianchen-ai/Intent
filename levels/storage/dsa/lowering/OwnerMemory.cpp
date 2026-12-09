@@ -101,7 +101,7 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
                       element(view.value),
                       view.width * (view.invariant ? 1 : plan->batch) *
                           (view.invariant && plan->shared ? 1 : plan->depth));
-  if (s.getAttrOfType<StringAttr>("dsa.transfers") == "reserved-owner-tickets") {
+  if (s.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply").getValue() == OwnerSupplyMode::Tickets) {
     auto plan = ownerTicketBatch(fn, profile);
     if (!plan)
       return s.emitError("missing ticket workspace");

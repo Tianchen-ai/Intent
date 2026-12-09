@@ -318,10 +318,11 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
   auto bytes = space.getAttrOfType<IntegerAttr>("dsa.owner_bytes");
   if (!bytes || (bytes.getInt() != 0 && bytes.getInt() != privateBytes(fn, p)))
     return space.emitError("invalid private owner slab");
-  auto transfers = space.getAttrOfType<StringAttr>("dsa.transfers");
-  if (!transfers)
+  auto supply = space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply");
+  if (!supply)
     return space.emitError("missing ordered transfers");
-  if (transfers == "owner-batch") {
+  auto transfers = supply.getValue();
+  if (transfers == OwnerSupplyMode::Batch) {
     auto choice = space.getAttrOfType<DictionaryAttr>("dsa.owner_batch");
     return success(choice && bytes.getInt() == 0 &&
                    space.getAttrOfType<StringAttr>("dsa.schedule") ==
@@ -330,17 +331,17 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
                    succeeded(memberStorage(fn, p, false, false)));
   }
 
-  if (transfers == "private-rows") {
+  if (transfers == OwnerSupplyMode::PrivateRows) {
     auto plan = privateRows(fn, p);
     return success(plan && bytes.getInt() == 0 &&
                    space.getAttrOfType<StringAttr>("dsa.schedule") ==
                        "participant-stride");
   }
-  if (transfers == "reserved-owner-tickets")
+  if (transfers == OwnerSupplyMode::Tickets)
     return success(bytes.getInt() == 0 && ownerTicketBatch(fn, p) &&
                    space.getAttrOfType<StringAttr>("dsa.schedule") ==
                        "participant-stride");
-  if (transfers == "panel-fold") {
+  if (transfers == OwnerSupplyMode::PanelFold) {
     auto pf = panelFoldSupply(fn, p);
     auto axis = space.getAttrOfType<IntegerAttr>("dsa.panel_axis");
     auto rows = space.getAttrOfType<IntegerAttr>("dsa.panel_rows");
@@ -355,7 +356,7 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
     return memberStorage(fn, p, true, false);
   }
 
-  auto streaming = transfers == "streamed-owner-views";
+  auto streaming = transfers == OwnerSupplyMode::Streamed;
   if (streaming) {
     auto plan = ownerStreams(fn, p);
     auto size = space.getAttrOfType<IntegerAttr>("dsa.stream_bytes");
@@ -364,9 +365,8 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
     llvm::DenseSet<Operation *> known;
     for (auto &t : plan.transfers) {
       known.insert(t.access);
-      auto d = t.access->getAttrOfType<DenseI64ArrayAttr>("dsa.stream");
-      if (!d || d.asArrayRef() !=
-                    ArrayRef<int64_t>{t.offset, t.axis, t.steps, t.width})
+      auto d = t.access->getAttrOfType<StreamAccessAttr>("dsa.stream");
+      if (d != StreamAccessAttr::get(fn.getContext(), t.offset, t.axis, t.steps, t.width))
         return t.access->emitError("incorrect stream transfer");
     }
     if (space
@@ -381,8 +381,8 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
   auto sched = space.getAttrOfType<StringAttr>("dsa.schedule");
   if (!sched || sched.getValue() != "participant-stride" ||
       (!streaming &&
-       transfers.getValue() !=
-           (bytes.getInt() ? "read-before-work/write-on-completion" : "direct")))
+       transfers !=
+           (bytes.getInt() ? OwnerSupplyMode::Slab : OwnerSupplyMode::Direct)))
     return space.emitError("missing owner transfer or completion");
   return memberStorage(fn, p, false, false);
 }
@@ -593,6 +593,11 @@ void ownerSupply(Unit &u) {
       return llvm::Error::success();
     };
 
+    auto supply = dsa::symbolizeOwnerSupplyMode(mode.getValue());
+    if (!supply)
+      return llvm::createStringError("unknown ordered supply mode");
+    auto supplyAttr = dsa::OwnerSupplyModeAttr::get(o->getContext(), *supply);
+
     if (mode == "owner-batch" && failed(dsa::bindOwnerBatch(fn, p, d, true)))
       return llvm::createStringError("cannot bind owner batch transfers");
 
@@ -607,7 +612,7 @@ void ownerSupply(Unit &u) {
       o->setAttr("dsa.wram_bytes", b.getI64IntegerAttr(pf->wramBytes));
       o->removeAttr("dsa.owner_choice");
       o->setAttr("dsa.schedule", b.getStringAttr("participant-stride"));
-      o->setAttr("dsa.transfers", mode);
+      o->setAttr("dsa.owner_supply", supplyAttr);
       if (auto error = finish())
         return error;
       if (failed(dsa::verifyProgram(fn->getParentOfType<ModuleOp>(), p, true)) ||
@@ -632,15 +637,12 @@ void ownerSupply(Unit &u) {
             "stream panels and live carries exceed local memory");
       for (auto &t : streams.transfers)
         t.access->setAttr("dsa.stream",
-                          b.getDenseI64ArrayAttr(
-                              {t.offset, t.axis, t.steps, t.width}));
+                          dsa::StreamAccessAttr::get(o->getContext(), t.offset, t.axis,
+                                                     t.steps, t.width));
       o->setAttr("dsa.stream_bytes", bytes);
     }
     o->setAttr("dsa.schedule", b.getStringAttr("participant-stride"));
-    o->setAttr("dsa.transfers",
-               mode == "stage-slab"
-                   ? b.getStringAttr("read-before-work/write-on-completion")
-                   : mode);
+    o->setAttr("dsa.owner_supply", supplyAttr);
     return finish();
   };
   u.realizers.push_back({std::move(r), COMPILERINFRA_SOURCE});

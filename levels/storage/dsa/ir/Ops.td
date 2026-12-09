@@ -4,7 +4,59 @@ include "mlir/Interfaces/SideEffectInterfaces.td"
 
 def SupplyDialect : Dialect {
   let name = "dsa";
+  let useDefaultAttributePrinterParser = 1;
   let cppNamespace = "::intentdsl::dsa";
+}
+
+def OwnerSupplyModeDirect : I32EnumAttrCase<"Direct", 0, "direct">;
+def OwnerSupplyModeSlab : I32EnumAttrCase<"Slab", 1, "stage-slab">;
+def OwnerSupplyModeStreamed : I32EnumAttrCase<"Streamed", 2, "streamed-owner-views">;
+def OwnerSupplyModePrivateRows : I32EnumAttrCase<"PrivateRows", 3, "private-rows">;
+def OwnerSupplyModeBatch : I32EnumAttrCase<"Batch", 4, "owner-batch">;
+def OwnerSupplyModeTickets : I32EnumAttrCase<"Tickets", 5, "reserved-owner-tickets">;
+def OwnerSupplyModePanelFold : I32EnumAttrCase<"PanelFold", 6, "panel-fold">;
+def OwnerSupplyMode : I32EnumAttr<"OwnerSupplyMode", "ordered owner supply",
+    [OwnerSupplyModeDirect, OwnerSupplyModeSlab, OwnerSupplyModeStreamed, OwnerSupplyModePrivateRows, OwnerSupplyModeBatch, OwnerSupplyModeTickets, OwnerSupplyModePanelFold]> {
+  let cppNamespace = "::intentdsl::dsa";
+}
+
+def MemberModePoolMembers : I32EnumAttrCase<"PoolMembers", 0, "pool-members">;
+def MemberModeReduceProduct : I32EnumAttrCase<"ReduceProduct", 1, "reduce32-reuse-product">;
+def MemberModeStreamView : I32EnumAttrCase<"StreamView", 2, "stream-view">;
+def MemberModeBroadcastMultiplier : I32EnumAttrCase<"BroadcastMultiplier", 3, "broadcast-multiplier">;
+def MemberModeWidenBits : I32EnumAttrCase<"WidenBits", 4, "widen-bits">;
+def MemberModeWidenHalf : I32EnumAttrCase<"WidenHalf", 5, "widen-half">;
+def MemberModeNarrowHalf : I32EnumAttrCase<"NarrowHalf", 6, "narrow-half">;
+def MemberModeSingleCarry : I32EnumAttrCase<"SingleCarry", 7, "single-carry">;
+def MemberModeDeferredReduction : I32EnumAttrCase<"DeferredReduction", 8, "deferred-row-reduction">;
+def MemberMode : I32EnumAttr<"MemberMode", "local member instruction mode",
+    [MemberModePoolMembers, MemberModeReduceProduct, MemberModeStreamView, MemberModeBroadcastMultiplier, MemberModeWidenBits, MemberModeWidenHalf, MemberModeNarrowHalf, MemberModeSingleCarry, MemberModeDeferredReduction]> {
+  let cppNamespace = "::intentdsl::dsa";
+}
+
+def CacheAccessReadRow : I32EnumAttrCase<"ReadRow", 0, "read_cached_row">;
+def CacheAccessReduceRow : I32EnumAttrCase<"ReduceRow", 1, "reduce_cached_row">;
+def CacheAccessReuseShift : I32EnumAttrCase<"ReuseShift", 2, "reuse_shift">;
+def CacheAccessReuseExp : I32EnumAttrCase<"ReuseExp", 3, "reuse_exp">;
+def CacheAccessWriteExp : I32EnumAttrCase<"WriteExp", 4, "write_exp">;
+def CacheAccessPublishExp : I32EnumAttrCase<"PublishExp", 5, "publish_exp">;
+def CacheAccess : I32EnumAttr<"CacheAccess", "resident row access mode",
+    [CacheAccessReadRow, CacheAccessReduceRow, CacheAccessReuseShift, CacheAccessReuseExp, CacheAccessWriteExp, CacheAccessPublishExp]> {
+  let cppNamespace = "::intentdsl::dsa";
+}
+
+
+def StreamAccess : AttrDef<SupplyDialect, "StreamAccess"> {
+  let mnemonic = "stream_access";
+  let parameters = (ins "int64_t":$offset, "int64_t":$axis,
+                        "int64_t":$steps, "int64_t":$width);
+  let assemblyFormat = "`<` $offset `,` $axis `,` $steps `,` $width `>`";
+}
+
+def StreamTile : AttrDef<SupplyDialect, "StreamTile"> {
+  let mnemonic = "stream_tile";
+  let parameters = (ins "int64_t":$extent, "int64_t":$chunk);
+  let assemblyFormat = "`<` $extent `,` $chunk `>`";
 }
 
 // Stable compaction program evaluated once for each key bucket. Its inputs

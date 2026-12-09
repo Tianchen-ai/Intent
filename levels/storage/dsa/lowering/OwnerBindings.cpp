@@ -174,11 +174,11 @@ LogicalResult bindOwnerAccesses(func::FuncOp fn,
           operations[op].set("linear_slice", b.getUnitAttr());
       }
     }
-    if (auto stream = op->getAttrOfType<DenseI64ArrayAttr>("dsa.stream")) {
+    if (auto stream = op->getAttrOfType<StreamAccessAttr>("dsa.stream")) {
       auto view = op->getOperand(isa<memref::StoreOp>(op) ? 1 : 0);
       auto strides =
           fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(view), "block.strides");
-      if (strides[stream[1]] == stream[3])
+      if (strides[stream.getAxis()] == stream.getWidth())
         operations[op].set("linear_stream", b.getUnitAttr());
     }
     auto it = operations.find(op);

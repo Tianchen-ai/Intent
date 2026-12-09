@@ -2,6 +2,8 @@
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/storage/dsa/Enums.h.inc"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#define GET_ATTRDEF_CLASSES
+#include "intentdsl/levels/storage/dsa/Attrs.h.inc"
 
 namespace intentdsl::dsa {
 mlir::MemRefType panelPlacement(mlir::Value);

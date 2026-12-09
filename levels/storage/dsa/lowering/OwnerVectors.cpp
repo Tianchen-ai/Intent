@@ -7,8 +7,8 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
                                  int64_t budget) {
   using namespace mlir;
   auto &space = fn.front().front();
-  auto trAttr = space.getAttrOfType<StringAttr>("dsa.transfers");
-  if (trAttr == "panel-fold") {
+  auto supply = space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply").getValue();
+  if (supply == OwnerSupplyMode::PanelFold) {
     auto zero = IntegerAttr::get(IntegerType::get(fn.getContext(), 64), 0);
     if (assign)
       space.setAttr("dsa.deferred_bytes", zero);
@@ -22,7 +22,7 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
   int64_t scratch = 0;
   for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
     for (auto st : loop.getBody()->getOps<memref::StoreOp>()) {
-      auto transfer = st->getAttrOfType<DenseI64ArrayAttr>("dsa.stream");
+      auto transfer = st->getAttrOfType<StreamAccessAttr>("dsa.stream");
       auto *sum = st.getValue().getDefiningOp();
       if (!transfer || !sum || sum->getName().stripDialect() != "lane_sum" ||
           !sum->hasOneUse())
@@ -33,7 +33,7 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
         continue;
       auto k =
           intentdsl::kir::memberExtent(fn, sum->getOperand(0), "block.shape");
-      int64_t totalRows = transfer[2];
+      int64_t totalRows = transfer.getSteps();
       int64_t defBytes = 0, workBytes = 0, size = 0;
       if (k != 32 || totalRows % 32 || totalRows > 2048 ||
           __builtin_mul_overflow(totalRows, 4 * k, &defBytes) ||
@@ -60,7 +60,7 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
   llvm::DenseSet<Value> zeroSuffix;
   auto capacity = [&](Value v) -> int64_t {
     auto type = dyn_cast<RankedTensorType>(v.getType());
-    if (!type || trAttr != "direct")
+    if (!type || supply != OwnerSupplyMode::Direct)
       return 0;
     Type elem = type.getElementType();
     if (!elem.isF32() && !elem.isF16() && !elem.isBF16())
@@ -75,7 +75,7 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
   };
   auto walk = fn.walk<WalkOrder::PreOrder>([&](Operation *op) {
     auto name = op->getName().stripDialect();
-    StringRef mode;
+    std::optional<MemberMode> mode;
     int64_t width = 0;
     if (auto loop = dyn_cast<scf::ForOp>(op)) {
       SmallVector<int64_t> seeds;
@@ -135,23 +135,23 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
         intentdsl::kir::memberExtent(fn, op->getOperand(0), "block.shape") >
             32 &&
         available - scratch >= 128)
-      mode = "pool-members";
+      mode = MemberMode::PoolMembers;
     if (name == "lane_sum" && op->getOperand(0).hasOneUse() &&
         op->getOperand(0).getDefiningOp() &&
         op->getOperand(0).getDefiningOp()->getName().getStringRef() ==
             "arith.mulf" &&
         intentdsl::kir::memberExtent(fn, op->getOperand(0), "block.shape") ==
             32)
-      mode = "reduce32-reuse-product";
+      mode = MemberMode::ReduceProduct;
     if (name == "slice_read" && op->hasAttr("dsa.stream"))
-      mode = "stream-view";
+      mode = MemberMode::StreamView;
     if (name == "lane_splat" && op->getResult(0).hasOneUse() &&
         (*op->getResult(0).getUsers().begin())->getName().getStringRef() ==
             "arith.mulf" &&
         intentdsl::kir::memberExtent(fn, op->getResult(0), "block.shape") %
                 32 ==
             0)
-      mode = "broadcast-multiplier";
+      mode = MemberMode::BroadcastMultiplier;
     if (name == "extf" && isa<RankedTensorType>(op->getOperand(0).getType()) &&
         cast<RankedTensorType>(op->getOperand(0).getType())
             .getElementType()
@@ -159,7 +159,7 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
         intentdsl::kir::memberExtent(fn, op->getOperand(0), "block.shape") %
                 32 ==
             0)
-      mode = "widen-bits";
+      mode = MemberMode::WidenBits;
     if ((name == "extf" || name == "truncf") &&
         isa<RankedTensorType>(op->getOperand(0).getType()) &&
         (width || kir::memberExtent(fn, op->getOperand(0), "block.shape") % 32 == 0)) {
@@ -168,22 +168,22 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
       auto to =
           cast<RankedTensorType>(op->getResult(0).getType()).getElementType();
       if (from.isF16() && to.isF32())
-        mode = "widen-half";
+        mode = MemberMode::WidenHalf;
       if (from.isF32() && to.isF16())
-        mode = "narrow-half";
+        mode = MemberMode::NarrowHalf;
     }
     if (auto loop = dyn_cast<scf::ForOp>(op)) {
       if (loop.getNumResults() == 1 &&
           isa<RankedTensorType>(loop.getResult(0).getType()))
-        mode = "single-carry";
+        mode = MemberMode::SingleCarry;
     }
     if (deferred.contains(op))
-      mode = "deferred-row-reduction";
-    if (mode.empty()) {
+      mode = MemberMode::DeferredReduction;
+    if (!mode) {
       if (!op->hasAttr("dsa.vector_mode"))
         return WalkResult::advance();
     } else {
-      auto attr = StringAttr::get(fn.getContext(), mode);
+      auto attr = MemberModeAttr::get(fn.getContext(), *mode);
       if (assign)
         op->setAttr("dsa.vector_mode", attr);
       if (op->getAttr("dsa.vector_mode") == attr)

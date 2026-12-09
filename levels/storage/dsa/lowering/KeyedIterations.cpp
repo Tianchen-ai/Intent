@@ -22,7 +22,7 @@ LogicalResult bindKeyedIterations(func::FuncOp fn,
   DenseI64ArrayAttr layout;
   scf::ForOp selected;
   if (caps && body.getNumArguments() == 2 && axes.size() == 2 &&
-      space.getAttrOfType<StringAttr>("dsa.transfers") == "direct" &&
+      space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply").getValue() == OwnerSupplyMode::Direct &&
       space.getAttrOfType<IntegerAttr>("dsa.member_bytes").getInt() == 0) {
     for (auto loop : body.getOps<scf::ForOp>()) {
       auto fold = block::keyedIteration(loop);
