@@ -318,7 +318,7 @@ void bind(Unit &u) {
   addParity({"levels/execution/cpu::keyed-ticket-reservation",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/cpu::row-to-owner", "levels/execution/cpu::allocate"},
+             {"levels/execution/cpu::group-owners", "levels/execution/cpu::allocate"},
              "Private histogram bins and owner atomic RMW"});
   addParity({"levels/execution/cpu::tile-2d-transpose",
              "*",
@@ -328,7 +328,7 @@ void bind(Unit &u) {
   addParity({"levels/execution/cpu::counter-philox-rng",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/cpu::row-to-owner", "levels/execution/cpu::member-vectors"},
+             {"levels/execution/cpu::group-owners", "levels/execution/cpu::member-vectors"},
              "10-round Philox-4x32 counter RNG"});
   addParity({"levels/execution/cpu::narrow-i32-addressing",
              "*",

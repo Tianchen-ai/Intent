@@ -514,22 +514,13 @@ void bind(Unit &u) {
         }},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
-      {{"row-to-owner",
-        "cpu@formed",
-        [](OpPassManager &pm, const TargetProfile &p) {
-          intentdsl::cpu::addRowToOwnerPass(pm, p);
-          return llvm::Error::success();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.contributions.push_back(
       {{"share-row-reductions",
         "cpu@formed",
         [](OpPassManager &pm, const TargetProfile &p) {
           if (auto *facts = p.services.get<intentdsl::CallFacts>())
             intentdsl::cpu::addInvariantRowsPass(pm, facts, p.services.get<intentdsl::cpu::RowMachine>());
           return llvm::Error::success();
-        },
-        {}, {u.qualify("row-to-owner")}},
+        }},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
       {{"online-contractions", "cpu@tasked",
@@ -634,6 +625,8 @@ void bind(Unit &u) {
               }
               pm.addPass(std::make_unique<Construct>(
                   phase == "tasked", p.services.get<intentdsl::CallFacts>()));
+              if (phase == "formed")
+                intentdsl::cpu::addRowToOwnerPass(pm, p);
             } else if (phase == "vectorized") {
               auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
               if (!machine || !machine->legalizeScalars)
