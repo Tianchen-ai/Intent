@@ -1,0 +1,787 @@
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/execution/cpu/ir/OrderedGeometry.h"
+#include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
+#include "intentdsl/levels/execution/cpu/ir/Owners.h"
+#include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
+#include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Transforms/RegionUtils.h"
+#include <numeric>
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
+namespace intentdsl::cpu {
+using namespace mlir;
+namespace {
+bool isStripPointwise(Operation *op) {
+  if (auto cmp = dyn_cast<arith::CmpIOp>(op))
+    return !arith::stringifyCmpIPredicate(cmp.getPredicate()).starts_with("u");
+  return isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::AndIOp,
+             arith::OrIOp, arith::AddFOp, arith::SubFOp, arith::MulFOp,
+             arith::DivFOp, arith::ExtFOp, arith::TruncFOp, arith::SelectOp,
+             arith::CmpFOp, arith::IndexCastOp, arith::SIToFPOp,
+             math::ExpOp, math::Exp2Op>(op);
+}
+
+
+struct OnlineValueStrip {
+  Value peak, score, alpha, mass, weight, seen;
+  Operation *values;
+  arith::AddFOp add;
+  int64_t columns;
+  SmallVector<Operation *> scores, scale, weights;
+};
+
+std::optional<OnlineValueStrip> matchOnlineStrip(scf::ForOp loop,
+                                                const OrderedDotPanel &dot,
+                                                int64_t batch) {
+  auto fn = loop->getParentOfType<func::FuncOp>();
+  if (!loop->hasAttr("cpu.online_pair") || loop.getNumResults() < 3 ||
+      loop.getNumResults() > 4 || !loop.getResult(1).getType().isF32() ||
+      !isa<RankedTensorType>(loop.getResult(2).getType()))
+    return std::nullopt;
+  auto args = loop.getRegionIterArgs();
+  auto yield = loop.getBody()->getTerminator()->getOperands();
+  auto peak = yield[0].getDefiningOp<arith::MaxNumFOp>();
+  auto mass = yield[1].getDefiningOp<arith::AddFOp>();
+  auto out = yield[2].getDefiningOp<arith::AddFOp>();
+  if (!peak || peak.getLhs() != args[0] || !mass || !out ||
+      !kir::hasFastMath(out, arith::FastMathFlags::contract))
+    return std::nullopt;
+  Value alpha;
+  for (auto &op : loop.getBody()->without_terminator())
+    if (op.hasAttr("cpu.online_alpha"))
+      alpha = op.getResult(0);
+  auto scaledMass = mass.getLhs().getDefiningOp<arith::MulFOp>();
+  auto scaledOut = out.getLhs().getDefiningOp<arith::MulFOp>();
+  auto product = out.getRhs().getDefiningOp<arith::MulFOp>();
+  if (!alpha || !scaledMass || scaledMass.getLhs() != args[1] ||
+      scaledMass.getRhs() != alpha || !scaledOut || scaledOut.getLhs() != args[2] ||
+      !product || !kir::hasFastMath(product, arith::FastMathFlags::contract))
+    return std::nullopt;
+  auto laneSplat = [](Value v) -> Value {
+    auto *op = v.getDefiningOp();
+    if (op && op->getName().getStringRef() == "cpu.lane_splat")
+      return op->getOperand(0);
+    return {};
+  };
+  if (laneSplat(scaledOut.getRhs()) != alpha)
+    return std::nullopt;
+  Value weight = laneSplat(product.getLhs()), values = product.getRhs();
+  if (!weight) {
+    weight = laneSplat(product.getRhs());
+    values = product.getLhs();
+  }
+  if (!weight)
+    return std::nullopt;
+  if (auto ext = weight.getDefiningOp<arith::ExtFOp>())
+    weight = ext.getIn();
+  if (auto ext = values.getDefiningOp<arith::ExtFOp>())
+    values = ext.getIn();
+  auto *read = values.getDefiningOp();
+  if (!read || read->getName().getStringRef() != "cpu.slice_read" ||
+      !read->hasAttr("cpu.owner_common") || read->getBlock() != loop.getBody() ||
+      read->getOperands().drop_front() != dot.key->getOperands().drop_front() ||
+      weight.getType() != getElementTypeOrSelf(values.getType()))
+    return std::nullopt;
+  auto view = read->getOperand(0);
+  auto arg = dyn_cast<BlockArgument>(view);
+  auto type = dyn_cast<MemRefType>(view.getType());
+  auto axis = read->getAttrOfType<IntegerAttr>("axis");
+  if (!arg || arg.getOwner() != &fn.front() || !type || !axis)
+    return std::nullopt;
+  int64_t rank = type.getRank();
+  if (rank < 2 || axis.getInt() != rank - 1 ||
+      dimOfCpuView(fn, view, "cpu.shape", rank - 2) != dot.tokens ||
+      dimOfCpuView(fn, view, "cpu.strides", rank - 1) != 1)
+    return std::nullopt;
+  int64_t columns = dimOfCpuView(fn, view, "cpu.shape", rank - 1);
+  if (columns <= 0 || columns > 4096 / batch)
+    return std::nullopt;
+  Value seen;
+  if (yield.size() == 4) {
+    auto joined = yield[3].getDefiningOp<arith::OrIOp>();
+    if (!joined || joined.getLhs() != args[3] || !args[3].getType().isInteger(1))
+      return std::nullopt;
+    seen = joined.getRhs();
+  }
+
+  OnlineValueStrip strip{peak, peak.getRhs(), alpha, mass.getRhs(), weight,
+                         seen, read, out, columns, {}, {}, {}};
+  auto collect = [&](ValueRange roots, ValueRange inputs,
+                     SmallVectorImpl<Operation *> &producers) {
+    llvm::SmallSetVector<Operation *, 16> ops;
+    auto visit = [&](auto &self, Value v) -> bool {
+      if (llvm::is_contained(inputs, v) || loop.isDefinedOutsideOfLoop(v))
+        return true;
+      auto *op = v.getDefiningOp();
+      if (!op || !isStripPointwise(op) || !isMemoryEffectFree(op) ||
+          op->getBlock() != loop.getBody())
+        return false;
+      if (!ops.contains(op)) {
+        if (!llvm::all_of(op->getOperands(), [&](Value v) { return self(self, v); }))
+          return false;
+        ops.insert(op);
+      }
+      return true;
+    };
+    if (!llvm::all_of(roots, [&](Value v) { return visit(visit, v); }))
+      return false;
+    llvm::append_range(producers, ops);
+    return true;
+  };
+  SmallVector<Value, 2> scoreInputs{dot.dot->getResult(0), loop.getInductionVar()};
+  SmallVector<Value> weights{strip.mass, strip.weight};
+  if (strip.seen)
+    weights.push_back(strip.seen);
+  if (!collect(strip.score, scoreInputs, strip.scores) ||
+      !collect(strip.alpha, ValueRange{strip.peak, args[0]}, strip.scale) ||
+      !collect(weights, ValueRange{dot.dot->getResult(0), loop.getInductionVar(),
+                                   strip.peak}, strip.weights))
+    return std::nullopt;
+  return strip;
+}
+
+
+// The score guard has already produced the group's legal half-open range.
+// Keep full in-bounds transfers and the original authored operations on its
+// remaining keys. The strip never reads past that range.
+struct StripBuilder {
+  OpBuilder &b;
+  Location loc;
+
+  Value index(int64_t n) { return b.create<arith::ConstantIndexOp>(loc, n); }
+
+  Value zeros(VectorType type) {
+    return b.create<arith::ConstantOp>(loc, type, b.getZeroAttr(type));
+  }
+
+  Value read(Operation *source, const IRMapping &map, Value row, Value column,
+             int64_t rows, int64_t columns) {
+    Value view = map.lookupOrDefault(source->getOperand(0));
+    auto element = mlir::cast<MemRefType>(view.getType()).getElementType();
+    SmallVector<Value> indices;
+    for (Value coord : source->getOperands().drop_front().drop_back())
+      indices.push_back(map.lookupOrDefault(coord));
+    indices.append({row, column});
+    auto type = VectorType::get({rows, columns}, element);
+    Value pad = b.create<arith::ConstantOp>(loc, element, b.getZeroAttr(element));
+    return b.create<vector::TransferReadOp>(loc, type, view, indices, pad,
+                                            ArrayRef<bool>{true, true});
+  }
+
+  Value contract(Value lhs, Value rhs, Value acc, bool transposed,
+                 Operation *source, bool outputVectorized,
+                 StringAttr engine = {}) {
+    auto m = b.getAffineDimExpr(0), n = b.getAffineDimExpr(1),
+         d = b.getAffineDimExpr(2);
+    auto makeMap = [&](ArrayRef<AffineExpr> dims) {
+      return AffineMapAttr::get(AffineMap::get(3, 0, dims, b.getContext()));
+    };
+    auto iterator = [&](vector::IteratorType type) {
+      return vector::IteratorTypeAttr::get(b.getContext(), type);
+    };
+    auto p = iterator(vector::IteratorType::parallel);
+    auto r = iterator(vector::IteratorType::reduction);
+    auto op = b.create<vector::ContractionOp>(
+        loc, acc.getType(), lhs, rhs, acc,
+        b.getArrayAttr({makeMap({m, d}),
+                        transposed ? makeMap({n, d}) : makeMap({d, n}),
+                        makeMap({m, n})}),
+        b.getArrayAttr({p, p, r}));
+    op->setAttr("cpu.ordered_panel", b.getUnitAttr());
+    if (engine)
+      op->setAttr("ci.implementation", engine);
+    if (outputVectorized)
+      op->setAttr("cpu.output_vectorized", b.getUnitAttr());
+    if (auto flags = source->getAttr("fastmath"))
+      op->setAttr("fastmath", flags);
+    return op;
+  }
+};
+
+struct RetainedStrip {
+  scf::IfOp branch;
+  scf::ForOp replay;
+  OrderedLaneSplat seed;
+  Operation *cacheRead;
+  Value storage, record, peak, mass, weight;
+  SmallVector<Operation *> scoreOps, weightOps;
+};
+
+bool collectPointwise(scf::ForOp loop, ValueRange roots, ValueRange inputs,
+                      SmallVectorImpl<Operation *> &producers) {
+  llvm::SmallSetVector<Operation *, 16> work;
+  auto visit = [&](auto &self, Value value) -> bool {
+    if (llvm::is_contained(inputs, value) || loop.isDefinedOutsideOfLoop(value))
+      return true;
+    auto *op = value.getDefiningOp();
+    if (!op || !isStripPointwise(op) || !isMemoryEffectFree(op) ||
+        op->getBlock() != loop.getBody())
+      return false;
+    if (work.contains(op))
+      return true;
+    if (!llvm::all_of(op->getOperands(), [&](Value v) { return self(self, v); }))
+      return false;
+    work.insert(op);
+    return true;
+  };
+  if (!llvm::all_of(roots, [&](Value v) { return visit(visit, v); }))
+    return false;
+  llvm::append_range(producers, work);
+  return true;
+}
+
+// The cache branch is redundant once the maximum reached key is proven to
+// fit. Only specialize this case; a genuinely versioned replay keeps both
+// of its authored regions.
+std::optional<RetainedStrip> matchRetainedStrip(
+    scf::ForOp score, const OrderedDotPanel &dot, const OrderedValuePanel &value) {
+  auto fn = score->getParentOfType<func::FuncOp>();
+  auto replay = dyn_cast<scf::ForOp>(value.add->getParentOp());
+  auto branch = replay ? dyn_cast<scf::IfOp>(replay->getParentOp()) : scf::IfOp{};
+  if (!branch || !branch->hasAttr("cpu.window_branch") ||
+      branch->getBlock() != score->getBlock() ||
+      branch.thenBlock() != replay->getBlock() ||
+      !llvm::hasSingleElement(branch.thenBlock()->without_terminator()) ||
+      !llvm::equal(branch.thenYield().getOperands(), replay.getResults()) ||
+      replay.getNumResults() != 2 || score.getNumResults() != 1 ||
+      replay.getLowerBound() != score.getLowerBound() ||
+      replay.getUpperBound() != score.getUpperBound() ||
+      staticCpuIndexVal(fn, replay.getStep()) != 1 ||
+      staticCpuIndexVal(fn, score.getLowerBound()) != 0 ||
+      replay.getResult(0).getType() != score.getResult(0).getType())
+    return std::nullopt;
+  auto condition = branch.getCondition().getDefiningOp<arith::CmpIOp>();
+  auto span = condition ? condition.getLhs().getDefiningOp<arith::SubIOp>()
+                        : arith::SubIOp{};
+  if (!span || condition.getPredicate() != arith::CmpIPredicate::sle ||
+      span.getLhs() != score.getUpperBound() || span.getRhs() != score.getLowerBound())
+    return std::nullopt;
+  auto end = maxStaticCpuIndexVal(fn, score.getUpperBound());
+  auto capacity = staticCpuIndexVal(fn, condition.getRhs());
+  if (!end || !capacity || *end > *capacity)
+    return std::nullopt;
+
+  auto seed = replay.getInitArgs()[1].getDefiningOp<OrderedLaneSplat>();
+  auto peak = score.getBody()->getTerminator()->getOperand(0).getDefiningOp<arith::MaxNumFOp>();
+  auto mass = replay.getBody()->getTerminator()->getOperand(0).getDefiningOp<arith::AddFOp>();
+  if (!seed || !peak || !mass ||
+      peak.getLhs() != score.getRegionIterArgs()[0] ||
+      mass.getLhs() != replay.getRegionIterArgs()[0] ||
+      !kir::hasFastMath(mass, arith::FastMathFlags::reassoc) ||
+      (!score->hasAttr("kir.reassociate") &&
+       !kir::hasFastMath(peak, arith::FastMathFlags::reassoc)))
+    return std::nullopt;
+
+  auto isKey = [&](scf::ForOp loop, Value v) {
+    if (v == loop.getInductionVar())
+      return true;
+    auto offset = v.getDefiningOp<arith::SubIOp>();
+    return offset && offset.getLhs() == loop.getInductionVar() &&
+           staticCpuIndexVal(fn, offset.getRhs()) == 0;
+  };
+  BufferStore store;
+  for (Operation &op : score.getBody()->without_terminator()) {
+    if (isMemoryEffectFree(&op) || isa<OrderedSliceRead>(op))
+      continue;
+    auto guard = dyn_cast<scf::IfOp>(&op);
+    if (store || !guard || !guard->hasAttr("cpu.window_guard") ||
+        !guard.getElseRegion().empty() ||
+        !llvm::hasSingleElement(guard.thenBlock()->without_terminator()))
+      return std::nullopt;
+    store = dyn_cast<BufferStore>(guard.thenBlock()->front());
+    auto check = guard.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!store || !check || check.getPredicate() != arith::CmpIPredicate::slt ||
+        store.getIndices().size() != 1 ||
+        check.getLhs() != store.getIndices().front() ||
+        staticCpuIndexVal(fn, check.getRhs()).value_or(-1) < *end ||
+        !isKey(score, store.getIndices().front()))
+      return std::nullopt;
+  }
+  if (!store)
+    return std::nullopt;
+  auto storage = store.getBuffer().getDefiningOp<LocalBuffer>();
+  if (!storage || storage.getElements() < uint64_t(*end) ||
+      storage->getBlock() != score->getBlock())
+    return std::nullopt;
+
+  BufferLoad load;
+  for (Operation &op : replay.getBody()->without_terminator()) {
+    if (isMemoryEffectFree(&op) || isa<OrderedSliceRead>(op))
+      continue;
+    auto candidate = dyn_cast<BufferLoad>(&op);
+    if (load || !candidate || candidate.getBuffer() != store.getBuffer() ||
+        candidate.getIndices().size() != 1 || !isKey(replay, candidate.getIndices().front()))
+      return std::nullopt;
+    load = candidate;
+  }
+  if (!load)
+    return std::nullopt;
+  Value narrow = value.weightSplat->getOperand(0);
+  if (auto extend = narrow.getDefiningOp<arith::ExtFOp>())
+    narrow = extend.getIn();
+  RetainedStrip strip{branch, replay, seed, load, store.getBuffer(), store.getValue(),
+                      peak.getRhs(), mass.getRhs(), narrow, {}, {}};
+  if (!collectPointwise(score, ValueRange{strip.record, strip.peak},
+                        ValueRange{dot.dot->getResult(0), score.getInductionVar()},
+                        strip.scoreOps) ||
+      !collectPointwise(replay, ValueRange{strip.mass, strip.weight},
+                        ValueRange{load.getResult(), replay.getInductionVar()},
+                        strip.weightOps))
+    return std::nullopt;
+  return strip;
+}
+
+struct OnlineTiles {
+  const OrderedDotPanel &dot;
+  const OnlineValueStrip &online;
+  int64_t rows, tokens, depth, columns;
+  const RetainedStrip *retained = nullptr;
+  bool bufferOutput = false;
+
+  Value points(OpBuilder &b, Location loc, Value first) const {
+    auto type = VectorType::get({tokens}, b.getI64Type());
+    Value offsets = b.create<vector::StepOp>(loc, VectorType::get({tokens}, b.getIndexType()));
+    offsets = b.create<arith::IndexCastOp>(loc, type, offsets);
+    Value base = b.create<arith::IndexCastOp>(loc, b.getI64Type(), first);
+    return b.create<arith::AddIOp>(
+        loc, offsets, b.create<vector::BroadcastOp>(loc, type, base));
+  }
+
+  Value scorePanel(OpBuilder &b, Location loc, const IRMapping &first,
+                   Value key, Value queries) const {
+    StripBuilder block{b, loc};
+    Value zero = block.index(0);
+    auto engine = dot.dot->getAttrOfType<StringAttr>("cpu.panel_engine");
+    auto product = dot.dot->getOperand(0).getDefiningOp<arith::MulFOp>();
+    bool outer = !engine && (dot.element.isF16() ||
+                            (dot.element.isBF16() && product &&
+                             kir::permitsBf16Dot(dot.dot) && kir::permitsBf16Dot(product)));
+    auto qk = [&](OpBuilder &builder, Value offset, Value prior) {
+      StripBuilder panel{builder, loc};
+      Value q = queries ? queries : panel.read(dot.query, first,
+          first.lookup(dot.query->getOperands().back()), offset, rows, depth);
+      Value k = panel.read(dot.key, first, key, offset, tokens, depth);
+      return panel.contract(q, k, prior, true, dot.dot, outer, engine);
+    };
+    Value scores = block.zeros(VectorType::get({rows, tokens}, b.getF32Type()));
+    if (depth == dot.depth)
+      return qk(b, zero, scores);
+    return b.create<scf::ForOp>(
+        loc, zero, block.index(dot.depth), block.index(depth), ValueRange{scores},
+        [&](OpBuilder &inner, Location at, Value offset, ValueRange acc) {
+          inner.create<scf::YieldOp>(at, qk(inner, offset, acc.front()));
+        }).getResult(0);
+  }
+
+  std::pair<Value, bool> stripEnd(OpBuilder &b, scf::ForOp source,
+                                  const IRMapping &lane) const {
+    auto fn = source->getParentOfType<func::FuncOp>();
+    auto lo = staticCpuIndexVal(fn, source.getLowerBound());
+    auto hi = staticCpuIndexVal(fn, source.getUpperBound());
+    if ((lo && hi && *hi >= *lo && (*hi - *lo) % tokens == 0) ||
+        (lo == 0 && isStaticCpuMultipleOf(fn, source.getUpperBound(), tokens)))
+      return {lane.lookupOrDefault(source.getUpperBound()), true};
+    auto loc = source.getLoc();
+    StripBuilder tile{b, loc};
+    Value first = lane.lookupOrDefault(source.getLowerBound());
+    Value last = lane.lookupOrDefault(source.getUpperBound());
+    Value span = b.create<arith::SubIOp>(loc, last, first);
+    span = b.create<arith::MaxSIOp>(loc, span, tile.index(0));
+    Value rem = b.create<arith::RemSIOp>(loc, span, tile.index(tokens));
+    return {b.create<arith::AddIOp>(
+                loc, first, b.create<arith::SubIOp>(loc, span, rem)), false};
+  }
+
+  void bindRemainder(OpBuilder &b, scf::ForOp source, IRMapping &member,
+                     SmallVectorImpl<Value> &results, Value full, bool exact) const {
+    if (!exact) {
+      IRMapping tail = member;
+      auto loop = mlir::cast<scf::ForOp>(b.clone(*source, tail));
+      loop.setLowerBound(full);
+      loop.getInitArgsMutable().assign(results);
+      results.assign(loop.getResults().begin(), loop.getResults().end());
+    }
+    member.map(source.getResults(), results);
+  }
+
+  Value vectorize(OpBuilder &b, Value v, DenseMap<Value, Value> &terms,
+                  const IRMapping &lane) const {
+    if (auto value = terms.lookup(v))
+      return value;
+    Value scalar = lane.lookupOrDefault(v);
+    Type element = v.getType();
+    if (element.isIndex()) {
+      element = b.getI64Type();
+      scalar = b.create<arith::IndexCastOp>(v.getLoc(), element, scalar);
+    }
+    auto type = VectorType::get({tokens}, element);
+    Value result = b.create<vector::BroadcastOp>(v.getLoc(), type, scalar);
+    terms[v] = result;
+    return result;
+  }
+
+  void vectorize(OpBuilder &b, ArrayRef<Operation *> producers,
+                 DenseMap<Value, Value> &terms, const IRMapping &lane) const {
+    for (Operation *op : producers) {
+      Value old = op->getResult(0);
+      if (terms.contains(old))
+        continue;
+      auto loc = op->getLoc();
+      Type elem = old.getType().isIndex() ? b.getI64Type() : old.getType();
+      auto type = VectorType::get({tokens}, elem);
+      if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
+        auto attr = mlir::cast<TypedAttr>(constant.getValue());
+        if (old.getType().isIndex())
+          attr = b.getI64IntegerAttr(mlir::cast<IntegerAttr>(attr).getInt());
+        terms[old] = b.create<arith::ConstantOp>(loc, type,
+                                              SplatElementsAttr::get(type, attr));
+        continue;
+      }
+      SmallVector<Value> args;
+      for (Value input : op->getOperands())
+        args.push_back(vectorize(b, input, terms, lane));
+      if (isa<arith::IndexCastOp>(op) && args.front().getType() == type) {
+        terms[old] = args.front();
+        continue;
+      }
+      OperationState state(loc, op->getName());
+      state.addOperands(args);
+      state.addTypes(type);
+      state.addAttributes(op->getAttrs());
+      terms[old] = b.create(state)->getResult(0);
+    }
+  }
+
+  void emitScores(OpBuilder &b, scf::ForOp source,
+                  MutableArrayRef<IRMapping> members) const {
+    auto loc = source.getLoc();
+    StripBuilder tile{b, loc};
+    auto &first = members.front();
+    auto [end, exact] = stripEnd(b, source, first);
+    Value q;
+    if (depth == dot.depth)
+      q = tile.read(dot.query, first, first.lookup(dot.query->getOperands().back()),
+                    tile.index(0), rows, depth);
+    auto init = llvm::map_to_vector(members, [&](IRMapping &member) {
+      return member.lookupOrDefault(source.getInitArgs()[0]);
+    });
+    auto strips = b.create<scf::ForOp>(
+        loc, first.lookupOrDefault(source.getLowerBound()), end, tile.index(tokens), init,
+        [&](OpBuilder &body, Location at, Value key, ValueRange peaks) {
+          Value scores = scorePanel(body, at, first, key, q);
+          Value indices = points(body, at, key);
+          SmallVector<Value> next;
+          for (auto [row, member] : llvm::enumerate(members)) {
+            Value score = body.create<vector::ExtractOp>(at, scores, row);
+            DenseMap<Value, Value> terms{{dot.dot->getResult(0), score},
+                                         {source.getInductionVar(), indices}};
+            vectorize(body, retained->scoreOps, terms, member);
+            body.create<vector::TransferWriteOp>(
+                at, vectorize(body, retained->record, terms, member),
+                member.lookup(retained->storage), ValueRange{key},
+                ArrayRef<bool>{true});
+            Value maximum = body.create<vector::ReductionOp>(
+                at, vector::CombiningKind::MAXNUMF,
+                vectorize(body, retained->peak, terms, member));
+            next.push_back(body.create<arith::MaxNumFOp>(at, peaks[row], maximum));
+          }
+          body.create<scf::YieldOp>(at, next);
+        });
+    for (auto [member, result] : llvm::zip_equal(members, strips.getResults())) {
+      SmallVector<Value, 1> outputs{result};
+      bindRemainder(b, source, member, outputs, end, exact);
+    }
+  }
+
+  void emit(OpBuilder &b, scf::ForOp source, MutableArrayRef<IRMapping> lanes,
+            OrderedLaneSplat initialOutput) const {
+    auto loc = source.getLoc();
+    StripBuilder tile{b, loc};
+    auto first = lanes.front().lookupOrDefault(source.getLowerBound());
+    auto zero = tile.index(0), step = tile.index(tokens);
+    auto rowType = VectorType::get({online.columns}, b.getF32Type());
+    auto args = source.getRegionIterArgs();
+    auto weightType = VectorType::get({rows, tokens}, online.weight.getType());
+    unsigned outIndex = retained ? 1 : 2;
+    unsigned massIndex = retained ? 0 : 1;
+    auto [full, exact] = stripEnd(b, source, lanes.front());
+    SmallVector<Value> init;
+    for (auto &lane : lanes) {
+      for (auto [i, v] : llvm::enumerate(source.getInitArgs())) {
+        if (i == outIndex)
+          init.push_back(b.create<vector::BroadcastOp>(
+              loc, rowType, lane.lookupOrDefault(initialOutput.getScalar())));
+        else
+          init.push_back(lane.lookupOrDefault(v));
+      }
+    }
+    Value storage;
+    if (bufferOutput) {
+      int64_t elements = rows * online.columns;
+      storage = b.create<LocalBuffer>(loc, MemRefType::get({elements}, b.getF32Type()),
+                                      b.getI64IntegerAttr(elements), TypeAttr::get(b.getF32Type()),
+                                      b.getStringAttr("value_accumulator"));
+      for (int64_t row = 0; row < rows; ++row)
+        b.create<vector::TransferWriteOp>(
+            loc, init[row * args.size() + outIndex], storage,
+            ValueRange{tile.index(row * online.columns)}, ArrayRef<bool>{true});
+    }
+    Value queries;
+    if (!retained && depth == dot.depth)
+      queries = tile.read(dot.query, lanes.front(),
+                          lanes.front().lookup(dot.query->getOperands().back()), zero, rows, depth);
+    auto strips = b.create<scf::ForOp>(
+        loc, first, full, step, init,
+        [&](OpBuilder &body, Location at, Value keyStart, ValueRange carry) {
+          StripBuilder block{body, at};
+          Value scores = retained ? Value() :
+              scorePanel(body, at, lanes.front(), keyStart, queries);
+          Value indices = points(body, at, keyStart);
+
+          Value weights = block.zeros(weightType);
+          SmallVector<Value> next(carry.size()), alphas;
+          for (int64_t row = 0; row < rows; ++row) {
+            IRMapping lane = lanes[row];
+            ValueRange state = carry.slice(row * args.size(), args.size());
+            lane.map(args, state);
+            unsigned base = row * args.size();
+            DenseMap<Value, Value> terms{{source.getInductionVar(), indices}};
+            Value alpha;
+            Value priorMass = state[massIndex];
+            if (retained) {
+              Value pad = body.create<arith::ConstantFloatOp>(at, APFloat(0.0f),
+                                                              body.getF32Type());
+              auto type = VectorType::get({tokens}, body.getF32Type());
+              terms[retained->cacheRead->getResult(0)] = body.create<vector::TransferReadOp>(
+                  at, type, lane.lookup(retained->storage), ValueRange{keyStart}, pad,
+                  ArrayRef<bool>{true});
+            } else {
+              terms[dot.dot->getResult(0)] = body.create<vector::ExtractOp>(at, scores, row);
+              vectorize(body, online.scores, terms, lane);
+              auto peak = body.create<vector::ReductionOp>(
+                  at, vector::CombiningKind::MAXNUMF,
+                  vectorize(body, online.score, terms, lane));
+              Value center = body.create<arith::MaxNumFOp>(at, state[0], peak);
+              lane.map(online.peak, center);
+              for (auto *op : online.scale)
+                body.clone(*op, lane);
+              alpha = lane.lookupOrDefault(online.alpha);
+              next[base] = center;
+              priorMass = body.create<arith::MulFOp>(at, priorMass, alpha);
+            }
+            vectorize(body, online.weights, terms, lane);
+            Value weight = vectorize(body, online.weight, terms, lane);
+            weights = body.create<vector::InsertOp>(at, weight, weights, row);
+            Value mass = body.create<vector::ReductionOp>(
+                at, vector::CombiningKind::ADD,
+                vectorize(body, online.mass, terms, lane));
+            next[base + massIndex] = body.create<arith::AddFOp>(at, priorMass, mass);
+            if (online.seen) {
+              auto bytes = VectorType::get({tokens}, body.getI8Type());
+              Value bits = body.create<arith::ExtUIOp>(
+                  at, bytes, vectorize(body, online.seen, terms, lane));
+              Value any = body.create<vector::ReductionOp>(
+                  at, vector::CombiningKind::MAXUI, bits);
+              Value zero = body.create<arith::ConstantIntOp>(at, 0, 8);
+              Value seen = body.create<arith::CmpIOp>(at, arith::CmpIPredicate::ne,
+                                                     any, zero);
+              next[base + 3] = body.create<arith::OrIOp>(at, state[3], seen);
+            }
+            alphas.push_back(alpha);
+            next[base + outIndex] = state[outIndex];
+          }
+
+          auto valueRow = VectorType::get({columns}, body.getF32Type());
+          auto valueTile = VectorType::get({rows, columns}, body.getF32Type());
+          for (int64_t col = 0; col < online.columns; col += columns) {
+            Value acc = block.zeros(valueTile);
+            for (int64_t row = 0; row < rows; ++row) {
+              Value prior = carry[row * args.size() + outIndex];
+              if (storage) {
+                Value pad = body.create<arith::ConstantFloatOp>(at, APFloat(0.0f),
+                                                                body.getF32Type());
+                prior = body.create<vector::TransferReadOp>(
+                    at, valueRow, storage, ValueRange{block.index(row * online.columns + col)},
+                    pad, ArrayRef<bool>{true});
+              }
+              if (!retained) {
+                Value scale = body.create<vector::BroadcastOp>(at, valueRow, alphas[row]);
+                prior = body.create<arith::MulFOp>(at, prior, scale);
+              }
+              acc = body.create<vector::InsertOp>(at, prior, acc, row);
+            }
+            Value values = block.read(online.values, lanes.front(), keyStart,
+                                      block.index(col), tokens, columns);
+            auto engine = online.add->getAttrOfType<StringAttr>("cpu.pv_engine");
+            Value pv = block.contract(weights, values, acc, false, online.add,
+                                      !engine && !online.weight.getType().isF32(), engine);
+            for (int64_t row = 0; row < rows; ++row) {
+              auto i = row * args.size() + outIndex;
+              Value part = body.create<vector::ExtractOp>(at, pv, row);
+              if (storage)
+                body.create<vector::TransferWriteOp>(
+                    at, part, storage, ValueRange{block.index(row * online.columns + col)},
+                    ArrayRef<bool>{true});
+              else
+                next[i] = part;
+            }
+          }
+          body.create<scf::YieldOp>(at, next);
+        });
+    for (int64_t row = 0; row < rows; ++row) {
+      auto &lane = lanes[row];
+      SmallVector<Value> results(strips.getResults().slice(row * args.size(), args.size()));
+      if (storage) {
+        Value pad = b.create<arith::ConstantFloatOp>(loc, APFloat(0.0f), b.getF32Type());
+        results[outIndex] = b.create<vector::TransferReadOp>(
+            loc, rowType, storage, ValueRange{tile.index(row * online.columns)}, pad,
+            ArrayRef<bool>{true});
+      }
+      results[outIndex] = b.create<LaneVectorOp>(loc, initialOutput.getType(), results[outIndex],
+                                                initialOutput.getShapeView(), initialOutput.getAxisAttr());
+      bindRemainder(b, source, lane, results, full, exact);
+    }
+  }
+};
+} // namespace
+
+bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfile &profile,
+                             const ProjectionOperands &projection, int64_t rows) {
+  if (!projection.scores)
+    return false;
+  const auto &dot = *projection.scores;
+  auto *machine = profile.services.get<RowMachine>();
+  auto innermost = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
+  auto geometry = space.getAttrOfType<DictionaryAttr>("cpu.vector_panel");
+  auto tokens = geometry ? geometry.getAs<IntegerAttr>("token_tile") : IntegerAttr{};
+  auto loop = dyn_cast<scf::ForOp>(dot.dot->getParentOp());
+  if (!machine || !machine->panelRowSweeps || !machine->separateValueProjection ||
+      !innermost || !tokens || !loop || rows < 2 || tokens.getInt() < 2 ||
+      space.hasAttr("cpu.owner_pitch") ||
+      space.hasAttr("cpu.column_partitions") || space.hasAttr("cpu.fold_tile") ||
+      space.hasAttr("cpu.value_width"))
+    return false;
+  auto &body = space.getRegion(0).front();
+  auto fn = space.getParentOfType<func::FuncOp>();
+  int64_t axis = innermost.getInt();
+  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  if (ownerRadices(space).front() != axis)
+    return false;
+  Value owner = body.getArgument(axis);
+  auto extent = dimOfCpuView(fn, space.getOperand(axis), "cpu.shape", axes[axis]);
+  auto grain = space.getAttrOfType<IntegerAttr>("cpu.grain");
+  if (loop->getBlock() != &body || staticCpuIndexVal(fn, loop.getStep()) != 1 ||
+      dot.query->getOperands().back() != owner || extent <= 0 || extent % rows ||
+      !grain || grain.getInt() % rows ||
+      llvm::any_of(body.getOps<memref::AllocaOp>(), [](memref::AllocaOp op) {
+        return !isTaskPrivateBuffer(op);
+      }))
+    return false;
+  // The selected group has a shared key interval, while each score expression
+  // retains its own predicate and freshly selected normalization center.
+  auto commonBound = [](Value value) {
+    auto *op = value.getDefiningOp();
+    return op && (op->hasAttr("cpu.owner_common") || isa<arith::ConstantOp>(op));
+  };
+  if (!commonBound(loop.getLowerBound()) || !commonBound(loop.getUpperBound()))
+    return false;
+  auto online = matchOnlineStrip(loop, dot, rows);
+  auto retained = !online && projection.values
+                      ? matchRetainedStrip(loop, dot, *projection.values)
+                      : std::nullopt;
+  if (retained)
+    online = OnlineValueStrip{{}, {}, {}, retained->mass, retained->weight, {},
+                              projection.values->read,
+                              dyn_cast<arith::AddFOp>(projection.values->add),
+                              projection.values->columns, {}, {}, retained->weightOps};
+  auto initial = retained ? retained->seed :
+      online ? loop.getInitArgs()[2].getDefiningOp<OrderedLaneSplat>() : OrderedLaneSplat{};
+  if (!initial)
+    return false;
+
+  int64_t width = online->columns;
+  if (auto selected = geometry.getAs<IntegerAttr>("value_width");
+      selected && selected.getInt() > 0 && width % selected.getInt() == 0)
+    width = selected.getInt();
+  bool bufferOutput = width < online->columns && geometry.contains("buffer_values");
+  if (width != online->columns && !bufferOutput)
+    return false;
+  int64_t depth = std::gcd(dot.depth, tokens.getInt());
+  int64_t bytes = (rows + tokens.getInt()) * dot.depth * (2 + 4 + 1) +
+                  rows * tokens.getInt() * (4 + 1);
+  int64_t lanes = machine->vectorBits / 32;
+  if (dot.dot->hasAttr("cpu.panel_engine") ||
+      (lanes > 0 && dot.depth % lanes == 0 && tokens.getInt() % lanes == 0 &&
+       dot.depth <= 4096 / std::max(rows, tokens.getInt()) &&
+       bytes <= std::min(machine->ownerStackBytes, machine->l1CacheBytes)))
+    depth = dot.depth;
+
+  OpBuilder b(&body.front());
+  SmallVector<Operation *> original;
+  for (Operation &op : body.without_terminator())
+    original.push_back(&op);
+  SmallVector<IRMapping> members(rows);
+  auto loc = space.getLoc();
+  Operation *groupStart = taskSetupEnd(body);
+  OnlineTiles strips{dot, *online, rows, tokens.getInt(), depth, width,
+                    retained ? &*retained : nullptr, bufferOutput};
+  for (Operation *op : original) {
+    if (op == groupStart) {
+      members.front().map(owner, owner);
+      for (int64_t row = 1; row < rows; ++row) {
+        Value offset = b.create<arith::ConstantIndexOp>(loc, row);
+        members[row].map(owner, b.create<arith::AddIOp>(loc, owner, offset));
+      }
+    }
+    if (op == loop.getOperation()) {
+      if (retained)
+        strips.emitScores(b, loop, members);
+      else
+        strips.emit(b, loop, members, initial);
+      continue;
+    }
+    if (retained && op == retained->branch.getOperation()) {
+      strips.emit(b, retained->replay, members, initial);
+      for (auto &member : members)
+        for (auto [branch, replay] :
+             llvm::zip_equal(retained->branch.getResults(), retained->replay.getResults()))
+          member.map(branch, member.lookup(replay));
+      continue;
+    }
+    bool common = op->hasAttr("cpu.task_setup") || isa<memref::AllocaOp>(op) ||
+                  (op->hasAttr("cpu.owner_common") &&
+                   (isa<arith::FloorDivSIOp>(op) ||
+                    llvm::all_of(op->getOperands(), [&](Value v) {
+                      return llvm::all_of(members, [&](const IRMapping &member) {
+                        return member.lookupOrDefault(v) == members.front().lookupOrDefault(v);
+                      });
+                    })));
+    b.clone(*op, members.front());
+    for (auto &member : llvm::drop_begin(members)) {
+      if (!common)
+        b.clone(*op, member);
+      else
+        for (Value result : op->getResults())
+          member.map(result, members.front().lookup(result));
+    }
+  }
+  for (auto *op : llvm::reverse(original))
+    op->erase();
+  space.setAttr("cpu.explicit_owner_group", b.getUnitAttr());
+  space.removeAttr("cpu.batch_score_window");
+  space.removeAttr("cpu.score_cache");
+  return true;
+}
+} // namespace intentdsl::cpu

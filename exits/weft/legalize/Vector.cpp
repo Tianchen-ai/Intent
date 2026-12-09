@@ -137,11 +137,7 @@ Value extract(OpBuilder &b, Location loc, Value vector, Value index) {
 }
 
 WeftType panelVectorType(VectorType type) {
-  SmallVector<int64_t, 2> axes;
-  for (int64_t axis = 0; axis < type.getRank(); ++axis)
-    axes.push_back(axis + 1);
-  return WeftType::getValue(type.getContext(), type.getElementType(),
-                            type.getShape(), axes);
+  return memberVectorType(type);
 }
 
 Value relabel(OpBuilder &b, Location loc, WeftType type, Value input,
@@ -466,6 +462,42 @@ Value physicalOperand(Value value) {
   auto bridge = value.getDefiningOp<UnrealizedConversionCastOp>();
   return bridge && bridge.getInputs().size() == 1 ? bridge.getInputs().front() : value;
 }
+
+struct PanelRead : OpRewritePattern<vector::TransferReadOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::TransferReadOp op,
+                                PatternRewriter &rw) const override {
+    auto type = op.getVectorType();
+    Value view = physicalOperand(op.getSource());
+    auto viewType = dyn_cast<WeftType>(view.getType());
+    if (type.getRank() != 2 || type.isScalable() || op.getMask() ||
+        !op.getPermutationMap().isMinorIdentity() || !op.isDimInBounds(0) ||
+        !op.isDimInBounds(1) || !viewType ||
+        viewType.getKind() != WeftTypeKind::View ||
+        viewType.getDims().size() != op.getIndices().size())
+      return failure();
+    auto loc = op.getLoc();
+    auto axes = viewType.getAxes().take_back(2);
+    auto element = viewType.getElementType();
+    auto sliceType = WeftType::getSlice(rw.getContext(), element,
+                                        viewType.getDims().take_back(2), axes);
+    auto indices = op.getIndices();
+    SmallVector<Attribute> selectors(indices.size() - 2, rw.getStringAttr("index"));
+    selectors.append(2, rw.getStringAttr("all"));
+    SmallVector<Value> inputs{view};
+    llvm::append_range(inputs, indices.drop_back(2));
+    Value slice = rw.create<TaskSliceOp>(loc, sliceType, inputs,
+                                        rw.getArrayAttr(selectors), sliceType, false);
+    auto nativeType = WeftType::getValue(rw.getContext(), element, type.getShape(), axes);
+    Value panel = rw.create<TaskSubviewOp>(
+        loc, nativeType, ValueRange{slice, indices[indices.size() - 2], indices.back()},
+        rw.getI64IntegerAttr(type.getDimSize(0)), rw.getDenseI64ArrayAttr(type.getShape()),
+        IntegerAttr(), rw.getBoolAttr(true));
+    rw.replaceOp(op, castBetween(rw, loc, type,
+                                 relabel(rw, loc, panelVectorType(type), panel, axes)));
+    return success();
+  }
+};
 
 template <typename Op>
 struct ScalarAccess : OpRewritePattern<Op> {
@@ -968,14 +1000,16 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
     Value lhs = bound(op.getLhs()), rhs = bound(op.getRhs()), acc = bound(op.getAcc());
     if (!lhs || !rhs || !acc)
       return failure();
+    bool explicitPanel = op->hasAttr("cpu.ordered_panel");
     auto left = cast<WeftType>(lhs.getType()), right = cast<WeftType>(rhs.getType());
     auto result = cast<WeftType>(acc.getType());
     if (left.getAxes().size() != 2 || right.getAxes().size() != 2 ||
-        result.getAxes().size() != 2 || left.getAxes()[1] != right.getAxes()[rk] ||
-        left.getAxes()[0] != result.getAxes()[0] ||
-        right.getAxes()[1 - rk] != result.getAxes()[1])
+        result.getAxes().size() != 2 ||
+        (!explicitPanel && (left.getAxes()[1] != right.getAxes()[rk] ||
+                           left.getAxes()[0] != result.getAxes()[0] ||
+                           right.getAxes()[1 - rk] != result.getAxes()[1])))
       return failure();
-    if (op->hasAttr("weft.outer_product")) {
+    if (op->hasAttr("weft.outer_product") || op->hasAttr("cpu.output_vectorized")) {
       // DenseOuterProduct packs a transposed FP16/BF16 right-hand strip into
       // FP32 once, then reuses it across the owner rows.
       auto element = left.getElementType();
@@ -1007,6 +1041,18 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
       engine = selected.getValue().split("::").second;
     }
     auto loc = op.getLoc();
+    if (explicitPanel) {
+      auto axisCast = [&](Value value, WeftType type, ArrayRef<int64_t> axes) {
+        auto desired = WeftType::getValue(rw.getContext(), type.getElementType(),
+                                          type.getDims(), axes);
+        return relabel(rw, loc, desired, value, type.getAxes());
+      };
+      lhs = axisCast(lhs, left, {1, 3});
+      rhs = rk == 0 ? axisCast(rhs, right, {3, 2}) : axisCast(rhs, right, {2, 3});
+      acc = axisCast(acc, result, {1, 2});
+      left = cast<WeftType>(lhs.getType());
+      result = cast<WeftType>(acc.getType());
+    }
     auto product = rw.create<TaskContractOp>(
         loc, result, ValueRange{lhs, rhs}, "outer_contract",
         ArrayRef<int64_t>{left.getAxes()[1]}, result.getElementType(), engine,
@@ -1026,12 +1072,19 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
 LogicalResult realizeOrderedContractions(Operation &kernel,
                                          const compilerinfra::TargetProfile &profile) {
   SmallVector<Operation *> stripOps;
+  SmallVector<Operation *> panels;
   kernel.walk([&](vector::ContractionOp contract) {
     for (Value operand : contract->getOperands())
       if (auto bridge = operand.getDefiningOp<UnrealizedConversionCastOp>())
         stripOps.push_back(bridge);
     stripOps.push_back(contract);
     llvm::append_range(stripOps, contract->getUsers());
+  });
+  kernel.walk([&](Operation *op) {
+    if (isa<vector::TransferReadOp, vector::ExtractOp, vector::InsertOp,
+            vector::BroadcastOp, UnrealizedConversionCastOp>(op) ||
+        (isa<arith::ConstantOp>(op) && isa<VectorType>(op->getResult(0).getType())))
+      panels.push_back(op);
   });
   RewritePatternSet patterns(kernel.getContext());
   patterns.add<ValueContraction>(kernel.getContext(), profile, true);
@@ -1041,12 +1094,18 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
   config.strictMode = GreedyRewriteStrictness::ExistingAndNewOps;
   config.fold = false;
   config.cseConstants = false;
+  if (llvm::any_of(stripOps, [](Operation *op) { return op->hasAttr("cpu.ordered_panel"); })) {
+    patterns.add<PanelRead, PanelConstant, PanelExtract, PanelInsert, Broadcast,
+                 PanelBridge>(kernel.getContext());
+    for (Operation *op : panels)
+      stripOps.push_back(op);
+  }
   if (!stripOps.empty() &&
       failed(applyOpPatternsGreedily(stripOps, std::move(patterns), config)))
     return failure();
   SmallVector<Operation *> outerOps;
   kernel.walk([&](vector::ContractionOp contract) {
-    if (contract->hasAttr("weft.outer_product"))
+    if (contract->hasAttr("weft.outer_product") || contract->hasAttr("cpu.output_vectorized"))
       outerOps.push_back(contract);
   });
   if (outerOps.empty())

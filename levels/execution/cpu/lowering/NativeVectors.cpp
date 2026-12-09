@@ -141,6 +141,9 @@ struct LowerNativeVectors
     }
     SmallVector<Operation *> panels;
     getOperation().walk([&](Operation *op) {
+      for (auto *parent = op->getParentOp(); parent; parent = parent->getParentOp())
+        if (parent->hasAttr("cpu.explicit_owner_group"))
+          return;
       if (auto transfer = dyn_cast<VectorTransferOpInterface>(op);
           transfer && transfer.getVectorType().getRank() > 1) {
         panels.push_back(op);

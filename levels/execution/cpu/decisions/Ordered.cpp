@@ -776,11 +776,15 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
            scoreSlotLimit(*p.services.get<RowMachine>()) / batch.getInt()))
     return space.emitError("invalid materialized score window");
 
+  bool explicitGroup = space.hasAttr("cpu.explicit_owner_group");
   Operation *localBuf = nullptr;
   Operation *scoreStore = nullptr, *scoreLoad = nullptr;
   SmallVector<Operation *> fullWindowReads;
   auto validAccess = [&](Value buffer, Type valueType, OperandRange indices) {
-    if (!localBuf || buffer != localBuf->getResult(0))
+    auto *storage = explicitGroup ? buffer.getDefiningOp() : localBuf;
+    if (!storage || storage->getName().getStringRef() != "cpu.local_buffer" ||
+        storage->getBlock() != &space.getRegion(0).front() ||
+        buffer != storage->getResult(0))
       return false;
     auto memref = cast<MemRefType>(buffer.getType());
     return valueType == memref.getElementType() &&
@@ -793,7 +797,8 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
               return WalkResult::advance();
             auto n = op->getName().getStringRef();
             if (n == "cpu.local_buffer") {
-              if (localBuf || op->getBlock() != &space.getRegion(0).front())
+              if ((!explicitGroup && localBuf) ||
+                  op->getBlock() != &space.getRegion(0).front())
                 return WalkResult::interrupt();
               auto elems = op->getAttrOfType<IntegerAttr>("elements");
               auto role = op->getAttrOfType<StringAttr>("role");
@@ -804,7 +809,8 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
                 return WalkResult::interrupt();
               localBuf = op;
             } else if (n == "cpu.buffer_store") {
-              if (scoreStore || !validAccess(op->getOperand(1), op->getOperand(0).getType(),
+              if ((!explicitGroup && scoreStore) ||
+                  !validAccess(op->getOperand(1), op->getOperand(0).getType(),
                                              op->getOperands().drop_front(2)))
                 return WalkResult::interrupt();
               scoreStore = op;
@@ -815,7 +821,7 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
               auto branch = op->getParentOfType<scf::IfOp>();
               if (window && (!branch || !branch->hasAttr("cpu.window_branch")))
                 fullWindowReads.push_back(op);
-              else if (!scoreLoad)
+              else if (explicitGroup || !scoreLoad)
                 scoreLoad = op;
               else
                 return WalkResult::interrupt();
@@ -952,7 +958,7 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
         return branchIf.emitError(
             "window replay branch must read score window at (iv - lo)");
     }
-  } else if (localBuf || scoreStore || scoreLoad) {
+  } else if (!explicitGroup && (localBuf || scoreStore || scoreLoad)) {
     return space.emitError("unexpected local buffer in unbuffered owner task");
   }
   return success();

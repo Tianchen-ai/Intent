@@ -8,6 +8,9 @@
 namespace intentdsl::cpu {
 using namespace mlir;
 
+bool materializeOrderedTiles(Operation &, const compilerinfra::TargetProfile &,
+                             const ProjectionOperands &, int64_t);
+
 void bindScoreProjection(Operation &space, const OrderedDotPanel &score) {
   Builder b(space.getContext());
   space.setAttr("cpu.score_shape", b.getDenseI64ArrayAttr({score.tokens, score.depth}));
@@ -76,23 +79,26 @@ void bindProjectionOperands(Operation &space, const CallFacts &facts, int64_t ba
 struct BindOrderedProjections
     : PassWrapper<BindOrderedProjections, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BindOrderedProjections)
-  explicit BindOrderedProjections(const CallFacts &facts) : facts(facts) {}
-  CallFacts facts;
+  explicit BindOrderedProjections(const compilerinfra::TargetProfile &profile)
+      : profile(profile) {}
+  const compilerinfra::TargetProfile &profile;
 
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       if (!ownerTask(fn))
         continue;
       auto &space = fn.front().front().getRegion(0).front().front();
-      if (auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch"))
-        bindProjectionOperands(space, facts, batch.getInt());
+      if (auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch")) {
+        bindProjectionOperands(space, *profile.services.get<CallFacts>(), batch.getInt());
+        materializeOrderedTiles(space, profile, readProjectionOperands(space), batch.getInt());
+      }
     }
   }
 };
 } // namespace
 
 void addOrderedProjections(OpPassManager &pm, const compilerinfra::TargetProfile &profile) {
-  if (auto *facts = profile.services.get<CallFacts>())
-    pm.addPass(std::make_unique<BindOrderedProjections>(*facts));
+  if (profile.services.get<CallFacts>())
+    pm.addPass(std::make_unique<BindOrderedProjections>(profile));
 }
 } // namespace intentdsl::cpu

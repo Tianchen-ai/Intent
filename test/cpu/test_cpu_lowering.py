@@ -627,6 +627,30 @@ def test_weft_attention_online_and_brgemm_paths():
     assert vectorized.count("cpu.score_product") == 1
     assert "cpu.buffer_store" in vectorized and "cpu.buffer_load" in vectorized
     assert "cpu.online_pair" not in vectorized and "arith.truncf " in vectorized
+
+    # This profile has enough private cache for a complete retained score
+    # window. Both dot products and their bounded reads must exist in CPU IR.
+    packed = dict(
+        opts, arch="x86_64", isa_family="amx",
+        isa_extensions=["avx512f", "avx512_bf16", "avx512_fp16", "amx_bf16"],
+        amx_bf16=True, weft_version="0.2.0", l1_cache_bytes=49152,
+        l2_cache_bytes=2097152, private_stack_bytes=65536,
+        arguments=[
+            dict(arg, alias_group=i) if arg else None
+            for i, arg in enumerate(opts["arguments"])
+        ],
+    )
+    with Compiler(library) as base, base.derive({"exits": {"weft": {"options": packed}}}) as cc:
+        tiled = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
+        terminal = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
+    contracts = [line for line in tiled.splitlines() if "vector.contract" in line]
+    assert sum("vector<16x64xbf16>" in line for line in contracts) == 1
+    assert any(line.count("vector<16x16xbf16>") == 2 for line in contracts)
+    assert 'role = "score_window"' in tiled and 'role = "value_accumulator"' in tiled
+    assert "vector.transfer_write" in tiled and "vector.transfer_read" in tiled
+    assert "arith.truncf" in tiled and "cpu.online_pair" not in tiled
+    assert terminal.count('"weft_host.task_contract"') == len(contracts)
+
     with Compiler(library) as base:
         strict = dict(opts, fpmath_mode="strict")
         with base.derive({"exits": {"weft": {"options": strict}}}) as cc:

@@ -115,7 +115,10 @@ inline WeftType memberVectorType(mlir::VectorType t) {
   if (element.isIndex())
     element = mlir::IntegerType::get(t.getContext(), 64);
   // Transfers relabel this positive logical axis to or from the view axis.
-  return WeftType::getValue(t.getContext(), element, t.getShape(), {1});
+  llvm::SmallVector<int64_t, 2> axes;
+  for (int64_t axis = 0; axis < t.getRank(); ++axis)
+    axes.push_back(axis + 1);
+  return WeftType::getValue(t.getContext(), element, t.getShape(), axes);
 }
 
 template <typename Lookup, typename Bind>
