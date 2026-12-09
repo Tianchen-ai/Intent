@@ -38,23 +38,25 @@ Value OwnerConversion::materialize(ConversionPatternRewriter &rw, Location loc,
     return tiles.broadcast(value, type);
   if (auto tensor = dyn_cast<RankedTensorType>(value.getType())) {
     // Some strip producers physically keep a tile for an invariant result.
-    // Take the first live owner's bits so padded rows and NaNs do not affect
-    // the scalar forwarded to SCF.
-    Value lanes = tiles.lanes(tiles.rows);
-    Value limit = tiles.broadcast(tiles.integer(tiles.rows), lanes.getType());
-    Value first = tiles.reduce(tiles.select(tiles.active, lanes, limit), "min", 0);
-    Value leader = rw.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::eq, lanes,
-        tiles.broadcast(first, lanes.getType()));
     bool floating = isa<FloatType>(type);
     IntegerType bits = floating ? rw.getIntegerType(type.getIntOrFloatBitWidth())
                                 : cast<IntegerType>(type);
     auto tileBits = tensor.clone(bits);
     if (floating)
       value = rw.create<arith::BitcastOp>(loc, tileBits, value);
-    Value zero = rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(bits));
-    value = tiles.reduce(
-        tiles.select(leader, value, tiles.broadcast(zero, tileBits)), "sum", 0);
+    if (tiles.rows != 1 || !tiles.exactOwners) {
+      // Take the first live owner's bits so padded rows and NaNs do not
+      // affect the scalar forwarded to SCF.
+      Value lanes = tiles.lanes(tiles.rows);
+      Value limit = tiles.broadcast(tiles.integer(tiles.rows), lanes.getType());
+      Value first = tiles.reduce(tiles.select(tiles.active, lanes, limit), "min", 0);
+      Value leader = rw.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::eq, lanes,
+          tiles.broadcast(first, lanes.getType()));
+      Value zero = rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(bits));
+      value = tiles.select(leader, value, tiles.broadcast(zero, tileBits));
+    }
+    value = tiles.reduce(value, "sum", 0);
     if (floating)
       value = rw.create<arith::BitcastOp>(loc, type, value);
   }
