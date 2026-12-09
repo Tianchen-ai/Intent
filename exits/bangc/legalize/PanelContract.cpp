@@ -35,11 +35,14 @@ struct WramPanelContract : OpConversionPattern<PanelContractOp> {
     if (auto error = profile.checkImplementation(impl))
       return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
     const auto loc = op.getLoc();
-    Value accumulate = b.create<arith::ConstantIntOp>(loc, op.getAccumulate(), 1);
+    Value accumulate = args.getCarry();
+    if (!accumulate)
+      accumulate = b.create<arith::ConstantIntOp>(loc, op.getAccumulate(), 1);
     auto conv = b.create<WramConvOp>(
         loc, ValueRange{args.getOutput(), args.getLhs(), args.getFilter(), accumulate},
         op.getRowsAttr(), op.getColumnsAttr(), op.getDepthAttr());
     conv->setAttr("ci.implementation", b.getStringAttr(impl));
+    bindPatternRuntimeSource(b, *op, profile, impl);
     if (op.getGuarded())
       conv->setAttr("bangc.guarded_bf16_window", b.getBoolAttr(true));
     b.eraseOp(op);
@@ -60,7 +63,7 @@ struct IeeePanelContract : OpConversionPattern<PanelContractOp> {
     if (!op.getPreserveSubnormals())
       return failure();
     if (!cast<MemRefType>(args.getLhs().getType()).getElementType().isBF16() ||
-        !op.getAccumulate())
+        args.getCarry() || !op.getAccumulate())
       return b.notifyMatchFailure(op, "requires initialized BF16 product output");
     constexpr StringLiteral implementation = "exits/bangc::bf16-ieee-dot";
     if (auto error = profile.checkImplementation(implementation))
@@ -96,6 +99,11 @@ struct ScalarPanelContract : OpConversionPattern<PanelContractOp> {
     Value rows = b.create<arith::ConstantIndexOp>(loc, op.getRows());
     Value columns = b.create<arith::ConstantIndexOp>(loc, op.getColumns());
     Value depth = b.create<arith::ConstantIndexOp>(loc, op.getDepth());
+    Value clear;
+    if (Value carry = args.getCarry()) {
+      Value on = b.create<arith::ConstantIntOp>(loc, 1, 1);
+      clear = b.create<arith::XOrIOp>(loc, carry, on);
+    }
     auto linear = [&](OpBuilder &builder, Value i, Value stride, Value j) {
       Value base = builder.create<arith::MulIOp>(loc, i, stride);
       Value index = builder.create<arith::AddIOp>(loc, base, j);
@@ -124,10 +132,18 @@ struct ScalarPanelContract : OpConversionPattern<PanelContractOp> {
     loop(b, rows, [&](OpBuilder &rowBuilder, Value r) {
       loop(rowBuilder, columns, [&](OpBuilder &colBuilder, Value c) {
         Value out = linear(colBuilder, r, columns, c);
-        if (!op.getAccumulate()) {
-          Value initial = colBuilder.create<arith::ConstantFloatOp>(
+        auto clearOutput = [&](OpBuilder &at) {
+          Value initial = at.create<arith::ConstantFloatOp>(
               loc, llvm::APFloat(0.0f), f32);
-          colBuilder.create<StoreScalarOp>(loc, args.getOutput(), out, initial);
+          at.create<StoreScalarOp>(loc, args.getOutput(), out, initial);
+        };
+        if (clear) {
+          colBuilder.create<scf::IfOp>(loc, clear, [&](OpBuilder &at, Location) {
+            clearOutput(at);
+            at.create<scf::YieldOp>(loc);
+          });
+        } else if (!op.getAccumulate()) {
+          clearOutput(colBuilder);
         }
         loop(colBuilder, depth, [&](OpBuilder &inner, Value k) {
           Value l = load(inner, args.getLhs(), linear(inner, r, depth, k));

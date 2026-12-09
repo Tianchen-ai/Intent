@@ -1,5 +1,7 @@
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "intentdsl/levels/storage/dsa/ir/Matrix.h"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -18,7 +20,7 @@ struct ProductSchedule {
   Location loc;
   DictionaryAttr buffers;
   DenseMap<StringRef, Value> allocations;
-  OwnerScheduleOp schedule;
+  Block &device;
 
   Value number(int64_t n) {
     return b.create<arith::ConstantIntOp>(loc, n, 64);
@@ -60,7 +62,7 @@ struct ProductSchedule {
     auto mem = MemRefType::get({length}, type.getElementType(), AffineMap{},
                                type.getMemorySpace());
     OpBuilder::InsertionGuard saved(b);
-    b.setInsertionPointToStart(&schedule.getBody().front());
+    b.setInsertionPointToStart(&device);
     auto value = b.create<LocalAllocOp>(loc, mem, length);
     return allocations[key] = value;
   }
@@ -82,10 +84,10 @@ struct ProductSchedule {
     return b.create<LinearAddressOp>(loc, ptr, base, coords, strides);
   }
   void transfer(Value dst, Value src, Value width, int64_t dp, int64_t sp,
-                Value rows) {
+                Value rows, bool async = false) {
     Value tail = b.create<arith::SubIOp>(loc, rows, number(1));
     b.create<StridedTransferOp>(loc, dst, src, width, number(dp), number(sp),
-                               tail, false);
+                               tail, async);
   }
 
   using WindowMap = llvm::MapVector<Operation *, std::pair<DenseI64ArrayAttr, Value>>;
@@ -275,7 +277,7 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
       loc, launch[0], launch[1], caps->consumers, 0, dispatch ? dispatch.getInt() : 0);
   b.createBlock(&schedule.getBody());
   ProductSchedule s{b, fn, loc, fn->getAttrOfType<DictionaryAttr>("dsa.buffers"),
-                    DenseMap<StringRef, Value>{}, schedule};
+                    DenseMap<StringRef, Value>{}, schedule.getBody().front()};
   Value input = fn.getArgument(plan[0]), output = fn.getArgument(plan[1]);
   int64_t bm = plan[5], bn = plan[6], bk = plan[7];
   Value lhs = s.buffer("activation"), src = s.buffer("filter_source");
@@ -353,11 +355,8 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
       s.fence(FenceScope::All);
       b.create<TransferOp>(loc, filter, src, s.number(bk * bn), false);
       s.fence(FenceScope::Transfer);
-      auto contract = [&](bool carry) {
-        b.create<PanelContractOp>(loc, acc, lhs, src, filter, bm, bn, bk, carry);
-      };
-      Value first = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, start, zero);
-      branch(first, [&] { contract(false); }, [&] { contract(true); });
+      Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, start, zero);
+      b.create<PanelContractOp>(loc, acc, lhs, src, filter, carry, bm, bn, bk, false);
       s.fence(FenceScope::Compute);
     });
     Value count = s.number(bm * bn);
@@ -376,6 +375,141 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
     s.fence(FenceScope::Transfer);
   });
   b.eraseOp(&space);
+  return success();
+}
+
+LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
+                                       RewriterBase &b) {
+  auto setup = dyn_cast<MatrixSetup>(p.fold.getRegion(0).front().front());
+  if (!setup || setup->hasAttr("dsa.core_tile") || p.offsets() ||
+      p.dot.getName().stripDialect() != "contract" ||
+      setup->getAttrOfType<StringAttr>("dsa.writeback") != "pitched-dma")
+    return success();
+  auto elem = [](Value v) { return cast<MemRefType>(v.getType()).getElementType(); };
+  Value left = p.dot.getOperand(0), right = p.dot.getOperand(1),
+        out = p.domain.getOperand(0);
+  if (!elem(left).isF16() || !elem(right).isF16())
+    return success();
+  auto *epilogue = p.fold.getNextNode();
+  bool narrow = epilogue && epilogue->getName().stripDialect() == "convert_matrix" &&
+                elem(out).isF16();
+  auto *publish = narrow ? epilogue->getNextNode() : epilogue;
+  if (!publish || publish->getName().stripDialect() != "publish_matrix" ||
+      (!narrow && !elem(out).isF32()))
+    return success();
+  auto &reads = setup.getTransfers().front();
+  if (reads.front().getAttrOfType<StringAttr>("dsa.transfer") != "pitched-dma")
+    return success();
+  auto rhsTransfer = reads.front().getNextNode()->getAttrOfType<StringAttr>("dsa.transfer");
+  bool filterMajor = rhsTransfer == "filter-major-dma";
+  if (!filterMajor && rhsTransfer != "pitched-dma")
+    return success();
+
+  auto fn = p.fn;
+  auto loc = p.dot.getLoc();
+  auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.storage_layout");
+  b.setInsertionPoint(&p.domain);
+  auto schedule = b.create<MatrixLaunchOp>(loc, p.tile, p.shape,
+      layout.getAs<IntegerAttr>("launch_tiles"), setup.getParticipantsAttr(),
+      setup.getScratchBytesAttr(), b.getStringAttr(kir::getDenormalFpMath(&p.dot)));
+  b.createBlock(&schedule.getBody());
+  ProductSchedule s{b, fn, loc, fn->getAttrOfType<DictionaryAttr>("dsa.buffers"),
+                    DenseMap<StringRef, Value>{}, schedule.getBody().front()};
+  int64_t bm = p.tile[0], bn = p.tile[1], bk = p.tile[2];
+  auto dim = [&](StringRef key) { return layout.getAs<IntegerAttr>(key).getInt(); };
+  auto nTiles = dim("column_tiles"), mTiles = dim("row_tiles");
+  Value lhs = s.buffer("left"), rhs = s.buffer("right");
+  Value packed = s.buffer("transposed"), filter = s.buffer("filters"),
+        acc = s.buffer("accumulators");
+  auto i64 = b.getI64Type();
+  auto workers = b.create<ParticipantRangeOp>(loc, i64, i64, i64, false);
+  Value zero = s.number(0);
+  auto halfZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF16Type()));
+  auto floatZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF32Type()));
+  auto live = [&](int64_t extent, Value first, int64_t tile) -> Value {
+    if (extent % tile == 0)
+      return s.number(tile);
+    return b.create<arith::MinSIOp>(loc, s.number(tile),
+        b.create<arith::SubIOp>(loc, s.number(extent), first));
+  };
+  auto inputAddress = [&](Value view, int64_t freeAxis, int64_t kAxis,
+                          Value free, Value k, Value batch) {
+    SmallVector<Value> coordinates(p.rank(view), batch);
+    coordinates[freeAxis] = free;
+    coordinates[kAxis] = k;
+    return s.address(view, coordinates, s.strides(view));
+  };
+  int64_t ak = p.axis("lhs_k"), ab = p.axis("lhs_batch");
+  int64_t rk = p.axis("rhs_k"), rb = p.axis("rhs_batch");
+  int64_t af = p.freeAxis(left, ak, ab), rf = p.freeAxis(right, rk, rb);
+  int64_t leftPitch = p.stride(left, af);
+  int64_t rightPitch = p.stride(right, filterMajor ? rf : rk);
+  auto validPitch = [](int64_t pitch) { return pitch >= 0 && pitch <= INT32_MAX / 2; };
+  bool async = validPitch(leftPitch) && validPitch(rightPitch);
+  auto load = [&](Value dst, Value src, Value width, int64_t dp, int64_t sp,
+                  Value rows, bool fullWidth) {
+    if (fullWidth && dp == sp)
+      b.create<TransferOp>(loc, dst, src, s.mul(rows, s.number(dp)), async);
+    else
+      s.transfer(dst, src, width, dp, sp, rows, async);
+  };
+  s.loop(workers.getId(), workers.getLimit(), workers.getStride(), [&](Value job) {
+    Value group = s.quotient(job, mTiles * nTiles);
+    Value row = s.mul(b.create<arith::RemSIOp>(loc, s.quotient(job, nTiles),
+                                              s.number(mTiles)), s.number(bm));
+    Value col = s.mul(b.create<arith::RemSIOp>(loc, job, s.number(nTiles)), s.number(bn));
+    Value nr = live(p.shape[0], row, bm), nc = live(p.shape[1], col, bn);
+    if (!p.shape[2])
+      b.create<LocalFillOp>(loc, acc, s.number(bm * bn), floatZero);
+    s.loop(zero, s.number(p.shape[2]), s.number(bk), [&](Value k) {
+      Value nk = live(p.shape[2], k, bk);
+      if (p.shape[0] % bm || p.shape[2] % bk)
+        b.create<LocalFillOp>(loc, lhs, s.number(bm * bk), halfZero);
+      Value staged = filterMajor ? packed : rhs;
+      if (p.shape[1] % bn || p.shape[2] % bk)
+        b.create<LocalFillOp>(loc, staged, s.number(bn * bk), halfZero);
+      if (p.shape[0] % bm || p.shape[1] % bn || p.shape[2] % bk)
+        s.fence(FenceScope::Compute);
+      load(lhs, inputAddress(left, af, ak, row, k, group), nk, bk, leftPitch,
+           nr, p.shape[2] % bk == 0);
+      Value rhsAddress = inputAddress(right, rf, rk, col, k, group);
+      if (filterMajor)
+        load(staged, rhsAddress, nk, bk, rightPitch, nc, p.shape[2] % bk == 0);
+      else
+        load(staged, rhsAddress, nc, bn, rightPitch, nk, p.shape[1] % bn == 0);
+      if (async)
+        s.fence(FenceScope::GlobalRead);
+      if (!filterMajor) {
+        b.create<TransposePanelOp>(loc, packed, rhs, s.number(bk), s.number(bn));
+        s.fence(FenceScope::Compute);
+      }
+      b.create<TransferOp>(loc, filter, packed, s.number(bk * bn), false);
+      Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, k, zero);
+      b.create<PanelContractOp>(loc, acc, lhs, packed, filter, carry, bm, bn, bk, false);
+      s.fence(FenceScope::Compute);
+    });
+    Value result = acc;
+    if (narrow) {
+      result = s.fragment(acc, 0, b.getF16Type());
+      // Convert the complete block before writing only the live rectangle.
+      Value count = s.number(bm * bn);
+      auto apply = b.create<LocalApplyOp>(loc, result, count, count,
+          b.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{},
+          ValueRange{acc});
+      OpBuilder::InsertionGuard saved(b);
+      auto *body = b.createBlock(&apply.getBody(), {}, {b.getF32Type()}, {loc});
+      Value value = b.create<arith::TruncFOp>(loc, b.getF16Type(), body->getArgument(0));
+      b.create<Finish>(loc, value);
+    }
+    s.fence(FenceScope::Compute);
+    SmallVector<Value> coordinates;
+    if (p.rank(out) == 3)
+      coordinates.push_back(group);
+    coordinates.append({row, col});
+    auto strides = s.strides(out);
+    s.transfer(s.address(out, coordinates, strides), result, nc, strides[strides.size() - 2], bn, nr);
+  });
+  b.eraseOp(&p.domain);
   return success();
 }
 } // namespace intentdsl::dsa

@@ -411,6 +411,23 @@ struct MemberConstant : OpRewritePattern<arith::ConstantOp> {
   }
   StripProjection &s;
 };
+struct MemberDimension : OpRewritePattern<memref::DimOp> {
+  MemberDimension(MLIRContext *ctx, StripProjection &strip)
+      : OpRewritePattern(ctx), strip(strip) {}
+  LogicalResult matchAndRewrite(memref::DimOp op,
+                                PatternRewriter &rw) const override {
+    if (!strip.handles(op))
+      return failure();
+    auto extent = foldDimension(op);
+    if (!extent)
+      return rw.notifyMatchFailure(op, "dimension is not fixed by the bound view");
+    OpBuilder::InsertionGuard saved(strip.t.b);
+    strip.setInsertionPoint(op);
+    strip.replace(op, strip.t.integer(*extent), Axis::Scalar, rw);
+    return success();
+  }
+  StripProjection &strip;
+};
 struct MemberSelect : OpRewritePattern<scf::IfOp> {
   MemberSelect(MLIRContext *ctx, StripProjection &s)
       : OpRewritePattern(ctx), s(s) {}
@@ -551,8 +568,8 @@ void populateStripProjection(RewritePatternSet &patterns, StripProjection &s) {
   populateStripAtomics(patterns, s);
   populateShiftDivision(patterns, s);
   patterns.add<MemberAccess<memref::LoadOp>, MemberAccess<memref::StoreOp>,
-               MemberMath, MemberGuard, MemberSelect, MemberConstant>(patterns.getContext(),
-                                                         s);
+               MemberMath, MemberGuard, MemberSelect, MemberConstant,
+               MemberDimension>(patterns.getContext(), s);
   if (s.memberPayload)
     patterns.add<StripSplat>(patterns.getContext(), s);
   if (s.destination)

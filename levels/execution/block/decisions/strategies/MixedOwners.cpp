@@ -1,5 +1,4 @@
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
-#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"

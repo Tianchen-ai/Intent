@@ -11,6 +11,82 @@ Value panelOperand(Value v) {
   return v;
 }
 } // namespace
+std::optional<int64_t> foldDimension(memref::DimOp dim) {
+  auto axis = dim.getConstantIndex();
+  if (!axis)
+    return std::nullopt;
+  auto fn = dim->getParentOfType<func::FuncOp>();
+  return orderedArgDim(fn, nullptr, dim.getSource(), *axis);
+}
+
+bool panelFold(mlir::scf::ForOp loop, bool paired) {
+  if (!(loop->hasAttr("kir.reassociate") ||
+        (paired && loop->hasAttr("block.ordered_members"))) ||
+      !mlir::matchPattern(loop.getStep(), mlir::m_One()) ||
+      !loop.getNumRegionIterArgs())
+    return false;
+  for (auto [i, carry] : llvm::enumerate(loop.getRegionIterArgs())) {
+    llvm::SmallVector<mlir::Operation *> combine;
+    if (!mlir::matchReduction(loop.getRegionIterArgs(), i, combine) ||
+        combine.size() != 1 ||
+        !mlir::isa<mlir::arith::MaxNumFOp, mlir::arith::AddFOp>(
+            combine.front()) ||
+        combine.front()->getOperand(0) != carry)
+      return false;
+    if (loop->hasAttr("block.ordered_members") &&
+        (!mlir::isa<mlir::RankedTensorType>(carry.getType()) ||
+         !mlir::isa<mlir::arith::AddFOp>(combine.front())))
+      return false;
+  }
+  auto participates = [&](Operation *op) {
+    if (auto branch = dyn_cast<scf::IfOp>(op))
+      return branch.getNumResults() ? !branch.getElseRegion().empty()
+                                    : branch.getElseRegion().empty();
+    if (auto dim = dyn_cast<memref::DimOp>(op))
+      return bool(foldDimension(dim));
+    if (isa<arith::ConstantOp, kir::OwnerLaneSplat>(op))
+      return true;
+    if (op->getBlock() == loop.getBody()) {
+      if (isa<memref::LoadOp, kir::OwnerLaneSum>(op))
+        return true;
+      if (auto slice = dyn_cast<kir::OwnerSlice>(op))
+        return !slice.getStoredMember();
+    }
+    return op->hasTrait<OpTrait::Elementwise>() && op->getNumRegions() == 0 &&
+           op->getNumResults() == 1 && op->getNumOperands() &&
+           isMemoryEffectFree(op) &&
+           (op->getBlock() == loop.getBody() || isSpeculatable(op));
+  };
+  auto walk = loop.getBody()->walk<WalkOrder::PreOrder>([&](Operation *op) {
+    // Drop unobserved speculatable operations from the projected slice.
+    if (isOpTriviallyDead(op))
+      return WalkResult::skip();
+    return op->hasTrait<OpTrait::IsTerminator>() || participates(op)
+               ? WalkResult::advance()
+               : WalkResult::interrupt();
+  });
+  return !walk.wasInterrupted();
+}
+bool panelFolds(mlir::Operation *o,
+                       const compilerinfra::TargetProfile &p, int64_t panel,
+                       bool paired) {
+  auto machine = p.services.get<OwnerMachine>();
+  if (!machine || machine->parallelMembers < 16 || panel < 16 || panel > 4096 ||
+      !llvm::isPowerOf2_64(panel))
+    return false;
+  if (panel > 512) {
+    auto facts = p.services.get<CallFacts>();
+    if (!facts || foldBodyLanes(o, *facts) > 1)
+      return false;
+    int64_t maxExt = maxFoldExtent(o, *facts);
+    if (maxExt > 0 && panel > int64_t(llvm::PowerOf2Ceil(maxExt)))
+      return false;
+  }
+  return llvm::any_of(
+      o->getRegion(0).front().getOps<mlir::scf::ForOp>(),
+      [&](mlir::scf::ForOp loop) { return panelFold(loop, paired); });
+}
+
 bool sharedCoordinate(Value v, BlockArgument owner, scf::ForOp loop,
                       int64_t width) {
   if (v == owner)

@@ -129,6 +129,16 @@ def SupplyIndexedPut : Op<SupplyDialect,"unique_put"> {let arguments=(ins AnyMem
 def SupplyDialect_PublishOffsets : Op<SupplyDialect,"publish_offsets"> {let arguments=(ins AnyMemRef:$offsets,AnyMemRef:$total,AnyTensor:$columns,I1Tensor:$active,I32Tensor:$prefix);let results=(outs I1:$done);}
 def SupplyDialect_RangesAt : Op<SupplyDialect,"fill_ranges_at"> {let arguments=(ins AnyMemRef:$out,AnyMemRef:$offsets,AnyTensor:$columns,I1Tensor:$active,I64Attr:$unit,UnitAttr:$disjoint_in_bounds);let results=(outs I1:$done);}
 def LibraryCall : Inst<"library_call", (ins Variadic<AnyType>:$args, StrAttr:$kind, StrAttr:$implementation), (outs)>;
+def LibraryMatmulOp : Inst<"library_matmul",
+    (ins Variadic<AnyType>:$args, I64Attr:$lhs_slot, I64Attr:$rhs_slot,
+         I64Attr:$dst_slot, I64Attr:$batch, I64Attr:$m, I64Attr:$n, I64Attr:$k,
+         I32Attr:$trans_a, I32Attr:$trans_b, I64Attr:$lhs_batch_stride,
+         I64Attr:$rhs_batch_stride, I64Attr:$dst_batch_stride, I32Attr:$in_dtype,
+         I32Attr:$out_dtype, DenseI64ArrayAttr:$tile, DenseI64ArrayAttr:$extents,
+         I64Attr:$launch_tiles, StrAttr:$implementation, StrAttr:$denormal_mode),
+    (outs), [MemoryEffects<[MemRead, MemWrite]>]> {
+  let hasVerifier = 1;
+}
 
 // An owner schedule has one device body. SCF in the body describes the
 // actual participant, owner and strip loops before target instruction binding.
@@ -137,6 +147,13 @@ def OwnerScheduleOp : Inst<"owner_schedule",
          I64Attr:$owner_bytes, I64Attr:$dispatch_span), (outs),
     [SingleBlock, NoTerminator, RecursiveMemoryEffects]> {
   let regions = (region AnyRegion:$body);
+}
+def MatrixLaunchOp : Inst<"matrix_launch",
+    (ins DenseI64ArrayAttr:$tile, DenseI64ArrayAttr:$extents,
+         I64Attr:$launch_tiles, I64Attr:$participants, I64Attr:$scratch_bytes,
+         StrAttr:$denormal_mode), (outs), [SingleBlock, NoTerminator, RecursiveMemoryEffects]> {
+  let regions = (region AnyRegion:$body);
+  let hasVerifier = 1;
 }
 
 def ParticipantRangeOp : Inst<"participant_range",
@@ -162,8 +179,9 @@ def StridedTransferOp : Inst<"strided_transfer",
 def WaitTransfer : I32EnumAttrCase<"Transfer", 0, "transfer">;
 def WaitCompute : I32EnumAttrCase<"Compute", 1, "compute">;
 def WaitAll : I32EnumAttrCase<"All", 2, "all">;
+def WaitGlobalRead : I32EnumAttrCase<"GlobalRead", 3, "global_read">;
 def FenceScope : I32EnumAttr<"FenceScope", "operations completed at the fence",
-    [WaitTransfer, WaitCompute, WaitAll]> {
+    [WaitTransfer, WaitCompute, WaitAll, WaitGlobalRead]> {
   let cppNamespace = "::intentdsl::dsa";
 }
 def FenceOp : Inst<"fence", (ins FenceScope:$scope), (outs)>;
@@ -249,6 +267,7 @@ def PanelContractOp : Op<SupplyDialect, "panel_contract"> {
                        Arg<AnyMemRef, "", [MemRead]>:$lhs,
                        Arg<AnyMemRef, "", [MemRead]>:$rhs,
                        Arg<AnyMemRef, "", [MemRead]>:$filter,
+                       Optional<I1>:$carry,
                        I64Attr:$rows, I64Attr:$columns, I64Attr:$depth,
                        BoolAttr:$accumulate, UnitAttr:$guarded,
                        UnitAttr:$preserve_subnormals);

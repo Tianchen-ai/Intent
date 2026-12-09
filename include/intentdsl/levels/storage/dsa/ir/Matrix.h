@@ -54,4 +54,7 @@ matchLibraryMatrix(block::MatrixAccess &, const compilerinfra::TargetProfile &);
 mlir::LogicalResult verifyMatrix(mlir::func::FuncOp,
                                  const compilerinfra::TargetProfile &,
                                  bool supplied);
+bool hasMatrixLaunch(mlir::func::FuncOp);
+mlir::LogicalResult materializePrivateMatrix(block::MatrixAccess &,
+                                              mlir::RewriterBase &);
 }

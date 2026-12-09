@@ -299,9 +299,16 @@ void bindPatternRuntimeSource(RewriterBase &b, Operation &op,
   if (entry == profile.implementations.end() ||
       entry->second.source != ImplementationSource::Runtime)
     return;
-  auto program = op.getParentOfType<OrderedProgramOp>();
-  assert(program && "runtime panel patterns require an ordered program");
-  Block &sources = program.getSources().front();
+  Region *sourcesRegion = nullptr;
+  if (auto program = op.getParentOfType<OrderedProgramOp>())
+    sourcesRegion = &program.getSources();
+  else if (auto program = op.getParentOfType<MatrixProgramOp>())
+    sourcesRegion = &program.getSources();
+  if (!sourcesRegion || sourcesRegion->empty()) {
+    op.emitOpError("runtime primitive requires a device program");
+    return;
+  }
+  Block &sources = sourcesRegion->front();
   auto runtimeSources = sources.getOps<RuntimeSourceOp>();
   if (llvm::any_of(runtimeSources, [&](RuntimeSourceOp source) {
         auto binding = profile.implementations.find(source.getImplementation().str());

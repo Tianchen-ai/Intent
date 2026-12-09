@@ -42,32 +42,6 @@ inline bool supportedPanelCmpI(mlir::arith::CmpIOp cmp) {
     return false;
   }
 }
-inline bool panelFoldBlock(mlir::Block &block, bool topLevel) {
-  for (auto &v : block.without_terminator()) {
-    if (auto br = mlir::dyn_cast<mlir::scf::IfOp>(v)) {
-      if (br.getNumResults() == 0 || br.getElseRegion().empty() ||
-          !panelFoldBlock(*br.thenBlock(), false) ||
-          !panelFoldBlock(*br.elseBlock(), false))
-        return false;
-      continue;
-    }
-    if (v.getNumRegions() != 0)
-      return false;
-    if (topLevel && (mlir::isa<mlir::memref::LoadOp, kir::OwnerLaneSum>(v) ||
-                     (mlir::isa<kir::OwnerSlice>(v) &&
-                      !mlir::cast<kir::OwnerSlice>(v).getStoredMember())))
-      continue;
-    if (mlir::isa<mlir::arith::ConstantOp, kir::OwnerLaneSplat>(v))
-      continue;
-    // A point op lifts over the varying axes of its operands. An if converted
-    // to lane predicates may speculate only operations that are safe to move.
-    if (!v.hasTrait<mlir::OpTrait::Elementwise>() ||
-        !mlir::isMemoryEffectFree(&v) || v.getNumResults() != 1 ||
-        !v.getNumOperands() || (!topLevel && !mlir::isSpeculatable(&v)))
-      return false;
-  }
-  return true;
-}
 inline int64_t foldBodyLanes(mlir::Operation *o, const CallFacts &facts) {
   int64_t lanes = 1;
   for (auto loop : o->getRegion(0).front().getOps<mlir::scf::ForOp>()) {
@@ -394,46 +368,6 @@ inline bool analyzeSelectionChain(mlir::scf::ForOp loop,
 inline bool matchOrderedSelectionChain(mlir::scf::ForOp loop,
                                        OrderedSelectionInfo *out = nullptr) {
   return analyzeSelectionChain(loop, out, nullptr);
-}
-inline bool panelFold(mlir::scf::ForOp loop, bool paired) {
-  if (!(loop->hasAttr("kir.reassociate") ||
-        (paired && loop->hasAttr("block.ordered_members"))) ||
-      !mlir::matchPattern(loop.getStep(), mlir::m_One()) ||
-      !loop.getNumRegionIterArgs())
-    return false;
-  for (auto [i, carry] : llvm::enumerate(loop.getRegionIterArgs())) {
-    llvm::SmallVector<mlir::Operation *> combine;
-    if (!mlir::matchReduction(loop.getRegionIterArgs(), i, combine) ||
-        combine.size() != 1 ||
-        !mlir::isa<mlir::arith::MaxNumFOp, mlir::arith::AddFOp>(
-            combine.front()) ||
-        combine.front()->getOperand(0) != carry)
-      return false;
-    if (loop->hasAttr("block.ordered_members") &&
-        (!mlir::isa<mlir::RankedTensorType>(carry.getType()) ||
-         !mlir::isa<mlir::arith::AddFOp>(combine.front())))
-      return false;
-  }
-  return panelFoldBlock(*loop.getBody(), true);
-}
-inline bool panelFolds(mlir::Operation *o,
-                       const compilerinfra::TargetProfile &p, int64_t panel,
-                       bool paired = false) {
-  auto machine = p.services.get<OwnerMachine>();
-  if (!machine || machine->parallelMembers < 16 || panel < 16 || panel > 4096 ||
-      !llvm::isPowerOf2_64(panel))
-    return false;
-  if (panel > 512) {
-    auto facts = p.services.get<CallFacts>();
-    if (!facts || foldBodyLanes(o, *facts) > 1)
-      return false;
-    int64_t maxExt = maxFoldExtent(o, *facts);
-    if (maxExt > 0 && panel > int64_t(llvm::PowerOf2Ceil(maxExt)))
-      return false;
-  }
-  return llvm::any_of(
-      o->getRegion(0).front().getOps<mlir::scf::ForOp>(),
-      [&](mlir::scf::ForOp loop) { return panelFold(loop, paired); });
 }
 inline bool hasReassociativeNormalization(mlir::Operation &space) {
   if (space.getNumRegions() == 0 || space.getRegion(0).empty())

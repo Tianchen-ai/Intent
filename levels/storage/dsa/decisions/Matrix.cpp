@@ -1,6 +1,10 @@
 #include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
 #include "intentdsl/levels/storage/dsa/ir/Matrix.h"
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "mlir/IR/PatternMatch.h"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/storage/dsa/Ops.h.inc"
 #include <climits>
 using namespace mlir;
 using namespace compilerinfra;
@@ -459,7 +463,29 @@ void matrixSupply(Unit &u) {
       return llvm::createStringError("cannot schedule matrix transfers");
     if (failed(dsa::bindLocalMemory(a.fn, p, true)))
       return llvm::createStringError("invalid matrix buffers");
+    if (auto library = dyn_cast<StringAttr>(choice)) {
+      auto call = dsa::matchLibraryMatrix(a, p);
+      if (!call || call->impl != library.getValue())
+        return llvm::createStringError("library matrix binding differs from the selected ABI");
+      auto layout = a.fn->getAttrOfType<DictionaryAttr>("dsa.storage_layout");
+      b.setInsertionPoint(&a.domain);
+      b.create<dsa::LibraryMatmulOp>(
+          a.dot.getLoc(), a.fn.getArguments(), b.getI64IntegerAttr(call->lhsSlot),
+          b.getI64IntegerAttr(call->rhsSlot), b.getI64IntegerAttr(call->dstSlot),
+          b.getI64IntegerAttr(call->batch), b.getI64IntegerAttr(call->m),
+          b.getI64IntegerAttr(call->n), b.getI64IntegerAttr(call->k),
+          b.getI32IntegerAttr(call->transA), b.getI32IntegerAttr(call->transB),
+          b.getI64IntegerAttr(call->lhsBatchStride), b.getI64IntegerAttr(call->rhsBatchStride),
+          b.getI64IntegerAttr(call->dstBatchStride), b.getI32IntegerAttr(call->inDtype),
+          b.getI32IntegerAttr(call->outDtype), a.tile, a.shape,
+          layout.getAs<IntegerAttr>("launch_tiles"), library,
+          b.getStringAttr(intentdsl::kir::getDenormalFpMath(&a.dot)));
+      b.eraseOp(&a.domain);
+      return llvm::Error::success();
+    }
     op->removeAttr("dsa.matrix_choice");
+    if (failed(dsa::materializePrivateMatrix(a, b)))
+      return llvm::createStringError("invalid private matrix schedule");
     return llvm::Error::success();
   };
   u.realizers.push_back({std::move(r), COMPILERINFRA_SOURCE});

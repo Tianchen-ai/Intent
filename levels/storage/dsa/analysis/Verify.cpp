@@ -132,6 +132,8 @@ LogicalResult verifyProgram(ModuleOp m, const compilerinfra::TargetProfile &p,
   auto funcs = m.getOps<func::FuncOp>();
   if (supplied && llvm::hasSingleElement(funcs) && hasOwnerSchedule(*funcs.begin()))
     return verifyOwnerSchedule(*funcs.begin(), p);
+  if (supplied && llvm::hasSingleElement(funcs) && hasMatrixLaunch(*funcs.begin()))
+    return verifyLocalCapacity(*funcs.begin(), p);
   if (failed(verifySupply(m, p, supplied)))
     return failure();
   if (!supplied)

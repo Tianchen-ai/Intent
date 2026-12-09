@@ -3,6 +3,10 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 namespace intentdsl::block {
+std::optional<int64_t> foldDimension(mlir::memref::DimOp);
+bool panelFold(mlir::scf::ForOp, bool paired);
+bool panelFolds(mlir::Operation *, const compilerinfra::TargetProfile &,
+                int64_t panel, bool paired = false);
 struct TileDot {
   mlir::Value rows, tokens;
 };

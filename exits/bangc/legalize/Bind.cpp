@@ -14,6 +14,7 @@
 using namespace mlir;
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
+void matrixLibraryPatterns(Unit &, DialectGate &);
 llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &);
 namespace {
 struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
@@ -36,6 +37,8 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       getOperation()->setAttr("bangc.fp_contract", StringAttr::get(
           f.getContext(), !policy || policy == "off" ? "off" : "on"));
     }
+    if (intentdsl::dsa::hasMatrixLaunch(f))
+      return;
     if(intentdsl::kir::matrixDomain(f)){
       if (phase == 2) {
         if (failed(lowerMatrixToCallable(getOperation(), target)))
@@ -98,7 +101,8 @@ LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
   if (failed(intentdsl::dsa::verifyProgram(m, p, true)))
     return failure();
   if(intentdsl::kir::matrixDomain(fn))return bindMatrix(fn,stage,false,p);
-  if (intentdsl::kir::orderedOwners(fn) || intentdsl::dsa::hasOwnerSchedule(fn))
+  if (intentdsl::kir::orderedOwners(fn) || intentdsl::dsa::hasOwnerSchedule(fn) ||
+      intentdsl::dsa::hasMatrixLaunch(fn))
     return success();
   auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
   if (layout && layout.contains("library_impl")) {
@@ -287,6 +291,7 @@ void bind(Unit &u) {
   localApplyPatterns(u, u.boundaries.back().value.gate);
   localMaskPatterns(u);
   panelContractPatterns(u, u.boundaries.back().value.gate);
+  matrixLibraryPatterns(u, u.boundaries.back().value.gate);
   panelReducePatterns(u, u.boundaries.back().value.gate);
   ExitImplementation exit;
   exit.capabilities = capabilities;

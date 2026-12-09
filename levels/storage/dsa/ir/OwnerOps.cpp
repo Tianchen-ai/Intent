@@ -136,6 +136,38 @@ LogicalResult LocalApplyOp::verify() {
   return success();
 }
 
+bool hasMatrixLaunch(func::FuncOp fn) {
+  return !fn.empty() && !fn.front().empty() &&
+         isa<LibraryMatmulOp, MatrixLaunchOp>(fn.front().front());
+}
+
+LogicalResult MatrixLaunchOp::verify() {
+  auto fn = (*this)->getParentOfType<func::FuncOp>();
+  if (!fn || &fn.front().front() != getOperation() ||
+      fn.front().getOperations().size() != 2 ||
+      !isa<func::ReturnOp>(fn.front().back()) || getTile().size() != 3 ||
+      getExtents().size() != 4 || !getParticipants() || getBody().empty() ||
+      !llvm::hasSingleElement(getBody().front().getOps<ParticipantRangeOp>()))
+    return emitOpError("invalid placed matrix launch");
+  return success();
+}
+
+LogicalResult LibraryMatmulOp::verify() {
+  auto fn = (*this)->getParentOfType<func::FuncOp>();
+  if (!fn || !llvm::equal(getArgs(), fn.getArguments()) ||
+      &fn.front().front() != getOperation() ||
+      fn.front().getOperations().size() != 2 ||
+      !isa<func::ReturnOp>(fn.front().back()))
+    return emitOpError("requires one library matmul over the function arguments");
+  for (auto slot : {getLhsSlot(), getRhsSlot(), getDstSlot()})
+    if (slot >= getArgs().size() || !isa<MemRefType>(getArgs()[slot].getType()))
+      return emitOpError("matrix argument slot is invalid");
+  if (getTile().size() != 3 || getExtents().size() != 4 || getLaunchTiles() == 0 ||
+      getBatch() == 0 || getM() == 0 || getN() == 0 || getK() == 0)
+    return emitOpError("invalid library matrix geometry");
+  return success();
+}
+
 void emitLocalApply(OpBuilder &b, Operation &source, Value output, Value lanes,
                     bool full, ValueRange inputs, ArrayRef<int64_t> indexed,
                     Value scratch, Value live, ArrayRef<int64_t> inputDivisors) {
@@ -218,7 +250,7 @@ void emitPanelContract(OpBuilder &b, Location loc, Value output, Value lhs,
                        Value rhs, Value filter, int64_t rows, int64_t columns,
                        int64_t depth, bool accumulate, bool guarded,
                        bool preserveSubnormals) {
-  b.create<PanelContractOp>(loc, output, lhs, rhs, filter,
+  b.create<PanelContractOp>(loc, output, lhs, rhs, filter, Value{},
                             b.getI64IntegerAttr(rows), b.getI64IntegerAttr(columns),
                             b.getI64IntegerAttr(depth), b.getBoolAttr(accumulate),
                             guarded ? b.getUnitAttr() : UnitAttr{},

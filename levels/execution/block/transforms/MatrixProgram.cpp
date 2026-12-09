@@ -83,8 +83,12 @@ void matrixTiles(Tiles &t, MatrixAccess &p, const MatrixTarget &caps,
     dst = b.create<arith::ExtSIOp>(loc, row.getType(), ids);
     multiplicity = t.like(t.integer(t.shape(y)[1]), row.getType());
     Value slots = b.createOrFold<arith::MulIOp>(loc, t.integer(t.shape(y)[0]), t.integer(t.shape(y)[1]));
-    auto live = b.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::ult, dst, t.like(slots, row.getType()));
+    // Flipping the sign bit maps unsigned order to the signed comparison
+    // implemented by both tile exits. Negative route IDs stay out of range.
+    Value sign = t.like(t.integer(INT64_MIN), row.getType());
+    Value orderedId = b.create<arith::XOrIOp>(loc, dst, sign);
+    Value orderedLimit = b.create<arith::XOrIOp>(loc, t.like(slots, row.getType()), sign);
+    auto live = less(orderedId, orderedLimit);
     validRow = b.create<arith::AndIOp>(loc, validRow, live);
     src = b.create<arith::DivUIOp>(loc, dst, multiplicity);
   }

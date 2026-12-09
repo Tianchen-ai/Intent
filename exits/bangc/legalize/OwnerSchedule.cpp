@@ -161,8 +161,9 @@ struct ConvertFence : OpConversionPattern<dsa::FenceOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(dsa::FenceOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
-    auto scope = args.getScope() == dsa::FenceScope::Transfer
-        ? "io" : dsa::stringifyFenceScope(args.getScope());
+    auto scope = args.getScope() == dsa::FenceScope::Transfer ? "io"
+        : args.getScope() == dsa::FenceScope::GlobalRead ? "dram_to_nram"
+        : dsa::stringifyFenceScope(args.getScope());
     b.replaceOpWithNewOp<SyncOp>(op, b.getStringAttr(scope));
     return success();
   }
