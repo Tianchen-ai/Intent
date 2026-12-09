@@ -4,31 +4,6 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 
 namespace intentdsl::cpu {
-// Each divergent owner has its own loop state. Bind all block arguments
-// before evaluating the body and publish results in source carry order.
-template <class Init, class Open, class Bind, class Emit, class Finish>
-mlir::LogicalResult lowerOwnerWhile(mlir::scf::WhileOp loop, mlir::OpBuilder &b,
-                                    int64_t first, int64_t count, Init init,
-                                    Open open, Bind bind, Emit emit,
-                                    Finish finish) {
-  auto &source = loop.getAfter().front();
-  for (auto lane = first; lane < first + count; ++lane) {
-    auto frame = init(loop.getInits(), lane);
-    auto &body = open(frame);
-    {
-      mlir::OpBuilder::InsertionGuard guard(b);
-      b.setInsertionPointToStart(&body);
-      for (auto [i, arg] : llvm::enumerate(source.getArguments()))
-        bind(frame, lane, i, arg);
-      if (mlir::failed(emit(frame, source, lane)))
-        return mlir::failure();
-    }
-    for (auto [i, result] : llvm::enumerate(loop.getResults()))
-      finish(frame, lane, i, result);
-  }
-  return mlir::success();
-}
-
 struct OwnerAtomicAccess {
   mlir::Value base;
   mlir::OperandRange indices, data;

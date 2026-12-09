@@ -6,12 +6,13 @@ compilerinfra_unit(SOURCES
   emit/MatrixPrinter.cpp
   ir/Host.cpp
   ir/MatrixContracts.cpp
+  legalize/Control.cpp
   legalize/Matrix.cpp
   legalize/Ordered.cpp
   legalize/OwnerTask.cpp
   legalize/Vector.cpp
   legalize/OrderedPacking.cpp
-  LINK_LIBRARIES ${cpu} ${algorithm} MLIRVectorTransforms
+  LINK_LIBRARIES ${cpu} ${algorithm} MLIRSCFTransforms MLIRVectorTransforms
   TABLEGEN "ir/Host.td Dialect.h.inc -gen-dialect-decls -dialect=weft_host"
   "ir/Host.td Dialect.cpp.inc -gen-dialect-defs -dialect=weft_host"
   "ir/Host.td Ops.h.inc -gen-op-decls" "ir/Host.td Ops.cpp.inc -gen-op-defs")

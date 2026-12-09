@@ -42,6 +42,7 @@
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
+using intentdsl::wefthost::formatWeftType;
 
 namespace {
 StringRef floatPredicate(arith::CmpFPredicate p) {
@@ -1515,6 +1516,39 @@ struct OrderedLowerer {
     return lowerOp(op, activeLanes, laneStart);
   }
 
+  Value bridge(Value value, Type type) {
+    if (value.getType() == type)
+      return value;
+    if (auto cast = value.getDefiningOp<UnrealizedConversionCastOp>();
+        cast && cast.getInputs().size() == 1 &&
+        cast.getInputs().front().getType() == type)
+      return cast.getInputs().front();
+    return b.create<UnrealizedConversionCastOp>(loc, type, value).getResult(0);
+  }
+
+  Type carryType(Value source, Type native) {
+    if (auto vector = dyn_cast<VectorType>(source.getType());
+        vector && intentdsl::wefthost::memberVectorType(vector) == native)
+      return vector;
+    return native;
+  }
+
+  LogicalResult projectRegion(Block &source, Block &target, TypeRange types,
+                              int64_t first, int64_t count) {
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointToEnd(&target);
+    if (failed(lowerBlock(source, count, first)))
+      return failure();
+    auto *yield = &target.back();
+    assert(yield->getName().getStringRef() == "weft_host.task_yield");
+    auto operands = llvm::to_vector(yield->getOperands());
+    yield->erase();
+    for (auto [value, type] : llvm::zip_equal(operands, types))
+      value = bridge(value, type);
+    b.create<scf::YieldOp>(loc, operands);
+    return success();
+  }
+
   LogicalResult lowerBlock(Block &body, int64_t activeLanes, int64_t laneStart) {
     auto narrowed = [](Operation *o) {
       return isa<arith::TruncFOp>(o) && o->hasOneUse() &&
@@ -1679,41 +1713,33 @@ struct OrderedLowerer {
     }
 
     if (auto loop = dyn_cast<scf::WhileOp>(op)) {
-      struct Frame {
-        SmallVector<Attribute> types;
-        Operation *loop;
-      };
-      return intentdsl::cpu::lowerOwnerWhile(
-          loop, b, laneStart, activeLanes,
-          [&](ValueRange initial, int64_t lane) {
-            Frame f;
-            SmallVector<Value> init;
-            for (auto v : initial) {
-              auto term = lanes[lane].at(v);
-              init.push_back(term.v);
-              f.types.push_back(b.getStringAttr(term.type));
-            }
-            SmallVector<Type> tokens(init.size(), b.getIndexType());
-            f.loop = makeOp(
-                b, loc, "task_while", init, tokens,
-                {b.getNamedAttr("iter_types", b.getArrayAttr(f.types))}, 1);
-            return f;
-          },
-          [&](Frame &f) -> Block & {
-            return f.loop->getRegion(0).emplaceBlock();
-          },
-          [&](Frame &f, int64_t lane, size_t i, Value arg) {
-            lanes[lane][arg] = {
-                b.getInsertionBlock()->addArgument(b.getIndexType(), loc),
-                cast<StringAttr>(f.types[i]).str()};
-          },
-          [&](Frame &, Block &source, int64_t lane) {
-            return lowerBlock(source, 1, lane);
-          },
-          [&](Frame &f, int64_t lane, size_t i, Value result) {
-            lanes[lane][result] = {f.loop->getResult(i),
-                                   cast<StringAttr>(f.types[i]).str()};
-          });
+      for (int64_t lane = laneStart; lane < laneStart + activeLanes; ++lane) {
+        SmallVector<Value> initial;
+        SmallVector<Type> nativeTypes;
+        for (Value value : loop.getInits()) {
+          Value native = lanes[lane].at(value).v;
+          nativeTypes.push_back(native.getType());
+          initial.push_back(bridge(native, carryType(value, native.getType())));
+        }
+        auto types = ValueRange(initial).getTypes();
+        auto projected = b.create<scf::WhileOp>(loc, types, initial);
+        {
+          OpBuilder::InsertionGuard guard(b);
+          SmallVector<Location> locations(initial.size(), loc);
+          auto *test = b.createBlock(&projected.getBefore(), {}, types, locations);
+          b.create<scf::ConditionOp>(loc, test->getArgument(0), test->getArguments());
+          auto *body = b.createBlock(&projected.getAfter(), {}, types, locations);
+          for (auto [arg, input, type] :
+               llvm::zip_equal(loop.getAfterArguments(), body->getArguments(), nativeTypes))
+            lanes[lane][arg] = {bridge(input, type), formatWeftType(type)};
+          if (failed(projectRegion(loop.getAfter().front(), *body, types, lane, 1)))
+            return failure();
+        }
+        for (auto [result, value, type] :
+             llvm::zip_equal(loop.getResults(), projected.getResults(), nativeTypes))
+          lanes[lane][result] = {bridge(value, type), formatWeftType(type)};
+      }
+      return success();
     }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
         if (!fringe && separateScores && activeLanes == batch &&
@@ -1768,48 +1794,44 @@ struct OrderedLowerer {
           }
         }
 
-        SmallVector<Value> forOps{lb, ub, st};
-        SmallVector<Attribute> iterTys;
-        SmallVector<Type> resTypes;
+        SmallVector<Value> initial;
+        SmallVector<Type> nativeTypes;
         for (int64_t l = laneStart; l < laneStart + activeLanes; ++l) {
           for (auto [index, init] : llvm::enumerate(loop.getInitArgs())) {
             TaskTerm t = lanes[l].at(init);
-            forOps.push_back(fringe ? fringe->initial[index] : t.v);
-            iterTys.push_back(b.getStringAttr(t.type));
-            resTypes.push_back(b.getIndexType());
+            Type native = intentdsl::wefthost::parseWeftType(b.getContext(), t.type);
+            nativeTypes.push_back(native);
+            initial.push_back(bridge(fringe ? fringe->initial[index] : t.v,
+                                     carryType(init, native)));
           }
         }
-        Operation *forOp =
-            makeOp(b, loc, "task_for", forOps, resTypes,
-                   {b.getNamedAttr("iter_types", b.getArrayAttr(iterTys))}, 1);
-        Block &fBb = forOp->getRegion(0).emplaceBlock();
-        Value iv = fBb.addArgument(b.getIndexType(), loc);
-        for (int64_t l = laneStart; l < laneStart + activeLanes; ++l) {
-          lanes[l][loop.getInductionVar()] = {iv, "index"};
-          for (auto [init, arg] :
-               llvm::zip(loop.getInitArgs(), loop.getRegionIterArgs())) {
-            std::string ty = lanes[l].at(init).type;
-            lanes[l][arg] = {fBb.addArgument(b.getIndexType(), loc), ty};
-          }
-        }
-        OpBuilder::InsertionGuard g(b);
-        b.setInsertionPointToEnd(&fBb);
-        LogicalResult bodyRes = lowerBlock(*loop.getBody(), activeLanes, laneStart);
+        LogicalResult bodyRes = success();
+        auto forOp = b.create<scf::ForOp>(
+            loc, lb, ub, st, initial,
+            [&](OpBuilder &builder, Location at, Value iv, ValueRange args) {
+              unsigned next = 0;
+              for (int64_t l = laneStart; l < laneStart + activeLanes; ++l) {
+                lanes[l][loop.getInductionVar()] = {iv, "index"};
+                for (Value arg : loop.getRegionIterArgs()) {
+                  Type native = nativeTypes[next];
+                  lanes[l][arg] = {bridge(args[next++], native), formatWeftType(native)};
+                }
+              }
+              bodyRes = projectRegion(*loop.getBody(), *iv.getParentBlock(),
+                                      args.getTypes(), laneStart, activeLanes);
+              if (failed(bodyRes))
+                builder.create<scf::YieldOp>(at, args);
+            });
         if (simplifiedCmp)
           knownTrueConds.erase(simplifiedCmp);
         if (failed(bodyRes))
           return failure();
-        if (fBb.empty() ||
-            fBb.back().getName().getStringRef() != "weft_host.task_yield") {
-          makeOp(b, loc, "task_yield", {}, {},
-                 {b.getNamedAttr("val_types", b.getArrayAttr({}))});
-        }
         unsigned idxRes = 0;
         for (int64_t l = laneStart; l < laneStart + activeLanes; ++l) {
-          for (auto [init, ret] :
-               llvm::zip(loop.getInitArgs(), loop.getResults())) {
-            lanes[l][ret] = {forOp->getResult(idxRes++),
-                             lanes[l].at(init).type};
+          for (Value ret : loop.getResults()) {
+            Type native = nativeTypes[idxRes];
+            lanes[l][ret] = {bridge(forOp.getResult(idxRes++), native),
+                             formatWeftType(native)};
           }
         }
         return success();
@@ -1863,60 +1885,43 @@ struct OrderedLowerer {
 
         auto emitIfGroup = [&](int64_t grpStart,
                                int64_t grpCount) -> LogicalResult {
-          SmallVector<Attribute> resTys;
           SmallVector<Type> outTypes;
-          SmallVector<std::string> resTyStrs;
+          SmallVector<Type> nativeTypes;
           for (int64_t l = grpStart; l < grpStart + grpCount; ++l) {
             for (Value r : branch.getResults()) {
               std::string ty = isa<RankedTensorType>(r.getType())
                                    ? vectorType(r)
                                    : scalarType(r.getType());
-              resTys.push_back(b.getStringAttr(ty));
-              resTyStrs.push_back(ty);
-              outTypes.push_back(b.getIndexType());
+              Type native = intentdsl::wefthost::parseWeftType(b.getContext(), ty);
+              nativeTypes.push_back(native);
+              outTypes.push_back(carryType(r, native));
             }
           }
           Value condVal = lanes[grpStart].at(branch.getCondition()).v;
-          Operation *ifOp =
-              makeOp(b, loc, "task_if", {condVal}, outTypes,
-                     {b.getNamedAttr("res_types", b.getArrayAttr(resTys))}, 2);
-          Block &thenBb = ifOp->getRegion(0).emplaceBlock();
-          {
-            OpBuilder::InsertionGuard g(b);
-            b.setInsertionPointToEnd(&thenBb);
-            if (failed(lowerBlock(*branch.thenBlock(), grpCount, grpStart)))
-              return failure();
-            if (thenBb.empty() || thenBb.back().getName().getStringRef() !=
-                                      "weft_host.task_yield") {
-              makeOp(b, loc, "task_yield", {}, {},
-                     {b.getNamedAttr("val_types", b.getArrayAttr({}))});
-            }
-          }
-          if (!branch.getElseRegion().empty()) {
-            Block &elseBb = ifOp->getRegion(1).emplaceBlock();
-            OpBuilder::InsertionGuard g(b);
-            b.setInsertionPointToEnd(&elseBb);
-            if (failed(lowerBlock(*branch.elseBlock(), grpCount, grpStart)))
-              return failure();
-            if (elseBb.empty() || elseBb.back().getName().getStringRef() !=
-                                      "weft_host.task_yield") {
-              makeOp(b, loc, "task_yield", {}, {},
-                     {b.getNamedAttr("val_types", b.getArrayAttr({}))});
-            }
-          }
+          auto ifOp = b.create<scf::IfOp>(loc, TypeRange(outTypes), condVal,
+                                         /*addThenBlock=*/false,
+                                         /*addElseBlock=*/false);
+          auto &thenBb = ifOp.getThenRegion().emplaceBlock();
+          if (failed(projectRegion(*branch.thenBlock(), thenBb, outTypes, grpStart, grpCount)))
+            return failure();
+          if (!branch.getElseRegion().empty() &&
+              failed(projectRegion(*branch.elseBlock(), ifOp.getElseRegion().emplaceBlock(),
+                                   outTypes, grpStart, grpCount)))
+            return failure();
           unsigned idxRes = 0;
           for (int64_t l = grpStart; l < grpStart + grpCount; ++l) {
             for (Value r : branch.getResults()) {
               unsigned representative = idxRes;
               if (grpCount > 1 && !branch.getElseRegion().empty()) {
                 auto thenValues = thenBb.back().getOperands();
-                auto elseValues = ifOp->getRegion(1).front().back().getOperands();
+                auto elseValues = ifOp.getElseRegion().front().back().getOperands();
                 unsigned first = idxRes % branch.getNumResults();
                 if (thenValues[first] == thenValues[idxRes] &&
                     elseValues[first] == elseValues[idxRes])
                   representative = first;
               }
-              lanes[l][r] = {ifOp->getResult(representative), resTyStrs[idxRes]};
+              Type native = nativeTypes[idxRes];
+              lanes[l][r] = {bridge(ifOp.getResult(representative), native), formatWeftType(native)};
               ++idxRes;
             }
           }
@@ -3487,7 +3492,8 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
   b.setInsertionPointToEnd(&tkBb);
   makeOp(b, loc, "end");
   intentdsl::wefthost::fixWeftTaskBlockArgTypes(prog->getRegion(0));
-  if (failed(realizeOrderedContractions(*tk, profile)))
+  if (failed(convertWeftControlTypes(*tk)) ||
+      failed(realizeOrderedContractions(*tk, profile)))
     return failure();
 
   int64_t targetCausalGrain =
