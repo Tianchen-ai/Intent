@@ -85,11 +85,9 @@ struct OrderedLowerer {
   OpBuilder &b;
   Location loc;
   int64_t batch = 1;
-  int64_t vectorBits = 256;
   OrderedLowerer(func::FuncOp fn, Operation &space, OpBuilder &b, Location loc,
-                 int64_t batch, int64_t vectorBits = 256)
-      : fn(fn), space(space), b(b), loc(loc), batch(batch),
-        vectorBits(vectorBits) {}
+                 int64_t batch)
+      : fn(fn), space(space), b(b), loc(loc), batch(batch) {}
   Value localStackBuf;
   DenseMap<Value, Value> privateStacks;
   BlockArgument innerOwnerArg;
@@ -1250,34 +1248,6 @@ struct OrderedLowerer {
     });
   }
 
-  // Mojo emits the interleaved lane mappings as explicit live SIMD values.
-  // Keep full-width multi-stream stores in one owner's loop to limit their
-  // lifetime. Weft passes task slices to its own compiler for scheduling.
-  bool preferMemberStores(scf::ForOp loop) {
-    if (loop.getNumRegionIterArgs())
-      return false;
-    unsigned writes = 0;
-    for (Operation &op : loop.getBody()->without_terminator()) {
-      if (auto store = dyn_cast<vector::TransferWriteOp>(op)) {
-        if (store.getMask() || !store.isDimInBounds(0) ||
-            !isa<BlockArgument>(store.getSource()) ||
-            store.getVectorType().getNumElements() < vectorBits / 32)
-          return false;
-        ++writes;
-      } else if (auto read = dyn_cast<vector::TransferReadOp>(op)) {
-        if (read.getMask() || !read.isDimInBounds(0) ||
-            !isa<BlockArgument>(read.getSource()))
-          return false;
-      } else if (op.getNumRegions() || !isMemoryEffectFree(&op) ||
-                 llvm::any_of(op.getResultTypes(), [](Type type) {
-                   return isa<TensorType>(type);
-                 })) {
-        return false;
-      }
-    }
-    return writes >= 2;
-  }
-
   void emitDotPanel(scf::ForOp loop, SmallVectorImpl<IRMapping> &lanes) {
     auto &p = *dotPanel;
     auto address = [&](Operation *read, unsigned lane) {
@@ -1470,7 +1440,7 @@ struct OrderedLowerer {
             return failure();
           continue;
         }
-        if (!fringe && lanes.size() > 1 && preferMemberStores(loop)) {
+        if (!fringe && lanes.size() > 1 && loop->hasAttr("cpu.serial_member_stores")) {
           llvm::SetVector<Value> captures;
           getUsedValuesDefinedAbove(loop->getRegions(), captures);
           for (Value value : captures)
@@ -2764,8 +2734,7 @@ LogicalResult lowerProductFold(
 } // namespace
 
 static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
-                               int64_t vectorBits,
-                               const intentdsl::CallFacts &facts) {
+                                      const intentdsl::CallFacts &facts) {
   auto fn = task.getParentOfType<func::FuncOp>();
   auto &space = task.getRegion(0).front().front();
   Location loc = space.getLoc();
@@ -2774,10 +2743,13 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
   int64_t owners =
       partitions ? partitions.getInt()
                  : space.getAttrOfType<IntegerAttr>("cpu.owners").getInt();
-  int64_t grain = space.getAttrOfType<IntegerAttr>("cpu.grain").getInt();
   auto ownerSpan = space.getAttrOfType<IntegerAttr>("cpu.task_owner_span");
-  if (ownerSpan)
-    grain = ownerSpan.getInt();
+  auto workerGrain = space.getAttrOfType<IntegerAttr>("cpu.worker_grain");
+  auto cyclicWorkers = space.getAttrOfType<BoolAttr>("cpu.cyclic_workers");
+  if (!workerGrain || !cyclicWorkers)
+    return space.emitError("missing CPU worker schedule");
+  int64_t grain = workerGrain.getInt();
+  bool useCyclic = cyclicWorkers.getValue();
   int64_t batch = 1;
   if (auto bAttr = space.getAttrOfType<IntegerAttr>("cpu.owner_batch"))
     batch = bAttr.getInt();
@@ -2798,44 +2770,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
     }
   }
 
-  bool hasVariableOwnerTrip =
-      space
-          .walk([&](scf::ForOp loop) {
-            auto isOwnerInvariant = [&](Value v) {
-              if (!v)
-                return true;
-              if (intentdsl::cpu::staticCpuIndexVal(fn, v))
-                return true;
-              if (auto *def = v.getDefiningOp()) {
-                if (!space.isProperAncestor(def))
-                  return true;
-                return false;
-              }
-              return !space.getRegion(0).isAncestor(v.getParentRegion());
-            };
-            Value lower = loop.getLowerBound(), upper = loop.getUpperBound();
-            if (!isOwnerInvariant(loop.getStep()))
-              return WalkResult::interrupt();
-            if (isOwnerInvariant(lower) && isOwnerInvariant(upper))
-              return WalkResult::advance();
-            // A fringe can start at the owner coordinate and still have a
-            // fixed number of iterations. Keep its enclosing tiles static.
-            if (auto add = upper.getDefiningOp<arith::AddIOp>())
-              if ((add.getLhs() == lower && isOwnerInvariant(add.getRhs())) ||
-                  (add.getRhs() == lower && isOwnerInvariant(add.getLhs())))
-                return WalkResult::advance();
-            return WalkResult::interrupt();
-          })
-          .wasInterrupted();
-  if (!space.hasAttr("cpu.owner_pitch") && hasVariableOwnerTrip &&
-      owners >= 2 * batch) {
-    int64_t targetGrain = std::max<int64_t>(batch, owners / 64);
-    targetGrain = ((targetGrain + batch - 1) / batch) * batch;
-    grain = std::min(grain, targetGrain);
-  }
-  bool useCyclic = hasVariableOwnerTrip && owners > grain;
-
-  OrderedLowerer lowerer{fn, space, b, loc, batch, vectorBits};
+  OrderedLowerer lowerer{fn, space, b, loc, batch};
   lowerer.batchSimd =
       !foldTile && batch >= 2 && llvm::isPowerOf2_64(uint64_t(batch));
   if (!foldTile)
@@ -3421,7 +3356,7 @@ struct RealizeOwnerTask : RewritePattern {
     if (!facts || !machine)
       return rw.notifyMatchFailure(op, "missing Mojo call facts or CPU machine");
     if (failed(memberAccesses(op->getParentOfType<func::FuncOp>(), true)) ||
-        failed(lowerMojoOrdered(*op, rw, machine->vectorBits, *facts)))
+        failed(lowerMojoOrdered(*op, rw, *facts)))
       return failure();
     rw.setInsertionPoint(op);
     auto done = rw.create<arith::ConstantIndexOp>(op->getLoc(), 0);

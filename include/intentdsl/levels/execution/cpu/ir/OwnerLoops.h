@@ -15,5 +15,6 @@ std::optional<OwnerPrefix> readOwnerPrefix(mlir::scf::ForOp);
 void scheduleOwnerPrefixes(mlir::func::FuncOp, mlir::Operation &space);
 void addOwnerLoopSchedule(mlir::OpPassManager &,
                           const compilerinfra::TargetProfile &);
+void addOwnerGroupSchedule(mlir::OpPassManager &, int64_t vectorBits);
 
 } // namespace intentdsl::cpu

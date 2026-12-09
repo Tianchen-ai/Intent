@@ -2,12 +2,14 @@
 #include "mlir/Transforms/RegionUtils.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
+#include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
@@ -313,6 +315,100 @@ struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
     }
   }
 };
+
+bool hasVariableOwnerTrip(func::FuncOp fn, Operation &space) {
+  auto invariant = [&](Value value) {
+    if (staticCpuIndexVal(fn, value))
+      return true;
+    if (auto *def = value.getDefiningOp())
+      return !space.isProperAncestor(def);
+    return !space.getRegion(0).isAncestor(value.getParentRegion());
+  };
+  return space.walk([&](scf::ForOp loop) {
+    Value lower = loop.getLowerBound(), upper = loop.getUpperBound();
+    if (invariant(loop.getStep())) {
+      if (invariant(lower) && invariant(upper))
+        return WalkResult::advance();
+      // A fringe with an owner-dependent origin can have a fixed trip count.
+      if (auto sum = upper.getDefiningOp<arith::AddIOp>())
+        if ((sum.getLhs() == lower && invariant(sum.getRhs())) ||
+            (sum.getRhs() == lower && invariant(sum.getLhs())))
+          return WalkResult::advance();
+    }
+    return WalkResult::interrupt();
+  }).wasInterrupted();
+}
+
+bool keepMemberStoresTogether(scf::ForOp loop, int64_t vectorBits) {
+  if (loop.getNumRegionIterArgs())
+    return false;
+  unsigned writes = 0;
+  for (Operation &op : loop.getBody()->without_terminator()) {
+    if (auto store = dyn_cast<vector::TransferWriteOp>(op)) {
+      if (store.getMask() || !store.isDimInBounds(0) ||
+          !isa<BlockArgument>(store.getSource()) ||
+          store.getVectorType().getNumElements() < vectorBits / 32)
+        return false;
+      ++writes;
+    } else if (auto read = dyn_cast<vector::TransferReadOp>(op)) {
+      if (read.getMask() || !read.isDimInBounds(0) ||
+          !isa<BlockArgument>(read.getSource()))
+        return false;
+    } else if (op.getNumRegions() || !isMemoryEffectFree(&op) ||
+               llvm::any_of(op.getResultTypes(), llvm::IsaPred<TensorType>)) {
+      return false;
+    }
+  }
+  return writes >= 2;
+}
+
+// The target with explicit live owner SIMD values selects this schedule
+// after native vector unrolling has fixed the member transfer widths.
+struct OwnerGroupSchedule
+    : PassWrapper<OwnerGroupSchedule, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OwnerGroupSchedule)
+  explicit OwnerGroupSchedule(int64_t vectorBits) : vectorBits(vectorBits) {}
+
+  void runOnOperation() final {
+    for (auto fn : getOperation().getOps<func::FuncOp>()) {
+      if (!ownerTask(fn))
+        continue;
+      auto &space = fn.front().front().getRegion(0).front().front();
+      Builder b(fn.getContext());
+      auto count = space.getAttrOfType<IntegerAttr>("cpu.column_partitions");
+      if (!count)
+        count = space.getAttrOfType<IntegerAttr>("cpu.owners");
+      auto width = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
+      auto span = space.getAttrOfType<IntegerAttr>("cpu.task_owner_span");
+      if (!span)
+        span = space.getAttrOfType<IntegerAttr>("cpu.grain");
+      if (!count || !width || width.getInt() < 1 || !span)
+        continue;
+
+      int64_t batch = width.getInt();
+      if (auto tile = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_tile"))
+        batch = tile[0];
+      int64_t owners = count.getInt(), grain = span.getInt();
+      bool variableTrip = hasVariableOwnerTrip(fn, space);
+      if (!space.hasAttr("cpu.owner_pitch") && variableTrip && owners >= 2 * batch) {
+        int64_t target = std::max(batch, owners / 64);
+        grain = std::min(grain, ((target + batch - 1) / batch) * batch);
+      }
+      space.setAttr("cpu.worker_grain", b.getI64IntegerAttr(grain));
+      space.setAttr("cpu.cyclic_workers", b.getBoolAttr(variableTrip && owners > grain));
+      if (batch < 2)
+        continue;
+      space.walk([&](scf::ForOp loop) {
+        // Interleaving multiple independent full-width output streams
+        // extends their live ranges. Complete each owner's loop first.
+        if (keepMemberStoresTogether(loop, vectorBits))
+          loop->setAttr("cpu.serial_member_stores", b.getUnitAttr());
+      });
+    }
+  }
+
+  int64_t vectorBits;
+};
 } // namespace
 
 bool uniformOwnerInputs(Operation &op, llvm::function_ref<bool(Value)> same) {
@@ -330,5 +426,9 @@ void addOwnerLoopSchedule(OpPassManager &pm,
   auto *caps = p.services.get<RowMachine>();
   if (facts && caps)
     pm.addPass(std::make_unique<OwnerLoops>(*facts, *caps));
+}
+
+void addOwnerGroupSchedule(OpPassManager &pm, int64_t vectorBits) {
+  pm.addPass(std::make_unique<OwnerGroupSchedule>(vectorBits));
 }
 } // namespace intentdsl::cpu
