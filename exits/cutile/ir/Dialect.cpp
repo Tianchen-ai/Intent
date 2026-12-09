@@ -315,42 +315,6 @@ struct CutileTileAddressModel
   }
 };
 
-struct CutileStripeLoopIndexedRegionModel
-    : public compilerinfra::IndexedRegionOpInterface::ExternalModel<
-          CutileStripeLoopIndexedRegionModel, intentdsl::cutile::StripeLoop> {
-  LogicalResult getRegionArgBounds(Operation *op, BlockArgument arg,
-                                   compilerinfra::RegionIndexBounds &out) const {
-    if (op->getNumRegions() != 1 || !op->getRegion(0).hasOneBlock() ||
-        arg.getOwner() != &op->getRegion(0).front() || arg.getArgNumber() != 0)
-      return failure();
-    auto count = op->getAttrOfType<IntegerAttr>("count");
-    if (!count || count.getInt() <= 0)
-      return failure();
-    out = compilerinfra::RegionIndexBounds{};
-    out.staticLower = 0;
-    out.staticUpperExclusive = count.getInt();
-    out.staticStep = 1;
-    return success();
-  }
-};
-
-struct CutileBinPanelsIndexedRegionModel
-    : public compilerinfra::IndexedRegionOpInterface::ExternalModel<
-          CutileBinPanelsIndexedRegionModel, intentdsl::cutile::BinPanels> {
-  LogicalResult getRegionArgBounds(Operation *op, BlockArgument arg,
-                                   compilerinfra::RegionIndexBounds &out) const {
-    if (op->getNumRegions() != 1 || !op->getRegion(0).hasOneBlock() ||
-        arg.getOwner() != &op->getRegion(0).front() ||
-        arg.getArgNumber() != 0 || op->getNumOperands() != 1)
-      return failure();
-    out = compilerinfra::RegionIndexBounds{};
-    out.staticLower = 0;
-    out.dynamicUpperExclusive = op->getOperand(0);
-    out.staticStep = 1;
-    return success();
-  }
-};
-
 struct CutilePanelFoldIndexedRegionModel
     : public compilerinfra::IndexedRegionOpInterface::ExternalModel<
           CutilePanelFoldIndexedRegionModel,
@@ -374,35 +338,6 @@ struct CutilePanelFoldIndexedRegionModel
   }
 };
 
-struct CutileMemberLoadAccessModel
-    : public compilerinfra::TiledAccessOpInterface::ExternalModel<
-          CutileMemberLoadAccessModel, intentdsl::cutile::MemberLoad> {
-  LogicalResult
-  getAccessedAxes(Operation *op,
-                  SmallVectorImpl<compilerinfra::AccessAxis> &axes) const {
-    if (op->getNumOperands() < 2)
-      return failure();
-    Value view = op->getOperand(0);
-    auto mt = dyn_cast<MemRefType>(view.getType());
-    auto coords = op->getOperands().drop_front(1);
-    if (!mt || coords.size() != static_cast<size_t>(mt.getRank()))
-      return failure();
-    for (auto [d, c] : llvm::enumerate(coords)) {
-      if (!isa<IndexType, IntegerType>(c.getType()))
-        return failure();
-      compilerinfra::AccessAxis ax;
-      ax.container = view;
-      ax.containerDim = static_cast<unsigned>(d);
-      ax.staticExtent =
-          resolveCutileViewExtent(op, view, static_cast<int64_t>(d));
-      ax.coord = c;
-      ax.tileSize = 1;
-      ax.step = 1;
-      axes.push_back(ax);
-    }
-    return success();
-  }
-};
 } // namespace
 
 void intentdsl::cutile::TileSource::initialize() {
@@ -424,12 +359,8 @@ void intentdsl::cutile::TileSource::initialize() {
   TileReduce::attachInterface<CutilePureContractModel<TileReduce>>(*ctx);
   TileCat::attachInterface<CutilePureContractModel<TileCat>>(*ctx);
   TileHalf::attachInterface<CutilePureContractModel<TileHalf>>(*ctx);
-  RowReduce::attachInterface<CutilePureContractModel<RowReduce>>(*ctx);
-  Reduce::attachInterface<CutilePureContractModel<Reduce>>(*ctx);
   ScanSum::attachInterface<CutilePureContractModel<ScanSum>>(*ctx);
   summary_reduceOp::attachInterface<CutilePureContractModel<summary_reduceOp>>(
-      *ctx);
-  summary_mergeOp::attachInterface<CutilePureContractModel<summary_mergeOp>>(
       *ctx);
   Uniform::attachInterface<CutilePureContractModel<Uniform>>(*ctx);
   TilePid::attachInterface<CutileTilePidRangeModel>(*ctx);
@@ -437,14 +368,11 @@ void intentdsl::cutile::TileSource::initialize() {
   TileRead::attachInterface<CutileTileReadRangeModel>(*ctx);
   TileAddr::attachInterface<CutileTileAddressModel>(*ctx);
   OrderedOwnerSpace::attachInterface<CutileOwnerSpaceIndexedRegionModel>(*ctx);
-  StripeLoop::attachInterface<CutileStripeLoopIndexedRegionModel>(*ctx);
-  BinPanels::attachInterface<CutileBinPanelsIndexedRegionModel>(*ctx);
   NativePanelsFold::attachInterface<CutilePanelFoldIndexedRegionModel>(*ctx);
   OrderedSliceRead::attachInterface<
       CutileSliceTiledAccessModel<OrderedSliceRead, false>>(*ctx);
   OrderedSliceWrite::attachInterface<
       CutileSliceTiledAccessModel<OrderedSliceWrite, true>>(*ctx);
-  MemberLoad::attachInterface<CutileMemberLoadAccessModel>(*ctx);
 }
 
 namespace CI_UNIT_NAMESPACE {

@@ -570,28 +570,13 @@ TerminalPrinter cutilePrinter() {
   p.forbidCodeStringAttrs = true;
   p.allowEnumStringAttr("ct_src.tile_program", "calling_convention",
                         {"matrix", "owners", "column_partials"});
-  p.allowEnumStringAttr("ct_src.rows", "step", {"rows"});
-  p.allowEnumStringAttr("ct_src.splat", "dimensions", {"ROWS", "WIDTH"});
-  p.allowEnumStringAttr(
-      "ct_src.map", "kind",
-      {"i32", "i64", "f32", "select", "ceildiv", "min", "add_rn", "mul_rn",
-       "and", "lt", "ge", "eq", "add", "sub", "mul", "floordiv"});
-  p.allowEnumStringAttr("ct_src.axis_reduce", "algebra", {"sum", "max"});
-  for (StringRef op : {"ct_src.reduce", "ct_src.identity", "ct_src.combine"})
-    p.allowEnumStringAttr(op, "algebra", {"sum", "max_num"});
-  for (StringRef op : {"ct_src.summary_identity", "ct_src.summary_merge"})
-    p.allowEnumStringAttr(op, "algebra", {"welford"});
   p.allowEnumStringAttr("ct_src.tile_reduce", "algebra", {"sum", "max", "min"});
-  p.allowEnumStringAttr("ct_src.private_bin_store", "bin_mode",
-                        {"global-atomic"});
-  for (StringRef op : {"ct_src.atomic_bins", "ct_src.tile_atomic_fetch_add",
+  for (StringRef op : {"ct_src.tile_atomic_fetch_add",
                        "ct_src.tile_atomic_xchg"}) {
     p.allowEnumStringAttr(op, "scope", {"workgroup", "device"});
     p.allowEnumStringAttr(
         op, "order", {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
   }
-  p.allowEnumStringAttr("ct_src.atomic_add_at", "ordering",
-                        {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
   p.allowEnumStringAttr("ct_src.tile_atomic_add", "order",
                         {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
   p.allowEnumStringAttr("ct_src.tile_scalar_cas", "ordering",
@@ -605,8 +590,7 @@ TerminalPrinter cutilePrinter() {
                         {"evict_first", "evict_last"});
   p.allowEnumStringAttr("ct_src.scaled_mma", "format",
                         {"e2m1", "e4m3", "e5m2"});
-  for (StringRef op : {"ct_src.div", "arith.divf"})
-    p.allowEnumStringAttr(op, "ct_src.division", {"rn", "approx"});
+  p.allowEnumStringAttr("arith.divf", "ct_src.division", {"rn", "approx"});
   p.allowEnumStringAttr("scf.for", "ct_src.loop_kind",
                         {"range_i32", "range_const", "while"});
   const std::initializer_list<StringRef> denormalModes = {
@@ -632,7 +616,7 @@ TerminalPrinter cutilePrinter() {
       "dynamic,dynamic"};
   for (StringRef op :
        {"arith.addf", "arith.subf", "arith.mulf", "arith.divf", "math.exp",
-        "math.exp2", "ct_src.add", "ct_src.sub", "ct_src.mul", "ct_src.div"})
+        "math.exp2"})
     p.allowEnumStringAttr(op, "denormal-fp-math", denormalModes);
   return p;
 }

@@ -406,24 +406,9 @@ TerminalPrinter tritonPrinter() {
   printer.forbidCodeStringAttrs = true;
   printer.allowEnumStringAttr("triton_src.tile_program", "calling_convention",
                               {"matrix", "owners", "column_partials"});
-  printer.allowEnumStringAttr("triton_src.rows", "step", {"rows"});
-  printer.allowEnumStringAttr("triton_src.dimension", "name", {"M", "N"});
-  printer.allowEnumStringAttr("triton_src.splat", "dimensions",
-                              {"ROWS", "WIDTH"});
-  printer.allowEnumStringAttr(
-      "triton_src.map", "kind",
-      {"i32", "i64", "f32", "select", "ceildiv", "min", "add_rn", "mul_rn",
-       "and", "lt", "ge", "eq", "add", "sub", "mul", "floordiv"});
-  printer.allowEnumStringAttr("triton_src.axis_reduce", "algebra",
-                              {"sum", "max"});
-  for (StringRef op : {"triton_src.reduce", "triton_src.neutralize",
-                       "triton_src.identity", "triton_src.combine"})
-    printer.allowEnumStringAttr(op, "algebra", {"sum", "max_num"});
-  for (StringRef op : {"triton_src.summary_identity", "triton_src.summary_merge"})
-    printer.allowEnumStringAttr(op, "algebra", {"welford"});
   printer.allowEnumStringAttr("triton_src.tile_reduce", "algebra",
                               {"sum", "max", "min"});
-  for (StringRef op : {"triton_src.fetch_add", "triton_src.tile_atomic_fetch_add",
+  for (StringRef op : {"triton_src.tile_atomic_fetch_add",
                        "triton_src.tile_atomic_xchg"}) {
     printer.allowEnumStringAttr(op, "scope", {"workgroup", "device"});
     printer.allowEnumStringAttr(
@@ -445,9 +430,8 @@ TerminalPrinter tritonPrinter() {
                               {"ieee", "tf32"});
   printer.allowEnumStringAttr("triton_src.scaled_mma", "format",
                               {"e2m1", "e4m3", "e5m2"});
-  for (StringRef op : {"triton_src.div", "arith.divf"})
-    printer.allowEnumStringAttr(op, "triton_src.division",
-                                {"rn", "reciprocal"});
+  printer.allowEnumStringAttr("arith.divf", "triton_src.division",
+                              {"rn", "reciprocal"});
   const std::initializer_list<StringRef> denormalModes = {
       "ieee",
       "preserve-sign",
@@ -471,8 +455,7 @@ TerminalPrinter tritonPrinter() {
       "dynamic,dynamic"};
   for (StringRef op :
        {"arith.addf", "arith.subf", "arith.mulf", "arith.divf", "math.exp",
-        "math.exp2", "triton_src.add", "triton_src.sub", "triton_src.mul",
-        "triton_src.div"})
+        "math.exp2"})
     printer.allowEnumStringAttr(op, "denormal-fp-math", denormalModes);
   return printer;
 }

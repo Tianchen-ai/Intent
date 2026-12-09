@@ -19,25 +19,19 @@ void registerContracts(Unit &unit) {
        {std::tuple{"native-dot", "tile_dot", "ct.mma"},
         {"scaled-mma", "scaled_mma", "ct.mma_scaled"},
         {"row-collective", "tile_reduce", "ct.sum/ct.max/ct.min"},
-        {"dynamic-collective", "axis_reduce", "ct.sum/ct.max"},
-        {"native-row-reduce", "reduce", "ct.sum/ct.max"},
         {"inclusive-scan", "scan_sum", "ct.cumsum"},
         {"sorted-run-scan", "run_length_scan", "ct.scan"},
         {"moments-reduction", "summary_reduce", "merge_moments"},
-        {"moments-merge", "summary_merge", "merge_moments"},
-        {"random", "uniform", "uniform_at"},
-        {"random-quad", "uniform", "uniform_quad"}}) {
+        {"random", "uniform", "uniform_at"}}) {
     ImplementationContract c;
     c.name = name;
     c.operation = "ct_src." + std::string(op);
     c.symbol = builtin;
     auto n = StringRef(name);
     bool dot = n == "scaled-mma" || n == "native-dot";
-    bool quad = n == "random-quad";
-    if (n == "moments-reduction" || n == "moments-merge" || n == "random" ||
-        quad) {
+    if (n == "moments-reduction" || n == "random") {
       c.source = ImplementationSource::Runtime;
-      c.resource = (n == "random" || quad) ? "runtime/cutile/kernels/philox.py"
+      c.resource = n == "random" ? "runtime/cutile/kernels/philox.py"
                                            : "runtime/cutile/kernels/moments.py";
     }
     c.operands = dot ? "M x K, K x N after projected transpose"
@@ -59,28 +53,16 @@ void registerContracts(Unit &unit) {
     tc.shape.maxResults = 1;
     if (dot) {
       tc = intentdsl::block::matrixTileContract(n == "scaled-mma");
-    } else if (n == "moments-merge") {
-      tc.shape.minOperands = 2;
-      tc.shape.maxOperands = 2;
-      tc.operandTypes = {ScalarTypeKind::Any};
-      tc.resultTypes = {ScalarTypeKind::Any};
     } else if (n == "moments-reduction") {
       tc.shape.minOperands = 2;
       tc.shape.maxOperands = 2;
       tc.shape.operandRanks = {2, 2};
       tc.operandTypes = {ScalarTypeKind::F32, ScalarTypeKind::I1};
       tc.resultTypes = {ScalarTypeKind::Any};
-    } else if (n == "random" || quad) {
+    } else if (n == "random") {
       tc.shape.minOperands = 2;
       tc.shape.maxOperands = 2;
       tc.operandTypes = {ScalarTypeKind::I64};
-      tc.resultTypes = {ScalarTypeKind::F32};
-    } else if (n == "native-row-reduce") {
-      tc.shape.minOperands = 2;
-      tc.shape.maxOperands = 2;
-      tc.shape.operandRanks = {2, 2};
-      tc.shape.resultRanks = {1};
-      tc.operandTypes = {ScalarTypeKind::F32, ScalarTypeKind::I1};
       tc.resultTypes = {ScalarTypeKind::F32};
     } else if (n == "sorted-run-scan") {
       tc.shape.minOperands = tc.shape.maxOperands = 2;
@@ -113,7 +95,7 @@ void registerContracts(Unit &unit) {
         return llvm::createStringError("missing cuTile target capability");
       return llvm::Error::success();
     };
-    c.verify = [dot, quad](Operation *op) -> LogicalResult {
+    c.verify = [dot](Operation *op) -> LogicalResult {
       if (dot)
         return intentdsl::cutile::matrixOperands.verify(op);
       if (!isMemoryEffectFree(op) || op->getNumResults() != 1)
@@ -128,14 +110,6 @@ void registerContracts(Unit &unit) {
                        (dir.getInt() == 0 || dir.getInt() == 1) &&
                        llvm::all_of(op->getOperandTypes(),
                                     [&](Type x) { return x == t; }));
-      }
-      if (n == "summary_merge") {
-        auto alg = op->getAttrOfType<StringAttr>("algebra");
-        if (op->getNumOperands() != 2 || !alg || alg.getValue() != "welford")
-          return failure();
-        Type t = op->getResult(0).getType();
-        return success(validMomentTuple(t) && op->getOperand(0).getType() == t &&
-                       op->getOperand(1).getType() == t);
       }
       if (n == "summary_reduce") {
         if (op->getNumOperands() != 2)
@@ -155,31 +129,14 @@ void registerContracts(Unit &unit) {
           return failure();
         Type position = op->getOperand(1).getType();
         Type value = op->getResult(0).getType();
-        if (!op->getOperand(0).getType().isUnsignedInteger(64) ||
-            op->hasAttr("quad_aligned") != quad)
+        if (!op->getOperand(0).getType().isUnsignedInteger(64))
           return failure();
         if (auto tile = dyn_cast<RankedTensorType>(position)) {
           Type element = tile.getElementType();
           return success((element.isInteger(64) || element.isUnsignedInteger(64)) &&
                          value == tile.clone(Float32Type::get(op->getContext())));
         }
-        return success(!quad && position.isInteger(64) && value.isF32());
-      }
-      if (n == "reduce") {
-        if (op->getNumOperands() != 2)
-          return failure();
-        auto values = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
-        auto mask = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
-        auto out = dyn_cast<RankedTensorType>(op->getResult(0).getType());
-        auto alg = op->getAttrOfType<StringAttr>("algebra");
-        return success(alg && (alg == "sum" || alg == "max_num") && values &&
-                       mask && out && values.getRank() == 2 &&
-                       mask.getElementType().isInteger(1) &&
-                       values.getShape() == mask.getShape() &&
-                       out.getRank() == 1 &&
-                       out.getDimSize(0) == values.getDimSize(0) &&
-                       out.getElementType() == values.getElementType() &&
-                       values.getElementType().isF32());
+        return success(position.isInteger(64) && value.isF32());
       }
       if (op->getNumOperands() != 1)
         return failure();
@@ -192,18 +149,17 @@ void registerContracts(Unit &unit) {
                        (input.getElementType().isInteger(32) ||
                         input.getElementType().isF32()));
       }
-      if (n == "tile_reduce" || n == "axis_reduce") {
+      if (n == "tile_reduce") {
         auto axAttr = op->getAttrOfType<IntegerAttr>("axis");
         auto alg = op->getAttrOfType<StringAttr>("algebra");
         if (!axAttr || !alg || !validCollectiveElement(input.getElementType()) ||
             !(alg == "min" || alg == "max" || alg == "sum"))
           return failure();
         int64_t ax = axAttr.getInt();
-        if (ax < (n == "axis_reduce" ? -1 : 0) || ax >= input.getRank())
+        if (ax < 0 || ax >= input.getRank())
           return failure();
-        if (n == "tile_reduce" &&
-            (input.getDimSize(ax) <= 0 ||
-             !llvm::isPowerOf2_64(input.getDimSize(ax))))
+        if (input.getDimSize(ax) <= 0 ||
+            !llvm::isPowerOf2_64(input.getDimSize(ax)))
           return failure();
         return success(
             validReducedShape(input, ax, op->getResult(0).getType()));

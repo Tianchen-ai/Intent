@@ -411,44 +411,6 @@ struct TritonTileAddressModel
   }
 };
 
-struct TritonStripeLoopIndexedRegionModel
-    : public compilerinfra::IndexedRegionOpInterface::ExternalModel<
-          TritonStripeLoopIndexedRegionModel, intentdsl::itsrc::stripe_loop> {
-  LogicalResult getRegionArgBounds(Operation *op, BlockArgument arg,
-                                   compilerinfra::RegionIndexBounds &out) const {
-    if (op->getNumRegions() != 1 || !op->getRegion(0).hasOneBlock() ||
-        arg.getOwner() != &op->getRegion(0).front() || arg.getArgNumber() != 0)
-      return failure();
-    auto count = op->getAttrOfType<IntegerAttr>("count");
-    if (!count || count.getInt() <= 0)
-      return failure();
-    out = compilerinfra::RegionIndexBounds{};
-    out.staticLower = 0;
-    out.staticUpperExclusive = count.getInt();
-    out.staticStep = 1;
-    return success();
-  }
-};
-
-struct TritonBinPanelsIndexedRegionModel
-    : public compilerinfra::IndexedRegionOpInterface::ExternalModel<
-          TritonBinPanelsIndexedRegionModel, intentdsl::itsrc::BinPanels> {
-  LogicalResult getRegionArgBounds(Operation *op, BlockArgument arg,
-                                   compilerinfra::RegionIndexBounds &out) const {
-    if (op->getNumRegions() != 1 || !op->getRegion(0).hasOneBlock() ||
-        arg.getOwner() != &op->getRegion(0).front() || arg.getArgNumber() != 0)
-      return failure();
-    auto count = op->getAttrOfType<IntegerAttr>("count");
-    if (!count || count.getInt() <= 0)
-      return failure();
-    out = compilerinfra::RegionIndexBounds{};
-    out.staticLower = 0;
-    out.staticUpperExclusive = count.getInt();
-    out.staticStep = 1;
-    return success();
-  }
-};
-
 struct TritonPanelFoldIndexedRegionModel
     : public compilerinfra::IndexedRegionOpInterface::ExternalModel<
           TritonPanelFoldIndexedRegionModel,
@@ -472,35 +434,6 @@ struct TritonPanelFoldIndexedRegionModel
   }
 };
 
-struct TritonMemberLoadAccessModel
-    : public compilerinfra::TiledAccessOpInterface::ExternalModel<
-          TritonMemberLoadAccessModel, intentdsl::itsrc::Dialect_MemberLoad> {
-  LogicalResult
-  getAccessedAxes(Operation *op,
-                  SmallVectorImpl<compilerinfra::AccessAxis> &axes) const {
-    if (op->getNumOperands() < 2)
-      return failure();
-    Value view = op->getOperand(0);
-    auto mt = dyn_cast<MemRefType>(view.getType());
-    auto coords = op->getOperands().drop_front(1);
-    if (!mt || coords.size() != static_cast<size_t>(mt.getRank()))
-      return failure();
-    for (auto [d, c] : llvm::enumerate(coords)) {
-      if (!isa<IndexType, IntegerType>(c.getType()))
-        return failure();
-      compilerinfra::AccessAxis ax;
-      ax.container = view;
-      ax.containerDim = static_cast<unsigned>(d);
-      ax.staticExtent =
-          resolveTritonViewExtent(op, view, static_cast<int64_t>(d));
-      ax.coord = c;
-      ax.tileSize = 1;
-      ax.step = 1;
-      axes.push_back(ax);
-    }
-    return success();
-  }
-};
 } // namespace
 
 void intentdsl::itsrc::ItsrcDialect::initialize() {
@@ -524,22 +457,15 @@ void intentdsl::itsrc::ItsrcDialect::initialize() {
   TileRunSum::attachInterface<TritonPureContractModel<TileRunSum>>(*ctx);
   TileHistogram::attachInterface<TritonPureContractModel<TileHistogram>>(*ctx);
   TileReduce::attachInterface<TritonPureContractModel<TileReduce>>(*ctx);
-  RowReduce::attachInterface<TritonPureContractModel<RowReduce>>(*ctx);
-  BinCount::attachInterface<TritonPureContractModel<BinCount>>(*ctx);
-  reduce::attachInterface<TritonPureContractModel<reduce>>(*ctx);
   Dialect_ScanSum::attachInterface<TritonPureContractModel<Dialect_ScanSum>>(
       *ctx);
   Dialect_summary_reduceOp::attachInterface<
       TritonPureContractModel<Dialect_summary_reduceOp>>(*ctx);
-  Dialect_summary_mergeOp::attachInterface<
-      TritonPureContractModel<Dialect_summary_mergeOp>>(*ctx);
   TilePid::attachInterface<TritonTilePidRangeModel>(*ctx);
   TileAxis::attachInterface<TritonTileAxisRangeModel>(*ctx);
   TileRead::attachInterface<TritonTileReadRangeModel>(*ctx);
   TileAddr::attachInterface<TritonTileAddressModel>(*ctx);
   OrderedOwnerSpace::attachInterface<TritonOwnerSpaceIndexedRegionModel>(*ctx);
-  stripe_loop::attachInterface<TritonStripeLoopIndexedRegionModel>(*ctx);
-  BinPanels::attachInterface<TritonBinPanelsIndexedRegionModel>(*ctx);
   NativePanelsFold::attachInterface<TritonPanelFoldIndexedRegionModel>(*ctx);
   OrderedSliceRead::attachInterface<
       TritonSliceTiledAccessModel<OrderedSliceRead, false>>(*ctx);
@@ -547,7 +473,6 @@ void intentdsl::itsrc::ItsrcDialect::initialize() {
       TritonSliceTiledAccessModel<OrderedSliceWrite, true>>(*ctx);
   DescRead::attachInterface<TritonDescTiledAccessModel<DescRead, false>>(*ctx);
   DescWrite::attachInterface<TritonDescTiledAccessModel<DescWrite, true>>(*ctx);
-  Dialect_MemberLoad::attachInterface<TritonMemberLoadAccessModel>(*ctx);
 }
 
 namespace CI_UNIT_NAMESPACE {

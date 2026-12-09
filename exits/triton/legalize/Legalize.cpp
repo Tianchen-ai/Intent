@@ -39,33 +39,7 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       OpBuilder b(op);
       OperationState state(
           op->getLoc(), ("triton_src." + op->getName().stripDialect()).str());
-      auto code = op->getName().stripDialect();
-      auto args = op->getOperands();
-      if (code == "key_counts" || code == "sum_columns") {
-        state.addAttribute("address_bits", b.getI32IntegerAttr(64));
-      }
-      if (code == "load" || code == "store") {
-        OperationState offset(op->getLoc(), "triton_src.offsets");
-        auto axes=*intentdsl::block::projection(args.front().getType());
-        if (auto axes =
-                op->getAttrOfType<DenseI64ArrayAttr>("block.member_axes"))
-          offset.addAttribute("permuted",
-                              b.getBoolAttr(axes.size() == 2 && axes[0] == 1));
-        offset.addAttribute("matrix",b.getBoolAttr(axes==intentdsl::block::RowProjection::Matrix));
-        offset.addOperands(args.take_front(3));
-        offset.addTypes(RankedTensorType::get(
-            {ShapedType::kDynamic, ShapedType::kDynamic}, b.getIndexType()));
-        state.addOperands(args.front());
-        state.addOperands(b.create(offset)->getResults());
-        state.addOperands(args.drop_front(3));
-      } else if (code == "reduce") {
-        OperationState mask(op->getLoc(), "triton_src.neutralize");
-        mask.addOperands(args);
-        mask.addTypes(args[0].getType());
-        mask.addAttributes(op->getAttrs());
-        state.addOperands(b.create(mask)->getResults());
-      } else
-        state.addOperands(args);
+      state.addOperands(op->getOperands());
       state.addTypes(op->getResultTypes());
       state.addAttributes(op->getAttrs());
       auto fn = op->getParentOfType<func::FuncOp>();
@@ -78,28 +52,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
       auto *newOp = b.create(state);
       op->replaceAllUsesWith(newOp);
       op->erase();
-    });
-    getOperation().walk([](Operation *store){
-      if(store->getName().getStringRef()!="triton_src.store")return;
-      auto *count=store->getOperand(3).getDefiningOp();
-      if(!count || !count->hasOneUse() || count->getName().getStringRef()!="triton_src.key_counts" ||
-         count->getAttrOfType<StringAttr>("bin_mode")!="global-atomic")return;
-      OpBuilder b(store);
-      OperationState state(store->getLoc(),"triton_src.atomic_bins");
-      state.addOperands({count->getOperand(0),store->getOperand(0),count->getOperand(2)});
-      auto *offset=store->getOperand(1).getDefiningOp();
-      state.addAttribute("transposed",offset->getAttr("permuted")?offset->getAttr("permuted"):b.getBoolAttr(false));
-      state.addAttributes(count->getAttrs());state.addRegion();
-      auto *bins=b.create(state);b.createBlock(&bins->getRegion(0));
-      b.create(OperationState(store->getLoc(),"triton_src.clear_bins"));
-      b.create(OperationState(store->getLoc(),"triton_src.cta_barrier"));
-      OperationState loop(store->getLoc(),"triton_src.bin_panels");
-      auto span=count->getAttrOfType<IntegerAttr>("span").getInt();
-      auto width=count->getAttrOfType<IntegerAttr>("native_panel").getInt();
-      loop.addAttribute("count",b.getI64IntegerAttr(llvm::divideCeil(span,width)));loop.addRegion();
-      auto *body=b.createBlock(&b.create(loop)->getRegion(0),{},b.getIndexType(),{store->getLoc()});
-      OperationState add(store->getLoc(),"triton_src.bin_add");add.addOperands(body->getArgument(0));b.create(add);
-      store->erase();count->erase();
     });
   }
 };

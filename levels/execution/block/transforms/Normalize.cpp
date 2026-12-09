@@ -5,7 +5,6 @@
 #include "intentdsl/levels/execution/block/ir/PanelBounds.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
-#include "intentdsl/levels/execution/block/ir/FoldStripes.h"
 #include "intentdsl/levels/execution/block/ir/OwnerReductions.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/IR/IRMapping.h"
@@ -291,7 +290,6 @@ void fuseOwnerReductions(func::FuncOp fn,
 
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
-void formOnlineReductions(func::FuncOp, const compilerinfra::TargetProfile &);
 struct Normalize : PassWrapper<Normalize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Normalize)
   void runOnOperation() final {
@@ -390,10 +388,6 @@ void registerRowTransforms(compilerinfra::Unit &u) {
   add("form-memory-atomics", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
     return intentdsl::block::formAtomicFolds(fn, p, false);
   }, {u.qualify("promote-indexed-carries")});
-  add("fold-stripes", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
-    if (intentdsl::kir::orderedOwners(fn) || intentdsl::kir::matrixDomain(fn)) return success();
-    return intentdsl::block::foldStripes(fn, p);
-  }, {});
   add("online-reduction", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
     if (intentdsl::kir::orderedOwners(fn)) {
       auto &space = fn.front().front();
@@ -409,13 +403,12 @@ void registerRowTransforms(compilerinfra::Unit &u) {
             loop->setAttr("block.online_normalization", UnitAttr::get(fn.getContext()));
         }
       }
-    } else if (!intentdsl::kir::matrixDomain(fn)) {
-      formOnlineReductions(fn, p);
     }
     return success();
-  }, {u.qualify("fold-stripes")});
+  }, {});
   add("fuse-owner-reductions", "block@normalized", [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
-    if (!intentdsl::kir::orderedOwners(fn) && !intentdsl::kir::matrixDomain(fn))
+    if (p.name == "bangc" && !intentdsl::kir::orderedOwners(fn) &&
+        !intentdsl::kir::matrixDomain(fn))
       intentdsl::block::fuseOwnerReductions(fn, p, /*partitionOutputs=*/true);
     return success();
   }, {u.qualify("online-reduction")});

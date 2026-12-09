@@ -55,8 +55,6 @@ static LogicalResult verifyTileProgram(func::FuncOp fn,
   return intentdsl::block::verifyTileProgram(fn, profile, canNarrowAddress);
 }
 TerminalPrinter tritonPrinter();
-void lowerRows(func::FuncOp, const TargetProfile &);
-LogicalResult verifyDynamicRows(func::FuncOp, const TargetProfile &);
 void tileContracts(Unit &);
 LogicalResult verifyMatrixExit(func::FuncOp,const TargetProfile &);
 llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &);
@@ -297,23 +295,6 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
           mt ? StringRef(mt->libraryGemmImpl) : StringRef(""));
     }
     Builder b(fn.getContext());
-    if (fn.front().front().getName().getStringRef() !=
-            "triton_src.tile_program" &&
-        !intentdsl::kir::orderedOwners(fn)) {
-      auto guard = fn->getAttrOfType<DenseI64ArrayAttr>("block.guard");
-      fn->setAttr("triton_src.min_width", b.getI64IntegerAttr(guard[0]));
-      fn->setAttr("triton_src.max_width", b.getI64IntegerAttr(guard[1]));
-      lowerRows(fn, profile);
-      // A panel load spans reduction and feature axes. Specializing its
-      // runtime strides lets Triton prove which lane accesses are contiguous.
-      fn.walk([&](Operation *op) {
-        if (op->getName().getStringRef() == "triton_src.read_at")
-          if (auto lanes =
-                  dyn_cast<RankedTensorType>(op->getResult(0).getType());
-              lanes && lanes.getRank() >= 3)
-            fn->setAttr("triton_src.specialize_row_strides", b.getUnitAttr());
-      });
-    }
     for (auto f : module.getOps<func::FuncOp>()) {
       if (tritonCap && tritonCap->permitTma)
         f->setAttr("triton_src.tma", b.getUnitAttr());
@@ -631,122 +612,7 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
   }
   if (intentdsl::kir::matrixDomain(fn))
     return verifyMatrixExit(fn, profile);
-  if (!fn->getAttrOfType<StringAttr>("kir.abi") ||
-      !fn->getAttrOfType<ArrayAttr>("block.configs") ||
-      !fn->getAttrOfType<StringAttr>("block.topology"))
-    return failure();
-  if (phase == "callable" &&
-      (!fn->getAttrOfType<IntegerAttr>("triton_src.min_width") ||
-       !fn->getAttrOfType<IntegerAttr>("triton_src.max_width")))
-    return failure();
-  if (failed(intentdsl::verifyMapping(m, profile, "triton_src")))
-    return failure();
-  if (m.walk([](Operation *op) {
-         auto n = op->getName().getStringRef();
-         if (n == "triton_src.atomic_bins") {
-           auto src = dyn_cast<BlockArgument>(op->getOperand(0)),
-                dst = dyn_cast<BlockArgument>(op->getOperand(1));
-           auto span = op->getAttrOfType<IntegerAttr>("span"),
-                panel = op->getAttrOfType<IntegerAttr>("native_panel");
-           if (!src || !dst || src == dst ||
-               cast<MemRefType>(src.getType()).getRank() != 1 ||
-               cast<MemRefType>(dst.getType()).getRank() != 2 ||
-               op->getAttrOfType<StringAttr>("bin_mode") != "global-atomic" ||
-               !span || span.getInt() < 1 || !panel ||
-               !llvm::isPowerOf2_64(panel.getInt())) {
-             op->emitError("invalid destination, partition or native panel for "
-                           "global atomic bins");
-             return WalkResult::interrupt();
-           }
-           auto &seq = op->getRegion(0).front();
-           if (seq.getNumArguments() || seq.getOperations().size() != 3 ||
-               seq.front().getName().stripDialect() != "clear_bins" ||
-               seq.front().getNextNode()->getName().stripDialect() !=
-                   "cta_barrier" ||
-               seq.back().getName().stripDialect() != "bin_panels" ||
-               seq.back().getAttrOfType<IntegerAttr>("count").getInt() !=
-                   int64_t(llvm::divideCeil(span.getInt(), panel.getInt()))) {
-             op->emitError("expected zero initialization, CTA synchronization "
-                           "and complete key panels");
-             return WalkResult::interrupt();
-           }
-           auto &loop = seq.back().getRegion(0).front();
-           if (loop.getNumArguments() != 1 ||
-               !loop.getArgument(0).getType().isIndex() ||
-               !llvm::hasSingleElement(loop) ||
-               loop.front().getName().stripDialect() != "bin_add" ||
-               loop.front().getOperand(0) != loop.getArgument(0)) {
-             op->emitError(
-                 "expected one counted panel update per induction index");
-             return WalkResult::interrupt();
-           }
-         }
-         if (n == "triton_src.key_counts" || n == "triton_src.sum_columns" ||
-             n == "triton_src.atomic_bins") {
-           auto bits = op->getAttrOfType<IntegerAttr>("address_bits");
-           if (!bits || bits.getInt() != 64) {
-             op->emitError("key partition addressing requires i64");
-             return WalkResult::interrupt();
-           }
-         }
-         return WalkResult::advance();
-       }).wasInterrupted())
-    return failure();
-  if (phase == "callable") {
-    auto g = fn->getAttrOfType<DenseI64ArrayAttr>("block.guard");
-    if (g[0] !=
-            fn->getAttrOfType<IntegerAttr>("triton_src.min_width").getInt() ||
-        g[1] != fn->getAttrOfType<IntegerAttr>("triton_src.max_width").getInt())
-      return fn.emitError("call guard differs from verified block class"),
-             failure();
-    for (auto a : fn->getAttrOfType<ArrayAttr>("block.configs")) {
-      auto payload = llvm::json::parse(
-          cast<DictionaryAttr>(a).getAs<StringAttr>("payload").getValue());
-      if (!payload) {
-        llvm::consumeError(payload.takeError());
-        return failure();
-      }
-      auto *opts = payload->getAsObject();
-      if (!opts || opts->size() != 2 ||
-          opts->getInteger("num_warps").value_or(0) <= 0 ||
-          opts->getInteger("num_stages").value_or(0) <= 0)
-        return fn.emitError("illegal native configuration"), failure();
-    }
-  }
-  bool valid = true;
-  m.walk([&](Operation *op) {
-    auto ns = op->getName().getDialectNamespace();
-    if (ns == "triton_src") {
-      auto name = op->getName().stripDialect();
-      auto matches = [&](unsigned i, StringRef opName) {
-        auto *v = op->getOperand(i).getDefiningOp();
-        return v && v->getName().getStringRef() == opName;
-      };
-      if (name == "offsets") {
-        auto axes = intentdsl::block::projection(op->getOperand(0).getType());
-        valid &= succeeded(axes) &&
-                 op->getAttrOfType<BoolAttr>("matrix").getValue() ==
-                     (*axes == intentdsl::block::RowProjection::Matrix) &&
-                 matches(1, "triton_src.rows") &&
-                 matches(2, "triton_src.columns");
-      }
-      if (name == "neutralize") {
-        auto a = op->getAttrOfType<StringAttr>("algebra");
-        valid &= (a == "sum" || a == "max_num") &&
-                 matches(1, "triton_src.active") &&
-                 op->getOperand(1).getParentBlock() == op->getBlock();
-      }
-      if (name == "reduce")
-        valid &= matches(0, "triton_src.neutralize") &&
-                 op->getOperand(0).getDefiningOp()->getAttr("algebra") ==
-                     op->getAttr("algebra");
-    }
-    valid &= ns == "builtin" || ns == "func" || ns == "triton_src" ||
-             (phase == "callable" && (ns == "scf" || ns == "arith"));
-  });
-  if (!valid)
-    return failure();
-  return phase == "callable" ? verifyDynamicRows(fn, profile) : success();
+  return fn.emitError("expected an owner, tile, or matrix program");
 }
 void matrixIssues(Unit &);
 void addressOptimization(Unit &);
@@ -820,19 +686,19 @@ void bind(Unit &unit) {
   addParity({"levels/execution/block::row-reduction-and-scan",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/block::structure",
-              "exits/triton::native-row-reduce", "exits/triton::inclusive-scan",
-              "exits/triton::moments-reduction", "exits/triton::moments-merge"},
+             {"levels/execution/block::rows-to-owners",
+              "exits/triton::row-collective", "exits/triton::inclusive-scan",
+              "exits/triton::moments-reduction"},
              "Native tl.sum/tl.max, tl.cumsum, and Welford moments reduction"});
   addParity({"levels/execution/block::shared-private-histogram",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/block::structure", "exits/triton::histogram"},
+             {"levels/execution/block::rows-to-owners", "exits/triton::tile-histogram"},
              "CTA-local tl.histogram private bin accumulation before global merge"});
   addParity({"levels/execution/block::counter-philox-rng",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/block::structure"},
+             {"levels/execution/block::rows-to-owners"},
              "Builtin tl.randint4x counter-based Philox uniform generation"});
   addParity({"levels/execution/block::bulk-tma-transfer",
              "*",

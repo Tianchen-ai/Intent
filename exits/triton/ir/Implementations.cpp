@@ -36,19 +36,15 @@ LogicalResult collectiveSignature(Operation *op) {
 } // namespace
 void tileContracts(Unit &unit) {
   for (auto [op, name, symbol] :
-       {std::tuple{"axis_reduce", "dynamic-collective", "tl.sum/tl.max"},
-        {"bin_count", "histogram", "tl.histogram"},
-        {"reduce", "native-row-reduce", "tl.sum/tl.max"},
-        {"scan_sum", "inclusive-scan", "tl.cumsum"},
-        {"summary_reduce", "moments-reduction", "tl.reduce"},
-        {"summary_merge", "moments-merge", "merge_moments"}}) {
+       {std::tuple{"scan_sum", "inclusive-scan", "tl.cumsum"},
+        {"summary_reduce", "moments-reduction", "tl.reduce"}}) {
     ImplementationContract c;
     c.operation = "triton_src." + std::string(op);
     c.name = name;
     c.symbol = symbol;
     c.source = ImplementationSource::Builtin;
     c.minimum = Reuse::Native;
-    if (c.name == "moments-reduction" || c.name == "moments-merge") {
+    if (c.name == "moments-reduction") {
       c.source = ImplementationSource::Runtime;
       c.symbol = "merge_moments";
       c.resource = "runtime/triton/kernels/moments.py";
@@ -65,26 +61,13 @@ void tileContracts(Unit &unit) {
     tc.effects = EffectMask::None;
     tc.shape.minResults = 1;
     tc.shape.maxResults = 1;
-    StringRef k(op);
-    if (k == "summary_merge") {
-      tc.shape.minOperands = 2;
-      tc.shape.maxOperands = 2;
-      tc.operandTypes = {ScalarTypeKind::Any};
-      tc.resultTypes = {ScalarTypeKind::Any};
-    } else if (k == "summary_reduce") {
+    if (StringRef(op) == "summary_reduce") {
       tc.shape.minOperands = 2;
       tc.shape.maxOperands = 2;
       tc.shape.operandRanks = {2, 2};
       tc.operandTypes = {ScalarTypeKind::F32, ScalarTypeKind::I1};
       tc.resultTypes = {ScalarTypeKind::Any};
-    } else if (k == "bin_count") {
-      tc.shape.minOperands = 1;
-      tc.shape.maxOperands = 1;
-      tc.shape.operandRanks = {1};
-      tc.shape.resultRanks = {1};
-      tc.operandTypes = {ScalarTypeKind::I32, ScalarTypeKind::I64};
-      tc.resultTypes = {ScalarTypeKind::I32};
-    } else if (k == "scan_sum") {
+    } else {
       tc.shape.minOperands = 1;
       tc.shape.maxOperands = 1;
       tc.shape.operandRanks = {2};
@@ -92,20 +75,6 @@ void tileContracts(Unit &unit) {
       tc.shape.sameFirstOperandAndResultShape = true;
       tc.operandTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
       tc.resultTypes = {ScalarTypeKind::I32, ScalarTypeKind::F32};
-    } else if (k == "reduce") {
-      tc.shape.minOperands = 1;
-      tc.shape.maxOperands = 1;
-      tc.shape.operandRanks = {2};
-      tc.shape.resultRanks = {1};
-      tc.operandTypes = {ScalarTypeKind::F32, ScalarTypeKind::F64};
-      tc.resultTypes = tc.operandTypes;
-    } else {
-      tc.shape.minOperands = 1;
-      tc.shape.maxOperands = 1;
-      tc.operandTypes = {ScalarTypeKind::I1,  ScalarTypeKind::I32,
-                         ScalarTypeKind::I64, ScalarTypeKind::F16,
-                         ScalarTypeKind::BF16, ScalarTypeKind::F32};
-      tc.resultTypes = tc.operandTypes;
     }
     c.typed = std::move(tc);
     c.available = [](const TargetProfile &p) -> llvm::Error {
@@ -117,14 +86,6 @@ void tileContracts(Unit &unit) {
       if (!isMemoryEffectFree(o) || o->getNumResults() != 1)
         return failure();
       auto kind = o->getName().stripDialect();
-      if (kind == "summary_merge") {
-        auto alg = o->getAttrOfType<StringAttr>("algebra");
-        if (o->getNumOperands() != 2 || !alg || alg.getValue() != "welford")
-          return failure();
-        Type t = o->getResult(0).getType();
-        return success(validMomentTuple(t) && o->getOperand(0).getType() == t &&
-                       o->getOperand(1).getType() == t);
-      }
       if (kind == "summary_reduce") {
         if (o->getNumOperands() != 2)
           return failure();
@@ -142,39 +103,11 @@ void tileContracts(Unit &unit) {
       auto input = dyn_cast<RankedTensorType>(o->getOperand(0).getType());
       if (!input || input.getRank() < 1)
         return failure();
-      if (kind == "bin_count") {
-        auto out = dyn_cast<RankedTensorType>(o->getResult(0).getType());
-        return success(input.getRank() == 1 &&
-                       (input.getElementType().isInteger(32) ||
-                        input.getElementType().isInteger(64)) &&
-                       out && out.getRank() == 1 &&
-                       out.getElementType().isInteger(32));
-      }
       if (kind == "scan_sum") {
         return success(input.getRank() == 2 &&
                        o->getResult(0).getType() == input &&
                        (input.getElementType().isInteger(32) ||
                         input.getElementType().isF32()));
-      }
-      if (kind == "reduce") {
-        auto alg = o->getAttrOfType<StringAttr>("algebra");
-        auto out = dyn_cast<RankedTensorType>(o->getResult(0).getType());
-        return success(alg && (alg == "sum" || alg == "max_num") &&
-                       input.getRank() == 2 && out && out.getRank() == 1 &&
-                       out.getDimSize(0) == input.getDimSize(0) &&
-                       out.getElementType() == input.getElementType() &&
-                       (input.getElementType().isF32() || input.getElementType().isF64()));
-      }
-      if (kind == "axis_reduce") {
-        auto axisAttr = o->getAttrOfType<IntegerAttr>("axis");
-        auto alg = o->getAttrOfType<StringAttr>("algebra");
-        if (!axisAttr || !alg ||
-            !validCollectiveElement(input.getElementType()) ||
-            !(alg == "max" || alg == "sum" || alg == "min"))
-          return failure();
-        int64_t axis = axisAttr.getInt();
-        return success(axis >= -1 && axis < input.getRank() &&
-                       validReducedShape(input, axis, o->getResult(0).getType()));
       }
       return failure();
     };

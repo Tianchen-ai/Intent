@@ -140,25 +140,6 @@ struct SliceTiledAccessModel
   }
 };
 
-struct StripeLoopIndexedRegionModel
-    : public compilerinfra::IndexedRegionOpInterface::ExternalModel<
-          StripeLoopIndexedRegionModel, stripe_loop> {
-  LogicalResult getRegionArgBounds(Operation *op, BlockArgument arg,
-                                   compilerinfra::RegionIndexBounds &out) const {
-    if (op->getNumRegions() != 1 || !op->getRegion(0).hasOneBlock() ||
-        arg.getOwner() != &op->getRegion(0).front() || arg.getArgNumber() != 0)
-      return failure();
-    auto count = op->getAttrOfType<IntegerAttr>("count");
-    if (!count || count.getInt() <= 0)
-      return failure();
-    out = compilerinfra::RegionIndexBounds{};
-    out.staticLower = 0;
-    out.staticUpperExclusive = count.getInt();
-    out.staticStep = 1;
-    return success();
-  }
-};
-
 struct PanelFoldIndexedRegionModel
     : public compilerinfra::IndexedRegionOpInterface::ExternalModel<
           PanelFoldIndexedRegionModel, MatrixPanelFold> {
@@ -220,7 +201,6 @@ void intentdsl::iblock::IblockDialect::initialize() {
       >();
   auto *ctx = getContext();
   OrderedOwnerSpace::attachInterface<OwnerSpaceIndexedRegionModel>(*ctx);
-  stripe_loop::attachInterface<StripeLoopIndexedRegionModel>(*ctx);
   MatrixPanelFold::attachInterface<PanelFoldIndexedRegionModel>(*ctx);
   OrderedSliceRead::attachInterface<
       SliceTiledAccessModel<OrderedSliceRead, false>>(*ctx);

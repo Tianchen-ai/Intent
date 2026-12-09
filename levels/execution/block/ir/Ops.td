@@ -90,19 +90,6 @@ def Iblock_output_partition : Inst<"output_partition"> {
   let regions = (region AnyRegion:$body);
 }
 def Iblock_partition_end : Inst<"partition_end", [Terminator]>;
-def Iblock_stripe_loop : Inst<"stripe_loop"> {
-  let arguments = (ins Variadic<AnyTensor>:$initial, I64Attr:$count, I64Attr:$stride);
-  let results = (outs Variadic<AnyTensor>:$results);
-  let regions = (region AnyRegion:$body);
-}
-def Iblock_stripe_load : Inst<"stripe_load"> {
-  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$view, Index:$round, AnyTensor:$rows, AnyTensor:$columns, I1Tensor:$active, I64Attr:$stride);
-  let results = (outs AnyTensor:$result);
-}
-def Iblock_stripe_store : Inst<"stripe_store"> {
-  let arguments = (ins Arg<AnyMemRef, "", [MemWrite]>:$view, Index:$round, AnyTensor:$rows, AnyTensor:$columns, I1Tensor:$active, AnyTensor:$value, I64Attr:$stride);
-  let results = (outs);
-}
 def Iblock_yield : Inst<"yield", [Terminator]> {
   let arguments = (ins Variadic<AnyType>:$values);
   let results = (outs);

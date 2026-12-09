@@ -1,6 +1,5 @@
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
-#include "intentdsl/levels/execution/block/ir/FoldStripes.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/DenseSet.h"
 
@@ -45,8 +44,6 @@ void registerRowStrategy(Unit &unit, StringRef mode, bool tuple) {
         inputBytesPerLane+=llvm::divideCeil(cast<MemRefType>(slot.getType()).getElementTypeBitWidth(),8u);
       mustStream=inputBytesPerLane>caps->stagedInputBudget/width;
     }
-    uint64_t stripeFactor = tuple ? 1 : intentdsl::block::foldableStripeCount(op);
-    uint64_t effectiveReductions = reductions / stripeFactor;
     bool resident = width && !mustStream && mode!="stream-row";
     if(!resident && mode=="resident-row") return Attribute{};
     if(!resident) {
@@ -54,7 +51,7 @@ void registerRowStrategy(Unit &unit, StringRef mode, bool tuple) {
       for (const auto &r : caps->rows) {
         uint64_t streamCopies = 2 * uint64_t(r.rows) - 1;
         if (caps->maxExpandedReductionLanes &&
-            streamCopies * r.width * effectiveReductions >
+            streamCopies * r.width * reductions >
                 caps->maxExpandedReductionLanes)
           continue;
         width = std::max(width, r.width);
@@ -74,7 +71,7 @@ void registerRowStrategy(Unit &unit, StringRef mode, bool tuple) {
         continue;
       uint64_t copies = resident ? uint64_t(r.rows) : 2 * uint64_t(r.rows) - 1;
       if (caps->maxExpandedReductionLanes &&
-          copies * r.width * effectiveReductions > caps->maxExpandedReductionLanes)
+          copies * r.width * reductions > caps->maxExpandedReductionLanes)
         continue;
       rows.push_back(b.getDictionaryAttr(
           {b.getNamedAttr("id", b.getI32IntegerAttr(r.id)),
