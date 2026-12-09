@@ -50,19 +50,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
         stampScfCarryIds(getOperation());
       return;
     }
-    if (intentdsl::kir::orderedOwners(f)) {
-      if (phase == 2) {
-        if (!f.front().front().hasAttr("dsa.product_tile")) {
-          f.emitOpError("expected a materialized DSA owner schedule");
-          signalPassFailure();
-          return;
-        }
-        if (failed(lowerProductTileToCallable(getOperation(), target)))
-          signalPassFailure();
-        return;
-      }
-      return;
-    }
     Builder b(&getContext());
     auto layout = f->getAttrOfType<DictionaryAttr>("dsa.layout");
     if (layout && layout.contains("library_impl")) {

@@ -8,7 +8,6 @@
 namespace intentdsl::block {
 bool isOwnerStrip(Operation &);
 struct StripProjection;
-struct MappedProduct;
 struct PackedOwnerSelection {
   SmallVector<Value> values;
   Value unordered;
@@ -45,9 +44,5 @@ struct OwnerTiles : Tiles {
               Value stored = {});
   LogicalResult build();
 
-private:
-  LogicalResult buildMappedProduct(Value blockId, DenseI64ArrayAttr,
-                                   const MappedProduct &);
-  Value mappedProductElementwise(Operation &, ValueRange, Type);
 };
 } // namespace intentdsl::block

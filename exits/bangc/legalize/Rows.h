@@ -38,8 +38,6 @@ mlir::LogicalResult lowerMatrixToCallable(mlir::ModuleOp,
                                           const compilerinfra::TargetProfile &);
 mlir::LogicalResult verifyCallableMatrix(mlir::ModuleOp,
                                          const compilerinfra::TargetProfile &);
-mlir::LogicalResult lowerProductTileToCallable(mlir::ModuleOp,
-                                               const compilerinfra::TargetProfile &);
 mlir::LogicalResult verifyCallableOrdered(mlir::ModuleOp,
                                           const compilerinfra::TargetProfile &);
 llvm::Error describeRowArtifact(mlir::func::FuncOp, llvm::raw_pwrite_stream &);

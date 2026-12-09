@@ -3,12 +3,14 @@
 
 namespace compilerinfra {
 struct TargetProfile;
+struct Unit;
 }
 namespace mlir {
 class ModuleOp;
 class OpPassManager;
 }
 namespace intentdsl::block {
+void registerMappedProduct(compilerinfra::Unit &);
 mlir::LogicalResult verifyCompanionStage(mlir::func::FuncOp stage,
                                          mlir::func::FuncOp main,
                                          llvm::StringRef entryAttr,

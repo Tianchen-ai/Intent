@@ -1,0 +1,381 @@
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
+#include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/IRMapping.h"
+
+#define GET_OP_CLASSES
+#include "intentdsl/levels/storage/dsa/Ops.h.inc"
+
+namespace intentdsl::dsa {
+using namespace mlir;
+namespace {
+struct ProductSchedule {
+  RewriterBase &b;
+  func::FuncOp fn;
+  Location loc;
+  DictionaryAttr buffers;
+  DenseMap<StringRef, Value> allocations;
+  OwnerScheduleOp schedule;
+
+  Value number(int64_t n) {
+    return b.create<arith::ConstantIntOp>(loc, n, 64);
+  }
+  Value add(Value lhs, Value rhs) { return b.create<arith::AddIOp>(loc, lhs, rhs); }
+  Value mul(Value lhs, Value rhs) { return b.create<arith::MulIOp>(loc, lhs, rhs); }
+
+  Value castIndex(Value v) {
+    return b.create<arith::IndexCastOp>(loc, b.getIndexType(), v);
+  }
+  Value wide(Value v) {
+    return b.create<arith::IndexCastOp>(loc, b.getI64Type(), v);
+  }
+  Value quotient(Value v, int64_t divisor) {
+    return divisor == 1 ? v : Value(b.create<arith::DivSIOp>(loc, v, number(divisor)));
+  }
+  void loop(Value first, Value end, Value step,
+            llvm::function_ref<void(Value)> body) {
+    b.create<scf::ForOp>(
+        loc, castIndex(first), castIndex(end), castIndex(step), ValueRange{},
+        [&](OpBuilder &at, Location, Value iv, ValueRange) {
+          OpBuilder::InsertionGuard saved(b);
+          b.restoreInsertionPoint(at.saveInsertionPoint());
+          body(wide(iv));
+          b.create<scf::YieldOp>(loc);
+        });
+  }
+  void fence(FenceScope scope) { b.create<FenceOp>(loc, scope); }
+
+  Value buffer(StringRef name) {
+    auto entry = buffers.getNamed(name);
+    if (!entry)
+      return {};
+    auto key = entry->getName().strref();
+    if (auto value = allocations.lookup(key))
+      return value;
+    auto type = cast<MemRefType>(cast<TypeAttr>(entry->getValue()).getValue());
+    int64_t length = type.getDimSize(1);
+    auto mem = MemRefType::get({length}, type.getElementType(), AffineMap{},
+                               type.getMemorySpace());
+    OpBuilder::InsertionGuard saved(b);
+    b.setInsertionPointToStart(&schedule.getBody().front());
+    auto value = b.create<LocalAllocOp>(loc, mem, length);
+    return allocations[key] = value;
+  }
+  ArrayRef<int64_t> strides(Value view) {
+    auto arg = cast<BlockArgument>(view);
+    return fn.getArgAttrOfType<DenseI64ArrayAttr>(
+        arg.getArgNumber(), "block.strides").asArrayRef();
+  }
+  int64_t pitch(Value view) { return strides(view).front(); }
+  Value address(Value base, ValueRange coords, ArrayRef<int64_t> pitches) {
+    auto type = cast<MemRefType>(base.getType());
+    auto space = type.getMemorySpace();
+    if (!space)
+      space = b.getStringAttr("external");
+    auto ptr = MemRefType::get({ShapedType::kDynamic}, type.getElementType(), AffineMap{}, space);
+    SmallVector<Value> strides;
+    for (int64_t stride : pitches)
+      strides.push_back(number(stride));
+    return b.create<LinearAddressOp>(loc, ptr, base, coords, strides);
+  }
+  void transfer(Value dst, Value src, Value width, int64_t dp, int64_t sp,
+                Value rows) {
+    Value tail = b.create<arith::SubIOp>(loc, rows, number(1));
+    b.create<StridedTransferOp>(loc, dst, src, width, number(dp), number(sp),
+                               tail, false);
+  }
+
+  using WindowMap = llvm::MapVector<Operation *, std::pair<DenseI64ArrayAttr, Value>>;
+
+  Value fragment(Value storage, int64_t offset, Type type) {
+    if (type.isIndex())
+      type = b.getI64Type();
+    auto mem = MemRefType::get({ShapedType::kDynamic}, type, AffineMap{},
+                               b.getStringAttr("private"));
+    return b.create<LocalViewOp>(loc, mem, storage, number(offset));
+  }
+
+  void point(Operation &source, Value dst, Value live, ValueRange inputs, bool full) {
+    auto apply = b.create<LocalApplyOp>(loc, dst, live, live,
+        full ? b.getUnitAttr() : UnitAttr{}, DenseI64ArrayAttr{},
+        DenseI64ArrayAttr{}, Value{}, inputs);
+    SmallVector<Location> locations(inputs.size(), source.getLoc());
+    OpBuilder::InsertionGuard saved(b);
+    auto *body = b.createBlock(&apply.getBody(), {}, source.getOperandTypes(), locations);
+    b.setInsertionPointToStart(body);
+    IRMapping map;
+    for (auto [old, arg] : llvm::zip(source.getOperands(), body->getArguments()))
+      map.map(old, arg);
+    auto *scalar = b.clone(source, map);
+    b.create<Finish>(loc, scalar->getResults());
+  }
+
+  Value scalar(Operation &source, const IRMapping &inputs) {
+    IRMapping map;
+    for (Value original : source.getOperands()) {
+      Value value = inputs.lookupOrDefault(original);
+      if (original.getType().isIndex() && !value.getType().isIndex())
+        value = castIndex(value);
+      map.map(original, value);
+    }
+    return b.clone(source, map)->getResult(0);
+  }
+
+  Value cached(DenseI64ArrayAttr dims, Value data, Value col,
+               IntegerAttr offset, Value storage, Type type, Value live) {
+    Value base = address(data, quotient(col, dims[2]), {1});
+    if (dims[3] == 1)
+      return b.create<LoadElementOp>(loc, type, base, number(0));
+    if (!offset)
+      return base;
+    Value dst = fragment(storage, offset.getInt(), type);
+    if (dims[1] == 1) {
+      auto gather = [&] {
+        transfer(dst, base, number(1), 1, dims[4], live);
+        fence(FenceScope::Transfer);
+      };
+      if (dims[2] != 1) {
+        Value lane = b.create<arith::RemSIOp>(loc, col, number(dims[2]));
+        Value first = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, lane, number(0));
+        b.create<scf::IfOp>(loc, first, [&](OpBuilder &at, Location) {
+          OpBuilder::InsertionGuard saved(b);
+          b.restoreInsertionPoint(at.saveInsertionPoint());
+          gather();
+          b.create<scf::YieldOp>(loc);
+        });
+      } else {
+        gather();
+      }
+    } else {
+      loop(number(0), live, number(1), [&](Value k) {
+        Value at = mul(quotient(k, dims[1]), number(dims[4]));
+        Value item = b.create<LoadElementOp>(loc, type, base, at);
+        b.create<StoreElementOp>(loc, dst, k, item);
+      });
+    }
+    return dst;
+  }
+
+  void filter(ArrayRef<Operation *> instructions, Operation &root,
+              Value owner, Value iv, Value start, Value col, Value n,
+              const WindowMap &windows, Value storage, Value source, int64_t depth,
+              IntegerAttr inductionOffset, Value live, bool full) {
+    IRMapping inputs;
+    inputs.map(owner, add(col, n));
+    if (inductionOffset) {
+      auto tmp = fragment(storage, inductionOffset.getInt(), b.getI64Type());
+      loop(number(0), live, number(1), [&](Value k) {
+        b.create<StoreElementOp>(loc, tmp, k, add(start, k));
+      });
+      inputs.map(iv, tmp);
+    }
+    for (auto *site : instructions) {
+      Value result = site->getResult(0);
+      auto offset = site->getAttrOfType<IntegerAttr>("dsa.filter_offset");
+      if (auto entry = windows.find(site); entry != windows.end()) {
+        auto [dims, data] = entry->second;
+        inputs.map(result, cached(dims, data, n, offset, storage, result.getType(), live));
+        continue;
+      }
+      if (!offset && site != &root) {
+        if (auto rd = dyn_cast<memref::LoadOp>(site)) {
+          SmallVector<Value> coords;
+          for (Value index : rd.getIndices()) {
+            Value at = inputs.lookupOrDefault(index);
+            coords.push_back(at.getType().isIndex() ? wide(at) : at);
+          }
+          auto ptr = address(rd.getMemRef(), coords, strides(rd.getMemRef()));
+          inputs.map(result, b.create<LoadElementOp>(
+                                 loc, rd.getType(), ptr, number(0)).getResult());
+        } else {
+          inputs.map(result, scalar(*site, inputs));
+        }
+        continue;
+      }
+      Value dst = site == &root ? address(source, n, {depth})
+                               : fragment(storage, offset.getInt(), result.getType());
+      if (isa<memref::LoadOp>(site)) {
+        fence(FenceScope::All);
+        auto rd = cast<memref::LoadOp>(site);
+        loop(number(0), live, number(1), [&](Value k) {
+          IRMapping single(inputs);
+          for (Value operand : site->getOperands())
+            if (auto ptr = inputs.lookupOrNull(operand);
+                ptr && isa<MemRefType>(ptr.getType()) && !isa<MemRefType>(operand.getType()))
+              single.map(operand, b.create<LoadElementOp>(
+                  loc, cast<MemRefType>(ptr.getType()).getElementType(), ptr, k).getResult());
+          SmallVector<Value> coords;
+          for (Value index : rd.getIndices()) {
+            Value at = single.lookupOrDefault(index);
+            coords.push_back(at.getType().isIndex() ? wide(at) : at);
+          }
+          auto ptr = address(rd.getMemRef(), coords, strides(rd.getMemRef()));
+          Value item = b.create<LoadElementOp>(loc, rd.getType(), ptr, number(0));
+          b.create<StoreElementOp>(loc, dst, k, item);
+        });
+      } else {
+        SmallVector<Value> operands;
+        for (Value operand : site->getOperands())
+          operands.push_back(inputs.lookupOrDefault(operand));
+        point(*site, dst, live, operands, full);
+      }
+      inputs.map(result, dst);
+    }
+    fence(FenceScope::Compute);
+  }
+};
+} // namespace
+
+LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
+    const compilerinfra::TargetProfile &profile, RewriterBase &b) {
+  auto &space = fn.front().front();
+  auto plan = space.getAttrOfType<DenseI64ArrayAttr>("dsa.product_tile");
+  if (!plan)
+    return success();
+  auto *caps = profile.services.get<LocalSupply>();
+  auto launch = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch");
+  auto dispatch = space.getAttrOfType<IntegerAttr>("dsa.dispatch_span");
+  auto bounds = space.getAttrOfType<DictionaryAttr>("dsa.product_bounds");
+  Operation *root = nullptr;
+  space.walk([&](Operation *site) {
+    if (site->hasAttr("dsa.filter_element"))
+      root = site;
+  });
+  if (!root)
+    return space.emitError("placed product lacks the RHS terminal value");
+  auto fold = root->getParentOfType<scf::ForOp>();
+  auto owner = space.getRegion(0).front().getArgument(1);
+  BackwardSliceOptions options;
+  options.inclusive = true;
+  options.omitBlockArguments = true;
+  options.omitUsesFromAbove = false;
+  options.filter = [&](Operation *site) {
+    return site->getBlock() == fold.getBody() || site->getBlock() == owner.getOwner();
+  };
+  SetVector<Operation *> slice;
+  getBackwardSlice(root, &slice, options);
+  // Window transfers supply these loads without evaluating their indices at
+  // each filter element. Retain an index computation only if another live
+  // use still needs it.
+  DenseSet<Operation *> liveExpressions{root};
+  for (auto *site : llvm::reverse(slice))
+    if (liveExpressions.contains(site) && !site->hasAttr("dsa.filter_cache"))
+      for (Value operand : site->getOperands())
+        if (auto *def = operand.getDefiningOp())
+          liveExpressions.insert(def);
+  SmallVector<Operation *> instructions;
+  llvm::copy_if(slice, std::back_inserter(instructions),
+                [&](Operation *site) { return liveExpressions.contains(site); });
+  b.setInsertionPoint(&space);
+  auto loc = space.getLoc();
+  auto schedule = b.create<OwnerScheduleOp>(
+      loc, launch[0], launch[1], caps->consumers, 0, dispatch ? dispatch.getInt() : 0);
+  b.createBlock(&schedule.getBody());
+  ProductSchedule s{b, fn, loc, fn->getAttrOfType<DictionaryAttr>("dsa.buffers"),
+                    DenseMap<StringRef, Value>{}, schedule};
+  Value input = fn.getArgument(plan[0]), output = fn.getArgument(plan[1]);
+  int64_t bm = plan[5], bn = plan[6], bk = plan[7];
+  Value lhs = s.buffer("activation"), src = s.buffer("filter_source");
+  Value filter = s.buffer("filter"), acc = s.buffer("accumulator");
+  Value dst = s.buffer("output"), scratch = s.buffer("filter_fragments");
+  ProductSchedule::WindowMap windows;
+  for (auto *site : instructions)
+    if (auto w = site->getAttrOfType<DenseI64ArrayAttr>("dsa.filter_cache"))
+      windows.insert({site, {w, s.buffer("filter_input_" + std::to_string(w[0]))}});
+  auto i64 = b.getI64Type();
+  auto range = b.create<ParticipantRangeOp>(loc, i64, i64, i64, bool(dispatch && dispatch.getInt()));
+  auto live = [&](int64_t end, Value first, int64_t tile, StringRef axis) -> Value {
+    if (!bounds.contains(axis))
+      return s.number(tile);
+    return b.create<arith::MinSIOp>(loc, s.number(tile),
+        b.create<arith::SubIOp>(loc, s.number(end), first));
+  };
+  Value zero = s.number(0), one = s.number(1);
+  auto half = cast<MemRefType>(lhs.getType()).getElementType();
+  Value padding = b.create<arith::ConstantOp>(loc, b.getZeroAttr(half));
+  s.loop(range.getId(), range.getLimit(), range.getStride(), [&](Value job) {
+    auto blocks = bounds.getAs<IntegerAttr>("column_tiles").getInt();
+    Value row = s.mul(s.quotient(job, blocks), s.number(bm));
+    Value col = s.mul(b.create<arith::RemSIOp>(loc, job, s.number(blocks)), s.number(bn));
+    Value nr = live(plan[2], row, bm, "rows"), nc = live(plan[3], col, bn, "columns");
+    s.loop(zero, s.number(plan[4]), s.number(bk), [&](Value start) {
+      Value nk = live(plan[4], start, bk, "reduction");
+      if (bounds.contains("rows") || bounds.contains("reduction"))
+        b.create<LocalFillOp>(loc, lhs, s.number(bm * bk), padding);
+      if (bounds.contains("columns") || bounds.contains("reduction"))
+        b.create<LocalFillOp>(loc, src, s.number(bn * bk), padding);
+      s.fence(FenceScope::All);
+      auto inputPitch = s.pitch(input);
+      s.transfer(lhs, s.address(input, {row, start}, {inputPitch, 1}), nk, bk, inputPitch, nr);
+      for (auto &[site, window] : windows) {
+        auto [dims, storage] = window;
+        Value view = cast<memref::LoadOp>(site).getMemRef();
+        int64_t pitch = s.pitch(view);
+        Value base = s.address(view, {s.quotient(start, dims[1]), s.quotient(col, dims[2])},
+                               {pitch, 1});
+        auto count = [&](Value size, int64_t div, int64_t extent) -> Value {
+          return extent == 1 ? one : s.quotient(s.add(size, s.number(div - 1)), div);
+        };
+        s.transfer(storage, base, count(nc, dims[2], dims[4]), dims[4], pitch,
+                   count(nk, dims[1], dims[3]));
+      }
+      s.fence(FenceScope::Transfer);
+      bool aligned = bk * 2 % caps->alignment == 0;
+      auto emitFilter = [&](Value depth, bool full) {
+        s.loop(zero, nc, one, [&](Value n) {
+          s.filter(instructions, *root, owner, fold.getInductionVar(), start, col, n,
+                   windows, scratch, src, bk,
+                   space.getAttrOfType<IntegerAttr>("dsa.filter_induction_offset"),
+                   depth, full);
+        });
+      };
+      auto branch = [&](Value condition, auto yes, auto no) {
+        auto body = [&](auto &action) {
+          return [&](OpBuilder &at, Location) {
+            OpBuilder::InsertionGuard saved(b);
+            b.restoreInsertionPoint(at.saveInsertionPoint());
+            action();
+            b.create<scf::YieldOp>(loc);
+          };
+        };
+        b.create<scf::IfOp>(loc, condition, body(yes), body(no));
+      };
+      if (aligned && bounds.contains("reduction")) {
+        Value complete = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nk, s.number(bk));
+        branch(complete, [&] { emitFilter(s.number(bk), true); },
+               [&] { emitFilter(nk, false); });
+      } else {
+        emitFilter(nk, aligned);
+      }
+      s.fence(FenceScope::All);
+      b.create<TransferOp>(loc, filter, src, s.number(bk * bn), false);
+      s.fence(FenceScope::Transfer);
+      auto contract = [&](bool carry) {
+        b.create<PanelContractOp>(loc, acc, lhs, src, filter, bm, bn, bk, carry);
+      };
+      Value first = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, start, zero);
+      branch(first, [&] { contract(false); }, [&] { contract(true); });
+      s.fence(FenceScope::Compute);
+    });
+    Value count = s.number(bm * bn);
+    auto convert = b.create<LocalApplyOp>(loc, dst, count, count,
+        b.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{}, ValueRange{acc});
+    {
+      OpBuilder::InsertionGuard saved(b);
+      auto *body = b.createBlock(&convert.getBody(), {}, {b.getF32Type()}, {loc});
+      b.setInsertionPointToStart(body);
+      Value elem = b.create<arith::TruncFOp>(loc, half, body->getArgument(0));
+      b.create<Finish>(loc, elem);
+    }
+    s.fence(FenceScope::Compute);
+    auto pitch = s.pitch(output);
+    s.transfer(s.address(output, {row, col}, {pitch, 1}), dst, nc, pitch, bn, nr);
+    s.fence(FenceScope::Transfer);
+  });
+  b.eraseOp(&space);
+  return success();
+}
+} // namespace intentdsl::dsa

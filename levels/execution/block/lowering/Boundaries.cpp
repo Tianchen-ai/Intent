@@ -31,6 +31,7 @@ void registerOwnerCandidates(Unit &);
 void registerMatrixPrograms(Unit &);
 DialectGate registerRowToOwner(Unit &);
 void cleanRowProjection(OpPassManager &);
+namespace block = intentdsl::block;
 namespace {
 struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Form)
@@ -139,6 +140,7 @@ void bind(Unit &unit) {
         }, {unit.qualify("carry-storage")}}, COMPILERINFRA_SOURCE});
   registerOwnerCandidates(unit);
   registerMatrixPrograms(unit);
+  block::registerMappedProduct(unit);
   registerStrategies(unit);
   for (StringRef phase : {"panels", "formed", "decided", "realized", "normalized"}) {
     unit.boundaries.push_back(

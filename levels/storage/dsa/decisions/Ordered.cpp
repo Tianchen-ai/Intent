@@ -646,7 +646,10 @@ void ownerSupply(Unit &u) {
     if (auto error = finish())
       return error;
     if (*supply == dsa::OwnerSupplyMode::Direct) {
-      if (failed(dsa::materializePointwiseOwnerSchedule(fn, p, b)))
+      if (failed(dsa::materializeProductOwnerSchedule(fn, p, b)))
+        return llvm::createStringError("invalid supplied matrix product");
+      if (!dsa::hasOwnerSchedule(fn) &&
+          failed(dsa::materializePointwiseOwnerSchedule(fn, p, b)))
         return llvm::createStringError("invalid pointwise owner schedule");
       if (!dsa::hasOwnerSchedule(fn) &&
           failed(dsa::materializeColumnOwnerSchedule(fn, p, b)))

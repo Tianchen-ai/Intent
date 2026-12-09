@@ -56,9 +56,9 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
       const auto *target = profile.services.get<OwnerMachine>();
       const auto &machine = target ? *target : fallback;
       auto group = access.groupedPanel ? machine.groupedPanelReads : 0;
-      // The matrix exit consumes its selected product directly from this
-      // region. Only loops entering owner map projection need these rewrites.
-      if (!root.hasAttr("block.product_tile")) {
+      if (root.hasAttr("block.product_tile"))
+        return root.emitError("selected matrix product was not materialized at block@normalized");
+      {
         if (failed(normalizeOwnerControl(root)))
           return failure();
         planOwnerStrips(fn, profile);

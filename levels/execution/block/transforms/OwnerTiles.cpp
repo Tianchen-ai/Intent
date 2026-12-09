@@ -3,7 +3,6 @@
 #include "OwnerConversion.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/execution/block/ir/FoldPanel.h"
-#include "intentdsl/levels/execution/block/ir/MappedProduct.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 using namespace mlir;
 namespace intentdsl::block {
@@ -162,9 +161,6 @@ Value OwnerTiles::slice(Operation &old, ArrayRef<Value> outerCoords, Value mask,
 }
 LogicalResult OwnerTiles::build() {
   Value blockId = pid(0);
-  if (auto tile = space.getAttrOfType<DenseI64ArrayAttr>("block.product_tile"))
-    if (auto product = mappedProduct(&space, nullptr))
-      return buildMappedProduct(blockId, tile, *product);
   int64_t count = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
   SmallVector<Value> coordinates(axes.size());

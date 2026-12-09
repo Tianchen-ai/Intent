@@ -1,187 +1,224 @@
-#include "OwnerTiles.h"
+#include "OwnerConversion.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/execution/block/ir/MappedProduct.h"
+#include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace intentdsl::block {
 namespace {
-Type retype(Type type, Type element) {
-  if (auto shaped = dyn_cast<RankedTensorType>(type))
-    return shaped.clone(element);
-  return element;
-}
-static std::optional<int64_t> constIntVal(Value v) {
-  Operation *op = v.getDefiningOp();
-  while (op && op->getName().stripDialect() == "tile_broadcast") {
-    v = op->getOperand(0);
-    op = v.getDefiningOp();
+template <class Op>
+struct PanelConversion : OpConversionPattern<Op> {
+  explicit PanelConversion(OwnerTiles &tiles)
+      : OpConversionPattern<Op>(tiles.fn.getContext()), tiles(tiles) {}
+  OwnerTiles &tiles;
+};
+
+struct PanelLiteral : PanelConversion<arith::ConstantOp> {
+  using PanelConversion::PanelConversion;
+  LogicalResult matchAndRewrite(arith::ConstantOp op, OpAdaptor,
+                                ConversionPatternRewriter &rw) const override {
+    OpBuilder::InsertionGuard saved(tiles.b);
+    tiles.b.setInsertionPoint(op);
+    rw.replaceOp(op, tiles.constant(op));
+    return success();
   }
-  auto c = dyn_cast_or_null<arith::ConstantOp>(op);
-  if (!c)
-    return std::nullopt;
-  if (auto ia = dyn_cast<IntegerAttr>(c.getValue());
-      ia && (ia.getType().isIndex() ||
-             (ia.getType().isIntOrFloat() &&
-              ia.getType().getIntOrFloatBitWidth() <= 64)))
-    return ia.getInt();
-  if (auto da = dyn_cast<DenseIntElementsAttr>(c.getValue());
-      da && da.isSplat() && da.getElementType().getIntOrFloatBitWidth() <= 64)
-    return da.getSplatValue<APInt>().getSExtValue();
-  return std::nullopt;
+};
+
+struct PanelRead : PanelConversion<memref::LoadOp> {
+  using PanelConversion::PanelConversion;
+  LogicalResult matchAndRewrite(memref::LoadOp op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    OpBuilder::InsertionGuard saved(tiles.b);
+    tiles.b.setInsertionPoint(op);
+    SmallVector<int64_t> axes;
+    for (Value index : args.getIndices())
+      axes.push_back(isa<RankedTensorType>(index.getType()) ? 0 : -1);
+    auto addr = tiles.address(args.getMemref(), args.getIndices(), axes);
+    rw.replaceOp(op, tiles.read(args.getMemref(), addr));
+    return success();
+  }
+};
+
+struct PanelPoint : ConversionPattern {
+  explicit PanelPoint(OwnerTiles &tiles)
+      : ConversionPattern(MatchTraitOpTypeTag(),
+                          TypeID::get<OpTrait::Elementwise>(), 1,
+                          tiles.fn.getContext()),
+        tiles(tiles) {}
+
+  LogicalResult matchAndRewrite(Operation *op, ArrayRef<Value> args,
+                                ConversionPatternRewriter &rw) const override {
+    if (op->getNumResults() != 1 || op->getNumRegions())
+      return failure();
+    OpBuilder::InsertionGuard saved(tiles.b);
+    tiles.b.setInsertionPoint(op);
+    RankedTensorType shape;
+    for (Value arg : args)
+      if (auto tensor = dyn_cast<RankedTensorType>(arg.getType())) {
+        shape = tensor;
+        break;
+      }
+    auto scalar = op->getResult(0).getType();
+    if (scalar.isIndex())
+      scalar = tiles.b.getI64Type();
+    SmallVector<Value> inputs;
+    for (Value arg : args)
+      inputs.push_back(shape ? tiles.broadcast(
+                                   arg, shape.clone(tiles.elem(arg.getType())))
+                             : arg);
+    auto value = buildTileElementwise(tiles, *op, inputs,
+                                      shape ? Type(shape.clone(scalar)) : scalar);
+    if (!shape && value.getDefiningOp()) {
+      SmallVector<Value> folded;
+      auto *replacement = value.getDefiningOp();
+      if (replacement != op && succeeded(tiles.b.tryFold(replacement, folded)) &&
+          folded.size() == 1) {
+        value = folded.front();
+        if (replacement->use_empty())
+          replacement->erase();
+      }
+    }
+    rw.replaceOp(op, value);
+    return success();
+  }
+
+  OwnerTiles &tiles;
+};
+
+struct FinishPanel : PanelConversion<UnrealizedConversionCastOp> {
+  using PanelConversion::PanelConversion;
+  LogicalResult matchAndRewrite(UnrealizedConversionCastOp op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    OpBuilder::InsertionGuard saved(tiles.b);
+    tiles.b.setInsertionPoint(op);
+    rw.replaceOp(op, tiles.broadcast(args.getInputs().front(),
+                                     op->getResult(0).getType()));
+    return success();
+  }
+};
+
+FailureOr<Value> materializePanel(OwnerTiles &tiles, scf::ForOp source,
+                                  Value root, Value owner, Value depth,
+                                  unsigned side, int64_t rows, int64_t columns) {
+  auto &b = tiles.b;
+  auto loc = tiles.loc;
+  auto &body = tiles.space.getRegion(0).front();
+  auto flatten = [&](Value v, int axis) {
+    return tiles.reshapeTile(
+        tiles.broadcast(v, tiles.shaped({rows, columns}, tiles.elem(v.getType())),
+                        axis),
+        {rows * columns});
+  };
+  IRMapping map;
+  map.map(body.getArgument(side), flatten(owner, side));
+  map.map(source.getInductionVar(), flatten(depth, 1 - side));
+  BackwardSliceOptions options;
+  options.inclusive = true;
+  options.omitBlockArguments = true;
+  options.omitUsesFromAbove = false;
+  options.filter = [&](Operation *op) {
+    return op->getBlock() == source.getBody() || op->getBlock() == &body;
+  };
+  SetVector<Operation *> slice;
+  getBackwardSlice(root, &slice, options);
+  SmallVector<Operation *> work;
+  for (Operation *op : slice)
+    work.push_back(b.clone(*op, map));
+  auto end = b.create<UnrealizedConversionCastOp>(
+      loc, TypeRange{tiles.shaped({rows * columns}, root.getType())},
+      map.lookupOrDefault(root));
+  work.push_back(end);
+  Value panel = tiles.reshapeTile(end->getResult(0), {rows, columns});
+
+  DenseSet<Operation *> sourceOps(work.begin(), work.end());
+  ConversionTarget target(*b.getContext());
+  target.markUnknownOpDynamicallyLegal(
+      [&](Operation *op) { return !sourceOps.contains(op); });
+  RewritePatternSet patterns(b.getContext());
+  patterns.add<PanelLiteral, PanelRead, PanelPoint, FinishPanel>(tiles);
+  DenseSet<Operation *> unconverted;
+  ConversionConfig config;
+  config.unlegalizedOps = &unconverted;
+  if (failed(applyPartialConversion(work, target, std::move(patterns), config)) ||
+      !unconverted.empty())
+    return failure();
+  b.setInsertionPointAfter(panel.getDefiningOp());
+  return panel;
 }
+
+LogicalResult placeProduct(OwnerTiles &t, DenseI64ArrayAttr tile,
+                           MappedProduct product) {
+  auto &b = t.b;
+  auto loc = t.loc;
+  int64_t bm = tile[0], bn = tile[1], bk = tile[2];
+  auto columns = t.integer(product.n / bn);
+  Value block = t.pid(0);
+  Value row = t.stepped(b.create<arith::MulIOp>(
+      loc, b.create<arith::DivUIOp>(loc, block, columns), t.integer(bm)), bm);
+  Value col = t.stepped(b.create<arith::MulIOp>(
+      loc, b.create<arith::RemUIOp>(loc, block, columns), t.integer(bn)), bn);
+  Type type = t.shaped({bm, bn}, b.getF32Type());
+  auto accum = b.create<scf::ForOp>(
+      loc, t.integer(0), t.integer(product.k), t.integer(bk),
+      ValueRange{t.broadcast(t.scalar(0), type)});
+  accum->setAttr("block.runtime_range", b.getUnitAttr());
+  b.setInsertionPointToStart(accum.getBody());
+  Value depth = t.stepped(accum.getInductionVar(), bk);
+  auto left = materializePanel(t, product.loop, product.left, row, depth, 0, bm, bk);
+  auto right = materializePanel(t, product.loop, product.right, col, depth, 1, bk, bn);
+  if (failed(left) || failed(right))
+    return product.loop.emitOpError("could not convert a mapped matrix operand");
+  b.create<scf::YieldOp>(
+      loc, t.dot(*left, *right, false, accum.getRegionIterArgs()[0]));
+  b.setInsertionPointAfter(accum);
+  auto dst = product.store.getMemRef();
+  auto value = t.castElement(accum.getResult(0),
+                             cast<MemRefType>(dst.getType()).getElementType());
+  t.write(dst, t.address(dst, {row, col}, {0, 1}), value);
+  b.create<iblock::end>(loc);
+  return success();
+}
+
+struct MaterializeProduct : OpRewritePattern<iblock::OrderedOwnerSpace> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(iblock::OrderedOwnerSpace op,
+                                PatternRewriter &rw) const override {
+    auto tile = op->getAttrOfType<DenseI64ArrayAttr>("block.product_tile");
+    if (!tile)
+      return failure();
+    auto product = mappedProduct(op, nullptr);
+    if (!product)
+      return rw.notifyMatchFailure(op, "selected matrix product lost its access proof");
+    OwnerTiles tiles(op->getParentOfType<func::FuncOp>(), *op, "", {});
+    tiles.blockFragments = true;
+    tiles.program->removeAttr("block.mapped_panel");
+    if (failed(placeProduct(tiles, tile, *product))) {
+      rw.eraseOp(tiles.program);
+      return failure();
+    }
+    rw.eraseOp(op);
+    return success();
+  }
+};
 } // namespace
 
-Value OwnerTiles::mappedProductElementwise(Operation &old, ValueRange args, Type dst) {
-  auto code = old.getName().stripDialect();
-  if (code == "index_cast" || code == "extf" || code == "truncf")
-    return castElement(args[0], elem(dst));
-  if (!isa<ShapedType>(dst) && args.size() == 2) {
-    auto c0 = args[0].getDefiningOp<arith::ConstantOp>();
-    auto c1 = args[1].getDefiningOp<arith::ConstantOp>();
-    auto i0 = c0 ? dyn_cast<IntegerAttr>(c0.getValue()) : IntegerAttr();
-    auto i1 = c1 ? dyn_cast<IntegerAttr>(c1.getValue()) : IntegerAttr();
-    if (i0 && i1 && i0.getType().isInteger(64) && i1.getType().isInteger(64)) {
-      int64_t a = i0.getInt(), rhsVal = i1.getInt();
-      auto floorDiv64 = [](int64_t x, int64_t d) -> int64_t {
-        int64_t q = x / d, r = x % d;
-        return (r != 0 && ((r < 0) != (d < 0))) ? q - 1 : q;
-      };
-      if (dst.isInteger(64)) {
-        if (code == "addi")
-          return integer(a + rhsVal);
-        if (code == "subi")
-          return integer(a - rhsVal);
-        if (code == "muli")
-          return integer(a * rhsVal);
-        if (code == "divui" && a >= 0 && rhsVal > 0)
-          return integer(a / rhsVal);
-        if (code == "remui" && a >= 0 && rhsVal > 0)
-          return integer(a % rhsVal);
-        if (code == "floordivsi" && rhsVal > 0)
-          return integer(floorDiv64(a, rhsVal));
-        if (code == "remsi" && rhsVal > 0)
-          return integer(a % rhsVal);
-      } else if (dst.isInteger(1) && isa<arith::CmpIOp>(old)) {
-        auto pred = cast<arith::CmpIOp>(old).getPredicate();
-        bool res = false;
-        switch (pred) {
-        case arith::CmpIPredicate::eq: res = (a == rhsVal); break;
-        case arith::CmpIPredicate::ne: res = (a != rhsVal); break;
-        case arith::CmpIPredicate::slt: res = (a < rhsVal); break;
-        case arith::CmpIPredicate::sle: res = (a <= rhsVal); break;
-        case arith::CmpIPredicate::sgt: res = (a > rhsVal); break;
-        case arith::CmpIPredicate::sge: res = (a >= rhsVal); break;
-        default: res = false; break;
-        }
-        if (pred == arith::CmpIPredicate::eq || pred == arith::CmpIPredicate::ne ||
-            pred == arith::CmpIPredicate::slt || pred == arith::CmpIPredicate::sle ||
-            pred == arith::CmpIPredicate::sgt || pred == arith::CmpIPredicate::sge)
-          return b.create<arith::ConstantOp>(loc, b.getBoolAttr(res));
-      }
-    }
-  }
-  if (args.size() == 2 && elem(dst).isIntOrIndex()) {
-    auto c0Val = constIntVal(args[0]);
-    auto c1Val = constIntVal(args[1]);
-    if (code == "addi") {
-      if (c1Val && *c1Val == 0)
-        return broadcast(args[0], dst);
-      if (c0Val && *c0Val == 0)
-        return broadcast(args[1], dst);
-    } else if (code == "subi" && c1Val && *c1Val == 0) {
-      return broadcast(args[0], dst);
-    } else if (elem(dst).isInteger(1) && isa<arith::CmpIOp>(old)) {
-      auto pred = cast<arith::CmpIOp>(old).getPredicate();
-      if ((pred == arith::CmpIPredicate::eq ||
-           pred == arith::CmpIPredicate::ne) &&
-          c1Val) {
-        if (auto sel = args[0].getDefiningOp<arith::SelectOp>()) {
-          auto kT = constIntVal(sel.getTrueValue());
-          auto kF = constIntVal(sel.getFalseValue());
-          if (kT && kF && *kT != *kF) {
-            bool isEq = pred == arith::CmpIPredicate::eq;
-            if ((*c1Val == *kT && isEq) || (*c1Val == *kF && !isEq))
-              return broadcast(sel.getCondition(), dst);
-            if ((*c1Val == *kF && isEq) || (*c1Val == *kT && !isEq)) {
-              Value cB = broadcast(sel.getCondition(), dst);
-              Value one = like(b.create<arith::ConstantOp>(loc, b.getBoolAttr(true)),
-                               dst);
-              return b.create<arith::XOrIOp>(loc, cB, one);
-            }
-          }
-        }
-      }
-    }
-  }
-  OperationState st(loc, old.getName());
-  st.addAttributes(old.getAttrs());
-  st.addTypes(dst);
-  for (auto arg : args)
-    st.addOperands(broadcast(arg, retype(dst, elem(arg.getType()))));
-  return b.create(st)->getResult(0);
-}
-LogicalResult OwnerTiles::buildMappedProduct(Value blockId,
-                                             DenseI64ArrayAttr tile,
-                                             const MappedProduct &product) {
-  auto sourceLoop = product.loop;
-  auto destination = product.store;
-  int64_t bm = tile[0], bn = tile[1], bk = tile[2];
-  auto cols = integer(product.n / bn);
-  Value row = stepped(b.create<arith::MulIOp>(loc, b.create<arith::DivUIOp>(loc, blockId, cols), integer(bm)), bm);
-  Value col = stepped(b.create<arith::MulIOp>(loc, b.create<arith::RemUIOp>(loc, blockId, cols), integer(bn)), bn);
-  Type tileType = shaped({bm, bn}, b.getF32Type());
-  auto accum = b.create<scf::ForOp>(loc, integer(0), integer(product.k), integer(bk),
-                                    ValueRange{broadcast(scalar(0), tileType)});
-  accum->setAttr(symbol("runtime_range"), b.getUnitAttr());
-  b.setInsertionPointToStart(accum.getBody());
-  Value depth = stepped(accum.getInductionVar(), bk);
-  auto panel = [&](Value root, unsigned side) {
-    int64_t h = side ? bk : bm, w = side ? bn : bk;
-    auto &body = space.getRegion(0).front();
-    DenseMap<Value, Value> values;
-    auto flatten = [&](Value v, int axis) {
-      return reshapeTile(broadcast(v, shaped({h, w}, elem(v.getType())), axis), {h*w});
-    };
-    values[body.getArgument(side)] = flatten(side ? col : row, side);
-    values[sourceLoop.getInductionVar()] = flatten(depth, 1-side);
-    // Each side owns a different pair of coordinates. Flatten for
-    // indexed reads, restoring the two matrix axes at the dot.
-    std::function<Value(Value)> emit = [&](Value v) -> Value {
-      if (auto it = values.find(v); it != values.end()) return it->second;
-      if (isa<BlockArgument>(v)) return v;
-      Operation *op = v.getDefiningOp();
-      Value result;
-      if (auto c = dyn_cast<arith::ConstantOp>(op)) result = constant(c);
-      else if (auto ld = dyn_cast<memref::LoadOp>(op)) {
-        SmallVector<Value> coords;
-        SmallVector<int64_t> axes;
-        for (Value i : ld.getIndices()) {
-          Value at = emit(i);
-          coords.push_back(at);
-          axes.push_back(isa<ShapedType>(at.getType()) ? 0 : -1);
-        }
-        result = read(ld.getMemRef(), address(ld.getMemRef(), coords, axes));
-      } else {
-        SmallVector<Value> args;
-        bool varies = false;
-        for (Value x : op->getOperands()) {
-          Value a = emit(x);
-          args.push_back(a);
-          varies |= isa<ShapedType>(a.getType());
-        }
-        Type t = v.getType().isIndex() ? b.getI64Type() : v.getType();
-        result = mappedProductElementwise(*op, args, varies ? shaped({h*w}, t) : t);
-      }
-      return values[v] = result;
-    };
-    auto v = emit(root);
-    return reshapeTile(v, {h,w});
-  };
-  Value a = panel(product.left, 0), rhs = panel(product.right, 1);
-  b.create<scf::YieldOp>(loc, dot(a, rhs, false, accum.getRegionIterArgs()[0]));
-  b.setInsertionPointAfter(accum);
-  auto dst = destination.getMemRef();
-  Value out = castElement(accum.getResult(0), cast<MemRefType>(dst.getType()).getElementType());
-  write(dst, address(dst, {row, col}, {0, 1}), out);
-  op("end");
-  return success();
+void registerMappedProduct(compilerinfra::Unit &unit) {
+  using namespace compilerinfra;
+  unit.patterns.push_back(
+      {{"mapped-product", "block@normalized", PatternKind::Rewrite,
+        {iblock::OrderedOwnerSpace::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &) {
+          patterns.add<MaterializeProduct>(patterns.getContext());
+        }, true, {},
+        [](DialectRegistry &registry) {
+          registry.insert<iblock::IblockDialect, arith::ArithDialect,
+                          scf::SCFDialect>();
+        }},
+       COMPILERINFRA_SOURCE});
 }
 } // namespace intentdsl::block
