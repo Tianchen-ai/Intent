@@ -24,7 +24,7 @@ static bool sameInterval(Value v, BlockArgument head, Value projected,
   }
   auto *p = v.getDefiningOp();
   if (auto quotient = dyn_cast_or_null<arith::FloorDivSIOp>(p);
-      alignedBatch && quotient)
+      alignedBatch && quotient && quotient->hasAttr("cpu.owner_group_quotient"))
     if (quotient.getLhs() == head &&
         getConstantIntValue(quotient.getRhs()) == alignedBatch)
       return true;

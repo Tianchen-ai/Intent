@@ -67,6 +67,7 @@ void groupScoreGuards(OrderedOwnerSpace space, const OwnerReuse &reuse,
 
     Value width = b.create<arith::ConstantIndexOp>(loc, batch);
     Value ordinal = b.create<arith::FloorDivSIOp>(loc, owner, width);
+    ordinal.getDefiningOp()->setAttr("cpu.owner_group_quotient", b.getUnitAttr());
     Value base = b.create<arith::MulIOp>(loc, ordinal, width);
     shared::OwnerGuardRange envelope = range;
     for (int64_t i = 0; i < batch; ++i) {
