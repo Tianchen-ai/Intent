@@ -130,6 +130,66 @@ struct ScalarMath : OpConversionPattern<Math> {
   }
 };
 
+LoadScalarOp externalI64Load(Value value) {
+  if (!value.getType().isInteger(64))
+    return {};
+  auto load = value.getDefiningOp<LoadScalarOp>();
+  if (!load)
+    return {};
+  auto type = cast<MemRefType>(load.getPtr().getType());
+  auto space = dyn_cast_or_null<IntegerAttr>(type.getMemorySpace());
+  return !space || space.getInt() == 0 ? load : LoadScalarOp();
+}
+
+bool requiresWordCompare(arith::CmpIOp op) {
+  auto predicate = op.getPredicate();
+  if (predicate != arith::CmpIPredicate::eq && predicate != arith::CmpIPredicate::ne)
+    return false;
+  auto fromExternal = [](Value v) {
+    return v.getType().isInteger(64) &&
+           (externalI64Load(v) || v.getDefiningOp<memref::LoadOp>());
+  };
+  return fromExternal(op.getLhs()) || fromExternal(op.getRhs());
+}
+
+struct CompareExternalWords : OpConversionPattern<arith::CmpIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(arith::CmpIOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (!requiresWordCompare(op))
+      return failure();
+    // On mtp_372, GDRAM scalar loads followed by eq.gpr.s64 may
+    // ignore bits 48–63. Read and compare the two little-endian words.
+    auto loc = op.getLoc();
+    auto words = [&](Value v) -> std::pair<Value, Value> {
+      if (auto load = externalI64Load(v)) {
+        OpBuilder::InsertionGuard guard(b);
+        b.setInsertionPoint(load);
+        auto ptr = b.create<AddressOp>(
+            loc, pointerType(b, b.getI32Type()), load.getPtr(), ValueRange{},
+            ValueRange{}, b.getI32IntegerAttr(64));
+        Value low = b.create<arith::MulIOp>(loc, load.getIndex(), integer(b, loc, 2));
+        Value high = b.create<arith::AddIOp>(loc, low, integer(b, loc, 1));
+        return {b.create<LoadScalarOp>(loc, b.getI32Type(), ptr, low),
+                b.create<LoadScalarOp>(loc, b.getI32Type(), ptr, high)};
+      }
+      Value high = b.create<arith::ShRUIOp>(loc, v, integer(b, loc, 32));
+      return {b.create<arith::TruncIOp>(loc, b.getI32Type(), v),
+              b.create<arith::TruncIOp>(loc, b.getI32Type(), high)};
+    };
+    auto [l0, l1] = words(args.getLhs());
+    auto [r0, r1] = words(args.getRhs());
+    Value lo = b.create<arith::CmpIOp>(loc, op.getPredicate(), l0, r0);
+    Value hi = b.create<arith::CmpIOp>(loc, op.getPredicate(), l1, r1);
+    if (op.getPredicate() == arith::CmpIPredicate::eq)
+      b.replaceOpWithNewOp<arith::AndIOp>(op, lo, hi);
+    else
+      b.replaceOpWithNewOp<arith::OrIOp>(op, lo, hi);
+    return success();
+  }
+};
+
 template <typename... Patterns>
 void contribute(Unit &unit, DialectGate &gate, const char *name,
                 std::vector<std::string> roots) {
@@ -156,5 +216,18 @@ void scalarOwnerPatterns(Unit &unit, DialectGate &gate) {
              ScalarMath<math::AbsFOp>, ScalarMath<math::FloorOp>>(
       unit, gate, "owner-scalar-math",
       {"math.sqrt", "math.exp", "math.exp2", "math.log", "math.absf", "math.floor"});
+  auto cmp = arith::CmpIOp::getOperationName().str();
+  gate.dynamicOps.emplace(cmp, [](Operation *op, const TargetProfile &) {
+    return !requiresWordCompare(cast<arith::CmpIOp>(op));
+  });
+  unit.patterns.push_back(
+      {{"owner-compare-external-words", "bangc@callable", PatternKind::Conversion,
+        {cmp}, [](RewritePatternSet &patterns, TypeConverter *converter,
+                  const TargetProfile &) {
+          patterns.add<CompareExternalWords>(*converter, patterns.getContext());
+        }, true, {}, [](DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect>();
+        }},
+       COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE
