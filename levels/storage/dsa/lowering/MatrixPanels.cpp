@@ -174,7 +174,8 @@ LogicalResult scheduleMatrixPanels(block::MatrixAccess &p, Operation &setup,
           .getElementType()
           .isF32() &&
       publish->getName().stripDialect() == "publish_matrix" &&
-      mlir::cast<mlir::MemRefType>(dst.getType()).getElementType().isBF16();
+      (mlir::cast<mlir::MemRefType>(dst.getType()).getElementType().isBF16() ||
+       mlir::cast<mlir::MemRefType>(dst.getType()).getElementType().isF16());
   auto writeback = contiguous     ? "pitched-dma"
                    : routedNarrow ? "routed-row-dma"
                                   : "indexed-store";

@@ -410,7 +410,8 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
       p.dot.getName().stripDialect() != "contract")
     return success();
   auto writeback = setup->getAttrOfType<StringAttr>("dsa.writeback");
-  if (writeback != "pitched-dma")
+  bool routed = writeback == "routed-row-dma";
+  if (!routed && writeback != "pitched-dma")
     return success();
   auto elem = [](Value v) { return cast<MemRefType>(v.getType()).getElementType(); };
   Value left = p.dot.getOperand(0), right = p.dot.getOperand(1),
@@ -428,7 +429,7 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
     return success();
   auto &reads = setup.getTransfers().front();
   auto lhsTransfer = reads.front().getAttrOfType<StringAttr>("dsa.transfer");
-  if (lhsTransfer != "pitched-dma")
+  if (lhsTransfer != (routed ? "routed-row-dma" : "pitched-dma"))
     return success();
   auto rhsTransfer = reads.front().getNextNode()->getAttrOfType<StringAttr>("dsa.transfer");
   bool filterMajor = rhsTransfer == "filter-major-dma";
@@ -459,6 +460,8 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
     Value value = b.create<LoadElementOp>(loc, b.getI32Type(), address, zero);
     return b.create<arith::ExtSIOp>(loc, i64, value).getResult();
   };
+  int64_t routeWidth = routed ? fn.getArgAttrOfType<DenseI64ArrayAttr>(
+      p.slot(out), "block.shape")[1] : 0;
   auto halfZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF16Type()));
   auto floatZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF32Type()));
   auto live = [&](int64_t extent, Value first, int64_t tile) -> Value {
@@ -500,8 +503,17 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
         b.create<LocalFillOp>(loc, staged, s.number(bn * bk), halfZero);
       if (paddedRows || p.shape[1] % bn || p.shape[2] % bk)
         s.fence(FenceScope::Compute);
-      load(lhs, inputAddress(left, af, ak, row, k, group), nk, bk, leftPitch,
-           nr, p.shape[2] % bk == 0);
+      if (routed)
+        s.loop(zero, nr, s.number(1), [&](Value i) {
+          Value route = readIndex(p.routes(), s.add(row, i));
+          Value token = s.quotient(route, routeWidth);
+          Value destination = s.address(lhs, i, {bk});
+          Value source = inputAddress(left, af, ak, token, k, group);
+          b.create<TransferOp>(loc, destination, source, nk, async);
+        });
+      else
+        load(lhs, inputAddress(left, af, ak, row, k, group), nk, bk, leftPitch,
+             nr, p.shape[2] % bk == 0);
       Value rhsAddress = inputAddress(right, rf, rk, col, k, group);
       if (filterMajor)
         load(staged, rhsAddress, nk, bk, rightPitch, nc, p.shape[2] % bk == 0);
@@ -541,6 +553,17 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
     }
     s.fence(FenceScope::Compute);
     auto strides = s.strides(out);
+    if (routed) {
+      s.loop(zero, nr, s.number(1), [&](Value i) {
+        Value route = readIndex(p.routes(), s.add(row, i));
+        Value token = s.quotient(route, routeWidth);
+        Value lane = b.create<arith::RemSIOp>(loc, route, s.number(routeWidth));
+        Value destination = s.address(out, {token, lane, col}, strides);
+        b.create<TransferOp>(loc, destination, s.address(result, i, {bn}),
+                             nc, false);
+      });
+      return;
+    }
     SmallVector<Value> coordinates;
     if (p.rank(out) == 3)
       coordinates.push_back(group);
