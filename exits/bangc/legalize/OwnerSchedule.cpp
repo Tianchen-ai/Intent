@@ -263,6 +263,34 @@ private:
   const TargetProfile &profile;
 };
 
+bool isI32ToBf16(Operation *op) {
+  return op->getOperand(0).getType().isSignlessInteger(32) &&
+         op->getResult(0).getType().isBF16();
+}
+
+struct ConvertI32ToBf16 : OpConversionPattern<arith::SIToFPOp> {
+  ConvertI32ToBf16(TypeConverter &converter, MLIRContext *context,
+                   const TargetProfile &profile)
+      : OpConversionPattern(converter, context), profile(profile) {}
+
+  LogicalResult matchAndRewrite(arith::SIToFPOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (!isI32ToBf16(op))
+      return failure();
+    constexpr StringLiteral impl = "exits/bangc::i32-to-bf16";
+    if (auto error = profile.checkImplementation(impl))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    auto cast = b.create<I32ToBf16Op>(op.getLoc(), op.getType(), args.getIn());
+    cast->setAttr("ci.implementation", b.getStringAttr(impl));
+    bindPatternRuntimeSource(b, *op, profile, impl);
+    b.replaceOp(op, cast.getResult());
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+
 struct ConvertPhilox : OpConversionPattern<intentdsl::iblock::PhiloxUniform> {
   ConvertPhilox(TypeConverter &converter, MLIRContext *ctx,
                 const TargetProfile &profile)
@@ -407,6 +435,11 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
       return !isBf16Cast(site);
     });
   }
+  roots.push_back(arith::SIToFPOp::getOperationName().str());
+  gate.dynamicOps.emplace(arith::SIToFPOp::getOperationName().str(),
+                          [](Operation *site, const TargetProfile &) {
+                            return !isI32ToBf16(site);
+                          });
   for (StringRef name : {"scf.for", "scf.if", "scf.while", "scf.yield", "scf.condition"}) {
     roots.push_back(name.str());
     gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
@@ -460,6 +493,7 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
               *converter, ctx, p, "exits/bangc::bf16-acc-narrow");
           patterns.add<ConvertBf16Cast<arith::ExtFOp>, ConvertBf16Cast<arith::TruncFOp>>(
               *converter, ctx, p);
+          patterns.add<ConvertI32ToBf16>(*converter, ctx, p);
           patterns.add<ConvertAtomicUpdate>(*converter, ctx);
           patterns.add<ConvertTicketBatch>(*converter, ctx, p);
           patterns.add<ConvertOwnerSchedule>(*converter, ctx, p);

@@ -298,6 +298,18 @@ def PanelContractOp : Op<SupplyDialect, "panel_contract"> {
   let hasVerifier = 1;
 }
 
+// Add one signed byte panel product to an initialized i32 accumulator. The
+// NRAM scratch is the exact f32 partial used by the native matrix instruction.
+def Int8PanelContractOp : Inst<"int8_panel_contract",
+    (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$output,
+         Arg<AnyMemRef, "", [MemWrite]>:$partial,
+         Arg<AnyMemRef, "", [MemRead]>:$lhs,
+         Arg<AnyMemRef, "", [MemRead]>:$rhs,
+         Arg<AnyMemRef, "", [MemRead]>:$filter,
+         I64Attr:$rows, I64Attr:$columns, I64Attr:$depth), (outs)> {
+  let hasVerifier = 1;
+}
+
 // Fold each row's nonempty live prefix into output. With no initial value,
 // the first element is the seed and the combiner can be reassociated.
 def PanelReduceOp : Op<SupplyDialect, "panel_reduce", [SingleBlock, NoTerminator]> {

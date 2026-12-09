@@ -15,6 +15,7 @@ using namespace compilerinfra;
 using namespace mlir;
 using namespace intentdsl::bangc_src;
 using intentdsl::dsa::PanelContractOp;
+using intentdsl::dsa::Int8PanelContractOp;
 
 namespace {
 struct WramPanelContract : OpConversionPattern<PanelContractOp> {
@@ -159,27 +160,105 @@ struct ScalarPanelContract : OpConversionPattern<PanelContractOp> {
     return success();
   }
 };
+
+struct WramInt8Product : OpConversionPattern<Int8PanelContractOp> {
+  WramInt8Product(TypeConverter &converter, MLIRContext *context,
+                  const TargetProfile &profile)
+      : OpConversionPattern(converter, context, 2), profile(profile) {}
+
+  LogicalResult matchAndRewrite(Int8PanelContractOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto *storage = profile.services.get<intentdsl::dsa::MatrixStorage>();
+    // The largest absolute signed byte product is 2^14. A partial of up
+    // to 1024 products therefore fits the f32 integer precision exactly.
+    if (!storage || op.getColumns() != storage->coreGrid.filterColumns ||
+        op.getDepth() > 1024)
+      return b.notifyMatchFailure(op, "panel does not fit the exact WRAM integer product");
+    constexpr StringLiteral impl = "exits/bangc::wram-conv-i8";
+    if (auto error = profile.checkImplementation(impl))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    auto conv = b.create<WramConvOp>(
+        op.getLoc(),
+        ValueRange{args.getOutput(), args.getPartial(), args.getLhs(), args.getFilter()},
+        op.getRowsAttr(), op.getColumnsAttr(), op.getDepthAttr());
+    conv->setAttr("ci.implementation", b.getStringAttr(impl));
+    b.eraseOp(op);
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+
+struct ScalarInt8Product : OpConversionPattern<Int8PanelContractOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(Int8PanelContractOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto loc = op.getLoc();
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value rows = b.create<arith::ConstantIndexOp>(loc, op.getRows());
+    Value cols = b.create<arith::ConstantIndexOp>(loc, op.getColumns());
+    Value depth = b.create<arith::ConstantIndexOp>(loc, op.getDepth());
+    auto loop = [&](OpBuilder &at, Value end, auto body) {
+      at.create<scf::ForOp>(loc, zero, end, one, ValueRange{},
+          [&](OpBuilder &inner, Location, Value i, ValueRange) {
+            body(inner, i);
+            inner.create<scf::YieldOp>(loc);
+          });
+    };
+    auto offset = [&](OpBuilder &at, Value row, Value pitch, Value col) {
+      Value first = at.create<arith::MulIOp>(loc, row, pitch);
+      Value index = at.create<arith::AddIOp>(loc, first, col);
+      return at.create<arith::IndexCastOp>(loc, at.getI64Type(), index).getResult();
+    };
+    auto load = [&](OpBuilder &at, Value buffer, Value index) {
+      auto elem = cast<MemRefType>(buffer.getType()).getElementType();
+      Value value = at.create<LoadScalarOp>(loc, elem, buffer, index);
+      return at.create<arith::ExtSIOp>(loc, at.getI32Type(), value).getResult();
+    };
+    loop(b, rows, [&](OpBuilder &at, Value row) {
+      loop(at, cols, [&](OpBuilder &at, Value col) {
+        Value out = offset(at, row, cols, col);
+        loop(at, depth, [&](OpBuilder &at, Value k) {
+          Value left = load(at, args.getLhs(), offset(at, row, depth, k));
+          Value right = load(at, args.getRhs(), offset(at, col, depth, k));
+          Value sum = at.create<LoadScalarOp>(loc, at.getI32Type(), args.getOutput(), out);
+          Value product = at.create<arith::MulIOp>(loc, left, right);
+          Value next = at.create<arith::AddIOp>(loc, sum, product);
+          at.create<StoreScalarOp>(loc, args.getOutput(), out, next);
+        });
+      });
+    });
+    b.eraseOp(op);
+    return success();
+  }
+};
 } // namespace
 
 void panelContractPatterns(Unit &u, DialectGate &gate) {
   std::string root = PanelContractOp::getOperationName().str();
+  std::string intRoot = Int8PanelContractOp::getOperationName().str();
   gate.illegalOps.insert(root);
+  gate.illegalOps.insert(intRoot);
   u.patterns.push_back(
-      {{"panel-matrix-unit", "bangc@callable", PatternKind::Conversion, {root},
+      {{"panel-matrix-unit", "bangc@callable", PatternKind::Conversion, {root, intRoot},
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &profile) {
           patterns.add<WramPanelContract>(*converter, patterns.getContext(), profile);
+          patterns.add<WramInt8Product>(*converter, patterns.getContext(), profile);
         }, true, {},
         [](mlir::DialectRegistry &registry) {
           registry.insert<BangcSrcDialect, arith::ArithDialect>();
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
-      {{"panel-scalar-product", "bangc@callable", PatternKind::Conversion, {root},
+      {{"panel-scalar-product", "bangc@callable", PatternKind::Conversion, {root, intRoot},
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &profile) {
           patterns.add<IeeePanelContract>(*converter, patterns.getContext(), profile);
-          patterns.add<ScalarPanelContract>(*converter, patterns.getContext());
+          patterns.add<ScalarPanelContract, ScalarInt8Product>(*converter, patterns.getContext());
         }, true, {},
         [](mlir::DialectRegistry &registry) {
           registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();

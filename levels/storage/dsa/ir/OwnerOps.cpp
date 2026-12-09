@@ -58,6 +58,23 @@ LogicalResult PanelContractOp::verify() {
   return success();
 }
 
+LogicalResult Int8PanelContractOp::verify() {
+  auto element = [](Value value) {
+    return cast<MemRefType>(value.getType()).getElementType();
+  };
+  if (!hasScheduledMemorySpace(getOutput(), 1) || !element(getOutput()).isInteger(32) ||
+      !hasScheduledMemorySpace(getPartial(), 1) || !element(getPartial()).isF32() ||
+      !hasScheduledMemorySpace(getLhs(), 1) || !element(getLhs()).isInteger(8) ||
+      !(hasScheduledMemorySpace(getRhs(), 1) || hasScheduledMemorySpace(getRhs(), 4)) ||
+      !element(getRhs()).isInteger(8) ||
+      !hasScheduledMemorySpace(getFilter(), 3) || !element(getFilter()).isInteger(8))
+    return emitOpError("requires on-chip byte operands, i32 output and f32 scratch");
+  if (getRowsAttr().getInt() <= 0 || getColumnsAttr().getInt() <= 0 ||
+      getDepthAttr().getInt() <= 0)
+    return emitOpError("requires positive panel dimensions");
+  return success();
+}
+
 LogicalResult PanelReduceOp::verify() {
   for (Value buffer : {getOutput(), getScratch(), getInput()})
     if (!hasScheduledMemorySpace(buffer, 1) ||

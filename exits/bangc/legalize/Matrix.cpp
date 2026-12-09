@@ -47,12 +47,6 @@ struct MatrixLowerer {
   llvm::DenseMap<int32_t, Value> constI32Map;
   Value symGrid, symTaskId, symTaskDim, symBM, symBN, symBK;
   SmallVector<std::string> argDtypes;
-  struct PendingTailGuard {
-    Operation *guardIf;
-    Operation *accessOp;
-  };
-  SmallVector<PendingTailGuard, 8> tailGuards;
-
   MatrixLowerer(func::FuncOp f, const TargetProfile &prof)
       : fn(f), profile(prof), p(f), b(f.getContext()), loc(f.getLoc()) {
     auto parsed =
@@ -1031,294 +1025,148 @@ struct MatrixLowerer {
     return failure();
   }
 
-  LogicalResult emitOperandStage(bool lhs, Value left, Value right, Value trans,
+  LogicalResult emitWindowStage(bool lhs, Value left, Value right, Value trans,
                                  Value mapped, Value stepbuf, Value prefixbuf,
                                  Value scales, Value expScratch, Value r,
-                                 Value c, Value gVal, Value kk, Value nr,
+                                 Value c, Value kk, Value nr,
                                  Value nc, Value nk, Value batchVal,
                                  Value chunkVal, Value headVal, Value groupVal,
-                                 Value lastVal, bool async = false) {
+                                 Value lastVal) {
     int64_t bm = p.tile[0], bn = p.tile[1], bk = p.tile[2];
     Value v = p.dot.getOperand(lhs ? 0 : 1);
     auto &feeds = p.fold.getRegion(0).front().front().getRegion(0).front();
     auto &feed = lhs ? feeds.front() : *feeds.front().getNextNode();
     StringRef mode = feed.getAttrOfType<StringAttr>("dsa.transfer").getValue();
 
-    if (p.dot.getName().stripDialect() == "window_contract") {
-      Value seqBase = b.create<arith::AddIOp>(
-          loc, b.create<arith::MulIOp>(loc, chunkVal, cI64(p.shape[2])), kk);
-      if (mode == "transpose-window-dma") {
-        Value needZero = b.create<arith::OrIOp>(
-            loc,
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nr,
-                                    cI64(bm)),
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nk,
-                                    cI64(bk)));
-        ifThen(needZero, [&]() {
-          clearInputPanel(trans, cI64(bk * bm),
-                  b.create<arith::ConstantOp>(
-                      loc, b.getZeroAttr(b.getBF16Type())));
-        });
-        Value srcPtr = globalPtr(v, {batchVal, seqBase, headVal, r});
-        Value seg = b.create<arith::SubIOp>(loc, nk, cI64(1));
-        ifThenElse(
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nk, cI64(1)),
-            {}, [&]() { memcpy1D(trans, srcPtr, nr, "GDRAM2NRAM"); },
-            [&]() {
-              memcpy2D(trans, srcPtr, nr, cI64(bm), cI64(p.stride(v, 1)), seg,
-                       "GDRAM2NRAM");
-            });
-        makeOp("tile_transpose", {left, trans, cI64(bk), cI64(bm)}, {}, {},
-               "nram-transpose");
-        return success();
-      }
-      if (mode == "mapped-filter-major-dma") {
-        Value stepView = p.dot.getOperand(2), prefView = p.dot.getOperand(3);
-        Value needZero = b.create<arith::OrIOp>(
-            loc,
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nc,
-                                    cI64(bn)),
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nk,
-                                    cI64(bk)));
-        ifThen(needZero, [&]() {
-          clearInputPanel(right, cI64(bk * bn),
-                  b.create<arith::ConstantOp>(
-                      loc, b.getZeroAttr(b.getBF16Type())));
-        });
-        Value bPtr = globalPtr(v, {batchVal, seqBase, groupVal, c});
-        Value seg = b.create<arith::SubIOp>(loc, nk, cI64(1));
-        ifThenElse(
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nk, cI64(1)),
-            {}, [&]() { memcpy1D(right, bPtr, nc, "GDRAM2NRAM"); },
-            [&]() {
-              memcpy2D(right, bPtr, nc, cI64(bn), cI64(p.stride(v, 1)), seg,
-                       "GDRAM2NRAM");
-            });
-        for (auto [view, buf] :
-             {std::pair{stepView, stepbuf}, std::pair{prefView, prefixbuf}}) {
-          Value ptr = globalPtr(view, {batchVal, headVal, chunkVal, kk});
-          if (buffer.hasLayout("linear_window_" +
-                               std::to_string(p.slot(view)))) {
-            memcpy1D(buf, ptr, nk, "GDRAM2NRAM");
-          } else {
-            ifThenElse(
-                b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nk,
-                                        cI64(1)),
-                {}, [&]() { memcpy1D(buf, ptr, cI64(1), "GDRAM2NRAM"); },
-                [&]() {
-                  memcpy2D(buf, ptr, cI64(1), cI64(1), cI64(p.stride(view, 3)),
-                           seg, "GDRAM2NRAM");
-                });
-          }
-        }
-        sync("io");
-        Value stopVal = intentdsl::kir::rowScale(p.dot);
-        if (failed(emitVectorRowScale(scales, stepbuf, prefixbuf, lastVal, nk,
-                                      bk, stopVal, expScratch)))
-          return failure();
-        makeOp("tile_transpose", {trans, right, cI64(bk), cI64(bn)}, {}, {},
-               "nram-transpose");
-        makeOp("bf16_tile", {mapped, trans, cI64(bk * bn), cI64(bk * bn)}, {},
-               {b.getNamedAttr("mode", b.getStringAttr("widen"))},
-               "bf16-tile-convert");
-        makeOp("cycle_mul",
-               {mapped, mapped, scales, cI64(bn * bk), cI64(bk)}, {}, {},
-               "cycle-mul");
-        makeOp("bf16_tile", {trans, mapped, cI64(bn * bk), cI64(bn * bk)}, {},
-               {b.getNamedAttr("mode", b.getStringAttr("narrow"))},
-               "bf16-tile-convert");
-        return success();
-      }
-
-      Value targetBuf = lhs ? left : right;
-      clearInputPanel(targetBuf, cI64(lhs ? bm * bk : bk * bn),
-              b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getBF16Type())));
-      if (lhs) {
-        forLoop(cI64(0), nk, cI64(1), [&](Value k) {
-          Value seqK = b.create<arith::AddIOp>(loc, seqBase, k);
-          forLoop(cI64(0), nr, cI64(1), [&](Value i) {
-            Value ri = b.create<arith::AddIOp>(loc, r, i);
-            Value val = loadAt(globalPtr(v, {batchVal, seqK, headVal, ri}),
-                               cI64(0), b.getBF16Type());
-            Value dstIdx = b.create<arith::AddIOp>(
-                loc, b.create<arith::MulIOp>(loc, i, cI64(bk)), k);
-            storeAt(left, dstIdx, val);
-          });
-        });
-      } else {
-        Value stepView = p.dot.getOperand(2), prefView = p.dot.getOperand(3);
-        LogicalResult st = success();
-        forLoop(cI64(0), nk, cI64(1), [&](Value k) {
-          Value kkPlusK = b.create<arith::AddIOp>(loc, kk, k);
-          Value seqK = b.create<arith::AddIOp>(loc, seqBase, k);
-          Value dVal =
-              loadAt(globalPtr(stepView, {batchVal, headVal, chunkVal, kkPlusK}),
-                     cI64(0), b.getF32Type());
-          Value pVal =
-              loadAt(globalPtr(prefView, {batchVal, headVal, chunkVal, kkPlusK}),
-                     cI64(0), b.getF32Type());
-          forLoop(cI64(0), nc, cI64(1), [&](Value j) {
-            Value cj = b.create<arith::AddIOp>(loc, c, j);
-            Value raw = loadAt(globalPtr(v, {batchVal, seqK, groupVal, cj}),
-                               cI64(0), b.getBF16Type());
-            Value mappedVal;
-            if (failed(
-                    emitScalarWindowValue(raw, dVal, pVal, lastVal, mappedVal)))
-              st = failure();
-            else {
-              Value dstIdx = b.create<arith::AddIOp>(
-                  loc, b.create<arith::MulIOp>(loc, k, cI64(bn)), j);
-              storeAt(right, dstIdx, mappedVal);
-            }
-          });
-        });
-        if (failed(st))
-          return failure();
-      }
-      return success();
-    }
-
-    int kAx = p.axis(lhs ? "lhs_k" : "rhs_k");
-    int bAx = p.axis(lhs ? "lhs_batch" : "rhs_batch");
-    int memberAx = p.freeAxis(v, kAx, bAx);
-    Type elemTy = carrierElemType(v);
-    Type loadTy = elemTy.isSignedInteger(8) ? Type(b.getI32Type()) : elemTy;
-    Value zeroElem = elemTy.isSignedInteger(8)
-                         ? cI32(0)
-                         : b.create<arith::ConstantOp>(loc, b.getZeroAttr(elemTy))
-                               .getResult();
-
-    if (mode == "filter-major-dma") {
-      Value partial = b.create<arith::OrIOp>(
+    Value seqBase = b.create<arith::AddIOp>(
+        loc, b.create<arith::MulIOp>(loc, chunkVal, cI64(p.shape[2])), kk);
+    if (mode == "transpose-window-dma") {
+      Value needZero = b.create<arith::OrIOp>(
           loc,
-          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, nc, cI64(bn)),
-          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, nk, cI64(bk)));
-      auto guardIf =
-          ifThen(partial, [&]() { clearInputPanel(trans, cI64(bk * bn), zeroElem); });
-      Value base = termPtr(v, kAx, bAx, c, kk, gVal);
-      if (Operation *addrOp = base.getDefiningOp()) {
-        addrOp->setAttr("bangc.tile_axes",
-                        b.getDenseI64ArrayAttr({memberAx, kAx}));
-        addrOp->setAttr("bangc.tile_sizes", b.getDenseI64ArrayAttr({bn, bk}));
-        tailGuards.push_back(PendingTailGuard{guardIf.getOperation(), addrOp});
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nr,
+                                  cI64(bm)),
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nk,
+                                  cI64(bk)));
+      ifThen(needZero, [&]() {
+        clearInputPanel(trans, cI64(bk * bm),
+                b.create<arith::ConstantOp>(
+                    loc, b.getZeroAttr(b.getBF16Type())));
+      });
+      Value srcPtr = globalPtr(v, {batchVal, seqBase, headVal, r});
+      Value seg = b.create<arith::SubIOp>(loc, nk, cI64(1));
+      ifThenElse(
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nk, cI64(1)),
+          {}, [&]() { memcpy1D(trans, srcPtr, nr, "GDRAM2NRAM"); },
+          [&]() {
+            memcpy2D(trans, srcPtr, nr, cI64(bm), cI64(p.stride(v, 1)), seg,
+                     "GDRAM2NRAM");
+          });
+      makeOp("tile_transpose", {left, trans, cI64(bk), cI64(bm)}, {}, {},
+             "nram-transpose");
+      return success();
+    }
+    if (mode == "mapped-filter-major-dma") {
+      Value stepView = p.dot.getOperand(2), prefView = p.dot.getOperand(3);
+      Value needZero = b.create<arith::OrIOp>(
+          loc,
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nc,
+                                  cI64(bn)),
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nk,
+                                  cI64(bk)));
+      ifThen(needZero, [&]() {
+        clearInputPanel(right, cI64(bk * bn),
+                b.create<arith::ConstantOp>(
+                    loc, b.getZeroAttr(b.getBF16Type())));
+      });
+      Value bPtr = globalPtr(v, {batchVal, seqBase, groupVal, c});
+      Value seg = b.create<arith::SubIOp>(loc, nk, cI64(1));
+      ifThenElse(
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nk, cI64(1)),
+          {}, [&]() { memcpy1D(right, bPtr, nc, "GDRAM2NRAM"); },
+          [&]() {
+            memcpy2D(right, bPtr, nc, cI64(bn), cI64(p.stride(v, 1)), seg,
+                     "GDRAM2NRAM");
+          });
+      for (auto [view, buf] :
+           {std::pair{stepView, stepbuf}, std::pair{prefView, prefixbuf}}) {
+        Value ptr = globalPtr(view, {batchVal, headVal, chunkVal, kk});
+        if (buffer.hasLayout("linear_window_" +
+                             std::to_string(p.slot(view)))) {
+          memcpy1D(buf, ptr, nk, "GDRAM2NRAM");
+        } else {
+          ifThenElse(
+              b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nk,
+                                      cI64(1)),
+              {}, [&]() { memcpy1D(buf, ptr, cI64(1), "GDRAM2NRAM"); },
+              [&]() {
+                memcpy2D(buf, ptr, cI64(1), cI64(1), cI64(p.stride(view, 3)),
+                         seg, "GDRAM2NRAM");
+              });
+        }
       }
-      int64_t mStride = p.stride(v, memberAx);
-      if (feed.hasAttr("dsa.linear_panel")) {
-        Value fullK =
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nk, cI64(bk));
-        ifThenElse(
-            fullK, {},
-            [&]() {
-              memcpy1D(trans, base,
-                       b.create<arith::MulIOp>(loc, nc, cI64(bk)), "GDRAM2NRAM",
-                       async);
-            },
-            [&]() {
-              ifThenElse(
-                  b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nc,
-                                          cI64(1)),
-                  {}, [&]() { memcpy1D(trans, base, nk, "GDRAM2NRAM", async); },
-                  [&]() {
-                    memcpy2D(trans, base, nk, cI64(bk), cI64(mStride),
-                             b.create<arith::SubIOp>(loc, nc, cI64(1)),
-                             "GDRAM2NRAM", async);
-                  });
-            });
-      } else {
-        ifThenElse(
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nc, cI64(1)),
-            {}, [&]() { memcpy1D(trans, base, nk, "GDRAM2NRAM", async); },
-            [&]() {
-              memcpy2D(trans, base, nk, cI64(bk), cI64(mStride),
-                       b.create<arith::SubIOp>(loc, nc, cI64(1)), "GDRAM2NRAM",
-                       async);
-            });
-      }
+      sync("io");
+      Value stopVal = intentdsl::kir::rowScale(p.dot);
+      if (failed(emitVectorRowScale(scales, stepbuf, prefixbuf, lastVal, nk,
+                                    bk, stopVal, expScratch)))
+        return failure();
+      makeOp("tile_transpose", {trans, right, cI64(bk), cI64(bn)}, {}, {},
+             "nram-transpose");
+      makeOp("bf16_tile", {mapped, trans, cI64(bk * bn), cI64(bk * bn)}, {},
+             {b.getNamedAttr("mode", b.getStringAttr("widen"))},
+             "bf16-tile-convert");
+      makeOp("cycle_mul",
+             {mapped, mapped, scales, cI64(bn * bk), cI64(bk)}, {}, {},
+             "cycle-mul");
+      makeOp("bf16_tile", {trans, mapped, cI64(bn * bk), cI64(bn * bk)}, {},
+             {b.getNamedAttr("mode", b.getStringAttr("narrow"))},
+             "bf16-tile-convert");
       return success();
     }
 
-    Value buf = lhs ? left : right;
-    Value outer = lhs ? nr : nk;
-    Value inner = lhs ? nk : nc;
-    int64_t outerCap = lhs ? bm : bk;
-    int64_t pitch = lhs ? bk : bn;
-    Value partial = b.create<arith::OrIOp>(
-        loc,
-        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, outer,
-                                cI64(outerCap)),
-        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, inner,
-                                cI64(pitch)));
-    auto guardIf = ifThen(
-        partial, [&]() { clearInputPanel(buf, cI64(outerCap * pitch), zeroElem); });
-
-    if (mode == "routed-row-dma") {
-      forLoop(cI64(0), nr, cI64(1), [&](Value i) {
-        Value dstRow = makeAddr(left, {i}, {cI64(bk)}, 1);
-        Value srcRow = termPtr(v, kAx, bAx, inputRow(r, i), kk, gVal);
-        memcpy1D(dstRow, srcRow, nk, "GDRAM2NRAM", async);
-      });
-    } else if (mode == "pitched-dma") {
-      Value base =
-          termPtr(v, kAx, bAx, lhs ? inputRow(r, cI64(0)) : c, kk, gVal);
-      if (!lhs || !p.offsets()) {
-        if (Operation *addrOp = base.getDefiningOp()) {
-          int64_t outAx = lhs ? memberAx : kAx;
-          int64_t inAx = lhs ? kAx : memberAx;
-          addrOp->setAttr("bangc.tile_axes",
-                          b.getDenseI64ArrayAttr({outAx, inAx}));
-          addrOp->setAttr("bangc.tile_sizes",
-                          b.getDenseI64ArrayAttr({outerCap, pitch}));
-          tailGuards.push_back(
-              PendingTailGuard{guardIf.getOperation(), addrOp});
-        }
-      }
-      int64_t outerStride = p.stride(v, lhs ? memberAx : kAx);
-      if (feed.hasAttr("dsa.linear_panel")) {
-        Value fullIn = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
-                                               inner, cI64(pitch));
-        ifThenElse(
-            fullIn, {},
-            [&]() {
-              memcpy1D(buf, base,
-                       b.create<arith::MulIOp>(loc, outer, cI64(pitch)),
-                       "GDRAM2NRAM", async);
-            },
-            [&]() {
-              ifThenElse(
-                  b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, outer,
-                                          cI64(1)),
-                  {}, [&]() { memcpy1D(buf, base, inner, "GDRAM2NRAM", async); },
-                  [&]() {
-                    memcpy2D(buf, base, inner, cI64(pitch), cI64(outerStride),
-                             b.create<arith::SubIOp>(loc, outer, cI64(1)),
-                             "GDRAM2NRAM", async);
-                  });
-            });
-      } else {
-        ifThenElse(
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, outer,
-                                    cI64(1)),
-            {}, [&]() { memcpy1D(buf, base, inner, "GDRAM2NRAM", async); },
-            [&]() {
-              memcpy2D(buf, base, inner, cI64(pitch), cI64(outerStride),
-                       b.create<arith::SubIOp>(loc, outer, cI64(1)),
-                       "GDRAM2NRAM", async);
-            });
-      }
-    } else {
-      forLoop(cI64(0), outer, cI64(1), [&](Value i) {
-        forLoop(cI64(0), inner, cI64(1), [&](Value j) {
-          Value freeC =
-              lhs ? inputRow(r, i) : b.create<arith::AddIOp>(loc, c, j);
-          Value redC = b.create<arith::AddIOp>(loc, kk, lhs ? j : i);
-          Value addr = termPtr(v, kAx, bAx, freeC, redC, gVal);
+    Value targetBuf = lhs ? left : right;
+    clearInputPanel(targetBuf, cI64(lhs ? bm * bk : bk * bn),
+            b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getBF16Type())));
+    if (lhs) {
+      forLoop(cI64(0), nk, cI64(1), [&](Value k) {
+        Value seqK = b.create<arith::AddIOp>(loc, seqBase, k);
+        forLoop(cI64(0), nr, cI64(1), [&](Value i) {
+          Value ri = b.create<arith::AddIOp>(loc, r, i);
+          Value val = loadAt(globalPtr(v, {batchVal, seqK, headVal, ri}),
+                             cI64(0), b.getBF16Type());
           Value dstIdx = b.create<arith::AddIOp>(
-              loc, b.create<arith::MulIOp>(loc, i, cI64(pitch)), j);
-          storeAt(buf, dstIdx, loadAt(addr, cI64(0), loadTy));
+              loc, b.create<arith::MulIOp>(loc, i, cI64(bk)), k);
+          storeAt(left, dstIdx, val);
         });
       });
-      if (async)
-        sync("all");
+    } else {
+      Value stepView = p.dot.getOperand(2), prefView = p.dot.getOperand(3);
+      LogicalResult st = success();
+      forLoop(cI64(0), nk, cI64(1), [&](Value k) {
+        Value kkPlusK = b.create<arith::AddIOp>(loc, kk, k);
+        Value seqK = b.create<arith::AddIOp>(loc, seqBase, k);
+        Value dVal =
+            loadAt(globalPtr(stepView, {batchVal, headVal, chunkVal, kkPlusK}),
+                   cI64(0), b.getF32Type());
+        Value pVal =
+            loadAt(globalPtr(prefView, {batchVal, headVal, chunkVal, kkPlusK}),
+                   cI64(0), b.getF32Type());
+        forLoop(cI64(0), nc, cI64(1), [&](Value j) {
+          Value cj = b.create<arith::AddIOp>(loc, c, j);
+          Value raw = loadAt(globalPtr(v, {batchVal, seqK, groupVal, cj}),
+                             cI64(0), b.getBF16Type());
+          Value mappedVal;
+          if (failed(
+                  emitScalarWindowValue(raw, dVal, pVal, lastVal, mappedVal)))
+            st = failure();
+          else {
+            Value dstIdx = b.create<arith::AddIOp>(
+                loc, b.create<arith::MulIOp>(loc, k, cI64(bn)), j);
+            storeAt(right, dstIdx, mappedVal);
+          }
+        });
+      });
+      if (failed(st))
+        return failure();
     }
     return success();
   }
@@ -1439,20 +1287,6 @@ struct MatrixLowerer {
         return llvm::consumeError(abiJson.takeError()), failure();
 
       p.domain.erase();
-
-      if (!tailGuards.empty()) {
-        compilerinfra::IntegerRangeContext tailRanges(fn.getOperation());
-        for (auto &tg : tailGuards) {
-          if (compilerinfra::proveTailAccess(tg.accessOp, &tailRanges).kind ==
-              compilerinfra::TailKind::ExactInBounds) {
-            Value cond = tg.guardIf->getOperand(0);
-            tg.guardIf->erase();
-            if (cond.use_empty())
-              if (Operation *def = cond.getDefiningOp())
-                def->erase();
-          }
-        }
-      }
 
       llvm::SmallVector<char> metadata;
       llvm::raw_svector_ostream os(metadata);
@@ -3249,11 +3083,12 @@ struct MatrixLowerer {
 
     if (coreTile)
       return p.dot.emitError("no cooperative implementation for the selected matrix tile");
+    if (!isWindow && mode != "quant-format")
+      return p.dot.emitError("private matrix contraction requires a DSA schedule");
     Type inElem = carrierElemType(p.dot.getOperand(0));
     Value acc = buffer("accumulators"), left = buffer("left", inElem),
           right = buffer("right", inElem), trans = buffer("transposed", inElem),
-          filter = buffer("filters", inElem), partial = buffer("partial"),
-          flags = buffer("guard"), productRow = buffer("outer_product"),
+          filter = buffer("filters", inElem), flags = buffer("guard"),
           mapped = buffer("mapped"),
           stepbuf = buffer("steps"), prefixbuf = buffer("prefix"),
           scales = buffer("scales"), expScratch = buffer("exp_scratch"),
@@ -3330,146 +3165,93 @@ struct MatrixLowerer {
           if (failed(emitQuantizedFromDescriptor(acc, r, c, nr, nc, quantLut)))
             status = failure();
         } else {
-          if (!(mode == "wram-conv" && !hasBf16Guard && shapeK > 0))
-            fillVec(acc, cI64(bm * bn),
-                    mode == "exact-i8-conv" ? cI32(0) : cF32(0.0f));
+          if (hasBf16Guard || shapeK == 0)
+            fillVec(acc, cI64(bm * bn), cF32(0.0f));
           auto &feeds = p.fold.getRegion(0).front().front().getRegion(0).front();
           StringRef rhsTransfer =
               feeds.front()
                   .getNextNode()
                   ->getAttrOfType<StringAttr>("dsa.transfer")
                   .getValue();
-          bool asyncStages = !isWindow;
           auto kLoop = forLoopCarry(
               cI64(0), cI64(shapeK), cI64(bk), ValueRange{cI1(false)},
               [&](Value kk, ValueRange iter) {
                 Value nk = b.create<arith::MinSIOp>(
                     loc, b.create<arith::SubIOp>(loc, cI64(shapeK), kk),
                     cI64(bk));
-                if (failed(emitOperandStage(
+                if (failed(emitWindowStage(
                         true, left, right, trans, mapped, stepbuf, prefixbuf,
-                        scales, expScratch, r, c, gVal, kk, nr, nc, nk,
-                        batchVal, chunkVal, headVal, groupVal, lastVal,
-                        asyncStages)) ||
-                    failed(emitOperandStage(
+                        scales, expScratch, r, c, kk, nr, nc, nk,
+                        batchVal, chunkVal, headVal, groupVal, lastVal)) ||
+                    failed(emitWindowStage(
                         false, left, right, trans, mapped, stepbuf, prefixbuf,
-                        scales, expScratch, r, c, gVal, kk, nr, nc, nk,
-                        batchVal, chunkVal, headVal, groupVal, lastVal,
-                        asyncStages))) {
+                        scales, expScratch, r, c, kk, nr, nc, nk,
+                        batchVal, chunkVal, headVal, groupVal, lastVal))) {
                   status = failure();
                   b.create<scf::YieldOp>(loc, ValueRange{iter[0]});
                   return;
                 }
-                if (asyncStages)
-                  sync("dram_to_nram");
-                if (mode == "wram-conv" || mode == "exact-i8-conv") {
-                  if (rhsTransfer != "filter-major-dma" &&
-                      rhsTransfer != "mapped-filter-major-dma") {
-                    makeOp("tile_transpose",
-                           {trans, right, cI64(bk), cI64(bn)}, {}, {},
-                           "nram-transpose");
-                  }
-                  auto runWramConv = [&](bool guardedWindow) {
-                    sync("compute");
-                    memcpy1D(filter, trans, cI64(bk * bn), "NRAM2WRAM");
-                    if (mode == "exact-i8-conv") {
-                      makeOp("wram_conv", {acc, partial, left, filter}, {},
-                             {b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
-                              b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
-                              b.getNamedAttr("bk", b.getI64IntegerAttr(bk))},
-                             "wram-conv-i8");
-                    } else {
-                      Value accum = b.create<arith::CmpIOp>(
-                          loc, arith::CmpIPredicate::ne, kk, cI64(0));
-                      StringRef cKey =
-                          inElem.isBF16() ? "wram-conv-bf16" : "wram-conv-f16";
-                      SmallVector<NamedAttribute, 5> convAttrs{
-                          b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
-                          b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
-                          b.getNamedAttr("bk", b.getI64IntegerAttr(bk))};
-                      if (guardedWindow && inElem.isBF16())
-                        convAttrs.push_back(b.getNamedAttr(
-                            "bangc.guarded_bf16_window", b.getBoolAttr(true)));
-                      makeOp("wram_conv", {acc, left, filter, accum}, {},
-                             convAttrs, cKey);
-                      sync("compute");
-                    }
-                  };
-                  if (hasBf16Guard) {
-                    sync("compute");
-                    Value okL =
-                        makeOp("bf16_panel_ok",
-                               {left, right, flags, cI64(bm * bk)},
-                               {b.getI1Type()},
-                               {b.getNamedAttr(
-                                   "scratch_elements",
-                                   b.getI64IntegerAttr(buffer.size("guard")))},
-                               "bf16-panel-guard")
-                            ->getResult(0);
-                    Value okR =
-                        makeOp("bf16_panel_ok",
-                               {trans, right, flags, cI64(bn * bk)},
-                               {b.getI1Type()},
-                               {b.getNamedAttr(
-                                   "scratch_elements",
-                                   b.getI64IntegerAttr(buffer.size("guard")))},
-                               "bf16-panel-guard")
-                            ->getResult(0);
-                    Value bothOk = b.create<arith::AndIOp>(loc, okL, okR);
-                    Value nextStrict = b.create<arith::OrIOp>(
-                        loc, iter[0],
-                        b.create<arith::XOrIOp>(loc, bothOk, cI1(true)));
-                    ifThenElse(
-                        nextStrict, {},
-                        [&]() {
-                          makeOp("bf16_ieee_dot",
-                                 {acc, left, trans, nr, nc, nk, cI64(bk),
-                                  cI64(bn)},
-                                 {}, {}, "bf16-ieee-dot");
-                        },
-                        [&]() { runWramConv(/*guardedWindow=*/true); });
-                    b.create<scf::YieldOp>(loc, ValueRange{nextStrict});
-                    return;
-                  }
-                  runWramConv(/*guardedWindow=*/false);
-                } else {
-                  forLoop(cI64(0), nr, cI64(1), [&](Value i) {
-                    forLoop(cI64(0), nk, cI64(1), [&](Value t) {
-                      Value lv = loadAt(
-                          left,
-                          b.create<arith::AddIOp>(
-                              loc, b.create<arith::MulIOp>(loc, i, cI64(bk)),
-                              t),
-                          b.getF32Type());
-                      if (productRow) {
-                        auto rhsRow = makeAddr(right, {t}, {cI64(bn)}, 1);
-                        auto accRow = makeAddr(acc, {i}, {cI64(bn)}, 1);
-                        b.create<VecScalarOp>(loc, productRow, rhsRow, lv, cI64(bn),
-                                                   VecScalarOpcode::Mul);
-                        b.create<VecBinaryOp>(loc, accRow, accRow, productRow, cI64(bn),
-                                                   VecBinaryOpcode::Add);
-                        return;
-                      }
-                      forLoop(cI64(0), nc, cI64(1), [&](Value j) {
-                        Value rv = loadAt(
-                            right,
-                            b.create<arith::AddIOp>(
-                                loc, b.create<arith::MulIOp>(loc, t, cI64(bn)),
-                                j),
-                            b.getF32Type());
-                        Value aIdx = b.create<arith::AddIOp>(
-                            loc, b.create<arith::MulIOp>(loc, i, cI64(bn)), j);
-                        Value cur = loadAt(acc, aIdx);
-                        storeAt(acc, aIdx,
-                                b.create<arith::AddFOp>(
-                                    loc, cur,
-                                    b.create<arith::MulFOp>(loc, lv, rv)));
-                      });
-                    });
-                  });
+                if (rhsTransfer != "filter-major-dma" &&
+                    rhsTransfer != "mapped-filter-major-dma") {
+                  makeOp("tile_transpose",
+                         {trans, right, cI64(bk), cI64(bn)}, {}, {},
+                         "nram-transpose");
                 }
-                if (productRow)
-                  sync("compute"); // The next K stage reuses the RHS panel.
+                auto runWramConv = [&](bool guardedWindow) {
+                  sync("compute");
+                  memcpy1D(filter, trans, cI64(bk * bn), "NRAM2WRAM");
+                  Value accum = b.create<arith::CmpIOp>(
+                      loc, arith::CmpIPredicate::ne, kk, cI64(0));
+                  StringRef cKey =
+                      inElem.isBF16() ? "wram-conv-bf16" : "wram-conv-f16";
+                  SmallVector<NamedAttribute, 5> convAttrs{
+                      b.getNamedAttr("bm", b.getI64IntegerAttr(bm)),
+                      b.getNamedAttr("bn", b.getI64IntegerAttr(bn)),
+                      b.getNamedAttr("bk", b.getI64IntegerAttr(bk))};
+                  if (guardedWindow && inElem.isBF16())
+                    convAttrs.push_back(b.getNamedAttr(
+                        "bangc.guarded_bf16_window", b.getBoolAttr(true)));
+                  makeOp("wram_conv", {acc, left, filter, accum}, {},
+                         convAttrs, cKey);
+                  sync("compute");
+                };
+                if (hasBf16Guard) {
+                  sync("compute");
+                  Value okL =
+                      makeOp("bf16_panel_ok",
+                             {left, right, flags, cI64(bm * bk)},
+                             {b.getI1Type()},
+                             {b.getNamedAttr(
+                                 "scratch_elements",
+                                 b.getI64IntegerAttr(buffer.size("guard")))},
+                             "bf16-panel-guard")
+                          ->getResult(0);
+                  Value okR =
+                      makeOp("bf16_panel_ok",
+                             {trans, right, flags, cI64(bn * bk)},
+                             {b.getI1Type()},
+                             {b.getNamedAttr(
+                                 "scratch_elements",
+                                 b.getI64IntegerAttr(buffer.size("guard")))},
+                             "bf16-panel-guard")
+                          ->getResult(0);
+                  Value bothOk = b.create<arith::AndIOp>(loc, okL, okR);
+                  Value nextStrict = b.create<arith::OrIOp>(
+                      loc, iter[0],
+                      b.create<arith::XOrIOp>(loc, bothOk, cI1(true)));
+                  ifThenElse(
+                      nextStrict, {},
+                      [&]() {
+                        makeOp("bf16_ieee_dot",
+                               {acc, left, trans, nr, nc, nk, cI64(bk),
+                                cI64(bn)},
+                               {}, {}, "bf16-ieee-dot");
+                      },
+                      [&]() { runWramConv(/*guardedWindow=*/true); });
+                  b.create<scf::YieldOp>(loc, ValueRange{nextStrict});
+                  return;
+                }
+                runWramConv(/*guardedWindow=*/false);
                 b.create<scf::YieldOp>(loc, ValueRange{iter[0]});
               });
           strictFlag = kLoop.getResult(0);

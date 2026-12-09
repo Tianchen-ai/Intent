@@ -360,11 +360,30 @@ void accumulateScaledPanels(ProductSchedule &s, block::MatrixAccess &p,
   });
 }
 
+template <typename Op>
+void applyBinary(ProductSchedule &s, Value output, Value lhs, Value rhs,
+                 Value lanes, Type element) {
+  auto &b = s.b;
+  auto loc = s.loc;
+  auto apply = b.create<LocalApplyOp>(loc, output, lanes, lanes, b.getUnitAttr(),
+      DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{}, ValueRange{lhs, rhs});
+  OpBuilder::InsertionGuard saved(b);
+  auto *body = b.createBlock(&apply.getBody(), {}, {element, element}, {loc, loc});
+  Value value = b.create<Op>(loc, body->getArgument(0), body->getArgument(1));
+  b.create<Finish>(loc, value);
+}
+
 void publishScalarTile(ProductSchedule &s, block::MatrixAccess &p, Value acc,
-                       Value output, Value row, Value col, Value nr, Value nc) {
+                       Value output, Value group, Value row, Value col,
+                       Value nr, Value nc) {
   auto &b = s.b;
   auto loc = s.loc;
   Value zero = s.number(0), one = s.number(1);
+  auto accumulator = cast<MemRefType>(acc.getType()).getElementType();
+  auto strides = s.strides(output);
+  Value routes = p.routes();
+  int64_t routeWidth = routes ? s.fn.getArgAttrOfType<DenseI64ArrayAttr>(
+      p.slot(output), "block.shape")[1] : 0;
   auto castValue = [&](Value v, Type type) -> Value {
     Type from = v.getType();
     if (type == from)
@@ -379,13 +398,21 @@ void publishScalarTile(ProductSchedule &s, block::MatrixAccess &p, Value acc,
   };
   s.loop(zero, nr, one, [&](Value i) {
     Value r = s.add(row, i), values = s.address(acc, i, {p.tile[1]});
+    Value batch = group, dest = r;
+    if (routes) {
+      Value address = s.address(routes, r, s.strides(routes));
+      Value route = b.create<LoadElementOp>(loc, b.getI32Type(), address, zero);
+      Value flat = b.create<arith::ExtSIOp>(loc, b.getI64Type(), route);
+      batch = s.quotient(flat, routeWidth);
+      dest = b.create<arith::RemSIOp>(loc, flat, s.number(routeWidth));
+    }
     s.loop(zero, nc, one, [&](Value j) {
       Value c = s.add(col, j);
-      Value value = b.create<LoadElementOp>(loc, b.getF32Type(), values, j);
+      Value value = b.create<LoadElementOp>(loc, accumulator, values, j);
       for (Operation *op = p.fold.getNextNode(); op; op = op->getNextNode()) {
         if (auto bias = dyn_cast<iblock::MatrixAddColumns>(op)) {
           Value view = bias.getBias();
-          Value address = s.address(view, c, s.strides(view));
+          Value address = s.address(view, p.rank(output) == 1 ? r : c, s.strides(view));
           Type type = value.getType();
           Value delta = b.create<LoadElementOp>(loc, type, address, zero);
           if (type.isInteger(32))
@@ -399,7 +426,13 @@ void publishScalarTile(ProductSchedule &s, block::MatrixAccess &p, Value acc,
           value = castValue(value, getElementTypeOrSelf(convert.getType()));
         }
       }
-      Value to = s.address(output, {r, c}, s.strides(output));
+      SmallVector<Value> coordinates;
+      if (p.rank(output) == 3)
+        coordinates.push_back(batch);
+      coordinates.push_back(dest);
+      if (p.rank(output) != 1)
+        coordinates.push_back(c);
+      Value to = s.address(output, coordinates, strides);
       b.create<StoreElementOp>(loc, to, zero, value);
     });
   });
@@ -882,12 +915,13 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
     return materializeCooperativeMatrix(p, setup, storage, b);
   auto writeback = setup->getAttrOfType<StringAttr>("dsa.writeback");
   bool routed = p.routed();
-  if (!scaled && !sparse && !routed && writeback != "pitched-dma")
-    return success();
   auto elem = [](Value v) { return cast<MemRefType>(v.getType()).getElementType(); };
   Value left = p.dot.getOperand(0), right = p.dot.getOperand(scaled ? 2 : 1),
         out = p.domain.getOperand(0);
   Type inputType = elem(left), outputType = elem(out);
+  bool int8 = !scaled && !sparse && inputType.isInteger(8);
+  bool outerProduct = !scaled && !sparse && inputType.isF32();
+  Type accType = int8 ? Type(b.getI32Type()) : Type(b.getF32Type());
   bool bf16 = inputType.isBF16();
   bool checked = bf16 && !kir::permitsBf16Dot(&p.dot);
   kir::MX8Type encoding;
@@ -896,29 +930,26 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
     encoding = storage ? dyn_cast<kir::MX8Type>(storage.getValue()) : kir::MX8Type{};
     if (!encoding)
       return p.dot.emitError("native scaled panels require E4M3 storage");
-  } else if (!(inputType.isF16() || bf16) || inputType != elem(right)) {
+  } else if (!(inputType.isF16() || bf16 || int8 || outerProduct) ||
+             inputType != elem(right)) {
     return success();
   }
   auto *epilogue = p.fold.getNextNode();
+  auto *firstBias = epilogue;
+  while (isa_and_nonnull<iblock::MatrixAddColumns>(epilogue))
+    epilogue = epilogue->getNextNode();
   bool narrow = isa_and_nonnull<iblock::MatrixConvertMatrix>(epilogue) &&
-                (outputType.isF16() || (!scaled && outputType.isBF16()));
+                !int8 && (outputType.isF16() || (!scaled && outputType.isBF16()));
   auto *publish = narrow ? epilogue->getNextNode() : epilogue;
   bool direct = isa_and_nonnull<iblock::MatrixPublish>(publish) &&
-                (narrow || outputType.isF32()) &&
-                (routed || writeback == "pitched-dma");
-  if (!scaled && !sparse && !direct)
-    return success();
+                (narrow || outputType == accType) &&
+                (routed ? firstBias == epilogue : writeback == "pitched-dma");
   auto &reads = setup.getTransfers().front();
   auto lhsTransfer = reads.front().getAttrOfType<StringAttr>("dsa.transfer");
-  bool packLeft = routed && lhsTransfer == "indexed-pack";
-  if (!scaled && !sparse && !packLeft &&
-      lhsTransfer != (routed ? "routed-row-dma" : "pitched-dma"))
-    return success();
+  bool packLeft = lhsTransfer == "indexed-pack";
   auto rhsTransfer = reads.front().getNextNode()->getAttrOfType<StringAttr>("dsa.transfer");
   bool filterMajor = rhsTransfer == "filter-major-dma";
-  bool packRight = routed && rhsTransfer == "indexed-pack";
-  if (!scaled && !sparse && !filterMajor && !packRight && rhsTransfer != "pitched-dma")
-    return success();
+  bool packRight = rhsTransfer == "indexed-pack";
 
   auto fn = p.fn;
   auto loc = p.dot.getLoc();
@@ -937,6 +968,8 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
   Value lhs = s.buffer("left"), rhs = s.buffer("right");
   Value packed = s.buffer("transposed"), filter = s.buffer("filters"),
         acc = s.buffer("accumulators");
+  Value partial = int8 ? s.buffer("partial") : Value{};
+  Value product = outerProduct ? s.buffer("outer_product") : Value{};
   auto i64 = b.getI64Type();
   auto workers = b.create<ParticipantRangeOp>(loc, i64, i64, i64, false);
   Value zero = s.number(0);
@@ -949,7 +982,7 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
       p.slot(out), "block.shape")[1] : 0;
   auto inputZero = b.create<arith::ConstantOp>(
       loc, b.getZeroAttr(scaled ? Type(b.getF16Type()) : inputType));
-  auto floatZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF32Type()));
+  auto accZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(accType));
   Value noFallback = b.create<arith::ConstantIntOp>(loc, 0, 1);
   Value guard = checked ? s.buffer("guard") : Value{};
   auto live = [&](int64_t extent, Value first, int64_t tile) -> Value {
@@ -1009,13 +1042,22 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
               b.create<TransferOp>(loc, destination, source, nk, async);
             }
           });
+        else if (packLeft)
+          s.loop(zero, nr, s.number(1), [&](Value i) {
+            Value destination = s.address(lhs, i, {bk});
+            s.loop(zero, nk, s.number(1), [&](Value j) {
+              Value source = inputAddress(left, af, ak, s.add(row, i), s.add(k, j), group);
+              Value value = b.create<LoadElementOp>(loc, inputType, source, zero);
+              b.create<StoreElementOp>(loc, destination, j, value);
+            });
+          });
         else
           load(lhs, inputAddress(left, af, ak, row, k, group), nk, bk, leftPitch,
                nr, p.shape[2] % bk == 0);
       };
       // Independent DMA into the activation buffer can overlap the filter
       // transpose on the compute engine.
-      bool overlap = async && !filterMajor && !routed && !paddedRows &&
+      bool overlap = !outerProduct && async && !filterMajor && !routed && !paddedRows &&
                      p.shape[1] % bn == 0 && p.shape[2] == bk &&
                      leftPitch == bk;
       if (!overlap)
@@ -1042,6 +1084,32 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
         s.fence(FenceScope::GlobalRead);
       if (overlap)
         loadLeft();
+      if (outerProduct) {
+        s.loop(zero, nr, s.number(1), [&](Value i) {
+          Value leftRow = s.address(lhs, i, {bk});
+          Value output = s.address(acc, i, {bn});
+          s.loop(zero, nk, s.number(1), [&](Value t) {
+            Value value = b.create<LoadElementOp>(loc, inputType, leftRow, t);
+            Value rightRow = s.address(rhs, t, {bn});
+            if (product) {
+              Value lanes = s.number(bn);
+              applyBinary<arith::MulFOp>(s, product, rightRow, value, lanes, inputType);
+              applyBinary<arith::AddFOp>(s, output, output, product, lanes, inputType);
+              return;
+            }
+            s.loop(zero, nc, s.number(1), [&](Value j) {
+              Value right = b.create<LoadElementOp>(loc, inputType, rightRow, j);
+              Value sum = b.create<LoadElementOp>(loc, inputType, output, j);
+              Value term = b.create<arith::MulFOp>(loc, value, right);
+              Value next = b.create<arith::AddFOp>(loc, sum, term);
+              b.create<StoreElementOp>(loc, output, j, next);
+            });
+          });
+        });
+        if (product)
+          s.fence(FenceScope::Compute);
+        return priorFallback;
+      }
       if (!filterMajor) {
         b.create<TransposePanelOp>(loc, packed, rhs, s.number(bk), s.number(bn));
         s.fence(FenceScope::Compute);
@@ -1053,6 +1121,11 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
         b.create<TransferOp>(loc, filter, packed, s.number(bk * bn), false);
         if (overlap && !checked)
           s.fence(FenceScope::GlobalRead);
+        if (int8) {
+          b.create<Int8PanelContractOp>(loc, acc, partial, lhs, packed, filter,
+                                       bm, bn, bk);
+          return;
+        }
         auto contract = b.create<PanelContractOp>(loc, acc, lhs, packed, filter,
                                                   carry, bm, bn, bk, false);
         if (guarded)
@@ -1097,14 +1170,9 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
         accumulateSparsePanels(s, p, sparse, acc, row, col, nr, nc);
       else
         accumulateScaledPanels(s, p, encoding.getLayout(), acc, row, col, nr, nc);
-      if (!direct) {
-        s.fence(FenceScope::Compute);
-        publishScalarTile(s, p, acc, out, row, col, nr, nc);
-        return;
-      }
     } else {
-      if (checked || p.shape[2] == 0) {
-        b.create<LocalFillOp>(loc, acc, s.number(bm * bn), floatZero);
+      if (checked || int8 || outerProduct || p.shape[2] == 0) {
+        b.create<LocalFillOp>(loc, acc, s.number(bm * bn), accZero);
         s.fence(FenceScope::Compute);
       }
       if (p.shape[2] > bk && checked) {
@@ -1125,6 +1193,36 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
         fallback = panel(zero, noFallback);
       }
     }
+    if (!direct) {
+      s.fence(FenceScope::Compute);
+      publishScalarTile(s, p, acc, out, group, row, col, nr, nc);
+      return;
+    }
+    for (Operation *op = firstBias; op != epilogue; op = op->getNextNode()) {
+      auto bias = cast<iblock::MatrixAddColumns>(op);
+      Value view = bias.getBias();
+      Value buffer = s.buffer(("bias_" + std::to_string(p.slot(view))));
+      if (s.pitch(view) == 1) {
+        Value source = s.address(view, col, {1});
+        b.create<TransferOp>(loc, buffer, source, nc, false);
+        s.fence(FenceScope::Transfer);
+      } else {
+        s.loop(zero, nc, s.number(1), [&](Value j) {
+          Value src = s.address(view, s.add(col, j), s.strides(view));
+          Value value = b.create<LoadElementOp>(loc, accType, src, zero);
+          b.create<StoreElementOp>(loc, buffer, j, value);
+        });
+      }
+      s.loop(zero, nr, s.number(1), [&](Value i) {
+        Value output = s.address(acc, i, {bn});
+        Value lanes = s.number(bn);
+        if (int8)
+          applyBinary<arith::AddIOp>(s, output, output, buffer, lanes, accType);
+        else
+          applyBinary<arith::AddFOp>(s, output, output, buffer, lanes, accType);
+      });
+      s.fence(FenceScope::Compute);
+    }
     Value result = acc;
     if (narrow) {
       result = s.fragment(acc, 0, outputType);
@@ -1144,6 +1242,10 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
     }
     s.fence(FenceScope::Compute);
     auto strides = s.strides(out);
+    if (p.rank(out) == 1) {
+      b.create<TransferOp>(loc, s.address(out, row, strides), result, nr, false);
+      return;
+    }
     if (routed) {
       s.loop(zero, nr, s.number(1), [&](Value i) {
         Value route = readIndex(p.routes(), s.add(row, i));
