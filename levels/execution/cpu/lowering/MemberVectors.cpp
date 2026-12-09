@@ -306,7 +306,8 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
   std::optional<compilerinfra::IntegerRangeContext> ranges;
   if (*lo % width == 0)
     alignedRamps.insert(loop.getInductionVar());
-  nonnegativeRamps.insert(loop.getInductionVar());
+  if (*lo >= 0)
+    nonnegativeRamps.insert(loop.getInductionVar());
   SmallVector<Access> accesses;
   bool hasTransfer = false;
   bool hasWrite = false;
