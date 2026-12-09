@@ -57,8 +57,7 @@ inline mlir::LogicalResult bindMatrix(mlir::func::FuncOp fn, unsigned phase,
         return p.dot.emitError(
             "only hardware BlockScaledPair MXFP4 quant_contract is supported");
     }
-    StringRef primitive = name == "sparse_matrix"       ? "sparse-wram"
-                          : name == "quant_contract"      ? "quant-format"
+    StringRef primitive = name == "quant_contract"      ? "quant-format"
                           : type.isF16() || type.isBF16() ? "wram-conv"
                           : type.isInteger(8)             ? "exact-i8-conv"
                                                           : "f32-outer";

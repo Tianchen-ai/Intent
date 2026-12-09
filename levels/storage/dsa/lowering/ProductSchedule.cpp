@@ -360,7 +360,7 @@ void accumulateScaledPanels(ProductSchedule &s, block::MatrixAccess &p,
   });
 }
 
-void publishScaledTile(ProductSchedule &s, block::MatrixAccess &p, Value acc,
+void publishScalarTile(ProductSchedule &s, block::MatrixAccess &p, Value acc,
                        Value output, Value row, Value col, Value nr, Value nc) {
   auto &b = s.b;
   auto loc = s.loc;
@@ -402,6 +402,118 @@ void publishScaledTile(ProductSchedule &s, block::MatrixAccess &p, Value acc,
       Value to = s.address(output, {r, c}, s.strides(output));
       b.create<StoreElementOp>(loc, to, zero, value);
     });
+  });
+}
+
+void accumulateSparsePanels(ProductSchedule &s, block::MatrixAccess &p,
+                            iblock::MatrixSparseMatrix sparse, Value acc,
+                            Value row, Value col, Value nr, Value nc) {
+  auto &b = s.b;
+  auto loc = s.loc;
+  int64_t bm = p.tile[0], bn = p.tile[1], bk = p.tile[2];
+  Value lhs = s.buffer("sparse_left"), rhs = s.buffer("sparse_right");
+  Value filter = s.buffer("sparse_filter");
+  auto elem = cast<MemRefType>(lhs.getType()).getElementType();
+  auto f32 = b.getF32Type();
+  Value zero = s.number(0), one = s.number(1);
+  Value finite = b.create<arith::ConstantIntOp>(loc, 0, 1);
+  Value inputZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(elem));
+  Value accZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(f32));
+  Value exponent = b.create<arith::ConstantIntOp>(loc, 0x7f800000, 32);
+  auto load = [&](Value source, Value i, Value j, Type type) -> Value {
+    Value addr = s.address(source, {i, j}, s.strides(source));
+    return b.create<LoadElementOp>(loc, type, addr, zero);
+  };
+  auto widen = [&](Value value) -> Value {
+    return b.create<arith::ExtFOp>(loc, f32, value);
+  };
+  auto classify = [&](Value previous, Value value) -> Value {
+    Value bits = b.create<arith::BitcastOp>(loc, b.getI32Type(), widen(value));
+    Value field = b.create<arith::AndIOp>(loc, bits, exponent);
+    Value special = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                           field, exponent);
+    return b.create<arith::OrIOp>(loc, previous, special);
+  };
+  auto foldFlag = [&](Value end, Value initial,
+                      llvm::function_ref<Value(Value, Value)> body) {
+    return b.create<scf::ForOp>(
+        loc, s.castIndex(zero), s.castIndex(end), s.castIndex(one),
+        ValueRange{initial}, [&](OpBuilder &at, Location, Value i, ValueRange args) {
+          OpBuilder::InsertionGuard saved(b);
+          b.restoreInsertionPoint(at.saveInsertionPoint());
+          b.create<scf::YieldOp>(loc, body(s.wide(i), args.front()));
+        }).getResult(0);
+  };
+  b.create<LocalFillOp>(loc, acc, s.number(bm * bn), accZero);
+  s.loop(zero, s.number(p.shape[2]), s.number(bk), [&](Value k) {
+    Value nk = b.create<arith::MinSIOp>(loc, s.number(bk),
+        b.create<arith::SubIOp>(loc, s.number(p.shape[2]), k));
+    Value groups = s.quotient(nk, 4), baseGroup = s.quotient(k, 4);
+    b.create<LocalFillOp>(loc, lhs, s.number(bm * bk), inputZero);
+    b.create<LocalFillOp>(loc, rhs, s.number(bn * bk), inputZero);
+    s.fence(FenceScope::Compute);
+    auto members = [&](Value i, Value g, auto visit) {
+      Value r = s.add(row, i);
+      Value group = s.add(baseGroup, g);
+      Value metadata[] = {sparse.getFirst(), sparse.getSecond()};
+      for (auto [lane, indices] : llvm::enumerate(metadata)) {
+        Value position = load(indices, r, group, b.getI64Type());
+        Value at = s.add(s.mul(g, s.number(4)), position);
+        Value item = load(sparse.getLhs(), r,
+                          s.add(s.mul(group, s.number(2)), s.number(lane)), elem);
+        visit(at, item);
+      }
+    };
+    Value leftSpecial = foldFlag(nr, finite, [&](Value i, Value flag) {
+      Value dest = s.address(lhs, i, {bk});
+      return foldFlag(groups, flag, [&](Value g, Value current) {
+        members(i, g, [&](Value at, Value value) {
+          b.create<StoreElementOp>(loc, dest, at, value);
+          current = classify(current, value);
+        });
+        return current;
+      });
+    });
+    Value special = foldFlag(nc, leftSpecial, [&](Value j, Value flag) {
+      Value dest = s.address(rhs, j, {bk});
+      return foldFlag(nk, flag, [&](Value t, Value current) {
+        Value value = load(sparse.getRhs(), s.add(k, t), s.add(col, j), elem);
+        b.create<StoreElementOp>(loc, dest, t, value);
+        return classify(current, value);
+      });
+    });
+    b.create<scf::IfOp>(loc, special,
+        [&](OpBuilder &at, Location) {
+          OpBuilder::InsertionGuard saved(b);
+          b.restoreInsertionPoint(at.saveInsertionPoint());
+          // Dense zero padding would propagate NaNs from unselected positions.
+          s.loop(zero, nr, one, [&](Value i) {
+            Value dest = s.address(acc, i, {bn});
+            s.loop(zero, groups, one, [&](Value g) {
+              members(i, g, [&](Value pos, Value value) {
+                Value left = widen(value);
+                s.loop(zero, nc, one, [&](Value j) {
+                  Value src = s.address(rhs, j, {bk});
+                  Value right = widen(b.create<LoadElementOp>(loc, elem, src, pos));
+                  Value sum = b.create<LoadElementOp>(loc, f32, dest, j);
+                  Value product = b.create<arith::MulFOp>(loc, left, right);
+                  Value next = b.create<arith::AddFOp>(loc, sum, product);
+                  b.create<StoreElementOp>(loc, dest, j, next);
+                });
+              });
+            });
+          });
+          b.create<scf::YieldOp>(loc);
+        },
+        [&](OpBuilder &at, Location) {
+          OpBuilder::InsertionGuard saved(b);
+          b.restoreInsertionPoint(at.saveInsertionPoint());
+          b.create<TransferOp>(loc, filter, rhs, s.number(bk * bn), false);
+          Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, k, zero);
+          b.create<PanelContractOp>(loc, acc, lhs, rhs, filter, carry, bm, bn, bk, false);
+          s.fence(FenceScope::Compute);
+          b.create<scf::YieldOp>(loc);
+        });
   });
 }
 } // namespace
@@ -763,13 +875,14 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
      const MatrixStorage &storage, RewriterBase &b) {
   auto setup = dyn_cast<MatrixSetup>(p.fold.getRegion(0).front().front());
   bool scaled = p.dot.getName().stripDialect() == "scaled_contract";
-  if (!setup || (!scaled && !isa<iblock::MatrixContract>(&p.dot)))
+  auto sparse = dyn_cast<iblock::MatrixSparseMatrix>(&p.dot);
+  if (!setup || (!scaled && !sparse && !isa<iblock::MatrixContract>(&p.dot)))
     return success();
   if (setup->hasAttr("dsa.core_tile"))
     return materializeCooperativeMatrix(p, setup, storage, b);
   auto writeback = setup->getAttrOfType<StringAttr>("dsa.writeback");
   bool routed = p.routed();
-  if (!scaled && !routed && writeback != "pitched-dma")
+  if (!scaled && !sparse && !routed && writeback != "pitched-dma")
     return success();
   auto elem = [](Value v) { return cast<MemRefType>(v.getType()).getElementType(); };
   Value left = p.dot.getOperand(0), right = p.dot.getOperand(scaled ? 2 : 1),
@@ -793,17 +906,18 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
   bool direct = isa_and_nonnull<iblock::MatrixPublish>(publish) &&
                 (narrow || outputType.isF32()) &&
                 (routed || writeback == "pitched-dma");
-  if (!scaled && !direct)
+  if (!scaled && !sparse && !direct)
     return success();
   auto &reads = setup.getTransfers().front();
   auto lhsTransfer = reads.front().getAttrOfType<StringAttr>("dsa.transfer");
   bool packLeft = routed && lhsTransfer == "indexed-pack";
-  if (!scaled && !packLeft && lhsTransfer != (routed ? "routed-row-dma" : "pitched-dma"))
+  if (!scaled && !sparse && !packLeft &&
+      lhsTransfer != (routed ? "routed-row-dma" : "pitched-dma"))
     return success();
   auto rhsTransfer = reads.front().getNextNode()->getAttrOfType<StringAttr>("dsa.transfer");
   bool filterMajor = rhsTransfer == "filter-major-dma";
   bool packRight = routed && rhsTransfer == "indexed-pack";
-  if (!scaled && !filterMajor && !packRight && rhsTransfer != "pitched-dma")
+  if (!scaled && !sparse && !filterMajor && !packRight && rhsTransfer != "pitched-dma")
     return success();
 
   auto fn = p.fn;
@@ -851,11 +965,12 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
     coordinates[kAxis] = k;
     return s.address(view, coordinates, s.strides(view));
   };
-  int64_t ak = scaled ? 0 : p.axis("lhs_k"), ab = scaled ? -1 : p.axis("lhs_batch");
-  int64_t rk = scaled ? 0 : p.axis("rhs_k"), rb = scaled ? -1 : p.axis("rhs_batch");
+  bool dense = !scaled && !sparse;
+  int64_t ak = dense ? p.axis("lhs_k") : 0, ab = dense ? p.axis("lhs_batch") : -1;
+  int64_t rk = dense ? p.axis("rhs_k") : 0, rb = dense ? p.axis("rhs_batch") : -1;
   int64_t af = p.freeAxis(left, ak, ab), rf = p.freeAxis(right, rk, rb);
-  int64_t leftPitch = scaled ? 0 : p.stride(left, af);
-  int64_t rightPitch = scaled ? 0 : p.stride(right, filterMajor ? rf : rk);
+  int64_t leftPitch = dense ? p.stride(left, af) : 0;
+  int64_t rightPitch = dense ? p.stride(right, filterMajor ? rf : rk) : 0;
   auto validPitch = [](int64_t pitch) { return pitch >= 0 && pitch <= INT32_MAX / 2; };
   bool async = !packLeft && !packRight && validPitch(leftPitch) && validPitch(rightPitch);
   auto load = [&](Value dst, Value src, Value width, int64_t dp, int64_t sp,
@@ -977,11 +1092,14 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
       return fallback;
     };
     Value fallback = noFallback;
-    if (scaled) {
-      accumulateScaledPanels(s, p, encoding.getLayout(), acc, row, col, nr, nc);
+    if (scaled || sparse) {
+      if (sparse)
+        accumulateSparsePanels(s, p, sparse, acc, row, col, nr, nc);
+      else
+        accumulateScaledPanels(s, p, encoding.getLayout(), acc, row, col, nr, nc);
       if (!direct) {
         s.fence(FenceScope::Compute);
-        publishScaledTile(s, p, acc, out, row, col, nr, nc);
+        publishScalarTile(s, p, acc, out, row, col, nr, nc);
         return;
       }
     } else {
