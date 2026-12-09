@@ -3,8 +3,11 @@ __mlu_func__ void reserve_tickets(int *counter, const int *keys, int *counts,
                                   int pitch, int bins, bool replay) {
   __bang_write_value(counts, bins, 0);
   for (int r = 0; r < rows; ++r)
-    for (int k = 0; k < cols; ++k)
-      ++counts[keys[r * pitch + k]];
+    for (int k = 0; k < cols; ++k) {
+      unsigned key = keys[r * pitch + k];
+      if (replay || key < (unsigned)bins)
+        ++counts[key];
+    }
   for (int lo = 0; lo < bins;) {
     if (!counts[lo]) {
       ++lo;
