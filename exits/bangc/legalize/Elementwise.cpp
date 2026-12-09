@@ -235,6 +235,36 @@ private:
   const TargetProfile &profile;
 };
 
+struct LocalMinimum : OpConversionPattern<LocalApplyOp> {
+  LocalMinimum(TypeConverter &converter, MLIRContext *context, const TargetProfile &profile)
+      : OpConversionPattern(converter, context, 2), profile(profile) {}
+
+  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (!isa_and_nonnull<arith::MinimumFOp>(singleScalar(op)) || !args.getScratch())
+      return failure();
+    auto inputs = args.getInputs();
+    Value panel = inputs[0], bound = inputs[1];
+    if (!isa<MemRefType>(panel.getType()))
+      std::swap(panel, bound);
+    if (!isa<MemRefType>(panel.getType()) || !elementType(panel).isF32() ||
+        !bound.getType().isF32() || !elementType(args.getOutput()).isF32())
+      return failure();
+    constexpr StringLiteral impl = "exits/bangc::ieee-vec-min";
+    if (auto error = profile.checkImplementation(impl))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    auto minimum = b.create<VecMinScalarOp>(op.getLoc(), args.getOutput(),
+        args.getScratch(), panel, bound, args.getLive(), args.getLanes());
+    minimum->setAttr("ci.implementation", b.getStringAttr(impl));
+    bindPatternRuntimeSource(b, *op, profile, impl);
+    b.eraseOp(op);
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+
 struct LocalLog : OpConversionPattern<LocalApplyOp> {
   LocalLog(TypeConverter &converter, MLIRContext *context,
            const TargetProfile &profile)
@@ -567,6 +597,58 @@ struct ScalarRsqrt : OpConversionPattern<math::RsqrtOp> {
     return success();
   }
 };
+
+using intentdsl::dsa::PeriodicScaleOp;
+
+struct NativePeriodicScale : OpConversionPattern<PeriodicScaleOp> {
+  NativePeriodicScale(TypeConverter &converter, MLIRContext *context,
+                      const TargetProfile &profile)
+      : OpConversionPattern(converter, context, 2), profile(profile) {}
+
+  LogicalResult matchAndRewrite(PeriodicScaleOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto count = getConstantIntValue(args.getElements());
+    auto period = getConstantIntValue(args.getPeriod());
+    if (!count || !period || *period <= 0 || *period % 64 || *count % *period)
+      return b.notifyMatchFailure(op, "requires complete hardware cycles");
+    constexpr StringLiteral impl = "exits/bangc::cycle-mul";
+    if (auto error = profile.checkImplementation(impl))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    auto scale = b.create<CycleMulOp>(op.getLoc(), args.getOutput(), args.getInput(),
+                                     args.getScales(), args.getElements(), args.getPeriod());
+    scale->setAttr("ci.implementation", b.getStringAttr(impl));
+    bindPatternRuntimeSource(b, *op, profile, impl);
+    b.eraseOp(op);
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+
+struct ScalarPeriodicScale : OpConversionPattern<PeriodicScaleOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(PeriodicScaleOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto loc = op.getLoc();
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value count = b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getElements());
+    b.create<scf::ForOp>(loc, zero, count, one, ValueRange{},
+        [&](OpBuilder &at, Location, Value iv, ValueRange) {
+          Value i = at.create<arith::IndexCastOp>(loc, at.getI64Type(), iv);
+          Value lane = at.create<arith::RemUIOp>(loc, i, args.getPeriod());
+          Value a = at.create<LoadScalarOp>(loc, at.getF32Type(), args.getInput(), i);
+          Value scale = at.create<LoadScalarOp>(loc, at.getF32Type(), args.getScales(), lane);
+          Value product = at.create<arith::MulFOp>(loc, a, scale);
+          at.create<StoreScalarOp>(loc, args.getOutput(), i, product);
+          at.create<scf::YieldOp>(loc);
+        });
+    b.eraseOp(op);
+    return success();
+  }
+};
 } // namespace
 
 Value emitSignedFloorDiv(OpBuilder &b, Location loc, Value lhs, Value rhs) {
@@ -586,6 +668,26 @@ Value emitSignedFloorDiv(OpBuilder &b, Location loc, Value lhs, Value rhs) {
 }
 
 void localApplyPatterns(Unit &u, DialectGate &gate) {
+  std::string periodic = PeriodicScaleOp::getOperationName().str();
+  gate.illegalOps.insert(periodic);
+  u.patterns.push_back(
+      {{"local-periodic-scale", "bangc@callable", PatternKind::Conversion,
+        {periodic}, [](RewritePatternSet &patterns, TypeConverter *converter,
+                       const TargetProfile &profile) {
+          patterns.add<NativePeriodicScale>(*converter, patterns.getContext(), profile);
+        }, true, {}, [](DialectRegistry &r) {
+          r.insert<BangcSrcDialect, arith::ArithDialect>();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.patterns.push_back(
+      {{"local-periodic-scale-scalar", "bangc@callable", PatternKind::Conversion,
+        {periodic}, [](RewritePatternSet &patterns, TypeConverter *converter,
+                       const TargetProfile &) {
+          patterns.add<ScalarPeriodicScale>(*converter, patterns.getContext());
+        }, true, {}, [](DialectRegistry &r) {
+          r.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
+        }},
+       COMPILERINFRA_SOURCE});
   const auto root = LocalApplyOp::getOperationName().str();
   gate.illegalOps.insert(root);
   const auto floorDiv = arith::FloorDivSIOp::getOperationName().str();
@@ -595,6 +697,17 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
   // CNCC 4.7.2/mtp_372 accepts __bang_rsqrt for NRAM vectors, but
   // its scalar <math.h> declares sqrtf and has no rsqrtf. ScalarMath's
   // rsqrt expands to 1.0f / sqrtf(x).
+  u.patterns.push_back(
+      {{"local-ieee-minimum", "bangc@callable", PatternKind::Conversion,
+        {root, arith::MinimumFOp::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const TargetProfile &profile) {
+          patterns.add<LocalMinimum>(*converter, patterns.getContext(), profile);
+        }, true, {},
+        [](mlir::DialectRegistry &registry) {
+          registry.insert<BangcSrcDialect, arith::ArithDialect>();
+        }},
+       COMPILERINFRA_SOURCE});
   u.patterns.push_back(
       {{"scalar-rsqrt", "bangc@callable", PatternKind::Conversion, {rsqrt},
         [](RewritePatternSet &patterns, TypeConverter *converter,

@@ -124,6 +124,8 @@ struct ScalarMath : OpConversionPattern<Math> {
     StringRef intrinsic = Math::getOperationName().split('.').second;
     if constexpr (std::is_same_v<Math, math::AbsFOp>)
       intrinsic = "fabs";
+    if constexpr (std::is_same_v<Math, arith::MinimumFOp>)
+      intrinsic = "min_ieee";
     b.replaceOpWithNewOp<ScalarMathOp>(op, op.getType(), args.getOperands(),
                                       b.getStringAttr(intrinsic));
     return success();
@@ -233,9 +235,11 @@ void scalarOwnerPatterns(Unit &unit, DialectGate &gate) {
                           {OrderedOwnerAtomic::getOperationName().str()});
   contribute<ScalarMath<math::SqrtOp>, ScalarMath<math::ExpOp>,
              ScalarMath<math::Exp2Op>, ScalarMath<math::LogOp>,
-             ScalarMath<math::AbsFOp>, ScalarMath<math::FloorOp>>(
+             ScalarMath<math::AbsFOp>, ScalarMath<math::FloorOp>,
+             ScalarMath<arith::MinimumFOp>>(
       unit, gate, "owner-scalar-math",
-      {"math.sqrt", "math.exp", "math.exp2", "math.log", "math.absf", "math.floor"});
+      {"math.sqrt", "math.exp", "math.exp2", "math.log", "math.absf", "math.floor",
+       "arith.minimumf"});
   auto cmp = arith::CmpIOp::getOperationName().str();
   gate.dynamicOps.emplace(cmp, [](Operation *op, const TargetProfile &) {
     return !requiresWordCompare(cast<arith::CmpIOp>(op));

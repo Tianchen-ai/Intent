@@ -189,19 +189,14 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
       priv("partial", f32, m * n);
   }
   if (window) {
-    for (unsigned i : {2u, 3u}) {
-      auto view = p.dot.getOperand(i);
-      flag("linear_window_" + std::to_string(p.slot(view)),
-           p.stride(view, 3) == 1);
-    }
-    priv("mapped", f32, k * n);
-    priv("steps", f32, k);
-    priv("prefix", f32, k);
-    priv("scales", f32, k);
-    priv("exp_scratch", f32, std::max<int64_t>(k, 64));
     auto &rhs = *setup.getRegion(0).front().front().getNextNode();
     if (rhs.getAttrOfType<StringAttr>("dsa.transfer") ==
         "mapped-filter-major-dma") {
+      priv("mapped", f32, k * n);
+      priv("steps", f32, k);
+      priv("prefix", f32, k);
+      priv("scales", f32, k);
+      priv("exp_scratch", f32, std::max<int64_t>(k, 64));
       auto &map = p.dot.getRegion(0).front();
       auto stop = kir::rowScale(p.dot);
       DenseSet<Value> vectors{map.getArgument(1), map.getArgument(2)};

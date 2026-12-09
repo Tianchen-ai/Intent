@@ -75,6 +75,17 @@ LogicalResult Int8PanelContractOp::verify() {
   return success();
 }
 
+LogicalResult PeriodicScaleOp::verify() {
+  for (Value buffer : {getOutput(), getInput(), getScales()})
+    if (!hasScheduledMemorySpace(buffer, 1) ||
+        !cast<MemRefType>(buffer.getType()).getElementType().isF32())
+      return emitOpError("requires private f32 panels");
+  auto period = getConstantIntValue(getPeriod());
+  if (period && *period <= 0)
+    return emitOpError("requires a positive period");
+  return success();
+}
+
 LogicalResult PanelReduceOp::verify() {
   for (Value buffer : {getOutput(), getScratch(), getInput()})
     if (!hasScheduledMemorySpace(buffer, 1) ||

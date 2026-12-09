@@ -239,6 +239,14 @@ def TransposePanelOp : Inst<"transpose_panel",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output, Arg<AnyMemRef, "", [MemRead]>:$input,
          I64:$rows, I64:$columns), (outs)>;
 
+def PeriodicScaleOp : Inst<"periodic_scale",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
+         Arg<AnyMemRef, "", [MemRead]>:$input,
+         Arg<AnyMemRef, "", [MemRead]>:$scales,
+         I64:$elements, I64:$period), (outs)> {
+  let hasVerifier = 1;
+}
+
 // Sum the live rows of a dense row-major f32 panel into its columns.
 def ColumnSumOp : Inst<"column_sum",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
