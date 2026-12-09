@@ -1755,8 +1755,233 @@ struct Mxfp4Panels {
   }
 };
 
-LogicalResult materializePrivateMxfp4(block::MatrixAccess &p, MatrixSetup setup,
-                                      RewriterBase &b) {
+void placeCooperativeMxfp4(Mxfp4Panels &q, MatrixSetup setup,
+                           const MatrixStorage &storage) {
+  auto &s = q.s;
+  auto &p = q.p;
+  auto &b = s.b;
+  auto loc = s.loc;
+  auto i64 = b.getI64Type();
+  const auto &grid = storage.coreGrid;
+  int64_t cores = storage.coresPerCluster, bm = p.tile[0], bn = p.tile[1];
+  int64_t coreRows = bm / grid.rows, coreCols = bn / grid.columns;
+  int64_t stageRows = coreRows / grid.leftStages, bankCols = grid.filterColumns;
+  int64_t banks = coreCols / bankCols, decodeRows = bm / cores;
+  int64_t decodeBanks = bn / cores / bankCols;
+  int64_t groups = p.shape[2] / q.format.blockElements;
+  int64_t cols = q.extent("column_tiles");
+  int64_t aPitch = q.extent("reduction_pitch");
+  bool resident = setup->getAttrOfType<IntegerAttr>("dsa.resident_groups").getInt() != 0;
+  Value packedA = s.buffer("resident_left"), packedB = s.buffer("resident_right");
+  Value scaleA = s.buffer("resident_left_scales"), scaleB = s.buffer("resident_right_scales");
+  Value lhs = s.buffer("shared_left"), rhs = s.buffer("shared_right");
+  Value flag = s.buffer("shared_flag");
+  Value active[] = {s.buffer("left"), s.buffer("left", 1)};
+  SmallVector<Value> accum, filters;
+  for (int64_t bank = 0; bank < banks; ++bank) {
+    accum.push_back(s.buffer("accumulators", bank));
+    filters.push_back(s.buffer("filters", bank));
+  }
+  auto worker = b.create<ClusterRangeOp>(loc, i64, i64, i64, i64, b.getI1Type());
+  Value yes = b.create<arith::ConstantIntOp>(loc, 1, 1);
+  Value compute = b.create<arith::XOrIOp>(loc, worker.getMemoryCore(), yes);
+  Value core = b.create<arith::AndIOp>(loc, worker.getCore(), s.number(cores - 1));
+  auto remain = [&](Value index, int64_t amount) {
+    return b.create<arith::RemSIOp>(loc, index, s.number(amount)).getResult();
+  };
+  Value coreRow = s.mul(s.quotient(core, grid.columns), s.number(coreRows));
+  Value coreCol = s.mul(remain(core, grid.columns), s.number(coreCols));
+  Value partRow = s.mul(core, s.number(decodeRows));
+  Value partCol = s.mul(core, s.number(decodeBanks * bankCols));
+  Value halfZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF16Type()));
+  Value accZero = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0));
+  bool fullRows = p.shape[0] % bm == 0, fullCols = p.shape[1] % bn == 0;
+  auto liveRows = [&](Value row, int64_t count) {
+    return fullRows ? s.number(count) : q.bound(p.shape[0], row, count);
+  };
+  auto liveCols = [&](Value col, int64_t count) {
+    return fullCols ? s.number(count) : q.bound(p.shape[1], col, count);
+  };
+  auto localStageLeft = [&](Value row, Value nr, Value g) {
+    if (!resident) {
+      q.stageLeft(row, nr, g);
+      return;
+    }
+    Value r = remain(row, bm);
+    Value record = s.mul(g, s.number(q.format.recordBytes));
+    q.rectangle(q.left, s.address(packedA, {r, record}, {aPitch, 1}), "stage_left");
+    q.rectangle(q.sa, s.address(scaleA, {r, g}, {groups, 1}), "stage_left_scales");
+  };
+  auto localStageRight = [&](Value col, Value nc, Value g) -> Value {
+    if (!resident)
+      return q.stageRight(col, nc, g, bankCols);
+    Value c = remain(col, bn);
+    Value record = s.mul(g, s.number(q.format.recordBytes));
+    q.rectangle(q.right, s.address(packedB, {record, c}, {bn, 1}), "stage_right");
+    q.rectangle(q.sb, s.address(scaleB, {g, c}, {bn, 1}), "stage_right_scales");
+    return yes;
+  };
+  q.branch(compute, [&] {
+    if (q.depth != q.lanes) {
+      b.create<LocalFillOp>(loc, active[0], s.number(decodeRows * q.depth), halfZero);
+      s.fence(FenceScope::Compute);
+      for (Value panel : {lhs, rhs})
+        q.copy(s.address(panel, partRow, {q.depth}), active[0], decodeRows * q.depth);
+    }
+    q.init();
+  });
+  s.loop(worker.getId(), worker.getLimit(), worker.getStride(), [&](Value job) {
+    Value rIndex = s.quotient(job, cols);
+    Value shifted = cols > 1 ? s.add(job, rIndex) : job;
+    Value row = s.mul(rIndex, s.number(bm));
+    Value col = s.mul(remain(shifted, cols), s.number(bn));
+    if (resident) {
+      q.branch(worker.getMemoryCore(), [&] {
+        q.rectangle(packedA, q.external(p.dot.getOperand(0), {row, q.zero, q.zero}),
+                    "fetch_left");
+        q.rectangle(scaleA, q.external(p.dot.getOperand(1), {row, q.zero}),
+                    "fetch_left_scales");
+        q.rectangle(packedB, q.external(p.dot.getOperand(2), {q.zero, q.zero, col}),
+                    "fetch_right");
+        q.rectangle(scaleB, q.external(q.rightScale.view, {q.zero, col}),
+                    "fetch_right_scales");
+      });
+      s.fence(FenceScope::Cluster);
+    }
+    q.branch(compute, [&] {
+      for (Value bank : accum)
+        b.create<LocalFillOp>(loc, bank, s.number(coreRows * bankCols), accZero);
+      s.fence(FenceScope::Compute);
+    });
+    s.loop(q.zero, s.number(groups), s.number(q.groups), [&](Value g) {
+      q.branch(compute, [&] {
+        auto decode = [&](Value dest, Value packed, Value scales, Value live,
+                          int64_t rows, bool columns, llvm::function_ref<Value()> stage) {
+          auto present = [&] {
+            Value groupScales = stage();
+            s.fence(FenceScope::Transfer);
+            Value ok = q.normal(scales, live, scales, live);
+            q.branch(ok, [&] {
+              q.decode(dest, packed, scales, live, rows, q.lanes, columns, groupScales);
+            });
+            return ok;
+          };
+          if (getConstantIntValue(live).value_or(0) > 0)
+            return present();
+          return q.choose(q.positive(live), present, [&] {
+            b.create<LocalFillOp>(loc, dest, s.number(rows * q.lanes), halfZero);
+            return yes;
+          });
+        };
+        Value r = s.add(row, partRow);
+        Value nr = liveRows(r, decodeRows);
+        Value ok = decode(active[0], q.left, q.sa, nr, decodeRows, false, [&] {
+          localStageLeft(r, nr, g);
+          return q.no;
+        });
+        for (int64_t part = 0; part < decodeBanks; ++part) {
+          Value c = s.add(s.add(col, partCol), s.number(part * bankCols));
+          Value nc = liveCols(c, bankCols);
+          Value out = s.address(active[1], s.number(part * bankCols), {q.lanes});
+          Value valid = decode(out, q.right, q.sb, nc, bankCols, true,
+                               [&] { return localStageRight(c, nc, g); });
+          ok = b.create<arith::AndIOp>(loc, ok, valid);
+        }
+        s.fence(FenceScope::Compute);
+        Value bit = b.create<arith::ExtUIOp>(loc, b.getI32Type(), ok);
+        b.create<StoreElementOp>(loc, flag, core, bit);
+        q.branch(ok, [&] {
+          s.transfer(s.address(lhs, partRow, {q.depth}), active[0], s.number(q.lanes),
+                     q.depth, q.lanes, s.number(decodeRows));
+          s.transfer(s.address(rhs, partCol, {q.depth}), active[1], s.number(q.lanes),
+                     q.depth, q.lanes, s.number(decodeBanks * bankCols));
+          s.fence(FenceScope::All);
+        });
+      });
+      s.fence(FenceScope::Cluster);
+      q.branch(compute, [&] {
+        Value keep = q.i32(1);
+        for (int64_t peer = 0; peer < cores; ++peer) {
+          Value bit = b.create<LoadElementOp>(loc, b.getI32Type(), flag, s.number(peer));
+          keep = b.create<arith::AndIOp>(loc, keep, bit);
+        }
+        Value normal = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, keep, q.i32(0));
+        b.create<scf::IfOp>(loc, normal,
+            [&](OpBuilder &at, Location) {
+              OpBuilder::InsertionGuard saved(b);
+              b.restoreInsertionPoint(at.saveInsertionPoint());
+              Value a = s.address(lhs, coreRow, {q.depth});
+              Value r = s.address(rhs, coreCol, {q.depth});
+              auto packed = [&](int64_t bank) { return s.address(r, s.number(bank * bankCols), {q.depth}); };
+              q.copy(active[0], a, stageRows * q.depth, true);
+              q.copy(filters.front(), packed(0), bankCols * q.depth, true);
+              s.fence(FenceScope::SharedRead);
+              s.fence(FenceScope::SharedWeights);
+              q.copy(active[1], s.address(a, s.number(stageRows), {q.depth}),
+                     stageRows * q.depth, true);
+              Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, g, q.zero);
+              for (int64_t bank = 0; bank < banks; ++bank) {
+                if (bank + 1 < banks)
+                  q.copy(filters[bank + 1], packed(bank + 1), bankCols * q.depth, true);
+                b.create<PanelContractOp>(loc, accum[bank], active[0], packed(bank), filters[bank],
+                    carry, stageRows, bankCols, q.depth, false);
+                if (bank + 1 < banks)
+                  s.fence(FenceScope::SharedWeights);
+              }
+              s.fence(FenceScope::SharedRead);
+              for (int64_t bank = 0; bank < banks; ++bank) {
+                Value out = s.address(accum[bank], s.number(stageRows), {bankCols});
+                b.create<PanelContractOp>(loc, out, active[1], packed(bank), filters[bank],
+                    carry, stageRows, bankCols, q.depth, false);
+              }
+              s.fence(FenceScope::Compute);
+              b.create<scf::YieldOp>(loc);
+            },
+            [&](OpBuilder &at, Location) {
+              OpBuilder::InsertionGuard saved(b);
+              b.restoreInsertionPoint(at.saveInsertionPoint());
+              for (int64_t stage = 0; stage < grid.leftStages; ++stage) {
+                Value r = s.add(s.add(row, coreRow), s.number(stage * stageRows));
+                Value nr = liveRows(r, stageRows);
+                q.branch(q.positive(nr), [&] {
+                  localStageLeft(r, nr, g);
+                  s.fence(FenceScope::Transfer);
+                  for (int64_t bank = 0; bank < banks; ++bank) {
+                    Value c = s.add(s.add(col, coreCol), s.number(bank * bankCols));
+                    Value nc = liveCols(c, bankCols);
+                    q.branch(q.positive(nc), [&] {
+                      Value groupScales = localStageRight(c, nc, g);
+                      s.fence(FenceScope::Transfer);
+                      Value out = s.address(accum[bank], s.number(stage * stageRows), {bankCols});
+                      q.accumulateWide(out, nr, nc, bankCols, groupScales);
+                    });
+                  }
+                });
+              }
+              b.create<scf::YieldOp>(loc);
+            });
+      });
+      s.fence(FenceScope::Cluster);
+    });
+    q.branch(compute, [&] {
+      Value r = s.add(row, coreRow);
+      Value nr = liveRows(r, coreRows);
+      q.branch(q.positive(nr), [&] {
+        for (int64_t bank = 0; bank < banks; ++bank) {
+          Value c = s.add(s.add(col, coreCol), s.number(bank * bankCols));
+          Value nc = liveCols(c, bankCols);
+          q.branch(q.positive(nc), [&] {
+            q.publish(setup, accum[bank], r, c, nr, nc, coreRows, bankCols);
+          });
+        }
+      });
+    });
+    s.fence(FenceScope::Cluster);
+  });
+}
+
+LogicalResult materializeMxfp4(block::MatrixAccess &p, MatrixSetup setup,
+                               const MatrixStorage &storage, RewriterBase &b) {
   auto *spec = kir::quantFormatSpec(p.dot);
   if (!spec || spec->valueCode != kir::QuantValueCode::Fp4E2M1 ||
       spec->scaleCode != kir::QuantScaleCode::E8M0 ||
@@ -1766,14 +1991,31 @@ LogicalResult materializePrivateMxfp4(block::MatrixAccess &p, MatrixSetup setup,
   auto loc = p.dot.getLoc();
   auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.storage_layout");
   b.setInsertionPoint(&p.domain);
+  bool cooperative = setup->hasAttr("dsa.core_tile");
+  if (cooperative) {
+    const auto &grid = storage.coreGrid;
+    int64_t cores = storage.coresPerCluster;
+    int64_t stageRows = p.tile[0] / grid.rows / grid.leftStages;
+    if (grid.leftStages != 2 || !llvm::isPowerOf2_64(cores) ||
+        p.tile[0] % cores != 0 || p.tile[0] / cores > stageRows ||
+        p.tile[1] % (cores * grid.filterColumns) != 0 ||
+        p.tile[1] / cores > stageRows)
+      return setup.emitOpError("unsupported cooperative MXFP4 decode partition");
+  }
   auto launch = b.create<MatrixLaunchOp>(loc, p.tile, p.shape,
       layout.getAs<IntegerAttr>("launch_tiles"), setup.getParticipantsAttr(),
-      setup.getScratchBytesAttr(), b.getStringAttr(kir::getDenormalFpMath(&p.dot)), UnitAttr{});
+      setup.getScratchBytesAttr(), b.getStringAttr(kir::getDenormalFpMath(&p.dot)),
+      cooperative ? b.getUnitAttr() : UnitAttr{});
   b.createBlock(&launch.getBody());
   ProductSchedule s{b, fn, loc, fn->getAttrOfType<DictionaryAttr>("dsa.buffers"),
                     {}, launch.getBody().front()};
   int64_t groups = setup->getAttrOfType<IntegerAttr>("dsa.groups_per_panel").getInt();
   Mxfp4Panels q{s, p, *spec, kir::RightScale(p.dot), layout, groups};
+  if (cooperative) {
+    placeCooperativeMxfp4(q, setup, storage);
+    b.eraseOp(&p.domain);
+    return success();
+  }
   q.init();
   Value acc = s.buffer("accumulators"), lhs = s.buffer("left_half");
   Value rhs = s.buffer("decode_transposed"), filter = s.buffer("decode_filter");
@@ -1829,8 +2071,8 @@ LogicalResult materializePrivateMxfp4(block::MatrixAccess &p, MatrixSetup setup,
 LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
      const MatrixStorage &storage, RewriterBase &b) {
   auto setup = dyn_cast<MatrixSetup>(p.fold.getRegion(0).front().front());
-  if (setup && !setup->hasAttr("dsa.core_tile") && isa<iblock::MatrixQuantContract>(&p.dot))
-    return materializePrivateMxfp4(p, setup, b);
+  if (setup && isa<iblock::MatrixQuantContract>(&p.dot))
+    return materializeMxfp4(p, setup, storage, b);
   if (setup)
     if (auto window = dyn_cast<iblock::MatrixWindowContract>(&p.dot))
       return materializeWindowMatrix(p, setup, window, b);

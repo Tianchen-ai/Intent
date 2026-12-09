@@ -34,8 +34,6 @@ mlir::LogicalResult verifyScfCarryIds(mlir::ModuleOp);
 mlir::LogicalResult lowerLibraryToCallable(mlir::ModuleOp);
 mlir::LogicalResult verifyCallableRows(mlir::ModuleOp,
                                        const compilerinfra::TargetProfile &);
-mlir::LogicalResult lowerMatrixToCallable(mlir::ModuleOp,
-                                          const compilerinfra::TargetProfile &);
 mlir::LogicalResult verifyCallableMatrix(mlir::ModuleOp,
                                          const compilerinfra::TargetProfile &);
 mlir::LogicalResult verifyCallableOrdered(mlir::ModuleOp,

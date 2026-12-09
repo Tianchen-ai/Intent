@@ -1,12 +1,12 @@
 #include "../capabilities/VectorMath.h"
 #include "intentdsl/levels/storage/dsa/Dialect.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
-#include "Matrix.h"
 #include "Rows.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/DotSemantics.h"
 #include "intentdsl/levels/algorithm/kir/ir/Segment.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "intentdsl/levels/storage/dsa/ir/Matrix.h"
 #include "intentdsl/levels/storage/dsa/ir/Supply.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -21,9 +21,7 @@ namespace {
 struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Legalize)
   unsigned phase;
-  compilerinfra::TargetProfile target;
-  Legalize(unsigned step, const compilerinfra::TargetProfile &p)
-      : phase(step), target(p) {}
+  explicit Legalize(unsigned step) : phase(step) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<intentdsl::bangc_src::BangcSrcDialect, intentdsl::dsa::SupplyDialect,
                     scf::SCFDialect, arith::ArithDialect>();
@@ -41,15 +39,6 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
     if (intentdsl::dsa::hasMatrixLaunch(f) || intentdsl::dsa::hasOwnerSchedule(f)) {
       if (phase == 2)
         stampScfCarryIds(getOperation());
-      return;
-    }
-    if(intentdsl::kir::matrixDomain(f)){
-      if (phase == 2) {
-        if (failed(lowerMatrixToCallable(getOperation(), target)))
-          signalPassFailure();
-        return;
-      }
-      if(failed(bindMatrix(f,phase,true,target)))signalPassFailure();
       return;
     }
     Builder b(&getContext());
@@ -99,7 +88,6 @@ LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
     return failure();
   if (failed(intentdsl::dsa::verifyProgram(m, p, true)))
     return failure();
-  if(intentdsl::kir::matrixDomain(fn))return bindMatrix(fn,stage,false,p);
   if (intentdsl::kir::orderedOwners(fn) || intentdsl::dsa::hasOwnerSchedule(fn) ||
       intentdsl::dsa::hasMatrixLaunch(fn))
     return success();
@@ -270,12 +258,12 @@ void bind(Unit &u) {
   for (StringRef name : {"bound", "legal", "callable"}) {
     u.boundaries.push_back(
         {{name.str(),
-          [stage](OpPassManager &pm, const TargetProfile &p) {
+          [stage](OpPassManager &pm, const TargetProfile &) {
             if (stage == 1)
               intentdsl::kir::legalizeElementwise(pm, intentdsl::kir::MathTarget::BangC);
             if (stage == 2)
               intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::BangC);
-            pm.addPass(std::make_unique<Legalize>(stage, p));
+            pm.addPass(std::make_unique<Legalize>(stage));
             if (stage == 2) legalizeAddressing(pm);
             return llvm::Error::success();
           },
