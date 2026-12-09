@@ -398,7 +398,8 @@ def MojoOwnerBrgemmPlan : RowInst<"owner_brgemm_plan"> {
 }
 def MojoCOwnerCall : RowInst<"c_owner_call"> {
   let arguments=(ins I64Attr:$arity, OptionalAttr<I64Attr>:$private_slot,
-                     BoolAttr:$cyclic, I64Attr:$count, I64Attr:$grain);
+                     BoolAttr:$cyclic, I64Attr:$count, I64Attr:$grain,
+                     OptionalAttr<UnitAttr>:$direct);
 }
 
 // Terminal row operations

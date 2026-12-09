@@ -2403,9 +2403,10 @@ TerminalPrinter mojoMatrixPrinter() {
                int64_t count = view.attrOfType<IntegerAttr>("count").getInt();
                int64_t grain = view.attrOfType<IntegerAttr>("grain").getInt();
                bool cyclic = view.attrOfType<BoolAttr>("cyclic").getValue();
-               std::string loExpr =
+               bool direct = bool(view.attrOfType<UnitAttr>("direct"));
+               std::string loExpr = direct ? "0LL" :
                    cyclic ? ("ch*" + std::to_string(grain) + "LL") : "lo";
-               std::string hiExpr =
+               std::string hiExpr = direct ? std::to_string(count) + "LL" :
                    "(" + std::to_string(count) + "LL-" + loExpr + "<" +
                    std::to_string(grain) + "LL?" + std::to_string(count) +
                    "LL:" + loExpr + "+" + std::to_string(grain) + "LL)";

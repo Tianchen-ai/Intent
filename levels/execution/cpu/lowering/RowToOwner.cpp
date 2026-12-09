@@ -592,10 +592,38 @@ void preferContiguousOutputOwners(OrderedOwnerSpace space, const CallFacts &fact
   space->setAttr(CpuRows::projectionAttr, builder.getI64IntegerAttr(*columns));
 }
 
-// Keep one cache-resident merge together so that its independent columns can
-// share registers without dispatching a separate OpenMP team.
+// The calibration measures launch, join and bandwidth for the bound team.
+// Estimate the cost of adding workers to the serial SIMD sweep.
+bool preferSerialColumnFold(const compilerinfra::TargetProfile &profile,
+                            const RowMachine &machine, double bytes,
+                            int64_t packets) {
+  if (machine.workers <= 1 || packets <= 1)
+    return true;
+  auto rate = [&](StringRef name, StringRef unit) -> std::optional<double> {
+    auto *fact = profile.services.facts.find(name);
+    if (!fact || fact->unit != unit)
+      return std::nullopt;
+    auto value = fact->value.getAsNumber();
+    return value && *value > 0 ? value : std::nullopt;
+  };
+  auto launch = rate("launch", "ns"), join = rate("sync", "ns");
+  auto bandwidth = rate("read_1_private_bw", "B/ns");
+  if (!launch || !join || !bandwidth)
+    return false;
+  double workerOverhead = (*launch + *join) / (machine.workers - 1);
+  double serialWork = bytes * machine.workers / *bandwidth;
+  for (int64_t workers = 2; workers <= std::min(machine.workers, packets);
+       ++workers) {
+    double work = serialWork * llvm::divideCeil(packets, workers) / packets;
+    if (work + (workers - 1) * workerOverhead < serialWork)
+      return false;
+  }
+  return true;
+}
+
 void keepSmallColumnFoldTogether(OrderedOwnerSpace space, const CallFacts &facts,
-                                 const RowMachine &machine) {
+                                 const RowMachine &machine,
+                                 const compilerinfra::TargetProfile &profile) {
   Block &owner = space.getBody().front();
   auto folds = owner.getOps<scf::ForOp>();
   auto stores = owner.getOps<memref::StoreOp>();
@@ -634,9 +662,11 @@ void keepSmallColumnFoldTogether(OrderedOwnerSpace space, const CallFacts &facts
       inStrides->back().getAsInteger() != 1 ||
       !outStrides || outStrides->size() != 1 ||
       outStrides->front().getAsInteger() != 1 || !rows || *rows <= 0 ||
-      !columns || *columns <= 0 || lanes < 4 || *columns % lanes ||
-      double(*columns) * (double(*rows) + 1) * sizeof(int32_t) >
-          machine.l1CacheBytes / 2.)
+      !columns || *columns <= 0 || lanes < 4 || *columns % lanes)
+    return;
+  double bytes = double(*columns) * (double(*rows) + 1) * sizeof(int32_t);
+  if (bytes > machine.l1CacheBytes / 2. ||
+      !preferSerialColumnFold(profile, machine, bytes, *columns / lanes))
     return;
   if (llvm::any_of(owner.getArgument(0).getUsers(), [&](Operation *op) {
         return op != load.getOperation() && op != store.getOperation();
@@ -659,10 +689,11 @@ void keepSmallColumnFoldTogether(OrderedOwnerSpace space, const CallFacts &facts
 
 struct ConvertRows : PassWrapper<ConvertRows, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertRows)
-  ConvertRows(const CallFacts &facts, const RowMachine *machine)
-      : facts(facts), machine(machine) {}
+  ConvertRows(const CallFacts &facts, const RowMachine *machine,
+              const compilerinfra::TargetProfile &profile)
+      : facts(facts), machine(machine), profile(profile) {}
   explicit ConvertRows(const ConvertRows &other)
-      : facts(other.facts), machine(other.machine) {}
+      : facts(other.facts), machine(other.machine), profile(other.profile) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<CpuDialect, arith::ArithDialect, math::MathDialect,
                     memref::MemRefDialect, scf::SCFDialect, tensor::TensorDialect>();
@@ -738,16 +769,18 @@ struct ConvertRows : PassWrapper<ConvertRows, OperationPass<func::FuncOp>> {
       return signalPassFailure();
     preferContiguousOutputOwners(space, facts);
     if (machine)
-      keepSmallColumnFoldTogether(space, facts, *machine);
+      keepSmallColumnFoldTogether(space, facts, *machine, profile);
   }
   const CallFacts &facts;
   const RowMachine *machine;
+  const compilerinfra::TargetProfile &profile;
 };
 } // namespace
 
 void addRowToOwnerPass(OpPassManager &pm, const compilerinfra::TargetProfile &profile) {
   if (auto *facts = profile.services.get<CallFacts>())
     pm.addNestedPass<func::FuncOp>(
-        std::make_unique<ConvertRows>(*facts, profile.services.get<RowMachine>()));
+        std::make_unique<ConvertRows>(*facts, profile.services.get<RowMachine>(),
+                                      profile));
 }
 } // namespace intentdsl::cpu

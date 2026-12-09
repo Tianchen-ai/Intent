@@ -3403,20 +3403,21 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn, int64_t vectorBits,
     if (checkFinite)
       pack->setAttr("check_finite", b.getUnitAttr());
   }
-  auto *ompFor = makeOp(
+  bool direct = !brg && !privateColumns && owners > 0 && owners <= grain;
+  auto *ompFor = direct ? nullptr : makeOp(
       b, loc, "c_omp_for", {}, {},
       {b.getNamedAttr("count", b.getI64IntegerAttr(owners)),
        b.getNamedAttr("grain", b.getI64IntegerAttr(grain)),
        b.getNamedAttr("cyclic", b.getBoolAttr(useCyclic))},
       1);
-  makeOp(b, loc, "end");
-
-  Block &ompBb = ompFor->getRegion(0).emplaceBlock();
-  if (privateColumns)
-    ompFor->setAttr("private_columns", privateColumns);
-  if (brg)
-    ompFor->setAttr("brgemm", b.getUnitAttr());
-  b.setInsertionPointToEnd(&ompBb);
+  if (ompFor) {
+    makeOp(b, loc, "end");
+    if (privateColumns)
+      ompFor->setAttr("private_columns", privateColumns);
+    if (brg)
+      ompFor->setAttr("brgemm", b.getUnitAttr());
+    b.setInsertionPointToEnd(&ompFor->getRegion(0).emplaceBlock());
+  }
   SmallVector<NamedAttribute, 6> callAttrs{
       b.getNamedAttr("arity", b.getI64IntegerAttr(fn.getNumArguments())),
       b.getNamedAttr("cyclic", b.getBoolAttr(useCyclic)),
@@ -3426,6 +3427,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn, int64_t vectorBits,
     callAttrs.push_back(
         b.getNamedAttr("private_slot", b.getI64IntegerAttr(privateColumns[0])));
   auto *invoke = makeOp(b, loc, "c_owner_call", {}, {}, callAttrs);
+  if (direct)
+    invoke->setAttr("direct", b.getUnitAttr());
   if (brg)
     invoke->setAttr("brgemm", b.getUnitAttr());
   if (packedPV || checkFinite)

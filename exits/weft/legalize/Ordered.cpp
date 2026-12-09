@@ -3644,22 +3644,30 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     ompAttrs.push_back(b.getNamedAttr("chunk_size", b.getI64IntegerAttr(1)));
   if (privateColumns)
     ompAttrs.push_back(b.getNamedAttr("private_columns", privateColumns));
-  Operation *pOwners = makeOp(b, loc, "host_omp_for", ompOps, {}, ompAttrs, 1);
+  bool direct = !managed && !privateColumns && !guardValues && owners > 0 &&
+                owners <= hostGrain;
+  Operation *pOwners = direct ? nullptr
+                             : makeOp(b, loc, "host_omp_for", ompOps, {}, ompAttrs, 1);
   if (managed)
     makeOp(b, loc, "host_collect_task_status");
 
-  Block &pBb = pOwners->getRegion(0).emplaceBlock();
-  Value loopIv = pBb.addArgument(b.getIndexType(), loc);
-  b.setInsertionPointToEnd(&pBb);
-  makeOp(b, loc, "end");
-  b.setInsertionPoint(pBb.getTerminator());
+  Value loopIv = z0;
+  if (pOwners) {
+    Block &pBb = pOwners->getRegion(0).emplaceBlock();
+    loopIv = pBb.addArgument(b.getIndexType(), loc);
+    b.setInsertionPointToEnd(&pBb);
+    makeOp(b, loc, "end");
+    b.setInsertionPoint(pBb.getTerminator());
+  }
 
-  Value loBase = dynamic ? b.create<arith::MulIOp>(loc, loopIv, tileVal) : loopIv;
+  Value loBase = dynamic && !direct
+                     ? b.create<arith::MulIOp>(loc, loopIv, tileVal)
+                     : loopIv;
   Value loVal = makeOp(b, loc, "host_def_i64", {loBase}, {b.getIndexType()},
                        {b.getNamedAttr("is_mut", b.getBoolAttr(false))})
                     ->getResult(0);
-  Value hiBase = b.create<arith::MinSIOp>(
-      loc, countVal, b.create<arith::AddIOp>(loc, loBase, tileVal));
+  Value hiBase = direct ? countVal : b.create<arith::MinSIOp>(
+      loc, countVal, b.create<arith::AddIOp>(loc, loBase, tileVal)).getResult();
   Value hiVal = makeOp(b, loc, "host_def_i64", {hiBase}, {b.getIndexType()},
                        {b.getNamedAttr("is_mut", b.getBoolAttr(false))})
                     ->getResult(0);
