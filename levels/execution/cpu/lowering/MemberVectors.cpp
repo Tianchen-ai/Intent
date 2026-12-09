@@ -746,10 +746,14 @@ struct TransposeMemberTile : OpRewritePattern<scf::ForOp> {
     Value row = owner->getRegion(0).front().getArgument(0);
     Value column = loop.getInductionVar();
     if (!read || !write || write.getValue() != read ||
-        !llvm::equal(read.getIndices(), ValueRange{row, column}) ||
-        !llvm::equal(write.getIndices(), ValueRange{column, row}) ||
         dimOfCpuView(fn, read.getMemref(), "cpu.strides", 1) != 1 ||
         dimOfCpuView(fn, write.getMemref(), "cpu.strides", 1) != 1)
+      return failure();
+    bool outputRows = llvm::equal(read.getIndices(), ValueRange{column, row}) &&
+                      llvm::equal(write.getIndices(), ValueRange{row, column});
+    if (!outputRows &&
+        (!llvm::equal(read.getIndices(), ValueRange{row, column}) ||
+         !llvm::equal(write.getIndices(), ValueRange{column, row})))
       return failure();
     auto input = argumentSlot(fn, read.getMemref());
     auto output = argumentSlot(fn, write.getMemref());
@@ -759,7 +763,8 @@ struct TransposeMemberTile : OpRewritePattern<scf::ForOp> {
     if (!sourceGroup || !outputGroup || *sourceGroup < 0 || *outputGroup < 0 ||
         sourceGroup == outputGroup)
       return failure();
-    int64_t rows = dimOfCpuView(fn, read.getMemref(), "cpu.shape", 0);
+    int64_t rows = dimOfCpuView(fn, outputRows ? write.getMemref() : read.getMemref(),
+                               "cpu.shape", 0);
     auto columns = staticCpuIndexVal(fn, loop.getUpperBound());
     auto element = read.getType();
     if (!columns || rows <= 0 || !element.isIntOrFloat())
@@ -794,13 +799,16 @@ struct TransposeMemberTile : OpRewritePattern<scf::ForOp> {
     auto inBounds = rw.getBoolArrayAttr({true, true});
     Value pad = rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(element));
     Value col = blocks.getInductionVar();
+    SmallVector<Value> src = outputRows ? SmallVector<Value>{col, row}
+                                        : SmallVector<Value>{row, col};
+    SmallVector<Value> dst{src[1], src[0]};
     Value packet = rw.create<vector::TransferReadOp>(
-        loc, type, read.getMemref(), ValueRange{row, col}, map, pad, Value(), inBounds);
+        loc, type, read.getMemref(), src, map, pad, Value(), inBounds);
     Value transposed =
         rw.create<vector::TransposeOp>(loc, packet, ArrayRef<int64_t>{1, 0});
     transposed.getDefiningOp()->setAttr("cpu.register_transpose", rw.getUnitAttr());
     rw.create<vector::TransferWriteOp>(loc, Type{}, transposed, write.getMemref(),
-                                       ValueRange{col, row}, map, Value(), inBounds);
+                                       dst, map, Value(), inBounds);
     if (fullColumns != *columns) {
       rw.setInsertionPoint(leader.thenYield());
       Value end = rw.create<arith::AddIOp>(loc, row, step);

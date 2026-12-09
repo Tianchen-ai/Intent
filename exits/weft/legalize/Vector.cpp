@@ -751,6 +751,68 @@ struct MemberShift : OpRewritePattern<vector::ShuffleOp> {
   }
 };
 
+struct ExchangeLaneBit : OpRewritePattern<vector::ShuffleOp> {
+  ExchangeLaneBit(MLIRContext *ctx) : OpRewritePattern(ctx, 2) {}
+  LogicalResult matchAndRewrite(vector::ShuffleOp op,
+                                PatternRewriter &rw) const override {
+    auto type = op.getV1().getType();
+    if (type.isScalable() || type.getRank() != 1 ||
+        type != op.getV2().getType() || type != op.getType())
+      return failure();
+    int64_t width = type.getNumElements();
+    auto mask = op.getMask();
+    int64_t firstRight = llvm::find_if(mask, [&](int64_t i) { return i >= width; }) -
+                         mask.begin();
+    int64_t bit = firstRight == width ? mask.front() : firstRight;
+    bool withinOne = op.getV1() == op.getV2() && firstRight == width;
+    if (bit <= 0 || bit >= width || !llvm::isPowerOf2_64(bit) ||
+        !llvm::isPowerOf2_64(width))
+      return failure();
+    int64_t inputBit = mask.front();
+    if (!withinOne && inputBit != 0 && inputBit != bit)
+      return failure();
+    for (auto [i, index] : llvm::enumerate(mask)) {
+      int64_t lane = i;
+      int64_t expected = withinOne ? lane ^ bit
+                                   : (lane & ~bit) + inputBit +
+                                         ((lane & bit) ? width : 0);
+      if (index != expected)
+        return failure();
+    }
+
+    auto loc = op.getLoc();
+    auto resultType = memberVectorType(type);
+    Value lanes = iota(rw, loc, width);
+    auto laneType = cast<WeftType>(lanes.getType());
+    auto splatIndex = [&](int64_t n) -> Value {
+      return splat(rw, loc, laneType, constant(rw, loc, n));
+    };
+    auto ui32 = IntegerType::get(rw.getContext(), 32, IntegerType::Unsigned);
+    auto indexType = WeftType::getValue(rw.getContext(), ui32,
+                                      resultType.getDims(), resultType.getAxes());
+    Value index = withinOne
+                      ? binary(rw, loc, "xor", lanes, splatIndex(bit))
+                      : binary(rw, loc, "and", lanes, splatIndex(width - 1 - bit));
+    if (!withinOne && inputBit)
+      index = binary(rw, loc, "or", index, splatIndex(inputBit));
+    index = rw.create<TaskCastOp>(loc, indexType, index, "cast");
+    auto lookup = [&](Value from) -> Value {
+      return rw.create<TaskLookupOp>(loc, resultType, native(rw, loc, from),
+                                    index, "in_bounds");
+    };
+    Value result = lookup(op.getV1());
+    if (!withinOne) {
+      Value select = compare(rw, loc, "ne",
+                            binary(rw, loc, "and", lanes, splatIndex(bit)),
+                            splatIndex(0));
+      result = rw.create<TaskSelectOp>(loc, resultType, select, lookup(op.getV2()),
+                                       result);
+    }
+    rw.replaceOp(op, castBetween(rw, loc, type, result));
+    return success();
+  }
+};
+
 struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
   ValueContraction(MLIRContext *ctx, const compilerinfra::TargetProfile &profile,
                    bool brgemm)
@@ -961,7 +1023,8 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
         [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &profile) {
           patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
                        Broadcast, Step, Mask, Reduction, MemberShift,
-                       PanelShuffle, MemberExtract, Reconcile>(patterns.getContext());
+                       ExchangeLaneBit, PanelShuffle, MemberExtract, Reconcile>(
+              patterns.getContext());
           patterns.add<Gather>(patterns.getContext(), profile.features.count("avx2") ||
                                                            profile.features.count("avx512f"));
         }, true, {},

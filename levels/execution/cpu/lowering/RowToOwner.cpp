@@ -5,11 +5,13 @@
 #include "intentdsl/levels/algorithm/kir/ir/ProjectedLayout.h"
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
+#include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
 #include "intentdsl/levels/structured/shared/ir/RowToOwner.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include <numeric>
 
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
@@ -102,6 +104,78 @@ struct FormOwners : OpConversionPattern<cpu::parallel> {
   }
   const CallFacts &facts;
 };
+
+bool lowerSerialTickets(cpu::parallel source, const CallFacts &facts) {
+  auto matched = matchReservations(source.getBody().front());
+  if (!matched.update || !matched.scatter ||
+      matched.update->getAttrOfType<StringAttr>("ordering") != "relaxed" ||
+      !matched.update->hasAttr("in_bounds") ||
+      !matched.scatter->hasAttr("in_bounds") ||
+      source->getParentOfType<func::FuncOp>()->hasAttr("kir.iteration"))
+    return false;
+  Value input = matched.load->getOperand(0);
+  Value counters = matched.update->getOperand(0);
+  Value offsets = matched.offsets->getOperand(0);
+  Value routes = matched.scatter->getOperand(0);
+  auto shape = facts.shapeOf(input);
+  auto keys = facts.shapeOf(counters);
+  if (!shape || shape->size() != 2 || !keys || keys->size() != 1)
+    return false;
+  auto rows = (*shape)[0].getAsInteger();
+  auto width = (*shape)[1].getAsInteger();
+  auto bins = keys->front().getAsInteger();
+  if (source.getDomain() != input || !rows || !width || !bins ||
+      *rows <= 0 || *width <= 0 ||
+      *bins <= 0 || *bins > 128 || *rows > 8192 / *width)
+    return false;
+  // When the ticket table fits in a few cache lines, a short traversal
+  // costs less than having workers acquire ownership of the same lines.
+  llvm::SmallDenseSet<int64_t, 4> groups;
+  for (Value view : {input, counters, offsets, routes}) {
+    auto arg = dyn_cast<BlockArgument>(view);
+    if (!arg || arg.getArgNumber() >= facts.arguments.size())
+      return false;
+    auto *record = facts.arguments[arg.getArgNumber()].getAsObject();
+    auto group = record ? record->getInteger("alias_group") : std::nullopt;
+    if (!group || *group < 0 || !groups.insert(*group).second)
+      return false;
+  }
+  OpBuilder builder(source);
+  Location loc = source.getLoc();
+  auto task = builder.create<OrderedOwnerSpace>(
+      loc, ValueRange{}, builder.getDenseI64ArrayAttr({}));
+  builder.setInsertionPointToStart(&task.getBody().emplaceBlock());
+  Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+  Value one = builder.create<arith::ConstantIndexOp>(loc, 1);
+  Value outer = builder.create<arith::ConstantIndexOp>(loc, *rows);
+  Value members = builder.create<arith::ConstantIndexOp>(loc, *width);
+  Value increment = builder.create<arith::ConstantIntOp>(loc, 1, 32);
+  builder.create<scf::ForOp>(
+      loc, zero, outer, one, ValueRange{},
+      [&](OpBuilder &b, Location loc, Value row, ValueRange) {
+        Value base = b.create<arith::MulIOp>(loc, row, members);
+        b.create<scf::ForOp>(
+            loc, zero, members, one, ValueRange{},
+            [&](OpBuilder &b, Location loc, Value member, ValueRange) {
+              Value key = b.create<memref::LoadOp>(loc, input, ValueRange{row, member});
+              Value bin = b.create<arith::IndexCastOp>(loc, b.getIndexType(), key);
+              Value ticket = b.create<memref::LoadOp>(loc, counters, bin);
+              Value next = b.create<arith::AddIOp>(loc, ticket, increment);
+              b.create<memref::StoreOp>(loc, next, counters, bin);
+              Value offset = b.create<memref::LoadOp>(loc, offsets, bin);
+              Value position = b.create<arith::AddIOp>(loc, offset, ticket);
+              Value dest = b.create<arith::IndexCastOp>(loc, b.getIndexType(), position);
+              Value ordinal = b.create<arith::AddIOp>(loc, base, member);
+              Value payload = b.create<arith::IndexCastOp>(loc, b.getI32Type(), ordinal);
+              b.create<memref::StoreOp>(loc, payload, routes, dest);
+              b.create<scf::YieldOp>(loc);
+            });
+        b.create<scf::YieldOp>(loc);
+      });
+  builder.create<cpu::end>(loc);
+  source.erase();
+  return true;
+}
 
 struct SegmentStore : OpConversionPattern<cpu::Dialect_Ordered> {
   using OpConversionPattern::OpConversionPattern;
@@ -455,6 +529,67 @@ LogicalResult bindProjectedRows(func::FuncOp fn, OrderedOwnerSpace space,
   return success();
 }
 
+void preferContiguousOutputOwners(OrderedOwnerSpace space, const CallFacts &facts) {
+  Block &owner = space.getBody().front();
+  auto loops = owner.getOps<scf::ForOp>();
+  if (owner.getNumArguments() != 1 || !llvm::hasSingleElement(loops) ||
+      space.getAxes() != ArrayRef<int64_t>{0})
+    return;
+  auto loop = *loops.begin();
+  if (loop.getNumRegionIterArgs() || loop.getBody()->getOperations().size() != 3 ||
+      getConstantIntValue(loop.getLowerBound()) != 0 ||
+      getConstantIntValue(loop.getStep()) != 1 ||
+      llvm::any_of(owner.without_terminator(), [&](Operation &op) {
+        return &op != loop.getOperation() && !isa<arith::ConstantOp>(op);
+      }))
+    return;
+  auto read = dyn_cast<memref::LoadOp>(loop.getBody()->front());
+  auto write = dyn_cast<memref::StoreOp>(loop.getBody()->front().getNextNode());
+  Value row = owner.getArgument(0), col = loop.getInductionVar();
+  if (!read || !write || write.getValue() != read ||
+      !llvm::equal(read.getIndices(), ValueRange{row, col}) ||
+      !llvm::equal(write.getIndices(), ValueRange{col, row}) ||
+      space.getViews().front() != read.getMemref())
+    return;
+  auto source = dyn_cast<BlockArgument>(read.getMemref());
+  auto dest = dyn_cast<BlockArgument>(write.getMemref());
+  if (!source || !dest || source == dest ||
+      source.getArgNumber() >= facts.arguments.size() ||
+      dest.getArgNumber() >= facts.arguments.size())
+    return;
+  auto *in = facts.arguments[source.getArgNumber()].getAsObject();
+  auto *out = facts.arguments[dest.getArgNumber()].getAsObject();
+  if (!in || !out)
+    return;
+  auto a = in->getInteger("alias_group"), b = out->getInteger("alias_group");
+  auto *inShape = in->getArray("shape"), *outShape = out->getArray("shape");
+  auto *outStrides = out->getArray("strides");
+  if (!a || !b || *a < 0 || *b < 0 || a == b ||
+      !inShape || !outShape || !outStrides || inShape->size() != 2 ||
+      outShape->size() != 2 || outStrides->size() != 2 ||
+      (*outStrides)[1].getAsInteger() != 1 ||
+      (*inShape)[0] != (*outShape)[1] || (*inShape)[1] != (*outShape)[0] ||
+      (*outShape)[0].getAsInteger() != getConstantIntValue(loop.getUpperBound()))
+    return;
+  auto columns = (*outShape)[1].getAsInteger();
+  auto rowStride = (*outStrides)[0].getAsInteger();
+  if (!columns || !rowStride || *rowStride < *columns || *columns <= 0)
+    return;
+  unsigned elementBits = read.getType().getIntOrFloatBitWidth();
+  if (!elementBits || *rowStride % (512 / std::gcd(512u, elementBits)) == 0)
+    return;
+  // Give tasks complete, contiguous output rows when the row pitch cuts
+  // through a cache line. Neighboring source rows otherwise update the same
+  // dirty lines for nearly every column of the transpose.
+  OpBuilder builder(loop);
+  loop.getUpperBoundMutable().assign(
+      builder.create<arith::ConstantIndexOp>(loop.getLoc(), *columns).getResult());
+  read.getIndicesMutable().assign(ValueRange{col, row});
+  write.getIndicesMutable().assign(ValueRange{row, col});
+  space.getViewsMutable().assign(dest);
+  space->setAttr(CpuRows::projectionAttr, builder.getI64IntegerAttr(*columns));
+}
+
 struct ConvertRows : PassWrapper<ConvertRows, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertRows)
   explicit ConvertRows(const CallFacts &facts) : facts(facts) {}
@@ -469,6 +604,8 @@ struct ConvertRows : PassWrapper<ConvertRows, OperationPass<func::FuncOp>> {
       return;
     MLIRContext &ctx = getContext();
     auto rows = mlir::cast<cpu::parallel>(fn.front().front());
+    if (lowerSerialTickets(rows, facts))
+      return;
     for (auto uniform : rows.getBody().getOps<cpu::uniform>()) {
       auto seed = dyn_cast<BlockArgument>(uniform.getSeed());
       if (seed && seed.getOwner() == &fn.front() && seed.getType().isUnsignedInteger(64))
@@ -529,7 +666,8 @@ struct ConvertRows : PassWrapper<ConvertRows, OperationPass<func::FuncOp>> {
     config.cseConstants = false;
     if (failed(applyPatternsGreedily(space.getBody(), std::move(cleanup), config)) ||
         failed(bindProjectedRows(fn, space, facts)))
-      signalPassFailure();
+      return signalPassFailure();
+    preferContiguousOutputOwners(space, facts);
   }
   const CallFacts &facts;
 };
