@@ -5,7 +5,7 @@ def Itsrc_Dialect : Dialect {
   let name = "triton_src";
   let cppNamespace = "::intentdsl::itsrc";
 }
-def ErfcOp : Op<Itsrc_Dialect, "erfc", [Pure, SameOperandsAndResultType]> {
+def ErfcOp : Op<Itsrc_Dialect, "erfc", [Pure, Elementwise, SameOperandsAndResultType]> {
   let arguments = (ins TypeOrContainer<F32, "f32 scalar or tile">:$input);
   let results = (outs TypeOrContainer<F32, "f32 scalar or tile">:$result);
 }
