@@ -23,6 +23,8 @@ compilerinfra-dev --workspace . bench-describe softmax
 
 ## 在目标机就地验证与评测
 
+涉及 BANG C 的改动须在 MLU 上运行 `test/reductions/`，以及 `rg -l bangc test/` 找出的全部测试文件。
+
 一律在目标机上树外构建（`cmake -S . -B build/intent`）、安装并就地运行 `intent-bench`（远端机器经外部 SSH 登录后在目标机本地执行，见 [Intent-Bench](https://github.com/Tianchen-ai/Intent-Bench)）：
 
 ```sh

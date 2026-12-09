@@ -141,11 +141,28 @@ LoadScalarOp externalI64Load(Value value) {
   return !space || space.getInt() == 0 ? load : LoadScalarOp();
 }
 
+Value stripWideIndexCasts(Value value) {
+  // The BANG C terminal represents index and i64 as long long. Signed
+  // and unsigned index casts between these two types preserve all bits.
+  auto wide = [](Type type) { return type.isIndex() || type.isInteger(64); };
+  while (wide(value.getType())) {
+    auto *cast = value.getDefiningOp();
+    if (!isa_and_nonnull<arith::IndexCastOp, arith::IndexCastUIOp>(cast))
+      break;
+    Value input = cast->getOperand(0);
+    if (!wide(input.getType()))
+      break;
+    value = input;
+  }
+  return value;
+}
+
 bool requiresWordCompare(arith::CmpIOp op) {
   auto predicate = op.getPredicate();
   if (predicate != arith::CmpIPredicate::eq && predicate != arith::CmpIPredicate::ne)
     return false;
   auto fromExternal = [](Value v) {
+    v = stripWideIndexCasts(v);
     return v.getType().isInteger(64) &&
            (externalI64Load(v) || v.getDefiningOp<memref::LoadOp>());
   };
@@ -155,14 +172,15 @@ bool requiresWordCompare(arith::CmpIOp op) {
 struct CompareExternalWords : OpConversionPattern<arith::CmpIOp> {
   using OpConversionPattern::OpConversionPattern;
 
-  LogicalResult matchAndRewrite(arith::CmpIOp op, OpAdaptor args,
+  LogicalResult matchAndRewrite(arith::CmpIOp op, OpAdaptor,
                                 ConversionPatternRewriter &b) const override {
     if (!requiresWordCompare(op))
       return failure();
     // On mtp_372, GDRAM scalar loads followed by eq.gpr.s64 may
     // ignore bits 48–63. Read and compare the two little-endian words.
     auto loc = op.getLoc();
-    auto words = [&](Value v) -> std::pair<Value, Value> {
+    auto words = [&](Value original) -> std::pair<Value, Value> {
+      Value v = b.getRemappedValue(stripWideIndexCasts(original));
       if (auto load = externalI64Load(v)) {
         OpBuilder::InsertionGuard guard(b);
         b.setInsertionPoint(load);
@@ -174,12 +192,14 @@ struct CompareExternalWords : OpConversionPattern<arith::CmpIOp> {
         return {b.create<LoadScalarOp>(loc, b.getI32Type(), ptr, low),
                 b.create<LoadScalarOp>(loc, b.getI32Type(), ptr, high)};
       }
+      if (v.getType().isIndex())
+        v = b.create<arith::IndexCastOp>(loc, b.getI64Type(), v);
       Value high = b.create<arith::ShRUIOp>(loc, v, integer(b, loc, 32));
       return {b.create<arith::TruncIOp>(loc, b.getI32Type(), v),
               b.create<arith::TruncIOp>(loc, b.getI32Type(), high)};
     };
-    auto [l0, l1] = words(args.getLhs());
-    auto [r0, r1] = words(args.getRhs());
+    auto [l0, l1] = words(op.getLhs());
+    auto [r0, r1] = words(op.getRhs());
     Value lo = b.create<arith::CmpIOp>(loc, op.getPredicate(), l0, r0);
     Value hi = b.create<arith::CmpIOp>(loc, op.getPredicate(), l1, r1);
     if (op.getPredicate() == arith::CmpIPredicate::eq)
