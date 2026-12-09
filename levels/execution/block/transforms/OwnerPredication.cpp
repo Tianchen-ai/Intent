@@ -157,13 +157,17 @@ LogicalResult OwnerPredication::normalizeFor(scf::ForOp loop, Value predicate) {
   Type indexType = lower.getType();
   Value zero = literal(loc, indexType, 0), one = literal(loc, indexType, 1);
   Value domain = intersectOwnerMasks(rw, loc, predicate, activeOwners());
-  Value nonempty =
-      rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lower, upper);
-  Value entered = intersectOwnerMasks(rw, loc, domain, nonempty);
-  Value span = rw.create<arith::SubIOp>(loc, upper, lower);
+  bool unitStep = getConstantIntValue(step) == 1;
+  bool zeroBased = unitStep && getConstantIntValue(lower) == 0;
+  Value entered = domain, span = upper;
+  if (!zeroBased) {
+    Value nonempty =
+        rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lower, upper);
+    entered = intersectOwnerMasks(rw, loc, domain, nonempty);
+    span = rw.create<arith::SubIOp>(loc, upper, lower);
+  }
   span = rw.create<arith::SelectOp>(loc, entered, span, zero);
   Value count = span;
-  bool unitStep = getConstantIntValue(step) == 1;
   if (!unitStep) {
     step = rw.create<arith::SelectOp>(loc, domain, step, one);
     Value quotient = rw.create<arith::DivUIOp>(loc, span, step);
@@ -182,9 +186,15 @@ LogicalResult OwnerPredication::normalizeFor(scf::ForOp loop, Value predicate) {
   Value ordinal = replacement.getInductionVar();
   Value offset = unitStep ? ordinal
                           : Value(rw.create<arith::MulIOp>(loc, ordinal, step));
-  Value index = rw.create<arith::AddIOp>(loc, lower, offset);
-  Value live = rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
-                                      ordinal, count);
+  Value index = zeroBased ? offset
+                          : Value(rw.create<arith::AddIOp>(loc, lower, offset));
+  // A signed comparison directly represents the source condition for a
+  // zero-based unit-step range, including an empty range with upper < 0.
+  Value live = rw.create<arith::CmpIOp>(
+      loc, zeroBased ? arith::CmpIPredicate::slt : arith::CmpIPredicate::ult,
+      ordinal, zeroBased ? upper : count);
+  if (zeroBased)
+    live = intersectOwnerMasks(rw, loc, domain, live);
   auto *body = loop.getBody();
   SmallVector<Value> args{index};
   llvm::append_range(args, replacement.getRegionIterArgs());
@@ -316,7 +326,15 @@ Value intersectOwnerMasks(OpBuilder &builder, Location loc, Value lhs,
     return rhs;
   if (!rhs)
     return lhs;
-  return builder.create<arith::AndIOp>(loc, lhs, rhs);
+  auto contains = [](Value mask, Value part) {
+    auto both = mask.getDefiningOp<arith::AndIOp>();
+    return both && (both.getLhs() == part || both.getRhs() == part);
+  };
+  if (contains(lhs, rhs))
+    return lhs;
+  if (contains(rhs, lhs))
+    return rhs;
+  return builder.createOrFold<arith::AndIOp>(loc, lhs, rhs);
 }
 
 Operation *guardedOwnerEffect(scf::IfOp branch) {
