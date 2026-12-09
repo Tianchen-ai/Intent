@@ -60,8 +60,12 @@ capabilities(const llvm::json::Object &opts) {
                      {32, 64, 64, "{}", "window_contract"}};
   auto wram = opts.getInteger("wram_bytes");
   // MatrixSelection checks adjacent expert bounds, route indexing, and
-  // contraction layouts. DSA stages the admitted routed rows through WRAM.
+  // contraction layouts. The routed WRAM pipeline is enabled for native
+  // half-width products. FP32 stays in the ordered owner program.
   matrices->structured.routedSlices = wram.value_or(0) > 0;
+  matrices->structured.routedElementSupported = [](mlir::Type type) {
+    return type.isF16() || type.isBF16();
+  };
   if (wram.value_or(0) >= 4096) {
     caps->privateBinCapacity = *nram;
     caps->privateBinGranule = 64;

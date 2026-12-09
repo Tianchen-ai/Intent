@@ -488,6 +488,9 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
       return false;
   }
   auto elem = cast<MemRefType>(operands[0].getType()).getElementType();
+  if (inner && features.routedElementSupported &&
+      !features.routedElementSupported(elem))
+    return false;
   if (requiresSourceDot(dot, elem) || !(elem.isF16() || elem.isBF16() || elem.isF32()) ||
       cast<MemRefType>(operands[1].getType()).getElementType() != elem)
     return false;
