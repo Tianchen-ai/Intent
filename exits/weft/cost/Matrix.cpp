@@ -5,13 +5,13 @@
 #include <cmath>
 
 namespace CI_UNIT_NAMESPACE {
-bool supportsNativeBf16Panel(const compilerinfra::TargetProfile &profile,
+bool supportsNativeSimdPanel(const compilerinfra::TargetProfile &profile,
                              int64_t rows, int64_t columns, int64_t depth) {
   auto *machine = profile.services.get<intentdsl::cpu::RowMachine>();
   int64_t lanes = machine ? machine->vectorBits / 32 : 0;
   if (!profile.features.count("avx512f") ||
       !profile.features.count("triton_weft_v0_2") || !lanes ||
-      columns < lanes || depth < 4)
+      rows <= 0 || columns < lanes || depth < 4)
     return false;
   // ConvertWeftToX86::physicalType uses arrays above 4096 elements.
   constexpr int64_t maxVectorElements = 4096;
@@ -22,7 +22,7 @@ bool supportsNativeBf16Panel(const compilerinfra::TargetProfile &profile,
 
 int64_t packedScoreDepth(const compilerinfra::TargetProfile &profile, int64_t rows,
                          int64_t columns, int64_t depth, int64_t registerDepth) {
-  if (depth <= registerDepth || !supportsNativeBf16Panel(profile, rows, columns, depth))
+  if (depth <= registerDepth || !supportsNativeSimdPanel(profile, rows, columns, depth))
     return registerDepth;
   const auto &machine = *profile.services.get<intentdsl::cpu::RowMachine>();
   int64_t lanes = machine.vectorBits / 32;

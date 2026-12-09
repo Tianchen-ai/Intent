@@ -687,6 +687,8 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       nextValues.push_back(rw.create<arith::OrIOp>(loc, oldSeen, seen));
     }
     rw.create<scf::YieldOp>(loc, nextValues);
+    if (lanes.scalarStrip)
+      lanes.scalarStrip(loop, alpha);
 
     if (lanes.maskedScalarRange && peakMask &&
         !range.lower.value && !range.upper.value) {

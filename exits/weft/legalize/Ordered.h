@@ -4,7 +4,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
 namespace CI_UNIT_NAMESPACE {
-bool supportsNativeBf16Panel(const compilerinfra::TargetProfile &, int64_t rows,
+bool supportsNativeSimdPanel(const compilerinfra::TargetProfile &, int64_t rows,
                              int64_t columns, int64_t depth);
 int64_t packedScoreDepth(const compilerinfra::TargetProfile &, int64_t rows,
                          int64_t columns, int64_t depth, int64_t registerDepth);

@@ -305,6 +305,13 @@ struct OnlineContractions
     lanes.broadcast = broadcastWeight;
     lanes.scalarWeights = true;
     lanes.scalarScoreGuardMarker = scoreGuardMarker;
+    if (auto *machine = profile.services.get<RowMachine>();
+        machine && machine->panelRowSweeps)
+      lanes.scalarStrip = [](scf::ForOp loop, Value alpha) {
+        auto marker = UnitAttr::get(loop.getContext());
+        loop->setAttr("cpu.online_pair", marker);
+        alpha.getDefiningOp()->setAttr("cpu.online_alpha", marker);
+      };
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
       if (!mode || mode.getValue() != "online-eligible")

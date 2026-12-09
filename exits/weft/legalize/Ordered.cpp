@@ -34,6 +34,9 @@
 #include "llvm/Support/JSON.h"
 #include <map>
 #include <numeric>
+#include "Dialect.h.inc"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
@@ -532,6 +535,122 @@ struct OrderedLowerer {
     SmallVector<Operation *> pointwise;
   };
 
+  struct OnlineValueStrip {
+    Value peak, score, alpha, mass, weight, seen;
+    Operation *values;
+    arith::AddFOp add;
+    int64_t columns;
+    SmallVector<Operation *> scores, scale, weights;
+  };
+
+  std::optional<OnlineValueStrip> onlineValueStrip(scf::ForOp loop,
+                                                   const intentdsl::cpu::OrderedDotPanel &dot) {
+    if (!loop->hasAttr("cpu.online_pair") || loop.getNumResults() < 3 ||
+        loop.getNumResults() > 4 || !loop.getResult(1).getType().isF32() ||
+        !isa<RankedTensorType>(loop.getResult(2).getType()))
+      return std::nullopt;
+    auto args = loop.getRegionIterArgs();
+    auto yield = loop.getBody()->getTerminator()->getOperands();
+    auto peak = yield[0].getDefiningOp<arith::MaxNumFOp>();
+    auto mass = yield[1].getDefiningOp<arith::AddFOp>();
+    auto out = yield[2].getDefiningOp<arith::AddFOp>();
+    if (!peak || peak.getLhs() != args[0] || !mass || !out ||
+        !intentdsl::kir::hasFastMath(out, arith::FastMathFlags::contract))
+      return std::nullopt;
+    Value alpha;
+    for (auto &op : loop.getBody()->without_terminator())
+      if (op.hasAttr("cpu.online_alpha"))
+        alpha = op.getResult(0);
+    auto scaledMass = mass.getLhs().getDefiningOp<arith::MulFOp>();
+    auto scaledOut = out.getLhs().getDefiningOp<arith::MulFOp>();
+    auto product = out.getRhs().getDefiningOp<arith::MulFOp>();
+    if (!alpha || !scaledMass || scaledMass.getLhs() != args[1] ||
+        scaledMass.getRhs() != alpha || !scaledOut || scaledOut.getLhs() != args[2] ||
+        !product || !intentdsl::kir::hasFastMath(product, arith::FastMathFlags::contract))
+      return std::nullopt;
+    auto laneSplat = [](Value v) -> Value {
+      auto *op = v.getDefiningOp();
+      if (op && op->getName().getStringRef() == "cpu.lane_splat")
+        return op->getOperand(0);
+      return {};
+    };
+    if (laneSplat(scaledOut.getRhs()) != alpha)
+      return std::nullopt;
+    Value weight = laneSplat(product.getLhs()), values = product.getRhs();
+    if (!weight) {
+      weight = laneSplat(product.getRhs());
+      values = product.getLhs();
+    }
+    if (!weight)
+      return std::nullopt;
+    if (auto ext = weight.getDefiningOp<arith::ExtFOp>())
+      weight = ext.getIn();
+    if (auto ext = values.getDefiningOp<arith::ExtFOp>())
+      values = ext.getIn();
+    auto *read = values.getDefiningOp();
+    if (!read || read->getName().getStringRef() != "cpu.slice_read" ||
+        !read->hasAttr("cpu.owner_common") || read->getBlock() != loop.getBody() ||
+        read->getOperands().drop_front() != dot.key->getOperands().drop_front() ||
+        weight.getType() != getElementTypeOrSelf(values.getType()))
+      return std::nullopt;
+    auto view = read->getOperand(0);
+    auto arg = dyn_cast<BlockArgument>(view);
+    auto type = dyn_cast<MemRefType>(view.getType());
+    auto axis = read->getAttrOfType<IntegerAttr>("axis");
+    if (!arg || arg.getOwner() != &fn.front() || !type || !axis)
+      return std::nullopt;
+    int64_t rank = type.getRank();
+    if (rank < 2 || axis.getInt() != rank - 1 ||
+        dimOf(view, "cpu.shape", rank - 2) != dot.tokens ||
+        dimOf(view, "cpu.strides", rank - 1) != 1)
+      return std::nullopt;
+    int64_t columns = dimOf(view, "cpu.shape", rank - 1);
+    if (columns <= 0 || columns > 4096 / batch)
+      return std::nullopt;
+    Value seen;
+    if (yield.size() == 4) {
+      auto joined = yield[3].getDefiningOp<arith::OrIOp>();
+      if (!joined || joined.getLhs() != args[3] || !args[3].getType().isInteger(1))
+        return std::nullopt;
+      seen = joined.getRhs();
+    }
+
+    OnlineValueStrip strip{peak, peak.getRhs(), alpha, mass.getRhs(), weight,
+                           seen, read, out, columns, {}, {}, {}};
+    auto collect = [&](ValueRange roots, ValueRange inputs,
+                       SmallVectorImpl<Operation *> &producers) {
+      llvm::SmallSetVector<Operation *, 16> ops;
+      auto visit = [&](auto &self, Value v) -> bool {
+        if (llvm::is_contained(inputs, v) || loop.isDefinedOutsideOfLoop(v))
+          return true;
+        auto *op = v.getDefiningOp();
+        if (!op || !isStripPointwise(op) || !isMemoryEffectFree(op) ||
+            op->getBlock() != loop.getBody())
+          return false;
+        if (!ops.contains(op)) {
+          if (!llvm::all_of(op->getOperands(), [&](Value v) { return self(self, v); }))
+            return false;
+          ops.insert(op);
+        }
+        return true;
+      };
+      if (!llvm::all_of(roots, [&](Value v) { return visit(visit, v); }))
+        return false;
+      llvm::append_range(producers, ops);
+      return true;
+    };
+    SmallVector<Value, 2> scoreInputs{dot.dot->getResult(0), loop.getInductionVar()};
+    SmallVector<Value> weights{strip.mass, strip.weight};
+    if (strip.seen)
+      weights.push_back(strip.seen);
+    if (!collect(strip.score, scoreInputs, strip.scores) ||
+        !collect(strip.alpha, ValueRange{strip.peak, args[0]}, strip.scale) ||
+        !collect(weights, ValueRange{dot.dot->getResult(0), loop.getInductionVar(),
+                                     strip.peak}, strip.weights))
+      return std::nullopt;
+    return strip;
+  }
+
   std::optional<ScoreWindowStrip> scoreWindowStrip(scf::ForOp loop,
                                                    Value product) {
     if (localBufs.empty())
@@ -657,6 +776,7 @@ struct OrderedLowerer {
     }
     auto window = loop.getNumResults() == 1
                       ? scoreWindowStrip(loop, p.dot->getResult(0)) : std::nullopt;
+    auto online = onlineValueStrip(loop, p);
     SmallVector<Value> args{begin.v, end.v, tile.v};
     SmallVector<Attribute> types;
     for (auto &lane : lanes) {
@@ -706,7 +826,11 @@ struct OrderedLowerer {
         scoreRows.push_back(extractRow(scores, idx(l), rowTy, true));
       }
       SmallVector<Value> next;
-      if (window) {
+      if (online) {
+        if (failed(lowerOnlineValueStrip(loop, *online, p.dot->getResult(0),
+                                         start, keyAxes[0], prior, next)))
+          return failure();
+      } else if (window) {
         auto offsets = stripOffsets(T, keyAxes[0]);
         auto tokens = bin("add", castOp(start, "si64"), offsets, offsets.type);
         auto mask = newVec(scoreMask, panelType("i1", {T}, {keyAxes[0]}));
@@ -769,6 +893,7 @@ struct OrderedLowerer {
     return isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::AndIOp,
                arith::OrIOp, arith::AddFOp, arith::SubFOp, arith::MulFOp,
                arith::DivFOp, arith::ExtFOp, arith::TruncFOp, arith::SelectOp,
+               arith::CmpFOp, arith::IndexCastOp, arith::SIToFPOp,
                math::ExpOp, math::Exp2Op>(op) ||
            op->getName().getStringRef() == "cpu.buffer_load";
   }
@@ -777,7 +902,8 @@ struct OrderedLowerer {
   // The retained score window proves the vector load is in bounds.
   DenseMap<Value, TaskTerm>
   lowerStripPointwise(ArrayRef<Operation *> producers, DenseMap<Value, TaskTerm> terms,
-                      int64_t width, int64_t axis, int64_t lane) {
+                      int64_t width, int64_t axis, int64_t lane,
+                      ValueRange outputs = {}) {
     auto vector = [&](Type type) {
       return panelType(type.isIndex() ? "si64" : scalarType(type), {width}, {axis});
     };
@@ -793,6 +919,8 @@ struct OrderedLowerer {
     };
     for (auto *op : producers) {
       auto result = op->getResult(0);
+      if (terms.contains(result))
+        continue;
       std::string type = vector(result.getType());
       auto val = [&](unsigned i) { return splat(op->getOperand(i)); };
       TaskTerm term;
@@ -815,9 +943,12 @@ struct OrderedLowerer {
         auto pred = arith::stringifyCmpIPredicate(test.getPredicate());
         pred.consume_front("s");
         term = cmp(pred, val(0), val(1), type);
+      } else if (auto test = dyn_cast<arith::CmpFOp>(op)) {
+        term = cmp(floatPredicate(test.getPredicate()), val(0), val(1), type);
       } else if (isa<arith::SelectOp>(op)) {
         term = sel(val(0), val(1), val(2), type);
-      } else if (isa<arith::ExtFOp, arith::TruncFOp>(op)) {
+      } else if (isa<arith::ExtFOp, arith::TruncFOp, arith::IndexCastOp,
+                     arith::SIToFPOp>(op)) {
         term = castOp(val(0), type);
       } else if (isa<math::ExpOp, math::Exp2Op>(op)) {
         term = lowerExp(*op, val(0));
@@ -836,7 +967,108 @@ struct OrderedLowerer {
       }
       terms[result] = term;
     }
+    for (Value output : outputs)
+      splat(output);
     return terms;
+  }
+
+  LogicalResult lowerOnlineValueStrip(scf::ForOp loop, const OnlineValueStrip &strip,
+                                      Value dot, TaskTerm start, int64_t token,
+                                      ArrayRef<Value> prior, SmallVectorImpl<Value> &next) {
+    using namespace intentdsl::wefthost;
+    auto view = strip.values->getOperand(0);
+    int64_t rank = cast<MemRefType>(view.getType()).getRank();
+    int64_t column = axesMap.at(view).back(), owner = projectionOwnerAxis;
+    int64_t tokens = projectionTile, columns = strip.columns;
+    int64_t width = projectionWidth > 0 && columns % projectionWidth == 0
+                        ? projectionWidth : columns;
+    auto element = scalarType(strip.weight.getType());
+    auto weightTy = panelType(element, {batch, tokens}, {owner, token});
+    auto outputTy = panelType("f32", {batch, width}, {owner, column});
+    auto valueTy = panelType(element, {tokens, width}, {token, column});
+    auto rowTy = panelType("f32", {width}, {column});
+    auto slice = slice2D(view, strip.values->getOperands().drop_front().drop_back(),
+                         rank - 2, rank - 1);
+    auto weights = newVec(lit("0.0", element), weightTy);
+    auto offsets = stripOffsets(tokens, token);
+    auto points = bin("add", castOp(start, "si64"), offsets, offsets.type);
+    auto insert = [&](TaskTerm panel, TaskTerm row, int64_t index) {
+      Value result = b.create<TaskUpdateOp>(loc, panel.v.getType(), panel.v, row.v,
+                                             idx(index).v, b.getUnitAttr());
+      return TaskTerm{result, panel.type};
+    };
+
+    auto args = loop.getRegionIterArgs();
+    SmallVector<TaskTerm> scaledRows;
+    for (int64_t lane = 0; lane < batch; ++lane) {
+      auto &terms = lanes[lane];
+      for (auto [i, arg] : llvm::enumerate(args))
+        terms[arg] = {prior[lane * args.size() + i], terms.at(loop.getInitArgs()[i]).type};
+      auto inputs = [&] {
+        return DenseMap<Value, TaskTerm>{{dot, scoreRows[lane]},
+                                         {loop.getInductionVar(), points}};
+      };
+      auto scores = lowerStripPointwise(strip.scores, inputs(), tokens, token, lane);
+      auto peak = reduceOp(scores.at(strip.score), "max", 0, "f32");
+      terms[strip.peak] = bin("max", terms.at(args[0]), peak, "f32");
+      for (Operation *op : strip.scale)
+        if (failed(lowerOp(*op, 1, lane)))
+          return failure();
+      auto alpha = terms.at(strip.alpha);
+      SmallVector<Value, 3> outputs{strip.mass, strip.weight};
+      if (strip.seen)
+        outputs.push_back(strip.seen);
+      auto weighted = lowerStripPointwise(strip.weights, std::move(scores), tokens, token, lane,
+                                          outputs);
+      // The prior numerator is scaled once. The weights in the contraction
+      // all use this strip's final center, and preserve the author's cast.
+      scaledRows.push_back(bin("mul", terms.at(args[2]), alpha, terms.at(args[2]).type));
+      weights = insert(weights, weighted.at(strip.weight), lane);
+      auto mass = bin("mul", terms.at(args[1]), alpha, "f32");
+      auto add = reduceOp(weighted.at(strip.mass), "add", 0, "f32");
+      next.append({terms.at(strip.peak).v, bin("add", mass, add, "f32").v, Value()});
+      if (strip.seen) {
+        auto bits = castOp(weighted.at(strip.seen), panelType("ui8", {tokens}, {token}));
+        auto any = reduceOp(bits, "max", 0, "ui8");
+        auto seen = cmp("ne", any, lit("0", "ui8"), "i1");
+        next.push_back(bin("or", terms.at(args[3]), seen, "i1").v);
+      }
+    }
+    int64_t tiles = columns / width;
+    auto rowTilesTy = panelType("f32", {tiles, width}, {token, column});
+    auto reshape = [&](TaskTerm input, StringRef type, ArrayRef<int64_t> order) {
+      auto *op = makeOp(b, loc, "task_reshape", {input.v}, {b.getIndexType()},
+                        {b.getNamedAttr("order", b.getDenseI64ArrayAttr(order)),
+                         b.getNamedAttr("val_type", b.getStringAttr(type))});
+      return TaskTerm{op->getResult(0), type.str()};
+    };
+    SmallVector<TaskTerm> rows = scaledRows;
+    if (tiles > 1)
+      for (auto &row : rows) {
+        auto type = cast<WeftType>(parseWeftType(b.getContext(), row.type));
+        row = reshape(row, rowTilesTy, type.getAxes());
+      }
+    for (int64_t t = 0; t < tiles; ++t) {
+      auto output = newVec(lit("0.0", "f32"), outputTy);
+      for (int64_t lane = 0; lane < batch; ++lane) {
+        auto row = tiles == 1 ? rows[lane] : extractRow(rows[lane], idx(t), rowTy, true);
+        output = insert(output, row, lane);
+      }
+      auto values = subview2D(slice, start.v, idx(t * width).v, tokens, width, true, valueTy);
+      auto partial = contractValueStrip(weights, values, output, strip.add, {}, true);
+      for (int64_t lane = 0; lane < batch; ++lane) {
+        auto row = extractRow(partial, idx(lane), rowTy, true);
+        rows[lane] = tiles == 1 ? row : insert(rows[lane], row, t);
+      }
+    }
+    for (auto [lane, row] : llvm::enumerate(rows)) {
+      auto &type = scaledRows[lane].type;
+      next[lane * args.size() + 2] =
+          (row.type == type ? row : reshape(row, type, tiles == 1
+                                                        ? ArrayRef<int64_t>{column}
+                                                        : ArrayRef<int64_t>{token, column})).v;
+    }
+    return success();
   }
 
   // Fill a strip with the authored weight expression. An independent FP32
@@ -2742,6 +2974,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
           ka[ka.size() - 2] != ka.back() && owner != ka.back()) {
         lowerer.separateScores = score;
         lowerer.projectionTile = tile.getInt();
+        if (auto columns = geom.getAs<IntegerAttr>("value_width"))
+          lowerer.projectionWidth = columns.getInt();
         lowerer.projectionOwnerAxis = owner;
       }
     }

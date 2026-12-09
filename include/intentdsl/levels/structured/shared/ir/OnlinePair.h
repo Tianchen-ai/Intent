@@ -33,6 +33,9 @@ struct OnlineLanes {
   bool versionRuntimeScale = true;
   // A synthesized guard around originally unconditional score producers.
   llvm::StringRef scalarScoreGuardMarker;
+  // Expose the scale boundary to a consumer that can realize a scalar pair
+  // over a strip. The callback annotates the recurrence after it is built.
+  void (*scalarStrip)(mlir::scf::ForOp, mlir::Value alpha) = nullptr;
   const MaskedScalarRange *maskedScalarRange = nullptr;
 };
 

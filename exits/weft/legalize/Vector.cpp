@@ -639,11 +639,14 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
       return failure();
     if (op->hasAttr("weft.outer_product")) {
       // DenseOuterProduct in triton-weft emits one SIMD accumulator per
-      // result row. BF16 panels benefit from its packed RHS and widening
-      // loads. Small FP16 strips are cheaper to expand directly.
+      // result row. BF16 panels use its packed RHS and widening loads.
+      // FP16 uses the native operation only with rows of contiguous outputs:
+      // the small transposed FP16 strips are cheaper to expand directly.
+      auto element = left.getElementType();
       if (brgemm || !result.getElementType().isF32() ||
-          !left.getElementType().isBF16() || !right.getElementType().isBF16() ||
-          !supportsNativeBf16Panel(profile, left.getDims()[0], result.getDims()[1],
+          element != right.getElementType() ||
+          !(element.isBF16() || (element.isF16() && rk == 0)) ||
+          !supportsNativeSimdPanel(profile, left.getDims()[0], result.getDims()[1],
                                   left.getDims()[1]))
         return failure();
     }
