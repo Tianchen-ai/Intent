@@ -1389,6 +1389,33 @@ struct OrderedLowerer {
     makeOp(b, loc, "check_status", {status});
   }
 
+  // A single owner keeps loop-carried SSA values in SCF. The exit's loop
+  // pattern materializes the corresponding Mojo variables.
+  LogicalResult projectSingleOwnerLoop(scf::ForOp source, IRMapping &lane) {
+    SmallVector<Value> initial;
+    for (Value value : source.getInitArgs())
+      initial.push_back(lane.lookup(value));
+    LogicalResult bodyResult = success();
+    auto loop = b.create<scf::ForOp>(
+        loc, lane.lookup(source.getLowerBound()), lane.lookup(source.getUpperBound()),
+        lane.lookup(source.getStep()), initial,
+        [&](OpBuilder &builder, Location at, Value iv, ValueRange iterArgs) {
+          SmallVector<IRMapping, 1> bodyLane{lane};
+          bodyLane.front().map(source.getInductionVar(), iv);
+          bodyLane.front().map(source.getRegionIterArgs(), iterArgs);
+          bodyResult = lowerBlock(*source.getBody(), bodyLane);
+          SmallVector<Value> next;
+          if (succeeded(bodyResult))
+            for (Value value : source.getBody()->getTerminator()->getOperands())
+              next.push_back(bodyLane.front().lookup(value));
+          builder.create<scf::YieldOp>(at, succeeded(bodyResult) ? ValueRange(next) : iterArgs);
+        });
+    if (failed(bodyResult))
+      return failure();
+    lane.map(source.getResults(), loop.getResults());
+    return success();
+  }
+
   LogicalResult
   lowerBlock(Block &srcBb, SmallVectorImpl<IRMapping> &lanes,
              Operation *start = nullptr, Operation *stop = nullptr,
@@ -1439,6 +1466,12 @@ struct OrderedLowerer {
         continue;
       }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
+        if (batch == 1 && !fringe &&
+            llvm::none_of(loop.getResultTypes(), llvm::IsaPred<TensorType>)) {
+          if (failed(projectSingleOwnerLoop(loop, lanes.front())))
+            return failure();
+          continue;
+        }
         if (!fringe && lanes.size() > 1 && preferMemberStores(loop)) {
           llvm::SetVector<Value> captures;
           getUsedValuesDefinedAbove(loop->getRegions(), captures);
@@ -2940,8 +2973,6 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
 
   OperationState progState(loc, "mojo_row.ordered_program");
   progState.addAttribute("grain", b.getI64IntegerAttr(grain));
-  if (fn->hasAttr("cpu.narrow_address"))
-    progState.addAttribute("mojo_row.narrow_addresses", b.getUnitAttr());
   if (windowAttr) {
     progState.addAttribute("owner_batch", b.getI64IntegerAttr(batch));
     progState.addAttribute("window_slots", windowAttr);
@@ -3417,7 +3448,6 @@ struct RealizeOwnerTask : RewritePattern {
     if (failed(memberAccesses(op->getParentOfType<func::FuncOp>(), true)) ||
         failed(lowerMojoOrdered(*op, rw, machine->vectorBits, *facts)))
       return failure();
-    intentdsl::cpu::narrowMaterializedAddresses(op->getParentOfType<ModuleOp>());
     rw.setInsertionPoint(op);
     auto done = rw.create<arith::ConstantIndexOp>(op->getLoc(), 0);
     done->setAttr("cpu.synchronous_completion", rw.getUnitAttr());

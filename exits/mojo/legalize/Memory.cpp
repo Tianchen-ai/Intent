@@ -1,5 +1,4 @@
 #include "compilerinfra/Assembly.h"
-#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -31,14 +30,9 @@ Value address(Operation *op, Value base, ValueRange indices,
   auto strides = argumentLayout(op, base, "cpu.strides");
   if (!strides || strides.size() != indices.size())
     return {};
-  auto offset = rw.create<MojoAddress>(
+  return rw.create<MojoAddress>(
       op->getLoc(), base, indices, strides, rw.getI32IntegerAttr(64),
       DenseI64ArrayAttr(), DenseI64ArrayAttr(), DenseI64ArrayAttr());
-  auto program = op->getParentOfType<MojoOrderedProgram>();
-  if (program && program->hasAttr("mojo_row.narrow_addresses") &&
-      intentdsl::cpu::canNarrowLinearAddress(*offset))
-    offset.setIndexBits(32);
-  return offset;
 }
 
 template <typename Op>

@@ -327,21 +327,24 @@ struct ExtractCarriedSum : OpConversionPattern<vector::ExtractOp> {
   }
 };
 
-struct UnrollShortVectorCopy : OpRewritePattern<MojoForRange> {
+template <typename Loop>
+struct UnrollShortVectorCopy : OpRewritePattern<Loop> {
   UnrollShortVectorCopy(MLIRContext *ctx, int64_t maxPackets)
-      : OpRewritePattern(ctx), maxPackets(maxPackets) {}
+      : OpRewritePattern<Loop>(ctx), maxPackets(maxPackets) {}
 
-  LogicalResult matchAndRewrite(MojoForRange op, PatternRewriter &rw) const override {
-    auto lower = getConstantIntValue(op.getLb());
-    auto upper = getConstantIntValue(op.getUb());
-    auto step = getConstantIntValue(op.getStep());
+  LogicalResult matchAndRewrite(Loop op, PatternRewriter &rw) const override {
+    if (op->getNumResults() != 0 || !op->template getParentOfType<MojoOwnerFn>())
+      return failure();
+    auto lower = getConstantIntValue(op->getOperand(0));
+    auto upper = getConstantIntValue(op->getOperand(1));
+    auto step = getConstantIntValue(op->getOperand(2));
     if (!lower || !upper || !step || *lower < 0 || *upper <= *lower || *step <= 0)
       return failure();
     int64_t extent = *upper - *lower;
     int64_t packets = extent / *step;
     if (extent % *step != 0 || packets < 2 || packets > maxPackets)
       return failure();
-    Block &body = op.getBody().front();
+    Block &body = op->getRegion(0).front();
     auto reads = body.getOps<vector::TransferReadOp>();
     auto writes = body.getOps<vector::TransferWriteOp>();
     if (!llvm::hasSingleElement(reads) || !llvm::hasSingleElement(writes))
@@ -411,6 +414,35 @@ struct Conditional : OpConversionPattern<scf::IfOp> {
   }
 };
 
+struct ForRange : OpConversionPattern<scf::ForOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(scf::ForOp op, OpAdaptor a,
+                                ConversionPatternRewriter &rw) const override {
+    auto loc = op.getLoc();
+    SmallVector<Value> slots;
+    for (Value init : a.getInitArgs())
+      slots.push_back(rw.create<MojoScalarDecl>(loc, init.getType(), ValueRange(init)));
+    auto range = rw.create<MojoForRange>(loc, a.getLowerBound(), a.getUpperBound(), a.getStep());
+    auto *body = rw.createBlock(&range.getBody(), {}, {rw.getIndexType()}, {loc});
+    SmallVector<Value> args{body->getArgument(0)};
+    for (Value slot : slots)
+      args.push_back(rw.create<MojoAccRead>(loc, slot.getType(), slot));
+    auto yield = cast<scf::YieldOp>(op.getBody()->getTerminator());
+    rw.inlineBlockBefore(op.getBody(), body, body->end(), args);
+    rw.setInsertionPoint(yield);
+    for (auto [slot, value] : llvm::zip_equal(slots, yield.getOperands()))
+      rw.create<MojoAccWrite>(loc, slot, value);
+    rw.replaceOpWithNewOp<MojoEnd>(yield);
+    rw.setInsertionPointAfter(range);
+    SmallVector<Value> results;
+    for (Value slot : slots)
+      results.push_back(rw.create<MojoAccRead>(loc, slot.getType(), slot));
+    rw.replaceOp(op, results);
+    return success();
+  }
+};
+
 bool isEmptyMojoSuite(Operation *end) {
   return !end->getPrevNode() &&
          isa<MojoIf, MojoForRange, MojoWhile, MojoOwnerFn, MojoRowFn>(end->getParentOp());
@@ -443,10 +475,10 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
   gate.illegalDialects.insert(vector::VectorDialect::getDialectNamespace().str());
   unit.patterns.push_back(
       {{"short-vector-copy", "mojo@realized", compilerinfra::PatternKind::Rewrite,
-        {MojoForRange::getOperationName().str()},
+        {MojoForRange::getOperationName().str(), scf::ForOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &p) {
           if (auto *cpu = p.services.get<intentdsl::cpu::RowMachine>())
-            patterns.add<UnrollShortVectorCopy>(
+            patterns.add<UnrollShortVectorCopy<MojoForRange>, UnrollShortVectorCopy<scf::ForOp>>(
                 patterns.getContext(), std::min<int64_t>(8, cpu->ownerRegisters / 4));
         }, true, {},
         [](DialectRegistry &r) {
@@ -497,12 +529,13 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
 void registerControlPatterns(compilerinfra::Unit &unit,
                              compilerinfra::DialectGate &gate) {
   gate.illegalOps.insert(scf::IfOp::getOperationName().str());
+  gate.illegalOps.insert(scf::ForOp::getOperationName().str());
   unit.patterns.push_back(
       {{"control", "mojo@realized", compilerinfra::PatternKind::Conversion,
-        {scf::IfOp::getOperationName().str()},
+        {scf::IfOp::getOperationName().str(), scf::ForOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const compilerinfra::TargetProfile &) {
-          patterns.add<Conditional>(*converter, patterns.getContext());
+          patterns.add<Conditional, ForRange>(*converter, patterns.getContext());
         }, true, {},
         [](DialectRegistry &r) { r.insert<RowMojoDialect, scf::SCFDialect>(); }},
        COMPILERINFRA_SOURCE});

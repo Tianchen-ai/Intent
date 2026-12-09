@@ -1,5 +1,6 @@
 #include "compilerinfra/Assembly.h"
 #include "NaturalExp.h"
+#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Pass/Pass.h"
@@ -23,6 +24,9 @@ struct Publish : PassWrapper<Publish, OperationPass<ModuleOp>> {
   void runOnOperation() final {
     auto module = getOperation();
     auto fn = *module.getOps<func::FuncOp>().begin();
+    // Analyze the completed regions. Dialect conversion may still be
+    // moving blocks and replacing their arguments at the realized boundary.
+    intentdsl::cpu::narrowMaterializedAddresses(module);
     // The Mojo driver contracts across statements by default. Bind a global
     // switch and materialize the licensed SSA pairs in an expression/mixed kernel.
     auto contract = fn->getAttrOfType<StringAttr>("kir.fp_contract");
