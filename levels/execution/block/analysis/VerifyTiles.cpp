@@ -1,4 +1,5 @@
 #include "compilerinfra/Contract.h"
+#include "intentdsl/levels/algorithm/kir/ir/ProjectedLayout.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
@@ -59,7 +60,7 @@ verifyTileProgram(func::FuncOp fn, const TargetProfile &profile,
   if (mode == "owners") {
     auto fs = sp.getAttrOfType<IntegerAttr>("block.fold_split");
     if (!rows || rows.getInt() < 1 || !owners ||
-        owners.getInt() != intentdsl::kir::ownerCount(&sp, *facts) ||
+        owners.getInt() != ownerCount(&sp, *facts) ||
         (fs && (fs.getInt() < 2 || !llvm::isPowerOf2_64(fs.getInt()))))
       return sp.emitError("invalid owner grid");
   } else if (mode == "column_partials") {
@@ -187,12 +188,15 @@ verifyTileProgram(func::FuncOp fn, const TargetProfile &profile,
         return op->emitError("invalid address rank or index width"),
                WalkResult::interrupt();
       auto output = shape(op->getResult(0).getType());
+      auto projected = projectedLayout(fn, view.getArgNumber(), *facts,
+                                       /*shape=*/false, /*includeOwner=*/true);
       bool useArgStrides =
-          mode == "split_dequant" ||
+          projected || mode == "split_dequant" ||
           view.getArgNumber() >= facts->arguments.size();
       if (useArgStrides) {
-        auto expected = fn.getArgAttrOfType<DenseI64ArrayAttr>(
-            view.getArgNumber(), "block.strides");
+        auto expected = projected ? projected
+                                  : fn.getArgAttrOfType<DenseI64ArrayAttr>(
+                                        view.getArgNumber(), "block.strides");
         if (!expected || expected.size() != rank || output.size() > 2)
           return WalkResult::interrupt();
         for (int i = 0; i < rank; i++) {

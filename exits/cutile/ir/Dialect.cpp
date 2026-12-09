@@ -471,6 +471,8 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
       src::TileCat::getOperationName().str(),
       src::TileHalf::getOperationName().str(),
       src::TileRunSum::getOperationName().str(),
+      src::Dialect_summary_reduceOp::getOperationName().str(),
+      src::Dialect_summary_fieldOp::getOperationName().str(),
       src::Dialect_ScanSum::getOperationName().str()};
   gate.illegalOps.insert(operations.begin(), operations.end());
   unit.patterns.push_back(
@@ -479,6 +481,12 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
         [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *converter,
            const compilerinfra::TargetProfile &) {
           auto *ctx = patterns.getContext();
+          patterns.add<ConvertRegisterTile<src::Dialect_summary_reduceOp,
+                                           dst::summary_reduceOp>>(
+              *converter, ctx, "exits/cutile::moments-reduction");
+          patterns.add<ConvertRegisterTile<src::Dialect_summary_fieldOp,
+                                           dst::summary_fieldOp>>(
+              *converter, ctx);
           patterns.add<ConvertRegisterTile<src::TileAddr, dst::TileAddr>>(
               *converter, ctx);
           patterns.add<ConvertRegisterTile<src::TileRead, dst::TileRead>>(

@@ -3,6 +3,8 @@
 #include "IndexedCarries.h"
 #include "StripPrefix.h"
 #include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
+#include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
+#include "intentdsl/levels/structured/shared/analysis/ReorderableReduction.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -459,16 +461,29 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
       (extreme && !getConstantIntValue(loop.getLowerBound())))
     return std::nullopt;
   auto n = getConstantIntValue(loop.getUpperBound());
+  bool moments = loop->hasAttr("block.moments");
+  bool scalarFloat = loop.getNumResults() && llvm::all_of(
+      loop.getResultTypes(), [](Type type) { return isa<FloatType>(type); });
   if (!n || *n < (extreme || payload || prefix ? 2 : 16) ||
-      (!payload && *n > 4096) || (payload && (*n > INT32_MAX || rows != 1)))
+      (!payload && !scalarFloat && !moments && *n > 4096) ||
+      ((scalarFloat || moments) && *n > INT32_MAX) ||
+      (payload && (*n > INT32_MAX || rows != 1)))
     return std::nullopt;
-  if (!extreme && !prefix)
+  if (!extreme && !prefix && !moments)
     for (auto [i, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
       SmallVector<Operation *> combiners;
-      if ((!payload && !arg.getType().isInteger(32)) ||
+      if ((!payload && !scalarFloat && !arg.getType().isInteger(32)) ||
           !matchReduction(loop.getRegionIterArgs(), i, combiners) ||
-          combiners.size() != 1 || !isReorderableSum(combiners.front(), loop))
+          combiners.size() != 1)
         return std::nullopt;
+      auto *combine = combiners.front();
+      if (scalarFloat) {
+        if (!isa<arith::AddFOp, arith::MaxNumFOp>(combine) ||
+            !shared::reorderableReduction(combine, loop))
+          return std::nullopt;
+      } else if (!isReorderableSum(combine, loop)) {
+        return std::nullopt;
+      }
     }
   // Reordering the additions is legal modulo 2^32. Do not speculate loads
   // from guarded regions or reorder an observable write.
@@ -492,6 +507,31 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
   }
   auto ownerTile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
   int64_t width = memberStripWidth(loop, space, *n, ownerTile.getInt(), p);
+  if (scalarFloat || moments)
+    if (const auto *caps = p.services.get<RowCapacity>()) {
+      uint64_t bytesPerPoint = 0;
+      DenseSet<Value> inputs;
+      for (auto load : loop.getBody()->getOps<memref::LoadOp>())
+        if (inputs.insert(load.getMemref()).second)
+          bytesPerPoint += llvm::divideCeil(
+              load.getType().getIntOrFloatBitWidth(), 8u);
+      const auto reductions = loop.getNumRegionIterArgs();
+      uint64_t limit = 0;
+      for (const auto &candidate : caps->rows) {
+        if (candidate.rows != rows || candidate.width > width)
+          continue;
+        const auto points = uint64_t(candidate.width) * rows;
+        if (caps->stagedInputBudget &&
+            bytesPerPoint > caps->stagedInputBudget / points)
+          continue;
+        if (caps->maxExpandedReductionLanes &&
+            reductions > caps->maxExpandedReductionLanes / points)
+          continue;
+        limit = std::max(limit, uint64_t(candidate.width));
+      }
+      if (limit)
+        width = limit;
+    }
   IndexedPrefix strategy = IndexedPrefix::OneHot;
   if (payload) {
     auto *machine = p.services.get<OwnerMachine>();

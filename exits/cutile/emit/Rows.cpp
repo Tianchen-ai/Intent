@@ -436,8 +436,21 @@ void rowRules(TerminalPrinter &printer) {
   ops["ct_src.write_at"] = PrintRule::format("ct.scatter($0,$1,$2,mask=$3)");
   ops["ct_src.owner_load"] = PrintRule::format("$r0 = ct.gather($0,$1)");
   ops["ct_src.owner_store"] = PrintRule::format("ct.scatter($0,$1,$2)");
-  ops["ct_src.summary_reduce"] = PrintRule::format(
-      "$r0 = ct.reduce((ct.astype($1,ct.int32),ct.where($1,$0,0.),ct.full((R,W),0.,ct.float32)),1,merge_moments,(0,0.,0.))");
+  ops["ct_src.summary_reduce"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint point, PrintContext &c) {
+        if (point != PrintPoint::Enter)
+          return llvm::Error::success();
+        auto type = cast<RankedTensorType>(v.operandType(0));
+        auto shape = type.hasStaticShape()
+                         ? "(" + std::to_string(type.getDimSize(0)) + "," +
+                               std::to_string(type.getDimSize(1)) + ")"
+                         : "(R,W)";
+        c.line(v.result(0) + " = ct.reduce((ct.astype(" + v.operand(1) +
+               ",ct.int32),ct.where(" + v.operand(1) + "," + v.operand(0) +
+               ",0.),ct.full(" + shape +
+               ",0.,ct.float32)),1,merge_moments,(0,0.,0.))");
+        return llvm::Error::success();
+      });
   ops["ct_src.summary_identity"] = PrintRule::format(
       "$r0 = (ct.full((R,),0,ct.int32),ct.full((R,),0.,ct.float32),ct.full((R,),0.,ct.float32))");
   ops["ct_src.summary_merge"] = PrintRule::format(

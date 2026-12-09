@@ -1,8 +1,14 @@
 #include "StripProjection.h"
 #include "IndexedCarries.h"
 #include "StripPrefix.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace intentdsl::block {
 namespace {
@@ -121,12 +127,17 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
     limit = b.create<arith::MinSIOp>(loc, limit, end);
   }
   auto [strip, domain] = s.createRange(source, begin, limit);
+  for (StringRef attr : {"kir.reassociate", "block.online_normalization"})
+    if (auto value = source->getAttr(attr); value &&
+        space.hasAttr("block.row_projection"))
+      strip->setAttr(attr, value);
   memberStrips.push_back(strip);
   s.memberAnchor = strip;
   Value indices = stepped(domain.getLowerBound(), width);
   auto lo = getConstantIntValue(source.getLowerBound());
   auto hi = getConstantIntValue(source.getUpperBound());
-  bool full = (s.reduction || indexedMap) && lo && hi && *lo >= 0 && *hi >= *lo &&
+  bool full = (s.reduction || indexedMap || space.hasAttr("block.row_projection")) &&
+              lo && hi && *lo >= 0 && *hi >= *lo &&
               (*hi - *lo) % width == 0;
   Value inside;
   if (!full || extreme)
@@ -143,9 +154,13 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   Block &points = *domain.getBody();
   s.placements[points.getArgument(0)] = {indices, Axis::Member};
   auto yield = cast<scf::YieldOp>(points.getTerminator());
-  TypedAttr identity;
-  arith::FastMathFlagsAttr fastmath;
-  SmallVector<StringRef> algebras;
+  struct Reduction {
+    StringRef algebra;
+    TypedAttr neutral;
+    arith::FastMathFlagsAttr fastmath;
+  };
+  SmallVector<Reduction> reductions;
+  bool moments = source->hasAttr("block.moments");
   // Reassociate only the single-use combiners proved by matchReduction.
   if (indexedMap) {
     Value old = strip.getRegionIterArgs().front();
@@ -156,6 +171,20 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
     for (auto read : llvm::make_early_inc_range(points.getOps<tensor::ExtractOp>())) {
       assert(read.getTensor() == points.getArgument(1));
       s.replace(read, old, Axis::Both, rw);
+    }
+  } else if (moments) {
+    auto samples = points.getOps<arith::SubFOp>();
+    auto sample = llvm::find_if(samples, [](arith::SubFOp op) {
+      return op->hasAttr("block.moment_sample");
+    });
+    if (sample == samples.end())
+      return source.emitError("moments carry has no sample"), failure();
+    yield->setOperands((*sample).getLhs());
+    for (auto *op = yield->getPrevNode(); op;) {
+      auto *previous = op->getPrevNode();
+      if (isOpTriviallyDead(op))
+        op->erase();
+      op = previous;
     }
   } else if (extreme) {
     Value candidate = yield.getOperand(extreme->value)
@@ -171,17 +200,27 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   } else if (!prefix)
     for (auto [i, state] : llvm::enumerate(strip.getRegionIterArgs())) {
       Operation *comb = yield.getOperand(i).getDefiningOp();
-      algebras.push_back(isa<arith::MinSIOp>(comb) ? "min"
-                         : isa<arith::MaxSIOp>(comb) ? "max" : "sum");
+      StringRef algebra = isa<arith::MinSIOp>(comb) ? "min"
+                          : isa<arith::MaxSIOp, arith::MaxNumFOp>(comb) ? "max"
+                                                                      : "sum";
+      auto element = elem(state.getType());
+      TypedAttr neutral;
+      if (isa<arith::MaxNumFOp>(comb))
+        neutral = b.getFloatAttr(element, -INFINITY);
+      else if (isa<arith::AddFOp>(comb))
+        neutral = b.getFloatAttr(element, 0);
+      else if (s.memberPayload) {
+        neutral = *arith::getNeutralElement(comb);
+        if (auto splat = dyn_cast<SplatElementsAttr>(neutral))
+          neutral = splat.getSplatValue<TypedAttr>();
+      } else {
+        neutral = b.getIntegerAttr(element, algebra == "min" ? INT32_MAX
+                                          : algebra == "max" ? INT32_MIN : 0);
+      }
+      reductions.push_back({algebra, neutral,
+                            comb->getAttrOfType<arith::FastMathFlagsAttr>("fastmath")});
       Value arg = points.getArgument(i + 1);
       yield->setOperand(i, comb->getOperand(comb->getOperand(0) == arg ? 1 : 0));
-      if (s.memberPayload) {
-        identity = *arith::getNeutralElement(comb);
-        if (auto splat = dyn_cast<SplatElementsAttr>(identity))
-          identity = splat.getSplatValue<TypedAttr>();
-        if (auto add = dyn_cast<arith::AddFOp>(comb))
-          fastmath = add.getFastmathAttr();
-      }
       comb->erase();
     }
   RewritePatternSet patterns(fn.getContext());
@@ -199,6 +238,40 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
     next.push_back(inside ? select(s.expand({inside, Axis::Member}, Axis::Both),
                                    value, old)
                           : value);
+  } else if (moments) {
+    Value sample = s.expand(s.get(yield.getOperand(0)), Axis::Both);
+    Value mask = s.mask(Axis::Both);
+    if (!mask)
+      mask = like(b.create<arith::ConstantIntOp>(loc, 1, 1),
+                  s.type(Axis::Both, b.getI1Type()));
+    auto count = shaped({rows}, b.getI32Type());
+    auto floatRow = shaped({rows}, b.getF32Type());
+    auto type = TupleType::get(b.getContext(), {count, floatRow, floatRow});
+    auto summary = b.create<iblock::Dialect_summary_reduceOp>(loc, type, sample, mask);
+    Value bn = b.create<iblock::Dialect_summary_fieldOp>(loc, count, summary, 0);
+    Value bm = b.create<iblock::Dialect_summary_fieldOp>(loc, floatRow, summary, 1);
+    Value bv = b.create<iblock::Dialect_summary_fieldOp>(loc, floatRow, summary, 2);
+    auto state = strip.getRegionIterArgs();
+    Value an = state[0], am = state[1], av = state[2];
+    Value n = b.create<arith::AddIOp>(loc, an, bn);
+    Value divisor = b.create<arith::MaxSIOp>(
+        loc, n, like(b.create<arith::ConstantIntOp>(loc, 1, 32), count));
+    Value fraction = b.create<arith::DivFOp>(
+        loc, b.create<arith::SIToFPOp>(loc, floatRow, bn),
+        b.create<arith::SIToFPOp>(loc, floatRow, divisor));
+    Value delta = b.create<arith::SubFOp>(loc, bm, am);
+    Value correction = b.create<arith::MulFOp>(loc, delta, fraction);
+    Value central = b.create<arith::MulFOp>(
+        loc, delta, b.create<arith::SIToFPOp>(loc, floatRow, an));
+    auto add = [&](Value x, Value y) -> Value {
+      return b.create<arith::AddFOp>(loc, x, y);
+    };
+    Value spread = add(add(av, bv), b.create<arith::MulFOp>(loc, central, correction));
+    Value zero = like(b.create<arith::ConstantIntOp>(loc, 0, 32), count);
+    Value leftEmpty = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, an, zero);
+    Value rightEmpty = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, bn, zero);
+    next = {n, select(leftEmpty, bm, select(rightEmpty, am, add(am, correction))),
+            select(leftEmpty, bv, select(rightEmpty, av, spread))};
   } else if (extreme)
     next = reduceWinners(s, s.get(yield.getOperand(0)), indices, strip,
                          *extreme);
@@ -207,33 +280,31 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   else if (prefix)
     next.push_back(yield.getOperand(0));
   else
-    for (auto [term, acc, algebra] :
-         llvm::zip_equal(yield.getOperands(), strip.getRegionIterArgs(), algebras)) {
+    for (auto [term, acc, reduction] : llvm::zip_equal(
+             yield.getOperands(), strip.getRegionIterArgs(), reductions)) {
+      auto [algebra, identity, fastmath] = reduction;
       auto fragment = s.get(term);
       Axis axis = s.join(fragment.axis, Axis::Member);
       Value v = s.expand(fragment, axis, s.memberPayload);
       if (inside) {
-        Value neutral = s.memberPayload
-                         ? Value(b.create<arith::ConstantOp>(
-                               loc, identity))
-                         : Value(b.create<arith::ConstantIntOp>(
-                               loc, algebra == "min" ? INT32_MAX
-                                    : algebra == "max" ? INT32_MIN : 0, 32));
+        Value neutral = b.create<arith::ConstantOp>(loc, identity);
         Value live = s.expand({inside, Axis::Member}, axis, s.memberPayload);
         v = select(live, v, like(neutral, v.getType()));
       }
       auto sum = reduce(v, algebra, s.memberPayload || axis == Axis::Both ? 1 : 0);
       Value total = s.memberPayload ? broadcast(sum, acc.getType(), 1)
                                     : like(sum, acc.getType());
-      if (algebra == "min")
+      if (isa<FloatType>(elem(acc.getType()))) {
+        auto flags = fastmath ? fastmath.getValue() : arith::FastMathFlags::none;
+        next.push_back(algebra == "max"
+                           ? Value(b.create<arith::MaxNumFOp>(loc, acc, total, flags))
+                           : Value(b.create<arith::AddFOp>(loc, acc, total, flags)));
+      } else if (algebra == "min")
         next.push_back(b.create<arith::MinSIOp>(loc, acc, total));
       else if (algebra == "max")
         next.push_back(b.create<arith::MaxSIOp>(loc, acc, total));
       else
-        next.push_back(fastmath
-                         ? Value(b.create<arith::AddFOp>(loc, acc, total,
-                                                        fastmath.getValue()))
-                         : Value(b.create<arith::AddIOp>(loc, acc, total)));
+        next.push_back(b.create<arith::AddIOp>(loc, acc, total));
     }
   IRRewriter rw(b);
   rw.eraseOp(yield);

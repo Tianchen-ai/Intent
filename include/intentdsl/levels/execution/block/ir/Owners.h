@@ -40,7 +40,7 @@ bool canGroupReads(mlir::Operation *, const compilerinfra::TargetProfile &,
                    unsigned);
 mlir::LogicalResult groupReads(mlir::func::FuncOp, unsigned,
                                const CallFacts &);
-using kir::ownerCount;
+int64_t ownerCount(mlir::Operation *, const CallFacts &);
 mlir::LogicalResult verifyOwnerMap(mlir::func::FuncOp,
                                    const compilerinfra::TargetProfile &,
                                    llvm::StringRef, llvm::StringRef);

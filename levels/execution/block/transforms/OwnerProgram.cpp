@@ -8,8 +8,40 @@
 #include "compilerinfra/Assembly.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/Transforms/CSE.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 namespace intentdsl::block {
 namespace {
+LogicalResult simplifyProjectedOwner(Operation *program) {
+  auto *ctx = program->getContext();
+  // Keep constants within the callable's tile_program. The ordinary greedy
+  // folder hoists them to the function because tile_program captures views.
+  program->walk([&](Operation *op) {
+    if (op->getName().getDialectNamespace() != "arith" ||
+        op->getNumResults() != 1 || op->getNumOperands() == 0)
+      return;
+    OpBuilder b(op);
+    SmallVector<Value> values;
+    if (succeeded(b.tryFold(op, values)) && values.size() == 1 &&
+        values.front() != op->getResult(0)) {
+      op->replaceAllUsesWith(values);
+      op->erase();
+    }
+  });
+  RewritePatternSet patterns(ctx);
+  scf::ForOp::getCanonicalizationPatterns(patterns, ctx);
+  GreedyRewriteConfig config;
+  config.fold = false;
+  config.cseConstants = false;
+  if (failed(applyPatternsGreedily(program, std::move(patterns), config)))
+    return failure();
+  IRRewriter rewriter(ctx);
+  DominanceInfo dominance(program);
+  eliminateCommonSubExpressions(rewriter, dominance, program);
+  return success();
+}
+
 LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
                                  OwnerAccess access,
                                  const compilerinfra::TargetProfile &profile) {
@@ -42,7 +74,13 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
       // Instruction selection consumes the candidate on the source space.
       tiles.program->removeAttr("block.mapped_panel");
       if (failed(tiles.build())) return failure();
+      bool projectedRows = root.hasAttr("block.row_projection");
       root.erase();
+      if (projectedRows) {
+        tiles.program->removeAttr("block.row_projection");
+        if (failed(simplifyProjectedOwner(tiles.program)))
+          return failure();
+      }
       if (failed(fuseOnlineOwnerStrips(*tiles.program)))
         return failure();
       optimizeStripContractions(tiles);

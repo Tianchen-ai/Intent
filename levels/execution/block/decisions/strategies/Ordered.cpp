@@ -3,6 +3,7 @@
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "intentdsl/levels/algorithm/kir/ir/ProjectedLayout.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
@@ -17,6 +18,22 @@
 using namespace mlir;
 using namespace compilerinfra;
 namespace intentdsl::block {
+int64_t ownerCount(Operation *space, const CallFacts &facts) {
+  auto fn = space->getParentOfType<func::FuncOp>();
+  if (!fn->hasAttr("kir.iteration"))
+    return kir::ownerCount(space, facts);
+  auto axes = space->getAttrOfType<DenseI64ArrayAttr>("axes");
+  int64_t owners = 1;
+  for (auto [view, axis] : llvm::zip_equal(space->getOperands(), axes.asArrayRef())) {
+    auto arg = cast<BlockArgument>(view);
+    auto shape = projectedLayout(fn, arg.getArgNumber(), facts, true, true);
+    if (!shape || axis < 0 || size_t(axis) >= shape.size() ||
+        __builtin_mul_overflow(owners, shape[axis], &owners))
+      return -1;
+  }
+  return owners;
+}
+
 static bool validColumnChoice(Operation *o, const TargetProfile &p,
                               DictionaryAttr d) {
   if (!d || d.getAs<StringAttr>("memory") != "split-column")
@@ -348,12 +365,22 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
                         geometry[2]))
       return space.emitError("invalid split column fold");
   }
+  bool projected = fn->hasAttr("kir.iteration");
   for (auto arg : fn.getArguments())
     if (isa<MemRefType>(arg.getType())) {
-      auto *layout = facts->arguments[arg.getArgNumber()].getAsObject();
+      auto source = fn.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(), "kir.source");
+      auto *layout = facts->arguments[projected && source ? source.getInt()
+                                                          : arg.getArgNumber()].getAsObject();
       for (auto key : {"shape", "strides"}) {
         auto attr = fn.getArgAttrOfType<DenseI64ArrayAttr>(
             arg.getArgNumber(), std::string("block.") + key);
+        if (projected) {
+          auto expected = projectedLayout(fn, arg.getArgNumber(), *facts,
+                                          StringRef(key) == "shape", true);
+          if (!expected || attr != expected)
+            return fn.emitError("projected owner layout differs from the call");
+          continue;
+        }
         auto *values = layout ? layout->getArray(key) : nullptr;
         if (!values || !attr || attr.size() != values->size())
           return fn.emitError("missing specialized owner layout");
@@ -656,15 +683,26 @@ void registerOrdered(Unit &u) {
                RewriterBase &b) -> llvm::Error {
     auto f = p.services.get<CallFacts>();
     auto fn = o->getParentOfType<func::FuncOp>();
+    bool projected = fn->hasAttr("kir.iteration");
     for (auto arg : fn.getArguments())
       if (isa<MemRefType>(arg.getType())) {
-        auto *obj = f->arguments[arg.getArgNumber()].getAsObject();
+        auto source = fn.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(), "kir.source");
+        auto *obj = f->arguments[projected && source ? source.getInt()
+                                                     : arg.getArgNumber()].getAsObject();
         for (auto key : {"shape", "strides"}) {
+          std::string attr = std::string("block.") + key;
+          if (projected) {
+            auto layout = projectedLayout(fn, arg.getArgNumber(), *f,
+                                          StringRef(key) == "shape", true);
+            if (!layout)
+              return llvm::createStringError("missing projected owner layout");
+            fn.setArgAttr(arg.getArgNumber(), attr, layout);
+            continue;
+          }
           SmallVector<int64_t> ds;
           for (auto &v : *obj->getArray(key))
             ds.push_back(*v.getAsInteger());
-          fn.setArgAttr(arg.getArgNumber(), std::string("block.") + key,
-                        b.getDenseI64ArrayAttr(ds));
+          fn.setArgAttr(arg.getArgNumber(), attr, b.getDenseI64ArrayAttr(ds));
         }
         if (auto ag = obj->getInteger("alias_group"))
           fn.setArgAttr(arg.getArgNumber(), "block.alias_group",

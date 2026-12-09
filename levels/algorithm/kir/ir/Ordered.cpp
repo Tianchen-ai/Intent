@@ -117,7 +117,7 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
   bool registerSlices = dialect == "block" || dialect == "triton_src" ||
                         dialect == "ct_src";
   auto axes = op.getAttrOfType<DenseI64ArrayAttr>("axes");
-  if (!axes || !op.getNumOperands() || axes.size() != op.getNumOperands() ||
+  if (!axes || axes.size() != op.getNumOperands() ||
       body.getNumArguments() != op.getNumOperands() || body.empty() ||
       body.back().getName().stripDialect() != "end")
     return op.emitError("owner axes and region signature disagree");

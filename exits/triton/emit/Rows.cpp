@@ -276,8 +276,20 @@ void addRowRules(TerminalPrinter &printer) {
   ops["triton_src.ne"] = PrintRule::format("$r0 = $0!=$1");
   ops["triton_src.member_tile"] = PrintRule::format(
       "$r0 = tl.broadcast_to($0[None,:],(ROWS,WIDTH)).to(tl.int32)");
-  ops["triton_src.summary_reduce"] = PrintRule::format(
-      "$r0 = tl.reduce(($1.to(tl.int32),tl.where($1,$0,0.),tl.full((ROWS,WIDTH),0.,tl.float32)),1,merge_moments)");
+  ops["triton_src.summary_reduce"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint point, PrintContext &c) {
+        if (point != PrintPoint::Enter)
+          return llvm::Error::success();
+        auto type = cast<RankedTensorType>(v.operandType(0));
+        auto shape = type.hasStaticShape()
+                         ? "(" + std::to_string(type.getDimSize(0)) + "," +
+                               std::to_string(type.getDimSize(1)) + ")"
+                         : "(ROWS,WIDTH)";
+        c.line(v.result(0) + " = tl.reduce((" + v.operand(1) +
+               ".to(tl.int32),tl.where(" + v.operand(1) + "," + v.operand(0) +
+               ",0.),tl.full(" + shape + ",0.,tl.float32)),1,merge_moments)");
+        return llvm::Error::success();
+      });
   ops["triton_src.summary_identity"] = PrintRule::format(
       "$r0 = (tl.full((ROWS,),0,tl.int32),tl.full((ROWS,),0.,tl.float32),tl.full((ROWS,),0.,tl.float32))");
   ops["triton_src.summary_merge"] = PrintRule::format(

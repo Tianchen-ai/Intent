@@ -121,7 +121,14 @@ struct ConvertStrip : OpConversionPattern<scf::ForOp> {
       });
     projection.payloads = &payloads;
     projection.shared = &shared;
-    auto results = members
+    bool rectangularFold = panel && t.space.hasAttr("block.row_projection") &&
+                           !guard.lower.value && !guard.upper.value &&
+                           getConstantIntValue(source.getLowerBound()) == 0 &&
+                           getConstantIntValue(source.getUpperBound()).has_value() &&
+                           llvm::all_of(source.getResultTypes(), [](Type type) {
+                             return isa<FloatType>(type);
+                           });
+    auto results = members || rectangularFold
                        ? t.projectMemberPoints(projection, points, c.extremes.lookup(source))
                        : t.projectPanelPoints(projection, points, guard);
     points.erase();
