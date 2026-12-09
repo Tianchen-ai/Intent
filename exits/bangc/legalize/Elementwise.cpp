@@ -97,6 +97,36 @@ struct LocalCastIntrinsic : OpConversionPattern<LocalApplyOp> {
   }
 };
 
+struct LocalExactHalfCast : OpConversionPattern<LocalApplyOp> {
+  LocalExactHalfCast(TypeConverter &converter, MLIRContext *context,
+                     const TargetProfile &profile)
+      : OpConversionPattern(converter, context, 3), profile(profile) {}
+
+  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto lanes = getConstantIntValue(args.getLanes());
+    if (!isa_and_nonnull<arith::TruncFOp>(singleScalar(op)) || !op.getFull() ||
+        args.getScratch() || op.getIndexedInputsAttr() ||
+        op.getInputDivisorsAttr() || !lanes || *lanes <= 0 || *lanes % 64)
+      return failure();
+    Value src = args.getInputs().front(), dst = args.getOutput();
+    if (!isa<MemRefType>(src.getType()) || !elementType(src).isF32() ||
+        !elementType(dst).isF16())
+      return failure();
+    constexpr StringLiteral implementation = "exits/bangc::ieee-half-rn";
+    if (auto error = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    auto narrow = b.create<VecHalfRnOp>(op.getLoc(), dst, src, args.getLanes());
+    narrow->setAttr("ci.implementation", b.getStringAttr(implementation));
+    bindPatternRuntimeSource(b, *op, profile, implementation);
+    b.eraseOp(op);
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+
 struct LocalI32Add : OpConversionPattern<LocalApplyOp> {
   using OpConversionPattern<LocalApplyOp>::OpConversionPattern;
 
@@ -612,7 +642,8 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
          arith::TruncFOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &profile) {
-          patterns.add<LocalPanelCast<arith::ExtFOp>, LocalPanelCast<arith::TruncFOp>>(
+          patterns.add<LocalExactHalfCast, LocalPanelCast<arith::ExtFOp>,
+                       LocalPanelCast<arith::TruncFOp>>(
               *converter, patterns.getContext(), profile);
         }, true, {},
         [](mlir::DialectRegistry &registry) {

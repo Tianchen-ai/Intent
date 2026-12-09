@@ -13,7 +13,8 @@ __mlu_func__ void narrow_half_rn(half *dst, const float *src, int lanes) {
       (out_addr + 2UL * (unsigned long)lanes <= in_addr ||
        in_addr + 4UL * (unsigned long)lanes <= out_addr);
 
-  int full = aligned_disjoint ? ((lanes / 128) * 128) : 0;
+  // A 64-element half destination also meets the byte-vector alignment.
+  int full = aligned_disjoint ? ((lanes / 64) * 64) : 0;
   if (full > 0) {
     __bang_float2half_rn(dst, (float *)src, full);
     for (int off = 0; off < full; off += 1024) {
