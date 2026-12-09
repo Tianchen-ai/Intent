@@ -144,8 +144,9 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
     if (kind != "contract" || !(elem.isF16() || elem.isBF16() || intDot))
       return p.dot.emitError(
           "no cooperative storage layout for this contraction");
-    shared("shared_left", elem, m * k, 2);
-    shared("shared_right", elem, n * k, 2);
+    int slots = setup.getAttrOfType<IntegerAttr>("dsa.panel_lookahead").getInt() ? 2 : 1;
+    shared("shared_left", elem, m * k, slots);
+    shared("shared_right", elem, n * k, slots);
     auto &rhs = *setup.getRegion(0).front().front().getNextNode();
     if (rhs.getAttrOfType<StringAttr>("dsa.transfer") != "filter-major-dma")
       shared("shared_transpose", elem, n * k);

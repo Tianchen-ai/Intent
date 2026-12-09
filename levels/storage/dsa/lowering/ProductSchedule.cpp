@@ -375,7 +375,7 @@ void applyBinary(ProductSchedule &s, Value output, Value lhs, Value rhs,
 
 void publishScalarTile(ProductSchedule &s, block::MatrixAccess &p, Value acc,
                        Value output, Value group, Value row, Value col,
-                       Value nr, Value nc) {
+                       Value nr, Value nc, int64_t pitch) {
   auto &b = s.b;
   auto loc = s.loc;
   Value zero = s.number(0), one = s.number(1);
@@ -397,7 +397,7 @@ void publishScalarTile(ProductSchedule &s, block::MatrixAccess &p, Value acc,
     return type.isF32() ? v : Value(b.create<arith::TruncFOp>(loc, type, v));
   };
   s.loop(zero, nr, one, [&](Value i) {
-    Value r = s.add(row, i), values = s.address(acc, i, {p.tile[1]});
+    Value r = s.add(row, i), values = s.address(acc, i, {pitch});
     Value batch = group, dest = r;
     if (routes) {
       Value address = s.address(routes, r, s.strides(routes));
@@ -436,6 +436,39 @@ void publishScalarTile(ProductSchedule &s, block::MatrixAccess &p, Value acc,
       b.create<StoreElementOp>(loc, to, zero, value);
     });
   });
+}
+
+void applyColumnBias(ProductSchedule &s, block::MatrixAccess &p, Value accum,
+                     Value nr, Value col, Value nc, int64_t pitch,
+                     Operation *end) {
+  auto &b = s.b;
+  auto loc = s.loc;
+  auto type = cast<MemRefType>(accum.getType()).getElementType();
+  Value zero = s.number(0);
+  for (auto *op = p.fold.getNextNode(); op != end; op = op->getNextNode()) {
+    Value view = cast<iblock::MatrixAddColumns>(op).getBias();
+    Value buffer = s.buffer("bias_" + std::to_string(p.slot(view)));
+    if (s.pitch(view) == 1) {
+      Value source = s.address(view, col, {1});
+      b.create<TransferOp>(loc, buffer, source, nc, false);
+      s.fence(FenceScope::Transfer);
+    } else {
+      s.loop(zero, nc, s.number(1), [&](Value j) {
+        Value src = s.address(view, s.add(col, j), s.strides(view));
+        Value value = b.create<LoadElementOp>(loc, type, src, zero);
+        b.create<StoreElementOp>(loc, buffer, j, value);
+      });
+    }
+    s.loop(zero, nr, s.number(1), [&](Value i) {
+      Value output = s.address(accum, i, {pitch});
+      Value lanes = s.number(pitch);
+      if (type.isInteger(32))
+        applyBinary<arith::AddIOp>(s, output, output, buffer, lanes, type);
+      else
+        applyBinary<arith::AddFOp>(s, output, output, buffer, lanes, type);
+    });
+    s.fence(FenceScope::Compute);
+  }
 }
 
 void accumulateSparsePanels(ProductSchedule &s, block::MatrixAccess &p,
@@ -720,33 +753,39 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
 namespace {
 LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
     MatrixSetup setup, const MatrixStorage &storage, RewriterBase &b) {
-  Value lhs = p.dot.getOperand(0), rhs = p.dot.getOperand(1);
-  Value out = p.domain.getOperand(0);
   auto element = [](Value v) { return cast<MemRefType>(v.getType()).getElementType(); };
-  if (!isa<iblock::MatrixContract>(&p.dot) || p.offsets() || p.routed() ||
-      !element(lhs).isF16() || !element(rhs).isF16() ||
-      setup->getAttrOfType<StringAttr>("dsa.writeback") != "pitched-dma")
-    return success();
-  auto *next = p.fold.getNextNode();
-  bool narrow = isa_and_nonnull<iblock::MatrixConvertMatrix>(next) && element(out).isF16();
-  if (!isa_and_nonnull<iblock::MatrixPublish>(narrow ? next->getNextNode() : next) ||
-      !(narrow || element(out).isF32()))
-    return success();
-  auto lookahead = setup->getAttrOfType<IntegerAttr>("dsa.panel_lookahead");
+  Value lhs = p.dot.getOperand(0), rhs = p.dot.getOperand(1), out = p.domain.getOperand(0);
+  auto input = element(lhs);
+  bool int8 = input.isInteger(8);
+  bool checked = input.isBF16() && !kir::permitsBf16Dot(&p.dot);
+  Type accType = int8 ? Type(b.getI32Type()) : Type(b.getF32Type());
+  auto *epilogue = p.fold.getNextNode();
+  while (isa_and_nonnull<iblock::MatrixAddColumns>(epilogue))
+    epilogue = epilogue->getNextNode();
+  auto output = element(out);
+  bool narrow = !int8 && isa_and_nonnull<iblock::MatrixConvertMatrix>(epilogue) &&
+                (output.isF16() || output.isBF16());
+  bool direct = setup->getAttrOfType<StringAttr>("dsa.writeback") == "pitched-dma" &&
+      (narrow || output == accType) &&
+      isa_and_nonnull<iblock::MatrixPublish>(narrow ? epilogue->getNextNode() : epilogue);
+
   int64_t bm = p.tile[0], bn = p.tile[1], bk = p.tile[2];
-  if (!lookahead || !lookahead.getInt() || p.shape[0] % bm || p.shape[1] % bn)
-    return success();
   auto &feeds = setup.getTransfers().front();
-  bool filterMajor = feeds.front().getNextNode()->getAttrOfType<StringAttr>("dsa.transfer")
-                     == "filter-major-dma";
-  const auto &grid = storage.coreGrid;
+  auto lhsMode = feeds.front().getAttrOfType<StringAttr>("dsa.transfer");
+  auto rhsMode = feeds.front().getNextNode()->getAttrOfType<StringAttr>("dsa.transfer");
+  bool filterMajor = rhsMode == "filter-major-dma";
+  bool packRight = rhsMode == "indexed-pack";
+  bool lookahead = setup->getAttrOfType<IntegerAttr>("dsa.panel_lookahead").getInt() != 0;
+  auto &grid = storage.coreGrid;
+  int64_t cores = storage.coresPerCluster;
   int64_t coreRows = bm / grid.rows, coreCols = bn / grid.columns;
   int64_t stageRows = coreRows / grid.leftStages;
   int64_t bankCols = grid.filterColumns, banks = coreCols / bankCols;
-  int64_t transposeCols = bn / storage.coresPerCluster;
-  if (grid.leftStages != 2 || storage.coresPerCluster != 4 ||
-      (!filterMajor && (bn % storage.coresPerCluster || transposeCols > stageRows)))
-    return success();
+  int64_t transposeCols = bn / cores;
+  if (grid.leftStages != 2 || !llvm::isPowerOf2_64(cores) ||
+      bm % cores || bn % cores || std::max(bm / cores, transposeCols) > stageRows)
+    return setup.emitOpError("unsupported cooperative activation and transpose partition");
+
   auto fn = p.fn;
   auto loc = p.dot.getLoc();
   auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.storage_layout");
@@ -761,17 +800,25 @@ LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
   auto i64 = b.getI64Type();
   auto cluster = b.create<ClusterRangeOp>(loc, i64, i64, i64, i64, b.getI1Type());
   Value zero = s.number(0), one = s.number(1);
-  Value core = b.create<arith::AndIOp>(loc, cluster.getCore(),
-                                       s.number(storage.coresPerCluster - 1));
+  Value falseFlag = b.create<arith::ConstantIntOp>(loc, 0, 1);
+  Value trueFlag = b.create<arith::ConstantIntOp>(loc, 1, 1);
+  Value inputZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(input));
+  Value accZero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(accType));
+  Value core = b.create<arith::AndIOp>(loc, cluster.getCore(), s.number(cores - 1));
   Value coreRow = s.mul(s.quotient(core, grid.columns), s.number(coreRows));
   Value coreCol = s.mul(b.create<arith::RemSIOp>(loc, core, s.number(grid.columns)),
                        s.number(coreCols));
-  Value computeCore = b.create<arith::XOrIOp>(
-      loc, cluster.getMemoryCore(), b.create<arith::ConstantIntOp>(loc, 1, 1));
-  Value sharedL[] = {s.buffer("shared_left", 0), s.buffer("shared_left", 1)};
-  Value sharedR[] = {s.buffer("shared_right", 0), s.buffer("shared_right", 1)};
-  Value activation[] = {s.buffer("left", 0), s.buffer("left", 1)};
-  Value filters = filterMajor ? Value{} : s.buffer("shared_transpose");
+  Value computeCore = b.create<arith::XOrIOp>(loc, cluster.getMemoryCore(), trueFlag);
+  Value lhsShared[] = {s.buffer("shared_left"),
+                       lookahead ? s.buffer("shared_left", 1) : Value{}};
+  Value rhsShared[] = {s.buffer("shared_right"),
+                       lookahead ? s.buffer("shared_right", 1) : Value{}};
+  Value activation[] = {s.buffer("left"), s.buffer("left", 1)};
+  Value transposed = filterMajor ? Value{} : s.buffer("shared_transpose");
+  Value partial = int8 ? s.buffer("partial") : Value{};
+  Value guard = checked ? s.buffer("guard") : Value{};
+  Value magnitude = checked ? s.buffer("magnitude") : Value{};
+  Value probe = checked ? s.buffer("transpose_guard") : Value{};
   SmallVector<Value> weights, acc;
   for (int64_t bank = 0; bank < banks; ++bank) {
     weights.push_back(s.buffer("filters", bank));
@@ -785,6 +832,34 @@ LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
       b.create<scf::YieldOp>(loc);
     });
   };
+  auto choose = [&](Value cond, llvm::function_ref<Value()> yes,
+                    llvm::function_ref<Value()> no) {
+    auto branch = b.create<scf::IfOp>(loc, TypeRange{b.getI1Type()}, cond, true);
+    auto lower = [&](Block *block, llvm::function_ref<Value()> body) {
+      OpBuilder::InsertionGuard saved(b);
+      b.setInsertionPointToStart(block);
+      b.create<scf::YieldOp>(loc, body());
+    };
+    lower(branch.thenBlock(), yes);
+    lower(branch.elseBlock(), no);
+    return branch.getResult(0);
+  };
+  auto bound = [&](Value extent, Value first, int64_t tile) -> Value {
+    Value tail = b.create<arith::SubIOp>(loc, extent, first);
+    Value remaining = b.create<arith::MaxSIOp>(loc, zero, tail);
+    return b.create<arith::MinSIOp>(loc, s.number(tile), remaining);
+  };
+  auto positive = [&](Value v) {
+    return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, v, zero);
+  };
+  Value offsets = p.offsets(), routes = p.routes();
+  auto readIndex = [&](Value view, Value i) {
+    Value address = s.address(view, i, s.strides(view));
+    Value value = b.create<LoadElementOp>(loc, b.getI32Type(), address, zero);
+    return b.create<arith::ExtSIOp>(loc, i64, value).getResult();
+  };
+  int64_t routeWidth = routes
+      ? fn.getArgAttrOfType<DenseI64ArrayAttr>(p.slot(out), "block.shape")[1] : 0;
   auto address = [&](Value base, StringRef kName, StringRef batchName,
                      Value k, Value batch, Value free) {
     int64_t kAxis = p.axis(kName), batchAxis = p.axis(batchName);
@@ -796,108 +871,322 @@ LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
   int64_t lhsPitch = p.stride(lhs, p.freeAxis(lhs, p.axis("lhs_k"), p.axis("lhs_batch")));
   int64_t rhsPitch = p.stride(rhs, filterMajor
       ? p.freeAxis(rhs, p.axis("rhs_k"), p.axis("rhs_batch")) : p.axis("rhs_k"));
-  int64_t nTiles = p.shape[1] / bn, mTiles = p.shape[0] / bm;
+  auto copy = [&](Value dst, Value src, int64_t elements, bool async) {
+    b.create<TransferOp>(loc, dst, src, s.number(elements), async);
+  };
+  auto transpose = [&](Value rhsPanel) {
+    branch(computeCore, [&] {
+      Value first = s.mul(core, s.number(transposeCols));
+      s.transfer(activation[0], s.address(rhsPanel, first, {1}),
+                 s.number(transposeCols), transposeCols, bn, s.number(bk));
+      s.fence(FenceScope::SharedRead);
+      b.create<TransposePanelOp>(loc, activation[1], activation[0], s.number(bk),
+                                 s.number(transposeCols));
+      s.fence(FenceScope::Compute);
+      copy(s.address(transposed, first, {bk}), activation[1], transposeCols * bk, false);
+      s.fence(FenceScope::All);
+    });
+    s.fence(FenceScope::Cluster);
+  };
+  int64_t nTiles = layout.getAs<IntegerAttr>("column_tiles").getInt();
+  int64_t mTiles = layout.getAs<IntegerAttr>("row_tiles").getInt();
   s.loop(cluster.getId(), cluster.getLimit(), cluster.getStride(), [&](Value job) {
     Value group = s.quotient(job, mTiles * nTiles);
     Value rTile = b.create<arith::RemSIOp>(loc, s.quotient(job, nTiles), s.number(mTiles));
-    Value row = s.mul(rTile, s.number(bm));
-    Value staggered = nTiles > 1 ? s.add(job, rTile) : job;
+    Value firstRow = s.mul(rTile, s.number(bm));
+    Value staggered = !offsets && nTiles > 1 ? s.add(job, rTile) : job;
     Value col = s.mul(b.create<arith::RemSIOp>(loc, staggered, s.number(nTiles)), s.number(bn));
-    auto fetch = [&](Value l, Value r, Value k) {
-      s.transfer(l, address(lhs, "lhs_k", "lhs_batch", k, group, row),
-                 s.number(bk), bk, lhsPitch, s.number(bm));
-      int64_t width = filterMajor ? bk : bn;
-      s.transfer(r, address(rhs, "rhs_k", "rhs_batch", k, group, col),
-                 s.number(width), width, rhsPitch, s.number(filterMajor ? bn : bk));
-    };
-    branch(cluster.getMemoryCore(), [&] { fetch(sharedL[0], sharedR[0], zero); });
-    s.fence(FenceScope::Cluster);
-    s.loop(zero, s.number(p.shape[2] / bk), one, [&](Value step) {
-      Value k = s.mul(step, s.number(bk));
-      Value parity = b.create<arith::AndIOp>(loc, step, one);
-      Value even = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, parity, zero);
-      auto choose = [&](Value a, Value z) -> Value {
-        return b.create<SelectPanelOp>(loc, a.getType(), even, a, z);
-      };
-      Value currentL = choose(sharedL[0], sharedL[1]);
-      Value currentR = choose(sharedR[0], sharedR[1]);
-      Value nextL = choose(sharedL[1], sharedL[0]);
-      Value nextR = choose(sharedR[1], sharedR[0]);
-      if (!filterMajor) {
+    Value row = offsets ? s.add(firstRow, readIndex(offsets, group)) : firstRow;
+    Value endM = offsets ? readIndex(offsets, s.add(group, one)) : s.number(p.shape[0]);
+    Value endN = s.number(p.shape[1]);
+    bool fullRows = !offsets && p.shape[0] % bm == 0;
+    bool fullCols = p.shape[1] % bn == 0;
+    Value nr = fullRows ? s.number(bm) : bound(endM, row, bm);
+    Value nc = fullCols ? s.number(bn) : bound(endN, col, bn);
+    auto tile = [&] {
+      if (int8 || checked || p.shape[2] == 0) {
         branch(computeCore, [&] {
-          Value first = s.mul(core, s.number(transposeCols));
-          s.transfer(activation[0], s.address(currentR, first, {1}),
-                     s.number(transposeCols), transposeCols, bn, s.number(bk));
-          s.fence(FenceScope::SharedRead);
-          b.create<TransposePanelOp>(loc, activation[1], activation[0], s.number(bk),
-                                     s.number(transposeCols));
+          for (Value bank : acc)
+            b.create<LocalFillOp>(loc, bank, s.number(coreRows * bankCols), accZero);
           s.fence(FenceScope::Compute);
-          Value dest = s.address(filters, first, {bk});
-          b.create<TransferOp>(loc, dest, activation[1], s.number(transposeCols * bk), false);
-          s.fence(FenceScope::All);
         });
-        s.fence(FenceScope::Cluster);
       }
-      Value nextK = s.add(k, s.number(bk));
-      Value more = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nextK, s.number(p.shape[2]));
-      branch(b.create<arith::AndIOp>(loc, cluster.getMemoryCore(), more),
-             [&] { fetch(nextL, nextR, nextK); });
-      branch(computeCore, [&] {
-        Value l = s.address(currentL, coreRow, {bk});
-        Value r = s.address(filterMajor ? currentR : filters, coreCol, {bk});
-        auto copyLeft = [&](int stage) {
-          Value src = s.address(l, s.number(stage * stageRows), {bk});
-          b.create<TransferOp>(loc, activation[stage], src, s.number(stageRows * bk), true);
+      auto weightsSource = [&](Value right) {
+        return s.address(filterMajor ? right : transposed, coreCol, {bk});
+      };
+      auto runCompute = [&](Value left, Value right, Value k, Value nk, Value prior) -> Value {
+        Value l = s.address(left, coreRow, {bk});
+        Value r = weightsSource(right);
+        auto lhsStage = [&](int stage) {
+          copy(activation[stage], s.address(l, s.number(stage * stageRows), {bk}),
+               stageRows * bk, true);
         };
-        auto copyWeights = [&](int64_t bank) -> Value {
-          Value src = s.address(r, s.number(bank * bankCols), {bk});
-          b.create<TransferOp>(loc, weights[bank], src, s.number(bankCols * bk), true);
-          return src;
+        auto rhsBank = [&](int64_t bank) {
+          return s.address(r, s.number(bank * bankCols), {bk});
         };
-        copyLeft(0);
-        Value firstWeights = copyWeights(0);
+        auto result = [&](int64_t bank, int stage) -> Value {
+          return stage == 0 ? acc[bank] : s.address(acc[bank], s.number(stageRows), {bankCols});
+        };
+        Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, k, zero);
+        auto product = [&](int64_t bank, int stage, Value source) {
+          if (int8) {
+            b.create<Int8PanelContractOp>(loc, result(bank, stage), partial,
+                activation[stage], source, weights[bank], stageRows, bankCols, bk);
+            return;
+          }
+          auto dot = b.create<PanelContractOp>(loc, result(bank, stage), activation[stage],
+              source, weights[bank], carry, stageRows, bankCols, bk, false);
+          if (checked)
+            dot.setGuardedAttr(b.getUnitAttr());
+        };
+        lhsStage(0);
+        if (checked) {
+          lhsStage(1);
+          s.fence(FenceScope::SharedRead);
+          int64_t scratch = cast<MemRefType>(guard.getType()).getDimSize(0);
+          auto normal = [&](Value panel, int64_t count) -> Value {
+            return b.create<NormalProductPanelOp>(loc, b.getI1Type(), panel, magnitude,
+                guard, s.number(count), b.getI64IntegerAttr(scratch));
+          };
+          Value leftTop = normal(activation[0], stageRows * bk);
+          Value leftBottom = normal(activation[1], stageRows * bk);
+          Value ok = b.create<arith::AndIOp>(loc, leftTop, leftBottom);
+          for (int64_t bank = 0; bank < banks; ++bank) {
+            copy(probe, rhsBank(bank), bankCols * bk, false);
+            s.fence(FenceScope::SharedRead);
+            ok = b.create<arith::AndIOp>(loc, ok, normal(probe, bankCols * bk));
+            s.fence(FenceScope::Compute);
+            copy(weights[bank], probe, bankCols * bk, false);
+          }
+          Value bad = b.create<arith::XOrIOp>(loc, ok, trueFlag);
+          Value strict = b.create<arith::OrIOp>(loc, prior, bad);
+          choose(strict, [&] {
+            for (int64_t bank = 0; bank < banks; ++bank) {
+              Value columns = bound(nc, s.add(coreCol, s.number(bank * bankCols)), bankCols);
+              branch(positive(columns), [&] {
+                copy(probe, rhsBank(bank), bankCols * bk, false);
+                s.fence(FenceScope::SharedRead);
+                for (int stage = 0; stage < 2; ++stage) {
+                  Value rows = bound(nr, s.add(coreRow, s.number(stage * stageRows)), stageRows);
+                  branch(positive(rows), [&] {
+                    b.create<SubnormalBf16ProductOp>(loc, result(bank, stage),
+                        activation[stage], probe, rows, columns, nk, s.number(bk), s.number(bankCols));
+                  });
+                }
+              });
+            }
+            return strict;
+          }, [&] {
+            for (int stage = 0; stage < 2; ++stage)
+              for (int64_t bank = 0; bank < banks; ++bank)
+                product(bank, stage, rhsBank(bank));
+            s.fence(FenceScope::Compute);
+            return strict;
+          });
+          return strict;
+        }
+        copy(weights[0], rhsBank(0), bankCols * bk, true);
         s.fence(FenceScope::SharedRead);
         s.fence(FenceScope::SharedWeights);
-        copyLeft(1);
-        Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, k, zero);
-        SmallVector<Value> rows{firstWeights};
+        lhsStage(1);
         for (int64_t bank = 0; bank < banks; ++bank) {
           if (bank + 1 < banks)
-            rows.push_back(copyWeights(bank + 1));
-          b.create<PanelContractOp>(loc, acc[bank], activation[0], rows[bank], weights[bank],
-                                   carry, stageRows, bankCols, bk, false);
+            copy(weights[bank + 1], rhsBank(bank + 1), bankCols * bk, true);
+          product(bank, 0, rhsBank(bank));
           if (bank + 1 < banks)
             s.fence(FenceScope::SharedWeights);
         }
         s.fence(FenceScope::SharedRead);
-        for (int64_t bank = 0; bank < banks; ++bank) {
-          Value bottom = s.address(acc[bank], s.number(stageRows), {bankCols});
-          b.create<PanelContractOp>(loc, bottom, activation[1], rows[bank], weights[bank],
-                                   carry, stageRows, bankCols, bk, false);
-        }
+        for (int64_t bank = 0; bank < banks; ++bank)
+          product(bank, 1, rhsBank(bank));
         s.fence(FenceScope::Compute);
+        return prior;
+      };
+
+      auto reduction = [&](int64_t limit, int64_t step,
+          llvm::function_ref<Value(Value, Value)> body) -> Value {
+        if (!checked) {
+          s.loop(zero, s.number(limit), s.number(step),
+                 [&](Value i) { body(i, falseFlag); });
+          return falseFlag;
+        }
+        return b.create<scf::ForOp>(loc, s.castIndex(zero), s.castIndex(s.number(limit)),
+            s.castIndex(s.number(step)), ValueRange{falseFlag},
+            [&](OpBuilder &at, Location, Value i, ValueRange prior) {
+              OpBuilder::InsertionGuard saved(b);
+              b.restoreInsertionPoint(at.saveInsertionPoint());
+              b.create<scf::YieldOp>(loc, body(s.wide(i), prior.front()));
+            }).getResult(0);
+      };
+      auto usePanels = [&](Value l, Value r, Value k, Value nk, Value prior) {
+        Value strict = checked
+            ? choose(computeCore, [&] { return runCompute(l, r, k, nk, prior); },
+                     [&] { return prior; })
+            : prior;
+        if (!checked)
+          branch(computeCore, [&] { runCompute(l, r, k, nk, prior); });
+        s.fence(FenceScope::Cluster);
+        return strict;
+      };
+      auto pipeline = [&] {
+        auto fetch = [&](Value l, Value r, Value k) {
+          s.transfer(l, address(lhs, "lhs_k", "lhs_batch", k, group, row),
+                     s.number(bk), bk, lhsPitch, s.number(bm));
+          int64_t width = filterMajor ? bk : bn;
+          s.transfer(r, address(rhs, "rhs_k", "rhs_batch", k, group, col),
+                     s.number(width), width, rhsPitch, s.number(filterMajor ? bn : bk));
+        };
+        branch(cluster.getMemoryCore(), [&] { fetch(lhsShared[0], rhsShared[0], zero); });
+        s.fence(FenceScope::Cluster);
+        return reduction(p.shape[2] / bk, 1, [&](Value step, Value prior) {
+          Value k = s.mul(step, s.number(bk));
+          Value parity = b.create<arith::AndIOp>(loc, step, one);
+          Value even = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, parity, zero);
+          auto flip = [&](Value a, Value z) -> Value {
+            return b.create<SelectPanelOp>(loc, a.getType(), even, a, z);
+          };
+          Value l = flip(lhsShared[0], lhsShared[1]);
+          Value r = flip(rhsShared[0], rhsShared[1]);
+          if (!filterMajor)
+            transpose(r);
+          Value nextK = s.add(k, s.number(bk));
+          Value more = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nextK, s.number(p.shape[2]));
+          Value fetchNext = b.create<arith::AndIOp>(loc, cluster.getMemoryCore(), more);
+          branch(fetchNext, [&] {
+            fetch(flip(lhsShared[1], lhsShared[0]), flip(rhsShared[1], rhsShared[0]), nextK);
+          });
+          return usePanels(l, r, k, s.number(bk), prior);
+        });
+      };
+      auto padded = [&] {
+        return reduction(p.shape[2], bk, [&](Value k, Value prior) {
+          Value nk = bound(s.number(p.shape[2]), k, bk);
+          branch(computeCore, [&] {
+            int64_t aCount = bm / cores * bk, bCount = transposeCols * bk;
+            b.create<LocalFillOp>(loc, activation[0], s.number(std::max(aCount, bCount)), inputZero);
+            s.fence(FenceScope::Compute);
+            copy(s.address(lhsShared[0], core, {aCount}), activation[0], aCount, false);
+            Value right = filterMajor ? rhsShared[0] : transposed;
+            copy(s.address(right, core, {bCount}), activation[0], bCount, false);
+            if (!filterMajor && !packRight)
+              copy(s.address(rhsShared[0], core, {bCount}), activation[0], bCount, false);
+            s.fence(FenceScope::All);
+          });
+          s.fence(FenceScope::Cluster);
+          if (lhsMode == "pitched-dma") {
+            branch(cluster.getMemoryCore(), [&] {
+              s.transfer(lhsShared[0], address(lhs, "lhs_k", "lhs_batch", k, group, row),
+                         nk, bk, lhsPitch, nr);
+            });
+          } else {
+            branch(computeCore, [&] {
+              s.loop(core, nr, s.number(cores), [&](Value i) {
+                Value logical = s.add(row, i);
+                Value token = routes ? s.quotient(readIndex(routes, logical), routeWidth)
+                                     : logical;
+                if (lhsMode == "routed-row-dma") {
+                  Value source = address(lhs, "lhs_k", "lhs_batch", k, group, token);
+                  b.create<TransferOp>(loc, activation[0], source, nk, false);
+                  s.fence(FenceScope::Transfer);
+                } else {
+                  s.loop(zero, nk, one, [&](Value j) {
+                    Value source = address(lhs, "lhs_k", "lhs_batch", s.add(k, j), group, token);
+                    Value value = b.create<LoadElementOp>(loc, input, source, zero);
+                    b.create<StoreElementOp>(loc, activation[0], j, value);
+                  });
+                  s.fence(FenceScope::All);
+                }
+                Value dest = s.address(lhsShared[0], i, {bk});
+                b.create<TransferOp>(loc, dest, activation[0], nk, false);
+                s.fence(FenceScope::All);
+              });
+            });
+          }
+          if (packRight) {
+            branch(computeCore, [&] {
+              s.loop(core, nc, s.number(cores), [&](Value j) {
+                Value column = s.add(col, j);
+                s.loop(zero, nk, one, [&](Value t) {
+                  Value source = address(rhs, "rhs_k", "rhs_batch", s.add(k, t), group, column);
+                  Value value = b.create<LoadElementOp>(loc, input, source, zero);
+                  b.create<StoreElementOp>(loc, activation[0], t, value);
+                });
+                s.fence(FenceScope::All);
+                Value dest = s.address(transposed, j, {bk});
+                b.create<TransferOp>(loc, dest, activation[0], nk, false);
+                s.fence(FenceScope::All);
+              });
+            });
+          } else {
+            branch(cluster.getMemoryCore(), [&] {
+              Value source = address(rhs, "rhs_k", "rhs_batch", k, group, col);
+              s.transfer(rhsShared[0], source, filterMajor ? nk : nc,
+                         filterMajor ? bk : bn, rhsPitch, filterMajor ? nc : nk);
+            });
+          }
+          s.fence(FenceScope::Cluster);
+          if (!filterMajor && !packRight)
+            transpose(rhsShared[0]);
+          return usePanels(lhsShared[0], rhsShared[0], k, nk, prior);
+        });
+      };
+      Value strict;
+      if (!lookahead) {
+        strict = padded();
+      } else if (fullRows && fullCols) {
+        strict = pipeline();
+      } else {
+        Value rowsFull = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nr, s.number(bm));
+        Value colsFull = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nc, s.number(bn));
+        Value full = b.create<arith::AndIOp>(loc, rowsFull, colsFull);
+        strict = choose(full, pipeline, padded);
+      }
+      branch(computeCore, [&] {
+        Value r = s.add(row, coreRow);
+        Value liveRows = fullRows ? s.number(coreRows) : bound(nr, coreRow, coreRows);
+        auto strides = s.strides(out);
+        for (int64_t bank = 0; bank < banks; ++bank) {
+          Value first = s.add(coreCol, s.number(bank * bankCols));
+          Value c = s.add(col, first);
+          Value liveCols = fullCols ? s.number(bankCols) : bound(nc, first, bankCols);
+          auto write = [&] {
+            if (!direct) {
+              s.fence(FenceScope::Compute);
+              publishScalarTile(s, p, acc[bank], out, group, r, c, liveRows, liveCols, bankCols);
+              return;
+            }
+            applyColumnBias(s, p, acc[bank], liveRows, c, liveCols, bankCols, epilogue);
+            Value result = acc[bank];
+            if (narrow) {
+              result = s.fragment(result, 0, output);
+              Value count = s.number(coreRows * bankCols);
+              if (output.isBF16())
+                b.create<NarrowBf16AccumulatorOp>(loc, result, acc[bank], count, strict);
+              else
+                b.create<NarrowF16AccumulatorOp>(loc, result, acc[bank], count);
+              s.fence(FenceScope::Compute);
+            }
+            SmallVector<Value> coords;
+            if (p.rank(out) == 3)
+              coords.push_back(group);
+            coords.append({r, c});
+            s.transfer(s.address(out, coords, strides), result, liveCols,
+                       strides[strides.size() - 2], bankCols, liveRows);
+          };
+          if (fullRows && fullCols) {
+            write();
+          } else {
+            Value any = b.create<arith::AndIOp>(loc, positive(liveRows), positive(liveCols));
+            branch(any, write);
+          }
+        }
       });
       s.fence(FenceScope::Cluster);
-    });
-    branch(computeCore, [&] {
-      auto strides = s.strides(out);
-      for (int64_t bank = 0; bank < banks; ++bank) {
-        Value result = acc[bank];
-        if (narrow) {
-          result = s.fragment(result, 0, b.getF16Type());
-          Value count = s.number(coreRows * bankCols);
-          b.create<NarrowF16AccumulatorOp>(loc, result, acc[bank], count);
-          s.fence(FenceScope::Compute);
-        }
-        SmallVector<Value> coords;
-        if (p.rank(out) == 3)
-          coords.push_back(group);
-        coords.append({s.add(row, coreRow), s.add(s.add(col, coreCol), s.number(bank * bankCols))});
-        s.transfer(s.address(out, coords, strides), result, s.number(bankCols),
-                   strides[strides.size() - 2], bankCols, s.number(coreRows));
-      }
-    });
-    s.fence(FenceScope::Cluster);
+    };
+    if (offsets)
+      branch(positive(nr), tile);
+    else
+      tile();
   });
   b.eraseOp(&p.domain);
   return success();
@@ -912,7 +1201,9 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
   if (!setup || (!scaled && !sparse && !isa<iblock::MatrixContract>(&p.dot)))
     return success();
   if (setup->hasAttr("dsa.core_tile"))
-    return materializeCooperativeMatrix(p, setup, storage, b);
+    return isa<iblock::MatrixContract>(&p.dot)
+               ? materializeCooperativeMatrix(p, setup, storage, b)
+               : success();
   auto writeback = setup->getAttrOfType<StringAttr>("dsa.writeback");
   bool routed = p.routed();
   auto elem = [](Value v) { return cast<MemRefType>(v.getType()).getElementType(); };
@@ -1195,34 +1486,10 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
     }
     if (!direct) {
       s.fence(FenceScope::Compute);
-      publishScalarTile(s, p, acc, out, group, row, col, nr, nc);
+      publishScalarTile(s, p, acc, out, group, row, col, nr, nc, bn);
       return;
     }
-    for (Operation *op = firstBias; op != epilogue; op = op->getNextNode()) {
-      auto bias = cast<iblock::MatrixAddColumns>(op);
-      Value view = bias.getBias();
-      Value buffer = s.buffer(("bias_" + std::to_string(p.slot(view))));
-      if (s.pitch(view) == 1) {
-        Value source = s.address(view, col, {1});
-        b.create<TransferOp>(loc, buffer, source, nc, false);
-        s.fence(FenceScope::Transfer);
-      } else {
-        s.loop(zero, nc, s.number(1), [&](Value j) {
-          Value src = s.address(view, s.add(col, j), s.strides(view));
-          Value value = b.create<LoadElementOp>(loc, accType, src, zero);
-          b.create<StoreElementOp>(loc, buffer, j, value);
-        });
-      }
-      s.loop(zero, nr, s.number(1), [&](Value i) {
-        Value output = s.address(acc, i, {bn});
-        Value lanes = s.number(bn);
-        if (int8)
-          applyBinary<arith::AddIOp>(s, output, output, buffer, lanes, accType);
-        else
-          applyBinary<arith::AddFOp>(s, output, output, buffer, lanes, accType);
-      });
-      s.fence(FenceScope::Compute);
-    }
+    applyColumnBias(s, p, acc, nr, col, nc, bn, epilogue);
     Value result = acc;
     if (narrow) {
       result = s.fragment(acc, 0, outputType);
