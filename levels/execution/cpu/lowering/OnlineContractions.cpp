@@ -2,6 +2,8 @@
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/execution/cpu/ir/OrderedGeometry.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/structured/shared/ir/OnlinePair.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -114,8 +116,9 @@ struct LowerLaneSum : OpRewritePattern<OrderedLaneSum> {
 struct OnlineContractions
     : PassWrapper<OnlineContractions, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OnlineContractions)
-  explicit OnlineContractions(const CallFacts *facts) : facts(facts) {}
-  const CallFacts *facts;
+  explicit OnlineContractions(const compilerinfra::TargetProfile &profile)
+      : profile(profile) {}
+  const compilerinfra::TargetProfile &profile;
 
   void runOnOperation() final {
     shared::OnlineLanes lanes;
@@ -126,14 +129,54 @@ struct OnlineContractions
       if (fn->getAttrOfType<StringAttr>("kir.normalization") != "online-eligible")
         continue;
       auto result = fn.walk([&](OrderedOwnerSpace space) {
+        // Decisions can choose a matrix contraction with a retained score
+        // strip. Its PV is tiled independently of the scalar recurrence.
+        auto *machine = profile.services.get<RowMachine>();
+        auto *facts = profile.services.get<CallFacts>();
+        auto batch = space->getAttrOfType<IntegerAttr>("cpu.owner_batch");
+        if (!machine || !facts || space->hasAttr("cpu.score_tile") ||
+            space->hasAttr("cpu.owner_pitch") ||
+            (batch && batch.getInt() > machine->packedOwners))
+          return WalkResult::advance();
+        SmallVector<std::tuple<Operation *, StringRef, Attribute>> scoreUses;
+        space.walk([&](Operation *op) {
+          for (StringRef name : {"cpu.record_score", "cpu.replay_score"})
+            if (auto attr = op->removeAttr(name))
+              scoreUses.emplace_back(op, name, attr);
+        });
         bool changed = false;
         if (failed(shared::fuseOnlineOwnerStrips(*space, lanes, {}, &changed)))
           return WalkResult::interrupt();
-        if (changed && facts) {
-          RewritePatternSet patterns(space.getContext());
-          patterns.add<LowerLaneSum>(space.getContext(), *facts);
-          walkAndApplyPatterns(space, FrozenRewritePatternSet(std::move(patterns)));
+        if (!changed) {
+          for (auto &[op, name, attr] : scoreUses)
+            op->setAttr(name, attr);
+          return WalkResult::advance();
         }
+        space->removeAttr("cpu.score_cache");
+        space->removeAttr("cpu.batch_score_window");
+        std::optional<OwnerReuse> reuse;
+        if (auto axis = space->getAttrOfType<IntegerAttr>("cpu.innermost_owner")) {
+          reuse = sharedInterval(space, *facts, *machine);
+          if (!reuse || reuse->axis != axis.getInt()) {
+            reuse.reset();
+            space->removeAttr("cpu.innermost_owner");
+            space->setAttr("cpu.owner_batch", Builder(space.getContext()).getI64IntegerAttr(1));
+          }
+        }
+        if (auto geometry = orderedGeometry(*space, profile))
+          space->setAttr("cpu.vector_panel", geometry);
+        else
+          space->removeAttr("cpu.vector_panel");
+        RewritePatternSet patterns(space.getContext());
+        patterns.add<LowerLaneSum>(space.getContext(), *facts);
+        walkAndApplyPatterns(space, FrozenRewritePatternSet(std::move(patterns)));
+        space.walk([&](Operation *op) {
+          if (reuse && op->getNumResults() == 1 &&
+              invariantOwnerValue(op->getResult(0), *space, *reuse))
+            op->setAttr("cpu.owner_common", UnitAttr::get(space.getContext()));
+          else
+            op->removeAttr("cpu.owner_common");
+        });
         return WalkResult::advance();
       });
       if (result.wasInterrupted())
@@ -143,7 +186,7 @@ struct OnlineContractions
 };
 } // namespace
 
-void addOnlineContractions(OpPassManager &pm, const CallFacts *facts) {
-  pm.addPass(std::make_unique<OnlineContractions>(facts));
+void addOnlineContractions(OpPassManager &pm, const compilerinfra::TargetProfile &profile) {
+  pm.addPass(std::make_unique<OnlineContractions>(profile));
 }
 } // namespace intentdsl::cpu

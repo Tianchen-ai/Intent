@@ -105,7 +105,7 @@ def test_weft_rvv_small_m_gemm_cost_model():
 
 
 def test_weft_attention_specialized_equal_dims_and_sliding_window(tmp_path, monkeypatch):
-    """Weft 2D outer_contract handles integer-specialized Q==K dims and two-sided sliding windows."""
+    """The CPU recurrence handles specialized extents and two-sided sliding windows."""
     pytest.importorskip("weft_core")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     library = resolve_compiler_library()
@@ -139,9 +139,9 @@ def test_weft_attention_specialized_equal_dims_and_sliding_window(tmp_path, monk
     with Compiler(library) as base:
         with base.derive({"exits": {"weft": {"options": {**x86_opts, "arguments": attn_args}}}}) as cc:
             attn_ir = cc.compile(
-                specialized_mlir.encode(), exit="weft", through="weft@realized", text=True
+                specialized_mlir.encode(), exit="weft", through="cpu@vectorized", text=True
             ).decode()
-        assert attn_ir.count('"weft_host.task_contract"') >= 2
+        assert attn_ir.count("vector.reduction <add>") == 1
 
         # 2. Sliding-window attention IR contract + numerical verification (including zero-mass window=0).
         swa_args = [
@@ -156,10 +156,11 @@ def test_weft_attention_specialized_equal_dims_and_sliding_window(tmp_path, monk
             swa_ir = cc.compile(
                 I.canonical_ir(examples.sliding_window_attention),
                 exit="weft",
-                through="weft@realized",
+                through="cpu@vectorized",
                 text=True,
             ).decode()
-        assert swa_ir.count("weft_host.task_contract") >= 4
+        assert swa_ir.count("vector.reduction <add>") == 1
+        assert "arith.cmpi sle" in swa_ir and "arith.cmpi sgt" in swa_ir
 
     torch.manual_seed(0)
     q = torch.randn((1, 4, 64, 64), dtype=torch.float16)

@@ -3,6 +3,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "Dialect.h.inc"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
@@ -429,11 +430,109 @@ struct Reduction : OpRewritePattern<vector::ReductionOp> {
     return success();
   }
 };
+
+struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
+  ValueContraction(MLIRContext *ctx, const compilerinfra::TargetProfile &profile,
+                   bool brgemm)
+      : OpRewritePattern(ctx, brgemm ? 2 : 1), profile(profile), brgemm(brgemm) {}
+
+  LogicalResult matchAndRewrite(vector::ContractionOp op,
+                                PatternRewriter &rw) const override {
+    auto maps = op.getIndexingMapsArray();
+    auto m = getAffineDimExpr(0, op.getContext());
+    auto n = getAffineDimExpr(1, op.getContext());
+    auto k = getAffineDimExpr(2, op.getContext());
+    if (op.getKind() != vector::CombiningKind::ADD ||
+        maps != SmallVector<AffineMap>{AffineMap::get(3, 0, {m, k}, op.getContext()),
+                                     AffineMap::get(3, 0, {k, n}, op.getContext()),
+                                     AffineMap::get(3, 0, {m, n}, op.getContext())})
+      return failure();
+    auto bound = [](Value v) -> Value {
+      auto cast = v.getDefiningOp<UnrealizedConversionCastOp>();
+      if (cast && cast.getInputs().size() == 1 &&
+          isa<WeftType>(cast.getInputs().front().getType()))
+        return cast.getInputs().front();
+      return {};
+    };
+    Value lhs = bound(op.getLhs()), rhs = bound(op.getRhs()), acc = bound(op.getAcc());
+    if (!lhs || !rhs || !acc)
+      return failure();
+    auto left = cast<WeftType>(lhs.getType()), right = cast<WeftType>(rhs.getType());
+    auto result = cast<WeftType>(acc.getType());
+    if (left.getAxes().size() != 2 || right.getAxes().size() != 2 ||
+        result.getAxes().size() != 2 || left.getAxes()[1] != right.getAxes()[0] ||
+        left.getAxes()[0] != result.getAxes()[0] ||
+        right.getAxes()[1] != result.getAxes()[1])
+      return failure();
+    StringRef engine = "vector";
+    StringAttr implementation = rw.getStringAttr("exits/weft::weft-simd-fma");
+    if (brgemm) {
+      auto selected = op->getAttrOfType<StringAttr>("ci.implementation");
+      auto elt = left.getElementType();
+      if (!selected || right.getElementType() != elt ||
+          !result.getElementType().isF32() || left.getDims()[0] < 8 ||
+          left.getDims()[1] < 2 || left.getDims()[1] % 2 ||
+          (elt.isBF16() ? selected != "exits/weft::onednn-brgemm-bf16"
+                        : !elt.isF16() || selected != "exits/weft::onednn-brgemm-f16"))
+        return rw.notifyMatchFailure(op, "BRGEMM requires an aligned BF16 or F16 value strip");
+      if (auto err = profile.checkImplementation(selected.getValue())) {
+        llvm::consumeError(std::move(err));
+        return rw.notifyMatchFailure(op, "BRGEMM engine is unavailable");
+      }
+      implementation = selected;
+      engine = selected.getValue().split("::").second;
+    }
+    auto loc = op.getLoc();
+    auto product = rw.create<TaskContractOp>(
+        loc, result, ValueRange{lhs, rhs}, "outer_contract",
+        ArrayRef<int64_t>{left.getAxes()[1]}, result.getElementType(), engine,
+        brgemm && left.getElementType().isBF16());
+    product->setAttr("ci.implementation", implementation);
+    Value sum = binary(rw, loc, "add", acc, product,
+                       op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath"));
+    rw.replaceOp(op, castBetween(rw, loc, op.getType(), sum));
+    return success();
+  }
+
+  const compilerinfra::TargetProfile &profile;
+  bool brgemm;
+};
 } // namespace
+
+LogicalResult realizeOrderedContractions(Operation &kernel,
+                                         const compilerinfra::TargetProfile &profile) {
+  SmallVector<Operation *> stripOps;
+  kernel.walk([&](vector::ContractionOp contract) {
+    stripOps.push_back(contract);
+    llvm::append_range(stripOps, contract->getUsers());
+  });
+  if (stripOps.empty())
+    return success();
+  RewritePatternSet patterns(kernel.getContext());
+  patterns.add<ValueContraction>(kernel.getContext(), profile, true);
+  patterns.add<ValueContraction>(kernel.getContext(), profile, false);
+  patterns.add<Reconcile>(kernel.getContext());
+  GreedyRewriteConfig config;
+  config.strictMode = GreedyRewriteStrictness::ExistingAndNewOps;
+  config.fold = false;
+  config.cseConstants = false;
+  return applyOpPatternsGreedily(stripOps, std::move(patterns), config);
+}
 
 void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
   gate.illegalDialects.insert(vector::VectorDialect::getDialectNamespace().str());
   gate.illegalOps.insert(UnrealizedConversionCastOp::getOperationName().str());
+  for (bool brgemm : {true, false})
+    unit.patterns.push_back(
+        {{brgemm ? "value-contraction-brgemm" : "value-contraction-vector",
+          "weft@realized", compilerinfra::PatternKind::Rewrite,
+          {vector::ContractionOp::getOperationName().str()},
+          [brgemm](RewritePatternSet &patterns, TypeConverter *,
+                   const compilerinfra::TargetProfile &profile) {
+            patterns.add<ValueContraction>(patterns.getContext(), profile, brgemm);
+          }, true, {},
+          [](DialectRegistry &r) { r.insert<WeftHostDialect, vector::VectorDialect>(); }},
+         COMPILERINFRA_SOURCE});
   unit.patterns.push_back(
       {{"member-vectors", "weft@realized", compilerinfra::PatternKind::Rewrite,
         {vector::TransferReadOp::getOperationName().str(),

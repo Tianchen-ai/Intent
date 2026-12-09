@@ -364,9 +364,10 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
   intentdsl::CallFacts facts;
   RecordFields record;
   int64_t tailVecWidth;
+  const compilerinfra::TargetProfile &profile;
   Lower(StringRef p, const intentdsl::CallFacts &f, const RecordFields &r,
-        int64_t tv)
-      : phase(p.str()), facts(f), record(r), tailVecWidth(tv) {}
+        int64_t tv, const compilerinfra::TargetProfile &target)
+      : phase(p.str()), facts(f), record(r), tailVecWidth(tv), profile(target) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<intentdsl::wefthost::WeftHostDialect, arith::ArithDialect,
                     math::MathDialect>();
@@ -393,7 +394,7 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
         return;
       }
     } else if (intentdsl::cpu::ownerTask(f)) {
-      if (failed(lowerWeftOrdered(f, facts, record.grouped))) {
+      if (failed(lowerWeftOrdered(f, facts, record.grouped, profile))) {
         signalPassFailure();
         return;
       }
@@ -437,8 +438,8 @@ struct PublishWeftRowAndOrderedABI
 
 void lower(OpPassManager &pm, StringRef phase,
            const intentdsl::CallFacts &facts, const RecordFields &record,
-           int64_t tailVecWidth) {
-  pm.addPass(std::make_unique<Lower>(phase, facts, record, tailVecWidth));
+           int64_t tailVecWidth, const compilerinfra::TargetProfile &profile) {
+  pm.addPass(std::make_unique<Lower>(phase, facts, record, tailVecWidth, profile));
 }
 
 void publishWeftABI(OpPassManager &pm) {

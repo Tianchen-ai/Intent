@@ -29,7 +29,7 @@ void addTaskInvariantValuesPass(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
 void addOrderedProjections(OpPassManager &, const TargetProfile &);
-void addOnlineContractions(OpPassManager &, const CallFacts *);
+void addOnlineContractions(OpPassManager &, const TargetProfile &);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
                          StringRef storage, StringRef taskOp,
                          bool logicalBody) {
@@ -704,9 +704,9 @@ void bind(Unit &u) {
         }},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
-      {{"online-contractions", "cpu@formed",
+      {{"online-contractions", "cpu@tasked",
         [](OpPassManager &pm, const TargetProfile &p) {
-          intentdsl::cpu::addOnlineContractions(pm, p.services.get<intentdsl::CallFacts>());
+          intentdsl::cpu::addOnlineContractions(pm, p);
           return llvm::Error::success();
         }},
        COMPILERINFRA_SOURCE});

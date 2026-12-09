@@ -25,7 +25,7 @@ void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &, int64_t,
                                  bool);
 void publishWeftABI(OpPassManager &);
 void lower(OpPassManager &, StringRef, const intentdsl::CallFacts &,
-           const RecordFields &, int64_t);
+           const RecordFields &, int64_t, const TargetProfile &);
 LogicalResult verifyHost(ModuleOp, const TargetProfile &, StringRef);
 
 namespace {
@@ -366,7 +366,7 @@ void bind(Unit &u) {
               tailVec = std::max<int64_t>(1, rm->vectorBits / 32);
             const auto *rf = p.services.get<RecordFields>();
             lower(pm, phase, *p.services.get<intentdsl::CallFacts>(), *rf,
-                  tailVec);
+                  tailVec, p);
             if (phase == "callable")
               publishWeftABI(pm);
             return llvm::Error::success();

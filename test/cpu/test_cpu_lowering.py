@@ -585,8 +585,8 @@ def test_bound_integer_precondition():
                         target.compile(root, exit="weft", through="cpu@formed")
 
 
-def test_weft_attention_uses_runtime_dv_loop():
-    """Weft causal GQA attention uses a runtime dv0 task_for loop instead of 4x unrolled Pass 2b."""
+def test_weft_attention_online_and_brgemm_paths():
+    """Verify one score reduction in the online loop and one PV contraction per BRGEMM strip."""
     library, Compiler = _require_compiler()
     import examples
 
@@ -604,10 +604,17 @@ def test_weft_attention_uses_runtime_dv_loop():
         ],
     }
     with Compiler(library) as base, base.derive({"exits": {"weft": {"options": opts}}}) as cc:
-        ir = cc.compile(I.canonical_ir(examples.attention), exit="weft", through="weft@realized", text=True).decode()
+        root = I.canonical_ir(examples.attention)
+        vectorized = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
+        ir = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
     assert "weft_host.task_for" in ir
-    # Single runtime dv0 loop produces 1 PV outer_contract per pass rather than 4 unrolled copies.
-    assert ir.count("weft_host.task_outer_contract") <= 4
+    assert vectorized.count("vector.reduction <add>") == 1
+    assert "cpu.buffer_load" not in vectorized
+    with Compiler(library) as base:
+        strict = dict(opts, fpmath_mode="strict")
+        with base.derive({"exits": {"weft": {"options": strict}}}) as cc:
+            source = cc.compile(root, exit="weft", through="cpu@formed", text=True).decode()
+    assert 'kir.normalization = "source"' in source and source.count("scf.for") >= 2
 
     # Alternating generated kernels with different AMX tile configurations
     # must clear each worker's cached configuration before returning.
@@ -625,7 +632,12 @@ def test_weft_attention_uses_runtime_dv_loop():
         with base.derive({"exits": {"weft": {"options": brgemm}},
                           "nodes": {"cpu": {"decisions": {family: forced}}}}) as cc:
             managed = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
-        assert 'engine = "onednn-brgemm-bf16"' in managed
+        contracts = [line for line in managed.splitlines()
+                     if '"weft_host.task_contract"' in line]
+        assert len(contracts) == 2  # one QK and one PV per complete strip
+        pv_contract, = [line for line in contracts if 'over = array<i64: 6>' in line]
+        assert 'engine = "onednn-brgemm-bf16"' in pv_contract
+        assert 'ci.implementation = "exits/weft::onednn-brgemm-bf16"' in pv_contract
         team = managed.index('"weft_host.host_omp_parallel"')
         assert "release_hw_ctx = true" in managed[team:].splitlines()[0]
         assert managed.index('"weft_host.host_collect_task_status"') > team
@@ -826,31 +838,10 @@ def test_weft_vectorized_class_reductions_execute():
     torch.testing.assert_close(grad, (p * scale[:, None]).bfloat16())
 
 
-def test_weft_ordered_tiled_contraction_extensions():
-    """Weft Ordered 2D outer_contract handles scf.if causal, post-sub scale, affine bias and output FTZ, and stack-budgeted subDV strips."""
+def test_weft_online_contraction_variants():
+    """Check score reuse, exponent form and two-sided masks in the vectorized owner."""
     library, Compiler = _require_compiler()
     import examples
-
-    def check_retained_scores(ir, tokens, batch):
-        # A complete private window keeps one score per key and query. The
-        # normalized value contraction reuses it without a second QK fold.
-        lines = ir.splitlines()
-        contracts = [line for line in lines if '"weft_host.task_contract"' in line]
-        assert len(contracts) == 2
-        assert "over = array<i64: 4>" in contracts[0]  # head dimension
-        assert "over = array<i64: 6>" in contracts[1]  # keys
-        buffers = [line.split("=")[0].strip() for line in lines
-                   if '"weft_host.task_local_alloc"' in line
-                   and f"elements = {tokens * batch} : i64" in line]
-        assert len(buffers) == 1
-        ptr = buffers[0]
-        replay = [i for i, line in enumerate(lines) if f'"weft_host.task_ptr_load"({ptr},' in line]
-        writes = [i for i, line in enumerate(lines) if f'"weft_host.task_ptr_store"({ptr},' in line]
-        weight = re.search(r'task_contract"\((%\w+),', contracts[1])[1]
-        weight_load = next(i for i in replay if lines[i].lstrip().startswith(f"{weight} = "))
-        assert lines.index(contracts[0]) < writes[0] < replay[0]
-        assert any(replay[0] < write < weight_load for write in writes)
-        assert weight_load < lines.index(contracts[1])
 
     base_opts = {
         "arch": "x86_64",
@@ -882,41 +873,28 @@ def test_weft_ordered_tiled_contraction_extensions():
         None,
         None,
     ]
-    def compile_tiles(base, program, arguments):
-        options = {**base_opts, "arguments": arguments}
-        with base.derive({"exits": {"weft": {"options": options}}}) as cc:
-            root = I.canonical_ir(program)
-            tasked = cc.compile(root, exit="weft", through="cpu@tasked", text=True).decode()
-            realized = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
-        batch = int(re.search(r"cpu\.owner_batch = (\d+)", tasked)[1])
-        panel = re.search(r"cpu\.vector_panel = \{([^}]+)\}", tasked)[1]
-        geometry = {key: int(value) for key, value in re.findall(r"(\w+) = (\d+)", panel)}
-        return realized, batch, geometry
-
     with Compiler(library) as base:
-        unscaled_ir, batch, panel = compile_tiles(base, examples.attention_unscaled_max, attn_args)
-        assert panel["score_slots"] == attn_args[1]["shape"][2]
-        check_retained_scores(unscaled_ir, tokens=panel["score_slots"], batch=batch)
-        assert 'engine = "auto"' in unscaled_ir
-        assert f"!weft_host.type<value,bf16,[{batch},128],[3,4]>" in unscaled_ir
-        assert f"elements = {batch * 128} : i64" in unscaled_ir  # tiled output (batch * DV)
-
-        alibi_ir, batch, panel = compile_tiles(base, examples.alibi_attention, alibi_args)
-        assert panel["score_slots"] == alibi_args[1]["shape"][2]
-        check_retained_scores(alibi_ir, tokens=panel["score_slots"], batch=batch)
-        # ALiBi's local exp2 enables flushing subnormal *outputs*.
-        assert 'value = -1.260000e+02 : f32' in alibi_ir
-        assert not any(float(n) == pytest.approx(-87.33654)
-                       for n in re.findall(r"value = ([-+0-9.eE]+) : f32", unscaled_ir))
-        assert 'kind = "exp2"' in alibi_ir
-
-        swa_ir, batch, panel = compile_tiles(base, examples.sliding_window_attention, swa_args)
-        assert swa_ir.count("weft_host.task_contract") >= 4
-        assert f"!weft_host.type<value,f16,[{batch},128],[3,4]>" in swa_ir
-        assert 0 < panel["value_width"] < 128
-        assert f"!weft_host.type<value,f32,[{batch},{panel['value_width']}],[3,7]>" in swa_ir
-        assert panel["token_tile"] <= panel["score_slots"] < swa_args[1]["shape"][2]
-        assert f"elements = {batch * panel['score_slots']} : i64" in swa_ir
+        for program, arguments, exponent in (
+            (examples.attention_unscaled_max, attn_args, "math.exp "),
+            (examples.alibi_attention, alibi_args, "math.exp2 "),
+            (examples.sliding_window_attention, swa_args, "math.exp2 "),
+        ):
+            options = {**base_opts, "arguments": arguments}
+            with base.derive({"exits": {"weft": {"options": options}}}) as cc:
+                root = I.canonical_ir(program)
+                ir = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
+            # Runtime post-subtraction scaling uses the original two passes
+            # when the scale cannot keep the running maximum a stable origin.
+            online = ir.split("} else {", 1)[0] if exponent == "math.exp " else ir
+            assert online.count("vector.reduction <add>") == 1
+            assert online.count(exponent) == 2  # score weights and carry rescale
+            assert "cpu.buffer_store" not in online
+            if exponent == "math.exp2 ":
+                assert '"denormal-fp-math" = "preserve-sign"' in online
+            else:
+                assert "arith.cmpf ogt" in online and "arith.cmpf olt" in online
+            if program is examples.sliding_window_attention:
+                assert "arith.cmpi sle" in online and "arith.cmpi sgt" in online
 
 
 def test_mojo_masked_attention_feature_tail(monkeypatch):

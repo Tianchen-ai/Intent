@@ -330,6 +330,48 @@ struct OrderedLowerer {
     return {v, outTy.str()};
   }
 
+  TaskTerm contractValueStrip(TaskTerm weights, TaskTerm values, TaskTerm carry,
+                              arith::AddFOp update) {
+    auto typeOf = [&](TaskTerm term) {
+      return cast<intentdsl::wefthost::WeftType>(
+          intentdsl::wefthost::parseWeftType(b.getContext(), term.type));
+    };
+    auto asVector = [&](TaskTerm value) -> Value {
+      auto type = typeOf(value);
+      auto vectorType = VectorType::get(type.getDims(), type.getElementType());
+      return b.create<UnrealizedConversionCastOp>(loc, vectorType, value.v)
+          .getResult(0);
+    };
+    auto m = b.getAffineDimExpr(0), n = b.getAffineDimExpr(1), k = b.getAffineDimExpr(2);
+    auto map = [&](ArrayRef<AffineExpr> results) -> Attribute {
+      return AffineMapAttr::get(AffineMap::get(3, 0, results, b.getContext()));
+    };
+    auto maps = b.getArrayAttr({map({m, k}), map({k, n}), map({m, n})});
+    auto iterator = [&](vector::IteratorType kind) {
+      return vector::IteratorTypeAttr::get(b.getContext(), kind);
+    };
+    auto iterators = b.getArrayAttr({iterator(vector::IteratorType::parallel),
+                                     iterator(vector::IteratorType::parallel),
+                                     iterator(vector::IteratorType::reduction)});
+    Value acc = asVector(carry);
+    auto contract = b.create<vector::ContractionOp>(
+        loc, acc.getType(), asVector(weights), asVector(values), acc,
+        maps, iterators);
+    if (auto engine = update->getAttrOfType<StringAttr>("cpu.pv_engine"))
+      contract->setAttr("ci.implementation", engine);
+    contract->setAttr("fastmath", update.getFastmathAttr());
+    return {b.create<UnrealizedConversionCastOp>(loc, typeOf(carry),
+                                                 contract.getResult()).getResult(0),
+            carry.type};
+  }
+
+  TaskTerm completeStrips(scf::ForOp loop, int64_t extent, int64_t width) {
+    if (staticIndexVal(fn, loop.getUpperBound()) == extent)
+      return idx(extent - extent % width);
+    auto limit = lanes.front().at(loop.getUpperBound());
+    auto tile = idx(width);
+    return bin("mul", bin("div", limit, tile, "index"), tile, "index");
+  }
   TaskTerm slice2D(Value view, ValueRange idxCoords, int64_t allAx0,
                    int64_t allAx1) {
     int64_t rank = cast<MemRefType>(view.getType()).getRank();
@@ -454,7 +496,7 @@ struct OrderedLowerer {
     auto ty = panelType("f32", {batch, T}, {projectionOwnerAxis, keyAxes[0]});
     auto rowTy = panelType("f32", {T}, {keyAxes[0]});
     auto zero = idx(0), one = idx(1), tile = idx(T),
-         end = idx(p.tokens - p.tokens % T);
+         end = completeStrips(loop, p.tokens, T);
     SmallVector<Value> args{zero.v, end.v, tile.v};
     SmallVector<Attribute> types(batch, b.getStringAttr("f32"));
     SmallVector<Type> resultTypes(batch, b.getIndexType());
@@ -502,7 +544,7 @@ struct OrderedLowerer {
     for (int64_t l = 0; l < batch; ++l) {
       auto partial = outer->getResult(l);
       lanes[l][loop.getResult(0)] = {partial, "f32"};
-      if (p.tokens % T) {
+      if (p.tokens % T || staticIndexVal(fn, loop.getUpperBound()) != p.tokens) {
         intentdsl::cpu::FoldRemainder tail{
             end.v, lanes[l].at(loop.getUpperBound()).v, {partial}};
         if (failed(lowerOp(*loop, 1, l, &tail)))
@@ -512,11 +554,24 @@ struct OrderedLowerer {
     return success();
   }
 
-  // The scalar replay computes probabilities in source order, including
-  // division by the completed mass. Publish each tile through the selected
-  // matrix primitive; no normalization is moved across the value dot.
-  LogicalResult lowerSeparateProjection(scf::ForOp loop) {
+  // Fill a strip with the authored weight expression. An independent FP32
+  // mass carry uses the source weight value, before the PV input is narrowed.
+  LogicalResult lowerValueStrips(scf::ForOp loop) {
     const auto &p = *separatePanel;
+    const bool withMass = !p.separate;
+    arith::AddFOp massAdd;
+    Value massTerm;
+    if (withMass) {
+      massAdd = loop.getBody()->getTerminator()->getOperand(0)
+                    .getDefiningOp<arith::AddFOp>();
+      auto carry = loop.getRegionIterArgs().front();
+      if (massAdd && massAdd.getLhs() == carry)
+        massTerm = massAdd.getRhs();
+      else if (massAdd && massAdd.getRhs() == carry)
+        massTerm = massAdd.getLhs();
+      if (!massTerm)
+        return loop.emitError("PV strip requires an independent mass sum");
+    }
     auto view = p.read->getOperand(0);
     const auto &axes = axesMap.at(view);
     int64_t token = axes[axes.size() - 2], column = axes.back(),
@@ -552,8 +607,11 @@ struct OrderedLowerer {
     auto init = newVec(scoreZero, accTy), zero = idx(0), tile = idx(T);
     auto slice = slice2D(view, p.read->getOperands().drop_front().drop_back(),
                          axes.size() - 2, axes.size() - 1);
-    auto types = b.getArrayAttr({b.getStringAttr(accTy)});
-    auto fullTokens = idx(p.tokens - p.tokens % T);
+    SmallVector<Attribute> massTypes(withMass ? batch : 0, b.getStringAttr("f32"));
+    SmallVector<Attribute> carryTypes{b.getStringAttr(accTy)};
+    llvm::append_range(carryTypes, massTypes);
+    auto types = b.getArrayAttr(carryTypes);
+    auto fullTokens = completeStrips(loop, p.tokens, T);
     // Bound the projection of a conjunctive token mask over the owner group.
     // A panel outside any conjunct has zero weights for positive normal divisors.
     SmallVector<std::pair<arith::CmpIPredicate, TaskTerm>> limits;
@@ -595,14 +653,23 @@ struct OrderedLowerer {
     }
     auto element = scalarType(cast<MemRefType>(view.getType()).getElementType());
     auto rhsTy = panelType(element, {T, N}, {token, column});
-    auto *outer =
-        makeOp(b, loc, "task_for", {zero.v, fullTokens.v, tile.v, init.v},
-               {b.getIndexType()}, {b.getNamedAttr("iter_types", types)}, 1);
+    auto one = idx(1);
+    SmallVector<Value> outerArgs{zero.v, fullTokens.v, tile.v, init.v};
+    if (withMass)
+      for (auto &lane : lanes)
+        outerArgs.push_back(lane.at(loop.getInitArgs().front()).v);
+    SmallVector<Type> massResults(massTypes.size(), b.getIndexType());
+    SmallVector<Type> results(carryTypes.size(), b.getIndexType());
+    auto *outer = makeOp(b, loc, "task_for", outerArgs, results,
+                         {b.getNamedAttr("iter_types", types)}, 1);
     {
       OpBuilder::InsertionGuard outerGuard(b);
       auto &bb = outer->getRegion(0).emplaceBlock();
       TaskTerm start{bb.addArgument(b.getIndexType(), loc), "index"};
       TaskTerm prior{bb.addArgument(b.getIndexType(), loc), accTy};
+      SmallVector<Value> innerArgs{zero.v, tile.v, one.v};
+      for (auto type : massResults)
+        innerArgs.push_back(bb.addArgument(type, loc));
       b.setInsertionPointToStart(&bb);
       auto rhs = subview2D(slice, start.v, zero.v, T, N, true, rhsTy);
       Operation *skip = nullptr;
@@ -630,13 +697,15 @@ struct OrderedLowerer {
         makeOp(b, loc, "task_yield", {next.v}, {}, {b.getNamedAttr("val_types", types)});
         b.setInsertionPointToEnd(&skip->getRegion(1).emplaceBlock());
       }
-      auto *inner =
-          makeOp(b, loc, "task_for", {zero.v, tile.v, idx(1).v}, {},
-                 {b.getNamedAttr("iter_types", b.getArrayAttr({}))}, 1);
+      auto *inner = makeOp(b, loc, "task_for", innerArgs, massResults,
+                           {b.getNamedAttr("iter_types", b.getArrayAttr(massTypes))}, 1);
       {
         OpBuilder::InsertionGuard innerGuard(b);
         auto &body = inner->getRegion(0).emplaceBlock();
         TaskTerm offset{body.addArgument(b.getIndexType(), loc), "index"};
+        SmallVector<Value> sums;
+        for (auto type : massResults)
+          sums.push_back(body.addArgument(type, loc));
         b.setInsertionPointToStart(&body);
         auto iv = bin("add", start, offset, "index");
         for (auto &m : lanes)
@@ -651,6 +720,8 @@ struct OrderedLowerer {
           producers.insert(op);
         };
         collect(collect, p.weight);
+        if (withMass)
+          collect(collect, massTerm);
         for (Operation *op : producers)
           if (failed(lowerOp(*op, batch, 0)))
             return failure();
@@ -661,8 +732,14 @@ struct OrderedLowerer {
                  {b.getNamedAttr("ptr_type", scratchTy),
                   b.getNamedAttr("val_type", b.getStringAttr("f32"))});
         }
-        makeOp(b, loc, "task_yield", {}, {},
-               {b.getNamedAttr("val_types", b.getArrayAttr({}))});
+        if (withMass)
+          for (int64_t l = 0; l < batch; ++l) {
+            auto sum = bin("add", {sums[l], "f32"}, lanes[l].at(massTerm), "f32");
+            sum.v.getDefiningOp()->setAttr("fastmath", massAdd.getFastmathAttr());
+            sums[l] = sum.v;
+          }
+        makeOp(b, loc, "task_yield", sums, {},
+               {b.getNamedAttr("val_types", b.getArrayAttr(massTypes))});
       }
       auto weights =
           makeOp(b, loc, "task_ptr_load", {scratch, offsets.v, mask.v, zeros.v},
@@ -670,12 +747,10 @@ struct OrderedLowerer {
                  {b.getNamedAttr("ptr_type", scratchTy),
                   b.getNamedAttr("val_type", b.getStringAttr(panel("f32")))});
       auto lhs = castOp({weights->getResult(0), panel("f32")}, panel(element));
-      auto prod =
-          outerContractOp(lhs, rhs, token, accTy,
-                          p.add->getAttrOfType<StringAttr>("cpu.pv_engine"));
-      auto next = bin("add", prior, prod, accTy);
-      next.v.getDefiningOp()->setAttr("fastmath", p.add->getAttr("fastmath"));
-      makeOp(b, loc, "task_yield", {next.v}, {},
+      auto next = contractValueStrip(lhs, rhs, prior, cast<arith::AddFOp>(p.add));
+      SmallVector<Value> outputs{next.v};
+      llvm::append_range(outputs, inner->getResults());
+      makeOp(b, loc, "task_yield", outputs, {},
              {b.getNamedAttr("val_types", types)});
       if (skip) {
         b.setInsertionPointAfter(skip);
@@ -685,10 +760,17 @@ struct OrderedLowerer {
     }
     for (int64_t l = 0; l < batch; ++l) {
       auto row = extractRow({outer->getResult(0), accTy}, idx(l), colTy, true);
-      lanes[l][loop.getResult(0)] = row;
-      if (p.tokens % T) {
+      lanes[l][loop.getResults().back()] = row;
+      SmallVector<Value> initial;
+      if (withMass) {
+        Value mass = outer->getResult(l + 1);
+        lanes[l][loop.getResult(0)] = {mass, "f32"};
+        initial.push_back(mass);
+      }
+      initial.push_back(row.v);
+      if (p.tokens % T || staticIndexVal(fn, loop.getUpperBound()) != p.tokens) {
         intentdsl::cpu::FoldRemainder tail{
-            fullTokens.v, lanes[l].at(loop.getUpperBound()).v, {row.v}};
+            fullTokens.v, lanes[l].at(loop.getUpperBound()).v, std::move(initial)};
         if (failed(lowerOp(*loop, 1, l, &tail)))
           return failure();
       }
@@ -907,7 +989,7 @@ struct OrderedLowerer {
           return lowerSeparateScores(loop);
         if (!fringe && separatePanel && activeLanes == batch &&
             separatePanel->add->getBlock() == loop.getBody())
-          return lowerSeparateProjection(loop);
+          return lowerValueStrips(loop);
         if (!fringe && regionIsLaneUniform(op, laneStart, activeLanes)) {
           if (failed(lowerOp(op, 1, laneStart)))
             return failure();
@@ -1523,7 +1605,8 @@ LogicalResult bindWeftMemberStores(Operation &task, bool rvv, bool assign) {
 }
 
 LogicalResult lowerWeftOrdered(func::FuncOp fn,
-                               const intentdsl::CallFacts &facts, bool rvv) {
+                               const intentdsl::CallFacts &facts, bool rvv,
+                               const compilerinfra::TargetProfile &profile) {
   auto &task = fn.front().front();
   auto &space = task.getRegion(0).front().front();
   auto privateColumns =
@@ -1996,10 +2079,17 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     auto projection = intentdsl::cpu::readProjectionOperands(space);
     auto &qk = projection.scores;
     auto &pv = projection.values;
-    if (pv && pv->separate && tile && tile.getInt() > 0 &&
-        staticIndexVal(
-            fn, pv->add->getParentOfType<scf::ForOp>().getUpperBound()) ==
-            pv->tokens) {
+    auto stripRange = [&](scf::ForOp loop, int64_t extent) {
+      auto hi = loop.getUpperBound();
+      if (staticIndexVal(fn, loop.getLowerBound()) != 0)
+        return false;
+      if (staticIndexVal(fn, hi) == extent)
+        return true;
+      return hi.getDefiningOp() && hi.getDefiningOp()->hasAttr("cpu.owner_common") &&
+             intentdsl::cpu::maxStaticCpuIndexVal(fn, hi) == extent;
+    };
+    if (pv && tile && tile.getInt() > 0 &&
+        stripRange(pv->add->getParentOfType<scf::ForOp>(), pv->tokens)) {
       auto &qa = lowerer.axesMap.at(qk->query->getOperand(0));
       auto &va = lowerer.axesMap.at(pv->read->getOperand(0));
       auto owner = qa[qa.size() - 2];
@@ -2010,7 +2100,7 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
         auto &ka = lowerer.axesMap.at(qk->key->getOperand(0));
         if (qk->dot->hasAttr("cpu.panel_engine") && scoreLoop.getNumRegionIterArgs() == 1 &&
             scoreLoop.getResult(0).getType().isF32() &&
-            staticIndexVal(fn, scoreLoop.getUpperBound()) == pv->tokens &&
+            stripRange(scoreLoop, pv->tokens) &&
             qa.back() == ka.back() && owner != ka[ka.size() - 2] &&
             ka[ka.size() - 2] != ka.back() && owner != ka.back())
           lowerer.separateScores = qk;
@@ -2411,6 +2501,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   b.setInsertionPointToEnd(&tkBb);
   makeOp(b, loc, "end");
   intentdsl::wefthost::fixWeftTaskBlockArgTypes(prog->getRegion(0));
+  if (failed(realizeOrderedContractions(*tk, profile)))
+    return failure();
 
   int64_t targetCausalGrain =
       std::max<int64_t>((owners >= 2048 ? 64 : 16), batch);

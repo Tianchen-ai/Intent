@@ -8,7 +8,9 @@ mlir::LogicalResult bindWeftMemberStores(mlir::Operation &task, bool rvv,
                                          bool assign);
 mlir::LogicalResult lowerWeftOrdered(mlir::func::FuncOp fn,
                                      const intentdsl::CallFacts &facts,
-                                     bool rvv);
+                                     bool rvv, const compilerinfra::TargetProfile &);
+mlir::LogicalResult realizeOrderedContractions(
+    mlir::Operation &, const compilerinfra::TargetProfile &);
 void lowerInvocationPanels(
     mlir::func::FuncOp fn, mlir::Operation &program, mlir::Operation &kernel,
     mlir::Operation &team, mlir::DenseI64ArrayAttr slots,
