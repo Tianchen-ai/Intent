@@ -10,6 +10,7 @@ compilerinfra_unit(SOURCES
   legalize/ABI.cpp
   legalize/Loops.cpp
   legalize/Matrix.cpp
+  legalize/Memory.cpp
   legalize/Ordered.cpp
   legalize/Vector.cpp
   LINK_LIBRARIES ${cpu} ${algorithm} MLIRSCFUtils

@@ -1038,54 +1038,6 @@ struct OrderedLowerer {
       map.map(op.getResult(0), res);
       return success();
     }
-    if (kind=="owner_atomic") {
-
-      intentdsl::cpu::OwnerAtomicAccess atomic(op);
-      auto base = atomic.base;
-      SmallVector<Value> coords;
-      for (auto x : atomic.indices)
-        coords.push_back(map.lookup(x));
-      auto ptr=map.lookup(base),off=makeAddr(b,loc,ptr,coords,argArray(base,"cpu.strides").asArrayRef());
-      SmallVector<Value> args{ptr,off};
-      for (auto x : atomic.data)
-        args.push_back(map.lookup(x));
-      map.map(op.getResult(0),
-              makeOp(b, loc, "scalar_atomic", args, {b.getI32Type()},
-                     {b.getNamedAttr("kind", op.getAttr("kind")),
-                      b.getNamedAttr("ordering", atomic.ordering)})
-                  ->getResult(0));
-      return success();
-    }
-    if (auto load = dyn_cast<memref::LoadOp>(op)) {
-      Value ptr = map.lookup(load.getMemref());
-      auto strides = argArray(load.getMemref(), "cpu.strides");
-      SmallVector<Value> idxs;
-      for (Value idx : load.getIndices())
-        idxs.push_back(map.lookup(idx));
-      Value addr = makeAddr(b, loc, ptr, idxs, strides.asArrayRef());
-      Value res = makeOp(b, loc, "load_scalar", {ptr, addr},
-                         {load.getResult().getType()})
-                      ->getResult(0);
-      map.map(load.getResult(), res);
-      return success();
-    }
-    if (auto store = dyn_cast<memref::StoreOp>(op)) {
-      Value ptr = map.lookup(store.getMemref());
-      Value val = map.lookup(store.getValue());
-      auto strides = argArray(store.getMemref(), "cpu.strides");
-      SmallVector<Value> idxs;
-      for (Value idx : store.getIndices())
-        idxs.push_back(map.lookup(idx));
-      Value addr = makeAddr(b, loc, ptr, idxs, strides.asArrayRef());
-      makeOp(b, loc, "store_scalar", {ptr, addr, val});
-      return success();
-    }
-    if (auto dim = dyn_cast<memref::DimOp>(op)) {
-      int64_t extent =
-          argArray(dim.getSource(), "cpu.shape")[*dim.getConstantIndex()];
-      map.map(dim.getResult(), constIdx(b, loc, extent));
-      return success();
-    }
     if (kind == "lane_splat") {
       Value outOrig = op.getResult(0);
       Value in = map.lookup(op.getOperand(0));
@@ -1257,15 +1209,9 @@ struct OrderedLowerer {
       map.map(e2.getResult(), res);
       return success();
     }
-    if (isa<arith::SIToFPOp, arith::FPToSIOp>(op)) {
-      Value inVal = map.lookup(op.getOperand(0));
-      Type outTy = op.getResult(0).getType();
-      Value res = makeOp(b, loc, "scalar_cast", {inVal}, {outTy})->getResult(0);
-      map.map(op.getResult(0), res);
-      return success();
-    }
     StringRef ns = op.getName().getDialectNamespace();
-    if (ns == "vector" || isMemoryEffectFree(&op)) {
+    if (ns == "vector" || isMemoryEffectFree(&op) || kind == "owner_atomic" ||
+        isa<memref::LoadOp, memref::StoreOp>(op)) {
       if (op.getNumRegions())
         return op.emitError("expected a local operation");
       for (auto [i, v] : llvm::enumerate(op.getOperands()))
@@ -2994,6 +2940,8 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
 
   OperationState progState(loc, "mojo_row.ordered_program");
   progState.addAttribute("grain", b.getI64IntegerAttr(grain));
+  if (fn->hasAttr("cpu.narrow_address"))
+    progState.addAttribute("mojo_row.narrow_addresses", b.getUnitAttr());
   if (windowAttr) {
     progState.addAttribute("owner_batch", b.getI64IntegerAttr(batch));
     progState.addAttribute("window_slots", windowAttr);
