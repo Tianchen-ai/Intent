@@ -1,6 +1,7 @@
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "intentdsl/levels/storage/dsa/ir/Matrix.h"
+#include "intentdsl/levels/storage/dsa/ir/Mxfp4.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
@@ -1464,11 +1465,372 @@ LogicalResult materializeWindowMatrix(block::MatrixAccess &p, MatrixSetup setup,
   b.eraseOp(&p.domain);
   return success();
 }
+struct Mxfp4Panels {
+  ProductSchedule &s;
+  block::MatrixAccess &p;
+  const kir::QuantFormatSpec &format;
+  kir::RightScale rightScale{p.dot};
+  DictionaryAttr layout = p.fn->getAttrOfType<DictionaryAttr>("dsa.storage_layout");
+  int64_t groups;
+  int64_t depth = extent("convolution_depth");
+  int64_t records = extent("record_pitch");
+  int64_t lanes = extent("decoded_lanes");
+  Value left = s.buffer("packed_left"), right = s.buffer("packed_right");
+  Value sa = s.buffer("left_scales"), sb = s.buffer("right_scales");
+  Value lut = s.buffer("lut"), indices = s.buffer("decode_indices");
+  Value scratch = s.buffer("decode_scales"), trans = s.buffer("decode_transpose");
+  Value decoded = s.buffer("decoded_row"), term = s.buffer("scale_tmp");
+  Value zero = s.number(0), one = s.number(1);
+  Value no = s.b.create<arith::ConstantIntOp>(s.loc, 0, 1);
+
+  int64_t extent(StringRef key) { return layout.getAs<IntegerAttr>(key).getInt(); }
+  Value i32(int32_t n) { return s.b.create<arith::ConstantIntOp>(s.loc, n, 32); }
+  Value byte(Value data, Value at) {
+    Value value = s.b.create<LoadElementOp>(s.loc, s.b.getI8Type(), data, at);
+    return s.b.create<arith::ExtUIOp>(s.loc, s.b.getI32Type(), value);
+  }
+  Value external(Value data, ValueRange coords) {
+    return s.address(data, coords, s.strides(data), s.b.getI8Type());
+  }
+  void init() {
+    s.b.create<Mxfp4LutOp>(s.loc, lut, i32(format.laneBitShifts[0]),
+                          i32(format.laneBitShifts[1]));
+  }
+  Value min(Value a, Value b) {
+    return s.b.create<arith::MinSIOp>(s.loc, a, b);
+  }
+  Value bound(int64_t limit, Value first, int64_t cap) {
+    Value tail = s.b.create<arith::SubIOp>(s.loc, s.number(limit), first);
+    Value live = s.b.create<arith::MaxSIOp>(s.loc, tail, zero);
+    return min(s.number(cap), live);
+  }
+  void branch(Value pred, llvm::function_ref<void()> body) {
+    s.b.create<scf::IfOp>(s.loc, pred, [&](OpBuilder &at, Location) {
+      OpBuilder::InsertionGuard saved(s.b);
+      s.b.restoreInsertionPoint(at.saveInsertionPoint());
+      body();
+      s.b.create<scf::YieldOp>(s.loc);
+    });
+  }
+  Value choose(Value pred, llvm::function_ref<Value()> yes,
+               llvm::function_ref<Value()> no) {
+    auto &b = s.b;
+    auto op = b.create<scf::IfOp>(s.loc, TypeRange{b.getI1Type()}, pred, true);
+    auto fill = [&](Block *block, llvm::function_ref<Value()> body) {
+      OpBuilder::InsertionGuard saved(b);
+      b.setInsertionPointToStart(block);
+      b.create<scf::YieldOp>(s.loc, body());
+    };
+    fill(op.thenBlock(), yes);
+    fill(op.elseBlock(), no);
+    return op.getResult(0);
+  }
+  Value positive(Value value) {
+    return s.b.create<arith::CmpIOp>(s.loc, arith::CmpIPredicate::sgt, value, zero);
+  }
+  void copy(Value dst, Value src, int64_t elements, bool async = false) {
+    s.b.create<TransferOp>(s.loc, dst, src, s.number(elements), async);
+  }
+  void rectangle(Value dst, Value src, StringRef name) {
+    auto dims = layout.getAs<DenseI64ArrayAttr>(name);
+    if (dims.size() == 1)
+      copy(dst, src, dims[0]);
+    else
+      s.b.create<StridedTransferOp>(s.loc, dst, src, s.number(dims[0]), s.number(dims[1]),
+                                    s.number(dims[2]), s.number(dims[3]), false);
+  }
+  void stageLeft(Value row, Value nr, Value g0) {
+    auto &b = s.b;
+    Value values = p.dot.getOperand(0), scales = p.dot.getOperand(1);
+    if (layout.contains("linear_records"))
+      s.transfer(left, external(values, {row, g0, zero}), s.number(records),
+                 records, p.stride(values, 0), nr);
+    if (layout.contains("linear_left_scales"))
+      s.transfer(sa, external(scales, {row, g0}), s.number(groups),
+                 groups, p.stride(scales, 0), nr);
+    if (layout.contains("linear_records") && layout.contains("linear_left_scales"))
+      return;
+    s.loop(zero, nr, one, [&](Value i) {
+      Value r = s.add(row, i);
+      s.loop(zero, s.number(groups), one, [&](Value g) {
+        Value global = s.add(g0, g);
+        if (!layout.contains("linear_left_scales")) {
+          Value src = external(scales, {r, global});
+          Value value = b.create<LoadElementOp>(s.loc, b.getI8Type(), src, zero);
+          b.create<StoreElementOp>(s.loc, sa, s.add(s.mul(i, s.number(groups)), g), value);
+        }
+        if (!layout.contains("linear_records")) {
+          Value dest = s.address(left, {i, g}, {records, format.recordBytes});
+          s.loop(zero, s.number(format.recordBytes), one, [&](Value z) {
+            Value src = external(values, {r, global, z});
+            Value value = b.create<LoadElementOp>(s.loc, b.getI8Type(), src, zero);
+            b.create<StoreElementOp>(s.loc, dest, z, value);
+          });
+        }
+      });
+    });
+  }
+  Value stageRight(Value col, Value nc, Value g0, int64_t width) {
+    auto &b = s.b;
+    auto loc = s.loc;
+    Value values = p.dot.getOperand(2), scales = rightScale.view;
+    if (layout.contains("pitched_records"))
+      s.transfer(right, external(values, {g0, zero, col}), nc, width,
+                 p.stride(values, 1), s.number(records));
+    else
+      s.loop(zero, s.number(groups), one, [&](Value g) {
+        s.loop(zero, s.number(format.recordBytes), one, [&](Value z) {
+          Value at = s.add(s.mul(g, s.number(format.recordBytes)), z);
+          Value dest = s.address(right, at, {width});
+          s.loop(zero, nc, one, [&](Value j) {
+            Value src = external(values, {s.add(g0, g), z, s.add(col, j)});
+            Value value = b.create<LoadElementOp>(loc, b.getI8Type(), src, zero);
+            b.create<StoreElementOp>(loc, dest, j, value);
+          });
+        });
+      });
+    if (layout.contains("linear_right_scales")) {
+      s.transfer(sb, external(scales, {col, g0}), s.number(groups),
+                 groups, p.stride(scales, 0), nc);
+      return no;
+    }
+    auto pack = [&] {
+      s.loop(zero, nc, one, [&](Value j) {
+        Value dest = s.address(sb, j, {groups});
+        s.loop(zero, s.number(groups), one, [&](Value g) {
+          Value coords[2];
+          coords[rightScale.column] = s.add(col, j);
+          coords[rightScale.group] = s.add(g0, g);
+          Value value = b.create<LoadElementOp>(loc, b.getI8Type(), external(scales, coords), zero);
+          b.create<StoreElementOp>(loc, dest, g, value);
+        });
+      });
+      return no;
+    };
+    if (!indices || !layout.contains("pitched_right_scales"))
+      return pack();
+    Value full = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, nc, s.number(width));
+    return choose(full, [&] {
+      s.transfer(sb, external(scales, {g0, col}), nc, width,
+                 p.stride(scales, 0), s.number(groups));
+      return b.create<arith::ConstantIntOp>(loc, 1, 1).getResult();
+    }, pack);
+  }
+  Value normal(Value first, Value nr, Value second, Value nc) {
+    auto &b = s.b;
+    auto loc = s.loc;
+    Value lower = i32(format.scaleBias - 13), upper = i32(format.scaleBias + 13);
+    nr = s.mul(nr, s.number(groups));
+    nc = s.mul(nc, s.number(groups));
+    if (scratch)
+      return b.create<E8M0PanelRangeOp>(loc, b.getI1Type(), first, nr, second, nc,
+                                        scratch, lower, upper);
+    auto check = [&](Value data, Value count, Value initial) {
+      return b.create<scf::ForOp>(loc, s.castIndex(zero), s.castIndex(count),
+          s.castIndex(one), ValueRange{initial},
+          [&](OpBuilder &at, Location, Value i, ValueRange carry) {
+            OpBuilder::InsertionGuard saved(b);
+            b.restoreInsertionPoint(at.saveInsertionPoint());
+            Value v = byte(data, s.wide(i));
+            Value lo = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, lower, v);
+            Value hi = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, v, upper);
+            Value both = b.create<arith::AndIOp>(loc, lo, hi);
+            b.create<scf::YieldOp>(loc, b.create<arith::AndIOp>(loc, both, carry.front()).getResult());
+          }).getResult(0);
+    };
+    Value yes = b.create<arith::ConstantIntOp>(loc, 1, 1);
+    return check(second, nc, check(first, nr, yes));
+  }
+  Value factor(Value scales, Value row, Value g, int64_t rows, Value groupScales) {
+    Value rowIndex = s.add(s.mul(row, s.number(groups)), g);
+    Value index = rowIndex;
+    if (groupScales != no) {
+      Value groupIndex = s.add(s.mul(g, s.number(rows)), row);
+      index = s.b.create<arith::SelectOp>(s.loc, groupScales, groupIndex, rowIndex);
+    }
+    return decodeE8M0(s.b, s.loc, byte(scales, index), format.scaleBias, format.scaleNan);
+  }
+  void record(Value packed, Value row, Value group, Value scale,
+              int64_t rows, bool columns, llvm::function_ref<void(Value, Value)> consume) {
+    s.loop(zero, s.number(format.recordBytes), one, [&](Value z) {
+      Value offset = s.add(s.mul(group, s.number(format.recordBytes)), z);
+      Value index = columns ? s.add(s.mul(offset, s.number(rows)), row)
+                            : s.add(s.mul(row, s.number(records)), offset);
+      Value raw = byte(packed, index);
+      Value at = s.mul(z, s.number(format.packFactor));
+      for (int lane = 0; lane < format.packFactor; ++lane) {
+        Value code = decodeFp4(s.b, s.loc, raw, i32(format.laneBitShifts[lane]));
+        Value value = s.b.create<arith::MulFOp>(s.loc, code, scale);
+        consume(s.add(at, s.number(lane)), value);
+      }
+    });
+  }
+  void decode(Value dst, Value packed, Value scales, Value live, int64_t rows,
+              int64_t pitch, bool columns, Value groupScales) {
+    auto &b = s.b;
+    auto loc = s.loc;
+    auto scalar = [&] {
+      Value pad = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF16Type()));
+      b.create<LocalFillOp>(loc, dst, s.number(rows * pitch), pad);
+      s.fence(FenceScope::Compute);
+      s.loop(zero, live, one, [&](Value row) {
+        Value out = s.address(dst, row, {pitch});
+        s.loop(zero, s.number(groups), one, [&](Value g) {
+          Value scale = factor(scales, row, g, rows, groupScales);
+          Value first = s.mul(g, s.number(format.blockElements));
+          record(packed, row, g, scale, rows, columns, [&](Value lane, Value value) {
+            Value narrowed = b.create<arith::TruncFOp>(loc, b.getF16Type(), value);
+            b.create<StoreElementOp>(loc, out, s.add(first, lane), narrowed);
+          });
+        });
+      });
+    };
+    if (!indices || pitch != lanes) {
+      scalar();
+      return;
+    }
+    auto op = b.create<DecodeMxfp4PanelOp>(loc, dst, packed, scales, lut, indices,
+        scratch, trans, live, s.number(rows), s.number(groups), s.number(format.blockElements),
+        i32(format.scaleBias), groupScales, columns);
+    OpBuilder::InsertionGuard saved(b);
+    b.createBlock(&op.getScalar());
+    scalar();
+  }
+  void accumulateWide(Value acc, Value nr, Value nc, int64_t width, Value groupScales) {
+    auto &b = s.b;
+    auto loc = s.loc;
+    auto f32 = b.getF32Type();
+    s.loop(zero, s.number(groups), one, [&](Value g) {
+      s.loop(zero, nc, one, [&](Value j) {
+        Value scale = factor(sb, j, g, width, groupScales);
+        record(right, j, g, scale, width, true, [&](Value lane, Value value) {
+          Value index = s.add(s.mul(lane, s.number(width)), j);
+          b.create<StoreElementOp>(loc, decoded, index, value);
+        });
+      });
+      s.loop(zero, nr, one, [&](Value i) {
+        Value row = s.address(acc, i, {width});
+        Value scale = factor(sa, i, g, width, no);
+        record(left, i, g, scale, width, false, [&](Value lane, Value value) {
+          Value rhs = s.address(decoded, lane, {width});
+          Value count = s.number(width);
+          applyBinary<arith::MulFOp>(s, term, rhs, value, count, f32);
+          applyBinary<arith::AddFOp>(s, row, row, term, count, f32);
+        });
+      });
+      s.fence(FenceScope::Compute);
+    });
+  }
+  void publish(MatrixSetup setup, Value acc, Value row, Value col,
+               Value nr, Value nc, int64_t capacity, int64_t width) {
+    auto &b = s.b;
+    auto loc = s.loc;
+    auto *epilogue = p.fold.getNextNode();
+    while (isa_and_nonnull<iblock::MatrixAddColumns>(epilogue))
+      epilogue = epilogue->getNextNode();
+    Value dst = p.domain.getOperand(0);
+    Type element = cast<MemRefType>(dst.getType()).getElementType();
+    bool narrow = isa_and_nonnull<iblock::MatrixConvertMatrix>(epilogue) &&
+                  (element.isF16() || element.isBF16());
+    bool direct = setup->getAttrOfType<StringAttr>("dsa.writeback") == "pitched-dma" &&
+        isa_and_nonnull<iblock::MatrixPublish>(narrow ? epilogue->getNextNode() : epilogue);
+    if (!direct) {
+      s.fence(FenceScope::Compute);
+      publishScalarTile(s, p, acc, dst, zero, row, col, nr, nc, width);
+      return;
+    }
+    applyColumnBias(s, p, acc, nr, col, nc, width, epilogue);
+    Value result = acc;
+    if (narrow) {
+      result = s.fragment(acc, 0, element);
+      Value count = s.number(capacity * width);
+      if (element.isF16())
+        b.create<NarrowF16AccumulatorOp>(loc, result, acc, count);
+      else
+        b.create<NarrowBf16AccumulatorOp>(loc, result, acc, count, no);
+    }
+    s.fence(FenceScope::Compute);
+    auto strides = s.strides(dst);
+    s.transfer(s.address(dst, {row, col}, strides), result, nc, strides[0], width, nr);
+  }
+};
+
+LogicalResult materializePrivateMxfp4(block::MatrixAccess &p, MatrixSetup setup,
+                                      RewriterBase &b) {
+  auto *spec = kir::quantFormatSpec(p.dot);
+  if (!spec || spec->valueCode != kir::QuantValueCode::Fp4E2M1 ||
+      spec->scaleCode != kir::QuantScaleCode::E8M0 ||
+      spec->roleLayout != kir::QuantRoleLayout::BlockScaledPair)
+    return p.dot.emitError("expected block-scaled MXFP4 operands");
+  auto fn = p.fn;
+  auto loc = p.dot.getLoc();
+  auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.storage_layout");
+  b.setInsertionPoint(&p.domain);
+  auto launch = b.create<MatrixLaunchOp>(loc, p.tile, p.shape,
+      layout.getAs<IntegerAttr>("launch_tiles"), setup.getParticipantsAttr(),
+      setup.getScratchBytesAttr(), b.getStringAttr(kir::getDenormalFpMath(&p.dot)), UnitAttr{});
+  b.createBlock(&launch.getBody());
+  ProductSchedule s{b, fn, loc, fn->getAttrOfType<DictionaryAttr>("dsa.buffers"),
+                    {}, launch.getBody().front()};
+  int64_t groups = setup->getAttrOfType<IntegerAttr>("dsa.groups_per_panel").getInt();
+  Mxfp4Panels q{s, p, *spec, kir::RightScale(p.dot), layout, groups};
+  q.init();
+  Value acc = s.buffer("accumulators"), lhs = s.buffer("left_half");
+  Value rhs = s.buffer("decode_transposed"), filter = s.buffer("decode_filter");
+  Value accZero = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0));
+  auto i64 = b.getI64Type();
+  auto worker = b.create<ParticipantRangeOp>(loc, i64, i64, i64, false);
+  int64_t bm = p.tile[0], bn = p.tile[1], cols = q.extent("column_tiles");
+  auto live = [&](int64_t extent, Value first, int64_t tile) -> Value {
+    return extent % tile ? q.bound(extent, first, tile) : s.number(tile);
+  };
+  s.loop(worker.getId(), worker.getLimit(), worker.getStride(), [&](Value job) {
+    Value row = s.mul(s.quotient(job, cols), s.number(bm));
+    Value col = s.mul(b.create<arith::RemSIOp>(loc, job, s.number(cols)), s.number(bn));
+    Value nr = live(p.shape[0], row, bm), nc = live(p.shape[1], col, bn);
+    b.create<LocalFillOp>(loc, acc, s.number(bm * bn), accZero);
+    s.loop(q.zero, s.number(p.shape[2] / spec->blockElements), s.number(groups), [&](Value g) {
+      q.stageLeft(row, nr, g);
+      Value groupScales = q.stageRight(col, nc, g, bn);
+      s.fence(FenceScope::Transfer);
+      auto wide = [&] { q.accumulateWide(acc, nr, nc, bn, groupScales); };
+      if (bn != 64) {
+        wide();
+        return;
+      }
+      Value narrow = q.normal(q.sa, nr, q.sb, nc);
+      b.create<scf::IfOp>(loc, narrow,
+          [&](OpBuilder &at, Location) {
+            OpBuilder::InsertionGuard saved(b);
+            b.restoreInsertionPoint(at.saveInsertionPoint());
+            q.decode(rhs, q.right, q.sb, nc, bn, q.depth, true, groupScales);
+            q.decode(lhs, q.left, q.sa, nr, bm, q.depth, false, q.no);
+            s.fence(FenceScope::Compute);
+            q.copy(filter, rhs, bn * q.depth);
+            Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, g, q.zero);
+            b.create<PanelContractOp>(loc, acc, lhs, rhs, filter, carry, bm, bn, q.depth, false);
+            s.fence(FenceScope::Compute);
+            b.create<scf::YieldOp>(loc);
+          },
+          [&](OpBuilder &at, Location) {
+            OpBuilder::InsertionGuard saved(b);
+            b.restoreInsertionPoint(at.saveInsertionPoint());
+            wide();
+            b.create<scf::YieldOp>(loc);
+          });
+    });
+    q.publish(setup, acc, row, col, nr, nc, bm, bn);
+  });
+  b.eraseOp(&p.domain);
+  return success();
+}
 } // namespace
 
 LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
      const MatrixStorage &storage, RewriterBase &b) {
   auto setup = dyn_cast<MatrixSetup>(p.fold.getRegion(0).front().front());
+  if (setup && !setup->hasAttr("dsa.core_tile") && isa<iblock::MatrixQuantContract>(&p.dot))
+    return materializePrivateMxfp4(p, setup, b);
   if (setup)
     if (auto window = dyn_cast<iblock::MatrixWindowContract>(&p.dot))
       return materializeWindowMatrix(p, setup, window, b);

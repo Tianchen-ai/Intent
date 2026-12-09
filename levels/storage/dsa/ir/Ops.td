@@ -247,6 +247,32 @@ def PeriodicScaleOp : Inst<"periodic_scale",
   let hasVerifier = 1;
 }
 
+// Codec primitives used by the placed MXFP4 issue program. The lexicographic
+// record and scale layouts are explicit even when a tile has a short edge.
+def Mxfp4LutOp : Inst<"mxfp4_lut",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$lut, I32:$low_shift, I32:$high_shift),
+    (outs)>;
+
+def E8M0PanelRangeOp : Inst<"e8m0_panel_range",
+    (ins Arg<AnyMemRef, "", [MemRead]>:$left, I64:$left_elements,
+         Arg<AnyMemRef, "", [MemRead]>:$right, I64:$right_elements,
+         Arg<AnyMemRef, "", [MemWrite]>:$scratch, I32:$minimum, I32:$maximum),
+    (outs I1:$valid)>;
+
+def DecodeMxfp4PanelOp : Inst<"decode_mxfp4_panel",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
+         Arg<AnyMemRef, "", [MemRead]>:$packed,
+         Arg<AnyMemRef, "", [MemRead, MemWrite]>:$scales,
+         Arg<AnyMemRef, "", [MemRead]>:$lut,
+         Arg<AnyMemRef, "", [MemWrite]>:$indices,
+         Arg<AnyMemRef, "", [MemWrite]>:$scale_scratch,
+         Arg<AnyMemRef, "", [MemWrite]>:$transpose,
+         I64:$live, I64:$rows, I64:$groups, I64:$lanes, I32:$scale_bias,
+         I1:$group_scales, BoolAttr:$column_records), (outs),
+    [SingleBlock, NoTerminator, RecursiveMemoryEffects]> {
+  let regions = (region AnyRegion:$scalar);
+}
+
 // Sum the live rows of a dense row-major f32 panel into its columns.
 def ColumnSumOp : Inst<"column_sum",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output,

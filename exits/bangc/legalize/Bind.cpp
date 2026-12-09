@@ -15,6 +15,7 @@ using namespace mlir;
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 void matrixLibraryPatterns(Unit &, DialectGate &);
+void quantizedPanelPatterns(Unit &, DialectGate &);
 llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &);
 namespace {
 struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
@@ -289,6 +290,7 @@ void bind(Unit &u) {
   localApplyPatterns(u, u.boundaries.back().value.gate);
   localMaskPatterns(u);
   panelContractPatterns(u, u.boundaries.back().value.gate);
+  quantizedPanelPatterns(u, u.boundaries.back().value.gate);
   matrixLibraryPatterns(u, u.boundaries.back().value.gate);
   panelReducePatterns(u, u.boundaries.back().value.gate);
   ExitImplementation exit;
