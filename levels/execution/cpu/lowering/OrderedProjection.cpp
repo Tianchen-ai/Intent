@@ -71,7 +71,7 @@ namespace {
 // applies each owner's bias and predicate before normalizing those scores.
 void materializeMatrixScore(const OrderedDotPanel &panel, int64_t batch) {
   auto engine = panel.dot->getAttrOfType<StringAttr>("cpu.panel_engine");
-  if (!engine)
+  if (!engine || panel.dot->hasAttr("cpu.group_score_load"))
     return;
   auto loop = mlir::cast<scf::ForOp>(panel.dot->getParentOp());
   auto loc = loop.getLoc();
@@ -224,9 +224,10 @@ void bindProjectionOperands(Operation &space, const CallFacts &facts, int64_t ba
 struct BindOrderedProjections
     : PassWrapper<BindOrderedProjections, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BindOrderedProjections)
-  explicit BindOrderedProjections(const compilerinfra::TargetProfile &profile)
-      : profile(profile) {}
+  BindOrderedProjections(const compilerinfra::TargetProfile &profile, bool resume)
+      : profile(profile), resume(resume) {}
   const compilerinfra::TargetProfile &profile;
+  bool resume;
 
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
@@ -234,12 +235,13 @@ struct BindOrderedProjections
         continue;
       auto &space = fn.front().front().getRegion(0).front().front();
       if (auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch")) {
-        bindProjectionOperands(space, *profile.services.get<CallFacts>(), batch.getInt());
+        if (!resume)
+          bindProjectionOperands(space, *profile.services.get<CallFacts>(), batch.getInt());
         auto projection = readProjectionOperands(space);
         auto *machine = profile.services.get<RowMachine>();
         if (machine && machine->materializeMatrixScores && projection.scores)
           materializeMatrixScore(*projection.scores, batch.getInt());
-        else
+        else if (!resume)
           materializeOrderedTiles(space, profile, projection, batch.getInt());
       }
     }
@@ -247,8 +249,9 @@ struct BindOrderedProjections
 };
 } // namespace
 
-void addOrderedProjections(OpPassManager &pm, const compilerinfra::TargetProfile &profile) {
+void addOrderedProjections(OpPassManager &pm, const compilerinfra::TargetProfile &profile,
+                           bool resume) {
   if (profile.services.get<CallFacts>())
-    pm.addPass(std::make_unique<BindOrderedProjections>(profile));
+    pm.addPass(std::make_unique<BindOrderedProjections>(profile, resume));
 }
 } // namespace intentdsl::cpu

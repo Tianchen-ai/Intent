@@ -3,6 +3,7 @@
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "intentdsl/levels/execution/cpu/ir/NativeVectors.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
+#include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
@@ -201,6 +202,8 @@ void bind(Unit &u) {
           [phase](OpPassManager &pm, const TargetProfile &p) {
             auto *caps = p.services.get<intentdsl::cpu::RowMachine>();
             if (phase == "legal" && caps) {
+              // A CPU checkpoint can precede explicit score panel formation.
+              intentdsl::cpu::addOrderedProjections(pm, p, /*resume=*/true);
               intentdsl::cpu::addNativeVectorLowering(pm, caps->vectorBits);
               intentdsl::cpu::addOwnerGroupSchedule(pm, caps->vectorBits);
             }

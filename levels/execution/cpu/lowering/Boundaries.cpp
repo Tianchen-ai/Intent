@@ -9,6 +9,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
+#include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
@@ -24,7 +25,6 @@ void addRowToOwnerPass(OpPassManager &, const TargetProfile &);
 void addTaskInvariantValuesPass(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
-void addOrderedProjections(OpPassManager &, const TargetProfile &);
 void addOnlineContractions(OpPassManager &, const TargetProfile &);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
                          StringRef storage) {

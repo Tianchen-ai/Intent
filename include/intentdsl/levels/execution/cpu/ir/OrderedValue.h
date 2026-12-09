@@ -52,6 +52,9 @@ struct ProjectionOperands {
 };
 ProjectionOperands readProjectionOperands(mlir::Operation &space);
 void bindScoreProjection(mlir::Operation &space, const OrderedDotPanel &score);
+void addOrderedProjections(mlir::OpPassManager &pm,
+                           const compilerinfra::TargetProfile &profile,
+                           bool resume = false);
 
 // A narrow value contraction is legal only at the author's explicit round.
 // Replay keeps every other use of the same weight (e.g. mass) in f32.
