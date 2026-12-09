@@ -59,6 +59,9 @@ capabilities(const llvm::json::Object &opts) {
                      {64, 64, 64, "{}", "window_contract"},
                      {32, 64, 64, "{}", "window_contract"}};
   auto wram = opts.getInteger("wram_bytes");
+  // MatrixSelection checks adjacent expert bounds, route indexing, and
+  // contraction layouts. DSA stages the admitted routed rows through WRAM.
+  matrices->structured.routedSlices = wram.value_or(0) > 0;
   if (wram.value_or(0) >= 4096) {
     caps->privateBinCapacity = *nram;
     caps->privateBinGranule = 64;

@@ -166,10 +166,11 @@ void emitLocalApply(OpBuilder &b, Operation &source, Value output, Value lanes,
 
 void emitLocalExpression(OpBuilder &b, ArrayRef<Operation *> expression,
                          ValueRange captures, ValueRange inputs, Value output,
-                         Value lanes, ArrayRef<int64_t> indexed) {
+                        Value lanes, ArrayRef<int64_t> indexed, bool full) {
   Location loc = expression.back()->getLoc();
   auto op = b.create<LocalApplyOp>(
-      loc, output, lanes, lanes, b.getUnitAttr(), b.getDenseI64ArrayAttr(indexed),
+      loc, output, lanes, lanes, full ? b.getUnitAttr() : UnitAttr{},
+      indexed.empty() ? DenseI64ArrayAttr{} : b.getDenseI64ArrayAttr(indexed),
       DenseI64ArrayAttr{}, Value{}, inputs);
   OpBuilder::InsertionGuard guard(b);
   Block *body = b.createBlock(&op.getBody());
