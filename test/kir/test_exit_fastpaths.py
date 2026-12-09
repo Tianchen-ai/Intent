@@ -141,7 +141,7 @@ def test_weft_attention_specialized_equal_dims_and_sliding_window(tmp_path, monk
             attn_ir = cc.compile(
                 specialized_mlir.encode(), exit="weft", through="cpu@vectorized", text=True
             ).decode()
-        assert attn_ir.count("vector.reduction <add>") == 1
+        assert attn_ir.count("vector.reduction <add>") + attn_ir.count("cpu.score_product") == 1
 
         # 2. Sliding-window attention IR contract + numerical verification (including zero-mass window=0).
         swa_args = [
@@ -159,7 +159,7 @@ def test_weft_attention_specialized_equal_dims_and_sliding_window(tmp_path, monk
                 through="cpu@vectorized",
                 text=True,
             ).decode()
-        assert swa_ir.count("vector.reduction <add>") == 1
+        assert swa_ir.count("vector.reduction <add>") + swa_ir.count("cpu.score_product") == 1
         assert "arith.cmpi sle" in swa_ir and "arith.cmpi sgt" in swa_ir
 
     torch.manual_seed(0)

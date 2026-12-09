@@ -2,6 +2,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/DotSemantics.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
+#include "intentdsl/levels/execution/cpu/ir/NativeVectors.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
@@ -365,6 +366,8 @@ void bind(Unit &u) {
             int64_t tailVec = 1;
             if (auto *rm = p.services.get<intentdsl::cpu::RowMachine>())
               tailVec = std::max<int64_t>(1, rm->vectorBits / 32);
+            if (phase == "legal")
+              intentdsl::cpu::addNativeVectorLowering(pm, tailVec * 32);
             const auto *rf = p.services.get<RecordFields>();
             lower(pm, phase, *p.services.get<intentdsl::CallFacts>(), *rf,
                   tailVec, p);

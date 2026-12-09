@@ -1,6 +1,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/DotSemantics.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
+#include "intentdsl/levels/execution/cpu/ir/NativeVectors.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
@@ -205,10 +206,12 @@ void bind(Unit &u) {
     u.boundaries.push_back(
         {{phase.str(),
           [phase](OpPassManager &pm, const TargetProfile &p) {
+            auto *caps = p.services.get<intentdsl::cpu::RowMachine>();
+            if (phase == "legal" && caps)
+              intentdsl::cpu::addNativeVectorLowering(pm, caps->vectorBits);
             if (phase == "callable")
               publishABI(pm);
             if (phase == "realized") {
-              auto *caps = p.services.get<intentdsl::cpu::RowMachine>();
               if (caps)
                 realize(pm, caps->vectorBits,
                         *p.services.get<intentdsl::CallFacts>());

@@ -1,9 +1,12 @@
 #include "../ir/WeftTypes.h"
 #include "Ordered.h"
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/execution/cpu/ir/NativeVectors.h"
+#include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
+#include "mlir/Dialect/Vector/Transforms/VectorRewritePatterns.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "Dialect.h.inc"
@@ -194,6 +197,99 @@ struct PanelInsert : OpRewritePattern<vector::InsertOp> {
         constant(rw, loc, op.getStaticPosition().front()),
         row ? rw.getUnitAttr() : UnitAttr());
     rw.replaceOp(op, castBetween(rw, loc, op.getType(), inserted));
+    return success();
+  }
+};
+
+struct ExtractWholePanelRow : OpRewritePattern<vector::ExtractStridedSliceOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::ExtractStridedSliceOp op,
+                                PatternRewriter &rw) const override {
+    auto type = op.getResult().getType();
+    auto src = op.getVector().getType();
+    auto offsets = op.getOffsets();
+    if (type.getRank() != 2 || src.getRank() != 2 || type.getDimSize(0) != 1 ||
+        type.getDimSize(1) != src.getDimSize(1) ||
+        cast<IntegerAttr>(offsets[1]).getInt() != 0)
+      return failure();
+    auto loc = op.getLoc();
+    auto offset = cast<IntegerAttr>(offsets[0]).getInt();
+    Value row = rw.create<vector::ExtractOp>(loc, op.getVector(), offset);
+    Value empty = rw.create<arith::ConstantOp>(loc, type, rw.getZeroAttr(type));
+    rw.replaceOpWithNewOp<vector::InsertOp>(op, row, empty, 0);
+    return success();
+  }
+};
+
+struct InsertWholePanelRow : OpRewritePattern<vector::InsertStridedSliceOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::InsertStridedSliceOp op,
+                                PatternRewriter &rw) const override {
+    auto rowType = op.getSourceVectorType();
+    auto destType = op.getDestVectorType();
+    auto offsets = op.getOffsets();
+    if (rowType.getRank() != 2 || destType.getRank() != 2 ||
+        rowType.getDimSize(0) != 1 || rowType.getDimSize(1) != destType.getDimSize(1) ||
+        cast<IntegerAttr>(offsets[1]).getInt() != 0)
+      return failure();
+    auto offset = cast<IntegerAttr>(offsets[0]).getInt();
+    Value row = rw.create<vector::ExtractOp>(op.getLoc(), op.getSource(), 0);
+    rw.replaceOpWithNewOp<vector::InsertOp>(op, row, op.getDest(), offset);
+    return success();
+  }
+};
+
+struct PanelShuffle : OpRewritePattern<vector::ShuffleOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::ShuffleOp op,
+                                PatternRewriter &rw) const override {
+    auto type = cast<VectorType>(op.getType());
+    auto lhsType = op.getV1().getType();
+    if (type.getRank() != 1 || lhsType.getRank() != 1 ||
+        type.isScalable() || lhsType.isScalable())
+      return failure();
+    auto loc = op.getLoc();
+    auto mask = op.getMask();
+    int64_t left = lhsType.getNumElements();
+    int64_t right = op.getV2().getType().getNumElements();
+    int64_t count = type.getNumElements();
+    auto element = type.getElementType();
+    auto resultType = panelVectorType(type);
+    auto inputOf = [&](int64_t i) {
+      return panelNative(rw, loc, i < left ? op.getV1() : op.getV2());
+    };
+    auto lane = [&](int64_t i) {
+      return extract(rw, loc, inputOf(i), constant(rw, loc, i < left ? i : i - left));
+    };
+    int64_t first = mask.front();
+    Value result;
+    if (first >= 0 && llvm::all_of(mask, [&](int64_t i) { return i == first; })) {
+      result = splat(rw, loc, resultType, lane(first));
+    } else {
+      int64_t width = first < left ? left : right;
+      int64_t offset = first < left ? first : first - left;
+      bool contiguous = llvm::all_of(llvm::enumerate(mask), [&](auto entry) {
+        return entry.value() == first + int64_t(entry.index());
+      });
+      if (first >= 0 && contiguous && width % count == 0 &&
+          offset % count == 0 && offset + count <= width) {
+        Value input = inputOf(first);
+        auto tile = WeftType::getValue(rw.getContext(), element, {width / count, count}, {1, 2});
+        auto row = WeftType::getValue(rw.getContext(), element, {count}, {2});
+        Value rows = relabel(rw, loc, tile, input, {1});
+        Value chunk = rw.create<TaskExtractOp>(loc, row, rows, constant(rw, loc, offset / count),
+                                              "index", rw.getUnitAttr());
+        result = relabel(rw, loc, resultType, chunk, {2});
+      } else {
+        Value zero = rw.create<TaskConstOp>(loc, element, rw.getZeroAttr(element));
+        result = splat(rw, loc, resultType, zero);
+        for (auto [i, index] : llvm::enumerate(mask))
+          if (index >= 0)
+            result = rw.create<TaskUpdateOp>(loc, resultType, result, lane(index),
+                                            constant(rw, loc, i), UnitAttr());
+      }
+    }
+    rw.replaceOp(op, castBetween(rw, loc, type, result));
     return success();
   }
 };
@@ -715,6 +811,8 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
     return success();
 
   RewritePatternSet lowering(kernel.getContext());
+  if (auto *machine = profile.services.get<intentdsl::cpu::RowMachine>())
+    intentdsl::cpu::populateNativeVectorUnroll(lowering, machine->vectorBits);
   vector::populateVectorContractLoweringPatterns(
       lowering, vector::VectorTransformsOptions().setVectorTransformsOptions(
                     vector::VectorContractLowering::OuterProduct),
@@ -742,9 +840,22 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
   if (failed(applyOpPatternsGreedily(products, std::move(expand), config)))
     return failure();
 
+  SmallVector<Operation *> slices;
+  kernel.walk([&](Operation *op) {
+    if (isa<vector::ExtractStridedSliceOp, vector::InsertStridedSliceOp>(op))
+      slices.push_back(op);
+  });
+  if (!slices.empty()) {
+    RewritePatternSet simplify(kernel.getContext());
+    simplify.add<ExtractWholePanelRow, InsertWholePanelRow>(kernel.getContext());
+    vector::populateVectorInsertExtractStridedSliceTransforms(simplify);
+    if (failed(applyOpPatternsGreedily(slices, std::move(simplify), config)))
+      return failure();
+  }
+
   SmallVector<Operation *> expanded;
   kernel.walk([&](Operation *op) {
-    if (isa<vector::TransposeOp, vector::ExtractOp, vector::InsertOp,
+    if (isa<vector::TransposeOp, vector::ExtractOp, vector::InsertOp, vector::ShuffleOp,
             vector::FMAOp, vector::BroadcastOp, UnrealizedConversionCastOp>(op) ||
         (isa<arith::ConstantOp, arith::ExtFOp>(op) &&
          isa<VectorType>(op->getResult(0).getType())))
@@ -752,7 +863,7 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
   });
   RewritePatternSet conversion(kernel.getContext());
   conversion.add<PanelExtract, PanelInsert, PanelConstant,
-                 PanelExtend, PanelFMA, PanelBridge, Broadcast, Reconcile>(
+                 PanelExtend, PanelFMA, PanelBridge, PanelShuffle, Broadcast, Reconcile>(
       kernel.getContext());
   config.fold = false;
   if (failed(applyOpPatternsGreedily(expanded, std::move(conversion), config)))
