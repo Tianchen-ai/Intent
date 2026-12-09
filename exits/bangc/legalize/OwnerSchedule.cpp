@@ -185,6 +185,21 @@ struct ConvertRange : OpConversionPattern<dsa::ParticipantRangeOp> {
   }
 };
 
+struct ConvertClusterRange : OpConversionPattern<dsa::ClusterRangeOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(dsa::ClusterRangeOp op, OpAdaptor,
+                                ConversionPatternRewriter &b) const override {
+    auto loc = op.getLoc();
+    auto symbol = [&](StringRef name) -> Value {
+      return b.create<SymbolOp>(loc, b.getI64Type(), b.getStringAttr(name));
+    };
+    Value memory = b.create<IsMpuOp>(loc, b.getI1Type());
+    b.replaceOp(op, {symbol("clusterId"), symbol("grid"), symbol("clusterDim"),
+                     symbol("coreId"), memory});
+    return success();
+  }
+};
+
 template <typename Source, typename Target>
 struct ConvertPanelPrimitive : OpConversionPattern<Source> {
   ConvertPanelPrimitive(TypeConverter &converter, MLIRContext *ctx,
@@ -369,11 +384,13 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::OwnerScheduleOp::getOperationName());
   illegal(dsa::LocalAllocOp::getOperationName());
   illegal(dsa::LocalViewOp::getOperationName());
+  illegal(dsa::SelectPanelOp::getOperationName());
   illegal(dsa::LinearAddressOp::getOperationName());
   illegal(dsa::TransferOp::getOperationName());
   illegal(dsa::StridedTransferOp::getOperationName());
   illegal(dsa::FenceOp::getOperationName());
   illegal(dsa::ParticipantRangeOp::getOperationName());
+  illegal(dsa::ClusterRangeOp::getOperationName());
   illegal(dsa::LoadElementOp::getOperationName());
   illegal(dsa::StoreElementOp::getOperationName());
   illegal(dsa::AtomicUpdateOp::getOperationName());
@@ -381,7 +398,6 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::LocalFillOp::getOperationName());
   illegal(dsa::TransposePanelOp::getOperationName());
   illegal(dsa::NormalProductPanelOp::getOperationName());
-  illegal(dsa::FinitePanelOp::getOperationName());
   illegal(dsa::SubnormalBf16ProductOp::getOperationName());
   illegal(dsa::NarrowBf16AccumulatorOp::getOperationName());
   illegal(dsa::FinitePanelOp::getOperationName());
@@ -421,8 +437,10 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
                 IntegerAttr::get(IntegerType::get(type.getContext(), 32), *space));
           });
           scf::populateSCFStructuralTypeConversions(*converter, patterns);
-          patterns.add<ConvertRange, ConvertAllocation, ConvertAddress, ConvertFence,
+          patterns.add<ConvertRange, ConvertClusterRange, ConvertAllocation,
+                       ConvertAddress, ConvertFence,
                        ConvertLocalMemory<dsa::LocalViewOp, NramPtrOp>,
+                       ConvertLocalMemory<dsa::SelectPanelOp, arith::SelectOp>,
                        ConvertLocalMemory<dsa::LoadElementOp, LoadScalarOp>,
                        ConvertLocalMemory<dsa::StoreElementOp, StoreScalarOp>,
                        ConvertLocalMemory<dsa::LocalFillOp, FillOp>,

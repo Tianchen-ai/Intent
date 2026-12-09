@@ -15,6 +15,7 @@ using namespace mlir;
 using namespace intentdsl::bangc_src;
 using intentdsl::dsa::LibraryMatmulOp;
 using intentdsl::dsa::MatrixLaunchOp;
+using intentdsl::dsa::NarrowF16AccumulatorOp;
 
 namespace {
 FailureOr<MatrixProgramOp> makeProgram(ConversionPatternRewriter &b,
@@ -96,8 +97,19 @@ struct ConvertMatrixLaunch final : OpConversionPattern<MatrixLaunchOp> {
     auto kernel = b.create<DeviceKernelOp>(loc, fn.getArguments(), IntegerAttr{});
     b.inlineRegionBefore(op.getBody(), kernel.getBody(), kernel.getBody().end());
     b.createBlock(&program->getHost());
-    b.create<HostEnqueueOp>(loc, fn.getArguments(), StringAttr{}, IntegerAttr{});
+    auto functionType = op.getCooperative() ? b.getStringAttr("union4") : StringAttr{};
+    b.create<HostEnqueueOp>(loc, fn.getArguments(), functionType, IntegerAttr{});
     b.eraseOp(op);
+    return success();
+  }
+};
+
+struct ConvertF16Accumulator final : OpConversionPattern<NarrowF16AccumulatorOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(NarrowF16AccumulatorOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    b.replaceOpWithNewOp<VecCastOp>(op, args.getOutput(), args.getAccumulator(),
+                                   args.getElements(), VecCastKind::F32ToF16);
     return success();
   }
 };
@@ -105,13 +117,14 @@ struct ConvertMatrixLaunch final : OpConversionPattern<MatrixLaunchOp> {
 
 void matrixLibraryPatterns(Unit &unit, DialectGate &gate) {
   std::vector<std::string> roots{LibraryMatmulOp::getOperationName().str(),
-                                  MatrixLaunchOp::getOperationName().str()};
+                                 MatrixLaunchOp::getOperationName().str(),
+                                 NarrowF16AccumulatorOp::getOperationName().str()};
   gate.illegalOps.insert(roots.begin(), roots.end());
   unit.patterns.push_back(
       {{"matrix-launch", "bangc@callable", PatternKind::Conversion, std::move(roots),
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &) {
-          patterns.add<ConvertLibraryMatmul, ConvertMatrixLaunch>(
+          patterns.add<ConvertLibraryMatmul, ConvertMatrixLaunch, ConvertF16Accumulator>(
               *converter, patterns.getContext());
         }},
        COMPILERINFRA_SOURCE});

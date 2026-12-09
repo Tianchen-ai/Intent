@@ -151,18 +151,24 @@ def OwnerScheduleOp : Inst<"owner_schedule",
 def MatrixLaunchOp : Inst<"matrix_launch",
     (ins DenseI64ArrayAttr:$tile, DenseI64ArrayAttr:$extents,
          I64Attr:$launch_tiles, I64Attr:$participants, I64Attr:$scratch_bytes,
-         StrAttr:$denormal_mode), (outs), [SingleBlock, NoTerminator, RecursiveMemoryEffects]> {
+         StrAttr:$denormal_mode, UnitAttr:$cooperative), (outs),
+    [SingleBlock, NoTerminator, RecursiveMemoryEffects]> {
   let regions = (region AnyRegion:$body);
   let hasVerifier = 1;
 }
 
 def ParticipantRangeOp : Inst<"participant_range",
     (ins BoolAttr:$dispatch_subset), (outs I64:$id, I64:$limit, I64:$stride), [Pure]>;
+def ClusterRangeOp : Inst<"cluster_range", (ins),
+    (outs I64:$id, I64:$limit, I64:$stride, I64:$core, I1:$memory_core), [Pure]>;
 
 def LocalAllocOp : Inst<"local_alloc", (ins I64Attr:$elements),
     (outs Res<AnyMemRef, "", [MemAlloc]>:$buffer)>;
 def LocalViewOp : Inst<"local_view", (ins AnyMemRef:$base, I64:$byte_offset),
     (outs AnyMemRef:$view), [Pure]>;
+def SelectPanelOp : Inst<"select_panel", (ins I1:$condition, AnyMemRef:$on_true,
+    AnyMemRef:$on_false), (outs AnyMemRef:$panel),
+    [Pure, AllTypesMatch<["on_true", "on_false", "panel"]>]>;
 def LinearAddressOp : Inst<"linear_address",
     (ins AnyMemRef:$base, Variadic<I64>:$coordinates, Variadic<I64>:$strides),
     (outs AnyMemRef:$address), [Pure, AttrSizedOperandSegments]>;
@@ -180,8 +186,12 @@ def WaitTransfer : I32EnumAttrCase<"Transfer", 0, "transfer">;
 def WaitCompute : I32EnumAttrCase<"Compute", 1, "compute">;
 def WaitAll : I32EnumAttrCase<"All", 2, "all">;
 def WaitGlobalRead : I32EnumAttrCase<"GlobalRead", 3, "global_read">;
+def WaitSharedRead : I32EnumAttrCase<"SharedRead", 4, "sram_to_nram">;
+def WaitSharedWeights : I32EnumAttrCase<"SharedWeights", 5, "sram_to_wram">;
+def WaitCluster : I32EnumAttrCase<"Cluster", 6, "cluster">;
 def FenceScope : I32EnumAttr<"FenceScope", "operations completed at the fence",
-    [WaitTransfer, WaitCompute, WaitAll, WaitGlobalRead]> {
+    [WaitTransfer, WaitCompute, WaitAll, WaitGlobalRead, WaitSharedRead,
+     WaitSharedWeights, WaitCluster]> {
   let cppNamespace = "::intentdsl::dsa";
 }
 def FenceOp : Inst<"fence", (ins FenceScope:$scope), (outs)>;
@@ -268,6 +278,10 @@ def NarrowBf16AccumulatorOp : Inst<"narrow_bf16_accumulator",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
          Arg<AnyMemRef, "", [MemRead]>:$accumulator,
          I64:$elements, I1:$preserve_subnormals), (outs)>;
+// Publish the native convolution's complete accumulator bank before DMA.
+def NarrowF16AccumulatorOp : Inst<"narrow_f16_accumulator",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
+         Arg<AnyMemRef, "", [MemRead]>:$accumulator, I64:$elements), (outs)>;
 
 // Compute one bank of a contraction. The schedule supplies both the NRAM
 // panel and its staged WRAM view. The NRAM operands also define the scalar

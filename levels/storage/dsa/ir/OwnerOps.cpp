@@ -36,7 +36,7 @@ bool hasScheduledMemorySpace(Value value, unsigned code) {
   if (auto id = dyn_cast_or_null<IntegerAttr>(space))
     return id.getInt() == code;
   auto label = dyn_cast_or_null<StringAttr>(space);
-  return label && label == (code == 1 ? "private" : "weights");
+  return label && label == (code == 1 ? "private" : code == 3 ? "weights" : "shared");
 }
 } // namespace
 
@@ -46,11 +46,12 @@ LogicalResult PanelContractOp::verify() {
   };
   Type input = element(getLhs());
   if (!hasScheduledMemorySpace(getOutput(), 1) || !element(getOutput()).isF32() ||
-      !hasScheduledMemorySpace(getLhs(), 1) || !hasScheduledMemorySpace(getRhs(), 1) ||
+      !hasScheduledMemorySpace(getLhs(), 1) ||
+      !(hasScheduledMemorySpace(getRhs(), 1) || hasScheduledMemorySpace(getRhs(), 4)) ||
       !hasScheduledMemorySpace(getFilter(), 3) ||
       input != element(getRhs()) || input != element(getFilter()) ||
       !(input.isF16() || input.isBF16() || input.isF32()))
-    return emitOpError("requires matching NRAM/WRAM inputs and an f32 NRAM accumulator");
+    return emitOpError("requires matching on-chip inputs and an f32 NRAM accumulator");
   if (getRowsAttr().getInt() <= 0 || getColumnsAttr().getInt() <= 0 ||
       getDepthAttr().getInt() <= 0)
     return emitOpError("requires positive panel dimensions");
@@ -146,9 +147,14 @@ LogicalResult MatrixLaunchOp::verify() {
   if (!fn || &fn.front().front() != getOperation() ||
       fn.front().getOperations().size() != 2 ||
       !isa<func::ReturnOp>(fn.front().back()) || getTile().size() != 3 ||
-      getExtents().size() != 4 || !getParticipants() || getBody().empty() ||
-      !llvm::hasSingleElement(getBody().front().getOps<ParticipantRangeOp>()))
+      getExtents().size() != 4 || !getParticipants() || getBody().empty())
     return emitOpError("invalid placed matrix launch");
+  auto &body = getBody().front();
+  auto tasks = body.getOps<ParticipantRangeOp>();
+  auto clusters = body.getOps<ClusterRangeOp>();
+  if (getCooperative() ? !llvm::hasSingleElement(clusters) || !tasks.empty()
+                       : !llvm::hasSingleElement(tasks) || !clusters.empty())
+    return emitOpError("participant range does not match the launch geometry");
   return success();
 }
 

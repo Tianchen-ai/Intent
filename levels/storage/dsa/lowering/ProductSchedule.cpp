@@ -25,7 +25,7 @@ struct ProductSchedule {
   func::FuncOp fn;
   Location loc;
   DictionaryAttr buffers;
-  DenseMap<StringRef, Value> allocations;
+  DenseMap<std::pair<StringRef, unsigned>, Value> allocations;
   Block &device;
 
   Value number(int64_t n) {
@@ -56,11 +56,11 @@ struct ProductSchedule {
   }
   void fence(FenceScope scope) { b.create<FenceOp>(loc, scope); }
 
-  Value buffer(StringRef name) {
+  Value buffer(StringRef name, unsigned slot = 0) {
     auto entry = buffers.getNamed(name);
     if (!entry)
       return {};
-    auto key = entry->getName().strref();
+    auto key = std::make_pair(entry->getName().strref(), slot);
     if (auto value = allocations.lookup(key))
       return value;
     auto type = cast<MemRefType>(cast<TypeAttr>(entry->getValue()).getValue());
@@ -452,7 +452,7 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
       loc, launch[0], launch[1], caps->consumers, 0, dispatch ? dispatch.getInt() : 0);
   b.createBlock(&schedule.getBody());
   ProductSchedule s{b, fn, loc, fn->getAttrOfType<DictionaryAttr>("dsa.buffers"),
-                    DenseMap<StringRef, Value>{}, schedule.getBody().front()};
+                    {}, schedule.getBody().front()};
   Value input = fn.getArgument(plan[0]), output = fn.getArgument(plan[1]);
   int64_t bm = plan[5], bn = plan[6], bk = plan[7];
   Value lhs = s.buffer("activation"), src = s.buffer("filter_source");
@@ -572,13 +572,201 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
   return success();
 }
 
-LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
-                                       RewriterBase &b) {
+namespace {
+LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
+    MatrixSetup setup, const MatrixStorage &storage, RewriterBase &b) {
+  Value lhs = p.dot.getOperand(0), rhs = p.dot.getOperand(1);
+  Value out = p.domain.getOperand(0);
+  auto element = [](Value v) { return cast<MemRefType>(v.getType()).getElementType(); };
+  if (!isa<iblock::MatrixContract>(&p.dot) || p.offsets() || p.routed() ||
+      !element(lhs).isF16() || !element(rhs).isF16() ||
+      setup->getAttrOfType<StringAttr>("dsa.writeback") != "pitched-dma")
+    return success();
+  auto *next = p.fold.getNextNode();
+  bool narrow = isa_and_nonnull<iblock::MatrixConvertMatrix>(next) && element(out).isF16();
+  if (!isa_and_nonnull<iblock::MatrixPublish>(narrow ? next->getNextNode() : next) ||
+      !(narrow || element(out).isF32()))
+    return success();
+  auto lookahead = setup->getAttrOfType<IntegerAttr>("dsa.panel_lookahead");
+  int64_t bm = p.tile[0], bn = p.tile[1], bk = p.tile[2];
+  if (!lookahead || !lookahead.getInt() || p.shape[0] % bm || p.shape[1] % bn)
+    return success();
+  auto &feeds = setup.getTransfers().front();
+  bool filterMajor = feeds.front().getNextNode()->getAttrOfType<StringAttr>("dsa.transfer")
+                     == "filter-major-dma";
+  const auto &grid = storage.coreGrid;
+  int64_t coreRows = bm / grid.rows, coreCols = bn / grid.columns;
+  int64_t stageRows = coreRows / grid.leftStages;
+  int64_t bankCols = grid.filterColumns, banks = coreCols / bankCols;
+  int64_t transposeCols = bn / storage.coresPerCluster;
+  if (grid.leftStages != 2 || storage.coresPerCluster != 4 ||
+      (!filterMajor && (bn % storage.coresPerCluster || transposeCols > stageRows)))
+    return success();
+  auto fn = p.fn;
+  auto loc = p.dot.getLoc();
+  auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.storage_layout");
+  b.setInsertionPoint(&p.domain);
+  auto launch = b.create<MatrixLaunchOp>(loc, p.tile, p.shape,
+      layout.getAs<IntegerAttr>("launch_tiles"), setup.getParticipantsAttr(),
+      setup.getScratchBytesAttr(), b.getStringAttr(kir::getDenormalFpMath(&p.dot)),
+      b.getUnitAttr());
+  b.createBlock(&launch.getBody());
+  ProductSchedule s{b, fn, loc, fn->getAttrOfType<DictionaryAttr>("dsa.buffers"),
+                    {}, launch.getBody().front()};
+  auto i64 = b.getI64Type();
+  auto cluster = b.create<ClusterRangeOp>(loc, i64, i64, i64, i64, b.getI1Type());
+  Value zero = s.number(0), one = s.number(1);
+  Value core = b.create<arith::AndIOp>(loc, cluster.getCore(),
+                                       s.number(storage.coresPerCluster - 1));
+  Value coreRow = s.mul(s.quotient(core, grid.columns), s.number(coreRows));
+  Value coreCol = s.mul(b.create<arith::RemSIOp>(loc, core, s.number(grid.columns)),
+                       s.number(coreCols));
+  Value computeCore = b.create<arith::XOrIOp>(
+      loc, cluster.getMemoryCore(), b.create<arith::ConstantIntOp>(loc, 1, 1));
+  Value sharedL[] = {s.buffer("shared_left", 0), s.buffer("shared_left", 1)};
+  Value sharedR[] = {s.buffer("shared_right", 0), s.buffer("shared_right", 1)};
+  Value activation[] = {s.buffer("left", 0), s.buffer("left", 1)};
+  Value filters = filterMajor ? Value{} : s.buffer("shared_transpose");
+  SmallVector<Value> weights, acc;
+  for (int64_t bank = 0; bank < banks; ++bank) {
+    weights.push_back(s.buffer("filters", bank));
+    acc.push_back(s.buffer("accumulators", bank));
+  }
+  auto branch = [&](Value cond, llvm::function_ref<void()> action) {
+    b.create<scf::IfOp>(loc, cond, [&](OpBuilder &at, Location) {
+      OpBuilder::InsertionGuard saved(b);
+      b.restoreInsertionPoint(at.saveInsertionPoint());
+      action();
+      b.create<scf::YieldOp>(loc);
+    });
+  };
+  auto address = [&](Value base, StringRef kName, StringRef batchName,
+                     Value k, Value batch, Value free) {
+    int64_t kAxis = p.axis(kName), batchAxis = p.axis(batchName);
+    SmallVector<Value> coordinates(p.rank(base), batch);
+    coordinates[kAxis] = k;
+    coordinates[p.freeAxis(base, kAxis, batchAxis)] = free;
+    return s.address(base, coordinates, s.strides(base));
+  };
+  int64_t lhsPitch = p.stride(lhs, p.freeAxis(lhs, p.axis("lhs_k"), p.axis("lhs_batch")));
+  int64_t rhsPitch = p.stride(rhs, filterMajor
+      ? p.freeAxis(rhs, p.axis("rhs_k"), p.axis("rhs_batch")) : p.axis("rhs_k"));
+  int64_t nTiles = p.shape[1] / bn, mTiles = p.shape[0] / bm;
+  s.loop(cluster.getId(), cluster.getLimit(), cluster.getStride(), [&](Value job) {
+    Value group = s.quotient(job, mTiles * nTiles);
+    Value rTile = b.create<arith::RemSIOp>(loc, s.quotient(job, nTiles), s.number(mTiles));
+    Value row = s.mul(rTile, s.number(bm));
+    Value staggered = nTiles > 1 ? s.add(job, rTile) : job;
+    Value col = s.mul(b.create<arith::RemSIOp>(loc, staggered, s.number(nTiles)), s.number(bn));
+    auto fetch = [&](Value l, Value r, Value k) {
+      s.transfer(l, address(lhs, "lhs_k", "lhs_batch", k, group, row),
+                 s.number(bk), bk, lhsPitch, s.number(bm));
+      int64_t width = filterMajor ? bk : bn;
+      s.transfer(r, address(rhs, "rhs_k", "rhs_batch", k, group, col),
+                 s.number(width), width, rhsPitch, s.number(filterMajor ? bn : bk));
+    };
+    branch(cluster.getMemoryCore(), [&] { fetch(sharedL[0], sharedR[0], zero); });
+    s.fence(FenceScope::Cluster);
+    s.loop(zero, s.number(p.shape[2] / bk), one, [&](Value step) {
+      Value k = s.mul(step, s.number(bk));
+      Value parity = b.create<arith::AndIOp>(loc, step, one);
+      Value even = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, parity, zero);
+      auto choose = [&](Value a, Value z) -> Value {
+        return b.create<SelectPanelOp>(loc, a.getType(), even, a, z);
+      };
+      Value currentL = choose(sharedL[0], sharedL[1]);
+      Value currentR = choose(sharedR[0], sharedR[1]);
+      Value nextL = choose(sharedL[1], sharedL[0]);
+      Value nextR = choose(sharedR[1], sharedR[0]);
+      if (!filterMajor) {
+        branch(computeCore, [&] {
+          Value first = s.mul(core, s.number(transposeCols));
+          s.transfer(activation[0], s.address(currentR, first, {1}),
+                     s.number(transposeCols), transposeCols, bn, s.number(bk));
+          s.fence(FenceScope::SharedRead);
+          b.create<TransposePanelOp>(loc, activation[1], activation[0], s.number(bk),
+                                     s.number(transposeCols));
+          s.fence(FenceScope::Compute);
+          Value dest = s.address(filters, first, {bk});
+          b.create<TransferOp>(loc, dest, activation[1], s.number(transposeCols * bk), false);
+          s.fence(FenceScope::All);
+        });
+        s.fence(FenceScope::Cluster);
+      }
+      Value nextK = s.add(k, s.number(bk));
+      Value more = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, nextK, s.number(p.shape[2]));
+      branch(b.create<arith::AndIOp>(loc, cluster.getMemoryCore(), more),
+             [&] { fetch(nextL, nextR, nextK); });
+      branch(computeCore, [&] {
+        Value l = s.address(currentL, coreRow, {bk});
+        Value r = s.address(filterMajor ? currentR : filters, coreCol, {bk});
+        auto copyLeft = [&](int stage) {
+          Value src = s.address(l, s.number(stage * stageRows), {bk});
+          b.create<TransferOp>(loc, activation[stage], src, s.number(stageRows * bk), true);
+        };
+        auto copyWeights = [&](int64_t bank) -> Value {
+          Value src = s.address(r, s.number(bank * bankCols), {bk});
+          b.create<TransferOp>(loc, weights[bank], src, s.number(bankCols * bk), true);
+          return src;
+        };
+        copyLeft(0);
+        Value firstWeights = copyWeights(0);
+        s.fence(FenceScope::SharedRead);
+        s.fence(FenceScope::SharedWeights);
+        copyLeft(1);
+        Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, k, zero);
+        SmallVector<Value> rows{firstWeights};
+        for (int64_t bank = 0; bank < banks; ++bank) {
+          if (bank + 1 < banks)
+            rows.push_back(copyWeights(bank + 1));
+          b.create<PanelContractOp>(loc, acc[bank], activation[0], rows[bank], weights[bank],
+                                   carry, stageRows, bankCols, bk, false);
+          if (bank + 1 < banks)
+            s.fence(FenceScope::SharedWeights);
+        }
+        s.fence(FenceScope::SharedRead);
+        for (int64_t bank = 0; bank < banks; ++bank) {
+          Value bottom = s.address(acc[bank], s.number(stageRows), {bankCols});
+          b.create<PanelContractOp>(loc, bottom, activation[1], rows[bank], weights[bank],
+                                   carry, stageRows, bankCols, bk, false);
+        }
+        s.fence(FenceScope::Compute);
+      });
+      s.fence(FenceScope::Cluster);
+    });
+    branch(computeCore, [&] {
+      auto strides = s.strides(out);
+      for (int64_t bank = 0; bank < banks; ++bank) {
+        Value result = acc[bank];
+        if (narrow) {
+          result = s.fragment(result, 0, b.getF16Type());
+          Value count = s.number(coreRows * bankCols);
+          b.create<NarrowF16AccumulatorOp>(loc, result, acc[bank], count);
+          s.fence(FenceScope::Compute);
+        }
+        SmallVector<Value> coords;
+        if (p.rank(out) == 3)
+          coords.push_back(group);
+        coords.append({s.add(row, coreRow), s.add(s.add(col, coreCol), s.number(bank * bankCols))});
+        s.transfer(s.address(out, coords, strides), result, s.number(bankCols),
+                   strides[strides.size() - 2], bankCols, s.number(coreRows));
+      }
+    });
+    s.fence(FenceScope::Cluster);
+  });
+  b.eraseOp(&p.domain);
+  return success();
+}
+} // namespace
+
+LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
+     const MatrixStorage &storage, RewriterBase &b) {
   auto setup = dyn_cast<MatrixSetup>(p.fold.getRegion(0).front().front());
   bool scaled = p.dot.getName().stripDialect() == "scaled_contract";
-  if (!setup || setup->hasAttr("dsa.core_tile") ||
-      (!scaled && p.dot.getName().stripDialect() != "contract"))
+  if (!setup || (!scaled && !isa<iblock::MatrixContract>(&p.dot)))
     return success();
+  if (setup->hasAttr("dsa.core_tile"))
+    return materializeCooperativeMatrix(p, setup, storage, b);
   auto writeback = setup->getAttrOfType<StringAttr>("dsa.writeback");
   bool routed = p.routed();
   if (!scaled && !routed && writeback != "pitched-dma")
@@ -622,10 +810,11 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
   b.setInsertionPoint(&p.domain);
   auto schedule = b.create<MatrixLaunchOp>(loc, p.tile, p.shape,
       layout.getAs<IntegerAttr>("launch_tiles"), setup.getParticipantsAttr(),
-      setup.getScratchBytesAttr(), b.getStringAttr(kir::getDenormalFpMath(&p.dot)));
+      setup.getScratchBytesAttr(), b.getStringAttr(kir::getDenormalFpMath(&p.dot)),
+      UnitAttr{});
   b.createBlock(&schedule.getBody());
   ProductSchedule s{b, fn, loc, fn->getAttrOfType<DictionaryAttr>("dsa.buffers"),
-                    DenseMap<StringRef, Value>{}, schedule.getBody().front()};
+                    {}, schedule.getBody().front()};
   int64_t bm = p.tile[0], bn = p.tile[1], bk = p.tile[2];
   auto dim = [&](StringRef key) { return layout.getAs<IntegerAttr>(key).getInt(); };
   auto nTiles = dim("column_tiles"), mTiles = dim("row_tiles");

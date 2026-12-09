@@ -484,8 +484,8 @@ void matrixSupply(Unit &u) {
       return llvm::Error::success();
     }
     op->removeAttr("dsa.matrix_choice");
-    if (failed(dsa::materializePrivateMatrix(a, b)))
-      return llvm::createStringError("invalid private matrix schedule");
+    if (failed(dsa::materializeMatrixSchedule(a, *p.services.get<dsa::MatrixStorage>(), b)))
+      return llvm::createStringError("invalid placed matrix schedule");
     return llvm::Error::success();
   };
   u.realizers.push_back({std::move(r), COMPILERINFRA_SOURCE});
