@@ -28,6 +28,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/JSON.h"
 #include <map>
 
@@ -570,6 +571,83 @@ struct OrderedLowerer {
     return success();
   }
 
+  static bool isStripPointwise(Operation *op) {
+    if (auto cmp = dyn_cast<arith::CmpIOp>(op))
+      return !arith::stringifyCmpIPredicate(cmp.getPredicate()).starts_with("u");
+    return isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::AndIOp,
+               arith::OrIOp, arith::AddFOp, arith::SubFOp, arith::MulFOp,
+               arith::DivFOp, arith::ExtFOp, arith::TruncFOp, arith::SelectOp,
+               math::ExpOp, math::Exp2Op>(op) ||
+           op->getName().getStringRef() == "cpu.buffer_load";
+  }
+
+  // Evaluate one owner's pointwise expressions over the complete token strip.
+  // The retained score window proves the vector load is in bounds.
+  DenseMap<Value, TaskTerm>
+  lowerStripPointwise(ArrayRef<Operation *> producers, Value iv, TaskTerm tokens,
+                      int64_t width, int64_t axis, int64_t lane) {
+    auto vector = [&](Type type) {
+      return panelType(type.isIndex() ? "si64" : scalarType(type), {width}, {axis});
+    };
+    DenseMap<Value, TaskTerm> terms{{iv, tokens}};
+    auto splat = [&](Value value) -> TaskTerm {
+      auto [entry, inserted] = terms.try_emplace(value);
+      if (inserted) {
+        auto scalar = lanes[lane].at(value);
+        if (value.getType().isIndex())
+          scalar = castOp(scalar, "si64");
+        entry->second = newVec(scalar, vector(value.getType()));
+      }
+      return entry->second;
+    };
+    for (auto *op : producers) {
+      auto result = op->getResult(0);
+      std::string type = vector(result.getType());
+      auto val = [&](unsigned i) { return splat(op->getOperand(i)); };
+      TaskTerm term;
+      if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
+        auto ty = constant.getType();
+        TaskTerm scalar = ty.isIndex()
+                              ? lit(stripTypeSuffix(constant.getValue()), "si64")
+                              : lit(stripTypeSuffix(constant.getValue()), scalarType(ty));
+        term = newVec(scalar, type);
+      } else if (op->getName().getStringRef() == "cpu.buffer_load") {
+        auto mask = newVec(scoreMask, vector(b.getI1Type()));
+        auto zeros = newVec(scoreZero, type);
+        auto *load = makeOp(
+            b, loc, "task_ptr_load", {localBufs[lane].v, val(1).v, mask.v, zeros.v},
+            {b.getIndexType()},
+            {b.getNamedAttr("ptr_type", b.getStringAttr("!weft_kernel.pointer<f32>")),
+             b.getNamedAttr("val_type", b.getStringAttr(type))});
+        term = {load->getResult(0), type};
+      } else if (auto test = dyn_cast<arith::CmpIOp>(op)) {
+        auto pred = arith::stringifyCmpIPredicate(test.getPredicate());
+        pred.consume_front("s");
+        term = cmp(pred, val(0), val(1), type);
+      } else if (isa<arith::SelectOp>(op)) {
+        term = sel(val(0), val(1), val(2), type);
+      } else if (isa<arith::ExtFOp, arith::TruncFOp>(op)) {
+        term = castOp(val(0), type);
+      } else if (isa<math::ExpOp, math::Exp2Op>(op)) {
+        term = unaryOp(intentdsl::kir::weftMathKind(op->getName().getStringRef()), val(0));
+      } else {
+        auto kind = llvm::TypeSwitch<Operation *, StringRef>(op)
+                        .Case<arith::AddFOp, arith::AddIOp>([](auto) { return "add"; })
+                        .Case<arith::SubFOp, arith::SubIOp>([](auto) { return "sub"; })
+                        .Case<arith::MulFOp>([](auto) { return "mul"; })
+                        .Case<arith::DivFOp>([](auto) { return "div"; })
+                        .Case<arith::AndIOp>([](auto) { return "and"; })
+                        .Case<arith::OrIOp>([](auto) { return "or"; })
+                        .Default([](auto) -> StringRef {
+                          llvm_unreachable("non-pointwise strip producer");
+                        });
+        term = lowerBinary(*this, *op, kind, val(0), val(1), type);
+      }
+      terms[result] = term;
+    }
+    return terms;
+  }
+
   // Fill a strip with the authored weight expression. An independent FP32
   // mass carry uses the source weight value, before the PV input is narrowed.
   LogicalResult lowerValueStrips(scf::ForOp loop) {
@@ -588,6 +666,24 @@ struct OrderedLowerer {
       if (!massTerm)
         return loop.emitError("PV strip requires an independent mass sum");
     }
+    llvm::SmallSetVector<Operation *, 16> producers;
+    auto collect = [&](auto &self, Value value) -> void {
+      auto *op = value.getDefiningOp();
+      if (!op || op->getBlock() != loop.getBody() || producers.contains(op))
+        return;
+      for (Value operand : op->getOperands())
+        self(self, operand);
+      producers.insert(op);
+    };
+    collect(collect, p.weight);
+    if (withMass)
+      collect(collect, massTerm);
+    bool simd = !isRvv && !localBufs.empty() &&
+                producers.contains(p.weight.getDefiningOp()) &&
+                (!withMass || producers.contains(massTerm.getDefiningOp())) &&
+                (!withMass || intentdsl::kir::hasFastMath(
+                                  massAdd, arith::FastMathFlags::reassoc)) &&
+                llvm::all_of(producers, isStripPointwise);
     auto view = p.read->getOperand(0);
     const auto &axes = axesMap.at(view);
     int64_t token = axes[axes.size() - 2], column = axes.back(),
@@ -634,7 +730,7 @@ struct OrderedLowerer {
     TaskTerm positiveMass;
     auto div = p.weight.getDefiningOp<arith::DivFOp>();
     auto masked = div ? div.getLhs().getDefiningOp<arith::SelectOp>() : arith::SelectOp{};
-    if (masked && loop.isDefinedOutsideOfLoop(div.getRhs()) &&
+    if (!withMass && masked && loop.isDefinedOutsideOfLoop(div.getRhs()) &&
         matchPattern(masked.getFalseValue(), m_PosZeroFloat())) {
       using Pred = arith::CmpIPredicate;
       SmallVector<Value> conjuncts{masked.getCondition()};
@@ -713,9 +809,32 @@ struct OrderedLowerer {
         makeOp(b, loc, "task_yield", {next.v}, {}, {b.getNamedAttr("val_types", types)});
         b.setInsertionPointToEnd(&skip->getRegion(1).emplaceBlock());
       }
-      auto *inner = makeOp(b, loc, "task_for", innerArgs, massResults,
+      SmallVector<Value> sums;
+      if (simd) {
+        auto offsetsInRow = ramp(T, token);
+        auto tokens = bin("add", castOp(start, "si64"), offsetsInRow, offsetsInRow.type);
+        auto rowMask = newVec(scoreMask, panelType("i1", {T}, {token}));
+        auto rowType = panelType("f32", {T}, {token});
+        for (int64_t l = 0; l < batch; ++l) {
+          auto values = lowerStripPointwise(producers.getArrayRef(), loop.getInductionVar(),
+                                            tokens, T, token, l);
+          auto addr = bin("add", offsetsInRow, lit(std::to_string(l * T), "si64"),
+                          offsetsInRow.type);
+          auto value = castOp(values.at(p.weight), rowType);
+          makeOp(b, loc, "task_ptr_store", {scratch, addr.v, rowMask.v, value.v}, {},
+                 {b.getNamedAttr("ptr_type", scratchTy),
+                  b.getNamedAttr("val_type", b.getStringAttr(rowType))});
+          if (withMass) {
+            auto total = reduceOp(values.at(massTerm), "add", 0, "f32");
+            auto next = bin("add", {innerArgs[3 + l], "f32"}, total, "f32");
+            next.v.getDefiningOp()->setAttr("fastmath", massAdd.getFastmathAttr());
+            sums.push_back(next.v);
+          }
+        }
+      } else {
+        auto *inner = makeOp(b, loc, "task_for", innerArgs, massResults,
                            {b.getNamedAttr("iter_types", b.getArrayAttr(massTypes))}, 1);
-      {
+        sums.append(inner->result_begin(), inner->result_end());
         OpBuilder::InsertionGuard innerGuard(b);
         auto &body = inner->getRegion(0).emplaceBlock();
         TaskTerm offset{body.addArgument(b.getIndexType(), loc), "index"};
@@ -726,18 +845,6 @@ struct OrderedLowerer {
         auto iv = bin("add", start, offset, "index");
         for (auto &m : lanes)
           m[loop.getInductionVar()] = iv;
-        llvm::SetVector<Operation *> producers;
-        auto collect = [&](auto &self, Value v) -> void {
-          auto *op = v.getDefiningOp();
-          if (!op || op->getBlock() != loop.getBody() || producers.contains(op))
-            return;
-          for (Value operand : op->getOperands())
-            self(self, operand);
-          producers.insert(op);
-        };
-        collect(collect, p.weight);
-        if (withMass)
-          collect(collect, massTerm);
         for (Operation *op : producers)
           if (failed(lowerOp(*op, batch, 0)))
             return failure();
@@ -765,7 +872,7 @@ struct OrderedLowerer {
       auto lhs = castOp({weights->getResult(0), panel("f32")}, panel(element));
       auto next = contractValueStrip(lhs, rhs, prior, cast<arith::AddFOp>(p.add));
       SmallVector<Value> outputs{next.v};
-      llvm::append_range(outputs, inner->getResults());
+      llvm::append_range(outputs, sums);
       makeOp(b, loc, "task_yield", outputs, {},
              {b.getNamedAttr("val_types", types)});
       if (skip) {
