@@ -237,6 +237,23 @@ struct Shuffle : OpConversionPattern<vector::ShuffleOp> {
   }
 };
 
+struct Extract : OpConversionPattern<vector::ExtractOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(vector::ExtractOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    if (op.getSourceVectorType().getRank() != 1 || op.getStaticPosition().size() != 1)
+      return failure();
+    Location loc = op.getLoc();
+    Value position = adaptor.getDynamicPosition().empty()
+                         ? rw.create<arith::ConstantIndexOp>(
+                                 loc, op.getStaticPosition().front()).getResult()
+                         : adaptor.getDynamicPosition().front();
+    rw.replaceOpWithNewOp<MojoExtractLaneDyn>(op, op.getType(), adaptor.getVector(),
+                                             position);
+    return success();
+  }
+};
+
 struct Fma : OpConversionPattern<vector::FMAOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(vector::FMAOp op, OpAdaptor a,
@@ -259,11 +276,13 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
          vector::CreateMaskOp::getOperationName().str(),
          vector::ReductionOp::getOperationName().str(),
          vector::ShuffleOp::getOperationName().str(),
+         vector::ExtractOp::getOperationName().str(),
          vector::FMAOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const compilerinfra::TargetProfile &profile) {
           patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
-                       Broadcast, Step, Mask, Reduction, Shuffle, Fma>(*converter, patterns.getContext());
+                       Broadcast, Step, Mask, Reduction, Shuffle, Extract, Fma>(
+                           *converter, patterns.getContext());
           patterns.add<Gather>(*converter, patterns.getContext(),
                                profile.features.count("avx2") ||
                                    profile.features.count("avx512f"));

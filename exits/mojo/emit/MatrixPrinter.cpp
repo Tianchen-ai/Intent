@@ -305,7 +305,11 @@ TerminalPrinter mojoMatrixPrinter() {
              });
   enterLocal("arith.maxsi",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               if (c.file == "entry.c")
+               if (isa<VectorType>(view.resultType(0))) {
+                 auto a = view.operand(0).str(), b = view.operand(1).str();
+                 c.line("var " + view.result(0).str() + " = " + a + ".gt(" + b +
+                        ").select(" + a + ", " + b + ")");
+               } else if (c.file == "entry.c")
                  c.line("const int64_t " + view.result(0).str() + " = (" +
                         view.operand(0).str() + " > " + view.operand(1).str() +
                         " ? " + view.operand(0).str() + " : " +

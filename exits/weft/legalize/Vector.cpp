@@ -697,6 +697,60 @@ struct Reduction : OpRewritePattern<vector::ReductionOp> {
   }
 };
 
+struct MemberExtract : OpRewritePattern<vector::ExtractOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::ExtractOp op,
+                                PatternRewriter &rw) const override {
+    if (op.getSourceVectorType().getRank() != 1 || op.getStaticPosition().size() != 1)
+      return failure();
+    auto loc = op.getLoc();
+    Value position = op.getDynamicPosition().empty()
+                         ? constant(rw, loc, op.getStaticPosition().front())
+                         : op.getDynamicPosition().front();
+    rw.replaceOp(op, extract(rw, loc, native(rw, loc, op.getVector()), position));
+    return success();
+  }
+};
+
+struct MemberShift : OpRewritePattern<vector::ShuffleOp> {
+  MemberShift(MLIRContext *ctx) : OpRewritePattern(ctx, 2) {}
+  LogicalResult matchAndRewrite(vector::ShuffleOp op,
+                                PatternRewriter &rw) const override {
+    auto type = op.getV1().getType();
+    if (type.isScalable() || type.getRank() != 1 ||
+        type != op.getV2().getType() || type != op.getType())
+      return failure();
+    int64_t width = type.getNumElements();
+    auto mask = op.getMask();
+    int64_t distance = llvm::count(mask, width);
+    if (distance <= 0 || distance >= width ||
+        !llvm::all_of(llvm::enumerate(mask), [&](auto entry) {
+          int64_t i = entry.index();
+          return entry.value() == (i < distance ? width : i - distance);
+        }))
+      return failure();
+    Location loc = op.getLoc();
+    auto vectorType = memberVectorType(type);
+    Value lanes = iota(rw, loc, width);
+    auto laneType = cast<WeftType>(lanes.getType());
+    Value shift = splat(rw, loc, laneType, constant(rw, loc, distance));
+    Value low = splat(rw, loc, laneType, constant(rw, loc, 0));
+    Value index = binary(rw, loc, "max", binary(rw, loc, "sub", lanes, shift), low);
+    auto unsignedIndex = IntegerType::get(rw.getContext(), 32, IntegerType::Unsigned);
+    auto indexType = WeftType::getValue(rw.getContext(), unsignedIndex,
+                                        vectorType.getDims(), vectorType.getAxes());
+    index = rw.create<TaskCastOp>(loc, indexType, index, "cast");
+    Value lookup = rw.create<TaskLookupOp>(
+        loc, vectorType, native(rw, loc, op.getV1()), index, "in_bounds");
+    Value before = compare(rw, loc, "lt", lanes, shift);
+    Value pad = splat(rw, loc, vectorType,
+                      extract(rw, loc, native(rw, loc, op.getV2()), constant(rw, loc, 0)));
+    Value result = rw.create<TaskSelectOp>(loc, vectorType, before, pad, lookup);
+    rw.replaceOp(op, castBetween(rw, loc, type, result));
+    return success();
+  }
+};
+
 struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
   ValueContraction(MLIRContext *ctx, const compilerinfra::TargetProfile &profile,
                    bool brgemm)
@@ -901,10 +955,13 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
          vector::StepOp::getOperationName().str(),
          vector::CreateMaskOp::getOperationName().str(),
          vector::ReductionOp::getOperationName().str(),
+         vector::ShuffleOp::getOperationName().str(),
+         vector::ExtractOp::getOperationName().str(),
          UnrealizedConversionCastOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &profile) {
           patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
-                       Broadcast, Step, Mask, Reduction, Reconcile>(patterns.getContext());
+                       Broadcast, Step, Mask, Reduction, MemberShift,
+                       PanelShuffle, MemberExtract, Reconcile>(patterns.getContext());
           patterns.add<Gather>(patterns.getContext(), profile.features.count("avx2") ||
                                                            profile.features.count("avx512f"));
         }, true, {},

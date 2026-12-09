@@ -36,6 +36,9 @@ using namespace intentdsl::shared::rows;
 
 struct BlockRows {
   static constexpr llvm::StringLiteral projectionAttr = "block.row_projection";
+  static constexpr llvm::StringLiteral momentsAttr = "block.moments";
+  static constexpr llvm::StringLiteral momentSampleAttr = "block.moment_sample";
+  static constexpr bool convertsScanCast = false;
   using OrderedOwnerSpace = iblock::OrderedOwnerSpace;
   using read = iblock::read;
   using write = iblock::write;

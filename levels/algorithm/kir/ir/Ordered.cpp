@@ -19,6 +19,8 @@ std::optional<std::pair<BlockArgument, unsigned>> memberAxis(Value v) {
     return memberAxis(loop.getInitArgs()[arg.getArgNumber() - 1]);
   }
   auto *op = v.getDefiningOp();
+  if (auto cast = dyn_cast<tensor::CastOp>(op))
+    return memberAxis(cast.getSource());
   auto kind = op->getName().stripDialect();
   if (kind == "slice_read" || kind == "lane_splat" || kind == "lane_vector") {
     auto view =
@@ -446,6 +448,14 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
                isa<tensor::GenerateOp>(child->getParentOp())) {
       // Tensor's generate verifier checks the yielded element type.
       return WalkResult::advance();
+    } else if (auto shapeCast = dyn_cast<tensor::CastOp>(child)) {
+      // The tensor verifier checks element and shape compatibility. Casting
+      // a row payload does not alter its member coordinates or memory effects.
+      if (isa<RankedTensorType>(shapeCast.getSource().getType()) &&
+          isa<RankedTensorType>(shapeCast.getType()))
+        return WalkResult::advance();
+      return shapeCast.emitOpError("expected a ranked member shape cast"),
+             WalkResult::interrupt();
     } else if (isa<tensor::ExtractOp, tensor::InsertOp>(child)) {
       if (auto extract = dyn_cast<tensor::ExtractOp>(child);
           extract && extract.getTensor().getDefiningOp<tensor::GenerateOp>())

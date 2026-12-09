@@ -188,11 +188,11 @@ def Cpu_LocalBuffer : Inst<"local_buffer"> {
   let arguments=(ins I64Attr:$elements, TypeAttr:$element_type, StrAttr:$role);
   let results=(outs AnyMemRef:$buffer);
 }
-def Cpu_BufferLoad : Inst<"buffer_load"> {
+def Cpu_BufferLoad : Inst<"buffer_load", [MemoryEffects<[MemRead]>]> {
   let arguments=(ins AnyMemRef:$buffer, Variadic<Index>:$indices);
   let results=(outs AnyType:$value);
 }
-def Cpu_BufferStore : Inst<"buffer_store"> {
+def Cpu_BufferStore : Inst<"buffer_store", [MemoryEffects<[MemWrite]>]> {
   let arguments=(ins AnyType:$value, AnyMemRef:$buffer, Variadic<Index>:$indices);
 }
 def Cpu_TransposeTile : Inst<"transpose_tile"> {

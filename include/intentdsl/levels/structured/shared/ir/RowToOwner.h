@@ -483,6 +483,14 @@ struct Scan : OpConversionPattern<typename Row::Dialect_ScanSum> {
     auto *user = *op.getPrefix().getUsers().begin();
     if (auto put = dyn_cast<typename Row::Dialect_PrefixScatter>(user))
       return scatter(op, adaptor.getInput(), put, rw);
+    Operation *publishCast = nullptr;
+    if constexpr (Row::convertsScanCast) {
+      if (auto cast = dyn_cast<typename Row::CastOp>(user);
+          cast && cast->getResult(0).hasOneUse()) {
+        publishCast = cast;
+        user = *cast->getResult(0).getUsers().begin();
+      }
+    }
     auto write = dyn_cast<typename Row::write>(user);
     auto offsets = dyn_cast<typename Row::Dialect_WriteOffsets>(user);
     if (!write && !offsets)
@@ -508,16 +516,27 @@ struct Scan : OpConversionPattern<typename Row::Dialect_ScanSum> {
           DenseMap<Value, Value> points;
           Value delta = point(b, loc, input, member, points);
           Value sum = Add{}(b, op, type, {state.front(), delta});
+          if constexpr (Row::convertsScanCast) {
+            if (auto floating = dyn_cast<arith::AddFOp>(sum.getDefiningOp()))
+              floating.setFastmath(floating.getFastmath() |
+                                   arith::FastMathFlags::reassoc);
+          }
           (*indices)[axis] = offsets
                                  ? Value(b.create<arith::AddIOp>(loc, member, step))
                                  : member;
-          b.create<memref::StoreOp>(loc, sum, view, *indices);
+          Value published = sum;
+          if (publishCast)
+            published = Cast{}(b, publishCast,
+                               getElementTypeOrSelf(publishCast->getResult(0).getType()), sum);
+          b.create<memref::StoreOp>(loc, published, view, *indices);
           b.create<scf::YieldOp>(loc, sum);
         });
     if (offsets)
       rw.create<memref::StoreOp>(loc, loop.getResult(0), offsets.getTotal(),
                                  ValueRange{zero});
     rw.eraseOp(user);
+    if (publishCast)
+      rw.eraseOp(publishCast);
     rw.eraseOp(op);
     return success();
   }
@@ -890,7 +909,7 @@ struct Welford : OpConversionPattern<typename Row::Dialect_welfordOp> {
           Value a = b.create<arith::SIToFPOp>(loc, b.getF32Type(), state[0]);
           Value total = b.create<arith::SIToFPOp>(loc, b.getF32Type(), n);
           auto delta = b.create<arith::SubFOp>(loc, sample, state[1]);
-          delta->setAttr("block.moment_sample", b.getUnitAttr());
+          delta->setAttr(Row::momentSampleAttr, b.getUnitAttr());
           Value oneSample = b.create<arith::ConstantFloatOp>(
               loc, APFloat(1.f), b.getF32Type());
           Value fraction = b.create<arith::DivFOp>(loc, oneSample, total);
@@ -905,7 +924,7 @@ struct Welford : OpConversionPattern<typename Row::Dialect_welfordOp> {
           spread = b.create<arith::SelectOp>(loc, first, empty, spread);
           b.create<scf::YieldOp>(loc, ValueRange{n, mean, spread});
         });
-    loop->setAttr("block.moments", rw.getUnitAttr());
+    loop->setAttr(Row::momentsAttr, rw.getUnitAttr());
     auto fields = rw.create<UnrealizedConversionCastOp>(
         loc, op->getResultTypes(), loop.getResults());
     rw.replaceOp(op, fields.getResults());
@@ -921,8 +940,8 @@ struct SummaryField : OpConversionPattern<typename Row::Dialect_fieldOp> {
 
   LogicalResult matchAndRewrite(typename Row::Dialect_fieldOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
-    auto values =
-        adaptor.getState().template getDefiningOp<UnrealizedConversionCastOp>();
+    Value summary = adaptor.getOperands().front();
+    auto values = summary.getDefiningOp<UnrealizedConversionCastOp>();
     if (!values || op.getPosition() >= values->getNumOperands())
       return failure();
     rw.replaceOp(op, values->getOperand(op.getPosition()));

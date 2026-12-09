@@ -4,6 +4,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/structured/shared/analysis/ReorderableReduction.h"
 #include "compilerinfra/Proofs.h"
+#include "intentdsl/levels/structured/shared/ir/Moments.h"
 #include "intentdsl/levels/structured/shared/ir/OwnerStrip.h"
 #include "llvm/ADT/bit.h"
 #include "mlir/Analysis/SliceAnalysis.h"
@@ -33,6 +34,10 @@ struct StripPlan {
   bool full;
   DenseMap<Value, Lane> lanes;
   SmallVector<Reduction> reductions;
+  Operation *prefix = nullptr;
+  Value prefixTerm;
+  Value momentSample;
+  DenseSet<Operation *> momentInputs;
 
   Lane lane(Value value) const { return lanes.lookup(value); }
 };
@@ -286,8 +291,46 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
   StripPlan plan;
   plan.width = width;
   plan.full = count && *count % width == 0;
+  if (loop->hasAttr("cpu.moments") && loop.getNumRegionIterArgs() == 3) {
+    for (auto delta : loop.getBody()->getOps<arith::SubFOp>())
+      if (delta->hasAttr("cpu.moment_sample") &&
+          delta.getRhs() == loop.getRegionIterArgs()[1])
+        plan.momentSample = delta.getLhs();
+    auto dependencies = [&](auto &self, Value value) -> void {
+      auto *def = value.getDefiningOp();
+      if (!def || def->getBlock() != loop.getBody() ||
+          !plan.momentInputs.insert(def).second)
+        return;
+      for (Value input : def->getOperands())
+        self(self, input);
+    };
+    if (plan.momentSample)
+      dependencies(dependencies, plan.momentSample);
+    if (!plan.momentSample ||
+        llvm::any_of(loop.getBody()->without_terminator(), [&](Operation &op) {
+          return !plan.momentInputs.contains(&op) && !isMemoryEffectFree(&op);
+        }))
+      return reject(loop, "expected a Welford update over one read-only sample");
+  }
+  if (loop.getNumRegionIterArgs() == 1) {
+    Value carry = loop.getRegionIterArgs().front();
+    Value next = loop.getBody()->getTerminator()->getOperand(0);
+    Operation *update = next.getDefiningOp();
+    if (carry.hasOneUse() && update && update->getBlock() == loop.getBody() &&
+        !next.hasOneUse() && shared::isReorderableSum(update, loop) &&
+        carry.getType().isIntOrFloat()) {
+      unsigned carried = update->getOperand(0) == carry ? 0 : 1;
+      if (update->getOperand(carried) == carry &&
+          update->getOperand(1 - carried) != carry) {
+        plan.prefix = update;
+        plan.prefixTerm = update->getOperand(1 - carried);
+      }
+    }
+  }
   DenseSet<Operation *> combiners;
   for (unsigned i = 0; i < loop.getNumRegionIterArgs(); ++i) {
+    if (plan.prefix || plan.momentSample)
+      break;
     SmallVector<Operation *, 2> chain;
     Value term = matchReduction(loop.getRegionIterArgs(), i, chain);
     if (!term || chain.size() != 1 || !term.getType().isIntOrFloat())
@@ -329,6 +372,8 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
   bool hasWrite = false;
   SmallVector<Operation *> points;
   for (Operation &op : loop.getBody()->without_terminator()) {
+    if (plan.momentSample && !plan.momentInputs.contains(&op))
+      continue;
     if (auto branch = dyn_cast<scf::IfOp>(op)) {
       if (!llvm::all_of(branch.getResultTypes(), elementBits) ||
           !projectableBranch(*branch.thenBlock()) ||
@@ -343,6 +388,10 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
   }
   for (Operation *point : points) {
     Operation &op = *point;
+    if (&op == plan.prefix) {
+      plan.lanes[op.getResult(0)] = Lane::Varying;
+      continue;
+    }
     if (combiners.contains(&op))
       continue;
     if (isa<scf::IfOp>(op)) {
@@ -436,8 +485,10 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
     for (Value v : op.getResults())
       plan.lanes[v] = lane;
   }
-  if (!hasTransfer || (!hasWrite && plan.reductions.empty()))
+  if (!hasTransfer || (!hasWrite && plan.reductions.empty() && !plan.momentSample))
     return reject(loop, "no varying memory access with a store or reduction");
+  if (plan.prefix && plan.lane(plan.prefixTerm) == Lane::Uniform)
+    return reject(plan.prefix, "prefix requires lane contributions");
   if (hasWrite && !independentAccesses(accesses, fn, facts, plan))
     return reject(loop, "cannot prove memory accesses independent across points");
   return plan;
@@ -474,7 +525,8 @@ struct ProjectTransfer : OpRewritePattern<MemoryOp> {
   ProjectTransfer(MLIRContext *ctx, PointProjection &projection)
       : OpRewritePattern<MemoryOp>(ctx, 2), projection(projection) {}
   LogicalResult matchAndRewrite(MemoryOp op, PatternRewriter &rw) const override {
-    if (op->getParentOp() != projection.points)
+    if (op->getParentOp() != projection.points ||
+        (projection.plan.momentSample && !projection.plan.momentInputs.contains(op)))
       return failure();
     return project(op, rw);
   }
@@ -541,7 +593,8 @@ struct ProjectElementwise : RewritePattern {
   ProjectElementwise(MLIRContext *ctx, PointProjection &projection)
       : RewritePattern(MatchAnyOpTypeTag(), 1, ctx), projection(projection) {}
   LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rw) const override {
-    if (op->getParentOp() != projection.points || isa<scf::IfOp>(op))
+    if (op->getParentOp() != projection.points || isa<scf::IfOp>(op) ||
+        (projection.plan.momentSample && !projection.plan.momentInputs.contains(op)))
       return failure();
     return project(op, rw);
   }
@@ -552,6 +605,37 @@ struct ProjectElementwise : RewritePattern {
       return failure();
     OpBuilder::InsertionGuard guard(rw);
     rw.setInsertionPoint(projection.points);
+    if (op == projection.plan.prefix) {
+      auto loc = op->getLoc();
+      Value term = projection.vectorize(rw, loc, projection.plan.prefixTerm);
+      auto type = projection.type(op->getResult(0).getType());
+      Value carry = projection.points.getInitArgs().front();
+      TypedAttr identity = rw.getZeroAttr(type.getElementType());
+      if (auto fp = dyn_cast<FloatType>(type.getElementType()))
+        identity = FloatAttr::get(fp, APFloat::getZero(fp.getFloatSemantics(), true));
+      Value zero = rw.create<arith::ConstantOp>(loc, identity);
+      Value zeros = rw.create<vector::BroadcastOp>(loc, type, zero);
+      if (projection.mask)
+        term = rw.create<arith::SelectOp>(loc, projection.mask, term, zeros);
+      auto add = [&](Value x, Value y) -> Value {
+        if (auto fp = dyn_cast<arith::AddFOp>(op))
+          return rw.create<arith::AddFOp>(loc, x, y, fp.getFastmath());
+        return rw.create<arith::AddIOp>(loc, x, y);
+      };
+      int64_t width = type.getNumElements();
+      // Hillis--Steele: after each round, double the number of consecutive
+      // contributors represented by each lane.
+      for (int64_t distance = 1; distance < width; distance *= 2) {
+        SmallVector<int64_t> lanes;
+        for (int64_t i = 0; i < width; ++i)
+          lanes.push_back(i < distance ? width : i - distance);
+        Value before = rw.create<vector::ShuffleOp>(loc, term, zeros, lanes);
+        term = add(before, term);
+      }
+      Value base = rw.create<vector::BroadcastOp>(loc, type, carry);
+      projection.vectors[op->getResult(0)] = add(base, term);
+      return success();
+    }
     if (op->getNumResults() == 1 &&
         projection.plan.lane(op->getResult(0)) == Lane::Varying) {
       SmallVector<Value> operands;
@@ -620,10 +704,155 @@ struct ProjectIf : OpRewritePattern<scf::IfOp> {
   PointProjection &projection;
 };
 
+struct TransposeMemberTile : OpRewritePattern<scf::ForOp> {
+  TransposeMemberTile(MLIRContext *ctx, const RowMachine &machine,
+                      const CallFacts &facts)
+      : OpRewritePattern(ctx, 2), machine(machine), facts(facts) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp loop, PatternRewriter &rw) const override {
+    auto fn = loop->getParentOfType<func::FuncOp>();
+    Operation *owner = loop->getParentOp();
+    if (!ownerTask(fn) || owner->getName().getStringRef() != "cpu.owner_space" ||
+        owner->getRegion(0).front().getNumArguments() != 1 ||
+        loop.getNumRegionIterArgs() != 0 ||
+        std::distance(loop.getBody()->begin(), loop.getBody()->end()) != 3 ||
+        staticCpuIndexVal(fn, loop.getLowerBound()) != 0 ||
+        staticCpuIndexVal(fn, loop.getStep()) != 1)
+      return failure();
+    auto read = dyn_cast<memref::LoadOp>(loop.getBody()->front());
+    auto write = dyn_cast<memref::StoreOp>(loop.getBody()->front().getNextNode());
+    Value row = owner->getRegion(0).front().getArgument(0);
+    Value column = loop.getInductionVar();
+    if (!read || !write || write.getValue() != read ||
+        !llvm::equal(read.getIndices(), ValueRange{row, column}) ||
+        !llvm::equal(write.getIndices(), ValueRange{column, row}) ||
+        dimOfCpuView(fn, read.getMemref(), "cpu.strides", 1) != 1 ||
+        dimOfCpuView(fn, write.getMemref(), "cpu.strides", 1) != 1)
+      return failure();
+    auto input = argumentSlot(fn, read.getMemref());
+    auto output = argumentSlot(fn, write.getMemref());
+    if (!input || !output || input == output)
+      return failure();
+    auto sourceGroup = aliasGroup(facts, *input), outputGroup = aliasGroup(facts, *output);
+    if (!sourceGroup || !outputGroup || *sourceGroup < 0 || *outputGroup < 0 ||
+        sourceGroup == outputGroup)
+      return failure();
+    int64_t rows = dimOfCpuView(fn, read.getMemref(), "cpu.shape", 0);
+    auto columns = staticCpuIndexVal(fn, loop.getUpperBound());
+    auto element = read.getType();
+    if (!columns || rows <= 0 || !element.isIntOrFloat())
+      return failure();
+    unsigned bits = elementBits(element);
+    int64_t budget = std::min({int64_t(8), machine.vectorBits / bits,
+                               int64_t(machine.ownerRegisters / 2), rows, *columns});
+    if (budget < 4)
+      return rw.notifyMatchFailure(loop, "a register tile needs four contiguous lanes");
+    int64_t tile = llvm::bit_floor(static_cast<uint64_t>(budget));
+    int64_t fullRows = rows / tile * tile, fullColumns = *columns / tile * tile;
+    Location loc = loop.getLoc();
+    Value step = rw.create<arith::ConstantIndexOp>(loc, tile);
+    Value rowsEnd = rw.create<arith::ConstantIndexOp>(loc, fullRows);
+    Value columnsEnd = rw.create<arith::ConstantIndexOp>(loc, fullColumns);
+    Value active = rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, row, rowsEnd);
+    Value remainder = rw.create<arith::RemUIOp>(loc, row, step);
+    Value head = rw.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::eq, remainder, loop.getLowerBound());
+    auto region = rw.create<scf::IfOp>(loc, active, /*withElseRegion=*/true);
+    rw.setInsertionPoint(region.thenYield());
+    auto leader = rw.create<scf::IfOp>(loc, head, /*withElseRegion=*/false);
+    rw.setInsertionPoint(leader.thenYield());
+    auto blocks = rw.create<scf::ForOp>(loc, loop.getLowerBound(), columnsEnd, step);
+    rw.setInsertionPoint(blocks.getBody()->getTerminator());
+    auto type = VectorType::get({tile, tile}, element);
+    auto map = rw.getMultiDimIdentityMap(2);
+    auto inBounds = rw.getBoolArrayAttr({true, true});
+    Value pad = rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(element));
+    Value col = blocks.getInductionVar();
+    Value packet = rw.create<vector::TransferReadOp>(
+        loc, type, read.getMemref(), ValueRange{row, col}, map, pad, Value(), inBounds);
+    Value transposed =
+        rw.create<vector::TransposeOp>(loc, packet, ArrayRef<int64_t>{1, 0});
+    transposed.getDefiningOp()->setAttr("cpu.register_transpose", rw.getUnitAttr());
+    rw.create<vector::TransferWriteOp>(loc, Type{}, transposed, write.getMemref(),
+                                       ValueRange{col, row}, map, Value(), inBounds);
+    if (fullColumns != *columns) {
+      rw.setInsertionPoint(leader.thenYield());
+      Value end = rw.create<arith::AddIOp>(loc, row, step);
+      auto fringe = rw.create<scf::ForOp>(loc, row, end, loop.getStep());
+      rw.setInsertionPoint(fringe.getBody()->getTerminator());
+      IRMapping remap;
+      remap.map(row, fringe.getInductionVar());
+      remap.map(loop.getLowerBound(), columnsEnd);
+      rw.clone(*loop, remap);
+    }
+    rw.setInsertionPoint(region.elseYield());
+    rw.clone(*loop);
+    rw.eraseOp(loop);
+    return success();
+  }
+  const RowMachine &machine;
+  const CallFacts &facts;
+};
+
 struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
   VectorizeMemberStrip(MLIRContext *ctx, const RowMachine &machine,
                        const CallFacts &facts)
       : OpRewritePattern(ctx), machine(machine), facts(facts) {}
+
+  void emitMoments(PatternRewriter &rw, shared::OwnerStrip strip,
+                   PointProjection &projection, Value samples) const {
+    using shared::Moments;
+    Location loc = strip.tiles.getLoc();
+    auto like = [&](Value value, Type type) -> Value {
+      return rw.create<vector::BroadcastOp>(loc, type, value);
+    };
+    auto select = [&](Value mask, Value yes, Value no) -> Value {
+      return rw.create<arith::SelectOp>(loc, mask, yes, no);
+    };
+    auto merge = [&](Moments x, Moments y) {
+      return shared::mergeMoments(rw, loc, x, y, like, select);
+    };
+    rw.setInsertionPoint(strip.tiles);
+    SmallVector<Value> seeds;
+    for (Value seed : strip.tiles.getInitArgs())
+      seeds.push_back(like(seed, projection.type(seed.getType())));
+    auto carries = rw.create<scf::ForOp>(
+        loc, strip.tiles.getLowerBound(), strip.tiles.getUpperBound(),
+        strip.tiles.getStep(), seeds);
+    rw.setInsertionPoint(strip.points);
+    auto counts = projection.type(rw.getI32Type());
+    Value one = rw.create<arith::ConstantIntOp>(loc, 1, 32);
+    Value size = like(one, counts);
+    if (projection.mask)
+      size = select(projection.mask, size, seeds[0]);
+
+    rw.eraseOp(strip.tiles.getBody()->getTerminator());
+    rw.eraseOp(strip.points);
+    SmallVector<Value> args{carries.getInductionVar()};
+    llvm::append_range(args, strip.tiles.getInitArgs());
+    rw.mergeBlocks(strip.tiles.getBody(), carries.getBody(), args);
+    rw.setInsertionPointToEnd(carries.getBody());
+    auto acc = carries.getRegionIterArgs();
+    auto updated = merge({acc[0], acc[1], acc[2]}, {size, samples, seeds[2]});
+    rw.create<scf::YieldOp>(loc, updated);
+
+    rw.setInsertionPoint(strip.tiles);
+    Moments lanes{carries.getResult(0), carries.getResult(1), carries.getResult(2)};
+    int64_t width = counts.getNumElements();
+    for (int64_t distance = 1; distance < width; distance *= 2) {
+      SmallVector<int64_t> positions;
+      for (int64_t i = 0; i < width; ++i)
+        positions.push_back(i ^ distance);
+      Moments neighbor;
+      for (auto [target, lane] : llvm::zip_equal(neighbor, lanes))
+        target = rw.create<vector::ShuffleOp>(loc, lane, lane, positions);
+      lanes = merge(lanes, neighbor);
+    }
+    SmallVector<Value> results;
+    for (Value value : lanes)
+      results.push_back(rw.create<vector::ExtractOp>(loc, value, 0));
+    rw.replaceOp(strip.tiles, results);
+  }
 
   LogicalResult matchAndRewrite(scf::ForOp loop, PatternRewriter &rw) const override {
     auto fn = loop->getParentOfType<func::FuncOp>();
@@ -654,6 +883,31 @@ struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
     patterns.add<ProjectTransfer<memref::LoadOp>, ProjectTransfer<memref::StoreOp>,
                  ProjectElementwise, ProjectIf>(rw.getContext(), projection);
     walkAndApplyPatterns(points, FrozenRewritePatternSet(std::move(patterns)));
+    if (plan->momentSample) {
+      // Only the slice producing the sample is projected. The three-state
+      // update is emitted by the same Chan merge used by block's strips.
+      rw.setInsertionPoint(points);
+      Value value = projection.vectorize(rw, loc, plan->momentSample);
+      emitMoments(rw, strip, projection, value);
+      return success();
+    }
+
+    if (plan->prefix) {
+      rw.setInsertionPoint(points);
+      Value vector = projection.vectors.lookup(plan->prefix->getResult(0));
+      OpFoldResult last = rw.getIndexAttr(plan->width - 1);
+      if (projection.mask) {
+        Value count = rw.create<arith::SubIOp>(loc, points.getUpperBound(), base);
+        Value one = rw.create<arith::ConstantIndexOp>(loc, 1);
+        last = rw.create<arith::SubIOp>(loc, count, one).getResult();
+      }
+      Value next = rw.create<vector::ExtractOp>(loc, vector, ArrayRef<OpFoldResult>{last});
+      rw.modifyOpInPlace(strip.tiles.getBody()->getTerminator(), [&] {
+        strip.tiles.getBody()->getTerminator()->setOperand(0, next);
+      });
+      rw.eraseOp(points);
+      return success();
+    }
 
     if (plan->reductions.empty()) {
       rw.eraseOp(points);
@@ -731,6 +985,7 @@ void addMemberVectorPattern(RewritePatternSet &patterns,
   auto *machine = profile.services.get<RowMachine>();
   auto *facts = profile.services.get<CallFacts>();
   if (machine && facts)
-    patterns.add<VectorizeMemberStrip>(patterns.getContext(), *machine, *facts);
+    patterns.add<VectorizeMemberStrip, TransposeMemberTile>(
+        patterns.getContext(), *machine, *facts);
 }
 } // namespace intentdsl::cpu

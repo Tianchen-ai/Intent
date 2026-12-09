@@ -25,6 +25,7 @@ using namespace compilerinfra;
 using namespace mlir;
 namespace intentdsl::cpu {
 void addOwnerCanonicalizePass(OpPassManager &);
+void addRowToOwnerPass(OpPassManager &, const TargetProfile &);
 void addTaskInvariantValuesPass(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
@@ -806,6 +807,8 @@ void bind(Unit &u) {
               }
               pm.addPass(std::make_unique<Construct>(
                   phase == "tasked", p.services.get<intentdsl::CallFacts>()));
+              if (phase == "formed")
+                intentdsl::cpu::addRowToOwnerPass(pm, p);
             } else if (phase == "vectorized") {
               auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
               if (!machine || !machine->legalizeScalars)

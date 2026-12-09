@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/cpu/ir/NativeVectors.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
 #include "mlir/Dialect/Vector/Transforms/VectorRewritePatterns.h"
@@ -46,6 +47,67 @@ void populateNativeVectorUnroll(RewritePatternSet &patterns,
 }
 
 namespace {
+struct SplitRegisterTranspose : OpRewritePattern<vector::TransposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::TransposeOp op,
+                                PatternRewriter &rw) const override {
+    if (!op->hasAttr("cpu.register_transpose") || !op.getVector().hasOneUse() ||
+        !op->hasOneUse())
+      return failure();
+    auto read = op.getVector().getDefiningOp<vector::TransferReadOp>();
+    auto write = dyn_cast<vector::TransferWriteOp>(*op->getUsers().begin());
+    auto shape = op.getType().getShape();
+    if (!read || !write || read.getMask() || write.getMask() ||
+        shape.size() != 2 || shape[0] != shape[1] ||
+        !llvm::isPowerOf2_64(shape[0]) ||
+        op.getPermutation() != ArrayRef<int64_t>{1, 0})
+      return failure();
+    int64_t width = shape.front();
+    auto type = VectorType::get({width}, op.getType().getElementType());
+    auto map = AffineMap::get(2, 0, rw.getAffineDimExpr(1));
+    auto inBounds = rw.getBoolArrayAttr({true});
+    Location loc = op.getLoc();
+    auto row = [&](Value base, int64_t i) -> Value {
+      Value offset = rw.create<arith::ConstantIndexOp>(loc, i);
+      return rw.createOrFold<arith::AddIOp>(loc, base, offset);
+    };
+    rw.setInsertionPoint(read);
+    SmallVector<Value> packets;
+    for (int64_t i = 0; i < width; ++i)
+      packets.push_back(rw.create<vector::TransferReadOp>(
+          loc, type, read.getSource(),
+          ValueRange{row(read.getIndices()[0], i), read.getIndices()[1]}, map,
+          read.getPadding(), Value(), inBounds));
+    rw.setInsertionPoint(op);
+    for (int64_t bit = 1; bit < width; bit <<= 1) {
+      SmallVector<int64_t> low, high;
+      for (int64_t i = 0; i < width; ++i) {
+        int64_t source = (i & ~bit) + ((i & bit) ? width : 0);
+        low.push_back(source);
+        high.push_back(source + bit);
+      }
+      // Exchange one row/column index bit in each stage.
+      for (int64_t i = 0; i < width; ++i) {
+        if (i & bit)
+          continue;
+        Value a = packets[i], b = packets[i | bit];
+        packets[i] = rw.create<vector::ShuffleOp>(loc, a, b, low);
+        packets[i | bit] = rw.create<vector::ShuffleOp>(loc, a, b, high);
+      }
+    }
+    rw.setInsertionPoint(write);
+    for (auto [i, packet] : llvm::enumerate(packets))
+      rw.create<vector::TransferWriteOp>(
+          loc, Type{}, packet, write.getSource(),
+          ValueRange{row(write.getIndices()[0], i), write.getIndices()[1]},
+          map, Value(), inBounds);
+    rw.eraseOp(write);
+    rw.eraseOp(op);
+    rw.eraseOp(read);
+    return success();
+  }
+};
+
 struct LowerNativeVectors
     : PassWrapper<LowerNativeVectors, OperationPass<ModuleOp>> {
   explicit LowerNativeVectors(int64_t vectorBits) : vectorBits(vectorBits) {}
@@ -53,6 +115,17 @@ struct LowerNativeVectors
     registry.insert<memref::MemRefDialect, vector::VectorDialect>();
   }
   void runOnOperation() override {
+    SmallVector<Operation *> registerTransposes;
+    getOperation().walk([&](vector::TransposeOp op) {
+      if (op->hasAttr("cpu.register_transpose"))
+        registerTransposes.push_back(op);
+    });
+    if (!registerTransposes.empty()) {
+      RewritePatternSet patterns(&getContext());
+      patterns.add<SplitRegisterTranspose>(&getContext());
+      if (failed(applyOpPatternsGreedily(registerTransposes, std::move(patterns))))
+        return signalPassFailure();
+    }
     SmallVector<Operation *> panels;
     getOperation().walk([&](Operation *op) {
       if (auto transfer = dyn_cast<VectorTransferOpInterface>(op);
