@@ -967,6 +967,12 @@ struct OrderedLowerer {
                           b.getNamedAttr("val_type", b.getStringAttr(padding.type))});
       return {read->getResult(0), padding.type};
     };
+    auto reshapeOutput = [&](TaskTerm value, StringRef type, ArrayRef<int64_t> order) {
+      auto *op = makeOp(b, loc, "task_reshape", {value.v}, {b.getIndexType()},
+                       {b.getNamedAttr("order", b.getDenseI64ArrayAttr(order)),
+                        b.getNamedAttr("val_type", b.getStringAttr(type))});
+      return TaskTerm{op->getResult(0), type.str()};
+    };
     SmallVector<Attribute> carryTypes;
     SmallVector<Value> outerArgs{zero.v, fullTokens.v, tile.v};
     if (tiledOutput) {
@@ -1106,22 +1112,25 @@ struct OrderedLowerer {
       if (tiledOutput) {
         auto outputTile = panelType("f32", {batch, width}, {owner, column});
         auto valueTile = panelType(element, {T, width}, {token, column});
-        auto positions = bin("add",
-            bin("mul", ramp(batch, owner), lit(std::to_string(N), "si64"), rowsTy),
-            ramp(width, column), panelType("si64", {batch, width}, {owner, column}));
-        auto padding = newVec(scoreZero, outputTile);
-        auto valid = newVec(scoreMask, panelType("i1", {batch, width}, {owner, column}));
+        int64_t tileElements = batch * width;
+        auto flatTile = panelType("f32", {tileElements}, {column});
+        auto positions = ramp(tileElements, column);
+        auto padding = newVec(scoreZero, flatTile);
+        auto valid = newVec(scoreMask, panelType("i1", {tileElements}, {column}));
         auto *columns = makeOp(b, loc, "task_for", {zero.v, idx(N).v, idx(width).v},
                                 {}, {b.getNamedAttr("iter_types", b.getArrayAttr({}))}, 1);
         OpBuilder::InsertionGuard columnGuard(b);
         auto &body = columns->getRegion(0).emplaceBlock();
         TaskTerm col{body.addArgument(b.getIndexType(), loc), "index"};
         b.setInsertionPointToStart(&body);
-        auto indices = bin("add", positions, castOp(col, "si64"), positions.type);
-        auto output = loadOutput(indices, valid, padding);
+        auto offset = bin("mul", castOp(col, "si64"), lit(std::to_string(batch), "si64"),
+                          "si64");
+        auto indices = bin("add", positions, offset, positions.type);
+        auto output = reshapeOutput(loadOutput(indices, valid, padding), outputTile,
+                                    {column});
         auto values = subview2D(slice, start.v, col.v, T, width, true, valueTile);
         auto partial = contractValueStrip(lhs, values, output, update, {}, true);
-        storeOutput(partial, indices, valid);
+        storeOutput(reshapeOutput(partial, flatTile, {owner, column}), indices, valid);
         makeOp(b, loc, "task_yield");
       } else {
         outputs.push_back(
@@ -1140,8 +1149,12 @@ struct OrderedLowerer {
       TaskTerm row;
       if (tiledOutput) {
         auto positions = ramp(N, column);
-        auto indices = bin("add", positions, lit(std::to_string(l * N), "si64"),
-                           positions.type);
+        auto extent = lit(std::to_string(width), "si64");
+        auto block = bin("div", positions, extent, positions.type);
+        auto gaps = bin("mul", block, lit(std::to_string((batch - 1) * width), "si64"),
+                        positions.type);
+        auto indices = bin("add", bin("add", positions, gaps, positions.type),
+                           lit(std::to_string(l * width), "si64"), positions.type);
         row = loadOutput(indices, newVec(scoreMask, panelType("i1", {N}, {column})),
                          newVec(scoreZero, colTy));
       } else {

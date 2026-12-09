@@ -710,17 +710,18 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
 
   // Keep the panel transpose as one permutation. Folding scalar extracts
   // through it first would lose the shared rearrangement of the loaded panel.
-  SmallVector<Operation *> transposes, products;
-  kernel.walk([&](Operation *op) {
-    if (isa<vector::TransposeOp>(op))
-      transposes.push_back(op);
-    if (isa<vector::OuterProductOp>(op))
-      products.push_back(op);
+  SmallVector<Operation *> transposes;
+  kernel.walk([&](vector::TransposeOp op) {
+    transposes.push_back(op);
   });
   RewritePatternSet transpose(kernel.getContext());
   transpose.add<PanelTranspose>(kernel.getContext());
   if (failed(applyOpPatternsGreedily(transposes, std::move(transpose), config)))
     return failure();
+  SmallVector<Operation *> products;
+  kernel.walk([&](vector::OuterProductOp op) {
+    products.push_back(op);
+  });
   RewritePatternSet expand(kernel.getContext());
   vector::populateVectorOuterProductLoweringPatterns(expand);
   config.fold = true;
