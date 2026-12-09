@@ -1295,8 +1295,9 @@ struct OrderedLowerer {
     });
   }
 
-  // Interleaving owners of a full-width multi-stream write keeps several
-  // output vectors per owner live. Keep those stores in one owner's loop.
+  // Mojo emits the interleaved lane mappings as explicit live SIMD values.
+  // Keep full-width multi-stream stores in one owner's loop to limit their
+  // lifetime. Weft passes task slices to its own compiler for scheduling.
   bool preferMemberStores(scf::ForOp loop) {
     if (loop.getNumRegionIterArgs())
       return false;
