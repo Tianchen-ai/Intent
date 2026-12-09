@@ -1,9 +1,12 @@
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "Dialect.h.inc"
 #define GET_OP_CLASSES
@@ -289,6 +292,90 @@ struct Extract : OpConversionPattern<vector::ExtractOp> {
   }
 };
 
+// Extract the local prefix before adding the previous strip's carry. This
+// keeps the extract off the loop-carried dependency chain.
+struct ExtractCarriedSum : OpConversionPattern<vector::ExtractOp> {
+  ExtractCarriedSum(const TypeConverter &types, MLIRContext *ctx)
+      : OpConversionPattern(types, ctx, 2) {}
+
+  LogicalResult matchAndRewrite(vector::ExtractOp op, OpAdaptor,
+                                ConversionPatternRewriter &rw) const override {
+    auto type = op.getSourceVectorType();
+    if (type.getRank() != 1 || type.isScalable() || op.getStaticPosition().size() != 1 ||
+        !op.getDynamicPosition().empty() ||
+        op.getStaticPosition().front() != type.getNumElements() - 1)
+      return failure();
+    auto sum = op.getVector().getDefiningOp<arith::AddFOp>();
+    if (!sum || sum->hasOneUse())
+      return failure();
+    for (unsigned i : {0u, 1u}) {
+      auto broadcast = sum->getOperand(i).getDefiningOp<vector::BroadcastOp>();
+      if (!broadcast || broadcast.getSource().getType() != op.getType())
+        continue;
+      Value carry = rw.getRemappedValue(broadcast.getSource());
+      Value local = rw.getRemappedValue(sum->getOperand(1 - i));
+      if (!carry || !local)
+        return failure();
+      auto loc = op.getLoc();
+      Value lane = rw.create<arith::ConstantIndexOp>(loc, type.getNumElements() - 1);
+      Value prefix = rw.create<MojoExtractLaneDyn>(loc, op.getType(), local, lane);
+      rw.replaceOpWithNewOp<arith::AddFOp>(
+          op, i == 0 ? carry : prefix, i == 0 ? prefix : carry, sum.getFastmathAttr());
+      return success();
+    }
+    return failure();
+  }
+};
+
+struct UnrollShortVectorCopy : OpRewritePattern<MojoForRange> {
+  UnrollShortVectorCopy(MLIRContext *ctx, int64_t maxPackets)
+      : OpRewritePattern(ctx), maxPackets(maxPackets) {}
+
+  LogicalResult matchAndRewrite(MojoForRange op, PatternRewriter &rw) const override {
+    auto lower = getConstantIntValue(op.getLb());
+    auto upper = getConstantIntValue(op.getUb());
+    auto step = getConstantIntValue(op.getStep());
+    if (!lower || !upper || !step || *lower < 0 || *upper <= *lower || *step <= 0)
+      return failure();
+    int64_t extent = *upper - *lower;
+    int64_t packets = extent / *step;
+    if (extent % *step != 0 || packets < 2 || packets > maxPackets)
+      return failure();
+    Block &body = op.getBody().front();
+    auto reads = body.getOps<vector::TransferReadOp>();
+    auto writes = body.getOps<vector::TransferWriteOp>();
+    if (!llvm::hasSingleElement(reads) || !llvm::hasSingleElement(writes))
+      return failure();
+    auto read = *reads.begin();
+    auto write = *writes.begin();
+    auto fullPacket = [&](auto access) {
+      auto type = access.getVectorType();
+      return type.getRank() == 1 && !type.isScalable() &&
+             type.getNumElements() == *step && access.isDimInBounds(0) &&
+             !access.getMask() && access.getPermutationMap().isMinorIdentity() &&
+             !access.getIndices().empty() &&
+             access.getIndices().back() == body.getArgument(0);
+    };
+    if (write.getVector() != read.getVector() || !fullPacket(read) || !fullPacket(write) ||
+        !llvm::all_of(body.without_terminator(), [&](Operation &nested) {
+          return &nested == read.getOperation() || &nested == write.getOperation() ||
+                 isa<arith::ConstantOp>(nested);
+        }))
+      return failure();
+    for (int64_t i = 0; i < packets; ++i) {
+      IRMapping map;
+      Value offset = rw.create<arith::ConstantIndexOp>(op.getLoc(), *lower + i * *step);
+      map.map(body.getArgument(0), offset);
+      for (Operation &nested : body.without_terminator())
+        rw.clone(nested, map);
+    }
+    rw.eraseOp(op);
+    return success();
+  }
+
+  int64_t maxPackets;
+};
+
 struct Conditional : OpConversionPattern<scf::IfOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor adaptor,
@@ -355,6 +442,17 @@ struct Fma : OpConversionPattern<vector::FMAOp> {
 void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
   gate.illegalDialects.insert(vector::VectorDialect::getDialectNamespace().str());
   unit.patterns.push_back(
+      {{"short-vector-copy", "mojo@realized", compilerinfra::PatternKind::Rewrite,
+        {MojoForRange::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &p) {
+          if (auto *cpu = p.services.get<intentdsl::cpu::RowMachine>())
+            patterns.add<UnrollShortVectorCopy>(
+                patterns.getContext(), std::min<int64_t>(8, cpu->ownerRegisters / 4));
+        }, true, {},
+        [](DialectRegistry &r) {
+          r.insert<RowMojoDialect, arith::ArithDialect, vector::VectorDialect>();
+        }}, COMPILERINFRA_SOURCE});
+  unit.patterns.push_back(
       {{"vector-maxnum", "mojo@realized", compilerinfra::PatternKind::Conversion,
         {arith::MaxNumFOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *types,
@@ -382,7 +480,8 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const compilerinfra::TargetProfile &profile) {
           patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
-                       Broadcast, Step, Mask, Reduction, Shuffle, Extract, Fma>(
+                       Broadcast, Step, Mask, Reduction, Shuffle, Extract,
+                       ExtractCarriedSum, Fma>(
                            *converter, patterns.getContext());
           patterns.add<Gather>(*converter, patterns.getContext(),
                                profile.features.count("avx2") ||
