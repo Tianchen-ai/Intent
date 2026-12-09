@@ -1019,6 +1019,19 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
             return v.getType().isIntOrIndex() && v.getDefiningOp<arith::ConstantOp>();
           }))
         return;
+      // Folding a computed outer bound into a Python range literal can make
+      // tileiras expand an entire loop nest. Keep the runtime form of that
+      // bound while still folding integer expressions inside the body.
+      Value result = op->getResult(0);
+      if (llvm::any_of(result.getUsers(), [&](Operation *user) {
+            auto loop = dyn_cast<scf::ForOp>(user);
+            return loop && loop->hasAttr("ct_src.runtime_range") &&
+                   (result == loop.getLowerBound() || result == loop.getUpperBound()) &&
+                   loop.getBody()
+                       ->walk([](scf::ForOp) { return WalkResult::interrupt(); })
+                       .wasInterrupted();
+          }))
+        return;
       OpBuilder b(op);
       SmallVector<Value> folded;
       if (succeeded(b.tryFold(op, folded)) && folded.size() == 1 &&
