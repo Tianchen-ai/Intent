@@ -170,7 +170,7 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     b.privateBuffer("slab", t, bytes / (t.getIntOrFloatBitWidth() / 8));
   }
   if (auto cache = s.getAttrOfType<DenseI64ArrayAttr>("dsa.cached_row")) {
-    if (cache[2])
+    if (cache[2] && !s.hasAttr("dsa.owner_batch"))
       b.privateBuffer("cached_raw", element(fn.getArgument(cache[0])),
                       cache[1]);
     b.privateBuffer("cached_f32", f32, cache[1]);

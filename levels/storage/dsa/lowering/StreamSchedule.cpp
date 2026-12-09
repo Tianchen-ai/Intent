@@ -460,6 +460,14 @@ ownerBatchFacts(func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
         }))
       return {};
   result.workspace = workspace.scalarOffset(workspace.extent) + caps->alignment;
+  // Widen an input reused by multiple strips once per owner. The batch
+  // already supplies the raw row, so only the f32 cache needs extra space.
+  int64_t cacheBytes = 0;
+  for (auto view : result.views)
+    if (!view.invariant && !view.output &&
+        cast<MemRefType>(view.value.getType()).getElementTypeBitWidth() == 16)
+      cacheBytes = std::max(cacheBytes, view.width * int64_t(sizeof(float)));
+  result.workspace += cacheBytes;
   if (result.workspace > limit || result.stagedBytes() > limit - result.workspace)
     return {};
   return result;
@@ -810,7 +818,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
     // Identify hot multi-pass contiguous "In" row view to stage once in NRAM.
     if (auto abiParsed = llvm::json::parse(
             fn->getAttrOfType<StringAttr>("kir.abi").getValue());
-        !ownerBatch && abiParsed) {
+        abiParsed) {
       if (auto *abiArr = abiParsed->getAsArray()) {
         struct CandRow {
           Value view;
@@ -831,6 +839,8 @@ LogicalResult scheduleStreams(func::FuncOp fn,
             return;
           Type et = cast<MemRefType>(v.getType()).getElementType();
           if (!et.isF32() && !et.isF16() && !et.isBF16())
+            return;
+          if (ownerBatch && (et.isF32() || outer.empty()))
             return;
           if (llvm::any_of(outer, [&](Value c) {
                 auto ca = dyn_cast<BlockArgument>(c);
@@ -905,9 +915,9 @@ LogicalResult scheduleStreams(func::FuncOp fn,
           bool allocRaw = !et.isF32() && best.needsRaw;
           int64_t f32Bytes = llvm::alignTo(best.len * 4, alignment);
           int64_t rawBytes =
-              allocRaw ? llvm::alignTo(best.len * 2, alignment) : 0;
+              allocRaw && !ownerBatch ? llvm::alignTo(best.len * 2, alignment) : 0;
           int64_t minStagePool =
-              (!et.isF32() && !allocRaw)
+              (!et.isF32() && !allocRaw && !ownerBatch)
                   ? std::max<int64_t>(minPoolBytes, best.len * 2)
                   : minPoolBytes;
           if (usedNram + f32Bytes + rawBytes +
@@ -917,7 +927,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
                      allocRaw};
             for (auto v : best.outer)
               cache.push_back(cast<BlockArgument>(v).getArgNumber());
-            if (!et.isF32() && !allocRaw)
+            if (!et.isF32() && !allocRaw && !ownerBatch)
               staging = best.len * 2;
             usedNram += f32Bytes + rawBytes;
           }

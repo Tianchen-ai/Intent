@@ -1214,10 +1214,6 @@ struct OrderedLowerer {
         if (&bop == redComb || isa<arith::CmpIOp>(bop))
           continue;
         if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
-          if (Value local = localChunk(ld.getMemref(), c0)) {
-            vecEnv[ld.getResult()] = local;
-            continue;
-          }
           if (ld->getAttr("dsa.cached_access") ==
               b.getStringAttr("read_cached_row")) {
             if (ld.getType().isF32()) {
@@ -1230,6 +1226,10 @@ struct OrderedLowerer {
               preWidened[ld.getResult()] =
                   makeAddr(st.rowCacheF32, {c0}, {cI64(1)}, 1);
             }
+            continue;
+          }
+          if (Value local = localChunk(ld.getMemref(), c0)) {
+            vecEnv[ld.getResult()] = local;
             continue;
           }
           Value dst = workSlot(bop, ld.getType());
@@ -2478,11 +2478,15 @@ struct OrderedLowerer {
           memcpy1D(st.rowCacheF32, gPtr, cI64(st.rowCacheLen), "GDRAM2NRAM");
           sync("io");
         } else {
-          Value rawStaging =
-              st.rowCacheRaw ? st.rowCacheRaw
-                             : nramPtr(st.vecPool, cI64(0), et);
-          memcpy1D(rawStaging, gPtr, cI64(st.rowCacheLen), "GDRAM2NRAM");
-          sync("io");
+          Value rawStaging = st.batchRows.lookup(st.rowCacheView);
+          if (rawStaging) {
+            st.rowCacheRaw = rawStaging;
+          } else {
+            rawStaging = st.rowCacheRaw ? st.rowCacheRaw
+                                       : nramPtr(st.vecPool, cI64(0), et);
+            memcpy1D(rawStaging, gPtr, cI64(st.rowCacheLen), "GDRAM2NRAM");
+            sync("io");
+          }
           if (et.isBF16())
             makeOp("bf16_tile",
                    {st.rowCacheF32, rawStaging, cI64(st.rowCacheLen),
