@@ -27,10 +27,14 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
       // The matrix exit consumes its selected product directly from this
       // region. Only loops entering owner map projection need these rewrites.
       if (!root.hasAttr("block.product_tile")) {
-        clampDataGuardedOwnerRanges(root, access.scatterPanelWidth);
         if (failed(normalizeOwnerControl(root)))
           return failure();
         planOwnerStrips(fn, profile);
+        // Range narrowing only applies to loops that the strip planner did
+        // not already place. Normalize any newly formed point loops too.
+        clampDataGuardedOwnerRanges(root, access.scatterPanelWidth);
+        if (failed(normalizeOwnerControl(root)))
+          return failure();
         prepareOwnerLoops(root, machine, group);
       }
       OwnerTiles tiles(fn, root, unit, access);
