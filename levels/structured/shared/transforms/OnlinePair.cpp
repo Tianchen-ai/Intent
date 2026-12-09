@@ -325,9 +325,12 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
 
   const OnlineLanes &lanes;
   StringRef marker;
+  mutable llvm::SmallPtrSet<Operation *, 4> versionedPeaks;
 
   LogicalResult matchAndRewrite(scf::ForOp peak,
                                 PatternRewriter &rw) const override {
+    if (versionedPeaks.contains(peak))
+      return failure();
     if (!marker.empty() && !peak->hasAttr(marker))
       return failure();
     if (peak.getNumResults() != 1 || !isNegInf(peak.getInitArgs()[0], lanes))
@@ -375,6 +378,7 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
 
     Value peakScore = peakTerm;
     OwnerGuardRange range;
+    Value checkScale;
     if (lanes.scalarWeights) {
       if (!peakTerm.getType().isF32())
         return failure();
@@ -399,6 +403,18 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       for (Value score : proof.scores)
         if (!sameIterationValue(peakScore, score, peak, mass))
           return rw.notifyMatchFailure(mass, "score differs from the peak term");
+      // The running maximum is a stable origin only for positive scales.
+      // Keep the authored evaluation for other values of a runtime scale.
+      if (Value scale = proof.exponent->scale) {
+        if (auto cst = scale.getDefiningOp<arith::ConstantOp>()) {
+          auto number = dyn_cast<FloatAttr>(cst.getValue());
+          if (!number || !number.getValue().isFinite() ||
+              number.getValue().isNegative() || number.getValue().isZero())
+            return failure();
+        } else {
+          checkScale = scale;
+        }
+      }
       auto guarded = guardedOwnerRange(peak);
       if (guarded == guardedOwnerRange(mass))
         range = guarded;
@@ -406,6 +422,22 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
 
     Location loc = mass.getLoc();
     rw.setInsertionPoint(mass);
+    scf::IfOp version;
+    if (checkScale) {
+      auto type = cast<FloatType>(checkScale.getType());
+      Value zero = rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(type));
+      Value infinity = rw.create<arith::ConstantOp>(
+          loc, rw.getFloatAttr(type, APFloat::getInf(type.getFloatSemantics())));
+      Value positive = rw.create<arith::CmpFOp>(
+          loc, arith::CmpFPredicate::OGT, checkScale, zero);
+      Value finite = rw.create<arith::CmpFOp>(
+          loc, arith::CmpFPredicate::OLT, checkScale, infinity);
+      Value condition = rw.create<arith::AndIOp>(loc, positive, finite);
+      SmallVector<Type> resultTypes(peak.getResultTypes());
+      llvm::append_range(resultTypes, mass.getResultTypes());
+      version = rw.create<scf::IfOp>(loc, resultTypes, condition, true);
+      rw.setInsertionPointToStart(version.thenBlock());
+    }
     SmallVector<Value> seeds(peak.getInitArgs());
     llvm::append_range(seeds, mass.getInitArgs());
     SmallVector<PresenceProjection> projections;
@@ -544,6 +576,28 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
     for (Operation *view : proof.centerViews) {
       rw.moveOpAfter(view, insertion);
       insertion = view;
+    }
+    if (version) {
+      versionedPeaks.insert(peak);
+      SmallVector<Value> result{loop.getResult(0)};
+      llvm::append_range(result, outputs);
+      rw.create<scf::YieldOp>(loc, result);
+      rw.moveOpBefore(peak, version.elseBlock(), version.elseBlock()->end());
+      rw.moveOpBefore(mass, version.elseBlock(), version.elseBlock()->end());
+      auto inElse = [&](OpOperand &use) {
+        return version.getElseRegion().isAncestor(use.getOwner()->getParentRegion());
+      };
+      rw.replaceUsesWithIf(peak.getResult(0), version.getResult(0),
+                           [&](OpOperand &use) { return !inElse(use); });
+      for (auto [old, replacement] :
+           llvm::zip(mass.getResults(), version.getResults().drop_front()))
+        rw.replaceUsesWithIf(old, replacement,
+                             [&](OpOperand &use) { return !inElse(use); });
+      rw.setInsertionPointToEnd(version.elseBlock());
+      result.assign(peak.getResults().begin(), peak.getResults().end());
+      llvm::append_range(result, mass.getResults());
+      rw.create<scf::YieldOp>(loc, result);
+      return success();
     }
     rw.replaceOp(mass, outputs);
     rw.replaceOp(peak, loop.getResult(0));
