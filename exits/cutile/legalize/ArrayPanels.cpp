@@ -474,6 +474,7 @@ nativeOwnerViews(const intentdsl::block::OwnerMachine *om) {
             return t.b.create<intentdsl::cutile::ExtractColumn>(
                 t.loc, t.shaped({type.getDimSize(0)}, type.getElementType()),
                 tile, column);
-          }};
+          },
+          /*maxUniformPredicatedOps=*/8};
 }
 } // namespace CI_UNIT_NAMESPACE

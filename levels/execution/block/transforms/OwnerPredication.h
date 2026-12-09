@@ -6,7 +6,8 @@ namespace intentdsl::block {
 
 inline constexpr llvm::StringLiteral ownerEffectGuard = "block.owner_effect_guard";
 
-mlir::LogicalResult normalizeOwnerControl(mlir::Operation &space);
+mlir::LogicalResult normalizeOwnerControl(mlir::Operation &space,
+                                          unsigned maxUniformPredicatedOps = 0);
 mlir::Operation *guardedOwnerEffect(mlir::scf::IfOp branch);
 mlir::Value intersectOwnerMasks(mlir::OpBuilder &builder, mlir::Location loc,
                                 mlir::Value lhs, mlir::Value rhs);

@@ -39,6 +39,7 @@ struct OwnerAccess {
   mlir::Value (*sortKeys)(Tiles &, mlir::Value) = nullptr;
   mlir::Value (*extractColumn)(Tiles &, mlir::Value tile,
                                mlir::Value uniformIndex) = nullptr;
+  unsigned maxUniformPredicatedOps = 0;
 };
 void expandOwnerPrograms(mlir::OpPassManager &, llvm::StringRef unit,
                          OwnerAccess access, const compilerinfra::TargetProfile &);

@@ -7,6 +7,8 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "llvm/ADT/SetVector.h"
 
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
@@ -18,8 +20,9 @@ namespace {
 
 class OwnerPredication {
 public:
-  explicit OwnerPredication(Operation &space)
-      : rw(space.getContext()), space(space) {}
+  OwnerPredication(Operation &space, unsigned maxUniformPredicatedOps)
+      : rw(space.getContext()), space(space),
+        maxUniformPredicatedOps(maxUniformPredicatedOps) {}
   LogicalResult run();
 
 private:
@@ -30,9 +33,11 @@ private:
   LogicalResult guard(Operation &op, Value predicate);
   Value activeOwners();
   Value literal(Location loc, Type type, int64_t value);
+  bool keepTilePredicate(scf::IfOp branch) const;
 
   IRRewriter rw;
   Operation &space;
+  unsigned maxUniformPredicatedOps;
   llvm::SmallPtrSet<Operation *, 16> divergent;
   Value active;
   bool changed = false;
@@ -49,6 +54,28 @@ Value OwnerPredication::activeOwners() {
     active = rw.create<iblock::OwnerActive>(space.getLoc(), rw.getI1Type());
   }
   return active;
+}
+
+bool OwnerPredication::keepTilePredicate(scf::IfOp branch) const {
+  if (!maxUniformPredicatedOps || !branch.getNumResults() ||
+      branch.getElseRegion().empty() ||
+      !branch.elseBlock()->without_terminator().empty())
+    return false;
+  auto *compare = branch.getCondition().getDefiningOp();
+  if (!isa_and_nonnull<arith::CmpFOp, arith::CmpIOp>(compare) ||
+      llvm::none_of(compare->getOperands(), [](Value operand) {
+        auto loop = operand.getDefiningOp<scf::ForOp>();
+        return loop && loop->hasAttr("block.member_strip");
+      }))
+    return false;
+  // A member strip can return a physical tile for a uniform value. Keep
+  // short read-only continuations on the tile to avoid extracting the
+  // condition and operands just to re-enter tile computation.
+  unsigned count = 0, loads = 0;
+  return llvm::all_of(branch.thenBlock()->without_terminator(), [&](Operation &op) {
+    return ++count <= maxUniformPredicatedOps && !op.getNumRegions() &&
+           (isa<memref::LoadOp>(op) ? ++loads <= 1 : isPure(&op));
+  });
 }
 
 LogicalResult OwnerPredication::run() {
@@ -96,7 +123,8 @@ LogicalResult OwnerPredication::normalize(Block &body, Value predicate) {
         }
         continue;
       }
-      if (divergent.contains(branch) || (predicate && guardedOwnerEffect(branch))) {
+      if (divergent.contains(branch) || keepTilePredicate(branch) ||
+          (predicate && guardedOwnerEffect(branch))) {
         if (failed(convertIf(branch, predicate)))
           return failure();
       } else if (failed(normalize(*branch.thenBlock(), predicate)) ||
@@ -350,8 +378,29 @@ Operation *guardedOwnerEffect(scf::IfOp branch) {
   return nullptr;
 }
 
-LogicalResult normalizeOwnerControl(Operation &space) {
-  return OwnerPredication(space).run();
+LogicalResult normalizeOwnerControl(Operation &space,
+                                    unsigned maxUniformPredicatedOps) {
+  // Use SCF's canonicalization to merge adjacent branches with the same
+  // condition before conversion adds materializations between them.
+  llvm::SetVector<Operation *> adjacent;
+  space.walk([&](scf::IfOp branch) {
+    auto next = dyn_cast_or_null<scf::IfOp>(branch->getNextNode());
+    if (!next || branch.getCondition() != next.getCondition() ||
+        branch->hasAttr(ownerEffectGuard) || next->hasAttr(ownerEffectGuard))
+      return;
+    adjacent.insert(branch);
+    adjacent.insert(next);
+  });
+  if (!adjacent.empty()) {
+    RewritePatternSet patterns(space.getContext());
+    scf::IfOp::getCanonicalizationPatterns(patterns, space.getContext());
+    GreedyRewriteConfig config;
+    config.strictMode = GreedyRewriteStrictness::ExistingAndNewOps;
+    if (failed(applyOpPatternsGreedily(adjacent.getArrayRef(),
+                                       std::move(patterns), config)))
+      return failure();
+  }
+  return OwnerPredication(space, maxUniformPredicatedOps).run();
 }
 
 } // namespace intentdsl::block
