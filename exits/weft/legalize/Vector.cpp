@@ -503,6 +503,9 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
                                          const compilerinfra::TargetProfile &profile) {
   SmallVector<Operation *> stripOps;
   kernel.walk([&](vector::ContractionOp contract) {
+    for (Value operand : contract->getOperands())
+      if (auto bridge = operand.getDefiningOp<UnrealizedConversionCastOp>())
+        stripOps.push_back(bridge);
     stripOps.push_back(contract);
     llvm::append_range(stripOps, contract->getUsers());
   });

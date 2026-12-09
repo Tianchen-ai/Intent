@@ -635,7 +635,8 @@ def test_weft_attention_online_and_brgemm_paths():
         contracts = [line for line in managed.splitlines()
                      if '"weft_host.task_contract"' in line]
         assert len(contracts) == 2  # one QK and one PV per complete strip
-        pv_contract, = [line for line in contracts if 'over = array<i64: 6>' in line]
+        pv_contract, = [line for line in contracts
+                        if ') -> !weft_host.type<value,f32,[64,64],[3,7]>' in line]
         assert 'engine = "onednn-brgemm-bf16"' in pv_contract
         assert 'ci.implementation = "exits/weft::onednn-brgemm-bf16"' in pv_contract
         team = managed.index('"weft_host.host_omp_parallel"')

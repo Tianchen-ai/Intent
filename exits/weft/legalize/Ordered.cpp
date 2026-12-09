@@ -22,6 +22,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -126,6 +127,7 @@ struct OrderedLowerer {
   bool anyTightenedCausalLoop = false;
   std::optional<intentdsl::cpu::OrderedValuePanel> separatePanel;
   std::optional<intentdsl::cpu::OrderedDotPanel> separateScores;
+  DenseSet<Operation *> stripScoreOperations;
   SmallVector<TaskTerm> scoreRows;
   int64_t projectionTile = 0, projectionOwnerAxis = 0;
   DenseMap<Value,Value> atomicOrigins;
@@ -369,6 +371,8 @@ struct OrderedLowerer {
     if (staticIndexVal(fn, loop.getUpperBound()) == extent)
       return idx(extent - extent % width);
     auto limit = lanes.front().at(loop.getUpperBound());
+    if (isStaticMultipleOf(fn, loop.getUpperBound(), width))
+      return limit;
     auto tile = idx(width);
     return bin("mul", bin("div", limit, tile, "index"), tile, "index");
   }
@@ -479,6 +483,18 @@ struct OrderedLowerer {
   // mask, bias, maximum and private-window stores in their original order.
   LogicalResult lowerSeparateScores(scf::ForOp loop) {
     auto &p = *separateScores;
+    BackwardSliceOptions options;
+    options.filter = [&](Operation *op) { return op->getBlock() == loop.getBody(); };
+    llvm::SetVector<Operation *> dependencies;
+    getBackwardSlice(p.dot, &dependencies, options);
+    stripScoreOperations.clear();
+    stripScoreOperations.insert(p.dot);
+    for (Operation &op : llvm::reverse(loop.getBody()->without_terminator()))
+      if (dependencies.contains(&op) &&
+          llvm::all_of(op.getUsers(), [&](Operation *user) {
+            return stripScoreOperations.contains(user);
+          }))
+        stripScoreOperations.insert(&op);
     auto ranks = [&](Operation *read) {
       return cast<MemRefType>(read->getOperand(0).getType()).getRank();
     };
@@ -544,7 +560,7 @@ struct OrderedLowerer {
     for (int64_t l = 0; l < batch; ++l) {
       auto partial = outer->getResult(l);
       lanes[l][loop.getResult(0)] = {partial, "f32"};
-      if (p.tokens % T || staticIndexVal(fn, loop.getUpperBound()) != p.tokens) {
+      if (!isStaticMultipleOf(fn, loop.getUpperBound(), T)) {
         intentdsl::cpu::FoldRemainder tail{
             end.v, lanes[l].at(loop.getUpperBound()).v, {partial}};
         if (failed(lowerOp(*loop, 1, l, &tail)))
@@ -768,7 +784,7 @@ struct OrderedLowerer {
         initial.push_back(mass);
       }
       initial.push_back(row.v);
-      if (p.tokens % T || staticIndexVal(fn, loop.getUpperBound()) != p.tokens) {
+      if (!isStaticMultipleOf(fn, loop.getUpperBound(), T)) {
         intentdsl::cpu::FoldRemainder tail{
             fullTokens.v, lanes[l].at(loop.getUpperBound()).v, std::move(initial)};
         if (failed(lowerOp(*loop, 1, l, &tail)))
@@ -794,7 +810,7 @@ struct OrderedLowerer {
     };
 
     for (auto &op : body) {
-      if ((!scoreRows.empty() && &op == separateScores->dot) || narrowed(&op) ||
+      if ((!scoreRows.empty() && stripScoreOperations.contains(&op)) || narrowed(&op) ||
           multiplied(&op) || op.hasAttr("cpu.task_setup"))
         continue;
       if (failed(lowerOp(op, activeLanes, laneStart)))
@@ -1117,7 +1133,7 @@ struct OrderedLowerer {
         if (windowFold) {
           auto slots = space.getAttrOfType<IntegerAttr>("cpu.batch_score_window");
           auto lo = staticIndexVal(fn, windowFold.getLowerBound());
-          auto hi = staticIndexVal(fn, windowFold.getUpperBound());
+          auto hi = intentdsl::cpu::maxStaticCpuIndexVal(fn, windowFold.getUpperBound());
           if (slots && lo && hi && *lo >= 0 &&
               (*hi <= *lo || *hi - *lo <= slots.getInt()))
             return emitThen();
