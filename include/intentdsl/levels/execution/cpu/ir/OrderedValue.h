@@ -49,6 +49,7 @@ struct OrderedValuePanel {
 struct ProjectionOperands {
   std::optional<OrderedDotPanel> scores;
   std::optional<OrderedValuePanel> values;
+  mlir::vector::ContractionOp valueContract;
 };
 ProjectionOperands readProjectionOperands(mlir::Operation &space);
 void bindScoreProjection(mlir::Operation &space, const OrderedDotPanel &score);

@@ -444,6 +444,8 @@ bool hasIndependentMemberPackets(func::FuncOp fn, Operation &space) {
   return !hasOwnerContigMem && hasInnerContigFor;
 }
 
+} // namespace
+
 bool planWideOwnerTile(func::FuncOp fn, Operation &space, int64_t batch) {
   auto memberLen = [&](Value v) { return kir::memberExtent(fn, v, "cpu.shape"); };
   if (batch < 4)
@@ -534,6 +536,8 @@ bool planWideOwnerTile(func::FuncOp fn, Operation &space, int64_t batch) {
       b.getNamedAttr("accumulator_stride", b.getI64IntegerAttr(padded(foundAcc)))}));
   return true;
 }
+
+namespace {
 // The target with explicit live owner SIMD values selects this schedule
 // after native vector unrolling has fixed the member transfer widths.
 struct OwnerGroupSchedule
@@ -569,7 +573,8 @@ struct OwnerGroupSchedule
       }
       space.setAttr("cpu.worker_grain", b.getI64IntegerAttr(grain));
       space.setAttr("cpu.cyclic_workers", b.getBoolAttr(variableTrip && owners > grain));
-      if (!tile && !planWideOwnerTile(fn, space, batch) && batch > 1 &&
+      if (!tile && !space.hasAttr("cpu.owner_packet") &&
+          !planWideOwnerTile(fn, space, batch) && batch > 1 &&
           hasIndependentMemberPackets(fn, space))
         batch = 1;
       space.setAttr("cpu.worker_batch", b.getI64IntegerAttr(batch));

@@ -758,14 +758,17 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
   if (space.hasAttr("cpu.worker_output_ftz") !=
       (valueWidth && allowsWorkerOutputFtz(space, p)))
     return space.emitError("invalid materialized worker denormal mode");
+  Value valueWeights, valueOutput;
   if (valueWidth) {
     auto inner = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
     auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
     auto qk = matrixScore ? projection.scores : inner && batch
                   ? selectOrderedDot(space, p, inner.getInt(), batch.getInt())
                   : std::nullopt;
-    auto pv = qk ? orderedValuePanel(space, *p.services.get<CallFacts>(), *qk)
-                 : std::nullopt;
+    auto contract = projection.valueContract;
+    auto pv = contract ? projection.values :
+        qk ? orderedValuePanel(space, *p.services.get<CallFacts>(), *qk)
+           : std::nullopt;
     auto engine = qk ? b.getStringAttr(qk->implementation(p)) : StringAttr{};
     if (!pv || !pv->supported(p) || pv->columns != valueWidth.getInt() ||
         (matrixScore && matrixScore->getAttr("ci.implementation") != engine) ||
@@ -773,13 +776,32 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
         space
             .walk([&](Operation *op) {
               return op->getAttr("cpu.pv_engine") ==
-                             (op == pv->add ? engine : StringAttr{})
+                             (!contract && op == pv->add ? engine : StringAttr{})
                          ? WalkResult::advance()
                          : WalkResult::interrupt();
             })
             .wasInterrupted())
       return space.emitError(
           "materialized value projection must match the marked replay fold");
+    if (contract) {
+      auto weights = contract.getLhs().getDefiningOp<vector::TransferReadOp>();
+      auto values = contract.getRhs().getDefiningOp<vector::TransferReadOp>();
+      auto out = contract->hasOneUse()
+          ? dyn_cast<vector::TransferWriteOp>(*contract->getUsers().begin())
+          : vector::TransferWriteOp{};
+      auto storeShape = [&](VectorType type, ArrayRef<int64_t> shape, Type element) {
+        return type.getShape() == shape && type.getElementType() == element;
+      };
+      if (!batch || !weights || !values || !out ||
+          contract->getAttr("ci.implementation") != engine ||
+          !storeShape(weights.getVectorType(), {qk->tokens, batch.getInt()}, qk->element) ||
+          !storeShape(values.getVectorType(), {qk->tokens, pv->columns}, qk->element) ||
+          !storeShape(out.getVectorType(), {batch.getInt(), pv->columns}, b.getF32Type()) ||
+          (qk->element.isBF16() && !intentdsl::kir::permitsBf16Dot(contract)))
+        return contract.emitError("invalid grouped value contraction or destination");
+      valueWeights = weights.getSource();
+      valueOutput = out.getSource();
+    }
   } else if (space
                  .walk([](Operation *op) {
                    return op->hasAttr("cpu.pv_engine") ? WalkResult::interrupt()
@@ -787,6 +809,19 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
                  })
                  .wasInterrupted()) {
     return space.emitError("value contraction requires an ordered value panel");
+  }
+  if (!valueWidth) {
+    for (auto &op : space.getRegion(0).front()) {
+      if (op.getName().getStringRef() != "cpu.local_buffer" || !op.hasAttr("cpu.group_once"))
+        continue;
+      auto role = op.getAttrOfType<StringAttr>("role");
+      if (role == "token_weights")
+        valueWeights = op.getResult(0);
+      if (role == "value_panel")
+        valueOutput = op.getResult(0);
+    }
+    if (bool(valueWeights) != bool(valueOutput))
+      return space.emitError("incomplete grouped replay storage");
   }
   // No unmaterialized score marks may remain at cpu@buffers
   bool lingeringMarks = space
@@ -830,20 +865,24 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
               return WalkResult::advance();
             auto n = op->getName().getStringRef();
             if (n == "cpu.local_buffer") {
-              if (matrixScore && op->hasAttr("cpu.group_once")) {
+              if (op->hasAttr("cpu.group_once")) {
                 auto elems = op->getAttrOfType<IntegerAttr>("elements");
                 auto type = dyn_cast<MemRefType>(op->getResult(0).getType());
                 auto role = op->getAttrOfType<StringAttr>("role");
+                bool valueScratch = type && role &&
+                    ((role == "token_weights" && op->getResult(0) == valueWeights) ||
+                     (role == "value_panel" && op->getResult(0) == valueOutput)) &&
+                    type.getRank() == 2 && op->getBlock() == &space.getRegion(0).front();
                 if (!elems || elems.getInt() <= 0 || !type || !type.hasStaticShape() ||
                     type.getNumElements() != elems.getInt() ||
                     op->getAttr("element_type") != TypeAttr::get(type.getElementType()) ||
                     !role ||
-                    (role == "score_panel"
+                    (!valueScratch && (role == "score_panel"
                          ? op->getResult(0) != matrixScores || type.getRank() != 2 ||
                                !type.getElementType().isF32()
-                         : role != "packed_queries" || type.getRank() != 1 ||
+                         : !matrixScore || role != "packed_queries" || type.getRank() != 1 ||
                                !type.getElementType().isBF16() ||
-                               !op->getParentOp()->hasAttr("cpu.group_once")))
+                               !op->getParentOp()->hasAttr("cpu.group_once"))))
                   return WalkResult::interrupt();
                 return WalkResult::advance();
               }
@@ -859,12 +898,32 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
                 return WalkResult::interrupt();
               localBuf = op;
             } else if (n == "cpu.buffer_store") {
+              if (op->getOperand(1) == valueWeights) {
+                auto loop = dyn_cast<scf::ForOp>(op->getParentOp());
+                auto type = cast<MemRefType>(valueWeights.getType());
+                return loop && loop->hasAttr("cpu.value_replay") &&
+                               op->getNumOperands() == 4 &&
+                               op->getOperand(0).getType() == type.getElementType() &&
+                               op->getOperand(2) == loop.getInductionVar() &&
+                               op->getOperand(3).getDefiningOp() &&
+                               op->getOperand(3).getDefiningOp()->getName().getStringRef() ==
+                                   "cpu.owner_lane"
+                           ? WalkResult::advance() : WalkResult::interrupt();
+              }
               if ((!explicitGroup && scoreStore) ||
                   !validAccess(op->getOperand(1), op->getOperand(0).getType(),
                                              op->getOperands().drop_front(2)))
                 return WalkResult::interrupt();
               scoreStore = op;
             } else if (n == "cpu.buffer_load") {
+              if (op->getOperand(0) == valueWeights) {
+                auto group = op->getParentOfType<scf::ExecuteRegionOp>();
+                auto type = cast<MemRefType>(valueWeights.getType());
+                return group && group->hasAttr("cpu.group_once") &&
+                               op->getNumOperands() == 3 &&
+                               op->getResult(0).getType() == type.getElementType()
+                           ? WalkResult::advance() : WalkResult::interrupt();
+              }
               if (matrixScore && op == projection.scores->dot &&
                   op->hasAttr("cpu.group_score_load")) {
                 auto *storage = op->getOperand(0).getDefiningOp();
@@ -951,6 +1010,8 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
       // Identify the folds by the state that is returned to the owner. Other
       // computation in the branch need not have any particular op count.
       auto thenLoop = returnedScoreFold(branchIf.thenYield());
+      if (!thenLoop && valueOutput && branchIf.thenYield().getNumOperands())
+        thenLoop = branchIf.thenYield().getOperand(0).getDefiningOp<scf::ForOp>();
       auto elseLoop = returnedScoreFold(branchIf.elseYield());
       if (!thenLoop || !elseLoop)
         return branchIf.emitError(

@@ -24,6 +24,39 @@ Value stackPointer(Value view, int64_t elements, Type type) {
   return alloc.getBuffer();
 }
 
+Value stackOffset(PatternRewriter &rw, Location loc, Value pointer,
+                  MemRefType storage, ValueRange indices) {
+  if (storage.getRank() == 1)
+    return indices.front();
+  SmallVector<int64_t> strides(storage.getRank(), 1);
+  for (int64_t i = storage.getRank() - 1; i > 0; --i)
+    strides[i - 1] = strides[i] * storage.getDimSize(i);
+  return rw.create<MojoAddress>(loc, pointer, indices,
+      rw.getDenseI64ArrayAttr(strides), rw.getI32IntegerAttr(64),
+      DenseI64ArrayAttr(), DenseI64ArrayAttr(), DenseI64ArrayAttr());
+}
+
+struct StackLoad : RewritePattern {
+  explicit StackLoad(MLIRContext *context)
+      : RewritePattern("cpu.buffer_load", 1, context) {}
+
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rw) const override {
+    auto storage = dyn_cast<MemRefType>(op->getOperand(0).getType());
+    Type type = op->getResult(0).getType();
+    if (!storage || !storage.hasStaticShape() || !storage.getLayout().isIdentity() ||
+        storage.getRank() < 1 || unsigned(storage.getRank()) + 1 != op->getNumOperands() ||
+        storage.getElementType() != type)
+      return failure();
+    Value pointer = stackPointer(op->getOperand(0), storage.getNumElements(), type);
+    if (!pointer)
+      return failure();
+    Value offset = stackOffset(rw, op->getLoc(), pointer, storage,
+                               op->getOperands().drop_front());
+    rw.replaceOpWithNewOp<MojoLoadScalar>(op, type, pointer, offset);
+    return success();
+  }
+};
+
 struct StackTransferWrite : OpRewritePattern<vector::TransferWriteOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -31,14 +64,16 @@ struct StackTransferWrite : OpRewritePattern<vector::TransferWriteOp> {
                                 PatternRewriter &rw) const override {
     auto type = op.getVectorType();
     if (type.getRank() != 1 || type.isScalable() || op.getMask() ||
-        !op.getPermutationMap().isMinorIdentity() || !op.isDimInBounds(0) ||
-        op.getIndices().size() != 1)
+        !op.getPermutationMap().isMinorIdentity() || !op.isDimInBounds(0))
       return failure();
     Value pointer = stackPointer(op.getSource(), type.getNumElements(), type.getElementType());
     if (!pointer)
       return failure();
-    rw.replaceOpWithNewOp<MojoStoreSlice>(op, pointer, op.getIndices().front(),
-                                        op.getVector(), IntegerAttr());
+    auto storage = cast<MemRefType>(op.getSource().getType());
+    if (!storage.hasStaticShape() || !storage.getLayout().isIdentity())
+      return failure();
+    Value offset = stackOffset(rw, op.getLoc(), pointer, storage, op.getIndices());
+    rw.replaceOpWithNewOp<MojoStoreSlice>(op, pointer, offset, op.getVector(), IntegerAttr());
     return success();
   }
 };
@@ -208,14 +243,127 @@ struct BrgemmScorePanel : OpRewritePattern<vector::ContractionOp> {
 
   const TargetProfile &profile;
 };
+
+struct BrgemmValuePanel : OpRewritePattern<vector::ContractionOp> {
+  BrgemmValuePanel(MLIRContext *ctx, const TargetProfile &profile)
+      : OpRewritePattern(ctx), profile(profile) {}
+
+  LogicalResult matchAndRewrite(vector::ContractionOp op,
+                                PatternRewriter &rw) const override {
+    if (!op->hasAttr("cpu.value_matrix"))
+      return failure();
+    auto a = op.getLhs().getDefiningOp<vector::TransferReadOp>();
+    auto b = op.getRhs().getDefiningOp<vector::TransferReadOp>();
+    auto c = op->hasOneUse() ? dyn_cast<vector::TransferWriteOp>(*op->getUsers().begin())
+                             : vector::TransferWriteOp{};
+    if (!a || !b || !c || !matchPattern(op.getAcc(), m_PosZeroFloat()))
+      return failure();
+    auto lhs = a.getVectorType(), rhs = b.getVectorType(), out = c.getVectorType();
+    if (lhs.getRank() != 2 || rhs.getRank() != 2 || out.getRank() != 2 ||
+        lhs.isScalable() || rhs.isScalable() || out.isScalable())
+      return failure();
+    auto element = rhs.getElementType();
+    bool packed = element.isBF16();
+    StringRef suffix = packed ? "bf16" : element.isF16() ? "f16" : "f32";
+    if ((!packed && !element.isF16() && !element.isF32()) ||
+        lhs.getElementType() != element || !out.getElementType().isF32() ||
+        (packed && !intentdsl::kir::permitsBf16Dot(op)))
+      return failure();
+    auto engine = op->getAttrOfType<StringAttr>("ci.implementation");
+    if (!engine || engine.getValue() != ("exits/mojo::onednn-brgemm-" + suffix).str())
+      return failure();
+    if (auto error = profile.checkImplementation(engine.getValue()))
+      return rw.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    auto m = rw.getAffineDimExpr(0), n = rw.getAffineDimExpr(1), k = rw.getAffineDimExpr(2);
+    auto map = [&](ArrayRef<AffineExpr> axes) {
+      return AffineMap::get(3, 0, axes, getContext());
+    };
+    if (!llvm::equal(op.getIndexingMapsArray(),
+                     ArrayRef<AffineMap>{map({k, m}), map({k, n}), map({m, n})}) ||
+        op.getIteratorTypesArray() != SmallVector<vector::IteratorType>{
+            vector::IteratorType::parallel, vector::IteratorType::parallel,
+            vector::IteratorType::reduction})
+      return failure();
+    int64_t rows = lhs.getDimSize(1), cols = rhs.getDimSize(1), depth = lhs.getDimSize(0);
+    auto stride = contiguousRows(b, cols);
+    auto full = [](auto transfer) {
+      return transfer.getPermutationMap().isMinorIdentity() &&
+             transfer.isDimInBounds(0) && transfer.isDimInBounds(1);
+    };
+    auto zero = [](Value value) { return matchPattern(value, m_Zero()); };
+    auto active = [](vector::TransferReadOp read, int64_t width) -> Value {
+      Value mask = read.getMask();
+      auto extent = mask ? mask.getDefiningOp<vector::CreateMaskOp>()
+                         : vector::CreateMaskOp{};
+      if (!extent || extent.getOperands().size() != 2 ||
+          getConstantIntValue(extent.getOperands().back()) != width)
+        return {};
+      return extent.getOperands().front();
+    };
+    auto cStorage = cast<MemRefType>(c.getSource().getType());
+    auto aStorage = cast<MemRefType>(a.getSource().getType());
+    Value span = active(a, rows);
+    if (!full(a) || !stride || !full(c) || !span || span != active(b, cols) ||
+        !llvm::all_of(a.getIndices(), zero) || !llvm::all_of(c.getIndices(), zero) ||
+        !llvm::all_of(b.getIndices().take_back(2), zero) || c.getMask() ||
+        aStorage.getShape() != lhs.getShape() || !aStorage.getLayout().isIdentity() ||
+        cStorage.getRank() != 2 || cStorage.getDimSize(0) != rows ||
+        cStorage.getDimSize(1) < cols || !cStorage.getLayout().isIdentity())
+      return failure();
+    int64_t pitch = cStorage.getDimSize(1);
+    Value weights = stackPointer(a.getSource(), rows * depth, element);
+    Value dest = stackPointer(c.getSource(), rows * pitch, rw.getF32Type());
+    auto worker = op->getParentOfType<MojoOwnerFn>();
+    if (!weights || !dest || !worker || !worker->hasAttr("brgemm"))
+      return failure();
+    auto args = worker.getBody().front().getArguments().drop_front(worker.getUserArity());
+    if (args.size() < (packed ? 5u : 4u) ||
+        (packed && !worker->hasAttr("packed_values")))
+      return failure();
+    auto loc = op.getLoc();
+    auto i64 = [&](int64_t num) { return rw.getI64IntegerAttr(num); };
+    Value values = packed ? Value(args[4]) : Value(b.getSource());
+    Value offset = rw.create<MojoAddress>(
+        loc, values, b.getIndices(), stride, rw.getI32IntegerAttr(64),
+        DenseI64ArrayAttr(), DenseI64ArrayAttr(), DenseI64ArrayAttr());
+    if (packed && depth % 2) {
+      auto plane = rw.create<arith::ConstantIndexOp>(loc, depth * cols);
+      auto row = rw.create<arith::DivUIOp>(loc, offset, plane);
+      auto padding = rw.create<arith::ConstantIndexOp>(loc, cols);
+      offset = rw.create<arith::AddIOp>(
+          loc, offset, rw.create<arith::MulIOp>(loc, row, padding));
+    }
+    if (packed) {
+      auto tmp = rw.create<MojoStackAlloc>(loc, rw.getIndexType(),
+          TypeAttr::get(element), i64(rows * depth), StringAttr());
+      auto transpose = rw.create<MojoTransposeWeights>(loc, weights, tmp.getBuffer(),
+                                                       span, i64(rows), i64(depth));
+      transpose->setAttr("ci.implementation", rw.getStringAttr("exits/mojo::transpose-bf16-weights"));
+      weights = tmp.getBuffer();
+    }
+    Value rhsPtr = rw.create<MojoPtrOffset>(loc, values, offset);
+    auto call = rw.create<MojoValuePrefix>(loc, rw.getI32Type(), weights,
+        rhsPtr, dest, span, args[2], args[3], i64(rows), i64(cols), i64(depth), i64(pitch));
+    call->setAttr("ci.implementation", rw.getStringAttr(("exits/mojo::" + suffix + "-value-prefix").str()));
+    for (StringRef name : {"fastmath", "denormal-fp-math", "denormal-fp-math-f32"})
+      if (auto attr = op->getAttr(name))
+        call->setAttr(name, attr);
+    rw.create<MojoCheckStatus>(loc, call.getResult());
+    rw.eraseOp(c);
+    rw.eraseOp(op);
+    return success();
+  }
+
+  const TargetProfile &profile;
+};
 } // namespace
 
 void registerContractionPatterns(Unit &unit) {
   unit.patterns.push_back(
       {{"private-stack-transfer", "mojo@realized", PatternKind::Rewrite,
-        {vector::TransferWriteOp::getOperationName().str()},
+        {vector::TransferWriteOp::getOperationName().str(), "cpu.buffer_load"},
         [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &) {
-          patterns.add<StackTransferWrite>(patterns.getContext());
+          patterns.add<StackTransferWrite, StackLoad>(patterns.getContext());
         }, true, {},
         [](DialectRegistry &r) { r.insert<RowMojoDialect, vector::VectorDialect>(); }},
        COMPILERINFRA_SOURCE});
@@ -223,7 +371,7 @@ void registerContractionPatterns(Unit &unit) {
       {{"score-panel-brgemm", "mojo@realized", PatternKind::Rewrite,
         {vector::ContractionOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
-          patterns.add<BrgemmScorePanel>(patterns.getContext(), profile);
+          patterns.add<BrgemmScorePanel, BrgemmValuePanel>(patterns.getContext(), profile);
         }, true, {},
         [](DialectRegistry &r) {
           r.insert<RowMojoDialect, arith::ArithDialect, vector::VectorDialect>();

@@ -103,13 +103,8 @@ struct OrderedLowerer {
   Value invPrepackBuf;
   Value wideAccBuf;
   Value brgHandle, brgScratch;
-  Value vAddrBuf, packedValues, packedNonfinite, weights, tokenWeights;
+  Value packedNonfinite;
   std::optional<intentdsl::cpu::OrderedValuePanel> valuePanel;
-  bool emittedValuePanel = false;
-  bool inTiledReplayPassA = false;
-  Operation *tiledVReadOp = nullptr;
-  Value tiledVPtr;
-  Type tiledVElemTy;
   SmallVector<llvm::DenseMap<Value, WideViewRef>, 16> wideViews;
   SmallVector<llvm::DenseMap<Value, Value>, 16> wideSplats;
   llvm::DenseSet<Value> wideBufValues;
@@ -979,19 +974,6 @@ struct OrderedLowerer {
       if (isWideVal(origVec)) {
         Type elemTy = cast<MemRefType>(origBase.getType()).getElementType();
         if (!write) {
-          if (inTiledReplayPassA && &op == tiledVReadOp && laneIdx == 0 &&
-              (!valuePanel || valuePanel->read != &op)) {
-            auto loop = op.getParentOfType<scf::ForOp>();
-            Value lb = map.lookup(loop.getLowerBound());
-            Value iv = map.lookup(loop.getInductionVar());
-            Value off = b.create<arith::SubIOp>(loc, iv, lb);
-            Value i64Addr =
-                b.create<arith::IndexCastOp>(loc, b.getI64Type(), addr);
-            Value vOffAddr = makeAddr(b, loc, vAddrBuf, {off}, {1});
-            makeOp(b, loc, "store_scalar", {vAddrBuf, vOffAddr, i64Addr});
-            tiledVPtr = ptr;
-            tiledVElemTy = elemTy;
-          }
           wideViews[laneIdx][origVec] = WideViewRef{ptr, addr, elemTy, k};
           return success();
         }
@@ -1391,61 +1373,7 @@ struct OrderedLowerer {
             slots[l].push_back(declSlot(resTy, init, initOrig));
           }
         }
-        // Check if this is a window-replay loop eligible for register-tiled
-        // column-outer accumulation (zero L1d vector stores per token!)
-        Operation *candVRead = nullptr;
-        unsigned wideReads = 0, wideAdds = 0;
-        bool canTileReplay = false;
-        if (hasWideIter &&
-            (vAddrBuf || valuePanel) && batch >= 2 && accExtent >= 32 &&
-            (valuePanel || accExtent % 32 == 0)) {
-          auto parentIf = dyn_cast<scf::IfOp>(loop->getParentOp());
-          bool replay = parentIf && parentIf->hasAttr("cpu.window_branch") &&
-                        loop->getParentRegion() == &parentIf.getThenRegion();
-          if (replay || (valuePanel && valuePanel->separate && valuePanel->add->getBlock() == loop.getBody())) {
-              bool bodyOk = true;
-              for (Operation &bop : loop.getBody()->without_terminator()) {
-                if (bop.getNumRegions() != 0) {
-                  bool nestedWideOrWrite =
-                      llvm::any_of(bop.getResults(),
-                                   [&](Value v) { return isWideVal(v); }) ||
-                      bop.walk([&](Operation *inner) {
-                           if (inner == &bop)
-                             return WalkResult::advance();
-                           if (llvm::any_of(inner->getResults(),
-                                            [&](Value v) { return isWideVal(v); }) ||
-                               llvm::any_of(inner->getOperands(),
-                                            [&](Value v) { return isWideVal(v); }) ||
-                               !isMemoryEffectFree(inner))
-                             return WalkResult::interrupt();
-                           return WalkResult::advance();
-                         })
-                          .wasInterrupted();
-                  if (nestedWideOrWrite)
-                    bodyOk = false;
-                }
-                if (bop.getName().stripDialect() == "slice_read" &&
-                    isWideVal(bop.getResult(0))) {
-                  ++wideReads;
-                  if (bop.hasAttr("cpu.owner_common") &&
-                      memberLen(bop.getResult(0)) == accExtent)
-                    candVRead = &bop;
-                }
-                if (auto aop = dyn_cast<arith::AddFOp>(bop);
-                    aop && isWideVal(aop.getResult())) {
-                  ++wideAdds;
-                  if (!wideBufValues.contains(aop.getLhs()) &&
-                      !wideBufValues.contains(aop.getRhs()))
-                    bodyOk = false;
-                }
-              }
-              if (bodyOk && wideReads == 1 && wideAdds == 1 && candVRead &&
-                  (vAddrBuf || candVRead == valuePanel->read))
-                canTileReplay = true;
-          }
-        }
-
-        if (hasWideIter && !canTileReplay)
+        if (hasWideIter)
           emitZeroWideAccBuf();
 
         Value lb = fringe ? fringe->lower : lanes[0].lookup(loop.getLowerBound());
@@ -1468,16 +1396,8 @@ struct OrderedLowerer {
           for (unsigned k = 0; k < numIter; ++k)
             if (vecSlots[k])
               batchVecs[loop.getRegionIterArgs()[k]] = readSlot(vecSlots[k]);
-          bool prevTiled = inTiledReplayPassA;
-          Operation *prevVRead = tiledVReadOp;
-          if (canTileReplay) {
-            inTiledReplayPassA = true;
-            tiledVReadOp = candVRead;
-          }
           if (failed(lowerBlock(*loop.getBody(), bodyLanes)))
             return failure();
-          inTiledReplayPassA = prevTiled;
-          tiledVReadOp = prevVRead;
           auto *term = loop.getBody()->getTerminator();
           SmallVector<Value, 4> nextVecVals(numIter, Value{});
           for (unsigned k = 0; k < numIter; ++k) {
@@ -1499,224 +1419,6 @@ struct OrderedLowerer {
                 writeSlot(slots[l][k], nextVals[k]);
           }
           makeOp(b, loc, "end");
-        }
-        if (canTileReplay) {
-          Value span = b.create<arith::SubIOp>(loc, ub, lb);
-          auto f32x16 = RankedTensorType::get({16}, b.getF32Type());
-          if (valuePanel && candVRead == valuePanel->read) {
-            emittedValuePanel = true;
-            // Pass B consumes only the keys the fold actually visits. The value
-            // table is immutable and was packed once before launching the
-            // tasks.
-            SmallVector<Value> coords;
-            for (Value x : candVRead->getOperands().drop_front().drop_back()) {
-              materializeScalarLanes(x, lanes);
-              coords.push_back(lanes[0].lookup(x));
-            }
-            auto view = candVRead->getOperand(0);
-            coords.push_back(lb);
-            auto element = cast<MemRefType>(view.getType()).getElementType();
-            bool packed = element.isBF16();
-            Value table = packed ? packedValues : lanes[0].lookup(view);
-            auto base = makeAddr(b, loc, table, coords,
-                                 argArray(view, "cpu.strides")
-                                     .asArrayRef()
-                                     .take_front(coords.size()));
-            if (packed && valuePanel->tokens % 2) {
-              auto plane =
-                  constIdx(b, loc, valuePanel->tokens * valuePanel->columns);
-              auto head = b.create<arith::DivUIOp>(loc, base, plane);
-              base = b.create<arith::AddIOp>(
-                  loc, base,
-                  b.create<arith::MulIOp>(
-                      loc, head, constIdx(b, loc, valuePanel->columns)));
-            }
-            auto ptr = makeOp(b, loc, "ptr_offset", {table, base},
-                              {b.getIndexType()})
-                           ->getResult(0);
-            if (packed)
-              makeOp(
-                b, loc, "transpose_weights", {tokenWeights, weights, span}, {},
-                {b.getNamedAttr("columns", b.getI64IntegerAttr(batch)),
-                 b.getNamedAttr("pitch", b.getI64IntegerAttr(valuePanel->tokens)),
-                 b.getNamedAttr(
-                     "ci.implementation",
-                     b.getStringAttr("exits/mojo::transpose-bf16-weights"))});
-            auto positive = b.create<arith::CmpIOp>(
-                loc, arith::CmpIPredicate::sgt, span, constIdx(b, loc, 0));
-            auto guarded = b.create<scf::IfOp>(loc, positive, true);
-            OpBuilder::InsertionGuard cfg(b);
-            b.setInsertionPointToStart(guarded.elseBlock());
-            emitZeroWideAccBuf();
-            b.setInsertionPointToStart(guarded.thenBlock());
-            auto args = SmallVector<Value>{packed ? weights : tokenWeights, ptr, wideAccBuf,
-                                           span,    brgHandle, brgScratch};
-            auto status =
-                makeOp(
-                    b, loc, "value_prefix", args, {b.getI32Type()},
-                    {b.getNamedAttr("rows", b.getI64IntegerAttr(batch)),
-                     b.getNamedAttr("columns", b.getI64IntegerAttr(accExtent)),
-                     b.getNamedAttr("lda",
-                                    b.getI64IntegerAttr(valuePanel->tokens)),
-                     b.getNamedAttr("ldc", b.getI64IntegerAttr(accStride)),
-                     b.getNamedAttr(
-                         "ci.implementation",
-                         b.getStringAttr(packed ? "exits/mojo::bf16-value-prefix"
-                                               : element.isF16()
-                                                   ? "exits/mojo::f16-value-prefix"
-                                                   : "exits/mojo::f32-value-prefix"))})
-                    ->getResult(0);
-            makeOp(b, loc, "check_status", {status});
-          } else if (accExtent == 64 && lanes.size() == 16) {
-            // [6, 6, 4] x 64-col full-width register-blocked accumulation
-            // (24, 24, 16 ZMM accumulators: 3 passes instead of 4, 50% fewer w loads)
-            const size_t starts[3] = {0, 6, 12};
-            const size_t lens[3] = {6, 6, 4};
-            for (int grp = 0; grp < 3; ++grp) {
-              size_t sub = starts[grp], subLen = lens[grp];
-              SmallVector<std::array<Value, 4>, 6> accs(subLen);
-              for (size_t s = 0; s < subLen; ++s)
-                for (int c = 0; c < 4; ++c)
-                  accs[s][c] =
-                      makeOp(b, loc, "acc_decl", {}, {f32x16},
-                             {b.getNamedAttr("width",
-                                             b.getI64IntegerAttr(16))})
-                          ->getResult(0);
-              {
-                auto *tInner = makeOp(
-                    b, loc, "for_range",
-                    {constIdx(b, loc, 0), span, constIdx(b, loc, 1)}, {}, {},
-                    1);
-                Block &tBb = tInner->getRegion(0).emplaceBlock();
-                Value off = tBb.addArgument(b.getIndexType(), loc);
-                OpBuilder::InsertionGuard tg(b);
-                b.setInsertionPointToEnd(&tBb);
-                Value vOffAddr = makeAddr(b, loc, vAddrBuf, {off}, {1});
-                Value vBase64 = makeOp(b, loc, "load_scalar",
-                                       {vAddrBuf, vOffAddr}, {b.getI64Type()})
-                                    ->getResult(0);
-                Value vBase =
-                    b.create<arith::IndexCastOp>(loc, b.getIndexType(), vBase64).getResult();
-                WideViewRef vRef{tiledVPtr, vBase, tiledVElemTy, accExtent};
-                Value vChunks[4] = {
-                    loadWideChunkF32(vRef, constIdx(b, loc, 0), 16),
-                    loadWideChunkF32(vRef, constIdx(b, loc, 16), 16),
-                    loadWideChunkF32(vRef, constIdx(b, loc, 32), 16),
-                    loadWideChunkF32(vRef, constIdx(b, loc, 48), 16)};
-                for (size_t s = 0; s < subLen; ++s) {
-                  Value wAddr = makeAddr(b, loc, localStackBuf,
-                                         {off, constIdx(b, loc, sub + s)},
-                                         {batch, 1});
-                  Value wScalar =
-                      makeOp(b, loc, "load_scalar", {localStackBuf, wAddr},
-                             {b.getF32Type()})
-                          ->getResult(0);
-                  Value wVec =
-                      makeOp(b, loc, "splat_scalar", {wScalar}, {f32x16},
-                             {b.getNamedAttr("width",
-                                             b.getI64IntegerAttr(16))})
-                          ->getResult(0);
-                  for (int c = 0; c < 4; ++c)
-                    writeSlot(
-                        accs[s][c],
-                        b.create<arith::AddFOp>(
-                            loc, readSlot(accs[s][c]),
-                            b.create<arith::MulFOp>(loc, vChunks[c], wVec)));
-                }
-                makeOp(b, loc, "end");
-              }
-              for (size_t s = 0; s < subLen; ++s) {
-                int64_t laneBase = int64_t(sub + s) * accStride;
-                for (int c = 0; c < 4; ++c) {
-                  Value dstAddr = makeAddr(
-                      b, loc, wideAccBuf,
-                      {constIdx(b, loc, laneBase + c * 16)}, {1});
-                  makeOp(b, loc, "store_slice",
-                         {wideAccBuf, dstAddr, readSlot(accs[s][c])});
-                }
-              }
-            }
-          } else {
-            int64_t width = accExtent % 32 ? 16 : 32;
-            if (auto geometry =
-                    space.getAttrOfType<DictionaryAttr>("cpu.vector_panel")) {
-              int64_t planned = geometry.getAs<IntegerAttr>("value_width").getInt();
-              if (planned > 0 && planned % 16 == 0 && accExtent % planned == 0)
-                width = planned;
-            }
-            for (size_t sub = 0; sub < lanes.size(); sub += 8) {
-              size_t subEnd = std::min<size_t>(lanes.size(), sub + 8);
-              size_t subLen = subEnd - sub;
-              auto *cOuter = makeOp(
-                  b, loc, "for_range",
-                  {constIdx(b, loc, 0), constIdx(b, loc, accExtent),
-                   constIdx(b, loc, width)},
-                  {}, {}, 1);
-              Block &cBb = cOuter->getRegion(0).emplaceBlock();
-              Value cIdx = cBb.addArgument(b.getIndexType(), loc);
-              OpBuilder::InsertionGuard cg(b);
-              b.setInsertionPointToEnd(&cBb);
-              SmallVector<Value> columns;
-              for (int64_t c = 0; c < width; c += 16)
-                columns.push_back(c ? addIdx(b, loc, cIdx, c) : cIdx);
-              SmallVector<SmallVector<Value>> acc(subLen);
-              for (auto &row : acc)
-                for (size_t c = 0; c < columns.size(); ++c)
-                  row.push_back(
-                      makeOp(b, loc, "acc_decl", {}, {f32x16},
-                             {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
-                          ->getResult(0));
-              {
-                auto *tInner = makeOp(
-                    b, loc, "for_range",
-                    {constIdx(b, loc, 0), span, constIdx(b, loc, 1)}, {}, {},
-                    1);
-                Block &tBb = tInner->getRegion(0).emplaceBlock();
-                Value off = tBb.addArgument(b.getIndexType(), loc);
-                OpBuilder::InsertionGuard tg(b);
-                b.setInsertionPointToEnd(&tBb);
-                Value vOffAddr = makeAddr(b, loc, vAddrBuf, {off}, {1});
-                Value vBase64 = makeOp(b, loc, "load_scalar",
-                                       {vAddrBuf, vOffAddr}, {b.getI64Type()})
-                                    ->getResult(0);
-                Value vBase =
-                    b.create<arith::IndexCastOp>(loc, b.getIndexType(), vBase64).getResult();
-                WideViewRef vRef{tiledVPtr, vBase, tiledVElemTy, accExtent};
-                SmallVector<Value> values;
-                for (Value column : columns)
-                  values.push_back(loadWideChunkF32(vRef, column, 16));
-                for (size_t s = 0; s < subLen; ++s) {
-                  Value wAddr = makeAddr(b, loc, localStackBuf,
-                                         {off, constIdx(b, loc, sub + s)},
-                                         {batch, 1});
-                  Value wScalar =
-                      makeOp(b, loc, "load_scalar", {localStackBuf, wAddr},
-                             {b.getF32Type()})
-                          ->getResult(0);
-                  Value wVec =
-                      makeOp(b, loc, "splat_scalar", {wScalar}, {f32x16},
-                             {b.getNamedAttr("width",
-                                             b.getI64IntegerAttr(16))})
-                          ->getResult(0);
-                  for (auto [slot, value] : llvm::zip_equal(acc[s], values))
-                    writeSlot(slot, b.create<arith::AddFOp>(
-                                        loc, readSlot(slot),
-                                        b.create<arith::MulFOp>(loc, value, wVec)));
-                }
-                makeOp(b, loc, "end");
-              }
-              for (size_t s = 0; s < subLen; ++s) {
-                int64_t laneBase = int64_t(sub + s) * accStride;
-                for (auto [slot, column] : llvm::zip_equal(acc[s], columns)) {
-                  Value addr = makeAddr(b, loc, wideAccBuf,
-                                        {constIdx(b, loc, laneBase), column},
-                                        {1, 1});
-                  makeOp(b, loc, "store_slice", {wideAccBuf, addr, readSlot(slot)});
-                }
-              }
-              makeOp(b, loc, "end");
-            }
-          }
         }
         for (unsigned k = 0; k < numIter; ++k)
           if (vecSlots[k])
@@ -2037,6 +1739,39 @@ struct OrderedLowerer {
           mapping.map(op.getResult(0), constIdx(b, loc, lane));
         continue;
       }
+      if (op.getName().getStringRef() == "cpu.buffer_store" &&
+          op.getNumOperands() == 4 &&
+          op.getOperand(1).getDefiningOp() &&
+          op.getOperand(1).getDefiningOp()->hasAttr("cpu.group_once")) {
+        Value raw = op.getOperand(0), token = op.getOperand(2);
+        Value storage = privateStacks.at(op.getOperand(1));
+        materializeScalarLanes(token, lanes);
+        if (vecActive) {
+          Value offset = makeAddr(b, loc, storage, {lanes.front().lookup(token)}, {batch});
+          makeOp(b, loc, "store_slice", {storage, offset, getBatchVec(raw, lanes)});
+        } else {
+          materializeScalarLanes(raw, lanes);
+          for (auto &lane : lanes) {
+            Value offset = makeAddr(b, loc, storage,
+                {lane.lookup(token), lane.lookup(op.getOperand(3))}, {batch, 1});
+            makeOp(b, loc, "store_scalar", {storage, offset, lane.lookup(raw)});
+          }
+        }
+        continue;
+      }
+      // Keep the group buffer as the backing store of a wide member until its
+      // consumer writes the member out. The vector read is already in CPU IR.
+      if (auto read = dyn_cast<vector::TransferReadOp>(op);
+          read && read->hasOneUse() &&
+          (*read->getUsers().begin())->getName().getStringRef() == "cpu.lane_vector" &&
+          privateStacks.lookup(read.getSource()) == wideAccBuf && wideAccBuf)
+        continue;
+      if (op.getName().getStringRef() == "cpu.lane_vector")
+        if (auto read = op.getOperand(0).getDefiningOp<vector::TransferReadOp>();
+            read && privateStacks.lookup(read.getSource()) == wideAccBuf && wideAccBuf) {
+          wideBufValues.insert(op.getResult(0));
+          continue;
+        }
       if (op.hasAttr("cpu.group_score_load")) {
         Value storage = privateStacks.at(op.getOperand(0));
         Value key = op.getOperand(1), position = op.getOperand(2);
@@ -2211,32 +1946,6 @@ struct OrderedLowerer {
             wideViews[0].count(mul.getLhs()) ? mul.getLhs() : mul.getRhs();
         Value betaOrig =
             viewOrig == mul.getLhs() ? mul.getRhs() : mul.getLhs();
-        if (inTiledReplayPassA) {
-          auto loop = op.getParentOfType<scf::ForOp>();
-          Value lb = lanes[0].lookup(loop.getLowerBound());
-          Value iv = lanes[0].lookup(loop.getInductionVar());
-          Value off = b.create<arith::SubIOp>(loc, iv, lb);
-          if (valuePanel && op.hasAttr("cpu.pv_engine")) {
-            auto *splat = betaOrig.getDefiningOp();
-            auto ext = splat->getOperand(0).getDefiningOp<arith::ExtFOp>();
-            auto raw = getBatchVec(ext ? ext.getIn() : splat->getOperand(0), lanes);
-            Value offset = makeAddr(b, loc, tokenWeights, {off}, {batch});
-            makeOp(b, loc, "store_slice", {tokenWeights, offset, raw});
-          } else if (vecActive && wideBatchSplats.count(betaOrig)) {
-            Value wAddr = makeAddr(b, loc, localStackBuf, {off}, {batch});
-            makeOp(b, loc, "store_slice",
-                   {localStackBuf, wAddr, wideBatchSplats[betaOrig]});
-          } else {
-            for (size_t l = 0; l < lanes.size(); ++l) {
-              Value wAddr = makeAddr(b, loc, localStackBuf,
-                                     {off, constIdx(b, loc, l)}, {batch, 1});
-              makeOp(b, loc, "store_scalar",
-                     {localStackBuf, wAddr, getWideSplatScalar(l, betaOrig)});
-            }
-          }
-          wideBufValues.insert(add.getResult());
-          continue;
-        }
         int64_t kExt = memberLen(add.getResult());
         bool viewCommon = llvm::all_of(
             llvm::iota_range<size_t>(0, lanes.size(), false), [&](size_t l) {
@@ -2649,7 +2358,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
   auto &panel = projection.scores;
   bool matrixScores = panel && panel->dot->hasAttr("cpu.group_score_load");
   bool brg = matrixScores || productFold.has_value();
-  if (brg && space.hasAttr("cpu.value_width")) {
+  if (brg && projection.valueContract) {
     auto &value = projection.values;
     if (!value)
       return space.emitError("weighted contraction has no proven value view");
@@ -2662,7 +2371,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
         return op.getName().getStringRef() == "cpu.all_finite";
       });
   if (space.hasAttr("cpu.value_width") && !pv)
-    return space.emitError("selected value panel requires wide owner replay");
+    return space.emitError("selected value panel has no explicit contraction");
   lowerer.wideViews.resize(batch);
   lowerer.wideSplats.resize(batch);
   bool usesStack = !space.getRegion(0).front().getOps<memref::AllocaOp>().empty() ||
@@ -2713,7 +2422,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
       ownerFn->setAttr("packed_values", b.getUnitAttr());
       if (!packedPV)
         ownerFn->setAttr("value_type", TypeAttr::get(panel->element));
-      lowerer.packedValues = fnBb.addArgument(b.getIndexType(), loc);
+      fnBb.addArgument(b.getIndexType(), loc);
       if (checkFinite) {
         ownerFn->setAttr("check_finite", b.getUnitAttr());
         lowerer.packedNonfinite = fnBb.addArgument(b.getI32Type(), loc);
@@ -2727,10 +2436,13 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
     if (op->getName().getStringRef() != "cpu.local_buffer" ||
         !op->hasAttr("cpu.group_once"))
       return;
-    lowerer.privateStacks[op->getResult(0)] =
+    Value pointer =
         makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
             {b.getNamedAttr("dtype", op->getAttr("element_type")),
              b.getNamedAttr("count", op->getAttr("elements"))})->getResult(0);
+    lowerer.privateStacks[op->getResult(0)] = pointer;
+    if (op->getAttrOfType<StringAttr>("role") == "value_panel")
+      lowerer.wideAccBuf = pointer;
   });
   for (auto alloc : space.getRegion(0).front().getOps<memref::AllocaOp>()) {
     auto ty = alloc.getType();
@@ -2768,23 +2480,11 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
         if (auto translated = setup.front().lookupOrNull(value))
           taskValues.map(value, translated);
   }
-  if (pv) {
-    auto buffer = [&](Type dtype, int64_t count) {
-      return makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-                    {b.getNamedAttr("dtype", TypeAttr::get(dtype)),
-                     b.getNamedAttr("count", b.getI64IntegerAttr(count))})
-          ->getResult(0);
-    };
-    if (packedPV)
-      lowerer.weights = buffer(b.getBF16Type(), batch * panel->tokens);
-    lowerer.tokenWeights = buffer(panel->element, batch * panel->tokens);
-  }
-
   if (foundLocalBuf) {
     int64_t slots =
         foundLocalBuf->getAttrOfType<IntegerAttr>("elements").getInt();
     // Pad stack buffers by odd cache-line multiples to prevent 4 KiB page-offset
-    // memory disambiguation aliasing across localStackBuf, vAddrBuf, and wideAccBuf.
+    // memory disambiguation aliasing with the wide accumulator.
     int64_t paddedScoreCount = batch * slots + ((batch * slots * 4) % 4096 == 0 ? 32 : 0);
     SmallVector<NamedAttribute, 3> scoreAllocAttrs{
         b.getNamedAttr("dtype", TypeAttr::get(b.getF32Type())),
@@ -2794,19 +2494,6 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
     lowerer.localStackBuf =
         makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()}, scoreAllocAttrs)
             ->getResult(0);
-    if (!pv && lowerer.chunkedMode && lowerer.accExtent >= 32 &&
-        lowerer.accExtent % 32 == 0) {
-      int64_t paddedAddrCount = slots + ((slots * 8) % 4096 == 0 ? 24 : 0);
-      SmallVector<NamedAttribute, 3> addrAllocAttrs{
-          b.getNamedAttr("dtype", TypeAttr::get(b.getI64Type())),
-          b.getNamedAttr("count", b.getI64IntegerAttr(paddedAddrCount))};
-      if (windowAttr)
-        addrAllocAttrs.push_back(
-            b.getNamedAttr("role", b.getStringAttr("window_addrs")));
-      lowerer.vAddrBuf =
-          makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()}, addrAllocAttrs)
-              ->getResult(0);
-    }
   }
   if (lowerer.invStride > 0) {
     lowerer.invPrepackBuf =
@@ -2817,7 +2504,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
                     b.getI64IntegerAttr(batch * lowerer.invStride))})
             ->getResult(0);
   }
-  if (lowerer.accStride > 0) {
+  if (lowerer.accStride > 0 && !lowerer.wideAccBuf) {
     lowerer.wideAccBuf =
         makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
                {b.getNamedAttr("dtype", TypeAttr::get(b.getF32Type())),
@@ -3006,9 +2693,6 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
                                              foldTile[1], ownerFn)
                          : lowerer.lowerBlock(srcBody, lanes)))
     return failure();
-  if (pv && !lowerer.emittedValuePanel)
-    return space.emitError(
-        "selected matrix value contraction has no matching replay");
   makeOp(b, loc, "end");
   b.setInsertionPointToEnd(&fnBb);
   if (brg)

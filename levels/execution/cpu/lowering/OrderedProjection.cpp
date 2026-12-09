@@ -1,6 +1,7 @@
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "compilerinfra/Assembly.h"
@@ -9,6 +10,8 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include <numeric>
 
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
@@ -44,6 +47,8 @@ ProjectionOperands readProjectionOperands(Operation &space) {
     if (op->hasAttr("cpu.weight_lanes")) splat = op;
     if (op->hasAttr("cpu.score_panel"))
       matrixScore = dyn_cast<vector::ContractionOp>(op);
+    if (op->hasAttr("cpu.value_matrix"))
+      result.valueContract = dyn_cast<vector::ContractionOp>(op);
   });
   if (!k || !score || (!matrixScore && !q))
     return result;
@@ -51,6 +56,14 @@ ProjectionOperands readProjectionOperands(Operation &space) {
                              : mlir::cast<MemRefType>(q->getOperand(0).getType()).getElementType();
   result.scores = OrderedDotPanel{score, q, k, shape[1], shape[0], element};
   auto valueShape = space.getAttrOfType<DenseI64ArrayAttr>("cpu.value_shape");
+  if (valueShape && valueShape.size() == 2 && result.valueContract) {
+    auto read = result.valueContract.getRhs().getDefiningOp<vector::TransferReadOp>();
+    if (read)
+      result.values = OrderedValuePanel{result.valueContract, read,
+          valueShape[1], shape[0], valueShape[0], {},
+          space.hasAttr("cpu.separate_projection"), nullptr};
+    return result;
+  }
   if (valueShape && valueShape.size() == 2 && v && update && splat) {
     Value weight = splat->getOperand(0);
     if (!element.isF32()) {
@@ -199,6 +212,225 @@ void materializeMatrixScore(const OrderedDotPanel &panel, int64_t batch) {
   panel.dot->erase();
 }
 
+// Keep the scalar replay and its rounded weights in the loop. The value
+// contraction consumes exactly the active prefix recorded by that loop.
+void materializeValueReplay(Operation &space, const OrderedValuePanel &panel,
+                            const RowMachine &machine, int64_t batch) {
+  auto engine = panel.add->getAttrOfType<StringAttr>("cpu.pv_engine");
+  if (!engine && (!space.hasAttr("cpu.batch_score_window") || panel.separate ||
+                  panel.columns < 64 || panel.columns % 32 || batch < 4))
+    return;
+  if (!planWideOwnerTile(space.getParentOfType<func::FuncOp>(), space, batch))
+    return;
+  SmallVector<NamedAttribute> math;
+  for (StringRef name : {"fastmath", "denormal-fp-math", "denormal-fp-math-f32"})
+    if (auto attr = panel.add->getAttr(name))
+      math.emplace_back(StringAttr::get(space.getContext(), name), attr);
+  auto replay = mlir::cast<scf::ForOp>(panel.add->getParentOp());
+  auto loc = replay.getLoc();
+  auto &body = space.getRegion(0).front();
+  OpBuilder b(&body.front());
+  auto local = [&](ArrayRef<int64_t> shape, Type type, StringRef role) -> Value {
+    auto storage = MemRefType::get(shape, type);
+    auto buffer = b.create<LocalBuffer>(
+        loc, storage, b.getI64IntegerAttr(storage.getNumElements()),
+        TypeAttr::get(type), b.getStringAttr(role));
+    buffer->setAttr("cpu.group_once", b.getUnitAttr());
+    return buffer;
+  };
+  auto view = panel.read->getOperand(0);
+  auto plane = panel.read->getOperands().drop_front().drop_back();
+  SmallVector<Value> outer(plane.begin(), plane.end());
+  auto viewType = mlir::cast<MemRefType>(view.getType());
+  Type element = viewType.getElementType();
+  int64_t pitch = llvm::alignTo(panel.columns, 16) +
+                  (panel.columns % 32 == 0 ? 16 : 0);
+  int64_t capacity = panel.tokens;
+  if (!engine)
+    capacity = std::min(capacity,
+        space.getAttrOfType<IntegerAttr>("cpu.batch_score_window").getInt());
+  Value weights = local({capacity, batch}, element, "token_weights");
+  Value output = local({batch, pitch}, b.getF32Type(), "value_panel");
+  auto index = [&](int64_t n) -> Value {
+    return b.create<arith::ConstantIndexOp>(loc, n);
+  };
+  auto number = [&](Type type) -> Value {
+    return b.create<arith::ConstantOp>(loc, type, b.getZeroAttr(type));
+  };
+  b.setInsertionPoint(panel.add);
+  Value lane = b.create<OwnerLane>(loc, b.getIndexType());
+  Value rounded = panel.weightSplat->getOperand(0);
+  if (!element.isF32())
+    rounded = rounded.getDefiningOp<arith::ExtFOp>().getIn();
+  b.create<BufferStore>(loc, rounded, weights,
+                        ValueRange{replay.getInductionVar(), lane});
+
+  // The fold no longer carries a numerator. Retain the scalar results and
+  // replace the old member result with a read from the explicit tile.
+  auto *yield = replay.getBody()->getTerminator();
+  yield->eraseOperand(yield->getNumOperands() - 1);
+  SmallVector<Operation *> dead{panel.add};
+  while (!dead.empty()) {
+    auto *op = dead.pop_back_val();
+    for (Value operand : op->getOperands())
+      if (auto *producer = operand.getDefiningOp();
+          producer && producer->getBlock() == replay.getBody() &&
+          operand.hasOneUse() &&
+          (isMemoryEffectFree(producer) || producer == panel.read))
+        dead.push_back(producer);
+    op->erase();
+  }
+  b.setInsertionPoint(replay);
+  auto scalar = b.create<scf::ForOp>(loc, replay.getLowerBound(),
+      replay.getUpperBound(), replay.getStep(), replay.getInitArgs().drop_back());
+  scalar->setAttrs(replay->getAttrs());
+  scalar->setAttr("cpu.value_replay", b.getUnitAttr());
+  auto &oldBody = *replay.getBody();
+  oldBody.eraseArgument(oldBody.getNumArguments() - 1);
+  scalar.getRegion().takeBody(replay.getRegion());
+  for (auto [old, replacement] :
+       llvm::zip_equal(replay.getResults().drop_back(), scalar.getResults()))
+    old.replaceAllUsesWith(replacement);
+
+  auto group = b.create<scf::ExecuteRegionOp>(loc, TypeRange{});
+  group->setAttr("cpu.group_once", b.getUnitAttr());
+  auto &tile = group.getRegion().emplaceBlock();
+  b.setInsertionPointToStart(&tile);
+  Value zero = index(0), span = scalar.getUpperBound();
+  auto rowType = VectorType::get({panel.columns}, b.getF32Type());
+  auto emitVectorReplay = [&] {
+    int64_t lanes = std::gcd(panel.columns, machine.ownerVectorLanes);
+    int64_t width = std::min<int64_t>(panel.columns, 2 * lanes);
+    if (auto geometry = space.getAttrOfType<DictionaryAttr>("cpu.vector_panel")) {
+      int64_t choice = geometry.getAs<IntegerAttr>("value_width").getInt();
+      if (choice > 0 && choice % lanes == 0 && panel.columns % choice == 0)
+        width = choice;
+    }
+    int64_t live = std::max<int64_t>(1, machine.ownerRegisters - 8);
+    // Keep a complete short row live when the owner group uses the full
+    // register width. The remaining registers are for weights and values.
+    if (batch == lanes && live >= 4 * (panel.columns / lanes))
+      width = panel.columns;
+    int64_t strips = width / lanes;
+    int64_t rows = std::max<int64_t>(1, std::min<int64_t>(8, live / strips));
+    auto vec = VectorType::get({lanes}, b.getF32Type());
+    Value one = index(1), end = index(panel.columns), step = index(width);
+    Value inputZero = number(element), initial = number(vec);
+    auto input = vec.clone(element);
+    for (int64_t first = 0; first < batch; first += rows) {
+      int64_t count = std::min(rows, batch - first);
+      auto columns = b.create<scf::ForOp>(loc, zero, end, step);
+      OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPoint(columns.getBody()->getTerminator());
+      SmallVector<Value> offsets{columns.getInductionVar()};
+      for (int64_t c = 1; c < strips; ++c)
+        offsets.push_back(b.create<arith::AddIOp>(loc, offsets.front(), index(c * lanes)));
+      SmallVector<Value> init(count * strips, initial);
+      auto reduce = b.create<scf::ForOp>(loc, zero, span, one, init,
+          [&](OpBuilder &nested, Location at, Value token, ValueRange carry) {
+            OpBuilder::InsertionGuard insertion(b);
+            b.setInsertionPoint(nested.getInsertionBlock(), nested.getInsertionPoint());
+            SmallVector<Value> values;
+            SmallVector<Value> coords(outer);
+            coords.append({token, zero});
+            for (Value column : offsets) {
+              coords.back() = column;
+              Value value = b.create<vector::TransferReadOp>(
+                  at, input, view, coords, inputZero, ArrayRef<bool>{true});
+              if (!element.isF32())
+                value = b.create<arith::ExtFOp>(at, vec, value);
+              values.push_back(value);
+            }
+            SmallVector<Value> next;
+            for (int64_t row = first; row < first + count; ++row) {
+              Value weight = b.create<BufferLoad>(
+                  at, element, weights, ValueRange{token, index(row)});
+              if (!element.isF32())
+                weight = b.create<arith::ExtFOp>(at, b.getF32Type(), weight);
+              Value broadcast = b.create<vector::BroadcastOp>(at, vec, weight);
+              for (Value value : values) {
+                Value product = b.create<arith::MulFOp>(at, value, broadcast);
+                auto sum = b.create<arith::AddFOp>(at, carry[next.size()], product);
+                for (auto attr : math)
+                  sum->setAttr(attr.getName(), attr.getValue());
+                next.push_back(sum);
+              }
+            }
+            b.create<scf::YieldOp>(at, next);
+          });
+      for (int64_t row = 0; row < count; ++row)
+        for (auto [strip, column] : llvm::enumerate(offsets))
+          b.create<vector::TransferWriteOp>(loc, reduce.getResult(row * strips + strip),
+              output, ValueRange{index(first + row), column}, ArrayRef<bool>{true});
+    }
+  };
+  auto emitMatrixReplay = [&] {
+    Value active = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, span, zero);
+    auto guard = b.create<scf::IfOp>(loc, active, true);
+    auto weightType = VectorType::get({panel.tokens, batch}, element);
+    auto valueType = VectorType::get({panel.tokens, panel.columns}, element);
+    auto outType = VectorType::get({batch, panel.columns}, b.getF32Type());
+    b.setInsertionPointToStart(guard.thenBlock());
+    auto mask = [&](VectorType type) -> Value {
+      return b.create<vector::CreateMaskOp>(
+          loc, type.clone(b.getI1Type()), ValueRange{span, index(type.getDimSize(1))});
+    };
+    auto read = [&](VectorType type, Value source, ValueRange indices) -> Value {
+      auto map = AffineMap::getMinorIdentityMap(indices.size(), 2, b.getContext());
+      return b.create<vector::TransferReadOp>(
+          loc, type, source, indices, map, number(element), mask(type),
+          b.getBoolArrayAttr({true, true}));
+    };
+    Value a = read(weightType, weights, ValueRange{zero, zero});
+    outer.append({zero, zero});
+    Value v = read(valueType, view, outer);
+    auto m = b.getAffineDimExpr(0), n = b.getAffineDimExpr(1), k = b.getAffineDimExpr(2);
+    auto map = [&](ArrayRef<AffineExpr> axes) {
+      return AffineMapAttr::get(AffineMap::get(3, 0, axes, b.getContext()));
+    };
+    auto p = vector::IteratorTypeAttr::get(b.getContext(), vector::IteratorType::parallel);
+    auto r = vector::IteratorTypeAttr::get(b.getContext(), vector::IteratorType::reduction);
+    auto contraction = b.create<vector::ContractionOp>(
+        loc, outType, a, v, number(outType),
+        b.getArrayAttr({map({k, m}), map({k, n}), map({m, n})}),
+        b.getArrayAttr({p, p, r}));
+    for (auto attr : math)
+      contraction->setAttr(attr.getName(), attr.getValue());
+    contraction->setAttr("ci.implementation", engine);
+    contraction->setAttr("cpu.value_matrix", b.getUnitAttr());
+    b.create<vector::TransferWriteOp>(loc, contraction, output,
+        ValueRange{zero, zero}, ArrayRef<bool>{true, true});
+    b.setInsertionPointToStart(guard.elseBlock());
+    auto zeroType = VectorType::get({16}, b.getF32Type());
+    Value empty = number(zeroType), step = index(16), limit = index(pitch);
+    b.create<scf::ForOp>(loc, zero, index(batch), index(1), ValueRange{},
+        [&](OpBuilder &nested, Location at, Value row, ValueRange) {
+          nested.create<scf::ForOp>(at, zero, limit, step, ValueRange{},
+              [&](OpBuilder &fill, Location at, Value column, ValueRange) {
+                fill.create<vector::TransferWriteOp>(at, empty, output,
+                    ValueRange{row, column}, ArrayRef<bool>{true});
+                fill.create<scf::YieldOp>(at);
+              });
+          nested.create<scf::YieldOp>(at);
+        });
+    b.setInsertionPointAfter(guard);
+  };
+  if (engine)
+    emitMatrixReplay();
+  else
+    emitVectorReplay();
+  b.create<scf::YieldOp>(loc);
+  b.setInsertionPoint(replay);
+  Value owner = b.create<OwnerLane>(loc, b.getIndexType());
+  auto row = b.create<vector::TransferReadOp>(loc, rowType, output,
+      ValueRange{owner, index(0)}, number(b.getF32Type()), ArrayRef<bool>{true});
+  auto seed = replay.getInitArgs().back().getDefiningOp();
+  auto member = b.create<LaneVectorOp>(loc, replay.getResults().back().getType(),
+      row, seed->getOperand(1), seed->getAttrOfType<IntegerAttr>("axis"));
+  replay.getResults().back().replaceAllUsesWith(member);
+  replay.erase();
+}
+
 void bindProjectionOperands(Operation &space, const CallFacts &facts, int64_t batch) {
   auto axis = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
   if (!axis)
@@ -239,9 +471,11 @@ struct BindOrderedProjections
           bindProjectionOperands(space, *profile.services.get<CallFacts>(), batch.getInt());
         auto projection = readProjectionOperands(space);
         auto *machine = profile.services.get<RowMachine>();
-        if (machine && machine->materializeMatrixScores && projection.scores)
+        if (machine && machine->materializeMatrixScores && projection.scores) {
           materializeMatrixScore(*projection.scores, batch.getInt());
-        else if (!resume)
+          if (projection.values && !projection.valueContract)
+            materializeValueReplay(space, *projection.values, *machine, batch.getInt());
+        } else if (!resume)
           materializeOrderedTiles(space, profile, projection, batch.getInt());
       }
     }

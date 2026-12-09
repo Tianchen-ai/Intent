@@ -13,6 +13,8 @@ struct OwnerPrefix {
 };
 std::optional<OwnerPrefix> readOwnerPrefix(mlir::scf::ForOp);
 void scheduleOwnerPrefixes(mlir::func::FuncOp, mlir::Operation &space);
+bool planWideOwnerTile(mlir::func::FuncOp, mlir::Operation &space,
+                       int64_t batch);
 void addOwnerLoopSchedule(mlir::OpPassManager &,
                           const compilerinfra::TargetProfile &);
 void addOwnerGroupSchedule(mlir::OpPassManager &, int64_t vectorBits);
