@@ -11,6 +11,7 @@ using namespace mlir;
 namespace CI_UNIT_NAMESPACE {
 void registerVectorPatterns(Unit &, DialectGate &);
 void registerControlPatterns(Unit &, DialectGate &);
+void registerEmptySuitePattern(Unit &, DialectGate &);
 void dialect(DialectRegistry &);
 TerminalPrinter mojoMatrixPrinter();
 void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &, int64_t);
@@ -213,6 +214,7 @@ void bind(Unit &u) {
          COMPILERINFRA_SOURCE});
   registerVectorPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerControlPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
+  registerEmptySuitePattern(u, u.boundaries.back().value.gate);
   ExitImplementation exit;
   exit.terminal = mojoMatrixPrinter();
   exit.capabilities = capabilities;

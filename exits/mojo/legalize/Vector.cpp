@@ -324,6 +324,24 @@ struct Conditional : OpConversionPattern<scf::IfOp> {
   }
 };
 
+bool isEmptyMojoSuite(Operation *end) {
+  return !end->getPrevNode() &&
+         isa<MojoIf, MojoForRange, MojoWhile, MojoOwnerFn, MojoRowFn>(end->getParentOp());
+}
+
+struct FillEmptySuite : OpConversionPattern<MojoEnd> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(MojoEnd op, OpAdaptor,
+                                ConversionPatternRewriter &rw) const override {
+    if (!isEmptyMojoSuite(op))
+      return failure();
+    rw.create<MojoPass>(op.getLoc());
+    rw.replaceOpWithNewOp<MojoEnd>(op);
+    return success();
+  }
+};
+
 struct Fma : OpConversionPattern<vector::FMAOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(vector::FMAOp op, OpAdaptor a,
@@ -389,5 +407,19 @@ void registerControlPatterns(compilerinfra::Unit &unit,
         }, true, {},
         [](DialectRegistry &r) { r.insert<RowMojoDialect, scf::SCFDialect>(); }},
        COMPILERINFRA_SOURCE});
+}
+
+void registerEmptySuitePattern(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
+  auto end = MojoEnd::getOperationName().str();
+  gate.dynamicOps.emplace(end, [](Operation *op, const compilerinfra::TargetProfile &) {
+    return !isEmptyMojoSuite(op);
+  });
+  unit.patterns.push_back(
+      {{"empty-suite", "mojo@callable", compilerinfra::PatternKind::Conversion, {end},
+        [](RewritePatternSet &patterns, TypeConverter *types,
+           const compilerinfra::TargetProfile &) {
+          patterns.add<FillEmptySuite>(*types, patterns.getContext());
+        }, true, {},
+        [](DialectRegistry &r) { r.insert<RowMojoDialect>(); }}, COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

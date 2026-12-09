@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from pathlib import Path
 
 import examples
@@ -518,7 +519,18 @@ def test_private_counts_require_full_partitions(backend):
         assert '"block.owner_space"' in partial
         assert "arith.minsi" in partial and "memref.store" in partial
     else:
-        assert node + ".count_keys" in partial
+        # A full partition reduces each bin into a scalar carry. The tail
+        # partition uses all five private bins and clamps its scan at the input end.
+        assert "iter_args" in full and "-> (i32)" in full
+        assert "memref.alloca" not in full and "memref.store" in full
+        assert '"cpu.owner_space"' in partial and "cpu.row_projection = 5" in partial
+        assert re.search(r"memref\.alloca\(\) : memref<5xi32>", partial)
+        assert '"cpu.buffer_store"' in partial and "memref.store" in partial
+        assert '"cpu.count_keys"' not in full and '"cpu.count_keys"' not in partial
+        limit = re.search(r"(%\w+) = arith\.minsi %\w+, (%\w+) : index", partial)
+        assert limit
+        assert f"{limit[2]} = memref.dim %arg0," in partial
+        assert re.search(rf"scf\.for [^\n]+ to {re.escape(limit[1])} step ", partial)
 
 
 @pytest.mark.parametrize("backend", EXITS)

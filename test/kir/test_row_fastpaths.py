@@ -63,19 +63,24 @@ def bucket_updates(
 
 
 CASES = [
-    (norms.fused_add_rms_norm, ("parallel", "sum", "write")),
-    (norms.rms_norm_input_grad, ("parallel", "sum", "write_owner", "write")),
-    (norms.rms_norm_weight_grad, ("parallel", "sum", "write_owner")),
-    (norms.merge_affine_gradients, ("parallel", "sum", "write_owner")),
-    (norms.dropout_norm_forward, ("parallel", "ordinal", "uniform", "sum")),
-    (integer_moments, ("parallel", "welford", "field")),
-    (norms.layer_norm_welford, ("parallel", "welford", "field")),
-    (fast_moments, ("parallel", "welford", "field")),
-    (indexing.cumsum, ("parallel", "scan_sum", "write")),
-    (indexing.aligned_offsets, ("parallel", "scan_sum", "write_offsets")),
-    (indexing.nonzero, ("parallel", "member_index", "scan_sum", "prefix_scatter")),
-    (indexing.merge_counts, ("parallel", "column_sum")),
+    norms.fused_add_rms_norm,
+    norms.rms_norm_input_grad,
+    norms.rms_norm_weight_grad,
+    norms.merge_affine_gradients,
+    norms.dropout_norm_forward,
+    integer_moments,
+    norms.layer_norm_welford,
+    fast_moments,
+    indexing.cumsum,
+    indexing.aligned_offsets,
+    indexing.nonzero,
+    indexing.merge_counts,
 ]
+ROW_OPS = (
+    "parallel", "sum", "write", "write_owner", "ordinal", "uniform",
+    "welford", "field", "scan_sum", "write_offsets", "member_index",
+    "prefix_scatter", "column_sum",
+)
 
 
 def formed(kernel, backend):
@@ -98,15 +103,11 @@ def formed(kernel, backend):
 
 
 @pytest.mark.parametrize("backend", ("triton", "cutile", "weft", "mojo", "bangc"))
-@pytest.mark.parametrize("kernel,ops", [pytest.param(k, ops, id=k.name) for k, ops in CASES])
-def test_row_collective(kernel, ops, backend):
+@pytest.mark.parametrize("kernel", CASES, ids=lambda k: k.name)
+def test_row_collective(kernel, backend):
     stage, ir = formed(kernel, backend)
-    if stage == "block":
-        assert '"block.owner_space"' in ir
-        assert all(f'"block.{op}"' not in ir for op in ops)
-        return
-    for op in ops:
-        assert f'"{stage}.{op}"' in ir
+    assert f'"{stage}.owner_space"' in ir
+    assert all(f'"{stage}.{op}"' not in ir for op in ROW_OPS)
 
 
 @pytest.mark.parametrize("backend", ["triton", "cutile", "bangc"])
