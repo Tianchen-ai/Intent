@@ -72,6 +72,22 @@ int64_t stripWidth(scf::ForOp loop, const RowMachine &machine,
   // A normalized strip's live values must fit the target's vector file.
   // Narrow strips reduce pressure when several owners share the task.
   int64_t width = native;
+  if (loop.getNumRegionIterArgs() == 0 &&
+      machine.narrowOwnerVectorLanes > width) {
+    unsigned transferBits = 0;
+    for (Operation &op : body) {
+      if (auto load = dyn_cast<memref::LoadOp>(op);
+          load && varying.contains(load.getResult()))
+        transferBits = std::max(transferBits, elementBits(load.getType()));
+      if (auto store = dyn_cast<memref::StoreOp>(op))
+        transferBits = std::max(transferBits, elementBits(store.getValue().getType()));
+    }
+    // Widening a narrow transfer for arithmetic can use several registers.
+    // Keep the full memory packet when its intermediates fit the register file.
+    if (transferBits && transferBits < widest)
+      width = std::min<int64_t>(machine.narrowOwnerVectorLanes,
+                                machine.vectorBits / transferBits);
+  }
   while (width >= 2 && (std::max(peakLive, 1u) * width + native - 1) /
                              native > machine.ownerRegisters)
     width /= 2;

@@ -1129,9 +1129,14 @@ def test_packed_reduction_simd_fastpath_and_bangc_panel_fold():
             m_ir = cc_m.compile(root_q4, exit="mojo", through="mojo@realized", text=True).decode()
             assert "uses_stack = true" in m_ir
             assert "mojo_row.stack_alloc" in m_ir
-            assert "mojo_row.lane_sum" in m_ir
+            assert re.search(
+                r'"mojo_row.horizontal_reduce"\([^\n]*kind = "add"[^\n]*'
+                r'\(vector<\d+xi32>\) -> i32', m_ir,
+            )
             pkg, _ = cc_m.compile_runtime(root_q4, exit="mojo")
-            assert "unsafe_stack_allocation" in json.loads(pkg)["source"]
+            source = json.loads(pkg)["source"]
+            assert ".reduce_add()" in source
+            assert "unsafe_stack_allocation" in source
 
         adamw_opts = {
             **cpu_opts,
