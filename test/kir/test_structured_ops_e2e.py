@@ -514,6 +514,9 @@ def test_private_counts_require_full_partitions(backend):
         assert 'axes = array<i64: 0>' in partial
         assert "iter_args" in partial and "-> (tensor<5xi32>)" in partial
         assert "arith.cmpi slt" in partial and '"block.slice_write"' in partial
+    elif backend == "bangc":
+        assert '"block.owner_space"' in partial
+        assert "arith.minsi" in partial and "memref.store" in partial
     else:
         assert node + ".count_keys" in partial
 

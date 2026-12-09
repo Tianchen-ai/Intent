@@ -7,6 +7,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -154,8 +155,16 @@ FailureOr<SmallVector<Value>> coordinates(Operation *op, Value view,
     llvm::append_range(indices, owners);
   if (member)
     indices.push_back(member);
-  if (indices.size() == 2 && space.getAxes() == ArrayRef<int64_t>{1})
+  if (auto axes = op->getAttrOfType<DenseI64ArrayAttr>("axes")) {
+    if (indices.size() != 2 || axes.size() != 2 ||
+        (axes.asArrayRef() != ArrayRef<int64_t>{0, 1} &&
+         axes.asArrayRef() != ArrayRef<int64_t>{1, 0}))
+      return failure();
+    if (axes[0] == 1)
+      std::swap(indices.front(), indices.back());
+  } else if (indices.size() == 2 && space.getAxes() == ArrayRef<int64_t>{1}) {
     std::swap(indices.front(), indices.back());
+  }
   return indices;
 }
 
@@ -421,8 +430,9 @@ struct Compare {
 };
 
 struct CountKeys : OpConversionPattern<iblock::Dialect_CountKeys> {
-  CountKeys(TypeConverter &converter, MLIRContext *ctx, const CallFacts &facts)
-      : OpConversionPattern(converter, ctx), facts(facts) {}
+  CountKeys(TypeConverter &converter, MLIRContext *ctx, const CallFacts &facts,
+            const intentdsl::block::OwnerMachine &owner)
+      : OpConversionPattern(converter, ctx), facts(facts), owner(owner) {}
 
   LogicalResult matchAndRewrite(iblock::Dialect_CountKeys op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
@@ -436,6 +446,41 @@ struct CountKeys : OpConversionPattern<iblock::Dialect_CountKeys> {
     if (!extent || *extent < 0)
       return rw.notifyMatchFailure(op, "missing histogram input extent");
     Location loc = op.getLoc();
+    if (owner.residentRegisters <= 0) {
+      Value dimension = rw.create<arith::ConstantIndexOp>(loc, bins);
+      Value stride = rw.create<arith::ConstantIndexOp>(loc, op.getSpan());
+      Value start = rw.create<arith::MulIOp>(loc, adaptor.getOwner(), stride);
+      Value limit = rw.create<arith::ConstantIndexOp>(loc, *extent);
+      Value end = rw.create<arith::MinSIOp>(
+          loc, rw.create<arith::AddIOp>(loc, start, stride), limit);
+      Value step = rw.create<arith::ConstantIndexOp>(loc, 1);
+      Value zero = rw.create<arith::ConstantIntOp>(loc, 0, 32);
+      Value one = rw.create<arith::ConstantIntOp>(loc, 1, 32);
+      auto histogram = generate(
+          rw, loc, cast<RankedTensorType>(op.getCounts().getType()), dimension,
+          [&](OpBuilder &b, Value bin) -> Value {
+            auto count = b.create<scf::ForOp>(
+                loc, start, end, step, zero,
+                [&](OpBuilder &body, Location loc, Value pos, ValueRange iter) {
+                  Value key = body.create<memref::LoadOp>(
+                      loc, adaptor.getSource(), pos);
+                  if (isa<FloatType>(key.getType()))
+                    key = body.create<arith::FPToSIOp>(loc, body.getI32Type(), key);
+                  if (!key.getType().isIndex())
+                    key = body.create<arith::IndexCastOp>(
+                        loc, body.getIndexType(), key);
+                  Value eq = body.create<arith::CmpIOp>(
+                      loc, arith::CmpIPredicate::eq, key, bin);
+                  Value delta = body.create<arith::SelectOp>(loc, eq, one, zero);
+                  body.create<scf::YieldOp>(
+                      loc, body.create<arith::AddIOp>(loc, iter.front(), delta)
+                               .getResult());
+                });
+            return count.getResult(0);
+          });
+      rw.replaceOp(op, histogram);
+      return success();
+    }
     auto counts = RankedTensorType::get({bins}, rw.getI32Type());
     auto indices = counts.clone(rw.getIndexType());
     Value zero = rw.create<arith::ConstantIntOp>(loc, 0, 32);
@@ -482,6 +527,7 @@ struct CountKeys : OpConversionPattern<iblock::Dialect_CountKeys> {
     return success();
   }
   const CallFacts &facts;
+  const intentdsl::block::OwnerMachine &owner;
 };
 
 struct ColumnSum : OpConversionPattern<iblock::Dialect_ColumnSum> {
@@ -1054,7 +1100,8 @@ compilerinfra::DialectGate registerConversion(compilerinfra::Unit &unit,
           patterns.add<FormOwners>(*converter, patterns.getContext(),
                                    *profile.services.get<RowCapacity>());
           patterns.add<CountKeys>(*converter, patterns.getContext(),
-                                  *profile.services.get<CallFacts>());
+                                  *profile.services.get<CallFacts>(),
+                                  *profile.services.get<intentdsl::block::OwnerMachine>());
           patterns.add<Patterns...>(*converter, patterns.getContext());
         }, true, {}, [](DialectRegistry &r) {
           r.insert<arith::ArithDialect, math::MathDialect, memref::MemRefDialect,
