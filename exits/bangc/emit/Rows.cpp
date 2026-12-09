@@ -665,7 +665,9 @@ TerminalPrinter rowPrinter() {
                  return llvm::Error::success();
                }
                if (kind == VecCastKind::I32ToF32) {
-                 c.line("__bang_int322float(" + view.operand(0).str() + "," +
+                 // Neuware bang_device_functions_decls.h specifies nearest-even
+                 // rounding for __bang_int322float_rn, with zero scale here.
+                 c.line("__bang_int322float_rn(" + view.operand(0).str() + "," +
                         view.operand(1).str() + ",(int)(" +
                         view.operand(2).str() + "),0);");
                  return llvm::Error::success();

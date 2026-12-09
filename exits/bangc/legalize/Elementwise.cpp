@@ -96,6 +96,28 @@ struct LocalCastIntrinsic : OpConversionPattern<LocalApplyOp> {
   }
 };
 
+struct LocalI32Add : OpConversionPattern<LocalApplyOp> {
+  using OpConversionPattern<LocalApplyOp>::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    if (!isa_and_nonnull<arith::AddIOp>(singleScalar(op)) ||
+        !op.getFull() || op.getIndexedInputsAttr() || op.getInputDivisorsAttr() ||
+        !elementType(args.getOutput()).isInteger(32) ||
+        !llvm::all_of(args.getInputs(), [](Value v) {
+          return isa<MemRefType>(v.getType()) && elementType(v).isInteger(32);
+        }))
+      return failure();
+    // Neuware bang_device_functions_decls.h, __bang_add(int*, ...).
+    // On mtp_372 CNCC emits fuse.nram.s32 with a plain .add modifier.
+    b.create<VecBinaryOp>(op.getLoc(), args.getOutput(), args.getInputs()[0],
+                          args.getInputs()[1], args.getLanes(),
+                          VecBinaryOpcode::Add);
+    b.eraseOp(op);
+    return success();
+  }
+};
+
 template <typename ScalarOp>
 struct LocalFloatBinary : OpConversionPattern<LocalApplyOp> {
   using OpConversionPattern<LocalApplyOp>::OpConversionPattern;
@@ -591,6 +613,7 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
         {root, arith::ShRSIOp::getOperationName().str(),
          arith::AndIOp::getOperationName().str(),
          arith::SubIOp::getOperationName().str(),
+         arith::AddIOp::getOperationName().str(),
          arith::AddFOp::getOperationName().str(),
          arith::SubFOp::getOperationName().str(),
          arith::MulFOp::getOperationName().str(),
@@ -601,6 +624,7 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
           patterns.add<LocalScalarIntrinsic<arith::ShRSIOp>,
                        LocalScalarIntrinsic<arith::AndIOp>,
                        LocalScalarIntrinsic<arith::SubIOp>,
+                       LocalI32Add,
                        LocalFloatBinary<arith::AddFOp>,
                        LocalFloatBinary<arith::SubFOp>,
                        LocalFloatBinary<arith::MulFOp>,
