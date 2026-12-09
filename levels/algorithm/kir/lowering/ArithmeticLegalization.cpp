@@ -1,4 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "compilerinfra/Proofs.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
@@ -73,6 +74,24 @@ struct ExactArithmetic : PassWrapper<ExactArithmetic, OperationPass<ModuleOp>> {
 
   void runOnOperation() final { rewrite(getOperation(), target); }
   static void rewrite(ModuleOp module, MathTarget target) {
+    DenseSet<Operation *> nonnegativeQuotients;
+    if (target == MathTarget::Weft || target == MathTarget::Mojo) {
+      std::optional<compilerinfra::IntegerRangeContext> ranges;
+      module.walk([&](arith::FloorDivSIOp div) {
+        if (!div.getType().isIndex())
+          return;
+        APInt divisor;
+        if (!matchPattern(div.getRhs(), m_ConstantInt(&divisor)) ||
+            !divisor.isStrictlyPositive() ||
+            provenNonnegativeScalar(div.getLhs()))
+          return;
+        if (!ranges)
+          ranges.emplace(module);
+        auto range = ranges->query(div.getLhs());
+        if (range && !range->smin().isNegative())
+          nonnegativeQuotients.insert(div);
+      });
+    }
     module.walk([&](Operation *op) {
       OpBuilder b(op);
       Location l = op->getLoc();
@@ -161,12 +180,10 @@ struct ExactArithmetic : PassWrapper<ExactArithmetic, OperationPass<ModuleOp>> {
           return;
         if (!isa<arith::CeilDivSIOp>(op) &&
             (target == MathTarget::Weft || target == MathTarget::Mojo) &&
-            provenNonnegativeScalar(x) &&
+            (provenNonnegativeScalar(x) || nonnegativeQuotients.contains(op)) &&
             matchPattern(y, m_ConstantInt(&divisor)) &&
             divisor.isStrictlyPositive()) {
-          if (target == MathTarget::Weft) {
-            result = b.create<arith::DivSIOp>(l, x, y);
-          } else if (isa<arith::RemSIOp>(op)) {
+          if (isa<arith::RemSIOp>(op)) {
             result = b.create<arith::RemUIOp>(l, x, y);
           } else {
             result = b.create<arith::DivUIOp>(l, x, y);

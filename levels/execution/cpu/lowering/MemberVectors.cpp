@@ -3,6 +3,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/structured/shared/analysis/ReorderableReduction.h"
+#include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/structured/shared/ir/OwnerStrip.h"
 #include "llvm/ADT/bit.h"
 #include "mlir/Analysis/SliceAnalysis.h"
@@ -94,6 +95,15 @@ Lane addressLane(Operation &op, const StripPlan &plan) {
       mode(1) == Lane::Uniform)
     return Lane::Ramp;
   return Lane::Varying;
+}
+
+bool isWidthMultiple(func::FuncOp fn, Value value, int64_t width) {
+  if (auto n = staticCpuIndexVal(fn, value))
+    return *n % width == 0;
+  if (auto mul = value.getDefiningOp<arith::MulIOp>())
+    return isWidthMultiple(fn, mul.getLhs(), width) ||
+           isWidthMultiple(fn, mul.getRhs(), width);
+  return false;
 }
 
 bool scalarElementwise(Operation &op) {
@@ -264,9 +274,12 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
   }
 
   plan.lanes[loop.getInductionVar()] = Lane::Ramp;
-  DenseSet<Value> alignedNonnegativeRamps;
+  DenseSet<Value> alignedRamps;
+  DenseSet<Value> nonnegativeRamps;
+  std::optional<compilerinfra::IntegerRangeContext> ranges;
   if (*lo % width == 0)
-    alignedNonnegativeRamps.insert(loop.getInductionVar());
+    alignedRamps.insert(loop.getInductionVar());
+  nonnegativeRamps.insert(loop.getInductionVar());
   SmallVector<Access> accesses;
   bool hasTransfer = false;
   bool hasWrite = false;
@@ -336,16 +349,35 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
     if (isa<arith::ConstantOp>(op))
       continue;
     Lane lane = addressLane(op, plan);
+    if (lane == Lane::Ramp && isa<arith::AddIOp>(op)) {
+      auto x = op.getOperand(0), y = op.getOperand(1);
+      if (plan.lane(y) == Lane::Ramp)
+        std::swap(x, y);
+      if (alignedRamps.contains(x) && isWidthMultiple(fn, y, width))
+        alignedRamps.insert(op.getResult(0));
+    }
     // A partition boundary aligned to the strip leaves the quotient uniform
     // and the remainder a ramp (e.g. the packed bytes in a quantized dot).
     if (isa<arith::DivUIOp, arith::DivSIOp, arith::FloorDivSIOp,
             arith::RemUIOp, arith::RemSIOp>(op) &&
-        alignedNonnegativeRamps.contains(op.getOperand(0))) {
+        alignedRamps.contains(op.getOperand(0))) {
       auto divisor = staticCpuIndexVal(fn, op.getOperand(1));
-      if (divisor && *divisor > 0 && *divisor % width == 0) {
+      Value numerator = op.getOperand(0);
+      bool nonnegative = nonnegativeRamps.contains(numerator);
+      bool unsignedOp = isa<arith::DivUIOp, arith::RemUIOp>(op);
+      if (divisor && *divisor > 0 && *divisor % width == 0 &&
+          !unsignedOp && !nonnegative) {
+        if (!ranges)
+          ranges.emplace(fn);
+        auto range = ranges->query(numerator);
+        nonnegative = range && !range->smin().isNegative();
+      }
+      if (divisor && *divisor > 0 && *divisor % width == 0 &&
+          (unsignedOp || nonnegative)) {
         if (isa<arith::RemUIOp, arith::RemSIOp>(op)) {
           lane = Lane::Ramp;
-          alignedNonnegativeRamps.insert(op.getResult(0));
+          alignedRamps.insert(op.getResult(0));
+          nonnegativeRamps.insert(op.getResult(0));
         } else {
           lane = Lane::Uniform;
         }
