@@ -114,8 +114,6 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
       !llvm::hasSingleElement(op.getRegion(0)))
     return fn.emitError("expected one independent owner region");
   auto &body = op.getRegion(0).front();
-  bool registerSlices = dialect == "block" || dialect == "triton_src" ||
-                        dialect == "ct_src";
   auto axes = op.getAttrOfType<DenseI64ArrayAttr>("axes");
   if (!axes || axes.size() != op.getNumOperands() ||
       body.getNumArguments() != op.getNumOperands() || body.empty() ||
@@ -296,11 +294,11 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
              (*entry(sa->first)->getArray("dims"))[sa->second] ==
                  (*entry(sb->first)->getArray("dims"))[sb->second];
     };
-    // A static axis constant indexes the logical payload of a block slice.
-    bool axisConstant = registerSlices && isa<arith::CmpIOp>(child) &&
+    // cmpi checks the literal mask's type against the logical lane payload.
+    bool axisConstant = isa<arith::CmpIOp>(child) &&
                         isa_and_nonnull<arith::ConstantOp>(
                             child->getOperand(1).getDefiningOp()) &&
-                        isa<RankedTensorType>(child->getOperand(1).getType());
+                        memberAxis(child->getOperand(0)).has_value();
     if (ns == "arith" && child->getNumOperands() == 2 && !axisConstant &&
         !sameDomain(child->getOperand(0), child->getOperand(1))) {
       child->emitError("member arithmetic requires identical logical axes");
@@ -351,8 +349,7 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
               cast<MemRefType>(base.getType()).getElementType())
         return WalkResult::interrupt();
       auto direction = entry(base)->getString("direction");
-      bool inoutSlice = registerSlices && direction == "InOut" &&
-                        t.hasStaticShape();
+      bool inoutSlice = direction == "InOut" && t.hasStaticShape();
       if (kind == "slice_write" || inoutSlice) {
         if (kind == "slice_write" && direction != "Out" && !inoutSlice)
           return WalkResult::interrupt();
@@ -427,7 +424,24 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         child->emitError("InOut read crosses output owner");
         return WalkResult::interrupt();
       }
-    } else if (registerSlices && isa<tensor::ExtractOp, tensor::InsertOp>(child)) {
+    } else if (auto generator = dyn_cast<tensor::GenerateOp>(child)) {
+      // A generator computes owner-local SSA data. Captured reads are
+      // checked above, and evaluating each element must not repeat writes.
+      auto effects = getEffectsRecursively(generator);
+      if (generator.getType().getRank() != 1 || !effects ||
+          !llvm::all_of(*effects, [](const auto &effect) {
+            return isa<MemoryEffects::Read>(effect.getEffect());
+          }))
+        return generator.emitOpError("expected a read-only member generator"),
+               WalkResult::interrupt();
+    } else if (isa<tensor::YieldOp>(child) &&
+               isa<tensor::GenerateOp>(child->getParentOp())) {
+      // Tensor's generate verifier checks the yielded element type.
+      return WalkResult::advance();
+    } else if (isa<tensor::ExtractOp, tensor::InsertOp>(child)) {
+      if (auto extract = dyn_cast<tensor::ExtractOp>(child);
+          extract && extract.getTensor().getDefiningOp<tensor::GenerateOp>())
+        return WalkResult::advance();
       Value tile = isa<tensor::ExtractOp>(child)
                        ? cast<tensor::ExtractOp>(child).getTensor()
                        : cast<tensor::InsertOp>(child).getDest();
