@@ -294,6 +294,25 @@ struct OrderedLowerer {
     return {v, in.type};
   }
 
+  TaskTerm lowerExp(Operation &op, TaskTerm input) {
+    const bool exp2 = isa<math::Exp2Op>(op);
+    TaskTerm output =
+        exp2 && isRvv
+            ? unaryOp("exp", bin("mul", input, lit("0.693147182", "f32"), input.type))
+            : unaryOp(exp2 ? "exp2" : "exp", input);
+    if (!getElementTypeOrSelf(op.getResult(0).getType()).isF32() ||
+        !compilerinfra::allowsOutputSubnormalFlush(&op))
+      return output;
+    // The exponent can round up to the smallest normal at the midpoint
+    // between that value and the greatest subnormal.
+    auto cutoff = lit(exp2 ? "-126.0" : "-87.33654022216796875", "f32");
+    StringRef type(input.type);
+    auto mask = type.starts_with("!weft_kernel.value<")
+                    ? ("!weft_kernel.value<i1," + type.split(',').second).str()
+                    : "i1";
+    return sel(cmp("lt", input, cutoff, mask), lit("0.0", "f32"), output, output.type);
+  }
+
   TaskTerm reduceOp(TaskTerm in, StringRef kind, int64_t axis,
                     StringRef outTy) {
     Value v = makeOp(b, loc, "task_reduce", {in.v}, {b.getIndexType()},
@@ -723,7 +742,7 @@ struct OrderedLowerer {
       } else if (isa<arith::ExtFOp, arith::TruncFOp>(op)) {
         term = castOp(val(0), type);
       } else if (isa<math::ExpOp, math::Exp2Op>(op)) {
-        term = unaryOp(intentdsl::kir::weftMathKind(op->getName().getStringRef()), val(0));
+        term = lowerExp(*op, val(0));
       } else {
         auto kind = llvm::TypeSwitch<Operation *, StringRef>(op)
                         .Case<arith::AddFOp, arith::AddIOp>([](auto) { return "add"; })
@@ -1687,16 +1706,8 @@ struct OrderedLowerer {
                                     : scalarType(op.getResult(0).getType());
             res = sel(cT, tT, fT, dstTy);
           }
-        } else if (name == "math.exp2" && isRvv) {
-          TaskTerm in = val(0);
-          TaskTerm scaled =
-              bin("mul", in, lit("0.693147182", "f32"), in.type);
-          Value v =
-              makeOp(b, loc, "task_unary", {scaled.v}, {b.getIndexType()},
-                     {b.getNamedAttr("kind", b.getStringAttr("exp")),
-                      b.getNamedAttr("val_type", b.getStringAttr(in.type))})
-                  ->getResult(0);
-          res = {v, in.type};
+        } else if (isa<math::ExpOp, math::Exp2Op>(op)) {
+          res = lowerExp(op, val(0));
         } else if (isa<arith::NegFOp>(op)) {
           res = unaryOp("neg", val(0));
         } else if (auto k = intentdsl::kir::weftMathKind(name);

@@ -899,16 +899,24 @@ def test_weft_online_contraction_variants():
             with base.derive({"exits": {"weft": {"options": options}}}) as cc:
                 root = I.canonical_ir(program)
                 ir = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
+                if program in (examples.alibi_attention, examples.attention_unscaled_max):
+                    realized = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
             # Runtime post-subtraction scaling uses the original two passes
             # when the scale cannot keep the running maximum a stable origin.
             online = ir.split("\n        } else {", 1)[0] if exponent == "math.exp " else ir
             assert online.count("vector.reduction <add>") == 1
             assert online.count(exponent) == 2  # score weights and carry rescale
             assert "cpu.buffer_store" not in online
+            assert "cpu.local_buffer" not in online
             if exponent == "math.exp2 ":
                 assert '"denormal-fp-math" = "preserve-sign"' in online
             else:
                 assert "arith.cmpf ogt" in online and "arith.cmpf olt" in online
+                assert not any(float(n) == pytest.approx(-87.33654)
+                               for n in re.findall(r"value = ([-+0-9.eE]+) : f32", realized))
+            if program is examples.alibi_attention:
+                assert 'kind = "exp2"' in realized
+                assert 'value = -1.260000e+02 : f32' in realized
             if program is examples.sliding_window_attention:
                 assert "arith.cmpi sle" in online and "arith.cmpi sgt" in online
 

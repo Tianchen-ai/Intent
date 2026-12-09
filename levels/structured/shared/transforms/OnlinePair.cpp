@@ -634,9 +634,13 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
             delta = rw.create<arith::MulFOp>(
                 loc, delta, broadcast(lanes, rw, loc, exp.scale, delta.getType()),
                 exp.mulFlags);
-          if (isa<math::Exp2Op>(exp.op))
-            return rw.create<math::Exp2Op>(loc, delta, expFlags);
-          return rw.create<math::ExpOp>(loc, delta, expFlags);
+          Value weight = isa<math::Exp2Op>(exp.op)
+                             ? rw.create<math::Exp2Op>(loc, delta, expFlags).getResult()
+                             : rw.create<math::ExpOp>(loc, delta, expFlags).getResult();
+          if (lanes.scalarWeights)
+            if (auto mode = exp.op->getAttr("denormal-fp-math"))
+              weight.getDefiningOp()->setAttr("denormal-fp-math", mode);
+          return weight;
         });
 
     map.map(peakResult, origin);
