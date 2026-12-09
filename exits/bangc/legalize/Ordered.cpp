@@ -923,6 +923,7 @@ struct OrderedLowerer {
     SmallVector<Value, 4> rowCacheOuter;
     llvm::DenseMap<Value, Value> env;
     llvm::DenseMap<Operation *, Value> streams;
+    llvm::DenseMap<Value, Value> batchRows;
   };
 
   bool tryEmitVectorStreamLoop(scf::ForOp loop, GeneralState &st) {
@@ -944,7 +945,21 @@ struct OrderedLowerer {
     Operation *redComb =
         isRed ? yieldOp->getOperand(0).getDefiningOp() : nullptr;
 
+    auto localChunk = [&](Value view, Value start) -> Value {
+      if (Value base = st.batchRows.lookup(view))
+        return makeAddr(base, {start}, {cI64(1)}, 1);
+      return {};
+    };
+    llvm::DenseSet<Operation *> placedStores;
+    Value chunkStart;
     auto workSlot = [&](Operation &site, Type elem, bool mask = false) {
+      if (!mask && chunkStart && site.getNumResults() == 1 &&
+          site.getResult(0).getType() == elem && site.getResult(0).hasOneUse())
+        if (auto store = dyn_cast<memref::StoreOp>(*site.getResult(0).user_begin()))
+          if (Value dest = localChunk(store.getMemref(), chunkStart)) {
+            placedStores.insert(store);
+            return dest;
+          }
       auto offsets = site.getAttrOfType<DenseI64ArrayAttr>("dsa.stream_offsets")
                          .asArrayRef();
       return nramPtr(st.vecPool, cI64(mask ? offsets.front() : offsets.back()),
@@ -992,6 +1007,7 @@ struct OrderedLowerer {
     }
     auto emitChunkBody = [&](Value c0, Value curLanes,
                              llvm::DenseMap<Value, Value> &vecEnv) {
+      chunkStart = c0;
       llvm::DenseMap<Value, Value> scEnv = st.env;
       llvm::DenseMap<Value, Value> maskEnv;
       llvm::DenseMap<Value, Value> preWidened;
@@ -1198,6 +1214,10 @@ struct OrderedLowerer {
         if (&bop == redComb || isa<arith::CmpIOp>(bop))
           continue;
         if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
+          if (Value local = localChunk(ld.getMemref(), c0)) {
+            vecEnv[ld.getResult()] = local;
+            continue;
+          }
           if (ld->getAttr("dsa.cached_access") ==
               b.getStringAttr("read_cached_row")) {
             if (ld.getType().isF32()) {
@@ -1221,11 +1241,16 @@ struct OrderedLowerer {
           continue;
         }
         if (auto stOp = dyn_cast<memref::StoreOp>(bop)) {
+          if (placedStores.contains(stOp))
+            continue;
           Value src = vecEnv.lookup(stOp.getValue());
           sync("compute");
-          memcpy1D(
-              streamChunkGlobalPtr(stOp.getMemref(), stOp.getIndices(), c0),
-              src, curLanes, "NRAM2GDRAM");
+          if (Value local = localChunk(stOp.getMemref(), c0))
+            memcpy1D(local, src, curLanes, "NRAM2NRAM");
+          else
+            memcpy1D(
+                streamChunkGlobalPtr(stOp.getMemref(), stOp.getIndices(), c0),
+                src, curLanes, "NRAM2GDRAM");
           sync("io");
           continue;
         }
@@ -2510,6 +2535,88 @@ struct OrderedLowerer {
         memcpy1D(slabGlobal, st.slabLocal, cI64(slabElems), "NRAM2GDRAM");
       }
     };
+    if (auto plan = intentdsl::dsa::readOwnerBatch(space)) {
+      llvm::DenseMap<Value, Value> staging;
+      for (auto view : plan->views) {
+        auto arg = cast<BlockArgument>(view.value);
+        staging[view.value] =
+            buffer("owner_batch_" + std::to_string(arg.getArgNumber()));
+      }
+      bool pipelined = plan->depth == 2;
+      auto add = [&](Value x, Value y) -> Value {
+        return b.create<arith::AddIOp>(loc, x, y);
+      };
+      auto mul = [&](Value x, int64_t scale) -> Value {
+        return b.create<arith::MulIOp>(loc, x, cI64(scale));
+      };
+      auto beforeEnd = [&](Value job) -> Value {
+        return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, job,
+                                       symGrid);
+      };
+      auto batchLive = [&](Value first) -> Value {
+        Value remaining = b.create<arith::SubIOp>(loc, cI64(owners), first);
+        return b.create<arith::MinSIOp>(loc, remaining, cI64(tile));
+      };
+      auto slot = [&](intentdsl::dsa::OwnerBatch::View view, Value bank,
+                      Value row) -> Value {
+        Value base = staging.lookup(view.value);
+        if (view.invariant && plan->shared)
+          return base;
+        if (view.invariant)
+          return makeAddr(base, {bank}, {cI64(view.width)}, 1);
+        return makeAddr(base, {bank, row},
+                        {cI64(tile * view.width), cI64(view.width)}, 1);
+      };
+      auto transfer = [&](Value job, Value bank, bool output) {
+        Value first = mul(job, tile), rows = batchLive(first);
+        for (auto view : plan->views) {
+          if (view.output != output || (view.invariant && plan->shared))
+            continue;
+          Value local = slot(view, bank, cI64(0));
+          Value global = view.invariant
+                             ? view.value
+                             : makeAddr(view.value, {first}, {cI64(view.width)}, 0);
+          Value count = view.invariant ? cI64(view.width) : mul(rows, view.width);
+          memcpy1D(output ? global : local, output ? local : global, count,
+                   output ? "NRAM2GDRAM" : "GDRAM2NRAM", pipelined);
+        }
+      };
+      ifThen(beforeEnd(symTaskId), [&]() {
+        for (auto view : plan->views)
+          if (view.invariant && plan->shared)
+            memcpy1D(staging.lookup(view.value), view.value, cI64(view.width),
+                     "GDRAM2NRAM", pipelined);
+        if (pipelined)
+          transfer(symTaskId, cI64(0), false);
+        forLoop(symTaskId, symGrid, symTaskDim, [&](Value job) {
+          Value bank = cI64(0);
+          if (pipelined) {
+            Value iteration = b.create<arith::SubIOp>(loc, job, symTaskId);
+            Value step = b.create<arith::DivSIOp>(loc, iteration, symTaskDim);
+            bank = b.create<arith::AndIOp>(loc, step, cI64(1));
+            sync("io");
+            Value next = add(job, symTaskDim);
+            ifThen(beforeEnd(next), [&]() {
+              Value other = b.create<arith::XOrIOp>(loc, bank, cI64(1));
+              transfer(next, other, false);
+            });
+          } else {
+            transfer(job, bank, false);
+            sync("io");
+          }
+          Value first = mul(job, tile);
+          forLoop(cI64(0), batchLive(first), cI64(1), [&](Value row) {
+            for (auto view : plan->views)
+              st.batchRows[view.value] = slot(view, bank, row);
+            emitSingleOwner(add(first, row));
+          });
+          sync("compute");
+          transfer(job, bank, true);
+        });
+        sync("io");
+      });
+      return status;
+    }
     forLoop(symTaskId, symGrid, symTaskDim, [&](Value job) {
       if (privatePlan && privatePlan->lanes > 1) {
         Value first = b.create<arith::MulIOp>(loc, job, cI64(tile));

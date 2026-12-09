@@ -239,7 +239,7 @@ void bind(Unit &u) {
   addParity({"levels/storage/dsa::double-buffered-dma",
              "*",
              ParityStatus::Implemented,
-             {"levels/storage/dsa::supply", "exits/bangc::dma"},
+             {"levels/storage/dsa::ordered-supply", "exits/bangc::dma"},
              "Double-buffered __memcpy_async NRAM/GDRAM input prefetch and writeback overlap"});
   addParity({"levels/storage/dsa::wram-filter-staging",
              "*",

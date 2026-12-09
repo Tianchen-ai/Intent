@@ -294,6 +294,8 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
     auto m = d ? d.getAs<StringAttr>("mode") : StringAttr();
     if (!b || !m)
       return space.emitError("missing supply decision");
+    if (m == "owner-batch")
+      return bindOwnerBatch(fn, p, d, false);
     if (m == "private-rows") {
       auto plan = privateRows(fn, p);
       return success(plan && plan->bytes == b.getInt());
@@ -329,6 +331,14 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
   auto transfers = space.getAttrOfType<StringAttr>("dsa.transfers");
   if (!transfers)
     return space.emitError("missing ordered transfers");
+  if (transfers == "owner-batch") {
+    auto choice = space.getAttrOfType<DictionaryAttr>("dsa.owner_batch");
+    return success(choice && bytes.getInt() == 0 &&
+                   space.getAttrOfType<StringAttr>("dsa.schedule") ==
+                       "participant-stride" &&
+                   succeeded(bindOwnerBatch(fn, p, choice, false)) &&
+                   succeeded(memberStorage(fn, p, 1, false, false)));
+  }
 
   if (transfers == "private-rows") {
     auto plan = privateRows(fn, p);
@@ -403,6 +413,20 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
 
 namespace CI_UNIT_NAMESPACE {
 using namespace intentdsl;
+namespace {
+StructuralCandidate batchCandidate(DictionaryAttr choice, int64_t participants) {
+  int64_t depth = choice.getAs<IntegerAttr>("depth").getInt();
+  int64_t batch = choice.getAs<IntegerAttr>("batch").getInt();
+  std::string topology = depth == 1 ? "direct" : "double-buffer";
+  if (choice.getAs<BoolAttr>("shared").getValue())
+    topology += "-shared";
+  std::string id = topology + "-" + std::to_string(participants);
+  if (batch > 1)
+    id += "-b" + std::to_string(batch);
+  return {id, topology, choice, {"exclusive-owner", "contiguous-batch"}};
+}
+} // namespace
+
 void ownerSupply(Unit &u) {
   DecisionFamily f;
   f.name = "ordered-supply";
@@ -430,6 +454,11 @@ void ownerSupply(Unit &u) {
     auto mode = d ? d.getAs<StringAttr>("mode") : StringAttr();
     if (!b || !mode)
       return llvm::createStringError("missing ordered supply mode");
+    if (mode == "owner-batch") {
+      if (failed(dsa::bindOwnerBatch(fn, p, d, false)))
+        return llvm::createStringError("invalid owner batch working set");
+      return llvm::Error::success();
+    }
     if (mode == "reserved-owner-tickets") {
       auto plan = dsa::ownerTicketBatch(fn, p);
       if (!plan || b.getInt() != plan->bytes)
@@ -474,7 +503,7 @@ void ownerSupply(Unit &u) {
     return llvm::Error::success();
   };
   f.verifyCandidate = [](Operation *, const StructuralCandidate &c,
-                         const TargetProfile &) -> llvm::Error {
+                         const TargetProfile &p) -> llvm::Error {
     auto d = dyn_cast<DictionaryAttr>(c.value);
     if (d && d.contains("library_impl") && c.id == "library-cnnl" &&
         c.topology == "external-library" &&
@@ -482,6 +511,15 @@ void ownerSupply(Unit &u) {
         c.implementations == std::vector<std::string>{
             d.getAs<StringAttr>("library_impl").getValue().str()})
       return llvm::Error::success();
+    if (d && d.getAs<StringAttr>("mode") == "owner-batch" &&
+        d.getAs<IntegerAttr>("depth") && d.getAs<IntegerAttr>("batch") &&
+        d.getAs<BoolAttr>("shared")) {
+      auto expected =
+          batchCandidate(d, p.services.get<dsa::LocalSupply>()->consumers);
+      if (c.id == expected.id && c.topology == expected.topology &&
+          c.preconditions == expected.preconditions && c.implementations.empty())
+        return llvm::Error::success();
+    }
     if (!d || !d.getAs<StringAttr>("mode") ||
         d.getAs<StringAttr>("mode") != c.id || c.topology != c.id ||
         c.preconditions != std::vector<std::string>{"exclusive-owner"})
@@ -507,8 +545,45 @@ void ownerSupply(Unit &u) {
                 b.getNamedAttr("bytes", b.getI64IntegerAttr(bytes))}),
            {"exclusive-owner"}});
     };
-    add("direct", 0);
     auto fn = o->getParentOfType<func::FuncOp>();
+    if (auto plan = dsa::ownerBatchFacts(fn, p)) {
+      auto &caps = *p.services.get<dsa::LocalSupply>();
+      int64_t capacity = std::min(caps.budget, caps.capacity) - plan->workspace;
+      int64_t stepRows = llvm::divideCeil(plan->owners, caps.consumers);
+      for (bool shared : {true, false}) {
+        if (shared && !llvm::any_of(plan->views, [](dsa::OwnerBatch::View view) {
+              return view.invariant;
+            }))
+          continue;
+        plan->shared = shared;
+        for (int depth : {1, 2}) {
+          if (depth == 2 && (!caps.asynchronous || stepRows == 1))
+            continue;
+          plan->depth = depth;
+          plan->batch = 0;
+          int64_t fixed = plan->stagedBytes();
+          plan->batch = 1;
+          int64_t maxBatch = std::min(stepRows,
+              (capacity - fixed) / (plan->stagedBytes() - fixed));
+          auto addBatch = [&](int64_t batch) {
+            plan->batch = batch;
+            auto d = b.getDictionaryAttr(
+                {b.getNamedAttr("mode", b.getStringAttr("owner-batch")),
+                 b.getNamedAttr("batch", b.getI64IntegerAttr(batch)),
+                 b.getNamedAttr("depth", b.getI64IntegerAttr(depth)),
+                 b.getNamedAttr("shared", b.getBoolAttr(shared)),
+                 b.getNamedAttr("bytes", b.getI64IntegerAttr(plan->stagedBytes()))});
+            choices.push_back(batchCandidate(d, caps.consumers));
+          };
+          for (int64_t batch = 1; batch < maxBatch; batch *= 2)
+            addBatch(batch);
+          if (maxBatch > 0)
+            addBatch(maxBatch);
+        }
+      }
+      return choices;
+    }
+    add("direct", 0);
     if (auto library = dsa::planLibrary(fn, p))
       choices.push_back({
           "library-cnnl", "external-library", *library, {"exact-library-abi"},
@@ -555,6 +630,9 @@ void ownerSupply(Unit &u) {
         return llvm::createStringError("invalid ordered storage schedule");
       return llvm::Error::success();
     };
+
+    if (mode == "owner-batch" && failed(dsa::bindOwnerBatch(fn, p, d, true)))
+      return llvm::createStringError("cannot bind owner batch transfers");
 
     if (mode == "segmented-row-gather") {
       if (!dsa::segmentedRowGather(fn, p))

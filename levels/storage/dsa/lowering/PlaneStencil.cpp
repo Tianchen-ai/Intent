@@ -524,7 +524,8 @@ LogicalResult scheduleOwners(func::FuncOp fn,
   if (transfers == "segmented-row-gather" && !segGather)
     return space.emitError("invalid bound owner program");
   std::optional<PlaneStencilPlan> stencilPlan;
-  if (!indexed && !segGather && transfers != "panel-fold" && pack <= 1)
+  if (!indexed && !segGather && transfers != "panel-fold" &&
+      transfers != "owner-batch" && pack <= 1)
     stencilPlan = matchPlaneStencil(fn, profile);
   auto privatePlan = transfers == "private-rows"
                          ? intentdsl::dsa::privateRows(fn, profile)
@@ -540,6 +541,8 @@ LogicalResult scheduleOwners(func::FuncOp fn,
 
   if (privatePlan && privatePlan->lanes > 1)
     launchTile = privatePlan->lanes;
+  if (auto plan = readOwnerBatch(space))
+    launchTile = plan->batch;
   if (transfers == "panel-fold") {
     auto axis = space.getAttrOfType<IntegerAttr>("dsa.panel_axis").getInt();
     auto dim = space.getAttrOfType<DenseI64ArrayAttr>("axes")[axis];

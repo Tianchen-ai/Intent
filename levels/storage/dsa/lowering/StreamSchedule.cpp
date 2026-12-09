@@ -1,4 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
+#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -372,6 +373,162 @@ struct StreamWorkspace {
 };
 } // namespace
 
+int64_t OwnerBatch::stagedBytes() const {
+  int64_t bytes = 0;
+  for (auto view : views) {
+    auto type = cast<MemRefType>(view.value.getType());
+    bytes += view.width * (type.getElementTypeBitWidth() / 8) *
+             (view.invariant ? (shared ? 1 : depth) : batch * depth);
+  }
+  return bytes;
+}
+
+std::optional<OwnerBatch>
+ownerBatchFacts(func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
+  auto *caps = profile.services.get<LocalSupply>();
+  auto &space = fn.front().front();
+  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  if (!caps || caps->alignment <= 0 || caps->consumers <= 0 || !axes ||
+      axes.asArrayRef() != ArrayRef<int64_t>{0})
+    return {};
+  auto &body = space.getRegion(0).front();
+  Value owner = body.getArgument(0);
+  OwnerBatch result;
+  result.owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
+  int64_t limit = std::min(caps->budget, caps->capacity);
+  if (result.owners <= 0)
+    return {};
+  StreamWorkspace workspace;
+  bool writes = false;
+  for (auto &op : body.without_terminator()) {
+    auto loop = dyn_cast<scf::ForOp>(op);
+    if (!loop) {
+      if (op.getNumRegions() || !isMemoryEffectFree(&op) ||
+          llvm::any_of(op.getResultTypes(), [](Type t) {
+            return isa<ShapedType>(t);
+          }))
+        return {};
+      result.scalarWork += !isa<arith::ConstantOp>(op);
+      continue;
+    }
+    SmallVector<Operation *> sites;
+    int64_t width = streamExtent(space, loop);
+    if (!streamLoop(space, loop, *caps, sites))
+      return {};
+    auto check = loop.walk([&](Operation *access) {
+      auto ld = dyn_cast<memref::LoadOp>(access);
+      auto st = dyn_cast<memref::StoreOp>(access);
+      if (!ld && !st)
+        return WalkResult::advance();
+      Value view = ld ? ld.getMemref() : st.getMemref();
+      ValueRange indices = ld ? ld.getIndices() : st.getIndices();
+      auto arg = dyn_cast<BlockArgument>(view);
+      bool invariant = indices.size() == 1;
+      if (access->getBlock() != loop.getBody() || !arg ||
+          arg.getOwner() != &fn.front() ||
+          (invariant ? bool(st) : indices.size() != 2 || indices[0] != owner) ||
+          indices.back() != loop.getInductionVar() ||
+          dimAttr(view, "block.shape", indices.size() - 1) != width ||
+          (!invariant && (dimAttr(view, "block.shape", 0) != result.owners ||
+                          dimAttr(view, "block.strides", 0) != width)))
+        return WalkResult::interrupt();
+      auto prior = llvm::find_if(result.views, [&](const OwnerBatch::View &v) {
+        return v.value == view;
+      });
+      if (prior == result.views.end())
+        result.views.push_back({view, width, invariant, bool(st)});
+      else if (st || prior->output || prior->width != width)
+        return WalkResult::interrupt();
+      writes |= bool(st);
+      return WalkResult::advance();
+    });
+    if (check.wasInterrupted())
+      return {};
+    workspace.include(loop, sites, width);
+    result.vectorWork += width * llvm::count_if(
+        loop.getBody()->without_terminator(), [](Operation &op) {
+          return !isa<memref::LoadOp, memref::StoreOp, arith::ConstantOp>(op);
+        });
+  }
+  if (!writes || !workspace.extent)
+    return {};
+  for (auto out : result.views)
+    if (out.output && llvm::any_of(result.views, [&](OwnerBatch::View other) {
+          return other.value != out.value &&
+                 !block::orderedViewsDisjoint(fn, nullptr, out.value,
+                                              other.value);
+        }))
+      return {};
+  result.workspace = workspace.scalarOffset(workspace.extent) + caps->alignment;
+  if (result.workspace > limit || result.stagedBytes() > limit - result.workspace)
+    return {};
+  return result;
+}
+
+LogicalResult bindOwnerBatch(func::FuncOp fn,
+                             const compilerinfra::TargetProfile &profile,
+                             DictionaryAttr choice, bool install) {
+  auto facts = ownerBatchFacts(fn, profile);
+  auto depth = choice.getAs<IntegerAttr>("depth");
+  auto batch = choice.getAs<IntegerAttr>("batch");
+  auto shared = choice.getAs<BoolAttr>("shared");
+  auto bytes = choice.getAs<IntegerAttr>("bytes");
+  auto *caps = profile.services.get<LocalSupply>();
+  if (!facts || !depth || !batch || !shared || !bytes ||
+      (depth.getInt() != 1 && (depth.getInt() != 2 || !caps->asynchronous)) ||
+      batch.getInt() <= 0 || batch.getInt() > facts->owners ||
+      (shared.getValue() && !llvm::any_of(facts->views, [](OwnerBatch::View v) {
+         return v.invariant;
+       })))
+    return failure();
+  facts->depth = depth.getInt();
+  facts->shared = shared.getValue();
+  facts->batch = 0;
+  int64_t fixed = facts->stagedBytes();
+  facts->batch = 1;
+  int64_t perOwner = facts->stagedBytes() - fixed;
+  int64_t spaceForOwners = std::min(caps->capacity, caps->budget) -
+                           facts->workspace - fixed;
+  if (batch.getInt() > spaceForOwners / perOwner)
+    return failure();
+  facts->batch = batch.getInt();
+  if (facts->stagedBytes() != bytes.getInt() ||
+      facts->workspace + bytes.getInt() > std::min(caps->capacity, caps->budget))
+    return failure();
+  auto &space = fn.front().front();
+  Builder b(fn.getContext());
+  SmallVector<Attribute> views;
+  for (auto view : facts->views)
+    views.push_back(b.getDenseI64ArrayAttr(
+        {cast<BlockArgument>(view.value).getArgNumber(), view.width,
+         view.invariant, view.output}));
+  auto placement = b.getArrayAttr(views);
+  if (install) {
+    space.setAttr("dsa.owner_batch", choice);
+    space.setAttr("dsa.owner_batch_views", placement);
+  }
+  return success(!space.hasAttr("dsa.owner_batch") ||
+                 (space.getAttr("dsa.owner_batch") == choice &&
+                  space.getAttr("dsa.owner_batch_views") == placement));
+}
+
+std::optional<OwnerBatch> readOwnerBatch(Operation &space) {
+  auto fn = space.getParentOfType<func::FuncOp>();
+  auto choice = space.getAttrOfType<DictionaryAttr>("dsa.owner_batch");
+  if (!choice)
+    return {};
+  OwnerBatch result;
+  result.batch = choice.getAs<IntegerAttr>("batch").getInt();
+  result.depth = choice.getAs<IntegerAttr>("depth").getInt();
+  result.shared = choice.getAs<BoolAttr>("shared").getValue();
+  for (auto attr : space.getAttrOfType<ArrayAttr>("dsa.owner_batch_views")) {
+    auto view = cast<DenseI64ArrayAttr>(attr);
+    result.views.push_back(
+        {fn.getArgument(view[0]), view[1], bool(view[2]), bool(view[3])});
+  }
+  return result;
+}
+
 // A staged row can be overwritten by shifted exp only when every later read
 // agrees on the SSA shift and math flags. Bind each read to that producer.
 static LogicalResult
@@ -556,7 +713,8 @@ LogicalResult scheduleStreams(func::FuncOp fn,
   auto defAttr = space.getAttrOfType<IntegerAttr>("dsa.deferred_bytes");
   const int64_t alignment = caps.alignment;
   const int64_t limit = std::min(caps.budget, caps.capacity);
-  if (install && !privateBytes) {
+  auto ownerBatch = readOwnerBatch(space);
+  if (install && !privateBytes && !ownerBatch) {
     separateStreamTails(space, caps);
     int64_t reserved = llvm::alignTo(memberBytes, alignment) +
                        llvm::alignTo(slabBytes, alignment);
@@ -605,7 +763,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
     auto loop = cast<scf::ForOp>(op);
     workspace.include(loop, sites, streamExtent(space, loop));
   }
-  int64_t usedNram = privateBytes;
+  int64_t usedNram = privateBytes + (ownerBatch ? ownerBatch->stagedBytes() : 0);
   if (needsReduce)
     usedNram += 256;
   usedNram += llvm::alignTo(memberBytes, alignment);
@@ -651,7 +809,8 @@ LogicalResult scheduleStreams(func::FuncOp fn,
 
     // Identify hot multi-pass contiguous "In" row view to stage once in NRAM.
     if (auto abiParsed = llvm::json::parse(
-            fn->getAttrOfType<StringAttr>("kir.abi").getValue())) {
+            fn->getAttrOfType<StringAttr>("kir.abi").getValue());
+        !ownerBatch && abiParsed) {
       if (auto *abiArr = abiParsed->getAsArray()) {
         struct CandRow {
           Value view;
@@ -764,7 +923,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
           }
         }
       }
-    } else {
+    } else if (!abiParsed) {
       llvm::consumeError(abiParsed.takeError());
     }
 

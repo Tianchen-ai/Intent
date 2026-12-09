@@ -18,6 +18,24 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp, bool assign,
 mlir::LogicalResult scheduleStreams(mlir::func::FuncOp,
                                     const compilerinfra::TargetProfile &,
                                     int64_t privateBytes, bool install);
+struct OwnerBatch {
+  struct View {
+    mlir::Value value;
+    int64_t width;
+    bool invariant, output;
+  };
+  llvm::SmallVector<View> views;
+  int64_t owners = 0, vectorWork = 0, scalarWork = 0, workspace = 0;
+  int64_t batch = 1, depth = 1;
+  bool shared = false;
+  int64_t stagedBytes() const;
+};
+std::optional<OwnerBatch>
+ownerBatchFacts(mlir::func::FuncOp, const compilerinfra::TargetProfile &);
+mlir::LogicalResult bindOwnerBatch(mlir::func::FuncOp,
+                                   const compilerinfra::TargetProfile &,
+                                   mlir::DictionaryAttr, bool install);
+std::optional<OwnerBatch> readOwnerBatch(mlir::Operation &space);
 bool ownerValueDependsOn(mlir::Value v, mlir::Value target);
 
 struct PrivateRows {

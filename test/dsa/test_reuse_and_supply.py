@@ -76,7 +76,7 @@ def test_mlu370_supply_cost_prefers_single_step_batch_over_multi_step_double_buf
             ev["details"]
             for ev in report["events"]
             if ev.get("action") == "candidate"
-            and ev.get("family") == "levels/storage/dsa::supply"
+            and ev.get("family") == "levels/storage/dsa::ordered-supply"
             and ev["details"].get("selected")
             and not ev["details"].get("eliminated")
         ]

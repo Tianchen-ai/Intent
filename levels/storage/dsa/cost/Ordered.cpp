@@ -4,6 +4,87 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 namespace CI_UNIT_NAMESPACE {
+namespace {
+compilerinfra::CostEstimate
+costOwnerBatch(mlir::func::FuncOp fn, mlir::DictionaryAttr choice,
+               compilerinfra::CostContext &ctx) {
+  using namespace compilerinfra;
+  using namespace mlir;
+  using intentdsl::quantity;
+  auto plan = *intentdsl::dsa::ownerBatchFacts(fn, ctx.target);
+  auto &caps = *ctx.target.services.get<intentdsl::dsa::LocalSupply>();
+  plan.batch = choice.getAs<IntegerAttr>("batch").getInt();
+  plan.depth = choice.getAs<IntegerAttr>("depth").getInt();
+  plan.shared = choice.getAs<BoolAttr>("shared").getValue();
+  int64_t groups = llvm::divideCeil(plan.owners, plan.batch);
+  int64_t active = std::min(groups, caps.consumers);
+  int64_t steps = llvm::divideCeil(groups, active);
+  int64_t busyRows = (steps - 1) * plan.batch +
+      std::min(plan.batch, plan.owners - (steps - 1) * active * plan.batch);
+  double inBytes = 0, outBytes = 0, invariantBytes = 0;
+  int inRequests = 0, outRequests = 0, invariantRequests = 0;
+  for (auto view : plan.views) {
+    auto ty = cast<MemRefType>(view.value.getType());
+    double size = view.width * (ty.getElementTypeBitWidth() / 8);
+    if (view.output) {
+      outBytes += size;
+      ++outRequests;
+    } else if (view.invariant) {
+      invariantBytes += size;
+      ++invariantRequests;
+    } else {
+      inBytes += size;
+      ++inRequests;
+    }
+  }
+  auto launch = quantity(ctx, "launch", "ns");
+  auto sync = quantity(ctx, "sync", "ns");
+  auto vector = quantity(ctx, "compute", "lane/ns");
+  auto inBw = quantity(ctx, "dma_in_bw", "B/ns");
+  auto outBw = quantity(ctx, "dma_out_bw", "B/ns");
+  auto inLatency = quantity(ctx, "dma_in_latency", "ns");
+  auto outLatency = quantity(ctx, "dma_out_latency", "ns");
+  auto inWait = quantity(ctx, "dma_in_sync_latency", "ns");
+  auto outWait = quantity(ctx, "dma_out_sync_latency", "ns");
+  CostEstimate result;
+  result.scope = "full_call";
+  result.bottleneck = "owner DMA/compute";
+  RowPrediction prediction;
+  prediction.terms["steps"] = {double(steps), "count"};
+  prediction.terms["working_set"] = {
+      double(plan.workspace + plan.stagedBytes()), "B"};
+  if (launch && sync && vector && inBw && outBw && inLatency &&
+      outLatency && inWait && outWait) {
+    double fetch = *inWait + inBytes * busyRows / *inBw +
+                   steps * inRequests * *inLatency;
+    fetch += (steps - 1) * *inWait;
+    double drain = outBytes * busyRows / *outBw +
+                   steps * (*outWait + outRequests * *outLatency);
+    double invariant = invariantBytes / *inBw + invariantRequests * *inLatency;
+    double prologue = plan.shared ? invariant : 0;
+    if (!plan.shared)
+      fetch += invariant * steps;
+    // Vector instructions operate across the strip. Scalar SSA between strips
+    // and the reduction result each execute once per owner.
+    double compute = busyRows * (plan.vectorWork / *vector + plan.scalarWork);
+    double overlap = plan.depth == 2
+        ? (steps - 1) * std::min((fetch + drain) / steps, compute / steps)
+        : 0;
+    double wait = plan.depth == 2 ? steps * *sync : 0;
+    prediction.terms["shared_prologue"] = {prologue, "ns"};
+    prediction.terms["overlapped"] = {overlap, "ns"};
+    prediction.terms["fetch"] = {fetch, "ns"};
+    prediction.terms["writeback"] = {drain, "ns"};
+    prediction.terms["compute"] = {compute, "ns"};
+    prediction.terms["wait"] = {wait, "ns"};
+    result.timeNs = *launch + prologue + fetch + drain + compute - overlap + wait;
+    prediction.timeNs = result.timeNs;
+  }
+  result.rows["0"] = std::move(prediction);
+  return result;
+}
+} // namespace
+
 void ownerSupplyCost(compilerinfra::Unit &u) {
   using namespace compilerinfra;
   u.costModels.push_back(
@@ -15,6 +96,8 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
           auto *supply = ctx.target.services.get<intentdsl::dsa::LocalSupply>();
           if (decision.contains("library_impl"))
             return ctx.local(supply->ownerLibraryEstimator);
+          if (decision.getAs<mlir::StringAttr>("mode") == "owner-batch")
+            return costOwnerBatch(fn, decision, ctx);
           auto b = decision.getAs<mlir::IntegerAttr>("bytes").getInt();
           int reads = 0, writes = 0, slices = 0;
           int64_t foldSteps = 1;

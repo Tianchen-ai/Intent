@@ -180,6 +180,12 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     b.extent("vector_scratch_offset", pool[1]);
     b.extent("vector_scalar_offset", pool[2]);
   }
+  if (auto plan = readOwnerBatch(s))
+    for (auto view : plan->views)
+      b.privateBuffer("owner_batch_" + std::to_string(argNumber(view.value)),
+                      element(view.value),
+                      view.width * (view.invariant ? 1 : plan->batch) *
+                          (view.invariant && plan->shared ? 1 : plan->depth));
   if (s.getAttrOfType<StringAttr>("dsa.transfers") == "reserved-owner-tickets") {
     auto plan = ownerTicketBatch(fn, profile);
     if (!plan)
