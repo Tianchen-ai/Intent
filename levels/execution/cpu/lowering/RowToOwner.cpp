@@ -120,6 +120,7 @@ bool lowerSerialTickets(cpu::parallel source, const CallFacts &facts) {
   Value routes = matched.scatter->getOperand(0);
   auto shape = facts.shapeOf(input);
   auto keys = facts.shapeOf(counters);
+  auto bases = facts.shapeOf(offsets);
   if (!shape || shape->size() != 2 || !keys || keys->size() != 1)
     return false;
   auto rows = (*shape)[0].getAsInteger();
@@ -151,6 +152,28 @@ bool lowerSerialTickets(cpu::parallel source, const CallFacts &facts) {
   Value outer = builder.create<arith::ConstantIndexOp>(loc, *rows);
   Value members = builder.create<arith::ConstantIndexOp>(loc, *width);
   Value increment = builder.create<arith::ConstantIntOp>(loc, 1, 32);
+  Value cursors, keyEnd;
+  auto baseCount = bases && bases->size() == 1
+                       ? bases->front().getAsInteger()
+                       : std::nullopt;
+  if (baseCount && *baseCount >= *bins && *rows * *width >= 2 * *bins) {
+    // Combine each expert's offset and initial ticket once. The hot loop
+    // advances one private cursor and uses its old value as the position.
+    auto storage = builder.create<memref::AllocaOp>(
+        loc, MemRefType::get({*bins}, builder.getI32Type()));
+    storage->setAttr("cpu.task_private", builder.getUnitAttr());
+    cursors = storage;
+    keyEnd = builder.create<arith::ConstantIndexOp>(loc, *bins);
+    builder.create<scf::ForOp>(
+        loc, zero, keyEnd, one, ValueRange{},
+        [&](OpBuilder &b, Location at, Value bin, ValueRange) {
+          Value ticket = b.create<memref::LoadOp>(at, counters, bin);
+          Value offset = b.create<memref::LoadOp>(at, offsets, bin);
+          Value position = b.create<arith::AddIOp>(at, offset, ticket);
+          b.create<memref::StoreOp>(at, position, cursors, bin);
+          b.create<scf::YieldOp>(at);
+        });
+  }
   builder.create<scf::ForOp>(
       loc, zero, outer, one, ValueRange{},
       [&](OpBuilder &b, Location loc, Value row, ValueRange) {
@@ -160,11 +183,15 @@ bool lowerSerialTickets(cpu::parallel source, const CallFacts &facts) {
             [&](OpBuilder &b, Location loc, Value member, ValueRange) {
               Value key = b.create<memref::LoadOp>(loc, input, ValueRange{row, member});
               Value bin = b.create<arith::IndexCastOp>(loc, b.getIndexType(), key);
-              Value ticket = b.create<memref::LoadOp>(loc, counters, bin);
-              Value next = b.create<arith::AddIOp>(loc, ticket, increment);
-              b.create<memref::StoreOp>(loc, next, counters, bin);
-              Value offset = b.create<memref::LoadOp>(loc, offsets, bin);
-              Value position = b.create<arith::AddIOp>(loc, offset, ticket);
+              Value table = cursors ? cursors : counters;
+              Value cursor = b.create<memref::LoadOp>(loc, table, bin);
+              Value next = b.create<arith::AddIOp>(loc, cursor, increment);
+              b.create<memref::StoreOp>(loc, next, table, bin);
+              Value position = cursor;
+              if (!cursors) {
+                Value offset = b.create<memref::LoadOp>(loc, offsets, bin);
+                position = b.create<arith::AddIOp>(loc, offset, cursor);
+              }
               Value dest = b.create<arith::IndexCastOp>(loc, b.getIndexType(), position);
               Value ordinal = b.create<arith::AddIOp>(loc, base, member);
               Value payload = b.create<arith::IndexCastOp>(loc, b.getI32Type(), ordinal);
@@ -173,6 +200,24 @@ bool lowerSerialTickets(cpu::parallel source, const CallFacts &facts) {
             });
         b.create<scf::YieldOp>(loc);
       });
+  if (cursors)
+    builder.create<scf::ForOp>(
+        loc, zero, keyEnd, one, ValueRange{},
+        [&](OpBuilder &b, Location at, Value bin, ValueRange) {
+          Value cursor = b.create<memref::LoadOp>(at, cursors, bin);
+          Value offset = b.create<memref::LoadOp>(at, offsets, bin);
+          Value ticket = b.create<arith::SubIOp>(at, cursor, offset);
+          Value initial = b.create<memref::LoadOp>(at, counters, bin);
+          // At most 8192 tickets can be issued, so the changed bins are
+          // identifiable even if the i32 addition crosses its signed limit.
+          Value changed = b.create<arith::CmpIOp>(
+              at, arith::CmpIPredicate::ne, ticket, initial);
+          auto publish = b.create<scf::IfOp>(at, changed, false);
+          b.create<scf::YieldOp>(at);
+          OpBuilder::InsertionGuard guard(b);
+          b.setInsertionPoint(publish.thenYield());
+          b.create<memref::StoreOp>(at, ticket, counters, bin);
+        });
   builder.create<cpu::end>(loc);
   source.erase();
   return true;
