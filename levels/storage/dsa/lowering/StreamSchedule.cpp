@@ -532,6 +532,7 @@ std::optional<OwnerBatch> readOwnerBatch(Operation &space) {
   if (!choice)
     return {};
   OwnerBatch result;
+  result.owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
   result.batch = choice.getAs<IntegerAttr>("batch").getInt();
   result.depth = choice.getAs<IntegerAttr>("depth").getInt();
   result.shared = choice.getAs<BoolAttr>("shared").getValue();

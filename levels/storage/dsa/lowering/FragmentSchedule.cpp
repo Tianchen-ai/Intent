@@ -64,8 +64,9 @@ bool hasMembers(Operation *op) {
 
 struct Placement {
   func::FuncOp fn;
-  Value members, scratch, scalar, slab;
+  Value members, scratch, scalar, slab, stream, deferred;
   DenseMap<Value, Value> privateRows;
+  DenseMap<Operation *, Value> transferred;
   DenseMap<Operation *, SmallVector<int64_t>> widths;
 
   DenseI64ArrayAttr layout(Value view, StringRef name) const {
@@ -87,6 +88,12 @@ struct Placement {
     auto offsets = op->getAttrOfType<DenseI64ArrayAttr>("dsa.member_offsets");
     auto type = cast<RankedTensorType>(op->getResult(0).getType());
     return slot(b, op->getLoc(), offsets[0], type.getElementType());
+  }
+
+  Value streamRow(OpBuilder &b, Operation *op, int64_t width) const {
+    Location loc = op->getLoc();
+    Value row = asI64(b, loc, cast<scf::ForOp>(op->getParentOp()).getInductionVar());
+    return address(b, loc, transferred.lookup(op), "private", row, number(b, loc, width));
   }
 
   Value external(OpBuilder &b, Location loc, Value view, ValueRange indices,
@@ -128,6 +135,19 @@ struct Slice : PlacedPattern<Access> {
     constexpr bool write = std::is_same_v<Access, OrderedSliceWrite>;
     Location loc = op.getLoc();
     int64_t width = p.width(op), axis = op.getAxis();
+    if constexpr (!write) {
+      if (auto buffer = p.transferred.lookup(op)) {
+        Value row = p.streamRow(b, op, width);
+        if (mode(op) == MemberMode::StreamView) {
+          b.replaceOp(op, row);
+        } else {
+          Value local = p.slot(b, op);
+          b.create<TransferOp>(loc, local, row, number(b, loc, width), false);
+          b.replaceOp(op, local);
+        }
+        return success();
+      }
+    }
     auto global = p.external(b, loc, args.getView(), args.getIndices(), axis);
     int64_t stride = p.layout(op.getView(), "block.strides")[axis];
     Value local;
@@ -190,10 +210,16 @@ struct MapFragment : PlacedPattern<Map> {
                                 ConversionPatternRewriter &b) const override {
     const auto &p = this->placement;
     Location loc = op.getLoc();
-    Value slot = p.slot(b, op);
     auto padded = op->template getAttrOfType<IntegerAttr>("dsa.padded_lanes");
     int64_t width = padded ? padded.getInt() : p.width(op);
     Value lanes = number(b, loc, width);
+    Value slot;
+    if (mode(op) == MemberMode::DeferredReduction) {
+      Value row = asI64(b, loc, op->template getParentOfType<scf::ForOp>().getInductionVar());
+      slot = address(b, loc, p.deferred, "private", row, lanes);
+    } else {
+      slot = p.slot(b, op);
+    }
     SmallVector<Value> inputs(args.getOperands());
     if constexpr (std::is_same_v<Map, arith::MulFOp>) {
       for (auto [i, source] : llvm::enumerate(op->getOperands()))
@@ -221,6 +247,10 @@ struct Sum : PlacedPattern<OrderedLaneSum> {
     auto padded = op->getAttrOfType<IntegerAttr>("dsa.padded_lanes");
     int64_t width = padded ? padded.getInt() : placement.width(op);
     Value lanes = number(b, loc, width);
+    if (mode(op) == MemberMode::DeferredReduction) {
+      b.eraseOp(op);
+      return success();
+    }
     if (mode(op) == MemberMode::ReduceProduct) {
       b.replaceOpWithNewOp<FragmentSumOp>(op, op.getType(), args.getValues(), lanes);
       return success();
@@ -318,7 +348,14 @@ struct LocalAccess : PlacedPattern<Access> {
     Location loc = op.getLoc();
     const auto &p = this->placement;
     Value ptr = args.getMemref(), index;
-    if (Value row = p.privateRows.lookup(op.getMemref())) {
+    if (auto stream = op->template getAttrOfType<StreamAccessAttr>("dsa.stream")) {
+      if (mode(op) == MemberMode::DeferredReduction) {
+        b.eraseOp(op);
+        return success();
+      }
+      ptr = p.transferred.lookup(op);
+      index = asI64(b, loc, args.getIndices()[stream.getAxis()]);
+    } else if (Value row = p.privateRows.lookup(op.getMemref())) {
       ptr = row;
       index = asI64(b, loc, args.getIndices().back());
     } else if (ptr.getType() == pointer(cast<MemRefType>(ptr.getType()).getElementType(),
@@ -342,6 +379,70 @@ struct LocalAccess : PlacedPattern<Access> {
     return success();
   }
 };
+
+// The verified placement supplies each transfer's offset, repeated axis,
+// width, and steps. Only the addresses depend on the current owner.
+void materializeOwnerTransfers(OpBuilder &b, scf::ForOp loop, Placement &p) {
+  OpBuilder::InsertionGuard guard(b);
+  for (Operation &op : loop.getBody()->without_terminator()) {
+    auto plan = op.getAttrOfType<StreamAccessAttr>("dsa.stream");
+    if (!plan)
+      continue;
+    auto write = dyn_cast<memref::StoreOp>(op);
+    Value base;
+    SmallVector<Value> indices;
+    if (auto read = dyn_cast<OrderedSliceRead>(op)) {
+      base = read.getView();
+      llvm::append_range(indices, read.getIndices());
+      indices.insert(indices.begin() + read.getAxis(), Value{});
+    } else if (write) {
+      base = write.getMemref();
+      llvm::append_range(indices, write.getIndices());
+    } else if (auto read = dyn_cast<memref::LoadOp>(op)) {
+      base = read.getMemref();
+      llvm::append_range(indices, read.getIndices());
+    }
+    Location loc = op.getLoc();
+    b.setInsertionPoint(loop);
+    Type element = cast<MemRefType>(base.getType()).getElementType();
+    Value local = b.create<LocalViewOp>(loc, pointer(element, "private"), p.stream,
+                                       number(b, loc, plan.getOffset()));
+    p.transferred[&op] = local;
+    if (write)
+      b.setInsertionPointAfter(loop);
+    if (write && mode(&op) == MemberMode::DeferredReduction) {
+      auto sum = write.getValue().getDefiningOp<OrderedLaneSum>();
+      int64_t width = kir::memberExtent(p.fn, sum.getValues(), "block.shape");
+      Value rows = number(b, loc, plan.getSteps()), cols = number(b, loc, width);
+      Value transpose = address(b, loc, p.deferred, "private",
+          number(b, loc, plan.getSteps() * width), number(b, loc, 1));
+      b.create<FenceOp>(loc, FenceScope::Compute);
+      b.create<TransposePanelOp>(loc, transpose, p.deferred, rows, cols);
+      b.create<ColumnSumOp>(loc, local, transpose, cols, rows);
+      b.create<FenceOp>(loc, FenceScope::Compute);
+    }
+    SmallVector<Value> coords, strides;
+    auto layout = p.layout(base, "block.strides");
+    for (auto [axis, coord] : llvm::enumerate(indices))
+      if (coord && int64_t(axis) != plan.getAxis()) {
+        coords.push_back(asI64(b, loc, coord));
+        strides.push_back(number(b, loc, layout[axis]));
+      }
+    Value global = address(b, loc, base, "external", coords, strides);
+    Value dst = write ? global : local, src = write ? local : global;
+    int64_t width = plan.getWidth(), pitch = layout[plan.getAxis()];
+    auto binding = op.getAttrOfType<DictionaryAttr>("dsa.access_binding");
+    if (binding && binding.contains("linear_stream")) {
+      b.create<TransferOp>(loc, dst, src, number(b, loc, plan.getSteps() * width), false);
+    } else {
+      b.create<StridedTransferOp>(loc, dst, src, number(b, loc, width),
+          number(b, loc, write ? pitch : width), number(b, loc, write ? width : pitch),
+          number(b, loc, plan.getSteps() - 1), false);
+    }
+    if (!write)
+      b.create<FenceOp>(loc, FenceScope::Transfer);
+  }
+}
 
 // The private window schedule contains three ordinary local strip operations
 // per tap. Their target implementations are selected at the callable boundary.
@@ -408,10 +509,10 @@ LogicalResult materializeFragmentOwnerSchedule(
   if ((supply.getValue() != OwnerSupplyMode::Direct &&
        supply.getValue() != OwnerSupplyMode::Slab &&
        supply.getValue() != OwnerSupplyMode::Batch &&
+       supply.getValue() != OwnerSupplyMode::Streamed &&
        supply.getValue() != OwnerSupplyMode::PrivateRows &&
        supply.getValue() != OwnerSupplyMode::Tickets) ||
-      space.hasAttr("dsa.product_tile") ||
-      space.hasAttr("dsa.stream_scratch"))
+      space.hasAttr("dsa.product_tile"))
     return success();
 
   auto group = space.getAttrOfType<DenseI64ArrayAttr>("dsa.key_group");
@@ -458,7 +559,9 @@ LogicalResult materializeFragmentOwnerSchedule(
                                   type.getDimSize(1));
   };
   Placement placement{fn, alloc("members"), alloc("pool_scratch"),
-                      alloc("pool_scratch"), alloc("slab"), DenseMap<Value, Value>{},
+                      alloc("pool_scratch"), alloc("slab"), alloc("streams"),
+                      alloc("deferred"), DenseMap<Value, Value>{},
+                      DenseMap<Operation *, Value>{},
                       DenseMap<Operation *, SmallVector<int64_t>>{}};
   Value keyBuffer, matching, counts, bases, reserved;
   if (filter) {
@@ -747,6 +850,8 @@ LogicalResult materializeFragmentOwnerSchedule(
   for (scf::ForOp strip : strips)
     if (failed(materializeStreamStrip(strip, stream, b)))
       return failure();
+  if (placement.stream)
+    schedule.walk([&](scf::ForOp loop) { materializeOwnerTransfers(b, loop, placement); });
 
   // Keep the logical extents from the tensor SSA before rewriting loop
   // arguments into views of the placed carry buffers.
@@ -770,10 +875,10 @@ LogicalResult materializeFragmentOwnerSchedule(
   ConversionTarget target(*fn.getContext());
   target.markUnknownOpDynamicallyLegal([](Operation *op) { return !hasMembers(op); });
   target.addDynamicallyLegalOp<memref::LoadOp>([&](memref::LoadOp op) {
-    return !placement.isLocal(op.getMemref());
+    return !placement.isLocal(op.getMemref()) && !placement.transferred.contains(op);
   });
   target.addDynamicallyLegalOp<memref::StoreOp>([&](memref::StoreOp op) {
-    return !placement.isLocal(op.getMemref());
+    return !placement.isLocal(op.getMemref()) && !placement.transferred.contains(op);
   });
   RewritePatternSet patterns(fn.getContext());
   patterns.add<Slice<OrderedSliceRead>, Slice<OrderedSliceWrite>, Splat, Sum, Extract,

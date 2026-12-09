@@ -52,7 +52,12 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
     }
     if (intentdsl::kir::orderedOwners(f)) {
       if (phase == 2) {
-        if (failed(lowerOrderedToCallable(getOperation(), target)))
+        if (!f.front().front().hasAttr("dsa.product_tile")) {
+          f.emitOpError("expected a materialized DSA owner schedule");
+          signalPassFailure();
+          return;
+        }
+        if (failed(lowerProductTileToCallable(getOperation(), target)))
           signalPassFailure();
         return;
       }
