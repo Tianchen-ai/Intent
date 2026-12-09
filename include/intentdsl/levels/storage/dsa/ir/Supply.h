@@ -21,24 +21,6 @@ struct LocalSupply {
   int64_t iterationsPerDispatch = 0;
   int64_t divisionGroupRows = 1;
 };
-mlir::DictionaryAttr keyPanel(mlir::func::FuncOp,
-                              const compilerinfra::TargetProfile &,
-                              mlir::DictionaryAttr);
-int64_t tailScratchPerColumn(mlir::Operation &, const LocalSupply &);
-mlir::LogicalResult bindRowTransfers(mlir::func::FuncOp, const CallFacts &,
-                                     bool install);
-mlir::LogicalResult rowSweeps(mlir::func::FuncOp, const intentdsl::CallFacts &,
-                              bool install);
-mlir::LogicalResult rowSchedule(mlir::func::FuncOp,
-                                const compilerinfra::TargetProfile &,
-                                bool install);
-bool projectsConsecutiveRows(mlir::Operation *access, unsigned maskIndex);
-bool projectsTransposed2D(mlir::Operation *op);
-struct TemporaryLayout {
-  llvm::DenseMap<mlir::Operation *, int64_t> offsets;
-  int64_t peak = 0;
-};
-TemporaryLayout placeTemporaries(mlir::Block &calculations);
 mlir::LogicalResult verifyProgram(mlir::ModuleOp,
                                   const compilerinfra::TargetProfile &,
                                   bool supplied);

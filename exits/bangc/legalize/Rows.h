@@ -27,8 +27,7 @@ void stampScfCarryIds(mlir::ModuleOp);
 int64_t nextScfCarryId(mlir::Operation &);
 void stampScfCarryId(mlir::Operation &, int64_t);
 mlir::LogicalResult verifyScfCarryIds(mlir::ModuleOp);
-mlir::LogicalResult lowerRowsToCallable(mlir::ModuleOp,
-                                        const compilerinfra::TargetProfile &);
+mlir::LogicalResult lowerLibraryToCallable(mlir::ModuleOp);
 mlir::LogicalResult verifyCallableRows(mlir::ModuleOp,
                                        const compilerinfra::TargetProfile &);
 mlir::LogicalResult lowerMatrixToCallable(mlir::ModuleOp,

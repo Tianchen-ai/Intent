@@ -162,13 +162,14 @@ struct Call {
 
 std::optional<Call> matchCall(Operation &store) {
   Value out = store.getOperand(0), v = store.getOperand(4);
-  if (projectsTransposed2D(&store)) {
+  auto axes = store.getAttrOfType<DenseI64ArrayAttr>("block.member_axes");
+  if (cast<MemRefType>(out.getType()).getRank() == 2 && axes &&
+      axes.asArrayRef() == ArrayRef<int64_t>({1, 0})) {
     if (def(v, "block.load"))
       if (Value x = load(v, 2))
         return Call{"transpose", {x, out}};
     return {};
   }
-  auto axes = store.getAttrOfType<DenseI64ArrayAttr>("block.member_axes");
   if (axes && axes.asArrayRef() != ArrayRef<int64_t>({0, 1}))
     return {};
   if (auto *gather = def(v, "block.indexed_tile_read"))

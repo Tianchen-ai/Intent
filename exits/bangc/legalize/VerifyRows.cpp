@@ -274,14 +274,14 @@ LogicalResult verifyCallableRows(ModuleOp m, const TargetProfile &profile) {
           fn->getAttrOfType<DenseI64ArrayAttr>("block.guard"), profile))
     return fn.emitError() << llvm::toString(std::move(err));
   auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
-  bool isLibRow = layout && layout.contains("library_impl");
-  if (!layout || !layout.getAs<ArrayAttr>("rows") ||
+  if (!layout || !layout.contains("library_impl") ||
+      !layout.getAs<ArrayAttr>("rows") ||
       layout.getAs<ArrayAttr>("rows").empty() ||
       fn->getAttrOfType<StringAttr>("bangc.space") !=
-          (isLibRow ? "external.cnnl" : "private.nram") ||
+          "external.cnnl" ||
       fn->getAttrOfType<StringAttr>("bangc.participant") !=
-          (isLibRow ? "host-queue" : "block"))
-    return fn.emitError("missing private NRAM layout or participant mapping");
+          "host-queue")
+    return fn.emitError("missing CNNL implementation or host queue mapping");
   if (fn.empty() || !llvm::hasSingleElement(fn.getBody()) ||
       fn.front().getOperations().size() != 2)
     return fn.emitError("expected lowered bangc_src.row_program and return");

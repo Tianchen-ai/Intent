@@ -76,8 +76,6 @@
         },
         "levels/storage/dsa::supply": {
           "strategies": [
-            "levels/storage/dsa::double-buffer",
-            "levels/storage/dsa::direct",
             "levels/storage/dsa::library"
           ],
           "realizer": "levels/storage/dsa::stage-transfers"

@@ -16,133 +16,6 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &);
 namespace {
-StringRef primitive(Operation *op, int64_t depth,
-                    const NumericalOptions &numerical) {
-  auto n = op->getName().getStringRef();
-  if (op->hasAttr("dsa.approximate_math")) {
-    if (n == "block.sqrt") return "approximate_sqrt";
-    return allowsInputSubnormalFlush(op) && allowsOutputSubnormalFlush(op)
-               ? "approximate_div" : "guarded_reciprocal";
-  }
-  if (n == "block.exp" &&
-      getElementTypeOrSelf(op->getResult(0).getType()).isF32() &&
-      hasFastMath(op, arith::FastMathFlags::afn, numerical))
-    return "approximate_exp";
-  if(n=="block.segment_size") return "segment_size";
-  if(n=="block.segment_fold"){
-    if (op->hasAttr("dsa.panel_members"))
-      return "feature_panel_sum";
-    return "ordered_members";
-  }
-  if(n=="block.member_load" || n=="block.term")return op->getName().stripDialect();
-  if(n=="block.scan_sum")return "row_inclusive_sum";
-  if(n=="dsa.publish_offsets")return "prefix_endpoints";
-  if(n=="dsa.fill_ranges_at")return "mark_intervals";
-  if(n=="block.atomic_add_at")return "atomic_fetch_add";
-  if(n=="block.index_read_at" || n=="dsa.unique_put")return op->getName().stripDialect();
-  if(n=="dsa.scatter_fragment")return "pack_scatter";
-  if(n=="block.member_tile" || n=="block.ne")return op->getName().stripDialect();
-  if(n=="block.key_counts")return "private_bin_count";
-  if(n=="block.sum_columns")return "vector_sum_columns";
-  if(n=="block.summary_reduce")return "welford_f32";
-  if(n=="block.summary_field" || n=="block.summary_merge" || n=="block.summary_identity" ||
-     n=="dsa.owner_rows" || n=="dsa.owner_read" || n=="dsa.owner_write" || n=="dsa.slab_axis" || n=="dsa.lookup_axis")return op->getName().stripDialect();
-  if(n=="dsa.compute_members"){
-    auto layout=op->getParentOfType<func::FuncOp>()->getAttrOfType<DictionaryAttr>("dsa.layout");
-    if(layout.getAs<BoolAttr>("group_temporaries").getValue())return "packed_pointwise";
-  }
-  if (n == "block.mul" || n == "block.cast") {
-    auto elem = [](Type t) {
-      if (auto s = dyn_cast<ShapedType>(t))
-        return s.getElementType();
-      return t;
-    };
-    if (elem(op->getResult(0).getType()).isBF16())
-      return n == "block.mul" ? "bf16_product" : "bf16_round";
-    if (n == "block.cast" && elem(op->getOperand(0).getType()).isBF16())
-      return "bf16_widen";
-  }
-  if (n == "block.div" &&
-      getElementTypeOrSelf(op->getResult(0).getType()).isF32())
-    return "div_rn";
-  if (n == "dsa.load_shared" || n == "dsa.member_axis" || n == "dsa.window" || n == "dsa.task_groups" || n == "dsa.range" ||
-      n == "dsa.slot_zero" || n == "dsa.next" || n == "dsa.other_slot" ||
-      n == "dsa.issue_if_in_bounds" || n == "dsa.wait_slot" ||
-      n == "dsa.compute_members" || n == "dsa.iterate" || n == "dsa.advance" ||
-      n == "dsa.end" || n == "dsa.complete")
-    return op->getName().stripDialect();
-  if (n == "dsa.phase")
-    return "block_tasks";
-  if (n == "dsa.copy_in") {
-    auto transfer = op->getAttrOfType<StringAttr>("dsa.transfer");
-    if (!transfer)
-      return {};
-    if (transfer == "indexed")
-      return "indexed_dma";
-    if (transfer == "slab")
-      return depth == 2 ? "segmented_slab_read_async" : "segmented_slab_read";
-    if (transfer == "group")
-      return depth==2 ? "group_dma_async" : "group_dma";
-    return depth == 2 ? "dma_async" : "dma";
-  }
-  if (n == "dsa.await")
-    return depth == 2 ? "wait_slot" : "ready";
-  if (n == "dsa.write_back") {
-    auto transfer = op->getAttrOfType<StringAttr>("dsa.transfer");
-    if (!transfer)
-      return {};
-    if (transfer == "slab")
-      return "segmented_slab_write";
-    if (transfer == "transpose")
-      return op->getAttrOfType<BoolAttr>("async").getValue()
-                 ? "transpose_store_async"
-                 : "transpose_store";
-    if (transfer == "group")
-      return op->getAttrOfType<BoolAttr>("async").getValue()
-                 ? "group_store_async" : "group_store";
-    return op->getAttrOfType<BoolAttr>("async").getValue()
-               ? "async_store_extent"
-               : "store_extent";
-  }
-  if (n == "dsa.drain")
-    return "drain_writes";
-  if (n == "dsa.issued" || n == "dsa.yield")
-    return "forward";
-  if (n == "dsa.reduce" || n == "block.combine" || n == "block.identity") {
-    auto alg = op->getAttrOfType<StringAttr>("algebra");
-    if (!alg)
-      return {};
-    if (n == "dsa.reduce")
-      return alg == "sum" ? "row_sum" : alg == "max_num" ? "row_max_num" : "";
-    return alg == "sum" ? "sum" : alg == "max_num" ? "max_num" : "";
-  }
-
-  if (n == "block.maximum") {
-    auto *constant = op->getOperand(1).getDefiningOp();
-    auto zero =
-        constant ? constant->getAttrOfType<FloatAttr>("value") : FloatAttr{};
-    auto tile = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
-    if (tile && tile.getRank() == 2 && tile.getElementType().isF16() && zero &&
-        zero.getType().isF16() && zero.getValue().isPosZero())
-      return "positive_half_or_nan";
-  }
-  if (n == "block.uniform") return "philox4x32_uniform";
-  if (n == "block.linear_index") {
-    auto element=cast<RankedTensorType>(op->getResult(0).getType()).getElementType();
-    if (!element.isInteger(32) && !element.isUnsignedInteger(64)) return {};
-  }
-  if (n == "block.sqrt" || n == "block.linear_index" || n == "block.xor" ||
-      n == "block.and" || n == "block.shl" || n == "block.shr" ||
-      n == "block.gt" || n == "block.select")
-    return op->getName().stripDialect();
-  if (n == "block.constant" || n == "block.maximum")
-    return op->getName().stripDialect();
-  if (n == "block.add" || n == "block.sub" || n == "block.mul" ||
-      n == "block.div" || n == "block.rsqrt" || n == "block.exp" ||
-      n == "block.cast")
-    return op->getName().stripDialect();
-  return {};
-}
 struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Legalize)
   unsigned phase;
@@ -200,86 +73,14 @@ struct Legalize : PassWrapper<Legalize, OperationPass<ModuleOp>> {
                      b.getStringAttr(("cnnl_" + kind.getValue()).str()));
         return;
       }
-      if (failed(lowerRowsToCallable(getOperation(), target)))
+      if (failed(lowerLibraryToCallable(getOperation())))
         signalPassFailure();
       return;
     }
-    if (phase == 0) {
-      f->setAttr("bangc.space", b.getStringAttr("private.nram"));
-      f->setAttr("bangc.participant", b.getStringAttr("block"));
-      return;
-    }
-    if (phase == 2) {
-      if (failed(lowerRowsToCallable(getOperation(), target)))
-        signalPassFailure();
-      return;
-    }
-    auto depth = layout.getAs<IntegerAttr>("depth").getInt();
-    f.walk([&](Operation *o) {
-      if (o->getName().getDialectNamespace() == "func")
-        return;
-      auto p = primitive(o, depth, target.numerical);
-      if (p.empty()) {
-        o->emitError("no typed row microkernel");
-        signalPassFailure();
-        return;
-      }
-      o->setAttr("bangc.primitive", b.getStringAttr(p));
-
-    });
+    f.emitError("expected a matrix, owner, or external CNNL program");
+    signalPassFailure();
   }
 };
-LogicalResult callable(func::FuncOp fn) {
-  auto spec = fn->getAttrOfType<StringAttr>("kir.abi");
-  if (!spec || fn->getAttrOfType<StringAttr>("bangc.entry") != "intent_enqueue")
-    return fn.emitError("missing published queue entry or buffer slots");
-  auto parsed = llvm::json::parse(spec.getValue());
-  if (!parsed) {
-    llvm::consumeError(parsed.takeError());
-    return fn.emitError("invalid argument descriptor");
-  }
-  auto *args = parsed->getAsArray();
-  if (!args || args->size() != fn.getNumArguments())
-    return fn.emitError("native arity differs from author slots");
-  for (auto [value, desc] : llvm::zip(fn.getArguments(), *args)) {
-    auto *slot = desc.getAsObject();
-    auto view = dyn_cast<MemRefType>(value.getType());
-    auto t = view ? view.getElementType() : value.getType();
-    int rank = view ? view.getRank() : 0;
-    if (!slot || !slot->getArray("dims") ||
-        slot->getArray("dims")->size() != unsigned(rank) || rank > 4 ||
-        (!t.isF32() && !t.isF16() && !t.isBF16() && !t.isInteger(32) &&
-         !(view && t.isSignlessInteger(64)) && (view || !t.isUnsignedInteger(64))) ||
-        slot->getString("dtype") != (t.isF16()         ? "f16"
-                                     : t.isBF16()      ? "bf16"
-                                     : t.isInteger(32) ? "i32"
-                                     : t.isSignlessInteger(64) ? "i64"
-                                        : t.isUnsignedInteger(64) ? "u64" : "f32") ||
-        (view ? (slot->getString("direction") != "In" &&
-                 slot->getString("direction") != "Out" &&
-                 slot->getString("direction") != "InOut")
-              : (slot->getString("direction") != "Scalar" ||
-                 (!t.isF32() && !t.isInteger(32) && !t.isUnsignedInteger(64)))))
-      return fn.emitError(
-          "row ABI dtype, extent or direction inconsistent with function");
-  }
-  auto access = fn.walk([&](Operation *o) {
-    bool read = o->getName().getStringRef() == "dsa.copy_in";
-    if (!read && o->getName().getStringRef() != "dsa.write_back")
-      return WalkResult::advance();
-    auto v = dyn_cast<BlockArgument>(o->getOperand(0));
-    if (!v || v.getOwner() != &fn.front() ||
-        ((*args)[v.getArgNumber()].getAsObject()->getString("direction") !=
-             "InOut" &&
-         (*args)[v.getArgNumber()].getAsObject()->getString("direction") !=
-             (read ? "In" : "Out"))) {
-      o->emitError("native transfer conflicts with public slot direction");
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
-  });
-  return success(!access.wasInterrupted());
-}
 LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
   auto funcs = m.getOps<func::FuncOp>();
   if (!llvm::hasSingleElement(funcs))
@@ -317,27 +118,7 @@ LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
     }
     return success();
   }
-  auto depth = layout.getAs<IntegerAttr>("depth").getInt();
-  if (fn->getAttrOfType<StringAttr>("bangc.space") != "private.nram" ||
-      fn->getAttrOfType<StringAttr>("bangc.participant") != "block")
-    return fn.emitError("missing private address or participant mapping");
-  if (stage == 2 && failed(callable(fn)))
-    return failure();
-  if (stage > 0 &&
-      fn.walk([&](Operation *o) {
-          if (o->getName().getDialectNamespace() == "func")
-            return WalkResult::advance();
-          auto k = primitive(o, depth, p.numerical);
-          if (k.empty() ||
-              o->getAttrOfType<StringAttr>("bangc.primitive") != k) {
-            o->emitError(
-                "native primitive differs from transfer or calculation");
-            return WalkResult::interrupt();
-          }
-          return WalkResult::advance();
-        }).wasInterrupted())
-    return failure();
-  return success();
+  return fn.emitError("expected a matrix, owner, or external CNNL program");
 }
 } // namespace
 void dmaCost(Unit &);

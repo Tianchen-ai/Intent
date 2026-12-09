@@ -24,8 +24,6 @@ LogicalResult LocalMemory::bind(func::FuncOp fn, bool install) {
 LogicalResult matrixMemory(LocalMemory &, block::MatrixAccess &);
 LogicalResult ownerMemory(LocalMemory &, func::FuncOp,
                           const compilerinfra::TargetProfile &);
-LogicalResult rowMemory(LocalMemory &, func::FuncOp,
-                        const compilerinfra::TargetProfile &);
 LogicalResult bindLocalMemory(func::FuncOp fn,
                               const compilerinfra::TargetProfile &p,
                               bool install) {
@@ -37,8 +35,10 @@ LogicalResult bindLocalMemory(func::FuncOp fn,
   } else if (kir::orderedOwners(fn)) {
     if (failed(ownerMemory(plan, fn, p)))
       return failure();
-  } else if (failed(rowMemory(plan, fn, p)))
-    return failure();
+  } else if (fn.empty() || fn.front().empty() ||
+             fn.front().front().getName().getStringRef() != "dsa.library_call") {
+    return fn.emitError("expected matrix, owner, or library storage");
+  }
   return plan.bind(fn, install);
 }
 } // namespace intentdsl::dsa
