@@ -341,6 +341,63 @@ struct LocalAccess : PlacedPattern<Access> {
     return success();
   }
 };
+
+// The private window schedule contains three ordinary local strip operations
+// per tap. Their target implementations are selected at the callable boundary.
+void applyStrip(OpBuilder &b, Location loc, Value dst, Value lanes,
+                ValueRange inputs,
+                llvm::function_ref<Value(OpBuilder &, ValueRange)> scalar) {
+  auto apply = b.create<LocalApplyOp>(loc, dst, lanes, lanes, b.getUnitAttr(),
+                                    DenseI64ArrayAttr{}, DenseI64ArrayAttr{},
+                                    Value{}, inputs);
+  OpBuilder::InsertionGuard guard(b);
+  Block *body = b.createBlock(&apply.getBody());
+  SmallVector<Value> args;
+  for (Value input : inputs)
+    args.push_back(body->addArgument(getElementTypeOrSelf(input), loc));
+  b.create<Finish>(loc, scalar(b, args));
+}
+
+void convolvePrivateWindow(OpBuilder &b, Location loc, const PrivateRows &plan,
+                           const Placement &p, Value folded, Value samples,
+                           Value products, Value lanes) {
+  const auto &window = *plan.windowFold;
+  int64_t prefix = window.taps - 1;
+  if (prefix) {
+    Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF16Type()));
+    b.create<LocalFillOp>(loc, samples, number(b, loc, prefix), zero);
+  }
+  b.create<FenceOp>(loc, FenceScope::Compute);
+  Value dst = address(b, loc, samples, "private", number(b, loc, prefix),
+                      number(b, loc, 1));
+  b.create<TransferOp>(loc, dst, p.privateRows.lookup(window.samples), lanes, false);
+  Value zero = b.create<arith::ConstantFloatOp>(loc, APFloat(0.0f), b.getF32Type());
+  b.create<LocalFillOp>(loc, folded, lanes, zero);
+  b.create<scf::ForOp>(
+      loc, b.create<arith::ConstantIndexOp>(loc, 0),
+      b.create<arith::ConstantIndexOp>(loc, window.taps),
+      b.create<arith::ConstantIndexOp>(loc, 1), ValueRange{},
+      [&](OpBuilder &at, Location loc, Value tap, ValueRange) {
+        Value lane = asI64(at, loc, tap);
+        Value row = address(at, loc, samples, "private", lane, number(at, loc, 1));
+        applyStrip(at, loc, products, lanes, row, [&](OpBuilder &scalar, ValueRange args) {
+          return scalar.create<arith::ExtFOp>(loc, scalar.getF32Type(), args[0]);
+        });
+        Value narrow = at.create<LoadElementOp>(
+            loc, at.getF16Type(), p.privateRows.lookup(window.weights), lane);
+        Value weight = at.create<arith::ExtFOp>(loc, at.getF32Type(), narrow);
+        applyStrip(at, loc, products, lanes, ValueRange{products, weight},
+                   [&](OpBuilder &scalar, ValueRange args) {
+          return scalar.create<arith::MulFOp>(loc, args[0], args[1]);
+        });
+        applyStrip(at, loc, folded, lanes, ValueRange{folded, products},
+                   [&](OpBuilder &scalar, ValueRange args) {
+          return scalar.create<arith::AddFOp>(loc, args[0], args[1]);
+        });
+        at.create<scf::YieldOp>(loc);
+      });
+  b.create<FenceOp>(loc, FenceScope::Compute);
+}
 } // namespace
 
 LogicalResult materializeFragmentOwnerSchedule(
@@ -349,6 +406,7 @@ LogicalResult materializeFragmentOwnerSchedule(
   auto supply = space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply");
   if ((supply.getValue() != OwnerSupplyMode::Direct &&
        supply.getValue() != OwnerSupplyMode::Slab &&
+       supply.getValue() != OwnerSupplyMode::PrivateRows &&
        supply.getValue() != OwnerSupplyMode::Tickets) ||
       space.hasAttr("dsa.product_tile") ||
       space.hasAttr("dsa.vector_pool") || space.hasAttr("dsa.stream_scratch"))
@@ -370,6 +428,12 @@ LogicalResult materializeFragmentOwnerSchedule(
     tickets = ownerTicketBatch(fn, profile);
     if (!tickets)
       return space.emitError("missing verified owner tickets");
+  }
+  std::optional<PrivateRows> privateRows;
+  if (supply.getValue() == OwnerSupplyMode::PrivateRows) {
+    privateRows = readPrivateRows(fn);
+    if (!privateRows)
+      return space.emitError("missing placed private owner rows");
   }
   auto launch = space.getAttrOfType<DenseI64ArrayAttr>("dsa.owner_launch");
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
@@ -407,6 +471,25 @@ LogicalResult materializeFragmentOwnerSchedule(
     reserved = alloc("ticket_values");
     counts = alloc("ticket_counts");
     bases = alloc("ticket_bases");
+  }
+  DenseMap<Value, Value> rowValues;
+  Value folded, samples, products, rowScratch;
+  if (privateRows && privateRows->lanes > 1) {
+    for (Value view : privateRows->views)
+      placement.privateRows[view] = alloc(
+          "row_" + std::to_string(cast<BlockArgument>(view).getArgNumber()));
+    if (privateRows->windowFold) {
+      folded = alloc("folded");
+      samples = alloc("samples");
+      products = alloc("products");
+    }
+    if (privateRows->pointwise) {
+      rowScratch = alloc("row_scratch");
+      for (auto [i, v] : llvm::enumerate(privateRows->inputs))
+        rowValues[v] = alloc("input_" + std::to_string(i));
+      for (auto [i, v] : llvm::enumerate(privateRows->temporaries))
+        rowValues[v] = alloc("temporary_" + std::to_string(i));
+    }
   }
   Type i64 = b.getI64Type();
   auto range = b.create<ParticipantRangeOp>(loc, i64, i64, i64, bool(span));
@@ -465,6 +548,71 @@ LogicalResult materializeFragmentOwnerSchedule(
       at.create<TransferOp>(loc, global, placement.slab, elements, false);
     }
   };
+  auto emitPrivateRows = [&](OpBuilder &at, Value job) {
+    IRMapping owner;
+    Value lanes = number(at, loc, privateRows->lanes);
+    auto first = at.create<arith::MulIOp>(loc, asI64(at, loc, job), lanes);
+    ownerCoordinates(at, first, owner);
+    auto copy = [&](Value view, bool write) {
+      SmallVector<Value> coords;
+      for (Value prefix : privateRows->prefixes.lookup(view))
+        coords.push_back(owner.lookup(prefix));
+      Value local = placement.privateRows.lookup(view);
+      Value global = placement.external(at, loc, view, coords);
+      auto width = placement.layout(view, "block.shape").asArrayRef().back();
+      at.create<TransferOp>(loc, write ? global : local, write ? local : global,
+                            number(at, loc, width), false);
+    };
+    for (Value view : privateRows->views)
+      if (!privateRows->writes.contains(view))
+        copy(view, false);
+    if (privateRows->windowFold)
+      convolvePrivateWindow(at, loc, *privateRows, placement, folded, samples,
+                            products, lanes);
+    at.create<scf::ForOp>(
+        loc, at.create<arith::ConstantIndexOp>(loc, 0), asIndex(at, loc, lanes),
+        at.create<arith::ConstantIndexOp>(loc, 1), ValueRange{},
+        [&](OpBuilder &inner, Location loc, Value lane, ValueRange) {
+          owner.map(source.getArguments().back(), lane);
+          Value index = asI64(inner, loc, lane);
+          for (Operation &op : source.without_terminator()) {
+            if (&op == privateRows->pointwise)
+              break;
+            if (privateRows->windowFold && &op == privateRows->windowFold->loop) {
+              auto value = inner.create<LoadElementOp>(
+                  loc, inner.getF32Type(), folded, index);
+              owner.map(op.getResult(0), value);
+            } else {
+              inner.clone(op, owner);
+            }
+          }
+          for (Value input : privateRows->inputs)
+            inner.create<StoreElementOp>(loc, rowValues.lookup(input), index,
+                                          owner.lookup(input));
+          inner.create<scf::YieldOp>(loc);
+        });
+    for (Operation *op = privateRows->pointwise;
+         op && !op->hasTrait<OpTrait::IsTerminator>(); op = op->getNextNode()) {
+      if (auto store = dyn_cast<memref::StoreOp>(op)) {
+        at.create<FenceOp>(loc, FenceScope::Compute);
+        at.create<TransferOp>(loc, placement.privateRows.lookup(store.getMemref()),
+                              rowValues.lookup(store.getValue()), lanes, false);
+      } else if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
+        Value value = at.create<arith::ConstantOp>(loc, constant.getValue());
+        at.create<LocalFillOp>(loc, rowValues.lookup(constant.getResult()), lanes, value);
+      } else {
+        SmallVector<Value> inputs;
+        for (Value operand : op->getOperands())
+          inputs.push_back(rowValues.lookup(operand));
+        emitLocalApply(at, *op, rowValues.lookup(op->getResult(0)), lanes, true,
+                        inputs, {}, rowScratch);
+      }
+    }
+    at.create<FenceOp>(loc, FenceScope::Compute);
+    for (Value view : privateRows->views)
+      if (privateRows->writes.contains(view))
+        copy(view, true);
+  };
   b.create<scf::ForOp>(
       loc, asIndex(b, loc, range.getId()), asIndex(b, loc, range.getLimit()),
       asIndex(b, loc, range.getStride()), ValueRange{},
@@ -504,6 +652,8 @@ LogicalResult materializeFragmentOwnerSchedule(
                 }
                 inner.create<scf::YieldOp>(loc);
               });
+        } else if (!placement.privateRows.empty()) {
+          emitPrivateRows(at, job);
         } else if (launch[1] == 1 && !tickets) {
           emitOwner(at, asI64(at, loc, job));
         } else {

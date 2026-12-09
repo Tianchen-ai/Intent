@@ -235,9 +235,9 @@ private:
   const TargetProfile &profile;
 };
 
-struct LocalBroadcastDiv : OpConversionPattern<LocalApplyOp> {
-  LocalBroadcastDiv(TypeConverter &converter, MLIRContext *context,
-                    const TargetProfile &profile)
+struct LocalDivision : OpConversionPattern<LocalApplyOp> {
+  LocalDivision(TypeConverter &converter, MLIRContext *context,
+                const TargetProfile &profile)
       : OpConversionPattern(converter, context, 2), profile(profile) {}
 
   LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
@@ -245,8 +245,10 @@ struct LocalBroadcastDiv : OpConversionPattern<LocalApplyOp> {
     if (!isa_and_nonnull<arith::DivFOp>(singleScalar(op)))
       return failure();
     Value numer = args.getInputs()[0], denom = args.getInputs()[1];
-    if (!op.getFull() || !args.getScratch() ||
-        !isa<MemRefType>(numer.getType()) || !elementType(numer).isF32())
+    bool numerPanel = isa<MemRefType>(numer.getType());
+    bool denomPanel = isa<MemRefType>(denom.getType());
+    if (!op.getFull() || !args.getScratch() || !(numerPanel || denomPanel) ||
+        !elementType(numer).isF32() || !elementType(denom).isF32())
       return b.notifyMatchFailure(op, "requires a complete f32 strip and scratch");
     auto divisors = op.getInputDivisorsAttr();
     bool grouped = static_cast<bool>(divisors);
@@ -255,14 +257,12 @@ struct LocalBroadcastDiv : OpConversionPattern<LocalApplyOp> {
       auto count = args.getLanes().getDefiningOp<arith::ConstantIntOp>();
       width = divisors[1];
       if (divisors[0] != 1 || width <= 1 || !count ||
-          count.value() % width || !isa<MemRefType>(denom.getType()))
+          count.value() % width || !numerPanel || !denomPanel)
         return b.notifyMatchFailure(op, "requires a fixed number of broadcast rows");
       groupRows = count.value() / width;
-    } else if (!denom.getType().isF32()) {
-      return b.notifyMatchFailure(op, "requires a scalar divisor");
     }
-    StringRef implementation = grouped ? "exits/bangc::ieee-div-rn-vg"
-                                       : "exits/bangc::ieee-div-rn-vs";
+    StringRef mode = grouped ? "vg" : !numerPanel ? "sv" : denomPanel ? "vv" : "vs";
+    auto implementation = ("exits/bangc::ieee-div-rn-" + mode).str();
     if (auto error = profile.checkImplementation(implementation))
       return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
     auto cI64 = [&](int64_t value) -> Value {
@@ -272,7 +272,7 @@ struct LocalBroadcastDiv : OpConversionPattern<LocalApplyOp> {
         op.getLoc(), args.getOutput(), numer, denom, args.getScratch(),
         grouped ? cI64(groupRows) : args.getLive(),
         grouped ? cI64(width) : args.getLanes(),
-        b.getStringAttr(grouped ? "vg" : "vs"));
+        b.getStringAttr(mode));
     div->setAttr("ci.implementation", b.getStringAttr(implementation));
     bindPatternRuntimeSource(b, *op, profile, implementation);
     b.eraseOp(op);
@@ -618,11 +618,11 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
         }},
        COMPILERINFRA_SOURCE});
   u.patterns.push_back(
-      {{"local-broadcast-div", "bangc@callable", PatternKind::Conversion,
+      {{"local-strip-div", "bangc@callable", PatternKind::Conversion,
         {root, arith::DivFOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const TargetProfile &profile) {
-          patterns.add<LocalBroadcastDiv>(*converter, patterns.getContext(), profile);
+          patterns.add<LocalDivision>(*converter, patterns.getContext(), profile);
         }, true, {},
         [](mlir::DialectRegistry &registry) {
           registry.insert<BangcSrcDialect, arith::ArithDialect>();
