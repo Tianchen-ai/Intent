@@ -192,7 +192,11 @@ void ownerCost(Unit &u) {
               double rescale = double(n) * panel->keys * (1. + value->columns);
               e.terms["online_rescale_work"] = {rescale, "FLOP"};
               *e.timeNs += rescale / rateVal;
-              if (rm->vectorBits > 0 && rm->ownerRegisters > 0) {
+              // A downstream row sweep can already place wide carries in
+              // private scratch. Their live width alone does not predict an
+              // extra spill on each iteration.
+              if (!rm->panelRowSweeps && rm->vectorBits > 0 &&
+                  rm->ownerRegisters > 0) {
                 auto lanes = std::max<int64_t>(1, rm->vectorBits / 32);
                 auto carry = batch * llvm::divideCeil(value->columns, lanes);
                 // Reserve two vector operands for the contraction and rescale.
