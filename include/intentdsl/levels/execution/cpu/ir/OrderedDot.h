@@ -22,17 +22,15 @@ inline double vectorScoreBytes(int64_t rows, int64_t tile, int64_t depth,
 }
 
 inline bool acceptsScoreTile(const RowMachine &machine, int64_t tile,
-                             int64_t keys, bool online) {
+                             int64_t keys) {
   if (tile <= 0 || tile > keys)
     return false;
   auto native = machine.orderedDotTokens;
   if (!native)
-    return !online && tile == keys;
+    return tile == keys;
   if (tile % native || !llvm::isPowerOf2_64(tile / native))
     return false;
-  return online ? machine.maxVectorElements && machine.l1CacheBytes > 0 &&
-                      machine.l2CacheBytes > 0 && keys % tile == 0
-                : tile <= 4 * native;
+  return tile <= 4 * native;
 }
 
 struct OrderedDotPanel {

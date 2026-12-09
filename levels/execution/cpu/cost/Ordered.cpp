@@ -1,10 +1,9 @@
+#include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "intentdsl/levels/execution/cpu/cost/PanelLayout.h"
 #include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
-#include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
-#include "intentdsl/levels/execution/cpu/ir/PrefixContraction.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -61,8 +60,11 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
                    int64_t tile) {
   using namespace mlir;
   auto loop = panel.record->getParentOfType<scf::ForOp>();
+  auto guard = loop ? intentdsl::shared::guardedOwnerRange(loop)
+                    : intentdsl::shared::OwnerGuardRange{};
   if (owners <= 0 || owners % batch || !llvm::isPowerOf2_64(tile) ||
-      !llvm::isPowerOf2_64(batch) || !intentdsl::cpu::causalMaximum(loop, owner))
+      !llvm::isPowerOf2_64(batch) || guard.upper.value != owner ||
+      !guard.upper.inclusive || guard.lower.value)
     return panel.keys;
   // Sum ceil(min(j * batch, K) / tile) over complete query batches j.
   // Group equal rounded extents instead of scanning a potentially long axis.
@@ -152,11 +154,10 @@ void ownerCost(Unit &u) {
               cache && cache.contains("score_tile")
                   ? cache.getAs<mlir::IntegerAttr>("score_tile").getInt()
                   : rm->orderedDotTokens;
-          bool prefix = cache && cache.contains("prefix");
           if (panel && shared && rm->orderedDotTokens && cache &&
               cache.contains("window")) {
             auto owner = o->getRegion(0).front().getArgument(shared->axis);
-            keySpan = meanKeySpan(*panel, owner, shared->extent, batch, prefix ? batch : tile);
+            keySpan = meanKeySpan(*panel, owner, shared->extent, batch, tile);
             e.terms["mean_key_span"] = {keySpan, "count"};
           }
           if (panel) {
@@ -186,7 +187,7 @@ void ownerCost(Unit &u) {
             // Reusing both K and V across query panels requires room for
             // both tables and the score/weight streams between contractions.
             if (value && cache && cache.contains("value_width") &&
-                (prefix || !rm->orderedDotTokens) && rm->l2CacheBytes) {
+                !rm->orderedDotTokens && rm->l2CacheBytes) {
               double perEntry = rm->orderedDotTokens
                   ? sizeof(float) + operandBytes + 2 * sizeof(uint8_t)
                   : 2 * (sizeof(float) + operandBytes);
@@ -200,7 +201,7 @@ void ownerCost(Unit &u) {
               // reuse distance exceeds L2. Charge the reload per owner panel.
               if (planeBytes + workspace > rm->l2CacheBytes)
                 *e.timeNs += (double(n) / batch) * planeBytes / bwVal;
-              else if (!prefix || (dot && panel->record == dot->dot))
+              else
                 sharedReadBw = intentdsl::quantity(ctx, "read_1_mid_bw", "B/ns").value_or(bwVal);
             }
             if (shared) {
@@ -219,11 +220,6 @@ void ownerCost(Unit &u) {
               double tileTrips = keySpan == panel->keys
                                      ? std::ceil(keySpan / tokens)
                                      : keySpan / tokens;
-              // Both contractions consume one dynamic prefix per owner group.
-              if (prefix) {
-                tileTrips = 1;
-                e.terms["prefix_contraction_keys"] = {keySpan, "count"};
-              }
               double panels = std::ceil(double(n) / batch) * tileTrips;
               double pack = panels * batch * panel->depth * operandBytes;
               // Each BRGEMM submission pays for its worker context and panel
@@ -235,7 +231,7 @@ void ownerCost(Unit &u) {
               // The streamed implementation prepares each physical B tile.
               // A reusable input in the correct layout avoids this local copy.
               if (rm->orderedDotTokens) {
-                double panelTokens = prefix ? keySpan : tokens;
+                double panelTokens = tokens;
                 double packedElements = panels * panelTokens * panel->depth;
                 double scalarRate = rateVal / (rm->vectorBits / 32);
                 auto packingWork = [&](mlir::Operation *read, bool transpose,
@@ -312,40 +308,6 @@ void ownerCost(Unit &u) {
                       double(batch) * panelTokens *
                           (operandBytes + sizeof(uint8_t)) +
                       valuePanelBytes;
-                  bool online = cache.contains("online");
-                  if (prefix) {
-                    // The same invocation passes a contiguous dynamic score
-                    // matrix directly to max/exp/PV; no per-token-tile replay.
-                    packedBytes = scoreEntries * (sizeof(float) + operandBytes);
-                    gather = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns").value_or(bwVal);
-                    scatter = intentdsl::quantity(ctx, "write_1_private_bw", "B/ns").value_or(bwVal);
-                  }
-                  if (online) {
-                    // The projected QK tile feeds the weight expression in
-                    // the same iteration. Its pointwise rescaling of C walks
-                    // contiguous private storage before BRGEMM reads C.
-                    packedBytes -= 2 * scoreEntries * sizeof(float);
-                    auto read =
-                        intentdsl::quantity(ctx, "read_1_private_bw", "B/ns")
-                            .value_or(bwVal);
-                    auto write =
-                        intentdsl::quantity(ctx, "write_1_private_bw", "B/ns")
-                            .value_or(bwVal);
-                    *e.timeNs += panels * outBytes * (1. / read + 1. / write);
-                    e.terms["rescale_bytes"] = {2 * panels * outBytes, "B"};
-                    double active =
-                        batch * tokens * (sizeof(float) + operandBytes + 2);
-                    double coldBytes = std::max(0., active - rm->l1CacheBytes);
-                    packedBytes += 2 * panels * coldBytes;
-                    // Single-use pointwise chains share one packet loop. The
-                    // FP32 weights feeding both mass and PV still need their
-                    // private payload and validity read/write.
-                    if (batch * tokens > rm->maxVectorElements)
-                      packedBytes +=
-                          2 * scoreEntries * (sizeof(float) + sizeof(uint8_t));
-                    if (batch * cols.getInt() > rm->maxVectorElements)
-                      packedBytes += 2 * panels * outBytes;
-                  }
                   double liveBytes = std::max(scoreLive, valueLive);
                   double spill = std::max(0., liveBytes - rm->ownerStackBytes);
                   e.terms["matrix_spill_bytes"] = {2 * panels * spill, "B"};
@@ -420,7 +382,7 @@ void ownerCost(Unit &u) {
                         : shared->readBytes * .5;
               bytes = (shared->readBytes - savedPerStep) * trip * n /
                           ownersPerLoad +
-                      (cache.contains("online") ? 0. : 8. * trip * n);
+                      8. * trip * n;
             }
             int64_t regCapFloats = (rm->vectorBits >= 512) ? 256 : 128;
             if (together && regCarryFloats * ownersPerLoad > regCapFloats) {
@@ -445,71 +407,6 @@ void ownerCost(Unit &u) {
                              std::max(0., 1. / *strided - 1. / *unit) *
                              workers / activeWorkers;
               }
-            }
-          }
-          if (auto plan = intentdsl::kir::foldProducts(
-                  *o, o->getParentOfType<mlir::func::FuncOp>(), *f)) {
-            auto tile = cache
-                            ? cache.getAs<mlir::DenseI64ArrayAttr>("fold_panel")
-                            : mlir::DenseI64ArrayAttr{};
-            double rows = tile ? tile[0] : 1, keys = tile ? tile[1] : 1;
-            double steps = plan->steps * (plan->rectangular ? 1. : 0.5);
-            double calls = std::ceil(n / rows) * std::ceil(steps / keys);
-            double reductions =
-                plan->products.size() + plan->loop.getNumResults();
-            double edge = tile ? (plan->rectangular
-                                      ? 0.
-                                      : std::min(steps, (rows + keys) * 0.5))
-                               : steps;
-            double panelBytes =
-                n * plan->depth *
-                (2 * (steps - edge) * (1 / rows + 1 / keys) + 2 * edge);
-            double flop = 2 * n * plan->depth * reductions;
-            double width = std::min(rows, keys);
-            double callCost = launchVal;
-            double privateTraffic = 0.;
-            if (tile && rm->maxVectorElements) {
-              // The array lowering exchanges score payloads and validity
-              // between opaque BRGEMMs. Pointwise evaluation and narrowing
-              // revisit the working set once it no longer fits private L1.
-              double live = rows * keys *
-                  (plan->products.size() * (sizeof(float) + 1) +
-                   plan->loop.getNumResults() * (sizeof(uint16_t) + 1));
-              privateTraffic = 2 * calls * std::max(0., live - rm->l1CacheBytes);
-              // The right operand is transposed/packed per rectangle; the
-              // left operand is contiguous along the reduction axis.
-              privateTraffic += calls * keys * plan->depth * 2 * sizeof(uint16_t);
-              width = std::min(width, double(rm->ownerRegisters));
-              callCost = intentdsl::quantity(ctx, "sync", "ns").value_or(launchVal);
-              e.terms["fold_panel_transfer_bytes"] = {privateTraffic, "B"};
-            }
-            e.terms["panel_input_bytes"] = {panelBytes, "B"};
-            e.terms["fringe_steps_per_owner"] = {edge, "count"};
-            e.timeNs =
-                launchVal + (panelBytes + privateTraffic) / bwVal +
-                flop *
-                    (edge +
-                     (steps - edge) / std::max(1., width / 8.)) /
-                    rateVal +
-                (tile ? calls * reductions * callCost / workers : 0);
-            if (tile && tasks > 0 && rm->staticCyclicFoldTasks) {
-              // Contiguous owners share the same read-only row tables.
-              // A new task can run on another worker and has to bring its
-              // reduction operands into private cache again. A whole plane
-              // also gives each task the same triangular iteration count.
-              auto axis = o->getAttrOfType<mlir::DenseI64ArrayAttr>("axes")
-                              .asArrayRef().back();
-              auto plane = (*f->shapeOf(o->getOperands().back()))[axis]
-                               .getAsInteger().value();
-              double bytes = double(plan->depth) * plan->steps *
-                             sizeof(uint16_t) * plan->products.size();
-              double workersPerPlane =
-                  std::min<double>(workers, std::ceil(double(plane) / w));
-              double handoff = double(n) / plane * (workersPerPlane - 1.);
-              double refill = handoff * std::min(bytes, double(rm->l2CacheBytes));
-              e.terms["fold_task_refill_bytes"] = {refill, "B"};
-              *e.timeNs *= waves * workers / tasks;
-              *e.timeNs += refill / bwVal + tasks * callCost / workers;
             }
           }
           return e;

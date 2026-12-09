@@ -21,7 +21,8 @@
         "levels/execution/cpu::carry-storage": true,
         "levels/execution/cpu::owner-canonicalize": true,
         "levels/execution/cpu::ranked-insertion": true,
-        "levels/execution/cpu::tiled-online-contraction": true,
+        "levels/execution/cpu::online-contractions": true,
+        "levels/execution/cpu::ordered-projections": true,
         "levels/execution/cpu::narrow-address": true
       },
       "decisions": {

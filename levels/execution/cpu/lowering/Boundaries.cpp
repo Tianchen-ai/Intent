@@ -17,7 +17,6 @@
 #include "intentdsl/levels/execution/cpu/ir/Pack.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
-#include "intentdsl/levels/execution/cpu/ir/TiledContraction.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -29,6 +28,7 @@ void addOwnerCanonicalizePass(OpPassManager &);
 void addTaskInvariantValuesPass(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
+void addOrderedProjections(OpPassManager &, const TargetProfile &);
 void addOnlineContractions(OpPassManager &, const CallFacts *);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
                          StringRef storage, StringRef taskOp,
@@ -704,6 +704,13 @@ void bind(Unit &u) {
         }},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
+      {{"online-contractions", "cpu@formed",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          intentdsl::cpu::addOnlineContractions(pm, p.services.get<intentdsl::CallFacts>());
+          return llvm::Error::success();
+        }},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
       {{"owner-canonicalize",
         "cpu@buffers",
         [](OpPassManager &pm, const TargetProfile &) {
@@ -746,13 +753,13 @@ void bind(Unit &u) {
         },
         {},
         {u.qualify("narrow-address"),
-         u.qualify("fold-interchange"), u.qualify("tiled-online-contraction")}},
+         u.qualify("fold-interchange"), u.qualify("ordered-projections")}},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
-      {{"tiled-online-contraction",
+      {{"ordered-projections",
         "cpu@vectorized",
         [](OpPassManager &pm, const TargetProfile &p) {
-          intentdsl::cpu::addTiledOnlineContractionPass(pm, p);
+          intentdsl::cpu::addOrderedProjections(pm, p);
           return llvm::Error::success();
         }},
        COMPILERINFRA_SOURCE});
@@ -799,8 +806,6 @@ void bind(Unit &u) {
               }
               pm.addPass(std::make_unique<Construct>(
                   phase == "tasked", p.services.get<intentdsl::CallFacts>()));
-              if (phase == "formed")
-                intentdsl::cpu::addOnlineContractions(pm, p.services.get<intentdsl::CallFacts>());
             } else if (phase == "vectorized") {
               auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
               if (!machine || !machine->legalizeScalars)

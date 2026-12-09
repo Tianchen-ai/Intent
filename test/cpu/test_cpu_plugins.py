@@ -51,7 +51,7 @@ def test_shared_cpu_boundary(layout):
     cpu = switches(layout, "levels/execution/cpu")
     assert {name.rsplit("::", 1)[1] for name in cpu} >= {
         "carry-storage", "narrow-address", "owner-canonicalize",
-        "sparse-rows", "tiled-online-contraction", "weight-exp",
+        "sparse-rows", "online-contractions", "ordered-projections", "weight-exp",
     }
 
 

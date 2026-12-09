@@ -4,13 +4,11 @@
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
-#include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
-#include "intentdsl/levels/execution/cpu/ir/TiledContraction.h"
 #include "intentdsl/levels/execution/cpu/ir/WeightExp.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -1435,7 +1433,6 @@ struct OrderedLowerer {
   LogicalResult
   lowerBlock(Block &srcBb, SmallVectorImpl<IRMapping> &lanes,
              Operation *start = nullptr, Operation *stop = nullptr,
-             const intentdsl::cpu::FoldRemainder *fringe = nullptr,
              bool taskSetup = false) {
     const bool vecActive = batchSimd && lanes.size() == size_t(batch);
     auto begin = start ? start->getIterator() : srcBb.begin();
@@ -1482,7 +1479,7 @@ struct OrderedLowerer {
         continue;
       }
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
-        if (!fringe && lanes.size() > 1 && preferMemberStores(loop)) {
+        if (lanes.size() > 1 && preferMemberStores(loop)) {
           llvm::SetVector<Value> captures;
           getUsedValuesDefinedAbove(loop->getRegions(), captures);
           for (Value value : captures)
@@ -1509,7 +1506,7 @@ struct OrderedLowerer {
         }
         if (dotPanel && dotPanel->dot->getParentOp() == &op)
           emitDotPanel(loop, lanes);
-        if (!fringe && regionIsOwnerUniform(op, lanes)) {
+        if (regionIsOwnerUniform(op, lanes)) {
           bool savedSimd = batchSimd;
           batchSimd = false;
           SmallVector<IRMapping, 1> single{lanes[0]};
@@ -1579,8 +1576,7 @@ struct OrderedLowerer {
           }
           materializeScalarLanes(initOrig, lanes);
           for (size_t l = 0; l < lanes.size(); ++l) {
-            Value init =
-                fringe ? fringe->initial[k] : lanes[l].lookup(initOrig);
+            Value init = lanes[l].lookup(initOrig);
             slots[l].push_back(declSlot(resTy, init, initOrig));
           }
         }
@@ -1589,7 +1585,7 @@ struct OrderedLowerer {
         Operation *candVRead = nullptr;
         unsigned wideReads = 0, wideAdds = 0;
         bool canTileReplay = false;
-        if (space.hasAttr("cpu.tiled_online") && hasWideIter &&
+        if (hasWideIter &&
             (vAddrBuf || valuePanel) && batch >= 2 && accExtent >= 32 &&
             (valuePanel || accExtent % 32 == 0)) {
           auto parentIf = dyn_cast<scf::IfOp>(loop->getParentOp());
@@ -1641,10 +1637,8 @@ struct OrderedLowerer {
         if (hasWideIter && !canTileReplay)
           emitZeroWideAccBuf();
 
-        Value lb =
-            fringe ? fringe->lower : lanes[0].lookup(loop.getLowerBound());
-        Value ub =
-            fringe ? fringe->upper : lanes[0].lookup(loop.getUpperBound());
+        Value lb = lanes[0].lookup(loop.getLowerBound());
+        Value ub = lanes[0].lookup(loop.getUpperBound());
         Value step = lanes[0].lookup(loop.getStep());
         auto *forOp = makeOp(b, loc, "for_range", {lb, ub, step}, {}, {}, 1);
         Block &fBb = forOp->getRegion(0).emplaceBlock();
@@ -2600,208 +2594,6 @@ llvm::Error describeMojoOrderedPackage(func::FuncOp fn, Operation &prog,
   return llvm::Error::success();
 }
 
-namespace {
-LogicalResult emitPackedProductTiles(
-    OrderedLowerer &l, Block &body, SmallVectorImpl<IRMapping> &lanes,
-    intentdsl::cpu::FoldProductsPanelPlan &plan, int64_t T, Operation *fn) {
-  auto &p = plan.base;
-  auto &b = l.b;
-  auto loc = l.loc;
-  int64_t B = l.batch, D = p.depth;
-  Value zero = constIdx(b, loc, 0), tile = constIdx(b, loc, T);
-  auto sum = [&](Value a, Value v) {
-    return b.create<arith::AddIOp>(loc, a, v).getResult();
-  };
-  auto times = [&](Value a, int64_t n) {
-    return b.create<arith::MulIOp>(loc, a, constIdx(b, loc, n)).getResult();
-  };
-  auto range = [&](Value lb, Value ub, int64_t step, auto apply) {
-    auto *op = makeOp(b, loc, "for_range", {lb, ub, constIdx(b, loc, step)}, {},
-                      {}, 1);
-    OpBuilder::InsertionGuard guard(b);
-    auto &bb = op->getRegion(0).emplaceBlock();
-    b.setInsertionPointToStart(&bb);
-    auto result = apply(bb.addArgument(b.getIndexType(), loc));
-    makeOp(b, loc, "end");
-    return result;
-  };
-  auto buf = [&](Type elemTy, int64_t n) {
-    OpBuilder::InsertionGuard guard(b);
-    b.setInsertionPointToStart(&fn->getRegion(0).front());
-    return makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-                  {b.getNamedAttr("dtype", TypeAttr::get(elemTy)),
-                   b.getNamedAttr("count", b.getI64IntegerAttr(n))})
-        ->getResult(0);
-  };
-  auto splat = [&](Value x, int64_t w) {
-    return makeOp(b, loc, "splat_scalar", {x},
-                  {RankedTensorType::get({w}, x.getType())},
-                  {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
-        ->getResult(0);
-  };
-  auto store = [&](Value ptr, Value off, Value v) {
-    makeOp(b, loc, "store_slice", {ptr, off, v});
-  };
-  Value base = lanes.front().lookup(p.owner);
-  auto address = [&](Operation *read, Value row, Value key) {
-    Value view = read->getOperand(0);
-    SmallVector<Value> indices;
-    for (Value v : read->getOperands().drop_front())
-      indices.push_back(v == p.owner ? row
-                        : v == p.loop.getInductionVar()
-                            ? key
-                            : lanes.front().lookup(v));
-    return makeAddr(b, loc, lanes.front().lookup(view), indices,
-                    l.argArray(view, "cpu.strides")
-                        .asArrayRef()
-                        .take_front(indices.size()));
-  };
-  auto ptr = [&](Operation *read, Value row, Value key) {
-    return makeOp(b, loc, "ptr_offset",
-                  {lanes.front().lookup(read->getOperand(0)),
-                   address(read, row, key)},
-                  {b.getIndexType()})
-        ->getResult(0);
-  };
-  auto gemm = [&](Value lhs, Value rhs, Value out, bool update) {
-    auto i64 = [&](StringRef key, int64_t n) {
-      return b.getNamedAttr(key, b.getI64IntegerAttr(n));
-    };
-    Value rc =
-        makeOp(
-            b, loc, "fold_gemm", {l.brgHandle, l.brgScratch, lhs, rhs, out},
-            {b.getI32Type()},
-            {i64("rows", B), i64("cols", update ? D : T),
-             i64("depth", update ? T : D), i64("lda", update ? T : D),
-             i64("ldb", D), i64("add_c", update),
-             b.getNamedAttr(
-                 "ci.implementation",
-                 b.getStringAttr(p.nativeBf16 ? "exits/mojo::bf16-fold-gemm"
-                                              : "exits/mojo::f16-fold-gemm"))})
-            ->getResult(0);
-    makeOp(b, loc, "check_status", {rc});
-  };
-  SmallVector<Value> accum, weights;
-  llvm::MapVector<Value, Value> scores;
-  for (const auto &st : plan.scores)
-    scores[st.productOp->getResult(0)] = buf(b.getF32Type(), B * T);
-  auto zeroVec = splat(
-      b.create<arith::ConstantFloatOp>(loc, APFloat(0.f), b.getF32Type()), 16);
-  for (Value v : p.loop.getInitArgs()) {
-    (void)v;
-    auto out = buf(b.getF32Type(), B * D);
-    accum.push_back(out);
-    weights.push_back(
-        buf(p.nativeBf16 ? Type(b.getBF16Type()) : Type(b.getF16Type()), B * T));
-    (void)range(zero, constIdx(b, loc, B * D), 16, [&](Value j) {
-      store(out, j, zeroVec);
-      return success();
-    });
-  }
-  struct IndexMath : intentdsl::cpu::HostBuilder {
-    OpBuilder &builder;
-    Location where;
-    Value upper(int64_t v) { return index(v); }
-    Value max(Value a, Value b) {
-      return builder.create<arith::MaxSIOp>(where, a, b);
-    }
-    Value clamp(Value a, Value z, int64_t hi) {
-      auto low = max(z, a);
-      return min(index(hi), low);
-    }
-    Value tileProduct(Value a, Value, int64_t n) { return mul(a, index(n)); }
-  } math{{b, loc, "mojo_row"}, b, loc};
-  SmallVector<IRMapping, 1> boundLane;
-  return intentdsl::cpu::lowerFoldProducts(
-      p, B, T, zero, tile, math,
-      [&](int64_t i) {
-        boundLane.assign(1, lanes[0]);
-        boundLane[0].map(p.owner, addIdx(b, loc, base, i));
-      },
-      [&](int64_t, Value limit) -> FailureOr<Value> {
-        for (auto *op : p.boundOps)
-          if (failed(l.lowerBlock(body, boundLane, op, op->getNextNode())))
-            return failure();
-        return boundLane[0].lookup(limit);
-      },
-      [&](Value lo, Value hi) {
-        return range(lo, hi, T, [&](Value t) {
-          for (const auto &st : plan.scores) {
-            Value out = scores.lookup(st.productOp->getResult(0));
-            gemm(ptr(st.ownerRead, base, t), ptr(st.stepRead, base, t), out,
-                 false);
-          }
-          (void)range(zero, constIdx(b, loc, B), 1, [&](Value i) {
-            return range(zero, tile, 16, [&](Value j) {
-              Value off = sum(times(i, T), j);
-              llvm::DenseMap<Value, Value> values;
-              auto weight = [&](auto &self, Value v) -> Value {
-                if (Value x = values.lookup(v))
-                  return x;
-                Value x;
-                auto *op = v.getDefiningOp();
-                auto ty = RankedTensorType::get({16}, v.getType());
-                if (scores.contains(v))
-                  x = l.loadContiguousSlice(scores.lookup(v), off,
-                                            b.getF32Type(), 16);
-                else if (!op)
-                  x = splat(lanes[0].lookup(v), 16);
-                else if (auto c = dyn_cast<arith::ConstantOp>(op))
-                  x = splat(b.clone(*c)->getResult(0), 16);
-                else if (auto ld = dyn_cast<memref::LoadOp>(op)) {
-                  Value addr = address(op, sum(base, i), sum(t, j)),
-                        view = lanes[0].lookup(ld.getMemref());
-                  if (ld.getIndices().back() == p.owner)
-                    x = splat(makeOp(b, loc, "load_scalar", {view, addr},
-                                     {b.getF32Type()})
-                                  ->getResult(0),
-                              16);
-                  else
-                    x = l.loadContiguousSlice(view, addr, b.getF32Type(), 16);
-                } else {
-                  SmallVector<Value> operands;
-                  for (Value v : op->getOperands())
-                    operands.push_back(self(self, v));
-                  OperationState state(loc, op->getName());
-                  state.addOperands(operands);
-                  state.addTypes(ty);
-                  for (auto attr : op->getAttrs())
-                    if (!attr.getName().getValue().starts_with("cpu."))
-                      state.addAttribute(attr.getName(), attr.getValue());
-                  x = b.create(state)->getResult(0);
-                }
-                values[v] = x;
-                return x;
-              };
-              for (auto [n, at] : llvm::enumerate(plan.accumulators))
-                store(weights[n], off, weight(weight, at.weightHalf));
-              return success();
-            });
-          });
-          for (auto [n, at] : llvm::enumerate(plan.accumulators))
-            gemm(weights[n], ptr(at.valueRead, base, t), accum[n], true);
-          return success();
-        });
-      },
-      [&](Value bound) {
-        return range(zero, constIdx(b, loc, B), 1, [&](Value i) {
-          SmallVector<IRMapping, 1> row{lanes[0]};
-          row[0].map(p.owner, sum(base, i));
-          return intentdsl::cpu::emitFoldFringe(
-              p, bound, [&](Value v) { return row[0].lookup(v); },
-              [&](size_t n, Value) {
-                return l.loadContiguousSlice(accum[n], times(i, D),
-                                             b.getF32Type(), D);
-              },
-              [&](Operation *first, Operation *end,
-                  const intentdsl::cpu::FoldRemainder *tail) {
-                return l.lowerBlock(body, row, first, end, tail);
-              });
-        });
-      });
-}
-} // namespace
-
 LogicalResult lowerMojoOrdered(func::FuncOp fn,
                                int64_t vectorBits) {
   auto &task = fn.front().front();
@@ -2819,16 +2611,6 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     batch = bAttr.getInt();
   auto windowAttr = space.getAttrOfType<IntegerAttr>("cpu.batch_score_window");
 
-  bool allowTiledOnline = space.hasAttr("cpu.tiled_online");
-  auto foldTile = allowTiledOnline
-                      ? space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_panel")
-                      : DenseI64ArrayAttr{};
-  auto foldPlan =
-      foldTile ? intentdsl::cpu::readFoldProductPanels(space) : std::nullopt;
-  if (foldTile && !foldPlan)
-    return space.emitError("invalid fold panel");
-  if (foldTile)
-    batch = foldTile[0];
   Operation *foundLocalBuf = nullptr;
   for (Operation &op : space.getRegion(0).front()) {
     if (op.getName().getStringRef() == "cpu.local_buffer") {
@@ -2868,16 +2650,15 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
 
   OrderedLowerer lowerer{fn, space, b, loc, batch, vectorBits};
   lowerer.batchSimd =
-      !foldTile && batch >= 2 && llvm::isPowerOf2_64(uint64_t(batch));
-  if (!foldTile)
-    lowerer.analyzeChunkableWideMode();
+      batch >= 2 && llvm::isPowerOf2_64(uint64_t(batch));
+  lowerer.analyzeChunkableWideMode();
   auto innerAxis = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
   auto projection = intentdsl::cpu::readProjectionOperands(space);
   auto &panel = projection.scores;
-  if (allowTiledOnline && panel && panel->dot->hasAttr("cpu.panel_engine") &&
+  if (panel && panel->dot->hasAttr("cpu.panel_engine") &&
       lowerer.chunkedMode)
     lowerer.dotPanel = panel;
-  bool brg = bool(lowerer.dotPanel) || foldPlan.has_value();
+  bool brg = bool(lowerer.dotPanel);
   if (brg && space.hasAttr("cpu.value_width")) {
     auto &value = projection.values;
     if (!value)
@@ -2890,9 +2671,9 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
       pv && llvm::any_of(space.getRegion(0).front(), [](Operation &op) {
         return op.getName().getStringRef() == "cpu.all_finite";
       });
-  if (allowTiledOnline && space.hasAttr("cpu.value_width") && !pv)
+  if (space.hasAttr("cpu.value_width") && !pv)
     return space.emitError("selected value panel requires wide owner replay");
-  if (batch >= 2 && !foldTile && !brg && !pv && !windowAttr && !foundLocalBuf &&
+  if (batch >= 2 && !brg && !pv && !windowAttr && !foundLocalBuf &&
       !lowerer.chunkedMode && lowerer.accExtent == 0) {
     Block &topBb = space.getRegion(0).front();
     Value innerArg =
@@ -2974,7 +2755,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   lowerer.wideViews.resize(batch);
   lowerer.wideSplats.resize(batch);
   bool usesStack = !space.getRegion(0).front().getOps<memref::AllocaOp>().empty() ||
-                   bool(foldTile) || foundLocalBuf != nullptr ||
+                   foundLocalBuf != nullptr ||
                    lowerer.invFloatsPerLane > 0 || lowerer.accExtent > 0;
 
   OperationState progState(loc, "mojo_row.ordered_program");
@@ -3046,11 +2827,10 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     SmallVector<IRMapping, 1> setup(1);
     for (auto [orig, target] : llvm::zip(fn.getArguments(), paramVals))
       setup.front().map(orig, target);
-    if (failed(lowerer.lowerBlock(ownerBody, setup, nullptr, setupEnd,
-                                  nullptr, true)))
+    if (failed(lowerer.lowerBlock(ownerBody, setup, nullptr, setupEnd, true)))
       return failure();
   }
-  if (brg && !foldTile) {
+  if (brg) {
     auto buffer = [&](Type dtype, int64_t count) {
       return makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
                     {b.getNamedAttr("dtype", TypeAttr::get(dtype)),
@@ -3121,7 +2901,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
   auto innerAttr = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
 
   Value scalarLo = loInt;
-  if (batch == 1 && !foldTile && !brg && !pv && !windowAttr && !foundLocalBuf &&
+  if (batch == 1 && !brg && !pv && !windowAttr && !foundLocalBuf &&
       !useCyclic && !privateColumns && axes && axes.size() == 1 &&
       srcBody.getNumArguments() == 1) {
     if (auto width =
@@ -3290,9 +3070,7 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     pitch *= ext;
   }
 
-  if (failed(foldTile ? emitPackedProductTiles(lowerer, srcBody, lanes,
-                                               *foldPlan, foldTile[1], ownerFn)
-                      : lowerer.lowerBlock(srcBody, lanes)))
+  if (failed(lowerer.lowerBlock(srcBody, lanes)))
     return failure();
   if (pv && !lowerer.emittedValuePanel)
     return space.emitError(
@@ -3348,18 +3126,16 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     cFn->setAttr("brgemm", b.getUnitAttr());
     makeOp(b, loc, "owner_brgemm_plan", {}, {},
            {b.getNamedAttr(
-                "rows", b.getI64IntegerAttr(foldTile ? batch : panel->tokens)),
+                "rows", b.getI64IntegerAttr(panel->tokens)),
             b.getNamedAttr("cols",
-                           b.getI64IntegerAttr(foldTile ? foldTile[1] : batch)),
+                           b.getI64IntegerAttr(batch)),
             b.getNamedAttr("dtype",
                            b.getI64IntegerAttr(
-                               foldPlan ? (foldPlan->base.nativeBf16 ? 1 : 2)
-                               : panel->element.isF32() ? 0
+                               panel->element.isF32() ? 0
                                : panel->element.isF16() ? 2
                                                         : 1)),
             b.getNamedAttr("depth", b.getI64IntegerAttr(
-                                        foldPlan ? foldPlan->base.depth
-                                        : panel->element.isF32()
+                                        panel->element.isF32()
                                             ? panel->depth
                                             : panel->depth & ~int64_t(1)))});
   }
