@@ -1,0 +1,422 @@
+#include "StreamMaterialization.h"
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
+#include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/Transforms/DialectConversion.h"
+
+#include "Dialect.h.inc"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
+namespace intentdsl::dsa {
+using namespace mlir;
+namespace {
+Value number(OpBuilder &b, Location loc, int64_t n) {
+  return b.create<arith::ConstantIntOp>(loc, n, 64);
+}
+
+Value i64(OpBuilder &b, Location loc, Value index) {
+  return index.getType().isIndex()
+             ? b.create<arith::IndexCastOp>(loc, b.getI64Type(), index).getResult()
+             : index;
+}
+
+MemRefType pointer(Type element, StringRef space) {
+  return MemRefType::get({ShapedType::kDynamic}, element, AffineMap{},
+                        StringAttr::get(element.getContext(), space));
+}
+
+Value view(OpBuilder &b, Location loc, Value pool, int64_t offset, Type element) {
+  return b.create<LocalViewOp>(loc, pointer(element, "private"), pool,
+                               number(b, loc, offset));
+}
+
+Value startAt(OpBuilder &b, Location loc, Value buffer, Value offset) {
+  Type element = cast<MemRefType>(buffer.getType()).getElementType();
+  return b.create<LinearAddressOp>(loc, pointer(element, "private"), buffer,
+                                    offset, number(b, loc, 1));
+}
+
+std::optional<CacheAccess> cacheAccess(Operation *op) {
+  auto attr = op->getAttrOfType<CacheAccessAttr>("dsa.cached_access");
+  if (attr)
+    return attr.getValue();
+  return std::nullopt;
+}
+
+struct Strip {
+  const StreamBuffers &buffers;
+  Value iv, start, lanes, scratch, scalar;
+  Operation *combiner = nullptr;
+  Value carry;
+
+  Value slot(OpBuilder &b, Operation *op, Type element) const {
+    auto offsets = op->getAttrOfType<DenseI64ArrayAttr>("dsa.stream_offsets");
+    return view(b, op->getLoc(), buffers.pool, offsets.asArrayRef().back(), element);
+  }
+
+  Value global(OpBuilder &b, Location loc, Value base, ValueRange indices) const {
+    auto arg = cast<BlockArgument>(base);
+    auto fn = cast<func::FuncOp>(arg.getOwner()->getParentOp());
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+        arg.getArgNumber(), "block.strides");
+    SmallVector<Value> coords, strides;
+    for (auto [index, stride] : llvm::zip_equal(indices.drop_back(),
+                                               shape.asArrayRef().drop_back())) {
+      coords.push_back(i64(b, loc, index));
+      strides.push_back(number(b, loc, stride));
+    }
+    coords.push_back(start);
+    strides.push_back(number(b, loc, 1));
+    auto element = cast<MemRefType>(base.getType()).getElementType();
+    return b.create<LinearAddressOp>(loc, pointer(element, "external"), base,
+                                      coords, strides);
+  }
+};
+
+template <typename Op>
+struct StripPattern : OpConversionPattern<Op> {
+  StripPattern(MLIRContext *ctx, const Strip &strip, PatternBenefit benefit = 1)
+      : OpConversionPattern<Op>(ctx, benefit), strip(strip) {}
+  const Strip &strip;
+};
+
+struct ReadStrip : StripPattern<memref::LoadOp> {
+  using StripPattern::StripPattern;
+  LogicalResult matchAndRewrite(memref::LoadOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Location loc = op.getLoc();
+    if (cacheAccess(op) == CacheAccess::ReadRow) {
+      Value base = op.getType().isF32() ? strip.buffers.f32Cache
+                                      : strip.buffers.rawCache;
+      if (!base)
+        base = strip.buffers.f32Cache;
+      b.replaceOp(op, startAt(b, loc, base, strip.start));
+      return success();
+    }
+    if (Value local = strip.buffers.batchRows.lookup(op.getMemref())) {
+      b.replaceOp(op, startAt(b, loc, local, strip.start));
+      return success();
+    }
+    Value dest = strip.slot(b, op, op.getType());
+    Value src = strip.global(b, loc, args.getMemref(), args.getIndices());
+    b.create<TransferOp>(loc, dest, src, strip.lanes, false);
+    b.create<FenceOp>(loc, FenceScope::Transfer);
+    b.replaceOp(op, dest);
+    return success();
+  }
+};
+
+struct WriteStrip : StripPattern<memref::StoreOp> {
+  using StripPattern::StripPattern;
+  LogicalResult matchAndRewrite(memref::StoreOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto loc = op.getLoc();
+    Value local = strip.buffers.batchRows.lookup(op.getMemref());
+    Value dst = local ? startAt(b, loc, local, strip.start)
+                      : strip.global(b, loc, args.getMemref(), args.getIndices());
+    b.create<FenceOp>(loc, FenceScope::Compute);
+    b.create<TransferOp>(loc, dst, args.getValue(), strip.lanes, false);
+    b.create<FenceOp>(loc, FenceScope::Transfer);
+    b.eraseOp(op);
+    return success();
+  }
+};
+
+template <typename Map>
+struct Apply : StripPattern<Map> {
+  using StripPattern<Map>::StripPattern;
+  LogicalResult matchAndRewrite(Map op, typename Map::Adaptor args,
+                                ConversionPatternRewriter &b) const override {
+    const auto &strip = this->strip;
+    auto annotation = cacheAccess(op);
+    auto loc = op.getLoc();
+    if constexpr (std::is_same_v<Map, arith::ExtFOp>) {
+      if (auto *input = op.getIn().getDefiningOp();
+          input && cacheAccess(input) == CacheAccess::ReadRow) {
+        b.replaceOp(op, startAt(b, loc, strip.buffers.f32Cache, strip.start));
+        return success();
+      }
+    }
+    if (annotation == CacheAccess::ReuseExp || annotation == CacheAccess::ReuseShift) {
+      // The cache binding proves that the shift's uses are all replaced by
+      // cached exponential reads in this pass over the row.
+      b.replaceOp(op, startAt(b, loc, strip.buffers.f32Cache, strip.start));
+      return success();
+    }
+    Type elem = op.getType();
+    Value output = annotation == CacheAccess::WriteExp
+                       ? startAt(b, loc, strip.buffers.f32Cache, strip.start)
+                       : strip.slot(b, op, elem);
+    Value scratch = strip.scratch;
+    if (elem.isBF16())
+      scratch = view(b, loc, strip.buffers.pool, strip.buffers.scratchOffset, elem);
+    emitLocalApply(b, *op, output, strip.lanes, true, args.getOperands(), {}, scratch);
+    b.replaceOp(op, output);
+    return success();
+  }
+};
+
+template <typename Combiner>
+struct Reduce : StripPattern<Combiner> {
+  using StripPattern<Combiner>::StripPattern;
+  LogicalResult matchAndRewrite(Combiner op, typename Combiner::Adaptor args,
+                                ConversionPatternRewriter &b) const override {
+    const auto &strip = this->strip;
+    if (op != strip.combiner)
+      return failure();
+    auto loc = op.getLoc();
+    unsigned carryOperand = op.getLhs() == strip.carry ? 0 : 1;
+    Value input = args.getOperands()[1 - carryOperand];
+    emitPanelReduction(b, *op, strip.scalar, strip.scratch, input,
+                       number(b, loc, 1), strip.lanes, strip.lanes,
+                       {}, carryOperand);
+    Value total = b.create<LoadElementOp>(loc, b.getF32Type(), strip.scalar,
+                                          number(b, loc, 0));
+    b.replaceOpWithNewOp<Combiner>(op, strip.carry, total, op.getFastmathAttr());
+    return success();
+  }
+};
+
+template <typename Body>
+void maskApply(OpBuilder &b, Location loc, const Strip &strip,
+               Value dst, ValueRange inputs, Body body) {
+  auto apply = b.create<LocalApplyOp>(loc, dst, strip.lanes, strip.lanes,
+      b.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, strip.scratch, inputs);
+  OpBuilder::InsertionGuard guard(b);
+  Block *entry = b.createBlock(&apply.getBody());
+  SmallVector<Value> args;
+  for (Value input : inputs)
+    args.push_back(entry->addArgument(getElementTypeOrSelf(input), loc));
+  b.create<Finish>(loc, body(args));
+}
+
+struct Compare : StripPattern<arith::CmpFOp> {
+  using StripPattern::StripPattern;
+  LogicalResult matchAndRewrite(arith::CmpFOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Location loc = op.getLoc();
+    Value dst = strip.slot(b, op, b.getI32Type());
+    maskApply(b, loc, strip, dst, args.getOperands(), [&](ValueRange values) -> Value {
+      Value cmp = b.create<arith::CmpFOp>(loc, op.getPredicate(), values[0],
+                                          values[1], op.getFastmath());
+      return b.create<arith::ExtSIOp>(loc, b.getI32Type(), cmp);
+    });
+    b.replaceOp(op, dst);
+    return success();
+  }
+};
+
+struct Select : StripPattern<arith::SelectOp> {
+  using StripPattern::StripPattern;
+  LogicalResult matchAndRewrite(arith::SelectOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Location loc = op.getLoc();
+    Value dst = strip.slot(b, op, op.getType());
+    if (isa<MemRefType>(args.getCondition().getType())) {
+      maskApply(b, loc, strip, dst, args.getOperands(), [&](ValueRange values) -> Value {
+        Value mask = b.create<arith::TruncIOp>(loc, b.getI1Type(), values[0]);
+        return b.create<arith::SelectOp>(loc, mask, values[1], values[2]);
+      });
+    } else {
+      auto cmp = op.getCondition().getDefiningOp<arith::CmpIOp>();
+      if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::eq ||
+          (cmp.getLhs() != strip.iv && cmp.getRhs() != strip.iv))
+        return b.notifyMatchFailure(op, "expected a placed mask or a single selected lane");
+      Value index = cmp.getLhs() == strip.iv ? cmp.getRhs() : cmp.getLhs();
+      index = b.getRemappedValue(index);
+      b.create<LocalFillOp>(loc, dst, strip.lanes, args.getFalseValue());
+      Value relative = b.create<arith::SubIOp>(loc, i64(b, loc, index), strip.start);
+      Value present = b.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::ult, relative, strip.lanes);
+      b.create<scf::IfOp>(loc, present, [&](OpBuilder &at, Location loc) {
+        at.create<FenceOp>(loc, FenceScope::All);
+        at.create<StoreElementOp>(loc, dst, relative, args.getTrueValue());
+        at.create<FenceOp>(loc, FenceScope::All);
+        at.create<scf::YieldOp>(loc);
+      });
+    }
+    b.replaceOp(op, dst);
+    return success();
+  }
+};
+} // namespace
+
+void emitStreamBatches(
+    OpBuilder &b, Location loc, const OwnerBatch &plan, Value participant,
+    Value end, Value stride, const DenseMap<Value, Value> &storage,
+    llvm::function_ref<void(OpBuilder &, Value, const DenseMap<Value, Value> &)> body) {
+  auto constant = [&](int64_t n) { return number(b, loc, n); };
+  auto add = [&](Value lhs, Value rhs) -> Value {
+    return b.create<arith::AddIOp>(loc, lhs, rhs);
+  };
+  auto multiply = [&](Value lhs, int64_t rhs) -> Value {
+    return b.create<arith::MulIOp>(loc, lhs, constant(rhs));
+  };
+  auto live = [&](Value first) -> Value {
+    Value remaining = b.create<arith::SubIOp>(loc, constant(plan.owners), first);
+    return b.create<arith::MinSIOp>(loc, remaining, constant(plan.batch));
+  };
+  auto available = [&](Value batch) -> Value {
+    return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, batch, end);
+  };
+  auto loop = [&](Value lb, Value ub, Value step, auto body) {
+    auto index = [&](Value v) -> Value {
+      return b.create<arith::IndexCastOp>(loc, b.getIndexType(), v);
+    };
+    b.create<scf::ForOp>(loc, index(lb), index(ub), index(step), ValueRange{},
+        [&](OpBuilder &at, Location loc, Value iv, ValueRange) {
+          OpBuilder::InsertionGuard guard(b);
+          b.restoreInsertionPoint(at.saveInsertionPoint());
+          body(i64(b, loc, iv));
+          b.create<scf::YieldOp>(loc);
+        });
+  };
+  auto guard = [&](Value condition, auto body) {
+    b.create<scf::IfOp>(loc, condition, [&](OpBuilder &at, Location loc) {
+      OpBuilder::InsertionGuard insertion(b);
+      b.restoreInsertionPoint(at.saveInsertionPoint());
+      body();
+      b.create<scf::YieldOp>(loc);
+    });
+  };
+  auto slot = [&](const OwnerBatch::View &view, Value bank, Value row) -> Value {
+    Value base = storage.lookup(view.value);
+    if (view.invariant && plan.shared)
+      return base;
+    Value slot = view.invariant ? bank : add(multiply(bank, plan.batch), row);
+    return startAt(b, loc, base, multiply(slot, view.width));
+  };
+  bool pipelined = plan.depth == 2;
+  auto transfer = [&](Value job, Value bank, bool write) {
+    Value first = multiply(job, plan.batch), rows = live(first);
+    for (const auto &view : plan.views) {
+      if (view.output != write || (view.invariant && plan.shared))
+        continue;
+      Value local = slot(view, bank, constant(0));
+      Value global = view.value;
+      if (!view.invariant) {
+        Type element = cast<MemRefType>(global.getType()).getElementType();
+        global = b.create<LinearAddressOp>(loc, pointer(element, "external"),
+                                           global, first, constant(view.width));
+      }
+      Value count = view.invariant ? constant(view.width) : multiply(rows, view.width);
+      b.create<TransferOp>(loc, write ? global : local, write ? local : global,
+                            count, pipelined);
+    }
+  };
+  guard(available(participant), [&] {
+    for (const auto &view : plan.views)
+      if (view.invariant && plan.shared)
+        b.create<TransferOp>(loc, storage.lookup(view.value), view.value,
+                              constant(view.width), pipelined);
+    if (pipelined)
+      transfer(participant, constant(0), false);
+    loop(participant, end, stride, [&](Value job) {
+      Value bank = constant(0);
+      if (pipelined) {
+        Value delta = b.create<arith::SubIOp>(loc, job, participant);
+        Value iteration = b.create<arith::DivSIOp>(loc, delta, stride);
+        bank = b.create<arith::AndIOp>(loc, iteration, constant(1));
+        b.create<FenceOp>(loc, FenceScope::Transfer);
+        Value next = add(job, stride);
+        guard(available(next), [&] {
+          Value other = b.create<arith::XOrIOp>(loc, bank, constant(1));
+          transfer(next, other, false);
+        });
+      } else {
+        transfer(job, bank, false);
+        b.create<FenceOp>(loc, FenceScope::Transfer);
+      }
+      Value first = multiply(job, plan.batch);
+      loop(constant(0), live(first), constant(1), [&](Value row) {
+        DenseMap<Value, Value> views;
+        for (const auto &view : plan.views)
+          views[view.value] = slot(view, bank, row);
+        body(b, add(first, row), views);
+      });
+      b.create<FenceOp>(loc, FenceScope::Compute);
+      transfer(job, bank, true);
+    });
+    b.create<FenceOp>(loc, FenceScope::Transfer);
+  });
+}
+
+LogicalResult materializeStreamStrip(scf::ForOp loop, const StreamBuffers &buffers,
+                                     RewriterBase &b) {
+  auto tile = loop->getAttrOfType<StreamTileAttr>("dsa.stream_tile");
+  if (!tile)
+    return loop.emitOpError("missing stream strip placement");
+  auto loc = loop.getLoc();
+  b.setInsertionPoint(loop);
+  Value scratch = view(b, loc, buffers.pool, buffers.scratchOffset, b.getF32Type());
+  Value scalar = view(b, loc, buffers.pool, buffers.scalarOffset, b.getF32Type());
+  auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+  Operation *combiner = loop.getNumResults() == 1
+                            ? yield.getOperand(0).getDefiningOp()
+                            : nullptr;
+  if (cacheAccess(loop) == CacheAccess::ReduceRow) {
+    Value initial = loop.getInitArgs()[0];
+    unsigned carry = combiner->getOperand(0) == loop.getRegionIterArgs()[0] ? 0 : 1;
+    Value count = number(b, loc, tile.getExtent());
+    emitPanelReduction(b, *combiner, scalar, scratch, buffers.f32Cache,
+                       number(b, loc, 1), count, count, {}, carry);
+    Value total = b.create<LoadElementOp>(loc, b.getF32Type(), scalar, number(b, loc, 0));
+    IRMapping args;
+    args.map(combiner->getOperand(carry), initial);
+    args.map(combiner->getOperand(1 - carry), total);
+    b.replaceOp(loop, b.clone(*combiner, args)->getResult(0));
+    return success();
+  }
+
+  auto step = b.create<arith::ConstantIndexOp>(loc, tile.getChunk());
+  auto stripLoop = b.create<scf::ForOp>(loc, loop.getLowerBound(), loop.getUpperBound(),
+                                         step, loop.getInitArgs());
+  if (!stripLoop.getBody()->empty())
+    b.eraseOp(stripLoop.getBody()->getTerminator());
+  b.setInsertionPointToStart(stripLoop.getBody());
+  Value iv = stripLoop.getInductionVar(), start = i64(b, loc, iv);
+  Value remaining = b.create<arith::SubIOp>(loc, loop.getUpperBound(), iv);
+  Value live = b.create<arith::MinUIOp>(loc, remaining, step);
+  Value lanes = i64(b, loc, live);
+  IRMapping mapping;
+  mapping.map(loop.getBody()->getArguments(), stripLoop.getBody()->getArguments());
+  for (Operation &op : *loop.getBody())
+    b.clone(op, mapping);
+  Strip strip{buffers, iv, start, lanes, scratch, scalar,
+              combiner ? mapping.lookup(combiner) : nullptr,
+              combiner ? stripLoop.getRegionIterArgs()[0] : Value{}};
+  ConversionTarget target(*b.getContext());
+  target.markUnknownOpDynamicallyLegal([&](Operation *op) {
+    if (op == strip.combiner || op->hasAttr("dsa.stream_offsets") ||
+        isa<memref::StoreOp>(op))
+      return false;
+    if (auto access = cacheAccess(op); access && !isa<scf::ForOp>(op))
+      return false;
+    if (auto cast = dyn_cast<arith::ExtFOp>(op))
+      if (auto *input = cast.getIn().getDefiningOp();
+          input && cacheAccess(input) == CacheAccess::ReadRow)
+        return false;
+    return true;
+  });
+  RewritePatternSet patterns(b.getContext());
+  patterns.add<ReadStrip, WriteStrip, Compare, Select, Apply<arith::AddFOp>, Apply<arith::SubFOp>,
+               Apply<arith::MulFOp>, Apply<arith::DivFOp>, Apply<arith::ExtFOp>,
+               Apply<arith::TruncFOp>, Apply<math::ExpOp>, Apply<math::Exp2Op>,
+               Apply<math::LogOp>, Apply<math::Log2Op>, Apply<math::SqrtOp>>(
+      b.getContext(), strip);
+  patterns.add<Reduce<arith::AddFOp>, Reduce<arith::MaxNumFOp>>(
+      b.getContext(), strip, 2);
+  if (failed(applyFullConversion(stripLoop.getOperation(), target, std::move(patterns))))
+    return failure();
+  if (cacheAccess(loop) == CacheAccess::PublishExp) {
+    b.setInsertionPointAfter(stripLoop);
+    b.create<FenceOp>(loc, FenceScope::Compute);
+  }
+  b.replaceOp(loop, stripLoop.getResults());
+  return success();
+}
+} // namespace intentdsl::dsa

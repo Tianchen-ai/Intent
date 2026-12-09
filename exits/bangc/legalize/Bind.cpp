@@ -129,6 +129,7 @@ LogicalResult verify(ModuleOp m, const TargetProfile &p, unsigned stage) {
 void dmaCost(Unit &);
 void panelCost(Unit &);
 void registerCNNL(Unit &);
+void localMaskPatterns(Unit &);
 void bind(Unit &u) {
   u.semantics.push_back(
       {{"exp-accuracy",
@@ -292,6 +293,7 @@ void bind(Unit &u) {
   ownerSchedulePatterns(u, u.boundaries.back().value.gate);
   scalarOwnerPatterns(u, u.boundaries.back().value.gate);
   localApplyPatterns(u, u.boundaries.back().value.gate);
+  localMaskPatterns(u);
   panelContractPatterns(u, u.boundaries.back().value.gate);
   panelReducePatterns(u, u.boundaries.back().value.gate);
   ExitImplementation exit;

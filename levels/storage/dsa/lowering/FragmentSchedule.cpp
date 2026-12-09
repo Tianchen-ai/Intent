@@ -1,3 +1,4 @@
+#include "StreamMaterialization.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
@@ -406,10 +407,11 @@ LogicalResult materializeFragmentOwnerSchedule(
   auto supply = space.getAttrOfType<OwnerSupplyModeAttr>("dsa.owner_supply");
   if ((supply.getValue() != OwnerSupplyMode::Direct &&
        supply.getValue() != OwnerSupplyMode::Slab &&
+       supply.getValue() != OwnerSupplyMode::Batch &&
        supply.getValue() != OwnerSupplyMode::PrivateRows &&
        supply.getValue() != OwnerSupplyMode::Tickets) ||
       space.hasAttr("dsa.product_tile") ||
-      space.hasAttr("dsa.vector_pool") || space.hasAttr("dsa.stream_scratch"))
+      space.hasAttr("dsa.stream_scratch"))
     return success();
 
   auto group = space.getAttrOfType<DenseI64ArrayAttr>("dsa.key_group");
@@ -491,6 +493,17 @@ LogicalResult materializeFragmentOwnerSchedule(
         rowValues[v] = alloc("temporary_" + std::to_string(i));
     }
   }
+  auto cache = space.getAttrOfType<DenseI64ArrayAttr>("dsa.cached_row");
+  auto pool = space.getAttrOfType<DenseI64ArrayAttr>("dsa.vector_pool");
+  auto batch = readOwnerBatch(space);
+  DenseMap<Value, Value> batchStorage, batchRows;
+  if (batch)
+    for (const auto &view : batch->views)
+      batchStorage[view.value] = alloc(
+          "owner_batch_" + std::to_string(cast<BlockArgument>(view.value).getArgNumber()));
+  StreamBuffers stream{alloc("vector_pool"), alloc("cached_raw"), alloc("cached_f32"),
+                       pool ? pool[1] : 0, pool ? pool[2] : 0, batchRows};
+  SmallVector<scf::ForOp> strips;
   Type i64 = b.getI64Type();
   auto range = b.create<ParticipantRangeOp>(loc, i64, i64, i64, bool(span));
   auto ownerCoordinates = [&](OpBuilder &at, Value id, IRMapping &mapping) {
@@ -516,6 +529,36 @@ LogicalResult materializeFragmentOwnerSchedule(
   auto emitOwner = [&](OpBuilder &at, Value id, Value ticketBase = {}) {
     IRMapping mapping;
     ownerCoordinates(at, id, mapping);
+    if (cache) {
+      Value view = fn.getArgument(cache[0]);
+      SmallVector<Value> coordinates;
+      for (int64_t i : cache.asArrayRef().drop_front(3))
+        coordinates.push_back(mapping.lookup(source.getArgument(i)));
+      Value global = placement.external(at, loc, view, coordinates);
+      Value count = number(at, loc, cache[1]);
+      Type element = cast<MemRefType>(view.getType()).getElementType();
+      if (element.isF32()) {
+        at.create<TransferOp>(loc, stream.f32Cache, global, count, false);
+        at.create<FenceOp>(loc, FenceScope::Transfer);
+      } else {
+        Value raw = batchRows.lookup(view);
+        if (raw) {
+          stream.rawCache = raw;
+        } else {
+          raw = stream.rawCache;
+          if (!raw)
+            raw = at.create<LocalViewOp>(loc, pointer(element, "private"), stream.pool,
+                                          number(at, loc, 0));
+          at.create<TransferOp>(loc, raw, global, count, false);
+          at.create<FenceOp>(loc, FenceScope::Transfer);
+        }
+        applyStrip(at, loc, stream.f32Cache, count, raw,
+                   [&](OpBuilder &scalar, ValueRange args) {
+          return scalar.create<arith::ExtFOp>(loc, scalar.getF32Type(), args[0]);
+        });
+        at.create<FenceOp>(loc, FenceScope::Compute);
+      }
+    }
     Value global, elements;
     if (placement.slab) {
       Value view = fn.getArgument(0);
@@ -526,8 +569,13 @@ LogicalResult materializeFragmentOwnerSchedule(
       at.create<TransferOp>(loc, placement.slab, global, elements, false);
       at.create<FenceOp>(loc, FenceScope::Transfer);
     }
-    for (Operation &op : source.without_terminator())
-      at.clone(op, mapping);
+    for (Operation &op : source.without_terminator()) {
+      Operation *copy = at.clone(op, mapping);
+      copy->walk([&](scf::ForOp loop) {
+        if (loop->hasAttr("dsa.stream_tile"))
+          strips.push_back(loop);
+      });
+    }
     if (tickets) {
       auto replace = [&](Operation *source, Value buffer) {
         Value result = mapping.lookup(source->getResult(0));
@@ -613,7 +661,14 @@ LogicalResult materializeFragmentOwnerSchedule(
       if (privateRows->writes.contains(view))
         copy(view, true);
   };
-  b.create<scf::ForOp>(
+  if (batch) {
+    emitStreamBatches(b, loc, *batch, range.getId(), range.getLimit(), range.getStride(),
+        batchStorage, [&](OpBuilder &at, Value id, const DenseMap<Value, Value> &rows) {
+          batchRows = rows;
+          emitOwner(at, id);
+        });
+  } else {
+    b.create<scf::ForOp>(
       loc, asIndex(b, loc, range.getId()), asIndex(b, loc, range.getLimit()),
       asIndex(b, loc, range.getStride()), ValueRange{},
       [&](OpBuilder &at, Location loc, Value job, ValueRange) {
@@ -688,6 +743,10 @@ LogicalResult materializeFragmentOwnerSchedule(
         }
         at.create<scf::YieldOp>(loc);
       });
+  }
+  for (scf::ForOp strip : strips)
+    if (failed(materializeStreamStrip(strip, stream, b)))
+      return failure();
 
   // Keep the logical extents from the tensor SSA before rewriting loop
   // arguments into views of the placed carry buffers.
