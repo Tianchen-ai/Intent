@@ -4,6 +4,7 @@
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/execution/cpu/ir/OrderedGeometry.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
+#include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "intentdsl/levels/structured/shared/ir/OnlinePair.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
@@ -319,6 +320,29 @@ struct OnlineContractions
             space->hasAttr("cpu.owner_pitch") ||
             (batch && batch.getInt() > machine->packedOwners))
           return WalkResult::advance();
+        if (auto window = space->getAttrOfType<IntegerAttr>("cpu.batch_score_window")) {
+          // Prefer the selected score window when the whole interval fits and
+          // several reductions consume it. Pairwise fusion can only remove
+          // one replay and would discard the scores needed by the next fold.
+          auto loops = space.getBody().front().getOps<scf::ForOp>();
+          if (!loops.empty()) {
+            auto peak = *loops.begin();
+            auto lo = detail::staticIndexValue(peak.getLowerBound(), *facts);
+            auto hi = detail::staticIndexValue(peak.getUpperBound(), *facts);
+            if (lo && hi && *lo >= 0 && *hi > *lo &&
+                *hi - *lo <= window.getInt()) {
+              auto replay = repeatedScore(*space);
+              if (replay && replay->record->getParentOp() == peak &&
+                  llvm::any_of(loops, [&](scf::ForOp next) {
+                    return replay->second->isBeforeInBlock(next) &&
+                           detail::staticIndexValue(next.getLowerBound(), *facts) == lo &&
+                           detail::staticIndexValue(next.getUpperBound(), *facts) == hi &&
+                           repeatedScore(*space, next).has_value();
+                  }))
+                return WalkResult::advance();
+            }
+          }
+        }
         auto scalarLanes = lanes;
         if (machine->panelRowSweeps && machine->ownerStackBytes) {
           auto geometry = space->getAttrOfType<DictionaryAttr>("cpu.vector_panel");
