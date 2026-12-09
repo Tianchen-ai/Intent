@@ -331,7 +331,8 @@ bool sameRange(scf::ForOp first, scf::ForOp second) {
 }
 
 void cloneGuardedScore(PatternRewriter &rw, scf::ForOp peak,
-                       arith::SelectOp mask, IRMapping &mapping) {
+                       arith::SelectOp mask, IRMapping &mapping,
+                       StringRef guardMarker) {
   BackwardSliceOptions options;
   options.filter = [&](Operation *op) { return op->getBlock() == peak.getBody(); };
   options.inclusive = true;
@@ -348,6 +349,8 @@ void cloneGuardedScore(PatternRewriter &rw, scf::ForOp peak,
   Value condition = cloneSlice(mask.getCondition(), mapping);
   auto loc = mask.getLoc();
   auto guard = rw.create<scf::IfOp>(loc, TypeRange{mask.getType()}, condition, true);
+  if (!guardMarker.empty())
+    guard->setAttr(guardMarker, rw.getUnitAttr());
   {
     OpBuilder::InsertionGuard insertion(rw);
     rw.setInsertionPointToStart(guard.thenBlock());
@@ -608,7 +611,7 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
         peakScore.getDefiningOp() &&
         peakScore.getDefiningOp()->getBlock() == peak.getBody() &&
         peak.isDefinedOutsideOfLoop(peakMask.getFalseValue())) {
-      cloneGuardedScore(rw, peak, peakMask, map);
+      cloneGuardedScore(rw, peak, peakMask, map, lanes.scalarScoreGuardMarker);
       rw.clone(*peak.getBody()->getTerminator()->getOperand(0).getDefiningOp(), map);
     } else {
       for (Operation &op : peak.getBody()->without_terminator())

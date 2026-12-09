@@ -4,11 +4,13 @@
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/execution/cpu/ir/OrderedGeometry.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
+#include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "intentdsl/levels/structured/shared/ir/OnlinePair.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
@@ -22,6 +24,88 @@
 namespace intentdsl::cpu {
 using namespace mlir;
 namespace {
+constexpr StringLiteral scoreGuardMarker = "cpu.scalar_score_guard";
+
+// The recurrence must still visit masked value products (zero times a
+// non-finite input can be observable). Restrict just the scores to the
+// union of the aligned owner's ranges. Keep the author's mask per owner.
+void groupScoreGuards(OrderedOwnerSpace space, const OwnerReuse &reuse,
+                      int64_t batch) {
+  BlockArgument owner = space->getRegion(0).front().getArgument(reuse.axis);
+  space.walk([&](scf::IfOp guard) {
+    if (!guard->removeAttr(scoreGuardMarker) || batch < 2 || reuse.extent % batch)
+      return;
+    auto loop = dyn_cast<scf::ForOp>(guard->getParentOp());
+    if (!loop || getConstantIntValue(loop.getStep()) != 1)
+      return;
+    auto range = shared::guardedPredicateRange(guard.getCondition(), loop);
+    if (!range.lower.value && !range.upper.value)
+      return;
+    if (llvm::none_of(guard.thenBlock()->getOps<OrderedSliceRead>(),
+                      [&](OrderedSliceRead read) {
+                        return invariantOwnerValue(read.getResult(), *space, reuse);
+                      }))
+      return;
+
+    OpBuilder b(loop);
+    Location loc = guard.getLoc();
+    llvm::SetVector<Operation *> slice;
+    auto collect = [&](auto &self, Value value) -> bool {
+      if (!value || value == owner || invariantOwnerValue(value, *space, reuse))
+        return true;
+      auto *op = value.getDefiningOp();
+      if (!op || !isa<arith::AddIOp, arith::SubIOp>(op) ||
+          !llvm::all_of(op->getOperands(), [&](Value in) { return self(self, in); }))
+        return false;
+      slice.insert(op);
+      return true;
+    };
+    if (!collect(collect, range.lower.value) ||
+        !collect(collect, range.upper.value) ||
+        (slice.empty() && range.lower.value != owner && range.upper.value != owner))
+      return;
+
+    Value width = b.create<arith::ConstantIndexOp>(loc, batch);
+    Value ordinal = b.create<arith::FloorDivSIOp>(loc, owner, width);
+    Value base = b.create<arith::MulIOp>(loc, ordinal, width);
+    shared::OwnerGuardRange envelope = range;
+    for (int64_t i = 0; i < batch; ++i) {
+      IRMapping map;
+      Value offset = b.create<arith::ConstantIndexOp>(loc, i);
+      map.map(owner, b.create<arith::AddIOp>(loc, base, offset).getResult());
+      for (Operation *op : slice)
+        b.clone(*op, map);
+      if (range.lower.value) {
+        Value bound = map.lookupOrDefault(range.lower.value);
+        envelope.lower.value = i ? b.create<arith::MinSIOp>(
+                                        loc, envelope.lower.value, bound).getResult()
+                                 : bound;
+      }
+      if (range.upper.value) {
+        Value bound = map.lookupOrDefault(range.upper.value);
+        envelope.upper.value = i ? b.create<arith::MaxSIOp>(
+                                        loc, envelope.upper.value, bound).getResult()
+                                 : bound;
+      }
+    }
+    auto [lower, upper] = shared::clampOwnerRange(
+        b, loc, loop.getLowerBound(), loop.getUpperBound(), envelope);
+    b.setInsertionPoint(guard);
+    Value point = loop.getInductionVar();
+    Value atLeast = b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::sge, point, lower);
+    Value before = b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::slt, point, upper);
+    Value mask = guard.getCondition();
+    guard.getConditionMutable().assign(b.create<arith::AndIOp>(loc, atLeast, before));
+    auto yield = guard.thenYield();
+    b.setInsertionPoint(yield);
+    Value score = b.create<arith::SelectOp>(loc, mask, yield.getOperand(0),
+                                           guard.elseYield().getOperand(0));
+    yield->setOperand(0, score);
+  });
+}
+
 shared::OnlineLanes::Kind laneKind(Operation *op) {
   return isa<OrderedLaneSplat>(op) ? shared::OnlineLanes::Broadcast
                                   : shared::OnlineLanes::Other;
@@ -125,6 +209,7 @@ struct OnlineContractions
     lanes.kind = laneKind;
     lanes.broadcast = broadcastWeight;
     lanes.scalarWeights = true;
+    lanes.scalarScoreGuardMarker = scoreGuardMarker;
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
       if (!mode || mode.getValue() != "online-eligible")
@@ -165,6 +250,10 @@ struct OnlineContractions
             space->setAttr("cpu.owner_batch", Builder(space.getContext()).getI64IntegerAttr(1));
           }
         }
+        if (reuse && batch)
+          groupScoreGuards(space, *reuse, batch.getInt());
+        else
+          space.walk([](scf::IfOp guard) { guard->removeAttr(scoreGuardMarker); });
         if (auto geometry = orderedGeometry(*space, profile))
           space->setAttr("cpu.vector_panel", geometry);
         else

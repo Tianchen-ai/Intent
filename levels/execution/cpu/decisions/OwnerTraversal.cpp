@@ -4,10 +4,12 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include <numeric>
 using namespace mlir;
 namespace intentdsl::cpu {
-static bool sameInterval(Value v, BlockArgument head, Value projected) {
+static bool sameInterval(Value v, BlockArgument head, Value projected,
+                         int64_t alignedBatch = 0) {
   if (projected && v == projected)
     return true;
   if (v == head)
@@ -15,12 +17,17 @@ static bool sameInterval(Value v, BlockArgument head, Value projected) {
   if (auto a = dyn_cast<BlockArgument>(v)) {
     if (auto loop = dyn_cast<scf::ForOp>(a.getOwner()->getParentOp()))
       return v == loop.getInductionVar() &&
-             sameInterval(loop.getLowerBound(), head, projected) &&
-             sameInterval(loop.getUpperBound(), head, projected) &&
-             sameInterval(loop.getStep(), head, projected);
+             sameInterval(loop.getLowerBound(), head, projected, alignedBatch) &&
+             sameInterval(loop.getUpperBound(), head, projected, alignedBatch) &&
+             sameInterval(loop.getStep(), head, projected, alignedBatch);
     return true;
   }
   auto *p = v.getDefiningOp();
+  if (auto quotient = dyn_cast_or_null<arith::FloorDivSIOp>(p);
+      alignedBatch && quotient)
+    if (quotient.getLhs() == head &&
+        getConstantIntValue(quotient.getRhs()) == alignedBatch)
+      return true;
   if (auto ld = dyn_cast<memref::LoadOp>(p))
     if (llvm::any_of(ld.getMemref().getUsers(), [](Operation *u) {
           return isa<memref::StoreOp>(u) ||
@@ -29,21 +36,28 @@ static bool sameInterval(Value v, BlockArgument head, Value projected) {
       return false;
   if (auto branch = dyn_cast<scf::IfOp>(p))
     return branch.getNumResults() == 1 &&
-           sameInterval(branch.getCondition(), head, projected) &&
-           sameInterval(branch.thenYield().getOperand(0), head, projected) &&
-           sameInterval(branch.elseYield().getOperand(0), head, projected);
+           sameInterval(branch.getCondition(), head, projected, alignedBatch) &&
+           sameInterval(branch.thenYield().getOperand(0), head, projected,
+                        alignedBatch) &&
+           sameInterval(branch.elseYield().getOperand(0), head, projected,
+                        alignedBatch);
   return (isa<memref::LoadOp, memref::DimOp>(p) ||
           p->getName().stripDialect() == "slice_read" ||
           p->getName().stripDialect() == "lane_splat" ||
           p->getName().getDialectNamespace() == "arith" ||
           p->getName().getDialectNamespace() == "math") &&
          llvm::all_of(p->getOperands(), [&](Value x) {
-           return sameInterval(x, head, projected);
+           return sameInterval(x, head, projected, alignedBatch);
          });
 }
 bool invariantOwnerValue(Value v, Operation &space, const OwnerReuse &r) {
+  auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
+  int64_t alignedBatch =
+      batch && batch.getInt() > 1 && r.extent % batch.getInt() == 0
+          ? batch.getInt()
+          : 0;
   return sameInterval(v, space.getRegion(0).front().getArgument(r.axis),
-                      r.quotient);
+                      r.quotient, alignedBatch);
 }
 std::optional<OwnerReuse> sharedInterval(Operation *space,
                                          const CallFacts &facts,

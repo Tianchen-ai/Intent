@@ -19,6 +19,7 @@ using GuardedTerm = mlir::Value (*)(mlir::Value, mlir::Operation *, mlir::scf::F
 using LoopPredicate = bool (*)(mlir::scf::ForOp);
 
 llvm::SmallVector<mlir::Value> iterationGuards(mlir::scf::ForOp, GuardedTerm);
+OwnerGuardRange guardedPredicateRange(mlir::Value, mlir::scf::ForOp);
 OwnerGuardRange guardedOwnerRange(mlir::scf::ForOp, GuardedTerm = nullptr,
                                  LoopPredicate online = nullptr);
 std::pair<mlir::Value, mlir::Value>

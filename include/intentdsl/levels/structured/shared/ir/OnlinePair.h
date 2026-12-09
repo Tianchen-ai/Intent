@@ -23,6 +23,8 @@ struct OnlineLanes {
                        mlir::scf::ForOp) = nullptr;
   // A scalar exponential is shared by all elements of a carried value.
   bool scalarWeights = false;
+  // A synthesized guard around originally unconditional score producers.
+  llvm::StringRef scalarScoreGuardMarker;
 };
 
 mlir::LogicalResult fuseOnlineOwnerStrips(mlir::Operation &, const OnlineLanes &,

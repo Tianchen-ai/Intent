@@ -143,8 +143,7 @@ namespace {
 OwnerGuardRange guardedBounds(scf::ForOp loop, GuardedTerm project) {
   OwnerGuardRange range;
   for (auto [i, condition] : llvm::enumerate(iterationGuards(loop, project))) {
-    OwnerGuardRange carry;
-    collectGuardBounds(condition, loop, carry);
+    OwnerGuardRange carry = guardedPredicateRange(condition, loop);
     if (!i) {
       range = carry;
     } else {
@@ -193,6 +192,12 @@ struct ClampGuardedRange : OpRewritePattern<scf::ForOp> {
   LoopPredicate online, deferred;
 };
 } // namespace
+
+OwnerGuardRange guardedPredicateRange(Value predicate, scf::ForOp loop) {
+  OwnerGuardRange range;
+  collectGuardBounds(predicate, loop, range);
+  return range;
+}
 
 OwnerGuardRange guardedOwnerRange(scf::ForOp loop, GuardedTerm project,
                                   LoopPredicate online) {
