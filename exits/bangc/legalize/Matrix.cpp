@@ -3609,21 +3609,7 @@ struct MatrixLowerer {
             }
           };
 
-          if (writeback == "routed-row-dma") {
-            int64_t q = dstShape[1];
-            narrowAcc();
-            sync("compute");
-            forLoop(cI64(0), nr, cI64(1), [&](Value i) {
-              Value ri = b.create<arith::AddIOp>(loc, r, i);
-              Value dest = toI64(
-                  loadAt(globalPtr(routedIds, {ri}), cI64(0), b.getI32Type()));
-              Value d0 = b.create<arith::DivSIOp>(loc, dest, cI64(q));
-              Value d1 = b.create<arith::RemSIOp>(loc, dest, cI64(q));
-              Value outPtr = globalPtr(dst, {d0, d1, c});
-              Value srcRow = makeAddr(accOut, {i}, {cI64(bn)}, 1);
-              memcpy1D(outPtr, srcRow, nc, "NRAM2GDRAM");
-            });
-          } else if (writeback == "pitched-dma") {
+          if (writeback == "pitched-dma") {
             for (auto &ep : epilogue) {
               if (ep.kind == "add_columns") {
                 if (buffer.hasLayout("linear_bias_" +

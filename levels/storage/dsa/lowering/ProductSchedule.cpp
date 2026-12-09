@@ -788,7 +788,7 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
   }
   auto *epilogue = p.fold.getNextNode();
   bool narrow = isa_and_nonnull<iblock::MatrixConvertMatrix>(epilogue) &&
-                (outputType.isF16() || outputType.isBF16());
+                (outputType.isF16() || (!scaled && outputType.isBF16()));
   auto *publish = narrow ? epilogue->getNextNode() : epilogue;
   bool direct = isa_and_nonnull<iblock::MatrixPublish>(publish) &&
                 (narrow || outputType.isF32()) &&
@@ -797,11 +797,13 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
     return success();
   auto &reads = setup.getTransfers().front();
   auto lhsTransfer = reads.front().getAttrOfType<StringAttr>("dsa.transfer");
-  if (!scaled && lhsTransfer != (routed ? "routed-row-dma" : "pitched-dma"))
+  bool packLeft = routed && lhsTransfer == "indexed-pack";
+  if (!scaled && !packLeft && lhsTransfer != (routed ? "routed-row-dma" : "pitched-dma"))
     return success();
   auto rhsTransfer = reads.front().getNextNode()->getAttrOfType<StringAttr>("dsa.transfer");
   bool filterMajor = rhsTransfer == "filter-major-dma";
-  if (!scaled && !filterMajor && rhsTransfer != "pitched-dma")
+  bool packRight = routed && rhsTransfer == "indexed-pack";
+  if (!scaled && !filterMajor && !packRight && rhsTransfer != "pitched-dma")
     return success();
 
   auto fn = p.fn;
@@ -855,7 +857,7 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
   int64_t leftPitch = scaled ? 0 : p.stride(left, af);
   int64_t rightPitch = scaled ? 0 : p.stride(right, filterMajor ? rf : rk);
   auto validPitch = [](int64_t pitch) { return pitch >= 0 && pitch <= INT32_MAX / 2; };
-  bool async = validPitch(leftPitch) && validPitch(rightPitch);
+  bool async = !packLeft && !packRight && validPitch(leftPitch) && validPitch(rightPitch);
   auto load = [&](Value dst, Value src, Value width, int64_t dp, int64_t sp,
                   Value rows, bool fullWidth) {
     if (fullWidth && dp == sp)
@@ -881,8 +883,16 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
             Value route = readIndex(p.routes(), s.add(row, i));
             Value token = s.quotient(route, routeWidth);
             Value destination = s.address(lhs, i, {bk});
-            Value source = inputAddress(left, af, ak, token, k, group);
-            b.create<TransferOp>(loc, destination, source, nk, async);
+            if (packLeft) {
+              s.loop(zero, nk, s.number(1), [&](Value j) {
+                Value source = inputAddress(left, af, ak, token, s.add(k, j), group);
+                Value value = b.create<LoadElementOp>(loc, inputType, source, zero);
+                b.create<StoreElementOp>(loc, destination, j, value);
+              });
+            } else {
+              Value source = inputAddress(left, af, ak, token, k, group);
+              b.create<TransferOp>(loc, destination, source, nk, async);
+            }
           });
         else
           load(lhs, inputAddress(left, af, ak, row, k, group), nk, bk, leftPitch,
@@ -895,12 +905,25 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
                      leftPitch == bk;
       if (!overlap)
         loadLeft();
-      Value rhsAddress = inputAddress(right, rf, rk, col, k, group);
-      if (filterMajor)
-        load(staged, rhsAddress, nk, bk, rightPitch, nc, p.shape[2] % bk == 0);
-      else
-        load(staged, rhsAddress, nc, bn, rightPitch, nk, p.shape[1] % bn == 0);
-      if (async)
+      if (packRight) {
+        s.loop(zero, nk, s.number(1), [&](Value kk) {
+          Value destination = s.address(rhs, kk, {bn});
+          s.loop(zero, nc, s.number(1), [&](Value j) {
+            Value source = inputAddress(right, rf, rk, s.add(col, j), s.add(k, kk), group);
+            Value value = b.create<LoadElementOp>(loc, inputType, source, zero);
+            b.create<StoreElementOp>(loc, destination, j, value);
+          });
+        });
+      } else {
+        Value rhsAddress = inputAddress(right, rf, rk, col, k, group);
+        if (filterMajor)
+          load(staged, rhsAddress, nk, bk, rightPitch, nc, p.shape[2] % bk == 0);
+        else
+          load(staged, rhsAddress, nc, bn, rightPitch, nk, p.shape[1] % bn == 0);
+      }
+      if (packLeft || packRight)
+        s.fence(FenceScope::All);
+      else if (async)
         s.fence(FenceScope::GlobalRead);
       if (overlap)
         loadLeft();
