@@ -2,6 +2,7 @@
 #include "compilerinfra/Assembly.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "Dialect.h.inc"
@@ -76,6 +77,174 @@ Value extract(OpBuilder &b, Location loc, Value vector, Value index) {
       loc, cast<WeftType>(vector.getType()).getElementType(), vector, index,
       b.getStringAttr("index"), UnitAttr());
 }
+
+WeftType panelVectorType(VectorType type) {
+  SmallVector<int64_t, 2> axes;
+  for (int64_t axis = 0; axis < type.getRank(); ++axis)
+    axes.push_back(axis + 1);
+  return WeftType::getValue(type.getContext(), type.getElementType(),
+                            type.getShape(), axes);
+}
+
+Value relabel(OpBuilder &b, Location loc, WeftType type, Value input,
+              ArrayRef<int64_t> order) {
+  if (input.getType() == type &&
+      cast<WeftType>(input.getType()).getAxes() == order)
+    return input;
+  return b.create<TaskReshapeOp>(loc, type, input, b.getDenseI64ArrayAttr(order));
+}
+
+Value panelNative(OpBuilder &b, Location loc, Value value) {
+  auto type = cast<VectorType>(value.getType());
+  auto nativeType = panelVectorType(type);
+  if (auto bridge = value.getDefiningOp<UnrealizedConversionCastOp>())
+    if (bridge.getInputs().size() == 1)
+      if (auto original = dyn_cast<WeftType>(bridge.getInputs()[0].getType()))
+        return relabel(b, loc, nativeType, bridge.getInputs()[0], original.getAxes());
+  return castBetween(b, loc, nativeType, value);
+}
+
+struct PanelBridge : OpRewritePattern<UnrealizedConversionCastOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(UnrealizedConversionCastOp op,
+                                PatternRewriter &rw) const override {
+    if (op.getInputs().size() != 1 || op.getOutputs().size() != 1)
+      return failure();
+    auto result = dyn_cast<WeftType>(op.getResult(0).getType());
+    auto input = op.getInputs()[0].getDefiningOp<UnrealizedConversionCastOp>();
+    if (!result || !input || input.getInputs().size() != 1)
+      return failure();
+    Value origin = input.getInputs()[0];
+    auto original = dyn_cast<WeftType>(origin.getType());
+    if (!original || original.getDims() != result.getDims() ||
+        original.getElementType() != result.getElementType())
+      return failure();
+    rw.replaceOp(op, relabel(rw, op.getLoc(), result, origin, original.getAxes()));
+    return success();
+  }
+};
+
+struct PanelTranspose : OpRewritePattern<vector::TransposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::TransposeOp op,
+                                PatternRewriter &rw) const override {
+    Value input = panelNative(rw, op.getLoc(), op.getVector());
+    auto axes = cast<WeftType>(input.getType()).getAxes();
+    SmallVector<int64_t, 2> order;
+    for (int64_t axis : op.getPermutation())
+      order.push_back(axes[axis]);
+    Value result = relabel(rw, op.getLoc(), panelVectorType(op.getResultVectorType()),
+                           input, order);
+    rw.replaceOp(op, castBetween(rw, op.getLoc(), op.getType(), result));
+    return success();
+  }
+};
+
+struct PanelExtract : OpRewritePattern<vector::ExtractOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::ExtractOp op,
+                                PatternRewriter &rw) const override {
+    auto positions = op.getStaticPosition();
+    auto shape = op.getVector().getType().getShape();
+    if (positions.empty() || positions.size() > 2 || shape.size() > 2 ||
+        !op.getDynamicPosition().empty())
+      return failure();
+    auto loc = op.getLoc();
+    Value input = panelNative(rw, loc, op.getVector());
+    auto index = constant(rw, loc, positions.front());
+    if (shape.size() == 1) {
+      rw.replaceOp(op, extract(rw, loc, input, index));
+      return success();
+    }
+    auto row = WeftType::getValue(rw.getContext(),
+                                  op.getVector().getType().getElementType(),
+                                  shape.take_back(), {2});
+    Value selected = rw.create<TaskExtractOp>(loc, row, input, index,
+                                              "index", rw.getUnitAttr());
+    if (positions.size() == 2) {
+      rw.replaceOp(op, extract(rw, loc, selected, constant(rw, loc, positions.back())));
+    } else {
+      auto type = cast<VectorType>(op.getType());
+      Value result = relabel(rw, loc, panelVectorType(type), selected, row.getAxes());
+      rw.replaceOp(op, castBetween(rw, loc, type, result));
+    }
+    return success();
+  }
+};
+
+struct PanelInsert : OpRewritePattern<vector::InsertOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::InsertOp op,
+                                PatternRewriter &rw) const override {
+    auto row = dyn_cast<VectorType>(op.getSource().getType());
+    if (op.getStaticPosition().size() != 1 || !op.getDynamicPosition().empty() ||
+        (row && row.getRank() != 1))
+      return failure();
+    auto loc = op.getLoc();
+    Value target = panelNative(rw, loc, op.getDest());
+    Value source = op.getSource();
+    if (row) {
+      source = relabel(rw, loc, WeftType::getValue(rw.getContext(), row.getElementType(),
+                                                   row.getShape(), {2}),
+                       panelNative(rw, loc, source), {1});
+    }
+    Value inserted = rw.create<TaskUpdateOp>(
+        loc, target.getType(), target, source,
+        constant(rw, loc, op.getStaticPosition().front()),
+        row ? rw.getUnitAttr() : UnitAttr());
+    rw.replaceOp(op, castBetween(rw, loc, op.getType(), inserted));
+    return success();
+  }
+};
+
+struct PanelConstant : OpRewritePattern<arith::ConstantOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(arith::ConstantOp op,
+                                PatternRewriter &rw) const override {
+    auto type = dyn_cast<VectorType>(op.getType());
+    auto elements = dyn_cast<SplatElementsAttr>(op.getValue());
+    if (!type || !elements)
+      return failure();
+    auto loc = op.getLoc();
+    Value scalar = rw.create<TaskConstOp>(loc, type.getElementType(),
+                                         elements.getSplatValue<TypedAttr>());
+    rw.replaceOp(op, castBetween(rw, loc, type,
+        splat(rw, loc, panelVectorType(type), scalar)));
+    return success();
+  }
+};
+
+struct PanelExtend : OpRewritePattern<arith::ExtFOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(arith::ExtFOp op,
+                                PatternRewriter &rw) const override {
+    auto type = dyn_cast<VectorType>(op.getType());
+    if (!type || type.getRank() != 1)
+      return failure();
+    auto loc = op.getLoc();
+    Value extended = rw.create<TaskCastOp>(loc, panelVectorType(type),
+                                           panelNative(rw, loc, op.getIn()), "cast");
+    rw.replaceOp(op, castBetween(rw, loc, type, extended));
+    return success();
+  }
+};
+
+struct PanelFMA : OpRewritePattern<vector::FMAOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::FMAOp op,
+                                PatternRewriter &rw) const override {
+    auto loc = op.getLoc();
+    Value lhs = panelNative(rw, loc, op.getLhs());
+    Value rhs = panelNative(rw, loc, op.getRhs());
+    Value acc = panelNative(rw, loc, op.getAcc());
+    auto contract = arith::FastMathFlagsAttr::get(
+        rw.getContext(), arith::FastMathFlags::contract);
+    Value product = binary(rw, loc, "mul", lhs, rhs, contract);
+    Value sum = binary(rw, loc, "add", acc, product, contract);
+    rw.replaceOp(op, castBetween(rw, loc, op.getType(), sum));
+    return success();
+  }
+};
 
 struct Broadcast : OpRewritePattern<vector::BroadcastOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -505,15 +674,18 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
 LogicalResult realizeOrderedContractions(Operation &kernel,
                                          const compilerinfra::TargetProfile &profile) {
   SmallVector<Operation *> stripOps;
+  SmallVector<Operation *> outerOps;
   kernel.walk([&](vector::ContractionOp contract) {
+    if (contract->hasAttr("weft.outer_product")) {
+      outerOps.push_back(contract);
+      return;
+    }
     for (Value operand : contract->getOperands())
       if (auto bridge = operand.getDefiningOp<UnrealizedConversionCastOp>())
         stripOps.push_back(bridge);
     stripOps.push_back(contract);
     llvm::append_range(stripOps, contract->getUsers());
   });
-  if (stripOps.empty())
-    return success();
   RewritePatternSet patterns(kernel.getContext());
   patterns.add<ValueContraction>(kernel.getContext(), profile, true);
   patterns.add<ValueContraction>(kernel.getContext(), profile, false);
@@ -522,7 +694,62 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
   config.strictMode = GreedyRewriteStrictness::ExistingAndNewOps;
   config.fold = false;
   config.cseConstants = false;
-  return applyOpPatternsGreedily(stripOps, std::move(patterns), config);
+  if (!stripOps.empty() &&
+      failed(applyOpPatternsGreedily(stripOps, std::move(patterns), config)))
+    return failure();
+  if (outerOps.empty())
+    return success();
+
+  RewritePatternSet lowering(kernel.getContext());
+  vector::populateVectorContractLoweringPatterns(
+      lowering, vector::VectorTransformsOptions().setVectorTransformsOptions(
+                    vector::VectorContractLowering::OuterProduct),
+      /*benefit=*/1, /*disableOuterProductLowering=*/true);
+  if (failed(applyOpPatternsGreedily(outerOps, std::move(lowering), config)))
+    return failure();
+
+  // Keep the panel transpose as one permutation. Folding scalar extracts
+  // through it first would lose the shared rearrangement of the loaded panel.
+  SmallVector<Operation *> transposes, products;
+  kernel.walk([&](Operation *op) {
+    if (isa<vector::TransposeOp>(op))
+      transposes.push_back(op);
+    if (isa<vector::OuterProductOp>(op))
+      products.push_back(op);
+  });
+  RewritePatternSet transpose(kernel.getContext());
+  transpose.add<PanelTranspose>(kernel.getContext());
+  if (failed(applyOpPatternsGreedily(transposes, std::move(transpose), config)))
+    return failure();
+  RewritePatternSet expand(kernel.getContext());
+  vector::populateVectorOuterProductLoweringPatterns(expand);
+  config.fold = true;
+  if (failed(applyOpPatternsGreedily(products, std::move(expand), config)))
+    return failure();
+
+  SmallVector<Operation *> expanded;
+  kernel.walk([&](Operation *op) {
+    if (isa<vector::TransposeOp, vector::ExtractOp, vector::InsertOp,
+            vector::FMAOp, vector::BroadcastOp, UnrealizedConversionCastOp>(op) ||
+        (isa<arith::ConstantOp, arith::ExtFOp>(op) &&
+         isa<VectorType>(op->getResult(0).getType())))
+      expanded.push_back(op);
+  });
+  RewritePatternSet conversion(kernel.getContext());
+  conversion.add<PanelExtract, PanelInsert, PanelConstant,
+                 PanelExtend, PanelFMA, PanelBridge, Broadcast, Reconcile>(
+      kernel.getContext());
+  config.fold = false;
+  if (failed(applyOpPatternsGreedily(expanded, std::move(conversion), config)))
+    return failure();
+  return kernel.walk([](Operation *op) {
+    if (op->getName().getDialectNamespace() != "vector" ||
+        isa<vector::TransferReadOp, vector::TransferWriteOp, vector::ReductionOp,
+            vector::GatherOp, vector::CreateMaskOp, vector::StepOp>(op))
+      return WalkResult::advance();
+    op->emitError("cannot legalize expanded panel operation");
+    return WalkResult::interrupt();
+  }).wasInterrupted() ? failure() : success();
 }
 
 void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {

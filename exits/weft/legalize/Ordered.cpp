@@ -6,10 +6,12 @@
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
+#include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
+#include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
@@ -31,6 +33,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/JSON.h"
 #include <map>
+#include <numeric>
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
@@ -130,7 +133,8 @@ struct OrderedLowerer {
   std::optional<intentdsl::cpu::OrderedDotPanel> separateScores;
   DenseSet<Operation *> stripScoreOperations;
   SmallVector<TaskTerm> scoreRows;
-  int64_t projectionTile = 0, projectionOwnerAxis = 0;
+  int64_t projectionTile = 0, projectionWidth = 0, projectionOwnerAxis = 0;
+  int64_t projectionScratchBytes = 0;
   DenseMap<Value,Value> atomicOrigins;
   bool isRvv = false;
 
@@ -354,7 +358,7 @@ struct OrderedLowerer {
 
   TaskTerm contractStrip(TaskTerm lhs, TaskTerm rhs, TaskTerm carry,
                          bool transposeRhs, arith::FastMathFlagsAttr fastmath,
-                         StringAttr engine = {}) {
+                         StringAttr engine = {}, bool outerProduct = false) {
     auto typeOf = [&](TaskTerm term) {
       return cast<intentdsl::wefthost::WeftType>(
           intentdsl::wefthost::parseWeftType(b.getContext(), term.type));
@@ -385,17 +389,20 @@ struct OrderedLowerer {
       contract->setAttr("ci.implementation", engine);
     if (fastmath)
       contract->setAttr("fastmath", fastmath);
+    if (outerProduct)
+      contract->setAttr("weft.outer_product", b.getUnitAttr());
     return {b.create<UnrealizedConversionCastOp>(loc, typeOf(carry),
                                                  contract.getResult()).getResult(0),
             carry.type};
   }
 
   TaskTerm contractValueStrip(TaskTerm weights, TaskTerm values, TaskTerm carry,
-                              arith::AddFOp update, StringAttr engine = {}) {
+                              arith::AddFOp update, StringAttr engine = {},
+                              bool outerProduct = false) {
     if (!engine)
       engine = update->getAttrOfType<StringAttr>("cpu.pv_engine");
     return contractStrip(weights, values, carry, false, update.getFastmathAttr(),
-                         engine);
+                         engine, outerProduct);
   }
 
   TaskTerm completeStrips(scf::ForOp loop, int64_t extent, int64_t width) {
@@ -853,13 +860,10 @@ struct OrderedLowerer {
             ->getResult(0);
     auto mask = newVec(scoreMask, panel("i1"));
     auto zeros = newVec(scoreZero, panel("f32"));
-    auto init = newVec(scoreZero, accTy), zero = idx(0), tile = idx(T);
+    auto zero = idx(0), tile = idx(T);
     auto slice = slice2D(view, p.read->getOperands().drop_front().drop_back(),
                          axes.size() - 2, axes.size() - 1);
     SmallVector<Attribute> massTypes(withMass ? batch : 0, b.getStringAttr("f32"));
-    SmallVector<Attribute> carryTypes{b.getStringAttr(accTy)};
-    llvm::append_range(carryTypes, massTypes);
-    auto types = b.getArrayAttr(carryTypes);
     auto fullTokens = completeStrips(loop, p.tokens, T);
     // Bound the projection of a conjunctive token mask over the owner group.
     // A panel outside any conjunct has zero weights for positive normal divisors.
@@ -903,7 +907,54 @@ struct OrderedLowerer {
     auto element = scalarType(cast<MemRefType>(view.getType()).getElementType());
     auto rhsTy = panelType(element, {T, N}, {token, column});
     auto one = idx(1);
-    SmallVector<Value> outerArgs{zero.v, fullTokens.v, tile.v, init.v};
+    auto update = cast<arith::AddFOp>(p.add);
+    int64_t width = projectionWidth;
+    bool outerProduct = !p.add->hasAttr("cpu.pv_engine") &&
+                        intentdsl::kir::hasFastMath(update, arith::FastMathFlags::contract);
+    bool tiledOutput = limits.empty() && outerProduct &&
+                       width > 0 && width < N && N % width == 0 &&
+                       N <= projectionScratchBytes / (batch * int64_t(sizeof(float)));
+    Value outputStorage;
+    auto storeOutput = [&](TaskTerm value, TaskTerm offsets, TaskTerm valid) {
+      makeOp(b, loc, "task_ptr_store", {outputStorage, offsets.v, valid.v, value.v},
+             {}, {b.getNamedAttr("ptr_type", scratchTy),
+                  b.getNamedAttr("val_type", b.getStringAttr(value.type))});
+    };
+    auto loadOutput = [&](TaskTerm offsets, TaskTerm valid, TaskTerm padding) -> TaskTerm {
+      auto *read = makeOp(b, loc, "task_ptr_load",
+                          {outputStorage, offsets.v, valid.v, padding.v},
+                          {b.getIndexType()}, {b.getNamedAttr("ptr_type", scratchTy),
+                          b.getNamedAttr("val_type", b.getStringAttr(padding.type))});
+      return {read->getResult(0), padding.type};
+    };
+    SmallVector<Attribute> carryTypes;
+    SmallVector<Value> outerArgs{zero.v, fullTokens.v, tile.v};
+    if (tiledOutput) {
+      outputStorage =
+          makeOp(b, loc, "task_local_alloc", {}, {b.getIndexType()},
+                 {b.getNamedAttr("elements", b.getI64IntegerAttr(batch * N)),
+                  b.getNamedAttr("alignment", b.getI64IntegerAttr(64)),
+                  b.getNamedAttr("ptr_type", scratchTy)})
+              ->getResult(0);
+      auto positions = ramp(N, column);
+      auto rowZeros = newVec(scoreZero, colTy);
+      auto rowValid = newVec(scoreMask, panelType("i1", {N}, {column}));
+      auto *initialize = makeOp(b, loc, "task_for", {zero.v, idx(batch).v, one.v},
+                                 {}, {b.getNamedAttr("iter_types", b.getArrayAttr({}))}, 1);
+      OpBuilder::InsertionGuard initGuard(b);
+      auto &body = initialize->getRegion(0).emplaceBlock();
+      Value row = body.addArgument(b.getIndexType(), loc);
+      b.setInsertionPointToStart(&body);
+      auto base = bin("mul", castOp({row, "index"}, "si64"),
+                      lit(std::to_string(N), "si64"), "si64");
+      storeOutput(rowZeros, bin("add", base, positions, positions.type), rowValid);
+      makeOp(b, loc, "task_yield");
+    } else {
+      carryTypes.push_back(b.getStringAttr(accTy));
+      outerArgs.push_back(newVec(scoreZero, accTy).v);
+    }
+    llvm::append_range(carryTypes, massTypes);
+    auto types = b.getArrayAttr(carryTypes);
     if (withMass)
       for (auto &lane : lanes)
         outerArgs.push_back(lane.at(loop.getInitArgs().front()).v);
@@ -915,12 +966,15 @@ struct OrderedLowerer {
       OpBuilder::InsertionGuard outerGuard(b);
       auto &bb = outer->getRegion(0).emplaceBlock();
       TaskTerm start{bb.addArgument(b.getIndexType(), loc), "index"};
-      TaskTerm prior{bb.addArgument(b.getIndexType(), loc), accTy};
+      TaskTerm prior, rhs;
+      if (!tiledOutput)
+        prior = {bb.addArgument(b.getIndexType(), loc), accTy};
       SmallVector<Value> innerArgs{zero.v, tile.v, one.v};
       for (auto type : massResults)
         innerArgs.push_back(bb.addArgument(type, loc));
       b.setInsertionPointToStart(&bb);
-      auto rhs = subview2D(slice, start.v, zero.v, T, N, true, rhsTy);
+      if (!tiledOutput)
+        rhs = subview2D(slice, start.v, zero.v, T, N, true, rhsTy);
       Operation *skip = nullptr;
       if (!limits.empty()) {
         TaskTerm outside;
@@ -1008,8 +1062,31 @@ struct OrderedLowerer {
                  {b.getNamedAttr("ptr_type", scratchTy),
                   b.getNamedAttr("val_type", b.getStringAttr(panel("f32")))});
       auto lhs = castOp({weights->getResult(0), panel("f32")}, panel(element));
-      auto next = contractValueStrip(lhs, rhs, prior, cast<arith::AddFOp>(p.add));
-      SmallVector<Value> outputs{next.v};
+      SmallVector<Value> outputs;
+      if (tiledOutput) {
+        auto outputTile = panelType("f32", {batch, width}, {owner, column});
+        auto valueTile = panelType(element, {T, width}, {token, column});
+        auto positions = bin("add",
+            bin("mul", ramp(batch, owner), lit(std::to_string(N), "si64"), rowsTy),
+            ramp(width, column), panelType("si64", {batch, width}, {owner, column}));
+        auto padding = newVec(scoreZero, outputTile);
+        auto valid = newVec(scoreMask, panelType("i1", {batch, width}, {owner, column}));
+        auto *columns = makeOp(b, loc, "task_for", {zero.v, idx(N).v, idx(width).v},
+                                {}, {b.getNamedAttr("iter_types", b.getArrayAttr({}))}, 1);
+        OpBuilder::InsertionGuard columnGuard(b);
+        auto &body = columns->getRegion(0).emplaceBlock();
+        TaskTerm col{body.addArgument(b.getIndexType(), loc), "index"};
+        b.setInsertionPointToStart(&body);
+        auto indices = bin("add", positions, castOp(col, "si64"), positions.type);
+        auto output = loadOutput(indices, valid, padding);
+        auto values = subview2D(slice, start.v, col.v, T, width, true, valueTile);
+        auto partial = contractValueStrip(lhs, values, output, update, {}, true);
+        storeOutput(partial, indices, valid);
+        makeOp(b, loc, "task_yield");
+      } else {
+        outputs.push_back(
+            contractValueStrip(lhs, rhs, prior, update, {}, outerProduct && width == N).v);
+      }
       llvm::append_range(outputs, sums);
       makeOp(b, loc, "task_yield", outputs, {},
              {b.getNamedAttr("val_types", types)});
@@ -1020,11 +1097,20 @@ struct OrderedLowerer {
       }
     }
     for (int64_t l = 0; l < batch; ++l) {
-      auto row = extractRow({outer->getResult(0), accTy}, idx(l), colTy, true);
+      TaskTerm row;
+      if (tiledOutput) {
+        auto positions = ramp(N, column);
+        auto indices = bin("add", positions, lit(std::to_string(l * N), "si64"),
+                           positions.type);
+        row = loadOutput(indices, newVec(scoreMask, panelType("i1", {N}, {column})),
+                         newVec(scoreZero, colTy));
+      } else {
+        row = extractRow({outer->getResult(0), accTy}, idx(l), colTy, true);
+      }
       lanes[l][loop.getResults().back()] = row;
       SmallVector<Value> initial;
       if (withMass) {
-        Value mass = outer->getResult(l + 1);
+        Value mass = outer->getResult(l + !tiledOutput);
         lanes[l][loop.getResult(0)] = {mass, "f32"};
         initial.push_back(mass);
       }
@@ -2126,6 +2212,9 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
   int64_t batch = foldTile ? foldTile[0] : bAttr.getInt();
 
   OrderedLowerer lowerer{fn, space, b, loc, batch};
+  if (auto *machine = profile.services.get<intentdsl::cpu::RowMachine>())
+    lowerer.projectionScratchBytes =
+        std::min(machine->ownerStackBytes, machine->l1CacheBytes);
   lowerer.isRvv = rvv;
   lowerer.lanes.resize(batch);
   MLIRContext *ctx = fn.getContext();
@@ -2626,6 +2715,8 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
             ka[ka.size() - 2] != ka.back() && owner != ka.back())
           lowerer.separateScores = qk;
         lowerer.projectionTile = tile.getInt();
+        if (auto columns = geom.getAs<IntegerAttr>("value_width"))
+          lowerer.projectionWidth = columns.getInt();
         lowerer.projectionOwnerAxis = owner;
       }
     }

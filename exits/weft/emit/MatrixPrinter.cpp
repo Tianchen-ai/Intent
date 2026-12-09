@@ -499,6 +499,20 @@ TerminalPrinter weftTerminalPrinter() {
                return llvm::Error::success();
              });
 
+  enterLocal("weft_host.task_update",
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string state = formatWeftType(view.resultType(0));
+               std::string value = formatWeftType(view.operandType(1));
+               StringRef selectors = view.attr("keep_columns")
+                                         ? "\"index\",\"all\""
+                                         : "\"index\"";
+               c.line(irId(view.result(0)) + "=\"weft_kernel.update\"(" +
+                      irId(view.operand(0)) + "," + irId(view.operand(1)) + "," +
+                      irId(view.operand(2)) + ") <{selectors=[" + selectors.str() +
+                      "]}>:(" + state + "," + value + ",index)->" + state);
+               return llvm::Error::success();
+             });
+
   enterLocal("weft_host.task_lookup",
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                c.line(irId(view.result(0)) + "=\"weft_kernel.lookup\"(" +

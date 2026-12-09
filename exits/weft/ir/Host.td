@@ -217,6 +217,12 @@ def TaskExtractOp : Op<WeftHost_Dialect, "task_extract"> {
   let results = (outs AnyType:$res);
 }
 
+def TaskUpdateOp : Op<WeftHost_Dialect, "task_update"> {
+  let arguments = (ins AnyType:$input, AnyType:$value, Index:$point,
+                       OptionalAttr<UnitAttr>:$keep_columns);
+  let results = (outs AnyType:$res);
+}
+
 def TaskLookupOp : Op<WeftHost_Dialect, "task_lookup"> {
   let arguments = (ins AnyType:$table, AnyType:$indices, StrAttr:$bounds);
   let results = (outs AnyType:$res);
