@@ -85,6 +85,13 @@ struct ProductSchedule {
   }
   void transfer(Value dst, Value src, Value width, int64_t dp, int64_t sp,
                 Value rows, bool async = false) {
+    auto liveWidth = getConstantIntValue(width);
+    auto liveRows = getConstantIntValue(rows);
+    if (liveRows == 1 || (dp == sp && liveWidth == dp)) {
+      Value elements = liveRows == 1 ? width : mul(rows, width);
+      b.create<TransferOp>(loc, dst, src, elements, async);
+      return;
+    }
     Value tail = b.create<arith::SubIOp>(loc, rows, number(1));
     b.create<StridedTransferOp>(loc, dst, src, width, number(dp), number(sp),
                                tail, async);
@@ -454,14 +461,16 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
       s.transfer(dst, src, width, dp, sp, rows, async);
   };
   s.loop(workers.getId(), workers.getLimit(), workers.getStride(), [&](Value job) {
-    Value group = s.quotient(job, mTiles * nTiles);
-    Value row = s.mul(b.create<arith::RemSIOp>(loc, s.quotient(job, nTiles),
-                                              s.number(mTiles)), s.number(bm));
+    Value group = p.shape[3] == 1 ? zero : s.quotient(job, mTiles * nTiles);
+    Value rowTile = s.quotient(job, nTiles);
+    if (p.shape[3] != 1)
+      rowTile = b.create<arith::RemSIOp>(loc, rowTile, s.number(mTiles));
+    Value row = s.mul(rowTile, s.number(bm));
     Value col = s.mul(b.create<arith::RemSIOp>(loc, job, s.number(nTiles)), s.number(bn));
     Value nr = live(p.shape[0], row, bm), nc = live(p.shape[1], col, bn);
     if (!p.shape[2])
       b.create<LocalFillOp>(loc, acc, s.number(bm * bn), floatZero);
-    s.loop(zero, s.number(p.shape[2]), s.number(bk), [&](Value k) {
+    auto panel = [&](Value k) {
       Value nk = live(p.shape[2], k, bk);
       if (p.shape[0] % bm || p.shape[2] % bk)
         b.create<LocalFillOp>(loc, lhs, s.number(bm * bk), halfZero);
@@ -484,10 +493,16 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
         s.fence(FenceScope::Compute);
       }
       b.create<TransferOp>(loc, filter, packed, s.number(bk * bn), false);
-      Value carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, k, zero);
+      Value carry;
+      if (k != zero)
+        carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, k, zero);
       b.create<PanelContractOp>(loc, acc, lhs, packed, filter, carry, bm, bn, bk, false);
       s.fence(FenceScope::Compute);
-    });
+    };
+    if (p.shape[2] > bk)
+      s.loop(zero, s.number(p.shape[2]), s.number(bk), panel);
+    else if (p.shape[2] > 0)
+      panel(zero);
     Value result = acc;
     if (narrow) {
       result = s.fragment(acc, 0, b.getF16Type());
