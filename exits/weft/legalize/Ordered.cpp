@@ -2485,7 +2485,7 @@ struct OrderedLowerer {
 
     for (auto &op : body) {
       if ((!scoreRows.empty() && &op == separateScores->dot) || narrowed(&op) ||
-          multiplied(&op))
+          multiplied(&op) || op.hasAttr("cpu.task_setup"))
         continue;
       if (failed(lowerOp(op, activeLanes, laneStart)))
         return failure();
@@ -2576,14 +2576,25 @@ struct OrderedLowerer {
     StringRef kind = op.getName().stripDialect();
     if (kind == "end" || name == "cpu.local_buffer" || isa<memref::AllocaOp>(op))
       return success();
-    if (Value storage = intentdsl::kir::privateStorage(op)) {
-      bool read = name == "cpu.buffer_load";
+    auto load = dyn_cast<memref::LoadOp>(op);
+    auto store = dyn_cast<memref::StoreOp>(op);
+    Value shared = load ? load.getMemref() : store ? store.getMemref() : Value();
+    if (!shared || !intentdsl::cpu::isTaskPrivateBuffer(shared))
+      shared = {};
+    Value storage = shared ? shared : intentdsl::kir::privateStorage(op);
+    if (storage) {
+      bool read = load || name == "cpu.buffer_load";
       Type ty = cast<MemRefType>(storage.getType()).getElementType();
       auto elem = scalarType(ty);
+      bool emitOnce = read && shared && operandsUniform(op, laneStart, activeLanes);
       for (int64_t l = laneStart; l < laneStart + activeLanes; ++l) {
+        if (emitOnce && l != laneStart) {
+          lanes[l][op.getResult(0)] = lanes[laneStart].at(op.getResult(0));
+          continue;
+        }
         auto ptr = lanes[l].at(storage);
         auto offset = castOp(lanes[l].at(op.getOperands().back()), "si64");
-        if (batch > 1) {
+        if (!shared && batch > 1) {
           offset = bin("mul", offset, lit(std::to_string(batch), "si64"), "si64");
           if (l)
             offset = bin("add", offset, lit(std::to_string(l), "si64"), "si64");
@@ -3972,12 +3983,18 @@ LogicalResult lowerWeftOrdered(func::FuncOp fn,
     auto ty = alloc.getType();
     std::string ptr = "!weft_kernel.pointer<" + lowerer.scalarType(ty.getElementType()) + ">";
     Value buf = makeOp(b, loc, "task_local_alloc", {}, {b.getIndexType()},
-                         {b.getNamedAttr("elements", b.getI64IntegerAttr(ty.getNumElements() * batch)),
+                         {b.getNamedAttr("elements", b.getI64IntegerAttr(
+                              ty.getNumElements() *
+                              (intentdsl::cpu::isTaskPrivateBuffer(alloc) ? 1 : batch))),
                           b.getNamedAttr("alignment", b.getI64IntegerAttr(64)),
                           b.getNamedAttr("ptr_type", b.getStringAttr(ptr))})->getResult(0);
     for (auto &lane : lowerer.lanes)
       lane[alloc.getResult()] = {buf, ptr};
   }
+  for (auto &op : llvm::make_range(srcBb.begin(),
+                                  intentdsl::cpu::taskSetupEnd(srcBb)->getIterator()))
+    if (failed(lowerer.lowerSingleOpInBlock(op, 1, 0)))
+      return failure();
   Operation *localBufOp = nullptr;
   for (Operation &op : srcBb) {
     if (op.getName().getStringRef() == "cpu.local_buffer") {

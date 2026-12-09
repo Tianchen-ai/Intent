@@ -209,6 +209,8 @@ bool independentAccesses(ArrayRef<Access> accesses, func::FuncOp fn,
           return false;
         continue;
       }
+      if (isTaskPrivateBuffer(writer.view) || isTaskPrivateBuffer(other.view))
+        continue;
       auto a = aliasGroup(fn, facts, writer.view);
       auto b = aliasGroup(fn, facts, other.view);
       if (!a || !b || *a < 0 || *b < 0 || a == b)

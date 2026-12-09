@@ -153,6 +153,41 @@ struct Transfer : OpRewritePattern<Op> {
       return failure();
     Value view = binding.getInputs().front();
     auto viewType = dyn_cast<WeftType>(view.getType());
+    if (viewType && viewType.getKind() == WeftTypeKind::Pointer &&
+        op.getIndices().size() == 1) {
+      auto vectorType = memberVectorType(type);
+      Value lanes = iota(rw, loc, type.getNumElements());
+      auto indexType = cast<WeftType>(lanes.getType());
+      Value offsets = binary(rw, loc, "add", lanes,
+          splat(rw, loc, indexType, op.getIndices().front()));
+      auto maskType = WeftType::getValue(rw.getContext(), rw.getI1Type(),
+                                        vectorType.getDims(), vectorType.getAxes());
+      Value mask = op.getMask() ? native(rw, loc, op.getMask()) : Value{};
+      if (!op.isDimInBounds(0)) {
+        auto storage = cast<MemRefType>(op.getSource().getType());
+        Value valid = compare(rw, loc, "lt", offsets,
+            splat(rw, loc, indexType, constant(rw, loc, storage.getDimSize(0))));
+        Value nonnegative = compare(rw, loc, "ge", offsets,
+            splat(rw, loc, indexType, constant(rw, loc, 0)));
+        valid = binary(rw, loc, "and", valid, nonnegative);
+        mask = mask ? binary(rw, loc, "and", mask, valid) : valid;
+      }
+      if (!mask) {
+        Value yes = rw.create<TaskConstOp>(loc, rw.getI1Type(), rw.getBoolAttr(true));
+        mask = splat(rw, loc, maskType, yes);
+      }
+      if constexpr (read) {
+        Value result = rw.create<TaskPtrLoadOp>(
+            loc, vectorType, view, offsets, mask,
+            splat(rw, loc, vectorType, native(rw, loc, op.getPadding())));
+        rw.replaceOp(op, castBetween(rw, loc, type, result));
+      } else {
+        rw.create<TaskPtrStoreOp>(loc, view, offsets, mask,
+                                 native(rw, loc, op.getVector()));
+        rw.eraseOp(op);
+      }
+      return success();
+    }
     if (!viewType || viewType.getKind() != WeftTypeKind::View ||
         viewType.getDims().size() != op.getIndices().size() ||
         (!op.isDimInBounds(0) && viewType.getDims().back() <= 0))

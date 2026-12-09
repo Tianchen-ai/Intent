@@ -936,6 +936,60 @@ struct OrderedLowerer {
       map.map(alloc.getResult(), privateStacks.at(alloc.getResult()));
       return success();
     }
+    if (auto load = dyn_cast<memref::LoadOp>(op);
+        load && intentdsl::cpu::isTaskPrivateBuffer(load.getMemref())) {
+      Value pointer = privateStacks.at(load.getMemref());
+      Value index = map.lookup(load.getIndices().front());
+      map.map(load, makeOp(b, loc, "load_scalar", {pointer, index},
+                           {load.getType()})->getResult(0));
+      return success();
+    }
+    if (auto store = dyn_cast<memref::StoreOp>(op);
+        store && intentdsl::cpu::isTaskPrivateBuffer(store.getMemref())) {
+      makeOp(b, loc, "store_scalar",
+             {privateStacks.at(store.getMemref()),
+              map.lookup(store.getIndices().front()), map.lookup(store.getValue())});
+      return success();
+    }
+    if (auto read = dyn_cast<vector::TransferReadOp>(op);
+        read && intentdsl::cpu::isTaskPrivateBuffer(read.getSource())) {
+      Value pointer = privateStacks.at(read.getSource());
+      Value index = map.lookup(read.getIndices().front());
+      auto type = read.getVectorType();
+      auto width = b.getI64IntegerAttr(type.getNumElements());
+      Value result;
+      if (read.getMask()) {
+        Value pad = b.create<vector::BroadcastOp>(loc, type,
+                                                   map.lookup(read.getPadding()));
+        result = makeOp(b, loc, "masked_slice",
+                        {pointer, index, map.lookup(read.getMask()), pad},
+                        {type},
+                        {b.getNamedAttr("width", width),
+                         b.getNamedAttr("bytes", b.getI64IntegerAttr(
+                             llvm::divideCeil(type.getElementTypeBitWidth(), 8)))})
+                     ->getResult(0);
+      } else {
+        result = makeOp(b, loc, "load_slice", {pointer, index}, {type},
+                        {b.getNamedAttr("width", width)})->getResult(0);
+      }
+      map.map(read, result);
+      return success();
+    }
+    if (auto write = dyn_cast<vector::TransferWriteOp>(op);
+        write && intentdsl::cpu::isTaskPrivateBuffer(write.getSource())) {
+      SmallVector<Value> operands{privateStacks.at(write.getSource()),
+                                  map.lookup(write.getIndices().front()),
+                                  map.lookup(write.getVector())};
+      if (write.getMask()) {
+        operands.push_back(map.lookup(write.getMask()));
+        makeOp(b, loc, "masked_store", operands, {},
+               {b.getNamedAttr("width", b.getI64IntegerAttr(
+                   write.getVectorType().getNumElements()))});
+      } else {
+        makeOp(b, loc, "store_slice", operands);
+      }
+      return success();
+    }
     if (n == "cpu.all_finite") {
       if (!valuePanel) {
         map.map(op.getResult(0), b.create<arith::ConstantIntOp>(loc, 0, 1));
@@ -1380,11 +1434,14 @@ struct OrderedLowerer {
   LogicalResult
   lowerBlock(Block &srcBb, SmallVectorImpl<IRMapping> &lanes,
              Operation *start = nullptr, Operation *stop = nullptr,
-             const intentdsl::cpu::FoldRemainder *fringe = nullptr) {
+             const intentdsl::cpu::FoldRemainder *fringe = nullptr,
+             bool taskSetup = false) {
     const bool vecActive = batchSimd && lanes.size() == size_t(batch);
     auto begin = start ? start->getIterator() : srcBb.begin();
     auto end = stop ? stop->getIterator() : srcBb.getTerminator()->getIterator();
     for (auto &op : llvm::make_range(begin, end)) {
+      if (!taskSetup && op.hasAttr("cpu.task_setup"))
+        continue;
       if (auto w = dyn_cast<scf::WhileOp>(op)) {
         for (auto init : w.getInits())
           materializeScalarLanes(init, lanes);
@@ -2877,6 +2934,8 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
       }
       if (coordinates.empty() || !refsVal(refsVal, coordinates.back(), index))
         return 0;
+      if (intentdsl::cpu::isTaskPrivateBuffer(source))
+        return width;
       auto strides = lowerer.argArray(source, "cpu.strides");
       return strides && !strides.empty() && strides.asArrayRef().back() == 1
                  ? width
@@ -2975,8 +3034,20 @@ LogicalResult lowerMojoOrdered(func::FuncOp fn,
     lowerer.privateStacks[alloc.getResult()] =
         makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
                {b.getNamedAttr("dtype", TypeAttr::get(ty.getElementType())),
-                b.getNamedAttr("count", b.getI64IntegerAttr(batch * ty.getNumElements()))})
+                b.getNamedAttr("count", b.getI64IntegerAttr(
+                     ty.getNumElements() *
+                     (intentdsl::cpu::isTaskPrivateBuffer(alloc) ? 1 : batch)))})
             ->getResult(0);
+  }
+  Block &ownerBody = space.getRegion(0).front();
+  auto *setupEnd = intentdsl::cpu::taskSetupEnd(ownerBody);
+  if (setupEnd != &ownerBody.front()) {
+    SmallVector<IRMapping, 1> setup(1);
+    for (auto [orig, target] : llvm::zip(fn.getArguments(), paramVals))
+      setup.front().map(orig, target);
+    if (failed(lowerer.lowerBlock(ownerBody, setup, nullptr, setupEnd,
+                                  nullptr, true)))
+      return failure();
   }
   if (brg && !foldTile) {
     auto buffer = [&](Type dtype, int64_t count) {

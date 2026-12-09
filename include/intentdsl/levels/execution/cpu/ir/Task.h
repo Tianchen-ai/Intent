@@ -2,6 +2,19 @@
 #include "compilerinfra/Assembly.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 namespace intentdsl::cpu {
+inline bool isTaskPrivateBuffer(mlir::Value value) {
+  auto *def = value.getDefiningOp();
+  return def && def->hasAttr("cpu.task_private");
+}
+
+inline mlir::Operation *taskSetupEnd(mlir::Block &body) {
+  mlir::Operation *end = &body.front();
+  for (auto &op : body)
+    if (op.hasAttr("cpu.task_setup"))
+      end = op.getNextNode();
+  return end;
+}
+
 struct RowConfig {
   int64_t grain, columns;
 };

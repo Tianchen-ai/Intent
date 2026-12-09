@@ -26,6 +26,7 @@ using namespace compilerinfra;
 using namespace mlir;
 namespace intentdsl::cpu {
 void addOwnerCanonicalizePass(OpPassManager &);
+void addTaskInvariantValuesPass(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
@@ -708,6 +709,14 @@ void bind(Unit &u) {
           intentdsl::cpu::addOwnerCanonicalizePass(pm);
           return llvm::Error::success();
         }},
+       COMPILERINFRA_SOURCE});
+  u.contributions.push_back(
+      {{"task-invariant-values", "cpu@buffers",
+        [](OpPassManager &pm, const TargetProfile &p) {
+          intentdsl::cpu::addTaskInvariantValuesPass(pm, p);
+          return llvm::Error::success();
+        },
+        {}, {u.qualify("owner-canonicalize")}},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
       {{"fold-interchange",

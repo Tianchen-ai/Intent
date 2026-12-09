@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
+#include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -10,6 +11,10 @@ using namespace mlir;
 
 int64_t dimOfCpuView(func::FuncOp fn, Value view, StringRef attrName,
                      int64_t dimIdx) {
+  if (isTaskPrivateBuffer(view) && dimIdx == 0) {
+    auto type = cast<MemRefType>(view.getType());
+    return attrName == "cpu.strides" ? 1 : type.getDimSize(0);
+  }
   auto ba = dyn_cast<BlockArgument>(view);
   if (!ba || !fn || ba.getOwner() != &fn.front())
     return 0;
