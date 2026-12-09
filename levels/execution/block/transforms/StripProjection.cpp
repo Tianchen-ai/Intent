@@ -134,6 +134,17 @@ Value StripProjection::mask(Axis axis, Value condition) {
   auto predicate = get(condition);
   if (singleOwner && memberPayload)
     predicate = uniform(predicate);
+  if (!base && predicate.axis == Axis::Owner &&
+      (axis == Axis::Both || axis == Axis::Owner)) {
+    Value owners = intersectOwnerMasks(t.b, t.loc, active, predicate.value);
+    Value valid = expand({owners, Axis::Owner}, axis);
+    if (!inside)
+      return valid;
+    Value members = axis == Axis::Both
+                        ? expand({inside, Axis::Member}, axis)
+                        : t.like(t.reduce(inside, "max", 0), valid.getType());
+    return intersectOwnerMasks(t.b, t.loc, valid, members);
+  }
   return intersectOwnerMasks(t.b, t.loc, mask(axis), expand(predicate, axis));
 }
 
@@ -214,13 +225,61 @@ bool StripProjection::handles(Operation *op) const {
 }
 
 namespace {
+bool onlyUsedByGuardedStores(Value value, Value condition) {
+  Block *scope = value.getParentBlock();
+  SmallVector<Value> pending{value};
+  llvm::SmallDenseSet<Value> visited;
+  while (!pending.empty()) {
+    Value next = pending.pop_back_val();
+    if (!visited.insert(next).second)
+      continue;
+    for (Operation *user : next.getUsers()) {
+      if (auto branch = dyn_cast<scf::IfOp>(user->getParentOp());
+          branch && branch->getBlock() == scope &&
+          branch.getCondition() == condition && isa<memref::StoreOp>(user) &&
+          guardedOwnerEffect(branch) == user)
+        continue;
+      if (user->getBlock() != scope || !isPure(user))
+        return false;
+      llvm::append_range(pending, user->getResults());
+    }
+  }
+  return true;
+}
+
 template <class Op>
 std::optional<Fragment> projectMemberAccess(StripProjection &s, Op op,
-                                           Value condition) {
+                                           Value condition,
+                                           Value guardedResult = {}) {
   Axis axis = s.base ? Axis::Member : Axis::Scalar;
   if (!s.base)
     for (Value v : op.getIndices())
       axis = s.join(axis, s.get(v).axis);
+  if constexpr (std::is_same_v<Op, memref::LoadOp>) {
+    if (!s.base && axis == Axis::Member && condition &&
+        s.get(condition).axis == Axis::Owner && !s.memberPayload) {
+      // Address sharing and the shape of the padded result are separate.
+      // Read each member once if some owner requests it, then give inactive
+      // owners the same zero they would receive from a masked read.
+      Value owners = intersectOwnerMasks(s.t.b, s.t.loc, s.active,
+                                         s.get(condition).value);
+      Value any = s.t.reduce(owners, "max", 0);
+      Value valid = intersectOwnerMasks(
+          s.t.b, s.t.loc, s.inside,
+          s.t.like(any, s.type(Axis::Member, s.t.b.getI1Type())));
+      bool flat = false;
+      Value address = s.address(op.getMemRef(), op.getIndices(), axis, flat);
+      Value value = s.t.read(op.getMemRef(), address, valid);
+      if (guardedResult && onlyUsedByGuardedStores(guardedResult, condition))
+        return Fragment{value, Axis::Member};
+      Value tile = s.expand({value, Axis::Member}, Axis::Both);
+      Value zero = s.t.b.create<arith::ConstantOp>(
+          s.t.loc, s.t.b.getZeroAttr(s.t.elem(value.getType())));
+      return Fragment{s.t.select(s.expand({owners, Axis::Owner}, Axis::Both),
+                                 tile, s.t.like(zero, tile.getType())),
+                      Axis::Both};
+    }
+  }
   if constexpr (std::is_same_v<Op, memref::StoreOp>)
     axis = Axis::Both;
   if (condition)
@@ -288,7 +347,7 @@ struct MemberGuard : OpRewritePattern<scf::IfOp> {
     s.setInsertionPoint(branch);
     Value condition = branch.getCondition();
     if (auto load = dyn_cast<memref::LoadOp>(effect)) {
-      auto result = *projectMemberAccess(s, load, condition);
+      auto result = *projectMemberAccess(s, load, condition, branch.getResult(0));
       s.replace(branch, result.value, result.axis, rw);
       return success();
     }
