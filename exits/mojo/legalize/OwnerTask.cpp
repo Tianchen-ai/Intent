@@ -97,7 +97,6 @@ struct OrderedLowerer {
 
   // Chunked L1-resident slice lowering state (active when chunkedMode == true)
   bool chunkedMode = false;
-  int64_t invFloatsPerLane = 0;
   int64_t invStride = 0;
   int64_t accExtent = 0;
   int64_t accStride = 0;
@@ -112,7 +111,6 @@ struct OrderedLowerer {
   Operation *tiledVReadOp = nullptr;
   Value tiledVPtr;
   Type tiledVElemTy;
-  llvm::DenseMap<Operation *, int64_t> invReadOffset;
   SmallVector<llvm::DenseMap<Value, WideViewRef>, 16> wideViews;
   SmallVector<llvm::DenseMap<Value, Value>, 16> wideSplats;
   llvm::DenseSet<Value> wideBufValues;
@@ -138,97 +136,6 @@ struct OrderedLowerer {
     int64_t k = memberLen(origVal);
     return std::max<int64_t>(
         1, llvm::PowerOf2Ceil(uint64_t(std::max<int64_t>(1, k))));
-  }
-
-  void analyzeChunkableWideMode() {
-    chunkedMode = false;
-    invFloatsPerLane = 0;
-    accExtent = 0;
-    invReadOffset.clear();
-    if (batch < 4)
-      return;
-
-    bool hasLargeBatchSlice = false;
-    bool ok = true;
-    space.walk([&](Operation *op) {
-      if (!ok)
-        return;
-      for (Value res : op->getResults()) {
-        if (!isa<RankedTensorType>(res.getType()))
-          continue;
-        int64_t k = memberLen(res);
-        if (k >= 64) {
-          if (k % 16 != 0 && !space.hasAttr("cpu.value_width")) {
-            ok = false;
-            return;
-          }
-          if (batch * k >= 256)
-            hasLargeBatchSlice = true;
-        }
-      }
-    });
-    if (!ok || !hasLargeBatchSlice)
-      return;
-
-    int64_t foundAcc = 0;
-    space.walk([&](Operation *op) {
-      if (!ok)
-        return;
-      auto kind = op->getName().stripDialect();
-      bool touchesWide = false;
-      for (Value v : op->getOperands())
-        touchesWide |= isa<RankedTensorType>(v.getType()) && memberLen(v) >= 64;
-      for (Value v : op->getResults())
-        touchesWide |= isa<RankedTensorType>(v.getType()) && memberLen(v) >= 64;
-      if (!touchesWide)
-        return;
-      if (auto loop = dyn_cast<scf::ForOp>(op)) {
-        int64_t wideArgs = 0;
-        for (Value init : loop.getInitArgs()) {
-          if (isa<RankedTensorType>(init.getType()) && memberLen(init) >= 64) {
-            ++wideArgs;
-            int64_t k = memberLen(init);
-            if (foundAcc != 0 && foundAcc != k)
-              ok = false;
-            foundAcc = k;
-          }
-        }
-        if (wideArgs > 1)
-          ok = false;
-        return;
-      }
-      if (kind == "slice_read" || kind == "slice_write") {
-        if (!op->hasAttr("mojo_row.contiguous_simd"))
-          ok = false;
-      } else if (kind != "extf" && kind != "truncf" && kind != "lane_splat" &&
-                 kind != "lane_sum" && kind != "mulf" && kind != "addf" &&
-                 !isa<scf::IfOp, scf::YieldOp>(op)) {
-        ok = false;
-      }
-    });
-    if (!ok)
-      return;
-
-    auto &topBb = space.getRegion(0).front();
-    int64_t curOff = 0;
-    for (Operation &op : topBb) {
-      if (op.getName().stripDialect() == "slice_read") {
-        int64_t k = memberLen(op.getResult(0));
-        if (k >= 64) {
-          invReadOffset[&op] = curOff;
-          curOff += llvm::alignTo(k, 16);
-        }
-      }
-    }
-    chunkedMode = true;
-    invFloatsPerLane = curOff;
-    invStride =
-        curOff > 0 ? (curOff + ((curOff % 32 == 0) ? 16 : 0)) : 0;
-    accExtent = foundAcc;
-    accStride =
-        foundAcc > 0
-            ? (llvm::alignTo(foundAcc, 16) + ((foundAcc % 32 == 0) ? 16 : 0))
-            : 0;
   }
 
   Value declSlot(Type ty, Value initVal, Value origRef) {
@@ -2511,10 +2418,10 @@ struct OrderedLowerer {
       }
 
       // Pre-expand top-level per-owner wide slices once into L1d f32 invPrepackBuf
-      if (invReadOffset.count(&op)) {
+      if (auto offset = op.getAttrOfType<IntegerAttr>("cpu.packet_offset")) {
         Value origVec = op.getResult(0);
         int64_t kExt = memberLen(origVec);
-        int64_t invOff = invReadOffset[&op];
+        int64_t invOff = offset.getInt();
         if (kExt <= 128) {
           for (int64_t cOff = 0; cOff < kExt; cOff += 16) {
             Value cIdx = constIdx(b, loc, cOff);
@@ -2776,21 +2683,18 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
   auto ownerSpan = space.getAttrOfType<IntegerAttr>("cpu.task_owner_span");
   auto workerGrain = space.getAttrOfType<IntegerAttr>("cpu.worker_grain");
   auto cyclicWorkers = space.getAttrOfType<BoolAttr>("cpu.cyclic_workers");
-  if (!workerGrain || !cyclicWorkers)
+  auto workerBatch = space.getAttrOfType<IntegerAttr>("cpu.worker_batch");
+  if (!workerGrain || !cyclicWorkers || !workerBatch)
     return space.emitError("missing CPU worker schedule");
   int64_t grain = workerGrain.getInt();
   bool useCyclic = cyclicWorkers.getValue();
-  int64_t batch = 1;
-  if (auto bAttr = space.getAttrOfType<IntegerAttr>("cpu.owner_batch"))
-    batch = bAttr.getInt();
+  int64_t batch = workerBatch.getInt();
   auto windowAttr = space.getAttrOfType<IntegerAttr>("cpu.batch_score_window");
   auto foldTile = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_tile");
   auto productFold = foldTile ? intentdsl::kir::foldProducts(space, fn, facts)
                               : std::nullopt;
   if (foldTile && !productFold)
     return space.emitError("selected weighted fold has no contraction");
-  if (foldTile)
-    batch = foldTile[0];
 
   Operation *foundLocalBuf = nullptr;
   for (Operation &op : space.getRegion(0).front()) {
@@ -2803,9 +2707,12 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
   OrderedLowerer lowerer{fn, space, b, loc, batch};
   lowerer.batchSimd =
       !foldTile && batch >= 2 && llvm::isPowerOf2_64(uint64_t(batch));
-  if (!foldTile)
-    lowerer.analyzeChunkableWideMode();
-  auto innerAxis = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
+  if (auto packet = space.getAttrOfType<DictionaryAttr>("cpu.owner_packet")) {
+    lowerer.chunkedMode = true;
+    lowerer.invStride = packet.getAs<IntegerAttr>("invariant_stride").getInt();
+    lowerer.accExtent = packet.getAs<IntegerAttr>("accumulator_extent").getInt();
+    lowerer.accStride = packet.getAs<IntegerAttr>("accumulator_stride").getInt();
+  }
   auto projection = intentdsl::cpu::readProjectionOperands(space);
   auto &panel = projection.scores;
   if (panel && panel->dot->hasAttr("cpu.panel_engine") &&
@@ -2826,90 +2733,11 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
       });
   if (space.hasAttr("cpu.value_width") && !pv)
     return space.emitError("selected value panel requires wide owner replay");
-  if (batch >= 2 && !brg && !pv && !windowAttr && !foundLocalBuf &&
-      !lowerer.chunkedMode && lowerer.accExtent == 0) {
-    Block &topBb = space.getRegion(0).front();
-    Value innerArg =
-        (innerAxis && unsigned(innerAxis.getInt()) < topBb.getNumArguments())
-            ? topBb.getArgument(innerAxis.getInt())
-            : Value{};
-    auto refsVal = [&](auto &self, Value expr, Value target) -> bool {
-      if (!expr || !target)
-        return false;
-      if (expr == target)
-        return true;
-      Operation *def = expr.getDefiningOp();
-      if (!def || !isa<arith::AddIOp, arith::SubIOp>(def))
-        return false;
-      return llvm::any_of(def->getOperands(),
-                          [&](Value opr) { return self(self, opr, target); });
-    };
-    auto contiguousWidth = [&](Operation &op, Value index) -> int64_t {
-      Value source;
-      ValueRange coordinates;
-      int64_t width = 1;
-      if (auto read = dyn_cast<memref::LoadOp>(op)) {
-        source = read.getMemref();
-        coordinates = read.getIndices();
-      } else if (auto write = dyn_cast<memref::StoreOp>(op)) {
-        source = write.getMemref();
-        coordinates = write.getIndices();
-      } else if (auto read = dyn_cast<vector::TransferReadOp>(op)) {
-        if (read.getMask() || !read.getPermutationMap().isMinorIdentity())
-          return 0;
-        source = read.getSource();
-        coordinates = read.getIndices();
-        width = read.getVectorType().getNumElements();
-      } else if (auto write = dyn_cast<vector::TransferWriteOp>(op)) {
-        if (write.getMask() || !write.getPermutationMap().isMinorIdentity())
-          return 0;
-        source = write.getSource();
-        coordinates = write.getIndices();
-        width = write.getVectorType().getNumElements();
-      }
-      if (coordinates.empty() || !refsVal(refsVal, coordinates.back(), index))
-        return 0;
-      if (intentdsl::cpu::isTaskPrivateBuffer(source))
-        return width;
-      auto strides = lowerer.argArray(source, "cpu.strides");
-      return strides && !strides.empty() && strides.asArrayRef().back() == 1
-                 ? width
-                 : 0;
-    };
-    bool hasOwnerContigMem = false;
-    space.walk([&](Operation *op) {
-      StringRef k = op->getName().stripDialect();
-      if (k == "buffer_load" || k == "buffer_store" || k == "slice_read" ||
-          k == "slice_write") {
-        hasOwnerContigMem = true;
-        return;
-      }
-      hasOwnerContigMem |= contiguousWidth(*op, innerArg) != 0;
-    });
-    bool hasInnerContigFor = false;
-    for (Operation &op : topBb) {
-      auto f = dyn_cast<scf::ForOp>(op);
-      if (!f)
-        continue;
-      auto stCst = f.getStep().getDefiningOp<arith::ConstantIndexOp>();
-      if (!stCst || stCst.value() <= 0)
-        continue;
-      Value iv = f.getInductionVar();
-      hasInnerContigFor |= llvm::any_of(f.getBody()->without_terminator(),
-          [&](Operation &member) { return contiguousWidth(member, iv) == stCst.value(); });
-    }
-    if (!space.hasAttr("cpu.owner_pitch") && !hasOwnerContigMem &&
-        hasInnerContigFor) {
-      batch = 1;
-      lowerer.batch = 1;
-      lowerer.batchSimd = false;
-    }
-  }
   lowerer.wideViews.resize(batch);
   lowerer.wideSplats.resize(batch);
   bool usesStack = !space.getRegion(0).front().getOps<memref::AllocaOp>().empty() ||
                    bool(foldTile) || foundLocalBuf != nullptr ||
-                   lowerer.invFloatsPerLane > 0 || lowerer.accExtent > 0;
+                   lowerer.invStride > 0 || lowerer.accExtent > 0;
 
   OperationState progState(loc, "mojo_row.ordered_program");
   progState.addAttribute("grain", b.getI64IntegerAttr(grain));

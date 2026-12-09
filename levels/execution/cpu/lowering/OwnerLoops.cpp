@@ -1,9 +1,10 @@
 #include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
-#include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
+#include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -362,6 +363,177 @@ bool keepMemberStoresTogether(scf::ForOp loop, int64_t vectorBits) {
   return writes >= 2;
 }
 
+bool hasIndependentMemberPackets(func::FuncOp fn, Operation &space) {
+  if (space.hasAttr("cpu.owner_pitch") || space.hasAttr("cpu.batch_score_window"))
+    return false;
+  auto innerAxis = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
+  Block &topBb = space.getRegion(0).front();
+  Value innerArg =
+      (innerAxis && unsigned(innerAxis.getInt()) < topBb.getNumArguments())
+          ? topBb.getArgument(innerAxis.getInt())
+          : Value{};
+  auto refsVal = [&](auto &self, Value expr, Value target) -> bool {
+    if (!expr || !target)
+      return false;
+    if (expr == target)
+      return true;
+    Operation *def = expr.getDefiningOp();
+    if (!def || !isa<arith::AddIOp, arith::SubIOp>(def))
+      return false;
+    return llvm::any_of(def->getOperands(),
+                        [&](Value opr) { return self(self, opr, target); });
+  };
+  auto contiguousWidth = [&](Operation &op, Value index) -> int64_t {
+    Value source;
+    ValueRange coordinates;
+    int64_t width = 1;
+    if (auto read = dyn_cast<memref::LoadOp>(op)) {
+      source = read.getMemref();
+      coordinates = read.getIndices();
+    } else if (auto write = dyn_cast<memref::StoreOp>(op)) {
+      source = write.getMemref();
+      coordinates = write.getIndices();
+    } else if (auto read = dyn_cast<vector::TransferReadOp>(op)) {
+      if (read.getMask() || !read.getPermutationMap().isMinorIdentity())
+        return 0;
+      source = read.getSource();
+      coordinates = read.getIndices();
+      width = read.getVectorType().getNumElements();
+    } else if (auto write = dyn_cast<vector::TransferWriteOp>(op)) {
+      if (write.getMask() || !write.getPermutationMap().isMinorIdentity())
+        return 0;
+      source = write.getSource();
+      coordinates = write.getIndices();
+      width = write.getVectorType().getNumElements();
+    }
+    if (coordinates.empty() || !refsVal(refsVal, coordinates.back(), index))
+      return 0;
+    if (isTaskPrivateBuffer(source))
+      return width;
+    auto arg = dyn_cast<BlockArgument>(source);
+    if (!arg || arg.getOwner() != &fn.front())
+      return 0;
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(),
+                                                       "cpu.strides");
+    return strides && !strides.empty() && strides.asArrayRef().back() == 1
+               ? width
+               : 0;
+  };
+  bool hasOwnerContigMem = false;
+  space.walk([&](Operation *op) {
+    StringRef k = op->getName().stripDialect();
+    if (k == "local_buffer" || k == "buffer_load" || k == "buffer_store" ||
+        k == "slice_read" || k == "slice_write") {
+      hasOwnerContigMem = true;
+      return;
+    }
+    hasOwnerContigMem |= contiguousWidth(*op, innerArg) != 0;
+  });
+  bool hasInnerContigFor = false;
+  for (Operation &op : topBb) {
+    auto f = dyn_cast<scf::ForOp>(op);
+    if (!f)
+      continue;
+    auto stCst = f.getStep().getDefiningOp<arith::ConstantIndexOp>();
+    if (!stCst || stCst.value() <= 0)
+      continue;
+    Value iv = f.getInductionVar();
+    hasInnerContigFor |= llvm::any_of(f.getBody()->without_terminator(),
+        [&](Operation &member) { return contiguousWidth(member, iv) == stCst.value(); });
+  }
+  return !hasOwnerContigMem && hasInnerContigFor;
+}
+
+bool planWideOwnerTile(func::FuncOp fn, Operation &space, int64_t batch) {
+  auto memberLen = [&](Value v) { return kir::memberExtent(fn, v, "cpu.shape"); };
+  if (batch < 4)
+    return false;
+
+  bool hasLargeBatchSlice = false;
+  bool ok = true;
+  space.walk([&](Operation *op) {
+    if (!ok)
+      return;
+    for (Value res : op->getResults()) {
+      if (!isa<RankedTensorType>(res.getType()))
+        continue;
+      int64_t k = memberLen(res);
+      if (k >= 64) {
+        if (k % 16 != 0 && !space.hasAttr("cpu.value_width")) {
+          ok = false;
+          return;
+        }
+        if (batch * k >= 256)
+          hasLargeBatchSlice = true;
+      }
+    }
+  });
+  if (!ok || !hasLargeBatchSlice)
+    return false;
+
+  int64_t foundAcc = 0;
+  space.walk([&](Operation *op) {
+    if (!ok)
+      return;
+    auto kind = op->getName().stripDialect();
+    bool touchesWide = false;
+    for (Value v : op->getOperands())
+      touchesWide |= isa<RankedTensorType>(v.getType()) && memberLen(v) >= 64;
+    for (Value v : op->getResults())
+      touchesWide |= isa<RankedTensorType>(v.getType()) && memberLen(v) >= 64;
+    if (!touchesWide)
+      return;
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      int64_t wideArgs = 0;
+      for (Value init : loop.getInitArgs()) {
+        if (isa<RankedTensorType>(init.getType()) && memberLen(init) >= 64) {
+          ++wideArgs;
+          int64_t k = memberLen(init);
+          if (foundAcc != 0 && foundAcc != k)
+            ok = false;
+          foundAcc = k;
+        }
+      }
+      if (wideArgs > 1)
+        ok = false;
+      return;
+    }
+    if (kind == "slice_read" || kind == "slice_write") {
+      Value view = op->getOperand(kind == "slice_read" ? 0 : 1);
+      auto axis = op->getAttrOfType<IntegerAttr>("axis").getInt();
+      if (dimOfCpuView(fn, view, "cpu.strides", axis) != 1 ||
+          dimOfCpuView(fn, view, "cpu.shape", axis) <= 0)
+        ok = false;
+    } else if (kind != "extf" && kind != "truncf" && kind != "lane_splat" &&
+               kind != "lane_sum" && kind != "mulf" && kind != "addf" &&
+               !isa<scf::IfOp, scf::YieldOp>(op)) {
+      ok = false;
+    }
+  });
+  if (!ok)
+    return false;
+
+  Builder b(fn.getContext());
+  auto &topBb = space.getRegion(0).front();
+  int64_t curOff = 0;
+  for (Operation &op : topBb) {
+    if (op.getName().stripDialect() == "slice_read") {
+      int64_t k = memberLen(op.getResult(0));
+      if (k >= 64) {
+        op.setAttr("cpu.packet_offset", b.getI64IntegerAttr(curOff));
+        curOff += llvm::alignTo(k, 16);
+      }
+    }
+  }
+  auto padded = [](int64_t extent) -> int64_t {
+    return extent ? llvm::alignTo(extent, 16) + (extent % 32 == 0 ? 16 : 0) : 0;
+  };
+  space.setAttr("cpu.owner_packet", b.getDictionaryAttr({
+      b.getNamedAttr("invariant_stride", b.getI64IntegerAttr(padded(curOff))),
+      b.getNamedAttr("accumulator_extent", b.getI64IntegerAttr(foundAcc)),
+      b.getNamedAttr("accumulator_stride", b.getI64IntegerAttr(padded(foundAcc)))}));
+  return true;
+}
 // The target with explicit live owner SIMD values selects this schedule
 // after native vector unrolling has fixed the member transfer widths.
 struct OwnerGroupSchedule
@@ -386,7 +558,8 @@ struct OwnerGroupSchedule
         continue;
 
       int64_t batch = width.getInt();
-      if (auto tile = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_tile"))
+      auto tile = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_tile");
+      if (tile)
         batch = tile[0];
       int64_t owners = count.getInt(), grain = span.getInt();
       bool variableTrip = hasVariableOwnerTrip(fn, space);
@@ -396,6 +569,10 @@ struct OwnerGroupSchedule
       }
       space.setAttr("cpu.worker_grain", b.getI64IntegerAttr(grain));
       space.setAttr("cpu.cyclic_workers", b.getBoolAttr(variableTrip && owners > grain));
+      if (!tile && !planWideOwnerTile(fn, space, batch) && batch > 1 &&
+          hasIndependentMemberPackets(fn, space))
+        batch = 1;
+      space.setAttr("cpu.worker_batch", b.getI64IntegerAttr(batch));
       if (batch < 2)
         continue;
       space.walk([&](scf::ForOp loop) {
