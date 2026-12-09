@@ -665,17 +665,26 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
         b.create<LocalFillOp>(loc, staged, s.number(bn * bk), halfZero);
       if (paddedRows || p.shape[1] % bn || p.shape[2] % bk)
         s.fence(FenceScope::Compute);
-      if (routed)
-        s.loop(zero, nr, s.number(1), [&](Value i) {
-          Value route = readIndex(p.routes(), s.add(row, i));
-          Value token = s.quotient(route, routeWidth);
-          Value destination = s.address(lhs, i, {bk});
-          Value source = inputAddress(left, af, ak, token, k, group);
-          b.create<TransferOp>(loc, destination, source, nk, async);
-        });
-      else
-        load(lhs, inputAddress(left, af, ak, row, k, group), nk, bk, leftPitch,
-             nr, p.shape[2] % bk == 0);
+      auto loadLeft = [&] {
+        if (routed)
+          s.loop(zero, nr, s.number(1), [&](Value i) {
+            Value route = readIndex(p.routes(), s.add(row, i));
+            Value token = s.quotient(route, routeWidth);
+            Value destination = s.address(lhs, i, {bk});
+            Value source = inputAddress(left, af, ak, token, k, group);
+            b.create<TransferOp>(loc, destination, source, nk, async);
+          });
+        else
+          load(lhs, inputAddress(left, af, ak, row, k, group), nk, bk, leftPitch,
+               nr, p.shape[2] % bk == 0);
+      };
+      // Independent DMA into the activation buffer can overlap the filter
+      // transpose on the compute engine.
+      bool overlap = async && !filterMajor && !routed && !paddedRows &&
+                     p.shape[1] % bn == 0 && p.shape[2] == bk &&
+                     leftPitch == bk;
+      if (!overlap)
+        loadLeft();
       Value rhsAddress = inputAddress(right, rf, rk, col, k, group);
       if (filterMajor)
         load(staged, rhsAddress, nk, bk, rightPitch, nc, p.shape[2] % bk == 0);
@@ -683,11 +692,15 @@ LogicalResult materializePrivateMatrix(block::MatrixAccess &p,
         load(staged, rhsAddress, nc, bn, rightPitch, nk, p.shape[1] % bn == 0);
       if (async)
         s.fence(FenceScope::GlobalRead);
+      if (overlap)
+        loadLeft();
       if (!filterMajor) {
         b.create<TransposePanelOp>(loc, packed, rhs, s.number(bk), s.number(bn));
         s.fence(FenceScope::Compute);
       }
       b.create<TransferOp>(loc, filter, packed, s.number(bk * bn), false);
+      if (overlap)
+        s.fence(FenceScope::GlobalRead);
       Value carry;
       if (k != zero)
         carry = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, k, zero);
