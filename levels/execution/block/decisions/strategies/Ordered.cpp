@@ -628,9 +628,14 @@ void registerOrdered(Unit &u) {
     }
     int64_t maxDirectW =
         block::directWidth(o, p, count);
-    for (int w : {1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192}) {
+    // Pick the member strip before grouping independent owners. Narrowing
+    // the strip for more owners makes each owner wait on additional carries.
+    auto memberWidth = block::projectedRowStripWidth(*o, 0, p);
+    for (int w : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192}) {
       auto a = b.getI64IntegerAttr(w);
-      if (!block::legalWidth(a, count, maxDirectW))
+      if (!block::legalWidth(a, count, maxDirectW) || (w == 2 && !memberWidth))
+        continue;
+      if (memberWidth && block::projectedRowStripWidth(*o, w, p) != memberWidth)
         continue;
       if (w <= 32)
         if (auto groups = o->getAttrOfType<DenseI64ArrayAttr>("block.prefetch_widths"))

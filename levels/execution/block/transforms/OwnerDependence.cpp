@@ -380,6 +380,51 @@ int64_t memberStripWidth(scf::ForOp loop, Operation &space, int64_t extent,
   return std::min(budgetWidth, issueWidth);
 }
 
+std::optional<int64_t>
+projectedRowStripWidth(Operation &space, int64_t ownerTile,
+                       const compilerinfra::TargetProfile &p) {
+  auto extent = space.getAttrOfType<IntegerAttr>("block.row_projection");
+  auto *caps = p.services.get<RowCapacity>();
+  if (!extent || extent.getInt() < 2 || !caps || caps->rows.empty())
+    return std::nullopt;
+  DenseSet<Value> inputs;
+  uint64_t bytesPerMember = 0;
+  uint64_t folds = 0;
+  for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
+    if (getConstantIntValue(loop.getUpperBound()) != extent.getInt() ||
+        !matchPattern(loop.getLowerBound(), m_Zero()) ||
+        !matchPattern(loop.getStep(), m_One()))
+      continue;
+    if (loop->hasAttr("block.moments"))
+      ++folds;
+    else if (loop->hasAttr("kir.reassociate"))
+      folds += llvm::count_if(loop.getResultTypes(), [](Type type) {
+        return isa<FloatType>(type);
+      });
+    for (auto load : loop.getBody()->getOps<memref::LoadOp>())
+      if (inputs.insert(load.getMemref()).second)
+        bytesPerMember += llvm::divideCeil(
+            load.getType().getIntOrFloatBitWidth(), 8u);
+  }
+  if (!folds)
+    return std::nullopt;
+  uint64_t limit = llvm::PowerOf2Ceil(extent.getInt());
+  unsigned width = 0;
+  for (const auto &row : caps->rows) {
+    if ((ownerTile && row.rows != ownerTile) || row.width > limit)
+      continue;
+    uint64_t lanes = uint64_t(row.width) * row.rows;
+    if (caps->stagedInputBudget &&
+        bytesPerMember > caps->stagedInputBudget / lanes)
+      continue;
+    if (caps->maxExpandedReductionLanes &&
+        folds > caps->maxExpandedReductionLanes / lanes)
+      continue;
+    width = std::max(width, row.width);
+  }
+  return width;
+}
+
 static bool independentPrefixStores(func::FuncOp fn, scf::ForOp loop) {
   SmallVector<memref::StoreOp> stores;
   for (auto store : loop.getBody()->getOps<memref::StoreOp>()) {
@@ -435,6 +480,11 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
     if (!independentMap(fn, space, rows, loop))
       return std::nullopt;
     auto budget = space.getAttrOfType<IntegerAttr>("block.token_span");
+    auto extent = space.getAttrOfType<IntegerAttr>("block.row_projection");
+    if (!budget && extent && getConstantIntValue(loop.getUpperBound()) ==
+                                 extent.getInt())
+      if (auto width = projectedRowStripWidth(space, rows, p); width && *width)
+        return MemberStrip{*width, false};
     if (auto split = space.getAttrOfType<IntegerAttr>("block.fold_split")) {
       auto *machine = p.services.get<OwnerMachine>();
       int64_t extent = atomicFoldExtent(&space);
@@ -510,30 +560,10 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
   auto ownerTile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
   int64_t width = memberStripWidth(loop, space, *n, ownerTile.getInt(), p);
   if (scalarFloat || moments)
-    if (const auto *caps = p.services.get<RowCapacity>()) {
-      uint64_t bytesPerPoint = 0;
-      DenseSet<Value> inputs;
-      for (auto load : loop.getBody()->getOps<memref::LoadOp>())
-        if (inputs.insert(load.getMemref()).second)
-          bytesPerPoint += llvm::divideCeil(
-              load.getType().getIntOrFloatBitWidth(), 8u);
-      const auto reductions = loop.getNumRegionIterArgs();
-      uint64_t limit = 0;
-      for (const auto &candidate : caps->rows) {
-        if (candidate.rows != rows || candidate.width > width)
-          continue;
-        const auto points = uint64_t(candidate.width) * rows;
-        if (caps->stagedInputBudget &&
-            bytesPerPoint > caps->stagedInputBudget / points)
-          continue;
-        if (caps->maxExpandedReductionLanes &&
-            reductions > caps->maxExpandedReductionLanes / points)
-          continue;
-        limit = std::max(limit, uint64_t(candidate.width));
-      }
-      if (limit)
-        width = limit;
-    }
+    if (auto extent = space.getAttrOfType<IntegerAttr>("block.row_projection");
+        extent && extent.getInt() == *n)
+      if (auto planned = projectedRowStripWidth(space, rows, p); planned && *planned)
+        width = *planned;
   IndexedPrefix strategy = IndexedPrefix::OneHot;
   if (payload) {
     auto *machine = p.services.get<OwnerMachine>();

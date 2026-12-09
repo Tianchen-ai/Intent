@@ -461,6 +461,14 @@ void orderedCost(Unit &u) {
           }
           if (!span && choice.getAs<mlir::StringAttr>("memory") == "direct") {
             auto fnOp = op->getParentOfType<mlir::func::FuncOp>();
+            if (auto width = intentdsl::block::projectedRowStripWidth(*op, w, ctx.target);
+                width && *width) {
+              auto extent = op->getAttrOfType<mlir::IntegerAttr>(
+                  "block.row_projection").getInt();
+              auto panels = llvm::divideCeil(extent, *width);
+              dependency *= panels;
+              e.terms["row_member_panels"] = {double(panels), "count"};
+            }
             // Count serial member panels per owner tile. Narrower owner
             // tiles can cover the entire reduction and occupy more SMs.
             double memberSteps = 1.;
