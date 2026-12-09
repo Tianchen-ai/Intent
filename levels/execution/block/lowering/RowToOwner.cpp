@@ -167,9 +167,10 @@ struct Read : OpConversionPattern<iblock::read> {
     auto indices = coordinates(op, view, extent);
     if (failed(indices))
       return rw.notifyMatchFailure(op, "member read projection disagrees with its view");
+    auto memberAxis = llvm::find(*indices, extent) - indices->begin();
     auto result = generate(rw, op.getLoc(), type, extent,
                            [&](OpBuilder &b, Value member) -> Value {
-      indices->back() = member;
+      (*indices)[memberAxis] = member;
       return b.create<memref::LoadOp>(op.getLoc(), view, *indices);
     });
     rw.replaceOp(op, result);
@@ -187,12 +188,12 @@ struct Write : OpConversionPattern<iblock::write> {
     auto indices = coordinates(op, view, extent);
     if (failed(indices))
       return rw.notifyMatchFailure(op, "member write projection disagrees with its view");
+    auto memberAxis = llvm::find(*indices, extent) - indices->begin();
     Value input = adaptor.getValue();
     if (auto cast = input.getDefiningOp<tensor::CastOp>())
       input = cast.getSource();
     if (kir::memberAxis(input) && getConstantIntValue(extent) ==
                                      cast<RankedTensorType>(input.getType()).getDimSize(0)) {
-      auto memberAxis = llvm::find(*indices, extent) - indices->begin();
       indices->erase(indices->begin() + memberAxis);
       rw.replaceOpWithNewOp<iblock::OrderedSliceWrite>(op, input, view, *indices,
                                                       memberAxis);
@@ -203,7 +204,7 @@ struct Write : OpConversionPattern<iblock::write> {
     rw.create<scf::ForOp>(loc, zero, extent, one, ValueRange{},
                          [&](OpBuilder &b, Location loc, Value member, ValueRange) {
       DenseMap<Value, Value> points;
-      indices->back() = member;
+      (*indices)[memberAxis] = member;
       b.create<memref::StoreOp>(loc, point(b, loc, input, member, points),
                                view, *indices);
       b.create<scf::YieldOp>(loc);

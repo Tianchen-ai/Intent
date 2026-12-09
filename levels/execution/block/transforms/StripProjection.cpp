@@ -82,10 +82,12 @@ Value StripProjection::address(Value base, ValueRange indices, Axis axis,
   SmallVector<int64_t> projection;
   flat = llvm::any_of(indices,
                       [&](Value v) { return get(v).axis == Axis::Both; });
-  // A single-owner reduction can gather directly along its reduced axis.
-  // Independent maps keep the rectangle for their matching stores.
+  // A row projection uses the same address shape in folds and maps.
+  // This lets CSE reuse reads once their loops have been folded.
+  bool flattenReduction =
+      reduction && t.rows == 1 && !t.space.hasAttr("block.row_projection");
   if (axis == Axis::Both &&
-      ((reduction && t.rows == 1) || !llvm::any_of(indices, [&](Value v) {
+      (flattenReduction || !llvm::any_of(indices, [&](Value v) {
          return get(v).axis == Axis::Owner;
        })))
     flat = true;

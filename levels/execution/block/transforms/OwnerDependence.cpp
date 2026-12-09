@@ -462,8 +462,10 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
     return std::nullopt;
   auto n = getConstantIntValue(loop.getUpperBound());
   bool moments = loop->hasAttr("block.moments");
-  bool scalarFloat = loop.getNumResults() && llvm::all_of(
-      loop.getResultTypes(), [](Type type) { return isa<FloatType>(type); });
+  bool scalarFloat = space.hasAttr("block.row_projection") &&
+                     llvm::all_of(loop.getResultTypes(), [](Type type) {
+                       return isa<FloatType>(type);
+                     });
   if (!n || *n < (extreme || payload || prefix ? 2 : 16) ||
       (!payload && !scalarFloat && !moments && *n > 4096) ||
       ((scalarFloat || moments) && *n > INT32_MAX) ||
