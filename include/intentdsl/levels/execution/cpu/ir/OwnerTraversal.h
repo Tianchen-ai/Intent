@@ -9,6 +9,7 @@ struct OwnerReuse {
   double readBytes;
   mlir::Value quotient;
   bool repeatable;
+  bool disjointPublications;
   bool supports(int64_t lanes, int64_t grain) const {
     if (lanes < 1 || grain % lanes)
       return false;

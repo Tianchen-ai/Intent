@@ -206,7 +206,8 @@ void bind(Unit &u) {
             if (phase == "legal" && caps) {
               // A CPU checkpoint can precede explicit score panel formation.
               intentdsl::cpu::addOrderedProjections(pm, p, /*resume=*/true);
-              intentdsl::cpu::addNativeVectorLowering(pm, caps->vectorBits);
+              intentdsl::cpu::addNativeVectorLowering(pm, caps->vectorBits,
+                                                      /*lowerRegisterStrips=*/true);
               intentdsl::cpu::addOwnerGroupSchedule(pm, caps->vectorBits);
             }
             if (phase == "callable")

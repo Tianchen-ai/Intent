@@ -50,6 +50,81 @@ void populateNativeVectorUnroll(RewritePatternSet &patterns,
 }
 
 namespace {
+void transposePackets(OpBuilder &b, Location loc, MutableArrayRef<Value> packets) {
+  int64_t width = packets.size();
+  for (int64_t bit = 1; bit < width; bit <<= 1) {
+    SmallVector<int64_t> low, high;
+    for (int64_t i = 0; i < width; ++i) {
+      int64_t source = (i & ~bit) + ((i & bit) ? width : 0);
+      low.push_back(source);
+      high.push_back(source + bit);
+    }
+    for (int64_t i = 0; i < width; ++i) {
+      if (i & bit)
+        continue;
+      Value a = packets[i], c = packets[i | bit];
+      packets[i] = b.create<vector::ShuffleOp>(loc, a, c, low);
+      packets[i | bit] = b.create<vector::ShuffleOp>(loc, a, c, high);
+    }
+  }
+}
+
+struct RegisterStrip : OpRewritePattern<vector::ContractionOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vector::ContractionOp op,
+                                PatternRewriter &rw) const override {
+    if (!op->hasAttr("cpu.register_strip"))
+      return failure();
+    auto lhs = op.getLhsType();
+    auto rhs = op.getRhsType();
+    auto acc = cast<VectorType>(op.getAcc().getType());
+    if (!lhs.getElementType().isF32() || !rhs.getElementType().isF32())
+      return failure();
+    auto m = rw.getAffineDimExpr(0), n = rw.getAffineDimExpr(1);
+    auto k = rw.getAffineDimExpr(2);
+    auto maps = op.getIndexingMapsArray();
+    auto map = [&](ArrayRef<AffineExpr> axes) {
+      return AffineMap::get(3, 0, axes, rw.getContext());
+    };
+    bool transpose = maps[1] == map({n, k});
+    if (maps[0] != map({m, k}) || maps[2] != map({m, n}) ||
+        (!transpose && maps[1] != map({k, n})) ||
+        op.getKind() != vector::CombiningKind::ADD ||
+        (transpose && (rhs.getDimSize(0) != rhs.getDimSize(1) ||
+                       !llvm::isPowerOf2_64(rhs.getDimSize(0)))))
+      return failure();
+    auto loc = op.getLoc();
+    SmallVector<Value> right;
+    for (int64_t i = 0; i < rhs.getDimSize(0); ++i)
+      right.push_back(rw.create<vector::ExtractOp>(loc, op.getRhs(), i));
+    if (transpose)
+      transposePackets(rw, loc, right);
+    auto rowType = VectorType::get({acc.getDimSize(1)}, acc.getElementType());
+    const auto flags = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+    bool contract = flags && arith::bitEnumContainsAll(
+                                flags.getValue(), arith::FastMathFlags::contract);
+    Value result = rw.create<arith::ConstantOp>(loc, acc, rw.getZeroAttr(acc));
+    for (int64_t i = 0; i < acc.getDimSize(0); ++i) {
+      Value left = rw.create<vector::ExtractOp>(loc, op.getLhs(), i);
+      Value row = rw.create<vector::ExtractOp>(loc, op.getAcc(), i);
+      for (auto [j, packet] : llvm::enumerate(right)) {
+        Value scalar = rw.create<vector::ExtractOp>(loc, left, int64_t(j));
+        Value broadcast = rw.create<vector::BroadcastOp>(loc, rowType, scalar);
+        if (contract)
+          row = rw.create<vector::FMAOp>(loc, broadcast, packet, row);
+        else {
+          Value product = rw.create<arith::MulFOp>(loc, broadcast, packet);
+          row = rw.create<arith::AddFOp>(loc, row, product);
+        }
+      }
+      result = rw.create<vector::InsertOp>(loc, row, result, i);
+    }
+    rw.replaceOp(op, result);
+    return success();
+  }
+};
+
 struct SplitRegisterTranspose : OpRewritePattern<vector::TransposeOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(vector::TransposeOp op,
@@ -82,22 +157,7 @@ struct SplitRegisterTranspose : OpRewritePattern<vector::TransposeOp> {
           ValueRange{row(read.getIndices()[0], i), read.getIndices()[1]}, map,
           read.getPadding(), Value(), inBounds));
     rw.setInsertionPoint(op);
-    for (int64_t bit = 1; bit < width; bit <<= 1) {
-      SmallVector<int64_t> low, high;
-      for (int64_t i = 0; i < width; ++i) {
-        int64_t source = (i & ~bit) + ((i & bit) ? width : 0);
-        low.push_back(source);
-        high.push_back(source + bit);
-      }
-      // Exchange one row/column index bit in each stage.
-      for (int64_t i = 0; i < width; ++i) {
-        if (i & bit)
-          continue;
-        Value a = packets[i], b = packets[i | bit];
-        packets[i] = rw.create<vector::ShuffleOp>(loc, a, b, low);
-        packets[i | bit] = rw.create<vector::ShuffleOp>(loc, a, b, high);
-      }
-    }
+    transposePackets(rw, loc, packets);
     rw.setInsertionPoint(write);
     for (auto [i, packet] : llvm::enumerate(packets))
       rw.create<vector::TransferWriteOp>(
@@ -113,7 +173,8 @@ struct SplitRegisterTranspose : OpRewritePattern<vector::TransposeOp> {
 
 struct LowerNativeVectors
     : PassWrapper<LowerNativeVectors, OperationPass<ModuleOp>> {
-  explicit LowerNativeVectors(int64_t vectorBits) : vectorBits(vectorBits) {}
+  LowerNativeVectors(int64_t vectorBits, bool lowerRegisterStrips)
+      : vectorBits(vectorBits), lowerRegisterStrips(lowerRegisterStrips) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<memref::MemRefDialect, vector::VectorDialect>();
   }
@@ -140,7 +201,12 @@ struct LowerNativeVectors
         return signalPassFailure();
     }
     SmallVector<Operation *> panels;
+    SmallVector<Operation *> registerStrips;
     getOperation().walk([&](Operation *op) {
+      if (lowerRegisterStrips && op->hasAttr("cpu.register_strip_group")) {
+        registerStrips.push_back(op);
+        return;
+      }
       for (auto *parent = op->getParentOp(); parent; parent = parent->getParentOp())
         if (parent->hasAttr("cpu.explicit_owner_group") ||
             parent->hasAttr("cpu.group_once"))
@@ -154,6 +220,22 @@ struct LowerNativeVectors
           panels.push_back(op);
       }
     });
+    if (!registerStrips.empty()) {
+      RewritePatternSet patterns(&getContext());
+      patterns.add<RegisterStrip>(&getContext());
+      vector::populateVectorInsertExtractStridedSliceTransforms(patterns);
+      vector::populateVectorInsertExtractStridedSliceDecompositionPatterns(patterns);
+      SmallVector<Operation *> ops;
+      for (Operation *strip : registerStrips)
+        strip->walk([&](Operation *op) {
+          if (op->getName().getDialectNamespace() == "vector")
+            ops.push_back(op);
+        });
+      GreedyRewriteConfig config;
+      config.strictMode = GreedyRewriteStrictness::ExistingAndNewOps;
+      if (failed(applyOpPatternsGreedily(ops, std::move(patterns), config)))
+        return signalPassFailure();
+    }
     if (panels.empty())
       return;
     RewritePatternSet patterns(&getContext());
@@ -169,11 +251,13 @@ struct LowerNativeVectors
       signalPassFailure();
   }
   int64_t vectorBits;
+  bool lowerRegisterStrips;
 };
 } // namespace
 
-void addNativeVectorLowering(OpPassManager &pm, int64_t vectorBits) {
+void addNativeVectorLowering(OpPassManager &pm, int64_t vectorBits,
+                             bool lowerRegisterStrips) {
   if (vectorBits > 0)
-    pm.addPass(std::make_unique<LowerNativeVectors>(vectorBits));
+    pm.addPass(std::make_unique<LowerNativeVectors>(vectorBits, lowerRegisterStrips));
 }
 } // namespace intentdsl::cpu

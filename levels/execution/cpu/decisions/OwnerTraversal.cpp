@@ -104,9 +104,8 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
   };
   // A displaced packet repeats part of the score calculation; charge that
   // work only to kernels which reuse the result across reduction passes.
-  bool repeatable =
-      machine.handlesPanelTails && !writeSites.empty() &&
-      repeatedScore(*space) &&
+  bool disjointPublications =
+      !writeSites.empty() &&
       !body.walk([&](Operation *op) {
              auto n = op->getName().stripDialect();
              if (n == "buffer_load" || n == "buffer_store") {
@@ -131,15 +130,15 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
            .wasInterrupted();
   for (auto [view, sites] : writeSites) {
     auto write = group(view);
-    repeatable &= write && *write >= 0 && sites == 1 &&
+    disjointPublications &= write && *write >= 0 && sites == 1 &&
                   llvm::all_of(readViews, [&](Value read) {
                     auto g = group(read);
                     return g && *g >= 0 && g != write;
                   });
     for (auto [other, count] : writeSites)
       if (view != other && group(other) == write)
-        repeatable = false;
-    if (!repeatable)
+        disjointPublications = false;
+    if (!disjointPublications)
       break;
     // Every store projects every owner coordinate directly. Together with
     // the stride proof this makes each owner's publication disjoint.
@@ -160,7 +159,7 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
                          : WalkResult::interrupt();
             })
             .wasInterrupted()) {
-      repeatable = false;
+      disjointPublications = false;
       break;
     }
     // Distinct projected coordinates must denote distinct physical cells.
@@ -169,7 +168,7 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
         facts.arguments[cast<BlockArgument>(view).getArgNumber()].getAsObject();
     auto *strides = record->getArray("strides");
     if (!shape || !strides || shape->size() != strides->size()) {
-      repeatable = false;
+      disjointPublications = false;
       break;
     }
     SmallVector<std::pair<int64_t, int64_t>> layout;
@@ -181,10 +180,12 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
     for (auto [stride, extent] : layout)
       if (stride < span || llvm::MulOverflow(stride, extent - 1, distance) ||
           llvm::AddOverflow(span, distance, span)) {
-        repeatable = false;
+        disjointPublications = false;
         break;
       }
   }
+  bool repeatable = disjointPublications && machine.handlesPanelTails &&
+                    repeatedScore(*space);
   auto isDisjointStepStore = [&](memref::StoreOp st) {
     auto parentFor = dyn_cast<scf::ForOp>(st->getParentOp());
     if (!parentFor || parentFor->getBlock() != &body ||
@@ -394,7 +395,8 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
     }
     if (bytes <= 0)
       return {};
-    return OwnerReuse{axis, groupVal, *extent, bytes, quotient, repeatable};
+    return OwnerReuse{axis, groupVal, *extent, bytes, quotient, repeatable,
+                      disjointPublications};
   };
 
   auto scoreOf = [](const OwnerReuse &r) -> double {
