@@ -450,6 +450,40 @@ __mlu_func__ void row_exp2_afn(float *out, float *scratch, const float *in,
       __bang_band((int *)out, (const int *)out, sc, lanes);
       return;
     }
+
+    // The full strip already has an exact mask of lanes that require libm.
+    // Compact those positions and leave ordinary lanes and true underflow
+    // on the vector path, even when they share a panel with exceptional lanes.
+    __nram__ int positions[512] __attribute__((aligned(128)));
+    __nram__ int selected[512] __attribute__((aligned(128)));
+    for (int i = 0; i < 32; ++i)
+      positions[i] = i;
+    __sync();
+    for (int width = 32; width < 512; width *= 2)
+      __bang_add_scalar(positions + width, positions, width, width);
+    for (int off = 0; off < lanes; off += 512) {
+      int count = lanes - off < 512 ? lanes - off : 512;
+      unsigned repair_count = __bang_filter(
+          (float *)selected, (const float *)positions, (const float *)(sc + off), count);
+      __bang_sub_scalar(sc + off, ib + off, (int)0xc3160000u, count);
+      __bang_ge_scalar((unsigned *)(sc + off), (const unsigned *)(sc + off),
+                       0x3c6a0001u, count);
+      __bang_mul_scalar(sc + off, sc + off, -1, count);
+      __bang_band(oc + off, ib + off, sc + off, count);
+      __bang_mul_scalar(out + off, out + off, 0.6931471805599453f, count);
+      __bang_active_exphp(out + off, out + off, count);
+      __bang_band(oc + off, oc + off, sc + off, count);
+      if (repair_count != 0) {
+        __sync_compute();
+        for (unsigned i = 0; i < repair_count; ++i) {
+          int lane = off + selected[i];
+          float x = in[lane];
+          out[lane] = x == INFINITY ? INFINITY : exp2f(x);
+        }
+        __sync();
+      }
+    }
+    return;
   }
   __sync_compute();
   for (int k = 0; k < live; ++k)
