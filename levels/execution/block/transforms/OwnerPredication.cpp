@@ -20,9 +20,8 @@ namespace {
 
 class OwnerPredication {
 public:
-  OwnerPredication(Operation &space, unsigned maxUniformPredicatedOps)
-      : rw(space.getContext()), space(space),
-        maxUniformPredicatedOps(maxUniformPredicatedOps) {}
+  OwnerPredication(Operation &space, UniformBranchCost cost)
+      : rw(space.getContext()), space(space), cost(cost) {}
   LogicalResult run();
 
 private:
@@ -37,7 +36,7 @@ private:
 
   IRRewriter rw;
   Operation &space;
-  unsigned maxUniformPredicatedOps;
+  UniformBranchCost cost;
   llvm::SmallPtrSet<Operation *, 16> divergent;
   Value active;
   bool changed = false;
@@ -57,7 +56,7 @@ Value OwnerPredication::activeOwners() {
 }
 
 bool OwnerPredication::keepTilePredicate(scf::IfOp branch) const {
-  if (!maxUniformPredicatedOps || !branch.getNumResults() ||
+  if (!cost.control || !branch.getNumResults() ||
       branch.getElseRegion().empty() ||
       !branch.elseBlock()->without_terminator().empty())
     return false;
@@ -65,15 +64,20 @@ bool OwnerPredication::keepTilePredicate(scf::IfOp branch) const {
   if (!isa_and_nonnull<arith::CmpFOp, arith::CmpIOp>(compare) ||
       llvm::none_of(compare->getOperands(), [](Value operand) {
         auto loop = operand.getDefiningOp<scf::ForOp>();
-        return loop && loop->hasAttr("block.member_strip");
+        return loop && memberStrip(loop);
       }))
     return false;
   // A member strip can return a physical tile for a uniform value. Keep
   // short read-only continuations on the tile to avoid extracting the
   // condition and operands just to re-enter tile computation.
-  unsigned count = 0, loads = 0;
+  // Compare the continuation's issue cost with entering and leaving scalar
+  // control, including the scalar/tile conversions at its boundaries.
+  unsigned scalarCost = cost.control +
+                        compare->getNumOperands() * cost.unpackOperand +
+                        branch.getNumResults() * cost.repackResult;
+  unsigned tileCost = 0, loads = 0;
   return llvm::all_of(branch.thenBlock()->without_terminator(), [&](Operation &op) {
-    return ++count <= maxUniformPredicatedOps && !op.getNumRegions() &&
+    return ++tileCost <= scalarCost && !op.getNumRegions() &&
            (isa<memref::LoadOp>(op) ? ++loads <= 1 : isPure(&op));
   });
 }
@@ -379,7 +383,7 @@ Operation *guardedOwnerEffect(scf::IfOp branch) {
 }
 
 LogicalResult normalizeOwnerControl(Operation &space,
-                                    unsigned maxUniformPredicatedOps) {
+                                    UniformBranchCost cost) {
   // Use SCF's canonicalization to merge adjacent branches with the same
   // condition before conversion adds materializations between them.
   llvm::SetVector<Operation *> adjacent;
@@ -400,7 +404,7 @@ LogicalResult normalizeOwnerControl(Operation &space,
                                        std::move(patterns), config)))
       return failure();
   }
-  return OwnerPredication(space, maxUniformPredicatedOps).run();
+  return OwnerPredication(space, cost).run();
 }
 
 } // namespace intentdsl::block

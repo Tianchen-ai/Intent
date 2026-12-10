@@ -623,7 +623,7 @@ LogicalResult analyzeStripInputs(OwnerConversion &c) {
     auto loop = dyn_cast<scf::ForOp>(op);
     if (!loop)
       return WalkResult::advance();
-    if (loop->hasAttr("block.member_strip"))
+    if (memberStrip(loop))
       c.extremes.try_emplace(loop, stableExtreme(loop));
     if (loop->hasAttr("block.contribution_width")) {
       auto fold = analyzeFold(loop, bool(t.pairOwner));

@@ -1,9 +1,16 @@
 include "mlir/IR/OpBase.td"
+include "mlir/IR/AttrTypeBase.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 def Iblock_Dialect : Dialect {
   let name = "block";
   let cppNamespace = "::intentdsl::iblock";
+  let useDefaultAttributePrinterParser = 1;
+}
+def MemberStripAttr : AttrDef<Iblock_Dialect, "MemberStrip"> {
+  let mnemonic = "member_strip";
+  let parameters = (ins "int64_t":$width);
+  let assemblyFormat = "`<` $width `>`";
 }
 class Inst<string mnemonic, list<Trait> traits = []>
     : Op<Iblock_Dialect, mnemonic, traits>;

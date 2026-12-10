@@ -192,7 +192,7 @@ struct PlanSelectionStrip : OpRewritePattern<scf::ForOp> {
 
   LogicalResult matchAndRewrite(scf::ForOp loop,
                                 PatternRewriter &rw) const override {
-    if (loop->hasAttr("block.member_strip") ||
+    if (memberStrip(loop) ||
         loop->hasAttr("block.contribution_width"))
       return failure();
     if (!analyzeSelectionOrder(loop))

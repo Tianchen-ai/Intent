@@ -324,6 +324,8 @@ nativeOwnerViews(const intentdsl::block::OwnerMachine *om) {
                 t.loc, t.shaped({type.getDimSize(0)}, type.getElementType()),
                 tile, column);
           },
-          /*maxUniformPredicatedOps=*/8};
+          // Estimate in tile instructions: branch and join, reshape and
+          // extract an operand, and materialize and broadcast a result.
+          /*uniformBranch=*/{2, 2, 2}};
 }
 } // namespace CI_UNIT_NAMESPACE

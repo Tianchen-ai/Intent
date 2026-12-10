@@ -109,7 +109,7 @@ OwnerStrip StripProjection::createRange(scf::ForOp source, Value lower,
 
 bool isOwnerStrip(Operation &op) {
   return isa<scf::ForOp>(op) &&
-         (op.hasAttr("block.member_strip") ||
+         (memberStrip(cast<scf::ForOp>(op)) ||
           op.hasAttr("block.selection_capacity") ||
           op.hasAttr("block.contribution_width"));
 }
@@ -122,7 +122,7 @@ struct ConvertStrip : OpConversionPattern<scf::ForOp> {
 
   LogicalResult matchAndRewrite(scf::ForOp source, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
-    auto members = source->getAttrOfType<IntegerAttr>("block.member_strip");
+    auto members = memberStrip(source);
     auto panel = source->getAttrOfType<IntegerAttr>("block.contribution_width");
     if (!members && !panel)
       return failure();
@@ -140,7 +140,7 @@ struct ConvertStrip : OpConversionPattern<scf::ForOp> {
     OpBuilder staging(source);
     IRMapping mapping;
     auto points = cast<scf::ForOp>(staging.clone(*source, mapping));
-    StripProjection projection{t, capture, (members ? members : panel).getInt(),
+    StripProjection projection{t, capture, members ? members.getWidth() : panel.getInt(),
                                t.active, {}, source.getNumResults() != 0};
     DenseMap<Value, int64_t> payloads;
     DenseSet<Value> shared;

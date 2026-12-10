@@ -36,7 +36,7 @@ struct ClampDataGuard : OpRewritePattern<scf::ForOp> {
         !loop.getInductionVar().getType().isIndex() ||
         getConstantIntValue(loop.getLowerBound()) != 0 ||
         getConstantIntValue(loop.getStep()) != 1 ||
-        loop->hasAttr("block.member_strip") ||
+        memberStrip(loop) ||
         loop->hasAttr("block.contribution_width"))
       return failure();
     auto guards = shared::iterationGuards(loop, guardedTerm);
@@ -115,7 +115,7 @@ struct ClampDataGuard : OpRewritePattern<scf::ForOp> {
               loc, carry[1], b.create<arith::SelectOp>(loc, hit, pos, noLast));
           b.create<scf::YieldOp>(loc, ValueRange{first, last});
         });
-    scan->setAttr("block.member_strip", rw.getI64IntegerAttr(width));
+    setMemberStrip(scan, width);
     auto bound = [&](Value pos) {
       return rw.create<arith::AddIOp>(
           loc, base, rw.create<arith::IndexCastOp>(loc, rw.getIndexType(), pos));

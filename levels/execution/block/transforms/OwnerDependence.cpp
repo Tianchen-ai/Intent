@@ -655,8 +655,7 @@ void planOwnerStrips(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
       // The arithmetic remains in the author's SCF for consumers that stage
       // it in local storage; register-tile consumers use the member extent.
       hoistOwnerScalars(loop, [](Operation *) { return false; });
-      loop->setAttr("block.member_strip",
-                    Builder(fn).getI64IntegerAttr(strip->width));
+      setMemberStrip(loop, strip->width);
       if (auto strategy = prefixStrategy(strip->indexedPrefix); !strategy.empty())
         loop->setAttr("block.indexed_prefix", Builder(fn).getStringAttr(strategy));
     }
@@ -673,8 +672,8 @@ LogicalResult verifyOwnerStrips(func::FuncOp fn,
                                                  fn, space, rows.getInt(), loop, p)
                                            : std::nullopt;
                          auto strategy = loop->getAttrOfType<StringAttr>("block.indexed_prefix");
-                         if (!proof || width != Builder(fn).getI64IntegerAttr(
-                                                    proof->width) ||
+                         auto strip = dyn_cast<iblock::MemberStripAttr>(width);
+                         if (!proof || !strip || strip.getWidth() != proof->width ||
                              prefixStrategy(proof->indexedPrefix) !=
                                  (strategy ? strategy.getValue() : StringRef())) {
                            loop.emitOpError("member strip requires independent "

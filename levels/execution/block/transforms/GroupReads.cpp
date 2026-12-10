@@ -2,6 +2,7 @@
 #include "OwnerPredication.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
+#include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -239,7 +240,7 @@ struct UnrollOwnerLoop : OpRewritePattern<scf::ForOp> {
       : OpRewritePattern(ctx), machine(machine), group(group) {}
 
   LogicalResult matchAndRewrite(scf::ForOp loop, PatternRewriter &rewriter) const override {
-    if (loop->hasAttr("block.member_strip") ||
+    if (memberStrip(loop) ||
         loop->hasAttr("block.selection_capacity") ||
         loop->hasAttr("block.contribution_width") ||
         getConstantIntValue(loop.getLowerBound()) != 0 ||

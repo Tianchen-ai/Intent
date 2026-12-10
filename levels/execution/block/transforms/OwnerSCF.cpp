@@ -42,7 +42,7 @@ struct ConvertOwnerFor : OwnerSCFPattern<scf::ForOp> {
   using OwnerSCFPattern::OwnerSCFPattern;
   LogicalResult matchAndRewrite(scf::ForOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
-    if (op->hasAttr("block.member_strip") ||
+    if (memberStrip(op) ||
         op->hasAttr("block.contribution_width"))
       return failure();
     for (Value bound : op->getOperands().take_front(3))

@@ -3,9 +3,18 @@
 #include "intentdsl/levels/structured/shared/ir/OwnerStrip.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#define GET_ATTRDEF_CLASSES
+#include "intentdsl/levels/execution/block/Attrs.h.inc"
 
 namespace compilerinfra { struct TargetProfile; }
 namespace intentdsl::block {
+inline iblock::MemberStripAttr memberStrip(mlir::scf::ForOp loop) {
+  return loop->getAttrOfType<iblock::MemberStripAttr>("block.member_strip");
+}
+inline void setMemberStrip(mlir::scf::ForOp loop, int64_t width) {
+  loop->setAttr("block.member_strip",
+                iblock::MemberStripAttr::get(loop.getContext(), width));
+}
 struct OwnerMachine;
 void planSelectionStrips(mlir::Operation &, const OwnerMachine &);
 int64_t selectionStripWidth(mlir::scf::ForOp, int64_t owners);

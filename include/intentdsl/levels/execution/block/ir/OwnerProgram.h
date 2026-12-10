@@ -20,6 +20,11 @@ verifyTileProgram(mlir::func::FuncOp, const compilerinfra::TargetProfile &,
                   llvm::function_ref<bool(mlir::Operation &)> provesNarrow);
 struct Tiles;
 struct OwnerMachine;
+struct UniformBranchCost {
+  unsigned control = 0;
+  unsigned unpackOperand = 0;
+  unsigned repackResult = 0;
+};
 struct OwnerAccess {
   // Return false when elementwise coordinates must be retained.
   bool (*rectangle)(Tiles &, mlir::Operation &, llvm::ArrayRef<mlir::Value>,
@@ -41,7 +46,7 @@ struct OwnerAccess {
   mlir::Value (*sortKeys)(Tiles &, mlir::Value) = nullptr;
   mlir::Value (*extractColumn)(Tiles &, mlir::Value tile,
                                mlir::Value uniformIndex) = nullptr;
-  unsigned maxUniformPredicatedOps = 0;
+  UniformBranchCost uniformBranch;
 };
 void expandOwnerPrograms(mlir::OpPassManager &, llvm::StringRef unit,
                          OwnerAccess access, const compilerinfra::TargetProfile &);

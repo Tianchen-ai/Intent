@@ -20,6 +20,8 @@ compilerinfra_unit(SOURCES analysis/TileContracts.cpp lowering/TileExpressions.c
     "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=block"
     "ir/Ops.td Dialect.cpp.inc -gen-dialect-defs -dialect=block"
     "ir/Ops.td Ops.h.inc -gen-op-decls"
+    "ir/Ops.td Attrs.h.inc -gen-attrdef-decls -attrdefs-dialect=block"
+    "ir/Ops.td Attrs.cpp.inc -gen-attrdef-defs -attrdefs-dialect=block"
     "ir/Ops.td Enums.h.inc -gen-enum-decls"
     "ir/Ops.td Enums.cpp.inc -gen-enum-defs"
     "ir/Ops.td Ops.cpp.inc -gen-op-defs")

@@ -65,7 +65,7 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
         // Range narrowing only applies to loops that the strip planner did
         // not already place. Normalize any newly formed point loops too.
         clampDataGuardedOwnerRanges(root, access.scatterPanelWidth);
-        if (failed(normalizeOwnerControl(root, access.maxUniformPredicatedOps)))
+        if (failed(normalizeOwnerControl(root, access.uniformBranch)))
           return failure();
         prepareOwnerLoops(root, machine, group);
       }

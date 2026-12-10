@@ -1,9 +1,15 @@
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/DialectImplementation.h"
+#include "llvm/ADT/TypeSwitch.h"
+#define GET_ATTRDEF_CLASSES
+#include "Attrs.h.inc"
+#define GET_ATTRDEF_CLASSES
+#include "Attrs.cpp.inc"
 #include "Dialect.cpp.inc"
 #include "compilerinfra/Proofs.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "Enums.h.inc"
 #include "Enums.cpp.inc"
@@ -167,6 +173,7 @@ struct PanelFoldIndexedRegionModel
 } // namespace
 
 void intentdsl::iblock::IblockDialect::initialize() {
+  addAttributes<MemberStripAttr>();
   addOperations<
 #define GET_OP_LIST
 #include "Ops.cpp.inc"

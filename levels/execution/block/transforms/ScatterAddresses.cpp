@@ -278,7 +278,7 @@ bool hasSortablePrefix(scf::ForOp loop) {
 
 bool isMemoryPrefix(scf::ForOp loop) {
   auto kind = loop->getAttrOfType<StringAttr>("block.indexed_prefix");
-  return kind && kind.getValue() == "memory" && loop->hasAttr("block.member_strip");
+  return kind && kind.getValue() == "memory" && memberStrip(loop);
 }
 
 bool canKeepPrefixInMemory(scf::ForOp loop, Operation &space) {
