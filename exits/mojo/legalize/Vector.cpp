@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "Dialect.h.inc"
 #define GET_OP_CLASSES
@@ -99,6 +100,46 @@ struct FromElements : OpConversionPattern<vector::FromElementsOp> {
       return failure();
     rw.replaceOpWithNewOp<MojoPackApply>(op, type, adaptor.getElements(),
                                         rw.getStringAttr("id"));
+    return success();
+  }
+};
+
+struct ReduceRows16 : OpRewritePattern<vector::MultiDimReductionOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vector::MultiDimReductionOp op,
+                                PatternRewriter &rw) const override {
+    auto program = op->getParentOfType<MojoOrderedProgram>();
+    auto type = op.getSourceVectorType();
+    if (!program || type.isScalable() ||
+        type.getShape() != ArrayRef<int64_t>{16, 16} ||
+        !type.getElementType().isF32() ||
+        op.getReductionDims() != ArrayRef<int64_t>{1} ||
+        op.getKind() != vector::CombiningKind::ADD ||
+        !matchPattern(op.getAcc(), m_NegZeroFloat()))
+      return failure();
+    SmallVector<Value, 16> rows(16);
+    Value panel = op.getSource();
+    for (int64_t row = 15; row >= 0; --row) {
+      auto insert = panel.getDefiningOp<vector::InsertOp>();
+      if (!insert || insert.getStaticPosition() != ArrayRef<int64_t>{row})
+        return failure();
+      rows[row] = insert.getSource();
+      panel = insert.getDest();
+    }
+    constexpr llvm::StringLiteral impl = "exits/mojo::simd-reduce-16x16";
+    Block &kernel = program->getRegion(0).front();
+    if (llvm::none_of(kernel.getOps<MojoRuntimeSource>(), [&](auto source) {
+          return source.getImplementation() == impl;
+        })) {
+      OpBuilder::InsertionGuard guard(rw);
+      rw.setInsertionPointToStart(&kernel);
+      rw.create<MojoRuntimeSource>(op.getLoc(),
+                                   FlatSymbolRefAttr::get(rw.getContext(), impl));
+    }
+    auto result = rw.replaceOpWithNewOp<MojoReduceSum16x16>(
+        op, op.getDestType(), rows);
+    result->setAttr("ci.implementation", rw.getStringAttr(impl));
     return success();
   }
 };
@@ -403,6 +444,15 @@ struct Fma : OpConversionPattern<vector::FMAOp> {
 } // namespace
 
 void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
+  unit.patterns.push_back(
+      {{"packed-row-reduction", "mojo@realized", compilerinfra::PatternKind::Rewrite,
+        {vector::MultiDimReductionOp::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *,
+           const compilerinfra::TargetProfile &) {
+          patterns.add<ReduceRows16>(patterns.getContext());
+        }, true, {},
+        [](DialectRegistry &r) { r.insert<RowMojoDialect, vector::VectorDialect>(); }},
+       COMPILERINFRA_SOURCE});
   gate.illegalDialects.insert(vector::VectorDialect::getDialectNamespace().str());
   compilerinfra::PatternContribution shortVectorCopyPattern;
   shortVectorCopyPattern.name = "short-vector-copy";

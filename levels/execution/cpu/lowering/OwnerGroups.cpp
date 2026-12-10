@@ -4,6 +4,7 @@
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -88,6 +89,85 @@ Value packMembers(OpBuilder &b, Location loc, Value source, OwnerBindings member
   return b.create<vector::FromElementsOp>(loc, type, lanes);
 }
 
+bool projectWideDot(OpBuilder &b, Operation *op, OwnerBindings members) {
+  if (members.size() != 16 || op->getName().getStringRef() != "cpu.lane_sum" ||
+      !kir::hasFastMath(op, arith::FastMathFlags::reassoc))
+    return false;
+  auto product = op->getOperand(0).getDefiningOp<arith::MulFOp>();
+  if (!product)
+    return false;
+  auto fn = op->getParentOfType<func::FuncOp>();
+  int64_t columns = kir::memberExtent(fn, product.getResult(), "cpu.shape");
+  if (columns < 64 || columns > 128 || columns % 16)
+    return false;
+  SmallVector<Operation *, 2> reads;
+  for (Value source : product->getOperands()) {
+    auto ext = source.getDefiningOp<arith::ExtFOp>();
+    Operation *read = (ext ? ext.getIn() : source).getDefiningOp();
+    if (!read || read->getName().getStringRef() != "cpu.slice_read")
+      return false;
+    Value view = read->getOperand(0);
+    auto axis = read->getAttrOfType<IntegerAttr>("axis").getInt();
+    auto storage = cast<MemRefType>(view.getType());
+    auto arg = dyn_cast<BlockArgument>(view);
+    auto element = storage.getElementType();
+    if (!arg || arg.getOwner() != &fn.front() ||
+        !(element.isF32() || element.isF16() || element.isBF16()) ||
+        axis != storage.getRank() - 1 ||
+        dimOfCpuView(fn, view, "cpu.strides", axis) != 1 ||
+        dimOfCpuView(fn, view, "cpu.shape", axis) != columns)
+      return false;
+    reads.push_back(read);
+  }
+  auto loc = op->getLoc();
+  auto type = VectorType::get({16}, b.getF32Type());
+  SmallVector<Value, 16> sums(members.size());
+  auto reassoc = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+  for (int64_t column = 0; column < columns; column += type.getNumElements()) {
+    Value offset = b.create<arith::ConstantIndexOp>(loc, column);
+    SmallVector<SmallVector<Value, 16>, 2> inputs;
+    for (Operation *read : reads) {
+      auto load = [&](IRMapping &member) -> Value {
+        Value source = member.lookupOrDefault(read->getOperand(0));
+        auto element = cast<MemRefType>(source.getType()).getElementType();
+        SmallVector<Value> coords;
+        for (Value index : read->getOperands().drop_front())
+          coords.push_back(member.lookupOrDefault(index));
+        coords.push_back(offset);
+        Value pad = b.create<arith::ConstantOp>(loc, b.getZeroAttr(element));
+        Value data = b.create<vector::TransferReadOp>(
+            loc, type.clone(element), source, coords, pad, ArrayRef<bool>{true});
+        if (!element.isF32())
+          data = b.create<arith::ExtFOp>(loc, type, data);
+        return data;
+      };
+      auto &vectors = inputs.emplace_back();
+      if (llvm::all_of(read->getOperands(),
+                       [&](Value v) { return isShared(v, members); }))
+        vectors.assign(members.size(), load(members.front()));
+      else
+        for (auto &member : members)
+          vectors.push_back(load(member));
+    }
+    for (auto [sum, lhs, rhs] : llvm::zip_equal(sums, inputs[0], inputs[1])) {
+      auto mul = b.create<arith::MulFOp>(loc, lhs, rhs, product.getFastmath());
+      sum = sum ? b.create<arith::AddFOp>(loc, sum, mul, reassoc).getResult()
+                : mul.getResult();
+    }
+  }
+  auto panelType = VectorType::get({16, 16}, b.getF32Type());
+  Value panel = b.create<arith::ConstantOp>(loc, b.getZeroAttr(panelType));
+  for (auto [lane, sum] : llvm::enumerate(sums))
+    panel = b.create<vector::InsertOp>(loc, sum, panel, int64_t(lane));
+  Value identity = b.create<arith::ConstantOp>(
+      loc, DenseElementsAttr::get(type, APFloat(-0.0f)));
+  auto packed = b.create<vector::MultiDimReductionOp>(
+      loc, panel, identity, ArrayRef<bool>{false, true}, vector::CombiningKind::ADD);
+  for (auto [lane, member] : llvm::enumerate(members))
+    member.map(op->getResult(0), b.create<vector::ExtractOp>(loc, packed, int64_t(lane)));
+  return true;
+}
+
 bool projectScalarVector(OpBuilder &b, Operation *op, OwnerBindings members,
                          size_t width) {
   if (!isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
@@ -165,7 +245,8 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
       continue;
     }
     if (projection.arithmeticLanes > 1 &&
-        projectScalarVector(b, op, members, projection.arithmeticLanes))
+        ((projection.arithmeticLanes == 16 && projectWideDot(b, op, members)) ||
+         projectScalarVector(b, op, members, projection.arithmeticLanes)))
       continue;
     Location loc = op->getLoc();
     if (auto loop = dyn_cast<scf::ForOp>(op);
