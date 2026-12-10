@@ -58,10 +58,6 @@ TerminalPrinter mojoTerminalPrinter() {
                         "format", {"mxfp4"});
   p.allowEnumStringAttr(MojoHostDecodeRhsSpanOp::getOperationName(),
                         "format", {"mxfp4"});
-  p.allowEnumStringAttr(
-      MojoHostElemOp::getOperationName(), "op",
-      {"expand_bf", "expand_f16", "assign", "memcpy", "decode_mx8",
-       "dot4_quad"});
   p.allowEnumStringAttr(MojoHostBrgemmLookup::getOperationName(), "plan_kind",
                         {"main", "kc0", "kc1"});
   p.allowEnumStringAttr(MojoHostBrgemmCtxSwitch::getOperationName(), "plan_kind",

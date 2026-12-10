@@ -17,7 +17,7 @@ compilerinfra_unit(SOURCES
   legalize/ABI.cpp
   legalize/Contraction.cpp
   legalize/Control.cpp
-  legalize/HostSpans.cpp
+  legalize/HostTransfers.cpp
   legalize/Loops.cpp
   legalize/Matrix.cpp
   legalize/Memory.cpp

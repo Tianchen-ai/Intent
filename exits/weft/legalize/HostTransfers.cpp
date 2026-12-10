@@ -45,18 +45,52 @@ struct LowerHostSpan : OpConversionPattern<HostSpanOp> {
     return success();
   }
 };
+struct LowerHostElement : OpConversionPattern<HostElemOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(HostElemOp op, OpAdaptor operands,
+                                ConversionPatternRewriter &rw) const override {
+    StringRef kind = op.getOp();
+    if (kind == "assign" && operands.getArgs().size() == 3)
+      kind = "store";
+    StringRef instruction = llvm::StringSwitch<StringRef>(kind)
+        .Case("assign", HostCopyElementOp::getOperationName())
+        .Case("store", HostStoreElementOp::getOperationName())
+        .Case("expand_bf", HostExpandBf16ElementOp::getOperationName())
+        .Case("expand_f16", HostExpandF16ElementOp::getOperationName())
+        .Case("memcpy", HostCopyBytesOp::getOperationName())
+        .Case("mx8_scale", HostMx8ScaleElementOp::getOperationName())
+        .Case("mx8_mul", HostMx8MulElementOp::getOperationName())
+        .Case("or_nonfinite_bf16", HostOrNonfiniteBf16Op::getOperationName())
+        .Default({});
+    if (instruction.empty())
+      return rw.notifyMatchFailure(op, "unknown host element operation");
+
+    OperationState state(op.getLoc(), instruction);
+    state.addOperands(operands.getArgs());
+    for (StringRef name : {"dst_type", "src_type"})
+      if (auto attr = op->getAttr(name))
+        state.addAttribute(name, attr);
+    if (kind == "memcpy")
+      state.addAttribute("elem_bytes", op.getElemBytesAttr());
+    rw.create(state);
+    rw.eraseOp(op);
+    return success();
+  }
+};
 } // namespace
 
-void registerHostSpanPattern(compilerinfra::Unit &unit,
-                             compilerinfra::DialectGate &gate) {
+void registerHostTransferPatterns(compilerinfra::Unit &unit,
+                                  compilerinfra::DialectGate &gate) {
   gate.illegalOps.insert(HostSpanOp::getOperationName().str());
+  gate.illegalOps.insert(HostElemOp::getOperationName().str());
   compilerinfra::PatternContribution pattern;
-  pattern.name = "host-span";
+  pattern.name = "host-transfers";
   pattern.at = "weft@realized";
   pattern.kind = compilerinfra::PatternKind::Conversion;
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const compilerinfra::TargetProfile &) {
-    patterns.add<LowerHostSpan>(*types, patterns.getContext());
+    patterns.add<LowerHostSpan, LowerHostElement>(*types, patterns.getContext());
   };
   pattern.dependentDialects = [](DialectRegistry &r) {
     r.insert<WeftHostDialect>();

@@ -385,6 +385,31 @@ def HostElemOp : Op<WeftHost_Dialect, "host_elem_op"> {
                        OptionalAttr<TypeAttr>:$src_type);
 }
 
+def HostCopyElementOp : Op<WeftHost_Dialect, "host_elem_assign"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index, TypeAttr:$dst_type, TypeAttr:$src_type);
+}
+def HostStoreElementOp : Op<WeftHost_Dialect, "host_elem_store"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$value, TypeAttr:$dst_type);
+}
+def HostExpandBf16ElementOp : Op<WeftHost_Dialect, "host_elem_expand_bf"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index, TypeAttr:$dst_type, TypeAttr:$src_type);
+}
+def HostExpandF16ElementOp : Op<WeftHost_Dialect, "host_elem_expand_f16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index, TypeAttr:$dst_type, TypeAttr:$src_type);
+}
+def HostCopyBytesOp : Op<WeftHost_Dialect, "host_elem_memcpy"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, I64Attr:$elem_bytes);
+}
+def HostMx8ScaleElementOp : Op<WeftHost_Dialect, "host_elem_mx8_scale"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index);
+}
+def HostMx8MulElementOp : Op<WeftHost_Dialect, "host_elem_mx8_mul"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index, AnyType:$scale);
+}
+def HostOrNonfiniteBf16Op : Op<WeftHost_Dialect, "host_elem_or_nonfinite_bf16"> {
+  let arguments = (ins AnyType:$flag, AnyType:$src, AnyType:$index);
+}
+
 def HostMx8ScaleOp : Op<WeftHost_Dialect, "host_mx8_scale"> {
   let arguments = (ins AnyType:$src_ptr, Index:$index);
   let results = (outs F32:$scale);

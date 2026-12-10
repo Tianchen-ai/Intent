@@ -237,6 +237,28 @@ def MojoHostElemOp : RowInst<"host_elem_op"> {
                      OptionalAttr<TypeAttr>:$src_type,
                      OptionalAttr<DenseI64ArrayAttr>:$strides);
 }
+def MojoHostCopyElementOp : RowInst<"host_elem_assign"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index, TypeAttr:$dst_type, TypeAttr:$src_type);
+}
+def MojoHostStoreElementOp : RowInst<"host_elem_store"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$value, TypeAttr:$dst_type);
+}
+def MojoHostExpandBf16ElementOp : RowInst<"host_elem_expand_bf"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index, TypeAttr:$dst_type, TypeAttr:$src_type);
+}
+def MojoHostExpandF16ElementOp : RowInst<"host_elem_expand_f16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index, TypeAttr:$dst_type, TypeAttr:$src_type);
+}
+def MojoHostCopyBytesOp : RowInst<"host_elem_memcpy"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, I64Attr:$elem_bytes);
+}
+def MojoHostDecodeMx8ElementOp : RowInst<"host_elem_decode_mx8"> {
+  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$value, AnyType:$scale);
+}
+def MojoHostPackDot4QuadOp : RowInst<"host_elem_dot4_quad"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$correction, AnyType:$index, DenseI64ArrayAttr:$strides);
+}
+
 def MojoHostPanelYield : RowInst<"host_panel_yield"> {
   let arguments=(ins AnyType:$dst_ptr, Index:$index, AnyType:$value,
                      TypeAttr:$dst_type, BoolAttr:$widen_bf16);

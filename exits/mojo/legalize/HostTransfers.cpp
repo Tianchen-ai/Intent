@@ -45,18 +45,51 @@ struct LowerHostSpan : OpConversionPattern<MojoHostSpanOp> {
     return success();
   }
 };
+struct LowerHostElement : OpConversionPattern<MojoHostElemOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(MojoHostElemOp op, OpAdaptor operands,
+                                ConversionPatternRewriter &rw) const override {
+    StringRef kind = op.getOp();
+    if (kind == "assign" && operands.getArgs().size() == 3)
+      kind = "store";
+    StringRef instruction = llvm::StringSwitch<StringRef>(kind)
+        .Case("assign", MojoHostCopyElementOp::getOperationName())
+        .Case("store", MojoHostStoreElementOp::getOperationName())
+        .Case("expand_bf", MojoHostExpandBf16ElementOp::getOperationName())
+        .Case("expand_f16", MojoHostExpandF16ElementOp::getOperationName())
+        .Case("memcpy", MojoHostCopyBytesOp::getOperationName())
+        .Case("decode_mx8", MojoHostDecodeMx8ElementOp::getOperationName())
+        .Case("dot4_quad", MojoHostPackDot4QuadOp::getOperationName())
+        .Default({});
+    if (instruction.empty())
+      return rw.notifyMatchFailure(op, "unknown host element operation");
+
+    OperationState state(op.getLoc(), instruction);
+    state.addOperands(operands.getArgs());
+    for (StringRef name : {"dst_type", "src_type", "strides"})
+      if (auto attr = op->getAttr(name))
+        state.addAttribute(name, attr);
+    if (kind == "memcpy")
+      state.addAttribute("elem_bytes", op.getElemBytesAttr());
+    rw.create(state);
+    rw.eraseOp(op);
+    return success();
+  }
+};
 } // namespace
 
-void registerHostSpanPattern(compilerinfra::Unit &unit,
-                             compilerinfra::DialectGate &gate) {
+void registerHostTransferPatterns(compilerinfra::Unit &unit,
+                                  compilerinfra::DialectGate &gate) {
   gate.illegalOps.insert(MojoHostSpanOp::getOperationName().str());
+  gate.illegalOps.insert(MojoHostElemOp::getOperationName().str());
   compilerinfra::PatternContribution pattern;
-  pattern.name = "host-span";
+  pattern.name = "host-transfers";
   pattern.at = "mojo@realized";
   pattern.kind = compilerinfra::PatternKind::Conversion;
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const compilerinfra::TargetProfile &) {
-    patterns.add<LowerHostSpan>(*types, patterns.getContext());
+    patterns.add<LowerHostSpan, LowerHostElement>(*types, patterns.getContext());
   };
   pattern.dependentDialects = [](DialectRegistry &r) {
     r.insert<RowMojoDialect>();

@@ -14,7 +14,7 @@ namespace CI_UNIT_NAMESPACE {
 void registerVectorPatterns(Unit &, DialectGate &);
 void registerContractionPatterns(Unit &);
 void registerControlPatterns(Unit &, DialectGate &);
-void registerHostSpanPattern(Unit &, DialectGate &);
+void registerHostTransferPatterns(Unit &, DialectGate &);
 void registerEmptySuitePattern(Unit &, DialectGate &);
 void registerOwnerTaskPatterns(Unit &, DialectGate &);
 void registerMemoryPatterns(Unit &, DialectGate &);
@@ -225,7 +225,7 @@ void bind(Unit &u) {
   registerVectorPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerContractionPatterns(u);
   registerControlPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
-  registerHostSpanPattern(u, u.boundaries[u.boundaries.size() - 2].value.gate);
+  registerHostTransferPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerOwnerTaskPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerMemoryPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerEmptySuitePattern(u, u.boundaries.back().value.gate);

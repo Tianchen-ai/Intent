@@ -85,9 +85,6 @@ TerminalPrinter weftTerminalPrinter() {
                         "format", {"mxfp4"});
   p.allowEnumStringAttr(HostDecodeRhsSpanOp::getOperationName(),
                         "format", {"mxfp4"});
-  p.allowEnumStringAttr(HostElemOp::getOperationName(), "op",
-                        {"expand_bf", "expand_f16", "assign", "memcpy",
-                         "mx8_scale", "mx8_mul", "or_nonfinite_bf16"});
 
   auto &rules = p.operations;
   // Declarative container & structural rules.

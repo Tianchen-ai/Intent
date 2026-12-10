@@ -120,60 +120,39 @@ void addHostMemoryRules(TerminalPrinter &p) {
                return llvm::Error::success();
              });
 
-  addEnterRule(p, HostElemOp::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto kind = view.attrOfType<StringAttr>("op").getValue();
-               int64_t eb = view.attrOfType<IntegerAttr>("elem_bytes").getInt();
-               if (kind == "memcpy") {
-                 c.line("memcpy(" + view.operand(0).str() + ", " +
-                        view.operand(1).str() + ", " + std::to_string(eb) +
-                        ");");
-                 return llvm::Error::success();
-               }
-               if (kind == "mx8_scale") {
-                 c.line("((float*)(" + view.operand(0).str() + "))[" +
-                        view.operand(1).str() +
-                        "] = g_mx8_scale[((const uint8_t*)(" +
-                        view.operand(2).str() + "))[" + view.operand(3).str() +
-                        "]];");
-                 return llvm::Error::success();
-               }
-               if (kind == "mx8_mul") {
-                 c.line("((float*)(" + view.operand(0).str() + "))[" +
-                        view.operand(1).str() +
-                        "] = g_mx8_val[((const uint8_t*)(" +
-                        view.operand(2).str() + "))[" + view.operand(3).str() +
-                        "]] * " + view.operand(4).str() + ";");
-                 return llvm::Error::success();
-               }
-               if (kind == "or_nonfinite_bf16") {
-                 std::string flg = view.operand(0).str();
-                 c.line(flg + " = " + flg + " | ((((const uint16_t*)(" +
-                        view.operand(1).str() + "))[" + view.operand(2).str() +
-                        "] & 0x7f80u) == 0x7f80u);");
-                 return llvm::Error::success();
-               }
-               std::string dstTy = cHostScalarType(
-                   view.attrOfType<TypeAttr>("dst_type").getValue());
-               std::string lhs = "((" + dstTy + "*)(" + view.operand(0).str() +
-                                 "))[" + view.operand(1).str() + "]";
-               if (view.numOperands() == 3) {
-                 c.line(lhs + " = " + view.operand(2).str() + ";");
-                 return llvm::Error::success();
-               }
-               std::string srcTy = cHostScalarType(
-                   view.attrOfType<TypeAttr>("src_type").getValue());
-               std::string rhs = "((const " + srcTy + "*)(" +
-                                 view.operand(2).str() + "))[" +
-                                 view.operand(3).str() + "]";
-               if (kind == "expand_bf")
-                 c.line(lhs + " = expand_bf(" + rhs + ");");
-               else if (kind == "expand_f16")
-                 c.line(lhs + " = expand_f16(" + rhs + ");");
-               else
-                 c.line(lhs + " = " + rhs + ";");
+  auto elementCopy = [&](StringRef operation, StringRef conversion) {
+    addEnterRule(p, operation, [conversion](const LocalOpView &view, PrintContext &c) {
+      auto dst = cHostScalarType(view.attrOfType<TypeAttr>("dst_type").getValue());
+      auto src = cHostScalarType(view.attrOfType<TypeAttr>("src_type").getValue());
+      std::string rhs = "((const " + src + "*)(" + view.operand(2).str() +
+                        "))[" + view.operand(3).str() + "]";
+      if (!conversion.empty())
+        rhs = conversion.str() + "(" + rhs + ")";
+      c.line("((" + dst + "*)(" + view.operand(0).str() + "))[" +
+             view.operand(1).str() + "] = " + rhs + ";");
+      return llvm::Error::success();
+    });
+  };
+  elementCopy(HostCopyElementOp::getOperationName(), "");
+  elementCopy(HostExpandBf16ElementOp::getOperationName(), "expand_bf");
+  elementCopy(HostExpandF16ElementOp::getOperationName(), "expand_f16");
+
+  addEnterRule(p, HostStoreElementOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) {
+               auto dst =
+                   cHostScalarType(view.attrOfType<TypeAttr>("dst_type").getValue());
+               c.line("((" + dst + "*)(" + view.operand(0).str() + "))[" +
+                      view.operand(1).str() + "] = " + view.operand(2).str() + ";");
                return llvm::Error::success();
              });
+  rules[HostCopyBytesOp::getOperationName().str()] =
+      PrintRule::format("memcpy($0, $1, {elem_bytes});");
+  rules[HostMx8ScaleElementOp::getOperationName().str()] = PrintRule::format(
+      "((float*)($0))[$1] = g_mx8_scale[((const uint8_t*)($2))[$3]];");
+  rules[HostMx8MulElementOp::getOperationName().str()] = PrintRule::format(
+      "((float*)($0))[$1] = g_mx8_val[((const uint8_t*)($2))[$3]] * $4;");
+  rules[HostOrNonfiniteBf16Op::getOperationName().str()] = PrintRule::format(
+      "$0 = $0 | ((((const uint16_t*)($1))[$2] & 0x7f80u) == 0x7f80u);");
 
   addEnterRule(p, HostPanelYieldOp::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {

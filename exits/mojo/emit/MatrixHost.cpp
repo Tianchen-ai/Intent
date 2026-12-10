@@ -448,58 +448,58 @@ void addHostRules(TerminalPrinter &p) {
                return llvm::Error::success();
              });
 
-  addEnterRule(p, MojoHostElemOp::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto kind = view.attrOfType<StringAttr>("op").getValue();
-               int64_t eb = view.attrOfType<IntegerAttr>("elem_bytes").getInt();
-               if (kind == "expand_bf" || kind == "expand_f16" ||
-                   kind == "assign") {
-                 std::string dTy = cHostScalarType(
-                     view.attrOfType<TypeAttr>("dst_type").getValue());
-                 std::string sTy = cHostScalarType(
-                     view.attrOfType<TypeAttr>("src_type").getValue());
-                 std::string srcRead = "((const " + sTy + "*)(" +
-                                       view.operand(2).str() + "))[" +
-                                       view.operand(3).str() + "]";
-                 std::string rhs = kind == "expand_bf"
-                                       ? ("expand_bf(" + srcRead + ")")
-                                       : (kind == "expand_f16"
-                                              ? ("expand_f16(" + srcRead + ")")
-                                              : srcRead);
-                 c.line("((" + dTy + "*)(" + view.operand(0).str() + "))[" +
-                        view.operand(1).str() + "] = " + rhs + ";");
-               } else if (kind == "memcpy") {
-                 c.line("memcpy(" + view.operand(0).str() + ", " +
-                        view.operand(1).str() + ", " + std::to_string(eb) +
-                        ");");
-               } else if (kind == "decode_mx8") {
-                 c.line("((float*)(" + view.operand(0).str() + "))[" +
-                        view.operand(1).str() + "] = decode_mx8((unsigned)(" +
-                        view.operand(2).str() + "), (unsigned)(" +
-                        view.operand(3).str() + "));");
-               } else if (kind == "dot4_quad") {
-                 auto st = view.attrOfType<DenseI64ArrayAttr>("strides");
-                 std::string sbn = std::to_string(st[0]) + "LL";
-                 std::string sbk = std::to_string(st[1]) + "LL";
-                 std::string d = view.operand(0).str();
-                 std::string b = view.operand(1).str();
-                 std::string cr = view.operand(2).str();
-                 std::string j = view.operand(3).str();
-                 c.line("{ const int8_t *_b = (const int8_t*)(" + b +
-                        "); uint8_t *_d = (uint8_t*)(" + d +
-                        "); uint32_t *_c = (uint32_t*)(" + cr + ");");
-                 c.line("  int8_t v0 = _b[(" + j + ")*" + sbn +
-                        "], v1 = _b[(" + j + ")*" + sbn + " + " + sbk +
-                        "], v2 = _b[(" + j + ")*" + sbn + " + 2*" + sbk +
-                        "], v3 = _b[(" + j + ")*" + sbn + " + 3*" + sbk +
-                        "];");
-                 c.line("  _d[4*(" + j + ")] = (uint8_t)v0; _d[4*(" + j +
-                        ")+1] = (uint8_t)v1; _d[4*(" + j +
-                        ")+2] = (uint8_t)v2; _d[4*(" + j +
-                        ")+3] = (uint8_t)v3;");
-                 c.line("  _c[" + j +
-                        "] -= (uint32_t)(((int)v0 + (int)v1 + (int)v2 + (int)v3) * 128); }");
-               }
+  auto elementCopy = [&](StringRef operation, StringRef conversion) {
+    addEnterRule(p, operation, [conversion](const LocalOpView &view, PrintContext &c) {
+      auto dst = cHostScalarType(view.attrOfType<TypeAttr>("dst_type").getValue());
+      auto src = cHostScalarType(view.attrOfType<TypeAttr>("src_type").getValue());
+      std::string rhs = "((const " + src + "*)(" + view.operand(2).str() +
+                        "))[" + view.operand(3).str() + "]";
+      if (!conversion.empty())
+        rhs = conversion.str() + "(" + rhs + ")";
+      c.line("((" + dst + "*)(" + view.operand(0).str() + "))[" +
+             view.operand(1).str() + "] = " + rhs + ";");
+      return llvm::Error::success();
+    });
+  };
+  elementCopy(MojoHostCopyElementOp::getOperationName(), "");
+  elementCopy(MojoHostExpandBf16ElementOp::getOperationName(), "expand_bf");
+  elementCopy(MojoHostExpandF16ElementOp::getOperationName(), "expand_f16");
+
+  addEnterRule(p, MojoHostStoreElementOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) {
+               auto dst =
+                   cHostScalarType(view.attrOfType<TypeAttr>("dst_type").getValue());
+               c.line("((" + dst + "*)(" + view.operand(0).str() + "))[" +
+                      view.operand(1).str() + "] = " + view.operand(2).str() + ";");
+               return llvm::Error::success();
+             });
+  rules[MojoHostCopyBytesOp::getOperationName().str()] =
+      PrintRule::format("memcpy($0, $1, {elem_bytes});");
+  rules[MojoHostDecodeMx8ElementOp::getOperationName().str()] = PrintRule::format(
+      "((float*)($0))[$1] = decode_mx8((unsigned)($2), (unsigned)($3));");
+  addEnterRule(p, MojoHostPackDot4QuadOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) {
+               auto st = view.attrOfType<DenseI64ArrayAttr>("strides");
+               std::string sbn = std::to_string(st[0]) + "LL";
+               std::string sbk = std::to_string(st[1]) + "LL";
+               std::string d = view.operand(0).str();
+               std::string b = view.operand(1).str();
+               std::string cr = view.operand(2).str();
+               std::string j = view.operand(3).str();
+               c.line("{ const int8_t *_b = (const int8_t*)(" + b +
+                      "); uint8_t *_d = (uint8_t*)(" + d +
+                      "); uint32_t *_c = (uint32_t*)(" + cr + ");");
+               c.line("  int8_t v0 = _b[(" + j + ")*" + sbn +
+                      "], v1 = _b[(" + j + ")*" + sbn + " + " + sbk +
+                      "], v2 = _b[(" + j + ")*" + sbn + " + 2*" + sbk +
+                      "], v3 = _b[(" + j + ")*" + sbn + " + 3*" + sbk +
+                      "];");
+               c.line("  _d[4*(" + j + ")] = (uint8_t)v0; _d[4*(" + j +
+                      ")+1] = (uint8_t)v1; _d[4*(" + j +
+                      ")+2] = (uint8_t)v2; _d[4*(" + j +
+                      ")+3] = (uint8_t)v3;");
+               c.line("  _c[" + j +
+                      "] -= (uint32_t)(((int)v0 + (int)v1 + (int)v2 + (int)v3) * 128); }");
                return llvm::Error::success();
              });
 
