@@ -10,6 +10,24 @@
 #include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace intentdsl::block {
+Value readMatrixRectangle(Tiles &t, Value view, ValueRange indices,
+                          ArrayRef<int64_t> tile, bool allowTma) {
+  auto type = t.shaped(tile, cast<MemRefType>(view.getType()).getElementType());
+  return t.b.create<iblock::MatrixRectRead>(
+      t.loc, type, view, indices, t.b.getBoolAttr(allowTma), IntegerAttr{});
+}
+
+Value reshapeMatrixTile(Tiles &t, Value value, ArrayRef<int64_t> shape) {
+  return t.b.create<iblock::MatrixReshape>(
+      t.loc, t.shaped(shape, t.elem(value.getType())), value);
+}
+
+Value expandMatrixTile(Tiles &t, Value value, ArrayRef<int64_t> shape,
+                       int64_t axis) {
+  return t.b.create<iblock::MatrixExpand>(
+      t.loc, t.shaped(shape, t.elem(value.getType())), value, axis);
+}
+
 namespace {
 using Transfer = MatrixTarget::GlobalTransfer;
 

@@ -1,7 +1,16 @@
 #include "intentdsl/levels/algorithm/kir/ir/PanelMap.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "MatrixEpilogue.h"
+#include "MatrixTileOps.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
+
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace intentdsl::block {
 using namespace mlir;
@@ -31,17 +40,6 @@ struct Panel {
   }
   Value cmp(arith::CmpIPredicate pred, Value a, Value c) {
     return b.create<arith::CmpIOp>(loc, pred, a, t.like(c, a.getType()));
-  }
-  Value castTo(StringRef operation, Value a, Type e) {
-    auto type = a.getType();
-    if (auto r = dyn_cast<RankedTensorType>(type))
-      type = r.clone(e);
-    else
-      type = e;
-    OperationState s(loc, operation);
-    s.addOperands(a);
-    s.addTypes(type);
-    return b.create(s)->getResult(0);
   }
   Value pairMask(Value r, Value c) {
     auto ty = t.shaped({cast<RankedTensorType>(r.getType()).getDimSize(0),
@@ -74,13 +72,6 @@ struct Panel {
   Value zero(ArrayRef<int64_t> dims) {
     return t.like(t.scalar(0), t.shaped(dims, b.getF32Type()));
   }
-  Value strict(StringRef code, Value x, Value y) {
-    OperationState s(loc, code);
-    s.addOperands({x, y});
-    s.addTypes(x.getType());
-    s.addAttribute(t.symbol("round_nearest"), b.getUnitAttr());
-    return b.create(s)->getResult(0);
-  }
   Value q8kArgmaxKey(Value v, Value ix, int64_t blockElems) {
     auto vTy = cast<RankedTensorType>(v.getType());
     auto i32Ty = vTy.clone(b.getI32Type());
@@ -88,7 +79,7 @@ struct Panel {
     Value raw = b.create<arith::BitcastOp>(loc, i32Ty, v);
     Value absBits = b.create<arith::AndIOp>(loc, raw, lit(0x7fffffff, i32Ty));
     Value isNeg = cmp(arith::CmpIPredicate::slt, raw, lit(0, i32Ty));
-    Value abs64 = castTo("arith.extsi", absBits, b.getI64Type());
+    Value abs64 = tileCast<arith::ExtSIOp>(t, absBits, b.getI64Type());
     Value sign64 = b.create<arith::SelectOp>(loc, isNeg, lit(1, i64Ty),
                                              lit(0, i64Ty));
     Value revIx = b.create<arith::SubIOp>(loc, lit(blockElems - 1, i64Ty), ix);
@@ -100,13 +91,9 @@ struct Panel {
         sign64);
   }
   std::pair<Value, Value> q8kScaleFromKey(Value bestKey, float maxQ) {
-    Value magBits = castTo(
-        "arith.trunci",
-        b.create<arith::ShRUIOp>(loc, bestKey, lit(9, bestKey.getType())),
+    Value magBits = tileCast<arith::TruncIOp>(t, b.create<arith::ShRUIOp>(loc, bestKey, lit(9, bestKey.getType())),
         b.getI32Type());
-    Value bestSign = castTo(
-        "arith.trunci",
-        b.create<arith::AndIOp>(loc, bestKey, lit(1, bestKey.getType())),
+    Value bestSign = tileCast<arith::TruncIOp>(t, b.create<arith::AndIOp>(loc, bestKey, lit(1, bestKey.getType())),
         b.getI32Type());
     Value magF = b.create<arith::BitcastOp>(loc, b.getF32Type(), magBits);
     Value negF = b.create<arith::SubFOp>(loc, t.scalar(0), magF);
@@ -115,22 +102,21 @@ struct Panel {
         negF, magF);
     Value empty = cmp(arith::CmpIPredicate::eq, magBits,
                       lit(0, magBits.getType()));
-    Value inv = strict(
-        "arith.divf", t.scalar(maxQ),
+    Value inv = rounded<arith::DivFOp>(t, t.scalar(maxQ),
         b.create<arith::SelectOp>(loc, empty, t.scalar(1), extreme));
     Value ds = b.create<arith::SelectOp>(
-        loc, empty, t.scalar(0), strict("arith.divf", t.scalar(1), inv));
+        loc, empty, t.scalar(0), rounded<arith::DivFOp>(t, t.scalar(1), inv));
     return {inv, ds};
   }
   Value q8kQuantizeVec(Value v, Value inv, float loQ, float hiQ) {
-    auto rounded = b.create<math::RoundEvenOp>(
-        loc, strict("arith.mulf", t.like(inv, v.getType()), v));
+    auto nearest = b.create<math::RoundEvenOp>(
+        loc, rounded<arith::MulFOp>(t, t.like(inv, v.getType()), v));
     auto clamp = b.create<arith::MinNumFOp>(
         loc,
-        b.create<arith::MaxNumFOp>(loc, rounded,
+        b.create<arith::MaxNumFOp>(loc, nearest,
                                    t.like(t.scalar(loQ), v.getType())),
         t.like(t.scalar(hiQ), v.getType()));
-    return castTo("arith.fptosi", clamp, b.getI32Type());
+    return tileCast<arith::FPToSIOp>(t, clamp, b.getI32Type());
   }
   Value record() {
     auto q4 = cast<intentdsl::kir::Q4KType>(
@@ -154,15 +140,12 @@ struct Panel {
             auto mask = t.like(
                 validRow,
                 cast<RankedTensorType>(ptr.getType()).clone(b.getI1Type()), 0);
-            return castTo("arith.extui", t.read(w, ptr, mask), b.getI32Type());
+            return tileCast<arith::ExtUIOp>(t, t.read(w, ptr, mask), b.getI32Type());
           };
           auto half = [&](int offset) {
-            return t
-                .op("from_le_half",
-                    {byte(t.integer(offset), -1),
-                     byte(t.integer(offset + 1), -1)},
-                    acc.getType())
-                ->getResult(0);
+            return b.create<iblock::MatrixFromLEHalf>(
+                loc, acc.getType(), byte(t.integer(offset), -1),
+                byte(t.integer(offset + 1), -1));
           };
           auto d = half(q4.d), dm = half(q4.dmin);
           auto j =
@@ -212,7 +195,7 @@ struct Panel {
               loc,
               b.create<arith::ShRUIOp>(
                   loc, raw,
-                  t.like(castTo("arith.trunci", shift, b.getI32Type()), ty, 1)),
+                  t.like(tileCast<arith::TruncIOp>(t, shift, b.getI32Type()), ty, 1)),
               nibMask);
           auto activation = t.like(q, ty, 1);
           auto sum = t.reduce(
@@ -221,16 +204,14 @@ struct Panel {
               "sum");
           auto correction =
               t.reduce(b.create<arith::MulIOp>(loc, mn, activation), "sum");
-          auto residual = strict(
-              "arith.subf",
-              strict("arith.mulf", d,
-                     castTo("arith.sitofp", sum, b.getF32Type())),
-              strict("arith.mulf", dm,
-                     castTo("arith.sitofp", correction, b.getF32Type())));
+          auto residual = rounded<arith::SubFOp>(t, rounded<arith::MulFOp>(t, d,
+                     tileCast<arith::SIToFPOp>(t, sum, b.getF32Type())),
+              rounded<arith::MulFOp>(t, dm,
+                     tileCast<arith::SIToFPOp>(t, correction, b.getF32Type())));
           return b
               .create<arith::AddFOp>(
                   loc, acc,
-                  strict("arith.mulf", t.like(ds, acc.getType()), residual))
+                  rounded<arith::MulFOp>(t, t.like(ds, acc.getType()), residual))
               .getResult();
         });
   }
@@ -259,7 +240,7 @@ struct Panel {
     auto readScale = [&](Value base, Value ptr, Value valid, int axis) {
       auto ix = cast<RankedTensorType>(ptr.getType());
       auto mask = t.like(valid, ix.clone(b.getI1Type()), axis);
-      auto v = castTo("arith.extui", t.read(base, ptr, mask), b.getI32Type());
+      auto v = tileCast<arith::ExtUIOp>(t, t.read(base, ptr, mask), b.getI32Type());
       return b.create<arith::SelectOp>(loc, mask, v, lit(mx.bias, v.getType()))
           .getResult();
     };
@@ -277,11 +258,10 @@ struct Panel {
                    t.like(validCol,
                           t.shaped({mx.group, p.tile[1]}, b.getI1Type()), 1));
         auto rescale = [&](Value val, Value scale, int axis) -> Value {
-          auto fp = castTo("arith.extf", val, b.getF32Type());
-          auto factor = t.op("e8m0", scale,
-                             cast<RankedTensorType>(scale.getType())
-                                 .clone(b.getF32Type()))
-                            ->getResult(0);
+          auto fp = tileCast<arith::ExtFOp>(t, val, b.getF32Type());
+          auto factor = b.create<iblock::MatrixE8M0>(
+              loc, cast<RankedTensorType>(scale.getType()).clone(b.getF32Type()),
+              scale);
           return b.create<arith::MulFOp>(loc, fp,
                                          t.like(factor, fp.getType(), axis));
         };
@@ -297,8 +277,8 @@ struct Panel {
         return choice(
             fast, acc,
             [&]() {
-              return t.dot(castTo("arith.truncf", x, b.getBF16Type()),
-                           castTo("arith.truncf", y, b.getBF16Type()), false,
+              return t.dot(tileCast<arith::TruncFOp>(t, x, b.getBF16Type()),
+                           tileCast<arith::TruncFOp>(t, y, b.getBF16Type()), false,
                            acc);
             },
             [&]() { return t.dot(x, y, false, acc); });
@@ -376,14 +356,6 @@ struct Panel {
           !compatible(basis, basisShape, basisStrides, basisTile))
         transfer = Transfer::None;
     }
-    auto rect = [&](Value base, ValueRange indices, ArrayRef<int64_t> shape,
-                    bool tma) {
-      SmallVector<Value> args{base};
-      llvm::append_range(args, indices);
-      return t.op("rect_read", args,
-                  t.shaped(shape, cast<MemRefType>(base.getType()).getElementType()),
-                  {b.getNamedAttr("allow_tma", b.getBoolAttr(tma))})->getResult(0);
-    };
     Value last = t.read(
         decay, t.address(decay, {batch, head, chunk, t.integer(k - 1)},
                           {-1, -1, -1, -1}));
@@ -400,8 +372,8 @@ struct Panel {
           if (transfer == Transfer::Rectangular) {
             Value outer = b.create<arith::MulIOp>(loc, chunk, t.integer(k / bk));
             Value panel = b.create<arith::AddIOp>(loc, outer, it);
-            lhs = rect(x, {batch, panel, head, t.pid(0)}, xTile, caps.allowTensorMemory);
-            rhs = rect(basis, {batch, panel, group, t.pid(1)}, basisTile,
+            lhs = readMatrixRectangle(t, x, {batch, panel, head, t.pid(0)}, xTile, caps.allowTensorMemory);
+            rhs = readMatrixRectangle(t, basis, {batch, panel, group, t.pid(1)}, basisTile,
                        caps.allowTensorMemory);
           } else if (transfer == Transfer::Descriptor) {
             Value depth = b.create<arith::AddIOp>(
@@ -420,14 +392,14 @@ struct Panel {
                          pairMask(valid, validCol));
           }
           if (transfer != Transfer::None) {
-            lhs = t.reshapeTile(lhs, {bk, p.tile[0]});
-            lhs = t.op("transpose", lhs, t.shaped({p.tile[0], bk}, t.elem(lhs.getType())))
-                      ->getResult(0);
-            rhs = t.reshapeTile(rhs, {bk, p.tile[1]});
+            lhs = reshapeMatrixTile(t, lhs, {bk, p.tile[0]});
+            lhs = b.create<iblock::MatrixTranspose>(
+                loc, t.shaped({p.tile[0], bk}, t.elem(lhs.getType())), lhs);
+            rhs = reshapeMatrixTile(t, rhs, {bk, p.tile[1]});
           }
           auto readCoefficient = [&](Value tensor) -> Value {
             if (transfer == Transfer::Rectangular)
-              return t.reshapeTile(rect(tensor, {batch, head, chunk, it},
+              return reshapeMatrixTile(t, readMatrixRectangle(t, tensor, {batch, head, chunk, it},
                                         {1, 1, 1, bk}, false), {bk});
             return t.read(tensor,
                           t.address(tensor, {batch, head, chunk, member},
@@ -449,12 +421,9 @@ struct Panel {
               v = t.like(b.create<arith::ConstantOp>(loc, lit.getValue()),
                          ty.clone(lit.getType()));
             else {
-              OperationState state(loc, old.getName());
-              for (auto arg : old.getOperands())
-                state.addOperands(mapping.lookup(arg));
-              state.addTypes(ty.clone(old.getResult(0).getType()));
-              state.addAttributes(old.getAttrs());
-              v = b.create(state)->getResult(0);
+              auto *lifted = b.clone(old, mapping);
+              lifted->getResult(0).setType(ty.clone(old.getResult(0).getType()));
+              continue;
             }
             mapping.map(old.getResult(0), v);
           }
@@ -469,83 +438,7 @@ struct Panel {
                        false, carry);
         });
   }
-  Value laneShift(Value subLane, const intentdsl::kir::QuantFormatSpec &spec) {
-    auto shTy = cast<RankedTensorType>(subLane.getType()).clone(b.getI32Type());
-    if (spec.packFactor == 2) {
-      Value sub32 = castTo("arith.trunci", subLane, b.getI32Type());
-      int diff = spec.laneBitShifts[1] - spec.laneBitShifts[0];
-      Value scaled =
-          diff == 1 ? sub32 : b.create<arith::MulIOp>(loc, sub32, lit(diff, shTy));
-      return spec.laneBitShifts[0] == 0
-                 ? scaled
-                 : b.create<arith::AddIOp>(loc, scaled,
-                                           lit(spec.laneBitShifts[0], shTy));
-    }
-    if (spec.packFactor == 8) {
-      int base = spec.laneBitShifts[0];
-      int s0 = spec.laneBitShifts[1] - base;
-      int s1 = spec.laneBitShifts[2] - base;
-      bool twoLevelAffine = true;
-      for (int idx = 0; idx < 8; ++idx) {
-        if (spec.laneBitShifts[idx] != base + (idx & 1) * s0 + (idx >> 1) * s1)
-          twoLevelAffine = false;
-      }
-      if (twoLevelAffine) {
-        Value sub32 = castTo("arith.trunci", subLane, b.getI32Type());
-        Value odd = b.create<arith::AndIOp>(loc, sub32, lit(1, shTy));
-        Value hi = b.create<arith::ShRUIOp>(loc, sub32, lit(1, shTy));
-        Value term0 = b.create<arith::MulIOp>(loc, odd, lit(s0, shTy));
-        Value term1 = b.create<arith::MulIOp>(loc, hi, lit(s1, shTy));
-        Value sum = b.create<arith::AddIOp>(loc, term0, term1);
-        return base == 0 ? sum : b.create<arith::AddIOp>(loc, sum, lit(base, shTy));
-      }
-    }
-    Value sh = lit(spec.laneBitShifts[0], shTy);
-    for (int idx = 1; idx < spec.packFactor; ++idx)
-      sh = b.create<arith::SelectOp>(
-          loc,
-          cmp(arith::CmpIPredicate::eq, subLane,
-              lit(idx, subLane.getType())),
-          lit(spec.laneBitShifts[idx], shTy), sh);
-    return sh;
-  }
-  Value decodeQuantCode(Value codeI32,
-                        const intentdsl::kir::QuantFormatSpec &spec) {
-    Type ty = codeI32.getType();
-    Type fTy = cast<RankedTensorType>(ty).clone(b.getF32Type());
-    if (spec.valueCode == intentdsl::kir::QuantValueCode::Fp4E2M1) {
-      Value s = b.create<arith::AndIOp>(
-          loc, b.create<arith::ShRUIOp>(loc, codeI32, lit(3, ty)), lit(1, ty));
-      Value e = b.create<arith::AndIOp>(
-          loc, b.create<arith::ShRUIOp>(loc, codeI32, lit(1, ty)), lit(3, ty));
-      Value m = b.create<arith::AndIOp>(loc, codeI32, lit(1, ty));
-      Value isSub = cmp(arith::CmpIPredicate::eq, e, lit(0, ty));
-      Value safeShift = b.create<arith::SelectOp>(
-          loc, isSub, lit(0, ty),
-          b.create<arith::SubIOp>(loc, e, lit(1, ty)));
-      Value normDouble = b.create<arith::ShLIOp>(
-          loc, b.create<arith::AddIOp>(loc, m, lit(2, ty)), safeShift);
-      Value magDouble =
-          b.create<arith::SelectOp>(loc, isSub, m, normDouble);
-      Value magF = castTo("arith.sitofp", magDouble, b.getF32Type());
-      Value neg = cmp(arith::CmpIPredicate::ne, s, lit(0, ty));
-      Value halfScale = b.create<arith::SelectOp>(
-          loc, neg, t.like(t.scalar(-0.5f), fTy), t.like(t.scalar(0.5f), fTy));
-      return b.create<arith::MulFOp>(loc, halfScale, magF);
-    }
-    return castTo("arith.sitofp", codeI32, b.getF32Type());
-  }
   Value quantized(const MatrixTarget &caps, bool flatRecordBitPlanes) {
-    auto reshapeTile = [&](Value v, ArrayRef<int64_t> shape) {
-      return t.op("reshape", v, t.shaped(shape, t.elem(v.getType())))
-          ->getResult(0);
-    };
-    auto expandAxis = [&](Value v, ArrayRef<int64_t> shape, int64_t axis) {
-      return t
-          .op("expand_scale", v, t.shaped(shape, t.elem(v.getType())),
-              {b.getNamedAttr("axis", b.getI64IntegerAttr(axis))})
-          ->getResult(0);
-    };
     const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
     assert(spec && "verified quantized contraction must carry format spec");
     if (spec->roleLayout == intentdsl::kir::QuantRoleLayout::RecordGemv) {
@@ -588,13 +481,9 @@ struct Panel {
           }
         }
         Value qhSh1D[2];
-        qhSh1D[0] = castTo(
-            "arith.trunci",
-            b.create<arith::MulIOp>(loc, quadBit, lit(pl1.shiftUnit, j64Ty)),
+        qhSh1D[0] = tileCast<arith::TruncIOp>(t, b.create<arith::MulIOp>(loc, quadBit, lit(pl1.shiftUnit, j64Ty)),
             b.getI32Type());
-        qhSh1D[1] = castTo(
-            "arith.trunci",
-            b.create<arith::MulIOp>(
+        qhSh1D[1] = tileCast<arith::TruncIOp>(t, b.create<arith::MulIOp>(
                 loc, b.create<arith::AddIOp>(loc, quadBit, lit(2, j64Ty)),
                 lit(pl1.shiftUnit, j64Ty)),
             b.getI32Type());
@@ -640,17 +529,14 @@ struct Panel {
                       0);
                   loaded = t.read(w, ptr, mask);
                 }
-                auto u = castTo("arith.extui", loaded, b.getI32Type());
+                auto u = tileCast<arith::ExtUIOp>(t, loaded, b.getI32Type());
                 return b.create<arith::AndIOp>(loc, u, lit(255, u.getType()))
                     .getResult();
               };
               auto halfAt = [&](int offset) {
-                return t
-                    .op("from_le_half",
-                        {byte(t.integer(offset), -1),
-                         byte(t.integer(offset + 1), -1)},
-                        acc.getType())
-                    ->getResult(0);
+                return b.create<iblock::MatrixFromLEHalf>(
+                loc, acc.getType(), byte(t.integer(offset), -1),
+                byte(t.integer(offset + 1), -1));
               };
               Type tileI32Ty = t.shaped({p.tile[0], 64}, b.getI32Type());
               Value sumLane;
@@ -695,7 +581,7 @@ struct Panel {
                                   .getResult()
                             : prod;
                   } else {
-                    Value fW = castTo("arith.sitofp", wI32, b.getF32Type());
+                    Value fW = tileCast<arith::SIToFPOp>(t, wI32, b.getF32Type());
                     Value prod = b.create<arith::MulFOp>(
                         loc, fW, t.like(vAct[h][q], fW.getType(), 1));
                     sumLane =
@@ -712,20 +598,19 @@ struct Panel {
                             : t.like(t.scalar(1.0f), acc.getType());
               if (spec->q8kActivation) {
                 Value sumI = t.reduce(sumLane, "sum", 1);
-                Value scaledSum = strict(
-                    "arith.mulf", d,
-                    castTo("arith.sitofp", sumI, b.getF32Type()));
+                Value scaledSum = rounded<arith::MulFOp>(t, d,
+                    tileCast<arith::SIToFPOp>(t, sumI, b.getF32Type()));
                 return b
                     .create<arith::AddFOp>(
                         loc, acc,
-                        strict("arith.mulf", t.like(ds, acc.getType()),
+                        rounded<arith::MulFOp>(t, t.like(ds, acc.getType()),
                                scaledSum))
                     .getResult();
               }
               Value sumF = t.reduce(sumLane, "sum", 1);
               return b
                   .create<arith::AddFOp>(loc, acc,
-                                         strict("arith.mulf", d, sumF))
+                                         rounded<arith::MulFOp>(t, d, sumF))
                   .getResult();
             });
       }
@@ -770,7 +655,7 @@ struct Panel {
         Value shFactor = pl.quadShiftMode == 0 ? quadHalf : quad;
         Value sh64 = b.create<arith::MulIOp>(loc, shFactor,
                                              lit(pl.shiftUnit, ix.getType()));
-        planeSh1D[pi] = castTo("arith.trunci", sh64, b.getI32Type());
+        planeSh1D[pi] = tileCast<arith::TruncIOp>(t, sh64, b.getI32Type());
       }
       Value subOffPre;
       int64_t numSubPre = 0;
@@ -820,12 +705,11 @@ struct Panel {
                     "sum", 0);
                 auto empty = b.create<arith::CmpFOp>(
                     loc, arith::CmpFPredicate::OEQ, peak, t.scalar(0));
-                inv = strict(
-                    "arith.divf", t.scalar(maxQ),
+                inv = rounded<arith::DivFOp>(t, t.scalar(maxQ),
                     b.create<arith::SelectOp>(loc, empty, t.scalar(1), extreme));
                 ds = b.create<arith::SelectOp>(
                     loc, empty, t.scalar(0),
-                    strict("arith.divf", t.scalar(1), inv));
+                    rounded<arith::DivFOp>(t, t.scalar(1), inv));
               }
               qAct = q8kQuantizeVec(v, inv, loQ, hiQ);
             } else {
@@ -843,17 +727,14 @@ struct Panel {
                     0);
                 loaded = t.read(w, ptr, mask);
               }
-              auto u = castTo("arith.extui", loaded, b.getI32Type());
+              auto u = tileCast<arith::ExtUIOp>(t, loaded, b.getI32Type());
               return b.create<arith::AndIOp>(loc, u, lit(255, u.getType()))
                   .getResult();
             };
             auto halfAt = [&](int offset) {
-              return t
-                  .op("from_le_half",
-                      {byte(t.integer(offset), -1),
-                       byte(t.integer(offset + 1), -1)},
-                      acc.getType())
-                  ->getResult(0);
+              return b.create<iblock::MatrixFromLEHalf>(
+                loc, acc.getType(), byte(t.integer(offset), -1),
+                byte(t.integer(offset + 1), -1));
             };
             Value code;
             for (int pi = 0; pi < spec->numBitPlanes; ++pi) {
@@ -862,16 +743,16 @@ struct Panel {
               if (spec->blockElements == 256 && pl.halfStride == 64 &&
                   pl.quadByteStep == 32) {
                 Value raw128 = byte(planeOffs[pi], 1);
-                Value as3D = reshapeTile(raw128, {p.tile[0], 2, 64});
-                raw = reshapeTile(
-                    expandAxis(as3D, {p.tile[0], 2, 2, 64}, 2),
+                Value as3D = reshapeMatrixTile(t, raw128, {p.tile[0], 2, 64});
+                raw = reshapeMatrixTile(t,
+                    expandMatrixTile(t, as3D, {p.tile[0], 2, 2, 64}, 2),
                     {p.tile[0], 256});
               } else if (spec->blockElements == 256 && pl.halfStride == 32 &&
                          pl.quadByteStep == 0) {
                 Value raw64 = byte(planeOffs[pi], 1);
-                Value as3D = reshapeTile(raw64, {p.tile[0], 2, 32});
-                raw = reshapeTile(
-                    expandAxis(as3D, {p.tile[0], 2, 4, 32}, 2),
+                Value as3D = reshapeMatrixTile(t, raw64, {p.tile[0], 2, 32});
+                raw = reshapeMatrixTile(t,
+                    expandMatrixTile(t, as3D, {p.tile[0], 2, 4, 32}, 2),
                     {p.tile[0], 256});
               } else {
                 raw = byte(planeOffs[pi], 1);
@@ -899,8 +780,8 @@ struct Panel {
                 Value scS8Sub = b.create<arith::SubIOp>(
                     loc, b.create<arith::XOrIOp>(loc, scU8Sub, lit(128, subTy)),
                     lit(128, subTy));
-                scS8 = reshapeTile(
-                    expandAxis(scS8Sub,
+                scS8 = reshapeMatrixTile(t,
+                    expandMatrixTile(t, scS8Sub,
                                {p.tile[0], numSubPre, spec->subBlockElements}, 2),
                     {p.tile[0], spec->blockElements});
               } else {
@@ -919,22 +800,21 @@ struct Panel {
               Value prod = b.create<arith::MulIOp>(
                   loc, code, t.like(qAct, ty, 1));
               Value sumI = t.reduce(prod, "sum", 1);
-              Value scaledSum = strict(
-                  "arith.mulf", d,
-                  castTo("arith.sitofp", sumI, b.getF32Type()));
+              Value scaledSum = rounded<arith::MulFOp>(t, d,
+                  tileCast<arith::SIToFPOp>(t, sumI, b.getF32Type()));
               return b
                   .create<arith::AddFOp>(
                       loc, acc,
-                      strict("arith.mulf", t.like(ds, acc.getType()), scaledSum))
+                      rounded<arith::MulFOp>(t, t.like(ds, acc.getType()), scaledSum))
                   .getResult();
             }
-            Value fWeight = castTo("arith.sitofp", code, b.getF32Type());
+            Value fWeight = tileCast<arith::SIToFPOp>(t, code, b.getF32Type());
             Value fProd = b.create<arith::MulFOp>(
                 loc, fWeight, t.like(vAct, fWeight.getType(), 1));
             Value sumF = t.reduce(fProd, "sum", 1);
             return b
                 .create<arith::AddFOp>(loc, acc,
-                                       strict("arith.mulf", d, sumF))
+                                       rounded<arith::MulFOp>(t, d, sumF))
                 .getResult();
           });
     }
@@ -947,7 +827,7 @@ struct Panel {
       auto readScale = [&](Value base, Value ptr, Value valid, int axis) {
         auto ix = cast<RankedTensorType>(ptr.getType());
         auto mask = t.like(valid, ix.clone(b.getI1Type()), axis);
-        auto u = castTo("arith.extui", t.read(base, ptr, mask), b.getI32Type());
+        auto u = tileCast<arith::ExtUIOp>(t, t.read(base, ptr, mask), b.getI32Type());
         auto v = b.create<arith::AndIOp>(loc, u, lit(255, u.getType()));
         return b
             .create<arith::SelectOp>(loc, mask, v,
@@ -965,7 +845,7 @@ struct Panel {
           b.create<arith::DivUIOp>(loc, k, lit(spec->packFactor, k.getType()));
       Value subLane =
           b.create<arith::RemUIOp>(loc, k, lit(spec->packFactor, k.getType()));
-      Value sh1D = laneShift(subLane, *spec);
+      Value sh1D = packedLaneShift(t, subLane, *spec);
       int codeMaskVal = (1 << spec->packBits) - 1;
       return fold(groups, init, [&](Value g, Value acc) {
         SmallVector<Value> rCoords(2);
@@ -984,14 +864,10 @@ struct Panel {
         Value bMask = t.like(
             validCol,
             t.shaped({spec->blockElements, p.tile[1]}, b.getI1Type()), 1);
-        Value aRaw = castTo(
-            "arith.extui",
-            t.read(a, t.address(a, {row, g, bytePos}, {0, -1, 1}), aMask),
+        Value aRaw = tileCast<arith::ExtUIOp>(t, t.read(a, t.address(a, {row, g, bytePos}, {0, -1, 1}), aMask),
             b.getI32Type());
         aRaw = b.create<arith::AndIOp>(loc, aRaw, lit(255, aRaw.getType()));
-        Value bRaw = castTo(
-            "arith.extui",
-            t.read(rhs, t.address(rhs, {g, bytePos, col}, {-1, 0, 1}), bMask),
+        Value bRaw = tileCast<arith::ExtUIOp>(t, t.read(rhs, t.address(rhs, {g, bytePos, col}, {-1, 0, 1}), bMask),
             b.getI32Type());
         bRaw = b.create<arith::AndIOp>(loc, bRaw, lit(255, bRaw.getType()));
         Value aCode = b.create<arith::AndIOp>(
@@ -1010,13 +886,12 @@ struct Panel {
           bCode = b.create<arith::SubIOp>(loc, bCode,
                                           lit(spec->zeroBias, bCode.getType()));
         }
-        Value aVal = decodeQuantCode(aCode, *spec);
-        Value bVal = decodeQuantCode(bCode, *spec);
+        Value aVal = decodeQuantCode(t, aCode, *spec);
+        Value bVal = decodeQuantCode(t, bCode, *spec);
         auto rescale = [&](Value val, Value scale, int axis) -> Value {
-          auto factor = t.op("e8m0", scale,
-                             cast<RankedTensorType>(scale.getType())
-                                 .clone(b.getF32Type()))
-                            ->getResult(0);
+          auto factor = b.create<iblock::MatrixE8M0>(
+              loc, cast<RankedTensorType>(scale.getType()).clone(b.getF32Type()),
+              scale);
           return b.create<arith::MulFOp>(loc, val,
                                          t.like(factor, val.getType(), axis));
         };
@@ -1027,8 +902,8 @@ struct Panel {
         return choice(
             fast, acc,
             [&]() {
-              return t.dot(castTo("arith.truncf", x, b.getBF16Type()),
-                           castTo("arith.truncf", y, b.getBF16Type()), false,
+              return t.dot(tileCast<arith::TruncFOp>(t, x, b.getBF16Type()),
+                           tileCast<arith::TruncFOp>(t, y, b.getBF16Type()), false,
                            acc);
             },
             [&]() { return t.dot(x, y, false, acc); });
@@ -1042,14 +917,14 @@ struct Panel {
     Value init = zero({p.tile[0], p.tile[1]});
     Value subCol = b.create<arith::RemUIOp>(
         loc, col, lit(spec->packFactor, col.getType()));
-    Value colShift1D = laneShift(subCol, *spec);
+    Value colShift1D = packedLaneShift(t, subCol, *spec);
     Type rhsI32Ty = t.shaped({p.tile[2], p.tile[1]}, b.getI32Type());
     int codeMaskVal = (1 << spec->packBits) - 1;
     auto readPackedI32 = [&](Value view, Value ptr, Value mask) -> Value {
       Value raw = mask ? t.read(view, ptr, mask) : t.read(view, ptr);
       if (t.elem(raw.getType()).isInteger(32))
         return raw;
-      Value u = castTo("arith.extui", raw, b.getI32Type());
+      Value u = tileCast<arith::ExtUIOp>(t, raw, b.getI32Type());
       return b.create<arith::AndIOp>(loc, u, lit(255, u.getType()));
     };
     bool compactPackCols =
@@ -1100,12 +975,12 @@ struct Panel {
                   qw, t.address(qw, {member, packCol1D}, {0, 1}),
                   exactRhsBounds ? Value() : pairMask(validK, validPackCol));
             else if (!t.elem(qwCompact.getType()).isInteger(32)) {
-              Value u = castTo("arith.extui", qwCompact, b.getI32Type());
+              Value u = tileCast<arith::ExtUIOp>(t, qwCompact, b.getI32Type());
               qwCompact =
                   b.create<arith::AndIOp>(loc, u, lit(255, u.getType()));
             }
-            qwRaw = reshapeTile(
-                expandAxis(qwCompact,
+            qwRaw = reshapeMatrixTile(t,
+                expandMatrixTile(t, qwCompact,
                            {p.tile[2], packCols, spec->packFactor}, 2),
                 {p.tile[2], p.tile[1]});
           } else {
@@ -1132,8 +1007,8 @@ struct Panel {
               Value qzCompact1D = readPackedI32(
                   qz, t.address(qz, {grpScalar, packCol1D}, {-1, 0}),
                   exactRhsBounds ? Value() : validPackCol);
-              Value qz1D = reshapeTile(
-                  expandAxis(qzCompact1D, {packCols, spec->packFactor}, 1),
+              Value qz1D = reshapeMatrixTile(t,
+                  expandMatrixTile(t, qzCompact1D, {packCols, spec->packFactor}, 1),
                   {p.tile[1]});
               Type colI32Ty = t.shaped({p.tile[1]}, b.getI32Type());
               zCode1D = b.create<arith::AndIOp>(
@@ -1143,56 +1018,8 @@ struct Panel {
             Value scPtr = t.address(sc, {grpScalar, col}, {-1, 0});
             Value sc1D = exactRhsBounds ? t.read(sc, scPtr)
                                         : t.read(sc, scPtr, validCol);
-            // For unsigned integer codes of <=10 bits with FP16 scales and LHS,
-            // IEEE-754 half-precision bit pattern (0x6400 | code) equals exact
-            // 1024.0 + code; subtracting (0x6400 | zero) is exact by Sterbenz's
-            // lemma and avoids 32-bit int->f32->f16 conversion traffic.
-            bool exactHalfBiasDecode =
-                lhsElem.isF16() && t.elem(sc1D.getType()).isF16() &&
-                spec->valueCode == kir::QuantValueCode::UnsignedAffine &&
-                spec->packBits > 0 && spec->packBits <= 10 &&
-                spec->zeroBias >= 0 && spec->zeroBias <= 1023 &&
-                !(spec->hasZeroView && spec->zeroBias != 0);
-            if (exactHalfBiasDecode) {
-              constexpr int32_t kFp16Exp1024 = 0x6400;
-              auto biasToF16 = [&](Value uCode) -> Value {
-                Value biased = b.create<arith::OrIOp>(
-                    loc, uCode, lit(kFp16Exp1024, uCode.getType()));
-                Value i16 = castTo("arith.trunci", biased, b.getI16Type());
-                auto f16Ty =
-                    cast<RankedTensorType>(i16.getType()).clone(b.getF16Type());
-                return b.create<arith::BitcastOp>(loc, f16Ty, i16);
-              };
-              Value wF16 = biasToF16(wCode);
-              Value zF16;
-              if (spec->hasZeroView) {
-                zF16 = t.like(biasToF16(zCode1D), rhsTy, 1);
-              } else {
-                Value zConst = b.create<arith::ConstantOp>(
-                    loc, b.getF16Type(),
-                    b.getFloatAttr(b.getF16Type(),
-                                   double(1024 + spec->zeroBias)));
-                zF16 = t.like(zConst, rhsTy);
-              }
-              Value diffF16 = b.create<arith::SubFOp>(loc, wF16, zF16);
-              rhsCast = b.create<arith::MulFOp>(
-                  loc, diffF16, t.like(sc1D, rhsTy, 1));
-            } else {
-              if (spec->hasZeroView)
-                wCode = b.create<arith::SubIOp>(
-                    loc, wCode, t.like(zCode1D, rhsI32Ty, 1));
-              if (spec->zeroBias != 0)
-                wCode = b.create<arith::SubIOp>(loc, wCode,
-                                                lit(spec->zeroBias, rhsI32Ty));
-              Value wF32 = decodeQuantCode(wCode, *spec);
-              if (!t.elem(sc1D.getType()).isF32())
-                sc1D = castTo("arith.extf", sc1D, b.getF32Type());
-              Value rhsF32 = b.create<arith::MulFOp>(
-                  loc, wF32, t.like(sc1D, wF32.getType(), 1));
-              rhsCast = lhsElem.isF32()
-                            ? rhsF32
-                            : castTo("arith.truncf", rhsF32, lhsElem);
-            }
+            rhsCast = decodeGroupedWeights(t, wCode, zCode1D, sc1D, lhsElem,
+                                           *spec, 1, /*exactHalf=*/true);
           } else {
             Value grp = b.create<arith::DivUIOp>(
                 loc, member, lit(spec->blockElements, member.getType()));
@@ -1202,27 +1029,19 @@ struct Panel {
                                              lit(spec->packFactor, col.getType()))
                                              .getResult()
                                        : packColFull;
+            Value zCode;
             if (spec->hasZeroView) {
               Value qz = p.dot.getOperand(3);
               Value qzRaw = readPackedI32(
                   qz, t.address(qz, {grp, packColForZero}, {0, 1}), rhsMask);
-              Value zCode = b.create<arith::AndIOp>(
+              zCode = b.create<arith::AndIOp>(
                   loc, b.create<arith::ShRUIOp>(loc, qzRaw, colShift2D),
                   lit(codeMaskVal, rhsI32Ty));
-              wCode = b.create<arith::SubIOp>(loc, wCode, zCode);
             }
-            if (spec->zeroBias != 0)
-              wCode = b.create<arith::SubIOp>(loc, wCode,
-                                              lit(spec->zeroBias, rhsI32Ty));
-            Value wF32 = decodeQuantCode(wCode, *spec);
             Value scVal =
                 t.read(sc, t.address(sc, {grp, col}, {0, 1}), rhsMask);
-            if (!t.elem(scVal.getType()).isF32())
-              scVal = castTo("arith.extf", scVal, b.getF32Type());
-            Value rhsF32 = b.create<arith::MulFOp>(loc, wF32, scVal);
-            rhsCast = lhsElem.isF32()
-                          ? rhsF32
-                          : castTo("arith.truncf", rhsF32, lhsElem);
+            rhsCast = decodeGroupedWeights(t, wCode, zCode, scVal, lhsElem,
+                                           *spec, 1, /*exactHalf=*/false);
           }
           if (exactRhsBounds)
             return t.dot(lhs, rhsCast, false, acc);

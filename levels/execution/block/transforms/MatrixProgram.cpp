@@ -1,4 +1,5 @@
 #include "MatrixEpilogue.h"
+#include "MatrixTileOps.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
@@ -216,138 +217,6 @@ LogicalResult matrixTiles(Tiles &t, MatrixAccess &p, const MatrixTarget &caps,
   return result;
 }
 
-Value buildLaneShift(OpBuilder &b, Location loc, Tiles &t, Value subLane,
-                     const intentdsl::kir::QuantFormatSpec &spec) {
-  auto lit = [&](int n, Type type) {
-    auto e = t.elem(type);
-    auto c = b.create<arith::ConstantOp>(loc, b.getIntegerAttr(e, n));
-    return t.like(c, type);
-  };
-  auto castTo = [&](StringRef operation, Value a, Type e) {
-    auto type = a.getType();
-    if (auto r = dyn_cast<RankedTensorType>(type))
-      type = r.clone(e);
-    else
-      type = e;
-    OperationState s(loc, operation);
-    s.addOperands(a);
-    s.addTypes(type);
-    return b.create(s)->getResult(0);
-  };
-  Type shTy = cast<RankedTensorType>(subLane.getType()).clone(b.getI32Type());
-  if (spec.packFactor <= 1)
-    return lit(spec.laneBitShifts[0], shTy);
-  bool affine = true;
-  int step = spec.laneBitShifts[1] - spec.laneBitShifts[0];
-  for (int idx = 1; idx < spec.packFactor; ++idx)
-    if (spec.laneBitShifts[idx] - spec.laneBitShifts[idx - 1] != step)
-      affine = false;
-  if (affine) {
-    Value sub32 = castTo("arith.trunci", subLane, b.getI32Type());
-    Value scaled = b.create<arith::MulIOp>(loc, sub32, lit(step, shTy));
-    return spec.laneBitShifts[0] == 0
-               ? scaled
-               : Value(b.create<arith::AddIOp>(loc, scaled,
-                                               lit(spec.laneBitShifts[0], shTy)));
-  }
-  if (spec.packFactor == 8) {
-    int base = spec.laneBitShifts[0];
-    int s0 = spec.laneBitShifts[1] - base;
-    int s1 = spec.laneBitShifts[2] - base;
-    bool twoLevel = true;
-    for (int idx = 0; idx < 8; ++idx)
-      if (spec.laneBitShifts[idx] != base + (idx & 1) * s0 + (idx >> 1) * s1)
-        twoLevel = false;
-    if (twoLevel) {
-      Value sub32 = castTo("arith.trunci", subLane, b.getI32Type());
-      Value odd = b.create<arith::AndIOp>(loc, sub32, lit(1, shTy));
-      Value hi = b.create<arith::ShRUIOp>(loc, sub32, lit(1, shTy));
-      Value term0 = b.create<arith::MulIOp>(loc, odd, lit(s0, shTy));
-      Value term1 = b.create<arith::MulIOp>(loc, hi, lit(s1, shTy));
-      Value sum = b.create<arith::AddIOp>(loc, term0, term1);
-      return base == 0 ? sum
-                       : Value(b.create<arith::AddIOp>(loc, sum,
-                                                       lit(base, shTy)));
-    }
-  }
-  Value sh = lit(spec.laneBitShifts[0], shTy);
-  for (int idx = 1; idx < spec.packFactor; ++idx) {
-    Value eq = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, subLane,
-                                       lit(idx, subLane.getType()));
-    sh = b.create<arith::SelectOp>(loc, eq, lit(spec.laneBitShifts[idx], shTy),
-                                   sh);
-  }
-  return sh;
-}
-
-Value decodeGroupedRhsValues(OpBuilder &b, Location loc, Tiles &t, Value wCode,
-                             Value zCode, Value scVal, Type dstElem,
-                             const intentdsl::kir::QuantFormatSpec &spec,
-                             int bcastAxis) {
-  auto lit = [&](int n, Type type) {
-    auto e = t.elem(type);
-    auto c = b.create<arith::ConstantOp>(loc, b.getIntegerAttr(e, n));
-    return t.like(c, type);
-  };
-  auto castTo = [&](StringRef operation, Value a, Type e) {
-    auto type = a.getType();
-    if (auto r = dyn_cast<RankedTensorType>(type))
-      type = r.clone(e);
-    else
-      type = e;
-    OperationState s(loc, operation);
-    s.addOperands(a);
-    s.addTypes(type);
-    return b.create(s)->getResult(0);
-  };
-  auto dstTy = cast<RankedTensorType>(wCode.getType()).clone(dstElem);
-  bool exactHalfBias =
-      dstElem.isF16() && t.elem(scVal.getType()).isF16() &&
-      spec.valueCode == intentdsl::kir::QuantValueCode::UnsignedAffine &&
-      spec.packBits > 0 && spec.packBits <= 10 && spec.zeroBias >= 0 &&
-      spec.zeroBias <= 1023 && !(spec.hasZeroView && spec.zeroBias != 0);
-  if (exactHalfBias) {
-    constexpr int32_t kFp16Exp1024 = 0x6400;
-    auto biasToF16 = [&](Value uCode) -> Value {
-      Value biased =
-          b.create<arith::OrIOp>(loc, uCode, lit(kFp16Exp1024, uCode.getType()));
-      Value i16 = castTo("arith.trunci", biased, b.getI16Type());
-      auto f16Ty = cast<RankedTensorType>(i16.getType()).clone(b.getF16Type());
-      return b.create<arith::BitcastOp>(loc, f16Ty, i16);
-    };
-    Value wF16 = biasToF16(wCode);
-    Value zF16;
-    if (spec.hasZeroView) {
-      Value zRaw = biasToF16(zCode);
-      zF16 = zRaw.getType() == dstTy ? zRaw : t.like(zRaw, dstTy, bcastAxis);
-    } else {
-      Value zConst = b.create<arith::ConstantOp>(
-          loc, b.getF16Type(),
-          b.getFloatAttr(b.getF16Type(), double(1024 + spec.zeroBias)));
-      zF16 = t.like(zConst, dstTy);
-    }
-    Value diffF16 = b.create<arith::SubFOp>(loc, wF16, zF16);
-    Value scUse =
-        scVal.getType() == dstTy ? scVal : t.like(scVal, dstTy, bcastAxis);
-    return b.create<arith::MulFOp>(loc, diffF16, scUse);
-  }
-  Type i32Ty = wCode.getType();
-  if (spec.hasZeroView) {
-    Value zUse = zCode.getType() == i32Ty ? zCode : t.like(zCode, i32Ty, bcastAxis);
-    wCode = b.create<arith::SubIOp>(loc, wCode, zUse);
-  }
-  if (spec.zeroBias != 0)
-    wCode = b.create<arith::SubIOp>(loc, wCode, lit(spec.zeroBias, i32Ty));
-  Value wF32 = castTo("arith.sitofp", wCode, b.getF32Type());
-  if (!t.elem(scVal.getType()).isF32())
-    scVal = castTo("arith.extf", scVal, b.getF32Type());
-  Value scUse = scVal.getType() == wF32.getType()
-                    ? scVal
-                    : t.like(scVal, wF32.getType(), bcastAxis);
-  Value prod = b.create<arith::MulFOp>(loc, wF32, scUse);
-  return dstElem.isF32() ? prod : castTo("arith.truncf", prod, dstElem);
-}
-
 LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
                             const MatrixTarget &caps) {
   const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
@@ -453,17 +322,6 @@ LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
     auto c = db.create<arith::ConstantOp>(loc, db.getIntegerAttr(e, n));
     return dt.like(c, type);
   };
-  auto dcast = [&](StringRef operation, Value a, Type e) {
-    auto type = a.getType();
-    if (auto r = dyn_cast<RankedTensorType>(type))
-      type = r.clone(e);
-    else
-      type = e;
-    OperationState s(loc, operation);
-    s.addOperands(a);
-    s.addTypes(type);
-    return db.create(s)->getResult(0);
-  };
   auto readPacked = [&](Value view, Value ptr, Value mask, bool evictLast) {
     Value raw = mask ? dt.read(view, ptr, mask) : dt.read(view, ptr);
     if (evictLast && caps.globalTransfer == MatrixTarget::GlobalTransfer::Descriptor)
@@ -471,7 +329,7 @@ LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
                                    db.getStringAttr("evict_last"));
     if (dt.elem(raw.getType()).isInteger(32))
       return raw;
-    Value u = dcast("arith.extui", raw, db.getI32Type());
+    Value u = tileCast<arith::ExtUIOp>(dt, raw, db.getI32Type());
     return Value(db.create<arith::AndIOp>(loc, u, dlit(255, u.getType())));
   };
   int codeMaskVal = (1 << spec->packBits) - 1;
@@ -500,7 +358,7 @@ LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
     Value gIdx = db.create<arith::DivUIOp>(loc, kIdx, dlit(G, xTy));
     Value npIdx = db.create<arith::DivUIOp>(loc, nIdx, dlit(packFactor, xTy));
     Value lane = db.create<arith::RemUIOp>(loc, nIdx, dlit(packFactor, xTy));
-    Value sh = buildLaneShift(db, loc, dt, lane, *spec);
+    Value sh = packedLaneShift(dt, lane, *spec);
     Value qwRaw = readPacked(dqQw, dt.address(dqQw, {kIdx, npIdx}, {0, 0}),
                              valid, /*evictLast=*/true);
     Value wCode = db.create<arith::AndIOp>(
@@ -519,8 +377,8 @@ LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
     if (caps.globalTransfer == MatrixTarget::GlobalTransfer::Descriptor)
       scVal.getDefiningOp()->setAttr("eviction_policy",
                                      db.getStringAttr("evict_last"));
-    Value decoded = decodeGroupedRhsValues(db, loc, dt, wCode, zCode, scVal,
-                                           lhsElem, *spec, /*bcastAxis=*/0);
+    Value decoded = decodeGroupedWeights(dt, wCode, zCode, scVal,
+                                           lhsElem, *spec, /*bcastAxis=*/0, /*exactHalf=*/true);
     dt.write(dqWs, dt.address(dqWs, {kIdx, nIdx}, {0, 0}), decoded, valid);
   } else {
     dt.program->setAttr("block.dequant_tile",
@@ -533,46 +391,26 @@ LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
     Value pk = dt.pid(0), pn = dt.pid(1);
     Value kBase = db.create<arith::MulIOp>(loc, pk, dt.integer(kTileK));
     Value gScalar = db.create<arith::DivUIOp>(loc, kBase, dt.integer(G));
-    auto reshapeT = [&](Value v, ArrayRef<int64_t> sh) {
-      return dt.op("reshape", v, dt.shaped(sh, dt.elem(v.getType())))
-          ->getResult(0);
-    };
-    auto expandAx = [&](Value v, ArrayRef<int64_t> sh, int64_t ax) {
-      return dt
-          .op("expand_scale", v, dt.shaped(sh, dt.elem(v.getType())),
-              {db.getNamedAttr("axis", db.getI64IntegerAttr(ax))})
-          ->getResult(0);
-    };
     Value qwCompact, qzCompact1D, sc1D;
     if (isCutile) {
-      Type qwEl = cast<MemRefType>(dqQw.getType()).getElementType();
-      qwCompact =
-          dt.op("rect_read", {dqQw, pk, pn}, dt.shaped({kTileK, bnPack}, qwEl),
-                {db.getNamedAttr("allow_tma", db.getBoolAttr(caps.allowTensorMemory))})
-              ->getResult(0);
-      if (!qwEl.isInteger(32)) {
-        Value u = dcast("arith.extui", qwCompact, db.getI32Type());
+      qwCompact = readMatrixRectangle(dt, dqQw, {pk, pn}, {kTileK, bnPack},
+                                       caps.allowTensorMemory);
+      if (!dt.elem(qwCompact.getType()).isInteger(32)) {
+        Value u = tileCast<arith::ExtUIOp>(dt, qwCompact, db.getI32Type());
         qwCompact = db.create<arith::AndIOp>(loc, u, dlit(255, u.getType()));
       }
       if (spec->hasZeroView) {
-        Type qzEl = cast<MemRefType>(dqQz.getType()).getElementType();
-        Value qz2D =
-            dt.op("rect_read", {dqQz, gScalar, pn}, dt.shaped({1, bnPack}, qzEl),
-                  {db.getNamedAttr("allow_tma", db.getBoolAttr(false))})
-                ->getResult(0);
-        qzCompact1D = reshapeT(qz2D, {bnPack});
-        if (!qzEl.isInteger(32)) {
-          Value u = dcast("arith.extui", qzCompact1D, db.getI32Type());
+        Value qz2D = readMatrixRectangle(dt, dqQz, {gScalar, pn},
+                                          {1, bnPack}, false);
+        qzCompact1D = reshapeMatrixTile(dt, qz2D, {bnPack});
+        if (!dt.elem(qz2D.getType()).isInteger(32)) {
+          Value u = tileCast<arith::ExtUIOp>(dt, qzCompact1D, db.getI32Type());
           qzCompact1D =
               db.create<arith::AndIOp>(loc, u, dlit(255, u.getType()));
         }
       }
-      Type scEl = cast<MemRefType>(dqSc.getType()).getElementType();
-      Value sc2D =
-          dt.op("rect_read", {dqSc, gScalar, pn}, dt.shaped({1, kTileN}, scEl),
-                {db.getNamedAttr("allow_tma", db.getBoolAttr(false))})
-              ->getResult(0);
-      sc1D = reshapeT(sc2D, {kTileN});
+      Value sc2D = readMatrixRectangle(dt, dqSc, {gScalar, pn}, {1, kTileN}, false);
+      sc1D = reshapeMatrixTile(dt, sc2D, {kTileN});
     } else {
       Value kOffs = dt.stepped(kBase, kTileK);
       Value npBase = db.create<arith::MulIOp>(loc, pn, dt.integer(bnPack));
@@ -589,28 +427,28 @@ LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
       sc1D.getDefiningOp()->setAttr("eviction_policy",
                                     db.getStringAttr("evict_last"));
     }
-    Value qwRaw = reshapeT(
-        expandAx(qwCompact, {kTileK, bnPack, packFactor}, 2), {kTileK, kTileN});
+    Value qwRaw = reshapeMatrixTile(dt,
+        expandMatrixTile(dt, qwCompact, {kTileK, bnPack, packFactor}, 2), {kTileK, kTileN});
     Value colLanes = dt.lanes(kTileN);
     Value subLane =
         db.create<arith::RemUIOp>(loc, colLanes, dlit(packFactor, colLanes.getType()));
-    Value sh1D = buildLaneShift(db, loc, dt, subLane, *spec);
+    Value sh1D = packedLaneShift(dt, subLane, *spec);
     Type rhsI32Ty = dt.shaped({kTileK, kTileN}, db.getI32Type());
     Value wCode = db.create<arith::AndIOp>(
         loc, db.create<arith::ShRUIOp>(loc, qwRaw, dt.like(sh1D, rhsI32Ty, 1)),
         dlit(codeMaskVal, rhsI32Ty));
     Value zCode1D;
     if (spec->hasZeroView) {
-      Value qz1D = reshapeT(expandAx(qzCompact1D, {bnPack, packFactor}, 1),
+      Value qz1D = reshapeMatrixTile(dt, expandMatrixTile(dt, qzCompact1D, {bnPack, packFactor}, 1),
                             {kTileN});
       zCode1D = db.create<arith::AndIOp>(
           loc, db.create<arith::ShRUIOp>(loc, qz1D, sh1D),
           dlit(codeMaskVal, qz1D.getType()));
     }
-    Value decoded = decodeGroupedRhsValues(db, loc, dt, wCode, zCode1D, sc1D,
-                                           lhsElem, *spec, /*bcastAxis=*/1);
+    Value decoded = decodeGroupedWeights(dt, wCode, zCode1D, sc1D,
+                                           lhsElem, *spec, /*bcastAxis=*/1, /*exactHalf=*/true);
     if (isCutile) {
-      dt.op("rect_write", {dqWs, decoded, pk, pn});
+      db.create<iblock::MatrixRectWrite>(loc, dqWs, decoded, ValueRange{pk, pn});
     } else {
       Value kOffs = dt.stepped(kBase, kTileK);
       Value nOffs =
@@ -619,7 +457,7 @@ LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
       dt.write(dqWs, dt.address(dqWs, {kOffs, nOffs}, {0, 1}), decoded);
     }
   }
-  dt.op("end");
+  db.create<iblock::end>(loc);
 
   // 2. Append workspace argument to @kernel and lower Stage 2 GEMM.
   unsigned mainWsSlot = fn.getNumArguments();
@@ -638,7 +476,8 @@ LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
     if (!caps.libraryGemmImpl.empty())
       implAttrs.push_back(
           fb.getNamedAttr("ci.implementation", fb.getStringAttr(caps.libraryGemmImpl)));
-    tiles.op("library_gemm", {lhsArg, mainWs, outArg}, {}, implAttrs);
+    tiles.b.create<iblock::MatrixLibraryGemm>(
+        loc, TypeRange{}, ValueRange{lhsArg, mainWs, outArg}, implAttrs);
   } else {
     if (failed(matrixTiles(tiles, p, caps, mainWs))) {
       tiles.program->erase();
@@ -647,7 +486,7 @@ LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
       return failure();
     }
   }
-  tiles.op("end");
+  tiles.b.create<iblock::end>(loc);
 
   // 3. Stamp pre-stage manifest JSON metadata on @kernel.
   llvm::json::Array slotArr;
