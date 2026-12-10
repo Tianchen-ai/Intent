@@ -1,7 +1,7 @@
 configure_file("${PROJECT_SOURCE_DIR}/frontend/python/intentdsl/unified/ScalarOps.def"
                "${CMAKE_CURRENT_BINARY_DIR}/ScalarOps.def" COPYONLY)
 compilerinfra_unit(SOURCES ir/Dialect.cpp ir/Canonical.cpp ir/Matrix.cpp ir/Ordered.cpp ir/FoldProducts.cpp ir/ColumnFold.cpp lowering/Boundaries.cpp lowering/CollapseBatch.cpp lowering/ElementwiseOwners.cpp
-  lowering/Elementwise.cpp lowering/PortableMath.cpp lowering/TensorPanels.cpp lowering/ArithmeticLegalization.cpp lowering/PanelOwners.cpp lowering/PrivateReduction.cpp lowering/MemberLoops.cpp lowering/MatrixSelection.cpp lowering/IndexedRows.cpp lowering/SpecializeShapes.cpp lowering/RowReductions.cpp lowering/CarryStorage.cpp
+  lowering/Elementwise.cpp lowering/PortableMath.cpp lowering/TensorPanels.cpp lowering/ArithmeticLegalization.cpp lowering/PanelOwners.cpp lowering/OwnerDomains.cpp lowering/LoopCarries.cpp lowering/PrivateReduction.cpp lowering/MemberLoops.cpp lowering/MatrixSelection.cpp lowering/IndexedRows.cpp lowering/SpecializeShapes.cpp lowering/RowReductions.cpp lowering/CarryStorage.cpp
   LINK_LIBRARIES MLIRFuncDialect MLIRArithDialect MLIRMemRefDialect MLIRSCFDialect MLIRMathDialect MLIRTensorDialect
   TABLEGEN
     "${PROJECT_SOURCE_DIR}/include/intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.td OwnerInterfaces.h.inc -gen-op-interface-decls"
