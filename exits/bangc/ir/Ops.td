@@ -585,6 +585,14 @@ def SegmentProductOp : BangcOp<"segment_product",[DeclareOpInterfaceMethods<Memo
   let arguments=(ins AnyMemRef:$dst,AnyMemRef:$offsets,AnyMemRef:$weights,AnyMemRef:$indices,AnyMemRef:$table,
                      AnyMemRef:$row_offsets,AnyMemRef:$scratch,I64:$n,I64:$span,I64:$tableLength);
 }
+def OrderedScatterOp : BangcOp<"ordered_scatter", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments=(ins AnyMemRef:$dst, AnyMemRef:$values, AnyMemRef:$positions,
+                     AnyMemRef:$scratch, I64:$length, I64:$padded);
+}
+def CountEncodedKeysOp : BangcOp<"count_encoded_keys", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments=(ins AnyMemRef:$dst, AnyMemRef:$keys, AnyMemRef:$axis,
+                     AnyMemRef:$filters, AnyMemRef:$counts, I64:$length, I64:$bins);
+}
 def ReserveTicketsOp : BangcOp<"reserve_tickets", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments=(ins AnyMemRef:$counter, AnyMemRef:$keys, AnyMemRef:$counts, AnyMemRef:$bases, AnyMemRef:$tickets,
                      I64:$rows,I64:$cols,I64:$pitch,I64:$bins,I1:$replay);

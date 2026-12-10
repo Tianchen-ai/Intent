@@ -540,6 +540,8 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::AtomicAddSliceOp::getOperationName());
   illegal(dsa::OrderedSelectionOp::getOperationName());
   illegal(dsa::SegmentedProductOp::getOperationName());
+  illegal(dsa::OrderedScatterOp::getOperationName());
+  illegal(dsa::CountEncodedKeysOp::getOperationName());
   illegal(dsa::ReserveTicketBatchOp::getOperationName());
   illegal(dsa::LocalFillOp::getOperationName());
   illegal(dsa::TransposePanelOp::getOperationName());
@@ -595,6 +597,18 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
         };
     u.patterns.push_back({std::move(segment), COMPILERINFRA_SOURCE});
   }
+  PatternContribution scatter;
+  scatter.name = "lower-ordered-scatter";
+  scatter.at = "bangc@callable";
+  scatter.kind = PatternKind::Conversion;
+  scatter.populate = [](RewritePatternSet &patterns, TypeConverter *converter,
+                        const TargetProfile &profile) {
+    patterns.add<ConvertPanelPrimitive<dsa::OrderedScatterOp, OrderedScatterOp>>(
+        *converter, patterns.getContext(), profile, "exits/bangc::ordered-indexed-publish");
+    patterns.add<ConvertPanelPrimitive<dsa::CountEncodedKeysOp, CountEncodedKeysOp>>(
+        *converter, patterns.getContext(), profile, "exits/bangc::encoded-bin-accumulate");
+  };
+  u.patterns.push_back({std::move(scatter), COMPILERINFRA_SOURCE});
   for (StringRef name : {"arith.extf", "arith.truncf"}) {
     gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
       return !isBf16Cast(site);

@@ -917,6 +917,31 @@ void rowContracts(Unit &unit) {
                                .getElementType()
                                .getIntOrFloatBitWidth() == 16);
       });
+  add("ordered-indexed-publish", "ordered_scatter", "ordered_scatter_i32",
+      "indexed_publish.mlu", "i32 payload and destination indices",
+      "NRAM to GDRAM", "i32", "publishes the indexed payload",
+      "a full permutation uses vector lookup, repeated offsets preserve source order",
+      makeTyped(6, 6, 0, {STK::I32, STK::I64}, {}, {}, EffectMask::ReadWrite,
+                0, std::nullopt),
+      [](Operation *op) {
+        return success(isSpace(op->getOperand(0), 0) &&
+                       isSpace(op->getOperand(1), 1) &&
+                       isSpace(op->getOperand(2), 1) &&
+                       isSpace(op->getOperand(3), 1));
+      });
+  add("encoded-bin-accumulate", "count_encoded_keys", "count_encoded_keys",
+      "histogram.mlu", "i16 keys and i32 counters",
+      "64 equality filters in WRAM", "i32", "accumulates private counts",
+      "equality counts for valid nonnegative keys",
+      makeTyped(7, 7, 0, {STK::I16, STK::I32, STK::I64}, {}, {},
+                EffectMask::ReadWrite, 0, std::nullopt),
+      [](Operation *op) {
+        return success(isSpace(op->getOperand(0), 1) &&
+                       isSpace(op->getOperand(1), 1) &&
+                       isSpace(op->getOperand(2), 1) &&
+                       isSpace(op->getOperand(3), 3) &&
+                       isSpace(op->getOperand(4), 1));
+      });
   for (auto [name, symbol] :
        {std::pair{"segmented-indexed-product", "segment_product"},
         {"segmented-indexed-product-scalar", "segment_product_scalar"}})

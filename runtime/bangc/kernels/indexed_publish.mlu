@@ -1,0 +1,24 @@
+// MLU370 has a vector NRAM lookup. Invert a full permutation to publish it
+// with a contiguous DMA. With repeated offsets preserve the ordered stores
+// and the old contents of destinations which were never written.
+__mlu_func__ void ordered_scatter_i32(int *dst, const int *values,
+                                     const int *positions, int *scratch,
+                                     int n, int padded) {
+  int *permutation = scratch, *staged = scratch + padded;
+  __bang_write_value(permutation, padded, -1);
+  __sync_compute();
+  for (int i = 0; i < n; ++i) {
+    unsigned pos = positions[i];
+    if (pos >= (unsigned)n || permutation[pos] >= 0) {
+      for (int j = 0; j < n; ++j)
+        dst[positions[j]] = values[j];
+      return;
+    }
+    permutation[pos] = i;
+  }
+  for (int i = n; i < padded; ++i)
+    permutation[i] = 0;
+  __bang_lut(staged, (const unsigned *)permutation, values, padded, padded);
+  __sync_compute();
+  __memcpy(dst, staged, n * sizeof(int), NRAM2GDRAM);
+}

@@ -20,6 +20,9 @@
 
 namespace intentdsl::dsa {
 using namespace mlir;
+LogicalResult stageIndexedRowLoops(func::FuncOp, scf::ForOp, Value,
+                                   int64_t, const compilerinfra::TargetProfile &,
+                                   RewriterBase &);
 namespace {
 struct PrivateHistogram {
   Value keys, counters;
@@ -210,7 +213,8 @@ LogicalResult materializeScalarOwnerSchedule(
     b.eraseOp(&space);
     return layout.bind(fn, true);
   }
-  b.create<scf::ForOp>(
+  Value row;
+  auto jobs = b.create<scf::ForOp>(
       loc, index(range.getId()), index(range.getLimit()), index(range.getStride()),
       ValueRange{}, [&](OpBuilder &at, Location loc, Value id, ValueRange) {
         auto number = [&](int64_t n) -> Value {
@@ -231,6 +235,8 @@ LogicalResult materializeScalarOwnerSchedule(
                         ? at.create<arith::AndIOp>(loc, scaled, number(extent - 1)).getResult()
                         : at.create<arith::RemSIOp>(loc, scaled, number(extent)).getResult();
           map.map(owner.getArgument(i), coord);
+          if (extents.size() == 1)
+            row = coord;
           pitch *= extent;
         }
         for (auto &op : owner.without_terminator())
@@ -238,6 +244,8 @@ LogicalResult materializeScalarOwnerSchedule(
         at.create<scf::YieldOp>(loc);
       });
   b.eraseOp(&space);
+  if (row)
+    return stageIndexedRowLoops(fn, jobs, row, extents.front(), profile, b);
   return success();
 }
 } // namespace intentdsl::dsa

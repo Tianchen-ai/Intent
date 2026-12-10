@@ -252,6 +252,18 @@ def OrderedSelectionOp : Inst<"ordered_selection",
          Arg<AnyMemRef, "", [MemRead, MemWrite]>:$row,
          Arg<AnyMemRef, "", [MemWrite]>:$scratch,
          I64:$length, I64:$count, I64:$scratch_width), (outs)>;
+def OrderedScatterOp : Inst<"ordered_scatter",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$destination,
+         Arg<AnyMemRef, "", [MemRead]>:$values,
+         Arg<AnyMemRef, "", [MemRead]>:$positions,
+         Arg<AnyMemRef, "", [MemWrite]>:$scratch, I64:$length, I64:$padded), (outs)>;
+def CountEncodedKeysOp : Inst<"count_encoded_keys",
+    (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$destination,
+         Arg<AnyMemRef, "", [MemRead]>:$keys,
+         Arg<AnyMemRef, "", [MemWrite]>:$axis,
+         Arg<AnyMemRef, "", [MemWrite]>:$filters,
+         Arg<AnyMemRef, "", [MemWrite]>:$counts,
+         I64:$length, I64:$bins), (outs)>;
 
 def SegmentedProductOp : Inst<"segmented_product",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output,

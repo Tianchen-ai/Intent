@@ -113,6 +113,10 @@ TerminalPrinter rowPrinter() {
   });
   rules.rule<ReserveTicketsOp>() = PrintRule::format(
       "reserve_tickets($0,$1,$2,$3,$4,(int)$5,(int)$6,(int)$7,(int)$8,$9);");
+  rules.rule<OrderedScatterOp>() = PrintRule::format(
+      "ordered_scatter_i32($0,$1,$2,$3,(int)$4,(int)$5);");
+  rules.rule<CountEncodedKeysOp>() = PrintRule::format(
+      "count_encoded_keys($0,$1,$2,$3,$4,(int)$5,(int)$6);");
   rules.rule<MemberRampOp>() =
       PrintRule::format("i32_ramp($0,(unsigned)$1,(int)$2);");
   rules.rule<StableFilterOp>() =

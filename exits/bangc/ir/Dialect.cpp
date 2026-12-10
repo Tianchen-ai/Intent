@@ -705,6 +705,20 @@ void SegmentProductOp::getEffects(EffectList &effects) {
   for (unsigned i : {5u, 6u})
     addReadWrite(effects, op, i);
 }
+void OrderedScatterOp::getEffects(EffectList &effects) {
+  auto *op = getOperation();
+  addWrite(effects, op, 0);
+  addRead(effects, op, 1);
+  addRead(effects, op, 2);
+  addWrite(effects, op, 3);
+}
+void CountEncodedKeysOp::getEffects(EffectList &effects) {
+  auto *op = getOperation();
+  addReadWrite(effects, op, 0);
+  addRead(effects, op, 1);
+  for (unsigned operand : {2u, 3u, 4u})
+    addWrite(effects, op, operand);
+}
 void ReserveTicketsOp::getEffects(EffectList &effects) {
   auto *op = getOperation();
   addReadWrite(effects, op, 0);

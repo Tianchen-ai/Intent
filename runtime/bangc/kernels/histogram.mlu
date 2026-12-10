@@ -28,3 +28,21 @@ __mlu_func__ void tile_key_histogram(int *dst, const T *src, short *keys,
     __bang_histogram(dst + i, keys, filters, count);
   }
 }
+
+__mlu_func__ void count_encoded_keys(int *dst, const short *keys, short *axis,
+                                    short *filters, int *counts, int n, int bins) {
+  for (int i = 0; i < 64; ++i)
+    __bang_write_value(axis + i * 32, 32, (short)i);
+  __sync_compute();
+  for (int i = 0; i < bins; i += 64) {
+    __memcpy(filters, axis, 4096, NRAM2WRAM);
+    __bang_histogram(counts + i, keys, filters, n);
+    __sync_compute();
+    if (i + 64 < bins) {
+      __bang_add_scalar(axis, axis, (short)64, 64 * 32);
+      __sync_compute();
+    }
+  }
+  __bang_add(dst, dst, counts, bins);
+  __sync_compute();
+}
