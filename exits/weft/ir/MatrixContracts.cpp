@@ -508,6 +508,14 @@ void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
     m.addContract(32, 16 * v, 32, v, "exits/weft", "weft-amx-bf16",
                   "amx-panels", "bf16", 32);
     m.contracts.back().arrayElementThreshold = 4096;
+    // 24 FP32 accumulators leave eight ZMM registers for broadcasts and B.
+    for (auto [rows, columns] :
+         {std::pair{8, 3 * v}, std::pair{12, 2 * v}, std::pair{6, 4 * v},
+          std::pair{8, 2 * v}, std::pair{4, 4 * v}}) {
+      m.addContract(rows, columns, 64, v, "exits/weft", "weft-f32-panel-fma",
+                    "native-panels", "f32");
+      m.contracts.back().registerFma = true;
+    }
   }
   auto nativeShapes =
       isRvv ? std::vector<std::tuple<int64_t, int64_t, int64_t>>{

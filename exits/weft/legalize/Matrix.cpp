@@ -626,7 +626,39 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   } else {
     bool isInt = slots[0].t.elemTy.isInteger(8);
     Type accElem = isInt ? i32Ty : f32Ty;
-    if (domain.hasAttr("cpu.tile_product")) {
+    if (domain.hasAttr("cpu.register_fma")) {
+      // FP16 inputs were widened outside the task. Keep one vector per
+      // output row live across K and share each RHS load across those rows.
+      Type vecTy = WeftTypeSpec{accElem, {cols}, {2}}.valueType(ctx);
+      Value zero = tb.idx(0), one = tb.idx(1);
+      Value initial = tb.newVal(tb.lit("0.0", accElem), vecTy);
+      SmallVector<Value> inputs{zero, tb.idx(K), one};
+      inputs.append(rowsDim, initial);
+      SmallVector<Value> rowIndices;
+      for (int64_t row = 0; row < rowsDim; ++row)
+        rowIndices.push_back(tb.idx(row));
+      OperationState loopState(loc, "weft_host.task_for");
+      loopState.addOperands(inputs);
+      loopState.addTypes(SmallVector<Type>(rowsDim, vecTy));
+      Block &body = loopState.addRegion()->emplaceBlock();
+      Value reduction = body.addArgument(b.getIndexType(), loc);
+      SmallVector<Value> accumulators;
+      for (int64_t row = 0; row < rowsDim; ++row)
+        accumulators.push_back(body.addArgument(vecTy, loc));
+      auto *loop = b.create(loopState);
+      b.setInsertionPointToEnd(&body);
+      Value rhs = tb.sliceSlot(viewArgs[1], slots[1].t, {reduction, std::nullopt}, true);
+      for (auto [row, acc] : llvm::zip_equal(rowIndices, accumulators)) {
+        Value lhs = tb.sliceSlot(viewArgs[0], slots[0].t, {row, reduction}, true);
+        Value product = tb.bin("mul", lhs, rhs, vecTy);
+        acc = tb.bin("add", acc, product, vecTy);
+      }
+      makeOp(b, loc, "task_yield", accumulators);
+      b.setInsertionPointToEnd(&tkBb);
+      for (auto [row, acc] : llvm::zip_equal(rowIndices, loop->getResults()))
+        tb.commit(applyEpilogue(acc, accElem, {cols}, {2}, std::nullopt),
+                  tb.sliceSlot(viewArgs.back(), slots.back().t, {row, std::nullopt}, false));
+    } else if (domain.hasAttr("cpu.tile_product")) {
       SmallVector<std::optional<Value>> aSel(slots[0].t.dims.size(),
                                              std::nullopt);
       SmallVector<std::optional<Value>> bSel(slots[1].t.dims.size(),

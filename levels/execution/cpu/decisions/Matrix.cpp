@@ -75,6 +75,8 @@ static bool validContractPacking(Operation &dot, StringRef kind,
   }
   if (kind != "contract")
     return false;
+  if (impl.registerFma)
+    return inType == "f16" && packCode == 3;
   if (impl.dtype == "any")
     return packCode == 0 || packCode == 1;
   if (impl.dtype == "vnni-dot4")
@@ -136,6 +138,12 @@ static llvm::Error checkContractPreconditions(Operation &region,
         "VNNI dot4 requires K>0, K%4==0, N%tile_n==0, unit LHS K stride, and "
         "direct i32 accumulation");
   bool isBrgemm = impl.brgemm;
+  if (impl.registerFma &&
+      (g->m <= 0 || g->n <= 0 || g->k <= 0 || g->m % impl.rows ||
+       g->n % impl.cols || g->grouped || g->routed ||
+       !cast<MemRefType>(dot.getOperand(1).getType()).getElementType().isF16()))
+    return llvm::createStringError(
+        "register FMA panel requires complete rectangular FP16 input tiles");
   if (int64_t limit = impl.arrayElementThreshold) {
     int64_t rows = g->routed ? impl.rows : std::min(g->m, impl.rows);
     int64_t cols = std::min(g->n, impl.cols);
@@ -564,6 +572,8 @@ void matrixTasks(Unit &u) {
     if (row.size() == 6) {
       const auto &impl = caps->contracts[row[5]];
       op->setAttr("cpu.implementation", b.getStringAttr(impl.id));
+      if (impl.registerFma)
+        op->setAttr("cpu.register_fma", b.getUnitAttr());
       staticRoutedRows = g->routed && impl.arrayElementThreshold > 0;
       if (impl.brgemm) {
         op->setAttr("cpu.brgemm", b.getStringAttr(impl.dtype));

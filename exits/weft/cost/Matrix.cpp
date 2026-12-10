@@ -106,6 +106,10 @@ void nativePanelCost(compilerinfra::Unit &u) {
           bool dynamicColTail = (g->n > t[1]) && (g->n % t[1] != 0);
 
           int64_t packCode = t.size() > 4 ? t[4] : 0;
+          bool registerFma =
+              t.size() == 6 &&
+              ctx.target.services.get<intentdsl::cpu::MatrixMachine>()
+                  ->contracts[t[5]].registerFma;
           double rawElemBytes =
               (dot.getName().stripDialect() == "scaled_contract" ||
                dot.getName().stripDialect() == "quant_contract")
@@ -129,6 +133,8 @@ void nativePanelCost(compilerinfra::Unit &u) {
                                   ? std::min<double>(effRows, 2.0)
                                   : 1.0)
                            : std::min<double>(effRows, maxLiveRows));
+          if (registerFma)
+            simultaneousRows = effRows;
           double reloads =
               (std::ceil(effRows / simultaneousRows) - 1.0) * t[1] * g->k *
               inBytes;
@@ -138,6 +144,8 @@ void nativePanelCost(compilerinfra::Unit &u) {
                   ? (dynamicColTail ? 2.0 * effRows * t[1] * 4.0 * g->k : 0.0)
                   : ((effRows + double(t[1])) * g->k * (inBytes + 1.0) +
                      effRows * t[1] * 5.0);
+          if (registerFma)
+            arrayCopyBytes = 0.0;
 
           double inLoopWiden =
               !inF32 ? double(g->k) * (columns + effRows) *

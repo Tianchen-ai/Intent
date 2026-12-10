@@ -14,6 +14,7 @@ struct MatrixImplementation {
   bool flushesSubnormals = false, brgemm = false;
   bool acceptsWidenedInput = true;
   int64_t arrayElementThreshold = 0;
+  bool registerFma = false;
 };
 struct MatrixMachine {
   std::vector<MatrixImplementation> choices, records;
