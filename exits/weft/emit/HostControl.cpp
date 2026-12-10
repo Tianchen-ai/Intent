@@ -128,6 +128,8 @@ void addHostControlRules(TerminalPrinter &p) {
           c.line("{");
         } else if (at == PrintPoint::BeginBlock) {
           c.indent++;
+          if (view.attr("check_worker"))
+            c.line("intent_check_weft_worker(&intent_status, intent_err_buf);");
         } else if (at == PrintPoint::EndBlock) {
           if (view.attrOfType<BoolAttr>("release_hw_ctx").getValue())
             c.line("if (weft_kernel_release_hw_context) weft_kernel_release_hw_context();");

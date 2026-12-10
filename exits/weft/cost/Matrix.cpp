@@ -32,6 +32,30 @@ int64_t packedScoreDepth(const compilerinfra::TargetProfile &profile, int64_t ro
 
 void nativePanelCost(compilerinfra::Unit &u) {
   u.costModels.push_back(
+      {{"amx-panels", "levels/execution/cpu::matrix-partition", "1",
+        [](mlir::Operation *op, const compilerinfra::StructuralCandidate &c,
+           compilerinfra::CostContext &ctx)
+            -> llvm::Expected<compilerinfra::CostEstimate> {
+          const auto t = mlir::cast<mlir::DenseI64ArrayAttr>(c.value);
+          auto g = intentdsl::kir::contractionShape(
+              intentdsl::cpu::calculation(*op), op->getOperand(0),
+              *ctx.target.services.get<intentdsl::CallFacts>());
+          if (!g)
+            return g.takeError();
+          compilerinfra::CostEstimate e;
+          e.scope = "one Weft AMX task";
+          e.bottleneck = "BF16 snapshot validation, packing and tile transfers";
+          double inputBytes = 2.0 * (t[0] + t[1]) * g->k;
+          auto read = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns");
+          auto write = intentdsl::quantity(ctx, "write_1_private_bw", "B/ns");
+          e.terms["snapshot_bytes"] = {inputBytes, "B"};
+          e.timeNs = inputBytes * (2.0 / read.value_or(16.0) +
+                                   2.0 / write.value_or(16.0));
+          return e;
+        }},
+       COMPILERINFRA_SOURCE});
+
+  u.costModels.push_back(
       {{"native-panels", "levels/execution/cpu::matrix-partition", "2",
         [](mlir::Operation *op, const compilerinfra::StructuralCandidate &c,
            compilerinfra::CostContext &ctx)

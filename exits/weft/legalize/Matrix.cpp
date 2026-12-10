@@ -215,6 +215,9 @@ llvm::Error describeWeftMatrixPackage(func::FuncOp fn, Operation &prog,
       {"abi", std::move(*abi)},
       {"rows", llvm::json::Array{llvm::json::Object{{"grain", tile[0]},
                                                     {"columns", tile[1]}}}}};
+  if (prog.getAttrOfType<FlatSymbolRefAttr>("implementation").getValue() ==
+      "exits/weft::weft-amx-bf16")
+    pkg["native_worker_check"] = true;
   out << llvm::json::Value(std::move(pkg));
   return llvm::Error::success();
 }
@@ -241,6 +244,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   StringRef packing = packingAttr ? packingAttr.getValue() : StringRef();
   bool routed = domain.hasAttr("cpu.route_storage");
   bool usesBrgemm = domain.hasAttr("cpu.brgemm");
+  bool matrixBF16 = shortImpl == "weft-amx-bf16";
+  bool padRoutedRows = routed && matrixBF16;
   bool allowSubnormalFtz = intentdsl::kir::permitsBf16Dot(&dot);
 
   int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
@@ -455,7 +460,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     int64_t dstBytes =
         cast<MemRefType>(dstArg.getType()).getElementTypeBitWidth() / 8;
     Type dstElem = parseWeftScalar(ctx, argDtype(slotOf(dstArg)));
-    slots.push_back({{dstElem, {-1, cols}, {1, 2}},
+    slots.push_back({{dstElem, {rowsDim, cols}, {1, 2}},
                      BaseKind::RoutedOut,
                      0,
                      0,
@@ -647,11 +652,12 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       // Keep BF16 operands narrow through the snapshot. The SIMD contraction
       // widens the lanes used by each FP32 multiply-accumulate.
       StringRef reqEngine = usesBrgemm ? shortImpl :
-                            slots[0].t.elemTy.isBF16() ? "vector" : "auto";
-      bool emitFtz = shortImpl == "onednn-brgemm-bf16";
-      if (emitFtz && !allowSubnormalFtz)
+                            slots[0].t.elemTy.isBF16() && !matrixBF16 ? "vector" : "auto";
+      bool vendorFtz = shortImpl == "onednn-brgemm-bf16";
+      if (vendorFtz && !allowSubnormalFtz)
         return dot.emitError(
             "BF16 BRGeMM requires input and output FTZ permission");
+      bool emitFtz = (vendorFtz || matrixBF16) && allowSubnormalFtz;
       Value accVal =
           makeOp(b, loc, "task_contract", {va, vb}, {accValTy},
                  {b.getNamedAttr("kind", b.getStringAttr("outer_contract")),
@@ -781,12 +787,13 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       ops.push_back(numThreads);
     if (ifCond)
       ops.push_back(ifCond);
-    return host.region(
-        "host_omp_parallel", ops,
-        {b.getNamedAttr("has_num_threads", b.getBoolAttr(bool(numThreads))),
-         b.getNamedAttr("has_if_cond", b.getBoolAttr(bool(ifCond))),
-         b.getNamedAttr("release_hw_ctx", b.getBoolAttr(releaseHwCtx))},
-        false);
+    SmallVector<NamedAttribute> attrs{
+        b.getNamedAttr("has_num_threads", b.getBoolAttr(bool(numThreads))),
+        b.getNamedAttr("has_if_cond", b.getBoolAttr(bool(ifCond))),
+        b.getNamedAttr("release_hw_ctx", b.getBoolAttr(releaseHwCtx))};
+    if (matrixBF16)
+      attrs.push_back(b.getNamedAttr("check_worker", b.getUnitAttr()));
+    return host.region("host_omp_parallel", ops, attrs, false);
   };
   auto emitDef = [&](Value inVal, int64_t maxBound,
                      bool isMut = false) -> Value {
@@ -867,6 +874,12 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       activeHeapSlots.push_back(wsSlot);
     }
   }
+  Value routedTailBuffer;
+  constexpr int64_t tailSlot = 3;
+  if (padRoutedRows)
+    routedTailBuffer = host.allocate(host.mul(workersVal, host.index(mr * K)),
+                                     u16Ty, tailSlot, "heap", 2, std::nullopt,
+                                     activeHeapPtrs, activeHeapSlots);
 
   bool fuseHostParallel =
       !useTlsPanelStream && !buffers.preparations.empty() &&
@@ -1439,11 +1452,34 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
             ->getResult(0));
   }
 
-  SmallVector<Value> callOps(slotPtrs.begin(), slotPtrs.end());
-  callOps.push_back(vRows);
-  callOps.push_back(vCols);
-  makeOp(b, loc, "host_call_task", callOps, {},
-         {b.getNamedAttr("strides", b.getDenseI64ArrayAttr(flatStrides))});
+  auto callPanel = [&](Value lhs, Value rows) {
+    SmallVector<Value> args(slotPtrs.begin(), slotPtrs.end());
+    if (lhs)
+      args[0] = lhs;
+    args.push_back(rows);
+    args.push_back(vCols);
+    makeOp(b, loc, "host_call_task", args, {},
+           {b.getNamedAttr("strides", b.getDenseI64ArrayAttr(flatStrides))});
+  };
+  if (padRoutedRows) {
+    Block *dispatch = b.getInsertionBlock();
+    Value full = host.cmp(arith::CmpIPredicate::eq, vRows, mr_v);
+    host.enter(host.guard(full));
+    callPanel({}, mr_v);
+    host.enter(dispatch);
+    host.enter(host.guard(host.logicalNot(full)));
+    Value worker = makeOp(b, loc, "host_omp_tid", {}, {b.getIndexType()})->getResult(0);
+    Value scratch = host.address(u16Ty, false, routedTailBuffer,
+                                 host.mul(worker, host.index(mr * K)));
+    Value live = host.mul(vRows, K_v);
+    host.span("memcpy", {scratch, slotPtrs[0], live}, 2);
+    Value padding = host.address(u16Ty, false, scratch, live);
+    host.span("zero", {padding, host.mul(host.sub(mr_v, vRows), K_v)}, 2);
+    callPanel(scratch, mr_v);
+    host.enter(dispatch);
+  } else {
+    callPanel({}, vRows);
+  }
 
   if (routed) {
     int64_t dstBytes =
@@ -1490,6 +1526,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   }
 
   host.enter(&hBb);
+  if (routedTailBuffer)
+    makeOp(b, loc, "host_free", {routedTailBuffer}, {},
+           {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(tailSlot))});
   for (Operation *rop : buffers.releases) {
     auto it = hostBufs.find(rop->getOperand(0));
     if (it == hostBufs.end())

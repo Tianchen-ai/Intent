@@ -16,6 +16,26 @@ _WEFT_STATUS_NAMES = {
     6: "resource-error",
 }
 
+_WORKER_CHECK_BRIDGE = """
+#include <stdint.h>
+#include <string.h>
+typedef int (*intent_worker_check)(const void *, char *, size_t);
+static intent_worker_check check_weft_worker;
+static const void *weft_worker_scope;
+void intent_bind_weft_worker(const void *scope, intent_worker_check check) {
+    weft_worker_scope = scope;
+    check_weft_worker = check;
+}
+static inline void intent_check_weft_worker(int32_t *status, char error[512]) {
+    char message[512] = {0};
+    int32_t code = check_weft_worker(weft_worker_scope, message, sizeof(message));
+    int32_t expected = 0;
+    if (code && __atomic_compare_exchange_n(status, &expected, code, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        memcpy(error, message, sizeof(message));
+}
+"""
+
 
 class WeftBinding(NativeBinding):
     def __init__(self, function, last_error, frame, extra, validate, status_type):
@@ -117,7 +137,19 @@ class Artifact:
                     )
                 ]
                 os.environ.setdefault("KMP_BLOCKTIME", "25")
-                self.library = ct.CDLL(str(path / "host.so"))
+                library = ct.CDLL(str(path / "host.so"))
+                if self.data.get("native_worker_check"):
+                    from weft_core.artifact import NativeArtifact
+                    from weft_core.native import NativeModule
+
+                    task, = (path / "task").glob("task_*.so")
+                    native = NativeArtifact.load(task.parent, library=task.name)
+                    self._native_module = NativeModule(task, native.metadata)
+                    bind = library.intent_bind_weft_worker
+                    bind.argtypes = [ct.c_void_p, ct.c_void_p]
+                    bind.restype = None
+                    bind(self._native_module.handle, self._native_module.check_worker)
+                self.library = library
                 if hasattr(self.library, "intent_last_error"):
                     err_fn = self.library.intent_last_error
                     err_fn.argtypes = []
@@ -182,6 +214,11 @@ class Artifact:
         used = set(abi.get("used_extensions") or ())
         extension = getattr(self.info, "matrix_extension", "none")
         allowed = {extension} if self.info.arch == "riscv64" and extension != "none" else set()
+        checked = self.data.get("native_worker_check", False)
+        if checked:
+            if self.info.arch != "x86_64" or used != {"amx-bf16"}:
+                raise ValueError(f"Weft AMX-BF16 task compiled with unexpected extensions: {sorted(used)}")
+            allowed = {"amx-bf16"}
         if used - allowed:
             raise ValueError("row task requires an unhandled worker permission")
         intrinsic_c = getattr(native, "asm", {}).get("c")
@@ -194,6 +231,7 @@ class Artifact:
             "#include <stddef.h>\n"
             + abi["declaration"]
             + "\nint weft_kernel_take_status(char *error, size_t error_size);\n"
+            + (_WORKER_CHECK_BRIDGE if checked else "")
         )
         (path / "host.c").write_text(self.data["host"])
         # Use the local C toolchain to type-check the bridge against the actual exported prototype.

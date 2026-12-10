@@ -208,29 +208,34 @@ void registerWeftMatrixContracts(Unit &u) {
     return false;
   };
 
-  {
+  for (bool matrix : {false, true}) {
     ImplementationContract c;
-    c.name = "weft-simd-fma";
+    c.name = matrix ? "weft-amx-bf16" : "weft-simd-fma";
     c.operation = "weft_host.task_contract";
     c.symbol = "weft_kernel.outer_contract";
     c.source = ImplementationSource::Builtin;
     c.minimum = Reuse::Native;
-    c.operands = "f32|f16|bf16|i8 widened to f32|i32 Weft SIMD/RVV lanes";
-    c.layout = "row-major or arbitrary strided LHS/RHS, optional [K, nr] panels";
-    c.accumulator = "f32 or si32 Weft vector/tile registers";
+    c.operands = matrix ? "bf16 x bf16 -> f32" :
+                          "f32|f16|bf16|i8 widened to f32|i32 Weft SIMD/RVV lanes";
+    c.layout = matrix ? "complete rank-two BF16 array snapshots" :
+                        "row-major or arbitrary strided LHS/RHS, optional [K, nr] panels";
+    c.accumulator = matrix ? "f32 AMX tiles" : "f32 or si32 Weft vector/tile registers";
     c.effects = "pure local value contraction inside task.weftir";
-    c.numerical =
+    c.numerical = matrix ? "Weft guarded AMX-BF16 with SIMD for exceptional values" :
         "IEEE-754 f32 FMA preserving subnormals, Inf, and qNaN; exact si32 MAC";
-    c.estimator = u.qualify("native-panels");
+    c.estimator = u.qualify(matrix ? "amx-panels" : "native-panels");
     c.costParameters = {"vector_bits", "vector_registers", "workers"};
-    c.available = [](const TargetProfile &p) -> llvm::Error {
+    c.available = [matrix](const TargetProfile &p) -> llvm::Error {
+      if (matrix && (!p.features.count("amx_bf16") ||
+                     !p.features.count("triton_weft_v0_2")))
+        return llvm::createStringError("Weft BF16 arrays require x86 AMX-BF16");
       auto *rm = p.services.get<intentdsl::cpu::RowMachine>();
       if (!rm || rm->vectorBits < 128)
         return llvm::createStringError(
             "Weft SIMD contraction requires >=128-bit vector width");
       return llvm::Error::success();
     };
-    c.verify = [checkMatrixProgram](Operation *op) -> LogicalResult {
+    c.verify = [checkMatrixProgram, matrix](Operation *op) -> LogicalResult {
       if (op->getNumOperands() != 2 || op->getNumResults() != 1)
         return failure();
       auto eng = op->getAttrOfType<StringAttr>("engine");
@@ -238,15 +243,23 @@ void registerWeftMatrixContracts(Unit &u) {
       auto kind = op->getAttrOfType<StringAttr>("kind");
       auto accAttr = op->getAttrOfType<TypeAttr>("acc_type");
       if (!eng || (eng.getValue() != "auto" && eng.getValue() != "vector") ||
-          !ftz || ftz.getValue() || op->hasAttr("kir.storage") || !kind ||
+          !ftz || (!matrix && ftz.getValue()) || op->hasAttr("kir.storage") || !kind ||
           !accAttr)
         return failure();
       if (kind.getValue() != "outer_contract")
         return failure();
       std::string accSp = formatWeftScalar(accAttr.getValue());
+      if (matrix && (eng.getValue() != "auto" || accSp != "f32" ||
+                     !llvm::all_of(op->getOperands(), [](Value operand) {
+                       auto type = dyn_cast<WeftType>(operand.getType());
+                       return type && type.getKind() == WeftTypeKind::Value &&
+                              type.getElementType().isBF16() && type.getDims().size() == 2;
+                     })))
+        return failure();
       if (accSp != "f32" && accSp != "si32")
         return failure();
-      if (checkMatrixProgram(op, "exits/weft::weft-simd-fma", false))
+      if (checkMatrixProgram(op, matrix ? "exits/weft::weft-amx-bf16" :
+                                         "exits/weft::weft-simd-fma", false))
         return success();
       for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
         if (p->getName().getStringRef() == "weft_host.owner_program")
@@ -259,7 +272,9 @@ void registerWeftMatrixContracts(Unit &u) {
     tc.shape.maxResults = 1;
     tc.operandTypes = {ScalarTypeKind::Any};
     tc.resultTypes = {ScalarTypeKind::Any};
-    tc.accumulatorTypes = {ScalarTypeKind::F32, ScalarTypeKind::I32};
+    tc.accumulatorTypes = {ScalarTypeKind::F32};
+    if (!matrix)
+      tc.accumulatorTypes.push_back(ScalarTypeKind::I32);
     tc.effects = EffectMask::None;
     c.typed = std::move(tc);
     populateTypedContractSummaries(c);
@@ -488,6 +503,12 @@ void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
   m.f32OuterRegisters = 16;
   if (!isRvv)
     m.populateVendorBrgemmContracts("exits/weft", "brgemm-panels", v);
+  if (!isRvv && v == 16) {
+    // ConvertWeftToX86::physicalType maps values above 4096 elements to arrays.
+    m.addContract(32, 16 * v, 32, v, "exits/weft", "weft-amx-bf16",
+                  "amx-panels", "bf16", 32);
+    m.contracts.back().arrayElementThreshold = 4096;
+  }
   auto nativeShapes =
       isRvv ? std::vector<std::tuple<int64_t, int64_t, int64_t>>{
                   {4, 4 * v, 64}, {4, 2 * v, 64}, {8, 2 * v, 64}, {2, v, 32}}

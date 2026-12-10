@@ -303,7 +303,8 @@ def HostIfOp : Op<WeftHost_Dialect, "host_if"> {
 def HostOmpParallelOp : Op<WeftHost_Dialect, "host_omp_parallel"> {
   let arguments = (ins Variadic<AnyType>:$extra_operands,
                        BoolAttr:$has_num_threads, BoolAttr:$has_if_cond,
-                       BoolAttr:$release_hw_ctx);
+                       BoolAttr:$release_hw_ctx,
+                       OptionalAttr<UnitAttr>:$check_worker);
   let regions = (region AnyRegion:$body);
 }
 

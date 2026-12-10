@@ -86,7 +86,8 @@ static bool validContractPacking(Operation &dot, StringRef kind,
   if (impl.dtype == "f16")
     return inType == "f16" && (packCode == 0 || packCode == 1);
   if (impl.dtype == "bf16")
-    return inType == "bf16" && packCode == 4;
+    return inType == "bf16" &&
+           (impl.arrayElementThreshold ? packCode == 1 : packCode == 4);
   if (impl.dtype == "s8")
     return inType == "i8" && packCode == 4;
   return false;
@@ -135,6 +136,18 @@ static llvm::Error checkContractPreconditions(Operation &region,
         "VNNI dot4 requires K>0, K%4==0, N%tile_n==0, unit LHS K stride, and "
         "direct i32 accumulation");
   bool isBrgemm = impl.brgemm;
+  if (int64_t limit = impl.arrayElementThreshold) {
+    int64_t rows = g->routed ? impl.rows : std::min(g->m, impl.rows);
+    int64_t cols = std::min(g->n, impl.cols);
+    auto tileExtent = [](int64_t n) { return n > 0 && (n <= 16 || n % 16 == 0); };
+    if (!tileExtent(rows) || !tileExtent(cols) ||
+        (!g->routed && (kir::contractOffsets(dot) || g->m % rows)) ||
+        g->n % cols ||
+        rows * cols <= limit || g->k <= limit / std::min(rows, cols) ||
+        !cast<MemRefType>(dot.getOperand(1).getType()).getElementType().isBF16())
+      return llvm::createStringError(
+          "matrix engine requires complete array snapshots and aligned row, column and K extents");
+  }
   if (!isBrgemm && packCode == 4 &&
       (g->k <= 0 || g->n % impl.cols ||
        !cast<MemRefType>(dot.getOperand(1).getType()).getElementType().isBF16()))
@@ -547,9 +560,11 @@ void matrixTasks(Unit &u) {
     auto pack = cpu::packingFor(dot, kind, row[4], *caps);
     if (!pack.empty())
       op->setAttr("cpu.packing", b.getStringAttr(pack));
+    bool staticRoutedRows = false;
     if (row.size() == 6) {
       const auto &impl = caps->contracts[row[5]];
       op->setAttr("cpu.implementation", b.getStringAttr(impl.id));
+      staticRoutedRows = g->routed && impl.arrayElementThreshold > 0;
       if (impl.brgemm) {
         op->setAttr("cpu.brgemm", b.getStringAttr(impl.dtype));
         if (impl.dtype == "f32" && caps->brgemmKBlock > 0 && !pack.empty() &&
@@ -574,7 +589,9 @@ void matrixTasks(Unit &u) {
     op->setAttr(
         "cpu.panel_extents",
         b.getDenseI64ArrayAttr(
-            {rectangular && g->m > 0 ? fixedTile(g->m, row[0]) : -1, cols}));
+            {staticRoutedRows ? row[0]
+                              : rectangular && g->m > 0 ? fixedTile(g->m, row[0]) : -1,
+             cols}));
 
     auto element = [&](Value v) {
       return cast<ShapedType>(v.getType()).getElementType();
