@@ -6,50 +6,54 @@
 namespace CI_UNIT_NAMESPACE {
 void addHostMemoryRules(TerminalPrinter &p) {
   auto &rules = p.operations;
+  auto workspaceDecl = [](const LocalOpView &view, PrintContext &c) {
+    auto type = cHostScalarType(view.attrOfType<TypeAttr>("elem_type").getValue());
+    auto slot = std::to_string(view.attrOfType<IntegerAttr>("ws_slot").getInt());
+    c.line(type + " *" + view.result(0).str() + " = (" + type +
+           "*)intent_ws_acquire(" + slot + ", (size_t)(" +
+           view.operand(0).str() + ") * sizeof(" + type + "));");
+  };
   addEnterRule(p, HostAllocOp::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               std::string name = view.result(0).str();
-               auto place = view.attrOfType<StringAttr>("placement").getValue();
-               std::string cType = cHostScalarType(
-                   view.attrOfType<TypeAttr>("elem_type").getValue());
-               int64_t wsSlot =
-                   view.attrOfType<IntegerAttr>("ws_slot").getInt();
-               std::string count = view.operand(0).str();
-               if (place == "invocation") {
-                 c.line(cType + " *" + name + " = (" + cType +
-                        "*)malloc((size_t)(" + count + ") * sizeof(" + cType +
-                        "));");
-                 std::string cleanup;
-                 for (unsigned i = 1; i < view.numOperands(); ++i)
-                   cleanup += "free(" + view.operand(i).str() + "); ";
-                 c.line("if (!" + name + ") { " + cleanup + "return 2; }");
-               } else if (place == "stack") {
-                 std::string cntExpr = count;
-                 if (auto sc = view.attrOfType<IntegerAttr>("static_count"))
-                   cntExpr = std::to_string(sc.getInt());
-                 c.line("_Alignas(64) " + cType + " " + name + "[" + cntExpr +
-                        "];");
-               } else if (place == "tls") {
-                 c.line(cType + " *" + name + " = (" + cType +
-                        "*)intent_ws_acquire(" + std::to_string(wsSlot) +
-                        ", (size_t)(" + count + ") * sizeof(" + cType + "));");
-                 c.line("if (!" + name + ") { int32_t _ws_e = 0; __atomic_compare_exchange_n(&intent_status, &_ws_e, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }");
-               } else {
-                 std::string frees;
-                 auto cleanSlots =
-                     view.attrOfType<DenseI64ArrayAttr>("cleanup_slots");
-                 for (unsigned i = 1; i < view.numOperands(); ++i) {
-                   int64_t pSlot = cleanSlots ? cleanSlots[i - 1] : 3;
-                   frees += "intent_ws_release(" + std::to_string(pSlot) +
-                            ", " + view.operand(i).str() + ");";
-                 }
-                 c.line(cType + " *" + name + " = (" + cType +
-                        "*)intent_ws_acquire(" + std::to_string(wsSlot) +
-                        ", (size_t)(" + count + ") * sizeof(" + cType + "));");
-                 c.line("if (!" + name + ") { " + frees + "return 2; }");
-               }
-               return llvm::Error::success();
-             });
+               [workspaceDecl](const LocalOpView &view, PrintContext &c) {
+    workspaceDecl(view, c);
+    c.line("if (!" + view.result(0).str() +
+           ") { int32_t _ws_e = 0; __atomic_compare_exchange_n(&intent_status, &_ws_e, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }");
+    return llvm::Error::success();
+  });
+  addEnterRule(p, HostWorkspaceBufferOp::getOperationName(),
+               [workspaceDecl](const LocalOpView &view, PrintContext &c) {
+    std::string frees;
+    auto slots = view.attrOfType<DenseI64ArrayAttr>("cleanup_slots");
+    for (auto [i, slot] : llvm::enumerate(slots.asArrayRef()))
+      frees += "intent_ws_release(" + std::to_string(slot) + ", " +
+               view.operand(1 + i).str() + ");";
+    workspaceDecl(view, c);
+    c.line("if (!" + view.result(0).str() + ") { " + frees + "return 2; }");
+    return llvm::Error::success();
+  });
+  addEnterRule(p, HostStackBufferOp::getOperationName(),
+               [](const LocalOpView &view, PrintContext &c) {
+    auto type = cHostScalarType(view.attrOfType<TypeAttr>("elem_type").getValue());
+    auto align = std::to_string(view.attrOfType<IntegerAttr>("alignment").getInt());
+    auto count = view.operand(0).str();
+    if (auto n = view.attrOfType<IntegerAttr>("static_count"))
+      count = std::to_string(n.getInt());
+    c.line("_Alignas(" + align + ") " + type + " " + view.result(0).str() +
+           "[" + count + "];");
+    return llvm::Error::success();
+  });
+  addEnterRule(p, HostInvocationBufferOp::getOperationName(),
+               [](const LocalOpView &view, PrintContext &c) {
+    auto type = cHostScalarType(view.attrOfType<TypeAttr>("elem_type").getValue());
+    auto name = view.result(0).str();
+    c.line(type + " *" + name + " = (" + type + "*)malloc((size_t)(" +
+           view.operand(0).str() + ") * sizeof(" + type + "));");
+    std::string cleanup;
+    for (unsigned i = 1; i < view.numOperands(); ++i)
+      cleanup += "free(" + view.operand(i).str() + "); ";
+    c.line("if (!" + name + ") { " + cleanup + "return 2; }");
+    return llvm::Error::success();
+  });
 
   addEnterRule(p, HostLoadScalarOp::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {

@@ -51,7 +51,7 @@ TerminalPrinter mojoTerminalPrinter() {
 
   p.allowEnumStringAttr(MojoHostFn::getOperationName(), "quant_formats", {"mxfp4"});
   p.allowEnumStringAttr(MojoHostAlloc::getOperationName(), "placement",
-                        {"heap", "stack", "tls"});
+                        {"tls"});
   p.allowEnumStringAttr(MojoHostDecodeLhsSpanOp::getOperationName(),
                         "format", {"mxfp4"});
   p.allowEnumStringAttr(MojoHostDecodeRhsSpanOp::getOperationName(),

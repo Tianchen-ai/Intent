@@ -281,6 +281,25 @@ def HostAllocOp : Op<WeftHost_Dialect, "host_alloc"> {
   let results = (outs Index:$buf);
 }
 
+def HostStackBufferOp : Op<WeftHost_Dialect, "host_stack_buffer"> {
+  let arguments = (ins Index:$count, TypeAttr:$elem_type, I64Attr:$alignment,
+                       OptionalAttr<I64Attr>:$static_count);
+  let results = (outs Index:$buf);
+}
+
+def HostWorkspaceBufferOp : Op<WeftHost_Dialect, "host_workspace_buffer"> {
+  let arguments = (ins Index:$count, Variadic<Index>:$cleanup,
+                       TypeAttr:$elem_type, I64Attr:$ws_slot,
+                       DenseI64ArrayAttr:$cleanup_slots);
+  let results = (outs Index:$buf);
+}
+
+def HostInvocationBufferOp : Op<WeftHost_Dialect, "host_invocation_buffer"> {
+  let arguments = (ins Index:$count, Variadic<Index>:$cleanup,
+                       TypeAttr:$elem_type);
+  let results = (outs Index:$buf);
+}
+
 def HostIfOp : Op<WeftHost_Dialect, "host_if"> {
   let arguments = (ins I1:$cond);
   let regions = (region AnyRegion:$body);

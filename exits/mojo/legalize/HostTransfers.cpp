@@ -77,6 +77,31 @@ struct LowerHostElement : OpConversionPattern<MojoHostElemOp> {
     return success();
   }
 };
+struct LowerHostAllocation : OpConversionPattern<MojoHostAlloc> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(MojoHostAlloc op, OpAdaptor operands,
+                                ConversionPatternRewriter &rw) const override {
+    auto place = op.getPlacement();
+    auto loc = op.getLoc();
+    auto type = op.getBuf().getType();
+    auto elem = op.getElemTypeAttr();
+    if (place == "stack") {
+      rw.replaceOpWithNewOp<MojoHostStackBufferOp>(
+          op, type, operands.getCount(), elem, rw.getI64IntegerAttr(64));
+      return success();
+    }
+    if (place != "heap")
+      return rw.notifyMatchFailure(op, "unknown host allocation placement");
+    auto cleanup = operands.getCleanupPtrs();
+    auto slots = op.getCleanupSlotsAttr();
+    if (!slots)
+      slots = rw.getDenseI64ArrayAttr({});
+    rw.replaceOpWithNewOp<MojoHostWorkspaceBufferOp>(
+        op, type, operands.getCount(), cleanup, elem, op.getWsSlotAttr(), slots);
+    return success();
+  }
+};
 } // namespace
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
@@ -89,8 +114,14 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   pattern.kind = compilerinfra::PatternKind::Conversion;
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const compilerinfra::TargetProfile &) {
-    patterns.add<LowerHostSpan, LowerHostElement>(*types, patterns.getContext());
+    patterns.add<LowerHostSpan, LowerHostElement, LowerHostAllocation>(
+        *types, patterns.getContext());
   };
+  pattern.dynamicOps = {
+      {MojoHostAlloc::getOperationName().str(),
+       [](Operation *operation, const compilerinfra::TargetProfile &) {
+         return cast<MojoHostAlloc>(operation).getPlacement() == "tls";
+       }}};
   pattern.dependentDialects = [](DialectRegistry &r) {
     r.insert<RowMojoDialect>();
   };

@@ -78,7 +78,7 @@ TerminalPrinter weftTerminalPrinter() {
 
   p.allowEnumStringAttr(HostFnOp::getOperationName(), "quant_formats", {"mxfp4"});
   p.allowEnumStringAttr(HostAllocOp::getOperationName(), "placement",
-                        {"heap", "tls", "stack", "invocation"});
+                        {"tls"});
   p.allowEnumStringAttr(HostOmpForOp::getOperationName(), "schedule",
                         {"static", "dynamic"});
   p.allowEnumStringAttr(HostDecodeLhsSpanOp::getOperationName(),

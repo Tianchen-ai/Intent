@@ -159,6 +159,18 @@ def MojoHostAlloc : RowInst<"host_alloc"> {
                      OptionalAttr<DenseI64ArrayAttr>:$cleanup_slots);
   let results=(outs Index:$buf);
 }
+def MojoHostStackBufferOp : RowInst<"host_stack_buffer"> {
+  let arguments = (ins Index:$count, TypeAttr:$elem_type, I64Attr:$alignment);
+  let results = (outs Index:$buf);
+}
+
+def MojoHostWorkspaceBufferOp : RowInst<"host_workspace_buffer"> {
+  let arguments = (ins Index:$count, Variadic<Index>:$cleanup,
+                       TypeAttr:$elem_type, I64Attr:$ws_slot,
+                       DenseI64ArrayAttr:$cleanup_slots);
+  let results = (outs Index:$buf);
+}
+
 def MojoHostIf : RowInst<"host_if",[SingleBlock]> {
   let arguments=(ins I1:$cond);
   let regions=(region AnyRegion:$body);

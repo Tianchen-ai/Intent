@@ -78,6 +78,37 @@ struct LowerHostElement : OpConversionPattern<HostElemOp> {
     return success();
   }
 };
+struct LowerHostAllocation : OpConversionPattern<HostAllocOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(HostAllocOp op, OpAdaptor operands,
+                                ConversionPatternRewriter &rw) const override {
+    auto place = op.getPlacement();
+    auto loc = op.getLoc();
+    auto type = op.getBuf().getType();
+    auto elem = op.getElemTypeAttr();
+    if (place == "stack") {
+      rw.replaceOpWithNewOp<HostStackBufferOp>(
+          op, type, operands.getCount(), elem, rw.getI64IntegerAttr(64),
+          op.getStaticCountAttr());
+      return success();
+    }
+    if (place == "invocation") {
+      rw.replaceOpWithNewOp<HostInvocationBufferOp>(
+          op, type, operands.getCount(), operands.getCleanup(), elem);
+      return success();
+    }
+    if (place != "heap")
+      return rw.notifyMatchFailure(op, "unknown host allocation placement");
+    auto cleanup = operands.getCleanup();
+    auto slots = op.getCleanupSlotsAttr();
+    if (!slots)
+      slots = rw.getDenseI64ArrayAttr(SmallVector<int64_t>(cleanup.size(), 3));
+    rw.replaceOpWithNewOp<HostWorkspaceBufferOp>(
+        op, type, operands.getCount(), cleanup, elem, op.getWsSlotAttr(), slots);
+    return success();
+  }
+};
 } // namespace
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
@@ -90,8 +121,14 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   pattern.kind = compilerinfra::PatternKind::Conversion;
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const compilerinfra::TargetProfile &) {
-    patterns.add<LowerHostSpan, LowerHostElement>(*types, patterns.getContext());
+    patterns.add<LowerHostSpan, LowerHostElement, LowerHostAllocation>(
+        *types, patterns.getContext());
   };
+  pattern.dynamicOps = {
+      {HostAllocOp::getOperationName().str(),
+       [](Operation *operation, const compilerinfra::TargetProfile &) {
+         return cast<HostAllocOp>(operation).getPlacement() == "tls";
+       }}};
   pattern.dependentDialects = [](DialectRegistry &r) {
     r.insert<WeftHostDialect>();
   };
