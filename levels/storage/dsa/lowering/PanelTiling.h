@@ -65,6 +65,7 @@ struct PanelTiling {
   llvm::MapVector<Operation *, Strip> strips;
   llvm::DenseMap<Operation *, SmallVector<Footprint>> finiteSuffix;
   llvm::DenseMap<Value, Value> coordinates;
+  llvm::DenseSet<Value> translatedRows;
   Value cI64(int64_t n) {
     if (Value known = integers.lookup(n))
       return known;
@@ -214,6 +215,7 @@ struct PanelTiling {
   Strip *stripFor(Operation *site);
   std::optional<Tile> tile(Value v);
   bool varies(Value v, Strip *s, bool row);
+  bool isRowTranslation(Value v, Strip *s);
   Value at(Value v, Strip *s, Value r, Value j, Value f);
   Value expression(Operation *op, Strip *s, Value r, Value j, Value f);
   Tile destination(Operation *op, Strip *s);

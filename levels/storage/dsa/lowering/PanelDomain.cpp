@@ -172,11 +172,41 @@ struct IntervalSelect : OpRewritePattern<arith::SelectOp> {
     };
     t.b.setInsertionPoint(op);
     auto dst = t.destination(op, s);
-    Value whole;
+    Value whole, intersects;
     if (op->hasAttr("dsa.prefix_restricted")) {
       whole = t.b.create<arith::CmpIOp>(op.getLoc(), arith::CmpIPredicate::sle,
                                         t.add(s->start, t.cI64(t.S)),
                                         t.add(t.rowBase, t.cI64(1)));
+    } else if (llvm::all_of(bounds, [&](const auto &bound) {
+                 return !t.varies(bound.second, s, true) ||
+                        t.isRowTranslation(bound.second, s);
+               })) {
+      using P = arith::CmpIPredicate;
+      auto loc = op.getLoc();
+      auto cmp = [&](P pred, Value lhs, Value rhs) -> Value {
+        return t.b.create<arith::CmpIOp>(loc, pred, lhs, rhs);
+      };
+      auto both = [&](Value a, Value b) -> Value {
+        return t.b.create<arith::AndIOp>(loc, a, b);
+      };
+      Value first = s->start, last = t.add(first, t.cI64(t.S - 1));
+      Value ordered = t.cI1(true);
+      whole = intersects = t.cI1(true);
+      for (auto [pred, rhs] : bounds) {
+        Value low = t.toI64(t.at(rhs, s, t.cI64(0), t.cI64(0), t.cI64(0)));
+        Value high = low;
+        if (t.varies(rhs, s, true)) {
+          high = t.toI64(t.at(rhs, s, t.cI64(t.M - 1), t.cI64(0), t.cI64(0)));
+          // A signed wrap is the only way a translated row can decrease.
+          ordered = both(ordered, cmp(P::sle, low, high));
+        }
+        bool upper = pred == P::slt || pred == P::sle;
+        whole = both(whole, upper ? cmp(pred, last, low) : cmp(pred, first, high));
+        intersects = both(intersects,
+                          upper ? cmp(pred, first, high) : cmp(pred, last, low));
+      }
+      whole = both(ordered, whole);
+      intersects = t.b.create<arith::SelectOp>(loc, ordered, intersects, t.cI1(true));
     } else {
       // Bound producers may belong to this strip. A single uncovered row
       // is sufficient to select the bounded copy below.
@@ -212,17 +242,23 @@ struct IntervalSelect : OpRewritePattern<arith::SelectOp> {
         [&] {
           t.fillVec(dst.buffer, t.cI64(t.M * t.S), pad);
           t.fence(FenceScope::Compute);
-          t.forLoop(t.cI64(0), t.cI64(t.M), t.cI64(1), [&](Value row) {
-            auto [lo, hi] = limits(row);
-            lo = t.max(s->start, lo);
-            hi = t.min(t.add(s->start, t.cI64(t.S)), hi);
-            t.ifThen(t.lt(lo, hi), [&] {
-              auto at = t.add(t.mul(row, t.cI64(t.S)), t.sub(lo, s->start));
-              t.transfer(t.offset(dst.buffer, at), t.offset(src->buffer, at),
-                         t.sub(hi, lo));
+          auto copy = [&] {
+            t.forLoop(t.cI64(0), t.cI64(t.M), t.cI64(1), [&](Value row) {
+              auto [lo, hi] = limits(row);
+              lo = t.max(s->start, lo);
+              hi = t.min(t.add(s->start, t.cI64(t.S)), hi);
+              t.ifThen(t.lt(lo, hi), [&] {
+                auto at = t.add(t.mul(row, t.cI64(t.S)), t.sub(lo, s->start));
+                t.transfer(t.offset(dst.buffer, at), t.offset(src->buffer, at),
+                           t.sub(hi, lo));
+              });
             });
-          });
-          t.fence(FenceScope::Transfer);
+            t.fence(FenceScope::Transfer);
+          };
+          if (intersects)
+            t.ifThen(intersects, copy);
+          else
+            copy();
         });
     t.publish(op, dst, rw);
     return success();

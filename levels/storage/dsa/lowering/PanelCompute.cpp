@@ -60,6 +60,19 @@ bool PanelTiling::varies(Value v, Strip *s, bool row) {
   getUsedValuesDefinedAbove(def->getRegions(), uses);
   return llvm::any_of(uses, [&](Value u) { return varies(u, s, row); });
 }
+
+// Preserve this relation when a coordinate expression is placed in NRAM
+// and its original producer is replaced by a local view.
+bool PanelTiling::isRowTranslation(Value v, Strip *s) {
+  if (v == rowArg || translatedRows.contains(v))
+    return true;
+  if (auto add = v.getDefiningOp<arith::AddIOp>())
+    return (!varies(add.getRhs(), s, true) && isRowTranslation(add.getLhs(), s)) ||
+           (!varies(add.getLhs(), s, true) && isRowTranslation(add.getRhs(), s));
+  if (auto sub = v.getDefiningOp<arith::SubIOp>())
+    return !varies(sub.getRhs(), s, true) && isRowTranslation(sub.getLhs(), s);
+  return false;
+}
 Value PanelTiling::expression(Operation *op, Strip *s, Value r, Value j,
                               Value f) {
   if (auto splat = dyn_cast<OrderedLaneSplat>(op))
@@ -100,6 +113,9 @@ void PanelTiling::publish(Operation *op, Tile t, PatternRewriter &rw) {
   auto value = b.create<UnrealizedConversionCastOp>(
       op->getLoc(), op->getResultTypes(), t.buffer);
   buffers[value.getResult(0)] = t;
+  if (t.owner && !t.token && op->getResult(0).getType().isIndex() &&
+      isRowTranslation(op->getResult(0), stripFor(op)))
+    translatedRows.insert(value.getResult(0));
   rw.replaceOp(op, value.getResults());
 }
 
