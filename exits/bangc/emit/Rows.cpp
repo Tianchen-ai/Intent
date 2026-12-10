@@ -34,6 +34,10 @@ void loadRuntimeSources(TerminalPrinter &p) {
       {"exits/bangc::quant-lut-init", "runtime/bangc/kernels/quant.mlu"},
       {"exits/bangc::quant-e8m0-guard", "runtime/bangc/kernels/quant.mlu"},
       {"exits/bangc::quant-block-scaled", "runtime/bangc/kernels/quant.mlu"},
+      {"exits/bangc::q8k-panel", "runtime/bangc/kernels/record.mlu"},
+      {"exits/bangc::q8k-scalar", "runtime/bangc/kernels/record.mlu"},
+      {"exits/bangc::q4k-panel", "runtime/bangc/kernels/record.mlu"},
+      {"exits/bangc::q4k-scalar", "runtime/bangc/kernels/record.mlu"},
       {"exits/bangc::nram-transpose", "runtime/bangc/kernels/transpose.mlu"},
       {"exits/bangc::bf16-tile-convert", "runtime/bangc/kernels/bf16.mlu"},
       {"exits/bangc::bf16-tile-product", "runtime/bangc/kernels/bf16.mlu"},
@@ -145,6 +149,16 @@ TerminalPrinter rowPrinter() {
       PrintRule::format("row_log($0, $1, $2, (int)($3), (int)($4));");
   rules.rule<QuantInitLutOp>() = PrintRule::format(
       "quant_init_byte_lut_f16($0, $1, $2, $3, $4, $5);");
+  rules.rule<Q8KEncodeOp>() = PrintRule::format(
+      "float $r0 = encode_q8k_panel($0, $1, $2, $3);");
+  rules.rule<Q8KEncodeScalarOp>() = PrintRule::format(
+      "float $r0 = encode_q8k_scalar($0, $1, $2, $3);");
+  rules.rule<Q4KDotOp>() = PrintRule::format(
+      "packed_nibble_dot($0, (const unsigned char *)$1, $2, $3, $4, $5, "
+      "(int)$6, $7, $8, $9, $10, $11, $12, $13, $14);");
+  rules.rule<Q4KDotScalarOp>() = PrintRule::format(
+      "scalar_nibble_dot($0, (const unsigned char *)$1, $2, $3, $4, $5, "
+      "(int)$6, $7, $8, $9, $10, $11, $12, $13, $14);");
   rules.rule<QuantE8m0GuardOp>() = PrintRule::format(
       "unsigned char $r0 = quant_e8m0_panel_ok((const unsigned char *)$0, "
       "(int)($1), (const unsigned char *)$2, (int)($3), (short *)$4, $5, $6);");

@@ -442,6 +442,28 @@ def VecBitSelectOp : BangcOp<"vec_bitselect",
                        VectorOperandsAttr:$mode);
 }
 
+class Q8KEncode<string mnemonic> : BangcOp<mnemonic> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$input,
+                       Arg<AnyMemRef, "", [MemWrite]>:$codes,
+                       Arg<AnyMemRef, "", [MemWrite]>:$sums,
+                       Arg<AnyMemRef, "", [MemWrite]>:$scratch);
+  let results = (outs F32:$scale);
+}
+def Q8KEncodeOp : Q8KEncode<"encode_q8k_panel">;
+def Q8KEncodeScalarOp : Q8KEncode<"encode_q8k_scalar">;
+class Q4KDot<string mnemonic> : BangcOp<mnemonic> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$accumulator,
+                       Arg<AnyMemRef, "", [MemRead]>:$records,
+                       Arg<AnyMemRef, "", [MemRead]>:$codes,
+                       Arg<AnyMemRef, "", [MemRead]>:$sums,
+                       Arg<AnyMemRef, "", [MemWrite]>:$scratch, F32:$scale,
+                       I64:$rows, I32:$pitch, I32:$packed, I32:$factors,
+                       I32:$d, I32:$dmin, I32:$half_groups, I32:$scale_bits,
+                       I32:$nibble_bits);
+}
+def Q4KDotOp : Q4KDot<"q4k_panel_dot">;
+def Q4KDotScalarOp : Q4KDot<"q4k_scalar_dot">;
+
 def QuantInitLutOp : BangcOp<"quant_init_lut",
                              [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$lut, I32:$value_code, I32:$pack_bits,

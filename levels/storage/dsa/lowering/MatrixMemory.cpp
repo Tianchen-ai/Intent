@@ -2,6 +2,7 @@
 #include "intentdsl/levels/storage/dsa/ir/ScaledPanels.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/algorithm/kir/ir/PanelMap.h"
+#include "intentdsl/levels/algorithm/kir/ir/StorageLayout.h"
 using namespace mlir;
 namespace intentdsl::dsa {
 LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
@@ -23,6 +24,16 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
   Type f32 = b.getF32Type(), half = b.getF16Type();
   auto i32 = b.getI32Type(), i8 = b.getI8Type();
   auto kind = p.dot.getName().stripDialect();
+  if (kind == "q4k_dot") {
+    b.privateBuffer("accumulators", f32, m);
+    b.privateBuffer("records", i8, m * kir::Q4KRecord::bytes);
+    b.privateBuffer("activation", f32, kir::Q8KRecord::elements);
+    b.privateBuffer("codes", i32, kir::Q8KRecord::elements);
+    b.privateBuffer("group_sums", i32, 32);
+    // The reusable scratch arrays in packed_nibble_dot.
+    b.privateBuffer("record_scratch", i32, 512 + 3 * 2048 + 256 + 3 * 64);
+    return success();
+  }
   bool quant = kind == "quant_contract", sparse = kind == "sparse_matrix",
        mx = kind == "scaled_contract", window = kind == "window_contract";
   bool intDot = !quant && !sparse && !mx && elem.isInteger(8);

@@ -39,7 +39,8 @@ int64_t MatrixStorage::privateBytes(int64_t rows, int64_t columns,
       256 + 4 * (rows * depth + 2 * depth * columns + 2 * rows * columns) +
       2 * 292 +
       (computation == "window_contract" ? 4 * depth * (columns + 3) : 0) +
-      (computation == "quant_contract" ? 98304 : 0);
+      (computation == "quant_contract" ? 98304 : 0) +
+      (computation == "q4k_dot" ? 32768 : 0);
   return bound;
 }
 void MatrixStorage::restrictTiles(block::MatrixTarget &target,

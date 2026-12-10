@@ -1,4 +1,124 @@
+__mlu_func__ float q8k_extreme(const float *input) {
+  float largest = 0.0f, selected = 0.0f;
+  for (int j = 0; j < 256; ++j) {
+    float magnitude = __builtin_fabsf(input[j]);
+    if (magnitude != magnitude)
+      return 0.0f;
+    if (magnitude > largest) {
+      largest = magnitude;
+      selected = input[j];
+    }
+  }
+  return selected;
+}
+
+__mlu_func__ void q8k_group_sums(const int *codes, int *sums) {
+  for (int j = 0; j < 8; ++j) {
+    int sum = 0;
+    for (int k = 0; k < 32; ++k)
+      sum += codes[j * 32 + k];
+    sums[j] = sum;
+  }
+}
+
+__mlu_func__ float encode_q8k_scalar(const float *input, int *codes, int *sums,
+                                      int *scratch) {
+  float extreme = q8k_extreme(input);
+  float inv = extreme != 0.0f ? -127.0f / extreme : 0.0f;
+  for (int j = 0; j < 256; ++j) {
+    float v = input[j] * inv;
+    int code = 0;
+    if (v <= -128.0f)
+      code = -128;
+    else if (v >= 127.0f)
+      code = 127;
+    else if (v == v) {
+      code = (int)v;
+      float fraction = v - (float)code;
+      if (fraction > 0.5f || (fraction == 0.5f && (code & 1)))
+        ++code;
+      if (fraction < -0.5f || (fraction == -0.5f && (code & 1)))
+        --code;
+    }
+    codes[j] = code;
+  }
+  q8k_group_sums(codes, sums);
+  return extreme != 0.0f ? 1.0f / inv : 0.0f;
+}
+
+// CNCC bang_device_functions_decls.h declares NRAM float-to-i32 conversion
+// with nearest-even rounding. A finite normal multiplier maps the selected
+// maximum to at most 127 after rounding, so the integer codes need no clamp.
+__mlu_func__ float encode_q8k_panel(const float *input, int *codes, int *sums,
+                                     int *scratch) {
+  float extreme = q8k_extreme(input);
+  float inv = extreme != 0.0f ? -127.0f / extreme : 0.0f;
+  float magnitude = __builtin_fabsf(inv);
+  if (!(magnitude >= 0x1p-126f && magnitude <= 0x1.fffffep127f))
+    return encode_q8k_scalar(input, codes, sums, scratch);
+  float *scaled = (float *)scratch;
+  __bang_mul_scalar(scaled, input, inv, 256);
+  __bang_float2int32_rn(codes, scaled, 256, 0);
+  __sync_compute();
+  q8k_group_sums(codes, sums);
+  return 1.0f / inv;
+}
+
+__mlu_func__ int q4k_factor(const unsigned char *f, int j, int halfGroups,
+                            int scaleBits, int fieldBits, bool minimum) {
+  int slot = j % halfGroups;
+  int low = f[slot + (minimum ? halfGroups : 0)];
+  if (j < halfGroups)
+    return low & ((1 << scaleBits) - 1);
+  int packed = f[slot + 2 * halfGroups];
+  int upper = (packed >> (minimum ? fieldBits : 0)) & ((1 << fieldBits) - 1);
+  return upper | ((low >> scaleBits) << fieldBits);
+}
+
+__mlu_func__ float q4k_half(const unsigned char *record, int offset) {
+  union {
+    unsigned short bits;
+    half value;
+  } decoded;
+  decoded.bits = record[offset] | ((unsigned)record[offset + 1] << 8);
+  return (float)decoded.value;
+}
+
+__mlu_func__ void q4k_accumulate(float *acc, const unsigned char *record,
+                                float scale, int d, int dmin, int sum, int correction) {
+  volatile float gain = q4k_half(record, d) * (float)sum;
+  volatile float bias = q4k_half(record, dmin) * (float)correction;
+  volatile float term = scale * (gain - bias);
+  *acc += term;
+}
+
+__mlu_func__ void scalar_nibble_dot(float *acc, const unsigned char *records,
+                                    const int *q, const int *groupSums,
+                                    int *workspace, float scale, int rows,
+                                    int pitch, int packed, int factors, int d,
+                                    int dmin, int halfGroups, int scaleBits,
+                                    int fieldBits) {
+  int mask = (1 << fieldBits) - 1;
+  for (int r = 0; r < rows; ++r) {
+    const unsigned char *record = records + r * pitch;
+    const unsigned char *f = record + factors;
+    int sum = 0, correction = 0;
+    for (int j = 0; j < 2 * halfGroups; ++j) {
+      int product = 0, shift = (j & 1) * fieldBits;
+      for (int k = 0; k < 32; ++k) {
+        int code = (record[packed + (j / 2) * 32 + k] >> shift) & mask;
+        product += code * q[j * 32 + k];
+      }
+      sum += q4k_factor(f, j, halfGroups, scaleBits, fieldBits, false) * product;
+      correction += q4k_factor(f, j, halfGroups, scaleBits, fieldBits, true) *
+                    groupSums[j];
+    }
+    q4k_accumulate(acc + r, record, scale, d, dmin, sum, correction);
+  }
+}
+
 // Integer subproducts (32 * 15 * 128) are exactly representable in f32.
+// The BANG SDK declares cycle_mul, transpose and sumpool over NRAM f32.
 __mlu_func__ void packed_nibble_dot(float *acc, const unsigned char *records,
                                     const int *q, const int *groupSums,
                                     int *workspace, float scale, int rows,
@@ -13,7 +133,7 @@ __mlu_func__ void packed_nibble_dot(float *acc, const unsigned char *records,
   __bang_write_value(sum, 64, 0);
   __bang_write_value(cor, 64, 0);
   __bang_int322float(qa, q, halfGroups * 2 * 32, 0);
-  int mask = (1 << fieldBits) - 1, scaleMask = (1 << scaleBits) - 1;
+  int mask = (1 << fieldBits) - 1;
   for (int j = 0; j < 2 * halfGroups; ++j) {
     int shift = (j & 1) * fieldBits;
     if (!(j & 1)) {
@@ -26,31 +146,16 @@ __mlu_func__ void packed_nibble_dot(float *acc, const unsigned char *records,
     __bang_cycle_mul(a, a, qa + j * 32, 2048, 32);
     __bang_transpose(tr, a, 64, 32);
     __bang_sumpool(sub, tr, 64, 32, 1, 32, 1, 1, 1);
+    __sync_compute();
     for (int r = 0; r < rows; ++r) {
       const unsigned char *f =
           (const unsigned char *)records + r * pitch + factors;
-      int slot = j % halfGroups, l = f[slot], h = f[slot + halfGroups],
-          p = f[slot + 2 * halfGroups];
-      int sc = j < halfGroups ? (l & scaleMask)
-                              : ((p & mask) | ((l >> scaleBits) << fieldBits));
-      int mn = j < halfGroups
-                   ? (h & scaleMask)
-                   : ((p >> fieldBits) | ((h >> scaleBits) << fieldBits));
+      int sc = q4k_factor(f, j, halfGroups, scaleBits, fieldBits, false);
+      int mn = q4k_factor(f, j, halfGroups, scaleBits, fieldBits, true);
       sum[r] += sc * (int)sub[r];
       cor[r] += mn * groupSums[j];
     }
   }
-  for (int r = 0; r < rows; ++r) {
-    const unsigned char *v = (const unsigned char *)records + r * pitch;
-    union {
-      unsigned short bits;
-      half value;
-    } hi, lo;
-    hi.bits = v[d] | ((unsigned)v[d + 1] << 8);
-    lo.bits = v[dmin] | ((unsigned)v[dmin + 1] << 8);
-    volatile float gain = (float)hi.value * (float)sum[r],
-                   bias = (float)lo.value * (float)cor[r];
-    volatile float scaled = scale * (gain - bias);
-    acc[r] += scaled;
-  }
+  for (int r = 0; r < rows; ++r)
+    q4k_accumulate(acc + r, records + r * pitch, scale, d, dmin, sum[r], cor[r]);
 }

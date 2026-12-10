@@ -330,10 +330,91 @@ void accumulateSparsePanels(PlacedMatrix &s, block::MatrixAccess &p,
 }
 } // namespace
 
+static LogicalResult materializeQ4K(block::MatrixAccess &p, MatrixSetup setup,
+                                    RewriterBase &b) {
+  auto dot = cast<iblock::MatrixRecordDot>(p.dot);
+  auto encode = dot.getActivation().getDefiningOp<iblock::MatrixQ8Encode>();
+  auto q4 = cast<kir::Q4KType>(dot->getAttrOfType<TypeAttr>("kir.storage")
+                                  .getValue()).getLayout();
+  auto q8 = cast<kir::Q8KType>(encode->getAttrOfType<TypeAttr>("kir.storage")
+                                  .getValue()).getLayout();
+  auto loc = dot.getLoc();
+  auto layout = p.fn->getAttrOfType<DictionaryAttr>("dsa.storage_layout");
+  b.setInsertionPoint(&p.domain);
+  auto launch = b.create<MatrixLaunchOp>(
+      loc, p.tile, p.shape, layout.getAs<IntegerAttr>("launch_tiles"),
+      setup.getParticipantsAttr(), setup.getScratchBytesAttr(),
+      b.getStringAttr(kir::getDenormalFpMath(&p.dot)), UnitAttr{});
+  b.createBlock(&launch.getBody());
+  matrix::PlacedMatrix s{b, p.fn, loc, launch.getBody().front()};
+  Value weights = dot.getWeights(), input = encode.getValues();
+  Value acc = s.buffer("accumulators"), records = s.buffer("records");
+  Value activation = s.buffer("activation"), codes = s.buffer("codes");
+  Value sums = s.buffer("group_sums"), work = s.buffer("record_scratch");
+  auto i64 = b.getI64Type();
+  auto workers = b.create<ParticipantRangeOp>(loc, i64, i64, i64, false);
+  Value zero = s.number(0), one = s.number(1), panel = s.number(p.tile[0]);
+  Value groups = s.number(p.shape[2] / q4.elements);
+  auto i32 = [&](int n) -> Value { return b.create<arith::ConstantIntOp>(loc, n, 32); };
+  Value out = p.domain.getOperand(0);
+  auto readPanel = [&](Value dest, Value source, ValueRange coord, Value rows,
+                       int64_t width, int64_t rowAxis) {
+    auto stride = s.strides(source);
+    auto ptr = s.address(source, coord, stride);
+    if (stride.back() == 1) {
+      s.transfer(dest, ptr, s.number(width), width, stride[rowAxis], rows);
+      return;
+    }
+    auto type = cast<MemRefType>(source.getType()).getElementType();
+    s.loop(zero, rows, one, [&](Value r) {
+      auto src = s.address(ptr, r, {stride[rowAxis]});
+      auto dst = s.address(dest, r, {width});
+      s.loop(zero, s.number(width), one, [&](Value i) {
+        Value at = s.mul(i, s.number(stride.back()));
+        Value value = b.create<LoadElementOp>(loc, type, src, at);
+        b.create<StoreElementOp>(loc, dst, i, value);
+      });
+    });
+  };
+  s.loop(workers.getId(), workers.getLimit(), workers.getStride(), [&](Value job) {
+    Value row = s.mul(job, panel);
+    Value left = b.create<arith::SubIOp>(loc, s.number(p.shape[0]), row);
+    Value rows = p.shape[0] % p.tile[0]
+        ? Value(b.create<arith::MinSIOp>(loc, panel, left)) : panel;
+    auto init = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0));
+    b.create<LocalFillOp>(loc, acc, panel, init);
+    s.fence(FenceScope::Compute);
+    s.loop(zero, groups, one, [&](Value g) {
+      readPanel(activation, input, {g, zero}, one, q8.elements, 0);
+      // The vector codec reads a complete panel, including inactive rows.
+      if (p.shape[0] % p.tile[0]) {
+        b.create<LocalFillOp>(loc, records, s.number(p.tile[0] * q4.bytes),
+                              b.create<arith::ConstantIntOp>(loc, 0, 8));
+        s.fence(FenceScope::Compute);
+      }
+      readPanel(records, weights, {row, g, zero}, rows, q4.bytes, 0);
+      s.fence(FenceScope::All);
+      Value scale = b.create<EncodeQ8KPanelOp>(
+          loc, b.getF32Type(), activation, codes, sums, work);
+      b.create<Q4KPanelDotOp>(loc, acc, records, codes, sums, work, scale, rows,
+          i32(q4.bytes), i32(q4.packed), i32(q4.factors), i32(q4.d),
+          i32(q4.dmin), i32(q4.halfGroups), i32(q4.scaleBits), i32(q4.nibbleBits));
+    });
+    if (isa<iblock::MatrixPublish>(p.fold.getNextNode()) && p.stride(out, 0) == 1)
+      b.create<TransferOp>(loc, s.address(out, row, s.strides(out)), acc, rows, false);
+    else
+      matrix::publishScalarTile(s, p, acc, out, zero, row, zero, rows, one, 1);
+  });
+  b.eraseOp(&p.domain);
+  return success();
+}
+
 LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
      const MatrixStorage &storage, RewriterBase &b) {
   using namespace matrix;
   auto setup = dyn_cast<MatrixSetup>(p.fold.getRegion(0).front().front());
+  if (setup && isa<iblock::MatrixRecordDot>(&p.dot))
+    return materializeQ4K(p, setup, b);
   if (setup && isa<iblock::MatrixQuantContract>(&p.dot))
     return materializeMxfp4(p, setup, storage, b);
   if (setup && isa<iblock::MatrixWindowContract>(&p.dot))

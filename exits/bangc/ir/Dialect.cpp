@@ -928,6 +928,10 @@ void BangcSrcDialect::initialize() {
   VecCmpMaskOp::attachInterface<I32AccContract<VecCmpMaskOp>>(*ctx);
   VecBitSelectOp::attachInterface<I32AccContract<VecBitSelectOp>>(*ctx);
   QuantInitLutOp::attachInterface<I32AccContract<QuantInitLutOp>>(*ctx);
+  Q8KEncodeOp::attachInterface<I32AccContract<Q8KEncodeOp>>(*ctx);
+  Q8KEncodeScalarOp::attachInterface<I32AccContract<Q8KEncodeScalarOp>>(*ctx);
+  Q4KDotOp::attachInterface<I32AccContract<Q4KDotOp>>(*ctx);
+  Q4KDotScalarOp::attachInterface<I32AccContract<Q4KDotScalarOp>>(*ctx);
   QuantE8m0GuardOp::attachInterface<I16AccContract<QuantE8m0GuardOp>>(*ctx);
   QuantDecodeBlockScaledOp::attachInterface<
       F32AccContract<QuantDecodeBlockScaledOp>>(*ctx);

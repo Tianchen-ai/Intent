@@ -1,5 +1,6 @@
 #include "Rows.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
+#include "intentdsl/levels/algorithm/kir/ir/StorageLayout.h"
 #include "intentdsl/levels/storage/dsa/Dialect.h.inc"
 #include "intentdsl/levels/storage/dsa/ir/Mxfp4.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -20,11 +21,11 @@ using intentdsl::dsa::E8M0PanelRangeOp;
 using intentdsl::dsa::Mxfp4LutOp;
 
 namespace {
-template <typename Op, typename Native, bool Padded = false>
+template <typename Op, typename Native, bool Specialized = false>
 struct NativeCodec : OpConversionPattern<Op> {
   NativeCodec(TypeConverter &converter, MLIRContext *context,
               const TargetProfile &profile, StringRef implementation)
-      : OpConversionPattern<Op>(converter, context, Padded ? 3 : 2), profile(profile),
+      : OpConversionPattern<Op>(converter, context, Specialized ? 3 : 2), profile(profile),
         implementation(implementation) {}
 
   LogicalResult matchAndRewrite(Op op, typename Op::Adaptor args,
@@ -41,10 +42,10 @@ struct NativeCodec : OpConversionPattern<Op> {
       operands = {args.getLut(), i32(1), i32(4), i32(0),
                   args.getLowShift(), args.getHighShift()};
     } else if constexpr (std::is_same_v<Op, DecodeMxfp4PanelOp>) {
-      if (static_cast<bool>(args.getDenseOutput()) != Padded)
-        return b.notifyMatchFailure(op, Padded ? "requires a dense staging buffer"
+      if (static_cast<bool>(args.getDenseOutput()) != Specialized)
+        return b.notifyMatchFailure(op, Specialized ? "requires a dense staging buffer"
                                                : "destination rows require padding");
-      if constexpr (Padded) {
+      if constexpr (Specialized) {
         auto rowCount = getConstantIntValue(op.getRows());
         auto groups = getConstantIntValue(op.getGroups());
         auto lanes = getConstantIntValue(op.getLanes());
@@ -64,12 +65,19 @@ struct NativeCodec : OpConversionPattern<Op> {
       Value layout = op.getColumnRecords()
           ? Value(b.create<arith::SelectOp>(loc, args.getGroupScales(), i32(2), i32(1)))
           : i32(0);
-      Value output = Padded ? args.getDenseOutput() : args.getOutput();
+      Value output = Specialized ? args.getDenseOutput() : args.getOutput();
       operands = {output, args.getPacked(), args.getScales(), args.getLut(),
                   args.getIndices(), args.getScaleScratch(), args.getTranspose(),
                   args.getLive(), args.getRows(), args.getGroups(), args.getLanes(),
                   args.getScaleBias(), layout};
     } else {
+      if constexpr (Specialized && std::is_same_v<Op, intentdsl::dsa::Q4KPanelDotOp>) {
+        constexpr int64_t bytes = intentdsl::kir::Q4KRecord::bytes;
+        auto records = cast<MemRefType>(args.getRecords().getType());
+        if (!records.hasStaticShape() || records.getNumElements() < 64 * bytes ||
+            getConstantIntValue(args.getPitch()) != bytes)
+          return b.notifyMatchFailure(op, "requires a padded 64-row Q4_K panel");
+      }
       llvm::append_range(operands, args.getOperands());
     }
     OperationState state(loc, Native::getOperationName());
@@ -78,7 +86,7 @@ struct NativeCodec : OpConversionPattern<Op> {
     state.addAttribute("ci.implementation", b.getStringAttr(implementation));
     auto *native = b.create(state);
     bindPatternRuntimeSource(b, *op, profile, implementation);
-    if constexpr (Padded) {
+    if constexpr (Specialized && std::is_same_v<Op, DecodeMxfp4PanelOp>) {
       auto count = [&](int64_t n) -> Value {
         return b.create<arith::ConstantIntOp>(loc, n, 64);
       };
@@ -174,6 +182,32 @@ struct ScalarLut : OpConversionPattern<Mxfp4LutOp> {
 } // namespace
 
 void quantizedPanelPatterns(Unit &u, DialectGate &gate) {
+  using intentdsl::dsa::EncodeQ8KPanelOp;
+  using intentdsl::dsa::Q4KPanelDotOp;
+  for (auto root : {EncodeQ8KPanelOp::getOperationName(), Q4KPanelDotOp::getOperationName()})
+    gate.illegalOps.insert(root.str());
+  for (bool vector : {true, false}) {
+    PatternContribution record;
+    record.name = vector ? "packed-record-vector" : "packed-record-scalar";
+    record.at = "bangc@callable";
+    record.kind = PatternKind::Conversion;
+    record.populate = [vector](RewritePatternSet &patterns, TypeConverter *tc,
+                               const TargetProfile &target) {
+      auto *ctx = patterns.getContext();
+      if (vector) {
+        patterns.add<NativeCodec<EncodeQ8KPanelOp, Q8KEncodeOp, true>>(
+            *tc, ctx, target, "exits/bangc::q8k-panel");
+        patterns.add<NativeCodec<Q4KPanelDotOp, Q4KDotOp, true>>(
+            *tc, ctx, target, "exits/bangc::q4k-panel");
+      } else {
+        patterns.add<NativeCodec<EncodeQ8KPanelOp, Q8KEncodeScalarOp>>(
+            *tc, ctx, target, "exits/bangc::q8k-scalar");
+        patterns.add<NativeCodec<Q4KPanelDotOp, Q4KDotScalarOp>>(
+            *tc, ctx, target, "exits/bangc::q4k-scalar");
+      }
+    };
+    u.patterns.push_back({std::move(record), COMPILERINFRA_SOURCE});
+  }
   std::vector<std::string> roots{Mxfp4LutOp::getOperationName().str(),
       E8M0PanelRangeOp::getOperationName().str(), DecodeMxfp4PanelOp::getOperationName().str()};
   gate.illegalOps.insert(roots.begin(), roots.end());

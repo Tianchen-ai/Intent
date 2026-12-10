@@ -159,6 +159,19 @@ def MatrixLaunchOp : Inst<"matrix_launch",
 
 def ParticipantRangeOp : Inst<"participant_range",
     (ins BoolAttr:$dispatch_subset), (outs I64:$id, I64:$limit, I64:$stride), [Pure]>;
+def EncodeQ8KPanelOp : Inst<"encode_q8k_panel",
+    (ins Arg<AnyMemRef, "", [MemRead]>:$input,
+         Arg<AnyMemRef, "", [MemWrite]>:$codes,
+         Arg<AnyMemRef, "", [MemWrite]>:$sums,
+         Arg<AnyMemRef, "", [MemWrite]>:$scratch), (outs F32:$scale)>;
+def Q4KPanelDotOp : Inst<"q4k_panel_dot",
+    (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$accumulator,
+         Arg<AnyMemRef, "", [MemRead]>:$records,
+         Arg<AnyMemRef, "", [MemRead]>:$codes,
+         Arg<AnyMemRef, "", [MemRead]>:$sums,
+         Arg<AnyMemRef, "", [MemWrite]>:$scratch, F32:$scale, I64:$rows,
+         I32:$pitch, I32:$packed, I32:$factors, I32:$d, I32:$dmin,
+         I32:$half_groups, I32:$scale_bits, I32:$nibble_bits), (outs)>;
 def ClusterRangeOp : Inst<"cluster_range", (ins),
     (outs I64:$id, I64:$limit, I64:$stride, I64:$core, I1:$memory_core), [Pure]>;
 

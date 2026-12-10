@@ -569,6 +569,32 @@ void rowContracts(Unit &unit) {
                        lut.getElementType().isInteger(32));
       });
 
+  auto privatePrefix = [](Operation *op, unsigned count) {
+    return success(llvm::all_of(op->getOperands().take_front(count),
+                               [](Value value) { return isSpace(value, 1); }));
+  };
+  for (bool vector : {true, false}) {
+    add(vector ? "q8k-panel" : "q8k-scalar",
+        vector ? "encode_q8k_panel" : "encode_q8k_scalar",
+        vector ? "encode_q8k_panel" : "encode_q8k_scalar", "record.mlu",
+        "f32 activation, i32 codes and subgroup sums, scratch",
+        "private 256-element activation", "i32", "writes codes and sums",
+        "first maximum magnitude, nearest-even codes and exact sums",
+        makeTyped(4, 4, 1, {STK::F32, STK::I32}, {STK::F32},
+                  {STK::I32}, EffectMask::ReadWrite, 64, 1),
+        [=](Operation *op) { return privatePrefix(op, 4); });
+    add(vector ? "q4k-panel" : "q4k-scalar",
+        vector ? "q4k_panel_dot" : "q4k_scalar_dot",
+        vector ? "packed_nibble_dot" : "scalar_nibble_dot", "record.mlu",
+        "Q4_K record panel and Q8_K codes and sums",
+        "private pitched rows and 32-element subgroups", "i32",
+        "updates live f32 accumulators and private scratch",
+        "exact integer dot products and min correction, ordered f32 updates",
+        makeTyped(15, 15, 0, {STK::F32, STK::I8, STK::I32, STK::I64}, {},
+                  {STK::I32}, EffectMask::ReadWrite, 64, 1),
+        [=](Operation *op) { return privatePrefix(op, 5); });
+  }
+
   add("quant-e8m0-guard", "quant_e8m0_ok", "quant_e8m0_panel_ok", "quant.mlu",
       "two NRAM u8 E8M0 scale panels and NRAM scratch",
       "contiguous NRAM u8 scale panels", "i16",
