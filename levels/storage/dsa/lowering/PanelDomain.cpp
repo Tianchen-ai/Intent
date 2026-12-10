@@ -178,25 +178,30 @@ struct IntervalSelect : OpRewritePattern<arith::SelectOp> {
                                         t.add(s->start, t.cI64(t.S)),
                                         t.add(t.rowBase, t.cI64(1)));
     } else {
-      // Bound producers may belong to this strip. Keep the test here; LICM
-      // can move independent pure bound computations out of the SCF loop.
-      auto all = t.forLoopCarry(
-          t.cI64(0), t.cI64(t.M), t.cI64(1), t.cI1(true),
-          [&](Value r, ValueRange iter) {
-            auto [lo, hi] = limits(r);
-            auto cmp = [&](Value a, Value b) {
-              return t.b.create<arith::CmpIOp>(op.getLoc(),
-                                               arith::CmpIPredicate::sle, a, b);
-            };
-            Value ok = t.b.create<arith::AndIOp>(
-                op.getLoc(), cmp(lo, s->start),
-                cmp(t.add(s->start, t.cI64(t.S)), hi));
-            t.b.create<scf::YieldOp>(
-                op.getLoc(),
-                t.b.create<arith::AndIOp>(op.getLoc(), ok, iter.front())
-                    .getResult());
-          });
-      whole = all.getResult(0);
+      // Bound producers may belong to this strip. A single uncovered row
+      // is sufficient to select the bounded copy below.
+      Location loc = op.getLoc();
+      Value rows = t.cI64(t.M), step = t.cI64(1);
+      SmallVector<Value, 2> initial{t.cI64(0), t.cI1(true)};
+      auto types = ValueRange(initial).getTypes();
+      auto all = t.b.create<scf::WhileOp>(loc, types, initial);
+      {
+        OpBuilder::InsertionGuard g(t.b);
+        auto *test = t.b.createBlock(&all.getBefore(), {}, types, {loc, loc});
+        auto more = t.b.create<arith::AndIOp>(
+            loc, t.lt(test->getArgument(0), rows), test->getArgument(1));
+        t.b.create<scf::ConditionOp>(loc, more, test->getArguments());
+        auto *body = t.b.createBlock(&all.getAfter(), {}, types, {loc, loc});
+        Value r = body->getArgument(0);
+        auto [lo, hi] = limits(r);
+        auto cmp = [&](Value a, Value b) {
+          return t.b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle, a, b);
+        };
+        Value covered = t.b.create<arith::AndIOp>(
+            loc, cmp(lo, s->start), cmp(t.add(s->start, t.cI64(t.S)), hi));
+        t.b.create<scf::YieldOp>(loc, ValueRange{t.add(r, step), covered});
+      }
+      whole = all.getResult(1);
     }
     t.ifThenElse(
         whole, {},
