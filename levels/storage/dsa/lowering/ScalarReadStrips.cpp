@@ -260,7 +260,7 @@ struct PublishPairedStrips : OpRewritePattern<memref::StoreOp> {
     auto rows = lanes ? dyn_cast<scf::ForOp>(lanes->getParentOp()) : scf::ForOp();
     auto base = dyn_cast<BlockArgument>(second.getMemref());
     auto fn = second->getParentOfType<func::FuncOp>();
-    if (!rows || rows->getBlock() != &owners || !base ||
+    if (!rows || rows->getBlock() != &owners || lanes->hasAttr("dsa.stream_tile") || !base ||
         base.getOwner() != &fn.front() || !hasIndependentView(fn, base))
       return failure();
     auto slot = base.getArgNumber();

@@ -81,9 +81,19 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     return false;
 
   Value iv = loop.getInductionVar();
+  auto memberOffset = [&](Value coordinate) -> std::optional<int64_t> {
+    if (coordinate == iv)
+      return 0;
+    auto add = coordinate.getDefiningOp<arith::AddIOp>();
+    if (!add || add.getLhs() != iv)
+      return {};
+    auto offset = getConstantIntValue(add.getRhs());
+    return offset && *offset > 0 && *offset % lanes == 0 ? offset : std::nullopt;
+  };
   struct Access {
     Value view;
     SmallVector<Value> outer;
+    int64_t offset;
     bool write;
   };
   SmallVector<Access> accesses;
@@ -106,16 +116,18 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     if (!et.isF32() && !et.isF16() && !et.isBF16())
       return false;
     int64_t rank = cast<MemRefType>(view.getType()).getRank();
-    if (rank < 1 || int64_t(indices.size()) != rank || indices.back() != iv ||
+    if (rank < 1 || int64_t(indices.size()) != rank ||
         dimAttr(view, "block.strides", rank - 1) != 1 ||
         dimAttr(view, "block.shape", rank - 1) < N)
       return false;
+    auto offset = memberOffset(indices.back());
     auto outer = indices.drop_back();
-    if (!llvm::all_of(outer, [&](Value c) {
+    if (!offset || *offset > dimAttr(view, "block.shape", rank - 1) - N ||
+        !llvm::all_of(outer, [&](Value c) {
           return loop.isDefinedOutsideOfLoop(c);
         }))
       return false;
-    accesses.push_back({view, SmallVector<Value>(outer), write});
+    accesses.push_back({view, SmallVector<Value>(outer), *offset, write});
     return true;
   };
 
@@ -226,6 +238,8 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     }
     if (&bop == redComb)
       continue;
+    if (auto add = dyn_cast<arith::AddIOp>(bop); add && memberOffset(add.getResult()))
+      continue;
     if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
       if (!checkContig1DAccess(ld.getMemref(), ld.getIndices(), false))
         return false;
@@ -315,7 +329,8 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     return false;
   }
 
-  if (loop->getParentOp() != &space) {
+  if (loop->getParentOp() != &space ||
+      llvm::any_of(accesses, [](const Access &a) { return a.offset != 0; })) {
     auto fn = space.getParentOfType<func::FuncOp>();
     for (auto [i, a] : llvm::enumerate(accesses))
       for (const auto &b : ArrayRef(accesses).drop_front(i + 1)) {
@@ -324,7 +339,8 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
         if (a.view != b.view) {
           if (!block::orderedViewsDisjoint(fn, nullptr, a.view, b.view))
             return false;
-        } else if (a.outer != b.outer) {
+        } else if (a.outer != b.outer ||
+                   (a.offset != b.offset && std::abs(a.offset - b.offset) < N)) {
           return false;
         }
       }

@@ -81,7 +81,7 @@ struct Strip {
       coords.push_back(i64(b, loc, index));
       strides.push_back(number(b, loc, stride));
     }
-    coords.push_back(start);
+    coords.push_back(indices.back() == iv ? start : i64(b, loc, indices.back()));
     strides.push_back(number(b, loc, 1));
     auto element = cast<MemRefType>(base.getType()).getElementType();
     return b.create<LinearAddressOp>(loc, pointer(element, "external"), base,
