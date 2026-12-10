@@ -2,11 +2,12 @@
 
 #include "OwnerTiles.h"
 #include "GroupReads.h"
+#include "intentdsl/levels/structured/shared/analysis/OwnerUniformity.h"
 #include "mlir/Transforms/DialectConversion.h"
 
 namespace intentdsl::block {
 
-class OwnerUniformity;
+shared::OwnerUniformity::ResultVariation classifyOwnerVariation(Operation *op);
 
 struct OwnerReadGroup {
   PanelRead first;
@@ -15,10 +16,10 @@ struct OwnerReadGroup {
 };
 
 struct OwnerConversion {
-  OwnerConversion(OwnerTiles &tiles, const OwnerUniformity &uniformity)
+  OwnerConversion(OwnerTiles &tiles, const shared::OwnerUniformity &uniformity)
       : tiles(tiles), uniformity(uniformity) {}
   OwnerTiles &tiles;
-  const OwnerUniformity &uniformity;
+  const shared::OwnerUniformity &uniformity;
   DenseMap<Operation *, SelectionOrder> selections;
   DenseMap<Operation *, OwnerReadGroup> readGroups;
   DenseMap<Value, int64_t> memberExtents;

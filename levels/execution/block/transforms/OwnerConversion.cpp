@@ -1,5 +1,4 @@
 #include "OwnerConversion.h"
-#include "../analysis/OwnerUniformity.h"
 #include "IndexedCarries.h"
 #include "OwnerPredication.h"
 #include "StripPrefix.h"
@@ -15,6 +14,16 @@
 #include "Ops.h.inc"
 
 namespace intentdsl::block {
+
+shared::OwnerUniformity::ResultVariation
+classifyOwnerVariation(Operation *op) {
+  using Result = shared::OwnerUniformity::ResultVariation;
+  if (isa<iblock::OwnerMax>(op))
+    return Result::Uniform;
+  if (isa<iblock::OwnerActive>(op))
+    return Result::Varying;
+  return Result::Infer;
+}
 
 Type OwnerConversion::typeFor(Value source) const {
   auto type = source.getType();
@@ -662,7 +671,7 @@ void populateOwnerValueConversions(RewritePatternSet &patterns,
 
 LogicalResult convertOwnerRegion(OwnerTiles &tiles, ValueRange coordinates) {
   auto &space = tiles.space;
-  OwnerUniformity uniformity(space);
+  shared::OwnerUniformity uniformity(space, classifyOwnerVariation);
   if (failed(uniformity.run()))
     return failure();
   OwnerConversion conversion(tiles, uniformity);

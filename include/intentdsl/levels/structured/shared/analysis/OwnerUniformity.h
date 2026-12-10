@@ -2,12 +2,16 @@
 
 #include "mlir/Analysis/DataFlowFramework.h"
 
-namespace intentdsl::block {
+namespace intentdsl::shared {
 
 // Each query describes the source SSA value across owners of one program.
 class OwnerUniformity {
 public:
-  explicit OwnerUniformity(mlir::Operation &space);
+  enum class ResultVariation { Infer, Uniform, Varying };
+  using ClassifyResult = ResultVariation (*)(mlir::Operation *);
+
+  explicit OwnerUniformity(mlir::Operation &space,
+                           ClassifyResult classify = nullptr);
   mlir::LogicalResult run();
   bool varies(mlir::Value value) const;
 
@@ -16,4 +20,4 @@ private:
   mlir::DataFlowSolver solver;
 };
 
-} // namespace intentdsl::block
+} // namespace intentdsl::shared

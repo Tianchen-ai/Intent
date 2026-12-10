@@ -1,5 +1,5 @@
 #include "OwnerPredication.h"
-#include "../analysis/OwnerUniformity.h"
+#include "OwnerConversion.h"
 #include "OwnerTiles.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
@@ -86,7 +86,7 @@ LogicalResult OwnerPredication::run() {
   do {
     changed = false;
     divergent.clear();
-    OwnerUniformity uniformity(space);
+    shared::OwnerUniformity uniformity(space, classifyOwnerVariation);
     if (failed(uniformity.run()))
       return failure();
     // A load can be uniform inside its own branch but vary after that
