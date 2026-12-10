@@ -239,6 +239,13 @@ def AtomicUpdateOp : Inst<"atomic_update",
          Variadic<I32>:$data, AtomicUpdateKind:$kind),
     (outs I32:$old)>;
 
+// Publish independent contiguous lanes. The private staging slice is
+// disposable and may also hold the old values returned by the target.
+def AtomicAddSliceOp : Inst<"atomic_add_slice",
+    (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$destination,
+         Arg<AnyMemRef, "", [MemRead, MemWrite]>:$staging, I64:$elements),
+    (outs)>;
+
 def ReserveTicketBatchOp : Inst<"reserve_ticket_batch",
     (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$counters,
          Arg<AnyMemRef, "", [MemRead]>:$keys,

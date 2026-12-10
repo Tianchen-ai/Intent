@@ -449,6 +449,56 @@ struct ConvertTicketBatch : OpConversionPattern<dsa::ReserveTicketBatchOp> {
 private:
   const TargetProfile &profile;
 };
+struct NativeAtomicSlice : OpConversionPattern<dsa::AtomicAddSliceOp> {
+  NativeAtomicSlice(TypeConverter &converter, MLIRContext *ctx,
+                    const TargetProfile &profile)
+      : OpConversionPattern(converter, ctx, 2), profile(profile) {}
+
+  LogicalResult matchAndRewrite(dsa::AtomicAddSliceOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    constexpr StringLiteral implementation = "exits/bangc::native-row-atomic-add";
+    if (auto error = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    // CNCC bang_device_functions_decls.h permits the old-value output to
+    // overlap the NRAM delta vector for the FP32 __bang_atomic_add overload.
+    auto update = b.replaceOpWithNewOp<AtomicAddOp>(
+        op, args.getStaging(), args.getDestination(), args.getStaging(), args.getElements());
+    update->setAttr("ci.implementation", b.getStringAttr(implementation));
+    return success();
+  }
+  const TargetProfile &profile;
+};
+
+struct ScalarAtomicSlice : OpConversionPattern<dsa::AtomicAddSliceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(dsa::AtomicAddSliceOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Location loc = op.getLoc();
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value step = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value end = b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getElements());
+    Value one = b.create<arith::ConstantIntOp>(loc, 1, 64);
+    b.create<scf::ForOp>(loc, zero, end, step, ValueRange{},
+        [&](OpBuilder &at, Location loc, Value lane, ValueRange) {
+          Value offset = at.create<arith::IndexCastOp>(loc, b.getI64Type(), lane);
+          auto pointer = [&](Value base) -> Value {
+            MemRefType type = MemRefType::Builder(cast<MemRefType>(base.getType()))
+                                  .setShape({ShapedType::kDynamic});
+            return at.create<AddressOp>(loc, type, base, ValueRange{offset},
+                                        ValueRange{one}, int32_t(64));
+          };
+          Value delta = pointer(args.getStaging());
+          auto update = at.create<AtomicAddOp>(
+              loc, delta, pointer(args.getDestination()), delta, one);
+          update->setAttr("ci.implementation",
+                          at.getStringAttr("exits/bangc::native-row-atomic-add"));
+          at.create<scf::YieldOp>(loc);
+        });
+    b.eraseOp(op);
+    return success();
+  }
+};
 } // namespace
 
 void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
@@ -485,6 +535,7 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::LoadElementOp::getOperationName());
   illegal(dsa::StoreElementOp::getOperationName());
   illegal(dsa::AtomicUpdateOp::getOperationName());
+  illegal(dsa::AtomicAddSliceOp::getOperationName());
   illegal(dsa::ReserveTicketBatchOp::getOperationName());
   illegal(dsa::LocalFillOp::getOperationName());
   illegal(dsa::TransposePanelOp::getOperationName());
@@ -492,6 +543,24 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::SubnormalBf16ProductOp::getOperationName());
   illegal(dsa::NarrowBf16AccumulatorOp::getOperationName());
   illegal(dsa::FinitePanelOp::getOperationName());
+  PatternContribution vectorAtomic;
+  vectorAtomic.name = "vector-atomic-add";
+  vectorAtomic.at = "bangc@callable";
+  vectorAtomic.kind = PatternKind::Conversion;
+  vectorAtomic.populate = [](RewritePatternSet &patterns, TypeConverter *converter,
+                             const TargetProfile &profile) {
+    patterns.add<NativeAtomicSlice>(*converter, patterns.getContext(), profile);
+  };
+  u.patterns.push_back({std::move(vectorAtomic), COMPILERINFRA_SOURCE});
+  PatternContribution scalarAtomic;
+  scalarAtomic.name = "scalar-atomic-add";
+  scalarAtomic.at = "bangc@callable";
+  scalarAtomic.kind = PatternKind::Conversion;
+  scalarAtomic.populate = [](RewritePatternSet &patterns, TypeConverter *converter,
+                             const TargetProfile &) {
+    patterns.add<ScalarAtomicSlice>(*converter, patterns.getContext());
+  };
+  u.patterns.push_back({std::move(scalarAtomic), COMPILERINFRA_SOURCE});
   for (StringRef name : {"arith.extf", "arith.truncf"}) {
     gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
       return !isBf16Cast(site);

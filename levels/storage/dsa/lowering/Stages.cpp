@@ -79,6 +79,7 @@ void matrixSupplyCost(Unit &);
 void ownerSupply(Unit &);
 void ownerSupplyCost(Unit &);
 void residentStrips(Unit &);
+void indexedUpdates(Unit &);
 void bind(Unit &u) {
   supplyCost(u);
   matrixSupply(u);
@@ -86,6 +87,7 @@ void bind(Unit &u) {
   ownerSupply(u);
   ownerSupplyCost(u);
   residentStrips(u);
+  indexedUpdates(u);
   for (auto [name, cat, summary] :
        {std::tuple{"double-buffered-dma", "memory",
                    "Double-buffered asynchronous NRAM/GDRAM DMA staging and writeback overlap"},
