@@ -36,9 +36,24 @@ Value stackOffset(PatternRewriter &rw, Location loc, Value pointer,
       DenseI64ArrayAttr(), DenseI64ArrayAttr(), DenseI64ArrayAttr());
 }
 
+template <typename Transfer>
+Value stackMask(Transfer op, PatternRewriter &rw, MemRefType storage) {
+  Value mask = op.getMask();
+  if (op.isDimInBounds(0))
+    return mask;
+  Location loc = op.getLoc();
+  int64_t width = op.getVectorType().getNumElements();
+  auto indices = VectorType::get({width}, rw.getIndexType());
+  Value lanes = rw.create<MojoSimdIotaAdd>(loc, indices, op.getIndices().back(), width);
+  Value size = rw.create<arith::ConstantIndexOp>(loc, storage.getShape().back());
+  Value limit = rw.create<MojoSplatScalar>(loc, indices, size, rw.getI64IntegerAttr(width));
+  Value valid = rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, lanes, limit);
+  return mask ? rw.create<arith::AndIOp>(loc, mask, valid).getResult() : valid;
+}
+
 struct StackLoad : RewritePattern {
-  explicit StackLoad(MLIRContext *context)
-      : RewritePattern("cpu.buffer_load", 1, context) {}
+  StackLoad(MLIRContext *context, StringRef name)
+      : RewritePattern(name, 1, context) {}
 
   LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rw) const override {
     auto storage = dyn_cast<MemRefType>(op->getOperand(0).getType());
@@ -57,14 +72,35 @@ struct StackLoad : RewritePattern {
   }
 };
 
+struct StackStore : RewritePattern {
+  StackStore(MLIRContext *context, StringRef name)
+      : RewritePattern(name, 1, context) {}
+
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rw) const override {
+    auto storage = dyn_cast<MemRefType>(op->getOperand(1).getType());
+    Value value = op->getOperand(0);
+    if (!storage || !storage.hasStaticShape() || !storage.getLayout().isIdentity() ||
+        storage.getRank() < 1 || unsigned(storage.getRank()) + 2 != op->getNumOperands() ||
+        storage.getElementType() != value.getType())
+      return failure();
+    Value pointer = stackPointer(op->getOperand(1), storage.getNumElements(), value.getType());
+    if (!pointer)
+      return failure();
+    Value offset = stackOffset(rw, op->getLoc(), pointer, storage,
+                               op->getOperands().drop_front(2));
+    rw.replaceOpWithNewOp<MojoStoreScalar>(op, pointer, offset, value);
+    return success();
+  }
+};
+
 struct StackTransferWrite : OpRewritePattern<vector::TransferWriteOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(vector::TransferWriteOp op,
                                 PatternRewriter &rw) const override {
     auto type = op.getVectorType();
-    if (type.getRank() != 1 || type.isScalable() || op.getMask() ||
-        !op.getPermutationMap().isMinorIdentity() || !op.isDimInBounds(0))
+    if (type.getRank() != 1 || type.isScalable() ||
+        !op.getPermutationMap().isMinorIdentity())
       return failure();
     Value pointer = stackPointer(op.getSource(), type.getNumElements(), type.getElementType());
     if (!pointer)
@@ -73,6 +109,11 @@ struct StackTransferWrite : OpRewritePattern<vector::TransferWriteOp> {
     if (!storage.hasStaticShape() || !storage.getLayout().isIdentity())
       return failure();
     Value offset = stackOffset(rw, op.getLoc(), pointer, storage, op.getIndices());
+    if (Value mask = stackMask(op, rw, storage)) {
+      rw.replaceOpWithNewOp<MojoMaskedStore>(op, pointer, offset, op.getVector(),
+          mask, rw.getI64IntegerAttr(type.getNumElements()));
+      return success();
+    }
     rw.replaceOpWithNewOp<MojoStoreSlice>(op, pointer, offset, op.getVector(), IntegerAttr());
     return success();
   }
@@ -84,8 +125,8 @@ struct StackTransferRead : OpRewritePattern<vector::TransferReadOp> {
   LogicalResult matchAndRewrite(vector::TransferReadOp op,
                                 PatternRewriter &rw) const override {
     auto type = op.getVectorType();
-    if (type.getRank() != 1 || type.isScalable() || op.getMask() ||
-        !op.getPermutationMap().isMinorIdentity() || !op.isDimInBounds(0))
+    if (type.getRank() != 1 || type.isScalable() ||
+        !op.getPermutationMap().isMinorIdentity())
       return failure();
     auto storage = dyn_cast<MemRefType>(op.getSource().getType());
     if (!storage || !storage.hasStaticShape() || !storage.getLayout().isIdentity())
@@ -94,9 +135,29 @@ struct StackTransferRead : OpRewritePattern<vector::TransferReadOp> {
                                  type.getElementType());
     if (!pointer)
       return failure();
+    // The score contraction consumes the packed transfer's layout before
+    // legalization of the individual memory operations.
+    if (auto role = pointer.getDefiningOp()->getAttrOfType<StringAttr>("role");
+        role && role == "packed_queries")
+      return failure();
+    for (Operation *user : op->getUsers()) {
+      if (user->getName().getStringRef() != "cpu.lane_vector")
+        continue;
+      auto result = cast<RankedTensorType>(user->getResult(0).getType());
+      if (result.hasStaticShape() && result.getNumElements() != type.getNumElements())
+        return failure();
+    }
     Value offset = stackOffset(rw, op.getLoc(), pointer, storage, op.getIndices());
+    auto width = rw.getI64IntegerAttr(type.getNumElements());
+    if (Value mask = stackMask(op, rw, storage)) {
+      auto pad = rw.create<MojoSplatScalar>(op.getLoc(), type, op.getPadding(), width);
+      auto bytes = rw.getI64IntegerAttr(llvm::divideCeil(type.getElementTypeBitWidth(), 8));
+      rw.replaceOpWithNewOp<MojoMaskedSlice>(
+          op, type, pointer, offset, mask, pad, width, bytes);
+      return success();
+    }
     rw.replaceOpWithNewOp<MojoLoadSlice>(
-        op, type, pointer, offset, rw.getI64IntegerAttr(type.getNumElements()), IntegerAttr());
+        op, type, pointer, offset, width, IntegerAttr());
     return success();
   }
 };
@@ -485,9 +546,15 @@ void registerContractionPatterns(Unit &unit) {
   unit.patterns.push_back(
       {{"private-stack-transfer", "mojo@realized", PatternKind::Rewrite,
         {vector::TransferWriteOp::getOperationName().str(),
-         vector::TransferReadOp::getOperationName().str(), "cpu.buffer_load"},
+         vector::TransferReadOp::getOperationName().str(), "cpu.buffer_load", "cpu.buffer_store",
+         "memref.load", "memref.store"},
         [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &) {
-          patterns.add<StackTransferWrite, StackTransferRead, StackLoad>(patterns.getContext());
+          auto *ctx = patterns.getContext();
+          patterns.add<StackTransferWrite, StackTransferRead>(ctx);
+          patterns.add<StackLoad>(ctx, "cpu.buffer_load");
+          patterns.add<StackLoad>(ctx, "memref.load");
+          patterns.add<StackStore>(ctx, "cpu.buffer_store");
+          patterns.add<StackStore>(ctx, "memref.store");
         }, true, {},
         [](DialectRegistry &r) { r.insert<RowMojoDialect, vector::VectorDialect>(); }},
        COMPILERINFRA_SOURCE});

@@ -71,44 +71,15 @@ Value makeAddr(OpBuilder &b, Location loc, Value ptr, ValueRange indices,
       ->getResult(0);
 }
 
-struct WideViewRef {
-  Value ptr;
-  Value baseAddr;
-  Type rawElemType;
-  int64_t extent = 0;
-};
-
 struct OrderedLowerer {
   func::FuncOp fn;
-  Operation &space;
   OpBuilder &b;
   Location loc;
   int64_t batch = 1;
-  OrderedLowerer(func::FuncOp fn, Operation &space, OpBuilder &b, Location loc,
-                 int64_t batch)
-      : fn(fn), space(space), b(b), loc(loc), batch(batch) {}
-  Value localStackBuf;
-  DenseMap<Value, Value> privateStacks;
   BlockArgument innerOwnerArg;
   bool batchSimd = false;
-  bool usesReduce16x16 = false;
   llvm::DenseMap<Value, Value> batchVecs;
-  llvm::DenseMap<Value, Value> wideBatchSplats;
-
-  // Chunked L1-resident slice lowering state (active when chunkedMode == true)
-  bool chunkedMode = false;
-  int64_t invStride = 0;
-  int64_t accExtent = 0;
-  int64_t accStride = 0;
-  Value invPrepackBuf;
-  Value wideAccBuf;
-  Value brgHandle, brgScratch;
-  Value packedNonfinite;
-  std::optional<intentdsl::cpu::OrderedValuePanel> valuePanel;
-  SmallVector<llvm::DenseMap<Value, WideViewRef>, 16> wideViews;
-  SmallVector<llvm::DenseMap<Value, Value>, 16> wideSplats;
-  llvm::DenseSet<Value> wideBufValues;
-
+  OrderedLowerer(func::FuncOp fn, OpBuilder &b, Location loc) : fn(fn), b(b), loc(loc) {}
 
   DenseI64ArrayAttr argArray(Value v, StringRef key) {
     return fn.getArgAttrOfType<DenseI64ArrayAttr>(
@@ -119,41 +90,14 @@ struct OrderedLowerer {
     return intentdsl::kir::memberExtent(fn, origVal, "cpu.shape");
   }
 
-  bool isWideVal(Value origVal) {
-    if (!chunkedMode || !isa<RankedTensorType>(origVal.getType()))
-      return false;
-    int64_t k = memberLen(origVal);
-    return k >= 64;
-  }
-
   int64_t simdWidthOf(Value origVal) {
     int64_t k = memberLen(origVal);
     return std::max<int64_t>(
         1, llvm::PowerOf2Ceil(uint64_t(std::max<int64_t>(1, k))));
   }
 
-  Value declSlot(Type ty, Value initVal, Value origRef) {
-    if (isa<RankedTensorType>(ty)) {
-      int64_t w = simdWidthOf(origRef);
-      SmallVector<Value> inits;
-      if (initVal)
-        inits.push_back(initVal);
-      return makeOp(b, loc, "acc_decl", inits, {ty},
-                    {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
-          ->getResult(0);
-    }
-    SmallVector<Value> inits;
-    if (initVal)
-      inits.push_back(initVal);
-    return makeOp(b, loc, "scalar_decl", inits, {ty})->getResult(0);
-  }
-
   Value readSlot(Value slot) {
     return makeOp(b, loc, "acc_read", {slot}, {slot.getType()})->getResult(0);
-  }
-
-  void writeSlot(Value slot, Value val) {
-    makeOp(b, loc, "acc_write", {slot, val});
   }
 
   bool canBatchVecType(Type t) const {
@@ -193,15 +137,6 @@ struct OrderedLowerer {
         ->getResult(0);
   }
 
-  Value declBatchVecSlot(RankedTensorType vecTy, Value initVal) {
-    SmallVector<Value, 1> inits;
-    if (initVal)
-      inits.push_back(initVal);
-    return makeOp(b, loc, "acc_decl", inits, {vecTy},
-                  {b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
-        ->getResult(0);
-  }
-
   Value getBatchVec(Value origVal, ArrayRef<IRMapping> lanes) {
     if (auto it = batchVecs.find(origVal); it != batchVecs.end() && it->second)
       return it->second;
@@ -232,40 +167,6 @@ struct OrderedLowerer {
     }
     return makeOp(b, loc, "pack_apply", scalars, {vecTy},
                   {b.getNamedAttr("kind", b.getStringAttr("id"))})
-        ->getResult(0);
-  }
-
-  void materializeScalarLanes(Value origVal,
-                              SmallVectorImpl<IRMapping> &lanes) {
-    if (lanes.empty() || lanes[0].contains(origVal))
-      return;
-    auto it = batchVecs.find(origVal);
-    if (it == batchVecs.end() || !it->second)
-      return;
-    Value vec = it->second;
-    Type elemTy = cast<ShapedType>(vec.getType()).getElementType();
-    for (size_t l = 0; l < lanes.size(); ++l) {
-      Value s = makeOp(b, loc, "extract_lane", {vec}, {elemTy},
-                       {b.getNamedAttr("lane", b.getI64IntegerAttr(l))})
-                    ->getResult(0);
-      if (origVal.getType().isIndex())
-        s = b.create<arith::IndexCastOp>(loc, b.getIndexType(), s);
-      lanes[l].map(origVal, s);
-    }
-  }
-
-  bool hasWideSplat(unsigned laneIdx, Value v) const {
-    return wideSplats[laneIdx].count(v) || wideBatchSplats.count(v);
-  }
-
-  Value getWideSplatScalar(unsigned laneIdx, Value v) {
-    if (auto it = wideSplats[laneIdx].find(v);
-        it != wideSplats[laneIdx].end())
-      return it->second;
-    Value vec = wideBatchSplats.lookup(v);
-    Type elemTy = cast<ShapedType>(vec.getType()).getElementType();
-    return makeOp(b, loc, "extract_lane", {vec}, {elemTy},
-                  {b.getNamedAttr("lane", b.getI64IntegerAttr(laneIdx))})
         ->getResult(0);
   }
 
@@ -343,9 +244,6 @@ struct OrderedLowerer {
       return false;
     auto n = op.getName().getStringRef();
     auto kind = op.getName().stripDialect();
-    Value stack = localStackBuf;
-    if (auto alloc = intentdsl::kir::privateStorage(op))
-      stack = privateStacks.lookup(alloc);
     if (op.getNumResults() == 1 &&
         !isa<ShapedType>(op.getResult(0).getType()) &&
         (isMemoryEffectFree(&op) || isa<memref::LoadOp>(op)) &&
@@ -355,34 +253,6 @@ struct OrderedLowerer {
         llvm::all_of(op.getOperands(),
                      [&](Value opr) { return isLaneUniformVal(opr, lanes); }))
       return false;
-    if (n == "cpu.buffer_store") {
-      Value offOrig = op.getOperand(2);
-      if (!lanes[0].contains(offOrig) ||
-          !canBatchVecType(op.getOperand(0).getType()) ||
-          !llvm::all_of(lanes, [&](const IRMapping &m) {
-            return m.lookupOrNull(offOrig) == lanes[0].lookup(offOrig);
-          }))
-        return false;
-      Value addr =
-          makeAddr(b, loc, stack, {lanes[0].lookup(offOrig)}, {batch});
-      makeOp(b, loc, "store_slice",
-             {stack, addr, getBatchVec(op.getOperand(0), lanes)});
-      return true;
-    }
-    if (n == "cpu.buffer_load") {
-      Value offOrig = op.getOperand(1);
-      Type resTy = op.getResult(0).getType();
-      if (!lanes[0].contains(offOrig) || !canBatchVecType(resTy) ||
-          !llvm::all_of(lanes, [&](const IRMapping &m) {
-            return m.lookupOrNull(offOrig) == lanes[0].lookup(offOrig);
-          }))
-        return false;
-      Value addr =
-          makeAddr(b, loc, stack, {lanes[0].lookup(offOrig)}, {batch});
-      batchVecs[op.getResult(0)] =
-          loadContiguousSlice(stack, addr, vecElemType(resTy), batch);
-      return true;
-    }
     if (auto load = dyn_cast<memref::LoadOp>(op)) {
       auto strides = argArray(load.getMemref(), "cpu.strides");
       if (!innerOwnerArg || load.getIndices().empty() || strides.empty() ||
@@ -429,11 +299,6 @@ struct OrderedLowerer {
       Value addr = makeAddr(b, loc, ptr, idxs, strides.asArrayRef());
       makeOp(b, loc, "store_slice",
              {ptr, addr, getBatchVec(store.getValue(), lanes)});
-      return true;
-    }
-    if (kind == "lane_splat" && isWideVal(op.getResult(0)) &&
-        canBatchVecType(op.getOperand(0).getType())) {
-      wideBatchSplats[op.getResult(0)] = getBatchVec(op.getOperand(0), lanes);
       return true;
     }
     if (op.getNumResults() != 1 || isa<ShapedType>(op.getResult(0).getType()) ||
@@ -680,68 +545,11 @@ struct OrderedLowerer {
     return false;
   }
 
-  void emitZeroWideAccBuf() {
-    auto f32x16 = RankedTensorType::get({16}, b.getF32Type());
-    Value zeroF = constF32(b, loc, 0.0f);
-    Value zeroVec =
-        makeOp(b, loc, "splat_scalar", {zeroF}, {f32x16},
-               {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
-            ->getResult(0);
-    auto *zLoop = makeOp(
-        b, loc, "for_range",
-        {constIdx(b, loc, 0), constIdx(b, loc, batch * accStride),
-         constIdx(b, loc, 16)},
-        {}, {}, 1);
-    Block &zBb = zLoop->getRegion(0).emplaceBlock();
-    Value c = zBb.addArgument(b.getIndexType(), loc);
-    OpBuilder::InsertionGuard zg(b);
-    b.setInsertionPointToEnd(&zBb);
-    Value addr = makeAddr(b, loc, wideAccBuf, {c}, {1});
-    makeOp(b, loc, "store_slice", {wideAccBuf, addr, zeroVec});
-    makeOp(b, loc, "end");
-  }
-
   Value loadContiguousSlice(Value ptr, Value addr, Type elemTy, int64_t width) {
     auto vecTy = RankedTensorType::get({width}, elemTy);
     return makeOp(b, loc, "load_slice", {ptr, addr}, {vecTy},
                   {b.getNamedAttr("width", b.getI64IntegerAttr(width))})
         ->getResult(0);
-  }
-
-  Value loadWideChunkF32(const WideViewRef &ref, Value cIdx, int64_t chunk) {
-    auto f32Ty = RankedTensorType::get({chunk}, b.getF32Type());
-    Value addr;
-    auto baseCst = ref.baseAddr.getDefiningOp<arith::ConstantIndexOp>();
-    auto cCst = cIdx.getDefiningOp<arith::ConstantIndexOp>();
-    if (baseCst && cCst)
-      addr = makeAddr(b, loc, ref.ptr,
-                      {constIdx(b, loc, baseCst.value() + cCst.value())}, {1});
-    else if (cCst && cCst.value() == 0)
-      addr = makeAddr(b, loc, ref.ptr, {ref.baseAddr}, {1});
-    else
-      addr = makeAddr(b, loc, ref.ptr, {ref.baseAddr, cIdx}, {1, 1});
-    Value raw;
-    if (ref.extent % chunk && (!cCst || cCst.value() + chunk > ref.extent)) {
-      auto ty = RankedTensorType::get({chunk}, ref.rawElemType);
-      auto attr = b.getNamedAttr("width", b.getI64IntegerAttr(chunk));
-      auto zero =
-          b.create<arith::ConstantOp>(loc, b.getZeroAttr(ref.rawElemType));
-      auto pad =
-          makeOp(b, loc, "splat_scalar", {zero}, {ty}, {attr})->getResult(0);
-      raw =
-          makeOp(b, loc, "masked_slice",
-                 {ref.ptr, addr, activeLanes(chunk, ref.extent, cIdx), pad},
-                 {ty},
-                 {attr, b.getNamedAttr(
-                            "bytes",
-                            b.getI64IntegerAttr(
-                                ref.rawElemType.getIntOrFloatBitWidth() / 8))})
-              ->getResult(0);
-    } else
-      raw = loadContiguousSlice(ref.ptr, addr, ref.rawElemType, chunk);
-    if (ref.rawElemType.isF32())
-      return raw;
-    return b.create<arith::ExtFOp>(loc, f32Ty, raw);
   }
 
   Value activeLanes(int64_t width, int64_t valid, Value start = {}) {
@@ -826,130 +634,12 @@ struct OrderedLowerer {
     makeOp(b, loc, "end");
   }
 
-  LogicalResult lowerSingleOp(Operation &op, unsigned laneIdx,
-                              IRMapping &map) {
+  LogicalResult lowerSingleOp(Operation &op, IRMapping &map) {
     auto n = op.getName().getStringRef();
     auto kind = op.getName().stripDialect();
-    if (auto alloc = dyn_cast<memref::AllocaOp>(op)) {
-      map.map(alloc.getResult(), privateStacks.at(alloc.getResult()));
-      return success();
-    }
-    if (auto load = dyn_cast<memref::LoadOp>(op);
-        load && intentdsl::kir::privateStorage(op)) {
-      Value pointer = privateStacks.at(load.getMemref());
-      Value index = map.lookup(load.getIndices().front());
-      if (batch > 1 && !intentdsl::cpu::isTaskPrivateBuffer(load.getMemref()))
-        index = makeAddr(b, loc, pointer, {index, constIdx(b, loc, laneIdx)},
-                         {batch, 1});
-      map.map(load, makeOp(b, loc, "load_scalar", {pointer, index},
-                           {load.getType()})->getResult(0));
-      return success();
-    }
-    if (auto store = dyn_cast<memref::StoreOp>(op);
-        store && intentdsl::cpu::isTaskPrivateBuffer(store.getMemref())) {
-      makeOp(b, loc, "store_scalar",
-             {privateStacks.at(store.getMemref()),
-              map.lookup(store.getIndices().front()), map.lookup(store.getValue())});
-      return success();
-    }
-    if (auto read = dyn_cast<vector::TransferReadOp>(op);
-        read && intentdsl::cpu::isTaskPrivateBuffer(read.getSource())) {
-      Value pointer = privateStacks.at(read.getSource());
-      Value index = map.lookup(read.getIndices().front());
-      auto type = read.getVectorType();
-      auto width = b.getI64IntegerAttr(type.getNumElements());
-      Value result;
-      if (read.getMask()) {
-        Value pad = b.create<vector::BroadcastOp>(loc, type,
-                                                   map.lookup(read.getPadding()));
-        result = makeOp(b, loc, "masked_slice",
-                        {pointer, index, map.lookup(read.getMask()), pad},
-                        {type},
-                        {b.getNamedAttr("width", width),
-                         b.getNamedAttr("bytes", b.getI64IntegerAttr(
-                             llvm::divideCeil(type.getElementTypeBitWidth(), 8)))})
-                     ->getResult(0);
-      } else {
-        result = makeOp(b, loc, "load_slice", {pointer, index}, {type},
-                        {b.getNamedAttr("width", width)})->getResult(0);
-      }
-      map.map(read, result);
-      return success();
-    }
-    if (auto write = dyn_cast<vector::TransferWriteOp>(op);
-        write && intentdsl::cpu::isTaskPrivateBuffer(write.getSource())) {
-      SmallVector<Value> operands{privateStacks.at(write.getSource()),
-                                  map.lookup(write.getIndices().front()),
-                                  map.lookup(write.getVector())};
-      if (write.getMask()) {
-        operands.push_back(map.lookup(write.getMask()));
-        makeOp(b, loc, "masked_store", operands, {},
-               {b.getNamedAttr("width", b.getI64IntegerAttr(
-                   write.getVectorType().getNumElements()))});
-      } else {
-        makeOp(b, loc, "store_slice", operands);
-      }
-      return success();
-    }
-    if (n == "cpu.all_finite") {
-      if (!valuePanel) {
-        map.map(op.getResult(0), b.create<arith::ConstantIntOp>(loc, 0, 1));
-        return success();
-      }
-      if (!packedNonfinite ||
-          op.getOperand(0) != valuePanel->read->getOperand(0))
-        return op.emitError("missing finiteness check for the selected packed view");
-      map.map(op.getResult(0), b.create<arith::CmpIOp>(
-          loc, arith::CmpIPredicate::eq, packedNonfinite,
-          b.create<arith::ConstantIntOp>(loc, 0, 32)));
-      return success();
-    }
-    if (n == "cpu.local_buffer") {
-      Value storage = privateStacks.lookup(op.getResult(0));
-      map.map(op.getResult(0), storage ? storage : localStackBuf);
-      return success();
-    }
-    if (n == "cpu.buffer_store") {
-      Value val = map.lookup(op.getOperand(0));
-      Value off = map.lookup(op.getOperand(2));
-      Value ptr = map.lookup(op.getOperand(1));
-      auto storage = cast<MemRefType>(op.getOperand(1).getType());
-      Value addr;
-      if (storage.getRank() == 2)
-        addr = makeAddr(b, loc, ptr, {off, map.lookup(op.getOperand(3))},
-                        {storage.getDimSize(1), 1});
-      else if (batch == 1)
-        addr = makeAddr(b, loc, ptr, {off}, {1});
-      else
-        addr = makeAddr(b, loc, ptr, {off, constIdx(b, loc, laneIdx)}, {batch, 1});
-      makeOp(b, loc, "store_scalar", {ptr, addr, val});
-      return success();
-    }
-    if (n == "cpu.buffer_load") {
-      Value off = map.lookup(op.getOperand(1));
-      Value ptr = map.lookup(op.getOperand(0));
-      auto storage = cast<MemRefType>(op.getOperand(0).getType());
-      Value addr;
-      if (storage.getRank() == 2)
-        addr = makeAddr(b, loc, ptr, {off, map.lookup(op.getOperand(2))},
-                        {storage.getDimSize(1), 1});
-      else if (batch == 1)
-        addr = makeAddr(b, loc, ptr, {off}, {1});
-      else
-        addr = makeAddr(b, loc, ptr, {off, constIdx(b, loc, laneIdx)}, {batch, 1});
-      Value res = makeOp(b, loc, "load_scalar", {ptr, addr},
-                         {op.getResult(0).getType()})
-                      ->getResult(0);
-      map.map(op.getResult(0), res);
-      return success();
-    }
     if (kind == "lane_splat") {
       Value outOrig = op.getResult(0);
       Value in = map.lookup(op.getOperand(0));
-      if (isWideVal(outOrig)) {
-        wideSplats[laneIdx][outOrig] = in;
-        return success();
-      }
       int64_t w = simdWidthOf(outOrig);
       Value res =
           makeOp(b, loc, "splat_scalar", {in}, {outOrig.getType()},
@@ -980,83 +670,6 @@ struct OrderedLowerer {
         coordStrides.push_back(allStrides[j + (int64_t(j) >= ax)]);
       }
       Value addr = makeAddr(b, loc, ptr, coords, coordStrides);
-      if (isWideVal(origVec)) {
-        Type elemTy = cast<MemRefType>(origBase.getType()).getElementType();
-        if (!write) {
-          wideViews[laneIdx][origVec] = WideViewRef{ptr, addr, elemTy, k};
-          return success();
-        }
-        Value srcVal = origVec;
-        if (auto tr = srcVal.getDefiningOp<arith::TruncFOp>())
-          srcVal = tr.getIn();
-        Value scaleScalar;
-        if (auto mul = srcVal.getDefiningOp<arith::MulFOp>()) {
-          if (wideBufValues.contains(mul.getLhs()) &&
-              hasWideSplat(laneIdx, mul.getRhs())) {
-            srcVal = mul.getLhs();
-            scaleScalar = getWideSplatScalar(laneIdx, mul.getRhs());
-          } else if (wideBufValues.contains(mul.getRhs()) &&
-                     hasWideSplat(laneIdx, mul.getLhs())) {
-            srcVal = mul.getRhs();
-            scaleScalar = getWideSplatScalar(laneIdx, mul.getLhs());
-          }
-        }
-        auto f32x16 = RankedTensorType::get({16}, b.getF32Type());
-        Value scaleVec;
-        if (scaleScalar) {
-          scaleVec =
-              makeOp(b, loc, "splat_scalar", {scaleScalar}, {f32x16},
-                     {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
-                  ->getResult(0);
-        }
-        auto emitWriteChunk = [&](Value cIdx) {
-          auto cCst = cIdx.getDefiningOp<arith::ConstantIndexOp>();
-          Value bufAddr =
-              cCst ? makeAddr(b, loc, wideAccBuf,
-                              {constIdx(b, loc,
-                                        int64_t(laneIdx) * accStride +
-                                            cCst.value())},
-                              {1})
-                   : makeAddr(b, loc, wideAccBuf,
-                              {constIdx(b, loc, int64_t(laneIdx) * accStride),
-                               cIdx},
-                              {1, 1});
-          Value chunkVal =
-              loadContiguousSlice(wideAccBuf, bufAddr, b.getF32Type(), 16);
-          if (scaleVec)
-            chunkVal = b.create<arith::MulFOp>(loc, chunkVal, scaleVec);
-          if (!elemTy.isF32()) {
-            auto outTy = RankedTensorType::get({16}, elemTy);
-            chunkVal = b.create<arith::TruncFOp>(loc, outTy, chunkVal);
-          }
-          Value dstAddr = (cCst && cCst.value() == 0)
-                              ? makeAddr(b, loc, ptr, {addr}, {1})
-                              : makeAddr(b, loc, ptr, {addr, cIdx}, {1, 1});
-          if (k % 16 && (!cCst || cCst.value() + 16 > k))
-            makeOp(b, loc, "masked_store",
-                   {ptr, dstAddr, chunkVal, activeLanes(16, k, cIdx)}, {},
-                   {b.getNamedAttr("width", b.getI64IntegerAttr(16))});
-          else
-            makeOp(b, loc, "store_slice", {ptr, dstAddr, chunkVal});
-        };
-        if (k <= 128) {
-          for (int64_t cOff = 0; cOff < k; cOff += 16)
-            emitWriteChunk(constIdx(b, loc, cOff));
-        } else {
-          auto *wLoop = makeOp(
-              b, loc, "for_range",
-              {constIdx(b, loc, 0), constIdx(b, loc, k), constIdx(b, loc, 16)},
-              {}, {}, 1);
-          Block &wBb = wLoop->getRegion(0).emplaceBlock();
-          Value cIdx = wBb.addArgument(b.getIndexType(), loc);
-          OpBuilder::InsertionGuard wg(b);
-          b.setInsertionPointToEnd(&wBb);
-          emitWriteChunk(cIdx);
-          makeOp(b, loc, "end");
-        }
-        return success();
-      }
-
       int64_t w = std::max<int64_t>(
           1, llvm::PowerOf2Ceil(uint64_t(std::max<int64_t>(1, k))));
       int64_t step = allStrides[ax];
@@ -1078,15 +691,6 @@ struct OrderedLowerer {
               ->getResult(0);
       map.map(op.getResult(0), res);
       return success();
-    }
-
-    if (op.getNumResults() == 1 && isWideVal(op.getResult(0))) {
-      if (auto ext = dyn_cast<arith::ExtFOp>(op)) {
-        wideViews[laneIdx][ext.getResult()] = wideViews[laneIdx][ext.getIn()];
-        return success();
-      }
-      if (isa<arith::MulFOp, arith::TruncFOp>(op))
-        return success();
     }
 
     if (auto e2 = dyn_cast<math::Exp2Op>(op);
@@ -1122,1004 +726,41 @@ struct OrderedLowerer {
     return op.emitError("unsupported Mojo ordered instruction ") << n;
   }
 
-  bool regionIsOwnerUniform(Operation &root,
-                            SmallVectorImpl<IRMapping> &lanes) {
-    if (lanes.size() <= 1 ||
-        root.hasAttr("cpu.window_guard") || root.hasAttr("cpu.window_branch"))
-      return false;
-    if (!root.hasAttr("cpu.share_owner_body") ||
-        root.walk([&](Operation *op) {
-              return llvm::any_of(op->getResults(),
-                                  [&](Value v) { return isWideVal(v); })
-                         ? WalkResult::interrupt()
-                         : WalkResult::advance();
-            })
-            .wasInterrupted())
-      return false;
-    return intentdsl::cpu::uniformOwnerInputs(root, [&](Value v) {
-      return !isWideVal(v) && !batchVecs.contains(v) &&
-             isLaneUniformVal(v, lanes);
-    });
-  }
-
-  // A single owner keeps loop-carried SSA values in SCF. The exit's loop
-  // pattern materializes the corresponding Mojo variables.
-  bool cloneSingleOwnerControl(Operation &source, IRMapping &mapping) {
-    if (!isa<scf::ForOp, scf::IfOp, scf::WhileOp>(source))
-      return false;
-    if (source.walk([&](Operation *op) {
-          if (op->hasAttr("cpu.task_setup") ||
-              llvm::any_of(op->getResultTypes(), llvm::IsaPred<TensorType>))
-            return WalkResult::interrupt();
-          StringRef dialect = op->getName().getDialectNamespace();
-          if (isa<scf::ForOp, scf::IfOp, scf::WhileOp, scf::YieldOp,
-                  scf::ConditionOp>(op) || dialect == "arith")
-            return WalkResult::advance();
-          if (auto exp = dyn_cast<math::Exp2Op>(op))
-            if (exp.getType().isF32() &&
-                bitEnumContainsAll(exp.getFastmath(), arith::FastMathFlags::afn))
-              return WalkResult::interrupt();
-          if (dialect == "math" || isa<memref::DimOp>(op) ||
-              op->getName().getStringRef() == "cpu.owner_atomic" ||
-              ((dialect == "vector" || isa<memref::LoadOp, memref::StoreOp>(op)) &&
-               !llvm::any_of(op->getOperands(), [&](Value v) {
-                 return privateStacks.contains(v);
-               })))
-            return WalkResult::advance();
-          return WalkResult::interrupt();
-        }).wasInterrupted())
-      return false;
-    llvm::SetVector<Value> captures;
-    getUsedValuesDefinedAbove(source.getRegions(), captures);
-    captures.insert(source.operand_begin(), source.operand_end());
-    if (!llvm::all_of(captures, [&](Value v) {
-          auto mapped = mapping.lookupOrNull(v);
-          return mapped && mapped.getType() == v.getType();
-        }))
-      return false;
-    b.clone(source, mapping);
-    return true;
-  }
-
-  LogicalResult projectSingleOwnerLoop(scf::ForOp source, IRMapping &lane) {
-    SmallVector<Value> initial;
-    for (Value value : source.getInitArgs())
-      initial.push_back(lane.lookup(value));
-    LogicalResult bodyResult = success();
-    auto loop = b.create<scf::ForOp>(
-        loc, lane.lookup(source.getLowerBound()), lane.lookup(source.getUpperBound()),
-        lane.lookup(source.getStep()), initial,
-        [&](OpBuilder &builder, Location at, Value iv, ValueRange iterArgs) {
-          SmallVector<IRMapping, 1> bodyLane{lane};
-          bodyLane.front().map(source.getInductionVar(), iv);
-          bodyLane.front().map(source.getRegionIterArgs(), iterArgs);
-          bodyResult = lowerBlock(*source.getBody(), bodyLane);
-          SmallVector<Value> next;
-          if (succeeded(bodyResult))
-            for (Value value : source.getBody()->getTerminator()->getOperands())
-              next.push_back(bodyLane.front().lookup(value));
-          builder.create<scf::YieldOp>(at, succeeded(bodyResult) ? ValueRange(next) : iterArgs);
-        });
-    if (failed(bodyResult))
-      return failure();
-    lane.map(source.getResults(), loop.getResults());
-    return success();
-  }
-
-  LogicalResult
-  lowerBlock(Block &srcBb, SmallVectorImpl<IRMapping> &lanes,
-             Operation *stop = nullptr,
-             bool taskSetup = false) {
-    const bool vecActive = batchSimd && lanes.size() == size_t(batch);
-    auto end = stop ? stop->getIterator() : srcBb.getTerminator()->getIterator();
-    for (auto &op : llvm::make_range(srcBb.begin(), end)) {
-      if (!taskSetup && op.hasAttr("cpu.task_setup"))
-        continue;
-      auto bindGroupBuffer = [&](Operation &buffer) {
-        Value pointer = privateStacks.at(buffer.getResult(0));
-        return b.create<UnrealizedConversionCastOp>(
-            loc, buffer.getResultTypes(), ValueRange{pointer}).getResult(0);
-      };
-      if (op.hasAttr("cpu.group_once") &&
-          op.getName().getStringRef() == "cpu.local_buffer") {
-        Value view = bindGroupBuffer(op);
-        for (auto &lane : lanes)
-          lane.map(op.getResult(0), view);
-        continue;
-      }
-      if (auto group = dyn_cast<scf::ExecuteRegionOp>(op);
-          group && op.hasAttr("cpu.group_once")) {
-        llvm::SetVector<Value> captures;
-        getUsedValuesDefinedAbove(group->getRegions(), captures);
-        for (Value value : captures)
-          materializeScalarLanes(value, lanes);
-        IRMapping mapping = lanes.front();
-        for (auto &inst : group.getRegion().front().without_terminator()) {
-          if (inst.getName().getStringRef() == "cpu.local_buffer")
-            mapping.map(inst.getResult(0), bindGroupBuffer(inst));
-          else
-            b.clone(inst, mapping);
-        }
-        for (auto [result, value] :
-             llvm::zip_equal(group.getResults(), group.getRegion().front().back().getOperands()))
-          for (auto &lane : lanes)
-            lane.map(result, mapping.lookup(value));
-        continue;
-      }
-      if (batch == 1 && cloneSingleOwnerControl(op, lanes.front()))
-        continue;
-      if (auto w = dyn_cast<scf::WhileOp>(op)) {
-        for (auto init : w.getInits())
-          materializeScalarLanes(init, lanes);
-        for (IRMapping &lane : lanes) {
-          SmallVector<Value> initial;
-          for (Value v : w.getInits())
-            initial.push_back(lane.lookup(v));
-          auto loop = b.create<scf::WhileOp>(loc, w.getResultTypes(), initial);
-          IRMapping condition;
-          b.cloneRegionBefore(w.getBefore(), loop.getBefore(),
-                              loop.getBefore().end(), condition);
-          {
-            OpBuilder::InsertionGuard guard(b);
-            SmallVector<Location> argLocs(initial.size(), loc);
-            auto *body = b.createBlock(&loop.getAfter(), {},
-                                       w.getResultTypes(), argLocs);
-            SmallVector<IRMapping, 1> bodyMap{lane};
-            bodyMap.front().map(w.getAfterArguments(), body->getArguments());
-            Block &source = w.getAfter().front();
-            if (failed(lowerBlock(source, bodyMap)))
-              return failure();
-            SmallVector<Value> next;
-            for (Value v : source.back().getOperands())
-              next.push_back(bodyMap.front().lookup(v));
-            b.create<scf::YieldOp>(loc, next);
-          }
-          lane.map(w.getResults(), loop.getResults());
-        }
-        continue;
-      }
-      if (auto loop = dyn_cast<scf::ForOp>(op)) {
-        if (batch == 1 &&
-            llvm::none_of(loop.getResultTypes(), llvm::IsaPred<TensorType>)) {
-          if (failed(projectSingleOwnerLoop(loop, lanes.front())))
-            return failure();
-          continue;
-        }
-        if (lanes.size() > 1 && loop->hasAttr("cpu.serial_member_stores")) {
-          llvm::SetVector<Value> captures;
-          getUsedValuesDefinedAbove(loop->getRegions(), captures);
-          for (Value value : captures)
-            materializeScalarLanes(value, lanes);
-          for (Value bound : loop->getOperands())
-            materializeScalarLanes(bound, lanes);
-          for (IRMapping &lane : lanes) {
-            auto *forOp = makeOp(
-                b, loc, "for_range",
-                {lane.lookup(loop.getLowerBound()),
-                 lane.lookup(loop.getUpperBound()), lane.lookup(loop.getStep())},
-                {}, {}, 1);
-            Block &body = forOp->getRegion(0).emplaceBlock();
-            SmallVector<IRMapping, 1> bodyLane{lane};
-            bodyLane[0].map(loop.getInductionVar(),
-                            body.addArgument(b.getIndexType(), loc));
-            OpBuilder::InsertionGuard guard(b);
-            b.setInsertionPointToEnd(&body);
-            if (failed(lowerBlock(*loop.getBody(), bodyLane)))
-              return failure();
-            makeOp(b, loc, "end");
-          }
-          continue;
-        }
-        if (regionIsOwnerUniform(op, lanes)) {
-          bool savedSimd = batchSimd;
-          batchSimd = false;
-          SmallVector<IRMapping, 1> single{lanes[0]};
-          SmallVector<Value, 4> uSlots;
-          for (unsigned k = 0; k < loop.getNumRegionIterArgs(); ++k)
-            uSlots.push_back(declSlot(loop.getResult(k).getType(),
-                                      single[0].lookup(loop.getInitArgs()[k]),
-                                      loop.getInitArgs()[k]));
-          Value uLb = single[0].lookup(loop.getLowerBound());
-          Value uUb = single[0].lookup(loop.getUpperBound());
-          Value uSt = single[0].lookup(loop.getStep());
-          auto *uFor = makeOp(b, loc, "for_range", {uLb, uUb, uSt}, {}, {}, 1);
-          Block &uBb = uFor->getRegion(0).emplaceBlock();
-          Value uIv = uBb.addArgument(b.getIndexType(), loc);
-          {
-            OpBuilder::InsertionGuard ug(b);
-            b.setInsertionPointToEnd(&uBb);
-            SmallVector<IRMapping, 1> bodySingle{single[0]};
-            bodySingle[0].map(loop.getInductionVar(), uIv);
-            for (unsigned k = 0; k < loop.getNumRegionIterArgs(); ++k)
-              bodySingle[0].map(loop.getRegionIterArgs()[k],
-                                readSlot(uSlots[k]));
-            if (failed(lowerBlock(*loop.getBody(), bodySingle))) {
-              batchSimd = savedSimd;
-              return failure();
-            }
-            auto *uTerm = loop.getBody()->getTerminator();
-            for (unsigned k = 0; k < loop.getNumRegionIterArgs(); ++k)
-              writeSlot(uSlots[k], bodySingle[0].lookup(uTerm->getOperand(k)));
-            makeOp(b, loc, "end");
-          }
-          for (unsigned k = 0; k < loop.getNumRegionIterArgs(); ++k)
-            single[0].map(loop.getResult(k), readSlot(uSlots[k]));
-          batchSimd = savedSimd;
-          for (Value r : loop.getResults()) {
-            Value val0 = single[0].lookup(r);
-            for (auto &m : lanes)
-              m.map(r, val0);
-          }
-          continue;
-        }
-        materializeScalarLanes(loop.getLowerBound(), lanes);
-        materializeScalarLanes(loop.getUpperBound(), lanes);
-        materializeScalarLanes(loop.getStep(), lanes);
-        unsigned numIter = loop.getNumRegionIterArgs();
-        SmallVector<SmallVector<Value, 4>, 16> slots(lanes.size());
-        SmallVector<Value, 4> vecSlots(numIter, Value{});
-        bool hasWideIter = false;
-        for (unsigned k = 0; k < numIter; ++k) {
-          Value initOrig = loop.getInitArgs()[k];
-          Type resTy = loop.getResult(k).getType();
-          if (isWideVal(initOrig)) {
-            hasWideIter = true;
-            wideBufValues.insert(loop.getRegionIterArgs()[k]);
-            wideBufValues.insert(loop.getResult(k));
-            for (size_t l = 0; l < lanes.size(); ++l)
-              slots[l].push_back(Value{});
-            continue;
-          }
-          if (vecActive && !isa<ShapedType>(resTy) && canBatchVecType(resTy) &&
-              !resTy.isInteger(1)) {
-            vecSlots[k] = declBatchVecSlot(batchVecType(resTy),
-                                           getBatchVec(initOrig, lanes));
-            for (size_t l = 0; l < lanes.size(); ++l)
-              slots[l].push_back(Value{});
-            continue;
-          }
-          materializeScalarLanes(initOrig, lanes);
-          for (size_t l = 0; l < lanes.size(); ++l) {
-            slots[l].push_back(declSlot(resTy, lanes[l].lookup(initOrig), initOrig));
-          }
-        }
-        if (hasWideIter)
-          emitZeroWideAccBuf();
-
-        Value lb = lanes[0].lookup(loop.getLowerBound());
-        Value ub = lanes[0].lookup(loop.getUpperBound());
-        Value step = lanes[0].lookup(loop.getStep());
-        auto *forOp = makeOp(b, loc, "for_range", {lb, ub, step}, {}, {}, 1);
-        Block &fBb = forOp->getRegion(0).emplaceBlock();
-        Value iv = fBb.addArgument(b.getIndexType(), loc);
-        {
-          OpBuilder::InsertionGuard fg(b);
-          b.setInsertionPointToEnd(&fBb);
-          SmallVector<IRMapping, 16> bodyLanes(lanes.begin(), lanes.end());
-          for (size_t l = 0; l < bodyLanes.size(); ++l) {
-            bodyLanes[l].map(loop.getInductionVar(), iv);
-            for (unsigned k = 0; k < numIter; ++k)
-              if (slots[l][k])
-                bodyLanes[l].map(loop.getRegionIterArgs()[k],
-                                 readSlot(slots[l][k]));
-          }
-          for (unsigned k = 0; k < numIter; ++k)
-            if (vecSlots[k])
-              batchVecs[loop.getRegionIterArgs()[k]] = readSlot(vecSlots[k]);
-          if (failed(lowerBlock(*loop.getBody(), bodyLanes)))
-            return failure();
-          auto *term = loop.getBody()->getTerminator();
-          SmallVector<Value, 4> nextVecVals(numIter, Value{});
-          for (unsigned k = 0; k < numIter; ++k) {
-            if (vecSlots[k])
-              nextVecVals[k] = getBatchVec(term->getOperand(k), bodyLanes);
-            else if (slots[0][k])
-              materializeScalarLanes(term->getOperand(k), bodyLanes);
-          }
-          for (unsigned k = 0; k < numIter; ++k)
-            if (vecSlots[k])
-              writeSlot(vecSlots[k], nextVecVals[k]);
-          for (size_t l = 0; l < bodyLanes.size(); ++l) {
-            SmallVector<Value, 4> nextVals(numIter, Value{});
-            for (unsigned k = 0; k < numIter; ++k)
-              if (slots[l][k])
-                nextVals[k] = bodyLanes[l].lookup(term->getOperand(k));
-            for (unsigned k = 0; k < numIter; ++k)
-              if (slots[l][k])
-                writeSlot(slots[l][k], nextVals[k]);
-          }
-          makeOp(b, loc, "end");
-        }
-        for (unsigned k = 0; k < numIter; ++k)
-          if (vecSlots[k])
-            batchVecs[loop.getResult(k)] = readSlot(vecSlots[k]);
-        for (size_t l = 0; l < lanes.size(); ++l)
-          for (unsigned k = 0; k < numIter; ++k)
-            if (slots[l][k])
-              lanes[l].map(loop.getResult(k), readSlot(slots[l][k]));
-        continue;
-      }
-
-      if (auto branch = dyn_cast<scf::IfOp>(op)) {
-        unsigned numRes = branch.getNumResults();
-        bool hasElse = !branch.getElseRegion().empty();
-        if (regionIsOwnerUniform(op, lanes)) {
-          bool savedSimd = batchSimd;
-          batchSimd = false;
-          SmallVector<Value, 4> uResSlots;
-          for (unsigned k = 0; k < numRes; ++k)
-            uResSlots.push_back(declSlot(branch.getResult(k).getType(), Value{},
-                                         branch.thenYield().getOperand(k)));
-          auto uIf = b.create<scf::IfOp>(
-              loc, TypeRange{}, lanes[0].lookup(branch.getCondition()), hasElse);
-          {
-            OpBuilder::InsertionGuard tg(b);
-            b.setInsertionPointToStart(&uIf.getThenRegion().front());
-            SmallVector<IRMapping, 1> thenOne{lanes[0]};
-            if (failed(lowerBlock(branch.getThenRegion().front(), thenOne))) {
-              batchSimd = savedSimd;
-              return failure();
-            }
-            auto *tTerm = branch.getThenRegion().front().getTerminator();
-            for (unsigned k = 0; k < numRes; ++k)
-              writeSlot(uResSlots[k], thenOne[0].lookup(tTerm->getOperand(k)));
-          }
-          if (hasElse) {
-            OpBuilder::InsertionGuard eg(b);
-            b.setInsertionPointToStart(&uIf.getElseRegion().front());
-            SmallVector<IRMapping, 1> elseOne{lanes[0]};
-            if (failed(lowerBlock(branch.getElseRegion().front(), elseOne))) {
-              batchSimd = savedSimd;
-              return failure();
-            }
-            auto *eTerm = branch.getElseRegion().front().getTerminator();
-            for (unsigned k = 0; k < numRes; ++k)
-              writeSlot(uResSlots[k], elseOne[0].lookup(eTerm->getOperand(k)));
-          }
-          batchSimd = savedSimd;
-          for (unsigned k = 0; k < numRes; ++k) {
-            Value val0 = readSlot(uResSlots[k]);
-            for (auto &m : lanes)
-              m.map(branch.getResult(k), val0);
-          }
-          continue;
-        }
-        // Pure scalar/vector conditional value selection (`a if cond else b`):
-        // lower directly to SIMD select when both regions only materialize
-        // side-effect-free constants.
-        if (vecActive && numRes == 1 && hasElse &&
-            !isWideVal(branch.thenYield().getOperand(0)) &&
-            canBatchVecType(branch.getResult(0).getType()) &&
-            !branch.getResult(0).getType().isInteger(1) &&
-            batchVecs.contains(branch.getCondition())) {
-          auto onlyConsts = [](Block &blk) {
-            return llvm::all_of(blk.without_terminator(), [](Operation &inner) {
-              return isa<arith::ConstantOp, arith::ConstantIndexOp>(inner);
-            });
-          };
-          if (onlyConsts(branch.getThenRegion().front()) &&
-              onlyConsts(branch.getElseRegion().front())) {
-            for (Operation &cOp :
-                 branch.getThenRegion().front().without_terminator())
-              for (size_t l = 0; l < lanes.size(); ++l)
-                (void)lowerSingleOp(cOp, l, lanes[l]);
-            for (Operation &cOp :
-                 branch.getElseRegion().front().without_terminator())
-              for (size_t l = 0; l < lanes.size(); ++l)
-                (void)lowerSingleOp(cOp, l, lanes[l]);
-            Type resTy = branch.getResult(0).getType();
-            batchVecs[branch.getResult(0)] =
-                makeOp(b, loc, "simd_select",
-                       {getBatchVec(branch.getCondition(), lanes),
-                        getBatchVec(branch.thenYield().getOperand(0), lanes),
-                        getBatchVec(branch.elseYield().getOperand(0), lanes)},
-                       {batchVecType(resTy)})
-                    ->getResult(0);
-            continue;
-          }
-        }
-        // Form the lane-zero address once. Only lanes selected by the author's
-        // guard may access memory; inactive lanes retain the original else
-        // value.
-        if (vecActive && numRes == 1 && hasElse &&
-            !isWideVal(branch.thenYield().getOperand(0)) &&
-            canBatchVecType(branch.getResult(0).getType()) &&
-            !branch.getResult(0).getType().isInteger(1) &&
-            batchVecs.contains(branch.getCondition()) &&
-            llvm::all_of(
-                branch.getElseRegion().front().without_terminator(),
-                [](Operation &op) { return isa<arith::ConstantOp>(op); })) {
-          memref::LoadOp theLoad;
-          bool thenPurePlusOneLoad = true;
-          for (Operation &top :
-               branch.getThenRegion().front().without_terminator()) {
-            if (auto ld = dyn_cast<memref::LoadOp>(top)) {
-              if (theLoad) {
-                thenPurePlusOneLoad = false;
-                break;
-              }
-              theLoad = ld;
-            } else if (!isa<arith::ConstantOp, arith::ConstantIndexOp,
-                            arith::AddIOp, arith::SubIOp,
-                            arith::IndexCastOp>(top)) {
-              thenPurePlusOneLoad = false;
-              break;
-            }
-          }
-          if (thenPurePlusOneLoad && theLoad &&
-              branch.thenYield().getOperand(0) == theLoad.getResult()) {
-            auto strides = argArray(theLoad.getMemref(), "cpu.strides");
-            auto checkContigInThen = [&](auto &self, Value v) -> bool {
-              if (!branch->isProperAncestor(
-                      v.getParentRegion()->getParentOp()))
-                return isContiguousLaneIndex(v, lanes);
-              if (auto add = v.getDefiningOp<arith::AddIOp>())
-                return (self(self, add.getLhs()) &&
-                        isLaneUniformVal(add.getRhs(), lanes)) ||
-                       (isLaneUniformVal(add.getLhs(), lanes) &&
-                        self(self, add.getRhs()));
-              if (auto sub = v.getDefiningOp<arith::SubIOp>())
-                return self(self, sub.getLhs()) &&
-                       isLaneUniformVal(sub.getRhs(), lanes);
-              return false;
-            };
-            auto uniform = [&](auto &self, Value i) -> bool {
-              if (isLaneUniformVal(i, lanes))
-                return true;
-              auto *def = i.getDefiningOp();
-              return def &&
-                     isa<arith::AddIOp, arith::SubIOp, arith::IndexCastOp>(
-                         def) &&
-                     llvm::all_of(def->getOperands(),
-                                  [&](Value v) { return self(self, v); });
-            };
-            bool leadUniform =
-                llvm::all_of(theLoad.getIndices().drop_back(),
-                             [&](Value idx) { return uniform(uniform, idx); });
-            if (!strides.empty() && strides[strides.size() - 1] == 1 &&
-                !theLoad.getIndices().empty() && leadUniform &&
-                checkContigInThen(checkContigInThen,
-                                  theLoad.getIndices().back())) {
-              Type resTy = branch.getResult(0).getType();
-              for (auto &op :
-                   branch.getElseRegion().front().without_terminator())
-                for (size_t l = 0; l < lanes.size(); ++l)
-                  if (failed(lowerSingleOp(op, l, lanes[l])))
-                    return failure();
-              Value condVec = getBatchVec(branch.getCondition(), lanes);
-              Value elseVec =
-                  getBatchVec(branch.elseYield().getOperand(0), lanes);
-              IRMapping m0 = lanes[0];
-              for (Value idx : theLoad.getIndices())
-                if (!branch->isProperAncestor(
-                        idx.getParentRegion()->getParentOp()))
-                  evalScalarIndexLane0(idx, m0);
-              for (Operation &top :
-                   branch.getThenRegion().front().without_terminator()) {
-                if (&top == theLoad.getOperation())
-                  continue;
-                for (Value operand : top.getOperands())
-                  if (!m0.contains(operand))
-                    evalScalarIndexLane0(operand, m0);
-                if (failed(lowerSingleOp(top, 0, m0)))
-                  return failure();
-              }
-              SmallVector<Value> idxs;
-              for (Value idx : theLoad.getIndices())
-                idxs.push_back(m0.lookup(idx));
-              Value ptr = m0.lookup(theLoad.getMemref());
-              Value addr = makeAddr(b, loc, ptr, idxs, strides.asArrayRef());
-              auto e = vecElemType(resTy);
-              batchVecs[branch.getResult(0)] =
-                  makeOp(
-                      b, loc, "masked_slice", {ptr, addr, condVec, elseVec},
-                      {batchVecType(resTy)},
-                      {b.getNamedAttr("width", b.getI64IntegerAttr(batch)),
-                       b.getNamedAttr(
-                           "bytes",
-                           b.getI64IntegerAttr(e.getIntOrFloatBitWidth() / 8))})
-                      ->getResult(0);
-              continue;
-            }
-          }
-        }
-        materializeScalarLanes(branch.getCondition(), lanes);
-        bool sharedCond = llvm::all_of(lanes, [&](IRMapping &m) {
-          return m.lookup(branch.getCondition()) ==
-                 lanes[0].lookup(branch.getCondition());
-        });
-        SmallVector<SmallVector<Value, 4>, 16> resSlots(lanes.size());
-        SmallVector<Value, 4> vecResSlots(numRes, Value{});
-        for (unsigned k = 0; k < numRes; ++k) {
-          Value origRef = branch.thenYield().getOperand(k);
-          Type resTy = branch.getResult(k).getType();
-          if (isWideVal(origRef)) {
-            wideBufValues.insert(branch.getResult(k));
-            for (size_t l = 0; l < lanes.size(); ++l)
-              resSlots[l].push_back(Value{});
-            continue;
-          }
-          if (sharedCond && vecActive && !isa<ShapedType>(resTy) &&
-              canBatchVecType(resTy) && !resTy.isInteger(1)) {
-            vecResSlots[k] = declBatchVecSlot(batchVecType(resTy), Value{});
-            for (size_t l = 0; l < lanes.size(); ++l)
-              resSlots[l].push_back(Value{});
-            continue;
-          }
-          for (size_t l = 0; l < lanes.size(); ++l)
-            resSlots[l].push_back(declSlot(resTy, Value{}, origRef));
-        }
-        if (sharedCond) {
-          auto newIf = b.create<scf::IfOp>(
-              loc, TypeRange{}, lanes[0].lookup(branch.getCondition()), hasElse);
-          if (branch->hasAttr("cpu.window_guard"))
-            newIf->setAttr("mojo_row.window_guard", b.getUnitAttr());
-          if (branch->hasAttr("cpu.window_branch"))
-            newIf->setAttr("mojo_row.window_branch", b.getUnitAttr());
-          {
-            OpBuilder::InsertionGuard tg(b);
-            auto &tBb = newIf.getThenRegion().front();
-            b.setInsertionPointToStart(&tBb);
-            SmallVector<IRMapping, 16> thenLanes(lanes.begin(), lanes.end());
-            if (failed(lowerBlock(branch.getThenRegion().front(), thenLanes)))
-              return failure();
-            auto *tTerm = branch.getThenRegion().front().getTerminator();
-            for (unsigned k = 0; k < numRes; ++k) {
-              if (vecResSlots[k])
-                writeSlot(vecResSlots[k],
-                          getBatchVec(tTerm->getOperand(k), thenLanes));
-              else if (resSlots[0][k])
-                materializeScalarLanes(tTerm->getOperand(k), thenLanes);
-            }
-            for (size_t l = 0; l < thenLanes.size(); ++l)
-              for (unsigned k = 0; k < numRes; ++k)
-                if (resSlots[l][k])
-                  writeSlot(resSlots[l][k],
-                            thenLanes[l].lookup(tTerm->getOperand(k)));
-          }
-          if (hasElse) {
-            OpBuilder::InsertionGuard eg(b);
-            auto &eBb = newIf.getElseRegion().front();
-            b.setInsertionPointToStart(&eBb);
-            SmallVector<IRMapping, 16> elseLanes(lanes.begin(), lanes.end());
-            if (failed(lowerBlock(branch.getElseRegion().front(), elseLanes)))
-              return failure();
-            auto *eTerm = branch.getElseRegion().front().getTerminator();
-            for (unsigned k = 0; k < numRes; ++k) {
-              if (vecResSlots[k])
-                writeSlot(vecResSlots[k],
-                          getBatchVec(eTerm->getOperand(k), elseLanes));
-              else if (resSlots[0][k])
-                materializeScalarLanes(eTerm->getOperand(k), elseLanes);
-            }
-            for (size_t l = 0; l < elseLanes.size(); ++l)
-              for (unsigned k = 0; k < numRes; ++k)
-                if (resSlots[l][k])
-                  writeSlot(resSlots[l][k],
-                            elseLanes[l].lookup(eTerm->getOperand(k)));
-          }
-        } else {
-          branch.walk([&](Operation *inner) {
-            for (Value operand : inner->getOperands())
-              if (!branch->isProperAncestor(
-                      operand.getParentRegion()->getParentOp()))
-                materializeScalarLanes(operand, lanes);
-          });
-          for (size_t l = 0; l < lanes.size(); ++l) {
-            SmallVector<IRMapping, 1> single{lanes[l]};
-            auto newIf = b.create<scf::IfOp>(
-                loc, TypeRange{}, single[0].lookup(branch.getCondition()),
-                hasElse);
-            {
-              OpBuilder::InsertionGuard tg(b);
-              b.setInsertionPointToStart(&newIf.getThenRegion().front());
-              if (failed(lowerBlock(branch.getThenRegion().front(), single)))
-                return failure();
-              auto *tTerm = branch.getThenRegion().front().getTerminator();
-              for (unsigned k = 0; k < numRes; ++k)
-                if (resSlots[l][k])
-                  writeSlot(resSlots[l][k],
-                            single[0].lookup(tTerm->getOperand(k)));
-            }
-            if (hasElse) {
-              OpBuilder::InsertionGuard eg(b);
-              b.setInsertionPointToStart(&newIf.getElseRegion().front());
-              if (failed(lowerBlock(branch.getElseRegion().front(), single)))
-                return failure();
-              auto *eTerm = branch.getElseRegion().front().getTerminator();
-              for (unsigned k = 0; k < numRes; ++k)
-                if (resSlots[l][k])
-                  writeSlot(resSlots[l][k],
-                            single[0].lookup(eTerm->getOperand(k)));
-            }
-          }
-        }
-        for (unsigned k = 0; k < numRes; ++k)
-          if (vecResSlots[k])
-            batchVecs[branch.getResult(k)] = readSlot(vecResSlots[k]);
-        for (size_t l = 0; l < lanes.size(); ++l)
-          for (unsigned k = 0; k < numRes; ++k)
-            if (resSlots[l][k])
-              lanes[l].map(branch.getResult(k), readSlot(resSlots[l][k]));
-        continue;
-      }
-
-      if (op.getName().getStringRef() == "cpu.owner_lane") {
-        for (auto [lane, mapping] : llvm::enumerate(lanes))
-          mapping.map(op.getResult(0), constIdx(b, loc, lane));
-        continue;
-      }
-      if (op.getName().getStringRef() == "cpu.buffer_store" &&
-          op.getNumOperands() == 4 &&
-          op.getOperand(1).getDefiningOp() &&
-          op.getOperand(1).getDefiningOp()->hasAttr("cpu.group_once")) {
-        Value raw = op.getOperand(0), token = op.getOperand(2);
-        Value storage = privateStacks.at(op.getOperand(1));
-        materializeScalarLanes(token, lanes);
-        if (vecActive) {
-          Value offset = makeAddr(b, loc, storage, {lanes.front().lookup(token)}, {batch});
-          makeOp(b, loc, "store_slice", {storage, offset, getBatchVec(raw, lanes)});
-        } else {
-          materializeScalarLanes(raw, lanes);
-          auto type = cast<MemRefType>(op.getOperand(1).getType());
-          for (auto &lane : lanes) {
-            Value offset = makeAddr(b, loc, storage,
-                {lane.lookup(token), lane.lookup(op.getOperand(3))}, {type.getDimSize(1), 1});
-            makeOp(b, loc, "store_scalar", {storage, offset, lane.lookup(raw)});
-          }
-        }
-        continue;
-      }
-      // Keep the group buffer as the backing store of a wide member until its
-      // consumer writes the member out. The vector read is already in CPU IR.
-      if (auto read = dyn_cast<vector::TransferReadOp>(op);
-          chunkedMode && read && read->hasOneUse() &&
-          (*read->getUsers().begin())->getName().getStringRef() == "cpu.lane_vector" &&
-          privateStacks.lookup(read.getSource()) == wideAccBuf && wideAccBuf)
-        continue;
-      if (op.getName().getStringRef() == "cpu.lane_vector")
-        if (auto read = op.getOperand(0).getDefiningOp<vector::TransferReadOp>();
-            chunkedMode && read && privateStacks.lookup(read.getSource()) == wideAccBuf && wideAccBuf) {
-          wideBufValues.insert(op.getResult(0));
-          continue;
-        }
-      if (op.hasAttr("cpu.group_score_load")) {
-        Value storage = privateStacks.at(op.getOperand(0));
-        Value key = op.getOperand(1), position = op.getOperand(2);
-        auto type = cast<MemRefType>(op.getOperand(0).getType());
-        materializeScalarLanes(key, lanes);
-        auto address = [&](IRMapping &lane) {
-          return makeAddr(b, loc, storage,
-                          {lane.lookup(key), lane.lookup(position)},
-                          {type.getDimSize(1), 1});
-        };
-        if (vecActive) {
-          batchVecs[op.getResult(0)] = loadContiguousSlice(
-              storage, address(lanes.front()), b.getF32Type(), batch);
-        } else {
-          for (auto &lane : lanes)
-            lane.map(op.getResult(0),
-                makeOp(b, loc, "load_scalar", {storage, address(lane)},
-                       {b.getF32Type()})->getResult(0));
-        }
-        continue;
-      }
-      if (op.getName().stripDialect() == "lane_sum" &&
-          isWideVal(op.getOperand(0))) {
-        auto mul = op.getOperand(0).getDefiningOp<arith::MulFOp>();
-        if (!mul)
-          return op.emitError("expected wide mulf feeding lane_sum");
-        Value lhsOrig = mul.getLhs(), rhsOrig = mul.getRhs();
-        int64_t kExt = memberLen(lhsOrig);
-        bool rhsCommon = llvm::all_of(
-            llvm::iota_range<size_t>(0, lanes.size(), false), [&](size_t l) {
-              return wideViews[l][rhsOrig].baseAddr ==
-                     wideViews[0][rhsOrig].baseAddr;
-            });
-        bool lhsCommon = llvm::all_of(
-            llvm::iota_range<size_t>(0, lanes.size(), false), [&](size_t l) {
-              return wideViews[l][lhsOrig].baseAddr ==
-                     wideViews[0][lhsOrig].baseAddr;
-            });
-        auto f32x16 = RankedTensorType::get({16}, b.getF32Type());
-        SmallVector<Value, 16> scalarDots;
-        for (size_t sub = 0; sub < lanes.size(); sub += 16) {
-          size_t subEnd = std::min(lanes.size(), sub + 16);
-          size_t subLen = subEnd - sub;
-          SmallVector<Value, 16> accVecs(subLen);
-          if (kExt <= 128) {
-            for (int64_t cOff = 0; cOff < kExt; cOff += 16) {
-              Value cIdx = constIdx(b, loc, cOff);
-              Value sharedRhs =
-                  rhsCommon ? loadWideChunkF32(wideViews[0][rhsOrig], cIdx, 16)
-                            : Value{};
-              Value sharedLhs =
-                  (!rhsCommon && lhsCommon)
-                      ? loadWideChunkF32(wideViews[0][lhsOrig], cIdx, 16)
-                      : Value{};
-              for (size_t l = sub; l < subEnd; ++l) {
-                Value lv =
-                    sharedLhs ? sharedLhs
-                              : loadWideChunkF32(wideViews[l][lhsOrig], cIdx, 16);
-                Value rv =
-                    sharedRhs ? sharedRhs
-                              : loadWideChunkF32(wideViews[l][rhsOrig], cIdx, 16);
-                Value prod = b.create<arith::MulFOp>(loc, lv, rv);
-                accVecs[l - sub] =
-                    (cOff == 0)
-                        ? prod
-                        : b.create<arith::AddFOp>(loc, accVecs[l - sub], prod);
-              }
-            }
-          } else {
-            SmallVector<Value, 16> accSlots;
-            for (size_t l = sub; l < subEnd; ++l) {
-              accSlots.push_back(
-                  makeOp(b, loc, "acc_decl", {}, {f32x16},
-                         {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
-                      ->getResult(0));
-            }
-            auto *cLoop = makeOp(
-                b, loc, "for_range",
-                {constIdx(b, loc, 0), constIdx(b, loc, kExt),
-                 constIdx(b, loc, 16)},
-                {}, {}, 1);
-            Block &cBb = cLoop->getRegion(0).emplaceBlock();
-            Value cIdx = cBb.addArgument(b.getIndexType(), loc);
-            {
-              OpBuilder::InsertionGuard cg(b);
-              b.setInsertionPointToEnd(&cBb);
-              Value sharedRhs =
-                  rhsCommon ? loadWideChunkF32(wideViews[0][rhsOrig], cIdx, 16)
-                            : Value{};
-              Value sharedLhs =
-                  (!rhsCommon && lhsCommon)
-                      ? loadWideChunkF32(wideViews[0][lhsOrig], cIdx, 16)
-                      : Value{};
-              for (size_t l = sub; l < subEnd; ++l) {
-                Value lv =
-                    sharedLhs ? sharedLhs
-                              : loadWideChunkF32(wideViews[l][lhsOrig], cIdx, 16);
-                Value rv =
-                    sharedRhs ? sharedRhs
-                              : loadWideChunkF32(wideViews[l][rhsOrig], cIdx, 16);
-                Value prod = b.create<arith::MulFOp>(loc, lv, rv);
-                Value sum = b.create<arith::AddFOp>(
-                    loc, readSlot(accSlots[l - sub]), prod);
-                writeSlot(accSlots[l - sub], sum);
-              }
-              makeOp(b, loc, "end");
-            }
-            for (size_t l = sub; l < subEnd; ++l)
-              accVecs[l - sub] = readSlot(accSlots[l - sub]);
-          }
-          if (vecActive && lanes.size() == 16 && subLen == 16) {
-            usesReduce16x16 = true;
-            batchVecs[op.getResult(0)] =
-                makeOp(b, loc, "reduce_sum_16x16", accVecs, {f32x16},
-                       {b.getNamedAttr(
-                           "ci.implementation",
-                           b.getStringAttr("exits/mojo::simd-reduce-16x16"))})
-                    ->getResult(0);
-          } else {
-            for (size_t l = sub; l < subEnd; ++l) {
-              Value dot =
-                  makeOp(b, loc, "lane_sum", {accVecs[l - sub]},
-                         {b.getF32Type()})
-                      ->getResult(0);
-              lanes[l].map(op.getResult(0), dot);
-              scalarDots.push_back(dot);
-            }
-          }
-        }
-        if (vecActive && lanes.size() < 16 &&
-            scalarDots.size() == lanes.size()) {
-          batchVecs[op.getResult(0)] =
-              makeOp(b, loc, "pack_apply", scalarDots,
-                     {RankedTensorType::get({batch}, b.getF32Type())},
-                     {b.getNamedAttr("kind", b.getStringAttr("id"))})
-                  ->getResult(0);
-        }
-        continue;
-      }
-
-      // Batched chunked in-place wide accumulation:
-      // addf(accBuf | mulf(accBuf, splat(alpha)), mulf(view, splat(beta)))
-      if (auto add = dyn_cast<arith::AddFOp>(op);
-          add && isWideVal(add.getResult())) {
-        auto isAccTerm = [&](Value v, Value &alphaOrig) -> bool {
-          if (wideBufValues.contains(v))
-            return true;
-          if (auto m = v.getDefiningOp<arith::MulFOp>()) {
-            if (wideBufValues.contains(m.getLhs()) &&
-                hasWideSplat(0, m.getRhs())) {
-              alphaOrig = m.getRhs();
-              return true;
-            }
-            if (wideBufValues.contains(m.getRhs()) &&
-                hasWideSplat(0, m.getLhs())) {
-              alphaOrig = m.getLhs();
-              return true;
-            }
-          }
-          return false;
-        };
-        Value alphaOrig;
-        Value accSide = isAccTerm(add.getLhs(), alphaOrig) ? add.getLhs()
-                                                           : add.getRhs();
-        if (!wideBufValues.contains(accSide) && !alphaOrig)
-          return op.emitError("unsupported wide addf accumulator operand");
-        Value mulSide = accSide == add.getLhs() ? add.getRhs() : add.getLhs();
-        auto mul = mulSide.getDefiningOp<arith::MulFOp>();
-        if (!mul)
-          return op.emitError("unsupported wide addf value operand");
-        Value viewOrig =
-            wideViews[0].count(mul.getLhs()) ? mul.getLhs() : mul.getRhs();
-        Value betaOrig =
-            viewOrig == mul.getLhs() ? mul.getRhs() : mul.getLhs();
-        int64_t kExt = memberLen(add.getResult());
-        bool viewCommon = llvm::all_of(
-            llvm::iota_range<size_t>(0, lanes.size(), false), [&](size_t l) {
-              return wideViews[l][viewOrig].baseAddr ==
-                     wideViews[0][viewOrig].baseAddr;
-            });
-        auto f32x16 = RankedTensorType::get({16}, b.getF32Type());
-        size_t subStep = alphaOrig ? 8 : 16;
-        for (size_t sub = 0; sub < lanes.size(); sub += subStep) {
-          size_t subEnd = std::min(lanes.size(), sub + subStep);
-          SmallVector<Value, 16> alphaVecs, betaVecs;
-          for (size_t l = sub; l < subEnd; ++l) {
-            if (alphaOrig) {
-              alphaVecs.push_back(
-                  makeOp(b, loc, "splat_scalar",
-                         {getWideSplatScalar(l, alphaOrig)}, {f32x16},
-                         {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
-                      ->getResult(0));
-            }
-            betaVecs.push_back(
-                makeOp(b, loc, "splat_scalar", {getWideSplatScalar(l, betaOrig)},
-                       {f32x16},
-                       {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
-                    ->getResult(0));
-          }
-          auto *cLoop = makeOp(
-              b, loc, "for_range",
-              {constIdx(b, loc, 0), constIdx(b, loc, kExt),
-               constIdx(b, loc, 16)},
-              {}, {}, 1);
-          Block &cBb = cLoop->getRegion(0).emplaceBlock();
-          Value cIdx = cBb.addArgument(b.getIndexType(), loc);
-          {
-            OpBuilder::InsertionGuard cg(b);
-            b.setInsertionPointToEnd(&cBb);
-            Value sharedV =
-                viewCommon ? loadWideChunkF32(wideViews[0][viewOrig], cIdx, 16)
-                           : Value{};
-            for (size_t l = sub; l < subEnd; ++l) {
-              Value v16 =
-                  sharedV ? sharedV
-                          : loadWideChunkF32(wideViews[l][viewOrig], cIdx, 16);
-              Value bufAddr = makeAddr(
-                  b, loc, wideAccBuf,
-                  {constIdx(b, loc, int64_t(l) * accStride), cIdx}, {1, 1});
-              Value cur16 =
-                  loadContiguousSlice(wideAccBuf, bufAddr, b.getF32Type(), 16);
-              if (alphaOrig)
-                cur16 = b.create<arith::MulFOp>(loc, cur16, alphaVecs[l - sub]);
-              Value prod = b.create<arith::MulFOp>(loc, v16, betaVecs[l - sub]);
-              Value upd = b.create<arith::AddFOp>(loc, cur16, prod);
-              makeOp(b, loc, "store_slice", {wideAccBuf, bufAddr, upd});
-            }
-            makeOp(b, loc, "end");
-          }
-        }
-        wideBufValues.insert(add.getResult());
-        continue;
-      }
-
-      if (tryLowerBatchVecOp(op, lanes))
-        continue;
-
-      for (Value operand : op.getOperands())
-        materializeScalarLanes(operand, lanes);
-
-      if (batch > 1 && op.hasAttr("mojo_row.pack_scalars")) {
-        SmallVector<Value, 16> scalars;
-        for (auto &m : lanes)
-          scalars.push_back(m.lookup(op.getOperand(0)));
-        Type outTy = op.getResult(0).getType();
-        auto packTy = RankedTensorType::get({batch}, outTy);
-        Value packed =
-            makeOp(b, loc, "pack_apply", scalars, {packTy},
-                   {b.getNamedAttr("kind",
-                                   b.getStringAttr(op.getName().stripDialect()))})
-                ->getResult(0);
-        for (size_t l = 0; l < lanes.size(); ++l) {
-          Value laneVal =
-              makeOp(b, loc, "extract_lane", {packed}, {outTy},
-                     {b.getNamedAttr("lane", b.getI64IntegerAttr(l))})
-                  ->getResult(0);
-          lanes[l].map(op.getResult(0), laneVal);
-        }
-        continue;
-      }
-
-      bool uniformResult =
-          lanes.size() > 1 && op.getNumResults() == 1 &&
-          !isa<TensorType>(op.getResult(0).getType()) &&
-          (isMemoryEffectFree(&op) || isa<memref::LoadOp>(op)) &&
-          !op.getOperands().empty() &&
-          llvm::all_of(op.getOperands(),
-                       [&](Value opr) { return isLaneUniformVal(opr, lanes); });
-      for (size_t l = 0; l < lanes.size(); ++l) {
-        if (l > 0 && (op.hasAttr("cpu.owner_common") || uniformResult ||
-                      isa<arith::ConstantOp, arith::ConstantIndexOp>(op))) {
-          if (op.getNumResults() == 1 && isWideVal(op.getResult(0))) {
-            if (wideViews[0].count(op.getResult(0)))
-              wideViews[l][op.getResult(0)] = wideViews[0][op.getResult(0)];
-            if (wideSplats[0].count(op.getResult(0)))
-              wideSplats[l][op.getResult(0)] = wideSplats[0][op.getResult(0)];
-          } else {
-            lanes[l].map(op.getResult(0), lanes[0].lookup(op.getResult(0)));
-          }
-          continue;
-        }
-        if (failed(lowerSingleOp(op, l, lanes[l])))
-          return failure();
-      }
-
-      // Pre-expand top-level per-owner wide slices once into L1d f32 invPrepackBuf
-      if (auto offset = op.getAttrOfType<IntegerAttr>("cpu.packet_offset")) {
-        Value origVec = op.getResult(0);
-        int64_t kExt = memberLen(origVec);
-        int64_t invOff = offset.getInt();
-        if (kExt <= 128) {
-          for (int64_t cOff = 0; cOff < kExt; cOff += 16) {
-            Value cIdx = constIdx(b, loc, cOff);
-            for (size_t l = 0; l < lanes.size(); ++l) {
-              Value v16 = loadWideChunkF32(wideViews[l][origVec], cIdx, 16);
-              Value dstAddr = makeAddr(
-                  b, loc, invPrepackBuf,
-                  {constIdx(b, loc, int64_t(l) * invStride + invOff + cOff)},
-                  {1});
-              makeOp(b, loc, "store_slice", {invPrepackBuf, dstAddr, v16});
-            }
-          }
-        } else {
-          auto *pLoop = makeOp(
-              b, loc, "for_range",
-              {constIdx(b, loc, 0), constIdx(b, loc, kExt),
-               constIdx(b, loc, 16)},
-              {}, {}, 1);
-          Block &pBb = pLoop->getRegion(0).emplaceBlock();
-          Value cIdx = pBb.addArgument(b.getIndexType(), loc);
-          {
-            OpBuilder::InsertionGuard pg(b);
-            b.setInsertionPointToEnd(&pBb);
-            for (size_t l = 0; l < lanes.size(); ++l) {
-              Value v16 = loadWideChunkF32(wideViews[l][origVec], cIdx, 16);
-              Value dstAddr = makeAddr(
-                  b, loc, invPrepackBuf,
-                  {constIdx(b, loc, int64_t(l) * invStride + invOff), cIdx},
-                  {1, 1});
-              makeOp(b, loc, "store_slice", {invPrepackBuf, dstAddr, v16});
-            }
-            makeOp(b, loc, "end");
-          }
-        }
-        for (size_t l = 0; l < lanes.size(); ++l) {
-          wideViews[l][origVec] = WideViewRef{
-              invPrepackBuf,
-              constIdx(b, loc, int64_t(l) * invStride + invOff),
-              b.getF32Type(), kExt};
-        }
-      }
-    }
-    return success();
-  }
 };
 } // namespace
 
+
+namespace {
+void bindOwnerOperations(func::FuncOp fn, OpBuilder &b,
+                         llvm::iterator_range<Block::iterator> source,
+                         IRMapping &mapping) {
+  for (Operation &op : source)
+    b.clone(op, mapping);
+  for (auto [input, output] : mapping.getValueMap()) {
+    auto oldType = dyn_cast<RankedTensorType>(input.getType());
+    if (!oldType || oldType.hasStaticShape() || !intentdsl::kir::memberAxis(input))
+      continue;
+    int64_t extent = intentdsl::kir::memberExtent(fn, input, "cpu.shape");
+    int64_t width = llvm::PowerOf2Ceil(uint64_t(std::max<int64_t>(1, extent)));
+    output.setType(oldType.cloneWith(ArrayRef<int64_t>{width}, oldType.getElementType()));
+  }
+}
+
+void bindOwnerExp(Operation &owner) {
+  owner.walk([&](math::Exp2Op exp) {
+    if (!exp.getType().isF32() ||
+        !bitEnumContainsAll(exp.getFastmath(), arith::FastMathFlags::afn))
+      return;
+    OpBuilder b(exp);
+    Location loc = exp.getLoc();
+    Value scaled = b.create<arith::MulFOp>(
+        loc, exp.getOperand(), constF32(b, loc, 0.6931471824645996f), exp.getFastmath());
+    auto replacement = b.create<math::ExpOp>(loc, scaled, exp.getFastmath());
+    exp.getResult().replaceAllUsesWith(replacement);
+    exp.erase();
+  });
+}
+} // namespace
 
 static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
   auto fn = task.getParentOfType<func::FuncOp>();
@@ -2140,9 +781,10 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
   bool useCyclic = cyclicWorkers.getValue();
   int64_t ownerStep = workerBatch.getInt();
   bool projected = space.hasAttr("cpu.explicit_owner_group");
-  int64_t batch = projected ? 1 : ownerStep;
   auto windowAttr = space.getAttrOfType<IntegerAttr>("cpu.batch_score_window");
   auto foldTile = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_tile");
+  if (ownerStep > 1 && !projected)
+    return space.emitError("missing explicit CPU owner group for Mojo");
   VectorType foldPanel;
   if (foldTile)
     space.walk([&](vector::ContractionOp op) {
@@ -2161,26 +803,15 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
     }
   }
 
-  OrderedLowerer lowerer{fn, space, b, loc, batch};
-  lowerer.batchSimd =
-      !foldTile && batch >= 2 && llvm::isPowerOf2_64(uint64_t(batch));
-  if (auto packet = space.getAttrOfType<DictionaryAttr>("cpu.owner_packet")) {
-    lowerer.chunkedMode = true;
-    lowerer.invStride = packet.getAs<IntegerAttr>("invariant_stride").getInt();
-    lowerer.accExtent = packet.getAs<IntegerAttr>("accumulator_extent").getInt();
-    lowerer.accStride = packet.getAs<IntegerAttr>("accumulator_stride").getInt();
-  }
+  OrderedLowerer lowerer{fn, b, loc};
   auto projection = intentdsl::cpu::readProjectionOperands(space);
   auto &panel = projection.scores;
   bool matrixScores = panel && panel->dot->hasAttr("cpu.group_score_load");
   bool brg = matrixScores || bool(foldPanel);
-  if (brg && projection.valueContract) {
-    auto &value = projection.values;
-    if (!value)
-      return space.emitError("weighted contraction has no proven value view");
-    lowerer.valuePanel = value;
-  }
-  bool pv = bool(lowerer.valuePanel);
+  auto valuePanel = brg && projection.valueContract ? projection.values : std::nullopt;
+  if (brg && projection.valueContract && !valuePanel)
+    return space.emitError("weighted contraction has no proven value view");
+  bool pv = bool(valuePanel);
   bool packedPV = pv && panel->element.isBF16();
   bool checkFinite =
       pv && llvm::any_of(space.getRegion(0).front(), [](Operation &op) {
@@ -2188,12 +819,10 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
       });
   if (space.hasAttr("cpu.value_width") && !pv)
     return space.emitError("selected value panel has no explicit contraction");
-  lowerer.wideViews.resize(batch);
-  lowerer.wideSplats.resize(batch);
-  bool usesStack = !space.getRegion(0).front().getOps<memref::AllocaOp>().empty() ||
-                   bool(foldTile) || foundLocalBuf != nullptr ||
-                   matrixScores ||
-                   lowerer.invStride > 0 || lowerer.accExtent > 0;
+  bool usesStack = space.walk([](Operation *op) {
+    return isa<memref::AllocaOp>(op) || op->getName().getStringRef() == "cpu.local_buffer"
+        ? WalkResult::interrupt() : WalkResult::advance();
+  }).wasInterrupted();
 
   OperationState progState(loc, "mojo_row.ordered_program");
   progState.addAttribute("grain", b.getI64IntegerAttr(grain));
@@ -2232,8 +861,8 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
   if (brg) {
     prog->setAttr("brgemm", b.getUnitAttr());
     ownerFn->setAttr("brgemm", b.getUnitAttr());
-    lowerer.brgHandle = fnBb.addArgument(b.getIndexType(), loc);
-    lowerer.brgScratch = fnBb.addArgument(b.getIndexType(), loc);
+    fnBb.addArgument(b.getIndexType(), loc);
+    fnBb.addArgument(b.getIndexType(), loc);
     if (packedPV || checkFinite) {
       ownerFn->setAttr("packed_values", b.getUnitAttr());
       if (!packedPV)
@@ -2241,42 +870,20 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
       fnBb.addArgument(b.getIndexType(), loc);
       if (checkFinite) {
         ownerFn->setAttr("check_finite", b.getUnitAttr());
-        lowerer.packedNonfinite = fnBb.addArgument(b.getI32Type(), loc);
+        auto slot = cast<BlockArgument>(valuePanel->read->getOperand(0));
+        ownerFn->setAttr("finite_value_slot", b.getI64IntegerAttr(slot.getArgNumber()));
+        fnBb.addArgument(b.getI32Type(), loc);
       }
     }
   }
 
   b.setInsertionPointToEnd(&fnBb);
 
-  space.walk([&](Operation *op) {
-    if (op->getName().getStringRef() != "cpu.local_buffer" ||
-        !op->hasAttr("cpu.group_once"))
-      return;
-    Value pointer =
-        makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-            {b.getNamedAttr("dtype", op->getAttr("element_type")),
-             b.getNamedAttr("count", op->getAttr("elements"))})->getResult(0);
-    lowerer.privateStacks[op->getResult(0)] = pointer;
-    if (op->getAttrOfType<StringAttr>("role") == "value_panel")
-      lowerer.wideAccBuf = pointer;
-  });
-  for (auto alloc : space.getRegion(0).front().getOps<memref::AllocaOp>()) {
-    auto ty = alloc.getType();
-    lowerer.privateStacks[alloc.getResult()] =
-        makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-               {b.getNamedAttr("dtype", TypeAttr::get(ty.getElementType())),
-                b.getNamedAttr("count", b.getI64IntegerAttr(
-                     ty.getNumElements() *
-                     (intentdsl::cpu::isTaskPrivateBuffer(alloc) ? 1 : batch)))})
-            ->getResult(0);
-  }
   Block &ownerBody = space.getRegion(0).front();
   auto *setupEnd = intentdsl::cpu::taskSetupEnd(ownerBody);
   IRMapping taskValues;
+  taskValues.map(fn.getArguments(), paramVals);
   if (setupEnd != &ownerBody.front()) {
-    SmallVector<IRMapping, 1> setup(1);
-    for (auto [orig, target] : llvm::zip(fn.getArguments(), paramVals))
-      setup.front().map(orig, target);
     if (ownerSpan) {
       Value cursor = b.create<arith::IndexCastOp>(loc, b.getIndexType(), loArg);
       auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
@@ -2285,59 +892,12 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
             lowerer.argArray(space.getOperand(ax), "cpu.shape")[axes[ax]]);
         Value radix = constIdx(b, loc, extent);
         Value rem = b.create<arith::RemSIOp>(loc, cursor, radix);
-        setup.front().map(ownerBody.getArgument(ax), rem);
+        taskValues.map(ownerBody.getArgument(ax), rem);
         cursor = b.create<arith::DivSIOp>(loc, cursor, radix);
       }
     }
-    if (failed(lowerer.lowerBlock(ownerBody, setup, setupEnd, true)))
-      return failure();
-    for (auto &op : llvm::make_range(ownerBody.begin(), setupEnd->getIterator()))
-      for (Value value : op.getResults())
-        if (auto translated = setup.front().lookupOrNull(value))
-          taskValues.map(value, translated);
-  }
-  if (foundLocalBuf && projected) {
-    for (Operation &op : ownerBody.without_terminator()) {
-      if (op.getName().getStringRef() != "cpu.local_buffer" ||
-          op.hasAttr("cpu.group_once"))
-        continue;
-      lowerer.privateStacks[op.getResult(0)] =
-          makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-                 {b.getNamedAttr("dtype", op.getAttr("element_type")),
-                  b.getNamedAttr("count", op.getAttr("elements")),
-                  b.getNamedAttr("role", op.getAttr("role"))})->getResult(0);
-    }
-  } else if (foundLocalBuf) {
-    int64_t slots =
-        foundLocalBuf->getAttrOfType<IntegerAttr>("elements").getInt();
-    // Pad stack buffers by odd cache-line multiples to prevent 4 KiB page-offset
-    // memory disambiguation aliasing with the wide accumulator.
-    int64_t paddedScoreCount = batch * slots + ((batch * slots * 4) % 4096 == 0 ? 32 : 0);
-    SmallVector<NamedAttribute, 3> scoreAllocAttrs{
-        b.getNamedAttr("dtype", TypeAttr::get(b.getF32Type())),
-        b.getNamedAttr("count", b.getI64IntegerAttr(paddedScoreCount))};
-    if (auto roleAttr = foundLocalBuf->getAttrOfType<StringAttr>("role"))
-      scoreAllocAttrs.push_back(b.getNamedAttr("role", roleAttr));
-    lowerer.localStackBuf =
-        makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()}, scoreAllocAttrs)
-            ->getResult(0);
-  }
-  if (lowerer.invStride > 0) {
-    lowerer.invPrepackBuf =
-        makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-               {b.getNamedAttr("dtype", TypeAttr::get(b.getF32Type())),
-                b.getNamedAttr(
-                    "count",
-                    b.getI64IntegerAttr(batch * lowerer.invStride))})
-            ->getResult(0);
-  }
-  if (lowerer.accStride > 0 && !lowerer.wideAccBuf) {
-    lowerer.wideAccBuf =
-        makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-               {b.getNamedAttr("dtype", TypeAttr::get(b.getF32Type())),
-                b.getNamedAttr("count",
-                               b.getI64IntegerAttr(batch * lowerer.accStride))})
-            ->getResult(0);
+    bindOwnerOperations(fn, b, llvm::make_range(ownerBody.begin(), setupEnd->getIterator()),
+                        taskValues);
   }
 
   Value loInt = b.create<arith::IndexCastOp>(loc, b.getIndexType(), loArg);
@@ -2362,7 +922,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
       for (Operation &bop : srcBody.without_terminator()) {
         bool dep = bop.hasAttr("cpu.vector_member");
         if (!dep) {
-          if (failed(lowerer.lowerSingleOp(bop, 0, invMap)))
+          if (failed(lowerer.lowerSingleOp(bop, invMap)))
             return failure();
         }
       }
@@ -2461,10 +1021,6 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
   Value owner = oBb.addArgument(b.getIndexType(), loc);
 
   b.setInsertionPointToEnd(&oBb);
-  SmallVector<IRMapping, 16> lanes(batch, taskValues);
-  for (auto [origArg, newParam] : llvm::zip(fn.getArguments(), paramVals))
-    for (auto &m : lanes)
-      m.map(origArg, newParam);
   int64_t pitch = 1;
   for (unsigned ax : intentdsl::cpu::ownerRadices(space)) {
     int64_t ext = std::max<int64_t>(
@@ -2472,7 +1028,6 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
     auto padded = pitch == 1 && innerAttr && ax == unsigned(innerAttr.getInt())
                       ? space.getAttrOfType<IntegerAttr>("cpu.owner_pitch")
                       : IntegerAttr{};
-    int64_t logical = ext;
     if (padded)
       ext = padded.getInt();
     Value base =
@@ -2493,46 +1048,19 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
                          .getResult()
                    : b.create<arith::RemSIOp>(loc, base, constIdx(b, loc, ext))
                          .getResult());
-    if (padded && !projected)
-      coord = b.create<arith::MinSIOp>(loc, coord,
-                                      constIdx(b, loc, logical - batch));
-    for (int64_t l = 0; l < batch; ++l) {
-      Value laneCoord = coord;
-      if (batch > 1 && pitch == 1 && innerAttr &&
-          unsigned(innerAttr.getInt()) == ax && l > 0)
-        laneCoord = addIdx(b, loc, coord, l);
-      lanes[l].map(srcBody.getArgument(ax), laneCoord);
-    }
-    if (lowerer.batchSimd && pitch == 1 && innerAttr &&
-        unsigned(innerAttr.getInt()) == ax) {
-      lowerer.innerOwnerArg = srcBody.getArgument(ax);
-      Value baseI64 = b.create<arith::IndexCastOp>(loc, b.getI64Type(), coord);
-      auto i64VecTy = RankedTensorType::get({batch}, b.getI64Type());
-      lowerer.batchVecs[srcBody.getArgument(ax)] =
-          makeOp(b, loc, "simd_iota_add", {baseI64}, {i64VecTy},
-                 {b.getNamedAttr("width", b.getI64IntegerAttr(batch))})
-              ->getResult(0);
-    }
+    taskValues.map(srcBody.getArgument(ax), coord);
     pitch *= ext;
   }
 
-  if (failed(lowerer.lowerBlock(srcBody, lanes)))
-    return failure();
+  bindOwnerOperations(fn, b, llvm::make_range(setupEnd->getIterator(),
+                                              srcBody.getTerminator()->getIterator()), taskValues);
   makeOp(b, loc, "end");
   b.setInsertionPointToEnd(&fnBb);
   if (brg)
     makeOp(b, loc, "panel_return", {}, {},
            {b.getNamedAttr("code", b.getI32IntegerAttr(0))});
   makeOp(b, loc, "end");
-  if (lowerer.usesReduce16x16) {
-    OpBuilder::InsertionGuard rg(b);
-    b.setInsertionPointToStart(&kOuter);
-    makeOp(b, loc, "runtime_source", {}, {},
-           {b.getNamedAttr(
-               "implementation",
-               FlatSymbolRefAttr::get(fn.getContext(),
-                                      "exits/mojo::simd-reduce-16x16"))});
-  }
+  bindOwnerExp(*ownerFn);
 
   // Region 1: entry.c (structured C host function + OpenMP loop + kernel call)
   Block &hBb = prog->getRegion(1).emplaceBlock();
@@ -2585,7 +1113,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
                                             : panel->depth & ~int64_t(1)))});
   }
   if (packedPV || checkFinite) {
-    auto &value = *lowerer.valuePanel;
+    auto &value = *valuePanel;
     cFn->setAttr("packed_values", b.getUnitAttr());
     auto arg = cast<BlockArgument>(value.read->getOperand(0));
     if (!packedPV)
@@ -2647,6 +1175,119 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
 }
 
 namespace {
+Operation *ownerFunction(Operation *op) {
+  for (auto *parent = op->getParentOp(); parent; parent = parent->getParentOp())
+    if (parent->getName().getStringRef() == "mojo_row.owner_fn")
+      return parent;
+  return nullptr;
+}
+
+struct OwnerMember : RewritePattern {
+  OwnerMember(MLIRContext *ctx, StringRef name) : RewritePattern(name, 1, ctx) {}
+
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rw) const override {
+    if (!ownerFunction(op))
+      return failure();
+    auto fn = op->getParentOfType<func::FuncOp>();
+    IRMapping operands;
+    operands.map(op->getOperands(), op->getOperands());
+    if (op->getName().getStringRef() == "cpu.lane_vector") {
+      Value input = op->getOperand(0);
+      auto inType = cast<VectorType>(input.getType());
+      int64_t width = cast<RankedTensorType>(op->getResult(0).getType()).getNumElements();
+      if (width != inType.getNumElements()) {
+        auto read = input.getDefiningOp<vector::TransferReadOp>();
+        if (!read || read.getMask() || !read.isDimInBounds(0) ||
+            !read.getPermutationMap().isMinorIdentity() || width < inType.getNumElements())
+          return rw.notifyMatchFailure(op, "the narrow member needs an in-bounds transfer");
+        auto reg = VectorType::get({width}, inType.getElementType());
+        Value live = rw.create<arith::ConstantIndexOp>(op->getLoc(), inType.getNumElements());
+        Value mask = rw.create<vector::CreateMaskOp>(
+            op->getLoc(), reg.clone(rw.getI1Type()), ValueRange{live});
+        Value padded = rw.create<vector::TransferReadOp>(
+            op->getLoc(), reg, read.getSource(), read.getIndices(), read.getPermutationMap(),
+            read.getPadding(), mask, rw.getBoolArrayAttr({true}));
+        operands.map(input, padded);
+      }
+    }
+    OrderedLowerer lowerer{fn, rw, op->getLoc()};
+    if (failed(lowerer.lowerSingleOp(*op, operands)))
+      return failure();
+    SmallVector<Value> results;
+    for (Value value : op->getResults())
+      results.push_back(operands.lookup(value));
+    rw.replaceOp(op, results);
+    return success();
+  }
+};
+
+struct OwnerStackBuffer : RewritePattern {
+  OwnerStackBuffer(MLIRContext *ctx, StringRef name) : RewritePattern(name, 1, ctx) {}
+
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rw) const override {
+    auto *owner = ownerFunction(op);
+    auto type = dyn_cast<MemRefType>(op->getResult(0).getType());
+    if (!owner || !type || !type.hasStaticShape() || !type.getLayout().isIdentity())
+      return failure();
+    int64_t count = type.getNumElements();
+    SmallVector<NamedAttribute> attrs{
+        rw.getNamedAttr("dtype", TypeAttr::get(type.getElementType())),
+        rw.getNamedAttr("count", rw.getI64IntegerAttr(count))};
+    if (auto role = op->getAttrOfType<StringAttr>("role");
+        role && (role == "score_window" || role == "packed_queries" || role == "score_cache"))
+      attrs.push_back(rw.getNamedAttr("role", role));
+    Value pointer;
+    {
+      OpBuilder::InsertionGuard guard(rw);
+      rw.setInsertionPointToStart(&owner->getRegion(0).front());
+      pointer = makeOp(rw, op->getLoc(), "stack_alloc", {}, rw.getIndexType(), attrs)
+                    ->getResult(0);
+    }
+    rw.replaceOpWithNewOp<UnrealizedConversionCastOp>(op, type, pointer);
+    return success();
+  }
+};
+
+struct OwnerFinite : RewritePattern {
+  explicit OwnerFinite(MLIRContext *ctx) : RewritePattern("cpu.all_finite", 1, ctx) {}
+
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rw) const override {
+    auto *owner = ownerFunction(op);
+    if (!owner)
+      return failure();
+    auto slot = owner->getAttrOfType<IntegerAttr>("finite_value_slot");
+    if (!slot) {
+      rw.replaceOpWithNewOp<arith::ConstantIntOp>(op, 0, 1);
+      return success();
+    }
+    auto args = owner->getRegion(0).front().getArguments();
+    auto arity = owner->getAttrOfType<IntegerAttr>("user_arity").getInt();
+    if (args.size() != size_t(arity + 6) || op->getOperand(0) != args[slot.getInt()])
+      return op->emitError("missing finiteness check for the packed view");
+    auto zero = rw.create<arith::ConstantIntOp>(op->getLoc(), 0, 32);
+    rw.replaceOpWithNewOp<arith::CmpIOp>(
+        op, arith::CmpIPredicate::eq, args.back(), zero);
+    return success();
+  }
+};
+
+struct OwnerRegion : OpRewritePattern<scf::ExecuteRegionOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::ExecuteRegionOp op,
+                                PatternRewriter &rw) const override {
+    if (!ownerFunction(op) || !llvm::hasSingleElement(op.getRegion()))
+      return failure();
+    auto &block = op.getRegion().front();
+    auto yield = cast<scf::YieldOp>(block.getTerminator());
+    SmallVector<Value> results(yield.getOperands());
+    rw.eraseOp(yield);
+    rw.inlineBlockBefore(&block, op);
+    rw.replaceOp(op, results);
+    return success();
+  }
+};
+
 struct RealizeOwnerTask : RewritePattern {
   RealizeOwnerTask(MLIRContext *ctx, const TargetProfile &profile)
       : RewritePattern("cpu.owner_task", 1, ctx), profile(profile) {}
@@ -2673,6 +1314,22 @@ struct RealizeOwnerTask : RewritePattern {
 void registerOwnerTaskPatterns(Unit &unit, DialectGate &gate) {
   gate.illegalOps.insert("cpu.owner_task");
   gate.illegalOps.insert("cpu.join");
+  std::vector<std::string> memberRoots = {
+      "cpu.slice_read", "cpu.slice_write", "cpu.lane_splat", "cpu.lane_vector",
+      "cpu.lane_sum", "cpu.local_buffer", "cpu.all_finite", "memref.alloca",
+      scf::ExecuteRegionOp::getOperationName().str()};
+  gate.illegalOps.insert(memberRoots.begin(), memberRoots.end());
+  unit.patterns.push_back(
+      {{"owner-member", "mojo@realized", PatternKind::Rewrite, std::move(memberRoots),
+        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &) {
+          auto *ctx = patterns.getContext();
+          for (auto name : {"cpu.slice_read", "cpu.slice_write", "cpu.lane_splat",
+                            "cpu.lane_vector", "cpu.lane_sum"})
+            patterns.add<OwnerMember>(ctx, name);
+          patterns.add<OwnerStackBuffer>(ctx, "cpu.local_buffer");
+          patterns.add<OwnerStackBuffer>(ctx, "memref.alloca");
+          patterns.add<OwnerFinite, OwnerRegion>(ctx);
+        }, true, {}, {}}, COMPILERINFRA_SOURCE});
   unit.patterns.push_back(
       {{"owner-task", "mojo@realized", PatternKind::Rewrite,
         {"cpu.owner_task", "cpu.join"},

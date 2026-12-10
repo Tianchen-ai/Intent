@@ -23,6 +23,9 @@ struct Conditional : OpConversionPattern<scf::IfOp> {
     for (NamedAttribute attr : op->getDiscardableAttrDictionary())
       if (!isa<StringAttr>(attr.getValue()))
         branch->setAttr(attr.getName(), attr.getValue());
+    for (StringRef mark : {"window_guard", "window_branch"})
+      if (auto attr = op->getAttr(("cpu." + mark).str()))
+        branch->setAttr(("mojo_row." + mark).str(), attr);
     auto moveArm = [&](Region &from, Region &to) {
       rw.inlineRegionBefore(from, to, to.end());
       auto &body = to.front();

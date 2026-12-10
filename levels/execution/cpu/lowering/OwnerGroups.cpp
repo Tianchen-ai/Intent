@@ -158,12 +158,11 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
   auto grain = space.getAttrOfType<IntegerAttr>("cpu.grain");
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
   auto pitch = space.getAttrOfType<IntegerAttr>("cpu.owner_pitch");
-  bool shiftedMatrix = pitch && machine.materializeMatrixScores;
+  bool bufferedGroup = machine.materializeMatrixScores &&
+      (space.hasAttr("cpu.owner_packet") || space.hasAttr("cpu.batch_score_window"));
   if (!width || width.getInt() < 2 || !axis || !grain || !axes ||
       grain.getInt() % width.getInt() ||
       space.hasAttr("cpu.explicit_owner_group") || space.hasAttr("cpu.fold_tile") ||
-      (!shiftedMatrix && (space.hasAttr("cpu.owner_packet") ||
-       (machine.materializeMatrixScores && space.hasAttr("cpu.batch_score_window")))) ||
       space.hasAttr("cpu.column_partitions") ||
       space.hasAttr("cpu.owner_vector_lanes"))
     return;
@@ -175,20 +174,17 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
     return;
   bool unsupported = space.walk([&](Operation *op) {
     if (op->hasAttr("cpu.prefix_bound") ||
-        (op->hasAttr("cpu.score_product") &&
-         !(shiftedMatrix && op->hasAttr("cpu.group_score_load"))) ||
-        (!shiftedMatrix && (op->hasAttr("cpu.group_once") ||
+        (op->hasAttr("cpu.score_product") && !machine.materializeMatrixScores) ||
+        (!bufferedGroup && (op->hasAttr("cpu.group_once") ||
          op->getName().getStringRef() == "cpu.owner_lane")))
       return WalkResult::interrupt();
     for (Value value : op->getResults()) {
       if (auto type = dyn_cast<VectorType>(value.getType()); type && type.getRank() > 1 &&
-          !(shiftedMatrix && op->getParentOfType<scf::ExecuteRegionOp>()))
+          !(bufferedGroup && op->getParentOfType<scf::ExecuteRegionOp>()))
         return WalkResult::interrupt();
-      if (machine.materializeMatrixScores && isa<RankedTensorType>(value.getType())) {
-        auto member = kir::memberAxis(value);
-        if (!member || (!shiftedMatrix && kir::memberExtent(fn, value, "cpu.shape") >= 64))
-          return WalkResult::interrupt();
-      }
+      if (machine.materializeMatrixScores && isa<RankedTensorType>(value.getType()) &&
+          !kir::memberAxis(value))
+        return WalkResult::interrupt();
     }
     return WalkResult::advance();
   }).wasInterrupted();
@@ -202,7 +198,7 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
                                         body.getTerminator()->getIterator()))
     ops.push_back(&op);
   OpBuilder b(startOp);
-  if (shiftedMatrix)
+  if (bufferedGroup)
     for (Operation *op : ops)
       if (op->getName().getStringRef() == "cpu.local_buffer" &&
           op->getAttrOfType<StringAttr>("role") == "score_window")
@@ -222,10 +218,10 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
     Value offset = b.create<arith::ConstantIndexOp>(loc, lane);
     members[lane].map(start, b.create<arith::AddIOp>(loc, base, offset).getResult());
   }
-  projectMembers(b, ops, members, shiftedMatrix);
+  projectMembers(b, ops, members, bufferedGroup);
   for (auto *op : llvm::reverse(ops))
     op->erase();
-  if (shiftedMatrix) {
+  if (bufferedGroup) {
     space.removeAttr("cpu.owner_packet");
     space.walk([](Operation *op) { op->removeAttr("cpu.packet_offset"); });
   }

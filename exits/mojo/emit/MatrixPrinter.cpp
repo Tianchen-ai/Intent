@@ -211,7 +211,7 @@ TerminalPrinter mojoMatrixPrinter() {
   p.allowEnumStringAttr("mojo_row.vnni_dot4", "rhs_packing",
                         {"signed-dot4-panels"});
   p.allowEnumStringAttr("mojo_row.stack_alloc", "role",
-                        {"score_cache", "score_window", "window_addrs"});
+                        {"score_cache", "score_window", "window_addrs", "packed_queries"});
   p.allowEnumStringAttr("mojo_row.simd_cmpi", "pred",
                         {"eq", "ne", "lt", "le", "gt", "ge"});
   p.allowEnumStringAttr("mojo_row.pack_apply", "kind",
