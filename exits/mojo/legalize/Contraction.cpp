@@ -139,7 +139,7 @@ struct FoldGemm : OpRewritePattern<vector::ContractionOp> {
     auto atOrigin = [](auto transfer) {
       return llvm::all_of(transfer.getIndices(), [](Value v) { return matchPattern(v, m_Zero()); });
     };
-    if (!full(a) || !full(b) || !full(out) || !atOrigin(out))
+    if (!full(a) || !full(b) || !full(out) || op->getNextNode() != out.getOperation())
       return failure();
     auto m = rw.getAffineDimExpr(0), n = rw.getAffineDimExpr(1), k = rw.getAffineDimExpr(2);
     auto map = [&](ArrayRef<AffineExpr> dims) {
@@ -162,6 +162,10 @@ struct FoldGemm : OpRewritePattern<vector::ContractionOp> {
         rhs.getElementType() != element || !result.getElementType().isF32())
       return failure();
     bool update = !matchPattern(op.getAcc(), m_PosZeroFloat());
+    // The bridge uses add_c to select both the accumulator update and
+    // the orientation of the right operand.
+    if (update == transposed)
+      return failure();
     if (update) {
       auto acc = op.getAcc().getDefiningOp<vector::TransferReadOp>();
       if (!full(acc) || acc.getSource() != out.getSource() || !atOrigin(acc) ||
@@ -172,11 +176,21 @@ struct FoldGemm : OpRewritePattern<vector::ContractionOp> {
     if (!worker || !worker->hasAttr("brgemm"))
       return failure();
     auto args = worker.getBody().front().getArguments().drop_front(worker.getUserArity());
-    Value dest = stackPointer(out.getSource(), result.getNumElements(), rw.getF32Type());
+    auto stack = [&](auto transfer) -> Value {
+      if (!atOrigin(transfer))
+        return {};
+      auto type = transfer.getVectorType();
+      auto storage = dyn_cast<MemRefType>(transfer.getSource().getType());
+      if (!storage || storage.getShape() != type.getShape() ||
+          !storage.getLayout().isIdentity())
+        return {};
+      return stackPointer(transfer.getSource(), type.getNumElements(), type.getElementType());
+    };
+    Value dest = stack(out);
     auto rs = contiguousRows(b, rhs.getDimSize(1));
     auto ls = contiguousRows(a, lhs.getDimSize(1));
-    Value packed = ls ? Value() : stackPointer(a.getSource(), lhs.getNumElements(), element);
-    if (args.size() < 4 || !dest || !rs || (!ls && (!packed || !atOrigin(a))) ||
+    Value packed = ls ? Value() : stack(a);
+    if (args.size() < 4 || !dest || !rs || (!ls && !packed) ||
         !matchPattern(b.getIndices().back(), m_Zero()) ||
         !matchPattern(a.getIndices().back(), m_Zero()))
       return failure();
@@ -192,6 +206,9 @@ struct FoldGemm : OpRewritePattern<vector::ContractionOp> {
         ptr(b, rs), dest, Value(), num(result.getDimSize(0)), num(result.getDimSize(1)),
         num(lhs.getDimSize(1)), num(lhs.getDimSize(1)), num(rhs.getDimSize(1)), num(update));
     call->setAttr("ci.implementation", engine);
+    for (StringRef name : {"fastmath", "denormal-fp-math", "denormal-fp-math-f32"})
+      if (auto attr = op->getAttr(name))
+        call->setAttr(name, attr);
     rw.create<MojoCheckStatus>(loc, call.getResult());
     rw.eraseOp(out);
     rw.eraseOp(op);
