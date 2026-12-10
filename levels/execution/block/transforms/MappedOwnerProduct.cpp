@@ -90,14 +90,13 @@ struct PanelPoint : ConversionPattern {
   OwnerTiles &tiles;
 };
 
-struct FinishPanel : PanelConversion<UnrealizedConversionCastOp> {
+struct BroadcastPanel : PanelConversion<iblock::TileBroadcast> {
   using PanelConversion::PanelConversion;
-  LogicalResult matchAndRewrite(UnrealizedConversionCastOp op, OpAdaptor args,
+  LogicalResult matchAndRewrite(iblock::TileBroadcast op, OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
     OpBuilder::InsertionGuard saved(tiles.b);
     tiles.b.setInsertionPoint(op);
-    rw.replaceOp(op, tiles.broadcast(args.getInputs().front(),
-                                     op->getResult(0).getType()));
+    rw.replaceOp(op, tiles.broadcast(args.getValue(), op.getExpanded().getType()));
     return success();
   }
 };
@@ -129,18 +128,19 @@ FailureOr<Value> materializePanel(OwnerTiles &tiles, scf::ForOp source,
   SmallVector<Operation *> work;
   for (Operation *op : slice)
     work.push_back(b.clone(*op, map));
-  auto end = b.create<UnrealizedConversionCastOp>(
-      loc, TypeRange{tiles.shaped({rows * columns}, root.getType())},
-      map.lookupOrDefault(root));
-  work.push_back(end);
-  Value panel = tiles.reshapeTile(end->getResult(0), {rows, columns});
+  auto result = b.create<iblock::TileBroadcast>(
+      loc, tiles.shaped({rows * columns}, root.getType()),
+      map.lookupOrDefault(root), -1);
+  work.push_back(result);
+  Value panel = b.create<iblock::MatrixReshape>(
+      loc, tiles.shaped({rows, columns}, root.getType()), result.getExpanded());
 
   DenseSet<Operation *> sourceOps(work.begin(), work.end());
   ConversionTarget target(*b.getContext());
   target.markUnknownOpDynamicallyLegal(
       [&](Operation *op) { return !sourceOps.contains(op); });
   RewritePatternSet patterns(b.getContext());
-  patterns.add<PanelLiteral, PanelRead, PanelPoint, FinishPanel>(tiles);
+  patterns.add<PanelLiteral, PanelRead, PanelPoint, BroadcastPanel>(tiles);
   DenseSet<Operation *> unconverted;
   ConversionConfig config;
   config.unlegalizedOps = &unconverted;
