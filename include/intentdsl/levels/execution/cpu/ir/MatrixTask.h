@@ -2,7 +2,19 @@
 #include "intentdsl/levels/algorithm/kir/ir/ContractionShape.h"
 #include "intentdsl/levels/algorithm/kir/ir/Matrix.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include <cmath>
 namespace intentdsl::cpu {
+inline double matrixRowBlocks(const kir::ContractionShape &shape, int64_t rows) {
+  double blocks = std::ceil(double(shape.m) / rows);
+  if (!shape.routed)
+    return blocks * shape.batches;
+  // All groups partition the same route table. Each additional interval can
+  // introduce at most one padded row block at a group boundary.
+  if (!shape.m || !shape.batches)
+    return 0.;
+  return std::min<double>(shape.m, blocks + shape.batches - 1);
+}
+
 struct MatrixImplementation {
   int64_t rows, cols, depth, lanes;
   std::string id = {};

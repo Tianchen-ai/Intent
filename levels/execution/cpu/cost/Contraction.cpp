@@ -3,7 +3,7 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 void matrixCost(Unit &u) {
   u.costModels.push_back(
-      {{"matrix-work", u.qualify("matrix-partition"), "2",
+      {{"matrix-work", u.qualify("matrix-partition"), "3",
         [](mlir::Operation *op, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -13,9 +13,10 @@ void matrixCost(Unit &u) {
             return g.takeError();
           auto t = mlir::cast<mlir::DenseI64ArrayAttr>(c.value);
           auto *caps = ctx.target.services.get<intentdsl::cpu::MatrixMachine>();
-          double mb = std::ceil(double(g->m) / t[0]);
+          double rowBlocks = intentdsl::cpu::matrixRowBlocks(*g, t[0]);
+          double mb = rowBlocks / std::max<int64_t>(1, g->batches);
           double nc = std::ceil(double(g->n) / t[1]);
-          double jobs = mb * nc * g->batches;
+          double jobs = rowBlocks * nc;
           auto workers =
               ctx.target.services.get<intentdsl::cpu::RowMachine>()->workers;
           int64_t packCode = t[4];

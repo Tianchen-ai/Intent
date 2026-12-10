@@ -32,7 +32,7 @@ int64_t packedScoreDepth(const compilerinfra::TargetProfile &profile, int64_t ro
 
 void nativePanelCost(compilerinfra::Unit &u) {
   u.costModels.push_back(
-      {{"amx-panels", "levels/execution/cpu::matrix-partition", "1",
+      {{"amx-panels", "levels/execution/cpu::matrix-partition", "2",
         [](mlir::Operation *op, const compilerinfra::StructuralCandidate &c,
            compilerinfra::CostContext &ctx)
             -> llvm::Expected<compilerinfra::CostEstimate> {
@@ -43,14 +43,20 @@ void nativePanelCost(compilerinfra::Unit &u) {
           if (!g)
             return g.takeError();
           compilerinfra::CostEstimate e;
-          e.scope = "one Weft AMX task";
+          e.scope = "one Weft AMX worker wave";
           e.bottleneck = "BF16 snapshot validation, packing and tile transfers";
           double inputBytes = 2.0 * (t[0] + t[1]) * g->k;
           auto read = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns");
           auto write = intentdsl::quantity(ctx, "write_1_private_bw", "B/ns");
-          e.terms["snapshot_bytes"] = {inputBytes, "B"};
-          e.timeNs = inputBytes * (2.0 / read.value_or(16.0) +
-                                   2.0 / write.value_or(16.0));
+          auto workers = ctx.target.services.get<intentdsl::cpu::RowMachine>()->workers;
+          double jobs = intentdsl::cpu::matrixRowBlocks(*g, t[0]) *
+                        std::ceil(double(g->n) / t[1]);
+          // Calibration reports aggregate private-cache bandwidth. Price
+          // the independent snapshot and repacking work of every active task.
+          double snapshotBytes = std::min<double>(workers, jobs) * inputBytes;
+          e.terms["snapshot_bytes_per_wave"] = {snapshotBytes, "B"};
+          e.timeNs = snapshotBytes * (2.0 / read.value_or(16.0) +
+                                      2.0 / write.value_or(16.0));
           return e;
         }},
        COMPILERINFRA_SOURCE});
@@ -177,8 +183,8 @@ void nativePanelCost(compilerinfra::Unit &u) {
                     0.0, std::min(64.0, colStride * rawElemBytes) - rawElemBytes);
                 double rhsBanks = rhsBatch < 0 ? 1.0 : double(g->batches);
                 double lhsBanks = lhsBatch < 0 ? 1.0 : double(g->batches);
-                double jobs = std::ceil(double(g->m) / t[0]) *
-                              std::ceil(double(g->n) / t[1]) * g->batches;
+                double jobs = intentdsl::cpu::matrixRowBlocks(*g, t[0]) *
+                              std::ceil(double(g->n) / t[1]);
                 double waves =
                     std::max(1.0, std::ceil(jobs / std::max<int64_t>(1, workers)));
                 auto read1Bw = intentdsl::quantity(ctx, "read_1", "B/ns");
@@ -246,8 +252,8 @@ void nativePanelCost(compilerinfra::Unit &u) {
                rate = intentdsl::quantity(ctx, "vector", "FLOP/ns");
           auto workers =
               ctx.target.services.get<intentdsl::cpu::RowMachine>()->workers;
-          double jobs = std::ceil(double(g->m) / t[0]) *
-                        std::ceil(double(g->n) / t[1]) * g->batches;
+          double jobs = intentdsl::cpu::matrixRowBlocks(*g, t[0]) *
+                        std::ceil(double(g->n) / t[1]);
           double waves = std::max(1.0, std::ceil(jobs / workers));
           constexpr double kTlsLookupNs = 8.0;
 
