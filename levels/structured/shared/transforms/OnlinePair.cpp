@@ -884,14 +884,4 @@ prepareOnlineOwnerStrips(Operation &scope, int64_t width,
                                      marker);
   return applyOnlinePatterns(scope, std::move(patterns));
 }
-bool isWidenedIncreasingIndex(Value product, Value iv, int64_t distance) {
-  auto multiply = product.getDefiningOp<arith::MulIOp>();
-  if (!multiply || !multiply.getType().isInteger(64))
-    return false;
-  auto widened = multiply.getLhs().getDefiningOp<arith::ExtSIOp>();
-  auto width = getConstantIntValue(multiply.getRhs());
-  return iv.getType().isInteger(32) && widened && widened.getIn() == iv &&
-         width == distance && distance > 0 &&
-         distance <= INT64_MAX / (int64_t{1} << 31);
-}
 } // namespace intentdsl::shared

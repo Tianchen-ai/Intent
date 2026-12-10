@@ -47,8 +47,4 @@ mlir::LogicalResult prepareOnlineOwnerStrips(
     llvm::function_ref<bool(mlir::scf::ForOp)> canPlace, const OnlineLanes &,
     llvm::StringRef panelWidth, llvm::StringRef marker);
 
-// A signed i32 IV extended before multiplying by a positive distance cannot
-// wrap in i64, including offsets in [0, distance).
-bool isWidenedIncreasingIndex(mlir::Value product, mlir::Value iv,
-                              int64_t distance);
 } // namespace intentdsl::shared
