@@ -18,5 +18,7 @@ bool planWideOwnerTile(mlir::func::FuncOp, mlir::Operation &space,
 void addOwnerLoopSchedule(mlir::OpPassManager &,
                           const compilerinfra::TargetProfile &);
 void addOwnerGroupSchedule(mlir::OpPassManager &, int64_t vectorBits);
+void addOwnerGroupProjection(mlir::OpPassManager &,
+                             const compilerinfra::TargetProfile &);
 
 } // namespace intentdsl::cpu

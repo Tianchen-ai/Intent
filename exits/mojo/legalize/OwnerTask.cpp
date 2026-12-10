@@ -2332,7 +2332,9 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
     return space.emitError("missing CPU worker schedule");
   int64_t grain = workerGrain.getInt();
   bool useCyclic = cyclicWorkers.getValue();
-  int64_t batch = workerBatch.getInt();
+  int64_t ownerStep = workerBatch.getInt();
+  bool projected = space.hasAttr("cpu.explicit_owner_group");
+  int64_t batch = projected ? 1 : ownerStep;
   auto windowAttr = space.getAttrOfType<IntegerAttr>("cpu.batch_score_window");
   auto foldTile = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_tile");
   auto productFold = foldTile ? intentdsl::kir::foldProducts(space, fn, facts)
@@ -2524,7 +2526,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
   auto innerAttr = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
 
   Value scalarLo = loInt;
-  if (batch == 1 && !brg && !pv && !windowAttr && !foundLocalBuf &&
+  if (ownerStep == 1 && !brg && !pv && !windowAttr && !foundLocalBuf &&
       !useCyclic && !privateColumns && axes && axes.size() == 1 &&
       srcBody.getNumArguments() == 1) {
     if (auto width =
@@ -2633,7 +2635,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
   }
 
   auto *ownerLoop = makeOp(
-      b, loc, "for_range", {scalarLo, hiInt, constIdx(b, loc, batch)}, {}, {}, 1);
+      b, loc, "for_range", {scalarLo, hiInt, constIdx(b, loc, ownerStep)}, {}, {}, 1);
   Block &oBb = ownerLoop->getRegion(0).emplaceBlock();
   Value owner = oBb.addArgument(b.getIndexType(), loc);
 

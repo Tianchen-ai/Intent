@@ -206,6 +206,7 @@ void bind(Unit &u) {
               intentdsl::cpu::addOrderedProjections(pm, p, /*resume=*/true);
               intentdsl::cpu::addNativeVectorLowering(pm, caps->vectorBits);
               intentdsl::cpu::addOwnerGroupSchedule(pm, caps->vectorBits);
+              intentdsl::cpu::addOwnerGroupProjection(pm, p);
             }
             if (phase == "callable")
               publishABI(pm);
