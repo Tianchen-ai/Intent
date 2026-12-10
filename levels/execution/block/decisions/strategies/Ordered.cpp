@@ -85,7 +85,7 @@ static bool isLargeScalarOwnerSpace(Operation *space, const TargetProfile &p,
 static int64_t directWidth(Operation *space, const TargetProfile &p, int64_t count) {
   if (space->hasAttr("block.mapped_panel") && p.services.get<OwnerMachine>() &&
       p.services.get<OwnerMachine>()->mappedPanelProducts)
-    if (auto product = mappedProduct(space, p.services.get<CallFacts>()))
+    if (auto product = mappedProductShape(*space, p.services.get<CallFacts>()))
       for (int64_t width : {8192, 4096, 2048, 1024, 512, 256})
         if (product->tile(width).first) return width;
   return isLargeScalarOwnerSpace(space, p, count) ? 512 : 128;
@@ -156,7 +156,7 @@ static LogicalResult planOwnerAccess(func::FuncOp fn, const OwnerMachine &caps,
     return space.emitError("invalid matrix fragment height");
   DenseI64ArrayAttr panel;
   if (caps.mappedPanelProducts && tile && space.hasAttr("block.mapped_panel"))
-    if (auto product = mappedProduct(&space, nullptr)) {
+    if (auto product = mappedProductShape(space, nullptr)) {
       auto [rows, cols] = product->tile(tile.getInt());
       if (rows)
         panel = b.getDenseI64ArrayAttr({rows, cols, 32});

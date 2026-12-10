@@ -1,16 +1,161 @@
 #include "OwnerConversion.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/execution/block/ir/MappedProduct.h"
+#include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #define GET_OP_CLASSES
 #include "intentdsl/levels/execution/block/Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/algorithm/kir/Ops.h.inc"
 
 namespace intentdsl::block {
+std::pair<int64_t, int64_t> MappedProductShape::tile(int64_t owners) const {
+  if (owners < 256 || owners > 8192 || !llvm::isPowerOf2_64(owners))
+    return {};
+  int64_t rows = int64_t{1} << (llvm::Log2_64(owners) / 2);
+  int64_t cols = owners / rows;
+  return m % rows || n % cols ? std::pair<int64_t, int64_t>{}
+                             : std::pair{rows, cols};
+}
+
 namespace {
+struct MappedProduct {
+  MappedProductShape shape;
+  scf::ForOp loop;
+  Value left, right;
+  memref::StoreOp store;
+};
+
+// Source operands must be projectable to [owner, depth]. Walk their SSA
+// definitions and prove that each access reads a view disjoint from publication.
+std::optional<unsigned> operandAxes(Value root, scf::ForOp loop, Block &owners,
+                                    func::FuncOp fn, Value output,
+                                    const CallFacts *facts) {
+  DenseMap<Value, unsigned> known;
+  known[owners.getArgument(0)] = 1;
+  known[owners.getArgument(1)] = 2;
+  known[loop.getInductionVar()] = 4;
+  auto visit = [&](auto &&self, Value value) -> std::optional<unsigned> {
+    if (auto it = known.find(value); it != known.end())
+      return it->second;
+    auto *op = value.getDefiningOp();
+    if (value.getParentBlock() != loop.getBody() &&
+        value.getParentBlock() != &owners)
+      return 0;
+    if (!op || !value.getType().isIntOrIndexOrFloat())
+      return {};
+    ValueRange inputs = op->getOperands();
+    if (auto read = dyn_cast<memref::LoadOp>(op)) {
+      auto view = dyn_cast<BlockArgument>(read.getMemRef());
+      if (!view || view.getOwner() != &fn.front() ||
+          !orderedViewsDisjoint(fn, facts, view, output))
+        return {};
+      inputs = read.getIndices();
+    } else if (!isa<arith::ConstantOp>(op) &&
+               !(op->hasTrait<OpTrait::Elementwise>() &&
+                 !op->getNumRegions() && op->getNumResults() == 1 &&
+                 isMemoryEffectFree(op))) {
+      return {};
+    }
+    unsigned mask = 0;
+    for (Value input : inputs) {
+      auto axes = self(self, input);
+      if (!axes)
+        return {};
+      mask |= *axes;
+    }
+    known[value] = mask;
+    return mask;
+  };
+  return visit(visit, root);
+}
+
+std::optional<MappedProduct> analyzeMappedProduct(Operation &space,
+                                                  const CallFacts *facts) {
+  auto fn = space.getParentOfType<func::FuncOp>();
+  if (!fn || fn->hasAttr("kir.strict_numerics") ||
+      fn->getAttrOfType<StringAttr>("kir.normalization") == "source" ||
+      fn->getAttrOfType<StringAttr>("kir.fp_contract") == "off")
+    return {};
+  auto &body = space.getRegion(0).front();
+  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  auto stores = body.getOps<memref::StoreOp>();
+  if (body.getNumArguments() != 2 || !axes ||
+      axes.asArrayRef() != ArrayRef<int64_t>{0, 1} ||
+      !llvm::hasSingleElement(stores))
+    return {};
+  auto store = *stores.begin();
+  Value output = store.getMemRef(), result = store.getValue();
+  if (output != space.getOperand(0) || output != space.getOperand(1) ||
+      !llvm::equal(store.getIndices(), body.getArguments()))
+    return {};
+  if (result.getType().isF16() || result.getType().isBF16()) {
+    if (auto truncate = result.getDefiningOp<arith::TruncFOp>()) {
+      result = truncate.getIn();
+    } else if (auto map = result.getDefiningOp<kir::Map>();
+               map && map.getOpcode() == "cast" && !map->hasAttr("saturate") &&
+               map->getNumOperands() == 1) {
+      result = map->getOperand(0);
+    }
+  }
+  auto loop = result.getDefiningOp<scf::ForOp>();
+  if (!loop || loop->getBlock() != &body || !loop->hasAttr("block.native_product") ||
+      loop.getNumResults() != 1 || !result.getType().isF32() ||
+      !matchPattern(loop.getInitArgs()[0], m_PosZeroFloat()) ||
+      getConstantIntValue(loop.getLowerBound()) != 0 ||
+      getConstantIntValue(loop.getStep()) != 1)
+    return {};
+
+  SmallVector<Operation *> combiners;
+  Value term = matchReduction(loop.getRegionIterArgs(), 0, combiners);
+  if (!term || combiners.size() != 1 || !isa<arith::AddFOp>(combiners.front()))
+    return {};
+  auto product = term.getDefiningOp<arith::MulFOp>();
+  if (!product)
+    return {};
+  auto leftExt = product.getLhs().getDefiningOp<arith::ExtFOp>();
+  auto rightExt = product.getRhs().getDefiningOp<arith::ExtFOp>();
+  if (!leftExt || !rightExt)
+    return {};
+  Value left = leftExt.getIn(), right = rightExt.getIn();
+  auto element = left.getType();
+  if (!(element.isF16() || element.isBF16()) || right.getType() != element ||
+      kir::requiresSourceDot(loop, element))
+    return {};
+  auto lhs = operandAxes(left, loop, body, fn, output, facts);
+  auto rhs = operandAxes(right, loop, body, fn, output, facts);
+  if (lhs == 6 && rhs == 5) {
+    std::swap(left, right);
+  } else if (lhs != 5 || rhs != 6) {
+    return {};
+  }
+
+  // Replacing the owner region preserves its one publication. Read-only
+  // siblings have no ordering effect once its operands are projected.
+  for (Operation &op : body.without_terminator()) {
+    if (&op == store.getOperation())
+      continue;
+    auto effects = getEffectsRecursively(&op);
+    if (!effects || !llvm::all_of(*effects, [](const auto &effect) {
+          return isa<MemoryEffects::Read>(effect.getEffect());
+        }))
+      return {};
+  }
+  auto m = orderedArgDim(fn, facts, output, 0);
+  auto n = orderedArgDim(fn, facts, output, 1);
+  auto k = orderedStaticLoopExtent(loop, fn, facts);
+  if (!m || !n || !k || *m < 16 || *n < 32 || *k < 32 ||
+      *m % 16 || *n % 32 || *k % 32)
+    return {};
+  return MappedProduct{{*m, *n, *k}, loop, left, right, store};
+}
+
 template <class Op>
 struct PanelConversion : OpConversionPattern<Op> {
   explicit PanelConversion(OwnerTiles &tiles)
@@ -156,7 +301,7 @@ LogicalResult placeProduct(OwnerTiles &t, DenseI64ArrayAttr tile,
   auto &b = t.b;
   auto loc = t.loc;
   int64_t bm = tile[0], bn = tile[1], bk = tile[2];
-  auto columns = t.integer(product.n / bn);
+  auto columns = t.integer(product.shape.n / bn);
   Value block = t.pid(0);
   Value row = t.stepped(b.create<arith::MulIOp>(
       loc, b.create<arith::DivUIOp>(loc, block, columns), t.integer(bm)), bm);
@@ -164,7 +309,7 @@ LogicalResult placeProduct(OwnerTiles &t, DenseI64ArrayAttr tile,
       loc, b.create<arith::RemUIOp>(loc, block, columns), t.integer(bn)), bn);
   Type type = t.shaped({bm, bn}, b.getF32Type());
   auto accum = b.create<scf::ForOp>(
-      loc, t.integer(0), t.integer(product.k), t.integer(bk),
+      loc, t.integer(0), t.integer(product.shape.k), t.integer(bk),
       ValueRange{t.broadcast(t.scalar(0), type)});
   accum->setAttr("block.runtime_range", b.getUnitAttr());
   b.setInsertionPointToStart(accum.getBody());
@@ -191,9 +336,15 @@ struct MaterializeProduct : OpRewritePattern<iblock::OrderedOwnerSpace> {
     auto tile = op->getAttrOfType<DenseI64ArrayAttr>("block.product_tile");
     if (!tile)
       return failure();
-    auto product = mappedProduct(op, nullptr);
+    auto product = analyzeMappedProduct(*op, nullptr);
     if (!product)
       return rw.notifyMatchFailure(op, "selected matrix product lost its access proof");
+    auto width = op->getAttrOfType<IntegerAttr>("block.owner_tile");
+    if (!width)
+      return rw.notifyMatchFailure(op, "selected matrix product has no owner width");
+    auto [rows, cols] = product->shape.tile(width.getInt());
+    if (!rows || tile.asArrayRef() != ArrayRef<int64_t>{rows, cols, 32})
+      return rw.notifyMatchFailure(op, "selected matrix product has invalid tile dimensions");
     OwnerTiles tiles(op->getParentOfType<func::FuncOp>(), *op, "", {});
     tiles.blockFragments = true;
     tiles.program->removeAttr("block.mapped_panel");
@@ -206,6 +357,26 @@ struct MaterializeProduct : OpRewritePattern<iblock::OrderedOwnerSpace> {
   }
 };
 } // namespace
+
+void planMappedProduct(Operation &space, const CallFacts *facts) {
+  if (auto product = analyzeMappedProduct(space, facts)) {
+    auto [m, n, k] = product->shape;
+    space.setAttr("block.mapped_panel",
+                  DenseI64ArrayAttr::get(space.getContext(), {m, n, k}));
+  }
+}
+
+std::optional<MappedProductShape> mappedProductShape(Operation &space,
+                                                     const CallFacts *facts) {
+  if (auto shape = space.getAttrOfType<DenseI64ArrayAttr>("block.mapped_panel");
+      shape && shape.size() == 3 && shape[0] > 0 && shape[1] > 0 && shape[2] > 0)
+    return MappedProductShape{shape[0], shape[1], shape[2]};
+  // Resumed owner decisions can carry the marker from an older compiler.
+  if (space.hasAttrOfType<UnitAttr>("block.mapped_panel"))
+    if (auto product = analyzeMappedProduct(space, facts))
+      return product->shape;
+  return {};
+}
 
 void registerMappedProduct(compilerinfra::Unit &unit) {
   using namespace compilerinfra;

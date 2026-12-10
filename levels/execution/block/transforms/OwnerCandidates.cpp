@@ -64,9 +64,8 @@ void registerOwnerCandidates(Unit &u) {
                            Builder &b) {
     auto machine = p.services.get<OwnerMachine>();
     if (machine && machine->mappedPanelProducts &&
-        space.getName().getStringRef() == "block.owner_space" &&
-        mappedProduct(&space, p.services.get<intentdsl::CallFacts>()))
-      space.setAttr("block.mapped_panel", b.getUnitAttr());
+        space.getName().getStringRef() == "block.owner_space")
+      planMappedProduct(space, p.services.get<intentdsl::CallFacts>());
     if (space.getName().getStringRef() == "block.matrix_domain")
       space.walk([&](Operation *op) {
         if (op->getName().stripDialect() == "scaled_contract" ||

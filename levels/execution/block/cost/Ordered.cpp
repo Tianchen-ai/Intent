@@ -626,7 +626,7 @@ void orderedCost(Unit &u) {
             waveSetup = waves;
           }
           if (ctx.target.name == "triton" || ctx.target.name == "cutile") {
-            if (auto product = intentdsl::block::mappedProduct(op, f); op->hasAttr("block.mapped_panel") && product) {
+            if (auto product = intentdsl::block::mappedProductShape(*op, f)) {
               auto [rows, cols] = product->tile(w);
               bool native = choice.getAs<mlir::StringAttr>("memory") == "direct" && rows;
               auto stages = native ? product->k / 32 : product->k;
