@@ -15,9 +15,8 @@ inline mlir::Value privateStorage(mlir::Operation &op) {
   return alloc && alloc->getName().getStringRef() == "memref.alloca" ? v : mlir::Value{};
 }
 bool orderedOwners(mlir::func::FuncOp);
-mlir::LogicalResult verifyOwners(mlir::func::FuncOp, llvm::StringRef dialect);
-mlir::LogicalResult verifyOwnerBody(mlir::func::FuncOp, mlir::Operation &,
-                                    llvm::StringRef);
+mlir::LogicalResult verifyOwners(mlir::func::FuncOp);
+mlir::LogicalResult verifyOwnerBody(mlir::func::FuncOp, mlir::Operation &);
 int64_t ownerCount(mlir::Operation *, const CallFacts &);
 mlir::LogicalResult verifyProjectedOwners(mlir::Operation &, const CallFacts &);
 // The extent identity survives dtype conversions and scf loop carries.

@@ -3,8 +3,11 @@ include "mlir/Interfaces/SideEffectInterfaces.td"
 
 // Each coordinate identifies an independent logical owner. Its body can keep
 // SSA values across ordered scf.for iterations and read or write captured views.
-multiclass OrderedOwners<Dialect d, list<Trait> traits = []> {
-  def OwnerSpace : Op<d,"owner_space",!listconcat(traits, [RecursiveMemoryEffects, SingleBlock])> {
+multiclass OrderedOwners<Dialect d, list<Trait> traits = [],
+                         bit privateStorage = 0> {
+  def OwnerSpace : Op<d,"owner_space",!listconcat(traits, [OwnerRegion, RecursiveMemoryEffects, SingleBlock])> {
+    let extraClassDeclaration = "bool supportsPrivateStorage() { return " #
+                                !if(privateStorage, "true", "false") # "; }";
     let arguments=(ins Variadic<AnyMemRef>:$views,DenseI64ArrayAttr:$axes);
     let regions=(region AnyRegion:$body);
   }

@@ -7,6 +7,13 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/JSON.h"
+#include "intentdsl/levels/algorithm/kir/ir/Dialect.h"
+#include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "mlir/Bytecode/BytecodeOpInterface.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 using namespace mlir;
 namespace intentdsl::kir {
 std::optional<std::pair<BlockArgument, unsigned>> memberAxis(Value v) {
@@ -21,15 +28,22 @@ std::optional<std::pair<BlockArgument, unsigned>> memberAxis(Value v) {
   auto *op = v.getDefiningOp();
   if (auto cast = dyn_cast<tensor::CastOp>(op))
     return memberAxis(cast.getSource());
-  auto kind = op->getName().stripDialect();
-  if (kind == "slice_read" || kind == "lane_splat" || kind == "lane_vector") {
-    auto view =
-        dyn_cast<BlockArgument>(op->getOperand(kind == "slice_read" ? 0 : 1));
-    auto ax = op->getAttrOfType<IntegerAttr>("axis");
-    if (!view || !ax || ax.getInt() < 0 ||
-        ax.getInt() >= cast<MemRefType>(view.getType()).getRank())
+  auto extent = [](Value view, int64_t axis)
+      -> std::optional<std::pair<BlockArgument, unsigned>> {
+    auto capture = dyn_cast<BlockArgument>(view);
+    auto type = dyn_cast<MemRefType>(view.getType());
+    if (!capture || !type || axis < 0 || axis >= type.getRank())
       return std::nullopt;
-    return std::make_pair(view, unsigned(ax.getInt()));
+    return std::make_pair(capture, unsigned(axis));
+  };
+  if (auto slice = dyn_cast<OwnerSlice>(op))
+    return extent(slice.getOwnerView(), slice.getMemberAxis());
+  if (auto splat = dyn_cast<OwnerLaneSplat>(op))
+    return extent(splat.getSplatView(), splat.getSplatAxis());
+  if (op->getName().stripDialect() == "lane_vector") {
+    if (auto axis = op->getAttrOfType<IntegerAttr>("axis"))
+      return extent(op->getOperand(1), axis.getInt());
+    return std::nullopt;
   }
   if (auto loop = dyn_cast<scf::ForOp>(op))
     return memberAxis(loop.getInitArgs()[cast<OpResult>(v).getResultNumber()]);
@@ -97,31 +111,30 @@ LogicalResult verifyProjectedOwners(Operation &space, const CallFacts &facts) {
     LogicalResult ok = success();
     if (auto l = dyn_cast<memref::LoadOp>(o))
       ok = check(l.getMemref(), l.getIndices(), -1, o);
-    else if (o->getName().stripDialect() == "slice_read")
-      ok = check(o->getOperand(0), o->getOperands().drop_front(),
-                 o->getAttrOfType<IntegerAttr>("axis").getInt(), o);
+    else if (auto slice = dyn_cast<OwnerSlice>(o); slice && !slice.getStoredMember())
+      ok = check(slice.getOwnerView(), slice.getOwnerIndices(),
+                 slice.getMemberAxis(), o);
     return failed(ok) ? WalkResult::interrupt() : WalkResult::advance();
   });
   return success(!result.wasInterrupted());
 }
-LogicalResult verifyOwners(func::FuncOp fn, StringRef dialect) {
+LogicalResult verifyOwners(func::FuncOp fn) {
   auto &op = fn.front().front();
   if (!llvm::hasSingleElement(fn.getBody()) ||
       fn.front().getOperations().size() != 2)
     return fn.emitError("expected exactly one independent owner space");
-  return verifyOwnerBody(fn, op, dialect);
+  return verifyOwnerBody(fn, op);
 }
-LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
-                              StringRef dialect) {
-  if (op.getName().stripDialect() != "owner_space" ||
-      op.getName().getDialectNamespace() != dialect ||
+LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op) {
+  auto owner = dyn_cast<OwnerRegion>(&op);
+  if (!owner ||
       !llvm::hasSingleElement(op.getRegion(0)))
     return fn.emitError("expected one independent owner region");
   auto &body = op.getRegion(0).front();
   auto axes = op.getAttrOfType<DenseI64ArrayAttr>("axes");
   if (!axes || axes.size() != op.getNumOperands() ||
       body.getNumArguments() != op.getNumOperands() || body.empty() ||
-      body.back().getName().stripDialect() != "end")
+      !body.back().hasTrait<OpTrait::IsTerminator>() || body.back().getNumOperands())
     return op.emitError("owner axes and region signature disagree");
   auto attr = fn->getAttrOfType<StringAttr>("kir.abi");
   if (!attr)
@@ -136,10 +149,8 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
     return fn.emitError("ordered argument count mismatch");
   // The KIR map verifier already checked scalar signatures. Keep these source
   // types until the chosen exit can diagnose its supported combinations.
-  bool hasMaps = op.walk([](Operation *inner) {
-                     return inner->getName().getStringRef() == "kir.map"
-                                ? WalkResult::interrupt()
-                                : WalkResult::advance();
+  bool hasMaps = op.walk([](Map) {
+                     return WalkResult::interrupt();
                    }).wasInterrupted();
   for (auto [i, v] : llvm::enumerate(fn.getArguments())) {
     auto *entry = (*args)[i].getAsObject();
@@ -263,7 +274,7 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
     return newView || it->second == projection;
   };
   auto walk = op.getRegion(0).walk([&](Operation *child) {
-    if (dialect == "cpu") {
+    if (owner.supportsPrivateStorage()) {
       if (auto alloc = dyn_cast<memref::AllocaOp>(child)) {
         auto ty = alloc.getType();
         if (alloc->getBlock() != &body || ty.getRank() != 1 || !ty.hasStaticShape() ||
@@ -277,8 +288,7 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         return WalkResult::advance();
       }
       if (auto buffer = privateStorage(*child)) {
-        bool read = isa<memref::LoadOp>(child) ||
-                    child->getName().stripDialect() == "buffer_load";
+        bool read = child->getNumResults() == 1;
         Type elem = read ? child->getResult(0).getType() : child->getOperand(0).getType();
         if (child->getNumOperands() != (read ? 2u : 3u) ||
             elem != cast<MemRefType>(buffer.getType()).getElementType()) {
@@ -288,8 +298,8 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         return WalkResult::advance();
       }
     }
-    StringRef ns = child->getName().getDialectNamespace();
-    auto kind = child->getName().stripDialect();
+    bool arithmetic = child->hasTrait<OpTrait::Elementwise>() &&
+                      isMemoryEffectFree(child);
     auto sameDomain = [&](Value a, Value b) {
       if (!isa<RankedTensorType>(a.getType()))
         return true;
@@ -304,13 +314,13 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
                         isa_and_nonnull<arith::ConstantOp>(
                             child->getOperand(1).getDefiningOp()) &&
                         memberAxis(child->getOperand(0)).has_value();
-    if (ns == "arith" && child->getNumOperands() == 2 && !axisConstant &&
+    if (arithmetic && child->getNumOperands() == 2 && !axisConstant &&
         !sameDomain(child->getOperand(0), child->getOperand(1))) {
       child->emitError("member arithmetic requires identical logical axes");
       return WalkResult::interrupt();
     }
     if (auto select = dyn_cast<arith::SelectOp>(child);
-        ns == "arith" && select &&
+        select &&
         !sameDomain(select.getTrueValue(), select.getFalseValue())) {
       child->emitError("member select requires identical logical axes");
       return WalkResult::interrupt();
@@ -323,11 +333,12 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
           child->emitError("ordered carry changes its member extent");
           return WalkResult::interrupt();
         }
-    if (ns == dialect && (kind == "lane_splat" || kind == "slice_read" ||
-                          kind == "slice_write" || kind == "lane_sum")) {
-      auto v = kind == "slice_write" || kind == "lane_sum"
-                   ? child->getOperand(0)
-                   : child->getResult(0);
+    auto slice = dyn_cast<OwnerSlice>(child);
+    auto splat = dyn_cast<OwnerLaneSplat>(child);
+    auto sum = dyn_cast<OwnerLaneSum>(child);
+    if (slice || splat || sum) {
+      Value stored = slice ? slice.getStoredMember() : Value();
+      auto v = sum ? sum.getMembers() : stored ? stored : child->getResult(0);
       auto source = memberAxis(v);
       auto t = dyn_cast<RankedTensorType>(v.getType());
       if (!t || t.getRank() != 1 || !source ||
@@ -335,40 +346,39 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         child->emitError("missing member vector extent");
         return WalkResult::interrupt();
       }
-      if (kind == "lane_sum") {
+      if (sum) {
         if (t.getElementType().isF32())
           return WalkResult::advance();
         child->emitError("member sum requires f32 elements");
         return WalkResult::interrupt();
       }
-      auto base = dyn_cast<BlockArgument>(
-          child->getOperand(kind == "slice_read" ? 0 : 1));
-      auto axis = child->getAttrOfType<IntegerAttr>("axis").getInt();
+      auto base = slice ? dyn_cast<BlockArgument>(slice.getOwnerView())
+                        : source->first;
+      auto axis = slice ? slice.getMemberAxis() : source->second;
       if (!base || base.getOwner() != &fn.front() || axis < 0 ||
           axis >= cast<MemRefType>(base.getType()).getRank() ||
           (*entry(base)->getArray("dims"))[axis] !=
               (*entry(source->first)->getArray("dims"))[source->second])
         return WalkResult::interrupt();
-      if (kind == "lane_splat")
-        return child->getOperand(0).getType() == t.getElementType()
+      if (splat)
+        return splat.getSplatValue().getType() == t.getElementType()
                    ? WalkResult::advance()
                    : WalkResult::interrupt();
-      auto coords =
-          child->getOperands().drop_front(kind == "slice_write" ? 2 : 1);
+      auto coords = slice.getOwnerIndices();
       if (coords.size() + 1 != cast<MemRefType>(base.getType()).getRank() ||
           t.getElementType() !=
               cast<MemRefType>(base.getType()).getElementType())
         return WalkResult::interrupt();
       auto direction = entry(base)->getString("direction");
       bool inoutSlice = direction == "InOut" && t.hasStaticShape();
-      if (kind == "slice_write" || inoutSlice) {
-        if (kind == "slice_write" && direction != "Out" && !inoutSlice)
+      if (stored || inoutSlice) {
+        if (stored && direction != "Out" && !inoutSlice)
           return WalkResult::interrupt();
         SmallVector<Value> at(coords);
         at.insert(at.begin() + axis, Value{});
         if (!partition(base, at))
           return WalkResult::interrupt();
-        if (kind == "slice_write")
+        if (stored)
           written.insert(base.getArgNumber());
       } else if (direction != "In")
         return WalkResult::interrupt();
@@ -381,8 +391,8 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
          w.emitError("expected a loop-carried owner condition");return WalkResult::interrupt();
       }
     }
-    if (kind == "owner_atomic" && ns==dialect) {
-      Value base=child->getOperand(0);
+    if (auto atomic = dyn_cast<OwnerAtomicAccess>(child)) {
+      Value base=atomic.getAtomicView();
       auto capture=dyn_cast<BlockArgument>(base);
       auto mem=dyn_cast<MemRefType>(base.getType());
       auto code=child->getAttrOfType<StringAttr>("kind").getValue();
@@ -470,14 +480,16 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
           !memberAxis(tile))
         return child->emitError("expected a static slice payload"),
                WalkResult::interrupt();
-    } else if (ns != "arith" && ns != "math" && child->getName().getStringRef() != "kir.map" &&
-               child->getName().getStringRef() != "block.philox_uniform" &&
-               !(kind == "erfc" && (ns == "triton_src" || ns == "mojo_row" || ns == "bangc_src")) &&
-               child->getName().getStringRef() != "memref.dim" &&
-               child->getName().getStringRef() != "scf.for" &&
-               !isa<scf::WhileOp,scf::ConditionOp>(child) &&
-               child->getName().getStringRef() != "scf.yield" &&
-               child->getName().getStringRef() != "scf.if" &&
+    } else if (!arithmetic &&
+               !isa<Map, memref::DimOp, scf::ForOp, scf::WhileOp,
+                    scf::ConditionOp, scf::YieldOp, scf::IfOp>(child) &&
+               !(isPure(child) && !child->getNumRegions() &&
+                 child->getNumResults() == 1 &&
+                 child->getResult(0).getType().isIntOrIndexOrFloat() &&
+                 llvm::all_of(child->getOperandTypes(), [](Type t) {
+                   return t.isIntOrIndexOrFloat();
+                 })) &&
+               !child->hasTrait<OpTrait::ConstantLike>() &&
                child != &body.back()) {
       child->emitError("unexpected operation in ordered region");
       return WalkResult::interrupt();
@@ -491,8 +503,9 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
         if (loop.getNumRegionIterArgs() > 0) {
           bool pure =
               !loop.getRegion().walk([](Operation *v) {
+                auto slice = dyn_cast<OwnerSlice>(v);
                 bool read = isa<memref::LoadOp, memref::DimOp>(v) ||
-                            v->getName().stripDialect() == "slice_read";
+                            (slice && !slice.getStoredMember());
                 return read || isMemoryEffectFree(v) ||
                                isa<scf::IfOp, scf::ForOp>(v)
                            ? WalkResult::advance()
@@ -559,10 +572,11 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op,
                   return accumViews.contains(ld.getMemRef())
                              ? WalkResult::interrupt()
                              : WalkResult::advance();
-                if (v->getName().stripDialect() == "slice_read")
-                  return accumViews.contains(v->getOperand(0))
-                             ? WalkResult::interrupt()
-                             : WalkResult::advance();
+                if (auto slice = dyn_cast<OwnerSlice>(v))
+                  return !slice.getStoredMember() &&
+                                 !accumViews.contains(slice.getOwnerView())
+                             ? WalkResult::advance()
+                             : WalkResult::interrupt();
                 return (isa<memref::DimOp, scf::IfOp>(v) || isMemoryEffectFree(v))
                            ? WalkResult::advance()
                            : WalkResult::interrupt();

@@ -146,7 +146,7 @@ def CpuDistribute : Op<Cpu_Dialect,"distribute_tickets"> {let arguments=(ins Any
 include "intentdsl/levels/algorithm/kir/ir/Matrix.td"
 defm Matrix : MatrixExpressions<Cpu_Dialect>;
 include "intentdsl/levels/algorithm/kir/ir/Ordered.td"
-defm Ordered : OrderedOwners<Cpu_Dialect>;
+defm Ordered : OrderedOwners<Cpu_Dialect, [], 1>;
 def OwnerTasks : Inst<"owner_task",[SingleBlock]> {
   let arguments=(ins Variadic<AnyType>:$captures);let results=(outs Index:$completion);let regions=(region AnyRegion:$body);
 }

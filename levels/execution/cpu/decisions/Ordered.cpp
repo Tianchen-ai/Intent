@@ -114,7 +114,7 @@ LogicalResult verifyOwnerGrain(func::FuncOp fn, Operation &space,
   if (space.getAttr("cpu.vector_panel") != orderedGeometry(space, p))
     return space.emitError(
         "ordered vector panel disagrees with the target or view geometry");
-  if (failed(kir::verifyOwnerBody(fn, space, "cpu")))
+  if (failed(kir::verifyOwnerBody(fn, space)))
     return failure();
   auto facts = p.services.get<CallFacts>();
   auto grain = space.getAttrOfType<IntegerAttr>("cpu.grain");

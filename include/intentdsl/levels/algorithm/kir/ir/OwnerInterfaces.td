@@ -2,6 +2,14 @@
 #define INTENTDSL_OWNER_INTERFACES
 include "mlir/IR/OpBase.td"
 
+def OwnerRegion : OpInterface<"OwnerRegion"> {
+  let cppNamespace = "::intentdsl::kir";
+  let methods = [
+    InterfaceMethod<"Supports owner-private allocations", "bool",
+                    "supportsPrivateStorage">
+  ];
+}
+
 def OwnerSlice : OpInterface<"OwnerSlice"> {
   let cppNamespace = "::intentdsl::kir";
   let methods = [
@@ -21,8 +29,14 @@ def OwnerLaneSum : OpInterface<"OwnerLaneSum"> {
 }
 def OwnerLaneSplat : OpInterface<"OwnerLaneSplat"> {
   let cppNamespace = "::intentdsl::kir";
-  let methods = [InterfaceMethod<"Splat source", "::mlir::Value", "getSplatValue", (ins),
-                                  [{}], [{ return $_op.getScalar(); }]>];
+  let methods = [
+    InterfaceMethod<"Splat source", "::mlir::Value", "getSplatValue", (ins),
+                    [{}], [{ return $_op.getScalar(); }]>,
+    InterfaceMethod<"Shape view", "::mlir::Value", "getSplatView", (ins),
+                    [{}], [{ return $_op.getShapeView(); }]>,
+    InterfaceMethod<"Member axis", "int64_t", "getSplatAxis", (ins),
+                    [{}], [{ return $_op.getAxis(); }]>
+  ];
 }
 def OwnerAtomicAccess : OpInterface<"OwnerAtomicAccess"> {
   let cppNamespace = "::intentdsl::kir";
