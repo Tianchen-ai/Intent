@@ -50,9 +50,12 @@ static int64_t streamExtent(Operation &space, scf::ForOp loop,
   if (loop->getParentOp() == &space && matchPattern(loop.getLowerBound(), m_Zero()))
     return bound(loop, BoundType::EQ).value_or(0);
   auto panel = dyn_cast<scf::ForOp>(loop->getParentOp());
-  if (!panel || panel->getParentOp() != &space ||
-      !panel->hasAttr("block.stream_panel_width"))
+  if (!panel || panel->getParentOp() != &space)
     return 0;
+  if (!panel->hasAttr("block.stream_panel_width"))
+    return matchPattern(loop.getLowerBound(), m_Zero())
+               ? getConstantIntValue(loop.getUpperBound()).value_or(0)
+               : 0;
   auto extent = bound(loop, BoundType::UB);
   auto total = bound(panel, BoundType::EQ);
   if (failed(extent) || failed(total) || *extent <= 0 || *total <= 0)
@@ -78,6 +81,12 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     return false;
 
   Value iv = loop.getInductionVar();
+  struct Access {
+    Value view;
+    SmallVector<Value> outer;
+    bool write;
+  };
+  SmallVector<Access> accesses;
   Block &body = *loop.getBody();
   auto *yieldOp = body.getTerminator();
   Operation *redComb = nullptr;
@@ -90,7 +99,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
       return false;
   }
 
-  auto checkContig1DAccess = [&](Value view, ValueRange indices) -> bool {
+  auto checkContig1DAccess = [&](Value view, ValueRange indices, bool write) {
     if (!isa<BlockArgument>(view))
       return false;
     Type et = cast<MemRefType>(view.getType()).getElementType();
@@ -101,9 +110,13 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
         dimAttr(view, "block.strides", rank - 1) != 1 ||
         dimAttr(view, "block.shape", rank - 1) < N)
       return false;
-    return llvm::all_of(indices.drop_back(), [&](Value c) {
-      return loop.isDefinedOutsideOfLoop(c);
-    });
+    auto outer = indices.drop_back();
+    if (!llvm::all_of(outer, [&](Value c) {
+          return loop.isDefinedOutsideOfLoop(c);
+        }))
+      return false;
+    accesses.push_back({view, SmallVector<Value>(outer), write});
+    return true;
   };
 
   llvm::DenseSet<Value> vecF32, vecHalf, vecMask, invSc;
@@ -214,7 +227,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     if (&bop == redComb)
       continue;
     if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
-      if (!checkContig1DAccess(ld.getMemref(), ld.getIndices()))
+      if (!checkContig1DAccess(ld.getMemref(), ld.getIndices(), false))
         return false;
       if (ld.getType().isF32())
         vecF32.insert(ld.getResult());
@@ -224,7 +237,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
       continue;
     }
     if (auto stOp = dyn_cast<memref::StoreOp>(bop)) {
-      if (!isMap || !checkContig1DAccess(stOp.getMemref(), stOp.getIndices()))
+      if (!isMap || !checkContig1DAccess(stOp.getMemref(), stOp.getIndices(), true))
         return false;
       Value val = stOp.getValue();
       if (!vecF32.contains(val) && !vecHalf.contains(val))
@@ -300,6 +313,21 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     if (checkPureOp(bop, false))
       continue;
     return false;
+  }
+
+  if (loop->getParentOp() != &space) {
+    auto fn = space.getParentOfType<func::FuncOp>();
+    for (auto [i, a] : llvm::enumerate(accesses))
+      for (const auto &b : ArrayRef(accesses).drop_front(i + 1)) {
+        if (!a.write && !b.write)
+          continue;
+        if (a.view != b.view) {
+          if (!block::orderedViewsDisjoint(fn, nullptr, a.view, b.view))
+            return false;
+        } else if (a.outer != b.outer) {
+          return false;
+        }
+      }
   }
 
   if (!moments.empty())
