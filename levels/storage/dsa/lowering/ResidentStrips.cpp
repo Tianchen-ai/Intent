@@ -83,9 +83,8 @@ constexpr int64_t divisionScratchStrips = 5;
 std::optional<Strip> planStrip(Operation *space,
                                const compilerinfra::TargetProfile &profile) {
   auto axes = space->getAttrOfType<DenseI64ArrayAttr>("axes");
-  auto selected = space->getAttrOfType<DictionaryAttr>("dsa.owner_choice");
   if (!axes || axes.asArrayRef() != ArrayRef<int64_t>{0, 2} ||
-      !selected || selected.getAs<StringAttr>("mode") != "direct" ||
+      !isDirectOwnerSupply(space) ||
       space->getNumOperands() != 2 ||
       space->getOperand(0) != space->getOperand(1))
     return {};

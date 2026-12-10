@@ -45,9 +45,8 @@ struct Segment {
 
 std::optional<Segment> matchSegmentedProduct(Operation *space) {
   auto axes = space->getAttrOfType<DenseI64ArrayAttr>("axes");
-  auto choice = space->getAttrOfType<DictionaryAttr>("dsa.owner_choice");
   if (!axes || axes.asArrayRef() != ArrayRef<int64_t>{0} ||
-      !choice || choice.getAs<StringAttr>("mode") != "direct" ||
+      !isDirectOwnerSupply(space) ||
       space->getNumOperands() != 1)
     return {};
   auto fn = space->getParentOfType<func::FuncOp>();

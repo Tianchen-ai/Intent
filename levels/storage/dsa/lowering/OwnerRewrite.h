@@ -6,6 +6,13 @@
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
 namespace intentdsl::dsa {
+inline bool isDirectOwnerSupply(mlir::Operation *owner) {
+  auto choice = owner->getAttrOfType<mlir::DictionaryAttr>("dsa.owner_choice");
+  // The library alternative carries its implementation and ABI instead of a mode.
+  auto mode = choice ? choice.getAs<mlir::StringAttr>("mode") : mlir::StringAttr{};
+  return mode && mode.getValue() == "direct";
+}
+
 template <typename Pattern>
 struct RewriteOwners
     : mlir::PassWrapper<RewriteOwners<Pattern>, mlir::OperationPass<mlir::ModuleOp>> {
