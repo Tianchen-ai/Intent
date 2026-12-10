@@ -19,6 +19,10 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   if (*arch != 90 && *arch != 120)
     return llvm::createStringError("unsupported Triton GPU architecture");
   auto target = std::make_shared<intentdsl::itsrc::TritonTarget>();
+  // Triton static_range expands the body in its Python frontend. Budget
+  // the expanded operations: the w41 packed reductions needed up to about
+  // 500 ops, with Q6 native compile already approaching one second.
+  target->expandedReductionOps = 512;
   target->permitTma = options.getBoolean("allow_tma").value_or(false);
   target->scaledMma = (*arch == 90 || *arch == 120);
   if (auto err =
