@@ -725,6 +725,33 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
 
   auto valueWidth = space.getAttrOfType<IntegerAttr>("cpu.value_width");
   vector::ContractionOp matrixScore;
+  SmallVector<vector::ContractionOp, 2> nativePanels;
+  if (valueWidth && space.hasAttr("cpu.explicit_owner_group")) {
+    space.walk([&](vector::ContractionOp op) {
+      if (op->hasAttr("cpu.panel_view_axes"))
+        nativePanels.push_back(op);
+    });
+    auto scoreTile = space.getAttrOfType<IntegerAttr>("cpu.score_tile");
+    auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
+    auto shape = space.getAttrOfType<DenseI64ArrayAttr>("cpu.score_shape");
+    if (nativePanels.size() != 2 || !scoreTile || !batch || !shape ||
+        shape.size() != 2)
+      return space.emitError("invalid explicit native attention panels");
+    auto [score, value] = std::pair{nativePanels[0], nativePanels[1]};
+    auto engine = score->getAttrOfType<StringAttr>("ci.implementation");
+    auto scoreResult = dyn_cast<VectorType>(score.getResult().getType());
+    auto valueResult = dyn_cast<VectorType>(value.getResult().getType());
+    if (!engine || value->getAttr("ci.implementation") != engine ||
+        !scoreResult || !valueResult ||
+        scoreResult.getShape() != ArrayRef<int64_t>{batch.getInt(), scoreTile.getInt()} ||
+        valueResult.getShape() != ArrayRef<int64_t>{batch.getInt(), valueWidth.getInt()} ||
+        !scoreResult.getElementType().isF32() || !valueResult.getElementType().isF32() ||
+        score.getLhsType().getNumElements() != batch.getInt() * shape[1] ||
+        value.getLhsType().getNumElements() != batch.getInt() * scoreTile.getInt())
+      return space.emitError("native score and replay panels disagree with the CPU tile");
+    if (auto error = p.checkImplementation(engine.getValue()))
+      return space.emitError() << llvm::toString(std::move(error));
+  }
   bool badScore = space.walk([&](vector::ContractionOp op) {
     if (!op->hasAttr("cpu.score_panel"))
       return WalkResult::advance();
@@ -766,7 +793,7 @@ LogicalResult verifyOwnerBuffers(func::FuncOp fn, const TargetProfile &p,
       (valueWidth && allowsWorkerOutputFtz(space, p)))
     return space.emitError("invalid materialized worker denormal mode");
   Value valueWeights, valueOutput;
-  if (valueWidth) {
+  if (valueWidth && nativePanels.empty()) {
     auto inner = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
     auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
     auto qk = matrixScore ? projection.scores : inner && batch

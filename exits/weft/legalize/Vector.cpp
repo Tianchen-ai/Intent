@@ -1149,14 +1149,31 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
     }
     auto loc = op.getLoc();
     if (explicitPanel) {
+      auto panelAxes = op->getAttrOfType<DenseI64ArrayAttr>("weft_host.panel_axes");
+      if (panelAxes && panelAxes.size() != 3)
+        return failure();
+      int64_t row = panelAxes ? panelAxes[0] : 1;
+      int64_t col = panelAxes ? panelAxes[1] : 2;
+      int64_t red = panelAxes ? panelAxes[2] : 3;
       auto axisCast = [&](Value value, WeftType type, ArrayRef<int64_t> axes) {
+        while (auto reshape = value.getDefiningOp<TaskReshapeOp>()) {
+          Value input = reshape.getInput();
+          auto source = cast<WeftType>(input.getType());
+          if (source.getDims() != type.getDims() ||
+              reshape.getOrder() != source.getAxes())
+            break;
+          if (source.getAxes() == axes)
+            return input;
+          value = input;
+          type = source;
+        }
         auto desired = WeftType::getValue(rw.getContext(), type.getElementType(),
                                           type.getDims(), axes);
         return relabel(rw, loc, desired, value, type.getAxes());
       };
-      lhs = axisCast(lhs, left, {1, 3});
-      rhs = rk == 0 ? axisCast(rhs, right, {3, 2}) : axisCast(rhs, right, {2, 3});
-      acc = axisCast(acc, result, {1, 2});
+      lhs = axisCast(lhs, left, {row, red});
+      rhs = rk == 0 ? axisCast(rhs, right, {red, col}) : axisCast(rhs, right, {col, red});
+      acc = axisCast(acc, result, {row, col});
       left = cast<WeftType>(lhs.getType());
       result = cast<WeftType>(acc.getType());
     }
@@ -1224,6 +1241,13 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
   if (!stripOps.empty() &&
       failed(applyOpPatternsGreedily(stripOps, std::move(patterns), config)))
     return failure();
+  // Native panels reuse the original ABI axes. Drop the intermediate
+  // relabels so the subsequent packed-view check sees the actual users.
+  SmallVector<TaskReshapeOp> relabels;
+  kernel.walk([&](TaskReshapeOp op) { relabels.push_back(op); });
+  for (auto op : llvm::reverse(relabels))
+    if (op->use_empty())
+      op.erase();
   SmallVector<Operation *> outerOps;
   kernel.walk([&](vector::ContractionOp contract) {
     if (contract->hasAttr("weft.outer_product") || contract->hasAttr("cpu.output_vectorized"))

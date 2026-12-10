@@ -9,6 +9,7 @@ compilerinfra_unit(SOURCES
   legalize/Control.cpp
   legalize/Matrix.cpp
   legalize/Ordered.cpp
+  legalize/OwnerOperations.cpp
   legalize/OwnerTask.cpp
   legalize/Vector.cpp
   legalize/OrderedPacking.cpp

@@ -123,6 +123,15 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
             projectRegion(nested, *loop.getBody(), body, sharedOwnerProof);
           });
       projected->setAttrs(loop->getAttrs());
+      if (auto prefix = readOwnerPrefix(loop); prefix && !shared(prefix->boundVal)) {
+        // A merged loop can only clamp to a bound shared by every member.
+        // Keep the member predicates and retain the scheduling information.
+        for (auto cmp : projected.getBody()->getOps<arith::CmpIOp>()) {
+          cmp->removeAttr("cpu.prefix_bound");
+          cmp->removeAttr("cpu.clamp_prefix");
+        }
+        projected->setAttr("cpu.owner_prefix", b.getUnitAttr());
+      }
       bindResults(loop.getResults(), projected.getResults(), members);
       continue;
     }
@@ -173,9 +182,7 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
       ownerRadices(space).front() != pos)
     return;
   bool unsupported = space.walk([&](Operation *op) {
-    if (op->hasAttr("cpu.prefix_bound") ||
-        (op->hasAttr("cpu.score_product") && !machine.materializeMatrixScores) ||
-        (!bufferedGroup && (op->hasAttr("cpu.group_once") ||
+    if ((!bufferedGroup && (op->hasAttr("cpu.group_once") ||
          op->getName().getStringRef() == "cpu.owner_lane")))
       return WalkResult::interrupt();
     for (Value value : op->getResults()) {

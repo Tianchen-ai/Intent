@@ -388,6 +388,22 @@ struct OnlineTiles {
   bool packValues = false;
   bool packKeys = false;
 
+  void bindNativePanel(OpBuilder &b, Value result, Operation *right,
+                       bool transpose) const {
+    auto view = [](Operation *read) {
+      return dyn_cast<BlockArgument>(read->getOperand(0));
+    };
+    auto lhs = view(dot.query), rhs = view(right);
+    auto rank = [](BlockArgument arg) {
+      return mlir::cast<MemRefType>(arg.getType()).getRank();
+    };
+    int64_t outer = rank(rhs) - (transpose ? 2 : 1);
+    int64_t inner = rank(rhs) - (transpose ? 1 : 2);
+    result.getDefiningOp()->setAttr("cpu.panel_view_axes", b.getDenseI64ArrayAttr({
+        lhs.getArgNumber(), rank(lhs) - 2, rhs.getArgNumber(), outer,
+        rhs.getArgNumber(), inner}));
+  }
+
   Value points(OpBuilder &b, Location loc, Value first) const {
     auto type = VectorType::get({tokens}, b.getI64Type());
     Value offsets = b.create<vector::StepOp>(loc, VectorType::get({tokens}, b.getIndexType()));
@@ -410,7 +426,10 @@ struct OnlineTiles {
       Value k = panel.read(dot.key, first, key, offset, tokens, depth);
       if (packedKeys)
         k = panel.pack(k, packedKeys, /*transpose=*/true);
-      return panel.contract(q, k, prior, !packedKeys, dot.dot, outer, engine);
+      Value scores = panel.contract(q, k, prior, !packedKeys, dot.dot, outer, engine);
+      if (engine)
+        bindNativePanel(builder, scores, dot.key, /*transpose=*/true);
+      return scores;
     };
     Value scores = block.zeros(VectorType::get({rows, tokens}, b.getF32Type()));
     if (depth == dot.depth)
@@ -557,6 +576,7 @@ struct OnlineTiles {
     auto rowType = VectorType::get({online.columns}, b.getF32Type());
     auto args = source.getRegionIterArgs();
     auto weightType = VectorType::get({rows, tokens}, online.weight.getType());
+    bool nativeValue = online.add->hasAttr("cpu.pv_engine");
     unsigned outIndex = retained ? 1 : 2;
     unsigned massIndex = retained ? 0 : 1;
     auto [full, exact] = stripEnd(b, source, lanes.front());
@@ -590,7 +610,8 @@ struct OnlineTiles {
               scorePanel(body, at, lanes.front(), keyStart, queries, packedKeys);
           Value indices = points(body, at, keyStart);
 
-          Value weights = block.zeros(weightType);
+          Value weights = block.zeros(nativeValue ? weightType.clone(body.getF32Type())
+                                                  : weightType);
           SmallVector<Value> next(carry.size()), alphas;
           for (int64_t row = 0; row < rows; ++row) {
             IRMapping lane = lanes[row];
@@ -622,7 +643,10 @@ struct OnlineTiles {
               priorMass = body.create<arith::MulFOp>(at, priorMass, alpha);
             }
             vectorize(body, online.weights, terms, lane);
-            Value weight = vectorize(body, online.weight, terms, lane);
+            Value weightTerm = online.weight;
+            if (nativeValue)
+              weightTerm = online.weight.getDefiningOp<arith::TruncFOp>().getIn();
+            Value weight = vectorize(body, weightTerm, terms, lane);
             weights = body.create<vector::InsertOp>(at, weight, weights, row);
             Value mass = body.create<vector::ReductionOp>(
                 at, vector::CombiningKind::ADD,
@@ -645,6 +669,8 @@ struct OnlineTiles {
 
           auto valueRow = VectorType::get({columns}, body.getF32Type());
           auto valueTile = VectorType::get({rows, columns}, body.getF32Type());
+          if (nativeValue)
+            weights = body.create<arith::TruncFOp>(at, weightType, weights);
           if (packedValues)
             weights = block.widen(weights);
           auto valueProjection = [&](OpBuilder &valuesBuilder, Value col) {
@@ -677,6 +703,8 @@ struct OnlineTiles {
             Value pv = valuesBlock.contract(weights, values, acc, false, online.add,
                                             !engine && !packedValues &&
                                                 !online.weight.getType().isF32(), engine);
+            if (engine)
+              bindNativePanel(valuesBuilder, pv, online.values, /*transpose=*/false);
             for (int64_t row = 0; row < rows; ++row) {
               auto i = row * args.size() + outIndex;
               Value part = valuesBuilder.create<vector::ExtractOp>(at, pv, row);
@@ -729,8 +757,7 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
   if (!machine || !machine->panelRowSweeps || !machine->separateValueProjection ||
       !innermost || !tokens || !loop || rows < 2 || tokens.getInt() < 2 ||
       space.hasAttr("cpu.owner_pitch") ||
-      space.hasAttr("cpu.column_partitions") || space.hasAttr("cpu.fold_tile") ||
-      space.hasAttr("cpu.value_width"))
+      space.hasAttr("cpu.column_partitions") || space.hasAttr("cpu.fold_tile"))
     return false;
   auto &body = space.getRegion(0).front();
   auto fn = space.getParentOfType<func::FuncOp>();
@@ -768,6 +795,10 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
   auto initial = retained ? retained->seed :
       online ? loop.getInitArgs()[2].getDefiningOp<OrderedLaneSplat>() : OrderedLaneSplat{};
   if (!initial)
+    return false;
+  if (space.hasAttr("cpu.value_width") &&
+      (!retained || !isStaticCpuMultipleOf(fn, loop.getUpperBound(), tokens.getInt()) ||
+       !isa<arith::TruncFOp>(online->weight.getDefiningOp())))
     return false;
 
   int64_t width = online->columns;
@@ -825,6 +856,7 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
       continue;
     }
     bool common = op->hasAttr("cpu.task_setup") || isa<memref::AllocaOp>(op) ||
+                  op->getName().getStringRef() == "cpu.all_finite" ||
                   (op->hasAttr("cpu.owner_common") &&
                    (isa<arith::FloorDivSIOp>(op) ||
                     llvm::all_of(op->getOperands(), [&](Value v) {

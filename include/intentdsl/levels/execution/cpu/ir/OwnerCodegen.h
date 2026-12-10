@@ -23,9 +23,4 @@ struct OwnerAtomicAccess {
 bool uniformOwnerInputs(mlir::Operation &,
                         llvm::function_ref<bool(mlir::Value)> same);
 
-// Seed remaining iterations after a separately lowered contraction slice.
-struct FoldRemainder {
-  mlir::Value lower, upper;
-  llvm::SmallVector<mlir::Value> initial;
-};
 } // namespace intentdsl::cpu

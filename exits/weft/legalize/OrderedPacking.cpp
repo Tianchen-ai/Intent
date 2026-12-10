@@ -1,6 +1,7 @@
 #include "Ordered.h"
 #include "../ir/WeftTypes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/StringExtras.h"
 #include <numeric>
@@ -116,7 +117,7 @@ std::optional<Panel> match(BlockArgument arg, ArrayRef<int64_t> dims,
         auto *loop = iv ? iv.getOwner()->getParentOp() : nullptr;
         if (sub->getNumOperands() != 3 || dims[dims.size() - 2] % tile ||
             !loop || iv.getArgNumber() != 0 ||
-            loop->getName().stripDialect() != "task_for" ||
+            (!isa<scf::ForOp>(loop) && loop->getName().stripDialect() != "task_for") ||
             !constant(loop->getOperand(0), 0) ||
             !constant(loop->getOperand(2), tile))
           return {};
