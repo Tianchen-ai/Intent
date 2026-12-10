@@ -2,6 +2,7 @@ include "mlir/IR/OpBase.td"
 include "mlir/IR/AttrTypeBase.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
+include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.td"
 def Iblock_Dialect : Dialect {
   let name = "block";
   let cppNamespace = "::intentdsl::iblock";
@@ -14,6 +15,13 @@ def MemberStripAttr : AttrDef<Iblock_Dialect, "MemberStrip"> {
 }
 class Inst<string mnemonic, list<Trait> traits = []>
     : Op<Iblock_Dialect, mnemonic, traits>;
+def PartitionCounts : Inst<"partition_counts", [OwnerRowPublication]> {
+  let summary = "publish unit counts of a bounded input partition to a row";
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$source,
+                       Arg<AnyMemRef, "", [MemWrite]>:$destination,
+                       Index:$partition, Index:$row,
+                       I64Attr:$span, I64Attr:$extent, I64Attr:$bins);
+}
 // Scalar owner-region operations consumed by owner tile conversion.
 def OwnerActive : Inst<"owner_active", [Pure]> {
   let summary = "whether the current owner belongs to the logical domain";

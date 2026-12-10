@@ -131,7 +131,7 @@ TerminalPrinter rowPrinter() {
     return llvm::Error::success();
   });
   rules.rule<KeyHistogramOp>() =
-      PrintRule::format("tile_key_histogram($0,$1,$2,$3,$4,(int)$5,(int)$6);");
+      PrintRule::format("tile_partition_histogram($0,$1,$2,$3,$4,(int)$5,(int)$6);");
   rules.enter<ScalarAtomicOp>([](const LocalOpView &view, PrintContext &c) {
     auto instruction = view.attrOfType<AtomicInstructionAttr>("instruction").getValue();
     std::string out = view.result(0).str();

@@ -505,10 +505,10 @@ void FillOp::getEffects(EffectList &effects) {
 void KeyHistogramOp::getEffects(EffectList &effects) {
   auto *op = getOperation();
   addWrite(effects, op, 0);
-  addRead(effects, op, 1);
+  addReadWrite(effects, op, 1);
   addReadWrite(effects, op, 2);
   addReadWrite(effects, op, 3);
-  addRead(effects, op, 4);
+  addReadWrite(effects, op, 4);
 }
 
 void AtomicAddOp::getEffects(EffectList &effects) {

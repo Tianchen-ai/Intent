@@ -264,6 +264,13 @@ def CountEncodedKeysOp : Inst<"count_encoded_keys",
          Arg<AnyMemRef, "", [MemWrite]>:$filters,
          Arg<AnyMemRef, "", [MemWrite]>:$counts,
          I64:$length, I64:$bins), (outs)>;
+def KeyHistogramOp : Inst<"key_histogram",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$destination,
+         Arg<AnyMemRef, "", [MemRead, MemWrite]>:$samples,
+         Arg<AnyMemRef, "", [MemWrite]>:$keys,
+         Arg<AnyMemRef, "", [MemWrite]>:$filters,
+         Arg<AnyMemRef, "", [MemWrite]>:$axis,
+         I64:$length, I64:$bins), (outs)>;
 
 def SegmentedProductOp : Inst<"segmented_product",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output,

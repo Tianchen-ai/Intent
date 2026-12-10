@@ -78,8 +78,70 @@ struct FormProjectedOwner : OpConversionPattern<kir::OrderedOwnerSpace> {
 
 struct CountKeys : OpConversionPattern<kir::MemberHistogram> {
   CountKeys(TypeConverter &converter, MLIRContext *ctx, const CallFacts &facts,
-            const intentdsl::block::OwnerMachine &owner)
-      : OpConversionPattern(converter, ctx), facts(facts), owner(owner) {}
+            const intentdsl::block::OwnerMachine &owner, bool partitionCounts)
+      : OpConversionPattern(converter, ctx), facts(facts), owner(owner),
+        partitionCounts(partitionCounts) {}
+
+  LogicalResult publishPartition(kir::MemberHistogram op, OpAdaptor adaptor,
+                                 int64_t extent, int64_t bins,
+                                 ConversionPatternRewriter &rw) const {
+    if (!partitionCounts || !op.getCounts().hasOneUse() ||
+        op.getSpan() <= 0 || extent > INT64_MAX - op.getSpan())
+      return failure();
+    auto write = dyn_cast<kir::MemberWrite>(*op.getCounts().getUsers().begin());
+    if (!write || op->getBlock() != write->getBlock() ||
+        write.getValue() != op.getCounts() ||
+        cast<MemRefType>(write.getView().getType()).getRank() != 2)
+      return failure();
+    for (auto *next = op->getNextNode(); next != write.getOperation();
+         next = next->getNextNode())
+      if (!next || !isPure(next))
+        return failure();
+    auto fn = op->getParentOfType<func::FuncOp>();
+    auto descriptor = [&](Value value) -> const llvm::json::Object * {
+      auto arg = dyn_cast<BlockArgument>(value);
+      if (!arg || arg.getOwner() != &fn.front() ||
+          arg.getArgNumber() >= facts.arguments.size() ||
+          fn.getArgAttr(arg.getArgNumber(), "kir.indexing") ||
+          fn.getArgAttr(arg.getArgNumber(), "kir.source"))
+        return nullptr;
+      return facts.arguments[arg.getArgNumber()].getAsObject();
+    };
+    auto *src = descriptor(adaptor.getSource()), *dst = descriptor(write.getView());
+    auto sourceGroup = src ? src->getInteger("alias_group") : std::nullopt;
+    auto destGroup = dst ? dst->getInteger("alias_group") : std::nullopt;
+    if (!sourceGroup || !destGroup || *sourceGroup < 0 || *destGroup < 0 ||
+        sourceGroup == destGroup)
+      return failure();
+    auto *sourceStrides = src->getArray("strides");
+    auto *destStrides = dst->getArray("strides");
+    auto *destShape = dst->getArray("shape");
+    if (!sourceStrides || sourceStrides->size() != 1 ||
+        sourceStrides->front().getAsInteger() != 1 || !destStrides ||
+        destStrides->size() != 2 || (*destStrides)[1].getAsInteger() != 1 ||
+        (*destStrides)[0].getAsInteger().value_or(0) < bins ||
+        !destShape || destShape->size() != 2 ||
+        (*destShape)[1].getAsInteger() != bins)
+      return failure();
+    // The publication has the same row coordinate as the scalar projection.
+    // The write's owner operand is only used here as a marker for the bin axis.
+    auto indices = coordinates<IndexedOwners>(write, write.getView(), op.getOwner());
+    auto space = write->getParentOfType<iblock::OrderedOwnerSpace>();
+    if (failed(indices) || space.getBody().front().getNumArguments() != 1 ||
+        space.getAxes() != ArrayRef<int64_t>{0} ||
+        (*indices)[0] != space.getBody().front().getArgument(0) ||
+        adaptor.getOwner() != (*indices)[0] ||
+        (*destShape)[0].getAsInteger().value_or(INT64_MAX) >
+            INT64_MAX / int64_t(op.getSpan()))
+      return failure();
+    rw.setInsertionPoint(write);
+    rw.create<iblock::PartitionCounts>(
+        write.getLoc(), adaptor.getSource(), write.getView(), adaptor.getOwner(),
+        (*indices)[0], op.getSpan(), extent, bins);
+    rw.eraseOp(write);
+    rw.eraseOp(op);
+    return success();
+  }
 
   LogicalResult matchAndRewrite(kir::MemberHistogram op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
@@ -94,6 +156,8 @@ struct CountKeys : OpConversionPattern<kir::MemberHistogram> {
       return rw.notifyMatchFailure(op, "missing histogram input extent");
     Location loc = op.getLoc();
     if (owner.residentRegisters <= 0) {
+      if (succeeded(publishPartition(op, adaptor, *extent, bins, rw)))
+        return success();
       Value dimension = rw.create<arith::ConstantIndexOp>(loc, bins);
       Value stride = rw.create<arith::ConstantIndexOp>(loc, op.getSpan());
       Value start = rw.create<arith::MulIOp>(loc, adaptor.getOwner(), stride);
@@ -111,6 +175,8 @@ struct CountKeys : OpConversionPattern<kir::MemberHistogram> {
                 [&](OpBuilder &body, Location loc, Value pos, ValueRange iter) {
                   Value key = body.create<memref::LoadOp>(
                       loc, adaptor.getSource(), pos);
+                  if (key.getType().isBF16())
+                    key = body.create<arith::ExtFOp>(loc, body.getF32Type(), key);
                   if (isa<FloatType>(key.getType()))
                     key = body.create<arith::FPToSIOp>(loc, body.getI32Type(), key);
                   if (!key.getType().isIndex())
@@ -175,6 +241,7 @@ struct CountKeys : OpConversionPattern<kir::MemberHistogram> {
   }
   const CallFacts &facts;
   const intentdsl::block::OwnerMachine &owner;
+  bool partitionCounts;
 };
 
 bool readOnlyFold(scf::ForOp loop) {
@@ -271,8 +338,11 @@ void registerProjectedOwners(Unit &unit, DialectGate &gate) {
         auto *ctx = patterns.getContext();
         patterns.add<FormProjectedOwner>(*converter, ctx,
                                          *profile.services.get<RowCapacity>());
+        auto unavailable = profile.checkImplementation("exits/bangc::wram-key-count");
         patterns.add<CountKeys>(*converter, ctx, *profile.services.get<CallFacts>(),
-                                *profile.services.get<block::OwnerMachine>());
+                                *profile.services.get<block::OwnerMachine>(),
+                                !unavailable);
+        llvm::consumeError(std::move(unavailable));
         patterns.add<Read<IndexedOwners>, Write<IndexedOwners>,
                      Ordinal<IndexedOwners>, MemberIndex<IndexedOwners>,
                      Gather<IndexedOwners>, ReserveTicket<IndexedOwners>,

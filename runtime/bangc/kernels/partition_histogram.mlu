@@ -1,0 +1,65 @@
+// BANG C Vector Operation Functions, __bang_histogram: one 64-byte WRAM
+// row per equality key, 64 independent int32 counts per invocation.
+template<int Words>
+__mlu_func__ void encode_partition_words(short *dst, const short *src, int lanes) {
+  // A bin is a nonnegative i16. Any set upper word makes a key invalid.
+  __bang_transpose(dst, src, lanes, Words);
+  short *upper = dst + lanes;
+  if (Words == 4) {
+    __bang_bor(upper, upper, dst + 2 * lanes, lanes);
+    __bang_bor(upper, upper, dst + 3 * lanes, lanes);
+  }
+  __bang_ne_scalar(upper, upper, (short)0, lanes);
+  __bang_mul_scalar(upper, upper, (short)-1, lanes);
+  __bang_bor(dst, dst, upper, lanes);
+}
+
+__mlu_func__ void encode_partition_keys(short *dst, float *src, int lanes) {
+  // Preserve the author's f32 -> i32 truncation before narrowing. For
+  // example, 65536.0 must not be counted in bin zero.
+  __bang_float2int32_tz((int *)src, src, lanes, 0);
+  encode_partition_words<2>(dst, (const short *)src, lanes);
+}
+
+__mlu_func__ void encode_partition_keys(short *dst, unsigned short *src, int lanes) {
+  float *wide = (float *)(dst + 2 * lanes);
+  __bang_int162int32((int *)wide, (const short *)src, lanes, 0, 16);
+  encode_partition_keys(dst, wide, lanes);
+}
+
+__mlu_func__ void encode_partition_keys(short *dst, long long *src, int lanes) {
+  encode_partition_words<4>(dst, (const short *)src, lanes);
+}
+
+__mlu_func__ void count_partition_keys(int *dst, const short *keys, short *axis,
+                                    short *filters, int count, int bins) {
+  for (int i = 0; i < 64; ++i)
+    __bang_write_value(axis + i * 32, 32, (short)i);
+  __sync_compute();
+  for (int i = 0; i < bins; i += 64) {
+    __memcpy(filters, axis, 4096, NRAM2WRAM);
+    __bang_histogram(dst + i, keys, filters, count);
+    __sync_compute();
+    if (i + 64 < bins) {
+      __bang_add_scalar(axis, axis, (short)64, 64 * 32);
+      __sync_compute();
+    }
+  }
+}
+
+template<class T>
+__mlu_func__ void tile_partition_histogram(int *dst, T *src, short *keys,
+                                           short *filters, short *axis, int count, int bins) {
+  if (!count) {
+    __bang_write_value(dst, bins, 0);
+    return;
+  }
+  int lanes = (count + 63) / 64 * 64;
+  for (int i = count; i < lanes; ++i)
+    src[i] = 0;
+  encode_partition_keys(keys, src, lanes);
+  __sync_compute();
+  for (int i = count; i < lanes; ++i)
+    keys[i] = -1;
+  count_partition_keys(dst, keys, axis, filters, lanes, bins);
+}

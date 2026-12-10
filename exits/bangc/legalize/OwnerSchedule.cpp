@@ -542,6 +542,7 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::SegmentedProductOp::getOperationName());
   illegal(dsa::OrderedScatterOp::getOperationName());
   illegal(dsa::CountEncodedKeysOp::getOperationName());
+  illegal(dsa::KeyHistogramOp::getOperationName());
   illegal(dsa::ReserveTicketBatchOp::getOperationName());
   illegal(dsa::LocalFillOp::getOperationName());
   illegal(dsa::TransposePanelOp::getOperationName());
@@ -607,6 +608,8 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
         *converter, patterns.getContext(), profile, "exits/bangc::ordered-indexed-publish");
     patterns.add<ConvertPanelPrimitive<dsa::CountEncodedKeysOp, CountEncodedKeysOp>>(
         *converter, patterns.getContext(), profile, "exits/bangc::encoded-bin-accumulate");
+    patterns.add<ConvertPanelPrimitive<dsa::KeyHistogramOp, KeyHistogramOp>>(
+        *converter, patterns.getContext(), profile, "exits/bangc::wram-key-count");
   };
   u.patterns.push_back({std::move(scatter), COMPILERINFRA_SOURCE});
   for (StringRef name : {"arith.extf", "arith.truncf"}) {

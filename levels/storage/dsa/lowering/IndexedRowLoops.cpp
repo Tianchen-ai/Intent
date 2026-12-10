@@ -2,6 +2,8 @@
 #include "intentdsl/levels/storage/dsa/ir/Matrix.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Supply.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -14,6 +16,8 @@
 
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace intentdsl::dsa {
 namespace {
@@ -363,6 +367,113 @@ struct StageIndexedLoop : OpRewritePattern<scf::ForOp> {
   bool histogram;
   mutable unsigned buffer = 0;
 };
+
+struct StagePartitionCounts : OpRewritePattern<iblock::PartitionCounts> {
+  StagePartitionCounts(MLIRContext *context, LocalMemory &memory,
+                       int64_t &remaining, int64_t &weights,
+                       int64_t alignment, bool native)
+      : OpRewritePattern(context), memory(memory), remaining(remaining),
+        weights(weights), alignment(alignment), native(native) {}
+
+  LogicalResult matchAndRewrite(iblock::PartitionCounts op,
+                                PatternRewriter &b) const override {
+    Location loc = op.getLoc();
+    auto index = [&](int64_t n) -> Value {
+      return b.create<arith::ConstantIndexOp>(loc, n);
+    };
+    Value first = b.create<arith::MulIOp>(loc, op.getPartition(), index(op.getSpan()));
+    Value end = b.create<arith::MinSIOp>(
+        loc, b.create<arith::AddIOp>(loc, first, index(op.getSpan())),
+        index(op.getExtent()));
+    Type element = cast<MemRefType>(op.getSource().getType()).getElementType();
+    int64_t span = std::min(op.getSpan(), op.getExtent()), bins = op.getBins();
+    constexpr int64_t filterWords = 64 * 32;
+    int64_t padded = llvm::alignTo(std::min<int64_t>(span, UINT16_MAX), 64);
+    int64_t paddedBins = llvm::alignTo(bins, 64);
+    int64_t keyWords = padded * (element.isInteger(64) || element.isBF16() ? 4 : 2);
+    int64_t bytes = llvm::alignTo(padded * (element.getIntOrFloatBitWidth() / 8), alignment) +
+                    llvm::alignTo(2 * keyWords, alignment) +
+                    llvm::alignTo(4 * paddedBins, alignment) +
+                    llvm::alignTo(2 * filterWords, alignment);
+    if (native && (element.isF32() || element.isBF16() || element.isInteger(64)) &&
+        span > 0 && span < UINT16_MAX && paddedBins <= INT16_MAX &&
+        bytes <= remaining && 2 * filterWords <= weights) {
+      auto number = [&](int64_t n) -> Value {
+        return b.create<arith::ConstantIntOp>(loc, n, 64);
+      };
+      auto i64 = [&](Value value) -> Value {
+        return b.create<arith::IndexCastOp>(loc, b.getI64Type(), value);
+      };
+      auto local = [&](StringRef name, Type type, int64_t n,
+                       StringRef space = "private") -> Value {
+        memory.add((name + Twine(buffer)).str(), space, type, n);
+        auto memref = MemRefType::get({n}, type, AffineMap{}, b.getStringAttr(space));
+        return b.create<LocalAllocOp>(loc, memref, n);
+      };
+      auto address = [&](Value base, Value start, int64_t stride) -> Value {
+        Type type = cast<MemRefType>(base.getType()).getElementType();
+        auto ptr = MemRefType::get({ShapedType::kDynamic}, type, AffineMap{},
+                                   b.getStringAttr("external"));
+        return b.create<LinearAddressOp>(loc, ptr, base, ValueRange{start},
+                                         ValueRange{number(stride)});
+      };
+      remaining -= bytes;
+      weights -= 2 * filterWords;
+      Value samples = local("partition_samples_", element, padded);
+      Value keys = local("partition_keys_", b.getI16Type(), keyWords);
+      Value counts = local("partition_counts_", b.getI32Type(), paddedBins);
+      Value axis = local("partition_axis_", b.getI16Type(), filterWords);
+      Value filters = local("partition_filters_", b.getI16Type(), filterWords, "weights");
+      ++buffer;
+      auto fn = op->getParentOfType<func::FuncOp>();
+      auto dest = cast<BlockArgument>(op.getDestination());
+      int64_t stride = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+          dest.getArgNumber(), "block.strides")[0];
+      Value start = b.create<arith::MinSIOp>(loc, first, end);
+      Value live = i64(b.create<arith::SubIOp>(loc, end, start));
+      Value input = address(op.getSource(), i64(start), 1);
+      Value output = address(dest, i64(op.getRow()), stride);
+      b.create<TransferOp>(loc, samples, input, live, false);
+      b.create<FenceOp>(loc, FenceScope::Transfer);
+      b.create<KeyHistogramOp>(loc, counts, samples, keys, filters, axis, live,
+                               number(paddedBins));
+      b.create<FenceOp>(loc, FenceScope::Compute);
+      b.create<TransferOp>(loc, output, counts, number(bins), false);
+    } else {
+      Value step = index(1);
+      Value zero = b.create<arith::ConstantIntOp>(loc, 0, 32);
+      Value one = b.create<arith::ConstantIntOp>(loc, 1, 32);
+      b.create<scf::ForOp>(loc, index(0), index(bins), step, ValueRange{},
+          [&](OpBuilder &at, Location loc, Value bin, ValueRange) {
+            auto loop = at.create<scf::ForOp>(loc, first, end, step, zero,
+                [&](OpBuilder &body, Location loc, Value pos, ValueRange carry) {
+                  Value key = body.create<memref::LoadOp>(loc, op.getSource(), pos);
+                  if (element.isBF16())
+                    key = body.create<arith::ExtFOp>(loc, body.getF32Type(), key);
+                  if (isa<FloatType>(element))
+                    key = body.create<arith::FPToSIOp>(loc, body.getI32Type(), key);
+                  if (!key.getType().isIndex())
+                    key = body.create<arith::IndexCastOp>(loc, body.getIndexType(), key);
+                  Value eq = body.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, key, bin);
+                  Value delta = body.create<arith::SelectOp>(loc, eq, one, zero);
+                  body.create<scf::YieldOp>(
+                      loc, body.create<arith::AddIOp>(loc, carry.front(), delta).getResult());
+                });
+            at.create<memref::StoreOp>(loc, loop.getResult(0), op.getDestination(),
+                                       ValueRange{op.getRow(), bin});
+            at.create<scf::YieldOp>(loc);
+          });
+    }
+    b.eraseOp(op);
+    return success();
+  }
+
+  LocalMemory &memory;
+  int64_t &remaining, &weights;
+  int64_t alignment;
+  bool native;
+  mutable unsigned buffer = 0;
+};
 } // namespace
 
 LogicalResult stageIndexedRowLoops(func::FuncOp fn, scf::ForOp jobs, Value row,
@@ -371,10 +482,9 @@ LogicalResult stageIndexedRowLoops(func::FuncOp fn, scf::ForOp jobs, Value row,
   auto &caps = *profile.services.get<LocalSupply>();
   if (rows <= 0 || caps.alignment <= 0)
     return success();
-  if (auto error = profile.checkImplementation("exits/bangc::ordered-indexed-publish")) {
-    llvm::consumeError(std::move(error));
-    return success();
-  }
+  auto publishUnavailable = profile.checkImplementation("exits/bangc::ordered-indexed-publish");
+  bool publish = !publishUnavailable;
+  llvm::consumeError(std::move(publishUnavailable));
   auto matrix = profile.services.get<MatrixStorage>();
   int64_t weights = matrix ? matrix->wramBytes : 0;
   auto unavailable = profile.checkImplementation("exits/bangc::encoded-bin-accumulate");
@@ -384,8 +494,13 @@ LogicalResult stageIndexedRowLoops(func::FuncOp fn, scf::ForOp jobs, Value row,
   int64_t initial = remaining;
   LocalMemory memory(fn);
   RewritePatternSet patterns(rewriter.getContext());
-  patterns.add<StageIndexedLoop>(fn, row, rows, jobs, memory, remaining,
-                                 weights, caps.alignment, histogram);
+  if (publish)
+    patterns.add<StageIndexedLoop>(fn, row, rows, jobs, memory, remaining,
+                                   weights, caps.alignment, histogram);
+  auto nativeUnavailable = profile.checkImplementation("exits/bangc::wram-key-count");
+  patterns.add<StagePartitionCounts>(fn.getContext(), memory, remaining, weights,
+                                     caps.alignment, !nativeUnavailable);
+  llvm::consumeError(std::move(nativeUnavailable));
   walkAndApplyPatterns(jobs, FrozenRewritePatternSet(std::move(patterns)));
   if (remaining == initial)
     return success();

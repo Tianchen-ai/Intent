@@ -410,7 +410,19 @@ LogicalResult verifyOwnerBody(func::FuncOp fn, Operation &op) {
       written.insert(capture.getArgNumber());
       return WalkResult::advance();
     }
-    if (auto atomic = dyn_cast<memref::AtomicRMWOp>(child)) {
+    if (auto publish = dyn_cast<OwnerRowPublication>(child)) {
+      auto src = dyn_cast<BlockArgument>(publish.getReadView());
+      auto dst = dyn_cast<BlockArgument>(publish.getWriteView());
+      if (!src || !dst || src.getOwner() != &fn.front() ||
+          dst.getOwner() != &fn.front() ||
+          entry(src)->getString("direction") != "In" ||
+          entry(dst)->getString("direction") == "In" ||
+          cast<MemRefType>(dst.getType()).getRank() != 2 ||
+          !partition(dst, {publish.getRowIndex(), Value{}}))
+        return child->emitError("row publication requires readable input and a writable owner row"),
+               WalkResult::interrupt();
+      written.insert(dst.getArgNumber());
+    } else if (auto atomic = dyn_cast<memref::AtomicRMWOp>(child)) {
       auto view = dyn_cast<BlockArgument>(atomic.getMemref());
       if (!view || view.getOwner() != &fn.front() ||
           entry(view)->getString("direction") == "In" || !atomic->use_empty() ||

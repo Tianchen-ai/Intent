@@ -43,4 +43,15 @@ def OwnerAtomicAccess : OpInterface<"OwnerAtomicAccess"> {
   let methods = [InterfaceMethod<"Backing view", "::mlir::Value", "getAtomicView", (ins),
                                   [{}], [{ return $_op.getBase(); }]>];
 }
+def OwnerRowPublication : OpInterface<"OwnerRowPublication"> {
+  let cppNamespace = "::intentdsl::kir";
+  let methods = [
+    InterfaceMethod<"Read-only source view", "::mlir::Value", "getReadView",
+                    (ins), [{}], [{ return $_op.getSource(); }]>,
+    InterfaceMethod<"Destination view", "::mlir::Value", "getWriteView",
+                    (ins), [{}], [{ return $_op.getDestination(); }]>,
+    InterfaceMethod<"Destination row coordinate", "::mlir::Value", "getRowIndex",
+                    (ins), [{}], [{ return $_op.getRow(); }]>
+  ];
+}
 #endif
