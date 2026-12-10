@@ -91,7 +91,9 @@ def test_weft_rvv_small_m_gemm_cost_model():
         ]
         with base.derive({"exits": {"weft": {"options": {**rvv_base, "arguments": decode_args}}}}) as cc:
             decode_ir = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
-        assert '"weft_host.host_alloc"' not in decode_ir
+        for op in ("host_alloc", "host_workspace_buffer", "host_stack_buffer",
+                   "host_invocation_buffer"):
+            assert f'"weft_host.{op}"' not in decode_ir
 
         prefill_args = [
             {"shape": [128, 1024], "strides": [1024, 1]},
@@ -101,7 +103,7 @@ def test_weft_rvv_small_m_gemm_cost_model():
         with base.derive({"exits": {"weft": {"options": {**rvv_base, "arguments": prefill_args}}}}) as cc:
             prefill_ir = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
         assert "tile = array<i64: 8, 16, 64, 8>" in prefill_ir
-        assert '"weft_host.host_alloc"' in prefill_ir
+        assert '"weft_host.host_workspace_buffer"' in prefill_ir
 
 
 def test_weft_attention_specialized_equal_dims_and_sliding_window(tmp_path, monkeypatch):
