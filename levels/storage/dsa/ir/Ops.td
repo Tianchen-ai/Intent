@@ -271,6 +271,10 @@ def KeyHistogramOp : Inst<"key_histogram",
          Arg<AnyMemRef, "", [MemWrite]>:$filters,
          Arg<AnyMemRef, "", [MemWrite]>:$axis,
          I64:$length, I64:$bins), (outs)>;
+def PhiloxStripOp : Inst<"philox_strip",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$destination,
+         Arg<AnyMemRef, "", [MemWrite]>:$scratch,
+         UI64:$seed, I64:$base, I64:$length), (outs)>;
 
 def SegmentedProductOp : Inst<"segmented_product",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output,

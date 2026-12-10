@@ -543,6 +543,7 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::OrderedScatterOp::getOperationName());
   illegal(dsa::CountEncodedKeysOp::getOperationName());
   illegal(dsa::KeyHistogramOp::getOperationName());
+  illegal(dsa::PhiloxStripOp::getOperationName());
   illegal(dsa::ReserveTicketBatchOp::getOperationName());
   illegal(dsa::LocalFillOp::getOperationName());
   illegal(dsa::TransposePanelOp::getOperationName());
@@ -612,6 +613,16 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
         *converter, patterns.getContext(), profile, "exits/bangc::wram-key-count");
   };
   u.patterns.push_back({std::move(scatter), COMPILERINFRA_SOURCE});
+  PatternContribution philoxStrip;
+  philoxStrip.name = "lower-philox-strip";
+  philoxStrip.at = "bangc@callable";
+  philoxStrip.kind = PatternKind::Conversion;
+  philoxStrip.populate = [](RewritePatternSet &patterns, TypeConverter *converter,
+                            const TargetProfile &profile) {
+    patterns.add<ConvertPanelPrimitive<dsa::PhiloxStripOp, PhiloxUniformOp>>(
+        *converter, patterns.getContext(), profile, "exits/bangc::philox4x32-linear");
+  };
+  u.patterns.push_back({std::move(philoxStrip), COMPILERINFRA_SOURCE});
   for (StringRef name : {"arith.extf", "arith.truncf"}) {
     gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
       return !isBf16Cast(site);

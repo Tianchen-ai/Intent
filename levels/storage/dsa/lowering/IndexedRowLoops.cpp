@@ -474,6 +474,98 @@ struct StagePartitionCounts : OpRewritePattern<iblock::PartitionCounts> {
   bool native;
   mutable unsigned buffer = 0;
 };
+
+struct StagePhiloxStrip : OpRewritePattern<iblock::PhiloxUniform> {
+  StagePhiloxStrip(scf::ForOp jobs, LocalMemory &memory, int64_t &remaining,
+                   int64_t alignment, int64_t scratchBytes)
+      : OpRewritePattern(jobs.getContext()), jobs(jobs), memory(memory),
+        remaining(remaining), alignment(alignment), scratchBytes(scratchBytes) {}
+
+  LogicalResult matchAndRewrite(iblock::PhiloxUniform op,
+                                PatternRewriter &b) const override {
+    auto loop = dyn_cast<scf::ForOp>(op->getParentOp());
+    auto owners = jobs;
+    if (!loop || loop->getBlock() != owners.getBody() ||
+        !op.getValue().getType().isF32() ||
+        !matchPattern(loop.getLowerBound(), m_Zero()) ||
+        !matchPattern(loop.getStep(), m_One()) ||
+        !loop.isDefinedOutsideOfLoop(op.getKey()))
+      return failure();
+    auto width = getConstantIntValue(loop.getUpperBound());
+    if (!width || *width < 256 || *width >= INT32_MAX - 3)
+      return failure();
+    auto cast = op.getPosition().getDefiningOp<arith::IndexCastOp>();
+    if (!cast || !cast.getIn().getType().isIndex())
+      return failure();
+    Value lane = loop.getInductionVar(), base;
+    if (cast.getIn() != lane) {
+      auto add = cast.getIn().getDefiningOp<arith::AddIOp>();
+      if (!add)
+        return failure();
+      if (add.getLhs() == lane)
+        base = add.getRhs();
+      else if (add.getRhs() == lane)
+        base = add.getLhs();
+      if (!base || !loop.isDefinedOutsideOfLoop(base))
+        return failure();
+    }
+    auto entry = llvm::find_if(strips, [&](const Strip &strip) {
+      return strip.seed == op.getKey() && strip.base == base &&
+             strip.width == *width && strip.shift.getDefiningOp()->isBeforeInBlock(loop);
+    });
+    Location loc = op.getLoc();
+    auto number = [&](int64_t n) -> Value {
+      return b.create<arith::ConstantIntOp>(loc, n, 64);
+    };
+    auto i64 = [&](Value v) -> Value {
+      return b.create<arith::IndexCastOp>(loc, b.getI64Type(), v);
+    };
+    if (entry == strips.end()) {
+      // Generate from the preceding Philox group for a nonaligned logical
+      // counter, then read only the original interval.
+      auto bytes = llvm::alignTo((*width + 3) * 4, alignment);
+      auto extra = scratch ? 0 : llvm::alignTo(scratchBytes, alignment);
+      if (bytes + extra > remaining)
+        return failure();
+      remaining -= bytes + extra;
+      OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPoint(owners);
+      auto allocate = [&](StringRef name, Type type, int64_t count) -> Value {
+        memory.privateBuffer(name, type, count);
+        auto memref = MemRefType::get({count}, type, AffineMap{}, b.getStringAttr("private"));
+        return b.create<LocalAllocOp>(loc, memref, count);
+      };
+      if (!scratch)
+        scratch = allocate("philox_scratch", b.getI32Type(), scratchBytes / 4);
+      Value samples = allocate("philox_samples_" + std::to_string(strips.size()),
+                               b.getF32Type(), *width + 3);
+      b.setInsertionPoint(loop);
+      Value initial = base ? i64(base) : number(0);
+      Value shift = b.create<arith::AndIOp>(loc, initial, number(3));
+      Value aligned = b.create<arith::AndIOp>(loc, initial, number(-4));
+      Value count = b.create<arith::AddIOp>(loc, number(*width), shift);
+      b.create<PhiloxStripOp>(loc, samples, scratch, op.getKey(), aligned, count);
+      b.create<FenceOp>(loc, FenceScope::Compute);
+      strips.push_back({op.getKey(), base, *width, samples, shift});
+      entry = std::prev(strips.end());
+    }
+    Value offset = b.create<arith::AddIOp>(loc, i64(lane), entry->shift);
+    b.replaceOpWithNewOp<LoadElementOp>(op, b.getF32Type(), entry->samples, offset);
+    return success();
+  }
+
+  struct Strip {
+    Value seed, base;
+    int64_t width;
+    Value samples, shift;
+  };
+  scf::ForOp jobs;
+  LocalMemory &memory;
+  int64_t &remaining;
+  int64_t alignment, scratchBytes;
+  mutable SmallVector<Strip, 2> strips;
+  mutable Value scratch;
+};
 } // namespace
 
 LogicalResult stageIndexedRowLoops(func::FuncOp fn, scf::ForOp jobs, Value row,
@@ -501,6 +593,11 @@ LogicalResult stageIndexedRowLoops(func::FuncOp fn, scf::ForOp jobs, Value row,
   patterns.add<StagePartitionCounts>(fn.getContext(), memory, remaining, weights,
                                      caps.alignment, !nativeUnavailable);
   llvm::consumeError(std::move(nativeUnavailable));
+  auto philoxUnavailable = profile.checkImplementation("exits/bangc::philox4x32-linear");
+  if (!philoxUnavailable && caps.randomScratchBytes > 0)
+    patterns.add<StagePhiloxStrip>(jobs, memory, remaining, caps.alignment,
+                                  caps.randomScratchBytes);
+  llvm::consumeError(std::move(philoxUnavailable));
   walkAndApplyPatterns(jobs, FrozenRewritePatternSet(std::move(patterns)));
   if (remaining == initial)
     return success();
