@@ -49,12 +49,15 @@ static std::string candidateName(const MatrixImplementation &impl,
                        : packCode == 3 ? "-f32pack"
                                        : "";
   return std::to_string(impl.rows) + "x" + std::to_string(impl.cols) + "x" +
-         std::to_string(impl.depth) + "-" + shortId.str() + suffix;
+         std::to_string(impl.depth) + "-" + shortId.str() +
+         (impl.registerFma ? "-register-fma" : "") + suffix;
 }
 static bool validContractPacking(Operation &dot, StringRef kind,
                                  StringRef inType,
                                  const MatrixImplementation &impl,
                                  int64_t packCode) {
+  if (impl.registerFma)
+    return kind == "contract" && inType == "f16" && packCode == 3;
   if (kind == "q4k_dot")
     return impl.dtype == "q4k" && packCode == 0;
   if (kind == "quant_contract") {
@@ -75,8 +78,6 @@ static bool validContractPacking(Operation &dot, StringRef kind,
   }
   if (kind != "contract")
     return false;
-  if (impl.registerFma)
-    return inType == "f16" && packCode == 3;
   if (impl.dtype == "any")
     return packCode == 0 || packCode == 1;
   if (impl.dtype == "vnni-dot4")
