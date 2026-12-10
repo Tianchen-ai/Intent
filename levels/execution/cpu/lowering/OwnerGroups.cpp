@@ -273,7 +273,7 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
     }
     // Copies of a single read are consecutive in the projected program.
     // Identical coordinates can share the result without crossing a write.
-    bool read = isa<memref::LoadOp, OrderedSliceRead>(op);
+    bool read = isa<memref::LoadOp, OrderedSliceRead, vector::TransferReadOp>(op);
     bool common = !op->getNumRegions() && (isMemoryEffectFree(op) || read) &&
                   llvm::all_of(op->getOperands(), shared);
     // Some target arithmetic expands a proven group bound into several
