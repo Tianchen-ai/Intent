@@ -32,6 +32,11 @@ bool canGroupReads(Operation *o, const compilerinfra::TargetProfile &p,
   // requires the yielded combiner to consume its own region iter argument.
   if (loop->hasAttr("kir.reassociate"))
     return false;
+  // One resident prefix strip already reads every contribution together.
+  // Unrolling for prefetched reads would destroy the prefix and serialize
+  // its combine chain without bringing any additional reads into flight.
+  if (coversPrefixWithOneStrip(loop, *o, p))
+    return false;
   auto d = loop.getUpperBound().getDefiningOp<memref::DimOp>();
   if (!matchPattern(loop.getLowerBound(), m_Zero()) ||
       !matchPattern(loop.getStep(), m_One()) ||

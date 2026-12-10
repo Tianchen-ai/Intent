@@ -11,6 +11,8 @@ struct TargetProfile;
 struct Unit;
 } // namespace compilerinfra
 
+namespace intentdsl { struct CallFacts; }
+
 namespace intentdsl::block {
 mlir::tensor::InsertOp indexedMemberUpdate(mlir::scf::ForOp loop);
 void expandRecurrenceCarries(mlir::func::FuncOp,
@@ -18,7 +20,8 @@ void expandRecurrenceCarries(mlir::func::FuncOp,
 using shared::isReorderableSum;
 int64_t indexAxisExtent(mlir::arith::ConstantOp);
 int64_t indexedCarryExtent(mlir::scf::ForOp loop);
-bool injectiveSliceLayout(mlir::func::FuncOp fn, mlir::BlockArgument view);
+bool injectiveSliceLayout(mlir::func::FuncOp fn, mlir::BlockArgument view,
+                          const CallFacts *facts = nullptr);
 void planIndexedCarries(mlir::func::FuncOp, const compilerinfra::TargetProfile &);
 void registerIndexedCarries(compilerinfra::Unit &);
 } // namespace intentdsl::block

@@ -35,6 +35,8 @@ struct MemberStrip {
 int64_t memberStripWidth(mlir::scf::ForOp, mlir::Operation &space,
                          int64_t extent, int64_t ownerTile,
                          const compilerinfra::TargetProfile &);
+bool coversPrefixWithOneStrip(mlir::scf::ForOp, mlir::Operation &space,
+                             const compilerinfra::TargetProfile &);
 // Absent for domains without a projected row fold. Zero means the target
 // has no legal member width for the requested owner group. Pass zero owners
 // to query the widest strip across the target's groups.

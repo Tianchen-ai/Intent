@@ -113,8 +113,9 @@ static bool injectiveLayout(func::FuncOp fn, BlockArgument view,
   return true;
 }
 
-bool injectiveSliceLayout(func::FuncOp fn, BlockArgument view) {
-  return injectiveLayout(fn, view, nullptr);
+bool injectiveSliceLayout(func::FuncOp fn, BlockArgument view,
+                          const CallFacts *facts) {
+  return injectiveLayout(fn, view, facts);
 }
 
 namespace {

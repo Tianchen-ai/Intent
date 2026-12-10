@@ -429,12 +429,13 @@ projectedRowStripWidth(Operation &space, int64_t ownerTile,
   return width;
 }
 
-static bool independentPrefixStores(func::FuncOp fn, scf::ForOp loop) {
+static bool independentPrefixStores(func::FuncOp fn, scf::ForOp loop,
+                                    const CallFacts *facts) {
   SmallVector<memref::StoreOp> stores;
   for (auto store : loop.getBody()->getOps<memref::StoreOp>()) {
     auto view = dyn_cast<BlockArgument>(store.getMemRef());
     if (!view || view.getOwner() != &fn.front() ||
-        !injectiveSliceLayout(fn, view) || store.getIndices().empty() ||
+        !injectiveSliceLayout(fn, view, facts) || store.getIndices().empty() ||
         (!store->hasAttrOfType<UnitAttr>(distinctMemberStore) &&
          !memberOffset(store.getIndices().back(), loop)) ||
         llvm::any_of(store.getIndices().drop_back(), [&](Value index) {
@@ -442,10 +443,10 @@ static bool independentPrefixStores(func::FuncOp fn, scf::ForOp loop) {
         }))
       return false;
     for (auto load : loop.getBody()->getOps<memref::LoadOp>())
-      if (!orderedViewsDisjoint(fn, nullptr, view, load.getMemRef()))
+      if (!orderedViewsDisjoint(fn, facts, view, load.getMemRef()))
         return false;
     for (auto prior : stores)
-      if (!orderedViewsDisjoint(fn, nullptr, view, prior.getMemRef()))
+      if (!orderedViewsDisjoint(fn, facts, view, prior.getMemRef()))
         return false;
     stores.push_back(store);
   }
@@ -466,7 +467,8 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
                                                       Operation &space,
                                                       int64_t rows,
                                                       scf::ForOp loop,
-                                                      const compilerinfra::TargetProfile &p) {
+                                                      const compilerinfra::TargetProfile &p,
+                                                      const CallFacts *facts = nullptr) {
   if (loop->hasAttr("block.contribution_width"))
     return std::nullopt;
   if (auto write = indexedMemberUpdate(loop)) {
@@ -508,7 +510,7 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
   auto extreme = stableExtreme(loop);
   int64_t payload = indexedCarryExtent(loop);
   auto prefix = matchPrefixCarry(loop);
-  if (prefix && (rows != 1 || !independentPrefixStores(fn, loop)))
+  if (prefix && (rows != 1 || !independentPrefixStores(fn, loop, facts)))
     return std::nullopt;
   if (!matchPattern(loop.getStep(), m_One()) ||
       (!extreme && !matchPattern(loop.getLowerBound(), m_Zero())) ||
@@ -562,7 +564,8 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
       return std::nullopt;
   }
   auto ownerTile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
-  int64_t width = memberStripWidth(loop, space, *n, ownerTile.getInt(), p);
+  int64_t width = memberStripWidth(loop, space, *n,
+                                  ownerTile ? ownerTile.getInt() : rows, p);
   if (scalarFloat || moments)
     if (auto extent = space.getAttrOfType<IntegerAttr>("block.row_projection");
         extent && extent.getInt() == *n)
@@ -643,6 +646,16 @@ static IntegerAttr ownerWidth(Operation &space) {
   if (auto physical = space.getAttrOfType<IntegerAttr>("block.matrix_rows"))
     return physical;
   return space.getAttrOfType<IntegerAttr>("block.owner_tile");
+}
+bool coversPrefixWithOneStrip(scf::ForOp loop, Operation &space,
+                             const compilerinfra::TargetProfile &p) {
+  if (space.getRegion(0).front().getNumArguments() || !matchPrefixCarry(loop))
+    return false;
+  auto extent = getConstantIntValue(loop.getUpperBound());
+  auto fn = space.getParentOfType<func::FuncOp>();
+  auto plan = classifyMemberStrip(fn, space, 1, loop, p,
+                                  p.services.get<CallFacts>());
+  return extent && plan && plan->width >= *extent;
 }
 void planOwnerStrips(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
   auto &space = fn.front().front();
