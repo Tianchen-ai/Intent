@@ -905,7 +905,8 @@ struct OrderedLowerer {
       return success();
     }
     if (n == "cpu.local_buffer") {
-      map.map(op.getResult(0), localStackBuf);
+      Value storage = privateStacks.lookup(op.getResult(0));
+      map.map(op.getResult(0), storage ? storage : localStackBuf);
       return success();
     }
     if (n == "cpu.buffer_store") {
@@ -2486,7 +2487,18 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
         if (auto translated = setup.front().lookupOrNull(value))
           taskValues.map(value, translated);
   }
-  if (foundLocalBuf) {
+  if (foundLocalBuf && projected) {
+    for (Operation &op : ownerBody.without_terminator()) {
+      if (op.getName().getStringRef() != "cpu.local_buffer" ||
+          op.hasAttr("cpu.group_once"))
+        continue;
+      lowerer.privateStacks[op.getResult(0)] =
+          makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
+                 {b.getNamedAttr("dtype", op.getAttr("element_type")),
+                  b.getNamedAttr("count", op.getAttr("elements")),
+                  b.getNamedAttr("role", op.getAttr("role"))})->getResult(0);
+    }
+  } else if (foundLocalBuf) {
     int64_t slots =
         foundLocalBuf->getAttrOfType<IntegerAttr>("elements").getInt();
     // Pad stack buffers by odd cache-line multiples to prevent 4 KiB page-offset
@@ -2672,9 +2684,9 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b,
                          .getResult()
                    : b.create<arith::RemSIOp>(loc, base, constIdx(b, loc, ext))
                          .getResult());
-    if (padded)
+    if (padded && !projected)
       coord = b.create<arith::MinSIOp>(loc, coord,
-                                       constIdx(b, loc, logical - batch));
+                                      constIdx(b, loc, logical - batch));
     for (int64_t l = 0; l < batch; ++l) {
       Value laneCoord = coord;
       if (batch > 1 && pitch == 1 && innerAttr &&

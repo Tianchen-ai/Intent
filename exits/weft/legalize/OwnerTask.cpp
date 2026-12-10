@@ -3185,7 +3185,7 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
     TaskTerm baseCoord =
         (pos == 0 && ownerStep > 1) ? lowerer.bin("mul", rem, stepTerm, "index")
                                 : rem;
-    if (padded) {
+    if (padded && !space.hasAttr("cpu.explicit_owner_group")) {
       auto last = lowerer.idx(fullExt - ownerStep);
       baseCoord = lowerer.sel(lowerer.cmp("lt", baseCoord, last, "i1"),
                               baseCoord, last, "index");

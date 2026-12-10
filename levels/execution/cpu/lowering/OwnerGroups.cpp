@@ -5,6 +5,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -52,6 +53,9 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
   for (auto *op : ops) {
     bool common = !op->getNumRegions() && isMemoryEffectFree(op) &&
                   llvm::all_of(op->getOperands(), shared);
+    if (auto quotient = dyn_cast<arith::FloorDivSIOp>(op);
+        quotient && op->hasAttr("cpu.owner_group_quotient"))
+      common |= getConstantIntValue(quotient.getRhs()) == int64_t(members.size());
     if (common || uniformOwnerInputs(*op, shared)) {
       auto *inst = b.clone(*op, first);
       for (auto &member : llvm::drop_begin(members))
@@ -76,6 +80,25 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
       bindResults(loop.getResults(), projected.getResults(), members);
       continue;
     }
+    if (auto branch = dyn_cast<scf::IfOp>(op); branch && shared(branch.getCondition())) {
+      SmallVector<Type> types;
+      for (size_t lane = 0; lane < members.size(); ++lane)
+        llvm::append_range(types, branch.getResultTypes());
+      auto projected = b.create<scf::IfOp>(
+          loc, TypeRange(types), first.lookupOrDefault(branch.getCondition()),
+          /*addThenBlock=*/false, /*addElseBlock=*/false);
+      projected->setAttrs(branch->getAttrs());
+      OpBuilder::InsertionGuard guard(b);
+      for (auto [source, target] : llvm::zip_equal(branch->getRegions(), projected->getRegions())) {
+        if (source.empty())
+          continue;
+        b.setInsertionPointToStart(&target.emplaceBlock());
+        SmallVector<IRMapping> branchMembers(members.begin(), members.end());
+        projectRegion(b, source.front(), branchMembers);
+      }
+      bindResults(branch.getResults(), projected.getResults(), members);
+      continue;
+    }
     for (auto &member : members)
       b.clone(*op, member);
   }
@@ -88,22 +111,24 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
   auto axis = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
   auto grain = space.getAttrOfType<IntegerAttr>("cpu.grain");
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  auto pitch = space.getAttrOfType<IntegerAttr>("cpu.owner_pitch");
   if (!width || width.getInt() < 2 || !axis || !grain || !axes ||
       grain.getInt() % width.getInt() ||
       space.hasAttr("cpu.explicit_owner_group") || space.hasAttr("cpu.fold_tile") ||
       space.hasAttr("cpu.owner_packet") ||
-      space.hasAttr("cpu.owner_pitch") || space.hasAttr("cpu.column_partitions") ||
+      (machine.materializeMatrixScores && space.hasAttr("cpu.batch_score_window")) ||
+      space.hasAttr("cpu.column_partitions") ||
       space.hasAttr("cpu.owner_vector_lanes"))
     return;
   unsigned pos = axis.getInt();
   int64_t lanes = width.getInt();
   int64_t extent = dimOfCpuView(fn, space.getOperand(pos), "cpu.shape", axes[pos]);
-  if (extent <= 0 || extent % lanes || ownerRadices(space).front() != pos)
+  if (extent < lanes || (pitch ? pitch.getInt() : extent) % lanes ||
+      ownerRadices(space).front() != pos)
     return;
   bool unsupported = space.walk([&](Operation *op) {
-    if (op->hasAttr("cpu.task_setup") || op->hasAttr("cpu.group_once") ||
-        op->hasAttr("cpu.prefix_bound") || op->hasAttr("cpu.score_product") ||
-        op->getName().getStringRef() == "cpu.local_buffer" ||
+    if (op->hasAttr("cpu.prefix_bound") || op->hasAttr("cpu.score_product") ||
+        op->hasAttr("cpu.group_once") ||
         op->getName().getStringRef() == "cpu.owner_lane")
       return WalkResult::interrupt();
     for (Value value : op->getResults()) {
@@ -121,16 +146,26 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
     return;
 
   Block &body = space.getRegion(0).front();
+  Operation *startOp = taskSetupEnd(body);
   SmallVector<Operation *> ops;
-  for (Operation &op : body.without_terminator())
+  for (Operation &op : llvm::make_range(startOp->getIterator(),
+                                        body.getTerminator()->getIterator()))
     ops.push_back(&op);
-  OpBuilder b(&body.front());
+  OpBuilder b(startOp);
   SmallVector<IRMapping> members(lanes);
   Value start = body.getArgument(pos);
   auto loc = space.getLoc();
+  Value base = start;
+  if (pitch) {
+    // The schedule reserves one complete packet at the end of each radix.
+    // Shift that packet into the valid interval before projecting its members.
+    Value last = b.create<arith::ConstantIndexOp>(loc, extent - lanes);
+    base = b.create<arith::MinSIOp>(loc, start, last);
+    members.front().map(start, base);
+  }
   for (int64_t lane = 1; lane < lanes; ++lane) {
     Value offset = b.create<arith::ConstantIndexOp>(loc, lane);
-    members[lane].map(start, b.create<arith::AddIOp>(loc, start, offset).getResult());
+    members[lane].map(start, b.create<arith::AddIOp>(loc, base, offset).getResult());
   }
   projectMembers(b, ops, members);
   for (auto *op : llvm::reverse(ops))
