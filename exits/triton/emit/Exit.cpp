@@ -27,6 +27,7 @@
 
 namespace CI_UNIT_NAMESPACE {
 void registerOwnerFragments(compilerinfra::Unit &, compilerinfra::DialectGate &);
+void registerShortReduction(compilerinfra::Unit &);
 using namespace mlir;
 using namespace compilerinfra;
 void legalize(OpPassManager &, const TargetProfile &);
@@ -578,6 +579,7 @@ void bind(Unit &unit) {
   unit.dialects = [](DialectRegistry &r) {
     r.insert<intentdsl::itsrc::ItsrcDialect>();
   };
+  registerShortReduction(unit);
   for (StringRef phase : {"legal", "fragments", "callable"}) {
     if (phase == "fragments") {
       DialectGate gate;
