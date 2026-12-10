@@ -1,3 +1,4 @@
+#include "PhiloxStrip.h"
 #include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
 #include "intentdsl/levels/storage/dsa/ir/Matrix.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
@@ -496,21 +497,10 @@ struct StagePhiloxStrip : OpRewritePattern<iblock::PhiloxUniform> {
     auto width = getConstantIntValue(loop.getUpperBound());
     if (!width || *width < 256 || *width >= INT32_MAX - 3)
       return failure();
-    auto cast = op.getPosition().getDefiningOp<arith::IndexCastOp>();
-    if (!cast || !cast.getIn().getType().isIndex())
+    auto initialCounter = linearPhiloxBase(op.getPosition(), loop);
+    if (!initialCounter)
       return failure();
-    Value lane = loop.getInductionVar(), base;
-    if (cast.getIn() != lane) {
-      auto add = cast.getIn().getDefiningOp<arith::AddIOp>();
-      if (!add)
-        return failure();
-      if (add.getLhs() == lane)
-        base = add.getRhs();
-      else if (add.getRhs() == lane)
-        base = add.getLhs();
-      if (!base || !loop.isDefinedOutsideOfLoop(base))
-        return failure();
-    }
+    Value lane = loop.getInductionVar(), base = *initialCounter;
     auto entry = llvm::find_if(strips, [&](const Strip &strip) {
       return strip.seed == op.getKey() && strip.base == base &&
              strip.width == *width && strip.shift.getDefiningOp()->isBeforeInBlock(loop);

@@ -31,6 +31,7 @@ void loadRuntimeSources(TerminalPrinter &p) {
       {"exits/bangc::validated-log", "runtime/bangc/kernels/exp.mlu"},
       {"exits/bangc::ieee-vec-cmpf", "runtime/bangc/kernels/exp.mlu"},
       {"exits/bangc::ieee-vec-bitselect", "runtime/bangc/kernels/exp.mlu"},
+      {"exits/bangc::ieee-vec-bitselect-scalars", "runtime/bangc/kernels/bitselect_scalar.mlu"},
       {"exits/bangc::quant-lut-init", "runtime/bangc/kernels/quant.mlu"},
       {"exits/bangc::quant-e8m0-guard", "runtime/bangc/kernels/quant.mlu"},
       {"exits/bangc::quant-block-scaled", "runtime/bangc/kernels/quant.mlu"},

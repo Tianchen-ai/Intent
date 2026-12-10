@@ -1,5 +1,9 @@
+#include "PhiloxStrip.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/IRMapping.h"
@@ -8,6 +12,10 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ValueBoundsOpInterface.h"
 #include "llvm/Support/MathExtras.h"
+
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
+
 namespace intentdsl::dsa {
 using namespace mlir;
 static int64_t dimAttr(Value view, StringRef key, unsigned axis) {
@@ -98,6 +106,25 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
   };
   SmallVector<Access> accesses;
   Block &body = *loop.getBody();
+  DenseSet<Operation *> counterCoordinates;
+  for (auto random : body.getOps<iblock::PhiloxUniform>()) {
+    auto base = linearPhiloxBase(random.getPosition(), loop);
+    if (!caps.randomScratchBytes || N < 256 || !base ||
+        !loop.isDefinedOutsideOfLoop(random.getKey()))
+      return false;
+    // The aligned strip primitive can generate complete Philox quads without
+    // shifting the resident vector or changing the logical counter.
+    if (*base) {
+      auto product = base->getDefiningOp<arith::MulIOp>();
+      auto scale = product ? getConstantIntValue(product.getRhs()) : std::nullopt;
+      if (!scale || *scale % 4)
+        return false;
+    }
+    Operation *cast = random.getPosition().getDefiningOp();
+    counterCoordinates.insert(cast);
+    if (Value coordinate = cast->getOperand(0); coordinate != iv)
+      counterCoordinates.insert(coordinate.getDefiningOp());
+  }
   auto *yieldOp = body.getTerminator();
   Operation *redComb = nullptr;
   if (isRed) {
@@ -197,8 +224,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
       if (sel.getType().isF32() && vecMask.contains(sel.getCondition())) {
         Value tV = sel.getTrueValue(), fV = sel.getFalseValue();
         if ((vecF32.contains(tV) || okS(tV)) &&
-            (vecF32.contains(fV) || okS(fV)) &&
-            (vecF32.contains(tV) || vecF32.contains(fV))) {
+            (vecF32.contains(fV) || okS(fV))) {
           vecF32.insert(sel.getResult());
           sites.push_back(&bop);
           return true;
@@ -238,6 +264,13 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     }
     if (&bop == redComb)
       continue;
+    if (counterCoordinates.contains(&bop))
+      continue;
+    if (auto random = dyn_cast<iblock::PhiloxUniform>(bop)) {
+      vecF32.insert(random.getValue());
+      sites.push_back(&bop);
+      continue;
+    }
     if (auto add = dyn_cast<arith::AddIOp>(bop); add && memberOffset(add.getResult()))
       continue;
     if (auto ld = dyn_cast<memref::LoadOp>(bop)) {
@@ -329,7 +362,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     return false;
   }
 
-  if (loop->getParentOp() != &space ||
+  if (loop->getParentOp() != &space || !counterCoordinates.empty() ||
       llvm::any_of(accesses, [](const Access &a) { return a.offset != 0; })) {
     auto fn = space.getParentOfType<func::FuncOp>();
     for (auto [i, a] : llvm::enumerate(accesses))
@@ -388,9 +421,11 @@ void separateStreamTails(Operation &space, const LocalSupply &caps) {
 struct StreamWorkspace {
   int64_t workPlanes = 0;
   int64_t scratchPlanes = 1;
+  int64_t randomBytes = 0;
   int64_t extent = 0;
 
-  void include(scf::ForOp loop, ArrayRef<Operation *> sites, int64_t length) {
+  void include(scf::ForOp loop, ArrayRef<Operation *> sites, int64_t length,
+               const LocalSupply &caps) {
     workPlanes = std::max<int64_t>(workPlanes, sites.size());
     extent = std::max(extent, length);
     // Welford's range check and merge tree borrow two planes. The certified
@@ -399,6 +434,8 @@ struct StreamWorkspace {
       scratchPlanes = std::max<int64_t>(scratchPlanes, 2);
     if (llvm::any_of(sites, llvm::IsaPred<arith::DivFOp>))
       scratchPlanes = 6;
+    if (llvm::any_of(sites, llvm::IsaPred<iblock::PhiloxUniform>))
+      randomBytes = llvm::alignTo(caps.randomScratchBytes, caps.alignment);
   }
 
   int64_t scratchOffset(int64_t width) const {
@@ -406,7 +443,8 @@ struct StreamWorkspace {
   }
 
   int64_t scalarOffset(int64_t width) const {
-    return (workPlanes + scratchPlanes) * width * sizeof(float);
+    return scratchOffset(width) +
+           std::max(randomBytes, scratchPlanes * width * int64_t(sizeof(float)));
   }
 
   int64_t fit(int64_t available, int64_t alignment) const {
@@ -414,6 +452,9 @@ struct StreamWorkspace {
     auto lanes = alignment / sizeof(uint16_t);
     int64_t width = (available - alignment) /
                     ((workPlanes + scratchPlanes) * int64_t(sizeof(float)));
+    if (randomBytes && workPlanes)
+      width = std::min(width, (available - alignment - randomBytes) /
+                                  (workPlanes * int64_t(sizeof(float))));
     if (width < int64_t(lanes) || !extent)
       return 0;
     auto fullWidth = llvm::alignTo(extent, lanes);
@@ -494,7 +535,7 @@ ownerBatchFacts(func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
     });
     if (check.wasInterrupted())
       return {};
-    workspace.include(loop, sites, width);
+    workspace.include(loop, sites, width, *caps);
     result.vectorWork += width * llvm::count_if(
         loop.getBody()->without_terminator(), [](Operation &op) {
           return !isa<memref::LoadOp, memref::StoreOp, arith::ConstantOp>(op);
@@ -786,7 +827,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
     space.walk([&](scf::ForOp loop) {
       SmallVector<Operation *> sites;
       if (streamLoop(space, loop, caps, sites))
-        provisional.include(loop, sites, streamExtent(space, loop, caps));
+        provisional.include(loop, sites, streamExtent(space, loop, caps), caps);
     });
     if (int64_t width = provisional.fit(limit - reserved, alignment)) {
       auto canPlace = [&](scf::ForOp loop) {
@@ -822,7 +863,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
   StreamWorkspace workspace;
   for (const auto &[op, sites] : scheduled) {
     auto loop = cast<scf::ForOp>(op);
-    workspace.include(loop, sites, streamExtent(space, loop, caps));
+    workspace.include(loop, sites, streamExtent(space, loop, caps), caps);
   }
   int64_t usedNram = privateBytes + (ownerBatch ? ownerBatch->stagedBytes() : 0);
   if (needsReduce)

@@ -1,0 +1,12 @@
+__mlu_func__ void vec_bitselect_ss(float *dst, int *scratch, const int *mask,
+                                  float yes, float no, int lanes) {
+  union {
+    float f;
+    int i;
+  } yes_bits, no_bits;
+  yes_bits.f = yes;
+  no_bits.f = no;
+  // Select the representation directly to preserve NaNs and signed zeros.
+  __bang_band_scalar(scratch, mask, yes_bits.i ^ no_bits.i, lanes);
+  __bang_bxor_scalar((int *)dst, scratch, no_bits.i, lanes);
+}

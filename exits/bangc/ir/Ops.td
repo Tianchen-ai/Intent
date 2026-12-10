@@ -431,7 +431,8 @@ def VecCmpMaskOp : BangcOp<"vec_cmpf_mask",
 def VectorOperands : BangcEnum<"VectorOperands", "vector or scalar operands", [
   I32EnumAttrCase<"VV", 0, "vv">,
   I32EnumAttrCase<"VS", 1, "vs">,
-  I32EnumAttrCase<"SV", 2, "sv">
+  I32EnumAttrCase<"SV", 2, "sv">,
+  I32EnumAttrCase<"SS", 3, "ss">
 ]>;
 def VectorOperandsAttr : EnumAttr<BangcSrc_Dialect, VectorOperands, "vector_operands">;
 

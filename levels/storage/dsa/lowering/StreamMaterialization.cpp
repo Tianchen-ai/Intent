@@ -1,7 +1,10 @@
 #include "StreamMaterialization.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -11,6 +14,8 @@
 #include "Dialect.h.inc"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace intentdsl::dsa {
 using namespace mlir;
@@ -146,6 +151,21 @@ struct WriteStrip : StripPattern<memref::StoreOp> {
     b.create<TransferOp>(loc, dst, args.getValue(), strip.lanes, false);
     b.create<FenceOp>(loc, FenceScope::Transfer);
     b.eraseOp(op);
+    return success();
+  }
+};
+
+struct GeneratePhilox : StripPattern<iblock::PhiloxUniform> {
+  using StripPattern::StripPattern;
+  LogicalResult matchAndRewrite(iblock::PhiloxUniform op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Value samples = strip.slot(b, op, b.getF32Type());
+    Value scratch = view(b, op.getLoc(), strip.buffers.pool,
+                         strip.buffers.scratchOffset, b.getI32Type());
+    b.create<PhiloxStripOp>(op.getLoc(), samples, scratch, args.getKey(),
+                           args.getPosition(), strip.lanes);
+    b.create<FenceOp>(op.getLoc(), FenceScope::Compute);
+    b.replaceOp(op, samples);
     return success();
   }
 };
@@ -557,7 +577,7 @@ LogicalResult materializeStreamStrip(scf::ForOp loop, const StreamBuffers &buffe
     return true;
   });
   RewritePatternSet patterns(b.getContext());
-  patterns.add<ReadStrip, WriteStrip, Compare, Select, Apply<arith::AddFOp>, Apply<arith::SubFOp>,
+  patterns.add<ReadStrip, WriteStrip, GeneratePhilox, Compare, Select, Apply<arith::AddFOp>, Apply<arith::SubFOp>,
                Apply<arith::MulFOp>, Apply<arith::DivFOp>, Apply<arith::ExtFOp>,
                Apply<arith::TruncFOp>, Apply<math::ExpOp>, Apply<math::Exp2Op>,
                Apply<math::LogOp>, Apply<math::Log2Op>, Apply<math::SqrtOp>>(

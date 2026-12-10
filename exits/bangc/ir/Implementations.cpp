@@ -540,8 +540,10 @@ void rowContracts(Unit &unit) {
                        lTy.getElementType().isF32());
       });
 
-  add("ieee-vec-bitselect", "vec_bitselect",
-      "vec_bitselect_vv/vec_bitselect_vs/vec_bitselect_sv", "exp.mlu",
+  for (auto [name, symbol, source] :
+       {std::tuple{"ieee-vec-bitselect", "vec_bitselect_vv/vec_bitselect_vs/vec_bitselect_sv", "exp.mlu"},
+        {"ieee-vec-bitselect-scalars", "vec_bitselect_ss", "bitselect_scalar.mlu"}})
+    add(name, "vec_bitselect", symbol, source,
       "NRAM f32 destination, NRAM scratch, NRAM i32 mask and f32/NRAM arms",
       "64-lane aligned NRAM vector fragment", "i32",
       "writes NRAM scratch and bitwise-selected NRAM f32 destination",
