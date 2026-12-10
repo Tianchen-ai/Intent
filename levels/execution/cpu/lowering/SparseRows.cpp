@@ -1,50 +1,62 @@
 #include "intentdsl/levels/algorithm/kir/ir/ContractionShape.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/execution/cpu/ir/Dialect.h"
+#include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
+
+#define GET_OP_CLASSES
+#include "intentdsl/levels/algorithm/kir/Ops.h.inc"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
+namespace kir = intentdsl::kir;
+namespace cpu = intentdsl::cpu;
+
 namespace {
+template <typename Domain, typename Sparse, typename Publish>
 LogicalResult lower(func::FuncOp fn, const intentdsl::CallFacts *facts,
                     bool wholeRow) {
   if (fn.empty() || fn.front().empty())
     return success();
-  auto &domain = fn.front().front();
-  if (domain.getName().getStringRef() != "cpu.matrix_domain")
+  auto domain = dyn_cast<Domain>(fn.front().front());
+  if (!domain || domain->getRegion(0).empty())
     return success();
-  auto &dot = domain.getRegion(0).front().front();
-  if (dot.getName().getStringRef() != "cpu.sparse_matrix")
+  auto &program = domain->getRegion(0).front();
+  if (!llvm::hasNItems(program.without_terminator(), 2))
+    return success();
+  auto dot = dyn_cast<Sparse>(program.front());
+  auto publish = dyn_cast<Publish>(*std::next(program.begin()));
+  auto out = domain.getOutput();
+  if (!dot || !publish || publish.getValues() != dot.getSums() ||
+      publish.getOutput() != out)
     return success();
   if (!facts)
     return dot.emitOpError("missing sparse contraction dimensions");
-  auto out = domain.getOperand(0);
-  auto dims = intentdsl::kir::contractionShape(dot, out, *facts);
+  auto dims = kir::contractionShape(*dot, out, *facts);
   if (!dims)
     return dot.emitOpError(llvm::toString(dims.takeError()));
   int64_t stored = dims->k / 2;
-  OpBuilder b(&domain);
+  OpBuilder b(domain);
   auto loc = dot.getLoc();
-  auto a = dot.getOperand(0), rhs = dot.getOperand(1);
-  OperationState owner(loc, "cpu.owner_space");
-  owner.addOperands(out);
-  if (!wholeRow)
-    owner.addOperands(out);
-  owner.addAttribute("axes", wholeRow ? b.getDenseI64ArrayAttr({0})
-                                      : b.getDenseI64ArrayAttr({0, 1}));
-  owner.addRegion();
-  auto &body = b.create(owner)->getRegion(0).emplaceBlock();
+  auto a = dot.getLhs(), rhs = dot.getRhs();
+  auto owner = wholeRow
+                   ? b.create<cpu::OrderedOwnerSpace>(loc, ValueRange{out},
+                                                       ArrayRef<int64_t>{0})
+                   : b.create<cpu::OrderedOwnerSpace>(loc, ValueRange{out, out},
+                                                       ArrayRef<int64_t>{0, 1});
+  auto &body = owner->getRegion(0).emplaceBlock();
   auto row = body.addArgument(b.getIndexType(), loc);
   Value col = wholeRow ? Value{} : body.addArgument(b.getIndexType(), loc);
   b.setInsertionPointToStart(&body);
-  auto slice = [&](StringRef name, ValueRange args, TypeRange result) {
-    OperationState op(loc, name);
-    op.addOperands(args);
-    op.addTypes(result);
-    op.addAttribute("axis", b.getI64IntegerAttr(1));
-    return b.create(op);
-  };
   auto rowType = [&](Type element) {
     return RankedTensorType::get({ShapedType::kDynamic}, element);
   };
@@ -52,7 +64,8 @@ LogicalResult lower(func::FuncOp fn, const intentdsl::CallFacts *facts,
       wholeRow ? Type(rowType(b.getF32Type())) : Type(b.getF32Type());
   auto splat = [&](Value scalar) {
     return wholeRow
-               ? slice("cpu.lane_splat", {scalar, rhs}, accType)->getResult(0)
+               ? b.create<cpu::OrderedLaneSplat>(loc, accType, scalar, rhs, 1)
+                     .getResult()
                : scalar;
   };
   auto c = [&](int64_t n) -> Value {
@@ -76,29 +89,32 @@ LogicalResult lower(func::FuncOp fn, const intentdsl::CallFacts *facts,
           return b.create<memref::LoadOp>(loc, view, ValueRange{i, j});
         };
         auto member = b.create<arith::SelectOp>(
-            loc, first, load(dot.getOperand(2), row, group),
-            load(dot.getOperand(3), row, group));
+            loc, first, load(dot.getFirst(), row, group),
+            load(dot.getSecond(), row, group));
         auto pos = b.create<arith::AddIOp>(
             loc, b.create<arith::MulIOp>(loc, group, four),
             b.create<arith::IndexCastOp>(loc, b.getIndexType(), member));
         auto left = splat(
             b.create<arith::ExtFOp>(loc, b.getF32Type(), load(a, row, k)));
-        auto right = wholeRow ? slice("cpu.slice_read", {rhs, pos},
-                                      rowType(getElementTypeOrSelf(rhs)))
-                                    ->getResult(0)
-                              : load(rhs, pos, col);
-        auto flags = dot.getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+        Value right =
+            wholeRow ? Value(b.create<cpu::OrderedSliceRead>(
+                                   loc, rowType(getElementTypeOrSelf(rhs)),
+                                   rhs, ValueRange{pos}, 1)
+                                  .getResult())
+                     : load(rhs, pos, col);
+        auto flags = dot->template getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
         auto product = b.create<arith::MulFOp>(
             loc, left, b.create<arith::ExtFOp>(loc, accType, right), flags);
         auto next = b.create<arith::AddFOp>(loc, carry.front(), product, flags);
         b.create<scf::YieldOp>(loc, next.getResult());
       });
   if (wholeRow)
-    slice("cpu.slice_write", {loop.getResult(0), out, row}, {});
+    b.create<cpu::OrderedSliceWrite>(loc, loop.getResult(0), out,
+                                     ValueRange{row}, 1);
   else
     b.create<memref::StoreOp>(loc, loop.getResult(0), out,
                               ValueRange{row, col});
-  b.create(OperationState(loc, "cpu.end"));
+  b.create<cpu::end>(loc);
   domain.erase();
   return success();
 }
@@ -114,14 +130,17 @@ struct SparseRows : PassWrapper<SparseRows, OperationPass<ModuleOp>> {
 
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>())
-      if (failed(lower(fn, facts, true)))
+      // cpu@panels runs contributions before its KIR-to-CPU conversion.
+      if (failed(lower<kir::MatrixDomain, kir::MatrixSparseMatrix,
+                       kir::MatrixPublish>(fn, facts, true)))
         return signalPassFailure();
   }
 };
 } // namespace
 LogicalResult lowerScalarSparseRows(func::FuncOp fn,
                                     const intentdsl::CallFacts *facts) {
-  return lower(fn, facts, false);
+  return lower<cpu::MatrixDomain, cpu::MatrixSparseMatrix, cpu::MatrixPublish>(
+      fn, facts, false);
 }
 void lowerSparseRows(OpPassManager &pm, const intentdsl::CallFacts *facts) {
   pm.addPass(std::make_unique<SparseRows>(facts));
