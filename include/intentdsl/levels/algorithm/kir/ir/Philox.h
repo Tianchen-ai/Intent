@@ -6,7 +6,8 @@ namespace intentdsl::kir {
 inline mlir::Value emitPhilox(
     mlir::OpBuilder &b, mlir::Location loc, mlir::Value seed, mlir::Value idx,
     bool returnBits,
-    llvm::function_ref<mlir::Value(mlir::Value, mlir::Value, mlir::Value)> choose) {
+    llvm::function_ref<mlir::Value(mlir::Value, mlir::Value, mlir::Value)> choose,
+    bool wideningMultiply = false) {
   using namespace mlir;
   // Philox4x32-10: four consecutive logical indices share a counter block.
   auto word = [&](uint32_t v) -> Value {
@@ -24,6 +25,13 @@ inline mlir::Value emitPhilox(
         k0 = low(seed), k1 = low(shift64(seed, 32));
   for (unsigned round = 0; round < 10; ++round) {
     auto product = [&](Value n, uint32_t m) -> std::pair<Value, Value> {
+      if (wideningMultiply) {
+        // x86 can compute both halves with a widening unsigned multiply.
+        Value wide = b.create<arith::ExtUIOp>(loc, b.getI64Type(), n);
+        Value factor = b.create<arith::ConstantIntOp>(loc, m, 64);
+        Value full = b.create<arith::MulIOp>(loc, wide, factor);
+        return {low(shift64(full, 32)), low(full)};
+      }
       // Keep the high half exact on scalar ALUs with narrow multipliers.
       auto hi = [&](Value v) -> Value {
         return b.create<arith::ShRUIOp>(loc, v, word(16));

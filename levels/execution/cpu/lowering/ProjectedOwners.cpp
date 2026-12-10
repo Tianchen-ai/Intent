@@ -321,7 +321,8 @@ struct PrivateTickets : OpConversionPattern<kir::MemberTicket> {
 };
 
 struct UniformPoints : OpConversionPattern<kir::MemberUniform> {
-  using OpConversionPattern::OpConversionPattern;
+  UniformPoints(TypeConverter &converter, MLIRContext *ctx, bool wideningMultiply)
+      : OpConversionPattern(converter, ctx), wideningMultiply(wideningMultiply) {}
   LogicalResult matchAndRewrite(kir::MemberUniform op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
     Value seed = adaptor.getSeed();
@@ -341,10 +342,13 @@ struct UniformPoints : OpConversionPattern<kir::MemberUniform> {
       return kir::emitPhilox(b, loc, seed, idx, false,
                              [&](Value cond, Value yes, Value no) -> Value {
         return b.create<arith::SelectOp>(loc, cond, yes, no);
-      });
+      }, wideningMultiply);
     }));
     return success();
   }
+
+private:
+  bool wideningMultiply;
 };
 
 struct PrivateHistogram : OpConversionPattern<kir::MemberHistogram> {
@@ -807,11 +811,12 @@ struct MaterializeMemberProjection
     converter.addConversion([](Type type) { return type; });
     RewritePatternSet patterns(&ctx);
     patterns.add<FormProjectedOwner>(converter, &ctx, width);
+    patterns.add<UniformPoints>(converter, &ctx, profile.features.count("avx2") != 0);
     patterns.add<FormOwnerEnd, Read<CpuMembers>, Write<CpuMembers>, ReadOwner<CpuMembers>,
                  WriteOwner<CpuMembers>, Scan<CpuMembers>, ColumnStore,
                  PrivateHistogram, PrivateTickets, SegmentStore, AccumulateSegmentTerm,
                  MemberIndex<CpuMembers>,
-                 Gather<CpuMembers>, Ordinal<CpuMembers>, UniformPoints,
+                 Gather<CpuMembers>, Ordinal<CpuMembers>,
                  ScatterUnique<CpuMembers>, Welford<CpuMembers>, SummaryField<CpuMembers>,
                  FormMemberMap<kir::Map>, Fold<kir::MemberSum, Add>,
                  Fold<kir::MemberMaxNum, MaxNum, true>>(converter, &ctx);
