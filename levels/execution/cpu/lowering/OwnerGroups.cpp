@@ -7,6 +7,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -213,7 +214,11 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
         member.map(op->getResult(0), b.create<arith::ConstantIndexOp>(op->getLoc(), i));
       continue;
     }
-    bool common = !op->getNumRegions() && isMemoryEffectFree(op) &&
+    // Copies of a single read are consecutive in the projected program.
+    // Identical coordinates can share the result without crossing a write.
+    bool read = isa<memref::LoadOp>(op) ||
+                op->getName().getStringRef() == "cpu.slice_read";
+    bool common = !op->getNumRegions() && (isMemoryEffectFree(op) || read) &&
                   llvm::all_of(op->getOperands(), shared);
     // Some target arithmetic expands a proven group bound into several
     // instructions. The proof stays on the result of that expansion.
