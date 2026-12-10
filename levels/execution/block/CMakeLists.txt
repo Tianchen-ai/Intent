@@ -1,4 +1,5 @@
 compilerinfra_target(parent levels/algorithm/kir)
+compilerinfra_target(shared levels/structured/shared)
 file(GLOB strategies CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
      "decisions/strategies/*.cpp")
 set(declarations "")
@@ -15,7 +16,7 @@ compilerinfra_unit(SOURCES analysis/TileContracts.cpp lowering/TileExpressions.c
   transforms/OwnerDependence.cpp transforms/MappedOwnerProduct.cpp transforms/MemberTiles.cpp transforms/StripProjection.cpp transforms/StripContraction.cpp transforms/StripPrefix.cpp transforms/ScatterAddresses.cpp transforms/AtomicFolds.cpp transforms/StripFastPaths.cpp transforms/OwnerStrips.cpp transforms/OnlineFragments.cpp transforms/OwnerStrip.cpp transforms/DataGuardedRange.cpp transforms/OwnerCandidates.cpp transforms/IndexedCarries.cpp transforms/TileForwarding.cpp transforms/ColumnFold.cpp transforms/SelectionTiles.cpp
   analysis/FoldAnalysis.cpp analysis/FoldAccess.cpp transforms/OwnerPredication.cpp
   transforms/OwnerConversion.cpp transforms/OwnerSCF.cpp transforms/MatrixEpilogue.cpp transforms/MatrixTileOps.cpp lowering/OwnerFormation.cpp lowering/ProjectedOwners.cpp
-  LINK_LIBRARIES ${parent} MLIRAnalysis MLIRSCFUtils
+  LINK_LIBRARIES ${parent} ${shared} MLIRAnalysis MLIRSCFUtils
   TABLEGEN
     "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=block"
     "ir/Ops.td Dialect.cpp.inc -gen-dialect-defs -dialect=block"

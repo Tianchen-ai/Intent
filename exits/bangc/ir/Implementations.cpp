@@ -983,11 +983,15 @@ void rowContracts(Unit &unit) {
         }
         return success();
       });
-  add("ordered-selection", "ordered_select", "select_ordered", "selection.mlu",
+  for (auto [name, symbol, description] :
+       {std::tuple{"ordered-selection", "select_ordered",
+                   "vector maximum for ordered positive normal winners"},
+        {"ordered-selection-scalar", "select_ordered_scalar",
+         "serial insertion with ordered comparisons and stable indices"}})
+    add(name, "ordered_select", symbol, "selection.mlu",
       "values, indices, contiguous f32 row, filter scratch, n, k, width",
       "private NRAM", "f32/i32", "writes carried values and indices",
-      "ordered greater-than, NaNs skipped, equal values follow the original "
-      "insertion chain",
+      description,
       makeTyped(7, 7, 0, {STK::F32, STK::I32, STK::I64}, {}, {STK::F32},
                 EffectMask::ReadWrite, 64, 1),
       [](Operation *op) {

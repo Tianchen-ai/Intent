@@ -110,8 +110,12 @@ TerminalPrinter rowPrinter() {
   rules.rule<FinitePanelOp>() = PrintRule::format(
       "unsigned char $r0=finite_narrow_panel((const unsigned short "
       "*)$0,(unsigned short *)$1,(int)$2,(unsigned short)$3);");
-  rules.rule<OrderedSelectOp>() =
-      PrintRule::format("select_ordered($0,$1,$2,$3,(int)$4,(int)$5,(int)$6);");
+  rules.enter<OrderedSelectOp>([](const LocalOpView &view, PrintContext &c) {
+    c.line((view.symbol() + "(" + view.operand(0) + "," + view.operand(1) + "," +
+            view.operand(2) + "," + view.operand(3) + ",(int)" + view.operand(4) +
+            ",(int)" + view.operand(5) + ",(int)" + view.operand(6) + ");").str());
+    return llvm::Error::success();
+  });
   rules.rule<KeyHistogramOp>() =
       PrintRule::format("tile_key_histogram($0,$1,$2,$3,$4,(int)$5,(int)$6);");
   rules.enter<ScalarAtomicOp>([](const LocalOpView &view, PrintContext &c) {

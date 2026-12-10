@@ -2,10 +2,13 @@
 #pragma once
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/execution/block/ir/FoldAnalysis.h"
-#include "SelectionOrder.h"
+#include "intentdsl/levels/structured/shared/analysis/SelectionOrder.h"
 #include "intentdsl/levels/execution/block/ir/TileBuilder.h"
 
 namespace intentdsl::block {
+using shared::analyzeSelectionOrder;
+using shared::SelectionOrder;
+
 bool isOwnerStrip(Operation &);
 struct StripProjection;
 struct PackedOwnerSelection {

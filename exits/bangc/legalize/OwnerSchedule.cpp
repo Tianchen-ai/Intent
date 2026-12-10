@@ -221,8 +221,9 @@ struct ConvertClusterRange : OpConversionPattern<dsa::ClusterRangeOp> {
 template <typename Source, typename Target>
 struct ConvertPanelPrimitive : OpConversionPattern<Source> {
   ConvertPanelPrimitive(TypeConverter &converter, MLIRContext *ctx,
-                        const TargetProfile &profile, StringRef implementation)
-      : OpConversionPattern<Source>(converter, ctx),
+                        const TargetProfile &profile, StringRef implementation,
+                        PatternBenefit benefit = 1)
+      : OpConversionPattern<Source>(converter, ctx, benefit),
         profile(profile), implementation(implementation) {}
   LogicalResult matchAndRewrite(Source op, typename Source::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
@@ -536,6 +537,7 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::StoreElementOp::getOperationName());
   illegal(dsa::AtomicUpdateOp::getOperationName());
   illegal(dsa::AtomicAddSliceOp::getOperationName());
+  illegal(dsa::OrderedSelectionOp::getOperationName());
   illegal(dsa::ReserveTicketBatchOp::getOperationName());
   illegal(dsa::LocalFillOp::getOperationName());
   illegal(dsa::TransposePanelOp::getOperationName());
@@ -561,6 +563,21 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
     patterns.add<ScalarAtomicSlice>(*converter, patterns.getContext());
   };
   u.patterns.push_back({std::move(scalarAtomic), COMPILERINFRA_SOURCE});
+  for (auto [name, implementation, benefit] :
+       {std::tuple{"vector-ordered-selection", "exits/bangc::ordered-selection", 2},
+        {"scalar-ordered-selection", "exits/bangc::ordered-selection-scalar", 1}}) {
+    PatternContribution selection;
+    selection.name = name;
+    selection.at = "bangc@callable";
+    selection.kind = PatternKind::Conversion;
+    selection.populate =
+        [implementation, benefit](RewritePatternSet &patterns, TypeConverter *converter,
+                                  const TargetProfile &profile) {
+          patterns.add<ConvertPanelPrimitive<dsa::OrderedSelectionOp, OrderedSelectOp>>(
+              *converter, patterns.getContext(), profile, implementation, benefit);
+        };
+    u.patterns.push_back({std::move(selection), COMPILERINFRA_SOURCE});
+  }
   for (StringRef name : {"arith.extf", "arith.truncf"}) {
     gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
       return !isBf16Cast(site);

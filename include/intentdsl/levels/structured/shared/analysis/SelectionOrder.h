@@ -2,7 +2,7 @@
 
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
-namespace intentdsl::block {
+namespace intentdsl::shared {
 struct SelectionOrder {
   unsigned k;
   mlir::Value candidate;
@@ -12,4 +12,4 @@ struct SelectionOrder {
 };
 
 std::optional<SelectionOrder> analyzeSelectionOrder(mlir::scf::ForOp loop);
-} // namespace intentdsl::block
+} // namespace intentdsl::shared

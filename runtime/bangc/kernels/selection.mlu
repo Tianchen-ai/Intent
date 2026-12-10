@@ -1,67 +1,80 @@
-// Compact only members that can still enter the carried insertion chain.
-// The stable filter and scalar updates keep the source ordering of tied values.
-__mlu_func__ void select_ordered(float *values, int *indices, float *row,
-                                 int *scratch, int n, int k, int width) {
-  float *ordinal = (float *)scratch, *kept = ordinal + width;
-  float *mask = (float *)(scratch + 2 * width);
-  // A strict descending set of k maxima, separated also from the next
-  // member, fixes both values and indices independently of insertion order.
-  // Restore the private row before either returning or replaying ties.
-  if (n > k && width >= 32) {
-    int used = 0;
-    bool unique = true;
-    for (int j = 0; j <= k; ++j) {
-      __bang_argmax(kept, row, n);
-      float best = kept[0];
-      unsigned pos = ((unsigned *)kept)[1];
-      if (!(best >= 0x1p-126f) || pos >= (unsigned)n || row[pos] != best ||
-          (j && !(values[j - 1] > best))) {
-        unique = false;
-        break;
-      }
-      if (j < k) {
-        values[j] = best;
-        indices[j] = (int)pos;
-        row[pos] = -__builtin_inff();
-        ++used;
-      }
-    }
-    for (int j = 0; j < used; ++j)
-      row[indices[j]] = values[j];
-    if (unique)
-      return;
-  }
+__mlu_func__ unsigned ordered_float_key(unsigned bits) {
+  if ((bits & 0x7fffffffu) == 0)
+    bits = 0;
+  return bits >> 31 ? ~bits : bits | 0x80000000u;
+}
+
+union SelectionValue {
+  float value;
+  unsigned bits;
+};
+
+// Replay the original insertion chain for unordered comparisons and narrow
+// winners. Move the original bits, including NaN payloads and signed zero.
+__mlu_func__ void select_ordered_scalar(float *values, int *indices,
+                                      float *row, int *, int n, int k, int) {
+  // Keep the stores in the same type as the caller's loads. Reinterpreting
+  // the published NRAM buffer as unsigned lets CNCC reuse the initial float.
+  volatile float *output = values;
+  const volatile float *input = row;
   for (int j = 0; j < k; ++j) {
-    values[j] = -__builtin_inff();
+    output[j] = -__builtin_inff();
     indices[j] = -1;
   }
-  for (int i = 0; i < width; ++i)
-    ordinal[i] = i;
-  for (int base = 0; base < n; base += width) {
-    int live = n - base < width ? n - base : width;
-    float cut = values[k - 1];
-    unsigned bits = ((const unsigned *)values)[k - 1] & 0x7fffffffU;
-    int count = live;
-    bool filter = bits >= 0x00800000u && live >= 32;
-    if (filter) {
-      __bang_gt_scalar(mask, row + base, cut, live);
-      count = __bang_filter(kept, ordinal, mask, live);
-    }
-    for (int u = 0; u < count; ++u) {
-      int pos = base + (filter ? (int)kept[u] : u);
-      float v = row[pos];
-      for (int j = 0; j < k; ++j) {
-        if (v > values[j]) {
-          float prev = values[j];
-          values[j] = v;
-          v = prev;
-          int id = indices[j];
-          indices[j] = pos;
-          pos = id;
-        }
+  for (int i = 0; i < n; ++i) {
+    SelectionValue value{input[i]};
+    int index = i;
+    for (int j = 0; j < k && index >= 0; ++j) {
+      SelectionValue old{output[j]};
+      int oldIndex = indices[j];
+      bool ordered = (value.bits & 0x7fffffffu) <= 0x7f800000u &&
+                     (old.bits & 0x7fffffffu) <= 0x7f800000u;
+      unsigned key = ordered_float_key(value.bits);
+      unsigned oldKey = ordered_float_key(old.bits);
+      if (oldIndex < 0 ||
+          (ordered && (key > oldKey || (key == oldKey && index < oldIndex)))) {
+        output[j] = value.value;
+        indices[j] = index;
+        value = old;
+        index = oldIndex;
       }
     }
   }
+}
+
+__mlu_func__ void select_ordered(float *values, int *indices, float *row,
+                                 int *scratch, int n, int k, int width) {
+  float *mask = (float *)(scratch + width);
+  for (int first = 0; first < n; first += width) {
+    int live = n - first < width ? n - first : width;
+    __bang_band_scalar(scratch, (const int *)(row + first), 0x7fffffff, live);
+    __bang_ge_scalar(scratch, scratch, 0x7f800001, live);
+    __bang_int322float(mask, scratch, live, 0);
+    if (__bang_count(mask, live)) {
+      select_ordered_scalar(values, indices, row, scratch, n, k, width);
+      return;
+    }
+  }
+
+  // The mtp_372 argmax returns the first occurrence. Removing each winner
+  // therefore implements the same value/index order for positive normals.
+  int used = 0;
+  float *best = (float *)scratch;
+  for (; used < k; ++used) {
+    __bang_argmax(best, row, n);
+    __sync_compute();
+    float value = best[0];
+    unsigned index = ((unsigned *)best)[1];
+    if (!(value >= 0x1p-126f) || index >= (unsigned)n || row[index] != value)
+      break;
+    values[used] = row[index];
+    indices[used] = (int)index;
+    ((volatile float *)row)[index] = -__builtin_inff();
+  }
+  for (int i = 0; i < used; ++i)
+    row[indices[i]] = values[i];
+  if (used != k)
+    select_ordered_scalar(values, indices, row, scratch, n, k, width);
 }
 
 __mlu_func__ int filter_i32(int *dst, const int *src, const int *mask,

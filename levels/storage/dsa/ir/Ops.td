@@ -246,6 +246,13 @@ def AtomicAddSliceOp : Inst<"atomic_add_slice",
          Arg<AnyMemRef, "", [MemRead, MemWrite]>:$staging, I64:$elements),
     (outs)>;
 
+def OrderedSelectionOp : Inst<"ordered_selection",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$values,
+         Arg<AnyMemRef, "", [MemWrite]>:$indices,
+         Arg<AnyMemRef, "", [MemRead, MemWrite]>:$row,
+         Arg<AnyMemRef, "", [MemWrite]>:$scratch,
+         I64:$length, I64:$count, I64:$scratch_width), (outs)>;
+
 def ReserveTicketBatchOp : Inst<"reserve_ticket_batch",
     (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$counters,
          Arg<AnyMemRef, "", [MemRead]>:$keys,
