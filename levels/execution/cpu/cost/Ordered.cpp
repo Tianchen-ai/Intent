@@ -197,7 +197,7 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
 } // namespace
 void ownerCost(Unit &u) {
   u.costModels.push_back(
-      {{"ordered-tasks", u.qualify("ordered-owners"), "16",
+      {{"ordered-tasks", u.qualify("ordered-owners"), "17",
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -483,6 +483,18 @@ void ownerCost(Unit &u) {
                           .value_or(bwVal);
                   double outBytes = double(batch) * cols.getInt() *
                                     (sizeof(float) + sizeof(uint8_t));
+                  if (rm->maxVectorElements &&
+                      double(batch) * cols.getInt() > rm->maxVectorElements) {
+                    // Inserting each accumulator row into an array-backed
+                    // value copies the entire payload and validity array.
+                    double copies = panels * batch * outBytes;
+                    double read = intentdsl::quantity(ctx, "read_1_mid_bw", "B/ns")
+                                      .value_or(bwVal);
+                    double write = intentdsl::quantity(ctx, "write_1_mid_bw", "B/ns")
+                                       .value_or(bwVal);
+                    e.terms["value_array_copy_bytes"] = {2. * copies, "B"};
+                    *e.timeNs += copies * (1. / read + 1. / write);
+                  }
                   // The score and value projections execute in different loops.
                   double scoreLive =
                       double(batch) * panelTokens *

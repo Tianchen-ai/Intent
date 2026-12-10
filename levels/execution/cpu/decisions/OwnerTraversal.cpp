@@ -653,7 +653,10 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                               row.getDictionary(b.getContext()),
                               {"exclusive-output"},
                               {implementation}});
-              if (value && value->supported(p) &&
+              // A guarded prefix ends at the owner-group boundary. The
+              // native value projection accepts only complete key tiles.
+              if (value && (!ownerPrefix || !tile || batch % tile == 0) &&
+                  value->supported(p) &&
                   slots >= selectedPanel->tokens) {
                 NamedAttrList pv(row);
                 pv.set("value_width", b.getI64IntegerAttr(value->columns));
