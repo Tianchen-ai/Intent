@@ -680,6 +680,12 @@ matchStripFold(scf::ForOp loop, OrderedOwnerSpace space, const OwnerReuse &reuse
   return fold;
 }
 
+static bool usesFullDepthStrip(const StripFold::Product &product,
+                               const RowMachine &machine) {
+  return machine.materializeMatrixScores && product.key.address.empty() &&
+         !product.key.offset && llvm::isPowerOf2_64(product.depth);
+}
+
 static void emitStripFold(OpBuilder &b, StripFold &fold,
                           MutableArrayRef<IRMapping> members, int64_t tokens,
                           const RowMachine &machine,
@@ -851,8 +857,7 @@ static void emitStripFold(OpBuilder &b, StripFold &fold,
               getElementTypeOrSelf(product.query.read.getResult()).isBF16();
           if (!widen && product.depth <= 4096 / std::max(rows, tokens))
             depth = orderedPackedScoreDepth(machine, rows, tokens, product.depth, depth);
-          if (rowTransfers && product.key.address.empty() &&
-              !product.key.offset && llvm::isPowerOf2_64(product.depth))
+          if (usesFullDepthStrip(product, machine))
             depth = product.depth;
           auto accumulate = body.create<scf::ForOp>(
               at, zero, strip.index(product.depth), strip.index(depth),
@@ -1637,8 +1642,9 @@ bool canTileDecodeFolds(OrderedOwnerSpace space, const compilerinfra::TargetProf
   return false;
 }
 
-bool materializeStripFolds(Operation &space, const compilerinfra::TargetProfile &profile,
-                           int64_t rows) {
+static LogicalResult materializeStripFolds(
+    Operation &space, const compilerinfra::TargetProfile &profile,
+    int64_t rows, PatternRewriter &rewriter) {
   auto owners = dyn_cast<OrderedOwnerSpace>(space);
   auto *machine = profile.services.get<RowMachine>();
   auto *facts = profile.services.get<CallFacts>();
@@ -1651,15 +1657,15 @@ bool materializeStripFolds(Operation &space, const compilerinfra::TargetProfile 
       space.hasAttr("cpu.owner_pitch") || space.hasAttr("cpu.fold_tile") ||
       space.hasAttr("cpu.batch_score_window") ||
       space.hasAttr("cpu.column_partitions") || space.hasAttr("cpu.explicit_owner_group"))
-    return false;
+    return failure();
   auto reuse = sharedInterval(&space, *facts, *machine);
   if (!reuse || !reuse->disjointPublications || reuse->axis != axis.getInt() ||
       ((split || paged) && !reuse->quotient) ||
       reuse->extent % rows || !reuse->supports(rows, grain.getInt()))
-    return false;
+    return failure();
   auto &body = owners.getBody().front();
   if (!body.getOps<LocalBuffer>().empty() || !body.getOps<memref::AllocaOp>().empty())
-    return false;
+    return failure();
   int64_t tokens = machine->vectorBits / 32;
   DenseMap<Operation *, StripFold> folds;
   for (auto loop : body.getOps<scf::ForOp>())
@@ -1674,12 +1680,30 @@ bool materializeStripFolds(Operation &space, const compilerinfra::TargetProfile 
           return update.columns > 0;
         });
       })))
-    return false;
+    return failure();
   // Bound simultaneous score and value rows by the native register file.
   auto tileRows = std::gcd(rows, int64_t(llvm::bit_floor(
       uint64_t(std::max<int64_t>(1, (machine->ownerRegisters - 8) / 4)))));
   if (tileRows < 2)
-    return false;
+    return failure();
+
+  if (llvm::any_of(folds, [&](const auto &entry) {
+        const auto &fold = entry.second;
+        int64_t depth = tokens;
+        for (const auto &product : fold.products)
+          if (usesFullDepthStrip(product, *machine))
+            depth = std::max(depth, product.depth);
+        if (depth == tokens)
+          return false;
+        int64_t columns = 0;
+        for (const auto &update : fold.updates)
+          columns += update.columns;
+        int64_t scores = tokens * fold.products.size();
+        return !fitsHorizontalStrip(*machine, tileRows, scores, columns, depth);
+      }))
+    return rewriter.notifyMatchFailure(
+        &space,
+        "wide strip operands and persistent carries exceed the vector register budget");
 
   SmallVector<Operation *> original;
   for (Operation &op : body.without_terminator())
@@ -1771,7 +1795,7 @@ bool materializeStripFolds(Operation &space, const compilerinfra::TargetProfile 
   space.setAttr("cpu.register_strip_group", b.getUnitAttr());
   space.removeAttr("cpu.split_panel_coordinates");
   space.removeAttr("cpu.paged_panel_coordinates");
-  return true;
+  return success();
 }
 
 namespace {
@@ -1781,10 +1805,9 @@ struct ContractOwnerStrips : OpRewritePattern<OrderedOwnerSpace> {
   LogicalResult matchAndRewrite(OrderedOwnerSpace space,
                                 PatternRewriter &rewriter) const override {
     auto batch = space->getAttrOfType<IntegerAttr>("cpu.owner_batch");
-    if (!batch || space->hasAttr("cpu.score_shape") ||
-        !materializeStripFolds(*space, profile, batch.getInt()))
-      return rewriter.notifyMatchFailure(space, "owner folds lack a shared register strip");
-    return success();
+    if (!batch || space->hasAttr("cpu.score_shape"))
+      return failure();
+    return materializeStripFolds(*space, profile, batch.getInt(), rewriter);
   }
   const compilerinfra::TargetProfile &profile;
 };

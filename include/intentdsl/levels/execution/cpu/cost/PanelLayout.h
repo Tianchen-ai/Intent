@@ -12,6 +12,9 @@ int64_t orderedPackedScoreDepth(const RowMachine &machine, int64_t rows,
                                 int64_t columns, int64_t depth,
                                 int64_t registerDepth);
 
+bool fitsHorizontalStrip(const RowMachine &machine, int64_t rows,
+                         int64_t scores, int64_t columns, int64_t depth);
+
 int64_t orderedReplayTokens(const RowMachine &machine, int64_t rows,
                             int64_t tokens, int64_t keys, int64_t columns,
                             int64_t width);

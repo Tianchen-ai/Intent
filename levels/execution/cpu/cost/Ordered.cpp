@@ -25,6 +25,17 @@ int64_t orderedPackedScoreDepth(const RowMachine &machine, int64_t rows,
              ? depth : registerDepth;
 }
 
+bool fitsHorizontalStrip(const RowMachine &machine, int64_t rows,
+                         int64_t scores, int64_t columns, int64_t depth) {
+  // A horizontal dot retains its two full-depth input rows alongside the
+  // score rows and output carries. If they do not fit together, keep the
+  // shared traversal that reduces one key row at a time.
+  int64_t lanes = machine.vectorBits / 32;
+  int64_t live = orderedRegisterUse(machine, rows, scores, columns, true) +
+                 2 * (llvm::divideCeil(depth, lanes) - 1);
+  return live <= machine.ownerRegisters;
+}
+
 bool preferFiniteValuePrefix(const RowMachine &machine, int64_t owners,
                              int64_t batch, int64_t keys, int64_t columns,
                              int64_t elements) {
