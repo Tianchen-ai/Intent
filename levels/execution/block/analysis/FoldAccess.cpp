@@ -35,6 +35,8 @@ bool sharedCoordinate(Value v, BlockArgument owner, scf::ForOp loop,
   auto *op = v.getDefiningOp();
   if (!op)
     return false;
+  if (op->hasTrait<OpTrait::ConstantLike>())
+    return true;
   if (auto branch = dyn_cast<scf::IfOp>(op)) {
     return sharedCoordinate(branch.getCondition(), owner, loop, width) &&
            llvm::all_of(branch.thenYield().getOperands(),
