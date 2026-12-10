@@ -20,6 +20,8 @@
 #include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace intentdsl::dsa {
+void addRepeatedRowReadPattern(mlir::RewritePatternSet &, mlir::scf::ForOp,
+                               LocalMemory &, int64_t &, int64_t);
 namespace {
 using namespace mlir;
 
@@ -598,6 +600,7 @@ LogicalResult stageIndexedRowLoops(func::FuncOp fn, scf::ForOp jobs, Value row,
     patterns.add<StagePhiloxStrip>(jobs, memory, remaining, caps.alignment,
                                   caps.randomScratchBytes);
   llvm::consumeError(std::move(philoxUnavailable));
+  addRepeatedRowReadPattern(patterns, jobs, memory, remaining, caps.alignment);
   walkAndApplyPatterns(jobs, FrozenRewritePatternSet(std::move(patterns)));
   if (remaining == initial)
     return success();
