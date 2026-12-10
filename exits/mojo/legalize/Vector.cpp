@@ -444,15 +444,19 @@ struct Fma : OpConversionPattern<vector::FMAOp> {
 } // namespace
 
 void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
-  unit.patterns.push_back(
-      {{"packed-row-reduction", "mojo@realized", compilerinfra::PatternKind::Rewrite,
-        {vector::MultiDimReductionOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *,
-           const compilerinfra::TargetProfile &) {
-          patterns.add<ReduceRows16>(patterns.getContext());
-        }, true, {},
-        [](DialectRegistry &r) { r.insert<RowMojoDialect, vector::VectorDialect>(); }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution packedRowReduction;
+  packedRowReduction.name = "packed-row-reduction";
+  packedRowReduction.at = "mojo@realized";
+  packedRowReduction.kind = compilerinfra::PatternKind::Rewrite;
+  packedRowReduction.populate =
+      [](RewritePatternSet &patterns, TypeConverter *,
+         const compilerinfra::TargetProfile &) {
+        patterns.add<ReduceRows16>(patterns.getContext());
+      };
+  packedRowReduction.dependentDialects = [](DialectRegistry &r) {
+    r.insert<RowMojoDialect, vector::VectorDialect>();
+  };
+  unit.patterns.push_back({std::move(packedRowReduction), COMPILERINFRA_SOURCE});
   gate.illegalDialects.insert(vector::VectorDialect::getDialectNamespace().str());
   compilerinfra::PatternContribution shortVectorCopyPattern;
   shortVectorCopyPattern.name = "short-vector-copy";
