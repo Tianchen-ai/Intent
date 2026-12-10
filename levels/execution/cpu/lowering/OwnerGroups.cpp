@@ -13,6 +13,7 @@
 
 namespace intentdsl::cpu {
 using namespace mlir;
+LogicalResult materializeProductFold(Operation &, const CallFacts &, bool stackPanels);
 namespace {
 using OwnerBindings = MutableArrayRef<IRMapping>;
 
@@ -175,18 +176,27 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
 
 struct ProjectOwnerGroups : PassWrapper<ProjectOwnerGroups, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ProjectOwnerGroups)
-  explicit ProjectOwnerGroups(const RowMachine &machine) : machine(machine) {}
+  ProjectOwnerGroups(const RowMachine &machine, const CallFacts &facts)
+      : machine(machine), facts(facts) {}
   void runOnOperation() final {
-    for (auto fn : getOperation().getOps<func::FuncOp>())
-      if (ownerTask(fn))
-        projectOwnerGroup(fn, fn.front().front().getRegion(0).front().front(), machine);
+    for (auto fn : getOperation().getOps<func::FuncOp>()) {
+      if (!ownerTask(fn))
+        continue;
+      auto &space = fn.front().front().getRegion(0).front().front();
+      if (failed(materializeProductFold(space, facts, machine.materializeMatrixScores)))
+        return signalPassFailure();
+      projectOwnerGroup(fn, space, machine);
+    }
   }
   const RowMachine &machine;
+  const CallFacts &facts;
 };
 } // namespace
 
 void addOwnerGroupProjection(OpPassManager &pm, const compilerinfra::TargetProfile &profile) {
-  if (auto *machine = profile.services.get<RowMachine>())
-    pm.addPass(std::make_unique<ProjectOwnerGroups>(*machine));
+  auto *machine = profile.services.get<RowMachine>();
+  auto *facts = profile.services.get<CallFacts>();
+  if (machine && facts)
+    pm.addPass(std::make_unique<ProjectOwnerGroups>(*machine, *facts));
 }
 } // namespace intentdsl::cpu

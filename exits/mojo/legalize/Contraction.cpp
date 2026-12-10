@@ -78,6 +78,29 @@ struct StackTransferWrite : OpRewritePattern<vector::TransferWriteOp> {
   }
 };
 
+struct StackTransferRead : OpRewritePattern<vector::TransferReadOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vector::TransferReadOp op,
+                                PatternRewriter &rw) const override {
+    auto type = op.getVectorType();
+    if (type.getRank() != 1 || type.isScalable() || op.getMask() ||
+        !op.getPermutationMap().isMinorIdentity() || !op.isDimInBounds(0))
+      return failure();
+    auto storage = dyn_cast<MemRefType>(op.getSource().getType());
+    if (!storage || !storage.hasStaticShape() || !storage.getLayout().isIdentity())
+      return failure();
+    Value pointer = stackPointer(op.getSource(), storage.getNumElements(),
+                                 type.getElementType());
+    if (!pointer)
+      return failure();
+    Value offset = stackOffset(rw, op.getLoc(), pointer, storage, op.getIndices());
+    rw.replaceOpWithNewOp<MojoLoadSlice>(
+        op, type, pointer, offset, rw.getI64IntegerAttr(type.getNumElements()), IntegerAttr());
+    return success();
+  }
+};
+
 DenseI64ArrayAttr contiguousRows(vector::TransferReadOp read, int64_t width) {
   if (!read || !read.getPermutationMap().isMinorIdentity() ||
       !read.isDimInBounds(0) || !read.isDimInBounds(1))
@@ -93,6 +116,88 @@ DenseI64ArrayAttr contiguousRows(vector::TransferReadOp read, int64_t width) {
     return {};
   return strides;
 }
+
+struct FoldGemm : OpRewritePattern<vector::ContractionOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vector::ContractionOp op,
+                                PatternRewriter &rw) const override {
+    auto engine = op->getAttrOfType<StringAttr>("ci.implementation");
+    if (!engine || (engine != "exits/mojo::bf16-fold-gemm" &&
+                    engine != "exits/mojo::f16-fold-gemm"))
+      return failure();
+    auto a = op.getLhs().getDefiningOp<vector::TransferReadOp>();
+    auto b = op.getRhs().getDefiningOp<vector::TransferReadOp>();
+    auto out = op->hasOneUse() ? dyn_cast<vector::TransferWriteOp>(*op->getUsers().begin())
+                              : vector::TransferWriteOp{};
+    auto full = [](auto transfer) {
+      return transfer && transfer.getVectorType().getRank() == 2 &&
+             !transfer.getVectorType().isScalable() && !transfer.getMask() &&
+             transfer.getPermutationMap().isMinorIdentity() &&
+             transfer.isDimInBounds(0) && transfer.isDimInBounds(1);
+    };
+    auto atOrigin = [](auto transfer) {
+      return llvm::all_of(transfer.getIndices(), [](Value v) { return matchPattern(v, m_Zero()); });
+    };
+    if (!full(a) || !full(b) || !full(out) || !atOrigin(out))
+      return failure();
+    auto m = rw.getAffineDimExpr(0), n = rw.getAffineDimExpr(1), k = rw.getAffineDimExpr(2);
+    auto map = [&](ArrayRef<AffineExpr> dims) {
+      return AffineMap::get(3, 0, dims, getContext());
+    };
+    auto maps = op.getIndexingMapsArray();
+    bool transposed = maps[1] == map({n, k});
+    if (maps[0] != map({m, k}) || maps[2] != map({m, n}) ||
+        (!transposed && maps[1] != map({k, n})) ||
+        op.getKind() != vector::CombiningKind::ADD ||
+        op.getIteratorTypesArray() != SmallVector<vector::IteratorType>{
+            vector::IteratorType::parallel, vector::IteratorType::parallel,
+            vector::IteratorType::reduction})
+      return failure();
+    auto lhs = a.getVectorType(), rhs = b.getVectorType(), result = out.getVectorType();
+    auto element = lhs.getElementType();
+    bool bf16 = engine == "exits/mojo::bf16-fold-gemm";
+    if ((bf16 ? !element.isBF16() || !intentdsl::kir::permitsBf16Dot(op)
+              : !element.isF16()) ||
+        rhs.getElementType() != element || !result.getElementType().isF32())
+      return failure();
+    bool update = !matchPattern(op.getAcc(), m_PosZeroFloat());
+    if (update) {
+      auto acc = op.getAcc().getDefiningOp<vector::TransferReadOp>();
+      if (!full(acc) || acc.getSource() != out.getSource() || !atOrigin(acc) ||
+          acc.getType() != result)
+        return failure();
+    }
+    auto worker = op->getParentOfType<MojoOwnerFn>();
+    if (!worker || !worker->hasAttr("brgemm"))
+      return failure();
+    auto args = worker.getBody().front().getArguments().drop_front(worker.getUserArity());
+    Value dest = stackPointer(out.getSource(), result.getNumElements(), rw.getF32Type());
+    auto rs = contiguousRows(b, rhs.getDimSize(1));
+    auto ls = contiguousRows(a, lhs.getDimSize(1));
+    Value packed = ls ? Value() : stackPointer(a.getSource(), lhs.getNumElements(), element);
+    if (args.size() < 4 || !dest || !rs || (!ls && (!packed || !atOrigin(a))) ||
+        !matchPattern(b.getIndices().back(), m_Zero()) ||
+        !matchPattern(a.getIndices().back(), m_Zero()))
+      return failure();
+    Location loc = op.getLoc();
+    auto ptr = [&](vector::TransferReadOp read, DenseI64ArrayAttr strides) -> Value {
+      Value offset = rw.create<MojoAddress>(loc, read.getSource(), read.getIndices(),
+          strides, rw.getI32IntegerAttr(64), DenseI64ArrayAttr(), DenseI64ArrayAttr(), DenseI64ArrayAttr());
+      return rw.create<MojoPtrOffset>(loc, read.getSource(), offset);
+    };
+    auto num = [&](int64_t v) { return rw.getI64IntegerAttr(v); };
+    auto call = rw.create<MojoFoldGemm>(
+        loc, rw.getI32Type(), args[2], args[3], ls ? ptr(a, ls) : packed,
+        ptr(b, rs), dest, Value(), num(result.getDimSize(0)), num(result.getDimSize(1)),
+        num(lhs.getDimSize(1)), num(lhs.getDimSize(1)), num(rhs.getDimSize(1)), num(update));
+    call->setAttr("ci.implementation", engine);
+    rw.create<MojoCheckStatus>(loc, call.getResult());
+    rw.eraseOp(out);
+    rw.eraseOp(op);
+    return success();
+  }
+};
 
 struct BrgemmScorePanel : OpRewritePattern<vector::ContractionOp> {
   BrgemmScorePanel(MLIRContext *ctx, const TargetProfile &profile)
@@ -362,9 +467,10 @@ struct BrgemmValuePanel : OpRewritePattern<vector::ContractionOp> {
 void registerContractionPatterns(Unit &unit) {
   unit.patterns.push_back(
       {{"private-stack-transfer", "mojo@realized", PatternKind::Rewrite,
-        {vector::TransferWriteOp::getOperationName().str(), "cpu.buffer_load"},
+        {vector::TransferWriteOp::getOperationName().str(),
+         vector::TransferReadOp::getOperationName().str(), "cpu.buffer_load"},
         [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &) {
-          patterns.add<StackTransferWrite, StackLoad>(patterns.getContext());
+          patterns.add<StackTransferWrite, StackTransferRead, StackLoad>(patterns.getContext());
         }, true, {},
         [](DialectRegistry &r) { r.insert<RowMojoDialect, vector::VectorDialect>(); }},
        COMPILERINFRA_SOURCE});
@@ -373,6 +479,7 @@ void registerContractionPatterns(Unit &unit) {
         {vector::ContractionOp::getOperationName().str()},
         [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
           patterns.add<BrgemmScorePanel, BrgemmValuePanel>(patterns.getContext(), profile);
+          patterns.add<FoldGemm>(patterns.getContext());
         }, true, {},
         [](DialectRegistry &r) {
           r.insert<RowMojoDialect, arith::ArithDialect, vector::VectorDialect>();

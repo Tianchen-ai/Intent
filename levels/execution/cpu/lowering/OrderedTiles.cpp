@@ -8,6 +8,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include "intentdsl/levels/algorithm/kir/ir/FoldProducts.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -846,5 +847,263 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
   space.removeAttr("cpu.batch_score_window");
   space.removeAttr("cpu.score_cache");
   return true;
+}
+
+namespace {
+struct FoldTile {
+  const kir::FoldProducts &fold;
+  int64_t rows, steps;
+  StringAttr engine;
+
+  Value weight(OpBuilder &b, Location loc, Value source, Value owner, Value step,
+               int64_t width, DenseMap<Value, Value> &terms) const {
+    if (Value value = terms.lookup(source))
+      return value;
+    auto type = VectorType::get({width}, source.getType());
+    Value value;
+    if (isa<BlockArgument>(source)) {
+      value = b.create<vector::BroadcastOp>(loc, type, source);
+    } else if (auto constant = source.getDefiningOp<arith::ConstantOp>()) {
+      value = b.create<arith::ConstantOp>(
+          loc, type, SplatElementsAttr::get(type, mlir::cast<TypedAttr>(constant.getValue())));
+    } else if (auto load = source.getDefiningOp<memref::LoadOp>()) {
+      SmallVector<Value> indices(load.getIndices().drop_back());
+      if (load.getIndices().back() == fold.owner) {
+        indices.push_back(owner);
+        Value scalar = b.create<memref::LoadOp>(loc, load.getMemref(), indices);
+        value = b.create<vector::BroadcastOp>(loc, type, scalar);
+      } else {
+        indices.push_back(step);
+        Value zero = b.create<arith::ConstantOp>(
+            loc, source.getType(), b.getZeroAttr(source.getType()));
+        value = b.create<vector::TransferReadOp>(
+            loc, type, load.getMemref(), indices, zero, ArrayRef<bool>{true});
+      }
+    } else {
+      Operation *producer = source.getDefiningOp();
+      SmallVector<Value> args;
+      for (Value operand : producer->getOperands())
+        args.push_back(weight(b, loc, operand, owner, step, width, terms));
+      OperationState state(loc, producer->getName());
+      state.addOperands(args);
+      state.addTypes(type);
+      state.addAttributes(producer->getAttrs());
+      value = b.create(state)->getResult(0);
+    }
+    terms[source] = value;
+    return value;
+  }
+
+  void emit(OpBuilder &b, Location loc, Value step, ValueRange previous) const {
+    StripBuilder tile{b, loc};
+    auto zero = tile.index(0);
+    SmallVector<Value> scores, weights;
+    auto scoreType = VectorType::get({rows, steps}, b.getF32Type());
+    for (const auto &score : fold.scores) {
+      Value lhs = tile.read(score.ownerRead, {}, fold.owner, zero, rows, fold.depth);
+      Value rhs = tile.read(score.stepRead, {}, step, zero, steps, fold.depth);
+      scores.push_back(tile.contract(lhs, rhs, tile.zeros(scoreType), true,
+                                     score.dot, false, engine));
+    }
+    for (size_t n = 0; n < fold.accumulations.size(); ++n)
+      weights.push_back(tile.zeros(scoreType));
+    for (int64_t row = 0; row < rows; ++row) {
+      Value owner = b.create<arith::AddIOp>(loc, fold.owner, tile.index(row));
+      DenseMap<Value, Value> terms;
+      for (auto [score, panel] : llvm::zip_equal(fold.scores, scores))
+        terms[score.dot->getResult(0)] = b.create<vector::ExtractOp>(loc, panel, row);
+      for (auto [acc, panel] : llvm::zip_equal(fold.accumulations, weights)) {
+        Value factor = weight(b, loc, acc.weight.getDefiningOp<arith::TruncFOp>().getIn(),
+                              owner, step, steps, terms);
+        panel = b.create<vector::InsertOp>(loc, factor, panel, row);
+      }
+    }
+    SmallVector<Value> next;
+    for (auto [acc, factors, old] : llvm::zip_equal(fold.accumulations, weights, previous)) {
+      Value data = tile.read(acc.valueRead, {}, step, zero, steps, fold.depth);
+      Value rounded = b.create<arith::TruncFOp>(
+          loc, scoreType.clone(acc.weight.getType()), factors);
+      next.push_back(tile.contract(rounded, data, old, false, acc.add, false, engine));
+    }
+    b.create<scf::YieldOp>(loc, next);
+  }
+
+  Value storage(OpBuilder &b, Location loc, int64_t cols, Type element,
+                StringRef role) const {
+    auto type = MemRefType::get({rows, cols}, element);
+    auto local = b.create<LocalBuffer>(loc, type, b.getI64IntegerAttr(rows * cols),
+                                       TypeAttr::get(element), b.getStringAttr(role));
+    local->setAttr("cpu.group_once", b.getUnitAttr());
+    return local;
+  }
+
+  Value load(OpBuilder &b, Location loc, Value source, ValueRange indices,
+             ArrayRef<int64_t> shape) const {
+    Type element = mlir::cast<MemRefType>(source.getType()).getElementType();
+    Value pad = b.create<arith::ConstantOp>(loc, element, b.getZeroAttr(element));
+    SmallVector<bool, 2> inBounds(shape.size(), true);
+    return b.create<vector::TransferReadOp>(
+        loc, VectorType::get(shape, element), source, indices, pad, inBounds);
+  }
+
+  void emitBuffered(OpBuilder &b, Location loc, Value step, ValueRange scores,
+                    ValueRange weights, ValueRange accumulators) const {
+    StripBuilder tile{b, loc};
+    Value zero = tile.index(0);
+    SmallVector<Value, 2> origin{zero, zero};
+    auto scoreType = VectorType::get({rows, steps}, b.getF32Type());
+    for (auto [score, out] : llvm::zip_equal(fold.scores, scores)) {
+      Value lhs = tile.read(score.ownerRead, {}, fold.owner, zero, rows, fold.depth);
+      Value rhs = tile.read(score.stepRead, {}, step, zero, steps, fold.depth);
+      Value panel = tile.contract(lhs, rhs, tile.zeros(scoreType), true,
+                                  score.dot, false, engine);
+      b.create<vector::TransferWriteOp>(loc, panel, out, origin,
+                                        ArrayRef<bool>{true, true});
+    }
+    const int64_t packet = std::gcd(steps, int64_t(16));
+    b.create<scf::ForOp>(loc, zero, tile.index(rows), tile.index(1), ValueRange{},
+        [&](OpBuilder &outer, Location at, Value lane, ValueRange) {
+          Value owner = outer.create<arith::AddIOp>(at, fold.owner, lane);
+          outer.create<scf::ForOp>(at, zero, tile.index(steps), tile.index(packet), ValueRange{},
+              [&](OpBuilder &inner, Location at, Value column, ValueRange) {
+                Value token = inner.create<arith::AddIOp>(at, step, column);
+                DenseMap<Value, Value> terms;
+                for (auto [score, buf] : llvm::zip_equal(fold.scores, scores))
+                  terms[score.dot->getResult(0)] =
+                      load(inner, at, buf, ValueRange{lane, column}, {packet});
+                for (auto [acc, buf] : llvm::zip_equal(fold.accumulations, weights)) {
+                  Value factor = weight(inner, at, acc.weight, owner, token, packet, terms);
+                  inner.create<vector::TransferWriteOp>(
+                      at, factor, buf, ValueRange{lane, column}, ArrayRef<bool>{true});
+                }
+                inner.create<scf::YieldOp>(at);
+              });
+          outer.create<scf::YieldOp>(at);
+        });
+    for (auto [acc, weightBuf, out] :
+         llvm::zip_equal(fold.accumulations, weights, accumulators)) {
+      Value factors = load(b, loc, weightBuf, origin, {rows, steps});
+      Value data = tile.read(acc.valueRead, {}, step, zero, steps, fold.depth);
+      Value old = load(b, loc, out, origin, {rows, fold.depth});
+      Value next = tile.contract(factors, data, old, false, acc.add, false, engine);
+      b.create<vector::TransferWriteOp>(loc, next, out, origin,
+                                        ArrayRef<bool>{true, true});
+    }
+    b.create<scf::YieldOp>(loc);
+  }
+};
+} // namespace
+
+LogicalResult materializeProductFold(Operation &space, const CallFacts &facts,
+                                     bool stackPanels) {
+  auto shape = space.getAttrOfType<DenseI64ArrayAttr>("cpu.fold_tile");
+  if (!shape || space.hasAttr("cpu.explicit_owner_group"))
+    return success();
+  auto fn = space.getParentOfType<func::FuncOp>();
+  auto fold = kir::foldProducts(space, fn, facts);
+  if (!fold)
+    return space.emitError("selected weighted fold has no contraction");
+  Block &body = *fold->owner.getOwner();
+  Location loc = space.getLoc();
+  OpBuilder b(&body.front());
+  StripBuilder ops{b, loc};
+  StringRef engine = stackPanels
+      ? (fold->nativeBf16 ? "exits/mojo::bf16-fold-gemm" : "exits/mojo::f16-fold-gemm")
+      : (fold->nativeBf16 ? "exits/weft::onednn-brgemm-bf16"
+                         : "exits/weft::onednn-brgemm-f16");
+  FoldTile tile{*fold, shape[0], shape[1], b.getStringAttr(engine)};
+  auto zero = ops.index(0), one = ops.index(1), step = ops.index(tile.steps);
+  Value common;
+  for (int64_t lane = 0; lane < tile.rows; ++lane) {
+    if (fold->monotoneBound && lane != (fold->prefix ? 0 : tile.rows - 1))
+      continue;
+    IRMapping map;
+    map.map(fold->owner, b.create<arith::AddIOp>(loc, fold->owner, ops.index(lane)));
+    for (Operation *op : fold->boundOps)
+      b.clone(*op, map);
+    Value bound = map.lookupOrDefault(fold->prefix ? fold->loop.getUpperBound()
+                                                  : fold->loop.getLowerBound());
+    if (!common)
+      common = bound;
+    else if (fold->prefix)
+      common = b.create<arith::MinSIOp>(loc, common, bound);
+    else
+      common = b.create<arith::MaxSIOp>(loc, common, bound);
+  }
+  if (!fold->prefix)
+    common = b.create<arith::AddIOp>(loc, common, ops.index(tile.steps - 1));
+  Value end = ops.index(fold->steps);
+  Value chunks = b.create<arith::DivSIOp>(loc, common, step);
+  Value aligned = b.create<arith::MulIOp>(loc, chunks, step);
+  Value split = b.create<arith::MinSIOp>(
+      loc, end, b.create<arith::MaxSIOp>(loc, zero, aligned));
+  auto panelType = VectorType::get({tile.rows, fold->depth}, b.getF32Type());
+  SmallVector<Value> initial, scores, weights, accumulators;
+  if (stackPanels) {
+    for (const auto &score : fold->scores) {
+      (void)score;
+      scores.push_back(tile.storage(b, loc, tile.steps, b.getF32Type(), "fold_scores"));
+    }
+    for (const auto &acc : fold->accumulations) {
+      weights.push_back(tile.storage(b, loc, tile.steps, acc.weight.getType(), "fold_weights"));
+      accumulators.push_back(tile.storage(b, loc, fold->depth, b.getF32Type(), "fold_accumulator"));
+    }
+    auto rowType = VectorType::get({fold->depth}, b.getF32Type());
+    Value blank = ops.zeros(rowType);
+    b.create<scf::ForOp>(loc, zero, ops.index(tile.rows), one, ValueRange{},
+        [&](OpBuilder &nested, Location at, Value lane, ValueRange) {
+          for (Value out : accumulators)
+            nested.create<vector::TransferWriteOp>(
+                at, blank, out, ValueRange{lane, zero}, ArrayRef<bool>{true});
+          nested.create<scf::YieldOp>(at);
+        });
+  } else {
+    initial.assign(fold->accumulations.size(), ops.zeros(panelType));
+  }
+  auto loop = b.create<scf::ForOp>(loc, fold->prefix ? zero : split,
+      fold->prefix ? split : end, step, initial,
+      [&](OpBuilder &nested, Location at, Value origin, ValueRange carry) {
+        if (stackPanels)
+          tile.emitBuffered(nested, at, origin, scores, weights, accumulators);
+        else
+          tile.emit(nested, at, origin, carry);
+      });
+
+  SmallVector<Operation *> original;
+  for (Operation &op : llvm::make_range(b.getInsertionPoint(),
+                                        body.getTerminator()->getIterator()))
+    original.push_back(&op);
+  b.create<scf::ForOp>(loc, zero, ops.index(tile.rows), one, ValueRange{},
+      [&](OpBuilder &nested, Location at, Value lane, ValueRange) {
+        IRMapping member;
+        member.map(fold->owner, nested.create<arith::AddIOp>(at, fold->owner, lane));
+        for (Operation *op : original) {
+          auto *clone = nested.clone(*op, member);
+          if (op != fold->loop.getOperation())
+            continue;
+          auto fringe = mlir::cast<scf::ForOp>(clone);
+          if (fold->prefix)
+            fringe.setLowerBound(split);
+          else
+            fringe.setUpperBound(split);
+          SmallVector<Value> seed;
+          OpBuilder start(fringe);
+          for (auto [index, init] : llvm::enumerate(fold->loop.getInitArgs())) {
+            auto splat = init.getDefiningOp<OrderedLaneSplat>();
+            Value row = stackPanels
+                ? tile.load(start, at, accumulators[index], ValueRange{lane, zero}, {fold->depth})
+                : start.create<vector::ExtractOp>(
+                      at, loop.getResult(index), ArrayRef<OpFoldResult>{lane}).getResult();
+            seed.push_back(start.create<LaneVectorOp>(
+                at, init.getType(), row, splat.getShapeView(), splat.getAxisAttr()));
+          }
+          fringe.getInitArgsMutable().assign(seed);
+        }
+        nested.create<scf::YieldOp>(at);
+      });
+  for (Operation *op : llvm::reverse(original))
+    op->erase();
+  space.setAttr("cpu.explicit_owner_group", b.getUnitAttr());
+  return success();
 }
 } // namespace intentdsl::cpu

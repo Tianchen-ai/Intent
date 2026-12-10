@@ -222,11 +222,12 @@ struct PanelExtract : OpRewritePattern<vector::ExtractOp> {
     auto positions = op.getStaticPosition();
     auto shape = op.getVector().getType().getShape();
     if (positions.empty() || positions.size() > 2 || shape.size() > 2 ||
-        !op.getDynamicPosition().empty())
+        (!op.getDynamicPosition().empty() && positions.size() != 1))
       return failure();
     auto loc = op.getLoc();
     Value input = panelNative(rw, loc, op.getVector());
-    auto index = constant(rw, loc, positions.front());
+    Value index = op.getDynamicPosition().empty()
+        ? constant(rw, loc, positions.front()) : op.getDynamicPosition().front();
     if (shape.size() == 1) {
       rw.replaceOp(op, extract(rw, loc, input, index));
       return success();

@@ -70,6 +70,23 @@ static bool validOrderedBrgemm(mlir::Operation *op, int64_t axis,
                      [&](int64_t n) { return n <= 0 && !localShape(n); }) ||
         ids[0] == ids[1] || (ids[0] != axis && ids[1] != axis))
       return false;
+    // An identity reshape can relabel a CPU panel without changing its
+    // storage or extents. Verify the underlying admitted slice or cast.
+    while (view->getName().stripDialect() == "task_reshape") {
+      auto order = view->getAttrOfType<DenseI64ArrayAttr>("order");
+      if (view->getNumOperands() != 1 || !order)
+        return false;
+      Value input = view->getOperand(0);
+      auto type = dyn_cast<WeftType>(input.getType());
+      if (!type || order.asArrayRef() != type.getAxes() ||
+          type.getDims() != wt.getDims() ||
+          type.getElementType() != wt.getElementType())
+        return false;
+      view = input.getDefiningOp();
+      wt = type;
+      if (!view)
+        return false;
+    }
     StringRef name = view->getName().getStringRef();
     if (name == "weft_host.task_subview") {
       auto admit = view->getAttrOfType<BoolAttr>("admit");
