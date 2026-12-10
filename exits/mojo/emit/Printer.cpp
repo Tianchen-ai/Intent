@@ -56,10 +56,11 @@ TerminalPrinter mojoTerminalPrinter() {
                         "format", {"mxfp4"});
   p.allowEnumStringAttr(MojoHostDecodeRhsSpanOp::getOperationName(),
                         "format", {"mxfp4"});
-  p.allowEnumStringAttr(MojoHostBrgemmLookup::getOperationName(), "plan_kind",
-                        {"main", "kc0", "kc1"});
-  p.allowEnumStringAttr(MojoHostBrgemmCtxSwitch::getOperationName(), "plan_kind",
-                        {"main", "kc_step"});
+  for (StringRef op : {MojoHostBrgemmLookup::getOperationName(),
+                      MojoHostBrgemmCtxSwitch::getOperationName()})
+    p.allowEnumStringAttr(op, "plan_table", {"brg_plan", "brg_kc0", "brg_kc1"});
+  p.allowEnumStringAttr(MojoHostBrgemmCtxSwitch::getOperationName(),
+                        "next_plan_table", {"brg_kc1"});
 
   rules[ModuleOp::getOperationName().str()] = PrintRule::format("");
   rules[func::FuncOp::getOperationName().str()] = PrintRule::format("");

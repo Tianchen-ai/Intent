@@ -275,7 +275,7 @@ def MojoHostBrgemmLookup : RowInst<"host_brgemm_lookup"> {
                      I64Attr:$a_dt, I64Attr:$b_dt, I64Attr:$c_dt,
                      I64Attr:$lda, I64Attr:$ldb,
                      DenseI64ArrayAttr:$cleanup_slots,
-                     StrAttr:$plan_kind, I64Attr:$add_c);
+                     StrAttr:$plan_table, I64Attr:$add_c);
 }
 def MojoHostThreadScratchAlloc : RowInst<"host_thread_scratch_alloc"> {
   let arguments=(ins I64Attr:$stack_bytes, I64Attr:$alignment);
@@ -286,9 +286,11 @@ def MojoHostThreadScratchFree : RowInst<"host_thread_scratch_free"> {
 }
 def MojoHostBrgemmCtxDecl : RowInst<"host_brgemm_ctx_decl"> {}
 def MojoHostBrgemmCtxSwitch : RowInst<"host_brgemm_ctx_switch"> {
-  let arguments=(ins Index:$r_val, Index:$c_val, Variadic<Index>:$k0_val,
-                     StrAttr:$plan_kind, OptionalAttr<BoolAttr>:$enter_once);
+  let arguments=(ins Index:$r_val, Index:$c_val, Optional<Index>:$k0_val,
+                     StrAttr:$plan_table, OptionalAttr<StrAttr>:$next_plan_table,
+                     OptionalAttr<BoolAttr>:$enter_once);
   let results=(outs Index:$bh);
+  let hasVerifier = 1;
 }
 def MojoHostBrgemmAccCall : RowInst<"host_brgemm_acc_call"> {
   let arguments=(ins Index:$bh, Index:$a_ptr, Index:$b_ptr, Index:$c_ptr, Index:$scratch);
@@ -357,7 +359,7 @@ class MojoMaskedGatherInst<string mnemonic> : RowInst<mnemonic> {
                     AnyShaped:$mask, AnyShaped:$pad);
   let results=(outs AnyShaped:$value);
 }
-def MojoMaskedGather : MojoMaskedGatherInst<"masked_gather">;
+def MojoMaskedGather : MojoMaskedGatherInst<"masked_gather_native">;
 def MojoMaskedGatherLanes : MojoMaskedGatherInst<"masked_gather_lanes">;
 def MojoStoreSlice : RowInst<"store_slice"> {
   let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value, OptionalAttr<I64Attr>:$slice_axis);
@@ -388,7 +390,7 @@ def MojoHorizontalReduce : RowInst<"horizontal_reduce", [Pure]> {
   let arguments=(ins AnyShaped:$input, StrAttr:$kind);
   let results=(outs AnyType:$result);
 }
-def MojoSimdShuffle : RowInst<"simd_shuffle", [Pure]> {
+def MojoSimdShuffle : RowInst<"simd_shuffle_native", [Pure]> {
   let arguments=(ins AnyShaped:$lhs, AnyShaped:$rhs, DenseI64ArrayAttr:$mask);
   let results=(outs AnyShaped:$result);
 }

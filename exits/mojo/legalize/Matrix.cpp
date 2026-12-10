@@ -943,6 +943,21 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           b.getNamedAttr("chunk_size", b.getI64IntegerAttr(chunkSize)));
     return host.workshare({lb, ub, step}, simd, nowait, sched, clauses);
   };
+  auto switchBrgemmContext = [&](Value rows, Value cols, Value reductionOffset = {},
+                                bool enterOnce = false) -> Value {
+    SmallVector<Value> operands{rows, cols};
+    SmallVector<NamedAttribute> attrs{
+        b.getNamedAttr("plan_table",
+                       b.getStringAttr(reductionOffset ? "brg_kc0" : "brg_plan"))};
+    if (reductionOffset) {
+      operands.push_back(reductionOffset);
+      attrs.push_back(b.getNamedAttr("next_plan_table", b.getStringAttr("brg_kc1")));
+    }
+    if (enterOnce)
+      attrs.push_back(b.getNamedAttr("enter_once", b.getBoolAttr(true)));
+    return makeOp(b, loc, "host_brgemm_ctx_switch", operands,
+                  b.getIndexType(), attrs)->getResult(0);
+  };
   auto emitGuardNotThrOk = [&]() {
     Value ok = makeOp(b, loc, "host_thr_ok", {}, {b.getI1Type()})->getResult(0);
     makeOp(b, loc, "host_guard_continue", {host.logicalNot(ok)});
@@ -1045,7 +1060,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     // Check r_seen[rt] via host_brgemm_lookup which guards on r_seen internally,
     // or load from r_seen? Even simpler: keep r_seen check inside lookup or
     // emit lookup directly when r_seen[rt] is nonzero!
-    auto emitLookup = [&](StringRef planKind, Value kVal, int64_t addC) {
+    auto emitLookup = [&](StringRef planTable, Value kVal, int64_t addC) {
       SmallVector<Value> ops{rtIv, ciIv, cVal, kVal};
       ops.append(activeHeapPtrs.begin(), activeHeapPtrs.end());
       makeOp(b, loc, "host_brgemm_lookup", ops, {},
@@ -1056,16 +1071,16 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               b.getNamedAttr("ldb", b.getI64IntegerAttr(ldb)),
               b.getNamedAttr("cleanup_slots",
                              b.getDenseI64ArrayAttr(activeHeapSlots)),
-              b.getNamedAttr("plan_kind", b.getStringAttr(planKind)),
+              b.getNamedAttr("plan_table", b.getStringAttr(planTable)),
               b.getNamedAttr("add_c", b.getI64IntegerAttr(addC))});
     };
     if (useKcMacro) {
       int64_t kTail = K - ((K - 1) / kBrgemmKc) * kBrgemmKc;
-      emitLookup("kc0", host.index(kBrgemmKc), 0);
-      emitLookup("kc1", host.index(kBrgemmKc), 1);
-      emitLookup("main", host.index(kTail), 1);
+      emitLookup("brg_kc0", host.index(kBrgemmKc), 0);
+      emitLookup("brg_kc1", host.index(kBrgemmKc), 1);
+      emitLookup("brg_plan", host.index(kTail), 1);
     } else {
-      emitLookup("main", K_v, 0);
+      emitLookup("brg_plan", K_v, 0);
     }
   }
 
@@ -1560,22 +1575,12 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         Value p1 = emitViewPtrVal(1, env);
         Value bSub =
             host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
-        Value bh =
-            makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV, k0Iv},
-                   {b.getIndexType()},
-                   {b.getNamedAttr("plan_kind", b.getStringAttr("kc_step")),
-                    b.getNamedAttr("enter_once", b.getBoolAttr(true))})
-                ->getResult(0);
+        Value bh = switchBrgemmContext(RV, CV, k0Iv, true);
         makeOp(b, loc, "host_brgemm_acc_call",
                {bh, aSub, bSub, cMacroBuf, brgScratchVal});
       }
       host.enter(ciBb);
-      Value bh =
-          makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV},
-                 {b.getIndexType()},
-                 {b.getNamedAttr("plan_kind", b.getStringAttr("main")),
-                  b.getNamedAttr("enter_once", b.getBoolAttr(true))})
-              ->getResult(0);
+      Value bh = switchBrgemmContext(RV, CV, {}, true);
       SmallVector<Value> pVals;
       for (size_t i = 0; i < views.size(); ++i)
         pVals.push_back(emitViewPtrVal(
@@ -1584,12 +1589,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                    : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
       emitCallPanel(pVals, RV, CV, bh, brgScratchVal, cMacroBuf);
     } else {
-      Value bh =
-          makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV},
-                 {b.getIndexType()},
-                 {b.getNamedAttr("plan_kind", b.getStringAttr("main")),
-                  b.getNamedAttr("enter_once", b.getBoolAttr(true))})
-              ->getResult(0);
+      Value bh = switchBrgemmContext(RV, CV, {}, true);
       SmallVector<Value> pVals;
       for (size_t i = 0; i < views.size(); ++i)
         pVals.push_back(emitViewPtrVal(i, env));
@@ -1645,19 +1645,12 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value p1 = emitViewPtrVal(1, env);
       Value bSub =
           host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
-      Value bh =
-          makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV, k0Iv},
-                 {b.getIndexType()},
-                 {b.getNamedAttr("plan_kind", b.getStringAttr("kc_step"))})
-              ->getResult(0);
+      Value bh = switchBrgemmContext(RV, CV, k0Iv);
       makeOp(b, loc, "host_brgemm_acc_call",
              {bh, aSub, bSub, cMacroBuf, brgScratchVal});
     }
     host.enter(riBb);
-    Value bh =
-        makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV}, {b.getIndexType()},
-               {b.getNamedAttr("plan_kind", b.getStringAttr("main"))})
-            ->getResult(0);
+    Value bh = switchBrgemmContext(RV, CV);
     SmallVector<Value> pVals;
     for (size_t i = 0; i < views.size(); ++i)
       pVals.push_back(emitViewPtrVal(
@@ -1716,11 +1709,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           host.address(f32Ty, false, cMacroBuf,
                        host.mul(host.add(host.mul(riIv, host.index(cb)), ciIv),
                                 host.index(tileElems)));
-      Value bh =
-          makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV, k0Iv},
-                 {b.getIndexType()},
-                 {b.getNamedAttr("plan_kind", b.getStringAttr("kc_step"))})
-              ->getResult(0);
+      Value bh = switchBrgemmContext(RV, CV, k0Iv);
       makeOp(b, loc, "host_brgemm_acc_call",
              {bh, aSub, bSub, cSub, brgScratchVal});
     }
@@ -1738,11 +1727,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value rV = host.mul(host.add(host.mul(rmV, host.index(rb)), riIv), mr_v);
       Value RV = host.min(host.sub(M_v, rV), mr_v);
       HostCoordEnv env{gV, cV, rV, rV, rV, RV, CV, z0, z0, z0, {}, {}, {}, {}, {}};
-      Value bh =
-          makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV},
-                 {b.getIndexType()},
-                 {b.getNamedAttr("plan_kind", b.getStringAttr("main"))})
-              ->getResult(0);
+      Value bh = switchBrgemmContext(RV, CV);
       SmallVector<Value> pVals;
       for (size_t i = 0; i < views.size(); ++i)
         pVals.push_back(emitViewPtrVal(
@@ -1804,10 +1789,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           RV = rcOp->getResult(2), CV = rcOp->getResult(3);
     Value bhVal;
     if (usesBrgemm)
-      bhVal = makeOp(b, loc, "host_brgemm_ctx_switch", {RV, CV},
-                     {b.getIndexType()},
-                     {b.getNamedAttr("plan_kind", b.getStringAttr("main"))})
-                  ->getResult(0);
+      bhVal = switchBrgemmContext(RV, CV);
 
     HostCoordEnv env{gV, cV, rV, destV, srcV, RV, CV, batchV, chunkV, headV,
                      {}, {}, {}, {}, {}};

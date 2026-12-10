@@ -527,10 +527,7 @@ void addHostRules(TerminalPrinter &p) {
                int64_t lda = view.attrOfType<IntegerAttr>("lda").getInt();
                int64_t ldb = view.attrOfType<IntegerAttr>("ldb").getInt();
                int64_t addC = view.attrOfType<IntegerAttr>("add_c").getInt();
-               auto pk = view.attrOfType<StringAttr>("plan_kind").getValue();
-               std::string pVar = pk == "kc0"   ? "brg_kc0"
-                                  : pk == "kc1" ? "brg_kc1"
-                                                : "brg_plan";
+               auto pVar = view.attrOfType<StringAttr>("plan_table").str();
                std::string frees;
                auto cSlots =
                    view.attrOfType<DenseI64ArrayAttr>("cleanup_slots");
@@ -580,12 +577,10 @@ void addHostRules(TerminalPrinter &p) {
 
   addEnterRule(p, MojoHostBrgemmCtxSwitch::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto pk = view.attrOfType<StringAttr>("plan_kind").getValue();
-               std::string pVar =
-                   pk == "kc_step"
-                       ? ("(" + view.operand(2).str() +
-                          " == 0 ? brg_kc0 : brg_kc1)")
-                       : "brg_plan";
+               auto pVar = view.attrOfType<StringAttr>("plan_table").str();
+               if (auto next = view.attrOfType<StringAttr>("next_plan_table"))
+                 pVar = "(" + view.operand(2).str() + " == 0 ? " + pVar +
+                        " : " + next.str() + ")";
                auto onceAttr = view.attrOfType<BoolAttr>("enter_once");
                bool enterOnce = onceAttr && onceAttr.getValue();
                std::string bh = view.result(0).str();
