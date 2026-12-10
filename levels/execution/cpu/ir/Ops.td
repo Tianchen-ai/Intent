@@ -24,6 +24,12 @@ def Cpu_end : Inst<"end", [Pure, Terminator]> {
   let arguments = (ins);
   let results = (outs);
 }
+// The half-open, in-bounds interval assigned to this worker by the launch.
+def CPU_TaskIntervalOp : Inst<"task_interval", [Pure]> {
+  let results = (outs Index:$lower, Index:$upper);
+  let hasVerifier = 1;
+}
+
 def Cpu_task : Inst<"task", [IsolatedFromAbove, SingleBlock]> {
   let arguments = (ins Variadic<AnyType>:$captures, I64Attr:$domain_arg, ArrayAttr:$rows);
   let results = (outs Index:$completion);

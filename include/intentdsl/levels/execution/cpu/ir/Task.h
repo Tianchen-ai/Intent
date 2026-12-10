@@ -32,6 +32,12 @@ inline mlir::Operation *taskSetupEnd(mlir::Block &body) {
   return end;
 }
 
+inline mlir::Operation *taskInterval(mlir::Block &body) {
+  auto &first = body.front();
+  return first.getName().getStringRef() == "cpu.task_interval" ? &first
+                                                            : nullptr;
+}
+
 struct RowMachine {
   // Expose supported scalar instructions before analyzing loop vectorization.
   void (*legalizeScalars)(mlir::OpPassManager &) = nullptr;
@@ -56,6 +62,7 @@ struct RowMachine {
   static constexpr unsigned streamedDotTokens = 16;
   // Flat owner-vector primitives advertised by the target.
   unsigned ownerVectorLanes = 0, narrowOwnerVectorLanes = 0;
+  int64_t ownerStreamGrainLimit = 0;
   bool rankOneOwnerSlices = false, unsignedOwnerCompare = false;
   bool unorderedOwnerNE = false, ieeeOwnerExtrema = false;
   bool sharedOwnerSlices = false;

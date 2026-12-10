@@ -188,6 +188,14 @@ struct CpuScalarElementAccessModel
 };
 } // namespace
 
+mlir::LogicalResult intentdsl::cpu::TaskIntervalOp::verify() {
+  auto *parent = getOperation()->getParentOp();
+  if (!mlir::isa<OrderedOwnerSpace>(parent) ||
+      &getOperation()->getBlock()->front() != getOperation())
+    return emitOpError("must open a CPU owner space");
+  return mlir::success();
+}
+
 mlir::LogicalResult intentdsl::cpu::LaneVectorOp::verify() {
   auto input = getInput().getType();
   auto result = getValues().getType();

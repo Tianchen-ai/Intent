@@ -217,8 +217,7 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
   if (!width || width.getInt() < 2 || !axis || !grain || !axes ||
       grain.getInt() % width.getInt() ||
       space.hasAttr("cpu.explicit_owner_group") || space.hasAttr("cpu.fold_tile") ||
-      space.hasAttr("cpu.column_partitions") ||
-      space.hasAttr("cpu.owner_vector_lanes"))
+      space.hasAttr("cpu.column_partitions"))
     return;
   unsigned pos = axis.getInt();
   int64_t lanes = width.getInt();

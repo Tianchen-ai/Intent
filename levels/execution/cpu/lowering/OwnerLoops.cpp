@@ -12,6 +12,7 @@
 #include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -154,12 +155,16 @@ bool hasVectorPrimitive(Operation &op, const RowMachine &caps) {
 
 // Vectorize independent owners only when every varying address is a unit
 // stride stream. A scalar invariant load must not observe any preceding store.
-void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
-                   const RowMachine &caps) {
+void vectorizeOwnerLoop(func::FuncOp fn, Operation &space,
+                        const CallFacts &facts, const RowMachine &caps) {
   auto &body = space.getRegion(0).front();
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
   auto owners = space.getAttrOfType<IntegerAttr>("cpu.owners");
+  auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
   if (!caps.ownerVectorLanes || !axes || axes.size() != 1 || !owners ||
+      space.hasAttr("cpu.column_partitions") || space.hasAttr("cpu.fold_tile") ||
+      space.hasAttr("cpu.task_owner_span") ||
+      !batch || batch.getInt() != 1 ||
       body.getNumArguments() != 1 || owners.getInt() <= 0 ||
       dimOfCpuView(fn, space.getOperand(0), "cpu.shape", axes[0]) !=
           owners.getInt())
@@ -196,10 +201,9 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
           indices.back() != owner ||
           llvm::any_of(indices.drop_back(), depends) ||
           dimOfCpuView(fn, mem, "cpu.strides", indices.size() - 1) != 1 ||
+          dimOfCpuView(fn, mem, "cpu.shape", indices.size() - 1) < owners.getInt() ||
           !vectorElement(elem) ||
-          (caps.rankOneOwnerSlices &&
-           (indices.size() != 1 ||
-            dimOfCpuView(fn, mem, "cpu.shape", 0) < caps.ownerVectorLanes)))
+          (caps.rankOneOwnerSlices && indices.size() != 1))
         return;
       narrowMemory &= elem.isF16() || elem.isBF16();
       if (indices.size() == 1 &&
@@ -255,12 +259,97 @@ void planOwnerLoop(func::FuncOp fn, Operation &space, const CallFacts &facts,
                        : caps.ownerVectorLanes;
   if (caps.rankOneOwnerSlices && owners.getInt() < lanes)
     return;
-  Builder b(fn.getContext());
-  space.setAttr("cpu.owner_vector_lanes", b.getI64IntegerAttr(lanes));
+  Location loc = space.getLoc();
+  OpBuilder b(&body.front());
+  OperationState interval(loc, "cpu.task_interval");
+  interval.addTypes({b.getIndexType(), b.getIndexType()});
+  auto *bounds = b.create(interval);
+  Value lo = bounds->getResult(0), hi = bounds->getResult(1);
+  b.setInsertionPoint(body.getTerminator());
+  auto index = [&](int64_t value) {
+    return b.create<arith::ConstantIndexOp>(loc, value);
+  };
+  auto vectorType = [&](Type element) { return VectorType::get({lanes}, element); };
+  Value offsets;
   if (iota)
-    space.setAttr("cpu.owner_vector_iota", b.getUnitAttr());
-  for (auto *op : members)
-    op->setAttr("cpu.vector_member", b.getUnitAttr());
+    offsets = b.create<vector::StepOp>(loc, vectorType(b.getIndexType()));
+  auto pack = [&](Value base) {
+    IRMapping values;
+    auto broadcast = [&](Value v) {
+      return b.create<vector::BroadcastOp>(loc, vectorType(v.getType()), v);
+    };
+    auto packed = [&](Value v) -> Value {
+      if (Value value = values.lookupOrNull(v))
+        return value;
+      Value value = broadcast(v);
+      values.map(v, value);
+      return value;
+    };
+    if (offsets)
+      values.map(owner, b.create<arith::AddIOp>(loc, offsets, broadcast(base)));
+    auto coordinates = [&](ValueRange scalar) {
+      SmallVector<Value> coords(scalar.drop_back());
+      coords.push_back(base);
+      return coords;
+    };
+    for (Operation *op : members) {
+      if (auto load = dyn_cast<memref::LoadOp>(op)) {
+        Value padding = b.create<arith::ConstantOp>(loc, b.getZeroAttr(load.getType()));
+        Value data = b.create<vector::TransferReadOp>(
+            loc, vectorType(load.getType()), load.getMemref(), coordinates(load.getIndices()),
+            padding, ArrayRef<bool>{true});
+        values.map(load.getResult(), data);
+      } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
+        b.create<vector::TransferWriteOp>(
+            loc, packed(store.getValue()), store.getMemref(), coordinates(store.getIndices()),
+            ArrayRef<bool>{true});
+      } else {
+        OperationState inst(op->getLoc(), op->getName());
+        for (Value operand : op->getOperands())
+          inst.addOperands(packed(operand));
+        inst.addTypes(vectorType(op->getResult(0).getType()));
+        inst.addAttributes(op->getAttrs());
+        values.map(op->getResult(0), b.create(inst)->getResult(0));
+      }
+    }
+  };
+  auto strip = [&](Value begin, unsigned packets) -> Value {
+    Value step = index(packets * lanes);
+    Value remaining = b.create<arith::SubIOp>(loc, hi, begin);
+    Value count = b.create<arith::DivSIOp>(loc, remaining, step);
+    Value end = b.create<arith::AddIOp>(
+        loc, begin, b.create<arith::MulIOp>(loc, count, step));
+    auto loop = b.create<scf::ForOp>(loc, begin, end, step);
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointToStart(loop.getBody());
+    Value base = loop.getInductionVar();
+    pack(base);
+    for (unsigned i = 1; i < packets; ++i)
+      pack(b.create<arith::AddIOp>(loc, base, index(i * lanes)));
+    return end;
+  };
+  // The launch clips its interval to the owner extent. Full packets stay
+  // within that interval and the final loop publishes the remaining owners.
+  if (owners.getInt() >= 4 * lanes)
+    lo = strip(lo, 4);
+  lo = strip(lo, 1);
+  auto tail = b.create<scf::ForOp>(loc, lo, hi, index(1));
+  tail->setAttr("cpu.task_setup", b.getUnitAttr());
+  b.setInsertionPointToStart(tail.getBody());
+  IRMapping scalar;
+  scalar.map(owner, tail.getInductionVar());
+  for (Operation *member : members)
+    b.clone(*member, scalar);
+  for (Operation *member : llvm::reverse(members))
+    member->erase();
+
+  if (caps.ownerStreamGrainLimit) {
+    int64_t grain = space.getAttrOfType<IntegerAttr>("cpu.grain").getInt();
+    auto target = llvm::bit_floor(uint64_t(std::max(
+        grain, owners.getInt() / std::max<int64_t>(caps.workers, 1))));
+    space.setAttr("cpu.worker_grain", b.getI64IntegerAttr(std::max(
+        grain, std::min(caps.ownerStreamGrainLimit, int64_t(target)))));
+  }
 }
 
 // State writes and divergent while loops preclude evaluating a control
@@ -312,7 +401,7 @@ struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
         scheduleOwnerPrefixes(fn, space);
       fuseReadOnlyPointLoops(space, caps);
       planSharedRegions(space, caps);
-      planOwnerLoop(fn, space, facts, caps);
+      vectorizeOwnerLoop(fn, space, facts, caps);
     }
   }
 };
@@ -566,7 +655,8 @@ struct OwnerGroupSchedule
       if (tile)
         batch = tile[0];
       int64_t owners = count.getInt(), grain = span.getInt();
-      bool variableTrip = hasVariableOwnerTrip(fn, space);
+      bool variableTrip = !taskInterval(space.getRegion(0).front()) &&
+                          hasVariableOwnerTrip(fn, space);
       if (!space.hasAttr("cpu.owner_pitch") && variableTrip && owners >= 2 * batch) {
         int64_t target = std::max(batch, owners / 64);
         grain = std::min(grain, ((target + batch - 1) / batch) * batch);

@@ -220,6 +220,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   }
   caps->boundWidening = isRvv;
   caps->ownerVectorLanes = caps->narrowOwnerVectorLanes = isRvv ? 8 : 16;
+  caps->ownerStreamGrainLimit = 65536;
   caps->rankOneOwnerSlices = true;
   caps->sharedOwnerSlices = true;
   caps->clampOwnerPrefixes = true;
