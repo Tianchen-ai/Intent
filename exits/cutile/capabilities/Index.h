@@ -9,6 +9,9 @@ struct ArrayIndices {
   bool permitTma;
   bool scaledMma;
 };
+struct TileIRToolchain {
+  bool expandsNestedLiteralBounds;
+};
 // This also validates profiles supplied directly through Compiler. A runtime
 // request for i32 is only a candidate until the bound byte pitches and the
 // last accessible byte of every array are proved representable.

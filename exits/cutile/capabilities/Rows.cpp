@@ -11,6 +11,13 @@ capabilities(const llvm::json::Object &options) {
   compilerinfra::TargetProfile profile;
   if (auto err = intentdsl::block::bindCudaProfile(profile, options))
     return err;
+  // tileiras expands nested ranges once their bounds become Python
+  // literals. This was observed compiling group_norm_backward tail3
+  // (>300 s with folding, 23.9 s with the computed bound; 0d97e7c1).
+  if (auto err = profile.services.provide<intentdsl::cutile::TileIRToolchain>(
+          std::make_shared<intentdsl::cutile::TileIRToolchain>(
+              intentdsl::cutile::TileIRToolchain{/*expandsNestedLiteralBounds=*/true})))
+    return err;
   auto architecture = options.getInteger("sm");
   if (!architecture)
     return profile;
