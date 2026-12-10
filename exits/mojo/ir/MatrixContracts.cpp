@@ -128,6 +128,40 @@ void registerMatrixContracts(Unit &u) {
     add(std::move(c));
   }
 
+  {
+    ImplementationContract c;
+    c.name = "avx512-bf16-dot";
+    c.operation = "mojo_row.bf16_dot";
+    c.symbol = "llvm.x86.avx512bf16.dpbf16ps.512";
+    c.source = ImplementationSource::Builtin;
+    c.minimum = Reuse::Native;
+    c.operands = "bf16x2 x bf16x32 -> f32x16";
+    c.layout = "one LHS pair broadcast across 16 packed RHS pairs";
+    c.accumulator = "f32x16";
+    c.effects = "pure register arithmetic";
+    c.numerical = "native BF16 dot, flushing subnormal inputs and results";
+    c.estimator = u.qualify("register-block");
+    c.available = [](const TargetProfile &p) -> llvm::Error {
+      if (!p.features.count("avx512_bf16"))
+        return llvm::createStringError("requires AVX-512 BF16 on all active CPUs");
+      return llvm::Error::success();
+    };
+    c.verify = [](Operation *op) -> LogicalResult {
+      auto type = [&](int64_t width, Type element) {
+        return VectorType::get({width}, element);
+      };
+      Builder b(op->getContext());
+      auto acc = type(16, b.getF32Type());
+      return success(op->getNumOperands() == 3 && op->getNumResults() == 1 &&
+                     op->getOperand(0).getType() == acc &&
+                     op->getOperand(1).getType() == type(2, b.getBF16Type()) &&
+                     op->getOperand(2).getType() == type(32, b.getBF16Type()) &&
+                     op->getResult(0).getType() == acc &&
+                     intentdsl::kir::permitsBf16Dot(op));
+    };
+    add(std::move(c));
+  }
+
   auto makeBrgemm = [&](StringRef name, StringRef operands, StringRef layout,
                         StringRef acc, StringRef numerical, bool requiresFtz,
                         ScalarTypeKind accKind,
@@ -529,6 +563,9 @@ void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v) {
     if (!m.integerPacking.empty())
       m.addContract(r, c, d, v, "exits/mojo", "vnni-dot4", "register-block",
                     "vnni-dot4", 4, true, false);
+    if (v == 16 && r * c / v <= 24)
+      m.addContract(r, c, d, v, "exits/mojo", "avx512-bf16-dot",
+                    "register-block", "bf16", 2, true, true);
   }
   m.brgemmKBlock = 512;
   m.populateVendorBrgemmContracts("exits/mojo", "brgemm-tile", v);

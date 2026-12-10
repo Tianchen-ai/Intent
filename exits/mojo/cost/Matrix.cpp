@@ -20,17 +20,17 @@ void registerBlockCost(compilerinfra::Unit &u) {
           double columns = std::ceil(double(t[1]) / t[3]),
                  live = t[0] * columns + columns +
                         (t[4] == 2 ? double(t[0]) + 2. : 1.);
+          double kSteps = g->k / (t[4] == 2 ? 4. : t[4] == 4 ? 2. : 1.);
           double spill = std::max(0., live - (t[3] == 16 ? 32 : 16)) * t[3] *
-                         4 * 2 * g->k / (t[4] == 2 ? 4 : 1);
+                         4 * 2 * kSteps;
           e.terms["live_vectors"] = {live, "count"};
           e.terms["spill_bytes_per_task"] = {spill, "B"};
           double widths =
               ctx.target.services.get<intentdsl::cpu::RowMachine>()->workers *
               t[3];
-          double l1Loads = (t[4] == 2 ? (g->k / 4.) * (t[0] + columns)
-                                      : g->k * (t[0] + columns));
+          double l1Loads = kSteps * (t[0] + columns);
           bool needsWiden = false;
-          if (t[4] != 2 && t[4] != 3 &&
+          if (t[4] != 2 && t[4] != 3 && t[4] != 4 &&
               dot.getName().stripDialect() != "scaled_contract" &&
               dot.getName().stripDialect() != "quant_contract") {
             auto inBytes =
@@ -50,7 +50,6 @@ void registerBlockCost(compilerinfra::Unit &u) {
           if (colTail) {
             double effMr = double(std::min<int64_t>(g->m, t[0]));
             double colVecs = std::ceil(double(colTail) / t[3]);
-            double kSteps = t[4] == 2 ? double(g->k) / 4. : double(g->k);
             fringe +=
                 ((effMr - 1.) * colVecs + effMr * std::max(0., colVecs - 1.)) *
                 kSteps / std::max(1., std::ceil(double(g->n) / t[1]));

@@ -5,6 +5,9 @@ void addPanelRules(TerminalPrinter &p) {
   auto &rules = p.operations;
   rules[MojoVnniDot4::getOperationName().str()] = PrintRule::format(
       "var $r0 = llvm_intrinsic[\"llvm.x86.avx512.vpdpbusd.512\",SIMD[DType.int32,16]]($0, $1, $2)");
+  rules[MojoBf16Dot::getOperationName().str()] = PrintRule::format(
+      "var $r0 = llvm_intrinsic[\"llvm.x86.avx512bf16.dpbf16ps.512\",SIMD[DType.float32,16]]("
+      "$0, bitcast[DType.bfloat16,32](SIMD[DType.uint32,16](bitcast[DType.uint32,1]($1))), $2)");
   rules[MojoPtrOffset::getOperationName().str()] =
       PrintRule::format("var $r0 = $0.unsafe_offset($1)");
   rules[MojoBrgemmCall::getOperationName().str()] = PrintRule::format(

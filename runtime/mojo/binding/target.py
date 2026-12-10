@@ -92,7 +92,7 @@ def discover(scope):
 
     feats = dict(
         grouped_i8=("+avx512vnni" in isa and has_all("avx512_vnni")),
-        avx512_bf16=has_all("avx512_bf16"),
+        avx512_bf16=("+avx512bf16" in isa and has_all("avx512_bf16")),
         avx512_fp16=has_all("avx512_fp16"),
         amx_int8=has_all("amx_tile", "amx_int8"),
         amx_bf16=has_all("amx_tile", "amx_bf16"),

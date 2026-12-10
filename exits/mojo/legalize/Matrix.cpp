@@ -11,6 +11,7 @@
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/StringExtras.h"
@@ -383,6 +384,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   for (auto &v : views)
     paramDtypes.push_back(TypeAttr::get(mlirVecElemType(b, v.dtype)));
   bool usesVnni = implId == "exits/mojo::vnni-dot4";
+  bool usesBf16Dot = implId == "exits/mojo::avx512-bf16-dot";
   auto kBlock = domain.getAttrOfType<IntegerAttr>("cpu.k_block");
   bool useKcMacro = bool(kBlock);
   int64_t kBrgemmKc = kBlock ? kBlock.getInt() : K;
@@ -392,7 +394,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   pfnState.addAttribute("param_dtypes", b.getArrayAttr(paramDtypes));
   pfnState.addAttribute("uses_brgemm", b.getBoolAttr(usesBrgemm));
   pfnState.addAttribute("uses_round_bf16", b.getBoolAttr(usesRoundBf16));
-  pfnState.addAttribute("uses_vnni", b.getBoolAttr(usesVnni));
+  pfnState.addAttribute("uses_vnni", b.getBoolAttr(usesVnni || usesBf16Dot));
   pfnState.addAttribute("uses_stack", b.getBoolAttr(usesStack));
   pfnState.addAttribute("tile_bounds", b.getDenseI64ArrayAttr({mr, nr}));
   pfnState.addAttribute("external_c_buf", b.getBoolAttr(useKcMacro));
@@ -563,12 +565,19 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     makeOp(b, loc, "panel_return", {}, {},
            {b.getNamedAttr("code", b.getI32IntegerAttr(0))});
     makeOp(b, loc, "end");
-  } else if (usesVnni) {
-    // Native AVX-512 VNNI dot4 path
+  } else if (usesVnni || usesBf16Dot) {
+    // Packed dot products share a register block and a row-tail loop.
     int64_t vectors = nr / 16;
-    auto i32Vec16Ty = mlirVecType(b, 16, "int32");
+    int64_t kStep = usesBf16Dot ? 2 : 4;
+    auto accumulator = mlirVecType(b, 16, usesBf16Dot ? "float32" : "int32");
     auto u8Vec64Ty = mlirVecType(b, 64, "uint8");
-    auto s8Vec64Ty = mlirVecType(b, 64, "int8");
+    auto rhsVector = mlirVecType(b, 16 * kStep, usesBf16Dot ? "bf16" : "int8");
+    auto loadVector = [&](Value ptr, Value address, Type type, int64_t width) {
+      return makeOp(b, loc, "load_vec", {ptr, address}, {type},
+                    {b.getNamedAttr("width", b.getI64IntegerAttr(width)),
+                     b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
+          ->getResult(0);
+    };
     auto lhsStAttr = b.getNamedAttr(
         "lhs_strides", b.getDenseI64ArrayAttr(views[0].panelStrides));
     auto rhsPackAttr =
@@ -576,28 +585,32 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     auto rhsPanelWAttr =
         b.getNamedAttr("rhs_panel_width", b.getI64IntegerAttr(nr));
     auto kExtentAttr = b.getNamedAttr("k_extent", b.getI64IntegerAttr(K));
-    auto emitVnniBody = [&](int64_t rows, Value rBase, Block *targetBb) {
+    auto emitPackedBody = [&](int64_t rows, Value rBase, Block *targetBb) {
       b.setInsertionPointToEnd(targetBb);
       SmallVector<Value> accs(rows * vectors);
       for (int64_t v = 0; v < vectors; ++v) {
-        Value corrIdx = constIdx(b, loc, K * nr + 64 * v);
-        Value corrAddr = makeAddr(b, loc, panelPtrs[1], {corrIdx}, {1});
-        Value corr = makeOp(b, loc, "load_bitcast_vec",
-                            {panelPtrs[1], corrAddr}, {i32Vec16Ty},
-                            {b.getNamedAttr("scalar_type",
-                                            TypeAttr::get(b.getI32Type())),
-                             b.getNamedAttr("width", b.getI64IntegerAttr(16))})
-                         ->getResult(0);
+        Value corr;
+        if (usesVnni) {
+          Value corrIdx = constIdx(b, loc, K * nr + 64 * v);
+          Value corrAddr = makeAddr(b, loc, panelPtrs[1], {corrIdx}, {1});
+          corr = makeOp(b, loc, "load_bitcast_vec",
+                        {panelPtrs[1], corrAddr}, {accumulator},
+                        {b.getNamedAttr("scalar_type",
+                                        TypeAttr::get(b.getI32Type())),
+                         b.getNamedAttr("width", b.getI64IntegerAttr(16))})
+                     ->getResult(0);
+        }
         for (int64_t m = 0; m < rows; ++m)
           accs[m * vectors + v] =
-              makeOp(b, loc, "acc_decl", {corr}, {i32Vec16Ty},
+              makeOp(b, loc, "acc_decl", corr ? ValueRange{corr} : ValueRange{},
+                     {accumulator},
                      {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
                   ->getResult(0);
       }
       Value c0 = constIdx(b, loc, 0), kBound = constIdx(b, loc, K),
-            c4 = constIdx(b, loc, 4);
+            step = constIdx(b, loc, kStep);
       OperationState kLoop(loc, "mojo_row.for_range");
-      kLoop.addOperands({c0, kBound, c4});
+      kLoop.addOperands({c0, kBound, step});
       Block &kBb = kLoop.addRegion()->emplaceBlock();
       Value kIv = kBb.addArgument(b.getIndexType(), loc);
       b.create(kLoop);
@@ -605,30 +618,50 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
 
       SmallVector<Value> bVecs(vectors);
       for (int64_t v = 0; v < vectors; ++v) {
-        Value vOff = constIdx(b, loc, 64 * v);
+        Value vOff = constIdx(b, loc, 16 * kStep * v);
         Value bAddr = makeAddr(b, loc, panelPtrs[1], {kIv, vOff}, {nr, 1});
-        bVecs[v] =
-            makeOp(b, loc, "load_vec", {panelPtrs[1], bAddr}, {s8Vec64Ty},
-                   {b.getNamedAttr("width", b.getI64IntegerAttr(64)),
-                    b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
-                ->getResult(0);
+        bVecs[v] = loadVector(panelPtrs[1], bAddr, rhsVector, 16 * kStep);
+        if (usesBf16Dot)
+          bVecs[v] = b.create<vector::ShapeCastOp>(
+              loc, VectorType::get({16, 2}, b.getBF16Type()), bVecs[v]);
       }
       for (int64_t m = 0; m < rows; ++m) {
         Value rCoord = addOffset(b, loc, rBase, m);
         Value aAddr = makeAddr(b, loc, panelPtrs[0], {rCoord, kIv},
                                views[0].panelStrides);
-        Value aVec =
-            makeOp(b, loc, "load_i32_xor", {panelPtrs[0], aAddr}, {u8Vec64Ty})
-                ->getResult(0);
+        Value aVec = usesBf16Dot
+                         ? loadVector(panelPtrs[0], aAddr,
+                                      VectorType::get({2}, b.getBF16Type()), 2)
+                         : makeOp(b, loc, "load_i32_xor", {panelPtrs[0], aAddr},
+                                  {u8Vec64Ty})->getResult(0);
         for (int64_t v = 0; v < vectors; ++v) {
           Value slot = accs[m * vectors + v];
           Value cur =
-              makeOp(b, loc, "acc_read", {slot}, {i32Vec16Ty})->getResult(0);
-          Value upd = makeOp(b, loc, "vnni_dot4", {cur, aVec, bVecs[v]},
-                             {i32Vec16Ty},
-                             {lhsStAttr, rhsPackAttr, rhsPanelWAttr,
-                              kExtentAttr, implNamedAttr})
-                          ->getResult(0);
+              makeOp(b, loc, "acc_read", {slot}, {accumulator})->getResult(0);
+          Value upd;
+          if (usesBf16Dot) {
+            auto n = b.getAffineDimExpr(0), k = b.getAffineDimExpr(1);
+            auto map = [&](ArrayRef<AffineExpr> axes) {
+              return AffineMapAttr::get(
+                  AffineMap::get(2, 0, axes, b.getContext()));
+            };
+            auto contraction = b.create<vector::ContractionOp>(
+                loc, accumulator, aVec, bVecs[v], cur,
+                b.getArrayAttr({map({k}), map({n, k}), map({n})}),
+                b.getArrayAttr({vector::IteratorTypeAttr::get(
+                                    b.getContext(), vector::IteratorType::parallel),
+                                vector::IteratorTypeAttr::get(
+                                    b.getContext(), vector::IteratorType::reduction)}));
+            contraction->setAttr(implNamedAttr.getName(), implAttr);
+            if (auto mode = dot.getAttr("denormal-fp-math"))
+              contraction->setAttr("denormal-fp-math", mode);
+            upd = contraction;
+          } else {
+            upd = makeOp(b, loc, "vnni_dot4", {cur, aVec, bVecs[v]},
+                         {accumulator},
+                         {lhsStAttr, rhsPackAttr, rhsPanelWAttr,
+                          kExtentAttr, implNamedAttr})->getResult(0);
+          }
           makeOp(b, loc, "acc_write", {slot, upd});
         }
       }
@@ -639,7 +672,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         for (int64_t v = 0; v < vectors; ++v) {
           Value cCoord = constIdx(b, loc, v * 16);
           Value accVal =
-              makeOp(b, loc, "acc_read", {accs[m * vectors + v]}, {i32Vec16Ty})
+              makeOp(b, loc, "acc_read", {accs[m * vectors + v]}, {accumulator})
                   ->getResult(0);
           Value epi = emitEpilogue(b, loc, accVal, cCoord, 16, epilogue,
                                    panelPtrs, views);
@@ -658,7 +691,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Block &fBb = fullIf.addRegion()->emplaceBlock();
       b.create(fullIf);
       b.setInsertionPointToEnd(&fBb);
-      emitVnniBody(mr, constIdx(b, loc, 0), &fBb);
+      emitPackedBody(mr, constIdx(b, loc, 0), &fBb);
       makeOp(b, loc, "end");
       b.setInsertionPointToEnd(&pfnBb);
     }
@@ -670,7 +703,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Block &rBb = rLoop.addRegion()->emplaceBlock();
     Value rIv = rBb.addArgument(b.getIndexType(), loc);
     b.create(rLoop);
-    emitVnniBody(1, rIv, &rBb);
+    emitPackedBody(1, rIv, &rBb);
     makeOp(b, loc, "end");
     b.setInsertionPointToEnd(&pfnBb);
     makeOp(b, loc, "panel_return", {}, {},

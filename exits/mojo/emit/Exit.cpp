@@ -60,6 +60,8 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
     if (options.getBoolean(feat).value_or(false))
       p.features.insert(feat.str());
   }
+  if (p.features.count("amx_bf16") || p.features.count("avx512_bf16"))
+    p.features.insert("native_bf16_dot");
   if (options.getBoolean("onednn_runtime").value_or(true))
     p.features.insert("onednn_runtime");
   auto caps = std::make_shared<intentdsl::cpu::RowMachine>();
@@ -117,12 +119,12 @@ void registerMatrixContracts(Unit &);
 void bind(Unit &u) {
   intentdsl::cpu::registerWeightExp(u);
   intentdsl::kir::registerDotSemantics(
-      u, "mojo", "bf16", "oneDNN BRGEMM; ATen CPU FlashAttentionKernel.cpp",
+      u, "mojo", "oneDNN BRGEMM / AVX-512 BF16; ATen CPU FlashAttentionKernel.cpp",
       "native",
       "oneDNN Data Types and Floating-point Math Mode; Intel SDM TDPBF16PS and "
       "VDPBF16PS: DAZ inputs, FTZ FP32 results independent of MXCSR. RVV BF16 "
       "extension vfwmaccbf16.vv: FP32 widening FMA, IEEE subnormals.",
-      "amx_bf16");
+      "native_bf16_dot");
   intentdsl::kir::registerDotSemantics(
       u, "mojo", "f16", "oneDNN data types; RISC-V V widening FMA", "source",
       "FP16 widened to FP32 for accumulation; RISC-V V §13 vector "

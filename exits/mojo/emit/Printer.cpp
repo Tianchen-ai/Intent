@@ -12,6 +12,8 @@ TerminalPrinter mojoTerminalPrinter() {
       "ieee", "preserve-sign", "positive-zero"};
   p.allowEnumStringAttr(MojoMatrixProgram::getOperationName(), "denormal-fp-math",
                         denormalModes);
+  p.allowEnumStringAttr(MojoBf16Dot::getOperationName(), "denormal-fp-math",
+                        denormalModes);
   for (StringRef arithOp :
        {arith::AddFOp::getOperationName(), arith::SubFOp::getOperationName(), arith::MulFOp::getOperationName(), arith::DivFOp::getOperationName(), arith::NegFOp::getOperationName(),
         arith::MaximumFOp::getOperationName(), arith::MinimumFOp::getOperationName(), arith::MaxNumFOp::getOperationName(), arith::MinNumFOp::getOperationName(),

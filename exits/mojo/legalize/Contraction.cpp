@@ -178,6 +178,46 @@ DenseI64ArrayAttr contiguousRows(vector::TransferReadOp read, int64_t width) {
   return strides;
 }
 
+struct Bf16PairDot : OpRewritePattern<vector::ContractionOp> {
+  Bf16PairDot(MLIRContext *ctx, const TargetProfile &profile)
+      : OpRewritePattern(ctx, 2), profile(profile) {}
+
+  LogicalResult matchAndRewrite(vector::ContractionOp op,
+                                PatternRewriter &rw) const override {
+    auto engine = op->getAttrOfType<StringAttr>("ci.implementation");
+    auto packed = op.getRhs().getDefiningOp<vector::ShapeCastOp>();
+    auto f32 = VectorType::get({16}, rw.getF32Type());
+    auto bf16 = rw.getBF16Type();
+    auto n = rw.getAffineDimExpr(0), k = rw.getAffineDimExpr(1);
+    auto map = [&](ArrayRef<AffineExpr> axes) {
+      return AffineMap::get(2, 0, axes, getContext());
+    };
+    if (!engine || engine != "exits/mojo::avx512-bf16-dot" ||
+        !packed || packed.getSource().getType() != VectorType::get({32}, bf16) ||
+        packed.getType() != VectorType::get({16, 2}, bf16) ||
+        op.getLhs().getType() != VectorType::get({2}, bf16) ||
+        op.getAcc().getType() != f32 || op.getResult().getType() != f32 ||
+        op.getKind() != vector::CombiningKind::ADD ||
+        !llvm::equal(op.getIndexingMapsArray(),
+                     ArrayRef<AffineMap>{map({k}), map({n, k}), map({n})}) ||
+        op.getIteratorTypesArray() != SmallVector<vector::IteratorType>{
+            vector::IteratorType::parallel, vector::IteratorType::reduction} ||
+        !intentdsl::kir::permitsBf16Dot(op))
+      return failure();
+    if (auto error = profile.checkImplementation(engine.getValue()))
+      return rw.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    auto mode = op->getAttr("denormal-fp-math");
+    auto dot = rw.replaceOpWithNewOp<MojoBf16Dot>(
+        op, f32, op.getAcc(), op.getLhs(), packed.getSource());
+    dot->setAttr("ci.implementation", engine);
+    if (mode)
+      dot->setAttr("denormal-fp-math", mode);
+    return success();
+  }
+
+  const TargetProfile &profile;
+};
+
 struct FoldGemm : OpRewritePattern<vector::ContractionOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -574,5 +614,16 @@ void registerContractionPatterns(Unit &unit) {
         r.insert<RowMojoDialect, arith::ArithDialect, vector::VectorDialect>();
       };
   unit.patterns.push_back({std::move(scorePanelBrgemmPattern), COMPILERINFRA_SOURCE});
+  PatternContribution pairDot;
+  pairDot.name = "avx512-bf16-pair-dot";
+  pairDot.at = "mojo@realized";
+  pairDot.kind = PatternKind::Rewrite;
+  pairDot.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
+        patterns.add<Bf16PairDot>(patterns.getContext(), profile);
+      };
+  pairDot.dependentDialects =
+      [](DialectRegistry &r) { r.insert<RowMojoDialect, vector::VectorDialect>(); };
+  unit.patterns.push_back({std::move(pairDot), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

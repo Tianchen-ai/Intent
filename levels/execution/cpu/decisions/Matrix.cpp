@@ -135,6 +135,11 @@ static llvm::Error checkContractPreconditions(Operation &region,
         "VNNI dot4 requires K>0, K%4==0, N%tile_n==0, unit LHS K stride, and "
         "direct i32 accumulation");
   bool isBrgemm = impl.brgemm;
+  if (!isBrgemm && packCode == 4 &&
+      (g->k <= 0 || g->n % impl.cols ||
+       !cast<MemRefType>(dot.getOperand(1).getType()).getElementType().isBF16()))
+    return llvm::createStringError(
+        "native packed SIMD requires BF16 inputs, K > 0 and complete column tiles");
   if (isBrgemm && g->k <= 0)
     return llvm::createStringError(
         "oneDNN BRGeMM microkernel requires positive reduction extent K > 0");

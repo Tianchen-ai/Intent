@@ -96,6 +96,12 @@ def MojoVnniDot4 : RowInst<"vnni_dot4", [Pure]> {
                      I64Attr:$k_extent);
   let results=(outs AnyFixedVectorOfNonZeroRank:$result);
 }
+def MojoBf16Dot : RowInst<"bf16_dot", [Pure]> {
+  let arguments=(ins AnyFixedVectorOfNonZeroRank:$acc,
+                     AnyFixedVectorOfNonZeroRank:$lhs,
+                     AnyFixedVectorOfNonZeroRank:$rhs);
+  let results=(outs AnyFixedVectorOfNonZeroRank:$result);
+}
 def MojoPtrOffset : RowInst<"ptr_offset"> {
   let arguments=(ins AnyType:$ptr, Index:$offset);
   let results=(outs Index:$shifted);
