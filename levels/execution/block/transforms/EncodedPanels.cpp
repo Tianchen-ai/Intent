@@ -1,6 +1,6 @@
 #include "intentdsl/levels/algorithm/kir/ir/PanelMap.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
-#include "MatrixTransfers.h"
+#include "MatrixEpilogue.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
 
 namespace intentdsl::block {
@@ -1236,7 +1236,7 @@ struct Panel {
       result.getDefiningOp()->setAttr(t.symbol("pipeline_stages"), stages);
     return result;
   }
-  void place(const MatrixTarget &caps) {
+  LogicalResult place(const MatrixTarget &caps) {
     bool encoded = p.dot.hasAttr("block.encoded_panel");
     bool records = p.dot.getName().stripDialect() == "q4k_dot";
     bool isQuant = p.dot.getName().stripDialect() == "quant_contract";
@@ -1261,43 +1261,14 @@ struct Panel {
       if (!acc)
         acc = scaled();
     }
-    IRMapping map;
-    map.map(p.fold.getResult(0), acc);
-    for (auto &op : p.domain.getRegion(0).front()) {
-      auto code = op.getName().stripDialect();
-      if (code == "add_columns") {
-        auto view = op.getOperand(1), old = map.lookup(op.getOperand(0));
-        auto bias = t.read(view, t.address(view, is1D ? row : col, {0}),
-                           is1D ? validRow : validCol);
-        map.map(op.getResult(0), b.create<arith::AddFOp>(
-                                     loc, old, t.like(bias, old.getType(), 1)));
-      } else if (code == "convert_matrix") {
-        auto v = map.lookup(op.getOperand(0));
-        Type to = t.elem(op.getResult(0).getType());
-        map.map(op.getResult(0),
-                t.elem(v.getType()) == to
-                    ? v
-                    : castTo(to.isInteger(32) ? "arith.fptosi" : "arith.truncf",
-                             v, to));
-      } else if (code == "publish_matrix") {
-        auto y = op.getOperand(0), value = map.lookup(op.getOperand(1));
-        SmallVector<Value, 3> batches;
-        if (hasWindow)
-          batches.assign({batch, chunk, head});
-        if (!is1D && writeMatrixTile(t, p, caps, y, value, batches))
-          continue;
-        auto ptr = is1D      ? t.address(y, row, {0})
-                   : hasWindow ? t.address(y, {batch, chunk, head, row, col},
-                                           {-1, -1, -1, 0, 1})
-                               : t.address(y, {row, col}, {0, 1});
-        t.write(y, ptr, value,
-                is1D ? validRow : pairMask(validRow, validCol));
-      }
-    }
+    MatrixOutput output{row, is1D ? Value() : col, validRow, validCol};
+    if (hasWindow)
+      output.prefix.assign({batch, chunk, head});
+    return lowerMatrixEpilogue(t, p, caps, acc, output);
   }
 };
 } // namespace
-void placeEncodedTiles(Tiles &t, MatrixAccess &access, const MatrixTarget &caps) {
-  Panel(t, access).place(caps);
+LogicalResult placeEncodedTiles(Tiles &t, MatrixAccess &access, const MatrixTarget &caps) {
+  return Panel(t, access).place(caps);
 }
 } // namespace intentdsl::block

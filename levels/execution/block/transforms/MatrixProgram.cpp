@@ -1,4 +1,4 @@
-#include "MatrixTransfers.h"
+#include "MatrixEpilogue.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
@@ -17,11 +17,11 @@
 namespace intentdsl::block {
 using namespace mlir;
 
-void placeEncodedTiles(Tiles &, MatrixAccess &, const MatrixTarget &);
+LogicalResult placeEncodedTiles(Tiles &, MatrixAccess &, const MatrixTarget &);
 namespace {
 // Lower the chosen panel loop with a loop-carried accumulator. The pointers
 // for both transposed and contiguous operands use their verified ABI strides.
-void matrixTiles(Tiles &t, MatrixAccess &p, const MatrixTarget &caps,
+LogicalResult matrixTiles(Tiles &t, MatrixAccess &p, const MatrixTarget &caps,
                  Value splitWorkspace = {}) {
   auto &b = t.b;
   auto loc = t.loc;
@@ -203,58 +203,17 @@ void matrixTiles(Tiles &t, MatrixAccess &p, const MatrixTarget &caps,
   }
   b.create<scf::YieldOp>(loc, acc);
   b.setInsertionPointAfter(loop);
-  IRMapping map;
-  map.map(p.fold.getResult(0), loop.getResult(0));
-  for (auto &op : p.domain.getRegion(0).front()) {
-    auto name = op.getName().stripDialect();
-    if (name == "add_columns") {
-      auto bias = op.getOperand(1), v = map.lookup(op.getOperand(0));
-      auto lane = t.read(bias, t.address(bias, col, {0}), validCol);
-      Value values = t.like(lane, v.getType(), 1);
-      Value added = getElementTypeOrSelf(v.getType()).isInteger(32)
-                        ? Value(b.create<arith::AddIOp>(loc, v, values))
-                        : Value(b.create<arith::AddFOp>(loc, v, values));
-      map.map(op.getResult(0), added);
-    } else if (name == "convert_matrix") {
-      Value v = map.lookup(op.getOperand(0));
-      auto to = mt.clone(getElementTypeOrSelf(op.getResult(0).getType()));
-      if (v.getType() != to) {
-        auto from = getElementTypeOrSelf(v.getType());
-        if (from.isInteger(32))
-          v = b.create<arith::SIToFPOp>(loc, to, v);
-        else if (to.getElementType().isInteger(32))
-          v = b.create<arith::FPToSIOp>(loc, to, v);
-        else if (from.getIntOrFloatBitWidth() < to.getElementTypeBitWidth())
-          v = b.create<arith::ExtFOp>(loc, to, v);
-        else {
-          if (from.getIntOrFloatBitWidth() == to.getElementTypeBitWidth())
-            v = b.create<arith::ExtFOp>(loc, mt.clone(b.getF32Type()), v);
-          v = b.create<arith::TruncFOp>(loc, to, v);
-        }
-      }
-      map.map(op.getResult(0), v);
-    } else if (name == "publish_matrix") {
-      auto y = op.getOperand(0), v = map.lookup(op.getOperand(1));
-      SmallVector<Value, 1> batches;
-      if (!segmented && !isRouted && p.rank(y) == 3)
-        batches.push_back(gp);
-      if (!segmented && !isRouted && writeMatrixTile(t, p, caps, y, v, batches))
-        continue;
-      Value addr;
-      if (isRouted) {
-        Value a = b.create<arith::DivUIOp>(loc, dst, multiplicity),
-              r = b.create<arith::RemUIOp>(loc, dst, multiplicity);
-        addr = t.address(y, {a, r, col}, {0, 0, 1});
-      } else if (p.rank(y) == 3)
-        addr = t.address(y, {gp, dst, col}, {-1, 0, 1});
-      else
-        addr = t.address(y, {dst, col}, {0, 1});
-      bool fullOutput = splitWorkspace && m % bm == 0 && n % bn == 0;
-      t.write(y, addr, v, fullOutput ? Value() : mask(validRow, validCol, bm, bn));
-    }
-  }
+
+  MatrixOutput output{dst, col, validRow, validCol};
+  if (!isRouted && p.rank(p.domain.getOperand(0)) == 3)
+    output.prefix.push_back(gp);
+  output.routeWidth = multiplicity;
+  output.directTransfer = !segmented && !isRouted;
+  output.fullTile = splitWorkspace && m % bm == 0 && n % bn == 0;
+  auto result = lowerMatrixEpilogue(t, p, caps, loop.getResult(0), output);
   if (active)
     b.setInsertionPointAfter(active);
+  return result;
 }
 
 Value buildLaneShift(OpBuilder &b, Location loc, Tiles &t, Value subLane,
@@ -389,7 +348,7 @@ Value decodeGroupedRhsValues(OpBuilder &b, Location loc, Tiles &t, Value wCode,
   return dstElem.isF32() ? prod : castTo("arith.truncf", prod, dstElem);
 }
 
-void splitGroupedRhsProgram(func::FuncOp fn, intentdsl::block::MatrixAccess &p,
+LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
                             const MatrixTarget &caps) {
   const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
   assert(spec &&
@@ -681,7 +640,12 @@ void splitGroupedRhsProgram(func::FuncOp fn, intentdsl::block::MatrixAccess &p,
           fb.getNamedAttr("ci.implementation", fb.getStringAttr(caps.libraryGemmImpl)));
     tiles.op("library_gemm", {lhsArg, mainWs, outArg}, {}, implAttrs);
   } else {
-    matrixTiles(tiles, p, caps, mainWs);
+    if (failed(matrixTiles(tiles, p, caps, mainWs))) {
+      tiles.program->erase();
+      fn.eraseArgument(mainWsSlot);
+      dqFn.erase();
+      return failure();
+    }
   }
   tiles.op("end");
 
@@ -711,6 +675,7 @@ void splitGroupedRhsProgram(func::FuncOp fn, intentdsl::block::MatrixAccess &p,
   llvm::raw_string_ostream(preStr) << llvm::json::Value(std::move(preObj));
   fn->setAttr("block.pre_stage", fb.getStringAttr(preStr));
   fn->setAttr("block.split_dequant", fb.getUnitAttr());
+  return success();
 }
 
 void bindPackedViews(MatrixAccess &p, const MatrixTarget &caps) {
@@ -746,16 +711,20 @@ struct PlaceMatrix : OpRewritePattern<iblock::MatrixDomain> {
     auto fn = op->getParentOfType<func::FuncOp>();
     MatrixAccess access(fn);
     if (op->hasAttr("block.split_dequant")) {
-      splitGroupedRhsProgram(fn, access, caps);
+      if (failed(splitGroupedRhsProgram(fn, access, caps)))
+        return failure();
     } else {
       bindPackedViews(access, caps);
       Tiles tiles(fn, "matrix", "");
       tiles.blockFragments = true;
       tiles.sourceDot = &access.dot;
-      if (isa<iblock::MatrixContract, iblock::MatrixSparseMatrix>(access.dot))
-        matrixTiles(tiles, access, caps);
-      else
-        placeEncodedTiles(tiles, access, caps);
+      auto result = isa<iblock::MatrixContract, iblock::MatrixSparseMatrix>(access.dot)
+                        ? matrixTiles(tiles, access, caps)
+                        : placeEncodedTiles(tiles, access, caps);
+      if (failed(result)) {
+        rewriter.eraseOp(tiles.program);
+        return failure();
+      }
       tiles.b.create<iblock::end>(tiles.loc);
     }
     if (caps.globalTransfer == MatrixTarget::GlobalTransfer::Descriptor)
