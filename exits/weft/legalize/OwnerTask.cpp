@@ -44,6 +44,7 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
 using intentdsl::wefthost::formatWeftType;
+using intentdsl::wefthost::TaskSource;
 
 
 LogicalResult bindWeftMemberStores(Operation &task, bool rvv, bool assign) {
@@ -478,7 +479,8 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
   Operation *tk = makeOp(
       b, loc, "task_kernel", {}, {},
       {b.getNamedAttr("sym_name", b.getStringAttr("owner_task")),
-       b.getNamedAttr("source", b.getStringAttr("independent ordered owners")),
+       b.getNamedAttr("source_kind", b.getI32IntegerAttr(
+                                        static_cast<int32_t>(TaskSource::OrderedOwners))),
        b.getNamedAttr("view_types", b.getArrayAttr(viewTypes)),
        b.getNamedAttr("arg_access", b.getArrayAttr(argAccess)),
        b.getNamedAttr("arg_aliases", b.getDenseI64ArrayAttr(argAliases)),

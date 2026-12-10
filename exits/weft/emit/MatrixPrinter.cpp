@@ -197,35 +197,22 @@ TerminalPrinter weftTerminalPrinter() {
         if (at == PrintPoint::BeginBlock) {
           auto bArgs = view.blockArguments();
           auto vTypes = view.attrOfType<ArrayAttr>("view_types");
-          auto writes = view.attrOfType<ArrayAttr>("arg_writes");
           auto accessModes = view.attrOfType<ArrayAttr>("arg_access");
           auto aliasModes = view.attrOfType<DenseI64ArrayAttr>("arg_aliases");
           auto shapeSymsAttr = view.attrOfType<ArrayAttr>("shape_symbols");
           auto strided = view.attrOfType<DenseI64ArrayAttr>("strided_slots");
           SmallVector<std::string> names, effects, aliases, params,
               stridedNames, symLiterals, symNames;
-          if (shapeSymsAttr) {
-            for (Attribute a : shapeSymsAttr) {
-              std::string s = cast<FlatSymbolRefAttr>(a).getValue().str();
-              symNames.push_back(s);
-              symLiterals.push_back("\"" + s + "\"");
-            }
-          } else {
-            symNames = {"R", "C"};
-            symLiterals = {"\"R\"", "\"C\""};
+          for (Attribute a : shapeSymsAttr) {
+            std::string s = cast<FlatSymbolRefAttr>(a).getValue().str();
+            symNames.push_back(s);
+            symLiterals.push_back("\"" + s + "\"");
           }
           for (size_t i = 0; i < vTypes.size(); ++i) {
             std::string aName = "a" + std::to_string(i);
             names.push_back("\"" + aName + "\"");
-            if (accessModes) {
-              effects.push_back("\"" + cast<StringAttr>(accessModes[i]).str() +
-                                "\"");
-            } else {
-              effects.push_back(cast<BoolAttr>(writes[i]).getValue()
-                                    ? "\"write\""
-                                    : "\"read\"");
-            }
-            aliases.push_back(aliasModes ? std::to_string(aliasModes[i]) : "0");
+            effects.push_back("\"" + cast<StringAttr>(accessModes[i]).str() + "\"");
+            aliases.push_back(std::to_string(aliasModes[i]));
             Type vt = cast<TypeAttr>(vTypes[i]).getValue();
             params.push_back(irId(bArgs[i]) + ":" + formatWeftType(vt));
           }
@@ -234,10 +221,12 @@ TerminalPrinter weftTerminalPrinter() {
 
           StringRef symName =
               view.attrOfType<FlatSymbolRefAttr>("sym").getValue();
+          auto source = static_cast<intentdsl::wefthost::TaskSource>(
+              view.attrOfType<IntegerAttr>("source_kind").getInt());
           StringRef srcDesc =
-              symName == "matrix_panel" ? "CPU output panel"
-              : symName == "row_task"   ? "CPU row interval"
-                                        : "independent ordered owners";
+              source == intentdsl::wefthost::TaskSource::MatrixPanel
+                  ? "CPU output panel"
+                  : "independent ordered owners";
           c.line("\"weft_kernel.kernel\"() <{sym_name=\"" + symName.str() +
                  "\",source=\"" + srcDesc.str() + "\",arg_names=[" +
                  llvm::join(names, ",") + "],arg_access=[" +
@@ -631,14 +620,17 @@ TerminalPrinter weftTerminalPrinter() {
              });
 
   auto ptrIdxMaskTypes =
-      [](StringRef vTy) -> std::pair<std::string, std::string> {
-    if (vTy.starts_with("!weft_kernel.value<")) {
-      auto comma = vTy.find(',');
-      if (comma != StringRef::npos) {
-        StringRef rest = vTy.substr(comma);
-        return {("!weft_kernel.value<si64" + rest).str(),
-                ("!weft_kernel.value<i1" + rest).str()};
-      }
+      [](Type type) -> std::pair<std::string, std::string> {
+    using intentdsl::wefthost::WeftTypeKind;
+    auto value = dyn_cast<WeftType>(type);
+    if (value && value.getKind() == WeftTypeKind::Value &&
+        !value.getDims().empty()) {
+      auto *ctx = type.getContext();
+      auto withElement = [&](unsigned bits) {
+        return formatWeftType(WeftType::getValue(
+            ctx, IntegerType::get(ctx, bits), value.getDims(), value.getAxes()));
+      };
+      return {withElement(64), withElement(1)};
     }
     return {"si64", "i1"};
   };
@@ -648,7 +640,7 @@ TerminalPrinter weftTerminalPrinter() {
                                PrintContext &c) -> llvm::Error {
                std::string pTy = formatWeftType(view.operandType(0));
                std::string vTy = formatWeftType(view.resultType(0));
-               auto [offTy, mskTy] = ptrIdxMaskTypes(vTy);
+               auto [offTy, mskTy] = ptrIdxMaskTypes(view.resultType(0));
                c.line(irId(view.result(0)) + "=\"weft_kernel.pointer_load\"(" +
                       irId(view.operand(0)) + "," + irId(view.operand(1)) +
                       "," + irId(view.operand(2)) + "," +
@@ -662,7 +654,7 @@ TerminalPrinter weftTerminalPrinter() {
                                PrintContext &c) -> llvm::Error {
                std::string pTy = formatWeftType(view.operandType(0));
                std::string vTy = formatWeftType(view.operandType(3));
-               auto [offTy, mskTy] = ptrIdxMaskTypes(vTy);
+               auto [offTy, mskTy] = ptrIdxMaskTypes(view.operandType(3));
                c.line("\"weft_kernel.pointer_store\"(" + irId(view.operand(0)) +
                       "," + irId(view.operand(1)) + "," +
                       irId(view.operand(2)) + "," + irId(view.operand(3)) +

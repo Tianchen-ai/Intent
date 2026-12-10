@@ -40,11 +40,11 @@ def EndOp : Op<WeftHost_Dialect, "end", [Pure, ReturnLike, Terminator]> {}
 
 def TaskKernelOp : Op<WeftHost_Dialect, "task_kernel", [IsolatedFromAbove]> {
   let arguments = (ins FlatSymbolRefAttr:$sym,
+                       I32Attr:$source_kind,
                        ArrayAttr:$view_types,
-                       OptionalAttr<ArrayAttr>:$arg_writes,
-                       OptionalAttr<ArrayAttr>:$arg_access,
-                       OptionalAttr<DenseI64ArrayAttr>:$arg_aliases,
-                       OptionalAttr<ArrayAttr>:$shape_symbols,
+                       ArrayAttr:$arg_access,
+                       DenseI64ArrayAttr:$arg_aliases,
+                       ArrayAttr:$shape_symbols,
                        DenseI64ArrayAttr:$strided_slots);
   let regions = (region AnyRegion:$body);
 }

@@ -24,6 +24,8 @@
 
 namespace intentdsl::wefthost {
 
+enum class TaskSource : int32_t { MatrixPanel, OrderedOwners };
+
 enum class WeftTypeKind : uint8_t {
   Value = 0,
   View = 1,
@@ -462,8 +464,6 @@ makeTypedWeftTaskOp(mlir::OpBuilder &b, mlir::Location loc,
   if (name == "task_kernel") {
     for (const auto &na : attrs) {
       llvm::StringRef k = na.getName().strref();
-      if (k == "source")
-        continue;
       if (k == "sym_name" || k == "sym") {
         if (auto sa = llvm::dyn_cast<mlir::StringAttr>(na.getValue()))
           outAttrs.push_back(

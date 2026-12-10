@@ -27,6 +27,7 @@ using intentdsl::wefthost::formatWeftAbiDtype;
 using intentdsl::wefthost::formatWeftCarrier;
 using intentdsl::wefthost::makeWeftConstAttr;
 using intentdsl::wefthost::parseWeftScalar;
+using intentdsl::wefthost::TaskSource;
 using intentdsl::wefthost::WeftType;
 using intentdsl::wefthost::WeftTypeKind;
 
@@ -517,8 +518,19 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   OperationState tkState(loc, "weft_host.task_kernel");
   tkState.addAttribute("sym", FlatSymbolRefAttr::get(ctx, "matrix_panel"));
+  tkState.addAttribute(
+      "source_kind",
+      b.getI32IntegerAttr(static_cast<int32_t>(TaskSource::MatrixPanel)));
   tkState.addAttribute("view_types", b.getArrayAttr(viewTypes));
-  tkState.addAttribute("arg_writes", b.getArrayAttr(argWrites));
+  SmallVector<Attribute> access;
+  for (Attribute writes : argWrites)
+    access.push_back(b.getStringAttr(cast<BoolAttr>(writes).getValue()
+                                         ? "write" : "read"));
+  tkState.addAttribute("arg_access", b.getArrayAttr(access));
+  tkState.addAttribute("arg_aliases",
+                       b.getDenseI64ArrayAttr(SmallVector<int64_t>(slots.size(), 0)));
+  tkState.addAttribute("shape_symbols", b.getArrayAttr({
+      FlatSymbolRefAttr::get(ctx, "R"), FlatSymbolRefAttr::get(ctx, "C")}));
   tkState.addAttribute("strided_slots", b.getDenseI64ArrayAttr(stridedSlots));
   Block &tkBb = tkState.addRegion()->emplaceBlock();
   SmallVector<Value> viewArgs;
