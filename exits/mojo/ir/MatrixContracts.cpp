@@ -235,6 +235,8 @@ void registerMatrixContracts(Unit &u) {
     if (pack)
       c.dependencies = {"onednn"};
     c.layout = pack ? "dense BF16 planes to VNNI row pairs" : "contiguous floating-point view";
+    c.effects = pack ? "allocates and fills a packed value table"
+                     : "reads values and initializes the host invocation bindings";
     c.numerical = pack ? "bit-preserving BF16 copy" : "IEEE exponent field classification";
     c.estimator = u.qualify("brgemm-tile");
     c.costParameters = {"vector_bits", "workers"};
@@ -286,7 +288,7 @@ void registerMatrixContracts(Unit &u) {
     t.shape.minOperands = t.shape.maxOperands = 0;
     t.shape.minResults = t.shape.maxResults = 0;
     t.effects = pack ? EffectMask::Allocate | EffectMask::ReadWrite
-                     : EffectMask::Read;
+                     : EffectMask::ReadWrite;
     c.typed = std::move(t);
     populateTypedContractSummaries(c);
     add(std::move(c));

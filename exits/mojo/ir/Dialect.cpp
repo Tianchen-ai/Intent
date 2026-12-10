@@ -674,6 +674,8 @@ void MojoPackValueTable::getEffects(EffectList &effects) {
 
 void MojoCheckValueTable::getEffects(EffectList &effects) {
   effects.emplace_back(MemoryEffects::Read::get());
+  // Bind the borrowed view and the finite flag used by the host invocation.
+  effects.emplace_back(MemoryEffects::Write::get());
 }
 
 LogicalResult MojoHostBrgemmCtxSwitch::verify() {
