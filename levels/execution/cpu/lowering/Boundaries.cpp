@@ -2,7 +2,6 @@
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
-#include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
@@ -21,7 +20,7 @@ using namespace compilerinfra;
 using namespace mlir;
 namespace intentdsl::cpu {
 void addOwnerCanonicalizePass(OpPassManager &);
-void addRowToOwnerPass(OpPassManager &, const TargetProfile &);
+void materializeMemberProjection(OpPassManager &, const TargetProfile &);
 void addTaskInvariantValuesPass(OpPassManager &, const TargetProfile &);
 void addGuardedReplayRanges(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
@@ -380,7 +379,8 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
           signalPassFailure();
         return;
       }
-      if (intentdsl::kir::orderedOwners(fn))
+      if (intentdsl::kir::orderedOwners(fn) &&
+          !fn.front().front().hasAttr("kir.member_projection"))
         simplifyNonemptyMass(fn.front().front());
       return;
     }
@@ -643,7 +643,7 @@ void bind(Unit &u) {
               pm.addPass(std::make_unique<Construct>(
                   phase == "tasked", p.services.get<intentdsl::CallFacts>()));
               if (phase == "formed")
-                intentdsl::cpu::addRowToOwnerPass(pm, p);
+                intentdsl::cpu::materializeMemberProjection(pm, p);
             } else if (phase == "vectorized") {
               auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
               if (!machine || !machine->legalizeScalars)

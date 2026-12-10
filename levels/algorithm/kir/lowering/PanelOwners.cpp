@@ -4353,6 +4353,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       auto &root = fn.front().front();
       if (root.getName().stripDialect() != "owner_space" ||
+          root.hasAttr("kir.member_projection") ||
           !llvm::any_of(fn.getArgumentTypes(),
                         [](Type t) { return t.isIndex(); }))
         continue;

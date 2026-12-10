@@ -2,7 +2,6 @@
 #include "BoundExtent.h"
 #include "OwnerAssembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
-#include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -106,7 +105,6 @@ bool isIV(Value v, Value iv) {
 
 struct RowProjection {
   func::FuncOp fn;
-  StringRef dialect;
   llvm::json::Array &abi;
   BlockArgument domain;
   unsigned ownerAxis;
@@ -129,62 +127,52 @@ struct RowProjection {
   Operation *emit(Operation *src, StringRef name, ValueRange args,
                   TypeRange types, ArrayRef<NamedAttribute> attrs = {}) {
     Location loc = src->getLoc();
-    if (dialect == "block") {
-      auto create = [&]<typename Op>() {
-        return b.create<Op>(loc, types, args, attrs).getOperation();
-      };
-      if (name == "read")
-        return create.template operator()<MemberRead>();
-      if (name == "write")
-        return create.template operator()<MemberWrite>();
-      if (name == "read_owner")
-        return create.template operator()<OwnerRead>();
-      if (name == "write_owner")
-        return create.template operator()<OwnerWrite>();
-      if (name == "sum")
-        return create.template operator()<MemberSum>();
-      if (name == "max_num")
-        return create.template operator()<MemberMaxNum>();
-      if (name == "scan_sum")
-        return create.template operator()<MemberScan>();
-      if (name == "column_sum")
-        return create.template operator()<MemberColumnSum>();
-      if (name == "prefix_scatter")
-        return create.template operator()<MemberCompact>();
-      if (name == "write_offsets")
-        return create.template operator()<MemberOffsets>();
-      if (name == "ordinal")
-        return create.template operator()<MemberOrdinal>();
-      if (name == "member_index")
-        return create.template operator()<MemberIndex>();
-      if (name == "uniform")
-        return create.template operator()<MemberUniform>();
-      if (name == "welford")
-        return create.template operator()<MemberMoments>();
-      if (name == "field")
-        return create.template operator()<MomentField>();
-      if (name == "end")
-        return b.create<OwnerEnd>(loc);
-      StringRef opcode = llvm::StringSwitch<StringRef>(name)
-                             .Case("div", "fdiv")
-                             .Case("and", "bit_and")
-                             .Case("xor", "bit_xor")
-                             .Default(name);
-      auto map = b.create<Map>(loc, types.front(), args, opcode);
-      map->setAttr("kir.member_projection", b.getUnitAttr());
-      return map;
-    }
-    OperationState st(loc, ("cpu." + name).str());
-    st.addOperands(args);
-    st.addTypes(types);
-    st.addAttributes(attrs);
-    return b.create(st);
+    auto create = [&]<typename Op>() {
+      return b.create<Op>(loc, types, args, attrs).getOperation();
+    };
+    if (name == "read")
+      return create.template operator()<MemberRead>();
+    if (name == "write")
+      return create.template operator()<MemberWrite>();
+    if (name == "read_owner")
+      return create.template operator()<OwnerRead>();
+    if (name == "write_owner")
+      return create.template operator()<OwnerWrite>();
+    if (name == "sum")
+      return create.template operator()<MemberSum>();
+    if (name == "max_num")
+      return create.template operator()<MemberMaxNum>();
+    if (name == "scan_sum")
+      return create.template operator()<MemberScan>();
+    if (name == "column_sum")
+      return create.template operator()<MemberColumnSum>();
+    if (name == "prefix_scatter")
+      return create.template operator()<MemberCompact>();
+    if (name == "write_offsets")
+      return create.template operator()<MemberOffsets>();
+    if (name == "ordinal")
+      return create.template operator()<MemberOrdinal>();
+    if (name == "member_index")
+      return create.template operator()<MemberIndex>();
+    if (name == "uniform")
+      return create.template operator()<MemberUniform>();
+    if (name == "welford")
+      return create.template operator()<MemberMoments>();
+    if (name == "field")
+      return create.template operator()<MomentField>();
+    if (name == "end")
+      return b.create<OwnerEnd>(loc);
+    StringRef opcode = llvm::StringSwitch<StringRef>(name)
+                           .Case("div", "fdiv")
+                           .Case("and", "bit_and")
+                           .Case("xor", "bit_xor")
+                           .Default(name);
+    auto map = b.create<Map>(loc, types.front(), args, opcode);
+    map->setAttr("kir.member_projection", b.getUnitAttr());
+    return map;
   }
   Value constant(Operation *src, Type type, TypedAttr value) {
-    if (dialect == "block")
-      return b.create<arith::ConstantOp>(src->getLoc(), type, value);
-    return emit(src, "constant", {}, TypeRange{type},
-                {b.getNamedAttr("value", value)})->getResult(0);
+    return b.create<arith::ConstantOp>(src->getLoc(), type, value);
   }
   void reassociate(Operation *r) {
     r->setAttr("fastmath", arith::FastMathFlagsAttr::get(
@@ -448,7 +436,7 @@ struct RowProjection {
           fn.setArgAttr(i, "kir.owner_projection", b.getUnitAttr());
         else {
           for (auto &use : a.getUses())
-            if (isa<MemberRead>(use.getOwner()) || is(use.getOwner(), "cpu.read"))
+            if (isa<MemberRead>(use.getOwner()))
               use.getOwner()->insertOperands(1, row);
         }
       }
@@ -815,31 +803,18 @@ bool lowerRows(func::FuncOp fn, StringRef dialect, bool binary64Rows) {
                getElementTypeOrSelf(op.getResult(0)).isF32();
       }))
     return false;
-  Operation *target;
-  bool singleton = dialect == "block" && cast<MemRefType>(domain.getType()).getRank() == 1;
-  if (dialect == "block") {
-    SmallVector<Value> views;
-    SmallVector<int64_t> axes;
-    if (!singleton) {
-      views.push_back(domain);
-      // bindViews projects a transposed logical owner onto physical axis zero.
-      axes.push_back(0);
-    }
-    auto owner = b.create<OrderedOwnerSpace>(fn.getLoc(), views, axes);
-    owner->setAttr("kir.member_projection", b.getUnitAttr());
-    target = owner;
-  } else {
-    OperationState state(fn.getLoc(), "cpu.parallel");
-    state.addOperands(domain);
-    state.addRegion();
-    target = b.create(state);
-  }
-  auto &bb = target->getRegion(0).emplaceBlock();
+  bool singleton = cast<MemRefType>(domain.getType()).getRank() == 1;
+  // bindViews projects a transposed logical owner onto physical axis zero.
+  auto target = b.create<OrderedOwnerSpace>(
+      fn.getLoc(), singleton ? ValueRange{} : ValueRange{domain},
+      singleton ? ArrayRef<int64_t>{} : ArrayRef<int64_t>{0});
+  target->setAttr("kir.member_projection", b.getUnitAttr());
+  auto &bb = target.getBody().emplaceBlock();
   b.setInsertionPointToStart(&bb);
   Value row = singleton
                   ? Value(b.create<arith::ConstantIndexOp>(fn.getLoc(), 0))
                   : bb.addArgument(b.getIndexType(), fn.getLoc());
-  RowProjection p{fn, dialect, args, domain, axis, iv, row, b};
+  RowProjection p{fn, args, domain, axis, iv, row, b};
   p.binary64Rows = binary64Rows;
   bool ok = p.compact(effects) || p.offsets(effects);
   if (!ok) {
@@ -853,19 +828,22 @@ bool lowerRows(func::FuncOp fn, StringRef dialect, bool binary64Rows) {
     if (p.desc(a).getString("direction") == "Out" && !p.written.contains(a))
       return false;
   p.emit(src->getTerminator(), "end", {}, {});
+  if (singleton && dialect == "cpu" && !bb.getOps<MemberColumnSum>().empty()) {
+    row.replaceAllUsesWith(bb.addArgument(b.getIndexType(), fn.getLoc()));
+    row.getDefiningOp()->erase();
+    target.getViewsMutable().assign(domain);
+    target.setAxesAttr(b.getDenseI64ArrayAttr({0}));
+  }
   if (!p.bindViews())
     return false;
-  while (fn.front().getTerminator()->getPrevNode() != target)
+  while (fn.front().getTerminator()->getPrevNode() != target.getOperation())
     fn.front().getTerminator()->getPrevNode()->erase();
   fn->removeAttr("kir.structured");
   fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(domain.getArgNumber()));
   // A rejected speculative projection is discarded together with its ABI.
   ScopedDiagnosticHandler scoped(fn.getContext(),
                                  [](Diagnostic &) { return success(); });
-  return succeeded(verify(fn)) &&
-         (dialect == "block" ||
-          succeeded(verifyRowComputation(fn, bb, fn.getArguments(),
-                                         domain.getArgNumber(), dialect, true)));
+  return succeeded(verify(fn));
 }
 } // namespace
 bool selectRowReductions(func::FuncOp fn, StringRef dialect,
@@ -902,8 +880,5 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect,
   fn->setAttrs((*trial)->getAttrs());
   fn.getBody().takeBody(trial->getBody());
   return true;
-}
-bool selectRowReductions(func::FuncOp fn, StringRef dialect) {
-  return selectRowReductions(fn, dialect, 0, false);
 }
 } // namespace intentdsl::kir

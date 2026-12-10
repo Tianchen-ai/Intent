@@ -226,17 +226,6 @@ LogicalResult rewritePointwise(Operation *op, ValueRange operands,
     return success();
 }
 
-template <typename Op, typename Emit>
-struct Pointwise : OpConversionPattern<Op> {
-  using OpConversionPattern<Op>::OpConversionPattern;
-  using OpAdaptor = typename Op::Adaptor;
-
-  LogicalResult matchAndRewrite(Op op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    return rewritePointwise<Emit>(op, adaptor.getOperands(), rw);
-  }
-};
-
 inline arith::FastMathFlags flags(Operation *op) {
   auto attr = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
   return attr ? attr.getValue() : arith::FastMathFlags::none;
@@ -338,21 +327,6 @@ struct Fold : OpConversionPattern<Op> {
 
 using Add = Binary<arith::AddFOp, arith::AddIOp>;
 using MaxNum = Binary<arith::MaxNumFOp, arith::MaxSIOp>;
-
-template <typename Row>
-struct Constant : OpConversionPattern<typename Row::constant> {
-  using Base = OpConversionPattern<typename Row::constant>;
-  using Base::Base;
-  using OpAdaptor = typename Base::OpAdaptor;
-  LogicalResult matchAndRewrite(typename Row::constant op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    auto value = dyn_cast<TypedAttr>(adaptor.getValue());
-    if (!value || value.getType() != op.getResult().getType())
-      return failure();
-    rw.replaceOpWithNewOp<arith::ConstantOp>(op, value);
-    return success();
-  }
-};
 
 struct BitAnd {
   Value operator()(OpBuilder &b, Operation *op, Type, ValueRange v) const {
@@ -523,10 +497,9 @@ struct Scan : OpConversionPattern<typename Row::Dialect_ScanSum> {
       return scatter(op, adaptor.getInput(), put, rw);
     Operation *publishCast = nullptr;
     if constexpr (Row::convertsScanCast) {
-      if (auto cast = dyn_cast<typename Row::CastOp>(user);
-          cast && cast->getResult(0).hasOneUse()) {
-        publishCast = cast;
-        user = *cast->getResult(0).getUsers().begin();
+      if (Row::isPublicationCast(user) && user->getResult(0).hasOneUse()) {
+        publishCast = user;
+        user = *user->getResult(0).getUsers().begin();
       }
     }
     auto write = dyn_cast<typename Row::write>(user);
@@ -592,97 +565,6 @@ inline std::pair<Value, Value> segmentBounds(OpBuilder &b, Location loc,
   };
   return {load(row), load(next)};
 }
-
-template <typename Row>
-struct SegmentFold : OpConversionPattern<typename Row::Dialect_Ordered> {
-  using Base = OpConversionPattern<typename Row::Dialect_Ordered>;
-  using Base::Base;
-  using OpAdaptor = typename Base::OpAdaptor;
-  LogicalResult matchAndRewrite(typename Row::Dialect_Ordered op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    auto space = op->template getParentOfType<typename Row::OrderedOwnerSpace>();
-    if (!space || !llvm::hasSingleElement(op.getTerms()) ||
-        op.getTerms().front().getNumArguments() != 2)
-      return rw.notifyMatchFailure(op, "expected token and feature coordinates");
-    Location loc = op.getLoc();
-    auto type = cast<RankedTensorType>(op.getValue().getType());
-    Value extent = memberLength<Row>(rw, op);
-    bool scalarSegments = space.getAxes().empty();
-    auto element = generate(rw, loc, type, extent,
-                            [&](OpBuilder &b, Value feature) -> Value {
-      Value row = scalarSegments ? feature : adaptor.getOwner();
-      auto [begin, end] = segmentBounds(b, loc, adaptor.getOffsets(), row);
-      Value one = b.create<arith::ConstantIndexOp>(loc, 1);
-      Value seed = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0));
-      auto loop = b.create<scf::ForOp>(loc, begin, end, one, seed);
-      if (bitEnumContainsAll(flags(op), arith::FastMathFlags::reassoc))
-        loop->setAttr("kir.reassociate", b.getUnitAttr());
-      OpBuilder::InsertionGuard insertion(b);
-      b.setInsertionPointToEnd(loop.getBody());
-      auto term = b.create<scf::YieldOp>(loc, loop.getRegionIterArgs());
-      rw.inlineBlockBefore(&op.getTerms().front(), term,
-                           ValueRange{loop.getInductionVar(), feature});
-      rw.eraseOp(term);
-      return loop.getResult(0);
-    });
-    rw.replaceOp(op, element);
-    return success();
-  }
-};
-
-template <typename Row>
-struct SegmentTerm : OpConversionPattern<typename Row::Dialect_Term> {
-  using Base = OpConversionPattern<typename Row::Dialect_Term>;
-  using Base::Base;
-  using OpAdaptor = typename Base::OpAdaptor;
-  LogicalResult matchAndRewrite(typename Row::Dialect_Term op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    auto loop = op->template getParentOfType<scf::ForOp>();
-    if (!loop || loop.getNumRegionIterArgs() != 1)
-      return failure();
-    Value updated = rw.create<arith::AddFOp>(op.getLoc(), loop.getRegionIterArgs()[0],
-                                             adaptor.getValue());
-    rw.replaceOpWithNewOp<scf::YieldOp>(op, updated);
-    return success();
-  }
-};
-
-template <typename Row>
-struct SegmentLength : OpConversionPattern<typename Row::Dialect_Length> {
-  using Base = OpConversionPattern<typename Row::Dialect_Length>;
-  using Base::Base;
-  using OpAdaptor = typename Base::OpAdaptor;
-  LogicalResult matchAndRewrite(typename Row::Dialect_Length op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    auto space = op->template getParentOfType<typename Row::OrderedOwnerSpace>();
-    Location loc = op.getLoc();
-    Value extent = memberLength<Row>(rw, op);
-    auto type = cast<RankedTensorType>(op.getValue().getType());
-    Value result = generate(rw, loc, type, extent,
-                            [&](OpBuilder &b, Value feature) -> Value {
-      Value row = space.getAxes().empty() ? feature : adaptor.getOwner();
-      auto [begin, end] = segmentBounds(b, loc, adaptor.getOffsets(), row);
-      auto length = b.create<arith::SubIOp>(loc, end, begin);
-      auto count = b.create<arith::IndexCastOp>(loc, b.getI64Type(), length);
-      return b.create<arith::SIToFPOp>(loc, b.getF32Type(), count);
-    });
-    rw.replaceOp(op, result);
-    return success();
-  }
-};
-
-template <typename Row>
-struct SegmentRead : OpConversionPattern<typename Row::Dialect_MemberLoad> {
-  using Base = OpConversionPattern<typename Row::Dialect_MemberLoad>;
-  using Base::Base;
-  using OpAdaptor = typename Base::OpAdaptor;
-  LogicalResult matchAndRewrite(typename Row::Dialect_MemberLoad op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<memref::LoadOp>(op, adaptor.getSource(),
-                                        adaptor.getCoordinates());
-    return success();
-  }
-};
 
 template <typename Row>
 struct Ordinal : OpConversionPattern<typename Row::ordinal> {
@@ -758,75 +640,6 @@ struct MemberIndex : OpConversionPattern<typename Row::Dialect_ColumnsI32> {
     auto result = generate(rw, loc, type, memberLength<Row>(rw, op),
                            [&](OpBuilder &b, Value member) -> Value {
       return b.create<arith::IndexCastOp>(loc, b.getI32Type(), member);
-    });
-    rw.replaceOp(op, result);
-    return success();
-  }
-};
-
-template <typename Row>
-struct FillRanges : OpConversionPattern<typename Row::Dialect_Ranges> {
-  using Base = OpConversionPattern<typename Row::Dialect_Ranges>;
-  using Base::Base;
-  using OpAdaptor = typename Base::OpAdaptor;
-  LogicalResult matchAndRewrite(typename Row::Dialect_Ranges op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    if (!op->template hasAttrOfType<UnitAttr>("disjoint_in_bounds"))
-      return rw.notifyMatchFailure(op, "intervals must be disjoint and in bounds");
-    auto space = op->template getParentOfType<typename Row::OrderedOwnerSpace>();
-    if (!space || space.getAxes() != ArrayRef<int64_t>{0})
-      return failure();
-    Location loc = op.getLoc();
-    Value owner = adaptor.getOwner();
-    Value step = rw.create<arith::ConstantIndexOp>(loc, 1);
-    Value last = rw.create<arith::AddIOp>(loc, owner, step);
-    Value limit = rw.createOrFold<memref::DimOp>(loc, adaptor.getOffsets(), 0);
-    Value active = rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
-                                            last, limit);
-    rw.create<scf::IfOp>(loc, active, [&](OpBuilder &b, Location loc) {
-      Value unit = b.create<arith::ConstantIndexOp>(loc, op.getUnit());
-      auto endpoint = [&](Value position) -> Value {
-        Value value = b.create<memref::LoadOp>(loc, adaptor.getOffsets(), position);
-        Value index = b.create<arith::IndexCastOp>(loc, b.getIndexType(), value);
-        return b.create<arith::FloorDivSIOp>(loc, index, unit);
-      };
-      Value low = endpoint(owner), high = endpoint(last);
-      Value capacity = b.createOrFold<memref::DimOp>(loc, adaptor.getOut(), 0);
-      high = b.create<arith::MinSIOp>(loc, high, capacity);
-      Value label = b.create<arith::IndexCastOp>(loc, b.getI32Type(), owner);
-      b.create<scf::ForOp>(
-          loc, low, high, step, ValueRange{},
-          [&](OpBuilder &b, Location loc, Value member, ValueRange) {
-            auto store = b.create<memref::StoreOp>(loc, label, adaptor.getOut(),
-                                                   member);
-            store->setAttr("kir.disjoint_write", b.getUnitAttr());
-            b.create<scf::YieldOp>(loc);
-          });
-      b.create<scf::YieldOp>(loc);
-    });
-    rw.eraseOp(op);
-    return success();
-  }
-};
-
-template <typename Row>
-struct GatherRow : OpConversionPattern<typename Row::Dialect_GatherRow> {
-  using Base = OpConversionPattern<typename Row::Dialect_GatherRow>;
-  using Base::Base;
-  using OpAdaptor = typename Base::OpAdaptor;
-  LogicalResult matchAndRewrite(typename Row::Dialect_GatherRow op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    if (!op->hasAttr("in_bounds"))
-      return failure();
-    Location loc = op.getLoc();
-    Value key = rw.create<memref::LoadOp>(loc, adaptor.getIndices(),
-                                          adaptor.getOwner());
-    Value index = rw.create<arith::IndexCastOp>(loc, rw.getIndexType(), key);
-    auto type = cast<RankedTensorType>(op.getFragment().getType());
-    auto result = generate(rw, loc, type, memberLength<Row>(rw, op),
-                           [&](OpBuilder &b, Value member) -> Value {
-      return b.create<memref::LoadOp>(loc, adaptor.getTable(),
-                                      ValueRange{index, member});
     });
     rw.replaceOp(op, result);
     return success();

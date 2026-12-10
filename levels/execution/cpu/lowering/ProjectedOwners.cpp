@@ -3,17 +3,20 @@
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/ir/Philox.h"
 #include "intentdsl/levels/algorithm/kir/ir/ProjectedLayout.h"
-#include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
+#include "intentdsl/levels/algorithm/kir/ir/Dialect.h"
+#include "intentdsl/levels/algorithm/kir/ir/Domain.h"
+#include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
-#include "intentdsl/levels/execution/cpu/ir/IndexedEffects.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
-#include "intentdsl/levels/structured/shared/ir/RowToOwner.h"
+#include "intentdsl/levels/structured/shared/ir/MemberProjection.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include <numeric>
 
+#define GET_OP_CLASSES
+#include "intentdsl/levels/algorithm/kir/Ops.h.inc"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
 
@@ -22,102 +25,70 @@ namespace {
 using namespace mlir;
 using namespace shared::rows;
 
-struct CpuRows {
+struct CpuMembers {
   static constexpr llvm::StringLiteral projectionAttr = "cpu.row_projection";
   static constexpr llvm::StringLiteral momentsAttr = "cpu.moments";
   static constexpr llvm::StringLiteral momentSampleAttr = "cpu.moment_sample";
   static constexpr bool convertsScanCast = true;
   static constexpr bool linearCompact = true;
-  using CastOp = cpu::cast;
+  static bool isPublicationCast(Operation *op) {
+    auto map = dyn_cast<kir::Map>(op);
+    return map && map.getOpcode() == "cast";
+  }
   using OrderedOwnerSpace = cpu::OrderedOwnerSpace;
-  using read = cpu::read;
-  using write = cpu::write;
+  using read = kir::MemberRead;
+  using write = kir::MemberWrite;
   using OrderedSliceWrite = cpu::OrderedSliceWrite;
   using OrderedSliceRead = cpu::OrderedSliceRead;
   using OrderedLaneSplat = cpu::OrderedLaneSplat;
-  using OwnerReadOp = cpu::OwnerReadOp;
-  using OwnerWriteOp = cpu::OwnerWriteOp;
-  using constant = cpu::constant;
-  using Dialect_ColumnSum = cpu::Dialect_ColumnSum;
-  using Dialect_ScanSum = cpu::Dialect_ScanSum;
-  using Dialect_PrefixScatter = cpu::Dialect_PrefixScatter;
-  using Dialect_ColumnsI32 = cpu::Dialect_ColumnsI32;
-  using Dialect_WriteOffsets = cpu::Dialect_WriteOffsets;
-  using Dialect_Term = cpu::Dialect_Term;
-  using Dialect_Length = cpu::Dialect_Length;
-  using ordinal = cpu::ordinal;
-  using Dialect_Ranges = cpu::Dialect_Ranges;
-  using Dialect_GatherRow = cpu::Dialect_GatherRow;
-  using Dialect_Input = cpu::Dialect_Input;
-  using Dialect_Put = cpu::Dialect_Put;
-  using Dialect_welfordOp = cpu::WelfordOp;
-  using Dialect_fieldOp = cpu::FieldOp;
+  using OwnerReadOp = kir::OwnerRead;
+  using OwnerWriteOp = kir::OwnerWrite;
+  using Dialect_ColumnSum = kir::MemberColumnSum;
+  using Dialect_ScanSum = kir::MemberScan;
+  using Dialect_PrefixScatter = kir::MemberCompact;
+  using Dialect_ColumnsI32 = kir::MemberIndex;
+  using Dialect_WriteOffsets = kir::MemberOffsets;
+  using ordinal = kir::MemberOrdinal;
+  using Dialect_Input = kir::MemberGather;
+  using Dialect_Put = kir::MemberScatter;
+  using Dialect_welfordOp = kir::MemberMoments;
+  using Dialect_fieldOp = kir::MomentField;
 };
 
-struct FormOwners : OpConversionPattern<cpu::parallel> {
-  FormOwners(TypeConverter &converter, MLIRContext *ctx, const CallFacts &facts)
-      : OpConversionPattern(converter, ctx), facts(facts) {}
-
-  LogicalResult matchAndRewrite(cpu::parallel row, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    auto fn = row->getParentOfType<func::FuncOp>();
-    auto domain = mlir::cast<BlockArgument>(adaptor.getDomain());
-    int64_t rank = mlir::cast<MemRefType>(domain.getType()).getRank();
-    auto &old = row.getBody().front();
-    SmallVector<int64_t> axes;
-    int64_t memberAxis = rank - 1;
-    if (auto owner = fn->getAttrOfType<IntegerAttr>("kir.owner_axis")) {
-      if (rank != 2 || owner.getInt() < 0 || owner.getInt() > 1)
-        return rw.notifyMatchFailure(row, "expected a rank-two projection");
-      axes.push_back(owner.getInt());
-      memberAxis = 1 - owner.getInt();
-    } else if (rank == 1 && (!old.getOps<cpu::Dialect_Ordered>().empty() ||
-                             !old.getOps<cpu::Dialect_Ranges>().empty() ||
-                             !old.getOps<cpu::Dialect_ColumnSum>().empty())) {
-      axes.push_back(0);
-    } else {
-      for (int64_t axis = 0; axis < rank - 1; ++axis)
-        axes.push_back(axis);
-    }
-    auto *shape = facts.shapeOf(domain);
-    int64_t width = -1;
-    if (auto projected = projectedLayout(fn, domain.getArgNumber(), facts, true))
-      width = projected[memberAxis];
-    else if (shape && memberAxis >= 0 && size_t(memberAxis) < shape->size())
-      width = (*shape)[memberAxis].getAsInteger().value_or(-1);
-    if (width < 0)
-      return rw.notifyMatchFailure(row, "expected a bounded member axis");
-    Location loc = row.getLoc();
-    auto space = rw.create<OrderedOwnerSpace>(
-        loc, SmallVector<Value>(axes.size(), domain), rw.getDenseI64ArrayAttr(axes));
-    space->setAttr(CpuRows::projectionAttr, rw.getI64IntegerAttr(width));
-    Block *body = rw.createBlock(&space.getBody());
-    for (size_t axis = 0; axis < axes.size(); ++axis)
-      body->addArgument(rw.getIndexType(), loc);
-    Value rowIndex = body->getNumArguments()
-                         ? Value(body->getArgument(0))
-                         : rw.create<arith::ConstantIndexOp>(loc, 0).getResult();
-    auto end = rw.create<cpu::end>(loc);
-    rw.eraseOp(old.getTerminator());
-    rw.inlineBlockBefore(&old, end, rowIndex);
-    rw.eraseOp(row);
-    return success();
-  }
-  const CallFacts &facts;
-};
-
-bool lowerSerialTickets(cpu::parallel source, const CallFacts &facts) {
-  auto matched = matchReservations(source.getBody().front());
-  if (!matched.update || !matched.scatter ||
-      matched.update->getAttrOfType<StringAttr>("ordering") != "relaxed" ||
-      !matched.update->hasAttr("in_bounds") ||
-      !matched.scatter->hasAttr("in_bounds") ||
+// A serial traversal keeps a small ticket table private to one task.
+bool formSerialTickets(kir::OrderedOwnerSpace source, const CallFacts &facts) {
+  Block &body = source.getBody().front();
+  auto tickets = body.getOps<kir::MemberTicket>();
+  auto scatters = body.getOps<kir::MemberScatter>();
+  auto gathers = body.getOps<kir::MemberGather>();
+  if (!llvm::hasSingleElement(tickets) || !llvm::hasSingleElement(scatters) ||
+      !llvm::hasSingleElement(gathers) ||
       source->getParentOfType<func::FuncOp>()->hasAttr("kir.iteration"))
     return false;
-  Value input = matched.load->getOperand(0);
-  Value counters = matched.update->getOperand(0);
-  Value offsets = matched.offsets->getOperand(0);
-  Value routes = matched.scatter->getOperand(0);
+  auto ticket = *tickets.begin();
+  auto scatter = *scatters.begin();
+  auto gather = *gathers.begin();
+  auto load = ticket.getKey().getDefiningOp<kir::MemberRead>();
+  auto position = scatter.getKey().getDefiningOp<kir::Map>();
+  auto ordinal = scatter.getValue().getDefiningOp<kir::MemberOrdinal>();
+  if (!load || !position || position.getOpcode() != "add" || !ordinal ||
+      position.getInputs()[0] != gather.getValues() ||
+      position.getInputs()[1] != ticket.getValues() ||
+      gather.getKey() != load.getResult() ||
+      getConstantIntValue(ticket.getDelta()) != 1 ||
+      ticket.getOrdering() != "relaxed" || !ticket.getInBounds() ||
+      !scatter.getInBounds() ||
+      llvm::any_of(body.without_terminator(), [&](Operation &op) {
+        return &op != load.getOperation() && &op != ticket.getOperation() &&
+               &op != scatter.getOperation() && &op != gather.getOperation() &&
+               &op != position.getOperation() && &op != ordinal.getOperation() &&
+               !isa<arith::ConstantOp>(op);
+      }))
+    return false;
+  Value input = load.getView();
+  Value counters = ticket.getBase();
+  Value offsets = gather.getBase();
+  Value routes = scatter.getBase();
   auto shape = facts.shapeOf(input);
   auto keys = facts.shapeOf(counters);
   auto bases = facts.shapeOf(offsets);
@@ -126,7 +97,7 @@ bool lowerSerialTickets(cpu::parallel source, const CallFacts &facts) {
   auto rows = (*shape)[0].getAsInteger();
   auto width = (*shape)[1].getAsInteger();
   auto bins = keys->front().getAsInteger();
-  if (source.getDomain() != input || !rows || !width || !bins ||
+  if (!llvm::equal(source.getViews(), ValueRange{input}) || !rows || !width || !bins ||
       *rows <= 0 || *width <= 0 ||
       *bins <= 0 || *bins > 128 || *rows > 8192 / *width)
     return false;
@@ -224,14 +195,15 @@ bool lowerSerialTickets(cpu::parallel source, const CallFacts &facts) {
   return true;
 }
 
-struct SegmentStore : OpConversionPattern<cpu::Dialect_Ordered> {
+struct SegmentStore : OpConversionPattern<kir::MemberSegmentSum> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(cpu::Dialect_Ordered op, OpAdaptor adaptor,
+  LogicalResult matchAndRewrite(kir::MemberSegmentSum op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
-    if (!op.getValue().hasOneUse() || op.getTerms().front().getNumArguments() != 2 ||
-        !op.getTerms().front().getArgument(1).use_empty())
+    auto &termBody = op.getTerms().front();
+    auto term = dyn_cast<kir::MemberSegmentYield>(termBody.getTerminator());
+    if (!op.getValue().hasOneUse() || termBody.getNumArguments() != 1 || !term)
       return rw.notifyMatchFailure(op, "expected a scalar term and one publication");
-    auto write = mlir::dyn_cast<cpu::write>(*op.getValue().getUsers().begin());
+    auto write = mlir::dyn_cast<kir::MemberWrite>(*op.getValue().getUsers().begin());
     if (!write || mlir::cast<MemRefType>(write.getView().getType()).getRank() != 1)
       return rw.notifyMatchFailure(op, "expected a scalar segment output");
     Location loc = op.getLoc();
@@ -244,10 +216,10 @@ struct SegmentStore : OpConversionPattern<cpu::Dialect_Ordered> {
     if (bitEnumContainsAll(flags(op), arith::FastMathFlags::reassoc))
       loop->setAttr("kir.reassociate", rw.getUnitAttr());
     rw.setInsertionPointToEnd(loop.getBody());
-    auto term = rw.create<scf::YieldOp>(loc, loop.getRegionIterArgs());
-    rw.inlineBlockBefore(&op.getTerms().front(), term,
-                         ValueRange{loop.getInductionVar(), step});
-    rw.eraseOp(term);
+    auto placeholder = rw.create<scf::YieldOp>(loc, loop.getRegionIterArgs());
+    rw.inlineBlockBefore(&termBody, placeholder, loop.getInductionVar());
+    rw.replaceOpWithNewOp<scf::YieldOp>(term, term.getValue());
+    rw.eraseOp(placeholder);
     rw.setInsertionPoint(write);
     rw.replaceOpWithNewOp<memref::StoreOp>(write, loop.getResult(0),
                                           write.getView(), ValueRange{row});
@@ -256,33 +228,19 @@ struct SegmentStore : OpConversionPattern<cpu::Dialect_Ordered> {
   }
 };
 
-struct SegmentLoad : OpConversionPattern<cpu::Dialect_MemberLoad> {
+struct ColumnStore : OpConversionPattern<kir::MemberColumnSum> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(cpu::Dialect_MemberLoad op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    SmallVector<Value> indices;
-    for (Value coordinate : adaptor.getCoordinates()) {
-      if (!coordinate.getType().isIndex())
-        coordinate = rw.create<arith::IndexCastOp>(op.getLoc(), rw.getIndexType(),
-                                                   coordinate);
-      indices.push_back(coordinate);
-    }
-    rw.replaceOpWithNewOp<memref::LoadOp>(op, adaptor.getSource(), indices);
-    return success();
-  }
-};
-
-struct ColumnStore : OpConversionPattern<cpu::Dialect_ColumnSum> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(cpu::Dialect_ColumnSum op, OpAdaptor adaptor,
+  LogicalResult matchAndRewrite(kir::MemberColumnSum op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
     if (!op.getCounts().hasOneUse())
       return rw.notifyMatchFailure(op, "expected one column publication");
     Operation *user = *op.getCounts().getUsers().begin();
-    auto convert = dyn_cast<cpu::cast>(user);
-    if (convert && convert.getResult().hasOneUse())
-      user = *convert.getResult().getUsers().begin();
-    auto write = dyn_cast<cpu::write>(user);
+    auto convert = dyn_cast<kir::Map>(user);
+    if (convert && convert.getOpcode() == "cast" && convert.getValue().hasOneUse())
+      user = *convert.getValue().getUsers().begin();
+    else
+      convert = {};
+    auto write = dyn_cast<kir::MemberWrite>(user);
     auto space = op->getParentOfType<OrderedOwnerSpace>();
     if (!write || !space || space.getBody().front().getNumArguments() != 1)
       return rw.notifyMatchFailure(op, "expected one owner per published column");
@@ -304,7 +262,7 @@ struct ColumnStore : OpConversionPattern<cpu::Dialect_ColumnSum> {
     rw.setInsertionPoint(write);
     Value result = loop.getResult(0);
     if (convert)
-      result = Cast{}(rw, convert, getElementTypeOrSelf(convert.getResult().getType()),
+      result = Cast{}(rw, convert, getElementTypeOrSelf(convert.getValue().getType()),
                       result);
     rw.replaceOpWithNewOp<memref::StoreOp>(write, result, write.getView(),
                                           ValueRange{column});
@@ -315,12 +273,12 @@ struct ColumnStore : OpConversionPattern<cpu::Dialect_ColumnSum> {
   }
 };
 
-struct PrivateTickets : OpConversionPattern<cpu::Dialect_Ticket> {
+struct PrivateTickets : OpConversionPattern<kir::MemberTicket> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(cpu::Dialect_Ticket op, OpAdaptor adaptor,
+  LogicalResult matchAndRewrite(kir::MemberTicket op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
     auto space = op->getParentOfType<OrderedOwnerSpace>();
-    auto width = space->getAttrOfType<IntegerAttr>(CpuRows::projectionAttr).getInt();
+    auto width = space->getAttrOfType<IntegerAttr>(CpuMembers::projectionAttr).getInt();
     if (width <= 0 || !op->hasAttr("in_bounds"))
       return rw.notifyMatchFailure(op, "ticket storage needs a bounded member domain");
     Location loc = op.getLoc();
@@ -348,9 +306,9 @@ struct PrivateTickets : OpConversionPattern<cpu::Dialect_Ticket> {
   }
 };
 
-struct UniformPoints : OpConversionPattern<cpu::uniform> {
+struct UniformPoints : OpConversionPattern<kir::MemberUniform> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(cpu::uniform op, OpAdaptor adaptor,
+  LogicalResult matchAndRewrite(kir::MemberUniform op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
     Value seed = adaptor.getSeed();
     Value counter = adaptor.getCounter();
@@ -375,15 +333,15 @@ struct UniformPoints : OpConversionPattern<cpu::uniform> {
   }
 };
 
-struct PrivateHistogram : OpConversionPattern<cpu::Dialect_CountKeys> {
+struct PrivateHistogram : OpConversionPattern<kir::MemberHistogram> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(cpu::Dialect_CountKeys op, OpAdaptor adaptor,
+  LogicalResult matchAndRewrite(kir::MemberHistogram op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
     auto space = op->getParentOfType<OrderedOwnerSpace>();
-    auto extent = space->getAttrOfType<IntegerAttr>(CpuRows::projectionAttr).getInt();
+    auto extent = space->getAttrOfType<IntegerAttr>(CpuMembers::projectionAttr).getInt();
     auto write = op.getCounts().hasOneUse()
-                     ? dyn_cast<cpu::write>(*op.getCounts().getUsers().begin())
-                     : cpu::write{};
+                     ? dyn_cast<kir::MemberWrite>(*op.getCounts().getUsers().begin())
+                     : kir::MemberWrite{};
     if (extent <= 0 || !write)
       return rw.notifyMatchFailure(op, "expected a nonempty private bin extent");
     Location loc = op.getLoc();
@@ -442,7 +400,7 @@ struct PrivateHistogram : OpConversionPattern<cpu::Dialect_CountKeys> {
       b.create<scf::YieldOp>(loc);
     });
     Value view = write.getView();
-    auto indices = coordinates<CpuRows>(write, view, bins);
+    auto indices = coordinates<CpuMembers>(write, view, bins);
     if (failed(indices))
       return rw.notifyMatchFailure(op, "private bins disagree with their publication");
     auto axis = llvm::find(*indices, bins) - indices->begin();
@@ -635,7 +593,7 @@ void preferContiguousOutputOwners(OrderedOwnerSpace space, const CallFacts &fact
   read.getIndicesMutable().assign(ValueRange{col, row});
   write.getIndicesMutable().assign(ValueRange{row, col});
   space.getViewsMutable().assign(dest);
-  space->setAttr(CpuRows::projectionAttr, builder.getI64IntegerAttr(*columns));
+  space->setAttr(CpuMembers::projectionAttr, builder.getI64IntegerAttr(*columns));
 }
 
 // The calibration measures launch, join and bandwidth for the bound team.
@@ -733,75 +691,136 @@ void keepSmallColumnFoldTogether(OrderedOwnerSpace space, const CallFacts &facts
   space.setAxesAttr(b.getDenseI64ArrayAttr({}));
 }
 
-struct ConvertRows : PassWrapper<ConvertRows, OperationPass<func::FuncOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertRows)
-  ConvertRows(const CallFacts &facts, const RowMachine *machine,
-              const compilerinfra::TargetProfile &profile)
-      : facts(facts), machine(machine), profile(profile) {}
-  explicit ConvertRows(const ConvertRows &other)
-      : facts(other.facts), machine(other.machine), profile(other.profile) {}
-  void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<CpuDialect, arith::ArithDialect, math::MathDialect,
-                    memref::MemRefDialect, scf::SCFDialect, tensor::TensorDialect>();
+template <typename Emit>
+LogicalResult rewriteMap(kir::Map op, kir::Map::Adaptor adaptor,
+                         ConversionPatternRewriter &rw) {
+  return rewritePointwise<Emit>(op, adaptor.getInputs(), rw);
+}
+
+struct FormMemberMap : OpConversionPattern<kir::Map> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(kir::Map op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    using Rewrite = decltype(&rewriteMap<Add>);
+    auto rewrite = llvm::StringSwitch<Rewrite>(op.getOpcode())
+        .Case("add", rewriteMap<Add>)
+        .Case("sub", rewriteMap<Binary<arith::SubFOp, arith::SubIOp>>)
+        .Case("mul", rewriteMap<Binary<arith::MulFOp, arith::MulIOp>>)
+        .Case("fdiv", rewriteMap<Binary<arith::DivFOp, arith::DivSIOp>>)
+        .Case("maximum", rewriteMap<Binary<arith::MaximumFOp, arith::MaxSIOp>>)
+        .Case("exp", rewriteMap<Unary<math::ExpOp>>)
+        .Case("sqrt", rewriteMap<Unary<math::SqrtOp>>)
+        .Case("rsqrt", rewriteMap<Unary<math::RsqrtOp>>)
+        .Case("cast", rewriteMap<Cast>)
+        .Case("select", rewriteMap<Select>)
+        .Case("bit_and", rewriteMap<BitAnd>)
+        .Case("bit_xor", rewriteMap<IntegerBinary<arith::XOrIOp>>)
+        .Case("shl", rewriteMap<IntegerBinary<arith::ShLIOp>>)
+        .Case("shr", rewriteMap<IntegerBinary<arith::ShRUIOp>>)
+        .Case("gt", rewriteMap<Compare<arith::CmpFPredicate::OGT, arith::CmpIPredicate::sgt>>)
+        .Case("ne", rewriteMap<Compare<arith::CmpFPredicate::UNE, arith::CmpIPredicate::ne>>)
+        .Default(nullptr);
+    if (!rewrite)
+      return rw.notifyMatchFailure(op, "unsupported member expression");
+    return rewrite(op, adaptor, rw);
   }
+};
+
+struct MaterializeMemberProjection
+    : PassWrapper<MaterializeMemberProjection, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MaterializeMemberProjection)
+  explicit MaterializeMemberProjection(const compilerinfra::TargetProfile &profile)
+      : profile(profile) {}
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<kir::KirDialect, CpuDialect, arith::ArithDialect,
+                    math::MathDialect, memref::MemRefDialect, scf::SCFDialect,
+                    tensor::TensorDialect>();
+  }
+
   void runOnOperation() override {
     auto fn = getOperation();
-    if (fn.empty() || !isa<cpu::parallel>(fn.front().front()))
+    if (fn.empty() || fn.front().empty())
       return;
-    MLIRContext &ctx = getContext();
-    auto rows = mlir::cast<cpu::parallel>(fn.front().front());
-    if (lowerSerialTickets(rows, facts))
+    auto source = dyn_cast<kir::OrderedOwnerSpace>(fn.front().front());
+    if (!source || !source->hasAttr("kir.member_projection"))
       return;
-    for (auto uniform : rows.getBody().getOps<cpu::uniform>()) {
+    auto *facts = profile.services.get<CallFacts>();
+    if (!facts) {
+      source.emitOpError("missing call facts for member projection");
+      return signalPassFailure();
+    }
+    if (formSerialTickets(source, *facts))
+      return;
+
+    auto slot = domainSlot(fn);
+    if (slot < 0 || size_t(slot) >= fn.getNumArguments() ||
+        !isa<MemRefType>(fn.getArgument(slot).getType())) {
+      source.emitOpError("expected a bound member projection view");
+      return signalPassFailure();
+    }
+    auto domain = fn.getArgument(slot);
+    auto rank = mlir::cast<MemRefType>(domain.getType()).getRank();
+    auto ownerAxis = fn->getAttrOfType<IntegerAttr>("kir.owner_axis");
+    int64_t memberAxis = ownerAxis ? 1 - ownerAxis.getInt() : rank - 1;
+    auto *shape = facts->shapeOf(domain);
+    int64_t width = -1;
+    if (memberAxis >= 0 && memberAxis < rank) {
+      if (auto projected = projectedLayout(fn, slot, *facts, true))
+        width = projected[memberAxis];
+      else if (shape && size_t(memberAxis) < shape->size())
+        width = (*shape)[memberAxis].getAsInteger().value_or(-1);
+    }
+    if (width < 0) {
+      source.emitOpError("expected a bounded member axis");
+      return signalPassFailure();
+    }
+
+    auto &ctx = getContext();
+    OpBuilder b(source);
+    auto space = b.create<OrderedOwnerSpace>(source.getLoc(), source.getViews(),
+                                             source.getAxesAttr());
+    space->setAttr(CpuMembers::projectionAttr, b.getI64IntegerAttr(width));
+    space.getBody().takeBody(source.getBody());
+    source.erase();
+    auto &body = space.getBody().front();
+    auto *end = body.getTerminator();
+    b.setInsertionPoint(end);
+    b.create<cpu::end>(end->getLoc());
+    end->erase();
+    for (auto uniform : body.getOps<kir::MemberUniform>()) {
       auto seed = dyn_cast<BlockArgument>(uniform.getSeed());
       if (seed && seed.getOwner() == &fn.front() && seed.getType().isUnsignedInteger(64))
         seed.setType(IntegerType::get(&ctx, 64));
     }
     fn.setType(FunctionType::get(&ctx, fn.front().getArgumentTypes(), fn.getResultTypes()));
+
+    // Legalize member expressions before binding projected views to the call
+    // ABI. The patterns use the logical member extent and the owner indices.
     ConversionTarget target(ctx);
     target.markUnknownOpDynamicallyLegal([](Operation *) { return true; });
-    target.addIllegalOp<cpu::parallel, cpu::read, cpu::write, cpu::cast, cpu::add,
-                        cpu::sub, cpu::mul, cpu::div, cpu::exp, cpu::sqrt, cpu::rsqrt,
-                        cpu::sum, cpu::max_num, cpu::WelfordOp, cpu::FieldOp,
-                        cpu::constant, cpu::OwnerReadOp, cpu::OwnerWriteOp,
-                        cpu::Dialect_ColumnSum, cpu::Dialect_CountKeys,
-                        cpu::Dialect_ScanSum, cpu::Dialect_WriteOffsets,
-                        cpu::Dialect_PrefixScatter, cpu::Dialect_ColumnsI32,
-                        cpu::Dialect_Ordered, cpu::Dialect_Term, cpu::Dialect_MemberLoad,
-                        cpu::Dialect_Length, cpu::Dialect_Ranges, cpu::Dialect_GatherRow,
-                        cpu::Dialect_Input, cpu::Dialect_Put, cpu::Dialect_Ticket,
-                        cpu::ordinal, cpu::uniform, cpu::Dialect_Different,
-                        cpu::select, cpu::gtOp, cpu::andOp, cpu::xorOp, cpu::shlOp,
-                        cpu::shrOp, cpu::maximum>();
+    target.addIllegalOp<kir::MemberRead, kir::MemberWrite, kir::OwnerRead,
+                        kir::OwnerWrite, kir::MemberSum, kir::MemberMaxNum,
+                        kir::MemberMoments, kir::MomentField, kir::MemberColumnSum,
+                        kir::MemberHistogram, kir::MemberScan, kir::MemberOffsets,
+                        kir::MemberCompact, kir::MemberIndex, kir::MemberSegmentSum,
+                        kir::MemberSegmentYield, kir::MemberGather, kir::MemberScatter,
+                        kir::MemberTicket, kir::MemberOrdinal, kir::MemberUniform>();
+    target.addDynamicallyLegalOp<kir::Map>(
+        [](kir::Map map) { return !map->hasAttr("kir.member_projection"); });
     TypeConverter converter;
     converter.addConversion([](Type type) { return type; });
     RewritePatternSet patterns(&ctx);
-    patterns.add<FormOwners>(converter, &ctx, facts);
-    patterns.add<
-        Read<CpuRows>, Write<CpuRows>, ReadOwner<CpuRows>, WriteOwner<CpuRows>,
-        Constant<CpuRows>, Scan<CpuRows>, ColumnStore, PrivateHistogram, PrivateTickets,
-        SegmentStore, SegmentLoad, SegmentTerm<CpuRows>, SegmentLength<CpuRows>,
-        MemberIndex<CpuRows>, GatherRow<CpuRows>, Gather<CpuRows>, FillRanges<CpuRows>,
-        Ordinal<CpuRows>, UniformPoints, ScatterUnique<CpuRows>,
-        Welford<CpuRows>, SummaryField<CpuRows>,
-        Pointwise<cpu::andOp, BitAnd>, Pointwise<cpu::select, Select>,
-        Pointwise<cpu::xorOp, IntegerBinary<arith::XOrIOp>>,
-        Pointwise<cpu::shlOp, IntegerBinary<arith::ShLIOp>>,
-        Pointwise<cpu::shrOp, IntegerBinary<arith::ShRUIOp>>,
-        Pointwise<cpu::gtOp, Compare<arith::CmpFPredicate::OGT, arith::CmpIPredicate::sgt>>,
-        Pointwise<cpu::Dialect_Different,
-                  Compare<arith::CmpFPredicate::UNE, arith::CmpIPredicate::ne>>,
-        Pointwise<cpu::maximum, Binary<arith::MaximumFOp, arith::MaxSIOp>>,
-        Pointwise<cpu::cast, Cast>, Pointwise<cpu::add, Add>,
-        Pointwise<cpu::sub, Binary<arith::SubFOp, arith::SubIOp>>,
-        Pointwise<cpu::mul, Binary<arith::MulFOp, arith::MulIOp>>,
-        Pointwise<cpu::div, Binary<arith::DivFOp, arith::DivSIOp>>,
-        Pointwise<cpu::exp, Unary<math::ExpOp>>, Pointwise<cpu::sqrt, Unary<math::SqrtOp>>,
-        Pointwise<cpu::rsqrt, Unary<math::RsqrtOp>>, Fold<cpu::sum, Add>,
-        Fold<cpu::max_num, MaxNum, true>>(converter, &ctx);
-    if (failed(applyPartialConversion(fn, target, std::move(patterns))))
+    patterns.add<Read<CpuMembers>, Write<CpuMembers>, ReadOwner<CpuMembers>,
+                 WriteOwner<CpuMembers>, Scan<CpuMembers>, ColumnStore,
+                 PrivateHistogram, PrivateTickets, SegmentStore, MemberIndex<CpuMembers>,
+                 Gather<CpuMembers>, Ordinal<CpuMembers>, UniformPoints,
+                 ScatterUnique<CpuMembers>, Welford<CpuMembers>, SummaryField<CpuMembers>,
+                 FormMemberMap, Fold<kir::MemberSum, Add>,
+                 Fold<kir::MemberMaxNum, MaxNum, true>>(converter, &ctx);
+    if (failed(applyPartialConversion(space, target, std::move(patterns))))
       return signalPassFailure();
-    auto space = mlir::cast<OrderedOwnerSpace>(fn.front().front());
+
     RewritePatternSet cleanup(&ctx);
     for (auto *dialect : ctx.getLoadedDialects())
       dialect->getCanonicalizationPatterns(cleanup);
@@ -811,22 +830,18 @@ struct ConvertRows : PassWrapper<ConvertRows, OperationPass<func::FuncOp>> {
     config.fold = false;
     config.cseConstants = false;
     if (failed(applyPatternsGreedily(space.getBody(), std::move(cleanup), config)) ||
-        failed(bindProjectedRows(fn, space, facts)))
+        failed(bindProjectedRows(fn, space, *facts)))
       return signalPassFailure();
-    preferContiguousOutputOwners(space, facts);
-    if (machine)
-      keepSmallColumnFoldTogether(space, facts, *machine, profile);
+    preferContiguousOutputOwners(space, *facts);
+    if (auto *machine = profile.services.get<RowMachine>())
+      keepSmallColumnFoldTogether(space, *facts, *machine, profile);
   }
-  const CallFacts &facts;
-  const RowMachine *machine;
   const compilerinfra::TargetProfile &profile;
 };
 } // namespace
 
-void addRowToOwnerPass(OpPassManager &pm, const compilerinfra::TargetProfile &profile) {
-  if (auto *facts = profile.services.get<CallFacts>())
-    pm.addNestedPass<func::FuncOp>(
-        std::make_unique<ConvertRows>(*facts, profile.services.get<RowMachine>(),
-                                      profile));
+void materializeMemberProjection(OpPassManager &pm,
+                                 const compilerinfra::TargetProfile &profile) {
+  pm.addNestedPass<func::FuncOp>(std::make_unique<MaterializeMemberProjection>(profile));
 }
 } // namespace intentdsl::cpu

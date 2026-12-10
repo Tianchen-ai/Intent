@@ -84,3 +84,12 @@ def MomentField : IndexedOwnerOp<"moment_field", [Pure]> {
   let arguments = (ins AnyTuple:$state, I64Attr:$position);
   let results = (outs AnyType:$element);
 }
+// A segment is an ordered traversal of the adjacent offsets for one owner.
+def MemberSegmentSum : IndexedOwnerOp<"member_segment_sum", [SingleBlock, RecursiveMemoryEffects]> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$offsets, Index:$owner);
+  let results = (outs F32Tensor:$value);
+  let regions = (region AnyRegion:$terms);
+}
+def MemberSegmentYield : IndexedOwnerOp<"member_segment_yield", [Pure, Terminator]> {
+  let arguments = (ins F32:$value);
+}

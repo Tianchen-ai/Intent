@@ -59,7 +59,7 @@ DialectGate registerFormation(Unit &unit, StringRef name, StringRef boundary) {
 } // namespace
 
 compilerinfra::DialectGate registerPanelFormation(compilerinfra::Unit &unit) {
-  return registerFormation<
+  auto gate = registerFormation<
       FormOwnerOp<kir::PanelProgram, cpu::PanelProgram>,
       FormOwnerOp<kir::OwnerEnd, cpu::end>,
       FormOwnerOp<kir::MatrixDomain, cpu::MatrixDomain>,
@@ -74,6 +74,12 @@ compilerinfra::DialectGate registerPanelFormation(compilerinfra::Unit &unit) {
       FormOwnerOp<kir::MatrixConvertMatrix, cpu::MatrixConvertMatrix>,
       FormOwnerOp<kir::MatrixPublish, cpu::MatrixPublish>>(
           unit, "panel-program", "cpu@panels");
+  auto end = kir::OwnerEnd::getOperationName().str();
+  gate.illegalOps.erase(end);
+  gate.dynamicOps.emplace(end, [](Operation *op, const TargetProfile &) {
+    return isa<kir::OrderedOwnerSpace>(op->getParentOp());
+  });
+  return gate;
 }
 
 compilerinfra::DialectGate registerOwnerFormation(compilerinfra::Unit &unit) {

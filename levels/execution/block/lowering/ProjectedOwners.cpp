@@ -5,7 +5,7 @@
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
-#include "intentdsl/levels/structured/shared/ir/RowToOwner.h"
+#include "intentdsl/levels/structured/shared/ir/MemberProjection.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"
