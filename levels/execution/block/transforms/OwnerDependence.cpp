@@ -2,13 +2,19 @@
 #include "OwnerPredication.h"
 #include "IndexedCarries.h"
 #include "StripPrefix.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "intentdsl/levels/structured/shared/analysis/ReorderableReduction.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace intentdsl::block {
 using namespace mlir;
@@ -29,6 +35,13 @@ static std::optional<int64_t> memberOffset(Value v, scf::ForOp loop) {
       *offset > INT64_MAX - *size)
     return {};
   return offset;
+}
+
+static bool hasUniformPhiloxKey(iblock::PhiloxUniform op, func::FuncOp fn) {
+  Value key = op.getKey();
+  auto arg = dyn_cast<BlockArgument>(key);
+  return (arg && arg.getOwner() == &fn.front()) ||
+         key.getDefiningOp<arith::ConstantOp>();
 }
 
 static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
@@ -70,6 +83,11 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
       Operation &inst = guarded ? *guarded : site;
       if (inst.getNumRegions() != 0)
         return false;
+      if (auto philox = dyn_cast<iblock::PhiloxUniform>(inst)) {
+        if (!hasUniformPhiloxKey(philox, fn))
+          return false;
+        continue;
+      }
       if (auto ld = dyn_cast<memref::LoadOp>(inst)) {
         if (!top && !guarded)
           return false;
@@ -546,6 +564,11 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
   // Reordering the additions is legal modulo 2^32. Do not speculate loads
   // from guarded regions or reorder an observable write.
   for (Operation &op : loop.getBody()->without_terminator()) {
+    if (auto philox = dyn_cast<iblock::PhiloxUniform>(op)) {
+      if (!hasUniformPhiloxKey(philox, fn))
+        return std::nullopt;
+      continue;
+    }
     if (auto load = dyn_cast<memref::LoadOp>(op)) {
       auto base = dyn_cast<BlockArgument>(load.getMemref());
       if (base && base.getOwner() == &fn.front() && !load.getIndices().empty())

@@ -2,7 +2,13 @@
 #include "IndexedCarries.h"
 #include "OwnerPredication.h"
 #include "OwnerConversion.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace intentdsl::block {
 Fragment StripProjection::get(Value source) {
@@ -366,6 +372,27 @@ struct MemberGuard : OpRewritePattern<scf::IfOp> {
   }
   StripProjection &s;
 };
+struct MemberPhilox : OpRewritePattern<iblock::PhiloxUniform> {
+  MemberPhilox(MLIRContext *ctx, StripProjection &tile)
+      : OpRewritePattern(ctx), s(tile) {}
+  LogicalResult matchAndRewrite(iblock::PhiloxUniform op,
+                                PatternRewriter &rw) const override {
+    if (!s.handles(op))
+      return failure();
+    OpBuilder::InsertionGuard guard(s.t.b);
+    s.setInsertionPoint(op);
+    auto key = s.get(op.getKey());
+    if (key.axis != Axis::Scalar)
+      return rw.notifyMatchFailure(op, "member Philox requires a uniform key");
+    auto position = s.get(op.getPosition());
+    Type type = getElementTypeOrSelf(op.getValue());
+    auto output = s.t.b.create<iblock::PhiloxUniform>(
+        op.getLoc(), s.type(position.axis, type), key.value, position.value);
+    s.replace(op, output, position.axis, rw);
+    return success();
+  }
+  StripProjection &s;
+};
 struct MemberMath : RewritePattern {
   MemberMath(MLIRContext *ctx, StripProjection &tile)
       : RewritePattern(MatchTraitOpTypeTag(),
@@ -568,7 +595,7 @@ void populateStripProjection(RewritePatternSet &patterns, StripProjection &s) {
   populateStripAtomics(patterns, s);
   populateShiftDivision(patterns, s);
   patterns.add<MemberAccess<memref::LoadOp>, MemberAccess<memref::StoreOp>,
-               MemberMath, MemberGuard, MemberSelect, MemberConstant,
+               MemberPhilox, MemberMath, MemberGuard, MemberSelect, MemberConstant,
                MemberDimension>(patterns.getContext(), s);
   if (s.memberPayload)
     patterns.add<StripSplat>(patterns.getContext(), s);
