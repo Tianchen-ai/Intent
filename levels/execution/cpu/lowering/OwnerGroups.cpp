@@ -21,6 +21,7 @@ using OwnerBindings = MutableArrayRef<IRMapping>;
 struct Projection {
   bool sharedOwnerProof;
   bool scalarVectors;
+  Value alignedOwner;
 };
 
 bool isShared(Value value, OwnerBindings members) {
@@ -134,9 +135,17 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
     // instructions. The proof stays on the result of that expansion.
     common |= projection.sharedOwnerProof && op->hasAttr("cpu.owner_common") &&
               !op->getNumRegions() && op->getNumResults() == 1;
-    if (auto quotient = dyn_cast<arith::FloorDivSIOp>(op);
-        quotient && op->hasAttr("cpu.owner_group_quotient"))
-      common |= getConstantIntValue(quotient.getRhs()) == int64_t(members.size());
+    if (auto quotient = dyn_cast<arith::FloorDivSIOp>(op)) {
+      auto divisor = getConstantIntValue(quotient.getRhs());
+      int64_t lanes = members.size();
+      if (divisor && *divisor > 0) {
+        // An undisplaced packet starts at a multiple of its width. All
+        // members use the same quotient when the divisor is a multiple too.
+        common |= quotient.getLhs() == projection.alignedOwner &&
+                  *divisor % lanes == 0;
+        common |= op->hasAttr("cpu.owner_group_quotient") && *divisor == lanes;
+      }
+    }
     if (common || uniformOwnerInputs(*op, shared) || op->hasAttr("cpu.group_once") ||
         op->hasAttr("cpu.interleaved_score_window")) {
       auto *inst = b.clone(*op, first);
@@ -272,7 +281,8 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
   // Explicit score-window tiles already carry their owner vectors.
   bool scalarVectors = bufferedGroup && space.hasAttr("cpu.owner_packet") &&
                        !space.hasAttr("cpu.batch_score_window");
-  projectMembers(b, ops, members, {bufferedGroup, scalarVectors});
+  projectMembers(b, ops, members,
+                 {bufferedGroup, scalarVectors, pitch ? Value{} : start});
   for (auto *op : llvm::reverse(ops))
     op->erase();
   if (bufferedGroup) {
