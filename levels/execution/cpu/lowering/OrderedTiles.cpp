@@ -390,6 +390,7 @@ struct OnlineTiles {
   const OnlineValueStrip &online;
   int64_t rows, tokens, depth, columns;
   const RetainedStrip *retained = nullptr;
+  int64_t privateCacheBytes = 0;
   bool bufferOutput = false;
   bool packValues = false;
   bool packKeys = false;
@@ -575,6 +576,51 @@ struct OnlineTiles {
     return packKeys ? tile.widen(q) : q;
   }
 
+  // The score storage is dead once its weight is formed. Reuse it to
+  // interchange keys and output columns and keep each output strip live.
+  void projectStagedValues(OpBuilder &b, Location loc, const IRMapping &first,
+                           ArrayRef<IRMapping> lanes, Value begin, Value end,
+                           Value storage) const {
+    StripBuilder tile{b, loc};
+    auto valueTile = VectorType::get({rows, columns}, b.getF32Type());
+    auto weightTile = VectorType::get({rows, tokens}, b.getF32Type());
+    auto weightRow = VectorType::get({tokens}, b.getF32Type());
+    Value zero = tile.index(0);
+    Value pad = b.create<arith::ConstantFloatOp>(loc, APFloat(0.0f), b.getF32Type());
+    b.create<scf::ForOp>(
+        loc, zero, tile.index(online.columns), tile.index(columns), ValueRange{},
+        [&](OpBuilder &outer, Location at, Value col, ValueRange) {
+          StripBuilder panel{outer, at};
+          auto sums = outer.create<scf::ForOp>(
+              at, begin, end, panel.index(tokens), panel.zeros(valueTile),
+              [&](OpBuilder &inner, Location pos, Value key, ValueRange acc) {
+                StripBuilder block{inner, pos};
+                Value weights = block.zeros(weightTile);
+                Value offset = inner.create<arith::SubIOp>(pos, key, begin);
+                for (auto [row, lane] : llvm::enumerate(lanes)) {
+                  Value part = inner.create<vector::TransferReadOp>(
+                      pos, weightRow, lane.lookup(retained->storage),
+                      ValueRange{offset}, pad, ArrayRef<bool>{true});
+                  weights = inner.create<vector::InsertOp>(pos, part, weights, row);
+                }
+                Value values = block.read(online.values, first, key, col, tokens, columns);
+                if (!cast<VectorType>(values.getType()).getElementType().isF32())
+                  values = block.widen(values);
+                auto next = block.contract(weights, values, acc.front(), false,
+                                           online.add, /*outputVectorized=*/true);
+                inner.create<scf::YieldOp>(pos, next);
+              });
+          for (int64_t row = 0; row < rows; ++row) {
+            Value offset = outer.create<arith::AddIOp>(
+                at, panel.index(row * online.columns), col);
+            Value part = outer.create<vector::ExtractOp>(at, sums.getResult(0), row);
+            outer.create<vector::TransferWriteOp>(
+                at, part, storage, ValueRange{offset}, ArrayRef<bool>{true});
+          }
+          outer.create<scf::YieldOp>(at);
+        });
+  }
+
   void emit(OpBuilder &b, scf::ForOp source, MutableArrayRef<IRMapping> lanes,
             OrderedLaneSplat initialOutput) const {
     auto loc = source.getLoc();
@@ -588,6 +634,13 @@ struct OnlineTiles {
     unsigned outIndex = retained ? 1 : 2;
     unsigned massIndex = retained ? 0 : 1;
     auto [full, exact] = stripEnd(b, source, lanes.front());
+    // Column-major replay revisits the whole weight window for each slice.
+    // Prefer streaming when that reuse would miss the private L1 cache.
+    bool stageWeights = retained && exact && bufferOutput && !nativeValue &&
+                        llvm::hasNItems(retained->storage.getUses(), 2) &&
+                        double(rows) * (dot.tokens + online.columns) * sizeof(float) <=
+                            privateCacheBytes &&
+                        1 + online.columns / columns < 2 * online.columns / tokens;
     SmallVector<Value> init;
     for (auto &lane : lanes) {
       for (auto [i, v] : llvm::enumerate(source.getInitArgs())) {
@@ -601,10 +654,11 @@ struct OnlineTiles {
     Value storage;
     if (bufferOutput) {
       storage = tile.scratch(rows * online.columns, "value_accumulator");
-      for (int64_t row = 0; row < rows; ++row)
-        b.create<vector::TransferWriteOp>(
-            loc, init[row * args.size() + outIndex], storage,
-            ValueRange{tile.index(row * online.columns)}, ArrayRef<bool>{true});
+      if (!stageWeights)
+        for (int64_t row = 0; row < rows; ++row)
+          b.create<vector::TransferWriteOp>(
+              loc, init[row * args.size() + outIndex], storage,
+              ValueRange{tile.index(row * online.columns)}, ArrayRef<bool>{true});
     }
     Value packedValues = packValues ? tile.scratch(tokens * columns, "packed_values") : Value();
     Value packedKeys = !retained && packKeys
@@ -658,7 +712,15 @@ struct OnlineTiles {
             if (nativeValue)
               weightTerm = online.weight.getDefiningOp<arith::TruncFOp>().getIn();
             Value weight = vectorize(body, weightTerm, terms, lane);
-            weights = body.create<vector::InsertOp>(at, weight, weights, row);
+            if (stageWeights) {
+              if (!online.weight.getType().isF32())
+                weight = block.widen(weight);
+              body.create<vector::TransferWriteOp>(
+                  at, weight, lane.lookup(retained->storage), ValueRange{offset},
+                  ArrayRef<bool>{true});
+            } else {
+              weights = body.create<vector::InsertOp>(at, weight, weights, row);
+            }
             Value mass = body.create<vector::ReductionOp>(
                 at, vector::CombiningKind::ADD,
                 vectorize(body, online.mass, terms, lane));
@@ -678,6 +740,10 @@ struct OnlineTiles {
             next[base + outIndex] = state[outIndex];
           }
 
+          if (stageWeights) {
+            body.create<scf::YieldOp>(at, next);
+            return;
+          }
           auto valueRow = VectorType::get({columns}, body.getF32Type());
           auto valueTile = VectorType::get({rows, columns}, body.getF32Type());
           if (nativeValue)
@@ -738,6 +804,8 @@ struct OnlineTiles {
             valueProjection(body, zero);
           body.create<scf::YieldOp>(at, next);
         });
+    if (stageWeights)
+      projectStagedValues(b, loc, lanes.front(), lanes, first, full, storage);
     for (int64_t row = 0; row < rows; ++row) {
       auto &lane = lanes[row];
       SmallVector<Value> results(strips.getResults().slice(row * args.size(), args.size()));
@@ -842,7 +910,8 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
   auto loc = space.getLoc();
   Operation *groupStart = taskSetupEnd(body);
   OnlineTiles strips{dot, *online, rows, tokens.getInt(), depth, width,
-                    retained ? &*retained : nullptr, bufferOutput, packValues, packKeys};
+                    retained ? &*retained : nullptr, machine->l1CacheBytes,
+                    bufferOutput, packValues, packKeys};
   for (Operation *op : original) {
     if (op == groupStart) {
       members.front().map(owner, owner);
