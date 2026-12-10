@@ -86,6 +86,21 @@ LogicalResult verifyTritonCarryAndLoops(func::FuncOp fn) {
 
 llvm::Error describeArtifact(func::FuncOp, const TargetProfile &,
                              llvm::raw_pwrite_stream &);
+
+// Named entries are companion stages. The terminal publishes the unmarked
+// function as "kernel" (see registerColumnRules).
+func::FuncOp callableEntry(ModuleOp module) {
+  func::FuncOp entry;
+  for (auto fn : module.getOps<func::FuncOp>()) {
+    if (fn->hasAttrOfType<StringAttr>("block.entry"))
+      continue;
+    if (entry)
+      return {};
+    entry = fn;
+  }
+  return entry;
+}
+
 static bool canContract(Operation *op) {
   return !op->hasAttr("triton_src.round_nearest") &&
          !op->hasAttr("block.round_nearest") &&
@@ -145,8 +160,12 @@ struct BindCallable : PassWrapper<BindCallable, OperationPass<ModuleOp>> {
 
   void runOnOperation() final {
     auto module = getOperation();
-    // Fragment expansion can insert a companion stage before the entry.
-    auto fn = cast<func::FuncOp>(module.getBody()->back());
+    auto fn = callableEntry(module);
+    if (!fn || fn.empty() || fn.front().empty()) {
+      module.emitError("expected one Triton kernel entry with a body");
+      signalPassFailure();
+      return;
+    }
     orderPrefixPublications(fn);
     auto tritonCap = profile.services.get<intentdsl::itsrc::TritonTarget>();
     Builder b(fn.getContext());
@@ -364,8 +383,16 @@ llvm::Error describeArtifact(func::FuncOp fn, const TargetProfile &profile,
     return llvm::createStringError("missing Triton FP fusion binding");
   (*pkg->getAsObject())["enable_fp_fusion"] = enabled.getValue();
   if (auto *pre = pkg->getAsObject()->getObject("pre_stage")) {
-    auto first = *fn->getParentOfType<ModuleOp>().getOps<func::FuncOp>().begin();
-    (*pre)["enable_fp_fusion"] = first->getAttrOfType<BoolAttr>("triton_src.enable_fp_fusion").getValue();
+    auto name = pre->getString("entry");
+    auto functions = fn->getParentOfType<ModuleOp>().getOps<func::FuncOp>();
+    auto stage = llvm::find_if(functions, [&](func::FuncOp stage) {
+      auto entry = stage->getAttrOfType<StringAttr>("block.entry");
+      return name && entry && entry.getValue() == *name;
+    });
+    if (stage == functions.end())
+      return llvm::createStringError("missing Triton companion entry");
+    (*pre)["enable_fp_fusion"] =
+        (*stage)->getAttrOfType<BoolAttr>("triton_src.enable_fp_fusion").getValue();
   }
   out << *pkg;
   return llvm::Error::success();
@@ -381,12 +408,15 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
     if (f.empty() || f.front().empty())
       return failure();
   bool isSplitModule = fns.size() == 2;
-  auto fn = fns.back();
+  auto fn = callableEntry(m);
+  if (!fn)
+    return m.emitError("expected exactly one Triton kernel entry");
   bool blockTiles = phase == "legal" &&
                     fn.front().front().getName().getStringRef() == "block.tile_program";
+  auto companion = fns.front() == fn ? fns.back() : fns.front();
   if (isSplitModule &&
       failed(intentdsl::block::verifyCompanionStage(
-          fns.front(), fn, "block.entry",
+          companion, fn, "block.entry",
           blockTiles ? "block.tile_program" : "triton_src.tile_program")))
     return failure();
   if (phase != "callable") {
@@ -396,9 +426,6 @@ static LogicalResult verifyBoundary(ModuleOp m, const TargetProfile &profile,
   } else {
     if (!m->getAttrOfType<StringAttr>("triton_src.package"))
       return failure();
-    if (&m.getBody()->back() != fn.getOperation())
-      return fn.emitError("expected function after runtime_source declarations"),
-             failure();
     std::set<std::string> declaredResources;
     bool seenFunc = false;
     for (auto &top : m.getBody()->without_terminator()) {
@@ -616,8 +643,7 @@ void bind(Unit &unit) {
               return failure();
             if (phase == "legal")
               return success();
-            SmallVector<func::FuncOp, 2> fns(m.getOps<func::FuncOp>());
-            auto fn = fns.back();
+            auto fn = callableEntry(m);
             llvm::SmallVector<char> expected;
             llvm::raw_svector_ostream os(expected);
             if (auto err = describeArtifact(fn, profile, os))
