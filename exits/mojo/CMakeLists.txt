@@ -14,6 +14,7 @@ compilerinfra_unit(SOURCES
   legalize/Matrix.cpp
   legalize/Memory.cpp
   legalize/Ordered.cpp
+  legalize/OwnerMember.cpp
   legalize/OwnerTask.cpp
   legalize/Vector.cpp
   LINK_LIBRARIES ${cpu} ${algorithm} MLIRSCFUtils
