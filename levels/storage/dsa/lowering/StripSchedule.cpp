@@ -14,6 +14,44 @@ namespace intentdsl::dsa {
 using namespace mlir;
 
 namespace {
+struct PromoteSingleReductionPanel : OpRewritePattern<scf::ForOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &b) const override {
+    if (loop->getParentOp()->getName().getStringRef() != "block.owner_space")
+      return failure();
+    auto reductions = loop.getBody()->getOps<scf::ForOp>();
+    if (!llvm::hasSingleElement(reductions) ||
+        !(*reductions.begin())->hasAttr("kir.reassociate"))
+      return failure();
+    SmallVector<Operation *> indexOps;
+    loop.walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (op->getName().getDialectNamespace() == "arith" &&
+          !isa<arith::ConstantOp>(op) && op->getNumResults() == 1 &&
+          op->getResult(0).getType().isIndex())
+        indexOps.push_back(op);
+    });
+    if (failed(loop.promoteIfSingleIteration(b)))
+      return b.notifyMatchFailure(loop, "panel loop has more than one iteration");
+    // Promotion exposes the constant live width and the unit-stride address
+    // of the remaining reduction. Fold those coordinates before placement.
+    for (Operation *op : indexOps) {
+      if (auto add = dyn_cast<arith::AddIOp>(op)) {
+        if (matchPattern(add.getLhs(), m_Zero())) {
+          b.replaceOp(add, add.getRhs());
+          continue;
+        }
+      }
+      SmallVector<Value> folded;
+      if (succeeded(b.tryFold(op, folded)) && !folded.empty() &&
+          folded.front() != op->getResult(0))
+        b.replaceOp(op, folded);
+    }
+    return success();
+  }
+};
+
 struct StripMine : OpRewritePattern<scf::ForOp> {
   StripMine(MLIRContext *ctx, int64_t span) : OpRewritePattern(ctx), span(span) {}
 
@@ -34,6 +72,19 @@ struct StripMine : OpRewritePattern<scf::ForOp> {
   int64_t span;
 };
 } // namespace
+
+void singleReductionPanel(compilerinfra::Unit &unit) {
+  compilerinfra::PatternContribution pattern;
+  pattern.name = "promote-single-reduction-panel";
+  pattern.at = "dsa@formed";
+  pattern.kind = compilerinfra::PatternKind::Rewrite;
+  pattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *,
+         const compilerinfra::TargetProfile &) {
+        patterns.add<PromoteSingleReductionPanel>(patterns.getContext());
+      };
+  unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
+}
 
 LogicalResult stripMineOwnerLoops(Operation &space) {
   auto span = space.getAttrOfType<IntegerAttr>("dsa.panel_span");

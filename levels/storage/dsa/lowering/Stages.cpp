@@ -69,6 +69,10 @@ llvm::Error stageTransfers(Operation *op, Attribute a,
 namespace intentdsl::dsa {
 void reuseFragments(mlir::OpPassManager &, const compilerinfra::TargetProfile &);
 }
+namespace intentdsl::dsa {
+void singleReductionPanel(compilerinfra::Unit &);
+}
+
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 void dialect(DialectRegistry &);
@@ -92,6 +96,7 @@ void bind(Unit &u) {
   indexedUpdates(u);
   orderedSelection(u);
   segmentedProducts(u);
+  intentdsl::dsa::singleReductionPanel(u);
   for (auto [name, cat, summary] :
        {std::tuple{"double-buffered-dma", "memory",
                    "Double-buffered asynchronous NRAM/GDRAM DMA staging and writeback overlap"},
