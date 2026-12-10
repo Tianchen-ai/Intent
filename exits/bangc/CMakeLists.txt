@@ -7,7 +7,7 @@ compilerinfra_unit(SOURCES
     legalize/Bind.cpp legalize/Rows.cpp legalize/MatrixLibrary.cpp legalize/Ordered.cpp
     legalize/OwnerSchedule.cpp legalize/ScalarOwner.cpp
     legalize/Elementwise.cpp legalize/StripMasks.cpp legalize/PanelContract.cpp legalize/PanelReduce.cpp legalize/QuantizedPanels.cpp legalize/VerifyRows.cpp
-    emit/Rows.cpp
+    emit/Callable.cpp emit/Control.cpp emit/Memory.cpp emit/Rows.cpp emit/Scalar.cpp
   LINK_LIBRARIES ${dsa} ${kir} ${block} MLIRSCFTransforms
   TABLEGEN
     "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=bangc_src"
