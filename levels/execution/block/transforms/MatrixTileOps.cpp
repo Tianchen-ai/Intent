@@ -1,6 +1,36 @@
 #include "MatrixTileOps.h"
 
 namespace intentdsl::block {
+Value foldMatrixTiles(Tiles &t, int64_t count, Value init,
+                      llvm::function_ref<Value(Value, Value)> step) {
+  auto &b = t.b;
+  auto loop = b.create<scf::ForOp>(t.loc, t.integer(0), t.integer(count),
+                                   t.integer(1), ValueRange{init});
+  loop->setAttr("block.runtime_range", b.getUnitAttr());
+  {
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointToStart(loop.getBody());
+    b.create<scf::YieldOp>(
+        t.loc, step(loop.getInductionVar(), loop.getRegionIterArgs().front()));
+  }
+  return loop.getResult(0);
+}
+
+Value guardMatrixTile(Tiles &t, Value condition, Type result,
+                      llvm::function_ref<Value()> fast,
+                      llvm::function_ref<Value()> fallback) {
+  auto &b = t.b;
+  auto branch = b.create<scf::IfOp>(t.loc, TypeRange{result}, condition, true);
+  {
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointToStart(branch.thenBlock());
+    b.create<scf::YieldOp>(t.loc, fast());
+    b.setInsertionPointToStart(branch.elseBlock());
+    b.create<scf::YieldOp>(t.loc, fallback());
+  }
+  return branch.getResult(0);
+}
+
 // Decode the bit offsets specified by the storage format.
 Value packedLaneShift(Tiles &t, Value subLane, const kir::QuantFormatSpec &spec) {
   auto &b = t.b;

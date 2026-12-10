@@ -16,6 +16,11 @@ struct MatrixAccess {
         tile(
             domain.getAttrOfType<mlir::DenseI64ArrayAttr>("block.output_tile")),
         shape(domain.getAttrOfType<mlir::DenseI64ArrayAttr>("block.extents")) {}
+  MatrixAccess(mlir::func::FuncOp f, mlir::Operation &domain,
+               mlir::Operation &fold, mlir::Operation &dot)
+      : fn(f), domain(domain), fold(fold), dot(dot),
+        tile(domain.getAttrOfType<mlir::DenseI64ArrayAttr>("block.output_tile")),
+        shape(domain.getAttrOfType<mlir::DenseI64ArrayAttr>("block.extents")) {}
   unsigned slot(mlir::Value v) const {
     return mlir::cast<mlir::BlockArgument>(v).getArgNumber();
   }

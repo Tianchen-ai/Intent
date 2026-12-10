@@ -1,29 +1,26 @@
-#include "MatrixEpilogue.h"
+#include "MatrixPlacement.h"
 #include "MatrixTileOps.h"
-#include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
-#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
-#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
-#include "intentdsl/levels/execution/block/ir/Contraction.h"
-#include "intentdsl/levels/execution/block/ir/Dialect.h"
-#include "intentdsl/levels/execution/block/ir/TileBuilder.h"
 #include "intentdsl/levels/execution/block/ir/TileControl.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
-#include "mlir/IR/PatternMatch.h"
-#include "llvm/Support/JSON.h"
-
-#define GET_OP_CLASSES
-#include "intentdsl/levels/execution/block/Ops.h.inc"
+#include <tuple>
 
 namespace intentdsl::block {
-using namespace mlir;
+MatrixCoordinates matrixCoordinates(Tiles &t, const MatrixAccess &p) {
+  auto axis = [&](int dim, int64_t width) {
+    return t.stepped(t.b.create<arith::MulIOp>(t.loc, t.pid(dim),
+                                              t.integer(width)), width);
+  };
+  Value row = axis(0, p.tile[0]), col = axis(1, p.tile[1]), group = t.pid(2);
+  auto less = [&](Value indices, int64_t bound) {
+    return compareTile(t, arith::CmpIPredicate::slt, indices, t.integer(bound));
+  };
+  return {row, col, group, less(row, p.shape[0]), less(col, p.shape[1])};
+}
 
-LogicalResult placeEncodedTiles(Tiles &, MatrixAccess &, const MatrixTarget &);
-namespace {
 // Lower the chosen panel loop with a loop-carried accumulator. The pointers
 // for both transposed and contiguous operands use their verified ABI strides.
-LogicalResult matrixTiles(Tiles &t, MatrixAccess &p, const MatrixTarget &caps,
-                 Value splitWorkspace = {}) {
+LogicalResult placeDenseTiles(Tiles &t, MatrixAccess &p, const MatrixTarget &caps,
+                              Value splitWorkspace) {
   auto &b = t.b;
   auto loc = t.loc;
   auto [m, n, k] = std::tuple{p.shape[0], p.shape[1], p.shape[2]};
@@ -217,306 +214,6 @@ LogicalResult matrixTiles(Tiles &t, MatrixAccess &p, const MatrixTarget &caps,
   return result;
 }
 
-LogicalResult splitGroupedRhsProgram(func::FuncOp fn, MatrixAccess &p,
-                            const MatrixTarget &caps) {
-  const auto *spec = intentdsl::kir::quantFormatSpec(p.dot);
-  assert(spec &&
-         spec->roleLayout == intentdsl::kir::QuantRoleLayout::GroupedWeightRhs);
-  auto *ctx = fn.getContext();
-  Builder fb(ctx);
-  auto loc = fn.getLoc();
-  int64_t K = p.shape[2], N = p.shape[1], G = spec->blockElements;
-  int64_t packFactor = spec->packFactor;
-  int64_t NP = N / packFactor;
-  int64_t numGroups = K / G;
-  Value lhsArg = p.dot.getOperand(0), qwOrig = p.dot.getOperand(1),
-        scOrig = p.dot.getOperand(2), outArg = p.domain.getOperand(0);
-  Value qzOrig = spec->hasZeroView ? p.dot.getOperand(3) : Value();
-  Type lhsElem = cast<MemRefType>(lhsArg.getType()).getElementType();
-  auto wsMemTy = MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic},
-                                 lhsElem);
-
-  // 1. Build Stage 1 companion function @dequant_rhs before @kernel.
-  SmallVector<Type, 4> dqArgTypes{qwOrig.getType(), scOrig.getType()};
-  SmallVector<int64_t, 3> dqArgSlots{
-      int64_t(cast<BlockArgument>(qwOrig).getArgNumber()),
-      int64_t(cast<BlockArgument>(scOrig).getArgNumber())};
-  if (spec->hasZeroView) {
-    dqArgTypes.push_back(qzOrig.getType());
-    dqArgSlots.push_back(int64_t(cast<BlockArgument>(qzOrig).getArgNumber()));
-  }
-  dqArgTypes.push_back(wsMemTy);
-
-  OpBuilder modBuilder(fn);
-  auto dqFn = modBuilder.create<func::FuncOp>(
-      loc, "dequant_rhs", FunctionType::get(ctx, dqArgTypes, {}));
-  dqFn->setAttr("block.entry", fb.getStringAttr("dequant_rhs"));
-  dqFn->setAttr("kir.domain_arg", fb.getI64IntegerAttr(dqArgTypes.size() - 1));
-  for (auto key : {"denormal-fp-math", "kir.fp_contract", "kir.matmul_precision",
-                   "kir.normalization", "kir.division", "ci.semantics"})
-    if (auto attr = fn->getAttr(key))
-      dqFn->setAttr(key, attr);
-  {
-    llvm::json::Array dqAbi;
-    auto pushSlot = [&](StringRef name, Type memTy, StringRef dir) {
-      Type el = cast<MemRefType>(memTy).getElementType();
-      StringRef dt = el.isF16()         ? "f16"
-                     : el.isBF16()      ? "bf16"
-                     : el.isInteger(32) ? "i32"
-                     : el.isInteger(8)  ? "u8"
-                                        : "f32";
-      dqAbi.push_back(llvm::json::Object{
-          {"name", name.str()},
-          {"dtype", dt.str()},
-          {"direction", dir.str()},
-          {"dims", llvm::json::Array{"d0", "d1"}}});
-    };
-    pushSlot("qw", qwOrig.getType(), "In");
-    pushSlot("sc", scOrig.getType(), "In");
-    if (spec->hasZeroView)
-      pushSlot("qz", qzOrig.getType(), "In");
-    pushSlot("ws", wsMemTy, "Out");
-    std::string abiStr;
-    llvm::raw_string_ostream(abiStr) << llvm::json::Value(std::move(dqAbi));
-    dqFn->setAttr("kir.abi", fb.getStringAttr(abiStr));
-  }
-  Block *dqEntry = dqFn.addEntryBlock();
-  dqFn.setArgAttr(0, "block.shape", fb.getDenseI64ArrayAttr({K, NP}));
-  dqFn.setArgAttr(0, "block.strides", fb.getDenseI64ArrayAttr({NP, 1}));
-  dqFn.setArgAttr(1, "block.shape", fb.getDenseI64ArrayAttr({numGroups, N}));
-  dqFn.setArgAttr(1, "block.strides", fb.getDenseI64ArrayAttr({N, 1}));
-  unsigned wsIdx = 2;
-  if (spec->hasZeroView) {
-    dqFn.setArgAttr(2, "block.shape", fb.getDenseI64ArrayAttr({numGroups, NP}));
-    dqFn.setArgAttr(2, "block.strides", fb.getDenseI64ArrayAttr({NP, 1}));
-    wsIdx = 3;
-  }
-  dqFn.setArgAttr(wsIdx, "block.shape", fb.getDenseI64ArrayAttr({K, N}));
-  dqFn.setArgAttr(wsIdx, "block.strides", fb.getDenseI64ArrayAttr({N, 1}));
-  {
-    OpBuilder rb(dqEntry, dqEntry->end());
-    rb.create<func::ReturnOp>(loc);
-  }
-
-  Value dqQw = dqFn.getArgument(0), dqSc = dqFn.getArgument(1),
-        dqQz = spec->hasZeroView ? dqFn.getArgument(2) : Value(),
-        dqWs = dqFn.getArgument(wsIdx);
-
-  bool isCutile = caps.globalTransfer == MatrixTarget::GlobalTransfer::Rectangular;
-  constexpr int64_t kFlatBlock = 1024;
-  constexpr int64_t kTileK = 16, kTileN = 256;
-  bool useFlat1D = caps.flatSplitDequant;
-  bool can2DRect =
-      !useFlat1D && K % kTileK == 0 && N % kTileN == 0 && G % kTileK == 0 &&
-      kTileN % packFactor == 0 && llvm::isPowerOf2_64(kTileN / packFactor);
-  // If 2D structured tile isn't divisible, fall back cleanly to masked 1D flat.
-  if (!can2DRect)
-    useFlat1D = true;
-
-  Tiles dt(dqFn, "split_dequant", "", "block", ValueRange{dqWs});
-  dt.blockFragments = true;
-  dt.program->setAttr("block.dequant_extents", fb.getDenseI64ArrayAttr({K, N}));
-  auto &db = dt.b;
-  auto dlit = [&](int64_t n, Type type) {
-    auto e = dt.elem(type);
-    auto c = db.create<arith::ConstantOp>(loc, db.getIntegerAttr(e, n));
-    return dt.like(c, type);
-  };
-  auto readPacked = [&](Value view, Value ptr, Value mask, bool evictLast) {
-    Value raw = mask ? dt.read(view, ptr, mask) : dt.read(view, ptr);
-    if (evictLast && caps.globalTransfer == MatrixTarget::GlobalTransfer::Descriptor)
-      raw.getDefiningOp()->setAttr("eviction_policy",
-                                   db.getStringAttr("evict_last"));
-    if (dt.elem(raw.getType()).isInteger(32))
-      return raw;
-    Value u = tileCast<arith::ExtUIOp>(dt, raw, db.getI32Type());
-    return Value(db.create<arith::AndIOp>(loc, u, dlit(255, u.getType())));
-  };
-  int codeMaskVal = (1 << spec->packBits) - 1;
-  int64_t preGridX = 1, preGridY = 1, preRows = 1, preWidth = 1;
-
-  if (useFlat1D) {
-    dt.program->setAttr("block.dequant_tile",
-                        fb.getDenseI64ArrayAttr({kFlatBlock, 1}));
-    int64_t total = K * N;
-    preGridX = llvm::divideCeil(total, kFlatBlock);
-    preGridY = 1;
-    preRows = kFlatBlock;
-    preWidth = 1;
-    bool exactTotal = (total % kFlatBlock) == 0;
-    Value base =
-        db.create<arith::MulIOp>(loc, dt.pid(0), dt.integer(kFlatBlock));
-    Value x = dt.stepped(base, kFlatBlock);
-    Type xTy = x.getType();
-    Value valid = exactTotal
-                      ? Value()
-                      : Value(db.create<arith::CmpIOp>(
-                            loc, arith::CmpIPredicate::slt, x,
-                            dt.like(dt.integer(total), xTy)));
-    Value kIdx = db.create<arith::DivUIOp>(loc, x, dlit(N, xTy));
-    Value nIdx = db.create<arith::RemUIOp>(loc, x, dlit(N, xTy));
-    Value gIdx = db.create<arith::DivUIOp>(loc, kIdx, dlit(G, xTy));
-    Value npIdx = db.create<arith::DivUIOp>(loc, nIdx, dlit(packFactor, xTy));
-    Value lane = db.create<arith::RemUIOp>(loc, nIdx, dlit(packFactor, xTy));
-    Value sh = packedLaneShift(dt, lane, *spec);
-    Value qwRaw = readPacked(dqQw, dt.address(dqQw, {kIdx, npIdx}, {0, 0}),
-                             valid, /*evictLast=*/true);
-    Value wCode = db.create<arith::AndIOp>(
-        loc, db.create<arith::ShRUIOp>(loc, qwRaw, sh),
-        dlit(codeMaskVal, qwRaw.getType()));
-    Value zCode;
-    if (spec->hasZeroView) {
-      Value qzRaw = readPacked(dqQz, dt.address(dqQz, {gIdx, npIdx}, {0, 0}),
-                               valid, /*evictLast=*/true);
-      zCode = db.create<arith::AndIOp>(
-          loc, db.create<arith::ShRUIOp>(loc, qzRaw, sh),
-          dlit(codeMaskVal, qzRaw.getType()));
-    }
-    Value scAddr = dt.address(dqSc, {gIdx, nIdx}, {0, 0});
-    Value scVal = valid ? dt.read(dqSc, scAddr, valid) : dt.read(dqSc, scAddr);
-    if (caps.globalTransfer == MatrixTarget::GlobalTransfer::Descriptor)
-      scVal.getDefiningOp()->setAttr("eviction_policy",
-                                     db.getStringAttr("evict_last"));
-    Value decoded = decodeGroupedWeights(dt, wCode, zCode, scVal,
-                                           lhsElem, *spec, /*bcastAxis=*/0, /*exactHalf=*/true);
-    dt.write(dqWs, dt.address(dqWs, {kIdx, nIdx}, {0, 0}), decoded, valid);
-  } else {
-    dt.program->setAttr("block.dequant_tile",
-                        fb.getDenseI64ArrayAttr({kTileK, kTileN}));
-    int64_t bnPack = kTileN / packFactor;
-    preGridX = K / kTileK;
-    preGridY = N / kTileN;
-    preRows = kTileK;
-    preWidth = kTileN;
-    Value pk = dt.pid(0), pn = dt.pid(1);
-    Value kBase = db.create<arith::MulIOp>(loc, pk, dt.integer(kTileK));
-    Value gScalar = db.create<arith::DivUIOp>(loc, kBase, dt.integer(G));
-    Value qwCompact, qzCompact1D, sc1D;
-    if (isCutile) {
-      qwCompact = readMatrixRectangle(dt, dqQw, {pk, pn}, {kTileK, bnPack},
-                                       caps.allowTensorMemory);
-      if (!dt.elem(qwCompact.getType()).isInteger(32)) {
-        Value u = tileCast<arith::ExtUIOp>(dt, qwCompact, db.getI32Type());
-        qwCompact = db.create<arith::AndIOp>(loc, u, dlit(255, u.getType()));
-      }
-      if (spec->hasZeroView) {
-        Value qz2D = readMatrixRectangle(dt, dqQz, {gScalar, pn},
-                                          {1, bnPack}, false);
-        qzCompact1D = reshapeMatrixTile(dt, qz2D, {bnPack});
-        if (!dt.elem(qz2D.getType()).isInteger(32)) {
-          Value u = tileCast<arith::ExtUIOp>(dt, qzCompact1D, db.getI32Type());
-          qzCompact1D =
-              db.create<arith::AndIOp>(loc, u, dlit(255, u.getType()));
-        }
-      }
-      Value sc2D = readMatrixRectangle(dt, dqSc, {gScalar, pn}, {1, kTileN}, false);
-      sc1D = reshapeMatrixTile(dt, sc2D, {kTileN});
-    } else {
-      Value kOffs = dt.stepped(kBase, kTileK);
-      Value npBase = db.create<arith::MulIOp>(loc, pn, dt.integer(bnPack));
-      Value npOffs = dt.stepped(npBase, bnPack);
-      Value nBase = db.create<arith::MulIOp>(loc, pn, dt.integer(kTileN));
-      Value nOffs = dt.stepped(nBase, kTileN);
-      qwCompact = readPacked(dqQw, dt.address(dqQw, {kOffs, npOffs}, {0, 1}),
-                             Value(), /*evictLast=*/true);
-      if (spec->hasZeroView)
-        qzCompact1D =
-            readPacked(dqQz, dt.address(dqQz, {gScalar, npOffs}, {-1, 0}),
-                       Value(), /*evictLast=*/true);
-      sc1D = dt.read(dqSc, dt.address(dqSc, {gScalar, nOffs}, {-1, 0}));
-      sc1D.getDefiningOp()->setAttr("eviction_policy",
-                                    db.getStringAttr("evict_last"));
-    }
-    Value qwRaw = reshapeMatrixTile(dt,
-        expandMatrixTile(dt, qwCompact, {kTileK, bnPack, packFactor}, 2), {kTileK, kTileN});
-    Value colLanes = dt.lanes(kTileN);
-    Value subLane =
-        db.create<arith::RemUIOp>(loc, colLanes, dlit(packFactor, colLanes.getType()));
-    Value sh1D = packedLaneShift(dt, subLane, *spec);
-    Type rhsI32Ty = dt.shaped({kTileK, kTileN}, db.getI32Type());
-    Value wCode = db.create<arith::AndIOp>(
-        loc, db.create<arith::ShRUIOp>(loc, qwRaw, dt.like(sh1D, rhsI32Ty, 1)),
-        dlit(codeMaskVal, rhsI32Ty));
-    Value zCode1D;
-    if (spec->hasZeroView) {
-      Value qz1D = reshapeMatrixTile(dt, expandMatrixTile(dt, qzCompact1D, {bnPack, packFactor}, 1),
-                            {kTileN});
-      zCode1D = db.create<arith::AndIOp>(
-          loc, db.create<arith::ShRUIOp>(loc, qz1D, sh1D),
-          dlit(codeMaskVal, qz1D.getType()));
-    }
-    Value decoded = decodeGroupedWeights(dt, wCode, zCode1D, sc1D,
-                                           lhsElem, *spec, /*bcastAxis=*/1, /*exactHalf=*/true);
-    if (isCutile) {
-      db.create<iblock::MatrixRectWrite>(loc, dqWs, decoded, ValueRange{pk, pn});
-    } else {
-      Value kOffs = dt.stepped(kBase, kTileK);
-      Value nOffs =
-          dt.stepped(db.create<arith::MulIOp>(loc, pn, dt.integer(kTileN)),
-                     kTileN);
-      dt.write(dqWs, dt.address(dqWs, {kOffs, nOffs}, {0, 1}), decoded);
-    }
-  }
-  db.create<iblock::end>(loc);
-
-  // 2. Append workspace argument to @kernel and lower Stage 2 GEMM.
-  unsigned mainWsSlot = fn.getNumArguments();
-  fn.insertArgument(mainWsSlot, wsMemTy, {}, loc);
-  fn.setArgAttr(mainWsSlot, "block.shape", fb.getDenseI64ArrayAttr({K, N}));
-  fn.setArgAttr(mainWsSlot, "block.strides", fb.getDenseI64ArrayAttr({N, 1}));
-  Value mainWs = fn.getArgument(mainWsSlot);
-
-  Tiles tiles(fn, "matrix", "");
-  tiles.blockFragments = true;
-  tiles.sourceDot = &p.dot;
-  if (p.domain.hasAttr("block.split_library")) {
-    tiles.program->setAttr("block.split_library", fb.getUnitAttr());
-    fn->setAttr("block.library_gemm", fb.getUnitAttr());
-    SmallVector<NamedAttribute, 1> implAttrs;
-    if (!caps.libraryGemmImpl.empty())
-      implAttrs.push_back(
-          fb.getNamedAttr("ci.implementation", fb.getStringAttr(caps.libraryGemmImpl)));
-    tiles.b.create<iblock::MatrixLibraryGemm>(
-        loc, TypeRange{}, ValueRange{lhsArg, mainWs, outArg}, implAttrs);
-  } else {
-    if (failed(matrixTiles(tiles, p, caps, mainWs))) {
-      tiles.program->erase();
-      fn.eraseArgument(mainWsSlot);
-      dqFn.erase();
-      return failure();
-    }
-  }
-  tiles.b.create<iblock::end>(loc);
-
-  // 3. Stamp pre-stage manifest JSON metadata on @kernel.
-  llvm::json::Array slotArr;
-  for (int64_t s : dqArgSlots)
-    slotArr.push_back(s);
-  llvm::json::Object preNative =
-      isCutile ? llvm::json::Object{{"num_ctas", 1}, {"occupancy", 4}, {"opt_level", 3}}
-               : llvm::json::Object{{"num_warps", 4}, {"num_stages", 1}};
-  StringRef wsDtype = lhsElem.isF16()    ? "f16"
-                      : lhsElem.isBF16() ? "bf16"
-                                         : "f32";
-  llvm::json::Object preObj{
-      {"entry", "dequant_rhs"},
-      {"workspace",
-       llvm::json::Object{{"shape", llvm::json::Array{K, N}},
-                          {"dtype", wsDtype.str()}}},
-      {"arg_slots", std::move(slotArr)},
-      {"grid", llvm::json::Array{preGridX, preGridY, 1}},
-      {"rows", preRows},
-      {"width", preWidth},
-      {"native", std::move(preNative)},
-      {"lhs_slot", int64_t(cast<BlockArgument>(lhsArg).getArgNumber())},
-      {"out_slot", int64_t(cast<BlockArgument>(outArg).getArgNumber())}};
-  std::string preStr;
-  llvm::raw_string_ostream(preStr) << llvm::json::Value(std::move(preObj));
-  fn->setAttr("block.pre_stage", fb.getStringAttr(preStr));
-  fn->setAttr("block.split_dequant", fb.getUnitAttr());
-  return success();
-}
-
 void bindPackedViews(MatrixAccess &p, const MatrixTarget &caps) {
   if (caps.scaledAccess != MatrixTarget::ScaledAccess::CompleteArrays ||
       !p.dot.hasAttr("block.encoded_panel"))
@@ -541,68 +238,37 @@ void bindPackedViews(MatrixAccess &p, const MatrixTarget &caps) {
   p.fn->setAttr("block.native_views", views.getDictionary(b.getContext()));
 }
 
-struct PlaceMatrix : OpRewritePattern<iblock::MatrixDomain> {
-  PlaceMatrix(MLIRContext *ctx, const MatrixTarget &caps)
-      : OpRewritePattern(ctx), caps(caps) {}
-
-  LogicalResult matchAndRewrite(iblock::MatrixDomain op,
-                                PatternRewriter &rewriter) const override {
-    auto fn = op->getParentOfType<func::FuncOp>();
-    MatrixAccess access(fn);
-    if (op->hasAttr("block.split_dequant")) {
-      if (failed(splitGroupedRhsProgram(fn, access, caps)))
-        return failure();
-    } else {
-      bindPackedViews(access, caps);
-      Tiles tiles(fn, "matrix", "");
-      tiles.blockFragments = true;
-      tiles.sourceDot = &access.dot;
-      auto result = isa<iblock::MatrixContract, iblock::MatrixSparseMatrix>(access.dot)
-                        ? matrixTiles(tiles, access, caps)
-                        : placeEncodedTiles(tiles, access, caps);
-      if (failed(result)) {
-        rewriter.eraseOp(tiles.program);
-        return failure();
-      }
-      tiles.b.create<iblock::end>(tiles.loc);
-    }
-    if (caps.globalTransfer == MatrixTarget::GlobalTransfer::Descriptor)
-      stepDescriptorLoops(fn, iblock::MatrixDescRead::getOperationName());
-    fn.walk([&](scf::ForOp loop) {
-      if (!loop->hasAttr("block.pipeline_stages") ||
-          caps.globalTransfer != MatrixTarget::GlobalTransfer::Rectangular)
-        return;
-      loop.walk([&](iblock::MatrixRectRead read) {
-        read.setLatency(8);
-      });
+void finishMatrixPlacement(func::FuncOp fn, const MatrixTarget &caps) {
+  if (caps.globalTransfer == MatrixTarget::GlobalTransfer::Descriptor)
+    stepDescriptorLoops(fn, iblock::MatrixDescRead::getOperationName());
+  fn.walk([&](scf::ForOp loop) {
+    if (!loop->hasAttr("block.pipeline_stages") ||
+        caps.globalTransfer != MatrixTarget::GlobalTransfer::Rectangular)
+      return;
+    loop.walk([&](iblock::MatrixRectRead read) {
+      read.setLatency(8);
     });
-    rewriter.eraseOp(op);
-    return success();
-  }
+  });
+}
 
-  const MatrixTarget &caps;
-};
+namespace {
+LogicalResult placeDense(Tiles &t, MatrixAccess &p, const MatrixTarget &caps) {
+  return placeDenseTiles(t, p, caps, {});
+}
 } // namespace
 } // namespace intentdsl::block
 
 namespace CI_UNIT_NAMESPACE {
 void registerMatrixPrograms(compilerinfra::Unit &unit) {
-  using namespace compilerinfra;
-  using namespace mlir;
   using namespace intentdsl::block;
-  unit.patterns.push_back(
-      {{"place-matrix", "block@normalized", PatternKind::Rewrite,
-        {intentdsl::iblock::MatrixDomain::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
-          auto *caps = p.services.get<MatrixTarget>();
-          if (caps && caps->globalTransfer != MatrixTarget::GlobalTransfer::None)
-            patterns.add<PlaceMatrix>(patterns.getContext(), *caps);
-        }, true, {},
-        [](DialectRegistry &registry) {
-          registry.insert<intentdsl::iblock::IblockDialect, arith::ArithDialect,
-                          scf::SCFDialect, math::MathDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+  registerMatrixPlacement<intentdsl::iblock::MatrixContract>(
+      unit, "dense-matrix-product", placeDense, COMPILERINFRA_SOURCE);
+  registerMatrixPlacement<intentdsl::iblock::MatrixSparseMatrix>(
+      unit, "sparse-matrix-product", placeDense, COMPILERINFRA_SOURCE);
+  registerRecordProducts(unit);
+  registerScaledMatrices(unit);
+  registerWindowMatrix(unit);
+  registerGroupedWeights(unit);
   registerMatrixTransferPatterns(unit);
 }
 } // namespace CI_UNIT_NAMESPACE
