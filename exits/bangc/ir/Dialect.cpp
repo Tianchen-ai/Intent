@@ -17,6 +17,7 @@
 #include "Attrs.cpp.inc"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
+using mlir::BFloat16Type;
 #define GET_OP_CLASSES
 #include "Ops.cpp.inc"
 
@@ -96,14 +97,13 @@ struct I16AccContract
   }
 };
 
+template <typename Op>
 struct WramConvContract
     : public compilerinfra::ContractOpInterface::ExternalModel<
-          WramConvContract, WramConvOp> {
-  static bool isInteger(Operation *op) {
-    return op->getNumOperands() == 4 && isa<MemRefType>(op->getOperand(3).getType());
-  }
+          WramConvContract<Op>, Op> {
+  static constexpr bool integer = std::is_same_v<Op, WramConvI8Op>;
   Type getAccumulatorType(Operation *op) const {
-    if (isInteger(op))
+    if constexpr (integer)
       return IntegerType::get(op->getContext(), 32);
     return Float32Type::get(op->getContext());
   }
@@ -112,7 +112,7 @@ struct WramConvContract
     auto bk = op->getAttrOfType<IntegerAttr>("bk");
     if (!bn || bn.getInt() <= 0 || !bk || bk.getInt() <= 0 || op->getNumOperands() != 4)
       return failure();
-    if (isInteger(op)) {
+    if constexpr (integer) {
       if (bk.getInt() > 1024)
         return failure();
       auto acc = dyn_cast<MemRefType>(op->getOperand(0).getType());
@@ -138,7 +138,7 @@ struct WramConvContract
   LogicalResult verifyLayoutAndAddressSpace(Operation *op) const {
     if (op->getNumOperands() != 4)
       return failure();
-    if (isInteger(op))
+    if constexpr (integer)
       return success(hasMemSpace(op->getOperand(0), 1) &&
                      hasMemSpace(op->getOperand(1), 1) &&
                      hasMemSpace(op->getOperand(2), 1) &&
@@ -248,28 +248,27 @@ struct CnnlMatmulContract
   }
 };
 
+template <typename Op>
 struct CnnlRowContract
     : public compilerinfra::ContractOpInterface::ExternalModel<
-          CnnlRowContract, CnnlRowOp> {
+          CnnlRowContract<Op>, Op> {
   Type getAccumulatorType(Operation *op) const {
-    auto kind = cast<CnnlRowOp>(op).getKind();
-    if (kind == "transpose" || kind == "gather_rows")
+    if constexpr (std::is_same_v<Op, CnnlTransposeOp> ||
+                  std::is_same_v<Op, CnnlGatherRowsOp>)
       return {};
     return Float32Type::get(op->getContext());
   }
-  arith::FastMathFlags getRequiredFastMath(Operation *op) const {
-    StringRef k = cast<CnnlRowOp>(op).getKind();
-    if (k == "softmax")
+  arith::FastMathFlags getRequiredFastMath(Operation *) const {
+    if constexpr (std::is_same_v<Op, CnnlSoftmaxOp>)
       return arith::FastMathFlags::afn | arith::FastMathFlags::arcp |
              arith::FastMathFlags::reassoc;
-    if (k == "layer_norm")
+    if constexpr (std::is_same_v<Op, CnnlLayerNormOp>)
       return arith::FastMathFlags::afn | arith::FastMathFlags::reassoc;
     return arith::FastMathFlags::none;
   }
   LogicalResult verifyShapeAndTypes(Operation *op) const {
-    auto rop = cast<CnnlRowOp>(op);
-    StringRef k = rop.getKind();
-    if (k == "gather_rows") {
+    auto rop = cast<Op>(op);
+    if constexpr (std::is_same_v<Op, CnnlGatherRowsOp>) {
       if (op->getNumOperands() != 3)
         return failure();
       auto table = dyn_cast<MemRefType>(op->getOperand(0).getType());
@@ -284,7 +283,7 @@ struct CnnlRowContract
                      (bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8) &&
                      table.getElementTypeBitWidth() == 8 * bytes);
     }
-    if (k == "transpose") {
+    if constexpr (std::is_same_v<Op, CnnlTransposeOp>) {
       if (op->getNumOperands() != 2)
         return failure();
       auto x = dyn_cast<MemRefType>(op->getOperand(0).getType());
@@ -302,7 +301,7 @@ struct CnnlRowContract
       return (dt == 1 && t.isF16()) || (dt == 2 && t.isF32()) ||
              (dt == 17 && t.isBF16());
     };
-    if (k == "softmax") {
+    if constexpr (std::is_same_v<Op, CnnlSoftmaxOp>) {
       if (op->getNumOperands() != 2)
         return failure();
       auto x = dyn_cast<MemRefType>(op->getOperand(0).getType());
@@ -311,7 +310,7 @@ struct CnnlRowContract
                      x.getElementType() == y.getElementType() &&
                      matchesDt(x.getElementType()));
     }
-    if (k == "layer_norm") {
+    if constexpr (std::is_same_v<Op, CnnlLayerNormOp>) {
       if (op->getNumOperands() != 5 || !op->getOperand(4).getType().isF32())
         return failure();
       auto x = dyn_cast<MemRefType>(op->getOperand(0).getType());
@@ -429,19 +428,9 @@ void MomentSetOp::getEffects(EffectList &effects) {
 }
 
 void WramConvOp::getEffects(EffectList &effects) {
-  Operation *op = getOperation();
-  if (op->getNumOperands() == 4) {
-    if (WramConvContract::isInteger(op)) {
-      addReadWrite(effects, op, 0);
-      addWrite(effects, op, 1);
-      addRead(effects, op, 2);
-      addRead(effects, op, 3);
-    } else {
-      addReadWrite(effects, op, 0);
-      addRead(effects, op, 1);
-      addRead(effects, op, 2);
-    }
-  }
+  addReadWrite(effects, getOperation(), 0);
+  addRead(effects, getOperation(), 1);
+  addRead(effects, getOperation(), 2);
 }
 
 void CycleMulOp::getEffects(EffectList &effects) {
@@ -542,11 +531,6 @@ void VecScalarOp::getEffects(EffectList &effects) {
   addRead(effects, op, 1);
 }
 
-void VecCastOp::getEffects(EffectList &effects) {
-  Operation *op = getOperation();
-  addWrite(effects, op, 0);
-  addRead(effects, op, 1);
-}
 
 void MaskZeroB16Op::getEffects(EffectList &effects) {
   auto *op = getOperation();
@@ -764,22 +748,6 @@ void CnnlMatmulOp::getEffects(EffectList &effects) {
   addWrite(effects, op, static_cast<unsigned>(getDstSlot()));
 }
 
-void CnnlRowOp::getEffects(EffectList &effects) {
-  Operation *op = getOperation();
-  if (getKind() == "gather_rows") {
-    addRead(effects, op, 0);
-    addRead(effects, op, 1);
-    addWrite(effects, op, 2);
-  } else if (getKind() == "layer_norm") {
-    addRead(effects, op, 0);
-    addRead(effects, op, 1);
-    addRead(effects, op, 2);
-    addWrite(effects, op, 3);
-  } else {
-    addRead(effects, op, 0);
-    addWrite(effects, op, 1);
-  }
-}
 
 void SymbolOp::inferResultRanges(ArrayRef<ConstantIntRanges>,
                                  SetIntRangeFn setResultRange) {
@@ -942,7 +910,8 @@ void BangcSrcDialect::initialize() {
 #include "Ops.cpp.inc"
       >();
   auto *ctx = getContext();
-  WramConvOp::attachInterface<WramConvContract>(*ctx);
+  WramConvOp::attachInterface<WramConvContract<WramConvOp>>(*ctx);
+  WramConvI8Op::attachInterface<WramConvContract<WramConvI8Op>>(*ctx);
   CycleMulOp::attachInterface<F32AccContract<CycleMulOp>>(*ctx);
   VecMinScalarOp::attachInterface<F32AccContract<VecMinScalarOp>>(*ctx);
   Bf16PanelGuardOp::attachInterface<I16AccContract<Bf16PanelGuardOp>>(*ctx);
@@ -986,7 +955,10 @@ void BangcSrcDialect::initialize() {
   PhiloxUniformOp::attachInterface<I32AccContract<PhiloxUniformOp>>(*ctx);
   PhiloxAtOp::attachInterface<I32AccContract<PhiloxAtOp>>(*ctx);
   CnnlMatmulOp::attachInterface<CnnlMatmulContract>(*ctx);
-  CnnlRowOp::attachInterface<CnnlRowContract>(*ctx);
+  CnnlGatherRowsOp::attachInterface<CnnlRowContract<CnnlGatherRowsOp>>(*ctx);
+  CnnlTransposeOp::attachInterface<CnnlRowContract<CnnlTransposeOp>>(*ctx);
+  CnnlSoftmaxOp::attachInterface<CnnlRowContract<CnnlSoftmaxOp>>(*ctx);
+  CnnlLayerNormOp::attachInterface<CnnlRowContract<CnnlLayerNormOp>>(*ctx);
   AddressOp::attachInterface<AddressLinearModel>(*ctx);
   AddressOp::attachInterface<AddressTiledAccessModel>(*ctx);
 }

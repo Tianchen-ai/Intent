@@ -79,7 +79,7 @@ TerminalPrinter rowPrinter() {
   rules.rule<OrderedProgramOp>() = PrintRule::format(
       "#include <bang.h>\n#include <cnrt.h>\n#include <math.h>");
   rules.rule<NramAllocOp>() = PrintRule::format(
-      "__nram__ unsigned char $r0[BYTES] __attribute__((aligned(128)));");
+      "__nram__ unsigned char $r0[BYTES] __attribute__((aligned({alignment})));");
   rules.rule<IsMpuOp>() =
       PrintRule::format("unsigned char $r0 = __is_mpu();");
   rules.rule<DimOp>() = PrintRule::format("long long $r0 = $0_d{axis};");
@@ -110,19 +110,19 @@ TerminalPrinter rowPrinter() {
       PrintRule::format("select_ordered($0,$1,$2,$3,(int)$4,(int)$5,(int)$6);");
   rules.rule<KeyHistogramOp>() =
       PrintRule::format("tile_key_histogram($0,$1,$2,$3,$4,(int)$5,(int)$6);");
-  rules.rule<ScalarAtomicOp>() = PrintRule::local([](const LocalOpView &v,PrintPoint at,PrintContext &c)->llvm::Error {
-    if(at!=PrintPoint::Enter)return llvm::Error::success();
-    auto kind=v.attrOfType<StringAttr>("kind").getValue();
-    StringRef fn=kind=="compare_exchange"?"cas":(kind=="store"||kind=="exchange")?"exch":kind=="load"?"add":kind;
-    auto out=v.result(0).str();
-    c.line("__nram__ int "+out+"_old;");
-    std::string args="&"+out+"_old,"+v.operand(0).str();
-    if(kind=="load")args+=",0";
-    for(unsigned i=1;i<v.numOperands();++i)args+=","+v.operand(i).str();
-    c.line("__bang_atomic_"+fn.str()+"("+args+");");
-    c.line("int "+out+" = "+out+"_old;");
+  rules.enter<ScalarAtomicOp>([](const LocalOpView &view, PrintContext &c) {
+    auto instruction = view.attrOfType<AtomicInstructionAttr>("instruction").getValue();
+    std::string out = view.result(0).str();
+    c.line("__nram__ int " + out + "_old;");
+    std::string args = "&" + out + "_old," + view.operand(0).str();
+    for (StringRef operand : view.operands().drop_front())
+      args += "," + operand.str();
+    c.line("__bang_atomic_" + stringifyAtomicInstruction(instruction) + "(" + args + ");");
+    c.line("int " + out + " = " + out + "_old;");
     return llvm::Error::success();
   });
+  rules.rule<AtomicReadByAddOp>() = PrintRule::format(
+      "__nram__ int $r0_old;\n__bang_atomic_add(&$r0_old,$0,0);\nint $r0 = $r0_old;");
   rules.rule<AtomicAddOp>() =
       PrintRule::format("__bang_atomic_add($0, $1, $2, (int)($3));");
   rules.rule<MaskZeroB16Op>() = PrintRule::format(
@@ -212,143 +212,61 @@ TerminalPrinter rowPrinter() {
                return llvm::Error::success();
              });
 
-  rules.enter<VecScalarOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto opcode = view.attrOfType<VecScalarOpcodeAttr>("op").getValue();
-               auto sc = view.operand(2).str();
-               if (opcode == VecScalarOpcode::ArithmeticShiftRight ||
-                   opcode == VecScalarOpcode::ShiftLeft) {
-                 auto fn = opcode == VecScalarOpcode::ArithmeticShiftRight
-                               ? "__cn_vector_shift_right_arithmetic_scalar_s32"
-                               : "__cn_vector_shift_left_scalar_s32";
-                 c.line(std::string(fn) + "((int)(" + view.operand(3).str() +
-                        ")," + view.operand(0).str() + "," +
-                        view.operand(1).str() + "," + sc + ");");
-                 return llvm::Error::success();
-               }
-               bool subtract = opcode == VecScalarOpcode::Sub;
-               StringRef fnName = subtract ? "add" : stringifyVecScalarOpcode(opcode);
-               std::string scExpr = subtract ? "-(" + sc + ")" : sc;
-               c.line("__bang_" + fnName + "_scalar(" + view.operand(0).str() +
-                      ", " + view.operand(1).str() + ", " + scExpr + ", (int)(" +
-                      view.operand(3).str() + "));");
-               return llvm::Error::success();
-             });
+  rules.enter<VecScalarOp>([](const LocalOpView &view, PrintContext &c) {
+    auto opcode = view.attrOfType<VecScalarOpcodeAttr>("op").getValue();
+    c.line("__bang_" + stringifyVecScalarOpcode(opcode) + "_scalar(" +
+           view.operand(0) + ", " + view.operand(1) + ", " + view.operand(2) +
+           ", (int)(" + view.operand(3) + "));");
+    return llvm::Error::success();
+  });
+  rules.rule<VecShiftRightArithmeticOp>() = PrintRule::format(
+      "__cn_vector_shift_right_arithmetic_scalar_s32((int)($3),$0,$1,$2);");
+  rules.rule<VecAddNegatedScalarOp>() = PrintRule::format(
+      "__bang_add_scalar($0, $1, -($2), (int)($3));");
 
-  rules.enter<VecCastOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto kind = view.attrOfType<VecCastKindAttr>("kind").getValue();
-               if (kind == VecCastKind::I32ToU8) {
-                 c.line("__cn_vector_cast_s32_to_u8((int)(" +
-                        view.operand(2).str() + ")," + view.operand(0).str() +
-                        "," + view.operand(1).str() + ");");
-                 return llvm::Error::success();
-               }
-               if (kind == VecCastKind::I32ToF32) {
-                 // Neuware bang_device_functions_decls.h specifies nearest-even
-                 // rounding for __bang_int322float_rn, with zero scale here.
-                 c.line("__bang_int322float_rn(" + view.operand(0).str() + "," +
-                        view.operand(1).str() + ",(int)(" +
-                        view.operand(2).str() + "),0);");
-                 return llvm::Error::success();
-               }
-               if (kind == VecCastKind::F32ToF16IEEE) {
-                 c.line("__cn_vector_cast_f32_to_f16_rn((int)(" +
-                        view.operand(2).str() + "), " + view.operand(0).str() +
-                        ", " + view.operand(1).str() + ");");
-                 return llvm::Error::success();
-               }
-               std::string fnName = kind == VecCastKind::F32ToF16
-                                        ? "__bang_float2half_rn"
-                                        : "__bang_half2float";
-               c.line(fnName + "(" + view.operand(0).str() + ", " +
-                      view.operand(1).str() + ", (int)(" +
-                      view.operand(2).str() + "));");
-               return llvm::Error::success();
-             });
+  // Neuware specifies nearest-even for __bang_int322float_rn with zero scale.
+  rules.rule<VecI32ToF32Op>() =
+      PrintRule::format("__bang_int322float_rn($0,$1,(int)($2),0);");
+  rules.rule<VecF32ToF16RneOp>() =
+      PrintRule::format("__cn_vector_cast_f32_to_f16_rn((int)($2), $0, $1);");
+  rules.rule<VecF32ToF16Op>() =
+      PrintRule::format("__bang_float2half_rn($0, $1, (int)($2));");
+  rules.rule<VecF16ToF32Op>() =
+      PrintRule::format("__bang_half2float($0, $1, (int)($2));");
 
-  rules.enter<ScalarMathOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto k = view.attrOfType<StringAttr>("op").getValue();
-               auto res = view.result(0).str();
-               auto t = ctype(view.resultType(0));
-               auto a0 = view.operand(0).str();
-               if (k == "volatile_mul") {
-                 c.line("volatile " + t + " " + res + "_v = " + a0 + " * " +
-                        view.operand(1).str() + "; " + t + " " + res + " = " +
-                        res + "_v;");
-                 return llvm::Error::success();
-               }
-               std::string expr;
-               if (k == "sqrt")
-                 expr = "sqrtf(" + a0 + ")";
-               else if (k == "rsqrt")
-                 expr = "(1.0f / sqrtf(" + a0 + "))";
-               else if (k == "exp")
-                 expr = "expf(" + a0 + ")";
-               else if (k == "exp2")
-                 expr = "exp2f(" + a0 + ")";
-               else if (k == "log")
-                 expr = "logf(" + a0 + ")";
-               else if (k == "fabs")
-                 expr = "fabsf(" + a0 + ")";
-               else if (k == "floor")
-                 expr = "floorf(" + a0 + ")";
-               else if (k == "min_ieee") {
-                 auto a1 = view.operand(1).str();
-                 expr = "(isnan((float)(" + a0 + ")) ? (" + a0 +
-                        ") : (isnan((float)(" + a1 + ")) ? (" + a1 +
-                        ") : fminf(" + a0 + ", " + a1 + ")))";
-               } else if (k == "max_num")
-                 expr = "fmaxf(" + a0 + ", " + view.operand(1).str() + ")";
-               else if (k == "maximum_nan") {
-                 auto a1 = view.operand(1).str();
-                 expr = "(isnan((float)(" + a0 + ")) || isnan((float)(" + a1 +
-                        ")) ? NAN : fmaxf(" + a0 + ", " + a1 + "))";
-               } else
-                 expr = "(" + t + ")(" + a0 + ")";
-               c.line(t + " " + res + " = " + expr + ";");
-               return llvm::Error::success();
-             });
+  auto unary = [&]<typename Op>(StringRef fn) {
+    rules.enter<Op>([fn](const LocalOpView &view, PrintContext &c) {
+      c.line(ctype(view.resultType(0)) + " " + view.result(0) + " = " +
+             fn + "(" + view.operand(0) + ");");
+      return llvm::Error::success();
+    });
+  };
+  unary.operator()<ScalarSqrtOp>("sqrtf");
+  unary.operator()<ScalarExpOp>("expf");
+  unary.operator()<ScalarExp2Op>("exp2f");
+  unary.operator()<ScalarLogOp>("logf");
+  unary.operator()<ScalarAbsOp>("fabsf");
+  unary.operator()<ScalarFloorOp>("floorf");
+  rules.rule<ScalarRsqrtOp>() =
+      PrintRule::format("float $r0 = (1.0f / sqrtf($0));");
+  rules.rule<ScalarMinimumOp>() = PrintRule::format(
+      "float $r0 = (isnan((float)($0)) ? ($0) : (isnan((float)($1)) ? ($1) : "
+      "fminf($0, $1)));");
 
-  rules.enter<RowReduceOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto alg = view.attrOfType<StringAttr>("algebra").getValue();
-               auto modeAttr = view.attrOfType<StringAttr>("mode");
-               StringRef mode = modeAttr ? modeAttr.getValue() : "full";
-               if (alg == "sum" && mode == "stage") {
-                 c.line("group_sum_stage(" + view.operand(1).str() + ", " +
-                        view.operand(2).str() + ", (int)(" +
-                        view.operand(3).str() + "), (int)(" +
-                        view.operand(4).str() + "), (int)(" +
-                        view.operand(5).str() + "));");
-                 return llvm::Error::success();
-               }
-               if (alg == "sum" && mode == "finish") {
-                 c.line("group_sum_finish(" + view.operand(0).str() + ", " +
-                        view.operand(1).str() + ", " + view.operand(2).str() +
-                        ", (int)(" + view.operand(3).str() + "), (int)(" +
-                        view.operand(4).str() + "), (int)(" +
-                        view.operand(5).str() + "));");
-                 return llvm::Error::success();
-               }
-               std::string fnName =
-                   alg == "sum" ? "group_sum" : "group_max_num";
-               c.line(fnName + "(" + view.operand(0).str() + ", " +
-                      view.operand(1).str() + ", " + view.operand(2).str() +
-                      ", (int)(" + view.operand(3).str() + "), (int)(" +
-                      view.operand(4).str() + "), (int)(" +
-                      view.operand(5).str() + "));");
-               return llvm::Error::success();
-             });
+  rules.enter<RowReduceOp>([](const LocalOpView &view, PrintContext &c) {
+    auto reduction = view.attrOfType<RowReductionAttr>("reduction").getValue();
+    c.line(stringifyRowReduction(reduction) + "(" + view.operand(0) + ", " +
+           view.operand(1) + ", " + view.operand(2) + ", (int)(" +
+           view.operand(3) + "), (int)(" + view.operand(4) + "), (int)(" +
+           view.operand(5) + "));");
+    return llvm::Error::success();
+  });
 
   rules.enter<TileTransposeOp>(
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto ty = cast<MemRefType>(view.operandType(0));
-               unsigned bits = ty.getElementTypeBitWidth();
-               std::string fnName = bits == 8    ? "transpose_tile_b8"
-                                    : bits == 16 ? "transpose_tile_b16"
-                                                 : "transpose_tile_b32";
+               auto instruction =
+                   view.attrOfType<TransposeInstructionAttr>("instruction").getValue();
+               auto fnName = stringifyTransposeInstruction(instruction);
                c.line(fnName + "(" + view.operand(0).str() + ", " +
                       view.operand(1).str() + ", (int)(" +
                       view.operand(2).str() + "), (int)(" +
@@ -365,20 +283,6 @@ TerminalPrinter rowPrinter() {
                    std::to_string(view.attrOfType<IntegerAttr>("bn").getInt());
                auto bk =
                    std::to_string(view.attrOfType<IntegerAttr>("bk").getInt());
-               if (element.isInteger(8)) {
-                 auto acc = view.operand(0).str(),
-                      part = view.operand(1).str(),
-                      lhs = view.operand(2).str(),
-                      flt = view.operand(3).str();
-                 c.line("__bang_conv(" + part + ", (signed char *)" + lhs +
-                        ", (signed char *)" + flt + ", " + bk + ", " + bm +
-                        ", 1, 1, 1, 1, 1, " + bn + ", 0);");
-                 c.line("__bang_float2int32_rn((int *)" + part + ", " + part +
-                        ", " + bm + " * " + bn + ", 0);");
-                 c.line("__bang_add(" + acc + ", " + acc + ", (int *)" + part +
-                        ", " + bm + " * " + bn + ");");
-                 return llvm::Error::success();
-               }
                auto acc = view.operand(0).str(), lhs = view.operand(1).str(),
                     flt = view.operand(2).str(), accum = view.operand(3).str();
                std::string ptrTy = element.isBF16() ? "bfloat16_t" : ctype(element);
@@ -392,36 +296,35 @@ TerminalPrinter rowPrinter() {
                return llvm::Error::success();
              });
 
-  rules.enter<Bf16TileOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto mode = view.attrOfType<StringAttr>("mode").getValue();
-               unsigned n = view.numOperands();
-               if (mode == "widen")
-                 c.line("widen_bf16_tile(" + view.operand(0).str() + ", " +
-                        view.operand(1).str() + ", (int)(" +
-                        view.operand(n - 1).str() + "));");
-               else if (n == 5)
-                 c.line("narrow_bf16_tile_fast(" + view.operand(0).str() +
-                        ", " + view.operand(1).str() + ", (unsigned short *)" +
-                        view.operand(2).str() + ", (int)(" +
-                        view.operand(3).str() + "), (int)(" +
-                        view.operand(4).str() + "));");
-               else
-                 c.line("narrow_bf16_tile(" + view.operand(0).str() + ", " +
-                        view.operand(1).str() + ", (int)(" +
-                        view.operand(2).str() + "), (int)(" +
-                        view.operand(3).str() + "));");
-               return llvm::Error::success();
-             });
+  rules.rule<WramConvI8Op>() = PrintRule::format(
+      "__bang_conv($1, (signed char *)$2, (signed char *)$3, {bk}, {bm}, 1, 1, 1, 1, 1, {bn}, 0);\n"
+      "__bang_float2int32_rn((int *)$1, $1, {bm} * {bn}, 0);\n"
+      "__bang_add($0, $0, (int *)$1, {bm} * {bn});");
+
+  rules.enter<Bf16TileOp>([](const LocalOpView &view, PrintContext &c) {
+    auto conversion = view.attrOfType<Bf16TileConversionAttr>("conversion").getValue();
+    auto fn = stringifyBf16TileConversion(conversion);
+    auto args = (fn + "(" + view.operand(0) + ", " + view.operand(1)).str();
+    switch (conversion) {
+    case Bf16TileConversion::Widen:
+      c.line(args + ", (int)(" + view.operand(3) + "));");
+      break;
+    case Bf16TileConversion::Narrow:
+      c.line(args + ", (int)(" + view.operand(2) + "), (int)(" + view.operand(3) + "));");
+      break;
+    case Bf16TileConversion::NarrowWithScratch:
+      c.line(args + ", (unsigned short *)" + view.operand(2) + ", (int)(" +
+             view.operand(3) + "), (int)(" + view.operand(4) + "));");
+      break;
+    }
+    return llvm::Error::success();
+  });
 
   rules.rule<VecGuardedDivOp>() = PrintRule::format(
       "guarded_reciprocal_product($0, $1, $2, $3, (int)($4), (int)($5));");
   rules.enter<VecDivRnOp>(
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               StringRef fnName =
-                   view.attrOfType<StringAttr>("mode").getValue() == "vg"
-                       ? "group_div_rn"
-                       : "certified_div_rn";
+               StringRef fnName = view.symbol();
                c.line((fnName + "(" + view.operand(0) + ", " +
                        view.operand(1) + ", " + view.operand(2) + ", " +
                        view.operand(3) + ", (int)(" + view.operand(4) +
@@ -449,11 +352,8 @@ TerminalPrinter rowPrinter() {
 
   rules.enter<VecBitSelectOp>(
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto mode = view.attrOfType<StringAttr>("mode").getValue();
-               std::string fnName = mode == "vv"   ? "vec_bitselect_vv"
-                                    : mode == "vs" ? "vec_bitselect_vs"
-                                                   : "vec_bitselect_sv";
-               c.line(fnName + "(" + view.operand(0).str() + ", (int *)" +
+               auto mode = view.attrOfType<VectorOperandsAttr>("mode").getValue();
+               c.line("vec_bitselect_" + stringifyVectorOperands(mode) + "(" + view.operand(0).str() + ", (int *)" +
                       view.operand(1).str() + ", (const int *)" +
                       view.operand(2).str() + ", " + view.operand(3).str() +
                       ", " + view.operand(4).str() + ", (int)(" +
@@ -461,21 +361,12 @@ TerminalPrinter rowPrinter() {
                return llvm::Error::success();
              });
 
-  rules.enter<Bf16ScalarOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto mode = view.attrOfType<StringAttr>("mode").getValue();
-               auto res = view.result(0).str();
-               auto t = ctype(view.resultType(0));
-               auto a0 = view.operand(0).str();
-               std::string expr =
-                   mode == "widen"    ? "widen_bf16(" + a0 + ")"
-                   : mode == "narrow" ? "round_bf16(" + a0 + ")"
-                                      : "round_bf16(widen_bf16(" + a0 +
-                                            ") * widen_bf16(" +
-                                            view.operand(1).str() + "))";
-               c.line(t + " " + res + " = " + expr + ";");
-               return llvm::Error::success();
-             });
+  rules.enter<Bf16ScalarOp>([](const LocalOpView &view, PrintContext &c) {
+    auto conversion = view.attrOfType<Bf16ScalarConversionAttr>("conversion").getValue();
+    c.line(ctype(view.resultType(0)) + " " + view.result(0) + " = " +
+           stringifyBf16ScalarConversion(conversion) + "(" + view.operand(0) + ");");
+    return llvm::Error::success();
+  });
 
   p.package = [](DictionaryAttr attrs,
                  const std::map<std::string, std::string> &files,
@@ -513,8 +404,6 @@ TerminalPrinter rowPrinter() {
       "$r0 = _rx.f; }}");
 
   p.forbidCodeStringAttrs = true;
-  p.allowEnumStringAttr(HostEnqueueOp::getOperationName(), "func_type",
-                        {"union4", "block"});
   p.allowEnumStringAttr(
       SymbolOp::getOperationName(), "name",
       {"B", "BK", "BM", "BN", "BYTES", "EB", "M", "N", "P", "R", "W",
@@ -527,30 +416,6 @@ TerminalPrinter rowPrinter() {
         op, "direction",
         {"GDRAM2NRAM", "GDRAM2SRAM", "NRAM2GDRAM", "NRAM2NRAM", "NRAM2SRAM",
          "NRAM2WRAM", "SRAM2NRAM", "SRAM2WRAM"});
-  p.allowEnumStringAttr(
-      SyncOp::getOperationName(), "domain",
-      {"io", "compute", "cluster", "sram_to_nram", "sram_to_wram",
-       "dram_to_nram", "move", "all"});
-  p.allowEnumStringAttr(
-      ScalarAtomicOp::getOperationName(), "kind",
-      {"add", "store", "load", "compare_exchange", "exchange", "and", "or",
-       "xor", "min", "max"});
-  p.allowEnumStringAttr(
-      ScalarMathOp::getOperationName(), "op",
-      {"volatile_mul", "sqrt", "rsqrt", "exp", "exp2", "log", "fabs", "floor",
-       "min_ieee", "max_num", "maximum_nan", "cast"});
-  p.allowEnumStringAttr(RowReduceOp::getOperationName(), "algebra", {"sum", "max_num"});
-  p.allowEnumStringAttr(RowReduceOp::getOperationName(), "mode",
-                        {"full", "stage", "finish"});
-  p.allowEnumStringAttr(VecBitSelectOp::getOperationName(), "mode", {"vv", "vs", "sv"});
-  p.allowEnumStringAttr(Bf16TileOp::getOperationName(), "mode", {"widen", "narrow"});
-  p.allowEnumStringAttr(VecDivRnOp::getOperationName(), "mode",
-                        {"vv", "vs", "sv", "vg"});
-  p.allowEnumStringAttr(Bf16ScalarOp::getOperationName(), "mode",
-                        {"widen", "narrow", "product"});
-  p.allowEnumStringAttr(LibraryEntryOp::getOperationName(), "kind", {"transpose", "softmax", "layer_norm", "gather_rows"});
-  p.allowEnumStringAttr(CnnlRowOp::getOperationName(), "kind",
-                        {"gather_rows", "transpose", "softmax", "layer_norm"});
   const std::initializer_list<StringRef> denormalModes = {
       "ieee",
       "preserve-sign",
@@ -575,11 +440,12 @@ TerminalPrinter rowPrinter() {
   for (StringRef op :
        {RowProgramOp::getOperationName(), MatrixProgramOp::getOperationName(),
         OrderedProgramOp::getOperationName(), CnnlMatmulOp::getOperationName(),
-        CnnlRowOp::getOperationName(), VecSqrtOp::getOperationName(),
+        CnnlGatherRowsOp::getOperationName(), CnnlTransposeOp::getOperationName(),
+        CnnlSoftmaxOp::getOperationName(), CnnlLayerNormOp::getOperationName(), VecSqrtOp::getOperationName(),
         VecDivApproxOp::getOperationName(), VecDivRnOp::getOperationName(),
         VecGuardedDivOp::getOperationName(), RowExpOp::getOperationName(), RowExp2Op::getOperationName(),
         RowExpAfnOp::getOperationName(), RowExp2AfnOp::getOperationName(), RowLogOp::getOperationName(),
-        WramConvOp::getOperationName(), arith::AddFOp::getOperationName(), arith::SubFOp::getOperationName(), arith::MulFOp::getOperationName(),
+        WramConvOp::getOperationName(), WramConvI8Op::getOperationName(), arith::AddFOp::getOperationName(), arith::SubFOp::getOperationName(), arith::MulFOp::getOperationName(),
         arith::DivFOp::getOperationName()})
     p.allowEnumStringAttr(op, "denormal-fp-math", denormalModes);
   return p;

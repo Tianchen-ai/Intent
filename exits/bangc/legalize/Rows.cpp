@@ -1,10 +1,20 @@
 #include "Rows.h"
+#include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/execution/block/ir/Grid.h"
 #include "llvm/Support/MathExtras.h"
+#include "mlir/Bytecode/BytecodeOpInterface.h"
+#include "mlir/Interfaces/InferIntRangeInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/storage/dsa/Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
+using namespace intentdsl::bangc_src;
 
 llvm::Error describeRowArtifact(func::FuncOp fn, llvm::raw_pwrite_stream &out) {
   auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.layout");
@@ -78,44 +88,50 @@ LogicalResult lowerLibraryToCallable(ModuleOp m) {
   if (!layout || !layout.contains("library_impl"))
     return fn.emitError("missing CNNL implementation");
   auto kind = layout.getAs<StringAttr>("library_kind");
-  auto &call = fn.front().front();
-  if (fn.front().getOperations().size() != 2 || !kind ||
-      call.getName().getStringRef() != "dsa.library_call")
+  auto call = dyn_cast<intentdsl::dsa::LibraryCall>(fn.front().front());
+  if (fn.front().getOperations().size() != 2 || !kind || !call ||
+      call.getArgs().empty())
     return fn.emitError("expected one CNNL call");
 
-  OpBuilder b(&call);
+  OpBuilder b(call);
   auto loc = fn.getLoc();
   fn->setAttr("bangc.entry", b.getStringAttr("intent_enqueue"));
-  OperationState progState(loc, "bangc_src.row_program");
-  progState.addAttribute("batch", layout.get("batch"));
-  progState.addAttribute("depth",
-                         b.getI64IntegerAttr(layout.getAs<IntegerAttr>("depth").getInt()));
-  for (unsigned i = 0; i < 3; ++i)
-    progState.addRegion();
-  auto *prog = b.create(progState);
+  auto prog = b.create<RowProgramOp>(loc, layout.getAs<IntegerAttr>("batch"),
+                                    layout.getAs<IntegerAttr>("depth"));
   for (auto &region : prog->getRegions())
     b.createBlock(&region);
 
-  OperationState wrapper(loc, "bangc_src.library_entry");
-  wrapper.addOperands(fn.getArguments());
-  wrapper.addAttribute("kind", kind);
-  wrapper.addRegion();
-  auto *entry = b.create(wrapper);
-  b.createBlock(&entry->getRegion(0));
-
-  auto in = cast<MemRefType>(call.getOperand(0).getType());
+  auto args = call.getArgs();
+  auto in = cast<MemRefType>(args.front().getType());
   auto type = in.getElementType();
   auto bytes = llvm::divideCeil(in.getElementTypeBitWidth(), 8u);
   int32_t dtype = type.isF16() ? 1 : type.isF32() ? 2 : type.isBF16() ? 17 : 0;
-  OperationState callee(loc, "bangc_src.cnnl_row_op");
-  callee.addOperands(call.getOperands());
-  callee.addAttribute("kind", kind);
-  callee.addAttribute("dtype_code", b.getI32IntegerAttr(dtype));
-  callee.addAttribute("elem_bytes", b.getI32IntegerAttr(bytes));
-  callee.addAttribute("ci.implementation", layout.get("library_impl"));
-  if (auto fm = call.getAttr("fastmath"))
-    callee.addAttribute("fastmath", fm);
-  b.create(callee);
+  auto entry = [&]<typename Op>() {
+    auto wrapper = b.create<Op>(loc, fn.getArguments());
+    b.createBlock(&wrapper.getBody());
+  };
+  Operation *callee;
+  if (kind == "gather_rows" && args.size() == 3) {
+    auto ids = cast<MemRefType>(args[1].getType());
+    entry.operator()<CnnlGatherRowsEntryOp>();
+    callee = b.create<CnnlGatherRowsOp>(loc, args[0], args[1], args[2],
+                                       ids.getElementTypeBitWidth(), dtype, bytes);
+  } else if (kind == "transpose" && args.size() == 2) {
+    entry.operator()<CnnlTransposeEntryOp>();
+    callee = b.create<CnnlTransposeOp>(loc, args[0], args[1], dtype, bytes);
+  } else if (kind == "softmax" && args.size() == 2) {
+    entry.operator()<CnnlSoftmaxEntryOp>();
+    callee = b.create<CnnlSoftmaxOp>(loc, args[0], args[1], dtype, bytes);
+  } else if (kind == "layer_norm" && args.size() == 5) {
+    entry.operator()<CnnlLayerNormEntryOp>();
+    callee = b.create<CnnlLayerNormOp>(loc, args[0], args[1], args[2], args[3],
+                                       args[4], dtype, bytes);
+  } else {
+    return call.emitOpError("unsupported CNNL row invocation");
+  }
+  callee->setAttr("ci.implementation", layout.get("library_impl"));
+  if (auto fm = call->getAttr("fastmath"))
+    callee->setAttr("fastmath", fm);
   call.erase();
 
   llvm::SmallVector<char> metadata;

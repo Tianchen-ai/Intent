@@ -72,12 +72,13 @@ struct StripSelect : LocalMapConversion<arith::SelectOp, resultMap> {
     bool yesStrip = isa<MemRefType>(yes.getType()), noStrip = isa<MemRefType>(no.getType());
     if (!isa<MemRefType>(flags.getType()) || !(yesStrip || noStrip))
       return b.notifyMatchFailure(op, "expected a resident mask and an FP32 strip");
-    StringRef mode = yesStrip ? (noStrip ? "vv" : "vs") : "sv";
+    auto mode = yesStrip ? (noStrip ? VectorOperands::VV : VectorOperands::VS)
+                         : VectorOperands::SV;
     constexpr StringLiteral implementation = "exits/bangc::ieee-vec-bitselect";
     if (auto error = profile.checkImplementation(implementation))
       return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
     auto result = b.create<VecBitSelectOp>(op.getLoc(), args.getOutput(), args.getScratch(),
-        flags, yes, no, args.getLanes(), b.getStringAttr(mode));
+        flags, yes, no, args.getLanes(), mode);
     result->setAttr("ci.implementation", b.getStringAttr(implementation));
     bindPatternRuntimeSource(b, *op, profile, implementation);
     b.eraseOp(op);

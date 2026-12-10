@@ -97,8 +97,10 @@ struct ConvertMatrixLaunch final : OpConversionPattern<MatrixLaunchOp> {
     auto kernel = b.create<DeviceKernelOp>(loc, fn.getArguments(), IntegerAttr{});
     b.inlineRegionBefore(op.getBody(), kernel.getBody(), kernel.getBody().end());
     b.createBlock(&program->getHost());
-    auto functionType = op.getCooperative() ? b.getStringAttr("union4") : StringAttr{};
-    b.create<HostEnqueueOp>(loc, fn.getArguments(), functionType, IntegerAttr{});
+    if (op.getCooperative())
+      b.create<UnionEnqueueOp>(loc, fn.getArguments());
+    else
+      b.create<BlockEnqueueOp>(loc, fn.getArguments());
     b.eraseOp(op);
     return success();
   }
@@ -108,8 +110,8 @@ struct ConvertF16Accumulator final : OpConversionPattern<NarrowF16AccumulatorOp>
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(NarrowF16AccumulatorOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
-    b.replaceOpWithNewOp<VecCastOp>(op, args.getOutput(), args.getAccumulator(),
-                                   args.getElements(), VecCastKind::F32ToF16);
+    b.replaceOpWithNewOp<VecF32ToF16Op>(op, args.getOutput(),
+                                       args.getAccumulator(), args.getElements());
     return success();
   }
 };

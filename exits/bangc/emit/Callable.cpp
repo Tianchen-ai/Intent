@@ -89,44 +89,46 @@ void registerCallableRules(Rules &rules) {
         return llvm::Error::success();
       });
 
-  rules.enter<HostEnqueueOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               c.line("extern \"C\" int intent_enqueue(" +
-                      formatArgs(view, true) + ", int cores, void *queue) {");
-               ++c.indent;
-               c.line("if (grid == 0) return 0;");
-               auto ft = view.attrOfType<StringAttr>("func_type");
-               if (ft && ft.getValue() == "union4") {
-                 c.line("cnrtDim3_t dim = {(unsigned)cores, 1, 1};");
-                 c.line(
-                     "tile<<<dim, cnrtFuncTypeUnion4, (cnrtQueue_t)queue>>>(" +
-                     formatArgs(view, false, true) + ");");
-               } else if (auto span = view.attrOfType<IntegerAttr>("dispatch_span")) {
-                 c.line("for (long long dispatch_begin = 0; dispatch_begin < grid;) {");
-                 ++c.indent;
-                 c.line("long long count = grid - dispatch_begin;");
-                 auto limit = std::to_string(span.getInt());
-                 c.line("if (count > " + limit + "LL) count = " + limit + "LL;");
-                 c.line("long long dispatch_end = dispatch_begin + count;");
-                 c.line("cnrtDim3_t dim = {(unsigned)(count < cores ? count : cores), 1, 1};");
-                 c.line("tile<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(" +
-                        formatArgs(view, false, true) + ");");
-                 c.line("int status = (int)cnrtGetLastError();");
-                 c.line("if (status) return status;");
-                 c.line("dispatch_begin = dispatch_end;");
-                 --c.indent;
-                 c.line("}");
-               } else {
-                 c.line("cnrtDim3_t dim = {(unsigned)(grid < cores ? grid : "
-                        "cores), 1, 1};");
-                 c.line("tile<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(" +
-                        formatArgs(view, false, true) + ");");
-               }
-               c.line("return (int)cnrtGetLastError();");
-               --c.indent;
-               c.line("}");
-               return llvm::Error::success();
-             });
+  auto enqueue = [&]<typename Op>(auto body) {
+    rules.enter<Op>([body](const LocalOpView &view, PrintContext &c) {
+      c.line("extern \"C\" int intent_enqueue(" + formatArgs(view, true) +
+             ", int cores, void *queue) {");
+      ++c.indent;
+      c.line("if (grid == 0) return 0;");
+      body(view, c);
+      c.line("return (int)cnrtGetLastError();");
+      --c.indent;
+      c.line("}");
+      return llvm::Error::success();
+    });
+  };
+  enqueue.operator()<UnionEnqueueOp>([](const LocalOpView &view, PrintContext &c) {
+    c.line("cnrtDim3_t dim = {(unsigned)cores, 1, 1};");
+    c.line("tile<<<dim, cnrtFuncTypeUnion4, (cnrtQueue_t)queue>>>(" +
+           formatArgs(view, false, true) + ");");
+  });
+  enqueue.operator()<BlockEnqueueOp>([](const LocalOpView &view, PrintContext &c) {
+    c.line("cnrtDim3_t dim = {(unsigned)(grid < cores ? grid : cores), 1, 1};");
+    c.line("tile<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(" +
+           formatArgs(view, false, true) + ");");
+  });
+  enqueue.operator()<ChunkedEnqueueOp>([](const LocalOpView &view, PrintContext &c) {
+    auto limit = view.attrOfType<IntegerAttr>("dispatch_span").getInt();
+    c.line("for (long long dispatch_begin = 0; dispatch_begin < grid;) {");
+    ++c.indent;
+    c.line("long long count = grid - dispatch_begin;");
+    c.line("if (count > " + std::to_string(limit) + "LL) count = " +
+           std::to_string(limit) + "LL;");
+    c.line("long long dispatch_end = dispatch_begin + count;");
+    c.line("cnrtDim3_t dim = {(unsigned)(count < cores ? count : cores), 1, 1};");
+    c.line("tile<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(" +
+           formatArgs(view, false, true) + ");");
+    c.line("int status = (int)cnrtGetLastError();");
+    c.line("if (status) return status;");
+    c.line("dispatch_begin = dispatch_end;");
+    --c.indent;
+    c.line("}");
+  });
 
   rules.enter<CnnlMatmulOp>(
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
@@ -169,71 +171,39 @@ void registerCallableRules(Rules &rules) {
                return llvm::Error::success();
              });
 
-  rules.rule<LibraryEntryOp>() = PrintRule::local(
-      [](const LocalOpView &view, PrintPoint at, PrintContext &c) {
-        if (at == PrintPoint::BeginBlock) {
-          auto kind = view.attrOfType<StringAttr>("kind").getValue();
-          if (kind == "gather_rows")
-            c.line("extern \"C\" int intent_cnnl_gather_rows(const void *, const void *, "
-                        "void *, long long, long long, long long, int, int, void *);");
-          else if (kind == "transpose")
-            c.line("extern \"C\" int intent_cnnl_transpose(const void *, "
-                        "void *, long long, long long, int, void *);");
-          else if (kind == "softmax")
-            c.line("extern \"C\" int intent_cnnl_softmax(const void *, "
-                        "void *, long long, long long, int, void *);");
-          else if (kind == "layer_norm")
-            c.line("extern \"C\" int intent_cnnl_layer_norm(const void *, "
-                        "const void *, const void *, void *, long long, long "
-                        "long, float, int, void *);");
-          c.line("extern \"C\" int intent_enqueue(" + formatArgs(view, true) + ", int cores, void *queue) {");
-          ++c.indent;
-        } else if (at == PrintPoint::Leave) {
-          --c.indent;
-          c.line("}");
-        }
-        return llvm::Error::success();
-      });
-  rules.enter<CnnlRowOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto kind = view.attrOfType<StringAttr>("kind").getValue();
-               auto dt = view.attrOfType<IntegerAttr>("dtype_code").getInt();
-               auto eb = view.attrOfType<IntegerAttr>("elem_bytes").getInt();
-               if (kind == "gather_rows") {
-                 auto table = view.operand(0).str();
-                 auto ids = cast<MemRefType>(view.operandType(1));
-                 c.line("return intent_cnnl_gather_rows(" + table + ", " + view.operand(1).str() +
-                        ", " + view.operand(2).str() + ", " + table + "_d0, M, N, " +
-                        std::to_string(eb) + ", " +
-                        std::to_string(ids.getElementTypeBitWidth()) + ", queue);");
-                 return llvm::Error::success();
-               }
-               if (kind == "transpose") {
-                 c.line("(void)grid; (void)cores;");
-                 c.line("return intent_cnnl_transpose(" +
-                        view.operand(0).str() + ", " + view.operand(1).str() +
-                        ", M, N, " + std::to_string(eb) + ", queue);");
-                 return llvm::Error::success();
-               }
-               if (kind == "softmax") {
-                 c.line("(void)grid; (void)cores;");
-                 c.line("return intent_cnnl_softmax(" + view.operand(0).str() +
-                        ", " + view.operand(1).str() + ", M, N, " +
-                        std::to_string(dt) + ", queue);");
-                 return llvm::Error::success();
-               }
-               if (kind == "layer_norm") {
-                 c.line("(void)grid; (void)cores;");
-                 c.line("return intent_cnnl_layer_norm(" +
-                        view.operand(0).str() + ", " + view.operand(1).str() +
-                        ", " + view.operand(2).str() + ", " +
-                        view.operand(3).str() + ", M, N, (float)(" +
-                        view.operand(4).str() + "), " + std::to_string(dt) +
-                        ", queue);");
-                 return llvm::Error::success();
-               }
-               return llvm::createStringError("unknown cnnl_row_op kind");
-             });
+  auto entry = [&]<typename Op>(StringRef declaration) {
+    rules.rule<Op>() = PrintRule::local(
+        [declaration](const LocalOpView &view, PrintPoint at, PrintContext &c) {
+          if (at == PrintPoint::BeginBlock) {
+            c.line(declaration);
+            c.line("extern \"C\" int intent_enqueue(" + formatArgs(view, true) +
+                   ", int cores, void *queue) {");
+            ++c.indent;
+          } else if (at == PrintPoint::Leave) {
+            --c.indent;
+            c.line("}");
+          }
+          return llvm::Error::success();
+        });
+  };
+  entry.operator()<CnnlGatherRowsEntryOp>(
+      "extern \"C\" int intent_cnnl_gather_rows(const void *, const void *, "
+      "void *, long long, long long, long long, int, int, void *);");
+  entry.operator()<CnnlTransposeEntryOp>(
+      "extern \"C\" int intent_cnnl_transpose(const void *, void *, long long, long long, int, void *);");
+  entry.operator()<CnnlSoftmaxEntryOp>(
+      "extern \"C\" int intent_cnnl_softmax(const void *, void *, long long, long long, int, void *);");
+  entry.operator()<CnnlLayerNormEntryOp>(
+      "extern \"C\" int intent_cnnl_layer_norm(const void *, const void *, "
+      "const void *, void *, long long, long long, float, int, void *);");
+  rules.rule<CnnlGatherRowsOp>() = PrintRule::format(
+      "return intent_cnnl_gather_rows($0, $1, $2, $0_d0, M, N, {elem_bytes}, {index_bits}, queue);");
+  rules.rule<CnnlTransposeOp>() = PrintRule::format(
+      "(void)grid; (void)cores;\nreturn intent_cnnl_transpose($0, $1, M, N, {elem_bytes}, queue);");
+  rules.rule<CnnlSoftmaxOp>() = PrintRule::format(
+      "(void)grid; (void)cores;\nreturn intent_cnnl_softmax($0, $1, M, N, {dtype_code}, queue);");
+  rules.rule<CnnlLayerNormOp>() = PrintRule::format(
+      "(void)grid; (void)cores;\nreturn intent_cnnl_layer_norm($0, $1, $2, $3, M, N, (float)($4), {dtype_code}, queue);");
 }
 
 } // namespace CI_UNIT_NAMESPACE

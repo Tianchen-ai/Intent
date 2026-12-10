@@ -30,32 +30,19 @@ std::string ctype(Type t) {
 }
 
 void registerMemoryRules(Rules &rules) {
-  rules.enter<NramBufferOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto t = ctype(view.resultType(0));
-               auto elems = view.attrOfType<IntegerAttr>("elements").getInt();
-               c.line("__nram__ " + t + " " + view.result(0).str() + "[" +
-                      std::to_string(elems) + "] __attribute__((aligned(128)));");
-               return llvm::Error::success();
-             });
-
-  rules.enter<WramBufferOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto t = ctype(view.resultType(0));
-               auto elems = view.attrOfType<IntegerAttr>("elements").getInt();
-               c.line("__wram__ " + t + " " + view.result(0).str() + "[" +
-                      std::to_string(elems) + "] __attribute__((aligned(128)));");
-               return llvm::Error::success();
-             });
-
-  rules.enter<SramBufferOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto t = ctype(view.resultType(0));
-               auto elems = view.attrOfType<IntegerAttr>("elements").getInt();
-               c.line("__mlu_shared__ " + t + " " + view.result(0).str() + "[" +
-                      std::to_string(elems) + "] __attribute__((aligned(128)));");
-               return llvm::Error::success();
-             });
+  auto buffer = [&]<typename Op>(StringRef space) {
+    rules.enter<Op>([space](const LocalOpView &view, PrintContext &c) {
+      auto elems = view.attrOfType<IntegerAttr>("elements").getInt();
+      auto align = view.attrOfType<IntegerAttr>("alignment").getInt();
+      c.line(space + " " + ctype(view.resultType(0)) + " " + view.result(0) + "[" +
+             std::to_string(elems) + "] __attribute__((aligned(" +
+             std::to_string(align) + ")));");
+      return llvm::Error::success();
+    });
+  };
+  buffer.operator()<NramBufferOp>("__nram__");
+  buffer.operator()<WramBufferOp>("__wram__");
+  buffer.operator()<SramBufferOp>("__mlu_shared__");
 
   rules.enter<NramPtrOp>(
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
@@ -100,6 +87,7 @@ void registerMemoryRules(Rules &rules) {
   rules.enter<LocalVarOp>(
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto t = ctype(view.resultType(0));
+               auto align = view.attrOfType<IntegerAttr>("alignment").getInt();
                std::string ext;
                if (auto elems = view.attrOfType<IntegerAttr>("elements"))
                  ext = std::to_string(elems.getInt());
@@ -109,7 +97,7 @@ void registerMemoryRules(Rules &rules) {
                  return llvm::createStringError(
                      "local_var missing elements or extent_symbol");
                c.line(t + " " + view.result(0).str() + "[" + ext +
-                      "] __attribute__((aligned(128)));");
+                      "] __attribute__((aligned(" + std::to_string(align) + ")));");
                return llvm::Error::success();
              });
 
@@ -157,19 +145,11 @@ void registerMemoryRules(Rules &rules) {
                return llvm::Error::success();
              });
 
-  rules.enter<SyncOp>(
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto dom = view.attrOfType<StringAttr>("domain").getValue();
-               c.line(dom == "io"             ? "__sync_io();"
-                      : dom == "compute"      ? "__sync_compute();"
-                      : dom == "cluster"      ? "__sync_cluster();"
-                      : dom == "sram_to_nram" ? "__sync_copy_sram_to_nram();"
-                      : dom == "sram_to_wram" ? "__sync_copy_sram_to_wram();"
-                      : dom == "dram_to_nram" ? "__sync_copy_dram_to_nram();"
-                      : dom == "move"         ? "__sync_move();"
-                                              : "__sync();");
-               return llvm::Error::success();
-             });
+  rules.enter<SyncOp>([](const LocalOpView &view, PrintContext &c) {
+    auto instruction = view.attrOfType<FenceInstructionAttr>("instruction").getValue();
+    c.line(stringifyFenceInstruction(instruction) + "();");
+    return llvm::Error::success();
+  });
 
   rules.enter<FillOp>(
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {

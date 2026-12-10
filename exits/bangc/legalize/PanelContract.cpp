@@ -40,7 +40,7 @@ struct WramPanelContract : OpConversionPattern<PanelContractOp> {
     if (!accumulate)
       accumulate = b.create<arith::ConstantIntOp>(loc, op.getAccumulate(), 1);
     auto conv = b.create<WramConvOp>(
-        loc, ValueRange{args.getOutput(), args.getLhs(), args.getFilter(), accumulate},
+        loc, args.getOutput(), args.getLhs(), args.getFilter(), accumulate,
         op.getRowsAttr(), op.getColumnsAttr(), op.getDepthAttr());
     conv->setAttr("ci.implementation", b.getStringAttr(impl));
     bindPatternRuntimeSource(b, *op, profile, impl);
@@ -177,9 +177,9 @@ struct WramInt8Product : OpConversionPattern<Int8PanelContractOp> {
     constexpr StringLiteral impl = "exits/bangc::wram-conv-i8";
     if (auto error = profile.checkImplementation(impl))
       return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
-    auto conv = b.create<WramConvOp>(
+    auto conv = b.create<WramConvI8Op>(
         op.getLoc(),
-        ValueRange{args.getOutput(), args.getPartial(), args.getLhs(), args.getFilter()},
+        args.getOutput(), args.getPartial(), args.getLhs(), args.getFilter(),
         op.getRowsAttr(), op.getColumnsAttr(), op.getDepthAttr());
     conv->setAttr("ci.implementation", b.getStringAttr(impl));
     b.eraseOp(op);

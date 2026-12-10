@@ -1,4 +1,5 @@
 #include "Alignment.h"
+#include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
@@ -12,6 +13,7 @@
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
 using namespace compilerinfra;
+using namespace intentdsl::bangc_src;
 
 namespace {
 bool isSpace(Value v, int64_t expected) {
@@ -224,7 +226,7 @@ void rowContracts(Unit &unit) {
   }
 
   addBuiltin(
-      "wram-conv-i8", "wram_conv",
+      "wram-conv-i8", "wram_conv_i8",
       "__bang_conv+__bang_float2int32_rn+__bang_add",
       "exits/bangc::matrix-transfer",
       "NRAM i32[BM, BN] accumulator, NRAM f32[BM, BN] partial scratch, NRAM "
@@ -399,12 +401,10 @@ void rowContracts(Unit &unit) {
       makeTyped(6, 6, 0, {STK::F32, STK::I64}, {}, {STK::F32},
                 EffectMask::ReadWrite, 4, std::nullopt),
       [](Operation *op) {
-        auto alg = op->getAttrOfType<StringAttr>("algebra");
         auto inTy = dyn_cast<MemRefType>(op->getOperand(2).getType());
         auto scTy = dyn_cast<MemRefType>(op->getOperand(1).getType());
         auto outTy = dyn_cast<MemRefType>(op->getOperand(0).getType());
-        return success(alg && (alg == "sum" || alg == "max_num") &&
-                       intentdsl::bangc::storageAlignment(op->getOperand(1)) >= 64 &&
+        return success(intentdsl::bangc::storageAlignment(op->getOperand(1)) >= 64 &&
                        intentdsl::bangc::storageAlignment(op->getOperand(2)) >= 64 &&
                        isSpace(op->getOperand(1), 1) &&
                        isSpace(op->getOperand(2), 1) &&
@@ -662,28 +662,31 @@ void rowContracts(Unit &unit) {
       makeTyped(4, 5, 0, {STK::BF16, STK::F32, STK::I16, STK::I64}, {},
                 {STK::F32}, EffectMask::ReadWrite, 64, 1),
       [](Operation *op) {
-        auto mode = op->getAttrOfType<StringAttr>("mode");
+        auto mode = op->getAttrOfType<Bf16TileConversionAttr>("conversion");
         if (!mode || (op->getNumOperands() != 4 && op->getNumOperands() != 5))
           return failure();
         auto dst = dyn_cast<MemRefType>(op->getOperand(0).getType());
         auto src = dyn_cast<MemRefType>(op->getOperand(1).getType());
         if (!isSpace(op->getOperand(0), 1) || !isSpace(op->getOperand(1), 1))
           return failure();
-        if (mode == "widen")
+        if (mode.getValue() == Bf16TileConversion::Widen)
           return success(op->getNumOperands() == 4 &&
                          dst.getElementType().isF32() &&
                          src.getElementType().isBF16());
-        if (mode == "narrow") {
-          if (op->getNumOperands() == 5) {
+        {
+          if (mode.getValue() == Bf16TileConversion::NarrowWithScratch) {
+            if (op->getNumOperands() != 5)
+              return failure();
             auto sc = dyn_cast<MemRefType>(op->getOperand(2).getType());
             if (!isSpace(op->getOperand(2), 1) ||
                 sc.getElementType().getIntOrFloatBitWidth() != 16)
               return failure();
+          } else if (op->getNumOperands() != 4) {
+            return failure();
           }
           return success(dst.getElementType().isBF16() &&
                          src.getElementType().isF32());
         }
-        return failure();
       });
 
   add("bf16-tile-product", "bf16_product", "bf16_product_tile", "bf16.mlu",
@@ -797,7 +800,7 @@ void rowContracts(Unit &unit) {
         "both rounding boundaries; repair uncertified lanes with SDK RN.",
         makeTyped(6, 6, 0, {STK::F32, STK::I64}, {}, {STK::F32}, EffectMask::ReadWrite, 64, 1),
         [mode, floatNram](Operation *op) {
-                 if (op->getAttrOfType<StringAttr>("mode") != mode ||
+                 if (stringifyDivisionOperands(op->getAttrOfType<DivisionOperandsAttr>("mode").getValue()) != mode ||
                      !floatNram(op->getOperand(0)) || !floatNram(op->getOperand(3)))
                    return failure();
                  for (unsigned i : {0u, 1u}) {
@@ -822,7 +825,7 @@ void rowContracts(Unit &unit) {
       [floatNram](Operation *op) {
         auto rhsTy = dyn_cast<MemRefType>(op->getOperand(2).getType());
         return success(
-            op->getAttrOfType<StringAttr>("mode") == "vg" &&
+            op->getAttrOfType<DivisionOperandsAttr>("mode").getValue() == DivisionOperands::VG &&
             floatNram(op->getOperand(0)) && floatNram(op->getOperand(1)) &&
             floatNram(op->getOperand(3)) &&
             intentdsl::bangc::storageAlignment(op->getOperand(0)) >= 64 &&
@@ -840,25 +843,19 @@ void rowContracts(Unit &unit) {
 
   add("bf16-scalar-convert", "bf16_scalar", "widen_bf16/round_bf16", "bf16.mlu",
       "scalar bf16 or f32 values", "scalar value", "f32", "pure scalar result",
-      "IEEE round-to-nearest-even bf16 scalar conversion and product",
-      makeTyped(1, 2, 1, {STK::BF16, STK::F32}, {STK::BF16, STK::F32},
+      "IEEE round-to-nearest-even bf16 scalar conversion",
+      makeTyped(1, 1, 1, {STK::BF16, STK::F32}, {STK::BF16, STK::F32},
                 {STK::F32}, EffectMask::None, 0, std::nullopt),
       [](Operation *op) {
-        auto mode = op->getAttrOfType<StringAttr>("mode");
+        auto mode = op->getAttrOfType<Bf16ScalarConversionAttr>("conversion");
         if (!mode || op->getNumResults() != 1)
           return failure();
         auto res = op->getResult(0).getType();
-        if (mode == "widen")
+        if (mode.getValue() == Bf16ScalarConversion::Widen)
           return success(op->getNumOperands() == 1 &&
                          op->getOperand(0).getType().isBF16() && res.isF32());
-        if (mode == "narrow")
-          return success(op->getNumOperands() == 1 &&
+        return success(op->getNumOperands() == 1 &&
                          op->getOperand(0).getType().isF32() && res.isBF16());
-        if (mode == "product")
-          return success(op->getNumOperands() == 2 &&
-                         op->getOperand(0).getType().isBF16() &&
-                         op->getOperand(1).getType().isBF16() && res.isBF16());
-        return failure();
       });
 
   add("wram-key-count", "key_histogram", "tile_key_histogram", "histogram.mlu",
@@ -1204,7 +1201,7 @@ void rowContracts(Unit &unit) {
   }
 
   addCnnl(
-      "cnnl-gather-rows", "cnnl_row_op", "intent_cnnl_gather_rows",
+      "cnnl-gather-rows", "cnnl_gather_rows", "intent_cnnl_gather_rows",
       "exits/bangc::cnnl-row-cost", {"m", "n"},
       "table[V,N], in-bounds signed indices[M] -> rows[M,N]",
       "contiguous table, index vector and output with disjoint writes", "none",
@@ -1212,12 +1209,10 @@ void rowContracts(Unit &unit) {
       "bitwise row copy via CNNL embedding forward with padding and normalization disabled",
       makeTyped(3, 3, 0, {STK::AnyInteger, STK::AnyFloat}, {}, {},
                 EffectMask::ReadWrite, 0, std::nullopt),
-      [](Operation *op) {
-        return success(op->getAttrOfType<StringAttr>("kind") == "gather_rows");
-      });
+      [](Operation *) { return success(); });
 
   addCnnl(
-      "cnnl-transpose", "cnnl_row_op", "intent_cnnl_transpose",
+      "cnnl-transpose", "cnnl_transpose", "intent_cnnl_transpose",
       "exits/bangc::cnnl-row-cost", {"m", "n"},
       "GDRAM [M, N] source and GDRAM [N, M] destination (8/16/32-bit elements)",
       "contiguous 2D GDRAM tensors", "none",
@@ -1227,10 +1222,7 @@ void rowContracts(Unit &unit) {
                 {STK::I8, STK::UI8, STK::I16, STK::F16, STK::BF16, STK::I32,
                  STK::F32},
                 {}, {}, EffectMask::ReadWrite, 0, std::nullopt),
-      [](Operation *op) {
-        auto k = op->getAttrOfType<StringAttr>("kind");
-        return success(k && k.getValue() == "transpose");
-      });
+      [](Operation *) { return success(); });
 
   {
     TypedContract smTyped =
@@ -1246,17 +1238,14 @@ void rowContracts(Unit &unit) {
           "exits/bangc::cnnl-softmax");
     };
     addCnnl(
-        "cnnl-softmax", "cnnl_row_op", "intent_cnnl_softmax",
+        "cnnl-softmax", "cnnl_softmax", "intent_cnnl_softmax",
         "exits/bangc::cnnl-row-cost", {"m", "n"},
         "GDRAM [M, N] input and GDRAM [M, N] output (f16/bf16/f32)",
         "contiguous 2D GDRAM tensors reduced along minor axis", "f32",
         "reads GDRAM [M, N] input and writes normalized GDRAM [M, N] output",
         "Cambricon CNNL cnnlSoftmaxForward_v2 (ACCURATE, HIGH_PRECISION); "
         "requires fastmath afn,arcp,reassoc",
-        std::move(smTyped), [](Operation *op) {
-          auto k = op->getAttrOfType<StringAttr>("kind");
-          return success(k && k.getValue() == "softmax");
-        });
+        std::move(smTyped), [](Operation *) { return success(); });
   }
 
   {
@@ -1272,17 +1261,14 @@ void rowContracts(Unit &unit) {
           "exits/bangc::cnnl-layer-norm");
     };
     addCnnl(
-        "cnnl-layer-norm", "cnnl_row_op", "intent_cnnl_layer_norm",
+        "cnnl-layer-norm", "cnnl_layer_norm", "intent_cnnl_layer_norm",
         "exits/bangc::cnnl-row-cost", {"m", "n"},
         "GDRAM [M, N] input, [N] gain, [N] bias, [M, N] output and scalar f32 eps",
         "contiguous 2D/1D GDRAM tensors normalized along minor axis", "f32",
         "reads GDRAM input/gain/bias and writes normalized GDRAM [M, N] output",
         "Cambricon CNNL cnnlLayerNormForward with FP32 mean/rstd; "
         "requires fastmath afn,reassoc",
-        std::move(lnTyped), [](Operation *op) {
-          auto k = op->getAttrOfType<StringAttr>("kind");
-          return success(k && k.getValue() == "layer_norm");
-        });
+        std::move(lnTyped), [](Operation *) { return success(); });
   }
 }
 } // namespace CI_UNIT_NAMESPACE

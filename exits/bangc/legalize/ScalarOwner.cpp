@@ -113,7 +113,7 @@ struct OwnerAtomic : OpConversionPattern<OrderedOwnerAtomic> {
   }
 };
 
-template <typename Math>
+template <typename Math, typename Intrinsic>
 struct ScalarMath : OpConversionPattern<Math> {
   using OpConversionPattern<Math>::OpConversionPattern;
 
@@ -121,13 +121,7 @@ struct ScalarMath : OpConversionPattern<Math> {
                                 ConversionPatternRewriter &b) const override {
     if (op->template getParentOfType<dsa::LocalMapOp>() || !op.getType().isF32())
       return b.notifyMatchFailure(op, "expected scalar FP32 math");
-    StringRef intrinsic = Math::getOperationName().split('.').second;
-    if constexpr (std::is_same_v<Math, math::AbsFOp>)
-      intrinsic = "fabs";
-    if constexpr (std::is_same_v<Math, arith::MinimumFOp>)
-      intrinsic = "min_ieee";
-    b.replaceOpWithNewOp<ScalarMathOp>(op, op.getType(), args.getOperands(),
-                                      b.getStringAttr(intrinsic));
+    b.replaceOpWithNewOp<Intrinsic>(op, TypeRange{op.getType()}, args.getOperands());
     return success();
   }
 };
@@ -238,10 +232,13 @@ void scalarOwnerPatterns(Unit &unit, DialectGate &gate) {
       unit, gate, "owner-scalar-access", {"memref.load", "memref.store", "memref.dim"});
   contribute<OwnerAtomic>(unit, gate, "owner-atomic",
                           {OrderedOwnerAtomic::getOperationName().str()});
-  contribute<ScalarMath<math::SqrtOp>, ScalarMath<math::ExpOp>,
-             ScalarMath<math::Exp2Op>, ScalarMath<math::LogOp>,
-             ScalarMath<math::AbsFOp>, ScalarMath<math::FloorOp>,
-             ScalarMath<arith::MinimumFOp>>(
+  contribute<ScalarMath<math::SqrtOp, ScalarSqrtOp>,
+             ScalarMath<math::ExpOp, ScalarExpOp>,
+             ScalarMath<math::Exp2Op, ScalarExp2Op>,
+             ScalarMath<math::LogOp, ScalarLogOp>,
+             ScalarMath<math::AbsFOp, ScalarAbsOp>,
+             ScalarMath<math::FloorOp, ScalarFloorOp>,
+             ScalarMath<arith::MinimumFOp, ScalarMinimumOp>>(
       unit, gate, "owner-scalar-math",
       {"math.sqrt", "math.exp", "math.exp2", "math.log", "math.absf", "math.floor",
        "arith.minimumf"});

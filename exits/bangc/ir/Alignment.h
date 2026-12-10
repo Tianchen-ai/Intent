@@ -67,8 +67,13 @@ inline uint64_t storageAlignment(mlir::Value value) {
   auto name = op->getName().getStringRef();
   if (name == "bangc_src.nram_alloc" || name == "bangc_src.nram_buffer" ||
       name == "bangc_src.sram_buffer" || name == "bangc_src.wram_buffer" ||
-      name == "bangc_src.local_var")
-    return localAllocationAlignment;
+      name == "bangc_src.local_var") {
+    auto alignment = op->getAttrOfType<IntegerAttr>("alignment");
+    if (alignment && alignment.getInt() > 0 &&
+        llvm::isPowerOf2_64(alignment.getInt()))
+      return alignment.getInt();
+    return 1;
+  }
   if (name != "bangc_src.address" && name != "bangc_src.nram_ptr")
     return 1;
   Value base = op->getOperand(0);

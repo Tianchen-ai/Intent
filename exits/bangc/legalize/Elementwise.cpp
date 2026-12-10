@@ -40,18 +40,19 @@ struct LocalScalarIntrinsic : LocalMapConversion<ScalarOp> {
         type != scalar.getType() ||
         !type.isInteger(32))
       return rewriter.notifyMatchFailure(op, "intrinsic requires one NRAM input and one scalar");
-    VecScalarOpcode intrinsic;
-    if constexpr (std::is_same_v<ScalarOp, arith::ShRSIOp>)
-      intrinsic = VecScalarOpcode::ArithmeticShiftRight;
-    else if constexpr (std::is_same_v<ScalarOp, arith::AndIOp>)
-      intrinsic = VecScalarOpcode::BitAnd;
-    else if constexpr (std::is_same_v<ScalarOp, arith::SubIOp>) {
-      Value zero = rewriter.create<arith::ConstantIntOp>(op.getLoc(), 0, 32);
-      scalar = rewriter.create<arith::SubIOp>(op.getLoc(), zero, scalar);
-      intrinsic = VecScalarOpcode::Add;
+    auto loc = op.getLoc();
+    Value output = operands.getOutput(), lanes = operands.getLanes();
+    if constexpr (std::is_same_v<ScalarOp, arith::ShRSIOp>) {
+      rewriter.create<VecShiftRightArithmeticOp>(loc, output, source, scalar, lanes);
+    } else if constexpr (std::is_same_v<ScalarOp, arith::AndIOp>) {
+      rewriter.create<VecScalarOp>(loc, output, source, scalar, lanes,
+                                   VecScalarOpcode::BitAnd);
+    } else {
+      Value zero = rewriter.create<arith::ConstantIntOp>(loc, 0, 32);
+      scalar = rewriter.create<arith::SubIOp>(loc, zero, scalar);
+      rewriter.create<VecScalarOp>(loc, output, source, scalar, lanes,
+                                   VecScalarOpcode::Add);
     }
-    rewriter.create<VecScalarOp>(op.getLoc(), operands.getOutput(), source,
-                                 scalar, operands.getLanes(), intrinsic);
     rewriter.eraseOp(op);
     return success();
   }
@@ -72,9 +73,10 @@ struct LocalCastIntrinsic : LocalMapConversion<ScalarOp> {
         !(fromInt ? from.isInteger(32) && to.isF32()
                   : from.isF32() && to.isF16()))
       return rewriter.notifyMatchFailure(op, "no native strip conversion for these types or lane count");
-    rewriter.create<VecCastOp>(op.getLoc(), dst, source, operands.getLanes(),
-                               fromInt ? VecCastKind::I32ToF32
-                                       : VecCastKind::F32ToF16IEEE);
+    if constexpr (fromInt)
+      rewriter.create<VecI32ToF32Op>(op.getLoc(), dst, source, operands.getLanes());
+    else
+      rewriter.create<VecF32ToF16RneOp>(op.getLoc(), dst, source, operands.getLanes());
     rewriter.eraseOp(op);
     return success();
   }
@@ -154,18 +156,22 @@ struct LocalFloatBinary : LocalMapConversion<ScalarOp> {
                            : add ? VecBinaryOpcode::Add : VecBinaryOpcode::Mul;
       rewriter.create<VecBinaryOp>(loc, output, lhs, rhs, lanes, kind);
     } else {
-      auto kind = subtract ? VecScalarOpcode::Sub
-                           : add ? VecScalarOpcode::Add : VecScalarOpcode::Mul;
       Value panel = lhsPanel ? lhs : rhs, scalar = lhsPanel ? rhs : lhs;
-      if (subtract && !lhsPanel) {
-        auto minusOne = rewriter.create<arith::ConstantFloatOp>(
-            loc, llvm::APFloat(-1.0f), rewriter.getF32Type());
-        rewriter.create<VecScalarOp>(loc, output, panel, minusOne, lanes,
-                                     VecScalarOpcode::Mul);
-        panel = output;
-        kind = VecScalarOpcode::Add;
+      if constexpr (subtract) {
+        if (lhsPanel) {
+          rewriter.create<VecAddNegatedScalarOp>(loc, output, panel, scalar, lanes);
+        } else {
+          auto minusOne = rewriter.create<arith::ConstantFloatOp>(
+              loc, llvm::APFloat(-1.0f), rewriter.getF32Type());
+          rewriter.create<VecScalarOp>(loc, output, panel, minusOne, lanes,
+                                       VecScalarOpcode::Mul);
+          rewriter.create<VecScalarOp>(loc, output, output, scalar, lanes,
+                                       VecScalarOpcode::Add);
+        }
+      } else {
+        rewriter.create<VecScalarOp>(loc, output, panel, scalar, lanes,
+                                     add ? VecScalarOpcode::Add : VecScalarOpcode::Mul);
       }
-      rewriter.create<VecScalarOp>(loc, output, panel, scalar, lanes, kind);
     }
     rewriter.eraseOp(op);
     return success();
@@ -294,8 +300,11 @@ struct LocalDivision : LocalMapConversion<arith::DivFOp> {
         return b.notifyMatchFailure(op, "requires a fixed number of broadcast rows");
       groupRows = count.value() / width;
     }
-    StringRef mode = grouped ? "vg" : !numerPanel ? "sv" : denomPanel ? "vv" : "vs";
-    auto implementation = ("exits/bangc::ieee-div-rn-" + mode).str();
+    auto mode = grouped ? DivisionOperands::VG
+              : !numerPanel ? DivisionOperands::SV
+              : denomPanel ? DivisionOperands::VV : DivisionOperands::VS;
+    auto implementation =
+        ("exits/bangc::ieee-div-rn-" + stringifyDivisionOperands(mode)).str();
     if (auto error = profile.checkImplementation(implementation))
       return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
     auto cI64 = [&](int64_t value) -> Value {
@@ -304,8 +313,7 @@ struct LocalDivision : LocalMapConversion<arith::DivFOp> {
     auto div = b.create<VecDivRnOp>(
         op.getLoc(), args.getOutput(), numer, denom, args.getScratch(),
         grouped ? cI64(groupRows) : args.getLive(),
-        grouped ? cI64(width) : args.getLanes(),
-        b.getStringAttr(mode));
+        grouped ? cI64(width) : args.getLanes(), mode);
     div->setAttr("ci.implementation", b.getStringAttr(implementation));
     bindPatternRuntimeSource(b, *op, profile, implementation);
     b.eraseOp(op);
@@ -337,8 +345,10 @@ struct LocalPanelCast : LocalMapConversion<CastOp> {
     if (!widening && narrow.isF16() && !args.getScratch())
       return b.notifyMatchFailure(op, "use the scratch-free IEEE FP16 conversion");
     if (narrow.isF16()) {
-      b.create<VecCastOp>(op.getLoc(), args.getOutput(), source, args.getLanes(),
-                           widening ? VecCastKind::F16ToF32 : VecCastKind::F32ToF16);
+      if constexpr (widening)
+        b.create<VecF16ToF32Op>(op.getLoc(), args.getOutput(), source, args.getLanes());
+      else
+        b.create<VecF32ToF16Op>(op.getLoc(), args.getOutput(), source, args.getLanes());
     } else {
       constexpr StringLiteral implementation = "exits/bangc::bf16-tile-convert";
       if (auto error = profile.checkImplementation(implementation))
@@ -346,9 +356,11 @@ struct LocalPanelCast : LocalMapConversion<CastOp> {
       SmallVector<Value> buffers{args.getOutput(), source};
       if (!widening && args.getScratch())
         buffers.push_back(args.getScratch());
+      auto conversion = widening ? Bf16TileConversion::Widen
+          : args.getScratch() ? Bf16TileConversion::NarrowWithScratch
+                              : Bf16TileConversion::Narrow;
       auto convert = b.create<Bf16TileOp>(
-          op.getLoc(), buffers, args.getLive(), args.getLanes(),
-          b.getStringAttr(widening ? "widen" : "narrow"));
+          op.getLoc(), buffers, args.getLive(), args.getLanes(), conversion);
       convert->setAttr("ci.implementation", b.getStringAttr(implementation));
       bindPatternRuntimeSource(b, *op, profile, implementation);
     }
@@ -497,19 +509,19 @@ struct LocalElementwise : LocalMapConversion<Root, resultMap> {
           if (widenBF || narrowBF) {
             auto convert = b.create<Bf16ScalarOp>(
                 loc, getElementTypeOrSelf(scalar->getResult(0)),
-                ValueRange{mapping.lookup(scalar->getOperand(0))},
-                b.getStringAttr(widenBF ? "widen" : "narrow"));
+                mapping.lookup(scalar->getOperand(0)),
+                widenBF ? Bf16ScalarConversion::Widen : Bf16ScalarConversion::Narrow);
             convert->setAttr("ci.implementation", b.getStringAttr(bf16Implementation));
             mapping.map(scalar->getResult(0), convert.getResult());
           } else {
             for (Operation &site : source.without_terminator()) {
               if (isa<math::ExpOp, math::Exp2Op>(site)) {
-                StringRef kind = isa<math::Exp2Op>(site) ? "exp2" : "exp";
                 Value input = mapping.lookup(site.getOperand(0));
-                auto math = b.create<ScalarMathOp>(
-                    loc, getElementTypeOrSelf(site.getResult(0)), ValueRange{input},
-                    b.getStringAttr(kind));
-                mapping.map(site.getResult(0), math.getResult());
+                Type type = getElementTypeOrSelf(site.getResult(0));
+                Value result = isa<math::Exp2Op>(site)
+                                   ? b.create<ScalarExp2Op>(loc, type, input).getResult()
+                                   : b.create<ScalarExpOp>(loc, type, input).getResult();
+                mapping.map(site.getResult(0), result);
               } else {
                 Operation *lane = b.clone(site, mapping);
                 for (OpResult result : lane->getResults())
@@ -565,9 +577,8 @@ struct ScalarRsqrt : OpConversionPattern<math::RsqrtOp> {
                                 ConversionPatternRewriter &rewriter) const override {
     if (op->getParentOfType<LocalMapOp>() || !op.getType().isF32())
       return rewriter.notifyMatchFailure(op, "expected an f32 scalar");
-    rewriter.replaceOpWithNewOp<ScalarMathOp>(
-        op, op.getType(), ValueRange{operands.getOperand()},
-        rewriter.getStringAttr("rsqrt"));
+    rewriter.replaceOpWithNewOp<ScalarRsqrtOp>(op, op.getType(),
+                                             operands.getOperand());
     return success();
   }
 };

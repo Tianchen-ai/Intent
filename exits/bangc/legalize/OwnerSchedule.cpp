@@ -1,4 +1,5 @@
 #include "Rows.h"
+#include "../ir/Alignment.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -53,10 +54,17 @@ struct ConvertAllocation : OpConversionPattern<dsa::LocalAllocOp> {
   LogicalResult matchAndRewrite(dsa::LocalAllocOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
     Type type = getTypeConverter()->convertType(op.getType());
+    auto alignment = b.getI64IntegerAttr(intentdsl::bangc::localAllocationAlignment);
     switch (physicalSpace(cast<MemRefType>(op.getType())).value_or(0)) {
-    case 1: b.replaceOpWithNewOp<NramBufferOp>(op, type, args.getElementsAttr()); break;
-    case 3: b.replaceOpWithNewOp<WramBufferOp>(op, type, args.getElementsAttr()); break;
-    case 4: b.replaceOpWithNewOp<SramBufferOp>(op, type, args.getElementsAttr()); break;
+    case 1:
+      b.replaceOpWithNewOp<NramBufferOp>(op, type, args.getElementsAttr(), alignment);
+      break;
+    case 3:
+      b.replaceOpWithNewOp<WramBufferOp>(op, type, args.getElementsAttr(), alignment);
+      break;
+    case 4:
+      b.replaceOpWithNewOp<SramBufferOp>(op, type, args.getElementsAttr(), alignment);
+      break;
     default: return b.notifyMatchFailure(op, "cannot allocate external memory");
     }
     return success();
@@ -161,10 +169,20 @@ struct ConvertFence : OpConversionPattern<dsa::FenceOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(dsa::FenceOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
-    auto scope = args.getScope() == dsa::FenceScope::Transfer ? "io"
-        : args.getScope() == dsa::FenceScope::GlobalRead ? "dram_to_nram"
-        : dsa::stringifyFenceScope(args.getScope());
-    b.replaceOpWithNewOp<SyncOp>(op, b.getStringAttr(scope));
+    auto instruction = [](dsa::FenceScope scope) {
+      using Scope = dsa::FenceScope;
+      switch (scope) {
+      case Scope::Transfer: return FenceInstruction::Io;
+      case Scope::Compute: return FenceInstruction::Compute;
+      case Scope::All: return FenceInstruction::All;
+      case Scope::GlobalRead: return FenceInstruction::DramToNram;
+      case Scope::SharedRead: return FenceInstruction::SramToNram;
+      case Scope::SharedWeights: return FenceInstruction::SramToWram;
+      case Scope::Cluster: return FenceInstruction::Cluster;
+      }
+      llvm_unreachable("invalid DSA fence scope");
+    };
+    b.replaceOpWithNewOp<SyncOp>(op, instruction(args.getScope()));
     return success();
   }
 };
@@ -214,6 +232,17 @@ struct ConvertPanelPrimitive : OpConversionPattern<Source> {
     state.addTypes(op->getResultTypes());
     state.addOperands(args.getOperands());
     state.addAttributes(op->getAttrs());
+    if constexpr (std::is_same_v<Target, TileTransposeOp>) {
+      auto dst = cast<MemRefType>(args.getOperands().front().getType());
+      unsigned bits = dst.getElementTypeBitWidth();
+      if (bits != 8 && bits != 16 && bits != 32)
+        return b.notifyMatchFailure(op, "unsupported transpose element width");
+      auto instruction = bits == 8 ? TransposeInstruction::B8
+                         : bits == 16 ? TransposeInstruction::B16
+                                      : TransposeInstruction::B32;
+      state.addAttribute("instruction", TransposeInstructionAttr::get(
+                                           b.getContext(), instruction));
+    }
     if constexpr (std::is_same_v<Source, dsa::FinitePanelOp>) {
       Type element = cast<MemRefType>(args.getInput().getType()).getElementType();
       Value exponent = b.create<arith::ConstantIntOp>(
@@ -251,8 +280,9 @@ struct ConvertBf16Cast : OpConversionPattern<Op> {
     if (auto error = profile.checkImplementation(implementation))
       return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
     auto scalar = b.create<Bf16ScalarOp>(
-        op.getLoc(), op.getType(), ValueRange{args.getIn()},
-        b.getStringAttr(op.getType().isBF16() ? "narrow" : "widen"));
+        op.getLoc(), op.getType(), args.getIn(),
+        op.getType().isBF16() ? Bf16ScalarConversion::Narrow
+                              : Bf16ScalarConversion::Widen);
     scalar->setAttr("ci.implementation", b.getStringAttr(implementation));
     bindPatternRuntimeSource(b, *op, profile, implementation);
     b.replaceOp(op, scalar.getResult());
@@ -342,7 +372,10 @@ struct ConvertOwnerSchedule : OpConversionPattern<dsa::OwnerScheduleOp> {
     auto kernel = b.create<DeviceKernelOp>(loc, fn.getArguments(), span);
     b.inlineRegionBefore(op.getBody(), kernel.getBody(), kernel.getBody().end());
     b.createBlock(&program.getHost());
-    b.create<HostEnqueueOp>(loc, fn.getArguments(), StringAttr{}, span);
+    if (span)
+      b.create<ChunkedEnqueueOp>(loc, fn.getArguments(), span);
+    else
+      b.create<BlockEnqueueOp>(loc, fn.getArguments());
     kernel.walk([&](Operation *site) {
       if (auto impl = site->getAttrOfType<StringAttr>("ci.implementation"))
         bindPatternRuntimeSource(b, *site, profile, impl.getValue());
@@ -360,9 +393,30 @@ struct ConvertAtomicUpdate : OpConversionPattern<dsa::AtomicUpdateOp> {
 
   LogicalResult matchAndRewrite(dsa::AtomicUpdateOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
+    using Kind = dsa::AtomicUpdateKind;
+    if (args.getKind() == Kind::Load) {
+      b.replaceOpWithNewOp<AtomicReadByAddOp>(op, op.getOld().getType(),
+                                             args.getAddress());
+      return success();
+    }
+    auto instruction = [](Kind kind) {
+      switch (kind) {
+      case Kind::Add: return AtomicInstruction::Add;
+      case Kind::Store:
+      case Kind::Exchange: return AtomicInstruction::Exchange;
+      case Kind::CompareExchange: return AtomicInstruction::CompareExchange;
+      case Kind::And: return AtomicInstruction::And;
+      case Kind::Or: return AtomicInstruction::Or;
+      case Kind::Xor: return AtomicInstruction::Xor;
+      case Kind::Min: return AtomicInstruction::Min;
+      case Kind::Max: return AtomicInstruction::Max;
+      case Kind::Load: break;
+      }
+      llvm_unreachable("invalid DSA atomic update");
+    };
     b.replaceOpWithNewOp<ScalarAtomicOp>(
         op, op.getOld().getType(), args.getAddress(), args.getData(),
-        b.getStringAttr(dsa::stringifyAtomicUpdateKind(args.getKind())));
+        instruction(args.getKind()));
     return success();
   }
 };

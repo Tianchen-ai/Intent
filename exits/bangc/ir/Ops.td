@@ -1,6 +1,7 @@
 include "mlir/IR/OpBase.td"
 include "mlir/IR/EnumAttr.td"
 include "mlir/Interfaces/InferIntRangeInterface.td"
+include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 
 def BangcSrc_Dialect : Dialect {
@@ -32,8 +33,6 @@ def VecGt : I32EnumAttrCase<"Gt", 13, "gt">;
 def VecGe : I32EnumAttrCase<"Ge", 14, "ge">;
 def VecMax : I32EnumAttrCase<"Max", 15, "max">;
 def VecMin : I32EnumAttrCase<"Min", 16, "min">;
-def VecArithmeticShiftRight : I32EnumAttrCase<"ArithmeticShiftRight", 17, "ashr">;
-def VecShiftLeft : I32EnumAttrCase<"ShiftLeft", 18, "shl">;
 
 defvar VectorBinaryCases = [
   VecAdd, VecSub, VecMul, VecAnd, VecOr, VecXor, VecBitAnd, VecBitOr, VecBitXor,
@@ -42,19 +41,10 @@ defvar VectorBinaryCases = [
 def VecBinaryOpcode : BangcEnum<"VecBinaryOpcode", "binary vector instruction",
                                 VectorBinaryCases>;
 def VecScalarOpcode : BangcEnum<"VecScalarOpcode", "vector-scalar instruction",
-    !listconcat(VectorBinaryCases, [VecArithmeticShiftRight, VecShiftLeft])>;
+    [VecAdd, VecMul, VecAnd, VecOr, VecXor, VecBitAnd, VecBitOr, VecBitXor,
+     VecEq, VecNe, VecLt, VecLe, VecGt, VecGe, VecMax, VecMin]>;
 def VecBinaryOpcodeAttr : EnumAttr<BangcSrc_Dialect, VecBinaryOpcode, "vec_binary_opcode">;
 def VecScalarOpcodeAttr : EnumAttr<BangcSrc_Dialect, VecScalarOpcode, "vec_scalar_opcode">;
-
-def VecCastI32ToU8 : I32EnumAttrCase<"I32ToU8", 0, "i32_to_u8">;
-def VecCastI32ToF32 : I32EnumAttrCase<"I32ToF32", 1, "i32_to_f32">;
-def VecCastF32ToF16IEEE : I32EnumAttrCase<"F32ToF16IEEE", 2, "f32_to_f16_ieee">;
-def VecCastF32ToF16 : I32EnumAttrCase<"F32ToF16", 3, "f32_to_f16">;
-def VecCastF16ToF32 : I32EnumAttrCase<"F16ToF32", 4, "f16_to_f32">;
-
-def VecCastKind : BangcEnum<"VecCastKind", "vector conversion instruction",
-    [VecCastI32ToU8, VecCastI32ToF32, VecCastF32ToF16IEEE, VecCastF32ToF16, VecCastF16ToF32]>;
-def VecCastKindAttr : EnumAttr<BangcSrc_Dialect, VecCastKind, "vec_cast_kind">;
 
 def ErfcOp : Op<BangcSrc_Dialect, "erfc", [Pure]> {
   let arguments = (ins TypeOrContainer<F32, "f32 scalar or tile">:$input);
@@ -81,19 +71,19 @@ def OrderedProgramOp : BangcOp<"ordered_program", [NoTerminator]> {
 
 def NramBufferOp : BangcOp<"nram_buffer",
                            [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins I64Attr:$elements);
+  let arguments = (ins I64Attr:$elements, I64Attr:$alignment);
   let results = (outs AnyMemRef:$buffer);
 }
 
 def WramBufferOp : BangcOp<"wram_buffer",
                            [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins I64Attr:$elements);
+  let arguments = (ins I64Attr:$elements, I64Attr:$alignment);
   let results = (outs AnyMemRef:$buffer);
 }
 
 def SramBufferOp : BangcOp<"sram_buffer",
                            [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins I64Attr:$elements);
+  let arguments = (ins I64Attr:$elements, I64Attr:$alignment);
   let results = (outs AnyMemRef:$buffer);
 }
 
@@ -103,8 +93,16 @@ def IsMpuOp : BangcOp<"is_mpu", [Pure]> {
 
 def WramConvOp : BangcOp<"wram_conv",
                          [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins Variadic<AnyType>:$inputs, I64Attr:$bm, I64Attr:$bn,
-                       I64Attr:$bk);
+  let arguments = (ins AnyMemRef:$acc, AnyMemRef:$lhs, AnyMemRef:$filter,
+                       I1:$accumulate, I64Attr:$bm, I64Attr:$bn, I64Attr:$bk);
+}
+
+def WramConvI8Op : BangcOp<"wram_conv_i8", [MemoryEffectsOpInterface]> {
+  let arguments = (ins Arg<AnyMemRef,"",[MemRead,MemWrite]>:$acc,
+                       Arg<AnyMemRef,"",[MemWrite]>:$partial,
+                       Arg<AnyMemRef,"",[MemRead]>:$lhs,
+                       Arg<AnyMemRef,"",[MemRead]>:$filter,
+                       I64Attr:$bm, I64Attr:$bn, I64Attr:$bk);
 }
 
 def CycleMulOp : BangcOp<"cycle_mul",
@@ -157,13 +155,19 @@ def DeviceKernelOp : BangcOp<"device_kernel", [SingleBlock, NoTerminator]> {
   let regions = (region AnyRegion:$body);
 }
 
-def HostEnqueueOp : BangcOp<"host_enqueue"> {
-  let arguments = (ins Variadic<AnyType>:$args,
-                       OptionalAttr<StrAttr>:$func_type, OptionalAttr<I64Attr>:$dispatch_span);
+def BlockEnqueueOp : BangcOp<"block_enqueue"> {
+  let arguments = (ins Variadic<AnyType>:$args);
+}
+def UnionEnqueueOp : BangcOp<"union_enqueue"> {
+  let arguments = (ins Variadic<AnyType>:$args);
+}
+def ChunkedEnqueueOp : BangcOp<"chunked_enqueue"> {
+  let arguments = (ins Variadic<AnyType>:$args, I64Attr:$dispatch_span);
 }
 
 def NramAllocOp : BangcOp<"nram_alloc",
                           [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments = (ins I64Attr:$alignment);
   let results = (outs AnyMemRef:$storage);
 }
 
@@ -198,7 +202,7 @@ def SymbolOp : BangcOp<"symbol",
 def LocalVarOp : BangcOp<"local_var",
                          [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins OptionalAttr<I64Attr>:$elements,
-                       OptionalAttr<StrAttr>:$extent_symbol);
+                       OptionalAttr<StrAttr>:$extent_symbol, I64Attr:$alignment);
   let results = (outs AnyMemRef:$slot);
 }
 
@@ -263,9 +267,20 @@ def StoreScalarOp : BangcOp<"store_scalar",
   let arguments = (ins AnyMemRef:$ptr, I64:$index, AnyType:$value);
 }
 
+def FenceInstruction : BangcEnum<"FenceInstruction", "hardware barrier", [
+  I32EnumAttrCase<"Io", 0, "__sync_io">,
+  I32EnumAttrCase<"Compute", 1, "__sync_compute">,
+  I32EnumAttrCase<"All", 2, "__sync">,
+  I32EnumAttrCase<"DramToNram", 3, "__sync_copy_dram_to_nram">,
+  I32EnumAttrCase<"SramToNram", 4, "__sync_copy_sram_to_nram">,
+  I32EnumAttrCase<"SramToWram", 5, "__sync_copy_sram_to_wram">,
+  I32EnumAttrCase<"Cluster", 6, "__sync_cluster">
+]>;
+def FenceInstructionAttr : EnumAttr<BangcSrc_Dialect, FenceInstruction, "fence_instruction">;
+
 def SyncOp : BangcOp<"sync",
                      [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins StrAttr:$domain);
+  let arguments = (ins FenceInstructionAttr:$instruction);
 }
 
 def FillOp : BangcOp<"fill",
@@ -276,9 +291,26 @@ def FillOp : BangcOp<"fill",
 def KeyHistogramOp : BangcOp<"key_histogram", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$samples, AnyMemRef:$narrow, AnyMemRef:$filters, AnyMemRef:$axis, I64:$count, I64:$bins);
 }
+def AtomicInstruction : BangcEnum<"AtomicInstruction", "CNCC atomic instruction", [
+  I32EnumAttrCase<"Add", 0, "add">,
+  I32EnumAttrCase<"Exchange", 1, "exch">,
+  I32EnumAttrCase<"CompareExchange", 2, "cas">,
+  I32EnumAttrCase<"And", 3, "and">,
+  I32EnumAttrCase<"Or", 4, "or">,
+  I32EnumAttrCase<"Xor", 5, "xor">,
+  I32EnumAttrCase<"Min", 6, "min">,
+  I32EnumAttrCase<"Max", 7, "max">
+]>;
+def AtomicInstructionAttr : EnumAttr<BangcSrc_Dialect, AtomicInstruction, "atomic_instruction">;
+
 def ScalarAtomicOp : BangcOp<"scalar_atomic"> {
-  let arguments=(ins Arg<AnyMemRef,"",[MemRead,MemWrite]>:$address,Variadic<I32>:$data,StrAttr:$kind);
+  let arguments=(ins Arg<AnyMemRef,"",[MemRead,MemWrite]>:$address,
+                     Variadic<I32>:$data, AtomicInstructionAttr:$instruction);
   let results=(outs I32:$old);
+}
+def AtomicReadByAddOp : BangcOp<"atomic_read_by_add"> {
+  let arguments = (ins Arg<AnyMemRef,"",[MemRead,MemWrite]>:$address);
+  let results = (outs I32:$old);
 }
 def AtomicAddOp : BangcOp<"atomic_add",
                           [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
@@ -298,15 +330,27 @@ def VecScalarOp : BangcOp<"vec_scalar",
                        I64:$lanes, VecScalarOpcodeAttr:$op);
 }
 
+class VectorScalarInstruction<string mnemonic>
+    : BangcOp<mnemonic, [MemoryEffectsOpInterface]> {
+  let arguments = (ins Arg<AnyMemRef,"",[MemWrite]>:$dst,
+                       Arg<AnyMemRef,"",[MemRead]>:$src,
+                       AnyType:$scalar, I64:$lanes);
+}
+def VecShiftRightArithmeticOp : VectorScalarInstruction<"vec_shift_right_arithmetic">;
+def VecAddNegatedScalarOp : VectorScalarInstruction<"vec_add_negated_scalar">;
+
 def VecHalfRnOp : BangcOp<"vec_half_rn"> {
   let arguments = (ins Arg<AnyMemRef,"",[MemWrite]>:$dst, Arg<AnyMemRef,"",[MemRead]>:$src, I64:$lanes);
 }
 
-def VecCastOp : BangcOp<"vec_cast",
-                        [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, I64:$lanes,
-                       VecCastKindAttr:$kind);
+class VectorCast<string mnemonic> : BangcOp<mnemonic, [MemoryEffectsOpInterface]> {
+  let arguments = (ins Arg<AnyMemRef,"",[MemWrite]>:$dst,
+                       Arg<AnyMemRef,"",[MemRead]>:$src, I64:$lanes);
 }
+def VecI32ToF32Op : VectorCast<"vec_i32_to_f32">;
+def VecF32ToF16RneOp : VectorCast<"vec_f32_to_f16_rne">;
+def VecF32ToF16Op : VectorCast<"vec_f32_to_f16">;
+def VecF16ToF32Op : VectorCast<"vec_f16_to_f32">;
 
 def MaskZeroB16Op : BangcOp<"mask_zero_b16", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$scratch, AnyMemRef:$mask, AnyMemRef:$value, I64:$lanes);
@@ -317,16 +361,34 @@ def PositiveHalfOrNanOp : BangcOp<"positive_half_or_nan",
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, I64:$lanes);
 }
 
-def ScalarMathOp : BangcOp<"scalar_math", [Pure]> {
-  let arguments = (ins Variadic<AnyType>:$inputs, StrAttr:$op);
-  let results = (outs AnyType:$result);
+class ScalarUnaryMath<string mnemonic>
+    : BangcOp<mnemonic, [Pure, SameOperandsAndResultType]> {
+  let arguments = (ins AnyFloat:$input);
+  let results = (outs AnyFloat:$result);
 }
+def ScalarSqrtOp : ScalarUnaryMath<"scalar_sqrt">;
+def ScalarRsqrtOp : ScalarUnaryMath<"scalar_rsqrt">;
+def ScalarExpOp : ScalarUnaryMath<"scalar_exp">;
+def ScalarExp2Op : ScalarUnaryMath<"scalar_exp2">;
+def ScalarLogOp : ScalarUnaryMath<"scalar_log">;
+def ScalarAbsOp : ScalarUnaryMath<"scalar_abs">;
+def ScalarFloorOp : ScalarUnaryMath<"scalar_floor">;
+def ScalarMinimumOp : BangcOp<"scalar_minimum", [Pure]> {
+  let arguments = (ins F32:$lhs, F32:$rhs);
+  let results = (outs F32:$result);
+}
+
+def RowReduction : BangcEnum<"RowReduction", "row reduction implementation", [
+  I32EnumAttrCase<"Sum", 0, "group_sum">,
+  I32EnumAttrCase<"MaxNum", 1, "group_max_num">
+]>;
+def RowReductionAttr : EnumAttr<BangcSrc_Dialect, RowReduction, "row_reduction">;
 
 def RowReduceOp : BangcOp<"row_reduce",
                           [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$out, AnyMemRef:$scratch, AnyMemRef:$input,
-                       I64:$members, I64:$pitch, I64:$live, StrAttr:$algebra,
-                       DefaultValuedStrAttr<StrAttr, "full">:$mode);
+                       I64:$members, I64:$pitch, I64:$live,
+                       RowReductionAttr:$reduction);
 }
 
 def RowExpOp : BangcOp<"row_exp",
@@ -366,11 +428,18 @@ def VecCmpMaskOp : BangcOp<"vec_cmpf_mask",
                        BoolAttr:$rhs_is_vec);
 }
 
+def VectorOperands : BangcEnum<"VectorOperands", "vector or scalar operands", [
+  I32EnumAttrCase<"VV", 0, "vv">,
+  I32EnumAttrCase<"VS", 1, "vs">,
+  I32EnumAttrCase<"SV", 2, "sv">
+]>;
+def VectorOperandsAttr : EnumAttr<BangcSrc_Dialect, VectorOperands, "vector_operands">;
+
 def VecBitSelectOp : BangcOp<"vec_bitselect",
                              [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyMemRef:$scratch, AnyMemRef:$mask,
                        AnyType:$true_val, AnyType:$false_val, I64:$lanes,
-                       StrAttr:$mode);
+                       VectorOperandsAttr:$mode);
 }
 
 def QuantInitLutOp : BangcOp<"quant_init_lut",
@@ -409,15 +478,30 @@ def SumpoolOp : BangcOp<"sumpool",
                        I64:$height);
 }
 
+def TransposeInstruction : BangcEnum<"TransposeInstruction", "tile transpose helper", [
+  I32EnumAttrCase<"B8", 0, "transpose_tile_b8">,
+  I32EnumAttrCase<"B16", 1, "transpose_tile_b16">,
+  I32EnumAttrCase<"B32", 2, "transpose_tile_b32">
+]>;
+def TransposeInstructionAttr : EnumAttr<BangcSrc_Dialect, TransposeInstruction, "transpose_instruction">;
+
 def TileTransposeOp : BangcOp<"tile_transpose",
                               [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, I64:$rows, I64:$cols);
+  let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, I64:$rows, I64:$cols,
+                       TransposeInstructionAttr:$instruction);
 }
+
+def Bf16TileConversion : BangcEnum<"Bf16TileConversion", "BF16 tile implementation", [
+  I32EnumAttrCase<"Widen", 0, "widen_bf16_tile">,
+  I32EnumAttrCase<"Narrow", 1, "narrow_bf16_tile">,
+  I32EnumAttrCase<"NarrowWithScratch", 2, "narrow_bf16_tile_fast">
+]>;
+def Bf16TileConversionAttr : EnumAttr<BangcSrc_Dialect, Bf16TileConversion, "bf16_tile_conversion">;
 
 def Bf16TileOp : BangcOp<"bf16_tile",
                          [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins Variadic<AnyMemRef>:$buffers, I64:$live, I64:$lanes,
-                       StrAttr:$mode);
+                       Bf16TileConversionAttr:$conversion);
 }
 
 def Bf16ProductOp : BangcOp<"bf16_product",
@@ -445,10 +529,18 @@ def VecGuardedDivOp : BangcOp<"vec_guarded_div", [DeclareOpInterfaceMethods<Memo
                        I64:$live, I64:$lanes);
 }
 
+def DivisionOperands : BangcEnum<"DivisionOperands", "division operand mapping", [
+  I32EnumAttrCase<"VV", 0, "vv">,
+  I32EnumAttrCase<"VS", 1, "vs">,
+  I32EnumAttrCase<"SV", 2, "sv">,
+  I32EnumAttrCase<"VG", 3, "vg">
+]>;
+def DivisionOperandsAttr : EnumAttr<BangcSrc_Dialect, DivisionOperands, "division_operands">;
+
 def VecDivRnOp : BangcOp<"vec_div_rn",
                          [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$dst, AnyType:$lhs, AnyType:$rhs, AnyMemRef:$scratch,
-                       I64:$live, I64:$lanes, StrAttr:$mode);
+                       I64:$live, I64:$lanes, DivisionOperandsAttr:$mode);
 }
 
 def DivRnOp : BangcOp<"div_rn", [Pure]> {
@@ -456,8 +548,14 @@ def DivRnOp : BangcOp<"div_rn", [Pure]> {
   let results = (outs F32:$result);
 }
 
+def Bf16ScalarConversion : BangcEnum<"Bf16ScalarConversion", "BF16 scalar implementation", [
+  I32EnumAttrCase<"Widen", 0, "widen_bf16">,
+  I32EnumAttrCase<"Narrow", 1, "round_bf16">
+]>;
+def Bf16ScalarConversionAttr : EnumAttr<BangcSrc_Dialect, Bf16ScalarConversion, "bf16_scalar_conversion">;
+
 def Bf16ScalarOp : BangcOp<"bf16_scalar", [Pure]> {
-  let arguments = (ins Variadic<AnyType>:$inputs, StrAttr:$mode);
+  let arguments = (ins AnyType:$input, Bf16ScalarConversionAttr:$conversion);
   let results = (outs AnyType:$result);
 }
 
@@ -511,12 +609,28 @@ def CnnlMatmulOp : BangcOp<"cnnl_matmul",
                        I32Attr:$in_dtype, I32Attr:$out_dtype);
 }
 
-def LibraryEntryOp : BangcOp<"library_entry", [SingleBlock, NoTerminator, RecursiveMemoryEffects]> {
-  let arguments = (ins Variadic<AnyType>:$args, StrAttr:$kind);
+class CnnlEntry<string mnemonic>
+    : BangcOp<mnemonic, [SingleBlock, NoTerminator, RecursiveMemoryEffects]> {
+  let arguments = (ins Variadic<AnyType>:$args);
   let regions = (region AnyRegion:$body);
 }
-def CnnlRowOp : BangcOp<"cnnl_row_op",
-                        [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments = (ins Variadic<AnyType>:$args, StrAttr:$kind,
-                       I32Attr:$dtype_code, I32Attr:$elem_bytes);
+def CnnlGatherRowsEntryOp : CnnlEntry<"cnnl_gather_rows_entry">;
+def CnnlTransposeEntryOp : CnnlEntry<"cnnl_transpose_entry">;
+def CnnlSoftmaxEntryOp : CnnlEntry<"cnnl_softmax_entry">;
+def CnnlLayerNormEntryOp : CnnlEntry<"cnnl_layer_norm_entry">;
+
+class CnnlRowCall<string mnemonic, dag operands>
+    : BangcOp<mnemonic, [MemoryEffectsOpInterface]> {
+  let arguments = !con(operands, (ins I32Attr:$dtype_code, I32Attr:$elem_bytes));
 }
+def CnnlGatherRowsOp : CnnlRowCall<"cnnl_gather_rows",
+    (ins Arg<AnyMemRef,"",[MemRead]>:$table, Arg<AnyMemRef,"",[MemRead]>:$indices,
+         Arg<AnyMemRef,"",[MemWrite]>:$out, I32Attr:$index_bits)>;
+def CnnlTransposeOp : CnnlRowCall<"cnnl_transpose",
+    (ins Arg<AnyMemRef,"",[MemRead]>:$src, Arg<AnyMemRef,"",[MemWrite]>:$out)>;
+def CnnlSoftmaxOp : CnnlRowCall<"cnnl_softmax",
+    (ins Arg<AnyMemRef,"",[MemRead]>:$src, Arg<AnyMemRef,"",[MemWrite]>:$out)>;
+def CnnlLayerNormOp : CnnlRowCall<"cnnl_layer_norm",
+    (ins Arg<AnyMemRef,"",[MemRead]>:$src, Arg<AnyMemRef,"",[MemRead]>:$gain,
+         Arg<AnyMemRef,"",[MemRead]>:$bias, Arg<AnyMemRef,"",[MemWrite]>:$out,
+         F32:$epsilon)>;

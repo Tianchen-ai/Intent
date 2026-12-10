@@ -175,11 +175,11 @@ struct PoolPanel : OpConversionPattern<PanelReduceOp> {
     // The CNCC 4.7.2 mtp_372 builtins used by reduce.mlu are
     // __bang_reduce_sum and __bang_maxpool/__bang_argmax. The maxNum
     // wrapper repairs NaN handling and signed-zero ties.
-    StringRef algebra = std::is_same_v<Combiner, arith::AddFOp> ? "sum" : "max_num";
+    constexpr auto reduction = std::is_same_v<Combiner, arith::AddFOp>
+                                   ? RowReduction::Sum : RowReduction::MaxNum;
     auto row = b.create<RowReduceOp>(
         op.getLoc(), args.getOutput(), args.getScratch(), args.getInput(),
-        args.getRows(), args.getPitch(), args.getLive(), b.getStringAttr(algebra),
-        b.getStringAttr("full"));
+        args.getRows(), args.getPitch(), args.getLive(), reduction);
     row->setAttr("ci.implementation", b.getStringAttr(implementation));
     bindPatternRuntimeSource(b, *op, profile, implementation);
     b.eraseOp(op);
