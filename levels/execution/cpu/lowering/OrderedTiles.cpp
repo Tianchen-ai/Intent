@@ -917,6 +917,14 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
   OnlineTiles strips{dot, *online, rows, tokens.getInt(), depth, width,
                     retained ? &*retained : nullptr, machine->l1CacheBytes,
                     bufferOutput, packValues, packKeys};
+  auto replayStrips = strips;
+  if (retained && bufferOutput && !online->add->hasAttr("cpu.pv_engine")) {
+    auto replayKeys = orderedReplayTokens(*machine, rows, strips.tokens,
+                                          dot.tokens, online->columns, width);
+    if (isStaticCpuMultipleOf(fn, retained->replay.getLowerBound(), replayKeys) &&
+        isStaticCpuMultipleOf(fn, retained->replay.getUpperBound(), replayKeys))
+      replayStrips.tokens = replayKeys;
+  }
   for (Operation *op : original) {
     if (op == groupStart) {
       members.front().map(owner, owner);
@@ -933,7 +941,7 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
       continue;
     }
     if (retained && op == retained->branch.getOperation()) {
-      strips.emit(b, retained->replay, members, initial);
+      replayStrips.emit(b, retained->replay, members, initial);
       for (auto &member : members)
         for (auto [branch, replay] :
              llvm::zip_equal(retained->branch.getResults(), retained->replay.getResults()))

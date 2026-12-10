@@ -12,6 +12,10 @@ int64_t orderedPackedScoreDepth(const RowMachine &machine, int64_t rows,
                                 int64_t columns, int64_t depth,
                                 int64_t registerDepth);
 
+int64_t orderedReplayTokens(const RowMachine &machine, int64_t rows,
+                            int64_t tokens, int64_t keys, int64_t columns,
+                            int64_t width);
+
 // Compare invocation-wide VNNI preparation with packing on every owner tile.
 // Count transfers in elements; the element size cancels in the comparison.
 inline int64_t invocationPanelElements(mlir::Operation &space,

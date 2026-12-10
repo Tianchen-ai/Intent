@@ -506,6 +506,11 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
         Value hi0 = topLoops.front().getUpperBound();
         if (scanValues) {
           int64_t strip = machine->orderedDotTokens;
+          int64_t columns = prefixValues->columns;
+          int64_t width = orderedRegisterValueWidth(*machine, B, strip,
+                                                     columns, /*widen=*/true);
+          strip = orderedReplayTokens(*machine, B, strip, prefixValues->tokens,
+                                      columns, width);
           Value tile = maybeMarkCommon(rw.create<arith::ConstantIndexOp>(loc, strip));
           Value padding = maybeMarkCommon(rw.create<arith::ConstantIndexOp>(loc, strip - 1));
           Value padded = maybeMarkCommon(rw.create<arith::AddIOp>(loc, exclusive, padding));

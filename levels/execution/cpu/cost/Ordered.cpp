@@ -67,6 +67,26 @@ int64_t orderedRegisterValueWidth(const RowMachine &machine, int64_t rows,
   return width >= lanes ? width : columns;
 }
 
+int64_t orderedReplayTokens(const RowMachine &machine, int64_t rows,
+                            int64_t tokens, int64_t keys, int64_t columns,
+                            int64_t width) {
+  if (tokens <= 0 || width <= 0 || width >= columns)
+    return tokens;
+  int64_t replay = 2 * tokens;
+  int64_t cache = std::min(machine.ownerStackBytes, machine.l1CacheBytes);
+  int64_t output = rows * columns * sizeof(float);
+  int64_t tile = replay * (rows + width) * (sizeof(float) + sizeof(uint16_t));
+  // For a weight window larger than L1, load and store the private output
+  // once per pair of strips if the working set fits both cache and registers.
+  if (keys % replay == 0 &&
+      double(keys) * rows * sizeof(float) + output > cache &&
+      output + tile <= cache &&
+      orderedRegisterUse(machine, rows, 0, width, /*widen=*/true) + 2 <=
+          machine.ownerRegisters)
+    return replay;
+  return tokens;
+}
+
 bool preferOutputVectorizedDot(const OrderedDotPanel &panel,
                                const RowMachine &machine, int64_t rows,
                                int64_t outputs) {
