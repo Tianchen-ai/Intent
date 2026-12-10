@@ -1,5 +1,6 @@
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/ScoreCache.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
@@ -7,6 +8,74 @@
 namespace intentdsl::cpu {
 using namespace mlir;
 namespace {
+struct UnrollIndexedCarries : OpRewritePattern<scf::ForOp> {
+  UnrollIndexedCarries(MLIRContext *ctx, const RowMachine &machine)
+      : OpRewritePattern(ctx, 3), machine(machine) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp loop, PatternRewriter &rw) const override {
+    auto count = getConstantIntValue(loop.getUpperBound());
+    if (!count || *count < 2 || getConstantIntValue(loop.getLowerBound()) != 0 ||
+        getConstantIntValue(loop.getStep()) != 1 || !loop.getInductionVar().getType().isIndex() ||
+        !loop.getNumRegionIterArgs() ||
+        loop.getNumRegionIterArgs() > machine.ownerRegisters ||
+        !loop->getParentOfType<scf::ForOp>() ||
+        !ownerTask(loop->getParentOfType<func::FuncOp>()) ||
+        loop->hasAttr("cpu.panel_engine"))
+      return failure();
+    unsigned bits = 0;
+    for (Type type : loop.getResultTypes()) {
+      if (!type.isIntOrFloat())
+        return failure();
+      bits = std::max(bits, type.getIntOrFloatBitWidth());
+    }
+    if (*count > machine.vectorBits / bits)
+      return failure();
+
+    // Registerized storage uses one select per possible slot. Exposing a
+    // constant slot on each iteration folds this dispatch to direct SSA uses.
+    Value iv = loop.getInductionVar();
+    DenseSet<int64_t> slots;
+    for (auto cmp : loop.getBody()->getOps<arith::CmpIOp>()) {
+      if (cmp.getPredicate() != arith::CmpIPredicate::eq)
+        continue;
+      Value index = cmp.getLhs(), slot = cmp.getRhs();
+      if (getConstantIntValue(index))
+        std::swap(index, slot);
+      if (auto add = index.getDefiningOp<arith::AddIOp>();
+          add && getConstantIntValue(add.getRhs()) == 0)
+        index = add.getLhs();
+      auto position = getConstantIntValue(slot);
+      if (index != iv || !position || *position < 0 || *position >= *count)
+        continue;
+      if (llvm::any_of(cmp->getUsers(), [&](Operation *user) {
+            auto select = dyn_cast<arith::SelectOp>(user);
+            return select && select.getCondition() == cmp &&
+                   (llvm::is_contained(loop.getRegionIterArgs(), select.getTrueValue()) ||
+                    llvm::is_contained(loop.getRegionIterArgs(), select.getFalseValue()));
+          }))
+        slots.insert(*position);
+    }
+    if (slots.size() < unsigned(*count - 1))
+      return rw.notifyMatchFailure(loop, "loop has no induction-indexed register carry dispatch");
+
+    SmallVector<Value> state(loop.getInitArgs());
+    for (int64_t i = 0; i < *count; ++i) {
+      IRMapping map;
+      map.map(iv, rw.create<arith::ConstantIndexOp>(loop.getLoc(), i));
+      map.map(loop.getRegionIterArgs(), state);
+      for (Operation &op : loop.getBody()->without_terminator())
+        rw.clone(op, map);
+      state.clear();
+      for (Value value : loop.getYieldedValues())
+        state.push_back(map.lookupOrDefault(value));
+    }
+    rw.replaceOp(loop, state);
+    return success();
+  }
+
+  const RowMachine &machine;
+};
+
 struct InsertionFold {
   memref::LoadOp input;
   Operation *comparison;
@@ -251,6 +320,11 @@ struct RankedInsertions
   }
 };
 } // namespace
+
+void addIndexedCarryUnroll(RewritePatternSet &patterns, const compilerinfra::TargetProfile &p) {
+  if (auto *machine = p.services.get<RowMachine>())
+    patterns.add<UnrollIndexedCarries>(patterns.getContext(), *machine);
+}
 
 void addRankedInsertions(OpPassManager &pm,
                          const compilerinfra::TargetProfile &p) {

@@ -26,6 +26,7 @@ void addGuardedReplayRanges(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
 void addOnlineContractions(OpPassManager &, const TargetProfile &);
+void addIndexedCarryUnroll(RewritePatternSet &, const TargetProfile &);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
                          StringRef storage) {
   auto funcs = m.getOps<func::FuncOp>();
@@ -613,6 +614,15 @@ void bind(Unit &u) {
   memberVectorsPattern.dependentDialects =
       [](DialectRegistry &registry) { registry.insert<vector::VectorDialect>(); };
   u.patterns.push_back({std::move(memberVectorsPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution indexedCarryPattern;
+  indexedCarryPattern.name = "unroll-indexed-carries";
+  indexedCarryPattern.at = "cpu@vectorized";
+  indexedCarryPattern.kind = PatternKind::Rewrite;
+  indexedCarryPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
+        intentdsl::cpu::addIndexedCarryUnroll(patterns, p);
+      };
+  u.patterns.push_back({std::move(indexedCarryPattern), COMPILERINFRA_SOURCE});
   auto panelGate = registerPanelFormation(u);
   auto ownerGate = registerOwnerFormation(u);
   for (StringRef phase :
