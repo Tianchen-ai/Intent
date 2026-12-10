@@ -64,6 +64,11 @@ bool hasSharedPointWork(scf::ForOp first, scf::ForOp second,
 void fuseReadOnlyPointLoops(func::FuncOp fn, Operation &task, Operation &space,
                             const RowMachine &caps, const CallFacts &facts) {
   IRRewriter rewriter(space.getContext());
+  auto ownerBatch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
+  int64_t owners = ownerBatch ? ownerBatch.getInt() : 1;
+  // Each member's integer carry becomes a separate SIMD accumulator when
+  // the point loop is vectorized. Leave space for the indices and operands.
+  int64_t carryBudget = std::max<int64_t>(0, caps.ownerRegisters - 8);
   auto eligible = [](scf::ForOp loop) {
     return loop && loop.getNumResults() != 0 && loop->getAttrs().empty() &&
            llvm::all_of(loop.getResultTypes(),
@@ -79,7 +84,7 @@ void fuseReadOnlyPointLoops(func::FuncOp fn, Operation &task, Operation &space,
       op = op->getNextNode();
       auto second = dyn_cast_or_null<scf::ForOp>(op);
       if (!eligible(first) || !eligible(second) ||
-          first.getNumResults() + second.getNumResults() > caps.ownerRegisters ||
+          first.getNumResults() + second.getNumResults() > carryBudget / owners ||
           first.getLowerBound() != second.getLowerBound() ||
           first.getUpperBound() != second.getUpperBound() ||
           first.getStep() != second.getStep())
