@@ -26,6 +26,7 @@ void addGuardedReplayRanges(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
 void addOnlineContractions(OpPassManager &, const TargetProfile &);
+void addRegisterStripFolds(OpPassManager &, const TargetProfile &);
 void addIndexedCarryUnroll(RewritePatternSet &, const TargetProfile &);
 LogicalResult verifyTask(ModuleOp m, const TargetProfile &profile,
                          StringRef storage) {
@@ -658,6 +659,7 @@ void bind(Unit &u) {
               auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
               if (!machine || !machine->legalizeScalars)
                 return llvm::createStringError("CPU target lacks scalar legalization");
+              intentdsl::cpu::addRegisterStripFolds(pm, p);
               machine->legalizeScalars(pm);
               pm.addPass(std::make_unique<ScheduleVectorLoops>());
             }

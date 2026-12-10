@@ -21,7 +21,6 @@ using namespace mlir;
 
 bool materializeOrderedTiles(Operation &, const compilerinfra::TargetProfile &,
                              const ProjectionOperands &, int64_t);
-bool materializeStripFolds(Operation &, const compilerinfra::TargetProfile &, int64_t);
 void materializeGuardedReplayRange(Operation &, const OrderedDotPanel &,
                                    const OrderedValuePanel &, const CallFacts &,
                                    const RowMachine &, int64_t);
@@ -495,9 +494,6 @@ struct BindOrderedProjections
           bindProjectionOperands(space, *profile.services.get<CallFacts>(), batch.getInt());
         auto projection = readProjectionOperands(space);
         auto *machine = profile.services.get<RowMachine>();
-        if (!resume && !projection.scores &&
-            materializeStripFolds(space, profile, batch.getInt()))
-          continue;
         if (machine && (machine->materializeMatrixScores || machine->panelRowSweeps) &&
             projection.scores && projection.values && !projection.valueContract)
           materializeGuardedReplayRange(space, *projection.scores,

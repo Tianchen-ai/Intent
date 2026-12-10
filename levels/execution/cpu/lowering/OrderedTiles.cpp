@@ -16,6 +16,9 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Transforms/WalkPatternRewriteDriver.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include <numeric>
 
@@ -31,7 +34,7 @@ bool isStripPointwise(Operation *op) {
   return isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::AndIOp,
              arith::OrIOp, arith::AddFOp, arith::SubFOp, arith::MulFOp,
              arith::DivFOp, arith::ExtFOp, arith::TruncFOp, arith::SelectOp,
-             arith::CmpFOp, arith::IndexCastOp, arith::SIToFPOp,
+             arith::CmpFOp, arith::MaxNumFOp, arith::IndexCastOp, arith::SIToFPOp,
              math::ExpOp, math::Exp2Op>(op);
 }
 
@@ -258,23 +261,27 @@ struct StripBuilder {
   }
 
   Value read(Operation *source, const IRMapping &map, Value row, Value column,
-             int64_t rows, int64_t columns, bool rowTransfers = false) {
+             int64_t rows, int64_t columns, bool widenRows = false,
+             int64_t rowAxis = -1) {
     Value view = map.lookupOrDefault(source->getOperand(0));
     auto element = mlir::cast<MemRefType>(view.getType()).getElementType();
     SmallVector<Value> indices;
-    for (Value coord : source->getOperands().drop_front().drop_back())
+    for (Value coord : source->getOperands().drop_front())
       indices.push_back(map.lookupOrDefault(coord));
-    indices.append({row, column});
+    if (rowAxis < 0)
+      rowAxis = indices.size() - 1;
+    indices[rowAxis] = row;
+    indices.push_back(column);
     Value pad = b.create<arith::ConstantOp>(loc, element, b.getZeroAttr(element));
-    if (rowTransfers) {
+    if (widenRows || rowAxis != int64_t(indices.size()) - 2) {
       auto rowType = VectorType::get({columns}, element);
-      Value panel = zeros(VectorType::get({rows, columns}, b.getF32Type()));
+      Value panel = zeros(VectorType::get(
+          {rows, columns}, widenRows ? Type(b.getF32Type()) : element));
       for (int64_t i = 0; i < rows; ++i) {
-        indices[indices.size() - 2] =
-            b.createOrFold<arith::AddIOp>(loc, row, index(i));
+        indices[rowAxis] = b.createOrFold<arith::AddIOp>(loc, row, index(i));
         Value packet = b.create<vector::TransferReadOp>(
             loc, rowType, view, indices, pad, ArrayRef<bool>{true});
-        if (!element.isF32())
+        if (widenRows && !element.isF32())
           packet = widen(packet);
         panel = b.create<vector::InsertOp>(loc, packet, panel, i);
       }
@@ -351,19 +358,32 @@ bool collectPointwise(scf::ForOp loop, ValueRange roots, ValueRange inputs,
 // every point of the strip. The following fold uses those same points as
 // coefficients of a vector update.
 struct StripFold {
+  struct Row {
+    OrderedSliceRead read;
+    unsigned axis;
+    Value offset;
+  };
+
+  struct Product {
+    OrderedLaneSum sum;
+    Row query, key;
+    int64_t depth;
+  };
+
   struct Update {
     OrderedLaneSplat seed;
-    OrderedSliceRead rows;
-    arith::AddFOp add;
+    Row rows;
+    Operation *combine;
     Value coefficient;
     int64_t columns;
   };
 
   scf::ForOp loop;
-  SmallVector<OrderedDotPanel, 2> products;
+  SmallVector<Product, 2> products;
   SmallVector<memref::LoadOp, 2> pointReads;
   SmallVector<Operation *> pointwise;
   SmallVector<Update, 2> updates;
+  bool online = false;
 };
 
 static int64_t rowWidth(OrderedSliceRead op, const CallFacts &facts) {
@@ -390,25 +410,43 @@ static OrderedSliceRead widenedRow(Value value) {
 
 static std::optional<StripFold>
 matchStripFold(scf::ForOp loop, OrderedOwnerSpace space, const OwnerReuse &reuse,
-               const CallFacts &facts, int64_t tokens) {
+               const CallFacts &facts, int64_t tokens, bool split) {
   auto lo = detail::staticIndexValue(loop.getLowerBound(), facts);
   auto hi = detail::staticIndexValue(loop.getUpperBound(), facts);
-  if (!lo || !hi || *lo < 0 || *hi - *lo < tokens ||
-      (*hi - *lo) % tokens || getConstantIntValue(loop.getStep()) != 1 ||
+  if (!lo || *lo < 0 ||
+      (!hi || *hi - *lo < tokens || (*hi - *lo) % tokens) ||
+      getConstantIntValue(loop.getStep()) != 1 ||
+      !invariantOwnerValue(loop.getUpperBound(), *space, reuse) ||
       !loop.getNumRegionIterArgs())
     return std::nullopt;
   auto owner = space.getBody().front().getArgument(reuse.axis);
   auto point = loop.getInductionVar();
-  auto row = [&](OrderedSliceRead read, Value index) -> int64_t {
-    if (!read || read.getIndices().empty() || read.getIndices().back() != index)
-      return 0;
-    auto stable = read.getIndices().drop_back();
-    if (!llvm::all_of(stable, [&](Value v) {
-          return loop.isDefinedOutsideOfLoop(v) &&
-                 invariantOwnerValue(v, *space, reuse);
-        }))
-      return 0;
-    return rowWidth(read, facts);
+  auto row = [&](OrderedSliceRead read, Value index) -> std::optional<StripFold::Row> {
+    if (!read || !rowWidth(read, facts))
+      return std::nullopt;
+    std::optional<StripFold::Row> varying;
+    for (auto [axis, coord] : llvm::enumerate(read.getIndices())) {
+      Value offset;
+      bool matches = coord == index;
+      if (!matches && split && index == point) {
+        if (auto add = coord.getDefiningOp<arith::AddIOp>()) {
+          if (add.getLhs() == index)
+            offset = add.getRhs();
+          else if (add.getRhs() == index)
+            offset = add.getLhs();
+        }
+        matches = offset && loop.isDefinedOutsideOfLoop(offset) &&
+                  invariantOwnerValue(offset, *space, reuse);
+      }
+      if (matches) {
+        if (varying || (!split && axis + 1 != read.getIndices().size()))
+          return std::nullopt;
+        varying = StripFold::Row{read, unsigned(axis), offset};
+      } else if (!loop.isDefinedOutsideOfLoop(coord) ||
+                 !invariantOwnerValue(coord, *space, reuse))
+        return std::nullopt;
+    }
+    return varying;
   };
   StripFold fold{loop};
   SmallVector<Value> inputs{point}, roots;
@@ -417,17 +455,22 @@ matchStripFold(scf::ForOp loop, OrderedOwnerSpace space, const OwnerReuse &reuse
       auto mul = sum.getValues().getDefiningOp<arith::MulFOp>();
       if (!mul || !kir::hasFastMath(sum, arith::FastMathFlags::reassoc))
         return std::nullopt;
-      auto left = widenedRow(mul.getLhs()), right = widenedRow(mul.getRhs());
-      if (row(right, owner))
-        std::swap(left, right);
-      int64_t depth = row(left, owner);
-      if (!depth || depth % tokens || row(right, point) != depth ||
-          !getElementTypeOrSelf(left.getResult()).isF16() ||
-          !getElementTypeOrSelf(right.getResult()).isF16() ||
-          !loop.isDefinedOutsideOfLoop(left.getResult()))
+      auto lhs = widenedRow(mul.getLhs()), rhs = widenedRow(mul.getRhs());
+      auto left = row(lhs, owner);
+      if (!left) {
+        std::swap(lhs, rhs);
+        left = row(lhs, owner);
+      }
+      auto right = row(rhs, point);
+      if (!left || !right || (split && !right->offset))
         return std::nullopt;
-      fold.products.push_back({sum, left, right, depth, *hi - *lo,
-                               Float16Type::get(loop.getContext())});
+      int64_t depth = rowWidth(lhs, facts);
+      Type element = getElementTypeOrSelf(lhs.getResult());
+      if (depth % tokens || depth != rowWidth(rhs, facts) ||
+          element != getElementTypeOrSelf(rhs.getResult()) ||
+          (!element.isF16() && !(split && element.isBF16())))
+        return std::nullopt;
+      fold.products.push_back({sum, *left, *right, depth});
       inputs.push_back(sum);
     } else if (auto read = dyn_cast<memref::LoadOp>(op)) {
       if (read.getIndices().empty() || read.getIndices().back() != point ||
@@ -451,15 +494,36 @@ matchStripFold(scf::ForOp loop, OrderedOwnerSpace space, const OwnerReuse &reuse
   }
   if (fold.products.empty())
     return std::nullopt;
+  if (split && loop->hasAttr("cpu.online_pair")) {
+    auto args = loop.getRegionIterArgs();
+    auto results = loop.getBody()->getTerminator()->getOperands();
+    if (!llvm::all_of(args, [](Value v) { return v.getType().isIntOrFloat(); }))
+      return std::nullopt;
+    llvm::append_range(inputs, args);
+    if (!collectPointwise(loop, results, inputs, fold.pointwise))
+      return std::nullopt;
+    fold.online = true;
+    return fold;
+  }
   for (auto [initial, carry, result] :
        llvm::zip_equal(loop.getInitArgs(), loop.getRegionIterArgs(),
                        loop.getBody()->getTerminator()->getOperands())) {
     auto seed = initial.getDefiningOp<OrderedLaneSplat>();
-    auto add = result.getDefiningOp<arith::AddFOp>();
+    auto *combine = result.getDefiningOp();
+    auto add = dyn_cast_or_null<arith::AddFOp>(combine);
+    if (split && initial.getType().isF32() && combine &&
+        (add || isa<arith::MaxNumFOp>(combine)) &&
+        combine->getOperand(0) == carry && carry.hasOneUse() &&
+        kir::hasFastMath(combine, arith::FastMathFlags::reassoc)) {
+      Value term = combine->getOperand(1);
+      roots.push_back(term);
+      fold.updates.push_back({{}, {}, combine, term, 0});
+      continue;
+    }
+    auto required = arith::FastMathFlags::reassoc | arith::FastMathFlags::contract;
     if (!seed || !seed.getScalar().getType().isF32() || !add ||
         !carry.hasOneUse() ||
-        !kir::hasFastMath(add, arith::FastMathFlags::reassoc |
-                                   arith::FastMathFlags::contract))
+        !kir::hasFastMath(add, required))
       return std::nullopt;
     Value product = add.getLhs() == carry ? add.getRhs() :
                     add.getRhs() == carry ? add.getLhs() : Value();
@@ -472,14 +536,16 @@ matchStripFold(scf::ForOp loop, OrderedOwnerSpace space, const OwnerReuse &reuse
       splat = mul.getRhs().getDefiningOp<OrderedLaneSplat>();
       values = widenedRow(mul.getLhs());
     }
-    int64_t width = row(values, point);
+    auto rhs = row(values, point);
+    int64_t width = rhs ? rowWidth(values, facts) : 0;
     auto extend = splat ? splat.getScalar().getDefiningOp<arith::ExtFOp>()
                         : arith::ExtFOp();
-    if (!width || width % tokens || !extend || !extend.getIn().getType().isF16() ||
-        !getElementTypeOrSelf(values.getResult()).isF16())
+    auto element = rhs ? getElementTypeOrSelf(values.getResult()) : Type();
+    if (!width || width % tokens || !extend || extend.getIn().getType() != element ||
+        (!element.isF16() && !(split && element.isBF16())))
       return std::nullopt;
     roots.push_back(extend.getIn());
-    fold.updates.push_back({seed, values, add, extend.getIn(), width});
+    fold.updates.push_back({seed, *rhs, add, extend.getIn(), width});
   }
   if (!collectPointwise(loop, roots, inputs, fold.pointwise))
     return std::nullopt;
@@ -494,9 +560,29 @@ static void emitStripFold(OpBuilder &b, StripFold &fold,
   auto rows = int64_t(members.size());
   auto &first = members.front();
   StripBuilder tile{b, loc};
+  auto supply = [&](StripBuilder &builder, StripFold::Row &row,
+                    const IRMapping &mapping, Value position, Value column,
+                    int64_t height, int64_t width, bool widen) {
+    if (row.offset)
+      position = builder.b.create<arith::AddIOp>(
+          builder.loc, position, mapping.lookupOrDefault(row.offset));
+    return builder.read(row.read, mapping, position, column, height, width,
+                        widen, row.axis);
+  };
   Value zero = tile.index(0);
+  Value begin = first.lookupOrDefault(loop.getLowerBound());
+  Value end = first.lookupOrDefault(loop.getUpperBound());
   SmallVector<Value> initial;
-  for (auto &update : fold.updates) {
+  if (fold.online)
+    for (auto &lane : members)
+      for (Value seed : loop.getInitArgs())
+        initial.push_back(lane.lookupOrDefault(seed));
+  for (auto [updateIndex, update] : llvm::enumerate(fold.updates)) {
+    if (!update.columns) {
+      for (auto &lane : members)
+        initial.push_back(lane.lookupOrDefault(loop.getInitArgs()[updateIndex]));
+      continue;
+    }
     auto rowType = VectorType::get({tokens}, b.getF32Type());
     for (auto &lane : members) {
       Value seed = b.create<vector::BroadcastOp>(
@@ -505,8 +591,7 @@ static void emitStripFold(OpBuilder &b, StripFold &fold,
     }
   }
   auto strips = b.create<scf::ForOp>(
-      loc, first.lookupOrDefault(loop.getLowerBound()),
-      first.lookupOrDefault(loop.getUpperBound()), tile.index(tokens), initial,
+      loc, begin, end, tile.index(tokens), initial,
       [&](OpBuilder &body, Location at, Value key, ValueRange carry) {
         StripBuilder strip{body, at};
         SmallVector<ValueRange, 2> scores;
@@ -516,20 +601,21 @@ static void emitStripFold(OpBuilder &b, StripFold &fold,
           auto scoresType = VectorType::get({rows, tokens}, body.getF32Type());
           auto rowType = VectorType::get({tokens}, body.getF32Type());
           SmallVector<Value> scoreSeed(rows, strip.zeros(rowType));
+          bool widen = rowTransfers ||
+              getElementTypeOrSelf(product.query.read.getResult()).isBF16();
           auto accumulate = body.create<scf::ForOp>(
               at, zero, strip.index(product.depth), strip.index(depth),
               scoreSeed,
               [&](OpBuilder &inner, Location pos, Value column, ValueRange prior) {
                 StripBuilder panel{inner, pos};
-                Value q = panel.read(product.query, first,
-                    first.lookupOrDefault(product.query->getOperands().back()),
-                    column, rows, depth, rowTransfers);
-                Value k = panel.read(product.key, first, key, column, tokens, depth,
-                                     rowTransfers);
+                Value base = first.lookupOrDefault(
+                    product.query.read.getIndices()[product.query.axis]);
+                Value q = supply(panel, product.query, first, base, column, rows, depth, widen);
+                Value k = supply(panel, product.key, first, key, column, tokens, depth, widen);
                 Value acc = panel.zeros(scoresType);
                 for (auto [i, row] : llvm::enumerate(prior))
                   acc = inner.create<vector::InsertOp>(pos, row, acc, int64_t(i));
-                Value next = panel.contract(q, k, acc, true, product.dot, true);
+                Value next = panel.contract(q, k, acc, true, product.sum, !widen);
                 next.getDefiningOp()->setAttr("cpu.register_strip", inner.getUnitAttr());
                 SmallVector<Value> parts;
                 for (int64_t i = 0; i < rows; ++i)
@@ -538,16 +624,50 @@ static void emitStripFold(OpBuilder &b, StripFold &fold,
               });
           scores.push_back(accumulate.getResults());
         }
+        if (fold.online) {
+          // The recurrence came from shared OnlinePair. Feed it the
+          // matrix-produced scores in the original point order.
+          SmallVector<Value> next;
+          auto carries = loop.getNumRegionIterArgs();
+          for (auto [row, member] : llvm::enumerate(members)) {
+            auto tileState = body.create<scf::ForOp>(
+                at, zero, strip.index(tokens), strip.index(1),
+                carry.slice(row * carries, carries),
+                [&](OpBuilder &point, Location pos, Value i, ValueRange state) {
+                  IRMapping map = member;
+                  map.map(loop.getInductionVar(), point.create<arith::AddIOp>(pos, key, i));
+                  map.map(loop.getRegionIterArgs(), state);
+                  for (auto [product, score] : llvm::zip_equal(fold.products, scores)) {
+                    Value value = point.create<vector::ExtractOp>(pos, score[row], ValueRange{i},
+                                                                 ArrayRef<int64_t>{ShapedType::kDynamic});
+                    map.map(product.sum.getResult(), value);
+                  }
+                  for (Operation *op : fold.pointwise)
+                    point.clone(*op, map);
+                  point.clone(*loop.getBody()->getTerminator(), map);
+                });
+            llvm::append_range(next, tileState.getResults());
+          }
+          body.create<scf::YieldOp>(at, next);
+          return;
+        }
         PointStrip point{tokens};
         Value indices = point.points(body, at, key);
-        auto coefficientsType = VectorType::get(
-            {rows, tokens}, rowTransfers ? Type(body.getF32Type()) : Type(body.getF16Type()));
-        SmallVector<Value> coefficients(fold.updates.size(), strip.zeros(coefficientsType));
+        SmallVector<Value> coefficients;
+        SmallVector<SmallVector<Value>> scalars(fold.updates.size());
+        for (auto &update : fold.updates) {
+          bool widen = rowTransfers ||
+                       update.coefficient.getType().isBF16();
+          auto element = widen ? Type(body.getF32Type()) : update.coefficient.getType();
+          coefficients.push_back(update.columns
+              ? strip.zeros(VectorType::get({rows, tokens}, element))
+              : Value());
+        }
         DenseMap<Operation *, Value> sharedReads;
         for (auto [i, lane] : llvm::enumerate(members)) {
           DenseMap<Value, Value> terms{{loop.getInductionVar(), indices}};
           for (auto [product, score] : llvm::zip_equal(fold.products, scores))
-            terms[product.dot->getResult(0)] = score[i];
+            terms[product.sum] = score[i];
           for (auto read : fold.pointReads) {
             SmallVector<Value> coords;
             for (Value coord : read.getIndices().drop_back())
@@ -569,9 +689,17 @@ static void emitStripFold(OpBuilder &b, StripFold &fold,
             terms[read] = data;
           }
           point.vectorize(body, fold.pointwise, terms, lane);
-          for (auto [update, matrix] : llvm::zip_equal(fold.updates, coefficients)) {
+          for (auto [update, matrix, parts] :
+               llvm::zip_equal(fold.updates, coefficients, scalars)) {
             Value weight = point.vectorize(body, update.coefficient, terms, lane);
-            if (rowTransfers)
+            if (!update.columns) {
+              auto kind = isa<arith::MaxNumFOp>(update.combine)
+                  ? vector::CombiningKind::MAXNUMF : vector::CombiningKind::ADD;
+              parts.push_back(body.create<vector::ReductionOp>(at, kind, weight));
+              continue;
+            }
+            if (rowTransfers ||
+                update.coefficient.getType().isBF16())
               weight = strip.widen(weight);
             matrix = body.create<vector::InsertOp>(at, weight, matrix, int64_t(i));
           }
@@ -580,17 +708,29 @@ static void emitStripFold(OpBuilder &b, StripFold &fold,
         auto outputTile = VectorType::get({rows, tokens}, body.getF32Type());
         unsigned base = 0;
         for (auto [updateIndex, update] : llvm::enumerate(fold.updates)) {
+          if (!update.columns) {
+            for (auto [i, part] : llvm::enumerate(scalars[updateIndex])) {
+              IRMapping values;
+              values.map(update.combine->getOperand(0), carry[base + i]);
+              values.map(update.combine->getOperand(1), part);
+              next[base + i] = body.clone(*update.combine, values)->getResult(0);
+            }
+            base += rows;
+            continue;
+          }
           int64_t tiles = update.columns / tokens;
           Value weights = coefficients[updateIndex];
+          bool widen = rowTransfers ||
+                       update.coefficient.getType().isBF16();
           for (int64_t col = 0; col < update.columns; col += tokens) {
-            Value values = strip.read(update.rows, first, key, strip.index(col),
-                                      tokens, tokens, rowTransfers);
+            Value values = supply(strip, update.rows, first, key, strip.index(col),
+                                  tokens, tokens, widen);
             Value acc = strip.zeros(outputTile);
             for (int64_t i = 0; i < rows; ++i) {
               Value prior = carry[base + i * tiles + col / tokens];
               acc = body.create<vector::InsertOp>(at, prior, acc, i);
             }
-            Value part = strip.contract(weights, values, acc, false, update.add, true);
+            Value part = strip.contract(weights, values, acc, false, update.combine, !widen);
             part.getDefiningOp()->setAttr("cpu.register_strip", body.getUnitAttr());
             for (int64_t i = 0; i < rows; ++i)
               next[base + i * tiles + col / tokens] =
@@ -600,8 +740,19 @@ static void emitStripFold(OpBuilder &b, StripFold &fold,
         }
         body.create<scf::YieldOp>(at, next);
       });
-  unsigned base = 0;
-  for (auto [update, old] : llvm::zip_equal(fold.updates, loop.getResults())) {
+  if (fold.online) {
+    auto count = loop.getNumResults();
+    for (auto [row, lane] : llvm::enumerate(members))
+      lane.map(loop.getResults(), strips.getResults().slice(row * count, count));
+  } else {
+    unsigned base = 0;
+    for (auto [update, old] : llvm::zip_equal(fold.updates, loop.getResults())) {
+    if (!update.columns) {
+      for (auto [i, lane] : llvm::enumerate(members))
+        lane.map(old, strips.getResult(base + i));
+      base += rows;
+      continue;
+    }
     int64_t tiles = update.columns / tokens;
     for (auto [i, lane] : llvm::enumerate(members)) {
       ValueRange parts = strips.getResults().slice(base + i * tiles, tiles);
@@ -615,8 +766,10 @@ static void emitStripFold(OpBuilder &b, StripFold &fold,
           loc, old.getType(), result, lane.lookupOrDefault(update.seed.getShapeView()),
           update.seed.getAxisAttr()).getResult());
     }
-    base += rows * tiles;
+      base += rows * tiles;
+    }
   }
+
 }
 
 bool supportsNarrowOuterDot(const OrderedDotPanel &dot) {
@@ -1118,6 +1271,23 @@ struct OnlineTiles {
 };
 } // namespace
 
+bool canTileDecodeFolds(OrderedOwnerSpace space, const compilerinfra::TargetProfile &profile,
+                        int64_t rows) {
+  auto *machine = profile.services.get<RowMachine>();
+  auto *facts = profile.services.get<CallFacts>();
+  auto reuse = sharedInterval(space, *facts, *machine);
+  if (rows < 2 || !machine->separateValueProjection ||
+      !profile.features.count("avx512f") || !reuse || !reuse->quotient ||
+      !reuse->disjointPublications)
+    return false;
+  for (auto loop : space.getBody().front().getOps<scf::ForOp>())
+    if (auto fold = matchStripFold(loop, space, *reuse, *facts,
+                                   machine->vectorBits / 32, /*split=*/true))
+      if (llvm::any_of(fold->updates, [](const auto &update) { return update.columns > 0; }))
+        return true;
+  return false;
+}
+
 bool materializeStripFolds(Operation &space, const compilerinfra::TargetProfile &profile,
                            int64_t rows) {
   auto owners = dyn_cast<OrderedOwnerSpace>(space);
@@ -1125,13 +1295,16 @@ bool materializeStripFolds(Operation &space, const compilerinfra::TargetProfile 
   auto *facts = profile.services.get<CallFacts>();
   auto axis = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
   auto grain = space.getAttrOfType<IntegerAttr>("cpu.grain");
+  bool split = space.hasAttr("cpu.split_panel_coordinates");
   if (!owners || !machine || !facts || !axis || !grain || rows < 2 ||
       !machine->separateValueProjection || !profile.features.count("avx512f") ||
       space.hasAttr("cpu.owner_pitch") || space.hasAttr("cpu.fold_tile") ||
-      space.hasAttr("cpu.batch_score_window") || space.hasAttr("cpu.column_partitions"))
+      space.hasAttr("cpu.batch_score_window") ||
+      space.hasAttr("cpu.column_partitions") || space.hasAttr("cpu.explicit_owner_group"))
     return false;
   auto reuse = sharedInterval(&space, *facts, *machine);
   if (!reuse || !reuse->disjointPublications || reuse->axis != axis.getInt() ||
+      (split && !reuse->quotient) ||
       reuse->extent % rows || !reuse->supports(rows, grain.getInt()))
     return false;
   auto &body = owners.getBody().front();
@@ -1140,9 +1313,13 @@ bool materializeStripFolds(Operation &space, const compilerinfra::TargetProfile 
   int64_t tokens = machine->vectorBits / 32;
   DenseMap<Operation *, StripFold> folds;
   for (auto loop : body.getOps<scf::ForOp>())
-    if (auto plan = matchStripFold(loop, owners, *reuse, *facts, tokens))
+    if (auto plan = matchStripFold(loop, owners, *reuse, *facts, tokens, split))
       folds.try_emplace(loop, std::move(*plan));
-  if (folds.empty())
+  if (folds.empty() || (split && llvm::none_of(folds, [](const auto &entry) {
+        return llvm::any_of(entry.second.updates, [](const auto &update) {
+          return update.columns > 0;
+        });
+      })))
     return false;
   // Bound simultaneous score and value rows by the native register file.
   auto tileRows = std::gcd(rows, int64_t(llvm::bit_floor(
@@ -1153,25 +1330,32 @@ bool materializeStripFolds(Operation &space, const compilerinfra::TargetProfile 
   SmallVector<Operation *> original;
   for (Operation &op : body.without_terminator())
     original.push_back(&op);
-  SmallVector<IRMapping> members(rows);
-  Value owner = body.getArgument(reuse->axis);
+  SmallVector<IRMapping> members(tileRows);
+  Value owner = body.getArgument(reuse->axis), packet = owner;
   OpBuilder b(&body.front());
-  for (int64_t i = 1; i < rows; ++i) {
+  scf::ForOp packets;
+  if (tileRows < rows) {
+    StripBuilder indices{b, owners.getLoc()};
+    packets = b.create<scf::ForOp>(owners.getLoc(), indices.index(0),
+                                  indices.index(rows), indices.index(tileRows));
+    b.setInsertionPoint(packets.getBody()->getTerminator());
+    packet = b.create<arith::AddIOp>(owners.getLoc(), owner, packets.getInductionVar());
+    members.front().map(owner, packet);
+  }
+  for (int64_t i = 1; i < tileRows; ++i) {
     auto loc = owners.getLoc();
     Value offset = b.create<arith::ConstantIndexOp>(loc, i);
-    members[i].map(owner, b.create<arith::AddIOp>(loc, owner, offset));
+    members[i].map(owner, b.create<arith::AddIOp>(loc, packet, offset));
   }
   for (Operation *op : original) {
     if (auto it = folds.find(op); it != folds.end()) {
-      for (int64_t i = 0; i < rows; i += tileRows)
-        emitStripFold(b, it->second, MutableArrayRef<IRMapping>(members).slice(i, tileRows),
-                      tokens, machine->materializeMatrixScores);
+      emitStripFold(b, it->second, members, tokens, machine->materializeMatrixScores);
       continue;
     }
     b.clone(*op, members.front());
     for (auto &member : llvm::drop_begin(members)) {
-      bool common = op->hasAttr("cpu.owner_common") &&
-                    (isa<arith::FloorDivSIOp>(op) ||
+      bool common = (op->getNumResults() == 1 && op->getResult(0) == reuse->quotient) ||
+                    (op->hasAttr("cpu.owner_common") &&
                      llvm::all_of(op->getOperands(), [&](Value v) {
                        return member.lookupOrDefault(v) == members.front().lookupOrDefault(v);
                      }));
@@ -1186,7 +1370,42 @@ bool materializeStripFolds(Operation &space, const compilerinfra::TargetProfile 
     op->erase();
   space.setAttr("cpu.explicit_owner_group", b.getUnitAttr());
   space.setAttr("cpu.register_strip_group", b.getUnitAttr());
+  space.removeAttr("cpu.split_panel_coordinates");
   return true;
+}
+
+namespace {
+struct ContractOwnerStrips : OpRewritePattern<OrderedOwnerSpace> {
+  ContractOwnerStrips(MLIRContext *ctx, const compilerinfra::TargetProfile &profile)
+      : OpRewritePattern(ctx), profile(profile) {}
+  LogicalResult matchAndRewrite(OrderedOwnerSpace space,
+                                PatternRewriter &rewriter) const override {
+    auto batch = space->getAttrOfType<IntegerAttr>("cpu.owner_batch");
+    if (!batch || space->hasAttr("cpu.score_shape") ||
+        !materializeStripFolds(*space, profile, batch.getInt()))
+      return rewriter.notifyMatchFailure(space, "owner folds lack a shared register strip");
+    return success();
+  }
+  const compilerinfra::TargetProfile &profile;
+};
+
+struct RegisterStripFolds : PassWrapper<RegisterStripFolds, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RegisterStripFolds)
+  explicit RegisterStripFolds(const compilerinfra::TargetProfile &profile) : profile(profile) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<vector::VectorDialect>();
+  }
+  void runOnOperation() final {
+    RewritePatternSet patterns(&getContext());
+    patterns.add<ContractOwnerStrips>(&getContext(), profile);
+    walkAndApplyPatterns(getOperation(), FrozenRewritePatternSet(std::move(patterns)));
+  }
+  const compilerinfra::TargetProfile &profile;
+};
+} // namespace
+
+void addRegisterStripFolds(OpPassManager &pm, const compilerinfra::TargetProfile &profile) {
+  pm.addPass(std::make_unique<RegisterStripFolds>(profile));
 }
 
 bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfile &profile,

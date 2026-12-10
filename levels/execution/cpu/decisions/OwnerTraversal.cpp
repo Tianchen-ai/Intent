@@ -8,6 +8,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include <numeric>
+
 using namespace mlir;
 namespace intentdsl::cpu {
 static bool sameInterval(Value v, BlockArgument head, Value projected,
@@ -409,13 +410,15 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
 
   std::optional<OwnerReuse> best;
   double bestScore = 0.0;
-  for (auto d : body.getOps<arith::FloorDivSIOp>()) {
-    auto h = dyn_cast<BlockArgument>(d.getLhs());
-    auto group = d.getRhs().getDefiningOp<arith::ConstantIndexOp>();
-    if (!h || h.getOwner() != &body || !group || group.value() < 2 ||
-        d->hasAttr("cpu.owner_group_quotient"))
+  for (Operation &d : body) {
+    if (!isa<arith::FloorDivSIOp, arith::DivUIOp>(d))
       continue;
-    if (auto cand = evaluateCandidate(h, group.value(), d.getResult())) {
+    auto h = dyn_cast<BlockArgument>(d.getOperand(0));
+    auto group = d.getOperand(1).getDefiningOp<arith::ConstantIndexOp>();
+    if (!h || h.getOwner() != &body || !group || group.value() < 2 ||
+        d.hasAttr("cpu.owner_group_quotient"))
+      continue;
+    if (auto cand = evaluateCandidate(h, group.value(), d.getResult(0))) {
       double sc = scoreOf(*cand);
       if (sc > bestScore) {
         bestScore = sc;

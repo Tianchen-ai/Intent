@@ -26,6 +26,7 @@ namespace intentdsl::cpu {
 using namespace mlir;
 bool narrowMaskedLoop(OrderedOwnerSpace, const OwnerReuse &, scf::ForOp,
                       Value, Value, ArrayRef<shared::ScalarMaskedProduct>);
+bool canTileDecodeFolds(OrderedOwnerSpace, const compilerinfra::TargetProfile &, int64_t);
 namespace {
 constexpr StringLiteral scoreGuardMarker = "cpu.scalar_score_guard";
 
@@ -322,7 +323,22 @@ struct OnlineContractions
             space->hasAttr("cpu.owner_pitch") ||
             (batch && batch.getInt() > machine->packedOwners))
           return WalkResult::advance();
-        if (auto window = space->getAttrOfType<IntegerAttr>("cpu.batch_score_window")) {
+        auto markStrip = [](scf::ForOp loop, Value alpha) {
+          auto marker = UnitAttr::get(loop.getContext());
+          loop->setAttr("cpu.online_pair", marker);
+          alpha.getDefiningOp()->setAttr("cpu.online_alpha", marker);
+        };
+        bool splitPanel = space->hasAttr("cpu.batch_score_window") && batch &&
+                          canTileDecodeFolds(space, profile, batch.getInt());
+        if (splitPanel) {
+          space->setAttr("cpu.split_panel_coordinates", UnitAttr::get(space.getContext()));
+          space->removeAttr("cpu.batch_score_window");
+          space->removeAttr("cpu.score_cache");
+          if (auto geometry = orderedGeometry(*space, profile))
+            space->setAttr("cpu.vector_panel", geometry);
+          else
+            space->removeAttr("cpu.vector_panel");
+        } else if (auto window = space->getAttrOfType<IntegerAttr>("cpu.batch_score_window")) {
           // Prefer the selected score window when the whole interval fits and
           // several reductions consume it. Pairwise fusion can only remove
           // one replay and would discard the scores needed by the next fold.
@@ -346,6 +362,8 @@ struct OnlineContractions
           }
         }
         auto scalarLanes = lanes;
+        if (splitPanel)
+          scalarLanes.scalarStrip = markStrip;
         if (machine->panelRowSweeps && machine->ownerStackBytes) {
           auto geometry = space->getAttrOfType<DictionaryAttr>("cpu.vector_panel");
           auto slots = geometry ? geometry.getAs<IntegerAttr>("score_slots")
@@ -374,8 +392,9 @@ struct OnlineContractions
         if (failed(shared::fuseOnlineOwnerStrips(*space, scalarLanes, {}, &changed)))
           return WalkResult::interrupt();
         if (!changed) {
-          for (auto &[op, name, attr] : scoreUses)
-            op->setAttr(name, attr);
+          if (!splitPanel)
+            for (auto &[op, name, attr] : scoreUses)
+              op->setAttr(name, attr);
           return WalkResult::advance();
         }
         space->removeAttr("cpu.score_cache");
@@ -405,9 +424,11 @@ struct OnlineContractions
         } else {
           space->removeAttr("cpu.vector_panel");
         }
-        RewritePatternSet patterns(space.getContext());
-        patterns.add<LowerLaneSum>(space.getContext(), *facts);
-        walkAndApplyPatterns(space, FrozenRewritePatternSet(std::move(patterns)));
+        if (!splitPanel) {
+          RewritePatternSet patterns(space.getContext());
+          patterns.add<LowerLaneSum>(space.getContext(), *facts);
+          walkAndApplyPatterns(space, FrozenRewritePatternSet(std::move(patterns)));
+        }
         space.walk([&](Operation *op) {
           if (reuse && op->getNumResults() == 1 &&
               invariantOwnerValue(op->getResult(0), *space, *reuse))
