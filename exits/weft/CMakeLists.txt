@@ -12,6 +12,7 @@ compilerinfra_unit(SOURCES
   ir/Host.cpp
   ir/MatrixContracts.cpp
   legalize/Control.cpp
+  legalize/HostSpans.cpp
   legalize/Matrix.cpp
   legalize/Ordered.cpp
   legalize/OwnerOperations.cpp

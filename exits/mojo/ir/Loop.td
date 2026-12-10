@@ -203,6 +203,34 @@ def MojoHostSpanOp : RowInst<"host_span_op"> {
                      OptionalAttr<DenseI64ArrayAttr>:$params,
                      OptionalAttr<StrAttr>:$format);
 }
+def MojoHostCopySpanOp : RowInst<"host_span_op_memcpy"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$count, I64Attr:$elem_bytes);
+}
+def MojoHostZeroSpanOp : RowInst<"host_span_op_zero"> {
+  let arguments = (ins AnyType:$dst, AnyType:$count, I64Attr:$elem_bytes);
+}
+def MojoHostWidenBf16SpanOp : RowInst<"host_span_op_widen_bf16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$count);
+}
+def MojoHostWidenF16SpanOp : RowInst<"host_span_op_widen_f16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$count);
+}
+def MojoHostWidenTransposeBf16SpanOp : RowInst<"host_span_op_widen_transpose_bf16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$depth, AnyType:$valid, AnyType:$width, AnyType:$pitch);
+}
+def MojoHostWidenTransposeF16SpanOp : RowInst<"host_span_op_widen_transpose_f16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$depth, AnyType:$valid, AnyType:$width, AnyType:$pitch);
+}
+def MojoHostPackTransposeU16SpanOp : RowInst<"host_span_op_pack_transpose_u16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$depth, AnyType:$valid, AnyType:$width, AnyType:$pitch);
+}
+def MojoHostDecodeLhsSpanOp : RowInst<"host_span_op_decode_quant_block_lhs"> {
+  let arguments = (ins Variadic<AnyType>:$args, DenseI64ArrayAttr:$params, StrAttr:$format);
+}
+def MojoHostDecodeRhsSpanOp : RowInst<"host_span_op_decode_quant_block_rhs"> {
+  let arguments = (ins Variadic<AnyType>:$args, DenseI64ArrayAttr:$params, StrAttr:$format);
+}
+
 def MojoHostElemOp : RowInst<"host_elem_op"> {
   let arguments=(ins Variadic<AnyType>:$args, StrAttr:$op, I64Attr:$elem_bytes,
                      OptionalAttr<TypeAttr>:$dst_type,

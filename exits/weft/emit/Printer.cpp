@@ -81,12 +81,10 @@ TerminalPrinter weftTerminalPrinter() {
                         {"heap", "tls", "stack", "invocation"});
   p.allowEnumStringAttr(HostOmpForOp::getOperationName(), "schedule",
                         {"static", "dynamic"});
-  p.allowEnumStringAttr(HostSpanOp::getOperationName(), "op",
-                        {"widen_bf16", "widen_f16", "widen_transpose_bf16",
-                         "widen_transpose_f16", "pack_transpose_u16",
-                         "decode_quant_block_lhs", "decode_quant_block_rhs",
-                         "memcpy", "zero"});
-  p.allowEnumStringAttr(HostSpanOp::getOperationName(), "format", {"mxfp4"});
+  p.allowEnumStringAttr(HostDecodeLhsSpanOp::getOperationName(),
+                        "format", {"mxfp4"});
+  p.allowEnumStringAttr(HostDecodeRhsSpanOp::getOperationName(),
+                        "format", {"mxfp4"});
   p.allowEnumStringAttr(HostElemOp::getOperationName(), "op",
                         {"expand_bf", "expand_f16", "assign", "memcpy",
                          "mx8_scale", "mx8_mul", "or_nonfinite_bf16"});

@@ -400,74 +400,51 @@ void addHostRules(TerminalPrinter &p) {
                return llvm::Error::success();
              });
 
-  addEnterRule(p, MojoHostSpanOp::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto kind = view.attrOfType<StringAttr>("op").getValue();
-               int64_t eb = view.attrOfType<IntegerAttr>("elem_bytes").getInt();
-               if (kind == "widen_bf16")
-                 c.line("widen_bf16_span((float*)(" + view.operand(0).str() +
-                        "), (const uint16_t*)(" + view.operand(1).str() +
-                        "), " + view.operand(2).str() + ");");
-               else if (kind == "widen_f16")
-                 c.line("widen_f16_span((float*)(" + view.operand(0).str() +
-                        "), (const uint16_t*)(" + view.operand(1).str() +
-                        "), " + view.operand(2).str() + ");");
-               else if (kind == "widen_transpose_bf16")
-                 c.line("widen_transpose_bf16_panel((float*)(" +
-                        view.operand(0).str() + "), (const uint16_t*)(" +
-                        view.operand(1).str() + "), " + view.operand(2).str() +
-                        ", " + view.operand(3).str() + ", " +
-                        view.operand(4).str() + ", " + view.operand(5).str() +
-                        ");");
-               else if (kind == "widen_transpose_f16")
-                 c.line("widen_transpose_f16_panel((float*)(" +
-                        view.operand(0).str() + "), (const uint16_t*)(" +
-                        view.operand(1).str() + "), " + view.operand(2).str() +
-                        ", " + view.operand(3).str() + ", " +
-                        view.operand(4).str() + ", " + view.operand(5).str() +
-                        ");");
-               else if (kind == "pack_transpose_u16")
-                 c.line("pack_transpose_u16_panel((uint16_t*)(" +
-                        view.operand(0).str() + "), (const uint16_t*)(" +
-                        view.operand(1).str() + "), " + view.operand(2).str() +
-                        ", " + view.operand(3).str() + ", " +
-                        view.operand(4).str() + ", " + view.operand(5).str() +
-                        ");");
-               else if (kind == "decode_quant_block_lhs") {
-                 auto id = intentdsl::cpu::sanitizeQuantIdent(
-                     view.attrOfType<StringAttr>("format").getValue());
-                 auto p = view.attrOfType<DenseI64ArrayAttr>("params");
-                 c.line("intent_decode_block_lhs_row_" + id + "((float*)(" +
-                        view.operand(0).str() + "), (const uint8_t*)(" +
-                        view.operand(1).str() + "), " + std::to_string(p[0]) +
-                        "LL, " + std::to_string(p[1]) + "LL, " +
-                        view.operand(2).str() + ", " + std::to_string(p[2]) +
-                        "LL, " + std::to_string(p[3]) + ", " +
-                        view.operand(3).str() + ");");
-               } else if (kind == "decode_quant_block_rhs") {
-                 auto id = intentdsl::cpu::sanitizeQuantIdent(
-                     view.attrOfType<StringAttr>("format").getValue());
-                 auto p = view.attrOfType<DenseI64ArrayAttr>("params");
-                 c.line("intent_decode_block_rhs_panel_" + id + "((float*)(" +
-                        view.operand(0).str() + "), (const uint8_t*)(" +
-                        view.operand(1).str() + "), " + std::to_string(p[0]) +
-                        "LL, " + std::to_string(p[1]) + "LL, " +
-                        std::to_string(p[2]) + "LL, " + view.operand(2).str() +
-                        ", " + std::to_string(p[3]) + "LL, " +
-                        std::to_string(p[4]) + "LL, " + std::to_string(p[5]) +
-                        ", " + std::to_string(p[6]) + "LL, " +
-                        view.operand(3).str() + ", " + view.operand(4).str() +
-                        ", " + view.operand(5).str() + ", " +
-                        view.operand(6).str() + ");");
-               } else if (kind == "memcpy")
-                 c.line("memcpy(" + view.operand(0).str() + ", " +
-                        view.operand(1).str() + ", (size_t)(" +
-                        view.operand(2).str() + ") * " + std::to_string(eb) +
-                        "ULL);");
-               else if (kind == "zero")
-                 c.line("memset(" + view.operand(0).str() + ", 0, (size_t)(" +
-                        view.operand(1).str() + ") * " + std::to_string(eb) +
-                        "ULL);");
+  rules[MojoHostCopySpanOp::getOperationName().str()] = PrintRule::format(
+      "memcpy($0, $1, (size_t)($2) * {elem_bytes}ULL);");
+  rules[MojoHostZeroSpanOp::getOperationName().str()] = PrintRule::format(
+      "memset($0, 0, (size_t)($1) * {elem_bytes}ULL);");
+  rules[MojoHostWidenBf16SpanOp::getOperationName().str()] = PrintRule::format(
+      "widen_bf16_span((float*)($0), (const uint16_t*)($1), $2);");
+  rules[MojoHostWidenF16SpanOp::getOperationName().str()] = PrintRule::format(
+      "widen_f16_span((float*)($0), (const uint16_t*)($1), $2);");
+  rules[MojoHostWidenTransposeBf16SpanOp::getOperationName().str()] = PrintRule::format(
+      "widen_transpose_bf16_panel((float*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
+  rules[MojoHostWidenTransposeF16SpanOp::getOperationName().str()] = PrintRule::format(
+      "widen_transpose_f16_panel((float*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
+  rules[MojoHostPackTransposeU16SpanOp::getOperationName().str()] = PrintRule::format(
+      "pack_transpose_u16_panel((uint16_t*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
+
+  addEnterRule(p, MojoHostDecodeLhsSpanOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) {
+               auto id = intentdsl::cpu::sanitizeQuantIdent(
+                   view.attrOfType<StringAttr>("format").getValue());
+               auto p = view.attrOfType<DenseI64ArrayAttr>("params");
+               c.line("intent_decode_block_lhs_row_" + id + "((float*)(" +
+                      view.operand(0).str() + "), (const uint8_t*)(" +
+                      view.operand(1).str() + "), " + std::to_string(p[0]) +
+                      "LL, " + std::to_string(p[1]) + "LL, " +
+                      view.operand(2).str() + ", " + std::to_string(p[2]) +
+                      "LL, " + std::to_string(p[3]) + ", " +
+                      view.operand(3).str() + ");");
+               return llvm::Error::success();
+             });
+  addEnterRule(p, MojoHostDecodeRhsSpanOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) {
+               auto id = intentdsl::cpu::sanitizeQuantIdent(
+                   view.attrOfType<StringAttr>("format").getValue());
+               auto p = view.attrOfType<DenseI64ArrayAttr>("params");
+               c.line("intent_decode_block_rhs_panel_" + id + "((float*)(" +
+                      view.operand(0).str() + "), (const uint8_t*)(" +
+                      view.operand(1).str() + "), " + std::to_string(p[0]) +
+                      "LL, " + std::to_string(p[1]) + "LL, " +
+                      std::to_string(p[2]) + "LL, " + view.operand(2).str() +
+                      ", " + std::to_string(p[3]) + "LL, " +
+                      std::to_string(p[4]) + "LL, " + std::to_string(p[5]) +
+                      ", " + std::to_string(p[6]) + "LL, " +
+                      view.operand(3).str() + ", " + view.operand(4).str() +
+                      ", " + view.operand(5).str() + ", " +
+                      view.operand(6).str() + ");");
                return llvm::Error::success();
              });
 

@@ -5,6 +5,7 @@
 
 namespace CI_UNIT_NAMESPACE {
 void addHostMemoryRules(TerminalPrinter &p) {
+  auto &rules = p.operations;
   addEnterRule(p, HostAllocOp::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                std::string name = view.result(0).str();
@@ -71,74 +72,51 @@ void addHostMemoryRules(TerminalPrinter &p) {
                return llvm::Error::success();
              });
 
-  addEnterRule(p, HostSpanOp::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto kind = view.attrOfType<StringAttr>("op").getValue();
-               int64_t eb = view.attrOfType<IntegerAttr>("elem_bytes").getInt();
-               if (kind == "widen_bf16")
-                 c.line("widen_bf16_span((float*)(" + view.operand(0).str() +
-                        "), (const uint16_t*)(" + view.operand(1).str() +
-                        "), " + view.operand(2).str() + ");");
-               else if (kind == "widen_f16")
-                 c.line("widen_f16_span((float*)(" + view.operand(0).str() +
-                        "), (const uint16_t*)(" + view.operand(1).str() +
-                        "), " + view.operand(2).str() + ");");
-               else if (kind == "widen_transpose_bf16")
-                 c.line("widen_transpose_bf16_panel((float*)(" +
-                        view.operand(0).str() + "), (const uint16_t*)(" +
-                        view.operand(1).str() + "), " + view.operand(2).str() +
-                        ", " + view.operand(3).str() + ", " +
-                        view.operand(4).str() + ", " + view.operand(5).str() +
-                        ");");
-               else if (kind == "widen_transpose_f16")
-                 c.line("widen_transpose_f16_panel((float*)(" +
-                        view.operand(0).str() + "), (const uint16_t*)(" +
-                        view.operand(1).str() + "), " + view.operand(2).str() +
-                        ", " + view.operand(3).str() + ", " +
-                        view.operand(4).str() + ", " + view.operand(5).str() +
-                        ");");
-               else if (kind == "pack_transpose_u16")
-                 c.line("pack_transpose_u16_panel((uint16_t*)(" +
-                        view.operand(0).str() + "), (const uint16_t*)(" +
-                        view.operand(1).str() + "), " + view.operand(2).str() +
-                        ", " + view.operand(3).str() + ", " +
-                        view.operand(4).str() + ", " + view.operand(5).str() +
-                        ");");
-               else if (kind == "decode_quant_block_lhs") {
-                 auto id = intentdsl::cpu::sanitizeQuantIdent(
-                     view.attrOfType<StringAttr>("format").getValue());
-                 auto prm = view.attrOfType<DenseI64ArrayAttr>("params");
-                 c.line("intent_decode_block_lhs_row_" + id + "((float*)(" +
-                        view.operand(0).str() + "), (const uint8_t*)(" +
-                        view.operand(1).str() + "), " + std::to_string(prm[0]) +
-                        "LL, " + std::to_string(prm[1]) + "LL, (const void*)(" +
-                        view.operand(2).str() + "), " + std::to_string(prm[2]) +
-                        "LL, " + std::to_string(prm[3]) + ", " +
-                        view.operand(3).str() + ");");
-               } else if (kind == "decode_quant_block_rhs") {
-                 auto id = intentdsl::cpu::sanitizeQuantIdent(
-                     view.attrOfType<StringAttr>("format").getValue());
-                 auto prm = view.attrOfType<DenseI64ArrayAttr>("params");
-                 c.line("intent_decode_block_rhs_panel_" + id + "((float*)(" +
-                        view.operand(0).str() + "), (const uint8_t*)(" +
-                        view.operand(1).str() + "), " + std::to_string(prm[0]) +
-                        "LL, " + std::to_string(prm[1]) + "LL, " +
-                        std::to_string(prm[2]) + "LL, (const void*)(" +
-                        view.operand(2).str() + "), " + std::to_string(prm[3]) +
-                        "LL, " + std::to_string(prm[4]) + "LL, " +
-                        std::to_string(prm[5]) + ", " + std::to_string(prm[6]) +
-                        "LL, " + view.operand(3).str() + ", " +
-                        view.operand(4).str() + ", " + view.operand(5).str() +
-                        ", " + view.operand(6).str() + ");");
-               } else if (kind == "memcpy")
-                 c.line("memcpy(" + view.operand(0).str() + ", " +
-                        view.operand(1).str() + ", (size_t)(" +
-                        view.operand(2).str() + ") * " + std::to_string(eb) +
-                        "ULL);");
-               else if (kind == "zero")
-                 c.line("memset(" + view.operand(0).str() + ", 0, (size_t)(" +
-                        view.operand(1).str() + ") * " + std::to_string(eb) +
-                        "ULL);");
+  rules[HostCopySpanOp::getOperationName().str()] = PrintRule::format(
+      "memcpy($0, $1, (size_t)($2) * {elem_bytes}ULL);");
+  rules[HostZeroSpanOp::getOperationName().str()] = PrintRule::format(
+      "memset($0, 0, (size_t)($1) * {elem_bytes}ULL);");
+  rules[HostWidenBf16SpanOp::getOperationName().str()] = PrintRule::format(
+      "widen_bf16_span((float*)($0), (const uint16_t*)($1), $2);");
+  rules[HostWidenF16SpanOp::getOperationName().str()] = PrintRule::format(
+      "widen_f16_span((float*)($0), (const uint16_t*)($1), $2);");
+  rules[HostWidenTransposeBf16SpanOp::getOperationName().str()] = PrintRule::format(
+      "widen_transpose_bf16_panel((float*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
+  rules[HostWidenTransposeF16SpanOp::getOperationName().str()] = PrintRule::format(
+      "widen_transpose_f16_panel((float*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
+  rules[HostPackTransposeU16SpanOp::getOperationName().str()] = PrintRule::format(
+      "pack_transpose_u16_panel((uint16_t*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
+
+  addEnterRule(p, HostDecodeLhsSpanOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) {
+               auto id = intentdsl::cpu::sanitizeQuantIdent(
+                   view.attrOfType<StringAttr>("format").getValue());
+               auto prm = view.attrOfType<DenseI64ArrayAttr>("params");
+               c.line("intent_decode_block_lhs_row_" + id + "((float*)(" +
+                      view.operand(0).str() + "), (const uint8_t*)(" +
+                      view.operand(1).str() + "), " + std::to_string(prm[0]) +
+                      "LL, " + std::to_string(prm[1]) + "LL, (const void*)(" +
+                      view.operand(2).str() + "), " + std::to_string(prm[2]) +
+                      "LL, " + std::to_string(prm[3]) + ", " +
+                      view.operand(3).str() + ");");
+               return llvm::Error::success();
+             });
+  addEnterRule(p, HostDecodeRhsSpanOp::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) {
+               auto id = intentdsl::cpu::sanitizeQuantIdent(
+                   view.attrOfType<StringAttr>("format").getValue());
+               auto prm = view.attrOfType<DenseI64ArrayAttr>("params");
+               c.line("intent_decode_block_rhs_panel_" + id + "((float*)(" +
+                      view.operand(0).str() + "), (const uint8_t*)(" +
+                      view.operand(1).str() + "), " + std::to_string(prm[0]) +
+                      "LL, " + std::to_string(prm[1]) + "LL, " +
+                      std::to_string(prm[2]) + "LL, (const void*)(" +
+                      view.operand(2).str() + "), " + std::to_string(prm[3]) +
+                      "LL, " + std::to_string(prm[4]) + "LL, " +
+                      std::to_string(prm[5]) + ", " + std::to_string(prm[6]) +
+                      "LL, " + view.operand(3).str() + ", " +
+                      view.operand(4).str() + ", " + view.operand(5).str() +
+                      ", " + view.operand(6).str() + ");");
                return llvm::Error::success();
              });
 

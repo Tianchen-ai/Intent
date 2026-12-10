@@ -54,12 +54,10 @@ TerminalPrinter mojoTerminalPrinter() {
   p.allowEnumStringAttr(MojoHostFn::getOperationName(), "quant_formats", {"mxfp4"});
   p.allowEnumStringAttr(MojoHostAlloc::getOperationName(), "placement",
                         {"heap", "stack", "tls"});
-  p.allowEnumStringAttr(
-      MojoHostSpanOp::getOperationName(), "op",
-      {"memcpy", "zero", "widen_bf16", "widen_f16", "widen_transpose_bf16",
-       "widen_transpose_f16", "pack_transpose_u16", "decode_quant_block_lhs",
-       "decode_quant_block_rhs"});
-  p.allowEnumStringAttr(MojoHostSpanOp::getOperationName(), "format", {"mxfp4"});
+  p.allowEnumStringAttr(MojoHostDecodeLhsSpanOp::getOperationName(),
+                        "format", {"mxfp4"});
+  p.allowEnumStringAttr(MojoHostDecodeRhsSpanOp::getOperationName(),
+                        "format", {"mxfp4"});
   p.allowEnumStringAttr(
       MojoHostElemOp::getOperationName(), "op",
       {"expand_bf", "expand_f16", "assign", "memcpy", "decode_mx8",

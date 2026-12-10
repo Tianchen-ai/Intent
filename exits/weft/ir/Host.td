@@ -351,6 +351,34 @@ def HostSpanOp : Op<WeftHost_Dialect, "host_span_op"> {
                        OptionalAttr<StrAttr>:$format);
 }
 
+def HostCopySpanOp : Op<WeftHost_Dialect, "host_span_op_memcpy"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$count, I64Attr:$elem_bytes);
+}
+def HostZeroSpanOp : Op<WeftHost_Dialect, "host_span_op_zero"> {
+  let arguments = (ins AnyType:$dst, AnyType:$count, I64Attr:$elem_bytes);
+}
+def HostWidenBf16SpanOp : Op<WeftHost_Dialect, "host_span_op_widen_bf16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$count);
+}
+def HostWidenF16SpanOp : Op<WeftHost_Dialect, "host_span_op_widen_f16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$count);
+}
+def HostWidenTransposeBf16SpanOp : Op<WeftHost_Dialect, "host_span_op_widen_transpose_bf16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$depth, AnyType:$valid, AnyType:$width, AnyType:$pitch);
+}
+def HostWidenTransposeF16SpanOp : Op<WeftHost_Dialect, "host_span_op_widen_transpose_f16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$depth, AnyType:$valid, AnyType:$width, AnyType:$pitch);
+}
+def HostPackTransposeU16SpanOp : Op<WeftHost_Dialect, "host_span_op_pack_transpose_u16"> {
+  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$depth, AnyType:$valid, AnyType:$width, AnyType:$pitch);
+}
+def HostDecodeLhsSpanOp : Op<WeftHost_Dialect, "host_span_op_decode_quant_block_lhs"> {
+  let arguments = (ins Variadic<AnyType>:$args, DenseI64ArrayAttr:$params, StrAttr:$format);
+}
+def HostDecodeRhsSpanOp : Op<WeftHost_Dialect, "host_span_op_decode_quant_block_rhs"> {
+  let arguments = (ins Variadic<AnyType>:$args, DenseI64ArrayAttr:$params, StrAttr:$format);
+}
+
 def HostElemOp : Op<WeftHost_Dialect, "host_elem_op"> {
   let arguments = (ins Variadic<AnyType>:$args, StrAttr:$op,
                        I64Attr:$elem_bytes, OptionalAttr<TypeAttr>:$dst_type,
