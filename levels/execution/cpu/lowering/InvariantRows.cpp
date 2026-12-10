@@ -119,9 +119,8 @@ void packInvariantColumn(func::FuncOp fn, const CallFacts &facts,
     b.setInsertionPoint(pack.getBody()->getTerminator());
     for (auto &op : fold.getBody()->without_terminator())
       if (slice.contains(&op)) b.clone(op, map);
-    OperationState store(loc, "cpu.buffer_store");
-    store.addOperands({map.lookupOrDefault(rhs), buffer, pack.getInductionVar()});
-    b.create(store);
+    b.create<memref::StoreOp>(loc, map.lookupOrDefault(rhs), buffer,
+                             ValueRange{pack.getInductionVar()});
     b.setInsertionPointAfter(pack);
     auto rows = b.create<arith::ConstantIndexOp>(loc, *(*shape)[0].getAsInteger());
     auto consume = b.create<scf::ForOp>(loc, zero, rows, one);
@@ -129,10 +128,8 @@ void packInvariantColumn(func::FuncOp fn, const CallFacts &facts,
       if (!slice.contains(op)) op->moveBefore(consume.getBody()->getTerminator());
     Operation *consumer = widen ? widen.getOperation() : product.getOperation();
     b.setInsertionPoint(consumer);
-    OperationState read(loc, "cpu.buffer_load");
-    read.addOperands({buffer, k});
-    read.addTypes(rhs.getType());
-    consumer->setOperand(widen ? 0 : 1-side, b.create(read)->getResult(0));
+    Value packed = b.create<memref::LoadOp>(loc, buffer, ValueRange{k});
+    consumer->setOperand(widen ? 0 : 1 - side, packed);
     SmallVector<Operation *> packedOps;
     for (auto &op : fold.getBody()->without_terminator())
       if (slice.contains(&op)) packedOps.push_back(&op);

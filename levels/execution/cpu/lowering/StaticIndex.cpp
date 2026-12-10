@@ -12,6 +12,16 @@ using namespace mlir;
 
 int64_t dimOfCpuView(func::FuncOp fn, Value view, StringRef attrName,
                      int64_t dimIdx) {
+  if (auto alloc = view.getDefiningOp<memref::AllocaOp>()) {
+    auto type = alloc.getType();
+    if (type.hasStaticShape() && type.getLayout().isIdentity() &&
+        dimIdx >= 0 && dimIdx < type.getRank()) {
+      if (attrName == "cpu.shape")
+        return type.getDimSize(dimIdx);
+      if (attrName == "cpu.strides" && dimIdx + 1 == type.getRank())
+        return 1;
+    }
+  }
   if (isTaskPrivateBuffer(view) && dimIdx == 0) {
     auto type = cast<MemRefType>(view.getType());
     return attrName == "cpu.strides" ? 1 : type.getDimSize(0);
