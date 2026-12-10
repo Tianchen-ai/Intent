@@ -12,6 +12,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
+#include <numeric>
 
 namespace intentdsl::cpu {
 using namespace mlir;
@@ -20,7 +21,7 @@ namespace {
 using OwnerBindings = MutableArrayRef<IRMapping>;
 struct Projection {
   bool sharedOwnerProof;
-  bool scalarVectors;
+  size_t arithmeticLanes;
   Value alignedOwner;
 };
 
@@ -87,22 +88,25 @@ Value packMembers(OpBuilder &b, Location loc, Value source, OwnerBindings member
   return b.create<vector::FromElementsOp>(loc, type, lanes);
 }
 
-bool projectScalarVector(OpBuilder &b, Operation *op, OwnerBindings members) {
+bool projectScalarVector(OpBuilder &b, Operation *op, OwnerBindings members,
+                         size_t width) {
   if (!isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
-           arith::TruncFOp, arith::ExtFOp, math::Exp2Op>(op) ||
+           arith::TruncFOp, arith::ExtFOp, math::Exp2Op, math::ExpOp>(op) ||
       !isa<FloatType>(op->getResult(0).getType()))
     return false;
   Location loc = op->getLoc();
-  SmallVector<Value> inputs;
-  for (Value value : op->getOperands())
-    inputs.push_back(packMembers(b, loc, value, members));
-  OperationState state(loc, op->getName());
-  state.addOperands(inputs);
-  state.addTypes(VectorType::get({int64_t(members.size())}, op->getResult(0).getType()));
-  state.addAttributes(op->getAttrs());
-  Value packed = b.create(state)->getResult(0);
-  for (auto [lane, member] : llvm::enumerate(members))
-    member.map(op->getResult(0), b.create<vector::ExtractOp>(loc, packed, int64_t(lane)));
+  for (size_t offset = 0; offset < members.size(); offset += width) {
+    auto packet = members.slice(offset, width);
+    OperationState state(loc, op->getName());
+    for (Value value : op->getOperands())
+      state.addOperands(packMembers(b, loc, value, packet));
+    state.addTypes(VectorType::get({int64_t(width)}, op->getResult(0).getType()));
+    state.addAttributes(op->getAttrs());
+    Value packed = b.create(state)->getResult(0);
+    for (auto [lane, member] : llvm::enumerate(packet))
+      member.map(op->getResult(0),
+                 b.create<vector::ExtractOp>(loc, packed, int64_t(lane)));
+  }
   return true;
 }
 
@@ -160,7 +164,8 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
         member.map(op->getResults(), inst->getResults());
       continue;
     }
-    if (projection.scalarVectors && projectScalarVector(b, op, members))
+    if (projection.arithmeticLanes > 1 &&
+        projectScalarVector(b, op, members, projection.arithmeticLanes))
       continue;
     Location loc = op->getLoc();
     if (auto loop = dyn_cast<scf::ForOp>(op);
@@ -278,11 +283,14 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
     Value offset = b.create<arith::ConstantIndexOp>(loc, lane);
     members[lane].map(start, b.create<arith::AddIOp>(loc, base, offset).getResult());
   }
-  // Explicit score-window tiles already carry their owner vectors.
-  bool scalarVectors = bufferedGroup && space.hasAttr("cpu.owner_packet") &&
-                       !space.hasAttr("cpu.batch_score_window");
+  // Region-local tiles keep their own vectors. Pack the remaining scalar
+  // replay across a native register's worth of owners at a time.
+  size_t arithmeticLanes =
+      bufferedGroup && space.hasAttr("cpu.owner_packet")
+          ? std::gcd<int64_t>(lanes, machine.ownerVectorLanes)
+          : 0;
   projectMembers(b, ops, members,
-                 {bufferedGroup, scalarVectors, pitch ? Value{} : start});
+                 {bufferedGroup, arithmeticLanes, pitch ? Value{} : start});
   for (auto *op : llvm::reverse(ops))
     op->erase();
   if (bufferedGroup) {
