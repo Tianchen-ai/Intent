@@ -917,7 +917,10 @@ void rowContracts(Unit &unit) {
                                .getElementType()
                                .getIntOrFloatBitWidth() == 16);
       });
-  add("segmented-indexed-product", "segment_product", "segment_product",
+  for (auto [name, symbol] :
+       {std::pair{"segmented-indexed-product", "segment_product"},
+        {"segmented-indexed-product-scalar", "segment_product_scalar"}})
+    add(name, "segment_product", symbol,
       "segment.mlu",
       "segment starts, consecutive coefficients and i32 keys, resident f32 "
       "table and workspace",

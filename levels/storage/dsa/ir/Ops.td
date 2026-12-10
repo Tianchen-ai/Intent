@@ -253,6 +253,16 @@ def OrderedSelectionOp : Inst<"ordered_selection",
          Arg<AnyMemRef, "", [MemWrite]>:$scratch,
          I64:$length, I64:$count, I64:$scratch_width), (outs)>;
 
+def SegmentedProductOp : Inst<"segmented_product",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
+         Arg<AnyMemRef, "", [MemRead]>:$offsets,
+         Arg<AnyMemRef, "", [MemRead]>:$coefficients,
+         Arg<AnyMemRef, "", [MemRead]>:$indices,
+         Arg<AnyMemRef, "", [MemRead]>:$table,
+         Arg<AnyMemRef, "", [MemWrite]>:$edges,
+         Arg<AnyMemRef, "", [MemWrite]>:$scratch,
+         I64:$rows, I64:$span, I64:$table_elements), (outs)>;
+
 def ReserveTicketBatchOp : Inst<"reserve_ticket_batch",
     (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$counters,
          Arg<AnyMemRef, "", [MemRead]>:$keys,

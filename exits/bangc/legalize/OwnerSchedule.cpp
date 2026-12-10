@@ -450,6 +450,7 @@ struct ConvertTicketBatch : OpConversionPattern<dsa::ReserveTicketBatchOp> {
 private:
   const TargetProfile &profile;
 };
+
 struct NativeAtomicSlice : OpConversionPattern<dsa::AtomicAddSliceOp> {
   NativeAtomicSlice(TypeConverter &converter, MLIRContext *ctx,
                     const TargetProfile &profile)
@@ -538,6 +539,7 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::AtomicUpdateOp::getOperationName());
   illegal(dsa::AtomicAddSliceOp::getOperationName());
   illegal(dsa::OrderedSelectionOp::getOperationName());
+  illegal(dsa::SegmentedProductOp::getOperationName());
   illegal(dsa::ReserveTicketBatchOp::getOperationName());
   illegal(dsa::LocalFillOp::getOperationName());
   illegal(dsa::TransposePanelOp::getOperationName());
@@ -577,6 +579,21 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
               *converter, patterns.getContext(), profile, implementation, benefit);
         };
     u.patterns.push_back({std::move(selection), COMPILERINFRA_SOURCE});
+  }
+  for (auto [name, implementation, benefit] :
+       {std::tuple{"vector-segmented-product", "exits/bangc::segmented-indexed-product", 2},
+        {"scalar-segmented-product", "exits/bangc::segmented-indexed-product-scalar", 1}}) {
+    PatternContribution segment;
+    segment.name = name;
+    segment.at = "bangc@callable";
+    segment.kind = PatternKind::Conversion;
+    segment.populate =
+        [implementation, benefit](RewritePatternSet &patterns, TypeConverter *converter,
+                                  const TargetProfile &profile) {
+          patterns.add<ConvertPanelPrimitive<dsa::SegmentedProductOp, SegmentProductOp>>(
+              *converter, patterns.getContext(), profile, implementation, benefit);
+        };
+    u.patterns.push_back({std::move(segment), COMPILERINFRA_SOURCE});
   }
   for (StringRef name : {"arith.extf", "arith.truncf"}) {
     gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {

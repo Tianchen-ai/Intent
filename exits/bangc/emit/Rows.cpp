@@ -99,8 +99,18 @@ TerminalPrinter rowPrinter() {
       PrintRule::format("Moment $r0 = welford_row($0, $1, (int)($2));");
   rules.rule<SummaryMergeOp>() =
       PrintRule::format("Moment $r0 = merge_moments($0, $1);");
-  rules.rule<SegmentProductOp>() = PrintRule::format(
-      "segment_product($0,$1,$2,$3,$4,$5,$6,(int)$7,(int)$8,(int)$9);");
+  rules.enter<SegmentProductOp>([](const LocalOpView &view, PrintContext &c) {
+    std::string call = view.symbol().str() + "(";
+    for (auto [i, operand] : llvm::enumerate(view.operands())) {
+      if (i)
+        call += ",";
+      if (i >= 7)
+        call += "(int)";
+      call += operand;
+    }
+    c.line(call + ");");
+    return llvm::Error::success();
+  });
   rules.rule<ReserveTicketsOp>() = PrintRule::format(
       "reserve_tickets($0,$1,$2,$3,$4,(int)$5,(int)$6,(int)$7,(int)$8,$9);");
   rules.rule<MemberRampOp>() =

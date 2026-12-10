@@ -24,6 +24,7 @@ __mlu_func__ void segment_product(float *out, const int *offsets,
           __memcpy(scratch, indices + m, n * 4, GDRAM2NRAM);
           __bang_lut((int *)x, (const unsigned *)scratch, (const int *)table, n,
                      tableLength);
+          __sync_compute();
           resident = m;
           until = m + n;
         }
@@ -36,5 +37,19 @@ __mlu_func__ void segment_product(float *out, const int *offsets,
       out[r] = sum;
     }
     start = end;
+  }
+}
+
+__mlu_func__ void segment_product_scalar(float *out, const int *offsets,
+                                         const float *weights, const int *indices,
+                                         const float *table, int *, int *,
+                                         int rows, int, int) {
+  for (int row = 0; row < rows; ++row) {
+    float sum = 0.0f;
+    for (int m = offsets[row]; m < offsets[row + 1]; ++m) {
+      volatile float product = weights[m] * table[indices[m]];
+      sum += product;
+    }
+    out[row] = sum;
   }
 }
