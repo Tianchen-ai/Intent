@@ -8,10 +8,6 @@ namespace intentdsl::block {
 
 class OwnerUniformity;
 
-struct OwnerSelectionPlan {
-  OrderedSelectionInfo chain;
-  SelectionOrder order;
-};
 struct OwnerReadGroup {
   PanelRead first;
   Value induction;
@@ -23,7 +19,7 @@ struct OwnerConversion {
       : tiles(tiles), uniformity(uniformity) {}
   OwnerTiles &tiles;
   const OwnerUniformity &uniformity;
-  DenseMap<Operation *, OwnerSelectionPlan> selections;
+  DenseMap<Operation *, SelectionOrder> selections;
   DenseMap<Operation *, OwnerReadGroup> readGroups;
   DenseMap<Value, int64_t> memberExtents;
   DenseMap<Operation *, std::optional<ExtremeCarry>> extremes;

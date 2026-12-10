@@ -665,14 +665,12 @@ LogicalResult convertOwnerRegion(OwnerTiles &tiles, ValueRange coordinates) {
   auto selectionPlans = space.walk([&](scf::ForOp loop) {
     if (!selectionStripWidth(loop, tiles.rows))
       return WalkResult::advance();
-    OrderedSelectionInfo chain;
-    std::optional<SelectionOrder> order;
-    if (!analyzeSelectionChain(loop, &chain, &order)) {
+    auto order = analyzeSelectionOrder(loop);
+    if (!order) {
       loop.emitOpError("selection order proof lost before owner type conversion");
       return WalkResult::interrupt();
     }
-    conversion.selections.try_emplace(loop,
-                                     OwnerSelectionPlan{std::move(chain), *order});
+    conversion.selections.try_emplace(loop, std::move(*order));
     return WalkResult::advance();
   });
   if (selectionPlans.wasInterrupted())

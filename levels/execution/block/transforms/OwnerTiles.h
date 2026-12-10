@@ -2,7 +2,7 @@
 #pragma once
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/execution/block/ir/FoldIssue.h"
-#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
+#include "SelectionOrder.h"
 #include "intentdsl/levels/execution/block/ir/TileBuilder.h"
 
 namespace intentdsl::block {
@@ -24,7 +24,7 @@ struct OwnerTiles : Tiles {
   unsigned groupedPanelReads = 0;
   SmallVector<scf::ForOp> memberStrips;
   PackedOwnerSelection
-  packSelection(scf::ForOp, const OrderedSelectionInfo &, const SelectionOrder &,
+  packSelection(scf::ForOp, const SelectionOrder &,
                 llvm::function_ref<Value(Value)> capture, Value mask,
                 int64_t width);
   FailureOr<SmallVector<Value>> projectMemberPoints(
