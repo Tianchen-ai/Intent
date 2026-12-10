@@ -44,5 +44,4 @@ void addScalarRules(TerminalPrinter &p);
 void addPanelRules(TerminalPrinter &p);
 void addHostRules(TerminalPrinter &p);
 void addOrderedRules(TerminalPrinter &p);
-void addRowRules(TerminalPrinter &p);
 } // namespace CI_UNIT_NAMESPACE

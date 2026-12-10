@@ -41,14 +41,8 @@ TerminalPrinter mojoTerminalPrinter() {
   p.allowEnumStringAttr(MojoCHostFn::getOperationName(), "atomic_orderings",
                         atomicOrderings);
 
-  const std::initializer_list<StringRef> ompSchedules = {"static", "dynamic"};
-  p.allowEnumStringAttr(MojoCRowOmpParallel::getOperationName(), "schedule",
-                        ompSchedules);
-  p.allowEnumStringAttr(MojoHostOmpFor::getOperationName(), "schedule", ompSchedules);
-  p.allowEnumStringAttr(MojoCRowCall::getOperationName(), "mode",
-                        {"key", "tile", "projected", "members", "flat_cols",
-                         "standard"});
-
+  p.allowEnumStringAttr(MojoHostOmpFor::getOperationName(), "schedule",
+                        {"static", "dynamic"});
   p.allowEnumStringAttr(MojoHostFn::getOperationName(), "quant_formats", {"mxfp4"});
   p.allowEnumStringAttr(MojoHostAlloc::getOperationName(), "placement",
                         {"tls"});
@@ -94,7 +88,6 @@ TerminalPrinter mojoTerminalPrinter() {
   addPanelRules(p);
   addHostRules(p);
   addOrderedRules(p);
-  addRowRules(p);
 
   p.package = [](DictionaryAttr attrs,
                  const std::map<std::string, std::string> &files,

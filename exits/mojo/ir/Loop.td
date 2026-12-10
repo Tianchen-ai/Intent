@@ -483,15 +483,6 @@ def MojoCOwnerCall : RowInst<"c_owner_call"> {
 def MojoRuntimeSource : RowInst<"runtime_source"> {
   let arguments=(ins FlatSymbolRefAttr:$implementation);
 }
-def MojoRowFn : RowInst<"row_fn",[SingleBlock]> {
-  let arguments=(ins BoolAttr:$uses_atomic, BoolAttr:$uses_stack,
-                     BoolAttr:$uses_memcpy, BoolAttr:$has_key_bounds);
-  let regions=(region AnyRegion:$body);
-}
-def MojoDynAddress : RowInst<"dyn_address"> {
-  let arguments=(ins AnyType:$base, Variadic<AnyType>:$coords_and_strides, I64Attr:$terms, I32Attr:$index_bits);
-  let results=(outs Index:$offset);
-}
 def MojoScalarAtomic : RowInst<"scalar_atomic"> {
   let arguments=(ins AnyType:$ptr,Index:$offset,Variadic<I32>:$data,StrAttr:$kind,StrAttr:$ordering);
   let results=(outs I32:$old_value);
@@ -523,59 +514,7 @@ def MojoScalarConst : RowInst<"scalar_const"> {
   let arguments=(ins AnyAttr:$value);
   let results=(outs AnyType:$result);
 }
-def MojoTupleDecl : RowInst<"tuple_decl"> {
-  let arguments=(ins Variadic<AnyType>:$init);
-  let results=(outs AnyType:$slot);
-}
-def MojoTupleRead : RowInst<"tuple_read"> {
-  let arguments=(ins AnyType:$slot);
-  let results=(outs AnyType:$value);
-}
-def MojoTupleWrite : RowInst<"tuple_write"> {
-  let arguments=(ins AnyType:$slot, AnyType:$value);
-}
-def MojoTupleField : RowInst<"tuple_field"> {
-  let arguments=(ins AnyType:$tuple_val, I64Attr:$position);
-  let results=(outs AnyType:$field);
-}
 def MojoUniform : RowInst<"uniform", [Pure]> {
   let arguments=(ins UI64:$seed, AnyType:$counter, I64Attr:$width);
   let results=(outs AnyType:$samples);
-}
-def MojoCRowHostFn : RowInst<"c_row_host_fn",[SingleBlock]> {
-  let arguments=(ins ArrayAttr:$arg_types, BoolAttr:$has_key_bounds);
-  let regions=(region AnyRegion:$body);
-}
-def MojoCRowPrep : RowInst<"c_row_prep"> {
-  let arguments=(ins BoolAttr:$single_dispatcher, BoolAttr:$member_tasks,
-                     BoolAttr:$swap_dest, OptionalAttr<DenseI64ArrayAttr>:$transpose_slots);
-}
-def MojoCKeyOmpFor : RowInst<"c_key_omp_for",[SingleBlock]> {
-  let arguments=(ins I64Attr:$key_extent);
-  let regions=(region AnyRegion:$body);
-}
-def MojoCTile2DOmp : RowInst<"c_tile_2d_omp",[SingleBlock]> {
-  let arguments=(ins I64Attr:$tile);
-  let regions=(region AnyRegion:$body);
-}
-def MojoCRowSingleThread : RowInst<"c_row_single_thread",[SingleBlock]> {
-  let regions=(region AnyRegion:$body);
-}
-def MojoCRowOmpParallel : RowInst<"c_row_omp_parallel",[SingleBlock]> {
-  let arguments=(ins StrAttr:$schedule, I64Attr:$chunk_size);
-  let regions=(region AnyRegion:$body);
-}
-def MojoCFlatColOmp : RowInst<"c_flat_col_omp",[SingleBlock]> {
-  let arguments=(ins I64Attr:$col_grain);
-  let regions=(region AnyRegion:$body);
-}
-def MojoCProjectedWhile : RowInst<"c_projected_while",[SingleBlock]> {
-  let arguments=(ins I64Attr:$proj_rank);
-  let regions=(region AnyRegion:$body);
-}
-def MojoCRowCall : RowInst<"c_row_call"> {
-  let arguments=(ins ArrayAttr:$arg_types, StrAttr:$mode,
-                     I64Attr:$proj_rank, BoolAttr:$member_tasks,
-                     BoolAttr:$has_seg, I64Attr:$dom_slot, I64Attr:$elem_bytes,
-                     OptionalAttr<I64Attr>:$transpose_dst);
 }

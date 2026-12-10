@@ -242,11 +242,6 @@ def HostFnOp : Op<WeftHost_Dialect, "host_fn", [IsolatedFromAbove]> {
   let regions = (region AnyRegion:$body);
 }
 
-def HostRowFnOp : Op<WeftHost_Dialect, "host_row_fn", [IsolatedFromAbove]> {
-  let arguments = (ins ArrayAttr:$arg_types);
-  let regions = (region AnyRegion:$body);
-}
-
 def HostOwnerFnOp : Op<WeftHost_Dialect, "host_owner_fn", [IsolatedFromAbove]> {
   let arguments = (ins ArrayAttr:$arg_types, I64Attr:$owners, I64Attr:$grain,
                        OptionalAttr<UnitAttr>:$checked_tasks);
@@ -448,11 +443,6 @@ def HostViewPtrOp : Op<WeftHost_Dialect, "host_view_ptr"> {
 
 def HostCallTaskOp : Op<WeftHost_Dialect, "host_call_task"> {
   let arguments = (ins Variadic<Index>:$operands, DenseI64ArrayAttr:$strides);
-}
-
-def HostCallRowTaskOp : Op<WeftHost_Dialect, "host_call_row_task"> {
-  let arguments = (ins Variadic<AnyType>:$operands, FlatSymbolRefAttr:$callee,
-                       I64Attr:$num_slots);
 }
 
 def HostCallOwnerTaskOp : Op<WeftHost_Dialect, "host_call_owner_task"> {

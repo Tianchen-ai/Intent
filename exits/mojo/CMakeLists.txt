@@ -11,7 +11,6 @@ compilerinfra_unit(SOURCES
   emit/MatrixPanel.cpp
   emit/MatrixHost.cpp
   emit/Ordered.cpp
-  emit/Row.cpp
   ir/Dialect.cpp
   ir/MatrixContracts.cpp
   legalize/ABI.cpp

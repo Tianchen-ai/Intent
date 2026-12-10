@@ -117,7 +117,7 @@ struct WhileState : OpConversionPattern<scf::WhileOp> {
 
 bool isEmptyMojoSuite(Operation *end) {
   return !end->getPrevNode() &&
-         isa<MojoIf, MojoForRange, MojoWhile, MojoOwnerFn, MojoRowFn>(end->getParentOp());
+         isa<MojoIf, MojoForRange, MojoWhile, MojoOwnerFn>(end->getParentOp());
 }
 
 struct FillEmptySuite : OpConversionPattern<MojoEnd> {

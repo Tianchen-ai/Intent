@@ -664,28 +664,6 @@ struct MojoVecAccessModel
   }
 };
 
-struct MojoDynAddressLinearModel
-    : public compilerinfra::AddressOpInterface::ExternalModel<
-          MojoDynAddressLinearModel, MojoDynAddress> {
-  LogicalResult
-  getLinearAddress(Operation *op,
-                   compilerinfra::LinearAddressDescriptor &out) const {
-    auto termsAttr = op->getAttrOfType<IntegerAttr>("terms");
-    if (!termsAttr || termsAttr.getInt() < 0)
-      return failure();
-    size_t n = static_cast<size_t>(termsAttr.getInt());
-    if (op->getNumOperands() != 1 + 2 * n)
-      return failure();
-    out = compilerinfra::LinearAddressDescriptor{};
-    out.baseContainer = op->getOperand(0);
-    out.constantOffset = 0;
-    for (size_t i = 0; i < n; ++i) {
-      out.coordinates.push_back(op->getOperand(1 + i));
-      out.dynamicStrides.push_back(op->getOperand(1 + n + i));
-    }
-    return success();
-  }
-};
 } // namespace
 
 void MojoPackValueTable::getEffects(EffectList &effects) {
@@ -744,7 +722,6 @@ void intentdsl::rowmojo::RowMojoDialect::initialize() {
       AllRegionsBranchModel<MojoOrderedProgram>>(*ctx);
   MojoPanelFn::attachInterface<AllRegionsBranchModel<MojoPanelFn>>(*ctx);
   MojoPanelFn::attachInterface<MojoPanelFnBoundsModel>(*ctx);
-  MojoRowFn::attachInterface<AllRegionsBranchModel<MojoRowFn>>(*ctx);
   MojoOwnerFn::attachInterface<AllRegionsBranchModel<MojoOwnerFn>>(*ctx);
   MojoOwnerFn::attachInterface<MojoOwnerFnBoundsModel>(*ctx);
   MojoIfFullTile::attachInterface<AllRegionsBranchModel<MojoIfFullTile>>(*ctx);
@@ -758,7 +735,6 @@ void intentdsl::rowmojo::RowMojoDialect::initialize() {
   MojoAddress::attachInterface<MojoAddressLinearModel>(*ctx);
   MojoAddress::attachInterface<MojoAddressRangeModel>(*ctx);
   MojoAddress::attachInterface<MojoAddressTiledAccessModel>(*ctx);
-  MojoDynAddress::attachInterface<MojoDynAddressLinearModel>(*ctx);
   MojoLoadSlice::attachInterface<MojoLoadSliceTiledAccessModel>(*ctx);
   MojoStoreSlice::attachInterface<MojoStoreSliceTiledAccessModel>(*ctx);
   MojoLoadVec::attachInterface<MojoVecAccessModel<MojoLoadVec>>(*ctx);

@@ -5,7 +5,7 @@
 
 namespace CI_UNIT_NAMESPACE {
 namespace {
-std::string formatHostEntryParams(const LocalOpView &view, bool voidPointers,
+std::string formatHostEntryParams(const LocalOpView &view,
                                   SmallVectorImpl<std::string> &unusedTrailing) {
   auto bArgs = view.blockArguments();
   auto argTypes = view.attrOfType<ArrayAttr>("arg_types");
@@ -15,30 +15,23 @@ std::string formatHostEntryParams(const LocalOpView &view, bool voidPointers,
     Type t = cast<TypeAttr>(argTypes[i]).getValue();
     if (auto mt = dyn_cast<MemRefType>(t)) {
       int rank = mt.getRank();
-      if (voidPointers)
-        params.push_back("void *" + bArgs[cursor++]);
-      else
-        params.push_back(cHostScalarType(mt.getElementType()) + " *" +
-                         bArgs[cursor++]);
+      params.push_back("void *" + bArgs[cursor++]);
       if (rank > 2) {
         for (int j = 0; j < rank - 1; ++j)
           params.push_back("int64_t " + bArgs[cursor++]);
       }
       for (int j = 0; j < rank; ++j)
         params.push_back("int64_t " + bArgs[cursor++]);
-    } else if (voidPointers) {
+    } else {
       std::string cTy = t.isF32()          ? "float "
                         : t.isInteger(64)  ? "int64_t "
                                            : "int32_t ";
       params.push_back(cTy + bArgs[cursor++]);
-    } else {
-      params.push_back(cHostScalarType(t) + " " + bArgs[cursor++]);
     }
   }
   for (int j = 0; j < 4; ++j) {
-    std::string nm = bArgs[cursor++];
-    params.push_back("int64_t " + nm);
-    unusedTrailing.push_back(nm);
+    unusedTrailing.push_back(bArgs[cursor]);
+    params.push_back("int64_t " + bArgs[cursor++]);
   }
   params.push_back("int64_t " + bArgs[cursor++]);
   return llvm::join(params, ", ");
@@ -260,8 +253,7 @@ void addHostEntryRules(TerminalPrinter &p) {
           c.line("const char *intent_last_error(void) { return g_intent_last_error; }");
         } else if (at == PrintPoint::BeginBlock) {
           SmallVector<std::string, 4> unused;
-          std::string paramStr =
-              formatHostEntryParams(view, /*voidPointers=*/true, unused);
+          std::string paramStr = formatHostEntryParams(view, unused);
           c.line("int32_t intent_entry(" + paramStr + ") {");
           c.indent++;
           c.line("int32_t intent_status = 0;");
@@ -286,41 +278,6 @@ void addHostEntryRules(TerminalPrinter &p) {
         }
         return llvm::Error::success();
       });
-
-  rules[HostRowFnOp::getOperationName().str()] = PrintRule::local(
-      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
-        if (at == PrintPoint::Enter) {
-          c.line("#include <stddef.h>");
-          c.line("#include <stdint.h>");
-          c.line("#include \"task_bridge.h\"");
-        } else if (at == PrintPoint::BeginBlock) {
-          SmallVector<std::string, 4> unused;
-          std::string paramStr =
-              formatHostEntryParams(view, /*voidPointers=*/false, unused);
-          c.line("int32_t intent_entry(" + paramStr + ") {");
-          c.indent++;
-        } else if (at == PrintPoint::EndBlock) {
-          c.line("return 0;");
-          c.indent--;
-          c.line("}");
-        }
-        return llvm::Error::success();
-      });
-
-  addEnterRule(p, HostCallRowTaskOp::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               unsigned numSlots =
-                   view.attrOfType<IntegerAttr>("num_slots").getInt();
-               SmallVector<std::string> args;
-               for (unsigned i = 0; i < numSlots; ++i)
-                 args.push_back(view.operand(i).str());
-               for (unsigned i = numSlots; i < view.numOperands(); ++i)
-                 args.push_back("(size_t)(" + view.operand(i).str() + ")");
-               std::string sym =
-                   view.attrOfType<FlatSymbolRefAttr>("callee").getValue().str();
-               c.line(sym + "_instance(" + llvm::join(args, ", ") + ");");
-               return llvm::Error::success();
-             });
 
   addEnterRule(p, HostCollectTaskStatusOp::getOperationName(),
              [](const LocalOpView &, PrintContext &c) -> llvm::Error {
@@ -348,8 +305,7 @@ void addHostEntryRules(TerminalPrinter &p) {
           }
         } else if (at == PrintPoint::BeginBlock) {
           SmallVector<std::string, 4> unused;
-          std::string paramStr =
-              formatHostEntryParams(view, /*voidPointers=*/true, unused);
+          std::string paramStr = formatHostEntryParams(view, unused);
           c.line("int32_t intent_entry(" + paramStr + ") {");
           c.indent++;
           if (checked) {

@@ -162,8 +162,72 @@ void addVectorRules(TerminalPrinter &p) {
                                               view.attr("value")));
                return llvm::Error::success();
              });
-  rules[MojoTupleRead::getOperationName().str()] = PrintRule::format("var $r0 = $0");
-  rules[MojoTupleWrite::getOperationName().str()] = PrintRule::format("$0 = $1");
-  rules[MojoTupleField::getOperationName().str()] = PrintRule::format("var $r0 = $0[{position}]");
+
+  addEnterRule(p, MojoSimdIotaAdd::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               std::string dt = mojoDTypeName(view.resultType(0));
+               int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
+               auto base = view.operand(0).str(), res = view.result(0).str();
+               if (w == 1) {
+                 c.line("var " + res + " = Scalar[" + dt + "](" + base + ")");
+               } else {
+                 SmallVector<std::string> seq;
+                 for (int64_t i = 0; i < w; ++i)
+                   seq.push_back(std::to_string(i));
+                 std::string sTy = "SIMD[" + dt + "," + std::to_string(w) + "]";
+                 c.line("var " + res + " = " + sTy + "(" + base + ") + " + sTy +
+                        "(" + llvm::join(seq, ",") + ")");
+               }
+               return llvm::Error::success();
+             });
+
+  addEnterRule(p, MojoScalarCast::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               auto in = view.operand(0).str(), res = view.result(0).str();
+               Type inTy = view.operandType(0), outTy = view.resultType(0);
+               std::string dt = mojoDTypeName(outTy);
+               if (auto sh = dyn_cast<ShapedType>(outTy)) {
+                 if (getElementTypeOrSelf(inTy).isInteger(1) &&
+                     !sh.getElementType().isInteger(1)) {
+                   std::string wStr = std::to_string(sh.getNumElements());
+                   c.line("var " + res + " = " + in + ".select(SIMD[" + dt +
+                          "," + wStr + "](1), SIMD[" + dt + "," + wStr +
+                          "](0))");
+                 } else {
+                   c.line("var " + res + " = " + in + ".cast[" + dt + "]()");
+                 }
+               } else if (outTy.isInteger(1)) {
+                 c.line("var " + res + " = Bool(" + in + " != 0)");
+               } else if (inTy.isInteger(1)) {
+                 c.line("var " + res + " = Scalar[" + dt + "](1) if " + in +
+                        " else Scalar[" + dt + "](0)");
+               } else if (inTy.isIndex()) {
+                 c.line("var " + res + " = Int64(" + in + ").cast[" + dt +
+                        "]()");
+               } else {
+                 c.line("var " + res + " = " + in + ".cast[" + dt + "]()");
+               }
+               return llvm::Error::success();
+             });
+  addEnterRule(p, MojoUniform::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
+               if (w > 1 && !isa<ShapedType>(view.operandType(1))) {
+                 c.line("var " + view.result(0).str() +
+                        " = uniform_contiguous[" + std::to_string(w) + "](" +
+                        view.operand(0).str() + ", " + view.operand(1).str() +
+                        ")");
+               } else {
+                 std::string pos =
+                     w == 1
+                         ? ("SIMD[DType.uint64,1](" + view.operand(1).str() +
+                            ")")
+                         : view.operand(1).str();
+                 c.line("var " + view.result(0).str() + " = uniform_at[" +
+                        std::to_string(w) + "](" + view.operand(0).str() +
+                        ", " + pos + ")");
+               }
+               return llvm::Error::success();
+             });
 }
 } // namespace CI_UNIT_NAMESPACE

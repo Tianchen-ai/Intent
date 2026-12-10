@@ -289,7 +289,6 @@ void intentdsl::wefthost::WeftHostDialect::initialize() {
   TaskSubviewOp::attachInterface<WeftTaskSubviewTiledAccessModel>(*ctx);
   AddressOp::attachInterface<WeftAddressLinearModel>(*ctx);
   HostFnOp::attachInterface<WeftRegionBranchModel<HostFnOp>>(*ctx);
-  HostRowFnOp::attachInterface<WeftRegionBranchModel<HostRowFnOp>>(*ctx);
   HostOwnerFnOp::attachInterface<WeftRegionBranchModel<HostOwnerFnOp>>(*ctx);
   HostIfOp::attachInterface<WeftRegionBranchModel<HostIfOp>>(*ctx);
   HostOmpParallelOp::attachInterface<WeftRegionBranchModel<HostOmpParallelOp>>(
