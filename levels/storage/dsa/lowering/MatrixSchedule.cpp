@@ -680,6 +680,47 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
     s.transfer(s.address(out, coordinates, strides), result, nc,
                strides[strides.size() - 2], bn, nr);
   };
+  Value offsets = p.offsets();
+  if (offsets && !routed) {
+    auto extent = s.number(p.shape[0]);
+    auto bound = [&](Value group) -> Value {
+      Value raw = readIndex(offsets, group);
+      Value negative = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                              raw, zero);
+      Value wrapped = b.create<arith::SelectOp>(loc, negative, s.add(raw, extent), raw);
+      return b.create<arith::MinSIOp>(
+          loc, extent, b.create<arith::MaxSIOp>(loc, zero, wrapped));
+    };
+    // Each participant visits its residue class in the concatenation of
+    // live tile ranges. Empty slices contribute no tasks to that sequence.
+    Value start = bound(zero), one = s.number(1), stride = workers.getStride();
+    b.create<scf::ForOp>(
+        loc, s.castIndex(zero), s.castIndex(s.number(p.shape[3])),
+        s.castIndex(one), ValueRange{start, workers.getId()},
+        [&](OpBuilder &at, Location, Value iv, ValueRange carry) {
+          OpBuilder::InsertionGuard saved(b);
+          b.restoreInsertionPoint(at.saveInsertionPoint());
+          Value group = s.wide(iv);
+          Value first = carry[0], end = bound(s.add(group, one));
+          Value rows = b.create<arith::MaxSIOp>(
+              loc, zero, b.create<arith::SubIOp>(loc, end, first));
+          Value tiles = b.create<arith::CeilDivSIOp>(loc, rows, s.number(bm));
+          Value jobs = s.mul(tiles, s.number(nTiles));
+          s.loop(carry[1], jobs, stride, [&](Value job) {
+            Value row = s.add(first, s.mul(s.quotient(job, nTiles), s.number(bm)));
+            Value lane = b.create<arith::RemSIOp>(loc, job, s.number(nTiles));
+            Value remain = b.create<arith::SubIOp>(loc, end, row);
+            Value liveRows = b.create<arith::MinSIOp>(loc, remain, s.number(bm));
+            emitTile(group, row, s.mul(lane, s.number(bn)), liveRows);
+          });
+          Value phase = b.create<arith::RemSIOp>(loc, jobs, stride);
+          Value next = b.create<arith::RemSIOp>(
+              loc, b.create<arith::SubIOp>(loc, s.add(carry[1], stride), phase), stride);
+          b.create<scf::YieldOp>(loc, ValueRange{end, next});
+        });
+    b.eraseOp(&p.domain);
+    return success();
+  }
   s.loop(workers.getId(), workers.getLimit(), workers.getStride(), [&](Value job) {
     Value group = p.shape[3] == 1 ? zero : s.quotient(job, mTiles * nTiles);
     Value rowTile = s.quotient(job, nTiles);
@@ -688,7 +729,6 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
     Value row = s.mul(rowTile, s.number(bm));
     Value col = s.mul(b.create<arith::RemSIOp>(loc, job, s.number(nTiles)),
                       s.number(bn));
-    Value offsets = p.offsets();
     if (!offsets) {
       emitTile(group, row, col, live(p.shape[0], row, bm));
       return;

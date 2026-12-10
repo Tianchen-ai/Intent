@@ -23,6 +23,15 @@ static bool supportsSharedDecode(mlir::Operation *domain, int64_t depth,
   }).wasInterrupted();
 }
 
+static bool supportsCooperativeDense(mlir::Operation *domain, int64_t,
+                                     const intentdsl::CallFacts &) {
+  return llvm::none_of(domain->getRegion(0).front(), [](mlir::Operation &op) {
+    return op.getName().stripDialect() == "contract" &&
+           intentdsl::kir::contractOffsets(op) &&
+           !intentdsl::kir::contractRoutes(op);
+  });
+}
+
 llvm::Expected<compilerinfra::TargetProfile>
 capabilities(const llvm::json::Object &opts) {
   compilerinfra::TargetProfile profile;
@@ -54,11 +63,12 @@ capabilities(const llvm::json::Object &opts) {
                      {32, 64, 256, "{}", "contract"},
                      {64, 64, 256, "{}", "contract"},
                      {128, 64, 256, "{}"},
-                     {512, 512, 256, "{}", "contract", 2},
+                     {512, 512, 256, "{}", "contract", 2, supportsCooperativeDense},
                      {512, 512, 128, "{}", "scaled_contract", 1, supportsSharedDecode},
                      {64, 64, 64, "{}", "window_contract"},
                      {32, 64, 64, "{}", "window_contract"}};
   auto wram = opts.getInteger("wram_bytes");
+  matrices->structured.segmentedSlices = wram.value_or(0) > 0;
   // MatrixSelection checks adjacent expert bounds, route indexing, and
   // contraction layouts. The routed WRAM pipeline is enabled for native
   // half-width products. FP32 stays in the ordered owner program.
