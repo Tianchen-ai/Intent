@@ -517,7 +517,26 @@ def test_private_counts_require_full_partitions(backend):
         assert "arith.cmpi slt" in partial and '"block.slice_write"' in partial
     elif backend == "bangc":
         assert '"block.owner_space"' in partial
-        assert "arith.minsi" in partial and "memref.store" in partial
+        assert re.search(r'"block\.partition_counts"[^\n]+extent = 17 : i64, span = 8 : i64', partial)
+        supplied = compile_package(
+            examples.count_partitions, [(17,), (3, 5)], backend, span=8, through="dsa@supplied"
+        )
+        # The clipped input length must govern both the DMA and the count.
+        extent = re.search(r"(%\w+) = arith\.constant 17 : index", supplied)
+        assert extent
+        end = re.search(rf"(%\w+) = arith\.minsi %\w+, {extent[1]} : index", supplied)
+        assert end
+        live = re.search(rf"(%\w+) = arith\.subi {end[1]}, %\w+ : index", supplied)
+        assert live
+        count = re.search(rf"(%\w+) = arith\.index_cast {live[1]} : index to i64", supplied)
+        assert count
+        read = re.search(rf'"dsa\.transfer"\((%\w+), %\w+, {count[1]}\)', supplied)
+        assert read
+        histogram = re.search(
+            rf'"dsa\.key_histogram"\((%\w+), {read[1]}, %\w+, %\w+, %\w+, {count[1]},', supplied
+        )
+        assert histogram
+        assert re.search(rf'"dsa\.transfer"\(%\w+, {histogram[1]}, %\w+\)', supplied)
     else:
         # A full partition reduces each bin into a scalar carry. The tail
         # partition uses all five private bins and clamps its scan at the input end.
@@ -539,13 +558,20 @@ def test_histogram_stages(backend):
 
     device = device_for(backend)
     x = torch.tensor(
-        [-0.75, 1.5, 2, 1, 4, 0, 2, 3, 1, 2, 0, 4, 1, 3, -1.25, 2, 7],
+        [-0.75, 1.5, 2, 1, 4, 0, 2, 3, 1, 2, 0, 4, 1, 3, -1.25, 7, 2],
         dtype=torch.float32,
         device=device,
     )
+    if backend == "bangc":
+        # A DMA running past the logical extent would count these extra zeros.
+        x = torch.cat((x, x.new_zeros(7)))[: x.numel()]
     parts = torch.empty((3, 5), dtype=torch.int32, device=device)
     out = parts.new_empty(5)
     native(examples.count_partitions, backend, [x, parts], span=8)
+    if backend == "bangc":
+        torch.testing.assert_close(
+            parts, parts.new_tensor([[2, 2, 2, 1, 1], [1, 2, 1, 1, 1], [0, 0, 1, 0, 0]])
+        )
     native(examples.merge_counts, backend, [parts, out])
     keys = x.long()
     torch.testing.assert_close(
