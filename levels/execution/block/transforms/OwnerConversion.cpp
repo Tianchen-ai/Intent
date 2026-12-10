@@ -4,6 +4,7 @@
 #include "OwnerPredication.h"
 #include "StripPrefix.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
