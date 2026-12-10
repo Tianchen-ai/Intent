@@ -1,8 +1,10 @@
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -50,6 +52,7 @@ compilerinfra::DialectGate registerOwnerFormation(compilerinfra::Unit &unit,
                 kir::MatrixContract, kir::MatrixWindowContract,
                 kir::MatrixPanelValue, kir::MatrixSparseMatrix,
                 kir::MatrixScaledContract, kir::MatrixQuantContract,
+                kir::MatrixRecordDot, kir::MatrixQ8Encode,
                 kir::MatrixScaleTranspose, kir::MatrixAddColumns,
                 kir::MatrixConvertMatrix, kir::MatrixPublish>();
   panelGate.illegalOps.insert(panelOps.illegalOps.begin(),
@@ -74,6 +77,8 @@ compilerinfra::DialectGate registerOwnerFormation(compilerinfra::Unit &unit,
             FormOwnerOp<kir::MatrixSparseMatrix, iblock::MatrixSparseMatrix>,
             FormOwnerOp<kir::MatrixScaledContract, iblock::MatrixScaledContract>,
             FormOwnerOp<kir::MatrixQuantContract, iblock::MatrixQuantContract>,
+            FormOwnerOp<kir::MatrixRecordDot, iblock::MatrixRecordDot>,
+            FormOwnerOp<kir::MatrixQ8Encode, iblock::MatrixQ8Encode>,
             FormOwnerOp<kir::MatrixScaleTranspose, iblock::MatrixScaleTranspose>,
             FormOwnerOp<kir::MatrixAddColumns, iblock::MatrixAddColumns>,
             FormOwnerOp<kir::MatrixConvertMatrix, iblock::MatrixConvertMatrix>,
@@ -82,6 +87,19 @@ compilerinfra::DialectGate registerOwnerFormation(compilerinfra::Unit &unit,
       };
   panelProgramPattern.dependentDialects = dialects;
   unit.patterns.push_back({std::move(panelProgramPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution recordFold;
+  recordFold.name = "packed-record-fold";
+  recordFold.at = "block@panels";
+  recordFold.kind = compilerinfra::PatternKind::Rewrite;
+  recordFold.populate =
+      [](RewritePatternSet &patterns, TypeConverter *,
+         const compilerinfra::TargetProfile &profile) {
+        const auto *target = profile.services.get<block::MatrixTarget>();
+        if (target && target->structured.q4kRecordPanels)
+          kir::populateRecordFolds(patterns, profile.services.get<CallFacts>());
+      };
+  recordFold.dependentDialects = dialects;
+  unit.patterns.push_back({std::move(recordFold), COMPILERINFRA_SOURCE});
   auto gate = ownerGate<kir::OrderedOwnerSpace, kir::OrderedSliceRead,
                         kir::OrderedSliceWrite, kir::OrderedLaneSplat,
                         kir::OrderedLaneSum, kir::OrderedOwnerAtomic,

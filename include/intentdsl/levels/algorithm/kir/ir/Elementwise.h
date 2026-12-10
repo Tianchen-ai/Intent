@@ -24,9 +24,11 @@ struct MatrixFeatures {
   bool sparseRows = false;
   bool segmentedSlices = false;
   bool routedSlices = false;
+  bool q4kRecordPanels = false;
   bool (*routedElementSupported)(mlir::Type) = nullptr;
 };
 bool selectMatrix(mlir::func::FuncOp, MatrixFeatures, const CallFacts *);
+void populateRecordFolds(mlir::RewritePatternSet &, const CallFacts *);
 bool selectIndexedRows(mlir::func::FuncOp, mlir::Operation *, llvm::StringRef dialect,
                        const CallFacts *);
 void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width, MatrixFeatures, const CallFacts *, int64_t residentWidth = 0, bool binary64Rows = false);

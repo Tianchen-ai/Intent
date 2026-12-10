@@ -25,11 +25,12 @@ static bool supportsSharedDecode(mlir::Operation *domain, int64_t depth,
 
 static bool supportsCooperativeDense(mlir::Operation *domain, int64_t,
                                      const intentdsl::CallFacts &) {
-  return llvm::none_of(domain->getRegion(0).front(), [](mlir::Operation &op) {
-    return op.getName().stripDialect() == "contract" &&
-           intentdsl::kir::contractOffsets(op) &&
-           !intentdsl::kir::contractRoutes(op);
-  });
+  return !domain->walk([](mlir::Operation *op) {
+    return op->getName().stripDialect() == "contract" &&
+                   intentdsl::kir::contractOffsets(*op) &&
+                   !intentdsl::kir::contractRoutes(*op)
+               ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
+  }).wasInterrupted();
 }
 
 llvm::Expected<compilerinfra::TargetProfile>
@@ -65,6 +66,7 @@ capabilities(const llvm::json::Object &opts) {
                      {128, 64, 256, "{}"},
                      {512, 512, 256, "{}", "contract", 2, supportsCooperativeDense},
                      {512, 512, 128, "{}", "scaled_contract", 1, supportsSharedDecode},
+                     {64, 1, 256, "{}", "q4k_dot"},
                      {64, 64, 64, "{}", "window_contract"},
                      {32, 64, 64, "{}", "window_contract"}};
   auto wram = opts.getInteger("wram_bytes");
@@ -101,6 +103,10 @@ capabilities(const llvm::json::Object &opts) {
                                     {2, 2, 64, 2}, 64});
   const auto privateBudget = std::min<int64_t>(*nram / 3 * 2, 512 * 1024);
   storage->restrictTiles(*matrices, privateBudget);
+  matrices->structured.q4kRecordPanels =
+      llvm::any_of(matrices->tiles, [](const intentdsl::block::MatrixTile &tile) {
+        return tile.operation == "q4k_dot";
+      });
   if (auto e = profile.services.provide<intentdsl::dsa::MatrixStorage>(storage))
     return e;
   if(auto e=profile.services.provide<intentdsl::block::MatrixTarget>(matrices))return e;

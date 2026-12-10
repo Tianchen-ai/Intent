@@ -254,6 +254,11 @@ const MatrixTile *findMatrixTile(Operation *domain, ArrayRef<int64_t> dims,
     return nullptr;
   }
   bool explicitRecordTiles = target->implementations.count("q4k_dot") != 0;
+  if (target->structured.q4kRecordPanels)
+    explicitRecordTiles |= domain->walk([](Operation *op) {
+      return op->getName().stripDialect() == "q4k_dot" ? WalkResult::interrupt()
+                                                      : WalkResult::advance();
+    }).wasInterrupted();
   for (const MatrixTile &t : target->tiles) {
     if (dims == ArrayRef<int64_t>{t.m, t.n, t.k} &&
         (!native || native == t.parameters(domain->getContext())) &&
