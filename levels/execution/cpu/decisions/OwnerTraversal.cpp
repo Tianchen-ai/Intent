@@ -596,8 +596,9 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
         if (repeat) {
           NamedAttrList row(d);
           int64_t slots = intentdsl::cpu::batchScoreSlots / batch;
-          if (score && score->keys > slots &&
-              score->keys <= intentdsl::cpu::scoreSlotLimit(machine) / batch)
+          // Keep only the proven key extent when the complete replay fits.
+          // Otherwise retain a strip and leave the existing remainder path.
+          if (score && score->keys <= intentdsl::cpu::scoreSlotLimit(machine) / batch)
             slots = score->keys;
           if (batch > machine.packedOwners && !matrixOnly) {
             if (!vectorValue)
