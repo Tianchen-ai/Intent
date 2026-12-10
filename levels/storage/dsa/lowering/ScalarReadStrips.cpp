@@ -16,6 +16,22 @@ namespace intentdsl::dsa {
 namespace {
 using namespace mlir;
 
+bool hasIndependentView(func::FuncOp fn, BlockArgument base) {
+  auto group = fn.getArgAttrOfType<IntegerAttr>(base.getArgNumber(),
+                                                "block.alias_group");
+  if (!group || group.getInt() < 0)
+    return false;
+  for (auto argument : fn.getArguments()) {
+    if (argument == base || !isa<MemRefType>(argument.getType()))
+      continue;
+    auto alias = fn.getArgAttrOfType<IntegerAttr>(argument.getArgNumber(),
+                                                 "block.alias_group");
+    if (!alias || alias.getInt() < 0 || alias == group)
+      return false;
+  }
+  return true;
+}
+
 // A participant can retain a row that several sibling member loops read.
 // Keep the buffers scoped to that row so each iteration of the outer sweep
 // replaces them before use.
@@ -30,7 +46,7 @@ struct StageRepeatedRowRead : OpRewritePattern<memref::LoadOp> {
     auto loop = read->getParentOfType<scf::ForOp>();
     auto bound = loop ? dyn_cast<scf::ForOp>(loop->getParentOp()) : scf::ForOp();
     auto owners = jobs;
-    if (!bound || bound->getParentOp() != owners ||
+    if (!bound || (bound != owners && bound->getParentOp() != owners) ||
         !read.getType().isIntOrFloat() ||
         read.getIndices().empty())
       return failure();
@@ -41,11 +57,10 @@ struct StageRepeatedRowRead : OpRewritePattern<memref::LoadOp> {
     auto arg = base.getArgNumber();
     auto layout = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg, "block.strides");
     auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg, "block.shape");
-    auto group = fn.getArgAttrOfType<IntegerAttr>(arg, "block.alias_group");
     auto rank = read.getIndices().size();
     if (!layout || !shape || layout.size() != rank || shape.size() != rank ||
         layout[rank - 1] != 1 || shape[rank - 1] < 256 ||
-        !group || group.getInt() < 0)
+        !hasIndependentView(fn, base))
       return failure();
     int64_t width = shape[rank - 1];
     int64_t bytesPerElement = read.getType().getIntOrFloatBitWidth() / 8;
@@ -83,17 +98,8 @@ struct StageRepeatedRowRead : OpRewritePattern<memref::LoadOp> {
         first = member;
       uses.push_back(load);
     }
-    if (!repeated)
+    if (!repeated && bound != owners)
       return failure();
-    // A write via another captured view must not change a prefetched row.
-    for (auto argument : fn.getArguments()) {
-      if (argument == base || !isa<MemRefType>(argument.getType()))
-        continue;
-      auto alias = fn.getArgAttrOfType<IntegerAttr>(argument.getArgNumber(),
-                                                   "block.alias_group");
-      if (!alias || alias.getInt() < 0 || alias == group)
-        return failure();
-    }
 
     remaining -= bytes;
     auto name = "resident_read_" + std::to_string(buffer++);
@@ -139,10 +145,77 @@ struct StageRepeatedRowRead : OpRewritePattern<memref::LoadOp> {
   int64_t alignment;
   mutable unsigned buffer = 0;
 };
+
+struct PublishOwnerRow : OpRewritePattern<memref::StoreOp> {
+  PublishOwnerRow(scf::ForOp jobs, Value row, int64_t rows, LocalMemory &memory,
+                  int64_t &remaining, int64_t alignment)
+      : OpRewritePattern(jobs.getContext()), jobs(jobs), row(row), rows(rows),
+        memory(memory), remaining(remaining), alignment(alignment) {}
+
+  LogicalResult matchAndRewrite(memref::StoreOp store,
+                                PatternRewriter &b) const override {
+    auto loop = dyn_cast<scf::ForOp>(store->getParentOp());
+    auto type = store.getValue().getType();
+    auto indices = store.getIndices();
+    auto base = dyn_cast<BlockArgument>(store.getMemref());
+    auto fn = store->getParentOfType<func::FuncOp>();
+    auto owners = jobs;
+    if (!loop || loop->getParentOp() != owners || !type.isIntOrFloat() ||
+        indices.size() != 2 || indices.front() != row ||
+        indices.back() != loop.getInductionVar() || !base ||
+        base.getOwner() != &fn.front() || !base.hasOneUse() ||
+        !hasIndependentView(fn, base))
+      return failure();
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(base.getArgNumber(), "block.shape");
+    auto layout = fn.getArgAttrOfType<DenseI64ArrayAttr>(base.getArgNumber(), "block.strides");
+    if (!shape || shape.size() != 2 || shape[0] != rows || shape[1] < 256 ||
+        !layout || layout.asArrayRef() != ArrayRef<int64_t>{shape[1], 1} ||
+        !matchPattern(loop.getLowerBound(), m_Zero()) ||
+        !matchPattern(loop.getStep(), m_One()) ||
+        getConstantIntValue(loop.getUpperBound()) != shape[1])
+      return failure();
+    int64_t width = shape[1], elementBytes = type.getIntOrFloatBitWidth() / 8;
+    if (!elementBytes || width > remaining / elementBytes)
+      return failure();
+    int64_t bytes = llvm::alignTo(width * elementBytes, alignment);
+    if (bytes > remaining)
+      return failure();
+
+    remaining -= bytes;
+    Location loc = store.getLoc();
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPoint(owners);
+    memory.privateBuffer("resident_write_" + std::to_string(base.getArgNumber()), type, width);
+    auto localType = MemRefType::get({width}, type, AffineMap{}, b.getStringAttr("private"));
+    Value local = b.create<LocalAllocOp>(loc, localType, width);
+    auto i64 = [&](Value index) -> Value {
+      return b.create<arith::IndexCastOp>(loc, b.getI64Type(), index);
+    };
+    b.setInsertionPoint(store);
+    b.replaceOpWithNewOp<StoreElementOp>(store, local, i64(indices.back()), store.getValue());
+    b.setInsertionPointAfter(loop);
+    Value pitch = b.create<arith::ConstantIntOp>(loc, width, 64);
+    auto external = MemRefType::get({ShapedType::kDynamic}, type, AffineMap{},
+                                   b.getStringAttr("external"));
+    Value destination = b.create<LinearAddressOp>(loc, external, base, i64(row), pitch);
+    b.create<TransferOp>(loc, destination, local, pitch, false);
+    b.create<FenceOp>(loc, FenceScope::Transfer);
+    return success();
+  }
+
+  scf::ForOp jobs;
+  Value row;
+  int64_t rows;
+  LocalMemory &memory;
+  int64_t &remaining;
+  int64_t alignment;
+};
 } // namespace
 
-void addRepeatedRowReadPattern(mlir::RewritePatternSet &patterns, mlir::scf::ForOp jobs,
-                               LocalMemory &memory, int64_t &remaining, int64_t alignment) {
+void addScalarRowStripPatterns(mlir::RewritePatternSet &patterns, mlir::scf::ForOp jobs,
+                               mlir::Value row, int64_t rows, LocalMemory &memory,
+                               int64_t &remaining, int64_t alignment) {
   patterns.add<StageRepeatedRowRead>(jobs, memory, remaining, alignment);
+  patterns.add<PublishOwnerRow>(jobs, row, rows, memory, remaining, alignment);
 }
 } // namespace intentdsl::dsa

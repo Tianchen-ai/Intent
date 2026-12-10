@@ -20,8 +20,8 @@
 #include "intentdsl/levels/execution/block/Ops.h.inc"
 
 namespace intentdsl::dsa {
-void addRepeatedRowReadPattern(mlir::RewritePatternSet &, mlir::scf::ForOp,
-                               LocalMemory &, int64_t &, int64_t);
+void addScalarRowStripPatterns(mlir::RewritePatternSet &, mlir::scf::ForOp,
+                               mlir::Value, int64_t, LocalMemory &, int64_t &, int64_t);
 namespace {
 using namespace mlir;
 
@@ -587,20 +587,24 @@ LogicalResult stageIndexedRowLoops(func::FuncOp fn, scf::ForOp jobs, Value row,
   int64_t remaining = std::min(caps.capacity, caps.budget);
   int64_t initial = remaining;
   LocalMemory memory(fn);
-  RewritePatternSet patterns(rewriter.getContext());
+  // Match indexed updates before strip staging can turn their input loads
+  // into local accesses. The indexed pattern supplies its own resident rows.
+  RewritePatternSet indexed(rewriter.getContext());
   if (publish)
-    patterns.add<StageIndexedLoop>(fn, row, rows, jobs, memory, remaining,
-                                   weights, caps.alignment, histogram);
+    indexed.add<StageIndexedLoop>(fn, row, rows, jobs, memory, remaining,
+                                  weights, caps.alignment, histogram);
   auto nativeUnavailable = profile.checkImplementation("exits/bangc::wram-key-count");
-  patterns.add<StagePartitionCounts>(fn.getContext(), memory, remaining, weights,
-                                     caps.alignment, !nativeUnavailable);
+  indexed.add<StagePartitionCounts>(fn.getContext(), memory, remaining, weights,
+                                    caps.alignment, !nativeUnavailable);
   llvm::consumeError(std::move(nativeUnavailable));
+  walkAndApplyPatterns(jobs, FrozenRewritePatternSet(std::move(indexed)));
+  RewritePatternSet patterns(rewriter.getContext());
   auto philoxUnavailable = profile.checkImplementation("exits/bangc::philox4x32-linear");
   if (!philoxUnavailable && caps.randomScratchBytes > 0)
     patterns.add<StagePhiloxStrip>(jobs, memory, remaining, caps.alignment,
                                   caps.randomScratchBytes);
   llvm::consumeError(std::move(philoxUnavailable));
-  addRepeatedRowReadPattern(patterns, jobs, memory, remaining, caps.alignment);
+  addScalarRowStripPatterns(patterns, jobs, row, rows, memory, remaining, caps.alignment);
   walkAndApplyPatterns(jobs, FrozenRewritePatternSet(std::move(patterns)));
   if (remaining == initial)
     return success();

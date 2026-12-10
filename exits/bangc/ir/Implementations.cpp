@@ -1086,6 +1086,8 @@ void rowContracts(Unit &unit) {
                        isMomentTuple(op->getResult(0).getType()));
       });
 
+  // CNCC 4.7.2 bang_device_functions_decls.h declares the unsigned NRAM
+  // __bang_mul_scalar and __bang_mulh_scalar overloads used for each round.
   add("philox4x32-linear", "philox_uniform", "philox4x32_linear", "philox.mlu",
       "NRAM f32 output, 8 KiB aligned NRAM u32 scratch, u64 seed and base",
       "contiguous logical counters [base .. base + live)", "u32/f32",
