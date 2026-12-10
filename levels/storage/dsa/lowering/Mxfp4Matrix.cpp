@@ -231,13 +231,14 @@ struct Mxfp4Panels {
         });
       });
     };
-    if (!indices || pitch != lanes) {
+    Value dense = pitch != lanes ? s.buffer("decode_dense") : Value{};
+    if (!indices || (pitch != lanes && !dense)) {
       scalar();
       return;
     }
     auto op = b.create<DecodeMxfp4PanelOp>(loc, dst, packed, scales, lut, indices,
         scratch, trans, live, s.number(rows), s.number(groups), s.number(format.blockElements),
-        i32(format.scaleBias), groupScales, columns);
+        i32(format.scaleBias), groupScales, dense, columns);
     OpBuilder::InsertionGuard saved(b);
     b.createBlock(&op.getScalar());
     scalar();

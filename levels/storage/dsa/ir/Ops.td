@@ -268,7 +268,9 @@ def DecodeMxfp4PanelOp : Inst<"decode_mxfp4_panel",
          Arg<AnyMemRef, "", [MemWrite]>:$scale_scratch,
          Arg<AnyMemRef, "", [MemWrite]>:$transpose,
          I64:$live, I64:$rows, I64:$groups, I64:$lanes, I32:$scale_bias,
-         I1:$group_scales, BoolAttr:$column_records), (outs),
+         I1:$group_scales,
+         Arg<Optional<AnyMemRef>, "", [MemWrite]>:$dense_output,
+         BoolAttr:$column_records), (outs),
     [SingleBlock, NoTerminator, RecursiveMemoryEffects]> {
   let regions = (region AnyRegion:$scalar);
 }

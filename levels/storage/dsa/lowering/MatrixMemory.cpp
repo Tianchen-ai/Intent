@@ -98,14 +98,16 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
     priv("decoded_row", f32, spec->blockElements * columns);
     priv("scale_tmp", f32, columns);
     priv("lut", i32, 256);
-    bool vector = spec->packBits == 4 && spec->packFactor == 2 &&
-                  columns == 64 && depth == g * spec->blockElements;
+    bool vector =
+        spec->packBits == 4 && spec->packFactor == 2 && columns == 64;
     if (core || vector) {
       auto rows = core ? inputRows : std::max(inputRows, columns);
       priv("decode_indices", i32, llvm::alignTo(rows * pitch, 64));
       priv("decode_scales", half,
            std::max<int64_t>(8192, llvm::alignTo(rows * g * 2, 64)));
       priv("decode_transpose", half, rows * depth);
+      if (!core && depth != g * spec->blockElements)
+        priv("decode_dense", half, rows * g * spec->blockElements);
     }
     if (core) {
       shared("shared_left", half, m * depth);
