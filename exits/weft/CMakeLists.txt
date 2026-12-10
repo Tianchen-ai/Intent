@@ -3,7 +3,12 @@ compilerinfra_target(algorithm levels/algorithm/kir)
 compilerinfra_unit(SOURCES
   cost/Matrix.cpp
   emit/Exit.cpp
-  emit/MatrixPrinter.cpp
+  emit/Printer.cpp
+  emit/Task.cpp
+  emit/HostScalar.cpp
+  emit/HostControl.cpp
+  emit/HostMemory.cpp
+  emit/HostEntry.cpp
   ir/Host.cpp
   ir/MatrixContracts.cpp
   legalize/Control.cpp

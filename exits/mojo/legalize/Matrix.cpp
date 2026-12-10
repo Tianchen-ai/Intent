@@ -20,7 +20,7 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
 
-TerminalPrinter mojoMatrixPrinter();
+TerminalPrinter mojoTerminalPrinter();
 
 namespace {
 using intentdsl::cpu::OriginTerm;
@@ -1992,7 +1992,7 @@ LogicalResult verifyMojoMatrix(ModuleOp m, const TargetProfile &p,
           "BRGeMM host region lacks explicit scratch, nowait, or context IR");
   }
 
-  if (failed(mojoMatrixPrinter().verify(m, p)))
+  if (failed(mojoTerminalPrinter().verify(m, p)))
     return failure();
 
   if (callable) {

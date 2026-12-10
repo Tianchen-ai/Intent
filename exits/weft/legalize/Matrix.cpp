@@ -31,7 +31,7 @@ using intentdsl::wefthost::TaskSource;
 using intentdsl::wefthost::WeftType;
 using intentdsl::wefthost::WeftTypeKind;
 
-TerminalPrinter weftMatrixPrinter();
+TerminalPrinter weftTerminalPrinter();
 
 namespace {
 struct WeftTypeSpec {
@@ -1616,7 +1616,7 @@ LogicalResult verifyWeftMatrix(ModuleOp m, const TargetProfile &p,
     return prog.emitError(
         "non-empty matrix reduction requires a bound weft_host.task_contract");
 
-  if (failed(weftMatrixPrinter().verify(m, p)))
+  if (failed(weftTerminalPrinter().verify(m, p)))
     return failure();
 
   if (callable) {

@@ -12,7 +12,7 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
 
-TerminalPrinter mojoMatrixPrinter();
+TerminalPrinter mojoTerminalPrinter();
 
 llvm::Error describeMojoOrderedPackage(func::FuncOp fn, Operation &prog,
                                        llvm::raw_pwrite_stream &out) {
@@ -329,7 +329,7 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
                              fn, "mojo_row.address")))
     return failure();
 
-  if (failed(mojoMatrixPrinter().verify(m, p)))
+  if (failed(mojoTerminalPrinter().verify(m, p)))
     return failure();
 
   if (callable) {

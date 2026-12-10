@@ -4,7 +4,14 @@ compilerinfra_unit(SOURCES
   capabilities/OneDNN.cpp
   cost/Matrix.cpp
   emit/Exit.cpp
-  emit/MatrixPrinter.cpp
+  emit/Printer.cpp
+  emit/Types.cpp
+  emit/Scalar.cpp
+  emit/Vector.cpp
+  emit/MatrixPanel.cpp
+  emit/MatrixHost.cpp
+  emit/Ordered.cpp
+  emit/Row.cpp
   ir/Dialect.cpp
   ir/MatrixContracts.cpp
   legalize/ABI.cpp

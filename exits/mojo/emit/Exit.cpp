@@ -18,7 +18,7 @@ void registerEmptySuitePattern(Unit &, DialectGate &);
 void registerOwnerTaskPatterns(Unit &, DialectGate &);
 void registerMemoryPatterns(Unit &, DialectGate &);
 void dialect(DialectRegistry &);
-TerminalPrinter mojoMatrixPrinter();
+TerminalPrinter mojoTerminalPrinter();
 void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &, int64_t);
 void publishABI(OpPassManager &);
 LogicalResult verifyLoops(ModuleOp, const TargetProfile &, bool callable);
@@ -228,7 +228,7 @@ void bind(Unit &u) {
   registerMemoryPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerEmptySuitePattern(u, u.boundaries.back().value.gate);
   ExitImplementation exit;
-  exit.terminal = mojoMatrixPrinter();
+  exit.terminal = mojoTerminalPrinter();
   exit.capabilities = capabilities;
   u.exit = Located<ExitImplementation>{std::move(exit), COMPILERINFRA_SOURCE};
 }
