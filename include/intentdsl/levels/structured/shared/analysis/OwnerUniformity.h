@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mlir/Analysis/DataFlowFramework.h"
+#include <functional>
 
 namespace intentdsl::shared {
 
@@ -8,10 +9,12 @@ namespace intentdsl::shared {
 class OwnerUniformity {
 public:
   enum class ResultVariation { Infer, Uniform, Varying };
-  using ClassifyResult = ResultVariation (*)(mlir::Operation *);
+  using ClassifyResult = std::function<ResultVariation(mlir::Operation *)>;
 
   explicit OwnerUniformity(mlir::Operation &space,
                            ClassifyResult classify = nullptr);
+  OwnerUniformity(mlir::Operation &space, mlir::ValueRange varyingOwners,
+                  ClassifyResult classify);
   mlir::LogicalResult run();
   bool varies(mlir::Value value) const;
 

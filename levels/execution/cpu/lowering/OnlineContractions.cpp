@@ -434,13 +434,10 @@ struct OnlineContractions
           patterns.add<LowerLaneSum>(space.getContext(), *facts);
           walkAndApplyPatterns(space, FrozenRewritePatternSet(std::move(patterns)));
         }
-        space.walk([&](Operation *op) {
-          if (reuse && op->getNumResults() == 1 &&
-              invariantOwnerValue(op->getResult(0), *space, *reuse))
-            op->setAttr("cpu.owner_common", UnitAttr::get(space.getContext()));
-          else
-            op->removeAttr("cpu.owner_common");
-        });
+        if (failed(markCommonOwnerOperations(*space, reuse ? &*reuse : nullptr))) {
+          space.emitError("could not analyze packed owner uniformity");
+          return WalkResult::interrupt();
+        }
         return WalkResult::advance();
       });
       if (result.wasInterrupted())

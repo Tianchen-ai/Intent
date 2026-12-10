@@ -1,7 +1,10 @@
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/execution/cpu/cost/PanelLayout.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
+#include "intentdsl/levels/structured/shared/analysis/OwnerUniformity.h"
 #include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -9,8 +12,18 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include <numeric>
 
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
 using namespace mlir;
 namespace intentdsl::cpu {
+static bool hasOwnerWrite(Value view) {
+  return llvm::any_of(view.getUsers(), [](Operation *user) {
+    return isa<memref::StoreOp, OrderedSliceWrite, memref::AtomicRMWOp,
+               OrderedOwnerAtomic>(user);
+  });
+}
+
 static bool sameInterval(Value v, BlockArgument head, Value projected,
                          int64_t alignedBatch = 0) {
   if (projected && v == projected)
@@ -32,10 +45,7 @@ static bool sameInterval(Value v, BlockArgument head, Value projected,
         getConstantIntValue(quotient.getRhs()) == alignedBatch)
       return true;
   if (auto ld = dyn_cast<memref::LoadOp>(p))
-    if (llvm::any_of(ld.getMemref().getUsers(), [](Operation *u) {
-          return isa<memref::StoreOp>(u) ||
-                 u->getName().stripDialect() == "slice_write";
-        }))
+    if (hasOwnerWrite(ld.getMemref()))
       return false;
   if (auto branch = dyn_cast<scf::IfOp>(p))
     return branch.getNumResults() == 1 &&
@@ -63,6 +73,54 @@ bool invariantOwnerValue(Value v, Operation &space, const OwnerReuse &r) {
           : 0;
   return sameInterval(v, space.getRegion(0).front().getArgument(r.axis),
                       r.quotient, alignedBatch);
+}
+
+FailureOr<llvm::DenseSet<Operation *>>
+commonOwnerOperations(Operation &space, const OwnerReuse &reuse) {
+  Value owner = space.getRegion(0).front().getArgument(reuse.axis);
+  auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
+  int64_t lanes = batch ? batch.getInt() : 1;
+  using Variation = shared::OwnerUniformity::ResultVariation;
+  auto classify = [&](Operation *op) {
+    if ((reuse.quotient && op == reuse.quotient.getDefiningOp()))
+      return Variation::Uniform;
+    if (auto div = dyn_cast<arith::FloorDivSIOp>(op);
+        div && div.getLhs() == owner && lanes > 1 && reuse.extent % lanes == 0 &&
+        getConstantIntValue(div.getRhs()) == lanes)
+      return Variation::Uniform;
+    if (auto read = dyn_cast<memref::LoadOp>(op))
+      return hasOwnerWrite(read.getMemref()) ? Variation::Varying : Variation::Infer;
+    if (auto read = dyn_cast<OrderedSliceRead>(op))
+      return hasOwnerWrite(read.getView()) ? Variation::Varying : Variation::Infer;
+    if (isa<memref::DimOp, scf::IfOp>(op) || isMemoryEffectFree(op))
+      return Variation::Infer;
+    return Variation::Varying;
+  };
+  shared::OwnerUniformity uniformity(space, ValueRange{owner}, classify);
+  if (failed(uniformity.run()))
+    return failure();
+  llvm::DenseSet<Operation *> common;
+  space.walk([&](Operation *op) {
+    if (op->getNumResults() == 1 && !uniformity.varies(op->getResult(0)) &&
+        classify(op) != Variation::Varying)
+      common.insert(op);
+  });
+  return common;
+}
+
+LogicalResult markCommonOwnerOperations(Operation &space, const OwnerReuse *reuse) {
+  auto common = reuse ? commonOwnerOperations(space, *reuse)
+                      : FailureOr<llvm::DenseSet<Operation *>>{llvm::DenseSet<Operation *>{}};
+  if (failed(common))
+    return failure();
+  auto mark = UnitAttr::get(space.getContext());
+  space.walk([&](Operation *op) {
+    if (common->contains(op))
+      op->setAttr("cpu.owner_common", mark);
+    else
+      op->removeAttr("cpu.owner_common");
+  });
+  return success();
 }
 std::optional<OwnerReuse> sharedInterval(Operation *space,
                                          const CallFacts &facts,

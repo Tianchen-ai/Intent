@@ -168,15 +168,18 @@ LogicalResult verifyOwnerGrain(func::FuncOp fn, Operation &space,
         return space.emitError(
             "packed cpu.owner_batch tile exceeds proven owner-axis extent");
     }
+    auto common = commonOwnerOperations(space, *reuse);
+    if (failed(common))
+      return space.emitError("could not analyze packed owner uniformity");
     auto bad = space.walk([&](Operation *op) {
-      return op->hasAttr("cpu.owner_common") !=
-                     (op->getNumResults() == 1 &&
-                      invariantOwnerValue(op->getResult(0), space, *reuse))
-                 ? WalkResult::interrupt()
-                 : WalkResult::advance();
+      if (op->hasAttr("cpu.owner_common") && !common->contains(op)) {
+        op->emitOpError("invalid common value for packed owners");
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
     });
     if (bad.wasInterrupted())
-      return space.emitError("invalid common value for packed owners");
+      return failure();
   } else {
     auto batch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
     if (!batch || batch.getInt() != 1 ||
@@ -1442,6 +1445,7 @@ void ownerTasks(Unit &u) {
     }
     o->removeAttr("cpu.owner_choice");
     int64_t ownerBatch = 1;
+    std::optional<cpu::OwnerReuse> shared;
     bool useBrgemm = false, usePV = false;
     if (auto d = dyn_cast<DictionaryAttr>(a)) {
       if (auto parts = d.getAs<IntegerAttr>("column_partitions")) {
@@ -1463,19 +1467,15 @@ void ownerTasks(Unit &u) {
           rep.record->setAttr("cpu.record_score", b.getUnitAttr());
           rep.replay->setAttr("cpu.replay_score", b.getUnitAttr());
         }
-        auto shared =
-            *cpu::sharedInterval(o, *f, *p.services.get<cpu::RowMachine>());
-        if (shared.extent % ownerBatch) {
-          int64_t pitch = llvm::alignTo(shared.extent, ownerBatch);
-          if (llvm::MulOverflow(count / shared.extent, pitch, count))
+        shared = cpu::sharedInterval(o, *f, *p.services.get<cpu::RowMachine>());
+        if (!shared)
+          return llvm::createStringError("missing shared owner interval");
+        if (shared->extent % ownerBatch) {
+          int64_t pitch = llvm::alignTo(shared->extent, ownerBatch);
+          if (llvm::MulOverflow(count / shared->extent, pitch, count))
             return llvm::createStringError("shifted owner count overflow");
           o->setAttr("cpu.owner_pitch", b.getI64IntegerAttr(pitch));
         }
-        o->walk([&](Operation *op) {
-          if (op->getNumResults() == 1 &&
-              cpu::invariantOwnerValue(op->getResult(0), *o, shared))
-            op->setAttr("cpu.owner_common", b.getUnitAttr());
-        });
       } else {
         auto s = cpu::reusableScores(o, p);
         o->setAttr("cpu.score_cache", d.get("scores"));
@@ -1488,6 +1488,8 @@ void ownerTasks(Unit &u) {
     o->setAttr("cpu.owner_batch", b.getI64IntegerAttr(ownerBatch));
     o->setAttr("cpu.grain", a);
     o->setAttr("cpu.owners", b.getI64IntegerAttr(count));
+    if (shared && failed(cpu::markCommonOwnerOperations(*o, &*shared)))
+      return llvm::createStringError("could not analyze packed owner uniformity");
     if (useBrgemm) {
       auto panel = cpu::selectOrderedDot(
           *o, p, o->getAttrOfType<IntegerAttr>("cpu.innermost_owner").getInt(),

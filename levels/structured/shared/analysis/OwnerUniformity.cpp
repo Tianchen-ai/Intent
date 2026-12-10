@@ -29,8 +29,11 @@ using ResultVariation = OwnerUniformity::ResultVariation;
 class AnalyzeOwners final : public SparseUniformity {
 public:
   AnalyzeOwners(DataFlowSolver &solver, Operation &space,
+                ValueRange varyingOwners,
                 OwnerUniformity::ClassifyResult classify)
-      : SparseUniformity(solver), space(space), classify(classify) {}
+      : SparseUniformity(solver), space(space),
+        varyingOwners(varyingOwners.begin(), varyingOwners.end()),
+        classify(std::move(classify)) {}
 
   LogicalResult initialize(Operation *top) override {
     if (failed(SparseUniformity::initialize(top)))
@@ -72,7 +75,8 @@ public:
   void setToEntryState(UniformityLattice *lattice) override {
     Value value = lattice->getAnchor();
     if (auto arg = dyn_cast<BlockArgument>(value);
-        arg && arg.getOwner()->getParentOp() == &space)
+        arg && arg.getOwner()->getParentOp() == &space &&
+        llvm::is_contained(varyingOwners, value))
       propagateIfChanged(lattice, lattice->join({true}));
   }
 
@@ -107,16 +111,22 @@ private:
   }
 
   Operation &space;
+  SmallVector<Value> varyingOwners;
   OwnerUniformity::ClassifyResult classify;
 };
 
 } // namespace
 
 OwnerUniformity::OwnerUniformity(Operation &space, ClassifyResult classify)
+    : OwnerUniformity(space, space.getRegion(0).front().getArguments(),
+                      std::move(classify)) {}
+
+OwnerUniformity::OwnerUniformity(Operation &space, ValueRange varyingOwners,
+                                 ClassifyResult classify)
     : space(space) {
   solver.load<dataflow::DeadCodeAnalysis>();
   solver.load<dataflow::SparseConstantPropagation>();
-  solver.load<AnalyzeOwners>(space, classify);
+  solver.load<AnalyzeOwners>(space, varyingOwners, std::move(classify));
 }
 
 LogicalResult OwnerUniformity::run() {
