@@ -110,7 +110,10 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
                                                        : IndexedPrefix::Sorted;
   }
   if (prefix) {
-    stagePrefixPoints(source, *prefix);
+    Value carriedView =
+        s.memoryPrefix ? cast<kir::OwnerSlice>(s.memoryPrefix).getOwnerView()
+                       : Value();
+    stagePrefixPoints(source, *prefix, carriedView);
     program->setAttr("block.prefix_pipeline", b.getUnitAttr());
   }
   if (s.memberPayload || prefix)

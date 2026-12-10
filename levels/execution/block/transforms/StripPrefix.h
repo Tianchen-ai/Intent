@@ -11,7 +11,7 @@ struct PrefixCarry {
 };
 
 std::optional<PrefixCarry> matchPrefixCarry(scf::ForOp);
-void stagePrefixPoints(scf::ForOp, PrefixCarry);
+void stagePrefixPoints(scf::ForOp, PrefixCarry, Value carriedView);
 void populateStripPrefixes(RewritePatternSet &, StripProjection &, Value carry,
                            Value seed, PrefixCarry);
 void populateSortedPrefix(RewritePatternSet &, StripProjection &, Value carry,

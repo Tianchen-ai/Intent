@@ -1,8 +1,10 @@
 #include "StripPrefix.h"
+#include "GroupReads.h"
 #include "IndexedCarries.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 
 #define GET_OP_CLASSES
@@ -64,24 +66,29 @@ std::optional<PrefixCarry> matchPrefixCarry(scf::ForOp loop) {
   return PrefixCarry{combine, term, *old, *updated};
 }
 
-void stagePrefixPoints(scf::ForOp loop, PrefixCarry prefix) {
+void stagePrefixPoints(scf::ForOp loop, PrefixCarry prefix, Value carriedView) {
   // A prefix depends on the full strip of contributions. The planner has
   // established that moving the contribution reads across publications is safe.
   auto &points = *loop.getBody();
   auto dependencies = termDependencies(prefix.term, points);
-  auto strategy = loop->getAttrOfType<StringAttr>("block.indexed_prefix");
-  if (strategy && strategy.getValue() == "pairwise") {
-    // The planner proved input reads disjoint from all strip publications.
-    // Issue reads with their own addresses before the cursor collective so
-    // they can overlap rank calculation. Ticket-dependent reads stay put.
-    for (auto load : points.getOps<memref::LoadOp>()) {
-      auto inputs = termDependencies(load.getResult(), points);
-      if (llvm::any_of(inputs, [&](Operation *op) {
-            return op == prefix.combine || isa<tensor::ExtractOp>(op);
-          }))
-        continue;
+  auto fn = loop->getParentOfType<func::FuncOp>();
+  Value carry = loop.getRegionIterArgs().front();
+  // Move a read with its address slice only if the slice is independent of
+  // both the recurrence and any writes, including a materialized carry.
+  for (auto load : points.getOps<memref::LoadOp>()) {
+    auto inputs = termDependencies(load.getResult(), points);
+    auto independent = [&](Operation *op) {
+      if (op == prefix.combine || llvm::is_contained(op->getOperands(), carry))
+        return false;
+      if (auto read = dyn_cast<memref::LoadOp>(op)) {
+        Value view = read.getMemRef();
+        return readOnlyInLoop(view, loop) &&
+               (!carriedView || orderedViewsDisjoint(fn, nullptr, view, carriedView));
+      }
+      return !op->getNumRegions() && isMemoryEffectFree(op);
+    };
+    if (llvm::all_of(inputs, independent))
       dependencies.insert(inputs.begin(), inputs.end());
-    }
   }
   auto *first = &points.front();
   for (Operation &op : llvm::make_early_inc_range(points.without_terminator())) {
