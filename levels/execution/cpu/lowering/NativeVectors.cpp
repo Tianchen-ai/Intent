@@ -91,13 +91,33 @@ struct RegisterStrip : OpRewritePattern<vector::ContractionOp> {
     if (maps[0] != map({m, k}) || maps[2] != map({m, n}) ||
         (!transpose && maps[1] != map({k, n})) ||
         op.getKind() != vector::CombiningKind::ADD ||
-        (transpose && (rhs.getDimSize(0) != rhs.getDimSize(1) ||
-                       !llvm::isPowerOf2_64(rhs.getDimSize(0)))))
+        (transpose && !llvm::isPowerOf2_64(rhs.getDimSize(0))))
       return failure();
     auto loc = op.getLoc();
     SmallVector<Value> right;
     for (int64_t i = 0; i < rhs.getDimSize(0); ++i)
       right.push_back(rw.create<vector::ExtractOp>(loc, op.getRhs(), i));
+    if (transpose && rhs.getDimSize(1) != rhs.getDimSize(0)) {
+      // A complete long reduction stays contiguous in both inputs. Keep
+      // each partial in f32 until the single horizontal reduction.
+      auto rowType = VectorType::get({acc.getDimSize(1)}, acc.getElementType());
+      Value result = rw.create<arith::ConstantOp>(loc, acc, rw.getZeroAttr(acc));
+      for (int64_t i = 0; i < acc.getDimSize(0); ++i) {
+        Value left = rw.create<vector::ExtractOp>(loc, op.getLhs(), i);
+        Value prior = rw.create<vector::ExtractOp>(loc, op.getAcc(), i);
+        SmallVector<Value> sums;
+        for (auto [j, packet] : llvm::enumerate(right)) {
+          Value mul = rw.create<arith::MulFOp>(loc, left, packet);
+          Value initial = rw.create<vector::ExtractOp>(loc, prior, int64_t(j));
+          sums.push_back(rw.create<vector::ReductionOp>(
+              loc, vector::CombiningKind::ADD, mul, initial));
+        }
+        Value row = rw.create<vector::FromElementsOp>(loc, rowType, sums);
+        result = rw.create<vector::InsertOp>(loc, row, result, i);
+      }
+      rw.replaceOp(op, result);
+      return success();
+    }
     if (transpose)
       transposePackets(rw, loc, right);
     auto rowType = VectorType::get({acc.getDimSize(1)}, acc.getElementType());

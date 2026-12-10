@@ -45,6 +45,8 @@ static bool sameInterval(Value v, BlockArgument head, Value projected,
            sameInterval(branch.elseYield().getOperand(0), head, projected,
                         alignedBatch);
   return (isa<memref::LoadOp, memref::DimOp>(p) ||
+          (isa<IndexType>(v.getType()) && !p->getNumRegions() &&
+           isMemoryEffectFree(p)) ||
           p->getName().stripDialect() == "slice_read" ||
           p->getName().stripDialect() == "lane_splat" ||
           p->getName().getDialectNamespace() == "arith" ||
