@@ -310,9 +310,8 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
   auto splat = [&](Value x) -> Value {
     if (isa<RankedTensorType>(x.getType()))
       return x;
-    return createOwnerOp<OrderedLaneSplat>(
-               b, dialect == "cpu", loc, TypeRange{type(x.getType())},
-               ValueRange{x, out}, {axis(store.getIndices().size())})
+    return b.create<OrderedLaneSplat>(loc, TypeRange{type(x.getType())},
+               ValueRange{x, out}, ArrayRef<NamedAttribute>{axis(store.getIndices().size())})
         ->getResult(0);
   };
   auto lower = [&](Operation &op) {
@@ -326,9 +325,8 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
       args.push_back(read.getMemRef());
       for (Value i : read.getIndices().drop_back())
         args.push_back(map.lookupOrDefault(i));
-      map.map(v, createOwnerOp<OrderedSliceRead>(
-                     b, dialect == "cpu", loc, TypeRange{type(v.getType())},
-                     args, {axis(args.size())})->getResult(0));
+      map.map(v, b.create<OrderedSliceRead>(loc, TypeRange{type(v.getType())},
+                     args, ArrayRef<NamedAttribute>{axis(args.size())})->getResult(0));
       return;
     }
     for (Value x : op.getOperands())
@@ -365,8 +363,8 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
       SmallVector<Value> args{map.lookup(store.getValue()), out};
       for (Value i : store.getIndices().drop_back())
         args.push_back(map.lookupOrDefault(i));
-      createOwnerOp<OrderedSliceWrite>(b, dialect == "cpu", loc, {}, args,
-                                       {axis(store.getIndices().size())});
+      b.create<OrderedSliceWrite>(loc, TypeRange{}, args,
+                                       ArrayRef<NamedAttribute>{axis(store.getIndices().size())});
     } else {
       lower(op);
     }

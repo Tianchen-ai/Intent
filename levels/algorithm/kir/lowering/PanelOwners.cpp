@@ -598,15 +598,10 @@ struct Element {
     Value storage;
   };
   Value privateRead(Value storage, Value at) {
-    OperationState s(loc, "cpu.buffer_load");
-    s.addOperands({storage, at});
-    s.addTypes(getElementTypeOrSelf(storage));
-    return b.create(s)->getResult(0);
+    return b.create<PrivateLoad>(loc, getElementTypeOrSelf(storage), storage, at);
   }
   void privateWrite(Value storage, Value at, Value value) {
-    OperationState s(loc, "cpu.buffer_store");
-    s.addOperands({value, storage, at});
-    b.create(s);
+    b.create<PrivateStore>(loc, value, storage, at);
   }
   Value allocatePrivate(Block &owner, int64_t count, Type element, Value init) {
     Value storage;
@@ -1650,10 +1645,9 @@ struct Element {
         }
       }
       auto axis = cast<MemRefType>(base.getType()).getRank() - 1;
-      Value v = createOwnerOp<OrderedSliceRead>(
-                    b, dialect == "cpu", read->getLoc(),
+      Value v = b.create<OrderedSliceRead>(read->getLoc(),
                     TypeRange{f32.clone(getElementTypeOrSelf(base))}, operands,
-                    {b.getNamedAttr("axis", b.getI64IntegerAttr(axis))})
+                    ArrayRef<NamedAttribute>{b.getNamedAttr("axis", b.getI64IntegerAttr(axis))})
                     ->getResult(0);
       values.push_back(
           v.getType() == f32 ? v : Value(b.create<arith::ExtFOp>(loc, f32, v)));
@@ -1663,9 +1657,8 @@ struct Element {
       product.setFastmathAttr(flags);
     auto flags = arith::FastMathFlagsAttr::get(b.getContext(),
                                              arith::FastMathFlags::reassoc);
-    return createOwnerOp<OrderedLaneSum>(
-               b, dialect == "cpu", op.getLoc(), TypeRange{b.getF32Type()},
-               ValueRange{product}, {b.getNamedAttr("fastmath", flags)})
+    return b.create<OrderedLaneSum>(op.getLoc(), TypeRange{b.getF32Type()},
+               ValueRange{product}, ArrayRef<NamedAttribute>{b.getNamedAttr("fastmath", flags)})
         ->getResult(0);
   }
   Value contract(Operation &dot, ArrayRef<Value> output) {
@@ -2552,9 +2545,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
 
   Block &ownerBody(OpBuilder &b, Location loc, ValueRange views,
                    ArrayRef<int64_t> axes) {
-    return createOwnerOp<OrderedOwnerSpace>(
-               b, dialect == "cpu", loc, {}, views,
-               {b.getNamedAttr("axes", b.getDenseI64ArrayAttr(axes))})
+    return b.create<OrderedOwnerSpace>(loc, TypeRange{}, views,
+               ArrayRef<NamedAttribute>{b.getNamedAttr("axes", b.getDenseI64ArrayAttr(axes))})
         ->getRegion(0).emplaceBlock();
   }
   void physicalIndices(func::FuncOp fn) {
@@ -3521,10 +3513,9 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
               operands.push_back(e.keyIndex(k, at));
             for (Value data : op.getOperands().drop_front(2))
               operands.push_back(e.get(data, e.broadcast(data, at)));
-            Value old = createOwnerOp<OrderedOwnerAtomic>(
-                            b, dialect == "cpu", l, TypeRange{b.getI32Type()},
+            Value old = b.create<OrderedOwnerAtomic>(l, TypeRange{b.getI32Type()},
                             operands,
-                            {b.getNamedAttr("kind", b.getStringAttr(kind)),
+                            ArrayRef<NamedAttribute>{b.getNamedAttr("kind", b.getStringAttr(kind)),
                              b.getNamedAttr("ordering", op.getAttr("ordering"))})
                             ->getResult(0);
             for (auto [result, flag] : results) {
@@ -3783,7 +3774,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       }
     if (e.invalid)
       return failure();
-    createOwnerOp<OwnerEnd>(b, dialect == "cpu", l);
+    b.create<OwnerEnd>(l);
     fn->setAttr(
         "kir.domain_arg",
         b.getI64IntegerAttr(cast<BlockArgument>(bases[0]).getArgNumber()));
@@ -3871,16 +3862,15 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         e.enter(inner, outer);
         auto src = scatter.getOperand(3);
         Value term = e.get(src, e.broadcast(src, coords));
-        createOwnerOp<OrderedOwnerAtomic>(
-            b, dialect == "cpu", l, TypeRange{b.getI32Type()},
+        b.create<OrderedOwnerAtomic>(l, TypeRange{b.getI32Type()},
             ValueRange{dst, key, term},
-            {b.getNamedAttr("ordering", b.getStringAttr("relaxed")),
+            ArrayRef<NamedAttribute>{b.getNamedAttr("ordering", b.getStringAttr("relaxed")),
              b.getNamedAttr("kind", b.getStringAttr(kind))});
         b.create<scf::YieldOp>(l);
       });
       b.create<scf::YieldOp>(l);
     });
-    createOwnerOp<OwnerEnd>(b, dialect == "cpu", loc);
+    b.create<OwnerEnd>(loc);
     if (e.invalid)
       return failure();
     fn->setAttr("kir.domain_arg",
@@ -4072,7 +4062,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         });
     if (dialect == "block")
       loop->setAttr("block.scatter_fold", b.getUnitAttr());
-    createOwnerOp<OwnerEnd>(b, dialect == "cpu", loc);
+    b.create<OwnerEnd>(loc);
     fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(cast<BlockArgument>(dst).getArgNumber()));
     fn->removeAttr("kir.structured");
     for (auto *v : llvm::reverse(old)) v->erase();
@@ -4122,7 +4112,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       owners.push_back(body.addArgument(b.getIndexType(), l));
     b.setInsertionPointToStart(&body);
     scatterMember(e, op, dest, owners, inout, accumulate);
-    createOwnerOp<OwnerEnd>(b, dialect == "cpu", l);
+    b.create<OwnerEnd>(l);
     if (e.invalid)
       return failure();
     fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(dest.getArgNumber()));
@@ -4272,7 +4262,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       if (e.invalid)
         return failure();
     }
-    createOwnerOp<OwnerEnd>(b, dialect == "cpu", l);
+    b.create<OwnerEnd>(l);
     fn->setAttr("kir.domain_arg",
                 b.getI64IntegerAttr(
                     cast<BlockArgument>(domain->getOperand(0)).getArgNumber()));
@@ -4345,13 +4335,13 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         if (algebra) {
           OpBuilder b(&fn.front().front());
           auto *program =
-              createOwnerOp<PanelProgram>(b, dialect == "cpu", fn.getLoc());
+              b.create<PanelProgram>(fn.getLoc()).getOperation();
           auto &body = program->getRegion(0).emplaceBlock();
           body.getOperations().splice(body.end(), fn.front().getOperations(),
                                       std::next(program->getIterator()),
                                       fn.front().back().getIterator());
           b.setInsertionPointToEnd(&body);
-          createOwnerOp<OwnerEnd>(b, dialect == "cpu", fn.getLoc());
+          b.create<OwnerEnd>(fn.getLoc());
           fn->removeAttr("kir.structured");
         }
       }

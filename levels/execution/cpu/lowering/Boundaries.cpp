@@ -61,6 +61,8 @@ void addMemberVectorPattern(mlir::RewritePatternSet &,
 }
 
 namespace CI_UNIT_NAMESPACE {
+DialectGate registerPanelFormation(Unit &);
+DialectGate registerOwnerFormation(Unit &);
 void lowerSparseRows(OpPassManager &, const intentdsl::CallFacts *);
 LogicalResult lowerScalarSparseRows(func::FuncOp, const intentdsl::CallFacts *);
 namespace {
@@ -374,7 +376,7 @@ struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
         return;
       }
       if (fn->hasAttr("kir.structured")) {
-        if (failed(intentdsl::kir::formElementwiseOwners(fn, "cpu")))
+        if (failed(intentdsl::kir::formElementwiseOwners(fn)))
           signalPassFailure();
         return;
       }
@@ -611,6 +613,8 @@ void bind(Unit &u) {
   memberVectorsPattern.dependentDialects =
       [](DialectRegistry &registry) { registry.insert<vector::VectorDialect>(); };
   u.patterns.push_back({std::move(memberVectorsPattern), COMPILERINFRA_SOURCE});
+  auto panelGate = registerPanelFormation(u);
+  auto ownerGate = registerOwnerFormation(u);
   for (StringRef phase :
        {"panels", "formed", "tasked", "buffers", "vectorized"})
     u.boundaries.push_back(
@@ -670,7 +674,7 @@ void bind(Unit &u) {
               return intentdsl::cpu::verifyMatrixPartition(fn,fn.front().front(),p);
             }
             return fn.emitError("expected an owner or matrix after CPU formation");
-          }, {},
+          }, phase == "panels" ? panelGate : phase == "formed" ? ownerGate : DialectGate{},
           [phase](DialectRegistry &registry) {
             if (phase == "panels" || phase == "formed")
               registry.insert<intentdsl::cpu::CpuDialect>();

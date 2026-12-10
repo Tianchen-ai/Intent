@@ -46,7 +46,7 @@ struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
   void runOnOperation() final {
     auto fn = *getOperation().getOps<func::FuncOp>().begin();
     if (fn->hasAttr("kir.structured")) {
-      if (failed(intentdsl::kir::formElementwiseOwners(fn, "block")))
+      if (failed(intentdsl::kir::formElementwiseOwners(fn)))
         return signalPassFailure();
     }
   }

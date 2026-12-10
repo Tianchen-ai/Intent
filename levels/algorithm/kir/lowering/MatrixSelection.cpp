@@ -11,6 +11,13 @@
 namespace intentdsl::kir {
 using namespace mlir;
 namespace {
+template <typename Op>
+Operation *buildMatrixExpression(OpBuilder &builder, Location loc,
+                                 TypeRange types, ValueRange operands,
+                                 ArrayRef<NamedAttribute> attrs) {
+  return builder.create<Op>(loc, types, operands, attrs);
+}
+
 bool fullView(Operation &op) {
   auto layout = op.getAttrOfType<StringAttr>("layout");
   return layout &&
@@ -91,7 +98,7 @@ Operation *singleEffect(Block &block) {
 // execution operation takes (basis element, coefficient, prefix, endpoint)
 // as region arguments. Clone the author's scalar RHS expression over these
 // arguments; unrelated address maps or unsupported arithmetic fall back.
-bool selectWindow(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
+bool selectWindow(func::FuncOp fn, const CallFacts *facts) {
   Block *block = &fn.front();
   DenseMap<Value, Value> bounds;
   while (bounds.size() < 3) {
@@ -283,15 +290,12 @@ bool selectWindow(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
 
   Operation *old = &fn.front().front();
   OpBuilder b(old);
-  bool legacyCpu = dialect == "cpu";
-  auto *root = createOwnerOp<MatrixDomain>(b, legacyCpu, store->getLoc(), {}, dst);
+  auto *root = b.create<MatrixDomain>(store->getLoc(), dst).getOperation();
   b.setInsertionPointToStart(&root->getRegion(0).emplaceBlock());
   auto sums = RankedTensorType::get(cast<MemRefType>(dst.getType()).getShape(),
                                    b.getF32Type());
-  auto *contract = createOwnerOp<MatrixWindowContract>(
-      b, legacyCpu, dot->getLoc(), TypeRange{sums},
-      ValueRange{lhs, basis, step, prefix},
-      {b.getNamedAttr("head_group", b.getI64IntegerAttr(group))});
+  auto *contract = b.create<MatrixWindowContract>(
+      dot->getLoc(), sums, lhs, basis, step, prefix, group).getOperation();
   Block &region = contract->getRegion(0).emplaceBlock();
   for (auto type : {b.getBF16Type(), b.getF32Type(), b.getF32Type(), b.getF32Type()})
     region.addArgument(type, dot->getLoc());
@@ -327,11 +331,10 @@ bool selectWindow(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
     else
       values[v] = b.create<arith::TruncFOp>(loc, type, first);
   }
-  createOwnerOp<MatrixPanelValue>(b, legacyCpu, dot->getLoc(), {}, values.at(rhs));
+  b.create<MatrixPanelValue>(dot->getLoc(), values.at(rhs));
   b.setInsertionPointAfter(contract);
-  createOwnerOp<MatrixPublish>(b, legacyCpu, store->getLoc(), {},
-                               ValueRange{dst, contract->getResult(0)});
-  createOwnerOp<OwnerEnd>(b, legacyCpu, fn.getLoc());
+  b.create<MatrixPublish>(store->getLoc(), dst, contract->getResult(0));
+  b.create<OwnerEnd>(fn.getLoc());
   while (&*std::prev(fn.front().getTerminator()->getIterator()) != old)
     std::prev(fn.front().getTerminator()->getIterator())->erase();
   old->erase();
@@ -384,7 +387,7 @@ Value routeView(Operation *branch, Operation *loop, Operation *store,
 // Lift a pointwise batch iteration into the contraction's batch axis. Either
 // operand may be invariant across the batch; both free axes remain matrix
 // axes. Only complete, equally sized batches have this representation.
-bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *facts,
+bool selectBatchedLoop(func::FuncOp fn, const CallFacts *facts,
                        MatrixFeatures features) {
   Operation *loop = nullptr;
   for (auto &op : fn.front().without_terminator()) {
@@ -523,8 +526,7 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
   for (auto &op : fn.front().without_terminator())
     old.push_back(&op);
   OpBuilder at(old.front());
-  bool legacyCpu = dialect == "cpu";
-  auto *root = createOwnerOp<MatrixDomain>(at, legacyCpu, loop->getLoc(), {}, dst);
+  auto *root = at.create<MatrixDomain>(loop->getLoc(), dst).getOperation();
   at.setInsertionPointToStart(&root->getRegion(0).emplaceBlock());
   attrs.push_back(at.getNamedAttr(
       "operandSegmentSizes",
@@ -540,17 +542,14 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
     attrs.push_back(at.getNamedAttr(
         "fastmath", arith::FastMathFlagsAttr::get(fn.getContext(), flags)));
   }
-  Value result = createOwnerOp<MatrixContract>(
-                     at, legacyCpu, dot->getLoc(), TypeRange{tensor}, operands,
+  Value result = at.create<MatrixContract>(dot->getLoc(), TypeRange{tensor}, operands,
                      attrs)->getResult(0);
   if (convert)
-    result = createOwnerOp<MatrixConvertMatrix>(
-                 at, legacyCpu, convert->getLoc(),
+    result = at.create<MatrixConvertMatrix>(convert->getLoc(),
                  TypeRange{tensor.clone(mem.getElementType())}, result)
                  ->getResult(0);
-  createOwnerOp<MatrixPublish>(at, legacyCpu, store->getLoc(), {},
-                               ValueRange{dst, result});
-  createOwnerOp<OwnerEnd>(at, legacyCpu, fn.getLoc());
+  at.create<MatrixPublish>(store->getLoc(), dst, result);
+  at.create<OwnerEnd>(fn.getLoc());
   for (auto *op : llvm::reverse(old))
     op->erase();
   fn->setAttr("kir.domain_arg", at.getI64IntegerAttr(dst.getArgNumber()));
@@ -560,12 +559,12 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
 } // namespace
 // Legalize the value operations supported by a matrix execution region. The
 // existing target selector chooses a tile and instruction from axes and types.
-bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, const CallFacts *facts) {
+bool selectMatrix(func::FuncOp fn, MatrixFeatures features, const CallFacts *facts) {
   if (fn->hasAttr("kir.strict_numerics"))
     return false;
-  if (selectWindow(fn, dialect, facts))
+  if (selectWindow(fn, facts))
     return true;
-  if (selectBatchedLoop(fn, dialect, facts, features))
+  if (selectBatchedLoop(fn, facts, features))
     return true;
   static constexpr StringLiteral sides[] = {"lhs", "rhs"};
   Operation *dot = nullptr, *store = nullptr;
@@ -700,8 +699,7 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, c
     old.push_back(&op);
   OpBuilder b(&fn.front().front());
   auto dest = cast<BlockArgument>(store->getOperand(0));
-  bool legacyCpu = dialect == "cpu";
-  auto *root = createOwnerOp<MatrixDomain>(b, legacyCpu, fn.getLoc(), {}, dest);
+  auto *root = b.create<MatrixDomain>(fn.getLoc(), dest).getOperation();
   auto &bb = root->getRegion(0).emplaceBlock();
   b.setInsertionPointToStart(&bb);
   IRMapping map;
@@ -784,22 +782,22 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, c
           attr ? attr : arith::FastMathFlagsAttr::get(fn.getContext(), flags));
     }
     auto *inst = llvm::StringSwitch<Operation *(*)(
-        OpBuilder &, bool, Location, TypeRange, ValueRange,
+        OpBuilder &, Location, TypeRange, ValueRange,
         ArrayRef<NamedAttribute>)>(code)
-        .Case("sparse_matrix", createOwnerOp<MatrixSparseMatrix>)
-        .Case("quant_contract", createOwnerOp<MatrixQuantContract>)
-        .Case("scaled_contract", createOwnerOp<MatrixScaledContract>)
-        .Case("contract", createOwnerOp<MatrixContract>)
-        .Case("publish_matrix", createOwnerOp<MatrixPublish>)
-        .Case("transpose_scale", createOwnerOp<MatrixScaleTranspose>)
-        .Case("convert_matrix", createOwnerOp<MatrixConvertMatrix>)
-        .Default(createOwnerOp<MatrixAddColumns>)(
-            b, legacyCpu, op->getLoc(), results, inputs, attrs.getAttrs());
+        .Case("sparse_matrix", buildMatrixExpression<MatrixSparseMatrix>)
+        .Case("quant_contract", buildMatrixExpression<MatrixQuantContract>)
+        .Case("scaled_contract", buildMatrixExpression<MatrixScaledContract>)
+        .Case("contract", buildMatrixExpression<MatrixContract>)
+        .Case("publish_matrix", buildMatrixExpression<MatrixPublish>)
+        .Case("transpose_scale", buildMatrixExpression<MatrixScaleTranspose>)
+        .Case("convert_matrix", buildMatrixExpression<MatrixConvertMatrix>)
+        .Default(buildMatrixExpression<MatrixAddColumns>)(
+            b, op->getLoc(), results, inputs, attrs.getAttrs());
     if (auto storage = storageFormat(*inst))
       inst->setAttr("kir.storage", TypeAttr::get(storage));
     map.map(op->getResults(), inst->getResults());
   }
-  createOwnerOp<OwnerEnd>(b, legacyCpu, fn.getLoc());
+  b.create<OwnerEnd>(fn.getLoc());
   for (auto *op : llvm::reverse(old))
     op->erase();
   fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(dest.getArgNumber()));

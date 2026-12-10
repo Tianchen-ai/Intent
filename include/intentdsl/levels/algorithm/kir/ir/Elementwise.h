@@ -7,12 +7,10 @@
 namespace intentdsl::kir {
 mlir::Value contractionInitializer(mlir::Operation *dot);
 // Derive a rectangular owner domain from the publication of pure tensor values.
-mlir::LogicalResult formElementwiseOwners(mlir::func::FuncOp fn,
-                                          llvm::StringRef dialect);
+mlir::LogicalResult formElementwiseOwners(mlir::func::FuncOp fn);
 // Returns false for programs without a segment or normalized weighted
 // reduction.
 mlir::FailureOr<bool> formPanelProgram(mlir::func::FuncOp,
-                                       llvm::StringRef dialect,
                                        int64_t segmentWidth);
 mlir::LogicalResult verifyPanelProgram(mlir::func::FuncOp,
                                        llvm::StringRef dialect);
@@ -28,7 +26,7 @@ struct MatrixFeatures {
   bool routedSlices = false;
   bool (*routedElementSupported)(mlir::Type) = nullptr;
 };
-bool selectMatrix(mlir::func::FuncOp, llvm::StringRef dialect, MatrixFeatures, const CallFacts *);
+bool selectMatrix(mlir::func::FuncOp, MatrixFeatures, const CallFacts *);
 bool selectIndexedRows(mlir::func::FuncOp, mlir::Operation *, llvm::StringRef dialect,
                        const CallFacts *);
 void buildPanels(mlir::OpPassManager &, llvm::StringRef dialect, int64_t width, MatrixFeatures, const CallFacts *, int64_t residentWidth = 0, bool binary64Rows = false);

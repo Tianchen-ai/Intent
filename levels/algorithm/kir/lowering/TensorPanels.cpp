@@ -600,7 +600,7 @@ LogicalResult verifyPanelProgram(func::FuncOp fn, StringRef dialect) {
   return success();
 }
 
-FailureOr<bool> formPanelProgram(func::FuncOp fn, StringRef dialect,
+FailureOr<bool> formPanelProgram(func::FuncOp fn,
                                  int64_t width) {
   if (!fn->hasAttr("kir.strict_numerics") &&
       fn->getAttrOfType<StringAttr>("kir.normalization") != "source") {
@@ -711,13 +711,13 @@ FailureOr<bool> formPanelProgram(func::FuncOp fn, StringRef dialect,
     if (isOpTriviallyDead(op))
       op->erase();
   OpBuilder b(&bb.front());
-  auto *program = createOwnerOp<PanelProgram>(b, dialect == "cpu", fn.getLoc());
+  auto *program = b.create<PanelProgram>(fn.getLoc()).getOperation();
   auto &body = program->getRegion(0).emplaceBlock();
   body.getOperations().splice(body.end(), bb.getOperations(),
                               std::next(program->getIterator()),
                               bb.back().getIterator());
   b.setInsertionPointToEnd(&body);
-  createOwnerOp<OwnerEnd>(b, dialect == "cpu", fn.getLoc());
+  b.create<OwnerEnd>(fn.getLoc());
   fn->removeAttr("kir.structured");
   return true;
 }
@@ -744,9 +744,9 @@ struct BuildPanels : PassWrapper<BuildPanels, OperationPass<ModuleOp>> {
         continue;
       if (failed(specializeShapes(fn, facts)))
         return signalPassFailure();
-      if (!selectMatrix(fn, dialect, matrix, facts) &&
+      if (!selectMatrix(fn, matrix, facts) &&
           !selectRowReductions(fn, dialect, residentWidth, binary64Rows) &&
-          failed(formPanelProgram(fn, dialect, width)))
+          failed(formPanelProgram(fn, width)))
         return signalPassFailure();
     }
   }

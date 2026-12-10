@@ -47,3 +47,10 @@ def PanelProgram : Inst<"panel_program", [KIROwner, SingleBlock, RecursiveMemory
   let regions = (region AnyRegion:$body);
 }
 def OwnerEnd : Inst<"end", [KIROwner, Terminator]>;
+def PrivateLoad : Inst<"private_load", [KIROwner]> {
+  let arguments = (ins AnyMemRef:$buffer, Variadic<Index>:$indices);
+  let results = (outs AnyType:$value);
+}
+def PrivateStore : Inst<"private_store", [KIROwner]> {
+  let arguments = (ins AnyType:$value, AnyMemRef:$buffer, Variadic<Index>:$indices);
+}

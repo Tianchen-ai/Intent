@@ -13,7 +13,7 @@
 namespace intentdsl::kir {
 using namespace mlir;
 
-LogicalResult formElementwiseOwners(func::FuncOp fn, StringRef dialect) {
+LogicalResult formElementwiseOwners(func::FuncOp fn) {
   auto &body = fn.front();
   auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
   if (!abi)
@@ -43,9 +43,8 @@ LogicalResult formElementwiseOwners(func::FuncOp fn, StringRef dialect) {
   SmallVector<int64_t> axes(shape.size());
   std::iota(axes.begin(), axes.end(), 0);
   SmallVector<Value> views(axes.size(), output);
-  auto &members = createOwnerOp<OrderedOwnerSpace>(
-                      b, dialect == "cpu", fn.getLoc(), {}, views,
-                      {b.getNamedAttr("axes", b.getDenseI64ArrayAttr(axes))})
+  auto &members = b.create<OrderedOwnerSpace>(fn.getLoc(), TypeRange{}, views,
+                      ArrayRef<NamedAttribute>{b.getNamedAttr("axes", b.getDenseI64ArrayAttr(axes))})
                       ->getRegion(0).emplaceBlock();
   for (auto axis : axes)
     members.addArgument(b.getIndexType(), fn.getLoc());
@@ -107,7 +106,7 @@ LogicalResult formElementwiseOwners(func::FuncOp fn, StringRef dialect) {
       values.map(op->getResult(0), scalar.getResult());
     }
   }
-  createOwnerOp<OwnerEnd>(b, dialect == "cpu", fn.getLoc());
+  b.create<OwnerEnd>(fn.getLoc());
   for (auto *op : llvm::reverse(originals))
     op->erase();
   fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(output.getArgNumber()));
