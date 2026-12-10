@@ -497,34 +497,37 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
       src::MatrixDescWrite::getOperationName().str(),
   };
   gate.illegalOps.insert(matrixOps.begin(), matrixOps.end());
-  unit.patterns.push_back(
-      {{"matrix-fragments", "triton@fragments",
-        compilerinfra::PatternKind::Conversion, std::move(matrixOps),
-        [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *converter,
-           const compilerinfra::TargetProfile &) {
-          auto *ctx = patterns.getContext();
-          patterns.add<intentdsl::block::ConvertTileProgram<src::TileProgram,
-                                                            dst::TileProgram>>(
-              *converter, ctx);
-          patterns.add<ConvertRegisterTile<src::TilePid, dst::TilePid>,
-                       ConvertRegisterTile<src::end, dst::MatrixEnd>,
-                       ConvertRegisterTile<src::MatrixE8M0, dst::E8M0>,
-                       ConvertRegisterTile<src::MatrixFromLEHalf, dst::FromLEHalf>,
-                       ConvertRegisterTile<src::MatrixLibraryGemm, dst::LibraryGemm>,
-                       ConvertRegisterTile<src::MatrixReshape, dst::Reshape>,
-                       ConvertRegisterTile<src::MatrixTranspose, dst::Transpose>,
-                       ConvertRegisterTile<src::MatrixExpand, dst::ExpandScale>,
-                       ConvertRegisterTile<src::MatrixDescriptor, dst::MakeDesc>,
-                       ConvertRegisterTile<src::MatrixDescRead, dst::DescRead>,
-                       ConvertRegisterTile<src::MatrixDescWrite, dst::DescWrite>>(*converter, ctx);
-          patterns.add<intentdsl::block::ConvertScaledMMA<src::MatrixScaledMMA,
-                                                          dst::ScaledMMA>>(
-              *converter, ctx, "exits/triton::scaled-mma");
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<dst::ItsrcDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution matrixFragmentsPattern;
+  matrixFragmentsPattern.name = "matrix-fragments";
+  matrixFragmentsPattern.at = "triton@fragments";
+  matrixFragmentsPattern.kind = compilerinfra::PatternKind::Conversion;
+  matrixFragmentsPattern.populate =
+      [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *converter,
+         const compilerinfra::TargetProfile &) {
+        auto *ctx = patterns.getContext();
+        patterns.add<intentdsl::block::ConvertTileProgram<src::TileProgram,
+                                                          dst::TileProgram>>(
+            *converter, ctx);
+        patterns.add<ConvertRegisterTile<src::TilePid, dst::TilePid>,
+                     ConvertRegisterTile<src::end, dst::MatrixEnd>,
+                     ConvertRegisterTile<src::MatrixE8M0, dst::E8M0>,
+                     ConvertRegisterTile<src::MatrixFromLEHalf, dst::FromLEHalf>,
+                     ConvertRegisterTile<src::MatrixLibraryGemm, dst::LibraryGemm>,
+                     ConvertRegisterTile<src::MatrixReshape, dst::Reshape>,
+                     ConvertRegisterTile<src::MatrixTranspose, dst::Transpose>,
+                     ConvertRegisterTile<src::MatrixExpand, dst::ExpandScale>,
+                     ConvertRegisterTile<src::MatrixDescriptor, dst::MakeDesc>,
+                     ConvertRegisterTile<src::MatrixDescRead, dst::DescRead>,
+                     ConvertRegisterTile<src::MatrixDescWrite, dst::DescWrite>>(*converter, ctx);
+        patterns.add<intentdsl::block::ConvertScaledMMA<src::MatrixScaledMMA,
+                                                        dst::ScaledMMA>>(
+            *converter, ctx, "exits/triton::scaled-mma");
+      };
+  matrixFragmentsPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<dst::ItsrcDialect>();
+      };
+  unit.patterns.push_back({std::move(matrixFragmentsPattern), COMPILERINFRA_SOURCE});
   std::vector<std::string> operations{
       src::TileAddr::getOperationName().str(),
       src::TileRead::getOperationName().str(),
@@ -543,48 +546,51 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
       src::Dialect_summary_fieldOp::getOperationName().str(),
       src::Dialect_ScanSum::getOperationName().str()};
   gate.illegalOps.insert(operations.begin(), operations.end());
-  unit.patterns.push_back(
-      {{"owner-fragments", "triton@fragments", compilerinfra::PatternKind::Conversion,
-        std::move(operations),
-        [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *converter,
-           const compilerinfra::TargetProfile &) {
-          auto *ctx = patterns.getContext();
-          patterns.add<ConvertRegisterTile<src::TileAddr, dst::TileAddr>>(
-              *converter, ctx);
-          patterns.add<ConvertRegisterTile<src::TileRead, dst::TileRead>>(
-              *converter, ctx);
-          patterns.add<ConvertRegisterTile<src::TileWrite, dst::TileWrite>>(
-              *converter, ctx);
-          patterns.add<ConvertRegisterTile<src::TileAxis, dst::TileAxis>>(
-              *converter, ctx);
-          patterns.add<ConvertRegisterTile<src::TileBroadcast, dst::TileBroadcast>>(
-              *converter, ctx);
-          patterns.add<ConvertRegisterTile<src::TileDot, dst::TileDot>>(
-              *converter, ctx, "exits/triton::native-dot");
-          patterns.add<ConvertRegisterTile<src::TileReduce, dst::TileReduce>>(
-              *converter, ctx, "exits/triton::row-collective");
-          patterns.add<ConvertRegisterTile<src::Dialect_ScanSum, dst::Dialect_ScanSum>>(
-              *converter, ctx, "exits/triton::inclusive-scan");
-          patterns.add<ConvertRegisterTile<src::TileAtomicAdd, dst::TileAtomicAdd>>(
-              *converter, ctx, "exits/triton::tile-atomic-add");
-          patterns.add<ConvertRegisterTile<src::TileHistogram, dst::TileHistogram>>(
-              *converter, ctx, "exits/triton::tile-histogram");
-          patterns.add<ConvertRegisterTile<src::TileCat, dst::TileCat>,
-                       ConvertRegisterTile<src::TileHalf, dst::TileHalf>>(*converter, ctx);
-          patterns.add<ConvertRegisterTile<src::TileRunSum, dst::TileRunSum>>(
-              *converter, ctx, "exits/triton::sorted-run-scan");
-          patterns.add<ConvertRegisterTile<src::PhiloxUniform, dst::uniform>>(
-              *converter, ctx);
-          patterns.add<ConvertRegisterTile<src::Dialect_summary_reduceOp,
-                                           dst::Dialect_summary_reduceOp>>(
-              *converter, ctx, "exits/triton::moments-reduction");
-          patterns.add<ConvertRegisterTile<src::Dialect_summary_fieldOp,
-                                           dst::Dialect_summary_fieldOp>>(
-              *converter, ctx);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<dst::ItsrcDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution ownerFragmentsPattern;
+  ownerFragmentsPattern.name = "owner-fragments";
+  ownerFragmentsPattern.at = "triton@fragments";
+  ownerFragmentsPattern.kind = compilerinfra::PatternKind::Conversion;
+  ownerFragmentsPattern.populate =
+      [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *converter,
+         const compilerinfra::TargetProfile &) {
+        auto *ctx = patterns.getContext();
+        patterns.add<ConvertRegisterTile<src::TileAddr, dst::TileAddr>>(
+            *converter, ctx);
+        patterns.add<ConvertRegisterTile<src::TileRead, dst::TileRead>>(
+            *converter, ctx);
+        patterns.add<ConvertRegisterTile<src::TileWrite, dst::TileWrite>>(
+            *converter, ctx);
+        patterns.add<ConvertRegisterTile<src::TileAxis, dst::TileAxis>>(
+            *converter, ctx);
+        patterns.add<ConvertRegisterTile<src::TileBroadcast, dst::TileBroadcast>>(
+            *converter, ctx);
+        patterns.add<ConvertRegisterTile<src::TileDot, dst::TileDot>>(
+            *converter, ctx, "exits/triton::native-dot");
+        patterns.add<ConvertRegisterTile<src::TileReduce, dst::TileReduce>>(
+            *converter, ctx, "exits/triton::row-collective");
+        patterns.add<ConvertRegisterTile<src::Dialect_ScanSum, dst::Dialect_ScanSum>>(
+            *converter, ctx, "exits/triton::inclusive-scan");
+        patterns.add<ConvertRegisterTile<src::TileAtomicAdd, dst::TileAtomicAdd>>(
+            *converter, ctx, "exits/triton::tile-atomic-add");
+        patterns.add<ConvertRegisterTile<src::TileHistogram, dst::TileHistogram>>(
+            *converter, ctx, "exits/triton::tile-histogram");
+        patterns.add<ConvertRegisterTile<src::TileCat, dst::TileCat>,
+                     ConvertRegisterTile<src::TileHalf, dst::TileHalf>>(*converter, ctx);
+        patterns.add<ConvertRegisterTile<src::TileRunSum, dst::TileRunSum>>(
+            *converter, ctx, "exits/triton::sorted-run-scan");
+        patterns.add<ConvertRegisterTile<src::PhiloxUniform, dst::uniform>>(
+            *converter, ctx);
+        patterns.add<ConvertRegisterTile<src::Dialect_summary_reduceOp,
+                                         dst::Dialect_summary_reduceOp>>(
+            *converter, ctx, "exits/triton::moments-reduction");
+        patterns.add<ConvertRegisterTile<src::Dialect_summary_fieldOp,
+                                         dst::Dialect_summary_fieldOp>>(
+            *converter, ctx);
+      };
+  ownerFragmentsPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<dst::ItsrcDialect>();
+      };
+  unit.patterns.push_back({std::move(ownerFragmentsPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

@@ -299,36 +299,39 @@ void registerProjectedOwners(Unit &unit, DialectGate &gate) {
       kir::MomentField::getOperationName().str(),
   };
   gate.illegalOps.insert(operations.begin(), operations.end());
-  operations.push_back(kir::Map::getOperationName().str());
-  unit.patterns.push_back(
-      {{"owner-members", "block@panels", PatternKind::Conversion,
-        std::move(operations),
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          auto *ctx = patterns.getContext();
-          patterns.add<FormProjectedOwner>(*converter, ctx,
-                                           *profile.services.get<RowCapacity>());
-          patterns.add<CountKeys>(*converter, ctx, *profile.services.get<CallFacts>(),
-                                  *profile.services.get<block::OwnerMachine>());
-          patterns.add<Read<IndexedOwners>, Write<IndexedOwners>,
-                       Ordinal<IndexedOwners>, MemberIndex<IndexedOwners>,
-                       Gather<IndexedOwners>, ReserveTicket<IndexedOwners>,
-                       ScatterUnique<IndexedOwners>, FormMemberMap,
-                       ReadOwner<IndexedOwners>, WriteOwner<IndexedOwners>,
-                       ColumnSum<IndexedOwners>, Scan<IndexedOwners>,
-                       Uniform<IndexedOwners>, Welford<IndexedOwners>,
-                       SummaryField<IndexedOwners>, Fold<kir::MemberSum, Add>,
-                       Fold<kir::MemberMaxNum, MaxNum, true>>(
-              *converter, ctx);
-        },
-        true, {{kir::Map::getOperationName().str(),
-                [](Operation *op, const TargetProfile &) {
-                  return !op->hasAttr("kir.member_projection");
-                }}},
-        [](DialectRegistry &registry) {
-          registry.insert<kir::KirDialect, iblock::IblockDialect, arith::ArithDialect,
-                          memref::MemRefDialect, scf::SCFDialect, tensor::TensorDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution ownerMembersPattern;
+  ownerMembersPattern.name = "owner-members";
+  ownerMembersPattern.at = "block@panels";
+  ownerMembersPattern.kind = PatternKind::Conversion;
+  ownerMembersPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        auto *ctx = patterns.getContext();
+        patterns.add<FormProjectedOwner>(*converter, ctx,
+                                         *profile.services.get<RowCapacity>());
+        patterns.add<CountKeys>(*converter, ctx, *profile.services.get<CallFacts>(),
+                                *profile.services.get<block::OwnerMachine>());
+        patterns.add<Read<IndexedOwners>, Write<IndexedOwners>,
+                     Ordinal<IndexedOwners>, MemberIndex<IndexedOwners>,
+                     Gather<IndexedOwners>, ReserveTicket<IndexedOwners>,
+                     ScatterUnique<IndexedOwners>, FormMemberMap,
+                     ReadOwner<IndexedOwners>, WriteOwner<IndexedOwners>,
+                     ColumnSum<IndexedOwners>, Scan<IndexedOwners>,
+                     Uniform<IndexedOwners>, Welford<IndexedOwners>,
+                     SummaryField<IndexedOwners>, Fold<kir::MemberSum, Add>,
+                     Fold<kir::MemberMaxNum, MaxNum, true>>(
+            *converter, ctx);
+      };
+  ownerMembersPattern.dynamicOps =
+      {{kir::Map::getOperationName().str(),
+              [](Operation *op, const TargetProfile &) {
+                return !op->hasAttr("kir.member_projection");
+              }}};
+  ownerMembersPattern.dependentDialects =
+      [](DialectRegistry &registry) {
+        registry.insert<kir::KirDialect, iblock::IblockDialect, arith::ArithDialect,
+                        memref::MemRefDialect, scf::SCFDialect, tensor::TensorDialect>();
+      };
+  unit.patterns.push_back({std::move(ownerMembersPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

@@ -91,14 +91,17 @@ void registerControlPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGa
                                 scf::IfOp::getOperationName().str(),
                                 scf::WhileOp::getOperationName().str()};
   gate.illegalOps.insert(roots.begin(), roots.end());
-  unit.patterns.push_back(
-      {{"control", "weft@realized", compilerinfra::PatternKind::Conversion,
-        std::move(roots),
-        [](RewritePatternSet &patterns, TypeConverter *types,
-           const compilerinfra::TargetProfile &) {
-          patterns.add<For, If, While>(*types, patterns.getContext());
-        }, true, {},
-        [](DialectRegistry &r) { r.insert<WeftHostDialect, scf::SCFDialect>(); }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution controlPattern;
+  controlPattern.name = "control";
+  controlPattern.at = "weft@realized";
+  controlPattern.kind = compilerinfra::PatternKind::Conversion;
+  controlPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *types,
+         const compilerinfra::TargetProfile &) {
+        patterns.add<For, If, While>(*types, patterns.getContext());
+      };
+  controlPattern.dependentDialects =
+      [](DialectRegistry &r) { r.insert<WeftHostDialect, scf::SCFDialect>(); };
+  unit.patterns.push_back({std::move(controlPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

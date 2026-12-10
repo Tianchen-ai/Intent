@@ -404,58 +404,59 @@ struct Fma : OpConversionPattern<vector::FMAOp> {
 
 void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
   gate.illegalDialects.insert(vector::VectorDialect::getDialectNamespace().str());
-  unit.patterns.push_back(
-      {{"short-vector-copy", "mojo@realized", compilerinfra::PatternKind::Rewrite,
-        {MojoForRange::getOperationName().str(), scf::ForOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &p) {
-          if (auto *cpu = p.services.get<intentdsl::cpu::RowMachine>())
-            patterns.add<UnrollShortVectorCopy<MojoForRange>, UnrollShortVectorCopy<scf::ForOp>>(
-                patterns.getContext(), std::min<int64_t>(8, cpu->ownerRegisters / 4));
-        }, true, {},
-        [](DialectRegistry &r) {
-          r.insert<RowMojoDialect, arith::ArithDialect, vector::VectorDialect>();
-        }}, COMPILERINFRA_SOURCE});
-  unit.patterns.push_back(
-      {{"vector-maxnum", "mojo@realized", compilerinfra::PatternKind::Conversion,
-        {arith::MaxNumFOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *types,
-           const compilerinfra::TargetProfile &) {
-          patterns.add<VectorMaxNum>(*types, patterns.getContext());
-        }, true,
-        {{arith::MaxNumFOp::getOperationName().str(),
-          [](Operation *op, const compilerinfra::TargetProfile &) {
-            return !simdMaxNum(op->getResult(0).getType());
-          }}},
-        [](DialectRegistry &r) { r.insert<RowMojoDialect, arith::ArithDialect>(); }},
-       COMPILERINFRA_SOURCE});
-  unit.patterns.push_back(
-      {{"member-vectors", "mojo@realized", compilerinfra::PatternKind::Conversion,
-        {vector::TransferReadOp::getOperationName().str(),
-         vector::TransferWriteOp::getOperationName().str(),
-         vector::GatherOp::getOperationName().str(),
-         vector::BroadcastOp::getOperationName().str(),
-         vector::FromElementsOp::getOperationName().str(),
-         vector::StepOp::getOperationName().str(),
-         vector::CreateMaskOp::getOperationName().str(),
-         vector::ReductionOp::getOperationName().str(),
-         vector::ShuffleOp::getOperationName().str(),
-         vector::ExtractOp::getOperationName().str(),
-         vector::FMAOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const compilerinfra::TargetProfile &profile) {
-          patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
-                       Broadcast, FromElements, Step, Mask, Reduction, Shuffle, Extract,
-                       ExtractCarriedSum, Fma>(
-                           *converter, patterns.getContext());
-          patterns.add<Gather>(*converter, patterns.getContext(),
-                               profile.features.count("avx2") ||
-                                   profile.features.count("avx512f"));
-        }, true, {},
-        [](DialectRegistry &r) {
-          r.insert<RowMojoDialect, arith::ArithDialect, math::MathDialect,
-                   vector::VectorDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution shortVectorCopyPattern;
+  shortVectorCopyPattern.name = "short-vector-copy";
+  shortVectorCopyPattern.at = "mojo@realized";
+  shortVectorCopyPattern.kind = compilerinfra::PatternKind::Rewrite;
+  shortVectorCopyPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &p) {
+        if (auto *cpu = p.services.get<intentdsl::cpu::RowMachine>())
+          patterns.add<UnrollShortVectorCopy<MojoForRange>, UnrollShortVectorCopy<scf::ForOp>>(
+              patterns.getContext(), std::min<int64_t>(8, cpu->ownerRegisters / 4));
+      };
+  shortVectorCopyPattern.dependentDialects =
+      [](DialectRegistry &r) {
+        r.insert<RowMojoDialect, arith::ArithDialect, vector::VectorDialect>();
+      };
+  unit.patterns.push_back({std::move(shortVectorCopyPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution vectorMaxnumPattern;
+  vectorMaxnumPattern.name = "vector-maxnum";
+  vectorMaxnumPattern.at = "mojo@realized";
+  vectorMaxnumPattern.kind = compilerinfra::PatternKind::Conversion;
+  vectorMaxnumPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *types,
+         const compilerinfra::TargetProfile &) {
+        patterns.add<VectorMaxNum>(*types, patterns.getContext());
+      };
+  vectorMaxnumPattern.dynamicOps =
+      {{arith::MaxNumFOp::getOperationName().str(),
+        [](Operation *op, const compilerinfra::TargetProfile &) {
+          return !simdMaxNum(op->getResult(0).getType());
+        }}};
+  vectorMaxnumPattern.dependentDialects =
+      [](DialectRegistry &r) { r.insert<RowMojoDialect, arith::ArithDialect>(); };
+  unit.patterns.push_back({std::move(vectorMaxnumPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution memberVectorsPattern;
+  memberVectorsPattern.name = "member-vectors";
+  memberVectorsPattern.at = "mojo@realized";
+  memberVectorsPattern.kind = compilerinfra::PatternKind::Conversion;
+  memberVectorsPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const compilerinfra::TargetProfile &profile) {
+        patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
+                     Broadcast, FromElements, Step, Mask, Reduction, Shuffle, Extract,
+                     ExtractCarriedSum, Fma>(
+                         *converter, patterns.getContext());
+        patterns.add<Gather>(*converter, patterns.getContext(),
+                             profile.features.count("avx2") ||
+                                 profile.features.count("avx512f"));
+      };
+  memberVectorsPattern.dependentDialects =
+      [](DialectRegistry &r) {
+        r.insert<RowMojoDialect, arith::ArithDialect, math::MathDialect,
+                 vector::VectorDialect>();
+      };
+  unit.patterns.push_back({std::move(memberVectorsPattern), COMPILERINFRA_SOURCE});
 }
 
 } // namespace CI_UNIT_NAMESPACE

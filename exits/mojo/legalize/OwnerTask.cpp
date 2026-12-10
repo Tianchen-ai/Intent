@@ -983,16 +983,20 @@ void registerOwnerTaskPatterns(Unit &unit, DialectGate &gate) {
   gate.illegalOps.insert("cpu.owner_task");
   gate.illegalOps.insert("cpu.join");
   registerOwnerMemberPatterns(unit, gate);
-  unit.patterns.push_back(
-      {{"owner-task", "mojo@realized", PatternKind::Rewrite,
-        {"cpu.owner_task", "cpu.join"},
-        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
-          patterns.add<RealizeOwnerTask>(patterns.getContext(), profile);
-          patterns.add<intentdsl::cpu::JoinSynchronousTask>(patterns.getContext());
-        }, true, {},
-        [](DialectRegistry &r) {
-          r.insert<intentdsl::rowmojo::RowMojoDialect, arith::ArithDialect,
-                   math::MathDialect, scf::SCFDialect>();
-        }}, COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution ownerTaskPattern;
+  ownerTaskPattern.name = "owner-task";
+  ownerTaskPattern.at = "mojo@realized";
+  ownerTaskPattern.kind = PatternKind::Rewrite;
+  ownerTaskPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
+        patterns.add<RealizeOwnerTask>(patterns.getContext(), profile);
+        patterns.add<intentdsl::cpu::JoinSynchronousTask>(patterns.getContext());
+      };
+  ownerTaskPattern.dependentDialects =
+      [](DialectRegistry &r) {
+        r.insert<intentdsl::rowmojo::RowMojoDialect, arith::ArithDialect,
+                 math::MathDialect, scf::SCFDialect>();
+      };
+  unit.patterns.push_back({std::move(ownerTaskPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

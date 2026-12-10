@@ -141,15 +141,17 @@ struct RectangularRowRead : OpRewritePattern<iblock::TileRead> {
 
 void registerMatrixTransferPatterns(compilerinfra::Unit &unit) {
   using namespace compilerinfra;
-  unit.patterns.push_back(
-      {{"matrix-row-transfer", "block@normalized", PatternKind::Rewrite,
-        {iblock::TileRead::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
-          auto caps = p.services.get<MatrixTarget>();
-          if (caps && caps->globalTransfer == Transfer::Rectangular)
-            patterns.add<RectangularRowRead>(patterns.getContext());
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution matrixRowTransferPattern;
+  matrixRowTransferPattern.name = "matrix-row-transfer";
+  matrixRowTransferPattern.at = "block@normalized";
+  matrixRowTransferPattern.kind = PatternKind::Rewrite;
+  matrixRowTransferPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
+        auto caps = p.services.get<MatrixTarget>();
+        if (caps && caps->globalTransfer == Transfer::Rectangular)
+          patterns.add<RectangularRowRead>(patterns.getContext());
+      };
+  unit.patterns.push_back({std::move(matrixRowTransferPattern), COMPILERINFRA_SOURCE});
 }
 
 bool matrixDescriptorLayout(Value view, func::FuncOp fn,

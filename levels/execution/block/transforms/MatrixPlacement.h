@@ -74,20 +74,23 @@ void registerMatrixPlacement(compilerinfra::Unit &unit, StringRef name,
                              MatrixPredicate accepts = nullptr,
                              unsigned benefit = 1) {
   using namespace compilerinfra;
-  unit.patterns.push_back(
-      {{name.str(), "block@normalized", PatternKind::Rewrite,
-        {Op::getOperationName().str()},
-        [=](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
-          auto *caps = p.services.get<MatrixTarget>();
-          if (caps && caps->globalTransfer != MatrixTarget::GlobalTransfer::None)
-            patterns.add<PlaceMatrix<Op>>(patterns.getContext(), *caps, lower,
-                                           accepts, benefit);
-        }, true, {},
-        [](DialectRegistry &registry) {
-          registry.insert<iblock::IblockDialect, arith::ArithDialect,
-                          scf::SCFDialect, math::MathDialect>();
-        }},
-       source});
+  compilerinfra::PatternContribution placementPattern;
+  placementPattern.name = name.str();
+  placementPattern.at = "block@normalized";
+  placementPattern.kind = PatternKind::Rewrite;
+  placementPattern.populate =
+      [=](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
+        auto *caps = p.services.get<MatrixTarget>();
+        if (caps && caps->globalTransfer != MatrixTarget::GlobalTransfer::None)
+          patterns.add<PlaceMatrix<Op>>(patterns.getContext(), *caps, lower,
+                                         accepts, benefit);
+      };
+  placementPattern.dependentDialects =
+      [](DialectRegistry &registry) {
+        registry.insert<iblock::IblockDialect, arith::ArithDialect,
+                        scf::SCFDialect, math::MathDialect>();
+      };
+  unit.patterns.push_back({std::move(placementPattern), source});
 }
 
 void registerRecordProducts(compilerinfra::Unit &);

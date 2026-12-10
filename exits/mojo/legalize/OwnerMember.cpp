@@ -300,16 +300,20 @@ void registerOwnerMemberPatterns(Unit &unit, DialectGate &gate) {
       "cpu.lane_sum", "cpu.local_buffer", "cpu.all_finite", "memref.alloca",
       scf::ExecuteRegionOp::getOperationName().str()};
   gate.illegalOps.insert(memberRoots.begin(), memberRoots.end());
-  unit.patterns.push_back(
-      {{"owner-member", "mojo@realized", PatternKind::Rewrite, std::move(memberRoots),
-        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &) {
-          auto *ctx = patterns.getContext();
-          for (auto name : {"cpu.slice_read", "cpu.slice_write", "cpu.lane_splat",
-                            "cpu.lane_vector", "cpu.lane_sum"})
-            patterns.add<OwnerMember>(ctx, name);
-          patterns.add<OwnerStackBuffer>(ctx, "cpu.local_buffer");
-          patterns.add<OwnerStackBuffer>(ctx, "memref.alloca");
-          patterns.add<OwnerFinite, OwnerRegion>(ctx);
-        }, true, {}, {}}, COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution ownerMemberPattern;
+  ownerMemberPattern.name = "owner-member";
+  ownerMemberPattern.at = "mojo@realized";
+  ownerMemberPattern.kind = PatternKind::Rewrite;
+  ownerMemberPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &) {
+        auto *ctx = patterns.getContext();
+        for (auto name : {"cpu.slice_read", "cpu.slice_write", "cpu.lane_splat",
+                          "cpu.lane_vector", "cpu.lane_sum"})
+          patterns.add<OwnerMember>(ctx, name);
+        patterns.add<OwnerStackBuffer>(ctx, "cpu.local_buffer");
+        patterns.add<OwnerStackBuffer>(ctx, "memref.alloca");
+        patterns.add<OwnerFinite, OwnerRegion>(ctx);
+      };
+  unit.patterns.push_back({std::move(ownerMemberPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

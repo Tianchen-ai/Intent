@@ -670,24 +670,35 @@ Value emitSignedFloorDiv(OpBuilder &b, Location loc, Value lhs, Value rhs) {
 void localApplyPatterns(Unit &u, DialectGate &gate) {
   std::string periodic = PeriodicScaleOp::getOperationName().str();
   gate.illegalOps.insert(periodic);
+  compilerinfra::PatternContribution localPeriodicScalePattern;
+  localPeriodicScalePattern.name = "local-periodic-scale";
+  localPeriodicScalePattern.at = "bangc@callable";
+  localPeriodicScalePattern.kind = PatternKind::Conversion;
+  localPeriodicScalePattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<NativePeriodicScale>(*converter, patterns.getContext(), profile);
+      };
+  localPeriodicScalePattern.dependentDialects =
+      [](DialectRegistry &r) {
+        r.insert<BangcSrcDialect, arith::ArithDialect>();
+      };
+  u.patterns.push_back({std::move(localPeriodicScalePattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution localPeriodicScaleScalarPattern;
+  localPeriodicScaleScalarPattern.name = "local-periodic-scale-scalar";
+  localPeriodicScaleScalarPattern.at = "bangc@callable";
+  localPeriodicScaleScalarPattern.kind = PatternKind::Conversion;
+  localPeriodicScaleScalarPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &) {
+        patterns.add<ScalarPeriodicScale>(*converter, patterns.getContext());
+      };
+  localPeriodicScaleScalarPattern.dependentDialects =
+      [](DialectRegistry &r) {
+        r.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
+      };
   u.patterns.push_back(
-      {{"local-periodic-scale", "bangc@callable", PatternKind::Conversion,
-        {periodic}, [](RewritePatternSet &patterns, TypeConverter *converter,
-                       const TargetProfile &profile) {
-          patterns.add<NativePeriodicScale>(*converter, patterns.getContext(), profile);
-        }, true, {}, [](DialectRegistry &r) {
-          r.insert<BangcSrcDialect, arith::ArithDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"local-periodic-scale-scalar", "bangc@callable", PatternKind::Conversion,
-        {periodic}, [](RewritePatternSet &patterns, TypeConverter *converter,
-                       const TargetProfile &) {
-          patterns.add<ScalarPeriodicScale>(*converter, patterns.getContext());
-        }, true, {}, [](DialectRegistry &r) {
-          r.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+      {std::move(localPeriodicScaleScalarPattern), COMPILERINFRA_SOURCE});
   const auto root = LocalApplyOp::getOperationName().str();
   gate.illegalOps.insert(root);
   const auto floorDiv = arith::FloorDivSIOp::getOperationName().str();
@@ -697,134 +708,157 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
   // CNCC 4.7.2/mtp_372 accepts __bang_rsqrt for NRAM vectors, but
   // its scalar <math.h> declares sqrtf and has no rsqrtf. ScalarMath's
   // rsqrt expands to 1.0f / sqrtf(x).
-  u.patterns.push_back(
-      {{"local-ieee-minimum", "bangc@callable", PatternKind::Conversion,
-        {root, arith::MinimumFOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<LocalMinimum>(*converter, patterns.getContext(), profile);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"scalar-rsqrt", "bangc@callable", PatternKind::Conversion, {rsqrt},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &) {
-          patterns.add<ScalarRsqrt>(*converter, patterns.getContext());
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<math::MathDialect, BangcSrcDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"scalar-floor-div", "bangc@callable", PatternKind::Conversion, {floorDiv},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &) {
-          patterns.add<ScalarFloorDiv>(*converter, patterns.getContext());
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<arith::ArithDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"local-elementwise", "bangc@callable", PatternKind::Conversion, {root},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<LocalElementwise>(*converter, patterns.getContext(), profile);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"local-interval-select", "bangc@callable", PatternKind::Conversion,
-        {root, arith::SelectOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &) {
-          patterns.add<LocalIntervalSelect>(*converter, patterns.getContext(), 2);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"local-panel-cast", "bangc@callable", PatternKind::Conversion,
-        {root, arith::ExtFOp::getOperationName().str(),
-         arith::TruncFOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<LocalExactHalfCast, LocalPanelCast<arith::ExtFOp>,
-                       LocalPanelCast<arith::TruncFOp>>(
-              *converter, patterns.getContext(), profile);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"local-strip-div", "bangc@callable", PatternKind::Conversion,
-        {root, arith::DivFOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<LocalDivision>(*converter, patterns.getContext(), profile);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"local-exp", "bangc@callable", PatternKind::Conversion,
-        {root, math::ExpOp::getOperationName().str(),
-         math::Exp2Op::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<LocalExp<math::ExpOp>, LocalExp<math::Exp2Op>>(
-              *converter, patterns.getContext(), profile);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"local-log", "bangc@callable", PatternKind::Conversion,
-        {root, math::LogOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<LocalLog>(*converter, patterns.getContext(), profile);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, math::MathDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"local-intrinsics", "bangc@callable", PatternKind::Conversion,
-        {root, arith::ShRSIOp::getOperationName().str(),
-         arith::AndIOp::getOperationName().str(),
-         arith::SubIOp::getOperationName().str(),
-         arith::AddIOp::getOperationName().str(),
-         arith::AddFOp::getOperationName().str(),
-         arith::SubFOp::getOperationName().str(),
-         arith::MulFOp::getOperationName().str(),
-         arith::SIToFPOp::getOperationName().str(),
-         arith::TruncFOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &) {
-          patterns.add<LocalScalarIntrinsic<arith::ShRSIOp>,
-                       LocalScalarIntrinsic<arith::AndIOp>,
-                       LocalScalarIntrinsic<arith::SubIOp>,
-                       LocalI32Add,
-                       LocalFloatBinary<arith::AddFOp>,
-                       LocalFloatBinary<arith::SubFOp>,
-                       LocalFloatBinary<arith::MulFOp>,
-                       LocalCastIntrinsic<arith::SIToFPOp>,
-                       LocalCastIntrinsic<arith::TruncFOp>>(
-              *converter, patterns.getContext(), 2);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution localIeeeMinimumPattern;
+  localIeeeMinimumPattern.name = "local-ieee-minimum";
+  localIeeeMinimumPattern.at = "bangc@callable";
+  localIeeeMinimumPattern.kind = PatternKind::Conversion;
+  localIeeeMinimumPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<LocalMinimum>(*converter, patterns.getContext(), profile);
+      };
+  localIeeeMinimumPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect>();
+      };
+  u.patterns.push_back({std::move(localIeeeMinimumPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution scalarRsqrtPattern;
+  scalarRsqrtPattern.name = "scalar-rsqrt";
+  scalarRsqrtPattern.at = "bangc@callable";
+  scalarRsqrtPattern.kind = PatternKind::Conversion;
+  scalarRsqrtPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &) {
+        patterns.add<ScalarRsqrt>(*converter, patterns.getContext());
+      };
+  scalarRsqrtPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<math::MathDialect, BangcSrcDialect>();
+      };
+  u.patterns.push_back({std::move(scalarRsqrtPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution scalarFloorDivPattern;
+  scalarFloorDivPattern.name = "scalar-floor-div";
+  scalarFloorDivPattern.at = "bangc@callable";
+  scalarFloorDivPattern.kind = PatternKind::Conversion;
+  scalarFloorDivPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &) {
+        patterns.add<ScalarFloorDiv>(*converter, patterns.getContext());
+      };
+  scalarFloorDivPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<arith::ArithDialect>();
+      };
+  u.patterns.push_back({std::move(scalarFloorDivPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution localElementwisePattern;
+  localElementwisePattern.name = "local-elementwise";
+  localElementwisePattern.at = "bangc@callable";
+  localElementwisePattern.kind = PatternKind::Conversion;
+  localElementwisePattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<LocalElementwise>(*converter, patterns.getContext(), profile);
+      };
+  localElementwisePattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
+      };
+  u.patterns.push_back({std::move(localElementwisePattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution localIntervalSelectPattern;
+  localIntervalSelectPattern.name = "local-interval-select";
+  localIntervalSelectPattern.at = "bangc@callable";
+  localIntervalSelectPattern.kind = PatternKind::Conversion;
+  localIntervalSelectPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &) {
+        patterns.add<LocalIntervalSelect>(*converter, patterns.getContext(), 2);
+      };
+  localIntervalSelectPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
+      };
+  u.patterns.push_back({std::move(localIntervalSelectPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution localPanelCastPattern;
+  localPanelCastPattern.name = "local-panel-cast";
+  localPanelCastPattern.at = "bangc@callable";
+  localPanelCastPattern.kind = PatternKind::Conversion;
+  localPanelCastPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<LocalExactHalfCast, LocalPanelCast<arith::ExtFOp>,
+                     LocalPanelCast<arith::TruncFOp>>(
+            *converter, patterns.getContext(), profile);
+      };
+  localPanelCastPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect>();
+      };
+  u.patterns.push_back({std::move(localPanelCastPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution localStripDivPattern;
+  localStripDivPattern.name = "local-strip-div";
+  localStripDivPattern.at = "bangc@callable";
+  localStripDivPattern.kind = PatternKind::Conversion;
+  localStripDivPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<LocalDivision>(*converter, patterns.getContext(), profile);
+      };
+  localStripDivPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect>();
+      };
+  u.patterns.push_back({std::move(localStripDivPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution localExpPattern;
+  localExpPattern.name = "local-exp";
+  localExpPattern.at = "bangc@callable";
+  localExpPattern.kind = PatternKind::Conversion;
+  localExpPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<LocalExp<math::ExpOp>, LocalExp<math::Exp2Op>>(
+            *converter, patterns.getContext(), profile);
+      };
+  localExpPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect>();
+      };
+  u.patterns.push_back({std::move(localExpPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution localLogPattern;
+  localLogPattern.name = "local-log";
+  localLogPattern.at = "bangc@callable";
+  localLogPattern.kind = PatternKind::Conversion;
+  localLogPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<LocalLog>(*converter, patterns.getContext(), profile);
+      };
+  localLogPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, math::MathDialect>();
+      };
+  u.patterns.push_back({std::move(localLogPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution localIntrinsicsPattern;
+  localIntrinsicsPattern.name = "local-intrinsics";
+  localIntrinsicsPattern.at = "bangc@callable";
+  localIntrinsicsPattern.kind = PatternKind::Conversion;
+  localIntrinsicsPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &) {
+        patterns.add<LocalScalarIntrinsic<arith::ShRSIOp>,
+                     LocalScalarIntrinsic<arith::AndIOp>,
+                     LocalScalarIntrinsic<arith::SubIOp>,
+                     LocalI32Add,
+                     LocalFloatBinary<arith::AddFOp>,
+                     LocalFloatBinary<arith::SubFOp>,
+                     LocalFloatBinary<arith::MulFOp>,
+                     LocalCastIntrinsic<arith::SIToFPOp>,
+                     LocalCastIntrinsic<arith::TruncFOp>>(
+            *converter, patterns.getContext(), 2);
+      };
+  localIntrinsicsPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect>();
+      };
+  u.patterns.push_back({std::move(localIntrinsicsPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

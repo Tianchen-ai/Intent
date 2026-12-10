@@ -103,16 +103,21 @@ void registerMemoryPatterns(Unit &unit, DialectGate &gate) {
       memref::DimOp::getOperationName().str(), "cpu.owner_atomic",
       arith::SIToFPOp::getOperationName().str(), arith::FPToSIOp::getOperationName().str()};
   gate.illegalOps.insert(roots.begin(), roots.end());
+  compilerinfra::PatternContribution scalarAccessAndConversionPattern;
+  scalarAccessAndConversionPattern.name = "scalar-access-and-conversion";
+  scalarAccessAndConversionPattern.at = "mojo@realized";
+  scalarAccessAndConversionPattern.kind = PatternKind::Conversion;
+  scalarAccessAndConversionPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *types, const TargetProfile &) {
+        patterns.add<ScalarAccess<memref::LoadOp>, ScalarAccess<memref::StoreOp>,
+                     StaticDim, AtomicAccess, ScalarCast<arith::SIToFPOp>,
+                     ScalarCast<arith::FPToSIOp>>(*types, patterns.getContext());
+      };
+  scalarAccessAndConversionPattern.dependentDialects =
+      [](DialectRegistry &r) {
+        r.insert<RowMojoDialect, arith::ArithDialect, memref::MemRefDialect>();
+      };
   unit.patterns.push_back(
-      {{"scalar-access-and-conversion", "mojo@realized", PatternKind::Conversion,
-        std::move(roots),
-        [](RewritePatternSet &patterns, TypeConverter *types, const TargetProfile &) {
-          patterns.add<ScalarAccess<memref::LoadOp>, ScalarAccess<memref::StoreOp>,
-                       StaticDim, AtomicAccess, ScalarCast<arith::SIToFPOp>,
-                       ScalarCast<arith::FPToSIOp>>(*types, patterns.getContext());
-        }, true, {},
-        [](DialectRegistry &r) {
-          r.insert<RowMojoDialect, arith::ArithDialect, memref::MemRefDialect>();
-        }}, COMPILERINFRA_SOURCE});
+      {std::move(scalarAccessAndConversionPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

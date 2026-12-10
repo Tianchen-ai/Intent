@@ -242,27 +242,35 @@ void panelContractPatterns(Unit &u, DialectGate &gate) {
   std::string intRoot = Int8PanelContractOp::getOperationName().str();
   gate.illegalOps.insert(root);
   gate.illegalOps.insert(intRoot);
-  u.patterns.push_back(
-      {{"panel-matrix-unit", "bangc@callable", PatternKind::Conversion, {root, intRoot},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<WramPanelContract>(*converter, patterns.getContext(), profile);
-          patterns.add<WramInt8Product>(*converter, patterns.getContext(), profile);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"panel-scalar-product", "bangc@callable", PatternKind::Conversion, {root, intRoot},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<IeeePanelContract>(*converter, patterns.getContext(), profile);
-          patterns.add<ScalarPanelContract, ScalarInt8Product>(*converter, patterns.getContext());
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution panelMatrixUnitPattern;
+  panelMatrixUnitPattern.name = "panel-matrix-unit";
+  panelMatrixUnitPattern.at = "bangc@callable";
+  panelMatrixUnitPattern.kind = PatternKind::Conversion;
+  panelMatrixUnitPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<WramPanelContract>(*converter, patterns.getContext(), profile);
+        patterns.add<WramInt8Product>(*converter, patterns.getContext(), profile);
+      };
+  panelMatrixUnitPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect>();
+      };
+  u.patterns.push_back({std::move(panelMatrixUnitPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution panelScalarProductPattern;
+  panelScalarProductPattern.name = "panel-scalar-product";
+  panelScalarProductPattern.at = "bangc@callable";
+  panelScalarProductPattern.kind = PatternKind::Conversion;
+  panelScalarProductPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<IeeePanelContract>(*converter, patterns.getContext(), profile);
+        patterns.add<ScalarPanelContract, ScalarInt8Product>(*converter, patterns.getContext());
+      };
+  panelScalarProductPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
+      };
+  u.patterns.push_back({std::move(panelScalarProductPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

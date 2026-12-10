@@ -499,19 +499,23 @@ void registerGroupedWeights(compilerinfra::Unit &unit) {
   registerMatrixPlacement<iblock::MatrixQuantContract>(
       unit, "fused-grouped-weight-product", placeGroupedWeights,
       COMPILERINFRA_SOURCE, fusedGroupedWeights);
+  compilerinfra::PatternContribution splitGroupedWeightProductPattern;
+  splitGroupedWeightProductPattern.name = "split-grouped-weight-product";
+  splitGroupedWeightProductPattern.at = "block@normalized";
+  splitGroupedWeightProductPattern.kind = PatternKind::Rewrite;
+  splitGroupedWeightProductPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
+        auto *caps = p.services.get<MatrixTarget>();
+        if (caps && caps->supportsSplitGroupedRhs &&
+            caps->globalTransfer != MatrixTarget::GlobalTransfer::None)
+          patterns.add<SplitGroupedWeights>(patterns.getContext(), *caps);
+      };
+  splitGroupedWeightProductPattern.dependentDialects =
+      [](DialectRegistry &registry) {
+        registry.insert<iblock::IblockDialect, arith::ArithDialect,
+                        scf::SCFDialect>();
+      };
   unit.patterns.push_back(
-      {{"split-grouped-weight-product", "block@normalized", PatternKind::Rewrite,
-        {iblock::MatrixDomain::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
-          auto *caps = p.services.get<MatrixTarget>();
-          if (caps && caps->supportsSplitGroupedRhs &&
-              caps->globalTransfer != MatrixTarget::GlobalTransfer::None)
-            patterns.add<SplitGroupedWeights>(patterns.getContext(), *caps);
-        }, true, {},
-        [](DialectRegistry &registry) {
-          registry.insert<iblock::IblockDialect, arith::ArithDialect,
-                          scf::SCFDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+      {std::move(splitGroupedWeightProductPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace intentdsl::block

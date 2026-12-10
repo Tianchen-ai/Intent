@@ -216,15 +216,20 @@ template <typename... Patterns>
 void contribute(Unit &unit, DialectGate &gate, const char *name,
                 std::vector<std::string> roots) {
   gate.illegalOps.insert(roots.begin(), roots.end());
-  unit.patterns.push_back(
-      {{name, "bangc@callable", PatternKind::Conversion, std::move(roots),
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &) {
-          patterns.add<Patterns...>(*converter, patterns.getContext());
-        }, true, {}, [](DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, dsa::SupplyDialect, arith::ArithDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution ownerAccessPattern;
+  ownerAccessPattern.name = name;
+  ownerAccessPattern.at = "bangc@callable";
+  ownerAccessPattern.kind = PatternKind::Conversion;
+  ownerAccessPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &) {
+        patterns.add<Patterns...>(*converter, patterns.getContext());
+      };
+  ownerAccessPattern.dependentDialects =
+      [](DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, dsa::SupplyDialect, arith::ArithDialect>();
+      };
+  unit.patterns.push_back({std::move(ownerAccessPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace
 
@@ -244,14 +249,20 @@ void scalarOwnerPatterns(Unit &unit, DialectGate &gate) {
   gate.dynamicOps.emplace(cmp, [](Operation *op, const TargetProfile &) {
     return !requiresWordCompare(cast<arith::CmpIOp>(op));
   });
+  compilerinfra::PatternContribution ownerCompareExternalWordsPattern;
+  ownerCompareExternalWordsPattern.name = "owner-compare-external-words";
+  ownerCompareExternalWordsPattern.at = "bangc@callable";
+  ownerCompareExternalWordsPattern.kind = PatternKind::Conversion;
+  ownerCompareExternalWordsPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &) {
+        patterns.add<CompareExternalWords>(*converter, patterns.getContext());
+      };
+  ownerCompareExternalWordsPattern.dependentDialects =
+      [](DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect>();
+      };
   unit.patterns.push_back(
-      {{"owner-compare-external-words", "bangc@callable", PatternKind::Conversion,
-        {cmp}, [](RewritePatternSet &patterns, TypeConverter *converter,
-                  const TargetProfile &) {
-          patterns.add<CompareExternalWords>(*converter, patterns.getContext());
-        }, true, {}, [](DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+      {std::move(ownerCompareExternalWordsPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

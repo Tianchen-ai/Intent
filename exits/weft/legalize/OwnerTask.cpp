@@ -1156,15 +1156,19 @@ struct RealizeOwnerTask : RewritePattern {
 void registerOwnerTaskPatterns(Unit &unit, DialectGate &gate) {
   gate.illegalOps.insert("cpu.owner_task");
   gate.illegalOps.insert("cpu.join");
-  unit.patterns.push_back(
-      {{"owner-task", "weft@realized", PatternKind::Rewrite,
-        {"cpu.owner_task", "cpu.join"},
-        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
-          patterns.add<RealizeOwnerTask>(patterns.getContext(), profile);
-          patterns.add<intentdsl::cpu::JoinSynchronousTask>(patterns.getContext());
-        }, true, {},
-        [](DialectRegistry &r) {
-          r.insert<intentdsl::wefthost::WeftHostDialect, arith::ArithDialect>();
-        }}, COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution ownerTaskPattern;
+  ownerTaskPattern.name = "owner-task";
+  ownerTaskPattern.at = "weft@realized";
+  ownerTaskPattern.kind = PatternKind::Rewrite;
+  ownerTaskPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
+        patterns.add<RealizeOwnerTask>(patterns.getContext(), profile);
+        patterns.add<intentdsl::cpu::JoinSynchronousTask>(patterns.getContext());
+      };
+  ownerTaskPattern.dependentDialects =
+      [](DialectRegistry &r) {
+        r.insert<intentdsl::wefthost::WeftHostDialect, arith::ArithDialect>();
+      };
+  unit.patterns.push_back({std::move(ownerTaskPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

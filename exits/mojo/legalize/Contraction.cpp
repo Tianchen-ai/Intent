@@ -543,30 +543,36 @@ struct BrgemmValuePanel : OpRewritePattern<vector::ContractionOp> {
 } // namespace
 
 void registerContractionPatterns(Unit &unit) {
+  compilerinfra::PatternContribution privateStackTransferPattern;
+  privateStackTransferPattern.name = "private-stack-transfer";
+  privateStackTransferPattern.at = "mojo@realized";
+  privateStackTransferPattern.kind = PatternKind::Rewrite;
+  privateStackTransferPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &) {
+        auto *ctx = patterns.getContext();
+        patterns.add<StackTransferWrite, StackTransferRead>(ctx);
+        patterns.add<StackLoad>(ctx, "cpu.buffer_load");
+        patterns.add<StackLoad>(ctx, "memref.load");
+        patterns.add<StackStore>(ctx, "cpu.buffer_store");
+        patterns.add<StackStore>(ctx, "memref.store");
+      };
+  privateStackTransferPattern.dependentDialects =
+      [](DialectRegistry &r) { r.insert<RowMojoDialect, vector::VectorDialect>(); };
   unit.patterns.push_back(
-      {{"private-stack-transfer", "mojo@realized", PatternKind::Rewrite,
-        {vector::TransferWriteOp::getOperationName().str(),
-         vector::TransferReadOp::getOperationName().str(), "cpu.buffer_load", "cpu.buffer_store",
-         "memref.load", "memref.store"},
-        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &) {
-          auto *ctx = patterns.getContext();
-          patterns.add<StackTransferWrite, StackTransferRead>(ctx);
-          patterns.add<StackLoad>(ctx, "cpu.buffer_load");
-          patterns.add<StackLoad>(ctx, "memref.load");
-          patterns.add<StackStore>(ctx, "cpu.buffer_store");
-          patterns.add<StackStore>(ctx, "memref.store");
-        }, true, {},
-        [](DialectRegistry &r) { r.insert<RowMojoDialect, vector::VectorDialect>(); }},
-       COMPILERINFRA_SOURCE});
-  unit.patterns.push_back(
-      {{"score-panel-brgemm", "mojo@realized", PatternKind::Rewrite,
-        {vector::ContractionOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
-          patterns.add<BrgemmScorePanel, BrgemmValuePanel>(patterns.getContext(), profile);
-          patterns.add<FoldGemm>(patterns.getContext());
-        }, true, {},
-        [](DialectRegistry &r) {
-          r.insert<RowMojoDialect, arith::ArithDialect, vector::VectorDialect>();
-        }}, COMPILERINFRA_SOURCE});
+      {std::move(privateStackTransferPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution scorePanelBrgemmPattern;
+  scorePanelBrgemmPattern.name = "score-panel-brgemm";
+  scorePanelBrgemmPattern.at = "mojo@realized";
+  scorePanelBrgemmPattern.kind = PatternKind::Rewrite;
+  scorePanelBrgemmPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
+        patterns.add<BrgemmScorePanel, BrgemmValuePanel>(patterns.getContext(), profile);
+        patterns.add<FoldGemm>(patterns.getContext());
+      };
+  scorePanelBrgemmPattern.dependentDialects =
+      [](DialectRegistry &r) {
+        r.insert<RowMojoDialect, arith::ArithDialect, vector::VectorDialect>();
+      };
+  unit.patterns.push_back({std::move(scorePanelBrgemmPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

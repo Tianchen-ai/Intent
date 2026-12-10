@@ -1331,70 +1331,75 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
       memref::LoadOp::getOperationName().str(), memref::StoreOp::getOperationName().str(),
       "cpu.owner_atomic"};
   gate.illegalOps.insert(memory.begin(), memory.end());
-  unit.patterns.push_back(
-      {{"scalar-memory", "weft@realized", compilerinfra::PatternKind::Rewrite,
-        std::move(memory),
-        [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &) {
-          patterns.add<ScalarAccess<memref::LoadOp>, ScalarAccess<memref::StoreOp>,
-                       ScalarAtomic>(patterns.getContext());
-        }, true, {},
-        [](DialectRegistry &r) { r.insert<WeftHostDialect, memref::MemRefDialect>(); }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution scalarMemoryPattern;
+  scalarMemoryPattern.name = "scalar-memory";
+  scalarMemoryPattern.at = "weft@realized";
+  scalarMemoryPattern.kind = compilerinfra::PatternKind::Rewrite;
+  scalarMemoryPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &) {
+        patterns.add<ScalarAccess<memref::LoadOp>, ScalarAccess<memref::StoreOp>,
+                     ScalarAtomic>(patterns.getContext());
+      };
+  scalarMemoryPattern.dependentDialects =
+      [](DialectRegistry &r) { r.insert<WeftHostDialect, memref::MemRefDialect>(); };
+  unit.patterns.push_back({std::move(scalarMemoryPattern), COMPILERINFRA_SOURCE});
   gate.dynamicOps.emplace(TaskSliceOp::getOperationName().str(),
                           [](Operation *op, const compilerinfra::TargetProfile &) {
                             return !op->hasAttr("weft_host.in_bounds");
                           });
-  unit.patterns.push_back(
-      {{"proven-slice-bounds", "weft@realized", compilerinfra::PatternKind::Conversion,
-        {TaskSliceOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *types,
-           const compilerinfra::TargetProfile &) {
-          patterns.add<AssumeSliceBounds>(*types, patterns.getContext());
-        }, true, {},
-        [](DialectRegistry &r) { r.insert<WeftHostDialect>(); }}, COMPILERINFRA_SOURCE});
-  for (bool brgemm : {true, false})
-    unit.patterns.push_back(
-        {{brgemm ? "value-contraction-brgemm" : "value-contraction-vector",
-          "weft@realized", compilerinfra::PatternKind::Rewrite,
-          {vector::ContractionOp::getOperationName().str()},
-          [brgemm](RewritePatternSet &patterns, TypeConverter *,
-                   const compilerinfra::TargetProfile &profile) {
-            patterns.add<InWeftProgram<vector::ContractionOp, ValueContraction>>(
-                patterns.getContext(), profile, brgemm);
-          }, true, {},
-          [](DialectRegistry &r) { r.insert<WeftHostDialect, vector::VectorDialect>(); }},
-         COMPILERINFRA_SOURCE});
-  unit.patterns.push_back(
-      {{"member-vectors", "weft@realized", compilerinfra::PatternKind::Rewrite,
-        {vector::TransferReadOp::getOperationName().str(),
-         vector::TransferWriteOp::getOperationName().str(),
-         vector::GatherOp::getOperationName().str(),
-         vector::BroadcastOp::getOperationName().str(),
-         vector::StepOp::getOperationName().str(),
-         vector::CreateMaskOp::getOperationName().str(),
-         vector::ReductionOp::getOperationName().str(),
-         vector::ShuffleOp::getOperationName().str(),
-         vector::ExtractOp::getOperationName().str(),
-         UnrealizedConversionCastOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &profile) {
-          patterns.add<
-              InWeftProgram<vector::TransferReadOp, Transfer<vector::TransferReadOp>>,
-              InWeftProgram<vector::TransferWriteOp, Transfer<vector::TransferWriteOp>>,
-              InWeftProgram<vector::BroadcastOp, Broadcast>,
-              InWeftProgram<vector::StepOp, Step>,
-              InWeftProgram<vector::CreateMaskOp, Mask>,
-              InWeftProgram<vector::ReductionOp, Reduction>,
-              InWeftProgram<vector::ShuffleOp, MemberShift>,
-              InWeftProgram<vector::ShuffleOp, ExchangeLaneBit>,
-              InWeftProgram<vector::ShuffleOp, PanelShuffle>,
-              InWeftProgram<vector::ExtractOp, MemberExtract>,
-              InWeftProgram<UnrealizedConversionCastOp, Reconcile>>(
-                  patterns.getContext());
-          patterns.add<InWeftProgram<vector::GatherOp, Gather>>(
-              patterns.getContext(), profile.features.count("avx2") ||
-                                         profile.features.count("avx512f"));
-        }, true, {},
-        [](DialectRegistry &r) { r.insert<WeftHostDialect, vector::VectorDialect>(); }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution provenSliceBoundsPattern;
+  provenSliceBoundsPattern.name = "proven-slice-bounds";
+  provenSliceBoundsPattern.at = "weft@realized";
+  provenSliceBoundsPattern.kind = compilerinfra::PatternKind::Conversion;
+  provenSliceBoundsPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *types,
+         const compilerinfra::TargetProfile &) {
+        patterns.add<AssumeSliceBounds>(*types, patterns.getContext());
+      };
+  provenSliceBoundsPattern.dependentDialects =
+      [](DialectRegistry &r) { r.insert<WeftHostDialect>(); };
+  unit.patterns.push_back({std::move(provenSliceBoundsPattern), COMPILERINFRA_SOURCE});
+  for (bool brgemm : {true, false}) {
+    compilerinfra::PatternContribution valueContractionPattern;
+    valueContractionPattern.name =
+        brgemm ? "value-contraction-brgemm" : "value-contraction-vector";
+    valueContractionPattern.at = "weft@realized";
+    valueContractionPattern.kind = compilerinfra::PatternKind::Rewrite;
+    valueContractionPattern.populate =
+        [brgemm](RewritePatternSet &patterns, TypeConverter *,
+                 const compilerinfra::TargetProfile &profile) {
+          patterns.add<InWeftProgram<vector::ContractionOp, ValueContraction>>(
+              patterns.getContext(), profile, brgemm);
+        };
+    valueContractionPattern.dependentDialects =
+        [](DialectRegistry &r) { r.insert<WeftHostDialect, vector::VectorDialect>(); };
+    unit.patterns.push_back({std::move(valueContractionPattern), COMPILERINFRA_SOURCE});
+  }
+  compilerinfra::PatternContribution memberVectorsPattern;
+  memberVectorsPattern.name = "member-vectors";
+  memberVectorsPattern.at = "weft@realized";
+  memberVectorsPattern.kind = compilerinfra::PatternKind::Rewrite;
+  memberVectorsPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &profile) {
+        patterns.add<
+            InWeftProgram<vector::TransferReadOp, Transfer<vector::TransferReadOp>>,
+            InWeftProgram<vector::TransferWriteOp, Transfer<vector::TransferWriteOp>>,
+            InWeftProgram<vector::BroadcastOp, Broadcast>,
+            InWeftProgram<vector::StepOp, Step>,
+            InWeftProgram<vector::CreateMaskOp, Mask>,
+            InWeftProgram<vector::ReductionOp, Reduction>,
+            InWeftProgram<vector::ShuffleOp, MemberShift>,
+            InWeftProgram<vector::ShuffleOp, ExchangeLaneBit>,
+            InWeftProgram<vector::ShuffleOp, PanelShuffle>,
+            InWeftProgram<vector::ExtractOp, MemberExtract>,
+            InWeftProgram<UnrealizedConversionCastOp, Reconcile>>(
+                patterns.getContext());
+        patterns.add<InWeftProgram<vector::GatherOp, Gather>>(
+            patterns.getContext(), profile.features.count("avx2") ||
+                                       profile.features.count("avx512f"));
+      };
+  memberVectorsPattern.dependentDialects =
+      [](DialectRegistry &r) { r.insert<WeftHostDialect, vector::VectorDialect>(); };
+  unit.patterns.push_back({std::move(memberVectorsPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

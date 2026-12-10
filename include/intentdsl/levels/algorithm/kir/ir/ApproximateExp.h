@@ -33,16 +33,19 @@ struct ApproximateExp : mlir::OpRewritePattern<mlir::math::ExpOp> {
 };
 
 inline void registerApproximateExp(compilerinfra::Unit &unit, const char *at) {
-  unit.patterns.push_back(
-      {{"approximate-exp", at, compilerinfra::PatternKind::Rewrite,
-        {mlir::math::ExpOp::getOperationName().str()},
-        [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *,
-           const compilerinfra::TargetProfile &) {
-          patterns.add<ApproximateExp>(patterns.getContext());
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<mlir::arith::ArithDialect, mlir::math::MathDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution approximateExpPattern;
+  approximateExpPattern.name = "approximate-exp";
+  approximateExpPattern.at = at;
+  approximateExpPattern.kind = compilerinfra::PatternKind::Rewrite;
+  approximateExpPattern.populate =
+      [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *,
+         const compilerinfra::TargetProfile &) {
+        patterns.add<ApproximateExp>(patterns.getContext());
+      };
+  approximateExpPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<mlir::arith::ArithDialect, mlir::math::MathDialect>();
+      };
+  unit.patterns.push_back({std::move(approximateExpPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace intentdsl::kir

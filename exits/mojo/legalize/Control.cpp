@@ -139,16 +139,18 @@ void registerControlPatterns(compilerinfra::Unit &unit,
   gate.illegalOps.insert(scf::IfOp::getOperationName().str());
   gate.illegalOps.insert(scf::ForOp::getOperationName().str());
   gate.illegalOps.insert(scf::WhileOp::getOperationName().str());
-  unit.patterns.push_back(
-      {{"control", "mojo@realized", compilerinfra::PatternKind::Conversion,
-        {scf::IfOp::getOperationName().str(), scf::ForOp::getOperationName().str(),
-         scf::WhileOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const compilerinfra::TargetProfile &) {
-          patterns.add<Conditional, ForRange, WhileState>(*converter, patterns.getContext());
-        }, true, {},
-        [](DialectRegistry &r) { r.insert<RowMojoDialect, scf::SCFDialect>(); }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution controlPattern;
+  controlPattern.name = "control";
+  controlPattern.at = "mojo@realized";
+  controlPattern.kind = compilerinfra::PatternKind::Conversion;
+  controlPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const compilerinfra::TargetProfile &) {
+        patterns.add<Conditional, ForRange, WhileState>(*converter, patterns.getContext());
+      };
+  controlPattern.dependentDialects =
+      [](DialectRegistry &r) { r.insert<RowMojoDialect, scf::SCFDialect>(); };
+  unit.patterns.push_back({std::move(controlPattern), COMPILERINFRA_SOURCE});
 }
 
 void registerEmptySuitePattern(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
@@ -156,12 +158,16 @@ void registerEmptySuitePattern(compilerinfra::Unit &unit, compilerinfra::Dialect
   gate.dynamicOps.emplace(end, [](Operation *op, const compilerinfra::TargetProfile &) {
     return !isEmptyMojoSuite(op);
   });
-  unit.patterns.push_back(
-      {{"empty-suite", "mojo@callable", compilerinfra::PatternKind::Conversion, {end},
-        [](RewritePatternSet &patterns, TypeConverter *types,
-           const compilerinfra::TargetProfile &) {
-          patterns.add<FillEmptySuite>(*types, patterns.getContext());
-        }, true, {},
-        [](DialectRegistry &r) { r.insert<RowMojoDialect>(); }}, COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution emptySuitePattern;
+  emptySuitePattern.name = "empty-suite";
+  emptySuitePattern.at = "mojo@callable";
+  emptySuitePattern.kind = compilerinfra::PatternKind::Conversion;
+  emptySuitePattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *types,
+         const compilerinfra::TargetProfile &) {
+        patterns.add<FillEmptySuite>(*types, patterns.getContext());
+      };
+  emptySuitePattern.dependentDialects = [](DialectRegistry &r) { r.insert<RowMojoDialect>(); };
+  unit.patterns.push_back({std::move(emptySuitePattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

@@ -90,14 +90,17 @@ struct UnrollShortIntegerReduction : OpRewritePattern<scf::ForOp> {
 
 void registerShortReduction(compilerinfra::Unit &unit) {
   using namespace compilerinfra;
+  compilerinfra::PatternContribution unrollShortIntegerReductionPattern;
+  unrollShortIntegerReductionPattern.name = "unroll-short-integer-reduction";
+  unrollShortIntegerReductionPattern.at = "triton@callable";
+  unrollShortIntegerReductionPattern.kind = PatternKind::Rewrite;
+  unrollShortIntegerReductionPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
+        if (auto *target = profile.services.get<intentdsl::itsrc::TritonTarget>())
+          patterns.add<UnrollShortIntegerReduction>(
+              patterns.getContext(), target->expandedReductionOps);
+      };
   unit.patterns.push_back(
-      {{"unroll-short-integer-reduction", "triton@callable", PatternKind::Rewrite,
-        {scf::ForOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &profile) {
-          if (auto *target = profile.services.get<intentdsl::itsrc::TritonTarget>())
-            patterns.add<UnrollShortIntegerReduction>(
-                patterns.getContext(), target->expandedReductionOps);
-        }},
-       COMPILERINFRA_SOURCE});
+      {std::move(unrollShortIntegerReductionPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

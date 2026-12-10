@@ -93,12 +93,14 @@ struct StripSelect : OpConversionPattern<LocalApplyOp> {
 } // namespace
 
 void localMaskPatterns(Unit &unit) {
-  unit.patterns.push_back(
-      {{"strip-mask", "bangc@callable", PatternKind::Conversion,
-        {LocalApplyOp::getOperationName().str(), arith::CmpFOp::getOperationName().str(),
-         arith::SelectOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *converter, const TargetProfile &profile) {
-          patterns.add<StripCompare, StripSelect>(*converter, patterns.getContext(), profile);
-        }, true, {}, {}}, COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution stripMaskPattern;
+  stripMaskPattern.name = "strip-mask";
+  stripMaskPattern.at = "bangc@callable";
+  stripMaskPattern.kind = PatternKind::Conversion;
+  stripMaskPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter, const TargetProfile &profile) {
+        patterns.add<StripCompare, StripSelect>(*converter, patterns.getContext(), profile);
+      };
+  unit.patterns.push_back({std::move(stripMaskPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

@@ -143,23 +143,31 @@ void quantizedPanelPatterns(Unit &u, DialectGate &gate) {
   auto dialects = [](DialectRegistry &r) {
     r.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
   };
-  u.patterns.push_back(
-      {{"mxfp4-panel-codec", "bangc@callable", PatternKind::Conversion, roots,
-        [](RewritePatternSet &p, TypeConverter *tc, const TargetProfile &target) {
-          auto *ctx = p.getContext();
-          p.add<NativeCodec<Mxfp4LutOp, QuantInitLutOp>>(
-              *tc, ctx, target, "exits/bangc::quant-lut-init");
-          p.add<NativeCodec<E8M0PanelRangeOp, QuantE8m0GuardOp>>(
-              *tc, ctx, target, "exits/bangc::quant-e8m0-guard");
-          p.add<NativeCodec<DecodeMxfp4PanelOp, QuantDecodeBlockScaledOp>>(
-              *tc, ctx, target, "exits/bangc::quant-block-scaled");
-        }, true, {}, dialects},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"mxfp4-panel-scalar", "bangc@callable", PatternKind::Conversion, roots,
-        [](RewritePatternSet &p, TypeConverter *tc, const TargetProfile &) {
-          p.add<ScalarDecode, ScalarLut, ScalarScaleRange>(*tc, p.getContext());
-        }, true, {}, dialects},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution mxfp4PanelCodecPattern;
+  mxfp4PanelCodecPattern.name = "mxfp4-panel-codec";
+  mxfp4PanelCodecPattern.at = "bangc@callable";
+  mxfp4PanelCodecPattern.kind = PatternKind::Conversion;
+  mxfp4PanelCodecPattern.populate =
+      [](RewritePatternSet &p, TypeConverter *tc, const TargetProfile &target) {
+        auto *ctx = p.getContext();
+        p.add<NativeCodec<Mxfp4LutOp, QuantInitLutOp>>(
+            *tc, ctx, target, "exits/bangc::quant-lut-init");
+        p.add<NativeCodec<E8M0PanelRangeOp, QuantE8m0GuardOp>>(
+            *tc, ctx, target, "exits/bangc::quant-e8m0-guard");
+        p.add<NativeCodec<DecodeMxfp4PanelOp, QuantDecodeBlockScaledOp>>(
+            *tc, ctx, target, "exits/bangc::quant-block-scaled");
+      };
+  mxfp4PanelCodecPattern.dependentDialects = dialects;
+  u.patterns.push_back({std::move(mxfp4PanelCodecPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution mxfp4PanelScalarPattern;
+  mxfp4PanelScalarPattern.name = "mxfp4-panel-scalar";
+  mxfp4PanelScalarPattern.at = "bangc@callable";
+  mxfp4PanelScalarPattern.kind = PatternKind::Conversion;
+  mxfp4PanelScalarPattern.populate =
+      [](RewritePatternSet &p, TypeConverter *tc, const TargetProfile &) {
+        p.add<ScalarDecode, ScalarLut, ScalarScaleRange>(*tc, p.getContext());
+      };
+  mxfp4PanelScalarPattern.dependentDialects = dialects;
+  u.patterns.push_back({std::move(mxfp4PanelScalarPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

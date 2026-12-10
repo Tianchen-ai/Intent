@@ -600,14 +600,17 @@ void bind(Unit &u) {
           return llvm::Error::success();
         }},
        COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"member-vectors", "cpu@vectorized", PatternKind::Rewrite,
-        {scf::ForOp::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
-          intentdsl::cpu::addMemberVectorPattern(patterns, p);
-        }, true, {},
-        [](DialectRegistry &registry) { registry.insert<vector::VectorDialect>(); }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution memberVectorsPattern;
+  memberVectorsPattern.name = "member-vectors";
+  memberVectorsPattern.at = "cpu@vectorized";
+  memberVectorsPattern.kind = PatternKind::Rewrite;
+  memberVectorsPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
+        intentdsl::cpu::addMemberVectorPattern(patterns, p);
+      };
+  memberVectorsPattern.dependentDialects =
+      [](DialectRegistry &registry) { registry.insert<vector::VectorDialect>(); };
+  u.patterns.push_back({std::move(memberVectorsPattern), COMPILERINFRA_SOURCE});
   for (StringRef phase :
        {"panels", "formed", "tasked", "buffers", "vectorized"})
     u.boundaries.push_back(

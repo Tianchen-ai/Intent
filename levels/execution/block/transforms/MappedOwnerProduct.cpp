@@ -383,16 +383,19 @@ std::optional<MappedProductShape> mappedProductShape(Operation &space,
 
 void registerMappedProduct(compilerinfra::Unit &unit) {
   using namespace compilerinfra;
-  unit.patterns.push_back(
-      {{"mapped-product", "block@normalized", PatternKind::Rewrite,
-        {iblock::OrderedOwnerSpace::getOperationName().str()},
-        [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &) {
-          patterns.add<MaterializeProduct>(patterns.getContext());
-        }, true, {},
-        [](DialectRegistry &registry) {
-          registry.insert<iblock::IblockDialect, arith::ArithDialect,
-                          scf::SCFDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution mappedProductPattern;
+  mappedProductPattern.name = "mapped-product";
+  mappedProductPattern.at = "block@normalized";
+  mappedProductPattern.kind = PatternKind::Rewrite;
+  mappedProductPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &) {
+        patterns.add<MaterializeProduct>(patterns.getContext());
+      };
+  mappedProductPattern.dependentDialects =
+      [](DialectRegistry &registry) {
+        registry.insert<iblock::IblockDialect, arith::ArithDialect,
+                        scf::SCFDialect>();
+      };
+  unit.patterns.push_back({std::move(mappedProductPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace intentdsl::block

@@ -327,74 +327,105 @@ void panelReducePatterns(Unit &u, DialectGate &gate) {
       MomentIdentityOp::getOperationName().str(), MomentStripOp::getOperationName().str(),
       MomentMergeOp::getOperationName().str(), MomentFieldOp::getOperationName().str()};
   gate.illegalOps.insert(moments.begin(), moments.end());
-  u.patterns.push_back(
-      {{"strip-moments", "bangc@callable", PatternKind::Conversion, std::move(moments),
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<ConvertMoment<MomentIdentityOp, SummaryZeroOp>,
-                       ConvertMoment<MomentStripOp, SummaryReduceOp>,
-                       ConvertMoment<MomentMergeOp, SummaryMergeOp>,
-                       ConvertMoment<MomentFieldOp, SummaryFieldOp>>(
-              *converter, patterns.getContext(), profile);
-        }, true, {}, {}}, COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution stripMomentsPattern;
+  stripMomentsPattern.name = "strip-moments";
+  stripMomentsPattern.at = "bangc@callable";
+  stripMomentsPattern.kind = PatternKind::Conversion;
+  stripMomentsPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<ConvertMoment<MomentIdentityOp, SummaryZeroOp>,
+                     ConvertMoment<MomentStripOp, SummaryReduceOp>,
+                     ConvertMoment<MomentMergeOp, SummaryMergeOp>,
+                     ConvertMoment<MomentFieldOp, SummaryFieldOp>>(
+            *converter, patterns.getContext(), profile);
+      };
+  u.patterns.push_back({std::move(stripMomentsPattern), COMPILERINFRA_SOURCE});
   std::string fragment = FragmentSumOp::getOperationName().str();
   gate.illegalOps.insert(fragment);
-  u.patterns.push_back(
-      {{"fragment-reduce-32", "bangc@callable", PatternKind::Conversion, {fragment},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<Reduce32>(*converter, patterns.getContext(), profile);
-        }, true, {}, {}}, COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"fragment-reduce-scalar", "bangc@callable", PatternKind::Conversion, {fragment},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &) {
-          patterns.add<ScalarFragmentSum>(*converter, patterns.getContext());
-        }, true, {}, {}}, COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution fragmentReduce32Pattern;
+  fragmentReduce32Pattern.name = "fragment-reduce-32";
+  fragmentReduce32Pattern.at = "bangc@callable";
+  fragmentReduce32Pattern.kind = PatternKind::Conversion;
+  fragmentReduce32Pattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<Reduce32>(*converter, patterns.getContext(), profile);
+      };
+  u.patterns.push_back({std::move(fragmentReduce32Pattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution fragmentReduceScalarPattern;
+  fragmentReduceScalarPattern.name = "fragment-reduce-scalar";
+  fragmentReduceScalarPattern.at = "bangc@callable";
+  fragmentReduceScalarPattern.kind = PatternKind::Conversion;
+  fragmentReduceScalarPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &) {
+        patterns.add<ScalarFragmentSum>(*converter, patterns.getContext());
+      };
+  u.patterns.push_back({std::move(fragmentReduceScalarPattern), COMPILERINFRA_SOURCE});
   std::string root = PanelReduceOp::getOperationName().str();
   std::string memberSum = PanelMemberFoldOp::getOperationName().str();
   gate.illegalOps.insert(root);
   gate.illegalOps.insert(memberSum);
   std::string columns = ColumnSumOp::getOperationName().str();
   gate.illegalOps.insert(columns);
-  u.patterns.push_back(
-      {{"column-reduce-pool", "bangc@callable", PatternKind::Conversion, {columns},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<PoolColumns>(*converter, patterns.getContext(), profile);
-        }, true, {}, [](DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect>();
-        }}, COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"column-reduce-scalar", "bangc@callable", PatternKind::Conversion, {columns},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &) {
-          patterns.add<ScalarColumns>(*converter, patterns.getContext());
-        }, true, {}, [](DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
-        }}, COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"panel-reduce-pool", "bangc@callable", PatternKind::Conversion, {root},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<PoolPanel<arith::AddFOp>, PoolPanel<arith::MaxNumFOp>>(
-              *converter, patterns.getContext(), profile);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
-  u.patterns.push_back(
-      {{"panel-reduce-scalar", "bangc@callable", PatternKind::Conversion,
-        {root, memberSum},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &) {
-          patterns.add<ScalarPanelReduce, ScalarMemberFold>(*converter,
-                                                            patterns.getContext());
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution columnReducePoolPattern;
+  columnReducePoolPattern.name = "column-reduce-pool";
+  columnReducePoolPattern.at = "bangc@callable";
+  columnReducePoolPattern.kind = PatternKind::Conversion;
+  columnReducePoolPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<PoolColumns>(*converter, patterns.getContext(), profile);
+      };
+  columnReducePoolPattern.dependentDialects =
+      [](DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect>();
+      };
+  u.patterns.push_back({std::move(columnReducePoolPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution columnReduceScalarPattern;
+  columnReduceScalarPattern.name = "column-reduce-scalar";
+  columnReduceScalarPattern.at = "bangc@callable";
+  columnReduceScalarPattern.kind = PatternKind::Conversion;
+  columnReduceScalarPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &) {
+        patterns.add<ScalarColumns>(*converter, patterns.getContext());
+      };
+  columnReduceScalarPattern.dependentDialects =
+      [](DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
+      };
+  u.patterns.push_back({std::move(columnReduceScalarPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution panelReducePoolPattern;
+  panelReducePoolPattern.name = "panel-reduce-pool";
+  panelReducePoolPattern.at = "bangc@callable";
+  panelReducePoolPattern.kind = PatternKind::Conversion;
+  panelReducePoolPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<PoolPanel<arith::AddFOp>, PoolPanel<arith::MaxNumFOp>>(
+            *converter, patterns.getContext(), profile);
+      };
+  panelReducePoolPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect>();
+      };
+  u.patterns.push_back({std::move(panelReducePoolPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution panelReduceScalarPattern;
+  panelReduceScalarPattern.name = "panel-reduce-scalar";
+  panelReduceScalarPattern.at = "bangc@callable";
+  panelReduceScalarPattern.kind = PatternKind::Conversion;
+  panelReduceScalarPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &) {
+        patterns.add<ScalarPanelReduce, ScalarMemberFold>(*converter,
+                                                          patterns.getContext());
+      };
+  panelReduceScalarPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
+      };
+  u.patterns.push_back({std::move(panelReduceScalarPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

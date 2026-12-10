@@ -394,19 +394,22 @@ private:
 void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   auto philox = intentdsl::iblock::PhiloxUniform::getOperationName().str();
   gate.illegalOps.insert(philox);
-  u.patterns.push_back(
-      {{"owner-philox", "bangc@callable", PatternKind::Conversion, {philox},
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &profile) {
-          patterns.add<ConvertPhilox>(*converter, patterns.getContext(), profile);
-        }, true, {},
-        [](DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, intentdsl::iblock::IblockDialect>();
-        }}, COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution ownerPhiloxPattern;
+  ownerPhiloxPattern.name = "owner-philox";
+  ownerPhiloxPattern.at = "bangc@callable";
+  ownerPhiloxPattern.kind = PatternKind::Conversion;
+  ownerPhiloxPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<ConvertPhilox>(*converter, patterns.getContext(), profile);
+      };
+  ownerPhiloxPattern.dependentDialects =
+      [](DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, intentdsl::iblock::IblockDialect>();
+      };
+  u.patterns.push_back({std::move(ownerPhiloxPattern), COMPILERINFRA_SOURCE});
 
-  std::vector<std::string> roots;
   auto illegal = [&](StringRef name) {
-    roots.push_back(name.str());
     gate.illegalOps.insert(name.str());
   };
   illegal(dsa::OwnerScheduleOp::getOperationName());
@@ -430,18 +433,15 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::NarrowBf16AccumulatorOp::getOperationName());
   illegal(dsa::FinitePanelOp::getOperationName());
   for (StringRef name : {"arith.extf", "arith.truncf"}) {
-    roots.push_back(name.str());
     gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
       return !isBf16Cast(site);
     });
   }
-  roots.push_back(arith::SIToFPOp::getOperationName().str());
   gate.dynamicOps.emplace(arith::SIToFPOp::getOperationName().str(),
                           [](Operation *site, const TargetProfile &) {
                             return !isI32ToBf16(site);
                           });
   for (StringRef name : {"scf.for", "scf.if", "scf.while", "scf.yield", "scf.condition"}) {
-    roots.push_back(name.str());
     gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
       auto scheduled = [](Type type) {
         auto memref = dyn_cast<MemRefType>(type);
@@ -457,49 +457,54 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
       return true;
     });
   }
-  u.patterns.push_back(
-      {{"ordered-schedule", "bangc@callable", PatternKind::Conversion, std::move(roots),
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &p) {
-          auto *ctx = patterns.getContext();
-          converter->addConversion([](MemRefType type) -> Type {
-            auto space = physicalSpace(type);
-            if (!space)
-              return type;
-            return MemRefType::Builder(type).setMemorySpace(
-                IntegerAttr::get(IntegerType::get(type.getContext(), 32), *space));
-          });
-          scf::populateSCFStructuralTypeConversions(*converter, patterns);
-          patterns.add<ConvertRange, ConvertClusterRange, ConvertAllocation,
-                       ConvertAddress, ConvertFence,
-                       ConvertLocalMemory<dsa::LocalViewOp, NramPtrOp>,
-                       ConvertLocalMemory<dsa::SelectPanelOp, arith::SelectOp>,
-                       ConvertLocalMemory<dsa::LoadElementOp, LoadScalarOp>,
-                       ConvertLocalMemory<dsa::StoreElementOp, StoreScalarOp>,
-                       ConvertLocalMemory<dsa::LocalFillOp, FillOp>,
-                       ConvertTransfer<dsa::TransferOp, Memcpy1DOp>>(*converter, ctx);
-          patterns.add<ConvertTransfer<dsa::StridedTransferOp, Memcpy2DOp>>(
-              *converter, ctx, 2);
-          patterns.add<ScalarStridedTransfer>(*converter, ctx, 1);
-          patterns.add<ConvertPanelPrimitive<dsa::TransposePanelOp, TileTransposeOp>>(
-              *converter, ctx, p, "exits/bangc::nram-transpose");
-          patterns.add<ConvertPanelPrimitive<dsa::FinitePanelOp, FinitePanelOp>>(
-              *converter, ctx, p, "exits/bangc::finite-panel");
-          patterns.add<ConvertPanelPrimitive<dsa::NormalProductPanelOp, Bf16PanelGuardOp>>(
-              *converter, ctx, p, "exits/bangc::bf16-panel-guard");
-          patterns.add<ConvertPanelPrimitive<dsa::SubnormalBf16ProductOp, Bf16IeeeDotOp>>(
-              *converter, ctx, p, "exits/bangc::bf16-ieee-dot");
-          patterns.add<ConvertPanelPrimitive<dsa::NarrowBf16AccumulatorOp, Bf16AccNarrowOp>>(
-              *converter, ctx, p, "exits/bangc::bf16-acc-narrow");
-          patterns.add<ConvertBf16Cast<arith::ExtFOp>, ConvertBf16Cast<arith::TruncFOp>>(
-              *converter, ctx, p);
-          patterns.add<ConvertI32ToBf16>(*converter, ctx, p);
-          patterns.add<ConvertAtomicUpdate>(*converter, ctx);
-          patterns.add<ConvertTicketBatch>(*converter, ctx, p);
-          patterns.add<ConvertOwnerSchedule>(*converter, ctx, p);
-        }, true, {},
-        [](mlir::DialectRegistry &registry) {
-          registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
-        }}, COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution orderedSchedulePattern;
+  orderedSchedulePattern.name = "ordered-schedule";
+  orderedSchedulePattern.at = "bangc@callable";
+  orderedSchedulePattern.kind = PatternKind::Conversion;
+  orderedSchedulePattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &p) {
+        auto *ctx = patterns.getContext();
+        converter->addConversion([](MemRefType type) -> Type {
+          auto space = physicalSpace(type);
+          if (!space)
+            return type;
+          return MemRefType::Builder(type).setMemorySpace(
+              IntegerAttr::get(IntegerType::get(type.getContext(), 32), *space));
+        });
+        scf::populateSCFStructuralTypeConversions(*converter, patterns);
+        patterns.add<ConvertRange, ConvertClusterRange, ConvertAllocation,
+                     ConvertAddress, ConvertFence,
+                     ConvertLocalMemory<dsa::LocalViewOp, NramPtrOp>,
+                     ConvertLocalMemory<dsa::SelectPanelOp, arith::SelectOp>,
+                     ConvertLocalMemory<dsa::LoadElementOp, LoadScalarOp>,
+                     ConvertLocalMemory<dsa::StoreElementOp, StoreScalarOp>,
+                     ConvertLocalMemory<dsa::LocalFillOp, FillOp>,
+                     ConvertTransfer<dsa::TransferOp, Memcpy1DOp>>(*converter, ctx);
+        patterns.add<ConvertTransfer<dsa::StridedTransferOp, Memcpy2DOp>>(
+            *converter, ctx, 2);
+        patterns.add<ScalarStridedTransfer>(*converter, ctx, 1);
+        patterns.add<ConvertPanelPrimitive<dsa::TransposePanelOp, TileTransposeOp>>(
+            *converter, ctx, p, "exits/bangc::nram-transpose");
+        patterns.add<ConvertPanelPrimitive<dsa::FinitePanelOp, FinitePanelOp>>(
+            *converter, ctx, p, "exits/bangc::finite-panel");
+        patterns.add<ConvertPanelPrimitive<dsa::NormalProductPanelOp, Bf16PanelGuardOp>>(
+            *converter, ctx, p, "exits/bangc::bf16-panel-guard");
+        patterns.add<ConvertPanelPrimitive<dsa::SubnormalBf16ProductOp, Bf16IeeeDotOp>>(
+            *converter, ctx, p, "exits/bangc::bf16-ieee-dot");
+        patterns.add<ConvertPanelPrimitive<dsa::NarrowBf16AccumulatorOp, Bf16AccNarrowOp>>(
+            *converter, ctx, p, "exits/bangc::bf16-acc-narrow");
+        patterns.add<ConvertBf16Cast<arith::ExtFOp>, ConvertBf16Cast<arith::TruncFOp>>(
+            *converter, ctx, p);
+        patterns.add<ConvertI32ToBf16>(*converter, ctx, p);
+        patterns.add<ConvertAtomicUpdate>(*converter, ctx);
+        patterns.add<ConvertTicketBatch>(*converter, ctx, p);
+        patterns.add<ConvertOwnerSchedule>(*converter, ctx, p);
+      };
+  orderedSchedulePattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
+      };
+  u.patterns.push_back({std::move(orderedSchedulePattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

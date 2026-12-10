@@ -120,13 +120,16 @@ void matrixLibraryPatterns(Unit &unit, DialectGate &gate) {
                                  MatrixLaunchOp::getOperationName().str(),
                                  NarrowF16AccumulatorOp::getOperationName().str()};
   gate.illegalOps.insert(roots.begin(), roots.end());
-  unit.patterns.push_back(
-      {{"matrix-launch", "bangc@callable", PatternKind::Conversion, std::move(roots),
-        [](RewritePatternSet &patterns, TypeConverter *converter,
-           const TargetProfile &) {
-          patterns.add<ConvertLibraryMatmul, ConvertMatrixLaunch, ConvertF16Accumulator>(
-              *converter, patterns.getContext());
-        }},
-       COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution matrixLaunchPattern;
+  matrixLaunchPattern.name = "matrix-launch";
+  matrixLaunchPattern.at = "bangc@callable";
+  matrixLaunchPattern.kind = PatternKind::Conversion;
+  matrixLaunchPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &) {
+        patterns.add<ConvertLibraryMatmul, ConvertMatrixLaunch, ConvertF16Accumulator>(
+            *converter, patterns.getContext());
+      };
+  unit.patterns.push_back({std::move(matrixLaunchPattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE
