@@ -2,6 +2,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "BoundExtent.h"
 #include "IntegerMap.h"
+#include "OwnerAssembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/Philox.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
@@ -260,13 +261,11 @@ void fuseCommonInnerAxis(Operation *left, Operation *right) {
     if (!map.contains(operand))
       at.clone(*operand.getDefiningOp(), map);
   Value domain = at.clone(*ar, map)->getResult(0);
-  OperationState state(a->getLoc(), "kir.forall");
-  state.addOperands(domain);
-  state.addRegion();
-  Block &shared = at.create(state)->getRegion(0).emplaceBlock();
+  auto common = at.create<Forall>(a->getLoc(), domain);
+  Block &shared = common.getBody().emplaceBlock();
   Value iv = shared.addArgument(at.getIndexType(), a->getLoc());
   at.setInsertionPointToEnd(&shared);
-  auto *end = at.create(OperationState(a->getLoc(), "kir.yield"));
+  auto *end = at.create<Yield>(a->getLoc(), ValueRange{}).getOperation();
   for (auto [head, member] : {std::pair{left, a}, std::pair{right, b}}) {
     Block &body = member->getRegion(0).front();
     body.getArgument(0).replaceAllUsesWith(iv);
@@ -557,38 +556,28 @@ Operation *partitionIndirectStore(Operation *loop) {
   OpBuilder b(loop);
   auto loc = loop->getLoc();
   auto integer = [&](int64_t n) {
-    OperationState s(loc, "kir.constant");
-    s.addTypes(b.getIndexType());
-    s.addAttribute("value", b.getIndexAttr(n));
-    return b.create(s)->getResult(0);
+    return b.create<Constant>(loc, b.getIndexType(), b.getIndexAttr(n))
+        .getResult();
   };
-  OperationState dim(loc, "kir.dim");
-  dim.addTypes(b.getIndexType());
-  dim.addOperands(dest);
-  dim.addAttribute("axis", b.getI64IntegerAttr(layout.size() - 1));
-  Value extent = b.create(dim)->getResult(0);
-  OperationState range(loc, "kir.domain");
-  range.addOperands({integer(0), extent, integer(1)});
-  range.addTypes(loop->getOperand(0).getType());
-  OperationState owner(loc, "kir.forall");
-  owner.addOperands(b.create(range)->getResult(0));
-  owner.addRegion();
-  auto *columns = b.create(owner);
+  Value extent = b.create<Extent>(loc, b.getIndexType(), dest,
+                                  layout.size() - 1);
+  Value lower = integer(0), step = integer(1);
+  Value range = b.create<Range>(loc, loop->getOperand(0).getType(), lower,
+                                extent, step).getResult();
+  auto *columns = b.create<Forall>(loc, range).getOperation();
   auto &body = columns->getRegion(0).emplaceBlock();
   auto col = body.addArgument(b.getIndexType(), loc);
   loop->moveBefore(&body, body.end());
   b.setInsertionPointToEnd(&body);
-  b.create(OperationState(loc, "kir.yield"));
+  b.create<Yield>(loc, ValueRange{});
   b.setInsertionPoint(store);
-  OperationState broadcast(loc, "kir.broadcast");
-  broadcast.addOperands({values, extent});
-  broadcast.addTypes(RankedTensorType::get({ShapedType::kDynamic},
-                                           getElementTypeOrSelf(values)));
-  OperationState slice(loc, "kir.slice");
-  slice.addOperands({b.create(broadcast)->getResult(0), col});
-  slice.addTypes(getElementTypeOrSelf(values));
-  slice.addAttribute("layout", b.getStringAttr("i"));
-  store->setOperand(1, b.create(slice)->getResult(0));
+  Type element = getElementTypeOrSelf(values);
+  Value broadcast = b.create<kir::broadcast>(
+      loc, RankedTensorType::get({ShapedType::kDynamic}, element),
+      ValueRange{values, extent});
+  auto slice = b.create<kir::slice>(loc, element, broadcast, ValueRange{col},
+                                    b.getStringAttr("i"));
+  store->setOperand(1, slice.getResult());
   store->insertOperands(store->getNumOperands(), col);
   store->setAttr("layout", b.getStringAttr(std::string(layout.size(), 'i')));
   return columns;
@@ -641,11 +630,9 @@ void promoteSlotLoops(func::FuncOp fn) {
     OpBuilder b(loop);
     SmallVector<Value> state(loop.getInitArgs());
     for (int64_t pos = 0; pos < *n; ++pos) {
-      OperationState index(loop.getLoc(), "kir.constant");
-      index.addTypes(iv.getType());
-      index.addAttribute("value", b.getIndexAttr(pos));
       IRMapping map;
-      map.map(iv, b.create(index)->getResult(0));
+      map.map(iv, b.create<Constant>(loop.getLoc(), iv.getType(),
+                                     b.getIndexAttr(pos)).getResult());
       map.map(loop.getRegionIterArgs(), state);
       for (Operation &op : body->without_terminator()) b.clone(op, map);
       state.clear();
@@ -681,16 +668,16 @@ void flattenState(Operation *program) {
     auto upper = b.create<tensor::DimOp>(l, input->getOperand(0), lower);
     auto combine =
         [&](OpBuilder &at, Value i, Value carry) {
-          OperationState st(l, "kir.pack");
-          st.addTypes(carry.getType());
-          st.addAttributes(input->getAttrs());
+          Coords fields;
           for (Value v : input->getOperands())
-            st.addOperands(
+            fields.push_back(
                 at.create<tensor::ExtractOp>(l, v, ValueRange{i}).getResult());
           auto &bb = op->getRegion(0).front();
           IRMapping map;
           map.map(bb.getArgument(0), carry);
-          map.map(bb.getArgument(1), at.create(st)->getResult(0));
+          map.map(bb.getArgument(1),
+                  at.create<Pack>(l, TypeRange{carry.getType()}, fields,
+                                  input->getAttrs()).getResult());
           for (auto &nested : bb.without_terminator())
             at.clone(nested, map);
           return map.lookupOrDefault(bb.back().getOperand(0));
@@ -734,11 +721,8 @@ void flattenState(Operation *program) {
     OpBuilder b(loop);
     auto l = loop.getLoc();
     auto pack = [&](OpBuilder &at, Operation *model, ValueRange pieces) {
-      OperationState s(l, "kir.pack");
-      s.addAttributes(model->getAttrs());
-      s.addOperands(pieces);
-      s.addTypes(model->getResultTypes());
-      return at.create(s)->getResult(0);
+      return at.create<Pack>(l, model->getResultTypes(), pieces, model->getAttrs())
+          .getResult();
     };
     auto rebuild = [&](OpBuilder &at, ValueRange flat) {
       Coords v;
@@ -767,12 +751,9 @@ void flattenState(Operation *program) {
             }
             auto names = p->getAttrOfType<ArrayAttr>("names");
             for (unsigned j = 0; j < p->getNumOperands(); ++j) {
-              OperationState s(l, "kir.project");
-              s.addOperands(term);
-              s.addAttribute("key", names ? names[j]
-                                          : Attribute(at.getI64IntegerAttr(j)));
-              s.addTypes(p->getOperand(j).getType());
-              results.push_back(at.create(s)->getResult(0));
+              Attribute key = names ? names[j] : at.getI64IntegerAttr(j);
+              results.push_back(at.create<Project>(l, p->getOperand(j).getType(),
+                                                   term, key).getResult());
             }
           }
           at.create<scf::YieldOp>(l, results);
@@ -988,15 +969,9 @@ struct Element {
     auto vectorType = [](Type t) {
       return RankedTensorType::get({ShapedType::kDynamic}, t);
     };
-    auto make = [&](StringRef name, ValueRange args, Type type, unsigned d) {
-      OperationState s(loop.getLoc(), ("block." + name).str());
-      s.addOperands(args);
-      s.addTypes(type);
-      s.addAttribute("axis", b.getI64IntegerAttr(d));
-      return b.create(s)->getResult(0);
-    };
     auto splat = [&](Value x) {
-      return make("lane_splat", {x, dst}, vectorType(x.getType()), axis);
+      return b.create<OrderedLaneSplat>(loop.getLoc(), vectorType(x.getType()),
+                                       x, dst, axis).getResult();
     };
     Value init = splat(get(full->getOperand(0), {}));
     auto *outer = b.getInsertionBlock();
@@ -1025,22 +1000,23 @@ struct Element {
             }
             Value v = op.getResult(0);
             if (name == "kir.reduce") {
-              OperationState s(op.getLoc(), "block.lane_sum");
-              s.addOperands(values.lookup(op.getOperand(0)));
-              s.addTypes(v.getType());
-              auto *sum = b.create(s);
+              auto sum = b.create<OrderedLaneSum>(
+                  op.getLoc(), v.getType(), values.lookup(op.getOperand(0)));
               auto *combine = op.getRegion(0).front().back().getOperand(0).getDefiningOp();
               setFastMathFlags(sum, getFastMathFlags(combine) | arith::FastMathFlags::reassoc);
-              env[v] = {sum->getResult(0), {}};
+              env[v] = {sum.getResult(), {}};
             } else if (!rank(v)) {
               // Read in source order even if there is a subsequent store.
               env[v] = {get(v, {}), {}};
             } else if (name == "kir.view_load") {
-              Coords args{op.getOperand(0)};
+              Coords args;
               for (auto x : op.getOperands().drop_front())
                 args.push_back(get(x, {}));
-              values[v] = make("slice_read", args, vectorType(getElementTypeOrSelf(v)),
-                               op.getAttrOfType<StringAttr>("layout").getValue().find('a'));
+              auto axis = op.getAttrOfType<StringAttr>("layout")
+                              .getValue().find('a');
+              values[v] = b.create<OrderedSliceRead>(
+                  loop.getLoc(), vectorType(getElementTypeOrSelf(v)),
+                  op.getOperand(0), args, axis);
             } else {
               Coords args;
               for (auto x : op.getOperands())
@@ -1057,15 +1033,18 @@ struct Element {
                 }
                 values[v] = x;
               } else {
-                auto name = code == "add" ? "arith.addf" :
-                            code == "sub" ? "arith.subf" : "arith.mulf";
-                OperationState s(op.getLoc(), name);
-                s.addOperands(args);
-                s.addTypes(out);
+                auto loc = op.getLoc();
+                Operation *next;
+                if (code == "add")
+                  next = b.create<arith::AddFOp>(loc, out, args[0], args[1]);
+                else if (code == "sub")
+                  next = b.create<arith::SubFOp>(loc, out, args[0], args[1]);
+                else
+                  next = b.create<arith::MulFOp>(loc, out, args[0], args[1]);
                 for (StringRef key : {"fastmath", "denormal-fp-math"})
                   if (auto attr = op.getAttr(key))
-                    s.addAttribute(key, attr);
-                values[v] = b.create(s)->getResult(0);
+                    next->setAttr(key, attr);
+                values[v] = next->getResult(0);
               }
             }
           }
@@ -2116,44 +2095,45 @@ struct Element {
     Coords values;
     for (auto [read, prefix] : llvm::zip(reads, prefixes)) {
       Value base = read->getOperand(0);
-      OperationState state(read->getLoc(), (dialect + ".slice_read").str());
-      state.addOperands(base);
+      Coords operands{base};
       unsigned operand = 1, free = 0;
       if (read->getName().getStringRef() == "kir.gather") {
         Coords at = prefix;
         at.push_back(index(0));
         auto ks = keys(read->getOperand(1));
         for (Value key : ArrayRef<Value>(ks).drop_back())
-          state.addOperands(keyIndex(key, at));
+          operands.push_back(keyIndex(key, at));
       } else {
         auto layout = read->getAttrOfType<StringAttr>("layout").getValue();
         for (char axis : layout.drop_back()) {
           if (axis == 'n')
             ++free;
           else if (axis == 'i')
-            state.addOperands(get(read->getOperand(operand++), {}));
+            operands.push_back(get(read->getOperand(operand++), {}));
           else if (axis == 'd')
-            state.addOperands(coordinate(read->getOperand(operand++), prefix[free++]));
+            operands.push_back(coordinate(read->getOperand(operand++), prefix[free++]));
           else
-            state.addOperands(prefix[free++]);
+            operands.push_back(prefix[free++]);
         }
       }
-      state.addAttribute("axis", b.getI64IntegerAttr(cast<MemRefType>(base.getType()).getRank() - 1));
-      state.addTypes(f32.clone(getElementTypeOrSelf(base)));
-      Value v = b.create(state)->getResult(0);
+      auto axis = cast<MemRefType>(base.getType()).getRank() - 1;
+      Value v = createOwnerOp<OrderedSliceRead>(
+                    b, dialect == "cpu", read->getLoc(),
+                    TypeRange{f32.clone(getElementTypeOrSelf(base))}, operands,
+                    {b.getNamedAttr("axis", b.getI64IntegerAttr(axis))})
+                    ->getResult(0);
       values.push_back(
           v.getType() == f32 ? v : Value(b.create<arith::ExtFOp>(loc, f32, v)));
     }
     auto product = b.create<arith::MulFOp>(loc, values[0], values[1]);
     if (auto flags = op.getAttrOfType<arith::FastMathFlagsAttr>("fastmath"))
       product.setFastmathAttr(flags);
-    OperationState state(op.getLoc(), (dialect + ".lane_sum").str());
-    state.addOperands(product.getResult());
-    state.addTypes(b.getF32Type());
-    state.addAttribute("fastmath",
-                       arith::FastMathFlagsAttr::get(
-                           b.getContext(), arith::FastMathFlags::reassoc));
-    return b.create(state)->getResult(0);
+    auto flags = arith::FastMathFlagsAttr::get(b.getContext(),
+                                             arith::FastMathFlags::reassoc);
+    return createOwnerOp<OrderedLaneSum>(
+               b, dialect == "cpu", op.getLoc(), TypeRange{b.getF32Type()},
+               ValueRange{product}, {b.getNamedAttr("fastmath", flags)})
+        ->getResult(0);
   }
   Value contract(Operation &dot, ArrayRef<Value> output) {
     auto type = getElementTypeOrSelf(dot.getResult(0));
@@ -2911,18 +2891,15 @@ struct Element {
                arith::bitEnumContainsAll(flags.getValue(),
                                          arith::FastMathFlags::reassoc))) {
             OpBuilder at(combine);
-            OperationState s(combine->getLoc(),
-                             code == "add" ? "arith.addf" : "arith.maxnumf");
-            s.addOperands(combine->getOperands());
-            s.addTypes(combine->getResultTypes());
-            s.addAttribute(
-                "fastmath",
-                flags ? flags
-                      : arith::FastMathFlagsAttr::get(
-                            at.getContext(), arith::FastMathFlags::reassoc));
+            auto loc = combine->getLoc();
+            auto x = combine->getOperand(0), y = combine->getOperand(1);
+            auto fm = flags ? flags.getValue() : arith::FastMathFlags::reassoc;
+            Operation *replacement =
+                code == "add"
+                    ? at.create<arith::AddFOp>(loc, x, y, fm).getOperation()
+                    : at.create<arith::MaxNumFOp>(loc, x, y, fm).getOperation();
             if (auto denorm = combine->getAttr("denormal-fp-math"))
-              s.addAttribute("denormal-fp-math", denorm);
-            auto *replacement = at.create(s);
+              replacement->setAttr("denormal-fp-math", denorm);
             combine->replaceAllUsesWith(replacement);
             combine->erase();
             loop->setAttr("kir.reduce_fold", at.getUnitAttr());
@@ -3002,12 +2979,17 @@ struct Element {
           op->getAttrOfType<StringAttr>("opcode") == "bitcast" &&
           args[0].getType() == t)
         return args[0];
-      OperationState s(loc, n);
-      s.addOperands(args);
-      s.addTypes(t);
-      s.addAttributes(op->getAttrs());
       SmallVector<Value> folded;
-      auto *created = b.create(s);
+      Operation *created;
+      if (isa<Map>(op)) {
+        created = b.create<Map>(loc, TypeRange{t}, args, op->getAttrs());
+      } else {
+        created = op->clone();
+        created->setLoc(loc);
+        created->setOperands(args);
+        created->getResult(0).setType(t);
+        b.insert(created);
+      }
       if (succeeded(b.tryFold(created, folded)) && !folded.empty()) {
         created->erase();
         return folded.front();
@@ -3033,6 +3015,14 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         selectIndexed(selectIndexed) {
     if (f)
       facts = *f;
+  }
+
+  Block &ownerBody(OpBuilder &b, Location loc, ValueRange views,
+                   ArrayRef<int64_t> axes) {
+    return createOwnerOp<OrderedOwnerSpace>(
+               b, dialect == "cpu", loc, {}, views,
+               {b.getNamedAttr("axes", b.getDenseI64ArrayAttr(axes))})
+        ->getRegion(0).emplaceBlock();
   }
   void physicalIndices(func::FuncOp fn) {
     Builder b(fn.getContext());
@@ -3654,12 +3644,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     auto &b = e.b;
     auto l = e.loc;
     physicalIndices(fn);
-    OperationState owner(l, dialect + ".owner_space");
-    owner.addOperands(bases);
-    owner.addAttribute("axes", b.getDenseI64ArrayAttr(axes));
-    owner.addRegion();
-    auto *space = b.create(owner);
-    auto &bb = space->getRegion(0).emplaceBlock();
+    auto &bb = ownerBody(b, l, bases, axes);
+    auto *space = bb.getParentOp();
     b.setInsertionPointToStart(&bb);
     auto &body = loop ? loop->getRegion(0).front() : fn.front();
     DenseMap<unsigned, Value> freeCoordinates;
@@ -3696,12 +3682,11 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       Value dest = op.getOperand(0), value = op.getOperand(1);
       auto layout = op.getAttrOfType<StringAttr>("layout").getValue();
       if (auto vector = e.carriedPublications.lookup(&op)) {
-        OperationState s(op.getLoc(), "block.slice_write");
-        s.addOperands({vector, dest});
+        Coords indices;
         for (auto x : op.getOperands().drop_front(2))
-          s.addOperands(e.get(x, {}));
-        s.addAttribute("axis", b.getI64IntegerAttr(layout.find('a')));
-        b.create(s);
+          indices.push_back(e.get(x, {}));
+        b.create<OrderedSliceWrite>(op.getLoc(), vector, dest, indices,
+                                    layout.find('a'));
         return;
       }
       Coords cs, logical;
@@ -4003,12 +3988,12 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
               operands.push_back(e.keyIndex(k, at));
             for (Value data : op.getOperands().drop_front(2))
               operands.push_back(e.get(data, e.broadcast(data, at)));
-            OperationState state(l, dialect + ".owner_atomic");
-            state.addOperands(operands);
-            state.addTypes(b.getI32Type());
-            state.addAttribute("kind", b.getStringAttr(kind));
-            state.addAttribute("ordering", op.getAttr("ordering"));
-            Value old = b.create(state)->getResult(0);
+            Value old = createOwnerOp<OrderedOwnerAtomic>(
+                            b, dialect == "cpu", l, TypeRange{b.getI32Type()},
+                            operands,
+                            {b.getNamedAttr("kind", b.getStringAttr(kind)),
+                             b.getNamedAttr("ordering", op.getAttr("ordering"))})
+                            ->getResult(0);
             for (auto [result, flag] : results) {
               Value value = flag ? Value(b.create<arith::CmpIOp>(
                                        l, arith::CmpIPredicate::eq, old,
@@ -4265,7 +4250,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       }
     if (e.invalid)
       return failure();
-    b.create(OperationState(l, dialect + ".end"));
+    createOwnerOp<OwnerEnd>(b, dialect == "cpu", l);
     fn->setAttr(
         "kir.domain_arg",
         b.getI64IntegerAttr(cast<BlockArgument>(bases[0]).getArgNumber()));
@@ -4330,15 +4315,11 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     if (keys.size() != 1)
       return false;
     physicalIndices(fn);
-    OperationState s(loc, dialect + ".owner_space");
     Coords captures(shape->size(), base);
     SmallVector<int64_t> axes;
     for (size_t i = 0; i < shape->size(); ++i)
       axes.push_back(i);
-    s.addOperands(captures);
-    s.addAttribute("axes", b.getDenseI64ArrayAttr(axes));
-    s.addRegion();
-    auto &body = b.create(s)->getRegion(0).emplaceBlock();
+    auto &body = ownerBody(b, loc, captures, axes);
     Coords coords;
     for (size_t i = 0; i < shape->size(); ++i)
       coords.push_back(body.addArgument(b.getIndexType(), loc));
@@ -4356,17 +4337,17 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         OpBuilder::InsertionGuard guard(b);
         e.enter(inner, outer);
         auto src = scatter.getOperand(3);
-        OperationState rmw(l, dialect + ".owner_atomic");
-        rmw.addOperands({dst, key, e.get(src, e.broadcast(src, coords))});
-        rmw.addAttribute("ordering", b.getStringAttr("relaxed"));
-        rmw.addAttribute("kind", b.getStringAttr(kind));
-        rmw.addTypes(b.getI32Type());
-        b.create(rmw);
+        Value term = e.get(src, e.broadcast(src, coords));
+        createOwnerOp<OrderedOwnerAtomic>(
+            b, dialect == "cpu", l, TypeRange{b.getI32Type()},
+            ValueRange{dst, key, term},
+            {b.getNamedAttr("ordering", b.getStringAttr("relaxed")),
+             b.getNamedAttr("kind", b.getStringAttr(kind))});
         b.create<scf::YieldOp>(l);
       });
       b.create<scf::YieldOp>(l);
     });
-    b.create(OperationState(loc, dialect + ".end"));
+    createOwnerOp<OwnerEnd>(b, dialect == "cpu", loc);
     if (e.invalid)
       return failure();
     fn->setAttr("kir.domain_arg",
@@ -4537,11 +4518,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       return false;
     OpBuilder b(old.front());
     Location loc = op->getLoc();
-    OperationState owner(loc, dialect + ".owner_space");
-    owner.addOperands(dst);
-    owner.addAttribute("axes", b.getDenseI64ArrayAttr({1}));
-    owner.addRegion();
-    auto &body = b.create(owner)->getRegion(0).emplaceBlock();
+    auto &body = ownerBody(b, loc, dst, {1});
     Value feature = body.addArgument(b.getIndexType(), loc);
     b.setInsertionPointToStart(&body);
     Value rows = b.createOrFold<memref::DimOp>(loc, dst, 0);
@@ -4562,7 +4539,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         });
     if (dialect == "block")
       loop->setAttr("block.scatter_fold", b.getUnitAttr());
-    b.create(OperationState(loc, dialect + ".end"));
+    createOwnerOp<OwnerEnd>(b, dialect == "cpu", loc);
     fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(cast<BlockArgument>(dst).getArgNumber()));
     fn->removeAttr("kir.structured");
     for (auto *v : llvm::reverse(old)) v->erase();
@@ -4606,17 +4583,13 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     SmallVector<int64_t> axes;
     for (int i = 0; i < mem.getRank(); ++i)
       axes.push_back(i);
-    OperationState s(l, dialect + ".owner_space");
-    s.addOperands(views);
-    s.addAttribute("axes", b.getDenseI64ArrayAttr(axes));
-    s.addRegion();
-    auto &body = b.create(s)->getRegion(0).emplaceBlock();
+    auto &body = ownerBody(b, l, views, axes);
     Coords owners;
     for (auto axis : axes)
       owners.push_back(body.addArgument(b.getIndexType(), l));
     b.setInsertionPointToStart(&body);
     scatterMember(e, op, dest, owners, inout, accumulate);
-    b.create(OperationState(l, dialect + ".end"));
+    createOwnerOp<OwnerEnd>(b, dialect == "cpu", l);
     if (e.invalid)
       return failure();
     fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(dest.getArgNumber()));
@@ -4706,15 +4679,11 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     Element e(program, fn, facts ? &*facts : nullptr, dialect, residentMembers);
     auto &b = e.b;
     auto l = e.loc;
-    OperationState owner(l, dialect + ".owner_space");
     SmallVector<int64_t> axes;
-    for (unsigned d = 0; d < std::max(1u, shared); ++d) {
-      owner.addOperands(domain->getOperand(0));
+    Coords views(std::max(1u, shared), domain->getOperand(0));
+    for (unsigned d = 0; d < views.size(); ++d)
       axes.push_back(d);
-    }
-    owner.addAttribute("axes", b.getDenseI64ArrayAttr(axes));
-    owner.addRegion();
-    auto &body = b.create(owner)->getRegion(0).emplaceBlock();
+    auto &body = ownerBody(b, l, views, axes);
     for (auto d : axes)
       body.addArgument(b.getIndexType(), l);
     b.setInsertionPointToStart(&body);
@@ -4770,7 +4739,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       if (e.invalid)
         return failure();
     }
-    b.create(OperationState(l, dialect + ".end"));
+    createOwnerOp<OwnerEnd>(b, dialect == "cpu", l);
     fn->setAttr("kir.domain_arg",
                 b.getI64IntegerAttr(
                     cast<BlockArgument>(domain->getOperand(0)).getArgNumber()));
@@ -4780,7 +4749,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     return success();
   }
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<memref::MemRefDialect, scf::SCFDialect, arith::ArithDialect,
+    registry.insert<KirDialect, memref::MemRefDialect, scf::SCFDialect, arith::ArithDialect,
                     math::MathDialect, tensor::TensorDialect>();
   }
 
@@ -4842,15 +4811,14 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
         }
         if (algebra) {
           OpBuilder b(&fn.front().front());
-          OperationState st(fn.getLoc(), dialect + ".panel_program");
-          st.addRegion();
-          auto *program = b.create(st);
+          auto *program =
+              createOwnerOp<PanelProgram>(b, dialect == "cpu", fn.getLoc());
           auto &body = program->getRegion(0).emplaceBlock();
           body.getOperations().splice(body.end(), fn.front().getOperations(),
                                       std::next(program->getIterator()),
                                       fn.front().back().getIterator());
           b.setInsertionPointToEnd(&body);
-          b.create(OperationState(fn.getLoc(), dialect + ".end"));
+          createOwnerOp<OwnerEnd>(b, dialect == "cpu", fn.getLoc());
           fn->removeAttr("kir.structured");
         }
       }

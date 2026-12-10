@@ -1,4 +1,5 @@
 #include "IntegerMap.h"
+#include "OwnerAssembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -39,14 +40,13 @@ LogicalResult formElementwiseOwners(func::FuncOp fn, StringRef dialect) {
     return fn.emitError("cannot derive an elementwise iteration domain");
   const auto &shape = *descriptor(output)->getArray("dims");
   OpBuilder b(&body.front());
-  OperationState owner(fn.getLoc(), (dialect + ".owner_space").str());
   SmallVector<int64_t> axes(shape.size());
   std::iota(axes.begin(), axes.end(), 0);
-  for (auto axis : axes)
-    owner.addOperands(output);
-  owner.addAttribute("axes", b.getDenseI64ArrayAttr(axes));
-  owner.addRegion();
-  auto &members = b.create(owner)->getRegion(0).emplaceBlock();
+  SmallVector<Value> views(axes.size(), output);
+  auto &members = createOwnerOp<OrderedOwnerSpace>(
+                      b, dialect == "cpu", fn.getLoc(), {}, views,
+                      {b.getNamedAttr("axes", b.getDenseI64ArrayAttr(axes))})
+                      ->getRegion(0).emplaceBlock();
   for (auto axis : axes)
     members.addArgument(b.getIndexType(), fn.getLoc());
   b.setInsertionPointToStart(&members);
@@ -85,30 +85,29 @@ LogicalResult formElementwiseOwners(func::FuncOp fn, StringRef dialect) {
         return op->emitError("expected scalar literal");
       values.map(op->getResult(0), b.create<arith::ConstantOp>(loc, a));
     } else {
-      OperationState scalar(loc, "kir.map");
+      SmallVector<Value> operands;
       for (auto v : op->getOperands())
-        scalar.addOperands(values.lookupOrDefault(v));
-      if (auto v = integerMap(b, op, scalar.operands)) {
+        operands.push_back(values.lookupOrDefault(v));
+      if (auto v = integerMap(b, op, operands)) {
         values.map(op->getResult(0), v);
         continue;
       }
       auto out = getElementTypeOrSelf(op->getResult(0).getType());
-      scalar.addTypes(out.isUnsignedInteger()
-                          ? b.getIntegerType(out.getIntOrFloatBitWidth())
-                          : out);
-      scalar.addAttributes(op->getAttrs());
+      if (out.isUnsignedInteger())
+        out = b.getIntegerType(out.getIntOrFloatBitWidth());
+      auto scalar = b.create<Map>(loc, TypeRange{out}, operands, op->getAttrs());
       StringRef opcode = op->getAttrOfType<StringAttr>("opcode").getValue();
       auto fuse = fn->getAttrOfType<StringAttr>("kir.fp_contract");
       if (!op->hasAttr("fastmath") && (!fuse || fuse.getValue() == "on") &&
           isa<FloatType>(getElementTypeOrSelf(op->getResult(0).getType())) &&
           (opcode == "add" || opcode == "mul" || opcode == "sub"))
-        scalar.addAttribute(
+        scalar->setAttr(
             "fastmath", arith::FastMathFlagsAttr::get(
                             fn.getContext(), arith::FastMathFlags::contract));
-      values.map(op->getResult(0), b.create(scalar)->getResult(0));
+      values.map(op->getResult(0), scalar.getResult());
     }
   }
-  b.create(OperationState(fn.getLoc(), (dialect + ".end").str()));
+  createOwnerOp<OwnerEnd>(b, dialect == "cpu", fn.getLoc());
   for (auto *op : llvm::reverse(originals))
     op->erase();
   fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(output.getArgNumber()));

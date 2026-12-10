@@ -1,4 +1,5 @@
 #include "BoundExtent.h"
+#include "OwnerAssembly.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -303,19 +304,15 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
     return RankedTensorType::get({ShapedType::kDynamic}, elem);
   };
   IRMapping map;
-  auto slice = [&](StringRef code, ValueRange args, TypeRange results,
-                   int axis) {
-    OperationState state(loc, (dialect + "." + code).str());
-    state.addOperands(args);
-    state.addTypes(results);
-    state.addAttribute("axis", b.getI64IntegerAttr(axis));
-    return b.create(state);
+  auto axis = [&](size_t rank) {
+    return b.getNamedAttr("axis", b.getI64IntegerAttr(rank - 1));
   };
   auto splat = [&](Value x) -> Value {
     if (isa<RankedTensorType>(x.getType()))
       return x;
-    return slice("lane_splat", {x, out}, type(x.getType()),
-                 store.getIndices().size() - 1)
+    return createOwnerOp<OrderedLaneSplat>(
+               b, dialect == "cpu", loc, TypeRange{type(x.getType())},
+               ValueRange{x, out}, {axis(store.getIndices().size())})
         ->getResult(0);
   };
   auto lower = [&](Operation &op) {
@@ -329,17 +326,17 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
       args.push_back(read.getMemRef());
       for (Value i : read.getIndices().drop_back())
         args.push_back(map.lookupOrDefault(i));
-      map.map(v, slice("slice_read", args, type(v.getType()), args.size() - 1)
-                     ->getResult(0));
+      map.map(v, createOwnerOp<OrderedSliceRead>(
+                     b, dialect == "cpu", loc, TypeRange{type(v.getType())},
+                     args, {axis(args.size())})->getResult(0));
       return;
     }
     for (Value x : op.getOperands())
       args.push_back(splat(map.lookupOrDefault(x)));
-    OperationState state(op.getLoc(), op.getName());
-    state.addOperands(args);
-    state.addAttributes(op.getAttrs());
-    state.addTypes(type(v.getType()));
-    map.map(v, b.create(state)->getResult(0));
+    auto *member = op.clone();
+    member->setOperands(args);
+    member->getResult(0).setType(type(v.getType()));
+    map.map(v, b.insert(member)->getResult(0));
   };
   for (Operation &op : body.without_terminator()) {
     if (&op == fold.getOperation()) {
@@ -368,7 +365,8 @@ bool widenPublication(scf::ForOp outer, StringRef dialect,
       SmallVector<Value> args{map.lookup(store.getValue()), out};
       for (Value i : store.getIndices().drop_back())
         args.push_back(map.lookupOrDefault(i));
-      slice("slice_write", args, {}, store.getIndices().size() - 1);
+      createOwnerOp<OrderedSliceWrite>(b, dialect == "cpu", loc, {}, args,
+                                       {axis(store.getIndices().size())});
     } else {
       lower(op);
     }

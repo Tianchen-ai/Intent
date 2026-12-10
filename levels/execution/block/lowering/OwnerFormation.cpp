@@ -1,0 +1,88 @@
+#include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/execution/block/ir/Dialect.h"
+#include "mlir/Bytecode/BytecodeOpInterface.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Transforms/DialectConversion.h"
+
+#define GET_OP_CLASSES
+#include "intentdsl/levels/algorithm/kir/Ops.h.inc"
+#define GET_OP_CLASSES
+#include "intentdsl/levels/execution/block/Ops.h.inc"
+
+namespace CI_UNIT_NAMESPACE {
+namespace {
+using namespace mlir;
+using namespace intentdsl;
+
+template <typename Source, typename Target>
+struct FormOwnerOp : OpConversionPattern<Source> {
+  using OpConversionPattern<Source>::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(Source source, typename Source::Adaptor operands,
+                                ConversionPatternRewriter &rw) const override {
+    auto target = rw.create<Target>(source.getLoc(), source->getResultTypes(),
+                                    operands.getOperands(), source->getAttrs());
+    if constexpr (Source::template hasTrait<OpTrait::OneRegion>())
+      rw.inlineRegionBefore(source.getBody(), target.getBody(),
+                            target.getBody().end());
+    rw.replaceOp(source, target->getResults());
+    return success();
+  }
+};
+
+template <typename... Sources>
+compilerinfra::DialectGate ownerGate() {
+  compilerinfra::DialectGate gate;
+  (gate.illegalOps.insert(Sources::getOperationName().str()), ...);
+  return gate;
+}
+} // namespace
+
+compilerinfra::DialectGate registerOwnerFormation(compilerinfra::Unit &unit,
+                                                  compilerinfra::DialectGate &panelGate) {
+  for (auto name : {kir::PanelProgram::getOperationName(),
+                    kir::OwnerEnd::getOperationName()})
+    panelGate.illegalOps.insert(name.str());
+  auto dialects = [](DialectRegistry &registry) {
+    registry.insert<kir::KirDialect, iblock::IblockDialect>();
+  };
+  unit.patterns.push_back(
+      {{"panel-program", "block@panels", compilerinfra::PatternKind::Conversion,
+        {kir::PanelProgram::getOperationName().str(),
+         kir::OwnerEnd::getOperationName().str()},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const compilerinfra::TargetProfile &) {
+          patterns.add<FormOwnerOp<kir::PanelProgram, iblock::PanelProgram>,
+                       FormOwnerOp<kir::OwnerEnd, iblock::end>>(
+              *converter, patterns.getContext());
+        },
+        true, {}, dialects},
+       COMPILERINFRA_SOURCE});
+  auto gate = ownerGate<kir::OrderedOwnerSpace, kir::OrderedSliceRead,
+                        kir::OrderedSliceWrite, kir::OrderedLaneSplat,
+                        kir::OrderedLaneSum, kir::OrderedOwnerAtomic,
+                        kir::OwnerEnd, kir::PanelProgram>();
+  unit.patterns.push_back(
+      {{"owner-formation", "block@formed", compilerinfra::PatternKind::Conversion,
+        {gate.illegalOps.begin(), gate.illegalOps.end()},
+        [](RewritePatternSet &patterns, TypeConverter *converter,
+           const compilerinfra::TargetProfile &) {
+          patterns.add<
+              FormOwnerOp<kir::OrderedOwnerSpace, iblock::OrderedOwnerSpace>,
+              FormOwnerOp<kir::OrderedSliceRead, iblock::OrderedSliceRead>,
+              FormOwnerOp<kir::OrderedSliceWrite, iblock::OrderedSliceWrite>,
+              FormOwnerOp<kir::OrderedLaneSplat, iblock::OrderedLaneSplat>,
+              FormOwnerOp<kir::OrderedLaneSum, iblock::OrderedLaneSum>,
+              FormOwnerOp<kir::OrderedOwnerAtomic, iblock::OrderedOwnerAtomic>,
+              FormOwnerOp<kir::OwnerEnd, iblock::end>>(*converter,
+                                                       patterns.getContext());
+        },
+        true, {}, dialects},
+       COMPILERINFRA_SOURCE});
+  return gate;
+}
+} // namespace CI_UNIT_NAMESPACE

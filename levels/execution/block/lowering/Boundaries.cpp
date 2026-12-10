@@ -2,6 +2,7 @@
 #include "intentdsl/levels/execution/block/ir/ScaleDispatch.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "intentdsl/levels/algorithm/kir/ir/Dialect.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/Permutation.h"
@@ -30,6 +31,7 @@ void registerRowTransforms(Unit &);
 void registerOwnerCandidates(Unit &);
 void registerMatrixPrograms(Unit &);
 DialectGate registerRowToOwner(Unit &);
+DialectGate registerOwnerFormation(Unit &, DialectGate &);
 void cleanRowProjection(OpPassManager &);
 namespace block = intentdsl::block;
 namespace {
@@ -37,7 +39,7 @@ struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Form)
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<intentdsl::iblock::IblockDialect, arith::ArithDialect,
+    registry.insert<intentdsl::kir::KirDialect, arith::ArithDialect,
                     memref::MemRefDialect>();
   }
 
@@ -123,6 +125,7 @@ void bind(Unit &unit) {
   };
   registerRowTransforms(unit);
   auto rowGate = registerRowToOwner(unit);
+  auto ownerGate = registerOwnerFormation(unit, rowGate);
   unit.contributions.push_back(
       {{"carry-storage", "block@panels",
         [](OpPassManager &pm, const TargetProfile &p) {
@@ -230,7 +233,8 @@ void bind(Unit &unit) {
             }
             return m.emitError("expected an owner or matrix program at ") << phase,
                    failure();
-          }, phase == "panels" ? rowGate : DialectGate{},
+          }, phase == "panels" ? rowGate
+                              : phase == "formed" ? ownerGate : DialectGate{},
           [phase](DialectRegistry &registry) {
             if (phase == "panels" || phase == "formed")
               registry.insert<intentdsl::iblock::IblockDialect>();

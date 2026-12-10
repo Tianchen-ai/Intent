@@ -11,13 +11,15 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
 #define GET_OP_CLASSES
 #include "Ops.cpp.inc"
 namespace {
-template <typename... Ops> constexpr bool allCanonical() {
-  return (Ops::template hasTrait<mlir::OpTrait::IsCanonicalKIR>() && ...);
+template <typename... Ops> constexpr bool allKIROps() {
+  return ((Ops::template hasTrait<mlir::OpTrait::IsCanonicalKIR>() ||
+           Ops::template hasTrait<mlir::OpTrait::IsKIROwner>()) && ...);
 }
 } // namespace
 
@@ -26,10 +28,10 @@ void intentdsl::kir::KirDialect::initialize() {
 #define GET_TYPEDEF_LIST
 #include "Storage.cpp.inc"
       >();
-  static_assert(allCanonical<
+  static_assert(allKIROps<
 #define GET_OP_LIST
 #include "Ops.cpp.inc"
-      >(), "KirDialect accepts canonical author operations only");
+      >(), "each KIR op belongs to the author or owner representation");
   addOperations<
 #define GET_OP_LIST
 #include "Ops.cpp.inc"

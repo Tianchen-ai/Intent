@@ -1,4 +1,5 @@
 #include "Combine.h"
+#include "OwnerAssembly.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "BoundExtent.h"
@@ -710,15 +711,13 @@ FailureOr<bool> formPanelProgram(func::FuncOp fn, StringRef dialect,
     if (isOpTriviallyDead(op))
       op->erase();
   OpBuilder b(&bb.front());
-  OperationState state(fn.getLoc(), (dialect + ".panel_program").str());
-  state.addRegion();
-  auto *program = b.create(state);
+  auto *program = createOwnerOp<PanelProgram>(b, dialect == "cpu", fn.getLoc());
   auto &body = program->getRegion(0).emplaceBlock();
   body.getOperations().splice(body.end(), bb.getOperations(),
                               std::next(program->getIterator()),
                               bb.back().getIterator());
   b.setInsertionPointToEnd(&body);
-  b.create(OperationState(fn.getLoc(), (dialect + ".end").str()));
+  createOwnerOp<OwnerEnd>(b, dialect == "cpu", fn.getLoc());
   fn->removeAttr("kir.structured");
   return true;
 }

@@ -14,7 +14,7 @@ compilerinfra_unit(SOURCES analysis/TileContracts.cpp lowering/TileExpressions.c
   cost/Ordered.cpp cost/Contraction.cpp ir/Dialect.cpp ir/RegisterTiles.cpp analysis/VerifyTiles.cpp analysis/Contraction.cpp analysis/SharedReads.cpp analysis/FoldIssue.cpp analysis/Verify.cpp lowering/Boundaries.cpp ${strategies} transforms/Normalize.cpp transforms/ForwardOwners.cpp transforms/GroupReads.cpp
   transforms/OwnerDependence.cpp transforms/MappedOwnerProduct.cpp transforms/MemberTiles.cpp transforms/StripProjection.cpp transforms/StripContraction.cpp transforms/StripPrefix.cpp transforms/ScatterAddresses.cpp transforms/AtomicFolds.cpp transforms/StripFastPaths.cpp transforms/OwnerStrips.cpp transforms/OnlineFragments.cpp transforms/OwnerStrip.cpp transforms/DataGuardedRange.cpp transforms/OwnerCandidates.cpp transforms/IndexedCarries.cpp transforms/TileForwarding.cpp transforms/ColumnFold.cpp transforms/SelectionTiles.cpp
   analysis/OwnerUniformity.cpp transforms/OwnerPredication.cpp
-  transforms/OwnerConversion.cpp transforms/OwnerSCF.cpp lowering/RowToOwner.cpp
+  transforms/OwnerConversion.cpp transforms/OwnerSCF.cpp lowering/OwnerFormation.cpp lowering/RowToOwner.cpp
   LINK_LIBRARIES ${parent} MLIRAnalysis MLIRSCFUtils
   TABLEGEN
     "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=block"
