@@ -22,23 +22,39 @@ struct UsePromotedSlice : OpRewritePattern<OrderedSliceRead> {
       result.buffer = stage.getResult(0);
       if (stage.getNumResults() > 1)
         result.transpose = stage.getResult(1);
-    } else if (op->hasAttr("dsa.panel_paged") && s) {
+    } else if (auto page = op->getAttrOfType<IntegerAttr>("dsa.panel_paged");
+               page && s) {
       auto type = cast<MemRefType>(op.getView().getType());
       auto coords = op.getIndices();
       auto strides = t.fn.getArgAttrOfType<DenseI64ArrayAttr>(
           cast<BlockArgument>(op.getView()).getArgNumber(), "block.strides");
-      t.fillVec(result.buffer, t.cI64(t.S * result.pitch),
-                t.b.create<arith::ConstantOp>(
-                    op.getLoc(), t.b.getZeroAttr(type.getElementType())));
-      t.fence(FenceScope::Compute);
-      t.forLoop(t.cI64(0), s->count, t.cI64(1), [&](Value j) {
+      auto pad = [&] {
+        t.fillVec(result.buffer, t.cI64(t.S * result.pitch),
+                  t.b.create<arith::ConstantOp>(
+                      op.getLoc(), t.b.getZeroAttr(type.getElementType())));
+        t.fence(FenceScope::Compute);
+      };
+      auto zero = t.cI64(0);
+      if (result.pitch != result.members)
+        pad();
+      else
+        t.ifThen(t.lt(s->count, t.cI64(t.S)), pad);
+
+      Value first = t.toI64(t.at(coords[1], s, zero, zero, zero));
+      Value pageSize = t.cI64(page.getInt());
+      // One DMA per live page segment, including a split starting mid-page.
+      t.forLoop(zero, t.add(s->count, first), pageSize, [&](Value boundary) {
+        Value j = t.max(zero, t.sub(boundary, first));
         SmallVector<Value> cs, st;
         for (auto [i, v] : llvm::enumerate(coords)) {
-          cs.push_back(t.toI64(t.at(v, s, t.cI64(0), j, t.cI64(0))));
+          cs.push_back(t.toI64(t.at(v, s, zero, j, zero)));
           st.push_back(t.cI64(strides[i]));
         }
-        t.transfer(t.offset(result.buffer, t.mul(j, t.cI64(result.pitch))),
-                   t.makeAddr(op.getView(), cs, st), t.cI64(result.members));
+        Value count = t.min(t.sub(pageSize, cs[1]), t.sub(s->count, j));
+        copyPanel(t.b, op.getLoc(),
+                  t.offset(result.buffer, t.mul(j, t.cI64(result.pitch))),
+                  t.makeAddr(op.getView(), cs, st), count, result.members,
+                  result.pitch, strides[1]);
       });
       t.fence(FenceScope::Transfer);
       if (op->getAttrOfType<DenseI64ArrayAttr>("dsa.member_offsets").size() >

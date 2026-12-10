@@ -49,7 +49,11 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       };
       flag("dsa.owner_uniform", pf->ownerUniform.contains(op));
       flag("dsa.prefix_restricted", pf->prefixRestricted.contains(op));
-      flag("dsa.panel_paged", pf->pagedReads.contains(op));
+      int64_t pageSize = pf->pagedReads.lookup(op);
+      auto page = pageSize ? b.getI64IntegerAttr(pageSize) : IntegerAttr{};
+      if (assign && page)
+        op->setAttr("dsa.panel_paged", page);
+      ok &= op->getAttr("dsa.panel_paged") == page;
       int64_t width = pf->memberWidths.lookup(op);
       auto panelWidth = width ? b.getI64IntegerAttr(width) : IntegerAttr{};
       if (assign && panelWidth)

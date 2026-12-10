@@ -1,3 +1,4 @@
+#include "../lowering/PanelCoordinates.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
@@ -6,6 +7,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include <numeric>
@@ -251,8 +253,10 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
   constexpr int64_t S = 64;
   const int64_t divRows = std::gcd(M, caps->divisionGroupRows);
 
+  llvm::DenseSet<Operation *> ownerUniform;
   auto rowInvariant = [&](Value v, Value loopIv = {}) {
-    if (!ownerValueDependsOn(v, rowArg))
+    if (ownerUniform.contains(v.getDefiningOp()) ||
+        !ownerValueDependsOn(v, rowArg))
       return !loopIv || !ownerValueDependsOn(v, loopIv);
     return false;
   };
@@ -278,8 +282,7 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
     auto coords = sl->getOperands().drop_front(isWrite ? 2 : 1);
     auto hit = llvm::find(coords, lastCoord);
     if (int64_t(coords.size()) != rank - 1 || hit == coords.end() ||
-        llvm::count(coords, lastCoord) != 1 ||
-        (!isWrite && coords.back() != lastCoord))
+        llvm::count(coords, lastCoord) != 1)
       return false;
     for (Value c : coords)
       if (c != lastCoord && !rowInvariant(c, loopIv))
@@ -343,7 +346,9 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
   };
   SmallVector<SlotRequest, 16> slotRequests;
   llvm::DenseMap<Operation *, int64_t> memberWidths;
-  llvm::DenseSet<Operation *> ownerUniform, prefixRestricted, pagedReads;
+  llvm::DenseSet<Operation *> prefixRestricted;
+  llvm::DenseMap<Operation *, int64_t> pagedReads;
+  bool shiftedReads = false;
   bool needsStripIndices = false;
   SmallVector<Operation *, 8> scratchAnchors;
   SmallVector<Operation *, 4> invLoads;
@@ -406,7 +411,7 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
       return false;
 
     llvm::DenseSet<Operation *> indexOps;
-    llvm::DenseSet<Operation *> paged;
+    llvm::DenseMap<Operation *, int64_t> paged;
     int64_t K = -1;
     Value iv = loop.getInductionVar();
     vals[iv] = {false, true, 0, {}};
@@ -418,7 +423,11 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
         if (!halfTy && (et.isBF16() || et.isF16()))
           halfTy = et;
         auto coords = sub->getOperands().drop_front();
-        if (!coords.empty() && coords.back() == iv) {
+        auto shift = coords.empty()
+                         ? std::nullopt
+                         : panelCoordinateOffset(coords.back(), iv);
+        if (shift && (!*shift || (loop.isDefinedOutsideOfLoop(*shift) &&
+                                 rowInvariant(*shift, iv)))) {
           auto sh = layout(sub->getOperand(0), "block.shape");
           int64_t rank =
               cast<MemRefType>(sub->getOperand(0).getType()).getRank();
@@ -440,22 +449,32 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
       auto cast = coords[0].getDefiningOp<arith::IndexCastOp>();
       auto ld = cast ? cast.getIn().getDefiningOp<memref::LoadOp>()
                      : memref::LoadOp{};
-      if (!rem || rem.getLhs() != iv || !ld || ld.getIndices().size() != 1)
+      if (!rem || !ld || ld.getIndices().size() != 1)
         continue;
       auto addr = ld.getIndices()[0].getDefiningOp<arith::AddIOp>();
       if (!addr)
         continue;
+      Value origin = addr.getLhs();
       auto div = addr.getRhs().getDefiningOp<arith::FloorDivSIOp>();
+      if (!div) {
+        div = addr.getLhs().getDefiningOp<arith::FloorDivSIOp>();
+        origin = addr.getRhs();
+      }
+      Value position = rem.getLhs();
+      auto shift = panelCoordinateOffset(position, iv);
       auto dim = rem.getRhs().getDefiningOp<memref::DimOp>();
-      if (!isa<BlockArgument>(ld.getMemref()) || !div || div.getLhs() != iv ||
-          div.getRhs() != rem.getRhs() || !dim ||
-          !isa<BlockArgument>(dim.getSource()) || !dim.getConstantIndex() ||
-          !rowInvariant(addr.getLhs(), iv) ||
-          !loop.isDefinedOutsideOfLoop(addr.getLhs()) ||
+      auto pageSize = getConstantIntValue(rem.getRhs());
+      if (!pageSize && dim && isa<BlockArgument>(dim.getSource()) &&
+          dim.getConstantIndex())
+        pageSize = layout(dim.getSource(), "block.shape")[*dim.getConstantIndex()];
+      if (!isa<BlockArgument>(ld.getMemref()) || !div ||
+          div.getLhs() != position || div.getRhs() != rem.getRhs() ||
+          !shift || (*shift && (!loop.isDefinedOutsideOfLoop(*shift) ||
+                                !rowInvariant(*shift, iv))) ||
+          !rowInvariant(origin, iv) ||
           !isa<BlockArgument>(view) ||
-          layout(view, "block.shape")[1] !=
-              layout(dim.getSource(), "block.shape")[*dim.getConstantIndex()] ||
-          layout(view, "block.shape")[1] <= 0 ||
+          !pageSize || *pageSize <= 0 ||
+          layout(view, "block.shape")[1] != *pageSize ||
           !llvm::all_of(coords.drop_front(2), [&](Value c) {
             auto i = vals.find(c);
             return i != vals.end() && i->second.invariant();
@@ -468,10 +487,25 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
            {rem.getOperation(), cast.getOperation(), ld.getOperation(),
             addr.getOperation(), div.getOperation()})
         indexOps.insert(idx);
-      paged.insert(&read);
+      if (*shift)
+        indexOps.insert(position.getDefiningOp());
+      if (!loop.isDefinedOutsideOfLoop(origin)) {
+        auto index = origin.getDefiningOp<arith::IndexCastOp>();
+        auto base = index ? index.getIn().getDefiningOp<memref::LoadOp>()
+                          : memref::LoadOp{};
+        if (!base || !isa<BlockArgument>(base.getMemref()))
+          return false;
+        indexOps.insert(index);
+        indexOps.insert(base);
+        invLoads.push_back(base);
+      }
+      paged[&read] = *pageSize;
       invLoads.push_back(ld);
-      K = layout(ld.getMemref(), "block.shape")[0] *
-          layout(view, "block.shape")[1];
+      int64_t extent;
+      if (llvm::MulOverflow(layout(ld.getMemref(), "block.shape")[0],
+                            *pageSize, extent) || (K >= 0 && extent != K))
+        return false;
+      K = extent;
     }
     if (auto dimOp = loop.getUpperBound().getDefiningOp<memref::DimOp>()) {
       if (!isa<BlockArgument>(dimOp.getSource()) || !dimOp.getConstantIndex())
@@ -629,12 +663,24 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
               bop.getAttrOfType<IntegerAttr>("axis").getInt() != sh.size() - 1)
             return false;
         }
-        if ((!gather && !checkSlice(&bop, iv, iv, kTok, kFeat)) || kTok != K)
+        if (!gather) {
+          Value coordinate = bop.getOperands().back();
+          auto shift = panelCoordinateOffset(coordinate, iv);
+          if (!shift ||
+              (*shift && (!loop.isDefinedOutsideOfLoop(*shift) ||
+                          !rowInvariant(*shift, iv) ||
+                          !rowInvariant(loop.getLowerBound()) ||
+                          !rowInvariant(loop.getUpperBound()))) ||
+              !checkSlice(&bop, coordinate, iv, kTok, kFeat))
+            return false;
+          shiftedReads |= bool(*shift);
+        }
+        if (kTok != K)
           return false;
         Value arithmetic = bop.getResult(0);
         bool transpose = carryInputs.contains(arithmetic);
         if (gather)
-          pagedReads.insert(&bop);
+          pagedReads[&bop] = paged.lookup(&bop);
         if (transpose)
           slotRequests.push_back({&bop, {S * pitch(kFeat) * hb,
                                          pitch(kFeat) * S * hb}});
@@ -1073,7 +1119,8 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
     return {};
   }
 
-  if (!halfTy || wramBytes > ms->wramBytes || scratchAnchors.empty())
+  if (!halfTy || wramBytes > ms->wramBytes || scratchAnchors.empty() ||
+      (M < 16 && ownerUniform.empty() && !shiftedReads && pagedReads.empty()))
     return {};
 
   // Verify via CompilerInfra proveValueReplay that every resident owner_slice
@@ -1344,7 +1391,7 @@ panelFoldSupply(func::FuncOp fn, const compilerinfra::TargetProfile &p,
   auto axes = fn.front().front().getAttrOfType<DenseI64ArrayAttr>("axes");
   if (axes)
     for (int a = axes.size() - 1; a >= 0; --a)
-      for (int64_t m : {64, 32, 16})
+      for (int64_t m : {64, 32, 16, 8, 4, 2, 1})
         if (auto plan = planPanelSupply(a, m, fn, p, offsets))
           return plan;
   return {};

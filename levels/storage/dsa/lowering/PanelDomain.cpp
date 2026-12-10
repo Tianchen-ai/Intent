@@ -49,7 +49,9 @@ void PanelTiling::geometry(Strip &s) {
   auto extent =
       s.tiles->getAttrOfType<IntegerAttr>("dsa.strip_extent").getInt();
   Value limit = cI64(extent), zero = cI64(0), latest = zero, earliest = limit;
-  if (s.tiles->hasAttr("dsa.paged_bounds")) {
+  bool uniformBounds = s.tiles->hasAttr("dsa.paged_bounds") ||
+                       s.tiles->hasAttr("dsa.shifted_bounds");
+  if (uniformBounds) {
     s.lower = toI64(at(s.lower, nullptr, zero, zero, zero));
     s.upper = toI64(at(s.upper, nullptr, zero, zero, zero));
   } else if (s.window) {
@@ -86,9 +88,7 @@ void PanelTiling::geometry(Strip &s) {
   }
   b.setInsertionPointToStart(s.tiles.getBody());
   s.start = toI64(s.tiles.getInductionVar());
-  s.count =
-      min(cI64(S),
-          sub(s.tiles->hasAttr("dsa.paged_bounds") ? s.upper : limit, s.start));
+  s.count = min(cI64(S), sub(uniformBounds ? s.upper : limit, s.start));
   s.full =
       b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, s.count, cI64(S));
   if (s.window) {

@@ -1,3 +1,4 @@
+#include "PanelCoordinates.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
@@ -218,14 +219,27 @@ struct PromoteSliceRead : OpRewritePattern<OrderedSliceRead> {
       for (size_t i = 0; i < pitches.size(); i += 2)
         if (pitches[i] == columns)
           pitch = pitches[i + 1];
-    Value point = read.getIndices().back();
-    Value origin = strip ? strip.getInductionVar() : point;
+    unsigned axis = read.getIndices().size() - 1;
+    Value origin;
+    Value shift;
     int64_t extent, tile;
     if (strip) {
+      auto points = cast<scf::ForOp>(read->getParentOp());
+      auto offset = panelCoordinateOffset(read.getIndices()[axis],
+                                          points.getInductionVar());
+      if (!offset)
+        return failure();
+      shift = *offset;
+      origin = strip.getInductionVar();
       extent = strip->getAttrOfType<IntegerAttr>("dsa.strip_extent").getInt();
       tile = rows;
     } else {
       auto ownerRows = OwnerRows(space);
+      auto it = llvm::find(read.getIndices(), ownerRows.coordinate);
+      if (it == read.getIndices().end())
+        return failure();
+      axis = it - read.getIndices().begin();
+      origin = *it;
       extent = ownerRows.extent;
       tile = ownerRows.tile;
     }
@@ -250,17 +264,21 @@ struct PromoteSliceRead : OpRewritePattern<OrderedSliceRead> {
             : value;
       };
       SmallVector<Value> coords, pitches;
-      for (Value v : read.getIndices().drop_back())
-        coords.push_back(coordinate(v));
-      coords.push_back(coordinate(origin));
+      Value first = coordinate(origin);
+      for (auto [i, v] : llvm::enumerate(read.getIndices()))
+        coords.push_back(i == axis ? first : coordinate(v));
+      if (shift)
+        coords[axis] = b.create<arith::AddIOp>(loc, first, coordinate(shift));
       for (int64_t stride : strides.asArrayRef().drop_back())
         pitches.push_back(c(stride));
       Value source = b.create<LinearAddressOp>(loc, externalView, view, coords, pitches);
       Value dst = b.create<LocalViewOp>(loc, privateView, storage, c(offsets[0]));
       Value live = c(rows);
-      bool tail = extent % tile != 0;
+      bool shiftedBounds = strip && strip->hasAttr("dsa.shifted_bounds");
+      bool tail = shiftedBounds || extent % tile != 0;
       if (strip || tail) {
-        Value remaining = b.create<arith::SubIOp>(loc, c(extent), coords.back());
+        Value stop = shiftedBounds ? coordinate(strip.getUpperBound()) : c(extent);
+        Value remaining = b.create<arith::SubIOp>(loc, stop, first);
         if (!strip)
           remaining = b.create<arith::MaxSIOp>(loc, remaining, c(0));
         live = b.create<arith::MinSIOp>(loc, live, remaining);
@@ -281,7 +299,7 @@ struct PromoteSliceRead : OpRewritePattern<OrderedSliceRead> {
           at.create<scf::YieldOp>(loc);
         });
       }
-      copyPanel(b, loc, dst, source, live, columns, pitch, strides[strides.size() - 2]);
+      copyPanel(b, loc, dst, source, live, columns, pitch, strides[axis]);
       b.create<FenceOp>(loc, FenceScope::Transfer);
       SmallVector<Value, 2> staged{dst};
       if (offsets.size() == 2) {
@@ -294,8 +312,10 @@ struct PromoteSliceRead : OpRewritePattern<OrderedSliceRead> {
     }
     auto resident = panelView(b, loc, stage.getResult(0), b.getIndexAttr(rows),
                                columns, pitch, 1);
-    Value index = strip ? b.create<arith::SubIOp>(loc, point, origin).getResult()
-                        : b.create<arith::ConstantIndexOp>(loc, 0).getResult();
+    Value index = strip
+        ? b.create<arith::SubIOp>(loc, cast<scf::ForOp>(read->getParentOp())
+                                          .getInductionVar(), origin).getResult()
+        : b.create<arith::ConstantIndexOp>(loc, 0).getResult();
     b.modifyOpInPlace(read, [&] {
       read.getViewMutable().set(resident);
       read.getIndicesMutable().assign(ValueRange{index});

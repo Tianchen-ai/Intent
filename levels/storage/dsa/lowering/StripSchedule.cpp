@@ -1,3 +1,4 @@
+#include "PanelCoordinates.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
@@ -94,11 +95,20 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
   bool paged = llvm::any_of(loop.getBody()->getOperations(), [](Operation &o) {
     return o.hasAttr("dsa.panel_paged");
   });
+  bool shifted = llvm::any_of(loop.getBody()->getOps<iblock::OrderedSliceRead>(),
+                              [&](iblock::OrderedSliceRead read) {
+    if (read.getIndices().empty() || read->hasAttr("dsa.panel_paged"))
+      return false;
+    auto offset = panelCoordinateOffset(read.getIndices().back(),
+                                        loop.getInductionVar());
+    return offset && *offset;
+  });
   APInt bound;
   ubIsFullDimK |= matchPattern(loop.getUpperBound(), m_ConstantInt(&bound)) &&
                   bound.getSExtValue() == K;
-  bool hasWindow = !paged && (!matchPattern(loop.getLowerBound(), m_Zero()) ||
-                              !ubIsFullDimK);
+  bool hasWindow = !paged && !shifted &&
+                   (!matchPattern(loop.getLowerBound(), m_Zero()) ||
+                    !ubIsFullDimK);
   auto isFloatConstPred = [](Value v,
                              llvm::function_ref<bool(const APFloat &)> pred) {
     auto c = v ? v.getDefiningOp<arith::ConstantOp>() : arith::ConstantOp{};
@@ -206,6 +216,7 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
       return failure();
   if (!field(loop, "dsa.strip_extent", b.getI64IntegerAttr(K)) ||
       !field(loop, "dsa.paged_bounds", paged ? b.getUnitAttr() : UnitAttr{}) ||
+      !field(loop, "dsa.shifted_bounds", shifted ? b.getUnitAttr() : UnitAttr{}) ||
       !field(loop, "dsa.window_bounds",
              hasWindow ? b.getUnitAttr() : UnitAttr{}) ||
       !field(loop, "dsa.trim_prefix",

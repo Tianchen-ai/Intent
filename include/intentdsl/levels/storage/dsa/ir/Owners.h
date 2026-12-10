@@ -105,7 +105,7 @@ struct PanelFoldSupply {
   llvm::DenseMap<mlir::Operation *, llvm::SmallVector<mlir::Type, 2>> residentTypes;
   llvm::DenseSet<mlir::Operation *> ownerUniform;
   llvm::DenseSet<mlir::Operation *> prefixRestricted;
-  llvm::DenseSet<mlir::Operation *> pagedReads;
+  llvm::DenseMap<mlir::Operation *, int64_t> pagedReads;
   bool needsStripIndices = false;
   int64_t divisionGroupRows = 1;
   llvm::SmallVector<int64_t> paddedWidths; // logical width, local row pitch
