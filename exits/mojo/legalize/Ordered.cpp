@@ -100,8 +100,10 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
                                batchAttr.getInt() ||
         guards.size() != 1 || branches.size() != 1 || winBufs.size() != 1 ||
         addrBufs.size() > 1)
-      return prog.emitError(
-          "invalid or incomplete Mojo windowed score metadata");
+      return prog.emitError("invalid or incomplete Mojo windowed score metadata")
+          << " (guards " << guards.size() << ", branches " << branches.size()
+          << ", score buffers " << winBufs.size() << ", address buffers "
+          << addrBufs.size() << ")";
     int64_t slots = winAttr.getInt(), batch = batchAttr.getInt();
     Value scoreBuf = winBufs[0];
     Operation *scoreAlloc = scoreBuf.getDefiningOp();

@@ -913,22 +913,30 @@ struct OrderedLowerer {
       Value val = map.lookup(op.getOperand(0));
       Value off = map.lookup(op.getOperand(2));
       Value ptr = map.lookup(op.getOperand(1));
-      Value addr =
-          batch == 1
-              ? makeAddr(b, loc, ptr, {off}, {1})
-              : makeAddr(b, loc, ptr,
-                         {off, constIdx(b, loc, laneIdx)}, {batch, 1});
+      auto storage = cast<MemRefType>(op.getOperand(1).getType());
+      Value addr;
+      if (storage.getRank() == 2)
+        addr = makeAddr(b, loc, ptr, {off, map.lookup(op.getOperand(3))},
+                        {storage.getDimSize(1), 1});
+      else if (batch == 1)
+        addr = makeAddr(b, loc, ptr, {off}, {1});
+      else
+        addr = makeAddr(b, loc, ptr, {off, constIdx(b, loc, laneIdx)}, {batch, 1});
       makeOp(b, loc, "store_scalar", {ptr, addr, val});
       return success();
     }
     if (n == "cpu.buffer_load") {
       Value off = map.lookup(op.getOperand(1));
       Value ptr = map.lookup(op.getOperand(0));
-      Value addr =
-          batch == 1
-              ? makeAddr(b, loc, ptr, {off}, {1})
-              : makeAddr(b, loc, ptr,
-                         {off, constIdx(b, loc, laneIdx)}, {batch, 1});
+      auto storage = cast<MemRefType>(op.getOperand(0).getType());
+      Value addr;
+      if (storage.getRank() == 2)
+        addr = makeAddr(b, loc, ptr, {off, map.lookup(op.getOperand(2))},
+                        {storage.getDimSize(1), 1});
+      else if (batch == 1)
+        addr = makeAddr(b, loc, ptr, {off}, {1});
+      else
+        addr = makeAddr(b, loc, ptr, {off, constIdx(b, loc, laneIdx)}, {batch, 1});
       Value res = makeOp(b, loc, "load_scalar", {ptr, addr},
                          {op.getResult(0).getType()})
                       ->getResult(0);
@@ -1753,9 +1761,10 @@ struct OrderedLowerer {
           makeOp(b, loc, "store_slice", {storage, offset, getBatchVec(raw, lanes)});
         } else {
           materializeScalarLanes(raw, lanes);
+          auto type = cast<MemRefType>(op.getOperand(1).getType());
           for (auto &lane : lanes) {
             Value offset = makeAddr(b, loc, storage,
-                {lane.lookup(token), lane.lookup(op.getOperand(3))}, {batch, 1});
+                {lane.lookup(token), lane.lookup(op.getOperand(3))}, {type.getDimSize(1), 1});
             makeOp(b, loc, "store_scalar", {storage, offset, lane.lookup(raw)});
           }
         }
@@ -1764,13 +1773,13 @@ struct OrderedLowerer {
       // Keep the group buffer as the backing store of a wide member until its
       // consumer writes the member out. The vector read is already in CPU IR.
       if (auto read = dyn_cast<vector::TransferReadOp>(op);
-          read && read->hasOneUse() &&
+          chunkedMode && read && read->hasOneUse() &&
           (*read->getUsers().begin())->getName().getStringRef() == "cpu.lane_vector" &&
           privateStacks.lookup(read.getSource()) == wideAccBuf && wideAccBuf)
         continue;
       if (op.getName().getStringRef() == "cpu.lane_vector")
         if (auto read = op.getOperand(0).getDefiningOp<vector::TransferReadOp>();
-            read && privateStacks.lookup(read.getSource()) == wideAccBuf && wideAccBuf) {
+            chunkedMode && read && privateStacks.lookup(read.getSource()) == wideAccBuf && wideAccBuf) {
           wideBufValues.insert(op.getResult(0));
           continue;
         }
@@ -2189,7 +2198,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
   OperationState progState(loc, "mojo_row.ordered_program");
   progState.addAttribute("grain", b.getI64IntegerAttr(grain));
   if (windowAttr) {
-    progState.addAttribute("owner_batch", b.getI64IntegerAttr(batch));
+    progState.addAttribute("owner_batch", b.getI64IntegerAttr(ownerStep));
     progState.addAttribute("window_slots", windowAttr);
   }
   progState.addRegion();
@@ -2562,7 +2571,7 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
            {b.getNamedAttr(
                 "rows", b.getI64IntegerAttr(foldTile ? ownerStep : panel->tokens)),
             b.getNamedAttr("cols",
-                           b.getI64IntegerAttr(foldTile ? foldTile[1] : batch)),
+                           b.getI64IntegerAttr(foldTile ? foldTile[1] : ownerStep)),
             b.getNamedAttr("dtype",
                            b.getI64IntegerAttr(
                                foldPanel ? (foldPanel.getElementType().isBF16() ? 1 : 2)

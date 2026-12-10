@@ -37,28 +37,73 @@ void bindResults(ValueRange source, ValueRange projected, OwnerBindings members)
     member.map(source, projected.slice(lane * source.size(), source.size()));
 }
 
-void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings members);
+void projectLaneUses(Operation &clone, int64_t row) {
+  Value lane;
+  clone.walk([&](Operation *op) {
+    StringRef name = op->getName().getStringRef();
+    bool laneOp = name == "cpu.owner_lane";
+    if (!laneOp) {
+      if (name != "cpu.buffer_load" && name != "cpu.buffer_store")
+        return;
+      auto *buffer = op->getOperand(name == "cpu.buffer_store" ? 1 : 0).getDefiningOp();
+      if (!buffer || !buffer->hasAttr("cpu.interleaved_score_window"))
+        return;
+    }
+    if (!lane) {
+      OpBuilder b(&clone);
+      lane = b.create<arith::ConstantIndexOp>(clone.getLoc(), row);
+    }
+    if (laneOp) {
+      op->getResult(0).replaceAllUsesWith(lane);
+      op->erase();
+    } else {
+      op->insertOperands(op->getNumOperands(), lane);
+    }
+  });
+}
 
-void projectRegion(OpBuilder &b, Block &source, OwnerBindings members) {
+void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings members,
+                    bool sharedOwnerProof);
+
+void projectRegion(OpBuilder &b, Block &source, OwnerBindings members,
+                   bool sharedOwnerProof) {
   SmallVector<Operation *> ops;
   for (Operation &inst : source.without_terminator())
     ops.push_back(&inst);
-  projectMembers(b, ops, members);
+  projectMembers(b, ops, members, sharedOwnerProof);
   auto *yield = source.getTerminator();
   b.create<scf::YieldOp>(yield->getLoc(), projectValues(yield->getOperands(), members));
 }
 
-void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings members) {
+void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings members,
+                    bool sharedOwnerProof) {
   auto &first = members.front();
   auto shared = [&](Value value) { return isShared(value, members); };
   for (auto *op : ops) {
+    if (op->getName().getStringRef() == "cpu.owner_lane") {
+      for (auto [i, member] : llvm::enumerate(members))
+        member.map(op->getResult(0), b.create<arith::ConstantIndexOp>(op->getLoc(), i));
+      continue;
+    }
     bool common = !op->getNumRegions() && isMemoryEffectFree(op) &&
                   llvm::all_of(op->getOperands(), shared);
+    // Some target arithmetic expands a proven group bound into several
+    // instructions. The proof stays on the result of that expansion.
+    common |= sharedOwnerProof && op->hasAttr("cpu.owner_common") &&
+              !op->getNumRegions() && op->getNumResults() == 1;
     if (auto quotient = dyn_cast<arith::FloorDivSIOp>(op);
         quotient && op->hasAttr("cpu.owner_group_quotient"))
       common |= getConstantIntValue(quotient.getRhs()) == int64_t(members.size());
-    if (common || uniformOwnerInputs(*op, shared)) {
+    if (common || uniformOwnerInputs(*op, shared) || op->hasAttr("cpu.group_once") ||
+        op->hasAttr("cpu.interleaved_score_window")) {
       auto *inst = b.clone(*op, first);
+      if (op->hasAttr("cpu.interleaved_score_window")) {
+        auto storage = cast<MemRefType>(op->getResult(0).getType());
+        auto layout = MemRefType::get({storage.getDimSize(0), int64_t(members.size())},
+                                      storage.getElementType());
+        inst->getResult(0).setType(layout);
+        inst->setAttr("elements", b.getI64IntegerAttr(layout.getNumElements()));
+      }
       for (auto &member : llvm::drop_begin(members))
         member.map(op->getResults(), inst->getResults());
       continue;
@@ -75,7 +120,7 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
             for (auto &member : body)
               member.map(loop.getInductionVar(), iv);
             bindResults(loop.getRegionIterArgs(), carry, body);
-            projectRegion(nested, *loop.getBody(), body);
+            projectRegion(nested, *loop.getBody(), body, sharedOwnerProof);
           });
       projected->setAttrs(loop->getAttrs());
       bindResults(loop.getResults(), projected.getResults(), members);
@@ -95,13 +140,13 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
           continue;
         b.setInsertionPointToStart(&target.emplaceBlock());
         SmallVector<IRMapping> branchMembers(members.begin(), members.end());
-        projectRegion(b, source.front(), branchMembers);
+        projectRegion(b, source.front(), branchMembers, sharedOwnerProof);
       }
       bindResults(branch.getResults(), projected.getResults(), members);
       continue;
     }
-    for (auto &member : members)
-      b.clone(*op, member);
+    for (auto [i, member] : llvm::enumerate(members))
+      projectLaneUses(*b.clone(*op, member), i);
   }
 }
 
@@ -113,11 +158,12 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
   auto grain = space.getAttrOfType<IntegerAttr>("cpu.grain");
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
   auto pitch = space.getAttrOfType<IntegerAttr>("cpu.owner_pitch");
+  bool shiftedMatrix = pitch && machine.materializeMatrixScores;
   if (!width || width.getInt() < 2 || !axis || !grain || !axes ||
       grain.getInt() % width.getInt() ||
       space.hasAttr("cpu.explicit_owner_group") || space.hasAttr("cpu.fold_tile") ||
-      space.hasAttr("cpu.owner_packet") ||
-      (machine.materializeMatrixScores && space.hasAttr("cpu.batch_score_window")) ||
+      (!shiftedMatrix && (space.hasAttr("cpu.owner_packet") ||
+       (machine.materializeMatrixScores && space.hasAttr("cpu.batch_score_window")))) ||
       space.hasAttr("cpu.column_partitions") ||
       space.hasAttr("cpu.owner_vector_lanes"))
     return;
@@ -128,16 +174,19 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
       ownerRadices(space).front() != pos)
     return;
   bool unsupported = space.walk([&](Operation *op) {
-    if (op->hasAttr("cpu.prefix_bound") || op->hasAttr("cpu.score_product") ||
-        op->hasAttr("cpu.group_once") ||
-        op->getName().getStringRef() == "cpu.owner_lane")
+    if (op->hasAttr("cpu.prefix_bound") ||
+        (op->hasAttr("cpu.score_product") &&
+         !(shiftedMatrix && op->hasAttr("cpu.group_score_load"))) ||
+        (!shiftedMatrix && (op->hasAttr("cpu.group_once") ||
+         op->getName().getStringRef() == "cpu.owner_lane")))
       return WalkResult::interrupt();
     for (Value value : op->getResults()) {
-      if (auto type = dyn_cast<VectorType>(value.getType()); type && type.getRank() > 1)
+      if (auto type = dyn_cast<VectorType>(value.getType()); type && type.getRank() > 1 &&
+          !(shiftedMatrix && op->getParentOfType<scf::ExecuteRegionOp>()))
         return WalkResult::interrupt();
       if (machine.materializeMatrixScores && isa<RankedTensorType>(value.getType())) {
         auto member = kir::memberAxis(value);
-        if (!member || kir::memberExtent(fn, value, "cpu.shape") >= 64)
+        if (!member || (!shiftedMatrix && kir::memberExtent(fn, value, "cpu.shape") >= 64))
           return WalkResult::interrupt();
       }
     }
@@ -153,6 +202,11 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
                                         body.getTerminator()->getIterator()))
     ops.push_back(&op);
   OpBuilder b(startOp);
+  if (shiftedMatrix)
+    for (Operation *op : ops)
+      if (op->getName().getStringRef() == "cpu.local_buffer" &&
+          op->getAttrOfType<StringAttr>("role") == "score_window")
+        op->setAttr("cpu.interleaved_score_window", b.getUnitAttr());
   SmallVector<IRMapping> members(lanes);
   Value start = body.getArgument(pos);
   auto loc = space.getLoc();
@@ -168,9 +222,13 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
     Value offset = b.create<arith::ConstantIndexOp>(loc, lane);
     members[lane].map(start, b.create<arith::AddIOp>(loc, base, offset).getResult());
   }
-  projectMembers(b, ops, members);
+  projectMembers(b, ops, members, shiftedMatrix);
   for (auto *op : llvm::reverse(ops))
     op->erase();
+  if (shiftedMatrix) {
+    space.removeAttr("cpu.owner_packet");
+    space.walk([](Operation *op) { op->removeAttr("cpu.packet_offset"); });
+  }
   space.setAttr("cpu.explicit_owner_group", b.getUnitAttr());
 }
 
