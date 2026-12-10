@@ -1,4 +1,7 @@
 #include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
@@ -19,10 +22,14 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/CSE.h"
 
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
+
 namespace intentdsl::cpu {
 using namespace mlir;
 namespace {
-bool hasSharedPointWork(scf::ForOp first, scf::ForOp second) {
+bool hasSharedPointWork(scf::ForOp first, scf::ForOp second,
+                        llvm::function_ref<bool(Value, Value)> sameCapture = {}) {
   DenseMap<Value, Value> common{{second.getInductionVar(),
                                  first.getInductionVar()}};
   unsigned computations = 0;
@@ -34,11 +41,17 @@ bool hasSharedPointWork(scf::ForOp first, scf::ForOp second) {
       if (!OperationEquivalence::isEquivalentTo(
               &peer, &op,
               [&](Value lhs, Value rhs) {
-                return success(common.lookup(rhs) == lhs);
+                return success(common.lookup(rhs) == lhs ||
+                               (sameCapture && sameCapture(lhs, rhs)));
               },
               nullptr, OperationEquivalence::IgnoreLocations))
         continue;
       common.try_emplace(op.getResult(0), peer.getResult(0));
+      if (sameCapture) {
+        if (isa<math::ExpOp, math::Exp2Op>(op))
+          return true;
+        break;
+      }
       if (!isa<memref::LoadOp>(op) && !op.getResult(0).getType().isIndex() &&
           ++computations >= 2)
         return true;
@@ -48,7 +61,8 @@ bool hasSharedPointWork(scf::ForOp first, scf::ForOp second) {
   return false;
 }
 
-void fuseReadOnlyPointLoops(Operation &space, const RowMachine &caps) {
+void fuseReadOnlyPointLoops(func::FuncOp fn, Operation &task, Operation &space,
+                            const RowMachine &caps, const CallFacts &facts) {
   IRRewriter rewriter(space.getContext());
   auto eligible = [](scf::ForOp loop) {
     return loop && loop.getNumResults() != 0 && loop->getAttrs().empty() &&
@@ -83,6 +97,93 @@ void fuseReadOnlyPointLoops(Operation &space, const RowMachine &caps) {
       eliminateCommonSubExpressions(rewriter, dominance, op);
     }
   });
+
+  if (!caps.materializeMatrixScores || !caps.vectorBits)
+    return;
+  auto &body = space.getRegion(0).front();
+  auto immutable = immutableOwnerViews(fn, task, space, facts);
+  if (immutable.empty())
+    return;
+  auto readOnly = [&](Operation *op) {
+    if (auto read = dyn_cast<memref::LoadOp>(op))
+      return immutable.contains(read.getMemref());
+    if (auto read = dyn_cast<OrderedSliceRead>(op))
+      return immutable.contains(read.getView());
+    return !op->getNumRegions() && isPure(op);
+  };
+  // Move the second sweep above the first writeback when its inputs are
+  // immutable. Fuse only when this exposes a shared exponential to CSE.
+  for (auto first : llvm::make_early_inc_range(body.getOps<scf::ForOp>())) {
+    if (!first.getNumResults() ||
+        (first.getBody()->getOps<math::Exp2Op>().empty() &&
+         first.getBody()->getOps<math::ExpOp>().empty()))
+      continue;
+    Operation *next = first->getNextNode();
+    while (next && (readOnly(next) || isa<OrderedSliceWrite>(next)))
+      next = next->getNextNode();
+    auto second = dyn_cast_or_null<scf::ForOp>(next);
+    if (!second || first->getAttrs() != second->getAttrs() ||
+        first.getLowerBound() != second.getLowerBound() ||
+        first.getUpperBound() != second.getUpperBound() ||
+        first.getStep() != second.getStep() ||
+        !llvm::all_of(first.getBody()->without_terminator(),
+                      [&](Operation &op) { return readOnly(&op); }) ||
+        !llvm::all_of(second.getBody()->without_terminator(),
+                      [&](Operation &op) { return readOnly(&op); }))
+      continue;
+    int64_t registers = 0;
+    SmallVector<Value> carries(first.getInitArgs());
+    llvm::append_range(carries, second.getInitArgs());
+    for (Value carry : carries) {
+      int64_t width = isa<RankedTensorType>(carry.getType())
+                          ? kir::memberExtent(fn, carry, "cpu.shape") : 1;
+      registers += width > 0 ? llvm::divideCeil(width, caps.vectorBits / 32)
+                             : caps.ownerRegisters;
+    }
+    if (registers > caps.ownerRegisters / 2)
+      continue;
+    auto same = [&](auto &self, Value lhs, Value rhs) -> bool {
+      if (lhs == rhs)
+        return true;
+      auto *a = lhs.getDefiningOp();
+      auto *b = rhs.getDefiningOp();
+      return a && b && a->getBlock() == &body && b->getBlock() == &body &&
+             readOnly(a) && readOnly(b) &&
+             cast<OpResult>(lhs).getResultNumber() == cast<OpResult>(rhs).getResultNumber() &&
+             OperationEquivalence::isEquivalentTo(
+                 a, b, [&](Value x, Value y) { return success(self(self, x, y)); },
+                 nullptr, OperationEquivalence::IgnoreLocations);
+    };
+    if (!hasSharedPointWork(first, second,
+                            [&](Value x, Value y) { return same(same, x, y); }))
+      continue;
+    llvm::SetVector<Value> inputs;
+    getUsedValuesDefinedAbove(second.getRegion(), inputs);
+    inputs.insert(second->operand_begin(), second->operand_end());
+    llvm::SetVector<Operation *> hoist;
+    auto canMove = [&](auto &self, Value value) -> bool {
+      auto *def = value.getDefiningOp();
+      if (!def || def->getBlock() != &body || def->isBeforeInBlock(first))
+        return true;
+      if (!readOnly(def))
+        return false;
+      if (!llvm::all_of(def->getOperands(), [&](Value v) { return self(self, v); }))
+        return false;
+      hoist.insert(def);
+      return true;
+    };
+    if (!llvm::all_of(inputs, [&](Value v) { return canMove(canMove, v); }))
+      continue;
+    for (auto *def : hoist)
+      rewriter.moveOpBefore(def, first);
+    auto attrs = first->getAttrDictionary();
+    rewriter.moveOpAfter(second, first);
+    auto fused = fuseIndependentSiblingForLoops(first, second, rewriter);
+    fused->setAttrs(attrs);
+    DominanceInfo dominance(&space);
+    eliminateCommonSubExpressions(rewriter, dominance, &space);
+    break;
+  }
 }
 
 void unrollShortWindow(Operation &space, unsigned budget) {
@@ -399,7 +500,7 @@ struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
         unrollShortWindow(space, caps.windowUnrollBudget);
       if (caps.clampOwnerPrefixes)
         scheduleOwnerPrefixes(fn, space);
-      fuseReadOnlyPointLoops(space, caps);
+      fuseReadOnlyPointLoops(fn, task, space, caps, facts);
       planSharedRegions(space, caps);
       vectorizeOwnerLoop(fn, space, facts, caps);
     }
@@ -575,18 +676,14 @@ bool planWideOwnerTile(func::FuncOp fn, Operation &space, int64_t batch) {
     if (!touchesWide)
       return;
     if (auto loop = dyn_cast<scf::ForOp>(op)) {
-      int64_t wideArgs = 0;
       for (Value init : loop.getInitArgs()) {
         if (isa<RankedTensorType>(init.getType()) && memberLen(init) >= 64) {
-          ++wideArgs;
           int64_t k = memberLen(init);
           if (foundAcc != 0 && foundAcc != k)
             ok = false;
           foundAcc = k;
         }
       }
-      if (wideArgs > 1)
-        ok = false;
       return;
     }
     if (kind == "slice_read" || kind == "slice_write") {

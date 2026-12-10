@@ -54,23 +54,6 @@ void bindOwnerOperations(func::FuncOp fn, OpBuilder &b,
   }
 }
 
-void bindOwnerExp(Operation &owner) {
-  owner.walk([&](math::Exp2Op exp) {
-    if (!getElementTypeOrSelf(exp.getType()).isF32() ||
-        !bitEnumContainsAll(exp.getFastmath(), arith::FastMathFlags::afn))
-      return;
-    OpBuilder b(exp);
-    Location loc = exp.getLoc();
-    Value ln2 = constF32(b, loc, 0.6931471824645996f);
-    if (auto type = dyn_cast<VectorType>(exp.getType()))
-      ln2 = b.create<vector::BroadcastOp>(loc, type, ln2);
-    Value scaled = b.create<arith::MulFOp>(
-        loc, exp.getOperand(), ln2, exp.getFastmath());
-    auto replacement = b.create<math::ExpOp>(loc, scaled, exp.getFastmath());
-    exp.getResult().replaceAllUsesWith(replacement);
-    exp.erase();
-  });
-}
 } // namespace
 
 static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
@@ -262,7 +245,6 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
     makeOp(b, loc, "panel_return", {}, {},
            {b.getNamedAttr("code", b.getI32IntegerAttr(0))});
   makeOp(b, loc, "end");
-  bindOwnerExp(*ownerFn);
 
   // Region 1: entry.c (structured C host function + OpenMP loop + kernel call)
   Block &hBb = prog->getRegion(1).emplaceBlock();

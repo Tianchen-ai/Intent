@@ -31,10 +31,12 @@ int64_t tripCount(func::FuncOp fn, scf::ForOp loop) {
   return staticCpuIndexVal(fn, loop.getUpperBound()).value_or(0);
 }
 
+} // namespace
+
 // The binding's alias groups describe the actual views. Only direct,
 // read-only arguments are admitted, including every alias of each read.
-DenseSet<Value> immutableViews(func::FuncOp fn, Operation &task,
-                              Operation &space, const CallFacts &facts) {
+DenseSet<Value> immutableOwnerViews(func::FuncOp fn, Operation &task,
+                                   Operation &space, const CallFacts &facts) {
   DenseSet<int64_t> writes;
   DenseMap<Value, int64_t> groups;
   for (auto arg : fn.getArguments()) {
@@ -63,6 +65,7 @@ DenseSet<Value> immutableViews(func::FuncOp fn, Operation &task,
   return immutable;
 }
 
+namespace {
 // Reuse an immutable point stream across dependent reductions and writeback.
 // A native packet stays in SSA. A wider row is staged once per owner.
 void retainRowValues(func::FuncOp fn, Operation &space,
@@ -608,7 +611,7 @@ struct TaskInvariantValues
         continue;
       Operation &task = fn.front().front();
       Operation &space = task.getRegion(0).front().front();
-      auto immutable = immutableViews(fn, task, space, facts);
+      auto immutable = immutableOwnerViews(fn, task, space, facts);
       materializeMaskedPrefixes(fn, space, machine, immutable);
       retainRowValues(fn, space, machine, immutable);
       if (registerBytes <= 0 || machine.l1CacheBytes <= registerBytes)
