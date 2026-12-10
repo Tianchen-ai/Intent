@@ -430,7 +430,7 @@ struct LocalIntervalSelect : LocalMapConversion<arith::SelectOp, resultMap> {
     Value end = b.create<arith::MaxSIOp>(loc, begin, endpoint(hi));
     auto address = [&](OpBuilder &at, Value ptr, Value offset) -> Value {
       return at.create<AddressOp>(loc, ptr.getType(), ptr, ValueRange{offset},
-                                  ValueRange{one}, at.getI32IntegerAttr(64));
+                                  ValueRange{one}, 64);
     };
     auto nonempty = [&](Value size, function_ref<void(OpBuilder &)> emit) {
       Value test = b.create<arith::CmpIOp>(loc, Predicate::sgt, size, zero);

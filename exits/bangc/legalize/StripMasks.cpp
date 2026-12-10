@@ -41,9 +41,9 @@ struct StripCompare : LocalMapConversion<arith::CmpFOp, resultMap> {
       return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
     // The runtime implements the ordered and unordered IEEE predicates over
     // FP32 bit patterns using the mtp_372 NRAM comparison primitives.
-    auto result = b.create<VecCmpMaskOp>(op.getLoc(), args.getOutput(), args.getScratch(),
-        lhs, rhs, args.getLanes(), b.getI32IntegerAttr(predicate),
-        b.getBoolAttr(isa<MemRefType>(rhs.getType())));
+    auto result = b.create<VecCmpMaskOp>(
+        op.getLoc(), args.getOutput(), args.getScratch(), lhs, rhs,
+        args.getLanes(), predicate, isa<MemRefType>(rhs.getType()));
     result->setAttr("ci.implementation", b.getStringAttr(implementation));
     bindPatternRuntimeSource(b, *op, profile, implementation);
     b.eraseOp(op);

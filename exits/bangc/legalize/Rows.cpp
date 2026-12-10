@@ -96,8 +96,9 @@ LogicalResult lowerLibraryToCallable(ModuleOp m) {
   OpBuilder b(call);
   auto loc = fn.getLoc();
   fn->setAttr("bangc.entry", b.getStringAttr("intent_enqueue"));
-  auto prog = b.create<RowProgramOp>(loc, layout.getAs<IntegerAttr>("batch"),
-                                    layout.getAs<IntegerAttr>("depth"));
+  auto prog = b.create<RowProgramOp>(
+      loc, layout.getAs<IntegerAttr>("batch").getInt(),
+      layout.getAs<IntegerAttr>("depth").getInt());
   for (auto &region : prog->getRegions())
     b.createBlock(&region);
 

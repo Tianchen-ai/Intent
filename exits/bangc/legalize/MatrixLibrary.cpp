@@ -71,11 +71,10 @@ struct ConvertLibraryMatmul final : OpConversionPattern<LibraryMatmulOp> {
     (*program)->setAttr("cnnl", b.getUnitAttr());
     b.createBlock(&program->getHost());
     auto call = b.create<CnnlMatmulOp>(
-        loc, args.getArgs(), op.getLhsSlotAttr(), op.getRhsSlotAttr(),
-        op.getDstSlotAttr(), op.getBatchAttr(), op.getMAttr(), op.getNAttr(),
-        op.getKAttr(), op.getTransAAttr(), op.getTransBAttr(),
-        op.getLhsBatchStrideAttr(), op.getRhsBatchStrideAttr(),
-        op.getDstBatchStrideAttr(), op.getInDtypeAttr(), op.getOutDtypeAttr());
+        loc, args.getArgs(), op.getLhsSlot(), op.getRhsSlot(), op.getDstSlot(),
+        op.getBatch(), op.getM(), op.getN(), op.getK(), op.getTransA(),
+        op.getTransB(), op.getLhsBatchStride(), op.getRhsBatchStride(),
+        op.getDstBatchStride(), op.getInDtype(), op.getOutDtype());
     call->setAttr("ci.implementation", op.getImplementationAttr());
     call->setAttr("denormal-fp-math", op.getDenormalModeAttr());
     b.eraseOp(op);

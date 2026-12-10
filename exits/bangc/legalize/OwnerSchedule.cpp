@@ -54,16 +54,16 @@ struct ConvertAllocation : OpConversionPattern<dsa::LocalAllocOp> {
   LogicalResult matchAndRewrite(dsa::LocalAllocOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
     Type type = getTypeConverter()->convertType(op.getType());
-    auto alignment = b.getI64IntegerAttr(intentdsl::bangc::localAllocationAlignment);
+    auto alignment = intentdsl::bangc::localAllocationAlignment;
     switch (physicalSpace(cast<MemRefType>(op.getType())).value_or(0)) {
     case 1:
-      b.replaceOpWithNewOp<NramBufferOp>(op, type, args.getElementsAttr(), alignment);
+      b.replaceOpWithNewOp<NramBufferOp>(op, type, args.getElements(), alignment);
       break;
     case 3:
-      b.replaceOpWithNewOp<WramBufferOp>(op, type, args.getElementsAttr(), alignment);
+      b.replaceOpWithNewOp<WramBufferOp>(op, type, args.getElements(), alignment);
       break;
     case 4:
-      b.replaceOpWithNewOp<SramBufferOp>(op, type, args.getElementsAttr(), alignment);
+      b.replaceOpWithNewOp<SramBufferOp>(op, type, args.getElements(), alignment);
       break;
     default: return b.notifyMatchFailure(op, "cannot allocate external memory");
     }
@@ -77,7 +77,7 @@ struct ConvertAddress : OpConversionPattern<dsa::LinearAddressOp> {
                                 ConversionPatternRewriter &b) const override {
     auto address = b.replaceOpWithNewOp<AddressOp>(
         op, getTypeConverter()->convertType(op.getType()), args.getBase(),
-        args.getCoordinates(), args.getStrides(), b.getI32IntegerAttr(64));
+        args.getCoordinates(), args.getStrides(), 64);
     for (StringRef attr : {"block.tile_axes", "block.tile_sizes"})
       if (auto fact = op->getAttr(attr))
         address->setAttr(("bangc." + attr.drop_front(6)).str(), fact);
@@ -228,10 +228,8 @@ struct ConvertPanelPrimitive : OpConversionPattern<Source> {
                                 ConversionPatternRewriter &b) const override {
     if (auto error = profile.checkImplementation(implementation))
       return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
-    OperationState state(op.getLoc(), Target::getOperationName());
-    state.addTypes(op->getResultTypes());
-    state.addOperands(args.getOperands());
-    state.addAttributes(op->getAttrs());
+    auto loc = op.getLoc();
+    Target native;
     if constexpr (std::is_same_v<Target, TileTransposeOp>) {
       auto dst = cast<MemRefType>(args.getOperands().front().getType());
       unsigned bits = dst.getElementTypeBitWidth();
@@ -240,17 +238,25 @@ struct ConvertPanelPrimitive : OpConversionPattern<Source> {
       auto instruction = bits == 8 ? TransposeInstruction::B8
                          : bits == 16 ? TransposeInstruction::B16
                                       : TransposeInstruction::B32;
-      state.addAttribute("instruction", TransposeInstructionAttr::get(
-                                           b.getContext(), instruction));
-    }
-    if constexpr (std::is_same_v<Source, dsa::FinitePanelOp>) {
+      native = b.template create<Target>(loc, args.getOutput(), args.getInput(),
+                                         args.getRows(), args.getColumns(),
+                                         instruction);
+    } else if constexpr (std::is_same_v<Source, dsa::FinitePanelOp>) {
       Type element = cast<MemRefType>(args.getInput().getType()).getElementType();
       Value exponent = b.create<arith::ConstantIntOp>(
-          op.getLoc(), element.isF16() ? 0x7c00 : 0x7f80, 32);
-      state.addOperands(exponent);
+          loc, element.isF16() ? 0x7c00 : 0x7f80, 32);
+      native = b.template create<Target>(loc, args.getInput(), args.getScratch(),
+                                         args.getElements(), exponent);
+    } else if constexpr (std::is_same_v<Source, dsa::NormalProductPanelOp>) {
+      native = b.template create<Target>(
+          loc, args.getInput(), args.getMagnitudeScratch(),
+          args.getFlagScratch(), args.getElements(), args.getScratchElements());
+    } else {
+      native = b.template create<Target>(loc, op->getResultTypes(),
+                                         args.getOperands());
     }
-    state.addAttribute("ci.implementation", b.getStringAttr(implementation));
-    auto native = b.create(state);
+    native->setDiscardableAttrs(op->getDiscardableAttrDictionary());
+    native->setAttr("ci.implementation", b.getStringAttr(implementation));
     bindPatternRuntimeSource(b, *op, profile, implementation);
     b.replaceOp(op, native->getResults());
     return success();

@@ -50,7 +50,7 @@ Value address(OpBuilder &b, Location loc, Value base, ValueRange indices,
   }
   Type element = cast<MemRefType>(base.getType()).getElementType();
   return b.create<AddressOp>(loc, pointerType(b, element), base, coords, steps,
-                              b.getI32IntegerAttr(64));
+                             64);
 }
 
 template <typename Access>
@@ -182,7 +182,7 @@ struct CompareExternalWords : OpConversionPattern<arith::CmpIOp> {
         b.setInsertionPoint(load);
         auto ptr = b.create<AddressOp>(
             loc, pointerType(b, b.getI32Type()), load.getPtr(), ValueRange{},
-            ValueRange{}, b.getI32IntegerAttr(64));
+            ValueRange{}, 64);
         Value low = b.create<arith::MulIOp>(loc, load.getIndex(), integer(b, loc, 2));
         Value high = b.create<arith::AddIOp>(loc, low, integer(b, loc, 1));
         return {b.create<LoadScalarOp>(loc, b.getI32Type(), ptr, low),
