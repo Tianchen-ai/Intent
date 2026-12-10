@@ -264,9 +264,9 @@ struct PromoteSliceRead : OpRewritePattern<OrderedSliceRead> {
             : value;
       };
       SmallVector<Value> coords, pitches;
-      Value first = coordinate(origin);
       for (auto [i, v] : llvm::enumerate(read.getIndices()))
-        coords.push_back(i == axis ? first : coordinate(v));
+        coords.push_back(coordinate(i == axis ? origin : v));
+      Value first = coords[axis];
       if (shift)
         coords[axis] = b.create<arith::AddIOp>(loc, first, coordinate(shift));
       for (int64_t stride : strides.asArrayRef().drop_back())
