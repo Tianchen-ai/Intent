@@ -490,18 +490,6 @@ void addTaskRules(TerminalPrinter &p) {
                auto kind = view.attrOfType<StringAttr>("kind").getValue();
                std::string vTy = formatWeftType(view.resultType(0));
                std::string resId = irId(view.result(0));
-               if (kind == "fma") {
-                 std::string prodId = resId + "_m";
-                 std::string tB = formatWeftType(view.operandType(1));
-                 std::string tA = formatWeftType(view.operandType(2));
-                 c.line(prodId + "=\"weft_kernel.binary\"(" +
-                        irId(view.operand(1)) + "," + irId(view.operand(2)) +
-                        ") <{kind=\"mul\"}>:(" + tB + "," + tA + ")->" + vTy);
-                 c.line(resId + "=\"weft_kernel.binary\"(" +
-                        irId(view.operand(0)) + "," + prodId +
-                        ") <{kind=\"add\"}>:(" + vTy + "," + vTy + ")->" + vTy);
-                 return llvm::Error::success();
-               }
                SmallVector<std::string> ov;
                for (int64_t x :
                     view.attrOfType<DenseI64ArrayAttr>("over").asArrayRef())

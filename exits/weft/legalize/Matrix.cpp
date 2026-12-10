@@ -19,6 +19,9 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include <algorithm>
+#include "Dialect.h.inc"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
@@ -124,9 +127,8 @@ struct TaskBuilder {
   }
 
   Value bin(StringRef kind, Value lhs, Value rhs, Type resType) {
-    return makeOp(b, loc, "task_binary", {lhs, rhs}, {resType},
-                  {b.getNamedAttr("kind", b.getStringAttr(kind))})
-        ->getResult(0);
+    return b.create<intentdsl::wefthost::TaskBinaryOp>(
+        loc, resType, lhs, rhs, b.getStringAttr(kind), arith::FastMathFlagsAttr{});
   }
 
   Value cmp(StringRef pred, Value lhs, Value rhs, Type resType) {
@@ -710,17 +712,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         Value aSlice =
             tb.sliceSlot(viewArgs[0], slots[0].t, {rowCoords[m], kIv}, true);
         Value aWide = tb.castOp("cast", aSlice, accElem);
-        Value nextP =
-            makeOp(b, loc, "task_contract", {pCarries[m], bWide, aWide},
-                   {vecTy},
-                   {b.getNamedAttr("kind", b.getStringAttr("fma")),
-                    b.getNamedAttr("over", b.getDenseI64ArrayAttr({})),
-                    b.getNamedAttr("acc_type", TypeAttr::get(accElem)),
-                    b.getNamedAttr("engine", b.getStringAttr("auto")),
-                    b.getNamedAttr("allow_subnormal_ftz", b.getBoolAttr(false)),
-                    implNamedAttr})
-                ->getResult(0);
-        yielded.push_back(nextP);
+        Value product = tb.bin("mul", bWide, aWide, vecTy);
+        yielded.push_back(tb.bin("add", pCarries[m], product, vecTy));
       }
       makeOp(b, loc, "task_yield", yielded);
 
@@ -1554,29 +1547,27 @@ void publishWeftMatrixABI(OpPassManager &pm) {
 
 LogicalResult verifyWeftMatrix(ModuleOp m, const TargetProfile &p,
                                bool callable) {
+  using namespace intentdsl::wefthost;
   auto fn = *m.getOps<func::FuncOp>().begin();
-  auto &prog = fn.front().front();
-  if (prog.getNumRegions() != 2 || prog.getRegion(0).empty() ||
-      prog.getRegion(1).empty())
+  auto prog = cast<MatrixProgramOp>(fn.front().front());
+  if (prog.getTask().empty() || prog.getHost().empty())
     return prog.emitError("incomplete weft_host.matrix_program regions");
 
-  auto progImpl = prog.getAttrOfType<FlatSymbolRefAttr>("implementation");
-  auto usesBrg = prog.getAttrOfType<BoolAttr>("uses_brgemm");
-  auto extents = prog.getAttrOfType<DenseI64ArrayAttr>("extents");
-  if (!progImpl || !usesBrg || !extents || extents.size() != 4)
+  StringRef progImpl = prog.getImplementation();
+  bool usesBrg = prog.getUsesBrgemm();
+  auto extents = prog.getExtents();
+  if (extents.size() != 4)
     return prog.emitError("missing matrix_program implementation or extents");
-  if (auto err = p.checkImplementation(progImpl.getValue()))
+  if (auto err = p.checkImplementation(progImpl))
     return prog.emitError() << llvm::toString(std::move(err)), failure();
-  if (usesBrg.getValue() !=
-      progImpl.getValue().starts_with("exits/weft::onednn-brgemm-"))
+  if (usesBrg != progImpl.starts_with("exits/weft::onednn-brgemm-"))
     return prog.emitError(
         "matrix_program uses_brgemm disagrees with bound implementation");
 
-  bool sawContract = false;
+  bool sawContract = false, sawReductionLoop = false;
   bool badWalk =
       m.walk([&](Operation *op) {
-         auto name = op->getName().getStringRef();
-         if (name == "weft_host.address") {
+         if (isa<AddressOp>(op)) {
            auto bits = op->getAttrOfType<IntegerAttr>("index_bits");
            if (!bits || (bits.getInt() != 32 && bits.getInt() != 64)) {
              op->emitError("weft_host.address requires i32 or i64 index_bits");
@@ -1588,22 +1579,20 @@ LogicalResult verifyWeftMatrix(ModuleOp m, const TargetProfile &p,
                  "32-bit Weft matrix address lacks a proven signed i32 range");
              return WalkResult::interrupt();
            }
-         } else if (name == "weft_host.task_contract") {
+         } else if (isa<TaskContractOp>(op)) {
            sawContract = true;
            auto ciImpl = op->getAttrOfType<StringAttr>("ci.implementation");
-           if (!ciImpl || ciImpl.getValue() != progImpl.getValue()) {
+           if (ciImpl != progImpl) {
              op->emitError(
                  "task_contract ci.implementation disagrees with matrix_program");
              return WalkResult::interrupt();
            }
-         } else if (name == "weft_host.host_omp_parallel" ||
-                    name == "weft_host.host_omp_for" ||
-                    name == "weft_host.host_for" ||
-                    name == "weft_host.host_if") {
+         } else if (auto loop = dyn_cast<TaskForOp>(op)) {
+           sawReductionLoop |= !loop.getInits().empty();
+         } else if (isa<HostOmpParallelOp, HostOmpForOp, HostForOp, HostIfOp>(op)) {
            if (op->getNumRegions() != 1 || op->getRegion(0).empty() ||
                op->getRegion(0).front().empty() ||
-               op->getRegion(0).front().back().getName().getStringRef() !=
-                   "weft_host.end") {
+               !isa<EndOp>(op->getRegion(0).front().back())) {
              op->emitError("incomplete Weft host control-flow region");
              return WalkResult::interrupt();
            }
@@ -1612,9 +1601,9 @@ LogicalResult verifyWeftMatrix(ModuleOp m, const TargetProfile &p,
        }).wasInterrupted();
   if (badWalk)
     return failure();
-  if (extents[2] > 0 && !sawContract)
+  if (extents[2] > 0 && !sawContract && (usesBrg || !sawReductionLoop))
     return prog.emitError(
-        "non-empty matrix reduction requires a bound weft_host.task_contract");
+        "non-empty matrix reduction requires a bound contraction or native reduction loop");
 
   if (failed(weftTerminalPrinter().verify(m, p)))
     return failure();
@@ -1624,7 +1613,7 @@ LogicalResult verifyWeftMatrix(ModuleOp m, const TargetProfile &p,
       return fn.emitError("missing synchronous Weft matrix host entry");
     llvm::SmallVector<char> expected;
     llvm::raw_svector_ostream os(expected);
-    if (auto err = describeWeftMatrixPackage(fn, prog, os))
+    if (auto err = describeWeftMatrixPackage(fn, *prog, os))
       return fn.emitError() << llvm::toString(std::move(err)), failure();
     auto pkg = m->getAttrOfType<StringAttr>("weft_host.package");
     if (!pkg || pkg.getValue() != StringRef(expected.data(), expected.size()))

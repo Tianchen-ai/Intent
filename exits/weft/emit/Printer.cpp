@@ -66,7 +66,7 @@ TerminalPrinter weftTerminalPrinter() {
       TaskAtomicRmwOp::getOperationName(), "ordering",
       {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
   p.allowEnumStringAttr(TaskContractOp::getOperationName(), "kind",
-                        {"outer_contract", "contract", "fma"});
+                        {"outer_contract", "contract"});
   p.allowEnumStringAttr(TaskContractOp::getOperationName(), "engine",
                         {"auto", "vector", "onednn-brgemm-f32",
                          "onednn-brgemm-f16", "onednn-brgemm-bf16",

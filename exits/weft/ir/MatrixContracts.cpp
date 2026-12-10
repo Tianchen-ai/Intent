@@ -231,8 +231,7 @@ void registerWeftMatrixContracts(Unit &u) {
       return llvm::Error::success();
     };
     c.verify = [checkMatrixProgram](Operation *op) -> LogicalResult {
-      if ((op->getNumOperands() != 2 && op->getNumOperands() != 3) ||
-          op->getNumResults() != 1)
+      if (op->getNumOperands() != 2 || op->getNumResults() != 1)
         return failure();
       auto eng = op->getAttrOfType<StringAttr>("engine");
       auto ftz = op->getAttrOfType<BoolAttr>("allow_subnormal_ftz");
@@ -242,8 +241,7 @@ void registerWeftMatrixContracts(Unit &u) {
           !ftz || ftz.getValue() || op->hasAttr("kir.storage") || !kind ||
           !accAttr)
         return failure();
-      if ((op->getNumOperands() == 2 && kind.getValue() != "outer_contract") ||
-          (op->getNumOperands() == 3 && kind.getValue() != "fma"))
+      if (kind.getValue() != "outer_contract")
         return failure();
       std::string accSp = formatWeftScalar(accAttr.getValue());
       if (accSp != "f32" && accSp != "si32")
@@ -252,13 +250,11 @@ void registerWeftMatrixContracts(Unit &u) {
         return success();
       for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
         if (p->getName().getStringRef() == "weft_host.owner_program")
-          return success(op->getNumOperands() == 2 &&
-                         kind.getValue() == "outer_contract" && accSp == "f32");
+          return success(accSp == "f32");
       return failure();
     };
     TypedContract tc;
-    tc.shape.minOperands = 2;
-    tc.shape.maxOperands = 3;
+    tc.shape.minOperands = tc.shape.maxOperands = 2;
     tc.shape.minResults = 1;
     tc.shape.maxResults = 1;
     tc.operandTypes = {ScalarTypeKind::Any};
@@ -293,8 +289,7 @@ void registerWeftMatrixContracts(Unit &u) {
       return llvm::Error::success();
     };
     c.verify = [checkMatrixProgram](Operation *op) -> LogicalResult {
-      if ((op->getNumOperands() != 2 && op->getNumOperands() != 3) ||
-          op->getNumResults() != 1)
+      if (op->getNumOperands() != 2 || op->getNumResults() != 1)
         return failure();
       auto eng = op->getAttrOfType<StringAttr>("engine");
       auto ftz = op->getAttrOfType<BoolAttr>("allow_subnormal_ftz");
@@ -304,8 +299,7 @@ void registerWeftMatrixContracts(Unit &u) {
           op->hasAttr("kir.storage") || !kind || !accAttr ||
           !accAttr.getValue().isF32())
         return failure();
-      if ((op->getNumOperands() == 2 && kind.getValue() != "outer_contract") ||
-          (op->getNumOperands() == 3 && kind.getValue() != "fma"))
+      if (kind.getValue() != "outer_contract")
         return failure();
       for (Value opnd : op->getOperands()) {
         Type t = opnd.getType();
@@ -320,8 +314,7 @@ void registerWeftMatrixContracts(Unit &u) {
           checkMatrixProgram(op, "exits/weft::weft-f32-panel-fma", false));
     };
     TypedContract tc;
-    tc.shape.minOperands = 2;
-    tc.shape.maxOperands = 3;
+    tc.shape.minOperands = tc.shape.maxOperands = 2;
     tc.shape.minResults = 1;
     tc.shape.maxResults = 1;
     tc.operandTypes = {ScalarTypeKind::Any};

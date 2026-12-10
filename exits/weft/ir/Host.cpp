@@ -50,15 +50,12 @@ struct WeftTaskContractModel
     return {};
   }
   LogicalResult verifyShapeAndTypes(Operation *op) const {
-    if ((op->getNumOperands() != 2 && op->getNumOperands() != 3) ||
-        op->getNumResults() != 1)
+    if (op->getNumOperands() != 2 || op->getNumResults() != 1)
       return failure();
     auto kind = op->getAttrOfType<StringAttr>("kind");
     auto acc = op->getAttrOfType<TypeAttr>("acc_type");
     if (!kind || !acc)
       return failure();
-    if (op->getNumOperands() == 3)
-      return success(kind.getValue() == "fma");
     return success(kind.getValue() == "outer_contract" ||
                    kind.getValue() == "contract");
   }
