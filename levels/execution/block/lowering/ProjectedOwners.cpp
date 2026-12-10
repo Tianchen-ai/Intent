@@ -56,44 +56,6 @@ struct IndexedOwners {
   static constexpr bool linearCompact = false;
 };
 
-template <typename Emit>
-LogicalResult rewriteMemberMap(kir::Map map, kir::Map::Adaptor adaptor,
-                               ConversionPatternRewriter &rw) {
-  return rewritePointwise<Emit>(map, adaptor.getOperands(), rw);
-}
-
-struct FormMemberMap : OpConversionPattern<kir::Map> {
-  using OpConversionPattern::OpConversionPattern;
-
-  LogicalResult matchAndRewrite(kir::Map map, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    using Emit = decltype(&rewriteMemberMap<Add>);
-    auto rewrite = llvm::StringSwitch<Emit>(map.getOpcode())
-        .Case("add", rewriteMemberMap<Add>)
-        .Case("sub", rewriteMemberMap<Binary<arith::SubFOp, arith::SubIOp>>)
-        .Case("mul", rewriteMemberMap<Binary<arith::MulFOp, arith::MulIOp>>)
-        .Case("fdiv", rewriteMemberMap<Binary<arith::DivFOp, arith::DivSIOp>>)
-        .Case("maximum", rewriteMemberMap<Binary<arith::MaximumFOp, arith::MaxSIOp>>)
-        .Case("exp", rewriteMemberMap<Unary<math::ExpOp>>)
-        .Case("sqrt", rewriteMemberMap<Unary<math::SqrtOp>>)
-        .Case("rsqrt", rewriteMemberMap<Unary<math::RsqrtOp>>)
-        .Case("cast", rewriteMemberMap<Cast>)
-        .Case("select", rewriteMemberMap<Select>)
-        .Case("bit_and", rewriteMemberMap<BitAnd>)
-        .Case("bit_xor", rewriteMemberMap<IntegerBinary<arith::XOrIOp>>)
-        .Case("shl", rewriteMemberMap<IntegerBinary<arith::ShLIOp>>)
-        .Case("shr", rewriteMemberMap<IntegerBinary<arith::ShRUIOp>>)
-        .Case("gt", rewriteMemberMap<Compare<arith::CmpFPredicate::OGT,
-                                              arith::CmpIPredicate::sgt>>)
-        .Case("ne", rewriteMemberMap<Compare<arith::CmpFPredicate::UNE,
-                                              arith::CmpIPredicate::ne>>)
-        .Default(nullptr);
-    if (!rewrite)
-      return rw.notifyMatchFailure(map, "unsupported member expression");
-    return rewrite(map, adaptor, rw);
-  }
-};
-
 struct FormProjectedOwner : OpConversionPattern<kir::OrderedOwnerSpace> {
   FormProjectedOwner(TypeConverter &converter, MLIRContext *ctx,
                      const RowCapacity &caps)
@@ -314,7 +276,7 @@ void registerProjectedOwners(Unit &unit, DialectGate &gate) {
         patterns.add<Read<IndexedOwners>, Write<IndexedOwners>,
                      Ordinal<IndexedOwners>, MemberIndex<IndexedOwners>,
                      Gather<IndexedOwners>, ReserveTicket<IndexedOwners>,
-                     ScatterUnique<IndexedOwners>, FormMemberMap,
+                     ScatterUnique<IndexedOwners>, FormMemberMap<kir::Map>,
                      ReadOwner<IndexedOwners>, WriteOwner<IndexedOwners>,
                      ColumnSum<IndexedOwners>, Scan<IndexedOwners>,
                      Uniform<IndexedOwners>, Welford<IndexedOwners>,

@@ -213,13 +213,6 @@ void intentdsl::cpu::CpuDialect::initialize() {
       CpuSliceTiledAccessModel<OrderedSliceRead, false>>(*ctx);
   OrderedSliceWrite::attachInterface<
       CpuSliceTiledAccessModel<OrderedSliceWrite, true>>(*ctx);
-  read::attachInterface<CpuScalarElementAccessModel<read, 0, 1>>(*ctx);
-  OwnerReadOp::attachInterface<CpuScalarElementAccessModel<OwnerReadOp, 0, 1>>(
-      *ctx);
-  OwnerWriteOp::attachInterface<
-      CpuScalarElementAccessModel<OwnerWriteOp, 0, 1, 1>>(*ctx);
-  Dialect_MemberLoad::attachInterface<
-      CpuScalarElementAccessModel<Dialect_MemberLoad, 0, 1>>(*ctx);
   BufferLoad::attachInterface<CpuScalarElementAccessModel<BufferLoad, 0, 1>>(
       *ctx);
   BufferStore::attachInterface<CpuScalarElementAccessModel<BufferStore, 1, 2>>(

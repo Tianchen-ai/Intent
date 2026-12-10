@@ -142,43 +142,6 @@ struct Rows {
       return RankedTensorType::get({ShapedType::kDynamic}, t.getElementType());
     return type;
   }
-  Operation *inst(Operation *source, StringRef kind, ValueRange args,
-                  TypeRange results, ArrayRef<NamedAttribute> attrs = {}) {
-    SmallVector<Type> types;
-    for (Type type : results)
-      types.push_back(memberType(type));
-    Location loc = source->getLoc();
-    auto create = [&]<typename Op>() {
-      return b.create<Op>(loc, types, args, attrs).getOperation();
-    };
-    if (kind == "read")
-      return create.template operator()<MemberRead>();
-    if (kind == "write")
-      return create.template operator()<MemberWrite>();
-    if (kind == "count_keys")
-      return create.template operator()<MemberHistogram>();
-    if (kind == "ordinal")
-      return create.template operator()<MemberOrdinal>();
-    if (kind == "member_index")
-      return create.template operator()<MemberIndex>();
-    if (kind == "index_read")
-      return create.template operator()<MemberGather>();
-    if (kind == "atomic_add")
-      return create.template operator()<MemberTicket>();
-    if (kind == "unique_put")
-      return create.template operator()<MemberScatter>();
-    if (kind == "constant")
-      return b.create<arith::ConstantOp>(
-          loc, cast<TypedAttr>(source->getAttr("value")));
-    if (kind == "add") {
-      auto map = b.create<Map>(loc, types.front(), args, "add");
-      map->setAttr("kir.member_projection", b.getUnitAttr());
-      return map;
-    }
-    if (kind == "end")
-      return b.create<OwnerEnd>(loc);
-    llvm_unreachable("invalid indexed member operation");
-  }
   // The source index wrapping select is redundant for a nonnegative owner.
   bool owner(Value index) {
     if (index == iv)
@@ -220,16 +183,15 @@ struct Rows {
                      v.getParentBlock() == domain.getParentBlock()
                  ? v
                  : Value{};
-    auto make = [&](StringRef n, ValueRange args,
-                    ArrayRef<NamedAttribute> attrs = {}) -> Value {
-      return mapped[v] = inst(op, n, args, v.getType(), attrs)->getResult(0);
-    };
+    Location loc = op->getLoc();
+    Type type = memberType(v.getType());
     if (named(op, "kir.constant") && v.getType().isInteger(32))
-      return make("constant", {}, op->getAttrs());
+      return mapped[v] = b.create<arith::ConstantOp>(
+                 loc, cast<TypedAttr>(op->getAttr("value")));
     if (named(op, "kir.view_load") &&
         op->getAttrOfType<StringAttr>("layout") == "ia" &&
         owner(op->getOperand(1)) && op->getOperand(0) == domain)
-      return make("read", {domain, row});
+      return mapped[v] = b.create<MemberRead>(loc, type, domain, row);
     if (mapCode(op, "cast")) {
       Value src = op->getOperand(0);
       if (v.getType() == src.getType())
@@ -237,23 +199,26 @@ struct Rows {
       if (getElementTypeOrSelf(v).isInteger(32) &&
           getElementTypeOrSelf(src).isIndex()) {
         if (linearIndex(src))
-          return make("ordinal", {domain, row});
+          return mapped[v] = b.create<MemberOrdinal>(loc, type, domain, row);
         if (columns(src))
-          return make("member_index", {domain, row});
+          return mapped[v] = b.create<MemberIndex>(loc, type, domain, row);
       }
     }
     if (mapCode(op, "add") && getElementTypeOrSelf(v).isInteger(32)) {
       Value a = expr(op->getOperand(0)), c = expr(op->getOperand(1));
-      if (a && c)
-        return make("add", {a, c});
+      if (a && c) {
+        auto map = b.create<Map>(loc, type, ValueRange{a, c}, "add");
+        map->setAttr("kir.member_projection", b.getUnitAttr());
+        return mapped[v] = map;
+      }
     }
     if (named(op, "kir.gather") && literal(op->getOperand(2), 1)) {
       auto key = expr(op->getOperand(1));
       if (key && isa<RankedTensorType>(key.getType()) &&
-          getElementTypeOrSelf(key).isInteger(32) &&
-          key.getType() == memberType(v.getType()))
-        return make("index_read", {op->getOperand(0), key},
-                    {b.getNamedAttr("in_bounds", b.getUnitAttr())});
+          getElementTypeOrSelf(key.getType()).isInteger(32) &&
+          key.getType() == type)
+        return mapped[v] = b.create<MemberGather>(
+                   loc, type, op->getOperand(0), key, b.getUnitAttr());
     }
     return {};
   }
@@ -267,10 +232,8 @@ struct Rows {
         auto &count = it->second;
         auto result = count.reduce->getResult(0);
         mapped[result] =
-            inst(count.reduce, "count_keys", {op.getOperand(0), row},
-                 result.getType(),
-                 {b.getNamedAttr("span", b.getI64IntegerAttr(count.span))})
-                ->getResult(0);
+            b.create<MemberHistogram>(count.reduce->getLoc(), memberType(result.getType()),
+                                      op.getOperand(0), row, count.span);
       } else if (named(&op, "kir.reduce_by_key")) {
         if (!mapped.count(op.getResult(0)))
           return false;
@@ -285,11 +248,9 @@ struct Rows {
             key.getType() != memberType(op.getResult(0).getType()))
           return false;
         mapped[op.getResult(0)] =
-            inst(&op, "atomic_add", {op.getOperand(0), key, delta},
-                 key.getType(),
-                 {b.getNamedAttr("in_bounds", b.getUnitAttr()),
-                  b.getNamedAttr("ordering", op.getAttr("ordering"))})
-                ->getResult(0);
+            b.create<MemberTicket>(op.getLoc(), key.getType(), op.getOperand(0),
+                                   key, delta, op.getAttrOfType<StringAttr>("ordering"),
+                                   b.getUnitAttr());
       } else if (named(&op, "kir.scatter_unique")) {
         auto key = expr(op.getOperand(1)), v = expr(op.getOperand(3));
         if (!literal(op.getOperand(2), 1) || !key || !v ||
@@ -297,8 +258,8 @@ struct Rows {
             !isa<RankedTensorType>(v.getType()) ||
             !getElementTypeOrSelf(v).isInteger(32))
           return false;
-        inst(&op, "unique_put", {op.getOperand(0), key, v}, {},
-             {b.getNamedAttr("in_bounds", b.getUnitAttr())});
+        b.create<MemberScatter>(op.getLoc(), op.getOperand(0), key, v,
+                                b.getUnitAttr());
       } else if (named(&op, "kir.view_store") &&
                  (op.getAttrOfType<StringAttr>("layout") == "ia" ||
                   op.getAttrOfType<StringAttr>("layout") == "ai") &&
@@ -306,7 +267,7 @@ struct Rows {
         auto v = expr(op.getOperand(1));
         if (!v)
           return false;
-        auto *write = inst(&op, "write", {op.getOperand(0), row, v}, {});
+        auto write = b.create<MemberWrite>(op.getLoc(), op.getOperand(0), row, v);
         if (op.getAttrOfType<StringAttr>("layout") == "ai")
           write->setAttr("axes", b.getDenseI64ArrayAttr({1, 0}));
       } else if (named(&op, "kir.view_load") || named(&op, "kir.gather")) {
@@ -316,7 +277,7 @@ struct Rows {
       } else if (!isMemoryEffectFree(&op))
         return false;
     }
-    inst(&source.back(), "end", {}, {});
+    b.create<OwnerEnd>(source.back().getLoc());
     return true;
   }
 };

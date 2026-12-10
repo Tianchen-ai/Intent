@@ -124,50 +124,13 @@ struct RowProjection {
     return RankedTensorType::get({ShapedType::kDynamic},
                                  getElementTypeOrSelf(t));
   }
-  Operation *emit(Operation *src, StringRef name, ValueRange args,
-                  TypeRange types, ArrayRef<NamedAttribute> attrs = {}) {
-    Location loc = src->getLoc();
-    auto create = [&]<typename Op>() {
-      return b.create<Op>(loc, types, args, attrs).getOperation();
-    };
-    if (name == "read")
-      return create.template operator()<MemberRead>();
-    if (name == "write")
-      return create.template operator()<MemberWrite>();
-    if (name == "read_owner")
-      return create.template operator()<OwnerRead>();
-    if (name == "write_owner")
-      return create.template operator()<OwnerWrite>();
-    if (name == "sum")
-      return create.template operator()<MemberSum>();
-    if (name == "max_num")
-      return create.template operator()<MemberMaxNum>();
-    if (name == "scan_sum")
-      return create.template operator()<MemberScan>();
-    if (name == "column_sum")
-      return create.template operator()<MemberColumnSum>();
-    if (name == "prefix_scatter")
-      return create.template operator()<MemberCompact>();
-    if (name == "write_offsets")
-      return create.template operator()<MemberOffsets>();
-    if (name == "ordinal")
-      return create.template operator()<MemberOrdinal>();
-    if (name == "member_index")
-      return create.template operator()<MemberIndex>();
-    if (name == "uniform")
-      return create.template operator()<MemberUniform>();
-    if (name == "welford")
-      return create.template operator()<MemberMoments>();
-    if (name == "field")
-      return create.template operator()<MomentField>();
-    if (name == "end")
-      return b.create<OwnerEnd>(loc);
-    StringRef opcode = llvm::StringSwitch<StringRef>(name)
-                           .Case("div", "fdiv")
-                           .Case("and", "bit_and")
-                           .Case("xor", "bit_xor")
-                           .Default(name);
-    auto map = b.create<Map>(loc, types.front(), args, opcode);
+  template <typename Op>
+  Op emit(Operation *source, ValueRange args, TypeRange types,
+          ArrayRef<NamedAttribute> attrs = {}) {
+    return b.create<Op>(source->getLoc(), types, args, attrs);
+  }
+  Map emitMap(Operation *source, StringRef opcode, ValueRange args, Type type) {
+    auto map = b.create<Map>(source->getLoc(), type, args, opcode);
     map->setAttr("kir.member_projection", b.getUnitAttr());
     return map;
   }
@@ -219,11 +182,11 @@ struct RowProjection {
           ((!iv && layout == "aa") ||
            (iv && layout == (ownerAxis ? "ai" : "ia") &&
             isIV(op->getOperand(1), iv))))
-        return emit(op, "read", {a, row}, vector(a.getType()))->getResult(0);
+        return emit<MemberRead>(op, {a, row}, vector(a.getType()))->getResult(0);
       if (dims(a).size() != 1)
         return {};
       if (dims(domain).size() == 1 && layout == "a" && dims(a) == dims(domain))
-        return emit(op, "read", {a, row}, vector(a.getType()))->getResult(0);
+        return emit<MemberRead>(op, {a, row}, vector(a.getType()))->getResult(0);
       if (dims(domain).size() != 2)
         return {};
       bool ownerView = !iv && ((layout == "an" && ownerAxis == 0) ||
@@ -233,7 +196,7 @@ struct RowProjection {
         if (broadcasts.contains(a))
           return {};
         owners.insert(a);
-        return emit(op, "read_owner", {a, row}, elem)->getResult(0);
+        return emit<OwnerRead>(op, {a, row}, elem)->getResult(0);
       }
       bool memberView = (layout == "a" && (iv || ownerAxis == 0)) ||
                         (!iv && ownerAxis == 1 && layout == "an");
@@ -241,7 +204,7 @@ struct RowProjection {
         if (owners.contains(a))
           return {};
         broadcasts.insert(a);
-        return emit(op, "read", a, vector(elem))->getResult(0);
+        return emit<MemberRead>(op, a, vector(elem))->getResult(0);
       }
       return {};
     }
@@ -259,9 +222,9 @@ struct RowProjection {
           !map(offset, "mul") || offset.getDefiningOp()->getOperand(0) != iv ||
           !extent(offset.getDefiningOp()->getOperand(1), 1))
         return {};
-      auto ord = emit(op, "ordinal", {domain, row}, vector(counter.getType()))
+      auto ord = emit<MemberOrdinal>(op, {domain, row}, vector(counter.getType()))
                      ->getResult(0);
-      return emit(op, "uniform", {op->getOperand(0), ord}, vector(elem))
+      return emit<MemberUniform>(op, {op->getOperand(0), ord}, vector(elem))
           ->getResult(0);
     }
     auto tensor = dyn_cast<RankedTensorType>(v.getType());
@@ -277,7 +240,7 @@ struct RowProjection {
       if (auto x = project(op->getOperand(0));
           x && x.getType() == vector(elem)) {
         collective = true;
-        return emit(op, "scan_sum", x, x.getType())->getResult(0);
+        return emit<MemberScan>(op, x, x.getType())->getResult(0);
       }
       return {};
     }
@@ -292,7 +255,7 @@ struct RowProjection {
           dims(a).size() != 2 || dims(a)[1] != dims(domain)[0])
         return {};
       collective = true;
-      return emit(op, "column_sum", {a, row}, vector(elem))->getResult(0);
+      return emit<MemberColumnSum>(op, {a, row}, vector(elem))->getResult(0);
     }
     if (auto code = rowReduction(op, iv ? 0 : 1 - ownerAxis);
         !code.empty() && (iv || scalar)) {
@@ -303,12 +266,13 @@ struct RowProjection {
         return {};
       Type acc = narrowPeak ? Type(b.getF32Type()) : elem;
       if (narrowPeak)
-        x = emit(op, "cast", x, vector(acc))->getResult(0);
-      auto *fold =
-          emit(op, code == "add" ? "sum" : "max_num", x, acc);
+        x = emitMap(op, "cast", x, vector(acc))->getResult(0);
+      Operation *fold = code == "add"
+                            ? emit<MemberSum>(op, x, acc).getOperation()
+                            : emit<MemberMaxNum>(op, x, acc).getOperation();
       reassociate(fold);
       collective = true;
-      return narrowPeak ? emit(op, "cast", fold->getResults(), elem)->getResult(0)
+      return narrowPeak ? emitMap(op, "cast", fold->getResults(), elem)->getResult(0)
                         : fold->getResult(0);
     }
     if (!iv && is(op, "kir.slice") &&
@@ -335,21 +299,18 @@ struct RowProjection {
         auto imm = [&](int64_t n) {
           return constant(op, elem, b.getI32IntegerAttr(n));
         };
-        auto plus = emit(op, "add", {x, imm(factor.getInt() - 1)}, x.getType())
+        auto plus = emitMap(op, "add", {x, imm(factor.getInt() - 1)}, x.getType())
                         ->getResult(0);
-        return emit(op, "and", {plus, imm(-factor.getInt())}, x.getType())
+        return emitMap(op, "bit_and", {plus, imm(-factor.getInt())}, x.getType())
             ->getResult(0);
       }
     }
-    auto kind = llvm::StringSwitch<StringRef>(code)
-                    .Cases("add", "sub", "mul", "exp", "rsqrt", "sqrt", code)
-                    .Cases("select", "maximum", "gt", "ne", "cast", code)
-                    .Case("fdiv", "div")
-                    .Case("bit_and", "and")
-                    .Case("bit_xor", "xor")
-                    .Cases("shl", "shr", code)
-                    .Default("");
-    if (kind.empty() || !(elem.isF32() || (binary64Rows && elem.isF64()) || elem.isF16() || elem.isBF16() ||
+    bool supported = llvm::StringSwitch<bool>(code)
+                         .Cases("add", "sub", "mul", "exp", "rsqrt", "sqrt", true)
+                         .Cases("select", "maximum", "gt", "ne", "cast", true)
+                         .Cases("fdiv", "bit_and", "bit_xor", "shl", "shr", true)
+                         .Default(false);
+    if (!supported || !(elem.isF32() || (binary64Rows && elem.isF64()) || elem.isF16() || elem.isBF16() ||
                           elem.isSignlessInteger(32) || elem.isInteger(1)))
       return {};
     SmallVector<Value> args;
@@ -364,9 +325,9 @@ struct RowProjection {
                      [](Value a) { return isa<RankedTensorType>(a.getType()); })
             ? vector(elem)
             : elem;
-    if (kind == "ne" && !isa<RankedTensorType>(t))
+    if (code == "ne" && !isa<RankedTensorType>(t))
       return {};
-    auto *out = emit(op, kind, args, t);
+    auto out = emitMap(op, code, args, t);
     for (auto attr : {"fastmath", "denormal-fp-math"})
       if (op->hasAttr(attr))
         out->setAttr(attr, op->getAttr(attr));
@@ -399,7 +360,10 @@ struct RowProjection {
     written.insert(a);
     if (owned)
       owners.insert(a);
-    emit(s, owned ? "write_owner" : "write", {a, row, val}, {});
+    if (owned)
+      b.create<OwnerWrite>(s->getLoc(), a, row, val);
+    else
+      b.create<MemberWrite>(s->getLoc(), a, row, val);
     return true;
   }
 
@@ -565,11 +529,11 @@ Value RowProjection::projectField(Operation *op) {
       return {};
     auto types =
         b.getTupleType({b.getI32Type(), b.getF32Type(), b.getF32Type()});
-    tuple = emit(fold, "welford", input, types)->getResult(0);
+    tuple = emit<MemberMoments>(fold, input, types)->getResult(0);
     cache[{state, 0}] = tuple;
     collective = true;
   }
-  auto *proj = emit(op, "field", tuple, op->getResultTypes(),
+  auto proj = emit<MomentField>(op, tuple, op->getResultTypes(),
                     {b.getNamedAttr("position", b.getI64IntegerAttr(pos - names.begin()))});
   return proj->getResult(0);
 }
@@ -621,10 +585,10 @@ bool RowProjection::compact(ArrayRef<Operation *> effects) {
   Value ints = project(ones);
   if (!ints)
     return false;
-  Value prefix = emit(scan, "scan_sum", ints, ints.getType())->getResult(0);
-  Value lanes = emit(scatter, "member_index", {domain, row}, ints.getType())
+  Value prefix = emit<MemberScan>(scan, ints, ints.getType())->getResult(0);
+  Value lanes = emit<MemberIndex>(scatter, {domain, row}, ints.getType())
                     ->getResult(0);
-  emit(scatter, "prefix_scatter", {dst, cnt, row, project(pred), prefix, lanes},
+  emit<MemberCompact>(scatter, {dst, cnt, row, project(pred), prefix, lanes},
        {}, {b.getNamedAttr("fill", pad)});
   written.insert(dst);
   written.insert(cnt);
@@ -667,7 +631,7 @@ bool RowProjection::offsets(ArrayRef<Operation *> writes) {
   auto prefix = project(ends->getOperand(1));
   if (!prefix || prefix.getType() != vector(b.getI32Type()))
     return false;
-  emit(ends, "write_offsets", {dst, total, row, prefix}, {});
+  emit<MemberOffsets>(ends, {dst, total, row, prefix}, {});
   written.insert(dst);
   written.insert(total);
   return true;
@@ -827,7 +791,7 @@ bool lowerRows(func::FuncOp fn, StringRef dialect, bool binary64Rows) {
   for (auto a : fn.getArguments())
     if (p.desc(a).getString("direction") == "Out" && !p.written.contains(a))
       return false;
-  p.emit(src->getTerminator(), "end", {}, {});
+  b.create<OwnerEnd>(src->getTerminator()->getLoc());
   if (singleton && dialect == "cpu" && !bb.getOps<MemberColumnSum>().empty()) {
     row.replaceAllUsesWith(bb.addArgument(b.getIndexType(), fn.getLoc()));
     row.getDefiningOp()->erase();

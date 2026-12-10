@@ -358,6 +358,44 @@ struct Compare {
   }
 };
 
+template <typename Map, typename Emit>
+LogicalResult rewriteMap(Map op, typename Map::Adaptor adaptor,
+                         ConversionPatternRewriter &rw) {
+  return rewritePointwise<Emit>(op, adaptor.getInputs(), rw);
+}
+
+template <typename Map>
+struct FormMemberMap : OpConversionPattern<Map> {
+  using Base = OpConversionPattern<Map>;
+  using Base::Base;
+  using typename Base::OpAdaptor;
+  LogicalResult matchAndRewrite(Map op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    using Rewrite = decltype(&rewriteMap<Map, Add>);
+    auto rewrite = llvm::StringSwitch<Rewrite>(op.getOpcode())
+        .Case("add", rewriteMap<Map, Add>)
+        .Case("sub", rewriteMap<Map, Binary<arith::SubFOp, arith::SubIOp>>)
+        .Case("mul", rewriteMap<Map, Binary<arith::MulFOp, arith::MulIOp>>)
+        .Case("fdiv", rewriteMap<Map, Binary<arith::DivFOp, arith::DivSIOp>>)
+        .Case("maximum", rewriteMap<Map, Binary<arith::MaximumFOp, arith::MaxSIOp>>)
+        .Case("exp", rewriteMap<Map, Unary<math::ExpOp>>)
+        .Case("sqrt", rewriteMap<Map, Unary<math::SqrtOp>>)
+        .Case("rsqrt", rewriteMap<Map, Unary<math::RsqrtOp>>)
+        .Case("cast", rewriteMap<Map, Cast>)
+        .Case("select", rewriteMap<Map, Select>)
+        .Case("bit_and", rewriteMap<Map, BitAnd>)
+        .Case("bit_xor", rewriteMap<Map, IntegerBinary<arith::XOrIOp>>)
+        .Case("shl", rewriteMap<Map, IntegerBinary<arith::ShLIOp>>)
+        .Case("shr", rewriteMap<Map, IntegerBinary<arith::ShRUIOp>>)
+        .Case("gt", rewriteMap<Map, Compare<arith::CmpFPredicate::OGT, arith::CmpIPredicate::sgt>>)
+        .Case("ne", rewriteMap<Map, Compare<arith::CmpFPredicate::UNE, arith::CmpIPredicate::ne>>)
+        .Default(nullptr);
+    if (!rewrite)
+      return rw.notifyMatchFailure(op, "unsupported member expression");
+    return rewrite(op, adaptor, rw);
+  }
+};
+
 template <typename Row>
 struct ColumnSum : OpConversionPattern<typename Row::Dialect_ColumnSum> {
   using Base = OpConversionPattern<typename Row::Dialect_ColumnSum>;

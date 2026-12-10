@@ -691,41 +691,6 @@ void keepSmallColumnFoldTogether(OrderedOwnerSpace space, const CallFacts &facts
   space.setAxesAttr(b.getDenseI64ArrayAttr({}));
 }
 
-template <typename Emit>
-LogicalResult rewriteMap(kir::Map op, kir::Map::Adaptor adaptor,
-                         ConversionPatternRewriter &rw) {
-  return rewritePointwise<Emit>(op, adaptor.getInputs(), rw);
-}
-
-struct FormMemberMap : OpConversionPattern<kir::Map> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(kir::Map op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    using Rewrite = decltype(&rewriteMap<Add>);
-    auto rewrite = llvm::StringSwitch<Rewrite>(op.getOpcode())
-        .Case("add", rewriteMap<Add>)
-        .Case("sub", rewriteMap<Binary<arith::SubFOp, arith::SubIOp>>)
-        .Case("mul", rewriteMap<Binary<arith::MulFOp, arith::MulIOp>>)
-        .Case("fdiv", rewriteMap<Binary<arith::DivFOp, arith::DivSIOp>>)
-        .Case("maximum", rewriteMap<Binary<arith::MaximumFOp, arith::MaxSIOp>>)
-        .Case("exp", rewriteMap<Unary<math::ExpOp>>)
-        .Case("sqrt", rewriteMap<Unary<math::SqrtOp>>)
-        .Case("rsqrt", rewriteMap<Unary<math::RsqrtOp>>)
-        .Case("cast", rewriteMap<Cast>)
-        .Case("select", rewriteMap<Select>)
-        .Case("bit_and", rewriteMap<BitAnd>)
-        .Case("bit_xor", rewriteMap<IntegerBinary<arith::XOrIOp>>)
-        .Case("shl", rewriteMap<IntegerBinary<arith::ShLIOp>>)
-        .Case("shr", rewriteMap<IntegerBinary<arith::ShRUIOp>>)
-        .Case("gt", rewriteMap<Compare<arith::CmpFPredicate::OGT, arith::CmpIPredicate::sgt>>)
-        .Case("ne", rewriteMap<Compare<arith::CmpFPredicate::UNE, arith::CmpIPredicate::ne>>)
-        .Default(nullptr);
-    if (!rewrite)
-      return rw.notifyMatchFailure(op, "unsupported member expression");
-    return rewrite(op, adaptor, rw);
-  }
-};
-
 struct MaterializeMemberProjection
     : PassWrapper<MaterializeMemberProjection, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MaterializeMemberProjection)
@@ -816,7 +781,7 @@ struct MaterializeMemberProjection
                  PrivateHistogram, PrivateTickets, SegmentStore, MemberIndex<CpuMembers>,
                  Gather<CpuMembers>, Ordinal<CpuMembers>, UniformPoints,
                  ScatterUnique<CpuMembers>, Welford<CpuMembers>, SummaryField<CpuMembers>,
-                 FormMemberMap, Fold<kir::MemberSum, Add>,
+                 FormMemberMap<kir::Map>, Fold<kir::MemberSum, Add>,
                  Fold<kir::MemberMaxNum, MaxNum, true>>(converter, &ctx);
     if (failed(applyPartialConversion(space, target, std::move(patterns))))
       return signalPassFailure();
