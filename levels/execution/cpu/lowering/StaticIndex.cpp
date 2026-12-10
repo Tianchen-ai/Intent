@@ -2,6 +2,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinOps.h"
 #include <algorithm>
@@ -132,6 +133,12 @@ bool isStaticCpuMultipleOf(func::FuncOp fn, Value v, int64_t mod,
   if (auto mx = v.getDefiningOp<arith::MaxSIOp>())
     return isStaticCpuMultipleOf(fn, mx.getLhs(), mod, depth - 1) &&
            isStaticCpuMultipleOf(fn, mx.getRhs(), mod, depth - 1);
+  if (auto region = v.getDefiningOp<scf::ExecuteRegionOp>();
+      region && llvm::hasSingleElement(region.getRegion())) {
+    auto result = cast<OpResult>(v).getResultNumber();
+    auto yield = dyn_cast<scf::YieldOp>(region.getRegion().front().getTerminator());
+    return yield && isStaticCpuMultipleOf(fn, yield.getOperand(result), mod, depth - 1);
+  }
   return false;
 }
 

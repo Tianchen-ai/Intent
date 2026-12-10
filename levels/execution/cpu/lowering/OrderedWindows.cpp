@@ -223,6 +223,20 @@ void materializeGuardedReplayRange(Operation &space, const OrderedDotPanel &scor
   auto [lo, hi] = shared::clampOwnerRange(b, loc, zero, end, range);
   lo = b.create<arith::MinSIOp>(loc, lo, end);
   hi = b.create<arith::MaxSIOp>(loc, lo, hi);
+  auto geometry = space.getAttrOfType<DictionaryAttr>("cpu.vector_panel");
+  auto tile = geometry ? geometry.getAs<IntegerAttr>("token_tile") : IntegerAttr{};
+  if (!native && machine.panelRowSweeps && tile && tile.getInt() > 1 &&
+      score.tokens % tile.getInt() == 0) {
+    // The score and weight predicates still mask any added lanes. Scan
+    // outside the aligned interval for nonfinite values in omitted terms.
+    int64_t width = tile.getInt();
+    Value step = index(width);
+    Value start = b.create<arith::DivUIOp>(loc, lo, step);
+    Value padded = b.create<arith::AddIOp>(loc, hi, index(width - 1));
+    Value stop = b.create<arith::DivUIOp>(loc, padded, step);
+    lo = b.create<arith::MulIOp>(loc, start, step);
+    hi = b.create<arith::MulIOp>(loc, stop, step);
+  }
 
   auto check = b.create<scf::IfOp>(loc, TypeRange{b.getI1Type()}, finite, true);
   b.setInsertionPointToStart(check.thenBlock());

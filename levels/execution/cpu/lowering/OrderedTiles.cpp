@@ -454,7 +454,8 @@ struct OnlineTiles {
     auto lo = staticCpuIndexVal(fn, source.getLowerBound());
     auto hi = staticCpuIndexVal(fn, source.getUpperBound());
     if ((lo && hi && *hi >= *lo && (*hi - *lo) % tokens == 0) ||
-        (lo == 0 && isStaticCpuMultipleOf(fn, source.getUpperBound(), tokens)))
+        (isStaticCpuMultipleOf(fn, source.getLowerBound(), tokens) &&
+         isStaticCpuMultipleOf(fn, source.getUpperBound(), tokens)))
       return {lane.lookupOrDefault(source.getUpperBound()), true};
     auto loc = source.getLoc();
     StripBuilder tile{b, loc};
@@ -637,6 +638,7 @@ struct OnlineTiles {
     // Column-major replay revisits the whole weight window for each slice.
     // Prefer streaming when that reuse would miss the private L1 cache.
     bool stageWeights = retained && exact && bufferOutput && !nativeValue &&
+                        matchPattern(initialOutput.getScalar(), m_PosZeroFloat()) &&
                         llvm::hasNItems(retained->storage.getUses(), 2) &&
                         double(rows) * (dot.tokens + online.columns) * sizeof(float) <=
                             privateCacheBytes &&
@@ -895,8 +897,11 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
     depth = orderedPackedScoreDepth(*machine, rows, tokens.getInt(), dot.depth, depth);
   int64_t outputBytes = bufferOutput ? rows * online->columns * sizeof(float) : 0;
   int64_t valueBytes = tokens.getInt() * width * (sizeof(uint16_t) + sizeof(float));
+  // Buffered replay consumes each value tile once. The narrow contraction
+  // can widen it directly without a round trip through a packed FP32 tile.
   bool packValues = online->weight.getType().isF16() &&
                     !online->add->hasAttr("cpu.pv_engine") &&
+                    !(bufferOutput && retained) &&
                     outputBytes + valueBytes <= std::min(machine->ownerStackBytes,
                                                           machine->l1CacheBytes);
   bool packKeys = depth > registerDepth && supportsNarrowOuterDot(dot) &&
