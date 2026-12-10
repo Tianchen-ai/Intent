@@ -112,12 +112,10 @@ void guardMaskedStripDots(OwnerTiles &t, scf::ForOp loop) {
 
 FailureOr<SmallVector<Value>>
 OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
-                               OwnerGuardRange guard) {
+                               OwnerGuardRange guard, const FoldLoop &fold,
+                               const IRMapping &mapping) {
   int64_t span = projection.width;
   bool paired = space.hasAttr("block.pair_axis");
-  auto fold = analyzeFold(loop, paired);
-  if (!fold)
-    return loop.emitOpError("lost contribution dependence proof"), failure();
   auto asScalar = [&](Value v, StringRef algebra) -> Value {
     auto fragment = dyn_cast<RankedTensorType>(v.getType());
     if (!fragment)
@@ -156,11 +154,17 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
   llvm::SmallPtrSet<Operation *, 16> folded;
   llvm::SmallPtrSet<Operation *, 4> mmaProducts;
   auto yielded = loop.getBody()->getTerminator()->getOperands();
+  llvm::SmallPtrSet<Operation *, 16> live;
+  for (Operation *op : fold.live)
+    live.insert(mapping.lookup(op));
   loop.getBody()->walk([&](Operation *op) {
-    if (!fold->live.contains(op))
+    if (!live.contains(op))
       folded.insert(op);
   });
-  for (auto [comb, term] : fold->carries) {
+  SmallVector<FoldCarry> carries;
+  for (auto [comb, term] : fold.carries)
+    carries.push_back({mapping.lookup(comb), mapping.lookupOrDefault(term)});
+  for (auto [comb, term] : carries) {
     folded.insert(comb);
     if (comb->hasAttr("block.masked_dot_update")) {
       auto *product = term.getDefiningOp();
@@ -178,7 +182,7 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
     }
   }
   for (auto &o : *loop.getBody())
-    if (fold->live.contains(&o) && o.hasAttr("block.pair_dot")) {
+    if (live.contains(&o) && o.hasAttr("block.pair_dot")) {
       auto *product = o.getOperand(0).getDefiningOp();
       mmaProducts.insert(product);
       folded.insert(product);
@@ -201,7 +205,7 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
     return n;
   };
   DenseMap<Operation *, StripDotInputs> updates, dots;
-  for (auto [comb, term] : fold->carries) {
+  for (auto [comb, term] : carries) {
     if (paired && comb->hasAttr("block.masked_dot_update")) {
       auto inputs = *tileAccumulate(term, loop);
       updates.try_emplace(comb,
@@ -209,7 +213,7 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
     }
   }
   for (auto &site : loop.getBody()->without_terminator())
-    if (fold->live.contains(&site) && site.hasAttr("block.pair_dot")) {
+    if (live.contains(&site) && site.hasAttr("block.pair_dot")) {
       auto inputs = *tileDot(cast<kir::OwnerLaneSum>(&site), loop);
       dots.try_emplace(&site,
                        StripDotInputs{hold(inputs.rows), hold(inputs.tokens)});

@@ -30,7 +30,9 @@ struct OwnerTiles : Tiles {
   FailureOr<SmallVector<Value>> projectMemberPoints(
       StripProjection &, scf::ForOp, std::optional<ExtremeCarry>);
   FailureOr<SmallVector<Value>> projectPanelPoints(StripProjection &, scf::ForOp,
-                                                    OwnerGuardRange);
+                                                    OwnerGuardRange,
+                                                    const FoldLoop &,
+                                                    const IRMapping &);
   void forwardTileReads();
   OwnerTiles(func::FuncOp fn, Operation &scope, StringRef unit,
              OwnerAccess access);

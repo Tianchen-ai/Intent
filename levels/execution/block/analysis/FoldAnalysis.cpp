@@ -143,7 +143,8 @@ std::optional<TileDot> tileDot(kir::OwnerLaneSum sum, scf::ForOp loop) {
     Value rows = panelOperand(mul->getOperand(i));
     Value tokens = panelOperand(mul->getOperand(1 - i));
     if (rows && tokens && rows.getType() == tokens.getType() &&
-        loop.isDefinedOutsideOfLoop(rows) && tokenSlice(tokens, loop))
+        (!rows.getParentRegion() || loop.isDefinedOutsideOfLoop(rows)) &&
+        tokenSlice(tokens, loop))
       return TileDot{rows, tokens};
   }
   return {};

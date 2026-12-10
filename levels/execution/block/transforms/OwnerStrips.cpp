@@ -165,7 +165,9 @@ struct ConvertStrip : OpConversionPattern<scf::ForOp> {
                            });
     auto results = members || rectangularFold
                        ? t.projectMemberPoints(projection, points, c.extremes.lookup(source))
-                       : t.projectPanelPoints(projection, points, guard);
+                       : t.projectPanelPoints(projection, points, guard,
+                                              c.panelFolds.find(source)->second,
+                                              mapping);
     points.erase();
     if (failed(results))
       return failure();

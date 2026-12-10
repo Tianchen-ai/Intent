@@ -626,6 +626,12 @@ LogicalResult analyzeStripInputs(OwnerConversion &c) {
     if (loop->hasAttr("block.member_strip"))
       c.extremes.try_emplace(loop, stableExtreme(loop));
     if (loop->hasAttr("block.contribution_width")) {
+      auto fold = analyzeFold(loop, bool(t.pairOwner));
+      if (!fold) {
+        loop.emitOpError("lost contribution dependence proof");
+        return WalkResult::interrupt();
+      }
+      c.panelFolds.try_emplace(loop, std::move(*fold));
       c.panelRanges.try_emplace(loop, guardedOwnerRange(loop));
       if (t.pairOwner)
         loop.walk([&](Operation *site) {

@@ -24,6 +24,7 @@ struct OwnerConversion {
   DenseMap<Value, int64_t> memberExtents;
   DenseMap<Operation *, std::optional<ExtremeCarry>> extremes;
   DenseMap<Operation *, OwnerGuardRange> panelRanges;
+  DenseMap<Operation *, FoldLoop> panelFolds;
   llvm::DenseSet<Value> sharedCoordinates;
 
   Type typeFor(Value source) const;
