@@ -1,11 +1,13 @@
 #include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
+#include "intentdsl/levels/storage/dsa/ir/Supply.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Transforms/WalkPatternRewriteDriver.h"
 #include "llvm/Support/MathExtras.h"
 
 #include "Dialect.h.inc"
@@ -243,6 +245,125 @@ struct PublishOwnerRow : OpRewritePattern<memref::StoreOp> {
   int64_t &remaining;
   int64_t alignment;
 };
+
+struct PublishPairedStrips : OpRewritePattern<memref::StoreOp> {
+  PublishPairedStrips(Block &owners, ArrayRef<int64_t> axes,
+                      ArrayRef<int64_t> extents, Operation *anchor,
+                      LocalMemory &memory, int64_t &remaining, int64_t alignment)
+      : OpRewritePattern(anchor->getContext()), owners(owners), axes(axes),
+        extents(extents), anchor(anchor), memory(memory), remaining(remaining),
+        alignment(alignment) {}
+
+  LogicalResult matchAndRewrite(memref::StoreOp second,
+                                PatternRewriter &b) const override {
+    auto lanes = dyn_cast<scf::ForOp>(second->getParentOp());
+    auto rows = lanes ? dyn_cast<scf::ForOp>(lanes->getParentOp()) : scf::ForOp();
+    auto base = dyn_cast<BlockArgument>(second.getMemref());
+    auto fn = second->getParentOfType<func::FuncOp>();
+    if (!rows || rows->getBlock() != &owners || !base ||
+        base.getOwner() != &fn.front() || !hasIndependentView(fn, base))
+      return failure();
+    auto slot = base.getArgNumber();
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.shape");
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.strides");
+    auto coords = second.getIndices();
+    if (!shape || !strides || shape.size() != axes.size() + 2 ||
+        shape.size() != coords.size() || strides.size() != coords.size() ||
+        !matchPattern(rows.getLowerBound(), m_Zero()) ||
+        !matchPattern(rows.getStep(), m_One()) ||
+        !matchPattern(lanes.getLowerBound(), m_Zero()) ||
+        !matchPattern(lanes.getStep(), m_One()))
+      return failure();
+    int64_t width = shape.asArrayRef().back();
+    Type type = second.getValue().getType();
+    auto shifted = coords.back().getDefiningOp<arith::AddIOp>();
+    if (!isa<FloatType>(type) || width < 64 || width % 2 ||
+        getConstantIntValue(lanes.getUpperBound()) != width / 2 || !shifted ||
+        shifted.getLhs() != lanes.getInductionVar() ||
+        getConstantIntValue(shifted.getRhs()) != width / 2)
+      return failure();
+    int64_t pitch = 1;
+    for (unsigned dim = shape.size(); dim-- > 0;) {
+      if (shape[dim] <= 0 || strides[dim] != pitch ||
+          llvm::MulOverflow(pitch, shape[dim], pitch))
+        return failure();
+    }
+    auto prefix = coords.drop_back();
+    bool hasRow = false;
+    for (auto [dim, coord] : llvm::enumerate(prefix)) {
+      auto axis = llvm::find(axes, dim);
+      if (axis == axes.end()) {
+        if (hasRow || coord != rows.getInductionVar() ||
+            getConstantIntValue(rows.getUpperBound()) != shape[dim])
+          return failure();
+        hasRow = true;
+      } else {
+        unsigned index = axis - axes.begin();
+        if (coord != owners.getArgument(index) || shape[dim] != extents[index])
+          return failure();
+      }
+    }
+    if (!hasRow)
+      return failure();
+    // Match the later store so the forward walk has visited both uses
+    // before the rewrite removes them.
+    memref::StoreOp first;
+    for (Operation *user : base.getUsers()) {
+      if (user == second)
+        continue;
+      auto store = dyn_cast<memref::StoreOp>(user);
+      if (first || !store || store->getBlock() != lanes.getBody() ||
+          !store->isBeforeInBlock(second) || store.getIndices().drop_back() != prefix ||
+          store.getIndices().back() != lanes.getInductionVar())
+        return failure();
+      first = store;
+    }
+    int64_t elementBytes = type.getIntOrFloatBitWidth() / 8;
+    if (!first || !elementBytes || width > remaining / elementBytes)
+      return failure();
+    int64_t bytes = llvm::alignTo(width * elementBytes, alignment);
+    if (bytes > remaining)
+      return failure();
+    remaining -= bytes;
+
+    Location loc = first.getLoc();
+    OpBuilder::InsertionGuard guard(b);
+    auto number = [&](int64_t n) -> Value {
+      return b.create<arith::ConstantIntOp>(loc, n, 64);
+    };
+    auto i64 = [&](Value index) -> Value {
+      return b.create<arith::IndexCastOp>(loc, b.getI64Type(), index);
+    };
+    b.setInsertionPoint(anchor);
+    memory.privateBuffer("paired_output_" + std::to_string(slot), type, width);
+    auto local = MemRefType::get({width}, type, AffineMap{}, b.getStringAttr("private"));
+    Value buffer = b.create<LocalAllocOp>(loc, local, width);
+    b.setInsertionPointAfter(lanes);
+    SmallVector<Value> address, pitchValues;
+    for (auto [axis, index] : llvm::enumerate(prefix)) {
+      address.push_back(i64(index));
+      pitchValues.push_back(number(strides[axis]));
+    }
+    auto external = MemRefType::get({ShapedType::kDynamic}, type, AffineMap{},
+                                   b.getStringAttr("external"));
+    Value destination = b.create<LinearAddressOp>(loc, external, base, address, pitchValues);
+    b.create<TransferOp>(loc, destination, buffer, number(width), false);
+    b.create<FenceOp>(loc, FenceScope::Transfer);
+    for (auto store : {first, second}) {
+      b.setInsertionPoint(store);
+      b.replaceOpWithNewOp<StoreElementOp>(store, buffer, i64(store.getIndices().back()),
+                                          store.getValue());
+    }
+    return success();
+  }
+
+  Block &owners;
+  ArrayRef<int64_t> axes, extents;
+  Operation *anchor;
+  LocalMemory &memory;
+  int64_t &remaining;
+  int64_t alignment;
+};
 } // namespace
 
 void addScalarRowStripPatterns(mlir::RewritePatternSet &patterns, mlir::scf::ForOp jobs,
@@ -250,5 +371,37 @@ void addScalarRowStripPatterns(mlir::RewritePatternSet &patterns, mlir::scf::For
                                int64_t &remaining, int64_t alignment) {
   patterns.add<StageRepeatedRowRead>(jobs, memory, remaining, alignment);
   patterns.add<PublishOwnerRow>(jobs, row, rows, memory, remaining, alignment);
+}
+
+LogicalResult stagePairedStripWrites(func::FuncOp fn, Operation &space,
+                                    Operation *anchor, const LocalSupply &caps) {
+  int64_t remaining = std::min(caps.budget, caps.capacity);
+  LocalMemory memory(fn);
+  auto buffers = fn->getAttrOfType<DictionaryAttr>("dsa.buffers");
+  memory.buffers.assign(buffers.getValue());
+  if (auto layout = fn->getAttrOfType<DictionaryAttr>("dsa.storage_layout"))
+    memory.layout.assign(layout.getValue());
+  for (auto entry : buffers) {
+    auto buffer = cast<MemRefType>(cast<TypeAttr>(entry.getValue()).getValue());
+    if (cast<StringAttr>(buffer.getMemorySpace()).getValue() == "private")
+      remaining -= llvm::alignTo(buffer.getDimSize(1) *
+                                     llvm::divideCeil(buffer.getElementTypeBitWidth(), 8u),
+                                 caps.alignment) * buffer.getDimSize(0);
+  }
+  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef();
+  SmallVector<int64_t> extents;
+  for (auto [i, axis] : llvm::enumerate(axes)) {
+    auto base = cast<BlockArgument>(space.getOperand(i));
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(base.getArgNumber(), "block.shape");
+    extents.push_back(shape[axis]);
+  }
+  int64_t before = remaining;
+  RewritePatternSet patterns(fn.getContext());
+  // The BANG C transfer uses CNCC's one-dimensional __memcpy, NRAM2GDRAM,
+  // declared in bang_device_functions_decls.h.
+  patterns.add<PublishPairedStrips>(space.getRegion(0).front(), axes, extents, anchor,
+                                    memory, remaining, caps.alignment);
+  walkAndApplyPatterns(&space, FrozenRewritePatternSet(std::move(patterns)));
+  return remaining == before ? success() : memory.bind(fn, true);
 }
 } // namespace intentdsl::dsa

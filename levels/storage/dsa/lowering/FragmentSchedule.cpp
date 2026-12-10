@@ -26,6 +26,9 @@ using iblock::OrderedLaneSum;
 using iblock::OrderedSliceRead;
 using iblock::OrderedSliceWrite;
 
+LogicalResult stagePairedStripWrites(func::FuncOp, Operation &, Operation *,
+                                    const LocalSupply &);
+
 namespace {
 Value number(OpBuilder &b, Location loc, int64_t n) {
   return b.create<arith::ConstantIntOp>(loc, n, 64);
@@ -609,6 +612,9 @@ LogicalResult materializeFragmentOwnerSchedule(
   SmallVector<scf::ForOp> strips;
   Type i64 = b.getI64Type();
   auto range = b.create<ParticipantRangeOp>(loc, i64, i64, i64, bool(span));
+  if (supply.getValue() == OwnerSupplyMode::Direct &&
+      failed(stagePairedStripWrites(fn, space, range, *profile.services.get<LocalSupply>())))
+    return failure();
   auto ownerCoordinates = [&](OpBuilder &at, Value id, IRMapping &mapping) {
     int64_t pitch = 1;
     for (unsigned i = axes.size(); i-- > 0;) {
