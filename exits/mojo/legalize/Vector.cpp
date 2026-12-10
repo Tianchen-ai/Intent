@@ -90,6 +90,19 @@ struct Broadcast : OpConversionPattern<vector::BroadcastOp> {
   }
 };
 
+struct FromElements : OpConversionPattern<vector::FromElementsOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(vector::FromElementsOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    auto type = cast<VectorType>(op.getType());
+    if (type.getRank() != 1 || !isa<FloatType>(type.getElementType()))
+      return failure();
+    rw.replaceOpWithNewOp<MojoPackApply>(op, type, adaptor.getElements(),
+                                        rw.getStringAttr("id"));
+    return success();
+  }
+};
+
 struct Gather : OpConversionPattern<vector::GatherOp> {
   Gather(TypeConverter &converter, MLIRContext *ctx, bool hardwareGather)
       : OpConversionPattern(converter, ctx), hardwareGather(hardwareGather) {}
@@ -421,6 +434,7 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
          vector::TransferWriteOp::getOperationName().str(),
          vector::GatherOp::getOperationName().str(),
          vector::BroadcastOp::getOperationName().str(),
+         vector::FromElementsOp::getOperationName().str(),
          vector::StepOp::getOperationName().str(),
          vector::CreateMaskOp::getOperationName().str(),
          vector::ReductionOp::getOperationName().str(),
@@ -430,7 +444,7 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const compilerinfra::TargetProfile &profile) {
           patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
-                       Broadcast, Step, Mask, Reduction, Shuffle, Extract,
+                       Broadcast, FromElements, Step, Mask, Reduction, Shuffle, Extract,
                        ExtractCarriedSum, Fma>(
                            *converter, patterns.getContext());
           patterns.add<Gather>(*converter, patterns.getContext(),

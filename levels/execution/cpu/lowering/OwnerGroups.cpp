@@ -5,7 +5,9 @@
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -16,6 +18,10 @@ using namespace mlir;
 LogicalResult materializeProductFold(Operation &, const CallFacts &, bool stackPanels);
 namespace {
 using OwnerBindings = MutableArrayRef<IRMapping>;
+struct Projection {
+  bool sharedOwnerProof;
+  bool scalarVectors;
+};
 
 bool isShared(Value value, OwnerBindings members) {
   Value first = members.front().lookupOrDefault(value);
@@ -62,21 +68,58 @@ void projectLaneUses(Operation &clone, int64_t row) {
   });
 }
 
+Value packMembers(OpBuilder &b, Location loc, Value source, OwnerBindings members) {
+  auto type = VectorType::get({int64_t(members.size())}, source.getType());
+  SmallVector<Value> lanes = projectValues(ValueRange{source}, members);
+  if (llvm::all_of(llvm::drop_begin(lanes),
+                   [&](Value lane) { return lane == lanes.front(); }))
+    return b.create<vector::BroadcastOp>(loc, type, lanes.front());
+  if (auto first = lanes.front().getDefiningOp<vector::ExtractOp>()) {
+    Value packed = first.getVector();
+    if (packed.getType() == type && llvm::all_of(llvm::enumerate(lanes), [&](auto at) {
+          auto extract = at.value().template getDefiningOp<vector::ExtractOp>();
+          return extract && extract.getVector() == packed &&
+                 extract.getStaticPosition() == ArrayRef<int64_t>{int64_t(at.index())};
+        }))
+      return packed;
+  }
+  return b.create<vector::FromElementsOp>(loc, type, lanes);
+}
+
+bool projectScalarVector(OpBuilder &b, Operation *op, OwnerBindings members) {
+  if (!isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
+           arith::TruncFOp, arith::ExtFOp, math::Exp2Op>(op) ||
+      !isa<FloatType>(op->getResult(0).getType()))
+    return false;
+  Location loc = op->getLoc();
+  SmallVector<Value> inputs;
+  for (Value value : op->getOperands())
+    inputs.push_back(packMembers(b, loc, value, members));
+  OperationState state(loc, op->getName());
+  state.addOperands(inputs);
+  state.addTypes(VectorType::get({int64_t(members.size())}, op->getResult(0).getType()));
+  state.addAttributes(op->getAttrs());
+  Value packed = b.create(state)->getResult(0);
+  for (auto [lane, member] : llvm::enumerate(members))
+    member.map(op->getResult(0), b.create<vector::ExtractOp>(loc, packed, int64_t(lane)));
+  return true;
+}
+
 void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings members,
-                    bool sharedOwnerProof);
+                    Projection projection);
 
 void projectRegion(OpBuilder &b, Block &source, OwnerBindings members,
-                   bool sharedOwnerProof) {
+                   Projection projection) {
   SmallVector<Operation *> ops;
   for (Operation &inst : source.without_terminator())
     ops.push_back(&inst);
-  projectMembers(b, ops, members, sharedOwnerProof);
+  projectMembers(b, ops, members, projection);
   auto *yield = source.getTerminator();
   b.create<scf::YieldOp>(yield->getLoc(), projectValues(yield->getOperands(), members));
 }
 
 void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings members,
-                    bool sharedOwnerProof) {
+                    Projection projection) {
   auto &first = members.front();
   auto shared = [&](Value value) { return isShared(value, members); };
   for (auto *op : ops) {
@@ -89,7 +132,7 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
                   llvm::all_of(op->getOperands(), shared);
     // Some target arithmetic expands a proven group bound into several
     // instructions. The proof stays on the result of that expansion.
-    common |= sharedOwnerProof && op->hasAttr("cpu.owner_common") &&
+    common |= projection.sharedOwnerProof && op->hasAttr("cpu.owner_common") &&
               !op->getNumRegions() && op->getNumResults() == 1;
     if (auto quotient = dyn_cast<arith::FloorDivSIOp>(op);
         quotient && op->hasAttr("cpu.owner_group_quotient"))
@@ -108,6 +151,8 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
         member.map(op->getResults(), inst->getResults());
       continue;
     }
+    if (projection.scalarVectors && projectScalarVector(b, op, members))
+      continue;
     Location loc = op->getLoc();
     if (auto loop = dyn_cast<scf::ForOp>(op);
         loop && shared(loop.getLowerBound()) && shared(loop.getUpperBound()) &&
@@ -120,7 +165,7 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
             for (auto &member : body)
               member.map(loop.getInductionVar(), iv);
             bindResults(loop.getRegionIterArgs(), carry, body);
-            projectRegion(nested, *loop.getBody(), body, sharedOwnerProof);
+            projectRegion(nested, *loop.getBody(), body, projection);
           });
       projected->setAttrs(loop->getAttrs());
       if (auto prefix = readOwnerPrefix(loop); prefix && !shared(prefix->boundVal)) {
@@ -149,7 +194,7 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
           continue;
         b.setInsertionPointToStart(&target.emplaceBlock());
         SmallVector<IRMapping> branchMembers(members.begin(), members.end());
-        projectRegion(b, source.front(), branchMembers, sharedOwnerProof);
+        projectRegion(b, source.front(), branchMembers, projection);
       }
       bindResults(branch.getResults(), projected.getResults(), members);
       continue;
@@ -225,7 +270,10 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
     Value offset = b.create<arith::ConstantIndexOp>(loc, lane);
     members[lane].map(start, b.create<arith::AddIOp>(loc, base, offset).getResult());
   }
-  projectMembers(b, ops, members, bufferedGroup);
+  // Explicit score-window tiles already carry their owner vectors.
+  bool scalarVectors = bufferedGroup && space.hasAttr("cpu.owner_packet") &&
+                       !space.hasAttr("cpu.batch_score_window");
+  projectMembers(b, ops, members, {bufferedGroup, scalarVectors});
   for (auto *op : llvm::reverse(ops))
     op->erase();
   if (bufferedGroup) {

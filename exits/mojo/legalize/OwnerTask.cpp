@@ -527,13 +527,16 @@ void bindOwnerOperations(func::FuncOp fn, OpBuilder &b,
 
 void bindOwnerExp(Operation &owner) {
   owner.walk([&](math::Exp2Op exp) {
-    if (!exp.getType().isF32() ||
+    if (!getElementTypeOrSelf(exp.getType()).isF32() ||
         !bitEnumContainsAll(exp.getFastmath(), arith::FastMathFlags::afn))
       return;
     OpBuilder b(exp);
     Location loc = exp.getLoc();
+    Value ln2 = constF32(b, loc, 0.6931471824645996f);
+    if (auto type = dyn_cast<VectorType>(exp.getType()))
+      ln2 = b.create<vector::BroadcastOp>(loc, type, ln2);
     Value scaled = b.create<arith::MulFOp>(
-        loc, exp.getOperand(), constF32(b, loc, 0.6931471824645996f), exp.getFastmath());
+        loc, exp.getOperand(), ln2, exp.getFastmath());
     auto replacement = b.create<math::ExpOp>(loc, scaled, exp.getFastmath());
     exp.getResult().replaceAllUsesWith(replacement);
     exp.erase();
