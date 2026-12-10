@@ -26,9 +26,10 @@ struct FormOwnerOp : OpConversionPattern<Source> {
                                 ConversionPatternRewriter &rw) const override {
     auto target = rw.create<Target>(source.getLoc(), source->getResultTypes(),
                                     operands.getOperands(), source->getAttrs());
-    if constexpr (Source::template hasTrait<OpTrait::OneRegion>())
-      rw.inlineRegionBefore(source.getBody(), target.getBody(),
-                            target.getBody().end());
+    if constexpr (Source::template hasTrait<OpTrait::OneRegion>()) {
+      auto &body = target->getRegion(0);
+      rw.inlineRegionBefore(source->getRegion(0), body, body.end());
+    }
     rw.replaceOp(source, target->getResults());
     return success();
   }
@@ -44,21 +45,38 @@ compilerinfra::DialectGate ownerGate() {
 
 compilerinfra::DialectGate registerOwnerFormation(compilerinfra::Unit &unit,
                                                   compilerinfra::DialectGate &panelGate) {
-  for (auto name : {kir::PanelProgram::getOperationName(),
-                    kir::OwnerEnd::getOperationName()})
-    panelGate.illegalOps.insert(name.str());
+  auto panelOps =
+      ownerGate<kir::PanelProgram, kir::OwnerEnd, kir::MatrixDomain,
+                kir::MatrixContract, kir::MatrixWindowContract,
+                kir::MatrixPanelValue, kir::MatrixSparseMatrix,
+                kir::MatrixScaledContract, kir::MatrixQuantContract,
+                kir::MatrixScaleTranspose, kir::MatrixAddColumns,
+                kir::MatrixConvertMatrix, kir::MatrixPublish>();
+  panelGate.illegalOps.insert(panelOps.illegalOps.begin(),
+                              panelOps.illegalOps.end());
   auto dialects = [](DialectRegistry &registry) {
     registry.insert<kir::KirDialect, iblock::IblockDialect>();
   };
   unit.patterns.push_back(
       {{"panel-program", "block@panels", compilerinfra::PatternKind::Conversion,
-        {kir::PanelProgram::getOperationName().str(),
-         kir::OwnerEnd::getOperationName().str()},
+        {panelOps.illegalOps.begin(), panelOps.illegalOps.end()},
         [](RewritePatternSet &patterns, TypeConverter *converter,
            const compilerinfra::TargetProfile &) {
-          patterns.add<FormOwnerOp<kir::PanelProgram, iblock::PanelProgram>,
-                       FormOwnerOp<kir::OwnerEnd, iblock::end>>(
-              *converter, patterns.getContext());
+          patterns.add<
+              FormOwnerOp<kir::PanelProgram, iblock::PanelProgram>,
+              FormOwnerOp<kir::OwnerEnd, iblock::end>,
+              FormOwnerOp<kir::MatrixDomain, iblock::MatrixDomain>,
+              FormOwnerOp<kir::MatrixContract, iblock::MatrixContract>,
+              FormOwnerOp<kir::MatrixWindowContract, iblock::MatrixWindowContract>,
+              FormOwnerOp<kir::MatrixPanelValue, iblock::MatrixPanelValue>,
+              FormOwnerOp<kir::MatrixSparseMatrix, iblock::MatrixSparseMatrix>,
+              FormOwnerOp<kir::MatrixScaledContract, iblock::MatrixScaledContract>,
+              FormOwnerOp<kir::MatrixQuantContract, iblock::MatrixQuantContract>,
+              FormOwnerOp<kir::MatrixScaleTranspose, iblock::MatrixScaleTranspose>,
+              FormOwnerOp<kir::MatrixAddColumns, iblock::MatrixAddColumns>,
+              FormOwnerOp<kir::MatrixConvertMatrix, iblock::MatrixConvertMatrix>,
+              FormOwnerOp<kir::MatrixPublish, iblock::MatrixPublish>>(
+                  *converter, patterns.getContext());
         },
         true, {}, dialects},
        COMPILERINFRA_SOURCE});

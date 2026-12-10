@@ -1,4 +1,5 @@
 #include "BoundExtent.h"
+#include "OwnerAssembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
@@ -10,7 +11,7 @@
 namespace intentdsl::kir {
 using namespace mlir;
 namespace {
-bool full(Operation &op) {
+bool fullView(Operation &op) {
   auto layout = op.getAttrOfType<StringAttr>("layout");
   return layout &&
          llvm::all_of(layout.getValue(), [](char axis) { return axis == 'a'; });
@@ -282,16 +283,15 @@ bool selectWindow(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
 
   Operation *old = &fn.front().front();
   OpBuilder b(old);
-  OperationState root(store->getLoc(), (dialect + ".matrix_domain").str());
-  root.addOperands(dst);
-  root.addRegion();
-  b.setInsertionPointToStart(&b.create(root)->getRegion(0).emplaceBlock());
-  OperationState plan(dot->getLoc(), (dialect + ".window_contract").str());
-  plan.addOperands({lhs, basis, step, prefix});
-  plan.addTypes(RankedTensorType::get(cast<MemRefType>(dst.getType()).getShape(), b.getF32Type()));
-  plan.addAttribute("head_group", b.getI64IntegerAttr(group));
-  plan.addRegion();
-  Operation *contract = b.create(plan);
+  bool legacyCpu = dialect == "cpu";
+  auto *root = createOwnerOp<MatrixDomain>(b, legacyCpu, store->getLoc(), {}, dst);
+  b.setInsertionPointToStart(&root->getRegion(0).emplaceBlock());
+  auto sums = RankedTensorType::get(cast<MemRefType>(dst.getType()).getShape(),
+                                   b.getF32Type());
+  auto *contract = createOwnerOp<MatrixWindowContract>(
+      b, legacyCpu, dot->getLoc(), TypeRange{sums},
+      ValueRange{lhs, basis, step, prefix},
+      {b.getNamedAttr("head_group", b.getI64IntegerAttr(group))});
   Block &region = contract->getRegion(0).emplaceBlock();
   for (auto type : {b.getBF16Type(), b.getF32Type(), b.getF32Type(), b.getF32Type()})
     region.addArgument(type, dot->getLoc());
@@ -311,23 +311,27 @@ bool selectWindow(func::FuncOp fn, StringRef dialect, const CallFacts *facts) {
       continue;
     }
     auto code = op->getAttrOfType<StringAttr>("opcode").getValue();
-    StringRef name = llvm::StringSwitch<StringRef>(code)
-        .Case("exp", "math.exp").Case("add", "arith.addf").Case("sub", "arith.subf")
-        .Case("mul", "arith.mulf").Case("minimum", "arith.minimumf")
-        .Default(type.isF32() ? "arith.extf" : "arith.truncf");
-    OperationState inst(op->getLoc(), name);
-    for (Value x : op->getOperands()) inst.addOperands(values.at(x));
-    inst.addTypes(type);
-    values[v] = b.create(inst)->getResult(0);
+    Location loc = op->getLoc();
+    if (code == "exp")
+      values[v] = b.create<math::ExpOp>(loc, type, first);
+    else if (code == "add")
+      values[v] = b.create<arith::AddFOp>(loc, type, first, values.at(op->getOperand(1)));
+    else if (code == "sub")
+      values[v] = b.create<arith::SubFOp>(loc, type, first, values.at(op->getOperand(1)));
+    else if (code == "mul")
+      values[v] = b.create<arith::MulFOp>(loc, type, first, values.at(op->getOperand(1)));
+    else if (code == "minimum")
+      values[v] = b.create<arith::MinimumFOp>(loc, type, first, values.at(op->getOperand(1)));
+    else if (type.isF32())
+      values[v] = b.create<arith::ExtFOp>(loc, type, first);
+    else
+      values[v] = b.create<arith::TruncFOp>(loc, type, first);
   }
-  OperationState yield(dot->getLoc(), (dialect + ".panel_value").str());
-  yield.addOperands(values.at(rhs));
-  b.create(yield);
+  createOwnerOp<MatrixPanelValue>(b, legacyCpu, dot->getLoc(), {}, values.at(rhs));
   b.setInsertionPointAfter(contract);
-  OperationState write(store->getLoc(), (dialect + ".publish_matrix").str());
-  write.addOperands({dst, contract->getResult(0)});
-  b.create(write);
-  b.create(OperationState(fn.getLoc(), (dialect + ".end").str()));
+  createOwnerOp<MatrixPublish>(b, legacyCpu, store->getLoc(), {},
+                               ValueRange{dst, contract->getResult(0)});
+  createOwnerOp<OwnerEnd>(b, legacyCpu, fn.getLoc());
   while (&*std::prev(fn.front().getTerminator()->getIterator()) != old)
     std::prev(fn.front().getTerminator()->getIterator())->erase();
   old->erase();
@@ -519,37 +523,34 @@ bool selectBatchedLoop(func::FuncOp fn, StringRef dialect, const CallFacts *fact
   for (auto &op : fn.front().without_terminator())
     old.push_back(&op);
   OpBuilder at(old.front());
-  OperationState root(loop->getLoc(), (dialect + ".matrix_domain").str());
-  root.addOperands(dst);
-  root.addRegion();
-  at.setInsertionPointToStart(&at.create(root)->getRegion(0).emplaceBlock());
-  OperationState contract(dot->getLoc(), (dialect + ".contract").str());
-  contract.addAttribute("operandSegmentSizes",
-                        at.getDenseI32ArrayAttr({1, 1, segmented, inner != nullptr}));
-  contract.addAttributes(attrs);
-  contract.addOperands(operands);
+  bool legacyCpu = dialect == "cpu";
+  auto *root = createOwnerOp<MatrixDomain>(at, legacyCpu, loop->getLoc(), {}, dst);
+  at.setInsertionPointToStart(&root->getRegion(0).emplaceBlock());
+  attrs.push_back(at.getNamedAttr(
+      "operandSegmentSizes",
+      at.getDenseI32ArrayAttr({1, 1, segmented, inner != nullptr})));
   auto tensor = RankedTensorType::get(mem.getShape(), at.getF32Type());
-  contract.addTypes(tensor);
   for (StringRef a : {"fastmath", "denormal-fp-math"})
     if (auto value = dot->getAttr(a))
-      contract.addAttribute(a, value);
+      attrs.push_back(at.getNamedAttr(a, value));
   if (!dot->hasAttr("fastmath")) {
     auto flags = arith::FastMathFlags::reassoc;
     if (fn->getAttrOfType<StringAttr>("kir.fp_contract") != "off")
       flags = flags | arith::FastMathFlags::contract;
-    contract.addAttribute("fastmath", arith::FastMathFlagsAttr::get(fn.getContext(), flags));
+    attrs.push_back(at.getNamedAttr(
+        "fastmath", arith::FastMathFlagsAttr::get(fn.getContext(), flags)));
   }
-  Value result = at.create(contract)->getResult(0);
-  if (convert) {
-    OperationState cv(convert->getLoc(), (dialect + ".convert_matrix").str());
-    cv.addOperands(result);
-    cv.addTypes(tensor.clone(mem.getElementType()));
-    result = at.create(cv)->getResult(0);
-  }
-  OperationState write(store->getLoc(), (dialect + ".publish_matrix").str());
-  write.addOperands({dst, result});
-  at.create(write);
-  at.create(OperationState(fn.getLoc(), (dialect + ".end").str()));
+  Value result = createOwnerOp<MatrixContract>(
+                     at, legacyCpu, dot->getLoc(), TypeRange{tensor}, operands,
+                     attrs)->getResult(0);
+  if (convert)
+    result = createOwnerOp<MatrixConvertMatrix>(
+                 at, legacyCpu, convert->getLoc(),
+                 TypeRange{tensor.clone(mem.getElementType())}, result)
+                 ->getResult(0);
+  createOwnerOp<MatrixPublish>(at, legacyCpu, store->getLoc(), {},
+                               ValueRange{dst, result});
+  createOwnerOp<OwnerEnd>(at, legacyCpu, fn.getLoc());
   for (auto *op : llvm::reverse(old))
     op->erase();
   fn->setAttr("kir.domain_arg", at.getI64IntegerAttr(dst.getArgNumber()));
@@ -574,7 +575,7 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, c
     auto n = op.getName().getStringRef();
     if (n == "kir.constant" && op.use_empty())
       continue;
-    if (n == "kir.view_load" && full(op)) {
+    if (n == "kir.view_load" && fullView(op)) {
       views.insert(op.getResult(0));
       continue;
     }
@@ -680,7 +681,7 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, c
         continue;
       }
     }
-    if (n == "kir.view_store" && !store && full(op) &&
+    if (n == "kir.view_store" && !store && fullView(op) &&
         values.contains(op.getOperand(1))) {
       store = &op;
       continue;
@@ -699,10 +700,9 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, c
     old.push_back(&op);
   OpBuilder b(&fn.front().front());
   auto dest = cast<BlockArgument>(store->getOperand(0));
-  OperationState root(fn.getLoc(), (dialect + ".matrix_domain").str());
-  root.addOperands(dest);
-  root.addRegion();
-  auto &bb = b.create(root)->getRegion(0).emplaceBlock();
+  bool legacyCpu = dialect == "cpu";
+  auto *root = createOwnerOp<MatrixDomain>(b, legacyCpu, fn.getLoc(), {}, dest);
+  auto &bb = root->getRegion(0).emplaceBlock();
   b.setInsertionPointToStart(&bb);
   IRMapping map;
   auto carrier = [&](Type t) -> Type {
@@ -746,47 +746,60 @@ bool selectMatrix(func::FuncOp fn, StringRef dialect, MatrixFeatures features, c
       code = op->getAttrOfType<StringAttr>("opcode") == "cast"
                  ? "convert_matrix"
                  : "add_columns";
-    OperationState next(op->getLoc(), (dialect + "." + code).str());
+    SmallVector<Value> inputs;
     if (code == "sparse_matrix") {
       auto [x, y] = positions.at(op->getOperand(1));
       for (Value v : {op->getOperand(0), op->getOperand(2), x, y})
-        next.addOperands(map.lookup(v));
+        inputs.push_back(map.lookup(v));
     } else
       for (auto v : op->getOperands())
-        next.addOperands(map.lookupOrDefault(v));
+        inputs.push_back(map.lookupOrDefault(v));
+    SmallVector<Type> results;
     for (auto t : op->getResultTypes())
-      next.addTypes(carrier(t));
+      results.push_back(carrier(t));
+    NamedAttrList attrs;
     if (op == dot) {
       if (code == "contract") {
-        next.addAttribute("operandSegmentSizes", b.getDenseI32ArrayAttr({1, 1, 0, 0}));
+        attrs.append("operandSegmentSizes", b.getDenseI32ArrayAttr({1, 1, 0, 0}));
         for (auto side : sides) {
           auto axes =
               op->getAttrOfType<DenseI64ArrayAttr>(("axes_" + side).str());
           auto batch =
               op->getAttrOfType<DenseI64ArrayAttr>(("batch_" + side).str());
-          next.addAttribute((side + "_k").str(), b.getI64IntegerAttr(axes[0]));
-          next.addAttribute((side + "_batch").str(),
+          attrs.append((side + "_k").str(), b.getI64IntegerAttr(axes[0]));
+          attrs.append((side + "_batch").str(),
                             b.getI64IntegerAttr(batch.empty() ? -1 : batch[0]));
         }
       } else if (code == "quant_contract")
-        next.addAttribute("format", b.getStringAttr("mxfp4"));
+        attrs.append("format", b.getStringAttr("mxfp4"));
       if (auto dm = op->getAttr("denormal-fp-math"))
-        next.addAttribute("denormal-fp-math", dm);
+        attrs.append("denormal-fp-math", dm);
       auto flags = arith::FastMathFlags::reassoc;
       auto contract = fn->getAttrOfType<StringAttr>("kir.fp_contract");
       if (!contract || contract != "off")
         flags = flags | arith::FastMathFlags::contract;
       auto attr = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
-      next.addAttribute(
+      attrs.append(
           "fastmath",
           attr ? attr : arith::FastMathFlagsAttr::get(fn.getContext(), flags));
     }
-    auto *inst = b.create(next);
+    auto *inst = llvm::StringSwitch<Operation *(*)(
+        OpBuilder &, bool, Location, TypeRange, ValueRange,
+        ArrayRef<NamedAttribute>)>(code)
+        .Case("sparse_matrix", createOwnerOp<MatrixSparseMatrix>)
+        .Case("quant_contract", createOwnerOp<MatrixQuantContract>)
+        .Case("scaled_contract", createOwnerOp<MatrixScaledContract>)
+        .Case("contract", createOwnerOp<MatrixContract>)
+        .Case("publish_matrix", createOwnerOp<MatrixPublish>)
+        .Case("transpose_scale", createOwnerOp<MatrixScaleTranspose>)
+        .Case("convert_matrix", createOwnerOp<MatrixConvertMatrix>)
+        .Default(createOwnerOp<MatrixAddColumns>)(
+            b, legacyCpu, op->getLoc(), results, inputs, attrs.getAttrs());
     if (auto storage = storageFormat(*inst))
       inst->setAttr("kir.storage", TypeAttr::get(storage));
     map.map(op->getResults(), inst->getResults());
   }
-  b.create(OperationState(fn.getLoc(), (dialect + ".end").str()));
+  createOwnerOp<OwnerEnd>(b, legacyCpu, fn.getLoc());
   for (auto *op : llvm::reverse(old))
     op->erase();
   fn->setAttr("kir.domain_arg", b.getI64IntegerAttr(dest.getArgNumber()));

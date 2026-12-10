@@ -35,11 +35,13 @@ class Inst<string mnemonic, list<Trait> traits = []>
     : Op<Kir_Dialect, mnemonic, traits>;
 include "intentdsl/levels/algorithm/kir/ir/Canonical.td"
 include "intentdsl/levels/algorithm/kir/ir/Ordered.td"
+include "intentdsl/levels/algorithm/kir/ir/Matrix.td"
 
 // Formed programs are internal to lowering. The author input verifier
 // accepts only operations with IsCanonicalKIR.
 def KIROwner : NativeOpTrait<"IsKIROwner">;
 defm Ordered : OrderedOwners<Kir_Dialect, [KIROwner]>;
+defm Matrix : MatrixExpressions<Kir_Dialect, [KIROwner]>;
 def PanelProgram : Inst<"panel_program", [KIROwner, SingleBlock, RecursiveMemoryEffects]> {
   let regions = (region AnyRegion:$body);
 }
