@@ -54,6 +54,19 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
       if (assign && page)
         op->setAttr("dsa.panel_paged", page);
       ok &= op->getAttr("dsa.panel_paged") == page;
+      auto field = [&](StringRef key, Attribute value) {
+        if (assign && value)
+          op->setAttr(key, value);
+        ok &= op->getAttr(key) == value;
+      };
+      bool peak = op == pf->onlinePeak;
+      field("dsa.online_math", peak ? pf->onlineMath : DictionaryAttr{});
+      field("dsa.online_mass_offset",
+            peak ? b.getI64IntegerAttr(offsets.lookup(pf->onlineMass)[pf->onlineResult])
+                 : IntegerAttr{});
+      field("dsa.online_mass_result",
+            op == pf->onlineMass ? b.getI64IntegerAttr(pf->onlineResult)
+                                 : IntegerAttr{});
       int64_t width = pf->memberWidths.lookup(op);
       auto panelWidth = width ? b.getI64IntegerAttr(width) : IntegerAttr{};
       if (assign && panelWidth)

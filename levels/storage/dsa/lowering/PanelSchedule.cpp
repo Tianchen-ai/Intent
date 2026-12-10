@@ -42,6 +42,7 @@ LogicalResult PanelTiling::run() {
   panelWork = allocate("panel_work");
   panelRedOut = allocate("panel_reduction");
   padding = allocate("panel_padding");
+  prepareOnlineMass();
   if ((iota = allocate("panel_iota"))) {
     forLoop(cI64(0), cI64(S), cI64(1), [&](Value j) {
       storeAt(iota, j, b.create<arith::SIToFPOp>(loc, b.getF32Type(), j));
@@ -139,6 +140,8 @@ LogicalResult PanelTiling::run() {
     bounds(s.lower);
     bounds(s.upper);
     geometry(s);
+    if (s.tiles->hasAttr("dsa.online_math"))
+      finishOnlineMass(s);
   }
 
   RewritePatternSet patterns(fn.getContext());
@@ -149,6 +152,9 @@ LogicalResult PanelTiling::run() {
   walkAndApplyPatterns(&space, FrozenRewritePatternSet(std::move(patterns)));
 
   for (auto &[key, s] : strips) {
+    s.tiles->removeAttr("dsa.online_math");
+    s.tiles->removeAttr("dsa.online_mass_offset");
+    s.tiles->removeAttr("dsa.online_mass_result");
     auto yield = cast<scf::YieldOp>(s.points.getBody()->getTerminator());
     for (auto [next, iter] :
          llvm::zip_equal(yield.getOperands(), s.points.getRegionIterArgs()))

@@ -91,7 +91,8 @@ bool replayable(scf::ForOp loop) {
 
 // With read-only bodies and no interfering operation between the loops,
 // equivalent reads at corresponding iterations observe the same input.
-bool sameIterationValue(Value a, Value b, scf::ForOp first, scf::ForOp second) {
+bool sameIterationValue(Value a, Value b, scf::ForOp first, scf::ForOp second,
+                        StringRef placementPrefix = {}) {
   IRMapping known;
   known.map(first.getInductionVar(), second.getInductionVar());
   auto compare = [&](auto &self, Value x, Value y) -> LogicalResult {
@@ -102,6 +103,25 @@ bool sameIterationValue(Value a, Value b, scf::ForOp first, scf::ForOp second) {
     if (!lhs || !rhs || cast<OpResult>(x).getResultNumber() !=
                             cast<OpResult>(y).getResultNumber())
       return failure();
+    if (!placementPrefix.empty()) {
+      auto semantic = [&](Operation *op) {
+        return llvm::to_vector(llvm::make_filter_range(
+            op->getDiscardableAttrs(), [&](NamedAttribute attr) {
+              return !attr.getName().strref().starts_with(placementPrefix);
+            }));
+      };
+      if (lhs->getName() != rhs->getName() || lhs->getNumRegions() ||
+          rhs->getNumRegions() || lhs->getNumOperands() != rhs->getNumOperands() ||
+          lhs->getResultTypes() != rhs->getResultTypes() ||
+          lhs->getPropertiesAsAttribute() != rhs->getPropertiesAsAttribute() ||
+          semantic(lhs) != semantic(rhs))
+        return failure();
+      for (auto [u, v] : llvm::zip_equal(lhs->getOperands(), rhs->getOperands()))
+        if (failed(self(self, u, v)))
+          return failure();
+      known.map(x, y);
+      return success();
+    }
     return success(OperationEquivalence::isEquivalentTo(
         lhs, rhs, [&](Value u, Value v) { return self(self, u, v); },
         [&](Value u, Value v) { known.map(u, v); },
@@ -847,6 +867,41 @@ LogicalResult applyOnlinePatterns(Operation &scope, RewritePatternSet patterns,
   return applyOpPatternsGreedily(loops, std::move(patterns), config, changed);
 }
 } // namespace
+
+std::optional<OnlineScalarMass>
+matchOnlineScalarMass(scf::ForOp peak, StringRef placementPrefix) {
+  auto fn = peak->getParentOfType<func::FuncOp>();
+  const OnlineLanes lanes;
+  if (fn->getAttrOfType<StringAttr>("kir.normalization") != "online-eligible" ||
+      peak.getNumResults() != 1 || !peak.getResult(0).getType().isF32() ||
+      !isNegInf(peak.getInitArgs()[0], lanes))
+    return {};
+  auto mass = followingFor(peak);
+  if (!mass || !sameRange(peak, mass) || !replayable(peak) || !replayable(mass))
+    return {};
+
+  SmallVector<Operation *> combine;
+  Value score = reductionTerm(peak, 0, combine);
+  if (!score || !isa<arith::MaxNumFOp>(combine.front()) ||
+      !reorderable(peak, combine.front()))
+    return {};
+  for (auto [i, seed] : llvm::enumerate(mass.getInitArgs())) {
+    combine.clear();
+    Value term = reductionTerm(mass, i, combine);
+    auto *exp = term ? term.getDefiningOp() : nullptr;
+    if (!isa_and_nonnull<math::ExpOp, math::Exp2Op>(exp) ||
+        !isZero(seed, lanes) || !isa<arith::AddFOp>(combine.front()) ||
+        !reorderable(mass, combine.front()) ||
+        !mass.getRegionIterArgs()[i].hasOneUse() ||
+        !combine.front()->hasOneUse())
+      continue;
+    auto sub = exp->getOperand(0).getDefiningOp<arith::SubFOp>();
+    if (sub && sub.getRhs() == peak.getResult(0) &&
+        sameIterationValue(score, sub.getLhs(), peak, mass, placementPrefix))
+      return OnlineScalarMass{mass, unsigned(i), exp, sub, combine.front()};
+  }
+  return {};
+}
 
 LogicalResult fuseOnlineOwnerStrips(Operation &scope, const OnlineLanes &lanes,
                                    StringRef marker, bool *didFuse) {

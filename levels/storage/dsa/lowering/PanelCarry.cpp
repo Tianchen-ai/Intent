@@ -32,6 +32,10 @@ LogicalResult PanelTiling::bufferizeUpdate(Operation *comb, Strip &s,
     if (!src) {
       return comb->emitOpError("missing placed row reduction input");
     }
+    if (s.tiles->hasAttr("dsa.online_math")) {
+      updateOnlineMass(*comb, s, dest.buffer, src->buffer);
+      return success();
+    }
     auto individual = [&] {
       forLoop(cI64(0), cI64(M), cI64(1), [&](Value r) {
         auto [lo, hi] = range(r);
@@ -148,6 +152,11 @@ struct PlaceUpdate : RewritePattern {
     auto dest = tiling.tile(iter);
     if (!dest || llvm::count(op->getOperands(), iter) != 1)
       return failure();
+    auto online = s->tiles->getAttrOfType<IntegerAttr>("dsa.online_mass_result");
+    if (online && online.getInt() == use.getOperandNumber()) {
+      rw.replaceOp(op, iter);
+      return success();
+    }
     OpBuilder::InsertionGuard guard(tiling.b);
     tiling.b.setInsertionPoint(yield);
     if (failed(tiling.bufferizeUpdate(op, *s, iter, *dest,

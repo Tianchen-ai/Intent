@@ -58,6 +58,7 @@ struct PanelTiling {
   Value storage, filter, magScratch, flagScratch, convTmp, panelWork,
       reduceScratch, panelRedOut;
   Value rowArg, rowBase, iota, padding;
+  Value onlineMass;
   int64_t M, S, bankColumns;
   Type halfTy;
   llvm::DenseMap<Value, Tile> buffers;
@@ -218,6 +219,9 @@ struct PanelTiling {
   Tile destination(Operation *op, Strip *s);
   void publish(Operation *op, Tile t, PatternRewriter &rw);
   void geometry(Strip &s);
+  void prepareOnlineMass();
+  void finishOnlineMass(Strip &s);
+  void updateOnlineMass(Operation &maximum, Strip &s, Value peak, Value scores);
   Value prefixLimit(Strip &s, Value stop);
   LogicalResult bufferizeUpdate(Operation *comb, Strip &s, Value iter,
                                 const Tile &dest, unsigned arg);

@@ -39,6 +39,16 @@ struct OnlineLanes {
   const MaskedScalarRange *maskedScalarRange = nullptr;
 };
 
+// A scalar maximum and an unmasked sum of exp(score - maximum). Other
+// consumers, including a separately rounded product, may still use the center.
+struct OnlineScalarMass {
+  mlir::scf::ForOp mass;
+  unsigned result;
+  mlir::Operation *exponent, *subtract, *add;
+};
+std::optional<OnlineScalarMass>
+matchOnlineScalarMass(mlir::scf::ForOp peak, llvm::StringRef placementPrefix);
+
 mlir::LogicalResult fuseOnlineOwnerStrips(mlir::Operation &, const OnlineLanes &,
                                          llvm::StringRef marker = {},
                                          bool *changed = nullptr);

@@ -499,6 +499,9 @@ struct PlacePanelCarries : OpRewritePattern<scf::ForOp> {
         Value dst =
             b.create<LocalViewOp>(loc, type, storage, c(offsets[placed[k]]));
         views.push_back(dst);
+        auto online = strip->getAttrOfType<IntegerAttr>("dsa.online_mass_result");
+        if (online && online.getInt() == placed[k])
+          continue;
         auto [strides, offset] = type.getStridesAndOffset();
         int64_t cells = type.getDimSize(0) * strides.front();
         if (auto seedType = dyn_cast<MemRefType>(seed.getType())) {

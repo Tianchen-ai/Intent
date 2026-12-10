@@ -2,6 +2,7 @@
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "intentdsl/levels/structured/shared/ir/OnlinePair.h"
 #include "mlir/Analysis/AliasAnalysis.h"
 #include "mlir/Analysis/AliasAnalysis/LocalAliasAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -348,6 +349,7 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
   llvm::DenseMap<Operation *, int64_t> memberWidths;
   llvm::DenseSet<Operation *> prefixRestricted;
   llvm::DenseMap<Operation *, int64_t> pagedReads;
+  llvm::DenseSet<Operation *> uniformStrips;
   bool shiftedReads = false;
   bool needsStripIndices = false;
   SmallVector<Operation *, 8> scratchAnchors;
@@ -673,7 +675,10 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
                           !rowInvariant(loop.getUpperBound()))) ||
               !checkSlice(&bop, coordinate, iv, kTok, kFeat))
             return false;
-          shiftedReads |= bool(*shift);
+          if (*shift) {
+            shiftedReads = true;
+            uniformStrips.insert(loop);
+          }
         }
         if (kTok != K)
           return false;
@@ -681,6 +686,8 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
         bool transpose = carryInputs.contains(arithmetic);
         if (gather)
           pagedReads[&bop] = paged.lookup(&bop);
+        if (gather)
+          uniformStrips.insert(loop);
         if (transpose)
           slotRequests.push_back({&bop, {S * pitch(kFeat) * hb,
                                          pitch(kFeat) * S * hb}});
@@ -1259,6 +1266,19 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
   };
   numberBlock(bb);
 
+  scf::ForOp onlinePeak;
+  std::optional<shared::OnlineScalarMass> online;
+  for (scf::ForOp loop : bb.getOps<scf::ForOp>()) {
+    if (!uniformStrips.contains(loop))
+      continue;
+    auto pair = shared::matchOnlineScalarMass(loop, "dsa.");
+    if (pair && uniformStrips.contains(pair->mass)) {
+      onlinePeak = loop;
+      online = pair;
+      break;
+    }
+  }
+
   llvm::DenseSet<Operation *> materialized;
   for (const auto &rs : slotRequests)
     materialized.insert(rs.op);
@@ -1308,7 +1328,10 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
       Value tracked =
           rs.op->getResult(std::min<unsigned>(i, rs.op->getNumResults() - 1));
       unsigned hi = liveEndOrd(tracked, rs.op);
-      offs.push_back(alloc.alloc(lo, hi, rs.slotBytes[i]));
+      unsigned start = online && rs.op == online->mass && i == online->result
+                           ? startOrd.lookup(onlinePeak)
+                           : lo;
+      offs.push_back(alloc.alloc(start, hi, rs.slotBytes[i]));
     }
     map[rs.op] = std::move(offs);
   }
@@ -1346,6 +1369,21 @@ planPanelSupply(unsigned rowAxis, int64_t M, func::FuncOp fn,
   res.stripTransferBytes = stripTransferBytes;
   res.scratchOffsets = {magOff, flagOff, auxOff};
   Builder b(fn.getContext());
+  if (online) {
+    res.onlinePeak = onlinePeak;
+    res.onlineMass = online->mass;
+    res.onlineResult = online->result;
+    NamedAttrList math;
+    math.set("exponent", b.getStringAttr(online->exponent->getName().getStringRef()));
+    for (auto [key, op] : {std::pair{"exp_flags", online->exponent},
+                           std::pair{"sub_flags", online->subtract},
+                           std::pair{"add_flags", online->add}})
+      if (auto flags = op->getAttr("fastmath"))
+        math.set(key, flags);
+    if (auto mode = online->exponent->getAttr("denormal-fp-math"))
+      math.set("denormal-fp-math", mode);
+    res.onlineMath = math.getDictionary(fn.getContext());
+  }
   for (auto [value, where] : vals) {
     auto result = dyn_cast<OpResult>(value);
     if (!result || !where.storage)
