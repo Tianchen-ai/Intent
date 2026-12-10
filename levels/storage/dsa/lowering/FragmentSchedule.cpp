@@ -233,7 +233,7 @@ struct MapFragment : PlacedPattern<Map> {
         return success();
       }
     }
-    emitLocalApply(b, *op, slot, lanes, width % 32 == 0, inputs);
+    emitLocalMap(b, *op, slot, lanes, width % 32 == 0, inputs);
     b.replaceOp(op, slot);
     return success();
   }
@@ -449,7 +449,7 @@ void materializeOwnerTransfers(OpBuilder &b, scf::ForOp loop, Placement &p) {
 void applyStrip(OpBuilder &b, Location loc, Value dst, Value lanes,
                 ValueRange inputs,
                 llvm::function_ref<Value(OpBuilder &, ValueRange)> scalar) {
-  auto apply = b.create<LocalApplyOp>(loc, dst, lanes, lanes, b.getUnitAttr(),
+  auto apply = b.create<LocalMapOp>(loc, dst, lanes, lanes, b.getUnitAttr(),
                                     DenseI64ArrayAttr{}, DenseI64ArrayAttr{},
                                     Value{}, inputs);
   OpBuilder::InsertionGuard guard(b);
@@ -457,7 +457,7 @@ void applyStrip(OpBuilder &b, Location loc, Value dst, Value lanes,
   SmallVector<Value> args;
   for (Value input : inputs)
     args.push_back(body->addArgument(getElementTypeOrSelf(input), loc));
-  b.create<Finish>(loc, scalar(b, args));
+  emitLocalYield(b, loc, scalar(b, args));
 }
 
 void convolvePrivateWindow(OpBuilder &b, Location loc, const PrivateRows &plan,
@@ -755,7 +755,7 @@ LogicalResult materializeFragmentOwnerSchedule(
         SmallVector<Value> inputs;
         for (Value operand : op->getOperands())
           inputs.push_back(rowValues.lookup(operand));
-        emitLocalApply(at, *op, rowValues.lookup(op->getResult(0)), lanes, true,
+        emitLocalMap(at, *op, rowValues.lookup(op->getResult(0)), lanes, true,
                         inputs, {}, rowScratch);
       }
     }
@@ -856,6 +856,8 @@ LogicalResult materializeFragmentOwnerSchedule(
   // Keep the logical extents from the tensor SSA before rewriting loop
   // arguments into views of the placed carry buffers.
   schedule.walk([&](Operation *op) {
+    if (op->getParentOfType<LocalMapOp>())
+      return;
     auto extent = [&](Value v) { return kir::memberExtent(fn, v, "block.shape"); };
     if (auto store = dyn_cast<OrderedSliceWrite>(op)) {
       placement.widths[op] = {extent(store.getValues())};
@@ -873,6 +875,8 @@ LogicalResult materializeFragmentOwnerSchedule(
     return pointer(type.getElementType(), "private");
   });
   ConversionTarget target(*fn.getContext());
+  target.addLegalOp<LocalMapOp>();
+  target.markOpRecursivelyLegal<LocalMapOp>();
   target.markUnknownOpDynamicallyLegal([](Operation *op) { return !hasMembers(op); });
   target.addDynamicallyLegalOp<memref::LoadOp>([&](memref::LoadOp op) {
     return !placement.isLocal(op.getMemref()) && !placement.transferred.contains(op);

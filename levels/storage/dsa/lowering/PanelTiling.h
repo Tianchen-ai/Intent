@@ -138,7 +138,7 @@ struct PanelTiling {
     b.create<LocalFillOp>(loc, ptr, elements, value);
   }
   void addStrip(Value output, Value lhs, Value rhs, Value lanes) {
-    auto op = b.create<LocalApplyOp>(loc, output, lanes, lanes, b.getUnitAttr(),
+    auto op = b.create<LocalMapOp>(loc, output, lanes, lanes, b.getUnitAttr(),
                                      DenseI64ArrayAttr{}, DenseI64ArrayAttr{},
                                      Value{}, ValueRange{lhs, rhs});
     OpBuilder::InsertionGuard guard(b);
@@ -146,7 +146,7 @@ struct PanelTiling {
     Value l = body->addArgument(b.getF32Type(), loc);
     Value r = body->addArgument(b.getF32Type(), loc);
     Value sum = b.create<arith::AddFOp>(loc, l, r);
-    b.create<Finish>(loc, sum);
+    emitLocalYield(b, loc, sum);
   }
   scf::ForOp forLoopCarry(Value begin, Value end, Value step,
                           ValueRange initial,

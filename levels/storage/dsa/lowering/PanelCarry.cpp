@@ -55,7 +55,7 @@ LogicalResult PanelTiling::bufferizeUpdate(Operation *comb, Strip &s,
       SmallVector<Value> ins{dest.buffer, panelRedOut};
       if (arg)
         std::swap(ins[0], ins[1]);
-      emitLocalApply(b, *comb, dest.buffer, cI64(M), true, ins);
+      emitLocalMap(b, *comb, dest.buffer, cI64(M), true, ins);
       fence(FenceScope::Compute);
     };
     ifThenElse(

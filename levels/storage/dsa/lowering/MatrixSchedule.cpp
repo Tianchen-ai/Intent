@@ -178,7 +178,7 @@ void accumulateScaledPanels(PlacedMatrix &s, block::MatrixAccess &p,
     return b.create<arith::ExtUIOp>(loc, b.getI32Type(), raw);
   };
   auto update = [&](Value output, Value lhs, Value rhs, bool multiply) {
-    auto apply = b.create<LocalApplyOp>(loc, output, columns, columns,
+    auto apply = b.create<LocalMapOp>(loc, output, columns, columns,
         b.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{},
         ValueRange{lhs, rhs});
     OpBuilder::InsertionGuard saved(b);
@@ -186,7 +186,7 @@ void accumulateScaledPanels(PlacedMatrix &s, block::MatrixAccess &p,
     Value x = body->getArgument(0), y = body->getArgument(1);
     Value value = multiply ? Value(b.create<arith::MulFOp>(loc, x, y))
                            : Value(b.create<arith::AddFOp>(loc, x, y));
-    b.create<Finish>(loc, value);
+    emitLocalYield(b, loc, value);
   };
   s.loop(zero, s.number(p.shape[2] / layout.group), one, [&](Value group) {
     s.loop(zero, nc, one, [&](Value j) {
@@ -639,13 +639,13 @@ LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
       if (outputType.isBF16()) {
         b.create<NarrowBf16AccumulatorOp>(loc, result, acc, count, fallback);
       } else {
-        auto apply = b.create<LocalApplyOp>(loc, result, count, count,
+        auto apply = b.create<LocalMapOp>(loc, result, count, count,
             b.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{},
             ValueRange{acc});
         OpBuilder::InsertionGuard saved(b);
         auto *body = b.createBlock(&apply.getBody(), {}, {b.getF32Type()}, {loc});
         Value value = b.create<arith::TruncFOp>(loc, outputType, body->getArgument(0));
-        b.create<Finish>(loc, value);
+        emitLocalYield(b, loc, value);
       }
     }
     s.fence(FenceScope::Compute);

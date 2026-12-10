@@ -211,7 +211,7 @@ struct ComputeTile : RewritePattern {
           auto off = t.mul(row, t.cI64(width));
           auto rhs =
               n == 1 ? t.loadAt(inputs[1], row) : t.offset(inputs[1], row);
-          emitLocalApply(t.b, *op, t.offset(dst.buffer, off), t.cI64(n * width),
+          emitLocalMap(t.b, *op, t.offset(dst.buffer, off), t.cI64(n * width),
                          true, {t.offset(inputs[0], off), rhs}, {}, scratch, {},
                          n == 1 ? ArrayRef<int64_t>{}
                                 : ArrayRef<int64_t>(divisors));
@@ -225,11 +225,11 @@ struct ComputeTile : RewritePattern {
             operands.push_back(!isa<MemRefType>(v.getType()) ? v
                                : d == width ? t.loadAt(v, r)
                                             : t.offset(v, off));
-          emitLocalApply(t.b, *op, t.offset(dst.buffer, off), t.cI64(width),
+          emitLocalMap(t.b, *op, t.offset(dst.buffer, off), t.cI64(width),
                          true, operands, {}, scratch);
         });
       } else
-        emitLocalApply(t.b, *op, dst.buffer, t.cI64(t.M * width), true, inputs,
+        emitLocalMap(t.b, *op, dst.buffer, t.cI64(t.M * width), true, inputs,
                        {}, scratch);
     } else {
       t.forLoop(t.cI64(0), t.cI64(t.M), t.cI64(1), [&](Value r) {

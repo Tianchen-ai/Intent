@@ -193,7 +193,7 @@ struct Apply : StripPattern<Map> {
         inputs.front() = safe;
       }
     }
-    emitLocalApply(b, *op, output, strip.lanes, true, inputs, {}, scratch);
+    emitLocalMap(b, *op, output, strip.lanes, true, inputs, {}, scratch);
     b.replaceOp(op, output);
     return success();
   }
@@ -223,14 +223,14 @@ struct Reduce : StripPattern<Combiner> {
 template <typename Body>
 void maskApply(OpBuilder &b, Location loc, const Strip &strip,
                Value dst, ValueRange inputs, Body body) {
-  auto apply = b.create<LocalApplyOp>(loc, dst, strip.lanes, strip.lanes,
+  auto apply = b.create<LocalMapOp>(loc, dst, strip.lanes, strip.lanes,
       b.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, strip.scratch, inputs);
   OpBuilder::InsertionGuard guard(b);
   Block *entry = b.createBlock(&apply.getBody());
   SmallVector<Value> args;
   for (Value input : inputs)
     args.push_back(entry->addArgument(getElementTypeOrSelf(input), loc));
-  b.create<Finish>(loc, body(args));
+  emitLocalYield(b, loc, body(args));
 }
 
 struct Compare : StripPattern<arith::CmpFOp> {

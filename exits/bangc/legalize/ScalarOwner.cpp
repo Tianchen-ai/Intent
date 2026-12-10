@@ -119,7 +119,7 @@ struct ScalarMath : OpConversionPattern<Math> {
 
   LogicalResult matchAndRewrite(Math op, typename Math::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
-    if (!op.getType().isF32())
+    if (op->template getParentOfType<dsa::LocalMapOp>() || !op.getType().isF32())
       return b.notifyMatchFailure(op, "expected scalar FP32 math");
     StringRef intrinsic = Math::getOperationName().split('.').second;
     if constexpr (std::is_same_v<Math, math::AbsFOp>)
@@ -245,6 +245,12 @@ void scalarOwnerPatterns(Unit &unit, DialectGate &gate) {
       unit, gate, "owner-scalar-math",
       {"math.sqrt", "math.exp", "math.exp2", "math.log", "math.absf", "math.floor",
        "arith.minimumf"});
+  for (StringRef name : {math::SqrtOp::getOperationName(),
+                         math::AbsFOp::getOperationName(),
+                         math::FloorOp::getOperationName()})
+    gate.dynamicOps[name.str()] = [](Operation *site, const TargetProfile &) {
+      return isa<dsa::LocalMapOp>(site->getParentOp());
+    };
   auto cmp = arith::CmpIOp::getOperationName().str();
   gate.dynamicOps.emplace(cmp, [](Operation *op, const TargetProfile &) {
     return !requiresWordCompare(cast<arith::CmpIOp>(op));

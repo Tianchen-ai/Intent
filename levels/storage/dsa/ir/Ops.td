@@ -371,9 +371,10 @@ def PanelValueOp : Op<SupplyDialect, "panel_value",
   let arguments = (ins F32:$value);
 }
 
-// A scalar expression over a strip. A memref input supplies one value per
-// lane, a scalar input is broadcast. The body yields the stored value.
-def LocalApplyOp : Op<SupplyDialect, "local_apply",
+// Pointwise computation on private strips. A memref supplies one element per
+// lane (or group); a scalar is broadcast, or supplies an indexed base. The
+// body may use upstream shaped operations or their single-lane equivalents.
+def LocalMapOp : Op<SupplyDialect, "local_map",
                           [AttrSizedOperandSegments, SingleBlock, IsolatedFromAbove]> {
   let arguments = (ins AnyMemRef:$output, I64:$lanes, I64:$live, UnitAttr:$full,
                        OptionalAttr<DenseI64ArrayAttr>:$indexed_inputs,
@@ -382,3 +383,6 @@ def LocalApplyOp : Op<SupplyDialect, "local_apply",
   let regions = (region AnyRegion:$body);
   let hasVerifier = 1;
 }
+
+def LocalYieldOp : Inst<"local_yield", (ins AnyType:$value), (outs),
+    [Pure, Terminator, HasParent<"LocalMapOp">]>;

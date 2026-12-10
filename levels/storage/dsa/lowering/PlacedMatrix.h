@@ -117,12 +117,12 @@ void applyBinary(PlacedMatrix &s, Value output, Value lhs, Value rhs,
                  Value lanes, Type element) {
   auto &b = s.b;
   auto loc = s.loc;
-  auto apply = b.create<LocalApplyOp>(loc, output, lanes, lanes, b.getUnitAttr(),
+  auto apply = b.create<LocalMapOp>(loc, output, lanes, lanes, b.getUnitAttr(),
       DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{}, ValueRange{lhs, rhs});
   OpBuilder::InsertionGuard saved(b);
   auto *body = b.createBlock(&apply.getBody(), {}, {element, element}, {loc, loc});
   Value value = b.create<Op>(loc, body->getArgument(0), body->getArgument(1));
-  b.create<Finish>(loc, value);
+  emitLocalYield(b, loc, value);
 }
 
 void publishScalarTile(PlacedMatrix &, block::MatrixAccess &, Value, Value,

@@ -24,7 +24,7 @@ struct ProductSchedule : matrix::PlacedMatrix {
   using WindowMap = llvm::MapVector<Operation *, std::pair<DenseI64ArrayAttr, Value>>;
 
   void point(Operation &source, Value dst, Value live, ValueRange inputs, bool full) {
-    auto apply = b.create<LocalApplyOp>(loc, dst, live, live,
+    auto apply = b.create<LocalMapOp>(loc, dst, live, live,
         full ? b.getUnitAttr() : UnitAttr{}, DenseI64ArrayAttr{},
         DenseI64ArrayAttr{}, Value{}, inputs);
     SmallVector<Location> locations(inputs.size(), source.getLoc());
@@ -35,7 +35,7 @@ struct ProductSchedule : matrix::PlacedMatrix {
     for (auto [old, arg] : llvm::zip(source.getOperands(), body->getArguments()))
       map.map(old, arg);
     auto *scalar = b.clone(source, map);
-    b.create<Finish>(loc, scalar->getResults());
+    emitLocalYield(b, loc, scalar->getResult(0));
   }
 
   Value scalar(Operation &source, const IRMapping &inputs) {
@@ -314,14 +314,14 @@ LogicalResult materializeProductOwnerSchedule(func::FuncOp fn,
       s.fence(FenceScope::Compute);
     });
     Value count = s.number(bm * bn);
-    auto convert = b.create<LocalApplyOp>(loc, dst, count, count,
+    auto convert = b.create<LocalMapOp>(loc, dst, count, count,
         b.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{}, ValueRange{acc});
     {
       OpBuilder::InsertionGuard saved(b);
       auto *body = b.createBlock(&convert.getBody(), {}, {b.getF32Type()}, {loc});
       b.setInsertionPointToStart(body);
       Value elem = b.create<arith::TruncFOp>(loc, half, body->getArgument(0));
-      b.create<Finish>(loc, elem);
+      emitLocalYield(b, loc, elem);
     }
     s.fence(FenceScope::Compute);
     auto pitch = s.pitch(output);

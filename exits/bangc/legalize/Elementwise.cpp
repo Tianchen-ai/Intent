@@ -1,4 +1,5 @@
 #include "Rows.h"
+#include "LocalMap.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -9,14 +10,11 @@
 
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
-#define GET_OP_CLASSES
-#include "intentdsl/levels/storage/dsa/Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
 using namespace compilerinfra;
 using namespace intentdsl::bangc_src;
-using intentdsl::dsa::LocalApplyOp;
 
 namespace {
 Type elementType(Value value) {
@@ -25,25 +23,12 @@ Type elementType(Value value) {
   return value.getType();
 }
 
-Operation *singleScalar(LocalApplyOp op) {
-  auto &body = op.getBody().front();
-  if (!llvm::hasSingleElement(body.without_terminator()))
-    return nullptr;
-  auto yield = cast<intentdsl::dsa::Finish>(body.getTerminator());
-  Operation &scalar = body.front();
-  return yield.getValues()[0].getDefiningOp() == &scalar &&
-                 llvm::equal(scalar.getOperands(), body.getArguments())
-      ? &scalar : nullptr;
-}
-
 template <typename ScalarOp>
-struct LocalScalarIntrinsic : OpConversionPattern<LocalApplyOp> {
-  using OpConversionPattern<LocalApplyOp>::OpConversionPattern;
+struct LocalScalarIntrinsic : LocalMapConversion<ScalarOp> {
+  using LocalMapConversion<ScalarOp>::LocalMapConversion;
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor operands,
+  LogicalResult lowerMap(ScalarOp, LocalMapOp op, LocalMapOp::Adaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
-    if (!isa_and_nonnull<ScalarOp>(singleScalar(op)))
-      return failure();
     if (!op.getFull() || op.getIndexedInputsAttr() || op.getInputDivisorsAttr())
       return rewriter.notifyMatchFailure(op, "partial strip");
     Value source = operands.getInputs()[0], scalar = operands.getInputs()[1];
@@ -73,13 +58,11 @@ struct LocalScalarIntrinsic : OpConversionPattern<LocalApplyOp> {
 };
 
 template <typename ScalarOp>
-struct LocalCastIntrinsic : OpConversionPattern<LocalApplyOp> {
-  using OpConversionPattern<LocalApplyOp>::OpConversionPattern;
+struct LocalCastIntrinsic : LocalMapConversion<ScalarOp> {
+  using LocalMapConversion<ScalarOp>::LocalMapConversion;
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor operands,
+  LogicalResult lowerMap(ScalarOp, LocalMapOp op, LocalMapOp::Adaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
-    if (!isa_and_nonnull<ScalarOp>(singleScalar(op)))
-      return failure();
     Value source = operands.getInputs().front(), dst = operands.getOutput();
     Type from = elementType(source), to = elementType(dst);
     constexpr bool fromInt = std::is_same_v<ScalarOp, arith::SIToFPOp>;
@@ -97,15 +80,15 @@ struct LocalCastIntrinsic : OpConversionPattern<LocalApplyOp> {
   }
 };
 
-struct LocalExactHalfCast : OpConversionPattern<LocalApplyOp> {
+struct LocalExactHalfCast : LocalMapConversion<arith::TruncFOp> {
   LocalExactHalfCast(TypeConverter &converter, MLIRContext *context,
                      const TargetProfile &profile)
-      : OpConversionPattern(converter, context, 3), profile(profile) {}
+      : LocalMapConversion<arith::TruncFOp>(converter, context, 3), profile(profile) {}
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+  LogicalResult lowerMap(arith::TruncFOp, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
     auto lanes = getConstantIntValue(args.getLanes());
-    if (!isa_and_nonnull<arith::TruncFOp>(singleScalar(op)) || !op.getFull() ||
+    if (!op.getFull() ||
         args.getScratch() || op.getIndexedInputsAttr() ||
         op.getInputDivisorsAttr() || !lanes || *lanes <= 0 || *lanes % 64)
       return failure();
@@ -127,13 +110,12 @@ private:
   const TargetProfile &profile;
 };
 
-struct LocalI32Add : OpConversionPattern<LocalApplyOp> {
-  using OpConversionPattern<LocalApplyOp>::OpConversionPattern;
+struct LocalI32Add : LocalMapConversion<arith::AddIOp> {
+  using LocalMapConversion<arith::AddIOp>::LocalMapConversion;
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+  LogicalResult lowerMap(arith::AddIOp, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
-    if (!isa_and_nonnull<arith::AddIOp>(singleScalar(op)) ||
-        !op.getFull() || op.getIndexedInputsAttr() || op.getInputDivisorsAttr() ||
+    if (!op.getFull() || op.getIndexedInputsAttr() || op.getInputDivisorsAttr() ||
         !elementType(args.getOutput()).isInteger(32) ||
         !llvm::all_of(args.getInputs(), [](Value v) {
           return isa<MemRefType>(v.getType()) && elementType(v).isInteger(32);
@@ -150,13 +132,11 @@ struct LocalI32Add : OpConversionPattern<LocalApplyOp> {
 };
 
 template <typename ScalarOp>
-struct LocalFloatBinary : OpConversionPattern<LocalApplyOp> {
-  using OpConversionPattern<LocalApplyOp>::OpConversionPattern;
+struct LocalFloatBinary : LocalMapConversion<ScalarOp> {
+  using LocalMapConversion<ScalarOp>::LocalMapConversion;
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor operands,
+  LogicalResult lowerMap(ScalarOp, LocalMapOp op, LocalMapOp::Adaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
-    if (!isa_and_nonnull<ScalarOp>(singleScalar(op)))
-      return failure();
     if (!op.getFull() || op.getIndexedInputsAttr() || op.getInputDivisorsAttr() ||
         !elementType(operands.getOutput()).isF32())
       return rewriter.notifyMatchFailure(op, "vector binary requires a complete f32 strip");
@@ -193,15 +173,12 @@ struct LocalFloatBinary : OpConversionPattern<LocalApplyOp> {
 };
 
 template <typename ExpOp>
-struct LocalExp : OpConversionPattern<LocalApplyOp> {
+struct LocalExp : LocalMapConversion<ExpOp> {
   LocalExp(TypeConverter &converter, MLIRContext *context, const TargetProfile &profile)
-      : OpConversionPattern(converter, context, 2), profile(profile) {}
+      : LocalMapConversion<ExpOp>(converter, context, 2), profile(profile) {}
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+  LogicalResult lowerMap(ExpOp scalar, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
-    Operation *scalar = singleScalar(op);
-    if (!isa_and_nonnull<ExpOp>(scalar))
-      return failure();
     Value source = args.getInputs().front();
     if (!args.getScratch() || !isa<MemRefType>(source.getType()) ||
         !elementType(source).isF32() || !elementType(args.getOutput()).isF32())
@@ -235,13 +212,13 @@ private:
   const TargetProfile &profile;
 };
 
-struct LocalMinimum : OpConversionPattern<LocalApplyOp> {
+struct LocalMinimum : LocalMapConversion<arith::MinimumFOp> {
   LocalMinimum(TypeConverter &converter, MLIRContext *context, const TargetProfile &profile)
-      : OpConversionPattern(converter, context, 2), profile(profile) {}
+      : LocalMapConversion<arith::MinimumFOp>(converter, context, 2), profile(profile) {}
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+  LogicalResult lowerMap(arith::MinimumFOp, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
-    if (!isa_and_nonnull<arith::MinimumFOp>(singleScalar(op)) || !args.getScratch())
+    if (!args.getScratch())
       return failure();
     auto inputs = args.getInputs();
     Value panel = inputs[0], bound = inputs[1];
@@ -265,15 +242,13 @@ private:
   const TargetProfile &profile;
 };
 
-struct LocalLog : OpConversionPattern<LocalApplyOp> {
+struct LocalLog : LocalMapConversion<math::LogOp> {
   LocalLog(TypeConverter &converter, MLIRContext *context,
            const TargetProfile &profile)
-      : OpConversionPattern(converter, context, 2), profile(profile) {}
+      : LocalMapConversion<math::LogOp>(converter, context, 2), profile(profile) {}
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+  LogicalResult lowerMap(math::LogOp, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
-    if (!isa_and_nonnull<math::LogOp>(singleScalar(op)))
-      return failure();
     Value source = args.getInputs().front();
     if (!op.getFull() || !args.getScratch() || !isa<MemRefType>(source.getType()) ||
         !elementType(source).isF32() || !elementType(args.getOutput()).isF32())
@@ -295,15 +270,13 @@ private:
   const TargetProfile &profile;
 };
 
-struct LocalDivision : OpConversionPattern<LocalApplyOp> {
+struct LocalDivision : LocalMapConversion<arith::DivFOp> {
   LocalDivision(TypeConverter &converter, MLIRContext *context,
                 const TargetProfile &profile)
-      : OpConversionPattern(converter, context, 2), profile(profile) {}
+      : LocalMapConversion<arith::DivFOp>(converter, context, 2), profile(profile) {}
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+  LogicalResult lowerMap(arith::DivFOp, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
-    if (!isa_and_nonnull<arith::DivFOp>(singleScalar(op)))
-      return failure();
     Value numer = args.getInputs()[0], denom = args.getInputs()[1];
     bool numerPanel = isa<MemRefType>(numer.getType());
     bool denomPanel = isa<MemRefType>(denom.getType());
@@ -344,15 +317,13 @@ private:
 };
 
 template <typename CastOp>
-struct LocalPanelCast : OpConversionPattern<LocalApplyOp> {
+struct LocalPanelCast : LocalMapConversion<CastOp> {
   LocalPanelCast(TypeConverter &converter, MLIRContext *context,
                  const TargetProfile &profile)
-      : OpConversionPattern(converter, context, 2), profile(profile) {}
+      : LocalMapConversion<CastOp>(converter, context, 2), profile(profile) {}
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+  LogicalResult lowerMap(CastOp, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
-    if (!isa_and_nonnull<CastOp>(singleScalar(op)))
-      return failure();
     Value source = args.getInputs().front();
     auto lanes = getConstantIntValue(args.getLanes());
     if (!op.getFull() || !isa<MemRefType>(source.getType()) ||
@@ -391,10 +362,10 @@ private:
 
 // A contiguous selected interval can use nonoverlapping fills and one copy.
 // The range is inferred from the scalar expression after strip placement.
-struct LocalIntervalSelect : OpConversionPattern<LocalApplyOp> {
-  using OpConversionPattern::OpConversionPattern;
+struct LocalIntervalSelect : LocalMapConversion<arith::SelectOp, resultMap> {
+  using LocalMapConversion::LocalMapConversion;
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+  LogicalResult lowerMap(arith::SelectOp select, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
     auto indexed = op.getIndexedInputsAttr();
     auto width = args.getLanes().getDefiningOp<arith::ConstantIntOp>();
@@ -403,10 +374,7 @@ struct LocalIntervalSelect : OpConversionPattern<LocalApplyOp> {
         !elementType(args.getOutput()).isF32())
       return failure();
     Block &body = op.getBody().front();
-    auto result = cast<intentdsl::dsa::Finish>(body.getTerminator()).getValues()[0];
-    auto select = result.getDefiningOp<arith::SelectOp>();
-    auto mask = select ? select.getCondition().getDefiningOp<arith::AndIOp>()
-                       : arith::AndIOp{};
+    auto mask = select.getCondition().getDefiningOp<arith::AndIOp>();
     if (!mask)
       return failure();
     auto lower = mask.getLhs().getDefiningOp<arith::CmpIOp>();
@@ -475,21 +443,24 @@ struct LocalIntervalSelect : OpConversionPattern<LocalApplyOp> {
   }
 };
 
-struct LocalElementwise : OpConversionPattern<LocalApplyOp> {
+template <typename Root>
+struct LocalElementwise : LocalMapConversion<Root, resultMap> {
   LocalElementwise(TypeConverter &converter, MLIRContext *context,
                    const TargetProfile &profile)
-      : OpConversionPattern(converter, context, 1), profile(profile) {}
+      : LocalMapConversion<Root, resultMap>(converter, context, 1), profile(profile) {}
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor operands,
+  LogicalResult lowerMap(Root, LocalMapOp op, LocalMapOp::Adaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
     Block &source = op.getBody().front();
-    auto yield = cast<intentdsl::dsa::Finish>(source.getTerminator());
-    Operation *scalar = singleScalar(op);
+    auto yield = cast<LocalYieldOp>(source.getTerminator());
+    Operation *scalar = yield.getValue().getDefiningOp();
+    if (scalar && !singleOpMap(scalar))
+      scalar = nullptr;
     bool widenBF = isa_and_nonnull<arith::ExtFOp>(scalar) &&
-                   scalar->getOperand(0).getType().isBF16();
+                   getElementTypeOrSelf(scalar->getOperand(0)).isBF16();
     bool narrowBF = isa_and_nonnull<arith::TruncFOp>(scalar) &&
-                    scalar->getResult(0).getType().isBF16();
+                    getElementTypeOrSelf(scalar->getResult(0)).isBF16();
     constexpr StringLiteral bf16Implementation = "exits/bangc::bf16-scalar-convert";
     if (widenBF || narrowBF) {
       if (auto error = profile.checkImplementation(bf16Implementation))
@@ -518,13 +489,14 @@ struct LocalElementwise : OpConversionPattern<LocalApplyOp> {
               value = b.create<LoadScalarOp>(loc, elementType(value), value, address);
             } else if (indexed && llvm::is_contained(indexed.asArrayRef(), i))
               value = b.create<arith::AddIOp>(loc, value, lane);
-            if (arg.getType().isIndex() && !value.getType().isIndex())
-              value = b.create<arith::IndexCastOp>(loc, arg.getType(), value);
+            Type type = getElementTypeOrSelf(arg);
+            if (type.isIndex() && !value.getType().isIndex())
+              value = b.create<arith::IndexCastOp>(loc, type, value);
             mapping.map(arg, value);
           }
           if (widenBF || narrowBF) {
             auto convert = b.create<Bf16ScalarOp>(
-                loc, scalar->getResult(0).getType(),
+                loc, getElementTypeOrSelf(scalar->getResult(0)),
                 ValueRange{mapping.lookup(scalar->getOperand(0))},
                 b.getStringAttr(widenBF ? "widen" : "narrow"));
             convert->setAttr("ci.implementation", b.getStringAttr(bf16Implementation));
@@ -535,15 +507,17 @@ struct LocalElementwise : OpConversionPattern<LocalApplyOp> {
                 StringRef kind = isa<math::Exp2Op>(site) ? "exp2" : "exp";
                 Value input = mapping.lookup(site.getOperand(0));
                 auto math = b.create<ScalarMathOp>(
-                    loc, site.getResult(0).getType(), ValueRange{input},
+                    loc, getElementTypeOrSelf(site.getResult(0)), ValueRange{input},
                     b.getStringAttr(kind));
                 mapping.map(site.getResult(0), math.getResult());
               } else {
-                b.clone(site, mapping);
+                Operation *lane = b.clone(site, mapping);
+                for (OpResult result : lane->getResults())
+                  result.setType(getElementTypeOrSelf(result));
               }
             }
           }
-          Value result = mapping.lookup(yield.getValues()[0]);
+          Value result = mapping.lookup(yield.getValue());
           if (result.getType().isIndex())
             result = b.create<arith::IndexCastOp>(loc, b.getI64Type(), result);
           b.create<StoreScalarOp>(loc, operands.getOutput(), lane, result);
@@ -575,7 +549,7 @@ struct ScalarFloorDiv : OpConversionPattern<arith::FloorDivSIOp> {
 
   LogicalResult matchAndRewrite(arith::FloorDivSIOp op, OpAdaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
-    if (!op.getType().isIntOrIndex())
+    if (op->getParentOfType<LocalMapOp>() || !op.getType().isIntOrIndex())
       return rewriter.notifyMatchFailure(op, "expected scalar index arithmetic");
     rewriter.replaceOp(op, emitSignedFloorDiv(rewriter, op.getLoc(),
                                                 operands.getLhs(),
@@ -589,7 +563,7 @@ struct ScalarRsqrt : OpConversionPattern<math::RsqrtOp> {
 
   LogicalResult matchAndRewrite(math::RsqrtOp op, OpAdaptor operands,
                                 ConversionPatternRewriter &rewriter) const override {
-    if (!op.getType().isF32())
+    if (op->getParentOfType<LocalMapOp>() || !op.getType().isF32())
       return rewriter.notifyMatchFailure(op, "expected an f32 scalar");
     rewriter.replaceOpWithNewOp<ScalarMathOp>(
         op, op.getType(), ValueRange{operands.getOperand()},
@@ -649,6 +623,38 @@ struct ScalarPeriodicScale : OpConversionPattern<PeriodicScaleOp> {
     return success();
   }
 };
+// The region survives only while its result is being converted. If no
+// native pattern applies, scalarize from the same root. Expressions whose
+// result has no native pattern are scalarized from the terminator.
+template <typename... Roots>
+struct LocalMapRoots {
+  static void setLegality(DialectGate &gate) {
+    auto add = [&](StringRef name) {
+      auto &rule = gate.dynamicOps[name.str()];
+      bool defaultLegal = !gate.illegalOps.count(name.str());
+      rule = [previous = std::move(rule), defaultLegal](
+                 Operation *op, const TargetProfile &p) {
+        if (isa<LocalMapOp>(op->getParentOp()))
+          return !resultMap(op);
+        return previous ? previous(op, p) : defaultLegal;
+      };
+    };
+    (add(Roots::getOperationName()), ...);
+  }
+
+  static void addFallbacks(RewritePatternSet &patterns, TypeConverter &converter,
+                           const TargetProfile &profile) {
+    patterns.add<LocalElementwise<Roots>..., LocalElementwise<LocalYieldOp>>(
+        converter, patterns.getContext(), profile);
+  }
+};
+
+using NativeLocalRoots =
+    LocalMapRoots<arith::ShRSIOp, arith::AndIOp, arith::SubIOp, arith::AddIOp,
+                  arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::SIToFPOp,
+                  arith::TruncFOp, arith::ExtFOp, arith::DivFOp,
+                  arith::MinimumFOp, arith::CmpFOp, arith::SelectOp,
+                  math::ExpOp, math::Exp2Op, math::LogOp>;
 } // namespace
 
 Value emitSignedFloorDiv(OpBuilder &b, Location loc, Value lhs, Value rhs) {
@@ -667,7 +673,7 @@ Value emitSignedFloorDiv(OpBuilder &b, Location loc, Value lhs, Value rhs) {
                                   b.create<arith::SubIOp>(loc, q, one), q);
 }
 
-void localApplyPatterns(Unit &u, DialectGate &gate) {
+void localMapPatterns(Unit &u, DialectGate &gate) {
   std::string periodic = PeriodicScaleOp::getOperationName().str();
   gate.illegalOps.insert(periodic);
   compilerinfra::PatternContribution localPeriodicScalePattern;
@@ -699,12 +705,15 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
       };
   u.patterns.push_back(
       {std::move(localPeriodicScaleScalarPattern), COMPILERINFRA_SOURCE});
-  const auto root = LocalApplyOp::getOperationName().str();
-  gate.illegalOps.insert(root);
-  const auto floorDiv = arith::FloorDivSIOp::getOperationName().str();
-  gate.illegalOps.insert(floorDiv);
-  const auto rsqrt = math::RsqrtOp::getOperationName().str();
-  gate.illegalOps.insert(rsqrt);
+  gate.dynamicOps[LocalMapOp::getOperationName().str()] =
+      [](Operation *, const TargetProfile &) { return true; };
+  gate.illegalOps.insert(LocalYieldOp::getOperationName().str());
+  NativeLocalRoots::setLegality(gate);
+  auto insideLocalMap = [](Operation *op, const TargetProfile &) {
+    return isa<LocalMapOp>(op->getParentOp());
+  };
+  gate.dynamicOps[arith::FloorDivSIOp::getOperationName().str()] = insideLocalMap;
+  gate.dynamicOps[math::RsqrtOp::getOperationName().str()] = insideLocalMap;
   // CNCC 4.7.2/mtp_372 accepts __bang_rsqrt for NRAM vectors, but
   // its scalar <math.h> declares sqrtf and has no rsqrtf. ScalarMath's
   // rsqrt expands to 1.0f / sqrtf(x).
@@ -757,7 +766,7 @@ void localApplyPatterns(Unit &u, DialectGate &gate) {
   localElementwisePattern.populate =
       [](RewritePatternSet &patterns, TypeConverter *converter,
          const TargetProfile &profile) {
-        patterns.add<LocalElementwise>(*converter, patterns.getContext(), profile);
+        NativeLocalRoots::addFallbacks(patterns, *converter, profile);
       };
   localElementwisePattern.dependentDialects =
       [](mlir::DialectRegistry &registry) {

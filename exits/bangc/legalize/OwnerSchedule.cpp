@@ -245,7 +245,7 @@ struct ConvertBf16Cast : OpConversionPattern<Op> {
       : OpConversionPattern<Op>(converter, ctx), profile(profile) {}
   LogicalResult matchAndRewrite(Op op, typename Op::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
-    if (!isBf16Cast(op))
+    if (op->template getParentOfType<dsa::LocalMapOp>() || !isBf16Cast(op))
       return failure();
     constexpr StringLiteral implementation = "exits/bangc::bf16-scalar-convert";
     if (auto error = profile.checkImplementation(implementation))
@@ -275,7 +275,7 @@ struct ConvertI32ToBf16 : OpConversionPattern<arith::SIToFPOp> {
 
   LogicalResult matchAndRewrite(arith::SIToFPOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
-    if (!isI32ToBf16(op))
+    if (op->getParentOfType<dsa::LocalMapOp>() || !isI32ToBf16(op))
       return failure();
     constexpr StringLiteral impl = "exits/bangc::i32-to-bf16";
     if (auto error = profile.checkImplementation(impl))

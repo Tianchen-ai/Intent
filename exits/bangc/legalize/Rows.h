@@ -6,13 +6,13 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
 namespace CI_UNIT_NAMESPACE {
-using intentdsl::dsa::emitLocalApply;
+using intentdsl::dsa::emitLocalMap;
 using intentdsl::dsa::emitPanelContract;
 using intentdsl::dsa::emitPanelMemberFold;
 using intentdsl::dsa::emitPanelReduction;
 void rowContracts(compilerinfra::Unit &);
 void addressOptimization(compilerinfra::Unit &);
-void localApplyPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
+void localMapPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 void panelContractPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 void ownerSchedulePatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);
 void scalarOwnerPatterns(compilerinfra::Unit &, compilerinfra::DialectGate &);

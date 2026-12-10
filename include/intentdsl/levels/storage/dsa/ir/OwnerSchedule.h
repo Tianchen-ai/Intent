@@ -20,7 +20,8 @@ void emitPanelContract(mlir::OpBuilder &, mlir::Location, mlir::Value output,
                        mlir::Value lhs, mlir::Value rhs, mlir::Value filter,
                        int64_t rows, int64_t columns, int64_t depth,
                        bool accumulate, bool guarded, bool preserveSubnormals = false);
-void emitLocalApply(mlir::OpBuilder &, mlir::Operation &scalar,
+void emitLocalYield(mlir::OpBuilder &, mlir::Location, mlir::Value);
+void emitLocalMap(mlir::OpBuilder &, mlir::Operation &scalar,
                     mlir::Value output, mlir::Value lanes, bool full,
                     mlir::ValueRange inputs, llvm::ArrayRef<int64_t> indexed = {},
                     mlir::Value scratch = {}, mlir::Value live = {},

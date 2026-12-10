@@ -234,14 +234,14 @@ LogicalResult materializeColumnOwnerSchedule(
                 SmallVector<Value> operands;
                 for (Value v : site.getOperands())
                   operands.push_back(inputs.lookup(v));
-                emitLocalApply(b, site, inputs.lookup(result), width, true,
+                emitLocalMap(b, site, inputs.lookup(result), width, true,
                                operands, {}, isa<arith::ExtFOp>(site) ? castScratch : Value{});
               }
             }
             b.create<FenceOp>(loc, FenceScope::All);
           });
           b.create<ColumnSumOp>(loc, partials, panel, batch, width);
-          emitLocalApply(b, *sum, totals, width, true, {totals, partials});
+          emitLocalMap(b, *sum, totals, width, true, {totals, partials});
           b.create<FenceOp>(loc, FenceScope::Compute);
         });
         Value dst = address(output->base, first, output->strides, "external");

@@ -260,7 +260,7 @@ LogicalResult PanelTiling::run() {
     changed = false;
     schedule.walk([&](Operation *op) {
       if (op->getParentOfType<PanelReduceOp>() ||
-          op->getParentOfType<LocalApplyOp>() ||
+          op->getParentOfType<LocalMapOp>() ||
           op->getParentOfType<PanelMemberFoldOp>())
         return;
       if (op != schedule && !isa<LocalAllocOp>(op) && isOpTriviallyDead(op)) {

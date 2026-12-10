@@ -41,7 +41,7 @@ void placeWindowScale(PlacedMatrix &s, iblock::MatrixWindowContract window,
     Value output = result == stop ? scales : s.buffer("scale_intermediate", slot++);
     if (!result.getType().isF32())
       output = s.fragment(output, 0, result.getType());
-    auto apply = b.create<LocalApplyOp>(loc, output, lanes, live, b.getUnitAttr(),
+    auto apply = b.create<LocalMapOp>(loc, output, lanes, live, b.getUnitAttr(),
         DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, scratch, inputs);
     OpBuilder::InsertionGuard saved(b);
     SmallVector<Location> locations(inputs.size(), op.getLoc());
@@ -49,7 +49,7 @@ void placeWindowScale(PlacedMatrix &s, iblock::MatrixWindowContract window,
     IRMapping scalar;
     for (auto [orig, arg] : llvm::zip(op.getOperands(), block->getArguments()))
       scalar.map(orig, arg);
-    b.create<Finish>(loc, b.clone(op, scalar)->getResults());
+    emitLocalYield(b, loc, b.clone(op, scalar)->getResult(0));
     values.map(result, output);
   }
   Value result = values.lookup(stop);
@@ -123,14 +123,14 @@ LogicalResult materializeWindowMatrix(block::MatrixAccess &p, MatrixSetup setup,
   };
   auto panelCast = [&](Value dest, Value source, Type from, Type to, int64_t count) {
     Value lanes = s.number(count);
-    auto apply = b.create<LocalApplyOp>(loc, dest, lanes, lanes, b.getUnitAttr(),
+    auto apply = b.create<LocalMapOp>(loc, dest, lanes, lanes, b.getUnitAttr(),
         DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{}, ValueRange{source});
     OpBuilder::InsertionGuard saved(b);
     auto *body = b.createBlock(&apply.getBody(), {}, {from}, {loc});
     Value x = body->getArgument(0);
     Value result = from.isBF16() ? Value(b.create<arith::ExtFOp>(loc, to, x))
                                  : Value(b.create<arith::TruncFOp>(loc, to, x));
-    b.create<Finish>(loc, result);
+    emitLocalYield(b, loc, result);
   };
   s.loop(worker.getId(), worker.getLimit(), worker.getStride(), [&](Value job) {
     Value row = s.mul(rem(s.quotient(job, cols), rows), s.number(bm));

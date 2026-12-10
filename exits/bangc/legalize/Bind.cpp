@@ -275,7 +275,7 @@ void bind(Unit &u) {
   }
   ownerSchedulePatterns(u, u.boundaries.back().value.gate);
   scalarOwnerPatterns(u, u.boundaries.back().value.gate);
-  localApplyPatterns(u, u.boundaries.back().value.gate);
+  localMapPatterns(u, u.boundaries.back().value.gate);
   localMaskPatterns(u);
   panelContractPatterns(u, u.boundaries.back().value.gate);
   quantizedPanelPatterns(u, u.boundaries.back().value.gate);

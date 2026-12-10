@@ -120,7 +120,7 @@ LogicalResult PanelMemberFoldOp::verify() {
   return success();
 }
 
-LogicalResult LocalApplyOp::verify() {
+LogicalResult LocalMapOp::verify() {
   auto localElement = [&](Value value) -> Type {
     if (hasScheduledMemorySpace(value, 1))
       return cast<MemRefType>(value.getType()).getElementType();
@@ -136,20 +136,32 @@ LogicalResult LocalApplyOp::verify() {
   Block &body = getBody().front();
   if (body.empty())
     return emitOpError("requires a scalar body");
-  auto yield = dyn_cast_or_null<Finish>(body.getTerminator());
-  if (!yield || yield.getValues().size() != 1 ||
-      localElement(getOutput()) != storageType(yield.getValues()[0].getType()))
+  auto yield = dyn_cast_or_null<LocalYieldOp>(body.getTerminator());
+  if (!yield || localElement(getOutput()) !=
+                    storageType(getElementTypeOrSelf(yield.getValue())))
     return emitOpError("requires one result matching the NRAM output");
   if (body.getNumArguments() != getInputs().size())
     return emitOpError("requires scalar arguments matching the inputs");
+  auto compatible = [&](Type type) {
+    if (auto vector = dyn_cast<VectorType>(type)) {
+      auto lanes = getConstantIntValue(getLanes());
+      return vector.getRank() == 1 && !vector.isScalable() && lanes &&
+             vector.getDimSize(0) == *lanes;
+    }
+    if (auto tensor = dyn_cast<RankedTensorType>(type))
+      return tensor.getRank() == 1 && tensor.isDynamicDim(0);
+    return type.isIntOrIndexOrFloat();
+  };
   for (Operation &scalar : body.without_terminator())
     if (scalar.getNumRegions() || !isMemoryEffectFree(&scalar) ||
-        !llvm::all_of(scalar.getResultTypes(),
-                      [](Type type) { return type.isIntOrIndexOrFloat(); }))
-      return emitOpError("requires pure scalar operations");
+        !llvm::all_of(scalar.getResultTypes(), compatible) ||
+        (llvm::any_of(scalar.getResultTypes(), llvm::IsaPred<ShapedType>) &&
+         !scalar.hasTrait<OpTrait::Scalarizable>()))
+      return emitOpError("requires pure lane-wise operations");
   for (auto [arg, input] : llvm::zip_equal(body.getArguments(), getInputs()))
-    if (storageType(arg.getType()) != storageType(localElement(input)))
-      return emitOpError("input and scalar argument types differ");
+    if (!compatible(arg.getType()) ||
+        storageType(getElementTypeOrSelf(arg)) != storageType(localElement(input)))
+      return emitOpError("input and lane argument types differ");
   if (auto indexed = getIndexedInputsAttr())
     for (int64_t i : indexed.asArrayRef())
       if (i < 0 || uint64_t(i) >= getInputs().size() ||
@@ -202,11 +214,35 @@ LogicalResult LibraryMatmulOp::verify() {
   return success();
 }
 
-void emitLocalApply(OpBuilder &b, Operation &source, Value output, Value lanes,
+void emitLocalYield(OpBuilder &b, Location loc, Value value) {
+  auto yield = b.create<LocalYieldOp>(loc, value);
+  auto map = cast<LocalMapOp>(yield->getParentOp());
+  Block &body = *yield->getBlock();
+  // Keep expressions without an upstream shaped form lane-wise.
+  if (!llvm::all_of(body.without_terminator(), [](Operation &op) {
+        return OpTrait::hasElementwiseMappableTraits(&op);
+      }))
+    return;
+  auto lanes = getConstantIntValue(map.getLanes());
+  auto stripType = [&](Type element) -> Type {
+    if (lanes && *lanes > 0)
+      return VectorType::get({*lanes}, element);
+    // MLIR vectors have a fixed shape. A dynamic strip has a ranked tensor
+    // shape in the region, without a tensor allocation or a copy.
+    return RankedTensorType::get({ShapedType::kDynamic}, element);
+  };
+  for (BlockArgument arg : body.getArguments())
+    arg.setType(stripType(arg.getType()));
+  for (Operation &op : body.without_terminator())
+    for (OpResult result : op.getResults())
+      result.setType(stripType(result.getType()));
+}
+
+void emitLocalMap(OpBuilder &b, Operation &source, Value output, Value lanes,
                     bool full, ValueRange inputs, ArrayRef<int64_t> indexed,
                     Value scratch, Value live, ArrayRef<int64_t> inputDivisors) {
   const auto loc = source.getLoc();
-  auto apply = b.create<LocalApplyOp>(loc, output, lanes, live ? live : lanes,
+  auto apply = b.create<LocalMapOp>(loc, output, lanes, live ? live : lanes,
                                     full ? b.getUnitAttr() : UnitAttr{},
                                     indexed.empty() ? DenseI64ArrayAttr{}
                                                     : b.getDenseI64ArrayAttr(indexed),
@@ -227,14 +263,14 @@ void emitLocalApply(OpBuilder &b, Operation &source, Value output, Value lanes,
       placement.push_back(attr.getName());
   for (auto attr : placement)
     scalar->removeAttr(attr);
-  b.create<Finish>(loc, scalar->getResults());
+  emitLocalYield(b, loc, scalar->getResult(0));
 }
 
 void emitLocalExpression(OpBuilder &b, ArrayRef<Operation *> expression,
                          ValueRange captures, ValueRange inputs, Value output,
                         Value lanes, ArrayRef<int64_t> indexed, bool full) {
   Location loc = expression.back()->getLoc();
-  auto op = b.create<LocalApplyOp>(
+  auto op = b.create<LocalMapOp>(
       loc, output, lanes, lanes, full ? b.getUnitAttr() : UnitAttr{},
       indexed.empty() ? DenseI64ArrayAttr{} : b.getDenseI64ArrayAttr(indexed),
       DenseI64ArrayAttr{}, Value{}, inputs);
@@ -245,7 +281,7 @@ void emitLocalExpression(OpBuilder &b, ArrayRef<Operation *> expression,
     mapping.map(capture, body->addArgument(capture.getType(), loc));
   for (Operation *source : expression)
     b.clone(*source, mapping);
-  b.create<Finish>(loc, mapping.lookup(expression.back()->getResult(0)));
+  emitLocalYield(b, loc, mapping.lookup(expression.back()->getResult(0)));
 }
 
 void emitPanelReduction(OpBuilder &b, Operation &combiner, Value output,

@@ -1,34 +1,31 @@
 #include "../capabilities/VectorMath.h"
 #include "Rows.h"
+#include "LocalMap.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "mlir/Transforms/DialectConversion.h"
 
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
-#define GET_OP_CLASSES
-#include "intentdsl/levels/storage/dsa/Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
 using namespace intentdsl::bangc_src;
-using intentdsl::dsa::LocalApplyOp;
 
 namespace {
-struct StripCompare : OpConversionPattern<LocalApplyOp> {
+struct StripCompare : LocalMapConversion<arith::CmpFOp, resultMap> {
   StripCompare(TypeConverter &converter, MLIRContext *ctx, const TargetProfile &profile)
-      : OpConversionPattern(converter, ctx, 2), profile(profile) {}
+      : LocalMapConversion(converter, ctx, 2), profile(profile) {}
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+  LogicalResult lowerMap(arith::CmpFOp cmp, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
     Block &body = op.getBody().front();
-    auto cmp = dyn_cast<arith::CmpFOp>(body.front());
-    auto finish = cast<intentdsl::dsa::Finish>(body.back());
-    if (!cmp || !op.getFull() || !args.getScratch() || args.getInputs().size() != 2)
+    auto finish = cast<LocalYieldOp>(body.back());
+    if (!op.getFull() || !args.getScratch() || args.getInputs().size() != 2)
       return failure();
-    auto mask = finish.getValues()[0].getDefiningOp<arith::ExtSIOp>();
+    auto mask = finish.getValue().getDefiningOp<arith::ExtSIOp>();
     if (!mask || mask.getIn() != cmp.getResult() || cmp.getLhs() != body.getArgument(0) ||
-        cmp.getRhs() != body.getArgument(1) || !mask.getType().isInteger(32) ||
+        cmp.getRhs() != body.getArgument(1) || !getElementTypeOrSelf(mask.getResult()).isInteger(32) ||
         !llvm::hasNItems(body.without_terminator(), 2))
       return failure();
     Value lhs = args.getInputs()[0], rhs = args.getInputs()[1];
@@ -55,22 +52,20 @@ struct StripCompare : OpConversionPattern<LocalApplyOp> {
   const TargetProfile &profile;
 };
 
-struct StripSelect : OpConversionPattern<LocalApplyOp> {
+struct StripSelect : LocalMapConversion<arith::SelectOp, resultMap> {
   StripSelect(TypeConverter &converter, MLIRContext *ctx, const TargetProfile &profile)
-      : OpConversionPattern(converter, ctx, 2), profile(profile) {}
+      : LocalMapConversion(converter, ctx, 2), profile(profile) {}
 
-  LogicalResult matchAndRewrite(LocalApplyOp op, OpAdaptor args,
+  LogicalResult lowerMap(arith::SelectOp select, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
     Block &body = op.getBody().front();
     auto mask = dyn_cast<arith::TruncIOp>(body.front());
-    auto finish = cast<intentdsl::dsa::Finish>(body.back());
     if (!mask || !op.getFull() || !args.getScratch() || args.getInputs().size() != 3)
       return failure();
-    auto select = finish.getValues()[0].getDefiningOp<arith::SelectOp>();
-    if (!select || select.getCondition() != mask.getResult() ||
-        mask.getIn() != body.getArgument(0) || !mask.getIn().getType().isInteger(32) ||
+    if (select.getCondition() != mask.getResult() ||
+        mask.getIn() != body.getArgument(0) || !getElementTypeOrSelf(mask.getIn()).isInteger(32) ||
         select.getTrueValue() != body.getArgument(1) ||
-        select.getFalseValue() != body.getArgument(2) || !select.getType().isF32() ||
+        select.getFalseValue() != body.getArgument(2) || !getElementTypeOrSelf(select.getResult()).isF32() ||
         !llvm::hasNItems(body.without_terminator(), 2))
       return failure();
     Value flags = args.getInputs()[0], yes = args.getInputs()[1], no = args.getInputs()[2];
