@@ -40,5 +40,11 @@
 
 ## 5. 验证程序与迭代闭环
 
+### Weft BRGeMM 探测
+
+Weft 和 Mojo 分别探测 oneDNN。Weft 的能力来自实际导入的 `weft_core.target.native_capabilities()["onednn_brgemm"]`。Intent 使用其中的运行时和各 dtype 标志，只接受 `SEQ`。Mojo 的 `DNNL::dnnl` 探测成功只说明 Mojo 可以使用其 oneDNN。
+
+如果 Weft 返回 `oneDNN BRGeMM ukernel support is only built on x86-64 Linux with oneDNN headers`，应选择已带 ukernel 支持的 Weft SDK，或在构建 Weft 时设置 `-DWEFT_ONEDNN_ROOT=<oneDNN 安装目录>`。该目录须提供启用 `DNNL_EXPERIMENTAL_UKERNEL` 的头文件和 `libdnnl.so.3`，所用 oneDNN CPU 运行时须为 `SEQ`。SDK 已编入支持时，运行进程可用 `WEFT_ONEDNN_ROOT` 指定库位置。更换 SDK 后，在实际 Bench Python 和 CPU 亲和性下复查探测结果。
+
 - **校准与留出划分**：微基准独立生成各硬件校准档；在校准集与留出集上通过 `compilerinfra-dev model-accuracy` 验证 `weft` 出口完整候选与行域的 `selected_over_best` 及 `pairwise_accuracy`（经 `check_protocol` 校验运行回执一致性）。例如接入 `k3-x100.calibration.json` 后，`program/transpose` 自动由回退 `tile` 切换为实测最优 `destination` 遍历。
 - **单步派生与回滚纪律**：通过 `derive → measure → adopt → revert` 闭环验证候选采纳与原子回滚，`inspect readiness` 核验当前安装指纹与 `last_revert.json` 一致。
