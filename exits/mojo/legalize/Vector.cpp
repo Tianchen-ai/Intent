@@ -164,9 +164,12 @@ struct Gather : OpConversionPattern<vector::GatherOp> {
         op.getLoc(), view, a.getIndices(), strides, rw.getI32IntegerAttr(64),
         DenseI64ArrayAttr(), DenseI64ArrayAttr(), DenseI64ArrayAttr());
     unsigned bits = type.getElementTypeBitWidth();
-    rw.replaceOpWithNewOp<MojoMaskedGather>(
-        op, type, view, base, a.getIndexVec(), a.getMask(), a.getPassThru(),
-        rw.getBoolAttr(hardwareGather && (bits == 32 || bits == 64)));
+    if (hardwareGather && (bits == 32 || bits == 64))
+      rw.replaceOpWithNewOp<MojoMaskedGather>(
+          op, type, view, base, a.getIndexVec(), a.getMask(), a.getPassThru());
+    else
+      rw.replaceOpWithNewOp<MojoMaskedGatherLanes>(
+          op, type, view, base, a.getIndexVec(), a.getMask(), a.getPassThru());
     return success();
   }
 
@@ -323,8 +326,14 @@ struct Shuffle : OpConversionPattern<vector::ShuffleOp> {
     auto type = op.getResult().getType();
     if (type.isScalable() || type.getRank() != 1)
       return failure();
-    rw.replaceOpWithNewOp<MojoSimdShuffle>(op, type, a.getV1(), a.getV2(),
-                                           op.getMaskAttr());
+    SmallVector<int64_t> lanes;
+    for (int64_t lane : op.getMask())
+      lanes.push_back(std::max<int64_t>(0, lane));
+    auto mask = rw.getDenseI64ArrayAttr(lanes);
+    if (type == a.getV1().getType() && type == a.getV2().getType())
+      rw.replaceOpWithNewOp<MojoSimdShuffle>(op, type, a.getV1(), a.getV2(), mask);
+    else
+      rw.replaceOpWithNewOp<MojoCollectLanes>(op, type, a.getV1(), a.getV2(), mask);
     return success();
   }
 };

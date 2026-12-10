@@ -336,7 +336,9 @@ TerminalPrinter mojoMatrixPrinter() {
                Type dt = view.attrOfType<TypeAttr>("dtype").getValue();
                c.line("var " + view.result(0).str() +
                       " = unsafe_stack_allocation[" + std::to_string(cnt) +
-                      ", Scalar[" + mojoDTypeName(dt) + "], alignment=64]()");
+                      ", Scalar[" + mojoDTypeName(dt) + "], alignment=" +
+                      std::to_string(view.attrOfType<IntegerAttr>("alignment").getInt()) +
+                      "]()");
                return llvm::Error::success();
              });
   rules["mojo_row.acc_read"] = PrintRule::format("var $r0 = $0");
@@ -410,18 +412,22 @@ TerminalPrinter mojoMatrixPrinter() {
                std::string target = v.result(0).str();
                std::string base = v.operand(0).str() + ".unsafe_offset(" +
                                   v.operand(1).str() + ")";
-               if (v.attrOfType<BoolAttr>("native").getValue()) {
-                 c.line("var " + target + " = " + base + ".unsafe_gather(" +
-                        v.operand(2).str() + ", " + v.operand(3).str() + ", " +
-                        v.operand(4).str() + ")");
-               } else {
-                 auto lanes = cast<VectorType>(v.resultType(0)).getNumElements();
-                 c.line("var " + target + " = " + v.operand(4).str());
-                 c.line("comptime for lane in range(" + std::to_string(lanes) + "):");
-                 c.line("    if " + v.operand(3).str() + "[lane]:");
-                 c.line("        " + target + "[lane] = " + base + ".unsafe_offset(Int(" +
-                        v.operand(2).str() + "[lane])).unsafe_load()");
-               }
+               c.line("var " + target + " = " + base + ".unsafe_gather(" +
+                      v.operand(2).str() + ", " + v.operand(3).str() + ", " +
+                      v.operand(4).str() + ")");
+               return llvm::Error::success();
+             });
+  enterLocal("mojo_row.masked_gather_lanes",
+             [](const LocalOpView &v, PrintContext &c) -> llvm::Error {
+               std::string target = v.result(0).str();
+               std::string base = v.operand(0).str() + ".unsafe_offset(" +
+                                  v.operand(1).str() + ")";
+               auto lanes = cast<VectorType>(v.resultType(0)).getNumElements();
+               c.line("var " + target + " = " + v.operand(4).str());
+               c.line("comptime for lane in range(" + std::to_string(lanes) + "):");
+               c.line("    if " + v.operand(3).str() + "[lane]:");
+               c.line("        " + target + "[lane] = " + base + ".unsafe_offset(Int(" +
+                      v.operand(2).str() + "[lane])).unsafe_load()");
                return llvm::Error::success();
              });
   rules["mojo_row.store_slice"] =
@@ -445,26 +451,28 @@ TerminalPrinter mojoMatrixPrinter() {
       PrintRule::format("var $r0 = $0.reduce_{kind}()");
   enterLocal("mojo_row.simd_shuffle",
              [](const LocalOpView &v, PrintContext &c) -> llvm::Error {
-               auto lhsType = cast<VectorType>(v.operandType(0));
                auto mask = v.attrOfType<DenseI64ArrayAttr>("mask").asArrayRef();
                SmallVector<std::string> lanes;
-               if (lhsType == v.operandType(1) && lhsType == v.resultType(0)) {
-                 for (int64_t lane : mask)
-                   lanes.push_back(std::to_string(std::max<int64_t>(0, lane)));
-                 c.line("var " + v.result(0).str() + " = " + v.operand(0).str() +
-                        ".shuffle[" + llvm::join(lanes, ", ") + "](" +
-                        v.operand(1).str() + ")");
-               } else {
-                 int64_t width = lhsType.getNumElements();
-                 for (int64_t lane : mask) {
-                   lane = std::max<int64_t>(0, lane);
-                   lanes.push_back(v.operand(lane < width ? 0 : 1).str() + "[" +
-                                   std::to_string(lane < width ? lane : lane - width) + "]");
-                 }
-                 c.line("var " + v.result(0).str() + " = " +
-                        mojoTypeSpec(v.resultType(0)) + "(" +
-                        llvm::join(lanes, ", ") + ")");
+               for (int64_t lane : mask)
+                 lanes.push_back(std::to_string(lane));
+               c.line("var " + v.result(0).str() + " = " + v.operand(0).str() +
+                      ".shuffle[" + llvm::join(lanes, ", ") + "](" +
+                      v.operand(1).str() + ")");
+               return llvm::Error::success();
+             });
+  enterLocal("mojo_row.collect_lanes",
+             [](const LocalOpView &v, PrintContext &c) -> llvm::Error {
+               auto lhsType = cast<VectorType>(v.operandType(0));
+               auto mask = v.attrOfType<DenseI64ArrayAttr>("mask").asArrayRef();
+               int64_t width = lhsType.getNumElements();
+               SmallVector<std::string> lanes;
+               for (int64_t lane : mask) {
+                 lanes.push_back(v.operand(lane < width ? 0 : 1).str() + "[" +
+                                 std::to_string(lane < width ? lane : lane - width) + "]");
                }
+               c.line("var " + v.result(0).str() + " = " +
+                      mojoTypeSpec(v.resultType(0)) + "(" +
+                      llvm::join(lanes, ", ") + ")");
                return llvm::Error::success();
              });
   rules["mojo_row.lane_max"] = PrintRule::format(
@@ -2218,15 +2226,15 @@ TerminalPrinter mojoMatrixPrinter() {
       PrintRule::format("external_call[\"intent_transpose_bf16\", "
                         "NoneType]($0,$1,Int64($2),Int64({columns}),Int64({"
                         "columns}),Int64({pitch}))");
-  enterLocal("mojo_row.value_prefix", [](const LocalOpView &view, PrintContext &c) {
-    auto impl = view.attrOfType<StringAttr>("ci.implementation");
-    auto callee = impl == "exits/mojo::bf16-value-prefix" ? "intent_brgemm_bf16_prefix"
-                                                         : "intent_brgemm_value_panel";
+  enterLocal("mojo_row.value_prefix", [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+    auto callee = view.symbol();
+    if (callee.empty())
+      return llvm::createStringError("value_prefix requires a bound call symbol");
     auto number = [&](StringRef name) {
       return std::to_string(view.attrOfType<IntegerAttr>(name).getInt());
     };
     auto a = view.operands();
-    c.line("var " + view.result(0).str() + "=external_call[\"" + callee +
+    c.line("var " + view.result(0).str() + "=external_call[\"" + callee.str() +
            "\", Int32](" + a[0] + "," + a[1] + "," + a[2] + ",Int64(" +
            number("rows") + "),Int64(" + number("columns") + "),Int64(" + a[3] +
            "),Int64(" + number("lda") + "),Int64(" + number("ldc") + ")," +

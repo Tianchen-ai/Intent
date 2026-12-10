@@ -40,7 +40,7 @@ def MojoAddress : RowInst<"address"> {
   let results=(outs Index:$offset);
 }
 def MojoStackAlloc : RowInst<"stack_alloc"> {
-  let arguments=(ins TypeAttr:$dtype, I64Attr:$count, OptionalAttr<StrAttr>:$role);
+  let arguments=(ins TypeAttr:$dtype, I64Attr:$count, I64Attr:$alignment, OptionalAttr<StrAttr>:$role);
   let results=(outs Index:$buffer);
 }
 def MojoAccDecl : RowInst<"acc_decl"> {
@@ -302,11 +302,13 @@ def MojoGatherSlice : RowInst<"gather_slice"> {
   let arguments=(ins AnyType:$ptr, AnyType:$offsets);
   let results=(outs AnyType:$value);
 }
-def MojoMaskedGather : RowInst<"masked_gather"> {
+class MojoMaskedGatherInst<string mnemonic> : RowInst<mnemonic> {
   let arguments=(ins AnyType:$ptr, Index:$base, AnyShaped:$offsets,
-                    AnyShaped:$mask, AnyShaped:$pad, BoolAttr:$native);
+                    AnyShaped:$mask, AnyShaped:$pad);
   let results=(outs AnyShaped:$value);
 }
+def MojoMaskedGather : MojoMaskedGatherInst<"masked_gather">;
+def MojoMaskedGatherLanes : MojoMaskedGatherInst<"masked_gather_lanes">;
 def MojoStoreSlice : RowInst<"store_slice"> {
   let arguments=(ins AnyType:$ptr, Index:$offset, AnyType:$value, OptionalAttr<I64Attr>:$slice_axis);
 }
@@ -337,6 +339,10 @@ def MojoHorizontalReduce : RowInst<"horizontal_reduce", [Pure]> {
   let results=(outs AnyType:$result);
 }
 def MojoSimdShuffle : RowInst<"simd_shuffle", [Pure]> {
+  let arguments=(ins AnyShaped:$lhs, AnyShaped:$rhs, DenseI64ArrayAttr:$mask);
+  let results=(outs AnyShaped:$result);
+}
+def MojoCollectLanes : RowInst<"collect_lanes", [Pure]> {
   let arguments=(ins AnyShaped:$lhs, AnyShaped:$rhs, DenseI64ArrayAttr:$mask);
   let results=(outs AnyShaped:$result);
 }

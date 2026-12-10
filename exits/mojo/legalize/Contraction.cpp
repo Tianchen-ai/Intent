@@ -519,7 +519,7 @@ struct BrgemmValuePanel : OpRewritePattern<vector::ContractionOp> {
     }
     if (packed) {
       auto tmp = rw.create<MojoStackAlloc>(loc, rw.getIndexType(),
-          TypeAttr::get(element), i64(rows * depth), StringAttr());
+          TypeAttr::get(element), i64(rows * depth), i64(64), StringAttr());
       auto transpose = rw.create<MojoTransposeWeights>(loc, weights, tmp.getBuffer(),
                                                        span, i64(rows), i64(depth));
       transpose->setAttr("ci.implementation", rw.getStringAttr("exits/mojo::transpose-bf16-weights"));

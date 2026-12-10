@@ -237,7 +237,8 @@ struct OwnerStackBuffer : RewritePattern {
     int64_t count = type.getNumElements();
     SmallVector<NamedAttribute> attrs{
         rw.getNamedAttr("dtype", TypeAttr::get(type.getElementType())),
-        rw.getNamedAttr("count", rw.getI64IntegerAttr(count))};
+        rw.getNamedAttr("count", rw.getI64IntegerAttr(count)),
+        rw.getNamedAttr("alignment", rw.getI64IntegerAttr(64))};
     if (auto role = op->getAttrOfType<StringAttr>("role");
         role && (role == "score_window" || role == "packed_queries" || role == "score_cache"))
       attrs.push_back(rw.getNamedAttr("role", role));

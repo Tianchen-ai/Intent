@@ -434,7 +434,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
             : makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
                      {b.getNamedAttr("dtype",
                                      TypeAttr::get(mlirVecElemType(b, accDtype))),
-                      b.getNamedAttr("count", b.getI64IntegerAttr(mr * nr))})
+                      b.getNamedAttr("count", b.getI64IntegerAttr(mr * nr)),
+                      b.getNamedAttr("alignment", b.getI64IntegerAttr(64))})
                   ->getResult(0);
     Value tileSt =
         makeOp(b, loc, "brgemm_call",
