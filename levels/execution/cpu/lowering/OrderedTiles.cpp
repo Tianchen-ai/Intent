@@ -295,7 +295,6 @@ std::optional<RetainedStrip> matchRetainedStrip(
       replay.getLowerBound() != score.getLowerBound() ||
       replay.getUpperBound() != score.getUpperBound() ||
       staticCpuIndexVal(fn, replay.getStep()) != 1 ||
-      staticCpuIndexVal(fn, score.getLowerBound()) != 0 ||
       replay.getResult(0).getType() != score.getResult(0).getType())
     return std::nullopt;
   auto condition = branch.getCondition().getDefiningOp<arith::CmpIOp>();
@@ -306,7 +305,14 @@ std::optional<RetainedStrip> matchRetainedStrip(
     return std::nullopt;
   auto end = maxStaticCpuIndexVal(fn, score.getUpperBound());
   auto capacity = staticCpuIndexVal(fn, condition.getRhs());
-  if (!end || !capacity || *end > *capacity)
+  Value first = score.getLowerBound();
+  auto nonnegative = first.getDefiningOp<arith::MaxSIOp>();
+  auto lower = staticCpuIndexVal(fn, first);
+  if (!lower && nonnegative &&
+      (matchPattern(nonnegative.getLhs(), m_Zero()) ||
+       matchPattern(nonnegative.getRhs(), m_Zero())))
+    lower = 0;
+  if (!lower || *lower < 0 || !end || !capacity || *end > *capacity)
     return std::nullopt;
 
   auto seed = replay.getInitArgs()[1].getDefiningOp<OrderedLaneSplat>();
@@ -322,10 +328,10 @@ std::optional<RetainedStrip> matchRetainedStrip(
 
   auto isKey = [&](scf::ForOp loop, Value v) {
     if (v == loop.getInductionVar())
-      return true;
+      return staticCpuIndexVal(fn, first) == 0;
     auto offset = v.getDefiningOp<arith::SubIOp>();
     return offset && offset.getLhs() == loop.getInductionVar() &&
-           staticCpuIndexVal(fn, offset.getRhs()) == 0;
+           offset.getRhs() == first;
   };
   BufferStore store;
   for (Operation &op : score.getBody()->without_terminator()) {
@@ -536,6 +542,8 @@ struct OnlineTiles {
         [&](OpBuilder &body, Location at, Value key, ValueRange peaks) {
           Value scores = scorePanel(body, at, first, key, q, packedKeys);
           Value indices = points(body, at, key);
+          Value offset = body.create<arith::SubIOp>(
+              at, key, first.lookupOrDefault(source.getLowerBound()));
           SmallVector<Value> next;
           for (auto [row, member] : llvm::enumerate(members)) {
             Value score = body.create<vector::ExtractOp>(at, scores, row);
@@ -544,7 +552,7 @@ struct OnlineTiles {
             vectorize(body, retained->scoreOps, terms, member);
             body.create<vector::TransferWriteOp>(
                 at, vectorize(body, retained->record, terms, member),
-                member.lookup(retained->storage), ValueRange{key},
+                member.lookup(retained->storage), ValueRange{offset},
                 ArrayRef<bool>{true});
             Value maximum = body.create<vector::ReductionOp>(
                 at, vector::CombiningKind::MAXNUMF,
@@ -609,6 +617,9 @@ struct OnlineTiles {
           Value scores = retained ? Value() :
               scorePanel(body, at, lanes.front(), keyStart, queries, packedKeys);
           Value indices = points(body, at, keyStart);
+          Value offset;
+          if (retained)
+            offset = body.create<arith::SubIOp>(at, keyStart, first);
 
           Value weights = block.zeros(nativeValue ? weightType.clone(body.getF32Type())
                                                   : weightType);
@@ -626,7 +637,7 @@ struct OnlineTiles {
                                                               body.getF32Type());
               auto type = VectorType::get({tokens}, body.getF32Type());
               terms[retained->cacheRead->getResult(0)] = body.create<vector::TransferReadOp>(
-                  at, type, lane.lookup(retained->storage), ValueRange{keyStart}, pad,
+                  at, type, lane.lookup(retained->storage), ValueRange{offset}, pad,
                   ArrayRef<bool>{true});
             } else {
               terms[dot.dot->getResult(0)] = body.create<vector::ExtractOp>(at, scores, row);

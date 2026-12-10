@@ -145,6 +145,18 @@ LogicalResult OrderedLowerer::lowerOp(Operation &op) {
       values[result] = {bridge(value, type), formatWeftType(type)};
     return success();
   }
+  if (auto region = dyn_cast<scf::ExecuteRegionOp>(op)) {
+    if (!llvm::hasSingleElement(region.getRegion()))
+      return region.emitError("ordered Weft requires a single-block region");
+    auto &block = region.getRegion().front();
+    for (Operation &inst : block.without_terminator())
+      if (failed(lowerOp(inst)))
+        return failure();
+    for (auto [result, yielded] :
+         llvm::zip_equal(region.getResults(), block.getTerminator()->getOperands()))
+      values[result] = values.at(yielded);
+    return success();
+  }
   if (auto loop = dyn_cast<scf::ForOp>(op)) {
     TaskTerm lower = values.at(loop.getLowerBound());
     TaskTerm upper = values.at(loop.getUpperBound());

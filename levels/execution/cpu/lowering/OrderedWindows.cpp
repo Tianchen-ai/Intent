@@ -91,8 +91,11 @@ void materializeGuardedReplayRange(Operation &space, const OrderedDotPanel &scor
                                    const OrderedValuePanel &value,
                                    const CallFacts &facts, const RowMachine &machine,
                                    int64_t batch) {
+  auto window = space.getAttrOfType<IntegerAttr>("cpu.batch_score_window");
+  bool native = score.dot->hasAttr("cpu.panel_engine");
   if (score.element.isBF16() || score.dot->hasAttr("cpu.group_score_load") ||
-      !score.dot->hasAttr("cpu.panel_engine") || !value.add->hasAttr("cpu.pv_engine") ||
+      (native ? !value.add->hasAttr("cpu.pv_engine")
+              : !window || window.getInt() < score.tokens) ||
       value.separate || space.hasAttr("cpu.owner_pitch") ||
       !llvm::isPowerOf2_64(value.columns))
     return;
@@ -148,7 +151,7 @@ void materializeGuardedReplayRange(Operation &space, const OrderedDotPanel &scor
       return false;
     Value term = fallbackMul->getOperand(i);
     auto *splat = term.getDefiningOp();
-    if (!splat || splat->getName().stripDialect() != "lane_splat")
+    if (!isa_and_nonnull<OrderedLaneSplat>(splat))
       return false;
     Value weight = splat->getOperand(0);
     if (auto ext = weight.getDefiningOp<arith::ExtFOp>())
@@ -179,16 +182,25 @@ void materializeGuardedReplayRange(Operation &space, const OrderedDotPanel &scor
     return;
 
   SmallVector<arith::SubIOp> offsets;
+  BufferStore store;
+  BufferLoad load;
   auto recordIndex = [&](Operation *op, scf::ForOp loop, unsigned index) {
     auto offset = op->getOperand(index).getDefiningOp<arith::SubIOp>();
     if (offset && offset.getLhs() == loop.getInductionVar() &&
         offset.getRhs() == loop.getLowerBound())
       offsets.push_back(offset);
   };
-  peak.walk([&](BufferStore store) { recordIndex(store, peak, 2); });
-  replay.walk([&](BufferLoad load) { recordIndex(load, replay, 1); });
-  if (offsets.size() != 2 ||
-      !planWideOwnerTile(space.getParentOfType<func::FuncOp>(), space, batch))
+  peak.walk([&](BufferStore access) {
+    store = access;
+    recordIndex(access, peak, 2);
+  });
+  replay.walk([&](BufferLoad access) {
+    load = access;
+    recordIndex(access, replay, 1);
+  });
+  if (offsets.size() != 2 || !store || !load || store.getBuffer() != load.getBuffer() ||
+      !llvm::hasNItems(store.getBuffer().getUses(), 2) ||
+      (native && !planWideOwnerTile(space.getParentOfType<func::FuncOp>(), space, batch)))
     return;
 
   OpBuilder b(peak);
@@ -199,6 +211,8 @@ void materializeGuardedReplayRange(Operation &space, const OrderedDotPanel &scor
   auto group = b.create<scf::ExecuteRegionOp>(
       loc, TypeRange{b.getIndexType(), b.getIndexType()});
   group->setAttr("cpu.group_once", b.getUnitAttr());
+  if (!native)
+    group->setAttr("cpu.owner_common", b.getUnitAttr());
   auto &control = group.getRegion().emplaceBlock();
   b.setInsertionPointToStart(&control);
   auto index = [&](int64_t n) -> Value { return b.create<arith::ConstantIndexOp>(loc, n); };
@@ -241,20 +255,40 @@ void materializeGuardedReplayRange(Operation &space, const OrderedDotPanel &scor
     return rows.getResult(0);
   };
   Value excluded = scan(hi, end, scan(zero, lo, empty));
-  Value any = b.create<vector::ReductionOp>(loc, vector::CombiningKind::OR, excluded);
+  Value any;
+  if (native) {
+    any = b.create<vector::ReductionOp>(loc, vector::CombiningKind::OR, excluded);
+  } else {
+    auto bytes = flags.clone(b.getI8Type());
+    Value bits = b.create<arith::ExtUIOp>(loc, bytes, excluded);
+    Value maximum = b.create<vector::ReductionOp>(
+        loc, vector::CombiningKind::MAXUI, bits);
+    Value zeroByte = b.create<arith::ConstantIntOp>(loc, 0, 8);
+    any = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, maximum, zeroByte);
+  }
   b.create<scf::YieldOp>(loc, any);
   b.setInsertionPointAfter(check);
   Value first = b.create<arith::SelectOp>(loc, check.getResult(0), zero, lo);
   Value limit = b.create<arith::SelectOp>(loc, check.getResult(0), end, hi);
   b.create<scf::YieldOp>(loc, ValueRange{first, limit});
 
+  first = group.getResult(0);
+  limit = group.getResult(1);
+  if (!native) {
+    // Expose the bounds needed to prove that the complete replay fits.
+    b.setInsertionPointAfter(group);
+    first = b.create<arith::MaxSIOp>(loc, first, index(0));
+    limit = b.create<arith::MinSIOp>(loc, limit, index(score.tokens));
+    for (Value bound : {first, limit})
+      bound.getDefiningOp()->setAttr("cpu.owner_common", b.getUnitAttr());
+  }
   for (auto loop : {peak, replay, outside}) {
-    loop.setLowerBound(group.getResult(0));
-    loop.setUpperBound(group.getResult(1));
+    loop.setLowerBound(first);
+    loop.setUpperBound(limit);
   }
   for (auto offset : offsets)
-    offset->setOperand(1, group.getResult(0));
-  span->setOperands(ValueRange{group.getResult(1), group.getResult(0)});
+    offset->setOperand(1, first);
+  span->setOperands(ValueRange{limit, first});
 }
 
 namespace {

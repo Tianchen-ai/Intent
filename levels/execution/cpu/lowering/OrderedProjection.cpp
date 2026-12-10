@@ -494,11 +494,12 @@ struct BindOrderedProjections
           bindProjectionOperands(space, *profile.services.get<CallFacts>(), batch.getInt());
         auto projection = readProjectionOperands(space);
         auto *machine = profile.services.get<RowMachine>();
+        if (machine && (machine->materializeMatrixScores || machine->panelRowSweeps) &&
+            projection.scores && projection.values && !projection.valueContract)
+          materializeGuardedReplayRange(space, *projection.scores,
+              *projection.values, *profile.services.get<CallFacts>(), *machine,
+              batch.getInt());
         if (machine && machine->materializeMatrixScores && projection.scores) {
-          if (projection.values && !projection.valueContract)
-            materializeGuardedReplayRange(space, *projection.scores,
-                *projection.values, *profile.services.get<CallFacts>(), *machine,
-                batch.getInt());
           materializeMatrixScore(*projection.scores, batch.getInt());
           if (projection.values && !projection.valueContract)
             materializeValueReplay(space, *projection.values, *machine, batch.getInt());

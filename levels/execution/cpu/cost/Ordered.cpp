@@ -255,7 +255,15 @@ void ownerCost(Unit &u) {
                                    *o, *f, *dot, /*requiresFtz=*/false)
                              : std::nullopt;
             auto fn = o->getParentOfType<mlir::func::FuncOp>();
-            bool online = value && !value->separate && !(cache && cache.get("engine")) &&
+            auto weight = value ? value->weightSplat->getOperand(0) : mlir::Value{};
+            if (auto extend = weight ? weight.getDefiningOp<mlir::arith::ExtFOp>()
+                                     : mlir::arith::ExtFOp{})
+              weight = extend.getIn();
+            // The CPU online proof cannot rescale a numerator whose weight
+            // was already rounded at the final center.
+            bool rounded = weight && weight.getDefiningOp<mlir::arith::TruncFOp>();
+            bool online = value && !value->separate && !rounded &&
+                          !(cache && cache.get("engine")) &&
                           batch <= rm->packedOwners && shared->extent % batch == 0 &&
                           fn->getAttrOfType<mlir::StringAttr>("kir.normalization") ==
                               "online-eligible";
@@ -298,6 +306,13 @@ void ownerCost(Unit &u) {
             }
             double dots = double(n) * scoreSpan * (retained || online ? 1 : 2);
             e.terms["score_dot_products"] = {dots, "count"};
+            if (retained && !online && !(cache && cache.get("engine"))) {
+              double bytes = 2. * sizeof(float) * n * scoreSpan;
+              auto privateBw = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns")
+                                   .value_or(bwVal);
+              e.terms["retained_score_bytes"] = {bytes, "B"};
+              *e.timeNs += bytes / privateBw;
+            }
             double flop = 2. * dots * panel->depth;
             unsigned operandBytes =
                 dot ? dot->element.getIntOrFloatBitWidth() / 8 : 0;
@@ -475,8 +490,7 @@ void ownerCost(Unit &u) {
             } else
               *e.timeNs += flop / rateVal;
             if (!shared)
-              *e.timeNs += ((retained ? 0. : panel->readBytes) +
-                            (retained ? 8. : 0.)) *
+              *e.timeNs += (retained || online ? 0. : panel->readBytes) *
                            n * panel->keys / bwVal;
           }
           if (shared) {
@@ -519,16 +533,19 @@ void ownerCost(Unit &u) {
               }
             }
             auto bytes = shared->readBytes * trip * n / ownersPerLoad;
-            // One of the two projections is replaced by a private FP32
-            // store/load pair for the score of each owner.
+            // A fully retained window eliminates the second projection's
+            // shared input loads. A partial window still replays them.
             if (together && cache.get("window") &&
+                (!panel || cache.getAs<mlir::IntegerAttr>("window").getInt() >=
+                               panel->keys) &&
                 !e.terms.count("online_rescale_work")) {
               double savedPerStep =
                   panel ? std::min(shared->readBytes, panel->readBytes)
                         : shared->readBytes * .5;
               bytes = (shared->readBytes - savedPerStep) * trip * n /
-                          ownersPerLoad +
-                      8. * trip * n;
+                      ownersPerLoad;
+              if (!e.terms.count("retained_score_bytes"))
+                bytes += 2. * sizeof(float) * trip * n;
             }
             int64_t regCapFloats = (rm->vectorBits >= 512) ? 256 : 128;
             if (together && regCarryFloats * ownersPerLoad > regCapFloats) {
