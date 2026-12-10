@@ -1,7 +1,7 @@
 #include "intentdsl/levels/execution/block/ir/OwnerProgram.h"
 #pragma once
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
-#include "intentdsl/levels/execution/block/ir/FoldIssue.h"
+#include "intentdsl/levels/execution/block/ir/FoldAnalysis.h"
 #include "SelectionOrder.h"
 #include "intentdsl/levels/execution/block/ir/TileBuilder.h"
 

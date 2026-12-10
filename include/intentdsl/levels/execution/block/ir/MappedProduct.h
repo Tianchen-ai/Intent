@@ -1,6 +1,7 @@
 #pragma once
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
-#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
+#include "intentdsl/levels/execution/block/ir/Owners.h"
+#include "mlir/IR/Matchers.h"
 
 namespace intentdsl::block {
 // Three independent coordinates determine the two input panels. Operations

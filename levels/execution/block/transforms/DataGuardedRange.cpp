@@ -1,5 +1,5 @@
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
-#include "intentdsl/levels/execution/block/ir/FoldIssue.h"
+#include "intentdsl/levels/execution/block/ir/FoldAnalysis.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "GroupReads.h"
 #include "mlir/Analysis/SliceAnalysis.h"

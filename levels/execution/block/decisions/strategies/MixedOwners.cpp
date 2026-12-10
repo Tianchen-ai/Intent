@@ -1,4 +1,4 @@
-#include "intentdsl/levels/execution/block/ir/FoldIssue.h"
+#include "intentdsl/levels/execution/block/ir/FoldAnalysis.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -29,7 +29,7 @@ void registerMixedOwners(Unit &u) {
              "fold-matrix-issue", d, {"disjoint-owners"}});
       }
     for (int span : {16, 32, 64, 128, 256, 512, 1024, 2048, 4096})
-      if (intentdsl::block::panelFolds(o, p, span)) {
+      if (intentdsl::block::hasParallelFold(o, p, span)) {
         auto d = b.getDictionaryAttr(
             {b.getNamedAttr("memory", b.getStringAttr("token")),
              b.getNamedAttr("width", b.getI64IntegerAttr(1)),

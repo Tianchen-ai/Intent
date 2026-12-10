@@ -12,16 +12,25 @@ struct PanelReduction : OpRewritePattern<Combiner> {
   LogicalResult matchAndRewrite(Combiner op, PatternRewriter &rw) const override {
     if (s.handles(op) || op->hasAttr("block.masked_dot_update"))
       return failure();
-    auto argument = dyn_cast<BlockArgument>(op.getLhs());
-    if (!argument || argument.getOwner() != op->getBlock() ||
-        !argument.getArgNumber())
+    auto argument = [&](Value value) {
+      auto arg = dyn_cast<BlockArgument>(value);
+      return arg && arg.getOwner() == op->getBlock() && arg.getArgNumber()
+                 ? arg : BlockArgument{};
+    };
+    auto carry = argument(op.getLhs());
+    Value term = op.getRhs();
+    if (!carry) {
+      carry = argument(op.getRhs());
+      term = op.getLhs();
+    }
+    if (!carry)
       return failure();
     auto &t = s.t;
     OpBuilder::InsertionGuard insertion(t.b);
     s.setInsertionPoint(op);
     auto loc = op.getLoc();
-    Value acc = carries[argument.getArgNumber() - 1];
-    Fragment fragment = s.get(op.getRhs());
+    Value acc = carries[carry.getArgNumber() - 1];
+    Fragment fragment = s.get(term);
     Axis domain = s.singleOwner ? Axis::Member : Axis::Both;
     Value lanes = s.singleOwner ? s.uniform(fragment).value
                                 : s.expand(fragment, domain);
@@ -32,7 +41,7 @@ struct PanelReduction : OpRewritePattern<Combiner> {
       lanes = t.select(s.mask(domain), lanes,
                        t.broadcast(t.scalar(max ? -INFINITY : 0.f), lanes.getType()));
     Value partial = t.reduce(lanes, max ? "max" : "sum", s.singleOwner ? 0 : 1);
-    int axis = s.singleOwner && isa<ShapedType>(op.getRhs().getType()) ? 1 : 0;
+    int axis = s.singleOwner && isa<ShapedType>(term.getType()) ? 1 : 0;
     Value combined = t.b.create<Combiner>(
         loc, acc, t.broadcast(partial, acc.getType(), axis), op.getFastmath());
     s.replace(op, combined, Axis::Owner, rw);
@@ -106,6 +115,9 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
                                OwnerGuardRange guard) {
   int64_t span = projection.width;
   bool paired = space.hasAttr("block.pair_axis");
+  auto fold = analyzeFold(loop, paired);
+  if (!fold)
+    return loop.emitOpError("lost contribution dependence proof"), failure();
   auto asScalar = [&](Value v, StringRef algebra) -> Value {
     auto fragment = dyn_cast<RankedTensorType>(v.getType());
     if (!fragment)
@@ -144,11 +156,14 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
   llvm::SmallPtrSet<Operation *, 16> folded;
   llvm::SmallPtrSet<Operation *, 4> mmaProducts;
   auto yielded = loop.getBody()->getTerminator()->getOperands();
-  for (Value r : yielded) {
-    auto *comb = r.getDefiningOp();
+  loop.getBody()->walk([&](Operation *op) {
+    if (!fold->live.contains(op))
+      folded.insert(op);
+  });
+  for (auto [comb, term] : fold->carries) {
     folded.insert(comb);
     if (comb->hasAttr("block.masked_dot_update")) {
-      auto *product = comb->getOperand(1).getDefiningOp();
+      auto *product = term.getDefiningOp();
       mmaProducts.insert(product);
       folded.insert(product);
       for (Value input : product->getOperands())
@@ -163,7 +178,7 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
     }
   }
   for (auto &o : *loop.getBody())
-    if (o.hasAttr("block.pair_dot")) {
+    if (fold->live.contains(&o) && o.hasAttr("block.pair_dot")) {
       auto *product = o.getOperand(0).getDefiningOp();
       mmaProducts.insert(product);
       folded.insert(product);
@@ -186,17 +201,16 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
     return n;
   };
   DenseMap<Operation *, StripDotInputs> updates, dots;
-  for (Value r : yielded) {
-    Operation *comb = r.getDefiningOp();
+  for (auto [comb, term] : fold->carries) {
     if (paired && comb->hasAttr("block.masked_dot_update")) {
-      auto inputs = *tileAccumulate(comb->getOperand(1), loop);
+      auto inputs = *tileAccumulate(term, loop);
       updates.try_emplace(comb,
                           StripDotInputs{hold(inputs.weights), hold(inputs.values)});
     }
   }
   for (auto &site : loop.getBody()->without_terminator())
-    if (site.hasAttr("block.pair_dot")) {
-      auto inputs = *intentdsl::block::tileDot(&site, loop);
+    if (fold->live.contains(&site) && site.hasAttr("block.pair_dot")) {
+      auto inputs = *tileDot(cast<kir::OwnerLaneSum>(&site), loop);
       dots.try_emplace(&site,
                        StripDotInputs{hold(inputs.rows), hold(inputs.tokens)});
     }

@@ -274,7 +274,11 @@ int64_t memberStripWidth(scf::ForOp loop, Operation &space, int64_t extent,
                          int64_t ownerTile, const compilerinfra::TargetProfile &p) {
   auto physical = space.getAttrOfType<IntegerAttr>("block.matrix_rows");
   int64_t rows = physical ? physical.getInt() : ownerTile;
-  int64_t rectangularWidth = integerPanelWidth(extent, rows);
+  // Bound the issued rectangle before exit legalization expands its address
+  // and mask values.
+  int64_t rectangularWidth = std::min(
+      llvm::PowerOf2Ceil(extent),
+      llvm::bit_floor<uint64_t>(std::max<int64_t>(1, 2048 / rows)));
   auto *machine = p.services.get<OwnerMachine>();
   if (!machine || machine->residentRegisters <= 0)
     return rectangularWidth;

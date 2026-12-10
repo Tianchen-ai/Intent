@@ -4,6 +4,41 @@
 #include "StripPrefix.h"
 
 namespace intentdsl::block {
+// Split common and fringe contributions in increasing member order.
+void partitionOwnerFolds(Operation *space, unsigned axis, int64_t rows,
+                         int64_t span) {
+  auto &body = space->getRegion(0).front();
+  auto owner = body.getArgument(axis);
+  for (auto loop : llvm::make_early_inc_range(body.getOps<scf::ForOp>())) {
+    if (!loop->hasAttr("kir.reassociate") || !analyzeFold(loop, /*paired=*/true))
+      continue;
+    Value hi = loop.getUpperBound(), cap = hi;
+    bool suffix = loop.getLowerBound() == owner &&
+                  sharedCoordinate(hi, owner, loop, rows);
+    if (!suffix) {
+      if (causalPrefixOwner(loop) != owner)
+        continue;
+      auto branch = hi.getDefiningOp<scf::IfOp>();
+      cap = branch.getCondition().getDefiningOp<arith::CmpIOp>().getRhs();
+      if (!sharedCoordinate(cap, owner, loop, rows))
+        continue;
+    }
+    auto loc = loop.getLoc();
+    OpBuilder b(loop);
+    Value width = b.create<arith::ConstantIndexOp>(loc, std::max(rows, span));
+    Value base = b.create<arith::MulIOp>(
+        loc, b.create<arith::FloorDivSIOp>(loc, owner, width), width);
+    if (suffix)
+      base = b.create<arith::AddIOp>(loc, base, width);
+    Value cut = b.create<arith::MinSIOp>(loc, cap, base);
+    IRMapping map;
+    auto first = cast<scf::ForOp>(b.clone(*loop, map));
+    first.setUpperBound(cut);
+    loop.setLowerBound(cut);
+    loop.getInitArgsMutable().assign(first.getResults());
+  }
+}
+
 namespace {
 // Normalize the projected range before the strip consumes it. The strip
 // converts each panel ordinal back into the physical coordinate of lane 0.

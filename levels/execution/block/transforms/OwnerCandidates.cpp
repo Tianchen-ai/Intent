@@ -1,6 +1,6 @@
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "compilerinfra/Assembly.h"
-#include "intentdsl/levels/execution/block/ir/FoldIssue.h"
+#include "intentdsl/levels/execution/block/ir/FoldAnalysis.h"
 #include "intentdsl/levels/execution/block/ir/MappedProduct.h"
 #include "mlir/Pass/Pass.h"
 

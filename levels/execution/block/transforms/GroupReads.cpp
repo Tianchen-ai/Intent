@@ -1,6 +1,5 @@
 #include "GroupReads.h"
 #include "OwnerPredication.h"
-#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"

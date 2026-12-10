@@ -81,7 +81,9 @@ Value replayDotUpdate(StripProjection &strip, Value acc, Value weights,
   Value current = loop.getRegionIterArgs().front();
   Value product = b.create<arith::MulFOp>(
       loc, t.broadcast(w, acc.getType(), 0), t.broadcast(v, acc.getType(), 1),
-      kir::getFastMathFlags(add.getRhs().getDefiningOp()));
+      kir::getFastMathFlags(
+          (isa<BlockArgument>(add.getLhs()) ? add.getRhs() : add.getLhs())
+              .getDefiningOp()));
   Value next = b.create<arith::AddFOp>(loc, current, product, add.getFastmath());
   if (!strip.full)
     next = t.select(strip.panelLaneMask(iv), next, current);
@@ -114,7 +116,9 @@ struct ContractCarry : OpRewritePattern<arith::AddFOp> {
                          t.broadcast(zero, weights.getType()));
     }
     weights = t.castElement(weights, t.elem(values.getType()));
-    auto carry = cast<BlockArgument>(op.getLhs());
+    auto carry = dyn_cast<BlockArgument>(op.getLhs());
+    if (!carry || carry.getOwner() != op->getBlock())
+      carry = cast<BlockArgument>(op.getRhs());
     Value acc = carries[carry.getArgNumber() - 1];
     if (ordered) {
       strip.replace(op, replayDotUpdate(strip, acc, weights, values, op),

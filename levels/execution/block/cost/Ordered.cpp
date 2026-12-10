@@ -1,9 +1,8 @@
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
-#include "intentdsl/levels/execution/block/ir/FoldIssue.h"
+#include "intentdsl/levels/execution/block/ir/FoldAnalysis.h"
 #include "intentdsl/levels/execution/block/ir/Contraction.h"
-#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/MappedProduct.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
@@ -36,7 +35,7 @@ void orderedCost(Unit &u) {
                     loop->getAttrOfType<mlir::IntegerAttr>("block.expanded_carry"))
               carryLanes = std::max<int64_t>(
                   carryLanes, llvm::PowerOf2Ceil(extent.getInt()));
-          int64_t foldLanes = intentdsl::block::foldBodyLanes(op, *f);
+          int64_t foldLanes = intentdsl::block::foldGeometry(*op, *f).lanes;
           auto issue = caps ? caps->parallelMembers : 1;
           double blocks = llvm::divideCeil(n, w),
                  waves =
@@ -133,7 +132,7 @@ void orderedCost(Unit &u) {
                 continue;
               if (slice) {
                 if (int64_t page =
-                        intentdsl::block::pageStreamExtent(inst, loop, *f)) {
+                        intentdsl::block::pageStreamExtent(mlir::dyn_cast<intentdsl::kir::OwnerSlice>(&inst), loop, *f)) {
                   int64_t depth =
                       (*sh)[inst.getAttrOfType<mlir::IntegerAttr>("axis")
                                 .getInt()]
@@ -187,13 +186,11 @@ void orderedCost(Unit &u) {
             // For a causal one-to-one owner axis the mean prefix or suffix
             // length is (L+1)/2. Otherwise count the full sweep.
             double visits = extent;
-            bool relaxedNorm =
-                intentdsl::block::hasReassociativeNormalization(*op);
             auto iv = mlir::dyn_cast<mlir::BlockArgument>(loop.getLowerBound());
             if (!iv)
               iv = mlir::dyn_cast_if_present<mlir::BlockArgument>(
                   intentdsl::block::causalPrefixOwner(loop));
-            if (!iv && relaxedNorm)
+            if (!iv && relaxedNormCost)
               iv = mlir::dyn_cast_if_present<mlir::BlockArgument>(
                   intentdsl::block::causalMaskOwner(loop));
             if (iv && iv.getOwner() == loop->getBlock()) {
@@ -246,14 +243,15 @@ void orderedCost(Unit &u) {
                 if (!loop->hasAttr("kir.reassociate"))
                   continue;
                 for (auto &inst : loop.getBody()->without_terminator())
-                  if (inst.getName().stripDialect() == "slice_read") {
+                  if (auto slice = mlir::dyn_cast<intentdsl::kir::OwnerSlice>(&inst);
+                      slice && !slice.getStoredMember()) {
                     operandWords = std::min(
                         operandWords,
-                        mlir::cast<mlir::MemRefType>(inst.getOperand(0).getType())
+                        mlir::cast<mlir::MemRefType>(slice.getOwnerView().getType())
                                 .getElementTypeBitWidth() /
                             32.);
-                    if (!intentdsl::block::rectangularTokenLoad(inst, loop) &&
-                        !intentdsl::block::alignedPageExtent(inst, loop, *f,
+                    if (!intentdsl::block::rectangularTokenLoad(slice, loop) &&
+                        !intentdsl::block::alignedPageExtent(slice, loop, *f,
                                                              span.getInt()))
                       indirectSlice = true;
                   }
@@ -658,7 +656,7 @@ void orderedCost(Unit &u) {
             bool simt = false;
             for (auto loop : op->getRegion(0).front().getOps<mlir::scf::ForOp>())
               for (auto &inst : loop.getBody()->without_terminator())
-                if (auto product = intentdsl::block::tileDot(&inst, loop))
+                if (auto product = intentdsl::block::tileDot(mlir::dyn_cast<intentdsl::kir::OwnerLaneSum>(&inst), loop))
                   simt |= mlir::getElementTypeOrSelf(product->tokens).isF32();
             if (simt) {
               double pressure = std::max(1., std::max<int64_t>(16, w) * double(span.getInt()) *

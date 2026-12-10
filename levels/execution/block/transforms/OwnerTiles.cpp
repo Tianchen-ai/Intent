@@ -2,7 +2,6 @@
 #include "OwnerTiles.h"
 #include "OwnerConversion.h"
 #include "compilerinfra/Proofs.h"
-#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 using namespace mlir;
 namespace intentdsl::block {

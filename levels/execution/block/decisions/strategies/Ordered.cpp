@@ -3,16 +3,17 @@
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/ProjectedLayout.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
-#include "intentdsl/levels/execution/block/ir/FoldIssue.h"
+#include "intentdsl/levels/execution/block/ir/FoldAnalysis.h"
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
 #include "llvm/ADT/SmallSet.h"
-#include "intentdsl/levels/execution/block/ir/FoldPanel.h"
 #include "intentdsl/levels/execution/block/ir/MappedProduct.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/levels/execution/block/ir/PanelBounds.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 using namespace mlir;
@@ -235,7 +236,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
                  pairAxis))
     return space.emitError("invalid projection for cooperative fold");
   if (span &&
-      (!panelFolds(&space, p, span.getInt(), bool(pairAxis)) || phase == "formed" ||
+      (!hasParallelFold(&space, p, span.getInt(), bool(pairAxis)) || phase == "formed" ||
        phase == "decided" ||
        (!pairAxis && space.getAttr("block.owner_tile") !=
                          Builder(fn.getContext()).getI64IntegerAttr(1))))
@@ -244,7 +245,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
           .walk([&](Operation *v) {
             bool required = span &&
                             v->getBlock() == &space.getRegion(0).front() &&
-                            isa<scf::ForOp>(v) && panelFold(cast<scf::ForOp>(v), bool(pairAxis));
+                            isa<scf::ForOp>(v) && analyzeFold(cast<scf::ForOp>(v), bool(pairAxis));
             if (pairAxis && required) {
               auto loop = cast<scf::ForOp>(v);
               auto w =
@@ -275,7 +276,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
             int64_t page =
                 span && loop && loop->hasAttr("block.contribution_width") &&
                         v->getBlock() == loop.getBody()
-                    ? alignedPageExtent(*v, loop, *facts, span.getInt())
+                    ? alignedPageExtent(dyn_cast<kir::OwnerSlice>(v), loop, *facts, span.getInt())
                     : 0;
             if (v->getAttr("block.page_extent") !=
                 (page ? Attribute(
@@ -289,9 +290,9 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
                 bool(span && loop &&
                      loop->hasAttr("block.contribution_width") &&
                      v->getBlock() == loop.getBody() &&
-                     rectangularTokenLoad(*v, loop)))
+                     rectangularTokenLoad(dyn_cast<kir::OwnerSlice>(v), loop)))
               return WalkResult::interrupt();
-            if (v->hasAttr("block.pair_dot") != bool(pair && tileDot(v, loop)))
+            if (v->hasAttr("block.pair_dot") != bool(pair && tileDot(dyn_cast<kir::OwnerLaneSum>(v), loop)))
               return WalkResult::interrupt();
             bool update = pair && isa<arith::AddFOp>(v) &&
                           isa<RankedTensorType>(v->getResult(0).getType()) &&
@@ -338,7 +339,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
          (choice.getAs<StringAttr>("memory") == "token" &&
           choice.getAs<IntegerAttr>("span") &&
           choice.getAs<IntegerAttr>("width").getInt() == 1 &&
-          panelFolds(&space, p, choice.getAs<IntegerAttr>("span").getInt())) ||
+          hasParallelFold(&space, p, choice.getAs<IntegerAttr>("span").getInt())) ||
          (choice.getAs<StringAttr>("memory") == "shared" &&
           legalSharedReads(&space, p, choice)) ||
          (choice.getAs<StringAttr>("memory") == "forward" &&
@@ -508,7 +509,7 @@ void registerOrdered(Unit &u) {
         d.getAs<IntegerAttr>("width") &&
         d.getAs<IntegerAttr>("width").getInt() == 1 &&
         d.getAs<IntegerAttr>("span") &&
-        block::panelFolds(o, p, d.getAs<IntegerAttr>("span").getInt()))
+        block::hasParallelFold(o, p, d.getAs<IntegerAttr>("span").getInt()))
       return llvm::Error::success();
     if (d && d.getAs<StringAttr>("memory") == "scatter-fold" &&
         count >= 0 && block::legalWidth(d.getAs<IntegerAttr>("width"), count) &&
@@ -758,13 +759,14 @@ void registerOrdered(Unit &u) {
       if(o->hasAttr("block.pair_axis"))
         block::partitionOwnerFolds(o,d.getAs<IntegerAttr>("axis").getInt(),d.getAs<IntegerAttr>("width").getInt(),d.getAs<IntegerAttr>("span").getInt());
       for (auto loop : o->getRegion(0).front().getOps<scf::ForOp>())
-        if (block::panelFold(loop, o->hasAttr("block.pair_axis"))) {
+        if (auto fold = block::analyzeFold(loop, o->hasAttr("block.pair_axis"))) {
           loop->setAttr("block.contribution_width", d.get("span"));
           for (auto &op : loop.getBody()->without_terminator()) {
-            if (block::rectangularTokenLoad(op, loop))
+            if (block::rectangularTokenLoad(dyn_cast<kir::OwnerSlice>(&op), loop))
               op.setAttr("block.rectangular_tokens", b.getUnitAttr());
             if (auto page = block::alignedPageExtent(
-                    op, loop, *f, d.getAs<IntegerAttr>("span").getInt()))
+                    dyn_cast<kir::OwnerSlice>(&op), loop, *f,
+                    d.getAs<IntegerAttr>("span").getInt()))
               op.setAttr("block.page_extent", b.getI64IntegerAttr(page));
           }
           if (o->hasAttr("block.pair_axis")) {
@@ -787,12 +789,11 @@ void registerOrdered(Unit &u) {
                          }))
               loop->setAttr("block.repair_masked_nan", b.getUnitAttr());
             for (auto &op : loop.getBody()->without_terminator())
-              if (block::tileDot(&op, loop))
+              if (block::tileDot(dyn_cast<kir::OwnerLaneSum>(&op), loop))
                 op.setAttr("block.pair_dot", b.getUnitAttr());
-            for (auto next : loop.getBody()->getTerminator()->getOperands())
-              if (isa<ShapedType>(next.getType()))
-                next.getDefiningOp()->setAttr("block.masked_dot_update",
-                                              b.getUnitAttr());
+            for (auto [combine, term] : fold->carries)
+              if (isa<ShapedType>(term.getType()))
+                combine->setAttr("block.masked_dot_update", b.getUnitAttr());
           }
         }
     }
