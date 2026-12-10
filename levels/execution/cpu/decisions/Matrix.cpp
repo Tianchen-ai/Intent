@@ -82,7 +82,7 @@ static bool validContractPacking(Operation &dot, StringRef kind,
   if (impl.dtype == "f32")
     return inType == "f32" ? (packCode == 0 || packCode == 1)
                            : ((inType == "f16" || inType == "bf16") &&
-                              packCode == 3);
+                              impl.acceptsWidenedInput && packCode == 3);
   if (impl.dtype == "f16")
     return inType == "f16" && (packCode == 0 || packCode == 1);
   if (impl.dtype == "bf16")

@@ -628,8 +628,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                                              std::nullopt);
       Value va = tb.sliceSlot(viewArgs[0], slots[0].t, aSel, true);
       Value vb = tb.sliceSlot(viewArgs[1], slots[1].t, bSel, true);
-      if (!usesBrgemm && !isPack32 &&
-          (slots[0].t.elemTy.isBF16() || slots[0].t.elemTy.isInteger(8))) {
+      if (!usesBrgemm && !isPack32 && slots[0].t.elemTy.isInteger(8)) {
         va = tb.castOp(
             "cast", va,
             WeftTypeSpec{accElem, slots[0].t.dims, slots[0].t.axes}.valueType(
@@ -645,7 +644,10 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       int64_t outColDim = slots.back().t.dims[1];
       Type accValTy =
           WeftTypeSpec{accElem, {outRowDim, outColDim}, {1, 2}}.valueType(ctx);
-      std::string reqEngine = usesBrgemm ? shortImpl.str() : "auto";
+      // Keep BF16 operands narrow through the snapshot. The SIMD contraction
+      // widens the lanes used by each FP32 multiply-accumulate.
+      StringRef reqEngine = usesBrgemm ? shortImpl :
+                            slots[0].t.elemTy.isBF16() ? "vector" : "auto";
       bool emitFtz = shortImpl == "onednn-brgemm-bf16";
       if (emitFtz && !allowSubnormalFtz)
         return dot.emitError(

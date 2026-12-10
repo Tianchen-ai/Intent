@@ -498,6 +498,7 @@ void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
                   "any");
     m.addContract(r, c, d, v, "exits/weft", "weft-f32-panel-fma",
                   "native-panels", "f32");
+    m.contracts.back().acceptsWidenedInput = isRvv;
   }
 }
 } // namespace CI_UNIT_NAMESPACE

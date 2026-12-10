@@ -12,6 +12,7 @@ struct MatrixImplementation {
   int64_t kAlign = 1;
   bool requiresContiguousLhsK = false;
   bool flushesSubnormals = false, brgemm = false;
+  bool acceptsWidenedInput = true;
 };
 struct MatrixMachine {
   std::vector<MatrixImplementation> choices, records;
