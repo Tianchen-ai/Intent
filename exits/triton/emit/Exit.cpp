@@ -550,19 +550,19 @@ void bind(Unit &unit) {
   addParity({"levels/execution/block::row-reduction-and-scan",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/block::rows-to-owners",
+             {"levels/execution/block::owner-members",
               "exits/triton::row-collective", "exits/triton::inclusive-scan",
               "exits/triton::moments-reduction"},
              "Native tl.sum/tl.max, tl.cumsum, and Welford moments reduction"});
   addParity({"levels/execution/block::shared-private-histogram",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/block::rows-to-owners", "exits/triton::tile-histogram"},
+             {"levels/execution/block::owner-members", "exits/triton::tile-histogram"},
              "CTA-local tl.histogram private bin accumulation before global merge"});
   addParity({"levels/execution/block::counter-philox-rng",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/block::rows-to-owners"},
+             {"levels/execution/block::owner-members"},
              "Builtin tl.randint4x counter-based Philox uniform generation"});
   addParity({"levels/execution/block::bulk-tma-transfer",
              "*",

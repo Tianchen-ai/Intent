@@ -1,6 +1,8 @@
 #include "Combine.h"
 #include "BoundExtent.h"
+#include "OwnerAssembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 namespace intentdsl::kir {
@@ -141,10 +143,45 @@ struct Rows {
   }
   Operation *inst(Operation *source, StringRef kind, ValueRange args,
                   TypeRange results, ArrayRef<NamedAttribute> attrs = {}) {
-    OperationState s(source->getLoc(), (dialect + "." + kind).str());
+    SmallVector<Type> types;
+    for (Type type : results)
+      types.push_back(memberType(type));
+    Location loc = source->getLoc();
+    if (dialect == "block") {
+      auto create = [&]<typename Op>() {
+        return b.create<Op>(loc, types, args, attrs).getOperation();
+      };
+      if (kind == "read")
+        return create.template operator()<MemberRead>();
+      if (kind == "write")
+        return create.template operator()<MemberWrite>();
+      if (kind == "count_keys")
+        return create.template operator()<MemberHistogram>();
+      if (kind == "ordinal")
+        return create.template operator()<MemberOrdinal>();
+      if (kind == "member_index")
+        return create.template operator()<MemberIndex>();
+      if (kind == "index_read")
+        return create.template operator()<MemberGather>();
+      if (kind == "atomic_add")
+        return create.template operator()<MemberTicket>();
+      if (kind == "unique_put")
+        return create.template operator()<MemberScatter>();
+      if (kind == "constant")
+        return b.create<arith::ConstantOp>(
+            loc, cast<TypedAttr>(source->getAttr("value")));
+      if (kind == "add") {
+        auto map = b.create<Map>(loc, types.front(), args, "add");
+        map->setAttr("kir.member_projection", b.getUnitAttr());
+        return map;
+      }
+      if (kind == "end")
+        return b.create<OwnerEnd>(loc);
+      llvm_unreachable("invalid indexed member operation");
+    }
+    OperationState s(loc, ("cpu." + kind).str());
     s.addOperands(args);
-    for (Type t : results)
-      s.addTypes(memberType(t));
+    s.addTypes(types);
     s.addAttributes(attrs);
     return b.create(s);
   }
@@ -491,10 +528,18 @@ bool selectIndexedRows(func::FuncOp fn, Operation *loop, StringRef dialect,
       continue;
     Rows rows{OpBuilder(loop), dialect, domain,
               loop->getRegion(0).front().getArgument(0), facts};
-    OperationState state(loop->getLoc(), (dialect + ".parallel").str());
-    state.addOperands(domain);
-    state.addRegion();
-    auto *region = rows.b.create(state);
+    Operation *region;
+    if (dialect == "block") {
+      auto owner = rows.b.create<OrderedOwnerSpace>(
+          loop->getLoc(), ValueRange{domain}, ArrayRef<int64_t>{0});
+      owner->setAttr("kir.member_projection", rows.b.getUnitAttr());
+      region = owner;
+    } else {
+      OperationState state(loop->getLoc(), "cpu.parallel");
+      state.addOperands(domain);
+      state.addRegion();
+      region = rows.b.create(state);
+    }
     auto &bb = region->getRegion(0).emplaceBlock();
     rows.row = bb.addArgument(rows.b.getIndexType(), loop->getLoc());
     rows.b.setInsertionPointToStart(&bb);

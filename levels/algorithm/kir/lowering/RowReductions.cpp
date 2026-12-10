@@ -1,5 +1,6 @@
 #include "Combine.h"
 #include "BoundExtent.h"
+#include "OwnerAssembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "intentdsl/levels/algorithm/kir/ir/RowSemantics.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -126,11 +127,64 @@ struct RowProjection {
                                  getElementTypeOrSelf(t));
   }
   Operation *emit(Operation *src, StringRef name, ValueRange args,
-                  TypeRange types) {
-    OperationState st(src->getLoc(), (dialect + "." + name).str());
+                  TypeRange types, ArrayRef<NamedAttribute> attrs = {}) {
+    Location loc = src->getLoc();
+    if (dialect == "block") {
+      auto create = [&]<typename Op>() {
+        return b.create<Op>(loc, types, args, attrs).getOperation();
+      };
+      if (name == "read")
+        return create.template operator()<MemberRead>();
+      if (name == "write")
+        return create.template operator()<MemberWrite>();
+      if (name == "read_owner")
+        return create.template operator()<OwnerRead>();
+      if (name == "write_owner")
+        return create.template operator()<OwnerWrite>();
+      if (name == "sum")
+        return create.template operator()<MemberSum>();
+      if (name == "max_num")
+        return create.template operator()<MemberMaxNum>();
+      if (name == "scan_sum")
+        return create.template operator()<MemberScan>();
+      if (name == "column_sum")
+        return create.template operator()<MemberColumnSum>();
+      if (name == "prefix_scatter")
+        return create.template operator()<MemberCompact>();
+      if (name == "write_offsets")
+        return create.template operator()<MemberOffsets>();
+      if (name == "ordinal")
+        return create.template operator()<MemberOrdinal>();
+      if (name == "member_index")
+        return create.template operator()<MemberIndex>();
+      if (name == "uniform")
+        return create.template operator()<MemberUniform>();
+      if (name == "welford")
+        return create.template operator()<MemberMoments>();
+      if (name == "field")
+        return create.template operator()<MomentField>();
+      if (name == "end")
+        return b.create<OwnerEnd>(loc);
+      StringRef opcode = llvm::StringSwitch<StringRef>(name)
+                             .Case("div", "fdiv")
+                             .Case("and", "bit_and")
+                             .Case("xor", "bit_xor")
+                             .Default(name);
+      auto map = b.create<Map>(loc, types.front(), args, opcode);
+      map->setAttr("kir.member_projection", b.getUnitAttr());
+      return map;
+    }
+    OperationState st(loc, ("cpu." + name).str());
     st.addOperands(args);
     st.addTypes(types);
+    st.addAttributes(attrs);
     return b.create(st);
+  }
+  Value constant(Operation *src, Type type, TypedAttr value) {
+    if (dialect == "block")
+      return b.create<arith::ConstantOp>(src->getLoc(), type, value);
+    return emit(src, "constant", {}, TypeRange{type},
+                {b.getNamedAttr("value", value)})->getResult(0);
   }
   void reassociate(Operation *r) {
     r->setAttr("fastmath", arith::FastMathFlagsAttr::get(
@@ -165,11 +219,8 @@ struct RowProjection {
     auto elem = getElementTypeOrSelf(v);
     if (!op)
       return arg(v) && !isa<MemRefType>(v.getType()) ? v : Value();
-    if (is(op, "kir.constant") && !elem.isIndex()) {
-      auto *c = emit(op, "constant", {}, {v.getType()});
-      c->setAttr("value", op->getAttr("value"));
-      return c->getResult(0);
-    }
+    if (is(op, "kir.constant") && !elem.isIndex())
+      return constant(op, v.getType(), cast<TypedAttr>(op->getAttr("value")));
     if (is(op, "kir.view_load")) {
       Value a = op->getOperand(0);
       if (!arg(a) || desc(a).getString("direction") == "Out" ||
@@ -294,9 +345,7 @@ struct RowProjection {
         if (!x)
           return {};
         auto imm = [&](int64_t n) {
-          auto *c = emit(op, "constant", {}, elem);
-          c->setAttr("value", b.getI32IntegerAttr(n));
-          return c->getResult(0);
+          return constant(op, elem, b.getI32IntegerAttr(n));
         };
         auto plus = emit(op, "add", {x, imm(factor.getInt() - 1)}, x.getType())
                         ->getResult(0);
@@ -399,7 +448,7 @@ struct RowProjection {
           fn.setArgAttr(i, "kir.owner_projection", b.getUnitAttr());
         else {
           for (auto &use : a.getUses())
-            if (is(use.getOwner(), (dialect + ".read").str()))
+            if (isa<MemberRead>(use.getOwner()) || is(use.getOwner(), "cpu.read"))
               use.getOwner()->insertOperands(1, row);
         }
       }
@@ -532,8 +581,8 @@ Value RowProjection::projectField(Operation *op) {
     cache[{state, 0}] = tuple;
     collective = true;
   }
-  auto *proj = emit(op, "field", tuple, op->getResultTypes());
-  proj->setAttr("position", b.getI64IntegerAttr(pos - names.begin()));
+  auto *proj = emit(op, "field", tuple, op->getResultTypes(),
+                    {b.getNamedAttr("position", b.getI64IntegerAttr(pos - names.begin()))});
   return proj->getResult(0);
 }
 bool RowProjection::compact(ArrayRef<Operation *> effects) {
@@ -588,8 +637,7 @@ bool RowProjection::compact(ArrayRef<Operation *> effects) {
   Value lanes = emit(scatter, "member_index", {domain, row}, ints.getType())
                     ->getResult(0);
   emit(scatter, "prefix_scatter", {dst, cnt, row, project(pred), prefix, lanes},
-       {})
-      ->setAttr("fill", pad);
+       {}, {b.getNamedAttr("fill", pad)});
   written.insert(dst);
   written.insert(cnt);
   return true;
@@ -767,13 +815,30 @@ bool lowerRows(func::FuncOp fn, StringRef dialect, bool binary64Rows) {
                getElementTypeOrSelf(op.getResult(0)).isF32();
       }))
     return false;
-  OperationState st(fn.getLoc(), (dialect + ".parallel").str());
-  st.addOperands(domain);
-  st.addRegion();
-  auto *target = b.create(st);
+  Operation *target;
+  bool singleton = dialect == "block" && cast<MemRefType>(domain.getType()).getRank() == 1;
+  if (dialect == "block") {
+    SmallVector<Value> views;
+    SmallVector<int64_t> axes;
+    if (!singleton) {
+      views.push_back(domain);
+      // bindViews projects a transposed logical owner onto physical axis zero.
+      axes.push_back(0);
+    }
+    auto owner = b.create<OrderedOwnerSpace>(fn.getLoc(), views, axes);
+    owner->setAttr("kir.member_projection", b.getUnitAttr());
+    target = owner;
+  } else {
+    OperationState state(fn.getLoc(), "cpu.parallel");
+    state.addOperands(domain);
+    state.addRegion();
+    target = b.create(state);
+  }
   auto &bb = target->getRegion(0).emplaceBlock();
-  Value row = bb.addArgument(b.getIndexType(), fn.getLoc());
   b.setInsertionPointToStart(&bb);
+  Value row = singleton
+                  ? Value(b.create<arith::ConstantIndexOp>(fn.getLoc(), 0))
+                  : bb.addArgument(b.getIndexType(), fn.getLoc());
   RowProjection p{fn, dialect, args, domain, axis, iv, row, b};
   p.binary64Rows = binary64Rows;
   bool ok = p.compact(effects) || p.offsets(effects);
@@ -798,8 +863,9 @@ bool lowerRows(func::FuncOp fn, StringRef dialect, bool binary64Rows) {
   ScopedDiagnosticHandler scoped(fn.getContext(),
                                  [](Diagnostic &) { return success(); });
   return succeeded(verify(fn)) &&
-         succeeded(verifyRowComputation(fn, bb, fn.getArguments(),
-                                        domain.getArgNumber(), dialect, true));
+         (dialect == "block" ||
+          succeeded(verifyRowComputation(fn, bb, fn.getArguments(),
+                                         domain.getArgNumber(), dialect, true)));
 }
 } // namespace
 bool selectRowReductions(func::FuncOp fn, StringRef dialect,
@@ -823,10 +889,11 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect,
   if (dialect == "block") {
     auto &loop = trial->front().front();
     bool resident = llvm::any_of(loop.getRegion(0).front(), [](Operation &op) {
-      return is(&op, "block.scan_sum") || is(&op, "block.column_sum");
+      return isa<MemberScan, MemberColumnSum>(&op);
     });
     if (resident) {
-      auto mem = cast<MemRefType>(loop.getOperand(0).getType());
+      auto slot = (*trial)->getAttrOfType<IntegerAttr>("kir.domain_arg").getInt();
+      auto mem = cast<MemRefType>(trial->getArgument(slot).getType());
       auto width = mem.getDimSize(mem.getRank() - 1);
       if (width <= 0 || width > maxResidentWidth)
         return false;

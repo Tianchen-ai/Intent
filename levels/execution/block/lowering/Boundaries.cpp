@@ -30,9 +30,9 @@ namespace CI_UNIT_NAMESPACE {
 void registerRowTransforms(Unit &);
 void registerOwnerCandidates(Unit &);
 void registerMatrixPrograms(Unit &);
-DialectGate registerRowToOwner(Unit &);
 DialectGate registerOwnerFormation(Unit &, DialectGate &);
-void cleanRowProjection(OpPassManager &);
+void registerProjectedOwners(Unit &, DialectGate &);
+void cleanMemberProjection(OpPassManager &);
 namespace block = intentdsl::block;
 namespace {
 struct Form : PassWrapper<Form, OperationPass<ModuleOp>> {
@@ -62,8 +62,8 @@ struct ProjectIndexedRows
     auto fn = getOperation();
     if (!fn->hasAttr("kir.structured"))
       return;
-    // Only produce the row input of rows-to-owners here. Panel SCF and
-    // contractions are still the input to owner selection at block@formed.
+    // Indexed member projections are available at the panel boundary.
+    // General panel SCF still forms owners at block@formed.
     for (auto &op : fn.front().without_terminator())
       if (op.getName().getStringRef() == "kir.forall" &&
           intentdsl::kir::selectIndexedRows(fn, &op, "block", &facts))
@@ -124,8 +124,9 @@ void bind(Unit &unit) {
     r.insert<intentdsl::iblock::IblockDialect, mlir::tensor::TensorDialect>();
   };
   registerRowTransforms(unit);
-  auto rowGate = registerRowToOwner(unit);
-  auto ownerGate = registerOwnerFormation(unit, rowGate);
+  DialectGate panelGate;
+  auto ownerGate = registerOwnerFormation(unit, panelGate);
+  registerProjectedOwners(unit, panelGate);
   unit.contributions.push_back(
       {{"carry-storage", "block@panels",
         [](OpPassManager &pm, const TargetProfile &p) {
@@ -163,7 +164,7 @@ void bind(Unit &unit) {
               intentdsl::kir::buildPanels(pm,"block",width,features,profile.services.get<intentdsl::CallFacts>(),residentWidth, caps && caps->binary64RowReductions);
             }
             if (phase=="formed") {
-              cleanRowProjection(pm);
+              cleanMemberProjection(pm);
               lowerOwners(pm, profile);
               pm.addPass(std::make_unique<Form>());
               using intentdsl::kir::MathTarget;
@@ -233,7 +234,7 @@ void bind(Unit &unit) {
             }
             return m.emitError("expected an owner or matrix program at ") << phase,
                    failure();
-          }, phase == "panels" ? rowGate
+          }, phase == "panels" ? panelGate
                               : phase == "formed" ? ownerGate : DialectGate{},
           [phase](DialectRegistry &registry) {
             if (phase == "panels" || phase == "formed")

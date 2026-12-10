@@ -1,6 +1,5 @@
 include "mlir/IR/OpBase.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
-// welford is registered below the dialect declaration.
 include "mlir/Interfaces/SideEffectInterfaces.td"
 def Iblock_Dialect : Dialect {
   let name = "block";
@@ -21,27 +20,8 @@ def OwnerMax : Inst<"owner_max", [Pure, SameOperandsAndResultType]> {
 def PanelProgram : Op<Iblock_Dialect, "panel_program", [SingleBlock, RecursiveMemoryEffects]> {
   let regions = (region SizedRegion<1>:$body);
 }
-def Iblock_parallel : Inst<"parallel"> {
-  let arguments = (ins AnyMemRef:$domain);
-  let results = (outs);
-  let regions = (region AnyRegion:$body);
-}
 def Iblock_end : Inst<"end", [Terminator]> {
   let arguments = (ins);
-  let results = (outs);
-}
-def Iblock_read : Inst<"read"> {
-  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$view, Variadic<Index>:$indices);
-  let results = (outs AnyType:$result);
-}
-def Iblock_OwnerReadOp : Inst<"read_owner"> {
-  let arguments = (ins Arg<AnyMemRef, "", [MemRead]>:$source,Index:$owner); let results = (outs AnyType:$scalar);
-}
-def Iblock_OwnerWriteOp : Inst<"write_owner"> {
-  let arguments = (ins Arg<AnyMemRef, "", [MemWrite]>:$destination,Index:$owner,AnyType:$scalar);
-}
-def Iblock_write : Inst<"write"> {
-  let arguments = (ins Arg<AnyMemRef, "", [MemWrite]>:$view, Index:$row, AnyTensor:$value);
   let results = (outs);
 }
 def Iblock_pid : Inst<"pid", [Pure]> {
@@ -138,14 +118,6 @@ def Iblock_rsqrt : Inst<"rsqrt", [Pure]> {
   let arguments = (ins AnyType:$input);
   let results = (outs AnyType:$result);
 }
-def Iblock_sum : Inst<"sum", [Pure]> {
-  let arguments = (ins AnyTensor:$input);
-  let results = (outs AnyType:$result);
-}
-def Iblock_max_num : Inst<"max_num", [Pure]> {
-  let arguments = (ins AnyTensor:$input);
-  let results = (outs AnyType:$result);
-}
 
 def Iblock_constant : Inst<"constant", [Pure]> {let arguments=(ins AnyAttr:$value);let results=(outs AnyType:$result);}
 def Iblock_maximum : Inst<"maximum", [Pure]> {let arguments=(ins AnyType:$lhs,AnyType:$rhs);let results=(outs AnyType:$result);}
@@ -158,27 +130,15 @@ foreach mnemonic=["xor","and","shl","shr","gt"] in {
 def Iblock_select : Op<Iblock_Dialect,"select",[Pure]> {
   let arguments=(ins AnyType:$predicate,AnyType:$onTrue,AnyType:$onFalse); let results=(outs AnyType:$result);
 }
-def Iblock_ordinal : Op<Iblock_Dialect,"ordinal",[Pure]> {
-  let arguments=(ins AnyMemRef:$domain,Index:$row); let results=(outs AnyType:$result);
-}
 def Iblock_linear_index : Op<Iblock_Dialect,"linear_index",[Pure]> {
   let arguments=(ins AnyMemRef:$domain,AnyTensor:$rows,AnyTensor:$columns); let results=(outs AnyType:$result);
 }
 
 def Iblock_sqrt : Inst<"sqrt", [Pure]> { let arguments=(ins AnyType:$input); let results=(outs AnyType:$result); }
 
-def Iblock_uniform : Inst<"uniform", [Pure]> {
-  let arguments=(ins UI64:$seed,AnyTensor:$counter);let results=(outs AnyTensor:$result);
-}
 def Iblock_PhiloxUniform : Inst<"philox_uniform", [Pure]> {
   let arguments = (ins UI64:$key, AnyTypeOf<[I64, RankedTensorOf<[I64]>]>:$position);
   let results = (outs AnyTypeOf<[F32, RankedTensorOf<[F32]>]>:$value);
-}
-def Iblock_Dialect_welfordOp : Op<Iblock_Dialect,"welford",[Pure]> {
-  let arguments = (ins AnyRankedTensor:$samples); let results = (outs AnyTuple:$summary);
-}
-def Iblock_Dialect_fieldOp : Op<Iblock_Dialect,"field",[Pure]> {
-  let arguments = (ins AnyTuple:$state, I64Attr:$position); let results = (outs AnyType:$element);
 }
 def Iblock_Dialect_summary_fieldOp : Op<Iblock_Dialect,"summary_field",[Pure]> {
   let arguments = (ins AnyTuple:$state, I64Attr:$position); let results = (outs AnyRankedTensor:$element);
@@ -209,9 +169,6 @@ def Iblock_Dialect_Ordered : Op<Iblock_Dialect,"ordered_sum",[SingleBlock]> {
 def Iblock_Dialect_Length : Op<Iblock_Dialect,"segment_length"> {
   let arguments=(ins Arg<AnyMemRef, "", [MemRead]>:$offsets,Index:$owner);let results=(outs F32Tensor:$value);
 }
-def Iblock_Dialect_MemberLoad : Op<Iblock_Dialect,"member_load"> {
-  let arguments=(ins Arg<AnyMemRef, "", [MemRead]>:$source,Variadic<AnyType>:$coordinates);let results=(outs AnyType:$value);
-}
 def Iblock_Dialect_Term : Op<Iblock_Dialect,"term",[Terminator]> {let arguments=(ins F32:$value);}
 def Iblock_Dialect_SegmentFold : Op<Iblock_Dialect,"segment_fold",[SingleBlock]> {
   let arguments=(ins AnyMemRef:$offsets,AnyTensor:$rows,AnyTensor:$cols,I1Tensor:$active,UnitAttr:$strict);
@@ -220,30 +177,17 @@ def Iblock_Dialect_SegmentFold : Op<Iblock_Dialect,"segment_fold",[SingleBlock]>
 def Iblock_Dialect_SegmentSize : Op<Iblock_Dialect,"segment_size"> {
   let arguments=(ins Arg<AnyMemRef, "", [MemRead]>:$offsets,AnyTensor:$rows,AnyTensor:$cols,I1Tensor:$active);let results=(outs F32Tensor:$value);
 }
-def Iblock_Dialect_CountKeys : Op<Iblock_Dialect,"count_keys"> {
-  let arguments=(ins Arg<AnyMemRef, "", [MemRead]>:$source,Index:$owner,I64Attr:$span);let results=(outs I32Tensor:$counts);
-}
-def Iblock_Dialect_ColumnSum : Op<Iblock_Dialect,"column_sum"> {
-  let arguments=(ins Arg<AnyMemRef, "", [MemRead]>:$source,Index:$owner);let results=(outs I32Tensor:$counts);
-}
 def Iblock_Dialect_KeyCounts : Op<Iblock_Dialect,"key_counts"> {
   let arguments=(ins Arg<AnyMemRef, "", [MemRead]>:$source,AnyTensor:$rows,AnyTensor:$columns,I1Tensor:$active,I64Attr:$extent,I64Attr:$span);let results=(outs I32Tensor:$counts);
 }
 def Iblock_Dialect_SumColumns : Op<Iblock_Dialect,"sum_columns"> {
   let arguments=(ins Arg<AnyMemRef, "", [MemRead]>:$source,AnyTensor:$rows,AnyTensor:$columns,I1Tensor:$active,I64Attr:$extent);let results=(outs I32Tensor:$counts);
 }
-def Iblock_Dialect_Different : Op<Iblock_Dialect,"ne",[Pure]> {let arguments=(ins AnyType:$lhs,AnyType:$rhs);let results=(outs AnyTensor:$mask);}
-def Iblock_Dialect_ColumnsI32 : Op<Iblock_Dialect,"member_index",[Pure]> {let arguments=(ins AnyMemRef:$domain,Index:$row);let results=(outs I32Tensor:$members);}
-def Iblock_Dialect_PrefixScatter : Op<Iblock_Dialect,"prefix_scatter"> {let arguments=(ins Arg<AnyMemRef, "", [MemWrite]>:$output,Arg<AnyMemRef, "", [MemRead, MemWrite]>:$counts,Index:$owner,I1Tensor:$predicate,I32Tensor:$prefix,I32Tensor:$values,I32Attr:$fill);}
 def Iblock_Dialect_ColumnsTile : Op<Iblock_Dialect,"member_tile",[Pure]> {let arguments=(ins AnyTensor:$columns,I1Tensor:$active);let results=(outs I32Tensor:$members);}
 def Iblock_Dialect_ScatterFragment : Op<Iblock_Dialect,"scatter_fragment"> {let arguments=(ins Arg<AnyMemRef, "", [MemWrite]>:$output,Arg<AnyMemRef, "", [MemRead, MemWrite]>:$counts,AnyTensor:$rows,AnyTensor:$columns,I1Tensor:$active,I1Tensor:$predicate,I32Tensor:$prefix,I32Tensor:$values,I32Attr:$fill);}
-def Iblock_Dialect_Input : Op<Iblock_Dialect,"index_read"> {let arguments=(ins Arg<AnyMemRef, "", [MemRead]>:$base,I32Tensor:$key,UnitAttr:$in_bounds);let results=(outs I32Tensor:$values);}
 def Iblock_Dialect_InputTile : Op<Iblock_Dialect,"index_read_at"> {let arguments=(ins Arg<AnyMemRef, "", [MemRead]>:$base,I32Tensor:$key,I1Tensor:$valid,UnitAttr:$in_bounds);let results=(outs I32Tensor:$values);}
-def Iblock_Dialect_Ticket : Op<Iblock_Dialect,"atomic_add"> {let arguments=(ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$base,I32Tensor:$key,I32:$delta,StrAttr:$ordering,UnitAttr:$in_bounds);let results=(outs I32Tensor:$values);}
 def Iblock_Dialect_TicketTile : Op<Iblock_Dialect,"atomic_add_at"> {let arguments=(ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$base,I32Tensor:$key,I32:$delta,I1Tensor:$valid,StrAttr:$ordering,UnitAttr:$in_bounds);let results=(outs I32Tensor:$values);}
-def Iblock_Dialect_Put : Op<Iblock_Dialect,"unique_put"> {let arguments=(ins Arg<AnyMemRef, "", [MemWrite]>:$base,I32Tensor:$key,I32Tensor:$value,UnitAttr:$in_bounds);}
 def Iblock_Dialect_PutTile : Op<Iblock_Dialect,"unique_put_at"> {let arguments=(ins Arg<AnyMemRef, "", [MemWrite]>:$base,I32Tensor:$key,I32Tensor:$value,I1Tensor:$valid,UnitAttr:$in_bounds);}
-def Iblock_Dialect_WriteOffsets : Op<Iblock_Dialect,"write_offsets"> {let arguments=(ins Arg<AnyMemRef, "", [MemWrite]>:$offsets,Arg<AnyMemRef, "", [MemWrite]>:$total,Index:$owner,I32Tensor:$prefix);}
 def Iblock_Dialect_PublishOffsets : Op<Iblock_Dialect,"publish_offsets"> {let arguments=(ins Arg<AnyMemRef, "", [MemWrite]>:$offsets,Arg<AnyMemRef, "", [MemWrite]>:$total,AnyTensor:$columns,I1Tensor:$active,I32Tensor:$prefix);}
 def Iblock_Dialect_Ranges : Op<Iblock_Dialect,"fill_ranges"> {let arguments=(ins Arg<AnyMemRef, "", [MemWrite]>:$out,Arg<AnyMemRef, "", [MemRead]>:$offsets,Index:$owner,I64Attr:$unit,UnitAttr:$disjoint_in_bounds);}
 def Iblock_Dialect_RangesAt : Op<Iblock_Dialect,"fill_ranges_at"> {let arguments=(ins Arg<AnyMemRef, "", [MemWrite]>:$out,Arg<AnyMemRef, "", [MemRead]>:$offsets,AnyTensor:$columns,I1Tensor:$active,I64Attr:$unit,UnitAttr:$disjoint_in_bounds);}

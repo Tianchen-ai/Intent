@@ -40,6 +40,7 @@ include "intentdsl/levels/algorithm/kir/ir/Matrix.td"
 // Formed programs are internal to lowering. The author input verifier
 // accepts only operations with IsCanonicalKIR.
 def KIROwner : NativeOpTrait<"IsKIROwner">;
+include "intentdsl/levels/algorithm/kir/ir/OwnerMembers.td"
 defm Ordered : OrderedOwners<Kir_Dialect, [KIROwner]>;
 defm Matrix : MatrixExpressions<Kir_Dialect, [KIROwner]>;
 def PanelProgram : Inst<"panel_program", [KIROwner, SingleBlock, RecursiveMemoryEffects]> {

@@ -164,36 +164,6 @@ struct PanelFoldIndexedRegionModel
   }
 };
 
-template <typename ConcreteOp, bool IsWrite>
-struct ScalarElementAccessModel
-    : public compilerinfra::TiledAccessOpInterface::ExternalModel<
-          ScalarElementAccessModel<ConcreteOp, IsWrite>, ConcreteOp> {
-  LogicalResult
-  getAccessedAxes(Operation *op,
-                  SmallVectorImpl<compilerinfra::AccessAxis> &axes) const {
-    if (op->getNumOperands() < 2)
-      return failure();
-    Value view = op->getOperand(0);
-    auto mt = dyn_cast<MemRefType>(view.getType());
-    auto coords = IsWrite ? op->getOperands().drop_front(1).drop_back(1)
-                          : op->getOperands().drop_front(1);
-    if (!mt || coords.size() != static_cast<size_t>(mt.getRank()))
-      return failure();
-    for (auto [d, c] : llvm::enumerate(coords)) {
-      if (!isa<IndexType, IntegerType>(c.getType()))
-        return failure();
-      compilerinfra::AccessAxis ax;
-      ax.container = view;
-      ax.containerDim = static_cast<unsigned>(d);
-      ax.staticExtent = resolveViewExtent(op, view, static_cast<int64_t>(d));
-      ax.coord = c;
-      ax.tileSize = 1;
-      ax.step = 1;
-      axes.push_back(ax);
-    }
-    return success();
-  }
-};
 } // namespace
 
 void intentdsl::iblock::IblockDialect::initialize() {
@@ -208,11 +178,4 @@ void intentdsl::iblock::IblockDialect::initialize() {
       SliceTiledAccessModel<OrderedSliceRead, false>>(*ctx);
   OrderedSliceWrite::attachInterface<
       SliceTiledAccessModel<OrderedSliceWrite, true>>(*ctx);
-  read::attachInterface<ScalarElementAccessModel<read, false>>(*ctx);
-  OwnerReadOp::attachInterface<ScalarElementAccessModel<OwnerReadOp, false>>(
-      *ctx);
-  OwnerWriteOp::attachInterface<ScalarElementAccessModel<OwnerWriteOp, true>>(
-      *ctx);
-  Dialect_MemberLoad::attachInterface<
-      ScalarElementAccessModel<Dialect_MemberLoad, false>>(*ctx);
 }

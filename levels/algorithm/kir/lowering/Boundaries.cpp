@@ -349,50 +349,6 @@ LogicalResult verifyRowComputation(func::FuncOp fn, Block &row, ValueRange captu
       return fn.emitError("declared output has no write");
   return success();
 }
-LogicalResult verifyLogicalRows(ModuleOp module,StringRef dialect,bool canonical) {
-  auto funcs = module.getOps<func::FuncOp>();
-  if (!llvm::hasSingleElement(funcs))
-    return module.emitError("expected one author kernel");
-  auto fn = *funcs.begin();
-
-  if (auto dm = fn->getAttr("denormal-fp-math")) {
-    auto s = dyn_cast<StringAttr>(dm);
-    if (!s || !kir::validDenormalMode(s.getValue()))
-      return fn.emitError("invalid denormal-fp-math mode");
-  }
-  if (fn.walk([](Operation *op) {
-          if (auto fm = op->getAttr("fastmath");
-              fm && !isa<arith::FastMathFlagsAttr>(fm)) {
-            op->emitError("fastmath attribute must be arith::FastMathFlagsAttr");
-            return WalkResult::interrupt();
-          }
-          return WalkResult::advance();
-        }).wasInterrupted())
-    return failure();
-  if(kir::matrixDomain(fn))return kir::verifyMatrix(fn,dialect,canonical);
-  if (kir::orderedOwners(fn))
-    return kir::verifyOwners(fn, dialect);
-  if (fn.empty() || !llvm::hasSingleElement(fn.getBody()) || fn.getNumResults())
-    return fn.emitError("expected a defined output-buffer kernel");
-  auto &body = fn.front();
-  if (body.getOperations().size() != 2 ||
-      body.front().getName().getStringRef() != (dialect+".parallel").str())
-    return fn.emitError("expected a parallel row domain and return");
-  auto &loop = body.front();
-  auto domain = dyn_cast<MemRefType>(loop.getOperand(0).getType());
-  if (!domain || (!fn->hasAttr("kir.iteration") && !fn->hasAttr("kir.owner_axis") && domain.getRank() != 2 && domain.getRank() != 1) ||
-      !llvm::hasSingleElement(loop.getRegion(0)))
-    return loop.emitError("expected a rank-two domain");
-  auto &row = loop.getRegion(0).front();
-  if (row.getNumArguments() != 1 || !row.getArgument(0).getType().isIndex() ||
-      row.empty() || row.back().getName().getStringRef() != (dialect+".end").str())
-    return loop.emitError("invalid row region");
-  auto domainArg = dyn_cast<BlockArgument>(loop.getOperand(0));
-  if (!domainArg || domainArg.getOwner() != &body)
-    return loop.emitError("expected domain argument");
-  return verifyRowComputation(fn,row,fn.getArguments(),domainArg.getArgNumber(),dialect,canonical);
-}
-
 } // namespace intentdsl
 namespace {
 struct Canonicalize : PassWrapper<Canonicalize, OperationPass<ModuleOp>> {

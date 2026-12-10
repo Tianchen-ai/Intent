@@ -199,18 +199,14 @@ struct WriteOwner : OpConversionPattern<typename Row::OwnerWriteOp> {
   }
 };
 
-template <typename Op, typename Emit>
-struct Pointwise : OpConversionPattern<Op> {
-  using OpConversionPattern<Op>::OpConversionPattern;
-  using OpAdaptor = typename Op::Adaptor;
-
-  LogicalResult matchAndRewrite(Op op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    Location loc = op.getLoc();
+template <typename Emit>
+LogicalResult rewritePointwise(Operation *op, ValueRange operands,
+                               ConversionPatternRewriter &rw) {
+    Location loc = op->getLoc();
     Type result = op->getResult(0).getType();
     auto scalar = [&](OpBuilder &b, Value member) -> Value {
       SmallVector<Value> values;
-      for (Value v : adaptor.getOperands()) {
+      for (Value v : operands) {
         if (isa<RankedTensorType>(v.getType()))
           v = b.create<tensor::ExtractOp>(loc, v, member);
         values.push_back(v);
@@ -218,7 +214,6 @@ struct Pointwise : OpConversionPattern<Op> {
       return Emit{}(b, op, getElementTypeOrSelf(result), values);
     };
     if (auto type = dyn_cast<RankedTensorType>(result)) {
-      auto operands = adaptor.getOperands();
       auto input = llvm::find_if(operands, [](Value v) {
         return isa<RankedTensorType>(v.getType());
       });
@@ -229,6 +224,16 @@ struct Pointwise : OpConversionPattern<Op> {
       rw.replaceOp(op, scalar(rw, {}));
     }
     return success();
+}
+
+template <typename Op, typename Emit>
+struct Pointwise : OpConversionPattern<Op> {
+  using OpConversionPattern<Op>::OpConversionPattern;
+  using OpAdaptor = typename Op::Adaptor;
+
+  LogicalResult matchAndRewrite(Op op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    return rewritePointwise<Emit>(op, adaptor.getOperands(), rw);
   }
 };
 

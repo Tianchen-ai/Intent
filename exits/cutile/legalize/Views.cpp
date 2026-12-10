@@ -965,7 +965,7 @@ void bind(Unit &unit) {
   addParity({"levels/execution/block::row-reduction-and-scan",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/block::rows-to-owners",
+             {"levels/execution/block::owner-members",
               "exits/cutile::row-collective", "exits/cutile::inclusive-scan",
               "exits/cutile::moments-reduction"},
              "Native ct.sum/ct.max, ct.cumsum, and Welford moments reduction"});
@@ -977,7 +977,7 @@ void bind(Unit &unit) {
   addParity({"levels/execution/block::counter-philox-rng",
              "*",
              ParityStatus::Implemented,
-             {"levels/execution/block::rows-to-owners", "exits/cutile::random"},
+             {"levels/execution/block::owner-members", "exits/cutile::random"},
              "Runtime Philox 4x32 counter-based uniform_at"});
   addParity({"levels/execution/block::bulk-tma-transfer",
              "*",
