@@ -411,8 +411,12 @@ bool segmentRow(func::FuncOp fn, Operation *loop, const CallFacts *facts) {
     Value v = op->getResult(0);
     Value scalar;
     if (named(op, "kir.gather")) {
+      Value coordinate = rows.mapped.lookup(op->getOperand(1));
+      if (!coordinate.getType().isIndex())
+        coordinate = b.create<arith::IndexCastOp>(op->getLoc(), b.getIndexType(),
+                                                 coordinate);
       scalar = b.create<memref::LoadOp>(op->getLoc(), op->getOperand(0),
-                                       rows.mapped.lookup(op->getOperand(1)));
+                                       coordinate);
     } else {
       auto args = llvm::map_to_vector(op->getOperands(), [&](Value operand) {
         return rows.mapped.lookup(operand);

@@ -218,12 +218,26 @@ struct SegmentStore : OpConversionPattern<kir::MemberSegmentSum> {
     rw.setInsertionPointToEnd(loop.getBody());
     auto placeholder = rw.create<scf::YieldOp>(loc, loop.getRegionIterArgs());
     rw.inlineBlockBefore(&termBody, placeholder, loop.getInductionVar());
-    rw.replaceOpWithNewOp<scf::YieldOp>(term, term.getValue());
     rw.eraseOp(placeholder);
     rw.setInsertionPoint(write);
     rw.replaceOpWithNewOp<memref::StoreOp>(write, loop.getResult(0),
                                           write.getView(), ValueRange{row});
     rw.eraseOp(op);
+    return success();
+  }
+};
+
+struct AccumulateSegmentTerm : OpConversionPattern<kir::MemberSegmentYield> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(kir::MemberSegmentYield op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    auto loop = dyn_cast<scf::ForOp>(op->getParentOp());
+    if (!loop || loop.getNumRegionIterArgs() != 1)
+      return rw.notifyMatchFailure(op, "expected a segment accumulator");
+    Value sum = rw.create<arith::AddFOp>(
+        op.getLoc(), loop.getRegionIterArgs().front(), adaptor.getValue());
+    rw.replaceOpWithNewOp<scf::YieldOp>(op, sum);
     return success();
   }
 };
@@ -691,6 +705,32 @@ void keepSmallColumnFoldTogether(OrderedOwnerSpace space, const CallFacts &facts
   space.setAxesAttr(b.getDenseI64ArrayAttr({}));
 }
 
+struct FormProjectedOwner : OpConversionPattern<kir::OrderedOwnerSpace> {
+  FormProjectedOwner(TypeConverter &converter, MLIRContext *ctx, int64_t width)
+      : OpConversionPattern(converter, ctx), width(width) {}
+
+  LogicalResult matchAndRewrite(kir::OrderedOwnerSpace source, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rw) const override {
+    auto owner = rw.create<OrderedOwnerSpace>(source.getLoc(), adaptor.getViews(),
+                                              source.getAxesAttr());
+    owner->setAttr(CpuMembers::projectionAttr, rw.getI64IntegerAttr(width));
+    rw.inlineRegionBefore(source.getBody(), owner.getBody(), owner.getBody().end());
+    rw.eraseOp(source);
+    return success();
+  }
+  int64_t width;
+};
+
+struct FormOwnerEnd : OpConversionPattern<kir::OwnerEnd> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(kir::OwnerEnd op, OpAdaptor,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<cpu::end>(op);
+    return success();
+  }
+};
+
 struct MaterializeMemberProjection
     : PassWrapper<MaterializeMemberProjection, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MaterializeMemberProjection)
@@ -742,18 +782,7 @@ struct MaterializeMemberProjection
     }
 
     auto &ctx = getContext();
-    OpBuilder b(source);
-    auto space = b.create<OrderedOwnerSpace>(source.getLoc(), source.getViews(),
-                                             source.getAxesAttr());
-    space->setAttr(CpuMembers::projectionAttr, b.getI64IntegerAttr(width));
-    space.getBody().takeBody(source.getBody());
-    source.erase();
-    auto &body = space.getBody().front();
-    auto *end = body.getTerminator();
-    b.setInsertionPoint(end);
-    b.create<cpu::end>(end->getLoc());
-    end->erase();
-    for (auto uniform : body.getOps<kir::MemberUniform>()) {
+    for (auto uniform : source.getBody().getOps<kir::MemberUniform>()) {
       auto seed = dyn_cast<BlockArgument>(uniform.getSeed());
       if (seed && seed.getOwner() == &fn.front() && seed.getType().isUnsignedInteger(64))
         seed.setType(IntegerType::get(&ctx, 64));
@@ -764,7 +793,8 @@ struct MaterializeMemberProjection
     // ABI. The patterns use the logical member extent and the owner indices.
     ConversionTarget target(ctx);
     target.markUnknownOpDynamicallyLegal([](Operation *) { return true; });
-    target.addIllegalOp<kir::MemberRead, kir::MemberWrite, kir::OwnerRead,
+    target.addIllegalOp<kir::OrderedOwnerSpace, kir::OwnerEnd,
+                        kir::MemberRead, kir::MemberWrite, kir::OwnerRead,
                         kir::OwnerWrite, kir::MemberSum, kir::MemberMaxNum,
                         kir::MemberMoments, kir::MomentField, kir::MemberColumnSum,
                         kir::MemberHistogram, kir::MemberScan, kir::MemberOffsets,
@@ -776,16 +806,19 @@ struct MaterializeMemberProjection
     TypeConverter converter;
     converter.addConversion([](Type type) { return type; });
     RewritePatternSet patterns(&ctx);
-    patterns.add<Read<CpuMembers>, Write<CpuMembers>, ReadOwner<CpuMembers>,
+    patterns.add<FormProjectedOwner>(converter, &ctx, width);
+    patterns.add<FormOwnerEnd, Read<CpuMembers>, Write<CpuMembers>, ReadOwner<CpuMembers>,
                  WriteOwner<CpuMembers>, Scan<CpuMembers>, ColumnStore,
-                 PrivateHistogram, PrivateTickets, SegmentStore, MemberIndex<CpuMembers>,
+                 PrivateHistogram, PrivateTickets, SegmentStore, AccumulateSegmentTerm,
+                 MemberIndex<CpuMembers>,
                  Gather<CpuMembers>, Ordinal<CpuMembers>, UniformPoints,
                  ScatterUnique<CpuMembers>, Welford<CpuMembers>, SummaryField<CpuMembers>,
                  FormMemberMap<kir::Map>, Fold<kir::MemberSum, Add>,
                  Fold<kir::MemberMaxNum, MaxNum, true>>(converter, &ctx);
-    if (failed(applyPartialConversion(space, target, std::move(patterns))))
+    if (failed(applyPartialConversion(source, target, std::move(patterns))))
       return signalPassFailure();
 
+    auto space = mlir::cast<OrderedOwnerSpace>(fn.front().front());
     RewritePatternSet cleanup(&ctx);
     for (auto *dialect : ctx.getLoadedDialects())
       dialect->getCanonicalizationPatterns(cleanup);
