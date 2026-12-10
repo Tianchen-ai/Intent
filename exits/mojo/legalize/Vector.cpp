@@ -98,8 +98,7 @@ struct FromElements : OpConversionPattern<vector::FromElementsOp> {
     auto type = cast<VectorType>(op.getType());
     if (type.getRank() != 1 || !isa<FloatType>(type.getElementType()))
       return failure();
-    rw.replaceOpWithNewOp<MojoPackApply>(op, type, adaptor.getElements(),
-                                        rw.getStringAttr("id"));
+    rw.replaceOpWithNewOp<MojoPackSimd>(op, type, adaptor.getElements());
     return success();
   }
 };

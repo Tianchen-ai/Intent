@@ -13,8 +13,7 @@ inline bool isNaturalExp(mlir::Operation *op) {
     return false;
   Type elem = getElementTypeOrSelf(op->getResult(0).getType());
   return (elem.isF32() || elem.isF16() || elem.isBF16()) &&
-         (isa<math::ExpOp>(op) || (op->getName().getStringRef() == "mojo_row.pack_apply" &&
-                                  op->getAttrOfType<StringAttr>("kind") == "exp"));
+         isa<math::ExpOp>(op);
 }
 
 // Select the same runtime implementation after the target has formed its
@@ -41,11 +40,6 @@ inline void bindNaturalExp(mlir::Operation &program, mlir::RewriterBase &b) {
     auto elem = getElementTypeOrSelf(ty);
     Value x = op->getOperand(0);
     b.setInsertionPoint(op);
-    if (!isa<math::ExpOp>(op)) {
-      auto *pack = b.clone(*op);
-      pack->setAttr("kind", b.getStringAttr("id"));
-      x = pack->getResult(0);
-    }
     auto loc = op->getLoc();
     if (!elem.isF32()) {
       Type wide = b.getF32Type();

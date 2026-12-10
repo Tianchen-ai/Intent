@@ -228,7 +228,7 @@ void registerMatrixContracts(Unit &u) {
   for (bool pack : {true, false}) {
     ImplementationContract c;
     c.name = pack ? "pack-bf16-rows" : "check-value-rows";
-    c.operation = "mojo_row.pack_value_table";
+    c.operation = pack ? "mojo_row.pack_value_table" : "mojo_row.check_value_table";
     c.symbol = pack ? "intent_pack_bf16_rows" : "isfinite";
     c.source = pack ? ImplementationSource::External : ImplementationSource::Builtin;
     c.minimum = pack ? Reuse::Vendor : Reuse::Native;
@@ -255,7 +255,7 @@ void registerMatrixContracts(Unit &u) {
         return failure();
       auto elem = view.getElementType();
       if (pack ? !elem.isBF16() || op->hasAttr("value_type")
-               : (!elem.isF16() && !elem.isF32()) || !op->hasAttr("check_finite") ||
+               : (!elem.isF16() && !elem.isF32()) ||
                  op->getAttrOfType<TypeAttr>("value_type") != TypeAttr::get(elem))
         return failure();
       int64_t count = 1;
@@ -264,12 +264,17 @@ void registerMatrixContracts(Unit &u) {
             __builtin_mul_overflow(count, shape[i], &count))
           return failure();
       auto cols = shape.asArrayRef().back(), rows = shape[shape.size() - 2];
+      int64_t allocationRows = count / cols;
       if (auto pitch = op->getAttrOfType<IntegerAttr>("packed_plane_rows")) {
         if (!pack || !(rows % 2) || rows == INT64_MAX ||
             pitch.getInt() != rows + 1 ||
             count / rows > (INT64_MAX / 2) / pitch.getInt())
           return failure();
+        allocationRows = (allocationRows / rows) * pitch.getInt();
       } else if (pack && rows % 2)
+        return failure();
+      if (pack && op->getAttrOfType<IntegerAttr>("allocation_rows").getInt() !=
+                      allocationRows)
         return failure();
       return success(
           count <= INT64_MAX / (elem.getIntOrFloatBitWidth() / 8) &&
@@ -280,7 +285,8 @@ void registerMatrixContracts(Unit &u) {
     TypedContract t;
     t.shape.minOperands = t.shape.maxOperands = 0;
     t.shape.minResults = t.shape.maxResults = 0;
-    t.effects = EffectMask::Allocate | EffectMask::ReadWrite;
+    t.effects = pack ? EffectMask::Allocate | EffectMask::ReadWrite
+                     : EffectMask::Read;
     c.typed = std::move(t);
     populateTypedContractSummaries(c);
     add(std::move(c));

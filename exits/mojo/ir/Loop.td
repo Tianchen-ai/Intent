@@ -416,8 +416,8 @@ def MojoSimdCmpI : RowInst<"simd_cmpi"> {
   let arguments=(ins AnyType:$lhs, AnyType:$rhs, StrAttr:$pred);
   let results=(outs AnyType:$result);
 }
-def MojoPackApply : RowInst<"pack_apply"> {
-  let arguments=(ins Variadic<AnyType>:$scalars, StrAttr:$kind);
+def MojoPackSimd : RowInst<"pack_simd"> {
+  let arguments=(ins Variadic<AnyType>:$scalars);
   let results=(outs AnyType:$packed);
 }
 def MojoExpU10 : RowInst<"exp_u10", [Pure]> {
@@ -435,11 +435,18 @@ def MojoCHostFn : RowInst<"c_host_fn",[SingleBlock]> {
   let regions=(region AnyRegion:$body);
 }
 def MojoCOmpFor : RowInst<"c_omp_for",[SingleBlock]> {
-  let arguments=(ins I64Attr:$count, I64Attr:$grain, BoolAttr:$cyclic);
+  let arguments=(ins I64Attr:$count, I64Attr:$grain, OptionalAttr<I64Attr>:$dynamic_chunks);
   let regions=(region AnyRegion:$body);
 }
 def MojoPackValueTable : RowInst<"pack_value_table",[DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
-  let arguments=(ins I64Attr:$slot, I64Attr:$rows, I64Attr:$columns,I64Attr:$plane_rows);
+  let arguments=(ins I64Attr:$slot, I64Attr:$rows, I64Attr:$columns,
+                     I64Attr:$plane_rows, I64Attr:$allocation_rows,
+                     OptionalAttr<I64Attr>:$packed_plane_rows,
+                     OptionalAttr<UnitAttr>:$check_finite);
+}
+def MojoCheckValueTable : RowInst<"check_value_table",[DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments=(ins I64Attr:$slot, I64Attr:$rows, I64Attr:$columns,
+                     I64Attr:$plane_rows, TypeAttr:$value_type);
 }
 def MojoTransposeWeights : RowInst<"transpose_weights",[DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments=(ins Index:$src,Index:$dst,Index:$rows,I64Attr:$columns,I64Attr:$pitch);

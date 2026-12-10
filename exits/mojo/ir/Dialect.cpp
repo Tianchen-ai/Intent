@@ -694,6 +694,10 @@ void MojoPackValueTable::getEffects(EffectList &effects) {
   effects.emplace_back(MemoryEffects::Write::get());
 }
 
+void MojoCheckValueTable::getEffects(EffectList &effects) {
+  effects.emplace_back(MemoryEffects::Read::get());
+}
+
 void MojoTransposeWeights::getEffects(EffectList &effects) {
   effects.emplace_back(MemoryEffects::Read::get());
   effects.emplace_back(MemoryEffects::Write::get());

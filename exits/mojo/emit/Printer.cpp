@@ -29,8 +29,6 @@ TerminalPrinter mojoTerminalPrinter() {
                         {"score_cache", "score_window", "window_addrs", "packed_queries"});
   p.allowEnumStringAttr(MojoSimdCmpI::getOperationName(), "pred",
                         {"eq", "ne", "lt", "le", "gt", "ge"});
-  p.allowEnumStringAttr(MojoPackApply::getOperationName(), "kind",
-                        {"id", "exp", "exp2", "cast"});
 
   const std::initializer_list<StringRef> atomicKinds = {
       "load", "store", "add", "sub", "exchange", "min",

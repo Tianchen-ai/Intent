@@ -112,24 +112,35 @@ void addOrderedRules(TerminalPrinter &p) {
                return llvm::Error::success();
              });
 
-  addEnterRule(p, MojoPackApply::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+  addEnterRule(p, MojoPackSimd::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) {
                auto args = view.operands();
-               std::string inDt = mojoDTypeName(view.operandType(0));
-               std::string outDt = mojoDTypeName(view.resultType(0));
-               auto kind = view.attrOfType<StringAttr>("kind").getValue();
-               std::string simd = "SIMD[" + inDt + "," +
-                                  std::to_string(args.size()) + "](" +
-                                  llvm::join(args, ", ") + ")";
-               std::string expr = kind == "id"     ? simd
-                                  : kind == "exp"  ? ("exp(" + simd + ")")
-                                  : kind == "exp2" ? ("exp2(" + simd + ")")
-                                                   : (simd + ".cast[" + outDt +
-                                                      "]()");
-               c.line("var " + view.result(0).str() + " = " + expr);
+               c.line("var " + view.result(0).str() + " = SIMD[" +
+                      mojoDTypeName(view.operandType(0)) + "," +
+                      std::to_string(args.size()) + "](" +
+                      llvm::join(args, ", ") + ")");
                return llvm::Error::success();
              });
 
+  addEnterRule(p, MojoCheckValueTable::getOperationName(),
+             [](const LocalOpView &view, PrintContext &c) {
+               auto number = [&](StringRef key) {
+                 return std::to_string(view.attrOfType<IntegerAttr>(key).getInt());
+               };
+               bool half = view.attrOfType<TypeAttr>("value_type").getValue().isF16();
+               std::string word = half ? "uint16_t" : "uint32_t";
+               std::string mask = half ? "0x7c00u" : "0x7f800000u";
+               c.line("const void *vp=a" + number("slot") + ";");
+               c.line("int32_t nonfinite=0;");
+               c.line("#pragma omp parallel for num_threads(workers) schedule(static) if(workers>1) reduction(|:nonfinite)");
+               c.line("for (int64_t i=0; i<" + number("rows") + "LL*" +
+                      number("columns") + "; ++i) {");
+               c.line("    " + word + " bits;");
+               c.line("    __builtin_memcpy(&bits,(const char*)vp+i*sizeof(bits),sizeof(bits));");
+               c.line("    nonfinite |= (bits & " + mask + ") == " + mask + ";");
+               c.line("}");
+               return llvm::Error::success();
+             });
   addEnterRule(p, MojoPackValueTable::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                auto number = [&](StringRef key) {
@@ -139,33 +150,13 @@ void addOrderedRules(TerminalPrinter &p) {
                auto rows = number("rows"), cols = number("columns"),
                     plane = number("plane_rows");
                bool check = bool(view.attrOfType<UnitAttr>("check_finite"));
-               if (auto elem = view.attrOfType<TypeAttr>("value_type")) {
-                 bool half = elem.getValue().isF16();
-                 std::string word = half ? "uint16_t" : "uint32_t";
-                 std::string mask = half ? "0x7c00u" : "0x7f800000u";
-                 c.line("const void *vp=a" + number("slot") + ";");
-                 c.line("int32_t nonfinite=0;");
-                 c.line("#pragma omp parallel for num_threads(workers) schedule(static) if(workers>1) reduction(|:nonfinite)");
-                 c.line("for (int64_t i=0; i<" + rows + "LL*" + cols + "; ++i) {");
-                 c.line("    " + word + " bits;");
-                 c.line("    __builtin_memcpy(&bits,(const char*)vp+i*sizeof(bits),sizeof(bits));");
-                 c.line("    nonfinite |= (bits & " + mask + ") == " + mask + ";");
-                 c.line("}");
-                 return llvm::Error::success();
-               }
-               std::string packedRows = rows, offset = "r";
+               std::string offset = "r";
                if (auto pitch =
-                       view.attrOfType<IntegerAttr>("packed_plane_rows")) {
-                 int64_t count = view.attrOfType<IntegerAttr>("rows").getInt();
-                 int64_t planes =
-                     count /
-                     view.attrOfType<IntegerAttr>("plane_rows").getInt();
-                 packedRows = std::to_string(planes * pitch.getInt());
+                       view.attrOfType<IntegerAttr>("packed_plane_rows"))
                  offset =
                      "(r/" + plane + "*" + std::to_string(pitch.getInt()) + ")";
-               }
                c.line("uint16_t *vp=(uint16_t*)malloc(sizeof(uint16_t)*" +
-                      packedRows + "LL*" + cols + ");");
+                      number("allocation_rows") + "LL*" + cols + ");");
                c.line("if (!vp) return 2;");
                if (check)
                  c.line("int32_t nonfinite=0;");
@@ -314,23 +305,21 @@ void addOrderedRules(TerminalPrinter &p) {
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
         int64_t count = view.attrOfType<IntegerAttr>("count").getInt();
         int64_t grain = view.attrOfType<IntegerAttr>("grain").getInt();
-        bool cyclic = view.attrOfType<BoolAttr>("cyclic").getValue();
         if (at == PrintPoint::Enter) {
           std::string pragma = "#pragma omp parallel for" +
                                intentdsl::cpu::printArrayReduction(view, c) +
                                " ";
           std::string threads =
               view.attr("private_columns") ? std::to_string(count) : "workers";
-          if (cyclic) {
-            int64_t chunks = (count + grain - 1) / grain;
+          if (auto chunks = view.attrOfType<IntegerAttr>("dynamic_chunks")) {
+            std::string limit = std::to_string(chunks.getInt());
             c.line(pragma +
                    (view.attrOfType<UnitAttr>("brgemm") ? "reduction(|:status) "
                                                         : "") +
                    "num_threads(" + threads +
                    ") schedule(dynamic, 1) if(workers>1 && " +
-                   std::to_string(chunks) + ">1)");
-            c.line("for (int64_t ch=0; ch<" + std::to_string(chunks) +
-                   "LL; ++ch) {");
+                   limit + ">1)");
+            c.line("for (int64_t ch=0; ch<" + limit + "LL; ++ch) {");
           } else {
             c.line(pragma +
                    (view.attrOfType<UnitAttr>("brgemm") ? "reduction(|:status) "

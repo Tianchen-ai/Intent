@@ -29,6 +29,8 @@
 #include <cmath>
 #include <set>
 #include "Dialect.h.inc"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
@@ -316,32 +318,41 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
     auto &value = *valuePanel;
     cFn->setAttr("packed_values", b.getUnitAttr());
     auto arg = cast<BlockArgument>(value.read->getOperand(0));
-    if (!packedPV)
+    auto i64 = [&](int64_t v) { return b.getI64IntegerAttr(v); };
+    auto slot = i64(arg.getArgNumber());
+    int64_t rows = value.elements / value.columns;
+    if (!packedPV) {
       cFn->setAttr("borrowed_values", b.getUnitAttr());
-    auto *pack = makeOp(b, loc, "pack_value_table", {}, {},
-           {b.getNamedAttr("ci.implementation",
-                           b.getStringAttr(packedPV ? "exits/mojo::pack-bf16-rows"
-                                                   : "exits/mojo::check-value-rows")),
-            b.getNamedAttr("slot", b.getI64IntegerAttr(arg.getArgNumber())),
-            b.getNamedAttr("rows",
-                           b.getI64IntegerAttr(value.elements / value.columns)),
-            b.getNamedAttr("columns", b.getI64IntegerAttr(value.columns)),
-            b.getNamedAttr("plane_rows", b.getI64IntegerAttr(value.tokens))});
-    if (!packedPV)
-      pack->setAttr("value_type", TypeAttr::get(panel->element));
-    else if (value.tokens % 2)
-      pack->setAttr("packed_plane_rows", b.getI64IntegerAttr(value.tokens + 1));
-    if (checkFinite)
-      pack->setAttr("check_finite", b.getUnitAttr());
+      auto check = b.create<intentdsl::rowmojo::MojoCheckValueTable>(
+          loc, slot, i64(rows), i64(value.columns), i64(value.tokens),
+          TypeAttr::get(panel->element));
+      check->setAttr("ci.implementation", b.getStringAttr("exits/mojo::check-value-rows"));
+    } else {
+      int64_t allocationRows = rows;
+      IntegerAttr packedPlaneRows;
+      if (value.tokens % 2) {
+        int64_t pitch;
+        if (__builtin_add_overflow(value.tokens, int64_t(1), &pitch) ||
+            __builtin_mul_overflow(rows / value.tokens, pitch, &allocationRows))
+          return space.emitError("packed value table exceeds the index range");
+        packedPlaneRows = i64(pitch);
+      }
+      auto pack = b.create<intentdsl::rowmojo::MojoPackValueTable>(
+          loc, slot, i64(rows), i64(value.columns), i64(value.tokens),
+          i64(allocationRows), packedPlaneRows, checkFinite ? b.getUnitAttr() : UnitAttr());
+      pack->setAttr("ci.implementation", b.getStringAttr("exits/mojo::pack-bf16-rows"));
+    }
   }
   bool direct = !brg && !privateColumns && owners > 0 && owners <= grain;
   auto *ompFor = direct ? nullptr : makeOp(
       b, loc, "c_omp_for", {}, {},
       {b.getNamedAttr("count", b.getI64IntegerAttr(owners)),
-       b.getNamedAttr("grain", b.getI64IntegerAttr(grain)),
-       b.getNamedAttr("cyclic", b.getBoolAttr(useCyclic))},
+       b.getNamedAttr("grain", b.getI64IntegerAttr(grain))},
       1);
   if (ompFor) {
+    if (useCyclic)
+      ompFor->setAttr("dynamic_chunks", b.getI64IntegerAttr(
+          owners / grain + (owners % grain != 0)));
     makeOp(b, loc, "end");
     if (privateColumns)
       ompFor->setAttr("private_columns", privateColumns);
