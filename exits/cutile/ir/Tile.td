@@ -9,6 +9,7 @@ def ExtractHalf : Inst<"extract_half",(ins AnyRankedTensor:$input,I64Attr:$side,
 def CatPair : Inst<"cat_pair",(ins AnyRankedTensor:$left,AnyRankedTensor:$right),(outs AnyRankedTensor:$result),[Pure]>;
 def RunLengthScan : Inst<"run_length_scan",(ins I32Tensor:$sorted,I32Tensor:$ones,I64Attr:$reverse),(outs I32Tensor:$result),[Pure]>;
 def Uniform : Inst<"uniform",(ins UI64:$key,AnyTypeOf<[I64,RankedTensorOf<[I64,UI64]>]>:$position),(outs AnyTypeOf<[F32,RankedTensorOf<[F32]>]>:$value),[Pure]>;
+def UniformQuad : Inst<"uniform_quad",(ins UI64:$key,RankedTensorOf<[I64,UI64]>:$position),(outs RankedTensorOf<[F32]>:$value),[Pure]>;
 def TileSource_summary_fieldOp : Op<TileSource,"summary_field"> {
   let arguments = (ins AnyTuple:$state, I64Attr:$position); let results = (outs AnyRankedTensor:$element);
 }

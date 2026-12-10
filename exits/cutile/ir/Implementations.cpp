@@ -22,17 +22,19 @@ void registerContracts(Unit &unit) {
         {"inclusive-scan", "scan_sum", "ct.cumsum"},
         {"sorted-run-scan", "run_length_scan", "ct.scan"},
         {"moments-reduction", "summary_reduce", "merge_moments"},
-        {"random", "uniform", "uniform_at"}}) {
+        {"random", "uniform", "uniform_at"},
+        {"random-quad", "uniform_quad", "uniform_quad"}}) {
     ImplementationContract c;
     c.name = name;
     c.operation = "ct_src." + std::string(op);
     c.symbol = builtin;
     auto n = StringRef(name);
     bool dot = n == "scaled-mma" || n == "native-dot";
-    if (n == "moments-reduction" || n == "random") {
+    bool random = n == "random" || n == "random-quad";
+    if (n == "moments-reduction" || random) {
       c.source = ImplementationSource::Runtime;
-      c.resource = n == "random" ? "runtime/cutile/kernels/philox.py"
-                                           : "runtime/cutile/kernels/moments.py";
+      c.resource = random ? "runtime/cutile/kernels/philox.py"
+                          : "runtime/cutile/kernels/moments.py";
     }
     c.operands = dot ? "M x K, K x N after projected transpose"
                      : "typed fragment with the operation's declared inputs";
@@ -59,7 +61,7 @@ void registerContracts(Unit &unit) {
       tc.shape.operandRanks = {2, 2};
       tc.operandTypes = {ScalarTypeKind::F32, ScalarTypeKind::I1};
       tc.resultTypes = {ScalarTypeKind::Any};
-    } else if (n == "random") {
+    } else if (random) {
       tc.shape.minOperands = 2;
       tc.shape.maxOperands = 2;
       tc.operandTypes = {ScalarTypeKind::I64};
@@ -124,7 +126,7 @@ void registerContracts(Unit &unit) {
         return success(validMomentTuple(op->getResult(0).getType(),
                                         samples.getShape().take_front(1)));
       }
-      if (n == "uniform") {
+      if (n == "uniform" || n == "uniform_quad") {
         if (op->getNumOperands() != 2)
           return failure();
         Type position = op->getOperand(1).getType();
@@ -132,11 +134,15 @@ void registerContracts(Unit &unit) {
         if (!op->getOperand(0).getType().isUnsignedInteger(64))
           return failure();
         if (auto tile = dyn_cast<RankedTensorType>(position)) {
+          if (n == "uniform_quad" &&
+              (tile.getRank() != 2 || !tile.hasStaticShape() ||
+               tile.getDimSize(1) < 4 || tile.getDimSize(1) % 4))
+            return failure();
           Type element = tile.getElementType();
           return success((element.isInteger(64) || element.isUnsignedInteger(64)) &&
                          value == tile.clone(Float32Type::get(op->getContext())));
         }
-        return success(position.isInteger(64) && value.isF32());
+        return success(n == "uniform" && position.isInteger(64) && value.isF32());
       }
       if (op->getNumOperands() != 1)
         return failure();

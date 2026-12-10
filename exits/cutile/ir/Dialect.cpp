@@ -3,6 +3,8 @@
 #include "compilerinfra/Proofs.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -39,6 +41,67 @@ template <typename ConcreteOp>
 struct CutilePureContractModel
     : public compilerinfra::ContractOpInterface::ExternalModel<
           CutilePureContractModel<ConcreteOp>, ConcreteOp> {};
+
+namespace blockOps = intentdsl::iblock;
+namespace tileOps = intentdsl::cutile;
+
+Value projectedAxis(Value value, int64_t axis) {
+  if (auto projection = value.getDefiningOp<blockOps::TileBroadcast>();
+      projection && projection.getAxis() == axis)
+    return projection.getValue();
+  if (auto projection = value.getDefiningOp<tileOps::TileBroadcast>();
+      projection && projection.getAxis() == axis)
+    return projection.getValue();
+  return {};
+}
+
+bool quadAligned(Value value) {
+  if (auto number = getConstantIntValue(value))
+    return *number % 4 == 0;
+  if (Value scalar = projectedAxis(value, -1))
+    return quadAligned(scalar);
+  if (auto add = value.getDefiningOp<arith::AddIOp>())
+    return quadAligned(add.getLhs()) && quadAligned(add.getRhs());
+  if (auto mul = value.getDefiningOp<arith::MulIOp>())
+    return quadAligned(mul.getLhs()) || quadAligned(mul.getRhs());
+  return false;
+}
+
+bool consecutiveQuadLanes(Value value) {
+  if (value.getDefiningOp<blockOps::TileAxis>() ||
+      value.getDefiningOp<tileOps::TileAxis>())
+    return true;
+  if (auto add = value.getDefiningOp<arith::AddIOp>())
+    return (quadAligned(add.getLhs()) && consecutiveQuadLanes(add.getRhs())) ||
+           (quadAligned(add.getRhs()) && consecutiveQuadLanes(add.getLhs()));
+  return false;
+}
+
+struct QuadPhilox : OpConversionPattern<blockOps::PhiloxUniform> {
+  QuadPhilox(TypeConverter &converter, MLIRContext *ctx)
+      : OpConversionPattern(converter, ctx, 2) {}
+
+  LogicalResult matchAndRewrite(blockOps::PhiloxUniform op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    auto tile = dyn_cast<RankedTensorType>(op.getValue().getType());
+    auto offset = op.getPosition().getDefiningOp<arith::AddIOp>();
+    if (!tile || tile.getRank() != 2 || !tile.hasStaticShape() ||
+        tile.getDimSize(1) < 4 || tile.getDimSize(1) % 4 || !offset)
+      return rw.notifyMatchFailure(op, "requires a rectangular counter strip");
+    Value row = projectedAxis(offset.getLhs(), 0);
+    Value lanes = projectedAxis(offset.getRhs(), 1);
+    if (!row || !lanes) {
+      row = projectedAxis(offset.getRhs(), 0);
+      lanes = projectedAxis(offset.getLhs(), 1);
+    }
+    if (!row || !lanes || !quadAligned(row) || !consecutiveQuadLanes(lanes))
+      return rw.notifyMatchFailure(op, "each group must have four consecutive, aligned counters");
+    auto quad = rw.replaceOpWithNewOp<tileOps::UniformQuad>(
+        op, tile, args.getKey(), args.getPosition());
+    quad->setAttr("ci.implementation", rw.getStringAttr("exits/cutile::random-quad"));
+    return success();
+  }
+};
 
 template <typename ConcreteOp, bool RequireReassoc>
 struct CutileAtomicContractModel
@@ -363,6 +426,7 @@ void intentdsl::cutile::TileSource::initialize() {
   summary_reduceOp::attachInterface<CutilePureContractModel<summary_reduceOp>>(
       *ctx);
   Uniform::attachInterface<CutilePureContractModel<Uniform>>(*ctx);
+  UniformQuad::attachInterface<CutilePureContractModel<UniformQuad>>(*ctx);
   TilePid::attachInterface<CutileTilePidRangeModel>(*ctx);
   TileAxis::attachInterface<CutileTileAxisRangeModel>(*ctx);
   TileRead::attachInterface<CutileTileReadRangeModel>(*ctx);
@@ -449,6 +513,16 @@ void registerOwnerFragments(compilerinfra::Unit &unit,
       src::Dialect_summary_fieldOp::getOperationName().str(),
       src::Dialect_ScanSum::getOperationName().str()};
   gate.illegalOps.insert(operations.begin(), operations.end());
+  compilerinfra::PatternContribution philoxQuadPattern;
+  philoxQuadPattern.name = "aligned-philox-quads";
+  philoxQuadPattern.at = "cutile@fragments";
+  philoxQuadPattern.kind = compilerinfra::PatternKind::Conversion;
+  philoxQuadPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const compilerinfra::TargetProfile &) {
+        patterns.add<QuadPhilox>(*converter, patterns.getContext());
+      };
+  unit.patterns.push_back({std::move(philoxQuadPattern), COMPILERINFRA_SOURCE});
   compilerinfra::PatternContribution ownerFragmentsPattern;
   ownerFragmentsPattern.name = "owner-fragments";
   ownerFragmentsPattern.at = "cutile@fragments";

@@ -8,6 +8,16 @@ using namespace mlir;
 void rowRules(TerminalPrinter &printer) {
   auto &ops = printer.operations;
   ops["ct_src.uniform"] = PrintRule::format("$r0 = uniform_at($0,$1)");
+  ops["ct_src.uniform_quad"] = PrintRule::local(
+      [](const LocalOpView &v, PrintPoint point, PrintContext &c) {
+        if (point == PrintPoint::Enter) {
+          auto tile = cast<RankedTensorType>(v.resultType(0));
+          c.line(v.result(0) + " = uniform_quad(" + v.operand(0) + "," +
+                 v.operand(1) + "," + std::to_string(tile.getDimSize(0)) + "," +
+                 std::to_string(tile.getDimSize(1)) + ")");
+        }
+        return llvm::Error::success();
+      });
   ops["ct_src.summary_reduce"] = PrintRule::local(
       [](const LocalOpView &v, PrintPoint point, PrintContext &c) {
         if (point != PrintPoint::Enter)
