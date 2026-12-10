@@ -408,8 +408,8 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
     }
     points.push_back(&op);
   }
-  for (Operation *point : points) {
-    Operation &op = *point;
+  for (size_t i = 0; i < points.size(); ++i) {
+    Operation &op = *points[i];
     if (&op == plan.prefix) {
       plan.lanes[op.getResult(0)] = Lane::Varying;
       continue;
@@ -419,6 +419,26 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
     if (isa<scf::IfOp>(op)) {
       for (Value v : op.getResults())
         plan.lanes[v] = Lane::Varying;
+      continue;
+    }
+    if (auto inner = dyn_cast<scf::ForOp>(op)) {
+      if (inner->getParentOp() != loop || inner->hasAttr("cpu.panel_engine") ||
+          inner.getNumRegionIterArgs() != 1 ||
+          !inner.getResult(0).getType().isIntOrFloat() ||
+          llvm::any_of(inner.getOperands().take_front(3), [&](Value v) {
+            return plan.lane(v) != Lane::Uniform;
+          }) ||
+          !llvm::all_of(inner.getBody()->without_terminator(), [](Operation &op) {
+            return isa<memref::LoadOp>(op) || scalarElementwise(op);
+          }))
+        return reject(inner, "nested loop needs uniform bounds and a read-only scalar body");
+      // Each lane advances its own carry in the original iteration order.
+      plan.lanes[inner.getRegionIterArgs().front()] = Lane::Varying;
+      plan.lanes[inner.getResult(0)] = Lane::Varying;
+      SmallVector<Operation *> body;
+      for (Operation &nested : inner.getBody()->without_terminator())
+        body.push_back(&nested);
+      points.insert(points.begin() + i + 1, body.begin(), body.end());
       continue;
     }
     if (op.getNumRegions() || op.hasAttr("cpu.panel_engine"))
@@ -519,6 +539,7 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
 struct PointProjection {
   const StripPlan &plan;
   scf::ForOp points;
+  Operation *insertionPoint;
   Value mask;
   IRMapping scalar;
   DenseMap<Value, Value> vectors;
@@ -554,7 +575,7 @@ struct ProjectTransfer : OpRewritePattern<MemoryOp> {
   }
   LogicalResult project(MemoryOp op, PatternRewriter &rw) const {
     OpBuilder::InsertionGuard guard(rw);
-    rw.setInsertionPoint(projection.points);
+    rw.setInsertionPoint(projection.insertionPoint);
     auto loc = op.getLoc();
     auto mem = projection.scalar.lookupOrDefault(op.getMemRef());
     if constexpr (std::is_same_v<MemoryOp, memref::LoadOp>) {
@@ -626,7 +647,7 @@ struct ProjectElementwise : RewritePattern {
                      [&](const Reduction &r) { return r.combiner == op; }))
       return failure();
     OpBuilder::InsertionGuard guard(rw);
-    rw.setInsertionPoint(projection.points);
+    rw.setInsertionPoint(projection.insertionPoint);
     if (op == projection.plan.prefix) {
       auto loc = op->getLoc();
       Value term = projection.vectorize(rw, loc, projection.plan.prefixTerm);
@@ -672,6 +693,51 @@ struct ProjectElementwise : RewritePattern {
     }
     return success();
   }
+  PointProjection &projection;
+};
+
+struct ProjectFor : OpRewritePattern<scf::ForOp> {
+  ProjectFor(MLIRContext *ctx, PointProjection &projection)
+      : OpRewritePattern(ctx, 2), projection(projection) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp op, PatternRewriter &rw) const override {
+    if (op->getParentOp() != projection.points || op.getNumResults() != 1 ||
+        projection.plan.lane(op.getResult(0)) != Lane::Varying)
+      return failure();
+    OpBuilder::InsertionGuard guard(rw);
+    rw.setInsertionPoint(projection.points);
+    auto loc = op.getLoc();
+    Value init = projection.vectorize(rw, loc, op.getInitArgs().front());
+    auto scalar = [&](Value v) { return projection.scalar.lookupOrDefault(v); };
+    auto projected = rw.create<scf::ForOp>(
+        loc, scalar(op.getLowerBound()), scalar(op.getUpperBound()),
+        scalar(op.getStep()), init,
+        [&](OpBuilder &b, Location loc, Value iv, ValueRange carry) {
+          b.create<scf::YieldOp>(loc, carry);
+        });
+    projection.scalar.map(op.getInductionVar(), projected.getInductionVar());
+    projection.vectors[op.getRegionIterArgs().front()] =
+        projected.getRegionIterArgs().front();
+    auto yield = cast<scf::YieldOp>(projected.getBody()->getTerminator());
+    projection.insertionPoint = yield;
+    for (Operation &nested : op.getBody()->without_terminator()) {
+      LogicalResult result = failure();
+      if (auto load = dyn_cast<memref::LoadOp>(nested))
+        result = ProjectTransfer<memref::LoadOp>(rw.getContext(), projection)
+                     .project(load, rw);
+      else
+        result = ProjectElementwise(rw.getContext(), projection).project(&nested, rw);
+      assert(succeeded(result) && "validated nested loop operation");
+      (void)result;
+    }
+    rw.setInsertionPoint(yield);
+    Value next = projection.vectorize(rw, loc, op.getYieldedValues().front());
+    rw.modifyOpInPlace(yield, [&] { yield->setOperand(0, next); });
+    projection.insertionPoint = projection.points;
+    projection.vectors[op.getResult(0)] = projected.getResult(0);
+    return success();
+  }
+
   PointProjection &projection;
 };
 
@@ -906,7 +972,7 @@ struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
     // region only determines the parallel contribution to one strip.
     rw.setInsertionPoint(points);
     Value base = points.getLowerBound();
-    PointProjection projection{*plan, points, Value(), IRMapping(),
+    PointProjection projection{*plan, points, points, Value(), IRMapping(),
                                DenseMap<Value, Value>()};
     projection.scalar.map(points.getInductionVar(), base);
     if (!plan->full) {
@@ -917,7 +983,7 @@ struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
 
     RewritePatternSet patterns(rw.getContext());
     patterns.add<ProjectTransfer<memref::LoadOp>, ProjectTransfer<memref::StoreOp>,
-                 ProjectElementwise, ProjectIf>(rw.getContext(), projection);
+                 ProjectElementwise, ProjectFor, ProjectIf>(rw.getContext(), projection);
     walkAndApplyPatterns(points, FrozenRewritePatternSet(std::move(patterns)));
     if (plan->momentSample) {
       // Only the slice producing the sample is projected. The three-state
