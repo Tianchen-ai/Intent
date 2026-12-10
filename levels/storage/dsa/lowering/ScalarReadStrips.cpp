@@ -160,20 +160,46 @@ struct PublishOwnerRow : OpRewritePattern<memref::StoreOp> {
     auto base = dyn_cast<BlockArgument>(store.getMemref());
     auto fn = store->getParentOfType<func::FuncOp>();
     auto owners = jobs;
-    if (!loop || loop->getParentOp() != owners || !type.isIntOrFloat() ||
-        indices.size() != 2 || indices.front() != row ||
+    auto sweep = loop ? dyn_cast<scf::ForOp>(loop->getParentOp()) : scf::ForOp();
+    if (!sweep || (sweep != owners && sweep->getParentOp() != owners) ||
+        !type.isIntOrFloat() || indices.size() != 2 ||
         indices.back() != loop.getInductionVar() || !base ||
-        base.getOwner() != &fn.front() || !base.hasOneUse() ||
+        base.getOwner() != &fn.front() ||
         !hasIndependentView(fn, base))
       return failure();
     auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(base.getArgNumber(), "block.shape");
     auto layout = fn.getArgAttrOfType<DenseI64ArrayAttr>(base.getArgNumber(), "block.strides");
-    if (!shape || shape.size() != 2 || shape[0] != rows || shape[1] < 256 ||
+    if (!shape || shape.size() != 2 || shape[1] < 256 ||
         !layout || layout.asArrayRef() != ArrayRef<int64_t>{shape[1], 1} ||
         !matchPattern(loop.getLowerBound(), m_Zero()) ||
         !matchPattern(loop.getStep(), m_One()) ||
         getConstantIntValue(loop.getUpperBound()) != shape[1])
       return failure();
+    // Each participant owns a distinct residue class of rows. A nested
+    // sweep may update its own row repeatedly or publish rows in that class.
+    Value coordinate = indices.front();
+    if (coordinate == row) {
+      if (shape[0] != rows)
+        return failure();
+    } else {
+      auto add = coordinate.getDefiningOp<arith::AddIOp>();
+      auto offset = add && add.getRhs() == row
+                        ? add.getLhs().getDefiningOp<arith::MulIOp>()
+                        : arith::MulIOp();
+      if (sweep == owners || !offset || offset.getLhs() != sweep.getInductionVar() ||
+          getConstantIntValue(offset.getRhs()) != rows)
+        return failure();
+    }
+    memref::LoadOp previous;
+    for (Operation *user : base.getUsers()) {
+      if (user == store)
+        continue;
+      auto load = dyn_cast<memref::LoadOp>(user);
+      if (sweep == owners || previous || !load || load->getBlock() != loop.getBody() ||
+          !load->isBeforeInBlock(store) || load.getIndices() != indices)
+        return failure();
+      previous = load;
+    }
     int64_t width = shape[1], elementBytes = type.getIntOrFloatBitWidth() / 8;
     if (!elementBytes || width > remaining / elementBytes)
       return failure();
@@ -191,13 +217,20 @@ struct PublishOwnerRow : OpRewritePattern<memref::StoreOp> {
     auto i64 = [&](Value index) -> Value {
       return b.create<arith::IndexCastOp>(loc, b.getI64Type(), index);
     };
-    b.setInsertionPoint(store);
-    b.replaceOpWithNewOp<StoreElementOp>(store, local, i64(indices.back()), store.getValue());
-    b.setInsertionPointAfter(loop);
+    b.setInsertionPoint(loop);
     Value pitch = b.create<arith::ConstantIntOp>(loc, width, 64);
     auto external = MemRefType::get({ShapedType::kDynamic}, type, AffineMap{},
                                    b.getStringAttr("external"));
-    Value destination = b.create<LinearAddressOp>(loc, external, base, i64(row), pitch);
+    Value destination = b.create<LinearAddressOp>(loc, external, base, i64(coordinate), pitch);
+    if (previous) {
+      b.create<TransferOp>(loc, local, destination, pitch, false);
+      b.create<FenceOp>(loc, FenceScope::Transfer);
+      b.setInsertionPoint(previous);
+      b.replaceOpWithNewOp<LoadElementOp>(previous, type, local, i64(loop.getInductionVar()));
+    }
+    b.setInsertionPoint(store);
+    b.replaceOpWithNewOp<StoreElementOp>(store, local, i64(loop.getInductionVar()), store.getValue());
+    b.setInsertionPointAfter(loop);
     b.create<TransferOp>(loc, destination, local, pitch, false);
     b.create<FenceOp>(loc, FenceScope::Transfer);
     return success();
