@@ -5,16 +5,22 @@
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include <numeric>
+
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace intentdsl::cpu {
 using namespace mlir;
@@ -25,6 +31,7 @@ struct Projection {
   bool sharedOwnerProof;
   size_t arithmeticLanes;
   Value alignedOwner;
+  const DenseMap<Value, Value> &privateBuffers;
 };
 
 bool isShared(Value value, OwnerBindings members) {
@@ -50,12 +57,11 @@ void bindResults(ValueRange source, ValueRange projected, OwnerBindings members)
 void projectLaneUses(Operation &clone, int64_t row) {
   Value lane;
   clone.walk([&](Operation *op) {
-    StringRef name = op->getName().getStringRef();
-    bool laneOp = name == "cpu.owner_lane";
+    bool laneOp = isa<OwnerLane>(op);
     if (!laneOp) {
-      if (name != "cpu.buffer_load" && name != "cpu.buffer_store")
+      if (!isa<BufferLoad, BufferStore>(op))
         return;
-      auto *buffer = op->getOperand(name == "cpu.buffer_store" ? 1 : 0).getDefiningOp();
+      auto *buffer = op->getOperand(isa<BufferStore>(op) ? 1 : 0).getDefiningOp();
       if (!buffer || !buffer->hasAttr("cpu.interleaved_score_window"))
         return;
     }
@@ -91,7 +97,7 @@ Value packMembers(OpBuilder &b, Location loc, Value source, OwnerBindings member
 }
 
 bool projectWideDot(OpBuilder &b, Operation *op, OwnerBindings members) {
-  if (members.size() != 16 || op->getName().getStringRef() != "cpu.lane_sum" ||
+  if (members.size() != 16 || !isa<OrderedLaneSum>(op) ||
       !kir::hasFastMath(op, arith::FastMathFlags::reassoc))
     return false;
   auto product = op->getOperand(0).getDefiningOp<arith::MulFOp>();
@@ -105,7 +111,7 @@ bool projectWideDot(OpBuilder &b, Operation *op, OwnerBindings members) {
   for (Value source : product->getOperands()) {
     auto ext = source.getDefiningOp<arith::ExtFOp>();
     Operation *read = (ext ? ext.getIn() : source).getDefiningOp();
-    if (!read || read->getName().getStringRef() != "cpu.slice_read")
+    if (!isa_and_nonnull<OrderedSliceRead>(read))
       return false;
     Value view = read->getOperand(0);
     auto axis = read->getAttrOfType<IntegerAttr>("axis").getInt();
@@ -191,6 +197,53 @@ bool projectScalarVector(OpBuilder &b, Operation *op, OwnerBindings members,
   return true;
 }
 
+// A private slot of each owner becomes one lane of a contiguous packet.
+// The source buffer has no aliases, so only its typed accesses need remapping.
+bool projectPrivateBufferAccess(OpBuilder &b, Operation *op,
+                                OwnerBindings members,
+                                const DenseMap<Value, Value> &buffers) {
+  auto load = dyn_cast<BufferLoad>(op);
+  auto store = dyn_cast<BufferStore>(op);
+  if (!load && !store)
+    return false;
+  Value source = load ? load.getBuffer() : store.getBuffer();
+  auto buffer = buffers.lookup(source);
+  if (!buffer)
+    return false;
+  Value row = (load ? load.getIndices() : store.getIndices()).front();
+  Location loc = op->getLoc();
+  auto element = cast<MemRefType>(buffer.getType()).getElementType();
+  if (isShared(row, members)) {
+    auto type = VectorType::get({int64_t(members.size())}, element);
+    Value column = b.create<arith::ConstantIndexOp>(loc, 0);
+    SmallVector<Value, 2> coords{members.front().lookupOrDefault(row), column};
+    if (load) {
+      Value zero = b.create<arith::ConstantOp>(loc, element, b.getZeroAttr(element));
+      Value packet = b.create<vector::TransferReadOp>(
+          loc, type, buffer, coords, zero, ArrayRef<bool>{true});
+      for (auto [lane, member] : llvm::enumerate(members))
+        member.map(load.getValue(),
+                   b.create<vector::ExtractOp>(loc, packet, int64_t(lane)));
+    } else {
+      Value packet = packMembers(b, loc, store.getValue(), members);
+      b.create<vector::TransferWriteOp>(
+          loc, packet, buffer, coords, ArrayRef<bool>{true});
+    }
+  } else {
+    for (auto [lane, member] : llvm::enumerate(members)) {
+      Value column = b.create<arith::ConstantIndexOp>(loc, lane);
+      SmallVector<Value, 2> coords{member.lookupOrDefault(row), column};
+      if (load)
+        member.map(load.getValue(),
+                   b.create<BufferLoad>(loc, element, buffer, coords));
+      else
+        b.create<BufferStore>(loc, member.lookupOrDefault(store.getValue()),
+                              buffer, coords);
+    }
+  }
+  return true;
+}
+
 void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings members,
                     Projection projection);
 
@@ -209,15 +262,18 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
   auto &first = members.front();
   auto shared = [&](Value value) { return isShared(value, members); };
   for (auto *op : ops) {
-    if (op->getName().getStringRef() == "cpu.owner_lane") {
+    if (isa<memref::AllocaOp>(op) && projection.privateBuffers.count(op->getResult(0)))
+      continue;
+    if (projectPrivateBufferAccess(b, op, members, projection.privateBuffers))
+      continue;
+    if (isa<OwnerLane>(op)) {
       for (auto [i, member] : llvm::enumerate(members))
         member.map(op->getResult(0), b.create<arith::ConstantIndexOp>(op->getLoc(), i));
       continue;
     }
     // Copies of a single read are consecutive in the projected program.
     // Identical coordinates can share the result without crossing a write.
-    bool read = isa<memref::LoadOp>(op) ||
-                op->getName().getStringRef() == "cpu.slice_read";
+    bool read = isa<memref::LoadOp, OrderedSliceRead>(op);
     bool common = !op->getNumRegions() && (isMemoryEffectFree(op) || read) &&
                   llvm::all_of(op->getOperands(), shared);
     // Some target arithmetic expands a proven group bound into several
@@ -326,8 +382,7 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
       ownerRadices(space).front() != pos)
     return;
   bool unsupported = space.walk([&](Operation *op) {
-    if ((!bufferedGroup && (op->hasAttr("cpu.group_once") ||
-         op->getName().getStringRef() == "cpu.owner_lane")))
+    if (!bufferedGroup && (op->hasAttr("cpu.group_once") || isa<OwnerLane>(op)))
       return WalkResult::interrupt();
     for (Value value : op->getResults()) {
       if (auto type = dyn_cast<VectorType>(value.getType()); type && type.getRank() > 1 &&
@@ -349,10 +404,37 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
                                         body.getTerminator()->getIterator()))
     ops.push_back(&op);
   OpBuilder b(startOp);
+  DenseMap<Value, Value> privateBuffers;
+  if (machine.vectorPrivateTransfers && lanes == machine.ownerVectorLanes)
+    for (Operation *op : ops) {
+      auto alloc = dyn_cast<memref::AllocaOp>(op);
+      if (!alloc || alloc.getType().getRank() != 1 ||
+          !alloc.getType().hasStaticShape() ||
+          !alloc.getType().getLayout().isIdentity() ||
+          !alloc.getType().getElementType().isF32() ||
+          alloc.getType().getDimSize(0) > INT64_MAX / lanes ||
+          // Leave small private arrays available for scalar replacement.
+          alloc.getType().getDimSize(0) <=
+              machine.ownerRegisters * machine.vectorBits / (32 * lanes) ||
+          !llvm::all_of(alloc->getUsers(), [&](Operation *user) {
+            if (auto load = dyn_cast<BufferLoad>(user))
+              return load.getBuffer() == alloc.getResult() && load.getIndices().size() == 1;
+            if (auto store = dyn_cast<BufferStore>(user))
+              return store.getBuffer() == alloc.getResult() && store.getIndices().size() == 1;
+            return false;
+          }))
+        continue;
+      auto type = MemRefType::get({alloc.getType().getDimSize(0), lanes},
+                                  alloc.getType().getElementType(),
+                                  MemRefLayoutAttrInterface{},
+                                  alloc.getType().getMemorySpace());
+      privateBuffers[alloc.getResult()] =
+          b.create<memref::AllocaOp>(alloc.getLoc(), type, alloc.getAlignmentAttr());
+    }
   if (bufferedGroup)
     for (Operation *op : ops)
-      if (op->getName().getStringRef() == "cpu.local_buffer" &&
-          op->getAttrOfType<StringAttr>("role") == "score_window")
+      if (auto buffer = dyn_cast<LocalBuffer>(op);
+          buffer && buffer.getRole() == "score_window")
         op->setAttr("cpu.interleaved_score_window", b.getUnitAttr());
   SmallVector<IRMapping> members(lanes);
   Value start = body.getArgument(pos);
@@ -372,11 +454,12 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
   // Region-local tiles keep their own vectors. Pack the remaining scalar
   // replay across a native register's worth of owners at a time.
   size_t arithmeticLanes =
-      bufferedGroup && space.hasAttr("cpu.owner_packet")
+      (bufferedGroup && space.hasAttr("cpu.owner_packet")) || !privateBuffers.empty()
           ? std::gcd<int64_t>(lanes, machine.ownerVectorLanes)
           : 0;
   projectMembers(b, ops, members,
-                 {bufferedGroup, arithmeticLanes, pitch ? Value{} : start});
+                 {bufferedGroup, arithmeticLanes, pitch ? Value{} : start,
+                  privateBuffers});
   for (auto *op : llvm::reverse(ops))
     op->erase();
   if (bufferedGroup) {

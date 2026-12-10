@@ -64,6 +64,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
     p.features.insert("onednn_runtime");
   auto caps = std::make_shared<intentdsl::cpu::RowMachine>();
   caps->maskedContiguousLoads = true;
+  caps->vectorPrivateTransfers = true;
   // The fringe loads each complete accumulator as a native SIMD[DType,D].
   caps->powerOfTwoFoldAccumulator = true;
   caps->vectorBits = *bits;
