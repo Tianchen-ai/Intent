@@ -224,26 +224,31 @@ __mlu_func__ void bf16_ieee_dot_panel(float *acc, const unsigned short *lhs,
         __bang_mul_scalar(_ieee_part, _ieee_part, 18446744073709551616.0f,
                           n_lhs);
       } else {
-        __sync_compute();
-        union {
-          unsigned u;
-          float f;
-        } k2m69;
-        k2m69.u = 58u << 23; // exact 2^-69 = 2^(-133 + 64)
-        for (int idx = 0; idx < n_lhs; ++idx) {
-          unsigned l = lhs_src[idx];
-          unsigned lm = l & 0x7fffu;
-          if (lm == 0u) {
-            ((unsigned *)_ieee_part)[idx] = (l & 0x8000u) << 16;
-          } else if (lm >= 0x0080u) {
-            ((unsigned *)_ieee_part)[idx] =
-                ((l & 0x8000u) << 16) | ((lm + (64u << 7)) << 16);
-          } else {
-            float mf = (float)lm * k2m69.f;
-            _ieee_part[idx] = (l & 0x8000u) ? -mf : mf;
-          }
+        // Widen the bits before scaling. Feeding a BF16 subnormal to the
+        // floating-point multiply would flush it to zero on mtp_372.
+        // A padded lhs lives in the u16 view of _ieee_sc. Visit the high
+        // half first so the low half of the i32 scratch can then be reused.
+        for (int off = ((n_lhs - 1) / 4096) * 4096; off >= 0; off -= 4096) {
+          int count = n_lhs - off < 4096 ? n_lhs - off : 4096;
+          int *bits = (int *)(_ieee_part + off);
+          int *magnitude = (int *)_ieee_u16_a;
+          int *small = (int *)_ieee_u16_b;
+          int *mantissa = _ieee_sc + off;
+          __bang_int162int32(bits, (const short *)(lhs_src + off), count, 0, 16);
+          __bang_band_scalar(magnitude, bits, 0x7fffffff, count);
+          __bang_lt_scalar(small, magnitude, 0x00800000, count);
+          __bang_mul_scalar(small, small, -1, count);
+          __bang_band_scalar(mantissa, magnitude, 0x007f0000, count);
+          __bang_int322float((float *)mantissa, mantissa, count, 0);
+          __bang_mul_scalar((float *)mantissa, (float *)mantissa, 0x1p-85f, count);
+          __bang_band(mantissa, mantissa, small, count);
+          __bang_bnot(small, small, count);
+          __bang_add_scalar(magnitude, magnitude, 64 << 23, count);
+          __bang_band(magnitude, magnitude, small, count);
+          __bang_bor(magnitude, magnitude, mantissa, count);
+          __bang_band_scalar(bits, bits, (int)0x80000000u, count);
+          __bang_bor(bits, bits, magnitude, count);
         }
-        __sync();
       }
       __bang_float2bfloat16_rn((bfloat16_t *)_ieee_u16_a, _ieee_part, n_lhs);
       __sync_compute();
@@ -280,6 +285,9 @@ __mlu_func__ void bf16_ieee_dot_panel(float *acc, const unsigned short *lhs,
           int sub_acc = 0, huge_acc = 0;
           if (bn == 64) {
             const int *ab = (const int *)acc;
+            int *tiny = (int *)_ieee_u16_b;
+            if (tiny_cnt)
+              __bang_add_scalar(tiny, _ieee_sc, 0, n_out64);
             __bang_band_scalar(_ieee_sc, ab, 0x7fffffff, n_out64);
             __bang_sub_scalar(_ieee_sc, _ieee_sc, 1, n_out64);
             __bang_lt_scalar((unsigned int *)_ieee_sc,
@@ -291,6 +299,20 @@ __mlu_func__ void bf16_ieee_dot_panel(float *acc, const unsigned short *lhs,
             __bang_ge_scalar(_ieee_sc, _ieee_sc, 0x7f000001, n_out64);
             __bang_int322float((float *)_ieee_sc, _ieee_sc, n_out64, 0);
             huge_acc = __bang_count((float *)_ieee_sc, n_out64);
+            if (tiny_cnt && sub_acc == 0 && huge_acc == 0) {
+              // Below 2^-125 a scaled contribution rounds away even on
+              // the denser side of a binary32 binade starting at 2^-100.
+              __bang_band_scalar(_ieee_sc, ab, 0x7fffffff, n_out64);
+              __bang_lt_scalar(_ieee_sc, _ieee_sc, (127 - 100) << 23, n_out64);
+              __bang_mul_scalar(_ieee_sc, _ieee_sc, -1, n_out64);
+              __bang_band(_ieee_sc, _ieee_sc, tiny, n_out64);
+              if (__bang_count((float *)_ieee_sc, n_out64) == 0) {
+                __bang_eq_scalar(tiny, tiny, 0, n_out64);
+                __bang_mul_scalar(tiny, tiny, -1, n_out64);
+                __bang_band((int *)_ieee_part, pb, tiny, n_out64);
+                tiny_cnt = 0;
+              }
+            }
           } else {
             const int *ab = (const int *)acc;
             int tot_acc = nr * bn;
