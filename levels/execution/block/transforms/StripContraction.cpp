@@ -196,9 +196,13 @@ struct OrientSmallDot : OpRewritePattern<iblock::TileDot> {
     auto add = op->hasOneUse() ? dyn_cast<arith::AddFOp>(*op->user_begin())
                               : arith::AddFOp();
     auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
-    auto carry = add ? dyn_cast<BlockArgument>(add.getLhs()) : BlockArgument();
-    if (!carry || add.getRhs() != op.getResult() ||
-        carry.getOwner() != loop.getBody() || carry.getArgNumber() == 0 ||
+    static_assert(arith::AddFOp::hasTrait<OpTrait::IsCommutative>());
+    unsigned dotOperand =
+        add ? op.getResult().use_begin()->getOperandNumber() : 0;
+    auto carry = add ? dyn_cast<BlockArgument>(add->getOperand(1 - dotOperand))
+                     : BlockArgument();
+    if (!carry || carry.getOwner() != loop.getBody() ||
+        carry.getArgNumber() == 0 ||
         !carry.hasOneUse() || !add->hasOneUse() ||
         *add->user_begin() != yield.getOperation() ||
         yield.getOperand(carry.getArgNumber() - 1) != add.getResult()) {
@@ -215,7 +219,7 @@ struct OrientSmallDot : OpRewritePattern<iblock::TileDot> {
       loop.getResult(i).setType(rotatedType);
     });
     rw.modifyOpInPlace(add, [&] {
-      add.getRhsMutable().set(rotated);
+      add->setOperand(dotOperand, rotated);
       add.getResult().setType(rotatedType);
     });
     t.b.setInsertionPointAfter(loop);
@@ -233,16 +237,21 @@ struct ContractDotAccumulator : OpRewritePattern<arith::AddFOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(arith::AddFOp add,
                                 PatternRewriter &rw) const override {
-    auto dot = add.getRhs().getDefiningOp<iblock::TileDot>();
-    if (!dot || dot.getAcc() || !dot->hasOneUse() ||
-        !kir::hasFastMath(add, arith::FastMathFlags::reassoc |
+    if (!kir::hasFastMath(add, arith::FastMathFlags::reassoc |
                                    arith::FastMathFlags::contract))
       return failure();
-    rw.replaceOpWithNewOp<iblock::TileDot>(
-        add, add.getType(), dot.getA(), dot.getB(), add.getLhs(),
-        dot.getTransposeRhs());
-    rw.eraseOp(dot);
-    return success();
+    static_assert(arith::AddFOp::hasTrait<OpTrait::IsCommutative>());
+    for (auto &operand : llvm::reverse(add->getOpOperands())) {
+      auto dot = operand.get().getDefiningOp<iblock::TileDot>();
+      if (!dot || dot.getAcc() || !dot->hasOneUse())
+        continue;
+      rw.replaceOpWithNewOp<iblock::TileDot>(
+          add, add.getType(), dot.getA(), dot.getB(),
+          add->getOperand(1 - operand.getOperandNumber()), dot.getTransposeRhs());
+      rw.eraseOp(dot);
+      return success();
+    }
+    return failure();
   }
 };
 } // namespace
