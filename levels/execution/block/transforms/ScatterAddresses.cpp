@@ -1,5 +1,6 @@
 #include "StripPrefix.h"
 #include "IndexedCarries.h"
+#include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 

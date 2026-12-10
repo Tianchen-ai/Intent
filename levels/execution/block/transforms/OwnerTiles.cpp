@@ -1,4 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
+#include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "OwnerTiles.h"
 #include "OwnerConversion.h"
 #include "compilerinfra/Proofs.h"
