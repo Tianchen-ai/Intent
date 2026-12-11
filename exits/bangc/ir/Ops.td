@@ -609,6 +609,11 @@ def FinitePanelOp : BangcOp<"finite_panel", [DeclareOpInterfaceMethods<MemoryEff
   let arguments=(ins AnyMemRef:$src, AnyMemRef:$scratch, I64:$elements, I32:$exp);
   let results=(outs I1:$ok);
 }
+def PanelMagnitudeOp : BangcOp<"panel_magnitude"> {
+  let arguments=(ins Arg<AnyMemRef,"",[MemRead]>:$input,Arg<AnyMemRef,"",[MemWrite]>:$bits,
+                     Arg<AnyMemRef,"",[MemWrite]>:$work,I64:$elements);
+  let results=(outs I32:$magnitude);
+}
 def OrderedSelectOp : BangcOp<"ordered_select", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments=(ins AnyMemRef:$values, AnyMemRef:$indices, AnyMemRef:$src, AnyMemRef:$scratch, I64:$n, I64:$k, I64:$width);
 }

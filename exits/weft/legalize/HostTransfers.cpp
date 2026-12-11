@@ -237,6 +237,8 @@ struct LowerHostElement : OpConversionPattern<HostElemOp> {
       state.addAttribute("elem_bytes", op.getElemBytesAttr());
     if (kind == "or_nonfinite")
       state.addAttribute("exponent_mask", op->getAttr("exponent_mask"));
+    if (auto limit = op->getAttr("magnitude_limit"))
+      state.addAttribute("magnitude_limit", limit);
     rw.create(state);
     rw.eraseOp(op);
     return success();

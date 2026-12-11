@@ -1,6 +1,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "OwnerTiles.h"
+#include "ValueBounds.h"
 #include "OwnerConversion.h"
 #include "compilerinfra/Proofs.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -159,7 +160,7 @@ Value OwnerTiles::slice(Operation &old, ArrayRef<Value> outerCoords, Value mask,
   }
   return read(view, ptr, valid);
 }
-LogicalResult OwnerTiles::build() {
+LogicalResult OwnerTiles::build(const ValueBounds *bounds, bool literal) {
   Value blockId = pid(0);
   int64_t count = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
   auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
@@ -292,8 +293,24 @@ LogicalResult OwnerTiles::build() {
     pitch *= size;
   }
   blockFragments = true;
+  scf::IfOp version;
+  if (bounds) {
+    Value safe = readValueBounds(*this, *bounds, coordinates);
+    if (literal)
+      safe = b.create<arith::XOrIOp>(loc, safe,
+                                     b.create<arith::ConstantIntOp>(loc, 1, 1));
+    version = b.create<scf::IfOp>(loc, safe, false);
+  }
   if (failed(convertOwnerRegion(*this, coordinates)))
     return failure();
+  if (version) {
+    auto &body = program->getRegion(0).front();
+    auto *then = version.thenBlock();
+    then->getOperations().splice(then->getTerminator()->getIterator(),
+                                 body.getOperations(),
+                                 std::next(version->getIterator()), body.end());
+    b.setInsertionPointToEnd(&body);
+  }
   blockFragments = false;
   op("end");
   IRRewriter rw(fn.getContext());

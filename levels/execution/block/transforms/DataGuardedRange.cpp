@@ -13,7 +13,8 @@ namespace intentdsl::block {
 using namespace mlir;
 namespace {
 Value guardedTerm(Value term, Operation *combine, scf::ForOp loop) {
-  if (combine->hasAttr("block.masked_dot_update"))
+  if (combine->hasAttr("block.masked_dot_update") &&
+      !combine->hasAttr("block.literal_product"))
     if (auto dot = tileAccumulate(term, loop))
       return dot->weights;
   return term;

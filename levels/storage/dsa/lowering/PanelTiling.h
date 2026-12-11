@@ -38,6 +38,7 @@ struct Strip {
   scf::ForOp tiles, points;
   Value lower, upper, start, count, full;
   bool window;
+  Value boundedValues;
 };
 struct Footprint {
   Value source;
@@ -64,6 +65,11 @@ struct PanelTiling {
   llvm::DenseMap<Value, Tile> buffers;
   llvm::MapVector<Operation *, Strip> strips;
   llvm::DenseMap<Operation *, SmallVector<Footprint>> finiteSuffix;
+  llvm::DenseMap<Operation *, SmallVector<Footprint>> weightPartners;
+  struct BoundCache {
+    Value blocks, plane;
+  };
+  llvm::DenseMap<Value, BoundCache> boundCaches;
   llvm::DenseMap<Value, Value> coordinates;
   llvm::DenseSet<Value> translatedRows;
   Value cI64(int64_t n) {
@@ -225,6 +231,10 @@ struct PanelTiling {
   void finishOnlineMass(Strip &s);
   void updateOnlineMass(Operation &maximum, Strip &s, Value peak, Value scores);
   Value prefixLimit(Strip &s, Value stop);
+  Value maxMagnitude(const Footprint &foot, Value start, Value end);
+  Value withinLimit(const Footprint &foot, Value magnitude);
+  void prepareBoundCache(const Footprint &foot);
+  Value boundedBlock(const Footprint &foot, Value start, Value end);
   LogicalResult bufferizeUpdate(Operation *comb, Strip &s, Value iter,
                                 const Tile &dest, unsigned arg);
   LogicalResult run();

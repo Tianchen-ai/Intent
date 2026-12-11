@@ -962,6 +962,7 @@ void BangcSrcDialect::initialize() {
   DivRnOp::attachInterface<F32AccContract<DivRnOp>>(*ctx);
   Bf16ScalarOp::attachInterface<F32AccContract<Bf16ScalarOp>>(*ctx);
   FinitePanelOp::attachInterface<I16AccContract<FinitePanelOp>>(*ctx);
+  PanelMagnitudeOp::attachInterface<I16AccContract<PanelMagnitudeOp>>(*ctx);
   SegmentProductOp::attachInterface<F32AccContract<SegmentProductOp>>(*ctx);
   ReserveTicketsOp::attachInterface<I32AccContract<ReserveTicketsOp>>(*ctx);
   MemberRampOp::attachInterface<I32AccContract<MemberRampOp>>(*ctx);

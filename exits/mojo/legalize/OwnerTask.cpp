@@ -298,6 +298,10 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
   }
   if (packedPV || checkFinite) {
     auto &value = *valuePanel;
+    IntegerAttr magnitudeLimit;
+    for (auto &op : space.getRegion(0).front())
+      if (op.getName().getStringRef() == "cpu.all_finite")
+        magnitudeLimit = op.getAttrOfType<IntegerAttr>("magnitude_limit");
     cFn->setAttr("packed_values", b.getUnitAttr());
     auto arg = cast<BlockArgument>(value.read->getOperand(0));
     auto i64 = [&](int64_t v) { return b.getI64IntegerAttr(v); };
@@ -309,6 +313,8 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
           loc, slot, i64(rows), i64(value.columns), i64(value.tokens),
           TypeAttr::get(panel->element));
       check->setAttr("ci.implementation", b.getStringAttr("exits/mojo::check-value-rows"));
+      if (magnitudeLimit)
+        check->setAttr("magnitude_limit", magnitudeLimit);
     } else {
       int64_t allocationRows = rows;
       IntegerAttr packedPlaneRows;
@@ -323,6 +329,8 @@ static LogicalResult lowerMojoOrdered(Operation &task, RewriterBase &b) {
           loc, slot, i64(rows), i64(value.columns), i64(value.tokens),
           i64(allocationRows), packedPlaneRows, checkFinite ? b.getUnitAttr() : UnitAttr());
       pack->setAttr("ci.implementation", b.getStringAttr("exits/mojo::pack-bf16-rows"));
+      if (magnitudeLimit)
+        pack->setAttr("magnitude_limit", magnitudeLimit);
     }
   }
   bool direct = !brg && !privateColumns && owners > 0 && owners <= grain;

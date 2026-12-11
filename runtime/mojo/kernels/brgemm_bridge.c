@@ -20,8 +20,10 @@
 // oneDNN's BF16 BRGeMM B operand stores pairs of reduction elements
 // together, with columns contiguous between pairs. Source and destination
 // are disjoint, and stride is measured in BF16 elements.
-int32_t intent_pack_bf16_rows(const uint16_t *restrict src, uint16_t *restrict dst,
-                           int64_t rows, int64_t cols, int64_t stride) {
+int32_t intent_pack_bf16_rows_bounded(const uint16_t *restrict src,
+                                      uint16_t *restrict dst, int64_t rows,
+                                      int64_t cols, int64_t stride,
+                                      uint16_t limit) {
   int nonfinite = 0;
   for (int64_t p = 0; p < rows / 2; ++p) {
     const uint16_t *first = src + 2 * p * stride;
@@ -29,8 +31,8 @@ int32_t intent_pack_bf16_rows(const uint16_t *restrict src, uint16_t *restrict d
     for (int64_t j = 0; j < cols; ++j) {
       dst[2 * j] = first[j];
       dst[2 * j + 1] = second[j];
-      nonfinite |= ((first[j] & 0x7f80u) == 0x7f80u) |
-                   ((second[j] & 0x7f80u) == 0x7f80u);
+      nonfinite |=
+          ((first[j] & 0x7fffu) >= limit) | ((second[j] & 0x7fffu) >= limit);
     }
     dst += 2 * cols;
   }
@@ -39,10 +41,16 @@ int32_t intent_pack_bf16_rows(const uint16_t *restrict src, uint16_t *restrict d
     for (int64_t j = 0; j < cols; ++j) {
       dst[2 * j] = last[j];
       dst[2 * j + 1] = 0;
-      nonfinite |= (last[j] & 0x7f80u) == 0x7f80u;
+      nonfinite |= (last[j] & 0x7fffu) >= limit;
     }
   }
   return nonfinite;
+}
+
+int32_t intent_pack_bf16_rows(const uint16_t *restrict src,
+                              uint16_t *restrict dst, int64_t rows,
+                              int64_t cols, int64_t stride) {
+  return intent_pack_bf16_rows_bounded(src, dst, rows, cols, stride, 0x7f80u);
 }
 
 // Transpose BF16 payloads without converting or rounding. Blocking by columns

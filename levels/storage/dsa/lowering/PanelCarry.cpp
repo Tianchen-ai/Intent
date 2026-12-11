@@ -102,27 +102,35 @@ LogicalResult PanelTiling::bufferizeUpdate(Operation *comb, Strip &s,
       auto dense = [&](Value lhs) {
         product(prod, dest.buffer, lhs, c->transpose, S, dest.pitch, true);
       };
-      ifThenElse(
-          s.full, {}, [&] { dense(a->buffer); },
-          [&] {
-            auto padded = [&] {
-              dense(padInput(a->buffer, b.create<arith::ConstantOp>(
+      auto panel = [&] {
+        ifThenElse(
+            s.full, {}, [&] { dense(a->buffer); },
+            [&] {
+              auto padded = [&] {
+                dense(
+                    padInput(a->buffer, b.create<arith::ConstantOp>(
                                             loc, prod->getAttrOfType<TypedAttr>(
                                                      "dsa.inactive_value"))));
-            };
-            if (!prod->hasAttr("dsa.check_padding_partner")) {
-              padded();
-              return;
-            }
-            // The other operand is shared between rows. Zero-padding the
-            // row-specific operand preserves an absent product only for
-            // finite partners. Otherwise execute the exact, bounded
-            // reduction.
-            Value finite =
-                b.create<FinitePanelOp>(loc, b.getI1Type(), c->transpose,
-                                        magScratch, cI64(S * dest.pitch));
-            ifThenElse(finite, {}, padded, generic);
-          });
+              };
+              if (s.boundedValues ||
+                  !prod->hasAttr("dsa.check_padding_partner")) {
+                padded();
+                return;
+              }
+              // The other operand is shared between rows. Zero-padding the
+              // row-specific operand preserves an absent product only for
+              // finite partners. Otherwise execute the exact, bounded
+              // reduction.
+              Value finite =
+                  b.create<FinitePanelOp>(loc, b.getI1Type(), c->transpose,
+                                          magScratch, cI64(S * dest.pitch));
+              ifThenElse(finite, {}, padded, generic);
+            });
+      };
+      if (s.boundedValues)
+        ifThenElse(s.boundedValues, {}, panel, generic);
+      else
+        panel();
       return success();
     }
   }

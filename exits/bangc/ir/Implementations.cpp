@@ -920,6 +920,19 @@ void rowContracts(Unit &unit) {
                                .getElementType()
                                .getIntOrFloatBitWidth() == 16);
       });
+  add("panel-magnitude", "panel_magnitude", "max_narrow_magnitude",
+      "panel_magnitude.mlu",
+      "narrow source, magnitude bits, FP32 workspace, count", "contiguous NRAM",
+      "u16", "reads panel and writes scratch",
+      "maximum unsigned IEEE magnitude encoding",
+      makeTyped(4, 4, 1, {STK::F16, STK::BF16, STK::F32, STK::I64}, {STK::I32},
+                {STK::I16}, EffectMask::ReadWrite, 64, 1),
+      [](Operation *op) {
+        auto t = cast<MemRefType>(op->getOperand(0).getType()).getElementType();
+        return success(
+            (t.isF16() || t.isBF16()) && isSpace(op->getOperand(0), 1) &&
+            isSpace(op->getOperand(1), 1) && isSpace(op->getOperand(2), 1));
+      });
   add("ordered-indexed-publish", "ordered_scatter", "ordered_scatter_i32",
       "indexed_publish.mlu", "i32 payload and destination indices",
       "NRAM to GDRAM", "i32", "publishes the indexed payload",

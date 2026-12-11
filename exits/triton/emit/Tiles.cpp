@@ -405,8 +405,9 @@ TerminalPrinter tritonPrinter() {
   intentdsl::kir::registerElementwisePrinter(printer, intentdsl::kir::MathTarget::Triton);
 
   printer.forbidCodeStringAttrs = true;
-  printer.allowEnumStringAttr("triton_src.tile_program", "calling_convention",
-                              {"matrix", "owners", "column_partials"});
+  printer.allowEnumStringAttr(
+      "triton_src.tile_program", "calling_convention",
+      {"matrix", "owners", "column_partials", "value_bounds"});
   printer.allowEnumStringAttr("triton_src.tile_reduce", "algebra",
                               {"sum", "max", "min"});
   for (StringRef op : {"triton_src.tile_atomic_fetch_add",

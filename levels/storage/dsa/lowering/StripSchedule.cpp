@@ -195,6 +195,7 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
     return op->getAttr(key) == v;
   };
   DenseSet<Operation *> finite;
+  DenseSet<Operation *> weightPartners;
   for (unsigned k = 0; k < loop.getNumResults(); ++k) {
     Value iterV = loop.getRegionIterArgs()[k];
     Operation *comb = yieldOp->getOperand(k).getDefiningOp();
@@ -224,9 +225,6 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
       for (auto [i, u] : llvm::enumerate(mul->getOperands())) {
         Value base = panelSource(u);
         if (auto tr = base.getDefiningOp<arith::TruncFOp>()) {
-          Value pad = prefixPadding(tr.getIn());
-          if (!pad || !isZeroVal(pad))
-            continue;
           // Zero annihilates a floating product only with a finite partner.
           // Bind a checkable contiguous footprint to the trimming decision.
           auto read = panelSource(mul->getOperand(1 - i))
@@ -252,6 +250,10 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
                        !ownerValueDependsOn(index, owner);
               }))
             continue;
+          weightPartners.insert(read);
+          Value pad = prefixPadding(tr.getIn());
+          if (!pad || !isZeroVal(pad))
+            continue;
           finite.insert(read);
           canSkipProduct = true;
         }
@@ -264,7 +266,9 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
   }
 
   for (Operation &op : loop.getBody()->without_terminator())
-    if (!field(&op, "dsa.prefix_requires_finite",
+    if (!field(&op, "dsa.weight_partner",
+               weightPartners.contains(&op) ? b.getUnitAttr() : UnitAttr{}) ||
+        !field(&op, "dsa.prefix_requires_finite",
                trimEmptyPrefix && finite.contains(&op) ? b.getUnitAttr()
                                                        : UnitAttr{}))
       return failure();

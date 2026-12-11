@@ -1,4 +1,5 @@
 #include "PanelTiling.h"
+#include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 
 namespace intentdsl::dsa::panel {
 Value PanelTiling::prefixLimit(Strip &s, Value stop) {
@@ -10,42 +11,106 @@ Value PanelTiling::prefixLimit(Strip &s, Value stop) {
     return cut;
   Value finite = cI1(true);
   for (auto &foot : it->second) {
-    int axis = foot.prefix.size();
-    int64_t width = dimAttr(foot.source, "block.shape", axis + 1);
-    Type elem = cast<MemRefType>(foot.source.getType()).getElementType();
-    Value panel = nramPtr(padding, cI64(0), elem);
-    SmallVector<Value> coords, strides;
-    for (auto [a, v] : llvm::enumerate(foot.prefix)) {
-      coords.push_back(toI64(at(v, nullptr, cI64(0), cI64(0), cI64(0))));
-      strides.push_back(cI64(dimAttr(foot.source, "block.strides", a)));
-    }
-    coords.push_back(cut);
-    strides.push_back(cI64(width));
-    Value base = makeAddr(foot.source, coords, strides);
-    Value count = mul(sub(stop, cut), cI64(width));
-    int64_t chunk = M * S;
-    auto check = forLoopCarry(
-        cI64(0), count, cI64(chunk), finite, [&](Value i, ValueRange state) {
-          auto live = min(cI64(chunk), sub(count, i));
-          ifThen(lt(live, cI64(chunk)), [&] {
-            fillVec(panel, cI64(chunk),
-                    b.create<arith::ConstantOp>(loc, b.getZeroAttr(elem)));
-            fence(FenceScope::Compute);
-          });
-          transfer(panel, offset(base, i), live);
-          fence(FenceScope::Transfer);
-          Value ok = b.create<FinitePanelOp>(loc, b.getI1Type(), panel,
-                                             magScratch, cI64(chunk));
-          b.create<scf::YieldOp>(
-              loc, b.create<arith::AndIOp>(loc, ok, state.front()).getResult());
-        });
-    finite = check.getResult(0);
+    Value safe;
+    if (auto cache = boundCaches.lookup(foot.source); cache.blocks) {
+      Value first = b.create<arith::DivSIOp>(loc, cut, cI64(S));
+      Value last =
+          b.create<arith::DivSIOp>(loc, add(stop, cI64(S - 1)), cI64(S));
+      safe = forLoopCarry(
+                 first, last, cI64(1), finite,
+                 [&](Value i, ValueRange state) {
+                   Value ok = withinLimit(foot, loadAt(cache.blocks, i));
+                   b.create<scf::YieldOp>(loc, Value(b.create<arith::AndIOp>(
+                                                   loc, state.front(), ok)));
+                 })
+                 .getResult(0);
+    } else
+      safe = withinLimit(foot, maxMagnitude(foot, cut, stop));
+    finite = b.create<arith::AndIOp>(loc, finite, safe);
   }
   return b.create<arith::SelectOp>(loc, finite, cut, stop);
 }
+Value PanelTiling::withinLimit(const Footprint &foot, Value magnitude) {
+  auto elem = cast<FloatType>(getElementTypeOrSelf(foot.source.getType()));
+  auto count = dimAttr(foot.source, "block.shape", foot.prefix.size());
+  auto limit = shared::normalizedMagnitudeBits(
+      elem, count, shared::narrowestPublication(space, elem));
+  return b.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::sle, magnitude,
+      b.create<arith::ConstantIntOp>(loc, limit, 32));
+}
+Value PanelTiling::maxMagnitude(const Footprint &foot, Value start, Value end) {
+  int axis = foot.prefix.size();
+  int64_t width = dimAttr(foot.source, "block.shape", axis + 1);
+  Type elem = cast<MemRefType>(foot.source.getType()).getElementType();
+  Value panel = nramPtr(padding, cI64(0), elem);
+  SmallVector<Value> coords, strides;
+  for (auto [a, v] : llvm::enumerate(foot.prefix)) {
+    coords.push_back(toI64(at(v, nullptr, cI64(0), cI64(0), cI64(0))));
+    strides.push_back(cI64(dimAttr(foot.source, "block.strides", a)));
+  }
+  coords.push_back(start);
+  strides.push_back(cI64(width));
+  Value base = makeAddr(foot.source, coords, strides);
+  Value count = mul(sub(end, start), cI64(width));
+  int64_t chunk = M * S;
+  auto check = forLoopCarry(
+      cI64(0), count, cI64(chunk),
+      Value(b.create<arith::ConstantIntOp>(loc, 0, 32)),
+      [&](Value i, ValueRange state) {
+        auto live = min(cI64(chunk), sub(count, i));
+        ifThen(lt(live, cI64(chunk)), [&] {
+          fillVec(panel, cI64(chunk),
+                  b.create<arith::ConstantOp>(loc, b.getZeroAttr(elem)));
+          fence(FenceScope::Compute);
+        });
+        transfer(panel, offset(base, i), live);
+        fence(FenceScope::Transfer);
+        auto peak = b.create<PanelMagnitudeOp>(
+            loc, b.getI32Type(), panel, magScratch, panelWork, cI64(chunk));
+        b.create<scf::YieldOp>(
+            loc,
+            b.create<arith::MaxSIOp>(loc, peak, state.front()).getResult());
+      });
+  return check.getResult(0);
+}
+void PanelTiling::prepareBoundCache(const Footprint &foot) {
+  auto cache = boundCaches.lookup(foot.source);
+  if (!cache.blocks)
+    return;
+  Value tag = cI64(0);
+  for (auto [i, v] : llvm::enumerate(foot.prefix))
+    tag = add(tag, mul(toI64(at(v, nullptr, cI64(0), cI64(0), cI64(0))),
+                       cI64(dimAttr(foot.source, "block.strides", i))));
+  int64_t k = dimAttr(foot.source, "block.shape", foot.prefix.size());
+  Value changed = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, tag,
+                                          loadAt(cache.plane, cI64(0)));
+  ifThen(changed, [&] {
+    forLoop(cI64(0), cI64(k), cI64(S), [&](Value start) {
+      Value peak = maxMagnitude(foot, start, min(add(start, cI64(S)), cI64(k)));
+      storeAt(cache.blocks, b.create<arith::DivSIOp>(loc, start, cI64(S)),
+              peak);
+    });
+    storeAt(cache.plane, cI64(0), tag);
+  });
+}
+
+Value PanelTiling::boundedBlock(const Footprint &foot, Value start, Value end) {
+  if (auto cache = boundCaches.lookup(foot.source); cache.blocks) {
+    Value index = b.create<arith::DivSIOp>(loc, start, cI64(S));
+    Value last = b.create<arith::DivSIOp>(loc, sub(end, cI64(1)), cI64(S));
+    return withinLimit(
+        foot, b.create<arith::MaxSIOp>(loc, loadAt(cache.blocks, index),
+                                       loadAt(cache.blocks, last)));
+  }
+  return withinLimit(foot, maxMagnitude(foot, start, end));
+}
+
 void PanelTiling::geometry(Strip &s) {
   OpBuilder::InsertionGuard guard(b);
   b.setInsertionPoint(s.tiles);
+  for (auto &foot : weightPartners[s.tiles])
+    prepareBoundCache(foot);
   auto extent =
       s.tiles->getAttrOfType<IntegerAttr>("dsa.strip_extent").getInt();
   Value limit = cI64(extent), zero = cI64(0), latest = zero, earliest = limit;
@@ -89,6 +154,15 @@ void PanelTiling::geometry(Strip &s) {
   b.setInsertionPointToStart(s.tiles.getBody());
   s.start = toI64(s.tiles.getInductionVar());
   s.count = min(cI64(S), sub(uniformBounds ? s.upper : limit, s.start));
+  if (auto it = weightPartners.find(s.tiles); it != weightPartners.end()) {
+    for (auto &foot : it->second) {
+      Value bounded = boundedBlock(foot, s.start, add(s.start, s.count));
+      s.boundedValues =
+          s.boundedValues
+              ? Value(b.create<arith::AndIOp>(loc, s.boundedValues, bounded))
+              : bounded;
+    }
+  }
   s.full =
       b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, s.count, cI64(S));
   if (s.window) {

@@ -1,0 +1,16 @@
+// Unsigned IEEE magnitudes order finite values below infinity and NaNs.
+// Each 15-bit encoding converts exactly to f32 for the MLU370 argmax.
+__mlu_func__ int max_narrow_magnitude(const unsigned short *src, unsigned short *bits,
+                                      float *work, int n) {
+  int maximum = 0;
+  for (int i = 0; i < n; i += 4096) {
+    int m = n - i < 4096 ? n - i : 4096;
+    __bang_band_scalar(bits, src + i, (unsigned short)0x7fff, m);
+    __bang_uint162float(work, bits, m, 0);
+    __bang_argmax(work, work, m);
+    __sync_compute();
+    int part = (int)((volatile float *)work)[0];
+    maximum = maximum < part ? part : maximum;
+  }
+  return maximum;
+}

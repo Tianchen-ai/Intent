@@ -545,6 +545,10 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       for (Value score : proof.scores)
         if (!sameIterationValue(peakScore, score, peak, mass))
           return rw.notifyMatchFailure(mass, "score differs from the peak term");
+      auto guarded = guardedOwnerRange(peak);
+      if (guarded == guardedOwnerRange(mass))
+        range = guarded;
+    }
       // The running maximum is a stable origin only for positive scales.
       // Keep the authored evaluation for other values of a runtime scale.
       if (Value scale = proof.exponent->scale) {
@@ -553,16 +557,13 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
           if (!number || !number.getValue().isFinite() ||
               number.getValue().isNegative() || number.getValue().isZero())
             return failure();
-        } else if (lanes.versionRuntimeScale) {
+        } else if (lanes.versionRuntimeScale &&
+                   isa<FloatType>(scale.getType())) {
           checkScale = scale;
         } else {
           return rw.notifyMatchFailure(mass, "retained score panel avoids runtime scale versioning");
         }
       }
-      auto guarded = guardedOwnerRange(peak);
-      if (guarded == guardedOwnerRange(mass))
-        range = guarded;
-    }
 
     Location loc = mass.getLoc();
     rw.setInsertionPoint(mass);
@@ -761,7 +762,8 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       outputs.push_back(rw.create<arith::SelectOp>(
           loc, repair, broadcast(lanes, rw, loc, nan, init.getType(), 0, init), loop.getResult(i + 1)));
     }
-    Operation *insertion = loop;
+    Operation *insertion =
+        version ? version.getOperation() : loop.getOperation();
     for (Operation *view : proof.centerViews) {
       rw.moveOpAfter(view, insertion);
       insertion = view;
@@ -773,6 +775,16 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       rw.create<scf::YieldOp>(loc, result);
       rw.moveOpBefore(peak, version.elseBlock(), version.elseBlock()->end());
       rw.moveOpBefore(mass, version.elseBlock(), version.elseBlock()->end());
+      IRMapping literalViews;
+      rw.setInsertionPoint(mass);
+      for (Operation *view : proof.centerViews) {
+        rw.clone(*view, literalViews);
+        for (Value old : view->getResults())
+          rw.replaceUsesWithIf(old, literalViews.lookup(old),
+                               [&](OpOperand &use) {
+                                 return mass->isProperAncestor(use.getOwner());
+                               });
+      }
       auto inElse = [&](OpOperand &use) {
         return version.getElseRegion().isAncestor(use.getOwner()->getParentRegion());
       };

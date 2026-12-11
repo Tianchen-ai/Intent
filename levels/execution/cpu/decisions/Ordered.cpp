@@ -1,5 +1,6 @@
 #include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
 #include "compilerinfra/Proofs.h"
+#include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
@@ -524,6 +525,16 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
         if (guardedView) {
           OperationState check(loc, "cpu.all_finite");
           check.addOperands(guardedView);
+          auto view = cast<BlockArgument>(guardedView);
+          auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+              view.getArgNumber(), "cpu.shape");
+          auto element =
+              cast<FloatType>(getElementTypeOrSelf(guardedView.getType()));
+          check.addAttribute(
+              "magnitude_limit",
+              rw.getI64IntegerAttr(shared::normalizedMagnitudeBits(
+                  element, shape[shape.size() - 2],
+                  shared::narrowestPublication(space, element))));
           check.addTypes(rw.getI1Type());
           Value finite = maybeMarkCommon(rw.create(check));
           exclusive = maybeMarkCommon(

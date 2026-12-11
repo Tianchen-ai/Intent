@@ -11,6 +11,7 @@ using shared::SelectionOrder;
 
 bool isOwnerStrip(Operation &);
 struct StripProjection;
+struct ValueBounds;
 struct PackedOwnerSelection {
   SmallVector<Value> values;
   Value unordered;
@@ -47,7 +48,7 @@ struct OwnerTiles : Tiles {
   Value select(Value condition, Value yes, Value no);
   Value slice(Operation &old, ArrayRef<Value> coords, Value mask,
               Value stored = {});
-  LogicalResult build();
-
+  LogicalResult build(const ValueBounds *bounds = nullptr,
+                      bool literal = false);
 };
 } // namespace intentdsl::block

@@ -55,13 +55,36 @@ LogicalResult PanelTiling::run() {
     }
   }
   space.walk([&](OrderedSliceRead read) {
-    if (!read->hasAttr("dsa.prefix_requires_finite"))
+    if (!read->hasAttr("dsa.weight_partner"))
       return;
     auto strip =
         read->getParentOfType<scf::ForOp>()->getParentOfType<scf::ForOp>();
-    finiteSuffix[strip].push_back(
-        {read.getView(), SmallVector<Value>(read.getIndices().drop_back())});
+    Footprint foot{read.getView(),
+                   SmallVector<Value>(read.getIndices().drop_back())};
+    if (!boundCaches.count(foot.source)) {
+      auto slot =
+          std::to_string(cast<BlockArgument>(foot.source).getArgNumber());
+      auto flags = allocate("value_bounds_" + slot);
+      if (flags) {
+        auto tag = allocate("value_plane_" + slot);
+        storeAt(tag, cI64(0), cI64(-1));
+        boundCaches.try_emplace(foot.source, BoundCache{flags, tag});
+      }
+    }
+    weightPartners[strip].push_back(foot);
+    if (read->hasAttr("dsa.prefix_requires_finite"))
+      finiteSuffix[strip].push_back(foot);
   });
+  // A single cached table cannot describe two distinct planes of the same
+  // view within one strip. Stream those footprints at their point of use.
+  for (const auto &entry : weightPartners) {
+    DenseMap<Value, SmallVector<Value>> seen;
+    for (const auto &foot : entry.second) {
+      auto [it, inserted] = seen.try_emplace(foot.source, foot.prefix);
+      if (!inserted && it->second != foot.prefix)
+        boundCaches.erase(foot.source);
+    }
+  }
   if (failed(promotePanelAccesses(space, storage)))
     return failure();
   SmallVector<Value> args(body.getNumArguments());

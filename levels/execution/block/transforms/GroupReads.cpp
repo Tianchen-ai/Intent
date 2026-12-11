@@ -138,7 +138,11 @@ LogicalResult groupReads(func::FuncOp fn, unsigned width, const CallFacts &facts
 }
 
 bool readOnlyInLoop(Value view, scf::ForOp loop) {
-  auto fn = loop->getParentOfType<func::FuncOp>();
+  return readOnlyInRegion(view, loop.getRegion());
+}
+
+bool readOnlyInRegion(Value view, Region &region) {
+  auto fn = region.getParentOp()->getParentOfType<func::FuncOp>();
   auto arg = dyn_cast<BlockArgument>(view);
   auto signature = fn->getAttrOfType<StringAttr>("kir.abi");
   if (!signature || !arg || arg.getOwner() != &fn.front())
@@ -153,22 +157,29 @@ bool readOnlyInLoop(Value view, scf::ForOp loop) {
     return false;
   // Account for writes through a different view or effects with no known
   // location. A read-only ABI slot alone does not rule out aliases.
-  return !loop.getRegion().walk([&](Operation *op) {
-    if (op->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
-        isMemoryEffectFree(op))
-      return WalkResult::advance();
-    auto memory = dyn_cast<MemoryEffectOpInterface>(op);
-    if (!memory)
-      return WalkResult::interrupt();
-    SmallVector<MemoryEffects::EffectInstance> effects;
-    memory.getEffects(effects);
-    for (auto &effect : effects)
-      if (!isa<MemoryEffects::Read>(effect.getEffect()) &&
-          (!effect.getValue() ||
-           !orderedViewsDisjoint(fn, nullptr, view, effect.getValue())))
-        return WalkResult::interrupt();
-    return WalkResult::advance();
-  }).wasInterrupted();
+  return !region
+              .walk([&](Operation *op) {
+                if (op == region.front().getTerminator() &&
+                    op->getName().stripDialect() == "end" &&
+                    isa<kir::OwnerRegion>(region.getParentOp()))
+                  return WalkResult::advance();
+                if (op->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
+                    isMemoryEffectFree(op))
+                  return WalkResult::advance();
+                auto memory = dyn_cast<MemoryEffectOpInterface>(op);
+                if (!memory)
+                  return WalkResult::interrupt();
+                SmallVector<MemoryEffects::EffectInstance> effects;
+                memory.getEffects(effects);
+                for (auto &effect : effects)
+                  if (!isa<MemoryEffects::Read>(effect.getEffect()) &&
+                      (!effect.getValue() ||
+                       !orderedViewsDisjoint(fn, nullptr, view,
+                                             effect.getValue())))
+                    return WalkResult::interrupt();
+                return WalkResult::advance();
+              })
+              .wasInterrupted();
 }
 
 std::optional<PanelRead> panelRead(Operation &op, scf::ForOp loop,

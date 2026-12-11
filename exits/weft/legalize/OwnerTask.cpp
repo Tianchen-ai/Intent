@@ -775,6 +775,12 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
       b.getNamedAttr("empty_extent", b.getBoolAttr(emptyExtent))};
   if (guardValues) {
     auto slot = cast<BlockArgument>(lowerer.finiteView).getArgNumber();
+    for (auto &op : space.getRegion(0).front())
+      if (op.getName().getStringRef() == "cpu.all_finite")
+        if (auto limit = op.getAttr("magnitude_limit")) {
+          callAttrs.push_back(b.getNamedAttr("magnitude_limit", limit));
+          break;
+        }
     auto dims = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "cpu.shape");
     callAttrs.push_back(
         b.getNamedAttr("finite_slot", b.getI64IntegerAttr(slot)));

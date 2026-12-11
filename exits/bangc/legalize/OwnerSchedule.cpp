@@ -551,6 +551,7 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::SubnormalBf16ProductOp::getOperationName());
   illegal(dsa::NarrowBf16AccumulatorOp::getOperationName());
   illegal(dsa::FinitePanelOp::getOperationName());
+  illegal(dsa::PanelMagnitudeOp::getOperationName());
   PatternContribution vectorAtomic;
   vectorAtomic.name = "vector-atomic-add";
   vectorAtomic.at = "bangc@callable";
@@ -679,6 +680,9 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
             *converter, ctx, p, "exits/bangc::nram-transpose");
         patterns.add<ConvertPanelPrimitive<dsa::FinitePanelOp, FinitePanelOp>>(
             *converter, ctx, p, "exits/bangc::finite-panel");
+        patterns.add<
+            ConvertPanelPrimitive<dsa::PanelMagnitudeOp, PanelMagnitudeOp>>(
+            *converter, ctx, p, "exits/bangc::panel-magnitude");
         patterns.add<ConvertPanelPrimitive<dsa::NormalProductPanelOp, Bf16PanelGuardOp>>(
             *converter, ctx, p, "exits/bangc::bf16-panel-guard");
         patterns.add<ConvertPanelPrimitive<dsa::SubnormalBf16ProductOp, Bf16IeeeDotOp>>(

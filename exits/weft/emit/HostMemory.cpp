@@ -160,10 +160,25 @@ void addHostMemoryRules(TerminalPrinter &p) {
                  auto type = cHostScalarType(view.attrOfType<TypeAttr>("src_type").getValue());
                  auto bits = view.attrOfType<IntegerAttr>("exponent_mask").getInt();
                  std::string mask = "0x" + llvm::utohexstr(bits, true) + "u";
+                 std::string comparison = " == " + mask;
+                 if (auto limit =
+                         view.attrOfType<IntegerAttr>("magnitude_limit")) {
+                   auto width =
+                       cast<IntegerType>(
+                           view.attrOfType<TypeAttr>("src_type").getValue())
+                           .getWidth();
+                   mask = "0x" +
+                          llvm::utohexstr(
+                              APInt::getSignedMaxValue(width).getZExtValue(),
+                              true) +
+                          "u";
+                   comparison =
+                       " >= " + std::to_string(limit.getInt() + 1) + "u";
+                 }
                  auto flag = view.operand(0).str();
                  c.line(flag + " = " + flag + " | ((((const " + type + "*)(" +
                         view.operand(1).str() + "))[" + view.operand(2).str() +
-                        "] & " + mask + ") == " + mask + ");");
+                        "] & " + mask + ")" + comparison + ");");
                  return llvm::Error::success();
                });
 

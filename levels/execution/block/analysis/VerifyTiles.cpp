@@ -30,6 +30,11 @@ LogicalResult verifyCompanionStage(func::FuncOp stage, func::FuncOp main,
       main->hasAttr("block.split_dequant"))
     return success();
   auto layout = pre.getAttrOfType<DenseI64ArrayAttr>("block.column_fold");
+  if (name == "value_bounds" && mode == "value_bounds" &&
+      pre.hasAttr("block.value_bounds") &&
+      pre.getAttr("block.value_bounds") ==
+          consumer.getAttr("block.value_bounds"))
+    return success();
   if (name == "column_partials" && mode == "column_partials" && layout &&
       layout == consumer.getAttr("block.column_fold"))
     return success();
@@ -63,6 +68,11 @@ verifyTileProgram(func::FuncOp fn, const TargetProfile &profile,
         owners.getInt() != ownerCount(&sp, *facts) ||
         (fs && (fs.getInt() < 2 || !llvm::isPowerOf2_64(fs.getInt()))))
       return sp.emitError("invalid owner grid");
+  } else if (mode == "value_bounds") {
+    auto layout = sp.getAttrOfType<DenseI64ArrayAttr>("block.value_bounds");
+    if (!layout || layout.size() != 4 || layout[1] <= 0 || layout[2] <= 0 ||
+        layout[3] <= 0)
+      return sp.emitError("invalid bounded value reduction geometry");
   } else if (mode == "column_partials") {
     auto layout = sp.getAttrOfType<DenseI64ArrayAttr>("block.column_fold");
     if (!layout || layout.size() != 4 || layout[0] <= 0 || layout[1] <= 0 ||

@@ -31,7 +31,8 @@ def CpuOwnerChoice : OwnerChoice<Cpu_Dialect, CpuOwnerMode,
 class Inst<string mnemonic, list<Trait> traits = []>
     : Op<Cpu_Dialect, mnemonic, traits>;
 def CPU_AllFiniteOp : Inst<"all_finite"> {
-  let arguments = (ins Arg<AnyMemRef, "packed input", [MemRead]>:$view);
+  let arguments = (ins Arg<AnyMemRef, "packed input", [MemRead]>:$view,
+                       OptionalAttr<I64Attr>:$magnitude_limit);
   let results = (outs I1:$finite);
 }
 def CPU_LaneVectorOp : Inst<"lane_vector", [Pure]> {

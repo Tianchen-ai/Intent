@@ -201,20 +201,25 @@ void selectFiniteExtent(OpBuilder &b, Operation &call, Value nonfinite) {
 }
 
 void recordNonfinite(OpBuilder &b, Location loc, Value flag, Value source,
-                     Value index, FloatType element) {
+                     Value index, FloatType element, Attribute limit) {
   // IEEE infinities have all their exponent bits set and zero fraction.
   auto mask = APFloat::getInf(element.getFloatSemantics()).bitcastToAPInt();
   auto bits = IntegerType::get(b.getContext(), mask.getBitWidth(), IntegerType::Unsigned);
-  makeHostOp(b, loc, "host_elem_op", {flag, source, index}, {},
-             {b.getNamedAttr("op", b.getStringAttr("or_nonfinite")),
-              b.getNamedAttr("src_type", TypeAttr::get(bits)),
-              b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(mask.getBitWidth() / 8)),
-              b.getNamedAttr("exponent_mask", b.getI64IntegerAttr(mask.getZExtValue()))});
+  auto *check =
+      makeHostOp(b, loc, "host_elem_op", {flag, source, index}, {},
+                 {b.getNamedAttr("op", b.getStringAttr("or_nonfinite")),
+                  b.getNamedAttr("src_type", TypeAttr::get(bits)),
+                  b.getNamedAttr("elem_bytes",
+                                 b.getI64IntegerAttr(mask.getBitWidth() / 8)),
+                  b.getNamedAttr("exponent_mask",
+                                 b.getI64IntegerAttr(mask.getZExtValue()))});
+  if (limit)
+    check->setAttr("magnitude_limit", limit);
 }
 
 Value packHost(OpBuilder &b, Operation &team, Value hostSlotArg, const Panel &p,
                FloatType element, int64_t elements, ArrayRef<Value> cleanup,
-               Value nonfiniteVar) {
+               Value nonfiniteVar, Attribute limit) {
   auto loc = team.getLoc();
   MLIRContext *ctx = b.getContext();
   Type u16Ty = IntegerType::get(ctx, 16, IntegerType::Unsigned);
@@ -292,7 +297,8 @@ Value packHost(OpBuilder &b, Operation &team, Value hostSlotArg, const Panel &p,
                 b.getNamedAttr("src_type", TypeAttr::get(u16Ty))});
     // A zero weight still propagates NaN and infinity through the value dot.
     if (hasOrRed)
-      recordNonfinite(b, loc, nonfiniteVar, hostSlotArg, srcIdx, element);
+      recordNonfinite(b, loc, nonfiniteVar, hostSlotArg, srcIdx, element,
+                      limit);
   }
   return packedBuf;
 }
@@ -312,7 +318,8 @@ void scanInvocationValues(Operation &owners, Operation &call, Value source,
   auto &body = scan->getRegion(0).emplaceBlock();
   Value index = body.addArgument(b.getIndexType(), loc);
   b.setInsertionPointToStart(&body);
-  recordNonfinite(b, loc, nonfinite, source, index, element);
+  recordNonfinite(b, loc, nonfinite, source, index, element,
+                  call.getAttr("magnitude_limit"));
   makeHostOp(b, loc, "end");
   selectFiniteExtent(b, call, nonfinite);
 }
@@ -489,10 +496,12 @@ void lowerInvocationPanels(
     bool checkValues = guarded && guarded.getInt() == slot;
     Value hostSlotArg = findHostSlotBlockArg(*hostOwnerFn, unsigned(slot));
     Value packedBuf = packHost(
-        b, team, hostSlotArg, p, cast<FloatType>(cast<MemRefType>(arg.getType()).getElementType()),
+        b, team, hostSlotArg, p,
+        cast<FloatType>(cast<MemRefType>(arg.getType()).getElementType()),
         std::accumulate(dims.begin(), dims.end(), int64_t(1),
                         std::multiplies<>()),
-        cleanup, checkValues ? nonfiniteVar : Value{});
+        cleanup, checkValues ? nonfiniteVar : Value{},
+        call->getAttr("magnitude_limit"));
     call->setOperand(slot, packedBuf);
     cleanup.push_back(packedBuf);
   }

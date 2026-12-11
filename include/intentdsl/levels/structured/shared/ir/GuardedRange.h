@@ -2,6 +2,16 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 namespace intentdsl::shared {
+// Magnitude bound for a normalized weighted sum with nonnegative weights
+// no greater than one and at least one unit weight in a nonempty row.
+double normalizedValueLimit(mlir::FloatType weight, mlir::FloatType accumulator,
+                            mlir::FloatType output, int64_t count);
+// Positive IEEE encodings are ordered by magnitude, with all NaN encodings
+// above infinity. Round the cutoff down so the integer test cannot widen it.
+int64_t normalizedMagnitudeBits(mlir::FloatType value, int64_t count,
+                                mlir::FloatType output = {});
+mlir::FloatType narrowestPublication(mlir::Operation &owners,
+                                     mlir::FloatType value);
 struct OwnerGuardBound {
   mlir::Value value;
   bool inclusive = false;

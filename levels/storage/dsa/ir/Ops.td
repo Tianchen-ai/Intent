@@ -367,6 +367,9 @@ def MomentFieldOp : Inst<"moment_field",
 def FinitePanelOp : Inst<"finite_panel",
     (ins Arg<AnyMemRef, "", [MemRead]>:$input,
          Arg<AnyMemRef, "", [MemWrite]>:$scratch, I64:$elements), (outs I1:$valid)>;
+def PanelMagnitudeOp : Inst<"panel_magnitude",
+    (ins Arg<AnyMemRef,"",[MemRead]>:$input, Arg<AnyMemRef,"",[MemWrite]>:$bits,
+         Arg<AnyMemRef,"",[MemWrite]>:$work, I64:$elements), (outs I32:$magnitude)>;
 def NormalProductPanelOp : Inst<"normal_product_panel",
     (ins Arg<AnyMemRef, "", [MemRead]>:$input,
          Arg<AnyMemRef, "", [MemWrite]>:$magnitude_scratch,

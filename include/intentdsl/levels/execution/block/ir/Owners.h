@@ -6,6 +6,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 namespace intentdsl::block {
+bool readOnlyInRegion(mlir::Value view, mlir::Region &region);
 inline std::optional<int64_t>
 orderedArgDim(mlir::func::FuncOp fn, const CallFacts *facts, mlir::Value view,
               int64_t axis) {

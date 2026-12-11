@@ -245,6 +245,23 @@ struct ComputeTile : RewritePattern {
           emitLocalMap(t.b, *op, t.offset(dst.buffer, off), t.cI64(width),
                          true, operands, {}, scratch);
         });
+      } else if (s && s->boundedValues && isa<math::Exp2Op, math::ExpOp>(op) &&
+                 kir::hasFastMath(op, arith::FastMathFlags::afn)) {
+        auto emit = [&](Operation &exp) {
+          emitLocalMap(t.b, exp, dst.buffer, t.cI64(t.M * width), true, inputs,
+                       {}, scratch);
+        };
+        t.ifThenElse(
+            s->boundedValues, {}, [&] { emit(*op); },
+            [&] {
+              // Avoid the exphp approximation before a narrowing whose zero
+              // is observable by multiplication with an infinite value.
+              auto *exact = t.b.clone(*op);
+              kir::setFastMathFlags(exact, arith::FastMathFlags::none);
+              exact->setAttr("denormal-fp-math", t.b.getStringAttr("ieee"));
+              emit(*exact);
+              t.b.eraseOp(exact);
+            });
       } else
         emitLocalMap(t.b, *op, dst.buffer, t.cI64(t.M * width), true, inputs,
                        {}, scratch);

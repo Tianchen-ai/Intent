@@ -1,5 +1,6 @@
 #include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 using namespace mlir;
 namespace intentdsl::dsa {
@@ -64,6 +65,27 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     b.extent("guard_elements", 4096);
     b.privateBuffer("panel_work", f32, rows * span);
     b.privateBuffer("panel_padding", f32, rows * span);
+    // A core visits several query packets from the same value plane. Keep
+    // one magnitude per key strip, plus the source plane offset, across
+    // packets.
+    llvm::DenseSet<unsigned> planned;
+    s.walk([&](Operation *op) {
+      if (!op->hasAttr("dsa.weight_partner"))
+        return;
+      auto view = cast<BlockArgument>(op->getOperand(0));
+      auto slot = view.getArgNumber();
+      if (!planned.insert(slot).second ||
+          !block::readOnlyInRegion(view, s.getRegion(0)))
+        return;
+      auto dims = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.shape");
+      int64_t blocks = llvm::divideCeil(dims[dims.size() - 2], span);
+      // Bound the private cache working set; larger planes stream panels.
+      if (blocks > 1024)
+        return;
+      b.privateBuffer("value_bounds_" + std::to_string(slot), b.getI32Type(),
+                      blocks);
+      b.privateBuffer("value_plane_" + std::to_string(slot), b.getI64Type(), 1);
+    });
     b.privateBuffer("panel_reduction", f32, std::max<int64_t>(rows, 64));
     if (s.hasAttr("dsa.strip_indices"))
       b.privateBuffer("panel_iota", f32, rows * span);

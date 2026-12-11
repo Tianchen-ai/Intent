@@ -568,8 +568,9 @@ TerminalPrinter cutilePrinter() {
   intentdsl::kir::registerElementwisePrinter(p, intentdsl::kir::MathTarget::CuTile);
 
   p.forbidCodeStringAttrs = true;
-  p.allowEnumStringAttr("ct_src.tile_program", "calling_convention",
-                        {"matrix", "owners", "column_partials"});
+  p.allowEnumStringAttr(
+      "ct_src.tile_program", "calling_convention",
+      {"matrix", "owners", "column_partials", "value_bounds"});
   p.allowEnumStringAttr("ct_src.tile_reduce", "algebra", {"sum", "max", "min"});
   for (StringRef op : {"ct_src.tile_atomic_fetch_add",
                        "ct_src.tile_atomic_xchg"}) {

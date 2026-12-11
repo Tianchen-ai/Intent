@@ -137,7 +137,13 @@ void addOrderedRules(TerminalPrinter &p) {
                       number("columns") + "; ++i) {");
                c.line("    " + word + " bits;");
                c.line("    __builtin_memcpy(&bits,(const char*)vp+i*sizeof(bits),sizeof(bits));");
-               c.line("    nonfinite |= (bits & " + mask + ") == " + mask + ";");
+               if (auto limit = view.attrOfType<IntegerAttr>("magnitude_limit"))
+                 c.line("    nonfinite |= (bits & " +
+                        std::string(half ? "0x7fffu" : "0x7fffffffu") +
+                        ") >= " + std::to_string(limit.getInt() + 1) + "u;");
+               else
+                 c.line("    nonfinite |= (bits & " + mask + ") == " + mask +
+                        ";");
                c.line("}");
                return llvm::Error::success();
              });
@@ -163,10 +169,15 @@ void addOrderedRules(TerminalPrinter &p) {
                c.line(std::string("#pragma omp parallel for num_threads(workers) schedule(static) if(workers>1)") +
                       (check ? " reduction(|:nonfinite)" : ""));
                c.line("for(int64_t r=0;r<" + rows + ";r+=" + plane + ")");
+               auto limit = view.attrOfType<IntegerAttr>("magnitude_limit");
                c.line(std::string(check ? "    nonfinite |= " : "    ") +
-                      "intent_pack_bf16_rows((const uint16_t*)a" +
-                      number("slot") + "+r*" + cols + ",vp+" + offset + "*" +
-                      cols + "," + plane + "," + cols + "," + cols + ");");
+                      (limit ? "intent_pack_bf16_rows_bounded"
+                             : "intent_pack_bf16_rows") +
+                      "((const uint16_t*)a" + number("slot") + "+r*" + cols +
+                      ",vp+" + offset + "*" + cols + "," + plane + "," + cols +
+                      "," + cols +
+                      (limit ? "," + std::to_string(limit.getInt() + 1) : "") +
+                      ");");
                return llvm::Error::success();
              });
   rules[MojoTransposeWeights::getOperationName().str()] =
@@ -249,6 +260,9 @@ void addOrderedRules(TerminalPrinter &p) {
           }
           if (pv)
             c.line("extern int32_t intent_pack_bf16_rows(const uint16_t*,uint16_t*,int64_t,int64_t,int64_t);");
+          if (checkFinite && pv)
+            c.line("extern int32_t intent_pack_bf16_rows_bounded(const "
+                   "uint16_t*,uint16_t*,int64_t,int64_t,int64_t,uint16_t);");
           if (auto aKinds = view.attrOfType<ArrayAttr>("atomic_kinds")) {
             auto aOrds = view.attrOfType<ArrayAttr>("atomic_orderings");
             for (size_t i = 0; i < aKinds.size(); ++i) {

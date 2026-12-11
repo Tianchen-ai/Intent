@@ -4,6 +4,7 @@
 #include "OwnerPredication.h"
 #include "GroupReads.h"
 #include "StripContraction.h"
+#include "ValueBounds.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
 #include "compilerinfra/Assembly.h"
 #include "mlir/Pass/Pass.h"
@@ -42,15 +43,23 @@ LogicalResult simplifyProjectedOwner(Operation *program) {
   return success();
 }
 
-LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
+LogicalResult expandOwnerVersion(func::FuncOp fn, StringRef unit,
                                  OwnerAccess access,
-                                 const compilerinfra::TargetProfile &profile) {
+                                 const compilerinfra::TargetProfile &profile,
+                                 const ValueBounds *bounds, bool literal) {
   auto &root = fn.front().front();
   if (intentdsl::kir::orderedOwners(fn)) {
     if (root.hasAttr("block.column_fold")) {
       expandColumnFold(fn, root, unit);
       root.erase();
     } else {
+      if (literal)
+        root.walk([](Operation *op) {
+          if (op->hasAttr("block.masked_dot_update"))
+            op->setAttr("block.literal_product",
+                        UnitAttr::get(op->getContext()));
+          op->removeAttr("block.online_normalization");
+        });
       clampGuardedOwnerRanges(root);
       const OwnerMachine fallback{1, 0};
       const auto *target = profile.services.get<OwnerMachine>();
@@ -73,7 +82,12 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
       tiles.groupedPanelReads = group;
       // Instruction selection consumes the candidate on the source space.
       tiles.program->removeAttr("block.mapped_panel");
-      if (failed(tiles.build())) return failure();
+      auto projected = bounds ? valueBounds(fn, root) : std::nullopt;
+      if (bounds && !projected)
+        return root.emitError(
+            "lost bounded contraction before tile projection");
+      if (failed(tiles.build(projected ? &*projected : nullptr, literal)))
+        return failure();
       bool projectedRows = root.hasAttr("block.row_projection");
       root.erase();
       if (projectedRows) {
@@ -86,6 +100,37 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
       optimizeStripContractions(tiles);
     }
   }
+  return success();
+}
+
+LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
+                                 OwnerAccess access,
+                                 const compilerinfra::TargetProfile &profile) {
+  if (!kir::orderedOwners(fn))
+    return success();
+  auto &space = fn.front().front();
+  if (!needsValueBounds(space))
+    return expandOwnerVersion(fn, unit, access, profile, nullptr, false);
+  auto plan = valueBounds(fn, space);
+  if (!plan || plan->limit < 0 ||
+      !readOnlyInRegion(fn.getArgument(plan->slot), space.getRegion(0)))
+    return expandOwnerVersion(fn, unit, access, profile, nullptr, true);
+  materializeValueBounds(fn, unit, *plan);
+  auto literal = fn.clone();
+  literal.setName((fn.getName() + "_literal").str());
+  OpBuilder(fn).insert(literal);
+  if (failed(
+          expandOwnerVersion(literal, unit, access, profile, &*plan, true)) ||
+      failed(expandOwnerVersion(fn, unit, access, profile, &*plan, false)))
+    return failure();
+  auto &body = fn.front().front().getRegion(0).front();
+  auto &fallback = literal.front().front().getRegion(0).front();
+  IRMapping args;
+  args.map(literal.getArguments(), fn.getArguments());
+  OpBuilder b(body.getTerminator());
+  for (auto &op : fallback.without_terminator())
+    b.clone(op, args);
+  literal.erase();
   return success();
 }
 

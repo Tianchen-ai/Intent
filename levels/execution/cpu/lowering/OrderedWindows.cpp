@@ -207,7 +207,11 @@ void materializeGuardedReplayRange(Operation &space, const OrderedDotPanel &scor
   OpBuilder b(peak);
   Location loc = peak.getLoc();
   Value v = value.read->getOperand(0);
-  Value finite = b.create<AllFiniteOp>(loc, b.getI1Type(), v);
+  auto elem = mlir::cast<FloatType>(score.element);
+  int64_t limitBits = shared::normalizedMagnitudeBits(
+      elem, score.tokens, shared::narrowestPublication(space, elem));
+  Value finite = b.create<AllFiniteOp>(loc, b.getI1Type(), v,
+                                       b.getI64IntegerAttr(limitBits));
   finite.getDefiningOp()->setAttr("cpu.owner_common", b.getUnitAttr());
   auto group = b.create<scf::ExecuteRegionOp>(
       loc, TypeRange{b.getIndexType(), b.getIndexType()});
@@ -261,7 +265,19 @@ void materializeGuardedReplayRange(Operation &space, const OrderedDotPanel &scor
                 coords.append({token, column});
                 Value raw = inner.create<vector::TransferReadOp>(
                     at, vec, v, coords, padding, ArrayRef<bool>{true});
-                Value bad = shared::nonfiniteIncrement(inner, at, raw, flags);
+                Value magnitude = inner.create<math::AbsFOp>(at, raw);
+                APFloat limit(elem.getFloatSemantics(),
+                              APInt(elem.getWidth(), limitBits));
+                if (limitBits < 0)
+                  limit = APFloat::getInf(elem.getFloatSemantics(), true);
+                Value bound = inner.create<arith::ConstantOp>(
+                    at, DenseElementsAttr::get(
+                            vec, inner.getFloatAttr(elem, limit)));
+                Value ok = inner.create<arith::CmpFOp>(
+                    at, arith::CmpFPredicate::OLE, magnitude, bound);
+                Value ones = inner.create<arith::ConstantOp>(
+                    at, DenseElementsAttr::get(flags, inner.getBoolAttr(true)));
+                Value bad = inner.create<arith::XOrIOp>(at, ok, ones);
                 inner.create<scf::YieldOp>(at,
                     inner.create<arith::OrIOp>(at, bad, old.front()).getResult());
               });
