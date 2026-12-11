@@ -35,6 +35,7 @@ jobs:
     env:
       TARGET: ${{ matrix.label }}
       INFRA_SHA: ${{ needs.candidate.outputs.infra }}
+      WEFT_SHA: ${{ needs.candidate.outputs.weft }}
     steps:
       # Shell checkout also works on native riscv64, without a bundled Node runtime.
       - name: Check out sources
@@ -43,7 +44,8 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           root=$(mktemp -d "$RUNNER_TEMP/hardware.XXXXXXXX")
-          echo "CI_ROOT=$root" >> "$GITHUB_ENV"
+          echo "CI_JOB_ROOT=$root" >> "$GITHUB_ENV"
+          echo "CI_ROOT=${XDG_CACHE_HOME:-$HOME/.cache}/intent-hardware" >> "$GITHUB_ENV"
           cd "$root"
           git init -q Intent
           git -C Intent fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
@@ -51,11 +53,16 @@ jobs:
           git init -q compilerinfra
           git -C compilerinfra fetch -q --depth=1 https://github.com/Tianchen-ai/compilerinfra.git "$INFRA_SHA"
           git -C compilerinfra checkout -q --detach FETCH_HEAD
+          if [[ "$TARGET" == x86 || "$TARGET" == rvv ]]; then
+            git init -q triton-weft
+            git -C triton-weft fetch -q --depth=1 https://github.com/Tianchen-ai/triton-weft.git "$WEFT_SHA"
+            git -C triton-weft checkout -q --detach FETCH_HEAD
+          fi
       - name: Install the native compiler and test the target
         shell: bash
         run: |
           set -euo pipefail
-          cd "$CI_ROOT"
+          cd "$CI_JOB_ROOT"
           case "$TARGET" in
             gpu) base=${CI_GPU_PYTHON:-python3} ;;
             x86) base=${CI_X86_PYTHON:-python3} ;;
@@ -66,19 +73,22 @@ jobs:
           site_dir=$(venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
           "$base" -c 'import site; print("import site; " + "; ".join("site.addsitedir(%r)" % p for p in site.getsitepackages()))' > "$site_dir/device-sdk.pth"
           . venv/bin/activate
+          if [[ "$TARGET" == x86 || "$TARGET" == rvv ]]; then
+            bash Intent/.github/scripts/install-weft.sh "$PWD/triton-weft"
+          fi
           python -m pip install ./compilerinfra/python pytest pytest-xdist
           if [[ "$TARGET" == x86 || "$TARGET" == gpu ]]; then
             python -m pip install ./compilerinfra/bench
           fi
           cmake -S compilerinfra -B sdk-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCOMPILERINFRA_LINK_MLIR_DYLIB=OFF -DBUILD_TESTING=OFF \
-            -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$CI_ROOT/sdk"
+            -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$CI_JOB_ROOT/sdk"
           cmake --build sdk-build --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
           cmake --install sdk-build
-          export CMAKE_PREFIX_PATH="$CI_ROOT/sdk${ONEDNN_ROOT:+:$ONEDNN_ROOT}${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+          export CMAKE_PREFIX_PATH="$CI_JOB_ROOT/sdk${ONEDNN_ROOT:+:$ONEDNN_ROOT}${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
           python -m pip install ./Intent
           unset INTENTDSL_LIBRARY
-          export INTENT_ROOT="$CI_ROOT/Intent"
+          export INTENT_ROOT="$CI_JOB_ROOT/Intent"
           INTENTDSL_LIBRARY=$(python -c 'import intentdsl; print(intentdsl.library_path().resolve(strict=True))')
           export INTENTDSL_LIBRARY
           cd Intent
@@ -91,7 +101,7 @@ jobs:
           esac
           python -m pytest "${tests[@]}"
       - name: Release build space
-        if: always() && env.CI_ROOT != ''
+        if: always() && env.CI_JOB_ROOT != ''
         shell: bash
         run: |
-          case "$CI_ROOT" in "$RUNNER_TEMP"/hardware.*) rm -rf -- "$CI_ROOT" ;; *) exit 1 ;; esac
+          case "$CI_JOB_ROOT" in "$RUNNER_TEMP"/hardware.*) rm -rf -- "$CI_JOB_ROOT" ;; *) exit 1 ;; esac

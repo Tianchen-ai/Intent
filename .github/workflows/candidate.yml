@@ -11,6 +11,8 @@ on:
     outputs:
       infra:
         value: ${{ jobs.resolve.outputs.infra }}
+      weft:
+        value: ${{ jobs.resolve.outputs.weft }}
       intent:
         value: ${{ jobs.resolve.outputs.intent }}
       stamp:
@@ -25,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       infra: ${{ steps.refs.outputs.infra }}
+      weft: ${{ steps.refs.outputs.weft }}
       intent: ${{ steps.refs.outputs.intent }}
       stamp: ${{ steps.refs.outputs.stamp }}
       run: ${{ steps.refs.outputs.run }}
@@ -50,7 +53,9 @@ jobs:
             }
             const infra = await dependency('compilerinfra');
             const intent = repo.repo.toLowerCase() === 'intent' ? context.sha : await dependency('Intent');
-            const stamp = infra + '/' + intent;
+            const weft = await dependency('triton-weft');
+            const stamp = [infra, weft, intent].join('/');
+            core.setOutput('weft', weft);
             core.setOutput('infra', infra);
             core.setOutput('intent', intent);
             core.setOutput('stamp', stamp);
