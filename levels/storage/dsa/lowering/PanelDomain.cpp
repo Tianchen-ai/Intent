@@ -9,6 +9,8 @@ Value PanelTiling::prefixLimit(Strip &s, Value stop) {
   auto it = finiteSuffix.find(s.tiles);
   if (it == finiteSuffix.end())
     return cut;
+  if (denseBounds)
+    return stop;
   Value finite = cI1(true);
   for (auto &foot : it->second) {
     Value safe;
@@ -156,7 +158,9 @@ void PanelTiling::geometry(Strip &s) {
   s.count = min(cI64(S), sub(uniformBounds ? s.upper : limit, s.start));
   if (auto it = weightPartners.find(s.tiles); it != weightPartners.end()) {
     for (auto &foot : it->second) {
-      Value bounded = boundedBlock(foot, s.start, add(s.start, s.count));
+      Value bounded = denseBounds
+                          ? cI1(false)
+                          : boundedBlock(foot, s.start, add(s.start, s.count));
       s.boundedValues =
           s.boundedValues
               ? Value(b.create<arith::AndIOp>(loc, s.boundedValues, bounded))

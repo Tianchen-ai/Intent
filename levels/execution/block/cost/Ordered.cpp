@@ -8,6 +8,7 @@
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
 #include "intentdsl/levels/structured/shared/analysis/ReorderableReduction.h"
+#include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
@@ -704,6 +705,38 @@ void orderedCost(Unit &u) {
                                             .value_or(*rate) +
                            spillBytes / *rate;
           auto *matrix = ctx.target.services.get<intentdsl::block::MatrixTarget>();
+          // Two independent owner CTAs let a dependent bounds load overlap
+          // another CTA's matrix issue. With a short grid the cost of an
+          // unoccupied issue slot is visible for the duration of its panel.
+          if (e.timeNs && launch && isMatrixFold && caps && caps->panelBytes &&
+              matrix &&
+              op->getParentOfType<mlir::func::FuncOp>()
+                      ->getAttrOfType<mlir::StringAttr>("kir.normalization") ==
+                  "online-eligible") {
+            bool masked = false;
+            for (auto loop : reassociateLoops) {
+              auto range = intentdsl::shared::guardedOwnerRange(loop);
+              masked |= bool(range.upper.value);
+            }
+            if (masked) {
+              double sms = std::max<int64_t>(1, f->participants);
+              double m = std::max<int64_t>(16, w), k = span.getInt();
+              double staging = 2. * (m + 2. * k) * lanes + 8. * m * k;
+              double slots =
+                  std::clamp(std::floor(caps->panelBytes / staging), 1., 2.);
+              double overlap = std::min(slots, blocks / sms);
+              // Limit scheduling bubbles to the fill/drain waves. A long
+              // grid has many independent batches available to the device.
+              double exposed = std::max(0., 2. - overlap) / waves;
+              if (auto bw =
+                      intentdsl::quantity(ctx, "read_1_shared_bw", "B/ns")) {
+                double fill = 2. * sms * staging / *bw;
+                *e.timeNs += exposed * fill;
+                e.terms["bounds_panel_fill_ns"] = {exposed * fill, "ns"};
+                e.terms["bounds_panel_residency"] = {overlap, "count"};
+              }
+            }
+          }
           if (e.timeNs && isMatrixFold && matrix && matrix->simtFoldFmas > 0 &&
               op->getParentOfType<mlir::func::FuncOp>()->getAttrOfType<mlir::StringAttr>("kir.matmul_precision") != "high") {
             bool simt = false;

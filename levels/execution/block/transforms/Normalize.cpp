@@ -1,4 +1,5 @@
 #include "IndexedCarries.h"
+#include "ValueBounds.h"
 #include "StripProjection.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
@@ -102,5 +103,19 @@ void registerRowTransforms(compilerinfra::Unit &u) {
     }
     return success();
   }, {});
+  add("place-value-bounds", "block@normalized",
+      [](func::FuncOp fn, const compilerinfra::TargetProfile &p) {
+        if (intentdsl::kir::orderedOwners(fn)) {
+          auto &space = fn.front().front();
+          if (intentdsl::block::needsValueBounds(space))
+            if (auto plan = intentdsl::block::valueBounds(fn, space);
+                plan && plan->limit >= 0 &&
+                intentdsl::block::readOnlyInRegion(fn.getArgument(plan->slot),
+                                                   space.getRegion(0)))
+              intentdsl::block::chooseValueBounds(space, *plan, p);
+        }
+        return success();
+      },
+      {u.qualify("online-reduction")});
 }
 } // namespace CI_UNIT_NAMESPACE

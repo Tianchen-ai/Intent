@@ -1,4 +1,5 @@
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Matchers.h"
 namespace intentdsl::dsa {
@@ -63,6 +64,11 @@ LogicalResult scheduleOwners(func::FuncOp fn,
   if (!field(space, "dsa.owner_launch",
              b.getDenseI64ArrayAttr({owners, launchTile})))
     return space.emitError("owner launch does not cover the selected tile");
+  if (transfers == OwnerSupplyMode::PanelFold &&
+      !field(space, "dsa.value_bounds_cost",
+             panelBoundsCost(fn, profile, owners, launchTile)))
+    return space.emitError(
+        "value bound placement disagrees with panel geometry");
   IntegerAttr span;
   auto machine = profile.services.get<LocalSupply>();
   if (transfers == OwnerSupplyMode::Direct && !pt && !space.hasAttr("dsa.key_group") &&

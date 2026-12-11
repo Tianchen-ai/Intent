@@ -7,6 +7,9 @@
 
 namespace intentdsl::dsa {
 mlir::MemRefType panelPlacement(mlir::Value);
+mlir::DictionaryAttr panelBoundsCost(mlir::func::FuncOp,
+                                     const compilerinfra::TargetProfile &,
+                                     int64_t owners, int64_t packet);
 void emitPanelReduction(mlir::OpBuilder &, mlir::Operation &combiner,
                         mlir::Value output, mlir::Value scratch, mlir::Value input,
                         mlir::Value rows, mlir::Value pitch, mlir::Value live,

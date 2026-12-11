@@ -6,7 +6,7 @@ compilerinfra_unit(SOURCES decisions/PanelCapacity.cpp lowering/OwnerBindings.cp
           lowering/ResidentStrips.cpp lowering/IndexedUpdates.cpp lowering/IndexedRowLoops.cpp
           lowering/ScalarReadStrips.cpp
           lowering/OrderedSelection.cpp lowering/SegmentedProducts.cpp
-          lowering/PanelNormalization.cpp
+          lowering/PanelNormalization.cpp cost/PanelBounds.cpp
           lowering/FragmentSchedule.cpp lowering/StreamMaterialization.cpp
           lowering/MatrixSchedule.cpp lowering/CooperativeMatrix.cpp
           lowering/WindowMatrix.cpp lowering/Mxfp4Matrix.cpp

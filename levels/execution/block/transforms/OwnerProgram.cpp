@@ -10,6 +10,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/Transforms/CSE.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 namespace intentdsl::block {
@@ -79,6 +80,11 @@ LogicalResult expandOwnerVersion(func::FuncOp fn, StringRef unit,
         prepareOwnerLoops(root, machine, group);
       }
       OwnerTiles tiles(fn, root, unit, access);
+      bool retainDenseScores = root.hasAttr("block.retain_dense_scores");
+      for (auto name :
+           {"block.value_bounds_placement", "block.value_bounds_cost",
+            "block.guard_panel_rows", "block.retain_dense_scores"})
+        tiles.program->removeAttr(name);
       tiles.groupedPanelReads = group;
       // Instruction selection consumes the candidate on the source space.
       tiles.program->removeAttr("block.mapped_panel");
@@ -86,6 +92,13 @@ LogicalResult expandOwnerVersion(func::FuncOp fn, StringRef unit,
       if (bounds && !projected)
         return root.emitError(
             "lost bounded contraction before tile projection");
+      if (projected) {
+        projected->placement = bounds->placement;
+        projected->suffixOwner = bounds->suffixOwner;
+        projected->traversal = bounds->traversal;
+        projected->commonDispatch = bounds->commonDispatch;
+        projected->keysPerBlock = bounds->keysPerBlock;
+      }
       if (failed(tiles.build(projected ? &*projected : nullptr, literal)))
         return failure();
       bool projectedRows = root.hasAttr("block.row_projection");
@@ -98,6 +111,26 @@ LogicalResult expandOwnerVersion(func::FuncOp fn, StringRef unit,
       if (failed(fuseOnlineOwnerStrips(*tiles.program)))
         return failure();
       optimizeStripContractions(tiles);
+      if (retainDenseScores) {
+        SmallVector<scf::ForOp> panels;
+        tiles.program->walk([&](scf::ForOp loop) {
+          if (loop->hasAttr("block.contribution_width"))
+            panels.push_back(loop);
+        });
+        for (auto loop : panels) {
+          auto lo = getConstantIntValue(loop.getLowerBound());
+          auto hi = getConstantIntValue(loop.getUpperBound());
+          auto step = getConstantIntValue(loop.getStep());
+          if (lo && hi && step && *step > 0 && *hi > *lo) {
+            auto count = llvm::divideCeil(*hi - *lo, *step);
+            if (count <= machine.fullUnrollTrips &&
+                failed(loopUnrollByFactor(loop, count)))
+              return failure();
+          }
+        }
+        if (failed(simplifyProjectedOwner(tiles.program)))
+          return failure();
+      }
     }
   }
   return success();
@@ -117,7 +150,25 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
   if (!plan || plan->limit < 0 ||
       !readOnlyInRegion(fn.getArgument(plan->slot), space.getRegion(0)))
     return expandOwnerVersion(fn, unit, access, profile, nullptr, true);
-  materializeValueBounds(fn, unit, *plan);
+  auto placement =
+      space.getAttrOfType<StringAttr>("block.value_bounds_placement");
+  if (placement == "dense")
+    return expandOwnerVersion(fn, unit, access, profile, nullptr, true);
+  if (placement == "prologue") {
+    plan->placement = BoundsPlacement::Prologue;
+    plan->keysPerBlock =
+        space.getAttrOfType<IntegerAttr>("block.guard_panel_rows").getInt();
+  }
+  if (plan->placement == BoundsPlacement::Shared)
+    materializeValueBounds(fn, unit, *plan);
+  // Assign the same owners to both arms before specializing their loops.
+  // Cheap uniform branches can load a shared summary at each use, keeping
+  // its predicate out of the matrix loop's live range. A CTA-local summary
+  // or a target with costly uniform branches uses a single dispatch.
+  plan->commonDispatch = plan->placement == BoundsPlacement::Prologue ||
+                         access.uniformBranch.control != 0;
+  if (plan->commonDispatch)
+    plan->traversal = ownerPanelTraversal(space);
   auto literal = fn.clone();
   literal.setName((fn.getName() + "_literal").str());
   OpBuilder(fn).insert(literal);
@@ -130,6 +181,17 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
   IRMapping args;
   args.map(literal.getArguments(), fn.getArguments());
   OpBuilder b(body.getTerminator());
+  if (plan->commonDispatch) {
+    auto branches = body.getOps<scf::IfOp>();
+    auto version = llvm::find_if(branches, [](scf::IfOp op) {
+      return op->hasAttr("block.value_guard");
+    });
+    if (version == branches.end())
+      return fn.emitError("missing guarded owner dispatch");
+    scf::IfOp branch = *version;
+    branch->removeAttr("block.value_guard");
+    b.setInsertionPoint(branch.elseYield());
+  }
   for (auto &op : fallback.without_terminator())
     b.clone(op, args);
   literal.erase();

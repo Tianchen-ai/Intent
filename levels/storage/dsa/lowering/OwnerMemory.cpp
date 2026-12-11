@@ -69,8 +69,10 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     // one magnitude per key strip, plus the source plane offset, across
     // packets.
     llvm::DenseSet<unsigned> planned;
+    auto costs = s.getAttrOfType<DictionaryAttr>("dsa.value_bounds_cost");
     s.walk([&](Operation *op) {
-      if (!op->hasAttr("dsa.weight_partner"))
+      if (!op->hasAttr("dsa.weight_partner") ||
+          (costs && costs.getAs<StringAttr>("selected") != "plane"))
         return;
       auto view = cast<BlockArgument>(op->getOperand(0));
       auto slot = view.getArgNumber();

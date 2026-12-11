@@ -28,6 +28,11 @@ LogicalResult PanelTiling::run() {
       b.create<ParticipantRangeOp>(loc, b.getI64Type(), b.getI64Type(),
                                    b.getI64Type(), span && span.getInt() > 0);
   constantAnchor = participant;
+  auto costs = space.getAttrOfType<DictionaryAttr>("dsa.value_bounds_cost");
+  if (costs) {
+    schedule->setAttr("dsa.value_bounds_cost", costs);
+    denseBounds = costs.getAs<StringAttr>("selected") == "dense";
+  }
   storage = allocate("members");
   filter = allocate("filter");
   auto scratch = space.getAttrOfType<DenseI64ArrayAttr>("dsa.panel_scratch");
@@ -91,6 +96,32 @@ LogicalResult PanelTiling::run() {
   Operation *anchor = nullptr;
   forLoop(participant.getId(), participant.getLimit(), participant.getStride(),
           [&](Value job) {
+            if (costs && costs.getAs<StringAttr>("selected") == "plane") {
+              int64_t lanes =
+                  costs.getAs<IntegerAttr>("interleaved_planes").getInt();
+              int64_t packets =
+                  costs.getAs<IntegerAttr>("packets_per_plane").getInt();
+              if (lanes > 1 && packets > 1) {
+                auto rank = b.create<arith::DivSIOp>(loc, job, cI64(lanes));
+                Value tile = b.create<arith::RemSIOp>(loc, rank, cI64(packets));
+                if (auto alternate =
+                        costs.getAs<IntegerAttr>("alternate_row_packets")) {
+                  Value rows = cI64(alternate.getInt());
+                  Value head = b.create<arith::DivSIOp>(loc, tile, rows);
+                  Value odd = b.create<arith::AndIOp>(loc, head, cI64(1));
+                  Value row = b.create<arith::RemSIOp>(loc, tile, rows);
+                  Value reverse = sub(sub(rows, cI64(1)), row);
+                  Value index = b.create<arith::SelectOp>(loc, lt(cI64(0), odd),
+                                                          reverse, row);
+                  tile = add(mul(head, rows), index);
+                }
+                auto lane = b.create<arith::RemSIOp>(loc, job, cI64(lanes));
+                auto group = b.create<arith::DivSIOp>(loc, rank, cI64(packets));
+                job =
+                    add(mul(add(mul(group, cI64(lanes)), lane), cI64(packets)),
+                        tile);
+              }
+            }
             forLoop(cI64(0), cI64(launch[1]), cI64(M), [&](Value part) {
               auto first = add(mul(job, cI64(launch[1])), part);
               auto valid = ifThen(lt(first, cI64(launch[0])), [&] {

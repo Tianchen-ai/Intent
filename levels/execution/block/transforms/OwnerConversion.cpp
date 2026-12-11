@@ -641,7 +641,8 @@ LogicalResult analyzeStripInputs(OwnerConversion &c) {
         return WalkResult::interrupt();
       }
       c.panelFolds.try_emplace(loop, std::move(*fold));
-      c.panelRanges.try_emplace(loop, guardedOwnerRange(loop));
+      if (!t.space.hasAttr("block.retain_dense_scores"))
+        c.panelRanges.try_emplace(loop, guardedOwnerRange(loop));
       if (t.pairOwner)
         loop.walk([&](Operation *site) {
           for (Value value : site->getResults())

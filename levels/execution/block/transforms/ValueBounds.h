@@ -2,16 +2,27 @@
 #include "OwnerTiles.h"
 
 namespace intentdsl::block {
+enum class BoundsPlacement { Dense, Prologue, Shared };
 struct ValueBounds {
   unsigned slot;
   SmallVector<int64_t> shape;
   SmallVector<Value> prefix;
   int64_t groups, blocks, keysPerBlock;
   float limit;
+  BoundsPlacement placement = BoundsPlacement::Shared;
+  // If the only omitted products are beyond a causal upper bound, the
+  // checked suffix starts at this owner coordinate. Rescaling requires V
+  // in the active panels too and therefore leaves this unset.
+  std::optional<unsigned> suffixOwner;
+  int traversal = 0;
+  bool commonDispatch = false;
 };
+int ownerPanelTraversal(Operation &space);
 
 std::optional<ValueBounds> valueBounds(func::FuncOp fn, Operation &space);
 bool needsValueBounds(Operation &space);
+void chooseValueBounds(Operation &space, ValueBounds &bounds,
+                       const compilerinfra::TargetProfile &profile);
 void materializeValueBounds(func::FuncOp fn, StringRef unit,
                             const ValueBounds &bounds, bool flattenRows = false);
 void prepareIndirectValueBounds(func::FuncOp fn, Operation &space, StringRef unit);

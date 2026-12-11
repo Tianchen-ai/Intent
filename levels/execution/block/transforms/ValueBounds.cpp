@@ -70,6 +70,8 @@ std::optional<ValueBounds> valueBounds(func::FuncOp fn, Operation &space) {
     if (!product)
       return WalkResult::interrupt();
     auto read = product->values.getDefiningOp<kir::OwnerSlice>();
+    if (!read)
+      return WalkResult::interrupt();
     auto arg = dyn_cast<BlockArgument>(read.getOwnerView());
     if (!arg || arg.getOwner() != &fn.front())
       return WalkResult::interrupt();
@@ -88,11 +90,22 @@ std::optional<ValueBounds> valueBounds(func::FuncOp fn, Operation &space) {
     if (span && shape[shape.size() - 2] <= span.getInt())
       return WalkResult::interrupt();
     auto prefix = indices.drop_back();
-    if (bounds)
+    std::optional<unsigned> suffixOwner;
+    auto range = guardedOwnerRange(loop);
+    if (!loop->hasAttr("block.online_normalization") && !range.lower.value &&
+        range.upper.inclusive) {
+      auto owner = dyn_cast_if_present<BlockArgument>(range.upper.value);
+      if (owner && owner.getOwner() == &space.getRegion(0).front())
+        suffixOwner = owner.getArgNumber();
+    }
+    if (bounds) {
+      if (bounds->suffixOwner != suffixOwner)
+        bounds->suffixOwner.reset();
       return bounds->slot == arg.getArgNumber() &&
                      llvm::equal(bounds->prefix, prefix)
                  ? WalkResult::advance()
                  : WalkResult::interrupt();
+    }
     auto type =
         dyn_cast<FloatType>(getElementTypeOrSelf(product->values.getType()));
     if (!type || (!type.isBF16() && !type.isF16() && !type.isF32()))
@@ -116,6 +129,7 @@ std::optional<ValueBounds> valueBounds(func::FuncOp fn, Operation &space) {
         arg.getArgNumber(), llvm::to_vector(shape.asArrayRef()),
         llvm::to_vector(prefix), groups, blocks, rows,
         std::nextafter(float(limit), -std::numeric_limits<float>::infinity())});
+    bounds->suffixOwner = suffixOwner;
     return WalkResult::advance();
   });
   return walk.wasInterrupted() ? std::nullopt : bounds;
@@ -279,6 +293,30 @@ Value readValueBounds(OwnerTiles &t, const ValueBounds &v,
   }
   auto ws = t.fn.getArgument(t.fn.getNumArguments() - 1);
   auto read = [&](Value g) -> Value {
+    if (v.placement == BoundsPlacement::Prologue) {
+      int64_t keys = v.shape[v.shape.size() - 2];
+      Value first = t.integer(0);
+      if (v.suffixOwner) {
+        Value owner = coordinates[*v.suffixOwner];
+        if (isa<RankedTensorType>(owner.getType()))
+          owner = t.reduce(owner, "min", 0);
+        first = b.create<arith::DivUIOp>(
+            loc, b.create<arith::AddIOp>(loc, owner, t.integer(1)),
+            t.integer(v.keysPerBlock));
+      }
+      auto loop = b.create<scf::ForOp>(
+          loc, first, t.integer(llvm::divideCeil(keys, v.keysPerBlock)),
+          t.integer(1), ValueRange{t.scalar(0)});
+      loop->setAttr("block.runtime_range", b.getUnitAttr());
+      b.setInsertionPointToStart(loop.getBody());
+      Value part =
+          tileMagnitude(t, v, g, loop.getInductionVar(), v.keysPerBlock);
+      b.create<scf::YieldOp>(loc, b.create<arith::MaxNumFOp>(
+                                       loc, loop.getRegionIterArgs()[0], part)
+                                      .getResult());
+      b.setInsertionPointAfter(loop);
+      return loop.getResult(0);
+    }
     constexpr int64_t chunk = 1024;
     auto reduce = [&](Value base) {
       auto lanes = t.stepped(

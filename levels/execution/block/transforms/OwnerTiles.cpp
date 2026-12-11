@@ -160,12 +160,7 @@ Value OwnerTiles::slice(Operation &old, ArrayRef<Value> outerCoords, Value mask,
   }
   return read(view, ptr, valid);
 }
-LogicalResult OwnerTiles::build(const ValueBounds *bounds, bool literal) {
-  Value blockId = pid(0);
-  int64_t count = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
-  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
-  SmallVector<Value> coordinates(axes.size());
-  int64_t pairTail = 0;
+int ownerPanelTraversal(Operation &space) {
   if (auto pair = space.getAttrOfType<IntegerAttr>("block.pair_axis")) {
     auto &bb = space.getRegion(0).front();
     auto pairArg = bb.getArgument(pair.getInt());
@@ -184,19 +179,34 @@ LogicalResult OwnerTiles::build(const ValueBounds *bounds, bool literal) {
               cmp.getLhs() == pairArg)
             prefix = true;
       }
+    return int(suffix) - int(prefix);
+  }
+  return 0;
+}
+
+LogicalResult OwnerTiles::build(const ValueBounds *bounds, bool literal) {
+  Value blockId = pid(0);
+  int64_t count = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
+  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  SmallVector<Value> coordinates(axes.size());
+  int64_t pairTail = 0;
+  if (auto pair = space.getAttrOfType<IntegerAttr>("block.pair_axis")) {
+    int traversal = bounds && bounds->commonDispatch
+                        ? bounds->traversal
+                        : ownerPanelTraversal(space);
     int64_t pairExtent =
         std::max<int64_t>(1, shape(space.getOperand(pair.getInt()))[axes[pair.getInt()]]);
     pairTail = pairExtent % logical ? pairExtent : 0;
-    if ((suffix != prefix) && pairExtent >= logical && count > pairExtent &&
+    if (traversal && pairExtent >= logical && count > pairExtent &&
         count % pairExtent == 0) {
       int64_t rowTiles = llvm::divideCeil(pairExtent, logical), outerGroups = count / pairExtent;
       Value outerIdx =
           b.create<arith::RemUIOp>(loc, blockId, integer(outerGroups));
       Value tileRank =
           b.create<arith::DivUIOp>(loc, blockId, integer(outerGroups));
-      Value rowTile = prefix ? Value(b.create<arith::SubIOp>(
-                                   loc, integer(rowTiles - 1), tileRank))
-                             : tileRank;
+      Value rowTile = traversal < 0 ? Value(b.create<arith::SubIOp>(
+                                          loc, integer(rowTiles - 1), tileRank))
+                                    : tileRank;
       blockId = b.create<arith::AddIOp>(
           loc, b.create<arith::MulIOp>(loc, outerIdx, integer(rowTiles)),
           rowTile);
@@ -294,19 +304,21 @@ LogicalResult OwnerTiles::build(const ValueBounds *bounds, bool literal) {
   }
   blockFragments = true;
   scf::IfOp version;
-  if (bounds) {
+  if (bounds && (!literal || !bounds->commonDispatch)) {
     Value safe = readValueBounds(*this, *bounds, coordinates);
     if (literal)
       safe = b.create<arith::XOrIOp>(loc, safe,
                                      b.create<arith::ConstantIntOp>(loc, 1, 1));
-    version = b.create<scf::IfOp>(loc, safe, false);
+    version = b.create<scf::IfOp>(loc, safe, bounds->commonDispatch);
+    if (bounds->commonDispatch)
+      version->setAttr("block.value_guard", b.getUnitAttr());
   }
   if (failed(convertOwnerRegion(*this, coordinates)))
     return failure();
   if (version) {
     auto &body = program->getRegion(0).front();
-    auto *then = version.thenBlock();
-    then->getOperations().splice(then->getTerminator()->getIterator(),
+    auto *fast = version.thenBlock();
+    fast->getOperations().splice(fast->getTerminator()->getIterator(),
                                  body.getOperations(),
                                  std::next(version->getIterator()), body.end());
     b.setInsertionPointToEnd(&body);

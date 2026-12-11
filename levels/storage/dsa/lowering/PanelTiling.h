@@ -59,6 +59,7 @@ struct PanelTiling {
   Value storage, filter, magScratch, flagScratch, convTmp, panelWork,
       reduceScratch, panelRedOut;
   Value rowArg, rowBase, iota, padding;
+  bool denseBounds = false;
   Value onlineMass;
   int64_t M, S, bankColumns;
   Type halfTy;
