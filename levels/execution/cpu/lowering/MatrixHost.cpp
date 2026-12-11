@@ -446,8 +446,7 @@ void PanelHost::gatherRows(Block *work, int64_t mult) {
     }
   }
 }
-LogicalResult PanelHost::pack(llvm::function_ref<Block *(int64_t, bool)> outer,
-                              Loop simd) {
+LogicalResult PanelHost::pack(llvm::function_ref<Block *(int64_t, bool)> outer) {
   bool vnni = prep.getAttrOfType<StringAttr>("kind") == "pack-vnni";
   SmallVector<Value> bounds = {Value{}, zero,  one,         rows,
                                columns, depth, tileColumns, columnTiles};
@@ -461,17 +460,6 @@ LogicalResult PanelHost::pack(llvm::function_ref<Block *(int64_t, bool)> outer,
       prep.getAttrOfType<IntegerAttr>("cpu.pack_iterations").getInt(), vnni);
   host.enter(block);
   bounds[0] = block->getArgument(0);
-  return lowerPanelLoop(
-      b, prep, input(0), dest, bounds,
-      {[&](Value lo, Value hi, Value step, bool vector) {
-         return vector ? simd(lo, hi, step) : host.loop(lo, hi, step);
-       },
-       [&](Value cond) { return host.guard(cond); },
-       [&](Type t, bool ro, Value base, Value offset) {
-         return host.address(t, ro, base, offset);
-       },
-       [&](bool span, ValueRange args, ArrayRef<NamedAttribute> attrs) {
-         host.transfer(span, args, attrs);
-       }});
+  return inlinePanelLoop(b, prep, input(0), dest, bounds);
 }
 } // namespace intentdsl::cpu

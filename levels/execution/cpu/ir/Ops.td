@@ -81,8 +81,9 @@ def Cpu_PreparePanels : Inst<"prepare_panels"> {
 }
 // Typed pointer to an element inside a packed panel or a source view.
 def Cpu_PanelAddress : Inst<"panel_address", [Pure]> {
-  let arguments = (ins AnyMemRef:$base, Index:$offset, BoolAttr:$is_const);
-  let results = (outs AnyMemRef:$pointer);
+  let arguments = (ins AnyTypeOf<[AnyMemRef, Index]>:$base, Index:$offset,
+                       BoolAttr:$is_const, OptionalAttr<TypeAttr>:$element_type);
+  let results = (outs AnyTypeOf<[AnyMemRef, Index]>:$pointer);
 }
 def Cpu_PanelSpan : Inst<"panel_span"> {
   let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op, I64Attr:$elem_bytes);

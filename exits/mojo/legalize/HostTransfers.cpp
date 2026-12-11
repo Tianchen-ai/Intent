@@ -1,4 +1,5 @@
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/execution/cpu/ir/HostPackingPatterns.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "Dialect.h.inc"
@@ -10,6 +11,33 @@ using namespace mlir;
 using namespace intentdsl::rowmojo;
 
 namespace {
+struct MatrixPackingTarget {
+  using End = MojoEnd;
+  using If = MojoHostIf;
+  using Address = MojoHostPtrOffset;
+  using Span = MojoHostSpanOp;
+  using Dialect = RowMojoDialect;
+
+  static Region &createLoop(ConversionPatternRewriter &rw, scf::ForOp op,
+                            scf::ForOp::Adaptor args) {
+    auto loc = op.getLoc();
+    auto lo = args.getLowerBound(), hi = args.getUpperBound(), step = args.getStep();
+    if (op->hasAttr("cpu.vectorize"))
+      return rw.create<MojoHostOmpFor>(loc, lo, hi, step, rw.getBoolAttr(false),
+                                       rw.getBoolAttr(true), rw.getStringAttr("static"),
+                                       IntegerAttr{}).getBody();
+    return rw.create<MojoHostFor>(loc, lo, hi, step).getBody();
+  }
+
+  static void replaceElement(ConversionPatternRewriter &rw,
+                             intentdsl::cpu::PanelElement op,
+                             intentdsl::cpu::PanelElement::Adaptor args) {
+    rw.replaceOpWithNewOp<MojoHostElemOp>(
+        op, args.getOperands(), op.getOpAttr(), op.getElemBytesAttr(),
+        op.getDstTypeAttr(), op.getSrcTypeAttr(), DenseI64ArrayAttr{});
+  }
+};
+
 struct LowerHostSpan : OpConversionPattern<MojoHostSpanOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -106,6 +134,7 @@ struct LowerHostAllocation : OpConversionPattern<MojoHostAlloc> {
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
+  intentdsl::cpu::registerHostPacking<MatrixPackingTarget>(unit, gate, "mojo@realized");
   gate.illegalOps.insert(MojoHostSpanOp::getOperationName().str());
   gate.illegalOps.insert(MojoHostElemOp::getOperationName().str());
   compilerinfra::PatternContribution pattern;

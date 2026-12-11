@@ -89,8 +89,7 @@ struct PanelHost {
                   mlir::Value sourceIndex);
   void decodeBlock(mlir::Block *work, bool left);
   void gatherRows(mlir::Block *work, int64_t multiplicity);
-  mlir::LogicalResult
-  pack(llvm::function_ref<mlir::Block *(int64_t, bool)> outer, Loop simd);
+  mlir::LogicalResult pack(llvm::function_ref<mlir::Block *(int64_t, bool)> outer);
 
 private:
   mlir::Value input(unsigned i) const;

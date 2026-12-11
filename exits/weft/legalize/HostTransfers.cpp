@@ -1,4 +1,5 @@
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/execution/cpu/ir/HostPackingPatterns.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "Dialect.h.inc"
@@ -10,6 +11,36 @@ using namespace mlir;
 using namespace intentdsl::wefthost;
 
 namespace {
+struct MatrixPackingTarget {
+  using End = EndOp;
+  using If = HostIfOp;
+  using Address = HostPtrOffsetOp;
+  using Span = HostSpanOp;
+  using Dialect = WeftHostDialect;
+
+  static Region &createLoop(ConversionPatternRewriter &rw, scf::ForOp op,
+                            scf::ForOp::Adaptor args) {
+    auto loc = op.getLoc();
+    auto lo = args.getLowerBound(), hi = args.getUpperBound(), step = args.getStep();
+    if (op->hasAttr("cpu.vectorize")) {
+      auto off = rw.getBoolAttr(false), on = rw.getBoolAttr(true);
+      return rw.create<HostOmpForOp>(loc, lo, hi, step, ValueRange{}, off, on, on,
+                                     rw.getStringAttr("static"), IntegerAttr{},
+                                     off, off, off, BoolAttr{},
+                                     DenseI64ArrayAttr{}).getBody();
+    }
+    return rw.create<HostForOp>(loc, lo, hi, step).getBody();
+  }
+
+  static void replaceElement(ConversionPatternRewriter &rw,
+                             intentdsl::cpu::PanelElement op,
+                             intentdsl::cpu::PanelElement::Adaptor args) {
+    rw.replaceOpWithNewOp<HostElemOp>(
+        op, args.getOperands(), op.getOpAttr(), op.getElemBytesAttr(),
+        op.getDstTypeAttr(), op.getSrcTypeAttr(), IntegerAttr{});
+  }
+};
+
 struct LowerHostSpan : OpConversionPattern<HostSpanOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -115,6 +146,7 @@ struct LowerHostAllocation : OpConversionPattern<HostAllocOp> {
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
+  intentdsl::cpu::registerHostPacking<MatrixPackingTarget>(unit, gate, "weft@realized");
   gate.illegalOps.insert(HostSpanOp::getOperationName().str());
   gate.illegalOps.insert(HostElemOp::getOperationName().str());
   compilerinfra::PatternContribution pattern;

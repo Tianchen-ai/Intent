@@ -1215,9 +1215,6 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                       [&](int64_t count, bool vnni) {
                         return makeHostOmpFor(z0, host.index(count), c1,
                                               !vnni && hasNextPrep, false);
-                      },
-                      [&](Value lo, Value hi, Value step) {
-                        return makeHostOmpFor(lo, hi, step, false, true);
                       })))
                 return failure();
             } else if (pk == "pack-signed-dot4") {

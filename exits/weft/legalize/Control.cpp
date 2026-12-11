@@ -21,6 +21,8 @@ struct For : OpConversionPattern<scf::ForOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(scf::ForOp op, OpAdaptor a,
                                 ConversionPatternRewriter &rw) const override {
+    if (op->hasAttr("cpu.host_packing"))
+      return failure();
     auto loop = rw.create<TaskForOp>(op.getLoc(), op.getResultTypes(),
                                     a.getLowerBound(), a.getUpperBound(),
                                     a.getStep(), a.getInitArgs());
@@ -35,6 +37,8 @@ struct If : OpConversionPattern<scf::IfOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor a,
                                 ConversionPatternRewriter &rw) const override {
+    if (op->hasAttr("cpu.host_packing"))
+      return failure();
     auto branch = rw.create<TaskIfOp>(op.getLoc(), op.getResultTypes(),
                                       a.getCondition());
     for (auto [source, dest] : llvm::zip_equal(op->getRegions(), branch->getRegions())) {

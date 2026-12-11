@@ -1,8 +1,10 @@
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
+#include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Transforms/RegionUtils.h"
 
 namespace intentdsl::cpu {
 using namespace mlir;
@@ -40,7 +42,7 @@ void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
   for (unsigned i = 0; i < (kind == "pack-vnni" ? 11u : 8u); ++i)
     body.addArgument(b.getIndexType(), loc);
   b.setInsertionPointToEnd(&body);
-  b.create(OperationState(loc, "cpu.end"));
+  b.create<end>(loc);
   auto enterBlock = [&](Block *bb) {
     b.setInsertionPoint(bb->getTerminator());
   };
@@ -89,33 +91,24 @@ void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
   };
 
   auto emitPtr = [&](Type type, bool isConst, Value base, Value offset) {
-    OperationState addr(loc, "cpu.panel_address");
-    addr.addOperands({base, offset});
-    addr.addTypes(MemRefType::get({ShapedType::kDynamic}, type));
-    addr.addAttribute("is_const", b.getBoolAttr(isConst));
-    return b.create(addr)->getResult(0);
-  };
-  auto transfer = [&](StringRef name, StringRef op, ValueRange operands,
-                      int64_t width, Type dstType = {}, Type srcType = {}) {
-    OperationState state(loc, name);
-    state.addOperands(operands);
-    state.addAttribute("op", b.getStringAttr(op));
-    state.addAttribute("elem_bytes", b.getI64IntegerAttr(width));
-    if (dstType)
-      state.addAttribute("dst_type", TypeAttr::get(dstType));
-    if (srcType)
-      state.addAttribute("src_type", TypeAttr::get(srcType));
-    b.create(state);
+    return b.create<PanelAddress>(loc, b.getIndexType(), base, offset,
+                                      b.getBoolAttr(isConst), TypeAttr::get(type))
+        .getPointer();
   };
   auto emitSpan = [&](StringRef op, ValueRange operands, int64_t width) {
-    transfer("cpu.panel_span", op, operands, width);
+    b.create<PanelSpan>(loc, operands, b.getStringAttr(op),
+                            b.getI64IntegerAttr(width));
   };
   auto emitElemAssign = [&](StringRef op, Value dst, Value di, Type dt,
                             Value src, Value si, Type st, int64_t width) {
-    transfer("cpu.panel_element", op, {dst, di, src, si}, width, dt, st);
+    b.create<PanelElement>(loc, ValueRange{dst, di, src, si},
+                               b.getStringAttr(op), b.getI64IntegerAttr(width),
+                               TypeAttr::get(dt), TypeAttr::get(st));
   };
   auto emitElemMemcpy = [&](Value dst, Value src, int64_t width) {
-    transfer("cpu.panel_element", "memcpy", {dst, src}, width);
+    b.create<PanelElement>(loc, ValueRange{dst, src},
+                               b.getStringAttr("memcpy"), b.getI64IntegerAttr(width),
+                               TypeAttr{}, TypeAttr{});
   };
   if (kind == "widen-lhs-f32") {
     int64_t ak = kAxis, am = freeAxis, ab = batchAxis;
@@ -343,66 +336,34 @@ void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
   }
 }
 
-namespace {
-LogicalResult lowerBlock(Block &body, OpBuilder &b, IRMapping &map,
-                         PanelPrimitives target) {
-  for (auto &op : body.without_terminator()) {
-    SmallVector<Value> args;
-    for (Value v : op.getOperands()) {
-      if (!map.contains(v))
-        return op.emitError("capture is outside the CPU panel inputs");
-      args.push_back(map.lookup(v));
-    }
-    if (auto loop = dyn_cast<scf::ForOp>(op)) {
-      if (loop.getNumResults() || !loop.getInitArgs().empty())
-        return loop.emitError("packing loop cannot carry a reduction");
-      Block *inner =
-          target.loop(args[0], args[1], args[2], op.hasAttr("cpu.vectorize"));
-      map.map(loop.getInductionVar(), inner->getArgument(0));
-      OpBuilder::InsertionGuard save(b);
-      b.setInsertionPoint(inner->getTerminator());
-      if (failed(lowerBlock(*loop.getBody(), b, map, target)))
-        return failure();
-    } else if (auto guard = dyn_cast<scf::IfOp>(op)) {
-      if (!guard.getElseRegion().empty() || guard.getNumResults())
-        return guard.emitError("packing guard must only protect transfers");
-      Block *inner = target.guard(args[0]);
-      OpBuilder::InsertionGuard save(b);
-      b.setInsertionPoint(inner->getTerminator());
-      if (failed(lowerBlock(guard.getThenRegion().front(), b, map, target)))
-        return failure();
-    } else if (op.getName().getStringRef() == "cpu.panel_address") {
-      auto result = op.getResult(0);
-      auto elem = cast<MemRefType>(result.getType()).getElementType();
-      map.map(result,
-              target.address(elem,
-                             op.getAttrOfType<BoolAttr>("is_const").getValue(),
-                             args[0], args[1]));
-    } else if (op.getName().getStringRef() == "cpu.panel_element" ||
-               op.getName().getStringRef() == "cpu.panel_span") {
-      target.transfer(op.getName().getStringRef() == "cpu.panel_span", args,
-                      op.getAttrs());
-    } else if (op.getName().getDialectNamespace() == "arith") {
-      b.clone(op, map);
-    } else {
-      return op.emitError("unsupported CPU panel instruction");
-    }
-  }
-  return success();
-}
-} // namespace
-
-LogicalResult lowerPanelLoop(OpBuilder &b, Operation &prep, Value source,
-                             Value dest, ValueRange indices,
-                             PanelPrimitives target) {
+LogicalResult inlinePanelLoop(OpBuilder &b, Operation &prep, Value source,
+                              Value dest, ValueRange indices) {
   if (prep.getNumRegions() != 1 || !llvm::hasSingleElement(prep.getRegion(0)) ||
       prep.getRegion(0).front().getNumArguments() != indices.size())
     return prep.emitError("missing CPU packing loop or invalid bounds");
   IRMapping map;
   map.map(prep.getOperand(0), source);
   map.map(prep.getOperand(1), dest);
-  Block &body = prep.getRegion(0).front();
+  Region &region = prep.getRegion(0);
+  llvm::SetVector<Value> captures;
+  getUsedValuesDefinedAbove(region, region, captures);
+  if (llvm::any_of(captures, [&](Value v) { return !map.contains(v); }))
+    return prep.emitError("capture is outside the CPU panel inputs");
+  Block &body = region.front();
   map.map(body.getArguments(), indices);
-  return lowerBlock(body, b, map, target);
+  for (auto &op : body.without_terminator()) {
+    auto *copy = b.clone(op, map);
+    copy->walk([&](Operation *nested) {
+      if (isa<scf::ForOp, scf::IfOp>(nested))
+        nested->setAttr("cpu.host_packing", b.getUnitAttr());
+      // Earlier CPU checkpoints represented addresses with a memref carrier.
+      if (auto addr = dyn_cast<PanelAddress>(nested))
+        if (auto memref = dyn_cast<MemRefType>(addr.getPointer().getType())) {
+          addr.setElementTypeAttr(TypeAttr::get(memref.getElementType()));
+          addr.getPointer().setType(b.getIndexType());
+        }
+    });
+  }
+  return success();
 }
 } // namespace intentdsl::cpu

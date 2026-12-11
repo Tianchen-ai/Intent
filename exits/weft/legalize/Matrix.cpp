@@ -250,6 +250,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
   int64_t mr = tile[0], nr = tile[1];
+  auto geometry = intentdsl::cpu::readPackedPanelGeometry(domain);
   bool emptyRed = (K == 0);
 
   auto abiJson =
@@ -327,7 +328,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         if (packing == "f32-panels-per-call")
           slots[0].t.elemTy = f32Ty;
       } else if (packing == "f32-panels-per-call") {
-        int64_t lhsStride = intentdsl::cpu::paddedLhsPanelStride(K);
+        int64_t lhsStride = geometry.lhsRowStride;
         slots[0].t.elemTy = f32Ty;
         slots[0].baseKind = BaseKind::Left;
         slots[0].addrTerms =
@@ -347,9 +348,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         slots[1].addrTerms.push_back({PanelCoord::ColumnTile, K * nr});
         slots[1].panelStrides = {nr, 1};
       } else if (isPack32) {
-        int64_t kBlk = slots[0].t.elemTy.isInteger(8) ? 4 : 2;
+        int64_t kBlk = geometry.rhsReductionGroup;
         int64_t kb = K / kBlk;
-        int64_t kPad = kb * kBlk;
+        int64_t kPad = geometry.rhsStorageDepth;
         int64_t lhsRowSt = slots[0].panelStrides[0];
         slots[0].t.dims = {rowsDim, kb, kBlk};
         slots[0].t.axes = {1, 3, 4};
@@ -1016,10 +1017,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                             host, b, z0, host.index(count), c1,
                             !fuseHostParallel, false, false, guard, "static",
                             workersVal, hasNextPrep);
-                      },
-                      [&](Value lo, Value hi, Value step) {
-                        return intentdsl::wefthost::combinedWorkshare(
-                            host, b, lo, hi, step, false, true, true, Value{});
                       })))
                 return failure();
             } else if (pk == "decode-mx8-lhs") {
@@ -1179,7 +1176,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   Value tlsATileBuf, tlsBGrpBuf;
   Value vG, vC, vR, vCiLocal, vEnd;
   if (useTlsPanelStream) {
-    int64_t ldaPad = intentdsl::cpu::paddedLhsPanelStride(K);
+    int64_t ldaPad = geometry.lhsRowStride;
     Value ntVal = host.min(nc_v, workersVal);
     tlsParBb = makeHostOmpParallel(
         ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1), usesBrgemm);
