@@ -10,3 +10,8 @@
 
 #define GET_OP_CLASSES
 #include "intentdsl/levels/algorithm/kir/Ops.h.inc"
+
+namespace intentdsl::kir {
+mlir::Value matchMomentSamples(mlir::Operation *fold, mlir::ArrayAttr &names,
+                               mlir::Operation **difference = nullptr);
+}

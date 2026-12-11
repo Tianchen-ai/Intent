@@ -1,4 +1,5 @@
 #include "OwnerAssembly.h"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
@@ -83,8 +84,8 @@ void promoteSlotLoops(func::FuncOp fn) {
 
 // Flatten structural loop state into SSA iteration arguments. Keeping field
 // names on the temporary pack makes the order independent of record layout.
-void flattenState(Operation *program) {
-  program->walk([](Operation *op) {
+void flattenState(Operation *program, bool memberMoments) {
+  program->walk([&](Operation *op) {
     if (op->getName().getStringRef() != "kir.reduce" ||
         op->getAttrOfType<IntegerAttr>("axis").getInt() != 0)
       return;
@@ -107,6 +108,11 @@ void flattenState(Operation *program) {
     auto lower = b.create<arith::ConstantIndexOp>(l, 0),
          step = b.create<arith::ConstantIndexOp>(l, 1);
     auto upper = b.create<tensor::DimOp>(l, input->getOperand(0), lower);
+    Operation *difference = nullptr;
+    if (memberMoments) {
+      ArrayAttr names;
+      (void)matchMomentSamples(op, names, &difference);
+    }
     auto combine =
         [&](OpBuilder &at, Value i, Value carry) {
           Coords fields;
@@ -119,8 +125,17 @@ void flattenState(Operation *program) {
           map.map(bb.getArgument(1),
                   at.create<Pack>(l, TypeRange{carry.getType()}, fields,
                                   input->getAttrs()).getResult());
-          for (auto &nested : bb.without_terminator())
-            at.clone(nested, map);
+          for (auto &nested : bb.without_terminator()) {
+            if (&nested != difference) {
+              at.clone(nested, map);
+              continue;
+            }
+            auto delta = at.create<arith::SubFOp>(
+                nested.getLoc(), map.lookupOrDefault(nested.getOperand(0)),
+                map.lookupOrDefault(nested.getOperand(1)), getFastMathFlags(&nested));
+            delta->setAttr("block.moment_sample", at.getUnitAttr());
+            map.map(nested.getResult(0), delta.getResult());
+          }
           return map.lookupOrDefault(bb.back().getOperand(0));
         };
     // Seed a nonempty aggregate reduction at its first actual coordinate.
@@ -139,6 +154,8 @@ void flattenState(Operation *program) {
         [&](OpBuilder &at, Location l, Value i, ValueRange carry) {
           at.create<scf::YieldOp>(l, combine(at, i, carry.front()));
         });
+    if (difference)
+      loop->setAttr("block.moments", b.getUnitAttr());
     op->replaceAllUsesWith(loop);
     op->erase();
   });
@@ -199,6 +216,8 @@ void flattenState(Operation *program) {
           }
           at.create<scf::YieldOp>(l, results);
         });
+    if (auto moments = loop->getAttr("block.moments"))
+      next->setAttr("block.moments", moments);
     loop.replaceAllUsesWith(rebuild(b, next.getResults()));
     loop.erase();
   }

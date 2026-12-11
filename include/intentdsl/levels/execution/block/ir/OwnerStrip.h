@@ -37,7 +37,9 @@ int64_t memberStripWidth(mlir::scf::ForOp, mlir::Operation &space,
 bool coversPrefixWithOneStrip(mlir::scf::ForOp, mlir::Operation &space,
                              const compilerinfra::TargetProfile &);
 bool preferMemberCountStrip(mlir::scf::ForOp, const OwnerMachine &);
-// Absent for domains without a projected row fold. Zero means the target
+// Absent for domains without a projected row fold or bounded moments.
+std::optional<int64_t> projectedRowFoldExtent(mlir::Operation &space);
+// Zero means the target
 // has no legal member width for the requested owner group. Pass zero owners
 // to query the widest strip across the target's groups.
 std::optional<int64_t>

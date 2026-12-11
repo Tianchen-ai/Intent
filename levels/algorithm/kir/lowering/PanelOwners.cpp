@@ -33,7 +33,7 @@ void fuseIndependentDomains(func::FuncOp);
 Operation *partitionIndirectStore(Operation *);
 Value field(Operation *pack, Attribute key);
 void promoteSlotLoops(func::FuncOp);
-void flattenState(Operation *);
+void flattenState(Operation *, bool memberMoments = false);
 namespace {
 using Coords = SmallVector<Value>;
 
@@ -3735,6 +3735,9 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           });
       if (failed(ok))
         return failure();
+      if (scfLoop && scfLoop->hasAttr("block.moments") &&
+          loopOut.getNumResults() == 3)
+        loopOut->setAttr("block.moments", b.getUnitAttr());
       bind(op.getResults(), loopOut.getResults());
       e.restoreSlots(loopOut.getResults().drop_front(carried));
       return success();
@@ -3800,7 +3803,9 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     }
     if (dialect == "block" && residentMembers)
       promoteSlotLoops(fn);
-    flattenState(fn);
+    flattenState(fn, dialect == "block" && residentMembers &&
+                         !fn->hasAttr("kir.strict_numerics") &&
+                         fn->getAttrOfType<StringAttr>("kir.normalization") != "source");
     foldPanelFields(fn);
     auto domain = analyzeOwnerDomain(fn, dyn_cast_or_null<Forall>(loop),
                                      dialect == "block", facts ? &*facts : nullptr);

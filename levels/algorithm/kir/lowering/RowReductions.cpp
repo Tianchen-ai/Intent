@@ -448,7 +448,10 @@ Predicate field(Value record, Attribute name) {
            p->getAttr("key") == name;
   };
 }
-Value momentSamples(Operation *fold, ArrayAttr &names) {
+} // namespace
+
+Value matchMomentSamples(Operation *fold, ArrayAttr &names,
+                         Operation **difference) {
   if (!is(fold, "kir.reduce") || !axisIs(fold, 0))
     return {};
   auto *seed = fold->getOperand(0).getDefiningOp(),
@@ -491,7 +494,14 @@ Value momentSamples(Operation *fold, ArrayAttr &names) {
   auto f = arithmetic;
   Predicate zero = [](Value v) { return literal(v, 0); },
             one = [](Value v) { return literal(v, 1); };
-  auto n = f("add", {an, bn}), delta = f("sub", {bm, am});
+  auto n = f("add", {an, bn}), subtract = f("sub", {bm, am});
+  Operation *matchedDifference = nullptr;
+  Predicate delta = [&](Value v) {
+    if (!subtract(v))
+      return false;
+    matchedDifference = v.getDefiningOp();
+    return true;
+  };
   auto shift =
       f("mul", {delta, f("fdiv", {f("cast", {bn}),
                                   f("cast", {f("maximum", {n, one})})})});
@@ -504,16 +514,20 @@ Value momentSamples(Operation *fold, ArrayAttr &names) {
       merge(av, bv,
             f("add", {f("add", {av, bv}),
                       f("mul", {f("mul", {delta, f("cast", {an})}), shift})}));
-  return n(result->getOperand(0)) && mean(result->getOperand(1)) &&
-                 spread(result->getOperand(2))
-             ? x
-             : Value();
+  if (!n(result->getOperand(0)) || !mean(result->getOperand(1)) ||
+      !spread(result->getOperand(2)))
+    return {};
+  if (difference)
+    *difference = matchedDifference;
+  return x;
 }
+
+namespace {
 Value RowProjection::projectField(Operation *op) {
   Value state = op->getOperand(0);
   ArrayAttr names;
   auto *fold = state.getDefiningOp();
-  Value x = momentSamples(fold, names);
+  Value x = matchMomentSamples(fold, names);
   if (!x || !iv)
     return {};
   auto width = dims(domain)[1 - ownerAxis].getAsInteger();
@@ -845,4 +859,5 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect,
   fn.getBody().takeBody(trial->getBody());
   return true;
 }
+
 } // namespace intentdsl::kir

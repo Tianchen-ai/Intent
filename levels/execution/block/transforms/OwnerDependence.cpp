@@ -415,18 +415,33 @@ int64_t memberStripWidth(scf::ForOp loop, Operation &space, int64_t extent,
   return std::min(budgetWidth, issueWidth);
 }
 
+std::optional<int64_t> projectedRowFoldExtent(Operation &space) {
+  if (auto extent = space.getAttrOfType<IntegerAttr>("block.row_projection"))
+    return extent.getInt();
+  std::optional<int64_t> extent;
+  for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
+    if (!loop->hasAttr("block.moments"))
+      continue;
+    auto end = getConstantIntValue(loop.getUpperBound());
+    if (!end || *end < 16 || *end > INT32_MAX || (extent && *extent != *end))
+      return std::nullopt;
+    extent = end;
+  }
+  return extent;
+}
+
 std::optional<int64_t>
 projectedRowStripWidth(Operation &space, int64_t ownerTile,
                        const compilerinfra::TargetProfile &p) {
-  auto extent = space.getAttrOfType<IntegerAttr>("block.row_projection");
+  auto extent = projectedRowFoldExtent(space);
   auto *caps = p.services.get<RowCapacity>();
-  if (!extent || extent.getInt() < 2 || !caps || caps->rows.empty())
+  if (!extent || *extent < 2 || !caps || caps->rows.empty())
     return std::nullopt;
   DenseSet<Value> inputs;
   uint64_t bytesPerMember = 0;
   uint64_t folds = 0;
   for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
-    if (getConstantIntValue(loop.getUpperBound()) != extent.getInt() ||
+    if (getConstantIntValue(loop.getUpperBound()) != *extent ||
         !matchPattern(loop.getLowerBound(), m_Zero()) ||
         !matchPattern(loop.getStep(), m_One()))
       continue;
@@ -443,7 +458,7 @@ projectedRowStripWidth(Operation &space, int64_t ownerTile,
   }
   if (!folds)
     return std::nullopt;
-  uint64_t limit = llvm::PowerOf2Ceil(extent.getInt());
+  uint64_t limit = llvm::PowerOf2Ceil(*extent);
   unsigned width = 0;
   for (const auto &row : caps->rows) {
     if ((ownerTile && row.rows != ownerTile) || row.width > limit)
@@ -608,8 +623,7 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
   int64_t width = memberStripWidth(loop, space, *n,
                                   ownerTile ? ownerTile.getInt() : rows, p);
   if (scalarFloat || moments)
-    if (auto extent = space.getAttrOfType<IntegerAttr>("block.row_projection");
-        extent && extent.getInt() == *n)
+    if (projectedRowFoldExtent(space) == n)
       if (auto planned = projectedRowStripWidth(space, rows, p); planned && *planned)
         width = *planned;
   IndexedPrefix strategy = IndexedPrefix::OneHot;
