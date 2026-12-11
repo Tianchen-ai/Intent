@@ -578,15 +578,16 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
         return std::nullopt;
       }
     }
-  // Reordering the additions is legal modulo 2^32. Do not speculate loads
-  // from guarded regions or reorder an observable write.
+  // Keep a predicated load's mask when projecting its member lanes. Other
+  // region operations still need a separate proof before they can be tiled.
   for (Operation &op : loop.getBody()->without_terminator()) {
     if (auto philox = dyn_cast<iblock::PhiloxUniform>(op)) {
       if (!hasUniformPhiloxKey(philox, fn))
         return std::nullopt;
       continue;
     }
-    if (auto load = dyn_cast<memref::LoadOp>(op)) {
+    Operation *guarded = guardedOwnerEffect(dyn_cast<scf::IfOp>(op));
+    if (auto load = dyn_cast<memref::LoadOp>(guarded ? guarded : &op)) {
       auto base = dyn_cast<BlockArgument>(load.getMemref());
       if (base && base.getOwner() == &fn.front() && !load.getIndices().empty())
         continue;
