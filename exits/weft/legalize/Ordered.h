@@ -17,7 +17,8 @@ mlir::LogicalResult fuseWeftPackedContractions(
 mlir::LogicalResult realizeOrderedContractions(
     mlir::Operation &, const compilerinfra::TargetProfile &);
 void scanInvocationValues(mlir::Operation &owners, mlir::Operation &call,
-                          mlir::Value source, int64_t elements);
+                          mlir::Value source, mlir::FloatType element,
+                          int64_t elements);
 void lowerInvocationPanels(
     mlir::func::FuncOp fn, mlir::Operation &program, mlir::Operation &kernel,
     mlir::Operation &team, mlir::DenseI64ArrayAttr slots,

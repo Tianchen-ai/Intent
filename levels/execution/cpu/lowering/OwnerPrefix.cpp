@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -51,9 +52,13 @@ bool isZeroWhenFalse(Value v, Value cond) {
   if (Operation *def = v.getDefiningOp()) {
     if (def->getName().stripDialect() == "lane_splat")
       return isZeroWhenFalse(def->getOperand(0), cond);
-    if (auto mul = dyn_cast<arith::MulFOp>(def))
-      return isZeroWhenFalse(mul.getLhs(), cond) ||
-             isZeroWhenFalse(mul.getRhs(), cond);
+    if (auto mul = dyn_cast<arith::MulFOp>(def)) {
+      using F = arith::FastMathFlags;
+      // The other operand must be finite for a masked zero to annihilate it.
+      return kir::hasFastMath(mul, F::nnan | F::ninf) &&
+             (isZeroWhenFalse(mul.getLhs(), cond) ||
+              isZeroWhenFalse(mul.getRhs(), cond));
+    }
   }
   return false;
 }

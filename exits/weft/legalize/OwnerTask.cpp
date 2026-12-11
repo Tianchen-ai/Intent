@@ -782,7 +782,9 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
     auto dims = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "cpu.shape").asArrayRef();
     int64_t elements = std::accumulate(dims.begin(), dims.end(), int64_t(1),
                                        std::multiplies<>());
-    scanInvocationValues(*pOwners, *call, hostSlotArgs[slot], elements);
+    auto type = cast<MemRefType>(fn.getArgument(slot).getType());
+    scanInvocationValues(*pOwners, *call, hostSlotArgs[slot],
+                         cast<FloatType>(type.getElementType()), elements);
   }
 
   if (managed) {

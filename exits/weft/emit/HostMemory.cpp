@@ -155,8 +155,17 @@ void addHostMemoryRules(TerminalPrinter &p) {
       "((float*)($0))[$1] = g_mx8_scale[((const uint8_t*)($2))[$3]];");
   rules[HostMx8MulElementOp::getOperationName().str()] = PrintRule::format(
       "((float*)($0))[$1] = g_mx8_val[((const uint8_t*)($2))[$3]] * $4;");
-  rules[HostOrNonfiniteBf16Op::getOperationName().str()] = PrintRule::format(
-      "$0 = $0 | ((((const uint16_t*)($1))[$2] & 0x7f80u) == 0x7f80u);");
+  addEnterRule(p, HostOrNonfiniteOp::getOperationName(),
+               [](const LocalOpView &view, PrintContext &c) {
+                 auto type = cHostScalarType(view.attrOfType<TypeAttr>("src_type").getValue());
+                 auto bits = view.attrOfType<IntegerAttr>("exponent_mask").getInt();
+                 std::string mask = "0x" + llvm::utohexstr(bits, true) + "u";
+                 auto flag = view.operand(0).str();
+                 c.line(flag + " = " + flag + " | ((((const " + type + "*)(" +
+                        view.operand(1).str() + "))[" + view.operand(2).str() +
+                        "] & " + mask + ") == " + mask + ");");
+                 return llvm::Error::success();
+               });
 
   addEnterRule(p, HostPanelYieldOp::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {

@@ -397,7 +397,8 @@ def HostDecodeRhsSpanOp : Op<WeftHost_Dialect, "host_span_op_decode_quant_block_
 def HostElemOp : Op<WeftHost_Dialect, "host_elem_op"> {
   let arguments = (ins Variadic<AnyType>:$args, StrAttr:$op,
                        I64Attr:$elem_bytes, OptionalAttr<TypeAttr>:$dst_type,
-                       OptionalAttr<TypeAttr>:$src_type);
+                       OptionalAttr<TypeAttr>:$src_type,
+                       OptionalAttr<I64Attr>:$exponent_mask);
 }
 
 def HostCopyElementOp : Op<WeftHost_Dialect, "host_elem_assign"> {
@@ -421,8 +422,9 @@ def HostMx8ScaleElementOp : Op<WeftHost_Dialect, "host_elem_mx8_scale"> {
 def HostMx8MulElementOp : Op<WeftHost_Dialect, "host_elem_mx8_mul"> {
   let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index, AnyType:$scale);
 }
-def HostOrNonfiniteBf16Op : Op<WeftHost_Dialect, "host_elem_or_nonfinite_bf16"> {
-  let arguments = (ins AnyType:$flag, AnyType:$src, AnyType:$index);
+def HostOrNonfiniteOp : Op<WeftHost_Dialect, "host_elem_or_nonfinite"> {
+  let arguments = (ins AnyType:$flag, AnyType:$src, AnyType:$index,
+                       TypeAttr:$src_type, I64Attr:$exponent_mask);
 }
 
 def HostMx8ScaleOp : Op<WeftHost_Dialect, "host_mx8_scale"> {

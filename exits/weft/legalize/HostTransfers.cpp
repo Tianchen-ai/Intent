@@ -61,7 +61,7 @@ struct LowerHostElement : OpConversionPattern<HostElemOp> {
         .Case("memcpy", HostCopyBytesOp::getOperationName())
         .Case("mx8_scale", HostMx8ScaleElementOp::getOperationName())
         .Case("mx8_mul", HostMx8MulElementOp::getOperationName())
-        .Case("or_nonfinite_bf16", HostOrNonfiniteBf16Op::getOperationName())
+        .Case("or_nonfinite", HostOrNonfiniteOp::getOperationName())
         .Default({});
     if (instruction.empty())
       return rw.notifyMatchFailure(op, "unknown host element operation");
@@ -73,6 +73,8 @@ struct LowerHostElement : OpConversionPattern<HostElemOp> {
         state.addAttribute(name, attr);
     if (kind == "memcpy")
       state.addAttribute("elem_bytes", op.getElemBytesAttr());
+    if (kind == "or_nonfinite")
+      state.addAttribute("exponent_mask", op->getAttr("exponent_mask"));
     rw.create(state);
     rw.eraseOp(op);
     return success();
