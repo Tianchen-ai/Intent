@@ -10,6 +10,7 @@
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "intentdsl/levels/algorithm/kir/ir/FoldProducts.h"
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -101,52 +102,113 @@ struct PointStrip {
 };
 
 
+bool collectPointwise(scf::ForOp loop, ValueRange roots, ValueRange inputs,
+                      SmallVectorImpl<Operation *> &producers) {
+  llvm::SmallSetVector<Operation *, 16> work;
+  auto visit = [&](auto &self, Value value) -> bool {
+    if (llvm::is_contained(inputs, value) || loop.isDefinedOutsideOfLoop(value))
+      return true;
+    auto *op = value.getDefiningOp();
+    if (!op || !isStripPointwise(op) || !isMemoryEffectFree(op) ||
+        op->getBlock() != loop.getBody())
+      return false;
+    if (work.contains(op))
+      return true;
+    if (!llvm::all_of(op->getOperands(), [&](Value v) { return self(self, v); }))
+      return false;
+    work.insert(op);
+    return true;
+  };
+  if (!llvm::all_of(roots, [&](Value v) { return visit(visit, v); }))
+    return false;
+  llvm::append_range(producers, work);
+  return true;
+}
+
+// A scaled recurrence is identified independently for each yielded value.
+struct ScaledCarry {
+  arith::AddFOp add;
+  arith::MulFOp rescale;
+  Value scale, term;
+};
+
+static Value otherOperand(Operation *op, Value value) {
+  if (!op || op->getNumOperands() != 2)
+    return {};
+  return op->getOperand(0) == value ? op->getOperand(1) :
+         op->getOperand(1) == value ? op->getOperand(0) : Value{};
+}
+
+static std::optional<ScaledCarry> scaledCarry(Value yield, Value carry) {
+  auto add = yield.getDefiningOp<arith::AddFOp>();
+  if (!add)
+    return {};
+  for (unsigned i : {0u, 1u}) {
+    auto mul = add->getOperand(i).getDefiningOp<arith::MulFOp>();
+    if (Value scale = otherOperand(mul, carry))
+      return ScaledCarry{add, mul, scale, add->getOperand(1 - i)};
+  }
+  return {};
+}
+
 struct OnlineValueStrip {
   Value peak, score, alpha, mass, weight, seen;
   Operation *values;
   arith::AddFOp add;
   int64_t columns;
   SmallVector<Operation *> scores, scale, weights;
+  unsigned peakSlot = 0, massSlot = 0, outputSlot = 1, seenSlot = 0;
 };
 
-std::optional<OnlineValueStrip> matchOnlineStrip(scf::ForOp loop,
+std::optional<OnlineValueStrip> projectOnlineCarries(scf::ForOp loop,
                                                 const OrderedDotPanel &dot,
                                                 int64_t batch) {
   auto fn = loop->getParentOfType<func::FuncOp>();
-  if (!loop->hasAttr("cpu.online_pair") || loop.getNumResults() < 3 ||
-      loop.getNumResults() > 4 || !loop.getResult(1).getType().isF32() ||
-      !isa<RankedTensorType>(loop.getResult(2).getType()))
-    return std::nullopt;
-  auto args = loop.getRegionIterArgs();
-  auto yield = loop.getBody()->getTerminator()->getOperands();
-  auto peak = yield[0].getDefiningOp<arith::MaxNumFOp>();
-  auto mass = yield[1].getDefiningOp<arith::AddFOp>();
-  auto out = yield[2].getDefiningOp<arith::AddFOp>();
-  if (!peak || peak.getLhs() != args[0] || !mass || !out ||
-      !kir::hasFastMath(out, arith::FastMathFlags::contract))
-    return std::nullopt;
-  Value alpha;
-  for (auto &op : loop.getBody()->without_terminator())
-    if (op.hasAttr("cpu.online_alpha"))
-      alpha = op.getResult(0);
-  auto scaledMass = mass.getLhs().getDefiningOp<arith::MulFOp>();
-  auto scaledOut = out.getLhs().getDefiningOp<arith::MulFOp>();
-  auto product = out.getRhs().getDefiningOp<arith::MulFOp>();
-  if (!alpha || !scaledMass || scaledMass.getLhs() != args[1] ||
-      scaledMass.getRhs() != alpha || !scaledOut || scaledOut.getLhs() != args[2] ||
-      !product || !kir::hasFastMath(product, arith::FastMathFlags::contract))
-    return std::nullopt;
-  auto laneSplat = [](Value v) -> Value {
-    auto *op = v.getDefiningOp();
-    if (op && op->getName().getStringRef() == "cpu.lane_splat")
-      return op->getOperand(0);
+  if (!loop->hasAttr("cpu.online_pair"))
     return {};
+  OnlineValueStrip strip{};
+  std::optional<ScaledCarry> valuesUpdate;
+  auto args = loop.getRegionIterArgs();
+  for (auto [i, yielded] : llvm::enumerate(loop.getBody()->getTerminator()->getOperands())) {
+    Value carry = args[i];
+    if (auto max = yielded.getDefiningOp<arith::MaxNumFOp>()) {
+      if (strip.peak || !(strip.score = otherOperand(max, carry)))
+        return {};
+      strip.peak = max;
+      strip.peakSlot = i;
+    } else if (auto any = yielded.getDefiningOp<arith::OrIOp>()) {
+      if (strip.seen || !carry.getType().isInteger(1) ||
+          !(strip.seen = otherOperand(any, carry)))
+        return {};
+      strip.seenSlot = i;
+    } else if (auto update = scaledCarry(yielded, carry)) {
+      if (carry.getType().isF32() && !strip.mass) {
+        strip.mass = update->term;
+        strip.alpha = update->scale;
+        strip.massSlot = i;
+      } else if (isa<RankedTensorType>(carry.getType()) && !valuesUpdate) {
+        valuesUpdate = update;
+        strip.outputSlot = i;
+      } else
+        return {};
+    } else
+      return {};
+  }
+  if (!strip.peak || !strip.mass || !valuesUpdate || !strip.alpha.getDefiningOp() ||
+      !strip.alpha.getDefiningOp()->hasAttr("cpu.online_alpha"))
+    return {};
+  auto scalar = [](Value v) -> Value {
+    auto splat = v.getDefiningOp<OrderedLaneSplat>();
+    return splat ? splat.getScalar() : Value{};
   };
-  if (laneSplat(scaledOut.getRhs()) != alpha)
-    return std::nullopt;
-  Value weight = laneSplat(product.getLhs()), values = product.getRhs();
+  auto product = valuesUpdate->term.getDefiningOp<arith::MulFOp>();
+  if (scalar(valuesUpdate->scale) != strip.alpha || !product ||
+      !kir::hasFastMath(product, arith::FastMathFlags::contract) ||
+      !kir::hasFastMath(valuesUpdate->add, arith::FastMathFlags::contract))
+    return {};
+  Value weight = scalar(product.getLhs()), values = product.getRhs();
   if (!weight) {
-    weight = laneSplat(product.getRhs());
+    weight = scalar(product.getRhs());
     values = product.getLhs();
   }
   if (!weight)
@@ -155,8 +217,8 @@ std::optional<OnlineValueStrip> matchOnlineStrip(scf::ForOp loop,
     weight = ext.getIn();
   if (auto ext = values.getDefiningOp<arith::ExtFOp>())
     values = ext.getIn();
-  auto *read = values.getDefiningOp();
-  if (!read || read->getName().getStringRef() != "cpu.slice_read" ||
+  auto read = values.getDefiningOp<OrderedSliceRead>();
+  if (!read ||
       !read->hasAttr("cpu.owner_common") || read->getBlock() != loop.getBody() ||
       read->getOperands().drop_front() != dot.key->getOperands().drop_front() ||
       weight.getType() != getElementTypeOrSelf(values.getType()))
@@ -175,45 +237,17 @@ std::optional<OnlineValueStrip> matchOnlineStrip(scf::ForOp loop,
   int64_t columns = dimOfCpuView(fn, view, "cpu.shape", rank - 1);
   if (columns <= 0 || columns > 4096 / batch)
     return std::nullopt;
-  Value seen;
-  if (yield.size() == 4) {
-    auto joined = yield[3].getDefiningOp<arith::OrIOp>();
-    if (!joined || joined.getLhs() != args[3] || !args[3].getType().isInteger(1))
-      return std::nullopt;
-    seen = joined.getRhs();
-  }
-
-  OnlineValueStrip strip{peak, peak.getRhs(), alpha, mass.getRhs(), weight,
-                         seen, read, out, columns, {}, {}, {}};
-  auto collect = [&](ValueRange roots, ValueRange inputs,
-                     SmallVectorImpl<Operation *> &producers) {
-    llvm::SmallSetVector<Operation *, 16> ops;
-    auto visit = [&](auto &self, Value v) -> bool {
-      if (llvm::is_contained(inputs, v) || loop.isDefinedOutsideOfLoop(v))
-        return true;
-      auto *op = v.getDefiningOp();
-      if (!op || !isStripPointwise(op) || !isMemoryEffectFree(op) ||
-          op->getBlock() != loop.getBody())
-        return false;
-      if (!ops.contains(op)) {
-        if (!llvm::all_of(op->getOperands(), [&](Value v) { return self(self, v); }))
-          return false;
-        ops.insert(op);
-      }
-      return true;
-    };
-    if (!llvm::all_of(roots, [&](Value v) { return visit(visit, v); }))
-      return false;
-    llvm::append_range(producers, ops);
-    return true;
-  };
+  strip.weight = weight;
+  strip.values = read;
+  strip.add = valuesUpdate->add;
+  strip.columns = columns;
   SmallVector<Value, 2> scoreInputs{dot.dot->getResult(0), loop.getInductionVar()};
   SmallVector<Value> weights{strip.mass, strip.weight};
   if (strip.seen)
     weights.push_back(strip.seen);
-  if (!collect(strip.score, scoreInputs, strip.scores) ||
-      !collect(strip.alpha, ValueRange{strip.peak, args[0]}, strip.scale) ||
-      !collect(weights, ValueRange{dot.dot->getResult(0), loop.getInductionVar(),
+  if (!collectPointwise(loop, strip.score, scoreInputs, strip.scores) ||
+      !collectPointwise(loop, strip.alpha, ValueRange{strip.peak, args[strip.peakSlot]}, strip.scale) ||
+      !collectPointwise(loop, weights, ValueRange{dot.dot->getResult(0), loop.getInductionVar(),
                                    strip.peak}, strip.weights))
     return std::nullopt;
   return strip;
@@ -332,29 +366,6 @@ struct RetainedStrip {
   SmallVector<Operation *> scoreOps, weightOps;
 };
 
-bool collectPointwise(scf::ForOp loop, ValueRange roots, ValueRange inputs,
-                      SmallVectorImpl<Operation *> &producers) {
-  llvm::SmallSetVector<Operation *, 16> work;
-  auto visit = [&](auto &self, Value value) -> bool {
-    if (llvm::is_contained(inputs, value) || loop.isDefinedOutsideOfLoop(value))
-      return true;
-    auto *op = value.getDefiningOp();
-    if (!op || !isStripPointwise(op) || !isMemoryEffectFree(op) ||
-        op->getBlock() != loop.getBody())
-      return false;
-    if (work.contains(op))
-      return true;
-    if (!llvm::all_of(op->getOperands(), [&](Value v) { return self(self, v); }))
-      return false;
-    work.insert(op);
-    return true;
-  };
-  if (!llvm::all_of(roots, [&](Value v) { return visit(visit, v); }))
-    return false;
-  llvm::append_range(producers, work);
-  return true;
-}
-
 // A product of an owner row and a traversal row supplies a scalar term for
 // every point of the strip. The following fold uses those same points as
 // coefficients of a vector update.
@@ -384,7 +395,7 @@ struct StripFold {
     arith::MaxNumFOp maximum;
     arith::AddFOp mass;
     arith::MulFOp rescale;
-    Value alpha;
+    Value alpha, term;
     SmallVector<Operation *> scores, scale, weights;
   };
 
@@ -613,36 +624,35 @@ matchStripFold(scf::ForOp loop, OrderedOwnerSpace space, const OwnerReuse &reuse
       auto maximum = results[0].getDefiningOp<arith::MaxNumFOp>();
       auto mass = results[1].getDefiningOp<arith::AddFOp>();
       auto seen = results[2].getDefiningOp<arith::OrIOp>();
-      auto rescale = mass ? mass.getLhs().getDefiningOp<arith::MulFOp>() : arith::MulFOp();
-      if (maximum && maximum.getLhs() == args[0] && rescale &&
-          rescale.getLhs() == args[1] && seen && seen.getLhs() == args[2] &&
+      auto update = scaledCarry(results[1], args[1]);
+      if (maximum && maximum.getLhs() == args[0] && update && seen &&
+          seen.getLhs() == args[2] &&
           matchPattern(seen.getRhs(), m_One()) &&
-          rescale.getRhs().getDefiningOp() &&
-          rescale.getRhs().getDefiningOp()->hasAttr("cpu.online_alpha")) {
-        StripFold::OnlineMass plan{maximum, mass, rescale, rescale.getRhs()};
+          update->scale.getDefiningOp() && update->scale.getDefiningOp()->hasAttr("cpu.online_alpha")) {
+        StripFold::OnlineMass plan{maximum, mass, update->rescale, update->scale, update->term};
         auto peak = maximum.getResult();
         inputs.resize(inputs.size() - args.size());
         if (collectPointwise(loop, maximum.getRhs(), inputs, plan.scores) &&
             collectPointwise(loop, plan.alpha, ValueRange{peak, args[0]}, plan.scale)) {
           inputs.push_back(peak);
-          if (collectPointwise(loop, mass.getRhs(), inputs, plan.weights))
+          if (collectPointwise(loop, plan.term, inputs, plan.weights))
             fold.onlineMass = std::move(plan);
         }
       }
     }
     return fold;
   }
-  for (auto [initial, carry, result] :
-       llvm::zip_equal(loop.getInitArgs(), loop.getRegionIterArgs(),
-                       loop.getBody()->getTerminator()->getOperands())) {
+  for (auto [initial, carry] : llvm::zip_equal(loop.getInitArgs(), loop.getRegionIterArgs())) {
     auto seed = initial.getDefiningOp<OrderedLaneSplat>();
-    auto *combine = result.getDefiningOp();
-    auto add = dyn_cast_or_null<arith::AddFOp>(combine);
+    SmallVector<Operation *> combiners;
+    Value term = matchReduction(loop.getRegionIterArgs(), carry.getArgNumber() - 1, combiners);
+    if (!term || combiners.size() != 1)
+      return std::nullopt;
+    auto *combine = combiners.front();
+    auto add = dyn_cast<arith::AddFOp>(combine);
     if ((split || paged) && initial.getType().isF32() && combine &&
         (add || isa<arith::MaxNumFOp>(combine)) &&
-        combine->getOperand(0) == carry && carry.hasOneUse() &&
         kir::hasFastMath(combine, arith::FastMathFlags::reassoc)) {
-      Value term = combine->getOperand(1);
       roots.push_back(term);
       fold.updates.push_back({{}, {}, combine, term, 0});
       continue;
@@ -654,9 +664,7 @@ matchStripFold(scf::ForOp loop, OrderedOwnerSpace space, const OwnerReuse &reuse
         !carry.hasOneUse() ||
         !kir::hasFastMath(add, required))
       return std::nullopt;
-    Value product = add.getLhs() == carry ? add.getRhs() :
-                    add.getRhs() == carry ? add.getLhs() : Value();
-    auto mul = product ? product.getDefiningOp<arith::MulFOp>() : arith::MulFOp();
+    auto mul = term.getDefiningOp<arith::MulFOp>();
     if (!mul || (!paged && !kir::hasFastMath(mul, arith::FastMathFlags::contract)))
       return std::nullopt;
     auto splat = mul.getLhs().getDefiningOp<OrderedLaneSplat>();
@@ -918,10 +926,10 @@ static void emitStripFold(OpBuilder &b, StripFold &fold,
               // Use the packet of actual scores for the mass and the
               // combined maximum for its center.
               pointStrip.vectorize(body, online->weights, terms, map);
-              Value weights = pointStrip.vectorize(body, online->mass.getRhs(), terms, map);
+              Value weights = pointStrip.vectorize(body, online->term, terms, map);
               Value mass = body.create<vector::ReductionOp>(at, vector::CombiningKind::ADD,
                                                              weights);
-              map.map(online->mass.getRhs(), mass);
+              map.map(online->term, mass);
               body.clone(*online->rescale, map);
               body.clone(*online->mass, map);
               next.append({map.lookup(online->maximum.getResult()),
@@ -1010,8 +1018,8 @@ static void emitStripFold(OpBuilder &b, StripFold &fold,
           if (!update.columns) {
             for (auto [i, part] : llvm::enumerate(scalars[updateIndex])) {
               IRMapping values;
-              values.map(update.combine->getOperand(0), carry[base + i]);
-              values.map(update.combine->getOperand(1), part);
+              values.map(loop.getRegionIterArgs()[updateIndex], carry[base + i]);
+              values.map(update.coefficient, part);
               next[base + i] = body.clone(*update.combine, values)->getResult(0);
             }
             base += rows;
@@ -1134,110 +1142,156 @@ bool supportsNarrowOuterDot(const OrderedDotPanel &dot) {
           kir::permitsBf16Dot(dot.dot) && kir::permitsBf16Dot(product));
 }
 
-// The cache branch is redundant once the maximum reached key is proven to
-// fit. Only specialize this case; a genuinely versioned replay keeps both
-// of its authored regions.
-std::optional<RetainedStrip> matchRetainedStrip(
+// Only a proved branch may be inlined. A conditional store or a versioned
+// replay with an unresolved predicate remains in its original SCF region.
+static bool takesThen(scf::IfOp branch, const compilerinfra::IntegerRangeContext &ranges) {
+  auto range = ranges.query(branch.getCondition());
+  auto constant = range ? range->getConstantValue() : std::nullopt;
+  return constant && constant->isOne();
+}
+
+// IntegerRangeAnalysis may lose correlation across select and execute_region.
+// When the bounds are reversed the signed difference can even overflow. In
+// that case either version must return the identical initial states.
+static bool sameEmptyReplay(scf::IfOp branch, scf::ForOp replay) {
+  auto alternate = returnedScoreFold(branch.elseYield());
+  return alternate && llvm::hasSingleElement(branch.elseBlock()->without_terminator()) &&
+         llvm::hasSingleElement(branch.thenBlock()->without_terminator()) &&
+         llvm::equal(branch.thenYield().getOperands(), replay.getResults()) &&
+         alternate.getLowerBound() == replay.getLowerBound() &&
+         alternate.getUpperBound() == replay.getUpperBound() &&
+         llvm::equal(alternate.getInitArgs(), replay.getInitArgs());
+}
+
+static bool fitsReplay(scf::IfOp branch, scf::ForOp replay,
+                       const compilerinfra::IntegerRangeContext &ranges) {
+  if (takesThen(branch, ranges))
+    return true;
+  auto test = branch.getCondition().getDefiningOp<arith::CmpIOp>();
+  if (!test || test.getPredicate() != arith::CmpIPredicate::sle || !branch.elseBlock())
+    return false;
+  auto span = test.getLhs().getDefiningOp<arith::SubIOp>();
+  if (!span || span.getLhs() != replay.getUpperBound() || span.getRhs() != replay.getLowerBound())
+    return false;
+  auto last = ranges.query(span.getLhs()), first = ranges.query(span.getRhs());
+  auto capacity = ranges.query(test.getRhs());
+  auto fn = branch->getParentOfType<func::FuncOp>();
+  auto upper = maxStaticCpuIndexVal(fn, span.getLhs());
+  if (!first || first->smin().isNegative() || !capacity)
+    return false;
+  bool fits = (upper && capacity->smin().sge(*upper)) ||
+              (last && last->smax().sle(capacity->smin()));
+  return fits && (first->smax().isZero() || (last && !last->smin().isNegative()) ||
+                  sameEmptyReplay(branch, replay));
+}
+
+static void inlineThen(IRRewriter &rw, scf::IfOp branch) {
+  auto terminator = branch.thenYield();
+  SmallVector<Value> values(terminator.getOperands());
+  rw.eraseOp(terminator);
+  rw.inlineBlockBefore(branch.thenBlock(), branch);
+  rw.replaceOp(branch, values);
+}
+
+std::optional<RetainedStrip> projectCachedReductions(
     scf::ForOp score, const OrderedDotPanel &dot, const OrderedValuePanel &value) {
-  auto fn = score->getParentOfType<func::FuncOp>();
   auto replay = dyn_cast<scf::ForOp>(value.add->getParentOp());
   auto branch = replay ? dyn_cast<scf::IfOp>(replay->getParentOp()) : scf::IfOp{};
-  if (!branch || !branch->hasAttr("cpu.window_branch") ||
-      branch->getBlock() != score->getBlock() ||
-      branch.thenBlock() != replay->getBlock() ||
-      !llvm::hasSingleElement(branch.thenBlock()->without_terminator()) ||
-      !llvm::equal(branch.thenYield().getOperands(), replay.getResults()) ||
+  if (!branch || replay->getParentRegion() != &branch.getThenRegion() ||
+      branch->getBlock() != score->getBlock() || !score->isBeforeInBlock(branch) ||
       replay.getNumResults() != 2 || score.getNumResults() != 1 ||
       replay.getLowerBound() != score.getLowerBound() ||
       replay.getUpperBound() != score.getUpperBound() ||
-      staticCpuIndexVal(fn, replay.getStep()) != 1 ||
-      replay.getResult(0).getType() != score.getResult(0).getType())
-    return std::nullopt;
-  auto condition = branch.getCondition().getDefiningOp<arith::CmpIOp>();
-  auto span = condition ? condition.getLhs().getDefiningOp<arith::SubIOp>()
-                        : arith::SubIOp{};
-  if (!span || condition.getPredicate() != arith::CmpIPredicate::sle ||
-      span.getLhs() != score.getUpperBound() || span.getRhs() != score.getLowerBound())
-    return std::nullopt;
-  auto end = maxStaticCpuIndexVal(fn, score.getUpperBound());
-  auto capacity = staticCpuIndexVal(fn, condition.getRhs());
-  Value first = score.getLowerBound();
-  auto nonnegative = first.getDefiningOp<arith::MaxSIOp>();
-  auto lower = staticCpuIndexVal(fn, first);
-  if (!lower && nonnegative &&
-      (matchPattern(nonnegative.getLhs(), m_Zero()) ||
-       matchPattern(nonnegative.getRhs(), m_Zero())))
-    lower = 0;
-  if (!lower || *lower < 0 || !end || !capacity || *end > *capacity)
-    return std::nullopt;
+      !matchPattern(replay.getStep(), m_One()))
+    return {};
 
-  auto seed = replay.getInitArgs()[1].getDefiningOp<OrderedLaneSplat>();
-  auto peak = score.getBody()->getTerminator()->getOperand(0).getDefiningOp<arith::MaxNumFOp>();
-  auto mass = replay.getBody()->getTerminator()->getOperand(0).getDefiningOp<arith::AddFOp>();
-  if (!seed || !peak || !mass ||
-      peak.getLhs() != score.getRegionIterArgs()[0] ||
-      mass.getLhs() != replay.getRegionIterArgs()[0] ||
-      !kir::hasFastMath(mass, arith::FastMathFlags::reassoc) ||
+  auto fn = score->getParentOfType<func::FuncOp>();
+  compilerinfra::IntegerRangeContext ranges(fn);
+  if (!fitsReplay(branch, replay, ranges))
+    return {};
+  SmallVector<Operation *> combiners;
+  Value peakTerm = matchReduction(score.getRegionIterArgs(), 0, combiners);
+  if (!peakTerm || combiners.size() != 1 || !isa<arith::MaxNumFOp>(combiners.front()) ||
       (!score->hasAttr("kir.reassociate") &&
-       !kir::hasFastMath(peak, arith::FastMathFlags::reassoc)))
-    return std::nullopt;
+       !kir::hasFastMath(combiners.front(), arith::FastMathFlags::reassoc)))
+    return {};
+  combiners.clear();
+  Value massTerm = matchReduction(replay.getRegionIterArgs(), 0, combiners);
+  auto seed = replay.getInitArgs()[1].getDefiningOp<OrderedLaneSplat>();
+  if (!seed || !massTerm || combiners.size() != 1 || !isa<arith::AddFOp>(combiners.front()) ||
+      !kir::hasFastMath(combiners.front(), arith::FastMathFlags::reassoc))
+    return {};
 
-  auto isKey = [&](scf::ForOp loop, Value v) {
-    if (v == loop.getInductionVar())
-      return staticCpuIndexVal(fn, first) == 0;
-    auto offset = v.getDefiningOp<arith::SubIOp>();
-    return offset && offset.getLhs() == loop.getInductionVar() &&
-           offset.getRhs() == first;
-  };
+  auto loads = replay.getBody()->getOps<BufferLoad>();
+  if (!llvm::hasSingleElement(loads))
+    return {};
+  auto load = *loads.begin();
+  auto storage = load.getBuffer().getDefiningOp<LocalBuffer>();
+  if (!storage || storage->getBlock() != score->getBlock())
+    return {};
   BufferStore store;
-  for (Operation &op : score.getBody()->without_terminator()) {
-    if (isMemoryEffectFree(&op) || isa<OrderedSliceRead>(op))
-      continue;
-    auto guard = dyn_cast<scf::IfOp>(&op);
-    if (store || !guard || !guard->hasAttr("cpu.window_guard") ||
-        !guard.getElseRegion().empty() ||
-        !llvm::hasSingleElement(guard.thenBlock()->without_terminator()))
-      return std::nullopt;
-    store = dyn_cast<BufferStore>(guard.thenBlock()->front());
+  for (Operation *user : storage.getResult().getUsers()) {
+    if (auto writer = dyn_cast<BufferStore>(user); writer && score->isAncestor(writer)) {
+      if (store)
+        return {};
+      store = writer;
+    }
+  }
+  auto guard = store ? dyn_cast<scf::IfOp>(store->getParentOp()) : scf::IfOp{};
+  if (!guard || guard->getBlock() != score.getBody() ||
+      store->getParentRegion() != &guard.getThenRegion())
+    return {};
+  auto relative = [&](ValueRange indices, scf::ForOp loop) {
+    if (indices.size() != 1)
+      return false;
+    Value index = indices.front();
+    if (index == loop.getInductionVar())
+      return staticCpuIndexVal(fn, loop.getLowerBound()) == 0;
+    auto offset = index.getDefiningOp<arith::SubIOp>();
+    return offset && offset.getLhs() == loop.getInductionVar() &&
+           offset.getRhs() == loop.getLowerBound();
+  };
+  if (!relative(store.getIndices(), score) || !relative(load.getIndices(), replay))
+    return {};
+  auto end = maxStaticCpuIndexVal(fn, score.getUpperBound());
+  if (!end)
+    if (auto bound = ranges.query(score.getUpperBound()))
+      end = bound->smax().getSExtValue();
+  auto first = ranges.query(score.getLowerBound());
+  if (!end || !first || first->smin().isNegative() ||
+      (*end > 0 && uint64_t(*end) > storage.getElements()))
+    return {};
+  if (!takesThen(guard, ranges)) {
     auto check = guard.getCondition().getDefiningOp<arith::CmpIOp>();
-    if (!store || !check || check.getPredicate() != arith::CmpIPredicate::slt ||
-        store.getIndices().size() != 1 ||
-        check.getLhs() != store.getIndices().front() ||
-        staticCpuIndexVal(fn, check.getRhs()).value_or(-1) < *end ||
-        !isKey(score, store.getIndices().front()))
-      return std::nullopt;
+    if (!check || check.getPredicate() != arith::CmpIPredicate::slt ||
+        check.getLhs() != store.getIndices().front())
+      return {};
+    auto capacity = ranges.query(check.getRhs());
+    if (!capacity || capacity->smin().slt(*end))
+      return {};
   }
-  if (!store)
-    return std::nullopt;
-  auto storage = store.getBuffer().getDefiningOp<LocalBuffer>();
-  if (!storage || storage.getElements() < uint64_t(*end) ||
-      storage->getBlock() != score->getBlock())
-    return std::nullopt;
-
-  BufferLoad load;
-  for (Operation &op : replay.getBody()->without_terminator()) {
-    if (isMemoryEffectFree(&op) || isa<OrderedSliceRead>(op))
-      continue;
-    auto candidate = dyn_cast<BufferLoad>(&op);
-    if (load || !candidate || candidate.getBuffer() != store.getBuffer() ||
-        candidate.getIndices().size() != 1 || !isKey(replay, candidate.getIndices().front()))
-      return std::nullopt;
-    load = candidate;
-  }
-  if (!load)
-    return std::nullopt;
+  // The strip replaces these two folds. Other effects inside either fold
+  // require their original iteration order.
+  auto movable = [&](Operation &op) {
+    return &op == guard || &op == store || &op == load || isa<OrderedSliceRead>(op) ||
+           isMemoryEffectFree(&op);
+  };
+  if (!llvm::all_of(score.getBody()->without_terminator(), movable) ||
+      !llvm::all_of(guard.thenBlock()->without_terminator(), movable) ||
+      !llvm::all_of(replay.getBody()->without_terminator(), movable))
+    return {};
   Value narrow = value.weightSplat->getOperand(0);
   if (auto extend = narrow.getDefiningOp<arith::ExtFOp>())
     narrow = extend.getIn();
   RetainedStrip strip{branch, replay, seed, load, store.getBuffer(), store.getValue(),
-                      peak.getRhs(), mass.getRhs(), narrow, {}, {}};
+                      peakTerm, massTerm, narrow, {}, {}};
   if (!collectPointwise(score, ValueRange{strip.record, strip.peak},
                         ValueRange{dot.dot->getResult(0), score.getInductionVar()},
                         strip.scoreOps) ||
       !collectPointwise(replay, ValueRange{strip.mass, strip.weight},
                         ValueRange{load.getResult(), replay.getInductionVar()},
                         strip.weightOps))
-    return std::nullopt;
+    return {};
   return strip;
 }
 
@@ -1432,8 +1486,8 @@ struct OnlineTiles {
     auto args = source.getRegionIterArgs();
     auto weightType = VectorType::get({rows, tokens}, online.weight.getType());
     bool nativeValue = online.add->hasAttr("cpu.pv_engine");
-    unsigned outIndex = retained ? 1 : 2;
-    unsigned massIndex = retained ? 0 : 1;
+    unsigned outIndex = online.outputSlot;
+    unsigned massIndex = online.massSlot;
     auto [full, exact] = stripEnd(b, source, lanes.front());
     // Column-major replay revisits the whole weight window for each slice.
     // Prefer streaming when that reuse would miss the private L1 cache.
@@ -1502,12 +1556,12 @@ struct OnlineTiles {
               auto peak = body.create<vector::ReductionOp>(
                   at, vector::CombiningKind::MAXNUMF,
                   point.vectorize(body, online.score, terms, lane));
-              Value center = body.create<arith::MaxNumFOp>(at, state[0], peak);
+              Value center = body.create<arith::MaxNumFOp>(at, state[online.peakSlot], peak);
               lane.map(online.peak, center);
               for (auto *op : online.scale)
                 body.clone(*op, lane);
               alpha = lane.lookupOrDefault(online.alpha);
-              next[base] = center;
+              next[base + online.peakSlot] = center;
               priorMass = body.create<arith::MulFOp>(at, priorMass, alpha);
             }
             point.vectorize(body, online.weights, terms, lane);
@@ -1537,7 +1591,7 @@ struct OnlineTiles {
               Value zero = body.create<arith::ConstantIntOp>(at, 0, 8);
               Value seen = body.create<arith::CmpIOp>(at, arith::CmpIPredicate::ne,
                                                      any, zero);
-              next[base + 3] = body.create<arith::OrIOp>(at, state[3], seen);
+              next[base + online.seenSlot] = body.create<arith::OrIOp>(at, state[online.seenSlot], seen);
             }
             alphas.push_back(alpha);
             next[base + outIndex] = state[outIndex];
@@ -1871,9 +1925,9 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
   };
   if (!commonBound(loop.getLowerBound()) || !commonBound(loop.getUpperBound()))
     return false;
-  auto online = matchOnlineStrip(loop, dot, rows);
+  auto online = projectOnlineCarries(loop, dot, rows);
   auto retained = !online && projection.values
-                      ? matchRetainedStrip(loop, dot, *projection.values)
+                      ? projectCachedReductions(loop, dot, *projection.values)
                       : std::nullopt;
   if (retained)
     online = OnlineValueStrip{{}, {}, {}, retained->mass, retained->weight, {},
@@ -1881,7 +1935,7 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
                               dyn_cast<arith::AddFOp>(projection.values->add),
                               projection.values->columns, {}, {}, retained->weightOps};
   auto initial = retained ? retained->seed :
-      online ? loop.getInitArgs()[2].getDefiningOp<OrderedLaneSplat>() : OrderedLaneSplat{};
+      online ? loop.getInitArgs()[online->outputSlot].getDefiningOp<OrderedLaneSplat>() : OrderedLaneSplat{};
   if (!initial)
     return false;
   if (space.hasAttr("cpu.value_width") &&
@@ -1914,6 +1968,10 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
   bool packKeys = depth > registerDepth && supportsNarrowOuterDot(dot) &&
                   !dot.dot->hasAttr("cpu.panel_engine");
 
+  if (retained) {
+    IRRewriter rw(space.getContext());
+    inlineThen(rw, retained->branch);
+  }
   OpBuilder b(&body.front());
   SmallVector<Operation *> original;
   for (Operation &op : body.without_terminator())
@@ -1947,12 +2005,8 @@ bool materializeOrderedTiles(Operation &space, const compilerinfra::TargetProfil
         strips.emit(b, loop, members, initial);
       continue;
     }
-    if (retained && op == retained->branch.getOperation()) {
+    if (retained && op == retained->replay.getOperation()) {
       replayStrips.emit(b, retained->replay, members, initial);
-      for (auto &member : members)
-        for (auto [branch, replay] :
-             llvm::zip_equal(retained->branch.getResults(), retained->replay.getResults()))
-          member.map(branch, member.lookup(replay));
       continue;
     }
     bool common = op->hasAttr("cpu.task_setup") || isa<memref::AllocaOp>(op) ||

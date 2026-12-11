@@ -7,6 +7,7 @@
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "intentdsl/levels/structured/shared/ir/OnlinePair.h"
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -160,6 +161,12 @@ void groupScoreGuards(OrderedOwnerSpace space, const OwnerReuse &reuse,
   }
 }
 
+void markOnlineScale(scf::ForOp loop, Value scale) {
+  auto marker = UnitAttr::get(loop.getContext());
+  loop->setAttr("cpu.online_pair", marker);
+  scale.getDefiningOp()->setAttr("cpu.online_alpha", marker);
+}
+
 shared::OnlineLanes::Kind laneKind(Operation *op) {
   return isa<OrderedLaneSplat>(op) ? shared::OnlineLanes::Broadcast
                                   : shared::OnlineLanes::Other;
@@ -175,37 +182,49 @@ Value broadcastWeight(OpBuilder &b, Location loc, Value value, Type type,
 // A contiguous memory-fed score needs only a load and arithmetic. Its peak
 // and mass are independent SIMD reductions. Fusing them here introduces a
 // scalar dependent exponential and rescales the running mass at every point.
-bool useIndependentSimdReductions(OrderedOwnerSpace space, func::FuncOp fn,
+bool hasContiguousReductionSource(scf::ForOp loop, func::FuncOp fn,
                                   const RowMachine &machine) {
-  if (!space->hasAttr("cpu.row_projection"))
-    return false;
-  auto loops = space.getBody().front().getOps<scf::ForOp>();
-  auto first = loops.begin();
-  if (first == loops.end())
-    return false;
-  auto peak = *first;
-  auto hi = getConstantIntValue(peak.getUpperBound());
+  auto hi = getConstantIntValue(loop.getUpperBound());
   if (!hi || *hi < machine.vectorBits / 32 ||
-      getConstantIntValue(peak.getLowerBound()) != 0 ||
-      getConstantIntValue(peak.getStep()) != 1)
+      getConstantIntValue(loop.getLowerBound()) != 0 ||
+      getConstantIntValue(loop.getStep()) != 1 || loop.getNumResults() != 1)
     return false;
-  auto loads = peak.getBody()->getOps<memref::LoadOp>();
-  if (!llvm::hasSingleElement(loads))
+  SmallVector<Operation *> combiners;
+  Value term = matchReduction(loop.getRegionIterArgs(), 0, combiners);
+  if (!term || combiners.size() != 1 ||
+      !isa<arith::MaxNumFOp, arith::MaximumFOp>(combiners.front()))
     return false;
-  auto load = *loads.begin();
-  auto buffer = dyn_cast<BlockArgument>(load.getMemref());
-  if (!buffer || buffer.getOwner() != &fn.front() || load.getIndices().empty() ||
-      load.getIndices().back() != peak.getInductionVar() ||
-      llvm::is_contained(load.getIndices().drop_back(), peak.getInductionVar()))
+
+  // Charge only producers of the reduced value. Independent work in the
+  // same block does not change its load stride or arithmetic cost.
+  SmallVector<Value> pending{term};
+  DenseSet<Value> visited;
+  memref::LoadOp source;
+  while (!pending.empty()) {
+    Value value = pending.pop_back_val();
+    if (loop.isDefinedOutsideOfLoop(value) || value == loop.getInductionVar() ||
+        !visited.insert(value).second)
+      continue;
+    auto *op = value.getDefiningOp();
+    if (auto read = dyn_cast_or_null<memref::LoadOp>(op)) {
+      if (source || read.getIndices().empty() ||
+          read.getIndices().back() != loop.getInductionVar() ||
+          llvm::any_of(read.getIndices().drop_back(), [&](Value index) {
+            return !loop.isDefinedOutsideOfLoop(index);
+          }))
+        return false;
+      source = read;
+    } else {
+      if (!op || op->getDialect() != loop.getContext()->getLoadedDialect<arith::ArithDialect>())
+        return false;
+      llvm::append_range(pending, op->getOperands());
+    }
+  }
+  auto buffer = source ? dyn_cast<BlockArgument>(source.getMemref()) : BlockArgument{};
+  if (!buffer || buffer.getOwner() != &fn.front())
     return false;
-  auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(
-      buffer.getArgNumber(), "cpu.strides");
-  if (!strides || strides.empty() || strides.asArrayRef().back() != 1)
-    return false;
-  return llvm::all_of(peak.getBody()->without_terminator(), [&](Operation &op) {
-    return &op == load.getOperation() ||
-           op.getName().getDialectNamespace() == "arith";
-  });
+  auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(buffer.getArgNumber(), "cpu.strides");
+  return strides && !strides.empty() && strides.asArrayRef().back() == 1;
 }
 
 // Express the lanes of a pointwise slice expression as a reduction loop.
@@ -303,11 +322,7 @@ struct OnlineContractions
     lanes.scalarScoreGuardMarker = scoreGuardMarker;
     if (auto *machine = profile.services.get<RowMachine>();
         machine && machine->panelRowSweeps)
-      lanes.scalarStrip = [](scf::ForOp loop, Value alpha) {
-        auto marker = UnitAttr::get(loop.getContext());
-        loop->setAttr("cpu.online_pair", marker);
-        alpha.getDefiningOp()->setAttr("cpu.online_alpha", marker);
-      };
+      lanes.scalarStrip = markOnlineScale;
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       auto mode = fn->getAttrOfType<StringAttr>("kir.normalization");
       if (!mode || mode.getValue() != "online-eligible")
@@ -318,17 +333,12 @@ struct OnlineContractions
         auto *machine = profile.services.get<RowMachine>();
         auto *facts = profile.services.get<CallFacts>();
         auto batch = space->getAttrOfType<IntegerAttr>("cpu.owner_batch");
-        if (!machine || !facts || useIndependentSimdReductions(space, fn, *machine) ||
+        if (!machine || !facts ||
             space->hasAttr("cpu.score_tile") ||
             space->hasAttr("cpu.fold_tile") ||
             space->hasAttr("cpu.owner_pitch") ||
             (batch && batch.getInt() > machine->packedOwners))
           return WalkResult::advance();
-        auto markStrip = [](scf::ForOp loop, Value alpha) {
-          auto marker = UnitAttr::get(loop.getContext());
-          loop->setAttr("cpu.online_pair", marker);
-          alpha.getDefiningOp()->setAttr("cpu.online_alpha", marker);
-        };
         bool splitPanel = space->hasAttr("cpu.batch_score_window") && batch &&
                           canTileDecodeFolds(space, profile, batch.getInt(), /*paged=*/false);
         bool pagedPanel = !splitPanel && batch &&
@@ -368,8 +378,14 @@ struct OnlineContractions
           }
         }
         auto scalarLanes = lanes;
+        auto independentSource = [&](scf::ForOp peak) {
+          return hasContiguousReductionSource(peak, fn, *machine);
+        };
+        llvm::function_ref<bool(scf::ForOp)> independent(independentSource);
+        if (space->hasAttr("cpu.row_projection"))
+          scalarLanes.preferIndependent = &independent;
         if (decodePanel)
-          scalarLanes.scalarStrip = markStrip;
+          scalarLanes.scalarStrip = markOnlineScale;
         if (machine->panelRowSweeps && machine->ownerStackBytes) {
           auto geometry = space->getAttrOfType<DictionaryAttr>("cpu.vector_panel");
           auto slots = geometry ? geometry.getAs<IntegerAttr>("score_slots")

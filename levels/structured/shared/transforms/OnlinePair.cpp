@@ -493,6 +493,8 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
         !isa<arith::MaximumFOp, arith::MaxNumFOp>(combine[0]) ||
         !reorderable(peak, combine[0]))
       return rw.notifyMatchFailure(peak, "peak is not a reorderable maximum");
+    if (lanes.preferIndependent && (*lanes.preferIndependent)(peak))
+      return rw.notifyMatchFailure(peak, "target prefers independent SIMD reductions");
     if (!replayable(peak) || !replayable(mass))
       return rw.notifyMatchFailure(peak, "panel bodies have competing effects");
     Value peakResult = peak.getResult(0);

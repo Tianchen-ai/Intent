@@ -31,6 +31,8 @@ struct OnlineLanes {
   // A scalar exponential is shared by all elements of a carried value.
   bool scalarWeights = false;
   bool versionRuntimeScale = true;
+  // Local cost of revisiting this particular producer instead of fusing it.
+  const llvm::function_ref<bool(mlir::scf::ForOp)> *preferIndependent = nullptr;
   // A synthesized guard around originally unconditional score producers.
   llvm::StringRef scalarScoreGuardMarker;
   // Expose the scale boundary to a consumer that can realize a scalar pair
