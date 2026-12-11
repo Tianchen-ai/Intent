@@ -30,7 +30,6 @@ using namespace compilerinfra;
 using namespace mlir;
 using intentdsl::wefthost::formatWeftAbiDtype;
 using intentdsl::wefthost::formatWeftCarrier;
-using intentdsl::wefthost::HostDefI64Op;
 using intentdsl::wefthost::makeWeftConstAttr;
 using intentdsl::wefthost::MatrixProgramOp;
 using intentdsl::wefthost::parseWeftScalar;
@@ -68,7 +67,6 @@ struct WeftTypeSpec {
 
 struct SlotSpec {
   WeftTypeSpec t;
-  intentdsl::cpu::PanelView view;
   SmallVector<int64_t> panelStrides;
   bool writes;
 };
@@ -368,7 +366,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   // was materialized at cpu@vectorized.
   intentdsl::cpu::materializeRegisterTile(fn);
   auto &dot = intentdsl::cpu::calculation(domain);
-  StringRef kind = dot.getName().stripDialect();
   auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
   auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
   auto implAttr = domain.getAttrOfType<StringAttr>("cpu.implementation");
@@ -378,31 +375,10 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   auto packingAttr = domain.getAttrOfType<StringAttr>("cpu.packing");
   StringRef packing = packingAttr ? packingAttr.getValue() : StringRef();
-  bool routed = domain.hasAttr("cpu.route_storage");
   using intentdsl::cpu::MatrixEngine;
   auto engine = intentdsl::cpu::matrixEngine(domain);
   bool usesBrgemm = engine == MatrixEngine::Brgemm;
-  bool matrixBF16 = engine == MatrixEngine::MatrixBFloat;
-  bool padRoutedRows = routed && matrixBF16;
-
-  int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
   int64_t mr = tile[0], nr = tile[1];
-  auto geometry = intentdsl::cpu::readPackedPanelGeometry(domain);
-
-  auto slotOf = [](Value v) { return cast<BlockArgument>(v).getArgNumber(); };
-  auto argStrides = [&](unsigned s) {
-    return fn.getArgAttrOfType<DenseI64ArrayAttr>(s, "cpu.strides");
-  };
-  auto argShape = [&](unsigned s) {
-    return fn.getArgAttrOfType<DenseI64ArrayAttr>(s, "cpu.shape");
-  };
-
-  Value dstArg = domain.getOperand(0);
-  auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
-      intentdsl::cpu::matrixRouting(domain);
-  bool grouped = offsetsSlot >= 0;
-
-  Type f32Ty = Float32Type::get(ctx);
 
   if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, true)) ||
       failed(intentdsl::cpu::materializeMatrixPanelEngines(fn, true)))
@@ -410,6 +386,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   intentdsl::cpu::materializeHostThreadPartition(fn, true);
   intentdsl::cpu::materializeRoutedScatter(fn);
   intentdsl::cpu::materializeHostPreparations(fn, true);
+  if (failed(intentdsl::cpu::materializeValuePanelHost(fn)))
+    return failure();
   intentdsl::cpu::MatrixBuffers buffers(fn);
   SmallVector<SlotSpec, 8> slots;
   for (auto view : task->getRegion(0).front().getOps<intentdsl::cpu::PanelView>()) {
@@ -419,7 +397,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     for (auto [dim, axis] : llvm::zip(type.dims, type.axes))
       if (axis == 2 && dim < 0)
         dim = -2;
-    slots.push_back({std::move(type), view, SmallVector<int64_t>(view.getStrides()),
+    slots.push_back({std::move(type), SmallVector<int64_t>(view.getStrides()),
                      view.getWrites()});
   }
 
@@ -427,15 +405,13 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   OpBuilder b(&fn.front().front());
 
   SmallVector<Attribute> viewTypes, argWrites;
-  SmallVector<int64_t> taskRanks, contigSlots, stridedSlots, flatStrides;
+  SmallVector<int64_t> taskRanks, contigSlots, stridedSlots;
   for (auto [i, sl] : llvm::enumerate(slots)) {
     taskRanks.push_back(int64_t(sl.t.dims.size()));
     if (sl.panelStrides.empty())
       contigSlots.push_back(int64_t(i));
     else
       stridedSlots.push_back(int64_t(i));
-    for (int64_t pst : sl.panelStrides)
-      flatStrides.push_back(pst);
     viewTypes.push_back(TypeAttr::get(sl.t.viewType(ctx)));
     argWrites.push_back(b.getBoolAttr(sl.writes));
   }
@@ -494,7 +470,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     return b.create<TaskConstOp>(loc, b.getIndexType(), b.getIndexAttr(n));
   };
   Type i1Ty = b.getI1Type();
-  Type i32Ty = b.getI32Type();
   auto emitDimAssume = [&](Value sym, StringRef pred, int64_t boundVal) {
     Value cst = index(boundVal);
     Value cond =
@@ -551,354 +526,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   b.setInsertionPointToEnd(&hBb);
   b.create<intentdsl::wefthost::EndOp>(loc);
 
-  intentdsl::cpu::HostBuilder host(b, loc, "weft_host");
-
-  Type u16Ty = IntegerType::get(ctx, 16, IntegerType::Unsigned);
-
-  auto emitDef = [&](Value inVal, int64_t maxBound,
-                     bool isMut = false) -> Value {
-    if (!isMut) {
-      Operation *def = inVal.getDefiningOp();
-      auto mutAttr = isa_and_nonnull<HostDefI64Op>(def)
-                         ? def->getAttrOfType<BoolAttr>("is_mut")
-                         : BoolAttr{};
-      if (!mutAttr || !mutAttr.getValue())
-        return inVal;
-    }
-    SmallVector<NamedAttribute, 2> attrs{
-        b.getNamedAttr("is_mut", b.getBoolAttr(isMut))};
-    if (maxBound >= 0)
-      attrs.push_back(
-          b.getNamedAttr("max_bound", b.getI64IntegerAttr(maxBound)));
-    return b
-        .create<intentdsl::wefthost::HostDefI64Op>(
-            loc, TypeRange{b.getIndexType()}, ValueRange{inVal}, attrs)
-        ->getResult(0);
-  };
-  auto emitAssign = [&](Value dst, Value val) {
-    b.create<intentdsl::wefthost::HostAssignOp>(loc, TypeRange{},
-                                                ValueRange{dst, val});
-  };
-  auto emitGuardContinue = [&](Value cond) {
-    b.create<intentdsl::wefthost::HostGuardContinueOp>(loc, TypeRange{},
-                                                       ValueRange{cond});
-  };
-  auto emitGuardStatus = [&]() {
-    Value bad = b.create<intentdsl::wefthost::HostStatusNonzeroOp>(
-                     loc, TypeRange{i1Ty}, ValueRange{})
-                    ->getResult(0);
-    emitGuardContinue(bad);
-  };
-
-  auto *tlsLhsPrep = buffers.streamLeft, *tlsRhsPrep = buffers.streamRight;
-  int64_t mbStatic = mr > 0 ? (M + mr - 1) / mr : 0;
-  int64_t ncStatic = nr > 0 ? (N + nr - 1) / nr : 0;
-  int64_t jobsStatic = G * mbStatic * ncStatic;
-  auto stream = domain.getAttrOfType<IntegerAttr>("cpu.stream_panel_group");
-  bool useTlsPanelStream = bool(stream);
-  int64_t tlsCg = stream ? stream.getInt() : 0;
-
-  host.enter(&hBb);
-  Value z0 = host.index(0), c1 = host.index(1);
-  Value M_v = host.index(M), N_v = host.index(N), K_v = host.index(K),
-        G_v = host.index(G);
-  Value mr_v = host.index(mr), nr_v = host.index(nr);
-  Value mb_v = host.index(mbStatic), nc_v = host.index(ncStatic),
-        jobs_v = host.index(jobsStatic);
-
-  auto workspace = buffers.bindWorkspace(b);
-  auto [leftBuf, rhsBuf, membersBuf, scratchBuf] = workspace.slots;
-  Value routedTailBuffer;
-  constexpr int64_t tailSlot = 3;
-  if (padRoutedRows)
-    routedTailBuffer = host.allocate(host.mul(workersVal, host.index(mr * K)),
-                                     u16Ty, tailSlot, "heap", 2, std::nullopt,
-                                     workspace.heapBuffers, workspace.heapSlots);
-
-  bool fuseHostParallel =
-      !useTlsPanelStream && !buffers.preparations.empty() &&
-      llvm::all_of(buffers.preparations, [](Operation *pop) {
-        StringRef pk = pop->getAttrOfType<StringAttr>("kind").getValue();
-        return pk == "widen-lhs-f32" || pk == "widen-pack-rhs-f32" ||
-               pk == "pack-rhs-panels" || pk == "pack-vnni" ||
-               pk == "decode-quant-block-lhs" ||
-               pk == "decode-quant-block-rhs";
-      });
-  Block *teamRootBb = &hBb;
-  if (fuseHostParallel) {
-    host.enter(&hBb);
-    int64_t effG = G > 0 ? G : 1;
-    bool workEnough = jobsStatic > 1 || effG * M * K >= 8192 ||
-                      effG * ncStatic * K * nr >= 8192;
-    Value parIf = workEnough
-                      ? host.cmp(arith::CmpIPredicate::sgt, workersVal, c1)
-                      : Value{};
-    if (!workEnough)
-      parIf = b.create<arith::ConstantIntOp>(loc, 0, 1);
-    teamRootBb = host.team(workersVal, parIf, usesBrgemm, matrixBF16);
-  }
-
-  if (!useTlsPanelStream &&
-      failed(buffers.prepare(
-          b, teamRootBb, [&](Operation *pop, bool more) -> LogicalResult {
-            bool hasNextPrep = more && fuseHostParallel;
-            StringRef pk = pop->getAttrOfType<StringAttr>("kind").getValue();
-            Value dstBuf = workspace.binding.lookup(pop->getOperands().back());
-            SmallVector<int64_t> opSlots;
-            for (Value v : pop->getOperands().drop_back())
-              opSlots.push_back(slotOf(v));
-
-            intentdsl::cpu::PanelHost panel{host, b,    *pop, hostArgs, dstBuf,
-                                            z0,   c1,   M_v,  N_v,      K_v,
-                                            nr_v, nc_v, K,    nr};
-            if (auto hostRegion = cast<intentdsl::cpu::PreparePanels>(pop).getHostRegion()) {
-              SmallVector<Value> sources;
-              for (int64_t slot : opSlots)
-                sources.push_back(hostArgs[slot]);
-              return intentdsl::cpu::inlinePanelLoop(
-                  b, *pop, sources, dstBuf,
-                  {z0, c1, M_v, N_v, K_v, nr_v, nc_v, G_v, workersVal}, *hostRegion);
-            }
-            if (intentdsl::cpu::hasPanelLoop(pk)) {
-              if (failed(panel.pack(
-                      [&](llvm::function_ref<Value()> count, bool,
-                          bool separateTeam) {
-                        Value guard;
-                        if (separateTeam)
-                          guard = host.cmp(arith::CmpIPredicate::sgt, count(), c1);
-                        else if (!fuseHostParallel)
-                          guard = b.create<arith::ConstantIntOp>(
-                              loc, pop->hasAttr("cpu.parallel_pack"), 1);
-                        return host.distributedLoop(
-                            z0, count(), c1, hasNextPrep, false, "static", 0,
-                            false, fuseHostParallel ? Value{} : workersVal, guard);
-                      })))
-                return failure();
-            } else {
-              return pop->emitError("unsupported Weft host preparation kind ")
-                     << pk;
-            }
-            return success();
-          })))
-    return failure();
-
-  bool windowed = (kind == "window_contract");
-  int64_t headExt = 1, chunkExt = 1;
-  if (windowed) {
-    auto outSh = argShape(slotOf(dstArg));
-    headExt = std::max<int64_t>(1, outSh[2]);
-    chunkExt = std::max<int64_t>(1, outSh[1]);
-  }
-
-  host.enter(teamRootBb);
-  auto extentHi = [](int64_t e) -> int64_t {
-    return e < 0 ? -1 : (e == 0 ? 0 : e - 1);
-  };
-  Block *jobsIfBb = host.guard(host.cmp(arith::CmpIPredicate::sgt, jobs_v, z0));
-  host.enter(jobsIfBb);
-  bool use2DGrid = domain.hasAttr("cpu.grid_2d");
-  Block *tlsParBb = nullptr;
-  Value tlsATileBuf, tlsBGrpBuf;
-  Value vG, vC, vR, vCiLocal, vEnd;
-  if (useTlsPanelStream) {
-    int64_t ldaPad = geometry.lhsRowStride;
-    Value ntVal = host.min(nc_v, workersVal);
-    tlsParBb = host.team(ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1),
-                        usesBrgemm, matrixBF16);
-    host.enter(tlsParBb);
-    auto intervals = intentdsl::cpu::bindHostThreadPartition(
-        b, task, mb_v, nc_v, z0, c1);
-    Value c0_t = intervals[0], c1_t = intervals[1];
-    tlsBGrpBuf = host.allocate(host.index(tlsCg * K * nr), f32Ty, 1, "tls", 4,
-                               tlsCg * K * nr);
-    tlsATileBuf =
-        host.allocate(host.index(mr * ldaPad), f32Ty, 0, "tls", 4, mr * ldaPad);
-    Block *okIf = host.guard(
-        host.bitAnd(host.cmp(arith::CmpIPredicate::ne, tlsBGrpBuf, z0),
-                    host.cmp(arith::CmpIPredicate::ne, tlsATileBuf, z0)));
-    host.enter(okIf);
-    Block *cbBb = host.loop(c0_t, c1_t, host.index(tlsCg));
-    host.enter(cbBb);
-    Value cbIv = cbBb->getArgument(0);
-    Value ceVal = host.min(host.add(cbIv, host.index(tlsCg)), c1_t);
-    if (failed(intentdsl::cpu::inlinePanelLoop(
-            b, *tlsRhsPrep, hostArgs[slotOf(tlsRhsPrep->getOperand(0))],
-            tlsBGrpBuf, {cbIv, z0, c1, ceVal, N_v, K_v, nr_v, nc_v}, 1)))
-      return failure();
-    host.enter(cbBb);
-    Block *riBb = host.loop(z0, mb_v, c1);
-    host.enter(riBb);
-    Value riIv = riBb->getArgument(0);
-    emitGuardStatus();
-    Value rW = host.mul(riIv, mr_v);
-    Value RW = host.min(host.sub(M_v, rW), mr_v);
-    if (failed(intentdsl::cpu::inlinePanelLoop(
-            b, *tlsLhsPrep, hostArgs[slotOf(tlsLhsPrep->getOperand(0))],
-            tlsATileBuf, {rW, z0, c1, RW, N_v, K_v, nr_v, nc_v}, 1)))
-      return failure();
-    host.enter(riBb);
-    Block *ciBb = host.loop(cbIv, ceVal, c1);
-    host.enter(ciBb);
-    Value ciIv = ciBb->getArgument(0);
-    emitGuardStatus();
-    vG = emitDef(z0, 0);
-    vC = emitDef(host.mul(ciIv, nr_v), extentHi(N));
-    vR = emitDef(host.mul(riIv, mr_v), extentHi(M));
-    vCiLocal = emitDef(host.sub(ciIv, cbIv), tlsCg - 1);
-    vEnd = M_v;
-  } else if (use2DGrid) {
-    if (!fuseHostParallel) {
-      Value ntVal = host.min(jobs_v, workersVal);
-      Block *parBb = host.team(
-          ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1), usesBrgemm,
-          matrixBF16);
-      host.enter(parBb);
-    }
-    auto [c0_t, c1_t, r0_t, r1_t] = intentdsl::cpu::bindHostThreadPartition(
-        b, task, mb_v, nc_v, z0, c1);
-    Block *ciBb = host.loop(c0_t, c1_t, c1);
-    host.enter(ciBb);
-    Value ciIv = ciBb->getArgument(0);
-    Block *riBb = host.loop(r0_t, r1_t, c1);
-    host.enter(riBb);
-    Value riIv = riBb->getArgument(0);
-    emitGuardStatus();
-    vG = emitDef(z0, 0);
-    vC = emitDef(host.mul(ciIv, nr_v), extentHi(N));
-    vR = emitDef(host.mul(riIv, mr_v), extentHi(M));
-    vEnd = M_v;
-  } else {
-    if (!fuseHostParallel) {
-      Value ntVal = host.min(jobs_v, workersVal);
-      Block *parBb = host.team(
-          ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1), usesBrgemm,
-          matrixBF16);
-      host.enter(parBb);
-    }
-    Block *ptBb = host.distributedLoop(z0, jobs_v, c1, true);
-    host.enter(ptBb);
-    Value jobIv = ptBb->getArgument(0);
-    emitGuardStatus();
-    Value perBatch = host.mul(nc_v, mb_v);
-    vG = emitDef(perBatch ? host.div(jobIv, perBatch) : z0, extentHi(G));
-    Value rem = host.rem(jobIv, perBatch);
-    vC = emitDef(host.mul(host.div(rem, mb_v), nr_v), extentHi(N));
-    vR = emitDef(host.mul(host.rem(rem, mb_v), mr_v),
-                 grouped ? -1 : extentHi(M), grouped);
-    vEnd = grouped ? emitDef(M_v, -1, true) : M_v;
-  }
-
-  Value vBatch, vChunk, vHead;
-  if (windowed) {
-    Value hCst = host.index(std::max<int64_t>(1, headExt));
-    Value chCst = host.index(std::max<int64_t>(1, chunkExt));
-    vHead = host.rem(vG, hCst);
-    Value vGDivH = host.div(vG, hCst);
-    vChunk = host.rem(vGDivH, chCst);
-    vBatch = host.div(vGDivH, chCst);
-  } else {
-    vBatch = vChunk = vHead = z0;
-  }
-  if (grouped) {
-    Value offLo = host.loadIndex(
-        hostArgs[offsetsSlot], host.mul(vG, host.index(offsetsStride)), i32Ty);
-    Value offHi = host.loadIndex(
-        hostArgs[offsetsSlot],
-        host.mul(host.add(vG, c1), host.index(offsetsStride)), i32Ty);
-    if (routed) {
-      std::tie(vR, vEnd) = intentdsl::cpu::routedPanel(host, offLo, offHi, vR, M_v);
-    } else {
-      emitAssign(vR, host.add(vR, offLo));
-      emitAssign(vEnd, offHi);
-      emitGuardContinue(host.cmp(arith::CmpIPredicate::sge, vR, vEnd));
-    }
-  }
-  Value vDest = vR, vSrc = vR;
-  if (routed) {
-    int64_t multBound = std::max<int64_t>(1, multiplicity);
-    vDest =
-        emitDef(host.loadIndex(hostArgs[routesSlot],
-                               host.mul(vR, host.index(routesStride)), i32Ty),
-                -1);
-    vSrc = host.div(vDest, host.index(multBound));
-  }
-  Value vRows =
-      emitDef(host.min(host.sub(vEnd, vR), mr_v), std::max<int64_t>(0, mr));
-  Value vCols =
-      emitDef(host.min(host.sub(N_v, vC), nr_v), std::max<int64_t>(0, nr));
-
-  intentdsl::cpu::PanelOrigin origin{z0,
-                                     vG,
-                                     vC,
-                                     vR,
-                                     vSrc,
-                                     vDest,
-                                     vBatch,
-                                     vChunk,
-                                     vHead,
-                                     K_v,
-                                     std::max<int64_t>(1, nr),
-                                     std::max<int64_t>(1, multiplicity)};
-
-  intentdsl::cpu::PanelAddressBindings addresses{
-      hostArgs, workspace.slots, origin, M_v, nr_v, nc_v,
-      tlsATileBuf, tlsBGrpBuf, vCiLocal, {}};
-  SmallVector<Value> slotPtrs;
-  for (auto [i, sl] : llvm::enumerate(slots))
-    slotPtrs.push_back(addresses.bind(b, sl.view, i));
-
-  auto callPanel = [&](Value lhs, Value rows) {
-    SmallVector<Value> args(slotPtrs.begin(), slotPtrs.end());
-    if (lhs)
-      args[0] = lhs;
-    intentdsl::cpu::invokePanel(b, loc, args, rows, vCols, flatStrides);
-  };
-  if (padRoutedRows) {
-    Block *dispatch = b.getInsertionBlock();
-    Value full = host.cmp(arith::CmpIPredicate::eq, vRows, mr_v);
-    host.enter(host.guard(full));
-    callPanel({}, mr_v);
-    host.enter(dispatch);
-    host.enter(host.guard(host.logicalNot(full)));
-    Value worker =
-        b.create<intentdsl::wefthost::HostOmpTidOp>(loc, b.getIndexType())
-            ->getResult(0);
-    Value scratch = host.address(u16Ty, false, routedTailBuffer,
-                                 host.mul(worker, host.index(mr * K)));
-    Value live = host.mul(vRows, K_v);
-    host.span("memcpy", {scratch, slotPtrs[0], live}, 2);
-    Value padding = host.address(u16Ty, false, scratch, live);
-    host.span("zero", {padding, host.mul(host.sub(mr_v, vRows), K_v)}, 2);
-    callPanel(scratch, mr_v);
-    host.enter(dispatch);
-  } else {
-    callPanel({}, vRows);
-  }
-
-  if (routed)
-    intentdsl::cpu::bindRoutedScatter(
-        b, task, {hostArgs[routesSlot], hostArgs[slotOf(dstArg)], slotPtrs.back(),
-                  vR, vC, vRows, vCols, z0, c1});
-
-  if (useTlsPanelStream && tlsParBb) {
-    host.enter(tlsParBb);
-    b.create<intentdsl::wefthost::HostFreeOp>(
-        loc, TypeRange{}, ValueRange{tlsATileBuf},
-        ArrayRef<NamedAttribute>{
-            b.getNamedAttr("ws_slot", b.getI64IntegerAttr(0))});
-    b.create<intentdsl::wefthost::HostFreeOp>(
-        loc, TypeRange{}, ValueRange{tlsBGrpBuf},
-        ArrayRef<NamedAttribute>{
-            b.getNamedAttr("ws_slot", b.getI64IntegerAttr(1))});
-  }
-
-  host.enter(&hBb);
-  if (routedTailBuffer)
-    b.create<intentdsl::wefthost::HostFreeOp>(
-        loc, TypeRange{}, ValueRange{routedTailBuffer},
-        ArrayRef<NamedAttribute>{
-            b.getNamedAttr("ws_slot", b.getI64IntegerAttr(tailSlot))});
-  buffers.releaseWorkspace(b, workspace);
+  b.setInsertionPoint(hBb.getTerminator());
+  intentdsl::cpu::bindMatrixHost(b, task, hostArgs, workersVal);
 
   SmallVector<Operation *> toErase;
   for (auto &op : fn.front())

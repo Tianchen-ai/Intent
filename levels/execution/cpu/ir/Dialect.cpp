@@ -14,6 +14,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
+#include "mlir/Interfaces/InferIntRangeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
@@ -54,6 +55,26 @@ struct CpuPanelOffsetModel
     llvm::append_range(out.coordinates, offset.getIndices());
     llvm::append_range(out.staticStrides, offset.getStrides());
     return success();
+  }
+};
+
+struct HostIndexVarRange
+    : InferIntRangeInterface::ExternalModel<HostIndexVarRange, HostIndexVar> {
+  void inferResultRanges(Operation *op, ArrayRef<ConstantIntRanges> ranges,
+                         SetIntRangeFn setRange) const {
+    intrange::detail::defaultInferResultRangesFromOptional(
+        cast<InferIntRangeInterface>(op), ranges, setRange);
+  }
+  void inferResultRangesFromOptional(Operation *op, ArrayRef<IntegerValueRange>,
+                                     SetIntLatticeFn setRange) const {
+    auto binding = cast<HostIndexVar>(op);
+    auto upper = binding.getMaxBound();
+    if (!upper) {
+      setRange(binding.getValue(), ConstantIntRanges::maxRange(64));
+      return;
+    }
+    APInt lo(64, 0), hi(64, *upper);
+    setRange(binding.getValue(), ConstantIntRanges(lo, hi, lo, hi));
   }
 };
 
@@ -283,6 +304,7 @@ void intentdsl::cpu::CpuDialect::initialize() {
       >();
   auto *ctx = getContext();
   PanelOffset::attachInterface<CpuPanelOffsetModel>(*ctx);
+  HostIndexVar::attachInterface<HostIndexVarRange>(*ctx);
   OrderedOwnerSpace::attachInterface<CpuOwnerSpaceIndexedRegionModel>(*ctx);
   OrderedSliceRead::attachInterface<
       CpuSliceTiledAccessModel<OrderedSliceRead, false>>(*ctx);

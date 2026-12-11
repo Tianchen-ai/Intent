@@ -45,6 +45,13 @@ void invokePanel(mlir::OpBuilder &, mlir::Location, mlir::ValueRange views,
                  llvm::ArrayRef<int64_t> strides = {},
                  mlir::Value brgemm = {}, mlir::Value scratch = {},
                  mlir::Value externalAccumulator = {});
+mlir::LogicalResult materializeValuePanelHost(mlir::func::FuncOp);
+void bindMatrixHost(mlir::OpBuilder &, mlir::Operation *task,
+                    mlir::ValueRange arguments, mlir::Value workers);
+struct MatrixJobCounts {
+  int64_t rows, columns, jobs;
+};
+MatrixJobCounts matrixJobCounts(mlir::Operation &domain);
 std::array<mlir::Value, 4>
 bindHostThreadPartition(mlir::OpBuilder &, mlir::Operation *task,
                         mlir::Value rowTiles, mlir::Value columnTiles,

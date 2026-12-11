@@ -127,6 +127,41 @@ struct LowerPanelInvoke : OpConversionPattern<intentdsl::cpu::PanelInvoke> {
     return success();
   }
 };
+
+struct LowerHostIndexVar : OpConversionPattern<intentdsl::cpu::HostIndexVar> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::HostIndexVar op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<HostDefI64Op>(
+        op, op.getType(), args.getInput(), op.getIsMutableAttr(), op.getMaxBoundAttr());
+    return success();
+  }
+};
+
+struct LowerPanelWorkspaceAcquire
+    : OpConversionPattern<intentdsl::cpu::PanelWorkspaceAcquire> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelWorkspaceAcquire op,
+                                OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<HostAllocOp>(
+        op, op.getType(), args.getCount(), args.getCleanup(), op.getElementAttr(),
+        op.getSlotAttr(), op.getPlacementAttr(), op.getElementBytesAttr(),
+        op.getStaticCountAttr(), op.getCleanupSlotsAttr());
+    return success();
+  }
+};
+
+struct LowerPanelWorkspaceRelease
+    : OpConversionPattern<intentdsl::cpu::PanelWorkspaceRelease> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelWorkspaceRelease op,
+                                OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<HostFreeOp>(op, args.getPointer(), op.getSlotAttr(), UnitAttr{});
+    return success();
+  }
+};
 struct LowerPanelViewPointer
     : OpConversionPattern<intentdsl::cpu::PanelViewPointer> {
   using OpConversionPattern::OpConversionPattern;
@@ -246,6 +281,30 @@ struct LowerHostAllocation : OpConversionPattern<HostAllocOp> {
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
+  using namespace intentdsl::cpu;
+  gate.illegalOps.insert(HostThreadId::getOperationName().str());
+  gate.illegalOps.insert(HostErrorPending::getOperationName().str());
+  gate.illegalOps.insert(HostContinueIf::getOperationName().str());
+  gate.illegalOps.insert(HostIndexVar::getOperationName().str());
+  gate.illegalOps.insert(HostIndexAssign::getOperationName().str());
+  gate.illegalOps.insert(PanelWorkspaceAcquire::getOperationName().str());
+  gate.illegalOps.insert(PanelWorkspaceRelease::getOperationName().str());
+  compilerinfra::PatternContribution hostSchedule;
+  hostSchedule.name = "host-schedule";
+  hostSchedule.at = "weft@realized";
+  hostSchedule.kind = compilerinfra::PatternKind::Conversion;
+  hostSchedule.populate = [](RewritePatternSet &patterns, TypeConverter *types,
+                              const compilerinfra::TargetProfile &) {
+    using intentdsl::cpu::detail::LowerPackingPrimitive;
+    patterns.add<LowerHostIndexVar, LowerPanelWorkspaceAcquire,
+                 LowerPanelWorkspaceRelease,
+                 LowerPackingPrimitive<HostIndexAssign, HostAssignOp>,
+                 LowerPackingPrimitive<HostContinueIf, HostGuardContinueOp>,
+                 LowerPackingPrimitive<HostErrorPending, HostStatusNonzeroOp>,
+                 LowerPackingPrimitive<HostThreadId, HostOmpTidOp>>(
+        *types, patterns.getContext());
+  };
+  unit.patterns.push_back({std::move(hostSchedule), COMPILERINFRA_SOURCE});
   gate.illegalOps.insert(intentdsl::cpu::Mx8Scale::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::Mx8StoreScale::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::Mx8StoreProduct::getOperationName().str());

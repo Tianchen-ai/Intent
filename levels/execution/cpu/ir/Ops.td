@@ -116,6 +116,36 @@ def Cpu_PanelViewPointer : Inst<"panel_view_pointer"> {
 def Cpu_HostThreadInfo : Inst<"host_thread_info"> {
   let results = (outs Index:$id, Index:$count);
 }
+def Cpu_HostThreadId : Inst<"host_thread_id"> {
+  let results = (outs Index:$id);
+}
+def Cpu_HostErrorPending : Inst<"host_error_pending"> {
+  let results = (outs I1:$pending);
+}
+def Cpu_HostContinueIf : Inst<"host_continue_if"> {
+  let arguments = (ins I1:$condition);
+}
+def Cpu_HostIndexVar : Inst<"host_index_var"> {
+  let arguments = (ins Index:$input, BoolAttr:$is_mutable,
+                       OptionalAttr<I64Attr>:$max_bound);
+  let results = (outs Index:$value);
+}
+def Cpu_HostIndexAssign : Inst<"host_index_assign"> {
+  let arguments = (ins Index:$target, Index:$value);
+}
+def Cpu_PanelWorkspaceAcquire : Inst<"panel_workspace_acquire"> {
+  let arguments = (ins Index:$count, Variadic<Index>:$cleanup, TypeAttr:$element,
+                       I64Attr:$slot, StrAttr:$placement, I64Attr:$element_bytes,
+                       OptionalAttr<I64Attr>:$static_count,
+                       OptionalAttr<DenseI64ArrayAttr>:$cleanup_slots);
+  let results = (outs Index:$pointer);
+}
+def Cpu_PanelWorkspaceRelease : Inst<"panel_workspace_release"> {
+  let arguments = (ins Index:$pointer, I64Attr:$slot);
+}
+def Cpu_HostSchedule : Inst<"host_schedule", [SingleBlock, IsolatedFromAbove]> {
+  let regions = (region SizedRegion<1>:$body);
+}
 def Cpu_HostThreadPartition : Inst<"host_thread_partition",
                                      [SingleBlock, IsolatedFromAbove]> {
   let regions = (region SizedRegion<1>:$body);

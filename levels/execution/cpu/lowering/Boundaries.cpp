@@ -241,6 +241,10 @@ struct ScheduleVectorLoops
       intentdsl::cpu::materializeRoutedScatter(fn);
       if (!blockedViews)
         intentdsl::cpu::materializeBrgemmPlan(fn);
+      else if (failed(intentdsl::cpu::materializeValuePanelHost(fn))) {
+        signalPassFailure();
+        return;
+      }
     }
   }
   bool zeroTailSpan;

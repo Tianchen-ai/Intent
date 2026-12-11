@@ -412,7 +412,8 @@ LogicalResult verifyMatrixBuffers(func::FuncOp fn, const TargetProfile &p,
       return tile.emitError("register tile requires two views and one result per row");
   }
   for (; next != &body.back(); next = next->getNextNode())
-    if (!isa<PanelView, HostThreadPartition, BoundPanel, RoutedScatter, BrgemmPlan>(next))
+    if (!isa<PanelView, HostThreadPartition, BoundPanel, RoutedScatter,
+             BrgemmPlan, HostSchedule>(next))
       return next->emitError("unexpected operation in the matrix task");
   if (task->getAttrOfType<StringAttr>("cpu.realization") != realization ||
       task->hasAttr("cpu.storage"))

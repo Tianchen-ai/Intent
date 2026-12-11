@@ -887,9 +887,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   };
 
   auto *tlsLhsPrep = buffers.streamLeft, *tlsRhsPrep = buffers.streamRight;
-  int64_t ncStatic = nr > 0 ? (N + nr - 1) / nr : 0;
-  int64_t mbStatic = mr > 0 ? (M + mr - 1) / mr : 0;
-  int64_t jobsStatic = G * mbStatic * ncStatic;
+  auto [mbStatic, ncStatic, jobsStatic] = intentdsl::cpu::matrixJobCounts(domain);
   auto stream = domain.getAttrOfType<IntegerAttr>("cpu.stream_panel_group");
   bool useTlsPanelStream = bool(stream);
   int64_t tlsCg = stream ? stream.getInt() : 0;

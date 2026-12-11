@@ -228,6 +228,13 @@ Value HostBuilder::allocate(Value count, Type elemTy, int64_t wsSlot,
                             std::optional<int64_t> staticCnt,
                             ArrayRef<Value> cleanPtrs,
                             ArrayRef<int64_t> cleanSlots) {
+  if (dialect.empty())
+    return b.create<PanelWorkspaceAcquire>(
+        loc, b.getIndexType(), count, cleanPtrs, TypeAttr::get(elemTy),
+        b.getI64IntegerAttr(wsSlot), b.getStringAttr(place),
+        b.getI64IntegerAttr(elemBytes),
+        staticCnt ? b.getI64IntegerAttr(*staticCnt) : IntegerAttr{},
+        cleanSlots.empty() ? DenseI64ArrayAttr{} : b.getDenseI64ArrayAttr(cleanSlots));
   SmallVector<NamedAttribute, 6> attrs{
       b.getNamedAttr("elem_type", TypeAttr::get(elemTy)),
       b.getNamedAttr("ws_slot", b.getI64IntegerAttr(wsSlot)),
