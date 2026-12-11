@@ -15,6 +15,7 @@ struct MatrixPackingTarget {
   using End = EndOp;
   using If = HostIfOp;
   using Address = HostPtrOffsetOp;
+  using Load = HostLoadScalarOp;
   using Span = HostSpanOp;
   using Dialect = WeftHostDialect;
 

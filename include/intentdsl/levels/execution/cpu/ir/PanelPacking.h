@@ -7,6 +7,6 @@ void buildPanelLoop(mlir::Operation *prep, int64_t m, int64_t n, int64_t k,
                     int64_t panelColumns, int64_t columnPanels);
 
 mlir::LogicalResult inlinePanelLoop(mlir::OpBuilder &, mlir::Operation &prep,
-                                    mlir::Value source, mlir::Value dest,
+                                    mlir::ValueRange sources, mlir::Value dest,
                                     mlir::ValueRange indices);
 } // namespace intentdsl::cpu

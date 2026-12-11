@@ -102,9 +102,9 @@ struct PanelHost {
   mlir::Type inputStorage() const;
   void widenInput(mlir::Value destIndex, mlir::Value source,
                   mlir::Value sourceIndex);
-  void decodeBlock(mlir::Block *work, bool left);
-  void gatherRows(mlir::Block *work, int64_t multiplicity);
-  mlir::LogicalResult pack(llvm::function_ref<mlir::Block *(int64_t, bool)> outer);
+  mlir::LogicalResult pack(
+      llvm::function_ref<
+          mlir::Block *(llvm::function_ref<mlir::Value()>, bool, bool)> outer);
 
 private:
   mlir::Value input(unsigned i) const;

@@ -86,7 +86,18 @@ def Cpu_PanelAddress : Inst<"panel_address", [Pure]> {
   let results = (outs AnyTypeOf<[AnyMemRef, Index]>:$pointer);
 }
 def Cpu_PanelSpan : Inst<"panel_span"> {
-  let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op, I64Attr:$elem_bytes);
+  let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op,
+                       I64Attr:$elem_bytes, OptionalAttr<DenseI64ArrayAttr>:$params,
+                       OptionalAttr<StrAttr>:$format);
+}
+def Cpu_PanelLoadScalar : Inst<"panel_load_scalar"> {
+  let arguments = (ins AnyType:$base, Index:$offset, TypeAttr:$elem_type);
+  let results = (outs AnyType:$value);
+}
+def Cpu_PanelRow : Inst<"panel_row", [Pure]> {
+  let summary = "Input row of a live or sanitized route-table entry";
+  let arguments = (ins Index:$route, Index:$multiplicity);
+  let results = (outs Index:$row);
 }
 def Cpu_PanelElement : Inst<"panel_element"> {
   let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op, I64Attr:$elem_bytes,

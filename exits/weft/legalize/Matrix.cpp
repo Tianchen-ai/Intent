@@ -1079,18 +1079,17 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
               panel.widenInput(dstIdx, hostArgs[opSlots[0]], srcIdx);
             } else if (intentdsl::cpu::hasPanelLoop(pk)) {
               if (failed(panel.pack(
-                      [&](int64_t count, bool vnni) {
-                        auto guard =
-                            fuseHostParallel
-                                ? Value{}
-                                : b.create<arith::ConstantIntOp>(
-                                       loc, pop->hasAttr("cpu.parallel_pack"),
-                                       1)
-                                      .getResult();
+                      [&](llvm::function_ref<Value()> count, bool,
+                          bool separateTeam) {
+                        Value guard;
+                        if (separateTeam)
+                          guard = host.cmp(arith::CmpIPredicate::sgt, count(), c1);
+                        else if (!fuseHostParallel)
+                          guard = b.create<arith::ConstantIntOp>(
+                              loc, pop->hasAttr("cpu.parallel_pack"), 1);
                         return intentdsl::wefthost::combinedWorkshare(
-                            host, b, z0, host.index(count), c1,
-                            !fuseHostParallel, false, false, guard, "static",
-                            workersVal, hasNextPrep);
+                            host, b, z0, count(), c1, !fuseHostParallel, false,
+                            false, guard, "static", workersVal, hasNextPrep);
                       })))
                 return failure();
             } else if (pk == "decode-mx8-lhs") {
@@ -1203,31 +1202,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                   ArrayRef<NamedAttribute>{
                       b.getNamedAttr("op", b.getStringAttr("mx8_mul")),
                       b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
-            } else if (pk == "decode-quant-block-lhs") {
-              Value rIf = fuseHostParallel ? Value{}
-                                           : b.create<arith::ConstantIntOp>(
-                                                 loc, M * K > 16384 ? 1 : 0, 1);
-              Block *rBb = intentdsl::wefthost::combinedWorkshare(
-                  host, b, z0, M_v, c1, !fuseHostParallel, false, false, rIf,
-                  "static", workersVal, hasNextPrep);
-              panel.decodeBlock(rBb, true);
-            } else if (pk == "decode-quant-block-rhs") {
-              Value pIf = fuseHostParallel ? Value{}
-                                           : b.create<arith::ConstantIntOp>(
-                                                 loc, ncStatic > 1 ? 1 : 0, 1);
-              Block *pBb = intentdsl::wefthost::combinedWorkshare(
-                  host, b, z0, nc_v, c1, !fuseHostParallel, false, false, pIf,
-                  "static", workersVal, hasNextPrep);
-              panel.decodeBlock(pBb, false);
-            } else if (pk == "gather-routed-lhs" ||
-                       pk == "gather-widen-routed-lhs-f32") {
-              Value rIf = host.cmp(arith::CmpIPredicate::sgt, M_v, c1);
-              Block *rBb = intentdsl::wefthost::combinedWorkshare(
-                  host, b, z0, M_v, c1, true, false, false, rIf,
-                  "static", workersVal);
-              panel.gatherRows(
-                  rBb,
-                  pop->getAttrOfType<IntegerAttr>("multiplicity").getInt());
             } else {
               return pop->emitError("unsupported Weft host preparation kind ")
                      << pk;

@@ -462,92 +462,10 @@ void PanelHost::mappedWindow(Block *group, DenseI64ArrayAttr outputShape,
   store(projected(mapping.lookup(result)), dest, offset, dstElemTy,
         dstElemTy.isF32() && result.getType().isBF16());
 }
-void PanelHost::decodeBlock(Block *work, bool left) {
-  Type f32Ty = b.getF32Type(), u8Ty = b.getIntegerType(8, false);
-  if (left) {
-    auto stA = strides(0);
-    auto stS = strides(1);
-    auto scaleType = element(1);
-    int64_t scCode = scaleType.isF16() ? 1 : (scaleType.isBF16() ? 2 : 0);
-    int64_t scBytes = scaleType.isF32()
-                          ? 4
-                          : (scaleType.isF16() || scaleType.isBF16() ? 2 : 1);
-
-    host.enter(work);
-    Value rIv = work->getArgument(0);
-    Value dstPtr = host.address(f32Ty, false, dest, host.mul(rIv, depth));
-    Value srcPtr =
-        host.address(u8Ty, true, input(0), host.mul(rIv, host.index(stA[0])));
-    Value scPtr = host.address(u8Ty, true, input(1),
-                               host.mul(rIv, host.index(stS[0] * scBytes)));
-    host.span("decode_quant_block_lhs", {dstPtr, srcPtr, scPtr, depth}, 4,
-              {stA[1], stA[2], stS[1], scCode}, prep.getAttr("format"));
-  } else {
-    auto stB = strides(0);
-    auto stS = strides(1);
-    auto scaleType = element(1);
-    int64_t scCode = scaleType.isF16() ? 1 : (scaleType.isBF16() ? 2 : 0);
-    int64_t colAx =
-        prep.getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
-
-    host.enter(work);
-    Value pIv = work->getArgument(0);
-    Value cV = host.mul(pIv, tileColumns);
-    Value validV = host.min(host.sub(columns, cV), tileColumns);
-    Value dstPtr =
-        host.address(f32Ty, false, dest, host.mul(pIv, host.index(k * nr)));
-    host.span("decode_quant_block_rhs",
-              {dstPtr, input(0), input(1), cV, validV, tileColumns, depth}, 4,
-              {stB[0], stB[1], stB[2], stS[0], stS[1], scCode, colAx},
-              prep.getAttr("format"));
-  }
-}
-void PanelHost::gatherRows(Block *work, int64_t mult) {
-  auto stA = strides(0), stR = strides(2);
-  Type type = element(0), f32Ty = b.getF32Type(), i32Ty = b.getI32Type();
-  Type u16Ty = b.getIntegerType(16, false), u8Ty = b.getIntegerType(8, false);
-  bool wide =
-      prep.getAttrOfType<StringAttr>("kind") == "gather-widen-routed-lhs-f32";
-  int64_t ak = prep.getAttrOfType<IntegerAttr>("lhs_k").getInt();
-  host.enter(work);
-  Value rIv = work->getArgument(0);
-  Value routeDest =
-      host.loadIndex(input(2), host.mul(rIv, host.index(stR[0])), i32Ty);
-  auto shape = prep.getParentOfType<func::FuncOp>().getArgAttrOfType<DenseI64ArrayAttr>(
-      cast<BlockArgument>(prep.getOperand(0)).getArgNumber(), "cpu.shape");
-  auto live = host.inRange(routeDest, shape[1 - ak] * mult);
-  Value srcV = host.div(host.select(live, routeDest, zero), host.index(mult));
-  if (wide) {
-    Value fromPtr = host.address(u16Ty, true, input(0),
-                                 host.mul(srcV, host.index(stA[1 - ak])));
-    Value toPtr = host.address(f32Ty, false, dest, host.mul(rIv, depth));
-    Block *kBb = host.loop(zero, depth, one);
-    host.enter(kBb);
-    Value kIv = kBb->getArgument(0);
-    host.element(type.isBF16() ? "expand_bf" : "expand_f16", toPtr, kIv, f32Ty,
-                 fromPtr, host.mul(kIv, host.index(stA[ak])), u16Ty, 4);
-  } else {
-    int64_t bytes = type.getIntOrFloatBitWidth() / 8;
-    Value fromPtr = host.address(
-        u8Ty, true, input(0), host.mul(srcV, host.index(stA[1 - ak] * bytes)));
-    Value toPtr =
-        host.address(u8Ty, false, dest, host.mul(rIv, host.index(k * bytes)));
-    if (stA[ak] == 1) {
-      host.span("memcpy", {toPtr, fromPtr, depth}, bytes);
-    } else {
-      Block *kBb = host.loop(zero, depth, one);
-      host.enter(kBb);
-      Value kIv = kBb->getArgument(0);
-      host.copyElement(
-          host.address(u8Ty, false, toPtr, host.mul(kIv, host.index(bytes))),
-          host.address(u8Ty, true, fromPtr,
-                       host.mul(kIv, host.index(stA[ak] * bytes))),
-          bytes);
-    }
-  }
-}
-LogicalResult PanelHost::pack(llvm::function_ref<Block *(int64_t, bool)> outer) {
-  bool vnni = prep.getAttrOfType<StringAttr>("kind") == "pack-vnni";
+LogicalResult PanelHost::pack(
+    llvm::function_ref<Block *(llvm::function_ref<Value()>, bool, bool)> outer) {
+  auto kind = prep.getAttrOfType<StringAttr>("kind").getValue();
+  bool vnni = kind == "pack-vnni";
   SmallVector<Value> bounds = {Value{}, zero,  one,         rows,
                                columns, depth, tileColumns, columnTiles};
   if (vnni) {
@@ -556,10 +474,21 @@ LogicalResult PanelHost::pack(llvm::function_ref<Block *(int64_t, bool)> outer) 
     bounds.push_back(host.index(k / word * word));
     bounds.push_back(host.index(word));
   }
-  auto *block = outer(
-      prep.getAttrOfType<IntegerAttr>("cpu.pack_iterations").getInt(), vnni);
+  bool separateTeam = prep.hasAttr("cpu.pack_separate_team");
+  auto count = [&]() {
+    if (kind == "decode-quant-block-rhs")
+      return columnTiles;
+    if (kind == "decode-quant-block-lhs" || separateTeam)
+      return rows;
+    return host.index(
+        prep.getAttrOfType<IntegerAttr>("cpu.pack_iterations").getInt());
+  };
+  auto *block = outer(count, vnni, separateTeam);
   host.enter(block);
   bounds[0] = block->getArgument(0);
-  return inlinePanelLoop(b, prep, input(0), dest, bounds);
+  SmallVector<Value> sources;
+  for (unsigned i = 0; i + 1 < prep.getNumOperands(); ++i)
+    sources.push_back(input(i));
+  return inlinePanelLoop(b, prep, sources, dest, bounds);
 }
 } // namespace intentdsl::cpu

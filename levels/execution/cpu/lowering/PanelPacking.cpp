@@ -11,7 +11,9 @@ using namespace mlir;
 
 bool hasPanelLoop(StringRef kind) {
   return kind == "widen-lhs-f32" || kind == "widen-pack-rhs-f32" ||
-         kind == "pack-rhs-panels" || kind == "pack-vnni";
+         kind == "pack-rhs-panels" || kind == "pack-vnni" ||
+         kind == "decode-quant-block-lhs" || kind == "decode-quant-block-rhs" ||
+         kind == "gather-routed-lhs" || kind == "gather-widen-routed-lhs-f32";
 }
 
 void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
@@ -20,23 +22,32 @@ void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
   Location loc = pop->getLoc();
   StringRef kind = pop->getAttrOfType<StringAttr>("kind").getValue();
   bool lhs = kind == "widen-lhs-f32";
-  int64_t banks = pop->getAttrOfType<IntegerAttr>("cpu.banks").getInt();
-  int64_t iterations = banks * (lhs ? M : ncStatic);
+  bool gather = kind.starts_with("gather-");
+  bool decodeLeft = kind == "decode-quant-block-lhs";
+  bool decodeRight = kind == "decode-quant-block-rhs";
+  bool indexed = gather || decodeLeft || decodeRight;
+  auto banks = pop->getAttrOfType<IntegerAttr>("cpu.banks");
+  int64_t iterations = indexed ? (decodeRight ? ncStatic : M)
+                               : banks.getInt() * (lhs ? M : ncStatic);
   pop->setAttr("cpu.pack_iterations", b.getI64IntegerAttr(iterations));
-  if (iterations > 1 && __int128(iterations) * K * (lhs ? 1 : nr) >= 16384)
+  if (gather)
+    pop->setAttr("cpu.pack_separate_team", b.getUnitAttr());
+  if (decodeLeft   ? __int128(M) * K > 16384
+      : decodeRight ? ncStatic > 1
+                    : iterations > 1 &&
+                          __int128(iterations) * K * (lhs ? 1 : nr) >= 16384)
     pop->setAttr("cpu.parallel_pack", b.getUnitAttr());
   auto source = cast<BlockArgument>(pop->getOperand(0));
-  Value dstBuf = pop->getOperand(1);
+  Value dstBuf = pop->getOperands().back();
   auto fn = pop->getParentOfType<func::FuncOp>();
-  auto st = fn.getArgAttrOfType<DenseI64ArrayAttr>(source.getArgNumber(),
-                                                   "cpu.strides");
+  auto strides = [&](unsigned operand) {
+    auto arg = cast<BlockArgument>(pop->getOperand(operand));
+    return fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(),
+                                                 "cpu.strides");
+  };
+  auto st = strides(0);
   Type elem = cast<MemRefType>(source.getType()).getElementType();
   int64_t bytes = elem.getIntOrFloatBitWidth() / 8;
-  int64_t kAxis =
-      pop->getAttrOfType<IntegerAttr>(lhs ? "lhs_k" : "rhs_k").getInt();
-  int64_t batchAxis =
-      pop->getAttrOfType<IntegerAttr>(lhs ? "lhs_batch" : "rhs_batch").getInt();
-  int64_t freeAxis = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
   Block &body = pop->getRegion(0).emplaceBlock();
   // The host worksharing loop supplies its ordinal and invariant bounds.
   for (unsigned i = 0; i < (kind == "pack-vnni" ? 11u : 8u); ++i)
@@ -97,7 +108,8 @@ void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
   };
   auto emitSpan = [&](StringRef op, ValueRange operands, int64_t width) {
     b.create<PanelSpan>(loc, operands, b.getStringAttr(op),
-                            b.getI64IntegerAttr(width));
+                       b.getI64IntegerAttr(width), DenseI64ArrayAttr{},
+                       StringAttr{});
   };
   auto emitElemAssign = [&](StringRef op, Value dst, Value di, Type dt,
                             Value src, Value si, Type st, int64_t width) {
@@ -110,6 +122,88 @@ void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
                                b.getStringAttr("memcpy"), b.getI64IntegerAttr(width),
                                TypeAttr{}, TypeAttr{});
   };
+  if (decodeLeft || decodeRight) {
+    auto scales = pop->getOperand(1);
+    auto scaleStrides = strides(1);
+    Type scale = cast<MemRefType>(scales.getType()).getElementType();
+    int64_t scaleCode = scale.isF16() ? 1 : scale.isBF16() ? 2 : 0;
+    auto decode = [&](StringRef instruction, ValueRange operands,
+                      ArrayRef<int64_t> parameters) {
+      b.create<PanelSpan>(loc, operands, b.getStringAttr(instruction),
+                          b.getI64IntegerAttr(4),
+                          b.getDenseI64ArrayAttr(parameters),
+                          pop->getAttrOfType<StringAttr>("format"));
+    };
+    if (decodeLeft) {
+      int64_t scaleBytes = scale.getIntOrFloatBitWidth() / 8;
+      Value dst = emitPtr(f32Ty, false, dstBuf, hMul(ordinal, K_v));
+      Value src = emitPtr(u8Ty, true, source, hMul(ordinal, hConst(st[0])));
+      Value sc = emitPtr(u8Ty, true, scales,
+                         hMul(ordinal, hConst(scaleStrides[0] * scaleBytes)));
+      decode("decode_quant_block_lhs", {dst, src, sc, K_v},
+             {st[1], st[2], scaleStrides[1], scaleCode});
+    } else {
+      int64_t columnAxis =
+          pop->getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
+      Value column = hMul(ordinal, nr_v);
+      Value valid = hMin(hSub(N_v, column), nr_v);
+      Value dst = emitPtr(f32Ty, false, dstBuf, hMul(ordinal, hConst(K * nr)));
+      decode("decode_quant_block_rhs",
+             {dst, source, scales, column, valid, nr_v, K_v},
+             {st[0], st[1], st[2], scaleStrides[0], scaleStrides[1], scaleCode,
+              columnAxis});
+    }
+    return;
+  }
+  if (gather) {
+    using Pred = arith::CmpIPredicate;
+    bool wide = kind == "gather-widen-routed-lhs-f32";
+    auto routes = pop->getOperand(2);
+    int64_t ak = pop->getAttrOfType<IntegerAttr>("lhs_k").getInt();
+    int64_t mult = pop->getAttrOfType<IntegerAttr>("multiplicity").getInt();
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(source.getArgNumber(),
+                                                       "cpu.shape");
+    Value offset = hMul(ordinal, hConst(strides(2)[0]));
+    Value route = b.create<PanelLoadScalar>(
+        loc, b.getIndexType(), routes, offset, TypeAttr::get(b.getI32Type()));
+    Value inBounds = hCmp(Pred::slt, route, hConst(shape[1 - ak] * mult));
+    Value nonnegative = hCmp(Pred::sge, route, hConst(0));
+    Value live = b.create<arith::AndIOp>(loc, nonnegative, inBounds);
+    Value multiplicity = hConst(mult);
+    Value safe = b.create<arith::SelectOp>(loc, live, route, z0);
+    Value row = b.create<PanelRow>(loc, b.getIndexType(), safe, multiplicity);
+    if (wide) {
+      Value src = emitPtr(u16Ty, true, source, hMul(row, hConst(st[1 - ak])));
+      Value dst = emitPtr(f32Ty, false, dstBuf, hMul(ordinal, K_v));
+      auto *loop = makeFor(z0, K_v, c1);
+      enterBlock(loop);
+      Value k = loop->getArgument(0);
+      emitElemAssign(elem.isBF16() ? "expand_bf" : "expand_f16", dst, k, f32Ty,
+                     src, hMul(k, hConst(st[ak])), u16Ty, 4);
+    } else {
+      Value src = emitPtr(u8Ty, true, source,
+                          hMul(row, hConst(st[1 - ak] * bytes)));
+      Value dst = emitPtr(u8Ty, false, dstBuf,
+                          hMul(ordinal, hConst(K * bytes)));
+      if (st[ak] == 1) {
+        emitSpan("memcpy", {dst, src, K_v}, bytes);
+      } else {
+        auto *loop = makeFor(z0, K_v, c1);
+        enterBlock(loop);
+        Value k = loop->getArgument(0);
+        emitElemMemcpy(emitPtr(u8Ty, false, dst, hMul(k, hConst(bytes))),
+                       emitPtr(u8Ty, true, src, hMul(k, hConst(st[ak] * bytes))),
+                       bytes);
+      }
+    }
+    return;
+  }
+
+  int64_t kAxis =
+      pop->getAttrOfType<IntegerAttr>(lhs ? "lhs_k" : "rhs_k").getInt();
+  int64_t batchAxis =
+      pop->getAttrOfType<IntegerAttr>(lhs ? "lhs_batch" : "rhs_batch").getInt();
+  int64_t freeAxis = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
   if (kind == "widen-lhs-f32") {
     int64_t ak = kAxis, am = freeAxis, ab = batchAxis;
     Value rowIv = ordinal;
@@ -336,14 +430,14 @@ void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
   }
 }
 
-LogicalResult inlinePanelLoop(OpBuilder &b, Operation &prep, Value source,
+LogicalResult inlinePanelLoop(OpBuilder &b, Operation &prep, ValueRange sources,
                               Value dest, ValueRange indices) {
   if (prep.getNumRegions() != 1 || !llvm::hasSingleElement(prep.getRegion(0)) ||
       prep.getRegion(0).front().getNumArguments() != indices.size())
     return prep.emitError("missing CPU packing loop or invalid bounds");
   IRMapping map;
-  map.map(prep.getOperand(0), source);
-  map.map(prep.getOperand(1), dest);
+  map.map(prep.getOperands().drop_back(), sources);
+  map.map(prep.getOperands().back(), dest);
   Region &region = prep.getRegion(0);
   llvm::SetVector<Value> captures;
   getUsedValuesDefinedAbove(region, region, captures);

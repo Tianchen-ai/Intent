@@ -1242,9 +1242,11 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                                host.mul(mIv, host.index(st[3])));
             } else if (intentdsl::cpu::hasPanelLoop(pk)) {
               if (failed(panel.pack(
-                      [&](int64_t count, bool vnni) {
-                        return makeHostOmpFor(z0, host.index(count), c1,
-                                              !vnni && hasNextPrep, false);
+                      [&](llvm::function_ref<Value()> count, bool vnni,
+                          bool separateTeam) {
+                        return makeHostOmpFor(z0, count(), c1,
+                                              !vnni && !separateTeam && hasNextPrep,
+                                              false);
                       })))
                 return failure();
             } else if (pk == "pack-signed-dot4") {
@@ -1356,18 +1358,6 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                   ArrayRef<NamedAttribute>{
                       b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
                       b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
-            } else if (pk == "decode-quant-block-lhs") {
-              Block *rBb = makeHostOmpFor(z0, M_v, c1, hasNextPrep, false);
-              panel.decodeBlock(rBb, true);
-            } else if (pk == "decode-quant-block-rhs") {
-              Block *pBb = makeHostOmpFor(z0, nc_v, c1, hasNextPrep, false);
-              panel.decodeBlock(pBb, false);
-            } else if (pk == "gather-routed-lhs" ||
-                       pk == "gather-widen-routed-lhs-f32") {
-              Block *rBb = makeHostOmpFor(z0, M_v, c1, false, false);
-              panel.gatherRows(
-                  rBb,
-                  pop->getAttrOfType<IntegerAttr>("multiplicity").getInt());
             } else {
               return pop->emitError("unsupported matrix preparation kind ")
                      << pk;

@@ -67,6 +67,18 @@ struct PackingAddress : mlir::OpConversionPattern<PanelAddress> {
 };
 
 template <typename Target>
+struct PackingLoad : mlir::OpConversionPattern<PanelLoadScalar> {
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      PanelLoadScalar op, OpAdaptor args,
+      mlir::ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<typename Target::Load>(
+        op, op.getType(), args.getBase(), args.getOffset(), op.getElemTypeAttr());
+    return mlir::success();
+  }
+};
+
+template <typename Target>
 struct PackingSpan : mlir::OpConversionPattern<PanelSpan> {
   using OpConversionPattern::OpConversionPattern;
   mlir::LogicalResult matchAndRewrite(
@@ -74,7 +86,18 @@ struct PackingSpan : mlir::OpConversionPattern<PanelSpan> {
       mlir::ConversionPatternRewriter &rw) const override {
     rw.replaceOpWithNewOp<typename Target::Span>(
         op, args.getOperands(), op.getOpAttr(), op.getElemBytesAttr(),
-        mlir::DenseI64ArrayAttr{}, mlir::StringAttr{});
+        op.getParamsAttr(), op.getFormatAttr());
+    return mlir::success();
+  }
+};
+
+struct PackingPanelRow : mlir::OpConversionPattern<PanelRow> {
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      PanelRow op, OpAdaptor args,
+      mlir::ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<mlir::arith::DivSIOp>(
+        op, args.getRoute(), args.getMultiplicity());
     return mlir::success();
   }
 };
@@ -95,6 +118,8 @@ template <typename Target>
 void registerHostPacking(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate,
                          llvm::StringRef boundary) {
   gate.illegalOps.insert(PanelAddress::getOperationName().str());
+  gate.illegalOps.insert(PanelLoadScalar::getOperationName().str());
+  gate.illegalOps.insert(PanelRow::getOperationName().str());
   gate.illegalOps.insert(PanelSpan::getOperationName().str());
   gate.illegalOps.insert(PanelElement::getOperationName().str());
   compilerinfra::PatternContribution pattern;
@@ -105,8 +130,10 @@ void registerHostPacking(compilerinfra::Unit &unit, compilerinfra::DialectGate &
                         const compilerinfra::TargetProfile &) {
     patterns.add<detail::PackingLoop<Target>, detail::PackingGuard<Target>>(
         *types, patterns.getContext(), mlir::PatternBenefit(2));
-    patterns.add<detail::PackingAddress<Target>, detail::PackingSpan<Target>,
-                 detail::PackingElement<Target>>(*types, patterns.getContext());
+    patterns.add<detail::PackingAddress<Target>, detail::PackingLoad<Target>,
+                 detail::PackingSpan<Target>,
+                 detail::PackingElement<Target>, detail::PackingPanelRow>(
+        *types, patterns.getContext());
   };
   pattern.dependentDialects = [](mlir::DialectRegistry &r) {
     r.insert<CpuDialect, typename Target::Dialect, mlir::scf::SCFDialect>();

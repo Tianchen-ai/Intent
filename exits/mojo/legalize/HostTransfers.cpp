@@ -15,6 +15,7 @@ struct MatrixPackingTarget {
   using End = MojoEnd;
   using If = MojoHostIf;
   using Address = MojoHostPtrOffset;
+  using Load = MojoHostLoadScalar;
   using Span = MojoHostSpanOp;
   using Dialect = RowMojoDialect;
 
