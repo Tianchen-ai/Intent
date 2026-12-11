@@ -536,10 +536,14 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
     return std::nullopt;
   auto n = getConstantIntValue(loop.getUpperBound());
   bool moments = loop->hasAttr("block.moments");
-  bool scalarFloat = space.hasAttr("block.row_projection") &&
-                     llvm::all_of(loop.getResultTypes(), [](Type type) {
-                       return isa<FloatType>(type);
-                     });
+  // A member fold nested in an ordered sweep can still reduce one strip
+  // across the CTA. The combiner's reassociation permission is checked
+  // below, independently of how the surrounding owners were formed.
+  bool scalarFloat =
+      (space.hasAttr("block.row_projection") ||
+       loop->getParentOfType<scf::ForOp>()) &&
+      llvm::all_of(loop.getResultTypes(),
+                   [](Type type) { return isa<FloatType>(type); });
   if (!n || *n < (extreme || payload || prefix ? 2 : 16) ||
       (!payload && !scalarFloat && !moments && *n > 4096) ||
       ((scalarFloat || moments) && *n > INT32_MAX) ||
