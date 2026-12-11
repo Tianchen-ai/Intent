@@ -414,7 +414,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     return failure();
   intentdsl::cpu::materializeHostThreadPartition(fn, true);
   intentdsl::cpu::materializeRoutedScatter(fn);
-  intentdsl::cpu::materializeWindowPreparations(fn, true);
+  intentdsl::cpu::materializeHostPreparations(fn, true);
   intentdsl::cpu::MatrixBuffers buffers(fn);
   SmallVector<SlotSpec, 8> slots;
   unsigned firstBias = emptyRed ? 0 : 2;
@@ -612,7 +612,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   intentdsl::cpu::HostBuilder host(b, loc, "weft_host");
 
-  Type u8Ty = IntegerType::get(ctx, 8, IntegerType::Unsigned);
   Type u16Ty = IntegerType::get(ctx, 16, IntegerType::Unsigned);
 
   auto emitDef = [&](Value inVal, int64_t maxBound,
@@ -734,114 +733,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                             false, fuseHostParallel ? Value{} : workersVal, guard);
                       })))
                 return failure();
-            } else if (pk == "decode-mx8-lhs") {
-              auto mx = intentdsl::kir::MX8Type::get(ctx).getLayout();
-              auto stA = argStrides(opSlots[0]);
-              auto stS = argStrides(opSlots[1]);
-              Value rIf =
-                  M * K > 16384
-                      ? host.cmp(arith::CmpIPredicate::sgt, workersVal, c1)
-                      : b.create<arith::ConstantIntOp>(loc, 0, 1);
-              Block *rBb = host.distributedLoop(z0, M_v, c1, false, false,
-                                                 "static", 0, false, workersVal, rIf);
-              host.enter(rBb);
-              Value rIv = rBb->getArgument(0);
-              Value srcR = host.address(u8Ty, true, hostArgs[opSlots[0]],
-                                        host.mul(rIv, host.index(stA[0])));
-              Value scR = host.address(u8Ty, true, hostArgs[opSlots[1]],
-                                       host.mul(rIv, host.index(stS[0])));
-              Value dstR =
-                  host.address(f32Ty, false, dstBuf, host.mul(rIv, K_v));
-              Block *gBb = host.loop(z0, host.index(K / mx.group), c1);
-              host.enter(gBb);
-              Value gIv = gBb->getArgument(0);
-              Value factor =
-                  b.create<intentdsl::wefthost::HostMx8ScaleOp>(
-                       loc, TypeRange{f32Ty},
-                       ValueRange{scR, host.mul(gIv, host.index(stS[1]))})
-                      ->getResult(0);
-              Value srcG = host.address(u8Ty, true, srcR,
-                                        host.mul(gIv, host.index(stA[1])));
-              Value dstG = host.address(f32Ty, false, dstR,
-                                        host.mul(gIv, host.index(mx.group)));
-              Block *tBb = host.distributedLoop(z0, host.index(mx.group), c1,
-                                                 false, true, "static", 0, true);
-              host.enter(tBb);
-              Value tIv = tBb->getArgument(0);
-              b.create<intentdsl::wefthost::HostElemOp>(
-                  loc, TypeRange{},
-                  ValueRange{dstG, tIv, srcG, host.mul(tIv, host.index(stA[2])),
-                             factor},
-                  ArrayRef<NamedAttribute>{
-                      b.getNamedAttr("op", b.getStringAttr("mx8_mul")),
-                      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
-            } else if (pk == "decode-mx8-rhs") {
-              auto mx = intentdsl::kir::MX8Type::get(ctx).getLayout();
-              auto stB = argStrides(opSlots[0]);
-              auto stS = argStrides(opSlots[1]);
-              int64_t colAx =
-                  pop->getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
-              Value gIf =
-                  N * K > 16384
-                      ? host.cmp(arith::CmpIPredicate::sgt, workersVal, c1)
-                      : b.create<arith::ConstantIntOp>(loc, 0, 1);
-              Block *gBb = host.distributedLoop(
-                  z0, host.index(K / mx.group), c1, false, false,
-                  "static", 0, false, workersVal, gIf);
-              host.enter(gBb);
-              Value gIv = gBb->getArgument(0);
-              Block *c0Bb = host.loop(z0, N_v, host.index(64));
-              host.enter(c0Bb);
-              Value c0Iv = c0Bb->getArgument(0);
-              Value blkV = host.min(host.sub(N_v, c0Iv), host.index(64));
-              Value scBlk =
-                  host.allocate(host.index(64), f32Ty, 3, "stack", 4, 64);
-              Value scBase = host.address(u8Ty, true, hostArgs[opSlots[1]], z0);
-              {
-                Block *jcBb = host.loop(z0, blkV, c1);
-                host.enter(jcBb);
-                Value jcIv = jcBb->getArgument(0);
-                Value scIdx = colAx == 0
-                                  ? host.add(host.mul(host.add(c0Iv, jcIv),
-                                                      host.index(stS[0])),
-                                             host.mul(gIv, host.index(stS[1])))
-                                  : host.add(host.mul(gIv, host.index(stS[0])),
-                                             host.mul(host.add(c0Iv, jcIv),
-                                                      host.index(stS[1])));
-                b.create<intentdsl::wefthost::HostElemOp>(
-                    loc, TypeRange{}, ValueRange{scBlk, jcIv, scBase, scIdx},
-                    ArrayRef<NamedAttribute>{
-                        b.getNamedAttr("op", b.getStringAttr("mx8_scale")),
-                        b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
-              }
-              host.enter(c0Bb);
-              Block *tBb = host.loop(z0, host.index(mx.group), c1);
-              host.enter(tBb);
-              Value tIv = tBb->getArgument(0);
-              Value srcGt = host.address(
-                  u8Ty, true, hostArgs[opSlots[0]],
-                  host.add(host.add(host.mul(gIv, host.index(stB[0])),
-                                    host.mul(tIv, host.index(stB[1]))),
-                           host.mul(c0Iv, host.index(stB[2]))));
-              Value dstGt = host.address(
-                  f32Ty, false, dstBuf,
-                  host.add(
-                      host.mul(
-                          host.add(host.mul(gIv, host.index(mx.group)), tIv),
-                          N_v),
-                      c0Iv));
-              Block *jc2Bb = host.distributedLoop(z0, blkV, c1, false, true,
-                                                   "static", 0, true);
-              host.enter(jc2Bb);
-              Value jc2Iv = jc2Bb->getArgument(0);
-              Value scaleJc = host.load(scBlk, jc2Iv, f32Ty);
-              b.create<intentdsl::wefthost::HostElemOp>(
-                  loc, TypeRange{},
-                  ValueRange{dstGt, jc2Iv, srcGt,
-                             host.mul(jc2Iv, host.index(stB[2])), scaleJc},
-                  ArrayRef<NamedAttribute>{
-                      b.getNamedAttr("op", b.getStringAttr("mx8_mul")),
-                      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
             } else {
               return pop->emitError("unsupported Weft host preparation kind ")
                      << pk;

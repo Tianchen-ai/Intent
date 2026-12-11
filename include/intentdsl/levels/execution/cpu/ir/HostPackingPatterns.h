@@ -9,6 +9,17 @@
 
 namespace intentdsl::cpu {
 namespace detail {
+template <typename Source, typename Destination>
+struct LowerPackingPrimitive : mlir::OpConversionPattern<Source> {
+  using mlir::OpConversionPattern<Source>::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      Source op, typename Source::Adaptor args,
+      mlir::ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<Destination>(op, op->getResultTypes(), args.getOperands());
+    return mlir::success();
+  }
+};
+
 template <typename End>
 void movePackingBody(mlir::ConversionPatternRewriter &rw, mlir::Region &from,
                      mlir::Region &to) {
@@ -273,6 +284,7 @@ void registerHostPacking(compilerinfra::Unit &unit, compilerinfra::DialectGate &
                  detail::PackingScratch<Target>,
                  detail::PackingElement<Target>, detail::PackingPanelRow>(
         *types, patterns.getContext());
+    Target::addPackingPrimitives(patterns, *types);
   };
   pattern.dependentDialects = [](mlir::DialectRegistry &r) {
     r.insert<CpuDialect, typename Target::Dialect, mlir::scf::SCFDialect>();

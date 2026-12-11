@@ -3,7 +3,7 @@
 #include "mlir/IR/Builders.h"
 
 namespace intentdsl::cpu {
-void materializeWindowPreparations(mlir::func::FuncOp, bool standaloneTeam);
+void materializeHostPreparations(mlir::func::FuncOp, bool standaloneTeam);
 void materializeRoutedScatter(mlir::func::FuncOp);
 void bindRoutedScatter(mlir::OpBuilder &, mlir::Operation *task,
                        mlir::ValueRange arguments);

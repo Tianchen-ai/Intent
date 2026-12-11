@@ -250,7 +250,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     return failure();
   intentdsl::cpu::materializeHostThreadPartition(fn, false);
   intentdsl::cpu::materializeRoutedScatter(fn);
-  intentdsl::cpu::materializeWindowPreparations(fn, false);
+  intentdsl::cpu::materializeHostPreparations(fn, false);
   auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
       intentdsl::cpu::matrixRouting(domain);
   bool grouped = offsetsSlot >= 0;
@@ -883,9 +883,6 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
 
   Type f32Ty = b.getF32Type();
   Type i32Ty = b.getI32Type();
-  Type i8Ty = b.getI8Type();
-  Type u8Ty = IntegerType::get(b.getContext(), 8, IntegerType::Unsigned);
-  Type u32Ty = IntegerType::get(b.getContext(), 32, IntegerType::Unsigned);
 
   auto switchBrgemmContext = [&](Value rows, Value cols, Value reductionOffset = {},
                                 bool enterOnce = false) -> Value {
@@ -1055,115 +1052,6 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                                               false);
                       })))
                 return failure();
-            } else if (pk == "pack-signed-dot4") {
-              auto st = argStrides(opSlots[0]);
-              int64_t bk = pop->getAttrOfType<IntegerAttr>("rhs_k").getInt();
-              int64_t bb =
-                  pop->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-              int64_t bn =
-                  pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
-              int64_t banks =
-                  pop->getAttrOfType<IntegerAttr>("cpu.banks").getInt();
-              Block *pBb = host.distributedLoop(z0, host.index(banks * ncStatic), c1,
-                                          false, false);
-              host.enter(pBb);
-              Value pIv = pBb->getArgument(0);
-              Value gV = ncStatic ? host.div(pIv, nc_v) : z0;
-              Value cV = ncStatic ? host.mul(host.rem(pIv, nc_v), nr_v) : z0;
-              Value outPtr = host.address(
-                  u8Ty, false, dstBuf,
-                  host.mul(pIv, host.index(nr * geometry.rhsStorageDepth)));
-              Value corrPtr = host.address(
-                  u32Ty, false,
-                  host.address(u8Ty, false, outPtr, host.index(K * nr)), z0);
-              host.span("zero", {corrPtr, nr_v}, 4);
-              Block *kBb = host.loop(z0, K_v, host.index(4));
-              host.enter(kBb);
-              Value kIv = kBb->getArgument(0);
-              Value baseOff = host.add(
-                  host.add(host.mul(gV, host.index(bb < 0 ? 0 : st[bb])),
-                           host.mul(cV, host.index(st[bn]))),
-                  host.mul(kIv, host.index(st[bk])));
-              Value basePtr =
-                  host.address(i8Ty, true, hostArgs[opSlots[0]], baseOff);
-              Value dstKPtr =
-                  host.address(u8Ty, false, outPtr, host.mul(kIv, nr_v));
-              Block *jBb = host.distributedLoop(z0, nr_v, c1, false, true);
-              host.enter(jBb);
-              Value jIv = jBb->getArgument(0);
-              b.create<MojoHostElemOp>(
-                  loc, TypeRange{}, ValueRange{dstKPtr, basePtr, corrPtr, jIv},
-                  ArrayRef<NamedAttribute>{
-                      b.getNamedAttr("op", b.getStringAttr("dot4_quad")),
-                      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(1)),
-                      b.getNamedAttr("strides", b.getDenseI64ArrayAttr(
-                                                    {st[bn], st[bk]}))});
-            } else if (pk == "decode-mx8-lhs") {
-              auto stA = argStrides(opSlots[0]);
-              auto stS = argStrides(opSlots[1]);
-              Block *rBb = host.distributedLoop(z0, M_v, c1, hasNextPrep, false);
-              host.enter(rBb);
-              Value rIv = rBb->getArgument(0);
-              Block *gBb = host.loop(z0, host.index(K / 32), c1);
-              host.enter(gBb);
-              Value gIv = gBb->getArgument(0);
-              Value scVal =
-                  host.loadIndex(hostArgs[opSlots[1]],
-                                 host.add(host.mul(rIv, host.index(stS[0])),
-                                          host.mul(gIv, host.index(stS[1]))),
-                                 u8Ty);
-              Block *tBb = host.loop(z0, host.index(32), c1);
-              host.enter(tBb);
-              Value tIv = tBb->getArgument(0);
-              Value aVal = host.loadIndex(
-                  hostArgs[opSlots[0]],
-                  host.add(host.add(host.mul(rIv, host.index(stA[0])),
-                                    host.mul(gIv, host.index(stA[1]))),
-                           host.mul(tIv, host.index(stA[2]))),
-                  u8Ty);
-              Value dstIdx = host.add(
-                  host.add(host.mul(rIv, K_v), host.mul(gIv, host.index(32))),
-                  tIv);
-              b.create<MojoHostElemOp>(
-                  loc, TypeRange{}, ValueRange{dstBuf, dstIdx, aVal, scVal},
-                  ArrayRef<NamedAttribute>{
-                      b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
-                      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
-            } else if (pk == "decode-mx8-rhs") {
-              auto stB = argStrides(opSlots[0]);
-              auto stS = argStrides(opSlots[1]);
-              int64_t colAx =
-                  pop->getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
-              Block *gBb =
-                  host.distributedLoop(z0, host.index(K / 32), c1, false, false);
-              host.enter(gBb);
-              Value gIv = gBb->getArgument(0);
-              Block *tBb = host.loop(z0, host.index(32), c1);
-              host.enter(tBb);
-              Value tIv = tBb->getArgument(0);
-              Block *cBb = host.loop(z0, N_v, c1);
-              host.enter(cBb);
-              Value cIv = cBb->getArgument(0);
-              Value bVal = host.loadIndex(
-                  hostArgs[opSlots[0]],
-                  host.add(host.add(host.mul(gIv, host.index(stB[0])),
-                                    host.mul(tIv, host.index(stB[1]))),
-                           host.mul(cIv, host.index(stB[2]))),
-                  u8Ty);
-              Value scIdx = colAx == 0
-                                ? host.add(host.mul(cIv, host.index(stS[0])),
-                                           host.mul(gIv, host.index(stS[1])))
-                                : host.add(host.mul(gIv, host.index(stS[0])),
-                                           host.mul(cIv, host.index(stS[1])));
-              Value scVal = host.loadIndex(hostArgs[opSlots[1]], scIdx, u8Ty);
-              Value dstIdx = host.add(
-                  host.mul(host.add(host.mul(gIv, host.index(32)), tIv), N_v),
-                  cIv);
-              b.create<MojoHostElemOp>(
-                  loc, TypeRange{}, ValueRange{dstBuf, dstIdx, bVal, scVal},
-                  ArrayRef<NamedAttribute>{
-                      b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
-                      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
             } else {
               return pop->emitError("unsupported matrix preparation kind ")
                      << pk;

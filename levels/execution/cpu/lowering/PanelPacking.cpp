@@ -2,6 +2,7 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
+#include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -615,7 +616,171 @@ void materializePanelPreparations(func::FuncOp fn, bool zeroTailSpan) {
   }
 }
 
-void materializeWindowPreparations(func::FuncOp fn, bool standaloneTeam) {
+void PanelHost::decodeMx8(bool standaloneTeam, bool more, Value workers,
+                          int64_t m, int64_t n) {
+  Location loc = prep.getLoc();
+  Type byte = IntegerType::get(b.getContext(), 8, IntegerType::Unsigned);
+  Type f32 = b.getF32Type();
+  int64_t groupSize = kir::MX8Type::get(b.getContext()).getLayout().group;
+  auto packed = strides(0);
+  auto scales = strides(1);
+  bool lhs = cast<PreparePanels>(prep).getKind() == "decode-mx8-lhs";
+  bool parallel = (lhs ? m : n) * k > 16384;
+  Value predicate;
+  if (standaloneTeam)
+    predicate = parallel ? host.cmp(arith::CmpIPredicate::sgt, workers, one)
+                         : b.create<arith::ConstantIntOp>(loc, 0, 1).getResult();
+  Value outerEnd = lhs ? rows : host.index(k / groupSize);
+  Block *outer = host.distributedLoop(
+      zero, outerEnd, one, !standaloneTeam && lhs && more, false,
+      "static", 0, false, standaloneTeam ? workers : Value{}, predicate);
+  host.enter(outer);
+  if (lhs) {
+    Value row = outer->getArgument(0);
+    Value sourceRow, scalesRow, dstRow;
+    if (standaloneTeam) {
+      sourceRow = host.address(byte, true, input(0),
+                               host.mul(row, host.index(packed[0])));
+      scalesRow = host.address(byte, true, input(1),
+                               host.mul(row, host.index(scales[0])));
+      dstRow = host.address(f32, false, dest, host.mul(row, depth));
+    }
+    Block *groups = host.loop(zero, host.index(k / groupSize), one);
+    host.enter(groups);
+    Value group = groups->getArgument(0);
+    if (standaloneTeam) {
+      Value scale = b.create<Mx8Scale>(
+          loc, f32, scalesRow, host.mul(group, host.index(scales[1])));
+      Value src = host.address(byte, true, sourceRow,
+                               host.mul(group, host.index(packed[1])));
+      Value out = host.address(f32, false, dstRow,
+                               host.mul(group, host.index(groupSize)));
+      Block *lanes = host.distributedLoop(zero, host.index(groupSize), one,
+                                          false, true, "static", 0, true);
+      host.enter(lanes);
+      Value lane = lanes->getArgument(0);
+      b.create<Mx8StoreProduct>(loc, out, lane, src,
+                                host.mul(lane, host.index(packed[2])), scale);
+    } else {
+      Value scale = host.loadIndex(
+          input(1), host.add(host.mul(row, host.index(scales[0])),
+                             host.mul(group, host.index(scales[1]))), byte);
+      Block *lanes = host.loop(zero, host.index(groupSize), one);
+      host.enter(lanes);
+      Value lane = lanes->getArgument(0);
+      Value raw = host.loadIndex(
+          input(0), host.add(host.add(host.mul(row, host.index(packed[0])),
+                                      host.mul(group, host.index(packed[1]))),
+                             host.mul(lane, host.index(packed[2]))), byte);
+      Value index = host.add(
+          host.add(host.mul(row, depth), host.mul(group, host.index(groupSize))), lane);
+      b.create<Mx8DecodeElement>(loc, dest, index, raw, scale);
+    }
+    return;
+  }
+
+  Value group = outer->getArgument(0);
+  bool columnFirst = prep.getAttrOfType<IntegerAttr>("scale_column_axis").getInt() == 0;
+  if (!standaloneTeam) {
+    Block *lanes = host.loop(zero, host.index(groupSize), one);
+    host.enter(lanes);
+    Value lane = lanes->getArgument(0);
+    Block *colLoop = host.loop(zero, columns, one);
+    host.enter(colLoop);
+    Value col = colLoop->getArgument(0);
+    Value raw = host.loadIndex(
+        input(0), host.add(host.add(host.mul(group, host.index(packed[0])),
+                                    host.mul(lane, host.index(packed[1]))),
+                           host.mul(col, host.index(packed[2]))), byte);
+    Value scaleIndex = columnFirst
+                           ? host.add(host.mul(col, host.index(scales[0])),
+                                      host.mul(group, host.index(scales[1])))
+                           : host.add(host.mul(group, host.index(scales[0])),
+                                      host.mul(col, host.index(scales[1])));
+    Value scale = host.loadIndex(input(1), scaleIndex, byte);
+    Value index = host.add(
+        host.mul(host.add(host.mul(group, host.index(groupSize)), lane), columns),
+        col);
+    b.create<Mx8DecodeElement>(loc, dest, index, raw, scale);
+    return;
+  }
+
+  Block *columnTiles = host.loop(zero, columns, host.index(64));
+  host.enter(columnTiles);
+  Value column = columnTiles->getArgument(0);
+  Value width = host.min(host.sub(columns, column), host.index(64));
+  Value scratch = b.create<PanelScratch>(loc, b.getIndexType(), host.index(64),
+                                         b.getI64IntegerAttr(64));
+  Value scaleBase = host.address(byte, true, input(1), zero);
+  Block *scaleLoop = host.loop(zero, width, one);
+  host.enter(scaleLoop);
+  Value j = scaleLoop->getArgument(0);
+  Value scaleIndex = columnFirst
+                         ? host.add(host.mul(host.add(column, j), host.index(scales[0])),
+                                    host.mul(group, host.index(scales[1])))
+                         : host.add(host.mul(group, host.index(scales[0])),
+                                    host.mul(host.add(column, j), host.index(scales[1])));
+  b.create<Mx8StoreScale>(loc, scratch, j, scaleBase, scaleIndex);
+
+  host.enter(columnTiles);
+  Block *lanes = host.loop(zero, host.index(groupSize), one);
+  host.enter(lanes);
+  Value lane = lanes->getArgument(0);
+  Value src = host.address(
+      byte, true, input(0),
+      host.add(host.add(host.mul(group, host.index(packed[0])),
+                        host.mul(lane, host.index(packed[1]))),
+               host.mul(column, host.index(packed[2]))));
+  Value out = host.address(
+      f32, false, dest,
+      host.add(host.mul(host.add(host.mul(group, host.index(groupSize)), lane),
+                         columns), column));
+  Block *simd = host.distributedLoop(zero, width, one, false, true, "static", 0, true);
+  host.enter(simd);
+  Value jSimd = simd->getArgument(0);
+  Value scale = host.load(scratch, jSimd, f32);
+  b.create<Mx8StoreProduct>(loc, out, jSimd, src,
+                            host.mul(jSimd, host.index(packed[2])), scale);
+}
+
+void PanelHost::packSignedDot4(Operation &domain) {
+  Location loc = prep.getLoc();
+  Type byte = IntegerType::get(b.getContext(), 8, IntegerType::Unsigned);
+  Type word = IntegerType::get(b.getContext(), 32, IntegerType::Unsigned);
+  auto st = strides(0);
+  int64_t bk = prep.getAttrOfType<IntegerAttr>("rhs_k").getInt();
+  int64_t bb = prep.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
+  int64_t bn = prep.getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
+  int64_t banks = prep.getAttrOfType<IntegerAttr>("cpu.banks").getInt();
+  int64_t n = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents")[1];
+  int64_t nc = (n + nr - 1) / nr;
+  auto geometry = readPackedPanelGeometry(domain);
+  Block *panels = host.distributedLoop(zero, host.index(banks * nc), one);
+  host.enter(panels);
+  Value p = panels->getArgument(0);
+  Value group = nc ? host.div(p, columnTiles) : zero;
+  Value column = nc ? host.mul(host.rem(p, columnTiles), tileColumns) : zero;
+  Value out = host.address(
+      byte, false, dest, host.mul(p, host.index(nr * geometry.rhsStorageDepth)));
+  Value correction = host.address(
+      word, false, host.address(byte, false, out, host.index(k * nr)), zero);
+  host.span("zero", {correction, tileColumns}, 4);
+  Block *depthLoop = host.loop(zero, depth, host.index(4));
+  host.enter(depthLoop);
+  Value i = depthLoop->getArgument(0);
+  Value baseOffset = host.add(
+      host.add(host.mul(group, host.index(bb < 0 ? 0 : st[bb])),
+               host.mul(column, host.index(st[bn]))),
+      host.mul(i, host.index(st[bk])));
+  Value base = host.address(b.getI8Type(), true, input(0), baseOffset);
+  Value dst = host.address(byte, false, out, host.mul(i, tileColumns));
+  Block *cols = host.distributedLoop(zero, tileColumns, one, false, true);
+  host.enter(cols);
+  b.create<PackDot4Quad>(loc, dst, base, correction, cols->getArgument(0),
+                         b.getDenseI64ArrayAttr({st[bn], st[bk]}));
+}
+
+void materializeHostPreparations(func::FuncOp fn, bool standaloneTeam) {
   auto *task = findMatrixTask(fn);
   if (!task)
     return;
@@ -629,7 +794,9 @@ void materializeWindowPreparations(func::FuncOp fn, bool standaloneTeam) {
   for (auto prep : llvm::make_early_inc_range(fn.getOps<PreparePanels>())) {
     auto kind = prep.getKind();
     bool mapRight = kind.starts_with("map-window-rhs-");
-    if ((!mapRight && kind != "widen-window-lhs") || prep.getHostRegionAttr())
+    bool mx8 = kind.starts_with("decode-mx8-"), dot4 = kind == "pack-signed-dot4";
+    if ((!mapRight && !mx8 && !dot4 && kind != "widen-window-lhs") ||
+        prep.getHostRegionAttr())
       continue;
     OpBuilder b(prep);
     Location loc = prep.getLoc();
@@ -656,6 +823,14 @@ void materializeWindowPreparations(func::FuncOp fn, bool standaloneTeam) {
     PanelHost panel{host, b, *prepared, fn.getArguments(),
                     prepared->getOperands().back(), zero, one, rows, columns,
                     depth, tileColumns, columnTiles, k, tile[1]};
+    if (mx8) {
+      panel.decodeMx8(standaloneTeam, more, workers, extents[0], extents[1]);
+      continue;
+    }
+    if (dot4) {
+      panel.packSignedDot4(*domain);
+      continue;
+    }
     if (mapRight) {
       Value predicate;
       if (standaloneTeam)

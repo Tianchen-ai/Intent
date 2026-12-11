@@ -19,6 +19,14 @@ struct MatrixPackingTarget {
   using Span = HostSpanOp;
   using Dialect = WeftHostDialect;
 
+  static void addPackingPrimitives(RewritePatternSet &patterns, TypeConverter &types) {
+    using intentdsl::cpu::detail::LowerPackingPrimitive;
+    patterns.add<LowerPackingPrimitive<intentdsl::cpu::Mx8Scale, HostMx8ScaleOp>,
+                 LowerPackingPrimitive<intentdsl::cpu::Mx8StoreScale, HostMx8ScaleElementOp>,
+                 LowerPackingPrimitive<intentdsl::cpu::Mx8StoreProduct, HostMx8MulElementOp>>(
+        types, patterns.getContext());
+  }
+
   static void replaceThreadInfo(ConversionPatternRewriter &rw,
                                 intentdsl::cpu::HostThreadInfo op) {
     Location loc = op.getLoc();
@@ -230,6 +238,9 @@ struct LowerHostAllocation : OpConversionPattern<HostAllocOp> {
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
+  gate.illegalOps.insert(intentdsl::cpu::Mx8Scale::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::Mx8StoreScale::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::Mx8StoreProduct::getOperationName().str());
   intentdsl::cpu::registerHostWorksharing<MatrixPackingTarget>(unit, gate,
                                                                "weft@realized");
   gate.illegalOps.insert(intentdsl::cpu::PanelOffset::getOperationName().str());

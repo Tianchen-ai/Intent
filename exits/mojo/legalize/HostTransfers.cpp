@@ -11,6 +11,17 @@ using namespace mlir;
 using namespace intentdsl::rowmojo;
 
 namespace {
+struct LowerDot4Quad : OpConversionPattern<intentdsl::cpu::PackDot4Quad> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PackDot4Quad op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<MojoHostPackDot4QuadOp>(
+        op, args.getDestination(), args.getSource(), args.getCorrection(),
+        args.getColumn(), op.getStridesAttr());
+    return success();
+  }
+};
+
 struct MatrixPackingTarget {
   using End = MojoEnd;
   using If = MojoHostIf;
@@ -18,6 +29,13 @@ struct MatrixPackingTarget {
   using Load = MojoHostLoadScalar;
   using Span = MojoHostSpanOp;
   using Dialect = RowMojoDialect;
+
+  static void addPackingPrimitives(RewritePatternSet &patterns, TypeConverter &types) {
+    using intentdsl::cpu::detail::LowerPackingPrimitive;
+    patterns.add<LowerDot4Quad,
+                 LowerPackingPrimitive<intentdsl::cpu::Mx8DecodeElement, MojoHostDecodeMx8ElementOp>>(
+        types, patterns.getContext());
+  }
 
   static void replaceThreadInfo(ConversionPatternRewriter &rw,
                                 intentdsl::cpu::HostThreadInfo op) {
@@ -183,6 +201,8 @@ struct LowerHostAllocation : OpConversionPattern<MojoHostAlloc> {
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
+  gate.illegalOps.insert(intentdsl::cpu::Mx8DecodeElement::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::PackDot4Quad::getOperationName().str());
   intentdsl::cpu::registerHostWorksharing<MatrixPackingTarget>(unit, gate,
                                                                "mojo@realized");
   intentdsl::cpu::registerHostPacking<MatrixPackingTarget>(unit, gate, "mojo@realized");

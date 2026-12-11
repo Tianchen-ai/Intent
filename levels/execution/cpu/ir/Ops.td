@@ -157,6 +157,27 @@ def Cpu_PanelScratch : Inst<"panel_scratch"> {
   let arguments = (ins Index:$count, OptionalAttr<I64Attr>:$static_count);
   let results = (outs Index:$pointer);
 }
+def Cpu_Mx8Scale : Inst<"mx8_scale"> {
+  let arguments = (ins AnyType:$source, Index:$offset);
+  let results = (outs F32:$scale);
+}
+def Cpu_Mx8StoreScale : Inst<"mx8_store_scale"> {
+  let arguments = (ins AnyType:$destination, Index:$index, AnyType:$source,
+                       Index:$offset);
+}
+def Cpu_Mx8StoreProduct : Inst<"mx8_store_product"> {
+  let arguments = (ins AnyType:$destination, Index:$index, AnyType:$source,
+                       Index:$offset, F32:$scale);
+}
+def Cpu_Mx8DecodeElement : Inst<"mx8_decode_element"> {
+  let arguments = (ins AnyType:$destination, Index:$index, Index:$value,
+                       Index:$scale);
+}
+def Cpu_PackDot4Quad : Inst<"pack_dot4_quad"> {
+  let arguments = (ins AnyType:$destination, AnyType:$source,
+                       AnyType:$correction, Index:$column,
+                       DenseI64ArrayAttr:$strides);
+}
 def Cpu_PanelRow : Inst<"panel_row", [Pure]> {
   let summary = "Input row of a live or sanitized route-table entry";
   let arguments = (ins Index:$route, Index:$multiplicity);
