@@ -1,9 +1,15 @@
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/DialectImplementation.h"
+#include "llvm/ADT/TypeSwitch.h"
+#include "Enums.cpp.inc"
+#define GET_ATTRDEF_CLASSES
+#include "Attrs.cpp.inc"
 #include "Dialect.cpp.inc"
 #include "compilerinfra/Proofs.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
@@ -210,7 +216,35 @@ mlir::LogicalResult intentdsl::cpu::LaneVectorOp::verify() {
   return mlir::success();
 }
 
+mlir::LogicalResult intentdsl::cpu::OwnerChoiceAttr::verify(
+    llvm::function_ref<mlir::InFlightDiagnostic()> emitError, OwnerMode mode,
+    mlir::IntegerAttr grain, mlir::IntegerAttr columnPartitions,
+    mlir::DenseI64ArrayAttr foldTile, mlir::IntegerAttr scores,
+    mlir::IntegerAttr inner, mlir::IntegerAttr batch, mlir::IntegerAttr window,
+    mlir::StringAttr engine, mlir::IntegerAttr scoreTile,
+    mlir::IntegerAttr valueWidth) {
+  if (!symbolizeOwnerMode(static_cast<uint32_t>(mode)))
+    return emitError() << "invalid CPU owner mode";
+  bool shared = mode == OwnerMode::Shared;
+  if (!grain || bool(columnPartitions) != (mode == OwnerMode::Column) ||
+      bool(foldTile) != (mode == OwnerMode::Product) ||
+      bool(scores) != (mode == OwnerMode::Retained) ||
+      bool(inner) != shared || bool(batch) != shared ||
+      (!shared && window) || bool(engine) != bool(scoreTile) ||
+      (engine && !window) || (valueWidth && !engine))
+    return emitError() << "owner choice fields do not match its mode";
+  for (auto field : {grain, columnPartitions, scores, inner, batch, window,
+                     scoreTile, valueWidth})
+    if (field && !field.getType().isSignlessInteger(64))
+      return emitError() << "owner choice dimensions must be i64";
+  return mlir::success();
+}
+
 void intentdsl::cpu::CpuDialect::initialize() {
+  addAttributes<
+#define GET_ATTRDEF_LIST
+#include "Attrs.cpp.inc"
+      >();
   addOperations<
 #define GET_OP_LIST
 #include "Ops.cpp.inc"

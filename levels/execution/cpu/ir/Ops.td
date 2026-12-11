@@ -1,10 +1,33 @@
 include "mlir/IR/OpBase.td"
+include "intentdsl/levels/structured/shared/ir/OwnerChoice.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 def Cpu_Dialect : Dialect {
   let name = "cpu";
   let cppNamespace = "::intentdsl::cpu";
+  let useDefaultAttributePrinterParser = 1;
 }
+def CpuOwnerMode : I32EnumAttr<"OwnerMode", "ordered task traversal", [
+    I32EnumAttrCase<"Independent", 0, "independent">,
+    I32EnumAttrCase<"Column", 1, "column">,
+    I32EnumAttrCase<"Product", 2, "product">,
+    I32EnumAttrCase<"Retained", 3, "retained">,
+    I32EnumAttrCase<"Shared", 4, "shared">
+]> {
+  let cppNamespace = "::intentdsl::cpu";
+  let genSpecializedAttr = 0;
+}
+def CpuOwnerChoice : OwnerChoice<Cpu_Dialect, CpuOwnerMode,
+    (ins "::mlir::IntegerAttr":$grain,
+         OptionalParameter<"::mlir::IntegerAttr">:$columnPartitions,
+         OptionalParameter<"::mlir::DenseI64ArrayAttr">:$foldTile,
+         OptionalParameter<"::mlir::IntegerAttr">:$scores,
+         OptionalParameter<"::mlir::IntegerAttr">:$inner,
+         OptionalParameter<"::mlir::IntegerAttr">:$batch,
+         OptionalParameter<"::mlir::IntegerAttr">:$window,
+         OptionalParameter<"::mlir::StringAttr">:$engine,
+         OptionalParameter<"::mlir::IntegerAttr">:$scoreTile,
+         OptionalParameter<"::mlir::IntegerAttr">:$valueWidth)>;
 class Inst<string mnemonic, list<Trait> traits = []>
     : Op<Cpu_Dialect, mnemonic, traits>;
 def CPU_AllFiniteOp : Inst<"all_finite"> {

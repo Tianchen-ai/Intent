@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
 #include "intentdsl/levels/algorithm/kir/ir/FoldProducts.h"
 #include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "intentdsl/levels/execution/cpu/cost/PanelLayout.h"
@@ -202,10 +203,8 @@ void ownerCost(Unit &u) {
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
           auto n = intentdsl::kir::ownerCount(o, *f);
-          auto cache = mlir::dyn_cast<mlir::DictionaryAttr>(c.value);
-          auto w = mlir::cast<mlir::IntegerAttr>(cache ? cache.get("grain")
-                                                       : c.value)
-                       .getInt();
+          auto cache = mlir::cast<intentdsl::cpu::OwnerChoiceAttr>(c.value);
+          auto w = cache.getGrain().getInt();
           auto rm = ctx.target.services.get<intentdsl::cpu::RowMachine>();
           auto workers = rm->workers;
           double tasks = llvm::divideCeil(n, w),
@@ -226,11 +225,9 @@ void ownerCost(Unit &u) {
           if (auto fold = intentdsl::kir::columnFold(*o, *f);
               fold && intentdsl::cpu::fitsColumnFold(*fold, 2, *rm)) {
             auto partsAttr =
-                cache ? cache.getAs<mlir::IntegerAttr>("column_partitions")
-                      : mlir::IntegerAttr{};
+                cache.getColumnPartitions();
             int64_t parts = partsAttr ? partsAttr.getInt() : 1;
-            auto batch = cache ? cache.getAs<mlir::IntegerAttr>("batch")
-                               : mlir::IntegerAttr{};
+            auto batch = cache.getBatch();
             int64_t width = partsAttr ? n : batch ? batch.getInt() : 1;
             // With column ownership each row sweep uses one packet of a cache
             // line. Row partitions read full lines and merge private FP32 rows.
@@ -259,24 +256,24 @@ void ownerCost(Unit &u) {
               o, ctx.target, intentdsl::cpu::scoreSlotLimit(*rm));
           auto shared = intentdsl::cpu::sharedInterval(o, *f, *rm);
           double keySpan = panel ? panel->keys : 1.;
-          int64_t batch = cache && cache.contains("batch")
-                              ? cache.getAs<mlir::IntegerAttr>("batch").getInt()
+          int64_t batch = cache.getBatch()
+                              ? cache.getBatch().getInt()
                               : 1;
           int64_t tile =
-              cache && cache.contains("score_tile")
-                  ? cache.getAs<mlir::IntegerAttr>("score_tile").getInt()
+              cache.getScoreTile()
+                  ? cache.getScoreTile().getInt()
                   : rm->orderedDotTokens;
           if (panel && shared && rm->orderedDotTokens && cache &&
-              cache.contains("window")) {
+              cache.getWindow()) {
             auto owner = o->getRegion(0).front().getArgument(shared->axis);
             keySpan = meanKeySpan(*panel, owner, shared->extent, batch, tile);
             e.terms["mean_key_span"] = {keySpan, "count"};
           }
           if (panel) {
             bool retained =
-                cache && (cache.get("scores") ||
-                          (cache.get("window") &&
-                           cache.getAs<mlir::IntegerAttr>("window").getInt() >=
+                (cache.getScores() ||
+                          (cache.getWindow() &&
+                           cache.getWindow().getInt() >=
                                panel->keys));
             auto dot = shared ? intentdsl::cpu::orderedDotPanel(
                                     *o, *f, shared->axis, rm->packedOwners,
@@ -294,7 +291,7 @@ void ownerCost(Unit &u) {
             // was already rounded at the final center.
             bool rounded = weight && weight.getDefiningOp<mlir::arith::TruncFOp>();
             bool online = value && !value->separate && !rounded &&
-                          !(cache && cache.get("engine")) &&
+                          !(cache.getEngine()) &&
                           batch <= rm->packedOwners && shared->extent % batch == 0 &&
                           fn->getAttrOfType<mlir::StringAttr>("kir.normalization") ==
                               "online-eligible";
@@ -337,7 +334,7 @@ void ownerCost(Unit &u) {
             }
             double dots = double(n) * scoreSpan * (retained || online ? 1 : 2);
             e.terms["score_dot_products"] = {dots, "count"};
-            if (retained && !online && !(cache && cache.get("engine"))) {
+            if (retained && !online && !(cache.getEngine())) {
               double bytes = 2. * sizeof(float) * n * scoreSpan;
               auto privateBw = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns")
                                    .value_or(bwVal);
@@ -357,7 +354,7 @@ void ownerCost(Unit &u) {
             double matrixWidth = vectorFma ? 1 : std::min<int64_t>(batch, 16);
             // Reusing both K and V across query panels requires room for
             // both tables and the score/weight streams between contractions.
-            if (value && cache && cache.contains("value_width") &&
+            if (value && cache.getValueWidth() &&
                 !rm->orderedDotTokens && rm->l2CacheBytes) {
               double perEntry = rm->orderedDotTokens
                   ? sizeof(float) + operandBytes + 2 * sizeof(uint8_t)
@@ -380,15 +377,15 @@ void ownerCost(Unit &u) {
                 double valueSpan = online ? scoreSpan : keySpan;
                 double valueFlop = 2. * n * valueSpan * value->columns;
                 e.terms["value_contraction_work"] = {valueFlop, "FLOP"};
-                bool matrixPV = cache && cache.contains("value_width");
+                bool matrixPV = bool(cache.getValueWidth());
                 *e.timeNs +=
                     valueFlop / ((matrixPV ? matrixWidth : 1.) * rateVal);
               }
             }
-            if (cache && cache.get("engine")) {
+            if (cache.getEngine()) {
 
               int64_t tokens =
-                  cache.getAs<mlir::IntegerAttr>("score_tile").getInt();
+                  cache.getScoreTile().getInt();
               double tileTrips = keySpan == panel->keys
                                      ? std::ceil(keySpan / tokens)
                                      : keySpan / tokens;
@@ -418,7 +415,7 @@ void ownerCost(Unit &u) {
                     return panels * reduced * outputs * operandBytes * reloads;
                   };
                   double bytes = repeatedRightBytes(panel->depth, tokens);
-                  if (auto cols = cache.getAs<mlir::IntegerAttr>("value_width"))
+                  if (auto cols = cache.getValueWidth())
                     bytes += repeatedRightBytes(tokens, cols.getInt());
                   auto privateBw = intentdsl::quantity(ctx, "read_1_private_bw", "B/ns")
                                        .value_or(bwVal);
@@ -427,7 +424,7 @@ void ownerCost(Unit &u) {
                 }
                 auto packingWork = [&](mlir::Operation *read, bool transpose,
                                        double repeated, double &privateBytes) {
-                  if (!value || !cache.contains("value_width"))
+                  if (!value || !cache.getValueWidth())
                     return repeated;
                   auto arg =
                       mlir::cast<mlir::BlockArgument>(read->getOperand(0));
@@ -463,7 +460,7 @@ void ownerCost(Unit &u) {
                                                keyPanelBytes);
                 e.terms["strided_pack_elements"] = {packedElements, "count"};
                 *e.timeNs += 3 * packedElements / scalarRate;
-                if (auto cols = cache.getAs<mlir::IntegerAttr>("value_width")) {
+                if (auto cols = cache.getValueWidth()) {
                   // The two calls exchange accumulator scores and rounded
                   // weights through dense payload and validity arrays.
                   double scoreEntries = panels * batch * panelTokens;
@@ -537,9 +534,9 @@ void ownerCost(Unit &u) {
                            n * panel->keys / bwVal;
           }
           if (shared) {
-            bool together = cache && cache.get("inner");
+            bool together = cache.getMode() == intentdsl::cpu::OwnerMode::Shared;
             auto ownersPerLoad =
-                together ? cache.getAs<mlir::IntegerAttr>("batch").getInt()
+                together ? cache.getBatch().getInt()
                          : int64_t(1);
             double trip = keySpan;
             double stridedBytes = 0.;
@@ -578,8 +575,8 @@ void ownerCost(Unit &u) {
             auto bytes = shared->readBytes * trip * n / ownersPerLoad;
             // A fully retained window eliminates the second projection's
             // shared input loads. A partial window still replays them.
-            if (together && cache.get("window") &&
-                (!panel || cache.getAs<mlir::IntegerAttr>("window").getInt() >=
+            if (together && cache.getWindow() &&
+                (!panel || cache.getWindow().getInt() >=
                                panel->keys) &&
                 !e.terms.count("online_rescale_work")) {
               double savedPerStep =
@@ -617,9 +614,7 @@ void ownerCost(Unit &u) {
           }
           if (auto plan = intentdsl::kir::foldProducts(
                   *o, o->getParentOfType<mlir::func::FuncOp>(), *f)) {
-            auto tile = cache
-                            ? cache.getAs<mlir::DenseI64ArrayAttr>("fold_tile")
-                            : mlir::DenseI64ArrayAttr{};
+            auto tile = cache.getFoldTile();
             double rows = tile ? tile[0] : 1, keys = tile ? tile[1] : 1;
             double steps = plan->steps * (plan->rectangular ? 1. : 0.5);
             double calls = std::ceil(n / rows) * std::ceil(steps / keys);

@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
@@ -1164,15 +1165,18 @@ void ownerTasks(Unit &u) {
                 const TargetProfile &p) -> llvm::Error {
     int64_t limit = 256;
     bool productPanels = false;
-    if (auto d = dyn_cast<DictionaryAttr>(a)) {
-      if (auto parts = d.getAs<IntegerAttr>("column_partitions")) {
+    auto d = dyn_cast<cpu::OwnerChoiceAttr>(a);
+    if (!d)
+      return llvm::createStringError("expected a typed CPU owner choice");
+    if (d.getMode() != cpu::OwnerMode::Independent) {
+      if (auto parts = d.getColumnPartitions()) {
         auto fold = kir::columnFold(*o, *p.services.get<CallFacts>());
-        if (!fold || d.size() != 2 ||
-            d.get("grain") != Builder(o->getContext()).getI64IntegerAttr(1) ||
+        if (!fold ||
+            d.getGrain() != Builder(o->getContext()).getI64IntegerAttr(1) ||
             !cpu::fitsColumnFold(*fold, parts.getInt(),
                                  *p.services.get<cpu::RowMachine>()))
           return llvm::createStringError("invalid column reduction partition");
-      } else if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_tile")) {
+      } else if (auto tile = d.getFoldTile()) {
         productPanels = true;
         auto *facts = p.services.get<CallFacts>();
         auto plan =
@@ -1181,11 +1185,11 @@ void ownerTasks(Unit &u) {
         auto axis =
             o->getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef().back();
         if (!shape || !plan || tile.size() != 2 ||
-            !d.getAs<IntegerAttr>("grain") ||
+            !d.getGrain() ||
             !cpu::fitsProductPanel(*plan, tile[0], tile[1],
                                    (*shape)[axis].getAsInteger().value_or(0),
                                    *p.services.get<cpu::RowMachine>()) ||
-            d.getAs<IntegerAttr>("grain").getInt() % tile[0])
+            d.getGrain().getInt() % tile[0])
           return llvm::createStringError("invalid contraction fold panel");
         limit = std::max(limit, (*shape)[axis].getAsInteger().value_or(0));
         if (auto error = p.checkImplementation("exits/" + p.name +
@@ -1193,18 +1197,18 @@ void ownerTasks(Unit &u) {
                                                     ? "::onednn-brgemm-bf16"
                                                     : "::onednn-brgemm-f16")))
           return error;
-      } else if (auto inner = d.getAs<IntegerAttr>("inner")) {
+      } else if (auto inner = d.getInner()) {
         auto reuse = cpu::sharedInterval(o, *p.services.get<CallFacts>(),
                                          *p.services.get<cpu::RowMachine>());
-        auto batch = d.getAs<IntegerAttr>("batch"),
-             grain = d.getAs<IntegerAttr>("grain");
+        auto batch = d.getBatch(),
+             grain = d.getGrain();
         auto w = batch ? batch.getInt() : 0;
-        auto retained = d.getAs<IntegerAttr>("window");
-        bool brg = bool(d.get("engine"));
-        auto tile = d.getAs<IntegerAttr>("score_tile");
+        auto retained = d.getWindow();
+        bool brg = bool(d.getEngine());
+        auto tile = d.getScoreTile();
         auto panel = brg ? cpu::selectOrderedDot(*o, p, inner.getInt(), w)
                          : std::nullopt;
-        auto valueWidth = d.getAs<IntegerAttr>("value_width");
+        auto valueWidth = d.getValueWidth();
         auto valuePanel = valueWidth && panel
                               ? cpu::orderedValuePanel(
                                     *o, *p.services.get<CallFacts>(), *panel)
@@ -1216,12 +1220,11 @@ void ownerTasks(Unit &u) {
               retained.getInt() < panel->tokens)) ||
             (brg &&
              (!retained || !panel ||
-              d.getAs<StringAttr>("engine") != panel->engine() || !tile ||
+              d.getEngine() != panel->engine() || !tile ||
               !cpu::acceptsScoreTile(*p.services.get<cpu::RowMachine>(),
                                      tile.getInt(), panel->tokens))) ||
-            d.size() != (retained ? 4u : 3u) + 2 * brg + bool(valueWidth) ||
             w < 2 || !llvm::isPowerOf2_64(w) ||
-            w > (d.contains("value_width")
+            w > (d.getValueWidth()
                      ? std::max(p.services.get<cpu::RowMachine>()
                                     ->orderedMatrixOwners,
                                 p.services.get<cpu::RowMachine>()->packedOwners)
@@ -1238,13 +1241,12 @@ void ownerTasks(Unit &u) {
           return llvm::createStringError("invalid shared interval traversal");
       } else {
         auto s = cpu::reusableScores(o, p);
-        auto extent = d.getAs<IntegerAttr>("scores");
+        auto extent = d.getScores();
         if (!s || !extent || extent.getInt() != s->keys)
           return llvm::createStringError("invalid retained score range");
       }
-      a = d.get("grain");
     }
-    auto w = dyn_cast<IntegerAttr>(a);
+    auto w = d.getGrain();
     if (!w || w.getInt() < 1 || w.getInt() > limit ||
         (!productPanels && !llvm::isPowerOf2_64(w.getInt())))
       return llvm::createStringError("invalid ordered task grain");
@@ -1252,9 +1254,12 @@ void ownerTasks(Unit &u) {
   };
   f.verifyCandidate = [](Operation *, const StructuralCandidate &c,
                          const TargetProfile &p) -> llvm::Error {
-    if (auto d = dyn_cast<DictionaryAttr>(c.value)) {
-      auto w = d.getAs<IntegerAttr>("grain");
-      if (auto parts = d.getAs<IntegerAttr>("column_partitions")) {
+    auto d = dyn_cast<cpu::OwnerChoiceAttr>(c.value);
+    if (!d)
+      return llvm::createStringError("expected a typed CPU owner choice");
+    if (d.getMode() != cpu::OwnerMode::Independent) {
+      auto w = d.getGrain();
+      if (auto parts = d.getColumnPartitions()) {
         if (!w || w.getInt() != 1 || c.topology != "split-column-fold" ||
             c.id != "column-parts-" + std::to_string(parts.getInt()) ||
             c.preconditions != std::vector<std::string>{"exclusive-output",
@@ -1262,7 +1267,7 @@ void ownerTasks(Unit &u) {
           return llvm::createStringError("invalid split column candidate");
         return llvm::Error::success();
       }
-      if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_tile")) {
+      if (auto tile = d.getFoldTile()) {
         if (!w || tile.size() != 2 || c.topology != "product-panels" ||
             c.id != "product-" + std::to_string(tile[0]) + "x" +
                         std::to_string(tile[1]) +
@@ -1273,20 +1278,20 @@ void ownerTasks(Unit &u) {
               "incorrect contraction fold candidate");
         return llvm::Error::success();
       }
-      bool shared = bool(d.getAs<IntegerAttr>("inner"));
-      auto batch = d.getAs<IntegerAttr>("batch");
-      auto tile = d.getAs<IntegerAttr>("score_tile");
+      bool shared = bool(d.getInner());
+      auto batch = d.getBatch();
+      auto tile = d.getScoreTile();
       auto tw = p.services.get<cpu::RowMachine>()->orderedDotTokens;
       if (!w || shared != bool(batch) ||
           c.id != (shared ? "shared-" : "retained-") +
                       std::to_string(w.getInt()) +
                       (shared ? "x" + std::to_string(batch.getInt()) : "") +
-                      (d.get("window") ? "-scores" : "") +
-                      (d.get("engine") ? "-brgemm" : "") +
+                      (d.getWindow() ? "-scores" : "") +
+                      (d.getEngine() ? "-brgemm" : "") +
                       (tile && tw && tile.getInt() != tw
                            ? "-" + std::to_string(tile.getInt())
                            : "") +
-                      (d.contains("value_width") ? "-pv" : "") ||
+                      (d.getValueWidth() ? "-pv" : "") ||
           c.topology !=
               (shared ? "shared-interval-owners" : "retained-scores") ||
           c.preconditions != std::vector<std::string>{"exclusive-output"})
@@ -1294,7 +1299,7 @@ void ownerTasks(Unit &u) {
       return llvm::Error::success();
     }
     if (c.id !=
-            "grain-" + std::to_string(cast<IntegerAttr>(c.value).getInt()) ||
+            "grain-" + std::to_string(d.getGrain().getInt()) ||
         c.topology != "independent-owners" ||
         c.preconditions != std::vector<std::string>{"exclusive-output"})
       return llvm::createStringError("incorrect owner task candidate");
@@ -1308,10 +1313,13 @@ void ownerTasks(Unit &u) {
   s.enumerate = [](Operation *o, const TargetProfile &p, AnalysisManager &)
       -> llvm::Expected<std::vector<StructuralCandidate>> {
     std::vector<StructuralCandidate> cs;
+    Builder b(o->getContext());
     for (auto w : {1, 8, 32, 128, 256})
       cs.push_back({"grain-" + std::to_string(w),
                     "independent-owners",
-                    Builder(o->getContext()).getI64IntegerAttr(w),
+                    cpu::OwnerChoiceAttr::get(
+                        b.getContext(), cpu::OwnerMode::Independent,
+                        b.getI64IntegerAttr(w), {}, {}, {}, {}, {}, {}, {}, {}, {}),
                     {"exclusive-output"}});
     auto *facts = p.services.get<CallFacts>();
     if (auto fold = kir::columnFold(*o, *facts)) {
@@ -1319,9 +1327,9 @@ void ownerTasks(Unit &u) {
       Builder b(o->getContext());
       for (int64_t parts = 2; cpu::fitsColumnFold(*fold, parts, machine);
            parts = std::min(parts * 2, machine.workers)) {
-        auto d = b.getDictionaryAttr(
-            {b.getNamedAttr("grain", b.getI64IntegerAttr(1)),
-             b.getNamedAttr("column_partitions", b.getI64IntegerAttr(parts))});
+        auto d = cpu::OwnerChoiceAttr::get(
+            b.getContext(), cpu::OwnerMode::Column, b.getI64IntegerAttr(1),
+            b.getI64IntegerAttr(parts), {}, {}, {}, {}, {}, {}, {}, {});
         cs.push_back({"column-parts-" + std::to_string(parts),
                       "split-column-fold",
                       d,
@@ -1370,10 +1378,9 @@ void ownerTasks(Unit &u) {
             if (!cpu::fitsProductPanel(*fold, rows, keys, extent, machine))
               continue;
             auto addGrain = [&](int64_t grain) {
-              auto d = b.getDictionaryAttr(
-                  {b.getNamedAttr("grain", b.getI64IntegerAttr(grain)),
-                   b.getNamedAttr("fold_tile",
-                                  b.getDenseI64ArrayAttr({rows, keys}))});
+              auto d = cpu::OwnerChoiceAttr::get(
+                  b.getContext(), cpu::OwnerMode::Product, b.getI64IntegerAttr(grain),
+                  {}, b.getDenseI64ArrayAttr({rows, keys}), {}, {}, {}, {}, {}, {}, {});
               std::string id =
                   "product-" + std::to_string(rows) + "x" + std::to_string(keys);
               if (grain != 2 * rows)
@@ -1390,9 +1397,9 @@ void ownerTasks(Unit &u) {
     if (auto panel = cpu::reusableScores(o, p)) {
       Builder b(o->getContext());
       for (int w : {8, 32, 128}) {
-        auto d = b.getDictionaryAttr(
-            {b.getNamedAttr("grain", b.getI64IntegerAttr(w)),
-             b.getNamedAttr("scores", b.getI64IntegerAttr(panel->keys))});
+        auto d = cpu::OwnerChoiceAttr::get(
+            b.getContext(), cpu::OwnerMode::Retained, b.getI64IntegerAttr(w),
+            {}, {}, b.getI64IntegerAttr(panel->keys), {}, {}, {}, {}, {}, {});
         cs.push_back({"retained-" + std::to_string(w),
                       "retained-scores",
                       d,
@@ -1447,21 +1454,22 @@ void ownerTasks(Unit &u) {
     int64_t ownerBatch = 1;
     std::optional<cpu::OwnerReuse> shared;
     bool useBrgemm = false, usePV = false;
-    if (auto d = dyn_cast<DictionaryAttr>(a)) {
-      if (auto parts = d.getAs<IntegerAttr>("column_partitions")) {
+    auto d = cast<cpu::OwnerChoiceAttr>(a);
+    if (d.getMode() != cpu::OwnerMode::Independent) {
+      if (auto parts = d.getColumnPartitions()) {
         o->setAttr("cpu.column_partitions", parts);
         o->setAttr("cpu.column_rows",
                    b.getI64IntegerAttr(kir::columnFold(*o, *f)->rows));
-      } else if (auto tile = d.getAs<DenseI64ArrayAttr>("fold_tile")) {
+      } else if (auto tile = d.getFoldTile()) {
         o->setAttr("cpu.fold_tile", tile);
-      } else if (auto axis = d.getAs<IntegerAttr>("inner")) {
+      } else if (auto axis = d.getInner()) {
         o->setAttr("cpu.innermost_owner", axis);
-        useBrgemm = d.contains("engine");
-        usePV = d.contains("value_width");
+        useBrgemm = bool(d.getEngine());
+        usePV = bool(d.getValueWidth());
         if (useBrgemm)
-          o->setAttr("cpu.score_tile", d.get("score_tile"));
-        ownerBatch = d.getAs<IntegerAttr>("batch").getInt();
-        if (auto win = d.get("window")) {
+          o->setAttr("cpu.score_tile", d.getScoreTile());
+        ownerBatch = d.getBatch().getInt();
+        if (auto win = d.getWindow()) {
           o->setAttr("cpu.batch_score_window", win);
           auto rep = *cpu::repeatedScore(*o);
           rep.record->setAttr("cpu.record_score", b.getUnitAttr());
@@ -1478,15 +1486,14 @@ void ownerTasks(Unit &u) {
         }
       } else {
         auto s = cpu::reusableScores(o, p);
-        o->setAttr("cpu.score_cache", d.get("scores"));
+        o->setAttr("cpu.score_cache", d.getScores());
         s->record->setAttr("cpu.record_score", b.getUnitAttr());
         s->replay->setAttr("cpu.replay_score", b.getUnitAttr());
       }
-      a = d.get("grain");
     }
 
     o->setAttr("cpu.owner_batch", b.getI64IntegerAttr(ownerBatch));
-    o->setAttr("cpu.grain", a);
+    o->setAttr("cpu.grain", d.getGrain());
     o->setAttr("cpu.owners", b.getI64IntegerAttr(count));
     if (shared && failed(cpu::markCommonOwnerOperations(*o, &*shared)))
       return llvm::createStringError("could not analyze packed owner uniformity");

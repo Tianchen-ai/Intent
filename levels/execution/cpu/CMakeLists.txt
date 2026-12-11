@@ -7,5 +7,9 @@ compilerinfra_unit(SOURCES decisions/MatrixBuffers.cpp lowering/PanelPacking.cpp
   TABLEGEN
     "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=cpu"
     "ir/Ops.td Dialect.cpp.inc -gen-dialect-defs -dialect=cpu"
+    "ir/Ops.td Enums.h.inc -gen-enum-decls"
+    "ir/Ops.td Enums.cpp.inc -gen-enum-defs"
+    "ir/Ops.td Attrs.h.inc -gen-attrdef-decls -attrdefs-dialect=cpu"
+    "ir/Ops.td Attrs.cpp.inc -gen-attrdef-defs -attrdefs-dialect=cpu"
     "ir/Ops.td Ops.h.inc -gen-op-decls"
     "ir/Ops.td Ops.cpp.inc -gen-op-defs")

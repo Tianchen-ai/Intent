@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/execution/cpu/cost/PanelLayout.h"
@@ -576,10 +577,13 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
           continue;
         std::string id =
             "shared-" + std::to_string(grain) + "x" + std::to_string(batch);
-        auto d = b.getDictionaryAttr(
-            {b.getNamedAttr("grain", b.getI64IntegerAttr(grain)),
-             b.getNamedAttr("inner", b.getI64IntegerAttr(reuse->axis)),
-             b.getNamedAttr("batch", b.getI64IntegerAttr(batch))});
+        auto makeChoice = [&](IntegerAttr window = {}, StringAttr engine = {},
+                              IntegerAttr scoreTile = {}, IntegerAttr valueWidth = {}) {
+          return intentdsl::cpu::OwnerChoiceAttr::get(
+              b.getContext(), intentdsl::cpu::OwnerMode::Shared,
+              b.getI64IntegerAttr(grain), {}, {}, {}, b.getI64IntegerAttr(reuse->axis),
+              b.getI64IntegerAttr(batch), window, engine, scoreTile, valueWidth);
+        };
         bool softwareFits = true;
         int64_t valueWidth = 0;
         if (vectorValue && !vectorValue->separate && machine.orderedDotTokens) {
@@ -592,9 +596,8 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                          machine.ownerRegisters;
         }
         if (batch <= machine.packedOwners && softwareFits)
-          cs.push_back({id, "shared-interval-owners", d, {"exclusive-output"}});
+          cs.push_back({id, "shared-interval-owners", makeChoice(), {"exclusive-output"}});
         if (repeat) {
-          NamedAttrList row(d);
           int64_t slots = intentdsl::cpu::batchScoreSlots / batch;
           // Keep only the proven key extent when the complete replay fits.
           // Otherwise retain a strip and leave the existing remainder path.
@@ -609,7 +612,7 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                 machine.ownerStackBytes)
               continue;
           }
-          row.set("window", b.getI64IntegerAttr(slots));
+          auto window = b.getI64IntegerAttr(slots);
           // With private output storage, neither phase needs to carry the
           // other phase's accumulator. Budget the score and value tiles
           // independently when a reusable prefix can amortize the storage.
@@ -630,10 +633,10 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
           if (!matrixOnly && (softwareFits || phasedFits))
             cs.push_back({id + "-scores",
                           "shared-interval-owners",
-                          row.getDictionary(b.getContext()),
+                          makeChoice(window),
                           {"exclusive-output"}});
           if (selectedPanel && batch >= maximum) {
-            row.set("engine", b.getStringAttr(selectedPanel->engine()));
+            auto engine = b.getStringAttr(selectedPanel->engine());
             auto implementation = selectedPanel->implementation(p);
             auto base = id + "-scores-brgemm";
             int64_t width =
@@ -644,14 +647,13 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
               int64_t tile = width * mult;
               if (tile > selectedPanel->tokens)
                 break;
-              row.set("score_tile",
-                      b.getI64IntegerAttr(tile ? tile : selectedPanel->tokens));
+              auto scoreTile = b.getI64IntegerAttr(tile ? tile : selectedPanel->tokens);
               auto candidate =
                   base + (mult == 1 ? "" : "-" + std::to_string(tile));
               if (!matrixOnly && mult <= 4)
                 cs.push_back({candidate,
                               "shared-interval-owners",
-                              row.getDictionary(b.getContext()),
+                              makeChoice(window, engine, scoreTile),
                               {"exclusive-output"},
                               {implementation}});
               // A guarded prefix ends at the owner-group boundary. The
@@ -659,12 +661,11 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
               if (value && (!ownerPrefix || !tile || batch % tile == 0) &&
                   value->supported(p) &&
                   slots >= selectedPanel->tokens) {
-                NamedAttrList pv(row);
-                pv.set("value_width", b.getI64IntegerAttr(value->columns));
                 if (mult <= 4 && slots >= selectedPanel->tokens)
                   cs.push_back({candidate + "-pv",
                                 "shared-interval-owners",
-                                pv.getDictionary(b.getContext()),
+                                makeChoice(window, engine, scoreTile,
+                                           b.getI64IntegerAttr(value->columns)),
                                 {"exclusive-output"},
                                 {implementation}});
               }
