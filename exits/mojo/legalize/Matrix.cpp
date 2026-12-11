@@ -35,8 +35,8 @@ using intentdsl::cpu::PanelCoord;
 
 struct ViewDesc {
   unsigned slot;
-  std::string dtype;
-  SmallVector<OriginTerm, 4> originTerms;
+  Type element;
+  SmallVector<OriginTerm> originTerms;
   SmallVector<int64_t> panelStrides;
   bool writes = false;
 };
@@ -217,15 +217,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   int64_t mr = tile[0], nr = tile[1], depth = tile[2], lanes = tile[3];
   auto geometry = intentdsl::cpu::readPackedPanelGeometry(domain);
 
-  auto abiJson =
-      llvm::cantFail(llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi")));
   auto slotOf = [](Value v) { return cast<BlockArgument>(v).getArgNumber(); };
-  auto argDtype = [&](unsigned s) {
-    return (*abiJson.getAsArray())[s]
-        .getAsObject()
-        ->getString("dtype")
-        ->str();
-  };
   auto argStrides = [&](unsigned s) {
     return fn.getArgAttrOfType<DenseI64ArrayAttr>(s, "cpu.strides");
   };
@@ -233,120 +225,20 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     return fn.getArgAttrOfType<DenseI64ArrayAttr>(s, "cpu.shape");
   };
 
-  SmallVector<ViewDesc> views;
-  auto addOrigin = [&](Value v, ArrayRef<PanelCoord> idxSyms,
-                       ArrayRef<int> panelAxes, bool isOut = false) {
-    unsigned s = slotOf(v);
-    auto st = argStrides(s);
-    SmallVector<OriginTerm, 4> terms;
-    for (auto [ax, sym] : llvm::enumerate(idxSyms))
-      if (sym != PanelCoord::Zero && st[ax] != 0)
-        terms.push_back({sym, st[ax]});
-    SmallVector<int64_t> pSt;
-    for (int ax : panelAxes)
-      pSt.push_back(st[ax]);
-    views.push_back({s, argDtype(s), std::move(terms), std::move(pSt), isOut});
-  };
-
+  if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, false)))
+    return failure();
   auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
       intentdsl::cpu::matrixRouting(domain);
   bool grouped = offsetsSlot >= 0;
-
-  if (kind == "contract") {
-    for (unsigned i = 0; i < 2; ++i) {
-      auto layout = intentdsl::cpu::readContractLayout(domain, i);
-      if (failed(layout))
-        return failure();
-      addOrigin(dot.getOperand(i), layout->origin, layout->axes);
-    }
-    if (packing == "f32-panels-per-call") {
-      views[0].dtype = views[1].dtype = "f32";
-      views[0].panelStrides = {geometry.lhsRowStride, 1};
-      views[1].panelStrides = {nr, 1};
-    } else if (!packing.empty()) {
-      views[1].panelStrides = {nr, 1};
-    }
-  } else if (kind == "window_contract") {
-    addOrigin(dot.getOperand(0),
-              {PanelCoord::Batch, PanelCoord::ChunkTimesK, PanelCoord::Head,
-               PanelCoord::Src},
-              {3, 1});
-    views.push_back({slotOf(dot.getOperand(1)),
-                     argDtype(slotOf(dot.getOperand(1))),
-                     {{PanelCoord::Group, K * N}, {PanelCoord::Col, 1}},
-                     {N, 1},
-                     false});
-    if (packing == "mapped-f32-panels") {
-      views[0].dtype = views[1].dtype = "f32";
-      views[0].originTerms = {{PanelCoord::Group, M * K}, {PanelCoord::Src, K}};
-      views[0].panelStrides = {K, 1};
-    }
-  } else if (kind == "scaled_contract") {
-    views.push_back({slotOf(dot.getOperand(0)),
-                     "f32",
-                     {{PanelCoord::Src, K}},
-                     {K, 1},
-                     false});
-    views.push_back({slotOf(dot.getOperand(2)),
-                     "f32",
-                     {{PanelCoord::Col, 1}},
-                     {N, 1},
-                     false});
-  } else if (kind == "quant_contract" && packing == "decoded-f32-panels") {
-    const auto *qSpec = intentdsl::kir::lookupQuantFormat(
-        dot.getAttrOfType<StringAttr>("format").getValue());
-    if (!qSpec ||
-        qSpec->roleLayout != intentdsl::kir::QuantRoleLayout::BlockScaledPair)
-      return dot.emitError("unsupported software-quantized contraction in exits/mojo");
-    views.push_back({slotOf(dot.getOperand(0)),
-                     "f32",
-                     {{PanelCoord::Src, K}},
-                     {K, 1},
-                     false});
-    views.push_back({slotOf(dot.getOperand(2)),
-                     "f32",
-                     {{PanelCoord::Col, 1}},
-                     {nr, 1},
-                     false});
-  } else {
-    return dot.emitError("unsupported contraction kind in exits/mojo: ") << kind;
-  }
-
   Value dstArg = domain.getOperand(0);
   intentdsl::cpu::MatrixEpilogue epilogue(domain);
-  unsigned firstBias = views.size();
-  PanelCoord biasCoord = cast<MemRefType>(dstArg.getType()).getRank() == 1
-                            ? PanelCoord::Dest : PanelCoord::Col;
-  for (Value bias : epilogue.biases())
-    addOrigin(bias, {biasCoord}, {0});
-
-  if (kind == "window_contract")
-    addOrigin(dstArg,
-              {PanelCoord::Batch, PanelCoord::Chunk, PanelCoord::Head,
-               PanelCoord::Dest, PanelCoord::Col},
-              {3, 4}, true);
-  else if (routed)
-    addOrigin(
-        dstArg,
-        {PanelCoord::DestDivMult, PanelCoord::DestModMult, PanelCoord::Col},
-        {0, 2}, true);
-  else {
-    int dstRank = cast<MemRefType>(dstArg.getType()).getRank();
-    if (dstRank == 1)
-      addOrigin(dstArg, {PanelCoord::Dest}, {0}, true);
-    else if (dstRank == 2)
-      addOrigin(dstArg, {PanelCoord::Dest, PanelCoord::Col}, {0, 1}, true);
-    else
-      addOrigin(dstArg, {PanelCoord::Group, PanelCoord::Dest, PanelCoord::Col},
-                {1, 2}, true);
-  }
-  SmallVector<int64_t> origDstStrides(
-      argStrides(slotOf(dstArg)).asArrayRef().begin(),
-      argStrides(slotOf(dstArg)).asArrayRef().end());
-  if (routed) {
-    views.front().panelStrides = {K, 1};
-    views.back().panelStrides = {nr, 1};
-  }
+  constexpr unsigned firstBias = 2;
+  SmallVector<ViewDesc> views;
+  for (auto view : task->getRegion(0).front().getOps<intentdsl::cpu::PanelView>())
+    views.push_back({slotOf(view.getSource()), view.getElementType(),
+                     intentdsl::cpu::panelOriginTerms(view),
+                     SmallVector<int64_t>(view.getStrides()), view.getWrites()});
+  SmallVector<int64_t> origDstStrides(argStrides(slotOf(dstArg)).asArrayRef());
 
   // Collect cpu@buffers preparation & release ops before replacing body
   intentdsl::cpu::MatrixBuffers buffers(fn);
@@ -364,7 +256,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   b.setInsertionPointToEnd(&panelTop);
   SmallVector<Attribute> paramDtypes;
   for (auto &v : views)
-    paramDtypes.push_back(TypeAttr::get(mlirVecElemType(b, v.dtype)));
+    paramDtypes.push_back(TypeAttr::get(v.element));
   bool usesVnni = engine == MatrixEngine::VnniDot4;
   bool usesBf16Dot = engine == MatrixEngine::Bf16Dot;
   auto kBlock = domain.getAttrOfType<IntegerAttr>("cpu.k_block");
@@ -403,7 +295,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           Value ptr = panelPtrs[slot];
           Value offset = makeAddr(b, loc, ptr, {column}, view.panelStrides);
           return b.create<MojoLoadVec>(
-              loc, mlirVecType(b, width, view.dtype), ptr, offset, width,
+              loc, VectorType::get({width}, view.element), ptr, offset, width,
               view.panelStrides.back());
         },
         [&](Type element) { return VectorType::get({width}, element); });
@@ -720,7 +612,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     b.create<MojoEnd>(loc);
   } else {
     // Native SIMD FMA path
-    bool isInt = views[0].dtype == "i8";
+    bool isInt = views[0].element.isSignlessInteger(8);
     StringRef accDtype = isInt ? "int32" : "float32";
     auto lhsStAttr = b.getNamedAttr(
         "lhs_strides", b.getDenseI64ArrayAttr(views[0].panelStrides));
@@ -768,7 +660,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
             makeAddr(b, loc, panelPtrs[1], {kIv, cCoord}, views[1].panelStrides,
                      {K, N}, {0}, {1});
         Value raw = b.create<MojoLoadVec>(
-                         loc, TypeRange{mlirVecType(b, w, views[1].dtype)},
+                         loc, TypeRange{VectorType::get({w}, views[1].element)},
                          ValueRange{panelPtrs[1], bAddr},
                          ArrayRef<NamedAttribute>{
                              b.getNamedAttr("width", b.getI64IntegerAttr(w)),
@@ -795,7 +687,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
             makeAddr(b, loc, panelPtrs[0], {rBase, kIv}, views[0].panelStrides);
         Value aRawCol =
             b.create<MojoLoadVec>(
-                 loc, TypeRange{mlirVecType(b, rows, views[0].dtype)},
+                 loc, TypeRange{VectorType::get({rows}, views[0].element)},
                  ValueRange{panelPtrs[0], aColAddr},
                  ArrayRef<NamedAttribute>{
                      b.getNamedAttr("width", b.getI64IntegerAttr(rows)),
@@ -824,7 +716,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                                  views[0].panelStrides);
           Value aSca =
               b.create<MojoLoadVec>(
-                   loc, TypeRange{mlirVecType(b, 1, views[0].dtype)},
+                   loc, TypeRange{VectorType::get({1}, views[0].element)},
                    ValueRange{panelPtrs[0], aAddr},
                    ArrayRef<NamedAttribute>{
                        b.getNamedAttr("width", b.getI64IntegerAttr(1)),
@@ -1388,7 +1280,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                (packing == "mapped-right-per-call" ||
                 packing == "mapped-f32-panels" ||
                 packing == "decoded-f32-per-call")) {
-      Type rTy = (packing == "mapped-right-per-call" && v.dtype != "f32") ? u16Ty : f32Ty;
+      Type rTy = (packing == "mapped-right-per-call" && !v.element.isF32()) ? u16Ty : f32Ty;
       basePtr = host.address(rTy, false, rhsBuf, evalOrigin(v, env));
     } else if (i == 1 && packing == "signed-dot4-panels") {
       int64_t bb = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();

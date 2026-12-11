@@ -8,6 +8,7 @@
 #include "Attrs.cpp.inc"
 #include "Dialect.cpp.inc"
 #include "compilerinfra/Proofs.h"
+#include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -20,6 +21,22 @@
 #include "Ops.h.inc"
 #define GET_OP_CLASSES
 #include "Ops.cpp.inc"
+
+mlir::LogicalResult intentdsl::cpu::PanelView::verify() {
+  auto rank = static_cast<size_t>(getView().getType().getRank());
+  if (getExtents().size() != rank || getAxes().size() != rank ||
+      getStrides().size() != rank || getElementType() != getView().getType().getElementType())
+    return emitOpError("expects one extent, axis and stride per panel dimension");
+  if (getStorage() > static_cast<unsigned>(PanelStorage::PrivateOutput))
+    return emitOpError("unknown panel storage kind");
+  auto origin = getOrigin();
+  if (origin.size() % 2)
+    return emitOpError("expects coordinate/stride pairs at the panel origin");
+  for (size_t i = 0; i < origin.size(); i += 2)
+    if (origin[i] < 0 || origin[i] > static_cast<int64_t>(PanelCoord::Head))
+      return emitOpError("unknown panel coordinate");
+  return mlir::success();
+}
 
 namespace {
 using namespace mlir;

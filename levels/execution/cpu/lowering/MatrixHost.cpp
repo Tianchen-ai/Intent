@@ -2,8 +2,10 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
+#include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/ADT/StringSwitch.h"
 
 namespace intentdsl::cpu {
@@ -94,6 +96,221 @@ FailureOr<PanelLayout> readContractLayout(Operation &domain, unsigned operand) {
   if (llvm::is_contained(layout.axes, -1))
     return domain.emitError("missing matrix panel axis");
   return layout;
+}
+
+namespace {
+struct PanelParameter {
+  Value source;
+  Type element;
+  SmallVector<int64_t> extents, axes, strides;
+  SmallVector<OriginTerm> origin;
+  PanelStorage storage = PanelStorage::Argument;
+  bool writes = false;
+  int64_t privateBytes = 0;
+};
+} // namespace
+
+PanelStorage panelStorage(PanelView view) {
+  return static_cast<PanelStorage>(view.getStorage());
+}
+
+SmallVector<OriginTerm> panelOriginTerms(PanelView view) {
+  SmallVector<OriginTerm> terms;
+  ArrayRef<int64_t> origin = view.getOrigin();
+  for (size_t i = 0; i < origin.size(); i += 2)
+    terms.push_back({static_cast<PanelCoord>(origin[i]), origin[i + 1]});
+  return terms;
+}
+
+LogicalResult materializeMatrixPanelViews(func::FuncOp fn, bool blockedViews) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return success();
+  Block &body = task->getRegion(0).front();
+  if (!body.getOps<PanelView>().empty())
+    return success();
+  Operation &domain = body.front();
+  Operation &dot = calculation(domain);
+  if (!domain.hasAttr("cpu.implementation"))
+    return success();
+
+  OpBuilder b(body.getTerminator());
+  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+  auto shape = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.panel_extents");
+  auto packing = domain.getAttrOfType<StringAttr>("cpu.packing");
+  StringRef pack = packing ? packing.getValue() : StringRef{};
+  int64_t m = extents[0], n = extents[1], k = extents[2];
+  int64_t mr = tile[0], nr = tile[1];
+  int64_t rows = shape[0], cols = shape[1];
+  bool routed = domain.hasAttr("cpu.route_storage");
+  auto geometry = readPackedPanelGeometry(domain);
+  auto abi = llvm::cantFail(
+      llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi")));
+  auto slot = [](Value v) { return cast<BlockArgument>(v).getArgNumber(); };
+  auto elementType = [&](Value source) -> Type {
+    Type element = cast<MemRefType>(source.getType()).getElementType();
+    StringRef dtype =
+        *(*abi.getAsArray())[slot(source)].getAsObject()->getString("dtype");
+    if (auto integer = dyn_cast<IntegerType>(element);
+        integer && dtype.starts_with("u"))
+      return IntegerType::get(fn.getContext(), integer.getWidth(),
+                              IntegerType::Unsigned);
+    return element;
+  };
+  auto argument = [&](Value source, ArrayRef<int64_t> ext,
+                      ArrayRef<int64_t> axes, ArrayRef<PanelCoord> coordinate,
+                      ArrayRef<int> panelAxes) {
+    PanelParameter param{source, elementType(source)};
+    param.extents.assign(ext.begin(), ext.end());
+    param.axes.assign(axes.begin(), axes.end());
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot(source),
+                                                         "cpu.strides");
+    for (auto [axis, coord] : llvm::enumerate(coordinate))
+      if (coord != PanelCoord::Zero && (blockedViews || strides[axis] != 0))
+        param.origin.push_back({coord, strides[axis]});
+    for (int axis : panelAxes)
+      param.strides.push_back(strides[axis]);
+    return param;
+  };
+
+  SmallVector<PanelParameter, 4> params;
+  if (k != 0 || !blockedViews) {
+    if (auto contract = dyn_cast<MatrixContract>(dot)) {
+      auto lhs = readContractLayout(domain, 0);
+      auto rhs = readContractLayout(domain, 1);
+      if (failed(lhs) || failed(rhs))
+        return failure();
+      auto a = argument(contract.getLhs(), {rows, k}, {1, 3}, lhs->origin,
+                        lhs->axes);
+      auto c = argument(contract.getRhs(), {k, cols}, {3, 2}, rhs->origin,
+                        rhs->axes);
+      bool widen = pack == "f32-panels-per-call";
+      bool pack32 = pack == "vnni-pack32-panels";
+      if (routed) {
+        a.storage = PanelStorage::Members;
+        a.origin = {{PanelCoord::Row, k}};
+        a.strides = {k, 1};
+      } else if (widen) {
+        a.storage = PanelStorage::Left;
+        a.origin.clear();
+        if (contract.getLhsBatchAttr().getInt() >= 0)
+          a.origin.push_back({PanelCoord::Group, m * geometry.lhsRowStride});
+        a.origin.push_back({PanelCoord::Src, geometry.lhsRowStride});
+        a.strides = {geometry.lhsRowStride, 1};
+      }
+      if (widen)
+        a.element = c.element = b.getF32Type();
+      if (!pack.empty()) {
+        int64_t packedDepth = pack32 || pack == "signed-dot4-panels"
+                                  ? geometry.rhsStorageDepth
+                                  : k;
+        c.storage = PanelStorage::Right;
+        c.origin.clear();
+        if (contract.getRhsBatchAttr().getInt() >= 0)
+          c.origin.push_back({PanelCoord::Group,
+                              static_cast<int64_t>(llvm::divideCeil(n, nr)) *
+                                  packedDepth * nr});
+        c.origin.push_back({PanelCoord::ColumnTile, packedDepth * nr});
+        c.strides = {nr, 1};
+      }
+      if (pack32 && blockedViews) {
+        int64_t group = geometry.rhsReductionGroup;
+        a.extents = {rows, k / group, group};
+        a.axes = {1, 3, 4};
+        a.strides = {a.strides[0], group, 1};
+        c.extents = {k / group, cols, group};
+        c.axes = {3, 2, 4};
+        c.strides = {nr * group, group, 1};
+      }
+      params.push_back(std::move(a));
+      params.push_back(std::move(c));
+    } else if (auto window = dyn_cast<MatrixWindowContract>(dot)) {
+      auto a = argument(window.getLhs(), {rows, k}, {1, 3},
+                        {PanelCoord::Batch, PanelCoord::ChunkTimesK,
+                         PanelCoord::Head, PanelCoord::Src},
+                        {3, 1});
+      PanelParameter c{window.getRhs(),
+                       blockedViews
+                           ? window.getMap().front().back().getOperand(0).getType()
+                           : elementType(window.getRhs()),
+                       {k, cols}, {3, 2}, {n, 1},
+                       {{PanelCoord::Group, k * n}, {PanelCoord::Col, 1}},
+                       PanelStorage::Right};
+      if (pack == "mapped-f32-panels") {
+        a.element = c.element = b.getF32Type();
+        a.storage = PanelStorage::Left;
+        a.origin = {{PanelCoord::Group, m * k}, {PanelCoord::Src, k}};
+        a.strides = {k, 1};
+      }
+      params.push_back(std::move(a));
+      params.push_back(std::move(c));
+    } else if (isa<MatrixScaledContract>(dot) ||
+               (isa<MatrixQuantContract>(dot) && pack == "decoded-f32-panels")) {
+      bool quant = isa<MatrixQuantContract>(dot);
+      if (quant) {
+        StringRef format = cast<MatrixQuantContract>(dot).getFormat();
+        const auto *spec = kir::lookupQuantFormat(format);
+        if (!spec || spec->roleLayout != kir::QuantRoleLayout::BlockScaledPair ||
+            (blockedViews && format != "mxfp4"))
+          return dot.emitError("unsupported software-quantized CPU contraction");
+      }
+      params.push_back({dot.getOperand(0), b.getF32Type(), {rows, k}, {1, 3},
+                        {k, 1}, {{PanelCoord::Src, k}}, PanelStorage::Left});
+      int64_t rhsStride = quant ? nr : n;
+      OriginTerm rhsOrigin = quant && blockedViews
+                                 ? OriginTerm{PanelCoord::ColumnTile, k * nr}
+                                 : OriginTerm{PanelCoord::Col, 1};
+      params.push_back({dot.getOperand(2), b.getF32Type(), {k, cols}, {3, 2},
+                        {rhsStride, 1}, {rhsOrigin}, PanelStorage::Right});
+    } else {
+      return dot.emitError("unsupported CPU panel contraction");
+    }
+  }
+
+  Value dst = domain.getOperand(0);
+  auto dstType = cast<MemRefType>(dst.getType());
+  int rank = dstType.getRank();
+  for (Value bias : MatrixEpilogue(domain).biases())
+    params.push_back(
+        rank == 1 ? argument(bias, {rows}, {1}, {PanelCoord::Dest}, {0})
+                  : argument(bias, {cols}, {2}, {PanelCoord::Col}, {0}));
+
+  PanelParameter output;
+  if (isa<MatrixWindowContract>(dot))
+    output = argument(dst, {rows, cols}, {1, 2},
+                      {PanelCoord::Batch, PanelCoord::Chunk, PanelCoord::Head,
+                       PanelCoord::Dest, PanelCoord::Col}, {3, 4});
+  else if (routed)
+    output = {dst, elementType(dst), {rows, cols}, {1, 2}, {nr, 1}, {},
+              PanelStorage::PrivateOutput, true,
+              mr * nr * dstType.getElementTypeBitWidth() / 8};
+  else if (rank == 1)
+    output = argument(dst, {rows}, {1}, {PanelCoord::Dest}, {0});
+  else if (rank == 2)
+    output = argument(dst, {rows, cols}, {1, 2}, {PanelCoord::Dest, PanelCoord::Col},
+                      {0, 1});
+  else
+    output = argument(dst, {rows, cols}, {1, 2},
+                      {PanelCoord::Group, PanelCoord::Dest, PanelCoord::Col},
+                      {1, 2});
+  output.writes = true;
+  params.push_back(std::move(output));
+
+  for (const auto &param : params) {
+    SmallVector<int64_t> dims, origin;
+    for (int64_t extent : param.extents)
+      dims.push_back(extent < 0 ? ShapedType::kDynamic : extent);
+    for (auto [coord, stride] : param.origin)
+      origin.append({static_cast<int64_t>(coord), stride});
+    b.create<PanelView>(
+        domain.getLoc(), MemRefType::get(dims, param.element), param.source,
+        TypeAttr::get(param.element), b.getI32IntegerAttr(static_cast<int32_t>(param.storage)),
+        b.getDenseI64ArrayAttr(param.extents), b.getDenseI64ArrayAttr(param.axes),
+        b.getDenseI64ArrayAttr(param.strides), b.getDenseI64ArrayAttr(origin),
+        b.getBoolAttr(param.writes), b.getI64IntegerAttr(param.privateBytes));
+  }
+  return success();
 }
 
 namespace {

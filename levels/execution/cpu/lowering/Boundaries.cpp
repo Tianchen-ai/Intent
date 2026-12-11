@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
+#include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
@@ -215,7 +216,9 @@ struct ExpandWeightExp : PassWrapper<ExpandWeightExp, OperationPass<ModuleOp>> {
 struct ScheduleVectorLoops
     : PassWrapper<ScheduleVectorLoops, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ScheduleVectorLoops)
-  explicit ScheduleVectorLoops(bool zeroTailSpan) : zeroTailSpan(zeroTailSpan) {}
+  explicit ScheduleVectorLoops(const intentdsl::cpu::MatrixMachine *matrix)
+      : zeroTailSpan(matrix && matrix->useStreamTailSpan),
+        blockedViews(matrix && matrix->blockedPanelViews) {}
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       if (intentdsl::cpu::ownerTask(fn))
@@ -223,9 +226,14 @@ struct ScheduleVectorLoops
       intentdsl::cpu::schedulePanelMaps(fn);
       intentdsl::cpu::materializeRegisterTile(fn);
       intentdsl::cpu::materializePanelPreparations(fn, zeroTailSpan);
+      if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, blockedViews))) {
+        signalPassFailure();
+        return;
+      }
     }
   }
   bool zeroTailSpan;
+  bool blockedViews;
 };
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)
@@ -666,8 +674,7 @@ void bind(Unit &u) {
               intentdsl::cpu::addRegisterStripFolds(pm, p);
               machine->legalizeScalars(pm);
               auto *matrix = p.services.get<intentdsl::cpu::MatrixMachine>();
-              pm.addPass(std::make_unique<ScheduleVectorLoops>(
-                  matrix && matrix->useStreamTailSpan));
+              pm.addPass(std::make_unique<ScheduleVectorLoops>(matrix));
             }
             return llvm::Error::success();
           },

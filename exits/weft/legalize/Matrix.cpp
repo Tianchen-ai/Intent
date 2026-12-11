@@ -68,25 +68,16 @@ struct WeftTypeSpec {
 
 using intentdsl::cpu::OriginTerm;
 using intentdsl::cpu::PanelCoord;
-
-enum class BaseKind {
-  ArgSlot,
-  Left,
-  Rhs,
-  Members,
-  RoutedOut,
-};
+using intentdsl::cpu::PanelStorage;
 
 struct SlotSpec {
   WeftTypeSpec t;
-  BaseKind baseKind = BaseKind::ArgSlot;
-  unsigned argSlot = 0;
-  int64_t byteOffset = 0;
+  PanelStorage storage;
+  unsigned argSlot;
   SmallVector<OriginTerm> addrTerms;
   SmallVector<int64_t> panelStrides;
-  bool writes = false;
-  bool isRoutedTempOut = false;
-  int64_t routedTempBytes = 0;
+  bool writes;
+  uint64_t privateBytes;
 };
 
 Value slicePanel(OpBuilder &b, Location loc, Value viewArgument,
@@ -362,196 +353,23 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   Type f32Ty = Float32Type::get(ctx);
 
+  if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, true)))
+    return failure();
   SmallVector<SlotSpec, 8> slots;
-  auto addArgSlot = [&](Value v, Type overrideElem, SmallVector<int64_t> dims,
-                        SmallVector<int64_t> axes,
-                        ArrayRef<PanelCoord> coordTags, ArrayRef<int> panelAxes,
-                        bool isWrite = false) {
-    unsigned s = slotOf(v);
-    auto st = argStrides(s);
-    SmallVector<OriginTerm> terms;
-    for (auto [ax, tag] : llvm::enumerate(coordTags))
-      if (tag != PanelCoord::Zero)
-        terms.push_back({tag, st[ax]});
-    SmallVector<int64_t> pSt;
-    for (int ax : panelAxes)
-      pSt.push_back(st[ax]);
-    Type elem = overrideElem ? overrideElem : parseWeftScalar(ctx, argDtype(s));
-    slots.push_back({{elem, std::move(dims), std::move(axes)},
-                     BaseKind::ArgSlot,
-                     s,
-                     0,
-                     std::move(terms),
-                     std::move(pSt),
-                     isWrite,
-                     false,
-                     0});
-  };
-
-  if (!emptyRed) {
-    if (kind == "contract") {
-      int ab = dot.getAttrOfType<IntegerAttr>("lhs_batch").getInt();
-      int bb = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      for (unsigned i = 0; i < 2; ++i) {
-        auto layout = intentdsl::cpu::readContractLayout(domain, i);
-        if (failed(layout))
-          return failure();
-        addArgSlot(dot.getOperand(i), {},
-                   i ? SmallVector<int64_t>{K, cols}
-                     : SmallVector<int64_t>{rowsDim, K},
-                   i ? SmallVector<int64_t>{3, 2} : SmallVector<int64_t>{1, 3},
-                   layout->origin, layout->axes);
-      }
-      int64_t ncCount = nr > 0 ? (N + nr - 1) / nr : 0;
-      if (routed) {
-        slots[0].baseKind = BaseKind::Members;
-        slots[0].addrTerms = {{PanelCoord::Row, K}};
-        slots[0].panelStrides = {K, 1};
-        if (packing == "f32-panels-per-call")
-          slots[0].t.elemTy = f32Ty;
-      } else if (packing == "f32-panels-per-call") {
-        int64_t lhsStride = geometry.lhsRowStride;
-        slots[0].t.elemTy = f32Ty;
-        slots[0].baseKind = BaseKind::Left;
-        slots[0].addrTerms =
-            ab < 0 ? SmallVector<OriginTerm>{{PanelCoord::Src, lhsStride}}
-                   : SmallVector<OriginTerm>{{PanelCoord::Group, M * lhsStride},
-                                             {PanelCoord::Src, lhsStride}};
-        slots[0].panelStrides = {lhsStride, 1};
-      }
-
-      if (packing == "rhs-panels-per-call" || packing == "f32-panels-per-call") {
-        if (packing == "f32-panels-per-call")
-          slots[1].t.elemTy = f32Ty;
-        slots[1].baseKind = BaseKind::Rhs;
-        slots[1].addrTerms.clear();
-        if (bb >= 0)
-          slots[1].addrTerms.push_back({PanelCoord::Group, ncCount * K * nr});
-        slots[1].addrTerms.push_back({PanelCoord::ColumnTile, K * nr});
-        slots[1].panelStrides = {nr, 1};
-      } else if (isPack32) {
-        int64_t kBlk = geometry.rhsReductionGroup;
-        int64_t kb = K / kBlk;
-        int64_t kPad = geometry.rhsStorageDepth;
-        int64_t lhsRowSt = slots[0].panelStrides[0];
-        slots[0].t.dims = {rowsDim, kb, kBlk};
-        slots[0].t.axes = {1, 3, 4};
-        slots[0].panelStrides = {lhsRowSt, kBlk, 1};
-
-        slots[1].t.dims = {kb, cols, kBlk};
-        slots[1].t.axes = {3, 2, 4};
-        slots[1].baseKind = BaseKind::Rhs;
-        slots[1].addrTerms.clear();
-        if (bb >= 0)
-          slots[1].addrTerms.push_back(
-              {PanelCoord::Group, ncCount * kPad * nr});
-        slots[1].addrTerms.push_back({PanelCoord::ColumnTile, kPad * nr});
-        slots[1].panelStrides = {nr * kBlk, kBlk, 1};
-      }
-    } else if (kind == "window_contract") {
-      addArgSlot(dot.getOperand(0), {}, {rowsDim, K}, {1, 3},
-                 {PanelCoord::Batch, PanelCoord::ChunkTimesK, PanelCoord::Head,
-                  PanelCoord::Src},
-                 {3, 1});
-      Type element = dot.getRegion(0).front().back().getOperand(0).getType();
-      slots.push_back({{element, {K, cols}, {3, 2}},
-                       BaseKind::Rhs,
-                       0,
-                       0,
-                       {{PanelCoord::Group, K * N}, {PanelCoord::Col, 1}},
-                       {N, 1},
-                       false,
-                       false,
-                       0});
-      if (packing == "mapped-f32-panels") {
-        slots[0].t.elemTy = slots[1].t.elemTy = f32Ty;
-        slots[0].baseKind = BaseKind::Left;
-        slots[0].addrTerms = {{PanelCoord::Group, M * K}, {PanelCoord::Src, K}};
-        slots[0].panelStrides = {K, 1};
-      }
-    } else if (kind == "quant_contract" && packing == "decoded-f32-panels") {
-      auto fmtAttr = dot.getAttrOfType<StringAttr>("format");
-      if (!fmtAttr || fmtAttr.getValue() != "mxfp4")
-        return dot.emitError("unsupported software quantization in exits/weft");
-      slots.push_back({{f32Ty, {rowsDim, K}, {1, 3}},
-                       BaseKind::Left,
-                       0,
-                       0,
-                       {{PanelCoord::Src, K}},
-                       {K, 1},
-                       false,
-                       false,
-                       0});
-      slots.push_back({{f32Ty, {K, cols}, {3, 2}},
-                       BaseKind::Rhs,
-                       0,
-                       0,
-                       {{PanelCoord::ColumnTile, K * nr}},
-                       {nr, 1},
-                       false,
-                       false,
-                       0});
-    } else if (kind == "scaled_contract") {
-      slots.push_back({{f32Ty, {rowsDim, K}, {1, 3}},
-                       BaseKind::Left,
-                       0,
-                       0,
-                       {{PanelCoord::Src, K}},
-                       {K, 1},
-                       false,
-                       false,
-                       0});
-      slots.push_back({{f32Ty, {K, cols}, {3, 2}},
-                       BaseKind::Rhs,
-                       0,
-                       0,
-                       {{PanelCoord::Col, 1}},
-                       {N, 1},
-                       false,
-                       false,
-                       0});
-    } else {
-      return dot.emitError("unsupported contraction kind in exits/weft: ")
-             << kind;
-    }
-  }
-
+  unsigned firstBias = emptyRed ? 0 : 2;
   intentdsl::cpu::MatrixEpilogue epilogue(domain);
-  unsigned firstBias = slots.size();
-  for (Value bias : epilogue.biases()) {
-    if (dstRank == 1)
-      addArgSlot(bias, {}, {rowsDim}, {1}, {PanelCoord::Dest}, {0});
-    else
-      addArgSlot(bias, {}, {cols}, {2}, {PanelCoord::Col}, {0});
-  }
-
-  if (kind == "window_contract") {
-    addArgSlot(dstArg, {}, {rowsDim, cols}, {1, 2},
-               {PanelCoord::Batch, PanelCoord::Chunk, PanelCoord::Head,
-                PanelCoord::Dest, PanelCoord::Col},
-               {3, 4}, true);
-  } else if (routed) {
-    int64_t dstBytes =
-        cast<MemRefType>(dstArg.getType()).getElementTypeBitWidth() / 8;
-    Type dstElem = parseWeftScalar(ctx, argDtype(slotOf(dstArg)));
-    slots.push_back({{dstElem, {rowsDim, cols}, {1, 2}},
-                     BaseKind::RoutedOut,
-                     0,
-                     0,
-                     {},
-                     {nr, 1},
-                     true,
-                     true,
-                     mr * nr * dstBytes});
-  } else if (dstRank == 1) {
-    addArgSlot(dstArg, {}, {rowsDim}, {1}, {PanelCoord::Dest}, {0}, true);
-  } else if (dstRank == 2) {
-    addArgSlot(dstArg, {}, {rowsDim, cols}, {1, 2},
-               {PanelCoord::Dest, PanelCoord::Col}, {0, 1}, true);
-  } else {
-    addArgSlot(dstArg, {}, {rowsDim, cols}, {1, 2},
-               {PanelCoord::Group, PanelCoord::Dest, PanelCoord::Col}, {1, 2},
-               true);
+  for (auto view : task->getRegion(0).front().getOps<intentdsl::cpu::PanelView>()) {
+    WeftTypeSpec type{view.getElementType(), {}, {}};
+    type.dims.assign(view.getExtents().begin(), view.getExtents().end());
+    type.axes.assign(view.getAxes().begin(), view.getAxes().end());
+    for (auto [dim, axis] : llvm::zip(type.dims, type.axes))
+      if (axis == 2 && dim < 0)
+        dim = -2;
+    auto storage = intentdsl::cpu::panelStorage(view);
+    slots.push_back({std::move(type), storage, slotOf(view.getSource()),
+                     intentdsl::cpu::panelOriginTerms(view),
+                     SmallVector<int64_t>(view.getStrides()), view.getWrites(),
+                     view.getPrivateBytes()});
   }
 
   SmallVector<int64_t> origDstStrides(
@@ -1370,16 +1188,16 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                                      std::max<int64_t>(1, multiplicity)};
 
   auto resolveBase = [&](const SlotSpec &sl) -> Value {
-    switch (sl.baseKind) {
-    case BaseKind::ArgSlot:
+    switch (sl.storage) {
+    case PanelStorage::Argument:
       return hostArgs[sl.argSlot];
-    case BaseKind::Left:
+    case PanelStorage::Left:
       return leftBuf;
-    case BaseKind::Rhs:
+    case PanelStorage::Right:
       return rhsBuf;
-    case BaseKind::Members:
+    case PanelStorage::Members:
       return membersBuf;
-    case BaseKind::RoutedOut:
+    case PanelStorage::PrivateOutput:
       return {};
     }
     return {};
@@ -1391,14 +1209,14 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         b.getNamedAttr("elem_type", TypeAttr::get(sl.t.elemTy));
     NamedAttribute constAttr =
         b.getNamedAttr("is_const", b.getBoolAttr(!sl.writes));
-    if (sl.isRoutedTempOut) {
+    if (sl.privateBytes != 0) {
       slotPtrs.push_back(
           b.create<intentdsl::wefthost::HostViewPtrOp>(
                loc, TypeRange{b.getIndexType()}, ValueRange{},
                ArrayRef<NamedAttribute>{
                    elemAttr, constAttr,
                    b.getNamedAttr("byte_offset",
-                                  b.getI64IntegerAttr(sl.routedTempBytes)),
+                                  b.getI64IntegerAttr(sl.privateBytes)),
                    b.getNamedAttr("routed_temp", b.getUnitAttr())})
               ->getResult(0));
       continue;
@@ -1453,8 +1271,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
              loc, TypeRange{b.getIndexType()}, ptrOps,
              ArrayRef<NamedAttribute>{
                  elemAttr, constAttr,
-                 b.getNamedAttr("byte_offset",
-                                b.getI64IntegerAttr(sl.byteOffset))})
+                 b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))})
             ->getResult(0));
   }
 

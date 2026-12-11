@@ -389,21 +389,19 @@ LogicalResult verifyMatrixBuffers(func::FuncOp fn, const TargetProfile &p,
   if (!llvm::hasSingleElement(task->getRegion(0)))
     return task->emitError("expected a matrix region and task completion");
   auto &body = task->getRegion(0).front();
-  auto operations = body.getOperations().size();
-  if (operations < 2)
+  if (body.empty() || &body.front() == &body.back())
     return task->emitError("expected a matrix region and task completion");
   auto &region = body.front();
-  if ((operations != 2 &&
-       (operations != 3 || !region.hasAttr("cpu.register_fma") ||
-        !isa<RegisterTile>(region.getNextNode()))) ||
-      !isa<MatrixDomain>(region) ||
+  if (!isa<MatrixDomain>(region) ||
       failed(kir::verifyMatrixBody(fn, region, "cpu", true)) ||
       failed(verifyMatrixPartition(fn, region, p)))
     return failure();
-  if (operations == 3) {
-    auto tile = cast<RegisterTile>(region.getNextNode());
+  auto *next = region.getNextNode();
+  if (auto tile = dyn_cast<RegisterTile>(next)) {
+    next = next->getNextNode();
     auto shape = region.getAttrOfType<DenseI64ArrayAttr>("cpu.panel_extents");
-    if (!shape || shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0 ||
+    if (!region.hasAttr("cpu.register_fma") ||
+        !shape || shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0 ||
         !llvm::hasSingleElement(tile.getBody()))
       return tile.emitError("register tile requires a complete output panel");
     auto &block = tile.getBody().front();
@@ -413,6 +411,9 @@ LogicalResult verifyMatrixBuffers(func::FuncOp fn, const TargetProfile &p,
         yield->getNumOperands() != 2 * static_cast<unsigned>(shape[0]))
       return tile.emitError("register tile requires two views and one result per row");
   }
+  for (; next != &body.back(); next = next->getNextNode())
+    if (!isa<PanelView>(next))
+      return next->emitError("unexpected operation in the matrix task");
   if (task->getAttrOfType<StringAttr>("cpu.realization") != realization ||
       task->hasAttr("cpu.storage"))
     return task->emitError("invalid matrix buffer realization state");

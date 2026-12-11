@@ -24,6 +24,12 @@ struct OriginTerm {
   PanelCoord coord;
   int64_t stride;
 };
+enum class PanelStorage { Argument, Left, Right, Members, PrivateOutput };
+class PanelView;
+PanelStorage panelStorage(PanelView);
+llvm::SmallVector<OriginTerm> panelOriginTerms(PanelView);
+mlir::LogicalResult materializeMatrixPanelViews(mlir::func::FuncOp,
+                                               bool blockedViews);
 struct PanelOrigin {
   mlir::Value zero, group, column, row, src, dest, batch, chunk, head, depth;
   int64_t tileWidth, multiplicity;

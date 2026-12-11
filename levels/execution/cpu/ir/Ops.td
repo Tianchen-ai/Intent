@@ -85,6 +85,16 @@ def Cpu_PreparePanels : Inst<"prepare_panels"> {
   let results=(outs Index:$completion);
   let regions=(region VariadicRegion<AnyRegion>:$map);
 }
+def Cpu_PanelView : Inst<"panel_view"> {
+  let summary = "Physical layout and origin of a bound matrix panel parameter";
+  let arguments = (ins AnyMemRef:$source, TypeAttr:$element_type,
+                       I32Attr:$storage, DenseI64ArrayAttr:$extents,
+                       DenseI64ArrayAttr:$axes, DenseI64ArrayAttr:$strides,
+                       DenseI64ArrayAttr:$origin, BoolAttr:$writes,
+                       I64Attr:$private_bytes);
+  let results = (outs AnyMemRef:$view);
+  let hasVerifier = 1;
+}
 // Typed pointer to an element inside a packed panel or a source view.
 def Cpu_PanelAddress : Inst<"panel_address", [Pure]> {
   let arguments = (ins AnyTypeOf<[AnyMemRef, Index]>:$base, Index:$offset,
