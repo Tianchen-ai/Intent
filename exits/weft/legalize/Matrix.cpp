@@ -2,6 +2,7 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
+#include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "Matrix.h"
 #include "../ir/WeftTypes.h"
 #include "compilerinfra/Assembly.h"
@@ -16,6 +17,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include <algorithm>
@@ -76,22 +78,6 @@ struct SlotSpec {
   bool isRoutedTempOut = false;
   int64_t routedTempBytes = 0;
 };
-
-struct EpilogueItem {
-  enum Kind { Bias, Convert } kind;
-  unsigned biasSlot = 0;
-  Type targetType;
-};
-
-Type elemScalarType(MLIRContext *ctx, Type t) {
-  if (auto sh = dyn_cast<ShapedType>(t))
-    t = sh.getElementType();
-  if (t.isBF16() || t.isF16() || t.isF32() || t.isF64())
-    return t;
-  if (t.isInteger(8))
-    return IntegerType::get(ctx, 8);
-  return IntegerType::get(ctx, 32);
-}
 
 Operation *makeOp(OpBuilder &b, Location loc, StringRef name,
                   ValueRange operands = {}, TypeRange types = {},
@@ -175,7 +161,49 @@ struct TaskBuilder {
     makeOp(b, loc, "task_commit", {val, slice});
   }
 };
+
+struct LowerPanelBias : OpConversionPattern<intentdsl::cpu::PanelBias> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelBias op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<intentdsl::wefthost::TaskBinaryOp>(
+        op, op.getType(), args.getAccumulator(), args.getBias(),
+        rw.getStringAttr("add"), arith::FastMathFlagsAttr{});
+    return success();
+  }
+};
+
+struct LowerPanelConvert : OpConversionPattern<intentdsl::cpu::PanelConvert> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelConvert op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    if (args.getInput().getType() == op.getType()) {
+      rw.replaceOp(op, args.getInput());
+      return success();
+    }
+    rw.replaceOpWithNewOp<intentdsl::wefthost::TaskCastOp>(
+        op, op.getType(), args.getInput(), rw.getStringAttr("cast"));
+    return success();
+  }
+};
 } // namespace
+
+void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
+  gate.illegalOps.insert(intentdsl::cpu::PanelBias::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::PanelConvert::getOperationName().str());
+  PatternContribution pattern;
+  pattern.name = "matrix-epilogue";
+  pattern.at = "weft@realized";
+  pattern.kind = PatternKind::Conversion;
+  pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
+                        const TargetProfile &) {
+    patterns.add<LowerPanelBias, LowerPanelConvert>(*types, patterns.getContext());
+  };
+  pattern.dependentDialects = [](DialectRegistry &r) {
+    r.insert<intentdsl::cpu::CpuDialect, intentdsl::wefthost::WeftHostDialect>();
+  };
+  unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
+}
 
 llvm::Error describeWeftMatrixPackage(func::FuncOp fn, Operation &prog,
                                       llvm::raw_pwrite_stream &out) {
@@ -434,22 +462,13 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     }
   }
 
-  SmallVector<EpilogueItem> epilogue;
-  for (auto &op : domain.getRegion(0).front()) {
-    auto n = op.getName().stripDialect();
-    if (n == "add_columns") {
-      unsigned bIdx = slots.size();
-      if (dstRank == 1)
-        addArgSlot(op.getOperand(1), {}, {rowsDim}, {1}, {PanelCoord::Dest},
-                   {0});
-      else
-        addArgSlot(op.getOperand(1), {}, {cols}, {2}, {PanelCoord::Col}, {0});
-      epilogue.push_back({EpilogueItem::Bias, bIdx, {}});
-    } else if (n == "convert_matrix") {
-      Type toT = elemScalarType(
-          ctx, cast<ShapedType>(op.getResult(0).getType()).getElementType());
-      epilogue.push_back({EpilogueItem::Convert, 0, toT});
-    }
+  intentdsl::cpu::MatrixEpilogue epilogue(domain);
+  unsigned firstBias = slots.size();
+  for (Value bias : epilogue.biases()) {
+    if (dstRank == 1)
+      addArgSlot(bias, {}, {rowsDim}, {1}, {PanelCoord::Dest}, {0});
+    else
+      addArgSlot(bias, {}, {cols}, {2}, {PanelCoord::Col}, {0});
   }
 
   if (kind == "window_contract") {
@@ -570,27 +589,20 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   auto applyEpilogue = [&](Value acc, Type accElem, ArrayRef<int64_t> outDims,
                            ArrayRef<int64_t> outAxes,
-                           std::optional<Value> biasCoord) -> Value {
+                           std::optional<Value> biasCoord) {
     WeftTypeSpec curSpec{
         accElem, SmallVector<int64_t>(outDims.begin(), outDims.end()),
         SmallVector<int64_t>(outAxes.begin(), outAxes.end())};
-    Value cur = acc;
-    for (auto &step : epilogue) {
-      if (step.kind == EpilogueItem::Bias) {
-        SmallVector<std::optional<Value>> bCoords;
-        if (biasCoord.has_value())
-          bCoords.push_back(biasCoord);
-        else
-          bCoords.push_back(std::nullopt);
-        Value bv = tb.sliceSlot(viewArgs[step.biasSlot],
-                                slots[step.biasSlot].t, bCoords, true);
-        cur = tb.bin("add", cur, bv, cur.getType());
-      } else {
-        curSpec.elemTy = step.targetType;
-        cur = tb.castOp("cast", cur, curSpec.valueType(ctx));
-      }
-    }
-    return cur;
+    return epilogue.apply(
+        b, loc, acc,
+        [&](unsigned i) {
+          unsigned slot = firstBias + i;
+          return tb.sliceSlot(viewArgs[slot], slots[slot].t, {biasCoord}, true);
+        },
+        [&](Type element) {
+          curSpec.elemTy = element;
+          return curSpec.valueType(ctx);
+        });
   };
 
   if (emptyRed) {
