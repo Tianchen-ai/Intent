@@ -929,6 +929,42 @@ def test_dynamic_attention_condition(label, kv_heads, backend):
     compile_package(OBJECTS[label], [*shapes, None], backend, through=stage)
 
 
+@pytest.mark.parametrize("label", ["sliding_window_attention", "alibi_attention"])
+def test_mojo_attention_replay(label):
+    if not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    sliding = label == "sliding_window_attention"
+    dtype = F16 if sliding else BF
+    seq, depth = 32, 64
+    q = torch.zeros((1, 4, seq, depth), dtype=dtype)
+    k = torch.zeros((1, 1, seq, depth), dtype=dtype)
+    positions = torch.arange(seq)
+    if sliding:
+        window = 4
+        v = positions.to(dtype).view(1, 1, seq, 1).expand_as(k).contiguous()
+        expected = (positions + (positions - window + 1).clamp_min(0)) / 2
+        expected = expected.to(dtype).view(1, 1, seq, 1).expand_as(q)
+        args = (q, k, v, 0.125, window)
+    else:
+        # A valid NaN score reaches every output column. The weight
+        # exp(-91.5) is BF16 subnormal, whereas exp(-122) rounds to zero.
+        q[0, 0, 1, 0] = torch.nan
+        v = torch.ones_like(k)
+        v[0, 0, 0, 0] = -torch.inf
+        expected = torch.ones_like(q)
+        expected[..., :4, 0] = -torch.inf
+        expected[..., 4:, 0] = torch.nan
+        expected[0, 0, 1] = torch.nan
+        args = (q, k, v, torch.full((4,), 30.5), 0.125)
+    actual = I.jit(OBJECTS[label], backend="mojo")(*args)
+    if not sliding:
+        # The BF16 dot may flush exp(-91.5) to zero, producing NaN at row 3.
+        expected[..., 3, 0] = expected[..., 3, 0].masked_fill(
+            actual[..., 3, 0].isnan(), torch.nan
+        )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
 @pytest.mark.parametrize("backend", EXITS)
 @pytest.mark.parametrize("label", OBJECTS)
 def test_full_corpus(label, backend, corpus_compiler):

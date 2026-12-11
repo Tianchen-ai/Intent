@@ -26,15 +26,14 @@ inline void bindNaturalExp(mlir::Operation &program, mlir::RewriterBase &b) {
     if (isNaturalExp(op))
       exps.push_back(op);
   });
-  if (exps.empty())
-    return;
   OpBuilder::InsertionGuard guard(b);
-  auto impl = b.getStringAttr(expU10);
-  b.setInsertionPointToStart(&region.front());
-  OperationState decl(program.getLoc(), "mojo_row.runtime_source");
-  decl.addAttribute("implementation",
-                    FlatSymbolRefAttr::get(program.getContext(), expU10));
-  b.create(decl);
+  if (!exps.empty()) {
+    b.setInsertionPointToStart(&region.front());
+    OperationState decl(program.getLoc(), "mojo_row.runtime_source");
+    decl.addAttribute("implementation",
+                      FlatSymbolRefAttr::get(program.getContext(), expU10));
+    b.create(decl);
+  }
   for (auto *op : exps) {
     auto ty = op->getResult(0).getType();
     auto elem = getElementTypeOrSelf(ty);
@@ -50,7 +49,7 @@ inline void bindNaturalExp(mlir::Operation &program, mlir::RewriterBase &b) {
     OperationState call(loc, "mojo_row.exp_u10");
     call.addOperands(x);
     call.addTypes(x.getType());
-    call.addAttribute("ci.implementation", impl);
+    call.addAttribute("ci.implementation", b.getStringAttr(expU10));
     Value out = b.create(call)->getResult(0);
     if (!elem.isF32())
       out = b.create<arith::TruncFOp>(loc, ty, out);
@@ -59,9 +58,8 @@ inline void bindNaturalExp(mlir::Operation &program, mlir::RewriterBase &b) {
   // x86 VCVTNEPS2BF16 flushes subnormal lanes even with MXCSR.FTZ clear.
   // Reuse the preserving RNE conversion used for BF16 matrix epilogues.
   region.walk([&](arith::TruncFOp trunc) {
-    auto *src = trunc.getIn().getDefiningOp();
     Type dst = trunc.getType();
-    if (!src || src->getName().getStringRef() != "mojo_row.exp_u10" ||
+    if (!getElementTypeOrSelf(trunc.getIn().getType()).isF32() ||
         !getElementTypeOrSelf(dst).isBF16())
       return;
     auto *function = trunc->getParentOp();

@@ -610,13 +610,12 @@ void addScalarRules(TerminalPrinter &p) {
 
   addEnterRule(p, math::Exp2Op::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto x = view.operand(0).str();
-               if (isa<ShapedType>(view.resultType(0)))
-                 c.line("var " + view.result(0).str() + " = " + x + ".ne(" + x +
-                        ").select(" + x + ", exp2(" + x + "))");
-               else
-                 c.line("var " + view.result(0).str() + " = " + x +
-                        " if isnan(" + x + ") else exp2(" + x + ")");
+               // std.math.exp2 clamps the exponent, including infinities and
+               // values that must round to zero at a later narrowing.
+               c.line("var " + view.result(0).str() +
+                      " = llvm_intrinsic[\"llvm.exp2\", " +
+                      mojoTypeSpec(view.resultType(0)) + "](" +
+                      view.operand(0).str() + ")");
                return llvm::Error::success();
              });
 

@@ -279,10 +279,10 @@ void materializeValueReplay(Operation &space, const OrderedValuePanel &panel,
   Value rounded = panel.weightSplat->getOperand(0);
   if (!element.isF32())
     rounded = rounded.getDefiningOp<arith::ExtFOp>().getIn();
-  Value first = replay.getLowerBound(), offset = replay.getInductionVar();
-  bool clipped = !matchPattern(first, m_Zero());
+  Value keyStart = replay.getLowerBound(), offset = replay.getInductionVar();
+  bool clipped = !matchPattern(keyStart, m_Zero());
   if (clipped)
-    offset = b.create<arith::SubIOp>(loc, offset, first);
+    offset = b.create<arith::SubIOp>(loc, offset, keyStart);
   b.create<BufferStore>(loc, rounded, weights,
                         ValueRange{offset, lane});
 
@@ -319,7 +319,7 @@ void materializeValueReplay(Operation &space, const OrderedValuePanel &panel,
   b.setInsertionPointToStart(&tile);
   Value zero = index(0), span = scalar.getUpperBound();
   if (clipped)
-    span = b.create<arith::SubIOp>(loc, span, first);
+    span = b.create<arith::SubIOp>(loc, span, keyStart);
   auto rowType = VectorType::get({panel.columns}, b.getF32Type());
   auto emitVectorReplay = [&] {
     int64_t lanes = std::gcd(panel.columns, machine.ownerVectorLanes);
@@ -355,7 +355,9 @@ void materializeValueReplay(Operation &space, const OrderedValuePanel &panel,
             b.setInsertionPoint(nested.getInsertionBlock(), nested.getInsertionPoint());
             SmallVector<Value> values;
             SmallVector<Value> coords(outer);
-            coords.append({token, zero});
+            Value key = clipped ? b.create<arith::AddIOp>(at, keyStart, token).getResult()
+                                : token;
+            coords.append({key, zero});
             for (Value column : offsets) {
               coords.back() = column;
               Value value = b.create<vector::TransferReadOp>(
@@ -405,7 +407,7 @@ void materializeValueReplay(Operation &space, const OrderedValuePanel &panel,
           b.getBoolArrayAttr({true, true}));
     };
     Value a = read(weightType, weights, ValueRange{zero, zero});
-    outer.append({clipped ? first : zero, zero});
+    outer.append({clipped ? keyStart : zero, zero});
     Value v = read(valueType, view, outer);
     auto m = b.getAffineDimExpr(0), n = b.getAffineDimExpr(1), k = b.getAffineDimExpr(2);
     auto map = [&](ArrayRef<AffineExpr> axes) {
