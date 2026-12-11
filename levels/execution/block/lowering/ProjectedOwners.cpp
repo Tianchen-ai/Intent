@@ -208,11 +208,13 @@ struct CountKeys : OpConversionPattern<kir::MemberHistogram> {
     Value limit = rw.create<arith::ConstantIndexOp>(loc, *extent);
     Value last = rw.create<arith::ConstantIndexOp>(loc, *extent - 1);
     Value start = rw.create<arith::MulIOp>(loc, adaptor.getOwner(), span);
+    Value members = rw.create<arith::ConstantIndexOp>(
+        loc, std::min<int64_t>(op.getSpan(), *extent));
     auto labels = llvm::to_vector(llvm::seq<int64_t>(0, bins));
     auto labelsAttr = DenseIntElementsAttr::get(indices, labels);
     Value increment = rw.create<arith::ConstantIntOp>(loc, 1, 32);
     auto loop = rw.create<scf::ForOp>(
-        loc, lo, span, step, seed,
+        loc, lo, members, step, seed,
         [&](OpBuilder &b, Location loc, Value member, ValueRange args) {
           Value pos = b.create<arith::AddIOp>(loc, start, member);
           Value safe = b.create<arith::MinSIOp>(loc, pos, last);

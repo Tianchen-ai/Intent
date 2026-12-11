@@ -474,6 +474,22 @@ void orderedCost(Unit &u) {
               e.terms["row_member_panels"] = {double(panels), "count"};
             }
             auto memberLoops = op->getRegion(0).front().getOps<mlir::scf::ForOp>();
+            if (caps && llvm::hasSingleElement(memberLoops)) {
+              auto loop = *memberLoops.begin();
+              auto extent = mlir::getConstantIntValue(loop.getUpperBound());
+              if (extent && *extent > 0 &&
+                  intentdsl::block::preferMemberCountStrip(loop, *caps)) {
+                // A bin vector is resident per owner. The member-strip
+                // lowering requires one owner for a histogram carry.
+                int64_t width = caps->nativeTileHistogram
+                                    ? caps->histogramPanelWidth
+                                    : caps->minHistogramPanelWidth;
+                auto panels = llvm::divideCeil(
+                    *extent, w == 1 ? std::max<int64_t>(1, width) : 1);
+                dependency *= panels;
+                e.terms["indexed_count_panels"] = {double(panels), "count"};
+              }
+            }
             if (!op->hasAttr("block.row_projection") &&
                 llvm::hasSingleElement(memberLoops)) {
               auto loop = *memberLoops.begin();

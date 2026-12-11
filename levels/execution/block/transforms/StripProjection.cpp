@@ -32,8 +32,12 @@ Fragment StripProjection::uniform(Fragment fragment) {
       t.b.setInsertionPoint(strip);
   if (tile.getRank() == 2) {
     assert(singleOwner && "only a single owner can drop its payload axis");
-    v = t.op("drop_unit_owner", v,
-             t.shaped({tile.getDimSize(1)}, tile.getElementType()))->getResult(0);
+    auto type = t.shaped({tile.getDimSize(1)}, tile.getElementType());
+    auto broadcast = v.getDefiningOp<iblock::TileBroadcast>();
+    if (broadcast && !isa<ShapedType>(broadcast.getValue().getType()))
+      v = t.like(broadcast.getValue(), type);
+    else
+      v = t.op("drop_unit_owner", v, type)->getResult(0);
   } else {
     if (t.rows != t.logical)
       v = t.op("tile_prefix", v, t.shaped({t.logical}, tile.getElementType()))

@@ -30,7 +30,7 @@ bool canGroupReads(Operation *o, const compilerinfra::TargetProfile &p,
   auto loop = *loops.begin();
   // Grouping unrolls the carry into a serial chain. A reassociable fold
   // requires the yielded combiner to consume its own region iter argument.
-  if (loop->hasAttr("kir.reassociate"))
+  if (loop->hasAttr("kir.reassociate") || preferMemberCountStrip(loop, *machine))
     return false;
   // One resident prefix strip already reads every contribution together.
   // Unrolling for prefetched reads would destroy the prefix and serialize

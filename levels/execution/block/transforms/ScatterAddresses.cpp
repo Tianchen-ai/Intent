@@ -321,4 +321,16 @@ bool hasUnitIndexedCounts(scf::ForOp loop) {
   return mask && matchPattern(mask.getTrueValue(), m_One()) &&
          matchPattern(mask.getFalseValue(), m_Zero());
 }
+
+bool preferMemberCountStrip(scf::ForOp loop, const OwnerMachine &machine) {
+  if (!hasUnitIndexedCounts(loop))
+    return false;
+  if (machine.nativeTileHistogram)
+    return true;
+  auto extent = getConstantIntValue(loop.getUpperBound());
+  auto bins = cast<RankedTensorType>(loop.getResult(0).getType()).getDimSize(0);
+  // Dense counting creates a bin-by-point rectangle. For larger partitions,
+  // retain the option to prefetch points without expanding that rectangle.
+  return extent && bins > 0 && *extent <= machine.residentRegisters / bins;
+}
 } // namespace intentdsl::block
