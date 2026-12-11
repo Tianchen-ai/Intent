@@ -14,4 +14,5 @@
 namespace intentdsl::kir {
 mlir::Value matchMomentSamples(mlir::Operation *fold, mlir::ArrayAttr &names,
                                mlir::Operation **difference = nullptr);
+std::optional<int64_t> ownerSliceWidth(mlir::Value slice, mlir::Value owner);
 }

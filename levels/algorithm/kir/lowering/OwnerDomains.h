@@ -13,6 +13,7 @@ struct OwnerDomain {
 
   llvm::SmallVector<Axis> axes;
   llvm::SmallVector<Forall> parallel;
+  llvm::SmallDenseSet<mlir::Operation *> slicePublications;
   view_store tiledStore;
   llvm::SmallVector<unsigned> freeAxes;
   bool serial = false;

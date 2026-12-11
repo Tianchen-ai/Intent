@@ -590,9 +590,10 @@ bool consumedBeforeStore(Operation &load, const CallFacts *facts) {
 // Parallelize the bucket axis of a pointwise keyed epilogue. An InOut
 // epilogue is legal when each lane reads only its own previous element and
 // no input aliases its publication.
-bool independentBuckets(func::FuncOp fn, Operation &store, const CallFacts *facts) {
+static bool independentPublicationStorage(func::FuncOp fn, Operation &store,
+                                          const CallFacts *facts) {
   auto layout = store.getAttrOfType<StringAttr>("layout").getValue();
-  if (!facts || layout.count('a') != 1 || layout.find_first_not_of("ia") != StringRef::npos)
+  if (!facts)
     return false;
   Value dst = store.getOperand(0);
   auto group = [&](Value v) -> std::optional<int64_t> {
@@ -627,11 +628,96 @@ bool independentBuckets(func::FuncOp fn, Operation &store, const CallFacts *fact
     if (stride < span || __builtin_mul_overflow(stride, extent - 1, &delta) ||
         __builtin_add_overflow(span, delta, &span)) return false;
   }
+  return true;
+}
+
+bool independentBuckets(func::FuncOp fn, Operation &store, const CallFacts *facts) {
+  auto layout = store.getAttrOfType<StringAttr>("layout").getValue();
+  if (layout.count('a') != 1 || layout.find_first_not_of("ia") != StringRef::npos ||
+      !independentPublicationStorage(fn, store, facts))
+    return false;
+  Value dst = store.getOperand(0);
   return llvm::all_of(dst.getUsers(), [&](Operation *use) {
     return use == &store || use->getName().getStringRef() == "kir.dim" ||
            (samePointwiseSlice(*use, store, facts) && consumedBeforeStore(*use, facts));
   });
 }
+
+std::optional<int64_t> ownerSliceWidth(Value slice, Value owner) {
+  auto *domain = slice.getDefiningOp();
+  if (!domain || domain->getName().getStringRef() != "kir.slice_domain" ||
+      domain->getNumOperands() != 3 ||
+      domain->getAttrOfType<StringAttr>("bounds") != "lu")
+    return {};
+  Value lo = domain->getOperand(1);
+  auto end = domain->getOperand(2).getDefiningOp<Map>();
+  if (!end || end.getOpcode() != "add" || end.getInputs()[0] != lo)
+    return {};
+  auto width = domainLiteral(end.getInputs()[1]);
+  if (!width || *width <= 0)
+    return {};
+  if (*width == 1 && lo == owner)
+    return width;
+  auto start = lo.getDefiningOp<Map>();
+  if (start && start.getOpcode() == "mul" && start.getInputs()[0] == owner &&
+      domainLiteral(start.getInputs()[1]) == width)
+    return width;
+  return {};
+}
+
+namespace {
+bool retainsOwnerSlice(Forall loop, OwnerDomain &domain, const CallFacts *facts) {
+  auto range = loop.getDomain().getDefiningOp<Range>();
+  if (!range || domainLiteral(range.getLo()) != 0 || domainLiteral(range.getStep()) != 1)
+    return false;
+  auto count = domainLiteral(range.getHi());
+  if (!count || *count <= 0)
+    return false;
+  Value owner = loop.getBody().front().getArgument(0);
+  SmallVector<Operation *> publications;
+  auto matched = !loop.walk([&](Operation *op) {
+    auto store = dyn_cast<view_store>(op);
+    if (!store)
+      return isa<Forall, scf::ForOp, scf::IfOp, view_load, Gather>(op) ||
+                     isMemoryEffectFree(op)
+                 ? WalkResult::advance() : WalkResult::interrupt();
+    auto dst = store.getBase();
+    if (store.getLayout().find_first_not_of("iad") != StringRef::npos ||
+        !llvm::all_of(dst.getUsers(), [&](Operation *use) {
+          return use == store || isa<Extent>(use);
+        }) || !independentPublicationStorage(
+                   loop->getParentOfType<func::FuncOp>(), *store, facts))
+      return WalkResult::interrupt();
+    // Each enclosing owner also needs an independent coordinate in this
+    // publication. The slice below proves separation on its own axis.
+    for (auto outer : domain.parallel) {
+      Value iv = outer.getBody().front().getArgument(0);
+      if (!llvm::any_of(store.getCoordinates(),
+                       [&](Value v) { return usesOwnerCoordinate(v, iv, true); }))
+        return WalkResult::interrupt();
+    }
+    unsigned coordinate = 0;
+    for (auto [axis, kind] : llvm::enumerate(store.getLayout())) {
+      if (kind == 'i') {
+        ++coordinate;
+      } else if (kind == 'd') {
+        Value range = store.getCoordinates()[coordinate++];
+        auto width = ownerSliceWidth(range, owner);
+        if (width && *count <= INT64_MAX / *width &&
+            matchesExtent(range.getDefiningOp()->getOperand(0), dst, axis, facts) &&
+            boundExtent(dst, axis, facts).value_or(0) >= *count * *width) {
+          publications.push_back(store);
+          return WalkResult::advance();
+        }
+      }
+    }
+    return WalkResult::interrupt();
+  }).wasInterrupted();
+  if (matched)
+    domain.slicePublications.insert(publications.begin(), publications.end());
+  return matched;
+}
+} // namespace
 
 FailureOr<OwnerDomain> analyzeOwnerDomain(func::FuncOp fn, Forall root,
                                         bool block, const CallFacts *facts) {
@@ -670,7 +756,9 @@ FailureOr<OwnerDomain> analyzeOwnerDomain(func::FuncOp fn, Forall root,
         else if (!isMemoryEffectFree(&op) && !readOnlyInput(op))
           pure = false;
       }
-      if (!pure || !child || !retainsOwnerCoordinate(child))
+      if (!pure || !child ||
+          (!retainsOwnerCoordinate(child) &&
+           !(block && immutableInputs && retainsOwnerSlice(child, owner, facts))))
         break;
       auto range = child.getDomain().getDefiningOp<Range>();
       if (!range || domainLiteral(range.getLo()) != 0 ||
@@ -695,6 +783,7 @@ FailureOr<OwnerDomain> analyzeOwnerDomain(func::FuncOp fn, Forall root,
       return owner;
     }
     owner.axes.clear();
+    owner.slicePublications.clear();
   }
 
   // Execute effects in source order on owner zero. The smallest known

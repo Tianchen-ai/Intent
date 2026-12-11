@@ -3159,6 +3159,7 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
     ArrayRef<Operation *> parallelNest;
     Operation *tileStore;
     const DenseMap<unsigned, Value> &freeCoordinates;
+    const llvm::SmallDenseSet<Operation *> &slicePublications;
     OpBuilder &b = e.b;
     Location l = e.loc;
     func::FuncOp fn = e.fn;
@@ -3242,7 +3243,9 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
           if (val.getType().isIndex() &&
               !cast<MemRefType>(dest.getType()).getElementType().isIndex())
             val = b.create<arith::IndexCastOp>(l, b.getI64Type(), val);
-          b.create<memref::StoreOp>(l, val, dest, cs);
+          auto store = b.create<memref::StoreOp>(l, val, dest, cs);
+          if (slicePublications.contains(&op))
+            store->setAttr("kir.disjoint_write", b.getUnitAttr());
           return;
         }
         if (&op == tileStore && freeCoordinates.count(d)) {
@@ -3863,7 +3866,8 @@ struct PanelOwners : PassWrapper<PanelOwners, OperationPass<ModuleOp>> {
       e.parent[leader.thenBlock()] = &bb;
       b.setInsertionPoint(leader.thenYield());
     }
-    OrderedBody conversion{*this, e, bb, loop, parallelNest, tileStore, freeCoordinates};
+    OrderedBody conversion{*this, e, bb, loop, parallelNest, tileStore,
+                           freeCoordinates, domain->slicePublications};
     conversion.apply.applyDefaultCostModel();
     if (leader) {
       if (failed(conversion.convert(body)))

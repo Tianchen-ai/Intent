@@ -166,18 +166,11 @@ bool selectWindow(func::FuncOp fn, const CallFacts *facts) {
   };
   if (!window(slice, lhs))
     return false;
+  auto sliceWidth = ownerSliceWidth(slice->getResult(0), iv[1]);
+  if (!sliceWidth)
+    return false;
   Value lo = slice->getOperand(1);
-  auto *end = slice->getOperand(2).getDefiningOp();
-  if (!mapOp(end, "add") || end->getOperand(0) != lo)
-    return false;
-  auto *widthOp = end->getOperand(1).getDefiningOp();
-  if (!named(widthOp, "kir.constant"))
-    return false;
-  int64_t width = cast<IntegerAttr>(widthOp->getAttr("value")).getInt();
-  auto *start = lo.getDefiningOp();
-  if (width <= 0 || !(width == 1 && lo == iv[1]) &&
-      !(mapOp(start, "mul") && start->getOperand(0) == iv[1] && constant(start->getOperand(1), width)))
-    return false;
+  int64_t width = *sliceWidth;
 
   Value basis, step, prefix, lastView;
   int64_t group = 0;
