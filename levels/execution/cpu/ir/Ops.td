@@ -180,6 +180,13 @@ def Cpu_PanelScale : Inst<"panel_scale", [Pure, AllTypesMatch<["panel", "result"
   let arguments = (ins AnyType:$scalar, AnyType:$panel);
   let results = (outs AnyType:$result);
 }
+def Cpu_PanelMultiply : Inst<"panel_multiply", [Pure, AllTypesMatch<["lhs", "result"]>]> {
+  let arguments = (ins AnyType:$lhs, AnyType:$rhs);
+  let results = (outs AnyType:$result);
+}
+def Cpu_PanelWrite : Inst<"panel_write"> {
+  let arguments = (ins AnyType:$view, AnyType:$value, Variadic<Index>:$coordinates);
+}
 def Cpu_PanelContract : Inst<"panel_contract", [Pure]> {
   let summary = "Contract two resident panels under the selected engine contract";
   let arguments = (ins AnyType:$lhs, AnyType:$rhs,

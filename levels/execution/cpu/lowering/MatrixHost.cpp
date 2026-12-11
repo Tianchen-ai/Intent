@@ -117,6 +117,24 @@ struct PanelParameter {
   int64_t addressScale = 1;
 };
 
+Type panelArgumentElement(func::FuncOp fn, Value source) {
+  Type element = cast<MemRefType>(source.getType()).getElementType();
+  auto abi = llvm::cantFail(
+      llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi")));
+  auto slot = cast<BlockArgument>(source).getArgNumber();
+  StringRef dtype = *(*abi.getAsArray())[slot].getAsObject()->getString("dtype");
+  if (auto integer = dyn_cast<IntegerType>(element);
+      integer && dtype.starts_with("u"))
+    return IntegerType::get(fn.getContext(), integer.getWidth(),
+                            IntegerType::Unsigned);
+  return element;
+}
+
+RankedTensorType panelCarrier(PanelView view, Type element) {
+  return RankedTensorType::get(view.getView().getType().getShape(), element,
+                               view.getAxesAttr());
+}
+
 SmallVector<OriginTerm> panelOriginTerms(PanelView view) {
   SmallVector<OriginTerm> terms;
   ArrayRef<int64_t> origin = view.getOrigin();
@@ -149,19 +167,8 @@ LogicalResult materializeMatrixPanelViews(func::FuncOp fn, bool blockedViews) {
   int64_t rows = shape[0], cols = shape[1];
   bool routed = domain.hasAttr("cpu.route_storage");
   auto geometry = readPackedPanelGeometry(domain);
-  auto abi = llvm::cantFail(
-      llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi")));
   auto slot = [](Value v) { return cast<BlockArgument>(v).getArgNumber(); };
-  auto elementType = [&](Value source) -> Type {
-    Type element = cast<MemRefType>(source.getType()).getElementType();
-    StringRef dtype =
-        *(*abi.getAsArray())[slot(source)].getAsObject()->getString("dtype");
-    if (auto integer = dyn_cast<IntegerType>(element);
-        integer && dtype.starts_with("u"))
-      return IntegerType::get(fn.getContext(), integer.getWidth(),
-                              IntegerType::Unsigned);
-    return element;
-  };
+  auto elementType = [&](Value source) { return panelArgumentElement(fn, source); };
   auto argument = [&](Value source, ArrayRef<int64_t> ext,
                       ArrayRef<int64_t> axes, ArrayRef<PanelCoord> coordinate,
                       ArrayRef<int> panelAxes) {
@@ -338,6 +345,117 @@ LogicalResult materializeMatrixPanelViews(func::FuncOp fn, bool blockedViews) {
   return success();
 }
 
+namespace {
+void materializeSoftwarePanel(OpBuilder &b, Location loc, Block &body,
+                              MutableArrayRef<PanelView> views, Operation &domain) {
+  SmallVector<Value> panels;
+  for (PanelView view : views)
+    panels.push_back(body.addArgument(view.getView().getType(), loc));
+  Value rows = body.addArgument(b.getIndexType(), loc);
+  Value columns = body.addArgument(b.getIndexType(), loc);
+  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+  int64_t depth = extents[2];
+  unsigned firstBias = depth == 0 ? 0 : 2;
+  Type accumulator = b.getF32Type();
+  if (depth != 0) {
+    if (views[0].getElementType().isInteger(8))
+      accumulator = b.getI32Type();
+  } else if (auto contract = dyn_cast<MatrixContract>(calculation(domain))) {
+    auto fn = domain.getParentOfType<func::FuncOp>();
+    if (panelArgumentElement(fn, contract.getLhs()).isSignlessInteger(8))
+      accumulator = b.getI32Type();
+  }
+  auto index = [&](int64_t n) {
+    auto constant = b.create<arith::ConstantIndexOp>(loc, n);
+    constant->setAttr("cpu.register_tile", b.getUnitAttr());
+    return constant;
+  };
+  auto zeroAccumulator = [&]() {
+    auto zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(accumulator));
+    zero->setAttr("cpu.register_tile", b.getUnitAttr());
+    return zero;
+  };
+  bool columnAxis = views.back().getAxes().size() == 2;
+  int64_t n = columnAxis ? views.back().getView().getType().getDimSize(1) : 1;
+  auto rowCarrier = [&](Type element) {
+    return RankedTensorType::get({n}, element, b.getDenseI64ArrayAttr({2}));
+  };
+  MatrixEpilogue epilogue(domain);
+  auto write = [&](Value acc, Value row, Value column) {
+    Value biasIndex = columnAxis ? column : row;
+    bool scalar = bool(biasIndex);
+    Value updated = epilogue.apply(
+        b, loc, acc,
+        [&](unsigned i) -> Value {
+          unsigned slot = firstBias + i;
+          Type element = views[slot].getElementType();
+          Type carrier = scalar ? element : Type(rowCarrier(element));
+          ValueRange coordinates = scalar ? ValueRange(biasIndex) : ValueRange{};
+          return b.create<PanelRead>(loc, carrier, panels[slot], coordinates);
+        },
+        [&](Type element) -> Type { return scalar ? element : rowCarrier(element); });
+    SmallVector<Value, 2> coordinates{row};
+    if (column)
+      coordinates.push_back(column);
+    b.create<PanelWrite>(loc, panels.back(), updated, coordinates);
+  };
+
+  Value zero = index(0), one = index(1);
+  if (depth == 0) {
+    auto rowLoop = b.create<scf::ForOp>(loc, zero, rows, one);
+    b.setInsertionPoint(rowLoop.getBody()->getTerminator());
+    Value initial = zeroAccumulator();
+    Value row = rowLoop.getInductionVar();
+    if (columnAxis) {
+      auto colLoop = b.create<scf::ForOp>(loc, zero, columns, one);
+      b.setInsertionPoint(colLoop.getBody()->getTerminator());
+      write(initial, row, colLoop.getInductionVar());
+    } else {
+      write(initial, row, {});
+    }
+    b.setInsertionPointAfter(rowLoop);
+    b.create<BoundPanelYield>(loc, ValueRange{});
+    return;
+  }
+
+  Value endK = index(depth);
+  Type lhs = views[0].getElementType(), rhs = views[1].getElementType();
+  Type vector = rowCarrier(accumulator);
+  bool pairRows = (lhs.isF32() || lhs.isInteger(8)) &&
+                  matrixRouting(domain).offsetsSlot < 0 && extents[0] % 2 == 0 &&
+                  n > 0;
+  int64_t rowGroup = pairRows ? std::min<int64_t>(tile[0], 2) : 1;
+  auto rowLoop = b.create<scf::ForOp>(loc, zero, rows, index(rowGroup));
+  b.setInsertionPoint(rowLoop.getBody()->getTerminator());
+  Value initial = b.create<PanelSplat>(loc, vector, zeroAccumulator());
+  Value row = rowLoop.getInductionVar();
+  SmallVector<Value, 2> rowCoordinates{row};
+  if (rowGroup == 2)
+    rowCoordinates.push_back(b.create<PanelAdd>(loc, b.getIndexType(), row, index(1)));
+  SmallVector<Value, 2> init(rowGroup, initial);
+  auto loop = b.create<scf::ForOp>(
+      loc, zero, endK, one, init,
+      [&](OpBuilder &b, Location loc, Value k, ValueRange accumulators) {
+        Value right = b.create<PanelRead>(loc, rowCarrier(rhs), panels[1],
+                                          ValueRange{k});
+        Value bWide = b.create<PanelConvert>(loc, vector, right, false);
+        SmallVector<Value, 2> next;
+        for (auto [r, acc] : llvm::zip_equal(rowCoordinates, accumulators)) {
+          Value left = b.create<PanelRead>(loc, lhs, panels[0], ValueRange{r, k});
+          Value aWide = b.create<PanelConvert>(loc, accumulator, left, false);
+          Value product = b.create<PanelMultiply>(loc, vector, bWide, aWide);
+          next.push_back(b.create<PanelAdd>(loc, vector, acc, product));
+        }
+        b.create<scf::YieldOp>(loc, next);
+      });
+  for (auto [r, acc] : llvm::zip_equal(rowCoordinates, loop.getResults()))
+    write(acc, r, {});
+  b.setInsertionPointAfter(rowLoop);
+  b.create<BoundPanelYield>(loc, ValueRange{});
+}
+} // namespace
+
 LogicalResult materializeMatrixPanelEngines(func::FuncOp fn, bool valuePanels) {
   auto *task = findMatrixTask(fn);
   if (!task)
@@ -354,19 +472,15 @@ LogicalResult materializeMatrixPanelEngines(func::FuncOp fn, bool valuePanels) {
   Type brgemmType = brgemmElementType(domain);
   if (brgemm && !brgemmType)
     return domain.emitError("BRGeMM requires a bound element type");
-  if (valuePanels) {
-    auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
-    if (!extents[2] || !domain.hasAttr("cpu.tile_product") ||
-        engine == MatrixEngine::RegisterFma)
-      return success();
-  } else if (!brgemm) {
+  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  if (valuePanels ? extents[2] && engine == MatrixEngine::RegisterFma : !brgemm)
     return success();
-  }
 
   Operation &dot = calculation(domain);
+  bool valueProduct = valuePanels && extents[2] && domain.hasAttr("cpu.tile_product");
   bool vendorFtz = brgemm && brgemmType.isBF16();
   bool allowFtz = kir::permitsBf16Dot(&dot);
-  if (vendorFtz && !allowFtz) {
+  if (vendorFtz && !allowFtz && (!valuePanels || valueProduct)) {
     if (valuePanels)
       return dot.emitError("BF16 BRGeMM requires input and output FTZ permission");
     auto contract = fn->getAttrOfType<StringAttr>("kir.bf16_dot");
@@ -400,24 +514,24 @@ LogicalResult materializeMatrixPanelEngines(func::FuncOp fn, bool valuePanels) {
 
   SmallVector<PanelView> views;
   llvm::append_range(views, taskBody.getOps<PanelView>());
-  auto carrier = [&](PanelView view, Type element) {
-    return RankedTensorType::get(view.getView().getType().getShape(), element,
-                                 view.getAxesAttr());
-  };
+  if (!valueProduct) {
+    materializeSoftwarePanel(b, loc, body, views, domain);
+    return success();
+  }
   PanelView left = views.front(), right = views[1], output = views.back();
-  Value a = body.addArgument(carrier(left, left.getElementType()), loc);
-  Value c = body.addArgument(carrier(right, right.getElementType()), loc);
+  Value a = body.addArgument(panelCarrier(left, left.getElementType()), loc);
+  Value c = body.addArgument(panelCarrier(right, right.getElementType()), loc);
   bool packedReduction = llvm::is_contained(left.getAxes(), 4);
   Type element = left.getElementType().isInteger(8) ? Type(b.getI32Type())
                                                      : Type(b.getF32Type());
   if (!brgemm && !packedReduction && left.getElementType().isInteger(8)) {
-    a = b.create<PanelConvert>(loc, carrier(left, element), a, false);
-    c = b.create<PanelConvert>(loc, carrier(right, element), c, false);
+    a = b.create<PanelConvert>(loc, panelCarrier(left, element), a, false);
+    c = b.create<PanelConvert>(loc, panelCarrier(right, element), c, false);
   }
   auto reductionAxes = packedReduction ? b.getDenseI64ArrayAttr({3, 4})
                                         : b.getDenseI64ArrayAttr({3});
   auto result = b.create<PanelContract>(
-      loc, carrier(output, element), a, c, reductionAxes, TypeAttr::get(element),
+      loc, panelCarrier(output, element), a, c, reductionAxes, TypeAttr::get(element),
       b.getI32IntegerAttr(static_cast<int32_t>(engine)), implementationRef,
       b.getBoolAttr((vendorFtz || engine == MatrixEngine::MatrixBFloat) && allowFtz));
   b.create<BoundPanelYield>(loc, ValueRange{result});
@@ -435,8 +549,14 @@ SmallVector<Value> bindMatrixPanelEngine(
   for (Operation &op : body.without_terminator()) {
     auto *bound = b.clone(op, mapping);
     if (convertType)
-      for (Value result : bound->getResults())
-        result.setType(convertType(result.getType()));
+      bound->walk([&](Operation *nested) {
+        for (Value result : nested->getResults())
+          result.setType(convertType(result.getType()));
+        for (Region &region : nested->getRegions())
+          for (Block &block : region)
+            for (Value argument : block.getArguments())
+              argument.setType(convertType(argument.getType()));
+      });
   }
   SmallVector<Value> outputs;
   for (Value result : body.getTerminator()->getOperands())

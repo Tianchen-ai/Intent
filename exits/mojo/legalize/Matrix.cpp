@@ -12,6 +12,7 @@
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
@@ -518,13 +519,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       }
       Value c0 = constIdx(b, loc, 0), kBound = constIdx(b, loc, K),
             step = constIdx(b, loc, kStep);
-      OperationState kLoop(loc, MojoForRange::getOperationName());
-      kLoop.addOperands({c0, kBound, step});
-      Block &kBb = kLoop.addRegion()->emplaceBlock();
-      Value kIv = kBb.addArgument(b.getIndexType(), loc);
-      b.create(kLoop);
-      b.setInsertionPointToEnd(&kBb);
-
+      auto kLoop = b.create<scf::ForOp>(loc, c0, kBound, step);
+      Value kIv = kLoop.getInductionVar();
+      b.setInsertionPoint(kLoop.getBody()->getTerminator());
       SmallVector<Value> bVecs(vectors);
       for (int64_t v = 0; v < vectors; ++v) {
         Value vOff = constIdx(b, loc, 16 * kStep * v);
@@ -578,8 +575,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           b.create<MojoAccWrite>(loc, slot, upd);
         }
       }
-      b.create<MojoEnd>(loc);
-      b.setInsertionPointToEnd(targetBb);
+      b.setInsertionPointAfter(kLoop);
       for (int64_t m = 0; m < rows; ++m) {
         Value rCoord = addOffset(b, loc, rBase, m);
         for (int64_t v = 0; v < vectors; ++v) {
