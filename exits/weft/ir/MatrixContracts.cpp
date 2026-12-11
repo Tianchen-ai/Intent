@@ -508,6 +508,7 @@ void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
     m.addContract(32, 16 * v, 32, v, "exits/weft", "weft-amx-bf16",
                   "amx-panels", "bf16", 32);
     m.contracts.back().arrayElementThreshold = 4096;
+    m.contracts.back().engine = intentdsl::cpu::MatrixEngine::MatrixBFloat;
     // 24 FP32 accumulators leave eight ZMM registers for broadcasts and B.
     for (auto [rows, columns] :
          {std::pair{8, 3 * v}, std::pair{12, 2 * v}, std::pair{6, 4 * v},

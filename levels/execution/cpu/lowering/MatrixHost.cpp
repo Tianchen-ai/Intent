@@ -196,7 +196,8 @@ void materializeRegisterTile(func::FuncOp fn) {
     return;
   Block &taskBody = task->getRegion(0).front();
   Operation &domain = taskBody.front();
-  if (!domain.hasAttr("cpu.register_fma") || isa<RegisterTile>(domain.getNextNode()))
+  if (matrixEngine(domain) != MatrixEngine::RegisterFma ||
+      isa<RegisterTile>(domain.getNextNode()))
     return;
   auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
   auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.panel_extents");

@@ -205,9 +205,14 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   auto packingAttr = domain.getAttrOfType<StringAttr>("cpu.packing");
   StringRef packing = packingAttr ? packingAttr.getValue() : StringRef();
   bool routed = domain.hasAttr("cpu.route_storage");
-  bool usesBrgemm = domain.hasAttr("cpu.brgemm");
+  using intentdsl::cpu::MatrixEngine;
+  auto engine = intentdsl::cpu::matrixEngine(domain);
+  bool usesBrgemm = engine == MatrixEngine::Brgemm;
+  Type brgemmType = intentdsl::cpu::brgemmElementType(domain);
+  if (usesBrgemm && !brgemmType)
+    return domain.emitError("BRGeMM requires a bound element type");
   bool allowSubnormalFtz = intentdsl::kir::permitsBf16Dot(&dot);
-  bool emitFtz = implId == "exits/mojo::onednn-brgemm-bf16";
+  bool emitFtz = usesBrgemm && brgemmType.isBF16();
   if (emitFtz && !allowSubnormalFtz) {
     auto contract = fn->getAttrOfType<StringAttr>("kir.bf16_dot");
     return dot.emitError("exits/mojo::onednn-brgemm-bf16 requires the native "
@@ -378,8 +383,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   SmallVector<Attribute> paramDtypes;
   for (auto &v : views)
     paramDtypes.push_back(TypeAttr::get(mlirVecElemType(b, v.dtype)));
-  bool usesVnni = implId == "exits/mojo::vnni-dot4";
-  bool usesBf16Dot = implId == "exits/mojo::avx512-bf16-dot";
+  bool usesVnni = engine == MatrixEngine::VnniDot4;
+  bool usesBf16Dot = engine == MatrixEngine::Bf16Dot;
   auto kBlock = domain.getAttrOfType<IntegerAttr>("cpu.k_block");
   bool useKcMacro = bool(kBlock);
   int64_t kBrgemmKc = kBlock ? kBlock.getInt() : K;
@@ -438,7 +443,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
 
   if (usesBrgemm) {
     // BRGeMM tile path (f32, f16, bf16, s8)
-    bool isInt = implId == "exits/mojo::onednn-brgemm-s8";
+    bool isInt = brgemmType.isInteger(8);
     StringRef accDtype = isInt ? "int32" : "float32";
     Value cBuf =
         useKcMacro
@@ -1052,11 +1057,11 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
 
   host.enter(&hBb);
   if (usesBrgemm) {
-    int64_t aDt = implId == "exits/mojo::onednn-brgemm-f32"    ? 0
-                  : implId == "exits/mojo::onednn-brgemm-bf16" ? 1
-                  : implId == "exits/mojo::onednn-brgemm-f16"  ? 2
-                  : implId == "exits/mojo::onednn-brgemm-s8"   ? 3
-                                                               : 4;
+    int64_t aDt = brgemmType.isF32() ? 0
+                  : brgemmType.isBF16() ? 1
+                  : brgemmType.isF16() ? 2
+                  : brgemmType.isInteger(8) ? 3
+                                            : 4;
     int64_t bDt = aDt;
     int64_t cDt = (aDt == 3) ? 5 : 0;
     int64_t lda = views[0].panelStrides[0];

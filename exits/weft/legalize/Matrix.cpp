@@ -379,8 +379,13 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   auto packingAttr = domain.getAttrOfType<StringAttr>("cpu.packing");
   StringRef packing = packingAttr ? packingAttr.getValue() : StringRef();
   bool routed = domain.hasAttr("cpu.route_storage");
-  bool usesBrgemm = domain.hasAttr("cpu.brgemm");
-  bool matrixBF16 = shortImpl == "weft-amx-bf16";
+  using intentdsl::cpu::MatrixEngine;
+  auto engine = intentdsl::cpu::matrixEngine(domain);
+  bool usesBrgemm = engine == MatrixEngine::Brgemm;
+  bool matrixBF16 = engine == MatrixEngine::MatrixBFloat;
+  Type brgemmType = intentdsl::cpu::brgemmElementType(domain);
+  if (usesBrgemm && !brgemmType)
+    return domain.emitError("BRGeMM requires a bound element type");
   bool padRoutedRows = routed && matrixBF16;
   bool allowSubnormalFtz = intentdsl::kir::permitsBf16Dot(&dot);
 
@@ -781,7 +786,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       // widens the lanes used by each FP32 multiply-accumulate.
       StringRef reqEngine = usesBrgemm ? shortImpl :
                             slots[0].t.elemTy.isBF16() && !matrixBF16 ? "vector" : "auto";
-      bool vendorFtz = shortImpl == "onednn-brgemm-bf16";
+      bool vendorFtz = usesBrgemm && brgemmType.isBF16();
       if (vendorFtz && !allowSubnormalFtz)
         return dot.emitError(
             "BF16 BRGeMM requires input and output FTZ permission");

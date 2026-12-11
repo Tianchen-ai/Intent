@@ -15,6 +15,17 @@ inline double matrixRowBlocks(const kir::ContractionShape &shape, int64_t rows) 
   return std::min<double>(shape.m, blocks + shape.batches - 1);
 }
 
+enum class MatrixEngine : int32_t {
+  Software,
+  RegisterFma,
+  Brgemm,
+  MatrixBFloat,
+  VnniDot4,
+  Bf16Dot,
+};
+MatrixEngine matrixEngine(mlir::Operation &domain);
+mlir::Type brgemmElementType(mlir::Operation &domain);
+
 struct MatrixImplementation {
   int64_t rows, cols, depth, lanes;
   std::string id = {};
@@ -27,6 +38,14 @@ struct MatrixImplementation {
   bool acceptsWidenedInput = true;
   int64_t arrayElementThreshold = 0;
   bool registerFma = false;
+  MatrixEngine engine = MatrixEngine::Software;
+  MatrixEngine selectedEngine() const {
+    if (brgemm)
+      return MatrixEngine::Brgemm;
+    if (registerFma)
+      return MatrixEngine::RegisterFma;
+    return engine;
+  }
 };
 struct MatrixMachine {
   std::vector<MatrixImplementation> choices, records;

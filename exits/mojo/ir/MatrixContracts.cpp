@@ -560,12 +560,16 @@ void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v) {
            {8, 3 * v, 128}, {12, 2 * v, 128}}) {
     m.addContract(r, c, d, v, "exits/mojo", "simd-fma", "register-block",
                   "any");
-    if (!m.integerPacking.empty())
+    if (!m.integerPacking.empty()) {
       m.addContract(r, c, d, v, "exits/mojo", "vnni-dot4", "register-block",
                     "vnni-dot4", 4, true, false);
-    if (v == 16 && r * c / v <= 24)
+      m.contracts.back().engine = intentdsl::cpu::MatrixEngine::VnniDot4;
+    }
+    if (v == 16 && r * c / v <= 24) {
       m.addContract(r, c, d, v, "exits/mojo", "avx512-bf16-dot",
                     "register-block", "bf16", 2, true, true);
+      m.contracts.back().engine = intentdsl::cpu::MatrixEngine::Bf16Dot;
+    }
   }
   m.brgemmKBlock = 512;
   m.populateVendorBrgemmContracts("exits/mojo", "brgemm-tile", v);

@@ -3,6 +3,7 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "mlir/IR/PatternMatch.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSwitch.h"
 using namespace mlir;
 using namespace compilerinfra;
 namespace intentdsl::cpu {
@@ -244,6 +245,38 @@ Operation *findMatrixTask(func::FuncOp fn) {
   return nullptr;
 }
 bool matrixTask(func::FuncOp fn) { return findMatrixTask(fn) != nullptr; }
+MatrixEngine matrixEngine(Operation &domain) {
+  if (auto attr = domain.getAttrOfType<IntegerAttr>("cpu.matrix_engine"))
+    return static_cast<MatrixEngine>(attr.getInt());
+  // Resume CPU checkpoints that predate the explicit engine attribute.
+  if (domain.hasAttr("cpu.brgemm"))
+    return MatrixEngine::Brgemm;
+  if (domain.hasAttr("cpu.register_fma"))
+    return MatrixEngine::RegisterFma;
+  auto id = domain.getAttrOfType<StringAttr>("cpu.implementation");
+  return llvm::StringSwitch<MatrixEngine>(id ? id.getValue() : StringRef{})
+      .Case("exits/weft::weft-amx-bf16", MatrixEngine::MatrixBFloat)
+      .Case("exits/mojo::vnni-dot4", MatrixEngine::VnniDot4)
+      .Case("exits/mojo::avx512-bf16-dot", MatrixEngine::Bf16Dot)
+      .Default(MatrixEngine::Software);
+}
+static Type brgemmElementType(StringRef name, Builder &b) {
+  return llvm::StringSwitch<Type>(name)
+      .Case("f32", b.getF32Type())
+      .Case("f16", b.getF16Type())
+      .Case("bf16", b.getBF16Type())
+      .Case("s8", b.getI8Type())
+      .Default({});
+}
+Type brgemmElementType(Operation &domain) {
+  if (auto attr = domain.getAttrOfType<TypeAttr>("cpu.brgemm_element_type"))
+    return attr.getValue();
+  if (auto attr = domain.getAttrOfType<StringAttr>("cpu.brgemm")) {
+    Builder b(domain.getContext());
+    return brgemmElementType(attr.getValue(), b);
+  }
+  return {};
+}
 Operation &calculation(Operation &domain) {
   auto &bb = domain.getRegion(0).front();
   return *llvm::find_if(bb, [](Operation &o) {
@@ -319,7 +352,10 @@ LogicalResult verifyMatrixPartition(func::FuncOp fn, Operation &region,
     if (!matched)
       return region.emitError("invalid matrix implementation or packing");
     auto engine = region.getAttrOfType<StringAttr>("cpu.brgemm");
-    if (matched->brgemm != bool(engine) || (engine && engine != matched->dtype))
+    Builder b(region.getContext());
+    if (matched->brgemm != bool(engine) || (engine && engine != matched->dtype) ||
+        matrixEngine(region) != matched->selectedEngine() ||
+        (engine && brgemmElementType(region) != brgemmElementType(matched->dtype, b)))
       return region.emitError(
           "matrix engine differs from selected implementation");
     if (auto err = p.checkImplementation(matched->id))
@@ -573,11 +609,15 @@ void matrixTasks(Unit &u) {
     if (row.size() == 6) {
       const auto &impl = caps->contracts[row[5]];
       op->setAttr("cpu.implementation", b.getStringAttr(impl.id));
+      op->setAttr("cpu.matrix_engine",
+                  b.getI32IntegerAttr(static_cast<int32_t>(impl.selectedEngine())));
       if (impl.registerFma)
         op->setAttr("cpu.register_fma", b.getUnitAttr());
       staticRoutedRows = g->routed && impl.arrayElementThreshold > 0;
       if (impl.brgemm) {
         op->setAttr("cpu.brgemm", b.getStringAttr(impl.dtype));
+        if (auto elem = cpu::brgemmElementType(impl.dtype, b))
+          op->setAttr("cpu.brgemm_element_type", TypeAttr::get(elem));
         if (impl.dtype == "f32" && caps->brgemmKBlock > 0 && !pack.empty() &&
             kind != "window_contract" &&
             !intentdsl::kir::contractOffsets(dot) &&
