@@ -44,6 +44,9 @@ struct PromoteSingleReductionPanel : OpRewritePattern<scf::ForOp> {
         }
       }
       SmallVector<Value> folded;
+      // Promotion erases the matched loop. Materialize folded constants at
+      // the surviving operation, where they dominate their uses.
+      b.setInsertionPoint(op);
       if (succeeded(b.tryFold(op, folded)) && !folded.empty() &&
           folded.front() != op->getResult(0))
         b.replaceOp(op, folded);
