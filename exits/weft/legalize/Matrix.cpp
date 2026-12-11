@@ -399,8 +399,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     return fn.getArgAttrOfType<DenseI64ArrayAttr>(s, "cpu.shape");
   };
 
-  intentdsl::cpu::MatrixBuffers buffers(fn);
-
   Value dstArg = domain.getOperand(0);
   auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
       intentdsl::cpu::matrixRouting(domain);
@@ -416,6 +414,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     return failure();
   intentdsl::cpu::materializeHostThreadPartition(fn, true);
   intentdsl::cpu::materializeRoutedScatter(fn);
+  intentdsl::cpu::materializeWindowPreparations(fn, true);
+  intentdsl::cpu::MatrixBuffers buffers(fn);
   SmallVector<SlotSpec, 8> slots;
   unsigned firstBias = emptyRed ? 0 : 2;
   intentdsl::cpu::MatrixEpilogue epilogue(domain);
@@ -711,59 +711,15 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
             intentdsl::cpu::PanelHost panel{host, b,    *pop, hostArgs, dstBuf,
                                             z0,   c1,   M_v,  N_v,      K_v,
                                             nr_v, nc_v, K,    nr};
-            if (pk.starts_with("map-window-rhs-")) {
-              Value gIf =
-                  G > 1 ? host.cmp(arith::CmpIPredicate::sgt, workersVal, c1)
-                        : b.create<arith::ConstantIntOp>(loc, 0, 1);
-              Block *gBb = host.distributedLoop(z0, G_v, c1, false, false,
-                                                 "static", 0, false, workersVal, gIf);
-              panel.mappedWindow(
-                  gBb, argShape(slotOf(dstArg)),
-                  [&](Value lo, Value hi, Value step) {
-                    return host.distributedLoop(lo, hi, step, false, true);
-                  },
-                  [&]() { return host.allocate(K_v, f32Ty, 3, "stack", 4, K); },
-                  [&](Value value, Value buffer, Value offset, Type type,
-                      bool widen) {
-                    b.create<intentdsl::wefthost::HostPanelYieldOp>(
-                        loc, TypeRange{}, ValueRange{value, buffer, offset},
-                        ArrayRef<NamedAttribute>{
-                            b.getNamedAttr("dst_type", TypeAttr::get(type)),
-                            b.getNamedAttr("widen_bf16",
-                                           b.getBoolAttr(widen))});
-                  });
-            } else if (pk == "widen-window-lhs") {
-              auto outSh = argShape(slotOf(dstArg));
-              int64_t H = std::max<int64_t>(1, outSh[2]);
-              int64_t chunks = std::max<int64_t>(1, outSh[1]);
-              auto st = argStrides(opSlots[0]);
-              Value gIf = host.cmp(arith::CmpIPredicate::sgt, G_v, c1);
-              Block *gBb = host.distributedLoop(z0, G_v, c1, false, false,
-                                                 "static", 0, false, workersVal, gIf);
-              host.enter(gBb);
-              Value gIv = gBb->getArgument(0);
-              Value batchV =
-                  host.div(host.div(gIv, host.index(H)), host.index(chunks));
-              Value chunkV =
-                  host.rem(host.div(gIv, host.index(H)), host.index(chunks));
-              Value headV = host.rem(gIv, host.index(H));
-              Block *mBb = host.loop(z0, M_v, c1);
-              host.enter(mBb);
-              Value mIv = mBb->getArgument(0);
-              Block *kBb = host.loop(z0, K_v, c1);
-              host.enter(kBb);
-              Value kIv = kBb->getArgument(0);
-              Value dstIdx = host.add(
-                  host.mul(host.add(host.mul(gIv, M_v), mIv), K_v), kIv);
-              Value srcIdx = host.add(
-                  host.add(
-                      host.add(host.mul(batchV, host.index(st[0])),
-                               host.mul(host.add(host.mul(chunkV, K_v), kIv),
-                                        host.index(st[1]))),
-                      host.mul(headV, host.index(st[2]))),
-                  host.mul(mIv, host.index(st[3])));
-              panel.widenInput(dstIdx, hostArgs[opSlots[0]], srcIdx);
-            } else if (intentdsl::cpu::hasPanelLoop(pk)) {
+            if (auto hostRegion = cast<intentdsl::cpu::PreparePanels>(pop).getHostRegion()) {
+              SmallVector<Value> sources;
+              for (int64_t slot : opSlots)
+                sources.push_back(hostArgs[slot]);
+              return intentdsl::cpu::inlinePanelLoop(
+                  b, *pop, sources, dstBuf,
+                  {z0, c1, M_v, N_v, K_v, nr_v, nc_v, G_v, workersVal}, *hostRegion);
+            }
+            if (intentdsl::cpu::hasPanelLoop(pk)) {
               if (failed(panel.pack(
                       [&](llvm::function_ref<Value()> count, bool,
                           bool separateTeam) {

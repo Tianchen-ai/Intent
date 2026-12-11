@@ -60,6 +60,19 @@ struct MatrixPackingTarget {
         op.getWorkspaceSlotAttr(), op.getPlacementAttr(), op.getElementBytesAttr(),
         op.getElementsAttr(), op.getCleanupSlotsAttr());
   }
+  static void replaceMapStore(ConversionPatternRewriter &rw,
+                               intentdsl::cpu::PanelMapStore op,
+                               intentdsl::cpu::PanelMapStore::Adaptor args) {
+    rw.replaceOpWithNewOp<HostPanelYieldOp>(
+        op, args.getValue(), args.getDestination(), args.getOffset(),
+        op.getElementTypeAttr(), op.getWidenBf16Attr());
+  }
+  static void replaceScratch(ConversionPatternRewriter &rw,
+                             intentdsl::cpu::PanelScratch op, Value count) {
+    rw.replaceOpWithNewOp<HostStackBufferOp>(
+        op, op.getType(), count, TypeAttr::get(rw.getF32Type()),
+        rw.getI64IntegerAttr(64), op.getStaticCountAttr());
+  }
   static void replaceRelease(ConversionPatternRewriter &rw,
                              intentdsl::cpu::ReleaseBuffer op, Value ptr) {
     rw.replaceOpWithNewOp<HostFreeOp>(op, ptr, op.getWorkspaceSlotAttr(), UnitAttr{});

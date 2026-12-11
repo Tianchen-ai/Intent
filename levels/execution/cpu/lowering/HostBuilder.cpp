@@ -191,6 +191,12 @@ void HostBuilder::span(StringRef opKind, ValueRange args, int64_t eb,
 void HostBuilder::element(StringRef opKind, Value dstPtr, Value dstIdx,
                           Type dstTy, Value srcPtr, Value srcIdx, Type srcTy,
                           int64_t eb) {
+  if (dialect.empty()) {
+    b.create<PanelElement>(loc, ValueRange{dstPtr, dstIdx, srcPtr, srcIdx},
+                            b.getStringAttr(opKind), b.getI64IntegerAttr(eb),
+                            TypeAttr::get(dstTy), TypeAttr::get(srcTy));
+    return;
+  }
   op("host_elem_op", {dstPtr, dstIdx, srcPtr, srcIdx}, {},
      {b.getNamedAttr("op", b.getStringAttr(opKind)),
       b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb)),

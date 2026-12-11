@@ -615,6 +615,133 @@ void materializePanelPreparations(func::FuncOp fn, bool zeroTailSpan) {
   }
 }
 
+void materializeWindowPreparations(func::FuncOp fn, bool standaloneTeam) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return;
+  auto domain = cast<MatrixDomain>(task->getRegion(0).front().front());
+  auto dst = cast<BlockArgument>(domain.getOutput());
+  auto outputShape = fn.getArgAttrOfType<DenseI64ArrayAttr>(dst.getArgNumber(),
+                                                            "cpu.shape");
+  auto extents = domain->getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  auto tile = domain->getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+  int64_t k = extents[2], g = extents[3];
+  for (auto prep : llvm::make_early_inc_range(fn.getOps<PreparePanels>())) {
+    auto kind = prep.getKind();
+    bool mapRight = kind.starts_with("map-window-rhs-");
+    if ((!mapRight && kind != "widen-window-lhs") || prep.getHostRegionAttr())
+      continue;
+    OpBuilder b(prep);
+    Location loc = prep.getLoc();
+    unsigned region = prep.getNumRegions();
+    auto prepared = b.create<PreparePanels>(
+        loc, prep->getResultTypes(), prep->getOperands(), prep->getAttrs(),
+        region + 1);
+    for (auto [from, to] : llvm::zip(prep.getMap(), prepared.getMap()))
+      to.takeBody(from);
+    auto next = std::next(prep->getIterator());
+    bool more = llvm::any_of(llvm::make_range(next, fn.front().end()),
+                            [](Operation &op) { return isa<PreparePanels>(op); });
+    prep.getCompletion().replaceAllUsesWith(prepared.getCompletion());
+    prep.erase();
+    prepared.setHostRegionAttr(b.getI64IntegerAttr(region));
+    Block &body = prepared->getRegion(region).emplaceBlock();
+    auto arg = [&] { return body.addArgument(b.getIndexType(), loc); };
+    Value zero = arg(), one = arg(), rows = arg(), columns = arg(), depth = arg();
+    Value tileColumns = arg(), columnTiles = arg(), groups = arg(), workers = arg();
+    b.setInsertionPointToStart(&body);
+    auto endOp = b.create<end>(loc);
+    b.setInsertionPoint(endOp);
+    HostBuilder host(b, loc);
+    PanelHost panel{host, b, *prepared, fn.getArguments(),
+                    prepared->getOperands().back(), zero, one, rows, columns,
+                    depth, tileColumns, columnTiles, k, tile[1]};
+    if (mapRight) {
+      Value predicate;
+      if (standaloneTeam)
+        predicate = g > 1 ? host.cmp(arith::CmpIPredicate::sgt, workers, one)
+                          : b.create<arith::ConstantIntOp>(loc, 0, 1).getResult();
+      Block *team = host.distributedLoop(
+          zero, groups, one, false, false, "static", 0, false,
+          standaloneTeam ? workers : Value{}, predicate);
+      panel.mappedWindow(
+          team, outputShape,
+          [&](Value lo, Value hi, Value step) {
+            return host.distributedLoop(lo, hi, step, false, true);
+          },
+          [&]() -> Value {
+            return b.create<PanelScratch>(loc, b.getIndexType(), depth,
+                  standaloneTeam ? b.getI64IntegerAttr(k) : IntegerAttr{});
+          },
+          [&](Value value, Value buffer, Value offset, Type type, bool widen) {
+            b.create<PanelMapStore>(loc, value, buffer, offset, TypeAttr::get(type),
+                                    b.getBoolAttr(widen));
+          });
+      continue;
+    }
+
+    Value source = prepared->getOperand(0);
+    auto sourceSlot = cast<BlockArgument>(source).getArgNumber();
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(sourceSlot, "cpu.strides");
+    int64_t heads = std::max<int64_t>(1, outputShape[2]);
+    int64_t chunks = std::max<int64_t>(1, outputShape[1]);
+    Value group, depthBegin = zero, depthEnd = depth;
+    if (standaloneTeam) {
+      Value predicate = host.cmp(arith::CmpIPredicate::sgt, groups, one);
+      Block *loop = host.distributedLoop(zero, groups, one, false, false, "static",
+                                         0, false, workers, predicate);
+      host.enter(loop);
+      group = loop->getArgument(0);
+    } else {
+      int64_t kTiles = (k + 7) / 8;
+      Block *loop = host.distributedLoop(zero, host.index(g * kTiles), one, more);
+      host.enter(loop);
+      Value tile = loop->getArgument(0);
+      group = kTiles ? host.div(tile, host.index(kTiles)) : zero;
+      depthBegin = kTiles ? host.mul(host.rem(tile, host.index(kTiles)), host.index(8))
+                         : zero;
+      depthEnd = host.min(host.add(depthBegin, host.index(8)), depth);
+    }
+    Value batch = host.div(host.div(group, host.index(heads)), host.index(chunks));
+    Value chunk = host.rem(host.div(group, host.index(heads)), host.index(chunks));
+    Value head = host.rem(group, host.index(heads));
+    if (standaloneTeam) {
+      Block *rowLoop = host.loop(zero, rows, one);
+      host.enter(rowLoop);
+      Value row = rowLoop->getArgument(0);
+      Block *kLoop = host.loop(zero, depth, one);
+      host.enter(kLoop);
+      Value i = kLoop->getArgument(0);
+      Value dstIndex = host.add(host.mul(host.add(host.mul(group, rows), row), depth), i);
+      Value srcIndex = host.add(
+          host.add(host.add(host.mul(batch, host.index(strides[0])),
+                            host.mul(host.add(host.mul(chunk, depth), i),
+                                     host.index(strides[1]))),
+                   host.mul(head, host.index(strides[2]))),
+          host.mul(row, host.index(strides[3])));
+      panel.widenInput(dstIndex, source, srcIndex);
+      continue;
+    }
+    Block *rowTiles = host.loop(zero, rows, host.index(8));
+    host.enter(rowTiles);
+    Value rowBegin = rowTiles->getArgument(0);
+    Value rowEnd = host.min(host.add(rowBegin, host.index(8)), rows);
+    Block *kLoop = host.loop(depthBegin, depthEnd, one);
+    host.enter(kLoop);
+    Value i = kLoop->getArgument(0);
+    Value srcIndex = host.add(
+        host.add(host.mul(batch, host.index(strides[0])),
+                 host.mul(host.add(host.mul(chunk, depth), i), host.index(strides[1]))),
+        host.mul(head, host.index(strides[2])));
+    Value srcRow = host.address(panel.inputStorage(), true, source, srcIndex);
+    Block *rowLoop = host.distributedLoop(rowBegin, rowEnd, one, false, true);
+    host.enter(rowLoop);
+    Value row = rowLoop->getArgument(0);
+    Value dstIndex = host.add(host.mul(host.add(host.mul(group, rows), row), depth), i);
+    panel.widenInput(dstIndex, srcRow, host.mul(row, host.index(strides[3])));
+  }
+}
+
 LogicalResult inlinePanelLoop(OpBuilder &b, Operation &prep, ValueRange sources,
                               Value dest, ValueRange indices, unsigned regionId) {
   if (prep.getNumRegions() <= regionId ||
@@ -634,7 +761,8 @@ LogicalResult inlinePanelLoop(OpBuilder &b, Operation &prep, ValueRange sources,
   for (auto &op : body.without_terminator()) {
     auto *copy = b.clone(op, map);
     copy->walk([&](Operation *nested) {
-      if (isa<scf::ForOp, scf::IfOp>(nested))
+      if (isa<scf::ForOp, scf::IfOp>(nested) &&
+          !nested->hasAttr("cpu.host_worksharing"))
         nested->setAttr("cpu.host_packing", b.getUnitAttr());
       // Earlier CPU checkpoints represented addresses with a memref carrier.
       if (auto addr = dyn_cast<PanelAddress>(nested))

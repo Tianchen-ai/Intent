@@ -81,6 +81,28 @@ struct PackingLoad : mlir::OpConversionPattern<PanelLoadScalar> {
 };
 
 template <typename Target>
+struct PackingMapStore : mlir::OpConversionPattern<PanelMapStore> {
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      PanelMapStore op, OpAdaptor args,
+      mlir::ConversionPatternRewriter &rw) const override {
+    Target::replaceMapStore(rw, op, args);
+    return mlir::success();
+  }
+};
+
+template <typename Target>
+struct PackingScratch : mlir::OpConversionPattern<PanelScratch> {
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      PanelScratch op, OpAdaptor args,
+      mlir::ConversionPatternRewriter &rw) const override {
+    Target::replaceScratch(rw, op, args.getCount());
+    return mlir::success();
+  }
+};
+
+template <typename Target>
 struct PackingSpan : mlir::OpConversionPattern<PanelSpan> {
   using OpConversionPattern::OpConversionPattern;
   mlir::LogicalResult matchAndRewrite(
@@ -233,6 +255,8 @@ void registerHostPacking(compilerinfra::Unit &unit, compilerinfra::DialectGate &
                          llvm::StringRef boundary) {
   gate.illegalOps.insert(PanelAddress::getOperationName().str());
   gate.illegalOps.insert(PanelLoadScalar::getOperationName().str());
+  gate.illegalOps.insert(PanelMapStore::getOperationName().str());
+  gate.illegalOps.insert(PanelScratch::getOperationName().str());
   gate.illegalOps.insert(PanelRow::getOperationName().str());
   gate.illegalOps.insert(PanelSpan::getOperationName().str());
   gate.illegalOps.insert(PanelElement::getOperationName().str());
@@ -245,7 +269,8 @@ void registerHostPacking(compilerinfra::Unit &unit, compilerinfra::DialectGate &
     patterns.add<detail::PackingLoop<Target>, detail::PackingGuard<Target>>(
         *types, patterns.getContext(), mlir::PatternBenefit(2));
     patterns.add<detail::PackingAddress<Target>, detail::PackingLoad<Target>,
-                 detail::PackingSpan<Target>,
+                 detail::PackingSpan<Target>, detail::PackingMapStore<Target>,
+                 detail::PackingScratch<Target>,
                  detail::PackingElement<Target>, detail::PackingPanelRow>(
         *types, patterns.getContext());
   };

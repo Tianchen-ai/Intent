@@ -228,6 +228,7 @@ struct ScheduleVectorLoops
       intentdsl::cpu::schedulePanelMaps(fn);
       intentdsl::cpu::materializeRegisterTile(fn);
       intentdsl::cpu::materializePanelPreparations(fn, zeroTailSpan);
+      intentdsl::cpu::materializeWindowPreparations(fn, blockedViews);
       if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, blockedViews))) {
         signalPassFailure();
         return;

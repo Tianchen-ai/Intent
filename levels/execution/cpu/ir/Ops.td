@@ -81,7 +81,8 @@ def Cpu_AllocBuffer : Inst<"alloc_buffer"> {
   let results = (outs AnyTypeOf<[AnyMemRef, Index]>:$buffer);
 }
 def Cpu_PreparePanels : Inst<"prepare_panels"> {
-  let arguments=(ins Variadic<AnyMemRef>:$operands, StrAttr:$kind);
+  let arguments=(ins Variadic<AnyMemRef>:$operands, StrAttr:$kind,
+                     OptionalAttr<I64Attr>:$host_region);
   let results=(outs Index:$completion);
   let regions=(region VariadicRegion<AnyRegion>:$map);
 }
@@ -147,6 +148,14 @@ def Cpu_PanelSpan : Inst<"panel_span"> {
 def Cpu_PanelLoadScalar : Inst<"panel_load_scalar"> {
   let arguments = (ins AnyType:$base, Index:$offset, TypeAttr:$elem_type);
   let results = (outs AnyType:$value);
+}
+def Cpu_PanelMapStore : Inst<"panel_map_store"> {
+  let arguments = (ins AnyType:$value, AnyType:$destination, Index:$offset,
+                       TypeAttr:$element_type, BoolAttr:$widen_bf16);
+}
+def Cpu_PanelScratch : Inst<"panel_scratch"> {
+  let arguments = (ins Index:$count, OptionalAttr<I64Attr>:$static_count);
+  let results = (outs Index:$pointer);
 }
 def Cpu_PanelRow : Inst<"panel_row", [Pure]> {
   let summary = "Input row of a live or sanitized route-table entry";
