@@ -225,6 +225,18 @@ struct LowerPanelSlice : OpConversionPattern<intentdsl::cpu::PanelSlice> {
     return success();
   }
 };
+
+struct LowerPanelAssume : OpConversionPattern<intentdsl::cpu::PanelAssume> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelAssume op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    Value condition = rw.create<TaskCompareOp>(
+        op.getLoc(), rw.getI1Type(), args.getValue(), args.getBound(),
+        rw.getStringAttr(op.getUpper() ? "le" : "gt"));
+    rw.replaceOpWithNewOp<TaskAssumeOp>(op, condition);
+    return success();
+  }
+};
 struct LowerPanelContract : OpConversionPattern<intentdsl::cpu::PanelContract> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(intentdsl::cpu::PanelContract op,
@@ -289,6 +301,7 @@ void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
   gate.illegalOps.insert(intentdsl::cpu::PanelMultiply::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelWrite::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelSlice::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::PanelAssume::getOperationName().str());
   PatternContribution pattern;
   pattern.name = "register-tile";
   pattern.at = "weft@realized";
@@ -296,7 +309,8 @@ void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const TargetProfile &) {
     patterns.add<LowerPanelRead, LowerPanelSplat, LowerPanelScale,
-                 LowerPanelMultiply, LowerPanelWrite, LowerPanelSlice, LowerPanelConstant>(
+                 LowerPanelMultiply, LowerPanelWrite, LowerPanelSlice,
+                 LowerPanelAssume, LowerPanelConstant>(
         *types, patterns.getContext());
   };
   pattern.dynamicOps = {{arith::ConstantOp::getOperationName().str(),
@@ -372,7 +386,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   using intentdsl::cpu::MatrixEngine;
   auto engine = intentdsl::cpu::matrixEngine(domain);
   bool usesBrgemm = engine == MatrixEngine::Brgemm;
-  int64_t mr = tile[0], nr = tile[1];
 
   if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, true)) ||
       failed(intentdsl::cpu::materializeMatrixPanelEngines(fn, true)))
@@ -451,25 +464,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   b.create<intentdsl::wefthost::EndOp>(loc);
 
   b.setInsertionPointToEnd(&tkBb);
-  auto index = [&](int64_t n) -> Value {
-    return b.create<TaskConstOp>(loc, b.getIndexType(), b.getIndexAttr(n));
-  };
-  Type i1Ty = b.getI1Type();
-  auto emitDimAssume = [&](Value sym, StringRef pred, int64_t boundVal) {
-    Value cst = index(boundVal);
-    Value cond =
-        b.create<TaskCompareOp>(loc, i1Ty, sym, cst, b.getStringAttr(pred));
-    b.create<TaskAssumeOp>(loc, cond);
-  };
-  if (mr > 0) {
-    emitDimAssume(symR, "gt", 0);
-    emitDimAssume(symR, "le", mr);
-  }
-  if (nr > 0) {
-    emitDimAssume(symC, "gt", 0);
-    emitDimAssume(symC, "le", nr);
-  }
-
   viewArgs.append({symR, symC});
   intentdsl::cpu::bindMatrixPanelEngine(b, task, viewArgs, lowerPanelCarrier);
   b.create<intentdsl::wefthost::EndOp>(loc);

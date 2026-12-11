@@ -85,7 +85,6 @@ void addPanelRules(TerminalPrinter &p) {
         } else if (at == PrintPoint::BeginBlock) {
           c.indent++;
         } else if (at == PrintPoint::EndBlock) {
-          c.line("return Int32(0)");
           c.indent--;
         }
         return llvm::Error::success();

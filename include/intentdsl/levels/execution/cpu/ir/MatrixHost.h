@@ -30,6 +30,9 @@ mlir::LogicalResult materializeMatrixPanelViews(mlir::func::FuncOp,
                                                bool blockedViews);
 mlir::LogicalResult materializeMatrixPanelEngines(mlir::func::FuncOp,
                                                    bool valuePanels);
+void buildPointerPanel(mlir::OpBuilder &, mlir::func::FuncOp,
+                       mlir::Operation &domain, mlir::Block &taskBody,
+                       mlir::Block &body);
 llvm::SmallVector<mlir::Value> bindMatrixPanelEngine(mlir::OpBuilder &,
                                                     mlir::Operation *task,
                                                     mlir::ValueRange args,

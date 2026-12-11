@@ -347,6 +347,22 @@ LogicalResult materializeMatrixPanelViews(func::FuncOp fn, bool blockedViews) {
 }
 
 namespace {
+void assumePanelShape(OpBuilder &b, Location loc, Operation &domain,
+                      Value rows, Value columns) {
+  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+  std::array<Value, 2> dimensions{rows, columns};
+  for (auto [value, bound] : llvm::zip_equal(
+           dimensions, tile.asArrayRef().take_front(2))) {
+    if (bound <= 0)
+      continue;
+    for (int64_t limit : {int64_t(0), bound}) {
+      auto constant = b.create<arith::ConstantIndexOp>(loc, limit);
+      constant->setAttr("cpu.register_tile", b.getUnitAttr());
+      b.create<PanelAssume>(loc, value, constant, limit != 0);
+    }
+  }
+}
+
 void materializeSoftwarePanel(OpBuilder &b, Location loc, Block &body,
                               MutableArrayRef<PanelView> views, Operation &domain) {
   SmallVector<Value> panels;
@@ -354,6 +370,7 @@ void materializeSoftwarePanel(OpBuilder &b, Location loc, Block &body,
     panels.push_back(body.addArgument(view.getView().getType(), loc));
   Value rows = body.addArgument(b.getIndexType(), loc);
   Value columns = body.addArgument(b.getIndexType(), loc);
+  assumePanelShape(b, loc, domain, rows, columns);
   auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
   auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
   int64_t depth = extents[2];
@@ -474,9 +491,6 @@ LogicalResult materializeMatrixPanelEngines(func::FuncOp fn, bool valuePanels) {
   if (brgemm && !brgemmType)
     return domain.emitError("BRGeMM requires a bound element type");
   auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
-  if (!valuePanels && !brgemm)
-    return success();
-
   Operation &dot = calculation(domain);
   bool valueProduct = valuePanels && extents[2] && domain.hasAttr("cpu.tile_product");
   auto registerTile = dyn_cast<RegisterTile>(domain.getNextNode());
@@ -502,15 +516,7 @@ LogicalResult materializeMatrixPanelEngines(func::FuncOp fn, bool valuePanels) {
   Block &body = panel.getBody().emplaceBlock();
   b.setInsertionPointToStart(&body);
   if (!valuePanels) {
-    SmallVector<Value, 5> arguments;
-    for (unsigned i = 0; i < 5; ++i)
-      arguments.push_back(body.addArgument(b.getIndexType(), loc));
-    auto result = b.create<PanelBrgemm>(
-        loc, b.getI32Type(), arguments[0], arguments[1], arguments[2],
-        arguments[3], arguments[4], TypeAttr::get(brgemmType),
-        implementationRef, b.getBoolAttr(vendorFtz));
-    b.create<CheckPanelStatus>(loc, result.getStatus());
-    b.create<BoundPanelYield>(loc, ValueRange{});
+    buildPointerPanel(b, fn, domain, taskBody, body);
     return success();
   }
 
@@ -526,8 +532,9 @@ LogicalResult materializeMatrixPanelEngines(func::FuncOp fn, bool valuePanels) {
   SmallVector<Value> parameters;
   for (PanelView view : views)
     parameters.push_back(body.addArgument(view.getView().getType(), loc));
-  body.addArgument(b.getIndexType(), loc);
-  body.addArgument(b.getIndexType(), loc);
+  Value rowsParam = body.addArgument(b.getIndexType(), loc);
+  Value columnsParam = body.addArgument(b.getIndexType(), loc);
+  assumePanelShape(b, loc, domain, rowsParam, columnsParam);
   MatrixEpilogue epilogue(domain);
   auto epilogueValue = [&](Value accumulator, auto carrier) {
     return epilogue.apply(

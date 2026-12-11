@@ -37,7 +37,6 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       } else {
         IRRewriter rewriter(&getContext());
         bindNaturalExp(fn.front().front(), rewriter);
-        intentdsl::cpu::narrowMaterializedAddresses(getOperation());
       }
       return;
     }
