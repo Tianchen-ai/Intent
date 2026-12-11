@@ -9,6 +9,7 @@
 #include "Dialect.cpp.inc"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
+#include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -36,6 +37,23 @@ mlir::LogicalResult intentdsl::cpu::PanelView::verify() {
   for (size_t i = 0; i < origin.size(); i += 2)
     if (origin[i] < 0 || origin[i] > static_cast<int64_t>(PanelCoord::Head))
       return emitOpError("unknown panel coordinate");
+  return mlir::success();
+}
+
+mlir::LogicalResult intentdsl::cpu::MatrixExecutable::verify() {
+  auto fn = (*this)->getParentOfType<mlir::func::FuncOp>();
+  if (!fn || getExtents().size() != 4 || getTile().size() != 4 ||
+      getEngine() > static_cast<uint32_t>(MatrixEngine::Bf16Dot))
+    return emitOpError("expects a function and a bound matrix engine and geometry");
+  if (!getSlots().hasOneBlock() || !getPanel().hasOneBlock() ||
+      !getHost().hasOneBlock() ||
+      !llvm::hasSingleElement(llvm::make_filter_range(
+          getSlots().front().getOps<PanelView>(), [](PanelView view) {
+            return view.getWrites();
+          })))
+    return emitOpError("expects slot, panel and host blocks with one writable slot");
+  if (getHost().front().getNumArguments() != fn.getNumArguments() + 1)
+    return emitOpError("expects one host binding per function argument and worker count");
   return mlir::success();
 }
 

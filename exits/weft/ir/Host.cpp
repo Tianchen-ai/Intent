@@ -6,12 +6,15 @@
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
+#include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
+#include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
@@ -340,9 +343,8 @@ void intentdsl::wefthost::WeftHostDialect::printType(
 }
 
 namespace CI_UNIT_NAMESPACE {
-LogicalResult lowerWeftMatrix(func::FuncOp, const RecordFields &);
-bool hasWeftMatrixProgram(ModuleOp);
-LogicalResult verifyWeftMatrix(ModuleOp, const compilerinfra::TargetProfile &,
+LogicalResult verifyWeftMatrix(intentdsl::wefthost::MatrixProgramOp,
+                               const compilerinfra::TargetProfile &,
                                bool);
 void publishWeftMatrixABI(OpPassManager &);
 
@@ -363,14 +365,17 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
       : phase(p.str()), facts(f), record(r), profile(target) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<intentdsl::wefthost::WeftHostDialect, arith::ArithDialect,
-                    math::MathDialect>();
+                    intentdsl::cpu::CpuDialect, math::MathDialect,
+                    scf::SCFDialect>();
   }
 
   void runOnOperation() final {
     ModuleOp m = getOperation();
-    if (hasWeftMatrixProgram(m) || hasWeftOwnerProgram(m))
-      return;
     auto f = *m.getOps<func::FuncOp>().begin();
+    if (!f.empty() && !f.front().empty() &&
+        isa<intentdsl::wefthost::MatrixProgramOp,
+            intentdsl::wefthost::OwnerProgramOp>(f.front().front()))
+      return;
     if (phase == "legal") {
       if (intentdsl::cpu::ownerTask(f) &&
           failed(bindWeftMemberStores(f.front().front(), record.grouped, true)))
@@ -382,9 +387,7 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
 
     if (intentdsl::cpu::matrixTask(f)) {
       auto *machine = profile.services.get<intentdsl::cpu::MatrixMachine>();
-      intentdsl::cpu::materializePanelPreparations(
-          f, machine && machine->useStreamTailSpan);
-      if (failed(lowerWeftMatrix(f, record))) {
+      if (failed(intentdsl::cpu::bindMatrixExecutable(f, machine))) {
         signalPassFailure();
         return;
       }
@@ -437,10 +440,12 @@ void publishWeftABI(OpPassManager &pm) {
 LogicalResult verifyHost(ModuleOp m, const compilerinfra::TargetProfile &p,
                          StringRef phase) {
   bool callable = (phase == "callable");
-  if (hasWeftMatrixProgram(m)) {
+  auto fn = *m.getOps<func::FuncOp>().begin();
+  auto programs = fn.getOps<intentdsl::wefthost::MatrixProgramOp>();
+  if (!programs.empty()) {
     if (phase == "legal")
       return m.emitError("unexpected weft_host.matrix_program at weft@legal");
-    return verifyWeftMatrix(m, p, callable);
+    return verifyWeftMatrix(*programs.begin(), p, callable);
   }
   if (hasWeftOwnerProgram(m)) {
     if (phase == "legal")
@@ -452,7 +457,6 @@ LogicalResult verifyHost(ModuleOp m, const compilerinfra::TargetProfile &p,
 
   if (failed(intentdsl::cpu::verifyTask(m, p, "private-values")))
     return failure();
-  auto fn = *m.getOps<func::FuncOp>().begin();
   if (intentdsl::cpu::ownerTask(fn)) {
     if (failed(bindWeftMemberStores(fn.front().front(),
                                     p.services.get<RecordFields>()->grouped,

@@ -781,6 +781,10 @@ def test_gemm_nt_tls_panel_streaming_and_weft_assume_bounds():
 
         with base.derive({"exits": {"weft": {"options": opts}}}) as cc_w:
             w_ir = cc_w.compile(root, exit="weft", through="weft@realized", text=True).decode()
+            emitted = cc_w.compile(root, exit="weft")
+            for stage in ("cpu@buffers", "cpu@vectorized"):
+                checkpoint = cc_w.compile(root, exit="weft", through=stage, text=True)
+                assert cc_w.compile(checkpoint, exit="weft", after=stage) == emitted
             assert 'placement = "tls"' in w_ir and 'placement = "heap"' not in w_ir
             assert '"weft_host.host_alloc"(%c262144)' in w_ir and '"weft_host.host_alloc"(%c24768)' in w_ir
             assert "ws_slot = 0 : i64" in w_ir and "ws_slot = 1 : i64" in w_ir

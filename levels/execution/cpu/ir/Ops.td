@@ -276,10 +276,10 @@ def Cpu_PanelMultiply : Inst<"panel_multiply", [Pure, AllTypesMatch<["lhs", "res
 def Cpu_PanelWrite : Inst<"panel_write"> {
   let arguments = (ins AnyType:$view, AnyType:$value, Variadic<Index>:$coordinates);
 }
-def Cpu_PanelSliceEncoding : AttrDef<Cpu_Dialect, "PanelSliceEncoding"> {
-  let mnemonic = "panel_slice";
-  let parameters = (ins "::mlir::DenseI64ArrayAttr":$axes);
-  let assemblyFormat = "`<` $axes `>`";
+def Cpu_PanelEncoding : AttrDef<Cpu_Dialect, "PanelEncoding"> {
+  let mnemonic = "panel_encoding";
+  let parameters = (ins "::mlir::DenseI64ArrayAttr":$axes, "bool":$slice);
+  let assemblyFormat = "`<` struct(params) `>`";
 }
 def Cpu_PanelSlice : Inst<"panel_slice", [Pure]> {
   let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates);
@@ -386,6 +386,19 @@ def Cpu_BoundPanel : Inst<"bound_panel", [SingleBlock, IsolatedFromAbove]> {
 }
 def Cpu_BoundPanelYield : Inst<"bound_panel_yield", [Pure, Terminator]> {
   let arguments = (ins Variadic<AnyType>:$results);
+}
+def Cpu_MatrixExecutable : Inst<"matrix_executable", [SingleBlock]> {
+  let arguments = (ins DenseI64ArrayAttr:$extents, DenseI64ArrayAttr:$tile,
+                       FlatSymbolRefAttr:$implementation, I32Attr:$engine,
+                       StrAttr:$denormal_mode, BoolAttr:$split_reduction,
+                       BoolAttr:$rounds_bf16, BoolAttr:$uses_bf16_math,
+                       BoolAttr:$uses_f16_math, BoolAttr:$uses_mx8_math,
+                       BoolAttr:$uses_u16_pack_transpose,
+                       OptionalAttr<UnitAttr>:$uses_minimumf,
+                       OptionalAttr<ArrayAttr>:$quant_formats);
+  let regions = (region SizedRegion<1>:$slots, SizedRegion<1>:$panel,
+                       SizedRegion<1>:$host);
+  let hasVerifier = 1;
 }
 def Cpu_PanelInvoke : Inst<"panel_invoke"> {
   let arguments = (ins Variadic<AnyType>:$arguments, I64Attr:$arity,

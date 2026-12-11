@@ -26,6 +26,13 @@ struct OriginTerm {
 };
 enum class PanelStorage { Argument, Left, Right, Members, PrivateOutput };
 class PanelView;
+class MatrixExecutable;
+struct MatrixMachine;
+mlir::LogicalResult materializeMatrixSchedule(mlir::func::FuncOp,
+                                               const MatrixMachine *);
+mlir::LogicalResult bindMatrixExecutable(mlir::func::FuncOp,
+                                           const MatrixMachine *);
+void addMatrixHostRequirements(mlir::OperationState &, MatrixExecutable);
 mlir::LogicalResult materializeMatrixPanelViews(mlir::func::FuncOp,
                                                bool blockedViews);
 mlir::LogicalResult materializeMatrixPanelEngines(mlir::func::FuncOp,
@@ -33,10 +40,8 @@ mlir::LogicalResult materializeMatrixPanelEngines(mlir::func::FuncOp,
 void buildPointerPanel(mlir::OpBuilder &, mlir::func::FuncOp,
                        mlir::Operation &domain, mlir::Block &taskBody,
                        mlir::Block &body);
-llvm::SmallVector<mlir::Value> bindMatrixPanelEngine(mlir::OpBuilder &,
-                                                    mlir::Operation *task,
-                                                    mlir::ValueRange args,
-    llvm::function_ref<mlir::Type(mlir::Type)> convertType = nullptr);
+void bindMatrixBody(mlir::OpBuilder &, mlir::Region &, mlir::ValueRange args,
+                    llvm::function_ref<mlir::Type(mlir::Type)> convertType = nullptr);
 void materializeHostThreadPartition(mlir::func::FuncOp, bool testColumnCount);
 enum class BrgemmSegment { WholeOrTail, First, Middle };
 void materializeBrgemmPlan(mlir::func::FuncOp);
@@ -50,8 +55,6 @@ void invokePanel(mlir::OpBuilder &, mlir::Location, mlir::ValueRange views,
                  mlir::Value externalAccumulator = {});
 mlir::LogicalResult materializeValuePanelHost(mlir::func::FuncOp);
 mlir::LogicalResult materializePointerPanelHost(mlir::func::FuncOp);
-void bindMatrixHost(mlir::OpBuilder &, mlir::Operation *task,
-                    mlir::ValueRange arguments, mlir::Value workers);
 struct MatrixJobCounts {
   int64_t rows, columns, jobs;
 };
@@ -133,10 +136,6 @@ struct MatrixBuffers {
   void releaseWorkspace(mlir::OpBuilder &, MatrixWorkspace &) const;
   void addHostRequirements(mlir::OperationState &, mlir::Operation &dot,
                            llvm::StringRef packing) const;
-  mlir::LogicalResult
-  prepare(mlir::OpBuilder &b, mlir::Block *team,
-          llvm::function_ref<mlir::LogicalResult(mlir::Operation *, bool)> emit)
-      const;
 };
 
 // A preparation operates on the bound program arguments and one scratch panel.

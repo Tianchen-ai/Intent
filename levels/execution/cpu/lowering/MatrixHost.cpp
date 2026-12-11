@@ -133,7 +133,8 @@ Type panelArgumentElement(func::FuncOp fn, Value source) {
 
 RankedTensorType panelCarrier(PanelView view, Type element) {
   return RankedTensorType::get(view.getView().getType().getShape(), element,
-                               view.getAxesAttr());
+                               PanelEncodingAttr::get(element.getContext(),
+                                                      view.getAxesAttr(), false));
 }
 
 SmallVector<OriginTerm> panelOriginTerms(PanelView view) {
@@ -397,7 +398,9 @@ void materializeSoftwarePanel(OpBuilder &b, Location loc, Block &body,
   bool columnAxis = views.back().getAxes().size() == 2;
   int64_t n = columnAxis ? views.back().getView().getType().getDimSize(1) : 1;
   auto rowCarrier = [&](Type element) {
-    return RankedTensorType::get({n}, element, b.getDenseI64ArrayAttr({2}));
+    return RankedTensorType::get(
+        {n}, element,
+        PanelEncodingAttr::get(b.getContext(), b.getDenseI64ArrayAttr({2}), false));
   };
   MatrixEpilogue epilogue(domain);
   auto write = [&](Value acc, Value row, Value column) {
@@ -561,8 +564,8 @@ LogicalResult materializeMatrixPanelEngines(func::FuncOp fn, bool valuePanels) {
     auto results = registerBody.getTerminator()->getOperands();
     size_t rows = results.size() / 2;
     int64_t columns = output.getExtents()[1];
-    auto sliceLayout = PanelSliceEncodingAttr::get(b.getContext(),
-                                                    b.getDenseI64ArrayAttr({2}));
+    auto sliceLayout = PanelEncodingAttr::get(b.getContext(),
+                                               b.getDenseI64ArrayAttr({2}), true);
     auto sliceType = RankedTensorType::get({columns}, output.getElementType(),
                                             sliceLayout);
     for (auto [row, acc] : llvm::zip_equal(results.take_front(rows),
@@ -604,11 +607,10 @@ LogicalResult materializeMatrixPanelEngines(func::FuncOp fn, bool valuePanels) {
   return success();
 }
 
-SmallVector<Value> bindMatrixPanelEngine(
-    OpBuilder &b, Operation *task, ValueRange arguments,
+void bindMatrixBody(
+    OpBuilder &b, Region &region, ValueRange arguments,
     llvm::function_ref<Type(Type)> convertType) {
-  auto panel = *task->getRegion(0).front().getOps<BoundPanel>().begin();
-  Block &body = panel.getBody().front();
+  Block &body = region.front();
   IRMapping mapping;
   for (auto [parameter, actual] : llvm::zip_equal(body.getArguments(), arguments))
     mapping.map(parameter, actual);
@@ -624,10 +626,76 @@ SmallVector<Value> bindMatrixPanelEngine(
               argument.setType(convertType(argument.getType()));
       });
   }
-  SmallVector<Value> outputs;
-  for (Value result : body.getTerminator()->getOperands())
-    outputs.push_back(mapping.lookup(result));
-  return outputs;
+}
+
+LogicalResult materializeMatrixSchedule(func::FuncOp fn, const MatrixMachine *matrix) {
+  if (!findMatrixTask(fn))
+    return success();
+  bool valuePanels = matrix && matrix->blockedPanelViews;
+  materializeRegisterTile(fn);
+  materializePanelPreparations(fn, matrix && matrix->useStreamTailSpan);
+  materializeHostPreparations(fn, valuePanels);
+  if (failed(materializeMatrixPanelViews(fn, valuePanels)) ||
+      failed(materializeMatrixPanelEngines(fn, valuePanels)))
+    return failure();
+  materializeHostThreadPartition(fn, matrix && matrix->testGridColumnCount);
+  materializeRoutedScatter(fn);
+  if (valuePanels)
+    return materializeValuePanelHost(fn);
+  materializeBrgemmPlan(fn);
+  return materializePointerPanelHost(fn);
+}
+
+LogicalResult bindMatrixExecutable(func::FuncOp fn, const MatrixMachine *matrix) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return fn.emitError("expected a CPU matrix task");
+  if (failed(materializeMatrixSchedule(fn, matrix)))
+    return failure();
+  Block &body = task->getRegion(0).front();
+  auto domain = cast<MatrixDomain>(body.front());
+  auto implementation = domain->getAttrOfType<StringAttr>("cpu.implementation");
+  if (!implementation)
+    return domain.emitError("missing bound CPU matrix implementation");
+  auto panel = *body.getOps<BoundPanel>().begin();
+  auto host = *body.getOps<HostSchedule>().begin();
+  Operation &dot = calculation(*domain);
+  auto packing = domain->getAttrOfType<StringAttr>("cpu.packing");
+  OpBuilder b(&fn.front().front());
+  Location loc = fn.getLoc();
+  OperationState state(loc, MatrixExecutable::getOperationName());
+  state.addAttribute("extents", domain->getAttr("cpu.extents"));
+  state.addAttribute("tile", domain->getAttr("cpu.output_tile"));
+  state.addAttribute("implementation", FlatSymbolRefAttr::get(implementation));
+  state.addAttribute("engine", b.getI32IntegerAttr(static_cast<int32_t>(matrixEngine(*domain))));
+  state.addAttribute("denormal_mode", b.getStringAttr(kir::getDenormalFpMath(&dot)));
+  state.addAttribute("split_reduction", b.getBoolAttr(domain->hasAttr("cpu.k_block")));
+  state.addAttribute("rounds_bf16", b.getBoolAttr(MatrixEpilogue(*domain).roundsBf16()));
+  MatrixBuffers(fn).addHostRequirements(state, dot,
+                                         packing ? packing.getValue() : StringRef{});
+  Block &slots = state.addRegion()->emplaceBlock();
+  state.addRegion()->takeBody(panel.getBody());
+  state.addRegion()->takeBody(host.getBody());
+  auto executable = cast<MatrixExecutable>(b.create(state));
+  b.setInsertionPointToStart(&slots);
+  for (auto view : body.getOps<PanelView>())
+    b.clone(*view);
+  b.create<end>(loc);
+
+  SmallVector<Operation *> old;
+  for (Operation &op : fn.front())
+    if (&op != executable.getOperation() && !isa<func::ReturnOp>(op))
+      old.push_back(&op);
+  for (Operation *op : llvm::reverse(old))
+    op->erase();
+  return success();
+}
+
+void addMatrixHostRequirements(OperationState &state, MatrixExecutable executable) {
+  for (StringRef name : {"uses_bf16_math", "uses_f16_math", "uses_mx8_math",
+                         "uses_u16_pack_transpose", "uses_minimumf", "quant_formats"})
+    if (Attribute attr = executable->getAttr(name))
+      state.addAttribute(name, attr);
 }
 
 void materializeHostThreadPartition(func::FuncOp fn, bool testColumnCount) {
@@ -1260,17 +1328,6 @@ void MatrixBuffers::addHostRequirements(OperationState &hfnState,
     hfnState.addAttribute("quant_formats", b.getArrayAttr(quantFormatAttrs));
 }
 
-LogicalResult MatrixBuffers::prepare(
-    OpBuilder &b, Block *team,
-    llvm::function_ref<LogicalResult(Operation *, bool)> emit) const {
-  for (auto [i, prep] : llvm::enumerate(preparations)) {
-    OpBuilder::InsertionGuard save(b);
-    b.setInsertionPoint(team->getTerminator());
-    if (failed(emit(prep, i + 1 < preparations.size())))
-      return failure();
-  }
-  return success();
-}
 Value PanelHost::input(unsigned i) const {
   return arguments[cast<BlockArgument>(prep.getOperand(i)).getArgNumber()];
 }

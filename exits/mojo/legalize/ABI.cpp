@@ -12,14 +12,12 @@ using namespace compilerinfra;
 using namespace mlir;
 
 namespace CI_UNIT_NAMESPACE {
-bool hasMojoMatrixProgram(ModuleOp);
 bool hasMojoOrderedProgram(ModuleOp);
-llvm::Error describeMojoMatrixPackage(func::FuncOp,
-                                      intentdsl::rowmojo::MojoMatrixProgram,
-                                      llvm::raw_pwrite_stream &);
+llvm::Expected<std::string> panelPackageABI(intentdsl::rowmojo::MojoMatrixProgram);
 llvm::Error describeMojoOrderedPackage(func::FuncOp, Operation &,
                                        llvm::raw_pwrite_stream &);
-LogicalResult verifyMojoMatrix(ModuleOp, const TargetProfile &, bool callable);
+LogicalResult verifyMojoMatrix(intentdsl::rowmojo::MojoMatrixProgram,
+                               const TargetProfile &, bool callable);
 LogicalResult verifyMojoOrdered(ModuleOp, const TargetProfile &, bool callable);
 
 namespace {
@@ -65,11 +63,14 @@ struct Publish : PassWrapper<Publish, OperationPass<ModuleOp>> {
     llvm::SmallVector<char> metadata;
     llvm::raw_svector_ostream os(metadata);
     llvm::Error err = llvm::Error::success();
-    if (hasMojoMatrixProgram(module))
-      err = describeMojoMatrixPackage(
-          fn, cast<intentdsl::rowmojo::MojoMatrixProgram>(fn.front().front()),
-          os);
-    else if (hasMojoOrderedProgram(module))
+    auto panels = fn.getOps<intentdsl::rowmojo::MojoMatrixProgram>();
+    if (!panels.empty()) {
+      auto abi = panelPackageABI(*panels.begin());
+      if (abi)
+        os << *abi;
+      else
+        err = abi.takeError();
+    } else if (hasMojoOrderedProgram(module))
       err = describeMojoOrderedPackage(fn, fn.front().front(), os);
     else
       err = llvm::createStringError("missing realized Mojo terminal program");
@@ -97,8 +98,10 @@ LogicalResult verifyLoops(ModuleOp m, const TargetProfile &p, bool callable) {
         failed(verifyNaturalExp(program.getRegion(0))))
       return failure();
   }
-  if (hasMojoMatrixProgram(m))
-    return verifyMojoMatrix(m, p, callable);
+  auto fn = *m.getOps<func::FuncOp>().begin();
+  auto matrices = fn.getOps<intentdsl::rowmojo::MojoMatrixProgram>();
+  if (!matrices.empty())
+    return verifyMojoMatrix(*matrices.begin(), p, callable);
   if (hasMojoOrderedProgram(m))
     return verifyMojoOrdered(m, p, callable);
   return m.emitError("expected terminal Mojo matrix or ordered program");

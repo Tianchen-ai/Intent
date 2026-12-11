@@ -9,6 +9,7 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
@@ -218,42 +219,23 @@ struct ScheduleVectorLoops
     : PassWrapper<ScheduleVectorLoops, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ScheduleVectorLoops)
   explicit ScheduleVectorLoops(const intentdsl::cpu::MatrixMachine *matrix)
-      : zeroTailSpan(matrix && matrix->useStreamTailSpan),
-        blockedViews(matrix && matrix->blockedPanelViews),
-        testColumnCount(matrix && matrix->testGridColumnCount) {}
+      : matrix(matrix) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<intentdsl::cpu::CpuDialect, scf::SCFDialect,
+                    vector::VectorDialect>();
+  }
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       if (intentdsl::cpu::ownerTask(fn))
         intentdsl::cpu::lowerColumnPartition(fn);
       intentdsl::cpu::schedulePanelMaps(fn);
-      intentdsl::cpu::materializeRegisterTile(fn);
-      intentdsl::cpu::materializePanelPreparations(fn, zeroTailSpan);
-      intentdsl::cpu::materializeHostPreparations(fn, blockedViews);
-      if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, blockedViews))) {
-        signalPassFailure();
-        return;
-      }
-      if (failed(intentdsl::cpu::materializeMatrixPanelEngines(fn, blockedViews))) {
-        signalPassFailure();
-        return;
-      }
-      intentdsl::cpu::materializeHostThreadPartition(fn, testColumnCount);
-      intentdsl::cpu::materializeRoutedScatter(fn);
-      if (!blockedViews) {
-        intentdsl::cpu::materializeBrgemmPlan(fn);
-        if (failed(intentdsl::cpu::materializePointerPanelHost(fn))) {
-          signalPassFailure();
-          return;
-        }
-      } else if (failed(intentdsl::cpu::materializeValuePanelHost(fn))) {
+      if (failed(intentdsl::cpu::materializeMatrixSchedule(fn, matrix))) {
         signalPassFailure();
         return;
       }
     }
   }
-  bool zeroTailSpan;
-  bool blockedViews;
-  bool testColumnCount;
+  const intentdsl::cpu::MatrixMachine *matrix;
 };
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)

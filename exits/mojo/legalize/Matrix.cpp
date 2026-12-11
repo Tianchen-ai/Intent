@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
+#include "NaturalExp.h"
 #include "intentdsl/levels/execution/cpu/ir/HostPackingPatterns.h"
 #include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
@@ -113,6 +114,19 @@ struct LowerPanelReduction : OpConversionPattern<scf::ForOp> {
                                 ConversionPatternRewriter &rw) const override {
     if (!op->hasAttr("cpu.panel_reduction"))
       return failure();
+    auto yield = cast<scf::YieldOp>(op.getBody()->getTerminator());
+    for (auto [carried, next] : llvm::zip_equal(op.getRegionIterArgs(),
+                                               yield.getResults())) {
+      if (next == carried)
+        continue;
+      auto update = next.getDefiningOp<intentdsl::cpu::PanelAccumulatorUpdate>();
+      if (update && update.getAccumulator() == carried)
+        continue;
+      auto inner = next.getDefiningOp<scf::ForOp>();
+      if (!inner || !inner->hasAttr("cpu.panel_reduction") ||
+          inner.getInitArgs()[cast<OpResult>(next).getResultNumber()] != carried)
+        return rw.notifyMatchFailure(op, "panel reduction must update its own carry");
+    }
     Location loc = op.getLoc();
     auto loop = rw.create<MojoForRange>(
         loc, args.getLowerBound(), args.getUpperBound(), args.getStep());
@@ -210,13 +224,13 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
   unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
 }
 
-llvm::Error describeMojoMatrixPackage(func::FuncOp fn, MojoMatrixProgram prog,
-                                      llvm::raw_pwrite_stream &out) {
+llvm::Expected<std::string> panelPackageABI(MojoMatrixProgram prog) {
+  auto fn = prog->getParentOfType<func::FuncOp>();
   auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
   if (!abi)
     return abi.takeError();
   auto tile = prog.getTile();
-  out << llvm::json::Value(llvm::json::Object{
+  llvm::json::Value package(llvm::json::Object{
       {"version", 2},
       {"fp_contract",
        fn->getAttrOfType<StringAttr>("mojo_row.fp_contract").str()},
@@ -229,130 +243,105 @@ llvm::Error describeMojoMatrixPackage(func::FuncOp fn, MojoMatrixProgram prog,
       {"abi", std::move(*abi)},
       {"rows", llvm::json::Array{llvm::json::Object{{"grain", tile[0]},
                                                     {"columns", tile[1]}}}}});
-  return llvm::Error::success();
+  return llvm::formatv("{0}", package).str();
 }
 
-LogicalResult lowerMojoMatrix(func::FuncOp fn) {
-  auto *task = intentdsl::cpu::findMatrixTask(fn);
-  if (!task)
-    return failure();
-  auto &domain = task->getRegion(0).front().front();
-  auto &dot = intentdsl::cpu::calculation(domain);
-  auto kind = dot.getName().stripDialect();
-  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
-  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
-  auto implAttr = domain.getAttrOfType<StringAttr>("cpu.implementation");
-  if (!implAttr)
-    return domain.emitError("missing cpu.implementation at mojo@realized");
-  StringRef implId = implAttr.getValue();
-  auto packingAttr = domain.getAttrOfType<StringAttr>("cpu.packing");
-  StringRef packing = packingAttr ? packingAttr.getValue() : StringRef();
-  using intentdsl::cpu::MatrixEngine;
-  auto engine = intentdsl::cpu::matrixEngine(domain);
-  bool usesBrgemm = engine == MatrixEngine::Brgemm;
-  int64_t mr = tile[0], nr = tile[1];
+namespace {
+struct LowerMatrixExecutable
+    : OpConversionPattern<intentdsl::cpu::MatrixExecutable> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::MatrixExecutable executable,
+                                OpAdaptor,
+                                ConversionPatternRewriter &b) const override {
+    using intentdsl::cpu::MatrixEngine;
+    auto fn = executable->getParentOfType<func::FuncOp>();
+    auto extents = executable.getExtentsAttr();
+    auto tile = executable.getTileAttr();
+    auto engine = static_cast<MatrixEngine>(executable.getEngine());
+    bool usesBrgemm = engine == MatrixEngine::Brgemm;
+    auto views = executable.getSlots().front().getOps<intentdsl::cpu::PanelView>();
+    Location loc = fn.getLoc();
+    auto prog = b.create<MojoMatrixProgram>(
+        loc, tile, extents, executable.getImplementationAttr(),
+        b.getBoolAttr(usesBrgemm));
+    prog->setAttr("denormal-fp-math",
+                  b.getStringAttr(executable.getDenormalMode()));
 
-  if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, false)) ||
-      failed(intentdsl::cpu::materializeMatrixPanelEngines(fn, false)))
-    return failure();
-  intentdsl::cpu::materializeHostThreadPartition(fn, false);
-  intentdsl::cpu::materializeRoutedScatter(fn);
-  intentdsl::cpu::materializeHostPreparations(fn, false);
-  intentdsl::cpu::materializeBrgemmPlan(fn);
-  if (failed(intentdsl::cpu::materializePointerPanelHost(fn)))
-    return failure();
-  intentdsl::cpu::MatrixEpilogue epilogue(domain);
-  auto views = task->getRegion(0).front().getOps<intentdsl::cpu::PanelView>();
+    // ---------------- Region 0: Panel ("row.mojo") ----------------
+    Block &panelTop = prog.getPanel().emplaceBlock();
+    b.setInsertionPointToEnd(&panelTop);
+    SmallVector<Attribute> paramDtypes;
+    for (auto view : views)
+      paramDtypes.push_back(view.getElementTypeAttr());
+    bool usesVnni = engine == MatrixEngine::VnniDot4;
+    bool usesBf16Dot = engine == MatrixEngine::Bf16Dot;
+    bool useKcMacro = executable.getSplitReduction();
+    bool usesStack = usesBrgemm && !useKcMacro;
 
-  // Collect cpu@buffers preparation & release ops before replacing body
-  intentdsl::cpu::MatrixBuffers buffers(fn);
+    auto pfnOp = b.create<MojoPanelFn>(
+        loc, b.getArrayAttr(paramDtypes), b.getBoolAttr(usesBrgemm),
+        b.getBoolAttr(executable.getRoundsBf16()),
+        b.getBoolAttr(usesVnni || usesBf16Dot), b.getBoolAttr(usesStack),
+        b.getDenseI64ArrayAttr(tile.asArrayRef().take_front(2)), b.getBoolAttr(useKcMacro));
+    b.create<MojoEnd>(loc);
 
-  Location loc = fn.getLoc();
-  OpBuilder b(&fn.front().front());
-  auto prog = b.create<MojoMatrixProgram>(
-      loc, tile, extents, FlatSymbolRefAttr::get(fn.getContext(), implId),
-      b.getBoolAttr(usesBrgemm));
-  prog->setAttr("denormal-fp-math",
-                b.getStringAttr(intentdsl::kir::getDenormalFpMath(&dot)));
+    Block &pfnBb = pfnOp.getBody().emplaceBlock();
+    SmallVector<Value> parameters;
+    for (auto arg : executable.getPanel().front().getArguments())
+      parameters.push_back(pfnBb.addArgument(arg.getType(), loc));
+    b.setInsertionPointToEnd(&pfnBb);
+    intentdsl::cpu::bindMatrixBody(b, executable.getPanel(), parameters);
+    b.create<MojoEnd>(loc);
 
-  // ---------------- Region 0: Panel ("row.mojo") ----------------
-  Block &panelTop = prog.getPanel().emplaceBlock();
-  b.setInsertionPointToEnd(&panelTop);
-  SmallVector<Attribute> paramDtypes;
-  for (auto view : views)
-    paramDtypes.push_back(view.getElementTypeAttr());
-  bool usesVnni = engine == MatrixEngine::VnniDot4;
-  bool usesBf16Dot = engine == MatrixEngine::Bf16Dot;
-  auto kBlock = domain.getAttrOfType<IntegerAttr>("cpu.k_block");
-  bool useKcMacro = bool(kBlock);
-  bool usesStack = usesBrgemm && !useKcMacro;
+    // ---------------- Region 1: Host ("entry.c") ----------------
+    Block &hostTop = prog.getHost().emplaceBlock();
+    b.setInsertionPointToEnd(&hostTop);
 
-  auto pfnOp = b.create<MojoPanelFn>(
-      loc, b.getArrayAttr(paramDtypes), b.getBoolAttr(usesBrgemm),
-      b.getBoolAttr(epilogue.roundsBf16()),
-      b.getBoolAttr(usesVnni || usesBf16Dot), b.getBoolAttr(usesStack),
-      b.getDenseI64ArrayAttr({mr, nr}), b.getBoolAttr(useKcMacro));
-  b.create<MojoEnd>(loc);
+    OperationState hfnState(loc, MojoHostFn::getOperationName());
+    hfnState.addAttribute("extents", extents);
+    hfnState.addAttribute("tile", tile);
+    hfnState.addAttribute("uses_brgemm", b.getBoolAttr(usesBrgemm));
+    intentdsl::cpu::addMatrixHostRequirements(hfnState, executable);
+    hfnState.addAttribute("panel_arity", b.getI64IntegerAttr(paramDtypes.size()));
+    hfnState.addAttribute("external_c_buf", b.getBoolAttr(useKcMacro));
+    hfnState.addRegion();
+    Operation *hfnOp = b.create(hfnState);
+    b.create<MojoEnd>(loc);
+    Block &hBb = hfnOp->getRegion(0).emplaceBlock();
+    SmallVector<Value> hostArgs;
+    for (auto arg : fn.getArguments())
+      hostArgs.push_back(hBb.addArgument(arg.getType(), loc));
+    Value workersVal = hBb.addArgument(b.getIndexType(), loc);
+    b.setInsertionPointToEnd(&hBb);
+    b.create<MojoEnd>(loc);
 
-  Block &pfnBb = pfnOp.getBody().emplaceBlock();
-  auto panel = *task->getRegion(0).front().getOps<intentdsl::cpu::BoundPanel>().begin();
-  SmallVector<Value> parameters;
-  for (auto arg : panel.getBody().front().getArguments())
-    parameters.push_back(pfnBb.addArgument(arg.getType(), loc));
-  b.setInsertionPointToEnd(&pfnBb);
-  intentdsl::cpu::bindMatrixPanelEngine(b, task, parameters);
-  b.create<MojoEnd>(loc);
-
-  // ---------------- Region 1: Host ("entry.c") ----------------
-  Block &hostTop = prog.getHost().emplaceBlock();
-  b.setInsertionPointToEnd(&hostTop);
-
-  OperationState hfnState(loc, MojoHostFn::getOperationName());
-  hfnState.addAttribute("extents", extents);
-  hfnState.addAttribute("tile", tile);
-  hfnState.addAttribute("uses_brgemm", b.getBoolAttr(usesBrgemm));
-  buffers.addHostRequirements(hfnState, dot, packing);
-  hfnState.addAttribute("panel_arity", b.getI64IntegerAttr(paramDtypes.size()));
-  hfnState.addAttribute("external_c_buf", b.getBoolAttr(useKcMacro));
-  hfnState.addRegion();
-  Operation *hfnOp = b.create(hfnState);
-  b.create<MojoEnd>(loc);
-  Block &hBb = hfnOp->getRegion(0).emplaceBlock();
-  SmallVector<Value> hostArgs;
-  for (auto arg : fn.getArguments())
-    hostArgs.push_back(hBb.addArgument(arg.getType(), loc));
-  Value workersVal = hBb.addArgument(b.getIndexType(), loc);
-  b.setInsertionPointToEnd(&hBb);
-  b.create<MojoEnd>(loc);
-
-  b.setInsertionPoint(hBb.getTerminator());
-  intentdsl::cpu::bindMatrixHost(b, task, hostArgs, workersVal);
-
-  // Erase old cpu@buffers ops (keep prog and func.return)
-  SmallVector<Operation *> toErase;
-  for (auto &op : fn.front()) {
-    if (&op != prog.getOperation() && !isa<func::ReturnOp>(op))
-      toErase.push_back(&op);
+    b.setInsertionPoint(hBb.getTerminator());
+    hostArgs.push_back(workersVal);
+    intentdsl::cpu::bindMatrixBody(b, executable.getHost(), hostArgs);
+    bindNaturalExp(*prog, b);
+    b.eraseOp(executable);
+    return success();
   }
-  for (Operation *op : llvm::reverse(toErase))
-    op->erase();
+};
+} // namespace
 
-  return success();
+void registerMatrixExecutablePattern(Unit &unit, DialectGate &gate) {
+  gate.illegalOps.insert(intentdsl::cpu::MatrixExecutable::getOperationName().str());
+  PatternContribution pattern;
+  pattern.name = "matrix-containers";
+  pattern.at = "mojo@realized";
+  pattern.kind = PatternKind::Conversion;
+  pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
+                        const TargetProfile &) {
+    patterns.add<LowerMatrixExecutable>(*types, patterns.getContext());
+  };
+  unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
 }
 
-bool hasMojoMatrixProgram(ModuleOp m) {
-  auto funcs = m.getOps<func::FuncOp>();
-  if (!llvm::hasSingleElement(funcs))
-    return false;
-  auto fn = *funcs.begin();
-  return !fn.empty() && !fn.front().empty() &&
-         isa<MojoMatrixProgram>(fn.front().front());
-}
-
-LogicalResult verifyMojoMatrix(ModuleOp m, const TargetProfile &p,
+LogicalResult verifyMojoMatrix(MojoMatrixProgram prog, const TargetProfile &p,
                                bool callable) {
-  auto fn = *m.getOps<func::FuncOp>().begin();
-  auto prog = cast<MojoMatrixProgram>(fn.front().front());
+  auto fn = prog->getParentOfType<func::FuncOp>();
+  auto m = fn->getParentOfType<ModuleOp>();
   if (prog.getPanel().empty() || prog.getHost().empty())
     return prog.emitError("incomplete mojo_row.matrix_program regions");
 
@@ -360,7 +349,7 @@ LogicalResult verifyMojoMatrix(ModuleOp m, const TargetProfile &p,
   bool sawBrgemmCall = false;
 
   bool badWalk =
-      m.walk([&](Operation *op) {
+      prog.walk([&](Operation *op) {
          if (auto addr = dyn_cast<MojoAddress>(op)) {
            auto bits = addr.getIndexBits();
            if (bits != 32 && bits != 64) {
@@ -445,12 +434,11 @@ LogicalResult verifyMojoMatrix(ModuleOp m, const TargetProfile &p,
   if (callable) {
     if (fn->getAttrOfType<StringAttr>("mojo_row.entry") != "intent_entry")
       return fn.emitError("missing synchronous Mojo host entry");
-    llvm::SmallVector<char> expected;
-    llvm::raw_svector_ostream os(expected);
-    if (auto err = describeMojoMatrixPackage(fn, prog, os))
-      return fn.emitError() << llvm::toString(std::move(err)), failure();
+    auto expected = panelPackageABI(prog);
+    if (!expected)
+      return fn.emitError() << llvm::toString(expected.takeError()), failure();
     auto pkg = m->getAttrOfType<StringAttr>("mojo_row.package");
-    if (!pkg || pkg.getValue() != StringRef(expected.data(), expected.size()))
+    if (!pkg || pkg.getValue() != *expected)
       return fn.emitError("mojo_row.package disagrees with verified matrix ABI"),
              failure();
   }

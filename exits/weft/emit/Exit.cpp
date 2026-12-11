@@ -24,6 +24,7 @@ void registerControlPatterns(Unit &, DialectGate &);
 void registerHostTransferPatterns(Unit &, DialectGate &);
 void registerOwnerTaskPatterns(Unit &, DialectGate &);
 void registerMatrixEpiloguePatterns(Unit &, DialectGate &);
+void registerMatrixExecutablePattern(Unit &, DialectGate &);
 void registerRegisterTilePatterns(Unit &, DialectGate &);
 void dialect(DialectRegistry &);
 TerminalPrinter weftTerminalPrinter();
@@ -375,6 +376,7 @@ void bind(Unit &u) {
   registerHostTransferPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerOwnerTaskPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerMatrixEpiloguePatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
+  registerMatrixExecutablePattern(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerRegisterTilePatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   ExitImplementation exit;
   exit.terminal = weftTerminalPrinter();

@@ -95,15 +95,15 @@ Type lowerPanelCarrier(Type type) {
   auto tensor = dyn_cast<RankedTensorType>(type);
   if (!tensor)
     return type;
-  auto slice = dyn_cast<intentdsl::cpu::PanelSliceEncodingAttr>(tensor.getEncoding());
-  auto axes = slice ? slice.getAxes().asArrayRef()
-                    : cast<DenseI64ArrayAttr>(tensor.getEncoding()).asArrayRef();
+  auto encoding = cast<intentdsl::cpu::PanelEncodingAttr>(tensor.getEncoding());
+  auto axes = encoding.getAxes().asArrayRef();
   SmallVector<int64_t> dims(tensor.getShape());
   for (auto [dim, axis] : llvm::zip(dims, axes))
     if (ShapedType::isDynamic(dim))
       dim = axis == 2 ? -2 : -1;
   WeftTypeSpec spec{tensor.getElementType(), std::move(dims), SmallVector<int64_t>(axes)};
-  return slice ? spec.sliceType(type.getContext()) : spec.valueType(type.getContext());
+  return encoding.getSlice() ? spec.sliceType(type.getContext())
+                              : spec.valueType(type.getContext());
 }
 
 struct LowerPanelAdd : OpConversionPattern<intentdsl::cpu::PanelAdd> {
@@ -324,8 +324,8 @@ void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
   unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
 }
 
-llvm::Error describeWeftMatrixPackage(func::FuncOp fn, MatrixProgramOp prog,
-                                      llvm::raw_pwrite_stream &out) {
+static llvm::Expected<std::string> taskPackageABI(MatrixProgramOp prog) {
+  auto fn = prog->getParentOfType<func::FuncOp>();
   auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
   if (!abi)
     return abi.takeError();
@@ -360,171 +360,151 @@ llvm::Error describeWeftMatrixPackage(func::FuncOp fn, MatrixProgramOp prog,
                                                     {"columns", tile[1]}}}}};
   if (prog.getImplementation() == "exits/weft::weft-amx-bf16")
     pkg["native_worker_check"] = true;
-  out << llvm::json::Value(std::move(pkg));
-  return llvm::Error::success();
+  return llvm::formatv("{0}", llvm::json::Value(std::move(pkg))).str();
 }
 
-LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
-  MLIRContext *ctx = fn.getContext();
-  auto *task = intentdsl::cpu::findMatrixTask(fn);
-  if (!task)
-    return failure();
-  auto &domain = task->getRegion(0).front().front();
-  // Rehydrate the CPU schedule when resuming a checkpoint from before it
-  // was materialized at cpu@vectorized.
-  intentdsl::cpu::materializeRegisterTile(fn);
-  auto &dot = intentdsl::cpu::calculation(domain);
-  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
-  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
-  auto implAttr = domain.getAttrOfType<StringAttr>("cpu.implementation");
-  if (!implAttr)
-    return domain.emitError("missing cpu.implementation at weft@realized");
-  StringRef implId = implAttr.getValue();
+namespace {
+struct LowerMatrixExecutable
+    : OpConversionPattern<intentdsl::cpu::MatrixExecutable> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::MatrixExecutable executable,
+                                OpAdaptor,
+                                ConversionPatternRewriter &b) const override {
+    using intentdsl::cpu::MatrixEngine;
+    auto fn = executable->getParentOfType<func::FuncOp>();
+    auto extents = executable.getExtentsAttr();
+    auto tile = executable.getTileAttr();
+    auto engine = static_cast<MatrixEngine>(executable.getEngine());
+    bool usesBrgemm = engine == MatrixEngine::Brgemm;
+    auto *ctx = b.getContext();
+    Location loc = fn.getLoc();
 
-  auto packingAttr = domain.getAttrOfType<StringAttr>("cpu.packing");
-  StringRef packing = packingAttr ? packingAttr.getValue() : StringRef();
-  using intentdsl::cpu::MatrixEngine;
-  auto engine = intentdsl::cpu::matrixEngine(domain);
-  bool usesBrgemm = engine == MatrixEngine::Brgemm;
-
-  if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, true)) ||
-      failed(intentdsl::cpu::materializeMatrixPanelEngines(fn, true)))
-    return failure();
-  intentdsl::cpu::materializeHostThreadPartition(fn, true);
-  intentdsl::cpu::materializeRoutedScatter(fn);
-  intentdsl::cpu::materializeHostPreparations(fn, true);
-  if (failed(intentdsl::cpu::materializeValuePanelHost(fn)))
-    return failure();
-  intentdsl::cpu::MatrixBuffers buffers(fn);
-  Location loc = fn.getLoc();
-  OpBuilder b(&fn.front().front());
-
-  SmallVector<Attribute> viewTypes, argWrites;
-  SmallVector<int64_t> taskRanks, contigSlots, stridedSlots;
-  auto views = task->getRegion(0).front().getOps<intentdsl::cpu::PanelView>();
-  for (auto [i, view] : llvm::enumerate(views)) {
-    SmallVector<int64_t> dims(view.getExtents()), axes(view.getAxes());
-    for (auto [dim, axis] : llvm::zip(dims, axes))
-      if (axis == 2 && dim < 0)
-        dim = -2;
-    taskRanks.push_back(dims.size());
-    (view.getStrides().empty() ? contigSlots : stridedSlots).push_back(i);
-    viewTypes.push_back(TypeAttr::get(
-        WeftType::getView(ctx, view.getElementType(), dims, axes)));
-    argWrites.push_back(view.getWritesAttr());
-  }
-
-  OperationState progState(
-      loc, intentdsl::wefthost::MatrixProgramOp::getOperationName());
-  progState.addAttribute("tile", tile);
-  progState.addAttribute("extents", extents);
-  progState.addAttribute("implementation", FlatSymbolRefAttr::get(ctx, implId));
-  progState.addAttribute("uses_brgemm", b.getBoolAttr(usesBrgemm));
-  progState.addAttribute("denormal-fp-math",
-                         b.getStringAttr(intentdsl::kir::getDenormalFpMath(&dot)));
-  progState.addAttribute("slot_types", b.getArrayAttr(viewTypes));
-  progState.addAttribute("slot_writes", b.getArrayAttr(argWrites));
-  progState.addAttribute("task_ranks", b.getDenseI64ArrayAttr(taskRanks));
-  progState.addAttribute("contiguous_slots",
-                         b.getDenseI64ArrayAttr(contigSlots));
-  progState.addRegion();
-  progState.addRegion();
-  Operation *prog = b.create(progState);
-
-
-  // ---------------- Region 0: Task ("task.weftir") ----------------
-  Block &taskTop = prog->getRegion(0).emplaceBlock();
-  b.setInsertionPointToEnd(&taskTop);
-
-  OperationState tkState(loc,
-                         intentdsl::wefthost::TaskKernelOp::getOperationName());
-  tkState.addAttribute("sym", FlatSymbolRefAttr::get(ctx, "matrix_panel"));
-  tkState.addAttribute(
-      "source_kind",
-      b.getI32IntegerAttr(static_cast<int32_t>(TaskSource::MatrixPanel)));
-  tkState.addAttribute("view_types", b.getArrayAttr(viewTypes));
-  SmallVector<Attribute> access;
-  for (Attribute writes : argWrites)
-    access.push_back(b.getStringAttr(cast<BoolAttr>(writes).getValue()
-                                         ? "write" : "read"));
-  tkState.addAttribute("arg_access", b.getArrayAttr(access));
-  tkState.addAttribute("arg_aliases",
-                       b.getDenseI64ArrayAttr(SmallVector<int64_t>(viewTypes.size(), 0)));
-  tkState.addAttribute("shape_symbols", b.getArrayAttr({
-      FlatSymbolRefAttr::get(ctx, "R"), FlatSymbolRefAttr::get(ctx, "C")}));
-  tkState.addAttribute("strided_slots", b.getDenseI64ArrayAttr(stridedSlots));
-  Block &tkBb = tkState.addRegion()->emplaceBlock();
-  SmallVector<Value> viewArgs;
-  for (Attribute type : viewTypes)
-    viewArgs.push_back(tkBb.addArgument(cast<TypeAttr>(type).getValue(), loc));
-  Value symR = tkBb.addArgument(b.getIndexType(), loc);
-  Value symC = tkBb.addArgument(b.getIndexType(), loc);
-  tkBb.addArgument(WeftType::getRootDomain(ctx), loc);
-  b.create(tkState);
-  b.create<intentdsl::wefthost::EndOp>(loc);
-
-  b.setInsertionPointToEnd(&tkBb);
-  viewArgs.append({symR, symC});
-  intentdsl::cpu::bindMatrixPanelEngine(b, task, viewArgs, lowerPanelCarrier);
-  b.create<intentdsl::wefthost::EndOp>(loc);
-
-  // ---------------- Region 1: Host ("host.c") ----------------
-  Block &hostTop = prog->getRegion(1).emplaceBlock();
-  b.setInsertionPointToEnd(&hostTop);
-
-  SmallVector<Attribute> hostArgTypeAttrs;
-  for (auto arg : fn.getArguments())
-    hostArgTypeAttrs.push_back(TypeAttr::get(arg.getType()));
-
-  OperationState hfnState(loc,
-                          intentdsl::wefthost::HostFnOp::getOperationName());
-  hfnState.addAttribute("arg_types", b.getArrayAttr(hostArgTypeAttrs));
-  hfnState.addAttribute("extents", extents);
-  hfnState.addAttribute("tile", tile);
-  buffers.addHostRequirements(hfnState, dot, packing);
-  Block &hBb = hfnState.addRegion()->emplaceBlock();
-  b.create(hfnState);
-  b.create<intentdsl::wefthost::EndOp>(loc);
-
-  SmallVector<Value> hostArgs;
-  for (auto arg : fn.getArguments()) {
-    hostArgs.push_back(hBb.addArgument(arg.getType(), loc));
-    if (auto mt = dyn_cast<MemRefType>(arg.getType())) {
-      int rank = mt.getRank();
-      if (rank > 2)
-        for (int j = 0; j < rank - 1; ++j)
-          hBb.addArgument(b.getIndexType(), loc);
-      for (int j = 0; j < rank; ++j)
-        hBb.addArgument(b.getIndexType(), loc);
+    SmallVector<Attribute> viewTypes, argWrites;
+    SmallVector<int64_t> taskRanks, contigSlots, stridedSlots;
+    auto views = executable.getSlots().front().getOps<intentdsl::cpu::PanelView>();
+    for (auto [i, view] : llvm::enumerate(views)) {
+      SmallVector<int64_t> dims(view.getExtents()), axes(view.getAxes());
+      for (auto [dim, axis] : llvm::zip(dims, axes))
+        if (axis == 2 && dim < 0)
+          dim = -2;
+      taskRanks.push_back(dims.size());
+      (view.getStrides().empty() ? contigSlots : stridedSlots).push_back(i);
+      viewTypes.push_back(TypeAttr::get(
+          WeftType::getView(ctx, view.getElementType(), dims, axes)));
+      argWrites.push_back(view.getWritesAttr());
     }
+
+    OperationState progState(
+        loc, intentdsl::wefthost::MatrixProgramOp::getOperationName());
+    progState.addAttribute("tile", tile);
+    progState.addAttribute("extents", extents);
+    progState.addAttribute("implementation", executable.getImplementationAttr());
+    progState.addAttribute("uses_brgemm", b.getBoolAttr(usesBrgemm));
+    progState.addAttribute("denormal-fp-math",
+                           b.getStringAttr(executable.getDenormalMode()));
+    progState.addAttribute("slot_types", b.getArrayAttr(viewTypes));
+    progState.addAttribute("slot_writes", b.getArrayAttr(argWrites));
+    progState.addAttribute("task_ranks", b.getDenseI64ArrayAttr(taskRanks));
+    progState.addAttribute("contiguous_slots",
+                           b.getDenseI64ArrayAttr(contigSlots));
+    progState.addRegion();
+    progState.addRegion();
+    Operation *prog = b.create(progState);
+
+
+    // ---------------- Region 0: Task ("task.weftir") ----------------
+    Block &taskTop = prog->getRegion(0).emplaceBlock();
+    b.setInsertionPointToEnd(&taskTop);
+
+    OperationState tkState(loc,
+                           intentdsl::wefthost::TaskKernelOp::getOperationName());
+    tkState.addAttribute("sym", FlatSymbolRefAttr::get(ctx, "matrix_panel"));
+    tkState.addAttribute(
+        "source_kind",
+        b.getI32IntegerAttr(static_cast<int32_t>(TaskSource::MatrixPanel)));
+    tkState.addAttribute("view_types", b.getArrayAttr(viewTypes));
+    SmallVector<Attribute> access;
+    for (Attribute writes : argWrites)
+      access.push_back(b.getStringAttr(cast<BoolAttr>(writes).getValue()
+                                           ? "write" : "read"));
+    tkState.addAttribute("arg_access", b.getArrayAttr(access));
+    tkState.addAttribute("arg_aliases",
+                         b.getDenseI64ArrayAttr(SmallVector<int64_t>(viewTypes.size(), 0)));
+    tkState.addAttribute("shape_symbols", b.getArrayAttr({
+        FlatSymbolRefAttr::get(ctx, "R"), FlatSymbolRefAttr::get(ctx, "C")}));
+    tkState.addAttribute("strided_slots", b.getDenseI64ArrayAttr(stridedSlots));
+    Block &tkBb = tkState.addRegion()->emplaceBlock();
+    SmallVector<Value> viewArgs;
+    for (Attribute type : viewTypes)
+      viewArgs.push_back(tkBb.addArgument(cast<TypeAttr>(type).getValue(), loc));
+    Value symR = tkBb.addArgument(b.getIndexType(), loc);
+    Value symC = tkBb.addArgument(b.getIndexType(), loc);
+    tkBb.addArgument(WeftType::getRootDomain(ctx), loc);
+    b.create(tkState);
+    b.create<intentdsl::wefthost::EndOp>(loc);
+
+    b.setInsertionPointToEnd(&tkBb);
+    viewArgs.append({symR, symC});
+    intentdsl::cpu::bindMatrixBody(b, executable.getPanel(), viewArgs, lowerPanelCarrier);
+    b.create<intentdsl::wefthost::EndOp>(loc);
+
+    // ---------------- Region 1: Host ("host.c") ----------------
+    Block &hostTop = prog->getRegion(1).emplaceBlock();
+    b.setInsertionPointToEnd(&hostTop);
+
+    SmallVector<Attribute> hostArgTypeAttrs;
+    for (auto arg : fn.getArguments())
+      hostArgTypeAttrs.push_back(TypeAttr::get(arg.getType()));
+
+    OperationState hfnState(loc,
+                            intentdsl::wefthost::HostFnOp::getOperationName());
+    hfnState.addAttribute("arg_types", b.getArrayAttr(hostArgTypeAttrs));
+    hfnState.addAttribute("extents", extents);
+    hfnState.addAttribute("tile", tile);
+    intentdsl::cpu::addMatrixHostRequirements(hfnState, executable);
+    Block &hBb = hfnState.addRegion()->emplaceBlock();
+    b.create(hfnState);
+    b.create<intentdsl::wefthost::EndOp>(loc);
+
+    SmallVector<Value> hostArgs;
+    for (auto arg : fn.getArguments()) {
+      hostArgs.push_back(hBb.addArgument(arg.getType(), loc));
+      if (auto mt = dyn_cast<MemRefType>(arg.getType())) {
+        int rank = mt.getRank();
+        if (rank > 2)
+          for (int j = 0; j < rank - 1; ++j)
+            hBb.addArgument(b.getIndexType(), loc);
+        for (int j = 0; j < rank; ++j)
+          hBb.addArgument(b.getIndexType(), loc);
+      }
+    }
+    for (int j = 0; j < 4; ++j)
+      hBb.addArgument(b.getIndexType(), loc); // rows, columns, grain, panel
+    Value workersVal = hBb.addArgument(b.getIndexType(), loc);
+
+    b.setInsertionPointToEnd(&hBb);
+    b.create<intentdsl::wefthost::EndOp>(loc);
+
+    b.setInsertionPoint(hBb.getTerminator());
+    hostArgs.push_back(workersVal);
+    intentdsl::cpu::bindMatrixBody(b, executable.getHost(), hostArgs);
+    b.eraseOp(executable);
+    return success();
   }
-  for (int j = 0; j < 4; ++j)
-    hBb.addArgument(b.getIndexType(), loc); // rows, columns, grain, panel
-  Value workersVal = hBb.addArgument(b.getIndexType(), loc);
+};
+} // namespace
 
-  b.setInsertionPointToEnd(&hBb);
-  b.create<intentdsl::wefthost::EndOp>(loc);
-
-  b.setInsertionPoint(hBb.getTerminator());
-  intentdsl::cpu::bindMatrixHost(b, task, hostArgs, workersVal);
-
-  SmallVector<Operation *> toErase;
-  for (auto &op : fn.front())
-    if (&op != prog && !isa<func::ReturnOp>(op))
-      toErase.push_back(&op);
-  for (Operation *op : llvm::reverse(toErase))
-    op->erase();
-
-  return success();
-}
-
-bool hasWeftMatrixProgram(ModuleOp m) {
-  auto funcs = m.getOps<func::FuncOp>();
-  if (!llvm::hasSingleElement(funcs))
-    return false;
-  auto fn = *funcs.begin();
-  return !fn.empty() && !fn.front().empty() &&
-         isa<MatrixProgramOp>(fn.front().front());
+void registerMatrixExecutablePattern(Unit &unit, DialectGate &gate) {
+  gate.illegalOps.insert(intentdsl::cpu::MatrixExecutable::getOperationName().str());
+  PatternContribution pattern;
+  pattern.name = "matrix-containers";
+  pattern.at = "weft@realized";
+  pattern.kind = PatternKind::Conversion;
+  pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
+                        const TargetProfile &) {
+    patterns.add<LowerMatrixExecutable>(*types, patterns.getContext());
+  };
+  unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
 }
 
 namespace {
@@ -533,21 +513,20 @@ struct PublishWeftMatrixABI
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PublishWeftMatrixABI)
   void runOnOperation() final {
     ModuleOp m = getOperation();
-    if (!hasWeftMatrixProgram(m))
-      return;
     auto fn = *m.getOps<func::FuncOp>().begin();
-    auto prog = cast<MatrixProgramOp>(fn.front().front());
+    auto programs = fn.getOps<MatrixProgramOp>();
+    if (programs.empty())
+      return;
+    auto prog = *programs.begin();
     OpBuilder b(m.getContext());
     fn->setAttr("weft_host.entry", b.getStringAttr("intent_entry"));
-    llvm::SmallVector<char> buf;
-    llvm::raw_svector_ostream os(buf);
-    if (auto err = describeWeftMatrixPackage(fn, prog, os)) {
-      m.emitError() << llvm::toString(std::move(err));
+    auto abi = taskPackageABI(prog);
+    if (!abi) {
+      prog.emitError() << llvm::toString(abi.takeError());
       signalPassFailure();
       return;
     }
-    m->setAttr("weft_host.package",
-               b.getStringAttr(StringRef(buf.data(), buf.size())));
+    m->setAttr("weft_host.package", b.getStringAttr(*abi));
   }
 };
 } // namespace
@@ -556,11 +535,11 @@ void publishWeftMatrixABI(OpPassManager &pm) {
   pm.addPass(std::make_unique<PublishWeftMatrixABI>());
 }
 
-LogicalResult verifyWeftMatrix(ModuleOp m, const TargetProfile &p,
+LogicalResult verifyWeftMatrix(MatrixProgramOp prog, const TargetProfile &p,
                                bool callable) {
   using namespace intentdsl::wefthost;
-  auto fn = *m.getOps<func::FuncOp>().begin();
-  auto prog = cast<MatrixProgramOp>(fn.front().front());
+  auto fn = prog->getParentOfType<func::FuncOp>();
+  auto m = fn->getParentOfType<ModuleOp>();
   if (prog.getTask().empty() || prog.getHost().empty())
     return prog.emitError("incomplete weft_host.matrix_program regions");
 
@@ -577,14 +556,14 @@ LogicalResult verifyWeftMatrix(ModuleOp m, const TargetProfile &p,
 
   bool sawContract = false, sawReductionLoop = false;
   bool badWalk =
-      m.walk([&](Operation *op) {
-         if (isa<AddressOp>(op)) {
-           auto bits = op->getAttrOfType<IntegerAttr>("index_bits");
-           if (!bits || (bits.getInt() != 32 && bits.getInt() != 64)) {
+      prog.walk([&](Operation *op) {
+         if (auto address = dyn_cast<AddressOp>(op)) {
+           auto bits = address.getIndexBits();
+           if (bits != 32 && bits != 64) {
              op->emitError("weft_host.address requires i32 or i64 index_bits");
              return WalkResult::interrupt();
            }
-           if (bits.getInt() == 32 &&
+           if (bits == 32 &&
                !intentdsl::cpu::canNarrowLinearAddress(*op)) {
              op->emitError(
                  "32-bit Weft matrix address lacks a proven signed i32 range");
@@ -622,12 +601,11 @@ LogicalResult verifyWeftMatrix(ModuleOp m, const TargetProfile &p,
   if (callable) {
     if (fn->getAttrOfType<StringAttr>("weft_host.entry") != "intent_entry")
       return fn.emitError("missing synchronous Weft matrix host entry");
-    llvm::SmallVector<char> expected;
-    llvm::raw_svector_ostream os(expected);
-    if (auto err = describeWeftMatrixPackage(fn, prog, os))
-      return fn.emitError() << llvm::toString(std::move(err)), failure();
+    auto expected = taskPackageABI(prog);
+    if (!expected)
+      return fn.emitError() << llvm::toString(expected.takeError()), failure();
     auto pkg = m->getAttrOfType<StringAttr>("weft_host.package");
-    if (!pkg || pkg.getValue() != StringRef(expected.data(), expected.size()))
+    if (!pkg || pkg.getValue() != *expected)
       return fn.emitError("weft_host.package disagrees with verified matrix ABI"),
              failure();
   }

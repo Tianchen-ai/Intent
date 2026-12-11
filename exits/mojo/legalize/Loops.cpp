@@ -1,16 +1,17 @@
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/execution/cpu/ir/Dialect.h"
+#include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
-#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
+#include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
 #include "Dialect.h.inc"
 using namespace mlir;
-#include "NaturalExp.h"
 namespace CI_UNIT_NAMESPACE {
-LogicalResult lowerMojoMatrix(func::FuncOp);
 void dialect(DialectRegistry &r) {
   r.insert<intentdsl::rowmojo::RowMojoDialect, mlir::arith::ArithDialect,
            mlir::math::MathDialect, mlir::scf::SCFDialect>();
@@ -18,36 +19,25 @@ void dialect(DialectRegistry &r) {
 namespace {
 struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Realize)
-  explicit Realize(bool zeroTailSpan) : zeroTailSpan(zeroTailSpan) {}
+  explicit Realize(const intentdsl::cpu::MatrixMachine *machine) : machine(machine) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<intentdsl::rowmojo::RowMojoDialect, arith::ArithDialect,
-                    math::MathDialect, scf::SCFDialect>();
+                    intentdsl::cpu::CpuDialect, math::MathDialect, scf::SCFDialect,
+                    vector::VectorDialect>();
   }
 
   void runOnOperation() final {
-    auto &first =
-        (*getOperation().getOps<func::FuncOp>().begin()).front().front();
-    if (first.getName().getStringRef() == "cpu.owner_task")
+    auto fn = *getOperation().getOps<func::FuncOp>().begin();
+    if (intentdsl::cpu::ownerTask(fn))
       return;
-    if (intentdsl::cpu::findMatrixTask(first.getParentOfType<func::FuncOp>())) {
-      auto fn = first.getParentOfType<func::FuncOp>();
-      intentdsl::cpu::materializePanelPreparations(fn, zeroTailSpan);
-      if (failed(lowerMojoMatrix(fn))) {
-        signalPassFailure();
-      } else {
-        IRRewriter rewriter(&getContext());
-        bindNaturalExp(fn.front().front(), rewriter);
-      }
-      return;
-    }
-    first.emitError("expected an owner or matrix task for Mojo");
-    signalPassFailure();
+    if (failed(intentdsl::cpu::bindMatrixExecutable(fn, machine)))
+      signalPassFailure();
   }
-  bool zeroTailSpan;
+  const intentdsl::cpu::MatrixMachine *machine;
 };
 } // namespace
 void realizeMatrix(OpPassManager &pm, const compilerinfra::TargetProfile &p) {
   auto *machine = p.services.get<intentdsl::cpu::MatrixMachine>();
-  pm.addPass(std::make_unique<Realize>(machine && machine->useStreamTailSpan));
+  pm.addPass(std::make_unique<Realize>(machine));
 }
 } // namespace CI_UNIT_NAMESPACE

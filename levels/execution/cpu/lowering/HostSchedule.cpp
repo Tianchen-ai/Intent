@@ -7,6 +7,53 @@
 namespace intentdsl::cpu {
 using namespace mlir;
 
+namespace {
+LogicalResult bindHostPreparations(
+    OpBuilder &b, HostBuilder &host, const MatrixBuffers &buffers,
+    MatrixWorkspace &workspace, Block *team, ValueRange hostArgs,
+    ValueRange dimensions, int64_t depth, int64_t tileColumns,
+    bool explicitTeam, bool fusedTeam) {
+  Value zero = dimensions[0], one = dimensions[1], workers = dimensions[8];
+  for (auto [i, operation] : llvm::enumerate(buffers.preparations)) {
+    auto prep = cast<PreparePanels>(operation);
+    OpBuilder::InsertionGuard guard(b);
+    host.enter(team);
+    Value dest = workspace.binding.lookup(prep->getOperands().back());
+    if (auto region = prep.getHostRegion()) {
+      SmallVector<Value> sources;
+      for (Value source : prep->getOperands().drop_back())
+        sources.push_back(hostArgs[cast<BlockArgument>(source).getArgNumber()]);
+      if (failed(inlinePanelLoop(b, *prep, sources, dest, dimensions, *region)))
+        return failure();
+      continue;
+    }
+    if (!hasPanelLoop(prep.getKind()))
+      return prep.emitOpError("missing materialized host preparation");
+    bool more = i + 1 < buffers.preparations.size();
+    PanelHost panel{host, b, *prep, hostArgs, dest, zero, one, dimensions[2],
+                    dimensions[3], dimensions[4], dimensions[5],
+                    dimensions[6], depth, tileColumns};
+    if (failed(panel.pack([&](llvm::function_ref<Value()> count, bool vnni,
+                              bool separateTeam) {
+          if (!explicitTeam)
+            return host.distributedLoop(zero, count(), one,
+                                         !vnni && !separateTeam && more);
+          Value predicate;
+          if (separateTeam)
+            predicate = host.cmp(arith::CmpIPredicate::sgt, count(), one);
+          else if (!fusedTeam)
+            predicate = b.create<arith::ConstantIntOp>(
+                prep.getLoc(), prep->hasAttr("cpu.parallel_pack"), 1);
+          return host.distributedLoop(
+              zero, count(), one, more && fusedTeam, false, "static", 0,
+              false, fusedTeam ? Value{} : workers, predicate);
+        })))
+      return failure();
+  }
+  return success();
+}
+} // namespace
+
 MatrixJobCounts matrixJobCounts(Operation &domain) {
   auto size = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
   auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
@@ -122,47 +169,10 @@ LogicalResult materializeValuePanelHost(func::FuncOp fn) {
   }
 
   if (!useTlsPanelStream &&
-      failed(buffers.prepare(
-          b, teamRootBb, [&](Operation *pop, bool more) -> LogicalResult {
-            bool hasNextPrep = more && fuseHostParallel;
-            StringRef pk = pop->getAttrOfType<StringAttr>("kind").getValue();
-            Value dstBuf = workspace.binding.lookup(pop->getOperands().back());
-            SmallVector<int64_t> opSlots;
-            for (Value v : pop->getOperands().drop_back())
-              opSlots.push_back(slotOf(v));
-
-            PanelHost panel{host, b,    *pop, hostArgs, dstBuf,
-                                            z0,   c1,   M_v,  N_v,      K_v,
-                                            nr_v, nc_v, K,    nr};
-            if (auto hostRegion = cast<PreparePanels>(pop).getHostRegion()) {
-              SmallVector<Value> sources;
-              for (int64_t slot : opSlots)
-                sources.push_back(hostArgs[slot]);
-              return inlinePanelLoop(
-                  b, *pop, sources, dstBuf,
-                  {z0, c1, M_v, N_v, K_v, nr_v, nc_v, G_v, workersVal}, *hostRegion);
-            }
-            if (hasPanelLoop(pk)) {
-              if (failed(panel.pack(
-                      [&](llvm::function_ref<Value()> count, bool,
-                          bool separateTeam) {
-                        Value guard;
-                        if (separateTeam)
-                          guard = host.cmp(arith::CmpIPredicate::sgt, count(), c1);
-                        else if (!fuseHostParallel)
-                          guard = b.create<arith::ConstantIntOp>(
-                              loc, pop->hasAttr("cpu.parallel_pack"), 1);
-                        return host.distributedLoop(
-                            z0, count(), c1, hasNextPrep, false, "static", 0,
-                            false, fuseHostParallel ? Value{} : workersVal, guard);
-                      })))
-                return failure();
-            } else {
-              return pop->emitError("unsupported Weft host preparation kind ")
-                     << pk;
-            }
-            return success();
-          })))
+      failed(bindHostPreparations(
+          b, host, buffers, workspace, teamRootBb, hostArgs,
+          {z0, c1, M_v, N_v, K_v, nr_v, nc_v, G_v, workersVal},
+          K, nr, true, fuseHostParallel)))
     return failure();
 
   int64_t headExt = 1, chunkExt = 1;
@@ -481,41 +491,10 @@ LogicalResult materializePointerPanelHost(func::FuncOp fn) {
                            false, false, true);
 
   if (!useTlsPanelStream &&
-      failed(buffers.prepare(
-          b, parBb, [&](Operation *pop, bool more) -> LogicalResult {
-            bool hasNextPrep = more;
-            StringRef pk = pop->getAttrOfType<StringAttr>("kind").getValue();
-            SmallVector<int64_t> opSlots;
-            for (Value v : pop->getOperands().drop_back())
-              opSlots.push_back(slotOf(v));
-            Value dstBuf = workspace.binding.lookup(pop->getOperands().back());
-
-            PanelHost panel{host, b,    *pop, hostArgs, dstBuf,
-                                            z0,   c1,   M_v,  N_v,      K_v,
-                                            nr_v, nc_v, K,    nr};
-            if (auto hostRegion = cast<PreparePanels>(pop).getHostRegion()) {
-              SmallVector<Value> sources;
-              for (int64_t slot : opSlots)
-                sources.push_back(hostArgs[slot]);
-              return inlinePanelLoop(
-                  b, *pop, sources, dstBuf,
-                  {z0, c1, M_v, N_v, K_v, nr_v, nc_v, G_v, workersVal}, *hostRegion);
-            }
-            if (hasPanelLoop(pk)) {
-              if (failed(panel.pack(
-                      [&](llvm::function_ref<Value()> count, bool vnni,
-                          bool separateTeam) {
-                        return host.distributedLoop(z0, count(), c1,
-                                              !vnni && !separateTeam && hasNextPrep,
-                                              false);
-                      })))
-                return failure();
-            } else {
-              return pop->emitError("unsupported matrix preparation kind ")
-                     << pk;
-            }
-            return success();
-          })))
+      failed(bindHostPreparations(
+          b, host, buffers, workspace, parBb, hostArgs,
+          {z0, c1, M_v, N_v, K_v, nr_v, nc_v, G_v, workersVal},
+          K, nr, false, false)))
     return failure();
 
   struct HostCoordEnv {
@@ -842,18 +821,6 @@ LogicalResult materializePointerPanelHost(func::FuncOp fn) {
   host.enter(&hBb);
   buffers.releaseWorkspace(b, workspace);
   return success();
-}
-
-void bindMatrixHost(OpBuilder &b, Operation *task, ValueRange arguments,
-                    Value workers) {
-  auto schedule = *task->getRegion(0).front().getOps<HostSchedule>().begin();
-  auto &body = schedule.getBody().front();
-  SmallVector<Value> bindings(arguments);
-  bindings.push_back(workers);
-  IRMapping mapping;
-  mapping.map(body.getArguments(), bindings);
-  for (auto &op : body.without_terminator())
-    b.clone(op, mapping);
 }
 
 } // namespace intentdsl::cpu
