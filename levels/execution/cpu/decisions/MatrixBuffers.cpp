@@ -87,198 +87,150 @@ SmallVector<Value> panelMapCut(Operation &prep) {
   return cut;
 }
 
-llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
-                                     StringRef realization) {
-  auto *task = findMatrixTask(fn);
-  if (!task)
-    return llvm::createStringError("missing cpu.matrix_task");
-  auto *taskJoin = task->getNextNode();
-  if (!taskJoin || taskJoin->getName().getStringRef() != "cpu.join")
-    return llvm::createStringError("missing join after cpu.matrix_task");
-
-  auto &domain = task->getRegion(0).front().front();
-  auto &dot = calculation(domain);
-  auto kind = dot.getName().stripDialect();
-  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
-  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
-  auto packingAttr = domain.getAttrOfType<StringAttr>("cpu.packing");
-  StringRef packing = packingAttr ? packingAttr.getValue() : StringRef();
-  bool routed = domain.hasAttr("cpu.route_storage");
-
+namespace {
+struct PanelPacking {
+  func::FuncOp fn;
+  Operation &domain;
+  RewriterBase &rw;
+  Operation &dot = calculation(domain);
+  Location loc = domain.getParentOp()->getLoc();
+  DenseI64ArrayAttr extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
   int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
-  int64_t nr = tile[1];
-  int64_t tiles = nr > 0 ? (N + nr - 1) / nr : 0;
-  auto geometry = readPackedPanelGeometry(domain);
-
-  Location loc = task->getLoc();
-  OpBuilder::InsertionGuard guard(rw);
-  rw.setInsertionPoint(task);
-
+  int64_t nr = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile")[1];
+  int64_t tiles = nr > 0 ? llvm::divideCeil(N, nr) : 0;
+  PackedPanelGeometry geometry = readPackedPanelGeometry(domain);
+  StringAttr selected = domain.getAttrOfType<StringAttr>("cpu.packing");
+  StringRef packing = selected ? selected.getValue() : StringRef{};
+  bool routed = domain.hasAttr("cpu.route_storage");
   SmallVector<Value> buffers;
-  SmallVector<std::pair<Value, StringRef>> heapReleases;
 
-  auto allocBuf = [&](StringRef placement, int64_t elements, int64_t elemBytes,
-                      StringRef role, Type elemType) -> Value {
-    OperationState s(loc, "cpu.alloc_buffer");
-    s.addAttribute("placement", rw.getStringAttr(placement));
-    s.addAttribute("elements",
-                   rw.getI64IntegerAttr(std::max<int64_t>(1, elements)));
-    s.addAttribute("element_bytes", rw.getI64IntegerAttr(elemBytes));
-    s.addAttribute("alignment", rw.getI64IntegerAttr(64));
-    s.addAttribute("role", rw.getStringAttr(role));
-    s.addTypes(MemRefType::get({ShapedType::kDynamic}, elemType));
-    Value buf = rw.create(s)->getResult(0);
-    buffers.push_back(buf);
-    if (placement == "heap")
-      heapReleases.push_back({buf, placement});
+  Value allocBuf(StringRef placement, int64_t elements, int64_t bytes,
+                 StringRef role, Type element) {
+    auto type = MemRefType::get({ShapedType::kDynamic}, element);
+    auto buf = rw.create<AllocBuffer>(
+        loc, type, ValueRange{}, placement, std::max<int64_t>(1, elements), bytes,
+        64, role, IntegerAttr{}, TypeAttr{}, DenseI64ArrayAttr{}, UnitAttr{});
+    buffers.push_back(buf.getBuffer());
     return buf;
-  };
-  auto emitPrep = [&](ValueRange operands, StringRef prepKind,
-                      ArrayRef<NamedAttribute> extraAttrs = {},
-                      Region *cloneRegion = nullptr) {
-    OperationState s(loc, "cpu.prepare_panels");
-    s.addOperands(operands);
-    s.addAttribute("kind", rw.getStringAttr(prepKind));
-    for (auto attr : extraAttrs)
-      s.addAttribute(attr.getName(), attr.getValue());
-    s.addTypes(rw.getIndexType());
-    if (cloneRegion) {
-      IRMapping mapping;
-      cloneRegion->cloneInto(s.addRegion(), mapping);
-    }
-    if (hasPanelLoop(prepKind))
-      s.addRegion();
-    if (prepKind == "widen-lhs-f32" || prepKind == "widen-pack-rhs-f32")
-      s.addRegion();
-    auto *prep = rw.create(s);
-    bool lhs = prep->hasAttr("lhs_batch");
-    auto batch =
-        prep->getAttrOfType<IntegerAttr>(lhs ? "lhs_batch" : "rhs_batch");
-    if (batch) {
-      auto arg = cast<BlockArgument>(prep->getOperand(0));
-      auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(),
-                                                            "cpu.strides");
-      int64_t kAxis =
-          prep->getAttrOfType<IntegerAttr>(lhs ? "lhs_k" : "rhs_k").getInt();
-      int64_t free = 0;
-      while (free == kAxis || free == batch.getInt())
-        ++free;
-      prep->setAttr("cpu.free_axis", rw.getI64IntegerAttr(free));
-      prep->setAttr("cpu.banks",
-                    rw.getI64IntegerAttr(batch.getInt() < 0 ? 1 : G));
-      if (!lhs && strides[free] != 1 && strides[kAxis] == 1)
-        prep->setAttr("cpu.transpose_panel", rw.getUnitAttr());
-      if (lhs && strides[kAxis] == 1 && packing == "f32-panels-per-call" &&
-          domain.getAttr("cpu.brgemm") == rw.getStringAttr("f32") && G == 1 &&
-          !routed && !kir::contractOffsets(dot) && kind == "contract" &&
-          tiles >= 8 && clampCount(M, K) >= 262144) {
-        Type elem = cast<MemRefType>(arg.getType()).getElementType();
-        if (elem.isF16() || elem.isBF16())
-          domain.setAttr(
-              "cpu.stream_panel_group",
-              rw.getI64IntegerAttr(std::clamp<int64_t>(
-                  1310720 / std::max<int64_t>(1, clampCount(K, nr, 4)), 1, 4)));
-      }
-    }
-    if (hasPanelLoop(prepKind))
-      buildPanelLoop(prep, M, K, nr, tiles);
-    OperationState j(loc, "cpu.join");
-    j.addOperands(prep->getResult(0));
-    rw.create(j);
-  };
+  }
+  void emitPrep(ValueRange operands, StringRef kind,
+                ArrayRef<NamedAttribute> attrs = {}, Region *map = nullptr);
+  void dense();
+  void window();
+  llvm::Error decoded();
+  void records();
+  void gather();
+};
 
+void PanelPacking::emitPrep(ValueRange operands, StringRef prepKind,
+                            ArrayRef<NamedAttribute> attrs, Region *map) {
+  unsigned regions = unsigned(bool(map)) + hasPanelLoop(prepKind) +
+                     (prepKind == "widen-lhs-f32" || prepKind == "widen-pack-rhs-f32");
+  auto prep = rw.create<PreparePanels>(loc, operands, prepKind, IntegerAttr{}, regions);
+  for (auto attr : attrs)
+    prep->setAttr(attr.getName(), attr.getValue());
+  if (map) {
+    IRMapping mapping;
+    map->cloneInto(&prep->getRegion(0), mapping);
+  }
+  bool lhs = prep->hasAttr("lhs_batch");
+  auto batch =
+      prep->getAttrOfType<IntegerAttr>(lhs ? "lhs_batch" : "rhs_batch");
+  if (batch) {
+    auto arg = cast<BlockArgument>(prep->getOperand(0));
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(),
+                                                          "cpu.strides");
+    int64_t kAxis =
+        prep->getAttrOfType<IntegerAttr>(lhs ? "lhs_k" : "rhs_k").getInt();
+    int64_t free = 0;
+    while (free == kAxis || free == batch.getInt())
+      ++free;
+    prep->setAttr("cpu.free_axis", rw.getI64IntegerAttr(free));
+    prep->setAttr("cpu.banks",
+                  rw.getI64IntegerAttr(batch.getInt() < 0 ? 1 : G));
+    if (!lhs && strides[free] != 1 && strides[kAxis] == 1)
+      prep->setAttr("cpu.transpose_panel", rw.getUnitAttr());
+    if (lhs && strides[kAxis] == 1 && packing == "f32-panels-per-call" &&
+        domain.getAttr("cpu.brgemm") == rw.getStringAttr("f32") && G == 1 &&
+        !routed && !kir::contractOffsets(dot) && isa<MatrixContract>(dot) &&
+        tiles >= 8 && clampCount(M, K) >= 262144) {
+      Type elem = cast<MemRefType>(arg.getType()).getElementType();
+      if (elem.isF16() || elem.isBF16())
+        domain.setAttr(
+            "cpu.stream_panel_group",
+            rw.getI64IntegerAttr(std::clamp<int64_t>(
+                1310720 / std::max<int64_t>(1, clampCount(K, nr, 4)), 1, 4)));
+    }
+  }
+  if (hasPanelLoop(prepKind))
+    buildPanelLoop(prep, M, K, nr, tiles);
+  rw.create<join>(loc, prep.getCompletion());
+}
+
+void PanelPacking::dense() {
+  Value rhs = dot.getOperand(1);
+  auto source = cast<MemRefType>(rhs.getType()).getElementType();
+  bool wide = packing == "f32-panels-per-call";
+  bool vnni = packing == "vnni-pack32-panels";
+  bool dot4 = packing == "signed-dot4-panels";
+  Type element = wide ? Type(rw.getF32Type()) : dot4 ? Type(rw.getI8Type()) : source;
+  int64_t bytes = element.getIntOrFloatBitWidth() / 8;
+  int64_t depth = vnni || dot4 ? geometry.rhsStorageDepth : K;
+  int64_t batch = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
+  auto panel = allocBuf("heap", clampCount(batch < 0 ? 1 : G, tiles, depth, nr),
+                        bytes, "rhs-panels", element);
+  SmallVector<NamedAttribute> attrs{
+      rw.getNamedAttr("rhs_k", dot.getAttr("rhs_k")),
+      rw.getNamedAttr("rhs_batch", dot.getAttr("rhs_batch")),
+      rw.getNamedAttr("panel_cols", rw.getI64IntegerAttr(nr))};
+  if (vnni) {
+    auto arg = cast<BlockArgument>(rhs);
+    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), "cpu.strides");
+    int64_t kAxis = dot.getAttrOfType<IntegerAttr>("rhs_k").getInt();
+    int64_t col = 0;
+    while (col == kAxis || col == batch)
+      ++col;
+    bool transpose = strides && strides[kAxis] == 1 && strides[col] != 1;
+    attrs.push_back(rw.getNamedAttr("source_k_tile", rw.getI64IntegerAttr(transpose ? 64 / bytes : 0)));
+    attrs.push_back(rw.getNamedAttr("k_block", rw.getI64IntegerAttr(geometry.rhsReductionGroup)));
+  }
+  StringRef kind = wide ? "widen-pack-rhs-f32" : vnni ? "pack-vnni"
+                   : dot4 ? "pack-signed-dot4" : "pack-rhs-panels";
+  emitPrep({rhs, panel}, kind, attrs);
+  if (!wide || routed)
+    return;
+  int64_t ab = dot.getAttrOfType<IntegerAttr>("lhs_batch").getInt();
+  int64_t stride = geometry.lhsRowStride;
+  auto lhs = allocBuf("heap", clampCount(ab < 0 ? 1 : G, M, stride), 4,
+                      "lhs-panels", rw.getF32Type());
+  emitPrep({dot.getOperand(0), lhs}, "widen-lhs-f32",
+           {rw.getNamedAttr("lhs_k", dot.getAttr("lhs_k")),
+            rw.getNamedAttr("lhs_batch", dot.getAttr("lhs_batch")),
+            rw.getNamedAttr("row_stride", rw.getI64IntegerAttr(stride))});
+}
+
+void PanelPacking::window() {
   auto f32Ty = rw.getF32Type();
-  auto i8Ty = rw.getI8Type();
+  bool wide = packing == "mapped-f32-panels";
+  if (wide) {
+    Value left =
+        allocBuf("heap", clampCount(G, M, K), 4, "lhs-panels", f32Ty);
+    emitPrep({dot.getOperand(0), left}, "widen-window-lhs");
+  }
+  Type element = dot.getRegion(0).front().back().getOperand(0).getType();
+  Type storage = wide ? Type(f32Ty) : element;
+  Value right = allocBuf("heap", clampCount(G, K, N), storage.getIntOrFloatBitWidth() / 8,
+                         "rhs-panels", storage);
+  emitPrep({dot.getOperand(1), dot.getOperand(2), dot.getOperand(3), right},
+           wide || storage.isF32() ? "map-window-rhs-f32" :
+           storage.isBF16() ? "map-window-rhs-bf16" : "map-window-rhs-f16",
+           {rw.getNamedAttr("head_group", dot.getAttr("head_group"))},
+           &dot.getRegion(0));
+}
 
-  if (packing == "mapped-right-per-call" || packing == "mapped-f32-panels") {
-    bool wide = packing == "mapped-f32-panels";
-    if (wide) {
-      Value left =
-          allocBuf("heap", clampCount(G, M, K), 4, "lhs-panels", f32Ty);
-      emitPrep({dot.getOperand(0), left}, "widen-window-lhs");
-    }
-    Type element = dot.getRegion(0).front().back().getOperand(0).getType();
-    Type storage = wide ? Type(f32Ty) : element;
-    Value right = allocBuf("heap", clampCount(G, K, N), storage.getIntOrFloatBitWidth() / 8,
-                           "rhs-panels", storage);
-    emitPrep({dot.getOperand(1), dot.getOperand(2), dot.getOperand(3), right},
-             wide || storage.isF32() ? "map-window-rhs-f32" :
-             storage.isBF16() ? "map-window-rhs-bf16" : "map-window-rhs-f16",
-             {rw.getNamedAttr("head_group", dot.getAttr("head_group"))},
-             &dot.getRegion(0));
-  } else if (packing == "rhs-panels-per-call") {
-    auto b = dot.getOperand(1);
-    auto bTy = cast<MemRefType>(b.getType()).getElementType();
-    int64_t bytes = bTy.getIntOrFloatBitWidth() / 8;
-    int64_t batch = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-    int64_t banks = batch < 0 ? 1 : G;
-    Value rhs =
-        allocBuf("heap", clampCount(banks, tiles, K, nr), bytes, "rhs-panels", bTy);
-    emitPrep({b, rhs}, "pack-rhs-panels",
-             {rw.getNamedAttr("rhs_k", dot.getAttr("rhs_k")),
-              rw.getNamedAttr("rhs_batch", dot.getAttr("rhs_batch")),
-              rw.getNamedAttr("panel_cols", rw.getI64IntegerAttr(nr))});
-  } else if (packing == "signed-dot4-panels") {
-    auto b = dot.getOperand(1);
-    int64_t batch = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-    int64_t banks = batch < 0 ? 1 : G;
-    Value rhs = allocBuf("heap",
-                         clampCount(banks, tiles, nr, geometry.rhsStorageDepth),
-                         1, "rhs-panels", i8Ty);
-    emitPrep({b, rhs}, "pack-signed-dot4",
-             {rw.getNamedAttr("rhs_k", dot.getAttr("rhs_k")),
-              rw.getNamedAttr("rhs_batch", dot.getAttr("rhs_batch")),
-              rw.getNamedAttr("panel_cols", rw.getI64IntegerAttr(nr))});
-  } else if (packing == "vnni-pack32-panels") {
-    auto b = dot.getOperand(1);
-    auto bTy = cast<MemRefType>(b.getType()).getElementType();
-    int64_t bytes = bTy.getIntOrFloatBitWidth() / 8;
-    int64_t kBlk = geometry.rhsReductionGroup;
-    int64_t kPad = geometry.rhsStorageDepth;
-    int64_t batch = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-    int64_t banks = batch < 0 ? 1 : G;
-    Value rhs = allocBuf("heap", clampCount(banks, tiles, kPad, nr), bytes,
-                         "rhs-panels", bTy);
-    auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(
-        cast<BlockArgument>(b).getArgNumber(), "cpu.strides");
-    int64_t bk = dot.getAttrOfType<IntegerAttr>("rhs_k").getInt();
-    int64_t bn = 0;
-    while (bn == bk || bn == batch)
-      ++bn;
-    // Each VNNI word occupies four bytes. When K is contiguous, read a
-    // cache line at a time from each source column before advancing in K.
-    bool transposeWords = strides && strides[bk] == 1 && strides[bn] != 1;
-    emitPrep(
-        {b, rhs}, "pack-vnni",
-        {rw.getNamedAttr("rhs_k", dot.getAttr("rhs_k")),
-         rw.getNamedAttr("rhs_batch", dot.getAttr("rhs_batch")),
-         rw.getNamedAttr("panel_cols", rw.getI64IntegerAttr(nr)),
-         rw.getNamedAttr("source_k_tile",
-                         rw.getI64IntegerAttr(transposeWords ? 64 / bytes : 0)),
-         rw.getNamedAttr("k_block", rw.getI64IntegerAttr(kBlk))});
-  } else if (packing == "f32-panels-per-call") {
-    auto b = dot.getOperand(1);
-    int64_t bb = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-    int64_t rhsBanks = bb < 0 ? 1 : G;
-    Value rhs = allocBuf("heap", clampCount(rhsBanks, tiles, K, nr), 4,
-                         "rhs-panels", f32Ty);
-    emitPrep({b, rhs}, "widen-pack-rhs-f32",
-             {rw.getNamedAttr("rhs_k", dot.getAttr("rhs_k")),
-              rw.getNamedAttr("rhs_batch", dot.getAttr("rhs_batch")),
-              rw.getNamedAttr("panel_cols", rw.getI64IntegerAttr(nr))});
-    if (!routed) {
-      auto a = dot.getOperand(0);
-      int64_t ab = dot.getAttrOfType<IntegerAttr>("lhs_batch").getInt();
-      int64_t lhsBanks = ab < 0 ? 1 : G;
-      int64_t lhsStride = geometry.lhsRowStride;
-      Value left = allocBuf("heap", clampCount(lhsBanks, M, lhsStride), 4,
-                            "lhs-panels", f32Ty);
-      emitPrep({a, left}, "widen-lhs-f32",
-               {rw.getNamedAttr("lhs_k", dot.getAttr("lhs_k")),
-                rw.getNamedAttr("lhs_batch", dot.getAttr("lhs_batch")),
-                rw.getNamedAttr("row_stride", rw.getI64IntegerAttr(lhsStride))});
-    }
-  } else if (packing == "decoded-f32-per-call") {
+llvm::Error PanelPacking::decoded() {
+  auto f32Ty = rw.getF32Type();
+  if (packing == "decoded-f32-per-call") {
     auto mxAttr =
         rw.getNamedAttr("kir.storage", TypeAttr::get(kir::MX8Type::get(fn.getContext())));
     Value left = allocBuf("heap", clampCount(M, K), 4, "lhs-panels", f32Ty);
@@ -326,56 +278,78 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
                {fmtAttr,
                 rw.getNamedAttr("panel_cols", rw.getI64IntegerAttr(nr))});
     }
-  } else if (packing == "shared-q8k-per-call") {
-    auto placement =
-        domain.getAttrOfType<StringAttr>("cpu.record_storage").getValue();
-    auto q8Attr =
-        rw.getNamedAttr("kir.storage", TypeAttr::get(kir::Q8KType::get(fn.getContext())));
-    Value x = dot.getOperand(1).getDefiningOp()->getOperand(0);
-    Value packed = allocBuf(placement, std::max<int64_t>(1, K / 256),
-                            kir::Q8KRecord::bytes, "q8k-records", i8Ty);
-    emitPrep({x, packed}, "encode-q8k", {q8Attr});
   }
+  return llvm::Error::success();
+}
 
-  if (routed) {
-    auto a = dot.getOperand(0);
-    auto aTy = cast<MemRefType>(a.getType()).getElementType();
-    bool wide = packing == "f32-panels-per-call";
-    int64_t bytes = wide ? 4 : (aTy.getIntOrFloatBitWidth() / 8);
-    auto outSlot = cast<BlockArgument>(domain.getOperand(0)).getArgNumber();
-    int64_t mult = fn.getArgAttrOfType<DenseI64ArrayAttr>(outSlot, "cpu.shape")[1];
-    Value members = allocBuf("heap", clampCount(M, K), bytes, "routed-lhs",
-                             wide ? Type(f32Ty) : aTy);
-    emitPrep({a, kir::contractOffsets(dot), kir::contractRoutes(dot), members},
-             wide ? "gather-widen-routed-lhs-f32" : "gather-routed-lhs",
-             {rw.getNamedAttr("lhs_k", dot.getAttr("lhs_k")),
-              rw.getNamedAttr("multiplicity", rw.getI64IntegerAttr(mult))});
-  }
+void PanelPacking::records() {
+  auto i8Ty = rw.getI8Type();
+  auto placement =
+      domain.getAttrOfType<StringAttr>("cpu.record_storage").getValue();
+  auto q8Attr =
+      rw.getNamedAttr("kir.storage", TypeAttr::get(kir::Q8KType::get(fn.getContext())));
+  Value x = dot.getOperand(1).getDefiningOp()->getOperand(0);
+  Value packed = allocBuf(placement, std::max<int64_t>(1, K / 256),
+                          kir::Q8KRecord::bytes, "q8k-records", i8Ty);
+  emitPrep({x, packed}, "encode-q8k", {q8Attr});
+}
 
-  SmallVector<Value> captures(fn.getArguments().begin(),
-                              fn.getArguments().end());
-  captures.append(buffers.begin(), buffers.end());
+void PanelPacking::gather() {
+  auto f32Ty = rw.getF32Type();
+  auto a = dot.getOperand(0);
+  auto aTy = cast<MemRefType>(a.getType()).getElementType();
+  bool wide = packing == "f32-panels-per-call";
+  int64_t bytes = wide ? 4 : (aTy.getIntOrFloatBitWidth() / 8);
+  auto outSlot = cast<BlockArgument>(domain.getOperand(0)).getArgNumber();
+  int64_t mult = fn.getArgAttrOfType<DenseI64ArrayAttr>(outSlot, "cpu.shape")[1];
+  Value members = allocBuf("heap", clampCount(M, K), bytes, "routed-lhs",
+                           wide ? Type(f32Ty) : aTy);
+  emitPrep({a, kir::contractOffsets(dot), kir::contractRoutes(dot), members},
+           wide ? "gather-widen-routed-lhs-f32" : "gather-routed-lhs",
+           {rw.getNamedAttr("lhs_k", dot.getAttr("lhs_k")),
+            rw.getNamedAttr("multiplicity", rw.getI64IntegerAttr(mult))});
+}
+} // namespace
 
-  OperationState newTaskState(loc, "cpu.matrix_task");
-  newTaskState.addOperands(captures);
-  newTaskState.addTypes(rw.getIndexType());
-  for (auto attr : task->getAttrs())
-    if (attr.getName() != "cpu.storage")
-      newTaskState.addAttribute(attr.getName(), attr.getValue());
-  newTaskState.addAttribute("cpu.realization",
-                            rw.getStringAttr(realization));
-  newTaskState.addRegion()->takeBody(task->getRegion(0));
-  auto *newTask = rw.create(newTaskState);
+llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
+                                     StringRef realization) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return llvm::createStringError("missing cpu.matrix_task");
+  auto completion = dyn_cast_or_null<join>(task->getNextNode());
+  if (!completion || completion.getCompletion() != task->getResult(0))
+    return llvm::createStringError("missing join after cpu.matrix_task");
 
-  taskJoin->setOperand(0, newTask->getResult(0));
-  rw.eraseOp(task);
+  OpBuilder::InsertionGuard guard(rw);
+  rw.setInsertionPoint(task);
+  auto &domain = task->getRegion(0).front().front();
+  PanelPacking plan{fn, domain, rw};
+  auto kind = plan.packing;
+  if (kind == "mapped-right-per-call" || kind == "mapped-f32-panels")
+    plan.window();
+  if (kind == "rhs-panels-per-call" || kind == "f32-panels-per-call" ||
+      kind == "signed-dot4-panels" || kind == "vnni-pack32-panels")
+    plan.dense();
+  if (kind == "decoded-f32-per-call" || kind == "decoded-f32-panels")
+    if (auto error = plan.decoded())
+      return error;
+  if (kind == "shared-q8k-per-call")
+    plan.records();
+  if (plan.routed)
+    plan.gather();
 
-  rw.setInsertionPointAfter(taskJoin);
-  for (auto &[buf, place] : llvm::reverse(heapReleases)) {
-    OperationState rel(loc, "cpu.release_buffer");
-    rel.addOperands(buf);
-    rel.addAttribute("placement", rw.getStringAttr(place));
-    rw.create(rel);
+  SmallVector<Value> captures(fn.getArguments().begin(), fn.getArguments().end());
+  llvm::append_range(captures, plan.buffers);
+  rw.modifyOpInPlace(task, [&] {
+    task->setOperands(captures);
+    task->removeAttr("cpu.storage");
+    task->setAttr("cpu.realization", rw.getStringAttr(realization));
+  });
+  rw.setInsertionPointAfter(completion);
+  for (auto value : llvm::reverse(plan.buffers)) {
+    auto alloc = value.getDefiningOp<AllocBuffer>();
+    if (alloc.getPlacement() == "heap")
+      rw.create<ReleaseBuffer>(task->getLoc(), value, alloc.getPlacementAttr(), IntegerAttr{});
   }
   bindWorkspaceLifetime(fn, domain.hasAttr("cpu.stream_panel_group"));
   return llvm::Error::success();

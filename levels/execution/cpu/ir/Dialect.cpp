@@ -1,5 +1,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "llvm/ADT/TypeSwitch.h"

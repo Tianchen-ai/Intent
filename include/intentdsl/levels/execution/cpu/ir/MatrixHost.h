@@ -38,6 +38,9 @@ mlir::LogicalResult materializeMatrixSchedule(mlir::func::FuncOp,
 mlir::LogicalResult bindMatrixExecutable(mlir::func::FuncOp,
                                            const MatrixMachine *);
 void addMatrixHostRequirements(mlir::OperationState &, MatrixExecutable);
+mlir::LogicalResult tileRegisterContraction(
+    mlir::Block &panel, mlir::Value lhs, mlir::Value rhs, int64_t depthTile,
+    llvm::function_ref<void(mlir::OpBuilder &, mlir::Value, mlir::Value)> publishRow);
 void materializeLanePanel(mlir::OpBuilder &, mlir::Operation &domain,
                           mlir::Block &taskBody, mlir::Block &body);
 void bindMatrixBody(mlir::OpBuilder &, mlir::Region &, mlir::ValueRange args,

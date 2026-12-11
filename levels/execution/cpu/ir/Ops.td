@@ -4,6 +4,7 @@ include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 def Cpu_Dialect : Dialect {
   let name = "cpu";
+  let dependentDialects = ["::mlir::linalg::LinalgDialect", "::mlir::affine::AffineDialect"];
   let cppNamespace = "::intentdsl::cpu";
   let useDefaultAttributePrinterParser = 1;
 }
@@ -268,7 +269,7 @@ def Cpu_PanelLaneAccess : AttrDef<Cpu_Dialect, "PanelLaneAccess"> {
 }
 def Cpu_PanelRead : Inst<"panel_read"> {
   let summary = "Read a slice or a group of lanes at panel coordinates";
-  let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates,
+  let arguments = (ins Arg<AnyType, "source panel", [MemRead]>:$view, Variadic<Index>:$coordinates,
                        OptionalAttr<Cpu_PanelLaneAccess>:$lanes);
   let results = (outs AnyType:$value);
   let builders = [OpBuilder<(ins "::mlir::Type":$value, "::mlir::Value":$view,

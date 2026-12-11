@@ -543,7 +543,7 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
 
   SmallVector<PanelView> views;
   llvm::append_range(views, taskBody.getOps<PanelView>());
-  if (!extents[2] || (!valueProduct && !registerTile)) {
+  if (!extents[2] || (!valueProduct && !registerTile && engine != MatrixEngine::RegisterFma)) {
     materializeSoftwarePanel(b, loc, body, views, domain);
     if (registerTile)
       registerTile.erase();
@@ -557,7 +557,7 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
   Value columnsParam = body.addArgument(b.getIndexType(), loc);
   assumePanelShape(b, loc, domain, rowsParam, columnsParam);
   MatrixEpilogue epilogue(domain);
-  auto epilogueValue = [&](Value accumulator, auto carrier) {
+  auto epilogueValue = [&](OpBuilder &b, Value accumulator, auto carrier) {
     return epilogue.apply(
         b, loc, accumulator,
         [&](unsigned i) -> Value {
@@ -568,33 +568,33 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
         },
         carrier);
   };
-  if (registerTile) {
-    auto &registerBody = registerTile.getBody().front();
-    IRMapping mapping;
-    mapping.map(registerBody.getArgument(0), parameters[0]);
-    mapping.map(registerBody.getArgument(1), parameters[1]);
-    for (Operation &op : registerBody.without_terminator()) {
-      auto *copy = b.clone(op, mapping);
-      copy->walk([&](arith::ConstantOp value) {
-        value->setAttr("cpu.register_tile", b.getUnitAttr());
-      });
-    }
-    auto results = registerBody.getTerminator()->getOperands();
-    size_t rows = results.size() / 2;
+  if (registerTile || engine == MatrixEngine::RegisterFma) {
     int64_t columns = output.getExtents()[1];
-    auto sliceLayout = PanelEncodingAttr::get(b.getContext(),
-                                               b.getDenseI64ArrayAttr({2}), true);
-    auto sliceType = RankedTensorType::get({columns}, output.getElementType(),
-                                            sliceLayout);
-    for (auto [row, acc] : llvm::zip_equal(results.take_front(rows),
-                                           results.drop_front(rows))) {
-      Value slice = b.create<PanelSlice>(loc, sliceType, parameters.back(),
-                                         ValueRange{mapping.lookup(row)});
-      Value converted = epilogueValue(mapping.lookup(acc), [&](Type element) {
+    auto sliceLayout = PanelEncodingAttr::get(b.getContext(), b.getDenseI64ArrayAttr({2}), true);
+    auto sliceType = RankedTensorType::get({columns}, output.getElementType(), sliceLayout);
+    auto publishRow = [&](OpBuilder &b, Value row, Value acc) {
+      Value slice = b.create<PanelSlice>(loc, sliceType, parameters.back(), ValueRange{row});
+      Value converted = epilogueValue(b, acc, [&](Type element) {
         return VectorType::get({columns}, element);
       });
       b.create<PanelWrite>(loc, slice, converted, ValueRange{});
-    }
+    };
+    if (!registerTile)
+      return tileRegisterContraction(body, parameters[0], parameters[1],
+          domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile")[2], publishRow);
+
+    // A checkpoint can already contain the selected register computation.
+    // Move its SSA body into the bound panel, preserving all yielded rows.
+    auto &source = registerTile.getBody().front();
+    source.getArgument(0).replaceAllUsesWith(parameters[0]);
+    source.getArgument(1).replaceAllUsesWith(parameters[1]);
+    auto result = source.getTerminator()->getOperands();
+    auto rows = result.size() / 2;
+    source.walk([&](arith::ConstantOp op) { op->setAttr("cpu.register_tile", b.getUnitAttr()); });
+    body.getOperations().splice(body.end(), source.getOperations(),
+                                source.begin(), source.getTerminator()->getIterator());
+    for (auto [row, acc] : llvm::zip_equal(result.take_front(rows), result.drop_front(rows)))
+      publishRow(b, row, acc);
     registerTile.erase();
     b.create<BoundPanelYield>(loc, ValueRange{});
     return success();
@@ -617,7 +617,7 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
       loc, panelCarrier(output, element), a, c, reductionAxes, TypeAttr::get(element),
       b.getI32IntegerAttr(static_cast<int32_t>(engine)), implementationRef,
       b.getBoolAttr((vendorFtz || engine == MatrixEngine::MatrixBFloat) && allowFtz));
-  Value converted = epilogueValue(result, [&](Type element) {
+  Value converted = epilogueValue(b, result, [&](Type element) {
     return panelCarrier(output, element);
   });
   b.create<PanelWrite>(loc, parameters.back(), converted, ValueRange{});
@@ -652,7 +652,6 @@ LogicalResult materializeMatrixSchedule(func::FuncOp fn, const MatrixMachine *ma
     return success();
   auto kernel = bindMatrixPanelKernel(task->getRegion(0).front().front(), matrix);
   bool independentPacking = matrix && matrix->independentPackingTeams;
-  materializeRegisterTile(fn);
   materializePanelPreparations(fn, matrix && matrix->useStreamTailSpan);
   materializeHostPreparations(fn, independentPacking);
   if (failed(materializeMatrixPanelViews(fn, kernel)) ||
@@ -1078,53 +1077,6 @@ Value MatrixEpilogue::apply(
     }
   }
   return value;
-}
-
-void materializeRegisterTile(func::FuncOp fn) {
-  auto *task = findMatrixTask(fn);
-  if (!task)
-    return;
-  Block &taskBody = task->getRegion(0).front();
-  Operation &domain = taskBody.front();
-  if (matrixEngine(domain) != MatrixEngine::RegisterFma ||
-      isa<RegisterTile>(domain.getNextNode()) ||
-      !taskBody.getOps<BoundPanel>().empty())
-    return;
-  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
-  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.panel_extents");
-  int64_t rows = tile[0], columns = tile[1], depth = extents[2];
-
-  OpBuilder b(taskBody.getTerminator());
-  Location loc = fn.getLoc();
-  auto panel = b.create<RegisterTile>(loc);
-  Block &body = panel.getBody().emplaceBlock();
-  Type element = b.getF32Type();
-  Value lhs = body.addArgument(MemRefType::get({rows, depth}, element), loc);
-  Value rhs = body.addArgument(MemRefType::get({depth, columns}, element), loc);
-  auto vector = VectorType::get({columns}, element);
-  b.setInsertionPointToEnd(&body);
-  auto index = [&](int64_t n) { return b.create<arith::ConstantIndexOp>(loc, n); };
-  Value zero = index(0), step = index(1);
-  Value scalar = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0));
-  Value init = b.create<PanelSplat>(loc, vector, scalar);
-  Value limit = index(depth);
-  SmallVector<Value> rowCoordinates, initialValues(rows, init);
-  for (int64_t row = 0; row < rows; ++row)
-    rowCoordinates.push_back(index(row));
-  auto loop = b.create<scf::ForOp>(
-      loc, zero, limit, step, initialValues,
-      [&](OpBuilder &b, Location loc, Value k, ValueRange accumulators) {
-        Value right = b.create<PanelRead>(loc, vector, rhs, ValueRange{k});
-        SmallVector<Value> next;
-        for (auto [row, acc] : llvm::zip_equal(rowCoordinates, accumulators)) {
-          Value left = b.create<PanelRead>(loc, element, lhs, ValueRange{row, k});
-          Value product = b.create<PanelScale>(loc, vector, left, right);
-          next.push_back(b.create<PanelAdd>(loc, vector, acc, product));
-        }
-        b.create<scf::YieldOp>(loc, next);
-      });
-  rowCoordinates.append(loop.getResults().begin(), loop.getResults().end());
-  b.create<RegisterTileYield>(loc, rowCoordinates);
 }
 
 MatrixRouting matrixRouting(Operation &domain) {

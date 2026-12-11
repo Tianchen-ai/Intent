@@ -5,6 +5,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
+#include "mlir/Dialect/Linalg/Transforms/TilingInterfaceImpl.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -59,6 +60,10 @@ DialectGate registerFormation(Unit &unit, StringRef name, StringRef boundary) {
 } // namespace
 
 compilerinfra::DialectGate registerPanelFormation(compilerinfra::Unit &unit) {
+  unit.dialects = [registerCpu = std::move(unit.dialects)](mlir::DialectRegistry &r) {
+    registerCpu(r);
+    mlir::linalg::registerTilingInterfaceExternalModels(r);
+  };
   auto gate = registerFormation<
       FormOwnerOp<kir::PanelProgram, cpu::PanelProgram>,
       FormOwnerOp<kir::OwnerEnd, cpu::end>,
